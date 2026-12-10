@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ChallengeDemand } from "@bound/core";
+import { type McpSdkLogger, toMcpSdkLogger } from "@bound/shared";
 import {
 	type OAuthClientMetadata,
 	type OAuthDiscoveryState,
@@ -186,6 +187,13 @@ export class McpOAuthProvider {
 	private observed: ObservedChallenge | null = null;
 	private lastRaise: RaiseOutcome | null = null;
 	private tokenFailure: TokenEndpointFailure | null = null;
+	/**
+	 * SDK 2.5 `OAuthClientProvider.sdkLogger`: the SDK's OAuth diagnostics
+	 * (refresh failures, discovery fallbacks) land in the provider's
+	 * structured logger instead of `console`. Debug output is dropped, as
+	 * {@link McpOAuthLogger} is a WARN-only sink.
+	 */
+	readonly sdkLogger?: McpSdkLogger;
 
 	constructor(
 		private readonly db: Database,
@@ -199,7 +207,14 @@ export class McpOAuthProvider {
 		private readonly owningSiteId: string | (() => string),
 		private readonly debouncer: RaiseDebouncer,
 		private readonly logger?: McpOAuthLogger,
-	) {}
+	) {
+		if (logger) {
+			this.sdkLogger = toMcpSdkLogger(
+				{ debug: () => {}, warn: (message, meta) => logger.warn(message, meta) },
+				{ server: server.name },
+			);
+		}
+	}
 
 	private resolveOwningSiteId(): string {
 		return typeof this.owningSiteId === "function" ? this.owningSiteId() : this.owningSiteId;

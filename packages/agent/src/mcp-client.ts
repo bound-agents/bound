@@ -1,11 +1,11 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-	EVENTS_EXTENSION_ID,
 	EVENTS_NOTIFICATION_METHODS,
+	eventsClientExtension,
 	serverAdvertisesEvents,
 } from "@bound/platforms";
-import { createLogger, type Logger } from "@bound/shared";
+import { createLogger, type Logger, mcpSdkOptions } from "@bound/shared";
 import type {
 	LoggingLevel,
 	OAuthClientProvider,
@@ -699,11 +699,16 @@ export class MCPClient {
 		const client = new Client(
 			{ name: "bound", version: "0.0.1" },
 			{
+				// SDK diagnostics into the structured logger; SDK OTel spans,
+				// duration metrics, and `_meta` trace context when telemetry is on.
+				...mcpSdkOptions(this.log, { server: this.serverConfig.name }),
 				capabilities: {
 					...(advertiseRoots ? { roots: { listChanged: true } } : {}),
 					...(elicitationHandler ? { elicitation: { form: {}, url: {} } } : {}),
-					extensions: { [EVENTS_EXTENSION_ID]: {}, [SKILLS_EXTENSION_ID]: {} },
 				},
+				// SDK 2.5 extensions own `capabilities.extensions[id]` for Events
+				// and Skills (SEP-2640); `SkillsClient` drives the skills methods.
+				extensions: [eventsClientExtension(), { id: SKILLS_EXTENSION_ID, setup() {} }],
 			},
 		);
 		if (advertiseRoots) {

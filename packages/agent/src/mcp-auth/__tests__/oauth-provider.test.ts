@@ -87,6 +87,29 @@ describe("McpOAuthProvider raise-instead-of-browser (R-MO10)", () => {
 		}
 	});
 });
+describe("McpOAuthProvider SDK diagnostics (SDK 2.5 sdkLogger)", () => {
+	it("exposes no sdkLogger without a logger, so the SDK keeps its default", () => {
+		expect(provider().sdkLogger).toBeUndefined();
+	});
+
+	it("routes SDK OAuth diagnostics into the provider's structured logger", () => {
+		const warnings: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+		const p = new McpOAuthProvider(
+			db,
+			store,
+			{ name: "srv", url: "https://mcp.example/mcp" },
+			SITE,
+			new RaiseDebouncer(),
+			{ warn: (message, meta) => warnings.push({ message, meta }) },
+		);
+		p.sdkLogger?.warn("refresh failed", new Error("boom"));
+		p.sdkLogger?.debug("ignored at debug");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toBe("mcp_sdk: refresh failed");
+		expect(warnings[0]?.meta?.source).toBe("mcp-sdk");
+		expect(warnings[0]?.meta?.server).toBe("srv");
+	});
+});
 
 describe("McpOAuthProvider token custody", () => {
 	it("tokens() returns undefined with no stored bundle", () => {

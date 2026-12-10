@@ -11,7 +11,12 @@
  * delivery mode (`events/subscribe` / `events/unsubscribe`) is not offered:
  * a connector in the same process has no callback URL to POST to.
  */
-import { ProtocolError } from "@modelcontextprotocol/server";
+import type { ClientExtension } from "@modelcontextprotocol/client";
+import {
+	ProtocolError,
+	type ServerContext,
+	type ServerExtension,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 /** Protocol revision the in-process connector connections are pinned to. */
@@ -145,7 +150,7 @@ const wireObject = z.custom<Record<string, unknown>>((value) => {
 const argumentsField = wireObject.optional();
 const metaField = wireObject.optional();
 
-export const eventsListParamsSchema = z
+const eventsListParamsSchema = z
 	.object({ cursor: z.string().optional(), _meta: metaField })
 	.passthrough();
 
@@ -270,4 +275,55 @@ export function serverAdvertisesEvents(client: {
 		? discover.capabilities.extensions
 		: client.getServerCapabilities()?.extensions;
 	return extensions?.[EVENTS_EXTENSION_ID] !== undefined;
+}
+
+export type EventsHandlerResult = { resultType: "complete" } & Record<string, unknown>;
+export type EventsStreamParams = z.infer<typeof eventsStreamParamsSchema>;
+export type EventsPollParams = z.infer<typeof eventsPollParamsSchema>;
+
+/** Per-connector handlers for the Events extension's request methods. */
+export interface EventsServerHandlers {
+	/** Single-page `events/list` result; `cursor` is accepted and no `nextCursor` is returned. */
+	descriptors: readonly EventDescriptor[];
+	stream(params: EventsStreamParams, ctx: ServerContext): Promise<EventsHandlerResult>;
+	poll(params: EventsPollParams, ctx: ServerContext): Promise<EventsHandlerResult>;
+}
+
+/**
+ * The Events extension as an SDK `ServerExtension` (`McpServer` `extensions`
+ * option, SDK 2.5+): advertises `capabilities.extensions[EVENTS_EXTENSION_ID]`
+ * and registers `events/list`, `events/stream`, and `events/poll` through the
+ * extension context, which refuses core method names and duplicate handlers.
+ * `setup` runs inside the `McpServer` constructor, so handlers must only touch
+ * connector state when a request arrives, never at registration.
+ */
+export function eventsServerExtension(handlers: EventsServerHandlers): ServerExtension {
+	return {
+		id: EVENTS_EXTENSION_ID,
+		setup(ctx) {
+			ctx.setRequestHandler("events/list", { params: eventsListParamsSchema }, async () => ({
+				resultType: "complete",
+				events: [...handlers.descriptors],
+			}));
+			ctx.setRequestHandler("events/stream", { params: eventsStreamParamsSchema }, (params, c) =>
+				handlers.stream(params, c),
+			);
+			ctx.setRequestHandler("events/poll", { params: eventsPollParamsSchema }, (params, c) =>
+				handlers.poll(params, c),
+			);
+		},
+	};
+}
+
+/**
+ * The client side of the Events extension as an SDK `ClientExtension`
+ * (`Client` `extensions` option, SDK 2.5+): advertises
+ * `capabilities.extensions[EVENTS_EXTENSION_ID]` so a server knows this
+ * client consumes `events/*`. The extension owns that entry: a hand-written
+ * duplicate under `capabilities.extensions` fails `Client` construction.
+ * Stream notifications are server-to-client notifications, which the
+ * extension context cannot register, so their handlers stay on the client.
+ */
+export function eventsClientExtension(): ClientExtension {
+	return { id: EVENTS_EXTENSION_ID, setup() {} };
 }

@@ -5,7 +5,7 @@
 // back to its connected client. The iframe/AppBridge glue lives in
 // mcp-app-bridge.ts.
 import type { ToolDefinition } from "@bound/client";
-import type { CallToolResult, ClientCapabilities, Tool } from "@modelcontextprotocol/client";
+import type { CallToolResult, ClientExtension, Tool } from "@modelcontextprotocol/client";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { getToolUiResourceUri } from "@modelcontextprotocol/ext-apps/app-bridge";
 
@@ -24,26 +24,21 @@ export const IMPLEMENTATION = { name: "bound web MCP Apps host", version: "1.0.0
 export const MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
 
 /**
- * Client capabilities the browser MCP-Apps host advertises at `initialize`.
- * Declaring the `io.modelcontextprotocol/ui` extension is how a UI-capable
- * client negotiates MCP Apps support: a server that gates its tool→UI resource
- * bindings on this extension (e.g. github-mcp-server's `clientSupportsUI`, which
- * reads `capabilities.extensions["io.modelcontextprotocol/ui"]`) only emits them
- * when the connecting client declares it here.
+ * SDK client extension (SDK 2.5 `extensions` option) the browser MCP-Apps host
+ * installs. It advertises `capabilities.extensions["io.modelcontextprotocol/ui"]`,
+ * which is how a UI-capable client negotiates MCP Apps support: a server that
+ * gates its tool→UI resource bindings on this extension (e.g. github-mcp-server's
+ * `clientSupportsUI`) only emits them when the connecting client declares it.
+ * The extension owns that entry, so the SDK rejects a hand-written duplicate.
  *
- * Only the *browser* advertises this — it's the surface that can host an iframe.
+ * Only the *browser* installs this — it's the surface that can host an iframe.
  * The agent-side MCP bridge (`packages/agent`) deliberately does NOT, because it
  * can't render UI; advertising there would only coax a server into emitting a
  * `ui://` resource the agent would flatten to placeholder text.
- *
- * `extensions` is not in the SDK 1.28 `ClientCapabilities` type, but the Client
- * sends `_capabilities` verbatim into the initialize request (no schema strip),
- * so the field reaches the wire as-is; the cast at the call site is for typing.
  */
-export const MCP_APPS_HOST_CAPABILITIES = {
-	extensions: {
-		[MCP_UI_EXTENSION_ID]: {},
-	},
+export const MCP_APPS_HOST_EXTENSION: ClientExtension = {
+	id: MCP_UI_EXTENSION_ID,
+	setup() {},
 };
 
 /**
@@ -216,8 +211,7 @@ export async function connectToMcpServer(
 	headers?: Record<string, string>,
 	makeTransport: McpTransportFactory = defaultTransportFactory,
 ): Promise<Client> {
-	const clientOptions = { capabilities: MCP_APPS_HOST_CAPABILITIES as ClientCapabilities };
-	const client = new Client(IMPLEMENTATION, clientOptions);
+	const client = new Client(IMPLEMENTATION, { extensions: [MCP_APPS_HOST_EXTENSION] });
 	await client.connect(makeTransport(serverUrl, headers) as Parameters<Client["connect"]>[0]);
 	return client;
 }

@@ -20,6 +20,7 @@ export * from "./inline-media.js";
 export * from "./interface-tags.js";
 export * from "./logger.js";
 export * from "./mcp-elicitation.js";
+export * from "./mcp-sdk.js";
 export * from "./model-hint-match.js";
 export * from "./network.js";
 export * from "./offload.js";

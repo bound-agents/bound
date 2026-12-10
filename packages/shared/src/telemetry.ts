@@ -110,6 +110,11 @@ export function initTelemetry(serviceName: string, normalized: TelemetryOptions 
 	setTraceExporter(nextExporter);
 }
 
+/** True while {@link initTelemetry} owns an installed tracer/meter provider. */
+export function isTelemetryEnabled(): boolean {
+	return provider !== null || meterProvider !== null;
+}
+
 export function setTelemetrySiteId(siteId: string): void {
 	siteIdProcessor?.setSiteId(siteId);
 }

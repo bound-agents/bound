@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PROVIDER_IMAGE_BASE64_MAX_BYTES, sniffImageMediaType } from "@bound/llm";
-import type { Logger, PlatformConnectorConfig } from "@bound/shared";
-import { McpServer } from "@modelcontextprotocol/server";
+import { type Logger, mcpSdkOptions, type PlatformConnectorConfig } from "@bound/shared";
+import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { z } from "zod";
 import { compareCursors } from "../cursor-order.js";
@@ -10,14 +10,14 @@ import {
 	activityNotificationParamsSchema,
 	assertDeliveryOffered,
 	DEFAULT_POLL_MAX_EVENTS,
-	EVENTS_EXTENSION_ID,
 	type EventDescriptor,
 	type EventOccurrence,
 	EventsErrorCode,
+	type EventsHandlerResult,
+	type EventsPollParams,
+	type EventsStreamParams,
 	eventsError,
-	eventsListParamsSchema,
-	eventsPollParamsSchema,
-	eventsStreamParamsSchema,
+	eventsServerExtension,
 	grantHeartbeatMs,
 	normalizeCursor,
 	SERVER_NEXT_POLL_MS,
@@ -341,7 +341,18 @@ export function createDiscordServer(
 			version: "1.0.0",
 		},
 		{
-			capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
+			...mcpSdkOptions(logger, { server: "discord-mcp" }),
+			// Events extension (SEP-3415) via the SDK extension mechanism: it owns
+			// `capabilities.extensions[EVENTS_EXTENSION_ID]` and the three request
+			// handlers. The handlers are hoisted function declarations below, so
+			// they exist at construction but touch connector state only per request.
+			extensions: [
+				eventsServerExtension({
+					descriptors: EVENT_DESCRIPTORS,
+					stream: handleEventsStream,
+					poll: handleEventsPoll,
+				}),
+			],
 			// Server-level orientation prose, surfaced to threads bound to this
 			// connector via PlatformMcpRegistry.getInstructionsForThread(). This
 			// is the decoupled channel for connector-specific guidance: bound
@@ -532,79 +543,75 @@ export function createDiscordServer(
 		},
 	);
 
-	// events/list: a single page; `cursor` is accepted and no `nextCursor` is returned.
-	server.setRequestHandler("events/list", { params: eventsListParamsSchema }, async () => {
-		return { resultType: "complete", events: EVENT_DESCRIPTORS };
-	});
+	// ── Events extension handlers (registered by eventsServerExtension) ──
 
 	// events/stream: a long-lived request per push subscription. Validation
 	// failures reject immediately; otherwise `notifications/events/active`
 	// confirms the stream, events and heartbeats follow, and the request stays
 	// pending until the client cancels it (or the server closes).
-	server.setRequestHandler(
-		"events/stream",
-		{ params: eventsStreamParamsSchema },
-		async (params, ctx) => {
-			const eventArgs = validateSubscription(params.name, params.arguments, "push");
-			await assertAccess(params.name, eventArgs);
+	async function handleEventsStream(
+		params: EventsStreamParams,
+		ctx: ServerContext,
+	): Promise<EventsHandlerResult> {
+		const eventArgs = validateSubscription(params.name, params.arguments, "push");
+		await assertAccess(params.name, eventArgs);
 
-			const streamId = ctx.mcpReq.id;
-			const cursor = normalizeCursor(params.cursor);
-			// maxAgeMs is ignored for a null cursor: null already means "now".
-			const replay =
-				cursor === null
-					? { events: [], truncated: false }
-					: replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
+		const streamId = ctx.mcpReq.id;
+		const cursor = normalizeCursor(params.cursor);
+		// maxAgeMs is ignored for a null cursor: null already means "now".
+		const replay =
+			cursor === null
+				? { events: [], truncated: false }
+				: replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
 
-			let resolveDone: () => void = () => {};
-			const done = new Promise<void>((resolve) => {
-				resolveDone = resolve;
-			});
-			const sub: StreamSubscription = {
-				streamId,
-				eventName: params.name,
-				params: eventArgs,
-				position: cursor === null ? latestPosition() : maxCursor(cursor, latestPosition()),
-				heartbeatMs: grantHeartbeatMs(params.heartbeatMs),
-				heartbeatTimer: null,
-				notify: (method, notificationParams) => {
-					ctx.mcpReq.notify({ method, params: notificationParams }).catch((err: unknown) => {
-						logger.debug("[discord-server] stream notification failed", {
-							method,
-							error: String(err),
-						});
+		let resolveDone: () => void = () => {};
+		const done = new Promise<void>((resolve) => {
+			resolveDone = resolve;
+		});
+		const sub: StreamSubscription = {
+			streamId,
+			eventName: params.name,
+			params: eventArgs,
+			position: cursor === null ? latestPosition() : maxCursor(cursor, latestPosition()),
+			heartbeatMs: grantHeartbeatMs(params.heartbeatMs),
+			heartbeatTimer: null,
+			notify: (method, notificationParams) => {
+				ctx.mcpReq.notify({ method, params: notificationParams }).catch((err: unknown) => {
+					logger.debug("[discord-server] stream notification failed", {
+						method,
+						error: String(err),
 					});
-				},
-				release: () => {
-					if (!subscriptions.delete(sub)) return;
-					if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
-					sub.heartbeatTimer = null;
-					resolveDone();
-				},
-			};
-			// Registration, confirmation, and replay run synchronously, so no
-			// emitEvent can interleave between the replay snapshot and going live.
-			subscriptions.add(sub);
-			sendOnStream(sub, "notifications/events/active", {
-				cursor: cursor ?? sub.position,
-				truncated: replay.truncated,
-				heartbeatMs: sub.heartbeatMs,
-			});
-			for (const e of replay.events) {
-				sendOnStream(sub, "notifications/events/event", { ...toOccurrence(e, true) });
-			}
+				});
+			},
+			release: () => {
+				if (!subscriptions.delete(sub)) return;
+				if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
+				sub.heartbeatTimer = null;
+				resolveDone();
+			},
+		};
+		// Registration, confirmation, and replay run synchronously, so no
+		// emitEvent can interleave between the replay snapshot and going live.
+		subscriptions.add(sub);
+		sendOnStream(sub, "notifications/events/active", {
+			cursor: cursor ?? sub.position,
+			truncated: replay.truncated,
+			heartbeatMs: sub.heartbeatMs,
+		});
+		for (const e of replay.events) {
+			sendOnStream(sub, "notifications/events/event", { ...toOccurrence(e, true) });
+		}
 
-			const signal = ctx.mcpReq.signal;
-			if (signal.aborted) sub.release();
-			else signal.addEventListener("abort", () => sub.release(), { once: true });
-			await done;
-			return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: streamId } };
-		},
-	);
+		const signal = ctx.mcpReq.signal;
+		if (signal.aborted) sub.release();
+		else signal.addEventListener("abort", () => sub.release(), { once: true });
+		await done;
+		return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: streamId } };
+	}
 
 	// events/poll: stateless. A null (or absent) cursor starts from now and
 	// returns no events; a non-null cursor replays the buffer after it.
-	server.setRequestHandler("events/poll", { params: eventsPollParamsSchema }, async (params) => {
+	async function handleEventsPoll(params: EventsPollParams): Promise<EventsHandlerResult> {
 		const eventArgs = validateSubscription(params.name, params.arguments, "poll");
 		await assertAccess(params.name, eventArgs);
 
@@ -633,7 +640,7 @@ export function createDiscordServer(
 			hasMore,
 			nextPollMs: SERVER_NEXT_POLL_MS,
 		};
-	});
+	}
 
 	mcpServer.registerTool(
 		"discord_send_message",

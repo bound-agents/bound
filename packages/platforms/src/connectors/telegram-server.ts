@@ -1,6 +1,6 @@
 import { sniffImageMediaType } from "@bound/llm";
-import type { Logger, PlatformConnectorConfig } from "@bound/shared";
-import { McpServer } from "@modelcontextprotocol/server";
+import { type Logger, mcpSdkOptions, type PlatformConnectorConfig } from "@bound/shared";
+import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { compareCursors } from "../cursor-order.js";
 import {
@@ -8,14 +8,14 @@ import {
 	activityNotificationParamsSchema,
 	assertDeliveryOffered,
 	DEFAULT_POLL_MAX_EVENTS,
-	EVENTS_EXTENSION_ID,
 	type EventDescriptor,
 	type EventOccurrence,
 	EventsErrorCode,
+	type EventsHandlerResult,
+	type EventsPollParams,
+	type EventsStreamParams,
 	eventsError,
-	eventsListParamsSchema,
-	eventsPollParamsSchema,
-	eventsStreamParamsSchema,
+	eventsServerExtension,
 	grantHeartbeatMs,
 	normalizeCursor,
 	SERVER_NEXT_POLL_MS,
@@ -266,7 +266,18 @@ export function createTelegramServer(
 	const mcpServer = new McpServer(
 		{ name: "telegram-mcp", version: "1.0.0" },
 		{
-			capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
+			...mcpSdkOptions(logger, { server: "telegram-mcp" }),
+			// Events extension (SEP-3415) via the SDK extension mechanism: it owns
+			// `capabilities.extensions[EVENTS_EXTENSION_ID]` and the three request
+			// handlers. The handlers are hoisted function declarations below, so
+			// they exist at construction but touch connector state only per request.
+			extensions: [
+				eventsServerExtension({
+					descriptors: EVENT_DESCRIPTORS,
+					stream: handleEventsStream,
+					poll: handleEventsPoll,
+				}),
+			],
 			instructions:
 				"Telegram formatting: messages are plain text unless parse_mode is set. " +
 				'parse_mode "HTML" supports <b>, <i>, <u>, <s>, <code>, <pre>, <a href="...">, ' +
@@ -468,70 +479,66 @@ export function createTelegramServer(
 		},
 	);
 
-	// ── Events extension handlers ────────────────────────────────────────
-	server.setRequestHandler("events/list", { params: eventsListParamsSchema }, async () => {
-		return { resultType: "complete", events: EVENT_DESCRIPTORS };
-	});
+	// ── Events extension handlers (registered by eventsServerExtension) ──
 
-	server.setRequestHandler(
-		"events/stream",
-		{ params: eventsStreamParamsSchema },
-		async (params, ctx) => {
-			const eventArgs = validateSubscription(params.name, params.arguments, "push");
-			await assertAccess(eventArgs);
+	async function handleEventsStream(
+		params: EventsStreamParams,
+		ctx: ServerContext,
+	): Promise<EventsHandlerResult> {
+		const eventArgs = validateSubscription(params.name, params.arguments, "push");
+		await assertAccess(eventArgs);
 
-			const streamId = ctx.mcpReq.id;
-			const cursor = normalizeCursor(params.cursor);
-			const replay =
-				cursor === null
-					? { events: [], truncated: false }
-					: replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
+		const streamId = ctx.mcpReq.id;
+		const cursor = normalizeCursor(params.cursor);
+		const replay =
+			cursor === null
+				? { events: [], truncated: false }
+				: replayFrom(params.name, eventArgs, cursor, params.maxAgeMs);
 
-			let resolveDone: () => void = () => {};
-			const done = new Promise<void>((resolve) => {
-				resolveDone = resolve;
-			});
-			const sub: StreamSubscription = {
-				streamId,
-				eventName: params.name,
-				params: eventArgs,
-				position: cursor === null ? latestPosition() : maxCursor(cursor, latestPosition()),
-				heartbeatMs: grantHeartbeatMs(params.heartbeatMs),
-				heartbeatTimer: null,
-				notify: (method, notificationParams) => {
-					ctx.mcpReq.notify({ method, params: notificationParams }).catch((err: unknown) => {
-						logger.debug("[telegram-server] stream notification failed", {
-							method,
-							error: String(err),
-						});
+		let resolveDone: () => void = () => {};
+		const done = new Promise<void>((resolve) => {
+			resolveDone = resolve;
+		});
+		const sub: StreamSubscription = {
+			streamId,
+			eventName: params.name,
+			params: eventArgs,
+			position: cursor === null ? latestPosition() : maxCursor(cursor, latestPosition()),
+			heartbeatMs: grantHeartbeatMs(params.heartbeatMs),
+			heartbeatTimer: null,
+			notify: (method, notificationParams) => {
+				ctx.mcpReq.notify({ method, params: notificationParams }).catch((err: unknown) => {
+					logger.debug("[telegram-server] stream notification failed", {
+						method,
+						error: String(err),
 					});
-				},
-				release: () => {
-					if (!subscriptions.delete(sub)) return;
-					if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
-					sub.heartbeatTimer = null;
-					resolveDone();
-				},
-			};
-			subscriptions.add(sub);
-			sendOnStream(sub, "notifications/events/active", {
-				cursor: cursor ?? sub.position,
-				truncated: replay.truncated,
-				heartbeatMs: sub.heartbeatMs,
-			});
-			for (const e of replay.events) {
-				sendOnStream(sub, "notifications/events/event", { ...toOccurrence(e, true) });
-			}
+				});
+			},
+			release: () => {
+				if (!subscriptions.delete(sub)) return;
+				if (sub.heartbeatTimer) clearTimeout(sub.heartbeatTimer);
+				sub.heartbeatTimer = null;
+				resolveDone();
+			},
+		};
+		subscriptions.add(sub);
+		sendOnStream(sub, "notifications/events/active", {
+			cursor: cursor ?? sub.position,
+			truncated: replay.truncated,
+			heartbeatMs: sub.heartbeatMs,
+		});
+		for (const e of replay.events) {
+			sendOnStream(sub, "notifications/events/event", { ...toOccurrence(e, true) });
+		}
 
-			const signal = ctx.mcpReq.signal;
-			if (signal.aborted) sub.release();
-			else signal.addEventListener("abort", () => sub.release(), { once: true });
-			await done;
-			return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: streamId } };
-		},
-	);
+		const signal = ctx.mcpReq.signal;
+		if (signal.aborted) sub.release();
+		else signal.addEventListener("abort", () => sub.release(), { once: true });
+		await done;
+		return { resultType: "complete", _meta: { [SUBSCRIPTION_ID_META]: streamId } };
+	}
 
-	server.setRequestHandler("events/poll", { params: eventsPollParamsSchema }, async (params) => {
+	async function handleEventsPoll(params: EventsPollParams): Promise<EventsHandlerResult> {
 		const eventArgs = validateSubscription(params.name, params.arguments, "poll");
 		await assertAccess(eventArgs);
 
@@ -559,7 +566,7 @@ export function createTelegramServer(
 			hasMore,
 			nextPollMs: SERVER_NEXT_POLL_MS,
 		};
-	});
+	}
 
 	// ── Tools ────────────────────────────────────────────────────────────
 	const chatIdSchema = z

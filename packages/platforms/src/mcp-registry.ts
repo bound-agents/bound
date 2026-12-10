@@ -8,6 +8,7 @@ import {
 	histogram,
 	injectTraceContext,
 	type Logger,
+	mcpSdkOptions,
 	type StatusForwardPayload,
 	type TypedEventEmitter,
 } from "@bound/shared";
@@ -36,6 +37,7 @@ import {
 	type EventsNotificationMethod,
 	errorNotificationParamsSchema,
 	eventNotificationParamsSchema,
+	eventsClientExtension,
 	eventsListResultSchema,
 	eventsPollResultSchema,
 	heartbeatNotificationParamsSchema,
@@ -479,7 +481,8 @@ export class PlatformMcpRegistry {
 		const client = new Client(
 			{ name: `bound-platform-${name}`, version: "1.0.0" },
 			{
-				capabilities: { extensions: { [EVENTS_EXTENSION_ID]: {} } },
+				...mcpSdkOptions(this.deps.logger, { server: name }),
+				extensions: [eventsClientExtension()],
 				versionNegotiation: { mode: { pin: PLATFORM_MCP_PROTOCOL_VERSION } },
 			},
 		);

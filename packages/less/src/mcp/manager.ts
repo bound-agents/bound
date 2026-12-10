@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
+import { mcpSdkOptions } from "@bound/shared";
 import type {
 	GetPromptResult,
 	Prompt,
@@ -343,7 +344,10 @@ export class McpServerManager {
 	private createClient(config: McpServerConfig): Client {
 		const client = new Client(
 			{ name: "boundless", version: "0.0.1" },
-			{ capabilities: { roots: { listChanged: true }, elicitation: { form: {}, url: {} } } },
+			{
+				...mcpSdkOptions(this.logger, { server: config.name }),
+				capabilities: { roots: { listChanged: true }, elicitation: { form: {}, url: {} } },
+			},
 		);
 		const serverName = config.name;
 		client.setRequestHandler("roots/list", () => ({ roots: this.getRoots() }));

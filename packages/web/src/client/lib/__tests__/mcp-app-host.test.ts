@@ -3,7 +3,7 @@ import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/server";
 import {
 	callToolResultToContent,
-	MCP_APPS_HOST_CAPABILITIES,
+	MCP_APPS_HOST_EXTENSION,
 	MCP_UI_EXTENSION_ID,
 	McpAppHost,
 	mcpToolName,
@@ -68,13 +68,23 @@ describe("MCP Apps host capability negotiation", () => {
 		expect(MCP_UI_EXTENSION_ID).toBe("io.modelcontextprotocol/ui");
 	});
 
-	it("advertises the UI host capability under the extensions field", () => {
+	it("advertises the UI host capability through an SDK client extension", async () => {
 		// A server that gates UI bindings on capability negotiation (e.g.
 		// github-mcp-server's clientSupportsUI) only emits them when the client
-		// declares io.modelcontextprotocol/ui here at initialize.
-		const ext = (MCP_APPS_HOST_CAPABILITIES as { extensions?: Record<string, unknown> }).extensions;
-		expect(ext).toBeDefined();
-		expect(ext?.[MCP_UI_EXTENSION_ID]).toBeDefined();
+		// declares io.modelcontextprotocol/ui. The SDK 2.5 extension owns that
+		// entry, so a hand-written duplicate under capabilities fails construction.
+		expect(MCP_APPS_HOST_EXTENSION.id).toBe(MCP_UI_EXTENSION_ID);
+		const { Client } = await import("@modelcontextprotocol/client");
+		expect(
+			() =>
+				new Client(
+					{ name: "t", version: "1" },
+					{
+						capabilities: { extensions: { [MCP_UI_EXTENSION_ID]: {} } },
+						extensions: [MCP_APPS_HOST_EXTENSION],
+					},
+				),
+		).toThrow();
 	});
 });
 

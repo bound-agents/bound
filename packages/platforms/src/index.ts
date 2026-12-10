@@ -25,6 +25,7 @@ export { createTelegramServer } from "./connectors/telegram-server.js";
 export {
 	EVENTS_EXTENSION_ID,
 	EVENTS_NOTIFICATION_METHODS,
+	eventsClientExtension,
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
 export { PlatformLeaderElection } from "./leader-election.js";
