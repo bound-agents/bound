@@ -45,8 +45,41 @@ function stripLeadingTrivia(sql: string): string {
  * SQLite marks it non-readonly. The `=` and parenthesized setter forms are
  * rejected before this check runs.
  */
-const JOURNAL_MODE_INSPECTION =
-	/^PRAGMA\s+(?:[A-Za-z_]\w*\s*\.\s*)?journal_mode(?:\s+|--[^\n]*|\/\*[\s\S]*?\*\/|;)*$/i;
+const JOURNAL_MODE_HEAD = /^PRAGMA\s+(?:[A-Za-z_]\w*\s*\.\s*)?journal_mode/i;
+const JM_BOUNDARY = 1;
+const JM_DASH = 2;
+const JM_LINE = 4;
+const JM_SLASH = 8;
+const JM_BLOCK = 16;
+const JM_STAR = 32;
+
+function isJournalModeTriviaTail(s: string): boolean {
+	let st = JM_BOUNDARY;
+	for (const c of s) {
+		let next = 0;
+		if (st & (JM_BOUNDARY | JM_LINE)) {
+			if (c === ";" || /\s/.test(c)) next |= JM_BOUNDARY;
+			else if (c === "-") next |= JM_DASH;
+			else if (c === "/") next |= JM_SLASH;
+		}
+		if (st & JM_LINE && c !== "\n") next |= JM_LINE;
+		if (st & JM_DASH && c === "-") next |= JM_LINE;
+		if (st & JM_SLASH && c === "*") next |= JM_BLOCK;
+		if (st & JM_BLOCK) {
+			next |= JM_BLOCK;
+			if (c === "*") next |= JM_STAR;
+		}
+		if (st & JM_STAR && c === "/") next |= JM_BOUNDARY;
+		if (next === 0) return false;
+		st = next;
+	}
+	return (st & (JM_BOUNDARY | JM_LINE)) !== 0;
+}
+
+function isJournalModeInspection(sql: string): boolean {
+	const head = JOURNAL_MODE_HEAD.exec(sql);
+	return head !== null && isJournalModeTriviaTail(sql.slice(head[0].length));
+}
 
 const PRAGMA_CALL = /^PRAGMA\s+(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)\s*\(/i;
 
@@ -84,7 +117,7 @@ function validateStatement(stmt: Statement, sql: string): Validation {
 			message: "only read-only queries and read-only PRAGMAs that return rows are allowed",
 		};
 	}
-	if (!stmt.readonly && !JOURNAL_MODE_INSPECTION.test(compiled)) {
+	if (!stmt.readonly && !isJournalModeInspection(compiled)) {
 		return { ok: false, message: "statement is not read-only" };
 	}
 	return { ok: true };
