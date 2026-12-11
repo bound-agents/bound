@@ -16,6 +16,7 @@ import {
 	createDaemonRolloverNoticeWatcher,
 	deliverRolloverNotice,
 	type RolloverNoticeDeliveryContext,
+	threadAwaitsClient,
 } from "../rollover-notice";
 
 const NOW = "2026-12-10T08:00:00.000Z";
@@ -175,5 +176,28 @@ describe("deliverRolloverNotice (#577)", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("threadAwaitsClient (#606)", () => {
+	it("is true only for a live boundless thread with no client session", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		const insert = (id: string, iface: string) =>
+			db.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, created_at, last_message_at, modified_at, deleted) VALUES (?, 'u', ?, 'host', 0, 't', NULL, ?, ?, ?, 0)",
+				[id, iface, NOW, NOW, NOW],
+			);
+		insert("b", "boundless");
+		insert("w", "web");
+		expect(threadAwaitsClient(db, "b")).toBe(true);
+		expect(threadAwaitsClient(db, "w")).toBe(false);
+		expect(threadAwaitsClient(db, "missing")).toBe(false);
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, deleted, modified_at) VALUES ('s', 'c', 'b', 'site', ?, 0, ?)",
+			[NOW, NOW],
+		);
+		expect(threadAwaitsClient(db, "b")).toBe(false);
+		db.close();
 	});
 });

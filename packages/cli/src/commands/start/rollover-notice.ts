@@ -3,7 +3,11 @@
 
 import type { Database } from "bun:sqlite";
 import { routeNotificationWakeup } from "@bound/agent";
-import { findLiveThreadById, findThreadAgentIdById } from "@bound/core";
+import {
+	findLiveThreadById,
+	findThreadAgentIdById,
+	listClientSessionSiteIdsByThreadId,
+} from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { daemonRolloverOutcomePath, readOutcomeJson } from "../service/daemon-control.js";
 import {
@@ -76,6 +80,16 @@ export function deliverRolloverNotice(
 	return { delivered: true };
 }
 
+/**
+ * True when `threadId` is a live `boundless` thread with no attached client
+ * session yet (#606): its client tools arrive only once boundless reattaches.
+ */
+export function threadAwaitsClient(db: Database, threadId: string): boolean {
+	const thread = findLiveThreadById(db, threadId);
+	if (thread?.interface !== "boundless") return false;
+	return listClientSessionSiteIdsByThreadId(db, threadId).length === 0;
+}
+
 /** The production watcher over `<dataDir>`'s handoff and outcome files. */
 export function createDaemonRolloverNoticeWatcher(
 	ctx: RolloverNoticeDeliveryContext & {
@@ -91,6 +105,7 @@ export function createDaemonRolloverNoticeWatcher(
 		writeHandoff: (handoff) => writeHandoffFile(handoffFile, handoff),
 		readOutcome: () => readOutcomeJson(outcomeFile),
 		deliver: (notice) => deliverRolloverNotice(ctx, notice),
+		awaitingClient: (threadId) => threadAwaitsClient(ctx.db, threadId),
 		commit: ctx.commit,
 		now: () => new Date(),
 		log: ctx.log,

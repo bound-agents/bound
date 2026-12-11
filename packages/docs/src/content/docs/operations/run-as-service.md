@@ -92,14 +92,22 @@ one pass, run [`bound doctor`](/bound/operations/cli/#bound-doctor).
 ```bash
 bound service restart     # the daemon stops gracefully and the supervisor respawns it
 bound service stop        # stop until the next login (macOS) or boot (Linux and Windows)
+bound service start       # start the installed service again
 bound service uninstall   # stop and remove the service
 ```
 
-`bound service stop` leaves the service installed. To start it again before the next boot, run
-`systemctl --user start bound.service` on Linux, or `sc.exe start Bound` from an elevated terminal
-on Windows. On Windows, `stop` and `uninstall` require an elevated Administrator terminal; `restart`
+`bound service stop` leaves the service installed. `bound service start` starts it again without
+waiting for the next login or boot. It also recovers a service whose daemon failed to boot: with no
+running daemon there is nothing for `restart` to signal, so use `start` instead. `start` refuses
+when a daemon or supervisor is already running; use `restart` for those. On Windows, `stop`,
+`start`, and `uninstall` require an elevated Administrator terminal; `restart`
 works without elevation. `bound service uninstall` keeps `service.env` unless `--purge-env` is
 passed, and on Linux it never disables lingering because other user services may depend on it.
+
+On macOS, the service runs as a standard-priority process, so the system does not throttle its
+CPU, disk, or timers while it serves boundless and the web UI. A plist written by an older Bound
+keeps its old settings until you run `bound service install` again, which rewrites the plist and
+reloads the service.
 
 ### Graceful restarts drain in-flight work
 
@@ -142,8 +150,10 @@ The upgrade runs these steps in order and stops at the first failure:
 3. Check the new binary against a copy of the live database, so a release that cannot start on
    this database fails before the service is touched.
 4. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.
-5. Restart the daemon under the supervisor and wait until the new daemon has stayed up for 10
-   seconds.
+5. Restart the daemon under the supervisor, wait until the new daemon has stayed up for 10
+   seconds, then wait up to two minutes for its web server to answer `GET /api/status`. The
+   address comes from `WEB_PORT` and `WEB_BIND_HOST` in `service.env`, defaulting to
+   `localhost:3001`.
 
 A failure before the replacement leaves the installed binaries and the running service untouched.
 A failure after it restores the previous binaries automatically, restarts the daemon on them, and

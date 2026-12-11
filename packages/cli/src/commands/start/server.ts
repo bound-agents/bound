@@ -398,6 +398,20 @@ export function resolveDelegationMessageId(
 	return { delegationMessageId, insertedMessageIds };
 }
 
+/**
+ * Opens a local turn's boundary and injects its claimed notifications.
+ * `turnStartAt` is captured BEFORE the injection (#610): the post-turn
+ * `runIntrospectResponseStamp` looks for `introspect_id` on developer rows
+ * created at or after `turnStartAt`, so a boundary taken after injection
+ * misses every synchronous `notify` request and its caller times out.
+ */
+export function injectTurnNotifications(
+	params: ResolveDelegationMessageIdParams,
+): ResolveDelegationMessageIdResult & { turnStartAt: string } {
+	const turnStartAt = new Date().toISOString();
+	return { turnStartAt, ...resolveDelegationMessageId(params) };
+}
+
 export interface ServerResult {
 	webServer: Awaited<ReturnType<typeof createWebServer>> | null;
 	syncServer: Awaited<ReturnType<typeof createSyncServer>> | null;
@@ -1088,7 +1102,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Inject notification context as developer-role messages so the
 						// agent can see and respond to non-user events (task completions,
 						// etc.). The rows must exist before local assembly.
-						resolveDelegationMessageId({
+						// The turn boundary is captured inside, before injection, so the
+						// introspect stamp after the loop sees the injected rows (#610).
+						const { turnStartAt } = injectTurnNotifications({
 							db: appContext.db,
 							siteId: appContext.siteId,
 							hostName: appContext.hostName,
@@ -1181,9 +1197,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								tokens: 0,
 								detail: null,
 							});
-
-							// Capture turn boundary for metrics recording and context tracking.
-							const turnStartAt = new Date().toISOString();
 
 							const tracer = getTracer();
 							const rootSpan = tracer.startSpan(

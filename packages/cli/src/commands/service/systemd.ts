@@ -182,6 +182,10 @@ export function createSystemdManager(ctx: ManagerContext): ServiceManager {
 			return runChecked(systemctl("stop", SYSTEMD_UNIT));
 		},
 
+		start(): Promise<Result<void, string>> {
+			return runChecked(systemctl("start", SYSTEMD_UNIT));
+		},
+
 		async status(): Promise<ServiceStatus> {
 			const installed = existsSync(unitPath);
 			const result = await ctx.runner.run(

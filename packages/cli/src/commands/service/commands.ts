@@ -1,4 +1,4 @@
-// `bound service install|uninstall|status|stop`: the per-user service around
+// `bound service install|uninstall|status|stop|start`: the per-user service around
 // `bound supervise`. The unit carries only HOME and PATH; everything else the
 // daemon needs (API keys, tokens) goes to `<data_dir>/service.env` at 0600.
 
@@ -310,12 +310,65 @@ export async function runServiceStop(overrides: Partial<ServiceCommandDeps> = {}
 	return 0;
 }
 
-/** One parsed `bound service install|uninstall|status|stop|preflight|upgrade` (restart has its own module). */
+/**
+ * `bound service start` (#594): starts the installed unit without rewriting
+ * it. A failed boot leaves no daemon PID, so `bound service restart` cannot
+ * recover it; this can. Refuses when a daemon or supervisor is already alive
+ * so it never stacks a second instance on the data directory.
+ */
+export async function runServiceStart(
+	args: { readonly configDir: string },
+	overrides: Partial<ServiceCommandDeps> = {},
+): Promise<number> {
+	const deps = resolveDeps(overrides);
+	const mgr = manager(deps);
+	if (!mgr) return 1;
+	if ((await readInstalledUnit(mgr)) === null) {
+		deps.io.error(
+			`no ${mgr.kind} service installed at ${mgr.unitPath}; run \`bound service install\` first`,
+		);
+		return 1;
+	}
+	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
+	const pid = readPid(paths.pidFile);
+	if (pid !== null && isPidAlive(pid, deps.kill)) {
+		deps.io.error(
+			`a daemon is already running (pid ${pid} in ${paths.pidFile}); use \`bound service restart\` instead`,
+		);
+		return 1;
+	}
+	const state = readSupervisorState(paths.stateFile);
+	if (state && isPidAlive(state.supervisorPid, deps.kill)) {
+		deps.io.error(
+			`a supervisor is already running (pid ${state.supervisorPid} in ${paths.stateFile}); use \`bound service restart\` instead`,
+		);
+		return 1;
+	}
+	const status = await mgr.status();
+	if (status.active) {
+		deps.io.error(
+			`the ${mgr.kind} service is already active (${status.detail}); use \`bound service restart\` instead`,
+		);
+		return 1;
+	}
+	const started = await mgr.start();
+	if (!started.ok) {
+		deps.io.error(`${mgr.kind} start failed: ${started.error}`);
+		return 1;
+	}
+	deps.io.log(
+		`Started the ${mgr.kind} service. \`bound service status\` shows the daemon once it is up; supervisor log: ${paths.serviceLog}`,
+	);
+	return 0;
+}
+
+/** One parsed `bound service install|uninstall|status|stop|start|preflight|upgrade` (restart has its own module). */
 export type ServiceCommandArgs =
 	| { readonly command: "install"; readonly args: ServiceInstallArgs }
 	| { readonly command: "uninstall"; readonly args: ServiceUninstallArgs }
 	| { readonly command: "status"; readonly args: { readonly configDir: string } }
 	| { readonly command: "stop"; readonly args: Record<string, never> }
+	| { readonly command: "start"; readonly args: { readonly configDir: string } }
 	| { readonly command: "preflight"; readonly args: ServicePreflightArgs }
 	| { readonly command: "upgrade"; readonly args: ServiceUpgradeArgs };
 
@@ -333,6 +386,8 @@ export function runServiceCommand(
 			return runServiceStatus(parsed.args, overrides);
 		case "stop":
 			return runServiceStop(overrides);
+		case "start":
+			return runServiceStart(parsed.args, overrides);
 		case "preflight":
 			return runServicePreflight(parsed.args, { io: overrides.io ?? defaultCliIO() });
 		case "upgrade":

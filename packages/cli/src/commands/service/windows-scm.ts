@@ -253,6 +253,11 @@ export function createWindowsScmManager(
 			return stopIfRunning();
 		},
 
+		async start(): Promise<Result<void, string>> {
+			const started = await sc(["start", SERVICE_NAME]);
+			return started.ok ? ok(undefined) : started;
+		},
+
 		async status(): Promise<ServiceStatus> {
 			const result = await run(["sc.exe", "queryex", SERVICE_NAME]);
 			if (result.code !== 0) {

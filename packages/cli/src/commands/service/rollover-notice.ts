@@ -47,6 +47,12 @@ export type RolloverDelivery =
 /** Longest a handoff waits for its outcome before it is dropped. */
 const ROLLOVER_NOTICE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const ROLLOVER_NOTICE_POLL_INTERVAL_MS = 2_000;
+/**
+ * How long after the outcome a thread whose client has not reattached waits
+ * before the wakeup runs anyway (#606). A `boundless` thread woken at boot
+ * would otherwise run headless, without the client's tools.
+ */
+const ROLLOVER_CLIENT_GRACE_MS = 60_000;
 
 /** Writes `handoff` via a same-directory rename, so a reader never sees half a file. */
 export function writeHandoffFile(path: string, handoff: RolloverHandoff): void {
@@ -128,6 +134,12 @@ export interface RolloverNoticeDeps {
 	readOutcome: () => DaemonRolloverOutcome | null;
 	/** Wakes the recorded thread, or says why it cannot be woken. */
 	deliver: (notice: RolloverNotice) => RolloverDelivery;
+	/**
+	 * True while the thread expects a client (a `boundless` thread) that has
+	 * not reattached yet; delivery waits for it up to the client grace window.
+	 * Absent: deliver as soon as the outcome is recorded.
+	 */
+	awaitingClient?: (threadId: string) => boolean;
 	/** This daemon's commit. */
 	commit: () => string;
 	now: () => Date;
@@ -147,8 +159,10 @@ export function checkRolloverNotice(
 	deps: Pick<
 		RolloverNoticeDeps,
 		"readHandoff" | "writeHandoff" | "readOutcome" | "deliver" | "commit" | "now" | "log"
-	>,
+	> &
+		Pick<RolloverNoticeDeps, "awaitingClient">,
 	timeoutMs: number = ROLLOVER_NOTICE_TIMEOUT_MS,
+	clientGraceMs: number = ROLLOVER_CLIENT_GRACE_MS,
 ): RolloverNoticeStep {
 	const handoff = deps.readHandoff();
 	if (!handoff || handoff.handled_at !== null) return "idle";
@@ -175,6 +189,17 @@ export function checkRolloverNotice(
 			return "handled";
 		}
 		return "pending";
+	}
+
+	if (deps.awaitingClient?.(handoff.thread_id)) {
+		// The grace window runs from the outcome, which the upgrade writes once
+		// the new daemon answers HTTP, so a reattaching client has a full window.
+		const finished = Date.parse(outcome.finished_at);
+		const graceStart = Number.isNaN(finished) ? Date.parse(handoff.started_at) : finished;
+		if (!Number.isNaN(graceStart) && now.getTime() - graceStart < clientGraceMs) return "pending";
+		deps.log("info", "[daemon] Rollover notice: no client reattached; delivering anyway", {
+			threadId: handoff.thread_id,
+		});
 	}
 
 	const commit = deps.commit();
@@ -222,10 +247,11 @@ export interface RolloverNoticeWatcher {
  */
 export function createRolloverNoticeWatcher(
 	deps: RolloverNoticeDeps,
-	options: { pollIntervalMs?: number; timeoutMs?: number } = {},
+	options: { pollIntervalMs?: number; timeoutMs?: number; clientGraceMs?: number } = {},
 ): RolloverNoticeWatcher {
 	const pollIntervalMs = options.pollIntervalMs ?? ROLLOVER_NOTICE_POLL_INTERVAL_MS;
 	const timeoutMs = options.timeoutMs ?? ROLLOVER_NOTICE_TIMEOUT_MS;
+	const clientGraceMs = options.clientGraceMs ?? ROLLOVER_CLIENT_GRACE_MS;
 	let timer: unknown = null;
 	let stopped = false;
 
@@ -234,7 +260,7 @@ export function createRolloverNoticeWatcher(
 		if (stopped) return;
 		let step: RolloverNoticeStep;
 		try {
-			step = checkRolloverNotice(deps, timeoutMs);
+			step = checkRolloverNotice(deps, timeoutMs, clientGraceMs);
 		} catch (error) {
 			deps.log("warn", "[daemon] Rollover notice check failed", {
 				error: error instanceof Error ? error.message : String(error),

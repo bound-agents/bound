@@ -57,7 +57,8 @@ describe("renderLaunchdPlist", () => {
 		expect(plist).toMatch(
 			/<key>StandardErrorPath<\/key>\s*<string>\/Users\/kara\/bound\/data\/service.log<\/string>/,
 		);
-		expect(plist).toMatch(/<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+		expect(plist).toMatch(/<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
+		expect(plist).not.toContain("<string>Background</string>");
 	});
 
 	it("XML-escapes interpolated paths and round-trips them", () => {

@@ -46,7 +46,7 @@ COMMANDS:
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
   supervise   Run the daemon under the restart supervisor (used by service units)
-  service     Manage the per-user Bound service (install, uninstall, status, stop, restart, upgrade)
+  service     Manage the per-user Bound service (install, uninstall, status, stop, start, restart, upgrade)
   doctor      Run read-only health and configuration checks
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
@@ -87,6 +87,7 @@ OPTIONS:
   bound service uninstall           Stop and remove the unit (--purge-env also deletes service.env)
   bound service status              Show manager, supervisor, and daemon state (exit 0 active, 3 inactive, 1 not installed)
   bound service stop                Stop the service until the next login or boot
+  bound service start               Start the installed service (refuses when a daemon is already running)
   bound service restart             Restart a supervised daemon in place (waits for the respawn)
   bound service restart --no-wait   Send the restart request and return immediately
   bound service upgrade             Install the latest release: verify SHA256SUMS, preflight a DB copy,
@@ -403,6 +404,16 @@ function buildServiceCommands(action: ServiceAction) {
 			exitWith(this, await action(this, { command: "stop", args: {} }));
 		},
 	});
+	const start = buildCommand({
+		docs: {
+			brief: "Start the installed per-user service; refuses when a daemon is already running",
+		},
+		parameters: { flags: { configDir: configDirFlag } },
+		async func(this: CliContext, flags: { configDir: string }) {
+			const args = { configDir: resolve(flags.configDir) };
+			exitWith(this, await action(this, { command: "start", args }));
+		},
+	});
 	const preflight = buildCommand({
 		docs: {
 			brief: "Load the config and open a database at the current schema, then exit (no servers)",
@@ -518,7 +529,7 @@ function buildServiceCommands(action: ServiceAction) {
 			exitWith(this, await action(this, { command: "upgrade", args }));
 		},
 	});
-	return { install, uninstall, status, stop, preflight, upgrade };
+	return { install, uninstall, status, stop, start, preflight, upgrade };
 }
 
 const serviceCommands = buildServiceCommands(async (ctx, parsed) => {

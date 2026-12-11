@@ -75,8 +75,10 @@ export function renderLaunchdPlist(paths: ServicePaths, env: UnitEnv): string {
 		`\t${str(paths.serviceLog)}`,
 		"\t<key>StandardErrorPath</key>",
 		`\t${str(paths.serviceLog)}`,
+		// Standard, not Background: Background applies PRIO_DARWIN_BG CPU, I/O,
+		// and timer throttling, which stalls the HTTP/WS server (#608).
 		"\t<key>ProcessType</key>",
-		`\t${str("Background")}`,
+		`\t${str("Standard")}`,
 		"</dict>",
 		"</plist>",
 		"",
@@ -134,6 +136,20 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 
 		async stop(): Promise<Result<void, string>> {
 			const argv = launchctl("kill", "SIGTERM", target);
+			const result = await ctx.runner.run(argv);
+			return result.code === 0 ? ok(undefined) : err(commandFailure(argv, result));
+		},
+
+		async start(): Promise<Result<void, string>> {
+			// A stopped or crashed agent can be unloaded; bootstrap loads it again
+			// (RunAtLoad starts it). A loaded one starts with kickstart.
+			const loaded = await ctx.runner.run(launchctl("print", target));
+			if (loaded.code !== 0) {
+				const argv = launchctl("bootstrap", domain, unitPath);
+				const result = await ctx.runner.run(argv);
+				if (result.code !== 0) return err(commandFailure(argv, result));
+			}
+			const argv = launchctl("kickstart", target);
 			const result = await ctx.runner.run(argv);
 			return result.code === 0 ? ok(undefined) : err(commandFailure(argv, result));
 		},

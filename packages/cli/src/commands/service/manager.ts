@@ -69,6 +69,8 @@ export interface ServiceManager {
 	): Promise<Result<string[], string>>;
 	uninstall(): Promise<Result<void, string>>;
 	stop(): Promise<Result<void, string>>;
+	/** Starts the installed unit without rewriting it (`bound service start`, #594). */
+	start(): Promise<Result<void, string>>;
 	status(): Promise<ServiceStatus>;
 }
 

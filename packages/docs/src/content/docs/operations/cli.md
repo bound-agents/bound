@@ -172,6 +172,7 @@ bound service install [--config-dir DIR] [--env KEY[=VALUE]]... [--env-file FILE
 bound service uninstall [--config-dir DIR] [--purge-env]
 bound service status [--config-dir DIR]
 bound service stop
+bound service start [--config-dir DIR]
 bound service restart [--config-dir DIR] [--no-wait]
 bound service upgrade [--config-dir DIR] [--version TAG] [--repo OWNER/REPO] [--readiness-timeout MS] [--local PATH]
 bound service preflight [--config-dir DIR] --db-path FILE
@@ -183,6 +184,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | `uninstall` | Stops and removes the unit or Windows service. Keeps `service.env` unless `--purge-env` is set. |
 | `status` | Prints the manager state, supervisor record, and whether the daemon PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux and Windows). |
+| `start` | Starts the installed service, including one whose daemon failed to boot and left no PID for `restart` to signal. Exits `1` without starting anything when the daemon in `bound.pid`, the supervisor, or the service manager already reports it running. |
 | `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
 | `upgrade` | Downloads a release (or reads a local build with `--local`), verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
 | `preflight` | Loads `<data_dir>/service.env`, validates the configuration, and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
@@ -219,8 +221,9 @@ Notes on `upgrade`:
 - Before the swap, the new binary runs `bound service preflight` against a temporary copy of
   `<data_dir>/bound.db`. A failed preflight cleans up the staged files and exits `1` without
   restarting.
-- After the restart, the new daemon must stay up for 10 seconds. If it crashes, stops, times out,
-  or hits a restart loop, `upgrade` restores the `.prev` binaries, restarts the daemon on them, and
+- After the restart, the new daemon must stay up for 10 seconds and then answer `GET /api/status`
+  within two minutes. If it crashes, stops, times out, hits a restart loop, or never answers,
+  `upgrade` restores the `.prev` binaries, restarts the daemon on them, and
   exits `1`.
 
 `preflight` writes to the database it opens. Point `--db-path` at a copy, never the live
@@ -230,7 +233,7 @@ Unit locations:
 
 | Platform | Unit | Commands used |
 | --- | --- | --- |
-| macOS | `~/Library/LaunchAgents/dev.bound.agent.plist` | `launchctl bootstrap`, `bootout`, `kill`, `print` |
+| macOS | `~/Library/LaunchAgents/dev.bound.agent.plist` | `launchctl bootstrap`, `bootout`, `kickstart`, `kill`, `print` |
 | Linux | `~/.config/systemd/user/bound.service` | `systemctl --user`, `loginctl enable-linger` |
 | Windows | `HKLM\SYSTEM\CurrentControlSet\Services\Bound` | `sc.exe`, `icacls` |
 
@@ -238,7 +241,7 @@ On Linux, `install` runs `loginctl enable-linger` so the service runs without a 
 a refusal prints a warning and the install still succeeds. `--no-linger` skips it, and
 `uninstall` never disables linger.
 
-On Windows, `install`, `uninstall`, and `stop` require an elevated Administrator terminal; `status`
+On Windows, `install`, `uninstall`, `stop`, and `start` require an elevated Administrator terminal; `status`
 and `restart` work without elevation.
 
 Supervisor and manager output goes to `<data_dir>/service.log`. The daemon's own log stays at

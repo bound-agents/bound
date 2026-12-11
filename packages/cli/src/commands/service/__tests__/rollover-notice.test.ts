@@ -291,3 +291,44 @@ describe("rollover completion notice (#577)", () => {
 		expect(text).toContain("bound 0.0.300 is installed");
 	});
 });
+
+describe("rollover notice client grace (#606)", () => {
+	it("waits for a boundless client to reattach within the grace window", () => {
+		const h = harness({ handoff: handoff(), outcome: outcome() });
+		let attached = false;
+		const deps = { ...h.deps, awaitingClient: () => !attached };
+		// 60s after the 08:05 outcome: still inside the default grace window.
+		h.clock.now = Date.parse("2026-12-10T08:05:30.000Z");
+		expect(checkRolloverNotice(deps)).toBe("pending");
+		expect(h.delivered).toEqual([]);
+		attached = true;
+		expect(checkRolloverNotice(deps)).toBe("handled");
+		expect(h.delivered).toHaveLength(1);
+		expect(h.stored.handoff?.disposition).toBe("delivered");
+	});
+
+	it("delivers anyway once the grace window passes with no client", () => {
+		const h = harness({ handoff: handoff(), outcome: outcome() });
+		const deps = { ...h.deps, awaitingClient: () => true };
+		h.clock.now = Date.parse("2026-12-10T08:05:10.000Z");
+		expect(checkRolloverNotice(deps, undefined, 5_000)).toBe("handled");
+		expect(h.delivered).toHaveLength(1);
+		expect(h.logs.some((l) => l.message.includes("no client reattached"))).toBe(true);
+	});
+
+	it("the watcher keeps polling through the grace window", () => {
+		const h = harness({ handoff: handoff(), outcome: outcome() });
+		let attached = false;
+		h.clock.now = Date.parse("2026-12-10T08:05:01.000Z");
+		const watcher = createRolloverNoticeWatcher(
+			{ ...h.deps, awaitingClient: () => !attached },
+			{ pollIntervalMs: 50 },
+		);
+		watcher.start();
+		expect(h.delivered).toEqual([]);
+		attached = true;
+		h.fire();
+		expect(h.delivered).toHaveLength(1);
+		watcher.stop();
+	});
+});

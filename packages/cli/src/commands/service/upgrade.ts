@@ -11,7 +11,8 @@
 //      mapped pages change (on macOS, AMFI kills a process whose signed pages
 //      change under it).
 //   6. Restart the supervised daemon and watch supervisor.json until it has run
-//      the new binary for a stability window. Any failure renames the `.prev`
+//      the new binary for a stability window, then wait for its web server to
+//      answer GET /api/status. Any failure renames the `.prev`
 //      copies back and restarts again.
 //
 // `--local <path>` replaces steps 1-2: the binaries come from a build output
@@ -52,6 +53,10 @@ const SIBLINGS = ["boundctl", "boundless"] as const;
 
 const DEFAULT_STABILITY_MS = 10_000;
 const DEFAULT_POLL_MS = 250;
+/** How long the new daemon may take to answer `GET /api/status` after the stability window. */
+const DEFAULT_HTTP_READY_MS = 120_000;
+/** Per-request bound on one `/api/status` probe. */
+const HTTP_PROBE_TIMEOUT_MS = 2_000;
 
 export interface ServiceUpgradeArgs {
 	readonly configDir: string;
@@ -119,6 +124,16 @@ export interface ServiceUpgradeDeps {
 	pollIntervalMs: number;
 	/** How long the new daemon must stay up after the restart. */
 	stabilityMs: number;
+	/**
+	 * How long the new daemon may take, after the stability window, to answer
+	 * `GET /api/status` (#606). A daemon that stays alive but never listens
+	 * fails the upgrade.
+	 */
+	httpReadyMs: number;
+	/** One bounded `GET`: the HTTP status, or null when nothing answered. */
+	probeStatus: (url: string, timeoutMs: number) => Promise<number | null>;
+	/** Environment the daemon's web port and bind host fall back to when service.env omits them. */
+	env: Record<string, string | undefined>;
 	/** Best-effort removal of the macOS download quarantine attribute. */
 	clearQuarantine: (path: string) => Promise<void>;
 }
@@ -189,6 +204,34 @@ async function clearQuarantineWithXattr(path: string): Promise<void> {
 	await bunCommandRunner.run(["xattr", "-d", "com.apple.quarantine", path]);
 }
 
+async function probeStatusWithFetch(url: string, timeoutMs: number): Promise<number | null> {
+	try {
+		const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+		await response.body?.cancel();
+		return response.status;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * `GET /api/status` on the daemon's web server: `WEB_PORT` / `WEB_BIND_HOST`
+ * from service.env, then from `env`, else `localhost:3001` (the daemon's own
+ * defaults). A wildcard bind host is probed over loopback.
+ */
+export function daemonStatusUrl(
+	serviceEnv: ReadonlyMap<string, string>,
+	env: Record<string, string | undefined>,
+): string {
+	const pick = (key: string) => serviceEnv.get(key) || env[key] || undefined;
+	const port = pick("WEB_PORT") ?? "3001";
+	let host = pick("WEB_BIND_HOST") ?? "localhost";
+	if (host === "0.0.0.0") host = "127.0.0.1";
+	else if (host === "::" || host === "[::]") host = "[::1]";
+	else if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+	return `http://${host}:${port}/api/status`;
+}
+
 function restartWithServiceRestart(io: CliIO) {
 	return (paths: ServicePaths, timeoutMs: number) =>
 		runServiceRestart({ paths, wait: true }, { io, timeoutMs });
@@ -211,6 +254,9 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		now: Date.now,
 		pollIntervalMs: DEFAULT_POLL_MS,
 		stabilityMs: DEFAULT_STABILITY_MS,
+		httpReadyMs: DEFAULT_HTTP_READY_MS,
+		probeStatus: probeStatusWithFetch,
+		env: process.env,
 		clearQuarantine: clearQuarantineWithXattr,
 		...overrides,
 	};
@@ -667,6 +713,41 @@ async function verifyStable(
 	}
 }
 
+/**
+ * After the stability window (#606): polls `GET /api/status` until the new
+ * daemon answers 2xx, while `child` stays the live daemon. A slow boot that
+ * outlasts the stability window passes once it listens; a daemon that never
+ * listens within `httpReadyMs` fails the upgrade and triggers the rollback.
+ */
+async function waitForHttpReady(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	child: number,
+): Promise<Result<string, string>> {
+	const serviceEnv = readServiceEnvFile(paths.envFile);
+	const url = daemonStatusUrl(serviceEnv.ok ? serviceEnv.value : new Map(), deps.env);
+	const deadline = deps.now() + deps.httpReadyMs;
+	let last = "no response";
+	for (;;) {
+		const status = await deps.probeStatus(url, HTTP_PROBE_TIMEOUT_MS);
+		if (status !== null && status >= 200 && status < 300) return ok(url);
+		last = status === null ? "no response" : `HTTP ${status}`;
+		const state = readSupervisorState(paths.stateFile);
+		if (state && state.childPid !== child) {
+			return err(`the daemon respawned again (pid ${child} -> ${state.childPid ?? "none"})`);
+		}
+		if (!isAlive(deps.kill, child)) {
+			return err(`the new daemon (pid ${child}) exited before ${url} answered`);
+		}
+		if (deps.now() >= deadline) {
+			return err(
+				`the new daemon (pid ${child}) did not answer ${url} within ${deps.httpReadyMs}ms (last: ${last})`,
+			);
+		}
+		await deps.sleep(deps.pollIntervalMs);
+	}
+}
+
 /** What `--outcome-file` records for the staged-rollout reconciler (#344). */
 export interface UpgradeOutcome {
 	version: string;
@@ -983,5 +1064,8 @@ async function restartAndVerify(
 	const stable = await verifyStable(deps, paths, before.childPid ?? -1);
 	if (!stable.ok) return stable.error;
 	deps.io.log(`Daemon pid ${stable.value} stayed up for ${deps.stabilityMs}ms.`);
+	const ready = await waitForHttpReady(deps, paths, stable.value);
+	if (!ready.ok) return ready.error;
+	deps.io.log(`Daemon pid ${stable.value} answers ${ready.value}.`);
 	return null;
 }

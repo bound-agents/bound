@@ -22,6 +22,7 @@ import { runServicePreflight } from "../preflight";
 import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "../restart";
 import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
 import {
+	daemonStatusUrl,
 	parseSha256Sums,
 	readinessTimeoutWarning,
 	releaseTarget,
@@ -217,6 +218,9 @@ function deps(overrides: Partial<ServiceUpgradeDeps> = {}): Partial<ServiceUpgra
 		now: steppingClock(),
 		pollIntervalMs: 100,
 		stabilityMs: 500,
+		httpReadyMs: 1_000,
+		probeStatus: async () => 200,
+		env: {},
 		clearQuarantine: async () => {},
 		...overrides,
 	};
@@ -619,6 +623,34 @@ describe("runServiceUpgrade database preflight", () => {
 	it("preflights against a fresh database when none exists yet", async () => {
 		expect(await runServiceUpgrade(args(), deps())).toBe(0);
 		expect(preflightCalls).toHaveLength(1);
+	});
+
+	it("#606: waits past the stability window for a slow boot to answer /api/status", async () => {
+		const probed: string[] = [];
+		let calls = 0;
+		const probeStatus: ServiceUpgradeDeps["probeStatus"] = async (url) => {
+			probed.push(url);
+			calls += 1;
+			// Not listening for several polls after the 500ms stability window ends.
+			return calls < 5 ? null : 200;
+		};
+		expect(await runServiceUpgrade(args(), deps({ probeStatus, env: { WEB_PORT: "3999" } }))).toBe(
+			0,
+		);
+		expect(calls).toBe(5);
+		expect(probed[0]).toBe("http://localhost:3999/api/status");
+		expect(restarts).toBe(1);
+		expect(logs.join("\n")).toContain("answers http://localhost:3999/api/status");
+	});
+
+	it("#606: rolls back when the new daemon stays alive but never listens", async () => {
+		const probeStatus: ServiceUpgradeDeps["probeStatus"] = async () => null;
+		expect(await runServiceUpgrade(args(), deps({ probeStatus }))).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain("did not answer http://localhost:3001/api/status within 1000ms");
+		expect(message).toContain("rolling back");
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(2);
 	});
 
 	it("removes the staged files when the live database cannot be opened", async () => {
@@ -1301,5 +1333,20 @@ describe("runServiceUpgrade --local", () => {
 				"Rolled back to the previous binaries and restarted the daemon.",
 			);
 		});
+	});
+});
+
+describe("daemonStatusUrl", () => {
+	it("prefers service.env, then the environment, then localhost:3001", () => {
+		expect(daemonStatusUrl(new Map(), {})).toBe("http://localhost:3001/api/status");
+		expect(daemonStatusUrl(new Map([["WEB_PORT", "4000"]]), { WEB_PORT: "5000" })).toBe(
+			"http://localhost:4000/api/status",
+		);
+		expect(daemonStatusUrl(new Map(), { WEB_BIND_HOST: "0.0.0.0" })).toBe(
+			"http://127.0.0.1:3001/api/status",
+		);
+		expect(daemonStatusUrl(new Map([["WEB_BIND_HOST", "::"]]), {})).toBe(
+			"http://[::1]:3001/api/status",
+		);
 	});
 });

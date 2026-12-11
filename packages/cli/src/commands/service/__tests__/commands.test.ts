@@ -15,6 +15,7 @@ import type { CliIO } from "../../../lib/cli-app";
 import {
 	runServiceCommand,
 	runServiceInstall,
+	runServiceStart,
 	runServiceStatus,
 	runServiceStop,
 	runServiceUninstall,
@@ -419,6 +420,66 @@ describe("runServiceStop", () => {
 		const runner = mockRunner({ "systemctl --user stop": { code: 5, stderr: "not loaded" } });
 		expect(await runServiceStop(deps("linux", runner))).toBe(1);
 		expect(errors.join("\n")).toContain("systemd stop failed");
+	});
+});
+
+describe("runServiceStart", () => {
+	const inactive = { "systemctl --user show": { stdout: "ActiveState=inactive\n" } };
+
+	it("starts an installed systemd unit when no daemon is running", async () => {
+		await runServiceInstall(installArgs(), deps("linux"));
+		const runner = mockRunner(inactive);
+		expect(await runServiceStart({ configDir }, deps("linux", runner))).toBe(0);
+		expect(runner.calls.at(-1)).toEqual(["systemctl", "--user", "start", "bound.service"]);
+		expect(logs.join("\n")).toContain("Started the systemd service");
+	});
+
+	it("bootstraps an unloaded launchd agent, then kickstarts it", async () => {
+		await runServiceInstall(installArgs(), deps("darwin"));
+		const runner = mockRunner({ "launchctl print": { code: 113, stderr: "not found" } });
+		expect(await runServiceStart({ configDir }, deps("darwin", runner))).toBe(0);
+		expect(runner.calls.slice(-2)).toEqual([
+			["launchctl", "bootstrap", "gui/501", plistPath()],
+			["launchctl", "kickstart", "gui/501/dev.bound.agent"],
+		]);
+	});
+
+	it("refuses when a live daemon PID file exists", async () => {
+		await runServiceInstall(installArgs(), deps("linux"));
+		writeFileSync(join(dataDir, "bound.pid"), "4242\n");
+		const runner = mockRunner(inactive);
+		expect(await runServiceStart({ configDir }, deps("linux", runner))).toBe(1);
+		expect(errors.join("\n")).toContain("already running (pid 4242");
+		expect(runner.calls.some((c) => c.includes("start"))).toBe(false);
+	});
+
+	it("ignores a stale PID file and refuses an already-active unit", async () => {
+		await runServiceInstall(installArgs(), deps("linux"));
+		writeFileSync(join(dataDir, "bound.pid"), "4242\n");
+		const dead = () => {
+			throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+		};
+		expect(
+			await runServiceStart({ configDir }, deps("linux", mockRunner(inactive), { kill: dead })),
+		).toBe(0);
+
+		const active = mockRunner({
+			"systemctl --user show": { stdout: "ActiveState=active\nSubState=running\n" },
+		});
+		expect(await runServiceStart({ configDir }, deps("linux", active, { kill: dead }))).toBe(1);
+		expect(errors.join("\n")).toContain("already active");
+	});
+
+	it("fails when not installed and when the manager fails", async () => {
+		expect(await runServiceStart({ configDir }, deps("linux"))).toBe(1);
+		expect(errors.join("\n")).toContain("no systemd service installed");
+		await runServiceInstall(installArgs(), deps("linux"));
+		const runner = mockRunner({
+			...inactive,
+			"systemctl --user start": { code: 1, stderr: "Job failed" },
+		});
+		expect(await runServiceStart({ configDir }, deps("linux", runner))).toBe(1);
+		expect(errors.join("\n")).toContain("systemd start failed");
 	});
 });
 

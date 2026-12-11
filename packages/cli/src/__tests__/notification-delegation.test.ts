@@ -24,6 +24,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runIntrospectResponseStamp } from "@bound/agent";
 import {
 	applySchema,
 	claimPending,
@@ -32,7 +33,7 @@ import {
 	enqueueNotification,
 } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { resolveDelegationMessageId } from "../commands/start/server";
+import { injectTurnNotifications, resolveDelegationMessageId } from "../commands/start/server";
 
 describe("Notification delegation message_id invariant", () => {
 	let tmpDir: string;
@@ -182,5 +183,45 @@ describe("Notification delegation message_id invariant", () => {
 		// Delegation should forward the user message ID — the actual turn trigger
 		// — rather than the injected notification.
 		expect(delegationMessageId).toBe(userMsgId);
+	});
+
+	it("#610: a synchronous notify injected at turn start gets its reply stamped", async () => {
+		const threadId = createThread();
+		const correlationId = randomUUID();
+		enqueueNotification(db, threadId, {
+			type: "introspect",
+			correlation_id: correlationId,
+			source_thread: "caller",
+			content: "are you there?",
+		});
+		const claimed = claimPending(db, threadId, siteId);
+
+		const { turnStartAt, insertedMessageIds } = injectTurnNotifications({
+			db,
+			siteId,
+			hostName,
+			threadId,
+			claimed,
+		});
+		expect(insertedMessageIds).toHaveLength(1);
+		const injected = db
+			.query("SELECT created_at FROM messages WHERE id = ?")
+			.get(insertedMessageIds[0] ?? "") as { created_at: string };
+		expect(injected.created_at >= turnStartAt).toBe(true);
+
+		// The turn's assistant reply.
+		const replyId = randomUUID();
+		const replyAt = new Date(Date.now() + 1).toISOString();
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, 'assistant', 'yes', NULL, NULL, ?, ?, ?, 0)",
+			[replyId, threadId, replyAt, replyAt, hostName],
+		);
+
+		await runIntrospectResponseStamp({ db, siteId, threadId, turnStartAt });
+
+		const reply = db.query("SELECT metadata FROM messages WHERE id = ?").get(replyId) as {
+			metadata: string | null;
+		};
+		expect(JSON.parse(reply.metadata ?? "{}").introspect_response_id).toBe(correlationId);
 	});
 });
