@@ -23,6 +23,7 @@ import {
 import type { StatusForwardPayload, Thread, TypedEventEmitter } from "@bound/shared";
 import { createLogger, NON_USER_FACING_INTERFACES } from "@bound/shared";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 
 const logger = createLogger("@bound/web", "threads-routes");
 
@@ -83,13 +84,18 @@ export function createThreadsRoutes(
 					limit = parsed;
 				}
 
-				const threads = listThreadsDirectory(db, {
-					userId: webUserId,
-					includeEmpty,
-					beforeTs,
-					beforeId,
-					limit,
-				});
+				const threads = traceApiStep(
+					"web.api.threads.list",
+					() =>
+						listThreadsDirectory(db, {
+							userId: webUserId,
+							includeEmpty,
+							beforeTs,
+							beforeId,
+							limit,
+						}),
+					{ "bound.web.threads.include_empty": includeEmpty },
+				);
 
 				// Decorate each thread with `active` using the same logic as the
 				// per-thread /status endpoint: local loop, running task, or a
@@ -122,10 +128,12 @@ export function createThreadsRoutes(
 				// the cursor/limit window, exposed via X-Total-Count so the UI can
 				// render an accurate "N threads" total even while paginating. The
 				// JSON body stays a bare array, preserving the existing contract.
-				const totalRow = countThreadsDirectory(db, {
-					userId: webUserId,
-					includeEmpty,
-				});
+				const totalRow = traceApiStep("web.api.threads.count", () =>
+					countThreadsDirectory(db, {
+						userId: webUserId,
+						includeEmpty,
+					}),
+				);
 				c.header("X-Total-Count", String(totalRow?.total ?? enriched.length));
 
 				return c.json(enriched);
@@ -276,15 +284,19 @@ export function createThreadsRoutes(
 					);
 				}
 
-				return c.json({
-					...thread,
-					attachedSessionHosts: getAttachedSessionHostLabels(db, id),
-					userDisplayName: findUserDisplayNameById(db, thread.user_id)?.display_name ?? null,
-					// #339: the main agent's configured name (null when unset), and, in an
-					// aux thread, the aux identity's name (retired identities still resolve).
-					agentName: loadAgentName(db),
-					auxAgentName: thread.agent_id ? (findAgentById(db, thread.agent_id)?.name ?? null) : null,
-				});
+				return c.json(
+					traceApiStep("web.api.threads.decorate", () => ({
+						...thread,
+						attachedSessionHosts: getAttachedSessionHostLabels(db, id),
+						userDisplayName: findUserDisplayNameById(db, thread.user_id)?.display_name ?? null,
+						// #339: the main agent's configured name (null when unset), and, in an
+						// aux thread, the aux identity's name (retired identities still resolve).
+						agentName: loadAgentName(db),
+						auxAgentName: thread.agent_id
+							? (findAgentById(db, thread.agent_id)?.name ?? null)
+							: null,
+					})),
+				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(
@@ -399,7 +411,9 @@ export function createThreadsRoutes(
 				// Whole-life spend for this thread and the aux-agent threads it directly
 				// spawned. SUM over zero rows is NULL — normalize to 0 so the client
 				// never has to distinguish "no turns yet" from "spent nothing".
-				const { total } = sumTurnCostByThreadAndDirectChildren(db, id);
+				const { total } = traceApiStep("web.api.threads.cost", () =>
+					sumTurnCostByThreadAndDirectChildren(db, id),
+				);
 
 				return c.json({ cost_usd: total ?? 0 });
 			} catch (error) {
@@ -418,7 +432,9 @@ export function createThreadsRoutes(
 			try {
 				const { id } = c.req.param();
 
-				const rows = listContextDebugTurnsByThread(db, id);
+				const rows = traceApiStep("web.api.threads.context_debug", () =>
+					listContextDebugTurnsByThread(db, id),
+				);
 
 				const result = rows
 					.map((row) => {

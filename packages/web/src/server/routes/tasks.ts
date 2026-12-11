@@ -10,6 +10,7 @@ import {
 } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 import { extractDisplayName, extractSchedule } from "../lib/task-display";
 
 interface TaskWithComputed extends Task {
@@ -55,10 +56,14 @@ export function createTasksRoutes(db: Database) {
 			try {
 				const status = c.req.query("status");
 
-				const tasks = listActiveTasks(db, status);
-				const hostMap = buildHostMap(db);
-				const enrichedTasks: TaskWithComputed[] = tasks.map((task) =>
-					enrichTask(task, hostMap, db),
+				const tasks = traceApiStep("web.api.tasks.list", () => listActiveTasks(db, status));
+				const enrichedTasks: TaskWithComputed[] = traceApiStep(
+					"web.api.tasks.enrich",
+					() => {
+						const hostMap = buildHostMap(db);
+						return tasks.map((task) => enrichTask(task, hostMap, db));
+					},
+					{ "bound.web.tasks.count": tasks.length },
 				);
 
 				return c.json(enrichedTasks);

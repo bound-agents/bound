@@ -10,6 +10,7 @@ import {
 } from "@bound/core";
 import type { Message } from "@bound/shared";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 
 export function createMessagesRoutes(db: Database) {
 	const app = new Hono()
@@ -19,7 +20,9 @@ export function createMessagesRoutes(db: Database) {
 				const { threadId } = c.req.param();
 				const limitParam = c.req.query("limit");
 
-				const thread = findLiveThreadById(db, threadId);
+				const thread = traceApiStep("web.api.threads.lookup", () =>
+					findLiveThreadById(db, threadId),
+				);
 
 				if (!thread) {
 					return c.json(
@@ -30,14 +33,18 @@ export function createMessagesRoutes(db: Database) {
 					);
 				}
 
-				let messages: Message[];
-				if (limitParam) {
-					const limit = Math.max(1, Math.min(Number.parseInt(limitParam, 10) || 1000, 10000));
-					// Fetch the newest N messages, then return in chronological order
-					messages = listLiveMessagesByThreadNewestFirst(db, threadId, limit);
-				} else {
-					messages = listMessagesByThread(db, threadId);
-				}
+				const limit = limitParam
+					? Math.max(1, Math.min(Number.parseInt(limitParam, 10) || 1000, 10000))
+					: null;
+				const messages: Message[] = traceApiStep(
+					"web.api.messages.list",
+					() =>
+						limit !== null
+							? // Fetch the newest N messages, then return in chronological order
+								listLiveMessagesByThreadNewestFirst(db, threadId, limit)
+							: listMessagesByThread(db, threadId),
+					{ "bound.web.messages.limited": limit !== null },
+				);
 
 				return c.json(messages);
 			} catch (error) {
@@ -128,11 +135,16 @@ export function createMessagesRoutes(db: Database) {
 		.get("/:threadId/provenance", (c) => {
 			try {
 				const { threadId } = c.req.param();
-				const thread = findLiveThreadById(db, threadId);
+				const thread = traceApiStep("web.api.threads.lookup", () =>
+					findLiveThreadById(db, threadId),
+				);
 				if (!thread) {
 					return c.json({ error: "Thread not found" }, 404);
 				}
-				const turns = listTurnsByThread(db, threadId).map((t) => {
+				const turnRows = traceApiStep("web.api.messages.provenance", () =>
+					listTurnsByThread(db, threadId),
+				);
+				const turns = turnRows.map((t) => {
 					let attempts: unknown = null;
 					if (t.cost_breakdown) {
 						try {

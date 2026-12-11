@@ -18,6 +18,7 @@ import {
 } from "@bound/shared";
 import { validateAttachment } from "@bound/shared/attachment-media";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 
 /** MIME type prefixes and exact types considered text (not binary). */
 const TEXT_MIME_PREFIXES = ["text/"];
@@ -181,7 +182,7 @@ export function createFilesRoutes(db: Database, operatorUserId = "default_web_us
 
 		.get("/", (c) => {
 			try {
-				const files = listFilesActiveByCreatedDesc(db);
+				const files = traceApiStep("web.api.files.list", () => listFilesActiveByCreatedDesc(db));
 
 				// Strip content field from each file in response
 				const filesWithoutContent = files.map((file) => {

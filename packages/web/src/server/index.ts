@@ -11,6 +11,7 @@ import type {
 import { Hono } from "hono";
 import { serveStatic } from "hono/bun";
 import { decodeAssetContent } from "./embedded-assets-codec";
+import { apiTracingMiddleware } from "./lib/api-tracing";
 import { hasLoopbackHostHeader } from "./lib/loopback";
 import { type ModelsConfig, mountRoutes, type RoutesConfig, registerRoutes } from "./routes/index";
 
@@ -107,6 +108,10 @@ export async function createWebApp(
 			return next();
 		});
 	}
+
+	// One SERVER span per /api/* request, named by route template (#605). Mounted
+	// ahead of the Host-header guard so rejected requests are traced too.
+	app.use("/api/*", apiTracingMiddleware());
 
 	app.use("*", async (c, next) => {
 		if (!hasLoopbackHostHeader(c.req.header("host"))) {

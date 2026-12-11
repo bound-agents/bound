@@ -29,6 +29,7 @@ import {
 	type TypedEventEmitter,
 } from "@bound/shared";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 import type {
 	EmitToolCancel,
 	ForceSyncReconnect,
@@ -114,17 +115,24 @@ export function createStatusRoutes(
 				// #430: expand each host's synced sync_crypto advertisement into
 				// flat fields. Null means the host advertised nothing (sync not
 				// configured, or a build that predates the column).
-				const hosts = listHostsOrderedByName(db).map((host) => {
-					const crypto = parseSyncCryptoStatus(host.sync_crypto);
-					return {
-						...host,
-						crypto_suite: crypto?.suite ?? null,
-						psk_peers: crypto?.pskPeers ?? null,
-					};
-				});
+				const hosts = traceApiStep("web.api.status.network.hosts", () =>
+					listHostsOrderedByName(db).map((host) => {
+						const crypto = parseSyncCryptoStatus(host.sync_crypto);
+						return {
+							...host,
+							crypto_suite: crypto?.suite ?? null,
+							psk_peers: crypto?.pskPeers ?? null,
+						};
+					}),
+				);
 
-				const syncState = listSyncState(db);
-				const clientSessions = listLiveClientSessionConnections(db);
+				const { syncState, clientSessions } = traceApiStep(
+					"web.api.status.network.sync_state",
+					() => ({
+						syncState: listSyncState(db),
+						clientSessions: listLiveClientSessionConnections(db),
+					}),
+				);
 				const localSiteId = getSiteId(db);
 
 				// Determine hub: if we have a sync_state peer, that's our hub (spoke mode).
@@ -174,7 +182,7 @@ export function createStatusRoutes(
 					if (!logicalByModelId.has(raw.id)) logicalByModelId.set(raw.id, logical);
 				}
 			}
-			const supply = collectSupply(db);
+			const supply = traceApiStep("web.api.status.models.supply", () => collectSupply(db));
 			const drainedIds = new Set(listDrainedRouteIds(db));
 			const named = [...supply].map(([logical, routes]) => ({
 				logical_model: logical,

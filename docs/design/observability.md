@@ -69,7 +69,7 @@ Every span is stamped at creation with the executing host's `site_id` on the `bo
 | `bound.agent-loop` | `agent.handle-message` and `tool.dispatch` (`HandleMessageTracker`), `agent-loop.hydrate-fs`, `agent-loop.assemble-context`, `agent-loop.fs-persist`, `llm-driver.chat` (local inference with `time-to-first-token` and `completion` events), `tool.execute` (non-client tools, plus a short dispatch span for `background: true` calls) carrying `tool.name`, `tool.kind`, `tool.background`, size attributes, and UTF-8 `tool.result_bytes` — never argument or result content |
 | `bound.context-assembly` | `context.history.prepare`, `context.contextualize`, `context.budget` — exported only for slow (≥500 ms) or failed assemblies |
 | `bound.llm` | `llm.provider.request` per physical provider stream attempt (including empty-completion retries; captures `context.active()` before entering the lazy `async function*` generator so attempts stay parented under `loop.turn`) |
-| `bound.web` | `web.handle-message`, `webhook.delivery`, `sync.websocket.connection`, plus conditional client-tool boundary spans (`client-tool.session-host.handoff`, `client-tool.result.receive` — emitted only on error, trace-carrier/trace-data presence, or ≥100 ms slow paths) |
+| `bound.web` | `web.handle-message`, `webhook.delivery`, `sync.websocket.connection`, one `SERVER` span per `/api/*` request (see [Web API request spans](#web-api-request-spans)), plus conditional client-tool boundary spans (`client-tool.session-host.handoff`, `client-tool.result.receive` — emitted only on error, trace-carrier/trace-data presence, or ≥100 ms slow paths) |
 | `bound.scheduler` | `scheduler.execute-task` root span per scheduled task run; startup summary recovery uses `bound.cli` (`startup.summary-recovery`, `startup.summary-extraction`) |
 | `bound.relay` / `bound.relay-hub` | `relay.request.receive` per claimed `durable_work` request, relayed MCP sub-spans (`relay.tool_call.mcp.list_tools`, `relay.tool_call.registry`, `relay.tool_call.mcp.call_tool`, `relay.tool_call.response.persist`), `relay.run-local-thread-loop` for local platform-intake loops, and `relay.hub-inference` → `llm.provider.request` on `bound.relay-hub` |
 | `bound.yard` | `yard.run` (root and nested runs linked by `yard.trace_id`) and `yard.effect` per dispatched tool, `infer()`, or `aux()` effect |
@@ -79,6 +79,36 @@ Every span is stamped at creation with the executing host's `site_id` on the `bo
 | `@modelcontextprotocol/client` / `@modelcontextprotocol/server` | MCP SDK spans per request and notification (except `notifications/message`), plus `mcp.client.operation.duration` / `mcp.server.operation.duration` histograms. Every Bound-constructed `Client` / `McpServer` passes `mcpSdkOptions()` (`@bound/shared`), which sets `openTelemetry` only while `initTelemetry()` owns a provider, so a host with telemetry off sends unchanged MCP messages. When on, W3C trace context (and baggage, if the propagator writes it) rides `params._meta` to MCP peers, including third-party servers. |
 
 OTLP operational metrics mirror these boundaries: loop/turn/tool/scheduler counters and duration histograms (`@bound/loop`, `@bound/agent`), physical LLM attempt/retry/TTFT/duration/token/cost instruments (`@bound/llm`), outbox transaction counters (`@bound/core`), sync handshake/drain/backfill/WebSocket connection instruments (`@bound/sync`, `@bound/web`), platform leadership/MCP/RSS/check metrics (`@bound/platforms`), sandbox command metrics (`@bound/sandbox`), and client HTTP/WS/boundless operation metrics (`@bound/client`, `@bound/less`).
+
+### Web API request spans
+
+`apiTracingMiddleware()` (`packages/web/src/server/lib/api-tracing.ts`) is mounted on `/api/*` in `createWebApp()` ahead of the loopback Host-header guard, so rejected requests are traced too. Each request opens one `SERVER` span on `bound.web`:
+
+- **Name:** `<METHOD> <route template>` (e.g. `GET /api/threads/:threadId/messages`) once Hono resolves the responding handler. Requests no concrete route answers (404 fallthrough, or a wildcard middleware responding itself) keep the bare `<METHOD>` name. Raw IDs never appear in span names.
+- **Attributes:** `http.request.method`, `http.route` (template, only when resolved), `http.response.status_code`, and `url.path` (raw path, span-only).
+- **Status:** `ERROR` on any 5xx response. A handler exception that Hono routes through `onError` also records an `exception` event with the error message as the status message. 4xx responses leave status `UNSET`.
+- **Parent:** an incoming W3C `traceparent` (and `tracestate`) header continues the caller's trace through `extractTraceContext()`; otherwise the span is a root.
+
+Handlers behind page navigation wrap their DB and aggregation steps in `traceApiStep(name, fn, attributes?)` child spans (sync or promise-returning; throws and rejections record an exception and `ERROR` status). Current step spans:
+
+| Endpoint | Step spans |
+|----------|------------|
+| `GET /api/threads` | `web.api.threads.list` (`bound.web.threads.include_empty`), `web.api.threads.count` |
+| `GET /api/threads/:id` | `web.api.threads.decorate` |
+| `GET /api/threads/:id/cost` | `web.api.threads.cost` |
+| `GET /api/threads/:id/context-debug` | `web.api.threads.context_debug` |
+| `GET /api/threads/:threadId/messages` | `web.api.threads.lookup`, `web.api.messages.list` (`bound.web.messages.limited`) |
+| `GET /api/threads/:threadId/provenance` | `web.api.threads.lookup`, `web.api.messages.provenance` |
+| `GET /api/memory/graph` | `web.api.memory.graph.nodes`, `web.api.memory.graph.edges` |
+| `GET /api/memory/meta`, `/entries`, `/entry` | `web.api.memory.meta`, `web.api.memory.entries`, `web.api.memory.entry` |
+| `GET /api/tasks` | `web.api.tasks.list`, `web.api.tasks.enrich` (`bound.web.tasks.count`) |
+| `GET /api/status/network` | `web.api.status.network.hosts`, `web.api.status.network.sync_state` |
+| `GET /api/status/models` | `web.api.status.models.supply` |
+| `GET /api/mcp/servers` | `web.api.mcp.servers.hosts` |
+| `GET /api/mcp/tool-calls` | `web.api.mcp.tool_calls.count` |
+| `GET /api/files` | `web.api.files.list` |
+
+Slow navigation shows up as a long `SERVER` span. If one step span dominates it, the backend step is the stall; a short `SERVER` span points at the frontend or the network instead.
 
 ### Context assembly phase spans
 

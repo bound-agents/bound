@@ -11,6 +11,7 @@ import {
 } from "@bound/core";
 import { isBuiltinMcpServerName } from "@bound/shared";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 import { createMcpBmsRoutes, type McpBmsRoutesDeps } from "./mcp-bms";
 import { createMcpRemoteRoutes, type McpRemoteRoutesDeps } from "./mcp-remote";
 
@@ -50,7 +51,11 @@ export function createMcpRoutes(
 		 */
 		.get("/tool-calls", (c) => {
 			try {
-				return c.json({ counts: countMcpToolCalls(db, listKnownMcpServerNames(db)) });
+				return c.json({
+					counts: traceApiStep("web.api.mcp.tool_calls.count", () =>
+						countMcpToolCalls(db, listKnownMcpServerNames(db)),
+					),
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Failed to count MCP tool calls", details: message }, 500);
@@ -141,11 +146,13 @@ export function createMcpRoutes(
 		 */
 		.get("/servers", (c) => {
 			try {
-				const rows = db
-					.query(
-						"SELECT site_id, host_name, online_at, mcp_servers, mcp_tool_annotations, mcp_capabilities FROM hosts WHERE deleted = 0 ORDER BY host_name",
-					)
-					.all() as Array<{
+				const rows = traceApiStep("web.api.mcp.servers.hosts", () =>
+					db
+						.query(
+							"SELECT site_id, host_name, online_at, mcp_servers, mcp_tool_annotations, mcp_capabilities FROM hosts WHERE deleted = 0 ORDER BY host_name",
+						)
+						.all(),
+				) as Array<{
 					site_id: string;
 					host_name: string;
 					online_at: string | null;

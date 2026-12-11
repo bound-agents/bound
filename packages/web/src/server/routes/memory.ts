@@ -14,6 +14,7 @@ import {
 } from "@bound/agent";
 import { getSiteId } from "@bound/core";
 import { Hono } from "hono";
+import { traceApiStep } from "../lib/api-tracing";
 
 interface MemoryGraphNode {
 	key: string;
@@ -82,7 +83,9 @@ export function createMemoryRoutes(
 	const app = new Hono()
 		// GET /api/memory/meta?agent= — tiers, relations, namespaces, pinned budget.
 		.get("/meta", (c) => {
-			const result = getMemoryCurationMeta(db, c.req.query("agent"), limits());
+			const result = traceApiStep("web.api.memory.meta", () =>
+				getMemoryCurationMeta(db, c.req.query("agent"), limits()),
+			);
 			if (!result.ok) return c.json(curationFailure(result.error), result.error.status);
 			return c.json(result.value);
 		})
@@ -90,20 +93,24 @@ export function createMemoryRoutes(
 		.get("/entries", (c) => {
 			const limit = c.req.query("limit");
 			const offset = c.req.query("offset");
-			const result = listCuratedMemory(db, {
-				agent: c.req.query("agent"),
-				tier: c.req.query("tier") || undefined,
-				prefix: c.req.query("prefix") || undefined,
-				query: c.req.query("q") || undefined,
-				limit: limit ? Number(limit) : undefined,
-				offset: offset ? Number(offset) : undefined,
-			});
+			const result = traceApiStep("web.api.memory.entries", () =>
+				listCuratedMemory(db, {
+					agent: c.req.query("agent"),
+					tier: c.req.query("tier") || undefined,
+					prefix: c.req.query("prefix") || undefined,
+					query: c.req.query("q") || undefined,
+					limit: limit ? Number(limit) : undefined,
+					offset: offset ? Number(offset) : undefined,
+				}),
+			);
 			if (!result.ok) return c.json(curationFailure(result.error), result.error.status);
 			return c.json(result.value);
 		})
 		// GET /api/memory/entry?key=&agent= — body, metadata, and connected edges.
 		.get("/entry", (c) => {
-			const result = getCuratedMemory(db, c.req.query("key") ?? "", c.req.query("agent"));
+			const result = traceApiStep("web.api.memory.entry", () =>
+				getCuratedMemory(db, c.req.query("key") ?? "", c.req.query("agent")),
+			);
 			if (!result.ok) return c.json(curationFailure(result.error), result.error.status);
 			return c.json(result.value);
 		})
@@ -187,17 +194,19 @@ export function createMemoryRoutes(
 		.get("/graph", (c) => {
 			try {
 				// Query all non-deleted memories
-				const memoryRows = db
-					.query(
-						`
+				const memoryRows = traceApiStep("web.api.memory.graph.nodes", () =>
+					db
+						.query(
+							`
 				SELECT sm.id, sm.key, substr(sm.value, 1, ?) AS value, sm.tier, sm.source, sm.modified_at,
 					   t.title as source_thread_title, t.color as source_color
 				FROM semantic_memory sm
 				LEFT JOIN threads t ON sm.source = t.id AND t.deleted = 0
 				WHERE sm.deleted = 0 AND sm.agent_id IS NULL
 			`,
-					)
-					.all(GRAPH_VALUE_PREVIEW_CHARS) as Array<{
+						)
+						.all(GRAPH_VALUE_PREVIEW_CHARS),
+				) as Array<{
 					id: string;
 					key: string;
 					value: string;
@@ -209,15 +218,17 @@ export function createMemoryRoutes(
 				}>;
 
 				// Query all non-deleted edges
-				const edgeRows = db
-					.query(
-						`
+				const edgeRows = traceApiStep("web.api.memory.graph.edges", () =>
+					db
+						.query(
+							`
 				SELECT source_key, target_key, relation, modified_at
 				FROM memory_edges
 				WHERE deleted = 0 AND agent_id IS NULL
 			`,
-					)
-					.all() as Array<{
+						)
+						.all(),
+				) as Array<{
 					source_key: string;
 					target_key: string;
 					relation: string;
