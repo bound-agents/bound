@@ -15,7 +15,12 @@ import {
 	findCredentialById,
 	listClusterBmsMcpServers,
 	listClusterRemoteMcpServers,
+	listHostMcpInfo,
+	listHostSiteIdAndName,
 	listMcpDisabledServers,
+	listMcpLocalServerInventories,
+	publishMcpLocalServerInventory,
+	retireOrphanedMcpAuthChallenges,
 } from "@bound/core";
 import {
 	builtinMcpServerEntries,
@@ -265,45 +270,108 @@ export function localMcpServerNames(appContext: Pick<AppContext, "optionalConfig
 	return new Set(local?.ok ? (local.value as McpConfig).servers.map((s) => s.name) : []);
 }
 
+/** Names declared by a cluster source: remote registrations and BMS-jailed rows. */
+function clusterDeclaredMcpServerNames(db: Database): Set<string> {
+	const names = new Set<string>();
+	for (const { server } of listClusterRemoteMcpServers(db)) names.add(server.name);
+	for (const { server } of listClusterBmsMcpServers(db)) names.add(server.name);
+	return names;
+}
+
+function parseServerList(value: string | null): string[] {
+	if (!value) return [];
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return Array.isArray(parsed)
+			? parsed.filter((name): name is string => typeof name === "string")
+			: [];
+	} catch {
+		return [];
+	}
+}
+
 /**
- * Prune the on/off toggles of servers dropped from this host's local
- * `mcp.json` (#557). A name that left `previousLocal` and is not declared by a
- * cluster registration, a BMS-jailed row, or a built-in has no remaining
- * source, so its `mcp.disabled_server:<name>` row is tombstoned. Disabled
- * servers advertise nowhere, so this host only prunes names it saw leave its
- * own config. Returns the pruned names.
+ * Reconcile the on/off toggles against every source that declares a server
+ * (#557, #585). First publishes this host's local `mcp.json` names as its
+ * `mcp.local_servers:<site_id>` inventory, so other hosts see a switched-off
+ * server it still declares. A toggle is pruned once no source declares its
+ * name: no cluster registration, BMS-jailed row, built-in, published host
+ * inventory, or advertised `hosts.mcp_servers` entry.
+ *
+ * A stale or offline host keeps its last inventory, so its servers stay
+ * declared. A live host that has published no inventory could still declare
+ * any name, so while one exists this host only prunes names it saw leave its
+ * own `mcp.json` (`previousLocal`) and that no known source declares. That
+ * covers removals made while the daemon was stopped (the inventory still
+ * lists them on restart) and removals on another host's `mcp.json` (that
+ * host's inventory write triggers a reload here). Returns the pruned names.
  */
-export function pruneRemovedLocalMcpServerToggles(
+export function reconcileMcpServerToggles(
 	appContext: Pick<AppContext, "db" | "optionalConfig" | "logger" | "siteId">,
 	previousLocal: ReadonlySet<string>,
 ): string[] {
+	const { db, siteId, logger } = appContext;
 	const current = localMcpServerNames(appContext);
-	const removed = [...previousLocal].filter((name) => !current.has(name));
-	if (removed.length === 0) return [];
-	const stillDeclared = new Set<string>();
+	let declared: Set<string>;
+	let fullInventory: boolean;
 	try {
-		for (const { server } of listClusterRemoteMcpServers(appContext.db)) {
-			stillDeclared.add(server.name);
+		publishMcpLocalServerInventory(db, siteId, current);
+		declared = clusterDeclaredMcpServerNames(db);
+		const inventories = listMcpLocalServerInventories(db);
+		for (const names of inventories.values()) for (const name of names) declared.add(name);
+		for (const host of listHostMcpInfo(db)) {
+			for (const name of parseServerList(host.mcp_servers)) declared.add(name);
 		}
-		for (const { server } of listClusterBmsMcpServers(appContext.db))
-			stillDeclared.add(server.name);
+		fullInventory = listHostSiteIdAndName(db).every((host) => inventories.has(host.site_id));
 	} catch (error) {
-		appContext.logger.warn("[mcp] skipping MCP toggle pruning: cannot read cluster servers", {
+		logger.warn("[mcp] skipping MCP toggle pruning: cannot read MCP server sources", {
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return [];
 	}
+	const candidates = fullInventory
+		? [...listMcpDisabledServers(db)]
+		: [...previousLocal].filter((name) => !current.has(name));
 	const pruned: string[] = [];
-	for (const name of removed) {
-		if (stillDeclared.has(name) || isBuiltinMcpServerName(name)) continue;
-		if (clearMcpServerToggle(appContext.db, name, appContext.siteId)) pruned.push(name);
+	for (const name of candidates) {
+		if (declared.has(name) || isBuiltinMcpServerName(name)) continue;
+		if (clearMcpServerToggle(db, name, siteId)) pruned.push(name);
 	}
 	if (pruned.length > 0) {
-		appContext.logger.info("[mcp] pruned toggles of servers removed from mcp.json", {
-			servers: pruned,
-		});
+		logger.info("[mcp] pruned toggles of servers no source declares", { servers: pruned });
 	}
 	return pruned;
+}
+
+/**
+ * Retire this host's `pending` / `failed` OAuth challenges for servers it no
+ * longer declares (#609): no local `mcp.json` entry, cluster registration,
+ * BMS-jailed row, or built-in. Runs on every reload, so a challenge raised in
+ * a boot window before a removal arrived self-heals once catch-up delivers
+ * the tombstone. A disabled server still counts as declared: switching it off
+ * keeps its config, so its authorization state stays. Returns the retired
+ * server names.
+ */
+export function retireOrphanedLocalMcpAuthChallenges(
+	appContext: Pick<AppContext, "db" | "optionalConfig" | "logger" | "siteId">,
+): string[] {
+	const { db, siteId, logger } = appContext;
+	let retired: string[];
+	try {
+		const declared = clusterDeclaredMcpServerNames(db);
+		for (const name of localMcpServerNames(appContext)) declared.add(name);
+		for (const entry of builtinMcpServerEntries()) declared.add(entry.name);
+		retired = retireOrphanedMcpAuthChallenges(db, siteId, declared, siteId);
+	} catch (error) {
+		logger.warn("[mcp] skipping orphaned MCP auth challenge cleanup", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return [];
+	}
+	if (retired.length > 0) {
+		logger.info("[mcp] retired auth challenges of removed MCP servers", { servers: retired });
+	}
+	return retired;
 }
 
 /** The in-memory `bms` server entry for one stored `mcp.bms:<name>` row. */

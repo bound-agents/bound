@@ -5,7 +5,11 @@ import {
 	type AppContext,
 	applySchema,
 	deleteClusterRemoteMcpServer,
+	findChallengeById,
 	listMcpDisabledServers,
+	listMcpLocalServerInventories,
+	publishMcpLocalServerInventory,
+	raiseChallenge,
 	setChangelogEventBus,
 	setMcpServerEnabled,
 	upsertClusterRemoteMcpServer,
@@ -22,8 +26,9 @@ import {
 	type EffectiveMcpCredentialReader,
 	findParkedClusterOAuthServers,
 	localMcpServerNames,
-	pruneRemovedLocalMcpServerToggles,
+	reconcileMcpServerToggles,
 	resolveEffectiveMcpConfig as resolveWithBuiltins,
+	retireOrphanedLocalMcpAuthChallenges,
 	subscribeMcpConfigSources,
 } from "../effective-mcp-config";
 import { reloadMcpServers } from "../mcp";
@@ -560,8 +565,16 @@ describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => 
 	});
 });
 
-describe("pruneRemovedLocalMcpServerToggles (#557)", () => {
-	const withSite = (local: McpConfig["servers"] | null) => ({ ...ctx(local), siteId: SITE });
+describe("reconcileMcpServerToggles (#557, #585)", () => {
+	const withSite = (local: McpConfig["servers"] | null, siteId = SITE) => ({
+		...ctx(local),
+		siteId,
+	});
+	const seedHost = (siteId: string, mcpServers: string[] | null = null) =>
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, version, modified_at, deleted, mcp_servers) VALUES (?, ?, '1', ?, 0, ?)",
+			[siteId, siteId, new Date().toISOString(), mcpServers ? JSON.stringify(mcpServers) : null],
+		);
 
 	it("tombstones the toggle of a server dropped from mcp.json", () => {
 		setMcpServerEnabled(db, "pdf", false, SITE);
@@ -572,12 +585,13 @@ describe("pruneRemovedLocalMcpServerToggles (#557)", () => {
 				{ name: "kept", transport: "stdio", command: "k" },
 			]),
 		);
-		const pruned = pruneRemovedLocalMcpServerToggles(
+		const pruned = reconcileMcpServerToggles(
 			withSite([{ name: "kept", transport: "stdio", command: "k" }]),
 			previous,
 		);
 		expect(pruned).toEqual(["pdf"]);
 		expect([...listMcpDisabledServers(db)]).toEqual(["kept"]);
+		expect([...(listMcpLocalServerInventories(db).get(SITE) ?? [])]).toEqual(["kept"]);
 	});
 
 	it("keeps the toggle while a cluster registration still declares the name", () => {
@@ -587,8 +601,110 @@ describe("pruneRemovedLocalMcpServerToggles (#557)", () => {
 			SITE,
 		);
 		setMcpServerEnabled(db, "pdf", false, SITE);
-		const pruned = pruneRemovedLocalMcpServerToggles(withSite(null), new Set(["pdf"]));
+		const pruned = reconcileMcpServerToggles(withSite(null), new Set(["pdf"]));
 		expect(pruned).toEqual([]);
 		expect([...listMcpDisabledServers(db)]).toEqual(["pdf"]);
+	});
+
+	it("prunes a server removed from mcp.json while the daemon was stopped", () => {
+		seedHost(SITE);
+		const before = [{ name: "pdf", transport: "stdio" as const, command: "pdf-mcp" }];
+		reconcileMcpServerToggles(withSite(before), new Set());
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		// Restart: the in-memory previous set is empty, the edited mcp.json omits pdf.
+		const pruned = reconcileMcpServerToggles(withSite(null), new Set());
+		expect(pruned).toEqual(["pdf"]);
+		expect([...listMcpDisabledServers(db)]).toEqual([]);
+	});
+
+	it("prunes once another host drops the server from its mcp.json", () => {
+		seedHost(SITE);
+		seedHost("site-b");
+		const pdf = [{ name: "pdf", transport: "stdio" as const, command: "pdf-mcp" }];
+		reconcileMcpServerToggles(withSite(pdf, "site-b"), new Set());
+		setMcpServerEnabled(db, "pdf", false, "site-b");
+		// site-a still sees pdf in site-b's inventory and keeps the toggle.
+		expect(reconcileMcpServerToggles(withSite(null), new Set())).toEqual([]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["pdf"]);
+		// site-b drops pdf; its new inventory replicates and site-a's reload prunes.
+		publishMcpLocalServerInventory(db, "site-b", []);
+		expect(reconcileMcpServerToggles(withSite(null), new Set())).toEqual(["pdf"]);
+	});
+
+	it("keeps a stopped peer's declared server until its inventory changes", () => {
+		seedHost(SITE);
+		seedHost("site-b");
+		publishMcpLocalServerInventory(db, "site-b", ["pdf"]);
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		expect(reconcileMcpServerToggles(withSite(null), new Set(["pdf"]))).toEqual([]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["pdf"]);
+	});
+
+	it("falls back to local removals while a live host has published no inventory", () => {
+		seedHost(SITE);
+		seedHost("site-old");
+		setMcpServerEnabled(db, "theirs", false, SITE);
+		setMcpServerEnabled(db, "mine", false, SITE);
+		const pruned = reconcileMcpServerToggles(withSite(null), new Set(["mine"]));
+		expect(pruned).toEqual(["mine"]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["theirs"]);
+	});
+
+	it("treats names a host advertises in hosts.mcp_servers as declared", () => {
+		seedHost(SITE);
+		seedHost("site-b", ["live"]);
+		publishMcpLocalServerInventory(db, "site-b", []);
+		setMcpServerEnabled(db, "live", false, SITE);
+		expect(reconcileMcpServerToggles(withSite(null), new Set())).toEqual([]);
+	});
+});
+
+describe("retireOrphanedLocalMcpAuthChallenges (#609)", () => {
+	const withSite = (local: McpConfig["servers"] | null) => ({ ...ctx(local), siteId: SITE });
+	const raise = (serverName: string, owningSiteId = SITE) =>
+		raiseChallenge(
+			db,
+			{
+				serverName,
+				owningSiteId,
+				serverUrl: "https://x.test/mcp",
+				scopeDemand: "read",
+				grantedScopes: "",
+			},
+			owningSiteId,
+		);
+
+	it("retires this host's challenges for servers no source declares", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "remote", transport: "http", url: "https://r.test" },
+			SITE,
+		);
+		const local = raise("local");
+		const remote = raise("remote");
+		const gone = raise("gone");
+		const peer = raise("gone", "site-b");
+		setMcpServerEnabled(db, "local", false, SITE);
+		const retired = retireOrphanedLocalMcpAuthChallenges(
+			withSite([{ name: "local", transport: "http", url: "https://l.test" }]),
+		);
+		expect(retired).toEqual(["gone"]);
+		expect(findChallengeById(db, gone)).toBeNull();
+		expect(findChallengeById(db, local)).not.toBeNull();
+		expect(findChallengeById(db, remote)).not.toBeNull();
+		expect(findChallengeById(db, peer)).not.toBeNull();
+	});
+
+	it("self-heals a boot-window raise once the registration tombstone arrives", () => {
+		upsertClusterRemoteMcpServer(
+			db,
+			{ name: "remote", transport: "http", url: "https://r.test" },
+			SITE,
+		);
+		const id = raise("remote");
+		expect(retireOrphanedLocalMcpAuthChallenges(withSite(null))).toEqual([]);
+		deleteClusterRemoteMcpServer(db, "remote", "site-b");
+		expect(retireOrphanedLocalMcpAuthChallenges(withSite(null))).toEqual(["remote"]);
+		expect(findChallengeById(db, id)).toBeNull();
 	});
 });

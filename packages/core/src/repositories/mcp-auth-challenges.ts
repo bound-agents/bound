@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { BOUND_NAMESPACE, deterministicUUID, err, ok, type Result } from "@bound/shared";
-import { insertRow, updateRow } from "../change-log";
+import { insertRow, softDelete, updateRow } from "../change-log";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
@@ -264,4 +264,56 @@ export function markFailed(
 		siteId,
 	);
 	return ok(undefined);
+}
+
+/**
+ * Retire the live challenges of a removed MCP server (#609): tombstones every
+ * live row for `serverName` through the outbox so the removal replicates.
+ * Challenges carry no TTL, so without this a deleted server's demand would
+ * stay actionable forever. `keepOwners` lists owning sites that still declare
+ * the name (e.g. a local `mcp.json` entry shadowing a removed cluster
+ * registration); their rows stay. A later raise un-tombstones the row, so a
+ * retirement never blocks a fresh demand. Returns the retired row ids.
+ */
+export function retireMcpAuthChallengesForServer(
+	db: Database,
+	serverName: string,
+	siteId: string,
+	opts: { keepOwners?: ReadonlySet<string> } = {},
+): string[] {
+	const retired: string[] = [];
+	for (const row of findChallengesByServerName(db, serverName)) {
+		if (opts.keepOwners?.has(row.owning_site_id)) continue;
+		softDelete(db, "mcp_auth_challenges", row.id, siteId);
+		retired.push(row.id);
+	}
+	return retired;
+}
+
+/**
+ * Retire the `pending` / `failed` challenges `owningSiteId` raised for servers
+ * it no longer declares (#609). Self-heals rows raised in a boot window before
+ * a removal reached this host. Only the owner's own rows are touched, and only
+ * non-terminal ones. Returns the retired server names.
+ */
+export function retireOrphanedMcpAuthChallenges(
+	db: Database,
+	owningSiteId: string,
+	declared: ReadonlySet<string>,
+	siteId: string,
+): string[] {
+	const rows = getAll(
+		db,
+		selectChallenges()
+			.where("owning_site_id", "=", owningSiteId)
+			.where("status", "in", ["pending", "failed"])
+			.where("deleted", "=", 0),
+	);
+	const retired: string[] = [];
+	for (const row of rows) {
+		if (declared.has(row.server_name)) continue;
+		softDelete(db, "mcp_auth_challenges", row.id, siteId);
+		retired.push(row.server_name);
+	}
+	return retired;
 }

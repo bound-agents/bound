@@ -5,7 +5,9 @@ import {
 	clearMcpServerToggle,
 	isMcpServerDisabled,
 	listMcpDisabledServers,
+	listMcpLocalServerInventories,
 	pruneMcpServerToggles,
+	publishMcpLocalServerInventory,
 	setMcpServerEnabled,
 } from "../mcp-server-toggles";
 
@@ -26,6 +28,30 @@ const changeLogCount = (key: string): number =>
 			)
 			.get(key) as { n: number }
 	).n;
+
+describe("MCP local server inventories (#585)", () => {
+	it("publishes a host's names once and rewrites only on change", () => {
+		expect(publishMcpLocalServerInventory(db, SITE, ["b", "a", "a"])).toBe(true);
+		expect(publishMcpLocalServerInventory(db, SITE, ["a", "b"])).toBe(false);
+		expect(changeLogCount("mcp.local_servers:site-a")).toBe(1);
+		expect([...(listMcpLocalServerInventories(db).get(SITE) ?? [])]).toEqual(["a", "b"]);
+		expect(publishMcpLocalServerInventory(db, SITE, ["a"])).toBe(true);
+		expect(changeLogCount("mcp.local_servers:site-a")).toBe(2);
+		expect([...(listMcpLocalServerInventories(db).get(SITE) ?? [])]).toEqual(["a"]);
+	});
+
+	it("lists every host's inventory and skips unparseable rows", () => {
+		publishMcpLocalServerInventory(db, "site-b", []);
+		db.run(
+			"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('mcp.local_servers:site-c', 'nope', ?, 0)",
+			[new Date().toISOString()],
+		);
+		const inventories = listMcpLocalServerInventories(db);
+		expect([...inventories.keys()]).toEqual(["site-b"]);
+		expect(inventories.get("site-b")?.size).toBe(0);
+		expect([...listMcpDisabledServers(db)]).toEqual([]);
+	});
+});
 
 describe("MCP server toggles (#167)", () => {
 	it("reports every server enabled when no row exists", () => {

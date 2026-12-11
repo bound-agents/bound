@@ -7,10 +7,13 @@ import { CredentialService } from "@bound/agent";
 import {
 	applySchema,
 	emptyVaultKeyRing,
+	findChallengeById,
 	findCredentialById,
 	getClusterRemoteMcpServer,
 	isMcpServerDisabled,
 	mintVaultKey,
+	publishMcpLocalServerInventory,
+	raiseChallenge,
 	setMcpServerEnabled,
 	VaultKeyRingManager,
 } from "@bound/core";
@@ -219,6 +222,25 @@ describe("/api/mcp/remote routes (#492)", () => {
 		setMcpServerEnabled(db, "sentry", false, SITE);
 		expect((await request("/remote/sentry", "DELETE")).status).toBe(200);
 		expect(isMcpServerDisabled(db, "sentry")).toBe(false);
+	});
+
+	it("retires the removed server's auth challenges except where mcp.json still declares it (#609)", async () => {
+		await request("/remote/sentry", "PUT", { url: "https://mcp.sentry.dev/mcp" });
+		const demand = (owningSiteId: string) => ({
+			serverName: "sentry",
+			owningSiteId,
+			serverUrl: "https://mcp.sentry.dev/mcp",
+			scopeDemand: "read",
+			grantedScopes: "",
+		});
+		const hubRow = raiseChallenge(db, demand(SITE), SITE);
+		const shadowRow = raiseChallenge(db, demand("spoke-site"), "spoke-site");
+		const otherRow = raiseChallenge(db, { ...demand(SITE), serverName: "linear" }, SITE);
+		publishMcpLocalServerInventory(db, "spoke-site", ["sentry"]);
+		expect((await request("/remote/sentry", "DELETE")).status).toBe(200);
+		expect(findChallengeById(db, hubRow)).toBeNull();
+		expect(findChallengeById(db, shadowRow)).not.toBeNull();
+		expect(findChallengeById(db, otherRow)).not.toBeNull();
 	});
 
 	it("GET /servers includes unconnected cluster servers and annotates source", async () => {

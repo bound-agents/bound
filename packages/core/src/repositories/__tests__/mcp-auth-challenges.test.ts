@@ -12,6 +12,8 @@ import {
 	markFailed,
 	markResolved,
 	raiseChallenge,
+	retireMcpAuthChallengesForServer,
+	retireOrphanedMcpAuthChallenges,
 } from "../mcp-auth-challenges";
 
 const OWNER = "site-owner-1";
@@ -37,6 +39,63 @@ beforeEach(() => {
 
 afterEach(() => {
 	db.close();
+});
+
+describe("challenge retirement (#609)", () => {
+	const changeLogRows = (id: string): number =>
+		(
+			db
+				.query(
+					"SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'mcp_auth_challenges' AND row_id = ?",
+				)
+				.get(id) as { n: number }
+		).n;
+
+	it("retires every owner's live row for a removed server except kept owners", () => {
+		const a = raiseChallenge(db, demand(), OWNER);
+		const b = raiseChallenge(db, demand({ owningSiteId: "site-owner-2" }), "site-owner-2");
+		const other = raiseChallenge(db, demand({ serverName: "other" }), OWNER);
+		markResolved(db, a, OWNER);
+		const retired = retireMcpAuthChallengesForServer(db, SERVER, "hub", {
+			keepOwners: new Set(["site-owner-2"]),
+		});
+		expect(retired).toEqual([a]);
+		expect(findChallengeById(db, a)).toBeNull();
+		expect(findChallengeById(db, b)).not.toBeNull();
+		expect(findChallengeById(db, other)).not.toBeNull();
+		expect(changeLogRows(a)).toBe(3);
+		expect(retireMcpAuthChallengesForServer(db, SERVER, "hub")).toEqual([b]);
+		expect(findChallengesByServerName(db, SERVER)).toEqual([]);
+	});
+
+	it("a re-raise restores a retired row", () => {
+		const id = raiseChallenge(db, demand(), OWNER);
+		retireMcpAuthChallengesForServer(db, SERVER, OWNER);
+		expect(raiseChallenge(db, demand(), OWNER)).toBe(id);
+		expect(findChallengeById(db, id)?.status).toBe("pending");
+	});
+
+	it("retires only the owner's pending/failed rows for undeclared servers", () => {
+		const gonePending = raiseChallenge(db, demand({ serverName: "gone" }), OWNER);
+		const goneFailed = raiseChallenge(db, demand({ serverName: "gone2" }), OWNER);
+		markFailed(db, goneFailed, "access_denied", OWNER);
+		const goneResolved = raiseChallenge(db, demand({ serverName: "gone3" }), OWNER);
+		markResolved(db, goneResolved, OWNER);
+		const kept = raiseChallenge(db, demand(), OWNER);
+		const peer = raiseChallenge(
+			db,
+			demand({ serverName: "gone", owningSiteId: "site-owner-2" }),
+			"site-owner-2",
+		);
+		const retired = retireOrphanedMcpAuthChallenges(db, OWNER, new Set([SERVER]), OWNER);
+		expect(retired.sort()).toEqual(["gone", "gone2"]);
+		expect(findChallengeById(db, gonePending)).toBeNull();
+		expect(findChallengeById(db, goneFailed)).toBeNull();
+		expect(findChallengeById(db, goneResolved)?.status).toBe("resolved");
+		expect(findChallengeById(db, kept)).not.toBeNull();
+		expect(findChallengeById(db, peer)).not.toBeNull();
+		expect(retireOrphanedMcpAuthChallenges(db, OWNER, new Set([SERVER]), OWNER)).toEqual([]);
+	});
 });
 
 describe("mcp-auth-challenges repository", () => {

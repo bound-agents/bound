@@ -52,8 +52,9 @@ import {
 	createSerializedReloadQueue,
 	findParkedClusterOAuthServers,
 	localMcpServerNames,
-	pruneRemovedLocalMcpServerToggles,
+	reconcileMcpServerToggles,
 	resolveEffectiveMcpConfig,
+	retireOrphanedLocalMcpAuthChallenges,
 	subscribeMcpConfigSources,
 } from "./effective-mcp-config.js";
 import {
@@ -392,8 +393,11 @@ async function bootNode(
 	// the diff through one serialized queue, so overlapping triggers never race
 	// two reloads over the shared client map.
 	const applyEffectiveMcpConfig = async (): Promise<void> => {
-		// #557: a server dropped from local mcp.json leaves no orphaned toggle row.
-		pruneRemovedLocalMcpServerToggles(appContext, lastLocalMcpNames);
+		// #557/#585: publish this host's mcp.json inventory and prune toggle rows
+		// no source declares. #609: retire this host's challenges for servers it
+		// no longer declares.
+		reconcileMcpServerToggles(appContext, lastLocalMcpNames);
+		retireOrphanedLocalMcpAuthChallenges(appContext);
 		lastLocalMcpNames = localMcpServerNames(appContext);
 		const next = computeEffectiveMcpConfig();
 		if (JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {

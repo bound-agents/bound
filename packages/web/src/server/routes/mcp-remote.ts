@@ -7,6 +7,8 @@ import {
 	findCredentialById,
 	getClusterRemoteMcpServer,
 	listClusterRemoteMcpServers,
+	listMcpLocalServerInventories,
+	retireMcpAuthChallengesForServer,
 	upsertClusterRemoteMcpServer,
 } from "@bound/core";
 import {
@@ -261,8 +263,15 @@ export function createMcpRemoteRoutes(db: Database, deps: McpRemoteRoutesDeps) {
 			if (!deleteClusterRemoteMcpServer(db, name, siteId)) {
 				return c.json({ error: "not_found" }, 404);
 			}
-			// A removed server's on/off toggle is orphaned state (#557).
+			// A removed server's on/off toggle is orphaned state (#557), and so are
+			// its OAuth challenges (#609), except on hosts whose local mcp.json still
+			// declares the name.
 			clearMcpServerToggle(db, name, siteId);
+			const keepOwners = new Set<string>();
+			for (const [owner, names] of listMcpLocalServerInventories(db)) {
+				if (names.has(name)) keepOwners.add(owner);
+			}
+			retireMcpAuthChallengesForServer(db, name, siteId, { keepOwners });
 			const failed = await deleteCredentials(ids);
 			if (failed) {
 				return c.json(
