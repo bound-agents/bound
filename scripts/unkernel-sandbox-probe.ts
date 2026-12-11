@@ -14,7 +14,12 @@
  * This file is NOT a test and NOT imported by the product.
  */
 import { createClusterFs } from "../packages/sandbox/src/cluster-fs";
-import { UNKERNEL_WASM_PATH } from "../packages/sandbox/src/unkernel/assets";
+import {
+	isCompiledUnkernelRuntime,
+	UNKERNEL_DEFAULT_RELEASE_URL,
+	UNKERNEL_VERSION,
+	UNKERNEL_WASM_PATH,
+} from "../packages/sandbox/src/unkernel/assets";
 import {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
@@ -69,6 +74,37 @@ async function main(): Promise<void> {
 	const after = await executor.exec("echo alive");
 	assert(after.stdout === "alive\n", `post-watchdog exec failed: ${JSON.stringify(after)}`);
 	console.log("watchdog teardown: OK");
+
+	// 4. Compiled-binary named distro resolution: must supply releaseUrl from
+	//    the inlined unkernel version instead of reading `/$bunfs/package.json`.
+	assert(
+		isCompiledUnkernelRuntime(UNKERNEL_WASM_PATH),
+		`expected compiled runtime path, got ${UNKERNEL_WASM_PATH}`,
+	);
+	assert(
+		UNKERNEL_DEFAULT_RELEASE_URL.includes(`v${UNKERNEL_VERSION}/`),
+		`unexpected default release URL: ${UNKERNEL_DEFAULT_RELEASE_URL}`,
+	);
+	const alpineExecutor = createUnkernelExecutor({
+		clusterFs: fs,
+		timeoutMs: 60_000,
+		distro: { kind: "named", name: "alpine", offlineFallback: true },
+	});
+	try {
+		const alpineRun = await alpineExecutor.exec("echo distro-ok");
+		assert(
+			alpineRun.exitCode === 0 && alpineRun.stdout === "distro-ok\n",
+			`named distro exec failed: ${JSON.stringify(alpineRun)}`,
+		);
+		console.log(
+			"named distro resolution:",
+			alpineExecutor.activeDistro
+				? `OK (${alpineExecutor.activeDistro.path})`
+				: `OK (offline fallback: ${alpineExecutor.distroFallback?.reason ?? "builtin"})`,
+		);
+	} finally {
+		await alpineExecutor.dispose();
+	}
 
 	console.log("unkernel executor booted from the compiled binary (embedded unkernel.wasm)");
 }

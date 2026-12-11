@@ -195,6 +195,50 @@ describe("resolveUnkernelDistro", () => {
 		expect(fetch.calls).toEqual([{ name: "alpine", opts: {} }]);
 	});
 
+	test("a named distro uses defaultReleaseUrl when neither spec.releaseUrl nor UNKERNEL_RELEASE_URL is set", async () => {
+		const prev = process.env.UNKERNEL_RELEASE_URL;
+		delete process.env.UNKERNEL_RELEASE_URL;
+		try {
+			const fetch = recordingFetch(image);
+			await resolveUnkernelDistro(
+				{ kind: "named", name: "alpine" },
+				{
+					fetchDistro: async () => fetch.fetchDistro,
+					defaultReleaseUrl: "https://example.test/v0.3.0/",
+				},
+			);
+			expect(fetch.calls).toEqual([
+				{ name: "alpine", opts: { releaseUrl: "https://example.test/v0.3.0/" } },
+			]);
+
+			const fetchExplicit = recordingFetch(image);
+			await resolveUnkernelDistro(
+				{ kind: "named", name: "alpine", releaseUrl: "https://custom.test/rel/" },
+				{
+					fetchDistro: async () => fetchExplicit.fetchDistro,
+					defaultReleaseUrl: "https://example.test/v0.3.0/",
+				},
+			);
+			expect(fetchExplicit.calls).toEqual([
+				{ name: "alpine", opts: { releaseUrl: "https://custom.test/rel/" } },
+			]);
+
+			process.env.UNKERNEL_RELEASE_URL = "https://env.test/rel/";
+			const fetchEnv = recordingFetch(image);
+			await resolveUnkernelDistro(
+				{ kind: "named", name: "alpine" },
+				{
+					fetchDistro: async () => fetchEnv.fetchDistro,
+					defaultReleaseUrl: "https://example.test/v0.3.0/",
+				},
+			);
+			expect(fetchEnv.calls).toEqual([{ name: "alpine", opts: {} }]);
+		} finally {
+			if (prev === undefined) delete process.env.UNKERNEL_RELEASE_URL;
+			else process.env.UNKERNEL_RELEASE_URL = prev;
+		}
+	});
+
 	test("an offline failure falls back only when offlineFallback is set", async () => {
 		const fallbacks: unknown[] = [];
 		const resolved = await resolveUnkernelDistro(

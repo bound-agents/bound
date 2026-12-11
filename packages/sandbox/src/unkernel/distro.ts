@@ -23,6 +23,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import type { FetchDistroOptions } from "unkernel/node";
+import { isCompiledUnkernelRuntime, UNKERNEL_DEFAULT_RELEASE_URL } from "./assets.js";
 
 /** Distro images published with each unkernel release. */
 export const UNKERNEL_DISTRO_NAMES = ["alpine", "debian"] as const;
@@ -115,6 +116,12 @@ export interface ResolveUnkernelDistroOptions {
 	signal?: AbortSignal;
 	/** Called once when `offlineFallback` replaces an unreachable image with the base system. */
 	onFallback?: (fallback: UnkernelDistroFallback) => void;
+	/**
+	 * Fallback release URL when neither `spec.releaseUrl` nor `UNKERNEL_RELEASE_URL`
+	 * is set. Defaults to {@link UNKERNEL_DEFAULT_RELEASE_URL} inside a compiled
+	 * binary so unkernel does not try to read `/$bunfs/package.json`.
+	 */
+	defaultReleaseUrl?: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -169,7 +176,16 @@ export async function resolveUnkernelDistro(
 				const fetchDistro = await options.fetchDistro();
 				const fetchOptions: FetchDistroOptions = {};
 				if (spec.cacheDir !== undefined) fetchOptions.cacheDir = spec.cacheDir;
-				if (spec.releaseUrl !== undefined) fetchOptions.releaseUrl = spec.releaseUrl;
+				if (spec.releaseUrl !== undefined) {
+					fetchOptions.releaseUrl = spec.releaseUrl;
+				} else if (!process.env.UNKERNEL_RELEASE_URL) {
+					const fallbackReleaseUrl =
+						options.defaultReleaseUrl ??
+						(isCompiledUnkernelRuntime() ? UNKERNEL_DEFAULT_RELEASE_URL : undefined);
+					if (fallbackReleaseUrl !== undefined) {
+						fetchOptions.releaseUrl = fallbackReleaseUrl;
+					}
+				}
 				if (options.signal !== undefined) fetchOptions.signal = options.signal;
 				path = await fetchDistro(spec.name, fetchOptions);
 			} catch (error) {

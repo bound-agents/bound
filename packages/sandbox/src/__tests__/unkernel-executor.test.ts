@@ -7,7 +7,13 @@ import { MemoryFs } from "unkernel";
 import { createClusterFs, snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges } from "../fs-persist";
 import { createSandbox } from "../sandbox-factory";
-import { loadUnkernelKernel, UNKERNEL_WASM_PATH } from "../unkernel/assets";
+import {
+	isCompiledUnkernelRuntime,
+	loadUnkernelKernel,
+	UNKERNEL_DEFAULT_RELEASE_URL,
+	UNKERNEL_VERSION,
+	UNKERNEL_WASM_PATH,
+} from "../unkernel/assets";
 import {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
@@ -121,6 +127,17 @@ describe("unkernel kernel asset", () => {
 		expect(a.buffer).not.toBe(b.buffer);
 		a[0] = 0xff;
 		expect(loadUnkernelKernel()[0]).toBe(0x00);
+	});
+
+	test("exposes package version, release URL, and compiled-runtime detection", () => {
+		expect(UNKERNEL_VERSION.length).toBeGreaterThan(0);
+		expect(UNKERNEL_DEFAULT_RELEASE_URL).toBe(
+			`https://github.com/pithings/unkernel/releases/download/v${UNKERNEL_VERSION}/`,
+		);
+		expect(isCompiledUnkernelRuntime(UNKERNEL_WASM_PATH)).toBe(false);
+		expect(isCompiledUnkernelRuntime("/$bunfs/root/unkernel-abc.wasm")).toBe(true);
+		expect(isCompiledUnkernelRuntime("B:/~BUN/root/unkernel-abc.wasm")).toBe(true);
+		expect(isCompiledUnkernelRuntime("B:\\~BUN\\root\\unkernel-abc.wasm")).toBe(true);
 	});
 });
 

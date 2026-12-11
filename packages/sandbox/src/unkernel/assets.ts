@@ -21,10 +21,29 @@
 /// <reference path="./wasm.d.ts" />
 
 import { readFileSync } from "node:fs";
+import unkernelPackage from "unkernel/package.json" with { type: "json" };
 import unkernelWasmPath from "unkernel/unkernel.wasm" with { type: "file" };
 
 /** Path of the embedded kernel image (Bun's virtual FS inside a compiled binary). */
 export const UNKERNEL_WASM_PATH: string = unkernelWasmPath;
+
+/** Installed unkernel package version, inlined at bundle time for compiled binaries. */
+export const UNKERNEL_VERSION: string = unkernelPackage.version;
+
+/**
+ * Default GitHub release directory for the installed unkernel version.
+ *
+ * unkernel's `fetchDistro()` reads `<pkg>/package.json` relative to its own
+ * module URL to compute this URL. Inside a `bun build --compile` binary that
+ * path resolves to `/$bunfs/package.json` (ENOENT), so compiled binaries pass
+ * this URL explicitly via `releaseUrl` when no custom URL is configured.
+ */
+export const UNKERNEL_DEFAULT_RELEASE_URL = `https://github.com/pithings/unkernel/releases/download/v${UNKERNEL_VERSION}/`;
+
+/** True when running inside a `bun build --compile` binary where node_modules is absent. */
+export function isCompiledUnkernelRuntime(wasmPath: string = UNKERNEL_WASM_PATH): boolean {
+	return wasmPath.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(wasmPath);
+}
 
 let cachedKernel: Uint8Array | null = null;
 
