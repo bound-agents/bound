@@ -87,6 +87,33 @@ export function findChangeLogEntryByHlc<T>(db: Database, hlc: string): T | null 
 }
 
 /**
+ * The oldest `change_log` entry this host authored for one row that sits past
+ * a peer-acknowledged watermark — i.e. a local write the peer has not yet
+ * confirmed. The `hlc > afterHlc` predicate rides the HLC primary key, so the
+ * scan is bounded to the unacked tail rather than the whole log.
+ */
+export function findOldestUnackedLocalChangeForRow(
+	db: Database,
+	tableName: string,
+	rowId: string,
+	siteId: string,
+	afterHlc: string,
+): { hlc: string; timestamp: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select(["hlc", "timestamp"])
+			.where("hlc", ">", afterHlc)
+			.where("table_name", "=", tableName)
+			.where("row_id", "=", rowId)
+			.where("site_id", "=", siteId)
+			.orderBy("hlc", "asc")
+			.limit(1),
+	);
+}
+
+/**
  * Page through missed `change_log` entries after `afterHlc` with echo
  * suppression (`site_id != excludeSiteId`), ordered by HLC ascending.
  */

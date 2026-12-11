@@ -1,11 +1,13 @@
 import type { Database } from "bun:sqlite";
 import {
 	dangerouslyExecuteRawWrite,
+	findOldestUnackedLocalChangeForRow,
 	findTaskClaimById,
 	findTaskIdAndStatusById,
 	findTaskIdById,
 	insertRow,
 	listHostsWithLiveness,
+	listSyncState,
 } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { BOUND_NAMESPACE, deterministicUUID, formatError, SYSTEM_TASK_OWNER } from "@bound/shared";
@@ -141,6 +143,51 @@ export function selectFiringHost(
 const FIRING_HOST_STALE_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
+ * How long a locally authored `tasks` change may sit unacknowledged by the
+ * peer before the rendezvous stops deferring to a remote winner (#592). A
+ * healthy drain confirms within seconds; past this window the remote winner
+ * has evidently never seen the row (inbound heartbeats can stay fresh while
+ * the outbound changelog drain is stalled), so stepping aside would strand the
+ * firing in `pending`.
+ */
+const FIRING_OUTBOUND_ACK_GRACE_MS = 2 * 60 * 1000; // 2 minutes
+
+/**
+ * True when this host authored a change to `taskId` that the sync peer on the
+ * path to `winnerSiteId` has not confirmed within `graceMs`.
+ *
+ * The peer watermark is the winner's own `sync_state.last_confirmed` when the
+ * winner is a direct peer (hub view of a spoke); otherwise the minimum across
+ * all direct peers (a spoke reaches another spoke only through its hub). A row
+ * whose latest local writes were confirmed, or that has no local authorship in
+ * the unacked tail at all (peer-authored, or already pruned), is replicated.
+ */
+export function hasUnreplicatedLocalTaskChange(
+	db: Database,
+	taskId: string,
+	siteId: string,
+	winnerSiteId: string,
+	graceMs: number = FIRING_OUTBOUND_ACK_GRACE_MS,
+	now: number = Date.now(),
+): boolean {
+	const peers = listSyncState(db);
+	if (peers.length === 0) return false;
+	const direct = peers.find((p) => p.peer_site_id === winnerSiteId);
+	// HLCs are lexically ordered strings, so the minimum is a string compare.
+	let watermark = direct ? direct.last_confirmed : peers[0].last_confirmed;
+	if (!direct) {
+		for (const peer of peers) {
+			if (peer.last_confirmed < watermark) watermark = peer.last_confirmed;
+		}
+	}
+	const unacked = findOldestUnackedLocalChangeForRow(db, "tasks", taskId, siteId, watermark);
+	if (!unacked) return false;
+	const writtenAt = new Date(unacked.timestamp).getTime();
+	if (Number.isNaN(writtenAt)) return true;
+	return writtenAt <= now - graceMs;
+}
+
+/**
  * Per-host dispatch gate: `canRunHere` AND (when this firing has a schedule key)
  * the rendezvous winner.
  *
@@ -167,6 +214,14 @@ const FIRING_HOST_STALE_MS = 5 * 60 * 1000; // 5 minutes
  * Candidates are the live hosts that are THEMSELVES eligible for this task
  * (`canRunHere` evaluated against each peer's host_name/site_id), so a
  * host-pinned task rendezvouses only over the hosts its affinity admits.
+ *
+ * Candidacy reads inbound freshness only, so an asymmetric stall (peer
+ * heartbeats arriving, local outbound drain wedged) can name a remote winner
+ * that has never received this host's write to the task row. When this host
+ * authored a task change the winner's sync path has not confirmed past
+ * `ackGraceMs`, the firing falls back to local dispatch
+ * ({@link hasUnreplicatedLocalTaskChange}); firing-key idempotency bounds the
+ * blast radius if sync recovers and the winner also fires.
  */
 export function shouldDispatchHere(
 	db: Database,
@@ -174,6 +229,7 @@ export function shouldDispatchHere(
 	hostName: string,
 	siteId: string,
 	staleMs: number = FIRING_HOST_STALE_MS,
+	ackGraceMs: number = FIRING_OUTBOUND_ACK_GRACE_MS,
 ): boolean {
 	if (!canRunHere(db, task, hostName, siteId)) {
 		return false;
@@ -211,7 +267,10 @@ export function shouldDispatchHere(
 		return true;
 	}
 
-	return selectFiringHost(firingKey, candidates) === siteId;
+	const winner = selectFiringHost(firingKey, candidates);
+	if (winner === siteId) return true;
+	if (winner === null) return true;
+	return hasUnreplicatedLocalTaskChange(db, task.id, siteId, winner, ackGraceMs);
 }
 
 // Cron expression parser - supports basic 5-field cron: minute hour day month weekday

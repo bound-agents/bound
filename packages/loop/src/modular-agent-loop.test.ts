@@ -602,7 +602,76 @@ describe("ModularAgentLoop resilience (base self-sufficiency)", () => {
 			error: "loop guard tripped: duplicate",
 		});
 		expect(backend.calls).toHaveLength(12);
-		expect(persisted.alerts).toEqual(["[Agent loop guard] duplicate"]);
+		// One corrective nudge (at DUPLICATE_TOOL_CALL_NUDGE_AT) before the abort,
+		// then a user-visible abort alert that names the tool and the repeat count.
+		const nudges = persisted.alerts.filter((a) => a.startsWith("[Loop guard]"));
+		const aborts = persisted.alerts.filter((a) => a.startsWith("[Agent loop guard] duplicate"));
+		expect(nudges).toHaveLength(1);
+		expect(nudges[0]).toContain('"lookup"');
+		expect(nudges[0]).toContain("task");
+		expect(aborts).toHaveLength(1);
+		expect(aborts[0]).toContain('"lookup"');
+		expect(aborts[0]).toContain("12 times");
+	});
+
+	it("nudges once on a duplicate-call chain and feeds the nudge to the next model call", async () => {
+		const backend = new ScriptedBackend([toolTurn("call", "lookup", { q: "x" })]);
+		const { strategy, persisted } = makeHarness(backend);
+
+		const loop = new TestAgentLoop(strategy, { threadId: "t1", userId: "u1" });
+		await loop.run();
+
+		// Nudge lands after the 6th identical call's results persist — directly
+		// after its tool_result, never between a tool_call and its result. The
+		// backend captures the live (mutated) message array, so inspect its
+		// final shape rather than per-call snapshots.
+		const msgs = backend.calls[backend.calls.length - 1].messages;
+		const nudgeIdxs = msgs
+			.map((m, i) => ({ m, i }))
+			.filter(
+				({ m }) =>
+					m.role === "developer" &&
+					typeof m.content === "string" &&
+					m.content.startsWith("[Loop guard] You have issued the same"),
+			)
+			.map(({ i }) => i);
+		expect(nudgeIdxs).toHaveLength(1);
+		const nudgeIdx = nudgeIdxs[0];
+		expect(msgs[nudgeIdx - 1]?.role).toBe("tool_result");
+		expect(msgs.slice(0, nudgeIdx).filter((m) => m.role === "tool_result")).toHaveLength(6);
+		expect(persisted.alerts.filter((a) => a.startsWith("[Loop guard]"))).toHaveLength(1);
+	});
+
+	it("recovers without aborting when the model changes course after the duplicate nudge", async () => {
+		const backend = new ScriptedBackend([
+			...Array.from({ length: 6 }, () => toolTurn("call", "lookup", { q: "x" })),
+			[{ type: "text", content: "Still waiting on the deploy; I'll check back later." }, done()],
+		]);
+		const { strategy, persisted } = makeHarness(backend);
+
+		const loop = new TestAgentLoop(strategy, { threadId: "t1", userId: "u1" });
+		const result = await loop.run();
+
+		expect(result.error).toBeUndefined();
+		expect(result.outcome).not.toBe("guard:duplicate");
+		expect(backend.calls).toHaveLength(7);
+		expect(persisted.alerts.filter((a) => a.startsWith("[Loop guard]"))).toHaveLength(1);
+		expect(persisted.alerts.some((a) => a.startsWith("[Agent loop guard]"))).toBe(false);
+	});
+
+	it("re-arms the duplicate nudge when the call signature changes", async () => {
+		const backend = new ScriptedBackend([
+			...Array.from({ length: 6 }, () => toolTurn("call", "lookup", { q: "x" })),
+			...Array.from({ length: 6 }, () => toolTurn("call", "lookup", { q: "y" })),
+			[{ type: "text", content: "done" }, done()],
+		]);
+		const { strategy, persisted } = makeHarness(backend);
+
+		const loop = new TestAgentLoop(strategy, { threadId: "t1", userId: "u1" });
+		const result = await loop.run();
+
+		expect(result.error).toBeUndefined();
+		expect(persisted.alerts.filter((a) => a.startsWith("[Loop guard]"))).toHaveLength(2);
 	});
 
 	it("nudges once then aborts on a run of byte-identical tool errors", async () => {

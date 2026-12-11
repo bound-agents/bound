@@ -265,6 +265,7 @@ export abstract class ModularAgentLoop {
 	protected lastTruncatedToolName: string | null = null;
 	protected consecutiveDuplicateToolCalls = 0;
 	protected lastToolCallSignature: string | null = null;
+	protected duplicateNudgeInjected = false;
 	protected consecutiveErrorSignature = 0;
 	protected lastErrorSignature: string | null = null;
 	protected errorNudgeInjected = false;
@@ -338,6 +339,7 @@ export abstract class ModularAgentLoop {
 		this.lastTruncatedToolName = null;
 		this.consecutiveDuplicateToolCalls = 0;
 		this.lastToolCallSignature = null;
+		this.duplicateNudgeInjected = false;
 		this.consecutiveErrorSignature = 0;
 		this.lastErrorSignature = null;
 		this.errorNudgeInjected = false;
@@ -1295,6 +1297,7 @@ export abstract class ModularAgentLoop {
 		} else {
 			this.consecutiveDuplicateToolCalls = 1;
 			this.lastToolCallSignature = turnSignature;
+			this.duplicateNudgeInjected = false;
 		}
 		if (
 			this.consecutiveDuplicateToolCalls >= this.guardThresholds.maxConsecutiveDuplicateToolCalls
@@ -1303,6 +1306,7 @@ export abstract class ModularAgentLoop {
 			return this.tripGuard(
 				"duplicate",
 				`[Agent loop aborted] Detected ${this.consecutiveDuplicateToolCalls} consecutive turns issuing the identical tool call(s) ("${dupToolNames}"). Aborting to prevent runaway token usage.`,
+				`[Agent loop guard] duplicate — this turn was stopped after the same "${dupToolNames}" call repeated ${this.consecutiveDuplicateToolCalls} times in a row without progress. No further work is running for it; send a message to continue or re-plan.`,
 			);
 		}
 
@@ -1383,6 +1387,22 @@ export abstract class ModularAgentLoop {
 			frame.messages.push({ role: "developer", content: nudge });
 			this.errorNudgeInjected = true;
 		}
+		// The duplicate-call chain is counted pre-execution, but its nudge lands
+		// here — after the tool results are persisted — so the developer message
+		// never splits an assistant tool_use from its tool_result.
+		if (
+			!this.duplicateNudgeInjected &&
+			this.consecutiveDuplicateToolCalls >= this.guardThresholds.duplicateToolCallNudgeAt &&
+			this.consecutiveDuplicateToolCalls < this.guardThresholds.maxConsecutiveDuplicateToolCalls
+		) {
+			const dupToolNames = [...new Set(results.map((r) => r.toolCall.name))].join(", ");
+			const remaining =
+				this.guardThresholds.maxConsecutiveDuplicateToolCalls - this.consecutiveDuplicateToolCalls;
+			const nudge = `[Loop guard] You have issued the same "${dupToolNames}" call with the same arguments ${this.consecutiveDuplicateToolCalls} turns in a row. Repeating it is not making progress, and the turn will be aborted after ${remaining} more repeat(s). Change strategy now: if you are waiting on external state, schedule a deferred \`task\` to check back later instead of polling inline; delegate the work; or stop and tell the user the current status and what you are waiting on.`;
+			this.emitLoopGuardNudge(nudge);
+			frame.messages.push({ role: "developer", content: nudge });
+			this.duplicateNudgeInjected = true;
+		}
 		return { action: "continue" };
 	}
 
@@ -1393,9 +1413,18 @@ export abstract class ModularAgentLoop {
 	 */
 	protected onLoopGuardTripped(_reason: LoopGuardReason, _detail: string): void {}
 
-	protected async tripGuard(reason: LoopGuardReason, detail: string): Promise<LoopTurnDecision> {
+	/**
+	 * Stop the turn on a tripped breaker. `alert` is the user-visible status line
+	 * persisted via persistAlert (defaults to the bare `[Agent loop guard] <reason>`
+	 * marker); `detail` goes to onLoopGuardTripped for the model-facing log.
+	 */
+	protected async tripGuard(
+		reason: LoopGuardReason,
+		detail: string,
+		alert: string = `[Agent loop guard] ${reason}`,
+	): Promise<LoopTurnDecision> {
 		try {
-			await this.persistAlert(`[Agent loop guard] ${reason}`);
+			await this.persistAlert(alert);
 		} catch (error) {
 			this.runtime.logger.warn("[loop] Failed to persist guard alert", {
 				reason,

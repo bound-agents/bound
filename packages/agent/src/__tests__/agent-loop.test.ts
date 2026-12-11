@@ -3533,6 +3533,23 @@ describe("MainAgentLoop", () => {
 				.all(threadId) as Array<{ content: string }>;
 			expect(notices.length).toBe(1);
 			expect(notices[0].content).toContain("Agent loop aborted");
+
+			// One corrective nudge reached the model before the hard abort (#600).
+			const nudges = db
+				.query(
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '[Loop guard] You have issued the same%'",
+				)
+				.all(threadId) as Array<{ content: string }>;
+			expect(nudges.length).toBe(1);
+			expect(nudges[0].content).toContain("task");
+
+			// The abort is surfaced to the user as a visible alert, not abandoned silently.
+			const alerts = db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'alert'")
+				.all(threadId) as Array<{ content: string }>;
+			const abortAlert = alerts.find((a) => a.content.startsWith("[Agent loop guard] duplicate"));
+			expect(abortAlert?.content).toContain('"bash"');
+			expect(abortAlert?.content).toContain("send a message to continue");
 			expect(result).toHaveProperty("messagesCreated");
 		});
 
@@ -3595,6 +3612,56 @@ describe("MainAgentLoop", () => {
 				)
 				.all(threadId) as Array<{ content: string }>;
 			expect(notices.length).toBe(0);
+		});
+
+		it("recovers after the duplicate-call nudge when the model changes course", async () => {
+			const mockBackend = new MockLLMBackend();
+			const usage = {
+				input_tokens: 10,
+				output_tokens: 15,
+				cache_write_tokens: null,
+				cache_read_tokens: null,
+				estimated: false,
+			};
+			for (let i = 0; i < 6; i++) {
+				mockBackend.pushResponse(async function* () {
+					yield { type: "tool_use_start" as const, id: `poll-${i}`, name: "bash" };
+					yield {
+						type: "tool_use_args" as const,
+						id: `poll-${i}`,
+						partial_json: JSON.stringify({ command: "echo poll" }),
+					};
+					yield { type: "tool_use_end" as const, id: `poll-${i}` };
+					yield { type: "done" as const, usage };
+				});
+			}
+			mockBackend.pushResponse(async function* () {
+				yield { type: "text" as const, content: "Still waiting; checking back later." };
+				yield { type: "done" as const, usage };
+			});
+
+			const agentLoop = new MainAgentLoop(
+				makeCtx(),
+				createMockSandbox(),
+				createMockRouter(mockBackend),
+				{ threadId, userId: "test-user" },
+			);
+			const result = await agentLoop.run();
+
+			expect(result.error).toBeUndefined();
+			expect(mockBackend.getCallCount()).toBe(7);
+			const nudges = db
+				.query(
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '[Loop guard] You have issued the same%'",
+				)
+				.all(threadId) as Array<{ content: string }>;
+			expect(nudges.length).toBe(1);
+			const aborts = db
+				.query(
+					"SELECT content FROM messages WHERE thread_id = ? AND content LIKE '%Agent loop aborted%'",
+				)
+				.all(threadId);
+			expect(aborts.length).toBe(0);
 		});
 	});
 

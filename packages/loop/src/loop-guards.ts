@@ -24,6 +24,16 @@ export const MAX_CONSECUTIVE_TRUNCATED_TURNS = 5;
 export const MAX_CONSECUTIVE_DUPLICATE_TOOL_CALLS = 12;
 
 /**
+ * Before the hard abort at MAX_CONSECUTIVE_DUPLICATE_TOOL_CALLS, inject a single
+ * corrective developer nudge at this count telling the model to stop repeating
+ * the identical call and pick a different strategy (defer to a scheduled task,
+ * delegate, back off, or report status to the user). Mirrors
+ * ERROR_SIGNATURE_NUDGE_AT on the error-chain breaker: one nudge per duplicate
+ * chain, re-armed when the call signature changes.
+ */
+export const DUPLICATE_TOOL_CALL_NUDGE_AT = 6;
+
+/**
  * Circuit breaker for consecutive turns whose tool calls return the
  * byte-identical ERROR result. Distinct from MAX_CONSECUTIVE_DUPLICATE_TOOL_CALLS
  * above, which keys on the CALL inputs (name + args) and resets the moment the
@@ -66,6 +76,7 @@ export const MAX_CONSECUTIVE_ROUTING_ERROR_TOOL_CALLS = 3;
 export interface LoopGuardThresholds {
 	maxConsecutiveTruncatedTurns: number;
 	maxConsecutiveDuplicateToolCalls: number;
+	duplicateToolCallNudgeAt: number;
 	maxConsecutiveErrorToolCalls: number;
 	errorSignatureNudgeAt: number;
 	maxConsecutiveRoutingErrorToolCalls: number;
@@ -74,6 +85,7 @@ export interface LoopGuardThresholds {
 export const DEFAULT_LOOP_GUARD_THRESHOLDS: LoopGuardThresholds = {
 	maxConsecutiveTruncatedTurns: MAX_CONSECUTIVE_TRUNCATED_TURNS,
 	maxConsecutiveDuplicateToolCalls: MAX_CONSECUTIVE_DUPLICATE_TOOL_CALLS,
+	duplicateToolCallNudgeAt: DUPLICATE_TOOL_CALL_NUDGE_AT,
 	maxConsecutiveErrorToolCalls: MAX_CONSECUTIVE_ERROR_TOOL_CALLS,
 	errorSignatureNudgeAt: ERROR_SIGNATURE_NUDGE_AT,
 	maxConsecutiveRoutingErrorToolCalls: MAX_CONSECUTIVE_ROUTING_ERROR_TOOL_CALLS,
