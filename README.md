@@ -57,7 +57,8 @@ After `bound init`, `config/` holds the configuration. Bound reads one unified `
 |---------|----------|-------------|
 | `allowlist` | Yes | Users permitted to interact; `default_web_user` + user map with display names and platform handles |
 | `models` | Yes | Model backends. Only JS (`config.js`) supports `backends[].price(turn)` callbacks. |
-| `network` | No | `bms_bash` guest network policy: `jail: true` boots the guest loopback-only; omitted or `false` gives it the host's network; `allowed_hosts` narrows that to a list of host names. There is no URL, method, or header filter |
+| `network` | No | Per-host narrowing of the cluster-wide `bms_bash` guest network policy. The policy itself replicates in `cluster_config['network.policy']` and is set from the web UI or `/api/network-policy`; this section can only tighten it on one host, never loosen it (`jail: true` boots the guest loopback-only; `allowed_hosts` narrows the reachable host names). There is no URL, method, or header filter |
+| `sandbox` | No | `bms_bash` guest root filesystem: `distro` is `alpine` (default), `debian`, `builtin`, or `{ file }` naming a local `kwroot` image; `offline_fallback` (default `true`) boots the embedded base system when a named image can't be downloaded and nothing usable is cached |
 | `platforms` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
 | `sync` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
 | `keyring` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |
@@ -65,7 +66,7 @@ After `bound init`, `config/` holds the configuration. Bound reads one unified `
 | `mcp` | No | MCP server connections (`stdio` or `http`; `io.modelcontextprotocol/ui` tools render inline in the web UI) |
 | `memory` | No | Pinned-memory caps (`pinned_count_cap` default 10, `pinned_size_cap` default 2000 chars) |
 
-The standalone per-section files (`allowlist.{js,json}`, `model_backends.{js,json}`, `network.*`, `platforms.*`, `sync.*`, `keyring.*`, `psk.*`, `mcp.*`, `memory.*`) are deprecated but still load. Precedence is per section: a section defined in `config.{js,json}` wins and Bound warns about the shadowed legacy file; a section the unified file omits falls back to its legacy file with a deprecation warning. `boundctl config consolidate [--write] [--remove-legacy]` folds the legacy files into one config file. Every schema is strict — unknown keys, including unknown top-level sections, fail loudly. See the [Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) for the per-field reference.
+The standalone per-section files (`allowlist.{js,json}`, `model_backends.{js,json}`, `network.*`, `sandbox.*`, `platforms.*`, `sync.*`, `keyring.*`, `psk.*`, `mcp.*`, `memory.*`) are deprecated but still load. Precedence is per section: a section defined in `config.{js,json}` wins and Bound warns about the shadowed legacy file; a section the unified file omits falls back to its legacy file with a deprecation warning. `boundctl config consolidate [--write] [--remove-legacy]` folds the legacy files into one config file. Every schema is strict — unknown keys, including unknown top-level sections, fail loudly. See the [Configuration Reference](https://bound-agents.github.io/bound/reference/configuration/) for the per-field reference.
 
 ## Further reading
 
