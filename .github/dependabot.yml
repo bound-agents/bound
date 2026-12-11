@@ -9,6 +9,17 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "daily"
+    ignore:
+      # Exact-version patches in root package.json patchedDependencies (patches/*.patch);
+      # bumping any of these requires porting or retiring its patch in the same change.
+      - dependency-name: "@microsoft/mxc-sdk"
+      - dependency-name: "tree-sitter-kotlin"
+      - dependency-name: "tree-sitter-powershell"
+      - dependency-name: "tree-sitter-swift"
+      # pino 10.4.x crashes on Bun 1.4.5 once Error.prepareStackTrace has been deleted
+      # (see docs/gotchas.md: util.getCallSites() returns a string instead of CallSite[]).
+      - dependency-name: "pino"
+        versions: ["10.4.x"]
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
