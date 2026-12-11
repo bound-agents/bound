@@ -1296,6 +1296,7 @@ const rolloutRoutes = buildRouteMap({
 					sha256sumsSigUrl: stringFlag("Detached ML-DSA-87 signature over SHA256SUMS", "url"),
 					signingPublicKey: stringFlag("Base64 SPKI ML-DSA-87 public key", "key"),
 					hubFirst: booleanFlag("Upgrade the hub before the spokes"),
+					hubOnly: booleanFlag("Upgrade only the hub and skip all spokes"),
 					repo: stringFlag("GitHub owner/repo for the default URLs", "owner/repo"),
 					dataDir: dataDirFlag,
 				},
@@ -1309,6 +1310,7 @@ const rolloutRoutes = buildRouteMap({
 					sha256sumsSigUrl?: string;
 					signingPublicKey?: string;
 					hubFirst: boolean;
+					hubOnly: boolean;
 					repo?: string;
 					dataDir: string;
 				},

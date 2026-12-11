@@ -807,7 +807,7 @@ fields are not mutable through this command.
 
 ```text
 boundctl rollout status [--json] [--data-dir DIR]
-boundctl rollout set <version> [--hub-first] [--artifact-url-template URL] [--sha256sums-url URL]
+boundctl rollout set <version> [--hub-first] [--hub-only] [--artifact-url-template URL] [--sha256sums-url URL]
     [--sha256sums-sig-url URL --signing-public-key KEY] [--repo OWNER/REPO] [--data-dir DIR]
 boundctl rollout resume [--data-dir DIR]
 boundctl rollout clear [--data-dir DIR]
@@ -819,6 +819,7 @@ order: spokes in lexical host-ID order, then the hub.
 | Flag | Purpose |
 | --- | --- |
 | `--hub-first` | Upgrade the hub first, for a release whose spokes need an endpoint only the new hub serves |
+| `--hub-only` | Upgrade only the hub and skip all spokes |
 | `--repo OWNER/REPO` | GitHub repository for the release (default `bound-agents/bound`) |
 | `--artifact-url-template URL` | Download binaries from this URL instead of the GitHub release |
 | `--sha256sums-url URL` | `SHA256SUMS` location for `--artifact-url-template` |
@@ -830,7 +831,7 @@ host starts while the halt is live.
 
 | Command | Effect |
 | --- | --- |
-| `status` | Prints the target, the canary order with each host's state (`upgraded`, `upgrading`, `pending`, `halted`), and the halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
+| `status` | Prints the target, the canary order with each host's state (`upgraded`, `upgrading`, `pending`, `halted`, `skipped`), and the halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
 | `set` | Sets or replaces the target. Clears any halt and the per-host statuses, so the rollout restarts from the first host not yet on the target. |
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |

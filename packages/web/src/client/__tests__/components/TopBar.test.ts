@@ -138,4 +138,35 @@ describe("TopBar", () => {
 		expect(target.querySelector(".count")).toBeNull();
 		expect(target.textContent).toContain("BOUND");
 	});
+
+	it("excludes skipped hosts from the rollout progress denominator", async () => {
+		dom.window.location.hash = "#/";
+		dom.route("GET", "/api/advisories/count", () => ({ red: 0, yellow: 0 }));
+		dom.route("GET", "/api/rollout", () => ({
+			target: { version: "0.0.299", hub_only: true, set_at: "2026-12-11T00:00:00.000Z" },
+			halt: null,
+			hosts: [
+				{
+					site_id: "s1",
+					host_name: "dev-spoke",
+					version: "dev",
+					online_at: null,
+					is_hub: false,
+					state: "skipped",
+				},
+				{
+					site_id: "h1",
+					host_name: "hub",
+					version: "0.0.299",
+					online_at: null,
+					is_hub: true,
+					state: "upgraded",
+				},
+			],
+		}));
+		const TopBar = (await import("../../components/TopBar.svelte")).default;
+		const { target } = await dom.mount(TopBar, {});
+		await dom.settle();
+		expect(target.querySelector(".rollout")?.textContent?.trim()).toBe("Rollout 0.0.299 · 1/1");
+	});
 });

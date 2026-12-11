@@ -2,9 +2,12 @@ import { describe, expect, it } from "bun:test";
 import {
 	bareVersion,
 	canaryOrder,
+	compareSemver,
 	computeRolloutView,
 	evaluateRolloutStep,
 	expandArtifactUrl,
+	isDevVersion,
+	isHostEligibleForRollout,
 	parseRolloutRecord,
 	type ReleaseTarget,
 	type RolloutHost,
@@ -165,6 +168,40 @@ describe("evaluateRolloutStep", () => {
 		});
 		expect(evaluateRolloutStep({ ...base, target: t, siteId: "site-hub" }).eligible).toBe(true);
 	});
+
+	it("skips dev builds and does not block later hosts on them", () => {
+		const mixedHosts: RolloutHost[] = [
+			{ site_id: "site-a", host_name: "spoke-a", version: "dev", online_at: BEFORE },
+			{ site_id: "site-c", host_name: "spoke-c", version: "0.0.279", online_at: BEFORE },
+			{ site_id: "site-hub", host_name: "hub", version: "0.0.279", online_at: BEFORE },
+		];
+		expect(
+			evaluateRolloutStep({
+				...base,
+				hosts: mixedHosts,
+				localVersion: "dev",
+				target: target(),
+				siteId: "site-a",
+			}),
+		).toEqual({ eligible: false, reason: "skipped" });
+		expect(
+			evaluateRolloutStep({ ...base, hosts: mixedHosts, target: target(), siteId: "site-c" }),
+		).toEqual({ eligible: true });
+	});
+
+	it("skips all spokes and lets the hub upgrade immediately under hub_only", () => {
+		const t = target({ hub_only: true });
+		expect(evaluateRolloutStep({ ...base, target: t, siteId: "site-a" })).toEqual({
+			eligible: false,
+			reason: "skipped",
+		});
+		expect(evaluateRolloutStep({ ...base, target: t, siteId: "site-hub" })).toEqual({
+			eligible: true,
+		});
+		expect(
+			evaluateRolloutStep({ ...base, hubSiteId: null, target: t, siteId: "site-hub" }),
+		).toEqual({ eligible: false, reason: "skipped" });
+	});
 });
 
 describe("computeRolloutView", () => {
@@ -191,6 +228,39 @@ describe("computeRolloutView", () => {
 			["site-hub", "upgrading", true],
 		]);
 		expect(view.hosts[1]?.error).toBe("preflight failed");
+	});
+
+	it("marks dev hosts and non-hub hosts on hub_only targets as skipped", () => {
+		const devHosts: RolloutHost[] = [
+			{ site_id: "site-a", host_name: "spoke-a", version: "dev", online_at: BEFORE },
+			{ site_id: "site-c", host_name: "spoke-c", version: "0.0.279", online_at: BEFORE },
+			{ site_id: "site-hub", host_name: "hub", version: "0.0.279", online_at: BEFORE },
+		];
+		const clusterView = computeRolloutView({
+			target: target(),
+			halt: null,
+			statuses: [],
+			hosts: devHosts,
+			hubSiteId: "site-hub",
+		});
+		expect(clusterView.hosts.map((h) => [h.site_id, h.state])).toEqual([
+			["site-a", "skipped"],
+			["site-c", "pending"],
+			["site-hub", "pending"],
+		]);
+
+		const hubOnlyView = computeRolloutView({
+			target: target({ hub_only: true }),
+			halt: null,
+			statuses: [],
+			hosts: devHosts,
+			hubSiteId: "site-hub",
+		});
+		expect(hubOnlyView.hosts.map((h) => [h.site_id, h.state])).toEqual([
+			["site-a", "skipped"],
+			["site-c", "skipped"],
+			["site-hub", "pending"],
+		]);
 	});
 });
 
@@ -223,5 +293,16 @@ describe("records and helpers", () => {
 		expect(
 			expandArtifactUrl("https://h/{tag}/{version}/{asset}", "0.0.280", "bound-linux-amd64"),
 		).toBe("https://h/v0.0.280/0.0.280/bound-linux-amd64");
+		expect(isDevVersion("dev")).toBe(true);
+		expect(isDevVersion(" DEV ")).toBe(true);
+		expect(isDevVersion("0.0.280")).toBe(false);
+		expect(isDevVersion(null)).toBe(false);
+		expect(compareSemver("0.0.280", "0.0.279")).toBe(1);
+		expect(compareSemver("v0.0.280", "0.0.280")).toBe(0);
+		expect(compareSemver("0.0.279", "0.1.0")).toBe(-1);
+		expect(compareSemver("dev", "0.0.280")).toBeNull();
+		expect(
+			isHostEligibleForRollout({ site_id: "site-a", version: "dev" }, target(), "site-hub"),
+		).toBe(false);
 	});
 });

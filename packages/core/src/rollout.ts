@@ -76,18 +76,18 @@ function resolveHubSiteId(db: Database): string | null {
 	return findHostSiteIdByName(db, hubName)?.site_id ?? null;
 }
 
-export function readRolloutSnapshot(db: Database): RolloutSnapshot {
+export function readRolloutSnapshot(db: Database, hubSiteId?: string | null): RolloutSnapshot {
 	return {
 		target: readRolloutTarget(db),
 		halt: readRolloutHalt(db),
 		statuses: listRolloutStatuses(db),
 		hosts: listHostRolloutRows(db),
-		hubSiteId: resolveHubSiteId(db),
+		hubSiteId: hubSiteId ?? resolveHubSiteId(db),
 	};
 }
 
-export function loadRolloutView(db: Database): RolloutView {
-	return computeRolloutView(readRolloutSnapshot(db));
+export function loadRolloutView(db: Database, hubSiteId?: string | null): RolloutView {
+	return computeRolloutView(readRolloutSnapshot(db, hubSiteId));
 }
 
 /** Upserts a cluster_config row; a tombstoned key is un-tombstoned by UPDATE, never re-INSERTed. */

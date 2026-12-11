@@ -877,12 +877,16 @@ async function bootNode(
 		const rolloutConfigDir = args.configDir || "config";
 		const rolloutDataDir = resolveDataDir(rolloutConfigDir);
 		const outcomeFile = rollout.rolloutOutcomePath(rolloutDataDir);
+		const localVersion = getBuildInfo().version;
+		const topologyRole = resolveTopologyRole(appContext.optionalConfig);
+		const effectiveHubSiteId = topologyRole === "hub" ? appContext.siteId : (hubSiteId ?? null);
 		const rolloutHandle = rollout.startRolloutReconciler(
 			{
 				db: appContext.db,
 				siteId: appContext.siteId,
 				hostName: appContext.hostName,
-				localVersion: getBuildInfo().version,
+				localVersion,
+				hubSiteId: effectiveHubSiteId,
 				now: () => new Date(),
 				launch: rollout.createRolloutLauncher({
 					configDir: rolloutConfigDir,
@@ -899,6 +903,22 @@ async function bootNode(
 			rollout.rolloutIntervalMs(process.env),
 		);
 		stack.defer(() => rolloutHandle.stop());
+
+		const serviceConfig = appContext.optionalConfig.service?.ok
+			? appContext.optionalConfig.service.value
+			: undefined;
+		const autoRollout = serviceConfig?.auto_rollout;
+		if (autoRollout?.enabled && topologyRole !== "spoke") {
+			const autoHandle = rollout.startAutoRolloutPoller({
+				db: appContext.db,
+				siteId: appContext.siteId,
+				localVersion,
+				config: autoRollout,
+				now: () => new Date(),
+				log: (message, meta) => appContext.logger.info(message, meta),
+			});
+			stack.defer(() => autoHandle.stop());
+		}
 	}
 	const { schedulerHandle } = agentLoopFactory
 		? timeStep(appContext.logger, "scheduler", () =>

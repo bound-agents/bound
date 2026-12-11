@@ -41,6 +41,8 @@ export const releaseTargetSchema = z
 		signing_public_key: nonEmpty.optional(),
 		/** Upgrade the hub before the spokes. */
 		hub_first: z.boolean().optional(),
+		/** Upgrade only the hub; skip all spokes. */
+		hub_only: z.boolean().optional(),
 		/** ISO 8601 time the target was set; gates `online_at` of upgraded hosts. */
 		set_at: nonEmpty,
 	})
@@ -98,6 +100,46 @@ export function versionsMatch(a: string | null | undefined, b: string | null | u
 	return bareVersion(a) === bareVersion(b);
 }
 
+/** True when `version` marks an unversioned local/source dev build. */
+export function isDevVersion(version: string | null | undefined): boolean {
+	return version !== null && version !== undefined && version.trim().toLowerCase() === "dev";
+}
+
+/**
+ * Compares two `v?MAJOR.MINOR.PATCH` release versions. Returns -1, 0, or 1,
+ * or null when either input is not a three-part release semver (e.g. `"dev"`).
+ */
+export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
+	const parse = (v: string): [number, number, number] | null => {
+		const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v.trim());
+		if (!m) return null;
+		return [Number(m[1]), Number(m[2]), Number(m[3])];
+	};
+	const pa = parse(a);
+	const pb = parse(b);
+	if (pa === null || pb === null) return null;
+	const [a0, a1, a2] = pa;
+	const [b0, b1, b2] = pb;
+	if (a0 !== b0) return a0 < b0 ? -1 : 1;
+	if (a1 !== b1) return a1 < b1 ? -1 : 1;
+	if (a2 !== b2) return a2 < b2 ? -1 : 1;
+	return 0;
+}
+
+/**
+ * Whether `host` participates in `target`: dev builds never participate, and
+ * `hub_only` targets include only the resolved hub.
+ */
+export function isHostEligibleForRollout(
+	host: Pick<RolloutHost, "site_id" | "version">,
+	target: ReleaseTarget | null,
+	hubSiteId: string | null,
+): boolean {
+	if (isDevVersion(host.version)) return false;
+	if (target?.hub_only === true) return hubSiteId !== null && host.site_id === hubSiteId;
+	return true;
+}
+
 /** Substitutes `{asset}`, `{tag}` (`v`-prefixed) and `{version}` (bare) in an artifact URL template. */
 export function expandArtifactUrl(template: string, version: string, asset: string): string {
 	const bare = bareVersion(version);
@@ -150,7 +192,7 @@ export type RolloutGate =
 	| { eligible: true }
 	| {
 			eligible: false;
-			reason: "no-target" | "halted" | "already-upgraded" | "waiting" | "unknown-host";
+			reason: "no-target" | "halted" | "already-upgraded" | "waiting" | "unknown-host" | "skipped";
 			/** For `waiting`: the earlier host that has not finished yet. */
 			waitingOn?: string;
 	  };
@@ -178,11 +220,17 @@ export interface RolloutGateInput {
 export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	const { target, halt, statuses, hosts, hubSiteId, siteId, localVersion } = input;
 	if (target === null) return { eligible: false, reason: "no-target" };
+	if (isDevVersion(localVersion)) return { eligible: false, reason: "skipped" };
+	if (target.hub_only === true && (hubSiteId === null || siteId !== hubSiteId)) {
+		return { eligible: false, reason: "skipped" };
+	}
 	if (halt !== null) return { eligible: false, reason: "halted" };
 	if (versionsMatch(localVersion, target.version)) {
 		return { eligible: false, reason: "already-upgraded" };
 	}
-	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true);
+	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true).filter((h) =>
+		isHostEligibleForRollout(h, target, hubSiteId),
+	);
 	const index = order.findIndex((h) => h.site_id === siteId);
 	if (index === -1) return { eligible: false, reason: "unknown-host" };
 	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
@@ -197,7 +245,7 @@ export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	return { eligible: true };
 }
 
-export type RolloutHostState = "upgraded" | "pending" | "upgrading" | "halted";
+export type RolloutHostState = "upgraded" | "pending" | "upgrading" | "halted" | "skipped";
 
 export interface RolloutHostView {
 	site_id: string;
@@ -239,6 +287,9 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 		if (target === null) return { ...base, state: "pending" };
 		if (halt !== null && halt.site_id === host.site_id) {
 			return { ...base, state: "halted", error: halt.error };
+		}
+		if (!isHostEligibleForRollout(host, target, hubSiteId)) {
+			return { ...base, state: "skipped" };
 		}
 		const status = statusBySite.get(host.site_id);
 		if (statusUpgradedTo(status, target)) return { ...base, state: "upgraded" };

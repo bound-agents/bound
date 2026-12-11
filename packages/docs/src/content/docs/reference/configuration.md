@@ -536,6 +536,11 @@ Daemon lifecycle settings. When this file is absent, the defaults below apply.
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `drain_timeout_ms` | [duration](#duration-fields) ≥ 0 | `120000` (`"PT2M"`) | How long a graceful restart (`bound service restart`, `bound service upgrade`, staged rollouts) waits for running turns and tasks to finish before stopping anyway. `0` stops at once. See [Run Bound as a service](/bound/operations/run-as-service/#graceful-restarts-drain-in-flight-work). |
+| `auto_rollout.enabled` | boolean | `false` | When `true` on a hub running a release build, polls GitHub for newer releases and writes `release.target` automatically. Ignored on spokes and `dev` builds. |
+| `auto_rollout.scope` | `"hub"` \| `"cluster"` | `"hub"` | `"hub"` sets `hub_only` so only the hub upgrades; `"cluster"` rolls out across all non-`dev` hosts in canary order. |
+| `auto_rollout.repo` | string | `"bound-agents/bound"` | GitHub `owner/repo` polled for releases. |
+| `auto_rollout.interval_ms` | [duration](#duration-fields) ≥ 10000 | `300000` (`"PT5M"`) | How often the hub checks `/releases/latest` (uses conditional `ETag` requests). |
+| `auto_rollout.hub_first` | boolean | `false` | When `scope` is `"cluster"`, upgrade the hub before spokes. |
 
 ---
 

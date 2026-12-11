@@ -658,6 +658,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				price_per_m_cache_write_1h: b.price_per_m_cache_write_1h,
 			})),
 			siteId: appContext.siteId,
+			...(hubSiteId && { hubSiteId }),
 			// Sync server config — forwarded to the webhooks route so it can
 			// enumerate the local webhook delivery URL alongside any cluster
 			// peers' URLs (#36). Webhook ingestion is on the sync port.

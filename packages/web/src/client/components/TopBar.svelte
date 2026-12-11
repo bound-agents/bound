@@ -35,7 +35,8 @@
 				rollout = null;
 				return;
 			}
-			const done = view.hosts.filter((h) => h.state === "upgraded").length;
+			const participating = view.hosts.filter((h) => h.state !== "skipped");
+			const done = participating.filter((h) => h.state === "upgraded").length;
 			const version = view.target?.version ?? view.halt?.version ?? "?";
 			rollout = view.halt
 				? {
@@ -44,7 +45,7 @@
 						title: view.halt.error,
 					}
 				: {
-						text: `Rollout ${version} · ${done}/${view.hosts.length}`,
+						text: `Rollout ${version} · ${done}/${participating.length}`,
 						halted: false,
 						title: view.hosts.map((h) => `${h.host_name}: ${h.state}`).join("\n"),
 					};

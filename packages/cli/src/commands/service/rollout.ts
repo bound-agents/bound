@@ -11,8 +11,22 @@ import type { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { haltRollout, readRolloutSnapshot, recordRolloutStatus } from "@bound/core";
-import { bareVersion, evaluateRolloutStep, type ReleaseTarget, versionsMatch } from "@bound/shared";
+import {
+	haltRollout,
+	readRolloutSnapshot,
+	recordRolloutStatus,
+	setRolloutTarget,
+} from "@bound/core";
+import {
+	type AutoRolloutConfig,
+	bareVersion,
+	compareSemver,
+	evaluateRolloutStep,
+	isDevVersion,
+	type ReleaseTarget,
+	versionsMatch,
+} from "@bound/shared";
+import { buildRolloutTarget } from "../rollout.js";
 import { resolveServicePaths } from "./paths.js";
 import type { UpgradeOutcome } from "./upgrade.js";
 
@@ -31,6 +45,8 @@ export interface RolloutReconcilerDeps {
 	hostName: string;
 	/** The version this daemon runs (`getBuildInfo().version`). */
 	localVersion: string;
+	/** Resolved hub site_id from daemon topology; overrides `cluster_hub` name lookup when set. */
+	hubSiteId?: string | null;
 	now: () => Date;
 	/** Starts this host's upgrade. A throw counts as a failed attempt. */
 	launch: (target: ReleaseTarget) => Promise<void>;
@@ -45,6 +61,7 @@ export type RolloutTick =
 	| { action: "idle" }
 	| { action: "halted" }
 	| { action: "waiting"; waitingOn?: string }
+	| { action: "skipped" }
 	| { action: "upgraded" }
 	| { action: "upgrading" }
 	| { action: "launched"; version: string }
@@ -90,7 +107,7 @@ function recordUpgraded(deps: RolloutReconcilerDeps, target: ReleaseTarget): Rol
  * in canary order keeps waiting and a rollback inside the window still halts.
  */
 export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise<RolloutTick> {
-	const snapshot = readRolloutSnapshot(deps.db);
+	const snapshot = readRolloutSnapshot(deps.db, deps.hubSiteId);
 	const { target } = snapshot;
 	const upgraded = target !== null && versionsMatch(deps.localVersion, target.version);
 	const own = snapshot.statuses.find((s) => s.site_id === deps.siteId);
@@ -123,6 +140,13 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 	}
 
 	if (target === null) return { action: "idle" };
+	if (
+		isDevVersion(deps.localVersion) ||
+		(target.hub_only === true &&
+			(snapshot.hubSiteId === null || deps.siteId !== snapshot.hubSiteId))
+	) {
+		return { action: "skipped" };
+	}
 	const inFlight = own?.state === "upgrading" && versionsMatch(own.version, target.version);
 	if (upgraded) {
 		if (own?.state === "upgraded" && versionsMatch(own.version, target.version)) {
@@ -157,6 +181,7 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 		localVersion: deps.localVersion,
 	});
 	if (!gate.eligible) {
+		if (gate.reason === "skipped") return { action: "skipped" };
 		return gate.reason === "waiting"
 			? { action: "waiting", waitingOn: gate.waitingOn }
 			: { action: "waiting" };
@@ -375,4 +400,153 @@ export function rolloutIntervalMs(env: NodeJS.ProcessEnv): number {
 	const raw = env[ROLLOUT_INTERVAL_ENV];
 	const parsed = raw === undefined ? Number.NaN : Number(raw);
 	return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_INTERVAL_MS;
+}
+
+export interface AutoRolloutDeps {
+	db: Database;
+	siteId: string;
+	localVersion: string;
+	config: AutoRolloutConfig;
+	now: () => Date;
+	fetch?: typeof fetch;
+	log?: (message: string, meta?: Record<string, unknown>) => void;
+}
+
+export type AutoRolloutTick =
+	| {
+			action: "skipped";
+			reason: "dev-build" | "not-modified" | "no-release" | "prerelease" | "incomplete-assets";
+	  }
+	| { action: "up-to-date"; latest: string }
+	| { action: "already-targeted"; latest: string }
+	| { action: "targeted"; version: string }
+	| { action: "error"; error: string };
+
+interface GithubLatestRelease {
+	tag_name?: unknown;
+	draft?: unknown;
+	prerelease?: unknown;
+	assets?: Array<{ name?: unknown }>;
+}
+
+/**
+ * Polls the configured GitHub repository's latest release once and writes
+ * `release.target` when a newer, complete release has been published.
+ */
+export async function pollAutoRolloutOnce(
+	deps: AutoRolloutDeps,
+	etagState?: { etag?: string },
+): Promise<AutoRolloutTick> {
+	if (
+		isDevVersion(deps.localVersion) ||
+		compareSemver(deps.localVersion, deps.localVersion) === null
+	) {
+		return { action: "skipped", reason: "dev-build" };
+	}
+	const url = `https://api.github.com/repos/${deps.config.repo}/releases/latest`;
+	const headers: Record<string, string> = {
+		Accept: "application/vnd.github+json",
+		"User-Agent": "bound-auto-rollout",
+	};
+	if (etagState?.etag) headers["If-None-Match"] = etagState.etag;
+
+	const fetchFn = deps.fetch ?? fetch;
+	let response: Response;
+	try {
+		response = await fetchFn(url, { headers });
+	} catch (error) {
+		return { action: "error", error: error instanceof Error ? error.message : String(error) };
+	}
+	if (response.status === 304) return { action: "skipped", reason: "not-modified" };
+	if (response.status === 404) return { action: "skipped", reason: "no-release" };
+	if (!response.ok)
+		return { action: "error", error: `GitHub API returned HTTP ${response.status}` };
+
+	const nextEtag = response.headers.get("etag");
+	if (etagState && nextEtag) etagState.etag = nextEtag;
+
+	let body: GithubLatestRelease;
+	try {
+		body = (await response.json()) as GithubLatestRelease;
+	} catch (error) {
+		return { action: "error", error: error instanceof Error ? error.message : String(error) };
+	}
+	if (body.draft === true || body.prerelease === true) {
+		return { action: "skipped", reason: "prerelease" };
+	}
+	if (typeof body.tag_name !== "string") {
+		return { action: "skipped", reason: "no-release" };
+	}
+	const latest = bareVersion(body.tag_name);
+	const cmpLocal = compareSemver(latest, deps.localVersion);
+	if (cmpLocal === null) return { action: "skipped", reason: "no-release" };
+	if (cmpLocal <= 0) return { action: "up-to-date", latest };
+
+	const hasChecksums =
+		Array.isArray(body.assets) && body.assets.some((a) => a?.name === "SHA256SUMS");
+	if (!hasChecksums) return { action: "skipped", reason: "incomplete-assets" };
+
+	const snapshot = readRolloutSnapshot(deps.db);
+	if (snapshot.target !== null) {
+		const cmpTarget = compareSemver(latest, snapshot.target.version);
+		if (cmpTarget !== null && cmpTarget <= 0) {
+			return { action: "already-targeted", latest };
+		}
+	}
+
+	const target = buildRolloutTarget(
+		{
+			version: latest,
+			repo: deps.config.repo,
+			hubFirst: deps.config.hub_first,
+			hubOnly: deps.config.scope === "hub",
+		},
+		deps.now(),
+	);
+	setRolloutTarget(deps.db, target, deps.siteId);
+	deps.log?.("[rollout] Auto-rollout targeted new release", {
+		version: target.version,
+		scope: deps.config.scope,
+		repo: deps.config.repo,
+	});
+	return { action: "targeted", version: target.version };
+}
+
+export interface AutoRolloutHandle {
+	stop(): void;
+	tick(): Promise<AutoRolloutTick | null>;
+}
+
+/** Runs {@link pollAutoRolloutOnce} on `deps.config.interval_ms`, one poll at a time. */
+export function startAutoRolloutPoller(deps: AutoRolloutDeps): AutoRolloutHandle {
+	let running = false;
+	let stopped = false;
+	const etagState: { etag?: string } = {};
+	const tick = async (): Promise<AutoRolloutTick | null> => {
+		if (running || stopped) return null;
+		running = true;
+		try {
+			const res = await pollAutoRolloutOnce(deps, etagState);
+			if (res.action === "error") {
+				deps.log?.("[rollout] Auto-rollout poll failed", { error: res.error });
+			}
+			return res;
+		} catch (error) {
+			deps.log?.("[rollout] Auto-rollout poll failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return null;
+		} finally {
+			running = false;
+		}
+	};
+	const timer = setInterval(() => void tick(), deps.config.interval_ms);
+	timer.unref?.();
+	return {
+		stop() {
+			stopped = true;
+			clearInterval(timer);
+		},
+		tick,
+	};
 }

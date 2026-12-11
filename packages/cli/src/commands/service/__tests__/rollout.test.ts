@@ -17,6 +17,7 @@ import type { ReleaseTarget } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	createRolloutLauncher,
+	pollAutoRolloutOnce,
 	type RolloutReconcilerDeps,
 	readOutcomeFile,
 	reconcileRolloutOnce,
@@ -24,6 +25,7 @@ import {
 	rolloutHookSpawnArgs,
 	rolloutIntervalMs,
 	rolloutOutcomePath,
+	startAutoRolloutPoller,
 	startRolloutReconciler,
 	upgradeArgv,
 } from "../rollout";
@@ -397,6 +399,174 @@ describe("staged rollout across a three-host cluster", () => {
 		spokeA.outcome = { version: "0.0.100", ok: false, error: "old", finished_at: SET_AT };
 		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
 		expect(loadRolloutView(db).halt).toBeNull();
+	});
+
+	it("skips dev spokes without blocking release spokes or the hub", async () => {
+		spokeA.deps.localVersion = "dev";
+		updateRow(db, "hosts", "site-a", { version: "dev" }, "site-a");
+		setRolloutTarget(db, target(), "site-hub");
+
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({ action: "skipped" });
+		expect(spokeA.launches).toEqual([]);
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect(loadRolloutView(db).hosts.map((h) => [h.site_id, h.state])).toEqual([
+			["site-a", "skipped"],
+			["site-b", "upgraded"],
+			["site-hub", "upgraded"],
+		]);
+	});
+
+	it("skips all spokes and upgrades only the hub on a hub_only target", async () => {
+		setRolloutTarget(db, target({ hub_only: true }), "site-hub");
+
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({ action: "skipped" });
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "skipped" });
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect(spokeA.launches).toEqual([]);
+		expect(spokeB.launches).toEqual([]);
+		expect(hub.launches).toEqual([NEW]);
+	});
+});
+
+describe("auto-rollout poller", () => {
+	let db: Database;
+	beforeEach(() => {
+		db = freshDb();
+	});
+
+	const baseConfig = {
+		enabled: true,
+		scope: "hub" as const,
+		repo: "bound-agents/bound",
+		interval_ms: 60_000,
+		hub_first: false,
+	};
+
+	const releaseResponse = (tag: string, assets: string[] = ["SHA256SUMS"], extra = {}) =>
+		new Response(
+			JSON.stringify({
+				tag_name: tag,
+				draft: false,
+				prerelease: false,
+				assets: assets.map((name) => ({ name })),
+				...extra,
+			}),
+			{ status: 200, headers: { etag: `"etag-${tag}"` } },
+		);
+
+	it("targets a newer release with SHA256SUMS and skips when already up-to-date or targeted", async () => {
+		const seenHeaders: Array<HeadersInit | undefined> = [];
+		const etagState: { etag?: string } = {};
+		const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+			seenHeaders.push(init?.headers);
+			return releaseResponse("v0.0.299");
+		}) as unknown as typeof fetch;
+
+		const first = await pollAutoRolloutOnce(
+			{
+				db,
+				siteId: "site-hub",
+				localVersion: "0.0.298",
+				config: baseConfig,
+				now: () => new Date(SET_AT),
+				fetch: fakeFetch,
+			},
+			etagState,
+		);
+		expect(first).toEqual({ action: "targeted", version: "0.0.299" });
+		expect(etagState.etag).toBe('"etag-v0.0.299"');
+		const view = loadRolloutView(db, "site-hub");
+		expect(view.target?.version).toBe("0.0.299");
+		expect(view.target?.hub_only).toBe(true);
+
+		const second = await pollAutoRolloutOnce(
+			{
+				db,
+				siteId: "site-hub",
+				localVersion: "0.0.298",
+				config: baseConfig,
+				now: () => new Date(SET_AT),
+				fetch: fakeFetch,
+			},
+			etagState,
+		);
+		expect(second).toEqual({ action: "already-targeted", latest: "0.0.299" });
+		expect((seenHeaders[1] as Record<string, string>)["If-None-Match"]).toBe('"etag-v0.0.299"');
+
+		const upToDate = await pollAutoRolloutOnce({
+			db,
+			siteId: "site-hub",
+			localVersion: "0.0.299",
+			config: baseConfig,
+			now: () => new Date(SET_AT),
+			fetch: fakeFetch,
+		});
+		expect(upToDate).toEqual({ action: "up-to-date", latest: "0.0.299" });
+	});
+
+	it("skips dev builds, 304 responses, prereleases, and incomplete releases without SHA256SUMS", async () => {
+		const devRes = await pollAutoRolloutOnce({
+			db,
+			siteId: "site-hub",
+			localVersion: "dev",
+			config: baseConfig,
+			now: () => new Date(SET_AT),
+		});
+		expect(devRes).toEqual({ action: "skipped", reason: "dev-build" });
+
+		const notMod = await pollAutoRolloutOnce({
+			db,
+			siteId: "site-hub",
+			localVersion: "0.0.298",
+			config: baseConfig,
+			now: () => new Date(SET_AT),
+			fetch: (async () => new Response(null, { status: 304 })) as unknown as typeof fetch,
+		});
+		expect(notMod).toEqual({ action: "skipped", reason: "not-modified" });
+
+		const pre = await pollAutoRolloutOnce({
+			db,
+			siteId: "site-hub",
+			localVersion: "0.0.298",
+			config: baseConfig,
+			now: () => new Date(SET_AT),
+			fetch: (async () =>
+				releaseResponse("v0.0.299", ["SHA256SUMS"], {
+					prerelease: true,
+				})) as unknown as typeof fetch,
+		});
+		expect(pre).toEqual({ action: "skipped", reason: "prerelease" });
+
+		const incomplete = await pollAutoRolloutOnce({
+			db,
+			siteId: "site-hub",
+			localVersion: "0.0.298",
+			config: baseConfig,
+			now: () => new Date(SET_AT),
+			fetch: (async () => releaseResponse("v0.0.299", [])) as unknown as typeof fetch,
+		});
+		expect(incomplete).toEqual({ action: "skipped", reason: "incomplete-assets" });
+	});
+
+	it("startAutoRolloutPoller runs one tick at a time and stops cleanly", async () => {
+		const handle = startAutoRolloutPoller({
+			db,
+			siteId: "site-hub",
+			localVersion: "0.0.298",
+			config: { ...baseConfig, scope: "cluster", hub_first: true },
+			now: () => new Date(SET_AT),
+			fetch: (async () => releaseResponse("v0.0.299")) as unknown as typeof fetch,
+		});
+		expect(await handle.tick()).toEqual({ action: "targeted", version: "0.0.299" });
+		const targetRow = loadRolloutView(db, "site-hub").target;
+		expect(targetRow?.hub_only).toBeUndefined();
+		expect(targetRow?.hub_first).toBe(true);
+		handle.stop();
+		expect(await handle.tick()).toBeNull();
 	});
 });
 

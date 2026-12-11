@@ -225,11 +225,18 @@ curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' 
 
 ## Roll out a release across the cluster
 
-`boundctl rollout set v0.0.280` upgrades every host in the cluster, one at a time: spokes first in
-lexical host-ID order, the hub last (or first with `--hub-first`). Each host's daemon runs a
-reconciler that starts its own upgrade once every host before it reports `upgraded` for the target.
-Watch progress with `boundctl rollout status`; the commands are listed under
+`boundctl rollout set v0.0.280` upgrades every release host in the cluster, one at a time: spokes first in
+lexical host-ID order, the hub last (or first with `--hub-first`, or the hub alone with `--hub-only`).
+Hosts running a `dev` build are automatically skipped and never block later hosts. Each host's daemon
+runs a reconciler that starts its own upgrade once every eligible host before it reports `upgraded` for
+the target. Watch progress with `boundctl rollout status`; the commands are listed under
 [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
+
+To trigger rollouts automatically when a new GitHub release is published, enable `service.auto_rollout`
+on the hub (`service.json` or the `service` section of `config.js`). With `scope: "hub"` (the default),
+the hub polls `/releases/latest` using conditional `ETag` requests and writes a `hub_only` target once a
+newer release with `SHA256SUMS` is published. See
+[Configuration reference](/bound/reference/configuration/#servicejs--servicejson).
 
 When it is a host's turn, its daemon starts `bound service upgrade` in the background, so the
 host needs the compiled binary under `bound service install`. Its output goes to

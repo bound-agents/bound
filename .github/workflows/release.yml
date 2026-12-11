@@ -390,9 +390,11 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
 
   # Checksum every binary, then create the release (and, on dispatch, the tag).
+  # Wait for docker-manifest so the GHCR multi-arch tag exists before auto-rollout
+  # sees the published GitHub release.
   release:
     name: Release
-    needs: [prepare, build]
+    needs: [prepare, build, docker-manifest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

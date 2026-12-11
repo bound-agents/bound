@@ -1022,6 +1022,29 @@ export type MemoryConfig = z.infer<typeof memoryConfigSchema>;
 /** Default graceful-restart drain bound (#530): two minutes. */
 export const DEFAULT_DRAIN_TIMEOUT_MS = 120_000;
 
+/** Default GitHub release poll interval for automatic rollouts: five minutes. */
+export const DEFAULT_AUTO_ROLLOUT_INTERVAL_MS = 300_000;
+
+/** Default GitHub repository checked by automatic rollouts. */
+export const DEFAULT_AUTO_ROLLOUT_REPO = "bound-agents/bound";
+
+/**
+ * Automatic GitHub-release rollout settings. When enabled on a hub, the daemon
+ * polls the configured repository's latest release and writes `release.target`
+ * whenever a newer release is published.
+ */
+export const autoRolloutConfigSchema = z
+	.object({
+		enabled: z.boolean().default(false),
+		scope: z.enum(["hub", "cluster"]).default("hub"),
+		repo: z.string().min(1).default(DEFAULT_AUTO_ROLLOUT_REPO),
+		interval_ms: durationMsSchema({ min: 10_000 }).default(DEFAULT_AUTO_ROLLOUT_INTERVAL_MS),
+		hub_first: z.boolean().default(false),
+	})
+	.strict();
+
+export type AutoRolloutConfig = z.infer<typeof autoRolloutConfigSchema>;
+
 /**
  * Daemon lifecycle settings. `drain_timeout_ms` bounds how long a graceful
  * restart (`bound service restart`, upgrade, rollout) waits for in-flight
@@ -1030,6 +1053,7 @@ export const DEFAULT_DRAIN_TIMEOUT_MS = 120_000;
 export const serviceConfigSchema = z
 	.object({
 		drain_timeout_ms: durationMsSchema({ min: 0 }).default(DEFAULT_DRAIN_TIMEOUT_MS),
+		auto_rollout: autoRolloutConfigSchema.optional(),
 	})
 	.strict();
 

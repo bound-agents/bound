@@ -102,6 +102,8 @@ export interface RoutesConfig {
 	modelRouter?: ModelRouter | null;
 	/** This host's cluster role, for durable-relay routing on POST /v1/responses. */
 	topologyRole?: "hub" | "spoke";
+	/** Resolved hub site_id from daemon topology, for rollout hub resolution. */
+	hubSiteId?: string;
 	/** `sync.relay.inference_timeout_ms`, applied to relayed POST /v1/responses inference. */
 	inferenceTimeoutMs?: number;
 	/**
@@ -282,7 +284,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		sandbox: createSandboxRoutes(clusterFs ?? null),
 		persona: createPersonaRoutes(db),
 		agentName: createAgentNameRoutes(db),
-		rollout: createRolloutRoutes(db),
+		rollout: createRolloutRoutes(db, topologyRole === "hub" ? siteId : (config.hubSiteId ?? null)),
 		daemon: createDaemonRoutes(config.daemonControl ?? null),
 		responses: createResponsesRoutes(
 			db,

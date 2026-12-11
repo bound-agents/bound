@@ -126,4 +126,20 @@ describe("boundctl rollout (#344)", () => {
 			set_at: "2026-12-04T10:00:00.000Z",
 		});
 	});
+
+	it("supports --hub-only on rollout set and formats it in status", async () => {
+		const set = captureIO();
+		expect(
+			await main(["rollout", "set", "v0.0.299", "--hub-only", "--data-dir", dataDir], set.io),
+		).toBe(0);
+		expect(set.logs[0]).toContain("hub only");
+		const db = open();
+		const target = readRolloutSnapshot(db).target;
+		db.close();
+		expect(target?.hub_only).toBe(true);
+
+		const status = captureIO();
+		expect(await main(["rollout", "status", "--data-dir", dataDir], status.io)).toBe(0);
+		expect(status.logs[0]).toBe("Target:   0.0.299 (hub only)");
+	});
 });

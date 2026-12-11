@@ -27,6 +27,7 @@ export interface RolloutSetArgs {
 	sha256sumsSigUrl?: string;
 	signingPublicKey?: string;
 	hubFirst: boolean;
+	hubOnly?: boolean;
 	repo?: string;
 }
 
@@ -43,6 +44,7 @@ export function buildRolloutTarget(args: RolloutSetArgs, now: Date): ReleaseTarg
 		...(args.sha256sumsSigUrl !== undefined ? { sha256sums_sig_url: args.sha256sumsSigUrl } : {}),
 		...(args.signingPublicKey !== undefined ? { signing_public_key: args.signingPublicKey } : {}),
 		...(args.hubFirst ? { hub_first: true } : {}),
+		...(args.hubOnly ? { hub_only: true } : {}),
 		set_at: now.toISOString(),
 	});
 }
@@ -58,8 +60,9 @@ function requireSiteId(db: Database): string {
 /** Plain-text rendering of a rollout view. */
 export function formatRolloutView(view: RolloutView): string[] {
 	if (view.target === null) return ["No rollout target is set."];
+	const mode = view.target.hub_only ? " (hub only)" : view.target.hub_first ? " (hub first)" : "";
 	const lines = [
-		`Target:   ${view.target.version}${view.target.hub_first ? " (hub first)" : ""}`,
+		`Target:   ${view.target.version}${mode}`,
 		`Set at:   ${view.target.set_at}`,
 		`Signed:   ${view.target.signing_public_key ? "yes (ML-DSA-87 over SHA256SUMS)" : "no"}`,
 	];
@@ -97,7 +100,11 @@ export function runRolloutSet(
 	}
 	const target = buildRolloutTarget(args, now);
 	setRolloutTarget(db, target, requireSiteId(db));
-	io.log(`Rollout target set to ${target.version}. Hosts upgrade one at a time in canary order.`);
+	io.log(
+		target.hub_only
+			? `Rollout target set to ${target.version} (hub only). Only the hub will upgrade.`
+			: `Rollout target set to ${target.version}. Hosts upgrade one at a time in canary order.`,
+	);
 	return 0;
 }
 
