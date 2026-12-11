@@ -164,7 +164,13 @@ describe("WsTransport — oversize changelog frame splitting", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		createMinimalSchema(db);
-		transport = new WsTransport({ db, siteId: "hub", eventBus: new TypedEventEmitter() });
+		// Hub role: these entries are remote-authored, and only a hub forwards those (#603).
+		transport = new WsTransport({
+			db,
+			siteId: "hub",
+			eventBus: new TypedEventEmitter(),
+			isHub: true,
+		});
 		transport.start();
 	});
 

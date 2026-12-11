@@ -32,6 +32,7 @@ import {
 	isTableStateDigest,
 	LOCAL_WORK_TARGET,
 	listChangeLogEntriesAfterHlcForPeer,
+	listLocalChangeLogEntriesAfterHlc,
 	mergeDiffEntries,
 	mergeDiffPks,
 	mismatchedBuckets,
@@ -68,7 +69,7 @@ import {
 	VAULT_KEY_SYNC_TIMEOUT_MS,
 	type VaultKeyRing,
 } from "@bound/shared";
-import { getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
+import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
 import {
 	applyColumnChunk as applyColumnChunkFn,
 	applySnapshotRows,
@@ -182,6 +183,11 @@ export interface WsTransportConfig {
 	/** Cap on the doubling spool backoff delay (#456). Default 5s. */
 	spoolBackoffMaxMs?: number;
 	/**
+	 * Minimum interval between aggregate "still refusing" warnings while a peer's
+	 * spool sends stay refused (#596). Default 30s.
+	 */
+	spoolRefusalSummaryMs?: number;
+	/**
 	 * Local vault key ring (replicated credential store, R-CS9/R-CS10). When set,
 	 * every authenticated peer link exchanges `VAULT_KEY_SYNC` right after
 	 * `addPeer`; when absent the frame is ignored.
@@ -203,6 +209,67 @@ interface SpoolBackoffState {
 	delayMs: number;
 	/** The retry must re-send transferring rows a refused drain was carrying. */
 	resendTransferring: boolean;
+}
+
+/**
+ * Outbound frame classes for per-peer send instrumentation (#596). A fixed set,
+ * so per-peer stats stay bounded regardless of traffic.
+ */
+export type OutboundFrameClass =
+	"changelog" | "spool" | "inference" | "tool_relay" | "consistency" | "snapshot";
+
+/** Cumulative and since-last-mark send counters for one frame class. */
+export interface OutboundFrameClassStats {
+	frames: number;
+	bytes: number;
+	refusedFrames: number;
+	refusedBytes: number;
+	/** Frames/bytes accepted since the last refusal transition or summary. */
+	windowFrames: number;
+	windowBytes: number;
+}
+
+const INFERENCE_SPOOL_KINDS: ReadonlySet<string> = new Set([
+	"inference",
+	"inference_part",
+	"stream_chunk",
+	"stream_end",
+	"cache_warm",
+]);
+const TOOL_RELAY_SPOOL_KINDS: ReadonlySet<string> = new Set([
+	"tool_call",
+	"client_tool",
+	"client_result",
+	"result",
+	"error",
+	"resource_read",
+	"prompt_invoke",
+]);
+
+/** Attribute a SPOOL_TRANSFER batch to inference, tool relay, or generic spool traffic. */
+function classifySpoolBatch(rows: readonly DurableWorkRow[]): OutboundFrameClass {
+	let frameClass: OutboundFrameClass | null = null;
+	for (const row of rows) {
+		const rowClass: OutboundFrameClass = INFERENCE_SPOOL_KINDS.has(row.kind)
+			? "inference"
+			: TOOL_RELAY_SPOOL_KINDS.has(row.kind)
+				? "tool_relay"
+				: "spool";
+		if (frameClass === null) frameClass = rowClass;
+		else if (frameClass !== rowClass) return "spool";
+	}
+	return frameClass ?? "spool";
+}
+
+/** A peer whose spool sends are being refused (#596 transition logging). */
+interface SpoolRefusalState {
+	sinceMs: number;
+	lastSummaryMs: number;
+	refusals: number;
+	refusedRows: number;
+	refusedBytes: number;
+	/** Write/sweep drains skipped because the peer was pressure-latched. */
+	coalesced: number;
 }
 
 interface PeerConnection {
@@ -467,10 +534,15 @@ export class WsTransport {
 	private emittedAdvisoryChanges = new Set<string>();
 	/** Per-peer backoff retry after a refused (backpressured) spool send (#456). */
 	private spoolBackoff = new Map<string, SpoolBackoffState>();
+	/** Peers whose spool sends are currently refused, for transition logging (#596). */
+	private spoolRefusals = new Map<string, SpoolRefusalState>();
+	/** Per-peer outbound send counters by frame class (#596). */
+	private frameStats = new Map<string, Map<OutboundFrameClass, OutboundFrameClassStats>>();
 	/** True between {@link start} and {@link stop}; backoff retries arm only while running. */
 	private running = false;
 	private static readonly SPOOL_BACKOFF_INITIAL_MS = 200;
 	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
+	private static readonly SPOOL_REFUSAL_SUMMARY_MS = 30_000;
 
 	constructor(private config: WsTransportConfig) {
 		this.changelogCoalescer = new MicrotaskCoalescer((entries) => {
@@ -540,6 +612,8 @@ export class WsTransport {
 		this.changelogResendNeeded.delete(peerSiteId);
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
+		this.spoolRefusals.delete(peerSiteId);
+		this.frameStats.delete(peerSiteId);
 
 		const consistencyState = this.pendingConsistencyStream.get(peerSiteId);
 		if (consistencyState) {
@@ -881,12 +955,89 @@ export class WsTransport {
 		}
 		this.running = false;
 		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
+		this.spoolRefusals.clear();
 		this.config.logger?.debug("WsTransport stopped");
 	}
 
 	/**
+	 * Send one frame to a peer and record it under its frame class (#596).
+	 */
+	private sendTracked(
+		peer: PeerConnection,
+		frame: Uint8Array,
+		frameClass: OutboundFrameClass,
+	): boolean {
+		const sent = peer.sendFrame(frame);
+		let perPeer = this.frameStats.get(peer.peerSiteId);
+		if (!perPeer) {
+			perPeer = new Map();
+			this.frameStats.set(peer.peerSiteId, perPeer);
+		}
+		let stats = perPeer.get(frameClass);
+		if (!stats) {
+			stats = {
+				frames: 0,
+				bytes: 0,
+				refusedFrames: 0,
+				refusedBytes: 0,
+				windowFrames: 0,
+				windowBytes: 0,
+			};
+			perPeer.set(frameClass, stats);
+		}
+		if (sent) {
+			stats.frames++;
+			stats.bytes += frame.byteLength;
+			stats.windowFrames++;
+			stats.windowBytes += frame.byteLength;
+		} else {
+			stats.refusedFrames++;
+			stats.refusedBytes += frame.byteLength;
+		}
+		return sent;
+	}
+
+	/** Per-class outbound send counters for a peer (#596). Diagnostics/test seam. */
+	getOutboundFrameStats(
+		peerSiteId: string,
+	): Partial<Record<OutboundFrameClass, OutboundFrameClassStats>> {
+		const perPeer = this.frameStats.get(peerSiteId);
+		if (!perPeer) return {};
+		const out: Partial<Record<OutboundFrameClass, OutboundFrameClassStats>> = {};
+		for (const [frameClass, stats] of perPeer) out[frameClass] = { ...stats };
+		return out;
+	}
+
+	/**
+	 * Snapshot and reset each class's accepted-since-mark window, so a refusal log
+	 * names which traffic filled the socket buffer ahead of it (#596).
+	 */
+	private takeFrameWindow(peerSiteId: string): Record<string, { frames: number; bytes: number }> {
+		const window: Record<string, { frames: number; bytes: number }> = {};
+		for (const [frameClass, stats] of this.frameStats.get(peerSiteId) ?? []) {
+			if (stats.windowFrames > 0) {
+				window[frameClass] = { frames: stats.windowFrames, bytes: stats.windowBytes };
+			}
+			stats.windowFrames = 0;
+			stats.windowBytes = 0;
+		}
+		return window;
+	}
+
+	/**
+	 * Outbound changelog entries for a peer. A hub forwards every entry not
+	 * authored by the receiving peer (spoke A -> spoke B fanout). A spoke ships
+	 * only its own writes: every remote-authored entry it holds arrived from the
+	 * hub, so sending it back is an echo (#603).
+	 */
+	private isOutboundChangelogEntry(entry: { site_id: string }, peerSiteId: string): boolean {
+		if (this.config.isHub) return entry.site_id !== peerSiteId;
+		return entry.site_id === this.config.siteId;
+	}
+
+	/**
 	 * Flush batched changelog entries to all connected peers.
-	 * - Echo suppression: skip entries where entry.site_id === peerSiteId
+	 * - Echo suppression: see {@link isOutboundChangelogEntry}
 	 * - Updates last_sent cursor after sending
 	 * - On refusal, marks the peer for an ordered re-drain and holds later live
 	 *   pushes until that re-drain completes (#305)
@@ -903,8 +1054,9 @@ export class WsTransport {
 				continue;
 			}
 
-			// Echo suppression: filter out entries from this peer
-			const entriesToSend = entries.filter((entry) => entry.site_id !== peerSiteId);
+			const entriesToSend = entries.filter((entry) =>
+				this.isOutboundChangelogEntry(entry, peerSiteId),
+			);
 
 			if (entriesToSend.length === 0) {
 				continue;
@@ -915,7 +1067,7 @@ export class WsTransport {
 			const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
 			let lastSentHlc: string | null = null;
 			for (const { frame, lastHlc } of frames) {
-				if (!peer.sendFrame(frame)) {
+				if (!this.sendTracked(peer, frame, "changelog")) {
 					this.config.logger?.warn("WsTransport changelog_push backpressured", {
 						peerSiteId,
 						entryCount: entriesToSend.length,
@@ -1115,12 +1267,13 @@ export class WsTransport {
 	/**
 	 * Handle incoming changelog_ack frame from a peer.
 	 *
-	 * Updates last_sent cursor to the HLC the peer confirmed, and advances the
-	 * authoritative last_confirmed watermark. last_confirmed is advanced ONLY
-	 * here — never on the optimistic send-side write in flushChangelogEntries —
-	 * so it is a true acknowledgement watermark and the sole anchor authority
-	 * for delegation range segments (R-UD7/R-UD11). See
-	 * docs/design/specs/2026-06-29-unified-delegation.md.
+	 * Advances last_sent to the HLC the peer confirmed, and advances the
+	 * authoritative last_confirmed watermark. Both only move forward: a delayed
+	 * ACK for an earlier frame must not rewind the drain cursor (#602).
+	 * last_confirmed is advanced ONLY here — never on the optimistic send-side
+	 * write in flushChangelogEntries — so it is a true acknowledgement watermark
+	 * and the sole anchor authority for delegation range segments (R-UD7/R-UD11).
+	 * See docs/design/specs/2026-06-29-unified-delegation.md.
 	 */
 	handleChangelogAck(peerSiteId: string, payload: ChangelogAckPayload): void {
 		let { cursor } = payload;
@@ -1134,10 +1287,7 @@ export class WsTransport {
 			if (cursor > lastSent) cursor = lastSent;
 		}
 
-		updatePeerCursor(this.config.db, peerSiteId, {
-			last_sent: cursor,
-			last_confirmed: cursor,
-		});
+		advancePeerCursorFromAck(this.config.db, peerSiteId, cursor);
 
 		this.config.logger?.debug("WsTransport changelog_ack received", {
 			peerSiteId,
@@ -1160,7 +1310,8 @@ export class WsTransport {
 	 *
 	 * Called on reconnection to catch up missed entries.
 	 * - Gets last_sent HLC for this peer
-	 * - Queries change_log WHERE hlc > last_sent AND site_id != peerSiteId (echo suppression)
+	 * - Queries change_log WHERE hlc > last_sent with echo suppression (a hub skips
+	 *   the peer's own entries; a spoke sends only locally authored ones, #603)
 	 * - Batches entries in chunks of 100
 	 * - Sends each chunk as changelog_push frame
 	 * - Handles backpressure: if sendFrame returns false, stores pending callback
@@ -1210,14 +1361,27 @@ export class WsTransport {
 			let batchIndex = 0;
 
 			for (; !backpressured; batchIndex++) {
-				const rawRows = listChangeLogEntriesAfterHlcForPeer<{
+				type DrainRow = {
 					hlc: string;
 					table_name: string;
 					row_id: string;
 					site_id: string;
 					timestamp: string;
 					row_data: string;
-				}>(this.config.db, cursorHlc, peerSiteId, batchSize);
+				};
+				const rawRows = this.config.isHub
+					? listChangeLogEntriesAfterHlcForPeer<DrainRow>(
+							this.config.db,
+							cursorHlc,
+							peerSiteId,
+							batchSize,
+						)
+					: listLocalChangeLogEntriesAfterHlc<DrainRow>(
+							this.config.db,
+							cursorHlc,
+							this.config.siteId,
+							batchSize,
+						);
 
 				if (rawRows.length === 0) {
 					break;
@@ -1237,7 +1401,7 @@ export class WsTransport {
 
 				const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
 				for (const { frame, lastHlc, entryCount } of frames) {
-					if (!peer.sendFrame(frame)) {
+					if (!this.sendTracked(peer, frame, "changelog")) {
 						this.config.logger?.warn("WsTransport drain backpressured", {
 							peerSiteId,
 							batchIndex,
@@ -1433,6 +1597,10 @@ export class WsTransport {
 		if (targetSiteId === LOCAL_WORK_TARGET) return;
 		const nextHop = this.resolveSpoolNextHop(targetSiteId);
 		if (!nextHop) return;
+		// #596: a pressure-latched next hop already has a backoff drain armed that
+		// re-reads every pending row; a write-triggered send would only be refused
+		// and rolled back again. Leave the row pending for that drain.
+		if (this.coalesceIntoSpoolBackoff(nextHop, false)) return;
 		const capability = findHostWorkSpoolCapabilityById(this.config.db, nextHop);
 		if (!capability?.work_spool_capable) return;
 
@@ -1532,9 +1700,89 @@ export class WsTransport {
 		this.spoolBackoff.delete(peerSiteId);
 	}
 
+	/**
+	 * If the peer's spool is pressure-latched (a backoff retry is armed), fold
+	 * this write- or sweep-triggered drain into that retry instead of running an
+	 * independent pass against a socket that is already refusing (#596). Returns
+	 * true when the caller must skip its own send.
+	 */
+	private coalesceIntoSpoolBackoff(peerSiteId: string, resendTransferring: boolean): boolean {
+		const state = this.spoolBackoff.get(peerSiteId);
+		if (!state?.timer) return false;
+		state.resendTransferring ||= resendTransferring;
+		const refusal = this.spoolRefusals.get(peerSiteId);
+		if (refusal) refusal.coalesced++;
+		return true;
+	}
+
 	/** Number of peers with spool backoff state (armed or between retries). Test seam. */
 	pendingSpoolBackoffCount(): number {
 		return this.spoolBackoff.size;
+	}
+
+	/**
+	 * Transition logging for spool refusals (#596): warn on the first refusal of
+	 * a pressure episode, summarize at most once per summary interval while it
+	 * lasts, and log recovery with the episode's totals once a send lands.
+	 */
+	private noteSpoolSendOutcome(
+		peerSiteId: string,
+		sent: boolean,
+		frameClass: OutboundFrameClass,
+		rows: number,
+		frameBytes: number,
+	): void {
+		const now = Date.now();
+		const state = this.spoolRefusals.get(peerSiteId);
+		if (sent) {
+			if (!state) return;
+			this.spoolRefusals.delete(peerSiteId);
+			this.config.logger?.info("WsTransport spool sends recovered", {
+				peerSiteId,
+				durationMs: now - state.sinceMs,
+				refusals: state.refusals,
+				refusedRows: state.refusedRows,
+				refusedBytes: state.refusedBytes,
+				coalescedDrains: state.coalesced,
+			});
+			return;
+		}
+		if (!state) {
+			this.spoolRefusals.set(peerSiteId, {
+				sinceMs: now,
+				lastSummaryMs: now,
+				refusals: 1,
+				refusedRows: rows,
+				refusedBytes: frameBytes,
+				coalesced: 0,
+			});
+			// The frame never left this host (spoke-send vs hub-drop, #253). The
+			// accepted-since-mark window names the traffic that filled the buffer.
+			this.config.logger?.warn("WsTransport spool send refused", {
+				peerSiteId,
+				frameClass,
+				entryCount: rows,
+				frameBytes,
+				acceptedBeforeRefusal: this.takeFrameWindow(peerSiteId),
+			});
+			return;
+		}
+		state.refusals++;
+		state.refusedRows += rows;
+		state.refusedBytes += frameBytes;
+		const summaryMs = this.config.spoolRefusalSummaryMs ?? WsTransport.SPOOL_REFUSAL_SUMMARY_MS;
+		if (now - state.lastSummaryMs >= summaryMs) {
+			state.lastSummaryMs = now;
+			this.config.logger?.warn("WsTransport spool sends still refused", {
+				peerSiteId,
+				durationMs: now - state.sinceMs,
+				refusals: state.refusals,
+				refusedRows: state.refusedRows,
+				refusedBytes: state.refusedBytes,
+				coalescedDrains: state.coalesced,
+				acceptedSinceLastSummary: this.takeFrameWindow(peerSiteId),
+			});
+		}
 	}
 
 	/**
@@ -1569,27 +1817,20 @@ export class WsTransport {
 			})),
 		};
 		const frame = encodeFrame(WsMessageType.SPOOL_TRANSFER, payload, peer.symmetricKey);
-		const sent = peer.sendFrame(frame);
+		const frameClass = classifySpoolBatch(rows);
+		const sent = this.sendTracked(peer, frame, frameClass);
 		// #253 send-path observability: one debug line per batch send attempt so a wedge can be
 		// diagnosed as spoke-send vs hub-drop from the logs alone. Quiet when nothing is
 		// sent — the caller only reaches here with a non-empty batch.
 		this.config.logger?.debug("WsTransport spool send", {
 			peerSiteId,
 			ownerId: peer.ownerId,
+			frameClass,
 			entryCount: rows.length,
 			frameBytes: frame.byteLength,
 			sent,
 		});
-		if (!sent) {
-			// A refused frame is the line that settles spoke-send vs hub-drop on the next
-			// restart: the frame never left this host. (The peer's live bufferedAmount is not
-			// reachable from the transport's PeerConnection handle, which carries only the
-			// boolean-returning sendFrame; the refusal itself is the signal.)
-			this.config.logger?.warn("WsTransport spool send refused", {
-				peerSiteId,
-				entryCount: rows.length,
-			});
-		}
+		this.noteSpoolSendOutcome(peerSiteId, sent, frameClass, rows.length, frame.byteLength);
 		return sent;
 	}
 
@@ -1611,6 +1852,11 @@ export class WsTransport {
 		// A genuine reconnect is a fresh channel: restart the backoff ladder so a
 		// refusal on it retries promptly rather than at the old channel's delay.
 		if (reason === "reconnect") this.clearSpoolBackoff(peerSiteId);
+		// #596: a sweep against a pressure-latched peer folds into the armed backoff
+		// retry (which re-reads every pending row) instead of a separate pass.
+		if (reason === "sweep" && this.coalesceIntoSpoolBackoff(peerSiteId, resendTransferring)) {
+			return;
+		}
 
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) return;
@@ -1688,7 +1934,7 @@ export class WsTransport {
 			const batch = all.slice(i, i + batchSize);
 			const sent = this.sendSpoolTransfer(peerSiteId, batch);
 			if (!sent) {
-				this.config.logger?.warn("WsTransport spool drain backpressured", {
+				this.config.logger?.debug("WsTransport spool drain backpressured", {
 					peerSiteId,
 					batchIndex: i / batchSize,
 				});
@@ -2263,7 +2509,7 @@ export class WsTransport {
 			return true;
 		}
 
-		const sent = peer.sendFrame(frame);
+		const sent = this.sendTracked(peer, frame, "snapshot");
 		if (!sent) {
 			// Keep pendingRows intact — continueSnapshotSeed will resume from
 			// the current pendingCursor after the drain event fires.
@@ -2360,7 +2606,7 @@ export class WsTransport {
 			skeletonPayload,
 			peer.symmetricKey,
 		);
-		if (!peer.sendFrame(skeletonFrame)) return false;
+		if (!this.sendTracked(peer, skeletonFrame, "snapshot")) return false;
 
 		this.config.logger?.debug("[snapshot] Sent oversized row skeleton", {
 			peerSiteId,
@@ -2422,7 +2668,7 @@ export class WsTransport {
 					col_chunk_data: chunk,
 				};
 				const frame = encodeFrame(WsMessageType.SNAPSHOT_CHUNK, payload, peer.symmetricKey);
-				if (!peer.sendFrame(frame)) return false;
+				if (!this.sendTracked(peer, frame, "snapshot")) return false;
 
 				this.config.logger?.debug("[snapshot] Sent column chunk", {
 					peerSiteId,
@@ -2994,7 +3240,7 @@ export class WsTransport {
 				peer.symmetricKey,
 			);
 		}
-		const sent = peer.sendFrame(frame);
+		const sent = this.sendTracked(peer, frame, "consistency");
 		if (!sent) {
 			serving?.backpressured();
 			this.pendingConsistencyStream.set(peerSiteId, {
@@ -3050,7 +3296,7 @@ export class WsTransport {
 			return;
 		}
 
-		const sent = peer.sendFrame(state.frame);
+		const sent = this.sendTracked(peer, state.frame, "consistency");
 		if (!sent) return;
 		state.serving.resumed(performance.now() - (state.backpressureStartedAt ?? performance.now()));
 
@@ -3193,7 +3439,7 @@ export class WsTransport {
 			framePayload,
 			hubPeer.symmetricKey,
 		);
-		if (!hubPeer.sendFrame(frame)) {
+		if (!this.sendTracked(hubPeer, frame, "consistency")) {
 			observer?.sendFailed();
 			return Promise.reject(new Error("Failed to send consistency request"));
 		}
@@ -4003,7 +4249,7 @@ export class WsTransport {
 
 		if (!frame) return;
 
-		const sent = peer.sendFrame(frame);
+		const sent = this.sendTracked(peer, frame, "consistency");
 		if (!sent) {
 			return;
 		}
@@ -4066,7 +4312,7 @@ export class WsTransport {
 			{ request_id: requestId, tables },
 			hubPeer.symmetricKey,
 		);
-		if (!hubPeer.sendFrame(frame)) {
+		if (!this.sendTracked(hubPeer, frame, "consistency")) {
 			return Promise.reject(new Error("Failed to send row pull request"));
 		}
 

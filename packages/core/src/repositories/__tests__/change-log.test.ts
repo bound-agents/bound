@@ -10,6 +10,7 @@ import {
 	getChangeLogHorizon,
 	listChangeLogEntriesAfterHlcForPeer,
 	listChangeLogRowsAffectedAfter,
+	listLocalChangeLogEntriesAfterHlc,
 } from "../change-log";
 
 /** change_log is a local, append-only table — seed it with raw INSERTs. */
@@ -287,6 +288,26 @@ describe("change-log repository", () => {
 
 			const page3 = listChangeLogEntriesAfterHlcForPeer<{ hlc: string }>(db, "hlc-4", "peer-a", 2);
 			expect(page3).toEqual([]);
+		});
+	});
+
+	describe("listLocalChangeLogEntriesAfterHlc", () => {
+		it("pages only entries authored by the given site, strictly after afterHlc", () => {
+			const sites = ["spoke-a", "hub", "spoke-a", "spoke-b", "spoke-a"];
+			sites.forEach((site_id, i) => {
+				seedEntry(db, {
+					hlc: `hlc-${i + 1}`,
+					table_name: "messages",
+					row_id: `m${i + 1}`,
+					site_id,
+					timestamp: `2026-04-04T00:00:0${i + 1}.000Z`,
+				});
+			});
+
+			const page1 = listLocalChangeLogEntriesAfterHlc<{ hlc: string }>(db, "hlc-0", "spoke-a", 2);
+			expect(page1.map((r) => r.hlc)).toEqual(["hlc-1", "hlc-3"]);
+			const page2 = listLocalChangeLogEntriesAfterHlc<{ hlc: string }>(db, "hlc-3", "spoke-a", 2);
+			expect(page2.map((r) => r.hlc)).toEqual(["hlc-5"]);
 		});
 	});
 });

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
-import { getConfirmedSyncWatermark, getPeerCursor } from "../peer-cursor.js";
+import { getConfirmedSyncWatermark, getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import type { ChangelogPushPayload } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
@@ -191,6 +191,151 @@ describe("changelog backpressure ordering (#305)", () => {
 		transport.resumeChangelogDrain(PEER);
 		expect(delivered).toEqual([hlcs[2], hlcs[3]]);
 		expect(getPeerCursor(db, PEER)?.last_sent).toBe(hlcs[3]);
+	});
+
+	it("a delayed ACK for an earlier frame never rewinds last_sent (#602)", () => {
+		const drained = Array.from({ length: 250 }, (_, i) => persist(i + 1));
+		accept = (i) => i < 2; // two 100-entry batches accepted, third refused
+		transport.drainChangelog(PEER);
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(drained[199]);
+
+		// The ACK for the first frame lands after the drain moved past it.
+		transport.handleChangelogAck(PEER, { cursor: drained[99] });
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(drained[199]);
+		expect(getConfirmedSyncWatermark(db, PEER)).toBe(drained[99]);
+
+		// Resume re-sends only the refused tail, not the already-sent second frame.
+		accept = true;
+		delivered = [];
+		transport.resumeChangelogDrain(PEER);
+		expect(delivered).toEqual(drained.slice(200));
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(drained[249]);
+
+		// Out-of-order ACKs keep both cursors monotonic.
+		transport.handleChangelogAck(PEER, { cursor: drained[249] });
+		transport.handleChangelogAck(PEER, { cursor: drained[199] });
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(drained[249]);
+		expect(getConfirmedSyncWatermark(db, PEER)).toBe(drained[249]);
+	});
+});
+
+/**
+ * #603: in a star topology a spoke's remote-authored change_log entries all
+ * arrived from the hub. A spoke must ship only its own writes back; the hub
+ * keeps forwarding spoke A's entries to spoke B.
+ */
+describe("changelog echo suppression by topology role (#603)", () => {
+	const key = new Uint8Array(32).fill(7);
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	let transport: WsTransport;
+	let delivered: Array<{ hlc: string; site_id: string }>;
+
+	function sendFrame(frame: Uint8Array): boolean {
+		const decoded = decodeFrame(frame, key);
+		if (decoded.ok && decoded.value.type === WsMessageType.CHANGELOG_PUSH) {
+			const payload = decoded.value.payload as ChangelogPushPayload;
+			for (const entry of payload.entries)
+				delivered.push({ hlc: entry.hlc, site_id: entry.site_id });
+		}
+		return true;
+	}
+
+	function persist(n: number, siteId: string): string {
+		const h = `2026-12-11T10:00:00.000Z_${String(n).padStart(4, "0")}_${siteId}`;
+		db.run(
+			`INSERT INTO change_log (hlc, table_name, row_id, site_id, timestamp, row_data)
+			VALUES (?, 'semantic_memory', ?, ?, ?, '{}')`,
+			[h, `mem-${n}`, siteId, new Date().toISOString()],
+		);
+		return h;
+	}
+
+	function setup(siteId: string, isHub: boolean): void {
+		db = new Database(":memory:");
+		db.run(`
+			CREATE TABLE change_log (
+				hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL,
+				site_id TEXT NOT NULL, timestamp TEXT NOT NULL, row_data TEXT NOT NULL
+			)
+		`);
+		db.run(`
+			CREATE TABLE sync_state (
+				peer_site_id TEXT PRIMARY KEY,
+				last_received TEXT NOT NULL DEFAULT '${HLC_ZERO}',
+				last_sent TEXT NOT NULL DEFAULT '${HLC_ZERO}',
+				last_confirmed TEXT NOT NULL DEFAULT '${HLC_ZERO}',
+				sync_errors INTEGER DEFAULT 0,
+				last_sync_at TEXT
+			)
+		`);
+		eventBus = new TypedEventEmitter();
+		transport = new WsTransport({ db, siteId, eventBus, isHub });
+		transport.start();
+		delivered = [];
+	}
+
+	async function emitWritten(hlcs: string[], siteId: string): Promise<void> {
+		for (const hlc of hlcs) {
+			eventBus.emit("changelog:written", { hlc, tableName: "semantic_memory", siteId });
+		}
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	afterEach(() => {
+		transport.stop();
+		db.close();
+	});
+
+	it("a spoke's reconnect drain sends only locally authored entries to the hub", () => {
+		setup("spoke-a", false);
+		transport.addPeer("hub", sendFrame, key);
+		const own1 = persist(1, "spoke-a");
+		persist(2, "spoke-b");
+		persist(3, "hub");
+		const own2 = persist(4, "spoke-a");
+
+		transport.drainChangelog("hub");
+		expect(delivered.map((e) => e.hlc)).toEqual([own1, own2]);
+	});
+
+	it("a spoke's live push does not echo another spoke's replayed entries to the hub", async () => {
+		setup("spoke-a", false);
+		transport.addPeer("hub", sendFrame, key);
+		const replayed = persist(1, "spoke-b");
+		const own = persist(2, "spoke-a");
+		await emitWritten([replayed], "spoke-b");
+		expect(delivered).toEqual([]);
+		await emitWritten([own], "spoke-a");
+		expect(delivered).toEqual([{ hlc: own, site_id: "spoke-a" }]);
+	});
+
+	it("the hub still fans spoke A's entries out to spoke B, but never back to A", async () => {
+		setup("hub", true);
+		const toB: string[] = [];
+		const toA: string[] = [];
+		const capture = (sink: string[]) => (frame: Uint8Array) => {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === WsMessageType.CHANGELOG_PUSH) {
+				for (const entry of (decoded.value.payload as ChangelogPushPayload).entries) {
+					sink.push(entry.hlc);
+				}
+			}
+			return true;
+		};
+		transport.addPeer("spoke-a", capture(toA), key);
+		transport.addPeer("spoke-b", capture(toB), key);
+		const fromA = persist(1, "spoke-a");
+		const fromHub = persist(2, "hub");
+
+		await emitWritten([fromA, fromHub], "spoke-a");
+		expect(toB).toEqual([fromA, fromHub]);
+		expect(toA).toEqual([fromHub]);
+
+		toB.length = 0;
+		updatePeerCursor(db, "spoke-b", { last_sent: HLC_ZERO });
+		transport.drainChangelog("spoke-b");
+		expect(toB).toEqual([fromA, fromHub]);
 	});
 });
 

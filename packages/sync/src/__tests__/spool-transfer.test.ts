@@ -107,7 +107,10 @@ interface Node {
 function createNode(
 	siteId: string,
 	isHub = false,
-	extra: Pick<WsTransportConfig, "spoolBackoffInitialMs" | "spoolBackoffMaxMs"> = {},
+	extra: Pick<
+		WsTransportConfig,
+		"spoolBackoffInitialMs" | "spoolBackoffMaxMs" | "spoolRefusalSummaryMs"
+	> = {},
 ): Node {
 	const db = createDb();
 	const bus = new TypedEventEmitter();
@@ -1665,6 +1668,134 @@ describe("spool transfer (4D-B)", () => {
 			expect(newFrames).toHaveLength(1);
 			const ids = (newFrames[0]?.payload as SpoolTransferPayload).entries.map((e) => e.id);
 			expect(ids).toEqual(["stuck-pending"]);
+		});
+	});
+
+	describe("(o) pressure-latched drain coalescing and refusal logging (#596)", () => {
+		let sender: Node;
+		let accepting: boolean;
+		let attempts: number;
+
+		const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+		function connectToggling(node: Node, peerSiteId: string): void {
+			node.transport.addPeer(
+				peerSiteId,
+				(frame) => {
+					attempts++;
+					if (!accepting) return false;
+					node.sent.push(frame);
+					return true;
+				},
+				KEY,
+			);
+		}
+
+		function logsAt(level: LogRecord["level"], message: string): LogRecord[] {
+			return sender.logs.filter((l) => l.level === level && l.message === message);
+		}
+
+		function setup(extra: Parameters<typeof createNode>[2] = {}): void {
+			sender = createNode("sender", false, {
+				spoolBackoffInitialMs: 20,
+				spoolBackoffMaxMs: 20,
+				...extra,
+			});
+			accepting = false;
+			attempts = 0;
+			setPeerCapability(sender.db, "receiver", true);
+			connectToggling(sender, "receiver");
+		}
+
+		afterEach(() => {
+			sender.stop();
+		});
+
+		it("folds write- and sweep-triggered drains into the armed backoff retry", async () => {
+			setup();
+			seedPendingRow(sender, { id: "latch-1", target_site_id: "receiver", source_site: "sender" });
+			expect(attempts).toBe(1);
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(1);
+
+			// Fresh writes and the periodic sweep while latched: no new send attempts.
+			seedPendingRow(sender, { id: "latch-2", target_site_id: "receiver", source_site: "sender" });
+			seedPendingRow(sender, { id: "latch-3", target_site_id: "receiver", source_site: "sender" });
+			sender.transport.sweepAndRedriveStaleDurableWork();
+			expect(attempts).toBe(1);
+			for (const id of ["latch-1", "latch-2", "latch-3"]) {
+				expect(rowState(sender.db, id)?.claim_state).toBe("pending");
+			}
+
+			// The single backoff retry ships everything once the socket accepts.
+			accepting = true;
+			await sleep(80);
+			expect(attempts).toBe(2);
+			const frames = decodeSpoolFrames(sender).filter(
+				(f) => f.type === WsMessageType.SPOOL_TRANSFER,
+			);
+			expect(frames).toHaveLength(1);
+			const ids = (frames[0]?.payload as SpoolTransferPayload).entries.map((e) => e.id).sort();
+			expect(ids).toEqual(["latch-1", "latch-2", "latch-3"]);
+			expect(sender.transport.pendingSpoolBackoffCount()).toBe(0);
+
+			// Unlatched again: a fresh write goes straight out.
+			seedPendingRow(sender, { id: "latch-4", target_site_id: "receiver", source_site: "sender" });
+			expect(attempts).toBe(3);
+			expect(rowState(sender.db, "latch-4")?.claim_state).toBe("transferring");
+		});
+
+		it("warns once per pressure episode, then logs recovery with totals", async () => {
+			setup();
+			seedPendingRow(sender, { id: "ep-1", target_site_id: "receiver", source_site: "sender" });
+			seedPendingRow(sender, { id: "ep-2", target_site_id: "receiver", source_site: "sender" });
+			// Let a few backoff retries refuse too.
+			await sleep(70);
+			expect(attempts).toBeGreaterThanOrEqual(2);
+
+			const refusedWarns = logsAt("warn", "WsTransport spool send refused");
+			expect(refusedWarns).toHaveLength(1);
+			expect(refusedWarns[0].context).toMatchObject({
+				peerSiteId: "receiver",
+				frameClass: "tool_relay",
+				entryCount: 1,
+			});
+			expect(logsAt("warn", "WsTransport spool drain backpressured")).toHaveLength(0);
+
+			accepting = true;
+			await sleep(60);
+			const recovered = logsAt("info", "WsTransport spool sends recovered");
+			expect(recovered).toHaveLength(1);
+			expect(recovered[0].context?.refusals as number).toBeGreaterThanOrEqual(2);
+			expect(recovered[0].context?.coalescedDrains).toBe(1);
+			expect(recovered[0].context?.refusedBytes as number).toBeGreaterThan(0);
+		});
+
+		it("emits an aggregate summary while refusals persist past the summary interval", () => {
+			setup({ spoolRefusalSummaryMs: 0 });
+			seedPendingRow(sender, { id: "sum-1", target_site_id: "receiver", source_site: "sender" });
+			sender.transport.drainDurableWorkSpool("receiver", "backoff");
+			const summaries = logsAt("warn", "WsTransport spool sends still refused");
+			expect(summaries).toHaveLength(1);
+			expect(summaries[0].context).toMatchObject({ peerSiteId: "receiver", refusals: 2 });
+			expect(logsAt("warn", "WsTransport spool send refused")).toHaveLength(1);
+		});
+
+		it("attributes accepted and refused bytes per frame class", async () => {
+			setup();
+			seedPendingRow(sender, { id: "cls-1", target_site_id: "receiver", source_site: "sender" });
+			const refused = sender.transport.getOutboundFrameStats("receiver").tool_relay;
+			expect(refused?.refusedFrames).toBe(1);
+			expect(refused?.refusedBytes as number).toBeGreaterThan(0);
+			expect(refused?.frames).toBe(0);
+
+			accepting = true;
+			await sleep(60);
+			const stats = sender.transport.getOutboundFrameStats("receiver").tool_relay;
+			expect(stats?.frames).toBe(1);
+			expect(stats?.bytes as number).toBeGreaterThan(0);
+
+			sender.transport.removePeer("receiver");
+			expect(sender.transport.getOutboundFrameStats("receiver")).toEqual({});
 		});
 	});
 });

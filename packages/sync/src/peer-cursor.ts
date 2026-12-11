@@ -48,6 +48,25 @@ export function updatePeerCursor(
 	);
 }
 
+/**
+ * Apply a peer's CHANGELOG_ACK. `last_confirmed` and `last_sent` both only move
+ * forward here: an ACK for an earlier frame that arrives after the drain has
+ * advanced `last_sent` past it must not rewind the drain cursor (#602), or the
+ * next resume re-sends frames the peer already holds. Intentional resets (e.g.
+ * snapshot seeding to HLC_ZERO) go through {@link updatePeerCursor}.
+ */
+export function advancePeerCursorFromAck(db: Database, peerSiteId: string, cursor: string): void {
+	db.run(
+		`INSERT INTO sync_state (peer_site_id, last_received, last_sent, last_confirmed, sync_errors, last_sync_at)
+		VALUES (?, ?, ?, ?, 0, ?)
+		ON CONFLICT(peer_site_id) DO UPDATE SET
+		last_sync_at = excluded.last_sync_at,
+		last_sent = MAX(sync_state.last_sent, excluded.last_sent),
+		last_confirmed = MAX(sync_state.last_confirmed, excluded.last_confirmed)`,
+		[peerSiteId, HLC_ZERO, cursor, cursor, new Date().toISOString()] as const,
+	);
+}
+
 export function resetSyncErrors(db: Database, peerSiteId: string): void {
 	db.run("UPDATE sync_state SET sync_errors = 0 WHERE peer_site_id = ?", [peerSiteId]);
 }

@@ -107,3 +107,26 @@ export function listChangeLogEntriesAfterHlcForPeer<T>(
 			.limit(limit),
 	) as T[];
 }
+
+/**
+ * Page through locally authored `change_log` entries after `afterHlc`
+ * (`site_id = siteId`), ordered by HLC ascending. A spoke drains only its own
+ * writes to the hub: every remote-authored entry it holds arrived from that hub.
+ */
+export function listLocalChangeLogEntriesAfterHlc<T>(
+	db: Database,
+	afterHlc: string,
+	siteId: string,
+	limit: number,
+): T[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select(["hlc", "table_name", "row_id", "site_id", "timestamp", "row_data"])
+			.where("hlc", ">", afterHlc)
+			.where("site_id", "=", siteId)
+			.orderBy("hlc", "asc")
+			.limit(limit),
+	) as T[];
+}
