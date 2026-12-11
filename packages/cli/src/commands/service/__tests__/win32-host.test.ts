@@ -111,6 +111,7 @@ describe("service.env on a filesystem that reports mode 0666", () => {
 			execPath: EXEC,
 			processEnv: { HOME: home, PATH: "/usr/bin:/bin" },
 			kill: () => {},
+			sleep: async () => {},
 		};
 	}
 

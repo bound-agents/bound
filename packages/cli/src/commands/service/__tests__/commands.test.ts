@@ -73,6 +73,7 @@ function deps(
 		execPath: EXEC,
 		processEnv: { HOME: home, PATH: "/usr/bin:/bin", SECRET_TOKEN: "s3cr3t-from-shell" },
 		kill: () => {},
+		sleep: async () => {},
 		...overrides,
 	};
 }

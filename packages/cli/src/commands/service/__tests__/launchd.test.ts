@@ -120,12 +120,12 @@ describe("createLaunchdManager", () => {
 	});
 	afterEach(() => cleanupTmpDirSync(home));
 
-	const make = (runner = mockRunner()) => ({
+	const make = (runner = mockRunner(), sleep: (ms: number) => Promise<void> = async () => {}) => ({
 		runner,
-		mgr: createLaunchdManager({ runner, uid: 501, home, user: "kara" }),
+		mgr: createLaunchdManager({ runner, uid: 501, home, user: "kara", sleep }),
 	});
 
-	it("writes the plist, boots out any old instance, and bootstraps the new one", async () => {
+	it("writes the plist, boots out any old instance, enables, and bootstraps the new one", async () => {
 		const { runner, mgr } = make(
 			mockRunner({ "launchctl bootout": { code: 3, stderr: "no such" } }),
 		);
@@ -134,16 +134,76 @@ describe("createLaunchdManager", () => {
 		expect(readFileSync(mgr.unitPath, "utf-8")).toBe("<plist/>");
 		expect(runner.calls).toEqual([
 			["launchctl", "bootout", "gui/501/dev.bound.agent"],
+			["launchctl", "enable", "gui/501/dev.bound.agent"],
 			["launchctl", "bootstrap", "gui/501", mgr.unitPath],
 		]);
 	});
 
-	it("reports a bootstrap failure", async () => {
+	it("waits for an async bootout to finish and retries transient EIO (5) on bootstrap", async () => {
+		const calls: string[][] = [];
+		const sleeps: number[] = [];
+		let printCount = 0;
+		let bootstrapCount = 0;
+		const runner = {
+			async run(argv: string[]) {
+				calls.push(argv);
+				const cmd = argv.slice(0, 2).join(" ");
+				if (cmd === "launchctl bootout") return { code: 0, stdout: "", stderr: "" };
+				if (cmd === "launchctl print") {
+					printCount++;
+					return printCount < 3
+						? { code: 0, stdout: "\tstate = running\n", stderr: "" }
+						: { code: 113, stdout: "", stderr: "Could not find service" };
+				}
+				if (cmd === "launchctl bootstrap") {
+					bootstrapCount++;
+					return bootstrapCount < 3
+						? { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" }
+						: { code: 0, stdout: "", stderr: "" };
+				}
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		};
+		const { mgr } = make(runner, async (ms) => {
+			sleeps.push(ms);
+		});
+		const result = await mgr.install("<plist/>", { linger: false, replace: true });
+		expect(result).toEqual({ ok: true, value: [] });
+		expect(printCount).toBe(3);
+		expect(bootstrapCount).toBe(3);
+		expect(sleeps).toEqual([150, 150, 200, 500]);
+	});
+
+	it("reports a bootstrap failure after retries are exhausted", async () => {
+		const sleeps: number[] = [];
 		const { mgr } = make(
-			mockRunner({ "launchctl bootstrap": { code: 5, stderr: "Input/output error" } }),
+			mockRunner({
+				"launchctl bootout": { code: 3 },
+				"launchctl bootstrap": { code: 5, stderr: "Input/output error" },
+			}),
+			async (ms) => {
+				sleeps.push(ms);
+			},
 		);
 		const result = await mgr.install("<plist/>", { linger: false, replace: true });
 		expect(!result.ok && result.error).toContain("exited 5: Input/output error");
+		expect(sleeps).toEqual([200, 500, 1_000, 2_000, 3_000]);
+	});
+
+	it("does not retry non-EIO bootstrap failures", async () => {
+		const sleeps: number[] = [];
+		const { mgr } = make(
+			mockRunner({
+				"launchctl bootout": { code: 3 },
+				"launchctl bootstrap": { code: 37, stderr: "Operation already in progress" },
+			}),
+			async (ms) => {
+				sleeps.push(ms);
+			},
+		);
+		const result = await mgr.install("<plist/>", { linger: false, replace: true });
+		expect(!result.ok && result.error).toContain("exited 37");
+		expect(sleeps).toEqual([]);
 	});
 
 	it("uninstalls even when the agent is not loaded", async () => {

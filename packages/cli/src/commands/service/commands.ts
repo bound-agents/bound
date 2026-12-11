@@ -48,6 +48,8 @@ export interface ServiceCommandDeps {
 	execPath: string;
 	processEnv: NodeJS.ProcessEnv;
 	kill: (pid: number, signal: 0) => void;
+	/** Delay helper for service-manager polling/retries (defaults to setTimeout). */
+	sleep?: (ms: number) => Promise<void>;
 }
 
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
@@ -71,6 +73,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 	const selected = selectServiceManager(deps.platform, deps.runner, deps.uid, {
 		home: deps.home,
 		user: deps.user,
+		sleep: deps.sleep,
 	});
 	if (!selected.ok) {
 		deps.io.error(selected.error);

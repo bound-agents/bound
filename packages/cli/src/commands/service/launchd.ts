@@ -17,6 +17,16 @@ import type { ServicePaths } from "./paths.js";
 
 export const LAUNCHD_LABEL = "dev.bound.agent";
 
+/**
+ * `launchctl bootout` is asynchronous: it returns once teardown starts, while
+ * `bound supervise` may still be draining the daemon (up to STOP_GRACE_MS = 30s).
+ * Calling `bootstrap` before launchd finishes removing the old job fails with
+ * `Bootstrap failed: 5: Input/output error`.
+ */
+const BOOTOUT_POLL_MS = 150;
+const BOOTOUT_MAX_POLLS = 240; // ~36s, past supervisor STOP_GRACE_MS (30s)
+const BOOTSTRAP_RETRY_DELAYS_MS = [200, 500, 1_000, 2_000, 3_000] as const;
+
 export function escapeXml(value: string): string {
 	return value
 		.replace(/&/g, "&amp;")
@@ -110,6 +120,33 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 	const domain = `gui/${ctx.uid}`;
 	const target = `${domain}/${LAUNCHD_LABEL}`;
 	const launchctl = (...args: string[]) => ["launchctl", ...args];
+	const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+
+	async function bootoutAndWait(): Promise<void> {
+		const res = await ctx.runner.run(launchctl("bootout", target));
+		// 0 = unloaded (or teardown started); 36 = EINPROGRESS (teardown in flight).
+		// Any other code (e.g. 3 / 113 = not loaded) means nothing is tearing down.
+		if (res.code !== 0 && res.code !== 36) return;
+		for (let i = 0; i < BOOTOUT_MAX_POLLS; i++) {
+			const probe = await ctx.runner.run(launchctl("print", target));
+			if (probe.code !== 0) return;
+			await sleep(BOOTOUT_POLL_MS);
+		}
+	}
+
+	async function bootstrapWithRetry(): Promise<Result<void, string>> {
+		// Clear any prior `launchctl disable` override, which also causes EIO (5).
+		await ctx.runner.run(launchctl("enable", target));
+		const argv = launchctl("bootstrap", domain, unitPath);
+		let result = await ctx.runner.run(argv);
+		for (const delayMs of BOOTSTRAP_RETRY_DELAYS_MS) {
+			if (result.code === 0) return ok(undefined);
+			if (result.code !== 5) break;
+			await sleep(delayMs);
+			result = await ctx.runner.run(argv);
+		}
+		return result.code === 0 ? ok(undefined) : err(commandFailure(argv, result));
+	}
 
 	return {
 		kind: "launchd",
@@ -119,17 +156,17 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 
 		async install(unitText): Promise<Result<string[], string>> {
 			writeUnitFile(unitPath, unitText);
-			// Unload any previous instance so bootstrap reads the new plist; not loaded is fine.
-			await ctx.runner.run(launchctl("bootout", target));
-			const argv = launchctl("bootstrap", domain, unitPath);
-			const result = await ctx.runner.run(argv);
-			if (result.code !== 0) return err(commandFailure(argv, result));
+			// Unload any previous instance and wait for launchd to finish tearing it down
+			// so bootstrap does not race with the exiting supervisor/daemon (EIO / exit 5).
+			await bootoutAndWait();
+			const booted = await bootstrapWithRetry();
+			if (!booted.ok) return booted;
 			return ok([]);
 		},
 
 		async uninstall(): Promise<Result<void, string>> {
 			// bootout fails when the agent is not loaded; the unit file is still removed.
-			await ctx.runner.run(launchctl("bootout", target));
+			await bootoutAndWait();
 			if (existsSync(unitPath)) unlinkSync(unitPath);
 			return ok(undefined);
 		},
@@ -145,9 +182,8 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 			// (RunAtLoad starts it). A loaded one starts with kickstart.
 			const loaded = await ctx.runner.run(launchctl("print", target));
 			if (loaded.code !== 0) {
-				const argv = launchctl("bootstrap", domain, unitPath);
-				const result = await ctx.runner.run(argv);
-				if (result.code !== 0) return err(commandFailure(argv, result));
+				const booted = await bootstrapWithRetry();
+				if (!booted.ok) return booted;
 			}
 			const argv = launchctl("kickstart", target);
 			const result = await ctx.runner.run(argv);

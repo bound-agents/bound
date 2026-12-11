@@ -88,6 +88,8 @@ export interface ManagerContext {
 	uid: number;
 	home: string;
 	user: string;
+	/** Delay helper for polling/retries (defaults to setTimeout). */
+	sleep?: (ms: number) => Promise<void>;
 }
 
 /** Runs argv with Bun.spawn, capturing stdout/stderr. A missing binary is code 127. */
@@ -129,13 +131,14 @@ export function selectServiceManager(
 	platform: NodeJS.Platform,
 	runner: CommandRunner,
 	uid: number,
-	opts: { home?: string; user?: string } = {},
+	opts: { home?: string; user?: string; sleep?: (ms: number) => Promise<void> } = {},
 ): Result<ServiceManager, string> {
 	const ctx = (): ManagerContext => ({
 		runner,
 		uid,
 		home: opts.home ?? homedir(),
 		user: opts.user ?? userInfo().username,
+		sleep: opts.sleep,
 	});
 	switch (platform) {
 		case "darwin":
