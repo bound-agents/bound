@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { StreamChunk } from "../../types";
+import type { DecisionParams, StreamChunk } from "../../types";
 import type { CopilotAccountInfo } from "./auth-core";
 import {
 	appendReasoningOpaque,
@@ -1751,5 +1751,161 @@ describe("GitHubCopilotDriver OpenAI Responses refusal", () => {
 		expect(done?.declined?.vendor).toBe("openai");
 		expect(done?.declined?.category).toBeNull();
 		expect(done?.declined?.substitutable).toBe(true);
+	});
+});
+
+describe("GitHubCopilotDriver decide()", () => {
+	const PARAMS: DecisionParams = {
+		threadId: "thread-1",
+		state: "the customer wants a refund",
+		questions: { ok: { type: "noul", instructions: "Refund requested?" } },
+	};
+	const ANSWER = {
+		model: "microsoft-decision-1",
+		answers: { ok: { type: "noul", noul: 0.75 } },
+		usage: { input_tokens: 50, output_tokens: 3 },
+	};
+
+	/** Answers /models with `catalog` and /v1/systemone with ANSWER; records every request. */
+	function decisionFetch(requests: Request[], catalog: unknown[] = []): typeof fetch {
+		return (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const req = new Request(input, init);
+			requests.push(req);
+			const path = new URL(req.url).pathname;
+			if (path.endsWith("/models")) {
+				return new Response(JSON.stringify({ data: catalog }), {
+					headers: { "content-type": "application/json" },
+				});
+			}
+			if (path === "/v1/systemone") {
+				return new Response(JSON.stringify(ANSWER), {
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+	}
+
+	function systemOneRequest(requests: Request[]): Request {
+		const req = requests.find((r) => new URL(r.url).pathname === "/v1/systemone");
+		if (!req) throw new Error("no /v1/systemone request issued");
+		return req;
+	}
+
+	it("posts System One to ${apiEndpoint}/v1/systemone with the Copilot headers", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "microsoft-decision-1",
+			contextWindow: 64_000,
+			decision: true,
+			// A trailing slash on the account endpoint must not double up in the URL.
+			account: { ...account, apiEndpoint: `${account.apiEndpoint}/` },
+			fetch: decisionFetch(requests),
+		});
+		expect(driver.capabilities()).toMatchObject({ modality: "decision", tool_use: false });
+		const result = await driver.decide(PARAMS);
+		expect(result.answers.ok).toEqual({ type: "noul", noul: 0.75 });
+		expect(result.usage.input_tokens).toBe(50);
+
+		const req = systemOneRequest(requests);
+		expect(req.url).toBe("https://api.individual.githubcopilot.com/v1/systemone");
+		expect(req.method).toBe("POST");
+		expect(req.headers.get("authorization")).toBe("Bearer ghu_abc");
+		expect(req.headers.get("copilot-integration-id")).toBe("copilot-developer-cli");
+		expect(req.headers.get("x-github-api-version")).toBeTruthy();
+		expect(req.headers.get("openai-intent")).toBeTruthy();
+		expect(req.headers.get("user-agent")).toBe("bound");
+		expect(req.headers.get("x-initiator")).toBe("agent");
+		expect(req.headers.get("copilot-vision-request")).toBeNull();
+		expect(req.headers.get("x-api-key")).toBeNull();
+		expect(await req.json()).toEqual({
+			model: "microsoft-decision-1",
+			state: PARAMS.state,
+			questions: PARAMS.questions,
+		});
+		// A decision-flagged driver never consults the catalog to route decide().
+		expect(requests.some((r) => new URL(r.url).pathname.endsWith("/models"))).toBe(false);
+	});
+
+	it("serves decide() on an unflagged driver whose catalog entry routes to systemone", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "microsoft-decision-1",
+			contextWindow: 64_000,
+			account,
+			fetch: decisionFetch(requests, [
+				{ id: "microsoft-decision-1", supported_endpoints: ["/v1/systemone"] },
+			]),
+		});
+		const result = await driver.decide(PARAMS);
+		expect(result.answers.ok).toEqual({ type: "noul", noul: 0.75 });
+		expect(systemOneRequest(requests).url).toBe(
+			"https://api.individual.githubcopilot.com/v1/systemone",
+		);
+	});
+
+	it("rejects decide() on a chat model without calling System One", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "gpt-4.1",
+			contextWindow: 128_000,
+			account,
+			fetch: decisionFetch(requests, [
+				{ id: "gpt-4.1", supported_endpoints: ["/chat/completions"] },
+			]),
+		});
+		await expect(driver.decide(PARAMS)).rejects.toThrow("is a chat model");
+		expect(requests.some((r) => new URL(r.url).pathname === "/v1/systemone")).toBe(false);
+	});
+
+	it("rejects decide() on the namespace instance", async () => {
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			contextWindow: 128_000,
+			account,
+			fetch: decisionFetch([]),
+		});
+		await expect(driver.decide(PARAMS)).rejects.toThrow("not directly invokable");
+	});
+
+	it("chat() fails fast on a decision-flagged driver", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "microsoft-decision-1",
+			contextWindow: 64_000,
+			decision: true,
+			account,
+			fetch: decisionFetch(requests),
+		});
+		await expect(
+			drain(driver.chat({ messages: [{ role: "user", content: "hi" }] })),
+		).rejects.toThrow("is a decision model");
+		expect(requests.some((r) => new URL(r.url).pathname === "/v1/systemone")).toBe(false);
+	});
+
+	it("chat() fails fast when the catalog routes the model to systemone", async () => {
+		const requests: Request[] = [];
+		const driver = new GitHubCopilotDriver({
+			tokenManager,
+			model: "microsoft-decision-1",
+			contextWindow: 64_000,
+			account,
+			fetch: decisionFetch(requests, [
+				{
+					id: "microsoft-decision-1",
+					capabilities: { type: "decisions" },
+					supported_endpoints: ["/v1/systemone"],
+				},
+			]),
+		});
+		await expect(
+			drain(driver.chat({ messages: [{ role: "user", content: "hi" }] })),
+		).rejects.toThrow("is a decision model");
+		const inference = requests.filter((r) => !new URL(r.url).pathname.endsWith("/models"));
+		expect(inference).toEqual([]);
 	});
 });
