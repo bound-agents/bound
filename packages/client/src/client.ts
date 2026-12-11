@@ -35,6 +35,9 @@ import { type ClientTracingSession, createClientTracingSession } from "./tracing
 import type {
 	AdvisoryCount,
 	ApiErrorBody,
+	BmsMcpBundleInspection,
+	BmsMcpBundleUploadInput,
+	BmsMcpBundleUploadResult,
 	BoundClientEvents,
 	CancelResult,
 	CheckListEntry,
@@ -1191,6 +1194,39 @@ export class BoundClient {
 	/** Remove a BMS-jailed MCP server's registration; its files stay in the workspace. */
 	async deleteBmsMcpServer(name: string): Promise<{ deleted: true; name: string }> {
 		return this.fetchJson(`/api/mcp/bms/${encodeURIComponent(name)}`, { method: "DELETE" });
+	}
+
+	/** Preview a `.zip` / `.mcpb` server bundle: file count and `manifest.json` launch defaults. */
+	async inspectBmsMcpBundle(
+		file: Blob,
+		filename: string,
+		name?: string,
+	): Promise<BmsMcpBundleInspection> {
+		const formData = new FormData();
+		formData.append("bundle", file, filename);
+		if (name) formData.append("name", name);
+		return this.fetchJson("/api/mcp/bms/bundle/inspect", { method: "POST", body: formData });
+	}
+
+	/**
+	 * Install a `.zip` / `.mcpb` bundle under `/home/user/mcp-servers/<name>/` and
+	 * register it. Omitted launch fields fall back to the bundle's `manifest.json`;
+	 * `network` defaults to `deny`.
+	 */
+	async uploadBmsMcpBundle(
+		file: Blob,
+		filename: string,
+		input: BmsMcpBundleUploadInput = {},
+	): Promise<BmsMcpBundleUploadResult> {
+		const formData = new FormData();
+		formData.append("bundle", file, filename);
+		if (input.name) formData.append("name", input.name);
+		if (input.command) formData.append("command", input.command);
+		if (input.args) formData.append("args", JSON.stringify(input.args));
+		if (input.env) formData.append("env", JSON.stringify(input.env));
+		if (input.network) formData.append("network", input.network);
+		if (input.replace) formData.append("replace", "true");
+		return this.fetchJson("/api/mcp/bms/bundle", { method: "POST", body: formData });
 	}
 
 	async listConnectorBindings(): Promise<ConnectorBindingsResponse> {

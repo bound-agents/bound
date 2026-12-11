@@ -4,6 +4,7 @@ import type { ModelRouter } from "@bound/llm";
 import type { MountableFs } from "@bound/sandbox";
 import type { Logger, McpConfig, StatusForwardPayload, TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
+import { createBmsBundleWriter } from "../bms-bundle-store";
 import type {
 	EmitToolCancel,
 	ForceSyncReconnect,
@@ -263,6 +264,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 				...(config.mcpBmsConnection && { connectionOf: config.mcpBmsConnection }),
 				...(clusterFs && {
 					directoryExists: async (path: string) => (await clusterFs.stat(path)).isDirectory,
+					writeBundle: createBmsBundleWriter(db, siteId, eventBus, clusterFs),
 				}),
 			},
 		),

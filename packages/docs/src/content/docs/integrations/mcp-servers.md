@@ -142,6 +142,33 @@ must already exist. Repeat `--args` and `--env` for multiple values, or pass a J
 `confirm`, and `log_level` work as in the `mcp` config section. `remove` deletes the registration and leaves
 the server's files in the workspace.
 
+### Upload a server bundle
+
+In **Interchanges > MCP Servers**, **Upload BMS bundle** installs a server from a `.zip` archive or
+an `.mcpb` desktop-extension bundle. Bound unpacks it under `/home/user/mcp-servers/<name>/`,
+replacing any files already there, and registers the server for the whole cluster.
+
+- **Wrapper folder.** When every file sits under one top-level folder, Bound drops that folder, so
+  `notes-1.2/server.js` lands at `/home/user/mcp-servers/notes/server.js`.
+- **`manifest.json`.** A `manifest.json` at the bundle root fills in the name, command, arguments,
+  and environment. Bound reads the `.mcpb` form (`server.mcp_config`, or `server.type` plus
+  `server.entry_point`) and a minimal `{ "command": ..., "args": [...], "env": {...} }` form.
+  `${__dirname}` becomes the server's directory; Bound leaves other placeholders, such as
+  `${user_config.*}`, in place and warns about them. Edit any field before uploading. A bundle
+  without a manifest needs a name and a command.
+- **Network.** Uploads default to `deny`. A manifest never grants network access; choose **Allow
+  outbound network** in the form to opt in.
+- **Replacing a server.** Uploading over an existing BMS server asks you to confirm the replacement.
+
+Bound rejects archives larger than 25 MiB, archives that extract to more than 50 MiB or hold a file
+larger than 10 MiB, archives with more than 5000 entries, and entries that are symlinks, special
+files, encrypted, or paths that would escape the server directory. Names follow the same rules as
+`bms-mcp install`, and reserved built-in names are refused.
+
+The same upload is available as `POST /api/mcp/bms/bundle` (multipart fields `bundle`, `name`,
+`command`, `args` as a JSON array, `env` as a JSON object, `network`, and `replace=true`), and
+`POST /api/mcp/bms/bundle/inspect` previews a bundle without installing it.
+
 Bound starts each BMS-jailed server on demand in its own guest VM. The session stays warm while the
 agent uses it and closes after 10 minutes without requests; the next tool call, resource read, or
 listing restarts it. A server that exits on its own also restarts on its next use. Files the server

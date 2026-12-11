@@ -17,6 +17,10 @@ export {
 export type {
 	AdvisoryCount,
 	ApiErrorBody,
+	BmsMcpBundleInspection,
+	BmsMcpBundleManifest,
+	BmsMcpBundleUploadInput,
+	BmsMcpBundleUploadResult,
 	BoundClientEvents,
 	CacheMarker,
 	CancelResult,

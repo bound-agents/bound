@@ -117,7 +117,7 @@ cluster trust boundary.
 
 | Section | Contains | Related documentation |
 | --- | --- | --- |
-| **MCP Servers** | Host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers; tool call counts; per-tool on/off switches; OAuth authorization; and remote server registration | [Connect MCP servers](/bound/integrations/mcp-servers/) and [Agent tools](/bound/reference/agent-tools/) |
+| **MCP Servers** | Host-local, cluster-registered remote HTTP, and BMS-jailed MCP servers; tool call counts; per-tool on/off switches; OAuth authorization; remote server registration; and `.zip` / `.mcpb` bundle upload for BMS-jailed servers | [Connect MCP servers](/bound/integrations/mcp-servers/) and [Agent tools](/bound/reference/agent-tools/) |
 | **Platform connectors** | Platform event subscriptions (Discord, Telegram), backing tasks, model settings, and detach controls | [Connect Discord](/bound/interfaces/discord/) and [Connect Telegram](/bound/interfaces/telegram/) |
 | **Credential vault** | Encrypted cluster secrets, vault readiness, active sealing key, key rotation, and OAuth refresh ownership (write-only; secret values are never displayed) | [Security boundaries](/bound/concepts/security-boundaries/#replicated-credential-store) |
 

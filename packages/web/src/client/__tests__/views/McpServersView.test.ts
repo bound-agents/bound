@@ -680,6 +680,95 @@ describe("McpServersView cluster registrations (#492)", () => {
 		expect(target.querySelectorAll("button.server-row")).toHaveLength(0);
 	});
 
+	it("uploads a BMS bundle, pre-filling launch fields from its manifest (#589)", async () => {
+		const { target } = await mountWithRoutes([], [], (d) => {
+			d.route("GET", "/api/mcp/bms", () => ({ servers: [] }));
+			d.route("POST", "/api/mcp/bms/bundle/inspect", () => ({
+				name: "files",
+				manifest: {
+					name: "files",
+					command: "node",
+					args: ["/home/user/mcp-servers/files/server/index.js"],
+					env: { MODE: "ro" },
+				},
+				files: 2,
+				total_bytes: 10,
+				stripped_prefix: "files-1.0",
+				warnings: [],
+				exists: false,
+			}));
+			d.route("POST", "/api/mcp/bms/bundle", () => ({
+				server: { name: "files" },
+				files: 2,
+				stripped_prefix: "files-1.0",
+				warnings: [],
+			}));
+		});
+		const d = dom as ReturnType<typeof installDom>;
+		await d.fire(buttonByText(target, "Upload BMS bundle"), "click");
+		const modal = document.querySelector('[aria-label="Upload BMS server bundle"]') as Element;
+		const input = modal.querySelector('input[name="bundle"]') as HTMLInputElement;
+		Object.defineProperty(input, "files", {
+			value: [new File([new Uint8Array([80, 75, 5, 6])], "files.mcpb")],
+		});
+		await d.fire(input, "change");
+		await d.settle();
+
+		expect(d.requests.some((r) => r.path === "/api/mcp/bms/bundle/inspect")).toBe(true);
+		expect((modal.querySelector('input[name="bundleName"]') as HTMLInputElement).value).toBe(
+			"files",
+		);
+		expect((modal.querySelector('input[name="bundleCommand"]') as HTMLInputElement).value).toBe(
+			"node",
+		);
+		expect((modal.querySelector('select[name="bundleNetwork"]') as HTMLSelectElement).value).toBe(
+			"deny",
+		);
+		expect(modal.querySelector('[data-testid="bundle-preview"]')?.textContent).toContain(
+			"files-1.0/",
+		);
+
+		await d.fire(modal.querySelector("form.bundle-form") as Element, "submit");
+		await d.settle();
+		const upload = d.requests.find((r) => r.method === "POST" && r.path === "/api/mcp/bms/bundle");
+		expect(upload?.body).toBeInstanceOf(FormData);
+		const body = upload?.body as FormData;
+		expect(body.get("name")).toBe("files");
+		expect(body.get("command")).toBe("node");
+		expect(JSON.parse(String(body.get("args")))).toEqual([
+			"/home/user/mcp-servers/files/server/index.js",
+		]);
+		expect(JSON.parse(String(body.get("env")))).toEqual({ MODE: "ro" });
+		expect(body.get("network")).toBe("deny");
+		expect(document.querySelector('[aria-label="Upload BMS server bundle"]')).toBeNull();
+	});
+
+	it("shows the server's reason when a bundle upload is rejected (#589)", async () => {
+		const { target } = await mountWithRoutes([], [], (d) => {
+			d.route("GET", "/api/mcp/bms", () => ({ servers: [] }));
+			d.route(
+				"POST",
+				"/api/mcp/bms/bundle/inspect",
+				() =>
+					new Response(
+						JSON.stringify({
+							error: "invalid_bundle",
+							details: "Symlinks are not allowed: link",
+						}),
+						{ status: 400, headers: { "content-type": "application/json" } },
+					),
+			);
+		});
+		const d = dom as ReturnType<typeof installDom>;
+		await d.fire(buttonByText(target, "Upload BMS bundle"), "click");
+		const modal = document.querySelector('[aria-label="Upload BMS server bundle"]') as Element;
+		const input = modal.querySelector('input[name="bundle"]') as HTMLInputElement;
+		Object.defineProperty(input, "files", { value: [new File(["x"], "bad.zip")] });
+		await d.fire(input, "change");
+		await d.settle();
+		expect(modal.querySelector(".form-error")?.textContent).toContain("Symlinks are not allowed");
+	});
+
 	it("shows syncing instead of divergent for a freshly updated registration", async () => {
 		const { target } = await mountView(
 			[

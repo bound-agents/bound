@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@bound/llm";
 import type {
 	AgentFile,
+	ClusterBmsMcpServerMetadata,
 	ContextDebugInfo,
 	MemoryTier,
 	Message,
@@ -369,6 +370,47 @@ export interface ThreadProvenanceResponse {
 export interface CancelResult {
 	cancelled: true;
 	thread_id: string;
+}
+
+/** Launch defaults a BMS MCP bundle's `manifest.json` proposes (#589). */
+export interface BmsMcpBundleManifest {
+	name?: string;
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+}
+
+/** `POST /api/mcp/bms/bundle/inspect`: a preview of an uploaded bundle. */
+export interface BmsMcpBundleInspection {
+	/** The server name the upload would use, when valid; else null. */
+	name: string | null;
+	manifest: BmsMcpBundleManifest | null;
+	files: number;
+	total_bytes: number;
+	stripped_prefix: string | null;
+	warnings: string[];
+	/** Whether a BMS server with `name` is already registered. */
+	exists: boolean;
+}
+
+/** Operator overrides for a bundle upload; omitted launch fields use the manifest. */
+export interface BmsMcpBundleUploadInput {
+	name?: string;
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+	/** Guest network access; defaults to `deny`. */
+	network?: "deny" | "allow";
+	/** Overwrite an existing server of the same name. */
+	replace?: boolean;
+}
+
+/** `POST /api/mcp/bms/bundle` result. */
+export interface BmsMcpBundleUploadResult {
+	server: ClusterBmsMcpServerMetadata;
+	files: number;
+	stripped_prefix: string | null;
+	warnings: string[];
 }
 
 export interface MemoryGraphNode {

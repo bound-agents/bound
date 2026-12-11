@@ -188,6 +188,163 @@
 				return "status unknown";
 		}
 	}
+
+	/** Upload form for a `.zip` / `.mcpb` BMS server bundle (#589). */
+	interface BundleForm {
+		name: string;
+		command: string;
+		/** One argument per line. */
+		args: string;
+		/** One `KEY=value` per line. */
+		env: string;
+		network: "deny" | "allow";
+		replace: boolean;
+	}
+
+	interface BundlePreview {
+		files: number;
+		total_bytes: number;
+		stripped_prefix: string | null;
+		warnings: string[];
+		exists: boolean;
+		hasManifest: boolean;
+	}
+
+	const emptyBundleForm = (): BundleForm => ({
+		name: "",
+		command: "",
+		args: "",
+		env: "",
+		network: "deny",
+		replace: false,
+	});
+
+	let bundleOpen = $state(false);
+	let bundleFile = $state<File | null>(null);
+	let bundleForm = $state<BundleForm>(emptyBundleForm());
+	let bundlePreview = $state<BundlePreview | null>(null);
+	let bundleError = $state<string | null>(null);
+	let bundleBusy = $state(false);
+
+	function openBundle(): void {
+		bundleFile = null;
+		bundleForm = emptyBundleForm();
+		bundlePreview = null;
+		bundleError = null;
+		bundleOpen = true;
+	}
+
+	function closeBundle(): void {
+		bundleOpen = false;
+		bundleFile = null;
+		bundlePreview = null;
+		bundleError = null;
+	}
+
+	/** Read the chosen archive's manifest and pre-fill the launch fields. */
+	async function chooseBundle(event: Event): Promise<void> {
+		const file = (event.currentTarget as HTMLInputElement).files?.[0] ?? null;
+		bundleFile = file;
+		bundlePreview = null;
+		bundleError = null;
+		if (!file) return;
+		if (!/\.(zip|mcpb)$/i.test(file.name)) {
+			bundleError = "Choose a .zip or .mcpb archive.";
+			return;
+		}
+		bundleBusy = true;
+		try {
+			const preview = await client.inspectBmsMcpBundle(
+				file,
+				file.name,
+				bundleForm.name.trim() || undefined,
+			);
+			const manifest = preview.manifest;
+			if (preview.name && !bundleForm.name.trim()) bundleForm.name = preview.name;
+			if (manifest?.command) bundleForm.command = manifest.command;
+			if (manifest?.args) bundleForm.args = manifest.args.join("\n");
+			if (manifest?.env) {
+				bundleForm.env = Object.entries(manifest.env)
+					.map(([key, value]) => `${key}=${value}`)
+					.join("\n");
+			}
+			bundlePreview = {
+				files: preview.files,
+				total_bytes: preview.total_bytes,
+				stripped_prefix: preview.stripped_prefix,
+				warnings: preview.warnings,
+				exists: preview.exists,
+				hasManifest: manifest !== null,
+			};
+		} catch (e) {
+			bundleError = errorDetails(e);
+		} finally {
+			bundleBusy = false;
+		}
+	}
+
+	/** The server's `details` string when the API supplies one. */
+	function errorDetails(e: unknown): string {
+		const details = (e as { details?: unknown })?.details;
+		if (typeof details === "string" && details) return details;
+		return e instanceof Error ? e.message : String(e);
+	}
+
+	function parseEnvLines(raw: string): Record<string, string> {
+		const env: Record<string, string> = {};
+		for (const line of raw.split("\n")) {
+			if (line.trim() === "") continue;
+			const eq = line.indexOf("=");
+			const key = eq > 0 ? line.slice(0, eq).trim() : "";
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+				throw new Error(`Environment lines must look like KEY=value: ${line.trim()}`);
+			}
+			env[key] = line.slice(eq + 1);
+		}
+		return env;
+	}
+
+	async function uploadBundle(): Promise<void> {
+		bundleError = null;
+		if (!bundleFile) {
+			bundleError = "Choose a bundle to upload.";
+			return;
+		}
+		const name = bundleForm.name.trim();
+		if (!/^[a-z0-9][a-z0-9._-]*$/i.test(name)) {
+			bundleError = "Name must start with a letter or digit and use only letters, digits, ., _, -.";
+			return;
+		}
+		if (!bundleForm.command.trim()) {
+			bundleError = "Command is required.";
+			return;
+		}
+		let env: Record<string, string>;
+		try {
+			env = parseEnvLines(bundleForm.env);
+		} catch (e) {
+			bundleError = e instanceof Error ? e.message : String(e);
+			return;
+		}
+		bundleBusy = true;
+		try {
+			await client.uploadBmsMcpBundle(bundleFile, bundleFile.name, {
+				name,
+				command: bundleForm.command.trim(),
+				args: bundleForm.args.split("\n").filter((arg) => arg.trim() !== ""),
+				env,
+				network: bundleForm.network,
+				replace: bundleForm.replace,
+			});
+			clearRemoved(name);
+			closeBundle();
+			await Promise.all([loadBms(true), loadServers(true)]);
+		} catch (e) {
+			bundleError = errorDetails(e);
+		} finally {
+			bundleBusy = false;
+		}
+	}
 	let formOpen = $state(false);
 	let editing = $state<RemoteServer | null>(null);
 	let form = $state<RemoteForm>(emptyForm());
@@ -808,6 +965,9 @@
 						{/if}
 					{/snippet}
 				</TicketTab>
+				<Btn size="sm" onclick={openBundle}>
+					{#snippet children()}Upload BMS bundle{/snippet}
+				</Btn>
 				<Btn variant="primary" size="sm" onclick={openAdd}>
 					{#snippet children()}Add server{/snippet}
 				</Btn>
@@ -1363,6 +1523,95 @@
 							: editing
 								? "Save changes"
 								: "Register"}{/snippet}
+				</Btn>
+			</div>
+		</form>
+	</div>
+{/if}
+
+{#if bundleOpen}
+	<div class="backdrop" role="presentation" onclick={closeBundle}></div>
+	<div class="modal" role="dialog" aria-modal="true" aria-label="Upload BMS server bundle">
+		<form
+			class="bundle-form"
+			autocomplete="off"
+			onsubmit={(e) => {
+				e.preventDefault();
+				void uploadBundle();
+			}}
+		>
+			<h3>Upload BMS server bundle</h3>
+			<p class="sub">
+				A .zip or .mcpb archive unpacks under /home/user/mcp-servers/&lt;name&gt;/ and runs jailed
+				in the BMS guest on every host.
+			</p>
+			<label>
+				Bundle
+				<input
+					class="field"
+					name="bundle"
+					type="file"
+					accept=".zip,.mcpb"
+					onchange={(e) => void chooseBundle(e)}
+				/>
+			</label>
+			{#if bundlePreview}
+				<p class="helper" data-testid="bundle-preview">
+					{bundlePreview.files}
+					{bundlePreview.files === 1 ? "file" : "files"}{bundlePreview.stripped_prefix
+						? ` · wrapper folder ${bundlePreview.stripped_prefix}/ removed`
+						: ""} · {bundlePreview.hasManifest
+						? "launch settings filled from manifest.json"
+						: "no manifest.json; enter the launch command"}
+				</p>
+				{#each bundlePreview.warnings as warning (warning)}
+					<p class="helper">{warning}</p>
+				{/each}
+			{/if}
+			<label>
+				Name
+				<input class="field mono" name="bundleName" bind:value={bundleForm.name} required />
+			</label>
+			<label>
+				Command
+				<input
+					class="field mono"
+					name="bundleCommand"
+					bind:value={bundleForm.command}
+					placeholder="node"
+					required
+				/>
+			</label>
+			<label>
+				Arguments (one per line)
+				<textarea class="field mono" name="bundleArgs" rows="3" bind:value={bundleForm.args}
+				></textarea>
+			</label>
+			<label>
+				Environment (KEY=value per line)
+				<textarea class="field mono" name="bundleEnv" rows="3" bind:value={bundleForm.env}
+				></textarea>
+			</label>
+			<label>
+				Network
+				<select class="field" name="bundleNetwork" bind:value={bundleForm.network}>
+					<option value="deny">Deny (loopback only)</option>
+					<option value="allow">Allow outbound network</option>
+				</select>
+			</label>
+			{#if bundlePreview?.exists}
+				<label class="check">
+					<input type="checkbox" name="bundleReplace" bind:checked={bundleForm.replace} />
+					Replace the existing server and its files
+				</label>
+			{/if}
+			{#if bundleError}
+				<p class="form-error" role="alert">{bundleError}</p>
+			{/if}
+			<div class="modal-actions">
+				<Btn onclick={closeBundle}>{#snippet children()}Cancel{/snippet}</Btn>
+				<Btn type="submit" variant="primary" disabled={bundleBusy || !bundleFile}>
+					{#snippet children()}{bundleBusy ? "Working…" : "Upload"}{/snippet}
 				</Btn>
 			</div>
 		</form>
@@ -1976,5 +2225,15 @@
 		display: flex;
 		justify-content: flex-end;
 		gap: 8px;
+	}
+
+	.modal label.check {
+		flex-direction: row;
+		align-items: center;
+		gap: 6px;
+	}
+
+	textarea.field {
+		resize: vertical;
 	}
 </style>
