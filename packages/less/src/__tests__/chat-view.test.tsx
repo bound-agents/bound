@@ -241,7 +241,9 @@ describe("ChatView Yard-dispatched client tools", () => {
 		]);
 		const props = makeProps({ inFlightTools });
 		const { lastFrame } = render(React.createElement(ChatView, props));
-		await tick();
+		// A single fixed tick races the first ChatView paint on slow runners
+		// (macOS CI); poll for this thread's card like the sibling test does.
+		await waitForFrame(lastFrame, "search pattern=y");
 
 		const frame = lastFrame() ?? "";
 		// This thread's tool renders…

@@ -411,6 +411,26 @@ describe("openInBrowser", () => {
 			process.env.BOUND_NO_BROWSER = saved;
 		}
 	});
+
+	it("swallows an async spawn error from the opener", () => {
+		const saved = process.env.BOUND_NO_BROWSER;
+		process.env.BOUND_NO_BROWSER = "0";
+		try {
+			let unrefed = false;
+			const fakeSpawn = (() => ({
+				on(event: string, handler: (error: Error) => void) {
+					if (event === "error") handler(new Error("ENOENT: xdg-open"));
+				},
+				unref() {
+					unrefed = true;
+				},
+			})) as unknown as typeof import("node:child_process").spawn;
+			expect(() => openInBrowser("https://idp.example/authz", fakeSpawn)).not.toThrow();
+			expect(unrefed).toBe(true);
+		} finally {
+			process.env.BOUND_NO_BROWSER = saved;
+		}
+	});
 });
 
 describe("selectOAuthBackend (#448)", () => {
