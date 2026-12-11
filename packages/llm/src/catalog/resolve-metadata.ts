@@ -60,6 +60,11 @@ export interface ResolvedCapabilities {
 	 */
 	reasoning?: ResolvedReasoning;
 	max_context?: number;
+	/**
+	 * Output modality the provider published for this model (`decision` for a
+	 * System One evaluator). Absent means `chat`.
+	 */
+	modality?: "chat" | "decision";
 }
 
 /**

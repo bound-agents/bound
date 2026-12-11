@@ -56,6 +56,8 @@ export interface EligibleHost {
 		prompt_caching?: boolean;
 		vision?: boolean;
 		max_context?: number;
+		/** Advertised output modality; absent means `chat`. */
+		modality?: "chat" | "decision";
 	};
 	/** Per-response output-token ceiling from the matching HostModelEntry. */
 	maxOutputTokens?: number;
@@ -266,6 +268,9 @@ export function findEligibleHostsByModel(
 					if (requirements.tool_use && !caps.tool_use) continue;
 					if (requirements.system_prompt && !caps.system_prompt) continue;
 					if (requirements.prompt_caching && !caps.prompt_caching) continue;
+					// A decision request admits only decision routes; any other request
+					// admits only chat routes.
+					if ((requirements.modality === "decision") !== (caps.modality === "decision")) continue;
 				}
 
 				verifiedBucket.push(host);

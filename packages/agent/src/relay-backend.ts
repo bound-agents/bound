@@ -2,6 +2,8 @@ import {
 	type BackendCapabilities,
 	type ChatParams,
 	DEFAULT_BACKEND_CAPABILITIES,
+	type DecisionParams,
+	type DecisionResult,
 	type DriverFallbackSupport,
 	type InferenceRequestPayload,
 	type LLMBackend,
@@ -87,6 +89,40 @@ export function createRelayBackend(
 			);
 			return observableToAsyncIterable(stream$);
 		},
+		async decide(params: DecisionParams): Promise<DecisionResult> {
+			if (!params.threadId) {
+				throw new Error("Relayed decision requires a Bound threadId");
+			}
+			// A decision carries no message history: `segments` is empty and the
+			// executing host calls its decision backend's decide() with `decision`.
+			const payload: InferenceRequestPayload = {
+				threadId: params.threadId,
+				model: modelId,
+				segments: [],
+				nowMs: Date.now(),
+				timeout_ms: timeoutMs,
+				decision: { state: params.state, questions: params.questions },
+			};
+			const stream$ = createRelayStream$(
+				deps,
+				payload,
+				hosts,
+				fromAbortSignal(params.signal),
+				options?.relayMetadataRef,
+				{
+					perHostTimeoutMs: timeoutMs,
+					...(options?.firstTokenTimeoutMs !== undefined && {
+						firstTokenTimeoutMs: options.firstTokenTimeoutMs,
+					}),
+				},
+			);
+			for await (const chunk of observableToAsyncIterable(stream$)) {
+				if (chunk.type === "error") throw new Error(chunk.error);
+				if (chunk.type !== "done") continue;
+				return decisionResultFromDoneChunk(chunk, modelId);
+			}
+			throw new Error(`Relayed decision for "${modelId}" ended without a result`);
+		},
 		capabilities(): BackendCapabilities {
 			// The real capability surface belongs to whichever remote backend
 			// services the request; the carrier only asserts that it streams.
@@ -103,5 +139,35 @@ export function createRelayBackend(
 				supports_fallback_credit: false,
 			};
 		},
+	};
+}
+
+/**
+ * Rebuild a {@link DecisionResult} from the `done` chunk a peer emitted for a
+ * relayed decision. Throws when the chunk carries no decision payload (a
+ * peer that does not support decisions answered with a chat stream).
+ */
+export function decisionResultFromDoneChunk(
+	chunk: Extract<StreamChunk, { type: "done" }>,
+	modelId: string,
+): DecisionResult {
+	if (!chunk.decision) {
+		throw new Error(
+			`Relayed decision for "${modelId}" returned no answers (peer does not support decide())`,
+		);
+	}
+	return {
+		model: chunk.decision.model,
+		answers: chunk.decision.answers,
+		...(chunk.decision.id !== undefined && { id: chunk.decision.id }),
+		usage: {
+			input_tokens: chunk.usage.input_tokens,
+			output_tokens: chunk.usage.output_tokens,
+			cache_read_tokens: chunk.usage.cache_read_tokens,
+			cache_write_tokens: chunk.usage.cache_write_tokens,
+		},
+		...(chunk.cost_usd !== undefined && { cost_usd: chunk.cost_usd }),
+		...(chunk.cost_breakdown !== undefined && { cost_breakdown: chunk.cost_breakdown }),
+		...(chunk.pricing_source !== undefined && { pricing_source: chunk.pricing_source }),
 	};
 }

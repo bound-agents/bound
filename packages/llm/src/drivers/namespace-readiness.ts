@@ -64,14 +64,18 @@ export function buildNamespaceDescriptor(params: {
 	const discovered = entry.discovered;
 	const caps = discovered.capabilities;
 	const maxContext = override?.contextWindow ?? caps?.max_context;
+	const decision = caps?.modality === "decision";
 	const capabilities: BackendCapabilities = {
-		streaming: true,
-		tool_use: caps?.tool_use ?? true,
-		system_prompt: true,
-		prompt_caching: override?.promptCaching ?? params.defaultPromptCaching ?? false,
+		streaming: !decision,
+		tool_use: decision ? false : (caps?.tool_use ?? true),
+		system_prompt: !decision,
+		prompt_caching: decision
+			? false
+			: (override?.promptCaching ?? params.defaultPromptCaching ?? false),
 		vision: caps?.vision ?? false,
-		extended_thinking: caps?.reasoning?.supported ?? false,
+		extended_thinking: decision ? false : (caps?.reasoning?.supported ?? false),
 		...(maxContext !== undefined && { max_context: maxContext }),
+		...(decision && { modality: "decision" as const }),
 	};
 	const maxOutputTokens = override?.maxOutputTokens ?? discovered.maxOutputTokens;
 	return {

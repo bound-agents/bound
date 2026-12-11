@@ -172,6 +172,9 @@ export function createStatusRoutes(
 			// advertisement. Display names come from the same ranked resolution the
 			// Settings › Models page uses, so every picker shows one name per model.
 			const logicalByModelId = new Map<string, string>();
+			// Decision-only routes (System One) answer decide() calls, never chat: they
+			// stay out of every chat model picker this endpoint feeds.
+			const decisionModelIds = new Set<string>();
 			for (const host of listHostSiteIdNameAndModels(db)) {
 				if (host.models === null) continue;
 				const parsed = parseJsonSafe(hostModelsSchema, host.models, "host.models");
@@ -180,6 +183,10 @@ export function createStatusRoutes(
 					if (typeof raw === "string") continue;
 					const logical = raw.logical_model ?? raw.id;
 					if (!logicalByModelId.has(raw.id)) logicalByModelId.set(raw.id, logical);
+					if (raw.capabilities?.modality === "decision") {
+						decisionModelIds.add(raw.id);
+						decisionModelIds.add(logical);
+					}
 				}
 			}
 			const supply = traceApiStep("web.api.status.models.supply", () => collectSupply(db));
@@ -258,6 +265,7 @@ export function createStatusRoutes(
 			const deduped: ClusterModelInfo[] = [];
 			const seenModelIds = new Set<string>();
 			for (const model of [...localModels, ...remoteModels]) {
+				if (decisionModelIds.has(model.id) || decisionModelIds.has(model.logical_model)) continue;
 				if (seenModelIds.has(model.logical_model)) continue;
 				seenModelIds.add(model.logical_model);
 				deduped.push(model);

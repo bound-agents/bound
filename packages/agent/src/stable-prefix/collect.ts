@@ -146,6 +146,7 @@ export function projectStableVolatileInputs(loaded: LoadedStableInputs): StableV
 			vision: m.vision,
 			thinking: m.thinking,
 			role: m.role,
+			...(m.modality !== undefined && { modality: m.modality }),
 		})),
 	};
 }
@@ -214,6 +215,7 @@ export function loadClusterModels(db: Database, siteId?: string): ClusterModelVi
 		maxOutput?: number;
 		vision?: boolean;
 		thinking?: boolean;
+		decision?: boolean;
 	}
 	const hostsByModel = new Map<string, Set<string>>();
 	const metaByModel = new Map<string, MetaAccumulator>();
@@ -269,6 +271,7 @@ export function loadClusterModels(db: Database, siteId?: string): ClusterModelVi
 						max_context?: unknown;
 						vision?: unknown;
 						extended_thinking?: unknown;
+						modality?: unknown;
 					};
 				};
 				const prior = metaByModel.get(name) ?? {};
@@ -280,6 +283,9 @@ export function loadClusterModels(db: Database, siteId?: string): ClusterModelVi
 					maxOutput: mergeMin(prior.maxOutput, asFiniteNumber(obj.max_output_tokens)),
 					vision: mergeAnd(prior.vision, asBoolean(obj.capabilities?.vision)),
 					thinking: mergeAnd(prior.thinking, asBoolean(obj.capabilities?.extended_thinking)),
+					// Any serving route advertising `decision` tags the logical model so the
+					// agent never copies it into a chat model hint.
+					decision: prior.decision === true || obj.capabilities?.modality === "decision",
 				});
 			}
 		}
@@ -303,6 +309,7 @@ export function loadClusterModels(db: Database, siteId?: string): ClusterModelVi
 				vision: meta.vision,
 				thinking: meta.thinking,
 				role: roleByModel.get(name),
+				...(meta.decision === true && { modality: "decision" as const }),
 			};
 		})
 		.sort((a, b) => compareBytewise(a.name, b.name));

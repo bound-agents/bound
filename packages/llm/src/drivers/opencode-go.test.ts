@@ -156,7 +156,7 @@ const CHAT_PARAMS = {
 };
 
 describe("OpenCodeGoDriver.discoverModels", () => {
-	it("GETs <base>/models with bearer auth + bound UA and returns routable chat models only", async () => {
+	it("GETs <base>/models with bearer auth + bound UA and returns routable chat and decision models", async () => {
 		const captured: Captured[] = [];
 		const driver = new OpenCodeGoDriver({
 			apiKey: "sk-test",
@@ -168,7 +168,12 @@ describe("OpenCodeGoDriver.discoverModels", () => {
 		expect(captured[0]?.url).toBe("https://opencode.ai/zen/go/v1/models");
 		expect(captured[0]?.headers.get("authorization")).toBe("Bearer sk-test");
 		expect(captured[0]?.headers.get("user-agent")).toBe("bound");
-		expect(models.map((m) => m.providerModelId)).toEqual(["deepseek-v4.1-flash", "gpt-6-astra"]);
+		expect(models.map((m) => m.providerModelId)).toEqual([
+			"deepseek-v4.1-flash",
+			"gpt-6-astra",
+			"router",
+		]);
+		expect(models[2]?.capabilities?.modality).toBe("decision");
 		expect(models[0]?.capabilities?.max_context).toBe(1_000_000);
 		expect(models[0]?.pricing?.tiers?.[0]?.threshold).toBe(100_000);
 	});
@@ -325,7 +330,7 @@ describe("OpenCodeGoDriver namespace mode", () => {
 		await expect(drain(ns.chat(CHAT_PARAMS))).rejects.toThrow("not directly invokable");
 	});
 
-	it("expands routable chat models into per-model backends with discovered metadata + overrides", async () => {
+	it("expands routable chat and decision models into per-model backends with discovered metadata + overrides", async () => {
 		const captured: Captured[] = [];
 		const ns = new OpenCodeGoDriver({
 			apiKey: "k",
@@ -350,7 +355,14 @@ describe("OpenCodeGoDriver namespace mode", () => {
 		expect(models.map((m) => m.descriptor.id)).toEqual([
 			"ocg-deepseek-v4.1-flash",
 			"ocg-gpt-6-astra",
+			"ocg-router",
 		]);
+		expect(models[2]?.descriptor.capabilities).toMatchObject({
+			modality: "decision",
+			tool_use: false,
+			streaming: false,
+		});
+		expect(models[2]?.backend.capabilities().modality).toBe("decision");
 
 		const deepseek = models[0]?.descriptor;
 		expect(deepseek?.providerModelId).toBe("deepseek-v4.1-flash");

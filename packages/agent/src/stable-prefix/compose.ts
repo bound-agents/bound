@@ -82,6 +82,7 @@ export function renderClusterModels(
 		vision?: boolean;
 		thinking?: boolean;
 		role?: "default" | "heavy" | "fast";
+		modality?: "decision";
 	}>,
 ): string[] {
 	if (models.length === 0) return [];
@@ -90,7 +91,7 @@ export function renderClusterModels(
 	// synced `hosts.models` JSON carries no pricing, so a price legend would be
 	// a promise the data path cannot keep.
 	const lines: string[] = [
-		'<stable-context note="name is the logical model (or alias) to pass as aux model / model_hint / infer() model — it routes across every host and provider serving it; role is the model\'s cluster assignment (default/heavy/fast); context and max_output are token counts; prefer explicit metadata and role over model-name vibes when picking aux/infer() models">',
+		'<stable-context note="name is the logical model (or alias) to pass as aux model / model_hint / infer() model — it routes across every host and provider serving it; role is the model\'s cluster assignment (default/heavy/fast); context and max_output are token counts; modality=&quot;decision&quot; marks a decision model that answers decide() calls only and is never a chat/aux/infer() model; prefer explicit metadata and role over model-name vibes when picking aux/infer() models">',
 	];
 	for (const m of models) {
 		let attrs =
@@ -103,6 +104,7 @@ export function renderClusterModels(
 		if (m.maxOutput !== undefined) attrs += ` max_output="${m.maxOutput}"`;
 		if (m.vision !== undefined) attrs += ` vision="${m.vision}"`;
 		if (m.thinking !== undefined) attrs += ` thinking="${m.thinking}"`;
+		if (m.modality !== undefined) attrs += ` modality="${m.modality}"`;
 		lines.push(`${attrs}/>`);
 	}
 	lines.push("</stable-context>");

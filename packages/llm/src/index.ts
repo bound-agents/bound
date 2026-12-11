@@ -76,6 +76,12 @@ export type {
 	CapabilityRequirements,
 	ChatParams,
 	ContentBlock,
+	DecisionAnswer,
+	DecisionContent,
+	DecisionParams,
+	DecisionQuestion,
+	DecisionResult,
+	DecisionUsage,
 	ImageMediaType,
 	InferenceRequestPayload,
 	LLMBackend,
@@ -83,10 +89,11 @@ export type {
 	LLMMessage,
 	ModelBackendsConfig,
 	ModelDescriptor,
+	ModelModality,
 	ModelRegistrar,
 	StreamChunk,
 	StreamChunkPayload,
 	ToolDefinition,
 } from "./types";
-export { LLMError } from "./types";
+export { isDecisionModality, LLMError } from "./types";
 export type { UmansModelMeta, UmansUsage } from "./umans-metadata";

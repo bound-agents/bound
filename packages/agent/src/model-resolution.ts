@@ -169,7 +169,23 @@ function getUnmetCapabilities(
 	if (requirements.tool_use && !caps.tool_use) unmet.push("tool_use");
 	if (requirements.system_prompt && !caps.system_prompt) unmet.push("system_prompt");
 	if (requirements.prompt_caching && !caps.prompt_caching) unmet.push("prompt_caching");
+	const wantsDecision = requirements.modality === "decision";
+	if (wantsDecision !== (caps.modality === "decision")) {
+		unmet.push(wantsDecision ? "decision" : "chat");
+	}
 	return unmet;
+}
+
+/** Output modality a resolution dispatches to (`chat` when unadvertised). */
+function resolvedModality(
+	resolution: Extract<ModelResolution, { kind: "local" | "remote" }>,
+	modelRouter: Pick<ModelRouter, "getEffectiveCapabilities">,
+): "chat" | "decision" {
+	const caps =
+		resolution.kind === "local"
+			? modelRouter.getEffectiveCapabilities(resolution.modelId)
+			: resolution.hosts[0]?.capabilities;
+	return caps?.modality === "decision" ? "decision" : "chat";
 }
 
 /**
@@ -448,6 +464,32 @@ export function resolveModel(
 	if (resolution.kind === "remote" && prefs?.claimTrial === true) {
 		claimRemoteTrial(resolution, modelRouter);
 	}
+	if (resolution.kind === "local" || resolution.kind === "remote") {
+		// Modality gate: a chat caller never dispatches onto a decision-only route
+		// and a decision caller never onto a chat route. Fail fast with the reason
+		// instead of letting the driver reject the call mid-turn.
+		const wanted = requirements?.modality === "decision" ? "decision" : "chat";
+		const actual = resolvedModality(resolution, modelRouter);
+		if (actual !== wanted) {
+			if (resolution.trialClaimed) {
+				modelRouter.releaseRouteTrial(
+					resolution.kind === "local"
+						? resolution.modelId
+						: (resolution.trialRouteKey ?? resolution.modelId),
+				);
+			}
+			return {
+				kind: "error",
+				error:
+					actual === "decision"
+						? `Model "${resolution.modelId}" is a decision model (System One); it serves decide() calls only. Pick a chat model for inference, or call it through decide().`
+						: `Model "${resolution.modelId}" is a chat model; decide() requires a decision model. Name one explicitly or set the "decision" role in routing.model_roles.`,
+				reason: "capability-mismatch",
+				unmetCapabilities: [wanted],
+				alternatives: [],
+			};
+		}
+	}
 	return resolution;
 }
 
@@ -549,8 +591,14 @@ function resolveModelRoute(
 	// Default-model resolution (§5.1, R-RT9/R-RT14): an omitted or "default"
 	// request resolves to the synced cluster role `routing.model_roles.default`
 	// first, then to the local `model_backends.default` as a bootstrap fallback.
+	// A decision request instead resolves the `decision` role, and never the chat
+	// default.
 	const defaultResolved =
-		!modelId || modelId === "default" ? resolveDefaultModelId(db, modelRouter) : modelId;
+		!modelId || modelId === "default"
+			? requirements?.modality === "decision"
+				? resolveDecisionRoleModelId(db)
+				: resolveDefaultModelId(db, modelRouter)
+			: modelId;
 
 	// Role/alias resolution (§2.1, #281): a hint naming any OTHER cluster role or
 	// operator-named alias in `routing.model_roles` follows the mapping to its
@@ -763,6 +811,22 @@ function resolveModelRoute(
 					? buildRankedRemoteResolution(sameModel.hosts, effectiveModelId)
 					: null;
 				if (sameModelResolution) return sameModelResolution;
+
+				// A modality mismatch on a named model is never substituted onto another
+				// model: a chat hint never silently lands on a decision route, nor the
+				// reverse.
+				if (unmet.includes("decision") || unmet.includes("chat")) {
+					const wantsDecision = requirements.modality === "decision";
+					return {
+						kind: "error",
+						error: wantsDecision
+							? `Model "${effectiveModelId}" is a chat model; decide() requires a decision model. Name one explicitly or set the "decision" role in routing.model_roles.`
+							: `Model "${effectiveModelId}" is a decision model (System One); it serves decide() calls only. Pick a chat model for inference, or call it through decide().`,
+						reason: "capability-mismatch",
+						unmetCapabilities: unmet,
+						alternatives: [],
+					};
+				}
 
 				// Preserve capability substitution, but never dispatch on a drained or
 				// half-open route through this path (it does not claim trials).
@@ -1131,6 +1195,27 @@ export function resolveDefaultModelId(db: Database, modelRouter: ModelRouter): s
 		}
 	}
 	return modelRouter.getDefaultId();
+}
+
+/**
+ * Resolve the hint for an omitted/"default" DECISION request: the
+ * `routing.model_roles.decision` target, or `"decision"` itself when unset so
+ * resolution fails with an unknown-model error naming the missing role.
+ */
+function resolveDecisionRoleModelId(db: Database): string {
+	const row = findClusterConfigValueByKey(db, ROUTING_MODEL_ROLES_KEY);
+	if (row) {
+		try {
+			const roles: unknown = JSON.parse(row.value);
+			if (roles && typeof roles === "object" && !Array.isArray(roles)) {
+				const target = resolveModelRoleTarget(roles as ClusterModelRoles, "decision");
+				if (target !== null) return target;
+			}
+		} catch {
+			// Malformed roles JSON — the role is unset.
+		}
+	}
+	return "decision";
 }
 
 /**

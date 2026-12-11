@@ -16,6 +16,8 @@ import type {
 	BackendCapabilities,
 	BackendReadiness,
 	ChatParams,
+	DecisionParams,
+	DecisionResult,
 	LLMBackend,
 	StreamChunk,
 } from "../types";
@@ -36,6 +38,12 @@ import {
 	withEmptyRetry,
 	withEncryptedReasoningRetry,
 } from "./shared";
+import {
+	chatOnlyDecideError,
+	decisionOnlyChatError,
+	postSystemOne,
+	systemOneUrl,
+} from "./system-one";
 
 export type { OpenCodeGoCatalogEntry, OpenCodeGoProtocol } from "./opencode-go-catalog";
 
@@ -105,6 +113,7 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 	private readonly protocol?: OpenCodeGoProtocol;
 	private readonly baseUrl: string;
 	private readonly apiKey: string;
+	private readonly apiBaseUrl?: string;
 	private readonly providerFetch: typeof fetch;
 	private readonly logger?: Logger;
 	/**
@@ -123,6 +132,7 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 		this.contextWindow = config.contextWindow ?? 0;
 		this.protocol = config.protocol;
 		this.apiKey = config.apiKey;
+		this.apiBaseUrl = config.apiBaseUrl;
 		this.logger = config.logger;
 		this.baseUrl = deriveOpenCodeGoBaseUrl(config.baseUrl);
 		this.reasoningOrigin = buildReasoningOrigin({
@@ -231,6 +241,7 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 		const threadId = params.threadId;
 		const modelId = stripOpenCodeGoModelPrefix(params.model || this.model);
 		const protocol = this.resolveProtocol(modelId);
+		if (protocol === "systemone") throw decisionOnlyChatError(PROVIDER_NAME, modelId);
 		const tools = toToolSet(params.tools);
 		const headers = {
 			"User-Agent": BOUND_USER_AGENT,
@@ -389,7 +400,54 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 		);
 	}
 
+	/**
+	 * One System One decision call (`POST {api.systemone.base_url}/systemone`).
+	 * Only a backend expanded from a `type: "decision"` row (protocol
+	 * `systemone`) serves it; a chat backend fails fast.
+	 */
+	async decide(params: DecisionParams): Promise<DecisionResult> {
+		if (this.isNamespace) {
+			throw new LLMError(
+				"opencode-go namespace backend is not directly invokable — lineup not yet resolved / backend not ready",
+				PROVIDER_NAME,
+			);
+		}
+		const modelId = stripOpenCodeGoModelPrefix(params.model || this.model);
+		if (this.resolveProtocol(modelId) !== "systemone") {
+			throw chatOnlyDecideError(PROVIDER_NAME, modelId);
+		}
+		if (!params.threadId || params.threadId.length > MAX_OPENCODE_SESSION_ID_LENGTH) {
+			throw new Error(
+				`OpenCode Go requests require a non-empty Bound threadId of at most ${MAX_OPENCODE_SESSION_ID_LENGTH} characters`,
+			);
+		}
+		return postSystemOne({
+			providerName: PROVIDER_NAME,
+			url: systemOneUrl(this.apiBaseUrl ?? this.baseUrl),
+			model: modelId,
+			params,
+			headers: {
+				Authorization: `Bearer ${this.apiKey}`,
+				"User-Agent": BOUND_USER_AGENT,
+				"x-opencode-session": params.threadId,
+			},
+			fetch: this.providerFetch,
+		});
+	}
+
 	capabilities(): BackendCapabilities {
+		if (this.protocol === "systemone") {
+			return {
+				streaming: false,
+				tool_use: false,
+				system_prompt: false,
+				prompt_caching: false,
+				vision: false,
+				extended_thinking: false,
+				modality: "decision",
+				...(this.contextWindow > 0 && { max_context: this.contextWindow }),
+			};
+		}
 		return {
 			streaming: true,
 			tool_use: true,

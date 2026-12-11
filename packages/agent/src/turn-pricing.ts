@@ -35,7 +35,7 @@ interface UsageTokens {
 	cacheWriteDefaultLifetime?: string;
 }
 
-interface BackendPricing {
+export interface BackendPricing {
 	id: string;
 	// Per-M overrides. PRESENCE (not `> 0`) is the "operator set this" signal:
 	// the schema keeps these optional so a deliberate 0 (free local model) is

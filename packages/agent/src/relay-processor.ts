@@ -23,7 +23,13 @@ import {
 	type ThreadExecutor,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "@bound/core";
-import type { InferenceRequestPayload, StreamChunk, StreamChunkPayload } from "@bound/llm";
+import type {
+	DecisionParams,
+	InferenceRequestPayload,
+	LLMBackend,
+	StreamChunk,
+	StreamChunkPayload,
+} from "@bound/llm";
 import { LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { PlatformMcpRegistry } from "@bound/platforms";
@@ -2666,6 +2672,129 @@ export class RelayProcessor {
 		return anyHost?.site_id ?? null;
 	}
 
+	/**
+	 * Serve a relayed decide() call on this host's decision backend. The answer
+	 * rides the stream lane as one `stream_end` frame holding a single `done`
+	 * chunk: `usage` carries input tokens with `output_tokens: 0` (decision
+	 * models bill input only), `cost_usd` / `cost_breakdown` / `pricing_source`
+	 * are priced here under the shared precedence rule, and `decision` carries
+	 * the answers. Route health settles exactly like a chat relay.
+	 */
+	private async executeDecision(
+		entry: RelayInboxEntry,
+		payload: InferenceRequestPayload,
+		streamId: string,
+		resolvedModelId: string,
+		backend: LLMBackend,
+	): Promise<void> {
+		const decision = payload.decision;
+		if (!decision) return;
+		const caps = this.modelRouter?.getEffectiveCapabilities(resolvedModelId);
+		if (typeof backend.decide !== "function" || caps?.modality !== "decision") {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({
+					error: `Model "${payload.model}" on this host is not a decision model; decide() requires a decision route`,
+					retriable: false,
+				}),
+			);
+			return;
+		}
+		const decide = backend.decide.bind(backend);
+		const abortController = new AbortController();
+		this.activeInferenceStreams.set(entry.id, abortController);
+		const startedAt = Date.now();
+		const heartbeatTimer = setInterval(() => {
+			this.writeStreamChunk(entry, "stream_chunk", streamId, seq++, []);
+		}, 1_000);
+		let seq = 0;
+		const parentContext = extractTraceContext(parseTraceCarrier(entry.trace_context));
+		const tracer = trace.getTracer("bound.relay-hub");
+		const span = tracer.startSpan(
+			"llm.decision.request",
+			{ attributes: { "llm.model": payload.model, "llm.modality": "decision" } },
+			parentContext,
+		);
+		try {
+			const result = await decide({
+				threadId: payload.threadId ?? `legacy-relay-${streamId}`,
+				state: decision.state,
+				questions: decision.questions as DecisionParams["questions"],
+				signal: abortController.signal,
+			});
+			if (abortController.signal.aborted) {
+				this.writeResponse(entry, "error", JSON.stringify(abortedStreamError(abortController)));
+				return;
+			}
+			const catalogPricing = this.modelRouter?.getResolvedPricing(resolvedModelId);
+			const resolved = resolveTurnCost({
+				modelId: resolvedModelId,
+				usage: {
+					inputTokens: result.usage.input_tokens,
+					outputTokens: 0,
+					cacheReadTokens: result.usage.cache_read_tokens,
+					cacheWriteTokens: result.usage.cache_write_tokens,
+					cacheWrite1hTokens: null,
+				},
+				backends: this.appCtx?.config.modelBackends.backends ?? [],
+				providerCostUsd: result.cost_usd,
+				providerBreakdown: result.cost_breakdown ?? null,
+				catalogPricing: catalogPricing?.pricing,
+				catalogPricingSource: catalogPricing?.source,
+			});
+			const done: StreamChunk = {
+				type: "done",
+				usage: {
+					input_tokens: result.usage.input_tokens,
+					output_tokens: 0,
+					cache_read_tokens: result.usage.cache_read_tokens,
+					cache_write_tokens: result.usage.cache_write_tokens,
+					estimated: false,
+				},
+				...(resolved.cost !== null && { cost_usd: resolved.cost }),
+				...(resolved.breakdown && { cost_breakdown: resolved.breakdown }),
+				...(resolved.source !== "unknown" && { pricing_source: resolved.source }),
+				decision: {
+					model: result.model,
+					answers: result.answers,
+					...(result.id !== undefined && { id: result.id }),
+				},
+			};
+			this.writeStreamChunk(entry, "stream_end", streamId, seq++, [done]);
+			span.setAttribute("llm.usage.input_tokens", result.usage.input_tokens);
+			span.setStatus({ code: SpanStatusCode.OK });
+			await this.recordExecutorOutcome(resolvedModelId, { ok: true });
+		} catch (err) {
+			const error = err instanceof Error ? err : new Error(String(err));
+			span.recordException(error);
+			span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+			if (!abortController.signal.aborted) {
+				await this.recordExecutorOutcome(resolvedModelId, { ok: false, error: err });
+			}
+			this.logger.error("[relay] Decision failed", {
+				model: payload.model,
+				source: entry.source_site_id,
+				streamId,
+				elapsedMs: Date.now() - startedAt,
+				error: error.message,
+			});
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify(
+					abortController.signal.aborted
+						? abortedStreamError(abortController)
+						: { error: String(err), retriable: true, ...llmErrorRelayMetadata(err) },
+				),
+			);
+		} finally {
+			span.end();
+			clearInterval(heartbeatTimer);
+			this.activeInferenceStreams.delete(entry.id);
+		}
+	}
+
 	private async executeInference(
 		entry: RelayInboxEntry,
 		payload: InferenceRequestPayload,
@@ -2728,6 +2857,13 @@ export class RelayProcessor {
 					retriable: false,
 				}),
 			);
+			return;
+		}
+
+		// A relayed decide() call: no message context, one decide() on the local
+		// decision backend, answered as a single stream_end `done` chunk.
+		if (payload.decision) {
+			await this.executeDecision(entry, payload, streamId, resolvedModelId, backend);
 			return;
 		}
 

@@ -44,6 +44,8 @@ import type {
 	ChatParams,
 	ContentBlock,
 	CountTokensOptions,
+	DecisionParams,
+	DecisionResult,
 	LLMBackend,
 	LLMMessage,
 	ModelDescriptor,
@@ -67,6 +69,7 @@ import {
 	withEncryptedReasoningRetry,
 } from "../shared";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "../system-cache";
+import { chatOnlyDecideError, decisionOnlyChatError, postSystemOne } from "../system-one";
 import { countAnthropicMessagesTokens } from "../token-count";
 import type { CopilotAccountInfo } from "./auth-core";
 import { type CopilotAutoSession, CopilotAutoSessionCache } from "./auto-session";
@@ -75,6 +78,7 @@ import {
 	type CopilotModelEntry,
 	type CopilotRoute,
 	computeCopilotCostBreakdown,
+	isCopilotDecisionEntry,
 	resolveRoute,
 	routeFromEndpoints,
 	routeFromModelName,
@@ -372,6 +376,11 @@ function copilotEntryToDiscoveredModel(entry: CopilotModelEntry): DiscoveredMode
 			...(entry.adaptiveThinking !== undefined && { adaptive: entry.adaptiveThinking }),
 		};
 	}
+	if (isCopilotDecisionEntry(entry)) {
+		capabilities.modality = "decision";
+		capabilities.tool_use = false;
+		delete capabilities.reasoning;
+	}
 	const model: DiscoveredModel = {
 		providerModelId: entry.id,
 		...(entry.name !== undefined && entry.name.length > 0 && { displayName: entry.name }),
@@ -422,15 +431,27 @@ function buildCopilotDescriptor(namespaceId: string, entry: CopilotLineupEntry):
 	const { discovered } = entry;
 	const caps = discovered.capabilities;
 	const maxContext = caps?.max_context;
-	const capabilities: BackendCapabilities = {
-		streaming: true,
-		tool_use: caps?.tool_use ?? false,
-		system_prompt: true,
-		prompt_caching: true,
-		vision: caps?.vision ?? false,
-		extended_thinking: caps?.reasoning?.supported ?? false,
-		...(maxContext !== undefined && { max_context: maxContext }),
-	};
+	const decision = caps?.modality === "decision";
+	const capabilities: BackendCapabilities = decision
+		? {
+				streaming: false,
+				tool_use: false,
+				system_prompt: false,
+				prompt_caching: false,
+				vision: caps?.vision ?? false,
+				extended_thinking: false,
+				modality: "decision",
+				...(maxContext !== undefined && { max_context: maxContext }),
+			}
+		: {
+				streaming: true,
+				tool_use: caps?.tool_use ?? false,
+				system_prompt: true,
+				prompt_caching: true,
+				vision: caps?.vision ?? false,
+				extended_thinking: caps?.reasoning?.supported ?? false,
+				...(maxContext !== undefined && { max_context: maxContext }),
+			};
 	return {
 		id: `${namespaceId}-${entry.id}`,
 		providerModelId: entry.id,
@@ -491,6 +512,8 @@ export class GitHubCopilotDriver implements LLMBackend {
 	readonly readiness?: BackendReadiness;
 	/** True on the namespace instance; its `chat()` throws a guard. */
 	private readonly isNamespace: boolean;
+	/** True when this concrete instance serves a System One decision model. */
+	private readonly decision: boolean;
 
 	constructor(config: {
 		tokenManager: CopilotTokenManager;
@@ -538,10 +561,17 @@ export class GitHubCopilotDriver implements LLMBackend {
 		lineupRetryBaseMs?: number;
 		/** Namespace-lineup retry backoff cap, ms (test seam; default below). */
 		lineupRetryMaxMs?: number;
+		/**
+		 * The model is a decision model (catalog `capabilities.type: "decisions"`):
+		 * `chat()` fails fast and `decide()` posts System One to
+		 * `${apiEndpoint}/v1/systemone`. Set by namespace expansion.
+		 */
+		decision?: boolean;
 	}) {
 		this.tokenManager = config.tokenManager;
 		this.model = config.model ?? "";
 		this.isNamespace = !config.model;
+		this.decision = config.decision === true;
 		this.contextWindow = config.contextWindow;
 		this.logger = config.logger;
 		this.baseFetch = resolveProviderFetch(PROVIDER_NAME, config);
@@ -569,11 +599,12 @@ export class GitHubCopilotDriver implements LLMBackend {
 			this.readiness = new NamespaceLineupReadiness<CopilotLineupEntry>({
 				providerName: "copilot",
 				registrationKey: PROVIDER_NAME,
-				buildPerModelBackend: ({ id: model }, contextWindow) =>
+				buildPerModelBackend: ({ id: model, entry }, contextWindow) =>
 					new GitHubCopilotDriver({
 						tokenManager: config.tokenManager,
 						model,
 						contextWindow,
+						...(isCopilotDecisionEntry(entry) && { decision: true }),
 						...(config.account && { account: config.account }),
 						...(config.resolveAccount && { resolveAccount: config.resolveAccount }),
 						...(config.logger && { logger: config.logger }),
@@ -685,6 +716,9 @@ export class GitHubCopilotDriver implements LLMBackend {
 
 		const entry = await catalog.getEntry(modelId);
 		const route = resolveRoute(modelId, entry);
+		if (this.decision || route === "systemone") {
+			throw decisionOnlyChatError(PROVIDER_NAME, modelId);
+		}
 
 		// Snapshot the per-turn header facts the fetch wrapper reads on send.
 		this.requestContext = {
@@ -1189,7 +1223,50 @@ export class GitHubCopilotDriver implements LLMBackend {
 		return err;
 	}
 
+	/**
+	 * One System One decision call: `POST ${apiEndpoint}/v1/systemone` (the
+	 * `/v1` prefix is part of the Copilot path) with the Copilot bearer + editor
+	 * headers the fetch wrapper adds. Only a decision model serves it.
+	 */
+	async decide(params: DecisionParams): Promise<DecisionResult> {
+		if (this.isNamespace) {
+			throw new LLMError(
+				"github-copilot namespace backend is not directly invokable — lineup not yet resolved / backend not ready",
+				PROVIDER_NAME,
+			);
+		}
+		const modelId = params.model || this.model;
+		const { apiEndpoint, catalog } = await this.endpoint();
+		if (!this.decision) {
+			const entry = await catalog.getEntry(modelId);
+			if (resolveRoute(modelId, entry) !== "systemone") {
+				throw chatOnlyDecideError(PROVIDER_NAME, modelId);
+			}
+		}
+		this.requestContext = { initiator: "agent", hasImages: false };
+		return postSystemOne({
+			providerName: PROVIDER_NAME,
+			url: `${apiEndpoint.replace(/\/+$/, "")}/v1/systemone`,
+			model: modelId,
+			params,
+			headers: {},
+			fetch: this.copilotFetch(),
+		});
+	}
+
 	capabilities(): BackendCapabilities {
+		if (this.decision) {
+			return {
+				streaming: false,
+				tool_use: false,
+				system_prompt: false,
+				vision: false,
+				prompt_caching: false,
+				extended_thinking: false,
+				modality: "decision",
+				max_context: this.contextWindow,
+			};
+		}
 		return {
 			streaming: true,
 			tool_use: true,

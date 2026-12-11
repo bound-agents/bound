@@ -52,6 +52,114 @@ export interface LLMBackend {
 	 * estimator. Absent on drivers with no counting endpoint.
 	 */
 	countTokens?(params: ChatParams, options?: CountTokensOptions): Promise<number | null>;
+	/**
+	 * Optional decision-model call (System One `noul` / `choice` / `score`
+	 * questions over one shared `state`). Present on drivers that can reach a
+	 * decision endpoint. A decision-only backend (`capabilities().modality ===
+	 * "decision"`) rejects `chat()` with an `LLMError`; a chat backend that
+	 * implements this method rejects `decide()` the same way.
+	 */
+	decide?(params: DecisionParams): Promise<DecisionResult>;
+}
+
+/**
+ * Output modality of a model route. `chat` is the generative streaming surface
+ * every driver speaks; `decision` is a fixed-format evaluator that answers typed
+ * questions with calibrated probabilities in one forward pass (System One).
+ * Absent on a capability record means `chat`.
+ */
+export type ModelModality = "chat" | "decision";
+
+/** `true` when the capability record describes a decision-only route. */
+export function isDecisionModality(caps: { modality?: ModelModality } | null | undefined): boolean {
+	return caps?.modality === "decision";
+}
+
+/**
+ * Shared context or question text for a decision call. System One accepts a
+ * string, a JSON object, or an array of parts (text and image parts for
+ * multimodal state); `null`, numbers, and booleans are rejected upstream.
+ */
+export type DecisionContent = string | Record<string, unknown> | unknown[];
+
+export type DecisionQuestion =
+	| {
+			/** Probability that the condition holds (0–1). */
+			type: "noul";
+			instructions: DecisionContent;
+			criteria?: { true?: DecisionContent; false?: DecisionContent };
+	  }
+	| {
+			/** One option key from `criteria`, with a probability per option. */
+			type: "choice";
+			instructions: DecisionContent;
+			criteria: Record<string, DecisionContent | null>;
+	  }
+	| {
+			/** A value on the ordered `criteria` rubric (2–10 levels). */
+			type: "score";
+			instructions: DecisionContent;
+			criteria: DecisionContent[];
+	  }
+	| {
+			/** Region/box question on image state; fields forwarded verbatim. */
+			type: "box";
+			instructions: DecisionContent;
+			[key: string]: unknown;
+	  };
+
+export interface DecisionParams {
+	/** Provider model id; omitted → the backend's configured model. Never a logical alias. */
+	model?: string;
+	/** Stable Bound thread id for provider-side session affinity. */
+	threadId?: string;
+	state: DecisionContent;
+	/** Questions keyed by caller-chosen ids; answers come back under the same ids. */
+	questions: Record<string, DecisionQuestion>;
+	signal?: AbortSignal;
+}
+
+export type DecisionAnswer =
+	| { type: "noul"; noul: number }
+	| {
+			type: "choice";
+			choice: string;
+			probabilities: Record<string, number>;
+			confidence?: number;
+	  }
+	| {
+			type: "score";
+			score: number;
+			/** Level index (`"0"`, `"1"`, …) → rubric entry. */
+			legend?: Record<string, unknown>;
+			probabilities?: Record<string, number>;
+			confidence?: number;
+	  }
+	| { type: "box"; [key: string]: unknown };
+
+export interface DecisionUsage {
+	input_tokens: number;
+	/** Reported output tokens; decision models bill input only. */
+	output_tokens: number;
+	cache_read_tokens: number | null;
+	cache_write_tokens: number | null;
+}
+
+export interface DecisionResult {
+	/** Model that served the call, as the provider reported it. */
+	model: string;
+	/**
+	 * Answers keyed by question id. A question the model refused comes back
+	 * absent; callers check each id they asked.
+	 */
+	answers: Record<string, DecisionAnswer>;
+	usage: DecisionUsage;
+	/** Provider request id, when returned. */
+	id?: string;
+	/** Authoritative USD cost stamped by the executing host (relay). */
+	cost_usd?: number;
+	cost_breakdown?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	pricing_source?: string;
 }
 
 export interface CountTokensOptions {
@@ -369,6 +477,11 @@ export interface CapabilityRequirements {
 	tool_use?: boolean;
 	system_prompt?: boolean;
 	prompt_caching?: boolean;
+	/**
+	 * Requested output modality. `"decision"` admits only decision routes;
+	 * absent or `"chat"` admits only chat routes.
+	 */
+	modality?: ModelModality;
 }
 
 /**
@@ -490,6 +603,12 @@ export type StreamChunk =
 			 */
 			served_model?: string;
 			/**
+			 * Decision answers for a relayed `decide()` call (the relay carries a
+			 * decision as a single `done` chunk whose `usage` holds input tokens and
+			 * `output_tokens: 0`). Absent on every chat stream.
+			 */
+			decision?: Pick<DecisionResult, "model" | "answers" | "id">;
+			/**
 			 * `true` when an endpoint-bound fallback credit token was redeemed on this
 			 * attempt. Absent (or `false`) for an uncredited attempt. Optional on the
 			 * wire: older peers in both directions stay valid.
@@ -531,6 +650,8 @@ export interface BackendCapabilities {
 	vision: boolean;
 	extended_thinking: boolean;
 	max_context?: number;
+	/** Output modality; absent means `chat`. */
+	modality?: ModelModality;
 }
 
 export interface ToolDefinition {

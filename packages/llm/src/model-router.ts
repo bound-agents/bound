@@ -470,6 +470,9 @@ export class ModelRouter {
 				if (requirements.system_prompt && !caps.system_prompt) continue;
 				if (requirements.prompt_caching && !caps.prompt_caching) continue;
 			}
+			// Decision routes never serve chat selection and chat routes never serve
+			// a decision request (absent requirement → chat).
+			if ((requirements?.modality === "decision") !== (caps.modality === "decision")) continue;
 
 			result.push({ id, capabilities: caps });
 		}

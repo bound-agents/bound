@@ -44,7 +44,7 @@ describe("parseOpenCodeGoModels", () => {
 		});
 	});
 
-	it("excludes decision and embedding rows", () => {
+	it("keeps systemone decision rows and excludes embedding rows", () => {
 		const entries = parseOpenCodeGoModels({
 			data: [
 				{ id: "router", type: "decision", recommended_api: "systemone", api: { systemone: {} } },
@@ -57,7 +57,50 @@ describe("parseOpenCodeGoModels", () => {
 				DEEPSEEK_ROW,
 			],
 		});
-		expect(entries.map((e) => e.id)).toEqual(["deepseek-v4.1-flash"]);
+		expect(entries.map((e) => e.id)).toEqual(["router", "deepseek-v4.1-flash"]);
+		expect(entries[0]?.protocol).toBe("systemone");
+		expect(entries[0]?.discovered.capabilities?.modality).toBe("decision");
+		expect(entries[0]?.discovered.capabilities?.tool_use).toBe(false);
+	});
+
+	it("drops a decision row whose api does not publish systemone", () => {
+		const entries = parseOpenCodeGoModels({
+			data: [{ id: "d", type: "decision", api: { decisions: {} } }],
+		});
+		expect(entries).toEqual([]);
+	});
+
+	it("records api.systemone.base_url and input-only pricing with context tiers on a decision row", () => {
+		const entries = parseOpenCodeGoModels({
+			data: [
+				{
+					id: "gpt-6-luna-decision",
+					type: "decision",
+					limit: { context: 1_050_000 },
+					api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } },
+					cost: {
+						text: {
+							input: {
+								price: 0.1,
+								cache: { read: 0.01, write: 0.125 },
+								overrides: [
+									{ when: { context: { gt: 272_000 } }, price: 0.2, cache: { read: 0.02 } },
+								],
+							},
+						},
+					},
+				},
+			],
+		});
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.apiBaseUrl).toBe("https://opencode.ai/inference/go/systemone/v1");
+		expect(entries[0]?.discovered.capabilities?.max_context).toBe(1_050_000);
+		expect(entries[0]?.discovered.pricing).toEqual({
+			input_per_m: 0.1,
+			cache_read_per_m: 0.01,
+			cache_write_5m_per_m: 0.125,
+			tiers: [{ threshold: 272_000, input_per_m: 0.2, cache_read_per_m: 0.02 }],
+		});
 	});
 
 	it("excludes a chat row whose api lists only unsupported protocols", () => {

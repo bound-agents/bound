@@ -173,6 +173,7 @@ function canonicalizeInputs(inputs: StableVolatileInputs): CanonicalInputs {
 			vision: m.vision ?? null,
 			thinking: m.thinking ?? null,
 			role: m.role ?? null,
+			modality: m.modality ?? null,
 		})),
 	};
 }

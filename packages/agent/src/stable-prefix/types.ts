@@ -145,6 +145,11 @@ export interface ClusterModelView {
 	thinking?: boolean;
 	/** Named cluster role assigned to this logical model in `routing.model_roles`. */
 	role?: "default" | "heavy" | "fast";
+	/**
+	 * `decision` when the model is a decision-only route (System One): it serves
+	 * `decide()` and must never be picked for chat / aux / `infer()`.
+	 */
+	modality?: "decision";
 }
 
 /**

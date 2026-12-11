@@ -9,11 +9,13 @@
  * speak (`chat-completions`, `messages`, `responses`), each carrying the chosen
  * protocol, the protocol's base URL, and a provider-neutral `DiscoveredModel`.
  *
- * Non-chat rows (`type: "decision"`, `type: "embedding"`) and chat rows whose
+ * Non-chat rows other than decisions (`type: "embedding"`) and chat rows whose
  * advertised protocols are all unsupported (`interactions`, `generate-content`,
  * `systemone`, `embeddings`) are excluded, exactly as Copilot excludes models
- * whose endpoints it cannot route. A row with no `api` block (minimal listing)
- * falls back to the model-family protocol rule.
+ * whose endpoints it cannot route. A `type: "decision"` row is kept when its
+ * `api` block publishes `systemone`: it becomes a decision-modality entry
+ * served over System One (`protocol: "systemone"`). A row with no `api` block
+ * (minimal listing) falls back to the model-family protocol rule.
  */
 
 import type { DiscoveredModel } from "../catalog/discovery";
@@ -24,9 +26,13 @@ import type {
 } from "../catalog/resolve-metadata";
 import { isRecord } from "../is-record";
 
-export type OpenCodeGoProtocol = "chat-completions" | "messages" | "responses";
+/**
+ * Wire protocol of one entry. The three chat protocols are generative; the
+ * `systemone` protocol serves decision models only.
+ */
+export type OpenCodeGoProtocol = "chat-completions" | "messages" | "responses" | "systemone";
 
-/** Protocol keys the driver can serve, in the fallback preference order. */
+/** Chat protocol keys the driver can serve, in the fallback preference order. */
 const SUPPORTED_PROTOCOLS_IN_ORDER: readonly OpenCodeGoProtocol[] = [
 	"messages",
 	"responses",
@@ -142,15 +148,25 @@ function contextThreshold(override: unknown): number | undefined {
 }
 
 /**
- * `cost.text` → `ResolvedPricing`. Base prices come from `input.price`,
- * `input.cache.read` / `.write`, and `output.price`; each `overrides[]` entry
- * gated on `when.context.gt` becomes (or merges into) a context tier at that
- * threshold, ascending.
+ * `cost` → `ResolvedPricing`. Chat rows price under `cost.text`; decision rows
+ * may publish the same shape under `cost.decision` or flat at `cost`. Base
+ * prices come from `input.price`, `input.cache.read` / `.write`, and
+ * `output.price`; each `overrides[]` entry gated on `when.context.gt` becomes
+ * (or merges into) a context tier at that threshold, ascending. An input-only
+ * row (decision models) simply yields no output price.
  */
 export function parseOpenCodeGoPricing(cost: unknown): ResolvedPricing | undefined {
-	if (!isRecord(cost) || !isRecord(cost.text)) return undefined;
-	const input = isRecord(cost.text.input) ? cost.text.input : undefined;
-	const output = isRecord(cost.text.output) ? cost.text.output : undefined;
+	if (!isRecord(cost)) return undefined;
+	const surface = isRecord(cost.text)
+		? cost.text
+		: isRecord(cost.decision)
+			? cost.decision
+			: isRecord(cost.input) || isRecord(cost.output)
+				? cost
+				: undefined;
+	if (!surface) return undefined;
+	const input = isRecord(surface.input) ? surface.input : undefined;
+	const output = isRecord(surface.output) ? surface.output : undefined;
 	const pricing: ResolvedPricing = {};
 	const tiers = new Map<number, PricingTier>();
 	const tierAt = (threshold: number): PricingTier => {
@@ -204,8 +220,14 @@ export function parseOpenCodeGoPricing(cost: unknown): ResolvedPricing | undefin
 }
 
 /** One `/models` row → `DiscoveredModel` (no routability filtering). */
-function opencodeGoRowToDiscoveredModel(row: Record<string, unknown>, id: string): DiscoveredModel {
-	const capabilities = parseCapabilities(row);
+function opencodeGoRowToDiscoveredModel(
+	row: Record<string, unknown>,
+	id: string,
+	modality: "chat" | "decision" = "chat",
+): DiscoveredModel {
+	const parsed = parseCapabilities(row);
+	const capabilities: ResolvedCapabilities | undefined =
+		modality === "decision" ? { ...parsed, tool_use: false, modality: "decision" } : parsed;
 	const limit = isRecord(row.limit) ? row.limit : undefined;
 	const maxOutputTokens = asNumber(limit?.output);
 	const pricing = parseOpenCodeGoPricing(row.cost);
@@ -218,9 +240,18 @@ function opencodeGoRowToDiscoveredModel(row: Record<string, unknown>, id: string
 	};
 }
 
+/** `api.systemone.base_url` when a decision row publishes it. */
+function systemOneBaseUrl(row: Record<string, unknown>): string | undefined {
+	const api = row.api;
+	if (!isRecord(api) || !isRecord(api.systemone)) return undefined;
+	const url = api.systemone.base_url;
+	return typeof url === "string" && url ? url : undefined;
+}
+
 /**
- * Parse the `/models` response into routable chat-model catalog entries.
- * Non-chat rows and rows with no supported protocol are dropped. Accepts either
+ * Parse the `/models` response into routable catalog entries: chat rows on a
+ * supported chat protocol, plus decision rows published on `systemone`. Other
+ * non-chat rows and rows with no supported protocol are dropped. Accepts either
  * `{ data: [...] }` or a bare array; anything else yields `[]`.
  */
 export function parseOpenCodeGoModels(json: unknown): OpenCodeGoCatalogEntry[] {
@@ -233,8 +264,20 @@ export function parseOpenCodeGoModels(json: unknown): OpenCodeGoCatalogEntry[] {
 	const seen = new Set<string>();
 	for (const row of rows) {
 		if (!isRecord(row) || typeof row.id !== "string" || !row.id) continue;
-		if (row.type !== undefined && row.type !== "chat") continue;
 		if (seen.has(row.id)) continue;
+		if (row.type === "decision") {
+			if (!isRecord(row.api) || !("systemone" in row.api)) continue;
+			seen.add(row.id);
+			const apiBaseUrl = systemOneBaseUrl(row);
+			out.push({
+				id: row.id,
+				protocol: "systemone",
+				...(apiBaseUrl !== undefined && { apiBaseUrl }),
+				discovered: opencodeGoRowToDiscoveredModel(row, row.id, "decision"),
+			});
+			continue;
+		}
+		if (row.type !== undefined && row.type !== "chat") continue;
 		const selected = selectOpenCodeGoProtocol(row, row.id);
 		if (!selected) continue;
 		seen.add(row.id);

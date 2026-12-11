@@ -380,6 +380,11 @@ export interface HostModelEntry {
 		prompt_caching?: boolean;
 		vision?: boolean;
 		max_context?: number;
+		/**
+		 * Output modality of the route; absent means `chat`. A `decision` route
+		 * serves `decide()` only and never appears in chat selection or pickers.
+		 */
+		modality?: "chat" | "decision";
 	};
 }
 

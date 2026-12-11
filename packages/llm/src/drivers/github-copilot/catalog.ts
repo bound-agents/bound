@@ -17,7 +17,7 @@
  * unit-testable with no network.
  */
 
-export type CopilotRoute = "messages" | "responses" | "chat";
+export type CopilotRoute = "messages" | "responses" | "chat" | "systemone";
 
 /** Per-row price fields (default or long_context). All USD-per-token after the
  * batch_size/100 conversion is applied by computeCopilotCost. */
@@ -48,6 +48,8 @@ export interface CopilotModelEntry {
 	/** Provider-published display name (`name` in the catalog entry), when present. */
 	name?: string;
 	supportedEndpoints?: string[];
+	/** `capabilities.type` from the catalog (`chat`, `embeddings`, `decisions`, …). */
+	modelType?: string;
 	maxPromptTokens?: number;
 	maxOutputTokens?: number;
 	maxContextWindowTokens?: number;
@@ -186,6 +188,7 @@ function parseEntry(raw: RawModelEntry): CopilotModelEntry | null {
 		id: raw.id,
 		...(raw.name !== undefined && { name: raw.name }),
 		supportedEndpoints: raw.supported_endpoints,
+		...(raw.capabilities?.type !== undefined && { modelType: raw.capabilities.type }),
 		maxPromptTokens: raw.capabilities?.limits?.max_prompt_tokens,
 		maxOutputTokens: raw.capabilities?.limits?.max_output_tokens,
 		maxContextWindowTokens: raw.capabilities?.limits?.max_context_window_tokens,
@@ -276,14 +279,23 @@ export function computeCopilotCostBreakdown(input: ComputeCopilotCostInput): Cop
 /**
  * Route a model from its catalog entry's `supported_endpoints`, in priority
  * order. A model whose entry lacks `supported_endpoints` (legacy models) falls
- * through to the name heuristic.
+ * through to the name heuristic. `/v1/systemone` (decision models) routes only
+ * when no chat surface is listed.
  */
 export function routeFromEndpoints(endpoints: string[] | undefined): CopilotRoute | null {
 	if (!endpoints || endpoints.length === 0) return null;
 	if (endpoints.includes("/v1/messages")) return "messages";
 	if (endpoints.includes("/responses")) return "responses";
 	if (endpoints.includes("/chat/completions")) return "chat";
+	if (endpoints.includes("/v1/systemone") || endpoints.includes("/systemone")) return "systemone";
 	return null;
+}
+
+/** True when a catalog entry is a decision model served over System One. */
+export function isCopilotDecisionEntry(entry: CopilotModelEntry | null | undefined): boolean {
+	if (!entry) return false;
+	if (entry.modelType === "decisions" || entry.modelType === "decision") return true;
+	return routeFromEndpoints(entry.supportedEndpoints) === "systemone";
 }
 
 /**
@@ -312,6 +324,7 @@ export function resolveRoute(
 	modelId: string,
 	entry: CopilotModelEntry | null | undefined,
 ): CopilotRoute {
+	if (isCopilotDecisionEntry(entry)) return "systemone";
 	const fromCatalog = routeFromEndpoints(entry?.supportedEndpoints);
 	return fromCatalog ?? routeFromModelName(modelId);
 }

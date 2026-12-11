@@ -383,6 +383,18 @@ export const inferenceRequestPayloadSchema = z.object({
 		})
 		.optional(),
 	fallback_models: z.array(z.string()).optional(),
+	/**
+	 * A relayed decision call (`decide()`): the shared `state` plus the question
+	 * map. When present the executing host calls its decision backend instead
+	 * of `chat()`, `segments` is empty, and the single `done` chunk carries the
+	 * answers. Absent on every chat request; an older peer ignores it.
+	 */
+	decision: z
+		.object({
+			state: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]),
+			questions: z.record(z.string(), z.object({ type: z.string() }).passthrough()),
+		})
+		.optional(),
 });
 
 export const intakePayloadSchema = z.object({
@@ -480,6 +492,7 @@ export const hostModelsSchema = z.union([
 					prompt_caching: z.boolean().optional(),
 					vision: z.boolean().optional(),
 					max_context: z.number().int().positive().optional(),
+					modality: z.enum(["chat", "decision"]).optional(),
 				})
 				.optional(),
 		}),
