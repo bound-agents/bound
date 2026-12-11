@@ -59,13 +59,13 @@ interface ModelInfo {
 	capabilities?: { max_context?: number };
 }
 
-const hostinfoSchema = z.object({});
+const clusterinfoSchema = z.object({});
 
-export function createHostinfoTool(ctx: ToolContext): RegisteredTool {
+export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
-		"hostinfo",
+		"clusterinfo",
 		"Display registered host information, cluster topology, and per-host capabilities",
-		hostinfoSchema,
+		clusterinfoSchema,
 	);
 
 	return {

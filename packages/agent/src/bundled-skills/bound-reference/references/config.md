@@ -1,6 +1,6 @@
 # Config Reference
 
-Host configuration is **operator-owned disk state**, not part of the sandbox VFS. `bms_read` and `bms_bash` cannot see `config/` or `data/`. The daemon loads `config/` at startup (and on hot reload) behind strict schemas, and you observe the result through `## Orientation`, `<stable-context>`, and `hostinfo`.
+Host configuration is **operator-owned disk state**, not part of the sandbox VFS. `bms_read` and `bms_bash` cannot see `config/` or `data/`. The daemon loads `config/` at startup (and on hot reload) behind strict schemas, and you observe the result through `## Orientation`, `<stable-context>`, and `clusterinfo`.
 
 ## Where it lives
 

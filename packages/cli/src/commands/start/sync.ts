@@ -103,7 +103,7 @@ export async function initSync(
 							receiveTimeoutMs,
 							handshakeTimeoutMs,
 							...(partialWedgeThreshold !== undefined && { partialWedgeThreshold }),
-							// Surfaces handshake failures on sync_state.sync_errors so hostinfo
+							// Surfaces handshake failures on sync_state.sync_errors so clusterinfo
 							// and the web UI stop reporting a clean mesh over a dark link.
 							db: appContext.db,
 							reseed,

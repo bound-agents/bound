@@ -25,7 +25,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `show` | Presents up to 20 images, videos, or audio clips inline after a reply from sandbox files or `http(s)` URLs, snapshotting sandbox files so later edits leave earlier replies unchanged. |
 | `archive` | Archives a thread to long-term storage; skips or refuses threads owned by live connectors, webhooks, RSS feeds, or active tasks. |
 | `daemon` | Restarts this host's daemon (drained, under `bound supervise`) or rolls it onto a local build after a preflight check; the daemon does the work outside the `boundless` sandbox. See [Restart and roll over from an agent session](/bound/operations/run-as-service/#restart-and-roll-over-from-an-agent-session). |
-| `hostinfo` | Displays registered hosts, capabilities, sync crypto status, and whether a pre-shared key protects each sync peer (never key material), flagging host pairs with mismatched sync crypto settings. |
+| `clusterinfo` | Displays registered hosts, capabilities, sync crypto status, and whether a pre-shared key protects each sync peer (never key material), flagging host pairs with mismatched sync crypto settings. |
 | `connector` | Lists available platform connectors and channels, and attaches or detaches event bindings when configured platform connectors support it. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
 | `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Auxiliary agents and Yards](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards). |

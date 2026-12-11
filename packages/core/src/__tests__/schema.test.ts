@@ -258,6 +258,39 @@ describe("Database Schema", () => {
 		db.close();
 	});
 
+	it("uses idx_messages_created_host for clusterinfo's recent per-host message stats", () => {
+		const db = createDatabase(":memory:");
+		applySchema(db);
+
+		const insert = db.prepare(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, host_origin, deleted) VALUES (?, ?, 'user', 'x', ?, ?, 0)",
+		);
+		const base = Date.parse("2026-12-01T00:00:00.000Z");
+		for (let i = 0; i < 500; i++) {
+			insert.run(
+				`msg-${i}`,
+				`thread-${i % 10}`,
+				new Date(base + i * 60_000).toISOString(),
+				`host-${i % 3}`,
+			);
+		}
+		db.run("ANALYZE");
+
+		const plan = db
+			.prepare(
+				`EXPLAIN QUERY PLAN SELECT host_origin, COUNT(*) as count, MAX(created_at) as latest
+				 FROM messages
+				 WHERE created_at > ? AND host_origin IS NOT NULL AND host_origin != ''
+				 GROUP BY host_origin`,
+			)
+			.all(new Date(base + 490 * 60_000).toISOString()) as Array<{ detail: string }>;
+		const planText = plan.map((row) => row.detail).join(" ");
+		expect(planText).toContain("SEARCH messages USING COVERING INDEX idx_messages_created_host");
+		expect(planText).not.toContain("SCAN messages");
+
+		db.close();
+	});
+
 	it("enforces STRICT mode on tables", () => {
 		const db = createDatabase(dbPath);
 		applySchema(db);

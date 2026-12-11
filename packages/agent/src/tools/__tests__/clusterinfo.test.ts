@@ -2,9 +2,9 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, setSyncCryptoStatus } from "@bound/core";
 import type { ToolContext } from "../../types.js";
-import { createHostinfoTool } from "../hostinfo.js";
+import { createClusterinfoTool } from "../clusterinfo.js";
 
-describe("hostinfo tool", () => {
+describe("clusterinfo tool", () => {
 	let db: Database;
 	let siteId: string;
 
@@ -25,7 +25,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(typeof result).toBe("string");
@@ -46,7 +46,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(typeof result).toBe("string");
@@ -73,7 +73,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(typeof result).toBe("string");
@@ -94,7 +94,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).toContain("commit:");
@@ -114,7 +114,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).not.toContain("commit:");
@@ -156,7 +156,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).toContain("Client Sessions:");
@@ -178,7 +178,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).not.toContain("Client Sessions:");
@@ -214,7 +214,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).toContain("Sync Mesh:");
@@ -246,7 +246,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 		};
 
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = await tool.execute({});
 
 		expect(result).toContain("inbound never");
@@ -274,7 +274,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 			topologyRole: "spoke",
 		};
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = (await tool.execute({})) as string;
 
 		expect(result).toContain("Hub: the-hub (hub-site)");
@@ -305,7 +305,7 @@ describe("hostinfo tool", () => {
 			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 			topologyRole: "hub",
 		};
-		const tool = createHostinfoTool(toolCtx);
+		const tool = createClusterinfoTool(toolCtx);
 		const result = (await tool.execute({})) as string;
 
 		// The local hub is the hub — NOT the spoke peer.
@@ -342,7 +342,7 @@ describe("hostinfo tool", () => {
 				logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
 				topologyRole: "hub",
 			};
-			return (await createHostinfoTool(toolCtx).execute({})) as string;
+			return (await createClusterinfoTool(toolCtx).execute({})) as string;
 		}
 
 		it("shows the booted suite and per-peer PSK status for a mixed mesh", async () => {

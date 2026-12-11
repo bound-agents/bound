@@ -1708,14 +1708,14 @@ describe("resolveToolAnnotations", () => {
 
 	it("returns static flags from RegisteredTool", () => {
 		const registry = new Map();
-		registry.set("hostinfo", {
+		registry.set("clusterinfo", {
 			kind: "builtin" as const,
 			toolDefinition: stubDef,
 			execute: stubExecute,
 			idempotent: true,
 			readOnly: true,
 		});
-		expect(resolveToolAnnotations(registry, "hostinfo", {})).toEqual({
+		expect(resolveToolAnnotations(registry, "clusterinfo", {})).toEqual({
 			idempotent: true,
 			readOnly: true,
 		});

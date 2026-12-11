@@ -3,8 +3,8 @@ import { createAdvisoryTool } from "./advisory.js";
 import { createArchiveTool } from "./archive.js";
 import { createAuxTool } from "./auxiliary.js";
 import { createCancelTool } from "./cancel.js";
+import { createClusterinfoTool } from "./clusterinfo.js";
 import { createDaemonTool } from "./daemon.js";
-import { createHostinfoTool } from "./hostinfo.js";
 import { createMemoryTool } from "./memory.js";
 import { createModelHintTool } from "./model-hint.js";
 import { createNotifyTool } from "./notify.js";
@@ -26,7 +26,7 @@ export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
 		createNotifyTool(ctx),
 		createArchiveTool(ctx),
 		createModelHintTool(ctx),
-		createHostinfoTool(ctx),
+		createClusterinfoTool(ctx),
 		createShowTool(ctx),
 		createDaemonTool(ctx),
 		// Grouped (Phase 3)

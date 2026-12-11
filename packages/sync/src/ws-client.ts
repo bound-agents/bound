@@ -94,7 +94,7 @@ export interface WsClientConfig {
 	 *  `db`. 0 = disabled, default 3. */
 	partialWedgeThreshold?: number;
 	/** Local DB, used to record handshake failures on `sync_state.sync_errors`
-	 *  so `hostinfo` / the web UI stop reporting a clean mesh over a dark link. */
+	 *  so `clusterinfo` / the web UI stop reporting a clean mesh over a dark link. */
 	db?: Database;
 	/** If true, sends RESEED_REQUEST to the hub after connecting. */
 	reseed?: boolean;
@@ -1241,7 +1241,7 @@ export class WsSyncClient {
 	}
 
 	/**
-	 * Record a failed connection attempt against the hub peer. `hostinfo` and the
+	 * Record a failed connection attempt against the hub peer. `clusterinfo` and the
 	 * web UI read `sync_state.sync_errors`, which only ever counted frame-level
 	 * failures — a transport that never completes a handshake left the mesh
 	 * reporting "0 errors" over a day of total silence.

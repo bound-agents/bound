@@ -206,7 +206,7 @@ JSON Schema `ToolDefinition`s are generated directly from Zod v4 schemas via `de
 | `advisory` | `packages/agent/src/tools/advisory.ts` | Operator advisories (`create`, `list`, `approve`, `apply`, `dismiss`, `defer`; `general` vs `friction`). |
 | `notify` | `packages/agent/src/tools/notify.ts` | Cross-thread messaging: correlated request/response polling by default (`introspect` wakeup payload), fire-and-forget `proactive` enqueue with `background: true`. |
 | `purge`, `archive` | `packages/agent/src/tools/{purge,archive}.ts` | Non-destructive context stubbing (`purge`) and soft-deletion of inactive/targeted threads (`archive`). |
-| `hostinfo`, `show` | `packages/agent/src/tools/{hostinfo,show}.ts` | Cluster/sync/session topology readout (`hostinfo`) and post-reply inline media staging (`show`). |
+| `clusterinfo`, `show` | `packages/agent/src/tools/{clusterinfo,show}.ts` | Cluster/sync/session topology readout (`clusterinfo`) and post-reply inline media staging (`show`). |
 | `aux`, `yard` | `packages/agent/src/tools/{auxiliary,yard}.ts` | Persona-scoped auxiliary agents (`define`, `update`, `retire`, `list`, `invoke`) and QuickJS effect orchestration (`yard`). |
 
 ### Cross-Tool Constraints

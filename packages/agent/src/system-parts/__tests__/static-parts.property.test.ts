@@ -577,7 +577,7 @@ describe("buildStaticSystemParts — property tests", () => {
 		if (!orientation) throw new Error("orientation missing");
 		if (
 			!orientation.includes(
-				"Other hosts with inference backends configured: none (this host is the only declared inference provider — run hostinfo for live status)",
+				"Other hosts with inference backends configured: none (this host is the only declared inference provider — run clusterinfo for live status)",
 			)
 		) {
 			throw new Error("sole-provider line not rendered");

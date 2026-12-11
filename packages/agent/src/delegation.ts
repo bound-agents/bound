@@ -62,7 +62,7 @@ export interface ClientSessionInfo {
  * Returns one entry per distinct (thread_id, site_id) client session, joined to
  * its holding host and tagged with a `live` verdict (host heartbeat fresh
  * within the staleness window). Soft-deleted sessions are excluded. Powers the
- * `hostinfo` tool's client-session surface (issue #96), letting the agent see
+ * `clusterinfo` tool's client-session surface (issue #96), letting the agent see
  * which threads have a live boundless session before notify/introspect.
  */
 export function getClientSessions(

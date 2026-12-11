@@ -186,7 +186,7 @@ describe("tool registry", () => {
 	});
 
 	describe("agent tools dispatch (AC1.4)", () => {
-		it("registers agent tools via createAgentTools and invokes hostinfo through registry", () => {
+		it("registers agent tools via createAgentTools and invokes clusterinfo through registry", () => {
 			const mockContext = {
 				db: {} as any,
 				siteId: "test-site",
@@ -203,11 +203,11 @@ describe("tool registry", () => {
 
 			const registry = createToolRegistry(undefined, undefined, agentTools, logger);
 
-			// Verify hostinfo is registered
-			expect(registry.has("hostinfo")).toBe(true);
-			const hostinfoTool = getTool(registry, "hostinfo");
-			expect(hostinfoTool.kind).toBe("builtin");
-			expect(hostinfoTool.execute).toBeDefined();
+			// Verify clusterinfo is registered
+			expect(registry.has("clusterinfo")).toBe(true);
+			const clusterinfoTool = getTool(registry, "clusterinfo");
+			expect(clusterinfoTool.kind).toBe("builtin");
+			expect(clusterinfoTool.execute).toBeDefined();
 		});
 
 		it("agent tools include task, cancel, query, emit, and other core tools", () => {
@@ -274,7 +274,7 @@ describe("tool registry", () => {
 			const agentTools = createAgentTools(mockContext);
 
 			// Verify we have 15 agent tools (task, cancel, query, purge, advisory,
-			// notify, archive, model_hint, hostinfo, memory, skill, aux, yard, show, daemon)
+			// notify, archive, model_hint, clusterinfo, memory, skill, aux, yard, show, daemon)
 			expect(agentTools.length).toBe(15);
 
 			// Verify each tool's parameters are defined

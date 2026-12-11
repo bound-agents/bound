@@ -8,7 +8,7 @@ const HASH_EXCLUDED_COLUMNS = new Set(["modified_at"]);
 /**
  * Tables whose `modified_at` is replicated state rather than bookkeeping. A
  * `hosts` heartbeat writes only `modified_at`, and peer liveness (`resolveModel`,
- * `hostinfo`, task eviction, leader election) reads it, so heartbeat-only drift
+ * `clusterinfo`, task eviction, leader election) reads it, so heartbeat-only drift
  * must change the row hash and the table-state digest (#376).
  */
 const MODIFIED_AT_STATE_TABLES: ReadonlySet<string> = new Set(["hosts"]);

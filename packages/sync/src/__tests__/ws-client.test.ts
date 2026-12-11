@@ -1200,7 +1200,7 @@ describe("WsSyncClient", () => {
 			expect(hit?.context?.timeoutMs).toBe(200);
 		}, 10000);
 
-		it("records a sync error for the hub peer so hostinfo stops reporting a clean mesh", async () => {
+		it("records a sync error for the hub peer so clusterinfo stops reporting a clean mesh", async () => {
 			const { server } = serveNeverUpgrading();
 			const db = makeSyncStateDb();
 

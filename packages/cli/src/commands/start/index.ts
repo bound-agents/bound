@@ -480,7 +480,7 @@ async function bootNode(
 	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
 	// #427/#430: record the booted suite and PSK-protected peers (membership only,
 	// never key material) in local host_meta for boundctl sync-status, and advertise
-	// it on the synced hosts row so every node's hostinfo and Network page see it.
+	// it on the synced hosts row so every node's clusterinfo and Network page see it.
 	const recordSyncCryptoStatus = () =>
 		publishSyncCryptoStatus(
 			appContext.db,

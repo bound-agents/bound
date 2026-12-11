@@ -45,9 +45,9 @@
  *     these hooks fire on the harness hot path; if a future agent-loop
  *     change starts requiring one, this comment is the first place to look.
  *   - No `hosts` row seeded. `hosts` is read by relay-router / mcp-bridge /
- *     model-resolution / hostinfo / summary-extraction. None of those
+ *     model-resolution / clusterinfo / summary-extraction. None of those
  *     fire on a fixture-driven turn (no relay, no MCP, single-backend
- *     router, no summary regen mid-fixture, no hostinfo tool). Skipping
+ *     router, no summary regen mid-fixture, no clusterinfo tool). Skipping
  *     the seed avoids reaching for the `bootstrap.ts` outbox-exempt path.
  *   - `commandRegistry: []` and `optionalConfig: {}`. Context-assembly
  *     reads commandRegistry only for MCP bridge command rendering;

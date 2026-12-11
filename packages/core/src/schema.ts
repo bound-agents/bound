@@ -1530,7 +1530,7 @@ export function applySchema(db: Database): void {
 		/* already exists */
 	}
 
-	// #120: record each node's build commit hash so `hostinfo` can surface it,
+	// #120: record each node's build commit hash so `clusterinfo` can surface it,
 	// letting agents reason about inconsistent cluster behavior across nodes
 	// running different builds. Idempotent — older databases gain the column on
 	// next startup; existing rows default to NULL until the host re-registers.
@@ -1658,6 +1658,15 @@ export function applySchema(db: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_messages_background_placeholders
 		ON messages(host_origin, id)
 		WHERE deleted = 0 AND role = 'tool_result' AND json_extract(metadata, '$.background') = 1
+	`);
+
+	// #595: clusterinfo's per-host activity readout filters messages by a recent
+	// created_at window and groups by host_origin. No other messages index leads
+	// with created_at, so without this covering index the query scans the whole
+	// table. IF NOT EXISTS creates it on upgraded databases at startup.
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_messages_created_host
+		ON messages(created_at, host_origin)
 	`);
 
 	// Performance indexes for scheduler task queries (run every tick)

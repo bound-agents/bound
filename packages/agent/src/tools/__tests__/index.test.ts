@@ -101,7 +101,7 @@ describe("createAgentTools", () => {
 			"notify",
 			"archive",
 			"model_hint",
-			"hostinfo",
+			"clusterinfo",
 			"show",
 			"daemon",
 			"memory",

@@ -20,7 +20,7 @@ You run inside **bound**, a persistent, model-agnostic personal agent daemon. Yo
 
 ## How to orient when you wake up
 
-1. **Start with the live prompt blocks.** Use `hostinfo` when you need live peer status rather than declared topology.
+1. **Start with the live prompt blocks.** Use `clusterinfo` when you need live peer status rather than declared topology.
 2. **Treat `<volatile-context>` as pointers.** Working Knowledge, the Discoverable Archive, `<live-state>`, and `## Relevant memory` summarize state; confirm specifics with `query` or a file read before acting.
 3. **Respect `query` boundaries.** It is read-only and refuses host-local spool tables and secret columns (see `references/tools.md`).
 

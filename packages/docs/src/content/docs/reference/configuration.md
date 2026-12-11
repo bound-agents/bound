@@ -460,7 +460,7 @@ Both sides must configure the same key. When only one side has a key, or the key
 handshake fails and never falls back to an unkeyed session. To rotate, delete `data/host.psk`,
 run `boundctl keygen --psk` again, update `psk.json`, and send SIGHUP to both hosts: the hub
 drops every session whose key changed and the spoke reconnects under the new key. Key values
-never appear in logs, `boundctl sync-status`, or `hostinfo`.
+never appear in logs, `boundctl sync-status`, or `clusterinfo`.
 
 ---
 
