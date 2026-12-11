@@ -213,7 +213,7 @@ describe("release workflow contract", () => {
 	});
 
 	test("release verifies 14 files, checksums them, and tags the prepared commit", () => {
-		expect(needsOf(release)).toEqual(["prepare", "build"]);
+		expect(needsOf(release)).toEqual(["prepare", "build", "docker-manifest"]);
 		const verify = step(release, "Verify artifacts and write SHA256SUMS").run ?? "";
 		expect(verify).toContain("-ne 14 ]");
 		expect(verify).toContain("bound-lowbox-windows-x64.exe");
