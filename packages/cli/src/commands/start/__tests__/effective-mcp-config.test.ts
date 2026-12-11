@@ -617,6 +617,21 @@ describe("reconcileMcpServerToggles (#557, #585)", () => {
 		expect([...listMcpDisabledServers(db)]).toEqual([]);
 	});
 
+	it("prunes a removal made while stopped even when a live host has no inventory", () => {
+		seedHost(SITE);
+		seedHost("site-old");
+		const before = [{ name: "pdf", transport: "stdio" as const, command: "pdf-mcp" }];
+		reconcileMcpServerToggles(withSite(before), new Set());
+		setMcpServerEnabled(db, "pdf", false, SITE);
+		setMcpServerEnabled(db, "theirs", false, SITE);
+		// Restart in fallback mode: boot seeds previousLocal with the current
+		// (pdf-less) names, so only the stored inventory still remembers pdf.
+		const pruned = reconcileMcpServerToggles(withSite(null), new Set());
+		expect(pruned).toEqual(["pdf"]);
+		expect([...listMcpDisabledServers(db)]).toEqual(["theirs"]);
+		expect([...(listMcpLocalServerInventories(db).get(SITE) ?? [])]).toEqual([]);
+	});
+
 	it("prunes once another host drops the server from its mcp.json", () => {
 		seedHost(SITE);
 		seedHost("site-b");

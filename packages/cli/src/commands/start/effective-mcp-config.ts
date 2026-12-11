@@ -292,7 +292,7 @@ function parseServerList(value: string | null): string[] {
 
 /**
  * Reconcile the on/off toggles against every source that declares a server
- * (#557, #585). First publishes this host's local `mcp.json` names as its
+ * (#557, #585). Publishes this host's local `mcp.json` names as its
  * `mcp.local_servers:<site_id>` inventory, so other hosts see a switched-off
  * server it still declares. A toggle is pruned once no source declares its
  * name: no cluster registration, BMS-jailed row, built-in, published host
@@ -300,11 +300,11 @@ function parseServerList(value: string | null): string[] {
  *
  * A stale or offline host keeps its last inventory, so its servers stay
  * declared. A live host that has published no inventory could still declare
- * any name, so while one exists this host only prunes names it saw leave its
- * own `mcp.json` (`previousLocal`) and that no known source declares. That
- * covers removals made while the daemon was stopped (the inventory still
- * lists them on restart) and removals on another host's `mcp.json` (that
- * host's inventory write triggers a reload here). Returns the pruned names.
+ * any name, so while one exists this host only prunes names that left its own
+ * `mcp.json` and that no known source declares. Those names are this host's
+ * stored inventory (read before it is overwritten, so a removal made while
+ * the daemon was stopped is still visible after a restart) plus
+ * `previousLocal`, minus the current names. Returns the pruned names.
  */
 export function reconcileMcpServerToggles(
 	appContext: Pick<AppContext, "db" | "optionalConfig" | "logger" | "siteId">,
@@ -314,7 +314,9 @@ export function reconcileMcpServerToggles(
 	const current = localMcpServerNames(appContext);
 	let declared: Set<string>;
 	let fullInventory: boolean;
+	let storedOwn: ReadonlySet<string>;
 	try {
+		storedOwn = listMcpLocalServerInventories(db).get(siteId) ?? new Set();
 		publishMcpLocalServerInventory(db, siteId, current);
 		declared = clusterDeclaredMcpServerNames(db);
 		const inventories = listMcpLocalServerInventories(db);
@@ -331,7 +333,7 @@ export function reconcileMcpServerToggles(
 	}
 	const candidates = fullInventory
 		? [...listMcpDisabledServers(db)]
-		: [...previousLocal].filter((name) => !current.has(name));
+		: [...new Set([...storedOwn, ...previousLocal])].filter((name) => !current.has(name));
 	const pruned: string[] = [];
 	for (const name of candidates) {
 		if (declared.has(name) || isBuiltinMcpServerName(name)) continue;
