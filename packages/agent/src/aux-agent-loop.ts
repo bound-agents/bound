@@ -7,11 +7,12 @@ import {
 	findThreadParentIdById,
 	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
+	resolveModelPromptAdditionText,
 } from "@bound/core";
 import type { LoopToolExecutionBatch, LoopTurnDecision, ParsedResponse } from "@bound/loop";
 import { type LoopWaitOutcome, traceLoopWait } from "@bound/loop";
 import type { ContextDebugInfo } from "@bound/shared";
-import { countTokens, injectTraceContext } from "@bound/shared";
+import { composeModelSystemPromptSuffix, countTokens, injectTraceContext } from "@bound/shared";
 import { context } from "@opentelemetry/api";
 
 import { parseContentBlocks } from "./agent-loop-utils";
@@ -220,6 +221,17 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 		const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
 
+		// #583: model-group and logical-model prompt additions (#568) ride the aux
+		// system prompt exactly as they do in MainAgentLoop. Every aux frame is a
+		// cold build, so re-resolving here per frame is the cache invalidation: an
+		// edit to `routing.prompt_additions` lands on the next frame's prefix.
+		const systemPromptSuffix = composeModelSystemPromptSuffix(
+			this.lastModelResolution?.kind === "local"
+				? this.lastModelResolution.systemPromptSuffix
+				: undefined,
+			resolveModelPromptAdditionText(this.ctx.db, this.logicalModelOf(resolution)),
+		);
+
 		const result = assembleContext({
 			db: this.ctx.db,
 			threadId: this.config.threadId,
@@ -237,6 +249,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			recentHardCeilingDeflator: 1,
 			platformInstructions: this.config.platformInstructions,
 			systemPromptAddition: this.config.systemPromptAddition,
+			systemPromptSuffix,
 			// Inherited session-frozen bytes (boundless git-context +
 			// context-files) ride the aux system prompt once, like the parent's.
 			frozenSessionPrompt: this.config.frozenSessionPrompt,

@@ -158,6 +158,7 @@ import {
 	buildMCPDispatchRegistry,
 	formatMcpHelp,
 	formatToolParamHint,
+	isModelVisibleTool,
 	type MCPDispatchEntry,
 } from "./mcp-bridge.js";
 import type { MCPClient } from "./mcp-client.js";
@@ -2152,7 +2153,8 @@ export class RelayProcessor {
 			try {
 				disabledTools = getMcpDisabledTools(this.db, serverName);
 			} catch {}
-			const visibleTools = tools.filter((t) => !disabledTools.has(t.name));
+			// App-only tools (#584) are hidden from the model the same way.
+			const visibleTools = tools.filter((t) => !disabledTools.has(t.name) && isModelVisibleTool(t));
 			const help = formatMcpHelp(serverName, visibleTools, helpTarget);
 			const helpResult: ResultPayload = {
 				stdout: help.stdout,

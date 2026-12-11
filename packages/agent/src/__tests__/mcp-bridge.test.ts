@@ -3,7 +3,12 @@ import { describe, expect, it } from "bun:test";
 import { type CommandContext, loopContextStorage } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
-import { generateMCPCommands, updateHostMCPInfo } from "../mcp-bridge";
+import {
+	buildMCPDispatchRegistry,
+	generateMCPCommands,
+	isModelVisibleTool,
+	updateHostMCPInfo,
+} from "../mcp-bridge";
 import type { MCPClient, MCPServerConfig, Prompt, Resource, Tool } from "../mcp-client";
 
 // Helper to create mock CommandContext
@@ -1648,5 +1653,62 @@ describe("MCP Bridge — operator tool toggles (#513)", () => {
 		expect(help.stdout).not.toContain("write");
 		const unknown = await cmd.handler({ subcommand: "nope" }, ctx);
 		expect(unknown.stderr).toContain("Available subcommands: search\n");
+	});
+});
+
+describe("MCP Apps tool visibility (#584)", () => {
+	const visTool = (name: string, visibility?: string[]): Tool =>
+		({
+			name,
+			description: `${name} tool`,
+			inputSchema: {},
+			...(visibility ? { _meta: { ui: { resourceUri: "ui://x/view", visibility } } } : {}),
+		}) as Tool;
+
+	const tools = [
+		visTool("app_only", ["app"]),
+		visTool("model_only", ["model"]),
+		visTool("both", ["model", "app"]),
+		visTool("plain"),
+	];
+
+	it("isModelVisibleTool hides only tools whose visibility omits model", () => {
+		expect(tools.map((t) => [t.name, isModelVisibleTool(t)])).toEqual([
+			["app_only", false],
+			["model_only", true],
+			["both", true],
+			["plain", true],
+		]);
+	});
+
+	it("buildMCPDispatchRegistry drops app-only tools", () => {
+		const registry = buildMCPDispatchRegistry(tools, {});
+		expect([...registry.keys()]).toEqual(["model_only", "both", "plain"]);
+	});
+
+	it("keeps app-only tools out of bms_bash help, description, and dispatch", async () => {
+		const client = makeMockClient(
+			{ name: "vis-server", transport: "stdio", command: "test" },
+			tools,
+			[],
+			[],
+		);
+		const { commands } = await generateMCPCommands(new Map([["vis-server", client]]));
+		const cmd = commands.find((c) => c.name === "vis-server");
+		if (!cmd) throw new Error("command missing");
+		expect(cmd.description).not.toContain("app_only");
+		expect(cmd.description).toContain("model_only");
+
+		const ctx = createMockCommandContext();
+		const help = await cmd.handler({}, ctx);
+		expect(help.stdout).not.toContain("app_only");
+		for (const name of ["model_only", "both", "plain"]) expect(help.stdout).toContain(name);
+
+		const blocked = await cmd.handler({ subcommand: "app_only" }, ctx);
+		expect(blocked.exitCode).toBe(1);
+		expect(blocked.stderr).toContain("Unknown subcommand");
+		for (const name of ["model_only", "both", "plain"]) {
+			expect((await cmd.handler({ subcommand: name }, ctx)).exitCode).toBe(0);
+		}
 	});
 });

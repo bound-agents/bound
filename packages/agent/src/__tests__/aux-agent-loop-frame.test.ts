@@ -1,7 +1,13 @@
 import Database from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AppContext } from "@bound/core";
-import { applySchema, enqueueClientToolCall, findToolResultByThreadAndCallId } from "@bound/core";
+import {
+	applySchema,
+	enqueueClientToolCall,
+	findToolResultByThreadAndCallId,
+	saveStoredModelGroups,
+	saveStoredPromptAdditions,
+} from "@bound/core";
 import type { LLMBackend } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
@@ -184,6 +190,63 @@ describe("AuxAgentLoop.prepareFrame (cold context assembly)", () => {
 		const frame = await loop.callPrepareFrame(localResolution);
 
 		expect(frame.assembled.systemPrompt).toContain("UNIQUE-SCOUT-PERSONA-MARKER");
+	});
+
+	it("#583: injects logical-model and model-group prompt additions into the aux system prompt", async () => {
+		const db = makeDb();
+		saveStoredModelGroups(
+			db,
+			{ "test-group": { members: ["test-model"], excluded: [] } },
+			"aux-site",
+		);
+		saveStoredPromptAdditions(
+			db,
+			{
+				direct: { name: "Direct", text: "AUX-DIRECT-ADDITION", groups: [], models: ["test-model"] },
+				grouped: {
+					name: "Grouped",
+					text: "AUX-GROUP-ADDITION",
+					groups: ["test-group"],
+					models: [],
+				},
+				other: { name: "Other", text: "AUX-OTHER-ADDITION", groups: [], models: ["other-model"] },
+			},
+			"aux-site",
+		);
+		const { loop } = makeLoop(db);
+
+		const frame = await loop.callPrepareFrame(localResolution);
+
+		expect(frame.assembled.systemPrompt).toContain("AUX-DIRECT-ADDITION");
+		expect(frame.assembled.systemPrompt).toContain("AUX-GROUP-ADDITION");
+		expect(frame.assembled.systemPrompt).not.toContain("AUX-OTHER-ADDITION");
+	});
+
+	it("#583: re-resolves prompt additions per frame so an edit invalidates the cached prefix", async () => {
+		const db = makeDb();
+		saveStoredPromptAdditions(
+			db,
+			{ a: { name: "A", text: "AUX-ADDITION-V1", groups: [], models: ["test-model"] } },
+			"aux-site",
+		);
+		const { loop } = makeLoop(db);
+
+		const first = await loop.callPrepareFrame(localResolution);
+		expect(first.assembled.systemPrompt).toContain("AUX-ADDITION-V1");
+
+		saveStoredPromptAdditions(
+			db,
+			{ a: { name: "A", text: "AUX-ADDITION-V2", groups: [], models: ["test-model"] } },
+			"aux-site",
+		);
+		const second = await loop.callPrepareFrame(localResolution);
+		expect(second.assembled.systemPrompt).toContain("AUX-ADDITION-V2");
+		expect(second.assembled.systemPrompt).not.toContain("AUX-ADDITION-V1");
+		expect(second.assembled.debug.cachePath).toBe("cold");
+
+		saveStoredPromptAdditions(db, {}, "aux-site");
+		const third = await loop.callPrepareFrame(localResolution);
+		expect(third.assembled.systemPrompt).not.toContain("AUX-ADDITION-V2");
 	});
 });
 

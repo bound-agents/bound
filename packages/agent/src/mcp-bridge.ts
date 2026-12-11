@@ -469,6 +469,20 @@ export interface MCPDispatchEntry {
 }
 
 /**
+ * MCP Apps tool visibility (#584): a tool whose `_meta.ui.visibility` is present
+ * and omits `"model"` (e.g. `["app"]`) is callable only by its MCP App UI.
+ * It stays out of every model-facing surface — `bms_bash` dispatch, help
+ * listings, synthesized server descriptions, and relay execution — while the
+ * web MCP App bridge still reaches it through the raw client. Omitted or
+ * malformed visibility defaults to model-visible, per the MCP Apps spec.
+ */
+export function isModelVisibleTool(tool: Tool): boolean {
+	const visibility = (tool as { _meta?: { ui?: { visibility?: unknown } } })._meta?.ui?.visibility;
+	if (!Array.isArray(visibility)) return true;
+	return visibility.includes("model");
+}
+
+/**
  * Build the single policy-filtered dispatch registry used by both local and
  * relay MCP execution. Tools absent here must never reach `callTool`.
  */
@@ -480,6 +494,7 @@ export function buildMCPDispatchRegistry(
 	const dispatchTable = new Map<string, MCPDispatchEntry>();
 	for (const tool of tools) {
 		if (config.allow_tools && !config.allow_tools.includes(tool.name)) continue;
+		if (!isModelVisibleTool(tool)) continue;
 		dispatchTable.set(tool.name, {
 			tool,
 			isConfirmed: confirmGates.includes(tool.name),

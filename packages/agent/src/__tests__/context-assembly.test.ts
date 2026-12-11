@@ -10,6 +10,7 @@ import type { CommandRegistryEntry, ContextSection } from "@bound/shared";
 import { countContentTokens, countTokens } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import fc from "fast-check";
+import { buildCacheMarkers } from "../cache-marker";
 import {
 	applyActualUsageToContextDebug,
 	assembleContext,
@@ -8278,6 +8279,37 @@ describe("rebuildWarmSections — warm-path debug.sections preservation", () => 
 		expect(result.find((s) => s.name === "system")).toEqual(stableSystem);
 		expect(result.find((s) => s.name === "skill-context")).toEqual(stableSkillContext);
 		expect(result.find((s) => s.name === "tools")).toEqual(stableTools);
+	});
+
+	it("#597: preserves volatile-prefix from the cold snapshot so warm cacheMarkers match cold", () => {
+		const stableVolatilePrefix: ContextSection = { name: "volatile-prefix", tokens: 420 };
+		const cachedSections: ContextSection[] = [
+			stableSystem,
+			stableSkillContext,
+			stableVolatilePrefix,
+			...fullCachedSections.slice(2),
+		];
+		const volatileCtx = buildVolatileCtx({ memoryText: "mem" });
+		const storedMessages: LLMMessage[] = [
+			{ role: "user", content: "hi" },
+			{ role: "assistant", content: "ok" },
+			{ role: "developer", content: volatileCtx.content },
+		];
+
+		const result = rebuildWarmSections({ cachedSections, storedMessages, volatileCtx });
+
+		expect(result.find((s) => s.name === "volatile-prefix")).toEqual(stableVolatilePrefix);
+		const markers = buildCacheMarkers({
+			sections: result,
+			messagePlacement: { placed: true, variant: "rolling", index: 1 },
+			ttl: "5m",
+		});
+		expect(markers[0].positionTokens).toBe(
+			stableSystem.tokens +
+				stableSkillContext.tokens +
+				stableVolatilePrefix.tokens +
+				stableTools.tokens,
+		);
 	});
 
 	it("recomputes history from storedMessages, skipping cache markers and the trailing volatile dev", () => {

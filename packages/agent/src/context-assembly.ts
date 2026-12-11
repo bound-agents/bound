@@ -3024,7 +3024,8 @@ export function computeVolatileTailSection(volatileCtx: VolatileContext): Contex
 
 /**
  * Rebuild context_debug.sections for a warm-path turn. Reuses stable-prefix
- * sections from the cold-path snapshot (system, skill-context, tools) and
+ * sections from the cold-path snapshot (system, skill-context, volatile-prefix,
+ * session-frozen, tools) and
  * recomputes the dynamic ones (history, memory, task-digest, volatile-other)
  * from the freshly-built volatile context and current stored messages.
  *
@@ -3041,7 +3042,12 @@ export function rebuildWarmSections(params: {
 	// Stable-prefix sections from the cold-path snapshot. These are baked
 	// into systemPrompt and never change between turns while warm.
 	for (const s of params.cachedSections) {
-		if (s.name === "system" || s.name === "skill-context" || s.name === "session-frozen") {
+		if (
+			s.name === "system" ||
+			s.name === "skill-context" ||
+			s.name === "volatile-prefix" ||
+			s.name === "session-frozen"
+		) {
 			sections.push(s);
 		}
 	}
