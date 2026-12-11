@@ -1642,6 +1642,8 @@ export type YardExecutionNode =
 	| { kind: "run"; depth: number }
 	| { kind: "tool"; name: string }
 	| { kind: "inference"; model: string }
+	/** `decide()` call against a decision model. */
+	| { kind: "decision"; model: string }
 	/** `all()` / `sequence()` container span: structure that groups its leaves, never a counted effect. */
 	| { kind: "all" }
 	| { kind: "sequence" };

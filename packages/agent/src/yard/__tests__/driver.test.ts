@@ -17,6 +17,9 @@ function fakeHost(overrides: Partial<YardHost> = {}): YardHost {
 		dispatchInference: async () => {
 			throw new Error("dispatchInference not stubbed");
 		},
+		dispatchDecision: async () => {
+			throw new Error("dispatchDecision not stubbed");
+		},
 		...overrides,
 	};
 }
@@ -210,6 +213,162 @@ describe("runYardProgram — inference effects", () => {
 			}),
 		).rejects.toThrow();
 	});
+});
+
+describe("runYardProgram — decision effects", () => {
+	const questions = `{
+		safe: { type: "noul", instructions: "The diff is safe to merge." },
+		area: { type: "choice", instructions: "Which area?", criteria: { ui: "UI", sync: "Sync" } },
+		quality: { type: "score", instructions: "Rate the change.", criteria: ["poor", "ok", "great"] },
+	}`;
+
+	it("dispatches decide() with the explicit model id, state, and questions", async () => {
+		const seen: Array<{ model: string; request: unknown }> = [];
+		const host = fakeHost({
+			dispatchDecision: async (model, request) => {
+				seen.push({ model, request });
+				return { safe: { type: "noul", noul: 0.92 } };
+			},
+		});
+		const out = await runYardProgram({
+			program: `function* main(input) {
+				const answers = yield decide("judge", { state: input.diff, questions: ${questions} });
+				return answers.safe.noul >= 0.8;
+			}`,
+			input: { diff: "+ fix" },
+			host,
+		});
+		expect(out.result).toBe(true);
+		expect(seen).toHaveLength(1);
+		expect(seen[0]?.model).toBe("judge");
+		expect(seen[0]?.request).toEqual({
+			state: "+ fix",
+			questions: {
+				safe: { type: "noul", instructions: "The diff is safe to merge." },
+				area: { type: "choice", instructions: "Which area?", criteria: { ui: "UI", sync: "Sync" } },
+				quality: {
+					type: "score",
+					instructions: "Rate the change.",
+					criteria: ["poor", "ok", "great"],
+				},
+			},
+		});
+		expect(out.usage.decision_calls).toBe(1);
+		expect(out.usage.decision_tokens).toBe(0);
+		expect(out.usage.inference_calls).toBe(0);
+	});
+
+	it("composes decide() inside all() and sequence()", async () => {
+		const host = fakeHost({
+			dispatchDecision: async (_model, request) => ({
+				q: { type: "noul", noul: request.state === "a" ? 0.9 : 0.1 },
+			}),
+		});
+		const out = await runYardProgram({
+			program: `function* main() {
+				const q = { q: { type: "noul", instructions: "ok?" } };
+				const par = yield all([decide("m", { state: "a", questions: q }), decide("m", { state: "b", questions: q })]);
+				const seq = yield sequence([decide("m", { state: { s: 1 }, questions: q })]);
+				return [par.map((a) => a.q.noul), seq.length];
+			}`,
+			host,
+		});
+		expect(out.result).toEqual([[0.9, 0.1], 1]);
+		expect(out.usage.decision_calls).toBe(3);
+	});
+
+	it("throws a decision dispatch failure into the generator as a catchable error", async () => {
+		const host = fakeHost({
+			dispatchDecision: async () => {
+				throw new Error("no decision route");
+			},
+		});
+		const out = await runYardProgram({
+			program: `function* main() {
+				try {
+					yield decide("m", { state: "s", questions: { q: { type: "noul", instructions: "ok?" } } });
+					return "unreachable";
+				} catch (e) {
+					return "caught: " + e.message;
+				}
+			}`,
+			host,
+		});
+		expect(out.result).toBe("caught: no decision route");
+	});
+
+	const invalid: Array<[string, string, RegExp]> = [
+		[
+			"missing model",
+			`decide("", { state: "s", questions: { q: { type: "noul", instructions: "i" } } })`,
+			/model id/,
+		],
+		[
+			"null state",
+			`decide("m", { state: null, questions: { q: { type: "noul", instructions: "i" } } })`,
+			/state/,
+		],
+		[
+			"numeric state",
+			`decide("m", { state: 4, questions: { q: { type: "noul", instructions: "i" } } })`,
+			/state/,
+		],
+		["no questions", `decide("m", { state: "s", questions: {} })`, /at least one question/],
+		[
+			"unknown type",
+			`decide("m", { state: "s", questions: { q: { type: "box", instructions: "i" } } })`,
+			/type must be one of/,
+		],
+		[
+			"missing instructions",
+			`decide("m", { state: "s", questions: { q: { type: "noul" } } })`,
+			/instructions/,
+		],
+		[
+			"noul extra criteria",
+			`decide("m", { state: "s", questions: { q: { type: "noul", instructions: "i", criteria: { maybe: "x" } } } })`,
+			/"true" and "false"/,
+		],
+		[
+			"one-option choice",
+			`decide("m", { state: "s", questions: { q: { type: "choice", instructions: "i", criteria: { a: "A" } } } })`,
+			/two options/,
+		],
+		[
+			"array choice criteria",
+			`decide("m", { state: "s", questions: { q: { type: "choice", instructions: "i", criteria: ["a", "b"] } } })`,
+			/option keys/,
+		],
+		[
+			"short score rubric",
+			`decide("m", { state: "s", questions: { q: { type: "score", instructions: "i", criteria: ["only"] } } })`,
+			/2-10 rubric levels/,
+		],
+		[
+			"long score rubric",
+			`decide("m", { state: "s", questions: { q: { type: "score", instructions: "i", criteria: [1,2,3,4,5,6,7,8,9,10,11].map(String) } } })`,
+			/2-10 rubric levels/,
+		],
+	];
+	for (const [label, expression, pattern] of invalid) {
+		it(`rejects ${label} at construction, before dispatch`, async () => {
+			let dispatched = false;
+			const host = fakeHost({
+				dispatchDecision: async () => {
+					dispatched = true;
+					return {};
+				},
+			});
+			const out = await runYardProgram({
+				program: `function* main() {
+					try { ${expression}; return "constructed"; } catch (e) { return e.message; }
+				}`,
+				host,
+			});
+			expect(String(out.result)).toMatch(pattern);
+			expect(dispatched).toBe(false);
+		});
+	}
 });
 
 describe("runYardProgram — compound effects", () => {

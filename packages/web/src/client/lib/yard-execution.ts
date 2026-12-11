@@ -110,6 +110,8 @@ function effectKeyFor(node: YardExecutionNode): string {
 		}
 		case "inference":
 			return `inference:${node.model}`;
+		case "decision":
+			return `decision:${node.model}`;
 		case "run":
 			return `run:${node.depth}`;
 		case "all":
@@ -126,7 +128,9 @@ export function effectMatches(
 	const staticKey = node.effectKey ?? effectKeyFor(node.node);
 	const runtimeKey = effectKeyFor(event.node);
 	return (
-		(staticKey === runtimeKey || staticKey === "inference:infer (dynamic)") &&
+		(staticKey === runtimeKey ||
+			staticKey === "inference:infer (dynamic)" ||
+			(staticKey === "decision:decide (dynamic)" && event.node.kind === "decision")) &&
 		(node.construct === undefined || runtimeKey === node.construct)
 	);
 }
@@ -423,7 +427,7 @@ export function extractYardProgramTopology(
 			i = skipComment(program, i);
 			continue;
 		}
-		const match = program.slice(i).match(/^(tool|infer|aux|all|sequence|yard)\s*\(/);
+		const match = program.slice(i).match(/^(tool|infer|decide|aux|all|sequence|yard)\s*\(/);
 		if (!match || (i > 0 && /[\w$]/.test(program[i - 1] ?? ""))) continue;
 		const kind = match[1] ?? "";
 		const open = i + match[0].length - 1;
@@ -439,19 +443,23 @@ export function extractYardProgramTopology(
 							prompt: stringValue(property(options ?? "", "prompt")) ?? "dynamic",
 							schema: property(options ?? "", "schema") ?? "dynamic",
 						}
-					: kind === "aux"
-						? { instructions: stringValue(args[1]) ?? "dynamic" }
-						: undefined;
+					: kind === "decide"
+						? { input: property(options ?? "", "questions") ?? "dynamic" }
+						: kind === "aux"
+							? { instructions: stringValue(args[1]) ?? "dynamic" }
+							: undefined;
 		const node =
 			kind === "tool"
 				? ({ kind: "tool", name: literal ?? "tool (dynamic)" } as const)
 				: kind === "infer"
 					? ({ kind: "inference", model: literal ?? "infer (dynamic)" } as const)
-					: kind === "aux"
-						? ({ kind: "tool", name: literal ? `aux: ${literal}` : "aux (dynamic)" } as const)
-						: kind === "yard"
-							? ({ kind: "run", depth: 1 } as const)
-							: ({ kind: kind as "all" | "sequence" } as const);
+					: kind === "decide"
+						? ({ kind: "decision", model: literal ?? "decide (dynamic)" } as const)
+						: kind === "aux"
+							? ({ kind: "tool", name: literal ? `aux: ${literal}` : "aux (dynamic)" } as const)
+							: kind === "yard"
+								? ({ kind: "run", depth: 1 } as const)
+								: ({ kind: kind as "all" | "sequence" } as const);
 		calls.push({
 			kind,
 			start: i,
@@ -552,7 +560,7 @@ export function extractYardProgramTopology(
 			(call) =>
 				call.start > start &&
 				call.end < end &&
-				["tool", "infer", "aux", "all", "sequence", "yard"].includes(call.kind),
+				["tool", "infer", "decide", "aux", "all", "sequence", "yard"].includes(call.kind),
 		);
 		return candidates.filter(
 			(call) =>

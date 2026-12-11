@@ -59,6 +59,9 @@ export interface PersistedYardUsage {
 	toolCalls?: number;
 	inferenceCalls?: number;
 	inferenceTokens?: number;
+	/** `decide()` effects; absent on results from daemons that predate decision effects. */
+	decisionCalls?: number;
+	decisionTokens?: number;
 }
 
 export interface YardExecutionState {

@@ -7,7 +7,7 @@ allowed_tools: skill
 # Yard Recipes
 
 Yard executes a bounded JavaScript generator (`function* main(input)`) that
-yields branded effects — `tool()`, `infer()`, `aux()`, `all()`, `sequence()` —
+yields branded effects — `tool()`, `infer()`, `decide()`, `aux()`, `all()`, `sequence()` —
 while corpus-scale intermediates stay inside the program. Read this before
 writing a nontrivial program; the recipes here are the difference between a
 run that covers the task and a run that samples it.
@@ -27,9 +27,31 @@ The unit of substantive work is an **agent**, not a raw tool call.
   misses the schema gets `schema_retries` repair re-asks (default 1, max 2,
   0 opts out) carrying the error and a raw excerpt; each miss lands on the
   effect's trace span and its tokens count toward usage.
+- `decide(modelId, { state, questions })` — a decision model: a fixed-format
+  evaluator that answers typed questions over one shared `state` in a single
+  pass and returns calibrated numbers, not text. `noul` gives the probability
+  a condition holds, `choice` picks one key of `criteria` with a probability
+  per option, `score` places the state on an ordered 2–10 level rubric. It
+  has no tools and bills input tokens only.
 - `tool(name, args)` — glue. Enumeration up front (a listing, a search),
   verification at the end (a test run). If a program's core work is a chain
   of raw `tool()` calls, that work belongs inside an `aux()` errand instead.
+
+### `decide()` or `infer({ schema })`?
+
+Reach for `decide()` when the answer is a judgment over fixed outcomes and
+the program branches on it: a pass/hold gate, routing among known labels,
+grading against a rubric, several such questions over the same state. You
+get a probability to threshold, the questions are validated at
+construction, and there is no parse-and-repair loop to pay for. Reach for
+`infer({ schema })` when the answer is open-ended: extracted fields,
+generated text, a plan, a list whose members the model has to invent.
+
+`decide()` takes an explicit decision-model id (a `decision`-modality
+route; pass it in `input`, e.g. `input.judge_model`). A chat model is
+rejected at resolution, and a decision model cannot serve `infer()`.
+Answers come back keyed by question id; a question the model declined is
+absent, so check each id before reading it.
 
 ## Passing data between stages
 
@@ -186,6 +208,59 @@ function* main(input) {
 
 `errors: "settled"` returns input-ordered `{ status, value | reason }`
 entries so one failed specialist doesn't abort the panel.
+
+## Recipe: decision gates, routing, and grading
+
+`decide()` replaces the classify-with-a-schema step wherever the program
+branches on a fixed outcome. Three shapes cover most uses, and one call can
+ask all three kinds of question over the same state:
+
+```js
+function* main(input) {
+  const triage = yield all(
+    input.issues.map((issue) =>
+      decide(input.judge_model, {
+        state: issue,
+        questions: {
+          actionable: { type: "noul", instructions: "The report names a concrete, reproducible defect or request." },
+          area: {
+            type: "choice",
+            instructions: "Which subsystem owns this?",
+            criteria: { sync: "Sync protocol and reducers", agent: "Agent loop and tools", web: "Web UI" },
+          },
+          severity: {
+            type: "score",
+            instructions: "How severe is the impact?",
+            criteria: ["cosmetic", "annoying", "blocks a workflow", "data loss or outage"],
+          },
+        },
+      }),
+    ),
+    { concurrency: 8, errors: "settled" },
+  );
+
+  // Threshold the calibrated numbers; route the confident, escalate the rest.
+  const routed = [];
+  const unsure = [];
+  triage.forEach((entry, i) => {
+    const a = entry.status === "fulfilled" ? entry.value : {};
+    const confident = a.actionable && a.actionable.noul >= input.min_confidence;
+    if (confident && a.area && a.area.probabilities[a.area.choice] >= input.min_confidence) {
+      routed.push({ issue: input.issues[i].id, area: a.area.choice, severity: a.severity && a.severity.score });
+    } else {
+      unsure.push(input.issues[i].id);
+    }
+  });
+  return { routed, unsure };
+}
+```
+
+The same gate shape works as a review step: implement with `aux()`, then
+`decide()` a `noul` over the reviewer's report ("every objection is
+addressed") and re-dispatch below the threshold instead of parsing a
+free-text verdict. Pick the threshold for the cost of a wrong call, not
+0.5: a release gate wants 0.9 and a cheap retry tolerates less. A declined
+question is absent from the answers — treat it as below threshold.
 
 ## Recipe: locate → delegate → verify
 

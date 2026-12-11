@@ -15,7 +15,7 @@ import { LLMRefusalError } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
-import { type ModelResolution, resolveModel } from "./model-resolution";
+import { type ModelResolution, resolveModel, waitForModelResolution } from "./model-resolution";
 import { createRelayBackend } from "./relay-backend";
 import type { TopologyRole } from "./topology";
 import { type BackendPricing, resolveTurnCost } from "./turn-pricing";
@@ -45,6 +45,13 @@ export interface DecisionRequest extends Omit<DecisionParams, "model"> {
 	taskId?: string;
 	/** Per-host relay timeout (ms) when the route is remote. */
 	timeoutMs?: number;
+	/**
+	 * Bounded wait (ms) for a known model whose every route is momentarily
+	 * unavailable (`transient-unavailable`: backoff, a taken half-open trial
+	 * slot, a warming backend). Omitted or 0 fails immediately. `signal` ends
+	 * the wait early.
+	 */
+	waitForRouteMs?: number;
 }
 
 export interface DecisionOutcome extends DecisionResult {
@@ -57,19 +64,35 @@ export interface DecisionOutcome extends DecisionResult {
 type Dispatchable = Extract<ModelResolution, { kind: "local" | "remote" }>;
 
 /** Resolve a decision route; throws an `Error` carrying the resolution message on failure. */
-function resolveDecisionModel(
+async function resolveDecisionModel(
 	deps: Pick<DecisionDispatchDeps, "db" | "modelRouter" | "siteId">,
 	model: string | undefined,
 	threadId?: string,
-): Dispatchable {
-	const resolution = resolveModel(
-		model,
-		deps.modelRouter,
-		deps.db,
-		deps.siteId,
-		{ modality: "decision" },
-		{ ...(threadId !== undefined && { threadId }), claimTrial: true },
-	);
+	wait?: { timeoutMs: number; signal?: AbortSignal },
+): Promise<Dispatchable> {
+	const resolve = () =>
+		resolveModel(
+			model,
+			deps.modelRouter,
+			deps.db,
+			deps.siteId,
+			{ modality: "decision" },
+			{ ...(threadId !== undefined && { threadId }), claimTrial: true },
+		);
+	let resolution = resolve();
+	if (
+		resolution.kind === "error" &&
+		resolution.reason === "transient-unavailable" &&
+		wait !== undefined &&
+		wait.timeoutMs > 0
+	) {
+		resolution = await waitForModelResolution({
+			initial: resolution,
+			resolve,
+			timeoutMs: wait.timeoutMs,
+			...(wait.signal && { signal: wait.signal }),
+		});
+	}
 	if (resolution.kind === "error") {
 		throw new Error(
 			`decision model "${model ?? "decision"}" failed to resolve: ${resolution.error}`,
@@ -92,7 +115,17 @@ export async function runDecision(
 	deps: DecisionDispatchDeps,
 	request: DecisionRequest,
 ): Promise<DecisionOutcome> {
-	const resolution = resolveDecisionModel(deps, request.model, request.threadId);
+	const resolution = await resolveDecisionModel(
+		deps,
+		request.model,
+		request.threadId,
+		request.waitForRouteMs !== undefined
+			? {
+					timeoutMs: request.waitForRouteMs,
+					...(request.signal && { signal: request.signal }),
+				}
+			: undefined,
+	);
 	const routeId =
 		resolution.kind === "local"
 			? deps.modelRouter.getRouteId(resolution.modelId)

@@ -29,7 +29,7 @@ function getBundleSafeQuickJS(): ReturnType<typeof newQuickJSWASMModuleFromVaria
  *   (QuickJS bare context provides none; dynamic code compilation is refused
  *   by the bootstrap hardening below);
  * - the program must define `function* main(input)`;
- * - constructors (`tool`, `infer`, `aux`, `all`, `sequence`) build immutable
+ * - constructors (`tool`, `infer`, `decide`, `aux`, `all`, `sequence`) build immutable
  *   branded effect descriptions — a private Symbol captured only by the
  *   bootstrap closure marks them, so plain effect-shaped objects are rejected
  *   at the yield boundary;
@@ -63,6 +63,100 @@ export interface YardInferenceRequest {
 /** Ceiling on `infer()` schema-repair re-asks per effect. */
 const MAX_SCHEMA_RETRIES = 2;
 
+/** Decision question types `decide()` accepts. */
+const DECISION_QUESTION_TYPES = ["noul", "choice", "score"] as const;
+/** Rubric length bounds for a `score` question. */
+const MIN_SCORE_LEVELS = 2;
+const MAX_SCORE_LEVELS = 10;
+
+/**
+ * One typed question for a decision model:
+ * - `noul`: probability (0–1) that the condition in `instructions` holds;
+ *   optional `criteria: { true?, false? }` describes each side.
+ * - `choice`: one key of `criteria` (two or more options), with a
+ *   probability per option.
+ * - `score`: a level on the ordered `criteria` rubric (2–10 entries).
+ * `instructions` and criteria entries are strings or JSON objects/arrays.
+ */
+type YardDecisionQuestion =
+	| { type: "noul"; instructions: JsonValue; criteria?: { true?: JsonValue; false?: JsonValue } }
+	| { type: "choice"; instructions: JsonValue; criteria: Record<string, JsonValue> }
+	| { type: "score"; instructions: JsonValue; criteria: JsonValue[] };
+
+export interface YardDecisionRequest {
+	/** Shared context every question is answered over: a string, object, or array. */
+	state: JsonValue;
+	/** Questions keyed by caller-chosen ids; answers come back under the same ids. */
+	questions: Record<string, YardDecisionQuestion>;
+}
+
+function isDecisionContent(value: unknown): boolean {
+	if (typeof value === "string") return value.length > 0;
+	return value !== null && typeof value === "object";
+}
+
+/**
+ * Shape check for a `decide()` request, shared by the host-side payload
+ * validation. Returns the first violation, or null. The guest constructor
+ * mirrors these rules so a malformed request fails at construction.
+ */
+function decisionRequestViolation(request: unknown): string | null {
+	if (request === null || typeof request !== "object" || Array.isArray(request)) {
+		return "decide() requires a request object { state, questions }";
+	}
+	const record = request as Record<string, unknown>;
+	if (!isDecisionContent(record.state)) {
+		return "decide() state must be a non-empty string, an object, or an array";
+	}
+	const questions = record.questions;
+	if (questions === null || typeof questions !== "object" || Array.isArray(questions)) {
+		return "decide() questions must be an object mapping question ids to questions";
+	}
+	const entries = Object.entries(questions as Record<string, unknown>);
+	if (entries.length === 0) return "decide() requires at least one question";
+	for (const [id, question] of entries) {
+		const where = `decide() question "${id}"`;
+		if (question === null || typeof question !== "object" || Array.isArray(question)) {
+			return `${where} must be an object`;
+		}
+		const q = question as Record<string, unknown>;
+		if (!(DECISION_QUESTION_TYPES as readonly unknown[]).includes(q.type)) {
+			return `${where} type must be one of: ${DECISION_QUESTION_TYPES.join(", ")}`;
+		}
+		if (!isDecisionContent(q.instructions)) {
+			return `${where} requires instructions (a non-empty string, an object, or an array)`;
+		}
+		const criteria = q.criteria;
+		if (q.type === "noul") {
+			if (criteria === undefined) continue;
+			if (criteria === null || typeof criteria !== "object" || Array.isArray(criteria)) {
+				return `${where} criteria must be an object { true?, false? }`;
+			}
+			const extra = Object.keys(criteria).filter((key) => key !== "true" && key !== "false");
+			if (extra.length > 0) return `${where} criteria accepts only "true" and "false" keys`;
+			continue;
+		}
+		if (q.type === "choice") {
+			if (criteria === null || typeof criteria !== "object" || Array.isArray(criteria)) {
+				return `${where} criteria must be an object mapping option keys to descriptions`;
+			}
+			if (Object.keys(criteria).length < 2) return `${where} criteria needs at least two options`;
+			continue;
+		}
+		if (
+			!Array.isArray(criteria) ||
+			criteria.length < MIN_SCORE_LEVELS ||
+			criteria.length > MAX_SCORE_LEVELS
+		) {
+			return `${where} criteria must be an ordered array of ${MIN_SCORE_LEVELS}-${MAX_SCORE_LEVELS} rubric levels`;
+		}
+		if (!criteria.every(isDecisionContent)) {
+			return `${where} rubric levels must be non-empty strings, objects, or arrays`;
+		}
+	}
+	return null;
+}
+
 /**
  * The dispatch seam. The wiring slice implements this over the unified tool
  * registry (tool effects) and the ModelRouter (inference effects). Rejections
@@ -71,6 +165,11 @@ const MAX_SCHEMA_RETRIES = 2;
 export interface YardHost {
 	dispatchTool(name: string, args: JsonValue): Promise<unknown>;
 	dispatchInference(model: string, request: YardInferenceRequest): Promise<unknown>;
+	/**
+	 * Run one decision-model call. Resolves to the answers keyed by question id
+	 * (a question the model declined is absent).
+	 */
+	dispatchDecision(model: string, request: YardDecisionRequest): Promise<unknown>;
 	/**
 	 * Optional observation seam around an `all()` / `sequence()` compound. The
 	 * host must call `run` exactly once and return its outcome; it may wrap it
@@ -106,6 +205,10 @@ interface YardUsage {
 	inference_calls: number;
 	/** Populated by the wiring slice once inference dispatch reports usage. */
 	inference_tokens: number;
+	/** `decide()` effects dispatched. */
+	decision_calls: number;
+	/** Input tokens billed by decision calls (decision models bill input only). */
+	decision_tokens: number;
 	elapsed_ms: number;
 }
 
@@ -136,6 +239,7 @@ export interface RunYardProgramOptions {
 type YardEffectPayload =
 	| { kind: "tool"; name: string; args: JsonValue }
 	| { kind: "inference"; model: string; request: YardInferenceRequest }
+	| { kind: "decision"; model: string; request: YardDecisionRequest }
 	| {
 			kind: "all";
 			children: YardEffectPayload[];
@@ -354,6 +458,71 @@ const BOOTSTRAP_SOURCE = `(() => {
 		return brand({ kind: "inference", model: model, request: detach(request) });
 	};
 
+	// Mirrors decisionRequestViolation() host-side: a malformed decide()
+	// request fails here, at construction, before anything dispatches.
+	const isDecisionContent = (value) =>
+		typeof value === "string" ? value.length > 0 : value !== null && typeof value === "object";
+	const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+	const decisionTypes = ${JSON.stringify(DECISION_QUESTION_TYPES)};
+	const decideCtor = (model, request) => {
+		if (typeof model !== "string" || model.length === 0) {
+			throw new TypeError("decide() requires an explicit model id string");
+		}
+		if (!isPlainObject(request)) {
+			throw new TypeError("decide() requires a request object { state, questions }");
+		}
+		if (!isDecisionContent(request.state)) {
+			throw new TypeError("decide() state must be a non-empty string, an object, or an array");
+		}
+		if (!isPlainObject(request.questions)) {
+			throw new TypeError("decide() questions must be an object mapping question ids to questions");
+		}
+		const ids = Object.keys(request.questions);
+		if (ids.length === 0) throw new TypeError("decide() requires at least one question");
+		for (const id of ids) {
+			const q = request.questions[id];
+			const where = 'decide() question "' + id + '"';
+			if (!isPlainObject(q)) throw new TypeError(where + " must be an object");
+			if (!decisionTypes.includes(q.type)) {
+				throw new TypeError(where + " type must be one of: " + decisionTypes.join(", "));
+			}
+			if (!isDecisionContent(q.instructions)) {
+				throw new TypeError(where + " requires instructions (a non-empty string, an object, or an array)");
+			}
+			if (q.type === "noul") {
+				if (q.criteria === undefined) continue;
+				if (!isPlainObject(q.criteria)) throw new TypeError(where + " criteria must be an object { true?, false? }");
+				for (const key of Object.keys(q.criteria)) {
+					if (key !== "true" && key !== "false") {
+						throw new TypeError(where + ' criteria accepts only "true" and "false" keys');
+					}
+				}
+			} else if (q.type === "choice") {
+				if (!isPlainObject(q.criteria)) {
+					throw new TypeError(where + " criteria must be an object mapping option keys to descriptions");
+				}
+				if (Object.keys(q.criteria).length < 2) throw new TypeError(where + " criteria needs at least two options");
+			} else {
+				if (
+					!Array.isArray(q.criteria) ||
+					q.criteria.length < ${MIN_SCORE_LEVELS} ||
+					q.criteria.length > ${MAX_SCORE_LEVELS}
+				) {
+					throw new TypeError(where + " criteria must be an ordered array of ${MIN_SCORE_LEVELS}-${MAX_SCORE_LEVELS} rubric levels");
+				}
+				if (!q.criteria.every(isDecisionContent)) {
+					throw new TypeError(where + " rubric levels must be non-empty strings, objects, or arrays");
+				}
+			}
+		}
+		assertJsonCompatible(request, "decide() request");
+		return brand({
+			kind: "decision",
+			model: model,
+			request: detach({ state: request.state, questions: request.questions }),
+		});
+	};
+
 	const auxCtor = (name, instructions, options) => {
 		if (auxUnavailableReason !== null) {
 			throw new Error(auxUnavailableReason);
@@ -373,7 +542,7 @@ const BOOTSTRAP_SOURCE = `(() => {
 		for (const e of effects) {
 			if (!isEffect(e)) {
 				throw new TypeError(
-					ctor + " accepts only branded effects created by tool()/infer()/aux()/all()/sequence()",
+					ctor + " accepts only branded effects created by tool()/infer()/decide()/aux()/all()/sequence()",
 				);
 			}
 		}
@@ -403,6 +572,7 @@ const BOOTSTRAP_SOURCE = `(() => {
 	for (const entry of [
 		["tool", toolCtor],
 		["infer", inferCtor],
+		["decide", decideCtor],
 		["aux", auxCtor],
 		["all", allCtor],
 		["sequence", sequenceCtor],
@@ -419,11 +589,12 @@ const BOOTSTRAP_SOURCE = `(() => {
 	const serializeEffect = (value) => {
 		if (!isEffect(value)) {
 			throw new Error(
-				"yielded value is not a branded effect — construct effects with tool()/infer()/aux()/all()/sequence()",
+				"yielded value is not a branded effect — construct effects with tool()/infer()/decide()/aux()/all()/sequence()",
 			);
 		}
 		if (value.kind === "tool") return { kind: "tool", name: value.name, args: value.args };
 		if (value.kind === "inference") return { kind: "inference", model: value.model, request: value.request };
+		if (value.kind === "decision") return { kind: "decision", model: value.model, request: value.request };
 		if (value.kind === "all") {
 			return { kind: "all", children: value.children.map(serializeEffect), options: value.options };
 		}
@@ -524,6 +695,22 @@ function validateEffectPayload(value: unknown, depth = 0): YardEffectPayload {
 				kind: "inference",
 				model: record.model,
 				request: request as unknown as YardInferenceRequest,
+			};
+		}
+		case "decision": {
+			if (typeof record.model !== "string" || record.model.length === 0) {
+				throw new Error("decision effect requires an explicit model id");
+			}
+			const violation = decisionRequestViolation(record.request);
+			if (violation !== null) throw new Error(violation);
+			const request = record.request as Record<string, unknown>;
+			return {
+				kind: "decision",
+				model: record.model,
+				request: {
+					state: request.state as JsonValue,
+					questions: request.questions as Record<string, YardDecisionQuestion>,
+				},
 			};
 		}
 		case "all": {
@@ -636,6 +823,9 @@ async function dispatchEffect(
 		case "inference":
 			usage.inference_calls += 1;
 			return host.dispatchInference(payload.model, payload.request);
+		case "decision":
+			usage.decision_calls += 1;
+			return host.dispatchDecision(payload.model, payload.request);
 		case "all": {
 			const settled = payload.options?.errors === "settled";
 			const limit = payload.options?.concurrency ?? payload.children.length;
@@ -686,6 +876,8 @@ export async function runYardProgram(options: RunYardProgramOptions): Promise<Ya
 		tool_calls: 0,
 		inference_calls: 0,
 		inference_tokens: 0,
+		decision_calls: 0,
+		decision_tokens: 0,
 		elapsed_ms: 0,
 	};
 

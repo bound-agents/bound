@@ -1097,6 +1097,7 @@ describe("yard tool description examples — conformance", () => {
 				dispatchInference: async (_model, request) => ({
 					confidence: (request.input as { id: number }).id === 1 ? 0.9 : 0.1,
 				}),
+				dispatchDecision: async () => "unused",
 			},
 		});
 		expect(out.result).toEqual([{ confidence: 0.9 }]);
@@ -1118,6 +1119,7 @@ describe("yard tool description examples — conformance", () => {
 					return name === "aux" ? "looks fine" : "ok";
 				},
 				dispatchInference: async () => "unused",
+				dispatchDecision: async () => "unused",
 			},
 		});
 		expect(out.result).toEqual({ path: "/tmp/r.md", review: "looks fine" });

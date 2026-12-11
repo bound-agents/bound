@@ -22,6 +22,7 @@ describe("Yard bundled runtime", () => {
 			host: {
 				dispatchTool: async () => "unused",
 				dispatchInference: async () => "unused",
+				dispatchDecision: async () => "unused",
 			},
 		});
 		expect(out.result).toBe(42);
@@ -44,7 +45,7 @@ describe("Yard bundled runtime", () => {
 			`import { runYardProgram } from ${JSON.stringify(join(import.meta.dir, "..", "driver.ts"))};
 const out = await runYardProgram({
   program: "function* main() { return 42; }",
-  host: { dispatchTool: async () => "unused", dispatchInference: async () => "unused" },
+  host: { dispatchTool: async () => "unused", dispatchInference: async () => "unused", dispatchDecision: async () => "unused" },
 });
 process.stdout.write(JSON.stringify(out.result));
 `,

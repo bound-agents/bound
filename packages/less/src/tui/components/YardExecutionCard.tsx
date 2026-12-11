@@ -64,7 +64,7 @@ const LIVE_PROGRAM_ROWS = 6;
 
 type NodeState = YardTreeSnapshot["nodes"][number];
 
-/** Kind → label color, so tool / inference / nested-run rows read apart. */
+/** Kind → label color, so tool / inference / decision / nested-run rows read apart. */
 function kindColor(node: NodeState): string | undefined {
 	switch (node.node.kind) {
 		case "run":
@@ -75,6 +75,8 @@ function kindColor(node: NodeState): string | undefined {
 			return tokens.nodeTool;
 		case "inference":
 			return tokens.nodeInference;
+		case "decision":
+			return tokens.nodeDecision;
 	}
 }
 

@@ -23,7 +23,7 @@ When an MCP server requests structured input or an out-of-band URL action during
 
 ### Yard execution graphs
 
-Yard runs render as a series-parallel execution schematic paired with a live stage timeline and untruncated step inspector. The panel shows the trace ID, elapsed time, overall status, and the Yard source program. Sequential and parallel stages show each step's kind (`aux`, `infer`, or `tool`), target, and status. Select any node in the schematic or expand a step in the timeline to inspect its full arguments, prompt, and result, or open an aux step's thread directly.
+Yard runs render as a series-parallel execution schematic paired with a live stage timeline and untruncated step inspector. The panel shows the trace ID, elapsed time, overall status, and the Yard source program. Sequential and parallel stages show each step's kind (`aux`, `infer`, `decide`, or `tool`), target, and status. Select any node in the schematic or expand a step in the timeline to inspect its full arguments, prompt, and result, or open an aux step's thread directly.
 
 **Related documentation:** [Agent loop and work lifecycle](/bound/concepts/agent-system/) explains how a
 thread advances through the agent loop and the states around active and interrupted work.

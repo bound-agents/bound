@@ -89,13 +89,15 @@ export function isYardStructure(node: Pick<YardNodeSnapshot, "node">): boolean {
 	return kind === "run" || kind === "all" || kind === "sequence";
 }
 
-/** Human label for an effect node: `aux · name`, `infer · model`, tool name, `run · depth N`. */
+/** Human label for an effect node: `aux · name`, `infer · model`, `decide · model`, tool name, `run · depth N`. */
 export function effectLabel(node: YardNodeSnapshot): string {
 	switch (node.node.kind) {
 		case "run":
 			return `run · depth ${node.node.depth}`;
 		case "inference":
 			return `infer · ${node.node.model}`;
+		case "decision":
+			return `decide · ${node.node.model}`;
 		case "all":
 			return "all · parallel";
 		case "sequence":
@@ -468,10 +470,14 @@ function readYardUsage(usage: unknown): PersistedYardUsage {
 	const tools = readCount(bag, "tool_calls");
 	const infers = readCount(bag, "inference_calls");
 	const tokensUsed = readCount(bag, "inference_tokens");
+	const decisions = readCount(bag, "decision_calls");
+	const decisionTokens = readCount(bag, "decision_tokens");
 	if (elapsed !== undefined) out.elapsedMs = elapsed;
 	if (tools !== undefined) out.toolCalls = tools;
 	if (infers !== undefined) out.inferenceCalls = infers;
 	if (tokensUsed !== undefined) out.inferenceTokens = tokensUsed;
+	if (decisions !== undefined) out.decisionCalls = decisions;
+	if (decisionTokens !== undefined) out.decisionTokens = decisionTokens;
 	return out;
 }
 
@@ -500,11 +506,13 @@ function yardEffectsSummary(tree: YardTreeSnapshot): string | null {
 		const done = effects.filter((node) => node.phase !== "started").length;
 		return `${done}/${effects.length} effects`;
 	}
-	const { toolCalls, inferenceCalls } = tree.persistedUsage;
-	if (toolCalls === undefined && inferenceCalls === undefined) return null;
+	const { toolCalls, inferenceCalls, decisionCalls } = tree.persistedUsage;
+	if (toolCalls === undefined && inferenceCalls === undefined && decisionCalls === undefined)
+		return null;
 	const parts: string[] = [];
 	if (toolCalls !== undefined) parts.push(plural(toolCalls, "tool"));
 	if (inferenceCalls !== undefined) parts.push(`${inferenceCalls} infer`);
+	if (decisionCalls !== undefined && decisionCalls > 0) parts.push(`${decisionCalls} decide`);
 	return parts.join(", ");
 }
 

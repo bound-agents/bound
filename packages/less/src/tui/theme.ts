@@ -119,6 +119,7 @@ export const tokens = {
 	nodeRun: semantic.special,
 	nodeTool: semantic.info,
 	nodeInference: semantic.data,
+	nodeDecision: semantic.warn,
 
 	// --- Markdown rendering ---
 	inlineCode: semantic.warn,

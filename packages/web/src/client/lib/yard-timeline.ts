@@ -6,7 +6,8 @@ import type { YardNodeState, YardTreeSnapshot } from "./yard-execution";
  * topology used only as a pending plan while the run is live or as a settled
  * reconstruction when no runtime events were observed (a reloaded page).
  */
-type YardTimelineKind = "run" | "all" | "sequence" | "aux" | "infer" | "tool" | "dynamic";
+type YardTimelineKind =
+	"run" | "all" | "sequence" | "aux" | "infer" | "decide" | "tool" | "dynamic";
 
 export type YardTimelineStatus =
 	"pending" | "running" | "ok" | "error" | "cancelled" | "settled" | "skipped";
@@ -21,7 +22,7 @@ export interface YardTimelineNode {
 	id: string;
 	kind: YardTimelineKind;
 	label: string;
-	/** Secondary label: the agent name for aux, the model for infer, the tool name for tool. */
+	/** Secondary label: the agent name for aux, the model for infer/decide, the tool name for tool. */
 	detailLabel?: string;
 	status: YardTimelineStatus;
 	startedAt?: string;
@@ -57,6 +58,8 @@ function kindOf(node: YardNodeState): YardTimelineKind {
 			return "run";
 		case "inference":
 			return "infer";
+		case "decision":
+			return "decide";
 		case "all":
 		case "sequence":
 			return node.node.kind;
@@ -90,6 +93,8 @@ function labelsOf(
 			};
 		case "infer":
 			return { label: "infer", detailLabel: node.node.kind === "inference" ? node.node.model : "" };
+		case "decide":
+			return { label: "decide", detailLabel: node.node.kind === "decision" ? node.node.model : "" };
 		case "tool":
 			return { label: "tool", detailLabel: node.node.kind === "tool" ? node.node.name : "" };
 	}

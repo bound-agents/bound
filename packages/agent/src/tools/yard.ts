@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import type { LLMBackend, ModelRouter } from "@bound/llm";
+import type { DecisionContent, DecisionQuestion, LLMBackend, ModelRouter } from "@bound/llm";
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
 import {
 	boundYardExecutionSnapshot,
@@ -12,6 +12,7 @@ import {
 } from "@bound/shared/yard-execution-snapshot";
 import { context as otelContext, trace } from "@opentelemetry/api";
 import { z } from "zod";
+import { runDecision } from "../decision-inference";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
 	resolveModel,
@@ -23,6 +24,7 @@ import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../typ
 import {
 	type JsonValue,
 	runYardProgram,
+	type YardDecisionRequest,
 	YardFatalDispatchError,
 	type YardHost,
 	type YardInferenceRequest,
@@ -426,7 +428,7 @@ const AUX_INSIDE_AUX_REASON =
 const AUX_UNAVAILABLE_NOTICE =
 	"NOTE: aux() is not available in this Yard — you are running inside an auxiliary agent, and nested aux dispatch is structurally excluded. Use tool() and infer() effects to do the work directly, or return your findings so the main agent can orchestrate further aux fan-out.";
 
-const YARD_DESCRIPTION = `Run a bounded JavaScript generator that orchestrates tool, inference, and aux-agent effects, keeping intermediate values out of conversation history. Only the program's final JSON value returns to you.
+const YARD_DESCRIPTION = `Run a bounded JavaScript generator that orchestrates tool, inference, decision, and aux-agent effects, keeping intermediate values out of conversation history. Only the program's final JSON value returns to you.
 
 For recipes and patterns (scatter-gather, review gates, partitioning) and the failure modes that waste runs, activate the \`yard-recipes\` skill before writing a nontrivial program. The \`aux-agents\` skill covers designing the identities those programs dispatch.
 
@@ -435,6 +437,7 @@ The \`program\` must define \`function* main(input) { ... }\` and return a JSON-
 - \`input\` — the deeply frozen JSON \`input\` from this tool call.
 - \`tool(name, args)\` — call an ordinary Bound tool from your current toolset with its normal argument schema; resolves to the tool's result.
 - \`infer(modelId, { prompt, input?, schema?, max_tokens?, schema_retries? })\` — one ephemeral inference call against an explicit model ID. Resolves to a string, or to validated JSON when \`schema\` is set. A reply that is not JSON or violates the schema is re-asked with the error (\`schema_retries\`: default 1, max 2, 0 disables); once retries are spent the effect fails. The model has no tools and sees only \`prompt\` and \`input\` — gather data with \`tool()\` or \`aux()\` first.
+- \`decide(modelId, { state, questions })\` — one call to a decision model (a fixed-format evaluator, not a chat model). \`state\` is the shared context (string, object, or array); \`questions\` maps ids to typed questions: \`{ type: "noul", instructions, criteria?: { true?, false? } }\` (probability 0–1 that the condition holds), \`{ type: "choice", instructions, criteria: { optionKey: description, ... } }\` (two or more options), \`{ type: "score", instructions, criteria: [level, ...] }\` (ordered 2–10 level rubric). Resolves to answers keyed by question id: \`{ type: "noul", noul }\`, \`{ type: "choice", choice, probabilities }\`, \`{ type: "score", score, probabilities? }\`; a declined question is absent. Malformed questions fail at construction. Prefer \`decide()\` over \`infer(..., { schema })\` for yes/no gates, routing among fixed labels, and rubric grading where you want a calibrated probability to threshold; use \`infer()\` when the answer is free-form or needs generated text.
 - \`aux(name, instructions, options?)\` — shorthand for \`tool("aux", { action: "invoke", name, instructions, ...options })\`; runs an aux agent's full tool loop and resolves to its report. Synchronous only: \`background: true\` is rejected at dispatch. For concurrency, yield several aux effects through \`all()\`.
 - \`all(effects, { concurrency?, errors? }?)\` — run effects in parallel; resolves to results in input order. \`errors\`: "fail-fast" (default) or "settled" (\`{ status, value | reason }\` entries).
 - \`sequence(effects)\` — run effects in order, fail-fast; resolves to the results array.
@@ -614,7 +617,7 @@ function fatalDispatchReason(raw: unknown): { reason: string; key: AuxFatalKey }
 function createYardHost(
 	ctx: ToolContext,
 	scope: YardRunScope,
-	counters: { inferenceTokens: number },
+	counters: { inferenceTokens: number; decisionTokens: number },
 ): YardHost {
 	return {
 		dispatchTool(name: string, args: JsonValue): Promise<unknown> {
@@ -947,6 +950,63 @@ function createYardHost(
 			);
 		},
 
+		dispatchDecision(model: string, request: YardDecisionRequest): Promise<unknown> {
+			return withEffectSpan(
+				ctx,
+				scope,
+				{ kind: "decision", model },
+				{ "yard.effect.kind": "decision", "yard.effect.model": model },
+				async () => {
+					if (!ctx.modelRouter) throw new Error("yard has no model router wired on this host");
+					const modelRouter = ctx.modelRouter as ModelRouter;
+					const effectSpan = trace.getActiveSpan();
+					await scope.semaphore.acquire();
+					try {
+						const remaining = Math.max(0, scope.deadlineAt - Date.now());
+						// runDecision resolves the decision route (waiting out a transient
+						// unavailability within the tree deadline), runs it locally or over
+						// the relay, settles route health, and records the turn and cost.
+						const outcome = await raceDeadline(
+							runDecision(
+								{
+									db: ctx.db,
+									modelRouter,
+									siteId: ctx.siteId,
+									eventBus: ctx.eventBus,
+									logger: ctx.logger,
+									...(ctx.topologyRole !== undefined && { topologyRole: ctx.topologyRole }),
+								},
+								{
+									model,
+									threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
+									...(ctx.taskId !== undefined && { taskId: ctx.taskId }),
+									state: request.state as DecisionContent,
+									questions: request.questions as unknown as Record<string, DecisionQuestion>,
+									signal: scope.abort.signal,
+									timeoutMs: Math.max(1, remaining),
+									waitForRouteMs: Math.min(MAX_MODEL_RECONNECT_WAIT_MS, remaining),
+								},
+							),
+							scope,
+							`decision on "${model}"`,
+						);
+						counters.decisionTokens += outcome.usage.input_tokens;
+						effectSpan?.setAttributes({
+							"yard.effect.decision.questions": Object.keys(request.questions).length,
+							"yard.effect.decision.input_tokens": outcome.usage.input_tokens,
+							"yard.effect.decision.route_kind": outcome.kind,
+							...(outcome.cost_usd !== undefined && {
+								"yard.effect.decision.cost_usd": outcome.cost_usd,
+							}),
+						});
+						return outcome.answers;
+					} finally {
+						scope.semaphore.release();
+					}
+				},
+			);
+		},
+
 		dispatchCompound(kind: "all" | "sequence", run: () => Promise<unknown>): Promise<unknown> {
 			// Container lifecycle span (#476): leaves dispatched inside bind under it
 			// through yardNodeStorage, so the UI can attach dynamic children to the
@@ -961,7 +1021,7 @@ async function runYard(
 	params: YardInput,
 	scope: YardRunScope,
 ): Promise<string | ToolResultWithMetadata> {
-	const counters = { inferenceTokens: 0 };
+	const counters = { inferenceTokens: 0, decisionTokens: 0 };
 	const host = createYardHost(ctx, scope, counters);
 	const startedAt = Date.now();
 	// One yard.run span per run in the tree: the root opens under whatever
@@ -1016,10 +1076,13 @@ async function runYard(
 						...(ctx.agentId ? { auxUnavailableReason: AUX_INSIDE_AUX_REASON } : {}),
 					});
 					out.usage.inference_tokens += counters.inferenceTokens;
+					out.usage.decision_tokens += counters.decisionTokens;
 					span.setAttributes({
 						"yard.tool_calls": out.usage.tool_calls,
 						"yard.inference_calls": out.usage.inference_calls,
 						"yard.inference_tokens": out.usage.inference_tokens,
+						"yard.decision_calls": out.usage.decision_calls,
+						"yard.decision_tokens": out.usage.decision_tokens,
 						"yard.status": "completed",
 						"yard.result_hash": hash16(JSON.stringify(out.result)),
 					});
@@ -1031,7 +1094,7 @@ async function runYard(
 						node: runNode,
 						finished_at: new Date().toISOString(),
 						result_preview: preview(out.result),
-						summary: `${out.usage.tool_calls} tools · ${out.usage.inference_calls} inferences`,
+						summary: `${out.usage.tool_calls} tools · ${out.usage.inference_calls} inferences${out.usage.decision_calls > 0 ? ` · ${out.usage.decision_calls} decisions` : ""}`,
 					});
 					ctx.logger.info("[yard] run completed", {
 						traceId: scope.traceId,
@@ -1040,6 +1103,8 @@ async function runYard(
 						toolCalls: out.usage.tool_calls,
 						inferenceCalls: out.usage.inference_calls,
 						inferenceTokens: out.usage.inference_tokens,
+						decisionCalls: out.usage.decision_calls,
+						decisionTokens: out.usage.decision_tokens,
 						elapsedMs: out.usage.elapsed_ms,
 					});
 					return withRootMetadata(

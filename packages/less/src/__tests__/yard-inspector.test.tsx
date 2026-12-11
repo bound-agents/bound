@@ -21,6 +21,7 @@ import {
 	auxThreadSpanMs,
 	buildYardInspectorDetailRows,
 	buildYardInspectorEntries,
+	effectLabel,
 	inspectorEntryLabel,
 	mergeAuxRuns,
 	mergeInspectableYards,
@@ -725,6 +726,47 @@ describe("persisted durations and effect counts (#416)", () => {
 		const detail = text(buildYardInspectorDetailRows(entry, 80, undefined, NOW));
 		expect(detail).toContain("Yard · completed · 10 tools, 1 infer · 1m 23s");
 		expect(detail).toContain("512 inference tokens");
+	});
+
+	it("counts persisted decide() calls alongside tools and infers", () => {
+		const messages = [
+			call("tu-d"),
+			result("tu-d", {
+				result: 1,
+				trace_id: "td",
+				usage: {
+					elapsed_ms: 2_000,
+					tool_calls: 1,
+					inference_calls: 0,
+					inference_tokens: 0,
+					decision_calls: 3,
+					decision_tokens: 900,
+				},
+			}),
+		];
+		const [tree] = reconstructPersistedYards(messages);
+		expect(tree.persistedUsage).toEqual({
+			elapsedMs: 2_000,
+			toolCalls: 1,
+			inferenceCalls: 0,
+			inferenceTokens: 0,
+			decisionCalls: 3,
+			decisionTokens: 900,
+		});
+		const [entry] = buildYardInspectorEntries([{ tree, running: false }], [], NOW);
+		expect(entry.label).toBe("Yard · completed · 1 tool, 0 infer, 3 decide · 2.0s");
+	});
+
+	it("labels a decision node with its model", () => {
+		expect(
+			effectLabel({
+				id: "n",
+				parentId: "r",
+				node: { kind: "decision", model: "jev" },
+				phase: "completed",
+				seq: 2,
+			} as Parameters<typeof effectLabel>[0]),
+		).toBe("decide · jev");
 	});
 
 	it("omits duration and the effect counter when usage is absent or invalid", () => {

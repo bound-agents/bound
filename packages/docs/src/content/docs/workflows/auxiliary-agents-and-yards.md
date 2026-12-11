@@ -85,9 +85,21 @@ the findings, and report any packages with no issues.
 
 Inside a Yard, individual tools and auxiliary invocations run synchronously within parallel stages; `background: true` is rejected because the Yard manages concurrency directly. When a Yard completes, the main thread summarizes completed work, validation results, skipped scopes, blockers, and produced artifacts.
 
+### Gate and route with a decision model
+
+When the cluster has a decision model (a route whose modality is `decision`), a Yard can ask it typed questions with `decide()` instead of prompting a chat model for structured output. A decision model returns calibrated numbers: the probability that a condition holds, one option from a fixed set with a probability per option, or a level on an ordered rubric. Use it for pass/hold review gates, routing items to a known set of owners, and rubric grading; ask for it by name in the request:
+
+```text
+Triage the open issues in a Yard. Use the decision model to score severity and pick the
+owning subsystem for each, route the ones it is at least 85% sure about, and list the rest
+for me.
+```
+
+Decision calls count toward the Yard's `usage` as `decision_calls` and `decision_tokens`, bill input tokens only, and appear as `decide` steps on Yard cards.
+
 ### Inspect active and completed Yard runs
 
-- **Web UI:** Watch the live stage timeline directly in **Line**. Expand any `aux`, `infer`, or `tool` step to inspect its arguments, prompt, and result, or open an auxiliary step's child thread. See [Yard execution graphs](/bound/interfaces/web-ui/#yard-execution-graphs).
+- **Web UI:** Watch the live stage timeline directly in **Line**. Expand any `aux`, `infer`, `decide`, or `tool` step to inspect its arguments, prompt, and result, or open an auxiliary step's child thread. See [Yard execution graphs](/bound/interfaces/web-ui/#yard-execution-graphs).
 - **`boundless` terminal client:** Follow live stage progress in the terminal, or press `Ctrl+O` (or click a Yard card) to open the Yard and auxiliary inspector. See [Follow Yard execution](/bound/interfaces/boundless/#follow-yard-execution).
 
 ## Maintain the auxiliary roster

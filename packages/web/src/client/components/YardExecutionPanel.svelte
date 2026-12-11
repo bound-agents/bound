@@ -88,6 +88,7 @@
 		sequence: "⇢",
 		aux: "◆",
 		infer: "✦",
+		decide: "◈",
 		tool: "⚙",
 		dynamic: "?",
 	};
@@ -600,6 +601,9 @@
 	.kind-infer .kind-icon {
 		color: var(--line-9);
 	}
+	.kind-decide .kind-icon {
+		color: var(--line-4);
+	}
 	.kind-tool .kind-icon {
 		color: var(--line-3);
 	}
@@ -883,6 +887,9 @@
 	}
 	.schematic-node.kind-infer .kind-icon {
 		color: var(--line-9);
+	}
+	.schematic-node.kind-decide .kind-icon {
+		color: var(--line-4);
 	}
 	.schematic-node.kind-tool .kind-icon {
 		color: var(--line-3);

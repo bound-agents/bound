@@ -37,6 +37,9 @@ function fakeHost(overrides: Partial<YardHost> = {}): YardHost {
 		dispatchInference: async () => {
 			throw new Error("dispatchInference not stubbed");
 		},
+		dispatchDecision: async () => {
+			throw new Error("dispatchDecision not stubbed");
+		},
 		...overrides,
 	};
 }

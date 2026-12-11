@@ -227,6 +227,8 @@ function parseExecutionNode(raw: unknown): YardExecutionNode | null {
 			return typeof raw.name === "string" ? { kind: "tool", name: raw.name } : null;
 		case "inference":
 			return typeof raw.model === "string" ? { kind: "inference", model: raw.model } : null;
+		case "decision":
+			return typeof raw.model === "string" ? { kind: "decision", model: raw.model } : null;
 		case "all":
 			return { kind: "all" };
 		case "sequence":

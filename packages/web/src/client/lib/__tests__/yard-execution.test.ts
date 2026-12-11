@@ -4,6 +4,7 @@ import { formatYardValue } from "@bound/shared/yard-format";
 import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../yard-anchoring";
 import {
 	EMPTY_YARD_STATE,
+	effectMatches,
 	extractYardProgramTopology,
 	reconcileYardExecutions,
 	reduceYardExecution,
@@ -800,6 +801,31 @@ describe("lexically safe Yard topology extraction", () => {
 		expect(nodes.find((node) => node.node.name === "aux: code")?.detail?.instructions).toContain(
 			"don't truncate",
 		);
+	});
+
+	it("extracts decide() as a decision node with its literal model and questions", () => {
+		const program = `function* main(input) {
+	const verdict = yield decide("jev", { state: input.diff, questions: { safe: { type: "noul", instructions: "safe?" } } });
+	return yield decide(input.judge, { state: "s", questions: input.questions });
+}`;
+		const nodes = extractYardProgramTopology(program, "decide-run");
+		const decisions = nodes.filter((node) => node.node.kind === "decision");
+		expect(decisions.map((node) => node.node)).toEqual([
+			{ kind: "decision", model: "jev" },
+			{ kind: "decision", model: "decide (dynamic)" },
+		]);
+		expect(decisions[0]?.effectKey).toBe("decision:jev");
+		expect(decisions[0]?.detail?.input).toBe(`{ safe: { type: "noul", instructions: "safe?" } }`);
+		expect(
+			effectMatches(decisions[1] as (typeof decisions)[number], {
+				node: { kind: "decision", model: "jev-2" },
+			}),
+		).toBe(true);
+		expect(
+			effectMatches(decisions[1] as (typeof decisions)[number], {
+				node: { kind: "inference", model: "jev-2" },
+			}),
+		).toBe(false);
 	});
 });
 
