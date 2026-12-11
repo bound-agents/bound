@@ -167,6 +167,9 @@
 		actionError = null;
 		try {
 			await client.deleteBmsMcpServer(name);
+			bmsServers = bmsServers.filter((b) => b.name !== name);
+			setCache("mcp:bms", { servers: bmsServers });
+			markRemoved(name);
 			await Promise.all([loadBms(true), loadServers(true)]);
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
@@ -206,6 +209,35 @@
 
 	/** Server name → epoch ms of the last successful save from this view. */
 	let recentlySaved = $state<Record<string, number>>({});
+	/**
+	 * Server name → epoch ms at which this view removed it. Each host drops the
+	 * server from its synced inventory only after reloading its MCP config, so
+	 * the inventory keeps listing it for a while; these markers hide it at once.
+	 * Cached so a remount inside the window keeps hiding it.
+	 */
+	let recentlyRemoved = $state<Record<string, number>>(
+		peekCache<Record<string, number>>("mcp:removed") ?? {},
+	);
+
+	function setRemoved(next: Record<string, number>): void {
+		recentlyRemoved = next;
+		setCache("mcp:removed", next);
+	}
+
+	/** Hide a just-removed server immediately instead of waiting for hosts to republish. */
+	function markRemoved(name: string): void {
+		nowMs = Date.now();
+		setRemoved({ ...recentlyRemoved, [name]: nowMs });
+		servers = servers.filter((s) => s.name !== name);
+		setCache("mcp:servers", { servers });
+		if (expandedName === name) expandedName = null;
+	}
+
+	function clearRemoved(name: string): void {
+		if (!(name in recentlyRemoved)) return;
+		const { [name]: _dropped, ...rest } = recentlyRemoved;
+		setRemoved(rest);
+	}
 	/**
 	 * Server name → epoch ms at which this view saw its pending OAuth challenge
 	 * resolve. Owner and peers still have to reconnect and republish capabilities,
@@ -340,6 +372,7 @@
 		try {
 			await client.putRemoteMcpServer(name, input as never);
 			nowMs = Date.now();
+			clearRemoved(name);
 			recentlySaved = { ...recentlySaved, [name]: nowMs };
 			closeForm();
 			await Promise.all([loadRemote(true), loadServers(true)]);
@@ -359,6 +392,9 @@
 		try {
 			await client.deleteRemoteMcpServer(name);
 			if (editing?.name === name) closeForm();
+			remoteServers = remoteServers.filter((r) => r.name !== name);
+			setCache("mcp:remote", { servers: remoteServers });
+			markRemoved(name);
 			await Promise.all([loadRemote(true), loadServers(true)]);
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
@@ -382,8 +418,17 @@
 	 * Every server appears once: connected servers from the inventory, plus any
 	 * cluster registration no host has connected yet (zero hosts).
 	 */
+	/** True while a server this view removed should stay hidden from the inventory. */
+	function isHiddenRemoval(name: string, now: number): boolean {
+		const removedAt = recentlyRemoved[name];
+		if (removedAt === undefined || now - removedAt >= PROPAGATION_WINDOW_MS) return false;
+		// Registered again (here or elsewhere): show it.
+		return !remoteByName.has(name) && !bmsByName.has(name);
+	}
+
 	const allServers = $derived.by<McpServer[]>(() => {
-		const seen = new Set(servers.map((s) => s.name));
+		const visible = servers.filter((s) => !isHiddenRemoval(s.name, nowMs));
+		const seen = new Set(visible.map((s) => s.name));
 		const pending = remoteServers
 			.filter((r) => !seen.has(r.name))
 			.map<McpServer>((r) => ({
@@ -403,7 +448,7 @@
 				divergence: [],
 				source: "bms",
 			}));
-		return [...servers, ...pending, ...pendingBms].sort((a, b) => a.name.localeCompare(b.name));
+		return [...visible, ...pending, ...pendingBms].sort((a, b) => a.name.localeCompare(b.name));
 	});
 
 	// Per-server MCP OAuth authorization state (MCP OAuth RFC §11, R-MO27c). A
@@ -574,6 +619,7 @@
 		new Set(allServers.filter((s) => isPropagating(s, nowMs)).map((s) => s.name)),
 	);
 	const anyPropagating = $derived(propagatingNames.size > 0);
+	const anyRemovalPending = $derived(Object.keys(recentlyRemoved).length > 0);
 
 	/**
 	 * Drop save/authorization markers once the window lapses, or early once
@@ -611,12 +657,18 @@
 		if (saved) recentlySaved = saved;
 		const authorized = pruneMarkers(recentlyAuthorized, byName, now);
 		if (authorized) recentlyAuthorized = authorized;
+		// A removal marker lapses with the propagation window.
+		const removedEntries = Object.entries(recentlyRemoved);
+		const keptRemoved = removedEntries.filter(
+			([, removedAt]) => now - removedAt < PROPAGATION_WINDOW_MS,
+		);
+		if (keptRemoved.length !== removedEntries.length) setRemoved(Object.fromEntries(keptRemoved));
 	});
 
 	// While anything propagates: tick the clock each second and poll fast.
 	// Both intervals stop as soon as nothing is in flight, and on destroy.
 	$effect(() => {
-		if (!anyPropagating) return;
+		if (!anyPropagating && !anyRemovalPending) return;
 		const tick = setInterval(() => {
 			nowMs = Date.now();
 		}, 1000);

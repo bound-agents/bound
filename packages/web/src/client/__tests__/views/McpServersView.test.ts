@@ -628,6 +628,58 @@ describe("McpServersView cluster registrations (#492)", () => {
 		expect(del?.path).toBe("/api/mcp/remote/linear");
 	});
 
+	it("drops a removed registration from the list before hosts republish their inventory (#593)", async () => {
+		// The inventory route keeps listing the server, as it does until each host reloads.
+		const { target } = await mountWithRoutes(
+			[server({ name: "linear", source: "cluster" } as McpServer), server({ name: "local-one" })],
+			[linearRemote],
+			(d) => d.route("DELETE", "/api/mcp/remote/linear", () => ({ deleted: true, name: "linear" })),
+		);
+		const d = dom as ReturnType<typeof installDom>;
+		d.window.confirm = () => true;
+		d.route("GET", "/api/mcp/remote", () => ({ servers: [] }));
+		expect(target.querySelectorAll("button.server-row")).toHaveLength(2);
+		await d.fire(target.querySelector("button.server-row") as Element, "click");
+		await d.fire(buttonByText(target, "Remove"), "click");
+		await d.settle();
+		const rows = [...target.querySelectorAll("button.server-row")];
+		expect(rows).toHaveLength(1);
+		expect(rows[0].textContent).toContain("local-one");
+		expect(target.textContent).not.toContain("https://mcp.linear.app/mcp");
+		expect(target.querySelector(".ticket-tab")?.textContent).toContain("1");
+	});
+
+	it("drops a removed BMS server from the list immediately (#593)", async () => {
+		const { target } = await mountWithRoutes(
+			[server({ name: "files", source: "bms" } as McpServer)],
+			[],
+			(d) => {
+				d.route("GET", "/api/mcp/bms", () => ({
+					servers: [
+						{
+							name: "files",
+							command: "node",
+							args: ["server.js"],
+							cwd: "/home/user/mcp-servers/files",
+							network: "deny",
+							env_keys: [],
+							connection: "connected",
+						},
+					],
+				}));
+				d.route("DELETE", "/api/mcp/bms/files", () => ({ deleted: true, name: "files" }));
+			},
+		);
+		const d = dom as ReturnType<typeof installDom>;
+		d.window.confirm = () => true;
+		d.route("GET", "/api/mcp/bms", () => ({ servers: [] }));
+		await d.fire(target.querySelector("button.server-row") as Element, "click");
+		await d.fire(buttonByText(target, "Remove"), "click");
+		await d.settle();
+		expect(d.requests.find((r) => r.method === "DELETE")?.path).toBe("/api/mcp/bms/files");
+		expect(target.querySelectorAll("button.server-row")).toHaveLength(0);
+	});
+
 	it("shows syncing instead of divergent for a freshly updated registration", async () => {
 		const { target } = await mountView(
 			[

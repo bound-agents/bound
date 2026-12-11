@@ -131,6 +131,29 @@ export function splitOnThinkingBlocks(content: string): Segment[] {
 }
 
 /**
+ * Make every link in sanitized message HTML open in a new tab (#591), same-origin
+ * and external alike, so following a link never navigates the chat away.
+ * DOMPurify strips `target`, so this runs on its output. Parsing into an inert
+ * `<template>` executes nothing. Without a DOM (unit tests with a passthrough
+ * sanitizer) the HTML is returned unchanged.
+ */
+export function openLinksInNewTab(
+	html: string,
+	doc: Document | undefined = globalThis.document,
+): string {
+	if (!doc || !html.includes("<a")) return html;
+	const template = doc.createElement("template");
+	template.innerHTML = html;
+	const anchors = template.content.querySelectorAll("a[href]");
+	if (anchors.length === 0) return html;
+	for (const anchor of anchors) {
+		anchor.setAttribute("target", "_blank");
+		anchor.setAttribute("rel", "noopener noreferrer");
+	}
+	return template.innerHTML;
+}
+
+/**
  * Renders a markdown string (optionally containing `<thinking>...</thinking>`
  * blocks) to sanitized HTML safe for injection via Svelte `{@html}`.
  *
@@ -138,15 +161,18 @@ export function splitOnThinkingBlocks(content: string): Segment[] {
  * - Fenced code blocks are syntax-highlighted by the browser Shiki singleton (tokyo-night theme).
  * - All output is sanitized by DOMPurify with Shiki style attributes and
  *   details/summary tags explicitly allowed.
+ * - Every link opens in a new tab (`target="_blank" rel="noopener noreferrer"`).
  *
  * @param content  Raw message string (may contain markdown and thinking blocks).
  * @param sanitize Optional sanitizer override. Defaults to DOMPurify (browser).
  *   Pass a custom sanitizer when calling from test environments where DOMPurify
  *   requires an explicit DOM window.
+ * @param doc Document used to rewrite links. Defaults to the global document.
  */
 export async function renderMarkdown(
 	content: string,
 	sanitize: Sanitizer = browserSanitize,
+	doc: Document | undefined = globalThis.document,
 ): Promise<string> {
 	const segments = splitOnThinkingBlocks(content);
 
@@ -163,5 +189,5 @@ export async function renderMarkdown(
 		}),
 	);
 
-	return sanitize(htmlParts.join(""));
+	return openLinksInNewTab(sanitize(htmlParts.join("")), doc);
 }

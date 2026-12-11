@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import createDOMPurify from "dompurify";
 import { JSDOM } from "jsdom";
-import { highlightCode, renderMarkdown, splitOnThinkingBlocks } from "../markdown";
+import {
+	highlightCode,
+	openLinksInNewTab,
+	renderMarkdown,
+	splitOnThinkingBlocks,
+} from "../markdown";
 
 // ---------------------------------------------------------------------------
 // DOMPurify instance backed by jsdom — used only for XSS tests (AC5.*)
@@ -17,6 +22,69 @@ const realSanitize = (html: string): string =>
 
 // Passthrough sanitizer for structural/rendering tests — no DOM dependency.
 const passthroughSanitize = (html: string): string => html;
+
+// ---------------------------------------------------------------------------
+// Links open in a new tab (#591)
+// ---------------------------------------------------------------------------
+describe("renderMarkdown links (#591)", () => {
+	const doc = jsdomWindow.document;
+	const anchors = (html: string): HTMLAnchorElement[] => {
+		const t = doc.createElement("template");
+		t.innerHTML = html;
+		return [...t.content.querySelectorAll("a")] as HTMLAnchorElement[];
+	};
+	const expectNewTab = (a: HTMLAnchorElement) => {
+		expect(a.getAttribute("target")).toBe("_blank");
+		expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+	};
+
+	it("opens an external markdown link in a new tab after real sanitization", async () => {
+		const html = await renderMarkdown("see [docs](https://example.com/docs)", realSanitize, doc);
+		const [a] = anchors(html);
+		expect(a.getAttribute("href")).toBe("https://example.com/docs");
+		expectNewTab(a);
+	});
+
+	it("opens same-origin absolute and relative links in a new tab", async () => {
+		const html = await renderMarkdown(
+			"[thread](/line/abc) and [here](http://localhost:3001/#/mcp) and [frag](#top)",
+			realSanitize,
+			doc,
+		);
+		const links = anchors(html);
+		expect(links.map((a) => a.getAttribute("href"))).toEqual([
+			"/line/abc",
+			"http://localhost:3001/#/mcp",
+			"#top",
+		]);
+		for (const a of links) expectNewTab(a);
+	});
+
+	it("opens autolinks and raw HTML anchors in a new tab, overriding their target and rel", async () => {
+		const html = await renderMarkdown(
+			'<https://example.org> <a href="/x" target="_self" rel="opener">x</a>',
+			realSanitize,
+			doc,
+		);
+		const links = anchors(html);
+		expect(links).toHaveLength(2);
+		for (const a of links) expectNewTab(a);
+	});
+
+	it("rewrites links inside thinking blocks too", async () => {
+		const html = await renderMarkdown(
+			"<thinking>see [a](https://a.example)</thinking>",
+			realSanitize,
+			doc,
+		);
+		expectNewTab(anchors(html)[0]);
+	});
+
+	it("leaves HTML without links untouched and passes through without a DOM", () => {
+		expect(openLinksInNewTab("<p>plain</p>", doc)).toBe("<p>plain</p>");
+		expect(openLinksInNewTab('<a href="/x">x</a>', undefined)).toBe('<a href="/x">x</a>');
+	});
+});
 
 // ---------------------------------------------------------------------------
 // splitOnThinkingBlocks
