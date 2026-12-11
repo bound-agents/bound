@@ -1,9 +1,10 @@
 <script lang="ts">
 	import SubNavStrip from "../components/SubNavStrip.svelte";
+	import NetworkPolicyView from "./NetworkPolicyView.svelte";
 	import NetworkStatus from "./NetworkStatus.svelte";
 	import SettingsModelsView from "./SettingsModelsView.svelte";
 
-	export type NetworkSection = "topology" | "models";
+	export type NetworkSection = "topology" | "models" | "access";
 
 	interface Props {
 		section: NetworkSection;
@@ -19,6 +20,12 @@
 			desc: "Routes, roles, and aliases",
 			hash: "#/network/models",
 		},
+		{
+			id: "access",
+			label: "Access control",
+			desc: "Guest network policy",
+			hash: "#/network/access",
+		},
 	] as const;
 </script>
 
@@ -27,6 +34,8 @@
 	<div class="tab-content">
 		{#if section === "models"}
 			<SettingsModelsView embedded />
+		{:else if section === "access"}
+			<NetworkPolicyView embedded />
 		{:else}
 			<NetworkStatus embedded />
 		{/if}

@@ -3,8 +3,12 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { networkSchema } from "@bound/shared";
-import { applySandboxNetworkPolicy, resolveSandboxNetworkPolicy } from "../sandbox.js";
+import { networkSchema, sandboxConfigSchema } from "@bound/shared";
+import {
+	applySandboxNetworkPolicy,
+	resolveSandboxDistro,
+	resolveSandboxNetworkPolicy,
+} from "../sandbox.js";
 
 describe("resolveSandboxNetworkPolicy", () => {
 	it("allows the network when network.json is absent", () => {
@@ -37,6 +41,61 @@ describe("resolveSandboxNetworkPolicy", () => {
 				error as unknown as Parameters<typeof resolveSandboxNetworkPolicy>[0],
 			),
 		).toBe("deny");
+	});
+
+	it("never lets the host section loosen the replicated cluster policy (#590)", () => {
+		const off = { ok: true as const, value: networkSchema.parse({ jail: false }) };
+		const jailed = { status: "ok" as const, policy: { jail: true }, modified_at: "t" };
+		expect(resolveSandboxNetworkPolicy(off, jailed)).toBe("deny");
+		expect(resolveSandboxNetworkPolicy(undefined, jailed)).toBe("deny");
+		const listed = {
+			status: "ok" as const,
+			policy: { jail: false, allowed_hosts: ["a.example"] },
+			modified_at: "t",
+		};
+		expect(resolveSandboxNetworkPolicy(off, listed)).toEqual({ allowedHosts: ["a.example"] });
+		expect(resolveSandboxNetworkPolicy(off, { status: "invalid", modified_at: "t" })).toBe("deny");
+		expect(resolveSandboxNetworkPolicy(off, { status: "unset" })).toBe("allow");
+	});
+});
+
+describe("resolveSandboxDistro (#599)", () => {
+	const section = (value: unknown) => ({
+		ok: true as const,
+		value: sandboxConfigSchema.parse(value),
+	});
+
+	it("defaults an unconfigured host to alpine with offline fallback", () => {
+		expect(resolveSandboxDistro(undefined)).toEqual({
+			kind: "named",
+			name: "alpine",
+			offlineFallback: true,
+		});
+		expect(resolveSandboxDistro(section({}))).toEqual({
+			kind: "named",
+			name: "alpine",
+			offlineFallback: true,
+		});
+	});
+
+	it("maps named, builtin, and file distros", () => {
+		expect(resolveSandboxDistro(section({ distro: "debian", offline_fallback: false }))).toEqual({
+			kind: "named",
+			name: "debian",
+			offlineFallback: false,
+		});
+		expect(resolveSandboxDistro(section({ distro: "builtin" }))).toEqual({ kind: "builtin" });
+		expect(resolveSandboxDistro(section({ distro: { file: "root.erofs" } }))).toEqual({
+			kind: "file",
+			path: "root.erofs",
+		});
+	});
+
+	it("boots the embedded base system when the section is invalid", () => {
+		const invalid = { ok: false, error: { message: "bad", filename: "sandbox.json" } };
+		expect(
+			resolveSandboxDistro(invalid as unknown as Parameters<typeof resolveSandboxDistro>[0]),
+		).toEqual({ kind: "builtin" });
 	});
 });
 

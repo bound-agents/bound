@@ -78,7 +78,11 @@ import { timePhase, timeStep } from "./phase-timing.js";
 import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
 import { createDaemonRolloverNoticeWatcher } from "./rollover-notice.js";
-import { applySandboxNetworkPolicy, initSandbox } from "./sandbox.js";
+import {
+	applySandboxNetworkPolicy,
+	initSandbox,
+	subscribeClusterNetworkPolicy,
+} from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
 import { initSync } from "./sync.js";
@@ -833,6 +837,24 @@ async function bootNode(
 	});
 	// Unregistered before the MCP disconnect so a late reload cannot reconnect.
 	stack.defer(unregisterSighup);
+
+	// #590: a replicated cluster network policy write (local or synced) re-applies
+	// the merged guest network policy to the running executor without a restart.
+	const networkPolicyQueue = createSerializedReloadQueue(
+		() => applySandboxNetworkPolicy(appContext, sandbox),
+		(error) => {
+			appContext.logger.error("[sandbox] cluster network policy apply failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		},
+	);
+	const unsubscribeNetworkPolicy = subscribeClusterNetworkPolicy(appContext.eventBus, () => {
+		void networkPolicyQueue.request();
+	});
+	stack.defer(async () => {
+		unsubscribeNetworkPolicy();
+		await networkPolicyQueue.idle();
+	});
 
 	// Phase 8: Sync loop, pruning
 	const syncResult = await timePhase(appContext.logger, "sync", () =>

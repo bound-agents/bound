@@ -54,6 +54,7 @@ describe("unified config.{js,json}", () => {
 			"allowlist",
 			"models",
 			"network",
+			"sandbox",
 			"platforms",
 			"sync",
 			"keyring",

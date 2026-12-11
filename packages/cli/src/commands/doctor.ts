@@ -282,6 +282,7 @@ const OPTIONAL_CONFIG_KEYS = [
 	"mcp",
 	"platforms",
 	"network",
+	"sandbox",
 	"memory",
 	"service",
 ] as const;

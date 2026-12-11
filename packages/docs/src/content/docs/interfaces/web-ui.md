@@ -63,9 +63,10 @@ the [security guidance](/bound/concepts/security-boundaries/) before enabling it
 
 ## Network
 
-**Purpose:** Inspect the multi-host cluster and manage cluster-wide model routing.
+**Purpose:** Inspect the multi-host cluster, manage cluster-wide model routing, and set the
+cluster's sandbox network policy.
 
-**Contains:** Two sections:
+**Contains:** Three sections:
 
 ### Topology
 
@@ -92,6 +93,15 @@ provider and host with sign-in and re-authentication controls.
 
 Route health is reported by the host that serves each route and is display-only. Route order,
 enabled routes, fallback policies, and alias mappings synchronize across the cluster.
+
+### Access control
+
+Sets the cluster-wide network policy for every host's `bms_bash` guest: **Host network**,
+**Allowed hosts only** (one host name or `*.` wildcard per line), or **Jail (loopback only)**.
+**Save cluster policy** replicates it to every host and applies it without a restart; **Clear**
+removes it. Above the form, the view shows the cluster policy, this host's own `network` config
+section, and the policy this host's guest boots with. A host's `network` section can narrow the
+cluster policy and cannot widen it; see [`network.policy`](/bound/reference/configuration/#networkpolicy).
 
 **Related documentation:** [State, consistency, and multi-host
 operation](/bound/concepts/sync/) explains replication and relay. [Inference and model

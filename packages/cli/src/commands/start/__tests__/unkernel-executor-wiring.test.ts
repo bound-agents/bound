@@ -22,7 +22,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MCPClient, Tool } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema, loadOptionalConfigs } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	loadOptionalConfigs,
+	setClusterNetworkPolicy,
+} from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import {
@@ -38,7 +43,11 @@ import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { reloadConfigs } from "../../../sighup.js";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { reconnectResolvedMcpServer, reloadMcpServers } from "../mcp.js";
-import { applySandboxNetworkPolicy, initSandbox } from "../sandbox.js";
+import {
+	applySandboxNetworkPolicy,
+	initSandbox,
+	subscribeClusterNetworkPolicy,
+} from "../sandbox.js";
 
 const openDbs: Database[] = [];
 const executors: UnkernelExecutor[] = [];
@@ -87,7 +96,11 @@ function makeAppContext(db: Database, infos: string[] = []): AppContext {
 		hostName: "test-host",
 		siteId: "test-site-id",
 		config: {},
-		optionalConfig: { sync: { ok: true, value: {} } },
+		// Hermetic: the embedded base system, never a downloaded distro image.
+		optionalConfig: {
+			sync: { ok: true, value: {} },
+			sandbox: { ok: true, value: { distro: "builtin", offline_fallback: true } },
+		},
 	} as unknown as AppContext;
 }
 
@@ -437,6 +450,40 @@ describe("initSandbox network policy (#465)", () => {
 
 		// No sandbox (init failed): a no-op.
 		await applySandboxNetworkPolicy(appContext, null);
+	});
+
+	it("a replicated cluster jail overrides a host jail-off and reaches the live executor (#590)", async () => {
+		const db = makeDb();
+		const appContext = withNetwork(makeAppContext(db), { jail: false });
+		const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
+		if (sandbox) executors.push(sandbox.executor);
+		expect(sandbox?.executor.network).toBe("allow");
+
+		const requests: number[] = [];
+		const unsubscribe = subscribeClusterNetworkPolicy(appContext.eventBus, () => {
+			requests.push(1);
+		});
+		setClusterNetworkPolicy(db, { jail: true }, "test-site-id");
+		appContext.eventBus.emit("changelog:written", {
+			hlc: "h",
+			tableName: "cluster_config",
+			siteId: "test-site-id",
+		});
+		appContext.eventBus.emit("changelog:written", {
+			hlc: "h",
+			tableName: "messages",
+			siteId: "test-site-id",
+		});
+		expect(requests).toHaveLength(1);
+		unsubscribe();
+
+		await applySandboxNetworkPolicy(appContext, sandbox);
+		expect(sandbox?.executor.network).toBe("deny");
+
+		setClusterNetworkPolicy(db, { jail: false, allowed_hosts: ["*.example.com"] }, "test-site-id");
+		withNetwork(appContext, { jail: false, allowed_hosts: ["api.example.com", "other.org"] });
+		await applySandboxNetworkPolicy(appContext, sandbox);
+		expect(sandbox?.executor.network).toEqual({ allowedHosts: ["api.example.com"] });
 	});
 
 	it("rejects the unenforced HTTP policy keys at load and fails closed across reloadConfigs (#543)", async () => {

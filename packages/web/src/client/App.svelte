@@ -61,7 +61,7 @@
 	};
 
 	const TIMETABLE_SECTIONS = ["tasks", "webhooks", "rss", "prechecks"] as const;
-	const NETWORK_SECTIONS = ["topology", "models"] as const;
+	const NETWORK_SECTIONS = ["topology", "models", "access"] as const;
 	const INTERCHANGES_SECTIONS = ["mcp", "connectors", "credentials"] as const;
 	const DEPOT_SECTIONS = ["persona", "skills", "memory", "files"] as const;
 

@@ -6,6 +6,7 @@ export * from "./build-info.js";
 export * from "./builtin-mcp.js";
 export * from "./cluster-mcp.js";
 export * from "./cluster-mcp-bms.js";
+export * from "./cluster-network-policy.js";
 export * from "./cmd-analysis.js";
 export * from "./code-intel.js";
 export * from "./config-schemas.js";

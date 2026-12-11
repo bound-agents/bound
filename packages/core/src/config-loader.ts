@@ -9,6 +9,7 @@ import type {
 	NetworkConfig,
 	PlatformsConfig,
 	PskConfig,
+	SandboxConfig,
 	ServiceConfig,
 	UnifiedConfigSection,
 } from "@bound/shared";
@@ -25,6 +26,7 @@ import {
 	type Result,
 	relaySchema,
 	type SyncConfig,
+	sandboxConfigSchema,
 	serviceConfigSchema,
 	syncSchema,
 	UNIFIED_CONFIG_SECTIONS,
@@ -169,6 +171,7 @@ export type RequiredConfig = {
 /** Validated value type for each optional config file, keyed by basename. */
 interface OptionalConfigValues {
 	network: NetworkConfig;
+	sandbox: SandboxConfig;
 	platforms: PlatformsConfig;
 	sync: SyncConfig;
 	keyring: KeyringConfig;
@@ -593,6 +596,7 @@ export async function loadOptionalConfigs(configDir: string): Promise<OptionalCo
 	}) => loadOptionalConfig(configs, configDir, entry.key, entry.schema);
 
 	await load({ key: "network", schema: networkSchema });
+	await load({ key: "sandbox", schema: sandboxConfigSchema });
 	await load({ key: "platforms", schema: platformsSchema });
 	await load({ key: "sync", schema: syncSchema });
 	await load({ key: "keyring", schema: keyringSchema });

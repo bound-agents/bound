@@ -14,7 +14,8 @@ import {
 	updateHostMCPInfo,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import type { CommandDefinition, UnkernelNetworkPolicy } from "@bound/sandbox";
+import { type ClusterNetworkPolicyState, getClusterNetworkPolicy } from "@bound/core";
+import type { CommandDefinition, UnkernelDistroSpec, UnkernelNetworkPolicy } from "@bound/sandbox";
 import {
 	type ClusterFsResult,
 	checkUnkernelSupport,
@@ -23,7 +24,12 @@ import {
 	hydrateWorkspace,
 	sameUnkernelNetworkPolicy,
 } from "@bound/sandbox";
-import { formatError } from "@bound/shared";
+import {
+	DEFAULT_SANDBOX_DISTRO,
+	formatError,
+	mergeNetworkPolicies,
+	type NetworkPolicyLayer,
+} from "@bound/shared";
 import { timeStepAsync } from "./phase-timing.js";
 
 export interface SandboxResult {
@@ -126,16 +132,33 @@ export async function initSandbox(
 		// JSPI; without it the sandbox still comes up (VFS tools keep working) and
 		// every bms_bash call fails with UnkernelUnsupportedError.
 		const support = checkUnkernelSupport();
-		const network = resolveSandboxNetworkPolicy(appContext.optionalConfig.network);
+		const network = resolveSandboxNetworkPolicy(
+			appContext.optionalConfig.network,
+			readClusterNetworkPolicy(appContext),
+		);
+		const distro = resolveSandboxDistro(appContext.optionalConfig.sandbox);
+		if (appContext.optionalConfig.sandbox?.ok === false) {
+			appContext.logger.warn(
+				"[sandbox] sandbox config is invalid; the guest boots the embedded base system",
+				{ error: appContext.optionalConfig.sandbox.error.message },
+			);
+		}
 		sandbox = await createSandbox({
 			clusterFs,
 			commandDefinitions: allDefinitions,
 			commandContext,
-			unkernel: { network, readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs } },
+			unkernel: {
+				network,
+				distro,
+				readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs },
+			},
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
 		if (support.supported) {
-			appContext.logger.info("[sandbox] Sandbox ready (executor: unkernel)", { network });
+			appContext.logger.info("[sandbox] Sandbox ready (executor: unkernel)", {
+				network,
+				distro: describeDistro(distro),
+			});
 		} else {
 			appContext.logger.warn(
 				"[sandbox] WebAssembly JSPI unavailable: bms_bash commands will fail until Bound runs on a JSPI-capable runtime",
@@ -151,33 +174,98 @@ export async function initSandbox(
 
 /**
  * Re-apply the bms_bash guest's network policy from the current
- * `appContext.optionalConfig.network` (after a SIGHUP reload). A warm VM booted
- * under the old policy is stopped so the next command boots under the new one.
+ * `appContext.optionalConfig.network` (after a SIGHUP reload) merged with the
+ * replicated cluster policy (after a `cluster_config` write, local or synced).
+ * A warm VM booted under the old policy is stopped so the next command boots
+ * under the new one.
  */
 export async function applySandboxNetworkPolicy(
 	appContext: AppContext,
 	sandbox: SandboxResult["sandbox"],
 ): Promise<void> {
 	if (!sandbox) return;
-	const network = resolveSandboxNetworkPolicy(appContext.optionalConfig.network);
+	const network = resolveSandboxNetworkPolicy(
+		appContext.optionalConfig.network,
+		readClusterNetworkPolicy(appContext),
+	);
 	if (sameUnkernelNetworkPolicy(sandbox.executor.network, network)) return;
 	await sandbox.executor.setNetwork(network);
 	appContext.logger.info("[sandbox] Network policy changed on reload", { network });
 }
 
 /**
- * The bms_bash guest's network policy from `network.json`. The jail is
- * opt-in: no file, or `jail` unset/false, gives the guest network access.
- * `allowed_hosts` narrows that access to the listed host names (#551).
- * A present-but-invalid file fails closed to `"deny"`, since the operator
- * may have meant to turn the jail on.
+ * Subscribe `request` to `cluster_config` writes (local and replicated both
+ * emit `changelog:written`), so a cluster network policy change reaches the
+ * running executor without a restart. Returns the unsubscribe.
+ */
+export function subscribeClusterNetworkPolicy(
+	eventBus: AppContext["eventBus"],
+	request: () => void,
+): () => void {
+	const listener = (event: { tableName: string }): void => {
+		if (event.tableName === "cluster_config") request();
+	};
+	eventBus.on("changelog:written", listener);
+	return () => eventBus.off("changelog:written", listener);
+}
+
+/** The cluster policy row, read fail-closed: a read error counts as invalid. */
+function readClusterNetworkPolicy(appContext: AppContext): ClusterNetworkPolicyState {
+	try {
+		return getClusterNetworkPolicy(appContext.db);
+	} catch {
+		return { status: "invalid", modified_at: "" };
+	}
+}
+
+/** A host `network` section as one merge layer: absent, invalid, or parsed. */
+function hostNetworkPolicyLayer(
+	result: AppContext["optionalConfig"]["network"],
+): NetworkPolicyLayer {
+	if (!result) return null;
+	return result.ok ? result.value : "invalid";
+}
+
+/** The replicated cluster policy as one merge layer. */
+function clusterNetworkPolicyLayer(state: ClusterNetworkPolicyState): NetworkPolicyLayer {
+	if (state.status === "unset") return null;
+	return state.status === "ok" ? state.policy : "invalid";
+}
+
+/**
+ * The bms_bash guest's network policy: the replicated cluster base (#590)
+ * narrowed by this host's `network` section. The jail is opt-in: neither layer
+ * set gives the guest network access. `allowed_hosts` narrows that access to
+ * the listed host names (#551). A host layer can only add restrictions; a
+ * present-but-invalid layer fails closed to `"deny"`, since the operator may
+ * have meant to turn the jail on.
  */
 export function resolveSandboxNetworkPolicy(
 	result: AppContext["optionalConfig"]["network"],
+	cluster: ClusterNetworkPolicyState = { status: "unset" },
 ): UnkernelNetworkPolicy {
-	if (!result) return "allow";
-	if (!result.ok) return "deny";
-	if (result.value.jail) return "deny";
-	if (result.value.allowed_hosts) return { allowedHosts: result.value.allowed_hosts };
-	return "allow";
+	return mergeNetworkPolicies(clusterNetworkPolicyLayer(cluster), hostNetworkPolicyLayer(result));
+}
+
+/**
+ * The guest root filesystem from the `sandbox` config section (#599). Unset
+ * boots the default named distro with offline fallback, so an online host
+ * gets CA certificates and a working userland while an offline host boots the
+ * embedded base system. An invalid section boots the embedded base system.
+ */
+export function resolveSandboxDistro(
+	result: AppContext["optionalConfig"]["sandbox"],
+): UnkernelDistroSpec {
+	if (!result) return { kind: "named", name: DEFAULT_SANDBOX_DISTRO, offlineFallback: true };
+	if (!result.ok) return { kind: "builtin" };
+	const { distro, offline_fallback } = result.value;
+	if (distro === "builtin") return { kind: "builtin" };
+	if (typeof distro === "object") return { kind: "file", path: distro.file };
+	return { kind: "named", name: distro, offlineFallback: offline_fallback };
+}
+
+function describeDistro(spec: UnkernelDistroSpec): string {
+	if (spec.kind === "builtin") return "builtin";
+	if (spec.kind === "file") return `file:${spec.path}`;
+	return spec.offlineFallback ? `${spec.name} (offline fallback)` : spec.name;
 }

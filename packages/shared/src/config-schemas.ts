@@ -584,7 +584,7 @@ function unsupportedNetworkKey(key: (typeof UNSUPPORTED_NETWORK_KEYS)[number]) {
 const ALLOWED_HOST_PATTERN =
 	/^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$/i;
 
-const allowedHostSchema = z
+export const allowedHostSchema = z
 	.string()
 	.max(253)
 	.regex(ALLOWED_HOST_PATTERN, {
@@ -626,6 +626,41 @@ export const networkSchema = z
 	);
 
 export type NetworkConfig = z.infer<typeof networkSchema>;
+
+/**
+ * Root filesystem names `sandbox.distro` accepts: an unkernel release image
+ * (`alpine`, `debian`) or the embedded BusyBox base system (`builtin`).
+ */
+export const SANDBOX_DISTRO_NAMES = ["alpine", "debian", "builtin"] as const;
+
+/** The root filesystem a host boots when `sandbox.distro` is unset. */
+export const DEFAULT_SANDBOX_DISTRO = "alpine" as const;
+
+/**
+ * `sandbox.distro`: a named root filesystem, or `{ file }` naming a local
+ * read-only erofs/ext4 image labelled `kwroot`.
+ */
+export const sandboxDistroSchema = z.union([
+	z.enum(SANDBOX_DISTRO_NAMES),
+	z.strictObject({ file: z.string().min(1) }),
+]);
+
+export type SandboxDistroConfig = z.infer<typeof sandboxDistroSchema>;
+
+/**
+ * Settings for the bms_bash sandbox guest. `distro` selects its root
+ * filesystem (default `alpine`); `offline_fallback` (default `true`) boots the
+ * embedded base system when a named image cannot be downloaded and nothing
+ * usable is cached.
+ */
+export const sandboxConfigSchema = z
+	.object({
+		distro: sandboxDistroSchema.default(DEFAULT_SANDBOX_DISTRO),
+		offline_fallback: z.boolean().default(true),
+	})
+	.strict();
+
+export type SandboxConfig = z.infer<typeof sandboxConfigSchema>;
 
 const connectorConfigSchema = z
 	.object({
@@ -1064,6 +1099,7 @@ export const configSchemaMap = {
 	"allowlist.json": allowlistSchema,
 	"model_backends.json": modelBackendsSchema,
 	"network.json": networkSchema,
+	"sandbox.json": sandboxConfigSchema,
 	"platforms.json": platformsSchema,
 	"sync.json": syncSchema,
 	"keyring.json": keyringSchema,
@@ -1082,6 +1118,7 @@ export const UNIFIED_CONFIG_SECTIONS = {
 	allowlist: "allowlist",
 	models: "model_backends",
 	network: "network",
+	sandbox: "sandbox",
 	platforms: "platforms",
 	sync: "sync",
 	keyring: "keyring",
@@ -1104,6 +1141,7 @@ export const unifiedConfigSchema = z
 		allowlist: allowlistSchema.optional(),
 		models: modelBackendsSchema.optional(),
 		network: networkSchema.optional(),
+		sandbox: sandboxConfigSchema.optional(),
 		platforms: platformsSchema.optional(),
 		sync: syncSchema.optional(),
 		keyring: keyringSchema.optional(),

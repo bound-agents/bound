@@ -731,6 +731,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				if (client.isParked()) return "idle";
 				return client.isConnected() ? "connected" : "disconnected";
 			},
+			// #590: this host's live `network` section beside the replicated cluster policy.
+			hostNetworkConfig: () => {
+				const network = appContext.optionalConfig.network;
+				if (!network) return null;
+				return network.ok ? network.value : "invalid";
+			},
 			// Settings › Models / model picker: read peers' own route-health snapshots.
 			relayRouteHealth: createRouteHealthRelay(appContext),
 			logger: appContext.logger,

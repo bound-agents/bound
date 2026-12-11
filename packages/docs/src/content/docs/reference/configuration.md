@@ -326,6 +326,35 @@ field. Remove them and choose `jail`, `allowed_hosts`, or neither. If the `netwo
 present at startup or on reload but fails validation, Bound fails closed and boots the `bms_bash`
 guest without network access.
 
+This section applies on top of the cluster-wide [`network.policy`](#networkpolicy). It can only
+add restrictions: `jail: true` here jails this host's guest, and `allowed_hosts` here narrows the
+cluster's list to the names both lists admit. It cannot reopen a network the cluster policy jails
+or reach a host the cluster list leaves out.
+
+---
+
+## `sandbox.js` / `sandbox.json`
+
+Root filesystem for the `bms_bash` guest.
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `distro` | `"alpine"` \| `"debian"` \| `"builtin"` \| `{ "file": string }` | `"alpine"` | `alpine` or `debian` downloads that image from the unkernel release once, checks its SHA-256, and reuses the cached copy. `builtin` boots the BusyBox base system embedded in Bound, which needs no download but has no CA certificates. `{ "file": path }` boots a local read-only erofs or ext4 image labelled `kwroot`. |
+| `offline_fallback` | bool | `true` | For `alpine` and `debian`: when the image cannot be downloaded because the network is unreachable and no cached copy exists, boot the embedded base system instead of failing every `bms_bash` command. A checksum mismatch always fails. |
+
+```json
+{
+  "sandbox": {
+    "distro": "debian",
+    "offline_fallback": false
+  }
+}
+```
+
+With no `sandbox` section, the guest boots `alpine` with offline fallback. If the section is
+present but fails validation, the guest boots the embedded base system. Changing this section
+takes effect after a restart.
+
 ---
 
 ## `platforms.js` / `platforms.json`
@@ -571,6 +600,29 @@ Connector account names change on the platform.
 The name is trimmed, must be 1 to 64 characters, and must not contain newlines or other control
 characters. Set it with `boundctl set-agent-name <name>` or `POST /api/agent-name`; clear it with
 `boundctl set-agent-name --clear` or by posting `null` or an empty string.
+
+### `network.policy`
+
+`network.policy` is the replicated, cluster-wide base network policy for every host's `bms_bash`
+guest. It takes the same `jail` and `allowed_hosts` fields as the [`network`
+section](#networkjs--networkjson), with the same validation. Each host's own `network` section can
+only narrow it:
+
+| Cluster policy | Host `network` section | This host's guest |
+|----------------|------------------------|-------------------|
+| unset or `jail: false` | unset or `jail: false` | host network |
+| any | `jail: true` | no network |
+| `jail: true` | any | no network |
+| `allowed_hosts` | unset or `jail: false` | the cluster's list |
+| unset or `jail: false` | `allowed_hosts` | the host's list |
+| `allowed_hosts` | `allowed_hosts` | names both lists admit; no network when none |
+
+A stored policy that fails validation denies network access on every host. A change reaches every
+host's running guest without a restart; a warm guest finishes its current command and the next
+command boots under the new policy. Set it from the web UI's **Network › Access control** view or
+with `PUT /api/network-policy` (body `{ "jail": bool, "allowed_hosts"?: string[] }`); clear it
+with `DELETE /api/network-policy`. `GET /api/network-policy` returns the cluster policy, this
+host's `network` section, and the policy the guest boots with on this host.
 
 ### `routing.model_roles`
 

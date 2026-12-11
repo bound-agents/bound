@@ -210,8 +210,8 @@ describe("App hash router", () => {
 		}
 	});
 
-	it("routes /network and /network/models to the Network tab", async () => {
-		for (const hash of ["#/network", "#/network/models"]) {
+	it("routes /network and its sections to the Network tab", async () => {
+		for (const hash of ["#/network", "#/network/models", "#/network/access"]) {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("03 Network");
 		}

@@ -25,6 +25,7 @@ import { createMcpElicitationsRoutes, type McpElicitationRouteBroker } from "./m
 import { createMemoryRoutes } from "./memory";
 import { createMessagesRoutes } from "./messages";
 import { type BackendPricing, createMetricsRoutes } from "./metrics.js";
+import { createNetworkPolicyRoutes, type HostNetworkConfigGetter } from "./network-policy";
 import { createOauthMcpRoutes, type OauthMcpResolverBridge } from "./oauth-mcp";
 import { createOAuthProvidersRoutes, type OAuthProvidersDeps } from "./oauth-providers";
 import { createPersonaRoutes } from "./persona";
@@ -170,6 +171,11 @@ export interface RoutesConfig {
 	/** Live connection state of a BMS-jailed MCP server on this host (#467). */
 	mcpBmsConnection?: import("./mcp-bms").McpBmsConnectionProbe;
 	/**
+	 * This host's live `network` config section (#590), shown beside the
+	 * replicated cluster policy at `/api/network-policy`. Absent -> unset.
+	 */
+	hostNetworkConfig?: HostNetworkConfigGetter;
+	/**
 	 * Daemon self-control (#532): drained supervised restart and local-build
 	 * rollover, backing loopback-only `/api/daemon`. Absent -> every route is a 503.
 	 */
@@ -282,6 +288,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		skills: createSkillsRoutes(db),
 		metrics: createMetricsRoutes(db, backendPricing),
 		sandbox: createSandboxRoutes(clusterFs ?? null),
+		networkPolicy: createNetworkPolicyRoutes(db, config.hostNetworkConfig),
 		persona: createPersonaRoutes(db),
 		agentName: createAgentNameRoutes(db),
 		rollout: createRolloutRoutes(db, topologyRole === "hub" ? siteId : (config.hubSiteId ?? null)),
@@ -336,6 +343,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/skills", routes.skills)
 		.route("/api/metrics", routes.metrics)
 		.route("/api/sandbox", routes.sandbox)
+		.route("/api/network-policy", routes.networkPolicy)
 		.route("/api/persona", routes.persona)
 		.route("/api/agent-name", routes.agentName)
 		.route("/api/rollout", routes.rollout)
