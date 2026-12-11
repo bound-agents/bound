@@ -6,4 +6,5 @@ export * from "./phase-spans";
 export * from "./retry-policy";
 export * from "./silence-timeout";
 export * from "./stream-parser";
+export * from "./tool-precommit";
 export * from "./types";

@@ -32,6 +32,55 @@ function tracer() {
 	return trace.getTracer("bound.loop");
 }
 
+/** A loop phase span opened now and ended later by its owner. */
+export interface OpenLoopPhase {
+	span: Span;
+	/** Run `fn` with the phase span (and phase accounting) active. */
+	run<T>(fn: (span: Span) => Promise<T> | T): Promise<T>;
+	/** Record the outcome and end the span; only the first call counts. */
+	end(error?: unknown): void;
+}
+
+/**
+ * Open one loop phase as a child span of the active span (normally
+ * `loop.turn`) without binding its lifetime to a single call. Work run through
+ * `run()` parents under the phase. Used when a phase starts before the step
+ * that finishes it, e.g. tool execution precommitted while the model streams.
+ */
+export function openLoopPhase(name: string, attributes?: Attributes): OpenLoopPhase {
+	const parent = context.active();
+	const span = tracer().startSpan(name, attributes ? { attributes } : undefined, parent);
+	const phase: ActivePhase = { span, parent, detachedWaitMs: 0 };
+	const phaseContext = trace.setSpan(parent, span).setValue(ACTIVE_PHASE, phase);
+	const startedAt = performance.now();
+	let ended = false;
+	return {
+		span,
+		async run<T>(fn: (span: Span) => Promise<T> | T): Promise<T> {
+			return context.with(phaseContext, () => fn(span));
+		},
+		end(error?: unknown) {
+			if (ended) return;
+			ended = true;
+			if (error !== undefined) {
+				const err = error instanceof Error ? error : new Error(String(error));
+				span.recordException(err);
+				span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+			} else {
+				span.setStatus({ code: SpanStatusCode.OK });
+			}
+			if (phase.detachedWaitMs > 0) {
+				span.setAttribute(PHASE_DETACHED_WAIT_ATTRIBUTE, phase.detachedWaitMs);
+				span.setAttribute(
+					PHASE_SELF_TIME_ATTRIBUTE,
+					Math.max(0, performance.now() - startedAt - phase.detachedWaitMs),
+				);
+			}
+			span.end();
+		},
+	};
+}
+
 /**
  * Run one loop phase inside a child span of the active span (normally
  * `loop.turn`). The span is active while `fn` runs, so nested work parents
@@ -42,31 +91,14 @@ export async function traceLoopPhase<T>(
 	fn: (span: Span) => Promise<T> | T,
 	attributes?: Attributes,
 ): Promise<T> {
-	const parent = context.active();
-	const span = tracer().startSpan(name, attributes ? { attributes } : undefined, parent);
-	const phase: ActivePhase = { span, parent, detachedWaitMs: 0 };
-	const startedAt = performance.now();
+	const phase = openLoopPhase(name, attributes);
 	try {
-		const value = await context.with(
-			trace.setSpan(parent, span).setValue(ACTIVE_PHASE, phase),
-			() => fn(span),
-		);
-		span.setStatus({ code: SpanStatusCode.OK });
+		const value = await phase.run(fn);
+		phase.end();
 		return value;
 	} catch (error) {
-		const err = error instanceof Error ? error : new Error(String(error));
-		span.recordException(err);
-		span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+		phase.end(error);
 		throw error;
-	} finally {
-		if (phase.detachedWaitMs > 0) {
-			span.setAttribute(PHASE_DETACHED_WAIT_ATTRIBUTE, phase.detachedWaitMs);
-			span.setAttribute(
-				PHASE_SELF_TIME_ATTRIBUTE,
-				Math.max(0, performance.now() - startedAt - phase.detachedWaitMs),
-			);
-		}
-		span.end();
 	}
 }
 

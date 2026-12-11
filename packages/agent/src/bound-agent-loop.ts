@@ -93,6 +93,7 @@ import {
 	getResolvedRouteId,
 	insertThreadMessage,
 	parseContentBlocks,
+	resolveToolAnnotations,
 	serializeAssistantText,
 } from "./agent-loop-utils";
 import { applyActualUsageToContextDebug } from "./context-assembly";
@@ -371,6 +372,21 @@ export function classifyEmptyTurn(
 	if (parsed.finishReason) return "provider_empty_completion";
 	return "stream_ended_without_completion";
 }
+
+/** Everything one tool dispatch can return before relay waits and client-tool handling. */
+type ToolDispatchResult =
+	| {
+			content: string;
+			exitCode: number;
+			mcpApp?: McpAppBinding;
+			metadata?: Record<string, unknown>;
+	  }
+	| RelayToolCallRequest
+	| ClientToolCallRequest
+	| DeferredToolResult;
+
+/** A precommitted `think` call: no dispatch happens, the round answers it inline. */
+const THINK_PRECOMMIT = Symbol("think-precommit");
 
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
@@ -2730,6 +2746,53 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return containsRoutingSuggestion(result.content) ? "routing" : "generic";
 	}
 
+	/**
+	 * Tool precommit (#604): a read-only registry tool starts dispatching as soon
+	 * as its request finishes streaming. Only calls whose resolved annotations
+	 * say `readOnly: true` qualify: an abort, stream error, or refusal retry ends
+	 * the attempt without a tool round, so a precommitted call may never get
+	 * tool_call / tool_result rows and a refusal substitute may issue it again.
+	 * Both are harmless only for a call with no side effects. Client tools
+	 * (their dispatch is enqueued after persistence), backgrounded calls (the
+	 * runner outlives the turn), and unknown tools wait for the post-stream round.
+	 */
+	protected override isToolCallPrecommittable(
+		call: ParsedToolCall,
+		frame: BoundPreparedFrame,
+	): boolean {
+		if (call.name === "think" && frame.resolution.thinkingTool) return true;
+		const registry = this.config.toolRegistry;
+		const tool = registry?.get(call.name);
+		if (!registry || !tool || tool.kind === "client") return false;
+		if (call.input.background === true) return false;
+		return resolveToolAnnotations(registry, call.name, call.input).readOnly === true;
+	}
+
+	protected override startPrecommittedToolCall(
+		call: ParsedToolCall,
+		frame: BoundPreparedFrame,
+	): Promise<unknown> {
+		if (call.name === "think" && frame.resolution.thinkingTool) {
+			return Promise.resolve(THINK_PRECOMMIT);
+		}
+		return this.raceToolAgainstAbort(this.executeToolCall(call, context.active()), call.name);
+	}
+
+	/**
+	 * A relay request, client request, or deferred placeholder needs the
+	 * post-stream round (relay wait, client enqueue) before the next call may
+	 * start, or execution order would differ from the sequential round.
+	 */
+	protected override haltToolPrecommitAfter(value: unknown): boolean {
+		if (value === THINK_PRECOMMIT) return false;
+		const dispatch = value as ToolDispatchResult;
+		return (
+			"outboxEntryId" in dispatch ||
+			isClientToolCallRequest(dispatch) ||
+			isDeferredToolResult(dispatch)
+		);
+	}
+
 	protected override async executeToolRoundTrip(
 		parsed: ParsedResponse,
 		_frame: BoundPreparedFrame,
@@ -2740,7 +2803,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const deferred: LoopToolExecutionBatch["deferred"] = [];
 
 		for (const toolCall of parsed.toolCalls) {
+			// Claim a precommitted dispatch (#604) before anything else so an
+			// executed call is never left unclaimed, then execute in order.
+			const precommitted = this.takePrecommittedToolCall(toolCall);
 			if (toolCall.name === "think" && _frame.resolution.thinkingTool) {
+				if (precommitted) await precommitted;
 				this.toolCallsMade++;
 				results.push({
 					toolCall,
@@ -2778,10 +2845,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// never stays held forever.
 				const MAX_RELAY_RETRIES = 1;
 				let retryAttempt = 0;
-				let dispatchResult = await this.raceToolAgainstAbort(
-					this.executeToolCall(toolCall, context.active()),
-					toolCall.name,
-				);
+				const precommitOutcome = precommitted ? await precommitted : undefined;
+				if (precommitOutcome?.status === "failed") throw precommitOutcome.error;
+				let dispatchResult =
+					precommitOutcome?.status === "executed"
+						? (precommitOutcome.value as ToolDispatchResult)
+						: await this.raceToolAgainstAbort(
+								this.executeToolCall(toolCall, context.active()),
+								toolCall.name,
+							);
 				for (;;) {
 					if ("outboxEntryId" in dispatchResult) {
 						const relayRequest = dispatchResult;
@@ -3884,17 +3956,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private async executeToolCall(
 		toolCall: ParsedToolCall,
 		parentCtx?: Context,
-	): Promise<
-		| {
-				content: string;
-				exitCode: number;
-				mcpApp?: McpAppBinding;
-				metadata?: Record<string, unknown>;
-		  }
-		| RelayToolCallRequest
-		| ClientToolCallRequest
-		| DeferredToolResult
-	> {
+	): Promise<ToolDispatchResult> {
 		// Registry-based dispatch (new path)
 		if (this.config.toolRegistry) {
 			const tool = this.config.toolRegistry.get(toolCall.name);

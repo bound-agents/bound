@@ -21,7 +21,7 @@ import {
 	toolErrorSignature,
 	truncateForNudge,
 } from "./loop-guards";
-import { traceLoopPhase } from "./phase-spans";
+import { type OpenLoopPhase, openLoopPhase, traceLoopPhase } from "./phase-spans";
 import { withSilenceTimeout } from "./silence-timeout";
 import {
 	hasUnparseableArgs,
@@ -29,6 +29,7 @@ import {
 	type ParsedToolCall,
 	parseResponseChunks,
 } from "./stream-parser";
+import { ToolCallPrecommitter, type ToolPrecommitOutcome } from "./tool-precommit";
 import {
 	type AgentLoopConfig,
 	type AgentLoopResult,
@@ -279,6 +280,15 @@ export abstract class ModularAgentLoop {
 	 * would replay it. Terminal handling salvages the partial instead.
 	 */
 	protected modelCallDeliveredOutput = false;
+
+	/**
+	 * The current turn's tool precommitter (#604): created when a model call
+	 * opens, fed every delivered chunk, and closed when the turn ends. Null
+	 * outside a turn.
+	 */
+	protected toolPrecommit: ToolCallPrecommitter | null = null;
+	/** The turn's `loop.tool_execute` phase, opened early by the first precommitted call. */
+	private toolPrecommitPhase: OpenLoopPhase | null = null;
 
 	protected readonly guardThresholds: LoopGuardThresholds;
 
@@ -663,6 +673,10 @@ export abstract class ModularAgentLoop {
 					turnSpan,
 				}),
 			};
+		} finally {
+			// Every precommitted dispatch settles before the turn hands control back
+			// (an abort-released dispatch counts as settled; see close()).
+			await this.closeToolPrecommit();
 		}
 	}
 
@@ -852,6 +866,7 @@ export abstract class ModularAgentLoop {
 		const chunks: StreamChunk[] = [];
 		let attempt = 0;
 		this.modelCallDeliveredOutput = false;
+		this.toolPrecommit = this.createToolPrecommitter(frame, _turn);
 		for (;;) {
 			const requestSpan = trace.getTracer("bound.loop").startSpan(
 				"llm.request",
@@ -883,7 +898,10 @@ export abstract class ModularAgentLoop {
 					if (firstChunkAt === null) firstChunkAt = performance.now();
 					chunkCount++;
 					if (this.shouldAbort()) break;
-					if (this.shouldYield()) {
+					// A queued message never preempts a tool round the model already
+					// started: once a call was precommitted, the stream runs to its end
+					// and the host yields after the round persists.
+					if (this.shouldYield() && !this.toolPrecommit?.hasPending()) {
 						this.onModelStreamYield(frame, _turn, attempt);
 						this.aborted = true;
 						break;
@@ -896,7 +914,11 @@ export abstract class ModularAgentLoop {
 					this.modelCallDeliveredOutput = true;
 					this.loopConfig.onStreamChunk?.(chunk);
 					chunks.push(chunk);
+					// Observed only after delivery: a delivered call is never retried,
+					// so a precommitted tool can't be replayed by a second stream.
+					this.toolPrecommit?.observe(chunk);
 				}
+				this.toolPrecommit?.stopAccepting();
 				requestSpan.setAttributes({
 					"llm.chunk_count": chunkCount,
 					"llm.first_chunk_delay_ms":
@@ -923,6 +945,7 @@ export abstract class ModularAgentLoop {
 				});
 				requestSpan.setStatus({ code: SpanStatusCode.ERROR, message: "provider stream failed" });
 				requestSpan.end();
+				this.toolPrecommit?.halt();
 				await this.afterModelStreamError(error, chunks, frame, _turn, attempt);
 				if (
 					!this.modelCallDeliveredOutput &&
@@ -1241,9 +1264,15 @@ export abstract class ModularAgentLoop {
 			return beforeDecision;
 		}
 
-		const batch = await traceLoopPhase("loop.tool_execute", () =>
-			this.executeToolRoundTrip(parsed, frame, turn),
-		);
+		const precommitPhase = this.toolPrecommitPhase;
+		this.toolPrecommitPhase = null;
+		const batch = precommitPhase
+			? await this.runOpenPhase(precommitPhase, () =>
+					this.executeToolRoundTrip(parsed, frame, turn),
+				)
+			: await traceLoopPhase("loop.tool_execute", () =>
+					this.executeToolRoundTrip(parsed, frame, turn),
+				);
 		this.recordToolErrorSignatures(batch);
 		const executionDecision = await traceLoopPhase("loop.tool_post_execute", () =>
 			this.afterToolExecution(parsed, frame, batch, turn),
@@ -1452,6 +1481,109 @@ export abstract class ModularAgentLoop {
 	 */
 	protected classifyToolResultError(result: ToolExecutionResult): ToolResultErrorKind {
 		return result.exitCode !== 0 ? "generic" : null;
+	}
+
+	/**
+	 * Tool precommit (#604). A host opts in per call by overriding
+	 * isToolCallPrecommittable + startPrecommittedToolCall; the base default
+	 * precommits nothing. An eligible call starts as soon as its tool_use_end
+	 * streams in, while later calls or text are still arriving. The host claims
+	 * the outcome with takePrecommittedToolCall inside executeToolRoundTrip and
+	 * persists it through the normal round, so message ordering is unchanged.
+	 *
+	 * Precommit is disabled for a turn whose pre-execution guards could trip
+	 * (toolPrecommitAllowedThisTurn): a stopped turn must never have executed
+	 * a tool the post-stream path would have refused.
+	 *
+	 * Replay safety is the host's contract: isToolCallPrecommittable must only
+	 * accept calls that may run without a persisted tool round. An abort, a
+	 * stream error, or a refusal retry ends the attempt with no round, so its
+	 * precommitted calls have no tool_call / tool_result rows, and a refusal
+	 * substitute may issue the same call again.
+	 */
+	protected isToolCallPrecommittable(_call: ParsedToolCall, _frame: PreparedLoopFrame): boolean {
+		return false;
+	}
+
+	protected startPrecommittedToolCall(
+		_call: ParsedToolCall,
+		_frame: PreparedLoopFrame,
+		_turn: number,
+	): Promise<unknown> {
+		return Promise.reject(new Error("tool precommit not supported by this loop"));
+	}
+
+	/** True when a precommitted value needs post-stream handling before the next call may start. */
+	protected haltToolPrecommitAfter(_value: unknown): boolean {
+		return false;
+	}
+
+	/**
+	 * Whether this turn's pre-execution guards are certain not to trip. The
+	 * truncated and duplicate chains each grow by at most one per turn, so a
+	 * chain at least two short of its threshold cannot stop this turn.
+	 */
+	protected toolPrecommitAllowedThisTurn(): boolean {
+		const thresholds = this.guardThresholds;
+		return (
+			this.consecutiveTruncatedTurns + 1 < thresholds.maxConsecutiveTruncatedTurns &&
+			this.consecutiveDuplicateToolCalls + 1 < thresholds.maxConsecutiveDuplicateToolCalls
+		);
+	}
+
+	protected createToolPrecommitter(
+		frame: PreparedLoopFrame,
+		turn: number,
+	): ToolCallPrecommitter | null {
+		if (!this.toolPrecommitAllowedThisTurn()) return null;
+		// Captured inside loop.turn: the tool phase opens as its child, as the
+		// post-stream round would (#413 span shape).
+		const turnContext = context.active();
+		return new ToolCallPrecommitter({
+			eligible: (call) => this.isToolCallPrecommittable(call, frame),
+			start: (call) => {
+				this.toolPrecommitPhase ??= context.with(turnContext, () =>
+					openLoopPhase("loop.tool_execute"),
+				);
+				return this.toolPrecommitPhase.run(() => this.startPrecommittedToolCall(call, frame, turn));
+			},
+			canStart: () => !this.shouldAbort(),
+			haltAfter: (value) => this.haltToolPrecommitAfter(value),
+		});
+	}
+
+	/** The precommitted outcome for `call`, or undefined when it must execute normally. */
+	protected takePrecommittedToolCall(
+		call: ParsedToolCall,
+	): Promise<ToolPrecommitOutcome> | undefined {
+		return this.toolPrecommit?.take(call);
+	}
+
+	private async runOpenPhase<T>(phase: OpenLoopPhase, fn: () => Promise<T>): Promise<T> {
+		try {
+			const value = await phase.run(fn);
+			phase.end();
+			return value;
+		} catch (error) {
+			phase.end(error);
+			throw error;
+		}
+	}
+
+	protected async closeToolPrecommit(): Promise<void> {
+		const precommit = this.toolPrecommit;
+		if (!precommit) return;
+		this.toolPrecommit = null;
+		const unclaimed = await precommit.close();
+		this.toolPrecommitPhase?.end();
+		this.toolPrecommitPhase = null;
+		if (unclaimed.length > 0) {
+			this.runtime.logger.warn("[loop] Precommitted tool calls ended without a tool round", {
+				tools: unclaimed.map((call) => call.name),
+				callIds: unclaimed.map((call) => call.id),
+				aborted: this.aborted,
+			});
+		}
 	}
 
 	protected beforeToolRoundTrip(
