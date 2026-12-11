@@ -115,15 +115,21 @@ export function parseStoredPromptAdditions(raw: string | null | undefined): Stor
 	return out;
 }
 
+function trimTrailingDashes(s: string): string {
+	let end = s.length;
+	while (end > 0 && s.charCodeAt(end - 1) === 45) end--;
+	return s.slice(0, end);
+}
+
 /** Slug a free-form name (a `models.dev` family, an operator label) into a group id. */
 export function slugifyGroupId(name: string): string | null {
-	const slug = name
-		.trim()
-		.toLowerCase()
-		.replace(/[^a-z0-9._-]+/g, "-")
-		.replace(/^[^a-z0-9]+/, "")
-		.replace(/-+$/, "")
-		.slice(0, 64);
+	const slug = trimTrailingDashes(
+		name
+			.trim()
+			.toLowerCase()
+			.replace(/[^a-z0-9._-]+/g, "-")
+			.replace(/^[^a-z0-9]+/, ""),
+	).slice(0, 64);
 	return MODEL_GROUP_ID_PATTERN.test(slug) ? slug : null;
 }
 

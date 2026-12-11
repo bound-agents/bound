@@ -55,25 +55,68 @@ export interface ShellOutputDisplay {
 	exitCode: number | null;
 }
 
-const LABELED_RE =
-	/^(?:([\s\S]*?)\n)?Exit code: (-?\d+)\nstdout:\n([\s\S]*)\nstderr:(?:\n([\s\S]*))?$/;
+const STDERR_MARK = "\nstderr:";
 const SILENT_EXIT_RE = /^Exit code: (-?\d+)$/;
 
+function lastStderrMark(text: string): number {
+	let j = text.lastIndexOf(STDERR_MARK);
+	while (j !== -1) {
+		const after = j + STDERR_MARK.length;
+		if (after === text.length || text[after] === "\n") return j;
+		j = j === 0 ? -1 : text.lastIndexOf(STDERR_MARK, j - 1);
+	}
+	return -1;
+}
+
+function headerAt(text: string, h: number): { code: string; body: number } | null {
+	if (!text.startsWith("Exit code: ", h)) return null;
+	const cs = h + 11;
+	let k = cs;
+	if (text[k] === "-") k++;
+	const d0 = k;
+	while (k < text.length && text.charCodeAt(k) >= 48 && text.charCodeAt(k) <= 57) k++;
+	if (k === d0 || !text.startsWith("\nstdout:\n", k)) return null;
+	return { code: text.slice(cs, k), body: k + 9 };
+}
+
+function matchLabeled(
+	text: string,
+): [string | undefined, string, string, string | undefined] | null {
+	const j = lastStderrMark(text);
+	if (j === -1) return null;
+	const build = (
+		notes: string | undefined,
+		hd: { code: string; body: number },
+	): [string | undefined, string, string, string | undefined] => [
+		notes,
+		hd.code,
+		text.slice(hd.body, j),
+		j + STDERR_MARK.length < text.length ? text.slice(j + STDERR_MARK.length + 1) : undefined,
+	];
+	for (let i = text.indexOf("\n"); i !== -1 && i + 1 <= j; i = text.indexOf("\n", i + 1)) {
+		const hd = headerAt(text, i + 1);
+		if (hd && hd.body <= j) return build(text.slice(0, i), hd);
+	}
+	const hd = headerAt(text, 0);
+	return hd && hd.body <= j ? build(undefined, hd) : null;
+}
+
 function trimBlankEdges(text: string): string {
-	return text.replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/, "");
+	return text.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
 }
 
 /** Project a shell result body (duration already stripped) into display streams. */
 export function parseShellOutput(text: string): ShellOutputDisplay {
-	const labeled = LABELED_RE.exec(text);
+	const labeled = matchLabeled(text);
 	if (labeled) {
-		const { guards, rest } = splitToolGuardNotes(trimBlankEdges(labeled[1] ?? ""));
+		const [notes, code, stdout, stderr] = labeled;
+		const { guards, rest } = splitToolGuardNotes(trimBlankEdges(notes ?? ""));
 		return {
 			notes: rest,
 			guards,
-			stdout: trimBlankEdges(labeled[3]),
-			stderr: trimBlankEdges(labeled[4] ?? ""),
-			exitCode: Number(labeled[2]),
+			stdout: trimBlankEdges(stdout),
+			stderr: trimBlankEdges(stderr ?? ""),
+			exitCode: Number(code),
 		};
 	}
 	const trimmed = text.trim();

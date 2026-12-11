@@ -108,9 +108,16 @@ function backendHint(
  */
 export function openInBrowser(url: string, spawnImpl: typeof spawn = spawn): void {
 	if (process.env.BOUND_NO_BROWSER === "1") return;
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
 	const platform = process.platform;
-	const cmd = platform === "darwin" ? "open" : platform === "win32" ? "cmd" : "xdg-open";
-	const args = platform === "win32" ? ["/c", "start", "", url] : [url];
+	const cmd = platform === "darwin" ? "open" : platform === "win32" ? "rundll32.exe" : "xdg-open";
+	const args = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
 	try {
 		const child = spawnImpl(cmd, args, { stdio: "ignore", detached: true });
 		child.on("error", () => {

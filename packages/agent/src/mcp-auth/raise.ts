@@ -31,6 +31,47 @@ export interface ParsedAuthChallenge {
 	error: string | null;
 }
 
+const isAuthParamKeyCode = (c: number) =>
+	(c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45;
+const isAuthParamWs = (ch: string | undefined) => ch !== undefined && /\s/.test(ch);
+
+function* authParams(body: string): Generator<[string, string]> {
+	const n = body.length;
+	const lastQuote = body.lastIndexOf('"');
+	let i = 0;
+	while (i < n) {
+		if (!isAuthParamKeyCode(body.charCodeAt(i))) {
+			i++;
+			continue;
+		}
+		let j = i;
+		while (j < n && isAuthParamKeyCode(body.charCodeAt(j))) j++;
+		let k = j;
+		while (k < n && isAuthParamWs(body[k])) k++;
+		if (body[k] !== "=") {
+			i = j;
+			continue;
+		}
+		k++;
+		while (k < n && isAuthParamWs(body[k])) k++;
+		const key = body.slice(i, j);
+		if (body[k] === '"' && lastQuote > k) {
+			const q = body.indexOf('"', k + 1);
+			yield [key, body.slice(k + 1, q)];
+			i = q + 1;
+			continue;
+		}
+		let v = k;
+		while (v < n && body[v] !== "," && !isAuthParamWs(body[v])) v++;
+		if (v === k) {
+			i = j;
+			continue;
+		}
+		yield [key, body.slice(k, v)];
+		i = v;
+	}
+}
+
 /**
  * Parse a `WWW-Authenticate: Bearer ...` header's auth-params. Handles quoted
  * and bare param values, comma or whitespace separated, tolerating the
@@ -43,15 +84,11 @@ export function parseWwwAuthenticate(header: string | null | undefined): ParsedA
 	// Strip a leading scheme token (`Bearer`, `DPoP`, ...) if present.
 	const body = header.replace(/^\s*[A-Za-z]+\s+/, "");
 	// Match key=value where value is either "quoted" or a bare token.
-	const re = /([A-Za-z_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))/g;
-	let m: RegExpExecArray | null = re.exec(body);
-	while (m !== null) {
-		const key = m[1].toLowerCase();
-		const value = m[2] ?? m[3] ?? "";
+	for (const [rawKey, value] of authParams(body)) {
+		const key = rawKey.toLowerCase();
 		if (key === "scope") out.scope = value;
 		else if (key === "resource_metadata") out.resourceMetadata = value;
 		else if (key === "error") out.error = value;
-		m = re.exec(body);
 	}
 	return out;
 }

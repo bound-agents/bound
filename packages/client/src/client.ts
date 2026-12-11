@@ -95,6 +95,12 @@ import type {
 	WebhookUrlsResponse,
 } from "./types.js";
 
+function stripTrailingSlashes(s: string): string {
+	let end = s.length;
+	while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+	return s.slice(0, end);
+}
+
 export class BoundNotRunningError extends Error {
 	constructor(url: string, options?: { cause?: unknown }) {
 		super(`Bound agent is not running at ${url}.`, options);
@@ -296,11 +302,11 @@ export class BoundClient {
 	 */
 	constructor(baseUrl = "") {
 		// Strip trailing slash for consistent path joining
-		this.baseUrl = baseUrl.replace(/\/+$/, "");
+		this.baseUrl = stripTrailingSlashes(baseUrl);
 
 		// Derive WebSocket URL from baseUrl
 		if (baseUrl) {
-			this.wsUrl = `${baseUrl.replace(/^http/, "ws").replace(/\/+$/, "")}/ws`;
+			this.wsUrl = `${stripTrailingSlashes(baseUrl.replace(/^http/, "ws"))}/ws`;
 		} else if (typeof window !== "undefined") {
 			const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 			this.wsUrl = `${protocol}//${window.location.host}/ws`;

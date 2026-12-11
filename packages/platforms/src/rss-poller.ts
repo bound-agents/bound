@@ -109,6 +109,16 @@ function decodeEntities(text: string): string {
 	});
 }
 
+function stripTags(text: string): string {
+	let previous: string;
+	let current = text;
+	do {
+		previous = current;
+		current = current.replace(/<[^>]+>/g, "");
+	} while (current !== previous);
+	return current;
+}
+
 /** Extract the text content of the FIRST occurrence of `tag` within `xml`. */
 function firstTagText(xml: string, tag: string): string | null {
 	// <tag ...>content</tag> — non-greedy, tolerant of attributes and CDATA.
@@ -116,8 +126,8 @@ function firstTagText(xml: string, tag: string): string | null {
 	if (!m) return null;
 	const text = m[1].trim();
 	const cdata = text.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
-	if (cdata) return cdata[1].replace(/<[^>]+>/g, "").trim() || null;
-	return decodeEntities(text.replace(/<[^>]+>/g, "").trim()) || null;
+	if (cdata) return stripTags(cdata[1]).trim() || null;
+	return decodeEntities(stripTags(text).trim()) || null;
 }
 
 /** Atom `<link href="..."/>` — prefer rel="alternate", fall back to first href. */

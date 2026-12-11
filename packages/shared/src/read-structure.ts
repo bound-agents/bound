@@ -383,11 +383,16 @@ const extractCppStructure = parserExtractorWithName(
  * synchronous Bun loading path. Kotlin, C, and C++ passed that probe and use
  * parser extractors.
  */
+const CSHARP_MODS =
+	"public|private|protected|internal|static|abstract|sealed|partial|async|new|unsafe|readonly|ref|file";
+const CSHARP_DECLARATION = new RegExp(
+	`^(?:[ \\t]*(?:${CSHARP_MODS})(?:[ \\t]+(?:${CSHARP_MODS}))*[ \\t]+)?(?:class|interface|struct|enum|record(?:[ \\t]+(?:class|struct))?|delegate)[ \\t]+([A-Za-z_][\\w]*)|^[ \\t]*namespace[ \\t]+([A-Za-z_][\\w.]*)`,
+	"gm",
+);
+
 const extractCSharpStructure: StructureExtractor = (source) => {
 	const symbols: ExtractedSymbol[] = [];
-	const declaration =
-		/^(?:\s*(?:public|private|protected|internal|static|abstract|sealed|partial|async|new|unsafe|readonly|ref|file)\s+)*(?:class|interface|struct|enum|record(?:\s+(?:class|struct))?|delegate)\s+([A-Za-z_][\w]*)|^\s*namespace\s+([A-Za-z_][\w.]*)/gm;
-	for (const match of source.matchAll(declaration)) {
+	for (const match of source.matchAll(CSHARP_DECLARATION)) {
 		const name = match[1] ?? match[2];
 		if (name) symbols.push({ name, offset: match.index ?? 0 });
 	}
