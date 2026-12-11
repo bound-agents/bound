@@ -45,6 +45,12 @@ import {
 	waitForDaemon,
 } from "./session/daemon-readiness";
 import { execFailedMessage, reexecBoundless } from "./session/reexec-handoff";
+import {
+	createStartupStatusLogger,
+	logDaemonWaitFailure,
+	logFastProbeOutcome,
+	logStartupStageFailure,
+} from "./session/startup-log";
 import { buildReexecArgv, ReexecSession } from "./session/upgrade-reexec";
 import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
@@ -616,6 +622,16 @@ async function main(): Promise<void> {
 		const fullscreenStdin = createFullscreenStdin(process.stdin);
 		const fullscreenStdout = createFullscreenStdout(process.stdout);
 
+		// #607: open application.log before the readiness gate so every startup
+		// exit (unreachable daemon, wait timeout, thread lookup, lock) is logged.
+		const logger = new AppLogger(configDir);
+		logger.info("startup.begin", {
+			url: config.url,
+			attach: attachArg,
+			cwd: process.cwd(),
+			commitHash,
+		});
+
 		// #533: hold up to 2 minutes for the daemon. A warm daemon answers the
 		// 150ms fast-path probe and goes straight to <App> with no wait screen;
 		// otherwise the station-style StartupWaitView holds the platform.
@@ -637,6 +653,9 @@ async function main(): Promise<void> {
 			process.off("SIGINT", onStartupSigint);
 			fullscreenStdin.dispose();
 			client.disconnect();
+			if (code === 130) logger.info("startup.abandoned", { code, message });
+			else logger.error("startup.abandoned", { code, message });
+			logger.close();
 			if (message) process.stderr.write(`Error: ${message}\n`);
 			await shutdownTelemetry();
 			terminalTitle.restore();
@@ -649,6 +668,7 @@ async function main(): Promise<void> {
 				timeoutMs: WARM_START_PROBE_MS,
 				signal: cancelStartup.signal,
 			});
+			logFastProbeOutcome(logger, config.url, fast);
 			if (fast.kind === "fatal") {
 				await abandonStartup(1, `Could not reach bound server at ${config.url}: ${fast.message}`);
 			}
@@ -677,14 +697,20 @@ async function main(): Promise<void> {
 				signal: cancelStartup.signal,
 				startedAt: waitStartedAt,
 				assumeReady: fastProbeReady,
-				onStatus: (status) =>
+				onStatus: createStartupStatusLogger(logger, config.url, (status) =>
 					waitScreen?.store.update(
 						status.phase === "waiting"
 							? { phase: "waiting", lastStatus: status.lastStatus }
 							: { phase: "connecting" },
 					),
+				),
+			});
+			logger.info("startup.daemon_ready", {
+				url: config.url,
+				elapsedMs: Math.round(monotonicNow() - waitStartedAt),
 			});
 		} catch (error) {
+			logDaemonWaitFailure(logger, config.url, error);
 			if (error instanceof DaemonWaitError && error.failure === "cancelled") {
 				await abandonStartup(130, null);
 			}
@@ -697,9 +723,18 @@ async function main(): Promise<void> {
 		let initialThread: Thread | null = null;
 		if (attachArg !== null) {
 			const resolved = await resolveStartupThread(client, attachArg);
-			if (!resolved.ok) await abandonStartup(1, resolved.message);
+			if (!resolved.ok) {
+				logStartupStageFailure(
+					logger,
+					"resolve_thread",
+					{ attach: attachArg },
+					new Error(resolved.message),
+				);
+				await abandonStartup(1, resolved.message);
+			}
 			if (cancelStartup.signal.aborted) await abandonStartup(130, null);
 			initialThread = (resolved as { ok: true; thread: Thread }).thread;
+			logger.info("startup.thread_resolved", { threadId: initialThread.id });
 		}
 		const threadId = initialThread?.id ?? null;
 
@@ -707,6 +742,7 @@ async function main(): Promise<void> {
 			try {
 				acquireLock(configDir, threadId, process.cwd());
 			} catch (error) {
+				logStartupStageFailure(logger, "acquire_lock", { threadId, cwd: process.cwd() }, error);
 				await abandonStartup(1, (error as Error).message);
 			}
 
@@ -717,7 +753,6 @@ async function main(): Promise<void> {
 			rememberLocalSession(configDir, threadId, process.cwd());
 		}
 
-		const logger = new AppLogger(configDir);
 		// Server-initiated MCP elicitations (#525) prompt in the TUI.
 		const elicitations = new ElicitationQueue();
 		const mcpManager = new McpServerManager(logger, {
@@ -755,7 +790,6 @@ async function main(): Promise<void> {
 		if (cancelStartup.signal.aborted) {
 			await mcpManager.terminateAll();
 			if (threadId !== null) releaseLock(configDir, threadId);
-			logger.close();
 			await abandonStartup(130, null);
 		}
 

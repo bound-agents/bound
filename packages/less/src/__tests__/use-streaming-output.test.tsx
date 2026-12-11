@@ -33,6 +33,16 @@ async function waitForFrame(
 	return lastFrame() ?? "";
 }
 
+/** Polls until `predicate` holds; returns whether it did before the deadline. */
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return true;
+		await tick(10);
+	}
+	return predicate();
+}
+
 type EventHandler = (...args: unknown[]) => void;
 
 function createMockClient() {
@@ -49,6 +59,8 @@ function createMockClient() {
 		emit: (event: string, data: unknown) => {
 			for (const handler of listeners.get(event) ?? []) handler(data);
 		},
+		/** Number of live handlers for `event` (effect subscriptions flush asynchronously). */
+		listenerCount: (event: string) => listeners.get(event)?.size ?? 0,
 	};
 }
 
@@ -56,6 +68,20 @@ type MockClient = ReturnType<typeof createMockClient>;
 
 const chunk = (client: MockClient, threadId: string, c: Record<string, unknown>) =>
 	client.emit("stream:chunk", { thread_id: threadId, chunk: c });
+
+/**
+ * Waits for the hook's `useEffect` to subscribe. Under parallel CI load the
+ * effect can flush well after mount, so a fixed tick drops early chunks (#601).
+ */
+async function waitForSubscription(client: MockClient): Promise<void> {
+	const subscribed = await waitFor(
+		() =>
+			client.listenerCount("stream:chunk") > 0 &&
+			client.listenerCount("message:created") > 0 &&
+			client.listenerCount("thread:status") > 0,
+	);
+	expect(subscribed).toBe(true);
+}
 
 describe("reduceStreamingOutput (#409)", () => {
 	it("accumulates text and thinking/reasoning deltas and ignores everything else by identity", () => {
@@ -106,17 +132,18 @@ describe("useStreamingOutput (#409)", () => {
 	it("accumulates the viewed thread only and clears on a non-user message", async () => {
 		const client = createMockClient();
 		const h = renderHook(client, "t-1");
-		await tick();
+		await waitForSubscription(client);
 		chunk(client, "t-1", { type: "thinking", content: "hmm" });
 		chunk(client, "t-1", { type: "text", content: "answer" });
 		chunk(client, "other", { type: "text", content: "leak" });
-		await tick();
+		await waitFor(() => h.output.text === "answer" && h.output.reasoning === "hmm");
 		expect(h.output).toEqual({ text: "answer", reasoning: "hmm" });
 		client.emit("message:created", { thread_id: "t-1", role: "user" });
+		// A user row must not clear; give React a chance to (wrongly) apply it.
 		await tick();
 		expect(h.output.text).toBe("answer");
 		client.emit("message:created", { thread_id: "t-1", role: "assistant" });
-		await tick();
+		await waitFor(() => h.output.text === "" && h.output.reasoning === "");
 		expect(h.output).toEqual(EMPTY_STREAMING_OUTPUT);
 		h.unmount();
 	});
@@ -124,20 +151,24 @@ describe("useStreamingOutput (#409)", () => {
 	it("clears when the thread goes idle and on a thread switch", async () => {
 		const client = createMockClient();
 		const h = renderHook(client, "t-1");
-		await tick();
+		await waitForSubscription(client);
 		chunk(client, "t-1", { type: "text", content: "a" });
-		await tick();
+		await waitFor(() => h.output.text === "a");
 		client.emit("thread:status", { thread_id: "t-1", active: true });
+		// An active status must not clear.
 		await tick();
 		expect(h.output.text).toBe("a");
 		client.emit("thread:status", { thread_id: "t-1", active: false });
-		await tick();
+		await waitFor(() => h.output.text === "");
 		expect(h.output.text).toBe("");
 		chunk(client, "t-1", { type: "text", content: "b" });
-		await tick();
+		await waitFor(() => h.output.text === "b");
+		expect(h.output.text).toBe("b");
 		h.switchTo("t-2");
-		await tick();
+		await waitFor(() => h.output.text === "");
 		expect(h.output.text).toBe("");
+		// The switch re-subscribes; wait for it so the stale chunk is actually tested.
+		await waitForSubscription(client);
 		chunk(client, "t-1", { type: "text", content: "stale" });
 		await tick();
 		expect(h.output.text).toBe("");
@@ -180,7 +211,7 @@ describe("ChatView live streaming output (#409)", () => {
 			const { lastFrame, unmount } = render(
 				React.createElement(ChatView, props(client, fullscreen)),
 			);
-			await tick();
+			await waitForSubscription(client);
 			chunk(client, "thread-1", {
 				type: "thinking",
 				content: "weighing OPTION-A against OPTION-B",
@@ -217,7 +248,7 @@ describe("ChatView live streaming output (#409)", () => {
 	it("clears the default-mode preview when the thread goes idle", async () => {
 		const client = createMockClient();
 		const { lastFrame, unmount } = render(React.createElement(ChatView, props(client, false)));
-		await tick();
+		await waitForSubscription(client);
 		chunk(client, "thread-1", { type: "text", content: "IDLE-CHECK" });
 		expect(await waitForFrame(lastFrame, (f) => f.includes("IDLE-CHECK"))).toContain("IDLE-CHECK");
 		client.emit("thread:status", { thread_id: "thread-1", active: false });
