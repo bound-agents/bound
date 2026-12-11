@@ -52,6 +52,7 @@
 		attachedSessionLabel,
 		attachedSessionTitle,
 	} from "../lib/session-badge";
+	import { createStreamPreview } from "../lib/stream-preview";
 	import { handOffStreamingToolInput } from "../lib/streaming-handoff";
 	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 	import {
@@ -106,6 +107,7 @@
 		void threadId;
 		pendingAuxInvokes = [];
 		streamingToolInputs = [];
+		streamPreview.reset();
 	});
 	let thread = $state<ThreadDetail | null>(cachedThread ?? null);
 	let panelMode = $state<"context" | "debugger">("context");
@@ -115,6 +117,14 @@
 	// arrives via message:created, or when the agent goes idle.
 	let streamingText = $state("");
 	let streamingReasoning = $state("");
+	// Text and reasoning deltas reveal through a rate-adapted smoother at
+	// animation-frame cadence instead of in network bursts (#587).
+	const streamPreview = createStreamPreview({
+		onUpdate: (text, reasoning) => {
+			streamingText = text;
+			streamingReasoning = reasoning;
+		},
+	});
 	// Raw: the reducer returns a fresh array per chunk, so deep proxying is waste.
 	let streamingToolInputs = $state.raw<readonly StreamingToolInput[]>([]);
 
@@ -410,11 +420,15 @@
 
 	function hasStreaming(): boolean {
 		return (
-			streamingText.length > 0 || streamingReasoning.length > 0 || streamingToolInputs.length > 0
+			streamPreview.pending ||
+			streamingText.length > 0 ||
+			streamingReasoning.length > 0 ||
+			streamingToolInputs.length > 0
 		);
 	}
 
 	function clearStreaming(): void {
+		streamPreview.reset();
 		streamingText = "";
 		streamingReasoning = "";
 		streamingToolInputs = [];
@@ -427,11 +441,13 @@
 		};
 		if (evt.thread_id !== threadId) return;
 		if (evt.chunk?.type === "text" && evt.chunk.content) {
-			streamingText += evt.chunk.content;
+			streamPreview.pushText(evt.chunk.content);
 		}
 		if (evt.chunk?.type === "thinking" && evt.chunk.content) {
-			streamingReasoning += evt.chunk.content;
+			streamPreview.pushReasoning(evt.chunk.content);
 		}
+		// A tool call starting ends the prose phase: reveal buffered text now.
+		if (evt.chunk?.type === "tool_use_start") streamPreview.flush();
 		const nextToolInputs = reduceStreamingToolInputs(streamingToolInputs, evt.chunk);
 		if (nextToolInputs !== streamingToolInputs) streamingToolInputs = nextToolInputs;
 	}
@@ -528,6 +544,7 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		streamPreview.dispose();
 		client.off("yard:execution", onYardExecution);
 		unsubscribeWs();
 		unsubscribeApps();

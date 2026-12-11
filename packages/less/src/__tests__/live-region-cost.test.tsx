@@ -9,6 +9,7 @@ import { formatToolCardHeader, formatToolCardStdout } from "../tui/components/To
 import {
 	EMPTY_STREAMING_OUTPUT,
 	type StreamingOutput,
+	shouldSmoothTuiStream,
 	useStreamingOutput,
 } from "../tui/hooks/useStreamingOutput";
 import { applyStdoutUpdates, type InFlightTool } from "../tui/hooks/useToolCalls";
@@ -357,5 +358,87 @@ describe("useStreamingOutput frame coalescing (#535)", () => {
 		await new Promise((r) => setTimeout(r, 20));
 		expect(latest).toEqual(EMPTY_STREAMING_OUTPUT);
 		view.unmount();
+	});
+});
+
+describe("useStreamingOutput smoothing (#587)", () => {
+	function setup() {
+		const listeners = new Map<string, Set<(d: unknown) => void>>();
+		const client = {
+			on: vi.fn((event: string, h: (d: unknown) => void) => {
+				if (!listeners.has(event)) listeners.set(event, new Set());
+				listeners.get(event)?.add(h);
+			}),
+			off: vi.fn((event: string, h: (d: unknown) => void) => listeners.get(event)?.delete(h)),
+		};
+		const emit = (event: string, data: unknown) => {
+			for (const h of listeners.get(event) ?? []) h(data);
+		};
+		const t = manualTimers();
+		const clock = createFrameClock({ timers: t.timers });
+		let now = 0;
+		const smoothing = { now: () => now };
+		const state = { latest: EMPTY_STREAMING_OUTPUT };
+		function Harness() {
+			state.latest = useStreamingOutput(client as unknown as BoundClient, "t1", clock, smoothing);
+			return <Text>{state.latest.text.length}</Text>;
+		}
+		const view = render(<Harness />);
+		const frame = async () => {
+			now += 64;
+			t.fire();
+			await new Promise((r) => setTimeout(r, 10));
+		};
+		const text = (content: string) =>
+			emit("stream:chunk", { thread_id: "t1", chunk: { type: "text", content } });
+		return { view, emit, frame, text, clock, state };
+	}
+
+	it("reveals a burst across frames, then a tool call flushes the rest", async () => {
+		const h = setup();
+		await new Promise((r) => setTimeout(r, 20));
+		h.text("x".repeat(2000));
+		await h.frame();
+		const first = h.state.latest.text.length;
+		expect(first).toBeGreaterThan(0);
+		expect(first).toBeLessThan(2000);
+		expect(h.clock.isRunning()).toBe(true);
+		h.emit("stream:chunk", { thread_id: "t1", chunk: { type: "tool_use_start", id: "c1" } });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(h.state.latest.text.length).toBe(2000);
+		expect(h.clock.isRunning()).toBe(false);
+		h.view.unmount();
+	});
+
+	it("drains to the full text without further chunks and stops the clock", async () => {
+		const h = setup();
+		await new Promise((r) => setTimeout(r, 20));
+		h.text("y".repeat(800));
+		for (let i = 0; i < 20 && h.clock.isRunning(); i++) await h.frame();
+		expect(h.state.latest.text).toBe("y".repeat(800));
+		expect(h.clock.isRunning()).toBe(false);
+		h.view.unmount();
+	});
+
+	it("a persisted row clears buffered text and unmount cancels the frame", async () => {
+		const h = setup();
+		await new Promise((r) => setTimeout(r, 20));
+		h.text("z".repeat(2000));
+		await h.frame();
+		h.emit("message:created", { thread_id: "t1", role: "assistant" });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(h.state.latest).toEqual(EMPTY_STREAMING_OUTPUT);
+		expect(h.clock.isRunning()).toBe(false);
+		h.text("again");
+		expect(h.clock.isRunning()).toBe(true);
+		h.view.unmount();
+		expect(h.clock.isRunning()).toBe(false);
+	});
+
+	it("shouldSmoothTuiStream requires a TTY outside tests", () => {
+		expect(shouldSmoothTuiStream({ NODE_ENV: "production" }, true)).toBe(true);
+		expect(shouldSmoothTuiStream({ NODE_ENV: "production" }, false)).toBe(false);
+		expect(shouldSmoothTuiStream({ NODE_ENV: "test" }, true)).toBe(false);
+		expect(shouldSmoothTuiStream({}, undefined)).toBe(false);
 	});
 });
