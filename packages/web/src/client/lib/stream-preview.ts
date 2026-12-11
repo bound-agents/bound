@@ -35,6 +35,35 @@ export interface StreamPreviewOptions extends StreamSmootherOptions {
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
+/** Chunk types that end the prose phase of a turn: buffered text flushes at once. */
+const FLUSHING_CHUNK_TYPES = new Set(["tool_use_start", "tool_use_args", "tool_use_end", "done"]);
+
+/** The subset of a `stream:chunk` payload the preview reads. */
+export interface StreamPreviewChunk {
+	type?: string;
+	content?: string;
+}
+
+/**
+ * Route one `stream:chunk` into the preview: `text` and `thinking` deltas
+ * buffer for smoothed reveal, while a tool call starting, its argument
+ * stream, its end, or the stream ending (`done`) reveals everything buffered
+ * immediately, so the preview never trails the model once prose is over.
+ */
+export function applyStreamPreviewChunk(
+	preview: StreamPreview,
+	chunk: StreamPreviewChunk | null | undefined,
+): void {
+	if (!chunk || typeof chunk.type !== "string") return;
+	if (FLUSHING_CHUNK_TYPES.has(chunk.type)) {
+		preview.flush();
+		return;
+	}
+	if (typeof chunk.content !== "string" || chunk.content.length === 0) return;
+	if (chunk.type === "text") preview.pushText(chunk.content);
+	else if (chunk.type === "thinking") preview.pushReasoning(chunk.content);
+}
+
 /**
  * Whether the web UI smooths streamed deltas by default: only with
  * `requestAnimationFrame`, without a reduced-motion preference, and outside

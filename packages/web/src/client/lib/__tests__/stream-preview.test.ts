@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { createStreamPreview, type FrameScheduler, shouldSmoothWebStream } from "../stream-preview";
+import {
+	applyStreamPreviewChunk,
+	createStreamPreview,
+	type FrameScheduler,
+	shouldSmoothWebStream,
+} from "../stream-preview";
 
 function manualFrames() {
 	let next = 1;
@@ -105,4 +110,41 @@ describe("createStreamPreview (#587)", () => {
 	it("is disabled under the test runner by default", () => {
 		expect(shouldSmoothWebStream()).toBe(false);
 	});
+});
+
+describe("applyStreamPreviewChunk (#587)", () => {
+	it("routes text and thinking deltas through the smoother", () => {
+		const { frames, updates, preview } = setup();
+		applyStreamPreviewChunk(preview, { type: "text", content: "t".repeat(300) });
+		applyStreamPreviewChunk(preview, { type: "thinking", content: "r".repeat(300) });
+		applyStreamPreviewChunk(preview, { type: "text", content: "" });
+		applyStreamPreviewChunk(preview, null);
+		expect(updates).toEqual([]);
+		expect(frames.queued).toBe(1);
+		expect(preview.pending).toBe(true);
+	});
+
+	it("flushes buffered text synchronously when the stream ends (done)", () => {
+		const { frames, updates, preview } = setup();
+		applyStreamPreviewChunk(preview, { type: "thinking", content: "r".repeat(400) });
+		applyStreamPreviewChunk(preview, { type: "text", content: "t".repeat(400) });
+		frames.frame();
+		const [partial] = updates.at(-1) ?? ["", ""];
+		expect(partial.length).toBeLessThan(400);
+		applyStreamPreviewChunk(preview, { type: "done" });
+		expect(updates.at(-1)).toEqual(["t".repeat(400), "r".repeat(400)]);
+		expect(preview.pending).toBe(false);
+		expect(frames.queued).toBe(0);
+	});
+
+	for (const type of ["tool_use_start", "tool_use_args", "tool_use_end"]) {
+		it(`flushes buffered text synchronously on ${type}`, () => {
+			const { frames, updates, preview } = setup();
+			applyStreamPreviewChunk(preview, { type: "text", content: "before the tool" });
+			expect(updates).toEqual([]);
+			applyStreamPreviewChunk(preview, { type, content: '{"a":1}' });
+			expect(updates.at(-1)).toEqual(["before the tool", ""]);
+			expect(frames.queued).toBe(0);
+		});
+	}
 });

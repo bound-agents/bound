@@ -9,7 +9,9 @@
  * - Spinners stay in phase (one glyph index for the whole screen).
  * - Bursty producers (a pipe read per few hundred bytes, a token per delta)
  *   collapse into at most one React state update per frame, so the UI repaints
- *   at the frame rate rather than at the producer's rate.
+ *   at the frame rate rather than at the producer's rate. Streamed prose also
+ *   reveals through `@bound/shared/stream-smoother` on this clock (#587), so
+ *   each frame shows a rate-adapted slice rather than the whole burst.
  *
  * The clock only runs while something needs it: it starts on the first
  * subscriber or frame request and stops once both sets drain, so an idle TUI

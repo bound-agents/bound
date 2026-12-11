@@ -52,7 +52,7 @@
 		attachedSessionLabel,
 		attachedSessionTitle,
 	} from "../lib/session-badge";
-	import { createStreamPreview } from "../lib/stream-preview";
+	import { applyStreamPreviewChunk, createStreamPreview } from "../lib/stream-preview";
 	import { handOffStreamingToolInput } from "../lib/streaming-handoff";
 	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 	import {
@@ -440,14 +440,9 @@
 			chunk?: StreamingToolChunk & { content?: string; redacted_data?: string };
 		};
 		if (evt.thread_id !== threadId) return;
-		if (evt.chunk?.type === "text" && evt.chunk.content) {
-			streamPreview.pushText(evt.chunk.content);
-		}
-		if (evt.chunk?.type === "thinking" && evt.chunk.content) {
-			streamPreview.pushReasoning(evt.chunk.content);
-		}
-		// A tool call starting ends the prose phase: reveal buffered text now.
-		if (evt.chunk?.type === "tool_use_start") streamPreview.flush();
+		// Text/thinking deltas buffer for smoothed reveal; tool_use_* and done
+		// end the prose phase and reveal everything buffered now (#587).
+		applyStreamPreviewChunk(streamPreview, evt.chunk);
 		const nextToolInputs = reduceStreamingToolInputs(streamingToolInputs, evt.chunk);
 		if (nextToolInputs !== streamingToolInputs) streamingToolInputs = nextToolInputs;
 	}
