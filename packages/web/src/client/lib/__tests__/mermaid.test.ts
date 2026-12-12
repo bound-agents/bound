@@ -118,6 +118,31 @@ describe("renderDiagrams", () => {
 		);
 	});
 
+	it("strips script and event-handler payloads from the rendered SVG (#636)", async () => {
+		renderState.render = async () => ({
+			svg:
+				'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script>' +
+				'<g onclick="alert(3)"><text dominant-baseline="middle">label</text></g>' +
+				'<foreignObject><div onmouseover="alert(4)">html label<img src="x" onerror="alert(5)"></div></foreignObject>' +
+				'<a href="javascript:alert(6)"><text>link</text></a></svg>',
+		});
+		const { renderDiagrams } = await import("../mermaid");
+		const node = container("graph TD; A-->B");
+		void renderDiagrams(node);
+		await new Promise((r) => setTimeout(r, 0));
+
+		const diagram = node.querySelector(".mermaid-diagram") as HTMLElement;
+		const html = diagram.innerHTML;
+		expect(diagram.querySelector("svg")).not.toBeNull();
+		expect(diagram.querySelector("script")).toBeNull();
+		expect(html).not.toMatch(/\son\w+=/i);
+		expect(html).not.toContain("javascript:");
+		expect(html).not.toContain("alert(2)");
+		// Mermaid's label plumbing survives the sanitizer.
+		expect(html).toContain('dominant-baseline="middle"');
+		expect(html).toContain("html label");
+	});
+
 	it("is a no-op when there are no unprocessed carriers", async () => {
 		const { renderDiagrams } = await import("../mermaid");
 		const node = localDoc.createElement("div") as unknown as HTMLElement;

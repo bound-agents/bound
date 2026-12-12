@@ -8,14 +8,17 @@
 // Mermaid is dynamically imported on first use so its (substantial) bundle stays
 // out of the initial page load — a conversation with no diagrams never pays for
 // it. It is initialized once with `securityLevel: "strict"`, which makes mermaid
-// sanitize its own SVG output (strips scripts, disables click bindings), so the
-// generated SVG goes straight into the DOM without a second pass through
-// DOMPurify. The theme is `base` fed from the paper-and-ink design tokens.
+// sanitize its own SVG output (strips scripts, disables click bindings). The
+// rendered SVG still passes through a local DOMPurify pass (#636) and is
+// inserted as a DOM fragment, never through `innerHTML`, so a mermaid sanitizer
+// regression cannot reach the page. The theme is `base` fed from the
+// paper-and-ink design tokens.
 //
 // Everything rendered stays INSIDE the carrier `<pre>`: `{@html}` owns the
 // carrier node itself, so replacing or wrapping it would desync Svelte's
 // bookkeeping on the next content update.
 
+import createDOMPurify from "dompurify";
 import { copyText } from "./clipboard";
 
 interface MermaidRenderer {
@@ -114,13 +117,32 @@ function button(doc: Document, action: string, label: string): HTMLButtonElement
 	return btn;
 }
 
+/**
+ * Sanitize mermaid's SVG with DOMPurify bound to the block's own window and
+ * return it as a fragment of that document (#636). `foreignObject` and
+ * `dominant-baseline` are mermaid's label plumbing; `foreignObject` is an
+ * HTML integration point so its HTML labels survive the SVG namespace.
+ */
+function sanitizeSvg(block: HTMLElement, svg: string): DocumentFragment {
+	const view = block.ownerDocument.defaultView;
+	if (!view) return block.ownerDocument.createDocumentFragment();
+	const purify = createDOMPurify(view as unknown as Parameters<typeof createDOMPurify>[0]);
+	return purify.sanitize(svg, {
+		RETURN_DOM_FRAGMENT: true,
+		ADD_TAGS: ["foreignobject"],
+		ADD_ATTR: ["dominant-baseline"],
+		HTML_INTEGRATION_POINTS: { foreignobject: true },
+	}) as DocumentFragment;
+}
+
 /** Replace a carrier's source text with the diagram, a toolbar, and the hidden source. */
 function mountDiagram(block: HTMLElement, svg: string, source: string): void {
 	const doc = block.ownerDocument;
+	const fragment = sanitizeSvg(block, svg);
 	block.textContent = "";
 	const diagram = doc.createElement("div");
 	diagram.className = "mermaid-diagram";
-	diagram.innerHTML = svg;
+	diagram.replaceChildren(fragment);
 	const toolbar = doc.createElement("div");
 	toolbar.className = "mermaid-toolbar";
 	const toggle = button(doc, "toggle", "Source");
