@@ -1,7 +1,7 @@
 import type { Message } from "@bound/shared";
 import { Box, renderToString, Text, useInput } from "ink";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import { isPlainClick, onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
 import { floatingPaneContainsCell, floatingPaneRect } from "../util/fullscreen-layout";
@@ -31,6 +31,8 @@ export interface ToolResultInspectorOverlayProps {
 	/** Lazily reads an offloaded body when the pane opens (#535: never at transcript render). */
 	loadOffload: (path: string) => Promise<OffloadLoad>;
 	cwd?: string;
+	/** Body renderer; injectable so tests can count full-body render passes. */
+	renderLines?: typeof renderInspectedResultLines;
 }
 
 /**
@@ -88,6 +90,7 @@ export function ToolResultInspectorOverlay({
 	onClose,
 	loadOffload,
 	cwd,
+	renderLines = renderInspectedResultLines,
 }: ToolResultInspectorOverlayProps): React.ReactElement {
 	const rect = floatingPaneRect(width, height);
 	const bodyWidth = Math.max(10, rect.width - PANE_CHROME_COLS);
@@ -118,17 +121,23 @@ export function ToolResultInspectorOverlay({
 
 	// renderToString re-enters the shared reconciler, so it runs in a
 	// macrotask outside this root's render/commit (as ChatView's does).
-	const body: Message | null =
-		target.kind === "truncated"
-			? message
-			: offload?.status === "ready"
-				? withToolResultText(message, offload.text)
-				: null;
+	// `body` must be referentially stable: withToolResultText builds a new
+	// object, and an unmemoized body would re-run the render effect after
+	// every setLines, looping renderToString over the offloaded body forever.
+	const body: Message | null = useMemo(
+		() =>
+			target.kind === "truncated"
+				? message
+				: offload?.status === "ready"
+					? withToolResultText(message, offload.text)
+					: null,
+		[target.kind, message, offload],
+	);
 	useEffect(() => {
 		if (!body) return;
 		const timer = setTimeout(() => {
 			setLines(
-				renderInspectedResultLines(body, {
+				renderLines(body, {
 					toolName,
 					toolInput,
 					filePath,
@@ -138,7 +147,7 @@ export function ToolResultInspectorOverlay({
 			);
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [body, toolName, toolInput, filePath, bodyWidth, cwd]);
+	}, [body, toolName, toolInput, filePath, bodyWidth, cwd, renderLines]);
 
 	const rows = lines ?? [];
 	const maxScroll = Math.max(0, rows.length - bodyHeight);

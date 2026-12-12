@@ -468,6 +468,38 @@ describe("inspectable results (#625)", () => {
 		expect(plain(lastFrame())).toContain("FULL OFFLOADED BODY");
 	});
 
+	it("renders a loaded offloaded body once and then settles", async () => {
+		let passes = 0;
+		const renderLines: typeof renderInspectedResultLines = (message, options) => {
+			passes++;
+			return renderInspectedResultLines(message, options);
+		};
+		const { lastFrame, unmount } = render(
+			React.createElement(ToolResultInspectorOverlay, {
+				message: msg({ id: "b", role: "tool_result", content: offloadStub }),
+				target: { kind: "offloaded", path: "/tmp/bound-tool-results/x.txt", chars: "2,048" },
+				toolName: "github",
+				width: 80,
+				height: 20,
+				onClose: () => {},
+				loadOffload: async () => ({
+					status: "ready",
+					text: "FULL OFFLOADED BODY",
+					source: "local",
+				}),
+				renderLines,
+			}),
+		);
+		await tick(30);
+		expect(plain(lastFrame())).toContain("FULL OFFLOADED BODY");
+		const settled = passes;
+		expect(settled).toBe(1);
+		// Many event-loop turns later, no further full-body render passes ran.
+		for (let i = 0; i < 10; i++) await tick(5);
+		expect(passes).toBe(settled);
+		unmount();
+	});
+
 	it("shows an unavailable state when the offload was pruned", async () => {
 		const { lastFrame } = render(
 			React.createElement(ToolResultInspectorOverlay, {
