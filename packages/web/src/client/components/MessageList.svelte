@@ -20,6 +20,7 @@
 		toolUseIdsInItem,
 	} from "../lib/message-grouping";
 	import { findTranscriptHits, wrapHitIndex } from "../lib/transcript-search";
+	import { hasWidgetHtml, partialWidgetArgs } from "../lib/visualizer-stream";
 	import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../lib/yard-anchoring";
 	import type { YardTreeSnapshot } from "../lib/yard-execution";
 	import AuxInvokeCard from "./AuxInvokeCard.svelte";
@@ -31,6 +32,7 @@
 	import ReasoningBlock from "./ReasoningBlock.svelte";
 	import RouteFailoverNotice from "./RouteFailoverNotice.svelte";
 	import StreamingToolCall from "./StreamingToolCall.svelte";
+	import StreamingWidget from "./StreamingWidget.svelte";
 	import ToolCallCard from "./ToolCallCard.svelte";
 	import YardExecutionPanel from "./YardExecutionPanel.svelte";
 
@@ -723,7 +725,11 @@
 						/>
 					{/if}
 					{#each streamingToolInputs as input (input.id)}
-						<StreamingToolCall {input} {lineColor} />
+						{#if threadId && hasWidgetHtml(partialWidgetArgs(input))}
+							<StreamingWidget {input} {threadId} {lineColor} />
+						{:else}
+							<StreamingToolCall {input} {lineColor} />
+						{/if}
 					{/each}
 					{#if !streamingText && !streamingReasoning && streamingToolInputs.length === 0}
 						<div class="role-label">{assistantLabel}</div>

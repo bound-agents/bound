@@ -5,6 +5,12 @@
 	// single-origin sandbox model documented in mcp-app-frame.ts).
 	// All DOM/iframe wiring is exercised by typecheck + manual smoke — bun:test has
 	// no DOM env in the web package.
+
+	import { BUILTIN_VISUALIZER_SERVER_NAME } from "@bound/shared/builtin-mcp";
+	import {
+		isVisualizerSvgCountMessage,
+		visualizerSvgFilename,
+	} from "@bound/shared/visualizer-widget";
 	import type { Client } from "@modelcontextprotocol/client";
 	import { onDestroy, onMount } from "svelte";
 	import { client } from "../lib/bound";
@@ -19,8 +25,58 @@
 		newAppBridge,
 	} from "../lib/mcp-app-bridge";
 	import type { McpAppInstance } from "../lib/mcp-app-store";
+	import { requestWidgetSvg, svgFileContents } from "../lib/visualizer-stream";
 
-	const { instance }: { instance: McpAppInstance } = $props();
+	const {
+		instance,
+		partialInput,
+		streaming = false,
+	}: {
+		instance: McpAppInstance;
+		/** Latest streaming argument prefix, sent as `tool-input-partial` (#552b). */
+		partialInput?: Record<string, unknown>;
+		/** Mount without a final input/result: the call is still streaming. */
+		streaming?: boolean;
+	} = $props();
+
+	// Visualizer widgets (#552b) get Copy SVG / Download SVG frame controls once
+	// the widget announces it holds an SVG.
+	const isVisualizer = instance.serverName === BUILTIN_VISUALIZER_SERVER_NAME;
+	let svgCount = $state(0);
+	let exportNote = $state<string | null>(null);
+
+	function onFrameMessage(event: MessageEvent): void {
+		if (!iframeEl || event.source !== iframeEl.contentWindow) return;
+		if (isVisualizerSvgCountMessage(event.data)) svgCount = event.data.count;
+	}
+
+	async function exportSvg(action: "copy" | "download"): Promise<void> {
+		const target = iframeEl?.contentWindow;
+		if (!target) return;
+		try {
+			const reply = await requestWidgetSvg(target, window);
+			if (!reply.svg) {
+				exportNote = "No SVG to export";
+				return;
+			}
+			if (action === "copy") {
+				await navigator.clipboard.writeText(reply.svg);
+				exportNote = "Copied";
+			} else {
+				const url = URL.createObjectURL(
+					new Blob([svgFileContents(reply.svg)], { type: "image/svg+xml" }),
+				);
+				const link = document.createElement("a");
+				link.href = url;
+				link.download = visualizerSvgFilename(reply.title);
+				link.click();
+				setTimeout(() => URL.revokeObjectURL(url), 0);
+				exportNote = null;
+			}
+		} catch (err) {
+			exportNote = err instanceof Error ? err.message : String(err);
+		}
+	}
 
 	let panelEl = $state<HTMLDivElement | null>(null);
 	let iframeEl = $state<HTMLIFrameElement | null>(null);
@@ -88,6 +144,14 @@
 		);
 	});
 
+	// Streaming widget prefixes (#552b): forward the latest one once the app is up.
+	$effect(() => {
+		if (!partialInput) return;
+		const args = $state.snapshot(partialInput) as Record<string, unknown>;
+		if (status !== "ready" || !bridge) return;
+		bridge.sendToolInputPartial({ arguments: args });
+	});
+
 	function syncFullscreen(): void {
 		const fs = document.fullscreenElement === panelEl;
 		isFullscreen = fs;
@@ -115,6 +179,7 @@
 		if (!iframe) return;
 		const mountedRevision = instance.revision ?? instance.callId;
 		document.addEventListener("fullscreenchange", syncFullscreen);
+		if (isVisualizer) window.addEventListener("message", onFrameMessage);
 		try {
 			// instance.client is the in-page SDK Client (registered as McpClientLike at
 			// the host; it also satisfies UiResourceClient and AppBridge's Client).
@@ -176,6 +241,7 @@
 				// on a Proxy — so without this the app never receives its arguments.
 				input: $state.snapshot(instance.input) as Record<string, unknown>,
 				resultPromise: instance.resultPromise,
+				streaming,
 			});
 			deliveredRevision = mountedRevision;
 			// mountApp resolves only after the ui/initialize handshake, so the app's
@@ -191,6 +257,7 @@
 
 	onDestroy(() => {
 		document.removeEventListener("fullscreenchange", syncFullscreen);
+		if (isVisualizer) window.removeEventListener("message", onFrameMessage);
 		bridge?.close();
 	});
 </script>
@@ -208,6 +275,13 @@
 				<span class="state">Loading…</span>
 			{:else if status === "error"}
 				<span class="state state-error">Failed</span>
+			{/if}
+			{#if isVisualizer && svgCount > 0}
+				{#if exportNote}<span class="state">{exportNote}</span>{/if}
+				<button type="button" class="head-btn" onclick={() => exportSvg("copy")}> Copy SVG </button>
+				<button type="button" class="head-btn" onclick={() => exportSvg("download")}>
+					Download SVG
+				</button>
 			{/if}
 			{#if canFullscreen}
 				<button type="button" class="head-btn" onclick={toggleFullscreen}>

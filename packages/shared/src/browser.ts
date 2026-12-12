@@ -29,3 +29,4 @@ export * from "./telemetry-api.js";
 export * from "./tokens.js";
 export * from "./types.js";
 export * from "./uuid.js";
+export * from "./visualizer-widget.js";

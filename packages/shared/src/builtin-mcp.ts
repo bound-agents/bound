@@ -10,8 +10,14 @@
 /** The document viewer MCP App server (#167a). */
 export const BUILTIN_DOCUMENTS_SERVER_NAME = "bound-documents";
 
+/** The generative-UI visualizer MCP App server (#552). */
+export const BUILTIN_VISUALIZER_SERVER_NAME = "bound-visualizer";
+
 /** Every reserved built-in server name. */
-export const BUILTIN_MCP_SERVER_NAMES: readonly string[] = [BUILTIN_DOCUMENTS_SERVER_NAME];
+export const BUILTIN_MCP_SERVER_NAMES: readonly string[] = [
+	BUILTIN_DOCUMENTS_SERVER_NAME,
+	BUILTIN_VISUALIZER_SERVER_NAME,
+];
 
 /** True when `name` is reserved for a built-in MCP server. */
 export function isBuiltinMcpServerName(name: string): boolean {
@@ -29,6 +35,35 @@ export function reservedMcpServerNameMessage(name: string): string {
 
 /** UI resource the document viewer tools bind to (`_meta.ui.resourceUri`). */
 export const DOCUMENT_VIEWER_RESOURCE_URI = "ui://bound-documents/viewer.html";
+
+/** UI resource the visualizer `show_widget` tool binds to (`_meta.ui.resourceUri`). */
+export const VISUALIZER_WIDGET_RESOURCE_URI = "ui://bound-visualizer/widget.html";
+
+/** Tool that renders a visualizer widget. */
+export const VISUALIZER_SHOW_WIDGET_TOOL = "show_widget";
+
+/**
+ * The only external origins a visualizer widget may load from (#552). The
+ * widget resource declares exactly these as its CSP `resourceDomains` and
+ * `connectDomains`; every other external origin stays blocked.
+ */
+export const VISUALIZER_CDN_ORIGINS: readonly string[] = [
+	"https://cdnjs.cloudflare.com",
+	"https://esm.sh",
+	"https://cdn.jsdelivr.net",
+	"https://unpkg.com",
+];
+
+/** True when `url` is served from one of {@link VISUALIZER_CDN_ORIGINS}. */
+export function isVisualizerCdnUrl(url: string): boolean {
+	let origin: string;
+	try {
+		origin = new URL(url).origin;
+	} catch {
+		return false;
+	}
+	return VISUALIZER_CDN_ORIGINS.includes(origin);
+}
 
 /**
  * Effective-config entry for a built-in server. Not accepted from any config

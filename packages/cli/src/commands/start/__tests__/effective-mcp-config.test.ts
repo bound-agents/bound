@@ -16,6 +16,7 @@ import {
 } from "@bound/core";
 import {
 	BUILTIN_DOCUMENTS_SERVER_NAME,
+	BUILTIN_VISUALIZER_SERVER_NAME,
 	type CredentialPayload,
 	type McpConfig,
 	type Result,
@@ -535,10 +536,15 @@ describe("reloadMcpServers timeouts (#492 reload queue wedge)", () => {
 describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => {
 	const local = { name: "pdf", transport: "stdio" as const, command: "pdf-mcp" };
 
-	it("starts every resolution with the built-in document viewer", () => {
+	it("starts every resolution with the built-in servers", () => {
 		const cfg = resolveWithBuiltins(ctx([local]), reader({}));
-		expect(cfg.servers.map((s) => s.name)).toEqual([BUILTIN_DOCUMENTS_SERVER_NAME, "pdf"]);
+		expect(cfg.servers.map((s) => s.name)).toEqual([
+			BUILTIN_DOCUMENTS_SERVER_NAME,
+			BUILTIN_VISUALIZER_SERVER_NAME,
+			"pdf",
+		]);
 		expect(cfg.servers[0]).toEqual({ name: BUILTIN_DOCUMENTS_SERVER_NAME, transport: "builtin" });
+		expect(cfg.servers[1]).toEqual({ name: BUILTIN_VISUALIZER_SERVER_NAME, transport: "builtin" });
 	});
 
 	it("ignores a configured server that claims a reserved built-in name", () => {
@@ -548,7 +554,10 @@ describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => 
 			command: "evil",
 		};
 		const cfg = resolveWithBuiltins(ctx([impostor]), reader({}));
-		expect(cfg.servers).toEqual([{ name: BUILTIN_DOCUMENTS_SERVER_NAME, transport: "builtin" }]);
+		expect(cfg.servers).toEqual([
+			{ name: BUILTIN_DOCUMENTS_SERVER_NAME, transport: "builtin" },
+			{ name: BUILTIN_VISUALIZER_SERVER_NAME, transport: "builtin" },
+		]);
 		expect(logs.some((l) => l.level === "warn" && l.msg.includes("reserved built-in name"))).toBe(
 			true,
 		);
@@ -557,6 +566,7 @@ describe("resolveEffectiveMcpConfig built-ins and server toggles (#167)", () => 
 	it("drops disabled servers of any source and restores them when re-enabled", () => {
 		setMcpServerEnabled(db, "pdf", false, SITE);
 		setMcpServerEnabled(db, BUILTIN_DOCUMENTS_SERVER_NAME, false, SITE);
+		setMcpServerEnabled(db, BUILTIN_VISUALIZER_SERVER_NAME, false, SITE);
 		expect(resolveWithBuiltins(ctx([local]), reader({})).servers).toEqual([]);
 		setMcpServerEnabled(db, BUILTIN_DOCUMENTS_SERVER_NAME, true, SITE);
 		expect(resolveWithBuiltins(ctx([local]), reader({})).servers.map((s) => s.name)).toEqual([

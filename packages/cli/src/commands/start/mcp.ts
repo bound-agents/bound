@@ -8,6 +8,7 @@ import {
 	createBmsMcpCommand,
 	createClusterConfigMcpTaskRefStore,
 	createDocumentsMcpServer,
+	createVisualizerMcpServer,
 	createWorkspoolCommand,
 	type DocumentSource,
 	generateMCPCommands,
@@ -22,6 +23,7 @@ import type { ToolDefinition } from "@bound/llm";
 import type { CommandContext, CommandDefinition } from "@bound/sandbox";
 import {
 	BUILTIN_DOCUMENTS_SERVER_NAME,
+	BUILTIN_VISUALIZER_SERVER_NAME,
 	formatError,
 	type Logger,
 	type McpConfig,
@@ -144,6 +146,9 @@ function inProcessServerFor(serverCfg: MCPServerConfig) {
 	if (serverCfg.transport !== "builtin") return undefined;
 	if (serverCfg.name === BUILTIN_DOCUMENTS_SERVER_NAME) {
 		return () => createDocumentsMcpServer({ getSource: () => builtinDocumentSource });
+	}
+	if (serverCfg.name === BUILTIN_VISUALIZER_SERVER_NAME) {
+		return () => createVisualizerMcpServer();
 	}
 	return undefined;
 }

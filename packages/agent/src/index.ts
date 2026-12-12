@@ -31,6 +31,11 @@ export {
 	type DocumentSource,
 	type DocumentViewPayload,
 } from "./builtin-mcp/documents-server";
+export {
+	createVisualizerMcpServer,
+	VISUALIZER_READ_ME_TOOL,
+	visualizerWidgetCsp,
+} from "./builtin-mcp/visualizer-server";
 export { isBuiltinSkillId } from "./builtin-skill-ids";
 export { predictCacheState } from "./cache-prediction";
 export {

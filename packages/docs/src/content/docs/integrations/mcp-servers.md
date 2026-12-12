@@ -327,6 +327,26 @@ targets instead of opening a second copy.
 The name `bound-documents` is reserved. A `mcp.json` entry, cluster registration, or `bms-mcp
 install` with that name is rejected with an error, so the agent cannot replace the viewer.
 
+### Built-in visualizer
+
+Every host also runs the built-in `bound-visualizer` MCP App server, with no `mcp` config. The
+agent uses it to draw diagrams, charts, interactive widgets, UI mockups, and illustrations inline
+in the conversation:
+
+- `read_me` loads design guidelines for the kinds of widget the agent is about to draw
+  (`diagram`, `chart`, `interactive`, `mockup`, `art`). The guidelines use the web UI's own
+  colors and type, so widgets match the rest of the interface.
+- `show_widget` renders an HTML or SVG fragment with a title. The widget draws itself while the
+  agent is still writing it, and its scripts run once the fragment is complete.
+
+Widgets can load code only from `cdnjs.cloudflare.com`, `esm.sh`, `cdn.jsdelivr.net`, and
+`unpkg.com`. Every other external address is blocked, including API calls. When a widget holds an
+SVG, its header shows **Copy SVG** and **Download SVG**; the exported file renders the same
+outside Bound.
+
+The name `bound-visualizer` is reserved the same way as `bound-documents`. Switch it off like any
+other server if you do not want the agent drawing widgets.
+
 ## Switch a server on or off
 
 Every server in the MCP servers view has an on/off switch at the top of its detail panel. This

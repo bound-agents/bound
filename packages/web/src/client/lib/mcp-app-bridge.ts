@@ -394,6 +394,12 @@ export interface MountAppParams {
 	resource: UiResourceData;
 	input: Record<string, unknown>;
 	resultPromise: Promise<CallToolResult>;
+	/**
+	 * The call is still streaming its arguments (#552b): mount and handshake
+	 * only. The caller feeds `sendToolInputPartial` prefixes and never sends a
+	 * final input or result on this mount.
+	 */
+	streaming?: boolean;
 }
 
 /**
@@ -409,7 +415,7 @@ export interface MountAppParams {
 export async function mountApp(
 	iframe: HTMLIFrameElement,
 	appBridge: AppBridge,
-	{ resource, input, resultPromise }: MountAppParams,
+	{ resource, input, resultPromise, streaming }: MountAppParams,
 ): Promise<void> {
 	if (iframe.srcdoc) return; // already mounted
 
@@ -437,6 +443,7 @@ export async function mountApp(
 	iframe.srcdoc = buildAppFrameSrcdoc(resource.html, resource.csp);
 
 	await initialized;
+	if (streaming) return;
 
 	appBridge.sendToolInput({ arguments: input });
 	resultPromise.then(
