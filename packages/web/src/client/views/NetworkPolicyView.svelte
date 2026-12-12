@@ -3,6 +3,7 @@
 	import Btn from "../components/Btn.svelte";
 	import Page from "../components/Page.svelte";
 	import SectionHeader from "../components/SectionHeader.svelte";
+	import WebSearchSettings from "../components/WebSearchSettings.svelte";
 	import { createApi } from "../lib/api";
 	import {
 		describeEffectivePolicy,
@@ -158,6 +159,7 @@
 					</Btn>
 				</div>
 			</form>
+			<WebSearchSettings compact={embedded} />
 		{/if}
 	{/snippet}
 </Page>

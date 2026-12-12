@@ -48,3 +48,4 @@ export * from "./trace-reexport.js";
 export * from "./tree-sitter-grammars.js";
 export * from "./types.js";
 export * from "./uuid.js";
+export * from "./web-search.js";

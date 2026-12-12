@@ -1,22 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { lookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
 import {
 	emitDurableWorkWritten,
+	fetchValidatedUrl as fetchPinnedUrl,
 	insertDurableWork,
 	listActiveRssFeeds,
+	type ResolveHost,
+	readBoundedBody,
+	safeFetch,
 	updateRow,
 } from "@bound/core";
 import type { RssFeed, TypedEventEmitter } from "@bound/shared";
-import {
-	counter,
-	histogram,
-	isBlockedAddress,
-	isIpAddress,
-	RSS_SEEN_GUIDS_CAP,
-} from "@bound/shared";
+import { counter, histogram, RSS_SEEN_GUIDS_CAP } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 
 /**
@@ -202,8 +197,6 @@ interface PollerLogger {
 	warn: (msg: string, meta?: Record<string, unknown>) => void;
 }
 
-type ResolveHost = (hostname: string) => Promise<readonly string[]>;
-
 /**
  * Fetch a URL through a connection pinned to a previously validated address.
  * Kept injectable so the poller test can assert the address reaching the
@@ -211,164 +204,19 @@ type ResolveHost = (hostname: string) => Promise<readonly string[]>;
  */
 type FetchValidatedUrl = (url: URL, address: string, init: RequestInit) => Promise<Response>;
 
-const resolveHost: ResolveHost = async (hostname) =>
-	(await lookup(hostname, { all: true, verbatim: true })).map(({ address }) => address);
-
-function addressFamily(address: string): 4 | 6 {
-	return address.includes(":") ? 6 : 4;
-}
-
 /**
- * Performs an HTTP GET while supplying the already validated DNS result to
- * Node's connection lookup. The request URL remains hostname-based, which
- * preserves the Host header and TLS SNI/certificate validation.
+ * The shared pinned HTTP(S) transport (`@bound/core` safe-fetch) with the RSS
+ * body cap and error labels.
  */
 export function fetchValidatedUrl(url: URL, address: string, init: RequestInit): Promise<Response> {
-	return new Promise((resolve, reject) => {
-		const requestFn = url.protocol === "https:" ? httpsRequest : httpRequest;
-		const request = requestFn(
-			url.href,
-			{
-				headers: Object.fromEntries(new Headers(init.headers).entries()),
-				...(url.hostname === address
-					? {}
-					: {
-							lookup: (_hostname: string, optionsOrCallback: unknown, maybeCallback?: unknown) => {
-								const callback =
-									typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
-								if (typeof callback !== "function") return;
-								const family = addressFamily(address);
-								// `all: true` expects an array of {address, family}; answering it
-								// with the scalar form leaves the address undefined (#300). Either
-								// form only ever offers the validated address, keeping the SSRF pin.
-								const wantsAll =
-									typeof optionsOrCallback === "object" &&
-									optionsOrCallback !== null &&
-									(optionsOrCallback as { all?: unknown }).all === true;
-								if (wantsAll) callback(null, [{ address, family }]);
-								else callback(null, address, family);
-							},
-						}),
-			},
-			(response) => {
-				const contentLength = Number(response.headers["content-length"]);
-				if (Number.isFinite(contentLength) && contentLength > MAX_RSS_BODY_BYTES) {
-					const error = new Error("RSS feed body exceeds size limit");
-					response.destroy(error);
-					reject(error);
-					return;
-				}
-
-				const chunks: Buffer[] = [];
-				let bytes = 0;
-				response.on("data", (chunk: Buffer) => {
-					bytes += chunk.length;
-					if (bytes > MAX_RSS_BODY_BYTES) {
-						response.destroy(new Error("RSS feed body exceeds size limit"));
-						return;
-					}
-					chunks.push(chunk);
-				});
-				response.on("error", reject);
-				response.on("end", () => {
-					const headers = new Headers();
-					for (const [name, value] of Object.entries(response.headers)) {
-						if (Array.isArray(value)) {
-							for (const entry of value) headers.append(name, entry);
-						} else if (value !== undefined) {
-							headers.set(name, String(value));
-						}
-					}
-					resolve(
-						new Response(Buffer.concat(chunks), { status: response.statusCode ?? 500, headers }),
-					);
-				});
-			},
-		);
-		request.on("error", reject);
-		const abort = () => request.destroy(init.signal?.reason);
-		if (init.signal?.aborted) abort();
-		else init.signal?.addEventListener("abort", abort, { once: true });
-		request.end();
+	return fetchPinnedUrl(url, address, init, {
+		maxBodyBytes: MAX_RSS_BODY_BYTES,
+		label: "RSS feed",
 	});
 }
 
 async function readResponseBody(response: Response): Promise<string> {
-	if (!response.body) return "";
-
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let bytes = 0;
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			bytes += value.byteLength;
-			if (bytes > MAX_RSS_BODY_BYTES) {
-				const error = new Error("RSS feed body exceeds size limit");
-				await reader.cancel(error);
-				throw error;
-			}
-			chunks.push(value);
-		}
-	} finally {
-		reader.releaseLock();
-	}
-	return new TextDecoder().decode(Buffer.concat(chunks));
-}
-
-function redirectLocation(resp: Response): string | null {
-	return [301, 302, 303, 307, 308].includes(resp.status) ? resp.headers.get("location") : null;
-}
-
-interface ValidatedDestination {
-	url: URL;
-	address: string;
-}
-
-async function validateDestination(
-	rawUrl: string,
-	resolve: ResolveHost,
-	signal?: AbortSignal,
-): Promise<ValidatedDestination> {
-	const url = new URL(rawUrl);
-	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		throw new Error(`RSS feed URL must use http(s): ${url.protocol}`);
-	}
-
-	const hostname = url.hostname.replace(/^\[|\]$/g, "");
-	// Race DNS resolution against the shared fetch deadline: a hostname whose
-	// authoritative nameserver never answers would otherwise hold the poll open
-	// indefinitely, past the whole-chain timeout that only guards the HTTP hops.
-	const addresses = isIpAddress(hostname) ? [hostname] : await raceAbort(resolve(hostname), signal);
-	if (addresses.length === 0 || addresses.some(isBlockedAddress)) {
-		throw new Error(`RSS feed destination is not publicly routable: ${hostname}`);
-	}
-	return { url, address: addresses[0] };
-}
-
-/**
- * Reject as soon as `signal` aborts, otherwise resolve with the wrapped promise.
- * The underlying DNS lookup is not itself cancelable, but the poll no longer
- * waits on it: the deadline wins the race and the caller unwinds on schedule.
- */
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-	if (!signal) return promise;
-	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => reject(signal.reason ?? new Error("aborted"));
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			(value) => {
-				signal.removeEventListener("abort", onAbort);
-				resolve(value);
-			},
-			(err) => {
-				signal.removeEventListener("abort", onAbort);
-				reject(err);
-			},
-		);
-	});
+	return new TextDecoder().decode(await readBoundedBody(response, MAX_RSS_BODY_BYTES, "RSS feed"));
 }
 
 export interface RssPollerDeps {
@@ -487,36 +335,19 @@ export class RssPoller {
 				if (state.etag) headers["if-none-match"] = state.etag;
 				if (state.lastModified) headers["if-modified-since"] = state.lastModified;
 
-				const resolve = this.deps.resolveHost ?? resolveHost;
 				const deadline = (this.deps.createFetchDeadline ?? AbortSignal.timeout)(FETCH_TIMEOUT_MS);
-				let nextUrl = feed.url;
-				let resp: Response;
-				for (let redirects = 0; ; redirects++) {
-					deadline.throwIfAborted();
-					const { url: destination, address } = await validateDestination(
-						nextUrl,
-						resolve,
-						deadline,
-					);
-					const requestInit = {
-						headers,
-						redirect: "manual" as const,
-						signal: deadline,
-					};
-					if (this.deps.fetchValidatedUrl) {
-						resp = await this.deps.fetchValidatedUrl(destination, address, requestInit);
-					} else if (this.deps.fetchImpl) {
-						// Test seam only. Production must use the pinned transport below.
-						resp = await this.deps.fetchImpl(destination, requestInit);
-					} else {
-						resp = await fetchValidatedUrl(destination, address, requestInit);
-					}
-					const location = redirectLocation(resp);
-					if (!location) break;
-					deadline.throwIfAborted();
-					if (redirects >= MAX_REDIRECTS) throw new Error("RSS feed exceeded redirect limit");
-					nextUrl = new URL(location, destination).href;
-				}
+				const { response: resp } = await safeFetch(feed.url, {
+					signal: deadline,
+					headers,
+					maxBodyBytes: MAX_RSS_BODY_BYTES,
+					maxRedirects: MAX_REDIRECTS,
+					label: "RSS feed",
+					...(this.deps.resolveHost && { resolveHost: this.deps.resolveHost }),
+					// Test seams only. Production uses the pinned transport.
+					fetchValidatedUrl:
+						this.deps.fetchValidatedUrl ?? (this.deps.fetchImpl ? undefined : fetchValidatedUrl),
+					...(this.deps.fetchImpl && { fetchImpl: this.deps.fetchImpl }),
+				});
 
 				if (resp.status === 304) {
 					outcome = "not_modified";

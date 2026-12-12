@@ -22,8 +22,9 @@ import {
 	MainAgentLoop,
 	resolveClientSessionHost,
 	resolveTopologyRole,
+	WebSearchService,
 } from "@bound/agent";
-import type { AppContext } from "@bound/core";
+import type { AppContext, VaultKeyResolver } from "@bound/core";
 import { listClientSessionSiteIdsByThreadId } from "@bound/core";
 import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
@@ -35,7 +36,7 @@ import {
 	type McpAppBinding,
 	persistWorkspaceChanges,
 } from "@bound/sandbox";
-import type { DaemonControl } from "@bound/shared";
+import type { DaemonControl, NetworkPolicyLayer } from "@bound/shared";
 import type { SandboxResult } from "./sandbox.js";
 
 /** The single bash tool definition shared by all agent loops. */
@@ -219,6 +220,13 @@ function resolveMemoryLimits(appContext: AppContext): ToolContext["memoryLimits"
 	return { pinnedCountCap: memory.pinned_count_cap, pinnedSizeCap: memory.pinned_size_cap };
 }
 
+/** This host's live `network` section as one network-policy merge layer (#590). */
+function hostNetworkPolicyLayer(appContext: AppContext): NetworkPolicyLayer {
+	const result = appContext.optionalConfig.network;
+	if (!result) return null;
+	return result.ok ? result.value : "invalid";
+}
+
 export function createAgentLoopFactory(
 	appContext: AppContext,
 	modelRouter: ModelRouter,
@@ -227,7 +235,19 @@ export function createAgentLoopFactory(
 	mcpClients?: Map<string, MCPClient>,
 	/** Daemon self-control for the `daemon` tool (#532); absent -> the tool reports unavailable. */
 	daemonControl?: DaemonControl | null,
+	/** Web tool wiring (#169): vault key lookup for BYOK search provider keys. */
+	webTools?: { resolveVaultKey?: VaultKeyResolver | null; webSearch?: WebSearchService },
 ): AgentLoopFactory {
+	// #169: one web search service per process so provider affinity and
+	// cooldowns hold across every loop (main and aux).
+	const resolveVaultKey = webTools?.resolveVaultKey ?? null;
+	const webSearch =
+		webTools?.webSearch ?? new WebSearchService({ db: appContext.db, resolveVaultKey });
+	const webToolCtx = {
+		hostNetworkPolicy: () => hostNetworkPolicyLayer(appContext),
+		resolveVaultKey,
+		webSearch,
+	} satisfies Partial<ToolContext>;
 	// #384: one dispatcher-owned background tool runner per process, shared by
 	// every loop this factory produces (main and aux).
 	const backgroundTools = new BackgroundToolManager({
@@ -404,6 +424,7 @@ export function createAgentLoopFactory(
 				agentId: params.agentId,
 				abortSignal: auxAbortSignal,
 				onActivity: parent.onActivity,
+				...webToolCtx,
 				executeSandboxTool: async (command, timeout, cwd) => {
 					if (!auxSandbox.exec) throw new Error("sandbox execution not available");
 					return auxSandbox.exec(command, { timeout, cwd });
@@ -628,6 +649,7 @@ export function createAgentLoopFactory(
 			auxLoopRunner,
 			abortSignal: config.abortSignal,
 			onActivity: config.onActivity,
+			...webToolCtx,
 			backgroundTools,
 			executeSandboxTool: async (command, timeout, cwd) => {
 				if (!loopSandbox.exec) throw new Error("sandbox execution not available");

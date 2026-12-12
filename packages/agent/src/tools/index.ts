@@ -13,6 +13,8 @@ import { createQueryTool } from "./query.js";
 import { createShowTool } from "./show.js";
 import { createSkillTool } from "./skill.js";
 import { createTaskTool } from "./task.js";
+import { createWebFetchTool } from "./web-fetch.js";
+import { createWebSearchTool } from "./web-search.js";
 import { createYardTool } from "./yard.js";
 
 export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
@@ -35,5 +37,8 @@ export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
 		createAuxTool(ctx),
 		// Yard (actionless QuickJS orchestration)
 		createYardTool(ctx),
+		// Web access (#169), read-only and gated by the network policy at call time
+		createWebFetchTool(ctx),
+		createWebSearchTool(ctx),
 	];
 }

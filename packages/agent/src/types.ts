@@ -173,4 +173,28 @@ export interface ToolContext {
 		timeoutMs: number,
 		signal?: AbortSignal,
 	) => Promise<{ content: string; isError: boolean } | null>;
+	/**
+	 * This host's own `network` config section as one merge layer (#590):
+	 * `null` unset, `"invalid"` failed validation. The web tools merge it with
+	 * the replicated cluster policy on every call. Absent -> unset.
+	 */
+	hostNetworkPolicy?: () => import("@bound/shared").NetworkPolicyLayer;
+	/**
+	 * Vault key lookup for opening replicated credentials (#493), used by
+	 * `web_search` to read BYOK provider keys. Absent -> env fallback only.
+	 */
+	resolveVaultKey?: import("@bound/core").VaultKeyResolver | null;
+	/**
+	 * Process-wide web search service (#169), shared so provider session
+	 * affinity and cooldowns survive across loops. Absent -> a per-tool service.
+	 */
+	webSearch?: import("./web-search/service.js").WebSearchService;
+	/**
+	 * Test seam for the web tools' SSRF-guarded transport. Production leaves it
+	 * unset and uses DNS plus the pinned Node HTTP(S) transport.
+	 */
+	webTransport?: {
+		resolveHost?: import("@bound/core").ResolveHost;
+		fetchValidatedUrl?: import("@bound/core").FetchValidatedUrl;
+	};
 }

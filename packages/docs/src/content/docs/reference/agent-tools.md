@@ -29,6 +29,8 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `connector` | Lists available platform connectors and channels, and attaches or detaches event bindings when configured platform connectors support it. |
 | `aux` | Defines, changes, invokes, and retires durable auxiliary-agent identities. |
 | `yard` | Internally coordinates substantial, bounded, multi-stage work and retains intermediate findings during a run. It takes a requested outcome and derives the workflow itself. See [Auxiliary agents and Yards](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards). |
+| `web_fetch` | Fetches a public web page or file over HTTP(S) `GET` and returns it as Markdown, plain text, or raw HTML; PNG, JPEG, GIF, and WebP responses come back as images. See [Web access](#web-access). |
+| `web_search` | Searches the web through the cluster's configured search provider and returns the top results as Markdown sections. See [Web access](#web-access). |
 
 `connector` is conditionally available where configured platform connectors support it.
 Native tools are distinct from the other tool sources described in [Tool sources](#tool-sources).
@@ -133,6 +135,56 @@ and the web UI. Any of these stops an execution and delivers a cancellation erro
 Inside a [Yard](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards) program, `background: true` is rejected
 for every tool, because a deferred result has no resolution path in a Yard run. Yield several
 effects through `all()` for concurrency instead.
+
+## Web access
+
+`web_fetch` and `web_search` follow the same network policy as the `bms_bash` guest (see
+[`network.policy`](/bound/reference/configuration/#networkpolicy)). When the effective policy on a host is jailed,
+both tools refuse to run there. An `allowed_hosts` list applies to the requested URL, to every
+redirect `web_fetch` follows, and to the search provider's API host.
+
+`web_fetch` takes a `url`, an optional `format` (`markdown` by default, `text`, or `html`), and an
+optional `timeout` in seconds (30 by default, 120 at most). It:
+
+- Sends a plain `GET` with a desktop-browser `User-Agent`, and sends no cookies or credentials.
+- Refuses non-HTTP(S) URLs, URLs with embedded `user:pass@` credentials, and any destination that
+  resolves to a private, loopback, or link-local address, including through a redirect.
+- Follows up to 10 redirects and refuses bodies over 5 MB.
+- Returns SVG and other binary types as an error instead of their bytes.
+
+Fetched text and search results arrive wrapped in an `<untrusted-web-content>` envelope that marks
+them as data rather than instructions.
+
+### Search providers
+
+`web_search` uses one of these providers:
+
+| Provider | ID | API key |
+| --- | --- | --- |
+| Exa | `exa` | Optional: `EXA_API_KEY` |
+| Firecrawl | `firecrawl` | Optional: `FIRECRAWL_API_KEY` |
+| Parallel | `parallel` | Optional: `PARALLEL_API_KEY` |
+| TinyFish | `tinyfish` | Optional: `TINYFISH_API_KEY` |
+| Tavily | `tavily` | Required: `TAVILY_API_KEY` |
+
+Choose the provider under **Settings › Network** in the web UI, or with `PUT /api/web-search` and a
+body of `{ "provider": <value> }`. `DELETE /api/web-search` restores the default. The choice
+replicates to every host. Values:
+
+- `"random"` (default): each thread stays on one usable provider. When that provider rate-limits
+  the thread or runs out of quota, the thread moves to another provider, and the first one rests
+  until its `Retry-After` passes or, after a quota error, for 15 minutes. Tavily joins the pool only
+  when it has a key.
+- A provider ID: every search uses that provider and never fails over.
+- `false`: `web_search` is off.
+
+An authentication error (`401` or `403`) is reported to the agent as-is, without failing over, so a
+bad key stays visible.
+
+To give a provider an API key, store a `secret` credential named `websearch:<id>:api_key` (for
+example `websearch:tavily:api_key`) under **Settings › Credentials** or with
+`PUT /api/credentials/websearch:tavily:api_key`. The credential replicates to every host. A host
+with no such credential falls back to the provider's environment variable.
 
 ## Tool sources
 

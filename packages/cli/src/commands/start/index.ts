@@ -14,6 +14,7 @@ import {
 	listRunningAuxLoopThreadIds,
 	McpElicitationBroker,
 	resolveTopologyRole,
+	WebSearchService,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
@@ -656,6 +657,15 @@ async function bootNode(
 		pid: process.pid,
 		onRolloverLaunched: () => rolloverNotice.start(),
 	});
+	const webSearchResolveVaultKey = vaultKeyRing
+		? (keyId: string) => vaultKeyRing.getKey(keyId)
+		: null;
+	// #169: one process-wide web search service, shared by the agent tools and
+	// `/api/web-search` so the operator sees the same provider cooldowns.
+	const webSearch = new WebSearchService({
+		db: appContext.db,
+		resolveVaultKey: webSearchResolveVaultKey,
+	});
 	const agentLoopFactory = modelRouter
 		? createAgentLoopFactory(
 				appContext,
@@ -664,6 +674,7 @@ async function bootNode(
 				clusterFsObj,
 				mcpClientsMap,
 				daemonControl,
+				{ resolveVaultKey: webSearchResolveVaultKey, webSearch },
 			)
 		: null;
 	if (agentLoopFactory) {
@@ -750,6 +761,7 @@ async function bootNode(
 						forceSyncReconnect,
 						credentialService,
 						vaultKeyRing,
+						webSearch,
 						daemonControl,
 						...(refreshModelsDev && { refreshModelsDev }),
 						oauthProviders: createOAuthProvidersWiring({

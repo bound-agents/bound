@@ -76,5 +76,6 @@ export * from "./tasks";
 export * from "./threads";
 export * from "./turns";
 export * from "./users";
+export * from "./web-search-config";
 export * from "./webhooks";
 export * from "./workspace-bindings";

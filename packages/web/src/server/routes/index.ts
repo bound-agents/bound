@@ -39,6 +39,7 @@ import { createSkillsRoutes } from "./skills";
 import { createStatusRoutes, type ModelsConfig } from "./status";
 import { createTasksRoutes } from "./tasks";
 import { createThreadsRoutes } from "./threads";
+import { createWebSearchRoutes, type WebSearchStatusSource } from "./web-search";
 import { createWebhooksRoutes } from "./webhooks";
 
 export type { ModelsConfig };
@@ -177,6 +178,11 @@ export interface RoutesConfig {
 	 */
 	hostNetworkConfig?: HostNetworkConfigGetter;
 	/**
+	 * Process-wide web search service (#169), reporting provider key sources and
+	 * cooldowns at `/api/web-search`. Absent -> static capability only.
+	 */
+	webSearchService?: WebSearchStatusSource | null;
+	/**
 	 * Daemon self-control (#532): drained supervised restart and local-build
 	 * rollover, backing loopback-only `/api/daemon`. Absent -> every route is a 503.
 	 */
@@ -291,6 +297,10 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		metrics: createMetricsRoutes(db, backendPricing),
 		sandbox: createSandboxRoutes(clusterFs ?? null),
 		networkPolicy: createNetworkPolicyRoutes(db, config.hostNetworkConfig),
+		webSearch: createWebSearchRoutes(db, {
+			hostNetwork: config.hostNetworkConfig,
+			service: config.webSearchService ?? null,
+		}),
 		persona: createPersonaRoutes(db),
 		agentName: createAgentNameRoutes(db),
 		rollout: createRolloutRoutes(db, topologyRole === "hub" ? siteId : (config.hubSiteId ?? null)),
@@ -347,6 +357,7 @@ export function mountRoutes(routes: RegisteredRoutes) {
 		.route("/api/metrics", routes.metrics)
 		.route("/api/sandbox", routes.sandbox)
 		.route("/api/network-policy", routes.networkPolicy)
+		.route("/api/web-search", routes.webSearch)
 		.route("/api/persona", routes.persona)
 		.route("/api/agent-name", routes.agentName)
 		.route("/api/rollout", routes.rollout)

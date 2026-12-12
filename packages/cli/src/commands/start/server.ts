@@ -483,6 +483,8 @@ export interface ServerDeps {
 	credentialService?: import("@bound/web").WebServerConfig["credentialService"];
 	/** Vault key ring: seals and opens webhook HMAC secrets (R-CS25). */
 	vaultKeyRing?: VaultKeyRingManager | null;
+	/** Process-wide web search service (#169), shared with the agent tools. */
+	webSearch?: import("@bound/agent").WebSearchService;
 	/** Daemon self-control (#532), served at loopback-only `/api/daemon`. */
 	daemonControl?: import("@bound/shared").DaemonControl | null;
 	/** #372 operator models.dev refresh, forwarded to `POST /api/status/catalog-refresh`. */
@@ -743,6 +745,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				return client.isConnected() ? "connected" : "disconnected";
 			},
 			// #590: this host's live `network` section beside the replicated cluster policy.
+			// #169: the process-wide web search service backs `/api/web-search` status.
+			...(deps.webSearch && { webSearchService: deps.webSearch }),
 			hostNetworkConfig: () => {
 				const network = appContext.optionalConfig.network;
 				if (!network) return null;

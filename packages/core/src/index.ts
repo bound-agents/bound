@@ -217,6 +217,7 @@ export {
 	computeRowStateHash,
 	getCachedRowStateHashes,
 } from "./row-hash-cache";
+export * from "./safe-fetch";
 export {
 	type ApplySchemaOptions,
 	applySchema,

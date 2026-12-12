@@ -171,6 +171,8 @@ export {
 	parseFrontmatter,
 	SKILL_NAME_REGEX,
 } from "./tools/skill-utils";
+export { createWebFetchTool } from "./tools/web-fetch";
+export { createWebSearchTool } from "./tools/web-search";
 export { resolveTopologyRole } from "./topology";
 export { calculateTurnCost, type PricedTurn, type PriceTurnInput, priceTurn } from "./turn-pricing";
 export type {
@@ -181,4 +183,9 @@ export type {
 	ToolContext,
 } from "./types";
 export { routeNotificationWakeup } from "./wakeup-routing";
+export {
+	formatWebSearchResults,
+	type WebSearchProviderStatus,
+	WebSearchService,
+} from "./web-search/service";
 export { createWorkspoolCommand } from "./workspool-command";
