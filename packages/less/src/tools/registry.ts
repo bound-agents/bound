@@ -1,5 +1,6 @@
 import type { Implementation } from "@agentclientprotocol/sdk";
 import type { ToolDefinition } from "@bound/client";
+import { SATELLITE_TARGET_ARG } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
@@ -328,32 +329,30 @@ export function buildToolSet({
 			function: {
 				name: TOOL_NAMES.copy,
 				description:
-					"Copy a file between the Boundless Satellite Station (the host disk where boundless runs) and the Bound Main Station (the virtualized bound VFS), without round-tripping bytes through the LLM context. Use this instead of read+write whenever you only need to move file contents from one environment to the other.",
+					"Copy a file between stations without round-tripping bytes through the LLM context: the Bound Main Station (`bms`, the virtualized bound VFS) and any live Boundless Satellite Station (a host disk where boundless runs, named name@host). Supports bms ↔ satellite and satellite ↔ satellite. Use this instead of read+write whenever you only need to move file contents from one station to another.",
 				parameters: {
 					type: "object",
 					required: ["source", "source_path", "target", "target_path"],
 					properties: {
 						source: {
 							type: "string",
-							enum: ["main", "satellite"],
 							description:
-								'Source environment: "satellite" (the host disk where boundless runs) or "main" (the bound VFS)',
+								'Source station: "bms" (the bound VFS) or a satellite ref name@host from the session roster',
 						},
 						source_path: {
 							type: "string",
 							description:
-								"Path on the source environment. Satellite paths may be relative to the boundless cwd (preferred); main (VFS) paths must be absolute.",
+								"Path on the source station. Satellite paths may be relative to that satellite's cwd (preferred); bms (VFS) paths must be absolute.",
 						},
 						target: {
 							type: "string",
-							enum: ["main", "satellite"],
 							description:
-								'Target environment: "satellite" (the host disk where boundless runs) or "main" (the bound VFS)',
+								'Target station: "bms" (the bound VFS) or a satellite ref name@host from the session roster',
 						},
 						target_path: {
 							type: "string",
 							description:
-								"Path on the target environment. Satellite paths may be relative to the boundless cwd (preferred); main (VFS) paths must be absolute. Parent directories are created on the satellite side.",
+								"Path on the target station. Satellite paths may be relative to that satellite's cwd (preferred); bms (VFS) paths must be absolute. Parent directories are created on the satellite side.",
 						},
 					},
 				},
@@ -625,9 +624,61 @@ export function buildToolSet({
 	}
 
 	return {
-		tools: toolDefinitions,
-		handlers,
+		tools: toolDefinitions.map(withSatelliteTarget),
+		handlers: new Map(
+			[...handlers].map(([name, handler]) => [
+				name,
+				name === TOOL_NAMES.copy ? handler : stripSatelliteTarget(handler),
+			]),
+		),
 		toolNameMapping,
+	};
+}
+
+/**
+ * Fixed `target` parameter every satellite tool takes (#547). Several
+ * satellites can serve one thread; the daemon delivers the call only to the
+ * satellite named here. The schema never varies with which satellites are
+ * live, so the cached tool prefix stays byte-stable as they come and go.
+ */
+const SATELLITE_TARGET_PARAM = {
+	type: "string",
+	description:
+		"Satellite to run on, as name@host (e.g. bound@MSI). Live satellites, with their working directory and shell, are listed in the session roster.",
+} as const;
+
+/** Add the required `target` satellite ref to a tool's schema (`boundless_copy` names stations instead). */
+function withSatelliteTarget(def: ToolDefinition): ToolDefinition {
+	if (def.function.name === TOOL_NAMES.copy) return def;
+	const params = (def.function.parameters ?? {}) as {
+		type?: unknown;
+		required?: unknown;
+		properties?: Record<string, unknown>;
+	};
+	const required = Array.isArray(params.required) ? (params.required as string[]) : [];
+	return {
+		...def,
+		function: {
+			...def.function,
+			parameters: {
+				...params,
+				type: params.type ?? "object",
+				properties: {
+					[SATELLITE_TARGET_ARG]: SATELLITE_TARGET_PARAM,
+					...(params.properties ?? {}),
+				},
+				required: [SATELLITE_TARGET_ARG, ...required.filter((r) => r !== SATELLITE_TARGET_ARG)],
+			},
+		},
+	};
+}
+
+/** The daemon routes on `target`; the handler (and any proxied MCP server) never sees it. */
+function stripSatelliteTarget(handler: ToolHandler): ToolHandler {
+	return (args, signal, cwd, context) => {
+		if (!(SATELLITE_TARGET_ARG in args)) return handler(args, signal, cwd, context);
+		const { [SATELLITE_TARGET_ARG]: _target, ...rest } = args;
+		return handler(rest, signal, cwd, context);
 	};
 }
 

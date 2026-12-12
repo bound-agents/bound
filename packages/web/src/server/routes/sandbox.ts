@@ -94,6 +94,36 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 				}
 				return c.json({ error: "Failed to write sandbox file", details: msg }, 500);
 			}
+		})
+
+		// Removes a satellite → satellite copy's staging file (#547) once the
+		// target satellite holds the bytes. Regular files only.
+		.delete("/file", async (c) => {
+			if (!clusterFs) {
+				return c.json({ error: "Sandbox filesystem not available" }, 503);
+			}
+			const path = c.req.query("path");
+			if (!path) {
+				return c.json({ error: "Missing required query parameter: path" }, 400);
+			}
+			const pathValidation = validateSandboxPath(path);
+			if (!pathValidation.ok) {
+				return c.json({ error: pathValidation.error }, 400);
+			}
+			try {
+				await clusterFs.rm(path);
+				return c.json({ deleted: path });
+			} catch (err) {
+				const e = err as Error & { code?: string };
+				const msg = e.message || String(err);
+				if (e.code === "ENOENT" || msg.startsWith("ENOENT:")) {
+					return c.json({ error: `File not found: ${path}` }, 404);
+				}
+				if (e.code === "EISDIR" || msg.startsWith("EISDIR:")) {
+					return c.json({ error: `Path is a directory: ${path}` }, 400);
+				}
+				return c.json({ error: "Failed to delete sandbox file", details: msg }, 500);
+			}
 		});
 
 	return app;

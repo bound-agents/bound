@@ -1005,6 +1005,8 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			thread_id     TEXT NOT NULL,
 			site_id       TEXT NOT NULL,
 			client_tools  TEXT,
+			satellite_ref TEXT,
+			satellite_meta TEXT,
 			created_at    TEXT NOT NULL,
 			deleted       INTEGER NOT NULL DEFAULT 0,
 			modified_at   TEXT NOT NULL
@@ -1613,6 +1615,17 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		db.run("ALTER TABLE client_sessions ADD COLUMN client_tools TEXT");
 	} catch {
 		/* already exists */
+	}
+
+	// #547: each tool-bearing session carries its `name@host` satellite ref and
+	// a JSON `{ cwd, os, shell }` descriptor so every host can route a
+	// `target`-qualified client tool to the named session and render the roster.
+	for (const column of ["satellite_ref", "satellite_meta"]) {
+		try {
+			db.run(`ALTER TABLE client_sessions ADD COLUMN ${column} TEXT`);
+		} catch {
+			/* already exists */
+		}
 	}
 
 	// Add origin_thread_id column to tasks (tracks the conversation that scheduled the task,

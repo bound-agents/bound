@@ -73,6 +73,8 @@ export const BOUND_TABLE_COLUMNS = {
 		thread_id: "text",
 		site_id: "text",
 		client_tools: "text?",
+		satellite_ref: "text?",
+		satellite_meta: "text?",
 		created_at: "text",
 		deleted: "integer",
 		modified_at: "text",

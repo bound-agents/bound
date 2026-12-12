@@ -578,6 +578,10 @@ export interface ClientSession extends SoftDeletable {
 	site_id: string;
 	/** JSON ToolDefinition[] registered by the session's client, or null. */
 	client_tools?: string | null;
+	/** `name@host` satellite ref of the session's client (#547), or null for a legacy row. */
+	satellite_ref?: string | null;
+	/** JSON `{ cwd, os, shell }` satellite descriptor (#547), or null. */
+	satellite_meta?: string | null;
 	created_at: string; // ISO 8601
 	modified_at: string; // ISO 8601
 }
@@ -1183,6 +1187,8 @@ export interface ClientToolPayload {
 	timeout_ms: number;
 	/** Workspace ref (`name` / `name@host`) the session thread is bound to (#421). */
 	workspace?: string;
+	/** Satellite ref (`name@host`, #547) the call must run on. */
+	target?: string;
 }
 
 /**

@@ -14,13 +14,51 @@ function fakeFs(
 	impl: Partial<{
 		readFileBuffer: (path: string) => Promise<Uint8Array>;
 		writeFile: (path: string, content: Uint8Array) => Promise<void>;
+		rm: (path: string) => Promise<void>;
 	}> = {},
 ): MountableFs {
 	return {
 		readFileBuffer: impl.readFileBuffer ?? (async () => new Uint8Array()),
 		writeFile: impl.writeFile ?? (async () => {}),
+		rm: impl.rm ?? (async () => {}),
 	} as unknown as MountableFs;
 }
+
+describe("sandbox routes — DELETE /file (#547 staging cleanup)", () => {
+	const del = (app: ReturnType<typeof createSandboxRoutes>, path: string) =>
+		app.request(`/file?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+
+	it("returns 503 without a cluster filesystem and 400 for a bad path", async () => {
+		expect((await del(createSandboxRoutes(null), "/tmp/x")).status).toBe(503);
+		expect((await del(createSandboxRoutes(fakeFs()), "tmp/x")).status).toBe(400);
+		expect(
+			(await createSandboxRoutes(fakeFs()).request("/file", { method: "DELETE" })).status,
+		).toBe(400);
+	});
+
+	it("removes the file and maps ENOENT/EISDIR/other errors", async () => {
+		const removed: string[] = [];
+		const ok = await del(
+			createSandboxRoutes(fakeFs({ rm: async (p) => void removed.push(p) })),
+			"/tmp/.boundless-transfer/a",
+		);
+		expect(ok.status).toBe(200);
+		expect(removed).toEqual(["/tmp/.boundless-transfer/a"]);
+		const failing = (err: FsError) =>
+			createSandboxRoutes(
+				fakeFs({
+					rm: async () => {
+						throw err;
+					},
+				}),
+			);
+		expect(
+			(await del(failing(Object.assign(new Error("gone"), { code: "ENOENT" })), "/a")).status,
+		).toBe(404);
+		expect((await del(failing(new Error("EISDIR: dir")), "/a")).status).toBe(400);
+		expect((await del(failing(new Error("boom")), "/a")).status).toBe(500);
+	});
+});
 
 describe("sandbox routes — GET /file", () => {
 	it("returns 503 when no cluster filesystem is wired", async () => {

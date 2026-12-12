@@ -8,6 +8,7 @@ import {
 	findClusterConfigValueByKey,
 	findFileContentByPathActive,
 	findTaskClaimedAtById,
+	findThreadParentIdById,
 	findThreadSummaryById,
 	findThreadSummaryStateById,
 	listCrossThreadSummaries,
@@ -43,6 +44,7 @@ import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
+import { listThreadSatellites } from "./delegation";
 import { listAgentSkillIndex } from "./mcp-skills";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
 import { resolveOffloadPointer } from "./offload-recovery";
@@ -78,6 +80,7 @@ import {
 	extractAssistantSeedText,
 	flattenRecencyEntries,
 	formatRelevantMemoryTitleLine,
+	type LiveStateSatellite,
 	type LiveStateTaskEntry,
 	loadAppliedAdvisoriesForLiveState,
 	loadDetailEntries,
@@ -628,6 +631,8 @@ interface VolatileSectionInputs {
 	digest: ReturnType<typeof buildCrossThreadDigest>;
 	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
 	friction: ReturnType<typeof loadFrictionForLiveState>;
+	/** Live satellites on the thread (#547), rendered in the Live State tail. */
+	satellites?: LiveStateSatellite[];
 	taskDigestEntries: LiveStateTaskEntry[];
 	taskDigestLines: string[];
 	tiers: TieredEnrichment;
@@ -636,8 +641,35 @@ interface VolatileSectionInputs {
 }
 
 /**
+/**
+ * Live satellites (#547) for the Live State roster: the thread's own
+ * satellite sessions plus, for an aux thread, its parent's (which serve it).
+ * Varying tail only, so a satellite connecting, dropping, or being targeted
+ * never touches the cached prefix.
+ */
+function loadSatellitesForLiveState(
+	db: Database,
+	threadId: string,
+	siteId: string | undefined,
+): LiveStateSatellite[] {
+	try {
+		const parent = findThreadParentIdById(db, threadId)?.parent_thread_id;
+		const threadIds = parent ? [threadId, parent] : [threadId];
+		return listThreadSatellites(db, threadIds, siteId ?? "").map((s) => ({
+			ref: s.ref,
+			hostName: s.hostName,
+			live: s.live,
+			...(s.meta.cwd ? { cwd: s.meta.cwd } : {}),
+			...(s.meta.os ? { os: s.meta.os } : {}),
+			...(s.meta.shell ? { shell: s.meta.shell } : {}),
+		}));
+	} catch {
+		return [];
+	}
+}
+
+/**
  * Scenario A starts an un-compacted thread with a frozen sibling-summary seed
- * on the stable channel. Scenario B is a freshness delta after idle time, so
  * it remains on the varying tail.
  */
 function splitCrossThreadSummaryPlacement(
@@ -730,6 +762,7 @@ function loadVolatileSectionInputs(args: {
 		splitCrossThreadSummaryPlacement(threadState, nowMs, allSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(db, nowMs);
 	const friction = loadFrictionForLiveState(db);
+	const satellites = loadSatellitesForLiveState(db, threadId, siteId);
 	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName);
 
 	const { taskDigestEntries, taskDigestLines, tiers } = withChildSpan(
@@ -763,6 +796,7 @@ function loadVolatileSectionInputs(args: {
 		digest,
 		advisories,
 		friction,
+		satellites,
 		taskDigestEntries,
 		taskDigestLines,
 		tiers,
@@ -869,6 +903,8 @@ interface ComposeVolatileSectionsParams {
 	fileEntries: ReturnType<typeof loadFileModificationsForLiveState>;
 	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
 	friction: ReturnType<typeof loadFrictionForLiveState>;
+	/** Live satellites on the thread (#547). */
+	satellites?: LiveStateSatellite[];
 	/**
 	 * L2 (graph-seeded) + L3 (recency) entries. Filter to `tier='default'`
 	 * before rendering to avoid double-rendering entries already handled by
@@ -1001,6 +1037,7 @@ function composeVolatileSections(params: ComposeVolatileSectionsParams): {
 		budgetPressure: params.budgetPressure,
 		nowMs: params.nowMs,
 		currentHost: params.currentHost,
+		satellites: params.satellites,
 	});
 	varyingLines.push(...ls.lines);
 
@@ -1209,6 +1246,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		splitCrossThreadSummaryPlacement(coldThreadState, nowMs, coldAllSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(params.db, nowMs);
 	const friction = loadFrictionForLiveState(params.db);
+	const satellites = loadSatellitesForLiveState(params.db, params.threadId, params.siteId);
 
 	// Compute task and file entries
 	const {
@@ -1279,6 +1317,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			fileEntries,
 			advisories,
 			friction,
+			satellites,
 			recencyEntries: relevantMemorySelection,
 			budgetPressure: false,
 			activeSkills,
@@ -2272,6 +2311,7 @@ Original output was too large for the context window. If you need the full conte
 			fileEntries: inputs.fileEntries,
 			advisories: inputs.advisories,
 			friction: inputs.friction,
+			satellites: inputs.satellites,
 			recencyEntries: nhRelevantMemory,
 			budgetPressure: false,
 			activeSkills: [],
@@ -2475,6 +2515,7 @@ Original output was too large for the context window. If you need the full conte
 			fileEntries: inputs.fileEntries,
 			advisories: inputs.advisories,
 			friction: inputs.friction,
+			satellites: inputs.satellites,
 			recencyEntries: recencyBP,
 			budgetPressure: true,
 			activeSkills: [],

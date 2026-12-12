@@ -2130,6 +2130,22 @@ export interface LiveStateInput {
 	 * `local` resolves false, which is the correct conservative default.
 	 */
 	currentHost?: string;
+	/**
+	 * Live satellites (#547) serving the current thread: every `boundless`
+	 * client a `target`-qualified client tool can run on. Rendered first so the
+	 * fixed tool schemas never have to change as satellites come and go.
+	 */
+	satellites?: LiveStateSatellite[];
+}
+
+/** One `name@host` satellite on the current thread (#547). */
+export interface LiveStateSatellite {
+	ref: string;
+	hostName: string;
+	cwd?: string;
+	os?: string;
+	shell?: string;
+	live: boolean;
 }
 
 const LIVE_STATE_FOOTER =
@@ -2192,6 +2208,21 @@ export function renderLiveState(input: LiveStateInput): RenderedSection {
 	// totality preserved. R-VC5 fixed ordering preserved: thread → task → file
 	// → advisory → synthesis-backlog.
 	lines.push(`<live-state sources="${escapeXmlAttr(LIVE_STATE_FOOTER)}">`);
+
+	// #547: the current thread's satellites — the `target` values its
+	// `boundless_*` tools accept. Never capped: an omitted satellite is one the
+	// model cannot address.
+	for (const s of input.satellites ?? []) {
+		const attrs = [
+			`satellite="${escapeXmlAttr(s.ref)}"`,
+			`host="${escapeXmlAttr(s.hostName)}"`,
+			...(s.cwd ? [`cwd="${escapeXmlAttr(s.cwd)}"`] : []),
+			...(s.os ? [`os="${escapeXmlAttr(s.os)}"`] : []),
+			...(s.shell ? [`shell="${escapeXmlAttr(s.shell)}"`] : []),
+			`live="${s.live}"`,
+		];
+		lines.push(`<session ${attrs.join(" ")}/>`);
+	}
 
 	// §5.3 step 1 — cross-thread entries (R-VC7). `local` = a live client
 	// session for this thread sits on the host assembling the context.

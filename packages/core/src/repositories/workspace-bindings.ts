@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { insertRow, softDelete, updateRow } from "../change-log";
 import { getAll, getOne, queryBuilder } from "../query-builder";
-import { CLIENT_SESSION_HOST_STALE_MS } from "./client-sessions";
+import {
+	CLIENT_SESSION_HOST_STALE_MS,
+	parseSatelliteMeta,
+	type SatelliteMeta,
+} from "./client-sessions";
 
 /**
  * Workspace bindings (#342) route a thread's `boundless_*` client tools to a
@@ -202,6 +206,8 @@ export interface WorkspaceSessionAdvertisement {
 	hostName: string;
 	/** Serialized client tool definitions (the `client_sessions.client_tools` shape). */
 	clientTools: string;
+	/** Satellite descriptor (#547), when the advertising host recorded one. */
+	meta?: SatelliteMeta;
 }
 
 function workspaceSessionKey(siteId: string, connectionId: string): string {
@@ -217,6 +223,7 @@ export function advertiseWorkspaceSession(
 		name: string;
 		hostName: string;
 		clientTools: string;
+		meta?: SatelliteMeta;
 	},
 ): void {
 	const value = JSON.stringify({
@@ -224,6 +231,7 @@ export function advertiseWorkspaceSession(
 		site_id: input.siteId,
 		host_name: input.hostName,
 		client_tools: input.clientTools,
+		...(input.meta && Object.keys(input.meta).length > 0 ? { meta: input.meta } : {}),
 	});
 	const key = workspaceSessionKey(input.siteId, input.connectionId);
 	const current = getOne(
@@ -285,11 +293,16 @@ function parseAdvertisement(raw: string): WorkspaceSessionAdvertisement | null {
 		) {
 			return null;
 		}
+		const meta =
+			parsed.meta && typeof parsed.meta === "object"
+				? parseSatelliteMeta(JSON.stringify(parsed.meta))
+				: undefined;
 		return {
 			name: parsed.name,
 			siteId: parsed.site_id,
 			hostName: parsed.host_name,
 			clientTools: parsed.client_tools,
+			...(meta ? { meta } : {}),
 		};
 	} catch {
 		return null;

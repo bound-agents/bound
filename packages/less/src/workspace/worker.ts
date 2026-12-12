@@ -117,7 +117,10 @@ export class WorkspaceWorker {
 		client.on("tool:cancel", this.onCancel);
 		client.on("workspace:thread_bound", this.onBound);
 		client.on("workspace:thread_unbound", this.onUnbound);
-		client.configureTools(tools, { systemPromptAddition: this.systemPromptAddition() });
+		client.configureTools(tools, {
+			systemPromptAddition: this.systemPromptAddition(),
+			satellite: { name: this.opts.name, cwd: this.worktrees.repoPath, os: process.platform },
+		});
 		client.registerWorkspace(this.opts.name);
 		const interval = this.opts.sweepIntervalMs ?? Math.min(this.opts.idleTtlMs, 60_000);
 		this.sweepTimer = setInterval(() => void this.sweepIdle(), interval);

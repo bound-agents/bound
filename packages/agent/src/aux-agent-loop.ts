@@ -19,9 +19,11 @@ import { parseContentBlocks } from "./agent-loop-utils";
 import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import { buildCacheMarkers, coldPathPlaceCacheMarker } from "./cache-marker";
 import { CACHE_TTL } from "./cache-prediction";
+import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { assembleContext, computeBaseTruncationTarget, realTimeClock } from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
 import { injectNotificationMessage } from "./notification-injection";
+import { routeClientToolCall, runSatelliteToSatelliteCopy } from "./satellite-routing";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import type { AgentLoopResult } from "./types";
 
@@ -343,18 +345,59 @@ export class AuxAgentLoop extends BoundAgentLoop {
 
 		for (const { toolCall } of batch.deferred) {
 			const connectionId = this.config.connectionId;
-			if (!connectionId) {
+			const parentThreadId = findThreadParentIdById(
+				this.ctx.db,
+				this.config.threadId,
+			)?.parent_thread_id;
+			// #547: route strictly by the call's satellite `target`; the parent's
+			// sessions serve an aux thread.
+			const route = routeClientToolCall(this.ctx.db, {
+				threadIds: parentThreadId ? [this.config.threadId, parentThreadId] : [this.config.threadId],
+				localSiteId: this.ctx.siteId,
+				toolName: toolCall.name,
+				args: toolCall.input,
+			});
+			if (route.kind === "error" || route.kind === "satellite-copy") {
+				const outcome =
+					route.kind === "error"
+						? { content: route.error, isError: true }
+						: await runSatelliteToSatelliteCopy(toolCall.input, (args) =>
+								dispatchAwaitableClientTool({
+									db: this.ctx.db,
+									eventBus: this.ctx.eventBus,
+									siteId: this.ctx.siteId,
+									threadId: this.config.threadId,
+									sessionThreadId: parentThreadId ?? undefined,
+									toolName: toolCall.name,
+									args,
+									connectionId,
+									timeoutMs: clientToolWaitMs(toolCall.input),
+								}),
+							);
+				this.persistRelayedClientToolResult(toolCall.id, outcome.content, outcome.isError);
+				// Like the no-session failure below, a routing error leaves the frame
+				// unpaired; a completed copy pairs its result in-frame.
+				if (route.kind === "satellite-copy") {
+					frame.messages.push({
+						role: "tool_result",
+						content: parseContentBlocks(outcome.content),
+						tool_use_id: toolCall.id,
+					});
+				}
+				acknowledgeToolResultForCall(this.ctx.db, this.config.threadId, toolCall.id);
+				continue;
+			}
+			if (!connectionId || route.kind === "remote") {
 				// No local WS connection. The parent's session may live on another
 				// host (#295): relay the call there (invariant #21). The session
 				// host's WS layer routes an aux thread's call to the parent's
 				// subscriptions, so the aux thread id rides the payload unchanged.
-				const parentThreadId = findThreadParentIdById(
-					this.ctx.db,
-					this.config.threadId,
-				)?.parent_thread_id;
-				const sessionHost = parentThreadId
-					? resolveClientSessionHost(this.ctx.db, parentThreadId, this.ctx.siteId)
-					: null;
+				const sessionHost =
+					route.kind === "remote"
+						? route.host
+						: parentThreadId
+							? resolveClientSessionHost(this.ctx.db, parentThreadId, this.ctx.siteId)
+							: null;
 				if (sessionHost) {
 					// The session host waits as long as a local aux would (#278) and
 					// owns the call's expiry there.

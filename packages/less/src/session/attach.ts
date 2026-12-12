@@ -2,16 +2,17 @@
  * Attach flow: connects to an existing thread with ordered initialization.
  */
 
+import { basename } from "node:path";
 import type { Implementation } from "@agentclientprotocol/sdk";
 import type { BoundClient } from "@bound/client";
-import type { Message } from "@bound/shared";
+import { type Message, satelliteNameFromBasename } from "@bound/shared";
 import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
 import { withLessTelemetry } from "../telemetry";
 import { buildSessionPrompt, buildToolSet, keepToolSetInSync } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
-import type { ResolvedShell } from "../tools/shell";
+import { type ResolvedShell, resolveShell } from "../tools/shell";
 import {
 	annotateMessagesWithProvenance,
 	buildMessageProvenanceMap,
@@ -312,6 +313,7 @@ async function configureSessionToolsInner(
 		systemPromptAddition,
 		frozenSessionPrompt,
 		legacySystemPromptAddition,
+		satellite: satelliteIdentity(cwd, shell),
 	});
 
 	// Re-send session:configure when the MCP catalog changes (list_changed, an
@@ -344,6 +346,7 @@ async function configureSessionToolsInner(
 								systemPromptAddition: prompt.systemPromptAddition,
 								frozenSessionPrompt: prompt.frozenSessionPrompt,
 								legacySystemPromptAddition: prompt.legacySystemPromptAddition,
+								satellite: satelliteIdentity(cwd, shell),
 							});
 							logger.info("attach_flow_tools_reconfigured", {
 								threadId,
@@ -363,4 +366,21 @@ async function configureSessionToolsInner(
 
 	logger.info("attach_flow_configured", { threadId, mcpFailures: mcpFailures.length });
 	return { mcpFailures };
+}
+
+/**
+ * The `session:configure` satellite identity (#547): the daemon names this
+ * session `<basename(cwd)>@<host_name>` and lists its cwd, OS, and shell in
+ * the live satellite roster.
+ */
+function satelliteIdentity(
+	cwd: string,
+	shell: ResolvedShell | undefined,
+): { name: string; cwd: string; os: string; shell: string } {
+	return {
+		name: satelliteNameFromBasename(basename(cwd)),
+		cwd,
+		os: process.platform,
+		shell: (shell ?? resolveShell(undefined)).toolName,
+	};
 }

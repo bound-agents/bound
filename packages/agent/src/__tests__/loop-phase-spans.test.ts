@@ -189,6 +189,12 @@ describe("loop.turn phase and wait spans (#413)", () => {
 
 	describe("aux inline client-tool wait", () => {
 		function auxLoop(bus: EventEmitter): WaitProbeLoop {
+			// The aux's satellite on this host (#547); calls target it by ref.
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT OR IGNORE INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES ('sat', 'conn-1', 'aux-thread', 'site', 'bound@host', ?, 0, ?)",
+				[now, now],
+			);
 			return new WaitProbeLoop(
 				ctx(bus),
 				{} as never,
@@ -217,7 +223,11 @@ describe("loop.turn phase and wait spans (#413)", () => {
 				);
 			});
 
-			await loop.runDeferred({ id: "call-T", name: "boundless_read", input: {} });
+			await loop.runDeferred({
+				id: "call-T",
+				name: "boundless_read",
+				input: { target: "bound@host" },
+			});
 
 			const span = waitSpan();
 			expect(span.attributes["wait.timeout_ms"]).toBe(50);
@@ -229,7 +239,11 @@ describe("loop.turn phase and wait spans (#413)", () => {
 			const loop = auxLoop(bus);
 			bus.on("client_tool_call:created", () => loop.abortNow());
 
-			await loop.runDeferred({ id: "call-A", name: "boundless_read", input: {} });
+			await loop.runDeferred({
+				id: "call-A",
+				name: "boundless_read",
+				input: { target: "bound@host" },
+			});
 
 			expect(waitSpan().attributes["wait.outcome"]).toBe("aborted");
 		});
@@ -244,7 +258,7 @@ describe("loop.turn phase and wait spans (#413)", () => {
 			await loop.runDeferred({
 				id: "call-B",
 				name: "boundless_bash",
-				input: { command: "true", timeout: 60_000 },
+				input: { target: "bound@host", command: "true", timeout: 60_000 },
 			});
 
 			expect(waitSpan().attributes["wait.timeout_ms"]).toBe(90_000);
@@ -262,7 +276,11 @@ describe("loop.turn phase and wait spans (#413)", () => {
 			const turn = trace.getTracer("test").startSpan("loop.turn");
 			await context.with(trace.setSpan(context.active(), turn), () =>
 				traceLoopPhase("loop.post_persist", () =>
-					loop.runDeferred({ id: "call-D", name: "boundless_read", input: {} }),
+					loop.runDeferred({
+						id: "call-D",
+						name: "boundless_read",
+						input: { target: "bound@host" },
+					}),
 				),
 			);
 			turn.end();

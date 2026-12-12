@@ -1,0 +1,164 @@
+import { Database } from "bun:sqlite";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { applySchema, insertRow } from "@bound/core";
+import { listThreadSatellites, resolveSatelliteSessionHost } from "../delegation";
+import { clientToolTargetRef, routeClientToolCall } from "../satellite-routing";
+import { renderLiveState } from "../summary-extraction";
+
+const LOCAL = "site-local";
+const REMOTE = "site-remote";
+const STALE = "site-stale";
+let db: Database;
+
+function seedHost(siteId: string, hostName: string, ageMs: number): void {
+	const at = new Date(Date.now() - ageMs).toISOString();
+	insertRow(
+		db,
+		"hosts",
+		{
+			site_id: siteId,
+			host_name: hostName,
+			online_at: at,
+			modified_at: at,
+			deleted: 0,
+			work_spool_capable: 1,
+		} as never,
+		siteId,
+	);
+}
+
+function seedSatellite(threadId: string, siteId: string, ref: string, meta?: object): void {
+	const at = new Date().toISOString();
+	insertRow(
+		db,
+		"client_sessions",
+		{
+			id: `${ref}::${threadId}`,
+			connection_id: `${ref}-conn`,
+			thread_id: threadId,
+			site_id: siteId,
+			client_tools: "[]",
+			satellite_ref: ref,
+			satellite_meta: meta ? JSON.stringify(meta) : null,
+			created_at: at,
+			modified_at: at,
+			deleted: 0,
+		},
+		siteId,
+	);
+}
+
+beforeEach(() => {
+	db = new Database(":memory:");
+	applySchema(db);
+	seedHost(LOCAL, "laptop", 0);
+	seedHost(REMOTE, "MSI", 1000);
+	seedHost(STALE, "old", 60 * 60 * 1000);
+	seedSatellite("t", LOCAL, "bound@laptop", { cwd: "/src/bound", shell: "boundless_bash" });
+	seedSatellite("t", REMOTE, "bound@MSI", { os: "win32", shell: "boundless_pwsh" });
+	seedSatellite("t", STALE, "bound@old");
+});
+
+describe("resolveSatelliteSessionHost (#547)", () => {
+	it("routes each ref to exactly its own host", () => {
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@laptop")).toEqual({
+			kind: "local",
+		});
+		const remote = resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@MSI");
+		expect(remote.kind).toBe("remote");
+		if (remote.kind === "remote") expect(remote.host.site_id).toBe(REMOTE);
+	});
+
+	it("reports an offline satellite instead of falling back", () => {
+		const stale = resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@old");
+		expect(stale.kind).toBe("missing");
+		if (stale.kind === "missing") {
+			expect(stale.error).toContain("satellite bound@old is offline");
+			expect(stale.error).toContain("bound@MSI, bound@laptop");
+		}
+	});
+
+	it("reports an unknown satellite with the live roster", () => {
+		const unknown = resolveSatelliteSessionHost(db, ["t"], LOCAL, "ghost@laptop");
+		expect(unknown).toEqual({
+			kind: "missing",
+			error: "unknown satellite ghost@laptop; live satellites: bound@MSI, bound@laptop",
+		});
+	});
+
+	it("treats this host's own sessions as live whatever its synced heartbeat says", () => {
+		seedSatellite("t", STALE, "other@old");
+		expect(resolveSatelliteSessionHost(db, ["t"], STALE, "other@old")).toEqual({ kind: "local" });
+	});
+});
+
+describe("routeClientToolCall (#547)", () => {
+	const route = (toolName: string, args: Record<string, unknown>) =>
+		routeClientToolCall(db, { threadIds: ["t"], localSiteId: LOCAL, toolName, args });
+
+	it("leaves non-satellite client tools on the legacy path", () => {
+		expect(route("external_tool", {})).toEqual({ kind: "legacy" });
+		expect(clientToolTargetRef("external_tool", { target: "bound@MSI" })).toBeUndefined();
+	});
+
+	it("routes by target and errors on a missing target", () => {
+		expect(route("boundless_read", { target: "bound@laptop" })).toEqual({
+			kind: "local",
+			ref: "bound@laptop",
+		});
+		expect(route("boundless_bash", { target: "bound@MSI" }).kind).toBe("remote");
+		const missing = route("boundless_bash", { command: "ls" });
+		expect(missing.kind).toBe("error");
+	});
+
+	it("routes bms copies to their satellite end and stages satellite ↔ satellite copies", () => {
+		expect(route("boundless_copy", { source: "bms", target: "bound@MSI" })).toMatchObject({
+			kind: "remote",
+			ref: "bound@MSI",
+		});
+		expect(route("boundless_copy", { source: "bound@laptop", target: "bound@MSI" })).toEqual({
+			kind: "satellite-copy",
+			source: "bound@laptop",
+			target: "bound@MSI",
+		});
+		const deadEnd = route("boundless_copy", { source: "bound@laptop", target: "bound@old" });
+		expect(deadEnd.kind).toBe("error");
+	});
+});
+
+describe("satellite roster in Live State (#547)", () => {
+	const render = (satellites: ReturnType<typeof listThreadSatellites>) =>
+		renderLiveState({
+			crossThreadEntries: [],
+			taskEntries: [],
+			fileEntries: [],
+			advisories: [],
+			synthesisBacklogCount: null,
+			budgetPressure: false,
+			nowMs: Date.now(),
+			satellites: satellites.map((s) => ({
+				ref: s.ref,
+				hostName: s.hostName,
+				live: s.live,
+				...s.meta,
+			})),
+		}).lines;
+
+	it("renders each satellite with cwd, OS, shell, and liveness", () => {
+		const lines = render(listThreadSatellites(db, ["t"], LOCAL));
+		expect(lines).toContain(
+			'<session satellite="bound@laptop" host="laptop" cwd="/src/bound" shell="boundless_bash" live="true"/>',
+		);
+		expect(lines).toContain(
+			'<session satellite="bound@MSI" host="MSI" os="win32" shell="boundless_pwsh" live="true"/>',
+		);
+		expect(lines).toContain('<session satellite="bound@old" host="old" live="false"/>');
+	});
+
+	it("renders the roster in ref order, so it never depends on connect order", () => {
+		const forward = listThreadSatellites(db, ["t"], LOCAL);
+		expect(forward.map((s) => s.ref)).toEqual(["bound@MSI", "bound@laptop", "bound@old"]);
+		expect(render([...forward].reverse())).not.toEqual(render(forward));
+		expect(render(listThreadSatellites(db, ["t"], LOCAL))).toEqual(render(forward));
+	});
+});

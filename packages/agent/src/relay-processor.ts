@@ -170,6 +170,7 @@ import {
 import type { MCPClient } from "./mcp-client.js";
 import { reconcileModelReferenceAdvisories } from "./model-reference-reconciler.js";
 import { fromEventBus } from "./rx-utils.js";
+import { clientToolTargetRef } from "./satellite-routing.js";
 import type { AgentLoopConfig } from "./types.js";
 import { deliverNotificationWakeup } from "./wakeup-routing.js";
 import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
@@ -364,8 +365,15 @@ export interface ClientToolResolver {
 	 * Live local connection holding `toolName` for `threadId`. A relayed call
 	 * may pass the session thread's `workspace` ref (#421) so the resolver can
 	 * attach a matching local workspace connection before the binding syncs.
+	 * `target` (#547) restricts the match to the connection holding that
+	 * `name@host` satellite ref.
 	 */
-	getConnectionForTool(threadId: string, toolName: string, workspace?: string): string | undefined;
+	getConnectionForTool(
+		threadId: string,
+		toolName: string,
+		workspace?: string,
+		target?: string,
+	): string | undefined;
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
 	/**
 	 * Session-frozen prompt bytes (boundless git-context + context-files) the
@@ -1841,11 +1849,14 @@ export class RelayProcessor {
 		// resolved us from the synced `client_sessions` table, which can lag a
 		// session move/drop; the authoritative check is the in-memory registry.
 		// `workspace` lets a workspace host attach the thread on demand when the
-		// call outruns the binding row's sync (#421).
+		// call outruns the binding row's sync (#421). `target` (#547) restricts
+		// delivery to the connection holding the named satellite ref; a missing
+		// satellite is an error, never a fallback to another session here.
 		const connectionId = this.wsRegistry?.getConnectionForTool(
 			payload.thread_id,
 			payload.tool_name,
 			payload.workspace,
+			payload.target ?? clientToolTargetRef(payload.tool_name, payload.args),
 		);
 		if (!connectionId) {
 			this.logger.warn("[relay] client_tool: no live local WS session for thread/tool", {

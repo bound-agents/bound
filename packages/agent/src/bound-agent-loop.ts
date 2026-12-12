@@ -129,6 +129,11 @@ import { createRelayBackend } from "./relay-backend";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
 import { createRelayStream$, getRelayAttemptInfo, relayHostRouteKey } from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
+import {
+	clientToolTargetRef,
+	routeClientToolCall,
+	runSatelliteToSatelliteCopy,
+} from "./satellite-routing";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
 const RELAY_WAIT_CANCELLED: RelayWaitResult = {
@@ -3170,7 +3175,49 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			for (const pending of batch.deferred) {
 				const { toolCall } = pending;
 				const connectionId = this.config.connectionId;
-				if (connectionId) {
+				// #547: a `boundless_*` call runs only on the satellite its `target`
+				// names; an unknown/offline target is the tool result, never a
+				// fallback to another session.
+				const route = routeClientToolCall(this.ctx.db, {
+					threadIds: [this.config.threadId],
+					localSiteId: this.ctx.siteId,
+					toolName: toolCall.name,
+					args: toolCall.input,
+				});
+				if (route.kind === "error") {
+					batch.results.push({
+						toolCall,
+						result: { content: route.error, exitCode: 1, durationMs: 0 },
+					});
+					continue;
+				}
+				if (route.kind === "satellite-copy") {
+					const copied = await runSatelliteToSatelliteCopy(toolCall.input, (args) =>
+						dispatchAwaitableClientTool({
+							db: this.ctx.db,
+							eventBus: this.ctx.eventBus,
+							siteId: this.ctx.siteId,
+							threadId: this.config.threadId,
+							toolName: toolCall.name,
+							args,
+							connectionId,
+							timeoutMs: this.inferenceTimeoutMs,
+							signal: this.config.abortSignal,
+							topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+						}),
+					);
+					batch.results.push({
+						toolCall,
+						result: {
+							content: capToolResultContent(copied.content),
+							exitCode: copied.isError ? 1 : 0,
+							durationMs: 0,
+							metadata: { target_host: route.source },
+						},
+					});
+					continue;
+				}
+				if (connectionId && route.kind !== "remote") {
 					// A local client result arrives asynchronously after this loop exits.
 					stillDeferred.push(pending);
 					const entryId = enqueueClientToolCall(
@@ -3199,11 +3246,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					continue;
 				}
 
-				const sessionHost = resolveClientSessionHost(
-					this.ctx.db,
-					this.config.threadId,
-					this.ctx.siteId,
-				);
+				const sessionHost =
+					route.kind === "remote"
+						? route.host
+						: resolveClientSessionHost(this.ctx.db, this.config.threadId, this.ctx.siteId);
 				if (!sessionHost) {
 					this.ctx.logger.error("Client tool call without a live session anywhere", {
 						tool: toolCall.name,
@@ -3224,6 +3270,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// A remote client result is awaited synchronously, so it belongs to this
 				// active loop and can take the normal persistence/continuation track.
 				const remoteResult = await this.relayDeferredClientTool(toolCall, sessionHost);
+				if (route.kind === "remote") {
+					remoteResult.metadata = { ...remoteResult.metadata, target_host: route.ref };
+				}
 				batch.results.push({ toolCall, result: remoteResult });
 			}
 			batch.deferred.splice(0, batch.deferred.length, ...stillDeferred);
@@ -3268,6 +3317,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			: context.active();
 		const traceCarrier = context.with(dispatchCtx, () => injectTraceContext());
 		const workspace = findThreadWorkspaceRefString(this.ctx.db, this.config.threadId);
+		const target = clientToolTargetRef(toolCall.name, toolCall.input);
 
 		const payload: ClientToolPayload = {
 			thread_id: this.config.threadId,
@@ -3276,6 +3326,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			args: toolCall.input,
 			timeout_ms: clientWaitMs,
 			...(workspace ? { workspace } : {}),
+			...(target ? { target } : {}),
 		};
 		const clientToolKey = `client-tool:${this.config.threadId}:${toolCall.id}`;
 		let awaitId: string;

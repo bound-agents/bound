@@ -190,7 +190,7 @@ describe("headless workspace sessions (#342)", () => {
 		expect(handler.registry.getClientToolsForThread("t1").size).toBe(0);
 	});
 
-	it("defers to an interactive session on the thread and resumes after it leaves", () => {
+	it("defers to an interactive session holding the same satellite ref and resumes after it leaves", () => {
 		seedThread("t1");
 		setThreadWorkspaceBinding(db, "t1", "bound", LOCAL);
 		const tui = new MockWebSocket();
@@ -199,7 +199,11 @@ describe("headless workspace sessions (#342)", () => {
 		handler.message(tuiWs, JSON.stringify({ type: "thread:subscribe", thread_id: "t1" }));
 		handler.message(
 			tuiWs,
-			JSON.stringify({ type: "session:configure", tools: [tool("boundless_read")] }),
+			JSON.stringify({
+				type: "session:configure",
+				tools: [tool("boundless_read")],
+				satellite: { name: "bound" },
+			}),
 		);
 		const ws = openWorkspace("bound");
 		expect(ws.frames("workspace:thread_bound")).toHaveLength(0);
@@ -226,6 +230,7 @@ describe("headless workspace sessions (#342)", () => {
 			const configure = JSON.stringify({
 				type: "session:configure",
 				tools: [tool("boundless_read")],
+				satellite: { name: "bound" },
 			});
 			const frames =
 				order === "subscribe-then-configure" ? [subscribe, configure] : [configure, subscribe];
@@ -251,6 +256,70 @@ describe("headless workspace sessions (#342)", () => {
 			expect(liveSessions("t1")).toHaveLength(1);
 		});
 	}
+
+	it("serves a workspace and an interactive session with different refs side by side (#547)", () => {
+		seedThread("t1");
+		setThreadWorkspaceBinding(db, "t1", "bound", LOCAL);
+		const ws = openWorkspace("bound");
+		const tui = new MockWebSocket();
+		const tuiWs = tui as unknown as ServerWebSocket<unknown>;
+		handler.open(tuiWs);
+		handler.message(tuiWs, JSON.stringify({ type: "thread:subscribe", thread_id: "t1" }));
+		handler.message(
+			tuiWs,
+			JSON.stringify({
+				type: "session:configure",
+				tools: [tool("boundless_read")],
+				satellite: { name: "w2-m1", cwd: "/src/w2-m1" },
+			}),
+		);
+		expect(ws.frames("session:evicted")).toHaveLength(0);
+		const refs = db
+			.query(
+				"SELECT satellite_ref FROM client_sessions WHERE thread_id = 't1' AND deleted = 0 ORDER BY satellite_ref",
+			)
+			.all() as Array<{ satellite_ref: string }>;
+		expect(refs.map((r) => r.satellite_ref)).toEqual(["bound@laptop", "w2-m1@laptop"]);
+		const workspaceConn = handler.registry.getConnectionForTool(
+			"t1",
+			"boundless_read",
+			undefined,
+			"bound@laptop",
+		);
+		const tuiConn = handler.registry.getConnectionForTool(
+			"t1",
+			"boundless_read",
+			undefined,
+			"w2-m1@laptop",
+		);
+		expect(workspaceConn).toBeDefined();
+		expect(tuiConn).toBeDefined();
+		expect(tuiConn).not.toBe(workspaceConn);
+
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c-tui",
+			entryId: "e-tui",
+			toolName: "boundless_read",
+			arguments: { target: "w2-m1@laptop", file_path: "a" },
+		});
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c-ws",
+			entryId: "e-ws",
+			toolName: "boundless_read",
+			arguments: { target: "bound@laptop", file_path: "b" },
+		});
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c-gone",
+			entryId: "e-gone",
+			toolName: "boundless_read",
+			arguments: { target: "other@laptop", file_path: "c" },
+		});
+		expect(tui.frames("tool:call").map((f) => f.call_id)).toEqual(["c-tui"]);
+		expect(ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c-ws"]);
+	});
 
 	it("drops the session and reaps pending calls when the worker disconnects", () => {
 		seedThread("t1");

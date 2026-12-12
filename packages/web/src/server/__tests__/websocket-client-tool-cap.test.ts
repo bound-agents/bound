@@ -288,7 +288,12 @@ describe("per-session client tool admission (#315)", () => {
 			{} as never,
 			{ threadId: "aux-2", userId: USER_ID, connectionId },
 		);
-		const run = loop.runDeferred({ id: "c2", name: TOOL, input: {} });
+		// No hosts row: the daemon's satellite ref falls back to its site id (#547).
+		const run = loop.runDeferred({
+			id: "c2",
+			name: TOOL,
+			input: { target: `boundless@${SITE_ID}` },
+		});
 		createCall(srv, "aux-3", "c3");
 		await Bun.sleep(40);
 		expect(client.toolCalls()).toEqual(["c1"]);

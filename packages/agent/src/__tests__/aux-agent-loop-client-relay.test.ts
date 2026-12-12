@@ -65,10 +65,11 @@ describe("aux client tools relay to the parent's session host (#295)", () => {
 		);
 	}
 
+	/** The parent's satellite on `siteId`; #547 calls name it in `target`. */
 	function addParentSession(siteId: string): void {
 		const now = new Date().toISOString();
 		db.run(
-			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, deleted, modified_at) VALUES (?, 'conn', 'parent', ?, ?, 0, ?)",
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES (?, 'conn', 'parent', ?, 'bound@MSI', ?, 0, ?)",
 			[`s-${siteId}`, siteId, now, now],
 		);
 	}
@@ -77,7 +78,11 @@ describe("aux client tools relay to the parent's session host (#295)", () => {
 		addParentSession("msi");
 		const loop = makeLoop();
 
-		const frame = await loop.run1({ id: "c1", name: "boundless_read", input: { path: "x" } });
+		const frame = await loop.run1({
+			id: "c1",
+			name: "boundless_read",
+			input: { target: "bound@MSI", path: "x" },
+		});
 
 		expect(loop.relayed).toEqual([{ callId: "c1", host: "msi" }]);
 		expect(findToolResultByThreadAndCallId(db, "aux", "c1")?.content).toBe("relayed output");
@@ -91,21 +96,37 @@ describe("aux client tools relay to the parent's session host (#295)", () => {
 		await loop.run1({
 			id: "c1",
 			name: "boundless_bash",
-			input: { command: "x", timeout: 600_000 },
+			input: { target: "bound@MSI", command: "x", timeout: 600_000 },
 		});
-		await loop.run1({ id: "c2", name: "boundless_read", input: { path: "x" } });
+		await loop.run1({
+			id: "c2",
+			name: "boundless_read",
+			input: { target: "bound@MSI", path: "x" },
+		});
 
 		expect(loop.sessionWaits).toEqual([600_000 + 30_000, 300_000]);
+	});
+
+	it("fails the call naming the live satellites when the target satellite is unknown (#547)", async () => {
+		addParentSession("msi");
+		const loop = makeLoop();
+
+		await loop.run1({ id: "c1", name: "boundless_read", input: { target: "other@MSI" } });
+
+		expect(loop.relayed).toEqual([]);
+		const content = findToolResultByThreadAndCallId(db, "aux", "c1")?.content ?? "";
+		expect(content).toContain("unknown satellite other@MSI");
+		expect(content).toContain("bound@MSI");
 	});
 
 	it("still fails the call with a clear error when the parent has no session anywhere", async () => {
 		const loop = makeLoop();
 
-		await loop.run1({ id: "c1", name: "boundless_read", input: {} });
+		await loop.run1({ id: "c1", name: "boundless_read", input: { target: "bound@MSI" } });
 
 		expect(loop.relayed).toEqual([]);
 		expect(findToolResultByThreadAndCallId(db, "aux", "c1")?.content).toContain(
-			"needs a live client session",
+			"live satellites: none",
 		);
 	});
 });

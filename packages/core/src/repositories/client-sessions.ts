@@ -115,3 +115,105 @@ export function listRemoteClientToolsForThreads(
 	}
 	return out;
 }
+
+/** Parsed `client_sessions.satellite_meta` descriptor (#547). */
+export interface SatelliteMeta {
+	cwd?: string;
+	os?: string;
+	/** Shell tool the satellite registers (`boundless_bash` / `boundless_pwsh` / `boundless_cmd`). */
+	shell?: string;
+}
+
+/** Parse a synced satellite descriptor; malformed or non-string fields are dropped. */
+export function parseSatelliteMeta(raw: string | null | undefined): SatelliteMeta {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+		if (!parsed || typeof parsed !== "object") return {};
+		const out: SatelliteMeta = {};
+		if (typeof parsed.cwd === "string") out.cwd = parsed.cwd;
+		if (typeof parsed.os === "string") out.os = parsed.os;
+		if (typeof parsed.shell === "string") out.shell = parsed.shell;
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+/** One live satellite (`name@host` client session) on a thread (#547). */
+export interface ThreadSatelliteSession {
+	ref: string;
+	threadId: string;
+	siteId: string;
+	connectionId: string;
+	hostName: string;
+	meta: SatelliteMeta;
+	/** Holding host's heartbeat is within `staleMs`. */
+	live: boolean;
+	/** Epoch ms of the holding host's heartbeat, NaN when unknown. */
+	heartbeatMs: number;
+}
+
+/**
+ * Satellite-tagged client sessions on any of `threadIds`, one per
+ * (satellite ref, host), freshest host first. Legacy rows without a
+ * `satellite_ref` are omitted: they cannot be targeted.
+ */
+export function listSatelliteSessionsForThreads(
+	db: Database,
+	threadIds: string[],
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): ThreadSatelliteSession[] {
+	if (threadIds.length === 0) return [];
+	const rows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("client_sessions as cs")
+			.leftJoin("hosts as h", (join) =>
+				join.onRef("h.site_id", "=", "cs.site_id").on("h.deleted", "=", 0),
+			)
+			.select([
+				"cs.thread_id as thread_id",
+				"cs.site_id as site_id",
+				"cs.connection_id as connection_id",
+				"cs.satellite_ref as satellite_ref",
+				"cs.satellite_meta as satellite_meta",
+				"h.host_name as host_name",
+				"h.modified_at as modified_at",
+				"h.online_at as online_at",
+			])
+			.where("cs.thread_id", "in", threadIds)
+			.where("cs.deleted", "=", 0)
+			.where("cs.satellite_ref", "is not", null)
+			.orderBy("cs.modified_at", "desc")
+			.$narrowType<{ satellite_ref: NotNull }>(),
+	);
+	const cutoff = now - staleMs;
+	const seen = new Set<string>();
+	const out: ThreadSatelliteSession[] = [];
+	for (const row of rows) {
+		const key = `${row.satellite_ref}::${row.site_id}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const tsRaw = row.modified_at ?? row.online_at;
+		const heartbeatMs = tsRaw ? new Date(tsRaw).getTime() : Number.NaN;
+		out.push({
+			ref: row.satellite_ref,
+			threadId: row.thread_id,
+			siteId: row.site_id,
+			connectionId: row.connection_id,
+			hostName: row.host_name ?? row.site_id,
+			meta: parseSatelliteMeta(row.satellite_meta),
+			live: heartbeatMs >= cutoff,
+			heartbeatMs,
+		});
+	}
+	return out.sort(
+		(a, b) =>
+			Number(b.live) - Number(a.live) ||
+			(Number.isNaN(b.heartbeatMs) ? 0 : b.heartbeatMs) -
+				(Number.isNaN(a.heartbeatMs) ? 0 : a.heartbeatMs) ||
+			a.ref.localeCompare(b.ref),
+	);
+}

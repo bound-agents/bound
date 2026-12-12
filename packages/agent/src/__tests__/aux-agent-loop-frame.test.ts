@@ -161,6 +161,16 @@ function deferredBatch(toolCall: {
 	} as unknown as LoopToolExecutionBatch;
 }
 
+/** The aux's satellite on this host (#547): its calls target `bound@aux-host`. */
+const SATELLITE = "bound@aux-host";
+function seedSatellite(db: Database, threadId: string): void {
+	const now = new Date().toISOString();
+	db.run(
+		"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES (?, 'conn', ?, 'aux-site', ?, ?, 0, ?)",
+		[`sat::${threadId}`, threadId, SATELLITE, now, now],
+	);
+}
+
 describe("AuxAgentLoop.prepareFrame (cold context assembly)", () => {
 	it("assembles a cold frame, records a cold-path context debug, and reuses the derived model inputs", async () => {
 		const db = makeDb();
@@ -281,7 +291,11 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 
 		const frame = { messages: [] as unknown[] } as unknown as BoundPreparedFrame;
 		const decision = await loop.callAfterToolPersistence(
-			deferredBatch({ id: "c-noconn", name: "boundless_read", input: { path: "/x" } }),
+			deferredBatch({
+				id: "c-noconn",
+				name: "boundless_read",
+				input: { target: SATELLITE, path: "/x" },
+			}),
 			frame,
 		);
 
@@ -291,7 +305,7 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		// This branch `continue`s before the frame-pairing code, so the dangling
 		// tool_call reaches the bridge's orphan repair rather than an in-frame pair.
 		const row = findToolResultByThreadAndCallId(db, threadId, "c-noconn");
-		expect(row?.content).toContain("needs a live client session");
+		expect(row?.content).toContain("unknown satellite bound@aux-host; live satellites: none");
 		expect(row?.exit_code).toBe(1);
 		expect(frame.messages).toHaveLength(0);
 	});
@@ -300,6 +314,7 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		const db = makeDb();
 		const threadId = "aux-with-conn";
 		const { loop, bus } = makeLoop(db, { threadId, connectionId: "conn-live" });
+		seedSatellite(db, threadId);
 
 		const created: Array<{ callId: string; toolName: string }> = [];
 		bus.on("client_tool_call:created", (e: { callId: string; toolName: string }) => {
@@ -327,7 +342,11 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 
 		const frame = { messages: [] as unknown[] } as unknown as BoundPreparedFrame;
 		const decision = await loop.callAfterToolPersistence(
-			deferredBatch({ id: "c-live", name: "boundless_read", input: { path: "/probe" } }),
+			deferredBatch({
+				id: "c-live",
+				name: "boundless_read",
+				input: { target: SATELLITE, path: "/probe" },
+			}),
 			frame,
 		);
 
@@ -352,10 +371,15 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		const db = makeDb();
 		const threadId = "aux-abort";
 		const { loop } = makeLoop(db, { threadId, connectionId: "conn-abort" });
+		seedSatellite(db, threadId);
 
 		const frame = { messages: [] as unknown[] } as unknown as BoundPreparedFrame;
 		const pending = loop.callAfterToolPersistence(
-			deferredBatch({ id: "c-abort", name: "boundless_read", input: { path: "/never" } }),
+			deferredBatch({
+				id: "c-abort",
+				name: "boundless_read",
+				input: { target: SATELLITE, path: "/never" },
+			}),
 			frame,
 		);
 

@@ -65,6 +65,25 @@ and `boundless_ast_query`) that distinguish symbol definitions from references a
 trees directly. See [Code-intelligence tools](/bound/reference/agent-tools/#code-intelligence-tools)
 for their full capabilities and parameters.
 
+### Work with several boundless clients on one thread
+
+More than one `boundless` client can serve the same thread: a terminal in one checkout, another
+in a worktree, a `boundless --workspace` worker on another machine. Each client is a satellite
+named `name@host`, where `name` is the basename of its working directory (or the workspace name for
+`boundless --workspace`) and `host` is the name of the Bound host it connects to, for example
+`bound@MSI` or `w2-m1@laptop`. The Bound Main Station (the server-side sandbox) is `bms`.
+
+The agent names a satellite on every file and shell tool call, so a command runs only in the
+client it addresses. When that client is offline or unknown, the call fails with the list of live
+satellites instead of running somewhere else. `boundless_copy` copies a file between `bms` and a
+satellite, or directly between two satellites, without sending the bytes through the
+conversation; each side still applies its own sandbox and write rules.
+
+Two clients with the same `name@host` on one thread do not run side by side: the newer one takes
+over and the older one is told it was superseded. Start clients from directories with different
+names, or pass `--workspace-name`, to keep both attached. Tool cards in the terminal show which
+satellite ran each call.
+
 :::danger[Filesystem access]
 By default, read access follows the operating-system permissions of the `boundless` process — including Bound's own data directory (`bound.db`, `vault.key`, and sync keys), which means a session running on a Bound host without `sandbox.profile: "strict"` can read and decrypt replicated cluster credentials locally. Set `sandbox.profile` to `"strict"` to hide Bound's key files, host credential stores, and shell history. Writes and shell commands are confined to the working directory and temporary directories by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Because `.git/config` is read-only, `git config <key> <value>` and `git remote add` fail inside the shell. Start `boundless` in a directory whose contents are appropriate for the thread to access.
 :::

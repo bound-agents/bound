@@ -71,6 +71,12 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 		bus = new EventEmitter();
 		cancels = [];
 		bus.on("client_tool_call:cancel", (e: { entryId: string; reason: string }) => cancels.push(e));
+		// The aux's satellite on this host (#547); calls target it by ref.
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES ('sat', 'conn-1', 'aux-thread', 'site', 'bound@host', ?, 0, ?)",
+			[now, now],
+		);
 	});
 
 	afterEach(() => db.close());
@@ -123,7 +129,11 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			loop.abortNow();
 		});
 
-		await loop.runDeferred({ id: "call-A", name: "boundless_bash", input: { timeout: 600_000 } });
+		await loop.runDeferred({
+			id: "call-A",
+			name: "boundless_bash",
+			input: { target: "bound@host", timeout: 600_000 },
+		});
 
 		expect(getClientToolCallStatus(db, entryId)).toBe("expired");
 		const rows = results("call-A");
@@ -144,7 +154,11 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			loop.abortNow();
 		});
 
-		await loop.runDeferred({ id: "call-A", name: "boundless_bash", input: {} });
+		await loop.runDeferred({
+			id: "call-A",
+			name: "boundless_bash",
+			input: { target: "bound@host" },
+		});
 
 		expect(results("call-A").map((r) => r.content)).toEqual(["real output"]);
 		expect(cancels).toEqual([]);
@@ -158,7 +172,11 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			).run(new Date().toISOString(), e.entryId);
 		});
 
-		await loop.runDeferred({ id: "call-A", name: "boundless_bash", input: {} });
+		await loop.runDeferred({
+			id: "call-A",
+			name: "boundless_bash",
+			input: { target: "bound@host" },
+		});
 
 		const rows = results("call-A");
 		expect(rows).toHaveLength(1);
@@ -179,7 +197,11 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			},
 		);
 
-		const run = loop.runDeferred({ id: "call-Q", name: "boundless_bash", input: {} });
+		const run = loop.runDeferred({
+			id: "call-Q",
+			name: "boundless_bash",
+			input: { target: "bound@host" },
+		});
 		// Queued three times longer than the whole wait budget.
 		await new Promise((r) => setTimeout(r, 300));
 		expect(getClientToolCallStatus(db, entryId)).toBe("pending");
@@ -215,7 +237,11 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 			},
 		);
 
-		const run = loop.runDeferred({ id: "call-T", name: "boundless_bash", input: {} });
+		const run = loop.runDeferred({
+			id: "call-T",
+			name: "boundless_bash",
+			input: { target: "bound@host" },
+		});
 		await new Promise((r) => setTimeout(r, 250));
 		const dispatchedAt = Date.now();
 		updateClaimedBy(db, entryId, "conn-1");

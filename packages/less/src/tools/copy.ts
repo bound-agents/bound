@@ -1,5 +1,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
+import {
+	BMS_STATION_REF,
+	isBmsStationRef,
+	parseSatelliteRef,
+	SATELLITE_TRANSFER_STAGING_DIR,
+} from "@bound/shared";
 import { checkDbRead, checkDbWrite } from "./db-guard";
 import { formatProvenance } from "./provenance";
 import {
@@ -10,10 +16,12 @@ import {
 } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
-// "satellite" is the Boundless Satellite Station -- the host disk where
-// boundless runs. "main" is the Bound Main Station -- the virtualized VFS
-// that bound owns. The legacy "host"/"sandbox" spelling (#180) is normalized
-// on the way in so replayed tool calls from older threads still resolve.
+// Stations (#547): `bms` is the Bound Main Station -- the virtualized VFS that
+// bound owns. A `name@host` ref names a Boundless Satellite Station -- a host
+// disk where boundless runs. The daemon routes a copy to the satellite one of
+// its ends names, so on this side a satellite ref always means the local
+// disk. The pre-#547 "main"/"satellite" and legacy "host"/"sandbox" (#180)
+// spellings are normalized so replayed calls from older threads still resolve.
 type Filesystem = "main" | "satellite";
 
 interface CopyArgs {
@@ -21,13 +29,21 @@ interface CopyArgs {
 	source_path?: unknown;
 	target?: unknown;
 	target_path?: unknown;
+	/** Internal (#547): delete a staged `bms` source after a successful copy. */
+	remove_source?: unknown;
 }
 
-/** Normalize the param value to a station name, accepting the legacy "host"/"sandbox" spelling. */
+/** Normalize the param value to a station kind. */
 function normalizeFilesystem(v: unknown): Filesystem | undefined {
-	if (v === "satellite" || v === "host") return "satellite";
-	if (v === "main" || v === "sandbox") return "main";
+	if (isBmsStationRef(v) || v === "main" || v === "sandbox") return "main";
+	if (v === "satellite" || v === "host" || parseSatelliteRef(v)) return "satellite";
 	return undefined;
+}
+
+/** Human label for one end of a copy: the station ref the caller named. */
+function stationLabel(raw: unknown, fs: Filesystem): string {
+	if (fs === "main") return BMS_STATION_REF;
+	return typeof raw === "string" && parseSatelliteRef(raw) ? raw.trim() : "satellite";
 }
 
 function errorResult(provenance: ToolResult["content"][number], message: string): ToolResult {
@@ -198,11 +214,17 @@ async function copyToolImpl(
 	// Argument validation
 	const source = normalizeFilesystem(args.source);
 	if (!source) {
-		return errorResult(provenance, 'Error: source is required and must be "main" or "satellite"');
+		return errorResult(
+			provenance,
+			'Error: source is required and must be "bms" or a satellite ref (name@host)',
+		);
 	}
 	const target = normalizeFilesystem(args.target);
 	if (!target) {
-		return errorResult(provenance, 'Error: target is required and must be "main" or "satellite"');
+		return errorResult(
+			provenance,
+			'Error: target is required and must be "bms" or a satellite ref (name@host)',
+		);
 	}
 	if (typeof args.source_path !== "string" || args.source_path.length === 0) {
 		return errorResult(provenance, "Error: source_path is required and must be a non-empty string");
@@ -260,11 +282,37 @@ async function copyToolImpl(
 		return errorResult(provenance, `Error: ${writeResult.error}`);
 	}
 
+	// A satellite → satellite copy (#547) stages its bytes on bms; the second
+	// hop removes the staging file once the target satellite holds the bytes.
+	// Only paths under the staging directory are ever removed.
+	let cleanupNote: string | null = null;
+	if (
+		args.remove_source === true &&
+		source === "main" &&
+		sourcePath.startsWith(`${SATELLITE_TRANSFER_STAGING_DIR}/`)
+	) {
+		cleanupNote = await removeStagedSource(sourcePath, deps.boundUrl);
+	}
+
 	const blocks: ToolResult["content"] = [provenance];
 	if (dbNote) blocks.push({ type: "text", text: dbNote });
+	if (cleanupNote) blocks.push({ type: "text", text: cleanupNote });
 	blocks.push({
 		type: "text",
-		text: `Copied ${writeResult.bytesWritten} bytes from ${source}:${sourcePath} to ${target}:${targetPath}`,
+		text: `Copied ${writeResult.bytesWritten} bytes from ${stationLabel(args.source, source)}:${sourcePath} to ${stationLabel(args.target, target)}:${targetPath}`,
 	});
 	return { content: blocks };
+}
+
+/** Delete a staged bms file; returns a note when the delete failed (the copy itself succeeded). */
+async function removeStagedSource(path: string, boundUrl: string): Promise<string | null> {
+	const url = `${boundUrl.replace(/\/$/, "")}/api/sandbox/file?path=${encodeURIComponent(path)}`;
+	try {
+		const res = await fetch(url, { method: "DELETE" });
+		if (res.ok || res.status === 404) return null;
+		return `Note: could not remove staging file bms:${path} (HTTP ${res.status})`;
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return `Note: could not remove staging file bms:${path} (${msg})`;
+	}
 }

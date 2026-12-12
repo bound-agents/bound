@@ -250,6 +250,12 @@ export interface SessionConfigureOptions {
 	 * split; when absent the client joins frozen + varying with a newline.
 	 */
 	legacySystemPromptAddition?: string;
+	/**
+	 * Satellite identity (#547): `name` (basename of the session cwd) becomes
+	 * the `name` half of the session's `name@host` ref; `cwd`, `os`, and `shell`
+	 * render in the daemon's live satellite roster.
+	 */
+	satellite?: { name?: string; cwd?: string; os?: string; shell?: string };
 }
 
 export class BoundClient {
@@ -486,6 +492,7 @@ export class BoundClient {
 		} else if (options?.systemPromptAddition !== undefined) {
 			msg.systemPromptAddition = options.systemPromptAddition;
 		}
+		if (options?.satellite !== undefined) msg.satellite = options.satellite;
 		return msg;
 	}
 

@@ -124,6 +124,11 @@ export const clientToolPayloadSchema = z.object({
 	 * call arrives before the binding row has synced.
 	 */
 	workspace: z.string().min(1).optional(),
+	/**
+	 * Satellite ref (`name@host`, #547) the call must run on. The session host
+	 * delivers it only to the connection holding that ref.
+	 */
+	target: z.string().min(1).optional(),
 });
 
 /**

@@ -67,7 +67,72 @@ describe("boundless_copy", () => {
 			tempDir,
 		);
 		expect(result.isError).toBe(true);
-		expect((result.content[1] as { text: string }).text).toContain('"main" or "satellite"');
+		expect((result.content[1] as { text: string }).text).toContain('"bms" or a satellite ref');
+	});
+
+	it("treats a satellite ref end as the local disk and bms as the VFS (#547)", async () => {
+		const sourcePath = join(tempDir, "ref.txt");
+		writeFileSync(sourcePath, "ref");
+		const tool = makeCopyTool();
+		const result = await tool(
+			{
+				source: "bound@MSI",
+				source_path: sourcePath,
+				target: "bound@MSI",
+				target_path: join(tempDir, "ref-out.txt"),
+			},
+			new AbortController().signal,
+			tempDir,
+		);
+		expect(result.isError).toBeFalsy();
+		expect(readFileSync(join(tempDir, "ref-out.txt"), "utf8")).toBe("ref");
+		expect(JSON.stringify(result.content)).toContain("bound@MSI:");
+	});
+
+	it("removes a staged bms source only under the transfer dir (#547)", async () => {
+		const calls: Array<{ url: string; method: string }> = [];
+		const originalFetch = global.fetch;
+		global.fetch = (async (url: string | URL, init?: RequestInit) => {
+			const method = init?.method ?? "GET";
+			calls.push({ url: String(url), method });
+			if (method === "GET") return new Response(new Uint8Array([1, 2, 3]));
+			return new Response("{}", { status: 200 });
+		}) as typeof fetch;
+		try {
+			const tool = makeCopyTool();
+			const staged = "/tmp/.boundless-transfer/abc";
+			const ok = await tool(
+				{
+					source: "bms",
+					source_path: staged,
+					target: "bound@MSI",
+					target_path: join(tempDir, "staged-out.bin"),
+					remove_source: true,
+				},
+				new AbortController().signal,
+				tempDir,
+			);
+			expect(ok.isError).toBeFalsy();
+			expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url)).toEqual([
+				expect.stringContaining(encodeURIComponent(staged)),
+			]);
+
+			calls.length = 0;
+			await tool(
+				{
+					source: "bms",
+					source_path: "/home/user/keep.bin",
+					target: "bound@MSI",
+					target_path: join(tempDir, "keep-out.bin"),
+					remove_source: true,
+				},
+				new AbortController().signal,
+				tempDir,
+			);
+			expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+		} finally {
+			global.fetch = originalFetch;
+		}
 	});
 
 	it("accepts the legacy host/sandbox spelling for replayed history", async () => {

@@ -1,0 +1,187 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { applyMetricsSchema, applySchema, enqueueClientToolCall, insertRow } from "@bound/core";
+import { TypedEventEmitter } from "@bound/shared";
+import type { ServerWebSocket } from "bun";
+import { createWebSocketHandler } from "../websocket";
+
+const LOCAL = "site-local";
+
+class MockWebSocket {
+	readyState = 1;
+	messages: Array<Record<string, unknown>> = [];
+	send(message: string) {
+		this.messages.push(JSON.parse(message));
+	}
+	frames(type: string) {
+		return this.messages.filter((m) => m.type === type);
+	}
+}
+
+const tool = (name: string) => ({
+	type: "function" as const,
+	function: {
+		name,
+		description: name,
+		parameters: {
+			type: "object",
+			required: ["target"],
+			properties: { target: { type: "string" } },
+		},
+	},
+});
+
+let db: Database;
+let eventBus: TypedEventEmitter;
+let handler: ReturnType<typeof createWebSocketHandler>;
+
+beforeEach(() => {
+	db = new Database(":memory:");
+	applySchema(db);
+	applyMetricsSchema(db);
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"hosts",
+		{
+			site_id: LOCAL,
+			host_name: "laptop",
+			online_at: now,
+			modified_at: now,
+			work_spool_capable: 1,
+			deleted: 0,
+		},
+		LOCAL,
+	);
+	eventBus = new TypedEventEmitter();
+	handler = createWebSocketHandler({ eventBus, db, siteId: LOCAL, defaultUserId: "u" });
+});
+
+afterEach(() => {
+	handler.cleanup();
+	db.close();
+});
+
+function attach(
+	name: string,
+	tools: string[],
+	threadId = "t1",
+): { ws: MockWebSocket; sws: ServerWebSocket<unknown> } {
+	const ws = new MockWebSocket();
+	const sws = ws as unknown as ServerWebSocket<unknown>;
+	handler.open(sws);
+	handler.message(sws, JSON.stringify({ type: "thread:subscribe", thread_id: threadId }));
+	handler.message(
+		sws,
+		JSON.stringify({
+			type: "session:configure",
+			tools: tools.map(tool),
+			satellite: { name, cwd: `/src/${name}`, os: "darwin" },
+		}),
+	);
+	return { ws, sws };
+}
+
+function toolPrefix(threadId = "t1"): string {
+	return JSON.stringify([...handler.registry.getClientToolsForThread(threadId).values()]);
+}
+
+describe("multiple satellites on one thread (#547)", () => {
+	it("keeps every tool-bearing session registered with its own satellite ref", () => {
+		attach("alpha", ["boundless_read", "boundless_bash"]);
+		const beta = attach("beta", ["boundless_read", "boundless_bash"]);
+		expect(beta.ws.frames("session:evicted")).toHaveLength(0);
+		const rows = db
+			.query(
+				"SELECT satellite_ref, satellite_meta FROM client_sessions WHERE thread_id = 't1' AND deleted = 0 ORDER BY satellite_ref",
+			)
+			.all() as Array<{ satellite_ref: string; satellite_meta: string }>;
+		expect(rows.map((r) => r.satellite_ref)).toEqual(["alpha@laptop", "beta@laptop"]);
+		expect(JSON.parse(rows[0]?.satellite_meta ?? "{}")).toEqual({
+			cwd: "/src/alpha",
+			os: "darwin",
+			shell: "boundless_bash",
+		});
+	});
+
+	it("evicts only an older session that claims the same ref", () => {
+		const first = attach("alpha", ["boundless_read"]);
+		attach("beta", ["boundless_read"]);
+		attach("alpha", ["boundless_read"]);
+		expect(first.ws.frames("session:evicted")).toMatchObject([{ thread_id: "t1" }]);
+		const live = db
+			.query("SELECT satellite_ref FROM client_sessions WHERE thread_id = 't1' AND deleted = 0")
+			.all() as Array<{ satellite_ref: string }>;
+		expect(live.map((r) => r.satellite_ref).sort()).toEqual(["alpha@laptop", "beta@laptop"]);
+	});
+
+	it("routes target-qualified calls to the named satellite only and leaves unknown targets pending", () => {
+		const alpha = attach("alpha", ["boundless_read"]);
+		const beta = attach("beta", ["boundless_read"]);
+		const call = (callId: string, target: string) =>
+			eventBus.emit("client_tool_call:created", {
+				threadId: "t1",
+				callId,
+				entryId: `e-${callId}`,
+				toolName: "boundless_read",
+				arguments: { target, file_path: "x" },
+			});
+		call("to-beta", "beta@laptop");
+		call("to-alpha", "alpha@laptop");
+		call("to-ghost", "ghost@laptop");
+		expect(alpha.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["to-alpha"]);
+		expect(beta.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["to-beta"]);
+		expect(
+			handler.registry.getConnectionForTool("t1", "boundless_read", undefined, "ghost@laptop"),
+		).toBeUndefined();
+	});
+
+	it("keeps the merged tool prefix byte-stable across connect order and disconnects", () => {
+		const a1 = attach("alpha", ["boundless_read", "boundless_bash"]);
+		const b1 = attach("beta", ["boundless_bash", "boundless_read"]);
+		const both = toolPrefix();
+		handler.close(a1.sws);
+		const betaOnly = toolPrefix();
+		handler.close(b1.sws);
+
+		const b2 = attach("beta", ["boundless_bash", "boundless_read"]);
+		expect(toolPrefix()).toBe(betaOnly);
+		attach("alpha", ["boundless_read", "boundless_bash"]);
+		expect(toolPrefix()).toBe(both);
+		handler.close(b2.sws);
+		expect(toolPrefix()).toBe(both);
+		expect(both).toBe(betaOnly);
+		expect([...handler.registry.getClientToolsForThread("t1").keys()]).toEqual([
+			"boundless_bash",
+			"boundless_read",
+		]);
+	});
+
+	it("stamps target_host with the answering satellite's ref on the persisted result", async () => {
+		const beta = attach("beta", ["boundless_read"]);
+		const args = { target: "beta@laptop" };
+		const entryId = enqueueClientToolCall(
+			db,
+			"t1",
+			{ call_id: "c1", tool_name: "boundless_read", arguments: args },
+			"any",
+		);
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c1",
+			entryId,
+			toolName: "boundless_read",
+			arguments: args,
+		});
+		expect(beta.ws.frames("tool:call")).toHaveLength(1);
+		handler.message(
+			beta.sws,
+			JSON.stringify({ type: "tool:result", call_id: "c1", thread_id: "t1", content: "ok" }),
+		);
+		await Bun.sleep(20);
+		const row = db
+			.query("SELECT metadata FROM messages WHERE role = 'tool_result' AND tool_name = 'c1'")
+			.get() as { metadata: string } | null;
+		expect(JSON.parse(row?.metadata ?? "{}")).toEqual({ target_host: "beta@laptop" });
+	});
+});

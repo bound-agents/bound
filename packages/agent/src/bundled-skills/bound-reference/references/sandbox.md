@@ -37,7 +37,15 @@ Narrow the query, path, or line range instead of retrying the same broad call.
 
 ## Boundless Satellite Station (host workspace)
 
-When a `boundless` client is attached, `boundless_*` tools act on the operator's host filesystem (`cwd` in `<system-context>`, or `.worktrees/ws-<threadId>` under `boundless --workspace`). `boundless_copy` moves files between `"main"` (VFS) and `"satellite"` (host disk) without streaming bytes through model context.
+When a `boundless` client is attached, `boundless_*` tools act on the operator's host filesystem (`cwd` in `<system-context>`, or `.worktrees/ws-<threadId>` under `boundless --workspace`).
+
+Several clients can serve one thread at once. Each is a satellite addressed as `name@host`: `name` is the basename of an interactive session's cwd or a headless worker's workspace name, and `host` is the `host_name` of the bound host holding its connection (the `name@host` workspace-reference convention). `bms` names the Bound Main Station (the VFS); it has no `@`, so it never collides with a satellite ref.
+
+- Every `boundless_*` tool takes a required `target` satellite ref in its fixed schema. The call runs only on that satellite; an unknown or offline ref returns an error listing the live satellites, never a fallback to another session. There is no unqualified `"satellite"` alias.
+- Live satellites render in the Live State tail as `<session satellite="name@host" host="…" cwd="…" os="…" shell="…" live="…"/>`, so the cached tool schemas do not change as satellites come and go.
+- `boundless_copy` takes `source` and `target`, each `bms` or a satellite ref, and moves bytes without streaming them through model context: bms ↔ satellite in one call, satellite ↔ satellite by staging through a one-off `bms:/tmp/.boundless-transfer/` file that the target satellite deletes. Each satellite applies its own sandbox, DB guard, and path policy to its end.
+- A second connection claiming the same `name@host` on a thread supersedes the first (`session:evicted`); different refs coexist.
+- Tool results carry `metadata.target_host` (the satellite ref that ran the call).
 
 Host confinement combines in-process path/DB guards with OS shell sandboxing (`~/.bound/less/config.{js,json}` `sandbox` policy):
 

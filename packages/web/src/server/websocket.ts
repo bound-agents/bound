@@ -32,6 +32,7 @@ import {
 	listRemoteWorkspaceSessionsForThreads,
 	parseWorkspaceRef,
 	reapStaleWorkspaceSessions,
+	type SatelliteMeta,
 	softDelete,
 	updateClaimedBy,
 	updateRow,
@@ -58,7 +59,9 @@ import {
 	formatFileAttachment,
 	getBuildInfo,
 	getTraceExporter,
+	isSatelliteToolName,
 	reExportSpans,
+	resolveClientToolTarget,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 	SESSION_WELCOME_FRAME,
@@ -210,6 +213,22 @@ const sessionConfigureSchema = z.object({
 	systemPromptAddition: z.string().optional(),
 	/** Session-frozen prompt bytes (boundless git-context + context-files). */
 	frozenSessionPrompt: z.string().optional(),
+	/**
+	 * Satellite identity (#547): the `name` half of the session's `name@host`
+	 * ref (basename of its cwd) plus the cwd, OS, and shell tool rendered in the
+	 * live satellite roster. The daemon supplies `host`.
+	 */
+	satellite: z
+		.object({
+			name: z
+				.string()
+				.regex(/^[A-Za-z0-9._-]{1,64}$/)
+				.optional(),
+			cwd: z.string().max(4096).optional(),
+			os: z.string().max(64).optional(),
+			shell: z.string().max(64).optional(),
+		})
+		.optional(),
 });
 
 // ContentBlock variants accepted from clients on the prompt + tool:result
@@ -321,6 +340,10 @@ interface ClientConnection {
 	ws: ServerWebSocket<unknown>;
 	connectionId: string;
 	subscriptions: Set<string>;
+	/** Satellite name from `session:configure` (#547); a workspace name takes precedence. */
+	satelliteName?: string;
+	/** Satellite cwd / OS / shell descriptor from `session:configure` (#547). */
+	satelliteMeta: SatelliteMeta;
 	clientTools: Map<
 		string,
 		{
@@ -387,9 +410,15 @@ export interface ConnectionRegistry {
 	 * Get the connectionId of the connection that has a specific tool for a
 	 * thread. `workspace` (a relayed call's `name` / `name@host` ref, #421)
 	 * attaches a matching local workspace connection on demand when the
-	 * thread's binding row has not synced here yet.
+	 * thread's binding row has not synced here yet. `target` (#547) restricts
+	 * the match to the connection holding that satellite ref.
 	 */
-	getConnectionForTool(threadId: string, toolName: string, workspace?: string): string | undefined;
+	getConnectionForTool(
+		threadId: string,
+		toolName: string,
+		workspace?: string,
+		target?: string,
+	): string | undefined;
 	/** Get systemPromptAddition for a thread from the first subscribed connection that has one */
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
 	/** Get the session-frozen prompt for a thread from the first subscribed connection that has one */
@@ -488,8 +517,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					arguments?: Record<string, unknown>;
 				};
 
-				// Check if this tool matches one of the client's registered tools
-				if (payload.call_id && payload.tool_name && conn.clientTools.has(payload.tool_name)) {
+				// Check if this tool matches one of the client's registered tools and
+				// (for a `target`-qualified call, #547) this connection's satellite ref.
+				if (
+					payload.call_id &&
+					payload.tool_name &&
+					connectionServesCall(conn, payload.tool_name, payload.arguments)
+				) {
 					if (
 						entry.status === "pending" &&
 						isChildThread(entry.thread_id) &&
@@ -664,6 +698,12 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		for (const tool of msg.tools) {
 			conn.clientTools.set(tool.function.name, tool);
 		}
+		conn.satelliteName = msg.satellite?.name;
+		conn.satelliteMeta = {
+			...(msg.satellite?.cwd !== undefined ? { cwd: msg.satellite.cwd } : {}),
+			...(msg.satellite?.os !== undefined ? { os: msg.satellite.os } : {}),
+			...(msg.satellite?.shell !== undefined ? { shell: msg.satellite.shell } : {}),
+		};
 
 		conn.systemPromptAddition = msg.systemPromptAddition;
 
@@ -770,37 +810,29 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	}
 
 	/**
-	 * Enforce single-tool-bearing-session-per-thread (issue #189).
+	 * Enforce one tool-bearing session per satellite ref per thread (#189,
+	 * narrowed by #547).
 	 *
-	 * The affinity + dispatch model assumes one tool provider per thread:
-	 * `recordClientSession` writes one `client_sessions` row per
-	 * (connection, thread), and `getConnectionForTool` first-matches by
-	 * `clients` insertion order. Two tool-bearing connections on the same
-	 * thread make both indeterminate — two affinity rows compete for
-	 * cross-spoke routing, and a duplicate tool name resolves to whichever
-	 * connection was inserted first. (The old `clientTools.size > 0` guard
-	 * assumed a plain web UI never registers tools; that is not a durable
-	 * invariant.)
-	 *
-	 * Most-recent-wins: when `keep` becomes a tool provider on `threadId`,
-	 * evict every *other* tool-bearing connection from that thread. Eviction
-	 * drops the older connection's subscription to this thread (which also
-	 * stops its tools merging via `getClientToolsForThread`, since that gates
-	 * on `subscriptions`), clears its affinity row and per-thread system
-	 * prompt addition, and sends a `session:evicted` notice so the client can
-	 * resubscribe read-only or surface the takeover. The older connection
-	 * keeps its tools and any other thread subscriptions untouched.
+	 * Several satellites (`name@host`) serve one thread side by side; a client
+	 * tool call names its satellite in `target` and reaches only that session.
+	 * Two connections claiming the SAME ref on one thread would make that
+	 * routing indeterminate, so the most recent one wins: every *other*
+	 * tool-bearing connection on `threadId` with `keep`'s ref loses its
+	 * subscription to the thread, its affinity row, and its per-thread prompt
+	 * additions, and receives `session:evicted`. Connections with a different
+	 * ref are untouched.
 	 *
 	 * In-flight client tool calls the evicted connection had claimed are
 	 * re-delivered to `keep` by the `redeliverPendingToolCalls` pass that
-	 * follows configure/subscribe (it re-sends entries not claimed by the
-	 * receiving connection), so no call is stranded.
+	 * follows configure/subscribe, so no call is stranded.
 	 */
 	function evictOtherToolBearingSessions(keep: ClientConnection, threadId: string): void {
+		const ref = satelliteRefOf(keep);
 		for (const [ws, other] of clients) {
 			if (other === keep) continue;
 			if (!other.subscriptions.has(threadId)) continue;
 			if (other.clientTools.size === 0) continue;
+			if (satelliteRefOf(other) !== ref) continue;
 
 			other.subscriptions.delete(threadId);
 			other.threadSystemPromptAdditions.delete(threadId);
@@ -829,13 +861,78 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		});
 	}
 
-	/** True when a tool-bearing connection other than `self` is subscribed to `threadId`. */
+	/**
+	 * True when a tool-bearing connection other than `self` holds `self`'s
+	 * satellite ref on `threadId` (#547: other refs coexist).
+	 */
 	function hasOtherToolBearingSubscriber(self: ClientConnection, threadId: string): boolean {
+		const ref = satelliteRefOf(self);
 		for (const other of clients.values()) {
 			if (other === self) continue;
-			if (other.clientTools.size > 0 && other.subscriptions.has(threadId)) return true;
+			if (
+				other.clientTools.size > 0 &&
+				other.subscriptions.has(threadId) &&
+				satelliteRefOf(other) === ref
+			) {
+				return true;
+			}
 		}
 		return false;
+	}
+
+	/** This daemon's `host_name`, the `host` half of every local satellite ref. */
+	function localHostName(): string {
+		if (db && siteId) {
+			try {
+				const name = findHostSiteIdAndNameById(db, siteId)?.host_name;
+				if (name) return name;
+			} catch {
+				// Fall through to the site id.
+			}
+		}
+		return siteId ?? "localhost";
+	}
+
+	/**
+	 * The connection's `name@host` satellite ref (#547): its workspace name for
+	 * a headless worker, else the name its `session:configure` declared, else
+	 * `boundless` for a client that predates satellite identity.
+	 */
+	function satelliteRefOf(conn: ClientConnection): string {
+		return `${conn.workspaceName ?? conn.satelliteName ?? "boundless"}@${localHostName()}`;
+	}
+
+	/** The shell tool a connection registers, for the satellite roster. */
+	function satelliteMetaOf(conn: ClientConnection): SatelliteMeta {
+		const shell =
+			conn.satelliteMeta.shell ??
+			["boundless_bash", "boundless_pwsh", "boundless_cmd"].find((t) => conn.clientTools.has(t));
+		return { ...conn.satelliteMeta, ...(shell ? { shell } : {}) };
+	}
+
+	/**
+	 * Whether `conn` may run this call (#547). A `boundless_*` call naming a
+	 * valid satellite `target` runs only on the connection holding that ref;
+	 * any other client tool (or a pre-#547 call with no target) runs on any
+	 * connection registering the tool.
+	 */
+	function connectionServesCall(
+		conn: ClientConnection,
+		toolName: string,
+		args: Record<string, unknown> | undefined,
+	): boolean {
+		if (!conn.clientTools.has(toolName)) return false;
+		const ref = callTargetRef(toolName, args);
+		return ref === undefined || satelliteRefOf(conn) === ref;
+	}
+
+	function callTargetRef(
+		toolName: string,
+		args: Record<string, unknown> | undefined,
+	): string | undefined {
+		if (!isSatelliteToolName(toolName)) return undefined;
+		const resolved = resolveClientToolTarget(toolName, args);
+		return resolved.ok ? resolved.ref : undefined;
 	}
 
 	function sendFrame(conn: ClientConnection, payload: unknown): void {
@@ -863,6 +960,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				name: conn.workspaceName,
 				hostName: findHostSiteIdAndNameById(db, siteId)?.host_name ?? "",
 				clientTools,
+				meta: satelliteMetaOf(conn),
 			});
 		} catch (error) {
 			logger?.warn("workspace session advertisement failed", {
@@ -958,6 +1056,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		threadId: string,
 		toolName: string,
 		rawRef: string,
+		target?: string,
 	): string | undefined {
 		if (!db || !siteId) return undefined;
 		const ref = parseWorkspaceRef(rawRef);
@@ -971,6 +1070,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		for (const conn of clients.values()) {
 			if (conn.workspaceName === undefined || !conn.clientTools.has(toolName)) continue;
 			if (!workspaceRefMatches(ref, conn.workspaceName, hostName)) continue;
+			if (target !== undefined && satelliteRefOf(conn) !== target) continue;
 			if (hasOtherToolBearingSubscriber(conn, threadId)) return undefined;
 			if (!conn.subscriptions.has(threadId)) {
 				conn.pendingWorkspaceThreads.set(threadId, Date.now());
@@ -996,13 +1096,23 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		const id = formatClientSessionId(conn.connectionId, threadId);
 		const now = new Date().toISOString();
 		const clientTools = serializeClientTools(conn);
+		const satelliteRef = clientTools === null ? null : satelliteRefOf(conn);
+		const meta = satelliteMetaOf(conn);
+		const satelliteMeta =
+			clientTools === null || Object.keys(meta).length === 0 ? null : JSON.stringify(meta);
 		const existing = findClientSessionIdById(db, id);
 		if (existing) {
 			updateRow(
 				db,
 				"client_sessions",
 				id,
-				{ site_id: siteId, client_tools: clientTools, deleted: 0 },
+				{
+					site_id: siteId,
+					client_tools: clientTools,
+					satellite_ref: satelliteRef,
+					satellite_meta: satelliteMeta,
+					deleted: 0,
+				},
 				siteId,
 			);
 			return;
@@ -1016,6 +1126,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				thread_id: threadId,
 				site_id: siteId,
 				client_tools: clientTools,
+				satellite_ref: satelliteRef,
+				satellite_meta: satelliteMeta,
 				created_at: now,
 				deleted: 0,
 				modified_at: now,
@@ -1540,7 +1652,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						host_origin: hostOrigin,
 						deleted: 0,
 						exit_code: msg.is_error ? 1 : 0,
-						metadata: null,
+						// #547: badge the satellite that ran the call (`name@host`).
+						metadata: JSON.stringify({ target_host: satelliteRefOf(conn) }),
 					},
 					siteId,
 				);
@@ -1759,7 +1872,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						arguments?: Record<string, unknown>;
 					};
 					if (!payload.call_id || !payload.tool_name) continue;
-					if (!conn.clientTools.has(payload.tool_name)) continue;
+					if (!connectionServesCall(conn, payload.tool_name, payload.arguments)) continue;
 					if (!subscriptionCandidates(entry.thread_id).some((t) => conn.subscriptions.has(t))) {
 						continue;
 					}
@@ -1789,13 +1902,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		arguments: Record<string, unknown>;
 		traceContext?: Record<string, string> | null;
 	}): void => {
-		// Deliver to the first connection subscribed to this thread (or, for an
-		// aux thread, its parent) that has the matching tool.
+		// Deliver to the connection subscribed to this thread (or, for an aux
+		// thread, its parent) that has the matching tool and, for a
+		// `target`-qualified call, holds the named satellite ref (#547). A call
+		// whose satellite is not connected here stays pending; it never falls
+		// back to another satellite.
 		const candidates = subscriptionCandidates(data.threadId);
 		for (const [, conn] of clients) {
 			if (
 				!candidates.some((t) => conn.subscriptions.has(t)) ||
-				!conn.clientTools.has(data.toolName)
+				!connectionServesCall(conn, data.toolName, data.arguments)
 			) {
 				continue;
 			}
@@ -2027,22 +2143,29 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Aux children are never directly subscribed by boundless. Resolve their
 			// definitions through the parent subscription, matching delivery below.
 			const candidates = subscriptionCandidates(threadId);
+			// Several satellites can serve the thread (#547). Their fixed schemas
+			// merge by name; visiting connections in satellite-ref order and
+			// emitting tools by name keeps the cached tool prefix byte-identical
+			// whatever order satellites connected, disconnected, or reconnected in.
 			const mergeLocal = (): void => {
-				for (const [, conn] of clients) {
-					if (candidates.some((candidate) => conn.subscriptions.has(candidate))) {
-						for (const [name, def] of conn.clientTools) {
-							merged.set(name, def);
-						}
+				const serving = [...clients.values()]
+					.filter((conn) => candidates.some((candidate) => conn.subscriptions.has(candidate)))
+					.sort((a, b) => satelliteRefOf(a).localeCompare(satelliteRefOf(b)));
+				for (const conn of serving) {
+					for (const [name, def] of conn.clientTools) {
+						if (!merged.has(name)) merged.set(name, def);
 					}
 				}
 			};
+			const sorted = (): typeof merged =>
+				new Map([...merged.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 			mergeLocal();
-			if (merged.size > 0 || !db || !siteId) return merged;
+			if (merged.size > 0 || !db || !siteId) return sorted();
 			// A workspace binding that reached this host by sync fires no
 			// `changelog:written`; attach a local workspace session now (#342).
 			reconcileWorkspaceSessions();
 			mergeLocal();
-			if (merged.size > 0) return merged;
+			if (merged.size > 0) return sorted();
 			// No local connection holds this thread's tools: fall back to sessions
 			// synced from other hosts. Calls for these tools resolve no local
 			// connection and relay to the session host (invariant #21).
@@ -2052,30 +2175,33 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				}
 			};
 			for (const raw of listRemoteClientToolsForThreads(db, candidates, siteId)) mergeRaw(raw);
-			if (merged.size > 0) return merged;
+			if (merged.size > 0) return sorted();
 			// A workspace-bound thread whose serving host has not yet attached it
 			// (and synced back a session row) resolves the tools from that host's
 			// workspace advertisement, so its first turn already has them (#342).
 			for (const ad of listRemoteWorkspaceSessionsForThreads(db, candidates, siteId)) {
 				mergeRaw(ad.clientTools);
 			}
-			return merged;
+			return sorted();
 		},
 
 		getConnectionForTool(
 			threadId: string,
 			toolName: string,
 			workspace?: string,
+			target?: string,
 		): string | undefined {
 			// Same parent fallback as handleClientToolCallCreated: an aux thread has no
 			// subscriptions of its own, so its client tools resolve against the
-			// dispatching thread's live session.
+			// dispatching thread's live session. `target` (#547) narrows the match
+			// to the connection holding that satellite ref.
 			const candidates = subscriptionCandidates(threadId);
 			const find = (): string | undefined => {
 				for (const [, conn] of clients) {
-					if (candidates.some((t) => conn.subscriptions.has(t)) && conn.clientTools.has(toolName)) {
-						return conn.connectionId;
-					}
+					if (!candidates.some((t) => conn.subscriptions.has(t))) continue;
+					if (!conn.clientTools.has(toolName)) continue;
+					if (target !== undefined && satelliteRefOf(conn) !== target) continue;
+					return conn.connectionId;
 				}
 				return undefined;
 			};
@@ -2090,7 +2216,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// but the binding row has not synced here yet (#421): attach the
 			// session thread (the parent, for an aux call) on demand.
 			const sessionThreadId = candidates[candidates.length - 1] ?? threadId;
-			return attachWorkspaceOnDemand(sessionThreadId, toolName, workspace);
+			return attachWorkspaceOnDemand(sessionThreadId, toolName, workspace, target);
 		},
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {
@@ -2238,6 +2364,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				heartbeatSeen: false,
 				workspaceThreads: new Set(),
 				pendingWorkspaceThreads: new Map(),
+				satelliteMeta: {},
 			};
 			clients.set(ws, conn);
 			// Advertise optional session:configure fields this daemon understands.

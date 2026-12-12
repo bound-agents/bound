@@ -312,9 +312,15 @@ describe("background tool dispatch (#384)", () => {
 		});
 
 		const backend = new ScriptedLLMBackend();
+		// The thread's satellite on this host (#547); the call targets it by ref.
+		const seededAt = new Date().toISOString();
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES ('sat', 'conn-1', ?, 'test-site-id', 'bound@host', ?, 0, ?)",
+			[threadId, seededAt, seededAt],
+		);
 		backend.toolThenText(
 			"call-client",
-			{ command: "bun test", background: true },
+			{ target: "bound@host", command: "bun test", background: true },
 			"waiting",
 			"boundless_bash",
 		);
@@ -330,7 +336,7 @@ describe("background tool dispatch (#384)", () => {
 
 		await manager.whenIdle();
 		expect(dispatched).toEqual([
-			{ toolName: "boundless_bash", arguments: { command: "bun test" } },
+			{ toolName: "boundless_bash", arguments: { target: "bound@host", command: "bun test" } },
 		]);
 		const row = toolResult("call-client");
 		expect(row?.exit_code).toBe(0);

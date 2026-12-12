@@ -29,6 +29,28 @@ function seedThread(db: Database, threadId: string, siteId: string) {
 	);
 }
 
+/** A satellite-tagged client session row (#547): calls target `ref`. */
+function seedSatellite(db: Database, threadId: string, siteId: string, ref: string) {
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"client_sessions",
+		{
+			id: `${ref}::${threadId}`,
+			connection_id: `${ref}-conn`,
+			thread_id: threadId,
+			site_id: siteId,
+			satellite_ref: ref,
+			created_at: now,
+			modified_at: now,
+			deleted: 0,
+		},
+		siteId,
+	);
+}
+
+const LOCAL_REF = "bound@site-1";
+
 describe("dispatchAwaitableClientTool", () => {
 	let db: Database;
 	let eventBus: TypedEventEmitter;
@@ -40,6 +62,7 @@ describe("dispatchAwaitableClientTool", () => {
 		applySchema(db);
 		eventBus = new TypedEventEmitter();
 		seedThread(db, threadId, siteId);
+		seedSatellite(db, threadId, siteId, LOCAL_REF);
 	});
 
 	it("dispatches to a local WS connection and resolves the persisted result inline", async () => {
@@ -82,7 +105,7 @@ describe("dispatchAwaitableClientTool", () => {
 			siteId,
 			threadId,
 			toolName: "boundless_read",
-			args: { file_path: "README.md" },
+			args: { target: LOCAL_REF, file_path: "README.md" },
 			connectionId: "conn-1",
 			timeoutMs: 1000,
 		});
@@ -109,7 +132,7 @@ describe("dispatchAwaitableClientTool", () => {
 			siteId,
 			threadId,
 			toolName: "boundless_bash",
-			args: { command: "sleep 10" },
+			args: { target: LOCAL_REF, command: "sleep 10" },
 			connectionId: "conn-1",
 			timeoutMs: 5000,
 			signal: abort.signal,
@@ -149,7 +172,7 @@ describe("dispatchAwaitableClientTool", () => {
 			siteId,
 			threadId,
 			toolName: "boundless_read",
-			args: {},
+			args: { target: LOCAL_REF },
 			connectionId: "conn-1",
 			timeoutMs: 1000,
 		});
@@ -186,6 +209,7 @@ describe("dispatchAwaitableClientTool", () => {
 				connection_id: "remote-conn",
 				thread_id: threadId,
 				site_id: "remote-site",
+				satellite_ref: "bound@remote-host",
 				created_at: now,
 				modified_at: now,
 				deleted: 0,
@@ -199,7 +223,7 @@ describe("dispatchAwaitableClientTool", () => {
 			siteId,
 			threadId,
 			toolName: "boundless_read",
-			args: { file_path: "README.md" },
+			args: { target: "bound@remote-host", file_path: "README.md" },
 			timeoutMs: 1000,
 		});
 		await new Promise((resolve) => setTimeout(resolve, 5));
@@ -215,7 +239,8 @@ describe("dispatchAwaitableClientTool", () => {
 		};
 		expect(outbox.kind).toBe("client_tool");
 		expect(outbox.target_site_id).toBe("remote-site");
-		const request = JSON.parse(outbox.payload) as { call_id: string };
+		const request = JSON.parse(outbox.payload) as { call_id: string; target?: string };
+		expect(request.target).toBe("bound@remote-host");
 		db.prepare(
 			`INSERT INTO durable_work (id, target_site_id, source_site, kind, ref_id, idempotency_key, stream_id, payload, expires_at, received_at, claim_state, attempt_count, created_at)
 			 VALUES (?, ?, ?, 'client_result', ?, ?, NULL, ?, ?, ?, 'pending', 0, ?)`,
@@ -233,5 +258,98 @@ describe("dispatchAwaitableClientTool", () => {
 		eventBus.emit("relay:inbox", { ref_id: outbox.id, kind: "client_result" });
 
 		expect(await pending).toEqual({ content: '"remote"', isError: false });
+	});
+
+	it("refuses an unknown target and names the live satellites, never falling back (#547)", async () => {
+		let created = 0;
+		eventBus.on("client_tool_call:created", () => {
+			created++;
+		});
+		const result = await dispatchAwaitableClientTool({
+			db,
+			eventBus,
+			siteId,
+			threadId,
+			toolName: "boundless_read",
+			args: { target: "gone@elsewhere", file_path: "README.md" },
+			connectionId: "conn-1",
+			timeoutMs: 1000,
+		});
+		expect(result?.isError).toBe(true);
+		expect(result?.content).toContain("unknown satellite gone@elsewhere");
+		expect(result?.content).toContain(LOCAL_REF);
+		expect(created).toBe(0);
+	});
+
+	it("refuses a call with no target", async () => {
+		const result = await dispatchAwaitableClientTool({
+			db,
+			eventBus,
+			siteId,
+			threadId,
+			toolName: "boundless_read",
+			args: { file_path: "README.md" },
+			connectionId: "conn-1",
+			timeoutMs: 1000,
+		});
+		expect(result?.content).toContain('missing required "target"');
+	});
+
+	it("stages a satellite → satellite copy through bms in two hops (#547)", async () => {
+		seedSatellite(db, threadId, siteId, "other@site-1");
+		const hops: Array<Record<string, unknown>> = [];
+		eventBus.on("client_tool_call:created", (event) => {
+			hops.push(event.arguments);
+			setTimeout(() => {
+				const now = new Date().toISOString();
+				insertRow(
+					db,
+					"messages",
+					{
+						id: `r-${event.callId}`,
+						thread_id: threadId,
+						role: "tool_result",
+						content: `hop ${hops.length}`,
+						model_id: null,
+						tool_name: event.callId,
+						created_at: now,
+						modified_at: now,
+						host_origin: siteId,
+						deleted: 0,
+						exit_code: 0,
+						metadata: null,
+					},
+					siteId,
+				);
+				eventBus.emit("message:created", { message: {} as never, thread_id: threadId });
+			}, 2);
+		});
+		const result = await dispatchAwaitableClientTool({
+			db,
+			eventBus,
+			siteId,
+			threadId,
+			toolName: "boundless_copy",
+			args: {
+				source: LOCAL_REF,
+				source_path: "a.bin",
+				target: "other@site-1",
+				target_path: "b.bin",
+			},
+			connectionId: "conn-1",
+			timeoutMs: 1000,
+		});
+		expect(result?.isError).toBe(false);
+		expect(hops).toHaveLength(2);
+		const staging = hops[0]?.target_path as string;
+		expect(hops[0]).toMatchObject({ source: LOCAL_REF, source_path: "a.bin", target: "bms" });
+		expect(staging.startsWith("/tmp/.boundless-transfer/")).toBe(true);
+		expect(hops[1]).toEqual({
+			source: "bms",
+			source_path: staging,
+			target: "other@site-1",
+			target_path: "b.bin",
+			remove_source: true,
+		});
 	});
 });

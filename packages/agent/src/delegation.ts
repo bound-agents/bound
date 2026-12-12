@@ -4,6 +4,8 @@ import {
 	findHostRoutingRowById,
 	findThreadWorkspaceBinding,
 	listRemoteWorkspaceSessionsForThreads,
+	listSatelliteSessionsForThreads,
+	type ThreadSatelliteSession,
 } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import type { EligibleHost } from "./relay-router";
@@ -245,4 +247,79 @@ export function findThreadWorkspaceRefString(db: Database, threadId: string): st
 	const ref = findThreadWorkspaceBinding(db, threadId);
 	if (!ref) return undefined;
 	return ref.host ? `${ref.name}@${ref.host}` : ref.name;
+}
+
+/** Where a `target`-qualified client tool call runs (#547). */
+export type SatelliteSessionLocation =
+	{ kind: "local" } | { kind: "remote"; host: EligibleHost } | { kind: "missing"; error: string };
+
+/**
+ * Live satellites on `threadIds` (the thread and, for an aux thread, its
+ * parent): satellite-tagged client sessions plus, for a workspace-bound
+ * thread, remote workspace advertisements not yet attached. One entry per
+ * ref, the freshest live host first.
+ */
+export function listThreadSatellites(
+	db: Database,
+	threadIds: string[],
+	localSiteId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+): ThreadSatelliteSession[] {
+	const sessions = listSatelliteSessionsForThreads(db, threadIds, staleMs);
+	const byRef = new Map<string, ThreadSatelliteSession>();
+	for (const session of sessions) {
+		// This host is running the query, so its own sessions are live
+		// whatever its last synced heartbeat says.
+		const entry = session.siteId === localSiteId ? { ...session, live: true } : session;
+		const existing = byRef.get(entry.ref);
+		if (!existing || (!existing.live && entry.live)) byRef.set(entry.ref, entry);
+	}
+	for (const ad of listRemoteWorkspaceSessionsForThreads(db, threadIds, localSiteId, staleMs)) {
+		const ref = `${ad.name}@${ad.hostName}`;
+		if (byRef.has(ref)) continue;
+		byRef.set(ref, {
+			ref,
+			threadId: threadIds[threadIds.length - 1] ?? "",
+			siteId: ad.siteId,
+			connectionId: "",
+			hostName: ad.hostName,
+			meta: ad.meta ?? {},
+			live: true,
+			heartbeatMs: Number.NaN,
+		});
+	}
+	// Code-unit order, not localeCompare: the roster must render identically on
+	// every host whatever its locale.
+	return [...byRef.values()].sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
+}
+
+/**
+ * Resolve the session that serves satellite `ref` for a thread (#547). The
+ * call runs ONLY there: an offline or unknown ref is an error naming the live
+ * satellites, never a silent fall back to another session.
+ */
+export function resolveSatelliteSessionHost(
+	db: Database,
+	threadIds: string[],
+	localSiteId: string,
+	ref: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+): SatelliteSessionLocation {
+	const satellites = listThreadSatellites(db, threadIds, localSiteId, staleMs);
+	const matches = satellites.filter((s) => s.ref === ref);
+	const live = matches.find((s) => s.live);
+	if (live) {
+		if (live.siteId === localSiteId) return { kind: "local" };
+		const host = findHostRoutingRowById(db, live.siteId);
+		if (host) return { kind: "remote", host };
+	}
+	const liveRefs = satellites.filter((s) => s.live).map((s) => s.ref);
+	const roster = liveRefs.length > 0 ? liveRefs.join(", ") : "none";
+	return {
+		kind: "missing",
+		error:
+			matches.length > 0
+				? `satellite ${ref} is offline (its host has not heartbeated recently); live satellites: ${roster}`
+				: `unknown satellite ${ref}; live satellites: ${roster}`,
+	};
 }

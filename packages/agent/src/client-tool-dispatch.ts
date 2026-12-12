@@ -29,6 +29,7 @@ import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delega
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { routeRelayRequest, type TopologyRole } from "./relay-router";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
+import { routeClientToolCall, runSatelliteToSatelliteCopy } from "./satellite-routing";
 
 const POLL_MS = 100;
 
@@ -195,7 +196,22 @@ export async function dispatchAwaitableClientTool(
 	deps: AwaitableClientToolDeps,
 ): Promise<AwaitableClientToolResult | null> {
 	const callId = `${YARD_CLIENT_CALL_ID_PREFIX}${randomUUID()}`;
-	if (deps.connectionId) {
+	const sessionThreadId = deps.sessionThreadId ?? deps.threadId;
+	// #547: a `boundless_*` call runs only on its `target` satellite.
+	const route = routeClientToolCall(deps.db, {
+		threadIds:
+			sessionThreadId === deps.threadId ? [deps.threadId] : [deps.threadId, sessionThreadId],
+		localSiteId: deps.siteId,
+		toolName: deps.toolName,
+		args: deps.args,
+	});
+	if (route.kind === "error") return { content: route.error, isError: true };
+	if (route.kind === "satellite-copy") {
+		return runSatelliteToSatelliteCopy(deps.args, (args) =>
+			dispatchAwaitableClientTool({ ...deps, args }),
+		);
+	}
+	if (deps.connectionId && route.kind !== "remote") {
 		const entryId = enqueueClientToolCall(
 			deps.db,
 			deps.threadId,
@@ -226,8 +242,10 @@ export async function dispatchAwaitableClientTool(
 		return result;
 	}
 
-	const sessionThreadId = deps.sessionThreadId ?? deps.threadId;
-	const sessionHost = resolveClientSessionHost(deps.db, sessionThreadId, deps.siteId);
+	const sessionHost =
+		route.kind === "remote"
+			? route.host
+			: resolveClientSessionHost(deps.db, sessionThreadId, deps.siteId);
 	if (!sessionHost) return null;
 	const workspace = findThreadWorkspaceRefString(deps.db, sessionThreadId);
 	const payload: ClientToolPayload = {
@@ -237,6 +255,7 @@ export async function dispatchAwaitableClientTool(
 		args: deps.args,
 		timeout_ms: deps.timeoutMs,
 		...(workspace ? { workspace } : {}),
+		...(route.kind === "remote" ? { target: route.ref } : {}),
 	};
 	const dispatchContext = context.active();
 	const traceContext = context.with(dispatchContext, () => injectTraceContext());

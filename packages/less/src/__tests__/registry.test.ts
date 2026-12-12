@@ -70,8 +70,9 @@ describe("buildToolSet", () => {
 
 		const params = readTool.function.parameters as Record<string, unknown>;
 		expect(params.type).toBe("object");
-		// file_path and paths are alternatives, so neither is schema-required.
-		expect(params.required).toEqual([]);
+		// file_path and paths are alternatives, so neither is schema-required;
+		// only the satellite `target` (#547) is.
+		expect(params.required).toEqual(["target"]);
 		expect(params.properties).toBeDefined();
 
 		const properties = params.properties as Record<string, { description?: string; type?: string }>;
@@ -94,8 +95,39 @@ describe("buildToolSet", () => {
 			required: string[];
 			properties: Record<string, unknown>;
 		};
-		expect(params.required).toEqual(["path"]);
-		expect(Object.keys(params.properties)).toEqual(["path", "cwd"]);
+		expect(params.required).toEqual(["target", "path"]);
+		expect(Object.keys(params.properties)).toEqual(["target", "path", "cwd"]);
+	});
+
+	it("gives every satellite tool a fixed required target, and copy station refs instead (#547)", () => {
+		const { tools } = buildToolSet({ hostname: "localhost" });
+		for (const tool of tools) {
+			const params = tool.function.parameters as {
+				required?: string[];
+				properties: Record<string, { type?: string; enum?: unknown }>;
+			};
+			if (tool.function.name === "boundless_copy") {
+				expect(params.properties.source?.enum).toBeUndefined();
+				expect(params.properties.target?.enum).toBeUndefined();
+				continue;
+			}
+			expect(params.required?.[0]).toBe("target");
+			expect(params.properties.target?.type).toBe("string");
+		}
+		// The schema is independent of which satellites are live: two builds match byte for byte.
+		expect(JSON.stringify(buildToolSet({ hostname: "other" }).tools)).toBe(JSON.stringify(tools));
+	});
+
+	it("strips target before the handler runs", async () => {
+		const { handlers } = buildToolSet({ hostname: "localhost" });
+		const read = handlers.get("boundless_read");
+		const result = await read?.(
+			{ target: "bound@host", file_path: "definitely-missing-547.txt" },
+			new AbortController().signal,
+			process.cwd(),
+		);
+		const text = JSON.stringify(result?.content ?? []);
+		expect(text).not.toContain("bound@host");
 	});
 
 	it("describes every registered read-structure language", () => {
