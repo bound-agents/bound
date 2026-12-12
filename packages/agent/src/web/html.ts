@@ -205,7 +205,11 @@ function tidyBlocks(text: string): string {
 export function extractHtmlTitle(html: string): string | null {
 	const match = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i);
 	if (!match) return null;
-	const title = collapseInline(decodeHtmlEntities(match[1].replace(/<[^>]+>/g, ""))).trim();
+	const text = tokenize(match[1])
+		.filter((t) => t.kind === "text")
+		.map((t) => t.value)
+		.join("");
+	const title = collapseInline(decodeHtmlEntities(text)).trim();
 	return title || null;
 }
 

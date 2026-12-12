@@ -13,6 +13,8 @@
  * `@`, so it can never collide with a satellite ref.
  */
 
+import { trimHyphens } from "./strings.js";
+
 /** Reserved station id for the Bound Main Station (the bound VFS). */
 export const BMS_STATION_REF = "bms";
 
@@ -57,10 +59,7 @@ export function isBmsStationRef(raw: unknown): boolean {
  * the name alphabet become `-`, and an empty result falls back to `boundless`.
  */
 export function satelliteNameFromBasename(basename: string): string {
-	const cleaned = basename
-		.replace(/[^A-Za-z0-9._-]/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 64);
+	const cleaned = trimHyphens(basename.replace(/[^A-Za-z0-9._-]/g, "-")).slice(0, 64);
 	return cleaned.length > 0 ? cleaned : "boundless";
 }
 

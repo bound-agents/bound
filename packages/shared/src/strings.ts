@@ -222,3 +222,16 @@ export function escapeXmlAttr(value: string): string {
 		.replace(/"/g, "&quot;")
 		.replace(/'/g, "&apos;");
 }
+
+/**
+ * Strip leading and trailing `-` characters in one linear pass from each end.
+ * Replaces `/^-+|-+$/g`, whose trailing alternative backtracks polynomially on
+ * long dash runs.
+ */
+export function trimHyphens(s: string): string {
+	let start = 0;
+	let end = s.length;
+	while (start < end && s.charCodeAt(start) === 45) start++;
+	while (end > start && s.charCodeAt(end - 1) === 45) end--;
+	return s.slice(start, end);
+}

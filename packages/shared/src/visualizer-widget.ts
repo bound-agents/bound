@@ -18,6 +18,8 @@
  * widget holds so the host shows the controls only when they apply.
  */
 
+import { trimHyphens } from "./strings.js";
+
 /** Minimum gap between two streaming renders, in ms. */
 export const VISUALIZER_RENDER_INTERVAL_MS = 150;
 
@@ -74,13 +76,11 @@ export function isVisualizerSvgCountMessage(data: unknown): data is VisualizerSv
 
 /** Download filename for an exported widget SVG, slugged from its title. */
 export function visualizerSvgFilename(title: string): string {
-	const slug = title
+	const dashed = title
 		.toLowerCase()
 		.normalize("NFKD")
-		.replace(/[^a-z0-9]+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 64)
-		.replace(/-+$/, "");
+		.replace(/[^a-z0-9]+/g, "-");
+	const slug = trimHyphens(trimHyphens(dashed).slice(0, 64));
 	return `${slug || "widget"}.svg`;
 }
 

@@ -6,7 +6,24 @@ import {
 	MAX_TOOL_RESULT_BYTES,
 	safeSlice,
 	stripToolDuration,
+	trimHyphens,
 } from "../strings";
+
+describe("trimHyphens", () => {
+	test("strips leading and trailing dashes, keeps interior ones", () => {
+		expect(trimHyphens("---")).toBe("");
+		expect(trimHyphens("")).toBe("");
+		expect(trimHyphens("--abc")).toBe("abc");
+		expect(trimHyphens("abc--")).toBe("abc");
+		expect(trimHyphens("-a--b-c-")).toBe("a--b-c");
+		expect(trimHyphens("abc")).toBe("abc");
+	});
+
+	test("stays linear on a long dash run", () => {
+		const input = `${"-".repeat(100_000)}x${"-".repeat(100_000)}`;
+		expect(trimHyphens(input)).toBe("x");
+	});
+});
 
 describe("formatFileAttachment", () => {
 	test("formats file attachment string", () => {

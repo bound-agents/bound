@@ -20,6 +20,18 @@ describe("extractHtmlTitle", () => {
 		);
 		expect(extractHtmlTitle("<p>no title</p>")).toBeNull();
 	});
+
+	it("drops nested tags, including attributes with a quoted >", () => {
+		expect(extractHtmlTitle("<title>A <b><i>bold</i></b> title</title>")).toBe("A bold title");
+		expect(extractHtmlTitle('<title>x<span data-a="1>2">y</span>z</title>')).toBe("xyz");
+	});
+
+	it("decodes an entity-encoded script tag as text without reintroducing markup", () => {
+		expect(extractHtmlTitle("<title>&lt;script&gt;alert(1)&lt;/script&gt;</title>")).toBe(
+			"<script>alert(1)</script>",
+		);
+		expect(extractHtmlTitle("<title><scr<script>ipt>x</title>")).not.toContain("<script");
+	});
 });
 
 describe("htmlToMarkdown", () => {

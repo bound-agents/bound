@@ -15,7 +15,20 @@ import { JSDOM, VirtualConsole } from "jsdom";
 // simulated by capturing `postMessage` and dispatching MessageEvents whose
 // source is the window itself (a top-level jsdom window is its own parent).
 
-const SHELL_BODY = VISUALIZER_WIDGET_HTML.replace(/<script>[\s\S]*<\/script>/, "");
+const SHELL_BODY = (() => {
+	const dom = new JSDOM(VISUALIZER_WIDGET_HTML);
+	for (const s of dom.window.document.querySelectorAll("script")) s.remove();
+	return dom.window.document.body.innerHTML;
+})();
+
+describe("visualizer widget shell body", () => {
+	it("has no script and keeps the runtime's mount points", () => {
+		expect(SHELL_BODY).not.toContain("<script");
+		expect(SHELL_BODY).toContain("bv-root");
+		expect(SHELL_BODY).toContain("bv-title");
+		expect(SHELL_BODY).toContain("bv-error");
+	});
+});
 
 interface Widget {
 	window: Window & typeof globalThis;
