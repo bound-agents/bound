@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, insertRow } from "@bound/core";
+import { applySchema, CLIENT_SESSION_HOST_STALE_MS, insertRow } from "@bound/core";
+import { assembleContext, frozenClock } from "../context-assembly";
 import { listThreadSatellites, resolveSatelliteSessionHost } from "../delegation";
 import { clientToolTargetRef, routeClientToolCall } from "../satellite-routing";
 import { renderLiveState } from "../summary-extraction";
@@ -182,5 +183,93 @@ describe("satellite roster in Live State (#547)", () => {
 		expect(forward.map((s) => s.ref)).toEqual(["bound@MSI", "bound@laptop", "bound@old"]);
 		expect(render([...forward].reverse())).not.toEqual(render(forward));
 		expect(render(listThreadSatellites(db, ["t"], LOCAL))).toEqual(render(forward));
+	});
+});
+
+describe("satellite roster under a frozen assembly clock (Invariant #24)", () => {
+	// Years before the wall clock: a wall-clock liveness read would call this
+	// heartbeat stale, so the roster would flip and the bytes would change.
+	const NOW = Date.UTC(2020, 0, 1, 12, 0, 0);
+	const HEARTBEAT = NOW - (CLIENT_SESSION_HOST_STALE_MS - 1000);
+
+	function seedFrozen(): Database {
+		const fdb = new Database(":memory:");
+		applySchema(fdb);
+		const iso = new Date(NOW - 60_000).toISOString();
+		fdb.run(
+			"INSERT INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?)",
+			["u", "User", null, iso, iso, 0],
+		);
+		fdb.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			["ft", "u", "web", "local", 0, "T", null, null, null, null, iso, iso, iso, 0],
+		);
+		fdb.run(
+			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			["m1", "ft", "user", "hello", null, null, iso, iso, "local", 0],
+		);
+		const beat = new Date(HEARTBEAT).toISOString();
+		insertRow(
+			fdb,
+			"hosts",
+			{
+				site_id: REMOTE,
+				host_name: "MSI",
+				online_at: beat,
+				modified_at: beat,
+				deleted: 0,
+				work_spool_capable: 1,
+			} as never,
+			REMOTE,
+		);
+		insertRow(
+			fdb,
+			"client_sessions",
+			{
+				id: "bound@MSI::ft",
+				connection_id: "conn",
+				thread_id: "ft",
+				site_id: REMOTE,
+				client_tools: "[]",
+				satellite_ref: "bound@MSI",
+				satellite_meta: JSON.stringify({ os: "win32" }),
+				created_at: beat,
+				modified_at: beat,
+				deleted: 0,
+			},
+			REMOTE,
+		);
+		return fdb;
+	}
+
+	const prompt = (fdb: Database, atMs: number) => {
+		const r = assembleContext({
+			db: fdb,
+			threadId: "ft",
+			userId: "u",
+			currentModel: "opus",
+			hostName: "laptop",
+			siteId: LOCAL,
+			clock: frozenClock(atMs),
+		});
+		return `${r.systemPrompt}\n${JSON.stringify(r.messages)}`;
+	};
+
+	it("judges satellite liveness against the assembly clock, not the wall clock", () => {
+		const fdb = seedFrozen();
+		try {
+			const a = prompt(fdb, NOW);
+			expect(a).toContain(
+				'satellite=\\"bound@MSI\\" host=\\"MSI\\" os=\\"win32\\" live=\\"true\\"',
+			);
+			expect(prompt(fdb, NOW)).toBe(a);
+			// Past the cutoff on the frozen clock the same row reads offline.
+			const later = prompt(fdb, NOW + 2000);
+			expect(later).toContain(
+				'satellite=\\"bound@MSI\\" host=\\"MSI\\" os=\\"win32\\" live=\\"false\\"',
+			);
+		} finally {
+			fdb.close();
+		}
 	});
 });

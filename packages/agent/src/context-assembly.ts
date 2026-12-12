@@ -651,11 +651,14 @@ function loadSatellitesForLiveState(
 	db: Database,
 	threadId: string,
 	siteId: string | undefined,
+	nowMs: number,
 ): LiveStateSatellite[] {
 	try {
 		const parent = findThreadParentIdById(db, threadId)?.parent_thread_id;
 		const threadIds = parent ? [threadId, parent] : [threadId];
-		return listThreadSatellites(db, threadIds, siteId ?? "").map((s) => ({
+		// Invariant #24: liveness is judged against the assembly clock, never
+		// the wall clock, so prompt bytes depend only on (DB, AssemblyContext).
+		return listThreadSatellites(db, threadIds, siteId ?? "", undefined, nowMs).map((s) => ({
 			ref: s.ref,
 			hostName: s.hostName,
 			live: s.live,
@@ -762,7 +765,7 @@ function loadVolatileSectionInputs(args: {
 		splitCrossThreadSummaryPlacement(threadState, nowMs, allSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(db, nowMs);
 	const friction = loadFrictionForLiveState(db);
-	const satellites = loadSatellitesForLiveState(db, threadId, siteId);
+	const satellites = loadSatellitesForLiveState(db, threadId, siteId, nowMs);
 	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName);
 
 	const { taskDigestEntries, taskDigestLines, tiers } = withChildSpan(
@@ -1246,7 +1249,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		splitCrossThreadSummaryPlacement(coldThreadState, nowMs, coldAllSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(params.db, nowMs);
 	const friction = loadFrictionForLiveState(params.db);
-	const satellites = loadSatellitesForLiveState(params.db, params.threadId, params.siteId);
+	const satellites = loadSatellitesForLiveState(params.db, params.threadId, params.siteId, nowMs);
 
 	// Compute task and file entries
 	const {

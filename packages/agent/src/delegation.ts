@@ -264,8 +264,9 @@ export function listThreadSatellites(
 	threadIds: string[],
 	localSiteId: string,
 	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	nowMs = Date.now(),
 ): ThreadSatelliteSession[] {
-	const sessions = listSatelliteSessionsForThreads(db, threadIds, staleMs);
+	const sessions = listSatelliteSessionsForThreads(db, threadIds, staleMs, nowMs);
 	const byRef = new Map<string, ThreadSatelliteSession>();
 	for (const session of sessions) {
 		// This host is running the query, so its own sessions are live
@@ -274,7 +275,13 @@ export function listThreadSatellites(
 		const existing = byRef.get(entry.ref);
 		if (!existing || (!existing.live && entry.live)) byRef.set(entry.ref, entry);
 	}
-	for (const ad of listRemoteWorkspaceSessionsForThreads(db, threadIds, localSiteId, staleMs)) {
+	for (const ad of listRemoteWorkspaceSessionsForThreads(
+		db,
+		threadIds,
+		localSiteId,
+		staleMs,
+		nowMs,
+	)) {
 		const ref = `${ad.name}@${ad.hostName}`;
 		if (byRef.has(ref)) continue;
 		byRef.set(ref, {
