@@ -992,7 +992,7 @@ describe("createAgentLoopFactory — Yard aux() from a parent whose session is o
 					// budget and must not declare its own.
 					yield* this.yardCall(
 						"aux_yard_1",
-						`function* main() { return yield tool("boundless_read", { file_path: "README.md" }); }`,
+						`function* main() { return yield tool("boundless_read", { target: "reader@remote-host", file_path: "README.md" }); }`,
 						false,
 					);
 					return;
@@ -1061,7 +1061,7 @@ describe("createAgentLoopFactory — Yard aux() from a parent whose session is o
 			[randomUUID(), parentThreadId, now],
 		);
 		db.run(
-			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, deleted, modified_at) VALUES (?, 'remote-conn', ?, 'remote-site', ?, 0, ?)",
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, deleted, modified_at) VALUES (?, 'remote-conn', ?, 'remote-site', 'reader@remote-host', ?, 0, ?)",
 			[randomUUID(), parentThreadId, now, now],
 		);
 		if (remoteHostLive) {
