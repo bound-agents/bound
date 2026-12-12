@@ -7,6 +7,9 @@ import { createClusterFs } from "../cluster-fs";
 import { clampPtySize, spawnGuestPty, UNKERNEL_PTY_TERM } from "../unkernel/executor";
 import { createUnkernelPtySession, type PtyKernelModule } from "../unkernel/pty-session";
 
+// Any existing file: the kernel module is faked, so only readFileSync must succeed.
+const FAKE_KERNEL_PATH = import.meta.path;
+
 type End = { type: string; code?: number; signal?: number };
 type Listener = (change: { type: string; path: string; to?: string }) => void;
 
@@ -187,7 +190,7 @@ describe("createUnkernelPtySession (#613)", () => {
 		const session = await createUnkernelPtySession({
 			clusterFs: fs,
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			cols: 90,
 			rows: 20,
 		});
@@ -220,7 +223,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			persistence: { db, siteId: "site-a" },
 			eventBus,
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			flushDebounceMs: 10_000,
 		});
 		h.state.guest!.guestWrite("/new.txt", "from shell");
@@ -246,7 +249,7 @@ describe("createUnkernelPtySession (#613)", () => {
 		const session = await createUnkernelPtySession({
 			clusterFs: fs,
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			flushDebounceMs: 20,
 		});
 		h.state.guest!.guestWrite("/a.txt", "1");
@@ -269,7 +272,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			clusterFs: fs,
 			eventBus,
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			flushDebounceMs: 10_000,
 			inboundDebounceMs: 5,
 		});
@@ -315,7 +318,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			eventBus,
 			persistence: { db, siteId: "s" },
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			flushDebounceMs: 10_000,
 			inboundDebounceMs: 5,
 		});
@@ -337,7 +340,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			eventBus,
 			persistence: { db, siteId: "s" },
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			flushDebounceMs: 10_000,
 			onConflict: (paths) => conflicts.push(paths),
 		});
@@ -359,7 +362,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			createUnkernelPtySession({
 				clusterFs: fs,
 				loadModule: boot.loadModule,
-				kernelPath: "/dev/null",
+				kernelPath: FAKE_KERNEL_PATH,
 			}),
 		).rejects.toThrow("terminal boot failed: no jspi");
 		const spawn = harness({ spawnError: new Error("ENOENT") });
@@ -367,7 +370,7 @@ describe("createUnkernelPtySession (#613)", () => {
 			createUnkernelPtySession({
 				clusterFs: fs,
 				loadModule: spawn.loadModule,
-				kernelPath: "/dev/null",
+				kernelPath: FAKE_KERNEL_PATH,
 			}),
 		).rejects.toThrow("terminal shell failed to start: ENOENT");
 		expect(spawn.state.stops).toBe(1);
@@ -379,7 +382,7 @@ describe("createUnkernelPtySession (#613)", () => {
 		const session = await createUnkernelPtySession({
 			clusterFs: fs,
 			loadModule: h.loadModule,
-			kernelPath: "/dev/null",
+			kernelPath: FAKE_KERNEL_PATH,
 			distroPath: "/images/alpine.kwroot",
 		});
 		expect(h.state.bootOptions?.distro).toBe("/images/alpine.kwroot");
