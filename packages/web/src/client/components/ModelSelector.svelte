@@ -217,7 +217,8 @@
 		const h = popEl?.scrollHeight ?? POPOVER_ESTIMATE;
 		openUp = below < h && above > below;
 		// Never taller than the room on the chosen side (short/mobile viewports).
-		popMaxHeight = Math.max(120, Math.floor(openUp ? above : below));
+		const room = Math.floor(openUp ? above : below);
+		popMaxHeight = room > 0 ? Math.max(48, room) : 48;
 	}
 
 	function openList(): void {
@@ -413,7 +414,10 @@
 				type="text"
 				bind:this={searchEl}
 				bind:value={query}
-				oninput={() => (activeIndex = 0)}
+				oninput={() => {
+					activeIndex = 0;
+					if (listEl) listEl.scrollTop = 0;
+				}}
 				onkeydown={onSearchKeydown}
 				placeholder="Search models"
 				aria-label="Search models"
@@ -573,7 +577,7 @@
 		margin: 0;
 		padding: 4px 0;
 		max-height: 280px;
-		min-height: 60px;
+		min-height: 0;
 		flex: 1 1 auto;
 		overflow-y: auto;
 	}
