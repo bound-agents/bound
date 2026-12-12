@@ -16,8 +16,9 @@ import type { EligibleHost } from "./relay-router";
  *   keeps the pre-#547 thread-session routing.
  * - `local` / `remote`: the named `target` satellite is held by this host's
  *   WS registry, or by `host`.
- * - `satellite-copy`: a `boundless_copy` between two satellites; the caller
- *   stages the bytes through the Bound Main Station in two hops.
+ * - `satellite-copy`: a `boundless_copy` between two satellites held by the
+ *   same host; the caller stages the bytes through that host's Bound Main
+ *   Station in two hops.
  * - `error`: no call is made; `error` is the tool result.
  */
 export type ClientToolRoute =
@@ -51,11 +52,23 @@ export function routeClientToolCall(
 		resolved.copy.target !== BMS_STATION_REF &&
 		resolved.copy.source !== resolved.copy.target
 	) {
+		// Each hop reads or writes the staging file through its satellite's own
+		// daemon, and `/api/sandbox/file` serves that daemon's live VFS, which is
+		// not replicated. Both satellites must therefore sit on one holding host;
+		// a cross-host pair would stage on one VFS and read from another.
+		const holders: string[] = [];
 		for (const ref of [resolved.copy.source, resolved.copy.target]) {
 			const location = resolveSatelliteSessionHost(db, input.threadIds, input.localSiteId, ref);
 			if (location.kind === "missing") {
 				return { kind: "error", error: `Error: ${input.toolName}: ${location.error}` };
 			}
+			holders.push(location.kind === "local" ? input.localSiteId : location.host.site_id);
+		}
+		if (holders[0] !== holders[1]) {
+			return {
+				kind: "error",
+				error: `Error: ${input.toolName}: ${resolved.copy.source} and ${resolved.copy.target} are held by different hosts, so they share no staging area; copy ${resolved.copy.source} → bms and bms → ${resolved.copy.target} in two calls instead`,
+			};
 		}
 		return { kind: "satellite-copy", source: resolved.copy.source, target: resolved.copy.target };
 	}
@@ -91,7 +104,9 @@ export type SatelliteCopyHop = (
  * the Bound Main Station, then the target satellite copies it out and removes
  * the staging file. Each hop is an ordinary `boundless_copy` with one `bms`
  * end, so each satellite applies its own sandbox, database guard, and path
- * policy to its side of the transfer.
+ * policy to its side of the transfer. Both satellites reach the staging file
+ * through their own daemon's live VFS, so `routeClientToolCall` only routes
+ * here when one host holds both.
  */
 export async function runSatelliteToSatelliteCopy(
 	args: Record<string, unknown>,

@@ -76,8 +76,10 @@ named `name@host`, where `name` is the basename of its working directory (or the
 The agent names a satellite on every file and shell tool call, so a command runs only in the
 client it addresses. When that client is offline or unknown, the call fails with the list of live
 satellites instead of running somewhere else. `boundless_copy` copies a file between `bms` and a
-satellite, or directly between two satellites, without sending the bytes through the
-conversation; each side still applies its own sandbox and write rules.
+satellite, or directly between two satellites attached through the same Bound host, without
+sending the bytes through the conversation; each side still applies its own sandbox and write
+rules. Satellites attached through different Bound hosts do not share a staging area, so a direct
+copy between them fails; copy into `bms` from one and out of `bms` to the other instead.
 
 Two clients with the same `name@host` on one thread do not run side by side: the newer one takes
 over and the older one is told it was superseded. Start clients from directories with different

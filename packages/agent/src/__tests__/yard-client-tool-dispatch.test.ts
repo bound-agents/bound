@@ -352,4 +352,49 @@ describe("dispatchAwaitableClientTool", () => {
 			remove_source: true,
 		});
 	});
+
+	it("refuses a satellite → satellite copy across two hosts without dispatching a hop (#547)", async () => {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"hosts",
+			{
+				site_id: "remote-site",
+				host_name: "remote-host",
+				sync_url: null,
+				online_at: now,
+				modified_at: now,
+				deleted: 0,
+				work_spool_capable: 1,
+			},
+			siteId,
+		);
+		seedSatellite(db, threadId, "remote-site", "bound@remote-host");
+		let created = 0;
+		eventBus.on("client_tool_call:created", () => {
+			created++;
+		});
+		const result = await dispatchAwaitableClientTool({
+			db,
+			eventBus,
+			siteId,
+			threadId,
+			toolName: "boundless_copy",
+			args: {
+				source: LOCAL_REF,
+				source_path: "a.bin",
+				target: "bound@remote-host",
+				target_path: "b.bin",
+			},
+			connectionId: "conn-1",
+			timeoutMs: 1000,
+		});
+		expect(result?.isError).toBe(true);
+		expect(result?.content).toContain("held by different hosts");
+		expect(created).toBe(0);
+		const relayed = db
+			.prepare("SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'client_tool'")
+			.get() as { n: number };
+		expect(relayed.n).toBe(0);
+	});
 });

@@ -111,18 +111,40 @@ describe("routeClientToolCall (#547)", () => {
 		expect(missing.kind).toBe("error");
 	});
 
-	it("routes bms copies to their satellite end and stages satellite ↔ satellite copies", () => {
+	it("routes bms copies to their satellite end and stages same-host satellite ↔ satellite copies", () => {
 		expect(route("boundless_copy", { source: "bms", target: "bound@MSI" })).toMatchObject({
 			kind: "remote",
 			ref: "bound@MSI",
 		});
-		expect(route("boundless_copy", { source: "bound@laptop", target: "bound@MSI" })).toEqual({
+		seedSatellite("t", LOCAL, "other@laptop");
+		expect(route("boundless_copy", { source: "bound@laptop", target: "other@laptop" })).toEqual({
 			kind: "satellite-copy",
 			source: "bound@laptop",
-			target: "bound@MSI",
+			target: "other@laptop",
+		});
+		// Both held by the same remote host: both hops reach that host's VFS.
+		seedSatellite("t", REMOTE, "other@MSI");
+		expect(route("boundless_copy", { source: "bound@MSI", target: "other@MSI" })).toEqual({
+			kind: "satellite-copy",
+			source: "bound@MSI",
+			target: "other@MSI",
 		});
 		const deadEnd = route("boundless_copy", { source: "bound@laptop", target: "bound@old" });
 		expect(deadEnd.kind).toBe("error");
+	});
+
+	it("refuses a satellite ↔ satellite copy across two holding hosts, which share no staging VFS", () => {
+		for (const [source, target] of [
+			["bound@laptop", "bound@MSI"],
+			["bound@MSI", "bound@laptop"],
+		]) {
+			const crossHost = route("boundless_copy", { source, target });
+			expect(crossHost.kind).toBe("error");
+			if (crossHost.kind === "error") {
+				expect(crossHost.error).toContain("held by different hosts");
+				expect(crossHost.error).toContain(`${source} → bms and bms → ${target}`);
+			}
+		}
 	});
 });
 
