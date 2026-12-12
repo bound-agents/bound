@@ -624,6 +624,15 @@ with `PUT /api/network-policy` (body `{ "jail": bool, "allowed_hosts"?: string[]
 with `DELETE /api/network-policy`. `GET /api/network-policy` returns the cluster policy, this
 host's `network` section, and the policy the guest boots with on this host.
 
+BMS-jailed MCP servers follow the same merged policy. A server registered with `network: "allow"`
+boots with this host's guest policy, so a cluster `jail: true` jails it and an `allowed_hosts` list
+narrows it; a server registered with `network: "deny"` never gets network access. A policy change
+reaches running MCP server VMs without a restart, the same way it reaches `bms_bash`.
+
+Every `bms_bash` guest can reach this host's [Responses API](/bound/reference/responses-api/#from-inside-bms_bash)
+at `http://bound/v1/responses`, including under `jail: true` or an `allowed_hosts` list. No other
+path or port on `bound` is reachable, and BMS-jailed MCP servers never get this route.
+
 ### `routing.model_roles`
 
 `routing.model_roles` is a replicated, cluster-wide JSON object mapping names to logical models.

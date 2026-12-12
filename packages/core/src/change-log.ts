@@ -68,6 +68,8 @@ export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	// Appended last for the same reason: a spoke that misses a live `resolved`
 	// update must still converge through backfill.
 	"mcp_auth_challenges",
+	// #615: appended last for the same reason.
+	"api_usage",
 ];
 
 /** Primary key column per synced table. Defaults to "id" for all others. */

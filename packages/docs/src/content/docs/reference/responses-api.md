@@ -166,6 +166,27 @@ tell from the response which host served the request.
 For `model`, `"default"` and omission both select `routing.model_roles.default`, falling back to the host's `model_backends` default only when that role is unset. The [Errors](#errors)
 table lists failures for unknown or unavailable models.
 
+## From inside `bms_bash`
+
+Commands in a `bms_bash` guest reach this host's Responses API at `http://bound/v1/responses`
+(and the model list at `http://bound/v1/models`), even when the guest's network is jailed or
+limited to an `allowed_hosts` list. Only those two paths answer on `bound`, and only on port 80;
+the web API on the web port stays unreachable from the guest. BMS-jailed MCP servers do not get
+this route.
+
+```bash
+curl http://bound/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{ "model": "default", "input": "Summarize /home/user/notes.md" }'
+```
+
+## Usage and cost
+
+Bound records every call's token usage and cost separately from agent turns, so API traffic
+never counts toward a thread's cost or a task's daily budget. `GET /api/metrics` reports it
+under `apiUsage`, split by source: `http` for calls on the web port and `bms` for calls from
+inside `bms_bash`. A call no pricing layer can price records an unknown cost, not $0.
+
 ## Client configuration
 
 The default web server listens only on loopback. Bound accepts any bearer token so clients that

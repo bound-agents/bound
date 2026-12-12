@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { MemoryFs } from "unkernel";
+import { MemoryFs, wispBackend } from "unkernel";
 import { createClusterFs, snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges } from "../fs-persist";
 import { createSandbox } from "../sandbox-factory";
@@ -419,6 +419,98 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			}),
 		).toThrow(TypeError);
 		await executor.dispose();
+	});
+
+	test("internalRoutes boot every policy over the relay and reach bound:80 even under deny (#615)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const target = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => new Response("internal"),
+		});
+		const bootNets: Array<
+			{ kind: string; backend: { kind: string; servers?: string } } | undefined
+		> = [];
+		const boot = (network: "allow" | "deny" | { allowedHosts: string[] }) =>
+			createUnkernelExecutor({
+				clusterFs: fs,
+				...base,
+				network,
+				internalRoutes: () => [
+					{ host: "bound", port: 80, target: { host: "127.0.0.1", port: target.port as number } },
+				],
+				loadModule: fakeLoader(async (opts) => {
+					bootNets.push((opts as unknown as { net?: (typeof bootNets)[number] }).net);
+					return fakeVm(ok).vm;
+				}),
+			});
+		try {
+			for (const policy of ["deny", "allow", { allowedHosts: ["api.github.com"] }] as const) {
+				const executor = boot(policy as "deny");
+				await executor.exec("true");
+				const net = bootNets.at(-1);
+				expect(net?.backend.kind).toBe("wisp");
+				const backend = wispBackend(net?.backend.servers as string);
+				const body = await new Promise<string>((resolve, reject) => {
+					let data = "";
+					const conn = backend.connect(
+						{ host: "bound", port: 80 },
+						{
+							onConnect: () => {},
+							onData: (d: Uint8Array) => {
+								data += new TextDecoder().decode(d);
+								if (data.includes("internal")) {
+									conn.destroy();
+									resolve(data);
+								}
+							},
+							onEnd: () => {},
+							onDrain: () => {},
+							onClose: (e: Error | null) => (e ? reject(e) : resolve(data)),
+						},
+					);
+					conn.write(
+						new TextEncoder().encode(
+							"GET /v1/models HTTP/1.1\r\nHost: bound\r\nConnection: close\r\n\r\n",
+						),
+					);
+				});
+				expect(body).toContain("internal");
+				if (policy === "deny") {
+					// The jail still refuses every external name.
+					const refused = await new Promise<Error | null>((resolve) => {
+						backend.connect(
+							{ host: "example.com", port: 443 },
+							{
+								onConnect: () => {},
+								onData: () => {},
+								onEnd: () => {},
+								onDrain: () => {},
+								onClose: (e: Error | null) => resolve(e),
+							},
+						);
+					});
+					expect(refused?.message).toContain("blocked by the proxy");
+				}
+				backend.close();
+				await executor.dispose();
+			}
+			// Without routes, deny still boots with no net device.
+			const plain = createUnkernelExecutor({
+				clusterFs: fs,
+				...base,
+				internalRoutes: () => [],
+				loadModule: fakeLoader(async (opts) => {
+					bootNets.push((opts as unknown as { net?: (typeof bootNets)[number] }).net);
+					return fakeVm(ok).vm;
+				}),
+			});
+			await plain.exec("true");
+			expect(bootNets.at(-1)).toBeUndefined();
+			await plain.dispose();
+		} finally {
+			target.stop(true);
+		}
 	});
 
 	test("setNetwork stops a warm VM booted under the old policy; the next exec boots under the new one", async () => {

@@ -7,7 +7,7 @@ import {
 	upsertClusterRemoteMcpServer,
 } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
-import { createBmsMcpHost } from "../bms-mcp-host";
+import { createBmsMcpHost, resolveBmsMcpNetworkPolicy } from "../bms-mcp-host";
 import {
 	materializeClusterBmsMcpServer,
 	resolveEffectiveMcpConfig as resolveWithBuiltins,
@@ -281,5 +281,99 @@ describe("BMS MCP host (#467)", () => {
 			setBmsMcpHost(null);
 			await host.dispose();
 		}
+	});
+
+	describe("effective cluster network policy (#614)", () => {
+		type Policy = "allow" | "deny" | { allowedHosts: readonly string[] };
+		function policyHost(initial: Policy) {
+			let effective: Policy = initial;
+			const made: Array<{ name: string; boot: Policy; current: () => Policy; sets: Policy[] }> = [];
+			const host = createBmsMcpHost({
+				clusterFs: {} as never,
+				logger: { warn() {}, info() {}, debug() {} },
+				networkPolicy: () => effective as never,
+				createExecutor: (options) => {
+					let network = (options.network ?? "deny") as Policy;
+					const sets: Policy[] = [];
+					made.push({ name: "", boot: network, current: () => network, sets });
+					return {
+						get network() {
+							return network;
+						},
+						async setNetwork(next: Policy) {
+							sets.push(next);
+							network = next;
+						},
+						warm: false,
+						subprocessCount: 0,
+						async syncWorkspace() {},
+						async spawn() {
+							return { pid: 1 } as never;
+						},
+						async dispose() {},
+					} as never;
+				},
+			});
+			return {
+				host,
+				made,
+				set(next: Policy) {
+					effective = next;
+				},
+			};
+		}
+
+		it("resolves deny servers to deny and allow servers to the effective policy", () => {
+			expect(resolveBmsMcpNetworkPolicy("deny", "allow")).toBe("deny");
+			expect(resolveBmsMcpNetworkPolicy(undefined, "allow")).toBe("deny");
+			expect(resolveBmsMcpNetworkPolicy("allow", "deny")).toBe("deny");
+			expect(resolveBmsMcpNetworkPolicy("allow", { allowedHosts: ["a.test"] })).toEqual({
+				allowedHosts: ["a.test"],
+			});
+			expect(resolveBmsMcpNetworkPolicy("allow", "allow")).toBe("allow");
+		});
+
+		it("a cluster jail overrides network: allow on a BMS MCP server", async () => {
+			const { host, made } = policyHost("deny");
+			await host.spawnerFor({ name: "net", transport: "bms", command: "node", network: "allow" })();
+			expect(made[0]?.boot).toBe("deny");
+			await host.dispose();
+		});
+
+		it("a cluster allowed_hosts list narrows outbound access on a BMS MCP VM", async () => {
+			const { host, made } = policyHost({ allowedHosts: ["api.github.com"] });
+			await host.spawnerFor({ name: "gh", transport: "bms", command: "node", network: "allow" })();
+			expect(made[0]?.boot).toEqual({ allowedHosts: ["api.github.com"] });
+			// A deny server never inherits the allowlist.
+			await host.spawnerFor({ name: "off", transport: "bms", command: "node", network: "deny" })();
+			expect(made[1]?.boot).toBe("deny");
+			await host.dispose();
+		});
+
+		it("applyNetworkPolicy re-applies a changed policy to warm executors, skipping no-ops", async () => {
+			const { host, made, set } = policyHost("allow");
+			await host.spawnerFor({ name: "a", transport: "bms", command: "node", network: "allow" })();
+			await host.spawnerFor({ name: "d", transport: "bms", command: "node" })();
+			expect(made.map((m) => m.boot)).toEqual(["allow", "deny"]);
+
+			await host.applyNetworkPolicy();
+			expect(made[0]?.sets).toEqual([]);
+
+			set({ allowedHosts: ["only.test"] });
+			await host.applyNetworkPolicy();
+			expect(made[0]?.current()).toEqual({ allowedHosts: ["only.test"] });
+			expect(made[1]?.sets).toEqual([]);
+
+			set("deny");
+			await host.applyNetworkPolicy();
+			expect(made[0]?.current()).toBe("deny");
+
+			// A released server is not re-applied.
+			await host.release("a");
+			set("allow");
+			await host.applyNetworkPolicy();
+			expect(made[0]?.current()).toBe("deny");
+			await host.dispose();
+		});
 	});
 });

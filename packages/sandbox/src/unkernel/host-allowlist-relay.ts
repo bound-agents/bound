@@ -16,6 +16,13 @@
  * entry. UDP streams are refused. Matching is by host name only; ports are
  * not restricted, and URLs, methods, and headers are never inspected.
  *
+ * Internal routes (#615) map one `(name, port)` pair the guest dials, such as
+ * `bound:80`, to a fixed loopback target on this host. They are checked before
+ * the allowlist and match only their exact name and port, so `http://bound`
+ * stays reachable under an empty external allowlist (a jailed guest) while
+ * `bound` on any other port is refused. `allowAll` admits every external name
+ * (an unrestricted guest that still needs the internal routes).
+ *
  * The server binds 127.0.0.1 on an ephemeral port and accepts upgrades only on
  * a random per-relay path, so another local process cannot use it as a proxy
  * without reading this process's memory.
@@ -63,8 +70,22 @@ export function isHostAllowed(name: string, allowedHosts: readonly string[]): bo
 	return false;
 }
 
+/** A guest-visible `(host, port)` the relay serves from a fixed host-side target. */
+export interface HostRelayInternalRoute {
+	/** The name the guest dials (e.g. `bound`), matched after normalization. */
+	readonly host: string;
+	/** The guest-side port (e.g. `80`); any other port on `host` is refused. */
+	readonly port: number;
+	/** Where the relay dials instead (a loopback listener). */
+	readonly target: { readonly host: string; readonly port: number };
+}
+
 export interface HostAllowlistRelayOptions {
 	allowedHosts: readonly string[];
+	/** Admit every external name (the allowlist is ignored). Default false. */
+	allowAll?: boolean;
+	/** Fixed `(name, port)` routes checked before the allowlist (#615). */
+	internalRoutes?: readonly HostRelayInternalRoute[];
 	/** Where an allowed `(host, port)` is dialed; defaults to the same pair (tests). */
 	dial?: (host: string, port: number) => { host: string; port: number };
 	/** Called for each refused connect, with the requested name and port. */
@@ -107,6 +128,13 @@ function continuePacket(id: number, credit: number): Uint8Array {
 
 export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): HostAllowlistRelay {
 	const allowedHosts = Object.freeze(options.allowedHosts.map(normalizeHostName));
+	const allowAll = options.allowAll === true;
+	const internalRoutes = (options.internalRoutes ?? []).map((route) => ({
+		host: normalizeHostName(route.host),
+		port: route.port,
+		target: { host: route.target.host, port: route.target.port },
+	}));
+	const internalNames = new Set(internalRoutes.map((route) => route.host));
 	const dial = options.dial ?? ((host: string, port: number) => ({ host, port }));
 	const token = crypto.randomUUID();
 	const sessions = new Set<ServerWebSocket<Session>>();
@@ -159,14 +187,19 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 			sendClose(ws, id, CLOSE_INVALID_INFO);
 			return;
 		}
-		if (!isHostAllowed(host, allowedHosts)) {
+		const internal = internalRoutes.find((route) => route.host === host && route.port === port);
+		// An internal name is never dialed externally: off its route's port it is refused.
+		const allowed =
+			internal !== undefined ||
+			(!internalNames.has(host) && (allowAll || isHostAllowed(host, allowedHosts)));
+		if (!allowed) {
 			options.onBlocked?.(host, port);
 			sendClose(ws, id, CLOSE_BLOCKED);
 			return;
 		}
 		const stream: RelayStream = { socket: null, queue: [], received: 0, closed: false };
 		ws.data.streams.set(id, stream);
-		const target = dial(host, port);
+		const target = internal ? internal.target : dial(host, port);
 		Bun.connect<undefined>({
 			hostname: target.host,
 			port: target.port,

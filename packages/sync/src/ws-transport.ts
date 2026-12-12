@@ -392,6 +392,7 @@ const SNAPSHOT_TABLE_ORDER = [
 	"threads",
 	"messages",
 	"turns",
+	"api_usage",
 	"semantic_memory",
 	"memory_edges",
 	"tasks",

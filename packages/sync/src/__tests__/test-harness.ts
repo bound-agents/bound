@@ -330,6 +330,27 @@ const FULL_SCHEMA = `
 		deleted INTEGER NOT NULL DEFAULT 0
 	) STRICT;
 
+	CREATE TABLE api_usage (
+		id TEXT PRIMARY KEY,
+		endpoint TEXT NOT NULL,
+		source TEXT NOT NULL,
+		model_id TEXT NOT NULL,
+		route_id TEXT,
+		host_origin TEXT,
+		relay_target TEXT,
+		relay_latency_ms INTEGER,
+		tokens_in INTEGER NOT NULL,
+		tokens_out INTEGER NOT NULL,
+		tokens_cache_read INTEGER,
+		tokens_cache_write INTEGER,
+		cost_usd REAL,
+		cost_breakdown TEXT,
+		status TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		modified_at TEXT NOT NULL,
+		deleted INTEGER NOT NULL DEFAULT 0
+	) STRICT;
+
 	CREATE TABLE daily_summary (
 		date TEXT PRIMARY KEY,
 		total_tokens_in INTEGER DEFAULT 0,

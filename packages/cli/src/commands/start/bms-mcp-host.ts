@@ -4,13 +4,22 @@
  * gives each server its own network policy and keeps a long-running server
  * from competing with `bms_bash` commands for the shell VM. The VM boots on
  * the first spawn and stops after it idles with no server program running.
+ *
+ * Network (#614): a server declared `network: "deny"` is always jailed. A
+ * server declared `network: "allow"` gets the host's effective merged policy
+ * (replicated cluster `network.policy` tightened by this host's `network`
+ * section), the same policy `bms_bash` boots with, so a cluster jail or an
+ * `allowed_hosts` list also binds third-party MCP servers. These VMs never
+ * get the `http://bound` internal route.
  */
 import type { BmsSubprocess, BmsSubprocessSpawner, MCPServerConfig } from "@bound/agent";
 import {
 	createUnkernelExecutor,
 	type IFileSystem,
+	sameUnkernelNetworkPolicy,
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
+	type UnkernelNetworkPolicy,
 } from "@bound/sandbox";
 import { formatError, type Logger } from "@bound/shared";
 
@@ -28,20 +37,47 @@ export interface BmsMcpHost {
 	isWarm(name: string): boolean;
 	/** Stop and forget the server's VM (after a removal). */
 	release(name: string): Promise<void>;
+	/**
+	 * Re-read the effective network policy and apply it to every server VM
+	 * (after a `cluster_config` write or a host `network` reload). A warm VM
+	 * under the old policy restarts on its next boot.
+	 */
+	applyNetworkPolicy(): Promise<void>;
 	dispose(): Promise<void>;
 }
 
 export interface BmsMcpHostOptions {
 	clusterFs: IFileSystem;
 	logger: Pick<Logger, "warn" | "info" | "debug">;
+	/**
+	 * The host's effective guest network policy (cluster policy narrowed by the
+	 * host `network` section), read on every spawn and policy reload. Absent:
+	 * `"allow"`, so a server's own `network` declaration decides.
+	 */
+	networkPolicy?: () => UnkernelNetworkPolicy;
 	/** Executor factory override (tests). */
 	createExecutor?: (options: UnkernelExecutorOptions) => UnkernelExecutor;
 	syncIntervalMs?: number;
 }
 
+/**
+ * The policy one BMS MCP server's VM boots with: `"deny"` unless the server
+ * opted into network access, then the host's effective policy.
+ */
+export function resolveBmsMcpNetworkPolicy(
+	serverNetwork: MCPServerConfig["network"],
+	effective: UnkernelNetworkPolicy,
+): UnkernelNetworkPolicy {
+	return serverNetwork === "allow" ? effective : "deny";
+}
+
 export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 	const create = options.createExecutor ?? createUnkernelExecutor;
 	const executors = new Map<string, UnkernelExecutor>();
+	/** The last config each server spawned with; policy reloads re-resolve from it. */
+	const configs = new Map<string, MCPServerConfig>();
+	const networkFor = (config: MCPServerConfig): UnkernelNetworkPolicy =>
+		resolveBmsMcpNetworkPolicy(config.network ?? "deny", options.networkPolicy?.() ?? "allow");
 
 	const timer = setInterval(() => {
 		for (const [name, executor] of executors) {
@@ -57,7 +93,8 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 	(timer as { unref?: () => void }).unref?.();
 
 	const executorFor = async (config: MCPServerConfig): Promise<UnkernelExecutor> => {
-		const network = config.network ?? "deny";
+		const network = networkFor(config);
+		configs.set(config.name, config);
 		let executor = executors.get(config.name);
 		if (!executor) {
 			executor = create({
@@ -66,7 +103,7 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 				idleTimeoutMs: BMS_MCP_VM_IDLE_MS,
 			});
 			executors.set(config.name, executor);
-		} else if (executor.network !== network) {
+		} else if (!sameUnkernelNetworkPolicy(executor.network, network)) {
 			await executor.setNetwork(network);
 		}
 		return executor;
@@ -91,7 +128,18 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 			const executor = executors.get(name);
 			if (!executor) return;
 			executors.delete(name);
+			configs.delete(name);
 			await executor.dispose();
+		},
+		async applyNetworkPolicy() {
+			for (const [name, executor] of executors) {
+				const config = configs.get(name);
+				if (!config) continue;
+				const network = networkFor(config);
+				if (sameUnkernelNetworkPolicy(executor.network, network)) continue;
+				await executor.setNetwork(network);
+				options.logger.info("[mcp-bms] network policy changed", { server: name, network });
+			}
 		},
 		async dispose() {
 			clearInterval(timer);

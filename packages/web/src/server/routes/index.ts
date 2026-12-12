@@ -303,6 +303,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			undefined,
 			topologyRole,
 			config.inferenceTimeoutMs,
+			{ source: "http", backends: backendPricing ?? [] },
 		),
 		routing: createRoutingRoutes(db, siteId, modelRouter ?? null, {
 			relayRouteHealth: config.relayRouteHealth,

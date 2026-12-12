@@ -15,7 +15,12 @@ import {
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { type ClusterNetworkPolicyState, getClusterNetworkPolicy } from "@bound/core";
-import type { CommandDefinition, UnkernelDistroSpec, UnkernelNetworkPolicy } from "@bound/sandbox";
+import type {
+	CommandDefinition,
+	UnkernelDistroSpec,
+	UnkernelInternalRoute,
+	UnkernelNetworkPolicy,
+} from "@bound/sandbox";
 import {
 	type ClusterFsResult,
 	checkUnkernelSupport,
@@ -51,6 +56,8 @@ export async function initSandbox(
 	mcpClientsMap: Map<string, MCPClient>,
 	mcpCommands: CommandDefinition[],
 	mcpServerNames: Set<string>,
+	/** Host-side routes the bms_bash guest reaches by name (#615), read per boot. */
+	internalRoutes?: () => readonly UnkernelInternalRoute[],
 ): Promise<SandboxResult> {
 	appContext.logger.info("Setting up sandbox...");
 	let sandbox: Awaited<ReturnType<typeof createSandbox>> | null = null;
@@ -151,6 +158,7 @@ export async function initSandbox(
 				network,
 				distro,
 				readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs },
+				...(internalRoutes && { internalRoutes }),
 			},
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
@@ -177,17 +185,17 @@ export async function initSandbox(
  * `appContext.optionalConfig.network` (after a SIGHUP reload) merged with the
  * replicated cluster policy (after a `cluster_config` write, local or synced).
  * A warm VM booted under the old policy is stopped so the next command boots
- * under the new one.
+ * under the new one. BMS-jailed MCP server VMs (#614) get the same policy
+ * (servers declared `network: "deny"` stay jailed).
  */
 export async function applySandboxNetworkPolicy(
 	appContext: AppContext,
 	sandbox: SandboxResult["sandbox"],
+	bmsMcpHost?: { applyNetworkPolicy(): Promise<void> } | null,
 ): Promise<void> {
+	await bmsMcpHost?.applyNetworkPolicy();
 	if (!sandbox) return;
-	const network = resolveSandboxNetworkPolicy(
-		appContext.optionalConfig.network,
-		readClusterNetworkPolicy(appContext),
-	);
+	const network = resolveHostSandboxNetworkPolicy(appContext);
 	if (sameUnkernelNetworkPolicy(sandbox.executor.network, network)) return;
 	await sandbox.executor.setNetwork(network);
 	appContext.logger.info("[sandbox] Network policy changed on reload", { network });
@@ -216,6 +224,20 @@ function readClusterNetworkPolicy(appContext: AppContext): ClusterNetworkPolicyS
 	} catch {
 		return { status: "invalid", modified_at: "" };
 	}
+}
+
+/**
+ * This host's effective guest network policy right now: the replicated cluster
+ * policy narrowed by the live host `network` section. Shared by `bms_bash` and
+ * the BMS-jailed MCP server VMs (#614).
+ */
+export function resolveHostSandboxNetworkPolicy(
+	appContext: Pick<AppContext, "db" | "optionalConfig">,
+): UnkernelNetworkPolicy {
+	return resolveSandboxNetworkPolicy(
+		appContext.optionalConfig.network,
+		readClusterNetworkPolicy(appContext as AppContext),
+	);
 }
 
 /** A host `network` section as one merge layer: absent, invalid, or parsed. */

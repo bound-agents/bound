@@ -56,7 +56,8 @@ export type SyncedTableName =
 	| "route_drains"
 	| "model_aliases"
 	| "turns"
-	| "credentials";
+	| "credentials"
+	| "api_usage";
 /**
  * Reducer modes. `credential-generation` (R-CS27) orders rows by
  * `(generation, modified_at, updated_by)` instead of `modified_at` alone.
@@ -643,6 +644,34 @@ export interface Turn extends SoftDeletable {
 }
 
 /**
+ * `api_usage` row (#615): one Responses-API call (`POST /v1/responses`) with
+ * its usage and cost. Append-only and replicated; kept out of `turns` so API
+ * traffic never counts toward thread cost or daily budgets.
+ */
+export interface ApiUsage extends SoftDeletable {
+	id: string;
+	/** The API path served, e.g. `/v1/responses`. */
+	endpoint: string;
+	/** `http`: the web port. `bms`: the internal listener behind `http://bound`. */
+	source: "http" | "bms";
+	model_id: string;
+	route_id: string | null;
+	host_origin: string | null;
+	relay_target: string | null;
+	relay_latency_ms: number | null;
+	tokens_in: number;
+	tokens_out: number;
+	tokens_cache_read: number | null;
+	tokens_cache_write: number | null;
+	cost_usd: number | null;
+	/** JSON `{ input, output, cacheRead, cacheWrite, source? }` in USD; null when unknown. */
+	cost_breakdown: string | null;
+	status: "ok" | "error" | "aborted";
+	created_at: string;
+	modified_at: string;
+}
+
+/**
  * Per-model refusal-fallback policy (2026-11-21-model-catalog.md §7.1).
  * Serialized into `model_routing_rules.fallback_policy`. An absent row means
  * `{ mode: "auto" }`.
@@ -712,6 +741,7 @@ export interface SyncedTableRowMap {
 	model_aliases: ModelAliasRow;
 	turns: Turn;
 	credentials: CredentialRow;
+	api_usage: ApiUsage;
 }
 
 /** Maximum file size (in bytes) for storage in the synced files table. */
@@ -842,6 +872,8 @@ export const TABLE_REDUCER_MAP: Record<SyncedTableName, ReducerType> = {
 	turns: "append-only",
 	// Generation-monotonic ordering across every sync ingress path (R-CS27).
 	credentials: "credential-generation",
+	// One row per Responses-API call (#615); never updated after insert.
+	api_usage: "append-only",
 };
 
 /**

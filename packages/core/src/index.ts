@@ -170,7 +170,10 @@ export {
 	normalizeRelationValue,
 } from "./memory-relations";
 export {
+	type ApiUsageRecord,
+	type ApiUsageSource,
 	applyMetricsSchema,
+	recordApiUsage,
 	recordContextDebug,
 	recordTurn,
 	type TurnRecord,

@@ -156,4 +156,62 @@ describe("host allowlist relay over unkernel's wisp client (#551)", () => {
 		expect(res.status).toBe(404);
 		expect((relay as HostAllowlistRelay).url.startsWith("ws://127.0.0.1:")).toBe(true);
 	});
+
+	function setupInternal(options: { allowedHosts: string[]; allowAll?: boolean }) {
+		const dialed: string[] = [];
+		const blocked: string[] = [];
+		echo = Bun.listen<undefined>({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket: Socket<undefined>, data) {
+					socket.write(`internal:${new TextDecoder().decode(data)}`);
+				},
+			},
+		});
+		const echoPort = echo.port;
+		relay = startHostAllowlistRelay({
+			...options,
+			internalRoutes: [{ host: "Bound", port: 80, target: { host: "127.0.0.1", port: echoPort } }],
+			dial: (host, port) => {
+				dialed.push(`${host}:${port}`);
+				return { host: "127.0.0.1", port: echoPort };
+			},
+			onBlocked: (host, port) => blocked.push(`${host}:${port}`),
+		});
+		backend = wispBackend(relay.url);
+		return { dialed, blocked, backend };
+	}
+
+	test("an internal route reaches its target under an empty allowlist without dialing externally (#615)", async () => {
+		const { dialed, blocked, backend } = setupInternal({ allowedHosts: [] });
+		const { ev, handlers } = events();
+		const conn = backend.connect({ host: "bound", port: 80 }, handlers);
+		conn.write(new TextEncoder().encode("ping"));
+		await until(() => ev.data === "internal:ping");
+		expect(dialed).toEqual([]);
+		expect(blocked).toEqual([]);
+		conn.destroy();
+
+		const other = events();
+		backend.connect({ host: "example.com", port: 443 }, other.handlers);
+		expect((await other.ev.closed)?.message).toContain("blocked by the proxy");
+		expect(blocked).toEqual(["example.com:443"]);
+	});
+
+	test("an internal name on another port is refused, even with allowAll (#615)", async () => {
+		const { dialed, blocked, backend } = setupInternal({ allowedHosts: [], allowAll: true });
+		const offPort = events();
+		backend.connect({ host: "bound", port: 3001 }, offPort.handlers);
+		expect((await offPort.ev.closed)?.message).toContain("blocked by the proxy");
+		expect(blocked).toEqual(["bound:3001"]);
+
+		// allowAll admits any external name, dialed by that name.
+		const external = events();
+		const conn = backend.connect({ host: "anything.test", port: 443 }, external.handlers);
+		conn.write(new TextEncoder().encode("x"));
+		await until(() => external.ev.data === "internal:x");
+		expect(dialed).toEqual(["anything.test:443"]);
+		conn.destroy();
+	});
 });

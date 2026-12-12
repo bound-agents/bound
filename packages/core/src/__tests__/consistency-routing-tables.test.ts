@@ -97,6 +97,7 @@ describe("routing tables in CONSISTENCY_TABLES (#437)", () => {
 			"model_aliases",
 			"credentials",
 			"mcp_auth_challenges",
+			"api_usage",
 		]);
 	});
 
@@ -216,9 +217,10 @@ describe("mcp_auth_challenges in CONSISTENCY_TABLES", () => {
 		);
 	}
 
-	it("is appended last, after credentials", () => {
-		expect(CONSISTENCY_TABLES.at(-1)).toBe("mcp_auth_challenges");
-		expect(CONSISTENCY_TABLES.at(-2)).toBe("credentials");
+	it("is appended after credentials, ahead of api_usage (#615)", () => {
+		expect(CONSISTENCY_TABLES.at(-1)).toBe("api_usage");
+		expect(CONSISTENCY_TABLES.at(-2)).toBe("mcp_auth_challenges");
+		expect(CONSISTENCY_TABLES.at(-3)).toBe("credentials");
 	});
 
 	it("has a digest bucket index and bucket-digest invalidation triggers", () => {

@@ -172,6 +172,37 @@ export function applyMetricsSchema(db: Database): void {
 
 	installRowHashInvalidationTriggers(db);
 
+	// #615: usage and cost of Responses-API calls (`POST /v1/responses`, over
+	// HTTP or from inside BMS at http://bound). Kept apart from `turns` so API
+	// traffic never feeds thread cost, daily budgets, or context-debug panels.
+	// Append-only and replicated, like `turns`.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS api_usage (
+			id TEXT PRIMARY KEY,
+			endpoint TEXT NOT NULL,
+			source TEXT NOT NULL,
+			model_id TEXT NOT NULL,
+			route_id TEXT,
+			host_origin TEXT,
+			relay_target TEXT,
+			relay_latency_ms INTEGER,
+			tokens_in INTEGER NOT NULL,
+			tokens_out INTEGER NOT NULL,
+			tokens_cache_read INTEGER,
+			tokens_cache_write INTEGER,
+			cost_usd REAL,
+			cost_breakdown TEXT,
+			status TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			modified_at TEXT NOT NULL,
+			deleted INTEGER NOT NULL DEFAULT 0
+		) STRICT
+	`);
+	db.run("CREATE INDEX IF NOT EXISTS idx_api_usage_created_at ON api_usage(created_at)");
+	db.run("CREATE INDEX IF NOT EXISTS idx_api_usage_consistency ON api_usage(id, modified_at)");
+
+	installRowHashInvalidationTriggers(db);
+
 	// Performance index for turns by created_at. The scheduler's daily-budget
 	// check (shouldSkipDueToBudget) sums cost_usd over a single calendar day and
 	// runs per autonomous task on scheduler ticks. idx_turns_thread leads with
@@ -302,6 +333,61 @@ export function recordTurn(db: Database, turn: TurnRecord, siteId?: string): str
 		).run(date, turn.tokens_in, turn.tokens_out, turn.cost_usd ?? 0);
 	}
 
+	return id;
+}
+
+/** Which surface a Responses-API call came in on (#615). */
+export type ApiUsageSource = "http" | "bms";
+
+/** One `api_usage` row to record; see {@link recordApiUsage}. */
+export interface ApiUsageRecord {
+	/** The API path served, e.g. `/v1/responses`. */
+	endpoint: string;
+	source: ApiUsageSource;
+	model_id: string;
+	route_id?: string | null;
+	relay_target?: string | null;
+	relay_latency_ms?: number | null;
+	tokens_in: number;
+	tokens_out: number;
+	tokens_cache_read?: number | null;
+	tokens_cache_write?: number | null;
+	/** USD cost; `null` when no pricing layer could price the call (unknown, not $0). */
+	cost_usd?: number | null;
+	/** Same shape as `TurnRecord.cost_breakdown`. */
+	cost_breakdown?: TurnRecord["cost_breakdown"];
+	status: "ok" | "error" | "aborted";
+	created_at: string;
+}
+
+/**
+ * Insert one `api_usage` row through the outbox so API usage replicates like
+ * `turns` does. Never touches `turns` or `daily_summary`: API calls stay out of
+ * thread cost and the scheduler's daily budget.
+ */
+export function recordApiUsage(db: Database, record: ApiUsageRecord, siteId: string): string {
+	const id = randomUUID();
+	const row: import("@bound/shared").ApiUsage = {
+		id,
+		endpoint: record.endpoint,
+		source: record.source,
+		model_id: record.model_id,
+		route_id: record.route_id ?? null,
+		host_origin: siteId,
+		relay_target: record.relay_target ?? null,
+		relay_latency_ms: record.relay_latency_ms ?? null,
+		tokens_in: record.tokens_in,
+		tokens_out: record.tokens_out,
+		tokens_cache_read: record.tokens_cache_read ?? null,
+		tokens_cache_write: record.tokens_cache_write ?? null,
+		cost_usd: record.cost_usd ?? null,
+		cost_breakdown: record.cost_breakdown ? JSON.stringify(record.cost_breakdown) : null,
+		status: record.status,
+		created_at: record.created_at,
+		modified_at: record.created_at,
+		deleted: 0,
+	};
+	insertRow(db, "api_usage", row, siteId);
 	return id;
 }
 

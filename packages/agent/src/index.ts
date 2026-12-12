@@ -172,7 +172,7 @@ export {
 	SKILL_NAME_REGEX,
 } from "./tools/skill-utils";
 export { resolveTopologyRole } from "./topology";
-export { calculateTurnCost } from "./turn-pricing";
+export { calculateTurnCost, type PricedTurn, type PriceTurnInput, priceTurn } from "./turn-pricing";
 export type {
 	AgentLoopConfig,
 	AgentLoopResult,

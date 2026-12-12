@@ -18,6 +18,7 @@
  */
 export * from "./advisories";
 export * from "./agents";
+export * from "./api-usage";
 export * from "./change-log";
 export * from "./check-bindings";
 export * from "./checks";

@@ -72,7 +72,11 @@ import {
 	type UnkernelDistroSpec,
 	validateUnkernelDistroSpec,
 } from "./distro";
-import { type HostAllowlistRelay, startHostAllowlistRelay } from "./host-allowlist-relay";
+import {
+	type HostAllowlistRelay,
+	type HostRelayInternalRoute,
+	startHostAllowlistRelay,
+} from "./host-allowlist-relay";
 import {
 	assertValidHostCommandName,
 	bridgeCommandDefinition,
@@ -161,10 +165,17 @@ export function sameUnkernelNetworkPolicy(
 /** The `net` spec an `"allow"` guest boots with; worker mode takes a spec only. */
 const UNKERNEL_DIRECT_NET = { kind: "net", backend: { kind: "direct" } } as const;
 
-/** The `net` spec an allowlisted guest boots with: wisp to the VM's relay. */
+/** The `net` spec a relayed guest boots with: wisp to the VM's relay. */
 function allowlistNetSpec(relay: HostAllowlistRelay) {
 	return { kind: "net", backend: { kind: "wisp", servers: relay.url } } as const;
 }
+
+/**
+ * A host-side service the guest reaches by a fixed `(host, port)` name (#615),
+ * e.g. `bound:80` for the Responses-only internal listener. Routed through the
+ * Wisp relay under every network policy, including `"deny"`.
+ */
+export type UnkernelInternalRoute = HostRelayInternalRoute;
 
 export class UnkernelUnsupportedError extends Error {
 	readonly code = "UNKERNEL_UNSUPPORTED";
@@ -246,6 +257,14 @@ export interface UnkernelExecutorOptions {
 	 * guest's writes fail with EROFS and nothing is written back.
 	 */
 	readOnlyMounts?: Record<string, IFileSystem>;
+	/**
+	 * Host-side services the guest reaches by name (#615), read at each boot.
+	 * When any route is present the guest's network always goes through the
+	 * Wisp relay: `"deny"` boots with an empty external allowlist plus the
+	 * routes, `{ allowedHosts }` with that list plus the routes, and `"allow"`
+	 * with every external name admitted plus the routes (TCP only).
+	 */
+	internalRoutes?: () => readonly UnkernelInternalRoute[];
 }
 
 export interface UnkernelExecOptions {
@@ -746,12 +765,22 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		}
 		const bootCommands = new Map(registered);
 		const bootNetwork = network;
+		const bootRoutes = options.internalRoutes?.() ?? [];
 		const relay =
-			typeof bootNetwork === "object"
-				? startHostAllowlistRelay({ allowedHosts: bootNetwork.allowedHosts })
-				: null;
-		const bootNet =
-			bootNetwork === "allow" ? UNKERNEL_DIRECT_NET : relay ? allowlistNetSpec(relay) : undefined;
+			bootRoutes.length > 0
+				? startHostAllowlistRelay({
+						allowedHosts: typeof bootNetwork === "object" ? bootNetwork.allowedHosts : [],
+						allowAll: bootNetwork === "allow",
+						internalRoutes: bootRoutes,
+					})
+				: typeof bootNetwork === "object"
+					? startHostAllowlistRelay({ allowedHosts: bootNetwork.allowedHosts })
+					: null;
+		const bootNet = relay
+			? allowlistNetSpec(relay)
+			: bootNetwork === "allow"
+				? UNKERNEL_DIRECT_NET
+				: undefined;
 		bootCount++;
 		activeDistro = distro;
 		const bootPromise = uk.createKernel({

@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import {
 	createFileRefResolver,
 	createRelayInferenceStream,
+	priceTurn,
 	resolveModel,
 	withRouteTrialSettlement,
 } from "@bound/agent";
-import { resolveRelayConfig } from "@bound/core";
+import { type ApiUsageSource, recordApiUsage, resolveRelayConfig } from "@bound/core";
 import type {
 	ContentBlock,
 	InferenceRequestPayload,
@@ -20,6 +21,7 @@ import type { ContextSegment, Logger, TypedEventEmitter } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import type { BackendPricing } from "./metrics.js";
 
 /**
  * POST /v1/responses — OpenAI Responses-API-compatible inference over HTTP.
@@ -69,7 +71,20 @@ import { streamSSE } from "hono/streaming";
  *
  * NON-STREAM (stream:false | omitted) — a single `Response` object with a
  * fully-populated `output` array and `usage`.
+ *
+ * USAGE (#615): every call records one `api_usage` row (never `turns`) with its
+ * token usage and cost, priced through `priceTurn()`, tagged with `source`
+ * (`http` for the web port, `bms` for the internal listener behind
+ * `http://bound`). A failed call records `status: "error"`, a cancelled one
+ * `"aborted"`.
  */
+export interface ResponsesUsageOptions {
+	/** Which surface this route is mounted on. Default `http`. */
+	source?: ApiUsageSource;
+	/** Per-backend pricing (config `price_per_m_*`), read per call when a getter. */
+	backends?: BackendPricing[] | (() => BackendPricing[]);
+}
+
 export function createResponsesRoutes(
 	db: Database,
 	modelRouter: ModelRouter | null,
@@ -78,8 +93,14 @@ export function createResponsesRoutes(
 	logger?: Logger,
 	topologyRole?: "hub" | "spoke",
 	inferenceTimeoutMs: number = resolveRelayConfig(undefined).inference_timeout_ms,
+	usageOptions: ResponsesUsageOptions = {},
 ) {
 	const log = logger ?? createLogger("web", "responses");
+	const usageSource: ApiUsageSource = usageOptions.source ?? "http";
+	const readBackends = (): BackendPricing[] => {
+		const backends = usageOptions.backends;
+		return (typeof backends === "function" ? backends() : backends) ?? [];
+	};
 	const app = new Hono().post("/", async (c) => {
 		if (!modelRouter) {
 			return c.json(errorObject("No model router configured on this host", "server_error"), 503);
@@ -251,17 +272,84 @@ export function createResponsesRoutes(
 				tools: tools?.length ?? 0,
 			},
 		);
+		const recorded = withUsageRecording(stream, c.req.raw.signal, (end) => {
+			const remoteHost = resolution.kind === "remote" ? resolution.hosts[0] : undefined;
+			const done = end.done;
+			const usage = {
+				inputTokens: done?.usage.input_tokens ?? 0,
+				outputTokens: done?.usage.output_tokens ?? 0,
+				cacheReadTokens: done?.usage.cache_read_tokens ?? null,
+				cacheWriteTokens: done?.usage.cache_write_tokens ?? null,
+				cacheWrite1hTokens: done?.usage.cache_write_1h_tokens ?? null,
+				...(done?.usage.cache_write_split && {
+					cacheWriteSplit: done.usage.cache_write_split,
+				}),
+				...(done?.usage.cache_write_default_lifetime && {
+					cacheWriteDefaultLifetime: done.usage.cache_write_default_lifetime,
+				}),
+			};
+			const catalog =
+				resolution.kind === "local" ? modelRouter.getResolvedPricing(modelId) : undefined;
+			const priced = done
+				? priceTurn({
+						modelId,
+						usage,
+						backends: readBackends(),
+						providerCostUsd: done.cost_usd,
+						providerBreakdown: done.cost_breakdown ?? null,
+						catalogPricing: catalog?.pricing,
+						catalogPricingSource: catalog?.source,
+						...(resolution.kind === "remote" && {
+							relayed: {
+								costUsd: done.cost_usd,
+								breakdown: done.cost_breakdown,
+								source: done.pricing_source,
+							},
+						}),
+					})
+				: { cost: null, breakdown: null };
+			try {
+				recordApiUsage(
+					db,
+					{
+						endpoint: "/v1/responses",
+						source: usageSource,
+						model_id: modelId,
+						route_id:
+							resolution.kind === "local"
+								? (modelRouter.getRouteId(modelId) ?? null)
+								: (remoteHost?.routeId ?? null),
+						relay_target: remoteHost?.site_id ?? null,
+						relay_latency_ms: remoteHost ? end.elapsedMs : null,
+						tokens_in: usage.inputTokens,
+						tokens_out: usage.outputTokens,
+						tokens_cache_read: usage.cacheReadTokens,
+						tokens_cache_write: usage.cacheWriteTokens,
+						cost_usd: priced.cost,
+						cost_breakdown: priced.breakdown,
+						status: end.status,
+						created_at: end.startedAt,
+					},
+					siteId,
+				);
+			} catch (error) {
+				log.warn("RESPONSES_USAGE: failed to record api_usage", {
+					model: modelId,
+					error: formatError(error),
+				});
+			}
+		});
 
 		if (body.stream) {
 			return streamSSE(c, async (sse) => {
 				const emitter = new SseEmitter(sse, modelId, echo);
-				await emitter.run(stream);
+				await emitter.run(recorded);
 			});
 		}
 
 		// Non-streaming: collect the full stream, then serialize one Response object.
 		try {
-			const collected = await collectResponse(stream, modelId, echo);
+			const collected = await collectResponse(recorded, modelId, echo);
 			return c.json(collected);
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
@@ -1320,6 +1408,50 @@ async function* withFailureLog(
 			error: message,
 		});
 		throw err;
+	}
+}
+
+type DoneChunk = Extract<StreamChunk, { type: "done" }>;
+
+/** How one Responses call ended, handed to the usage recorder exactly once. */
+interface UsageEnd {
+	/** The last `done` chunk, or undefined when the stream never finished. */
+	done: DoneChunk | undefined;
+	status: "ok" | "error" | "aborted";
+	startedAt: string;
+	elapsedMs: number;
+}
+
+/**
+ * Pass chunks through and call `record` once when the stream ends: `ok` after a
+ * `done` chunk, `aborted` when the client cancelled (signal aborted or the
+ * consumer stopped reading), `error` on a thrown provider failure. A throwing
+ * recorder never breaks the response.
+ */
+export async function* withUsageRecording(
+	stream: AsyncIterable<StreamChunk>,
+	signal: AbortSignal | undefined,
+	record: (end: UsageEnd) => void,
+): AsyncIterable<StreamChunk> {
+	const startedMs = Date.now();
+	const startedAt = new Date(startedMs).toISOString();
+	let done: DoneChunk | undefined;
+	let failed = false;
+	try {
+		for await (const chunk of stream) {
+			if (chunk.type === "done") done = chunk;
+			yield chunk;
+		}
+	} catch (err) {
+		failed = true;
+		throw err;
+	} finally {
+		const status = done ? "ok" : failed && signal?.aborted !== true ? "error" : "aborted";
+		try {
+			record({ done, status, startedAt, elapsedMs: Date.now() - startedMs });
+		} catch {
+			// Recording is best-effort; the response already went out.
+		}
 	}
 }
 

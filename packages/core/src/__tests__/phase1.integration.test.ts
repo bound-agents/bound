@@ -82,7 +82,7 @@ describe("Phase 1 Integration", async () => {
 			)
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(41); // relay_outbox/relay_inbox retired at release N+1; dispatch_queue retired into durable_work (#363); + agents (#201) + local-only row_state_hashes cache + local_flags + mcp_auth_challenges (MCP OAuth slice 1) + local-only mcp_auth_waiters (MCP OAuth slice 3) + model_routing_rules/route_drains/model_aliases (routing slice 3) + local-only snapshot_applied_rows (#370) + local-only table_bucket_digests (#410) + checks (#473) + credentials (#493) + local-only row_state_hash_schemas = 41
+		expect(tables.length).toBe(42); // relay_outbox/relay_inbox retired at release N+1; dispatch_queue retired into durable_work (#363); + agents (#201) + local-only row_state_hashes cache + local_flags + mcp_auth_challenges (MCP OAuth slice 1) + local-only mcp_auth_waiters (MCP OAuth slice 3) + model_routing_rules/route_drains/model_aliases (routing slice 3) + local-only snapshot_applied_rows (#370) + local-only table_bucket_digests (#410) + checks (#473) + credentials (#493) + local-only row_state_hash_schemas + api_usage (#615) = 42
 
 		const tableNames = tables.map((t) => t.name);
 		const expectedTables = [

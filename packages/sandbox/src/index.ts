@@ -36,6 +36,7 @@ export {
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
 	type UnkernelHostAllowlist,
+	type UnkernelInternalRoute,
 	type UnkernelNetworkPolicy,
 	type UnkernelSpawnOptions,
 	type UnkernelSubprocess,

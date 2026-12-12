@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { type ApiUsageBucket, summarizeApiUsage } from "@bound/core";
 import { Hono } from "hono";
 
 /**
@@ -183,6 +184,23 @@ export interface MetricsResponse {
 			/** `null` when no turn in the bucket reported a context window. */
 			avg_context_utilization: number | null;
 		}>;
+	};
+	/**
+	 * Responses-API usage (#615): `POST /v1/responses` calls over HTTP
+	 * (`source: "http"`) and from inside BMS at `http://bound` (`"bms"`),
+	 * recorded in `api_usage` and never counted in `tokens` (which sums `turns`).
+	 */
+	apiUsage: {
+		byEndpoint: ApiUsageBucket[];
+		totals: {
+			tokens_in: number;
+			tokens_out: number;
+			cache_read: number;
+			cache_write: number;
+			cost_usd: number;
+			request_count: number;
+			error_count: number;
+		};
 	};
 }
 
@@ -817,6 +835,25 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 			});
 
 			// Build response with all queries populated
+			const apiUsageBuckets = summarizeApiUsage(_db, fromISO, toISO);
+			const apiUsageTotals = {
+				tokens_in: 0,
+				tokens_out: 0,
+				cache_read: 0,
+				cache_write: 0,
+				cost_usd: 0,
+				request_count: 0,
+				error_count: 0,
+			};
+			for (const bucket of apiUsageBuckets) {
+				apiUsageTotals.tokens_in += bucket.tokens_in;
+				apiUsageTotals.tokens_out += bucket.tokens_out;
+				apiUsageTotals.cache_read += bucket.cache_read;
+				apiUsageTotals.cache_write += bucket.cache_write;
+				apiUsageTotals.cost_usd += bucket.cost_usd;
+				apiUsageTotals.request_count += bucket.request_count;
+				apiUsageTotals.error_count += bucket.error_count;
+			}
 			const response: MetricsResponse = {
 				tokens: {
 					byModel: (byModelRows || []).map((row) => ({
@@ -866,6 +903,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 						avg_context_utilization: row.avg_context_utilization ?? null,
 					})),
 				},
+				apiUsage: { byEndpoint: apiUsageBuckets, totals: apiUsageTotals },
 			};
 
 			return c.json(response);

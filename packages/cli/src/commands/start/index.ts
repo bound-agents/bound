@@ -32,12 +32,13 @@ import {
 	shutdownTelemetry,
 } from "@bound/shared";
 import { HandshakeCloseCode } from "@bound/sync";
+import { BOUND_INTERNAL_HOST, BOUND_INTERNAL_PORT, startInternalResponsesServer } from "@bound/web";
 import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
-import { createBmsMcpHost } from "./bms-mcp-host.js";
+import { type BmsMcpHost, createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
 import {
@@ -82,6 +83,7 @@ import { createDaemonRolloverNoticeWatcher } from "./rollover-notice.js";
 import {
 	applySandboxNetworkPolicy,
 	initSandbox,
+	resolveHostSandboxNetworkPolicy,
 	subscribeClusterNetworkPolicy,
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -336,10 +338,21 @@ async function bootNode(
 	// relay-processor wires the handoff consumer in Phase 5, after this is set).
 
 	// Phase 3: Sandbox, command registry, VFS hydration
+	// #615: the Responses-only internal listener the bms_bash guest reaches as
+	// http://bound. Set once the listener starts (after Phase 7); each VM boot
+	// reads it, so only bms_bash VMs (never BMS MCP server VMs) get the route.
+	let boundInternalRoute: {
+		host: string;
+		port: number;
+		target: { host: string; port: number };
+	} | null = null;
 	const { sandbox, clusterFsObj, commandContext } = await timePhase(
 		appContext.logger,
 		"sandbox",
-		() => initSandbox(appContext, mcpClientsMap, mcpCommands, mcpServerNames),
+		() =>
+			initSandbox(appContext, mcpClientsMap, mcpCommands, mcpServerNames, () =>
+				boundInternalRoute ? [boundInternalRoute] : [],
+			),
 	);
 	// A warm unkernel VM runs on a worker thread that pins process exit; stop it
 	// (flushing its last guest writes to the ClusterFs) before the DB closes.
@@ -348,17 +361,25 @@ async function bootNode(
 	});
 	// #467: BMS-jailed MCP servers run in dedicated unkernel VMs over this
 	// host's ClusterFs. Bound after Phase 3; the post-startup reload connects
-	// any `bms` server Phase 2 could not spawn yet.
+	// any `bms` server Phase 2 could not spawn yet. #614: an `allow` server's VM
+	// gets this host's effective merged network policy, like bms_bash.
+	let bmsMcpHost: BmsMcpHost | null = null;
 	if (clusterFsObj) {
-		const bmsMcpHost = createBmsMcpHost({ clusterFs: clusterFsObj.fs, logger: appContext.logger });
-		setBmsMcpHost(bmsMcpHost);
+		const host = createBmsMcpHost({
+			clusterFs: clusterFsObj.fs,
+			logger: appContext.logger,
+			networkPolicy: () => resolveHostSandboxNetworkPolicy(appContext),
+		});
+		bmsMcpHost = host;
+		setBmsMcpHost(host);
 		// #167: the built-in document viewer reads from this host's VFS.
 		const vfs = clusterFsObj.fs;
 		setBuiltinDocumentSource({ readFile: (path) => vfs.readFile(path) });
 		stack.defer(async () => {
 			setBuiltinDocumentSource(null);
 			setBmsMcpHost(null);
-			await bmsMcpHost.dispose();
+			bmsMcpHost = null;
+			await host.dispose();
 		});
 	}
 	const mcpCommandContext = commandContext ?? {
@@ -766,6 +787,39 @@ async function bootNode(
 					wsTransportHolder: createWsTransportHolderStubs(appContext.logger, { unwired: "benign" }),
 				};
 	syncMcpEventServers = serverResult.syncMcpEventServers;
+	// #615: the loopback-only Responses listener behind http://bound. It serves
+	// only /v1/responses and /v1/models, never the web API, and only bms_bash
+	// VMs get the Wisp route to it.
+	if (modelRouter && sandbox) {
+		const router = modelRouter;
+		const internal = startInternalResponsesServer(appContext.db, appContext.eventBus, {
+			modelRouter: router,
+			siteId: appContext.siteId,
+			logger: appContext.logger,
+			topologyRole: resolveTopologyRole(appContext.optionalConfig),
+			backends: () =>
+				appContext.config.modelBackends.backends.map((b) => ({
+					id: b.id,
+					price_per_m_input: b.price_per_m_input,
+					price_per_m_output: b.price_per_m_output,
+					price_per_m_cache_read: b.price_per_m_cache_read,
+					price_per_m_cache_write: b.price_per_m_cache_write,
+					price_per_m_cache_write_1h: b.price_per_m_cache_write_1h,
+				})),
+		});
+		boundInternalRoute = {
+			host: BOUND_INTERNAL_HOST,
+			port: BOUND_INTERNAL_PORT,
+			target: { host: internal.host, port: internal.port },
+		};
+		appContext.logger.info("[sandbox] http://bound Responses listener ready", {
+			port: internal.port,
+		});
+		stack.defer(() => {
+			boundInternalRoute = null;
+			internal.stop();
+		});
+	}
 	// Span tracker first registered so it unwinds after the servers stop taking
 	// requests; it must end open spans before the telemetry flush.
 	stack.defer(() => {
@@ -820,7 +874,7 @@ async function bootNode(
 			}
 			await applyModelBackends(newConfig);
 		},
-		onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox),
+		onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost),
 		onWsConfigChanged: async (newWsConfig) => {
 			// Update WS client config. Changes take effect on next reconnection/connection.
 			// - reconnect_max_interval: takes effect on next reconnection
@@ -845,7 +899,7 @@ async function bootNode(
 	// #590: a replicated cluster network policy write (local or synced) re-applies
 	// the merged guest network policy to the running executor without a restart.
 	const networkPolicyQueue = createSerializedReloadQueue(
-		() => applySandboxNetworkPolicy(appContext, sandbox),
+		() => applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost),
 		(error) => {
 			appContext.logger.error("[sandbox] cluster network policy apply failed", {
 				error: error instanceof Error ? error.message : String(error),

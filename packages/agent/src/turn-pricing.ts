@@ -542,6 +542,50 @@ export function attachPricingSource(
 	return { source };
 }
 
+/** A turn's recorded cost: the USD figure plus the persisted `cost_breakdown` object. */
+export interface PricedTurn {
+	cost: number | null;
+	breakdown: (Partial<TurnCostBreakdown> & { source?: string }) | null;
+}
+
+export interface PriceTurnInput extends ResolveTurnCostInput {
+	/**
+	 * Set when another host served the inference over the relay: its done chunk
+	 * already carries the executing host's authoritative cost, split, and source,
+	 * which are recorded as-is instead of re-priced against this host's config.
+	 */
+	relayed?: {
+		costUsd: number | null | undefined;
+		breakdown: TurnCostBreakdown | null | undefined;
+		source: string | undefined;
+	};
+}
+
+/**
+ * Price one inference call for persistence, under the same precedence rule the
+ * agent loop and relay processor use ({@link resolveTurnCost}), and fold the
+ * pricing source into the breakdown ({@link attachPricingSource}). Shared by
+ * every recorder outside the agent loop (decision calls, `POST /v1/responses`).
+ */
+export function priceTurn(input: PriceTurnInput): PricedTurn {
+	if (input.relayed) {
+		const { costUsd, breakdown, source } = input.relayed;
+		return {
+			cost: costUsd ?? null,
+			breakdown: breakdown
+				? { ...breakdown, ...(source !== undefined && { source }) }
+				: source !== undefined
+					? { source }
+					: null,
+		};
+	}
+	const resolved = resolveTurnCost(input);
+	return {
+		cost: resolved.cost,
+		breakdown: attachPricingSource(resolved.breakdown, resolved.source),
+	};
+}
+
 /**
  * Compute the worst-case turn cost ceiling for a backend in USD: full
  * context-window of input + max-output. Useful for budget forecasting
