@@ -20,6 +20,20 @@ import { z } from "zod";
 export const RELEASE_TARGET_KEY = "release.target";
 export const RELEASE_HALT_KEY = "release.halt";
 export const RELEASE_STATUS_KEY_PREFIX = "release.status:";
+/**
+ * `cluster_config` key holding cluster dev-mode (`"true"` / `"false"`, default
+ * off). With dev-mode on, compiled `dev` builds that can replace their own
+ * binary (under `bound supervise` or with `BOUND_ROLLOUT_HOOK`) take part in
+ * rollouts, and agents may drive rollouts through the `daemon` tool.
+ */
+export const CLUSTER_DEV_MODE_KEY = "cluster.dev_mode";
+
+/** Parses a stored dev-mode value; anything but `true` reads as off. */
+export function parseClusterDevMode(raw: string | null | undefined): boolean {
+	if (raw === null || raw === undefined) return false;
+	const trimmed = raw.trim().toLowerCase();
+	return trimmed === "true" || trimmed === "1";
+}
 
 /** The `cluster_config` key holding one host's rollout status. */
 export function releaseStatusKey(siteId: string): string {
@@ -67,7 +81,8 @@ export const releaseHostStatusSchema = z
 	.object({
 		site_id: nonEmpty,
 		version: nonEmpty,
-		state: z.enum(["upgrading", "upgraded", "failed"]),
+		/** `skipped`: a dev-mode host that cannot upgrade itself (e.g. runs from source). */
+		state: z.enum(["upgrading", "upgraded", "failed", "skipped"]),
 		at: nonEmpty,
 		error: z.string().optional(),
 	})
@@ -126,18 +141,60 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
 	return 0;
 }
 
+/** Fields an operator (CLI, web UI, or agent) supplies to set a rollout target. */
+export interface ReleaseTargetArgs {
+	version: string;
+	artifactUrlTemplate?: string;
+	sha256sumsUrl?: string;
+	sha256sumsSigUrl?: string;
+	signingPublicKey?: string;
+	hubFirst?: boolean;
+	hubOnly?: boolean;
+	repo?: string;
+}
+
+/** GitHub repository whose releases a target defaults to. */
+export const DEFAULT_RELEASE_REPO = "bound-agents/bound";
+
+/** Builds a validated target, filling GitHub-release defaults for omitted URLs. */
+export function buildReleaseTarget(args: ReleaseTargetArgs, now: Date): ReleaseTarget {
+	const repo = args.repo ?? DEFAULT_RELEASE_REPO;
+	const tag = `v${bareVersion(args.version)}`;
+	const base = `https://github.com/${repo}/releases/download/${tag}`;
+	return releaseTargetSchema.parse({
+		version: bareVersion(args.version),
+		artifact_url_template:
+			args.artifactUrlTemplate ?? `https://github.com/${repo}/releases/download/{tag}/{asset}`,
+		sha256sums_url: args.sha256sumsUrl ?? `${base}/SHA256SUMS`,
+		...(args.sha256sumsSigUrl !== undefined ? { sha256sums_sig_url: args.sha256sumsSigUrl } : {}),
+		...(args.signingPublicKey !== undefined ? { signing_public_key: args.signingPublicKey } : {}),
+		...(args.hubFirst ? { hub_first: true } : {}),
+		...(args.hubOnly ? { hub_only: true } : {}),
+		set_at: now.toISOString(),
+	});
+}
+
 /**
- * Whether `host` participates in `target`: dev builds never participate, and
- * `hub_only` targets include only the resolved hub.
+ * Whether `host` participates in `target`: dev builds participate only with
+ * cluster dev-mode on, and `hub_only` targets include only the resolved hub.
  */
 export function isHostEligibleForRollout(
 	host: Pick<RolloutHost, "site_id" | "version">,
 	target: ReleaseTarget | null,
 	hubSiteId: string | null,
+	devMode = false,
 ): boolean {
-	if (isDevVersion(host.version)) return false;
+	if (isDevVersion(host.version) && !devMode) return false;
 	if (target?.hub_only === true) return hubSiteId !== null && host.site_id === hubSiteId;
 	return true;
+}
+
+/** True when `status` records that the host opted out of `target` (dev-mode, cannot self-upgrade). */
+export function statusSkippedFor(
+	status: ReleaseHostStatus | undefined,
+	target: ReleaseTarget,
+): boolean {
+	return status?.state === "skipped" && versionsMatch(status.version, target.version);
 }
 
 /** Substitutes `{asset}`, `{tag}` (`v`-prefixed) and `{version}` (bare) in an artifact URL template. */
@@ -226,6 +283,8 @@ export interface RolloutGateInput {
 	siteId: string;
 	/** This host's running version (authoritative over its possibly stale `hosts` row). */
 	localVersion: string;
+	/** Cluster dev-mode: dev builds take part in the canary order. */
+	devMode?: boolean;
 }
 
 /**
@@ -239,8 +298,9 @@ export interface RolloutGateInput {
  */
 export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	const { target, halt, statuses, hosts, hubSiteId, siteId, localVersion } = input;
+	const devMode = input.devMode === true;
 	if (target === null) return { eligible: false, reason: "no-target" };
-	if (isDevVersion(localVersion)) return { eligible: false, reason: "skipped" };
+	if (isDevVersion(localVersion) && !devMode) return { eligible: false, reason: "skipped" };
 	if (target.hub_only === true && (hubSiteId === null || siteId !== hubSiteId)) {
 		return { eligible: false, reason: "skipped" };
 	}
@@ -250,16 +310,15 @@ export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 		return { eligible: false, reason: "already-upgraded" };
 	}
 	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true).filter((h) =>
-		isHostEligibleForRollout(h, target, hubSiteId),
+		isHostEligibleForRollout(h, target, hubSiteId, devMode),
 	);
 	const index = order.findIndex((h) => h.site_id === siteId);
 	if (index === -1) return { eligible: false, reason: "unknown-host" };
 	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
 	for (const prior of order.slice(0, index)) {
-		if (
-			!hostCompletedTarget(prior, target) ||
-			!statusUpgradedTo(statusBySite.get(prior.site_id), target)
-		) {
+		const priorStatus = statusBySite.get(prior.site_id);
+		if (statusSkippedFor(priorStatus, target)) continue;
+		if (!hostCompletedTarget(prior, target) || !statusUpgradedTo(priorStatus, target)) {
 			return { eligible: false, reason: "waiting", waitingOn: prior.site_id };
 		}
 	}
@@ -282,6 +341,8 @@ export interface RolloutView {
 	target: ReleaseTarget | null;
 	halt: ReleaseHalt | null;
 	hosts: RolloutHostView[];
+	/** Cluster dev-mode (`cluster.dev_mode`). */
+	dev_mode: boolean;
 }
 
 export interface RolloutViewInput {
@@ -290,11 +351,13 @@ export interface RolloutViewInput {
 	statuses: readonly ReleaseHostStatus[];
 	hosts: readonly RolloutHost[];
 	hubSiteId: string | null;
+	devMode?: boolean;
 }
 
 /** Per-host rollout state in canary order, for `boundctl rollout status` and `/api/rollout`. */
 export function computeRolloutView(input: RolloutViewInput): RolloutView {
 	const { target, halt, statuses, hosts, hubSiteId } = input;
+	const devMode = input.devMode === true;
 	const effectiveHalt = halt !== null && !isRolloutHaltStale(halt, target, statuses) ? halt : null;
 	const order = canaryOrder(hosts, hubSiteId, target?.hub_first === true);
 	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
@@ -310,15 +373,16 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 		if (effectiveHalt !== null && effectiveHalt.site_id === host.site_id) {
 			return { ...base, state: "halted", error: effectiveHalt.error };
 		}
-		if (!isHostEligibleForRollout(host, target, hubSiteId)) {
+		if (!isHostEligibleForRollout(host, target, hubSiteId, devMode)) {
 			return { ...base, state: "skipped" };
 		}
 		const status = statusBySite.get(host.site_id);
+		if (statusSkippedFor(status, target)) return { ...base, state: "skipped" };
 		if (statusUpgradedTo(status, target)) return { ...base, state: "upgraded" };
 		if (status && versionsMatch(status.version, target.version) && status.state === "upgrading") {
 			return { ...base, state: "upgrading" };
 		}
 		return { ...base, state: "pending" };
 	});
-	return { target, halt: effectiveHalt, hosts: views };
+	return { target, halt: effectiveHalt, hosts: views, dev_mode: devMode };
 }

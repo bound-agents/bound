@@ -2,9 +2,10 @@
 	import SubNavStrip from "../components/SubNavStrip.svelte";
 	import NetworkPolicyView from "./NetworkPolicyView.svelte";
 	import NetworkStatus from "./NetworkStatus.svelte";
+	import RolloutControlsView from "./RolloutControlsView.svelte";
 	import SettingsModelsView from "./SettingsModelsView.svelte";
 
-	export type NetworkSection = "topology" | "models" | "access";
+	export type NetworkSection = "topology" | "models" | "access" | "rollout";
 
 	interface Props {
 		section: NetworkSection;
@@ -26,6 +27,12 @@
 			desc: "Guest network policy",
 			hash: "#/network/access",
 		},
+		{
+			id: "rollout",
+			label: "Rollout",
+			desc: "Releases and cluster dev-mode",
+			hash: "#/network/rollout",
+		},
 	] as const;
 </script>
 
@@ -36,6 +43,8 @@
 			<SettingsModelsView embedded />
 		{:else if section === "access"}
 			<NetworkPolicyView embedded />
+		{:else if section === "rollout"}
+			<RolloutControlsView embedded />
 		{:else}
 			<NetworkStatus embedded />
 		{/if}

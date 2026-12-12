@@ -27,6 +27,7 @@ import {
 	isRolloutHaltStale,
 	type ReleaseHalt,
 	type ReleaseTarget,
+	statusSkippedFor,
 	versionsMatch,
 } from "@bound/shared";
 import { buildRolloutTarget } from "../rollout.js";
@@ -42,6 +43,29 @@ const DEFAULT_INTERVAL_MS = 60_000;
 /** An attempt that has produced no outcome after this long counts as failed. */
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 30 * 60_000;
 
+/**
+ * Whether this host's `dev` build can take part in a rollout under cluster
+ * dev-mode. `eligible`: a compiled binary under `bound supervise`, or any host
+ * with `BOUND_ROLLOUT_HOOK`. `from-source`: the daemon runs a TypeScript entry
+ * point and is always skipped. `unsupervised`: a compiled binary with no
+ * supervisor to restart it and no hook.
+ */
+export type DevRolloutParticipation = "eligible" | "from-source" | "unsupervised";
+
+/** Classifies a `dev` daemon for {@link DevRolloutParticipation}. */
+export function resolveDevRolloutParticipation(input: {
+	scriptPath: string | null;
+	env: NodeJS.ProcessEnv;
+}): DevRolloutParticipation {
+	if (input.scriptPath !== null) return "from-source";
+	const hook = input.env[ROLLOUT_HOOK_ENV];
+	if (hook !== undefined && hook.trim() !== "") return "eligible";
+	return input.env.BOUND_SUPERVISED === "1" ? "eligible" : "unsupervised";
+}
+
+/** A rollout outcome as read from disk; `malformed` marks an unreadable file. */
+export type RolloutOutcome = UpgradeOutcome & { malformed?: true };
+
 export interface RolloutReconcilerDeps {
 	db: Database;
 	siteId: string;
@@ -54,8 +78,10 @@ export interface RolloutReconcilerDeps {
 	/** Starts this host's upgrade. A throw counts as a failed attempt. */
 	launch: (target: ReleaseTarget) => Promise<void>;
 	/** The outcome a finished upgrade left behind, if any. */
-	readOutcome: () => UpgradeOutcome | null;
+	readOutcome: () => RolloutOutcome | null;
 	clearOutcome: () => void;
+	/** How a `dev` build of this daemon takes part under cluster dev-mode (default `from-source`). */
+	devParticipation?: DevRolloutParticipation;
 	attemptTimeoutMs?: number;
 	log?: (message: string, meta?: Record<string, unknown>) => void;
 }
@@ -137,7 +163,22 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 	const own = snapshot.statuses.find((s) => s.site_id === deps.siteId);
 
 	const outcome = deps.readOutcome();
-	if (outcome !== null) {
+	if (outcome?.malformed === true) {
+		// #621: an unreadable outcome is a failed attempt, not a missing one.
+		let tick: RolloutTick | null = null;
+		if (
+			target !== null &&
+			own?.state === "upgrading" &&
+			versionsMatch(own.version, target.version)
+		) {
+			tick =
+				effectiveHalt !== null
+					? { action: "halted" }
+					: halt(deps, target.version, outcome.error ?? "malformed rollout outcome");
+		}
+		deps.clearOutcome();
+		if (tick !== null) return tick;
+	} else if (outcome !== null) {
 		if (target === null || !versionsMatch(outcome.version, target.version)) {
 			deps.clearOutcome();
 		} else if (outcome.ok && upgraded) {
@@ -165,11 +206,34 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 
 	if (target === null) return { action: "idle" };
 	if (
-		isDevVersion(deps.localVersion) ||
-		(target.hub_only === true &&
-			(snapshot.hubSiteId === null || deps.siteId !== snapshot.hubSiteId))
+		target.hub_only === true &&
+		(snapshot.hubSiteId === null || deps.siteId !== snapshot.hubSiteId)
 	) {
 		return { action: "skipped" };
+	}
+	if (isDevVersion(deps.localVersion)) {
+		if (!snapshot.devMode) return { action: "skipped" };
+		const participation = deps.devParticipation ?? "from-source";
+		if (participation !== "eligible") {
+			// Record the opt-out so later hosts in canary order do not wait on this one.
+			if (!statusSkippedFor(own, target)) {
+				recordRolloutStatus(
+					deps.db,
+					{
+						site_id: deps.siteId,
+						version: bareVersion(target.version),
+						state: "skipped",
+						at: deps.now().toISOString(),
+						error:
+							participation === "from-source"
+								? "dev daemon runs from source"
+								: "dev binary is not under `bound supervise` and has no BOUND_ROLLOUT_HOOK",
+					},
+					deps.siteId,
+				);
+			}
+			return { action: "skipped" };
+		}
 	}
 	const inFlight = own?.state === "upgrading" && versionsMatch(own.version, target.version);
 	if (upgraded) {
@@ -203,6 +267,7 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 		hubSiteId: snapshot.hubSiteId,
 		siteId: deps.siteId,
 		localVersion: deps.localVersion,
+		devMode: snapshot.devMode,
 	});
 	if (!gate.eligible) {
 		if (gate.reason === "skipped") return { action: "skipped" };
@@ -273,20 +338,54 @@ export function rolloutOutcomePath(dataDir: string): string {
 	return join(dataDir, "rollout-outcome.json");
 }
 
-export function readOutcomeFile(path: string): UpgradeOutcome | null {
+/**
+ * Reads the outcome an upgrade left behind. A missing or empty file (a write
+ * still in progress) is `null`. A non-empty file that is not valid JSON or
+ * lacks `version` / `ok` is logged through `warn` and returned as a failed,
+ * `malformed` outcome so the reconciler halts instead of waiting out the
+ * attempt timeout (#621).
+ */
+export function readOutcomeFile(
+	path: string,
+	warn?: (message: string, meta?: Record<string, unknown>) => void,
+): RolloutOutcome | null {
 	if (!existsSync(path)) return null;
+	let text: string;
 	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<UpgradeOutcome>;
-		if (typeof raw.version !== "string" || typeof raw.ok !== "boolean") return null;
-		return {
-			version: raw.version,
-			ok: raw.ok,
-			error: typeof raw.error === "string" ? raw.error : null,
-			finished_at: typeof raw.finished_at === "string" ? raw.finished_at : "",
-		};
+		text = readFileSync(path, "utf-8");
 	} catch {
 		return null;
 	}
+	if (text.trim() === "") return null;
+	const malformed = (reason: string): RolloutOutcome => {
+		warn?.("[rollout] Malformed rollout outcome file; treating the attempt as failed", {
+			path,
+			error: reason,
+		});
+		return {
+			version: "",
+			ok: false,
+			error: `malformed rollout outcome file ${path}: ${reason}`,
+			finished_at: "",
+			malformed: true,
+		};
+	};
+	let raw: Partial<UpgradeOutcome> | null;
+	try {
+		raw = JSON.parse(text) as Partial<UpgradeOutcome> | null;
+	} catch (error) {
+		return malformed(error instanceof Error ? error.message : String(error));
+	}
+	if (raw === null || typeof raw !== "object") return malformed("not a JSON object");
+	if (typeof raw.version !== "string" || typeof raw.ok !== "boolean") {
+		return malformed("missing string `version` or boolean `ok`");
+	}
+	return {
+		version: raw.version,
+		ok: raw.ok,
+		error: typeof raw.error === "string" ? raw.error : null,
+		finished_at: typeof raw.finished_at === "string" ? raw.finished_at : "",
+	};
 }
 
 /** `bound service upgrade` argv for a target, run by the detached upgrade process. */

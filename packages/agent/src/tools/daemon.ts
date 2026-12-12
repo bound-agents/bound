@@ -1,14 +1,28 @@
-import { findLiveThreadById } from "@bound/core";
-import { type DaemonRolloverCaller, formatError } from "@bound/shared";
+import {
+	clearRolloutTarget,
+	findLiveThreadById,
+	getClusterDevMode,
+	loadRolloutView,
+	resumeRollout,
+	setRolloutTarget,
+} from "@bound/core";
+import { buildReleaseTarget, type DaemonRolloverCaller, formatError } from "@bound/shared";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext } from "../types.js";
 import { defineToolSchema } from "./tool-schema.js";
 
+const ROLLOUT_ACTIONS = [
+	"rollout_status",
+	"rollout_set",
+	"rollout_resume",
+	"rollout_clear",
+] as const;
+
 const daemonSchema = z.object({
 	action: z
-		.enum(["status", "restart", "rollover"])
+		.enum(["status", "restart", "rollover", ...ROLLOUT_ACTIONS])
 		.describe(
-			"status: supervision state and the last rollover outcome; restart: drained supervised restart; rollover: install a local build and restart onto it",
+			"status: supervision state and the last rollover outcome; restart: drained supervised restart; rollover: install a local build and restart onto it; rollout_status: the staged cluster rollout (target, canary order, halt, dev-mode); rollout_set: target a release version across the cluster; rollout_resume: lift a halt so the failed host retries; rollout_clear: abandon the rollout",
 		),
 	path: z
 		.string()
@@ -16,10 +30,16 @@ const daemonSchema = z.object({
 		.describe(
 			"rollover only: absolute path on the daemon host to a build directory (e.g. <repo>/dist) or one compiled bound binary",
 		),
+	version: z
+		.string()
+		.optional()
+		.describe("rollout_set only: release version to roll out, e.g. 0.0.302 or v0.0.302"),
+	hub_first: z.boolean().optional().describe("rollout_set only: upgrade the hub before the spokes"),
+	hub_only: z.boolean().optional().describe("rollout_set only: upgrade only the hub"),
 });
 
 const DESCRIPTION =
-	"Restart this host's bound daemon or roll it onto a local build. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it or copies binaries. Requires the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover.";
+	"Restart this host's bound daemon, roll it onto a local build, or drive the staged cluster rollout. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it or copies binaries. restart and rollover require the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover. rollout_status reads the cluster rollout; rollout_set, rollout_resume and rollout_clear change it and are refused unless cluster dev-mode is on (an operator turns it on in the web UI under Network > Rollout).";
 
 /** The calling thread and its owner, so the post-rollover daemon can wake it (#577). */
 function rolloverCaller(ctx: ToolContext): DaemonRolloverCaller | undefined {
@@ -33,6 +53,46 @@ function rolloverCaller(ctx: ToolContext): DaemonRolloverCaller | undefined {
 	return { threadId: ctx.threadId, userId };
 }
 
+type RolloutAction = (typeof ROLLOUT_ACTIONS)[number];
+
+function isRolloutAction(action: string): action is RolloutAction {
+	return (ROLLOUT_ACTIONS as readonly string[]).includes(action);
+}
+
+/** Staged-rollout actions (#623); mutations need cluster dev-mode. */
+function runRolloutAction(
+	ctx: ToolContext,
+	action: RolloutAction,
+	args: { version?: string; hub_first?: boolean; hub_only?: boolean },
+): string {
+	if (action === "rollout_status") return JSON.stringify(loadRolloutView(ctx.db), null, 2);
+	if (!getClusterDevMode(ctx.db)) {
+		return "Error: cluster dev-mode is off; an operator must enable it (web UI: Network > Rollout) before an agent can change the rollout";
+	}
+	if (action === "rollout_set") {
+		if (!args.version) return "Error: rollout_set needs version (e.g. 0.0.302)";
+		const target = buildReleaseTarget(
+			{ version: args.version, hubFirst: args.hub_first, hubOnly: args.hub_only },
+			new Date(),
+		);
+		setRolloutTarget(ctx.db, target, ctx.siteId);
+		ctx.logger.info("[daemon] Rollout target set", {
+			version: target.version,
+			threadId: ctx.threadId,
+		});
+		return target.hub_only
+			? `Rollout target set to ${target.version} (hub only).`
+			: `Rollout target set to ${target.version}. Hosts upgrade one at a time in canary order.`;
+	}
+	if (action === "rollout_resume") {
+		return resumeRollout(ctx.db, ctx.siteId)
+			? "Halt lifted. The failed host retries the same target on its next reconciler pass."
+			: "The rollout is not halted.";
+	}
+	clearRolloutTarget(ctx.db, ctx.siteId);
+	return "Rollout target cleared. No host starts a new upgrade.";
+}
+
 export function createDaemonTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema("daemon", DESCRIPTION, daemonSchema);
 	return {
@@ -42,6 +102,13 @@ export function createDaemonTool(ctx: ToolContext): RegisteredTool {
 			const parsed = toolSchema.safeParse(raw);
 			if (!parsed.ok) return parsed.error;
 			const { action, path } = parsed.value;
+			if (isRolloutAction(action)) {
+				try {
+					return runRolloutAction(ctx, action, parsed.value);
+				} catch (error) {
+					return `Error: ${formatError(error)}`;
+				}
+			}
 			const control = ctx.daemonControl;
 			if (!control) {
 				return "Error: daemon control is not available in this process (it is wired only by `bound start`)";

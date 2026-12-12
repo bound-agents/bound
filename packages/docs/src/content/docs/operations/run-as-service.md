@@ -237,10 +237,24 @@ curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' 
 
 `boundctl rollout set v0.0.280` upgrades every release host in the cluster, one at a time: spokes first in
 lexical host-ID order, the hub last (or first with `--hub-first`, or the hub alone with `--hub-only`).
-Hosts running a `dev` build are automatically skipped and never block later hosts. Each host's daemon
+Hosts running a `dev` build are skipped and never block later hosts. Each host's daemon
 runs a reconciler that starts its own upgrade once every eligible host before it reports `upgraded` for
 the target. Watch progress with `boundctl rollout status`; the commands are listed under
-[`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
+[`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster). The web UI offers
+the same controls under **Network > Rollout**, backed by `POST /api/rollout` (set a target),
+`POST /api/rollout/resume`, and `POST /api/rollout/clear`.
+
+### Cluster dev-mode
+
+Cluster dev-mode is a replicated switch, off by default, set under **Network > Rollout** in the web UI
+or with `PUT /api/rollout/dev-mode` (`{"enabled": true}`). While it is on:
+
+- A compiled `dev` binary joins rollouts when it runs under `bound supervise` or has
+  `BOUND_ROLLOUT_HOOK` set, and upgrades onto the release like any other host.
+- A daemon that runs from source, or a compiled `dev` binary with neither a supervisor nor a hook,
+  records itself as `skipped` so later hosts do not wait on it.
+- Agents can set, resume, and clear rollouts through the `daemon` tool. With dev-mode off, the tool
+  only reports rollout status.
 
 To trigger rollouts automatically when a new GitHub release is published, enable `service.auto_rollout`
 on the hub (`service.json` or the `service` section of `config.js`). With `scope: "hub"` (the default),

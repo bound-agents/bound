@@ -1,4 +1,4 @@
-export { type AppContext, createAppContext } from "./app-context";
+export { type AppContext, type CreateAppContextOptions, createAppContext } from "./app-context";
 export {
 	CONSISTENCY_TABLES,
 	createChangeLogEntry,
@@ -191,6 +191,7 @@ export * from "./repositories";
 export {
 	clearRolloutHalt,
 	clearRolloutTarget,
+	getClusterDevMode,
 	haltRollout,
 	loadRolloutView,
 	ROLLOUT_HALT_ADVISORY_TYPE,
@@ -199,6 +200,7 @@ export {
 	recordRolloutStatus,
 	resumeRollout,
 	rolloutHaltAdvisoryTitle,
+	setClusterDevMode,
 	setRolloutTarget,
 } from "./rollout";
 export { computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "./row-buckets";
@@ -207,7 +209,14 @@ export {
 	computeRowStateHash,
 	getCachedRowStateHashes,
 } from "./row-hash-cache";
-export { applySchema, installRowHashInvalidationTriggers } from "./schema";
+export {
+	type ApplySchemaOptions,
+	applySchema,
+	DEFERRED_INDEXES,
+	ensureDeferredIndexes,
+	installRowHashInvalidationTriggers,
+	listMissingDeferredIndexes,
+} from "./schema";
 export {
 	type ColumnInfo,
 	getSyncedTableSchemas,

@@ -40,12 +40,24 @@ export interface AppContext {
 	turnStateStore: TurnStateStore;
 	/** MCP commands registered at startup and replaced on hot-reload. */
 	commandRegistry: CommandRegistryEntry[];
+	/**
+	 * Deferred performance indexes (#620) the schema step skipped on a large
+	 * table; `bound start` builds them with `ensureDeferredIndexes` once the web
+	 * server listens. Empty unless `deferLargeIndexes` was requested.
+	 */
+	pendingDeferredIndexes?: string[];
+}
+
+export interface CreateAppContextOptions {
+	/** Leave {@link DEFERRED_INDEXES}-listed indexes on large tables for after boot (#620). */
+	deferLargeIndexes?: boolean;
 }
 
 export async function createAppContext(
 	configDir: string,
 	dbPath: string,
 	modelBackends?: ModelBackendsConfig,
+	options: CreateAppContextOptions = {},
 ): Promise<AppContext> {
 	const configResult = await loadRequiredConfigs(
 		configDir,
@@ -70,13 +82,16 @@ export async function createAppContext(
 	const dbStartedAt = performance.now();
 	const db = createDatabase(dbPath);
 	const schemaStartedAt = performance.now();
-	applySchema(db);
+	const pendingDeferredIndexes = applySchema(db, {
+		deferLargeIndexes: options.deferLargeIndexes === true,
+	});
 	applyMetricsSchema(db);
 	const readyAt = performance.now();
 	logger.info("Database ready", {
 		open_ms: Math.round(schemaStartedAt - dbStartedAt),
 		schema_ms: Math.round(readyAt - schemaStartedAt),
 		duration_ms: Math.round(readyAt - dbStartedAt),
+		...(pendingDeferredIndexes.length > 0 ? { deferred_indexes: pendingDeferredIndexes } : {}),
 	});
 
 	const { siteId, created } = ensureHostMetaSiteId(db, randomUUID);
@@ -93,5 +108,6 @@ export async function createAppContext(
 		hostName: hostname() || "localhost",
 		turnStateStore: new InMemoryTurnStateStore(55 * 60 * 1000),
 		commandRegistry: [],
+		pendingDeferredIndexes,
 	};
 }

@@ -669,7 +669,7 @@ describe("rollout helpers", () => {
 			const path = rolloutOutcomePath(dir);
 			expect(readOutcomeFile(path)).toBeNull();
 			writeFileSync(path, "not json");
-			expect(readOutcomeFile(path)).toBeNull();
+			expect(readOutcomeFile(path)?.malformed).toBe(true);
 			writeFileSync(path, JSON.stringify({ version: NEW, ok: false, error: "x" }));
 			expect(readOutcomeFile(path)).toEqual({
 				version: NEW,

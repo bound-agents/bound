@@ -922,8 +922,19 @@ async function bootNode(
 					env: process.env,
 					platform: process.platform,
 				}),
-				readOutcome: () => rollout.readOutcomeFile(outcomeFile),
+				readOutcome: () =>
+					rollout.readOutcomeFile(outcomeFile, (message, meta) =>
+						appContext.logger.warn(message, meta),
+					),
 				clearOutcome: () => rmSync(outcomeFile, { force: true }),
+				devParticipation: rollout.resolveDevRolloutParticipation({
+					scriptPath: (await import("../service/paths.js")).resolveServicePaths(
+						rolloutConfigDir,
+						process.execPath,
+						Bun.main,
+					).scriptPath,
+					env: process.env,
+				}),
 				log: (message, meta) => appContext.logger.info(message, meta),
 			},
 			rollout.rolloutIntervalMs(process.env),
@@ -991,6 +1002,35 @@ Operator: ${appContext.config.allowlist.default_web_user}
 ${webUrl ? `\nOpen ${webUrl} in your browser to start chatting.\n` : ""}
 Press Ctrl+C to stop.
 `);
+
+	// #620: indexes the schema step deferred on a large table are built only
+	// after the web server listens, so a long build cannot fail the boot healthcheck.
+	const pendingIndexes = appContext.pendingDeferredIndexes ?? [];
+	if (pendingIndexes.length > 0) {
+		const { ensureDeferredIndexes } = await import("@bound/core");
+		let indexesStopped = false;
+		const indexTimer = setTimeout(() => {
+			if (indexesStopped) return;
+			const startedAt = performance.now();
+			appContext.logger.info("Building deferred indexes", { indexes: pendingIndexes });
+			try {
+				const built = ensureDeferredIndexes(appContext.db);
+				appContext.logger.info("Deferred indexes ready", {
+					indexes: built,
+					duration_ms: Math.round(performance.now() - startedAt),
+				});
+			} catch (error) {
+				appContext.logger.warn("Deferred index build failed; it retries on next boot", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}, 1_000);
+		indexTimer.unref?.();
+		stack.defer(() => {
+			indexesStopped = true;
+			clearTimeout(indexTimer);
+		});
+	}
 
 	return {
 		appContext,

@@ -10,15 +10,8 @@ import {
 	resumeRollout,
 	setRolloutTarget,
 } from "@bound/core";
-import {
-	bareVersion,
-	type ReleaseTarget,
-	type RolloutView,
-	releaseTargetSchema,
-} from "@bound/shared";
+import { buildReleaseTarget, type ReleaseTarget, type RolloutView } from "@bound/shared";
 import type { CliIO } from "../lib/cli-app.js";
-
-const DEFAULT_REPO = "bound-agents/bound";
 
 export interface RolloutSetArgs {
 	version: string;
@@ -33,20 +26,7 @@ export interface RolloutSetArgs {
 
 /** Fills GitHub-release defaults for the URLs an operator leaves out. */
 export function buildRolloutTarget(args: RolloutSetArgs, now: Date): ReleaseTarget {
-	const repo = args.repo ?? DEFAULT_REPO;
-	const tag = `v${bareVersion(args.version)}`;
-	const base = `https://github.com/${repo}/releases/download/${tag}`;
-	return releaseTargetSchema.parse({
-		version: bareVersion(args.version),
-		artifact_url_template:
-			args.artifactUrlTemplate ?? `https://github.com/${repo}/releases/download/{tag}/{asset}`,
-		sha256sums_url: args.sha256sumsUrl ?? `${base}/SHA256SUMS`,
-		...(args.sha256sumsSigUrl !== undefined ? { sha256sums_sig_url: args.sha256sumsSigUrl } : {}),
-		...(args.signingPublicKey !== undefined ? { signing_public_key: args.signingPublicKey } : {}),
-		...(args.hubFirst ? { hub_first: true } : {}),
-		...(args.hubOnly ? { hub_only: true } : {}),
-		set_at: now.toISOString(),
-	});
+	return buildReleaseTarget(args, now);
 }
 
 function requireSiteId(db: Database): string {

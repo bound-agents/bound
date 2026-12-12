@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, loadRolloutView, setClusterDevMode } from "@bound/core";
 import type { DaemonControl, DaemonControlResult } from "@bound/shared";
 import type { ToolContext } from "../../types.js";
 import { createDaemonTool } from "../daemon.js";
@@ -46,7 +46,15 @@ describe("daemon tool (#532)", () => {
 		const params = tool.toolDefinition.function.parameters as {
 			properties: { action: { enum: string[] } };
 		};
-		expect(params.properties.action.enum).toEqual(["status", "restart", "rollover"]);
+		expect(params.properties.action.enum).toEqual([
+			"status",
+			"restart",
+			"rollover",
+			"rollout_status",
+			"rollout_set",
+			"rollout_resume",
+			"rollout_clear",
+		]);
 	});
 
 	it("reports unavailable when no daemon control is wired", async () => {
@@ -113,5 +121,45 @@ describe("daemon tool (#532)", () => {
 			{ threadId: "thread-1", userId: null },
 			undefined,
 		]);
+	});
+
+	describe("rollout actions (#623)", () => {
+		function dbCtx(): { ctx: ToolContext; db: Database } {
+			const db = new Database(":memory:");
+			applySchema(db);
+			return { ctx: { ...ctxWith(), db, siteId: "site-a" }, db };
+		}
+
+		it("reports rollout status without daemon control", async () => {
+			const { ctx, db } = dbCtx();
+			const result = await createDaemonTool(ctx).execute({ action: "rollout_status" });
+			expect(JSON.parse(result as string)).toMatchObject({ target: null, dev_mode: false });
+			db.close();
+		});
+
+		it("refuses mutations while cluster dev-mode is off", async () => {
+			const { ctx, db } = dbCtx();
+			const tool = createDaemonTool(ctx);
+			for (const action of ["rollout_set", "rollout_resume", "rollout_clear"]) {
+				expect(await tool.execute({ action, version: "0.0.300" })).toContain("dev-mode is off");
+			}
+			expect(loadRolloutView(db).target).toBeNull();
+			db.close();
+		});
+
+		it("sets, resumes, and clears with dev-mode on", async () => {
+			const { ctx, db } = dbCtx();
+			setClusterDevMode(db, true, "site-a");
+			const tool = createDaemonTool(ctx);
+			expect(await tool.execute({ action: "rollout_set" })).toContain("needs version");
+			expect(
+				await tool.execute({ action: "rollout_set", version: "v0.0.300", hub_only: true }),
+			).toContain("0.0.300 (hub only)");
+			expect(loadRolloutView(db).target?.hub_only).toBe(true);
+			expect(await tool.execute({ action: "rollout_resume" })).toContain("not halted");
+			expect(await tool.execute({ action: "rollout_clear" })).toContain("cleared");
+			expect(loadRolloutView(db).target).toBeNull();
+			db.close();
+		});
 	});
 });

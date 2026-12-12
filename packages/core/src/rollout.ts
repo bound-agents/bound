@@ -7,7 +7,9 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	CLUSTER_DEV_MODE_KEY,
 	computeRolloutView,
+	parseClusterDevMode,
 	parseRolloutRecord,
 	RELEASE_HALT_KEY,
 	RELEASE_STATUS_KEY_PREFIX,
@@ -44,6 +46,18 @@ export interface RolloutSnapshot {
 	statuses: ReleaseHostStatus[];
 	hosts: RolloutHost[];
 	hubSiteId: string | null;
+	/** Cluster dev-mode (`cluster.dev_mode`). */
+	devMode: boolean;
+}
+
+/** Whether cluster dev-mode is on (`cluster.dev_mode`; off when unset). */
+export function getClusterDevMode(db: Database): boolean {
+	return parseClusterDevMode(findClusterConfigValueByKey(db, CLUSTER_DEV_MODE_KEY)?.value);
+}
+
+/** Turns cluster dev-mode on or off; the value replicates to every host. */
+export function setClusterDevMode(db: Database, enabled: boolean, siteId: string): void {
+	upsertClusterConfigValue(db, CLUSTER_DEV_MODE_KEY, enabled ? "true" : "false", siteId);
 }
 
 function readRolloutTarget(db: Database): ReleaseTarget | null {
@@ -83,6 +97,7 @@ export function readRolloutSnapshot(db: Database, hubSiteId?: string | null): Ro
 		statuses: listRolloutStatuses(db),
 		hosts: listHostRolloutRows(db),
 		hubSiteId: hubSiteId ?? resolveHubSiteId(db),
+		devMode: getClusterDevMode(db),
 	};
 }
 

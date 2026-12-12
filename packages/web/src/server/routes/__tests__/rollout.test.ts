@@ -11,7 +11,7 @@ describe("GET /api/rollout (#344)", () => {
 		const app = createRolloutRoutes(db);
 
 		const empty = (await (await app.request("/")).json()) as RolloutView;
-		expect(empty).toEqual({ target: null, halt: null, hosts: [] });
+		expect(empty).toEqual({ target: null, halt: null, hosts: [], dev_mode: false });
 
 		db.query(
 			"INSERT INTO hosts (site_id, host_name, version, online_at, modified_at, deleted) VALUES ('site-a', 'spoke-a', '0.0.280', NULL, '2026-12-04T09:00:00.000Z', 0)",
@@ -55,6 +55,69 @@ describe("GET /api/rollout (#344)", () => {
 		const db = new Database(":memory:");
 		const res = await createRolloutRoutes(db).request("/");
 		expect(res.status).toBe(500);
+		db.close();
+	});
+});
+
+describe("mutating /api/rollout routes (#623)", () => {
+	const post = (body?: unknown): RequestInit => ({
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		...(body === undefined ? {} : { body: JSON.stringify(body) }),
+	});
+
+	function freshDb(): Database {
+		const db = new Database(":memory:");
+		applySchema(db);
+		db.run("INSERT INTO host_meta (key, value) VALUES ('site_id', 'site-a')");
+		return db;
+	}
+
+	it("sets, resumes, and clears a target", async () => {
+		const db = freshDb();
+		const app = createRolloutRoutes(db);
+		const set = await app.request("/", post({ version: "v0.0.300", hub_only: true }));
+		expect(set.status).toBe(200);
+		const view = (await set.json()) as RolloutView;
+		expect(view.target?.version).toBe("0.0.300");
+		expect(view.target?.hub_only).toBe(true);
+		expect(view.target?.sha256sums_url).toBe(
+			"https://github.com/bound-agents/bound/releases/download/v0.0.300/SHA256SUMS",
+		);
+
+		const resumed = (await (await app.request("/resume", post())).json()) as { resumed: boolean };
+		expect(resumed.resumed).toBe(false);
+
+		const cleared = (await (await app.request("/clear", post())).json()) as RolloutView;
+		expect(cleared.target).toBeNull();
+		db.close();
+	});
+
+	it("rejects malformed set bodies", async () => {
+		const db = freshDb();
+		const app = createRolloutRoutes(db);
+		expect((await app.request("/", { method: "POST", body: "nope" })).status).toBe(400);
+		expect((await app.request("/", post({ version: "" }))).status).toBe(400);
+		expect((await app.request("/", post({ version: "1", bogus: 1 }))).status).toBe(400);
+		db.close();
+	});
+
+	it("reads and toggles cluster dev-mode", async () => {
+		const db = freshDb();
+		const app = createRolloutRoutes(db);
+		expect(await (await app.request("/dev-mode")).json()).toEqual({ enabled: false });
+		const put = await app.request("/dev-mode", {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ enabled: true }),
+		});
+		expect(await put.json()).toEqual({ enabled: true });
+		expect(((await (await app.request("/")).json()) as RolloutView).dev_mode).toBe(true);
+		const bad = await app.request("/dev-mode", {
+			method: "PUT",
+			body: JSON.stringify({ enabled: "yes" }),
+		});
+		expect(bad.status).toBe(400);
 		db.close();
 	});
 });

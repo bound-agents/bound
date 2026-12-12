@@ -506,7 +506,74 @@ function discardCachesOnColumnSetChange(db: Database, table: string): void {
 	})();
 }
 
-export function applySchema(db: Database): void {
+/**
+ * Non-critical performance indexes on large tables (#620). On an upgraded
+ * database with millions of `messages` rows, building one synchronously during
+ * {@link applySchema} can outlast a container healthcheck window. Boot passes
+ * `deferLargeIndexes` and builds them with {@link ensureDeferredIndexes} after
+ * the web server listens; every other caller builds them inline.
+ */
+export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql: string }> = [
+	{
+		// #595: clusterinfo's per-host activity readout filters messages by a
+		// recent created_at window and groups by host_origin. No other messages
+		// index leads with created_at, so without this covering index the query
+		// scans the whole table.
+		name: "idx_messages_created_host",
+		table: "messages",
+		sql: "CREATE INDEX IF NOT EXISTS idx_messages_created_host ON messages(created_at, host_origin)",
+	},
+];
+
+/** Row count (by `max(rowid)`) at or above which a missing deferred index is built after boot. */
+export const DEFERRED_INDEX_ROW_THRESHOLD = 100_000;
+
+export interface ApplySchemaOptions {
+	/**
+	 * Skip building {@link DEFERRED_INDEXES} that are missing on a table at or
+	 * above {@link DEFERRED_INDEX_ROW_THRESHOLD} rows. Small and fresh databases
+	 * still get them inline.
+	 */
+	deferLargeIndexes?: boolean;
+}
+
+function indexExists(db: Database, name: string): boolean {
+	return (
+		db
+			.query<{ n: number }, [string]>(
+				"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(name)?.n === 1
+	);
+}
+
+/** `max(rowid)`: an O(log n) upper bound on a rowid table's row count. */
+function approximateRowCount(db: Database, table: string): number {
+	const row = db.query<{ n: number | null }, []>(`SELECT MAX(rowid) AS n FROM ${table}`).get();
+	return row?.n ?? 0;
+}
+
+/** Names of {@link DEFERRED_INDEXES} not yet present. */
+export function listMissingDeferredIndexes(db: Database): string[] {
+	return DEFERRED_INDEXES.filter((index) => !indexExists(db, index.name)).map((i) => i.name);
+}
+
+/** Builds every missing {@link DEFERRED_INDEXES} entry; returns the names it built. */
+export function ensureDeferredIndexes(db: Database): string[] {
+	const built: string[] = [];
+	for (const index of DEFERRED_INDEXES) {
+		if (indexExists(db, index.name)) continue;
+		db.run(index.sql);
+		built.push(index.name);
+	}
+	return built;
+}
+
+/**
+ * Creates every table, index and migration. Returns the deferred index names
+ * left for {@link ensureDeferredIndexes} (empty unless `deferLargeIndexes`).
+ */
+export function applySchema(db: Database, options: ApplySchemaOptions = {}): string[] {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS users (
 			id            TEXT PRIMARY KEY,
@@ -1660,14 +1727,20 @@ export function applySchema(db: Database): void {
 		WHERE deleted = 0 AND role = 'tool_result' AND json_extract(metadata, '$.background') = 1
 	`);
 
-	// #595: clusterinfo's per-host activity readout filters messages by a recent
-	// created_at window and groups by host_origin. No other messages index leads
-	// with created_at, so without this covering index the query scans the whole
-	// table. IF NOT EXISTS creates it on upgraded databases at startup.
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_messages_created_host
-		ON messages(created_at, host_origin)
-	`);
+	// #595/#620: deferred performance indexes (see DEFERRED_INDEXES). Built
+	// inline unless boot asked to defer them on a large table.
+	const deferred: string[] = [];
+	for (const index of DEFERRED_INDEXES) {
+		if (indexExists(db, index.name)) continue;
+		if (
+			options.deferLargeIndexes === true &&
+			approximateRowCount(db, index.table) >= DEFERRED_INDEX_ROW_THRESHOLD
+		) {
+			deferred.push(index.name);
+			continue;
+		}
+		db.run(index.sql);
+	}
 
 	// Performance indexes for scheduler task queries (run every tick)
 	db.run(`
@@ -1855,4 +1928,5 @@ export function applySchema(db: Database): void {
 	}
 
 	installRowHashInvalidationTriggers(db);
+	return deferred;
 }

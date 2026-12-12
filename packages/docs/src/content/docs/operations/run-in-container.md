@@ -198,7 +198,9 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
 
    write_outcome() {
      ok="$1"
-     err="${2:-}"
+     # Strip ANSI escapes and control characters, then JSON-escape backslashes and quotes,
+     # so docker's colored error output cannot corrupt the outcome file.
+     err="$(printf '%s' "${2:-}" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g')"
      tmp="${BOUND_ROLLOUT_OUTCOME_FILE}.tmp"
      if [ "$ok" = "true" ]; then
        printf '{"version":"%s","ok":true}\n' "$BOUND_ROLLOUT_VERSION" > "$tmp"
@@ -219,9 +221,10 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
      exit 0
    fi
 
-   # Wait up to 60 seconds for the new container to report healthy.
+   # Wait up to 300 seconds for the new container to report healthy. The first boot of a
+   # new release can run schema migrations before the web server answers.
    i=0
-   while [ "$i" -lt 30 ]; do
+   while [ "$i" -lt 150 ]; do
      status="$(docker inspect --format='{{.State.Health.Status}}' bound 2>/dev/null || echo starting)"
      if [ "$status" = "healthy" ]; then
        write_outcome true
@@ -231,13 +234,17 @@ The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependenci
      i=$((i + 1))
    done
 
-   # Roll back to the previous image if the new container never became healthy.
+   # Roll back to the previous image if the new container never became healthy. Write the
+   # failure first: the restored daemon reads it at boot and halts the rollout.
+   write_outcome false "new container failed healthcheck"
    if [ -n "$PREV_IMAGE" ]; then
      PREV_TAG="${PREV_IMAGE##*:}"
      BOUND_VERSION="$PREV_TAG" docker compose -f "$COMPOSE_FILE" up -d --build --no-deps bound || true
    fi
-   write_outcome false "new container failed healthcheck"
    ```
+
+   Bound treats an outcome file it cannot parse as a failed upgrade: it logs a warning with the
+   path and parse error, halts the rollout, and deletes the file.
 
 3. Find the host's Docker socket GID (`stat -c '%g' /var/run/docker.sock`) and update the `bound` service in `/srv/bound/compose.yml` to build `Dockerfile.rollout`, add that GID via `group_add` so the non-root `bound` user (UID `1001`) can talk to `/var/run/docker.sock`, mount the socket, and set `BOUND_ROLLOUT_HOOK`:
 

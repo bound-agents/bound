@@ -1523,6 +1523,35 @@ export class BoundClient {
 		return this.fetchJson("/api/rollout");
 	}
 
+	/** Set the staged rollout target (#623); same fields as `boundctl rollout set`. */
+	async setRollout(body: {
+		version: string;
+		hub_first?: boolean;
+		hub_only?: boolean;
+		repo?: string;
+	}): Promise<RolloutView> {
+		return this.json("/api/rollout", "POST", body);
+	}
+
+	/** Lift a rollout halt so the failed host retries the same target (#623). */
+	async resumeRollout(): Promise<RolloutView & { resumed: boolean }> {
+		return this.json("/api/rollout/resume", "POST");
+	}
+
+	/** Abandon the rollout: clear the target, any halt, and every host status (#623). */
+	async clearRollout(): Promise<RolloutView> {
+		return this.json("/api/rollout/clear", "POST");
+	}
+
+	/** Replicated cluster dev-mode (`cluster.dev_mode`, #623). */
+	async getClusterDevMode(): Promise<{ enabled: boolean }> {
+		return this.fetchJson("/api/rollout/dev-mode");
+	}
+
+	async setClusterDevMode(enabled: boolean): Promise<{ enabled: boolean }> {
+		return this.json("/api/rollout/dev-mode", "PUT", { enabled });
+	}
+
 	async getAgentName(): Promise<AgentNameResponse> {
 		return this.fetchJson("/api/agent-name");
 	}

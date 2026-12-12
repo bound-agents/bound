@@ -253,7 +253,9 @@ export async function initBootstrap(
 	try {
 		const resolvedConfigDir = resolve(configDir);
 		const modelBackends = await loadStartupModelBackends(resolvedConfigDir);
-		appContext = await createAppContext(resolvedConfigDir, dbPath, modelBackends);
+		appContext = await createAppContext(resolvedConfigDir, dbPath, modelBackends, {
+			deferLargeIndexes: true,
+		});
 		// Clear the column cache after applySchema has run, so long-running
 		// agent processes pick up the new memory_edges.context column without restart.
 		clearColumnCache();
