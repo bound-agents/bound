@@ -277,6 +277,8 @@ export class BoundClient {
 	private configureOptions?: SessionConfigureOptions;
 	/** Headless workspace name (#342), re-registered on every new socket. */
 	private workspaceName: string | null = null;
+	/** Terminal sessions this client streams (#613), reattached on every new socket. */
+	private terminalAttachments = new Map<string, { cols?: number; rows?: number }>();
 	/**
 	 * Capabilities the daemon advertised on THIS connection (`session:capabilities`).
 	 * Reset on every new socket: a reconnect may land on a different daemon build.
@@ -508,6 +510,64 @@ export class BoundClient {
 		this.sendWsMessage({ type: "workspace:register", name });
 	}
 
+	/**
+	 * Start a daemon-owned terminal tab (#613). The daemon answers with
+	 * `terminal:created` (carrying `request_id`) or `terminal:error`; call
+	 * {@link attachTerminal} to stream it.
+	 */
+	createTerminal(options: {
+		cols: number;
+		rows: number;
+		title?: string;
+		requestId?: string;
+	}): void {
+		this.sendWsMessage({
+			type: "terminal:create",
+			cols: options.cols,
+			rows: options.rows,
+			...(options.title !== undefined && { title: options.title }),
+			...(options.requestId !== undefined && { request_id: options.requestId }),
+		});
+	}
+
+	/** Ask for the live terminal sessions; the daemon answers `terminal:sessions`. */
+	listTerminals(): void {
+		this.sendWsMessage({ type: "terminal:list" });
+	}
+
+	/**
+	 * Stream a terminal session: `terminal:attached` carries the scrollback
+	 * replay, then `terminal:output` frames follow. The attachment is resent
+	 * on every reconnect until {@link detachTerminal} or {@link closeTerminal}.
+	 */
+	attachTerminal(sessionId: string, size?: { cols: number; rows: number }): void {
+		this.terminalAttachments.set(sessionId, size ? { cols: size.cols, rows: size.rows } : {});
+		this.sendWsMessage({ type: "terminal:attach", session_id: sessionId, ...size });
+	}
+
+	detachTerminal(sessionId: string): void {
+		this.terminalAttachments.delete(sessionId);
+		this.sendWsMessage({ type: "terminal:detach", session_id: sessionId });
+	}
+
+	sendTerminalInput(sessionId: string, data: string): void {
+		if (data.length === 0) return;
+		this.sendWsMessage({ type: "terminal:input", session_id: sessionId, data });
+	}
+
+	resizeTerminal(sessionId: string, cols: number, rows: number): void {
+		if (this.terminalAttachments.has(sessionId)) {
+			this.terminalAttachments.set(sessionId, { cols, rows });
+		}
+		this.sendWsMessage({ type: "terminal:resize", session_id: sessionId, cols, rows });
+	}
+
+	/** Hang up a terminal session; the daemon answers `terminal:closed`. */
+	closeTerminal(sessionId: string): void {
+		this.terminalAttachments.delete(sessionId);
+		this.sendWsMessage({ type: "terminal:close", session_id: sessionId });
+	}
+
 	onToolCall(handler: (call: ToolCallRequest) => Promise<ToolCallResult>): void {
 		this.toolCallHandler = handler;
 	}
@@ -690,6 +750,13 @@ export class BoundClient {
 				this.backgroundCounts.set(msg.thread_id, msg.count);
 			}
 
+			// Terminal frames (#613) are flat; `terminal:output` carries its text in a
+			// `data` field that must not be unwrapped like the envelope events below.
+			if (msg.type.startsWith("terminal:")) {
+				this.emit(msg.type, msg);
+				return;
+			}
+
 			// For events that wrap their payload under `data`, unwrap before emitting.
 			// The server uses this pattern for: message:created, task:updated,
 			// file:updated, context:debug, alert.
@@ -730,6 +797,10 @@ export class BoundClient {
 			for (const threadId of this.subscriptions) {
 				this.sendWsMessage({ type: "thread:subscribe", thread_id: threadId });
 			}
+		}
+		// Daemon-owned terminal sessions (#613) survive the socket; reattach them.
+		for (const [sessionId, size] of this.terminalAttachments) {
+			this.sendWsMessage({ type: "terminal:attach", session_id: sessionId, ...size });
 		}
 	}
 

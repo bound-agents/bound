@@ -91,6 +91,7 @@ export type {
 	SendMessageOptions,
 	StaleRouteInfo,
 	TaskListEntry,
+	TerminalSessionInfo,
 	ThreadDetail,
 	ThreadListEntry,
 	ThreadProvenanceResponse,

@@ -8,6 +8,12 @@ The Bound web UI runs on the web server, which defaults to
 **Network**, **Interchanges**, **Advisories**, **Operations**, and **Depot**.
 **Line** is the conversation view that opens on entering an individual thread.
 
+## Terminal
+
+The **Terminal** ribbon at the bottom of every view opens a tabbed shell drawer. Each tab runs a shell in its own sandbox guest, separate from the one the agent's `bms_bash` commands use, so an open shell never waits on agent commands and an agent sandbox restart never ends it. The shell starts in `/home/user`: files you write there reach the agent's workspace and the rest of the cluster shortly after you stop typing, and the agent's edits appear in the shell unless you changed the same file first. When both sides change one file, the last write wins.
+
+Shells keep running until you close their tab or the daemon stops. Reloading the page reattaches open tabs and replays their recent output. On phones the drawer fills the screen above the on-screen keyboard and adds **Ctrl**, **Esc**, **Tab**, arrow, **Copy**, and **Paste** keys.
+
 ## Line
 
 **Purpose:** Work in an individual conversation.

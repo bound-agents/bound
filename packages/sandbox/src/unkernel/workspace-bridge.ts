@@ -40,6 +40,11 @@ type Entry =
 /** Relative path (leading `/`, root = `/`) → entry signature. */
 export type TreeManifest = Map<string, Entry>;
 
+/** SHA-256 of `bytes`, as manifests record file contents. */
+export function hashTreeBytes(bytes: Uint8Array): string {
+	return hashBytes(bytes);
+}
+
 function hashBytes(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }

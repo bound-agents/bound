@@ -104,6 +104,7 @@ import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler
 import type { AgentLoopFactory } from "./agent-factory.js";
 import { McpEventServerSync } from "./mcp-events.js";
 import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
+import { createTerminalSessions } from "./terminal.js";
 import {
 	createWsTransportHolderStubs,
 	type WsTransportHolder,
@@ -637,6 +638,16 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const wsBlock = readSyncConfig(appContext.optionalConfig)?.ws;
 		const wsConfig = wsBlock ? wsSchema.parse(wsBlock) : wsSchema.parse({});
 
+		// Terminal tabs (#613) on their own unkernel VMs, beside the agent executor.
+		const terminalSessions = createTerminalSessions({
+			clusterFs: clusterFsObj?.fs ?? null,
+			db: appContext.db,
+			siteId: appContext.siteId,
+			eventBus: appContext.eventBus,
+			logger: appContext.logger,
+			sandboxExecutor: sandboxExecutor ?? null,
+		});
+
 		webServer = await createWebServer(appContext.db, appContext.eventBus, {
 			port: webPort,
 			host: webHost,
@@ -744,6 +755,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			inferenceTimeoutMs: resolveRelayConfig(readSyncConfig(appContext.optionalConfig))
 				.inference_timeout_ms,
 			maxInflightClientToolsPerSession: wsConfig.max_inflight_client_tools_per_session,
+			terminalSessions,
 		});
 		await webServer.start();
 

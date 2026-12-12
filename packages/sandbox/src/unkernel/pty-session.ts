@@ -1,0 +1,406 @@
+/**
+ * An interactive terminal on its own unkernel VM (#613).
+ *
+ * Every session boots a dedicated kernel and runs a login shell on a pty, so
+ * a shell tab never takes the agent executor's serialized `bms_bash` lock and
+ * an agent VM reset (watchdog, idle teardown, network-policy change) never
+ * kills a user shell.
+ *
+ * The guest's `/home/user` is an in-memory 9p mount staged from the ClusterFs
+ * at boot and kept in sync both ways while the shell runs:
+ *
+ * - Outbound: the guest's own writes mark their paths dirty and arm a short
+ *   idle debounce. A flush writes the guest tree's diff back to the ClusterFs
+ *   ({@link writeGuestTreeBack}) and, with `persistence`, records it through
+ *   {@link persistWorkspaceChanges} (hash-to-hash OCC inside `BEGIN
+ *   IMMEDIATE`, `insertRow` / `updateRow` / `softDelete`, so the change
+ *   replicates over `change_log`). The shell's exit flushes once more.
+ * - Inbound: `file:changed` events under `/home/user` (agent tool writes,
+ *   rehydrated peer edits) are applied to the live guest for every path the
+ *   guest has not dirtied since its last flush. A path both sides changed is
+ *   last-writer-wins at the next flush; OCC reports it in `conflictPaths`,
+ *   which only reach `onConflict` as a quiet notice.
+ */
+
+import type { Database } from "bun:sqlite";
+import type { TypedEventEmitter } from "@bound/shared";
+import { snapshotWorkspace } from "../cluster-fs";
+import { persistWorkspaceChanges } from "../fs-persist";
+import type { IFileSystem } from "../vfs";
+import { loadUnkernelKernel } from "./assets";
+import {
+	type GuestPtySpawner,
+	spawnGuestPty,
+	type UnkernelPty,
+	type UnkernelSubprocessEnd,
+} from "./executor";
+import {
+	type GuestTreeFs,
+	hashTreeBytes,
+	readGuestTree,
+	stageTreeIntoGuest,
+	type TreeManifest,
+	writeGuestTreeBack,
+} from "./workspace-bridge";
+
+/** The ClusterFs subtree a terminal guest mounts and syncs. */
+const PTY_SYNCED_ROOT = "/home/user";
+const DEFAULT_FLUSH_DEBOUNCE_MS = 750;
+const DEFAULT_INBOUND_DEBOUNCE_MS = 50;
+const DEFAULT_MEMORY_MIB = 256;
+const STOP_WAIT_MS = 5_000;
+
+/** A guest `MemoryFs` change, as `onChange` reports it. */
+interface GuestChange {
+	type: string;
+	path: string;
+	to?: string;
+}
+
+/** The guest mount: the bridge's tree operations plus guest change events. */
+export interface PtyGuestFs extends GuestTreeFs {
+	onChange(listener: (change: GuestChange) => void): () => void;
+}
+
+/** The booted kernel: a pty spawner plus the lifecycle calls teardown needs. */
+interface PtyKernel extends GuestPtySpawner {
+	stop(): unknown;
+	readonly exited: Promise<unknown>;
+	exec?(file: string, args: readonly string[], opts?: Record<string, unknown>): Promise<unknown>;
+}
+
+/** The slice of the `unkernel` module a terminal session needs. */
+export interface PtyKernelModule {
+	MemoryFs: new () => PtyGuestFs;
+	createKernel(options: Record<string, unknown>): Promise<PtyKernel>;
+}
+
+export interface UnkernelPtySessionOptions {
+	/** The ClusterFs `/home/user` is staged from and flushed back to. */
+	clusterFs: IFileSystem;
+	/** Record flushed changes in `files` (outbox writes that replicate). */
+	persistence?: { db: Database; siteId: string };
+	/** `file:changed` source for inbound sync and target of persisted events. */
+	eventBus?: TypedEventEmitter;
+	/** Window size. Default 80 by 24. */
+	cols?: number;
+	rows?: number;
+	/** Program to run; default the guest user's login shell. */
+	shell?: string;
+	args?: readonly string[];
+	/** Extra environment for the shell. */
+	env?: Record<string, string>;
+	/** Guest memory in MiB. Default 256. */
+	memoryMiB?: number;
+	/** Read-only distro image path (the agent executor's resolved image); default the base system. */
+	distroPath?: string;
+	/** Idle debounce before guest writes flush back, in ms. Default 750. */
+	flushDebounceMs?: number;
+	/** Debounce for inbound host edits, in ms. Default 50. */
+	inboundDebounceMs?: number;
+	/** Run the kernel on a worker thread. Default true. */
+	worker?: boolean;
+	/** Kernel image override (tests). */
+	kernelPath?: string;
+	/** Module loader override (tests). */
+	loadModule?: () => Promise<PtyKernelModule>;
+	/** Paths a flush overwrote while another writer had changed them (LWW notice). */
+	onConflict?: (paths: string[]) => void;
+	/** A background flush or inbound apply failed. */
+	onSyncError?: (error: unknown) => void;
+}
+
+/** A terminal shell on its own VM, with `/home/user` kept in sync. */
+export interface UnkernelPtySession extends UnkernelPty {
+	/** Write the guest's pending changes back now. */
+	flush(): Promise<void>;
+	/** Guest-relative paths dirtied since the last flush. */
+	readonly dirtyPaths: ReadonlySet<string>;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** A guest change path as a mount-relative path with a leading `/`. */
+function normalizeGuestPath(path: string): string {
+	const trimmed = path.replace(/\/+$/, "");
+	if (trimmed === "" || trimmed === ".") return "/";
+	return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
+async function defaultLoadModule(): Promise<PtyKernelModule> {
+	return (await import("unkernel")) as unknown as PtyKernelModule;
+}
+
+/**
+ * Boot a dedicated VM with `/home/user` staged from the ClusterFs and start
+ * a shell on a pty in it. Rejects when the VM cannot boot or the shell
+ * cannot start; the VM is stopped in either case.
+ */
+export async function createUnkernelPtySession(
+	options: UnkernelPtySessionOptions,
+): Promise<UnkernelPtySession> {
+	const fs = options.clusterFs;
+	const root = PTY_SYNCED_ROOT;
+	const flushDebounceMs = options.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS;
+	const inboundDebounceMs = options.inboundDebounceMs ?? DEFAULT_INBOUND_DEBOUNCE_MS;
+	const reportError = options.onSyncError ?? (() => {});
+	const uk = await (options.loadModule ?? defaultLoadModule)();
+
+	const guest = new uk.MemoryFs();
+	let synced: TreeManifest = await stageTreeIntoGuest(fs, root, guest);
+	const dirty = new Set<string>();
+	const pendingInbound = new Set<string>();
+	let flushTimer: ReturnType<typeof setTimeout> | undefined;
+	let inboundTimer: ReturnType<typeof setTimeout> | undefined;
+	let queue: Promise<void> = Promise.resolve();
+	let finished = false;
+
+	function serialize(task: () => Promise<void>): Promise<void> {
+		const run = queue.then(task);
+		queue = run.catch((error: unknown) => reportError(error));
+		return run;
+	}
+
+	const unsubscribeGuest = guest.onChange((change) => {
+		dirty.add(normalizeGuestPath(change.path));
+		if (change.to !== undefined && change.type === "rename")
+			dirty.add(normalizeGuestPath(change.to));
+		scheduleFlush();
+	});
+
+	function scheduleFlush(): void {
+		if (finished) return;
+		if (flushTimer !== undefined) clearTimeout(flushTimer);
+		flushTimer = setTimeout(() => {
+			flushTimer = undefined;
+			void flush().catch(() => {});
+		}, flushDebounceMs);
+		flushTimer.unref?.();
+	}
+
+	async function flushNow(): Promise<void> {
+		if (dirty.size === 0) return;
+		dirty.clear();
+		const pre = options.persistence ? await snapshotWorkspace(fs) : null;
+		const summary = await writeGuestTreeBack(fs, root, synced, readGuestTree(guest));
+		synced = summary.synced;
+		if (!pre || !options.persistence || !options.eventBus) return;
+		if (summary.written.length === 0 && summary.removed.length === 0) return;
+		const post = await snapshotWorkspace(fs);
+		const persisted = await persistWorkspaceChanges(
+			options.persistence.db,
+			options.persistence.siteId,
+			pre,
+			post,
+			options.eventBus,
+			undefined,
+			fs,
+		);
+		if (!persisted.ok) throw persisted.error;
+		if (persisted.value.conflictPaths.length > 0) {
+			options.onConflict?.(persisted.value.conflictPaths);
+		}
+	}
+
+	function flush(): Promise<void> {
+		if (flushTimer !== undefined) {
+			clearTimeout(flushTimer);
+			flushTimer = undefined;
+		}
+		return serialize(flushNow);
+	}
+
+	/** Whether `rel`, an ancestor, or a descendant is dirty in the guest. */
+	function guestDirtied(rel: string): boolean {
+		for (const path of dirty) {
+			if (path === rel || rel.startsWith(`${path}/`) || path.startsWith(`${rel}/`)) return true;
+		}
+		return false;
+	}
+
+	function forgetSubtree(rel: string): void {
+		for (const key of [...synced.keys()]) {
+			if (key === rel || key.startsWith(`${rel}/`)) synced.delete(key);
+		}
+	}
+
+	function noteAncestors(rel: string): void {
+		let parent = rel.slice(0, rel.lastIndexOf("/"));
+		while (parent.length > 0 && !synced.has(parent)) {
+			synced.set(parent, { kind: "dir" });
+			parent = parent.slice(0, parent.lastIndexOf("/"));
+		}
+	}
+
+	/** Bring one host path into the guest unless the guest changed it first. */
+	async function applyInboundPath(rel: string): Promise<boolean> {
+		if (guestDirtied(rel)) return false;
+		const abs = `${root}${rel}`;
+		const known = synced.get(rel);
+		if (!(await fs.exists(abs))) {
+			if (!known) return false;
+			guest.rm(rel, { recursive: true, force: true });
+			forgetSubtree(rel);
+			return true;
+		}
+		const st = await fs.lstat(abs);
+		if (st.isSymbolicLink) {
+			const target = await fs.readlink(abs);
+			if (known?.kind === "symlink" && known.target === target) return false;
+			if (known) guest.rm(rel, { recursive: true, force: true });
+			forgetSubtree(rel);
+			guest.writeLink(rel, target);
+			noteAncestors(rel);
+			synced.set(rel, { kind: "symlink", target });
+			return true;
+		}
+		if (st.isDirectory) {
+			if (known?.kind === "dir") return false;
+			if (known) guest.rm(rel, { recursive: true, force: true });
+			guest.mkdirp(rel);
+			noteAncestors(rel);
+			synced.set(rel, { kind: "dir" });
+			return true;
+		}
+		const bytes = await fs.readFileBuffer(abs);
+		const hash = hashTreeBytes(bytes);
+		if (known?.kind === "file" && known.hash === hash) return false;
+		if (known && known.kind !== "file") {
+			guest.rm(rel, { recursive: true, force: true });
+			forgetSubtree(rel);
+		}
+		guest.writeFile(rel, bytes);
+		noteAncestors(rel);
+		synced.set(rel, { kind: "file", hash });
+		return true;
+	}
+
+	async function applyInbound(): Promise<void> {
+		const paths = [...pendingInbound].sort((a, b) => a.length - b.length);
+		pendingInbound.clear();
+		let applied = false;
+		for (const rel of paths) {
+			if (await applyInboundPath(rel)) applied = true;
+		}
+		// The guest's 9p client caches pages; drop them so the shell reads the new bytes.
+		if (applied && kernel?.exec) {
+			await kernel
+				.exec("sh", ["-c", "echo 3 > /proc/sys/vm/drop_caches"], {
+					...(options.distroPath ? { user: "root" } : {}),
+				})
+				.catch(() => {});
+		}
+	}
+
+	const onFileChanged = (event: { path: string }): void => {
+		if (finished) return;
+		if (event.path !== root && !event.path.startsWith(`${root}/`)) return;
+		const rel = event.path === root ? "/" : event.path.slice(root.length);
+		if (rel === "/") return;
+		pendingInbound.add(rel);
+		if (inboundTimer !== undefined) return;
+		inboundTimer = setTimeout(() => {
+			inboundTimer = undefined;
+			void serialize(applyInbound).catch(() => {});
+		}, inboundDebounceMs);
+		inboundTimer.unref?.();
+	};
+
+	let kernel: PtyKernel | null = null;
+	try {
+		kernel = await uk.createKernel({
+			kernel: loadUnkernelKernel(options.kernelPath),
+			...(options.distroPath ? { distro: options.distroPath } : {}),
+			memoryMiB: options.memoryMiB ?? DEFAULT_MEMORY_MIB,
+			memoryFallbackMiB: [],
+			cpus: 1,
+			jit: false,
+			worker: options.worker ?? true,
+			mounts: { [root]: { fs: guest } },
+			log: () => {},
+		});
+	} catch (error) {
+		unsubscribeGuest();
+		throw new Error(`unkernel: terminal boot failed: ${errorText(error)}`);
+	}
+	const vm = kernel;
+
+	async function stopVm(): Promise<void> {
+		try {
+			const stopped = vm.stop() as unknown;
+			if (stopped instanceof Promise) await stopped.catch(() => {});
+		} catch {
+			// A VM that already exited may refuse stop().
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.resolve(vm.exited).catch(() => null),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, STOP_WAIT_MS);
+				timer.unref?.();
+			}),
+		]);
+		if (timer !== undefined) clearTimeout(timer);
+	}
+
+	let pty: UnkernelPty;
+	try {
+		pty = await spawnGuestPty(vm, options.shell, options.args, {
+			cwd: root,
+			cols: options.cols,
+			rows: options.rows,
+			...(options.env && { env: options.env }),
+			...(options.distroPath ? { user: "root" } : {}),
+		});
+	} catch (error) {
+		unsubscribeGuest();
+		await stopVm();
+		throw new Error(`unkernel: terminal shell failed to start: ${errorText(error)}`);
+	}
+
+	options.eventBus?.on("file:changed", onFileChanged);
+
+	let finishing: Promise<void> | null = null;
+	function finish(): Promise<void> {
+		finishing ??= (async () => {
+			finished = true;
+			options.eventBus?.off("file:changed", onFileChanged);
+			if (inboundTimer !== undefined) clearTimeout(inboundTimer);
+			inboundTimer = undefined;
+			await flush().catch(() => {});
+			unsubscribeGuest();
+			await stopVm();
+		})();
+		return finishing;
+	}
+
+	const ended: Promise<UnkernelSubprocessEnd> = pty.ended.then(async (end) => {
+		await finish();
+		return end;
+	});
+
+	return {
+		pid: pty.pid,
+		get cols() {
+			return pty.cols;
+		},
+		get rows() {
+			return pty.rows;
+		},
+		output: pty.output,
+		write: (data) => pty.write(data),
+		resize: (cols, rows) => pty.resize(cols, rows),
+		kill: (signal) => pty.kill(signal),
+		close: async () => {
+			await pty.close().catch(() => {});
+			await finish();
+		},
+		ended,
+		flush,
+		get dirtyPaths() {
+			return dirty;
+		},
+	};
+}

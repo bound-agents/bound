@@ -81,6 +81,7 @@ import { reapStaleClientSessions } from "./client-session-reaper";
 import { formatClientSessionId } from "./lib/client-session-id";
 import type { EmitToolCancel, HandleMessageTracker } from "./lib/handler-types";
 import { storeFile } from "./routes/files";
+import { TerminalSessionError, type TerminalSessionManager } from "./terminal-sessions";
 import {
 	recordClientToolResultReceive,
 	recordSessionHostHandoff,
@@ -324,6 +325,41 @@ const workspaceRegisterSchema = z.object({
 	name: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
 });
 
+// Interactive terminal tabs (#613). Sessions are daemon-owned and outlive the
+// socket; a reconnecting client reattaches by `session_id`.
+const terminalCols = z.number().int().min(1).max(1000);
+const terminalRows = z.number().int().min(1).max(500);
+const terminalSessionId = z.string().min(1).max(128);
+const terminalClientMessageSchema = z.discriminatedUnion("type", [
+	z.object({
+		type: z.literal("terminal:create"),
+		cols: terminalCols,
+		rows: terminalRows,
+		title: z.string().max(64).optional(),
+		request_id: z.string().max(128).optional(),
+	}),
+	z.object({ type: z.literal("terminal:list") }),
+	z.object({
+		type: z.literal("terminal:attach"),
+		session_id: terminalSessionId,
+		cols: terminalCols.optional(),
+		rows: terminalRows.optional(),
+	}),
+	z.object({ type: z.literal("terminal:detach"), session_id: terminalSessionId }),
+	z.object({
+		type: z.literal("terminal:input"),
+		session_id: terminalSessionId,
+		data: z.string().max(64 * 1024),
+	}),
+	z.object({
+		type: z.literal("terminal:resize"),
+		session_id: terminalSessionId,
+		cols: terminalCols,
+		rows: terminalRows,
+	}),
+	z.object({ type: z.literal("terminal:close"), session_id: terminalSessionId }),
+]);
+
 // Discriminated union for all message types
 const wsClientMessageSchema = z.discriminatedUnion("type", [
 	sessionConfigureSchema,
@@ -334,6 +370,7 @@ const wsClientMessageSchema = z.discriminatedUnion("type", [
 	contextStageSchema,
 	pingSchema,
 	workspaceRegisterSchema,
+	...terminalClientMessageSchema.options,
 ]);
 
 interface ClientConnection {
@@ -385,6 +422,8 @@ interface ClientConnection {
 	 * catches up.
 	 */
 	pendingWorkspaceThreads: Map<string, number>;
+	/** Terminal sessions this connection streams, keyed to their detach (#613). */
+	terminalAttachments: Map<string, () => void>;
 }
 
 export interface WebSocketConfig {
@@ -446,6 +485,8 @@ export interface WebSocketHandlerConfig {
 	 * {@link DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION}.
 	 */
 	maxInflightClientToolsPerSession?: number;
+	/** Daemon-owned terminal tabs (#613); absent → `terminal:*` frames answer `unavailable`. */
+	terminalSessions?: TerminalSessionManager | null;
 }
 
 export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocketConfig & {
@@ -458,6 +499,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	hasThreadSubscribers: (threadId?: string) => boolean;
 } {
 	const { eventBus, db, siteId, defaultUserId, logger, handleMessageTracker } = config;
+	const terminalSessions = config.terminalSessions ?? null;
 	const hostOrigin = config.hostOrigin ?? "localhost:3000";
 	const maxInflight =
 		config.maxInflightClientToolsPerSession ?? DEFAULT_MAX_INFLIGHT_CLIENT_TOOLS_PER_SESSION;
@@ -2297,6 +2339,120 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
 	eventBus.on("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
 
+	// Terminal tabs (#613): every connection hears session-list changes so a
+	// second browser tab sees a shell opened or closed elsewhere.
+	const stopTerminalListBroadcast =
+		terminalSessions?.onChange((sessions) => {
+			broadcastAll({ type: "terminal:sessions", sessions });
+		}) ?? (() => {});
+
+	function sendTerminal(conn: ClientConnection, payload: Record<string, unknown>): void {
+		if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(payload));
+	}
+
+	function terminalError(
+		conn: ClientConnection,
+		code: string,
+		message: string,
+		extra: { session_id?: string; request_id?: string } = {},
+	): void {
+		sendTerminal(conn, { type: "terminal:error", code, message, ...extra });
+	}
+
+	function handleTerminalMessage(
+		conn: ClientConnection,
+		message: z.infer<typeof terminalClientMessageSchema>,
+	): void {
+		const manager = terminalSessions;
+		if (!manager) {
+			terminalError(conn, "unavailable", "terminal sessions are not available on this host", {
+				...("session_id" in message && { session_id: message.session_id }),
+				...("request_id" in message && message.request_id && { request_id: message.request_id }),
+			});
+			return;
+		}
+		switch (message.type) {
+			case "terminal:create": {
+				const requestId = message.request_id;
+				manager
+					.create({ cols: message.cols, rows: message.rows, title: message.title })
+					.then((session) => {
+						sendTerminal(conn, {
+							type: "terminal:created",
+							session,
+							...(requestId && { request_id: requestId }),
+						});
+					})
+					.catch((error: unknown) => {
+						const code = error instanceof TerminalSessionError ? error.code : "spawn_failed";
+						terminalError(conn, code, error instanceof Error ? error.message : String(error), {
+							...(requestId && { request_id: requestId }),
+						});
+					});
+				return;
+			}
+			case "terminal:list": {
+				sendTerminal(conn, { type: "terminal:sessions", sessions: manager.list() });
+				return;
+			}
+			case "terminal:attach": {
+				const id = message.session_id;
+				conn.terminalAttachments.get(id)?.();
+				conn.terminalAttachments.delete(id);
+				if (message.cols !== undefined && message.rows !== undefined) {
+					manager.resize(id, message.cols, message.rows);
+				}
+				const attachment = manager.attach(id, {
+					onOutput: (data) => sendTerminal(conn, { type: "terminal:output", session_id: id, data }),
+					onExit: (session) =>
+						sendTerminal(conn, { type: "terminal:exit", session_id: id, session }),
+				});
+				if (!attachment) {
+					terminalError(conn, "not_found", "no such terminal session", { session_id: id });
+					return;
+				}
+				conn.terminalAttachments.set(id, attachment.detach);
+				sendTerminal(conn, {
+					type: "terminal:attached",
+					session: attachment.info,
+					replay: attachment.replay,
+				});
+				return;
+			}
+			case "terminal:detach": {
+				conn.terminalAttachments.get(message.session_id)?.();
+				conn.terminalAttachments.delete(message.session_id);
+				return;
+			}
+			case "terminal:input": {
+				if (!manager.write(message.session_id, message.data)) {
+					terminalError(conn, "not_running", "terminal session is not running", {
+						session_id: message.session_id,
+					});
+				}
+				return;
+			}
+			case "terminal:resize": {
+				if (!manager.resize(message.session_id, message.cols, message.rows)) {
+					terminalError(conn, "not_found", "no such terminal session", {
+						session_id: message.session_id,
+					});
+				}
+				return;
+			}
+			case "terminal:close": {
+				const id = message.session_id;
+				conn.terminalAttachments.get(id)?.();
+				conn.terminalAttachments.delete(id);
+				void manager.close(id).then((closed) => {
+					if (closed) sendTerminal(conn, { type: "terminal:closed", session_id: id });
+					else terminalError(conn, "not_found", "no such terminal session", { session_id: id });
+				});
+				return;
+			}
+		}
+	}
+
 	/**
 	 * Reap a connection's in-flight client tool calls and drop its session
 	 * affinity, then forget it. Shared by the WS `close` handler (socket
@@ -2307,6 +2463,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 */
 	function closeConnection(ws: ServerWebSocket<unknown>): void {
 		const conn = clients.get(ws);
+		if (conn) {
+			// Terminal sessions outlive the socket; only this connection's listeners go.
+			for (const detach of conn.terminalAttachments.values()) detach();
+			conn.terminalAttachments.clear();
+		}
 		if (conn && db && siteId) {
 			// A closing connection can never return results for the client tool
 			// calls it was handling. Resolve them to a terminal 'expired' state
@@ -2365,6 +2526,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				workspaceThreads: new Set(),
 				pendingWorkspaceThreads: new Map(),
 				satelliteMeta: {},
+				terminalAttachments: new Map(),
 			};
 			clients.set(ws, conn);
 			// Advertise optional session:configure fields this daemon understands.
@@ -2446,6 +2608,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						reconcileWorkspaceSessions();
 						break;
 					}
+					case "terminal:create":
+					case "terminal:list":
+					case "terminal:attach":
+					case "terminal:detach":
+					case "terminal:input":
+					case "terminal:resize":
+					case "terminal:close": {
+						handleTerminalMessage(conn, message);
+						break;
+					}
 					case "ping": {
 						// Heartbeat. lastSeenAt was already bumped above; flag that this
 						// connection heartbeats so the liveness sweep is allowed to act on
@@ -2493,6 +2665,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("llm:fallback", handleLlmFallback);
 			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);
 			eventBus.off("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
+			stopTerminalListBroadcast();
+			for (const conn of clients.values()) {
+				for (const detach of conn.terminalAttachments.values()) detach();
+				conn.terminalAttachments.clear();
+			}
 			clients.clear();
 			dispatchedEntryIds.clear();
 			queuedTraceCarriers.clear();

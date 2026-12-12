@@ -29,8 +29,11 @@ export {
 } from "./unkernel/distro";
 export {
 	checkUnkernelSupport,
+	clampPtySize,
 	createUnkernelExecutor,
 	sameUnkernelNetworkPolicy,
+	spawnGuestPty,
+	UNKERNEL_PTY_TERM,
 	type UnkernelExecOptions,
 	type UnkernelExecResult,
 	type UnkernelExecutor,
@@ -38,6 +41,8 @@ export {
 	type UnkernelHostAllowlist,
 	type UnkernelInternalRoute,
 	type UnkernelNetworkPolicy,
+	type UnkernelPty,
+	type UnkernelPtyOptions,
 	type UnkernelSpawnOptions,
 	type UnkernelSubprocess,
 	type UnkernelSubprocessEnd,
@@ -51,6 +56,13 @@ export {
 	type HostCommandLimits,
 	isValidHostCommandName,
 } from "./unkernel/host-commands";
+export {
+	createUnkernelPtySession,
+	type PtyGuestFs,
+	type PtyKernelModule,
+	type UnkernelPtySession,
+	type UnkernelPtySessionOptions,
+} from "./unkernel/pty-session";
 export {
 	createReadOnlyFsMount,
 	type ReadOnlyFsMountOptions,

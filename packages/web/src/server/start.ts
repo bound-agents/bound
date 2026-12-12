@@ -7,6 +7,7 @@ import { createWebApp } from "./index";
 import type { EmitToolCancel, HandleMessageTracker } from "./lib/handler-types";
 import { hasLoopbackHostHeader, isLoopbackHost } from "./lib/loopback";
 import { instrumentSyncWebSocketHandlers } from "./sync-websocket-lifecycle.js";
+import type { TerminalSessionManager } from "./terminal-sessions";
 import { handleWebhookRequest, MAX_WEBHOOK_BODY_BYTES } from "./webhook-handler.js";
 import type { ConnectionRegistry } from "./websocket";
 import { createWebSocketHandler } from "./websocket";
@@ -25,6 +26,8 @@ export type WebServerConfig = Omit<WebAppConfig, "modelsConfig" | "emitToolCance
 	handleMessageTracker?: HandleMessageTracker;
 	/** Per-connection cap on in-flight aux client tool calls (#315). */
 	maxInflightClientToolsPerSession?: number;
+	/** Daemon-owned terminal tabs (#613), served over `/ws`; closed on stop. */
+	terminalSessions?: TerminalSessionManager | null;
 };
 
 export interface SyncServerConfig extends SyncAppConfig {
@@ -85,6 +88,7 @@ export async function createWebServer(
 		logger,
 		handleMessageTracker: config.handleMessageTracker,
 		maxInflightClientToolsPerSession: config.maxInflightClientToolsPerSession,
+		terminalSessions: config.terminalSessions ?? null,
 	});
 	// Elicitations (#525) queue only while a WS client can answer them.
 	config.mcpElicitations?.setInteractiveSurfaceProbe(wsHandler.hasThreadSubscribers);
@@ -95,6 +99,7 @@ export async function createWebServer(
 		models,
 		handleMessageTracker: _tracker,
 		maxInflightClientToolsPerSession: _maxInflight,
+		terminalSessions,
 		...shared
 	} = config;
 	const app = await createWebApp(db, eventBus, {
@@ -182,6 +187,7 @@ export async function createWebServer(
 			if (livenessInterval) clearInterval(livenessInterval);
 			if (workspaceInterval) clearInterval(workspaceInterval);
 			wsHandler.cleanup();
+			await terminalSessions?.closeAll();
 			if (server) {
 				server.stop(true);
 				server = null;

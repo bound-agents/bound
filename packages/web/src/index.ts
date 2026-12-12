@@ -33,4 +33,9 @@ export {
 	type WebServer,
 	type WebServerConfig,
 } from "./server/start";
+export {
+	type TerminalBackend,
+	TerminalSessionManager,
+	type TerminalSpawner,
+} from "./server/terminal-sessions";
 export { createWebSocketHandler, type WebSocketConfig } from "./server/websocket";

@@ -897,6 +897,17 @@ export interface ToolCancelEvent {
  */
 export type ConnectionState = "connecting" | "connected" | "disconnected";
 
+/** A daemon-owned terminal tab (#613). */
+export interface TerminalSessionInfo {
+	id: string;
+	title: string;
+	cols: number;
+	rows: number;
+	created_at: string;
+	status: "running" | "exited";
+	exit_code: number | null;
+}
+
 export interface BoundClientEvents {
 	"message:created": (msg: Message) => void;
 	"task:updated": (data: { taskId: string; status: string }) => void;
@@ -967,6 +978,35 @@ export interface BoundClientEvents {
 	"workspace:thread_bound": (event: { type: string; thread_id: string }) => void;
 	/** A thread's workspace binding went away (unbound, rebound, or thread deleted). */
 	"workspace:thread_unbound": (event: { type: string; thread_id: string }) => void;
+	/** The daemon's terminal sessions (#613): a `terminal:list` reply or a list change. */
+	"terminal:sessions": (event: { type: string; sessions: TerminalSessionInfo[] }) => void;
+	/** A `terminal:create` succeeded; `request_id` echoes the request. */
+	"terminal:created": (event: {
+		type: string;
+		session: TerminalSessionInfo;
+		request_id?: string;
+	}) => void;
+	/** Attached to a session: `replay` is its scrollback, oldest first. */
+	"terminal:attached": (event: {
+		type: string;
+		session: TerminalSessionInfo;
+		replay: string;
+	}) => void;
+	"terminal:output": (event: { type: string; session_id: string; data: string }) => void;
+	/** The session's shell ended; the session stays listed until closed. */
+	"terminal:exit": (event: {
+		type: string;
+		session_id: string;
+		session: TerminalSessionInfo;
+	}) => void;
+	"terminal:closed": (event: { type: string; session_id: string }) => void;
+	"terminal:error": (event: {
+		type: string;
+		code: string;
+		message: string;
+		session_id?: string;
+		request_id?: string;
+	}) => void;
 	error: (err: Event | Error | { code: string; message: string }) => void;
 	open: () => void;
 	close: () => void;

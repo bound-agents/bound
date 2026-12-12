@@ -2,6 +2,7 @@
 	import type { Component } from "svelte";
 	import { onMount } from "svelte";
 	import LoadingState from "./components/LoadingState.svelte";
+	import TerminalDrawer from "./components/TerminalDrawer.svelte";
 	import TopBar from "./components/TopBar.svelte";
 	import { isUnderRoute, parseLineRoute, routeSection } from "./lib/route-utils";
 	import SystemMap from "./views/SystemMap.svelte";
@@ -76,6 +77,9 @@
 	}
 
 	let route = $state(currentRoute());
+	// App-shell terminal drawer (#613): survives view changes; tabs reattach after refresh.
+	let terminalOpen = $state(false);
+	let terminalCount = $state(0);
 
 	onMount(() => {
 		window.addEventListener("hashchange", () => {
@@ -208,6 +212,20 @@
 			{/if}
 		</div>
 	</main>
+	<TerminalDrawer bind:open={terminalOpen} bind:count={terminalCount} />
+	<footer class="ribbon">
+		<button
+			type="button"
+			class="ribbon-toggle"
+			class:active={terminalOpen}
+			aria-expanded={terminalOpen}
+			onclick={() => (terminalOpen = !terminalOpen)}
+		>
+			<span class="ribbon-mark" aria-hidden="true">&gt;_</span>
+			Terminal
+			{#if terminalCount > 0}<span class="ribbon-count tnum">{terminalCount}</span>{/if}
+		</button>
+	</footer>
 </div>
 
 <style>
@@ -481,6 +499,50 @@
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
+	}
+
+	.ribbon {
+		flex-shrink: 0;
+		display: flex;
+		align-items: stretch;
+		border-top: 1px solid var(--ink);
+		background: var(--paper);
+		padding-bottom: env(safe-area-inset-bottom);
+		position: relative;
+		z-index: 3;
+	}
+	.ribbon-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		border: none;
+		border-right: 1px solid var(--rule-soft);
+		background: none;
+		padding: 4px 14px;
+		font-size: 11px;
+		font-weight: 600;
+		letter-spacing: 0.16em;
+		text-transform: uppercase;
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+	.ribbon-toggle.active {
+		background: var(--ink);
+		color: var(--paper);
+	}
+	.ribbon-mark {
+		font-family: var(--font-mono);
+		letter-spacing: 0;
+		color: var(--accent);
+	}
+	.ribbon-count {
+		min-width: 18px;
+		padding: 0 5px;
+		border-radius: 9px;
+		background: var(--accent);
+		color: var(--paper);
+		letter-spacing: 0;
+		text-align: center;
 	}
 
 	.view-transition {

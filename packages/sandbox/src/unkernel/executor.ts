@@ -388,6 +388,140 @@ export interface UnkernelSubprocess {
 	readonly ended: Promise<UnkernelSubprocessEnd>;
 }
 
+/** TERM every interactive guest pty runs with. */
+export const UNKERNEL_PTY_TERM = "xterm-256color";
+const UNKERNEL_PTY_MAX_COLS = 1000;
+const UNKERNEL_PTY_MAX_ROWS = 500;
+
+/** What {@link spawnGuestPty} takes. */
+export interface UnkernelPtyOptions {
+	/** Working directory in the guest. Default `/home/user`. */
+	cwd?: string;
+	/** Extra environment, applied over the guest defaults (TERM included). */
+	env?: Record<string, string>;
+	/** Window size. Default 80 by 24; bounded to [1, 1000] x [1, 500]. */
+	cols?: number;
+	rows?: number;
+	/** Guest user; distro images default to `user`. */
+	user?: string;
+	/** Cancels a spawn that has not started yet. */
+	signal?: AbortSignal;
+}
+
+/**
+ * A guest program on its own pty (unkernel `KernelHandle.spawn()` with
+ * `pty: true`). `output` is a pull stream: keep reading it, or the guest
+ * program blocks once the vsock window fills.
+ */
+export interface UnkernelPty {
+	readonly pid: number;
+	/** The size last set (spawn, then `resize()`). */
+	readonly cols: number;
+	readonly rows: number;
+	/** What the pty prints. */
+	readonly output: ReadableStream<Uint8Array>;
+	/** Type into the pty (strings are UTF-8). */
+	write(data: Uint8Array | string): Promise<void>;
+	/** Set the window size; the foreground process gets SIGWINCH. */
+	resize(cols: number, rows: number): void;
+	/** Send a signal (default SIGHUP). */
+	kill(signal?: string): void;
+	/** Hang up the session. */
+	close(): Promise<void>;
+	readonly ended: Promise<UnkernelSubprocessEnd>;
+}
+
+/** The slice of unkernel's `Pty` the PTY API drives. */
+interface GuestPty {
+	readonly pid: number;
+	readonly cols: number;
+	readonly rows: number;
+	readonly output: ReadableStream<Uint8Array>;
+	write(data: Uint8Array | string): Promise<void>;
+	resize(cols: number, rows: number): void;
+	kill(signal?: string): void;
+	close(): Promise<void>;
+	readonly ended: Promise<{ type: string; code?: number; signal?: number }>;
+}
+
+/** `KernelHandle.spawn` with `pty: true`. */
+export interface GuestPtySpawner {
+	spawn(
+		file: string | undefined,
+		args: readonly string[] | undefined,
+		opts: {
+			pty: true;
+			cols: number;
+			rows: number;
+			term: string;
+			cwd?: string;
+			env?: Record<string, string>;
+			signal?: AbortSignal;
+			user?: string;
+		},
+	): Promise<GuestPty>;
+}
+
+/** Clamp a window size to integers the guest's `struct winsize` accepts. */
+export function clampPtySize(cols: number, rows: number): { cols: number; rows: number } {
+	const clamp = (value: number, max: number, fallback: number): number =>
+		Number.isFinite(value) ? Math.min(max, Math.max(1, Math.trunc(value))) : fallback;
+	return {
+		cols: clamp(cols, UNKERNEL_PTY_MAX_COLS, 80),
+		rows: clamp(rows, UNKERNEL_PTY_MAX_ROWS, 24),
+	};
+}
+
+/**
+ * Start `file` (or the guest user's login shell when undefined) on a new pty
+ * in `vm`, with TERM {@link UNKERNEL_PTY_TERM}. The pipe-based
+ * {@link UnkernelExecutor.spawn} is unaffected; this is the explicit PTY
+ * lifecycle API interactive terminals use.
+ */
+export async function spawnGuestPty(
+	vm: GuestPtySpawner,
+	file: string | undefined,
+	args: readonly string[] | undefined,
+	options: UnkernelPtyOptions = {},
+): Promise<UnkernelPty> {
+	const size = clampPtySize(options.cols ?? 80, options.rows ?? 24);
+	const raw = await vm.spawn(file, args, {
+		pty: true,
+		...size,
+		term: UNKERNEL_PTY_TERM,
+		cwd: options.cwd ?? "/home/user",
+		...(options.env && { env: options.env }),
+		...(options.signal && { signal: options.signal }),
+		...(options.user && { user: options.user }),
+	});
+	const ended = raw.ended.then(toSubprocessEnd, (error: unknown) => ({
+		kind: "lost" as const,
+		exitCode: null,
+		message: errorMessage(error),
+	}));
+	let current = { cols: raw.cols ?? size.cols, rows: raw.rows ?? size.rows };
+	return {
+		pid: raw.pid,
+		get cols() {
+			return current.cols;
+		},
+		get rows() {
+			return current.rows;
+		},
+		output: raw.output,
+		write: (data) => raw.write(data),
+		resize: (cols, rows) => {
+			const next = clampPtySize(cols, rows);
+			if (next.cols === current.cols && next.rows === current.rows) return;
+			current = next;
+			raw.resize(next.cols, next.rows);
+		},
+		kill: (signal) => raw.kill(signal),
+		close: () => raw.close(),
+		ended,
+	};
+}
+
 /** The slice of unkernel's `Subprocess` the executor drives. */
 interface GuestSubprocess {
 	readonly pid: number;
