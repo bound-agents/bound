@@ -153,8 +153,17 @@ class TestClient {
 		this.ws.send(JSON.stringify(frame));
 	}
 
+	async subscribe(threadId: string): Promise<void> {
+		const before = this.frames.length;
+		this.send({ type: "thread:subscribe", thread_id: threadId });
+		await this.waitFor(
+			(f, i) => i >= before && f.type === "background:count" && f.thread_id === threadId,
+			`subscribe seed for ${threadId}`,
+		);
+	}
+
 	async waitFor(
-		predicate: (f: Frame) => boolean,
+		predicate: (f: Frame, index: number) => boolean,
 		description: string,
 		timeoutMs = 2000,
 	): Promise<Frame> {
@@ -210,9 +219,8 @@ describe("websocket real-server protocol", () => {
 		seedThread(srv.db, "thread-1");
 		const subscribed = await connect();
 		const other = await connect();
-		subscribed.send({ type: "thread:subscribe", thread_id: "thread-1" });
-		other.send({ type: "thread:subscribe", thread_id: "thread-2" });
-		await Bun.sleep(10);
+		await subscribed.subscribe("thread-1");
+		await other.subscribe("thread-2");
 
 		srv.eventBus.emit("message:created", {
 			message: { id: "m1", content: "hi", role: "user" },
@@ -479,8 +487,7 @@ describe("websocket real-server protocol", () => {
 	it("silently discards a late tool:result for an expired (canceled) call", async () => {
 		seedThread(srv.db, "thread-expired");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-expired" });
-		await Bun.sleep(10);
+		await c.subscribe("thread-expired");
 
 		// Seed an expired client_tool_call row directly: cancellation marks the
 		// dispatch 'expired', and a result arriving after that is accepted but
@@ -516,8 +523,7 @@ describe("websocket real-server protocol", () => {
 	it("keeps the aux's single result when the call expires between lookup and persist (#278)", async () => {
 		seedThread(srv.db, "thread-race");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-race" });
-		await Bun.sleep(10);
+		await c.subscribe("thread-race");
 		const entryId = enqueueClientToolCall(
 			srv.db,
 			"thread-race",
@@ -927,9 +933,8 @@ describe("websocket real-server protocol", () => {
 		seedThread(srv.db, "thread-alert");
 		const subscribed = await connect();
 		const other = await connect();
-		subscribed.send({ type: "thread:subscribe", thread_id: "thread-alert" });
-		other.send({ type: "thread:subscribe", thread_id: "thread-other" });
-		await Bun.sleep(10);
+		await subscribed.subscribe("thread-alert");
+		await other.subscribe("thread-other");
 
 		srv.eventBus.emit("alert:created", {
 			message: { id: "a1", content: "heads up", role: "assistant" } as never,
@@ -960,9 +965,8 @@ describe("websocket real-server protocol", () => {
 		seedThread(srv.db, "thread-stream");
 		const subscribed = await connect();
 		const other = await connect();
-		subscribed.send({ type: "thread:subscribe", thread_id: "thread-stream" });
-		other.send({ type: "thread:subscribe", thread_id: "thread-stream-2" });
-		await Bun.sleep(10);
+		await subscribed.subscribe("thread-stream");
+		await other.subscribe("thread-stream-2");
 
 		srv.eventBus.emit("stream:chunk", {
 			thread_id: "thread-stream",
@@ -1250,9 +1254,8 @@ describe("websocket real-server protocol", () => {
 		seedThread(srv.db, "thread-parent");
 		const subscribed = await connect();
 		const other = await connect();
-		subscribed.send({ type: "thread:subscribe", thread_id: "thread-parent" });
-		other.send({ type: "thread:subscribe", thread_id: "thread-elsewhere" });
-		await Bun.sleep(10);
+		await subscribed.subscribe("thread-parent");
+		await other.subscribe("thread-elsewhere");
 
 		srv.eventBus.emit("aux:started", {
 			parent_thread_id: "thread-parent",
