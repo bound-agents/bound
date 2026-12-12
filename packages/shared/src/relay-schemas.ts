@@ -523,6 +523,9 @@ export const wsStreamChunkSchema = z.discriminatedUnion("type", [
 	z.object({ type: z.literal("tool_use_start"), id: z.string(), name: z.string() }),
 	z.object({ type: z.literal("tool_use_args"), id: z.string(), partial_json: z.string() }),
 	z.object({ type: z.literal("tool_use_end"), id: z.string() }),
+	// A precommitted (#604/#622) call finished while the turn may still be
+	// streaming; its tool_result row persists when the round settles.
+	z.object({ type: z.literal("tool_use_complete"), id: z.string(), is_error: z.boolean() }),
 	z.object({
 		type: z.literal("done"),
 		usage: z.object({

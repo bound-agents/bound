@@ -1513,9 +1513,56 @@ export abstract class ModularAgentLoop {
 		return Promise.reject(new Error("tool precommit not supported by this loop"));
 	}
 
-	/** True when a precommitted value needs post-stream handling before the next call may start. */
+	/** True when a precommitted value means no further call of this attempt may be accepted or started. */
 	protected haltToolPrecommitAfter(_value: unknown): boolean {
 		return false;
+	}
+
+	/**
+	 * For a call isToolCallPrecommittable refused: true when it has no side
+	 * effects either, so later eligible calls may still precommit past it (and
+	 * run before it). The default keeps the prefix rule.
+	 */
+	protected isToolCallPrecommitReorderable(
+		_call: ParsedToolCall,
+		_frame: PreparedLoopFrame,
+	): boolean {
+		return false;
+	}
+
+	/**
+	 * Whether a settled precommitted value is a finished tool result (as opposed
+	 * to a request the round still has to wait on, like a relay or client
+	 * dispatch), and whether it is an error. Drives the mid-stream
+	 * `tool_use_complete` chunk.
+	 */
+	protected describePrecommittedToolResult(_value: unknown): {
+		complete: boolean;
+		isError: boolean;
+	} {
+		return { complete: true, isError: false };
+	}
+
+	/**
+	 * Surface a precommitted call that finished while the model may still be
+	 * streaming siblings, so chat surfaces can mark it complete before the
+	 * round persists its tool_result.
+	 */
+	protected onPrecommittedToolCallSettled(
+		call: ParsedToolCall,
+		outcome: ToolPrecommitOutcome,
+	): void {
+		if (outcome.status === "skipped") return;
+		const described =
+			outcome.status === "failed"
+				? { complete: true, isError: true }
+				: this.describePrecommittedToolResult(outcome.value);
+		if (!described.complete) return;
+		this.loopConfig.onStreamChunk?.({
+			type: "tool_use_complete",
+			id: call.id,
+			is_error: described.isError,
+		});
 	}
 
 	/**
@@ -1541,6 +1588,7 @@ export abstract class ModularAgentLoop {
 		const turnContext = context.active();
 		return new ToolCallPrecommitter({
 			eligible: (call) => this.isToolCallPrecommittable(call, frame),
+			commutes: (call) => this.isToolCallPrecommitReorderable(call, frame),
 			start: (call) => {
 				this.toolPrecommitPhase ??= context.with(turnContext, () =>
 					openLoopPhase("loop.tool_execute"),
@@ -1549,6 +1597,17 @@ export abstract class ModularAgentLoop {
 			},
 			canStart: () => !this.shouldAbort(),
 			haltAfter: (value) => this.haltToolPrecommitAfter(value),
+			onSettled: (call, outcome) => {
+				try {
+					this.onPrecommittedToolCallSettled(call, outcome);
+				} catch (error) {
+					this.runtime.logger.warn("[loop] Failed to surface precommitted tool completion", {
+						tool: call.name,
+						callId: call.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			},
 		});
 	}
 

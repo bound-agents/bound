@@ -179,13 +179,17 @@ export function createToolRegistry(
 		registerTool(name, tool);
 	}
 
-	// 5. Register built-in file tools
+	// 5. Register built-in file tools. Their static annotations (bms_read and
+	// the other VFS readers are readOnly) must survive: resolveToolAnnotations
+	// reads them for relay retries and stream-time precommit (#622).
 	if (builtInTools) {
 		for (const [name, tool] of builtInTools.entries()) {
 			registerTool(name, {
 				kind: "builtin",
 				toolDefinition: tool.toolDefinition,
 				execute: tool.execute,
+				...(tool.readOnly !== undefined ? { readOnly: tool.readOnly } : {}),
+				...(tool.idempotent !== undefined ? { idempotent: tool.idempotent } : {}),
 			});
 		}
 	}

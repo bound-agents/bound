@@ -130,13 +130,20 @@ const isRelay = (value: unknown): value is RelayMarker =>
 class PrecommitProbe extends ModularAgentLoop {
 	readonly persisted: Persisted[] = [];
 	readonly executed: string[] = [];
+	/** `id@writesCompletedBeforeStart` for every execution. */
+	readonly epochs: string[] = [];
 	/** Ids of every executed side-effecting (`write`) call, in order. */
 	readonly writes: string[] = [];
+	/** Executions that overlapped a side-effecting call. */
 	readonly overlaps: string[] = [];
 	/** `name:id` of every precommit start, and of every start a round claimed. */
 	readonly precommitLog: string[] = [];
-	readonly claimedLog: string[] = [];
+	readonly precommitEpochs: string[] = [];
+	readonly claimedIndexes = new Set<number>();
+	readonly completedChunks: string[] = [];
 	active = 0;
+	activeWrites = 0;
+	writesDone = 0;
 	precommitStarts = 0;
 	private refused = false;
 	private pendingRefusalRetry = false;
@@ -227,20 +234,25 @@ class PrecommitProbe extends ModularAgentLoop {
 
 	/** Precommitted starts no round claimed: they have no persisted tool_result. */
 	unclaimed(): string[] {
-		const remaining = [...this.claimedLog];
-		return this.precommitLog.filter((entry) => {
-			const index = remaining.indexOf(entry);
-			if (index === -1) return true;
-			remaining.splice(index, 1);
-			return false;
-		});
+		return this.unclaimedIndexes().map((index) => this.precommitLog[index] as string);
+	}
+
+	unclaimedEpochs(): string[] {
+		return this.unclaimedIndexes().map((index) => this.precommitEpochs[index] as string);
+	}
+
+	private unclaimedIndexes(): number[] {
+		return this.precommitLog.flatMap((_, index) => (this.claimedIndexes.has(index) ? [] : [index]));
 	}
 
 	private async dispatch(call: ParsedToolCall): Promise<unknown> {
-		if (this.active > 0) this.overlaps.push(call.id);
+		const isWrite = call.name === "write";
+		if (this.activeWrites > 0 || (isWrite && this.active > 0)) this.overlaps.push(call.id);
 		this.active++;
+		if (isWrite) this.activeWrites++;
 		this.executed.push(call.id);
-		if (call.name === "write") this.writes.push(call.id);
+		this.epochs.push(`${call.id}@${this.writesDone}`);
+		if (isWrite) this.writes.push(call.id);
 		try {
 			if (call.name === "slow") await macrotask();
 			else await Promise.resolve();
@@ -252,6 +264,10 @@ class PrecommitProbe extends ModularAgentLoop {
 			};
 		} finally {
 			this.active--;
+			if (isWrite) {
+				this.activeWrites--;
+				this.writesDone++;
+			}
 		}
 	}
 
@@ -259,14 +275,25 @@ class PrecommitProbe extends ModularAgentLoop {
 		return this.precommit && call.name !== "client" && call.name !== "write";
 	}
 
+	/** `client` stands in for a read-only call the host refuses (e.g. backgrounded). */
+	protected override isToolCallPrecommitReorderable(call: ParsedToolCall): boolean {
+		return call.name === "client";
+	}
+
 	protected override startPrecommittedToolCall(call: ParsedToolCall): Promise<unknown> {
 		this.precommitStarts++;
 		this.precommitLog.push(`${call.name}:${call.id}`);
+		this.precommitEpochs.push(`${call.id}@${this.writesDone}`);
 		return this.dispatch(call);
 	}
 
 	protected override haltToolPrecommitAfter(value: unknown): boolean {
 		return isRelay(value);
+	}
+
+	protected override describePrecommittedToolResult(value: unknown) {
+		if (isRelay(value)) return { complete: false, isError: false };
+		return { complete: true, isError: (value as { exitCode: number }).exitCode !== 0 };
 	}
 
 	protected async executeToolRoundTrip(parsed: ParsedResponse): Promise<LoopToolExecutionBatch> {
@@ -281,7 +308,14 @@ class PrecommitProbe extends ModularAgentLoop {
 			try {
 				const outcome = precommitted ? await precommitted : undefined;
 				if (outcome && outcome.status !== "skipped") {
-					this.claimedLog.push(`${toolCall.name}:${toolCall.id}`);
+					// The claimed start is this attempt's: the latest unclaimed one.
+					const key = `${toolCall.name}:${toolCall.id}`;
+					for (let index = this.precommitLog.length - 1; index >= 0; index--) {
+						if (this.precommitLog[index] === key && !this.claimedIndexes.has(index)) {
+							this.claimedIndexes.add(index);
+							break;
+						}
+					}
 				}
 				if (outcome?.status === "failed") throw outcome.error;
 				let value = outcome?.status === "executed" ? outcome.value : await this.dispatch(toolCall);
@@ -419,7 +453,7 @@ const scenarioArb = fc
 		disruptTurn: raw.disruptTurn,
 	}));
 
-it("precommit persists the same transcript and executes tools in the same sequential order", async () => {
+it("precommit persists the same transcript and preserves every side effect's order", async () => {
 	await fc.assert(
 		fc.asyncProperty(scenarioArb, async (scenario) => {
 			const reference = await runProbe(scenario, false);
@@ -430,7 +464,8 @@ it("precommit persists the same transcript and executes tools in the same sequen
 			expectWellFormed(subject.loop.persisted);
 			expect(subject.result.outcome).toBe(reference.result.outcome);
 
-			// Tools never overlap, and nothing runs after run() resolves.
+			// Read-only calls may run concurrently, but nothing ever overlaps a
+			// side-effecting call, and nothing runs after run() resolves.
 			expect(subject.loop.overlaps).toEqual([]);
 			expect(subject.activeAtReturn).toBe(0);
 			expect(subject.loop.executed.length).toBe(subject.executedAtReturn);
@@ -438,7 +473,7 @@ it("precommit persists the same transcript and executes tools in the same sequen
 			// Invariant #7 under precommit: a side-effecting call runs exactly as
 			// often, in the same order, as without precommit, and every run of it
 			// has a persisted tool_result. Only replay-safe calls may run without a
-			// round (abort, stream error, refusal retry).
+			// round (abort, stream error, refusal retry, parser-dropped draft).
 			expect(subject.loop.writes).toEqual(reference.loop.writes);
 			const persistedWrites = subject.loop.persisted.filter(
 				(row) => row.kind === "tool_result" && row.content.startsWith("ok:write:"),
@@ -448,37 +483,35 @@ it("precommit persists the same transcript and executes tools in the same sequen
 				expect(entry.startsWith("write:")).toBe(false);
 			}
 
+			// Every execution sees the same number of completed writes as its
+			// sequential counterpart: a read never overtakes, nor trails, a write
+			// relative to the reference. Unclaimed precommits are the only extras.
+			const sorted = (values: string[]) => [...values].sort();
+			expect(sorted(subject.loop.epochs)).toEqual(
+				sorted([...reference.loop.epochs, ...subject.loop.unclaimedEpochs()]),
+			);
+			const extra = subject.loop.executed.length - reference.loop.executed.length;
+			expect(extra).toBe(subject.loop.unclaimed().length);
+
 			const disrupted =
 				scenario.disruptTurn <= scenario.repeat &&
 				(scenario.abortAt !== null || scenario.errorAt !== null || scenario.refuse);
 			if (!disrupted) {
-				// Same executions, same order, each exactly once per round.
-				expect(subject.loop.executed).toEqual(reference.loop.executed);
-				expect(subject.loop.unclaimed()).toEqual([]);
-				return;
+				// Without a disruption the only unclaimed precommit is an empty
+				// `{}` draft the parser dropped in favour of a later same-name call.
+				const parsedIds = new Set(
+					deterministicParse(buildTurnChunks(scenario)).toolCalls.map((c) => c.id),
+				);
+				for (const entry of subject.loop.unclaimed()) {
+					const id = entry.slice(entry.indexOf(":") + 1);
+					const spec = scenario.calls[Number(id.replace("call-", ""))];
+					expect(parsedIds.has(id) && spec?.args !== "empty").toBe(false);
+				}
 			}
-			if (scenario.refuse) {
-				// The refused attempt may have run a read-only prefix before its
-				// `done`; the substitute's round then runs every call again.
-				const extra = subject.loop.executed.length - reference.loop.executed.length;
-				expect(extra).toBe(subject.loop.unclaimed().length);
-				return;
-			}
-			// A disrupted turn may have started a prefix of its calls before the
-			// stream died; the reference ran none of them. No other divergence.
-			const extra = subject.loop.executed.length - reference.loop.executed.length;
-			expect(extra).toBeGreaterThanOrEqual(0);
-			const refLog = reference.loop.executed;
-			const turnIds = deterministicParse(buildTurnChunks(scenario)).toolCalls.map((c) => c.id);
-			const roundsBefore = refLog.length;
-			expect(subject.loop.executed.slice(0, roundsBefore)).toEqual(refLog);
-			const tail = subject.loop.executed.slice(roundsBefore);
-			expect(tail).toEqual(turnIds.slice(0, tail.length));
-			expect(subject.loop.unclaimed().length).toBe(tail.length);
 		}),
-		{ numRuns: 100 },
+		{ numRuns: 150 },
 	);
-}, 120_000);
+}, 180_000);
 
 it("precommit starts a call while the rest of the turn is still streaming", async () => {
 	const scenario: Scenario = {
@@ -606,25 +639,37 @@ const doneUsage = {
 	estimated: false,
 };
 
-it("a refused attempt's done halts precommit: queued calls never start", async () => {
+it("a refused attempt's done halts precommit: accepted calls never start", async () => {
+	const { precommitter, started, release, twoCalls } = precommitterWithGate();
+	for (const chunk of twoCalls) precommitter.observe(chunk);
+	// The refusal lands in the same delivery: neither call has started yet.
+	precommitter.observe({ type: "done", usage: doneUsage, finish_reason: "content-filter" });
+	release();
+	expect(await precommitter.close()).toEqual([]);
+	expect(started).toEqual([]);
+});
+
+it("a refusal after concurrent starts reports every started call unclaimed", async () => {
 	const { precommitter, started, release, twoCalls } = precommitterWithGate();
 	for (const chunk of twoCalls) precommitter.observe(chunk);
 	await macrotask();
 	precommitter.observe({ type: "done", usage: doneUsage, finish_reason: "content-filter" });
 	release();
-	// x started before the refusal was known and is reported unclaimed; y never ran.
-	expect((await precommitter.close()).map((call) => call.id)).toEqual(["x"]);
-	expect(started).toEqual(["x"]);
+	expect((await precommitter.close()).map((call) => call.id)).toEqual(["x", "y"]);
+	expect(started).toEqual(["x", "y"]);
 });
 
-it("a provider error chunk or halt() stops queued calls from starting", async () => {
+it("a provider error chunk or halt() stops accepted calls from starting", async () => {
 	for (const stop of ["error", "halt"] as const) {
 		const { precommitter, started, release, twoCalls } = precommitterWithGate();
-		for (const chunk of twoCalls) precommitter.observe(chunk);
+		const [first, second, end, ...rest] = twoCalls;
+		for (const chunk of [first, second, end]) if (chunk) precommitter.observe(chunk);
 		await macrotask();
+		for (const chunk of rest) precommitter.observe(chunk);
 		if (stop === "error") precommitter.observe({ type: "error", error: "boom" });
 		else precommitter.halt();
 		release();
+		// x started before the stop and is reported unclaimed; y never ran.
 		expect((await precommitter.close()).map((call) => call.id)).toEqual(["x"]);
 		expect(started).toEqual(["x"]);
 	}
@@ -638,9 +683,165 @@ it("a normal done keeps queued calls running", async () => {
 	release();
 	const [x, y] = parseResponseChunks(twoCalls).toolCalls;
 	if (!x || !y) throw new Error("expected two calls");
-	// The round claims both before the turn closes; y starts once x settles.
+	// The round claims both before the turn closes; both ran concurrently.
 	expect(await precommitter.take(x)).toEqual({ status: "executed", value: "x" });
 	expect(await precommitter.take(y)).toEqual({ status: "executed", value: "y" });
 	expect(await precommitter.close()).toEqual([]);
 	expect(started).toEqual(["x", "y"]);
+});
+
+it("eligible calls run concurrently instead of serializing", async () => {
+	const { precommitter, started, release, twoCalls } = precommitterWithGate();
+	for (const chunk of twoCalls) precommitter.observe(chunk);
+	await macrotask();
+	// x is still blocked on the gate, yet y already started.
+	expect(started).toEqual(["x", "y"]);
+	release();
+	const [x, y] = parseResponseChunks(twoCalls).toolCalls;
+	if (!x || !y) throw new Error("expected two calls");
+	expect(await precommitter.take(y)).toEqual({ status: "executed", value: "y" });
+	expect(await precommitter.take(x)).toEqual({ status: "executed", value: "x" });
+});
+
+it("a commuting ineligible call does not stop later eligible calls", async () => {
+	const started: string[] = [];
+	const precommitter = new ToolCallPrecommitter({
+		eligible: (call) => call.name === "read",
+		commutes: (call) => call.name === "bg_read",
+		start: async (call) => {
+			started.push(call.id);
+			return call.id;
+		},
+		canStart: () => true,
+	});
+	const chunks: StreamChunk[] = [
+		{ type: "tool_use_start", id: "a", name: "read" },
+		{ type: "tool_use_args", id: "a", partial_json: '{"p":1}' },
+		{ type: "tool_use_end", id: "a" },
+		{ type: "tool_use_start", id: "b", name: "bg_read" },
+		{ type: "tool_use_args", id: "b", partial_json: '{"p":2}' },
+		{ type: "tool_use_end", id: "b" },
+		{ type: "tool_use_start", id: "bad", name: "read" },
+		{ type: "tool_use_args", id: "bad", partial_json: '{"p":' },
+		{ type: "tool_use_end", id: "bad" },
+		{ type: "tool_use_start", id: "c", name: "read" },
+		{ type: "tool_use_args", id: "c", partial_json: '{"p":3}' },
+		{ type: "tool_use_end", id: "c" },
+		{ type: "tool_use_start", id: "w", name: "write" },
+		{ type: "tool_use_args", id: "w", partial_json: '{"p":4}' },
+		{ type: "tool_use_end", id: "w" },
+		{ type: "tool_use_start", id: "d", name: "read" },
+		{ type: "tool_use_args", id: "d", partial_json: '{"p":5}' },
+		{ type: "tool_use_end", id: "d" },
+	];
+	for (const chunk of chunks) precommitter.observe(chunk);
+	await macrotask();
+	// b commutes and the invalid-JSON draft is never dispatched, so c still
+	// precommits; the write stops acceptance, so d never overtakes it.
+	expect(started).toEqual(["a", "c"]);
+	await precommitter.close();
+});
+
+it("zero-argument calls are eligible once tool_use_end confirms them", async () => {
+	const started: string[] = [];
+	const precommitter = new ToolCallPrecommitter({
+		eligible: () => true,
+		start: async (call) => {
+			started.push(`${call.name}:${call.argsJson}`);
+			return call.id;
+		},
+		canStart: () => true,
+	});
+	const chunks: StreamChunk[] = [
+		{ type: "tool_use_start", id: "c1", name: "clusterinfo" },
+		{ type: "tool_use_end", id: "c1" },
+		{ type: "tool_use_start", id: "c2", name: "discord_list_channels" },
+		{ type: "tool_use_args", id: "c2", partial_json: "{}" },
+		// c3 never ends in this attempt: an incomplete draft is never started.
+		{ type: "tool_use_start", id: "c3", name: "clusterinfo" },
+	];
+	for (const chunk of chunks) precommitter.observe(chunk);
+	await macrotask();
+	expect(started).toEqual(["clusterinfo:{}"]);
+	precommitter.observe({ type: "tool_use_end", id: "c2" });
+	await macrotask();
+	expect(started).toEqual(["clusterinfo:{}", "discord_list_channels:{}"]);
+	const parsed = parseResponseChunks([...chunks, { type: "tool_use_end", id: "c2" }]).toolCalls;
+	const [c1] = parsed;
+	if (!c1) throw new Error("expected a call");
+	expect(await precommitter.take(c1)).toEqual({ status: "executed", value: "c1" });
+	expect((await precommitter.close()).map((call) => call.id)).toEqual(["c2"]);
+});
+
+it("onSettled surfaces completion only while the attempt is live", async () => {
+	const settled: string[] = [];
+	let release: () => void = noop;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const precommitter = new ToolCallPrecommitter({
+		eligible: () => true,
+		start: async (call) => {
+			if (call.id === "slow") await gate;
+			if (call.id === "boom") throw new Error("boom");
+			return call.id;
+		},
+		canStart: () => true,
+		onSettled: (call, outcome) => settled.push(`${call.id}:${outcome.status}`),
+	});
+	const open = (id: string): StreamChunk[] => [
+		{ type: "tool_use_start", id, name: "read" },
+		{ type: "tool_use_args", id, partial_json: `{"id":"${id}"}` },
+		{ type: "tool_use_end", id },
+	];
+	for (const chunk of [...open("fast"), ...open("boom"), ...open("slow")]) {
+		precommitter.observe(chunk);
+	}
+	await macrotask();
+	expect(settled).toEqual(["fast:executed", "boom:failed"]);
+	// The stream errors before the slow call settles: no completion surfaces.
+	precommitter.observe({ type: "error", error: "stream died" });
+	release();
+	await precommitter.close();
+	expect(settled).toEqual(["fast:executed", "boom:failed"]);
+});
+
+it("precommit streams tool_use_complete for a finished call before the stream ends", async () => {
+	const scenario: Scenario = {
+		calls: [
+			{ name: "a", args: "value", value: 1, pieces: 1, reuseId: false },
+			{ name: "fail", args: "value", value: 2, pieces: 3, reuseId: false },
+			{ name: "relay", args: "value", value: 3, pieces: 1, reuseId: false },
+		],
+		schedule: [0],
+		text: false,
+		finish: "tool-calls",
+		repeat: 1,
+		maxDuplicate: 3,
+		maxTruncated: 3,
+		abortAt: null,
+		errorAt: null,
+		refuse: false,
+		disruptTurn: 1,
+	};
+	const chunks = buildTurnChunks(scenario);
+	const emitted: Array<{ chunk: unknown; atStreamed: number }> = [];
+	let streamed = 0;
+	const controller = new AbortController();
+	const loop = new PrecommitProbe(scenario, chunks, true, controller);
+	const watched = loop as unknown as {
+		loopConfig: { onStreamChunk?: (chunk: { type: string }) => void };
+	};
+	watched.loopConfig.onStreamChunk = (chunk) => {
+		if (chunk.type === "tool_use_complete") emitted.push({ chunk, atStreamed: streamed });
+		else streamed++;
+	};
+	await loop.run();
+	expect(emitted.map((e) => e.chunk)).toEqual([
+		{ type: "tool_use_complete", id: "call-0", is_error: false },
+		{ type: "tool_use_complete", id: "call-1", is_error: true },
+	]);
+	// call-0 completed while call-1's arguments were still streaming; the relay
+	// request is not a finished result and surfaces nothing.
+	expect(emitted[0]?.atStreamed).toBeLessThan(chunks.length);
 });

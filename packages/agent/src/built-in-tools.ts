@@ -22,6 +22,9 @@ type BuiltInToolResult = string | ContentBlock[];
 export interface BuiltInTool {
 	toolDefinition: ToolDefinition;
 	execute: (input: Record<string, unknown>) => Promise<BuiltInToolResult>;
+	/** No side effects: eligible for retry and stream-time precommit (#622). */
+	readOnly?: boolean;
+	idempotent?: boolean;
 }
 
 const MAX_LINES = 2000;
@@ -1015,12 +1018,17 @@ function createAstQueryTool(fs: IFileSystem): BuiltInTool {
 
 export function createBuiltInTools(fs: IFileSystem): Map<string, BuiltInTool> {
 	const map = new Map<string, BuiltInTool>();
-	map.set("bms_read", createReadTool(fs));
-	map.set("bms_read_structure", createReadStructureTool(fs));
+	const readOnly = (tool: BuiltInTool): BuiltInTool => ({
+		...tool,
+		readOnly: true,
+		idempotent: true,
+	});
+	map.set("bms_read", readOnly(createReadTool(fs)));
+	map.set("bms_read_structure", readOnly(createReadStructureTool(fs)));
 	map.set("bms_write", createWriteTool(fs));
 	map.set("bms_edit", createEditTool(fs));
-	map.set("bms_search", createSearchTool(fs));
-	map.set("bms_find_symbol", createFindSymbolTool(fs));
-	map.set("bms_ast_query", createAstQueryTool(fs));
+	map.set("bms_search", readOnly(createSearchTool(fs)));
+	map.set("bms_find_symbol", readOnly(createFindSymbolTool(fs)));
+	map.set("bms_ast_query", readOnly(createAstQueryTool(fs)));
 	return map;
 }

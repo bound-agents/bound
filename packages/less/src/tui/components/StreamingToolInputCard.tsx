@@ -46,7 +46,14 @@ export function streamingToolInputLabel(input: StreamingToolInput): string {
 	// Name, keys, and values all come from model-emitted JSON; a decoded
 	// "\u001b[2J" in any of them must not reach the terminal.
 	const name = stripTerminalControlSequences(displayToolName(input.name || "tool"));
-	return `${name} ${input.done ? "ready" : "writing arguments…"}`;
+	const state = input.completed
+		? input.completed.isError
+			? "failed"
+			: "completed"
+		: input.done
+			? "ready"
+			: "writing arguments…";
+	return `${name} ${state}`;
 }
 
 /**

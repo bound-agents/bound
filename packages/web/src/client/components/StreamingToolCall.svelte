@@ -31,6 +31,10 @@
 	const rawFallback = $derived(
 		fields.length === 0 ? tailPreview(input.partialArgs.trim(), MAX_VALUE_CHARS) : "",
 	);
+	function streamingToolStateLabel(entry: StreamingToolInput): string {
+		if (entry.completed) return entry.completed.isError ? "failed" : "completed";
+		return entry.done ? "ready" : "writing arguments…";
+	}
 </script>
 
 <div
@@ -41,7 +45,14 @@
 	<div class="streaming-tool-head">
 		<Wrench size={12} />
 		<span class="streaming-tool-name">{input.name || "tool"}</span>
-		<span class="streaming-tool-state">{input.done ? "ready" : "writing arguments…"}</span>
+		<span
+			class="streaming-tool-state"
+			data-streaming-tool-completed={input.completed
+				? input.completed.isError
+					? "error"
+					: "ok"
+				: undefined}>{streamingToolStateLabel(input)}</span
+		>
 	</div>
 	{#if fields.length > 0}
 		<dl class="streaming-tool-args">

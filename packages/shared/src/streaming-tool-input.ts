@@ -21,6 +21,11 @@ export interface StreamingToolInput {
 	partialArgs: string;
 	/** True once `tool_use_end` arrived; the call is waiting to persist / dispatch. */
 	done: boolean;
+	/**
+	 * Set when a precommitted call already finished (`tool_use_complete`) while
+	 * sibling calls may still be streaming; `isError` mirrors its exit status.
+	 */
+	completed?: { isError: boolean };
 }
 
 /** The subset of a stream chunk the accumulator reads. Non-tool chunks pass through untouched. */
@@ -29,6 +34,7 @@ export interface StreamingToolChunk {
 	id?: string;
 	name?: string;
 	partial_json?: string;
+	is_error?: boolean;
 }
 
 /**
@@ -39,6 +45,7 @@ export interface StreamingToolChunk {
  * - `tool_use_args` appends its delta to the matching entry; an id with no
  *   start is dropped rather than shown under an unknown name.
  * - `tool_use_end` marks the entry done.
+ * - `tool_use_complete` marks a precommitted entry finished (and done).
  */
 export function reduceStreamingToolInputs(
 	state: readonly StreamingToolInput[],
@@ -69,6 +76,14 @@ export function reduceStreamingToolInputs(
 			const index = state.findIndex((e) => e.id === id);
 			if (index === -1 || state[index]?.done) return state;
 			return state.map((e, i) => (i === index ? { ...e, done: true } : e));
+		}
+		case "tool_use_complete": {
+			const index = state.findIndex((e) => e.id === id);
+			if (index === -1) return state;
+			const isError = chunk.is_error === true;
+			const current = state[index];
+			if (current?.done && current.completed?.isError === isError) return state;
+			return state.map((e, i) => (i === index ? { ...e, done: true, completed: { isError } } : e));
 		}
 		default:
 			return state;

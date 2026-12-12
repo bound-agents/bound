@@ -26,8 +26,10 @@ const router = new ModelRouter(new Map<string, LLMBackend>(), "m");
 
 interface PrecommitHost {
 	isToolCallPrecommittable(call: ParsedToolCall, frame: unknown): boolean;
+	isToolCallPrecommitReorderable(call: ParsedToolCall, frame: unknown): boolean;
 	startPrecommittedToolCall(call: ParsedToolCall, frame: unknown): Promise<unknown>;
 	haltToolPrecommitAfter(value: unknown): boolean;
+	describePrecommittedToolResult(value: unknown): { complete: boolean; isError: boolean };
 	executeToolRoundTrip(
 		parsed: { toolCalls: ParsedToolCall[] },
 		frame: unknown,
@@ -79,6 +81,10 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 			tool("builtin", { resolveAnnotations: (args) => ({ readOnly: args.action === "list" }) }),
 		],
 		["client_reader", tool("client", { readOnly: true })],
+		["boundless_read", tool("client")],
+		["boundless_search", tool("client")],
+		["boundless_write", tool("client")],
+		["clusterinfo", tool("builtin", { readOnly: true })],
 	]);
 	const host = makeHost(registry);
 
@@ -97,12 +103,42 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 		).toBe(false);
 	});
 
-	it("never precommits client tools, background calls, or unknown tools", () => {
+	it("never precommits non-read-only client tools, background calls, or unknown tools", () => {
 		expect(host.isToolCallPrecommittable(call("client_reader"), frame(false))).toBe(false);
+		expect(host.isToolCallPrecommittable(call("boundless_write"), frame(false))).toBe(false);
 		expect(
 			host.isToolCallPrecommittable(call("reader", { q: 1, background: true }), frame(false)),
 		).toBe(false);
 		expect(host.isToolCallPrecommittable(call("nope"), frame(false))).toBe(false);
+	});
+
+	it("precommits the read-only boundless client tools (#622)", () => {
+		expect(host.isToolCallPrecommittable(call("boundless_read"), frame(false))).toBe(true);
+		expect(host.isToolCallPrecommittable(call("boundless_search"), frame(false))).toBe(true);
+	});
+
+	it("precommits zero-argument read-only calls (#622)", () => {
+		expect(host.isToolCallPrecommittable(call("clusterinfo", {}), frame(false))).toBe(true);
+	});
+
+	it("lets later reads precommit past a backgrounded read, never past a write (#622)", () => {
+		const bg = call("reader", { q: 1, background: true });
+		expect(host.isToolCallPrecommitReorderable(bg, frame(false))).toBe(true);
+		expect(host.isToolCallPrecommitReorderable(call("writer"), frame(false))).toBe(false);
+		expect(host.isToolCallPrecommitReorderable(call("unannotated"), frame(false))).toBe(false);
+		expect(host.isToolCallPrecommitReorderable(call("nope"), frame(false))).toBe(false);
+		expect(host.isToolCallPrecommitReorderable(call("boundless_write"), frame(false))).toBe(false);
+	});
+
+	it("starts a read-only client tool as a descriptor only: no enqueue before persistence", async () => {
+		const value = await host.startPrecommittedToolCall(call("boundless_read"), frame(false));
+		expect(value).toMatchObject({ clientToolCall: true, toolName: "boundless_read" });
+		expect(host.haltToolPrecommitAfter(value)).toBe(false);
+		expect(host.describePrecommittedToolResult(value)).toEqual({ complete: false, isError: false });
+		const pending = db
+			.query("SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message'")
+			.get() as { n: number };
+		expect(pending.n).toBe(0);
 	});
 
 	it("precommits think only when the thinking tool is active", async () => {
@@ -118,27 +154,36 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 		expect(host.haltToolPrecommitAfter(value)).toBe(false);
 	});
 
-	it("halts after a relay request, a client request, or a deferred placeholder", () => {
-		expect(
-			host.haltToolPrecommitAfter({
-				outboxEntryId: "entry",
-				targetSiteId: "site",
-				targetHostName: "host",
-				toolName: "reader",
-				eligibleHosts: [],
-				currentHostIndex: 0,
-			}),
-		).toBe(true);
-		expect(
-			host.haltToolPrecommitAfter({
-				clientToolCall: true,
-				toolName: "client_reader",
-				callId: "c",
-				arguments: {},
-			}),
-		).toBe(true);
+	it("halts only after a deferred placeholder; relay and client requests commute", () => {
+		const relay = {
+			outboxEntryId: "entry",
+			targetSiteId: "site",
+			targetHostName: "host",
+			toolName: "reader",
+			eligibleHosts: [],
+			currentHostIndex: 0,
+		};
+		const client = {
+			clientToolCall: true,
+			toolName: "client_reader",
+			callId: "c",
+			arguments: {},
+		};
+		expect(host.haltToolPrecommitAfter(relay)).toBe(false);
+		expect(host.haltToolPrecommitAfter(client)).toBe(false);
 		expect(host.haltToolPrecommitAfter({ deferred: true, description: "later" })).toBe(true);
 		expect(host.haltToolPrecommitAfter({ content: "ok", exitCode: 0 })).toBe(false);
+		// Only finished results surface a mid-stream tool_use_complete.
+		expect(host.describePrecommittedToolResult(relay).complete).toBe(false);
+		expect(host.describePrecommittedToolResult(client).complete).toBe(false);
+		expect(host.describePrecommittedToolResult({ content: "x", exitCode: 2 })).toEqual({
+			complete: true,
+			isError: true,
+		});
+		expect(host.describePrecommittedToolResult({ content: "x", exitCode: 0 })).toEqual({
+			complete: true,
+			isError: false,
+		});
 	});
 });
 

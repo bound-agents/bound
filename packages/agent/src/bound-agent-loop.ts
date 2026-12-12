@@ -388,6 +388,20 @@ type ToolDispatchResult =
 /** A precommitted `think` call: no dispatch happens, the round answers it inline. */
 const THINK_PRECOMMIT = Symbol("think-precommit");
 
+/**
+ * Read-only boundless client tools (#622). Their precommit start only builds
+ * the ClientToolCallRequest descriptor; the client dispatch itself is still
+ * enqueued after the round persists its tool_call row, so a client-written
+ * tool_result can never land ahead of the tool_call it answers.
+ */
+const READ_ONLY_CLIENT_TOOLS: ReadonlySet<string> = new Set([
+	"boundless_read",
+	"boundless_read_structure",
+	"boundless_search",
+	"boundless_find_symbol",
+	"boundless_ast_query",
+]);
+
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
@@ -2747,24 +2761,45 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	/**
-	 * Tool precommit (#604): a read-only registry tool starts dispatching as soon
-	 * as its request finishes streaming. Only calls whose resolved annotations
-	 * say `readOnly: true` qualify: an abort, stream error, or refusal retry ends
-	 * the attempt without a tool round, so a precommitted call may never get
-	 * tool_call / tool_result rows and a refusal substitute may issue it again.
-	 * Both are harmless only for a call with no side effects. Client tools
-	 * (their dispatch is enqueued after persistence), backgrounded calls (the
-	 * runner outlives the turn), and unknown tools wait for the post-stream round.
+	 * Tool precommit (#604, #622): a read-only call starts dispatching as soon
+	 * as its request finishes streaming, concurrently with every other eligible
+	 * call of the turn. Only calls whose resolved annotations say
+	 * `readOnly: true` (or the read-only boundless client tools) qualify: an
+	 * abort, stream error, or refusal retry ends the attempt without a tool
+	 * round, so a precommitted call may never get tool_call / tool_result rows
+	 * and a refusal substitute may issue it again. Both are harmless only for a
+	 * call with no side effects. Backgrounded calls (the runner outlives the
+	 * turn) and unknown tools wait for the post-stream round.
+	 *
+	 * Boundary (docs/design/agent-system.md): `idempotent` alone is NOT enough.
+	 * An idempotent write may run twice safely but still must not run before an
+	 * earlier write of the same turn, nor without a persisted round. A relayed
+	 * read-only call precommits its relay REQUEST only; the relay wait stays in
+	 * the round, as do client dispatches.
 	 */
 	protected override isToolCallPrecommittable(
 		call: ParsedToolCall,
 		frame: BoundPreparedFrame,
 	): boolean {
 		if (call.name === "think" && frame.resolution.thinkingTool) return true;
+		if (call.input.background === true) return false;
+		return this.isReadOnlyToolCall(call);
+	}
+
+	/**
+	 * A read-only call that is ineligible only for a reason unrelated to side
+	 * effects (backgrounded) commutes: later read-only calls may precommit past
+	 * it. Anything else (writes, unannotated or unknown tools) keeps the prefix rule.
+	 */
+	protected override isToolCallPrecommitReorderable(call: ParsedToolCall): boolean {
+		return this.isReadOnlyToolCall(call);
+	}
+
+	private isReadOnlyToolCall(call: ParsedToolCall): boolean {
 		const registry = this.config.toolRegistry;
 		const tool = registry?.get(call.name);
-		if (!registry || !tool || tool.kind === "client") return false;
-		if (call.input.background === true) return false;
+		if (!registry || !tool) return false;
+		if (tool.kind === "client") return READ_ONLY_CLIENT_TOOLS.has(call.name);
 		return resolveToolAnnotations(registry, call.name, call.input).readOnly === true;
 	}
 
@@ -2779,18 +2814,30 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	/**
-	 * A relay request, client request, or deferred placeholder needs the
-	 * post-stream round (relay wait, client enqueue) before the next call may
-	 * start, or execution order would differ from the sequential round.
+	 * A deferred placeholder means a backgrounded runner started, which an
+	 * eligible call never should: stop precommitting the rest of the attempt.
+	 * Relay and client requests from read-only calls do not halt: eligible calls
+	 * commute, and the round performs the relay wait / client enqueue in order.
 	 */
 	protected override haltToolPrecommitAfter(value: unknown): boolean {
 		if (value === THINK_PRECOMMIT) return false;
+		return isDeferredToolResult(value as ToolDispatchResult);
+	}
+
+	protected override describePrecommittedToolResult(value: unknown): {
+		complete: boolean;
+		isError: boolean;
+	} {
+		if (value === THINK_PRECOMMIT) return { complete: true, isError: false };
 		const dispatch = value as ToolDispatchResult;
-		return (
+		if (
 			"outboxEntryId" in dispatch ||
 			isClientToolCallRequest(dispatch) ||
 			isDeferredToolResult(dispatch)
-		);
+		) {
+			return { complete: false, isError: false };
+		}
+		return { complete: true, isError: dispatch.exitCode !== 0 };
 	}
 
 	protected override async executeToolRoundTrip(
