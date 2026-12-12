@@ -26,7 +26,9 @@ async function waitForFrame(
 	timeoutMs = 2000,
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (!(lastFrame() ?? "").includes(needle) && Date.now() < deadline) await tick();
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: live card chrome is SGR-styled (#626)
+	const plain = () => (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
+	while (!plain().includes(needle) && Date.now() < deadline) await tick();
 }
 
 // Unmount every rendered instance between tests: lingering ChatView trees keep
@@ -202,7 +204,8 @@ describe("ChatView Yard-dispatched client tools", () => {
 		const { lastFrame } = render(React.createElement(ChatView, props));
 		await waitForFrame(lastFrame, "search pattern=x");
 
-		const frame = lastFrame() ?? "";
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: live card chrome is SGR-styled (#626)
+		const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
 		// The directly-dispatched tool still gets its live card (ToolCallCard
 		// renders the display name with the boundless_ prefix stripped)…
 		expect(frame).toContain("search pattern=x");
@@ -245,7 +248,8 @@ describe("ChatView Yard-dispatched client tools", () => {
 		// (macOS CI); poll for this thread's card like the sibling test does.
 		await waitForFrame(lastFrame, "search pattern=y");
 
-		const frame = lastFrame() ?? "";
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: live card chrome is SGR-styled (#626)
+		const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
 		// This thread's tool renders…
 		expect(frame).toContain("search pattern=y");
 		// …the aux thread's tool and its stdout do not.
@@ -602,7 +606,7 @@ describe("MessageBlock compact read/search/query rendering", () => {
 		expect(out).not.toContain("files searched");
 	});
 
-	it("renders a query result as one line with SQL and a row/column summary", () => {
+	it("renders a query result as one line with SQL, a summary, and an aligned table (#624)", () => {
 		const message = msg({
 			id: "r1",
 			role: "tool_result",
@@ -622,7 +626,9 @@ describe("MessageBlock compact read/search/query rendering", () => {
 		expect(out).toContain("query");
 		expect(out).toContain("SELECT id, title FROM threads");
 		expect(out).toContain("3 rows · 2 columns");
-		expect(out).not.toContain("First");
+		expect(out).toMatch(/id\s+title/);
+		expect(out).toMatch(/1\s+First/);
+		expect(out).toMatch(/3\s+Third/);
 	});
 
 	it("renders an empty query result as no rows", () => {

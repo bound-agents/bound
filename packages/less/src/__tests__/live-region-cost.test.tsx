@@ -251,8 +251,10 @@ describe("formatToolCardHeader (#535)", () => {
 			argsSummary: "bun test\nmore",
 			terminalColumns: 60,
 		};
-		const a = formatToolCardHeader({ ...base, frame: 0, now: 1_000 });
-		const b = formatToolCardHeader({ ...base, frame: 1, now: 2_000 });
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: the live header is SGR-styled (#626)
+		const strip = (s: string) => s.replace(/\u001B\[[0-9;]*m/g, "");
+		const a = strip(formatToolCardHeader({ ...base, frame: 0, now: 1_000 }));
+		const b = strip(formatToolCardHeader({ ...base, frame: 1, now: 2_000 }));
 		expect(a.startsWith(`${spinnerGlyph(0)} 1s`)).toBe(true);
 		expect(b.startsWith(`${spinnerGlyph(1)} 2s`)).toBe(true);
 		expect(a).toContain("bun test …");

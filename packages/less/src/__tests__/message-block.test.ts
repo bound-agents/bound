@@ -304,7 +304,7 @@ describe("MessageBlock", () => {
 			expect((lastFrame() ?? "").trim()).toBe("");
 		});
 
-		it("prefixes remote (non-boundless) tools with [remote]", async () => {
+		it("badges bms_ tools and leaves daemon built-ins unbadged (#627)", async () => {
 			// Single-use calls: multi-use (parallel) calls are suppressed — their
 			// ⏵ rows render on the results — so formatting is pinned per-use here.
 			const renderCall = (id: string, name: string, input: Record<string, unknown>) =>
@@ -319,12 +319,14 @@ describe("MessageBlock", () => {
 					}),
 				);
 
-			const bash = renderCall("tooluse_ccc333", "bash", { command: "ls -la" });
+			const read = renderCall("tooluse_ccc333", "bms_write", { path: "/x.md", content: "hi" });
 			const memorize = renderCall("tooluse_ddd444", "memorize", { key: "test", value: "hello" });
 			await tick();
 
-			expect(bash.lastFrame()).toContain("[remote] bash");
-			expect(memorize.lastFrame()).toContain("[remote] memorize");
+			expect(read.lastFrame()).toContain("[bms] write");
+			expect(memorize.lastFrame()).toContain("memorize");
+			expect(memorize.lastFrame()).not.toContain("[remote]");
+			expect(memorize.lastFrame()).not.toContain("[bms]");
 		});
 
 		// A lone shell call row is suppressed (#534): its name, [remote] tag, and
@@ -367,22 +369,22 @@ describe("MessageBlock", () => {
 			expect((lastFrame() ?? "").trim()).toBe("");
 		});
 
-		it("does not prefix boundless_ tools with [remote]", async () => {
+		it("does not badge boundless_ tools", async () => {
 			const { lastFrame } = renderShellResult("boundless_bash", "echo hi");
 			await tick();
 			const frame = lastFrame();
 			expect(frame).toContain("bash");
 			expect(frame).not.toContain("boundless_");
-			expect(frame).not.toContain("[remote]");
+			expect(frame).not.toContain("[bms]");
 		});
 
-		it("strips the bms_ prefix but keeps the [remote] tag for VFS tools", async () => {
+		it("strips the bms_ prefix but keeps the [bms] badge for VFS tools", async () => {
 			const { lastFrame } = renderShellResult("bms_bash", "echo hi");
 			await tick();
 			const frame = lastFrame();
-			// Main Station (VFS) tool: prefix stripped for display, but still tagged
-			// [remote] because it executes server-side, not in the local cwd.
-			expect(frame).toContain("[remote] bash");
+			// Main Station (VFS) tool: prefix stripped for display, but badged
+			// [bms] because it executes server-side, not in the local cwd.
+			expect(frame).toContain("[bms] bash");
 			expect(frame).not.toContain("bms_");
 		});
 
@@ -1079,7 +1081,7 @@ describe("full-length tool arguments (no truncation)", () => {
 		}
 	});
 
-	it("renders MCP key=value args in full", async () => {
+	it("renders MCP args in full as key/value rows (#464 parity)", async () => {
 		const bigValue = "x".repeat(120);
 		const { lastFrame } = render(
 			React.createElement(MessageBlock, {
@@ -1105,11 +1107,12 @@ describe("full-length tool arguments (no truncation)", () => {
 		);
 		await tick();
 		const frame = lastFrame() ?? "";
-		expect(frame).toContain(`body=${"x".repeat(120)}`);
+		expect(frame).toContain("x".repeat(120));
 		expect(frame).not.toContain("...");
-		// All four args render (old code capped at 3 entries).
-		expect(frame).toContain("subcommand=issue_read");
-		expect(frame).toContain("owner=bound-agents");
+		// All four args render, one aligned row each.
+		expect(frame).toMatch(/subcommand\s+issue_read/);
+		expect(frame).toMatch(/owner\s+bound-agents/);
+		expect(frame).toMatch(/repo\s+bound/);
 	});
 
 	it("summarizes bms_edit as its file, not an edits JSON dump", async () => {
@@ -1317,10 +1320,10 @@ describe("remote tag on collapsed one-line results (#215)", () => {
 			}),
 		);
 
-	it("tags a compact bms_read result line with [remote]", async () => {
+	it("badges a compact bms_read result line with [bms]", async () => {
 		// Compact tools suppress the ⏵ call row, so this one line is the
-		// invocation's whole committed footprint — without the tag here, a
-		// remote read is indistinguishable from a local one (Kara's report).
+		// invocation's whole committed footprint — without the badge here, a
+		// sandbox read is indistinguishable from a local one (Kara's report).
 		const { lastFrame } = renderResult(
 			"bms_read",
 			"1:aaaa|line one\n2:bbbb|line two",
@@ -1328,23 +1331,26 @@ describe("remote tag on collapsed one-line results (#215)", () => {
 			"/home/user/notes.md",
 		);
 		await tick();
-		expect(lastFrame()).toContain("[remote] read");
+		expect(lastFrame()).toContain("[bms] read");
+		// Server VFS paths stay verbatim: no tildify against this host's home.
+		expect(lastFrame()).toContain("/home/user/notes.md");
 	});
 
-	it("tags a compact bms_search result line with [remote]", async () => {
+	it("badges a compact bms_search result line with [bms]", async () => {
 		const { lastFrame } = renderResult(
 			"bms_search",
 			"src/x.ts:1:aaaa:match\n1 match in 1 file (10 files searched)",
 			{ pattern: "dispatch" },
 		);
 		await tick();
-		expect(lastFrame()).toContain("[remote] search");
+		expect(lastFrame()).toContain("[bms] search");
 	});
 
-	it("tags a compact query result line with [remote]", async () => {
+	it("leaves a daemon built-in query result unbadged", async () => {
 		const { lastFrame } = renderResult("query", "id\trole\n1\tuser", { sql: "SELECT 1" });
 		await tick();
-		expect(lastFrame()).toContain("[remote] query");
+		expect(lastFrame()).toContain("✓ query");
+		expect(lastFrame()).not.toContain("[remote]");
 	});
 
 	it("does not tag a compact boundless_read result line", async () => {
@@ -1358,7 +1364,7 @@ describe("remote tag on collapsed one-line results (#215)", () => {
 		expect(lastFrame()).not.toContain("[remote]");
 	});
 
-	it("tags a collapsed bms_edit result line with [remote]", async () => {
+	it("badges a collapsed bms_edit result line with [bms]", async () => {
 		const { lastFrame } = renderResult(
 			"bms_edit",
 			"Edited /x/y.ts: applied 1 edit",
@@ -1369,7 +1375,7 @@ describe("remote tag on collapsed one-line results (#215)", () => {
 			"/x/y.ts",
 		);
 		await tick();
-		expect(lastFrame()).toContain("[remote] edit");
+		expect(lastFrame()).toContain("[bms] edit");
 	});
 
 	it("does not tag a collapsed boundless_write result line", async () => {

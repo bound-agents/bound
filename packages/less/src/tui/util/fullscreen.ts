@@ -141,6 +141,11 @@ export function isInspectorKey(input: string, key: ScrollKeyLike): boolean {
 	return Boolean(key.ctrl) && !key.meta && input === "o";
 }
 
+/** Alt+i opens the newest clipped or offloaded tool result in the inspector pane (#625). */
+export function isResultInspectKey(input: string, key: ScrollKeyLike): boolean {
+	return Boolean(key.meta) && !key.ctrl && input === "i";
+}
+
 /**
  * Whether fullscreen owns this keypress — TextInput's `shouldIgnoreInput`
  * predicate in fullscreen mode, so a wheel tick or scroll chord never edits
@@ -154,7 +159,8 @@ export function isFullscreenReservedInput(input: string, key: ScrollKeyLike): bo
 		classifyScrollKey(input, key) !== null ||
 		isSearchKey(input, key) ||
 		isYankKey(input, key) ||
-		isInspectorKey(input, key)
+		isInspectorKey(input, key) ||
+		isResultInspectKey(input, key)
 	);
 }
 

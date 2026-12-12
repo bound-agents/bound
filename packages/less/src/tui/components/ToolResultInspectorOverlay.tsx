@@ -1,0 +1,244 @@
+import type { Message } from "@bound/shared";
+import { Box, renderToString, Text, useInput } from "ink";
+import type React from "react";
+import { useEffect, useRef, useState } from "react";
+import { tokens } from "../theme";
+import { isPlainClick, onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
+import { floatingPaneContainsCell, floatingPaneRect } from "../util/fullscreen-layout";
+import { displayToolName } from "../util/tool-names";
+import {
+	type OffloadLoad,
+	type ToolResultInspectTarget,
+	withToolResultText,
+} from "../util/tool-result-inspect";
+import { stripGraphicsEscapes } from "../util/transcript-lines";
+import { MessageBlock } from "./MessageBlock";
+import { ModalOverlay } from "./ModalOverlay";
+import { ScrollRegion } from "./ScrollRegion";
+
+export interface ToolResultInspectorOverlayProps {
+	/** The committed tool_result being inspected. */
+	message: Message;
+	/** What the inline card clipped: a truncated body, or an offload pointer. */
+	target: ToolResultInspectTarget;
+	toolName?: string;
+	toolInput?: Record<string, unknown>;
+	filePath?: string;
+	/** Viewport size the pane floats inside. */
+	width: number;
+	height: number;
+	onClose: () => void;
+	/** Lazily reads an offloaded body when the pane opens (#535: never at transcript render). */
+	loadOffload: (path: string) => Promise<OffloadLoad>;
+	cwd?: string;
+}
+
+/**
+ * Rows of the pane's own chrome inside the floating rect: ModalOverlay's
+ * border (2) and vertical padding (2), plus the title and footer rows.
+ */
+const PANE_CHROME_ROWS = 6;
+/** ModalOverlay's border (2) and horizontal padding (2). */
+const PANE_CHROME_COLS = 4;
+
+/**
+ * Render the inspected result at full fidelity through MessageBlock's own
+ * pipeline (syntax highlighting, shell formatting, tables) with every clip
+ * and cap lifted, flattened to plain terminal rows for scrolling.
+ */
+export function renderInspectedResultLines(
+	message: Message,
+	options: {
+		toolName?: string;
+		toolInput?: Record<string, unknown>;
+		filePath?: string;
+		columns: number;
+		cwd?: string;
+	},
+): string[] {
+	const out = renderToString(
+		<MessageBlock
+			message={message}
+			toolName={options.toolName}
+			toolInput={options.toolInput}
+			filePath={options.filePath}
+			terminalColumns={options.columns}
+			cwd={options.cwd}
+			untruncated
+		/>,
+		{ columns: options.columns },
+	);
+	return stripGraphicsEscapes(out).split("\n");
+}
+
+/**
+ * Floating inspector pane for clipped and offloaded tool results (#625),
+ * built on ModalOverlay (border, Esc) and ScrollRegion (clipped window).
+ * Keys: ↑/↓ j/k scroll, PgUp/PgDn page, g/G ends, Esc/q close. The wheel
+ * scrolls; a plain click outside the pane closes it (#444).
+ */
+export function ToolResultInspectorOverlay({
+	message,
+	target,
+	toolName,
+	toolInput,
+	filePath,
+	width,
+	height,
+	onClose,
+	loadOffload,
+	cwd,
+}: ToolResultInspectorOverlayProps): React.ReactElement {
+	const rect = floatingPaneRect(width, height);
+	const bodyWidth = Math.max(10, rect.width - PANE_CHROME_COLS);
+	const bodyHeight = Math.max(1, rect.height - PANE_CHROME_ROWS);
+	const [offload, setOffload] = useState<OffloadLoad | null>(
+		target.kind === "offloaded" ? { status: "loading" } : null,
+	);
+	const [lines, setLines] = useState<string[] | null>(null);
+	const [scroll, setScroll] = useState(0);
+
+	// Lazy offload read: only once the pane is open.
+	const offloadPath = target.kind === "offloaded" ? target.path : null;
+	useEffect(() => {
+		if (!offloadPath) return;
+		let cancelled = false;
+		loadOffload(offloadPath).then(
+			(load) => {
+				if (!cancelled) setOffload(load);
+			},
+			() => {
+				if (!cancelled) setOffload({ status: "missing", reason: "offload read failed" });
+			},
+		);
+		return () => {
+			cancelled = true;
+		};
+	}, [offloadPath, loadOffload]);
+
+	// renderToString re-enters the shared reconciler, so it runs in a
+	// macrotask outside this root's render/commit (as ChatView's does).
+	const body: Message | null =
+		target.kind === "truncated"
+			? message
+			: offload?.status === "ready"
+				? withToolResultText(message, offload.text)
+				: null;
+	useEffect(() => {
+		if (!body) return;
+		const timer = setTimeout(() => {
+			setLines(
+				renderInspectedResultLines(body, {
+					toolName,
+					toolInput,
+					filePath,
+					columns: bodyWidth,
+					cwd,
+				}),
+			);
+		}, 0);
+		return () => clearTimeout(timer);
+	}, [body, toolName, toolInput, filePath, bodyWidth, cwd]);
+
+	const rows = lines ?? [];
+	const maxScroll = Math.max(0, rows.length - bodyHeight);
+	const scrollTop = Math.min(scroll, maxScroll);
+
+	const stateRef = useRef({ maxScroll, rect, onClose });
+	stateRef.current = { maxScroll, rect, onClose };
+	useEffect(() => {
+		let press: { x: number; y: number } | null = null;
+		let moved = false;
+		let closed = false;
+		return onFullscreenMouse((events) => {
+			const s = stateRef.current;
+			for (const event of events) {
+				if (event.kind === "wheel" || event.button !== 0) continue;
+				if (event.kind === "button" && !event.release) {
+					press = { x: event.x, y: event.y };
+					moved = false;
+				} else if (event.kind === "drag") {
+					if (press && (press.x !== event.x || press.y !== event.y)) moved = true;
+				} else {
+					const start = press;
+					press = null;
+					if (
+						!closed &&
+						isPlainClick(start, event, moved) &&
+						!floatingPaneContainsCell(s.rect, event.x, event.y)
+					) {
+						closed = true;
+						s.onClose();
+						return;
+					}
+				}
+			}
+			const delta = wheelScrollDelta(events);
+			if (delta !== 0) setScroll((v) => Math.max(0, Math.min(s.maxScroll, v + delta)));
+		});
+	}, []);
+
+	useInput((input, key) => {
+		const page = Math.max(1, bodyHeight - 1);
+		if (input === "q") onClose();
+		else if (key.upArrow || input === "k") setScroll(Math.max(0, scrollTop - 1));
+		else if (key.downArrow || input === "j") setScroll(Math.min(maxScroll, scrollTop + 1));
+		else if (key.pageUp) setScroll(Math.max(0, scrollTop - page));
+		else if (key.pageDown) setScroll(Math.min(maxScroll, scrollTop + page));
+		else if (input === "g") setScroll(0);
+		else if (input === "G") setScroll(maxScroll);
+	});
+
+	const name = toolName ? displayToolName(toolName) : "tool result";
+	const title =
+		target.kind === "offloaded"
+			? `${name} · offloaded output · ${target.chars} chars`
+			: `${name} · full output`;
+	let content: React.ReactNode;
+	if (target.kind === "offloaded" && offload?.status === "loading") {
+		content = <Text dimColor>Loading offloaded output from {target.path}…</Text>;
+	} else if (target.kind === "offloaded" && offload?.status === "missing") {
+		content = (
+			<Box flexDirection="column">
+				<Text color={tokens.warningNotice}>Offloaded output unavailable: {offload.reason}.</Text>
+				<Text dimColor wrap="truncate-end">
+					→ {target.path}
+				</Text>
+			</Box>
+		);
+	} else if (lines === null) {
+		content = <Text dimColor>Rendering…</Text>;
+	} else {
+		content = rows.slice(scrollTop, scrollTop + bodyHeight).map((row, i) => (
+			// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the scroll window
+			<Text key={scrollTop + i} wrap="truncate">
+				{row.length > 0 ? row : " "}
+			</Text>
+		));
+	}
+	const position =
+		rows.length > bodyHeight
+			? `${scrollTop + 1}–${Math.min(rows.length, scrollTop + bodyHeight)} of ${rows.length} · `
+			: "";
+	return (
+		<Box
+			flexDirection="column"
+			height={height}
+			overflow="hidden"
+			paddingTop={rect.top}
+			paddingLeft={rect.left}
+		>
+			<Box width={rect.width} height={rect.height} flexDirection="column" flexShrink={0}>
+				<ModalOverlay onDismiss={onClose}>
+					<Text bold color={tokens.floatingPaneTitle} wrap="truncate-end">
+						{title}
+					</Text>
+					<ScrollRegion maxHeight={bodyHeight}>{content}</ScrollRegion>
+					<Text color={tokens.floatingPaneHint} wrap="truncate-end">
+						{position}↑/↓ j/k scroll · PgUp/PgDn page · g/G ends · Esc close
+					</Text>
+				</ModalOverlay>
+			</Box>
+		</Box>
+	);
+}

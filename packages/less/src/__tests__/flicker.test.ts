@@ -138,7 +138,8 @@ describe("ToolCallCard stdout cap", () => {
 			}),
 		);
 		await tick();
-		const frame = lastFrame() ?? "";
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: strips SGR from the highlighted header (#626)
+		const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
 		// First line survives (with an ellipsis marking the elision); the
 		// subsequent heredoc-body lines must NOT appear as their own rows.
 		expect(frame).toContain("git commit -F - <<'EOF'");

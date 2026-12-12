@@ -135,7 +135,8 @@ describe("StreamingToolInputCard", () => {
 				terminalColumns: 80,
 			}),
 		);
-		const frame = lastFrame() ?? "";
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: strips SGR from the muted chrome (#626)
+		const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
 		expect(frame).toContain("writing arguments");
 		expect(frame).toContain('command: echo "hi" ⏎ ls -la');
 		expect(frame).toContain("timeout: 30");
@@ -174,12 +175,14 @@ describe("StreamingToolInputCard", () => {
 				terminalColumns: 80,
 			}),
 		);
-		const frame = lastFrame() ?? "";
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: strips SGR from the muted chrome (#626)
+		const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
+		const raw = lastFrame() ?? "";
 		expect(frame).toContain("eviltool");
 		expect(frame).toContain("key: v");
-		expect(frame).not.toContain("\u001b[2J");
-		expect(frame).not.toContain("\u001b[31m");
-		expect(frame).not.toContain("\u001b]");
+		expect(raw).not.toContain("\u001b[2J");
+		expect(raw).not.toContain("\u001b[31m");
+		expect(raw).not.toContain("\u001b]");
 		expect(frame).not.toContain("pwned");
 		expect(frame).not.toContain("http://x");
 		unmount();

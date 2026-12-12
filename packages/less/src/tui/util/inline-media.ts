@@ -25,6 +25,7 @@ import { hashImageBytes, storeImageGraphics, storeImagePreview } from "./image-p
 import { probeImage, transcodeToPng } from "./image-probe";
 import { type DecodedImage, decodePng, fitPngToByteBudget, isPng } from "./png";
 import { fitCellBox, type GraphicsProtocol } from "./terminal-graphics";
+import { toolResultImages } from "./tool-result-media";
 
 /**
  * Raw byte budget for an iTerm2 image payload. iTerm2 has no upload-by-id,
@@ -207,18 +208,32 @@ export function inlineMediaForMessage(
 	return parseInlineMedia(message.metadata);
 }
 
+/**
+ * Files-table image ids a message draws: shown media on an assistant reply
+ * (#458) and `file_ref` image blocks in a tool_result, e.g. an image read (#627).
+ */
+function mediaImageIdsForMessage(
+	message: Pick<Message, "role" | "metadata" | "content">,
+): string[] {
+	const ids: string[] = [];
+	for (const item of inlineMediaForMessage(message)) {
+		if (item.kind === "image" && item.file_id) ids.push(item.file_id);
+	}
+	for (const image of toolResultImages(message)) ids.push(image.file_id);
+	return ids;
+}
+
 /** Files-table image ids across `messages` that have not started loading. */
 export function pendingInlineMediaImageIds(
-	messages: ReadonlyArray<Pick<Message, "role" | "metadata">>,
+	messages: ReadonlyArray<Pick<Message, "role" | "metadata" | "content">>,
 ): string[] {
 	const ids: string[] = [];
 	const seen = new Set<string>();
 	for (const message of messages) {
-		for (const item of inlineMediaForMessage(message)) {
-			if (item.kind !== "image" || !item.file_id) continue;
-			if (seen.has(item.file_id) || loads.has(item.file_id)) continue;
-			seen.add(item.file_id);
-			ids.push(item.file_id);
+		for (const id of mediaImageIdsForMessage(message)) {
+			if (seen.has(id) || loads.has(id)) continue;
+			seen.add(id);
+			ids.push(id);
 		}
 	}
 	return ids;
@@ -257,11 +272,15 @@ export function inlineMediaUrl(item: InlineMediaItem, baseUrl: string | undefine
 	return `${baseUrl.replace(/\/+$/, "")}${inlineMediaHref(item)}`;
 }
 
-/** Render-cache signature fragment for a message's shown images: changes when any finishes loading. */
-export function inlineMediaSignature(message: Pick<Message, "role" | "metadata">): string {
-	return inlineMediaForMessage(message)
-		.map((item) =>
-			item.file_id ? `${item.file_id}:${loads.get(item.file_id)?.status ?? "-"}` : "url",
-		)
-		.join(",");
+/** Render-cache signature fragment for a message's images: changes when any finishes loading. */
+export function inlineMediaSignature(
+	message: Pick<Message, "role" | "metadata" | "content">,
+): string {
+	const shown = inlineMediaForMessage(message).map((item) =>
+		item.file_id ? `${item.file_id}:${loads.get(item.file_id)?.status ?? "-"}` : "url",
+	);
+	const read = toolResultImages(message).map(
+		(image) => `${image.file_id}:${loads.get(image.file_id)?.status ?? "-"}`,
+	);
+	return shown.concat(read).join(",");
 }

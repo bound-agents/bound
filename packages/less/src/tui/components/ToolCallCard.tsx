@@ -1,10 +1,15 @@
-import { Box, renderToString, Text } from "ink";
+import { shellLangForTool } from "@bound/shared/shell-output";
+import { Box, Text } from "ink";
 import type React from "react";
+import { tokens } from "../theme";
+import { useFrameClock } from "../util/frame-clock";
+import { cellWidth, fitCells, paint, tokensToAnsi } from "../util/fullscreen-layout";
 import { stripTerminalControlSequences } from "../util/terminal-control";
-import { displayToolName } from "../util/tool-names";
+import { classifyTool, displayToolName } from "../util/tool-names";
 import { expandTabs, wrapLineAtWidth } from "../util/wrap";
 import { Collapsible } from "./Collapsible";
-import { formatSpinnerText, Spinner } from "./Spinner";
+import { highlightCodeLines } from "./HighlightedCode";
+import { spinnerGlyph } from "./Spinner";
 
 /**
  * Cap live stdout to avoid the dynamic area exceeding terminal height.
@@ -179,22 +184,49 @@ function toolCardArgsLine(
 		: argsFirstLine;
 }
 
-/** Dim-styled text as Ink would emit it, memoized: args don't change per frame. */
-const dimCache = new Map<string, string>();
-function dimmed(text: string): string {
-	let out = dimCache.get(text);
+/**
+ * Highlighted args as one ANSI row, memoized: the args of a live call don't
+ * change per frame, so the shiki pass runs once per (lang, text) (#535, #626).
+ * Shell commands and `query` SQL get syntax colors like their committed
+ * headers (#463, #534); every other summary stays muted chrome (#572).
+ */
+const argsAnsiCache = new Map<string, string>();
+export function liveArgsAnsi(toolName: string, text: string): string {
+	const kind = classifyTool(toolName);
+	const lang = kind === "shell" ? shellLangForTool(toolName) : kind === "query" ? "sql" : null;
+	const cacheKey = `${lang ?? ""}\u0000${text}`;
+	let out = argsAnsiCache.get(cacheKey);
 	if (out === undefined) {
-		out = renderToString(<Text dimColor>{text}</Text>, { columns: text.length + 1 });
-		if (dimCache.size >= 256) dimCache.clear();
-		dimCache.set(text, out);
+		const row = lang ? (highlightCodeLines(text, lang)[0] ?? []) : [];
+		out = row.length > 0 ? tokensToAnsi(row) : paint(text, { dim: true });
+		if (argsAnsiCache.size >= 256) argsAnsiCache.clear();
+		argsAnsiCache.set(cacheKey, out);
 	}
 	return out;
 }
 
 /**
- * The card's spinner header as a plain string for fullscreen snapshots: the
+ * The live header's chrome: a colored status glyph, then the dim elapsed
+ * counter and dim tool name — the same hierarchy as a committed card's
+ * `✓ name` (#572), so the card doesn't jump in weight when it settles.
+ */
+export function formatLiveHeaderChrome(
+	frame: number,
+	elapsedSeconds: number,
+	label: string,
+): string {
+	return `${paint(spinnerGlyph(frame), { color: tokens.toolRequestMarker, bold: true })} ${paint(
+		`${elapsedSeconds}s ${label}`,
+		{ dim: true },
+	)}`;
+}
+
+/**
+ * The card's spinner header as one ANSI row for fullscreen snapshots: the
  * glyph and elapsed second change every frame, so this row is formatted
  * directly instead of re-entering Ink's renderToString per tick (#535).
+ * The row is ALWAYS one physical row of at most `terminalColumns` cells —
+ * computeStdoutRowBudget charges exactly one header row per card.
  */
 export function formatToolCardHeader(options: {
 	toolName: string;
@@ -204,19 +236,20 @@ export function formatToolCardHeader(options: {
 	frame: number;
 	now?: number;
 }): string {
-	const head = formatSpinnerText({
-		frame: options.frame,
-		startTime: options.startTime,
-		label: displayToolName(options.toolName),
-		now: options.now,
-	});
+	const elapsed = Math.max(0, Math.floor(((options.now ?? Date.now()) - options.startTime) / 1000));
+	const label = stripTerminalControlSequences(displayToolName(options.toolName));
+	const headPlain = `${spinnerGlyph(options.frame)} ${elapsed}s ${label}`;
+	const columns = Math.max(1, options.terminalColumns);
+	if (cellWidth(headPlain) > columns) return fitCells(headPlain, columns).trimEnd();
+	const head = formatLiveHeaderChrome(options.frame, elapsed, label);
 	const args = toolCardArgsLine(options.toolName, options.argsSummary, options.terminalColumns);
 	if (!args) return head;
 	// The truncate-end the Ink row applies when the header overflows the width.
-	const room = options.terminalColumns - head.length - 1;
+	const room = columns - cellWidth(headPlain) - 1;
 	if (room <= 0) return head;
-	const shown = args.length > room ? `${args.slice(0, Math.max(0, room - 1))}…` : args;
-	return `${head}${dimmed(` ${shown}`)}`;
+	const shown =
+		cellWidth(args) > room ? `${fitCells(args, Math.max(0, room - 1)).trimEnd()}…` : args;
+	return `${head} ${liveArgsAnsi(options.toolName, shown)}`;
 }
 
 /**
@@ -239,19 +272,18 @@ export function ToolCallCard({
 	// render the spinner line alone — see computeStdoutRowBudget for why that
 	// prevents the card from stranding in scrollback.
 	const stdoutDisplay = formatToolCardStdout(stdout, terminalColumns, maxStdoutRows);
-	const argsLine = toolCardArgsLine(toolName, argsSummary, terminalColumns);
+	const clockFrame = useFrameClock(spinnerFrame === undefined);
+	const header = formatToolCardHeader({
+		toolName,
+		startTime,
+		argsSummary,
+		terminalColumns,
+		frame: spinnerFrame ?? clockFrame,
+	});
 
 	return (
 		<Box flexDirection="column">
-			<Box>
-				<Spinner label={displayToolName(toolName)} startTime={startTime} frame={spinnerFrame} />
-				{argsLine ? (
-					<Text dimColor wrap="truncate-end">
-						{" "}
-						{argsLine}
-					</Text>
-				) : null}
-			</Box>
+			<Text wrap="truncate-end">{header}</Text>
 			{stdoutDisplay !== undefined && <ToolCallStdoutBody display={stdoutDisplay} />}
 		</Box>
 	);

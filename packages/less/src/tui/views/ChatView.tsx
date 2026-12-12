@@ -28,17 +28,17 @@ import {
 	YardExecutionCard,
 	YardInspectorOverlay,
 } from "../components";
-import { formatSpinnerText } from "../components/Spinner";
 import { StreamingOutputBlock } from "../components/StreamingOutputBlock";
 import {
+	formatStreamingToolInputHeader,
 	StreamingToolInputFields,
-	streamingToolInputLabel,
 } from "../components/StreamingToolInputCard";
 import {
 	formatToolCardHeader,
 	formatToolCardStdout,
 	ToolCallStdoutBody,
 } from "../components/ToolCallCard";
+import { ToolResultInspectorOverlay } from "../components/ToolResultInspectorOverlay";
 import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
@@ -56,6 +56,7 @@ import {
 	isFullscreenReservedInput,
 	isInspectorKey,
 	isPlainClick,
+	isResultInspectKey,
 	isSearchKey,
 	isYankKey,
 	linkAtColumn,
@@ -112,6 +113,11 @@ import {
 import { extractFullText } from "../util/message-text";
 import { detectGraphicsProtocol } from "../util/terminal-graphics";
 import {
+	loadOffloadedResult,
+	readLocalOffload,
+	toolResultInspectTarget,
+} from "../util/tool-result-inspect";
+import {
 	buildToolResultMetaMap,
 	buildTranscriptMargins,
 	buildTurnActivityMap,
@@ -132,7 +138,6 @@ import {
 	type ViewportState,
 	viewportWindow,
 } from "../util/viewport";
-import { wrapLineAtWidth } from "../util/wrap";
 import {
 	attachHistoricalChildThreads,
 	buildYardInspectorEntries,
@@ -392,6 +397,8 @@ const NO_STREAMING_TOOL_INPUTS: readonly StreamingToolInput[] = [];
 const COPY_NOTICE_MS = 2_500;
 /** Focus-stack id of the Yard/aux inspector pane (#417). */
 const INSPECTOR_LAYER = "inspector";
+/** Focus-stack id of the clipped/offloaded tool-result inspector pane (#625). */
+const RESULT_INSPECTOR_LAYER = "result-inspector";
 
 /** Text of the newest assistant message with any text, for Alt+y. */
 function lastAssistantText(messages: readonly Message[]): string {
@@ -760,15 +767,14 @@ export function ChatView({
 				signature: `${input.partialArgs.length}\u0000${input.done}`,
 				marginTop: 0,
 				marginBottom: 1,
-				prefix: (columns) =>
-					wrapLineAtWidth(
-						formatSpinnerText({
-							frame: liveTick,
-							startTime: inputStartTime,
-							label: streamingToolInputLabel(input),
-						}),
-						columns,
-					),
+				prefix: (columns) => [
+					formatStreamingToolInputHeader({
+						input,
+						frame: liveTick,
+						startTime: inputStartTime,
+						terminalColumns: columns,
+					}),
+				],
 				render: () => (
 					<StreamingToolInputFields input={input} terminalColumns={transcriptColumns} />
 				),
@@ -951,6 +957,11 @@ export function ChatView({
 	const [focusStack, setFocusStack] = useState<FocusStack>(BASE_FOCUS);
 	const [inspectorKey, setInspectorKey] = useState<string | null>(null);
 	const inspectorOpen = focusOwner(focusStack) === INSPECTOR_LAYER;
+	// Clipped/offloaded tool-result inspector (#625): a click on such a card,
+	// or Alt+i for the newest one. Same focus-stack contract as the Yard pane.
+	const [resultInspectId, setResultInspectId] = useState<string | null>(null);
+	const resultInspectorOpen = focusOwner(focusStack) === RESULT_INSPECTOR_LAYER;
+	const overlayOpen = inspectorOpen || resultInspectorOpen;
 	// Inline images (#400): kitty images are placed out of band by id; iTerm2
 	// images are re-drawn inside every Ink frame through the stdout proxy's
 	// frame overlay (fullscreen-stdout.ts). Both draw only while the transcript
@@ -960,7 +971,7 @@ export function ChatView({
 	// switches and exit.
 	const imagePlacements = useMemo(
 		() =>
-			active && !inspectorOpen
+			active && !overlayOpen
 				? visibleImagePlacements(
 						fullscreenLines,
 						viewportTop,
@@ -968,7 +979,7 @@ export function ChatView({
 						lookupFullscreenImage,
 					)
 				: [],
-		[active, inspectorOpen, fullscreenLines, viewportTop, viewportHeight],
+		[active, overlayOpen, fullscreenLines, viewportTop, viewportHeight],
 	);
 	const imagePlacementsRef = useRef(imagePlacements);
 	imagePlacementsRef.current = imagePlacements;
@@ -1001,6 +1012,45 @@ export function ChatView({
 		setFocusStack((stack) => pushFocus(stack, INSPECTOR_LAYER));
 	}, []);
 	const closeInspector = useCallback(() => setFocusStack((stack) => popFocus(stack)), []);
+	const toolResultMetaRef = useRef(toolResultMeta);
+	toolResultMetaRef.current = toolResultMeta;
+	const transcriptColumnsRef = useRef(transcriptColumns);
+	transcriptColumnsRef.current = transcriptColumns;
+	/** Open the result inspector on `messageId` when that result clipped or offloaded. */
+	const openResultInspector = useCallback((messageId: string): boolean => {
+		const msg = committedRef.current.find((m) => m.id === messageId);
+		if (!msg) return false;
+		const toolName = toolResultMetaRef.current.get(msg.id)?.toolName;
+		if (!toolResultInspectTarget(msg, transcriptColumnsRef.current, toolName)) return false;
+		setResultInspectId(messageId);
+		setFocusStack((stack) => pushFocus(stack, RESULT_INSPECTOR_LAYER));
+		return true;
+	}, []);
+	const openNewestResultInspector = useCallback((): boolean => {
+		const list = committedRef.current;
+		for (let i = list.length - 1; i >= 0; i--) {
+			if (list[i].role === "tool_result" && openResultInspector(list[i].id)) return true;
+		}
+		return false;
+	}, [openResultInspector]);
+	const closeResultInspector = useCallback(() => setFocusStack((stack) => popFocus(stack)), []);
+	// Offloads are read only when the pane opens: host tmpdir first (boundless
+	// shell offloads), then the daemon's file store (server VFS offloads).
+	const loadOffload = useCallback(
+		(path: string) =>
+			loadOffloadedResult(path, {
+				readLocal: readLocalOffload,
+				readDaemon:
+					typeof client?.getFile === "function"
+						? async (p) => {
+								const file = await client.getFile(p);
+								if (file.content == null) throw new Error("offload is binary or empty");
+								return file.content;
+							}
+						: undefined,
+			}),
+		[client],
+	);
 	// Running durations in the overlay advance on this clock while it's open.
 	const [inspectorTick, setInspectorTick] = useState(0);
 	useEffect(() => {
@@ -1079,13 +1129,16 @@ export function ChatView({
 					openInspector(clicked.itemKey);
 					return true;
 				}
+				// A click on a clipped or offloaded tool result opens it in the
+				// result inspector pane (#625).
+				if (openResultInspector(clicked.itemKey)) return true;
 				return false;
 			}
 			const shown = url.length > 60 ? `${url.slice(0, 59)}…` : url;
 			copyText(url, `Copied link ${shown}`);
 			return true;
 		},
-		[copyText, openInspector],
+		[copyText, openInspector, openResultInspector],
 	);
 	const handleMouseEvents = useCallback(
 		(events: readonly SgrMouseEvent[]) => {
@@ -1188,9 +1241,9 @@ export function ChatView({
 	// Mouse (primary scroll + drag-to-select): reports arrive from the
 	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
 	useEffect(() => {
-		if (!active || inspectorOpen) return;
+		if (!active || overlayOpen) return;
 		return onFullscreenMouse(handleMouseEvents);
-	}, [active, inspectorOpen, handleMouseEvents]);
+	}, [active, overlayOpen, handleMouseEvents]);
 	useInput(
 		(input, key) => {
 			const lines = fullscreenLinesRef.current;
@@ -1203,6 +1256,11 @@ export function ChatView({
 			if (handleSearchKey(input, key, lines, height)) return;
 			if (isSearchKey(input, key)) {
 				setSearch(searchRef.current ?? { query: "", active: -1 });
+				return;
+			}
+			if (isResultInspectKey(input, key)) {
+				setSearch(null);
+				openNewestResultInspector();
 				return;
 			}
 			if (isInspectorKey(input, key)) {
@@ -1220,7 +1278,7 @@ export function ChatView({
 			const action = classifyScrollKey(input, key);
 			if (action) setViewport((v) => applyScrollAction(v, action, lines, height));
 		},
-		{ isActive: active && !inspectorOpen && !inputCaptured },
+		{ isActive: active && !overlayOpen && !inputCaptured },
 	);
 	// Account for the rounded input frame: 2 cols of border + 2 cols of
 	// paddingX={1} + 2 cols of "❯ " prompt = 6 cols of chrome around the
@@ -1562,7 +1620,7 @@ export function ChatView({
 							return handleSubmit(value);
 						}}
 						columns={inputColumns}
-						hasFocus={!overlayCapturingInput && search === null && !inspectorOpen}
+						hasFocus={!overlayCapturingInput && search === null && !overlayOpen}
 						history={inputHistory}
 						completions={CHAT_SLASH_COMPLETIONS}
 						onPasteImage={handlePasteImage}
@@ -1600,6 +1658,28 @@ export function ChatView({
 	// Picker/MCP/inspector views render below ChatView in App; yield the
 	// whole screen to them. The viewport state stays mounted for the return.
 	if (!active) return <Box />;
+	const renderResultInspector = (): React.ReactElement | null => {
+		const msg = resultInspectId ? committed.find((m) => m.id === resultInspectId) : undefined;
+		if (!msg) return null;
+		const meta = toolResultMeta.get(msg.id);
+		const target = toolResultInspectTarget(msg, transcriptColumns, meta?.toolName);
+		if (!target) return null;
+		return (
+			<ToolResultInspectorOverlay
+				key={msg.id}
+				message={msg}
+				target={target}
+				toolName={meta?.toolName}
+				toolInput={meta?.input}
+				filePath={meta?.filePath}
+				width={termColumns}
+				height={viewportHeight}
+				onClose={closeResultInspector}
+				loadOffload={loadOffload}
+				cwd={cwd}
+			/>
+		);
+	};
 	const win = viewportWindow(viewport, fullscreenLines, viewportHeight);
 	const scrollbar = renderScrollbar(fullscreenLines.length, viewportHeight, win.top);
 	const paint = (line: TranscriptLine, index: number): string => {
@@ -1630,7 +1710,8 @@ export function ChatView({
 						userDisplayName={userDisplayName ?? undefined}
 					/>
 				) : null}
-				{!inspectorOpen &&
+				{resultInspectorOpen ? renderResultInspector() : null}
+				{!overlayOpen &&
 					win.visible.map((line, i) => {
 						const text = paint(line, win.top + i);
 						if (!scrollbar) {

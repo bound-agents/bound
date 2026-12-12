@@ -41,6 +41,30 @@ import {
 	toolTargetPath,
 } from "../util/tool-names";
 import {
+	clipCells,
+	formatQueryTable,
+	formatToolParams,
+	isStructuredResultTool,
+	parseQueryTable,
+	parseStructuredToolResult,
+} from "../util/tool-result-format";
+import {
+	INSPECT_HINT,
+	parseOffloadStub,
+	QUERY_TABLE_MAX_ROWS,
+	STRUCTURED_RESULT_MAX_ITEMS,
+	TOOL_RESULT_HEAD_ROWS,
+	TOOL_RESULT_MAX_LINES,
+	TOOL_RESULT_TAIL_ROWS,
+} from "../util/tool-result-inspect";
+import {
+	IMAGE_GALLERY_GAP,
+	imageCaption,
+	layoutImageRows,
+	toolResultImages,
+} from "../util/tool-result-media";
+import { readToolTargetHost, toolTargetBadge } from "../util/tool-target";
+import {
 	analyzeToolCallContent,
 	exitCodeHint,
 	flattenSql,
@@ -56,26 +80,22 @@ import { expandTabs, wrapLinesAtWidth } from "../util/wrap";
 import { HighlightedWrappedLine, highlightCodeLines, langFromPath } from "./HighlightedCode";
 import { Markdown } from "./Markdown";
 
-// Keep a full terminal-sized excerpt for shell output. A five-row preview hid the
-// useful part of ordinary commands (for example, a deliberately bounded `tail
-// -25`), while the 256 KiB dispatch cap still prevents unbounded transcript growth.
-const TOOL_RESULT_MAX_LINES = 32;
-/**
- * Head/tail split of the body budget when a result truncates. Build/test
- * output puts its verdict on the LAST lines (`0 fail`, `error: …`, exit
- * summaries), so head-only truncation kept the preamble and cut the signal.
- * An even 16+16 split preserves enough setup for diagnostics without losing
- * the result summary at the end.
- */
-const TOOL_RESULT_HEAD_ROWS = 16;
-const TOOL_RESULT_TAIL_ROWS = 16;
+// Body budgets (TOOL_RESULT_MAX_LINES and its 16+16 head/tail split) live in
+// tool-result-inspect.ts so the inspector (#625) and this renderer agree on
+// which results clipped. A full terminal-sized excerpt keeps ordinary commands
+// readable (a five-row preview hid a deliberately bounded `tail -25`); build and
+// test output puts its verdict on the LAST lines, so a clipped body keeps both
+// ends instead of only the preamble.
 
-function clipToolResultSourceLines(lines: string[]): { text: string; omitted: number } {
-	if (lines.length <= TOOL_RESULT_MAX_LINES) return { text: lines.join("\n"), omitted: 0 };
+function clipToolResultSourceLines(
+	lines: string[],
+	maxLines: number = TOOL_RESULT_MAX_LINES,
+): { text: string; omitted: number } {
+	if (lines.length <= maxLines) return { text: lines.join("\n"), omitted: 0 };
 	const omitted = lines.length - TOOL_RESULT_HEAD_ROWS - TOOL_RESULT_TAIL_ROWS;
 	const clipped = [
 		...lines.slice(0, TOOL_RESULT_HEAD_ROWS),
-		`… ${omitted} more ${omitted === 1 ? "line" : "lines"}`,
+		`… ${omitted} more ${omitted === 1 ? "line" : "lines"} · ${INSPECT_HINT}`,
 		...lines.slice(lines.length - TOOL_RESULT_TAIL_ROWS),
 	];
 	const openFences = clipped.reduce((count, line) => (/^\s*```/.test(line) ? count + 1 : count), 0);
@@ -84,22 +104,8 @@ function clipToolResultSourceLines(lines: string[]): { text: string; omitted: nu
 }
 /** Hard cap on rendered diff entries (after hunking) per edit call. */
 const EDIT_DIFF_MAX_LINES = 24;
-/** Preview lines shown under a `boundless_write` call. */
+/** Preview lines shown under a `boundless_write` / `bms_write` call. */
 const WRITE_PREVIEW_MAX_LINES = 8;
-
-/**
- * The operator facts of an offload pointer ("[Tool result offloaded: N
- * characters …] … saved to: PATH"); the rest of the pointer is coaching for
- * the agent. Null for anything else.
- */
-function parseOffloadStub(text: string): { chars: string; path: string | null } | null {
-	const m = text.match(/^\[Tool result offloaded: (\d+) characters from "[^"]*"\]/);
-	if (!m) return null;
-	return {
-		chars: Number(m[1]).toLocaleString("en-US"),
-		path: text.match(/saved to:\s*(\S+)/)?.[1] ?? null,
-	};
-}
 
 /** Pretty-printed JSON lines carrying only brackets and commas (#572: muted chrome). */
 export function isJsonStructuralLine(line: string): boolean {
@@ -193,9 +199,11 @@ function measureEditDiff(
 	filePath: string | null | undefined,
 	edits: HashlineEditArg[],
 	cwd?: string,
+	/** False for server VFS (`bms_*`) targets: this host's disk holds a different file. */
+	measure = true,
 ): EditDiff {
 	const fallback = estimateEditDiff(edits);
-	if (!filePath || edits.length === 0) return fallback;
+	if (!measure || !filePath || edits.length === 0) return fallback;
 	try {
 		const absolute = path.isAbsolute(filePath)
 			? filePath
@@ -221,18 +229,21 @@ function HashlineEditsBody({
 	filePath,
 	cwd,
 	width,
+	measure = true,
 }: {
 	edits: HashlineEditArg[];
 	filePath?: string | null;
 	cwd?: string;
 	/** Content column budget INSIDE the paddingLeft={2} body box (#239). */
 	width?: number;
+	/** Measure the diff against the local file (host tools only). */
+	measure?: boolean;
 }): React.ReactElement | null {
 	if (edits.length === 0) return null;
 	// Code budget per row: body width minus the 2-col diff gutter.
 	const codeWidth = width !== undefined ? Math.max(10, width - 2) : undefined;
 	const lang = langFromPath(filePath);
-	const diff = measureEditDiff(filePath, edits, cwd);
+	const diff = measureEditDiff(filePath, edits, cwd, measure);
 	if (diff.measured) {
 		const changed = diff.lines.filter((line) => line.kind !== "same");
 		const visible = changed.slice(0, EDIT_DIFF_MAX_LINES);
@@ -365,60 +376,97 @@ function WritePreviewBody({
 	);
 }
 
+/** Muted target badge rendered before a tool name (`[bms]`, `[satellite]`), #627. */
+function TargetBadge({
+	badge,
+	leading = false,
+}: {
+	badge: string | null;
+	leading?: boolean;
+}): React.ReactElement | null {
+	if (!badge) return null;
+	return <Text dimColor>{leading ? ` [${badge}]` : `[${badge}] `}</Text>;
+}
+
 /**
  * Render a single tool_use block. Most tools collapse to a single
- * `⏵ name args` row; `boundless_edit` and `boundless_write` get a richer
- * header + body rendering so the actual change content is visible inline
- * with the call (the tool result alone doesn't carry the diff).
+ * `⏵ name args` row; edit and write calls (`boundless_*` and `bms_*` alike,
+ * #624) get a richer header + body rendering so the actual change content is
+ * visible inline with the call (the tool result alone doesn't carry the
+ * diff), and multi-argument calls list their parameters as aligned
+ * key/value rows (#464 parity).
  */
 function ToolCallRow({
 	block,
 	cwd,
 	width,
+	targetHost,
+	localHost,
 }: {
 	block: { name: string; input: Record<string, unknown> };
 	cwd?: string;
 	/** Stripe content width; preview bodies subtract their own chrome (#239). */
 	width?: number;
+	/** Host that executed the call, when recorded (#627). */
+	targetHost?: string | null;
+	/** Attached host name; its calls carry no target badge. */
+	localHost?: string | null;
 }): React.ReactElement {
 	// Bodies render inside a paddingLeft={2} box.
 	const bodyWidth = width !== undefined ? Math.max(10, width - 2) : undefined;
-	const isRemote = !block.name.startsWith("boundless_");
+	const badge = toolTargetBadge(block.name, { targetHost, localHost });
+	// Server VFS paths are not this host's files: no tildify, no file:// link,
+	// no local diff measurement.
+	const sandboxed = block.name.startsWith("bms_");
+	const kind = classifyTool(block.name);
 	const name = displayToolName(block.name);
 	const filePath = toolTargetPath(block.input) ?? null;
 	// `displayPath` is the tildified version for header rendering; we keep the
 	// original `filePath` for HashlineEditsBody / WritePreviewBody, which use it for
 	// syntax-highlighting language detection. `linkedPath` wraps the display
 	// label in an OSC 8 file:// hyperlink so it's clickable in supporting terminals.
-	const displayPath = filePath ? tildifyPath(filePath) : null;
-	const linkedPath = displayPath ? linkifyPath(displayPath, filePath, cwd) : null;
+	const displayPath = filePath ? (sandboxed ? filePath : tildifyPath(filePath)) : null;
+	const linkedPath = displayPath
+		? sandboxed
+			? displayPath
+			: linkifyPath(displayPath, filePath, cwd)
+		: null;
 	const requestLabel = (detail?: React.ReactNode) => (
 		<Text>
 			<Text color={tokens.toolRequestMarker}>⏵ </Text>
+			<TargetBadge badge={badge} />
 			<Text color={tokens.toolRequestMarker} bold>
 				{name}
 			</Text>
-			<Text dimColor>
-				{" "}
-				{linkedPath}
-				{detail}
-			</Text>
+			{linkedPath || detail ? (
+				<Text dimColor>
+					{linkedPath ? " " : ""}
+					{linkedPath}
+					{detail}
+				</Text>
+			) : null}
 		</Text>
 	);
 
-	// boundless_edit: header + per-edit anchor ranges with added-line previews
-	if (block.name === "boundless_edit" && filePath) {
+	// edit: header + per-edit anchor ranges with added-line previews
+	if (kind === "edit" && filePath) {
 		const edits = asHashlineEdits(block.input.edits);
 		return (
 			<Box flexDirection="column">
 				{requestLabel()}
-				<HashlineEditsBody edits={edits} filePath={filePath} cwd={cwd} width={bodyWidth} />
+				<HashlineEditsBody
+					edits={edits}
+					filePath={filePath}
+					cwd={cwd}
+					width={bodyWidth}
+					measure={!sandboxed}
+				/>
 			</Box>
 		);
 	}
 
-	// boundless_write: header + first-N-lines content preview as adds
-	if (block.name === "boundless_write" && filePath) {
+	// write: header + first-N-lines content preview as adds
+	if (kind === "write" && filePath) {
 		const content = typeof block.input.content === "string" ? block.input.content : "";
 		const lineCount = content.length === 0 ? 0 : content.split("\n").length;
 		return (
@@ -434,15 +482,38 @@ function ToolCallRow({
 		);
 	}
 	const sqlArg =
-		classifyTool(block.name) === "query" && typeof block.input.sql === "string"
-			? flattenSql(block.input.sql)
-			: null;
+		kind === "query" && typeof block.input.sql === "string" ? flattenSql(block.input.sql) : null;
+	// Multi-argument calls: aligned key/value rows, muted keys (#464 parity).
+	// Shell, SQL, and path-targeted calls keep their one-row summary.
+	const params =
+		sqlArg === null && kind === "other" ? formatToolParams(block.input, bodyWidth ?? 78) : null;
+	if (params) {
+		return (
+			<Box flexDirection="column">
+				{requestLabel()}
+				<Box flexDirection="column" paddingLeft={2}>
+					{params.rows.map((row, idx) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: param rows are immutable per render
+						<Text key={idx} wrap="truncate-end">
+							<Text dimColor>{row.key} </Text>
+							<Text>{row.value}</Text>
+						</Text>
+					))}
+					{params.hidden > 0 ? (
+						<Text dimColor>
+							… {params.hidden} more {params.hidden === 1 ? "parameter" : "parameters"}
+						</Text>
+					) : null}
+				</Box>
+			</Box>
+		);
+	}
 	// Generic single-line rendering for everything else.
 	const argSummary = summarizeToolArgs(block.name, block.input);
 	return (
 		<Text>
 			<Text color={tokens.toolRequestMarker}>⏵ </Text>
-			{isRemote && <Text dimColor>[remote] </Text>}
+			<TargetBadge badge={badge} />
 			<Text color={tokens.toolRequestMarker} bold>
 				{name}
 			</Text>
@@ -586,6 +657,16 @@ export interface MessageBlockProps {
 	 * this base; without it the label renders without a link.
 	 */
 	mediaBaseUrl?: string;
+	/**
+	 * Host name of the attached boundless session (#627). Tool rows stamped
+	 * with a different `metadata.target_host` badge that host's name instead.
+	 */
+	localHostName?: string | null;
+	/**
+	 * Render tool_result bodies without the inline head/tail clip, row caps,
+	 * or `inspect` hints — the floating inspector pane's full-fidelity view (#625).
+	 */
+	untruncated?: boolean;
 }
 
 /**
@@ -614,6 +695,8 @@ export function MessageBlock({
 	auxAgentName,
 	inlineImageMarkers = false,
 	mediaBaseUrl,
+	localHostName,
+	untruncated = false,
 }: MessageBlockProps): React.ReactElement {
 	const assistantLabel = resolveAssistantLabel({ auxAgentName, agentName }) ?? "agent";
 	// Stripe width budget: leave 1 col of right-side gutter for terminals
@@ -624,12 +707,13 @@ export function MessageBlock({
 	const stripeWidth = Math.max(20, terminalColumns - 1);
 	const contentWidth = Math.max(10, stripeWidth - 2);
 	// One image's rows: a graphics marker when the terminal draws images in
-	// the viewport, else half-block art, then the caption. Pasted images and
-	// shown media share it.
+	// the viewport, else half-block art, then the caption. Pasted images,
+	// shown media, and image reads share it.
 	const renderImage = (
 		hash: string | null,
 		label: React.ReactNode,
 		key: string,
+		captionTruncate = false,
 	): React.ReactElement => {
 		const graphics = hash ? getImageGraphics(hash) : undefined;
 		const preview = hash ? getImagePreview(hash) : undefined;
@@ -646,7 +730,64 @@ export function MessageBlock({
 						<Text key={i}>{line}</Text>
 					))
 				)}
-				<Text dimColor>{label}</Text>
+				<Text dimColor wrap={captionTruncate ? "truncate-end" : "wrap"}>
+					{label}
+				</Text>
+			</Box>
+		);
+	};
+	// Cells one image occupies: its graphics box or half-block art, at least
+	// as wide as its caption.
+	const imageCellWidth = (hash: string | null, labelWidth: number): number => {
+		const graphics = hash ? getImageGraphics(hash) : undefined;
+		if (inlineImageMarkers && hash && graphics) return Math.max(graphics.cols, labelWidth);
+		const preview = hash ? getImagePreview(hash) : undefined;
+		const art = (preview ?? []).reduce((w, line) => Math.max(w, Bun.stringWidth(line)), 0);
+		return Math.max(art, labelWidth);
+	};
+	type GalleryEntry = {
+		hash: string | null;
+		label: React.ReactNode;
+		labelWidth: number;
+		key: string;
+	};
+	// Several images in one message (#627): side by side while the row fits
+	// the stripe, wrapping to the next row otherwise — a narrow terminal
+	// stacks them one per row. Each graphics marker lands at its own column,
+	// so kitty/iTerm2 placements (and #509 crops) work per image.
+	const renderGallery = (entries: GalleryEntry[], key: string): React.ReactElement | null => {
+		if (entries.length === 0) return null;
+		if (entries.length === 1) {
+			const only = entries[0];
+			return renderImage(only.hash, only.label, only.key);
+		}
+		const widths = entries.map((e) =>
+			Math.max(1, Math.min(contentWidth, imageCellWidth(e.hash, Math.min(e.labelWidth, 32)))),
+		);
+		const rows = layoutImageRows(widths, contentWidth);
+		return (
+			<Box key={key} flexDirection="column">
+				{rows.map((row, ri) => (
+					// biome-ignore lint/suspicious/noArrayIndexKey: gallery rows are positional per render
+					<Box key={ri} flexDirection="row">
+						{row.map((index, pos) => (
+							<Box
+								key={entries[index].key}
+								width={widths[index]}
+								flexShrink={0}
+								marginLeft={pos === 0 ? 0 : IMAGE_GALLERY_GAP}
+								flexDirection="column"
+							>
+								{renderImage(
+									entries[index].hash,
+									entries[index].label,
+									`${entries[index].key}-i`,
+									true,
+								)}
+							</Box>
+						))}
+					</Box>
+				))}
 			</Box>
 		);
 	};
@@ -656,24 +797,56 @@ export function MessageBlock({
 	const renderShownMedia = (): React.ReactElement | null => {
 		const items = inlineMediaForMessage(message);
 		if (items.length === 0) return null;
-		return (
-			<Box flexDirection="column">
-				{items.map((item, index) => {
-					const load = item.file_id ? getInlineMediaLoad(item.file_id) : undefined;
-					const href = inlineMediaUrl(item, mediaBaseUrl);
-					const base = inlineMediaLabel(item);
-					const suffix = item.kind === "image" && load?.status === "loading" ? " loading…" : "";
-					const label = href ? osc8Link(href, base) : base;
-					const hash = item.kind === "image" && load?.status === "ready" ? load.hash : null;
-					return renderImage(
-						hash,
+		return renderGallery(
+			items.map((item, index) => {
+				const load = item.file_id ? getInlineMediaLoad(item.file_id) : undefined;
+				const href = inlineMediaUrl(item, mediaBaseUrl);
+				const base = inlineMediaLabel(item);
+				const suffix = item.kind === "image" && load?.status === "loading" ? " loading…" : "";
+				const label = href ? osc8Link(href, base) : base;
+				const hash = item.kind === "image" && load?.status === "ready" ? load.hash : null;
+				return {
+					hash,
+					label: (
 						<>
 							{label}
 							{suffix}
-						</>,
-						`m-${index}`,
-					);
-				})}
+						</>
+					),
+					labelWidth: Bun.stringWidth(`${base}${suffix}`),
+					key: `m-${index}`,
+				};
+			}),
+			"shown-media",
+		);
+	};
+	// Images an image read returned (#627): `file_ref` blocks in the result,
+	// fetched out of band by ChatView like shown media.
+	const renderResultImages = (): React.ReactElement | null => {
+		const images = toolResultImages(message);
+		if (images.length === 0) return null;
+		return (
+			<Box flexDirection="column" paddingLeft={2}>
+				{renderGallery(
+					images.map((image, index) => {
+						const load = getInlineMediaLoad(image.file_id);
+						const hash = load?.status === "ready" ? load.hash : null;
+						const suffix =
+							load === undefined || load.status === "loading"
+								? " loading…"
+								: load.status === "failed"
+									? " unavailable"
+									: "";
+						const caption = `${imageCaption(stripTerminalControlSequences(image.label), index, images.length)}${suffix}`;
+						return {
+							hash,
+							label: caption,
+							labelWidth: Bun.stringWidth(caption),
+							key: `r-${index}`,
+						};
+					}),
+					"result-images",
+				)}
 			</Box>
 		);
 	};
@@ -691,26 +864,47 @@ export function MessageBlock({
 		// ordinary Text rows (the ghost-card invariant holds by construction).
 		// Foreign images (other sessions/hosts) miss the cache and render as
 		// a dim placeholder instead — their bytes were never on this clipboard.
+		// Adjacent images group into one gallery row (#627).
 		const parts: React.ReactNode[] = [];
 		let textRun: string[] = [];
+		let imageRun: GalleryEntry[] = [];
 		let key = 0;
 		const flushText = () => {
 			if (textRun.length === 0) return;
 			parts.push(<Markdown key={`t-${key++}`} text={textRun.join("\n\n")} width={contentWidth} />);
 			textRun = [];
 		};
+		const flushImages = () => {
+			if (imageRun.length === 0) return;
+			const run = imageRun;
+			imageRun = [];
+			parts.push(
+				renderGallery(
+					run.map((entry, index) => {
+						const caption =
+							run.length > 1
+								? imageCaption(String(entry.label), index, run.length)
+								: `[${String(entry.label)}]`;
+						return { ...entry, label: caption, labelWidth: Bun.stringWidth(caption) };
+					}),
+					`g-${key++}`,
+				),
+			);
+		};
 		for (const block of content) {
 			if (block.type === "text") {
+				flushImages();
 				textRun.push(stripTerminalControlSequences((block as { type: "text"; text: string }).text));
 			} else if (block.type === "image") {
 				flushText();
 				const { label, hash } = parseImageDescription(
 					(block as { type: "image"; description?: string }).description,
 				);
-				parts.push(renderImage(hash, `[${label}]`, `i-${key++}`));
+				imageRun.push({ hash, label, labelWidth: 0, key: `i-${key++}` });
 			}
 		}
 		flushText();
+		flushImages();
 		if (parts.length === 0) {
 			return <Text dimColor>[Non-text content]</Text>;
 		}
@@ -836,8 +1030,15 @@ export function MessageBlock({
 						</Box>
 					)}
 					{toolUseBlocks.map((block, idx) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: tool_use blocks are immutable per render
-						<ToolCallRow key={idx} block={block} cwd={cwd} width={Math.max(10, stripeWidth - 2)} />
+						<ToolCallRow
+							// biome-ignore lint/suspicious/noArrayIndexKey: tool_use blocks are immutable per render
+							key={idx}
+							block={block}
+							cwd={cwd}
+							width={Math.max(10, stripeWidth - 2)}
+							targetHost={readToolTargetHost(message.metadata)}
+							localHost={localHostName}
+						/>
 					))}
 				</StripeBox>
 			);
@@ -865,8 +1066,10 @@ export function MessageBlock({
 		const markerMs = durationSplit.durationMs;
 		const allLines = markerMs === null ? rawLines : textContentLines(durationSplit.text);
 		const fullText = allLines.join("\n");
+		// The inspector pane (#625) re-renders a result untruncated.
+		const maxBodyRows = untruncated ? Number.POSITIVE_INFINITY : TOOL_RESULT_MAX_LINES;
 		if (resolvedToolName === "aux") {
-			const clipped = clipToolResultSourceLines(allLines);
+			const clipped = clipToolResultSourceLines(allLines, maxBodyRows);
 			return (
 				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 					<Box flexDirection="column" paddingLeft={2}>
@@ -937,12 +1140,29 @@ export function MessageBlock({
 		// tool_use_id, which is noise in the TUI. When the name can't be resolved
 		// (orphan result), show no label rather than echo the id.
 		const toolName = resolvedToolName ? displayToolName(resolvedToolName) : null;
-		// #215: collapsed one-line results are the invocation's whole committed
-		// footprint when the ⏵ call row is suppressed (compact tools) or reduced
-		// to a status line (edit/write) — without re-carrying the [remote] tag
-		// here, a remote read/edit is indistinguishable from a local one. Same
-		// predicate as ToolCallRow: everything not boundless_* runs server-side.
-		const isRemoteResult = resolvedToolName ? !resolvedToolName.startsWith("boundless_") : false;
+		// #215/#627: collapsed one-line results are the invocation's whole
+		// committed footprint when the ⏵ call row is suppressed (compact tools)
+		// or reduced to a status line (edit/write), so they re-carry the explicit
+		// target badge (`bms`, or a satellite host) — same resolver as ToolCallRow.
+		const resultTargetHost = readToolTargetHost(message.metadata);
+		const resultBadge = toolTargetBadge(resolvedToolName, {
+			targetHost: resultTargetHost,
+			localHost: localHostName,
+		});
+		const resultSandboxed = resolvedToolName?.startsWith("bms_") ?? false;
+		const badgeNode = <TargetBadge badge={resultBadge} leading />;
+		const requestRow =
+			showRequest && resolvedToolName ? (
+				<ToolCallRow
+					block={{ name: resolvedToolName, input: toolInput ?? {} }}
+					cwd={cwd}
+					width={Math.max(10, stripeWidth - 2)}
+					targetHost={resultTargetHost}
+					localHost={localHostName}
+				/>
+			) : null;
+		// Offloaded/clipped results offer the inspector pane (#625).
+		const inspectSuffix = untruncated ? "" : ` · ${INSPECT_HINT}`;
 
 		// Tool-guard verdicts (#581): a guard (db-guard, shell complexity, …)
 		// refused the call before it ran. Every guard renders through this one
@@ -1024,7 +1244,10 @@ export function MessageBlock({
 			const bodyRows: ShellRow[] =
 				shell === null
 					? [
-							{ text: `output offloaded · ${offloadStub?.chars ?? "?"} chars`, tone: "note" },
+							{
+								text: `output offloaded · ${offloadStub?.chars ?? "?"} chars${offloadStub?.path ? inspectSuffix : ""}`,
+								tone: "note",
+							},
 							...(offloadStub?.path ? toRows(`→ ${offloadStub.path}`, "note") : []),
 						]
 					: [
@@ -1036,7 +1259,7 @@ export function MessageBlock({
 							...(shell.stderr ? [{ text: "stderr", tone: "label" as const }] : []),
 							...toRows(shell.stderr, "err"),
 						];
-			const clipped = bodyRows.length > TOOL_RESULT_MAX_LINES;
+			const clipped = bodyRows.length > maxBodyRows;
 			const omitted = bodyRows.length - TOOL_RESULT_HEAD_ROWS - TOOL_RESULT_TAIL_ROWS;
 			const shownRows: (ShellRow | null)[] = clipped
 				? [
@@ -1050,6 +1273,7 @@ export function MessageBlock({
 					return (
 						<Text key={idx} dimColor>
 							… {omitted} more {omitted === 1 ? "line" : "lines"}
+							{inspectSuffix}
 						</Text>
 					);
 				}
@@ -1079,7 +1303,7 @@ export function MessageBlock({
 						<Text color={indicatorColor} bold>
 							{indicator}
 						</Text>
-						{isRemoteResult && <Text dimColor> [remote]</Text>}
+						{badgeNode}
 						{/* #572: the tool name is chrome; the command is the content. */}
 						<Text dimColor> {toolName}</Text>
 						{commandLines[0] ? (
@@ -1128,7 +1352,7 @@ export function MessageBlock({
 			resolvedToolName === "boundless_processes" && !isError ? parseProcessList(fullText) : null;
 		if (processList) {
 			const table = formatProcessTable(processList, Math.max(10, stripeWidth - 4));
-			const shown = table.lines.slice(0, TOOL_RESULT_MAX_LINES);
+			const shown = table.lines.slice(0, maxBodyRows);
 			const hidden = table.lines.length - shown.length;
 			return (
 				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
@@ -1171,11 +1395,74 @@ export function MessageBlock({
 			);
 		}
 
+		// Built-in `memory` / `task` / `advisory` results (#624): a summary on
+		// the header and one muted-chrome row per entry instead of the raw text.
+		const structured =
+			resolvedToolName && isStructuredResultTool(resolvedToolName) && !isError
+				? parseStructuredToolResult(resolvedToolName, fullText)
+				: null;
+		if (structured) {
+			const limit = untruncated ? structured.items.length : STRUCTURED_RESULT_MAX_ITEMS;
+			const shownItems = structured.items.slice(0, limit);
+			const hiddenItems = structured.items.length - shownItems.length;
+			// StripeBox (2) + body paddingLeft (2) + row indent (2).
+			const itemWidth = Math.max(10, stripeWidth - 6);
+			return (
+				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
+					{requestRow}
+					<Box flexDirection="column" paddingLeft={2}>
+						<Text wrap="wrap">
+							<Text color={indicatorColor} bold>
+								{indicator}
+							</Text>
+							{badgeNode}
+							<Text dimColor> {toolName} · </Text>
+							<Text>{tildifyText(structured.summary)}</Text>
+							{slow ? <DurationFragment ms={durationMs} /> : null}
+						</Text>
+						{shownItems.map((item, idx) => {
+							const indent = "  ".repeat(Math.min(3, item.depth ?? 0));
+							const head = clipCells(`${indent}${item.primary}`, itemWidth);
+							const room = itemWidth - Bun.stringWidth(head);
+							const meta = item.meta && room > 4 ? clipCells(` · ${item.meta}`, room) : "";
+							const detail = item.detail
+								? clipCells(item.detail, Math.max(4, itemWidth - indent.length - 2))
+								: "";
+							return (
+								// biome-ignore lint/suspicious/noArrayIndexKey: result items are immutable per render
+								<Box key={idx} flexDirection="column">
+									<Text wrap="truncate-end">
+										{"  "}
+										{head}
+										<Text dimColor>{meta}</Text>
+									</Text>
+									{detail ? (
+										<Text dimColor wrap="truncate-end">
+											{"    "}
+											{indent}
+											{detail}
+										</Text>
+									) : null}
+								</Box>
+							);
+						})}
+						{hiddenItems > 0 ? (
+							<Text dimColor>
+								{"  "}… {hiddenItems} more
+								{inspectSuffix}
+							</Text>
+						) : null}
+					</Box>
+				</StripeBox>
+			);
+		}
+
 		// Compact read/search/query results render as ONE line per invocation: the
 		// ⏵ call row was suppressed upstream, so this line is the invocation's
 		// whole committed footprint — target plus a useful volume summary instead
-		// of a body preview. Errors skip this branch and keep the full rendering
-		// below so failures stay visible.
+		// of a body preview. Query results add an aligned table excerpt and image
+		// reads their previews below it (#624, #627). Errors skip this branch and
+		// keep the full rendering below so failures stay visible.
 		if (resolvedToolName && isCompactToolName(resolvedToolName) && !isError) {
 			const isSearch = classifyTool(resolvedToolName) === "search";
 			const isQuery = classifyTool(resolvedToolName) === "query";
@@ -1189,17 +1476,40 @@ export function MessageBlock({
 						? flattenSql(toolInput.sql)
 						: "query"
 					: filePath
-						? tildifyPath(filePath)
+						? resultSandboxed
+							? filePath
+							: tildifyPath(filePath)
 						: tildifyText(allLines[0] ?? "");
-			// Read targets are file paths → clickable file:// links. Search patterns
-			// and SQL statements are plain text.
+			// Read targets are file paths → clickable file:// links (host files
+			// only). Search patterns and SQL statements are plain text.
 			const linkedTarget =
-				!isSearch && !isQuery && filePath ? linkifyPath(target, filePath, cwd) : target;
+				!isSearch && !isQuery && filePath && !resultSandboxed
+					? linkifyPath(target, filePath, cwd)
+					: target;
 			const summary = isSearch
 				? (parseSearchSummary(allLines[allLines.length - 1] ?? "") ?? lineCount)
 				: isQuery
 					? parseQuerySummary(allLines)
 					: lineCount;
+			const queryTable = isQuery ? parseQueryTable(allLines) : null;
+			const table =
+				queryTable && queryTable.rows.length > 0
+					? formatQueryTable(
+							queryTable,
+							Math.max(10, stripeWidth - 4),
+							untruncated ? queryTable.rows.length : QUERY_TABLE_MAX_ROWS,
+						)
+					: null;
+			const tableMore = table
+				? [
+						table.hidden > 0 ? `${table.hidden} more ${table.hidden === 1 ? "row" : "rows"}` : "",
+						table.hiddenColumns > 0
+							? `${table.hiddenColumns} more ${table.hiddenColumns === 1 ? "column" : "columns"}`
+							: "",
+					]
+						.filter(Boolean)
+						.join(" · ")
+				: "";
 			return (
 				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 					{/* No paddingLeft: this line IS the invocation (the ⏵ call row
@@ -1211,7 +1521,7 @@ export function MessageBlock({
 							<Text color={indicatorColor} bold>
 								{indicator}
 							</Text>
-							{isRemoteResult && <Text dimColor> [remote]</Text>}
+							{badgeNode}
 							<Text dimColor> {toolName}</Text>
 							{isQuery && typeof toolInput?.sql === "string" ? (
 								// #463: the query tool's argument is always SQL — highlight it.
@@ -1223,6 +1533,26 @@ export function MessageBlock({
 							{slow ? <DurationFragment ms={durationMs} /> : null}
 						</Text>
 					</Box>
+					{table ? (
+						<Box flexDirection="column" paddingLeft={2}>
+							<Text dimColor bold wrap="truncate-end">
+								{table.header}
+							</Text>
+							{table.rows.map((row, idx) => (
+								// biome-ignore lint/suspicious/noArrayIndexKey: table rows are immutable per render
+								<Text key={idx} wrap="truncate-end">
+									{row}
+								</Text>
+							))}
+							{tableMore ? (
+								<Text dimColor>
+									… {tableMore}
+									{table.hidden > 0 ? inspectSuffix : ""}
+								</Text>
+							) : null}
+						</Box>
+					) : null}
+					{renderResultImages()}
 				</StripeBox>
 			);
 		}
@@ -1241,7 +1571,8 @@ export function MessageBlock({
 			const editCount = Array.isArray(toolInput?.edits) ? toolInput.edits.length : null;
 			const hashEdits = isEdit ? asHashlineEdits(toolInput?.edits) : [];
 			const editPath = toolTargetPath(toolInput) ?? filePath;
-			const diffStat = hashEdits.length > 0 ? measureEditDiff(editPath, hashEdits, cwd) : null;
+			const diffStat =
+				hashEdits.length > 0 ? measureEditDiff(editPath, hashEdits, cwd, !resultSandboxed) : null;
 			const writeLines =
 				typeof toolInput?.content === "string"
 					? toolInput.content.length === 0
@@ -1258,25 +1589,20 @@ export function MessageBlock({
 			const target = filePath
 				? (filePath.split("/").pop() ?? tildifyPath(filePath))
 				: tildifyText(allLines[0] ?? "");
-			const linkedTarget = filePath ? linkifyPath(target, filePath, cwd) : target;
+			const linkedTarget =
+				filePath && !resultSandboxed ? linkifyPath(target, filePath, cwd) : target;
 			return (
 				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 					{/* Parallel groups: the call's listing is suppressed, so the
 					    diff/preview rides here with the request row — without it the
 					    change content would never commit at all. */}
-					{showRequest && (
-						<ToolCallRow
-							block={{ name: resolvedToolName, input: toolInput ?? {} }}
-							cwd={cwd}
-							width={Math.max(10, stripeWidth - 2)}
-						/>
-					)}
+					{requestRow}
 					<Box paddingLeft={2}>
 						<Text wrap="wrap">
 							<Text color={indicatorColor} bold>
 								{indicator}
 							</Text>
-							{isRemoteResult && <Text dimColor> [remote]</Text>}
+							{badgeNode}
 							<Text dimColor> {toolName} · </Text>
 							<Text>{linkedTarget}</Text>
 							<Text dimColor> · {summary}</Text>
@@ -1385,7 +1711,7 @@ export function MessageBlock({
 		// its verdict on the LAST lines, so head-only truncation kept the
 		// preamble and cut the signal.
 		const totalBodyRows = expandedBodyLines.length;
-		const truncated = totalBodyRows > TOOL_RESULT_MAX_LINES;
+		const truncated = totalBodyRows > maxBodyRows;
 		const headLines = truncated
 			? expandedBodyLines.slice(0, TOOL_RESULT_HEAD_ROWS)
 			: expandedBodyLines;
@@ -1439,21 +1765,25 @@ export function MessageBlock({
 				    each result immediately follows its request — the call row's
 				    own listing is suppressed because it renders before any
 				    result exists. */}
-				{showRequest && resolvedToolName && (
-					<ToolCallRow
-						block={{ name: resolvedToolName, input: toolInput ?? {} }}
-						cwd={cwd}
-						width={Math.max(10, stripeWidth - 2)}
-					/>
-				)}
+				{requestRow}
 				<Box flexDirection="column" paddingLeft={2}>
 					<Text>
 						<Text color={indicatorColor} bold>
 							{indicator}
 						</Text>
-						{toolName ? <Text dimColor> {toolName} · </Text> : <Text> </Text>}
+						{toolName ? (
+							<>
+								{badgeNode}
+								<Text dimColor> {toolName} · </Text>
+							</>
+						) : (
+							<Text> </Text>
+						)}
 						{/* Synthesized labels (offload / JSON shape) are metadata (#572). */}
 						<Text dimColor={offload !== null || jsonShape !== null}>{headerLabel}</Text>
+						{offload && offloadStub?.path && inspectSuffix ? (
+							<Text dimColor>{inspectSuffix}</Text>
+						) : null}
 						{showExit && message.exit_code != null ? (
 							<Text color={tokens.failureIndicator}>
 								{" "}
@@ -1467,10 +1797,12 @@ export function MessageBlock({
 					{truncated && (
 						<Text dimColor>
 							{"  "}… {truncatedRemainder} more {truncatedRemainder === 1 ? "line" : "lines"}
+							{inspectSuffix}
 						</Text>
 					)}
 					{tailLines.map((line, idx) => renderResultLine(line, headLines.length + idx))}
 				</Box>
+				{renderResultImages()}
 			</StripeBox>
 		);
 	}

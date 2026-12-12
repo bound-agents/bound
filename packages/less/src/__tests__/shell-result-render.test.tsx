@@ -96,7 +96,7 @@ describe("shell tool results (#534)", () => {
 		});
 		await tick();
 		const frame = lastFrame() ?? "";
-		expect(frame).toContain("[remote]");
+		expect(frame).toContain("[bms]");
 		expect(frame).toContain("true");
 		expect(frame).not.toContain("Command completed successfully");
 		expect(frame).not.toContain("[duration");
