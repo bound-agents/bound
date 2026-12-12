@@ -14,7 +14,7 @@
 		type StreamingToolChunk,
 		type StreamingToolInput,
 	} from "@bound/shared/streaming-tool-input";
-	import { ChevronLeft, Paperclip, Pencil } from "lucide-svelte";
+	import { ChevronLeft, Paperclip, Pencil, Search, X } from "lucide-svelte";
 	import { onDestroy, onMount, tick, untrack } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ContextDebugPanel from "../components/ContextDebugPanel.svelte";
@@ -31,6 +31,14 @@
 	} from "../lib/aux-invoke-cards";
 	import { client, connectWebSocket, subscribeToThread, wsEvents } from "../lib/bound";
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
+	import {
+		applyLiveMcpProgress,
+		EMPTY_LIVE_TOOLS,
+		type LiveToolState,
+		type McpProgressUpdate,
+		settleLiveTools,
+		startLiveTools,
+	} from "../lib/live-tool-activity";
 	import type { McpAppHost } from "../lib/mcp-app-host";
 	import {
 		coalesceDocumentViewers,
@@ -62,6 +70,8 @@
 		resolveTitleEdit,
 		type ThreadTitleUpdate,
 	} from "../lib/thread-title";
+	import { parseToolCallContent } from "../lib/tool-call-content";
+	import { isSearchShortcut, wrapHitIndex } from "../lib/transcript-search";
 	import {
 		EMPTY_YARD_STATE,
 		reconcileYardExecutions,
@@ -107,6 +117,7 @@
 		void threadId;
 		pendingAuxInvokes = [];
 		streamingToolInputs = [];
+		liveTools = EMPTY_LIVE_TOOLS;
 		streamPreview.reset();
 	});
 	let thread = $state<ThreadDetail | null>(cachedThread ?? null);
@@ -127,6 +138,77 @@
 	});
 	// Raw: the reducer returns a fresh array per chunk, so deep proxying is waste.
 	let streamingToolInputs = $state.raw<readonly StreamingToolInput[]>([]);
+	// #628: persisted tool calls still running, with their latest MCP progress.
+	let liveTools = $state.raw<LiveToolState>(EMPTY_LIVE_TOOLS);
+
+	function trackToolLifecycle(msg: {
+		role?: string;
+		content?: string;
+		tool_name?: string | null;
+	}): void {
+		if (msg.role === "tool_call" && typeof msg.content === "string") {
+			const uses = parseToolCallContent(msg.content).toolUses;
+			if (uses.length > 0) liveTools = startLiveTools(liveTools, uses, Date.now());
+		} else if (msg.role === "tool_result" && msg.tool_name) {
+			liveTools = settleLiveTools(liveTools, [msg.tool_name]);
+		}
+	}
+
+	function handleMcpProgress(data: unknown): void {
+		const update = data as McpProgressUpdate & { thread_id?: string };
+		if (!update || update.thread_id !== threadId) return;
+		liveTools = applyLiveMcpProgress(liveTools, update);
+	}
+
+	// --- Transcript search (#631) ---
+	let searchOpen = $state(false);
+	let searchQuery = $state("");
+	let searchIndex = $state(0);
+	let searchCount = $state(0);
+	let searchInput = $state<HTMLInputElement | undefined>();
+
+	async function openSearch(): Promise<void> {
+		searchOpen = true;
+		await tick();
+		searchInput?.focus();
+		searchInput?.select();
+	}
+
+	function closeSearch(): void {
+		searchOpen = false;
+		searchQuery = "";
+		searchIndex = 0;
+	}
+
+	function stepSearch(delta: number): void {
+		if (searchCount === 0) return;
+		searchIndex = wrapHitIndex(searchIndex + delta, searchCount);
+	}
+
+	function onSearchResults(count: number): void {
+		searchCount = count;
+		if (searchIndex >= count) searchIndex = 0;
+	}
+
+	function onSearchKeydown(event: KeyboardEvent): void {
+		if (event.key === "Escape") {
+			event.preventDefault();
+			closeSearch();
+		} else if (event.key === "Enter" && !event.isComposing) {
+			event.preventDefault();
+			stepSearch(event.shiftKey ? -1 : 1);
+		}
+	}
+
+	function onWindowKeydown(event: KeyboardEvent): void {
+		if (event.target === searchInput) return;
+		if (isSearchShortcut(event)) {
+			event.preventDefault();
+			void openSearch();
+		} else if (event.key === "Escape" && searchOpen) {
+			closeSearch();
+		}
+	}
 
 	// A selected-turn range emitted by the debugger's turn scrubber. When set, the
 	// conversation dims other turns and scrolls the selected one into view.
@@ -304,6 +386,7 @@
 		) {
 			const msg = last.data as { thread_id?: string; id?: string; role?: string };
 			if (msg.thread_id === threadId) {
+				trackToolLifecycle(last.data as { role?: string; content?: string; tool_name?: string });
 				const exists = messages.some((m) => m.id === msg.id);
 				if (!exists) {
 					messages = [...messages, last.data as LocalMessage];
@@ -350,6 +433,7 @@
 			if (destroyed) return;
 			const known = new Set(messages.map((m) => m.id));
 			const newMessages = latest.filter((m) => !known.has(m.id));
+			for (const m of newMessages) trackToolLifecycle(m);
 			// If poll discovers new non-user messages, clear streaming text —
 			// the persisted content supersedes the streaming preview.
 			if (hasStreaming() && newMessages.some((m) => m.role !== "user")) {
@@ -416,6 +500,9 @@
 		if (!status.active && hasStreaming()) {
 			clearStreaming();
 		}
+		// #628: an idle agent has no running calls; a cancelled call never gets a
+		// result row, so its live card tears down here.
+		if (!status.active && liveTools.size > 0) liveTools = EMPTY_LIVE_TOOLS;
 	}
 
 	function hasStreaming(): boolean {
@@ -511,6 +598,8 @@
 		client.on("llm:rate_limit_parked", onRateLimitParked);
 		client.on("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.on("stream:chunk", handleStreamChunk);
+		client.on("mcp:progress", handleMcpProgress);
+		window.addEventListener("keydown", onWindowKeydown);
 		client.on("error", handleServerError);
 		connectWebSocket();
 		subscribeToThread(threadId);
@@ -559,6 +648,8 @@
 		client.off("llm:rate_limit_parked", onRateLimitParked);
 		client.off("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.off("stream:chunk", handleStreamChunk);
+		client.off("mcp:progress", handleMcpProgress);
+		if (typeof window !== "undefined") window.removeEventListener("keydown", onWindowKeydown);
 		client.off("error", handleServerError);
 	});
 
@@ -1014,8 +1105,62 @@
 					{#snippet children()}Cancel{/snippet}
 				</Btn>
 			{/if}
+			<button
+				type="button"
+				class="search-toggle"
+				class:active={searchOpen}
+				title="Search this thread (Ctrl/⌘+F or /)"
+				aria-label="Search this thread"
+				onclick={() => (searchOpen ? closeSearch() : void openSearch())}
+			>
+				<Search size={14} />
+			</button>
 		</div>
 	</div>
+	{#if searchOpen}
+		<div class="thread-search" role="search">
+			<Search size={13} />
+			<input
+				class="thread-search-input"
+				type="search"
+				placeholder="Search messages, reasoning, and tool calls…"
+				aria-label="Search transcript"
+				bind:this={searchInput}
+				bind:value={searchQuery}
+				oninput={() => (searchIndex = 0)}
+				onkeydown={onSearchKeydown}
+			/>
+			<span class="thread-search-count" aria-live="polite">
+				{#if searchQuery.trim()}
+					{searchCount === 0
+						? "No matches"
+						: `${wrapHitIndex(searchIndex, searchCount) + 1} of ${searchCount}`}
+				{/if}
+			</span>
+			<button
+				type="button"
+				class="thread-search-btn"
+				aria-label="Previous match"
+				disabled={searchCount === 0}
+				onclick={() => stepSearch(-1)}>↑</button
+			>
+			<button
+				type="button"
+				class="thread-search-btn"
+				aria-label="Next match"
+				disabled={searchCount === 0}
+				onclick={() => stepSearch(1)}>↓</button
+			>
+			<button
+				type="button"
+				class="thread-search-btn"
+				aria-label="Close search"
+				onclick={closeSearch}
+			>
+				<X size={13} />
+			</button>
+		</div>
+	{/if}
 	{#if rateLimitPark}
 		<div class="rate-limit-park" role="status">
 			Waiting for {modelDisplay(rateLimitPark.model)} quota reset at
@@ -1050,6 +1195,10 @@
 				{modelSubstitution}
 				onRetrySubstitution={retrySubstitution}
 				{threadId}
+				{liveTools}
+				searchQuery={searchOpen ? searchQuery : ""}
+				{searchIndex}
+				{onSearchResults}
 			/>
 
 			<!-- Input bar -->
@@ -1731,6 +1880,75 @@
 		font-size: 12px;
 		color: var(--text-secondary, inherit);
 		border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+	}
+
+	/* #631: transcript search. */
+	.search-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		color: var(--ink-3);
+		cursor: pointer;
+	}
+
+	.search-toggle:hover,
+	.search-toggle.active {
+		color: var(--ink);
+		border-color: var(--ink-3);
+	}
+
+	.thread-search {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 36px;
+		background: var(--paper-2);
+		border-bottom: 1px solid var(--rule-soft);
+		color: var(--ink-3);
+	}
+
+	.thread-search-input {
+		flex: 1;
+		min-width: 0;
+		padding: 4px 8px;
+		background: var(--paper);
+		border: 1px solid var(--rule-soft);
+		font: 13px var(--font-body);
+		color: var(--ink);
+	}
+
+	.thread-search-input:focus {
+		outline: 2px solid var(--accent);
+		outline-offset: -1px;
+	}
+
+	.thread-search-count {
+		min-width: 6em;
+		font: 11px var(--font-body);
+		font-variant-numeric: tabular-nums;
+		color: var(--ink-4);
+		text-align: right;
+	}
+
+	.thread-search-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 24px;
+		height: 24px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+
+	.thread-search-btn:disabled {
+		opacity: 0.4;
+		cursor: default;
 	}
 
 	.load-error {

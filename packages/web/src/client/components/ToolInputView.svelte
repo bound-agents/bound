@@ -1,20 +1,35 @@
 <script lang="ts">
 	import { formatToolInput } from "../lib/tool-input-format";
+	import { summarizeEditInput } from "../lib/tool-result-renderers";
+	import EditDiffView from "./EditDiffView.svelte";
 	import YardCodeBlock from "./YardCodeBlock.svelte";
 
 	// Labelled tool parameters (#464): one row per argument instead of a JSON
 	// blob, with SQL / shell / file content highlighted by language (#463).
+	// Edit tools render their hashline hunks as a diff instead of raw JSON (#630).
 
 	const { name, input }: { name: string; input: unknown } = $props();
 
+	const editSummary = $derived(summarizeEditInput(name, input));
 	const formatted = $derived(formatToolInput(name, input));
+	// The diff view owns the edit target and hunks; the rest stay labelled rows.
+	const fields = $derived(
+		editSummary
+			? formatted.fields.filter(
+					(f) => f.key !== "edits" && f.key !== "file_path" && f.key !== "path",
+				)
+			: formatted.fields,
+	);
 </script>
 
+{#if editSummary}
+	<EditDiffView summary={editSummary} />
+{/if}
 {#if formatted.raw !== null}
 	<pre class="ti-raw">{formatted.raw}</pre>
-{:else if formatted.fields.length > 0}
+{:else if fields.length > 0}
 	<dl class="tool-input">
-		{#each formatted.fields as field (field.key)}
+		{#each fields as field (field.key)}
 			<div class="ti-row" class:ti-row-block={field.kind !== "scalar"}>
 				<dt class="ti-key">{field.key}</dt>
 				<dd class="ti-value">
@@ -29,7 +44,7 @@
 			</div>
 		{/each}
 	</dl>
-{:else}
+{:else if !editSummary}
 	<div class="ti-empty">No parameters</div>
 {/if}
 

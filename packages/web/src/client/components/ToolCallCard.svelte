@@ -1,16 +1,45 @@
 <script lang="ts">
 	import { resolveAssistantLabel } from "@bound/shared/message-sender";
-	import { Check, ChevronDown, ChevronUp, Cog, Wrench, X } from "lucide-svelte";
+	import {
+		Check,
+		ChevronDown,
+		ChevronUp,
+		Cog,
+		FileSearch,
+		LoaderCircle,
+		Wrench,
+		X,
+	} from "lucide-svelte";
 	import { untrack } from "svelte";
+	import type { FileMetadata } from "../lib/file-tree";
+	import { EMPTY_LIVE_TOOLS, formatElapsed, type LiveToolState } from "../lib/live-tool-activity";
 	import { renderMarkdown } from "../lib/markdown";
+	import { enhanceMarkdown } from "../lib/md-enhance";
 	import { groupMedia, type VisualMediaItem } from "../lib/media-gallery";
-	import { mermaid } from "../lib/mermaid";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
 	import { parseToolCallContent } from "../lib/tool-call-content";
 	import { previewToolInput } from "../lib/tool-input-format";
-	import { parseToolResultContent, type ToolResultDisplay } from "../lib/tool-result-content";
+	import {
+		formatOffloadSize,
+		parseToolResultContent,
+		type ToolResultDisplay,
+		type ToolResultOffload,
+	} from "../lib/tool-result-content";
+	import {
+		isReadTool,
+		parseReadResult,
+		type ReadSection,
+		type ResultTable as ResultTableData,
+		summarizeEditInput,
+		tableForToolResult,
+		unifiedDiffStats,
+	} from "../lib/tool-result-renderers";
+	import CodeLines from "./CodeLines.svelte";
+	import CopyButton from "./CopyButton.svelte";
+	import FilePreviewModal from "./FilePreviewModal.svelte";
 	import MediaGallery from "./MediaGallery.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
+	import ResultTable from "./ResultTable.svelte";
 	import TaskCard from "./TaskCard.svelte";
 	import ToolInputView from "./ToolInputView.svelte";
 
@@ -29,6 +58,9 @@
 	//     inline text render inside the collapsible, right before their
 	//     tool_use rows, so the thought that preceded each tool stays
 	//     attached to the tool.
+	//   - Calls still running (#628) surface as live cards under the group
+	//     header while it is collapsed, and as a running row when expanded;
+	//     the same row settles in place when the result lands.
 
 	interface ToolResultMsg {
 		content: string;
@@ -54,8 +86,13 @@
 		agentName?: string | null;
 		/** In an aux thread, the aux identity's name; takes precedence over `agentName`. */
 		auxAgentName?: string | null;
+		/** In-flight tool calls by tool_use id (#628): start time and latest MCP progress. */
+		liveTools?: LiveToolState;
+		/** Tool rows a transcript search opened (#631); they render expanded. */
+		forceOpenToolIds?: ReadonlySet<string>;
+		/** The tool row holding the active search hit, highlighted. */
+		activeToolUseId?: string | null;
 	}
-
 	const {
 		messages,
 		resultsByToolUseId = {},
@@ -63,6 +100,9 @@
 		modelDisplay = (modelId: string | null) => modelId ?? "",
 		agentName = null,
 		auxAgentName = null,
+		liveTools = EMPTY_LIVE_TOOLS,
+		forceOpenToolIds = new Set<string>(),
+		activeToolUseId = null,
 	}: Props = $props();
 
 	const roleLabel = $derived(resolveAssistantLabel({ auxAgentName, agentName }) ?? "Agent");
@@ -96,6 +136,22 @@
 		return out;
 	});
 
+	// #628: calls that have started running and have no result yet.
+	const runningUses = $derived(
+		allToolUses.filter((tu) => !resultsByToolUseId[tu.id] && liveTools.has(tu.id)),
+	);
+
+	// One clock for every running card; it only ticks while something runs.
+	let now = $state(Date.now());
+	$effect(() => {
+		if (runningUses.length === 0) return;
+		now = Date.now();
+		const timer = setInterval(() => {
+			now = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
+
 	const PEEK_MAX = 3;
 
 	function peekImages(display: ToolResultDisplay | undefined): VisualMediaItem[] {
@@ -103,6 +159,80 @@
 		return display.parts
 			.filter((p): p is VisualMediaItem => p.kind === "image" || p.kind === "video")
 			.slice(0, PEEK_MAX);
+	}
+
+	function textOf(display: ToolResultDisplay | undefined): string {
+		if (!display) return "";
+		return display.parts
+			.filter((p): p is { kind: "text"; text: string } => p.kind === "text")
+			.map((p) => p.text)
+			.join("\n");
+	}
+
+	/** What a tool result's copy button copies: the streams for shells, else the text body. */
+	function copyTextFor(display: ToolResultDisplay): string {
+		if (display.shell) {
+			return [display.shell.stdout, display.shell.stderr].filter(Boolean).join("\n");
+		}
+		return textOf(display);
+	}
+
+	// #630: structured projections. Only text-only, non-error bodies qualify.
+	function targetPath(input: unknown): string | null {
+		if (!input || typeof input !== "object") return null;
+		const rec = input as Record<string, unknown>;
+		if (typeof rec.file_path === "string") return rec.file_path;
+		if (typeof rec.path === "string") return rec.path;
+		return null;
+	}
+
+	function readSectionsFor(
+		name: string,
+		input: unknown,
+		display: ToolResultDisplay,
+		isErr: boolean,
+	): ReadSection[] | null {
+		if (isErr || !isReadTool(name) || display.guard || display.offload) return null;
+		if (!display.parts.every((p) => p.kind === "text")) return null;
+		return parseReadResult(textOf(display), targetPath(input));
+	}
+
+	function tableFor(
+		name: string,
+		display: ToolResultDisplay,
+		isErr: boolean,
+	): ResultTableData | null {
+		if (isErr || display.guard || display.offload) return null;
+		if (!display.parts.every((p) => p.kind === "text")) return null;
+		return tableForToolResult(name, textOf(display));
+	}
+
+	/** `+N −M` for edit calls: from the input hunks, or a unified diff in the result. */
+	function editStat(
+		name: string,
+		input: unknown,
+		display: ToolResultDisplay | undefined,
+	): { added: number; removed: number } | null {
+		const fromInput = summarizeEditInput(name, input);
+		if (fromInput) return { added: fromInput.added, removed: fromInput.removed };
+		return display ? unifiedDiffStats(textOf(display)) : null;
+	}
+
+	// #629: open an offloaded result's full output in the file preview modal.
+	// The modal fetches lazily on mount, so nothing loads until the click.
+	let offloadPreview = $state<{ file: FileMetadata; missing: string } | null>(null);
+
+	function inspectOffload(offload: ToolResultOffload): void {
+		if (!offload.path) return;
+		offloadPreview = {
+			file: {
+				path: offload.path,
+				size_bytes: offload.chars ?? 1,
+				is_binary: 0,
+			} as unknown as FileMetadata,
+			missing:
+				"The offloaded output is no longer available — the file was pruned or lives on another host.",
+		};
 	}
 
 	const summaryNames = $derived.by(() => {
@@ -164,8 +294,12 @@
 	let expanded = $state(false);
 	let expandedTools = $state(new Set<string>());
 
+	// A search hit inside this group opens it without touching the user's toggles.
+	const forcedOpen = $derived(allToolUses.some((tu) => forceOpenToolIds.has(tu.id)));
+	const groupOpen = $derived(expanded || forcedOpen);
+
 	function toggleGroup(): void {
-		expanded = !expanded;
+		expanded = !groupOpen;
 	}
 
 	function toggleTool(id: string): void {
@@ -194,7 +328,7 @@
 
 	{#if firstParsed?.inlineText}
 		{#if renderedFirstText}
-			<div class="inline-text md-content" use:mermaid={renderedFirstText}>
+			<div class="inline-text md-content" use:enhanceMarkdown={renderedFirstText}>
 				{@html renderedFirstText}
 			</div>
 		{:else}
@@ -214,20 +348,51 @@
 		</div>
 	{/if}
 
+	{#snippet liveTail(tu: { id: string; name: string })}
+		{@const live = liveTools.get(tu.id)}
+		{#if live?.progress}
+			<div class="live-progress">{live.progress}</div>
+		{/if}
+	{/snippet}
+
 	{#if totalCount > 0}
 		<div class="tg">
-			<button type="button" class="tg-header" onclick={toggleGroup} aria-expanded={expanded}>
+			<button type="button" class="tg-header" onclick={toggleGroup} aria-expanded={groupOpen}>
 				<span class="tg-chevron">
-					{#if expanded}<ChevronUp size={12} />{:else}<ChevronDown size={12} />{/if}
+					{#if groupOpen}<ChevronUp size={12} />{:else}<ChevronDown size={12} />{/if}
 				</span>
 				<span class="tg-count">{totalCount} tool call{totalCount === 1 ? "" : "s"}</span>
 				<span class="tg-summary">
 					{summaryNames.slice(0, 3).join(" · ")}{#if summaryNames.length === 3 && totalCount > 3}
 						· +{totalCount - 3}{/if}
 				</span>
+				{#if runningUses.length > 0}
+					<span class="tg-running">{runningUses.length} running</span>
+				{/if}
 			</button>
 
-			{#if expanded}
+			{#if !groupOpen && runningUses.length > 0}
+				<!-- #628: in-flight calls stay visible while the group is collapsed. -->
+				<div class="live-tools">
+					{#each runningUses as tu (tu.id)}
+						{@const live = liveTools.get(tu.id)}
+						<div class="live-tool" data-live-tool-id={tu.id}>
+							<div class="live-tool-head">
+								<span class="tr-icon live-spin"><LoaderCircle size={12} /></span>
+								<span class="tr-name">{tu.name}</span>
+								<span class="tr-preview">{previewToolInput(tu.name, tu.input)}</span>
+								<span class="tr-meta">
+									<span class="live-elapsed">{live ? formatElapsed(now - live.startedAt) : ""}</span
+									>
+								</span>
+							</div>
+							{@render liveTail(tu)}
+						</div>
+					{/each}
+				</div>
+			{/if}
+
+			{#if groupOpen}
 				<div class="tg-body">
 					{#each parsedMessages as p, idx}
 						{#if idx > 0 && (p.thinkingText || p.redactedThinking)}
@@ -240,7 +405,7 @@
 						{#if idx > 0 && p.inlineText}
 							{@const inner = innerRendered[idx]}
 							{#if inner}
-								<div class="inline-text md-content inner-inline" use:mermaid={inner}>
+								<div class="inline-text md-content inner-inline" use:enhanceMarkdown={inner}>
 									{@html inner}
 								</div>
 							{:else}
@@ -250,13 +415,16 @@
 						{#each p.toolUses as tu (tu.id)}
 							{@const result = resultsByToolUseId[tu.id]}
 							{@const display = parsedResults[tu.id]}
+							{@const live = result ? undefined : liveTools.get(tu.id)}
 							{@const peek = peekImages(display)}
-							{@const isErr = result && result.exit_code != null && result.exit_code !== 0}
+							{@const isErr = Boolean(result && result.exit_code != null && result.exit_code !== 0)}
 							{@const exitCode = result?.exit_code ?? display?.shell?.exitCode ?? null}
 							{@const shell = display?.shell}
 							{@const guard = display?.guard}
+							{@const offload = display?.offload}
+							{@const stat = editStat(tu.name, tu.input, display)}
 							{@const hasBody = display
-								? guard
+								? guard || offload
 									? true
 									: shell
 										? Boolean(
@@ -264,14 +432,22 @@
 											)
 										: display.parts.length > 0
 								: false}
-							{@const isOpen = expandedTools.has(tu.id)}
-							<div class="tool-row" class:tool-row-expanded={isOpen}>
+							{@const isOpen = expandedTools.has(tu.id) || forceOpenToolIds.has(tu.id)}
+							<div
+								class="tool-row"
+								class:tool-row-expanded={isOpen}
+								class:tool-row-running={Boolean(live)}
+								class:search-active={activeToolUseId === tu.id}
+								data-tool-use-id={tu.id}
+							>
 								<button type="button" class="tool-row-header" onclick={() => toggleTool(tu.id)}>
 									<!-- #534: completion state leads the row, like the TUI's one-line tools. -->
 									{#if result}
 										<span class="tr-icon tr-done" class:tr-error={isErr}>
 											{#if isErr}<X size={12} />{:else}<Check size={12} />{/if}
 										</span>
+									{:else if live}
+										<span class="tr-icon live-spin"><LoaderCircle size={12} /></span>
 									{:else}
 										<span class="tr-icon"><Wrench size={12} /></span>
 									{/if}
@@ -296,8 +472,16 @@
 											</span>
 										{/if}
 									{/if}
-									{#if result && ((isErr && exitCode != null) || display?.duration)}
+									{#if stat || live || (result && ((isErr && exitCode != null) || display?.duration || offload))}
 										<span class="tr-meta">
+											{#if stat}<span class="tr-stat"
+													><span class="tr-stat-add">+{stat.added}</span>
+													<span class="tr-stat-del">-{stat.removed}</span></span
+												>{/if}
+											{#if offload}<span class="tr-offload-badge">offloaded</span>{/if}
+											{#if live}<span class="live-elapsed"
+													>{formatElapsed(now - live.startedAt)}</span
+												>{/if}
 											{#if isErr && exitCode != null}<span class="tr-exit">exit {exitCode}</span
 												>{/if}
 											{#if display?.duration}<span class="tr-duration">{display.duration}</span
@@ -309,13 +493,45 @@
 									</span>
 								</button>
 
+								{#if live && !isOpen}
+									{@render liveTail(tu)}
+								{/if}
+
 								{#if isOpen}
 									<ToolInputView name={tu.name} input={tu.input} />
 									{#if result && display}
 										{#if hasBody}
+											{@const readSections = readSectionsFor(tu.name, tu.input, display, isErr)}
+											{@const table = readSections ? null : tableFor(tu.name, display, isErr)}
 											<div class="tr-divider"></div>
 											<div class="tr-result">
-												{#if guard}
+												{#if !guard && !offload}
+													<div class="tr-result-actions">
+														<CopyButton
+															text={() => copyTextFor(display)}
+															label="Copy tool output"
+														/>
+													</div>
+												{/if}
+												{#if offload}
+													<!-- #629: the pointer's agent coaching never reaches the operator. -->
+													<div class="tr-offload" data-offload-available={offload.available}>
+														<span class="tr-offload-size">{formatOffloadSize(offload.chars)}</span>
+														{#if offload.path}<span class="tr-offload-path">{offload.path}</span
+															>{/if}
+														{#if offload.available && offload.path}
+															<button
+																type="button"
+																class="tr-offload-inspect"
+																onclick={() => inspectOffload(offload)}
+															>
+																<FileSearch size={11} /> Inspect output
+															</button>
+														{:else}
+															<span class="tr-offload-gone">output pruned</span>
+														{/if}
+													</div>
+												{:else if guard}
 													<!-- #581: guard verdicts render as a uniform banner, never a raw error. -->
 													<div
 														class="tr-guard"
@@ -357,6 +573,27 @@
 															class="tr-output tr-output-stderr"
 															class:tr-output-error={isErr}>{shell.stderr}</pre>
 													{/if}
+												{:else if readSections}
+													<!-- #630: reads highlight by the target file's language. -->
+													{#each readSections as section, sIdx (sIdx)}
+														<div class="tr-read">
+															{#if section.path && readSections.length > 1}
+																<div class="tr-read-path">{section.path}</div>
+															{/if}
+															{#if section.lines.length > 0}
+																<CodeLines
+																	lines={section.lines}
+																	startLine={section.startLine}
+																	lang={section.lang}
+																/>
+															{/if}
+															{#each section.notes as note, nIdx (nIdx)}
+																<div class="tr-read-note">{note}</div>
+															{/each}
+														</div>
+													{/each}
+												{:else if table}
+													<ResultTable {table} />
 												{:else}
 													{#each groupMedia(display.parts) as part, partIdx (partIdx)}
 														{#if part.kind === "text"}
@@ -372,6 +609,12 @@
 												{/if}
 											</div>
 										{/if}
+									{:else if live}
+										<div class="tr-pending tr-running">
+											<LoaderCircle size={11} />
+											<span>Running · {formatElapsed(now - live.startedAt)}</span>
+										</div>
+										{@render liveTail(tu)}
 									{:else}
 										<div class="tr-pending">
 											<Cog size={11} /> <span>Awaiting result…</span>
@@ -386,6 +629,14 @@
 		</div>
 	{/if}
 </div>
+
+{#if offloadPreview}
+	<FilePreviewModal
+		file={offloadPreview.file}
+		unavailableText={offloadPreview.missing}
+		onClose={() => (offloadPreview = null)}
+	/>
+{/if}
 
 <style>
 	.tool-call-card {
@@ -730,5 +981,155 @@
 		font-size: 11.5px;
 		color: var(--ink-3);
 		font-style: italic;
+	}
+	/* #628: in-flight tool cards. */
+	.tg-running {
+		flex-shrink: 0;
+		font-family: var(--font-body);
+		font-size: 10.5px;
+		color: var(--accent);
+	}
+
+	.live-tools {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		margin-top: 4px;
+	}
+
+	.live-tool {
+		background: var(--paper-2);
+		border: 1px solid var(--rule-faint);
+		border-left: 3px solid var(--line-color);
+	}
+
+	.live-tool-head {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 7px 11px;
+	}
+
+	.live-spin {
+		animation: live-spin 1.1s linear infinite;
+	}
+
+	@keyframes live-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.live-spin {
+			animation: none;
+		}
+	}
+
+	.live-elapsed {
+		color: var(--accent);
+	}
+
+	.live-progress {
+		padding: 2px 11px 6px;
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		color: var(--ink-3);
+	}
+
+	.tr-running {
+		font-style: normal;
+		color: var(--accent);
+	}
+
+	.search-active {
+		outline: 2px solid var(--accent);
+		outline-offset: -1px;
+	}
+
+	/* #631: copy control on expanded results. */
+	.tr-result {
+		position: relative;
+	}
+
+	.tr-result-actions {
+		position: absolute;
+		top: 4px;
+		right: 6px;
+		z-index: 1;
+	}
+
+	/* #629: offloaded result summary. */
+	.tr-offload {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		padding: 7px 11px;
+		background: var(--paper);
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.tr-offload-size {
+		font-variant-numeric: tabular-nums;
+		color: var(--ink-2);
+	}
+
+	.tr-offload-path {
+		overflow-wrap: anywhere;
+		color: var(--ink-4);
+	}
+
+	.tr-offload-inspect {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		margin-left: auto;
+		padding: 2px 8px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		font: inherit;
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+
+	.tr-offload-inspect:hover {
+		border-color: var(--ink-3);
+	}
+
+	.tr-offload-gone,
+	.tr-offload-badge {
+		font-style: italic;
+		color: var(--ink-4);
+	}
+
+	/* #630: edit stats and read sections. */
+	.tr-stat {
+		display: inline-flex;
+		gap: 4px;
+		font-weight: 600;
+	}
+
+	.tr-stat-add {
+		color: var(--ok);
+	}
+
+	.tr-stat-del {
+		color: var(--err);
+	}
+
+	.tr-read {
+		padding: 6px 11px 8px;
+		background: var(--paper);
+	}
+
+	.tr-read-path,
+	.tr-read-note {
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+		color: var(--ink-4);
+		padding: 2px 0;
 	}
 </style>

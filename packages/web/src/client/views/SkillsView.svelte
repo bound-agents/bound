@@ -10,7 +10,7 @@
 	import { client } from "../lib/bound";
 	import { formatBytes, formatRelativeTime } from "../lib/format-time";
 	import { renderMarkdown } from "../lib/markdown";
-	import { mermaid } from "../lib/mermaid";
+	import { enhanceMarkdown } from "../lib/md-enhance";
 	import { fetchCached, peekCache } from "../lib/swr-cache";
 	import { deleteControlsFor } from "./skills-view-logic";
 
@@ -350,7 +350,7 @@
 		{/if}
 
 		{#if content}
-			<div class="skill-content md-content" use:mermaid={content}>{@html content}</div>
+			<div class="skill-content md-content" use:enhanceMarkdown={content}>{@html content}</div>
 		{/if}
 
 		{#if detail?.files && detail.files.length > 0}

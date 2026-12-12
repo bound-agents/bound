@@ -2,17 +2,21 @@
 	import { isInlineMediaReplyMarker, parseInlineMedia } from "@bound/shared/inline-media";
 	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
+	import { FileSearch } from "lucide-svelte";
+	import type { FileMetadata } from "../lib/file-tree";
 	import { renderMarkdown } from "../lib/markdown";
+	import { enhanceMarkdown } from "../lib/md-enhance";
 	import {
 		groupMedia,
 		type MediaItem,
 		mediaItemFromBlock,
 		mediaItemsFromMetadata,
 	} from "../lib/media-gallery";
-	import { mermaid } from "../lib/mermaid";
 	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
-	import { parseToolResultContent } from "../lib/tool-result-content";
+	import { formatOffloadSize, parseToolResultContent } from "../lib/tool-result-content";
+	import CopyButton from "./CopyButton.svelte";
+	import FilePreviewModal from "./FilePreviewModal.svelte";
 	import MediaAudio from "./MediaAudio.svelte";
 	import MediaGallery from "./MediaGallery.svelte";
 	import ReasoningBlock from "./ReasoningBlock.svelte";
@@ -59,6 +63,20 @@
 	// media collapse into one gallery (#475).
 	const toolResult = $derived(role === "tool_result" ? parseToolResultContent(content) : null);
 	const toolResultParts = $derived(toolResult ? groupMedia(toolResult.parts) : []);
+
+	// #629: an offloaded result opens its full output in the file preview modal,
+	// which fetches lazily on mount.
+	let offloadFile = $state<FileMetadata | null>(null);
+
+	function inspectOffload(): void {
+		const offload = toolResult?.offload;
+		if (!offload?.path) return;
+		offloadFile = {
+			path: offload.path,
+			size_bytes: offload.chars ?? 1,
+			is_binary: 0,
+		} as unknown as FileMetadata;
+	}
 
 	// Developer rows carry injected context (#323). Notification rows parse into a
 	// labelled card with the provenance tag stripped; the agent still reads the
@@ -167,6 +185,14 @@
 	// Rendered HTML keyed by displayBlocks index (text blocks only).
 	let renderedMap = $state<Record<number, string>>({});
 
+	// #631: the header copy button copies the message's raw markdown text.
+	const copyableText = $derived(
+		displayBlocks
+			.filter((b): b is TextBlock => b.kind === "text")
+			.map((b) => b.text)
+			.join("\n\n"),
+	);
+
 	$effect(() => {
 		if (role !== "assistant" && role !== "user") {
 			renderedMap = {};
@@ -196,21 +222,43 @@
 				{roleLabel}
 			</span>
 		</div>
-		{#each toolResultParts as part, partIdx (partIdx)}
-			{#if part.kind === "text"}
-				<pre class="tool-output" class:tool-output-error={isError}>{part.text}</pre>
-			{:else if part.kind === "gallery"}
-				<div class="content-image"><MediaGallery items={part.items} /></div>
-			{:else if part.kind === "audio"}
-				<MediaAudio item={part} />
-			{:else}
-				<div class="tool-attachment mono">{part.label}</div>
-			{/if}
-		{/each}
+		{#if toolResult?.offload}
+			{@const offload = toolResult.offload}
+			<div class="tool-offload mono" data-offload-available={offload.available}>
+				<span>{offload.tool || "tool"} output offloaded · {formatOffloadSize(offload.chars)}</span>
+				{#if offload.path}<span class="tool-offload-path">{offload.path}</span>{/if}
+				{#if offload.available && offload.path}
+					<button type="button" class="tool-offload-inspect" onclick={inspectOffload}>
+						<FileSearch size={11} /> Inspect output
+					</button>
+				{:else}
+					<span class="tool-offload-gone">output pruned</span>
+				{/if}
+			</div>
+		{:else}
+			{#each toolResultParts as part, partIdx (partIdx)}
+				{#if part.kind === "text"}
+					<pre class="tool-output" class:tool-output-error={isError}>{part.text}</pre>
+				{:else if part.kind === "gallery"}
+					<div class="content-image"><MediaGallery items={part.items} /></div>
+				{:else if part.kind === "audio"}
+					<MediaAudio item={part} />
+				{:else}
+					<div class="tool-attachment mono">{part.label}</div>
+				{/if}
+			{/each}
+		{/if}
 		{#if toolResult?.duration}
 			<div class="tool-duration">{toolResult.duration}</div>
 		{/if}
 	</div>
+	{#if offloadFile}
+		<FilePreviewModal
+			file={offloadFile}
+			unavailableText="The offloaded output is no longer available — the file was pruned or lives on another host."
+			onClose={() => (offloadFile = null)}
+		/>
+	{/if}
 {:else if role === "alert"}
 	<div class="message alert" style="--line-color: {lineColor}">
 		<div class="role-row">
@@ -248,6 +296,11 @@
 					<span class="model-note" title={modelNoteTitle ?? undefined}>{modelNote}</span>
 				{/if}
 			{/if}
+			{#if copyableText}
+				<span class="row-actions">
+					<CopyButton text={copyableText} label="Copy message" />
+				</span>
+			{/if}
 		</div>
 		{#each renderBlocks as block, i (i)}
 			{#if block.kind === "thinking"}
@@ -257,7 +310,7 @@
 			{:else if block.kind === "audio"}
 				<MediaAudio item={block} />
 			{:else if renderedMap[block.index]}
-				<div class="content md-content" use:mermaid={renderedMap[block.index]}>
+				<div class="content md-content" use:enhanceMarkdown={renderedMap[block.index]}>
 					{@html renderedMap[block.index]}
 				</div>
 			{:else}
@@ -563,5 +616,150 @@
 		font-family: var(--font-mono);
 		color: var(--ink-3);
 		opacity: 0.8;
+	}
+
+	.row-actions {
+		margin-left: auto;
+		opacity: 0;
+		transition: opacity 0.12s ease;
+	}
+
+	.message:hover .row-actions,
+	.row-actions:focus-within {
+		opacity: 1;
+	}
+
+	@media (hover: none) {
+		.row-actions {
+			opacity: 1;
+		}
+	}
+
+	.tool-offload {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-top: 6px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		color: var(--ink-3);
+	}
+
+	.tool-offload-path {
+		color: var(--ink-4);
+		overflow-wrap: anywhere;
+	}
+
+	.tool-offload-inspect {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		padding: 2px 8px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		font: inherit;
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+
+	.tool-offload-gone {
+		font-style: italic;
+		color: var(--ink-4);
+	}
+
+	/* #631: copy control injected into rendered fences (lib/md-enhance.ts). */
+	:global(.md-content pre.md-code-block) {
+		position: relative;
+	}
+
+	:global(.md-content .md-code-copy) {
+		position: absolute;
+		top: 6px;
+		right: 6px;
+		padding: 1px 7px;
+		background: var(--paper);
+		border: 1px solid var(--rule-soft);
+		border-radius: 3px;
+		font: 10.5px/1.4 var(--font-body);
+		color: var(--ink-3);
+		cursor: pointer;
+		opacity: 0;
+		transition: opacity 0.12s ease;
+	}
+
+	:global(.md-content pre.md-code-block:hover .md-code-copy),
+	:global(.md-content .md-code-copy:focus-visible),
+	:global(.md-content .md-code-copy[data-copied]) {
+		opacity: 1;
+	}
+
+	:global(.md-content .md-code-copy[data-copied]) {
+		color: var(--ok);
+	}
+
+	/* #632: Mermaid diagrams (lib/mermaid.ts), paper-and-ink. */
+	:global(.md-content pre.mermaid.mermaid-rendered) {
+		position: relative;
+		padding: 10px 12px;
+		background: var(--paper);
+		border-left-color: var(--ink);
+		white-space: normal;
+	}
+
+	:global(.md-content .mermaid-diagram) {
+		display: flex;
+		justify-content: center;
+		overflow-x: auto;
+	}
+
+	:global(.md-content .mermaid-diagram svg) {
+		max-width: 100%;
+		height: auto;
+	}
+
+	:global(.md-content .mermaid-toolbar) {
+		display: flex;
+		justify-content: flex-end;
+		gap: 4px;
+		margin-bottom: 4px;
+	}
+
+	:global(.md-content .mermaid-action) {
+		padding: 1px 7px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		border-radius: 3px;
+		font: 10.5px/1.4 var(--font-body);
+		color: var(--ink-3);
+		cursor: pointer;
+	}
+
+	:global(.md-content .mermaid-action:hover) {
+		color: var(--ink);
+		border-color: var(--ink-3);
+	}
+
+	:global(.md-content .mermaid-source) {
+		display: block;
+		white-space: pre-wrap;
+		font: 12px/1.55 var(--font-mono);
+		color: var(--ink-2);
+	}
+
+	:global(.md-content .mermaid-source[hidden]),
+	:global(.md-content .mermaid-diagram[hidden]) {
+		display: none;
+	}
+
+	:global(.md-content pre.mermaid.mermaid-error) {
+		border-left-color: var(--err);
+	}
+
+	:global(.md-content .mermaid-error-note) {
+		display: block;
+		margin-bottom: 6px;
+		font: 10.5px/1.4 var(--font-body);
+		color: var(--err);
 	}
 </style>

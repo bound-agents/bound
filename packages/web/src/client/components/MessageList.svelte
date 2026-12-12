@@ -11,6 +11,7 @@
 		prunePersistedAuxInvokes,
 	} from "../lib/aux-invoke-cards";
 	import { fmtHhmm } from "../lib/format-time";
+	import { EMPTY_LIVE_TOOLS, type LiveToolState } from "../lib/live-tool-activity";
 	import type { McpAppInstance } from "../lib/mcp-app-store";
 	import {
 		type DisplayItem as GroupedDisplayItem,
@@ -18,6 +19,7 @@
 		parseContentBlocks,
 		toolUseIdsInItem,
 	} from "../lib/message-grouping";
+	import { findTranscriptHits, wrapHitIndex } from "../lib/transcript-search";
 	import { captureYardAnchors, placeYardTrees, type YardRunAnchor } from "../lib/yard-anchoring";
 	import type { YardTreeSnapshot } from "../lib/yard-execution";
 	import AuxInvokeCard from "./AuxInvokeCard.svelte";
@@ -109,6 +111,14 @@
 		onRetrySubstitution?: () => void;
 		/** Thread id, used to key per-thread notice dismissal (#391). */
 		threadId?: string | null;
+		/** In-flight tool calls (#628), keyed by tool_use id. */
+		liveTools?: LiveToolState;
+		/** Transcript search query (#631); empty disables search. */
+		searchQuery?: string;
+		/** Index of the active hit; wraps modulo the hit count. */
+		searchIndex?: number;
+		/** Reports the hit count whenever it changes. */
+		onSearchResults?: (count: number) => void;
 	}
 
 	const {
@@ -136,6 +146,10 @@
 		modelSubstitution = null,
 		onRetrySubstitution = undefined,
 		threadId = null,
+		liveTools = EMPTY_LIVE_TOOLS,
+		searchQuery = "",
+		searchIndex = 0,
+		onSearchResults = undefined,
 	}: Props = $props();
 
 	// Header for the in-progress agent turn: the aux identity in an aux thread,
@@ -497,6 +511,41 @@
 
 	// Render time as HH:MM in the local timezone — matches the reference
 	// signage aesthetic (tabular-numeric mono, 24-hour).
+
+	// --- Transcript search (#631) ---
+	const searchHits = $derived(findTranscriptHits(displayItems, resultsByToolUseId, searchQuery));
+	const activeHit = $derived(
+		searchHits.length > 0 ? searchHits[wrapHitIndex(searchIndex, searchHits.length)] : null,
+	);
+	const hitKeys = $derived(new Set(searchHits.map((h) => h.key)));
+	// Only the active hit's tool row opens, so stepping through hits never
+	// leaves a trail of expanded groups behind.
+	const forceOpenToolIds = $derived(
+		activeHit?.toolUseId ? new Set([activeHit.toolUseId]) : new Set<string>(),
+	);
+
+	let reportedHitCount = -1;
+	$effect(() => {
+		const count = searchHits.length;
+		if (count === reportedHitCount) return;
+		reportedHitCount = count;
+		onSearchResults?.(count);
+	});
+
+	$effect(() => {
+		const hit = activeHit;
+		if (!hit || !scrollContainer) return;
+		const esc = (v: string) =>
+			typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v;
+		const selector = hit.toolUseId
+			? `[data-tool-use-id="${esc(hit.toolUseId)}"]`
+			: `[data-item-key="${esc(hit.key)}"]`;
+		tick().then(() => {
+			const target = scrollContainer?.querySelector(selector) as HTMLElement | null;
+			target?.scrollIntoView({ block: "center", behavior: "smooth" });
+		});
+	});
+
 	function dotKind(item: DisplayItem): "user" | "assistant" | "alert" | "system" | "notification" {
 		if (item.kind === "toolGroup") return "assistant";
 		const role = item.msg.role;
@@ -577,6 +626,9 @@
 				<div
 					class="turn-row"
 					class:dimmed={turnRange !== null && !active}
+					class:search-hit={hitKeys.has(item.key)}
+					class:search-active={activeHit?.key === item.key && !activeHit?.toolUseId}
+					data-item-key={item.key}
 					data-turn-active={active && turnRange ? "" : undefined}
 					data-message-id={item.kind === "message" ? item.msg.id : undefined}
 					data-message-role={item.kind === "message" ? item.msg.role : "tool_call"}
@@ -603,6 +655,9 @@
 								{modelDisplay}
 								{agentName}
 								{auxAgentName}
+								{liveTools}
+								{forceOpenToolIds}
+								activeToolUseId={activeHit?.key === item.key ? activeHit.toolUseId : null}
 							/>
 						{:else}
 							{@const note = noteForItem(item)}
@@ -776,6 +831,16 @@
 
 	.turn-row.dimmed {
 		opacity: 0.32;
+	}
+
+	/* #631: transcript search hits. */
+	.turn-row.search-hit .row-content {
+		box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+	}
+
+	.turn-row.search-active .row-content {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 
 	.time-gutter {

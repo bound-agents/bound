@@ -52,7 +52,7 @@ function container(...sources: string[]): HTMLElement {
 	return node as unknown as HTMLElement;
 }
 
-describe("mermaid action", () => {
+describe("renderDiagrams", () => {
 	beforeEach(() => {
 		renderState.render = async (id) => ({ svg: `<svg data-id="${id}">ok</svg>` });
 		renderState.initializeCalls = [];
@@ -61,37 +61,37 @@ describe("mermaid action", () => {
 	});
 
 	it("renders a carrier to SVG and marks it processed and rendered", async () => {
-		const { mermaid } = await import("../mermaid");
+		const { renderDiagrams } = await import("../mermaid");
 		const node = container("graph TD; A-->B");
-		mermaid(node, "<html>");
+		void renderDiagrams(node);
 		// Let the async renderDiagrams microtask chain settle.
 		await new Promise((r) => setTimeout(r, 0));
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
 		expect(block.getAttribute("data-processed")).toBe("true");
 		expect(block.classList.contains("mermaid-rendered")).toBe(true);
-		expect(block.innerHTML).toContain("<svg");
+		expect(block.querySelector(".mermaid-diagram")?.innerHTML).toContain("<svg");
 		expect(renderState.renderCalls).toHaveLength(1);
 		expect(renderState.renderCalls[0].source).toBe("graph TD; A-->B");
 	});
 
 	it("does not re-render an already-processed block on update", async () => {
-		const { mermaid } = await import("../mermaid");
+		const { renderDiagrams } = await import("../mermaid");
 		const node = container("graph TD; A-->B");
-		const action = mermaid(node, "<html>");
+		void renderDiagrams(node);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(renderState.renderCalls).toHaveLength(1);
 
 		// A second update with the same (now-processed) carrier renders nothing new.
-		action.update();
+		void renderDiagrams(node);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(renderState.renderCalls).toHaveLength(1);
 	});
 
 	it("skips carriers whose source is blank but still marks them processed", async () => {
-		const { mermaid } = await import("../mermaid");
+		const { renderDiagrams } = await import("../mermaid");
 		const node = container("   ");
-		mermaid(node, "<html>");
+		void renderDiagrams(node);
 		await new Promise((r) => setTimeout(r, 0));
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
@@ -103,22 +103,25 @@ describe("mermaid action", () => {
 		renderState.render = async () => {
 			throw new Error("bad diagram syntax");
 		};
-		const { mermaid } = await import("../mermaid");
+		const { renderDiagrams } = await import("../mermaid");
 		const node = container("not a diagram");
-		mermaid(node, "<html>");
+		void renderDiagrams(node);
 		await new Promise((r) => setTimeout(r, 0));
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
 		expect(block.classList.contains("mermaid-error")).toBe(true);
 		expect(block.getAttribute("title")).toBe("bad diagram syntax");
-		// Raw source stays visible — innerHTML was not replaced.
-		expect(block.textContent).toBe("not a diagram");
+		// Raw source stays visible beside a compact parse-error note (#632).
+		expect(block.textContent).toContain("not a diagram");
+		expect(block.querySelector(".mermaid-error-note")?.textContent).toBe(
+			"Diagram error: bad diagram syntax",
+		);
 	});
 
 	it("is a no-op when there are no unprocessed carriers", async () => {
-		const { mermaid } = await import("../mermaid");
+		const { renderDiagrams } = await import("../mermaid");
 		const node = localDoc.createElement("div") as unknown as HTMLElement;
-		mermaid(node, "<html>");
+		void renderDiagrams(node);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(renderState.renderCalls).toHaveLength(0);
 	});

@@ -8,7 +8,7 @@
 	// normal assistant turn.
 
 	import { renderMarkdown } from "../lib/markdown";
-	import { mermaid } from "../lib/mermaid";
+	import { enhanceMarkdown } from "../lib/md-enhance";
 
 	interface Props {
 		text: string;
@@ -77,7 +77,9 @@
 					Reasoning was redacted by the provider's safety filters.
 				</em>
 			{:else if rendered}
-				<div class="reasoning-prose md-content" use:mermaid={rendered}>{@html rendered}</div>
+				<div class="reasoning-prose md-content" use:enhanceMarkdown={rendered}>
+					{@html rendered}
+				</div>
 			{:else}
 				<div class="reasoning-prose">{text}</div>
 			{/if}

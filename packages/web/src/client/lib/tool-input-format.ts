@@ -44,7 +44,8 @@ function targetPath(input: Record<string, unknown>): string | null {
 	return null;
 }
 
-function langFromPath(path: string | null): string | null {
+/** The lowercased file extension of `path` (its highlight language hint), or null. */
+export function langFromPath(path: string | null): string | null {
 	if (!path) return null;
 	const base = path.split(/[\\/]/).pop() ?? "";
 	const dot = base.lastIndexOf(".");

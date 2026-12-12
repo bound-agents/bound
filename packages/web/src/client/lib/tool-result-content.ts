@@ -51,6 +51,63 @@ export interface ToolResultDisplay {
 	 * as a distinct guard banner rather than a raw error body.
 	 */
 	guard?: ToolGuardVerdict;
+	/**
+	 * Set when the result was offloaded to a file (#629): the persisted body is
+	 * the agent-facing `[Tool result offloaded: …]` pointer. The operator view
+	 * renders a compact summary instead of the pointer's usage coaching.
+	 */
+	offload?: ToolResultOffload;
+}
+
+/** An offloaded tool result's pointer, minus the agent-only usage instructions. */
+export interface ToolResultOffload {
+	/** Original result size in characters, or null when the pointer omits it. */
+	chars: number | null;
+	/** The tool that produced the result. */
+	tool: string;
+	/** Where the full output lives, or null when unknown. */
+	path: string | null;
+	/** False for the `[Tool result offload unavailable: …]` form (file pruned). */
+	available: boolean;
+}
+
+const OFFLOAD_RE =
+	/^\[Tool result offloaded: (\d+) characters from "([^"]*)"\]\r?\n(?:[^\n]*?saved to: (\S+))?/;
+const OFFLOAD_UNAVAILABLE_RE = /^\[Tool result offload unavailable: ([^\]\n]*)\]/;
+
+/**
+ * Parse an offload pointer (see `buildOffloadMessage` in @bound/shared). The
+ * trailing `Use bash to read or filter it…` lines are coaching for the agent
+ * and are dropped. Null for any other body.
+ */
+export function parseOffloadStub(text: string): ToolResultOffload | null {
+	const body = text.trimStart();
+	const live = OFFLOAD_RE.exec(body);
+	if (live) {
+		return { chars: Number(live[1]), tool: live[2], path: live[3] ?? null, available: true };
+	}
+	const gone = OFFLOAD_UNAVAILABLE_RE.exec(body);
+	if (gone) {
+		const detail = gone[1];
+		const chars = /(\d+) characters/.exec(detail);
+		const tool = /from "([^"]*)"/.exec(detail);
+		const path = /(?:saved to|path)[: ]+(\S+)/.exec(body);
+		return {
+			chars: chars ? Number(chars[1]) : null,
+			tool: tool ? tool[1] : "",
+			path: path ? path[1] : null,
+			available: false,
+		};
+	}
+	return null;
+}
+
+/** `73.2k chars` / `912 chars` — compact size label for an offload summary. */
+export function formatOffloadSize(chars: number | null): string {
+	if (chars === null) return "size unknown";
+	if (chars < 1000) return `${chars} chars`;
+	if (chars < 1_000_000) return `${(chars / 1000).toFixed(1).replace(/\.0$/, "")}k chars`;
+	return `${(chars / 1_000_000).toFixed(1).replace(/\.0$/, "")}M chars`;
 }
 
 const BLOCK_TYPES = new Set(["text", "image", "document"]);
@@ -112,6 +169,11 @@ export function parseToolResultContent(content: string, toolName?: string): Tool
 	const display = parseDisplay(content);
 	if (!display.parts.every((p) => p.kind === "text")) return display;
 	const text = display.parts.map((p) => (p as { text: string }).text).join("\n");
+	const offload = parseOffloadStub(text);
+	if (offload) {
+		display.offload = offload;
+		return display;
+	}
 	const guard = parseToolGuard(text);
 	if (guard) {
 		display.guard = guard;

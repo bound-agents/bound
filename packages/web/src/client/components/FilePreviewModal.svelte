@@ -4,7 +4,7 @@
 	import { client } from "../lib/bound";
 	import { extensionToLanguage, getFileCategory } from "../lib/file-categories";
 	import type { FileMetadata } from "../lib/file-tree";
-	import { mermaid } from "../lib/mermaid";
+	import { enhanceMarkdown } from "../lib/md-enhance";
 
 	// Re-parent to the app root so the modal escapes Page's stacking context
 	// (z-index 2, below the top bar) while staying inside Svelte's event root.
@@ -17,9 +17,14 @@
 	interface Props {
 		file: FileMetadata;
 		onClose: () => void;
+		/**
+		 * Shown instead of the raw fetch error when the file cannot be loaded —
+		 * e.g. an offloaded tool result whose file was pruned (#629).
+		 */
+		unavailableText?: string | null;
 	}
 
-	const { file, onClose }: Props = $props();
+	const { file, onClose, unavailableText = null }: Props = $props();
 
 	let content = $state<string | null>(null);
 	let loading = $state(true);
@@ -181,8 +186,10 @@
 				</div>
 			{:else if error}
 				<div class="modal-error">
-					<p class="error-text">{error}</p>
-					<button class="retry-btn" onclick={retry}>Retry</button>
+					<p class="error-text">{unavailableText ?? error}</p>
+					{#if !unavailableText}
+						<button class="retry-btn" onclick={retry}>Retry</button>
+					{/if}
 				</div>
 			{:else if content === "" || file.size_bytes === 0}
 				<div class="modal-empty">
@@ -191,7 +198,7 @@
 			{:else if category === "code" && renderedHtml}
 				<div class="preview-code">{@html renderedHtml}</div>
 			{:else if category === "markdown" && renderedHtml}
-				<div class="preview-markdown" use:mermaid={renderedHtml}>{@html renderedHtml}</div>
+				<div class="preview-markdown" use:enhanceMarkdown={renderedHtml}>{@html renderedHtml}</div>
 			{:else if category === "image" && blobUrl}
 				<div class="preview-image">
 					<img src={blobUrl} alt={file.path.split("/").pop()} />
