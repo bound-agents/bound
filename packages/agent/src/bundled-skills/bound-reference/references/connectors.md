@@ -5,7 +5,7 @@ Bound wakes event-driven tasks through two paths:
 1. **MCP event subscriptions (`connector` tool + `connector_handles`)** — in-process platform connectors (**Discord** and **Telegram** ship in `@bound/platforms`) and external MCP servers (`mcp` config or cluster-registered) that advertise the `io.modelcontextprotocol/events` extension.
 2. **Operator-registered passive intakes (`webhooks`, `rss_feeds`, `checks`)** — inbound HTTP webhooks, polled RSS/Atom feeds, and scheduled zero-LLM sandbox pre-checks.
 
-All four write passive intake rows into `durable_work`, emit `connector:event`, and deliver their payloads into the bound task's synthetic wakeup `tool_result`.
+All four write passive intake rows into `durable_work`, emit `connector:event`, and deliver their payloads into the bound task's `<task-wakeup>` developer message.
 
 ## The `connector` tool
 
@@ -56,6 +56,6 @@ Live `webhooks` and `checks` rows protect their backing task from `cancel`, and 
 
 ## When an event wakes you
 
-1. **Read the wakeup `tool_result` already in context** — the scheduler has already claimed and folded the `connector_intake`, `webhook_intake`, `rss_intake`, or `check_intake` payload(s) into the synthetic `retrieve_task` result. Do not call `retrieve_task` or hunt `durable_work` for the current turn's payload.
+1. **Read the `<task-wakeup>` message already in context** — the scheduler has already claimed and folded the `connector_intake`, `webhook_intake`, `rss_intake`, or `check_intake` payload(s) into it. Do not hunt `durable_work` for the current turn's payload.
 2. **Follow connector instructions in context** for platform formatting, reply threading, and character caps.
 3. **Use your scoped tools** — connector-bound threads already carry that server's write tools; webhook/RSS/check threads run with standard agent tools unless also bound.

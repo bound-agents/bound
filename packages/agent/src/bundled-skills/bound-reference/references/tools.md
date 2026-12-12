@@ -5,7 +5,7 @@ Your live tool declarations are the source of truth for which tools exist in thi
 ## Tool families
 
 1. **Native agent tools** — JSON-schema tools built into Bound (`packages/agent/src/tools/index.ts`). The main agent gets the whole set; an auxiliary agent gets the set minus the capability boundary below, further narrowed by the identity's optional `tools` allowlist.
-2. **Server VFS and sandbox tools (`bms_*`)** — act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest. `retrieve_task` is a no-op stub matching the synthetic wakeup call the scheduler injects; never call it.
+2. **Server VFS and sandbox tools (`bms_*`)** — act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest. A scheduled task firing arrives as a `<task-wakeup>` developer message carrying the run number and payload; earlier firings in the thread appear as one-line collapsed markers.
 3. **Client workspace tools (`boundless_*`)** — present only while a `boundless` TUI, `--acp`, or `--workspace` session is attached, relayed automatically when the loop runs on another host. They act on the operator's host checkout, not the VFS. The shell tool is named for the client's shell (`boundless_bash`, `boundless_pwsh`, or `boundless_cmd`) and may be absent.
 4. **Platform connector tools and MCP commands** — connectors register `connector` plus platform tools scoped by thread binding (`references/connectors.md`). Connected MCP servers expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
 

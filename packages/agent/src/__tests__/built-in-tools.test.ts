@@ -29,8 +29,8 @@ describe("built-in-tools", () => {
 		return t;
 	}
 
-	it("creates the built-in VFS tools and retrieve_task", () => {
-		expect(tools.size).toBe(8);
+	it("creates the built-in VFS tools without the retired retrieve_task stub", () => {
+		expect(tools.size).toBe(7);
 		expect(tools.has("bms_read")).toBe(true);
 		expect(tools.has("bms_read_structure")).toBe(true);
 		expect(tools.has("bms_write")).toBe(true);
@@ -38,7 +38,8 @@ describe("built-in-tools", () => {
 		expect(tools.has("bms_search")).toBe(true);
 		expect(tools.has("bms_find_symbol")).toBe(true);
 		expect(tools.has("bms_ast_query")).toBe(true);
-		expect(tools.has("retrieve_task")).toBe(true);
+		// #51: retrieve_task is retired; models must never see the no-op stub.
+		expect(tools.has("retrieve_task")).toBe(false);
 	});
 
 	it("each tool has a valid toolDefinition", () => {
@@ -726,39 +727,6 @@ describe("built-in-tools", () => {
 
 			expect(typeof result).toBe("string");
 			expect(result as string).toContain("Error: binary content not supported");
-		});
-	});
-
-	describe("retrieve_task", () => {
-		it("declares itself as a zero-argument tool", () => {
-			const def = tool("retrieve_task").toolDefinition;
-			expect(def.function.name).toBe("retrieve_task");
-			const params = def.function.parameters as {
-				type: string;
-				properties: Record<string, unknown>;
-				required?: string[];
-			};
-			expect(params.type).toBe("object");
-			expect(params.properties).toEqual({});
-			expect(params.required).toBeUndefined();
-		});
-
-		it("returns a system-forced-call notice that flags the call as redundant", async () => {
-			const result = await tool("retrieve_task").execute({});
-			expect(typeof result).toBe("string");
-			const msg = result as string;
-			// New banner makes it explicit the model called this voluntarily and
-			// the earlier (synthetic) call was scheduler-forged.
-			expect(msg).toContain("[System notice");
-			expect(msg).toContain("forged by the");
-			expect(msg).toContain("[Task wakeup]");
-			expect(msg).toContain("Proceed");
-		});
-
-		it("ignores unexpected arguments gracefully", async () => {
-			const result = await tool("retrieve_task").execute({ task_id: "abc", extra: 42 });
-			expect(typeof result).toBe("string");
-			expect((result as string).length).toBeGreaterThan(0);
 		});
 	});
 

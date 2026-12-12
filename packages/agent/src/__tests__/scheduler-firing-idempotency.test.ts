@@ -298,8 +298,8 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 			content: string;
 		};
 		expect(note.content).toBe("peer quiescence note");
-		// Wakeup triplet + the one pre-existing quiescence note.
-		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(4);
+		// Single wakeup row + the one pre-existing quiescence note.
+		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(2);
 	});
 
 	// The 2026-12-05T06:07Z incident (#445): the hub ran the 06:00 heartbeat

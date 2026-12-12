@@ -139,6 +139,8 @@ export interface AgentLoopConfig {
 	platform?: string;
 	clientTools?: Map<string, ToolDefinition>;
 	noHistory?: boolean;
+	/** Captured run-start instant for `noHistory` task assembly (#619). */
+	runStartedAt?: string;
 	noTools?: boolean;
 	maxOutputTokens?: number;
 	/** Test seam for deterministic silence-timeout coverage. */

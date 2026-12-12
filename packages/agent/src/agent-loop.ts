@@ -633,6 +633,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 					truncationTargetTokens,
 					recentHardCeilingDeflator,
 					noHistory: this.config.noHistory,
+					runStartedAt: this.config.runStartedAt,
 					systemPromptSuffix: composeModelSystemPromptSuffix(
 						this.lastModelResolution?.kind === "local"
 							? this.lastModelResolution.systemPromptSuffix

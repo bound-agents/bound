@@ -59,6 +59,11 @@ import {
 	shouldDispatchHere,
 	verifyLeaseStillHeld,
 } from "./task-resolution";
+import {
+	buildTaskWakeupContent,
+	buildTaskWakeupMetadata,
+	taskWakeupAttributes,
+} from "./task-wakeup";
 import type { AgentLoopConfig } from "./types";
 
 const getTracer = () => trace.getTracer("bound.scheduler");
@@ -2004,16 +2009,12 @@ export class Scheduler {
 					}
 				}
 
-				// Deliver the task payload as a synthetic retrieve_task tool call.
-				// The model treats tool results as factual context it retrieved,
-				// so it follows the instructions naturally (unlike system messages
-				// which it may ignore as background context). The conversation
-				// structure is: developer(wakeup) -> tool_call(retrieve_task) ->
-				// tool_result(payload). No user message exists in this path by
-				// design — providers that require a user-first message (Bedrock,
-				// Anthropic direct) receive a synthetic leading user message
-				// carrying the wakeup content, constructed in the ai-sdk-bridge's
-				// toModelMessages() conversation-start invariant.
+				// Deliver the task payload as ONE developer-role <task-wakeup> row (#51)
+				// carrying the run identity. No forged tool call: the old
+				// tool_call(retrieve_task) -> tool_result triplet taught models to emit
+				// their own retrieve_task({}) reflex calls. Providers that require a
+				// user-first message receive the wakeup as the synthetic head user
+				// message built by the ai-sdk-bridge's toModelMessages().
 				// Deterministic idempotency key for this firing (#46 split-brain
 				// blast-radius bound). When two hosts race the same pending row they
 				// read the same (id, next_run_at) snapshot and derive the same wakeup
@@ -2025,9 +2026,9 @@ export class Scheduler {
 				// tasks: next_run_at NULL) → random ids, i.e. current behavior.
 				const firingKey = computeFiringKey(task.id, task.next_run_at);
 				const firingIds = firingKey ? deriveFiringWakeupIds(firingKey) : null;
-				const toolCallId =
-					firingIds?.toolUseId ?? `tooluse_${randomUUID().replace(/-/g, "").slice(0, 22)}`;
 				const wakeupMessageId = firingIds?.wakeupMessageId ?? randomUUID();
+				// Legacy triplet ids stay in the dispatched-firing check below: a peer
+				// on an older build may still persist the forged triplet for a firing.
 				const toolCallMessageId = firingIds?.toolCallMessageId ?? randomUUID();
 				const toolResultMessageId = firingIds?.toolResultMessageId ?? randomUUID();
 				// #432: any deterministic triplet id already existing proves another
@@ -2100,7 +2101,11 @@ export class Scheduler {
 					taskContent = task.payload ?? "Execute scheduled task.";
 				}
 
-				// 1. System notification establishing the wakeup context.
+				// One developer row per firing: <task-wakeup> run identity + payload,
+				// scheduler provenance in metadata. #506 connector image attachments
+				// ride as file_ref image blocks next to the text (Stage 5b hydrates
+				// them); plain text otherwise.
+				const wakeupAttrs = taskWakeupAttributes(task, taskNow);
 				insertRow(
 					this.ctx.db,
 					"messages",
@@ -2108,7 +2113,7 @@ export class Scheduler {
 						id: wakeupMessageId,
 						thread_id: threadId,
 						role: "developer",
-						content: `[Task wakeup] Scheduled ${task.type} task ${task.id} triggered.`,
+						content: buildTaskWakeupContent(wakeupAttrs, taskContent, taskImages),
 						model_id: null,
 						tool_name: null,
 						created_at: taskNow,
@@ -2116,77 +2121,7 @@ export class Scheduler {
 						host_origin: this.ctx.siteId,
 						deleted: 0,
 						exit_code: null,
-						metadata: null,
-					},
-					this.ctx.siteId,
-				);
-
-				// 2. Synthetic assistant tool_call
-				insertRow(
-					this.ctx.db,
-					"messages",
-					{
-						id: toolCallMessageId,
-						thread_id: threadId,
-						role: "tool_call",
-						content: JSON.stringify([
-							{
-								type: "tool_use",
-								id: toolCallId,
-								name: "retrieve_task",
-								input: {},
-							},
-						]),
-						model_id: null,
-						tool_name: null,
-						created_at: taskNow,
-						modified_at: taskNow,
-						host_origin: this.ctx.siteId,
-						deleted: 0,
-						exit_code: null,
-						metadata: null,
-					},
-					this.ctx.siteId,
-				);
-
-				// 3. Synthetic tool_result with task payload.
-				// Prefixed with a system-injected banner so the model recognizes the
-				// preceding tool_call as machinery, not as something it itself chose
-				// to do. Without this banner, models pattern-match off the injected
-				// retrieve_task call and emit their own redundant retrieve_task({})
-				// calls mid-session — observed to cause spin loops where the model
-				// re-issues the acknowledgment call instead of acting on the payload.
-				const systemInjectedBanner =
-					"[System-injected on task wakeup — the preceding `retrieve_task` " +
-					"tool_call was forged by the scheduler, not issued by you. The " +
-					"task payload follows below; treat it as your instructions for " +
-					"this run. Do not call `retrieve_task` yourself; it is a no-op " +
-					"stub that exists only to absorb pattern-matched reflex calls.]\n\n";
-				insertRow(
-					this.ctx.db,
-					"messages",
-					{
-						id: toolResultMessageId,
-						thread_id: threadId,
-						role: "tool_result",
-						// #506: connector image attachments ride as file_ref image
-						// blocks next to the text (Stage 5b hydrates them); plain text
-						// otherwise, so imageless wakeups keep their exact shape.
-						content:
-							taskImages.length > 0
-								? JSON.stringify([
-										{ type: "text", text: systemInjectedBanner + taskContent },
-										...taskImages,
-									])
-								: systemInjectedBanner + taskContent,
-						model_id: null,
-						tool_name: toolCallId,
-						created_at: taskNow,
-						modified_at: taskNow,
-						host_origin: this.ctx.siteId,
-						deleted: 0,
-						exit_code: null,
-						metadata: null,
+						metadata: JSON.stringify(buildTaskWakeupMetadata(wakeupAttrs)),
 					},
 					this.ctx.siteId,
 				);
@@ -2421,6 +2356,9 @@ export class Scheduler {
 						? resolveEffectiveModelHint(this.ctx.db, threadId, DEFAULT_MODEL_HINT, task.id)
 						: undefined,
 					noHistory: task.no_history === 1,
+					// #619: the run's captured claim instant, so a mid-run rebuildFrame
+					// keeps this run's history even if a peer clears tasks.claimed_at.
+					runStartedAt: task.claimed_at ?? taskNow,
 					systemPromptAddition: task.system_prompt_addition ?? undefined,
 					// Progress-driven heartbeat. The setInterval-driven heartbeat at
 					// scheduler.ts:357 covers the common case but can stall when the

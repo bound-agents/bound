@@ -100,6 +100,7 @@ import {
 	wrapVolatileContext,
 } from "./summary-extraction.js";
 import { buildStaticSystemParts } from "./system-parts";
+import { collapseTaskWakeups } from "./task-wakeup";
 import { sanitizeToolPairs } from "./tool-pair-sanitize";
 import { TOOL_RESULT_OFFLOAD_THRESHOLD } from "./tool-result-offload";
 import { collectThreadPinnedSkills } from "./tools/skill-utils";
@@ -376,6 +377,14 @@ export interface ContextParams {
 	currentModel?: string;
 	contextWindow?: number;
 	noHistory?: boolean;
+	/**
+	 * ISO instant the current task run started (its captured `claimed_at`).
+	 * `noHistory` assembly loads this run's rows from here. Falls back to the
+	 * live `tasks.claimed_at` only when omitted: a mid-run `rebuildFrame` must
+	 * not lose the run's wakeup and tool history when a peer clears that
+	 * column (#619).
+	 */
+	runStartedAt?: string;
 	hostName?: string;
 	siteId?: string;
 	/** Cluster topology role ("hub" | "spoke"), rendered on the orientation Host line. See #68. */
@@ -1687,12 +1696,14 @@ function assembleContextInner(
 		// this prevents (duplicate tool_result ids on the wire).
 		messages.push(...rows.filter((row) => !isYardClientBookkeepingRow(row)));
 	} else if (params.taskId) {
-		// noHistory tasks still need the current run's injected messages (wakeup +
-		// synthetic tool_call/tool_result). Load messages created at or after the
-		// task's claimed_at timestamp to capture exactly this run's setup.
-		const task = findTaskClaimedAtById(db, params.taskId);
-		if (task?.claimed_at) {
-			const rows = listLiveMessageProjectionByThreadSince(db, threadId, task.claimed_at);
+		// noHistory tasks still need the current run's injected messages (wakeup
+		// + tool history). Load messages created at or after the run start: the
+		// caller's captured instant when supplied (#619), else the task's live
+		// claimed_at.
+		const runStartedAt =
+			params.runStartedAt ?? findTaskClaimedAtById(db, params.taskId)?.claimed_at ?? null;
+		if (runStartedAt) {
+			const rows = listLiveMessageProjectionByThreadSince(db, threadId, runStartedAt);
 			retrievedRows = rows.length;
 			messages.push(...rows.filter((row) => !isYardClientBookkeepingRow(row)));
 		}
@@ -1763,13 +1774,15 @@ Original output was too large for the context window. If you need the full conte
 	const stage2_5 = startContextStage(historySpan, "context.stage-2.5-role-filtering");
 	eventOwner.stage = stage2_5;
 	const DROP_ROLES = new Set(["purge", "system"]);
-	const messagesFiltered = messagesAfterPurge
-		.filter((m) => !DROP_ROLES.has(m.role))
-		.map((m): Message => {
-			if (m.role !== "alert") return m;
-			const labeled = typeof m.content === "string" ? `[system alert] ${m.content}` : m.content;
-			return { ...m, role: "developer", content: labeled };
-		});
+	const messagesFiltered = collapseTaskWakeups(
+		messagesAfterPurge
+			.filter((m) => !DROP_ROLES.has(m.role))
+			.map((m): Message => {
+				if (m.role !== "alert") return m;
+				const labeled = typeof m.content === "string" ? `[system alert] ${m.content}` : m.content;
+				return { ...m, role: "developer", content: labeled };
+			}),
+	);
 	stage2_5.finish();
 	eventOwner.stage = undefined;
 

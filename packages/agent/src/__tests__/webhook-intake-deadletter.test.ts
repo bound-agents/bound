@@ -228,7 +228,9 @@ it("routes repeated stale re-emissions through scheduler CAS into one durable wa
 			poll();
 		});
 		const wakeups = db
-			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.query(
+				"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '<task-wakeup %'",
+			)
 			.all(threadId) as Array<{ content: string }>;
 		expect(wakeups).toHaveLength(1);
 		expect(wakeups[0].content).toContain("action");

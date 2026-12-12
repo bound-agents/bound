@@ -1082,7 +1082,7 @@ describe("Scheduler features", () => {
 			}
 		});
 
-		it("inserts task payload as synthetic retrieve_task tool call", async () => {
+		it("persists the firing as one developer <task-wakeup> row with run identity (#51)", async () => {
 			const taskId = randomUUID();
 			const now = new Date().toISOString();
 			const pastTime = new Date(Date.now() - 60_000).toISOString();
@@ -1132,40 +1132,43 @@ describe("Scheduler features", () => {
 			});
 			stop();
 
-			// Three messages: system wakeup + tool_call retrieve_task + tool_result with payload
-			expect(messagesAtRunTime).toBeGreaterThanOrEqual(3);
+			// #51: exactly one wakeup row — no forged tool_call/tool_result.
+			expect(messagesAtRunTime).toBe(1);
 
 			const allMsgs = db
 				.query(
-					"SELECT role, content, tool_name FROM messages WHERE thread_id = ? ORDER BY rowid ASC",
+					"SELECT role, content, tool_name, metadata FROM messages WHERE thread_id = ? ORDER BY rowid ASC",
 				)
 				// biome-ignore lint/style/noNonNullAssertion: verified by expect above
 				.all(capturedThreadId!) as {
 				role: string;
 				content: string;
 				tool_name: string | null;
+				metadata: string | null;
 			}[];
 
-			// First message: developer wakeup notification (not user "." anymore)
-			expect(allMsgs[0].role).toBe("developer");
-			expect(allMsgs[0].content).toContain("[Task wakeup]");
+			expect(allMsgs).toHaveLength(1);
+			expect(allMsgs.some((m) => m.role === "tool_call" || m.role === "tool_result")).toBe(false);
+			const wakeup = allMsgs[0];
+			expect(wakeup.role).toBe("developer");
+			expect(wakeup.content).toMatch(
+				new RegExp(
+					`^<task-wakeup id="${taskId}" type="deferred" run="1" fired="[^"]+" previous_run="none" previous_status="none">\n`,
+				),
+			);
+			expect(wakeup.content).toContain(payload);
+			expect(wakeup.content.endsWith("</task-wakeup>")).toBe(true);
+			expect(wakeup.content).not.toContain("retrieve_task");
 
-			// Second message: synthetic assistant tool_call
-			expect(allMsgs[1].role).toBe("tool_call");
-			const toolCallBlocks = JSON.parse(allMsgs[1].content);
-			expect(Array.isArray(toolCallBlocks)).toBe(true);
-			expect(toolCallBlocks[0].type).toBe("tool_use");
-			expect(toolCallBlocks[0].name).toBe("retrieve_task");
-
-			// Third message: tool_result with the actual payload, prefixed by a
-			// system-injected banner (so models recognize the tool_call above as
-			// machinery rather than self-issued).
-			// tool_name must be the toolCallId (not "retrieve_task") so Bedrock
-			// can match the tool_result to the tool_call by ID
-			expect(allMsgs[2].role).toBe("tool_result");
-			expect(allMsgs[2].tool_name).toBe(toolCallBlocks[0].id);
-			expect(allMsgs[2].content).toContain("[System-injected on task wakeup");
-			expect(allMsgs[2].content).toContain(payload);
+			const metadata = JSON.parse(wakeup.metadata ?? "{}");
+			expect(metadata).toEqual({
+				source: "scheduler",
+				task_id: taskId,
+				run_count: 1,
+				fired_at: expect.any(String),
+				previous_run_at: null,
+			});
+			expect(wakeup.content).toContain(`fired="${metadata.fired_at}"`);
 
 			if (capturedThreadId) {
 				db.run("DELETE FROM tasks WHERE id = ?", [taskId]);
@@ -2371,7 +2374,9 @@ describe("Scheduler features", () => {
 			expect(
 				(
 					db
-						.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+						.query(
+							"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '<task-wakeup %'",
+						)
 						.get(threadId) as {
 						content: string;
 					}
@@ -2659,10 +2664,10 @@ describe("Scheduler features", () => {
 			const row = getDurableWork(db, durableId);
 			expect(row?.claim_state).toBe("consumed");
 			expect(row?.consumed_at).toEqual(expect.any(String));
-			// The folded body reached the synthetic tool_result message.
+			// The folded body reached the <task-wakeup> developer message.
 			const toolResult = db
 				.query(
-					"SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result' ORDER BY created_at DESC LIMIT 1",
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '<task-wakeup %' ORDER BY created_at DESC LIMIT 1",
 				)
 				.get(threadId) as { content: string } | null;
 			expect(toolResult?.content).toContain("durable-ack-body");

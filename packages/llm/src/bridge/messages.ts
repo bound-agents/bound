@@ -521,6 +521,33 @@ export function toModelMessages(
 		const msg = messages[i];
 		if (msg.role === "developer") {
 			const text = typeof msg.content === "string" ? msg.content : extractText(msg.content);
+			// #51/#506: a developer message carrying media blocks (e.g. a scheduler
+			// <task-wakeup> with connector file_ref images hydrated in Stage 5b)
+			// rides the provider `user` wire message with its media parts intact.
+			// Flattening through extractText() would silently drop the images.
+			const mediaParts = Array.isArray(msg.content)
+				? buildDeveloperMediaParts(msg.content, opts.resolveFileRef)
+				: [];
+			if (mediaParts.length > 0) {
+				const devLines = [...pendingDev];
+				if (text) devLines.push(text);
+				pendingDev.length = 0;
+				pendingDevStartedAtEmptyResult = false;
+				const parts: Array<Record<string, unknown>> = [];
+				if (devLines.length > 0) parts.push({ type: "text", text: wrapDev(devLines) });
+				parts.push(...mediaParts);
+				const prev = result[result.length - 1];
+				if (prev?.role === "user") {
+					if (typeof prev.content === "string") {
+						prev.content = [{ type: "text", text: prev.content }, ...parts] as never;
+					} else {
+						(prev.content as unknown as Array<Record<string, unknown>>).push(...parts);
+					}
+				} else {
+					result.push({ role: "user", content: parts as never });
+				}
+				continue;
+			}
 			if (text) {
 				const previousProjected = result[result.length - 1];
 				const interruptsToolBatch =
@@ -543,7 +570,16 @@ export function toModelMessages(
 					// for a following user/tool turn, keep the legacy user-merge path.
 					if (prev?.role === "system") {
 						appendTextToSystem(prev, text);
-					} else if ((!prev || prev.role === "user") && (!nextRole || nextRole === "assistant")) {
+					} else if (
+						// #619: a native system message needs a conversational partner.
+						// With no prior message AND no following non-developer message the
+						// input is developer-only; emitting `system` here would produce a
+						// system-only prompt (Gemini/Bedrock/Anthropic 400). Fall through
+						// to pendingDev so it becomes the synthetic head user message.
+						(prev || nextRole) &&
+						(!prev || prev.role === "user") &&
+						(!nextRole || nextRole === "assistant")
+					) {
 						result.push({ role: "system", content: text });
 					} else {
 						if (pendingDev.length === 0) pendingDevStartedAtEmptyResult = result.length === 0;
@@ -864,6 +900,12 @@ export function toModelMessages(
 		!(opts.midConversationSystem && result[0].role === "system")
 	) {
 		result.unshift({ role: "user", content: "<system-notification />" });
+	}
+
+	// #619 backstop: a non-empty input must never project to a system-only
+	// prompt — providers that require a non-system message reject it with 400.
+	if (result.length > 0 && !result.some((m) => m.role !== "system")) {
+		result.push({ role: "user", content: "<system-notification />" });
 	}
 
 	return guardPromptSchema(result, opts.logger ?? getBridgeLogger());
@@ -1498,6 +1540,37 @@ function buildImageOrFilePart(
 		image: buf,
 		mediaType: resolved.mediaType,
 	};
+}
+
+/**
+ * Media wire parts for a `developer` message's non-text blocks (#51/#506).
+ * Text and non-media blocks are carried by the caller's wrapped text; images
+ * and documents become user-wire parts, with the same unavailable placeholders
+ * as user messages so an unresolvable file_ref is never a silent drop.
+ */
+function buildDeveloperMediaParts(
+	blocks: ContentBlock[],
+	resolveFileRef: ((fileId: string) => string | null) | undefined,
+): Array<Record<string, unknown>> {
+	const parts: Array<Record<string, unknown>> = [];
+	for (const b of blocks) {
+		if (b.type === "image") {
+			parts.push(
+				buildImageOrFilePart(b, { asFile: false, resolveFileRef }) ?? {
+					type: "text",
+					text: imageUnavailablePlaceholder(b),
+				},
+			);
+		} else if (b.type === "document") {
+			parts.push(
+				buildDocumentPart(b, resolveFileRef) ?? {
+					type: "text",
+					text: documentUnavailablePlaceholder(b),
+				},
+			);
+		}
+	}
+	return parts;
 }
 
 /**

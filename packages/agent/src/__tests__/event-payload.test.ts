@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { applySchema, getDurableWork, insertDurableWork } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { buildEventWakeupContent } from "../event-payload";
+import { buildTaskWakeupContent, parseTaskWakeup, taskWakeupAttributes } from "../task-wakeup";
 
 function isValidJson(s: string): boolean {
 	try {
@@ -539,6 +540,41 @@ describe("buildEventWakeupContent", () => {
 			expect(result.content).toContain(fileId);
 			expect(result.content).toContain("look at this");
 			expect(result.content).not.toContain('"source"');
+		});
+
+		test("#51: folded images persist as a <task-wakeup> ContentBlock[] with the image intact", () => {
+			const task = connectorTask();
+			const fileId = randomUUID();
+			insertDurableIntake(
+				task.thread_id as string,
+				JSON.stringify([
+					{
+						content: "photo",
+						attachments: [
+							{
+								type: "image",
+								source: { type: "file_ref", file_id: fileId, media_type: "image/png" },
+							},
+						],
+					},
+				]),
+				"2026-01-01T00:00:00.000Z",
+				"connector_intake",
+			);
+			const result = buildEventWakeupContent(db, task, siteId);
+			const attrs = taskWakeupAttributes(task, "2026-01-01T00:00:01.000Z");
+			const content = buildTaskWakeupContent(attrs, result.content, result.images);
+			const blocks = JSON.parse(content) as Array<Record<string, unknown>>;
+			expect(blocks[0].type).toBe("text");
+			expect(String(blocks[0].text)).toMatch(/^<task-wakeup id="[^"]+" type="event" run="1" /);
+			expect(String(blocks[0].text)).toContain("<connector-events");
+			expect(blocks[1]).toEqual({
+				type: "image",
+				source: { type: "file_ref", file_id: fileId, media_type: "image/png" },
+			});
+			expect(parseTaskWakeup({ role: "developer", content })?.run).toBe("1");
+			// Imageless wakeups stay plain text.
+			expect(buildTaskWakeupContent(attrs, "plain", []).startsWith("<task-wakeup ")).toBe(true);
 		});
 
 		test("persists legacy inline base64 images to files and strips base64 from the text", () => {

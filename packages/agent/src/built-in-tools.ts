@@ -830,66 +830,6 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-// ─── retrieve_task ──────────────────────────────────────────────────
-//
-// Zero-argument tool that exists primarily to absorb the model's reflex
-// call on scheduled task wake-up. The scheduler (packages/agent/src/
-// scheduler.ts) delivers task payloads as a synthetic tool_call +
-// tool_result pair using the name "retrieve_task" — models pattern-match
-// off that injected history and sometimes emit their own retrieve_task({})
-// call mid-session. Before this tool existed, those reflex calls fell
-// through to the bash fallback and returned "unknown tool" errors; they
-// also used to trip a parser bug that misclassified valid empty-args
-// calls as truncated, which drove runaway retry loops.
-//
-// The tool intentionally returns a short, stable message telling the
-// model the payload is already in conversation history and that it
-// should proceed. It does NOT re-fetch the payload — that would require
-// plumbing thread/task context into the built-in interface, and the
-// payload is already above in history in every realistic case.
-function createRetrieveTaskTool(): BuiltInTool {
-	const retrieveTaskSchema = z.object({});
-	const jsonSchema = zodToToolParams(retrieveTaskSchema);
-
-	const toolDefinition: ToolDefinition = {
-		type: "function",
-		function: {
-			name: "retrieve_task",
-			description:
-				"Acknowledge the current task's instructions. The scheduler delivers " +
-				"task payloads automatically on wake-up via a synthetic tool_result " +
-				"earlier in this conversation, so you normally do not need to call " +
-				"this tool. If you do call it, it returns a reminder to proceed with " +
-				"the instructions you have already received. Takes no arguments.",
-			parameters: jsonSchema,
-		},
-	};
-
-	return {
-		toolDefinition,
-		async execute(inputRaw) {
-			const parsed = parseToolInput(retrieveTaskSchema, inputRaw, "retrieve_task");
-			if (!parsed.ok) return parsed.error;
-
-			return (
-				"[System notice — voluntary `retrieve_task` call detected]\n\n" +
-				"You just called `retrieve_task` yourself. This tool is a no-op " +
-				"stub. The earlier `retrieve_task` tool_call you see in this " +
-				"conversation was NOT issued by you — it was forged by the " +
-				"scheduler to deliver the task payload as a tool_result " +
-				"(immediately after the `[Task wakeup]` developer notice). " +
-				"Pattern-matching off that injected call and re-issuing it " +
-				"yourself produces nothing useful and burns a turn.\n\n" +
-				"The task payload was already delivered. Proceed with those " +
-				"instructions. If you genuinely cannot locate the payload " +
-				"(e.g. it was summarized out of the current window), query the " +
-				"tasks table directly: " +
-				"`query \"SELECT payload FROM tasks WHERE id = '<task_id>'\"`."
-			);
-		},
-	};
-}
-
 // ─── Public API ─────────────────────────────────────────────────────
 
 function createSearchTool(fs: IFileSystem): BuiltInTool {
@@ -1082,6 +1022,5 @@ export function createBuiltInTools(fs: IFileSystem): Map<string, BuiltInTool> {
 	map.set("bms_search", createSearchTool(fs));
 	map.set("bms_find_symbol", createFindSymbolTool(fs));
 	map.set("bms_ast_query", createAstQueryTool(fs));
-	map.set("retrieve_task", createRetrieveTaskTool());
 	return map;
 }

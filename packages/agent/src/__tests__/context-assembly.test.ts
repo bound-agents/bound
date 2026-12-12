@@ -8916,3 +8916,201 @@ describe("stable-prefix drift provenance (#303)", () => {
 		expect(leaks[0]).toMatchObject({ flavor: "collect", curr_turn_id: "drift-pin-uncovered-2" });
 	});
 });
+
+// ── #51 wakeup collapse and #619 noHistory run-start anchoring ──
+
+describe("task wakeups in context assembly (#51, #619)", () => {
+	let wdb: Database;
+	const wUser = randomUUID();
+
+	beforeAll(() => {
+		wdb = createDatabase(":memory:");
+		applySchema(wdb);
+		applyMetricsSchema(wdb);
+		const now = new Date().toISOString();
+		wdb.run(
+			"INSERT INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[wUser, "Wakeup User", null, now, now],
+		);
+	});
+
+	afterAll(() => wdb.close());
+
+	function thread(): string {
+		const id = randomUUID();
+		const now = new Date().toISOString();
+		wdb.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, 'scheduler', 'local', 0, 'cron', ?, ?, ?, 0)",
+			[id, wUser, now, now, now],
+		);
+		return id;
+	}
+
+	function msg(
+		threadId: string,
+		role: string,
+		content: string,
+		createdAt: string,
+		extra: { toolName?: string; modelId?: string } = {},
+	): void {
+		wdb.run(
+			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', 0)",
+			[
+				randomUUID(),
+				threadId,
+				role,
+				content,
+				extra.modelId ?? null,
+				extra.toolName ?? null,
+				createdAt,
+				createdAt,
+			],
+		);
+	}
+
+	const wake = (run: number, fired: string, payload: string) =>
+		`<task-wakeup id="task-1" type="cron" run="${run}" fired="${fired}" previous_run="none" previous_status="none">\n${payload}\n</task-wakeup>`;
+
+	function wireText(messages: LLMMessage[]): string {
+		return messages
+			.map((m) =>
+				typeof m.content === "string" ? m.content : JSON.stringify(m.content as unknown[]),
+			)
+			.join("\n");
+	}
+
+	it("collapses earlier <task-wakeup> rows to one-line markers and keeps the latest in full", () => {
+		const t = thread();
+		msg(
+			t,
+			"developer",
+			wake(1, "2026-12-01T00:00:00.000Z", "DAILY PROMPT WALL"),
+			"2026-12-01T00:00:00.000Z",
+		);
+		msg(t, "assistant", "run one done", "2026-12-01T00:00:01.000Z", { modelId: "m" });
+		msg(
+			t,
+			"developer",
+			wake(2, "2026-12-02T00:00:00.000Z", "DAILY PROMPT WALL"),
+			"2026-12-02T00:00:00.000Z",
+		);
+
+		const { messages } = assembleContext({ db: wdb, threadId: t, userId: wUser });
+		const text = wireText(messages);
+		expect(text.split("DAILY PROMPT WALL")).toHaveLength(2);
+		expect(text).toContain(
+			'<task-wakeup id="task-1" type="cron" run="1" fired="2026-12-01T00:00:00.000Z" collapsed="earlier firing; payload omitted" />',
+		);
+		expect(text).toContain(wake(2, "2026-12-02T00:00:00.000Z", "DAILY PROMPT WALL"));
+	});
+
+	it("rewrites legacy retrieve_task triplets: earlier collapse, latest keeps its payload, no forged call on the wire", () => {
+		const t = thread();
+		const triplet = (at: string, id: string, payload: string) => {
+			msg(t, "developer", "[Task wakeup] Scheduled cron task task-1 triggered.", at);
+			msg(
+				t,
+				"tool_call",
+				JSON.stringify([{ type: "tool_use", id, name: "retrieve_task", input: {} }]),
+				at,
+			);
+			msg(t, "tool_result", `[System-injected on task wakeup — forged.]\n\n${payload}`, at, {
+				toolName: id,
+			});
+		};
+		triplet("2026-11-01T00:00:00.000Z", "tooluse_a", "LEGACY PAYLOAD");
+		msg(t, "assistant", "ok", "2026-11-01T00:00:05.000Z", { modelId: "m" });
+		triplet("2026-11-02T00:00:00.000Z", "tooluse_b", "LEGACY PAYLOAD");
+
+		const { messages } = assembleContext({ db: wdb, threadId: t, userId: wUser });
+		expect(messages.some((m) => m.role === "tool_call" || m.role === "tool_result")).toBe(false);
+		const text = wireText(messages);
+		expect(text).not.toContain("retrieve_task");
+		expect(text).not.toContain("[System-injected on task wakeup");
+		expect(text.split("LEGACY PAYLOAD")).toHaveLength(2);
+		expect(text).toContain(
+			'<task-wakeup fired="2026-11-01T00:00:00.000Z" collapsed="earlier firing; payload omitted" />',
+		);
+		expect(text).toContain(
+			'<task-wakeup fired="2026-11-02T00:00:00.000Z" legacy="true">\nLEGACY PAYLOAD\n</task-wakeup>',
+		);
+	});
+
+	it("parses a wakeup ContentBlock[] row so its file_ref image reaches assembly", () => {
+		const t = thread();
+		msg(
+			t,
+			"developer",
+			JSON.stringify([
+				{ type: "text", text: wake(1, "2026-12-03T00:00:00.000Z", "see image") },
+				{
+					type: "image",
+					source: { type: "file_ref", file_id: "missing", media_type: "image/png" },
+				},
+			]),
+			"2026-12-03T00:00:00.000Z",
+		);
+		const { messages } = assembleContext({ db: wdb, threadId: t, userId: wUser });
+		const wakeup = messages.find(
+			(m) => m.role === "developer" && Array.isArray(m.content) && m.content.length > 1,
+		);
+		expect(wakeup).toBeDefined();
+		const blocks = wakeup?.content as Array<{ type: string; text?: string }>;
+		expect(blocks[0].text).toContain("<task-wakeup");
+	});
+
+	it("noHistory: loads the current run from runStartedAt even when tasks.claimed_at is cleared", () => {
+		const t = thread();
+		const taskId = randomUUID();
+		const runStart = "2026-12-10T09:30:00.000Z";
+		wdb.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, payload, thread_id, claimed_at, created_at, modified_at, deleted, no_history) VALUES (?, 'cron', 'pending', '0 * * * *', 'p', ?, NULL, ?, ?, 0, 1)",
+			[taskId, t, runStart, runStart],
+		);
+		msg(
+			t,
+			"developer",
+			wake(1, "2026-12-10T08:30:00.000Z", "PREVIOUS RUN"),
+			"2026-12-10T08:30:00.000Z",
+		);
+		msg(t, "developer", wake(2, runStart, "CURRENT RUN"), runStart);
+		msg(t, "assistant", "working", "2026-12-10T09:30:05.000Z", { modelId: "m" });
+
+		// Without the captured instant the cleared column loses the run entirely.
+		const lost = assembleContext({ db: wdb, threadId: t, userId: wUser, noHistory: true, taskId });
+		expect(wireText(lost.messages)).not.toContain("CURRENT RUN");
+
+		const kept = assembleContext({
+			db: wdb,
+			threadId: t,
+			userId: wUser,
+			noHistory: true,
+			taskId,
+			runStartedAt: runStart,
+		});
+		const text = wireText(kept.messages);
+		expect(text).toContain("CURRENT RUN");
+		expect(text).toContain("working");
+		expect(text).not.toContain("PREVIOUS RUN");
+		expect(kept.messages.some((m) => m.role !== "developer")).toBe(true);
+	});
+
+	it("noHistory: falls back to tasks.claimed_at when runStartedAt is omitted", () => {
+		const t = thread();
+		const taskId = randomUUID();
+		const runStart = "2026-12-11T05:00:00.000Z";
+		wdb.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, payload, thread_id, claimed_at, created_at, modified_at, deleted, no_history) VALUES (?, 'cron', 'running', '0 * * * *', 'p', ?, ?, ?, ?, 0, 1)",
+			[taskId, t, runStart, runStart, runStart],
+		);
+		msg(t, "developer", wake(1, runStart, "CLAIMED RUN"), runStart);
+		const { messages } = assembleContext({
+			db: wdb,
+			threadId: t,
+			userId: wUser,
+			noHistory: true,
+			taskId,
+		});
+		expect(wireText(messages)).toContain("CLAIMED RUN");
+	});
+});

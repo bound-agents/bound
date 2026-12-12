@@ -245,9 +245,15 @@ export function annotateMessagesWithTokens(
 
 		// Parse JSON ContentBlock[] strings back into arrays.
 		let annotatedContent: string | ContentBlock[] = m.content;
+		// Developer rows parse too: a scheduler <task-wakeup> carrying connector
+		// file_ref images persists as a ContentBlock[] (#51/#506). Gated on a
+		// leading text block so arbitrary JSON-array developer text stays text.
 		if (
 			typeof m.content === "string" &&
-			(m.role === "user" || m.role === "assistant" || m.role === "tool_result")
+			(m.role === "user" ||
+				m.role === "assistant" ||
+				m.role === "tool_result" ||
+				(m.role === "developer" && m.content.startsWith('[{"type":"text"')))
 		) {
 			try {
 				const parsed = JSON.parse(m.content);

@@ -4579,4 +4579,92 @@ describe("midConversationSystem", () => {
 		);
 		expect(out[0]).toEqual({ role: "system", content: "part-apart-b" });
 	});
+
+	// #619: developer-only input must never project to a system-only prompt
+	// (Gemini: "requires at least one non-system message").
+	it("emits a user message for a single developer-only input", () => {
+		const out = toModelMessages([{ role: "developer", content: "tail" }], {
+			midConversationSystem: true,
+		});
+		expect(out.some((m) => m.role !== "system")).toBe(true);
+		expect(out).toEqual([{ role: "user", content: "<system-context>\ntail\n</system-context>" }]);
+		for (const m of out) expect(modelMessageSchema.safeParse(m).success).toBe(true);
+	});
+
+	it("emits a user message for multi-developer-only input (with cache rows)", () => {
+		const out = toModelMessages(
+			[
+				{ role: "developer", content: "first" },
+				{ role: "cache", content: "" },
+				{ role: "developer", content: "second" },
+			],
+			{ midConversationSystem: true },
+		);
+		expect(out.filter((m) => m.role === "user")).toHaveLength(1);
+		expect(out.some((m) => m.role === "system")).toBe(false);
+		const text = out.map((m) => m.content).join("");
+		expect(text).toContain("first");
+		expect(text).toContain("second");
+	});
+});
+
+// ── #51/#506: developer messages carrying media blocks ──
+
+describe("toModelMessages — multimodal developer content", () => {
+	const PNG = Buffer.from("png-bytes").toString("base64");
+	const wakeup: LLMMessage = {
+		role: "developer",
+		content: [
+			{ type: "text", text: '<task-wakeup id="t1" run="2">\nlook\n</task-wakeup>' },
+			{ type: "image", source: { type: "file_ref", file_id: "f1", media_type: "image/png" } },
+		],
+	};
+
+	for (const midConversationSystem of [false, true]) {
+		it(`maps a developer image onto the user wire message (midConversationSystem=${midConversationSystem})`, () => {
+			const out = toModelMessages([wakeup], {
+				midConversationSystem,
+				resolveFileRef: (id) => (id === "f1" ? PNG : null),
+			});
+			expect(out).toHaveLength(1);
+			expect(out[0].role).toBe("user");
+			const parts = out[0].content as Array<Record<string, unknown>>;
+			expect(parts[0]).toEqual({
+				type: "text",
+				text: '<system-context>\n<task-wakeup id="t1" run="2">\nlook\n</task-wakeup>\n</system-context>',
+			});
+			expect(parts[1]).toMatchObject({ type: "image", mediaType: "image/png" });
+			expect(Buffer.from(parts[1].image as Uint8Array).toString()).toBe("png-bytes");
+			expect(modelMessageSchema.safeParse(out[0]).success).toBe(true);
+		});
+	}
+
+	it("emits an explicit placeholder when the developer file_ref cannot resolve", () => {
+		const out = toModelMessages([wakeup]);
+		const parts = out[0].content as Array<Record<string, unknown>>;
+		expect(parts).toHaveLength(2);
+		expect(parts[1].type).toBe("text");
+		expect(String(parts[1].text)).toContain("Image unavailable");
+	});
+
+	it("appends developer media onto a preceding user message instead of a second user turn", () => {
+		const out = toModelMessages([{ role: "user", content: "hi" }, wakeup], {
+			resolveFileRef: () => PNG,
+		});
+		expect(out).toHaveLength(1);
+		const parts = out[0].content as Array<Record<string, unknown>>;
+		expect(parts.map((p) => p.type)).toEqual(["text", "text", "image"]);
+		expect(parts[0]).toEqual({ type: "text", text: "hi" });
+	});
+
+	it("keeps text-only developer block content on the existing text path", () => {
+		const out = toModelMessages([
+			{ role: "developer", content: [{ type: "text", text: "only text" }] },
+			{ role: "assistant", content: "ok" },
+		]);
+		expect(out[0]).toEqual({
+			role: "user",
+			content: "<system-context>\nonly text\n</system-context>",
+		});
+	});
 });

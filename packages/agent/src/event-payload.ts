@@ -20,8 +20,8 @@ interface DurableWakeupClaim {
 
 export interface EventWakeupContent {
 	/**
-	 * The content string to use as the synthetic `retrieve_task` tool_result
-	 * body for an event-task wakeup. When intake entries are folded in, this
+	 * The payload body of the `<task-wakeup>` developer message for an event-task
+	 * wakeup. When intake entries are folded in, this
 	 * carries the actual webhook/connector/feed envelope(s); otherwise it falls
 	 * back to the task's static payload (or a generic default).
 	 */
