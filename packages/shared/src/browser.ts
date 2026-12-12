@@ -22,6 +22,7 @@ export * from "./offload.js";
 export * from "./parse-json.js";
 export * from "./relay-schemas.js";
 export * from "./result.js";
+export * from "./rollout.js";
 export * from "./search.js";
 export * from "./strings.js";
 export * from "./telemetry-api.js";
