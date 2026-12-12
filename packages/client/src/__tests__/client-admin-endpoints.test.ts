@@ -207,6 +207,21 @@ describe("BoundClient admin endpoints", () => {
 			expect(call()[0]).toBe(`${baseUrl}/api/rollout`);
 		});
 
+		it("rollout mutations carry the rollout control header", async () => {
+			const client = new BoundClient(baseUrl);
+			await client.setRollout({ version: "0.0.300" });
+			await client.resumeRollout();
+			await client.clearRollout();
+			await client.setClusterDevMode(true);
+			const headers = (index: number) => (call(index)[1]?.headers ?? {}) as Record<string, string>;
+			for (const index of [0, 1, 2, 3]) {
+				expect(headers(index)["x-bound-rollout-control"]).toBe("1");
+			}
+			expect(headers(0)["Content-Type"]).toBe("application/json");
+			expect(call(3)[1]?.method).toBe("PUT");
+			expect(jsonBody(3)).toEqual({ enabled: true });
+		});
+
 		it("setMcpServerEnabled PUTs the enabled flag", async () => {
 			await new BoundClient(baseUrl).setMcpServerEnabled("git hub", false);
 			const [url, init] = call();

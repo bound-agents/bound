@@ -8,7 +8,7 @@ import {
 	setClusterDevMode,
 	setRolloutTarget,
 } from "@bound/core";
-import { buildReleaseTarget } from "@bound/shared";
+import { buildReleaseTarget, ROLLOUT_CONTROL_HEADER } from "@bound/shared";
 import { Hono } from "hono";
 import { z } from "zod";
 
@@ -28,6 +28,10 @@ const setRolloutBody = z
 
 const devModeBody = z.object({ enabled: z.boolean() }).strict();
 
+function isJsonContentType(value: string | undefined): boolean {
+	return (value ?? "").split(";")[0]?.trim().toLowerCase() === "application/json";
+}
+
 function failure(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -38,10 +42,27 @@ function failure(error: unknown): string {
  * dev-mode. `POST /` sets a target (the body of `boundctl rollout set`),
  * `POST /resume` lifts a halt, `POST /clear` abandons the rollout, and
  * `GET|PUT /dev-mode` reads and sets the replicated `cluster.dev_mode` flag.
+ * Every non-GET request needs the {@link ROLLOUT_CONTROL_HEADER} header, and
+ * a request with a body must declare `content-type: application/json`.
  */
 export function createRolloutRoutes(db: Database, hubSiteId?: string | null) {
 	const view = () => loadRolloutView(db, hubSiteId);
 	return new Hono()
+		.use("*", async (c, next) => {
+			const method = c.req.method;
+			if (method === "GET" || method === "HEAD") return next();
+			if (c.req.header(ROLLOUT_CONTROL_HEADER) !== "1") {
+				return c.json(
+					{ error: `rollout control requests need the ${ROLLOUT_CONTROL_HEADER}: 1 header` },
+					403,
+				);
+			}
+			const hasBody = c.req.raw.body !== null;
+			if (hasBody && !isJsonContentType(c.req.header("content-type"))) {
+				return c.json({ error: "rollout control bodies must be application/json" }, 415);
+			}
+			return next();
+		})
 		.get("/", (c) => {
 			try {
 				return c.json(view());

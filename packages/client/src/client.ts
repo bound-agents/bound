@@ -23,6 +23,7 @@ import type {
 	Thread,
 } from "@bound/shared";
 import {
+	ROLLOUT_CONTROL_HEADER,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 	SESSION_WELCOME_FRAME,
@@ -351,13 +352,26 @@ export class BoundClient {
 		return res.json() as Promise<T>;
 	}
 
-	private json<T>(path: string, method: string, body?: unknown): Promise<T> {
+	private json<T>(
+		path: string,
+		method: string,
+		body?: unknown,
+		extraHeaders?: Record<string, string>,
+	): Promise<T> {
+		const headers: Record<string, string> = {
+			...(extraHeaders ?? {}),
+			...(body === undefined ? {} : { "Content-Type": "application/json" }),
+		};
 		return this.fetchJson(path, {
 			method,
-			...(body === undefined
-				? {}
-				: { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+			...(Object.keys(headers).length > 0 ? { headers } : {}),
+			...(body === undefined ? {} : { body: JSON.stringify(body) }),
 		});
+	}
+
+	/** Mutating `/api/rollout` call; carries the header the server requires (#623). */
+	private rolloutControl<T>(path: string, method: string, body?: unknown): Promise<T> {
+		return this.json(path, method, body, { [ROLLOUT_CONTROL_HEADER]: "1" });
 	}
 
 	/**
@@ -1530,17 +1544,17 @@ export class BoundClient {
 		hub_only?: boolean;
 		repo?: string;
 	}): Promise<RolloutView> {
-		return this.json("/api/rollout", "POST", body);
+		return this.rolloutControl("/api/rollout", "POST", body);
 	}
 
 	/** Lift a rollout halt so the failed host retries the same target (#623). */
 	async resumeRollout(): Promise<RolloutView & { resumed: boolean }> {
-		return this.json("/api/rollout/resume", "POST");
+		return this.rolloutControl("/api/rollout/resume", "POST");
 	}
 
 	/** Abandon the rollout: clear the target, any halt, and every host status (#623). */
 	async clearRollout(): Promise<RolloutView> {
-		return this.json("/api/rollout/clear", "POST");
+		return this.rolloutControl("/api/rollout/clear", "POST");
 	}
 
 	/** Replicated cluster dev-mode (`cluster.dev_mode`, #623). */
@@ -1549,7 +1563,7 @@ export class BoundClient {
 	}
 
 	async setClusterDevMode(enabled: boolean): Promise<{ enabled: boolean }> {
-		return this.json("/api/rollout/dev-mode", "PUT", { enabled });
+		return this.rolloutControl("/api/rollout/dev-mode", "PUT", { enabled });
 	}
 
 	async getAgentName(): Promise<AgentNameResponse> {

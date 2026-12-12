@@ -42,10 +42,12 @@ export interface AppContext {
 	commandRegistry: CommandRegistryEntry[];
 	/**
 	 * Deferred performance indexes (#620) the schema step skipped on a large
-	 * table; `bound start` builds them with `ensureDeferredIndexes` once the web
-	 * server listens. Empty unless `deferLargeIndexes` was requested.
+	 * table; `bound start` builds them with `buildDeferredIndexesOffThread` once
+	 * the web server listens. Empty unless `deferLargeIndexes` was requested.
 	 */
 	pendingDeferredIndexes?: string[];
+	/** Filesystem path the database was opened from (`:memory:` in tests). */
+	dbPath?: string;
 }
 
 export interface CreateAppContextOptions {
@@ -109,5 +111,6 @@ export async function createAppContext(
 		turnStateStore: new InMemoryTurnStateStore(55 * 60 * 1000),
 		commandRegistry: [],
 		pendingDeferredIndexes,
+		dbPath,
 	};
 }

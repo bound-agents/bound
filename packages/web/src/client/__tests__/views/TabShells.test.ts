@@ -104,10 +104,15 @@ describe("consolidated tab shells", () => {
 		);
 	});
 
-	it("Network strip pairs topology with model routing and access control", async () => {
+	it("Network strip pairs topology with model routing, access control, and rollout", async () => {
 		const { target } = await mountShell("NetworkShell", "models");
-		expect(stripLabels(target)).toEqual(["Topology", "Model routing", "Access control"]);
-		expect(stripHrefs(target)).toEqual(["#/network", "#/network/models", "#/network/access"]);
+		expect(stripLabels(target)).toEqual(["Topology", "Model routing", "Access control", "Rollout"]);
+		expect(stripHrefs(target)).toEqual([
+			"#/network",
+			"#/network/models",
+			"#/network/access",
+			"#/network/rollout",
+		]);
 		const active = target.querySelector(".sub-link.active");
 		expect(active?.querySelector(".sub-label")?.textContent).toBe("Model routing");
 	});

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { applySchema, recordRolloutStatus, setRolloutTarget } from "@bound/core";
-import type { RolloutView } from "@bound/shared";
+import { ROLLOUT_CONTROL_HEADER, type RolloutView } from "@bound/shared";
 import { createRolloutRoutes } from "../rollout";
 
 describe("GET /api/rollout (#344)", () => {
@@ -60,9 +60,13 @@ describe("GET /api/rollout (#344)", () => {
 });
 
 describe("mutating /api/rollout routes (#623)", () => {
+	const controlHeaders = {
+		"content-type": "application/json",
+		[ROLLOUT_CONTROL_HEADER]: "1",
+	};
 	const post = (body?: unknown): RequestInit => ({
 		method: "POST",
-		headers: { "content-type": "application/json" },
+		headers: controlHeaders,
 		...(body === undefined ? {} : { body: JSON.stringify(body) }),
 	});
 
@@ -96,7 +100,9 @@ describe("mutating /api/rollout routes (#623)", () => {
 	it("rejects malformed set bodies", async () => {
 		const db = freshDb();
 		const app = createRolloutRoutes(db);
-		expect((await app.request("/", { method: "POST", body: "nope" })).status).toBe(400);
+		expect(
+			(await app.request("/", { method: "POST", headers: controlHeaders, body: "nope" })).status,
+		).toBe(400);
 		expect((await app.request("/", post({ version: "" }))).status).toBe(400);
 		expect((await app.request("/", post({ version: "1", bogus: 1 }))).status).toBe(400);
 		db.close();
@@ -108,16 +114,55 @@ describe("mutating /api/rollout routes (#623)", () => {
 		expect(await (await app.request("/dev-mode")).json()).toEqual({ enabled: false });
 		const put = await app.request("/dev-mode", {
 			method: "PUT",
-			headers: { "content-type": "application/json" },
+			headers: controlHeaders,
 			body: JSON.stringify({ enabled: true }),
 		});
 		expect(await put.json()).toEqual({ enabled: true });
 		expect(((await (await app.request("/")).json()) as RolloutView).dev_mode).toBe(true);
 		const bad = await app.request("/dev-mode", {
 			method: "PUT",
+			headers: controlHeaders,
 			body: JSON.stringify({ enabled: "yes" }),
 		});
 		expect(bad.status).toBe(400);
+		db.close();
+	});
+
+	it("rejects cross-origin-style requests that lack the control header or a JSON content-type", async () => {
+		const db = freshDb();
+		const app = createRolloutRoutes(db);
+		const attack = JSON.stringify({
+			version: "9.9.9",
+			artifact_url_template: "https://evil.test/{asset}",
+			sha256sums_url: "https://evil.test/SUMS",
+		});
+		// A browser "simple" request: no custom header, text/plain body.
+		const simple = await app.request("/", { method: "POST", body: attack });
+		expect(simple.status).toBe(403);
+		const jsonNoHeader = await app.request("/", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: attack,
+		});
+		expect(jsonNoHeader.status).toBe(403);
+		const headerTextPlain = await app.request("/", {
+			method: "POST",
+			headers: { "content-type": "text/plain", [ROLLOUT_CONTROL_HEADER]: "1" },
+			body: attack,
+		});
+		expect(headerTextPlain.status).toBe(415);
+		for (const path of ["/resume", "/clear"]) {
+			expect((await app.request(path, { method: "POST" })).status).toBe(403);
+		}
+		const devMode = await app.request("/dev-mode", {
+			method: "PUT",
+			body: JSON.stringify({ enabled: true }),
+		});
+		expect(devMode.status).toBe(403);
+
+		const view = (await (await app.request("/")).json()) as RolloutView;
+		expect(view.target).toBeNull();
+		expect(view.dev_mode).toBe(false);
 		db.close();
 	});
 });

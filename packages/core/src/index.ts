@@ -71,6 +71,11 @@ export * from "./credentials/vault-key-ring";
 export * from "./credentials/webhook-secrets";
 export { createDatabase, getSiteId } from "./database";
 export {
+	buildDeferredIndexesOffThread,
+	type DeferredIndexBuild,
+	type DeferredIndexBuildOptions,
+} from "./deferred-index-worker";
+export {
 	acknowledgeBatch,
 	acknowledgeClientToolCall,
 	acknowledgeToolResultForCall,

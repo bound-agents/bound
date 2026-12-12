@@ -242,7 +242,10 @@ runs a reconciler that starts its own upgrade once every eligible host before it
 the target. Watch progress with `boundctl rollout status`; the commands are listed under
 [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster). The web UI offers
 the same controls under **Network > Rollout**, backed by `POST /api/rollout` (set a target),
-`POST /api/rollout/resume`, and `POST /api/rollout/clear`.
+`POST /api/rollout/resume`, and `POST /api/rollout/clear`. Scripts calling these endpoints
+directly must send the `x-bound-rollout-control: 1` header and, with a body,
+`content-type: application/json`; requests without them are refused, so a page on another site
+cannot change the rollout through your browser.
 
 ### Cluster dev-mode
 

@@ -1004,32 +1004,45 @@ Press Ctrl+C to stop.
 `);
 
 	// #620: indexes the schema step deferred on a large table are built only
-	// after the web server listens, so a long build cannot fail the boot healthcheck.
+	// after the web server listens, in a Worker on its own SQLite connection:
+	// `CREATE INDEX` is synchronous, so building it on this thread would freeze
+	// the event loop and fail healthcheck probes for the whole build.
 	const pendingIndexes = appContext.pendingDeferredIndexes ?? [];
-	if (pendingIndexes.length > 0) {
-		const { ensureDeferredIndexes } = await import("@bound/core");
-		let indexesStopped = false;
-		const indexTimer = setTimeout(() => {
-			if (indexesStopped) return;
-			const startedAt = performance.now();
-			appContext.logger.info("Building deferred indexes", { indexes: pendingIndexes });
-			try {
-				const built = ensureDeferredIndexes(appContext.db);
-				appContext.logger.info("Deferred indexes ready", {
-					indexes: built,
-					duration_ms: Math.round(performance.now() - startedAt),
-				});
-			} catch (error) {
-				appContext.logger.warn("Deferred index build failed; it retries on next boot", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}, 1_000);
-		indexTimer.unref?.();
-		stack.defer(() => {
-			indexesStopped = true;
-			clearTimeout(indexTimer);
+	const indexDbPath = appContext.dbPath;
+	if (pendingIndexes.length > 0 && indexDbPath && indexDbPath !== ":memory:") {
+		const { buildDeferredIndexesOffThread, DEFERRED_INDEXES } = await import("@bound/core");
+		const startedAt = performance.now();
+		appContext.logger.info("Building deferred indexes off the main thread", {
+			indexes: pendingIndexes,
 		});
+		try {
+			const build = buildDeferredIndexesOffThread(indexDbPath, {
+				indexes: DEFERRED_INDEXES.filter((index) => pendingIndexes.includes(index.name)),
+			});
+			let indexesStopped = false;
+			build.done.then(
+				(built) => {
+					appContext.logger.info("Deferred indexes ready", {
+						indexes: built,
+						duration_ms: Math.round(performance.now() - startedAt),
+					});
+				},
+				(error: unknown) => {
+					if (indexesStopped) return;
+					appContext.logger.warn("Deferred index build failed; it retries on next boot", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				},
+			);
+			stack.defer(() => {
+				indexesStopped = true;
+				build.cancel();
+			});
+		} catch (error) {
+			appContext.logger.warn("Deferred index build failed; it retries on next boot", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	return {

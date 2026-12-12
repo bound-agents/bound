@@ -28,6 +28,13 @@ export const RELEASE_STATUS_KEY_PREFIX = "release.status:";
  */
 export const CLUSTER_DEV_MODE_KEY = "cluster.dev_mode";
 
+/**
+ * Header every mutating `/api/rollout` request must carry (`1`). A custom
+ * header forces a CORS preflight the web server never answers, so a page on
+ * another origin cannot set a rollout target or flip dev-mode.
+ */
+export const ROLLOUT_CONTROL_HEADER = "x-bound-rollout-control";
+
 /** Parses a stored dev-mode value; anything but `true` reads as off. */
 export function parseClusterDevMode(raw: string | null | undefined): boolean {
 	if (raw === null || raw === undefined) return false;
