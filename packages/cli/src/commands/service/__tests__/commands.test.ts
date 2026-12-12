@@ -503,8 +503,12 @@ describe("runServiceCommand", () => {
 
 describe("Windows SCM", () => {
 	const WIN_EXEC = "C:\\Bound\\bound.exe";
-	const win = (runner = mockRunner(), o: Partial<ServiceCommandDeps> = {}) =>
-		deps("win32", runner, { execPath: WIN_EXEC, ...o });
+	const win = (runner = mockRunner(), o: Partial<ServiceCommandDeps> = {}) => {
+		// A real helper file: install refuses before touching SCM when none exists (#616).
+		const helper = join(root, "bound-service.exe");
+		writeFileSync(helper, "MZ");
+		return deps("win32", runner, { execPath: WIN_EXEC, serviceHelperPath: () => helper, ...o });
+	};
 	const qc = (exec: string, cfg = configDir) => ({
 		stdout: `        BINARY_PATH_NAME   : "C:\\Bound\\bound-service.exe" --exec "${exec}" --config-dir "${cfg}"\n`,
 	});
@@ -547,13 +551,26 @@ describe("Windows SCM", () => {
 		expect(await runServiceInstall(installArgs({ force: true }), win(forced))).toBe(0);
 	});
 
+	it("refuses before any sc.exe mutation when no bound-service.exe exists", async () => {
+		const runner = mockRunner({ "sc.exe qc": absent });
+		const code = await runServiceInstall(
+			installArgs(),
+			deps("win32", runner, { execPath: WIN_EXEC, serviceHelperPath: () => null }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("bound-service.exe was not found");
+		expect(runner.calls.every((c) => c[0] === "sc.exe" && c[1] === "qc")).toBe(true);
+	});
+
 	it("uninstalls with stop + delete, and is a no-op when absent", async () => {
 		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
 		expect(await runServiceUninstall({ configDir, purgeEnv: false }, win(runner))).toBe(0);
 		expect(runner.calls.map((c) => c.join(" "))).toEqual([
 			"sc.exe qc Bound",
 			"sc.exe stop Bound",
+			"sc.exe queryex Bound",
 			"sc.exe delete Bound",
+			"sc.exe queryex Bound",
 		]);
 		const none = mockRunner({ "sc.exe qc": absent });
 		expect(await runServiceUninstall({ configDir, purgeEnv: false }, win(none))).toBe(0);
@@ -579,7 +596,8 @@ describe("Windows SCM", () => {
 	it("stop runs sc.exe stop, refuses when absent, and hints elevation on access denied", async () => {
 		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
 		expect(await runServiceStop(win(runner))).toBe(0);
-		expect(runner.calls.at(-1)).toEqual(["sc.exe", "stop", "Bound"]);
+		expect(runner.calls.at(-1)).toEqual(["sc.exe", "queryex", "Bound"]);
+		expect(runner.calls.map((c) => c.join(" "))).toContain("sc.exe stop Bound");
 		expect(logs.join("\n")).toContain("sc.exe start Bound");
 		expect(await runServiceStop(win(mockRunner({ "sc.exe qc": absent })))).toBe(1);
 		expect(errors.join("\n")).toContain("no scm service installed");

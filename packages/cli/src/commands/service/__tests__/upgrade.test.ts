@@ -25,10 +25,12 @@ import {
 	daemonStatusUrl,
 	parseSha256Sums,
 	readinessTimeoutWarning,
+	reconcileInterruptedSwap,
 	releaseTarget,
 	runServiceUpgrade,
 	type ServiceUpgradeArgs,
 	type ServiceUpgradeDeps,
+	swapJournalPath,
 	swapWin32ForTest,
 	type Win32FsOps,
 } from "../upgrade";
@@ -1348,5 +1350,246 @@ describe("daemonStatusUrl", () => {
 		expect(daemonStatusUrl(new Map([["WEB_BIND_HOST", "::"]]), {})).toBe(
 			"http://[::1]:3001/api/status",
 		);
+	});
+});
+
+describe("swap journal and interrupted-swap recovery (#617)", () => {
+	const journal = () => swapJournalPath(binDir);
+	const writeJournal = (dests: string[]) =>
+		writeFileSync(
+			journal(),
+			JSON.stringify({ version: 1, platform: "darwin", dests, started_at: "2026-12-12T00:00:00Z" }),
+		);
+
+	it("is a no-op without a journal", () => {
+		expect(reconcileInterruptedSwap(binDir, "darwin")).toEqual({ ok: true, value: [] });
+	});
+
+	it("restores every journaled slot from .prev and removes the journal", () => {
+		const ctl = join(binDir, "boundctl");
+		// Interrupted after bound was swapped but before boundctl.
+		writeFileSync(execPath, "new-bound");
+		writeFileSync(`${execPath}.prev`, "old-bound");
+		writeFileSync(ctl, "old-boundctl");
+		writeFileSync(`${ctl}.prev`, "old-boundctl");
+		writeFileSync(`${ctl}.next`, "new-boundctl");
+		writeJournal([execPath, ctl]);
+		const result = reconcileInterruptedSwap(binDir, "darwin");
+		expect(result).toEqual({ ok: true, value: [execPath, ctl] });
+		expect(read(execPath)).toBe("old-bound");
+		expect(read(ctl)).toBe("old-boundctl");
+		expect(existsSync(`${ctl}.next`)).toBe(false);
+		expect(existsSync(journal())).toBe(false);
+	});
+
+	it("reports an unreadable journal and leaves it for inspection", () => {
+		writeFileSync(journal(), "{not json");
+		const result = reconcileInterruptedSwap(binDir, "darwin");
+		expect(!result.ok && result.error).toContain("is unreadable");
+		expect(existsSync(journal())).toBe(true);
+	});
+
+	it("restores on Windows by renaming .prev back over a missing or new binary", () => {
+		const dir = "C:\\bin";
+		const a = join(dir, "bound.exe");
+		const b = join(dir, "boundctl.exe");
+		const files = new Map<string, string>([
+			[`${a}.prev`, "old-a"],
+			[a, "new-a"],
+			// b was mid-swap: renamed to .prev, new one not yet in place.
+			[`${b}.prev`, "old-b"],
+			[`${b}.next`, "new-b"],
+		]);
+		const ops: Win32FsOps = {
+			rmSync: (path) => void files.delete(path),
+			renameSync: (from, to) => {
+				const v = files.get(from);
+				if (v === undefined) throw new Error(`ENOENT: ${from}`);
+				files.delete(from);
+				files.set(to, v);
+			},
+			existsSync: (path) => files.has(path),
+			readdirSync: () => [],
+			now: () => 1,
+		};
+		// The journal itself lives on the real filesystem.
+		const realDir = join(root, "winbin");
+		mkdirSync(realDir);
+		writeFileSync(
+			swapJournalPath(realDir),
+			JSON.stringify({ version: 1, platform: "win32", dests: [a, b], started_at: "x" }),
+		);
+		const result = reconcileInterruptedSwap(realDir, "win32", ops);
+		expect(result).toEqual({ ok: true, value: [a, b] });
+		expect(files.get(a)).toBe("old-a");
+		expect(files.get(b)).toBe("old-b");
+		expect(files.has(`${b}.next`)).toBe(false);
+		expect(existsSync(swapJournalPath(realDir))).toBe(false);
+	});
+
+	it("recovers an interrupted swap before the next upgrade starts", async () => {
+		writeFileSync(execPath, "half-new-bound");
+		writeFileSync(`${execPath}.prev`, "old-bound");
+		writeJournal([execPath]);
+		const seen: string[] = [];
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				runPreflight: async (argv, cwd) => {
+					seen.push(read(execPath));
+					return inProcessPreflight(argv, cwd);
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		expect(logs.join("\n")).toContain(`Recovered an interrupted upgrade: restored ${execPath}`);
+		expect(seen).toEqual(["old-bound"]);
+		expect(read(`${execPath}.prev`)).toBe("old-bound");
+		expect(read(execPath)).toBe("new-bound");
+		expect(existsSync(journal())).toBe(false);
+	});
+
+	it("refuses to upgrade over a journal it cannot reconcile", async () => {
+		writeFileSync(journal(), "garbage");
+		expect(await runServiceUpgrade(args(), deps())).toBe(1);
+		expect(errors.join("\n")).toContain("is unreadable");
+		expect(read(execPath)).toBe("old-bound");
+		expect(preflightCalls).toEqual([]);
+	});
+
+	it("writes the journal before the first rename and removes it after a clean swap", async () => {
+		let journalDuringRestart: boolean | null = null;
+		const restart = respawningRestart();
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart: async (p, t) => {
+					journalDuringRestart = existsSync(journal());
+					return restart(p, t);
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		expect(journalDuringRestart).toBe(false);
+		expect(existsSync(journal())).toBe(false);
+	});
+});
+
+describe("rollback recovery when the supervisor is gone (#617)", () => {
+	/** First restart: the new daemon crashes and the supervisor gives up. Second: the restart fails. */
+	function stormThenFail(kind: "restart-storm" | "stop" = "restart-storm") {
+		return (async () => {
+			restarts += 1;
+			if (restarts === 1) {
+				alive.delete(OLD_CHILD);
+				alive.delete(SUPERVISOR);
+				writeSupervisorState(
+					stateFile,
+					state({ childPid: null, lastEvent: { ...state().lastEvent, kind, exitCode: 75 } }),
+				);
+			}
+			return 1;
+		}) satisfies ServiceUpgradeDeps["restart"];
+	}
+
+	it("starts the service through the service manager and verifies the daemon came back", async () => {
+		const started: string[] = [];
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart: stormThenFail(),
+				startService: async (paths) => {
+					started.push(paths.execPath);
+					alive.add(SUPERVISOR);
+					alive.add(NEW_CHILD);
+					writeSupervisorState(stateFile, state({ childPid: NEW_CHILD }));
+					return { ok: true, value: undefined };
+				},
+			}),
+		);
+		expect(code).toBe(1);
+		expect(read(execPath)).toBe("old-bound");
+		expect(started).toEqual([execPath]);
+		const message = errors.join("\n");
+		expect(message).toContain("is not running");
+		expect(message).toContain("starting the service through the service manager");
+		expect(message).toContain(`daemon pid ${NEW_CHILD} is running`);
+	});
+
+	it("also recovers a live supervisor that recorded a stop", async () => {
+		let calls = 0;
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			if (restarts === 1) {
+				writeSupervisorState(
+					stateFile,
+					state({ childPid: null, lastEvent: { ...state().lastEvent, kind: "stop", exitCode: 0 } }),
+				);
+			}
+			return 1;
+		};
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart,
+				startService: async () => {
+					calls++;
+					writeSupervisorState(stateFile, state({ childPid: OLD_CHILD }));
+					return { ok: true, value: undefined };
+				},
+			}),
+		);
+		expect(code).toBe(1);
+		expect(calls).toBe(1);
+		expect(errors.join("\n")).toContain('the supervisor reported "stop"');
+	});
+
+	it("reports a failed service-manager start clearly", async () => {
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart: stormThenFail(),
+				startService: async () => ({ ok: false, error: "launchd start failed: exited 5" }),
+			}),
+		);
+		expect(code).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain(
+			"rollback recovery failed: starting the service failed: launchd start failed",
+		);
+		expect(message).toContain("run `bound service start`");
+	});
+
+	it("fails the recovery when no supervised daemon comes up after the start", async () => {
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart: stormThenFail(),
+				startService: async () => ({ ok: true, value: undefined }),
+			}),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("no supervised daemon came up within 1000ms");
+	});
+
+	it("leaves a live supervisor to respawn the daemon without calling the service manager", async () => {
+		let calls = 0;
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			return 1;
+		};
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				restart,
+				startService: async () => {
+					calls++;
+					return { ok: true, value: undefined };
+				},
+			}),
+		);
+		expect(code).toBe(1);
+		expect(calls).toBe(0);
+		expect(errors.join("\n")).toContain("the supervisor is still running");
 	});
 });

@@ -5,7 +5,7 @@
 // its hash changes so a reinstall picks up a new build), then a sibling of
 // `bound.exe`.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SERVICE_EMBEDDED_HELPER, SERVICE_HELPER_HASH } from "../../_service/embedded";
 
@@ -18,10 +18,24 @@ export interface ResolveServiceHelperOptions {
 	embeddedHash?: string;
 }
 
+/** Writes `bytes` to `dest` through a same-directory temp file and a rename. */
+function writeAtomically(dest: string, bytes: Uint8Array | string): void {
+	const tmp = `${dest}.${process.pid}.tmp`;
+	try {
+		writeFileSync(tmp, bytes);
+		renameSync(tmp, dest);
+	} catch (error) {
+		rmSync(tmp, { force: true });
+		throw error;
+	}
+}
+
 /**
  * Writes the embedded helper to `<dataDir>\bound-service.exe` unless the copy
  * there already carries `hash` (recorded in a `.hash` sidecar). SCM runs the
  * service from this stable path, so it must survive the installing process.
+ * The executable lands by temp file + rename before the `.hash` sidecar moves,
+ * so an interrupted write never leaves a truncated helper stamped as current.
  */
 export function materializeServiceHelper(
 	hash: string,
@@ -33,8 +47,8 @@ export function materializeServiceHelper(
 	const current = existsSync(stamp) ? readFileSync(stamp, "utf-8").trim() : null;
 	if (!existsSync(dest) || current !== hash) {
 		mkdirSync(dataDir, { recursive: true });
-		writeFileSync(dest, readFileSync(embeddedPath));
-		writeFileSync(stamp, hash);
+		writeAtomically(dest, readFileSync(embeddedPath));
+		writeAtomically(stamp, hash);
 	}
 	return dest;
 }

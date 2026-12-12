@@ -88,7 +88,12 @@ describe("windows-scm", () => {
 
 	it("replace stops then reconfigures", async () => {
 		const { mgr, runner } = manager(
-			mockRunner({ "sc.exe stop": { code: 1062, stdout: "FAILED 1062:" } }),
+			mockRunner({
+				"sc.exe qc": {
+					stdout: `        BINARY_PATH_NAME   : "${HELPER}" --exec x --config-dir y\n`,
+				},
+				"sc.exe stop": { code: 1062, stdout: "FAILED 1062:" },
+			}),
 		);
 		const bin = mgr.render(paths, { home: "", path: "" });
 		expect((await mgr.install(bin, { linger: true, replace: true })).ok).toBe(true);
@@ -115,7 +120,9 @@ describe("windows-scm", () => {
 		expect((await mgr.uninstall()).ok).toBe(true);
 		expect(runner.calls.map((c) => c.join(" "))).toEqual([
 			"sc.exe stop Bound",
+			"sc.exe queryex Bound",
 			"sc.exe delete Bound",
+			"sc.exe queryex Bound",
 		]);
 	});
 

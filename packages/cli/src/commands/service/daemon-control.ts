@@ -237,6 +237,7 @@ export function createDaemonControl(
 	const exe = options.platform === "win32" ? ".exe" : "";
 	// One restart per process: after the signal the daemon is draining.
 	let requested: string | null = null;
+	const ROLLOVER_IN_PROGRESS = "a rollover is already in progress";
 
 	/** Null when `bound supervise` runs this daemon; otherwise why not. */
 	function supervisionProblem(): string | null {
@@ -314,6 +315,28 @@ export function createDaemonControl(
 		async rollover(path: string, caller?: DaemonRolloverCaller) {
 			const problem = guard();
 			if (problem) return refused(`rollover refused: ${problem}`);
+			// #617: reserve the slot before the first await, so a second rollover (or a
+			// restart) arriving while this one probes `--version` or runs preflight is
+			// refused instead of launching a second upgrade. Any non-launch exit clears it.
+			requested = ROLLOVER_IN_PROGRESS;
+			let result: DaemonControlResult;
+			try {
+				result = await prepareAndLaunch(path, caller);
+			} catch (error) {
+				requested = null;
+				throw error;
+			}
+			if (!result.ok) requested = null;
+			return result;
+		},
+	};
+
+	/** The rollover after its slot is reserved: validation, preflight, and the detached launch. */
+	async function prepareAndLaunch(
+		path: string,
+		caller: DaemonRolloverCaller | undefined,
+	): Promise<DaemonControlResult> {
+		{
 			if (paths.scriptPath !== null) {
 				return refused(
 					`rollover refused: this daemon runs from source (${paths.scriptPath}); rollover replaces an installed compiled binary`,
@@ -418,7 +441,6 @@ export function createDaemonControl(
 				}
 				return failed(`starting the upgrade failed: ${errorMessage(error)}`);
 			}
-			requested = "a rollover is already in progress";
 			if (handoff) options.onRolloverLaunched?.();
 			return {
 				ok: true,
@@ -432,6 +454,6 @@ export function createDaemonControl(
 						: []),
 				].join("\n"),
 			};
-		},
-	};
+		}
+	}
 }

@@ -39,7 +39,7 @@ import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
 import { readServiceEnvFile } from "./env-file.js";
-import { bunCommandRunner, type CommandResult } from "./manager.js";
+import { bunCommandRunner, type CommandResult, selectServiceManager } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import { resolveServicePaths, type ServicePaths } from "./paths.js";
 import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "./restart.js";
@@ -136,6 +136,12 @@ export interface ServiceUpgradeDeps {
 	env: Record<string, string | undefined>;
 	/** Best-effort removal of the macOS download quarantine attribute. */
 	clearQuarantine: (path: string) => Promise<void>;
+	/**
+	 * Starts the installed service through the platform service manager
+	 * (`launchctl` / `systemctl --user` / SCM). The rollback calls it when the
+	 * restart failed because the supervisor is gone, stopped, or gave up (#617).
+	 */
+	startService: (paths: ServicePaths) => Promise<Result<void, string>>;
 }
 
 /** Maps `(platform, arch)` to the release target, or explains why there is none. */
@@ -237,6 +243,13 @@ function restartWithServiceRestart(io: CliIO) {
 		runServiceRestart({ paths, wait: true }, { io, timeoutMs });
 }
 
+async function startWithServiceManager(platform: NodeJS.Platform): Promise<Result<void, string>> {
+	const mgr = selectServiceManager(platform, bunCommandRunner, process.getuid?.() ?? 0);
+	if (!mgr.ok) return mgr;
+	const started = await mgr.value.start();
+	return started.ok ? ok(undefined) : err(`${mgr.value.kind} start failed: ${started.error}`);
+}
+
 function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps {
 	const io = overrides.io ?? defaultCliIO();
 	return {
@@ -258,6 +271,7 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		probeStatus: probeStatusWithFetch,
 		env: process.env,
 		clearQuarantine: clearQuarantineWithXattr,
+		startService: () => startWithServiceManager(overrides.platform ?? process.platform),
 		...overrides,
 	};
 }
@@ -447,25 +461,35 @@ function copyAtomically(from: string, to: string): void {
 /**
  * Windows cannot overwrite or delete a running `.exe`, but it can rename one:
  * move the live binary aside to `.prev`, then rename `.next` into its place.
+ * Every stale `.prev` is cleared before the journal goes down, so after it any
+ * `.prev` beside a journaled slot is this run's copy of the old binary.
  */
 function swapWin32(
 	slots: readonly UpgradeSlot[],
 	fsOps: Win32FsOps = defaultWin32FsOps,
+	journal: string | null = null,
 ): Result<void, string> {
+	try {
+		for (const slot of slots) removeOrSetAside(prevPath(slot.dest), fsOps);
+		if (journal !== null) writeSwapJournal(journal, slots, "win32");
+	} catch (error) {
+		return err(`preparing the swap failed: ${errorMessage(error)}`);
+	}
 	const swapped: UpgradeSlot[] = [];
 	try {
 		for (const slot of slots) {
-			removeOrSetAside(prevPath(slot.dest), fsOps);
 			fsOps.renameSync(slot.dest, prevPath(slot.dest));
 			swapped.push(slot);
 			fsOps.renameSync(nextPath(slot.dest), slot.dest);
 		}
 	} catch (error) {
 		const restored = restore(swapped, "win32", fsOps);
+		if (restored.ok && journal !== null) rmSync(journal, { force: true });
 		return err(
 			`swapping in the new binaries failed: ${errorMessage(error)}${restored.ok ? "" : `; ${restored.error}`}`,
 		);
 	}
+	if (journal !== null) rmSync(journal, { force: true });
 	sweepSetAside(slots, fsOps);
 	return ok(undefined);
 }
@@ -618,13 +642,99 @@ function snapshotDatabase(liveDb: string, scratchDb: string): Result<void, strin
 	}
 }
 
-/** Keeps each installed binary as `.prev`, then renames each `.next` over it. */
+/** Where the swap journal for binaries in `binDir` lives (#617). */
+export function swapJournalPath(binDir: string): string {
+	return join(binDir, ".bound-upgrade-journal.json");
+}
+
+/** What the swap journal records: the slots a multi-binary swap is replacing. */
+interface SwapJournal {
+	version: 1;
+	platform: NodeJS.Platform;
+	dests: string[];
+	started_at: string;
+}
+
+/** Writes the swap journal through a temp file and a rename before the first binary rename. */
+function writeSwapJournal(
+	path: string,
+	slots: readonly UpgradeSlot[],
+	platform: NodeJS.Platform,
+): void {
+	const journal: SwapJournal = {
+		version: 1,
+		platform,
+		dests: slots.map((slot) => slot.dest),
+		started_at: new Date().toISOString(),
+	};
+	const tmp = `${path}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(journal)}\n`);
+	renameSync(tmp, path);
+}
+
+/**
+ * Finishes an interrupted multi-binary swap (#617). A journal in `binDir`
+ * means a swap stopped between its first and last rename, so some binaries may
+ * be new and some old. Every `.prev` beside a journaled slot is that run's copy
+ * of the old binary (the swap saves or clears them before writing the
+ * journal), so restoring each one puts the whole previous set back. Resolves
+ * with the restored paths; the journal is removed once every slot is restored.
+ */
+export function reconcileInterruptedSwap(
+	binDir: string,
+	platform: NodeJS.Platform,
+	fsOps: Win32FsOps = defaultWin32FsOps,
+): Result<string[], string> {
+	const path = swapJournalPath(binDir);
+	if (!existsSync(path)) return ok([]);
+	let journal: SwapJournal;
+	try {
+		journal = JSON.parse(readFileSync(path, "utf-8")) as SwapJournal;
+		if (journal.version !== 1 || !Array.isArray(journal.dests)) throw new Error("unknown format");
+	} catch (error) {
+		return err(`the swap journal ${path} is unreadable: ${errorMessage(error)}`);
+	}
+	const restored: string[] = [];
+	const failures: string[] = [];
+	for (const dest of journal.dests) {
+		const slot = { dest, asset: "" };
+		try {
+			fsOps.rmSync(nextPath(dest), { force: true });
+			if (!fsOps.existsSync(prevPath(dest))) continue;
+			if (platform === "win32") restoreWin32(slot, fsOps);
+			else copyAtomically(prevPath(dest), dest);
+			restored.push(dest);
+		} catch (error) {
+			failures.push(`${dest}: ${errorMessage(error)}`);
+		}
+	}
+	if (failures.length > 0) {
+		return err(
+			`an interrupted upgrade left ${path}, and restoring .prev failed for ${failures.join(", ")}`,
+		);
+	}
+	rmSync(path, { force: true });
+	return ok(restored);
+}
+
+/**
+ * Keeps each installed binary as `.prev`, then renames each `.next` over it.
+ * The journal goes down after every `.prev` exists and before the first rename,
+ * so an interrupted swap is detectable and reversible (#617).
+ */
 function swap(slots: readonly UpgradeSlot[], platform: NodeJS.Platform): Result<void, string> {
-	if (platform === "win32") return swapWin32(slots);
+	const first = slots[0];
+	const journal = first ? swapJournalPath(dirname(first.dest)) : null;
+	if (platform === "win32") return swapWin32(slots, defaultWin32FsOps, journal);
 	try {
 		for (const slot of slots) copyAtomically(slot.dest, prevPath(slot.dest));
 	} catch (error) {
 		return err(`saving the current binaries as .prev failed: ${errorMessage(error)}`);
+	}
+	try {
+		if (journal !== null) writeSwapJournal(journal, slots, platform);
+	} catch (error) {
+		return err(`writing the swap journal failed: ${errorMessage(error)}`);
 	}
 	const swapped: UpgradeSlot[] = [];
 	try {
@@ -634,10 +744,12 @@ function swap(slots: readonly UpgradeSlot[], platform: NodeJS.Platform): Result<
 		}
 	} catch (error) {
 		const restored = restore(swapped, platform);
+		if (restored.ok && journal !== null) rmSync(journal, { force: true });
 		return err(
 			`swapping in the new binaries failed: ${errorMessage(error)}${restored.ok ? "" : `; ${restored.error}`}`,
 		);
 	}
+	if (journal !== null) rmSync(journal, { force: true });
 	return ok(undefined);
 }
 
@@ -957,6 +1069,13 @@ async function runUpgradeSteps(
 			`bound is running from source (${paths.scriptPath}); upgrade replaces the compiled binary, so run it from a release download or \`just install\``,
 		);
 	}
+	const reconciled = reconcileInterruptedSwap(dirname(paths.execPath), deps.platform);
+	if (!reconciled.ok) return fail(reconciled.error);
+	if (reconciled.value.length > 0) {
+		deps.io.log(
+			`Recovered an interrupted upgrade: restored ${reconciled.value.join(", ")} from .prev.`,
+		);
+	}
 	const supervised = checkSupervised(deps, paths);
 	if (!supervised.ok) return fail(supervised.error);
 
@@ -1025,11 +1144,31 @@ async function runUpgradeSteps(
 		restartCode = 1;
 		restartError = ` (${errorMessage(error)})`;
 	}
+	if (restartCode === 0) {
+		deps.io.error("Rolled back to the previous binaries and restarted the daemon.");
+		return 1;
+	}
+	const down = supervisorDown(deps, paths);
+	if (down === null) {
+		deps.io.error(
+			`Rolled back to the previous binaries; restarting them failed${restartError}, but the supervisor is still running and respawns the daemon with them.`,
+		);
+		return 1;
+	}
+	// #617: nothing respawns a daemon whose supervisor is gone, stopped, or gave up.
 	deps.io.error(
-		restartCode === 0
-			? "Rolled back to the previous binaries and restarted the daemon."
-			: `Rolled back to the previous binaries; restarting them failed${restartError}, so the service manager restarts the supervisor with them.`,
+		`Rolled back to the previous binaries; restarting them failed${restartError} and ${down}, so starting the service through the service manager.`,
 	);
+	const recovered = await startAndVerifyRecovery(deps, paths, restartTimeoutMs);
+	if (recovered.ok) {
+		deps.io.error(
+			`Started the service with the previous binaries; daemon pid ${recovered.value} is running.`,
+		);
+	} else {
+		deps.io.error(
+			`rollback recovery failed: ${recovered.error}. The previous binaries are installed but the service is down; run \`bound service start\`.`,
+		);
+	}
 	return 1;
 }
 
@@ -1068,4 +1207,58 @@ async function restartAndVerify(
 	if (!ready.ok) return ready.error;
 	deps.io.log(`Daemon pid ${stable.value} answers ${ready.value}.`);
 	return null;
+}
+
+/**
+ * Null while `bound supervise` is alive and still running a daemon; otherwise
+ * why nothing will respawn one (no state, supervisor exited, or it recorded
+ * `stop` / `restart-storm`).
+ */
+function supervisorDown(deps: ServiceUpgradeDeps, paths: ServicePaths): string | null {
+	const state = readSupervisorState(paths.stateFile);
+	if (!state) return `${paths.stateFile} is missing`;
+	if (!isAlive(deps.kill, state.supervisorPid)) {
+		return `the supervisor (pid ${state.supervisorPid}) is not running`;
+	}
+	const kind = state.lastEvent.kind;
+	if (kind === "stop" || kind === "restart-storm") return `the supervisor reported "${kind}"`;
+	return null;
+}
+
+/**
+ * Rollback recovery (#617): starts the service through the platform service
+ * manager, then waits up to `timeoutMs` for supervisor.json to show a live
+ * supervisor running a live daemon. Resolves with that daemon's pid.
+ */
+async function startAndVerifyRecovery(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	timeoutMs: number,
+): Promise<Result<number, string>> {
+	let started: Result<void, string>;
+	try {
+		started = await deps.startService(paths);
+	} catch (error) {
+		started = err(errorMessage(error));
+	}
+	if (!started.ok) return err(`starting the service failed: ${started.error}`);
+	const deadline = deps.now() + timeoutMs;
+	for (;;) {
+		const state = readSupervisorState(paths.stateFile);
+		const kind = state?.lastEvent.kind;
+		if (
+			state &&
+			(kind === "start" || kind === "restart") &&
+			isAlive(deps.kill, state.supervisorPid) &&
+			isAlive(deps.kill, state.childPid)
+		) {
+			return ok(state.childPid);
+		}
+		if (deps.now() >= deadline) {
+			return err(
+				`the service manager started the service, but no supervised daemon came up within ${timeoutMs}ms (last: ${kind ?? "no state"})`,
+			);
+		}
+		await deps.sleep(deps.pollIntervalMs);
+	}
 }

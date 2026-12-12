@@ -334,6 +334,55 @@ describe("daemon control (#532)", () => {
 			expect(control.status().reason).toBeNull();
 		});
 
+		it("reserves the rollover slot before the first await (#617)", async () => {
+			let release: () => void = () => {};
+			const gate = new Promise<void>((r) => {
+				release = r;
+			});
+			const h = harness(state, {
+				run: async (argv) => {
+					h.probes.push(argv);
+					await gate;
+					return { code: 0, stdout: "bound 0.0.300 (abc1234, built now)\n", stderr: "" };
+				},
+			});
+			const control = createDaemonControl(options, h.deps);
+			const first = control.rollover(dist);
+			// While the first rollover waits on `--version`, a second one and a restart are refused.
+			const second = await control.rollover(dist);
+			expect(second).toMatchObject({ ok: false, kind: "refused" });
+			expect(!second.ok && second.error).toContain("a rollover is already in progress");
+			expect(await control.restart()).toMatchObject({ ok: false, kind: "refused" });
+			expect(control.status().reason).toBe("a rollover is already in progress");
+			release();
+			expect((await first).ok).toBe(true);
+			expect(h.launches).toHaveLength(1);
+			expect(h.probes).toHaveLength(1);
+			expect((await control.rollover(dist)).ok).toBe(false);
+		});
+
+		it("clears the reserved slot when preparation fails or throws", async () => {
+			const h = harness(state, {
+				preflight: async () => ({ ok: false, error: "schema mismatch" }),
+			});
+			const control = createDaemonControl(options, h.deps);
+			expect(await control.rollover(dist)).toMatchObject({ ok: false, kind: "refused" });
+			expect(control.status().reason).toBeNull();
+
+			const bad = createDaemonControl(options, h.deps);
+			expect(await bad.rollover("relative/path")).toMatchObject({ ok: false, kind: "invalid" });
+			expect(bad.status().reason).toBeNull();
+
+			const throwing = harness(state, {
+				run: async () => {
+					throw new Error("spawn exploded");
+				},
+			});
+			const boom = createDaemonControl(options, throwing.deps);
+			await expect(boom.rollover(dist)).rejects.toThrow("spawn exploded");
+			expect(boom.status().reason).toBeNull();
+		});
+
 		it("surfaces the recorded outcome in status", () => {
 			const outcome = {
 				version: "0.0.300",

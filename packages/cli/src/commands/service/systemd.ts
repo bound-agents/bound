@@ -2,7 +2,7 @@
 // `systemctl --user`. Linger keeps the user manager (and so the unit) running
 // without an open login session.
 
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
 import {
@@ -17,6 +17,8 @@ import {
 import type { ServicePaths } from "./paths.js";
 
 const SYSTEMD_UNIT = "bound.service";
+/** `ActiveState` values that mean nothing of the unit is still running. */
+const INACTIVE_STATES = new Set(["inactive", "failed"]);
 
 function rejectLineBreak(value: string): string {
 	if (/[\r\n]/.test(value))
@@ -142,6 +144,43 @@ export function createSystemdManager(ctx: ManagerContext): ServiceManager {
 		return result.code === 0 ? ok(undefined) : err(commandFailure(argv, result));
 	};
 
+	/** `LoadState` / `ActiveState` of the unit, or why `systemctl show` failed. */
+	const unitState = async (): Promise<Result<{ load: string; active: string }, string>> => {
+		const argv = systemctl("show", SYSTEMD_UNIT, "-p", "LoadState,ActiveState");
+		const result = await ctx.runner.run(argv);
+		if (result.code !== 0) return err(commandFailure(argv, result));
+		const props = parseSystemctlShow(result.stdout);
+		return ok({
+			load: props.get("LoadState") ?? "unknown",
+			active: props.get("ActiveState") ?? "unknown",
+		});
+	};
+
+	/** Restores `prior` (or removes a fresh unit) after a failed install, and restarts it. */
+	const rollback = async (
+		prior: string | null,
+		primary: string,
+	): Promise<Result<never, string>> => {
+		if (prior === null) {
+			await ctx.runner.run(systemctl("disable", "--now", SYSTEMD_UNIT));
+			if (existsSync(unitPath)) unlinkSync(unitPath);
+			await ctx.runner.run(systemctl("daemon-reload"));
+			return err(primary);
+		}
+		try {
+			writeUnitFile(unitPath, prior);
+		} catch (error) {
+			return err(
+				`${primary}; rollback failed: restoring the previous unit: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		for (const argv of [systemctl("daemon-reload"), systemctl("restart", SYSTEMD_UNIT)]) {
+			const result = await runChecked(argv);
+			if (!result.ok) return err(`${primary}; rollback failed: ${result.error}`);
+		}
+		return err(`${primary}; restored and restarted the previous unit`);
+	};
+
 	return {
 		kind: "systemd",
 		unitPath,
@@ -149,13 +188,15 @@ export function createSystemdManager(ctx: ManagerContext): ServiceManager {
 		parseInstalled: parseSystemdUnit,
 
 		async install(unitText, opts): Promise<Result<string[], string>> {
+			// Snapshot the prior unit so a failed reinstall can put it back (#616).
+			const prior = existsSync(unitPath) ? readFileSync(unitPath, "utf-8") : null;
 			writeUnitFile(unitPath, unitText);
 			const steps = [systemctl("daemon-reload"), systemctl("enable", "--now", SYSTEMD_UNIT)];
 			// `enable --now` leaves an already-running unit on its old definition.
 			if (opts.replace) steps.push(systemctl("restart", SYSTEMD_UNIT));
 			for (const argv of steps) {
 				const result = await runChecked(argv);
-				if (!result.ok) return result;
+				if (!result.ok) return rollback(prior, result.error);
 			}
 			const warnings: string[] = [];
 			if (opts.linger) {
@@ -172,8 +213,19 @@ export function createSystemdManager(ctx: ManagerContext): ServiceManager {
 
 		async uninstall(): Promise<Result<void, string>> {
 			// Linger is left as is: other user units may depend on it.
-			// `disable --now` fails when the unit is already unknown; removal continues.
-			await ctx.runner.run(systemctl("disable", "--now", SYSTEMD_UNIT));
+			// `disable --now` waits for the stop job; when it fails, the unit file
+			// goes only if systemd confirms the unit is unknown or already inactive.
+			const disableArgv = systemctl("disable", "--now", SYSTEMD_UNIT);
+			const disabled = await ctx.runner.run(disableArgv);
+			if (disabled.code !== 0) {
+				const state = await unitState();
+				if (!state.ok) return err(`${commandFailure(disableArgv, disabled)}; ${state.error}`);
+				if (state.value.load !== "not-found" && !INACTIVE_STATES.has(state.value.active)) {
+					return err(
+						`${commandFailure(disableArgv, disabled)}; ${SYSTEMD_UNIT} is still ${state.value.active}, so its unit file was kept`,
+					);
+				}
+			}
 			if (existsSync(unitPath)) unlinkSync(unitPath);
 			return runChecked(systemctl("daemon-reload"));
 		},

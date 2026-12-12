@@ -46,6 +46,7 @@ if ($RequestedVersion) {
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bound-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$StagedFiles = @()
 
 try {
     Write-Host "Installing Bound ($VersionLabel) for $Target into $InstallDir..."
@@ -78,15 +79,71 @@ try {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+    # 1. Stage every verified binary inside $InstallDir (same volume, so each
+    #    later Move-Item is a rename) before any live target changes.
+    $RunId = [System.Guid]::NewGuid().ToString("N")
     foreach ($bin in $Binaries) {
         $Asset = "$bin-$Target.exe"
-        $Source = Join-Path $TempDir $Asset
-        $Dest = Join-Path $InstallDir "$bin.exe"
-        Move-Item -Path $Source -Destination $Dest -Force
+        $StagedFile = Join-Path $InstallDir ".$bin.exe.new.$RunId"
+        $StagedFiles += $StagedFile
+        Copy-Item -Path (Join-Path $TempDir $Asset) -Destination $StagedFile -Force
+    }
+
+    # 2. Move each existing target aside as a backup (Windows can rename a
+    #    running .exe), swap the staged one in, and on any failure restore the
+    #    previous set.
+    $Replaced = @()
+    try {
+        foreach ($bin in $Binaries) {
+            $Dest = Join-Path $InstallDir "$bin.exe"
+            $Backup = Join-Path $InstallDir ".$bin.exe.bak.$RunId"
+            $Entry = @{ Dest = $Dest; Backup = $null }
+            if (Test-Path -LiteralPath $Dest) {
+                Move-Item -LiteralPath $Dest -Destination $Backup -Force
+                $Entry.Backup = $Backup
+            }
+            $Replaced += $Entry
+            Move-Item -LiteralPath (Join-Path $InstallDir ".$bin.exe.new.$RunId") -Destination $Dest -Force
+        }
+    } catch {
+        $Primary = $_
+        $RestoreFailures = @()
+        foreach ($Entry in $Replaced) {
+            try {
+                if (Test-Path -LiteralPath $Entry.Dest) {
+                    Remove-Item -LiteralPath $Entry.Dest -Force
+                }
+                if ($Entry.Backup) {
+                    Move-Item -LiteralPath $Entry.Backup -Destination $Entry.Dest -Force
+                }
+            } catch {
+                $RestoreFailures += "$($Entry.Dest): $_"
+            }
+        }
+        if ($RestoreFailures.Count -gt 0) {
+            throw "Replacing the binaries failed ($Primary); restoring the previous binaries also failed: $($RestoreFailures -join '; '). Backups are kept as $InstallDir\.<name>.exe.bak.$RunId"
+        }
+        throw "Replacing the binaries failed ($Primary); the previous binaries were restored."
+    }
+
+    # 3. Drop the backups; one still mapped by a running process stays behind.
+    foreach ($Entry in $Replaced) {
+        if ($Entry.Backup -and (Test-Path -LiteralPath $Entry.Backup)) {
+            Remove-Item -LiteralPath $Entry.Backup -Force -ErrorAction SilentlyContinue
+        }
     }
 } finally {
+    foreach ($StagedFile in $StagedFiles) {
+        if (Test-Path -LiteralPath $StagedFile) {
+            Remove-Item -LiteralPath $StagedFile -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-Path $TempDir) {
         Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $TempDir) {
+        Write-Warning "Could not remove the temporary download directory $TempDir; delete it by hand."
     }
 }
 

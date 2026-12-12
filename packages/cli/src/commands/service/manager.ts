@@ -131,7 +131,13 @@ export function selectServiceManager(
 	platform: NodeJS.Platform,
 	runner: CommandRunner,
 	uid: number,
-	opts: { home?: string; user?: string; sleep?: (ms: number) => Promise<void> } = {},
+	opts: {
+		home?: string;
+		user?: string;
+		sleep?: (ms: number) => Promise<void>;
+		/** Windows: resolves bound-service.exe; defaults to {@link resolveServiceHelperPath}. */
+		helperPath?: (paths: ServicePaths) => string | null;
+	} = {},
 ): Result<ServiceManager, string> {
 	const ctx = (): ManagerContext => ({
 		runner,
@@ -150,9 +156,11 @@ export function selectServiceManager(
 			return ok(
 				createWindowsScmManager({
 					...base,
-					helperPath: (paths) =>
-						resolveServiceHelperPath({ dataDir: paths.dataDir, execPath: paths.execPath }) ??
-						dirname(paths.execPath).concat("\\bound-service.exe"),
+					// Null when no helper exists; install() then refuses before touching SCM (#616).
+					helperPath:
+						opts.helperPath ??
+						((paths) =>
+							resolveServiceHelperPath({ dataDir: paths.dataDir, execPath: paths.execPath })),
 				}),
 			);
 		}

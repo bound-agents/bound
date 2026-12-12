@@ -20,7 +20,7 @@ import {
 	type ServiceManager,
 	selectServiceManager,
 } from "./manager.js";
-import { isCompiledBinary, resolveServicePaths } from "./paths.js";
+import { isCompiledBinary, resolveServicePaths, type ServicePaths } from "./paths.js";
 import { missingConfigs, runServicePreflight, type ServicePreflightArgs } from "./preflight.js";
 import { readSupervisorState } from "./supervisor-state.js";
 import { runServiceUpgrade, type ServiceUpgradeArgs } from "./upgrade.js";
@@ -50,6 +50,8 @@ export interface ServiceCommandDeps {
 	kill: (pid: number, signal: 0) => void;
 	/** Delay helper for service-manager polling/retries (defaults to setTimeout). */
 	sleep?: (ms: number) => Promise<void>;
+	/** Windows: resolves bound-service.exe (defaults to the embedded/sibling lookup). */
+	serviceHelperPath?: (paths: ServicePaths) => string | null;
 }
 
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
@@ -74,6 +76,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 		home: deps.home,
 		user: deps.user,
 		sleep: deps.sleep,
+		helperPath: deps.serviceHelperPath,
 	});
 	if (!selected.ok) {
 		deps.io.error(selected.error);

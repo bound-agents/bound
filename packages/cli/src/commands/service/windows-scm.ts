@@ -40,10 +40,49 @@ export interface ScmAclTargets {
 }
 
 export interface WindowsScmContext extends ManagerContext {
-	/** Resolves the bound-service.exe path that `render` puts in binPath. */
-	helperPath: (paths: ServicePaths) => string;
+	/** Resolves the bound-service.exe path that `render` puts in binPath; null when none exists. */
+	helperPath: (paths: ServicePaths) => string | null;
 	mkdir?: (path: string) => void;
 	exists?: (path: string) => boolean;
+}
+
+/** Poll cadence for `sc queryex` after a stop or delete. */
+const SCM_POLL_MS = 500;
+/** How long a stop may take: past the supervisor's STOP_GRACE_MS (30s). */
+export const SCM_STOP_DEADLINE_MS = 45_000;
+/** How long SCM may take to drop a service marked for deletion. */
+export const SCM_DELETE_DEADLINE_MS = 30_000;
+
+/** The `sc.exe qc` settings a reinstall overwrites, kept to restore them on failure. */
+export interface ScmConfigSnapshot {
+	binPath: string;
+	start: string;
+	obj: string;
+	displayName: string;
+}
+
+/** `start=` value for an `sc.exe qc` START_TYPE line such as `2   AUTO_START  (DELAYED)`. */
+function startTypeArg(field: string | null): string {
+	if (field === null) return "auto";
+	const code = Number.parseInt(field, 10);
+	if (code === 2) return /DELAYED/i.test(field) ? "delayed-auto" : "auto";
+	if (code === 3) return "demand";
+	if (code === 4) return "disabled";
+	if (code === 1) return "system";
+	if (code === 0) return "boot";
+	return "auto";
+}
+
+/** The settings in `sc.exe qc` output that `install` overwrites; null without a binPath. */
+export function parseScQc(text: string): ScmConfigSnapshot | null {
+	const binPath = scField(text, "BINARY_PATH_NAME");
+	if (binPath === null) return null;
+	return {
+		binPath,
+		start: startTypeArg(scField(text, "START_TYPE")),
+		obj: scField(text, "SERVICE_START_NAME") ?? SERVICE_ACCOUNT,
+		displayName: scField(text, "DISPLAY_NAME") ?? SERVICE_DISPLAY_NAME,
+	};
 }
 
 function quote(path: string): string {
@@ -134,17 +173,110 @@ export function createWindowsScmManager(
 		const failure = commandFailure(full, result);
 		return err(scErrorCode(result) === ERROR_ACCESS_DENIED ? accessHint(failure) : failure);
 	};
+	const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+	const queryState = async (): Promise<{
+		state: string;
+		gone: boolean;
+		failure: string | null;
+	}> => {
+		const argv = ["sc.exe", "queryex", SERVICE_NAME];
+		const result = await run(argv);
+		if (result.code === 0) return { ...parseScQueryex(result.stdout), gone: false, failure: null };
+		if (scErrorCode(result) === ERROR_SERVICE_DOES_NOT_EXIST) {
+			return { state: "DELETED", gone: true, failure: null };
+		}
+		return { state: "UNKNOWN", gone: false, failure: commandFailure(argv, result) };
+	};
+	/** Polls `sc queryex` until `done`, or fails once `deadlineMs` of polling has passed. */
+	const pollUntil = async (
+		done: (q: { state: string; gone: boolean }) => boolean,
+		deadlineMs: number,
+		what: string,
+	): Promise<Result<void, string>> => {
+		let last = "UNKNOWN";
+		for (let waited = 0; ; waited += SCM_POLL_MS) {
+			const q = await queryState();
+			if (done(q)) return ok(undefined);
+			last = q.failure ?? q.state;
+			if (waited >= deadlineMs) {
+				return err(
+					`the ${SERVICE_NAME} service was not ${what} within ${deadlineMs}ms (last: ${last})`,
+				);
+			}
+			await sleep(SCM_POLL_MS);
+		}
+	};
+	/** `sc stop`, then waits for STOPPED: `sc stop` returns while the service is STOP_PENDING. */
 	const stopIfRunning = async (): Promise<Result<void, string>> => {
 		const result = await run(["sc.exe", "stop", SERVICE_NAME]);
 		const code = scErrorCode(result);
-		if (
-			result.code === 0 ||
-			code === ERROR_SERVICE_NOT_ACTIVE ||
-			code === ERROR_SERVICE_DOES_NOT_EXIST
-		)
+		if (code === ERROR_SERVICE_DOES_NOT_EXIST || code === ERROR_SERVICE_NOT_ACTIVE)
 			return ok(undefined);
-		const failure = commandFailure(["sc.exe", "stop", SERVICE_NAME], result);
-		return err(code === ERROR_ACCESS_DENIED ? accessHint(failure) : failure);
+		if (result.code !== 0) {
+			const failure = commandFailure(["sc.exe", "stop", SERVICE_NAME], result);
+			return err(code === ERROR_ACCESS_DENIED ? accessHint(failure) : failure);
+		}
+		return pollUntil((q) => q.gone || q.state === "STOPPED", SCM_STOP_DEADLINE_MS, "stopped");
+	};
+	/** `sc delete`, then waits until SCM reports the service gone (error 1060). */
+	const deleteAndWait = async (): Promise<Result<void, string>> => {
+		const deleted = await sc(["delete", SERVICE_NAME]);
+		if (!deleted.ok) return deleted;
+		return pollUntil((q) => q.gone, SCM_DELETE_DEADLINE_MS, "deleted");
+	};
+	const startWithRetry = async (): Promise<Result<void, string>> => {
+		// A service stopped for reconfiguration may still be in STOP_PENDING; give it a moment.
+		for (let attempt = 0; ; attempt++) {
+			const started = await sc(["start", SERVICE_NAME]);
+			if (started.ok) return ok(undefined);
+			if (attempt >= 10 || !/1056|1061/.test(started.error)) return started;
+			await sleep(SCM_POLL_MS);
+		}
+	};
+	const configArgs = (binPath: string, start: string, obj: string, displayName: string) => [
+		"binPath=",
+		binPath,
+		"start=",
+		start,
+		"obj=",
+		obj,
+		"DisplayName=",
+		displayName,
+	];
+	/** Puts the snapshotted configuration back and starts it again (#616). */
+	const restorePrior = async (
+		prior: ScmConfigSnapshot,
+		primary: string,
+	): Promise<Result<never, string>> => {
+		const stopped = await stopIfRunning();
+		const configured = stopped.ok
+			? await sc([
+					"config",
+					SERVICE_NAME,
+					...configArgs(prior.binPath, prior.start, prior.obj, prior.displayName),
+				])
+			: stopped;
+		if (!configured.ok) {
+			return err(
+				`${primary}; rollback failed: restoring the previous configuration: ${configured.error}`,
+			);
+		}
+		const started = await startWithRetry();
+		if (!started.ok) {
+			return err(
+				`${primary}; rollback failed: starting the previous configuration: ${started.error}`,
+			);
+		}
+		return err(`${primary}; restored and restarted the previous service configuration`);
+	};
+	/** Deletes a service this install just created, after a required step failed (#616). */
+	const deleteFresh = async (primary: string): Promise<Result<never, string>> => {
+		const stopped = await stopIfRunning();
+		const deleted = stopped.ok ? await deleteAndWait() : stopped;
+		if (!deleted.ok) {
+			return err(`${primary}; rollback failed: deleting the new service: ${deleted.error}`);
+		}
+		return err(`${primary}; deleted the newly created service`);
 	};
 
 	const manager = {
@@ -154,6 +286,11 @@ export function createWindowsScmManager(
 
 		render(paths: ServicePaths): string {
 			const helper = ctx.helperPath(paths);
+			if (helper === null) {
+				// install() refuses before touching SCM; nothing runs this text.
+				manager.aclTargets = null;
+				return "";
+			}
 			manager.aclTargets = {
 				helperPath: helper,
 				execPath: paths.execPath,
@@ -182,26 +319,33 @@ export function createWindowsScmManager(
 			unitText: string,
 			opts: { linger: boolean; replace: boolean },
 		): Promise<Result<string[], string>> {
+			const targets = manager.aclTargets;
+			// No unchecked fallback (#616): SCM must never point at a helper that is not there.
+			if (targets === null || unitText === "" || !exists(targets.helperPath)) {
+				return err(
+					`bound-service.exe was not found${targets ? ` at ${targets.helperPath}` : ""}; set BOUND_SERVICE_HELPER or install a bound build that bundles it`,
+				);
+			}
 			const warnings: string[] = [];
-			const config = [
-				"binPath=",
-				unitText,
-				"start=",
-				"auto",
-				"obj=",
-				SERVICE_ACCOUNT,
-				"DisplayName=",
-				SERVICE_DISPLAY_NAME,
-			];
+			const config = configArgs(unitText, "auto", SERVICE_ACCOUNT, SERVICE_DISPLAY_NAME);
+			let prior: ScmConfigSnapshot | null = null;
 			if (opts.replace) {
+				const qc = await sc(["qc", SERVICE_NAME]);
+				if (!qc.ok) return err(`reading the current service configuration failed: ${qc.error}`);
+				prior = parseScQc(qc.value.stdout);
+				if (prior === null) {
+					return err("`sc.exe qc Bound` printed no BINARY_PATH_NAME; refusing to reconfigure");
+				}
 				const stopped = await stopIfRunning();
 				if (!stopped.ok) return stopped;
 				const configured = await sc(["config", SERVICE_NAME, ...config]);
-				if (!configured.ok) return configured;
+				if (!configured.ok) return restorePrior(prior, configured.error);
 			} else {
 				const created = await sc(["create", SERVICE_NAME, ...config]);
 				if (!created.ok) return created;
 			}
+			const undo = (primary: string) =>
+				prior === null ? deleteFresh(primary) : restorePrior(prior, primary);
 			for (const argv of [
 				["description", SERVICE_NAME, SERVICE_DESCRIPTION],
 				["sidtype", SERVICE_NAME, "unrestricted"],
@@ -220,33 +364,28 @@ export function createWindowsScmManager(
 			}
 			// ACLs go after sc.exe create/config + sidtype: a non-elevated run fails on
 			// sc.exe before touching any ACL, and NT SERVICE\Bound exists to be granted.
-			const targets = manager.aclTargets;
-			if (targets) {
+			try {
 				for (const dir of [targets.dataDir, targets.logsDir]) if (!exists(dir)) mkdir(dir);
-				for (const argv of aclCommands(targets)) {
-					const result = await run(argv);
-					if (result.code !== 0) {
-						const failure = commandFailure(argv, result);
-						if (argv[1] === targets.envFile) return err(accessHint(failure));
-						warnings.push(failure);
-					}
+			} catch (error) {
+				return undo(`creating the service directories failed: ${errorText(error)}`);
+			}
+			for (const argv of aclCommands(targets)) {
+				const result = await run(argv);
+				if (result.code !== 0) {
+					const failure = commandFailure(argv, result);
+					if (argv[1] === targets.envFile) return undo(accessHint(failure));
+					warnings.push(failure);
 				}
 			}
-			// A service stopped for reconfiguration may still be in STOP_PENDING; give it a moment.
-			for (let attempt = 0; ; attempt++) {
-				const started = await sc(["start", SERVICE_NAME]);
-				if (started.ok) break;
-				if (attempt >= 10 || !/1056|1061/.test(started.error)) return started;
-				await Bun.sleep(500);
-			}
+			const started = await startWithRetry();
+			if (!started.ok) return undo(started.error);
 			return ok(warnings);
 		},
 
 		async uninstall(): Promise<Result<void, string>> {
 			const stopped = await stopIfRunning();
 			if (!stopped.ok) return stopped;
-			const deleted = await sc(["delete", SERVICE_NAME]);
-			return deleted.ok ? ok(undefined) : deleted;
+			return deleteAndWait();
 		},
 
 		async stop(): Promise<Result<void, string>> {
@@ -284,4 +423,8 @@ export function createWindowsScmManager(
 		},
 	};
 	return manager;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }

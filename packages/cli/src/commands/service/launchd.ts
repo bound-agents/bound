@@ -1,7 +1,7 @@
 // launchd backend: a per-user LaunchAgent at
 // ~/Library/LaunchAgents/dev.bound.agent.plist, loaded into the gui/<uid> domain.
 
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
 import {
@@ -26,6 +26,8 @@ export const LAUNCHD_LABEL = "dev.bound.agent";
 const BOOTOUT_POLL_MS = 150;
 const BOOTOUT_MAX_POLLS = 240; // ~36s, past supervisor STOP_GRACE_MS (30s)
 const BOOTSTRAP_RETRY_DELAYS_MS = [200, 500, 1_000, 2_000, 3_000] as const;
+/** `launchctl bootout` exit codes meaning the agent is not loaded (ESRCH, unknown service). */
+const LAUNCHCTL_NOT_LOADED = new Set([3, 113]);
 
 export function escapeXml(value: string): string {
 	return value
@@ -122,16 +124,26 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 	const launchctl = (...args: string[]) => ["launchctl", ...args];
 	const sleep = ctx.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
-	async function bootoutAndWait(): Promise<void> {
-		const res = await ctx.runner.run(launchctl("bootout", target));
+	/**
+	 * Unloads the agent and waits until launchd no longer knows it. `not-loaded`
+	 * means there was nothing to tear down; any other bootout failure, or a
+	 * teardown still in flight after the poll budget, is an error.
+	 */
+	async function bootoutAndWait(): Promise<Result<"unloaded" | "not-loaded", string>> {
+		const argv = launchctl("bootout", target);
+		const res = await ctx.runner.run(argv);
+		// 3 = ESRCH, 113 = "Could not find specified service": nothing is loaded.
+		if (LAUNCHCTL_NOT_LOADED.has(res.code)) return ok("not-loaded");
 		// 0 = unloaded (or teardown started); 36 = EINPROGRESS (teardown in flight).
-		// Any other code (e.g. 3 / 113 = not loaded) means nothing is tearing down.
-		if (res.code !== 0 && res.code !== 36) return;
+		if (res.code !== 0 && res.code !== 36) return err(commandFailure(argv, res));
 		for (let i = 0; i < BOOTOUT_MAX_POLLS; i++) {
 			const probe = await ctx.runner.run(launchctl("print", target));
-			if (probe.code !== 0) return;
+			if (probe.code !== 0) return ok("unloaded");
 			await sleep(BOOTOUT_POLL_MS);
 		}
+		return err(
+			`\`launchctl bootout ${target}\` did not finish within ${BOOTOUT_POLL_MS * BOOTOUT_MAX_POLLS}ms; the previous instance is still loaded`,
+		);
 	}
 
 	async function bootstrapWithRetry(): Promise<Result<void, string>> {
@@ -148,6 +160,27 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 		return result.code === 0 ? ok(undefined) : err(commandFailure(argv, result));
 	}
 
+	/** Restores `prior` (or removes a fresh plist) after a failed install, and reloads it. */
+	async function rollback(prior: string | null, primary: string): Promise<Result<never, string>> {
+		if (prior === null) {
+			if (existsSync(unitPath)) unlinkSync(unitPath);
+			return err(primary);
+		}
+		try {
+			writeUnitFile(unitPath, prior);
+		} catch (error) {
+			return err(
+				`${primary}; rollback failed: restoring the previous plist: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		await bootoutAndWait();
+		const restored = await bootstrapWithRetry();
+		if (!restored.ok) {
+			return err(`${primary}; rollback failed: reloading the previous plist: ${restored.error}`);
+		}
+		return err(`${primary}; restored and reloaded the previous plist`);
+	}
+
 	return {
 		kind: "launchd",
 		unitPath,
@@ -155,18 +188,22 @@ export function createLaunchdManager(ctx: ManagerContext): ServiceManager {
 		parseInstalled: parseLaunchdPlist,
 
 		async install(unitText): Promise<Result<string[], string>> {
-			writeUnitFile(unitPath, unitText);
+			// Snapshot the prior plist so a failed reinstall can put it back (#616).
+			const prior = existsSync(unitPath) ? readFileSync(unitPath, "utf-8") : null;
 			// Unload any previous instance and wait for launchd to finish tearing it down
 			// so bootstrap does not race with the exiting supervisor/daemon (EIO / exit 5).
-			await bootoutAndWait();
+			const unloaded = await bootoutAndWait();
+			if (!unloaded.ok) return unloaded;
+			writeUnitFile(unitPath, unitText);
 			const booted = await bootstrapWithRetry();
-			if (!booted.ok) return booted;
-			return ok([]);
+			if (booted.ok) return ok([]);
+			return rollback(prior, booted.error);
 		},
 
 		async uninstall(): Promise<Result<void, string>> {
-			// bootout fails when the agent is not loaded; the unit file is still removed.
-			await bootoutAndWait();
+			// The unit file goes only once launchd has confirmed the agent is gone.
+			const unloaded = await bootoutAndWait();
+			if (!unloaded.ok) return unloaded;
 			if (existsSync(unitPath)) unlinkSync(unitPath);
 			return ok(undefined);
 		},

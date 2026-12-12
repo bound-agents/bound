@@ -129,8 +129,23 @@ sha256_file() {
 }
 
 tmp_dir="$(mktemp -d)"
+# Files this run creates in INSTALL_DIR: staged binaries and backups of the
+# previous ones. The EXIT trap removes them unless a failed restore still
+# needs the backups.
+staged_files=()
+backup_files=()
+keep_backups=false
 cleanup() {
 	rm -rf "$tmp_dir"
+	local f
+	for f in "${staged_files[@]+"${staged_files[@]}"}"; do
+		rm -f "$f"
+	done
+	if [[ "$keep_backups" != "true" ]]; then
+		for f in "${backup_files[@]+"${backup_files[@]}"}"; do
+			rm -f "$f"
+		done
+	fi
 }
 trap cleanup EXIT
 
@@ -158,15 +173,56 @@ for bin in "${binaries[@]}"; do
 done
 
 mkdir -p "$INSTALL_DIR"
+
+# 1. Stage every verified binary in INSTALL_DIR itself (same volume, so the
+#    final mv is an atomic rename) before any live target changes.
 for bin in "${binaries[@]}"; do
 	asset="${bin}-${target}"
 	staged="${INSTALL_DIR}/.${bin}.tmp.$$"
+	staged_files+=("$staged")
 	cp "${tmp_dir}/${asset}" "$staged"
 	chmod 755 "$staged"
 	if [[ "$os" == "darwin" ]]; then
 		xattr -d com.apple.quarantine "$staged" 2>/dev/null || true
 	fi
-	mv -f "$staged" "${INSTALL_DIR}/${bin}"
+done
+
+# 2. Back up each existing target (a hard link where possible: same inode, no copy).
+for bin in "${binaries[@]}"; do
+	dest="${INSTALL_DIR}/${bin}"
+	if [[ -e "$dest" ]]; then
+		backup="${INSTALL_DIR}/.${bin}.bak.$$"
+		backup_files+=("$backup")
+		ln -f "$dest" "$backup" 2>/dev/null || cp -p "$dest" "$backup"
+	fi
+done
+
+# 3. Swap each staged binary in; on any failure put the previous set back.
+restore_previous() {
+	local b dest backup failed=false
+	for b in "$@"; do
+		dest="${INSTALL_DIR}/${b}"
+		backup="${INSTALL_DIR}/.${b}.bak.$$"
+		if [[ -e "$backup" ]]; then
+			mv -f "$backup" "$dest" || failed=true
+		else
+			rm -f "$dest" || failed=true
+		fi
+	done
+	if [[ "$failed" == "true" ]]; then
+		keep_backups=true
+		echo "Error: restoring the previous binaries failed; backups are kept as ${INSTALL_DIR}/.<name>.bak.$$" >&2
+	fi
+}
+
+replaced=()
+for bin in "${binaries[@]}"; do
+	if ! mv -f "${INSTALL_DIR}/.${bin}.tmp.$$" "${INSTALL_DIR}/${bin}"; then
+		echo "Error: replacing ${INSTALL_DIR}/${bin} failed; restoring the previous binaries." >&2
+		restore_previous "${replaced[@]+"${replaced[@]}"}" "$bin"
+		exit 1
+	fi
+	replaced+=("$bin")
 done
 
 path_added=false

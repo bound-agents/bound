@@ -174,13 +174,19 @@ describe("createSystemdManager", () => {
 	});
 
 	it("uninstalls with disable --now, unlink, daemon-reload and never touches linger", async () => {
-		const { runner, mgr } = make(mockRunner({ "systemctl --user disable": { code: 1 } }));
+		const { runner, mgr } = make(
+			mockRunner({
+				"systemctl --user disable": { code: 1 },
+				"systemctl --user show": { stdout: "LoadState=not-found\nActiveState=inactive\n" },
+			}),
+		);
 		await mgr.install("[Unit]\n", { linger: false, replace: false });
 		runner.calls.length = 0;
 		expect((await mgr.uninstall()).ok).toBe(true);
 		expect(existsSync(mgr.unitPath)).toBe(false);
 		expect(runner.calls).toEqual([
 			["systemctl", "--user", "disable", "--now", "bound.service"],
+			["systemctl", "--user", "show", "bound.service", "-p", "LoadState,ActiveState"],
 			["systemctl", "--user", "daemon-reload"],
 		]);
 		expect(runner.calls.some((c) => c.join(" ").includes("linger"))).toBe(false);
