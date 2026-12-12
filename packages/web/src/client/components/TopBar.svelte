@@ -37,6 +37,10 @@
 			}
 			const participating = view.hosts.filter((h) => h.state !== "skipped");
 			const done = participating.filter((h) => h.state === "upgraded").length;
+			if (view.halt === null && done === participating.length) {
+				rollout = null;
+				return;
+			}
 			const version = view.target?.version ?? view.halt?.version ?? "?";
 			rollout = view.halt
 				? {

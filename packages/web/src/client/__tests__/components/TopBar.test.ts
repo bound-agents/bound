@@ -143,7 +143,46 @@ describe("TopBar", () => {
 		dom.window.location.hash = "#/";
 		dom.route("GET", "/api/advisories/count", () => ({ red: 0, yellow: 0 }));
 		dom.route("GET", "/api/rollout", () => ({
-			target: { version: "0.0.299", hub_only: true, set_at: "2026-12-11T00:00:00.000Z" },
+			target: { version: "0.0.299", hub_only: false, set_at: "2026-12-11T00:00:00.000Z" },
+			halt: null,
+			hosts: [
+				{
+					site_id: "s1",
+					host_name: "dev-spoke",
+					version: "dev",
+					online_at: null,
+					is_hub: false,
+					state: "skipped",
+				},
+				{
+					site_id: "s2",
+					host_name: "spoke",
+					version: "0.0.299",
+					online_at: null,
+					is_hub: false,
+					state: "upgraded",
+				},
+				{
+					site_id: "h1",
+					host_name: "hub",
+					version: "0.0.298",
+					online_at: null,
+					is_hub: true,
+					state: "upgrading",
+				},
+			],
+		}));
+		const TopBar = (await import("../../components/TopBar.svelte")).default;
+		const { target } = await dom.mount(TopBar, {});
+		await dom.settle();
+		expect(target.querySelector(".rollout")?.textContent?.trim()).toBe("Rollout 0.0.299 · 1/2");
+	});
+
+	it("hides the rollout badge once every participating host has upgraded", async () => {
+		dom.window.location.hash = "#/";
+		dom.route("GET", "/api/advisories/count", () => ({ red: 0, yellow: 0 }));
+		dom.route("GET", "/api/rollout", () => ({
+			target: { version: "0.0.301", hub_only: true, set_at: "2026-12-11T00:00:00.000Z" },
 			halt: null,
 			hosts: [
 				{
@@ -157,7 +196,7 @@ describe("TopBar", () => {
 				{
 					site_id: "h1",
 					host_name: "hub",
-					version: "0.0.299",
+					version: "0.0.301",
 					online_at: null,
 					is_hub: true,
 					state: "upgraded",
@@ -167,6 +206,6 @@ describe("TopBar", () => {
 		const TopBar = (await import("../../components/TopBar.svelte")).default;
 		const { target } = await dom.mount(TopBar, {});
 		await dom.settle();
-		expect(target.querySelector(".rollout")?.textContent?.trim()).toBe("Rollout 0.0.299 · 1/1");
+		expect(target.querySelector(".rollout")).toBeNull();
 	});
 });
