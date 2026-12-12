@@ -5,6 +5,7 @@ import { insertRow } from "../change-log";
 import { listAdvisoriesByType } from "../repositories/advisories";
 import { findClusterConfigValueByKey } from "../repositories/cluster-config";
 import {
+	clearRolloutHalt,
 	clearRolloutTarget,
 	haltRollout,
 	loadRolloutView,
@@ -149,5 +150,19 @@ describe("rollout records", () => {
 		expect(tombstoned.deleted).toBe(1);
 		setRolloutTarget(db, target(), SITE);
 		expect(readRolloutSnapshot(db).target?.version).toBe("0.0.280");
+	});
+
+	it("clearRolloutHalt removes release.halt without clearing host statuses", () => {
+		setRolloutTarget(db, target(), SITE);
+		haltRollout(db, halt, "site-b");
+		recordRolloutStatus(
+			db,
+			{ site_id: "site-b", version: "0.0.280", state: "upgraded", at: "2026-12-04T10:15:00.000Z" },
+			"site-b",
+		);
+		expect(clearRolloutHalt(db, "site-b")).toBe(true);
+		expect(readRolloutSnapshot(db).halt).toBeNull();
+		expect(findClusterConfigValueByKey(db, "release.status:site-b")).not.toBeNull();
+		expect(clearRolloutHalt(db, "site-b")).toBe(false);
 	});
 });

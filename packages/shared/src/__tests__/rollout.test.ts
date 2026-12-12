@@ -8,6 +8,7 @@ import {
 	expandArtifactUrl,
 	isDevVersion,
 	isHostEligibleForRollout,
+	isRolloutHaltStale,
 	parseRolloutRecord,
 	type ReleaseTarget,
 	type RolloutHost,
@@ -261,6 +262,56 @@ describe("computeRolloutView", () => {
 			["site-c", "skipped"],
 			["site-hub", "pending"],
 		]);
+	});
+
+	it("ignores stale halts in both view and gate (upgraded host, version mismatch, predating set_at, or no target)", () => {
+		const baseHalt = {
+			site_id: "site-a",
+			host_name: "spoke-a",
+			version: "0.0.280",
+			error: "timed out",
+			halted_at: AFTER,
+		};
+		expect(isRolloutHaltStale(baseHalt, target(), [])).toBe(false);
+		expect(isRolloutHaltStale(baseHalt, null, [])).toBe(true);
+		expect(isRolloutHaltStale({ ...baseHalt, version: "0.0.279" }, target(), [])).toBe(true);
+		expect(isRolloutHaltStale({ ...baseHalt, halted_at: BEFORE }, target(), [])).toBe(true);
+		expect(
+			isRolloutHaltStale(baseHalt, target(), [
+				{ site_id: "site-a", version: "0.0.280", state: "upgraded", at: AFTER },
+			]),
+		).toBe(true);
+
+		const upgradedHosts = hosts.map((h) =>
+			h.site_id === "site-a" ? { ...h, version: "0.0.280", online_at: AFTER } : h,
+		);
+		const statuses = [
+			{ site_id: "site-a", version: "0.0.280", state: "upgraded" as const, at: AFTER },
+		];
+		const view = computeRolloutView({
+			target: target(),
+			halt: baseHalt,
+			statuses,
+			hosts: upgradedHosts,
+			hubSiteId: "site-hub",
+		});
+		expect(view.halt).toBeNull();
+		expect(view.hosts.map((h) => [h.site_id, h.state])).toEqual([
+			["site-a", "upgraded"],
+			["site-c", "pending"],
+			["site-hub", "pending"],
+		]);
+		expect(
+			evaluateRolloutStep({
+				target: target(),
+				halt: baseHalt,
+				statuses,
+				hosts: upgradedHosts,
+				hubSiteId: "site-hub",
+				siteId: "site-c",
+				localVersion: "0.0.279",
+			}),
+		).toEqual({ eligible: true });
 	});
 });
 

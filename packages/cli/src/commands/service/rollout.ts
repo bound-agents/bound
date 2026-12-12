@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
+	clearRolloutHalt,
 	haltRollout,
 	readRolloutSnapshot,
 	recordRolloutStatus,
@@ -23,6 +24,8 @@ import {
 	compareSemver,
 	evaluateRolloutStep,
 	isDevVersion,
+	isRolloutHaltStale,
+	type ReleaseHalt,
 	type ReleaseTarget,
 	versionsMatch,
 } from "@bound/shared";
@@ -83,7 +86,11 @@ function halt(deps: RolloutReconcilerDeps, version: string, error: string): Roll
 	return { action: "failed", error };
 }
 
-function recordUpgraded(deps: RolloutReconcilerDeps, target: ReleaseTarget): RolloutTick {
+function recordUpgraded(
+	deps: RolloutReconcilerDeps,
+	target: ReleaseTarget,
+	halt: ReleaseHalt | null,
+): RolloutTick {
 	recordRolloutStatus(
 		deps.db,
 		{
@@ -94,6 +101,13 @@ function recordUpgraded(deps: RolloutReconcilerDeps, target: ReleaseTarget): Rol
 		},
 		deps.siteId,
 	);
+	if (halt !== null && halt.site_id === deps.siteId) {
+		if (clearRolloutHalt(deps.db, deps.siteId)) {
+			deps.log?.("[rollout] Cleared own rollout halt after reaching target version", {
+				version: target.version,
+			});
+		}
+	}
 	return { action: "upgraded" };
 }
 
@@ -109,6 +123,16 @@ function recordUpgraded(deps: RolloutReconcilerDeps, target: ReleaseTarget): Rol
 export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise<RolloutTick> {
 	const snapshot = readRolloutSnapshot(deps.db, deps.hubSiteId);
 	const { target } = snapshot;
+	let effectiveHalt = snapshot.halt;
+	if (effectiveHalt !== null && isRolloutHaltStale(effectiveHalt, target, snapshot.statuses)) {
+		if (clearRolloutHalt(deps.db, deps.siteId)) {
+			deps.log?.("[rollout] Cleared stale rollout halt", {
+				haltVersion: effectiveHalt.version,
+				targetVersion: target?.version ?? null,
+			});
+		}
+		effectiveHalt = null;
+	}
 	const upgraded = target !== null && versionsMatch(deps.localVersion, target.version);
 	const own = snapshot.statuses.find((s) => s.site_id === deps.siteId);
 
@@ -120,12 +144,12 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 			const tick =
 				own?.state === "upgraded" && versionsMatch(own.version, target.version)
 					? ({ action: "upgraded" } as const)
-					: recordUpgraded(deps, target);
+					: recordUpgraded(deps, target, effectiveHalt);
 			deps.clearOutcome();
 			return tick;
 		} else {
 			const tick =
-				snapshot.halt !== null
+				effectiveHalt !== null
 					? ({ action: "halted" } as const)
 					: halt(
 							deps,
@@ -154,9 +178,9 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 		}
 		// A host that already ran the target without an attempt from this
 		// rollout has nothing left to verify.
-		if (!inFlight) return recordUpgraded(deps, target);
+		if (!inFlight) return recordUpgraded(deps, target, effectiveHalt);
 	}
-	if (snapshot.halt !== null) return { action: "halted" };
+	if (effectiveHalt !== null) return { action: "halted" };
 
 	if (inFlight && own !== undefined) {
 		// Either the old daemon waits for the detached upgrade, or the new daemon
@@ -173,7 +197,7 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 
 	const gate = evaluateRolloutStep({
 		target,
-		halt: snapshot.halt,
+		halt: effectiveHalt,
 		statuses: snapshot.statuses,
 		hosts: snapshot.hosts,
 		hubSiteId: snapshot.hubSiteId,

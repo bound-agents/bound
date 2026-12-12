@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	applySchema,
+	haltRollout,
 	insertRow,
 	listAdvisoriesByType,
 	loadRolloutView,
 	ROLLOUT_HALT_ADVISORY_TYPE,
+	readRolloutSnapshot,
 	setRolloutTarget,
 	updateRow,
 } from "@bound/core";
@@ -399,6 +401,58 @@ describe("staged rollout across a three-host cluster", () => {
 		spokeA.outcome = { version: "0.0.100", ok: false, error: "old", finished_at: SET_AT };
 		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
 		expect(loadRolloutView(db).halt).toBeNull();
+	});
+
+	it("auto-clears a halt once the halted host itself reaches the target version and unblocks later hosts", async () => {
+		setRolloutTarget(db, target(), "site-hub");
+		spokeA.failNext = "healthcheck timed out";
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("failed");
+		expect(readRolloutSnapshot(db).halt?.site_id).toBe("site-a");
+		// Another host must stay halted while spoke-a has not recovered.
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "halted" });
+		expect(readRolloutSnapshot(db).halt?.site_id).toBe("site-a");
+
+		// Operator recovers spoke-a onto the target version with an ok outcome.
+		clock.ms += 5_000;
+		spokeA.deps.localVersion = NEW;
+		updateRow(
+			db,
+			"hosts",
+			"site-a",
+			{ version: NEW, online_at: new Date(clock.ms).toISOString() },
+			"site-a",
+		);
+		spokeA.outcome = {
+			version: NEW,
+			ok: true,
+			error: null,
+			finished_at: new Date(clock.ms).toISOString(),
+		};
+
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({ action: "upgraded" });
+		expect(readRolloutSnapshot(db).halt).toBeNull();
+		expect(loadRolloutView(db).hosts.find((h) => h.site_id === "site-a")?.state).toBe("upgraded");
+		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "launched", version: NEW });
+	});
+
+	it("auto-clears a stale halt left over from a different version or an earlier target", async () => {
+		setRolloutTarget(db, target({ set_at: new Date(clock.ms + 60_000).toISOString() }), "site-hub");
+		// Simulate an out-of-order sync write delivering a halt from an older version/attempt.
+		haltRollout(
+			db,
+			{
+				site_id: "site-a",
+				host_name: "spoke-a",
+				version: "0.0.279",
+				error: "old failure",
+				halted_at: new Date(clock.ms).toISOString(),
+			},
+			"site-a",
+		);
+		expect(readRolloutSnapshot(db).halt).not.toBeNull();
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({ action: "launched", version: NEW });
+		expect(readRolloutSnapshot(db).halt).toBeNull();
 	});
 
 	it("skips dev spokes without blocking release spokes or the hub", async () => {

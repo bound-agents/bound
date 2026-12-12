@@ -189,6 +189,7 @@ export {
 } from "./relay-metrics";
 export * from "./repositories";
 export {
+	clearRolloutHalt,
 	clearRolloutTarget,
 	haltRollout,
 	loadRolloutView,

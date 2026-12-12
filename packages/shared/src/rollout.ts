@@ -188,6 +188,26 @@ export function statusUpgradedTo(
 	return status?.state === "upgraded" && versionsMatch(status.version, target.version);
 }
 
+/**
+ * True when `halt` no longer applies to `target`: there is no target, the halt
+ * was recorded for a different version, it predates `target.set_at` (e.g. an
+ * out-of-order sync write from an earlier attempt), or the halted host itself
+ * has since recorded `upgraded` for `target`.
+ */
+export function isRolloutHaltStale(
+	halt: ReleaseHalt,
+	target: ReleaseTarget | null,
+	statuses: readonly ReleaseHostStatus[] = [],
+): boolean {
+	if (target === null) return true;
+	if (!versionsMatch(halt.version, target.version)) return true;
+	const haltedMs = Date.parse(halt.halted_at);
+	const setAtMs = Date.parse(target.set_at);
+	if (Number.isFinite(haltedMs) && Number.isFinite(setAtMs) && haltedMs < setAtMs) return true;
+	const haltedStatus = statuses.find((s) => s.site_id === halt.site_id);
+	return statusUpgradedTo(haltedStatus, target);
+}
+
 export type RolloutGate =
 	| { eligible: true }
 	| {
@@ -224,7 +244,8 @@ export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	if (target.hub_only === true && (hubSiteId === null || siteId !== hubSiteId)) {
 		return { eligible: false, reason: "skipped" };
 	}
-	if (halt !== null) return { eligible: false, reason: "halted" };
+	const effectiveHalt = halt !== null && !isRolloutHaltStale(halt, target, statuses) ? halt : null;
+	if (effectiveHalt !== null) return { eligible: false, reason: "halted" };
 	if (versionsMatch(localVersion, target.version)) {
 		return { eligible: false, reason: "already-upgraded" };
 	}
@@ -274,6 +295,7 @@ export interface RolloutViewInput {
 /** Per-host rollout state in canary order, for `boundctl rollout status` and `/api/rollout`. */
 export function computeRolloutView(input: RolloutViewInput): RolloutView {
 	const { target, halt, statuses, hosts, hubSiteId } = input;
+	const effectiveHalt = halt !== null && !isRolloutHaltStale(halt, target, statuses) ? halt : null;
 	const order = canaryOrder(hosts, hubSiteId, target?.hub_first === true);
 	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
 	const views = order.map((host): RolloutHostView => {
@@ -285,8 +307,8 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 			is_hub: host.site_id === hubSiteId,
 		};
 		if (target === null) return { ...base, state: "pending" };
-		if (halt !== null && halt.site_id === host.site_id) {
-			return { ...base, state: "halted", error: halt.error };
+		if (effectiveHalt !== null && effectiveHalt.site_id === host.site_id) {
+			return { ...base, state: "halted", error: effectiveHalt.error };
 		}
 		if (!isHostEligibleForRollout(host, target, hubSiteId)) {
 			return { ...base, state: "skipped" };
@@ -298,5 +320,5 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 		}
 		return { ...base, state: "pending" };
 	});
-	return { target, halt, hosts: views };
+	return { target, halt: effectiveHalt, hosts: views };
 }

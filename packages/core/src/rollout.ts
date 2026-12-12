@@ -148,6 +148,18 @@ export function resumeRollout(db: Database, siteId: string): boolean {
 	return halt !== null;
 }
 
+/**
+ * Soft-deletes `release.halt` without touching any host's `release.status:*`
+ * row. Used by the reconciler to clear a stale halt once the halted host has
+ * reached `upgraded` on the target or a newer target superseded the halt.
+ */
+export function clearRolloutHalt(db: Database, siteId: string): boolean {
+	const halt = readRolloutHalt(db);
+	if (halt === null) return false;
+	softDeleteIfLive(db, RELEASE_HALT_KEY, siteId);
+	return true;
+}
+
 export function recordRolloutStatus(db: Database, status: ReleaseHostStatus, siteId: string): void {
 	const parsed = releaseHostStatusSchema.parse(status);
 	upsertClusterConfigValue(db, releaseStatusKey(parsed.site_id), JSON.stringify(parsed), siteId);
