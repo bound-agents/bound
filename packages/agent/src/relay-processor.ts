@@ -693,17 +693,24 @@ export class RelayProcessor {
 				// whose backing event task has gone dark (cancelled/deleted/missing).
 				// Detector only — connector push events buffer in-memory, so there is
 				// no durable backlog to dead-letter, just a dark subscription to flag.
-				try {
-					const { advisoriesRaised } = reconcileDarkConnectorHandles(this.db, this.siteId, {
-						logger: this.logger,
-					});
-					if (advisoriesRaised > 0) {
-						this.logger.warn("[relay] Dark connector handle reconcile acted", {
-							advisoriesRaised,
-						});
+				// Gated behind the startup grace window: during boot replay a task
+				// tombstone can land before its handle tombstone (#674).
+				if (this.now() >= this.intakeReconciliationNotBeforeMs) {
+					try {
+						const { advisoriesRaised, advisoriesRetired } = reconcileDarkConnectorHandles(
+							this.db,
+							this.siteId,
+							{ logger: this.logger, eventBus: this.eventBus },
+						);
+						if (advisoriesRaised > 0 || advisoriesRetired > 0) {
+							this.logger.warn("[relay] Dark connector handle reconcile acted", {
+								advisoriesRaised,
+								advisoriesRetired,
+							});
+						}
+					} catch (error) {
+						this.logger.error("Dark connector handle reconcile failed", { error });
 					}
-				} catch (error) {
-					this.logger.error("Dark connector handle reconcile failed", { error });
 				}
 				// Model-catalog analogue (#288, R-MC13): raise an operator advisory for
 				// a cluster-role / aux-agent reference to a model no non-deleted host

@@ -40,11 +40,15 @@ export interface DarkConnectorHandle {
  * or slip past it (legacy orphans, an out-of-band cancellation, a task deleted
  * without first soft-deleting its handle).
  *
- * The `modified_at < staleBeforeIso` clause is load-bearing for the `missing`
- * case: synced replay inserts rows out of order (invariant #20), so a handle can
- * legitimately arrive on a spoke before its task row does. A freshly-modified
- * handle whose task is not yet visible is a transient, not an orphan; the window
- * lets it settle before we treat "no task row" as dark.
+ * The `modified_at < staleBeforeIso` clauses are load-bearing for replay order:
+ * synced replay inserts rows out of order (invariant #20), so a handle can
+ * legitimately arrive on a spoke before its task row does, and a sanctioned
+ * teardown's task tombstone can arrive before the handle tombstone. A
+ * freshly-modified handle whose task is not yet visible is a transient, not an
+ * orphan; likewise a task that turned dark inside the window (its tombstone or
+ * cancellation is fresh) may be half of a teardown whose handle tombstone is
+ * still in flight, even when the handle itself is old. Both rows must be
+ * settled before the pair counts as dark.
  *
  * Reads two synced tables (`connector_handles` ⋈ `tasks`), so it lives in the
  * repository query layer per the read-centralization gate.
@@ -71,6 +75,7 @@ export function findDarkConnectorHandles(
 			.where("h.deleted", "=", 0)
 			.where("h.task_id", "is not", null)
 			.where("h.modified_at", "<", staleBeforeIso)
+			.where((eb) => eb.or([eb("t.id", "is", null), eb("t.modified_at", "<", staleBeforeIso)]))
 			.where((eb) =>
 				eb.or([eb("t.id", "is", null), eb("t.deleted", "=", 1), eb("t.status", "=", "cancelled")]),
 			)

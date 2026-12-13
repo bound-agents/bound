@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applySchema, insertRow } from "@bound/core";
+import { applySchema, insertRow, listActiveAdvisories, softDelete, updateRow } from "@bound/core";
 import { applyAdvisory, getPendingAdvisories } from "../advisories";
 import { reconcileDarkConnectorHandles } from "../connector-handle-reconciler";
 
@@ -47,7 +47,10 @@ function insertHandle(
 	);
 }
 
-function insertTask(db: Database, opts: { id: string; status: string; deleted?: 0 | 1 }): void {
+function insertTask(
+	db: Database,
+	opts: { id: string; status: string; deleted?: 0 | 1; modifiedAt?: string },
+): void {
 	insertRow(
 		db,
 		"tasks",
@@ -80,7 +83,7 @@ function insertTask(db: Database, opts: { id: string; status: string; deleted?: 
 			heartbeat_at: null,
 			result: null,
 			error: null,
-			modified_at: OLD,
+			modified_at: opts.modifiedAt ?? OLD,
 			deleted: opts.deleted ?? 0,
 			origin_thread_id: null,
 			system_prompt_addition: null,
@@ -173,5 +176,87 @@ describe("connector-handle reconciler — dark handle detection", () => {
 			reconcileDarkConnectorHandles(db, SITE, { staleAfterMs: STALE_AFTER_MS, now: NOW })
 				.advisoriesRaised,
 		).toBe(0);
+	});
+
+	it("does not raise for an old handle whose task tombstone just arrived (#674)", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-teardown", taskId: "t-teardown" });
+		insertTask(db, { id: "t-teardown", status: "cancelled", deleted: 1, modifiedAt: FRESH });
+
+		expect(
+			reconcileDarkConnectorHandles(db, SITE, { staleAfterMs: STALE_AFTER_MS, now: NOW })
+				.advisoriesRaised,
+		).toBe(0);
+	});
+
+	it("tells the operator to confirm the handle is live before re-attaching, never to recreate blindly", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-act", taskId: "t-act" });
+		insertTask(db, { id: "t-act", status: "cancelled" });
+
+		reconcileDarkConnectorHandles(db, SITE, { staleAfterMs: STALE_AFTER_MS, now: NOW });
+		const [advisory] = getPendingAdvisories(db);
+		expect(advisory.action).toContain("Confirm");
+		expect(advisory.action).toContain("retired");
+	});
+});
+
+describe("connector-handle reconciler — revalidating outstanding notices (#674)", () => {
+	const darkTitles = (db: Database) =>
+		(listActiveAdvisories(db) as Array<{ title: string }>)
+			.map((a) => a.title)
+			.filter((t) => t.startsWith("Connector subscription dark:"));
+
+	it("retires the notice once the handle tombstone converges", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-late", taskId: "t-late" });
+		insertTask(db, { id: "t-late", status: "cancelled", deleted: 1 });
+		const opts = { staleAfterMs: STALE_AFTER_MS, now: NOW };
+		expect(reconcileDarkConnectorHandles(db, SITE, opts).advisoriesRaised).toBe(1);
+
+		// The handle tombstone (with its old origin timestamp) arrives later.
+		softDelete(db, "connector_handles", "h-late", SITE);
+		const result = reconcileDarkConnectorHandles(db, SITE, opts);
+		expect(result.advisoriesRetired).toBe(1);
+		expect(result.advisoriesRaised).toBe(0);
+		expect(darkTitles(db)).toHaveLength(0);
+	});
+
+	it("retires the notice when the handle is rebound to a different task", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-rebound", taskId: "t-old" });
+		insertTask(db, { id: "t-old", status: "cancelled" });
+		const opts = { staleAfterMs: STALE_AFTER_MS, now: NOW };
+		reconcileDarkConnectorHandles(db, SITE, opts);
+
+		insertTask(db, { id: "t-new", status: "pending" });
+		updateRow(db, "connector_handles", "h-rebound", { task_id: "t-new" }, SITE);
+		expect(reconcileDarkConnectorHandles(db, SITE, opts).advisoriesRetired).toBe(1);
+		expect(darkTitles(db)).toHaveLength(0);
+	});
+
+	it("keeps the notice while a genuinely live handle still points at a dead task", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-real", taskId: "t-real" });
+		insertTask(db, { id: "t-real", status: "pending", deleted: 1 });
+		const opts = { staleAfterMs: STALE_AFTER_MS, now: NOW };
+		reconcileDarkConnectorHandles(db, SITE, opts);
+
+		const again = reconcileDarkConnectorHandles(db, SITE, opts);
+		expect(again.advisoriesRetired).toBe(0);
+		expect(darkTitles(db)).toHaveLength(1);
+	});
+
+	it("leaves another host's notice alone (it retires its own after converging)", () => {
+		const db = makeDb();
+		insertHandle(db, { id: "h-peer", taskId: "t-peer" });
+		insertTask(db, { id: "t-peer", status: "cancelled" });
+		const opts = { staleAfterMs: STALE_AFTER_MS, now: NOW };
+		reconcileDarkConnectorHandles(db, "site-b", opts);
+
+		softDelete(db, "connector_handles", "h-peer", SITE);
+		expect(reconcileDarkConnectorHandles(db, SITE, opts).advisoriesRetired).toBe(0);
+		expect(reconcileDarkConnectorHandles(db, "site-b", opts).advisoriesRetired).toBe(1);
+		expect(darkTitles(db)).toHaveLength(0);
 	});
 });

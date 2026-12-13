@@ -346,6 +346,75 @@ describe("RelayProcessor", () => {
 			handle.stop();
 		});
 
+		it("holds the dark connector-handle sweep until the startup grace window ends (#674)", () => {
+			const { TypedEventEmitter } = require("@bound/shared");
+			const { insertRow, listActiveAdvisories } = require("@bound/core");
+			const OLD = "2026-01-01T00:00:00.000Z";
+			insertRow(
+				db,
+				"connector_handles",
+				{
+					id: "h-boot",
+					server_name: "github",
+					event_name: "issues",
+					event_args: "{}",
+					delivery_mode: "push",
+					cursor: null,
+					task_id: "t-boot-missing",
+					created_at: OLD,
+					deleted: 0,
+					modified_at: OLD,
+				},
+				"target-site",
+			);
+			const darkAdvisories = () =>
+				(listActiveAdvisories(db) as Array<{ title: string }>).filter((a) =>
+					a.title.startsWith("Connector subscription dark:"),
+				);
+
+			const callbacks: Array<() => void> = [];
+			let now = 0;
+			const scheduler: SchedulerLike = {
+				now: () => now,
+				schedule: (work, _delay, state) => {
+					callbacks.push(() =>
+						work.call(
+							{
+								schedule: () => ({ unsubscribe: () => {} }),
+								unsubscribe: () => {},
+								closed: false,
+							} as SchedulerAction<unknown>,
+							state,
+						),
+					);
+					return { unsubscribe: () => {} };
+				},
+			};
+			const processor = new RelayProcessor(
+				db,
+				"target-site",
+				new Map<string, MCPClient>(),
+				createMockModelRouter(),
+				createMockLogger(),
+				new TypedEventEmitter(),
+				null,
+				undefined,
+				undefined,
+				undefined,
+				() => now,
+			);
+
+			const handle = processor.start(10, scheduler);
+			const pruneTick = callbacks.at(-1);
+			pruneTick?.();
+			expect(darkAdvisories()).toHaveLength(0);
+
+			now = INTAKE_RECONCILIATION_STARTUP_GRACE_MS;
+			pruneTick?.();
+			expect(darkAdvisories()).toHaveLength(1);
+			handle.stop();
+		});
+
 		it("polls pending durable_work entries on a regular interval", async () => {
 			const mockClient = new MockMCPClient(
 				"test-tool",

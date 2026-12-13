@@ -32,7 +32,7 @@ function seedHandle(db: Database, overrides: Partial<ConnectorHandleRow> & { id:
 
 function seedTask(
 	db: Database,
-	opts: { id: string; status: string; deleted?: 0 | 1; threadId?: string },
+	opts: { id: string; status: string; deleted?: 0 | 1; threadId?: string; modifiedAt?: string },
 ): void {
 	insertRow(
 		db,
@@ -66,7 +66,7 @@ function seedTask(
 			heartbeat_at: null,
 			result: null,
 			error: null,
-			modified_at: OLD,
+			modified_at: opts.modifiedAt ?? OLD,
 			deleted: opts.deleted ?? 0,
 			origin_thread_id: null,
 			system_prompt_addition: null,
@@ -154,5 +154,28 @@ describe("findDarkConnectorHandles", () => {
 
 		const dark = findDarkConnectorHandles(db, STALE_BEFORE);
 		expect(dark.map((d) => d.handle_id).sort()).toEqual(["h10", "h9"]);
+	});
+
+	it("does NOT flag an old handle whose task tombstone is fresh (handle tombstone may be in flight, #674)", () => {
+		seedHandle(db, { id: "h11", task_id: "t11" });
+		seedTask(db, { id: "t11", status: "cancelled", deleted: 1, modifiedAt: FRESH });
+
+		expect(findDarkConnectorHandles(db, STALE_BEFORE)).toHaveLength(0);
+	});
+
+	it("does NOT flag an old handle whose task was cancelled inside the window (#674)", () => {
+		seedHandle(db, { id: "h12", task_id: "t12" });
+		seedTask(db, { id: "t12", status: "cancelled", modifiedAt: FRESH });
+
+		expect(findDarkConnectorHandles(db, STALE_BEFORE)).toHaveLength(0);
+	});
+
+	it("still flags a live handle once its task tombstone has settled (#674)", () => {
+		seedHandle(db, { id: "h13", task_id: "t13" });
+		seedTask(db, { id: "t13", status: "cancelled", deleted: 1, modifiedAt: OLD });
+
+		const dark = findDarkConnectorHandles(db, STALE_BEFORE);
+		expect(dark.map((d) => d.handle_id)).toEqual(["h13"]);
+		expect(dark[0].reason).toBe("deleted");
 	});
 });
