@@ -28,6 +28,7 @@ import {
 	YardExecutionCard,
 	YardInspectorOverlay,
 } from "../components";
+import { useHighlighterReady } from "../components/HighlightedCode";
 import { StreamingOutputBlock } from "../components/StreamingOutputBlock";
 import {
 	formatStreamingToolInputHeader,
@@ -228,6 +229,20 @@ export function suggestSlashCommand(command: string): string | null {
  * line cache reuses an item's wrapped lines while its reference holds.
  */
 const SPLASH_ITEM = { kind: "splash" } as const;
+
+/**
+ * Tag every source with the cold-highlighter state (#668). Rows built before
+ * shiki lands render code uncolored; the suffix changes their cache signature
+ * so the line cache rebuilds them once the highlighter becomes ready. Warm
+ * sessions return the array untouched.
+ */
+export function withSyntaxState(
+	sources: TranscriptLineSource[],
+	syntaxReady: boolean,
+): TranscriptLineSource[] {
+	if (syntaxReady) return sources;
+	return sources.map((source) => ({ ...source, signature: `${source.signature}\u0000plain` }));
+}
 
 /**
  * Split the message list into the committed history and the single
@@ -604,6 +619,9 @@ export function ChatView({
 	const mediaBaseUrl =
 		(typeof client?.getBaseUrl === "function" ? client.getBaseUrl() : "") || undefined;
 	const [mediaVersion, setMediaVersion] = useState(0);
+	// Shiki loads lazily (#668): rows rendered before it lands carry an
+	// uncolored-code signature so the transcript cache repaints them once.
+	const syntaxReady = useHighlighterReady();
 	useEffect(() => {
 		if (typeof client?.downloadFileById !== "function") return;
 		const ids = pendingInlineMediaImageIds(committed);
@@ -694,8 +712,9 @@ export function ChatView({
 				),
 			};
 		});
-		return sources;
+		return withSyntaxState(sources, syntaxReady);
 	}, [
+		syntaxReady,
 		mediaVersion,
 		mediaBaseUrl,
 		committed,
@@ -813,8 +832,9 @@ export function ChatView({
 				},
 			});
 		}
-		return sources;
+		return withSyntaxState(sources, syntaxReady);
 	}, [
+		syntaxReady,
 		pending,
 		visibleStreamingInputs,
 		streamingOutput,

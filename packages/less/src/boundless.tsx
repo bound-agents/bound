@@ -551,12 +551,13 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		// Kick off shiki highlighter init in the background. Loading the
-		// Oniguruma WASM and tokyo-night grammars takes ~hundreds of ms;
-		// firing it here lets it overlap with the WebSocket connect and
-		// attach I/O below. We await before render() so message history
-		// rendered into the viewport is highlighted on its first wrap.
-		const highlighterReady = prewarmHighlighter();
+		// Shiki (Oniguruma WASM + grammars, two 16 MiB+ WASM memories) loads
+		// lazily on the first code render and repaints on ready (#668), so a
+		// draft session, the thread picker, and plain-text chat never pay for
+		// it. Attaching to an existing thread still warms it here, overlapping
+		// the WebSocket connect and attach I/O below, so the initial transcript
+		// paints highlighted on its first frame.
+		const highlighterReady = attachArg !== null ? prewarmHighlighter() : null;
 
 		// Load build metadata (commit hash, build time) used by the session
 		// splash header. Same fire-now/await-before-render pattern: cheap to
@@ -806,11 +807,12 @@ async function main(): Promise<void> {
 		// keep the dispatcher's handler map current.
 		keepToolSetInSync(mcpManager, toolSet, { hostname, boundUrl: config.url, shell, sandbox });
 
-		// Block on the shiki highlighter before render so initial message
-		// history is fully syntax-highlighted.
+		// Attach only: block on the shiki highlighter before render so the
+		// initial message history is syntax-highlighted on its first frame.
 		// In practice this finishes during attach, so the await is usually
-		// a no-op; on a cold start it adds a few hundred ms.
-		await highlighterReady;
+		// a no-op; on a cold start it adds a few hundred ms. Highlighter
+		// failure degrades to plain text instead of aborting startup.
+		if (highlighterReady) await highlighterReady.catch(() => undefined);
 
 		// Hand the live client straight from the wait screen to <App>.
 		teardownWaitScreen();

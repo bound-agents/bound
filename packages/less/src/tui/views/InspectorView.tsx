@@ -4,7 +4,12 @@ import { Box, Text, useInput } from "ink";
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SelectList } from "../components";
-import { highlightLineToRows, langFromPath, TokenSpan } from "../components/HighlightedCode";
+import {
+	highlightLineToRows,
+	langFromPath,
+	TokenSpan,
+	useHighlighterReady,
+} from "../components/HighlightedCode";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
 import { onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
@@ -205,17 +210,20 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 	// rows — otherwise one long logical line could hide pages of content
 	// behind a single scroll step.
 	const bodyWidth = Math.max(20, columns - 6);
+	// Repaint once the lazily loaded highlighter lands (#668).
+	const syntaxReady = useHighlighterReady();
 	// Tokenize each LOGICAL line once, then slice its token row into visual
 	// rows (#239) — highlighting a pre-wrapped fragment re-runs the grammar
 	// from a mid-line state and breaks colors at every wrap point.
 	// wrapTokenRow slices at the same codepoint width as wrapLineAtWidth, so
 	// scroll offsets stay in physical rows exactly as before.
 	const bodyRows = useMemo(() => {
+		void syntaxReady;
 		if (!detail) return [];
 		return stripTerminalControlSequences(detail.body)
 			.split("\n")
 			.flatMap((l) => highlightLineToRows(expandTabs(l), detail.lang, bodyWidth));
-	}, [detail, bodyWidth]);
+	}, [detail, bodyWidth, syntaxReady]);
 
 	// Chrome: border 2 + title 1 + detail header 1 + hydration note 1 +
 	// scroll indicators 2 + key hints 1 + slack 1.

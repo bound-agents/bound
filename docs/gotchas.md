@@ -156,6 +156,14 @@ In Zod v4, `z.record(keySchema, valueSchema)` requires both key and value schema
 
 ## Bun, build, test, and coverage
 
+### Compiled binaries must define `NODE_ENV=production`
+
+`Bun.build` keeps `process.env.NODE_ENV` as a runtime read unless `define` pins it, and React, `react-reconciler`, `scheduler`, and ink pick their development builds whenever `NODE_ENV !== "production"`. `compileBinary()` in `scripts/build.ts` passes `PRODUCTION_DEFINE` (`scripts/production-bundle.ts`) so those branches fold to production at bundle time, and the build fails if `dist/boundless` still embeds a `*.development` React module (`assertProductionReactBundle`). Source runs (`bun packages/less/src/boundless.tsx`) stay in development.
+
+### Boundless loads Shiki lazily
+
+The TUI no longer warms the Shiki highlighter at startup except when attaching to an existing thread. `highlightToTokens()` returns uncolored tokens and starts init on the first non-`plaintext` call; components that tokenize code read `useHighlighterReady()` (and `ChatView` tags transcript signatures via `withSyntaxState`) so rows painted cold repaint once. Any new render path that calls `highlightCodeLines` / `highlightLineToRows` inside a memo must include the ready flag in its dependencies, or its code stays uncolored.
+
 ### Typecheck is per-package
 
 Root `tsconfig` has no composite build, so `bun check -b` fails with `TS6306`. Run `bun run typecheck` (`scripts/typecheck-all.ts`) across all packages, or `bun check --no-script -p packages/<name>` for one package. Always include `--no-script` when invoking `bun check` directly — without it, Bun runs the root `package.json` `"check"` gate script instead of the typechecker.

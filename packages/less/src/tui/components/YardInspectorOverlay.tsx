@@ -35,6 +35,7 @@ import {
 	type YardInspectorEntry,
 } from "../util/yard-inspector";
 import { buildAuxThreadSources } from "./AuxThreadTranscript";
+import { useHighlighterReady } from "./HighlightedCode";
 
 /** How often an open aux thread that is still running re-fetches its messages. */
 const AUX_THREAD_POLL_MS = 2_000;
@@ -194,13 +195,14 @@ export function YardInspectorOverlay({
 	// `now()` is read per render: the host re-renders with fresh entries on
 	// its own clock, so running durations advance without a tick here.
 	const nowMs = now();
-	const rows = useMemo(
-		() =>
-			detailOpen && entry
-				? buildYardInspectorDetailRows(entry, bodyWidth, entryThread, nowMs).map(tokensToAnsi)
-				: [],
-		[detailOpen, entry, bodyWidth, entryThread, nowMs],
-	);
+	// Repaint once the lazily loaded highlighter lands (#668).
+	const syntaxReady = useHighlighterReady();
+	const rows = useMemo(() => {
+		void syntaxReady;
+		return detailOpen && entry
+			? buildYardInspectorDetailRows(entry, bodyWidth, entryThread, nowMs).map(tokensToAnsi)
+			: [];
+	}, [detailOpen, entry, bodyWidth, entryThread, nowMs, syntaxReady]);
 	const maxScroll = Math.max(0, rows.length - bodyHeight);
 	const scrollTop = Math.min(scroll, maxScroll);
 

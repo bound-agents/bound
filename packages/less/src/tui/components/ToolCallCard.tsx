@@ -1,3 +1,4 @@
+import { getHighlighterSync } from "@bound/shared";
 import { shellLangForTool } from "@bound/shared/shell-output";
 import { Box, Text } from "ink";
 import type React from "react";
@@ -189,6 +190,9 @@ function toolCardArgsLine(
  * change per frame, so the shiki pass runs once per (lang, text) (#535, #626).
  * Shell commands and `query` SQL get syntax colors like their committed
  * headers (#463, #534); every other summary stays muted chrome (#572).
+ * Highlighted rows are only cached once shiki is warm: a cold call returns
+ * uncolored tokens (#668), and caching them would keep that command text
+ * uncolored for the life of the process.
  */
 const argsAnsiCache = new Map<string, string>();
 export function liveArgsAnsi(toolName: string, text: string): string {
@@ -199,6 +203,7 @@ export function liveArgsAnsi(toolName: string, text: string): string {
 	if (out === undefined) {
 		const row = lang ? (highlightCodeLines(text, lang)[0] ?? []) : [];
 		out = row.length > 0 ? tokensToAnsi(row) : paint(text, { dim: true });
+		if (lang && getHighlighterSync() === null) return out;
 		if (argsAnsiCache.size >= 256) argsAnsiCache.clear();
 		argsAnsiCache.set(cacheKey, out);
 	}

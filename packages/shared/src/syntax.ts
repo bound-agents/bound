@@ -8,11 +8,11 @@
  *
  * Why a singleton: createHighlighter() loads WASM (Oniguruma) plus the
  * grammars and theme — it is async and expensive. We do it once per
- * process. The web UI awaits getHighlighter() lazily on first render;
- * the TUI calls prewarmHighlighter() at startup before mounting any
- * UI, because Ink's <Static> commits messages to the terminal and
- * cannot reflow them later — code blocks rendered as plain text would
- * stay plain text.
+ * process. The web UI awaits getHighlighter() lazily on first render.
+ * The TUI starts it lazily too (#668): the first highlightToTokens() call
+ * for a real language kicks off init and returns uncolored tokens, and
+ * onHighlighterReady() listeners repaint once the grammars land. Views that
+ * never show code (thread picker, plain-text chat) never load Oniguruma.
  *
  * Why these langs: matches what we tag fenced code blocks with in
  * practice (see docs/, agent prompts, and the kinds of files boundless
@@ -57,14 +57,15 @@ export const SYNTAX_THEME: BundledTheme = "tokyo-night";
 
 let highlighter: Highlighter | null = null;
 let initPromise: Promise<Highlighter> | null = null;
+const readyListeners = new Set<() => void>();
 
 /**
  * Idempotently load the shiki highlighter. Safe to call multiple
  * times; concurrent calls share a single underlying init.
  *
  * On the web, callers `await getHighlighter()` directly on first
- * render. In the TUI, callers should `await prewarmHighlighter()`
- * once at startup before any code path that might highlight.
+ * render. In the TUI, synchronous callers go through highlightToTokens(),
+ * which starts this on demand.
  */
 export async function getHighlighter(): Promise<Highlighter> {
 	if (highlighter) return highlighter;
@@ -74,6 +75,9 @@ export async function getHighlighter(): Promise<Highlighter> {
 			langs: [...SYNTAX_LANGS],
 		}).then((h) => {
 			highlighter = h;
+			const listeners = [...readyListeners];
+			readyListeners.clear();
+			for (const listener of listeners) listener();
 			return h;
 		});
 	}
@@ -81,8 +85,31 @@ export async function getHighlighter(): Promise<Highlighter> {
 }
 
 /**
- * Block until the highlighter is ready. The TUI calls this at boot;
- * after it resolves, getHighlighterSync() is safe.
+ * Subscribe to the one-shot "highlighter became ready" transition. Listeners
+ * registered after the highlighter is already warm are never called (check
+ * getHighlighterSync() first). Returns an unsubscribe function.
+ */
+export function onHighlighterReady(listener: () => void): () => void {
+	if (highlighter) return () => {};
+	readyListeners.add(listener);
+	return () => {
+		readyListeners.delete(listener);
+	};
+}
+
+/** Start init in the background without awaiting it (errors degrade to plain text). */
+function startHighlighter(): void {
+	if (highlighter || initPromise) return;
+	getHighlighter().catch(() => {
+		// Leave initPromise set: a failed WASM/grammar load is not retried per
+		// render, and every caller keeps the uncolored fallback.
+	});
+}
+
+/**
+ * Block until the highlighter is ready. Callers that must paint highlighted
+ * output on their first frame (the TUI attaching to an existing transcript)
+ * await this; after it resolves, getHighlighterSync() is safe.
  */
 export async function prewarmHighlighter(): Promise<void> {
 	await getHighlighter();
@@ -90,9 +117,8 @@ export async function prewarmHighlighter(): Promise<void> {
 
 /**
  * Return the highlighter synchronously, or null if it hasn't been
- * warmed yet. The TUI uses this in render paths after a successful
- * prewarmHighlighter() at boot — the null return is a safety valve
- * that produces plain text rather than crashing if invariants slip.
+ * warmed yet. The null return lets render paths degrade to plain text
+ * while a lazy init is in flight.
  */
 export function getHighlighterSync(): Highlighter | null {
 	return highlighter;
@@ -154,13 +180,14 @@ export async function highlightToHtml(
  * constructs (heredocs, here-strings, block comments) only highlight
  * correctly when the grammar carries state across lines.
  *
- * Synchronous: requires a prior prewarmHighlighter(). Returns a
- * single line of plain-content tokens if the highlighter isn't ready,
- * so the TUI degrades to uncolored text rather than throwing.
+ * Synchronous. Before the highlighter is warm this returns one plain
+ * token per line (uncolored) and, for any language other than plaintext,
+ * starts the lazy init so onHighlighterReady() listeners can repaint.
  */
 export function highlightToTokens(code: string, lang: string | null | undefined): ThemedToken[][] {
 	const h = highlighter;
 	if (!h) {
+		if (normalizeLang(lang) !== PLAINTEXT) startHighlighter();
 		// Fallback: one token per line, no color. Preserves layout so
 		// callers don't need to special-case the unwarmed path.
 		return code.split("\n").map((line) => [{ content: line, offset: 0 } as ThemedToken]);

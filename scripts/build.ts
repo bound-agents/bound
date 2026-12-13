@@ -13,6 +13,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { BunPlugin } from "bun";
 import { patchMxcBwrapProbePlugin } from "./mxc-bwrap-probe-plugin";
+import { assertProductionReactBundle, PRODUCTION_DEFINE } from "./production-bundle";
 
 export function buildLowboxHelperCommand(bunExecutable = process.execPath): {
 	command: string;
@@ -243,6 +244,11 @@ async function compileBinary(
 		// ESM: the bound/boundctl entrypoints use top-level await, which CJS forbids.
 		format: "esm",
 		bytecode: true,
+		// Compiled binaries run production React/scheduler/ink builds (#660):
+		// NODE_ENV branches in their CJS entry points fold to the production
+		// requires, so the development reconciler and ink's DEV-only
+		// react-devtools path are dead code. Source runs stay in development.
+		define: PRODUCTION_DEFINE,
 		plugins,
 	});
 
@@ -448,6 +454,9 @@ async function build() {
 			stubReactDevtools: true,
 			patchKoffiLoader: true,
 		});
+		assertProductionReactBundle(
+			process.platform === "win32" ? "dist/boundless.exe" : "dist/boundless",
+		);
 	} catch (e) {
 		console.error("boundless compilation failed:", formatBuildError(e));
 		if (process.env.CI) process.exit(1);

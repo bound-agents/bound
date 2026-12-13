@@ -1,6 +1,13 @@
-import { highlightToTokens, normalizeLang, type ThemedToken } from "@bound/shared";
+import {
+	getHighlighterSync,
+	highlightToTokens,
+	normalizeLang,
+	onHighlighterReady,
+	type ThemedToken,
+} from "@bound/shared";
 import { Box, Text } from "ink";
 import type React from "react";
+import { useSyncExternalStore } from "react";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 
 /**
@@ -8,8 +15,8 @@ import { stripTerminalControlSequences } from "../util/terminal-control";
  *
  * `HighlightedLine` renders a single line; `HighlightedCodeBlock` renders
  * a multi-line code block. Both consume the shared shiki singleton from
- * `@bound/shared` (warmed at TUI boot in boundless.tsx) so syntax colors
- * match the web UI.
+ * `@bound/shared`, which loads lazily on the first real-language tokenize
+ * (#668), so syntax colors match the web UI.
  *
  * Color override remains available for callers that need a uniform foreground.
  * Diff renderers do not use it: per #231, the gutter carries add/remove
@@ -31,6 +38,17 @@ export function langFromPath(filePath: string | null | undefined): string | unde
 	const ext = filePath.slice(dot + 1).toLowerCase();
 	// Hand off to normalizeLang for aliasing (js → javascript, py → python, etc.).
 	return ext;
+}
+
+const isHighlighterWarm = (): boolean => getHighlighterSync() !== null;
+
+/**
+ * True once the lazily loaded shiki singleton is ready. Components (and
+ * memoized row builders) that tokenize code read this so the uncolored
+ * fallback they painted before init finished repaints with colors (#668).
+ */
+export function useHighlighterReady(): boolean {
+	return useSyncExternalStore(onHighlighterReady, isHighlighterWarm, isHighlighterWarm);
 }
 
 /** Italic bit in shiki's fontStyle bitfield. */
@@ -76,11 +94,13 @@ interface HighlightedLineProps {
 /**
  * Render a single line of source as syntax-highlighted Ink text.
  *
- * If shiki isn't ready (shouldn't happen post-prewarm) or the line
- * is empty, falls back to a plain `<Text>` so callers can drop this
+ * If shiki isn't ready yet (lazy init in flight) the line renders
+ * uncolored and repaints when the highlighter lands. An empty line
+ * falls back to a plain `<Text>` so callers can drop this
  * in anywhere a `<Text>` was previously used.
  */
 function HighlightedLine({ line, lang, color, dim }: HighlightedLineProps): React.ReactElement {
+	useHighlighterReady();
 	const safeLine = stripTerminalControlSequences(line);
 	if (safeLine.length === 0) {
 		// Preserve blank-line layout — shiki returns no tokens for "" so
@@ -208,6 +228,7 @@ export function HighlightedWrappedLine({
 	dim,
 	color,
 }: HighlightedWrappedLineProps): React.ReactElement {
+	useHighlighterReady();
 	const safeLine = stripTerminalControlSequences(line);
 	if (width === undefined || width <= 0) {
 		return (
@@ -259,6 +280,7 @@ export function HighlightedCodeBlock({
 	lang,
 	width,
 }: HighlightedCodeBlockProps): React.ReactElement {
+	useHighlighterReady();
 	const lines = highlightToTokens(stripTerminalControlSequences(code), normalizeLang(lang));
 	const rows = width && width > 0 ? lines.flatMap((tokens) => wrapTokenRow(tokens, width)) : lines;
 	return (
