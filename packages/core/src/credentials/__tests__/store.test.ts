@@ -90,7 +90,9 @@ describe("compareCredentialVersion (R-CS27)", () => {
 
 describe("putStaticCredential / deleteCredentialRow (R-CS11, R-CS12)", () => {
 	it("creates at generation 1 through the outbox with ciphertext only", () => {
-		const result = put();
+		// The marker contains characters that cannot occur in a base64 envelope.
+		const value = "synthetic:outbox-secret";
+		const result = put("custom:token", value);
 		expect(result.ok).toBe(true);
 		const row = findCredentialById(db, "custom:token") as CredentialRow;
 		expect(row.generation).toBe(1);
@@ -102,9 +104,11 @@ describe("putStaticCredential / deleteCredentialRow (R-CS11, R-CS12)", () => {
 			.get() as {
 			row_data: string;
 		};
-		expect(logged.row_data).not.toContain('v1"');
-		const opened = openCredentialPayload(row, resolve);
-		expect(opened.ok && opened.value).toEqual({ kind: "secret", value: "v1" });
+		expect(logged.row_data).not.toContain(value);
+		const outboxRow: CredentialRow = JSON.parse(logged.row_data);
+		expect(outboxRow).toEqual(row);
+		const opened = openCredentialPayload(outboxRow, resolve);
+		expect(opened.ok && opened.value).toEqual({ kind: "secret", value });
 	});
 
 	it("updates advance generation; delete zeroes and increments; re-create writes tombstone+1", () => {

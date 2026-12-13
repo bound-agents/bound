@@ -396,10 +396,14 @@ describe("ChatView inspector (#406)", () => {
 
 	it("opens the overlay with Ctrl+O, shows the Yard run, and closes with Esc", async () => {
 		const listeners = new Map<string, Set<(e: unknown) => void>>();
+		const subscribed = Promise.withResolvers<void>();
 		const client = {
 			on: vi.fn((ch: string, fn: (e: unknown) => void) => {
 				if (!listeners.has(ch)) listeners.set(ch, new Set());
 				listeners.get(ch)?.add(fn);
+				if (listeners.get("yard:execution")?.size && listeners.get("aux:started")?.size) {
+					subscribed.resolve();
+				}
 			}),
 			off: vi.fn((ch: string, fn: (e: unknown) => void) => listeners.get(ch)?.delete(fn)),
 			listMessages: vi.fn(async () => []),
@@ -431,7 +435,18 @@ describe("ChatView inspector (#406)", () => {
 			onSendMessage: vi.fn(),
 		};
 		const { lastFrame, stdin, unmount } = render(React.createElement(ChatView, props));
-		await tick();
+		// ChatView builds transcript lines in a deferred task, then Ink paints
+		// them separately. Wait for the painted transition rather than an 80 ms sleep.
+		const waitForFrame = async (ready: (frame: string) => boolean) => {
+			const deadline = performance.now() + 2000;
+			let frame = lastFrame() ?? "";
+			while (!ready(frame) && performance.now() < deadline) {
+				await tick(10);
+				frame = lastFrame() ?? "";
+			}
+			return frame;
+		};
+		await subscribed.promise;
 		emit("yard:execution", {
 			thread_id: "thread-123",
 			trace_id: "tr-9",
@@ -448,19 +463,21 @@ describe("ChatView inspector (#406)", () => {
 			parent_thread_id: "thread-123",
 			agent_name: "solo",
 		});
-		await tick();
-		expect(lastFrame()).toContain("[Ctrl+O to inspect]");
+		const hint = "[Ctrl+O to inspect]";
+		const title = "Yard & aux inspector";
+		const openTitle = `${title} — 2 entries`;
+		expect(await waitForFrame((frame) => frame.includes(hint))).toContain(hint);
 		stdin.write("\u000F");
-		await tick();
-		const open = lastFrame() ?? "";
-		expect(open).toContain("Yard & aux inspector — 2 entries");
+		const open = await waitForFrame((frame) => frame.includes(openTitle));
+		expect(open).toContain(openTitle);
 		expect(open).toContain("Yard · running");
 		expect(open).toContain("aux · solo · running");
 		// The draft never received the chord.
 		expect(open).not.toContain("\u000F");
 		stdin.write("\u001B");
-		await tick();
-		expect(lastFrame()).not.toContain("Yard & aux inspector");
+		const closed = await waitForFrame((frame) => !frame.includes(title));
+		expect(closed).not.toContain(title);
+		expect(closed).toContain(hint);
 		unmount();
 	});
 
