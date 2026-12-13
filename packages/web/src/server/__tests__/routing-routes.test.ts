@@ -42,6 +42,54 @@ beforeEach(() => {
 	db.prepare("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", siteId);
 });
 
+describe("route modality", () => {
+	it("preserves full inventory while validating role and fallback targets by route", async () => {
+		seedHost(siteId, "hub", [{ id: "legacy" }, { id: "chat-route", logical_model: "mixed" }]);
+		seedHost("peer", "peer", [
+			{ id: "decider", capabilities: { modality: "decision" } },
+			{ id: "decision-route", logical_model: "mixed", capabilities: { modality: "decision" } },
+		]);
+		const app = createRoutingRoutes(db, siteId, null);
+		const put = (path: string, body: unknown) =>
+			app.request(path, { method: "PUT", body: JSON.stringify(body) });
+		const { models } = await (await app.request("/models")).json();
+		expect(
+			models.find((m: { logical_model: string }) => m.logical_model === "mixed").routes,
+		).toEqual([
+			expect.objectContaining({ modality: "chat" }),
+			expect.objectContaining({ modality: "decision" }),
+		]);
+		expect(models.map((m: { logical_model: string }) => m.logical_model)).toEqual([
+			"decider",
+			"legacy",
+			"mixed",
+		]);
+		for (const name of ["default", "heavy", "fast"]) {
+			expect((await put("/cluster-defaults", { roles: { [name]: "decider" } })).status).toBe(422);
+		}
+		expect((await put("/cluster-defaults", { roles: { decision: "legacy" } })).status).toBe(422);
+		expect(
+			(
+				await put("/cluster-defaults", {
+					roles: { decision: "mixed", default: "mixed", judge: "decider" },
+				})
+			).status,
+		).toBe(200);
+		expect(
+			(await put("/cluster-defaults", { default_fallback_models: ["mixed", "legacy"] })).status,
+		).toBe(200);
+		expect((await put("/cluster-defaults", { default_fallback_models: ["decider"] })).status).toBe(
+			422,
+		);
+		expect(
+			(await put("/models/legacy/fallback-policy", { mode: "custom", models: ["decider"] })).status,
+		).toBe(422);
+		expect(
+			(await put("/models/legacy/fallback-policy", { mode: "custom", models: ["mixed"] })).status,
+		).toBe(200);
+	});
+});
+
 describe("GET /models — Settings › Models assembly", () => {
 	it("groups advertised routes under their logical model with supply fields", async () => {
 		seedHost(siteId, "hub", [

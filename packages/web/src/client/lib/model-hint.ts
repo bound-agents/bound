@@ -1,3 +1,4 @@
+import { routeMatchesModality } from "../../lib/model-modality";
 import { compareLabels, parseRouteId } from "./model-labels";
 
 interface ModelEntry {
@@ -9,7 +10,7 @@ interface ModelEntry {
 interface RoutingEntry {
 	logical_model: string;
 	display_name?: string | null;
-	routes?: Array<{ route_id: string }>;
+	routes?: Array<{ route_id: string; modality?: "chat" | "decision" }>;
 }
 
 /** One selector option: a logical model labelled by its display name (spec §9.1). */
@@ -38,7 +39,11 @@ export function buildModelOptions(models: ModelEntry[], routing: RoutingEntry[])
 		options.push({ id, label: name || id });
 	};
 	if (routing.length > 0) {
-		for (const r of routing) push(r.logical_model, r.display_name);
+		for (const r of routing) {
+			if (r.routes?.some((route) => routeMatchesModality(route, "chat")) ?? true) {
+				push(r.logical_model, r.display_name);
+			}
+		}
 	} else {
 		for (const m of models) {
 			const logical = m.logical_model ?? m.id;
@@ -68,7 +73,8 @@ export function logicalModelFor(
 	if (logical && options.some((o) => o.id === logical)) return logical;
 	for (const entry of routing) {
 		for (const r of entry.routes ?? []) {
-			if (parseRouteId(r.route_id)?.backendId !== modelId) continue;
+			if (!routeMatchesModality(r, "chat") || parseRouteId(r.route_id)?.backendId !== modelId)
+				continue;
 			if (options.some((o) => o.id === entry.logical_model)) return entry.logical_model;
 		}
 	}
@@ -102,7 +108,18 @@ export function resolveInitialModel(
 		const logical = logicalModelFor(candidate, options, models, routing);
 		if (logical) return { selectedModel: logical, modelId: logical };
 	}
-	return { selectedModel: defaultModel, modelId: defaultModel };
+	const knownIncompatible = routing.some(
+		(entry) =>
+			(entry.logical_model === defaultModel &&
+				entry.routes?.length &&
+				entry.routes.every((r) => !routeMatchesModality(r, "chat"))) ||
+			entry.routes?.some(
+				(r) =>
+					parseRouteId(r.route_id)?.backendId === defaultModel && !routeMatchesModality(r, "chat"),
+			),
+	);
+	const fallback = defaultModel && !knownIncompatible ? defaultModel : (options[0]?.id ?? "");
+	return { selectedModel: fallback, modelId: fallback };
 }
 
 /** The latest turn's routing provenance fields relevant to model prefill. */

@@ -2,14 +2,10 @@
 	import type { ClusterModelInfo, ModelRoutingInfo, RouteSupplyInfo } from "@bound/client";
 	import { Cpu } from "lucide-svelte";
 	import { onMount } from "svelte";
+	import { routeMatchesModality } from "../../lib/model-modality";
 	import { client } from "../lib/bound";
 	import { type ModelHealthState, modelHealthState, routeHealthDetail } from "../lib/model-health";
-	import {
-		buildModelOptions,
-		logicalModelFor,
-		type ModelOption,
-		resolveInitialModel,
-	} from "../lib/model-hint";
+	import { buildModelOptions, logicalModelFor, resolveInitialModel } from "../lib/model-hint";
 	import { buildModelLabels, compareLabels } from "../lib/model-labels";
 	import { modelStore } from "../lib/modelStore";
 	import ModelHealthDot from "./ModelHealthDot.svelte";
@@ -29,9 +25,21 @@
 	// display name; concrete routes appear only in the status-dot route tooltip).
 	let selectedModel = $state("");
 	let models = $state<ClusterModelInfo[]>([]);
-	let options = $state<ModelOption[]>([]);
 	let routing = $state<ModelRoutingInfo[]>([]);
+	const options = $derived(buildModelOptions(models, routing));
 	let hintApplied = $state(false);
+	let hostDefault = "";
+	let clusterDefault: string | null = null;
+
+	function prefill(defaultModel = hostDefault): void {
+		const resolved = resolveInitialModel(options, models, defaultModel, modelHint, {
+			fallbackModel,
+			clusterDefault,
+			routing,
+		});
+		selectedModel = resolved.selectedModel;
+		modelStore.setModel(resolved.modelId);
+	}
 
 	let open = $state(false);
 	let openUp = $state(false);
@@ -45,8 +53,6 @@
 	let tipLeft = $state(0);
 	let tipTop = $state(0);
 	let tipUp = $state(false);
-	let typeahead = "";
-	let typeaheadTimer: ReturnType<typeof setTimeout> | null = null;
 	let query = $state("");
 	let searchEl: HTMLInputElement | undefined = $state(undefined);
 	// Case-insensitive substring filter over display name and logical id.
@@ -72,16 +78,12 @@
 					client.getRoutingModels().catch(() => ({ models: [] })),
 					client.getClusterDefaults().catch(() => null),
 				]);
+				if (!Array.isArray(data.models)) return;
 				models = data.models;
-				routing = routingData.models;
-				options = buildModelOptions(models, routing);
-				const resolved = resolveInitialModel(options, models, data.default, modelHint, {
-					fallbackModel,
-					clusterDefault: defaults?.roles?.default ?? null,
-					routing,
-				});
-				selectedModel = resolved.selectedModel;
-				modelStore.setModel(resolved.modelId);
+				if (Array.isArray(routingData.models)) routing = routingData.models;
+				hostDefault = data.default;
+				clusterDefault = defaults?.roles?.default ?? null;
+				prefill();
 				if (modelHint && logicalModelFor(modelHint, options, models, routing)) hintApplied = true;
 			} catch (error) {
 				console.error("Failed to load models:", error);
@@ -102,7 +104,6 @@
 			window.removeEventListener("scroll", hideTip, true);
 			window.removeEventListener("resize", hideTip);
 			clearInterval(healthTimer);
-			if (typeaheadTimer) clearTimeout(typeaheadTimer);
 		};
 	});
 
@@ -115,7 +116,14 @@
 		if (routingRefreshInFlight) return;
 		routingRefreshInFlight = true;
 		try {
-			routing = (await client.getRoutingModels()).models;
+			const fresh = await client.getRoutingModels();
+			if (!Array.isArray(fresh.models)) return;
+			const priorOption = options.some((o) => o.id === selectedModel);
+			routing = fresh.models;
+			if (!options.some((o) => o.id === selectedModel)) {
+				prefill(priorOption && selectedModel === hostDefault ? "" : hostDefault);
+			}
+			activeIndex = Math.min(activeIndex, Math.max(0, filtered.length - 1));
 		} catch {
 			// Keep the last snapshot.
 		} finally {
@@ -155,11 +163,13 @@
 	});
 
 	function routesFor(modelId: string): RouteSupplyInfo[] {
-		return routing.find((m) => m.logical_model === modelId)?.routes ?? [];
+		return (routing.find((m) => m.logical_model === modelId)?.routes ?? []).filter((r) =>
+			routeMatchesModality(r, "chat"),
+		);
 	}
 
 	function healthFor(modelId: string): ModelHealthState {
-		return modelHealthState(routing.find((m) => m.logical_model === modelId)?.routes);
+		return modelHealthState(routesFor(modelId));
 	}
 
 	function healthText(r: RouteSupplyInfo): string {
@@ -222,7 +232,6 @@
 	}
 
 	function openList(): void {
-		if (options.length === 0) return;
 		tipVisible = false;
 		query = "";
 		activeIndex = Math.max(

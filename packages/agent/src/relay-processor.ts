@@ -30,7 +30,7 @@ import type {
 	StreamChunk,
 	StreamChunkPayload,
 } from "@bound/llm";
-import { LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
+import { isDecisionModality, LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { PlatformMcpRegistry } from "@bound/platforms";
 import type {
@@ -2694,23 +2694,9 @@ export class RelayProcessor {
 		payload: InferenceRequestPayload,
 		streamId: string,
 		resolvedModelId: string,
-		backend: LLMBackend,
+		decision: NonNullable<InferenceRequestPayload["decision"]>,
+		decide: NonNullable<LLMBackend["decide"]>,
 	): Promise<void> {
-		const decision = payload.decision;
-		if (!decision) return;
-		const caps = this.modelRouter?.getEffectiveCapabilities(resolvedModelId);
-		if (typeof backend.decide !== "function" || caps?.modality !== "decision") {
-			this.writeResponse(
-				entry,
-				"error",
-				JSON.stringify({
-					error: `Model "${payload.model}" on this host is not a decision model; decide() requires a decision route`,
-					retriable: false,
-				}),
-			);
-			return;
-		}
-		const decide = backend.decide.bind(backend);
 		const abortController = new AbortController();
 		this.activeInferenceStreams.set(entry.id, abortController);
 		const startedAt = Date.now();
@@ -2852,25 +2838,65 @@ export class RelayProcessor {
 			return;
 		}
 
-		const resolvedModelId =
-			this.modelRouter.resolveLocalBackendIdForHint(payload.model) ?? payload.model;
-		const backend = this.modelRouter.tryGetBackend(resolvedModelId);
-		if (!backend) {
+		const router = this.modelRouter;
+		const wantsDecision = payload.decision !== undefined;
+		const isDecisionBackend = (id: string) =>
+			isDecisionModality(router.getEffectiveCapabilities(id));
+		let resolvedModelId: string | undefined;
+		if (payload.route_id !== undefined) {
+			// The requester already selected this route. A stale advertisement must
+			// not silently send the request to a different backend under the alias.
+			resolvedModelId = router
+				.listAllBackendIds()
+				.find((id) => router.getRouteId(id) === payload.route_id && !router.isNotReady(id));
+		} else if (router.tryGetBackend(payload.model)) {
+			// Legacy literal IDs are explicit too; never reinterpret a mismatch as
+			// permission to use a modality-compatible sibling.
+			if (!router.isNotReady(payload.model)) resolvedModelId = payload.model;
+		} else {
+			// Legacy logical hints have no selected route. Filter before ranking;
+			// prefer a healthy compatible route, then preserve lexical tie-breaking.
+			const matches = router.listLocalBackendIdsForHint(payload.model);
+			const compatible = matches.filter((id) => isDecisionBackend(id) === wantsDecision);
+			resolvedModelId =
+				compatible.find((id) => !router.isRateLimited(id)) ?? compatible[0] ?? matches[0];
+		}
+		const backend = resolvedModelId === undefined ? null : router.tryGetBackend(resolvedModelId);
+		if (resolvedModelId === undefined || !backend) {
 			this.writeResponse(
 				entry,
 				"error",
 				JSON.stringify({
-					error: `Model not available on this host: ${payload.model}`,
+					error: `Model not available on this host: ${payload.model}${payload.route_id ? ` (route ${payload.route_id})` : ""}`,
 					retriable: false,
 				}),
 			);
 			return;
 		}
 
-		// A relayed decide() call: no message context, one decide() on the local
-		// decision backend, answered as a single stream_end `done` chunk.
-		if (payload.decision) {
-			await this.executeDecision(entry, payload, streamId, resolvedModelId, backend);
+		const backendCaps = router.getEffectiveCapabilities(resolvedModelId) ?? backend.capabilities();
+		const decide = backend.decide?.bind(backend);
+		if (wantsDecision !== isDecisionModality(backendCaps) || (wantsDecision && !decide)) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({
+					error: `Model "${payload.model}" on this host is not a ${wantsDecision ? "decision" : "chat"} model for this request (backend "${resolvedModelId}")`,
+					retriable: false,
+					code: "inference_modality_mismatch",
+				} satisfies ErrorPayload),
+			);
+			return;
+		}
+		if (payload.decision && decide) {
+			await this.executeDecision(
+				entry,
+				payload,
+				streamId,
+				resolvedModelId,
+				payload.decision,
+				decide,
+			);
 			return;
 		}
 
@@ -2911,7 +2937,6 @@ export class RelayProcessor {
 		// those markers reach AWS as providerOptions.bedrock.cachePoint and
 		// trigger 403 "unsupported model or your request did not allow prompt
 		// caching." See docs/design/sync-protocol.md for the capability flow.
-		const backendCaps = this.modelRouter.getEffectiveCapabilities(resolvedModelId) ?? undefined;
 		messages = stripCacheMarkersIfUnsupported(messages, backendCaps);
 
 		// AC4.3: Record relay cycle for inference request receipt

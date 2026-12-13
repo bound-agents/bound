@@ -31,6 +31,35 @@ describe("/api/models cluster aggregation (AC5.1-AC5.5)", () => {
 		).run(localSiteId, localHostName, JSON.stringify(["local-claude", "local-gpt"]), now, now);
 	});
 
+	it("filters decision routes before deduplicating chat models by logical model", async () => {
+		const now = new Date().toISOString();
+		db.prepare("UPDATE hosts SET models = ? WHERE site_id = ?").run(
+			JSON.stringify([
+				{ id: "local-claude", logical_model: "mixed", capabilities: { modality: "decision" } },
+				{ id: "local-gpt" },
+			]),
+			localSiteId,
+		);
+		db.prepare(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+		).run(
+			"peer",
+			"peer",
+			JSON.stringify([
+				{ id: "local-claude", logical_model: "mixed", display_name: "Chat route" },
+				{ id: "decider", capabilities: { modality: "decision" } },
+			]),
+			now,
+			now,
+		);
+		const body = await (await app.request("/models")).json();
+		expect(body.models).toEqual([
+			expect.objectContaining({ logical_model: "mixed", display_name: "Chat route", via: "relay" }),
+			expect.objectContaining({ logical_model: "local-gpt", via: "local" }),
+		]);
+		expect(body.default).toBe("");
+	});
+
 	describe("AC5.1: Returns union of local and remote models", () => {
 		it("returns local models from config", async () => {
 			const res = await app.fetch(new Request("http://localhost/models"));

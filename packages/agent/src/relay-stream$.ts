@@ -11,7 +11,8 @@ import {
 	type StreamChunk,
 	type StreamChunkPayload,
 } from "@bound/llm";
-import type { Logger, TypedEventEmitter } from "@bound/shared";
+import { InferenceModalityMismatchError } from "@bound/loop";
+import type { ErrorPayload, Logger, TypedEventEmitter } from "@bound/shared";
 import {
 	errorPayloadSchema,
 	gateRemoteEffort,
@@ -138,14 +139,18 @@ function errorThenSettle(error: Error, settles: Array<() => void>): Observable<n
  * (absolute epoch-ms, used as-is). Peers that send no metadata yield a plain
  * Error, as before.
  */
-export function remoteInferenceError(payload: {
-	error?: string;
-	provider?: string;
-	status_code?: number;
-	retry_after_ms?: number;
-	resets_at?: number;
-}): Error {
+export function remoteInferenceError(
+	payload: Partial<
+		Pick<
+			ErrorPayload,
+			"error" | "code" | "provider" | "status_code" | "retry_after_ms" | "resets_at"
+		>
+	>,
+): Error {
 	const message = payload.error || "Remote inference error";
+	if (payload.code === "inference_modality_mismatch") {
+		return new InferenceModalityMismatchError(message);
+	}
 	const hasMetadata =
 		payload.provider !== undefined ||
 		payload.status_code !== undefined ||
@@ -359,7 +364,12 @@ function createStreamReducer(
 				next.error = new Error(`Invalid remote inference error response (stream ${streamId})`);
 			} else {
 				next.error = remoteInferenceError(errResult.value);
-				if (isHostScopedRemoteError(errResult.value)) hostFailoverErrors.add(next.error);
+				if (
+					!(next.error instanceof InferenceModalityMismatchError) &&
+					isHostScopedRemoteError(errResult.value)
+				) {
+					hostFailoverErrors.add(next.error);
+				}
 			}
 			return next;
 		}
@@ -469,7 +479,8 @@ function createStreamReducer(
 }
 
 /**
- * The payload for one destination host. `payload.effort` carries the ORIGINAL
+ * The payload for one destination route. Its advertised id selects the exact
+ * backend on the executor. `payload.effort` carries the ORIGINAL
  * requested effort; it is gated independently against each host's own
  * advertisement (§5.6) right before that attempt is serialized, so a failover
  * never inherits a value clamped for an earlier host. A think-tool route or one
@@ -480,9 +491,8 @@ function payloadForHost(
 	payload: InferenceRequestPayload,
 	host: EligibleHost,
 ): InferenceRequestPayload {
-	const { effort: requested, ...rest } = payload;
-	const effort = gateRemoteEffort(requested, host);
-	return effort === undefined ? rest : { ...rest, effort };
+	const effort = gateRemoteEffort(payload.effort, host);
+	return { ...payload, route_id: host.routeId, effort };
 }
 
 export function createRelayStream$(

@@ -20,6 +20,7 @@ type Routing = {
 		provider_model_id?: string | null;
 		health: string;
 		drained: boolean;
+		modality?: "chat" | "decision";
 	}>;
 };
 
@@ -100,6 +101,33 @@ const selectedValue = (target: Element) =>
 const labelText = (o: Element) => o.querySelector(".option-label")?.textContent?.trim();
 
 describe("ModelSelector", () => {
+	it("filters decision-only rows on mount and rebuilds chat choices on open refresh", async () => {
+		const decision = { ...route("s:p:judge", "s", "p"), modality: "decision" as const };
+		const rows: Routing[] = [
+			{ logical_model: "judge", display_name: "Judge", routes: [decision] },
+			{
+				logical_model: "mixed",
+				display_name: "Mixed",
+				routes: [decision, route("s:p:chat", "s", "p")],
+			},
+		];
+		const { target, modelStore } = await mount([], "judge", {}, rows);
+		expect(selectedValue(target)).not.toBe("judge");
+		expect((await openList(target)).map(labelText)).toEqual(["Mixed"]);
+		(target.querySelector('[data-value="mixed"][role="option"]') as HTMLElement).click();
+		rows.splice(
+			1,
+			1,
+			{ ...rows[1], routes: [decision] },
+			{
+				logical_model: "legacy",
+				display_name: "Legacy",
+				routes: [route("s:p:legacy", "s", "p")],
+			},
+		);
+		expect((await openList(target)).map(labelText)).toEqual(["Legacy"]);
+		expect(modelStore.getModel()).not.toBe("mixed");
+	});
 	it("collapses expanded backends on two hosts to one option per logical model, labelled by display name", async () => {
 		const { target } = await mount(expanded, "kimi-k3", {}, expandedRouting);
 		const options = await openList(target);

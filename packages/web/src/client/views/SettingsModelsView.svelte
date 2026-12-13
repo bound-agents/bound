@@ -8,6 +8,11 @@
 		RouteSupplyInfo,
 	} from "@bound/client";
 	import { onMount, tick } from "svelte";
+	import {
+		BUILT_IN_MODEL_ROLE_MODALITIES,
+		modelRoleModality,
+		routeMatchesModality,
+	} from "../../lib/model-modality";
 	import Btn from "../components/Btn.svelte";
 	import ModelHealthDot from "../components/ModelHealthDot.svelte";
 	import ModelPromptAdditionsPanel from "../components/ModelPromptAdditionsPanel.svelte";
@@ -35,7 +40,7 @@
 	// `provider:model on host`; "Enabled" is the inverse of an operator drain.
 	// Automatic health states are read-only. Roles & aliases edit routing.model_roles.
 
-	const RESERVED_ROLES = ["default", "heavy", "fast"] as const;
+	const RESERVED_ROLES = Object.keys(BUILT_IN_MODEL_ROLE_MODALITIES);
 
 	const cachedRouting =
 		peekCache<Awaited<ReturnType<typeof client.getRoutingModels>>>("routing:models");
@@ -111,6 +116,13 @@
 	let now = $state(Date.now());
 	let refs = $state<ModelReferenceReportInfo | null>(cachedRefs ?? null);
 	const knownModels = $derived(new Set(models.map((m) => m.logical_model)));
+
+	function roleCandidates(name: string): ModelRoutingInfo[] {
+		const modality = modelRoleModality(name.trim());
+		return modality
+			? sorted.filter((m) => m.routes.some((r) => routeMatchesModality(r, modality)))
+			: sorted;
+	}
 	const attention = $derived.by(() => {
 		if (!refs) return [] as string[];
 		return [
@@ -339,21 +351,32 @@
 	/** Models offered by an "Add fallback model" picker: never one already listed or `self`. */
 	function fallbackCandidates(present: readonly string[], self?: string): ModelRoutingInfo[] {
 		const taken = new Set(present);
-		return sorted.filter((x) => x.logical_model !== self && !taken.has(x.logical_model));
+		return sorted.filter(
+			(x) =>
+				x.logical_model !== self &&
+				!taken.has(x.logical_model) &&
+				x.routes.some((r) => routeMatchesModality(r, "chat")),
+		);
 	}
 
 	/** Health of a fallback target; a model absent from the cluster has no route. */
 	function fallbackHealth(logical: string): ModelHealthState {
-		const target = models.find((x) => x.logical_model === logical);
-		return target ? modelHealth(target) : "none";
+		return modelHealthState(chatRoutesFor(logical));
+	}
+
+	function chatRoutesFor(logical: string): RouteSupplyInfo[] {
+		return (models.find((x) => x.logical_model === logical)?.routes ?? []).filter((r) =>
+			routeMatchesModality(r, "chat"),
+		);
 	}
 
 	function fallbackHealthTitle(logical: string): string {
-		const target = models.find((x) => x.logical_model === logical);
-		if (!target) return "Unavailable: not advertised in this cluster";
-		const state = modelHealth(target);
+		if (!knownModels.has(logical)) return "Unavailable: not advertised in this cluster";
+		const routes = chatRoutesFor(logical);
+		if (routes.length === 0) return "No chat route available";
+		const state = modelHealthState(routes);
 		if (state === "none") {
-			return target.routes.length > 0 ? "Disabled: every route is drained" : "No route available";
+			return "Disabled: every route is drained";
 		}
 		if (state === "degraded") return "Degraded: routes are backing off";
 		return HEALTH_STATE_LABELS[state];
@@ -431,8 +454,8 @@
 	async function saveRoles(): Promise<void> {
 		rolesError = null;
 		rolesSaved = false;
-		const known = new Set(models.map((m) => m.logical_model));
-		const out: Record<string, string> = {};
+		const out: Record<string, string> = Object.create(null);
+		const seen = new Set<string>();
 		for (const r of roles) {
 			const name = r.name.trim();
 			if (!name && !r.model) continue;
@@ -440,12 +463,20 @@
 				rolesError = "Enter an alias name without '@'.";
 				return;
 			}
-			if (out[name] !== undefined) {
+			if (seen.has(name)) {
 				rolesError = `"${name}" is defined twice.`;
 				return;
 			}
+			seen.add(name);
 			if (!r.model) continue;
-			if (!known.has(r.model) && !(defaults && defaults.roles[name] === r.model)) {
+			if (
+				knownModels.has(r.model) &&
+				!roleCandidates(name).some((m) => m.logical_model === r.model)
+			) {
+				rolesError = `"${name}" requires a ${modelRoleModality(name)} route.`;
+				return;
+			}
+			if (!knownModels.has(r.model) && defaults?.roles[name] !== r.model) {
 				rolesError = `"${name}" points to a model not available in this cluster.`;
 				return;
 			}
@@ -575,8 +606,11 @@
 						</div>
 						<div class="role-grid">
 							{#each roles as r, i (r.key)}
+								{@const candidates = roleCandidates(r.name)}
+								{@const unavailable =
+									r.model && !candidates.some((m) => m.logical_model === r.model)}
 								<div class="role-row">
-									{#if (RESERVED_ROLES as readonly string[]).includes(r.name) && i < RESERVED_ROLES.length}
+									{#if i < RESERVED_ROLES.length}
 										<span class="role-name">{r.name}</span>
 									{:else}
 										<TextInput
@@ -596,15 +630,19 @@
 										bind:value={r.model}
 									>
 										<option value="">Not set</option>
-										{#if r.model && !knownModels.has(r.model)}
-											<option value={r.model} disabled>⚠ {r.model} (unavailable)</option>
+										{#if unavailable}
+											<option value={r.model} disabled
+												>⚠ {r.model} ({knownModels.has(r.model)
+													? "incompatible"
+													: "unavailable"})</option
+											>
 										{/if}
-										{#each sorted as x (x.logical_model)}
+										{#each candidates as x (x.logical_model)}
 											<option value={x.logical_model}>{x.display_name}</option>
 										{/each}
 									</Select>
 									<div class="role-row-actions">
-										{#if r.model && !knownModels.has(r.model)}
+										{#if unavailable}
 											<button
 												type="button"
 												class="link"
@@ -703,7 +741,9 @@
 								<span class="r-route mono" title={labels.routeLabel(r.route_id)}
 									>{labels.routeLabel(r.route_id)}</span
 								>
-								<span class="r-host">on {r.host_name}</span>
+								<span class="r-host"
+									>on {r.host_name}{r.modality === "decision" ? " · Decision" : ""}</span
+								>
 								{#if r.drained}
 									<span class="r-health" title={r.drained_at ?? undefined}
 										>Disabled{r.drain_reason ? `: ${r.drain_reason}` : ""}{r.drained_at

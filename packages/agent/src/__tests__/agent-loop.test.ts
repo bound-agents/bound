@@ -392,7 +392,7 @@ describe("MainAgentLoop", () => {
 				route_order: null,
 				fallback_policy: JSON.stringify({
 					mode: "custom",
-					models: ["claude-opus", "backup-model"],
+					models: ["claude-opus", "judge", "mixed", "backup-model"],
 				}),
 				modified_at: new Date().toISOString(),
 			},
@@ -401,6 +401,19 @@ describe("MainAgentLoop", () => {
 
 		const capture = new CaptureParamsBackend();
 		const router = createMockRouter(capture);
+		const caps = router.getEffectiveCapabilities("claude-opus")!;
+		router.addDynamicBackend("judge", capture, { ...caps, modality: "decision" });
+		router.addDynamicBackend("mixed", capture, caps);
+		router.addDynamicBackend(
+			"mixed-judge",
+			capture,
+			{ ...caps, modality: "decision" },
+			undefined,
+			undefined,
+			{ id: "mixed-judge", provider: "test", logicalModel: "mixed" },
+		);
+		router.markNotReady("mixed-judge");
+		router.addDynamicBackend("backup-model", capture, caps);
 		const agentLoop = new MainAgentLoop(makeCtx(), createMockSandbox(), router, {
 			threadId,
 			userId: "test-user",

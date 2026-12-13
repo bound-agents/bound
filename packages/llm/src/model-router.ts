@@ -406,11 +406,14 @@ export class ModelRouter {
 	 * backend `resolveLocalBackendIdForHint` picked is `half_open` (R-RT12).
 	 */
 	listLocalBackendIdsForHint(hint: string): string[] {
-		const literalLogical =
-			this.backends.has(hint) && !this.isNotReady(hint) ? this.logicalModelOf(hint) : null;
+		return this.listRegisteredBackendIdsForHint(hint).filter((id) => !this.isNotReady(id));
+	}
+
+	/** All matching registrations, including warming backends; not a dispatch list. */
+	listRegisteredBackendIdsForHint(hint: string): string[] {
+		const literalLogical = this.backends.has(hint) ? this.logicalModelOf(hint) : null;
 		const matches: string[] = [];
 		for (const id of this.backends.keys()) {
-			if (this.isNotReady(id)) continue;
 			const logical = this.logicalModelOf(id);
 			if (
 				id === hint ||
@@ -452,8 +455,8 @@ export class ModelRouter {
 	 * Returns all backends that are not rate-limited and satisfy the given capability requirements.
 	 * Sorted by backend registration order (Map iteration order).
 	 *
-	 * @param requirements - Optional capability requirements to filter by. If omitted, only rate-limited
-	 *   backends are excluded (text-only requests with no special requirements).
+	 * @param requirements - Optional capabilities to filter by. Omitted modality
+	 *   means chat; decision backends require an explicit decision request.
 	 */
 	listEligible(requirements?: CapabilityRequirements): BackendInfo[] {
 		const result: BackendInfo[] = [];
@@ -602,10 +605,8 @@ export class ModelRouter {
 	}
 
 	/**
-	 * Returns true if the backend exists in the router but is not yet ready
-	 * (a `readiness`-bearing backend whose lineup fetch hasn't landed). Such a
-	 * backend is excluded from selection and `resolveModel` defers to it as
-	 * `transient-unavailable`. Provider-agnostic.
+	 * Returns true if a registered backend is not selectable yet (for example,
+	 * while warming a self-configuring lineup or resolving its context window).
 	 */
 	isNotReady(id: string): boolean {
 		return this.notReady.has(id);
@@ -716,8 +717,8 @@ export class ModelRouter {
 
 	/**
 	 * Mark a backend not-ready so it is excluded from `listBackends`/
-	 * `listEligible`/`resolveModel` (deferred as `transient-unavailable`) and
-	 * from advertisement. Symmetric with {@link clearNotReady}. The catalog
+	 * `listEligible`/`resolveModel` dispatch selection and from advertisement.
+	 * Symmetric with {@link clearNotReady}. The catalog
 	 * readiness gate (R-MC4) uses this to exclude a resolved static backend
 	 * whose `max_context` is unresolved across all metadata layers, reusing the
 	 * same not-ready mechanism readiness-bearing backends rely on rather than a
@@ -899,7 +900,8 @@ export class ModelRouter {
 	getEarliestCapableRecovery(requirements?: CapabilityRequirements): number | null {
 		return this.routeHealth.earliestRecovery((id) => {
 			const caps = this.effectiveCaps.get(id);
-			if (!caps) return false;
+			if (!caps || (requirements?.modality === "decision") !== (caps.modality === "decision"))
+				return false;
 			if (requirements) {
 				if (requirements.vision && !caps.vision) return false;
 				if (requirements.tool_use && !caps.tool_use) return false;

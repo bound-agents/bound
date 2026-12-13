@@ -24,6 +24,7 @@ import {
 } from "@bound/core";
 import {
 	createLogger,
+	type HostModelEntry,
 	hostModelsSchema,
 	parseJsonSafe,
 	type TypedEventEmitter,
@@ -168,56 +169,85 @@ export function createStatusRoutes(
 			// discovery endpoint) or a static snapshot — resolve per request.
 			const resolved = typeof modelsConfig === "function" ? modelsConfig() : modelsConfig;
 
-			// Backend id → logical model, harvested from every host's hosts.models
-			// advertisement. Display names come from the same ranked resolution the
-			// Settings › Models page uses, so every picker shows one name per model.
-			const logicalByModelId = new Map<string, string>();
-			// Decision-only routes (System One) answer decide() calls, never chat: they
-			// stay out of every chat model picker this endpoint feeds.
-			const decisionModelIds = new Set<string>();
-			for (const host of listHostSiteIdNameAndModels(db)) {
-				if (host.models === null) continue;
-				const parsed = parseJsonSafe(hostModelsSchema, host.models, "host.models");
-				if (!parsed.ok) continue;
-				for (const raw of parsed.value) {
-					if (typeof raw === "string") continue;
-					const logical = raw.logical_model ?? raw.id;
-					if (!logicalByModelId.has(raw.id)) logicalByModelId.set(raw.id, logical);
-					if (raw.capabilities?.modality === "decision") {
-						decisionModelIds.add(raw.id);
-						decisionModelIds.add(logical);
-					}
-				}
+			// Use the local advertisement to classify configured backends. Backend IDs
+			// can repeat on peers; only the serving host's entry describes a route.
+			const localAdvertisement = listHostSiteIdNameAndModels(db).find(
+				(host) => host.site_id === siteId,
+			)?.models;
+			const localEntries = parseJsonSafe(
+				hostModelsSchema,
+				localAdvertisement ?? "[]",
+				"host.models",
+			);
+			const localById = new Map<string, HostModelEntry[]>();
+			for (const entry of localEntries.ok ? localEntries.value : []) {
+				if (typeof entry === "string") continue;
+				const entries = localById.get(entry.id) ?? [];
+				entries.push(entry);
+				localById.set(entry.id, entries);
 			}
 			const supply = traceApiStep("web.api.status.models.supply", () => collectSupply(db));
 			const drainedIds = new Set(listDrainedRouteIds(db));
-			const named = [...supply].map(([logical, routes]) => ({
-				logical_model: logical,
-				display_name: resolveModelDisplayName(logical, routes),
-				routes,
-			}));
+			const named = [...supply].flatMap(([logical, routes]) => {
+				const chatRoutes = routes.filter((r) => r.modality === "chat");
+				return chatRoutes.length === 0
+					? []
+					: [
+							{
+								logical_model: logical,
+								display_name: resolveModelDisplayName(logical, chatRoutes),
+								routes: chatRoutes,
+							},
+						];
+			});
 			disambiguateDisplayNames(named);
-			const nameByLogical = new Map(named.map((n) => [n.logical_model, n.display_name]));
-			const logicalFor = (modelId: string): string => logicalByModelId.get(modelId) ?? modelId;
-			const displayNameFor = (modelId: string): string => {
-				const logical = logicalFor(modelId);
-				return nameByLogical.get(logical) ?? logical;
-			};
-			const isDrained = (modelId: string): boolean => {
-				const routes = supply.get(logicalFor(modelId)) ?? [];
+			const chatByLogical = new Map(named.map((n) => [n.logical_model, n]));
+			const displayNameFor = (logical: string): string =>
+				chatByLogical.get(logical)?.display_name ?? logical;
+			const isDrained = (logical: string): boolean => {
+				const routes = chatByLogical.get(logical)?.routes ?? [];
 				return routes.length > 0 && routes.every((r) => drainedIds.has(r.route_id));
 			};
 
-			const localModels: ClusterModelInfo[] = (resolved?.models ?? []).map((m) => ({
-				id: m.id,
-				logical_model: logicalFor(m.id),
-				display_name: displayNameFor(m.id),
-				provider: m.provider,
-				host: hostName,
-				via: "local" as const,
-				status: "local" as const,
-				drained: isDrained(m.id),
-			}));
+			const localModels: ClusterModelInfo[] = [];
+			const addLocal = (id: string, logical: string, provider: string): void => {
+				localModels.push({
+					id,
+					logical_model: logical,
+					display_name: displayNameFor(logical),
+					provider,
+					host: hostName,
+					via: "local",
+					status: "local",
+					drained: isDrained(logical),
+				});
+			};
+			const configured = resolved?.models ?? [];
+			for (const m of configured) {
+				const entries = localById.get(m.id);
+				if (!entries) addLocal(m.id, m.id, m.provider);
+				for (const entry of entries ?? []) {
+					const provider = entry.route_id?.split(":")[1];
+					if (
+						entry.capabilities?.modality !== "decision" &&
+						(!provider || provider === m.provider)
+					) {
+						addLocal(m.id, entry.logical_model ?? m.id, m.provider);
+					}
+				}
+			}
+			// Expanded namespace routes need not occur in the static config list.
+			for (const entries of localById.values()) {
+				for (const entry of entries) {
+					if (entry.route_id && entry.capabilities?.modality !== "decision") {
+						addLocal(
+							entry.id,
+							entry.logical_model ?? entry.id,
+							entry.route_id.split(":")[1] ?? "unknown",
+						);
+					}
+				}
+			}
 
 			// Exclude local host by site_id (unique key) not host_name (not guaranteed unique)
 			const remoteHosts = listRemoteHostModelLiveness(db, siteId);
@@ -233,26 +263,24 @@ export function createStatusRoutes(
 					continue;
 				}
 
-				// Extract model IDs from HostModelEntry array or legacy string array
-				const modelIds = modelsResult.value.map((entry) =>
-					typeof entry === "string" ? entry : entry.id,
-				);
-
 				const isStale = !isHostFresh(host);
 
 				// #271: same-id models across hosts (or local+remote) collapse to one
 				// entry in the final dedup below. The router resolves the provider
 				// dynamically per call, so the display list carries one row per id.
-				for (const modelId of modelIds) {
+				for (const raw of modelsResult.value) {
+					const entry = typeof raw === "string" ? { id: raw } : raw;
+					if (entry.capabilities?.modality === "decision") continue;
+					const logical = entry.logical_model ?? entry.id;
 					remoteModels.push({
-						id: modelId,
-						logical_model: logicalFor(modelId),
-						display_name: displayNameFor(modelId),
+						id: entry.id,
+						logical_model: logical,
+						display_name: displayNameFor(logical),
 						provider: "remote",
 						host: host.host_name,
 						via: "relay" as const,
 						status: isStale ? ("offline?" as const) : ("online" as const),
-						drained: isDrained(modelId),
+						drained: isDrained(logical),
 					});
 				}
 			}
@@ -265,7 +293,6 @@ export function createStatusRoutes(
 			const deduped: ClusterModelInfo[] = [];
 			const seenModelIds = new Set<string>();
 			for (const model of [...localModels, ...remoteModels]) {
-				if (decisionModelIds.has(model.id) || decisionModelIds.has(model.logical_model)) continue;
 				if (seenModelIds.has(model.logical_model)) continue;
 				seenModelIds.add(model.logical_model);
 				deduped.push(model);
@@ -274,10 +301,12 @@ export function createStatusRoutes(
 				a.display_name.localeCompare(b.display_name, undefined, { sensitivity: "base" }),
 			);
 
-			return c.json({
-				models: deduped,
-				default: resolved?.default ?? "",
-			});
+			const defaultModel = resolved?.default ?? "";
+			const defaultEntries = localById.get(defaultModel);
+			const incompatibleDefault = defaultEntries
+				? defaultEntries.every((entry) => entry.capabilities?.modality === "decision")
+				: supply.has(defaultModel) && !chatByLogical.has(defaultModel);
+			return c.json({ models: deduped, default: incompatibleDefault ? "" : defaultModel });
 		})
 
 		.post("/cancel/:threadId", (c) => {

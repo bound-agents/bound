@@ -69,6 +69,7 @@ import {
 } from "@bound/shared";
 import { Hono } from "hono";
 import { z } from "zod";
+import { modelRoleModality, routeMatchesModality } from "../../lib/model-modality";
 import {
 	collectSupply,
 	disambiguateDisplayNames,
@@ -701,6 +702,13 @@ export function createRoutingRoutes(
 				if (unknown !== undefined) {
 					return c.json({ error: `Unknown fallback model "${unknown}"` }, 422);
 				}
+				const incompatible = policy.models.find((m) => {
+					const routes = supplied.get(m);
+					return routes && !routes.some((r) => routeMatchesModality(r, "chat"));
+				});
+				if (incompatible !== undefined) {
+					return c.json({ error: `Fallback model "${incompatible}" has no chat route` }, 422);
+				}
 				const persisted = new Map<string, string[]>();
 				for (const rule of listModelRoutingRules(db)) {
 					const p = parseFallbackPolicy(rule.fallback_policy ?? null);
@@ -896,8 +904,7 @@ export function createRoutingRoutes(
 				if (typeof roles !== "object" || roles === null || Array.isArray(roles)) {
 					return c.json({ error: "roles must be an object" }, 400);
 				}
-				// Every entry is a cluster-wide name → logical model (§2.1, #281): the three
-				// reserved roles and operator-named aliases share this map. Names must be
+				// Built-in roles and custom aliases share one map. Names must be
 				// non-empty and free of the `@` RouteId-pin syntax; targets must be strings.
 				for (const [name, target] of Object.entries(roles as Record<string, unknown>)) {
 					if (!isValidModelRoleName(name)) {
@@ -927,7 +934,16 @@ export function createRoutingRoutes(
 				if (roles !== undefined) {
 					const stored = (parseStored(ROUTING_MODEL_ROLES_KEY) ?? {}) as Record<string, unknown>;
 					for (const [name, target] of Object.entries(roles as Record<string, string>)) {
-						if (target === "" || supplied.has(target) || stored[name] === target) continue;
+						if (target === "") continue;
+						const routes = supplied.get(target);
+						const modality = modelRoleModality(name);
+						if (routes && modality && !routes.some((r) => routeMatchesModality(r, modality))) {
+							return c.json(
+								{ error: `Role "${name}" requires a ${modality} route on "${target}"` },
+								422,
+							);
+						}
+						if (routes || stored[name] === target) continue;
 						return c.json({ error: `Role/alias "${name}" targets unknown model "${target}"` }, 422);
 					}
 				}
@@ -937,6 +953,16 @@ export function createRoutingRoutes(
 					const unknown = (fallback as string[]).find((m) => !supplied.has(m) && !prior.has(m));
 					if (unknown !== undefined) {
 						return c.json({ error: `Unknown default fallback model "${unknown}"` }, 422);
+					}
+					const incompatible = (fallback as string[]).find((m) => {
+						const routes = supplied.get(m);
+						return routes && !routes.some((r) => routeMatchesModality(r, "chat"));
+					});
+					if (incompatible !== undefined) {
+						return c.json(
+							{ error: `Default fallback model "${incompatible}" has no chat route` },
+							422,
+						);
 					}
 				}
 			}

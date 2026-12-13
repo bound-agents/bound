@@ -1,5 +1,13 @@
 import { LLMError, LLMRefusalError } from "@bound/llm";
 
+/** A relay executor rejected an inference request before either driver ran. */
+export class InferenceModalityMismatchError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "InferenceModalityMismatchError";
+	}
+}
+
 /**
  * errno codes for a request that never reached the provider or lost its socket:
  * DNS lookup failure (ENOTFOUND, EAI_AGAIN), refused/reset/aborted connection,
@@ -120,6 +128,7 @@ export function isConnectionLevelError(error: unknown): boolean {
  * request that will fail identically on retry.
  */
 export function isTransientLLMError(error: unknown): boolean {
+	if (error instanceof InferenceModalityMismatchError) return false;
 	const errMsg = error instanceof Error ? error.message : String(error);
 
 	// If we have a status code, use it as the primary signal.
@@ -314,13 +323,13 @@ function isStreamTerminationError(error: unknown): boolean {
 /**
  * Whether an error is a route failure that warrants same-model failover
  * (spec §7.1): rate limit, 402/quota, auth, 5xx, driver-bug 400, transport.
- * Two request-scoped outcomes are NOT route failures and never back a route
- * off or fail over: a model refusal (R-RT15 — the model answered and a safety
- * classifier declined), and a 413 payload-too-large (every route for the model
- * receives the identical oversized body, so failover only converts a crisp
- * 413 into a slower timeout elsewhere).
+ * Request-scoped outcomes are NOT route failures: a model refusal (R-RT15),
+ * a 413 payload-too-large, and a relay executor's modality rejection. None
+ * should back off the route or dispatch the same request to another route.
  */
 export function isRouteFailure(error: unknown): boolean {
-	if (error instanceof LLMRefusalError) return false;
+	if (error instanceof LLMRefusalError || error instanceof InferenceModalityMismatchError) {
+		return false;
+	}
 	return !isPayloadTooLargeError(error);
 }

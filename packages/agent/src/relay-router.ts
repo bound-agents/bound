@@ -151,6 +151,8 @@ export function findEligibleHostsByModel(
 		routeOrder?: string[] | null;
 		/** RouteIds currently drained (§6.2) — excluded from candidates entirely. */
 		drainedRouteIds?: ReadonlySet<string>;
+		/** Hard pin: admit only this route, even before literal-id precedence. */
+		onlyRouteId?: string;
 		/**
 		 * Structural normalizer (`@bound/llm`'s `normalizeModelKey`), injected so a
 		 * `modelId` that matches no advertised entry id LITERALLY can still resolve
@@ -210,6 +212,7 @@ export function findEligibleHostsByModel(
 		// Parse each entry as either a legacy string or a HostModelEntry object
 		for (const entry of rawModels) {
 			if (typeof entry === "string") {
+				if (requirements?.modality === "decision" || prefs?.onlyRouteId) continue;
 				// Legacy format: plain model ID string, no capability metadata. A legacy
 				// advertisement carries no logical_model, so its only logical identity is
 				// the id itself.
@@ -237,7 +240,13 @@ export function findEligibleHostsByModel(
 				const isLiteral = hostEntry.id === modelId;
 				const isLogical = !isLiteral && matchesLogical(hostEntry.logical_model ?? hostEntry.id);
 				if (!isLiteral && !isLogical) continue;
-				// §6.2: a drained route is excluded from candidates entirely.
+				if (prefs?.onlyRouteId && hostEntry.route_id !== prefs.onlyRouteId) continue;
+				// Filter output modality before literal precedence, capability fallback or ranking.
+				if (
+					(requirements?.modality === "decision") !==
+					(hostEntry.capabilities?.modality === "decision")
+				)
+					continue;
 				if (hostEntry.route_id && prefs?.drainedRouteIds?.has(hostEntry.route_id)) continue;
 
 				const host: EligibleHost = {
@@ -268,9 +277,6 @@ export function findEligibleHostsByModel(
 					if (requirements.tool_use && !caps.tool_use) continue;
 					if (requirements.system_prompt && !caps.system_prompt) continue;
 					if (requirements.prompt_caching && !caps.prompt_caching) continue;
-					// A decision request admits only decision routes; any other request
-					// admits only chat routes.
-					if ((requirements.modality === "decision") !== (caps.modality === "decision")) continue;
 				}
 
 				verifiedBucket.push(host);
@@ -339,6 +345,8 @@ export function findEligibleHostsByModel(
 export function findAnyRemoteModel(
 	db: Database,
 	localSiteId: string,
+	requirements?: CapabilityRequirements,
+	excludedRouteIds?: ReadonlySet<string>,
 ): (RelayRoutingResult & { modelId: string }) | RelayRoutingError {
 	const rows = db
 		.query(
@@ -381,6 +389,13 @@ export function findAnyRemoteModel(
 
 			const hostEntry = entry && typeof entry === "object" ? (entry as HostModelEntry) : undefined;
 			const capabilities = hostEntry?.capabilities;
+			if ((requirements?.modality === "decision") !== (capabilities?.modality === "decision"))
+				continue;
+			if (hostEntry?.route_id && excludedRouteIds?.has(hostEntry.route_id)) continue;
+			if (requirements?.vision && !capabilities?.vision) continue;
+			if (requirements?.tool_use && !capabilities?.tool_use) continue;
+			if (requirements?.system_prompt && !capabilities?.system_prompt) continue;
+			if (requirements?.prompt_caching && !capabilities?.prompt_caching) continue;
 
 			candidates.push({
 				site_id: row.site_id,

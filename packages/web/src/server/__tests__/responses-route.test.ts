@@ -128,6 +128,56 @@ afterEach(() => {
 });
 
 describe("POST /v1/responses — request validation and error mapping", () => {
+	it.each([false, true])(
+		"returns a client error for an explicit remote decision model (stream=%s)",
+		async (stream) => {
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, models, deleted, online_at, modified_at) VALUES (?, ?, ?, 0, ?, ?)",
+				[
+					"peer",
+					"Peer",
+					JSON.stringify([
+						{ id: "judge", capabilities: { max_context: 64_000, modality: "decision" } },
+					]),
+					now,
+					now,
+				],
+			);
+			const backend = new StubBackend(() => chunkStream([]));
+			const app = createResponsesRoutes(db, routerWith("chat", backend), bus, SITE_ID);
+			const res = await app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ model: "judge", input: "hi", stream }),
+			});
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(json.error.type).toBe("invalid_request_error");
+			expect(json.error.message).toContain("decision model");
+			expect(backend.calls).toBe(0);
+		},
+	);
+
+	it("returns 400, not 503, for an explicit warming decision backend", async () => {
+		const backend = new StubBackend(() => chunkStream([]));
+		const router = routerWith("chat", backend);
+		router.addDynamicBackend("judge", backend, {
+			...router.getEffectiveCapabilities("chat")!,
+			modality: "decision",
+		});
+		router.markNotReady("judge");
+		const app = createResponsesRoutes(db, router, bus, SITE_ID);
+		const res = await app.request("/", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ model: "judge", input: "hi" }),
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain("decision model");
+		expect(backend.calls).toBe(0);
+	});
+
 	it("returns 503 when no model router is configured", async () => {
 		const app = createResponsesRoutes(db, null, bus, SITE_ID);
 		const res = await app.request("/", {

@@ -155,6 +155,137 @@ describe("decision modality routing", () => {
 		});
 		expect(asChat.ok).toBe(false);
 	});
+
+	function advertise(site: string, id: string, modality: "chat" | "decision", logical = id) {
+		const now = new Date().toISOString();
+		const route_id = `${site}:test:${id}`;
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, deleted, online_at, modified_at) VALUES (?, ?, ?, 0, ?, ?)",
+			[
+				site,
+				site,
+				JSON.stringify([
+					{ id, route_id, logical_model: logical, capabilities: { max_context: 64_000, modality } },
+				]),
+				now,
+				now,
+			],
+		);
+		return route_id;
+	}
+
+	it("keeps a warming decision backend incompatible with chat, even as the default", () => {
+		const r = new ModelRouter(new Map([["judge", decisionBackend()]]), "judge");
+		r.markNotReady("judge");
+		for (const hint of ["judge", undefined]) {
+			expect(resolveModel(hint, r, db, "local")).toMatchObject({
+				kind: "error",
+				reason: "capability-mismatch",
+			});
+		}
+		expect(resolveModel("judge", r, db, "local", { modality: "decision" })).toMatchObject({
+			kind: "error",
+			reason: "transient-unavailable",
+			error: expect.stringContaining("warming up"),
+		});
+	});
+
+	it("selects a compatible remote sibling instead of waiting on a warming literal", () => {
+		const r = new ModelRouter(new Map([["judge", decisionBackend()]]), "judge");
+		r.markNotReady("judge");
+		const chat = advertise("peer", "remote-chat", "chat", "judge");
+		const resolution = resolveModel("judge", r, db, "local");
+		expect(resolution.kind === "remote" && resolution.hosts.map((host) => host.routeId)).toEqual([
+			chat,
+		]);
+	});
+
+	it("ranks only eligible routes for a mixed alias, including during failover", () => {
+		const decision = advertise("a", "mixed", "decision");
+		const chatB = advertise("b", "chat-b", "chat", "mixed");
+		const chatC = advertise("c", "chat-c", "chat", "mixed");
+		const r = new ModelRouter(new Map(), "");
+		const chat = resolveModel("mixed", r, db, "local");
+		expect(chat.kind === "remote" && chat.hosts.map((h) => h.routeId)).toEqual([chatB, chatC]);
+		const failover = resolveModel("mixed", r, db, "local", undefined, {
+			excludeRouteIds: new Set([chatB]),
+			sameLogicalModelOnly: true,
+		});
+		expect(failover.kind === "remote" && failover.hosts.map((h) => h.routeId)).toEqual([chatC]);
+		const judge = resolveModel("mixed", r, db, "local", { modality: "decision" });
+		expect(judge.kind === "remote" && judge.hosts.map((h) => h.routeId)).toEqual([decision]);
+	});
+
+	it("uses a compatible local sibling when the first backend for an alias is decision-only", () => {
+		const r = new ModelRouter(new Map(), "mixed");
+		const judge = decisionBackend();
+		const chat = chatBackend();
+		r.addDynamicBackend("a-judge", judge, judge.capabilities!(), undefined, undefined, {
+			id: "a-judge",
+			provider: "test",
+			logicalModel: "mixed",
+		});
+		r.addDynamicBackend("b-chat", chat, chat.capabilities!(), undefined, undefined, {
+			id: "b-chat",
+			provider: "test",
+			logicalModel: "mixed",
+		});
+		expect(resolveModel(undefined, r, db, "local")).toMatchObject({
+			kind: "local",
+			modelId: "b-chat",
+		});
+		expect(resolveModel("mixed", r, db, "local", { modality: "decision" })).toMatchObject({
+			kind: "local",
+			modelId: "a-judge",
+		});
+	});
+
+	it("skips decision advertisements when discovering a hub-only chat default", () => {
+		advertise("a", "judge", "decision");
+		advertise("b", "chat", "chat");
+		expect(resolveModel(undefined, new ModelRouter(new Map(), ""), db, "local")).toMatchObject({
+			kind: "remote",
+			modelId: "chat",
+		});
+	});
+
+	it("rejects a wrong-modality pin without substituting another route for the alias", () => {
+		const judge = advertise("a", "mixed", "decision");
+		const chat = advertise("b", "chat", "chat", "mixed");
+		const r = new ModelRouter(new Map(), "");
+		expect(
+			resolveModel("mixed", r, db, "local", undefined, { pin: { routeId: judge } }),
+		).toMatchObject({
+			kind: "error",
+			reason: "capability-mismatch",
+		});
+		expect(
+			resolveModel("mixed", r, db, "local", { modality: "decision" }, { pin: { routeId: chat } }),
+		).toMatchObject({
+			kind: "error",
+			reason: "capability-mismatch",
+		});
+	});
+
+	it("classifies incompatible remote models as permanent even when stale", () => {
+		advertise("peer", "judge", "decision");
+		advertise("other", "chat", "chat");
+		const r = new ModelRouter(new Map(), "");
+		const verify = () => {
+			expect(findEligibleHostsByModel(db, "judge", "local").ok).toBe(false);
+			expect(resolveModel("judge", r, db, "local")).toMatchObject({
+				kind: "error",
+				reason: "capability-mismatch",
+			});
+			expect(resolveModel("chat", r, db, "local", { modality: "decision" })).toMatchObject({
+				kind: "error",
+				reason: "capability-mismatch",
+			});
+		};
+		verify();
+		db.run("UPDATE hosts SET modified_at = ?, online_at = ?", ["2020-01-01", "2020-01-01"]);
+		verify();
+	});
 });
 
 describe("relayed decision result", () => {

@@ -108,8 +108,8 @@ export type ModelResolution =
 			error: string;
 			// "unknown-model" is PERMANENT: the model is registered nowhere in the cluster
 			// (decommissioned). The scheduler parks such tasks instead of rescheduling them
-			// forever (poison-pill parking). "transient-unavailable" / "capability-mismatch"
-			// are RETRYABLE: the model is real but momentarily unreachable or capability-gated.
+			// forever (poison-pill parking). A capability mismatch is also permanent for
+			// the request; only transient-unavailable is eligible for recovery polling.
 			reason?: "capability-mismatch" | "transient-unavailable" | "unknown-model";
 			unmetCapabilities?: string[];
 			alternatives?: string[];
@@ -176,16 +176,17 @@ function getUnmetCapabilities(
 	return unmet;
 }
 
-/** Output modality a resolution dispatches to (`chat` when unadvertised). */
-function resolvedModality(
-	resolution: Extract<ModelResolution, { kind: "local" | "remote" }>,
-	modelRouter: Pick<ModelRouter, "getEffectiveCapabilities">,
-): "chat" | "decision" {
-	const caps =
-		resolution.kind === "local"
-			? modelRouter.getEffectiveCapabilities(resolution.modelId)
-			: resolution.hosts[0]?.capabilities;
-	return caps?.modality === "decision" ? "decision" : "chat";
+function modalityMismatch(modelId: string, requirements: CapabilityRequirements): ModelResolution {
+	const wantsDecision = requirements.modality === "decision";
+	return {
+		kind: "error",
+		error: wantsDecision
+			? `Model "${modelId}" is a chat model; decide() requires a decision model. Name one explicitly or set the "decision" role in routing.model_roles.`
+			: `Model "${modelId}" is a decision model (System One); it serves decide() calls only. Pick a chat model for inference, or call it through decide().`,
+		reason: "capability-mismatch",
+		unmetCapabilities: [wantsDecision ? "decision" : "chat"],
+		alternatives: [],
+	};
 }
 
 /**
@@ -320,19 +321,6 @@ export function wrapLocalBackendLazyTrialClaim(
 	});
 }
 
-/**
- * Resolves a model ID through a three-phase pipeline: identify → qualify → dispatch.
- *
- * Phase 1 (identify): Check local backends first, then remote hosts.
- * Phase 2 (qualify): If requirements are provided, check the identified backend's effective
- *   capabilities. On mismatch, try to re-route to an eligible alternative. Distinguish
- *   capability-mismatch (no backend has the capability) from transient-unavailable (capable
- *   backends exist but are all rate-limited).
- * Phase 3 (dispatch): Return the qualified resolution.
- *
- * Backward-compatible: when requirements is undefined (text-only requests), the qualify
- * phase is a no-op and resolution behaves identically to before.
- */
 const MODEL_RECONNECT_POLL_INTERVAL_MS = 1_000;
 export const MAX_MODEL_RECONNECT_WAIT_MS = 120_000;
 
@@ -447,7 +435,7 @@ export function resolveModel(
 	modelRouter: ModelRouter,
 	db: Database,
 	localSiteId: string,
-	requirements?: CapabilityRequirements,
+	requirements: CapabilityRequirements = {},
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
 	const resolution = resolveWithCooldownDemotion(
@@ -463,32 +451,6 @@ export function resolveModel(
 	}
 	if (resolution.kind === "remote" && prefs?.claimTrial === true) {
 		claimRemoteTrial(resolution, modelRouter);
-	}
-	if (resolution.kind === "local" || resolution.kind === "remote") {
-		// Modality gate: a chat caller never dispatches onto a decision-only route
-		// and a decision caller never onto a chat route. Fail fast with the reason
-		// instead of letting the driver reject the call mid-turn.
-		const wanted = requirements?.modality === "decision" ? "decision" : "chat";
-		const actual = resolvedModality(resolution, modelRouter);
-		if (actual !== wanted) {
-			if (resolution.trialClaimed) {
-				modelRouter.releaseRouteTrial(
-					resolution.kind === "local"
-						? resolution.modelId
-						: (resolution.trialRouteKey ?? resolution.modelId),
-				);
-			}
-			return {
-				kind: "error",
-				error:
-					actual === "decision"
-						? `Model "${resolution.modelId}" is a decision model (System One); it serves decide() calls only. Pick a chat model for inference, or call it through decide().`
-						: `Model "${resolution.modelId}" is a chat model; decide() requires a decision model. Name one explicitly or set the "decision" role in routing.model_roles.`,
-				reason: "capability-mismatch",
-				unmetCapabilities: [wanted],
-				alternatives: [],
-			};
-		}
 	}
 	return resolution;
 }
@@ -542,7 +504,7 @@ function resolveWithCooldownDemotion(
 	modelRouter: ModelRouter,
 	db: Database,
 	localSiteId: string,
-	requirements?: CapabilityRequirements,
+	requirements: CapabilityRequirements,
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
 	if (prefs?.pin || typeof modelRouter.listBackedOffRouteIds !== "function") {
@@ -585,7 +547,7 @@ function resolveModelRoute(
 	modelRouter: ModelRouter,
 	db: Database,
 	localSiteId: string,
-	requirements?: CapabilityRequirements,
+	requirements: CapabilityRequirements,
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
 	// Default-model resolution (§5.1, R-RT9/R-RT14): an omitted or "default"
@@ -595,7 +557,7 @@ function resolveModelRoute(
 	// default.
 	const defaultResolved =
 		!modelId || modelId === "default"
-			? requirements?.modality === "decision"
+			? requirements.modality === "decision"
 				? resolveDecisionRoleModelId(db)
 				: resolveDefaultModelId(db, modelRouter)
 			: modelId;
@@ -608,25 +570,6 @@ function resolveModelRoute(
 	// name), so this only fires for a bare name that is NOT itself a live id. `@pin`
 	// hints never reach here — the pin is handled below on the raw hint.
 	const effectiveModelId = resolveRoleAliasModelId(defaultResolved, modelRouter, db);
-
-	// Phase 0: Readiness gate. A backend exposing async self-configuration
-	// (`readiness`) registers a not-ready placeholder/namespace id until its
-	// lineup fetch lands. `tryGetBackend` is NOT readiness-gated, so without
-	// this short-circuit a not-ready umans default/named model would resolve
-	// `kind:"local"` and run a real turn on guessed pricing/limits — the exact
-	// thing gating must prevent. Placing the gate at the TOP (before the
-	// requirements branch) also covers no-requirements callers like
-	// `acquireSummaryBackend`. The resolution is retryable: a sub-second warmup
-	// later resolves locally. Provider-agnostic — no umans names.
-	if (effectiveModelId && modelRouter.isNotReady(effectiveModelId)) {
-		const earliestRecovery = modelRouter.getEarliestCapableRecovery(requirements);
-		return {
-			kind: "error",
-			error: `Model "${effectiveModelId}" is not ready yet (self-configuring backend warming up)`,
-			reason: "transient-unavailable",
-			...(earliestRecovery !== null ? { earliestRecovery } : {}),
-		};
-	}
 
 	// Routing preferences are keyed by the logical model, even when the hint
 	// names a registered local backend literally.
@@ -655,7 +598,14 @@ function resolveModelRoute(
 	// backend whose RouteId matches, else the remote host advertising it). The
 	// caller is responsible for surfacing any error raw (no retry/substitution).
 	if (prefs?.pin) {
-		return resolvePinnedRoute(prefs.pin.routeId, effectiveModelId, modelRouter, db, localSiteId);
+		return resolvePinnedRoute(
+			prefs.pin.routeId,
+			effectiveModelId,
+			modelRouter,
+			db,
+			localSiteId,
+			requirements,
+		);
 	}
 
 	// §5.3 thread-sticky routing: if the thread's latest ok turn ran an eligible
@@ -684,10 +634,20 @@ function resolveModelRoute(
 	// `resolveLocalBackendIdForHint` returns the literal id when it IS registered
 	// (literal precedence), else the local backend under the same logical model.
 	// Every subsequent local lookup keys off this resolved id.
+	const localIdsForHint = modelRouter.listLocalBackendIdsForHint(effectiveModelId);
+	const compatibleLocalIds = localIdsForHint.filter(
+		(id) =>
+			(modelRouter.getEffectiveCapabilities(id)?.modality === "decision") ===
+			(requirements.modality === "decision"),
+	);
+	const preferredLocal = modelRouter.resolveLocalBackendIdForHint(effectiveModelId);
 	const primaryLocalModelId =
-		modelRouter.resolveLocalBackendIdForHint(effectiveModelId) ?? effectiveModelId;
-	const eligibleLocalSiblings = modelRouter
-		.listLocalBackendIdsForHint(effectiveModelId)
+		preferredLocal && compatibleLocalIds.includes(preferredLocal)
+			? preferredLocal
+			: (compatibleLocalIds.find((id) => !modelRouter.isRateLimited(id)) ??
+				compatibleLocalIds[0] ??
+				effectiveModelId);
+	const eligibleLocalSiblings = compatibleLocalIds
 		.filter((id) => {
 			if (id === primaryLocalModelId || !modelRouter.isHealthyForSticky(id)) return false;
 			const routeId = modelRouter.getRouteId(id);
@@ -695,7 +655,7 @@ function resolveModelRoute(
 			return (
 				!(routeId && drainedRouteIds.has(routeId)) &&
 				!!caps?.max_context &&
-				(!requirements || getUnmetCapabilities(caps, requirements).length === 0)
+				getUnmetCapabilities(caps, requirements).length === 0
 			);
 		})
 		.sort((a, b) => {
@@ -716,7 +676,7 @@ function resolveModelRoute(
 			modelRouter.isRateLimited(primaryLocalModelId) ||
 			(primaryRouteId !== null && drainedRouteIds.has(primaryRouteId)) ||
 			!primaryCaps?.max_context ||
-			(requirements && getUnmetCapabilities(primaryCaps, requirements).length > 0) ||
+			getUnmetCapabilities(primaryCaps, requirements).length > 0 ||
 			rank(modelRouter.getRouteId(healthyAlternative)) < rank(primaryRouteId) ||
 			(effectiveModelId !== primaryLocalModelId &&
 				modelRouter.isHealthyForSticky(primaryLocalModelId) &&
@@ -747,7 +707,9 @@ function resolveModelRoute(
 			? (healthyAlternative ?? null)
 			: null;
 	const localModelId = healthyLocalSibling ?? primaryLocalModelId;
-	const localBackend = modelRouter.tryGetBackend(localModelId);
+	const localBackend = compatibleLocalIds.includes(localModelId)
+		? modelRouter.tryGetBackend(localModelId)
+		: null;
 	const localRouteId = localBackend ? modelRouter.getRouteId(localModelId) : null;
 
 	// A local route no longer wins just by existing (R-RT7): when this backend
@@ -800,7 +762,7 @@ function resolveModelRoute(
 		localTrialSelectable
 	) {
 		// Phase 2: Qualify (local)
-		if (requirements) {
+		{
 			const caps = modelRouter.getEffectiveCapabilities(localModelId);
 			const unmet = caps ? getUnmetCapabilities(caps, requirements) : Object.keys(requirements);
 
@@ -811,22 +773,6 @@ function resolveModelRoute(
 					? buildRankedRemoteResolution(sameModel.hosts, effectiveModelId)
 					: null;
 				if (sameModelResolution) return sameModelResolution;
-
-				// A modality mismatch on a named model is never substituted onto another
-				// model: a chat hint never silently lands on a decision route, nor the
-				// reverse.
-				if (unmet.includes("decision") || unmet.includes("chat")) {
-					const wantsDecision = requirements.modality === "decision";
-					return {
-						kind: "error",
-						error: wantsDecision
-							? `Model "${effectiveModelId}" is a chat model; decide() requires a decision model. Name one explicitly or set the "decision" role in routing.model_roles.`
-							: `Model "${effectiveModelId}" is a decision model (System One); it serves decide() calls only. Pick a chat model for inference, or call it through decide().`,
-						reason: "capability-mismatch",
-						unmetCapabilities: unmet,
-						alternatives: [],
-					};
-				}
 
 				// Preserve capability substitution, but never dispatch on a drained or
 				// half-open route through this path (it does not claim trials).
@@ -923,7 +869,7 @@ function resolveModelRoute(
 	// Hub-only mode: if effectiveModelId is empty (no local backends, no user-specified model),
 	// fall back to discovering any available remote model in the cluster.
 	if (!effectiveModelId) {
-		const anyRemote = findAnyRemoteModel(db, localSiteId);
+		const anyRemote = findAnyRemoteModel(db, localSiteId, requirements, drainedRouteIds);
 		if (anyRemote.ok) {
 			const max_context = anyRemote.hosts[0]?.capabilities?.max_context;
 			if (max_context === undefined) {
@@ -969,12 +915,16 @@ function resolveModelRoute(
 	// model that is real but transiently unreachable (registered on an offline/stale host
 	// → retry). Liveness is deliberately ignored here: an offline host that still
 	// advertises the model means the model may return when the host reconnects.
-	const knownInCluster = isModelRegisteredInCluster(effectiveModelId, modelRouter, db);
-	if (knownInCluster) {
+	const availableModalities = modelModalitiesInCluster(effectiveModelId, modelRouter, db);
+	if (availableModalities.size > 0) {
+		if (!availableModalities.has(requirements.modality ?? "chat")) {
+			return modalityMismatch(effectiveModelId, requirements);
+		}
 		const routes = describeUnavailableLocalRoutes(
 			effectiveModelId,
 			modelRouter,
 			operatorDrainedRouteIds,
+			requirements.modality,
 		);
 		routes.states.push(
 			...describeUnavailableRemoteRoutes(
@@ -982,6 +932,7 @@ function resolveModelRoute(
 				db,
 				localSiteId,
 				operatorDrainedRouteIds,
+				requirements.modality,
 			),
 		);
 		// Named route states say why; the generic remote error is the fallback only
@@ -1014,23 +965,30 @@ function buildRankedRemoteResolution(
 }
 
 /**
- * Names why each local route serving `modelId` is ineligible right now (drained,
- * backoff until a timestamp, half-open with its trial slot taken), plus the
- * earliest backoff expiry among them. Healthy routes are omitted: they are not
+ * Names why each matching local route of the requested modality is ineligible
+ * (drained, warming, backoff, or half-open), plus the earliest backoff expiry.
+ * Healthy routes are omitted: they are not
  * the reason resolution failed.
  */
 function describeUnavailableLocalRoutes(
 	modelId: string,
 	modelRouter: ModelRouter,
 	drainedRouteIds: Set<string>,
+	modality: CapabilityRequirements["modality"],
 ): { states: string[]; earliestRecovery: number | null } {
 	const states: string[] = [];
 	let earliestRecovery: number | null = null;
-	for (const id of modelRouter.listLocalBackendIdsForHint(modelId)) {
+	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
+		const caps = modelRouter.getEffectiveCapabilities(id);
+		if ((caps?.modality === "decision") !== (modality === "decision")) continue;
 		const routeId = modelRouter.getRouteId(id);
 		const label = routeId ?? id;
 		if (routeId && drainedRouteIds.has(routeId)) {
 			states.push(`${label}: drained`);
+			continue;
+		}
+		if (modelRouter.isNotReady(id)) {
+			states.push(`${label}: backend warming up`);
 			continue;
 		}
 		const state = modelRouter.getRouteHealthState(id);
@@ -1061,6 +1019,7 @@ function describeUnavailableRemoteRoutes(
 	db: Database,
 	localSiteId: string,
 	drainedRouteIds: Set<string>,
+	modality: CapabilityRequirements["modality"],
 ): string[] {
 	const states: string[] = [];
 	for (const row of listRemoteHostModelLiveness(db, localSiteId)) {
@@ -1080,6 +1039,7 @@ function describeUnavailableRemoteRoutes(
 						? (entry as HostModelEntry)
 						: null;
 			if (!hostEntry) continue;
+			if ((hostEntry.capabilities?.modality === "decision") !== (modality === "decision")) continue;
 			const matches =
 				hostEntry.id === modelId ||
 				hintMatchesLogicalModel(
@@ -1101,30 +1061,25 @@ function describeUnavailableRemoteRoutes(
 }
 
 /**
- * Checks whether a model id is registered anywhere in the cluster — local router
- * backends OR any host's advertised models — WITHOUT any staleness filter.
- *
- * This is the permanent-vs-transient discriminator for resolution failures. A model
- * registered on some (possibly offline) host is transiently unavailable and should be
- * retried; a model registered nowhere is decommissioned and the owning task should be
- * parked rather than rescheduled forever (poison-pill parking).
- *
- * Deliberately ignores host liveness (online_at / modified_at) and includes the local
- * site's own hosts row: only genuine absence from every host's config and the local
- * router counts as "unknown". This conservatism is intentional — a false "unknown"
- * would park a real model's task, which is strictly worse than an extra retry.
+ * Inventory modalities independently of readiness, liveness, and route health.
+ * A compatible route may become available; a model registered only for the
+ * other modality cannot serve this request. Includes the local hosts row.
  */
-function isModelRegisteredInCluster(
+function modelModalitiesInCluster(
 	modelId: string,
 	modelRouter: ModelRouter,
 	db: Database,
-): boolean {
-	// Live/configured local router backends.
-	if (modelRouter.listBackends().some((b) => b.id === modelId)) return true;
-	// A bare logical name served by a local backend (`gemini-4-carbon` ->
-	// `copilot-gemini-4-carbon`) is registered too, even while that route is
-	// cooling down or its trial slot is taken.
-	if (modelRouter.resolveLocalBackendIdForHint(modelId) !== null) return true;
+	onlyRouteId?: string,
+): Set<"chat" | "decision"> {
+	const modalities = new Set<"chat" | "decision">();
+	const record = (caps?: { modality?: "chat" | "decision" } | null) => {
+		modalities.add(caps?.modality === "decision" ? "decision" : "chat");
+	};
+	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
+		if (!onlyRouteId || modelRouter.getRouteId(id) === onlyRouteId) {
+			record(modelRouter.getEffectiveCapabilities(id));
+		}
+	}
 
 	// Any host's advertised models, staleness-ignored, all sites included.
 	const rows = listAllHostModels(db);
@@ -1139,34 +1094,43 @@ function isModelRegisteredInCluster(
 		if (!Array.isArray(rawModels)) continue;
 		for (const entry of rawModels) {
 			if (typeof entry === "string") {
-				if (entry === modelId) return true;
-				// A legacy advertisement carries no logical_model, so its only logical
-				// identity is the id itself — match the hint through the normalized key.
-				if (hintMatchesLogicalModel(modelId, entry, normalizeModelKey)) return true;
+				if (
+					!onlyRouteId &&
+					(entry === modelId || hintMatchesLogicalModel(modelId, entry, normalizeModelKey))
+				)
+					record();
 			} else if (
 				entry &&
 				typeof entry === "object" &&
 				typeof (entry as HostModelEntry).id === "string"
 			) {
 				const hostEntry = entry as HostModelEntry;
-				if (hostEntry.id === modelId) return true;
-				// Literal id missed: a hint resolving THROUGH the logical model keeps the
-				// model known-in-cluster (transient, not decommissioned), so the dangling
-				// discriminator and resolution agree. Match the advertised logical_model,
-				// falling back to the id when the entry carries none.
+				if (onlyRouteId && hostEntry.route_id !== onlyRouteId) continue;
 				if (
+					hostEntry.id === modelId ||
 					hintMatchesLogicalModel(
 						modelId,
 						hostEntry.logical_model ?? hostEntry.id,
 						normalizeModelKey,
 					)
 				) {
-					return true;
+					record(hostEntry.capabilities);
 				}
 			}
 		}
 	}
-	return false;
+	return modalities;
+}
+
+/** Inline replay uses a bare model name, not a dispatched route. Mixed and
+ * unknown names must go through the normal route-aware fallback walk instead. */
+export function isChatOnlyFallbackModel(
+	modelId: string,
+	modelRouter: ModelRouter,
+	db: Database,
+): boolean {
+	const modalities = modelModalitiesInCluster(modelId, modelRouter, db);
+	return modalities.size === 1 && modalities.has("chat");
 }
 
 /**
@@ -1234,7 +1198,7 @@ function resolveRoleAliasModelId(hint: string, modelRouter: ModelRouter, db: Dat
 	// Literal precedence: a hint that is already a live id (local backend or any
 	// advertised cluster entry) is never reinterpreted as a role/alias.
 	if (modelRouter.tryGetBackend(hint)) return hint;
-	if (isModelRegisteredInCluster(hint, modelRouter, db)) return hint;
+	if (modelModalitiesInCluster(hint, modelRouter, db).size > 0) return hint;
 
 	const row = findClusterConfigValueByKey(db, ROUTING_MODEL_ROLES_KEY);
 	if (!row) return hint;
@@ -1287,28 +1251,48 @@ function resolvePinnedRoute(
 	modelRouter: ModelRouter,
 	db: Database,
 	localSiteId: string,
+	requirements: CapabilityRequirements,
 ): ModelResolution {
 	// Local match: a registered backend whose recorded RouteId equals the pin.
-	for (const info of modelRouter.listBackends()) {
-		if (modelRouter.getRouteId(info.id) === routeId) {
-			const backend = modelRouter.tryGetBackend(info.id);
-			if (backend) {
-				const resolution = buildLocalResolution(modelRouter, backend, info.id, false);
-				if (resolution) return resolution;
-			}
+	for (const id of modelRouter.listAllBackendIds()) {
+		if (modelRouter.getRouteId(id) !== routeId) continue;
+		const caps = modelRouter.getEffectiveCapabilities(id);
+		if ((caps?.modality === "decision") !== (requirements.modality === "decision")) {
+			return modalityMismatch(id, requirements);
 		}
+		if (modelRouter.isNotReady(id)) {
+			return {
+				kind: "error",
+				error: `Pinned route "${routeId}" is not ready yet (backend warming up)`,
+				reason: "transient-unavailable",
+			};
+		}
+		const backend = modelRouter.tryGetBackend(id);
+		const resolution = backend ? buildLocalResolution(modelRouter, backend, id, false) : null;
+		if (resolution) return resolution;
 	}
 
 	// Remote match: a non-stale host advertising exactly this RouteId for the model.
 	// Matches through the logical model like every other remote lookup, so a pin
 	// naming a logical model finds the expanded backend id its host advertises.
-	const remote = findEligibleHostsByModel(db, effectiveModelId, localSiteId, undefined, {
-		normalizeKey: normalizeModelKey,
-	});
+	const remote = findEligibleHostsByModel(
+		db,
+		effectiveModelId,
+		localSiteId,
+		{ modality: requirements.modality },
+		{
+			onlyRouteId: routeId,
+			normalizeKey: normalizeModelKey,
+		},
+	);
 	if (remote.ok) {
 		const host = remote.hosts.find((h) => h.routeId === routeId);
 		const resolution = host ? buildSingleRemoteResolution(host, effectiveModelId) : null;
 		if (resolution) return resolution;
+	}
+	const modalities = modelModalitiesInCluster(effectiveModelId, modelRouter, db, routeId);
+	if (modalities.size > 0 && !modalities.has(requirements.modality ?? "chat")) {
+		return modalityMismatch(effectiveModelId, requirements);
 	}
 
 	// Pinned route is not currently available. A pin disables failover, so this is
@@ -1331,8 +1315,8 @@ function isRouteAdvertisedInCluster(
 	modelRouter: ModelRouter,
 	db: Database,
 ): boolean {
-	for (const info of modelRouter.listBackends()) {
-		if (modelRouter.getRouteId(info.id) === routeId) return true;
+	for (const id of modelRouter.listAllBackendIds()) {
+		if (modelRouter.getRouteId(id) === routeId) return true;
 	}
 	const rows = listAllHostModels(db);
 	for (const row of rows) {
@@ -1365,7 +1349,7 @@ function resolveStickyForThread(
 	modelRouter: ModelRouter,
 	db: Database,
 	localSiteId: string,
-	requirements: CapabilityRequirements | undefined,
+	requirements: CapabilityRequirements,
 	nowMs: number,
 	routeOrder: string[] | null,
 	drained: ReadonlySet<string>,
@@ -1416,11 +1400,14 @@ function resolveStickyForThread(
 	// only a new/cold-cache thread may trial it, which it does via the ranked
 	// first-resolution path below where isRateLimited (backoff-only) gates.
 	const localBackend = modelRouter.tryGetBackend(poolModelId);
-	if (localBackend && modelRouter.isHealthyForSticky(poolModelId)) {
+	if (
+		localBackend &&
+		!modelRouter.isNotReady(poolModelId) &&
+		modelRouter.isHealthyForSticky(poolModelId)
+	) {
 		const localRouteId = modelRouter.getRouteId(poolModelId);
 		const caps = modelRouter.getEffectiveCapabilities(poolModelId);
-		const meets =
-			!requirements || (caps ? getUnmetCapabilities(caps, requirements).length === 0 : false);
+		const meets = caps && getUnmetCapabilities(caps, requirements).length === 0;
 		if (localRouteId && !drained.has(localRouteId) && meets) {
 			eligible.add(localRouteId);
 			localStickyRouteId = localRouteId;

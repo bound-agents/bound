@@ -195,6 +195,31 @@ describe("yard decide()", () => {
 		expect(seen).toHaveLength(0);
 	});
 
+	it("rejects infer() on a remote decision model before waiting or dispatching", async () => {
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, deleted, online_at, modified_at) VALUES (?, ?, ?, 0, ?, ?)",
+			[
+				"peer",
+				"Peer",
+				JSON.stringify([
+					{ id: "remote-judge", capabilities: { max_context: 64_000, modality: "decision" } },
+				]),
+				now,
+				now,
+			],
+		);
+		const raw = await invoke({
+			program: `function* main() {
+				try { return yield infer("remote-judge", { prompt: "hi" }); }
+				catch (e) { return e.message; }
+			}`,
+			budget: { timeout_seconds: 0.3, concurrency: 1 },
+		});
+		expect(JSON.parse(raw).result).toMatch(/failed to resolve: .*decision model/);
+		expect(seen).toHaveLength(0);
+	});
+
 	it("throws a backend failure into the guest and records an error turn", async () => {
 		useRouter(decisionBackend(seen, { fail: new Error("provider rejected the request") }));
 		const raw = await invoke({

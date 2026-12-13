@@ -224,6 +224,8 @@ export interface RouteSupplyInfo {
 	site_id: string;
 	host_name: string;
 	provider: string | null;
+	/** Output modality of this route; older servers omit it for chat routes. */
+	modality?: "chat" | "decision";
 	/** This route's user-facing display name (spec §2.1), or null when unadvertised. */
 	display_name: string | null;
 	/** The raw provider model id (e.g. `anthropic.claude-opus-5-5`), or null when unadvertised. */
@@ -289,11 +291,17 @@ export interface RoutingModelsResponse {
 export interface ClusterDefaultsResponse {
 	default_fallback_models: string[];
 	/**
-	 * Cluster model-role / alias map (routing.model_roles). The three reserved
-	 * roles (default/heavy/fast) plus arbitrary operator-named aliases share this
-	 * map — a name → logical model (2026-11-21-model-catalog.md §2.1, #281).
+	 * Cluster model-role / alias map (routing.model_roles). The built-in roles
+	 * (default/heavy/fast for chat, decision for typed decisions) and custom
+	 * aliases share this map from name to logical model.
 	 */
-	roles: { default?: string; heavy?: string; fast?: string; [name: string]: string | undefined };
+	roles: {
+		default?: string;
+		heavy?: string;
+		fast?: string;
+		decision?: string;
+		[name: string]: string | undefined;
+	};
 	aliases: Array<{ provider_key: string; logical_model: string | null }>;
 	/** Cluster default reasoning effort (`routing.default_effort`), or null when unset. */
 	default_effort: string | null;

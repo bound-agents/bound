@@ -8,6 +8,7 @@ export interface RouteSupply {
 	site_id: string;
 	host_name: string;
 	provider: string | null;
+	modality: "chat" | "decision";
 	/** This route's user-facing display name (spec §2.1), or null when unadvertised. */
 	display_name: string | null;
 	/** The raw provider model id, used as the tie-breaker for the per-model display name. */
@@ -163,6 +164,7 @@ export function collectSupply(db: Database): Map<string, RouteSupply[]> {
 				site_id: host.site_id,
 				host_name: host.host_name,
 				provider,
+				modality: entry.capabilities?.modality ?? "chat",
 				display_name: displayName,
 				provider_model_id: providerModelId,
 				display_name_source: displayNameSource,

@@ -104,6 +104,7 @@ import { reportFriction } from "./friction";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import {
+	isChatOnlyFallbackModel,
 	MAX_MODEL_RECONNECT_WAIT_MS,
 	type ModelResolution,
 	resolveModel,
@@ -544,7 +545,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const exclude = new Set([requested, currentLogical, ...(this.refusalWalk?.tried ?? [])]);
 		return {
 			...fields,
-			fallback_models: fields.fallback_models.filter((m) => !exclude.has(m)),
+			// Credit redemption replays a bare model name inside the driver, bypassing
+			// route selection. Only names known exclusively as chat can ride that path.
+			// The separate refusal walk still has the full policy and can route mixed aliases.
+			fallback_models: fields.fallback_models.filter(
+				(m) => !exclude.has(m) && isChatOnlyFallbackModel(m, this.modelRouter, this.ctx.db),
+			),
 		};
 	}
 

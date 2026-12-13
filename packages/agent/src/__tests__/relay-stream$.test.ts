@@ -2,6 +2,7 @@ import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertDurableWork } from "@bound/core";
 import type { StreamChunk } from "@bound/llm";
+import { isRouteFailure, isTransientLLMError } from "@bound/loop";
 import { setTraceExporter, TypedEventEmitter } from "@bound/shared";
 import { lastValueFrom, Subject, tap } from "rxjs";
 import { createRelayStream$, getRelayAttemptInfo } from "../relay-stream$";
@@ -986,6 +987,21 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 		expect(result.inferenceRows).toBe(1);
 	});
 
+	it("does not retry or fail over on a non-retriable modality mismatch", async () => {
+		const result = await runFailover(
+			{
+				error: 'Model "fetch failed" on this host is not a chat model',
+				retriable: false,
+				code: "inference_modality_mismatch",
+			},
+			{ expectFailover: false },
+		);
+		expect(result.error?.message).toContain("not a chat model");
+		expect(result.inferenceRows).toBe(1);
+		expect(isRouteFailure(result.error)).toBe(false);
+		expect(isTransientLLMError(result.error)).toBe(false);
+	});
+
 	it("attaches the delivered flag and attempted route keys to a post-output error", async () => {
 		const result = await runFailover(
 			{ error: "executor shutting down", retriable: true },
@@ -1028,11 +1044,15 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 			error = err;
 		});
 		const streams = db
-			.query<{ stream_id: string }, []>(
-				"SELECT stream_id FROM durable_work WHERE kind = 'inference'",
+			.query<{ stream_id: string; payload: string }, []>(
+				"SELECT stream_id, payload FROM durable_work WHERE kind = 'inference'",
 			)
 			.all();
 		expect(new Set(streams.map((row) => row.stream_id)).size).toBe(2);
+		expect(streams.map(({ payload }) => JSON.parse(payload).route_id).sort()).toEqual([
+			"spoke-1:p:m",
+			"spoke-1:q:m",
+		]);
 		expect((error as Error).message).toContain(
 			"2 route attempt(s) across 1 distinct host(s) timed out",
 		);

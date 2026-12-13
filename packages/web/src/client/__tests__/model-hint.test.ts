@@ -66,13 +66,21 @@ describe("resolveInitialModel", () => {
 	});
 
 	const routing = [
-		{ logical_model: "claude-opus-5-5", display_name: "Claude Opus 5.5", routes: [] },
+		{
+			logical_model: "claude-opus-5-5",
+			display_name: "Claude Opus 5.5",
+			routes: [{ route_id: "site-hub:anthropic:opus" }],
+		},
 		{
 			logical_model: "gpt-6-astra",
 			display_name: "GPT-6 Astra",
 			routes: [{ route_id: "site-hub:openai:bedrock-main-openai.gpt-6-astra" }],
 		},
-		{ logical_model: "deepseek-v4-1-flash", display_name: "DeepSeek", routes: [] },
+		{
+			logical_model: "deepseek-v4-1-flash",
+			display_name: "DeepSeek",
+			routes: [{ route_id: "site-hub:deepseek:flash" }],
+		},
 	];
 	const rOptions = buildModelOptions([], routing);
 

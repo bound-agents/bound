@@ -200,8 +200,8 @@ never key material), or `null` when a host advertises no sync crypto status.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/status/models` | List advertised logical models across the cluster, sorted by display name |
-| `GET /api/routing/models` | List logical models with their routes, route order, fallback policy, and drain status |
+| `GET /api/status/models` | List logical models with an advertised chat route, sorted by display name |
+| `GET /api/routing/models` | List the full routing inventory, including chat and decision routes, preferences, and drain status |
 | `PUT /api/routing/models/:logical/route-order` | Set route order for a logical model (`[]` resets to default) |
 | `PUT /api/routing/models/:logical/fallback-policy` | Set refusal fallback policy for a logical model |
 | `GET /api/routing/cluster-defaults` | Read cluster-wide roles, aliases, fallback models, and runtime effort defaults |
@@ -210,10 +210,11 @@ never key material), or `null` when a host advertises no sync crypto status.
 
 Notes on routing endpoints:
 
-- `GET /api/status/models` sets `drained: true` when every route for a model is disabled; `GET /api/routing/models` includes `drain_reason` and `drained_at` on drained routes.
-- `PUT /api/routing/models/:logical/route-order` returns `422` for a `RouteId` that is neither advertised nor already listed. `PUT /api/routing/models/:logical/fallback-policy` returns `422` for self-fallback or an unadvertised target, and stores an empty custom list as `never`. `POST /api/routing/routes/:routeId/drain` returns `422` for an unadvertised route.
+- `GET /api/status/models` sets `drained: true` when every advertised chat route for the model is disabled. `GET /api/routing/models` reports `modality` (`chat` or `decision`) on each route and includes `drain_reason` and `drained_at` on drained routes.
+- `PUT /api/routing/models/:logical/route-order` returns `422` for a `RouteId` that is neither advertised nor already listed. `PUT /api/routing/models/:logical/fallback-policy` returns `422` for self-fallback, a new unadvertised target, or an advertised target without a chat route. It stores an empty custom list as `never`. `POST /api/routing/routes/:routeId/drain` returns `422` for an unadvertised route.
 - `GET /api/routing/cluster-defaults` returns `default_fallback_models`, `roles`, `aliases` (`{ provider_key, logical_model }[]`), `default_effort`, and `model_efforts`.
 - `PUT /api/routing/cluster-defaults` expects a JSON object. Set `default_effort` to a valid level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or `null` to clear it. `model_efforts` is a patch map: a level sets that logical model's entry, `null` removes it, and omitted keys keep their stored value. Returns `400` for an invalid body or level, and `422` when a new target or `model_efforts` key names an unknown model.
+- Role and fallback updates return `422` for an incompatible advertised target. `default`, `heavy`, `fast`, and all fallback targets require a chat route. `decision` requires a decision route. Custom aliases can point to either type. A logical model with both types can serve both roles.
 
 ## OAuth providers
 

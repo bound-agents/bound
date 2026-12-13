@@ -326,6 +326,9 @@ export const inferenceRequestPartPayloadSchema = z.object({
 export const inferenceRequestPayloadSchema = z.object({
 	threadId: z.string().min(1).max(256).optional(),
 	model: z.string().min(1),
+	// Exact executor route selected for this attempt, not a provider model override.
+	// Absent for legacy peers and advertisements that have no route identity.
+	route_id: z.string().min(1).optional(),
 	/**
 	 * The delegated context as segments (R-UD3). The consumer resolves these via
 	 * `resolveSegments` and NEVER re-assembles — it has no AssemblyAuthority.
@@ -431,6 +434,8 @@ export const resultPayloadSchema = z.object({
 export const errorPayloadSchema = z.object({
 	error: z.string(),
 	retriable: z.boolean(),
+	// Request-scoped rejection: neither the relay nor the calling loop should retry it.
+	code: z.literal("inference_modality_mismatch").optional(),
 	// True when the hub or originator can attest that the target tool DEFINITELY
 	// did not execute (e.g. hub fast-fail because target spoke was offline). The
 	// agent loop uses this to retry safely regardless of tool idempotency.

@@ -170,11 +170,16 @@ export function createResponsesRoutes(
 			claimTrial: true,
 		});
 		if (resolution.kind === "error") {
-			const status = resolution.reason === "unknown-model" ? 404 : 503;
+			const status =
+				resolution.reason === "unknown-model"
+					? 404
+					: resolution.reason === "capability-mismatch"
+						? 400
+						: 503;
 			return c.json(
 				errorObject(
 					`Model '${body.model || modelRouter.getDefaultId()}' unavailable: ${resolution.error}`,
-					resolution.reason === "unknown-model" ? "invalid_request_error" : "server_error",
+					status === 503 ? "server_error" : "invalid_request_error",
 				),
 				status,
 			);

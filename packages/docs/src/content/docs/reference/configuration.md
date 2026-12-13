@@ -638,12 +638,14 @@ path or port on `bound` is reachable, and BMS-jailed MCP servers never get this 
 `routing.model_roles` is a replicated, cluster-wide JSON object mapping names to logical models.
 It holds two kinds of name, differing only in intent:
 
-- The three **reserved roles** `default`, `heavy`, and `fast` carry documented semantics. A turn that
+- The **chat roles** `default`, `heavy`, and `fast` require a chat route. A turn that
   requests no model, or the literal `"default"`, resolves to `routing.model_roles.default` and routes
   to any host serving that logical model, local or remote. When no host can serve it, the turn fails
   with a resolution error; Bound never switches to a different model. The per-host
   [`model_backends` `default`](#model_backendsjs--model_backendsjson) is only a bootstrap fallback
   used when the cluster role is unset.
+- The **decision role** `decision` requires a decision route. Yard `decide()` uses this role when
+  the call omits a model. A logical model with both route types can serve either kind of role.
 - Any other name is an **alias**: a stable second name for a logical model. A hint naming the alias
   follows the mapping to its target, an aux agent or scheduled task targeting it follows the alias
   instead of parking, and an alias pointing at a model no host serves raises the same dangling-reference
@@ -709,6 +711,6 @@ the route answers `422`. `boundctl effort show|set|clear` wraps the route; see
 
 `routing.default_fallback_models` is a replicated, cluster-wide JSON array of logical model IDs
 (`["...", "..."]`) giving the ordered cluster-default list to try when a model refusal calls for
-a different model and no per-model fallback override applies. It lists logical model IDs;
+a different model and no per-model fallback override applies. Each target needs a chat route;
 route-level failover for the same model is automatic and separate (see
 [Inference and model routing](/bound/concepts/inference/#route-failures-and-model-refusals)).

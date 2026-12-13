@@ -181,10 +181,14 @@ describe("SettingsModelsView", () => {
 		await dom?.settle();
 
 		const rows = [...target.querySelectorAll(".role-row")];
-		expect(
-			rows.map((r) => r.querySelector(".role-name, .role-name-input")?.textContent ?? ""),
-		).toHaveLength(4);
-		expect((rows[3]?.querySelector(".role-name-input") as HTMLInputElement).value).toBe("coder");
+		expect(rows.map((r) => r.querySelector(".role-name")?.textContent)).toEqual([
+			"default",
+			"heavy",
+			"fast",
+			"decision",
+			undefined,
+		]);
+		expect((rows[4]?.querySelector(".role-name-input") as HTMLInputElement).value).toBe("coder");
 		let putBody: unknown = null;
 		dom?.route("PUT", "/api/routing/cluster-defaults", (req) => {
 			putBody = req.body;
@@ -337,6 +341,29 @@ describe("SettingsModelsView fallback lists", () => {
 			.filter(Boolean);
 	const button = (target: Element, label: string) =>
 		target.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+	it("offers role and fallback targets by modality without hiding decision routes in inventory", async () => {
+		const data = fixture({ mode: "custom", models: [] });
+		const decision = {
+			...mk("judge", "Judge", "healthy").routes[0],
+			modality: "decision" as const,
+		};
+		data.models.push(mk("judge", "Judge", "healthy", { routes: [decision] }));
+		const mixed = mk("mixed", "Mixed", "healthy");
+		mixed.routes.push({ ...decision, route_id: "site-peer:p:judge" });
+		data.models.push(mixed);
+		const { target } = await mount(data, { ...CD, roles: { custom: "judge" } });
+		expect(target.textContent).toContain("Judge");
+		expect(options(target, "Add fallback model")).toEqual(["glm", "haiku", "mixed", "opus"]);
+		expect(options(target, "Add cluster fallback model")).toEqual(["sol", "glm", "mixed"]);
+		click(
+			[...target.querySelectorAll(".filter-chip")].find((b) => b.textContent?.startsWith("Roles")),
+		);
+		await dom?.settle();
+		expect(options(target, "Model for default")).toEqual(["sol", "glm", "haiku", "mixed", "opus"]);
+		expect(options(target, "Model for decision")).toEqual(["judge", "mixed"]);
+		expect(options(target, "Model for custom")).toContain("judge");
+	});
 
 	it("renders a malformed custom fallback list as empty without throwing", async () => {
 		const { target } = await mount(fixture({ mode: "custom", models: "haiku" }), CD);

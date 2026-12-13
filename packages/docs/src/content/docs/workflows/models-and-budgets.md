@@ -14,17 +14,19 @@ This guide covers day-to-day model operations in Bound: assigning cluster-wide r
 
 Bound replicates a cluster-wide map of model names (`routing.model_roles`) so every host agrees on what each name resolves to:
 
-- **Reserved roles (`default`, `heavy`, `fast`):** Standard names that threads, tasks, and auxiliary agents can target instead of hardcoding a specific model. A turn that omits a model or requests `"default"` resolves through the cluster `default` role; the host-local `models.default` field in `config/config.js` (or `config/config.json`) acts only as a bootstrap fallback when that role is unset.
+- **Chat roles (`default`, `heavy`, `fast`):** Standard names that threads, tasks, and auxiliary agents can target instead of hardcoding a model. A turn without a model uses `default`. The host-local `models.default` in `config/config.js` or `config/config.json` is the bootstrap fallback when that role is unset.
+- **Decision role (`decision`):** The model for Yard `decide()` calls that omit a model. Assign a logical model with a decision route.
 - **Custom aliases:** Stable names that point to a logical model (for example, `coding` or `review`). Repoint an alias once to switch every task or auxiliary agent that references it.
 
 Assign roles and aliases from the web UI:
 
 1. Open **Network > Model routing** in the web UI. See [Model routing](/bound/interfaces/web-ui/#model-routing).
 2. Scroll to **Roles & aliases**.
-3. Select a cluster model for `default`, `heavy`, or `fast`.
+3. Assign chat models to `default`, `heavy`, and `fast`, or a decision model to `decision`.
 4. Select **Add alias**, enter an alias name without `@`, and choose its target model.
 5. Select **Save**.
 
+A logical model with both route types can serve both kinds of roles. The chat picker lists models with chat routes; **Model routing** shows both route types.
 Changes replicate across all hosts. An exact backend or advertised entry ID takes precedence over a same-named alias. For full resolution rules, see [Inference and model routing](/bound/concepts/inference/).
 
 ## Configure fallback chains
@@ -38,7 +40,7 @@ Bound handles backend faults and model refusals with two separate mechanisms:
 
 1. Open **Network > Model routing** in the web UI.
 2. Under **Roles & aliases**, find **Cluster fallback list** (`routing.default_fallback_models`).
-3. Choose logical models from the dropdown to add them to the list.
+3. Choose logical models with chat routes from the dropdown to add them to the list.
 4. Use the move controls to set preference order or remove entries.
 
 ### Set a per-model fallback policy
@@ -46,7 +48,7 @@ Bound handles backend faults and model refusals with two separate mechanisms:
 1. Open **Network > Model routing** and select a logical model.
 2. Set **Fallback policy** to one of three modes:
    - **Cluster default:** Uses the provider's server-side fallback when available, then walks the cluster fallback list.
-   - **Custom list:** Walks an ordered list of logical models specific to this model. Add and reorder models directly below the selector.
+   - **Custom list:** Walks an ordered list of chat-capable logical models specific to this model. Add and reorder models directly below the selector.
    - **Never fall back:** Surfaces the refusal without trying another model.
 
 ## Tune reasoning effort

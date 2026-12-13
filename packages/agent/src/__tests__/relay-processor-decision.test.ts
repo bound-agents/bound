@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { applySchema } from "@bound/core";
 import {
+	type ChatParams,
 	type DecisionParams,
 	type DecisionResult,
 	type LLMBackend,
@@ -47,9 +48,10 @@ function decisionBackend(decide: Decide, seen: DecisionParams[] = []): LLMBacken
 	};
 }
 
-function chatBackend(): LLMBackend {
+function chatBackend(seen: ChatParams[] = []): LLMBackend {
 	return {
-		chat: async function* () {
+		chat: async function* (params) {
+			seen.push(params);
 			yield { type: "text", content: "hi" } as StreamChunk;
 		},
 		capabilities: () => ({
@@ -96,8 +98,18 @@ interface HealthCalls {
 	failure: Array<{ id: string; errorKind: string }>;
 }
 
-function harness(backends: Array<[string, LLMBackend]>) {
-	const router = new ModelRouter(new Map(backends), backends[0]?.[0] ?? "");
+function harness(backends: Array<[string, LLMBackend]>, logicalModel?: string) {
+	const router = new ModelRouter(
+		new Map(backends),
+		backends[0]?.[0] ?? "",
+		undefined,
+		new Map(backends.map(([id]) => [id, { id, provider: "test", model: id, logicalModel }])),
+		undefined,
+		Date.now,
+		new Map(
+			backends.map(([id]) => [id, { routeId: `target-site:test:${id}`, reasoningOrigin: id }]),
+		),
+	);
 	const health: HealthCalls = { success: [], failure: [] };
 	const recordSuccess = router.recordRouteSuccess.bind(router);
 	const recordFailure = router.recordRouteFailure.bind(router);
@@ -371,3 +383,93 @@ describe("RelayProcessor - relayed decide()", () => {
 		expect(health.failure).toEqual([]);
 	});
 });
+
+describe("RelayProcessor - inference route identity and modality", () => {
+	it.each([
+		{ requestsDecision: false, model: "a-decision" },
+		{ requestsDecision: true, model: "b-chat" },
+		{ requestsDecision: false, model: "mixed", routeId: "target-site:test:a-decision" },
+		{ requestsDecision: true, model: "mixed", routeId: "target-site:test:b-chat" },
+	])(
+		"rejects an explicit incompatible backend without calling either driver (%j)",
+		async ({ requestsDecision, model, routeId }) => {
+			const { chat, decide, health, error } = await dispatchMixed(requestsDecision, model, routeId);
+			expect(error).toMatchObject({ retriable: false });
+			expect(error?.error).toContain(
+				requestsDecision ? "not a decision model" : "not a chat model",
+			);
+			expect(chat).toHaveLength(0);
+			expect(decide).toHaveLength(0);
+			expect(health).toEqual({ success: [], failure: [] });
+		},
+	);
+
+	it.each([
+		{ requestsDecision: false, expectedId: "b-chat" },
+		{ requestsDecision: true, expectedId: "a-decision" },
+		{ requestsDecision: false, expectedId: "z-chat", routeId: "target-site:test:z-chat" },
+		{ requestsDecision: true, expectedId: "z-decision", routeId: "target-site:test:z-decision" },
+	])(
+		"dispatches compatible routes in a mixed alias and honors a selected sibling (%j)",
+		async ({ requestsDecision, expectedId, routeId }) => {
+			const { chat, decide, health, error } = await dispatchMixed(
+				requestsDecision,
+				"mixed",
+				routeId,
+			);
+			expect(error).toBeNull();
+			expect(health).toEqual({ success: [expectedId], failure: [] });
+			expect(chat).toHaveLength(requestsDecision ? 0 : 1);
+			expect(decide).toHaveLength(requestsDecision ? 1 : 0);
+			expect((requestsDecision ? decide : chat)[0]).not.toHaveProperty("model");
+		},
+	);
+
+	it("does not silently substitute a sibling for a vanished selected route", async () => {
+		const { chat, decide, health, error } = await dispatchMixed(
+			false,
+			"mixed",
+			"target-site:other:b-chat",
+		);
+		expect(error?.error).toContain("Model not available on this host");
+		expect(chat).toHaveLength(0);
+		expect(decide).toHaveLength(0);
+		expect(health).toEqual({ success: [], failure: [] });
+	});
+});
+
+async function dispatchMixed(requestsDecision: boolean, model: string, routeId?: string) {
+	const chat: ChatParams[] = [];
+	const decide: DecisionParams[] = [];
+	const { processor, health } = harness(
+		[
+			["a-decision", decisionBackend(async () => ANSWER, decide)],
+			["b-chat", chatBackend(chat)],
+			["z-chat", chatBackend(chat)],
+			["z-decision", decisionBackend(async () => ANSWER, decide)],
+		],
+		"mixed",
+	);
+	const id = randomUUID();
+	const streamId = randomUUID();
+	const body = requestsDecision
+		? JSON.parse(decisionRequest(model))
+		: { model, segments: [], nowMs: 0 };
+	insertWork({
+		id,
+		kind: "inference",
+		streamId,
+		payload: JSON.stringify({ ...body, route_id: routeId }),
+	});
+	const handle = processor.start(10);
+	try {
+		await waitFor(
+			() =>
+				rows("error", "ref_id", id).length + rows("stream_end", "stream_id", streamId).length > 0,
+		);
+		const raw = rows("error", "ref_id", id)[0];
+		return { chat, decide, health, error: raw ? JSON.parse(raw.payload) : null };
+	} finally {
+		handle.stop();
+	}
+}
