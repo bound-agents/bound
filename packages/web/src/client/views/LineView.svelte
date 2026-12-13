@@ -201,11 +201,14 @@
 	}
 
 	function onWindowKeydown(event: KeyboardEvent): void {
-		if (event.target === searchInput) return;
 		if (isSearchShortcut(event)) {
 			event.preventDefault();
-			void openSearch();
-		} else if (event.key === "Escape" && searchOpen) {
+			if (searchOpen) closeSearch();
+			else void openSearch();
+			return;
+		}
+		if (event.target === searchInput) return;
+		if (event.key === "Escape" && searchOpen) {
 			closeSearch();
 		}
 	}

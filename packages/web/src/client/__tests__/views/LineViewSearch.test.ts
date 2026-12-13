@@ -157,6 +157,52 @@ describe("LineView transcript search", () => {
 		await d.fire(target.querySelector(".search-toggle") as Element, "click");
 		expect(target.querySelector(".thread-search")).toBeNull();
 	});
+
+	it("closes the search bar and prevents native find on a second Cmd/Ctrl+F", async () => {
+		const { target } = await mountView(messages);
+		const d = requireDom();
+
+		await keydown(d.window, { key: "f", metaKey: true });
+		const input = target.querySelector(".thread-search-input") as HTMLInputElement;
+		expect(input).not.toBeNull();
+
+		// Typing / inside the search input must not close it.
+		const slashEvent = new d.window.KeyboardEvent("keydown", {
+			key: "/",
+			bubbles: true,
+			cancelable: true,
+		});
+		input.dispatchEvent(slashEvent);
+		await d.settle();
+		expect(slashEvent.defaultPrevented).toBe(false);
+		expect(target.querySelector(".thread-search")).not.toBeNull();
+
+		// Pressing Cmd+F while the search input is focused closes the bar and suppresses native find.
+		const secondCmdF = new d.window.KeyboardEvent("keydown", {
+			key: "f",
+			metaKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+		input.dispatchEvent(secondCmdF);
+		await d.settle();
+		expect(secondCmdF.defaultPrevented).toBe(true);
+		expect(target.querySelector(".thread-search")).toBeNull();
+
+		// Same toggle when focus moved outside the search input.
+		await keydown(d.window, { key: "f", ctrlKey: true });
+		expect(target.querySelector(".thread-search")).not.toBeNull();
+		const secondCtrlF = new d.window.KeyboardEvent("keydown", {
+			key: "f",
+			ctrlKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+		d.document.body.dispatchEvent(secondCtrlF);
+		await d.settle();
+		expect(secondCtrlF.defaultPrevented).toBe(true);
+		expect(target.querySelector(".thread-search")).toBeNull();
+	});
 });
 
 describe("LineView live tool lifecycle", () => {
