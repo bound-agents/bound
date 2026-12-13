@@ -8,6 +8,7 @@ import {
 	expandArtifactUrl,
 	isDevVersion,
 	isHostEligibleForRollout,
+	isRolloutComplete,
 	isRolloutHaltStale,
 	parseRolloutRecord,
 	type ReleaseTarget,
@@ -393,5 +394,66 @@ describe("records and helpers", () => {
 		expect(
 			isHostEligibleForRollout({ site_id: "site-a", version: "dev" }, target(), "site-hub"),
 		).toBe(false);
+	});
+});
+
+describe("isRolloutComplete", () => {
+	const done = hosts.map((h) => ({ ...h, version: "0.0.280" }));
+	const upgradedAll = done.map((h) => ({
+		site_id: h.site_id,
+		version: "0.0.280",
+		state: "upgraded" as const,
+		at: AFTER,
+	}));
+	const base = { target: target(), halt: null, hubSiteId: "site-hub" };
+
+	it("is complete once every host runs the target and acknowledged it", () => {
+		expect(isRolloutComplete({ ...base, hosts: done, statuses: upgradedAll })).toBe(true);
+		expect(isRolloutComplete({ ...base, target: null, hosts: done, statuses: upgradedAll })).toBe(
+			false,
+		);
+	});
+
+	it("is incomplete while the last host is under its stability watch or acknowledged too early", () => {
+		for (const replace of [
+			{ state: "upgrading" as const },
+			{ at: BEFORE },
+			{ version: "0.0.279" },
+		]) {
+			const statuses = upgradedAll.map((s) =>
+				s.site_id === "site-hub" ? { ...s, ...replace } : s,
+			);
+			expect(isRolloutComplete({ ...base, hosts: done, statuses })).toBe(false);
+		}
+		const lagging = done.map((h) => (h.site_id === "site-hub" ? { ...h, version: "0.0.279" } : h));
+		expect(isRolloutComplete({ ...base, hosts: lagging, statuses: upgradedAll })).toBe(false);
+	});
+
+	it("is incomplete under a live halt", () => {
+		const halt = {
+			site_id: "site-c",
+			host_name: "spoke-c",
+			version: "0.0.280",
+			error: "boom",
+			halted_at: AFTER,
+		};
+		const statuses = upgradedAll.map((s) =>
+			s.site_id === "site-c" ? { ...s, state: "failed" as const } : s,
+		);
+		expect(isRolloutComplete({ ...base, halt, hosts: done, statuses })).toBe(false);
+	});
+
+	it("ignores skipped hosts but needs at least one participant", () => {
+		const hubOnly = target({ hub_only: true });
+		const hubDone = hosts.map((h) => (h.site_id === "site-hub" ? { ...h, version: "0.0.280" } : h));
+		const hubStatus = upgradedAll.filter((s) => s.site_id === "site-hub");
+		const input = { ...base, target: hubOnly, hosts: hubDone, statuses: hubStatus };
+		expect(isRolloutComplete(input)).toBe(true);
+		expect(isRolloutComplete({ ...input, hubSiteId: null })).toBe(false);
+		expect(isRolloutComplete({ ...input, hosts: [] })).toBe(false);
+
+		const devA = done.map((h) => (h.site_id === "site-a" ? { ...h, version: "dev" } : h));
+		const withoutA = upgradedAll.filter((s) => s.site_id !== "site-a");
+		expect(isRolloutComplete({ ...base, hosts: devA, statuses: withoutA })).toBe(true);
 	});
 });

@@ -236,16 +236,16 @@ describe("staged rollout across a three-host cluster", () => {
 		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("waiting");
 		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("upgraded");
 		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
-		expect(await tickAll()).toEqual({
-			"site-hub": "upgraded",
-			"site-b": "upgraded",
-			"site-a": "upgraded",
-		});
-		expect(loadRolloutView(db).hosts.map((h) => h.state)).toEqual([
-			"upgraded",
-			"upgraded",
-			"upgraded",
-		]);
+		expect(readRolloutSnapshot(db).target).not.toBeNull();
+		// The hub reads its ok outcome: the last in-scope host finished, so the
+		// target retires without an operator clear (#670).
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		const done = readRolloutSnapshot(db);
+		expect(done.target).toBeNull();
+		expect(done.halt).toBeNull();
+		expect(done.statuses).toEqual([]);
+		expect(loadRolloutView(db).target).toBeNull();
+		expect(await tickAll()).toEqual({ "site-hub": "idle", "site-b": "idle", "site-a": "idle" });
 		expect(hub.launches).toEqual([NEW]);
 		expect(listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE)).toEqual([]);
 	});
@@ -263,6 +263,7 @@ describe("staged rollout across a three-host cluster", () => {
 		expect(hub.deps.localVersion).toBe(OLD);
 
 		const view = loadRolloutView(db);
+		expect(view.target).not.toBeNull();
 		expect(view.halt?.site_id).toBe("site-b");
 		expect(view.halt?.error).toContain("schema migration refused");
 		expect(view.hosts.map((h) => [h.site_id, h.state])).toEqual([
@@ -374,7 +375,7 @@ describe("staged rollout across a three-host cluster", () => {
 		const view = loadRolloutView(db);
 		expect(view.halt?.site_id).toBe("site-a");
 		expect(view.halt?.error).toContain("rolled back");
-		expect(listAdvisoriesByType(db, ROLLOUT_HALT_ADVISORY_TYPE)).toHaveLength(1);
+		expect(loadRolloutView(db).target).not.toBeNull();
 		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "halted" });
 	});
 
@@ -479,6 +480,11 @@ describe("staged rollout across a three-host cluster", () => {
 		expect(readRolloutSnapshot(db).halt).toBeNull();
 		expect(loadRolloutView(db).hosts.find((h) => h.site_id === "site-a")?.state).toBe("upgraded");
 		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "launched", version: NEW });
+		expect(readRolloutSnapshot(db).target).not.toBeNull();
+		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect(readRolloutSnapshot(db).target).toBeNull();
 	});
 
 	it("auto-clears a stale halt left over from a different version or an earlier target", async () => {
@@ -510,12 +516,11 @@ describe("staged rollout across a three-host cluster", () => {
 		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("launched");
 		expect((await reconcileRolloutOnce(spokeB.deps)).action).toBe("upgraded");
 		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect(readRolloutSnapshot(db).target).not.toBeNull();
 		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
-		expect(loadRolloutView(db).hosts.map((h) => [h.site_id, h.state])).toEqual([
-			["site-a", "skipped"],
-			["site-b", "upgraded"],
-			["site-hub", "upgraded"],
-		]);
+		// The dev spoke recorded `skipped` and does not hold the rollout open.
+		expect(readRolloutSnapshot(db).target).toBeNull();
+		expect(spokeA.launches).toEqual([]);
 	});
 
 	it("skips all spokes and upgrades only the hub on a hub_only target", async () => {
@@ -528,6 +533,36 @@ describe("staged rollout across a three-host cluster", () => {
 		expect(spokeA.launches).toEqual([]);
 		expect(spokeB.launches).toEqual([]);
 		expect(hub.launches).toEqual([NEW]);
+		// Only the hub is in scope, so its completion retires the target.
+		expect(readRolloutSnapshot(db).target).toBeNull();
+	});
+
+	it("keeps a target whose last host booted the target but is still under its stability watch", async () => {
+		setRolloutTarget(db, target({ hub_only: true }), "site-hub");
+		hub.autoSettle = false;
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect(hub.deps.localVersion).toBe(NEW);
+		for (let pass = 0; pass < 3; pass++) {
+			clock.ms += 60_000;
+			expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgrading");
+			expect(readRolloutSnapshot(db).target).not.toBeNull();
+		}
+		hub.settle(true);
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect(readRolloutSnapshot(db).target).toBeNull();
+	});
+
+	it("does not retire a replacement target set while the last host was launching", async () => {
+		setRolloutTarget(db, target({ hub_only: true }), "site-hub");
+		const replaced = new Date(clock.ms + 30_000).toISOString();
+		const launch = hub.deps.launch;
+		hub.deps.launch = async (t) => {
+			await launch(t);
+			// An operator re-sets the same version for the whole cluster mid-pass.
+			setRolloutTarget(db, target({ set_at: replaced }), "site-hub");
+		};
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect(readRolloutSnapshot(db).target?.set_at).toBe(replaced);
 	});
 });
 

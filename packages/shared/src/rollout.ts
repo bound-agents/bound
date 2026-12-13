@@ -372,6 +372,28 @@ export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	return { eligible: true };
 }
 
+/**
+ * True when every host in `target`'s scope runs the target and has recorded
+ * `upgraded` for it (after the post-restart stability watch), with no live
+ * halt. Skipped hosts (dev builds, spokes of a `hub_only` target) do not
+ * block completion, but an empty participant set never counts as complete.
+ */
+export function isRolloutComplete(input: RolloutViewInput): boolean {
+	const { target, halt, statuses, hosts, hubSiteId } = input;
+	if (target === null) return false;
+	if (halt !== null && !isRolloutHaltStale(halt, target, statuses)) return false;
+	const devMode = input.devMode === true;
+	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	let participants = 0;
+	for (const host of hosts) {
+		const status = statusBySite.get(host.site_id);
+		if (hostSkipsTarget(host, status, target, hubSiteId, devMode)) continue;
+		if (!hostCompletedTarget(host, status, target)) return false;
+		participants++;
+	}
+	return participants > 0;
+}
+
 export type RolloutHostState = "upgraded" | "pending" | "upgrading" | "halted" | "skipped";
 
 export interface RolloutHostView {

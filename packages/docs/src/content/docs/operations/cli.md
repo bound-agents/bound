@@ -840,6 +840,10 @@ host starts while the halt is live.
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |
 
+A rollout clears its own target once every host in its scope runs the release and has finished its
+post-restart stability watch. Skipped hosts do not hold it open. A pending, upgrading, or halted
+rollout stays active until you resume, re-set, or clear it.
+
 For canary ordering, readiness conditions, and how each host performs its upgrade, see
 [Roll out a release across the cluster](/bound/operations/run-as-service/#roll-out-a-release-across-the-cluster).
 

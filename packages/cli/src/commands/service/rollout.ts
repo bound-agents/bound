@@ -12,8 +12,10 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
+	clearCompletedRolloutTarget,
 	clearRolloutHalt,
 	haltRollout,
+	type RolloutSnapshot,
 	readRolloutSnapshot,
 	recordRolloutStatus,
 	setRolloutTarget,
@@ -147,9 +149,29 @@ function recordUpgraded(
  * target version, before the upgrade that started it finishes its stability
  * watch; until that outcome lands the host stays `upgrading`, so the next host
  * in canary order keeps waiting and a rollback inside the window still halts.
+ *
+ * After the pass, a target every in-scope host has finished is retired
+ * (#670), so a completed rollout stops driving reconciliation without an
+ * operator `boundctl rollout clear`.
  */
 export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise<RolloutTick> {
 	const snapshot = readRolloutSnapshot(deps.db, deps.hubSiteId);
+	const tick = await reconcileRolloutPass(deps, snapshot);
+	if (
+		snapshot.target !== null &&
+		clearCompletedRolloutTarget(deps.db, snapshot.target, deps.siteId, deps.hubSiteId)
+	) {
+		deps.log?.("[rollout] Rollout complete on every host; cleared the target", {
+			version: snapshot.target.version,
+		});
+	}
+	return tick;
+}
+
+async function reconcileRolloutPass(
+	deps: RolloutReconcilerDeps,
+	snapshot: RolloutSnapshot,
+): Promise<RolloutTick> {
 	const { target } = snapshot;
 	let effectiveHalt = snapshot.halt;
 	if (effectiveHalt !== null && isRolloutHaltStale(effectiveHalt, target, snapshot.statuses)) {

@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import type { ReleaseTarget } from "@bound/shared";
-import { insertRow } from "../change-log";
+import { insertRow, updateRow } from "../change-log";
 import { listAdvisoriesByType } from "../repositories/advisories";
 import { findClusterConfigValueByKey } from "../repositories/cluster-config";
 import {
+	clearCompletedRolloutTarget,
 	clearRolloutHalt,
 	clearRolloutTarget,
 	haltRollout,
@@ -164,5 +165,59 @@ describe("rollout records", () => {
 		expect(readRolloutSnapshot(db).halt).toBeNull();
 		expect(findClusterConfigValueByKey(db, "release.status:site-b")).not.toBeNull();
 		expect(clearRolloutHalt(db, "site-b")).toBe(false);
+	});
+
+	describe("clearCompletedRolloutTarget (#670)", () => {
+		const DONE_AT = "2026-12-04T10:30:00.000Z";
+		const finish = (siteId: string) => {
+			updateRow(db, "hosts", siteId, { version: "0.0.280" }, siteId);
+			recordRolloutStatus(
+				db,
+				{ site_id: siteId, version: "0.0.280", state: "upgraded", at: DONE_AT },
+				siteId,
+			);
+		};
+
+		it("clears only once every in-scope host has recorded upgraded", () => {
+			setRolloutTarget(db, target(), SITE);
+			finish("site-a");
+			finish("site-b");
+			expect(clearCompletedRolloutTarget(db, target(), SITE)).toBe(false);
+			updateRow(db, "hosts", "site-hub", { version: "0.0.280" }, "site-hub");
+			// Booted on the target but still under the stability watch.
+			recordRolloutStatus(
+				db,
+				{ site_id: "site-hub", version: "0.0.280", state: "upgrading", at: DONE_AT },
+				"site-hub",
+			);
+			expect(clearCompletedRolloutTarget(db, target(), SITE)).toBe(false);
+			finish("site-hub");
+			const before = changeLogCount(db, "cluster_config");
+			expect(clearCompletedRolloutTarget(db, target(), SITE)).toBe(true);
+			expect(changeLogCount(db, "cluster_config")).toBeGreaterThan(before);
+			const snapshot = readRolloutSnapshot(db);
+			expect(snapshot.target).toBeNull();
+			expect(snapshot.statuses).toEqual([]);
+			expect(clearCompletedRolloutTarget(db, target(), SITE)).toBe(false);
+		});
+
+		it("leaves a concurrently replaced target alone, including the same version", () => {
+			const replacement = { ...target(), set_at: "2026-12-04T10:20:00.000Z" };
+			setRolloutTarget(db, replacement, SITE);
+			for (const site of ["site-a", "site-b", "site-hub"]) finish(site);
+			expect(clearCompletedRolloutTarget(db, target(), SITE)).toBe(false);
+			expect(clearCompletedRolloutTarget(db, target("0.0.281"), SITE)).toBe(false);
+			expect(readRolloutSnapshot(db).target).toEqual(replacement);
+			expect(clearCompletedRolloutTarget(db, replacement, SITE)).toBe(true);
+		});
+
+		it("waits only for the hub on a hub-only target and never clears without participants", () => {
+			const hubOnly = { ...target(), hub_only: true };
+			setRolloutTarget(db, hubOnly, SITE);
+			finish("site-hub");
+			expect(clearCompletedRolloutTarget(db, hubOnly, SITE, null)).toBe(false);
+			expect(readRolloutSnapshot(db).target).not.toBeNull();
+			expect(clearCompletedRolloutTarget(db, hubOnly, SITE)).toBe(true);
+		});
 	});
 });

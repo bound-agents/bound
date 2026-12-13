@@ -269,7 +269,9 @@ newer release with `SHA256SUMS` is published. See
 When it is a host's turn, its daemon starts `bound service upgrade` in the background, so the
 host needs the compiled binary under `bound service install`. Its output goes to
 `<data_dir>/rollout-upgrade.log`. The host stays `upgrading`, and the next host keeps waiting,
-until the upgrade finishes. A rollback halts the rollout and files an advisory.
+until the upgrade finishes. A rollback halts the rollout and files an advisory. Once the last host
+in scope reports `upgraded`, the cluster clears the target on its own and `boundctl rollout status`
+shows no target.
 
 ### Hosts that cannot replace their own binary
 

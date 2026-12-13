@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import {
 	CLUSTER_DEV_MODE_KEY,
 	computeRolloutView,
+	isRolloutComplete,
 	parseClusterDevMode,
 	parseRolloutRecord,
 	RELEASE_HALT_KEY,
@@ -161,6 +162,37 @@ export function clearRolloutTarget(db: Database, siteId: string): void {
 		softDeleteIfLive(db, RELEASE_HALT_KEY, siteId);
 		clearStatuses(db, siteId);
 	})();
+}
+
+/**
+ * Retires a completed rollout (#670): clears the target, halt and per-host
+ * statuses only while `expected` (matched by version and `set_at`) is still
+ * the live target and {@link isRolloutComplete} holds over a snapshot read in
+ * the same transaction. A target replaced since `expected` was read, including
+ * a new rollout of the same version, is left alone. Returns whether it cleared.
+ */
+export function clearCompletedRolloutTarget(
+	db: Database,
+	expected: ReleaseTarget,
+	siteId: string,
+	hubSiteId?: string | null,
+): boolean {
+	return withTx(db, () => {
+		const snapshot = readRolloutSnapshot(db, hubSiteId);
+		const live = snapshot.target;
+		if (
+			live === null ||
+			!versionsMatch(live.version, expected.version) ||
+			live.set_at !== expected.set_at
+		) {
+			return false;
+		}
+		if (!isRolloutComplete(snapshot)) return false;
+		softDeleteIfLive(db, RELEASE_TARGET_KEY, siteId);
+		softDeleteIfLive(db, RELEASE_HALT_KEY, siteId);
+		clearStatuses(db, siteId);
+		return true;
+	});
 }
 
 /** Lifts a halt without changing the target; the failed host retries on its next tick. */

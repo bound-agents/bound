@@ -197,6 +197,7 @@ export {
 } from "./relay-metrics";
 export * from "./repositories";
 export {
+	clearCompletedRolloutTarget,
 	clearRolloutHalt,
 	clearRolloutTarget,
 	getClusterDevMode,
