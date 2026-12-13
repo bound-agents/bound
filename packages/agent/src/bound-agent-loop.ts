@@ -4530,15 +4530,17 @@ function noticeIdentity(content: string): string | null {
 
 /**
  * Compose the terminal error for a failed failover chain (#265): the final
- * error first (unchanged when only one route was tried), then every route that
- * failed in order with its own cause, so a usage cap on one provider and an
- * expired key on the next are both visible in the surfaced error.
+ * error first, then every route that failed in order with its own cause, so a
+ * usage cap on one provider and an expired key on the next are both visible in
+ * the surfaced error. A single-route chain still names its route (#667): a
+ * quota notice that names only the logical model hides which provider refused.
  */
 function formatRouteFailureChain(
 	finalError: string,
 	chain: ReadonlyArray<{ routeId: string; error: string }>,
 ): string {
-	if (chain.length < 2) return finalError;
+	if (chain.length === 0) return finalError;
+	if (chain.length === 1) return `${finalError} [route ${chain[0].routeId}]`;
 	const steps = chain.map((step, i) => `${i + 1}. ${step.routeId}: ${step.error}`).join("; ");
 	return `${finalError} [all ${chain.length} routes failed: ${steps}]`;
 }

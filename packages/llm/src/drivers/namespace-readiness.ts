@@ -12,6 +12,11 @@ import type {
 /** Retry/backoff caps for the background namespace lineup fetch. */
 const LINEUP_RETRY_BASE_MS = 1000;
 const LINEUP_RETRY_MAX_MS = 60_000;
+/**
+ * Longest a pending first fetch keeps the inventory "still loading" (#667).
+ * Past it, a hung fetch no longer defers unknown-model verdicts.
+ */
+export const LINEUP_SETTLE_GRACE_MS = 30_000;
 
 /** Per-model override entry (camelCase, from `toRouterConfig`). */
 export type NamespaceModelOverride = NonNullable<BackendConfig["modelOverrides"]>[string];
@@ -47,6 +52,8 @@ export interface NamespaceLineupReadinessDeps<E extends NamespaceLineupEntry> {
 	/** First retry delay; doubles per attempt up to `retryMaxMs`. */
 	retryBaseMs?: number;
 	retryMaxMs?: number;
+	/** Startup grace before an unfinished first fetch counts as settled. */
+	settleGraceMs?: number;
 }
 
 /**
@@ -92,34 +99,60 @@ export function buildNamespaceDescriptor(params: {
  * Readiness handle for a self-configuring namespace (catalog §2.1). Fetches the
  * provider lineup and registers one concrete backend per model. A failed or
  * empty fetch retries with capped exponential backoff; `dispose()` aborts the
- * in-flight fetch and turns any later result into a no-op.
+ * in-flight fetch and turns any later result into a no-op. Discovery counts as
+ * settled after the first fetch attempt finishes or the startup grace window
+ * elapses, whichever comes first, so a provider that never succeeds cannot
+ * keep the inventory "still loading" forever (#667).
  */
 export class NamespaceLineupReadiness<E extends NamespaceLineupEntry> implements BackendReadiness {
 	private ready = false;
+	private settled = false;
 	private disposed = false;
 	private pendingRetry?: ReturnType<typeof setTimeout>;
+	private settleTimer?: ReturnType<typeof setTimeout>;
 	private readonly controller = new AbortController();
 	private readonly retryBaseMs: number;
 	private readonly retryMaxMs: number;
+	private readonly settleGraceMs: number;
 
 	constructor(private readonly deps: NamespaceLineupReadinessDeps<E>) {
 		this.retryBaseMs = deps.retryBaseMs ?? LINEUP_RETRY_BASE_MS;
 		this.retryMaxMs = deps.retryMaxMs ?? LINEUP_RETRY_MAX_MS;
+		this.settleGraceMs = deps.settleGraceMs ?? LINEUP_SETTLE_GRACE_MS;
 	}
 
 	isReady(): boolean {
 		return this.ready;
 	}
 
+	isSettled(): boolean {
+		return this.ready || this.settled;
+	}
+
 	dispose(): void {
 		this.disposed = true;
 		if (this.pendingRetry !== undefined) clearTimeout(this.pendingRetry);
 		this.pendingRetry = undefined;
+		this.clearSettleTimer();
 		this.controller.abort();
 	}
 
 	start(registrar: ModelRegistrar): void {
+		if (!this.settled && this.settleTimer === undefined) {
+			this.settleTimer = setTimeout(() => this.markSettled(), this.settleGraceMs);
+			(this.settleTimer as { unref?: () => void }).unref?.();
+		}
 		void this.runFetchLoop(registrar);
+	}
+
+	private markSettled(): void {
+		this.settled = true;
+		this.clearSettleTimer();
+	}
+
+	private clearSettleTimer(): void {
+		if (this.settleTimer !== undefined) clearTimeout(this.settleTimer);
+		this.settleTimer = undefined;
 	}
 
 	private async runFetchLoop(registrar: ModelRegistrar): Promise<void> {
@@ -144,11 +177,15 @@ export class NamespaceLineupReadiness<E extends NamespaceLineupEntry> implements
 				const models = this.buildEntries(entries);
 				if (this.disposed) return; // re-check just before the live-router write
 				this.ready = true;
+				this.markSettled();
 				registrar.register(this.deps.registrationKey ?? this.deps.namespaceId, models);
 				this.deps.logger?.info?.(`${name} lineup ready`, { models: models.length });
 				return;
 			}
 
+			// The first attempt finished without a lineup: discovery has settled, so a
+			// model still missing is unknown for real while retries continue.
+			this.markSettled();
 			attempt++;
 			const delay = Math.min(this.retryMaxMs, this.retryBaseMs * 2 ** (attempt - 1));
 			this.deps.logger?.warn?.(`${name} lineup empty; retrying`, { attempt, delayMs: delay });

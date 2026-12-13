@@ -288,6 +288,8 @@ function resolveReasoningEffort(
  */
 class UmansReadiness implements BackendReadiness {
 	private ready = false;
+	/** First fetch attempt finished (#667); see `BackendReadiness.isSettled`. */
+	private settled = false;
 	private disposed = false;
 	private readonly controller = new AbortController();
 	private pendingRetry?: { cancel(): void };
@@ -300,6 +302,10 @@ class UmansReadiness implements BackendReadiness {
 
 	isReady(): boolean {
 		return this.ready;
+	}
+
+	isSettled(): boolean {
+		return this.ready || this.settled;
 	}
 
 	dispose(): void {
@@ -342,6 +348,7 @@ class UmansReadiness implements BackendReadiness {
 			) as Error | undefined;
 			if (err?.name === "AbortError" || this.controller.signal.aborted) return;
 
+			this.settled = true;
 			attempt++;
 			const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
 			this.logger?.warn?.("umans lineup fetch failed; retrying", {

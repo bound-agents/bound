@@ -175,6 +175,15 @@ export interface BackendReadiness {
 	/** True once `register(...)` has run (models materialized). */
 	isReady(): boolean;
 	/**
+	 * True once discovery has settled even if it has not succeeded: the first
+	 * lineup fetch attempt finished (registered, failed, or came back empty) or
+	 * the startup grace window elapsed. Until then the local inventory is still
+	 * loading, so a missing model cannot be declared removed (#667). A provider
+	 * whose fetch keeps failing settles anyway, so its later retries never hide
+	 * a real unknown-model diagnostic.
+	 */
+	isSettled(): boolean;
+	/**
 	 * Kick off the background lineup fetch. The wiring layer calls this after
 	 * construction, passing a registrar bound to the live config + router. The
 	 * driver must not start fetching in its constructor (the registrar isn't

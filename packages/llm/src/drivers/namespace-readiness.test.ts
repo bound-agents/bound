@@ -214,6 +214,52 @@ describe("NamespaceLineupReadiness", () => {
 		expect(calls).toBeLessThanOrEqual(seen + 1);
 		expect(registered).toHaveLength(0);
 	});
+
+	it("settles after a failed first fetch while it keeps retrying (#667)", async () => {
+		let calls = 0;
+		const readiness = new NamespaceLineupReadiness({
+			providerName: "p",
+			namespaceId: "ns",
+			retryBaseMs: 1,
+			retryMaxMs: 1,
+			loadLineup: async () => {
+				calls++;
+				throw new Error("expired credentials");
+			},
+			buildPerModelBackend: () => stubBackend,
+		});
+		expect(readiness.isSettled()).toBe(false);
+		const { registrar } = captureRegistrar();
+		readiness.start(registrar);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		try {
+			expect(calls).toBeGreaterThan(1);
+			expect(readiness.isReady()).toBe(false);
+			expect(readiness.isSettled()).toBe(true);
+		} finally {
+			readiness.dispose();
+		}
+	});
+
+	it("settles once the startup grace window passes on a hung first fetch (#667)", async () => {
+		const readiness = new NamespaceLineupReadiness({
+			providerName: "p",
+			namespaceId: "ns",
+			settleGraceMs: 5,
+			loadLineup: () => new Promise(() => {}),
+			buildPerModelBackend: () => stubBackend,
+		});
+		const { registrar } = captureRegistrar();
+		readiness.start(registrar);
+		try {
+			expect(readiness.isSettled()).toBe(false);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(readiness.isReady()).toBe(false);
+			expect(readiness.isSettled()).toBe(true);
+		} finally {
+			readiness.dispose();
+		}
+	});
 });
 
 const CODEX_MODELS = {

@@ -612,6 +612,27 @@ export class ModelRouter {
 		return this.notReady.has(id);
 	}
 
+	/**
+	 * Self-configuring namespace placeholders whose discovery has not settled
+	 * (`readiness.isSettled() === false`: the first lineup fetch is still in
+	 * flight inside the startup grace window). While any is pending, the local
+	 * model inventory is partial: a model missing from it may still be one the
+	 * lineup is about to produce, so its absence cannot establish removal (#667).
+	 * A placeholder whose fetch failed or came back empty is settled even though
+	 * it keeps retrying, so a broken provider never hides unknown-model verdicts.
+	 * Catalog-gated static backends (R-MC4) carry no `readiness` and never count.
+	 */
+	listPendingLineupIds(): string[] {
+		const pending: string[] = [];
+		for (const [id, backend] of this.backends) {
+			const readiness = backend.readiness;
+			if (!readiness || readiness.isReady()) continue;
+			const settled = typeof readiness.isSettled === "function" ? readiness.isSettled() : true;
+			if (!settled) pending.push(id);
+		}
+		return pending.sort();
+	}
+
 	// The router never writes appContext.config — the CLI-layer registrar owns
 	// the shared-config pricing-row writes (package boundary).
 

@@ -232,6 +232,12 @@ agent, or task that points at it. A task scheduled with `allow_fallback: true` r
 first resolvable model in the fallback chain instead. Historical turn records keep the model
 and route that originally served each turn.
 
+A host that is still running its first model discovery for a provider after startup does not
+count as having removed that provider's models. Until the first discovery attempt finishes, a
+thread or task naming a model the host has not listed yet waits for it instead of reporting the
+model decommissioned. If that attempt fails, for example because the provider's credentials have
+expired, the host keeps retrying in the background but reports missing models normally.
+
 **When the model comes back.** Once any host advertises a ready route again, the model
 reappears in the picker and existing threads resume on their next turn. Parked tasks stay
 parked until the operator resumes them deliberately.

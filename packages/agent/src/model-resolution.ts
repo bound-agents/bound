@@ -946,6 +946,19 @@ function resolveModelRoute(
 			...(routes.earliestRecovery !== null ? { earliestRecovery: routes.earliestRecovery } : {}),
 		};
 	}
+	// A self-configuring namespace whose lineup is still loading leaves the local
+	// inventory partial (#667): the model may be one that lineup is about to
+	// register, so its absence cannot establish removal. Report it
+	// transient-unavailable so the loop waits and re-resolves after readiness;
+	// once every lineup settles, a still-missing model is unknown for real.
+	const pendingLineups = modelRouter.listPendingLineupIds();
+	if (pendingLineups.length > 0) {
+		return {
+			kind: "error",
+			error: `Model "${effectiveModelId}" is not registered yet: model discovery is still running for [${pendingLineups.join(", ")}]. Local backends: [${localIds.join(", ")}].`,
+			reason: "transient-unavailable",
+		};
+	}
 	return {
 		kind: "error",
 		error: `Unknown model "${effectiveModelId}". Local backends: [${localIds.join(", ")}]. ${remote.error}`,
@@ -1300,6 +1313,16 @@ function resolvePinnedRoute(
 	// (permanent) from "momentarily unreachable" (retryable) using the drain/host
 	// advertisement: if any host still advertises the RouteId it may return.
 	const stillAdvertised = isRouteAdvertisedInCluster(routeId, modelRouter, db);
+	// A pinned route a pending namespace lineup may still produce is not gone yet
+	// (#667): keep the pin and wait for discovery instead of declaring it removed.
+	const discoveryPending = !stillAdvertised && modelRouter.listPendingLineupIds().length > 0;
+	if (discoveryPending) {
+		return {
+			kind: "error",
+			error: `Pinned route "${routeId}" is not registered yet: model discovery is still running`,
+			reason: "transient-unavailable",
+		};
+	}
 	return {
 		kind: "error",
 		error: stillAdvertised

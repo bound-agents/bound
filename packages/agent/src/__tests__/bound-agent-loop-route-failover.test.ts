@@ -208,6 +208,25 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 		expect(router.getRouteHealthState("route-b").status).toBe("backoff");
 	});
 
+	it("names the refusing route in a single-route quota notice (#667)", async () => {
+		const a = new FailingBackend(() => new LLMError("Weekly usage limit reached", "zai", 402));
+		const backends = new Map<string, LLMBackend>([["route-a", a]]);
+		const configs = new Map<string, BackendConfig>([
+			[
+				"route-a",
+				{ id: "route-a", provider: "openai-compatible", model: "m1", logicalModel: "m1" },
+			],
+		]);
+		const router = new ModelRouter(backends, "route-a", undefined, configs);
+		const routeId = router.getRouteId("route-a") ?? "route-a";
+
+		const result = await makeLoop(router).run();
+
+		expect(a.calls).toBe(1);
+		expect(result.error).toContain("Weekly usage limit reached");
+		expect(result.error).toContain(`[route ${routeId}]`);
+	});
+
 	it("keeps the local route's cause when failover lands on a remote route that also fails", async () => {
 		// One local route on this host plus one remote route on a peer: the usual
 		// two-host cluster shape. The peer does not advertise work_spool_capable,
