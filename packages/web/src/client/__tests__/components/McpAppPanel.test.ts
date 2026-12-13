@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { client } from "../../lib/bound";
 import * as bridge from "../../lib/mcp-app-bridge";
-import { installDom } from "../harness/dom";
+import { FakeIntersectionObserver, installDom } from "../harness/dom";
 
 // McpAppPanel's onMount wires an iframe to the MCP app bridge via statically
 // imported helpers. We mock that module (and the shared BoundClient) so the
@@ -235,5 +235,33 @@ describe("McpAppPanel", () => {
 		await dom.fire(btn, "click");
 		expect(exited).toBe(true);
 		unmount();
+	});
+
+	it("defers reading the UI resource until the panel enters the viewport", async () => {
+		let reads = 0;
+		bridgeState.getUiResourceImpl = async () => {
+			reads++;
+			return { prefersBorder: undefined };
+		};
+		FakeIntersectionObserver.autoIntersect = false;
+		const startCount = FakeIntersectionObserver.instances.length;
+		try {
+			const { target, unmount } = await mountPanel(makeInstance());
+			await dom.settle();
+			// Still offscreen: no resource read yet.
+			expect(reads).toBe(0);
+			expect(target.textContent).toContain("Loading…");
+
+			const observer = FakeIntersectionObserver.instances[startCount];
+			expect(observer).toBeDefined();
+			observer?.callback([{ isIntersecting: true, target: observer.observed[0] }], observer);
+			await dom.settle();
+			expect(reads).toBe(1);
+			expect(observer?.disconnected).toBe(true);
+			expect(target.textContent).not.toContain("Loading…");
+			unmount();
+		} finally {
+			FakeIntersectionObserver.autoIntersect = true;
+		}
 	});
 });

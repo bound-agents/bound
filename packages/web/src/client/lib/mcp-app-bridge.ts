@@ -70,43 +70,77 @@ export interface UiResourceClient {
 }
 
 /**
+ * Per-client cache of in-flight and resolved `resources/read` calls, keyed by
+ * `ui://` URI. A thread with dozens of calls to the same UI-bearing tool (e.g.
+ * 30+ `github-bound` `issue_write` panels) shares one fetch instead of
+ * stampeding the upstream MCP server into 429s. Failed reads are evicted so a
+ * subsequent mount can retry.
+ */
+const uiResourceCache = new WeakMap<UiResourceClient, Map<string, Promise<UiResourceData>>>();
+
+/**
  * Read and validate an MCP App UI resource. Per the MCP Apps spec the resource
  * must be a single `text/html;profile=mcp-app` content; CSP and permissions are
  * read from `_meta.ui` (content-level takes precedence over the optional
  * listing-level meta passed by the caller). Throws on a missing/multi/wrong-mime
  * resource so the caller can surface the failure rather than render garbage.
+ *
+ * Results (and in-flight promises) are cached per `(client, uri)` when no
+ * per-call `listingUiMeta` override is supplied.
  */
 export async function getUiResource(
 	client: UiResourceClient,
 	uri: string,
 	listingUiMeta?: UiMeta,
 ): Promise<UiResourceData> {
-	const resource = await client.readResource({ uri });
-	if (!resource) {
-		throw new Error(`Resource not found: ${uri}`);
-	}
-	if (resource.contents.length !== 1) {
-		throw new Error(`Expected exactly one resource content, got ${resource.contents.length}`);
-	}
-
-	const content = resource.contents[0];
-	if (content.mimeType !== RESOURCE_MIME_TYPE) {
-		throw new Error(`Unsupported MIME type for MCP App resource: ${content.mimeType}`);
+	const cacheable = listingUiMeta === undefined;
+	let byUri = cacheable ? uiResourceCache.get(client) : undefined;
+	if (cacheable) {
+		const cached = byUri?.get(uri);
+		if (cached) return cached;
 	}
 
-	const html = content.blob != null ? atob(content.blob) : (content.text ?? "");
+	const load = (async (): Promise<UiResourceData> => {
+		const resource = await client.readResource({ uri });
+		if (!resource) {
+			throw new Error(`Resource not found: ${uri}`);
+		}
+		if (resource.contents.length !== 1) {
+			throw new Error(`Expected exactly one resource content, got ${resource.contents.length}`);
+		}
 
-	// Content-level meta wins; fall back to listing-level. Accept the Python
-	// SDK's `meta` spelling alongside the spec `_meta`.
-	const contentMeta = content._meta ?? content.meta;
-	const uiMeta = contentMeta?.ui ?? listingUiMeta;
+		const content = resource.contents[0];
+		if (content.mimeType !== RESOURCE_MIME_TYPE) {
+			throw new Error(`Unsupported MIME type for MCP App resource: ${content.mimeType}`);
+		}
 
-	return {
-		html,
-		csp: uiMeta?.csp,
-		permissions: uiMeta?.permissions,
-		prefersBorder: uiMeta?.prefersBorder,
-	};
+		const html = content.blob != null ? atob(content.blob) : (content.text ?? "");
+
+		// Content-level meta wins; fall back to listing-level. Accept the Python
+		// SDK's `meta` spelling alongside the spec `_meta`.
+		const contentMeta = content._meta ?? content.meta;
+		const uiMeta = contentMeta?.ui ?? listingUiMeta;
+
+		return {
+			html,
+			csp: uiMeta?.csp,
+			permissions: uiMeta?.permissions,
+			prefersBorder: uiMeta?.prefersBorder,
+		};
+	})();
+
+	if (cacheable) {
+		if (!byUri) {
+			byUri = new Map();
+			uiResourceCache.set(client, byUri);
+		}
+		byUri.set(uri, load);
+		void load.catch(() => {
+			if (byUri?.get(uri) === load) byUri.delete(uri);
+		});
+	}
+
+	return load;
 }
 
 export type ModelContext = Parameters<NonNullable<AppBridge["onupdatemodelcontext"]>>[0];

@@ -115,6 +115,45 @@ describe("getUiResource", () => {
 		]);
 		await expect(getUiResource(client, "ui://x/app.html")).rejects.toThrow(/exactly one/);
 	});
+
+	it("caches and coalesces concurrent resources/read calls per (client, uri)", async () => {
+		let reads = 0;
+		const client: UiResourceClient = {
+			readResource: async () => {
+				reads++;
+				await new Promise((r) => setTimeout(r, 10));
+				return { contents: [{ mimeType: MIME, text: "<p>cached</p>" }] };
+			},
+		};
+		const [a, b] = await Promise.all([
+			getUiResource(client, "ui://x/shared.html"),
+			getUiResource(client, "ui://x/shared.html"),
+		]);
+		const c = await getUiResource(client, "ui://x/shared.html");
+		expect(reads).toBe(1);
+		expect(a.html).toBe("<p>cached</p>");
+		expect(b.html).toBe("<p>cached</p>");
+		expect(c.html).toBe("<p>cached</p>");
+
+		// Different URI on the same client still fetches.
+		await getUiResource(client, "ui://x/other.html");
+		expect(reads).toBe(2);
+	});
+
+	it("evicts failed reads from the cache so a subsequent mount can retry", async () => {
+		let reads = 0;
+		const client: UiResourceClient = {
+			readResource: async () => {
+				reads++;
+				if (reads === 1) throw new Error("429 Too Many Requests");
+				return { contents: [{ mimeType: MIME, text: "<p>recovered</p>" }] };
+			},
+		};
+		await expect(getUiResource(client, "ui://x/retry.html")).rejects.toThrow(/429/);
+		const recovered = await getUiResource(client, "ui://x/retry.html");
+		expect(reads).toBe(2);
+		expect(recovered.html).toBe("<p>recovered</p>");
+	});
 });
 
 describe("appSupportsFullscreen", () => {

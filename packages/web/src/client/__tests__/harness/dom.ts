@@ -103,7 +103,18 @@ class NoopObserver {
 }
 
 export class FakeResizeObserver extends NoopObserver {}
-class FakeIntersectionObserver extends NoopObserver {}
+export class FakeIntersectionObserver extends NoopObserver {
+	/** When true (default), `observe(target)` immediately reports intersecting so
+	 *  viewport-lazy components mount deterministically under jsdom. Tests that
+	 *  verify deferred mounting can set this to false and fire `callback` manually. */
+	static autoIntersect = true;
+	override observe(target: unknown): void {
+		super.observe(target);
+		if (FakeIntersectionObserver.autoIntersect) {
+			this.callback([{ isIntersecting: true, target }], this);
+		}
+	}
+}
 
 /** Event constructors replaced with jsdom's, so `new Event(...)` dispatches into jsdom. */
 const EVENT_CONSTRUCTORS = [

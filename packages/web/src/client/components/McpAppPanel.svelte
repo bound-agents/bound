@@ -174,9 +174,15 @@
 		}
 	}
 
-	onMount(async () => {
+	let destroyed = false;
+	let mountStarted = false;
+	let visibilityObserver: IntersectionObserver | null = null;
+
+	async function startMount(): Promise<void> {
+		if (mountStarted || destroyed) return;
 		const iframe = iframeEl;
 		if (!iframe) return;
+		mountStarted = true;
 		const mountedRevision = instance.revision ?? instance.callId;
 		document.addEventListener("fullscreenchange", syncFullscreen);
 		if (isVisualizer) window.addEventListener("message", onFrameMessage);
@@ -185,6 +191,7 @@
 			// the host; it also satisfies UiResourceClient and AppBridge's Client).
 			const sdkClient = instance.client as unknown as Client;
 			const resource = await getUiResource(sdkClient, instance.uiResourceUri);
+			if (destroyed) return;
 			prefersBorder = resource.prefersBorder;
 
 			// An app pushing content back to the model splits by intent. An explicit
@@ -243,6 +250,7 @@
 				resultPromise: instance.resultPromise,
 				streaming,
 			});
+			if (destroyed) return;
 			deliveredRevision = mountedRevision;
 			// mountApp resolves only after the ui/initialize handshake, so the app's
 			// declared capabilities are populated now. Gate the Fullscreen control on
@@ -250,12 +258,39 @@
 			canFullscreen = appSupportsFullscreen(appBridge.getAppCapabilities());
 			status = "ready";
 		} catch (err) {
+			if (destroyed) return;
 			status = "error";
 			errorMessage = err instanceof Error ? err.message : String(err);
 		}
+	}
+
+	onMount(() => {
+		// Defer mounting historical offscreen panels until they approach the
+		// viewport so opening a long thread with dozens of MCP App calls (e.g.
+		// GitHub issue_write cards that each call issue_read on load) does not
+		// burst the upstream server into 429 Too Many Requests. Streaming panels
+		// mount immediately.
+		if (streaming || !panelEl || typeof IntersectionObserver !== "function") {
+			void startMount();
+			return;
+		}
+		visibilityObserver = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((e) => e.isIntersecting)) {
+					visibilityObserver?.disconnect();
+					visibilityObserver = null;
+					void startMount();
+				}
+			},
+			{ rootMargin: "200px 0px" },
+		);
+		visibilityObserver.observe(panelEl);
 	});
 
 	onDestroy(() => {
+		destroyed = true;
+		visibilityObserver?.disconnect();
+		visibilityObserver = null;
 		document.removeEventListener("fullscreenchange", syncFullscreen);
 		if (isVisualizer) window.removeEventListener("message", onFrameMessage);
 		bridge?.close();
