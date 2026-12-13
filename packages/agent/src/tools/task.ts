@@ -10,6 +10,7 @@ import type { ModelRouter } from "@bound/llm";
 import { randomUUID } from "@bound/shared";
 import { z } from "zod";
 import { resolveModel } from "../model-resolution";
+import { callerActingIdentities } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
 
@@ -237,7 +238,13 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 		if (!contextThread) {
 			return `Error: thread '${input.thread_id}' not found or is deleted`;
 		}
-		if (contextThread.user_id !== owner.userId) {
+		if (
+			!callerActingIdentities(ctx.db, {
+				threadUserId: owner.userId,
+				taskId: ctx.taskId,
+				operatorUserId: ctx.operatorUserId,
+			}).has(contextThread.user_id)
+		) {
 			return `Error: thread '${input.thread_id}' is owned by a different user; a task can only use a thread owned by the user scheduling it`;
 		}
 		threadId = contextThread.id;

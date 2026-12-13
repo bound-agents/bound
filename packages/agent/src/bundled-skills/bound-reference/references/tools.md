@@ -18,7 +18,7 @@ Aux exclusions: `aux`, `task`, `cancel`, `notify`.
 ### `task`
 
 - Each scheduled task runs in its own thread, so its turns never consume the caller's context window.
-- A task inherits `owner_user_id` from the live calling thread and keeps it across execution threads, cron rotations, retries, child tasks, and hosts. That owner is what lets the task `notify` the same user's threads while cross-user targets stay denied. Legacy `NULL`-owner user tasks without system-producer provenance park with `task ownership unresolved`; cancel and reschedule them from the owning user's thread.
+- A task inherits `owner_user_id` from the live calling thread and keeps it across execution threads, cron rotations, retries, child tasks, and hosts. That owner is what lets the task `notify` the same user's threads while cross-user targets stay denied. System-owned work (heartbeat, consolidation, and connector/webhook/RSS/check delivery threads) acts for both `system` and the host operator, so it can `notify` or schedule against either; it never reaches another human's threads. Legacy `NULL`-owner user tasks without system-producer provenance park with `task ownership unresolved`; cancel and reschedule them from the owning user's thread.
 - `payload` carries the instructions the task thread receives. When `payload` is omitted or blank, a nonblank `task_description` is used as the payload.
 - Cadence and dependencies cannot be edited in place (`action="update"` changes runtime settings only); cancel and reschedule instead.
 

@@ -539,3 +539,156 @@ describe("resolveTaskExecutionOwnership", () => {
 		).toBe(false);
 	});
 });
+
+describe("system/operator principal crosses system delivery threads (#645, #647)", () => {
+	let tmpDir: string;
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	const siteId = "site-spoke";
+
+	const ctxFor = (threadId: string, taskId?: string): ToolContext =>
+		({
+			db,
+			siteId,
+			eventBus,
+			logger,
+			threadId,
+			taskId,
+			operatorUserId: OPERATOR,
+		}) as unknown as ToolContext;
+
+	let heartbeatTask: string;
+	let heartbeatThread: string;
+	let discordThread: string;
+	let karaThread: string;
+	let malloryThread: string;
+
+	beforeEach(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "task-ownership-system-"));
+		db = createDatabase(join(tmpDir, "test.db"));
+		applySchema(db);
+		eventBus = new TypedEventEmitter();
+		insertUser(db, OPERATOR);
+		insertUser(db, KARA);
+		insertUser(db, MALLORY);
+		// Heartbeat: system-owned task whose execution thread is the operator's.
+		heartbeatThread = randomUUID();
+		insertThread(db, heartbeatThread, OPERATOR, "scheduler");
+		heartbeatTask = randomUUID();
+		insertRawTask(db, {
+			id: heartbeatTask,
+			type: "cron",
+			thread_id: heartbeatThread,
+			owner_user_id: SYSTEM_TASK_OWNER,
+		});
+		discordThread = randomUUID();
+		insertThread(db, discordThread, SYSTEM_TASK_OWNER, "platform");
+		karaThread = randomUUID();
+		insertThread(db, karaThread, KARA);
+		malloryThread = randomUUID();
+		insertThread(db, malloryThread, MALLORY);
+	});
+
+	afterEach(async () => {
+		db.close();
+		await cleanupTmpDir(tmpDir);
+	});
+
+	it("heartbeat notifies a system-owned delivery thread", async () => {
+		const result = await createNotifyTool(ctxFor(heartbeatThread, heartbeatTask)).execute?.({
+			thread_id: discordThread,
+			message: "recover the stranded DM",
+			background: true,
+		});
+		expect(String(result)).toMatch(/^Notification enqueued for thread/);
+	});
+
+	it("a system-owned task is system-acting even without the operator id wired", async () => {
+		const ctx = { ...ctxFor(heartbeatThread, heartbeatTask), operatorUserId: undefined };
+		const result = await createNotifyTool(ctx as ToolContext).execute?.({
+			thread_id: discordThread,
+			message: "x",
+			background: true,
+		});
+		expect(String(result)).toMatch(/^Notification enqueued for thread/);
+	});
+
+	it("heartbeat schedules a recovery task against a system-owned delivery thread", async () => {
+		const result = await createTaskTool(ctxFor(heartbeatThread, heartbeatTask)).execute?.({
+			action: "schedule",
+			task_description: "retry the stranded DM",
+			delay: "now",
+			thread_id: discordThread,
+		});
+		const id = String(result).trim();
+		const row = db
+			.query("SELECT owner_user_id, origin_thread_id FROM tasks WHERE id = ?")
+			.get(id) as {
+			owner_user_id: string;
+			origin_thread_id: string;
+		} | null;
+		expect(row?.owner_user_id).toBe(OPERATOR);
+		expect(row?.origin_thread_id).toBe(discordThread);
+	});
+
+	it("a system delivery thread notifies the operator's thread", async () => {
+		const operatorThread = randomUUID();
+		insertThread(db, operatorThread, OPERATOR);
+		const result = await createNotifyTool(ctxFor(discordThread)).execute?.({
+			thread_id: operatorThread,
+			message: "DM answered",
+			background: true,
+		});
+		expect(String(result)).toMatch(/^Notification enqueued for thread/);
+	});
+
+	it("the system/operator principal never reaches a non-operator human", async () => {
+		for (const caller of [discordThread, heartbeatThread]) {
+			const r = await createNotifyTool(ctxFor(caller, heartbeatTask)).execute?.({
+				thread_id: karaThread,
+				message: "x",
+				background: true,
+			});
+			expect(r).toBe("Error: Cannot notify a thread owned by a different user.");
+		}
+		const scheduled = await createTaskTool(ctxFor(heartbeatThread, heartbeatTask)).execute?.({
+			action: "schedule",
+			task_description: "x",
+			delay: "now",
+			thread_id: karaThread,
+		});
+		expect(String(scheduled)).toMatch(/owned by a different user/);
+	});
+
+	it("distinct humans stay isolated from each other and from system threads", async () => {
+		const notifyKara = await createNotifyTool(ctxFor(malloryThread)).execute?.({
+			thread_id: karaThread,
+			message: "x",
+			background: true,
+		});
+		expect(notifyKara).toBe("Error: Cannot notify a thread owned by a different user.");
+		const notifySystem = await createNotifyTool(ctxFor(malloryThread)).execute?.({
+			thread_id: discordThread,
+			message: "x",
+			background: true,
+		});
+		expect(notifySystem).toBe("Error: Cannot notify a thread owned by a different user.");
+		// A non-operator human's thread acts only for that human.
+		for (const target of [karaThread, discordThread]) {
+			const r = await createTaskTool(ctxFor(malloryThread)).execute?.({
+				action: "schedule",
+				task_description: "x",
+				delay: "now",
+				thread_id: target,
+			});
+			expect(String(r)).toMatch(/owned by a different user/);
+		}
+		expect(
+			(
+				db.query("SELECT COUNT(*) AS n FROM tasks WHERE id != ?").get(heartbeatTask) as {
+					n: number;
+				}
+			).n,
+		).toBe(0);
+	});
+});

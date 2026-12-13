@@ -62,6 +62,13 @@ export interface ToolContext {
 	logger: import("@bound/shared").Logger;
 	threadId?: string;
 	taskId?: string;
+	/**
+	 * The executing host's operator (`users.id` of `allowlist.default_web_user`).
+	 * System-owned work acts for this user as well as `SYSTEM_TASK_OWNER`, so
+	 * `notify` / `task(schedule)` may cross between the two (#645). Absent:
+	 * only the `SYSTEM_TASK_OWNER` half of that principal is recognized.
+	 */
+	operatorUserId?: string;
 	modelRouter?: import("@bound/llm").ModelRouter;
 	fs?: import("@bound/sandbox").IFileSystem;
 	/**

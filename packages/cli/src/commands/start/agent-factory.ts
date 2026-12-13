@@ -36,7 +36,12 @@ import {
 	type McpAppBinding,
 	persistWorkspaceChanges,
 } from "@bound/sandbox";
-import type { DaemonControl, NetworkPolicyLayer } from "@bound/shared";
+import {
+	BOUND_NAMESPACE,
+	type DaemonControl,
+	deterministicUUID,
+	type NetworkPolicyLayer,
+} from "@bound/shared";
 import type { SandboxResult } from "./sandbox.js";
 
 /** The single bash tool definition shared by all agent loops. */
@@ -248,6 +253,11 @@ export function createAgentLoopFactory(
 		hostNetworkPolicy: () => hostNetworkPolicyLayer(appContext),
 		resolveVaultKey,
 		webSearch,
+		// #645: system-owned work acts for this host's operator too. Partial test
+		// contexts may omit config; the system half of the principal still holds.
+		operatorUserId: appContext.config?.allowlist?.default_web_user
+			? deterministicUUID(BOUND_NAMESPACE, appContext.config.allowlist.default_web_user)
+			: undefined,
 	} satisfies Partial<ToolContext>;
 	// #384: one dispatcher-owned background tool runner per process, shared by
 	// every loop this factory produces (main and aux).

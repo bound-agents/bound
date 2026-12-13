@@ -103,7 +103,7 @@ The `allowlist` section of `config/config.json` (or `config/config.js`) defines 
 
 ### Isolation and platform filtering
 
-- **Per-user thread isolation:** Each thread belongs to its creating user. The cross-thread `notify` tool checks thread ownership and refuses delivery across different users, preventing one user's thread from injecting content or triggering inference in another user's thread.
+- **Per-user thread isolation:** Each thread belongs to its creating user. The cross-thread `notify` tool checks thread ownership and refuses delivery across different users, preventing one user's thread from injecting content or triggering inference in another user's thread. Threads that Bound creates for platform connectors, webhooks, RSS feeds, checks, and the heartbeat count as the operator's (the `allowlist.default_web_user` of the host running them), so they can reach the operator's threads and each other but no other user's.
 - **Connector-local filtering:** Platform connectors enforce their own `allowed_users` list in the `platforms` config section independently of `allowlist`. Configure both when adding a Discord user so the connector accepts their DMs and Bound maps them to the right identity.
 - **Web UI network boundary:** The web server defaults to loopback and assumes trust in the local machine. Place an authenticated proxy in front of any remotely reachable web server.
 

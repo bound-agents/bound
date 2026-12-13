@@ -1,5 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { findLiveUserIdById, findSystemProducerBindingForTask, findThreadById } from "@bound/core";
+import {
+	findLiveUserIdById,
+	findSystemProducerBindingForTask,
+	findTaskById,
+	findThreadById,
+} from "@bound/core";
 import { SYSTEM_TASK_OWNER, type Task } from "@bound/shared";
 
 /** Task types the scheduler itself seeds; they are system-owned by construction. */
@@ -103,4 +108,41 @@ export function resolveTaskExecutionOwnership(
 	}
 
 	return { ok: true, ownerUserId, threadUserId: ownerUserId, backfill };
+}
+
+/**
+ * Identities a tool caller may act for when it addresses another thread
+ * (`notify`, `task(schedule, thread_id)`).
+ *
+ * A caller always acts for the owner of its calling thread. A SYSTEM-ACTING
+ * caller additionally acts for both `SYSTEM_TASK_OWNER` and the executing
+ * host's operator, because that is the system-task policy
+ * `resolveTaskExecutionOwnership` already applies: system-owned firings mint
+ * their execution threads as the operator, while system-producer bindings
+ * (connector, webhook, RSS, check) mint their delivery threads as
+ * `SYSTEM_TASK_OWNER`. Both halves belong to one principal.
+ *
+ * A caller is system-acting when its calling thread is owned by
+ * `SYSTEM_TASK_OWNER` or by the host operator, or when the task it runs for is
+ * system-owned. Distinct human users never gain each other's identity: a
+ * non-operator user's thread acts only for that user.
+ */
+export function callerActingIdentities(
+	db: Database,
+	caller: { threadUserId: string; taskId?: string | null; operatorUserId?: string | null },
+): ReadonlySet<string> {
+	const identities = new Set<string>([caller.threadUserId]);
+	const operator = caller.operatorUserId ?? null;
+	let systemActing =
+		caller.threadUserId === SYSTEM_TASK_OWNER ||
+		(operator !== null && caller.threadUserId === operator);
+	if (!systemActing && caller.taskId) {
+		const task = findTaskById(db, caller.taskId);
+		systemActing = task?.deleted !== 1 && task?.owner_user_id === SYSTEM_TASK_OWNER;
+	}
+	if (systemActing) {
+		identities.add(SYSTEM_TASK_OWNER);
+		if (operator) identities.add(operator);
+	}
+	return identities;
 }

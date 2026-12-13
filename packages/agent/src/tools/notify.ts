@@ -4,6 +4,7 @@ import { findLiveThreadById, findThreadAgentIdById, writeMessageMetadata } from 
 import { z } from "zod";
 import { isAuxLoopRunning } from "../aux-agent-loop.js";
 import { clientSessionWakeupWarning } from "../delegation.js";
+import { callerActingIdentities } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { routeNotificationWakeup } from "../wakeup-routing.js";
 import { defineToolSchema } from "./tool-schema";
@@ -80,7 +81,18 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 				}
 
 				const caller = ctx.threadId ? findLiveThreadById(ctx.db, ctx.threadId) : null;
-				if (caller?.user_id && thread.user_id && caller.user_id !== thread.user_id) {
+				// Cross-user isolation stays strict between distinct humans; the
+				// system/operator principal spans both `system` delivery threads and
+				// operator-owned task threads (#645, #647).
+				if (
+					caller?.user_id &&
+					thread.user_id &&
+					!callerActingIdentities(ctx.db, {
+						threadUserId: caller.user_id,
+						taskId: ctx.taskId,
+						operatorUserId: ctx.operatorUserId,
+					}).has(thread.user_id)
+				) {
 					return "Error: Cannot notify a thread owned by a different user.";
 				}
 
