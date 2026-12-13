@@ -39,6 +39,12 @@ const ANSI_RE = /\u001B\[[0-9;]*m|\u001B\][^\u0007]*\u0007/g;
 const plain = (text: string | undefined) => (text ?? "").replace(ANSI_RE, "");
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function expectFrame(lastFrame: () => string | undefined, text: string) {
+	const deadline = performance.now() + 2000;
+	while (!plain(lastFrame()).includes(text) && performance.now() < deadline) await tick(5);
+	expect(plain(lastFrame())).toContain(text);
+}
+
 function msg(overrides: Partial<Message> & Pick<Message, "id" | "role" | "content">): Message {
 	return {
 		thread_id: "t1",
@@ -456,16 +462,14 @@ describe("inspectable results (#625)", () => {
 				loadOffload,
 			}),
 		);
-		await tick(10);
+		await expectFrame(lastFrame, "Loading offloaded output");
 		expect(reads).toBe(1);
-		expect(plain(lastFrame())).toContain("Loading offloaded output");
 		(resolve as unknown as (load: OffloadLoad) => void)({
 			status: "ready",
 			text: "FULL OFFLOADED BODY",
 			source: "local",
 		});
-		await tick(30);
-		expect(plain(lastFrame())).toContain("FULL OFFLOADED BODY");
+		await expectFrame(lastFrame, "FULL OFFLOADED BODY");
 	});
 
 	it("renders a loaded offloaded body once and then settles", async () => {
@@ -490,8 +494,7 @@ describe("inspectable results (#625)", () => {
 				renderLines,
 			}),
 		);
-		await tick(30);
-		expect(plain(lastFrame())).toContain("FULL OFFLOADED BODY");
+		await expectFrame(lastFrame, "FULL OFFLOADED BODY");
 		const settled = passes;
 		expect(settled).toBe(1);
 		// Many event-loop turns later, no further full-body render passes ran.
