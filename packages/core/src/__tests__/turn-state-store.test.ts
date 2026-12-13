@@ -92,4 +92,83 @@ describe("InMemoryTurnStateStore", () => {
 			expect(store.get("t1")).toBeUndefined();
 		});
 	});
+
+	describe("eviction of keys that are never read again (#669)", () => {
+		const TTL = 55 * 60 * 1000;
+
+		function harness() {
+			let now = 0;
+			const pending: Array<{ fn: () => void; at: number; cancelled: boolean }> = [];
+			const store = new InMemoryTurnStateStore<{ ctx: string }>(TTL, {
+				now: () => now,
+				schedule: (fn, delayMs) => {
+					const job = { fn, at: now + delayMs, cancelled: false };
+					pending.push(job);
+					return {
+						cancel: () => {
+							job.cancelled = true;
+						},
+					};
+				},
+			});
+			const advance = (ms: number, { runTimers = true } = {}) => {
+				now += ms;
+				if (!runTimers) return;
+				for (;;) {
+					const due = pending.find((j) => !j.cancelled && j.at <= now);
+					if (!due) break;
+					due.cancelled = true;
+					due.fn();
+				}
+			};
+			const armed = () => pending.filter((j) => !j.cancelled).length;
+			return { store, advance, armed };
+		}
+
+		it("set reclaims expired untouched keys without reading them", () => {
+			const { store, advance } = harness();
+			for (let i = 0; i < 40; i++) store.set(`one-shot-${i}`, { ctx: `c${i}` });
+			expect(store.size()).toBe(40);
+			// Move the clock without firing the idle sweep so only the write path runs.
+			advance(56 * 60 * 1000, { runTimers: false });
+			expect(store.size()).toBe(40);
+			store.set("fresh", { ctx: "new" });
+			expect(store.size()).toBe(1);
+			expect(store.get("fresh")).toEqual({ ctx: "new" });
+		});
+
+		it("idle sweep reclaims every expired entry with no further reads or writes", () => {
+			const { store, advance, armed } = harness();
+			for (let i = 0; i < 30; i++) store.set(`one-shot-${i}`, { ctx: `c${i}` });
+			expect(armed()).toBe(1);
+			advance(TTL);
+			expect(store.size()).toBe(30);
+			advance(1);
+			expect(store.size()).toBe(0);
+			expect(armed()).toBe(0);
+		});
+
+		it("refreshed keys survive while their stale neighbours are reclaimed", () => {
+			const { store, advance } = harness();
+			store.set("stale", { ctx: "s" });
+			store.set("wakeup", { ctx: "w1" });
+			advance(50 * 60 * 1000);
+			// Tool wakeup rewrites the turn state for the same thread.
+			store.set("wakeup", { ctx: "w2" });
+			advance(10 * 60 * 1000);
+			expect(store.get("stale")).toBeUndefined();
+			expect(store.get("wakeup")).toEqual({ ctx: "w2" });
+			expect(store.size()).toBe(1);
+			advance(46 * 60 * 1000);
+			expect(store.size()).toBe(0);
+		});
+
+		it("keeps a single sweep armed regardless of write volume", () => {
+			const { store, armed } = harness();
+			for (let i = 0; i < 100; i++) store.set(`t${i % 7}`, { ctx: String(i) });
+			expect(armed()).toBe(1);
+			for (let i = 0; i < 7; i++) store.delete(`t${i}`);
+			expect(armed()).toBe(0);
+		});
+	});
 });
