@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { trace } from "@opentelemetry/api";
 import pino from "pino";
 import pinoPretty from "pino-pretty";
+import { RotatingFileStream, resolveLogRotationPolicy } from "./rotating-file-stream.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -42,10 +43,11 @@ function getRootLogger(): pino.Logger {
 	mkdirSync(logDir, { recursive: true });
 	const logFile = join(logDir, "bound.log");
 
-	// sync: true — opens the file synchronously so that it is ready before the
-	// first log write. This prevents "sonic boom is not ready yet" crashes when
-	// the process exits quickly after startup.
-	const fileStream = pino.destination({ dest: logFile, sync: true });
+	// Synchronous, size-rotated sink (BOUND_LOG_MAX_SIZE / BOUND_LOG_MAX_FILES,
+	// default 50 MiB x 5). Each record is one blocking write(2), so a crash or
+	// process.exit() right after a log call cannot drop the line, and rotation
+	// lands between whole records.
+	const fileStream = new RotatingFileStream({ path: logFile, ...resolveLogRotationPolicy() });
 	const streams: pino.StreamEntry[] = [{ stream: fileStream, level }];
 
 	if (process.env.BOUND_LOG_STDERR !== "0") {

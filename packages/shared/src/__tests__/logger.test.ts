@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createLogger, resetLogger } from "../logger.js";
 
@@ -104,5 +104,40 @@ describe("createLogger", () => {
 		process.env.LOG_LEVEL = "debug";
 		const logger = createLogger("@bound/test", "TestComponent");
 		expect(logger.isLevelEnabled("debug")).toBe(true);
+	});
+
+	it("rotates bound.log at BOUND_LOG_MAX_SIZE without losing records", () => {
+		for (const f of ["bound.log.1", "bound.log.2"]) {
+			if (existsSync(join(logDir, f))) rmSync(join(logDir, f));
+		}
+		process.env.LOG_LEVEL = "info";
+		process.env.BOUND_LOG_MAX_SIZE = "4k";
+		process.env.BOUND_LOG_MAX_FILES = "3";
+		try {
+			const logger = createLogger("@bound/test", "Rotation");
+			const count = 40;
+			for (let i = 0; i < count; i++) logger.info("rotation line", { seq: i });
+
+			expect(existsSync(join(logDir, "bound.log.1"))).toBe(true);
+			const seqs: number[] = [];
+			for (const f of ["bound.log.2", "bound.log.1", "bound.log"]) {
+				const file = join(logDir, f);
+				if (!existsSync(file)) continue;
+				expect(statSync(file).size).toBeLessThanOrEqual(4096);
+				for (const raw of readFileSync(file, "utf-8").split("\n")) {
+					if (!raw) continue;
+					const entry = JSON.parse(raw);
+					if (entry.component === "Rotation") seqs.push(entry.seq);
+				}
+			}
+			expect(seqs).toEqual(Array.from({ length: count }, (_, i) => i));
+		} finally {
+			delete process.env.BOUND_LOG_MAX_SIZE;
+			delete process.env.BOUND_LOG_MAX_FILES;
+			resetLogger();
+			for (const f of ["bound.log.1", "bound.log.2"]) {
+				if (existsSync(join(logDir, f))) rmSync(join(logDir, f));
+			}
+		}
 	});
 });

@@ -326,6 +326,22 @@ The service writes two logs:
 | `<data_dir>/service.log` | Supervisor messages and anything the daemon prints to stdout or stderr |
 | `<config_dir>/../logs/bound.log` | The daemon's structured log, the same file `bound start` writes when run from the init root |
 
+Bound rotates `bound.log` by size. When the active file would grow past the limit, it becomes
+`bound.log.1`, older files shift up one number, and the oldest is deleted. The defaults are 50 MiB
+per file and 5 files in total, about 250 MiB for the structured log. If the rename fails, for
+example because another program holds `bound.log` open on Windows, Bound keeps writing to the same
+file, leaves the older files untouched, and tries again after the file grows by another full limit.
+Set these in `service.env` (or the shell that runs `bound start`) to change the policy:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BOUND_LOG_MAX_SIZE` | `50M` | Size of each file, in bytes or with a `k`, `m`, or `g` suffix. `0` turns rotation off. |
+| `BOUND_LOG_MAX_FILES` | `5` | Files kept, counting the active `bound.log`. |
+
+Bound does not rotate `service.log`. The service manager (launchd, systemd, or the Windows
+service host) holds it open and appends to it. Rotate it with the platform's tool, for example a
+`newsyslog.d` entry on macOS or a `logrotate` rule with `copytruncate` on Linux.
+
 ## Change the binary or config directory
 
 Install refuses to overwrite a unit that runs a different binary or config directory. After
