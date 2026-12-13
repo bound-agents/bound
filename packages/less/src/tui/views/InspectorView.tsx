@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import type { Message } from "@bound/shared";
 import { Box, Text, useInput } from "ink";
 import type React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SelectList } from "../components";
 import {
 	highlightLineToRows,
@@ -234,7 +234,7 @@ export function InspectorView({ messages, onClose }: InspectorViewProps): React.
 	const maxScrollRef = useRef(maxScroll);
 	maxScrollRef.current = maxScroll;
 	const detailOpen = selected !== null;
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!detailOpen) return;
 		return onFullscreenMouse((events) => {
 			const delta = wheelScrollDelta(events);

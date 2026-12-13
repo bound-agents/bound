@@ -198,6 +198,8 @@ Tests that stub `global.fetch` must save the original function and restore it in
 1. **Chalk color detection**: `scripts/test-preload.ts` pins `FORCE_COLOR=0` so `process.stdout.isTTY` never injects ANSI SGR codes into captured frames.
 2. **Terminal control sequences**: TUI hooks that write escape sequences (such as mouse tracking in `useScrollableMessages.ts`) must check `isTTY` on Ink's injected `useStdout()` stream rather than global `process.stdout`.
 
+Subscriptions to module-level event sources outside React (such as `onFullscreenMouse` in `tui/util/fullscreen.ts`) belong in `useLayoutEffect`, not `useEffect`. Ink paints a frame at commit, but passive effects can flush after that, so a wheel report arriving between the two finds no listener and is dropped. A test that waits for the frame and then emits input sees this as a dead component; a fixed-sleep test sees it as a runner-dependent flake (#652).
+
 ### `.svelte` imports under `bun test` need the preloaded svelte plugin
 
 Bun has no built-in `.svelte` loader — without `scripts/svelte-test-plugin.ts` (loaded via `scripts/test-preload.ts`), importing `./Comp.svelte` returns a file-path string and runs zero component code. The plugin compiles `.svelte` files with `generate: "client"`, compiles `.svelte.js` / `.svelte.ts` runes modules with `compileModule`, and redirects `svelte`'s server export condition to the browser runtime so `mount()` works.

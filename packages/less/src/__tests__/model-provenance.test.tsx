@@ -31,6 +31,21 @@ import { buildModelPickerItems, PickerView, resolveActivePickerId } from "../tui
 
 const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Poll a condition instead of trusting a fixed settle (#652). */
+async function waitUntil(
+	ready: () => boolean,
+	describeState: () => string = () => "",
+	timeoutMs = 3000,
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!ready()) {
+		if (Date.now() > deadline) {
+			throw new Error(`waitUntil: condition not met before timeout\n${describeState()}`);
+		}
+		await tick(10);
+	}
+}
+
 // Unmount every rendered tree between tests, including after a failed
 // assertion: a lingering view keeps its live-frame and input subscriptions
 // running and starves the renders of later tests in the same process.
@@ -215,7 +230,7 @@ describe("PickerView model mode", () => {
 
 	it("moves the selection with the mouse wheel in fullscreen", async () => {
 		const onSelect = vi.fn();
-		const { stdin } = render(
+		const { stdin, lastFrame } = render(
 			React.createElement(PickerView, {
 				mode: "model",
 				client: client(),
@@ -223,14 +238,52 @@ describe("PickerView model mode", () => {
 				onCancel: vi.fn(),
 			}),
 		);
-		await tick();
+		// The list (and its wheel subscription) mounts only after the async model
+		// load settles; a wheel tick emitted earlier has no subscriber (#652).
+		await waitUntil(() => (lastFrame() ?? "").includes("› Claude Opus 5.5"));
 		wheel(WHEEL_DOWN);
-		await tick();
+		// Enter selects the row of the last committed render, so wait for the
+		// caret to leave the first item before pressing it.
+		await waitUntil(
+			() => !(lastFrame() ?? "").includes("› Claude Opus 5.5"),
+			() => lastFrame() ?? "",
+		);
 		stdin.write("\r");
-		await tick();
+		await waitUntil(() => onSelect.mock.calls.length > 0);
 		// One wheel tick moves at least one row past the first item.
-		expect(onSelect).toHaveBeenCalled();
 		expect(onSelect.mock.calls[0][0]).not.toBe("claude-opus-5-5");
+	});
+
+	it("selects the wheeled row even when the model load outlasts a fixed settle (#652)", async () => {
+		const onSelect = vi.fn();
+		const slow = {
+			listModels: vi
+				.fn()
+				.mockImplementation(
+					() =>
+						new Promise((resolve) =>
+							setTimeout(() => resolve({ models, default: "claude-opus-5-5" }), 150),
+						),
+				),
+			getRoutingModels: vi.fn().mockResolvedValue({ models: routing }),
+		} as unknown as BoundClient;
+		const { stdin, lastFrame } = render(
+			React.createElement(PickerView, {
+				mode: "model",
+				client: slow,
+				onSelect,
+				onCancel: vi.fn(),
+			}),
+		);
+		await waitUntil(() => (lastFrame() ?? "").includes("› Claude Opus 5.5"));
+		wheel(WHEEL_DOWN);
+		await waitUntil(
+			() => (lastFrame() ?? "").includes("› GLM 5"),
+			() => lastFrame() ?? "",
+		);
+		stdin.write("\r");
+		await waitUntil(() => onSelect.mock.calls.length > 0);
+		expect(onSelect.mock.calls[0][0]).toBe("glm-5");
 	});
 });
 

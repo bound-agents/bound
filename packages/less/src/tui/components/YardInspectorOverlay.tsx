@@ -2,7 +2,7 @@ import type { BoundClient } from "@bound/client";
 import type { Message } from "@bound/shared";
 import { Box, Text, useInput } from "ink";
 import type React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import {
 	isPlainClick,
@@ -212,7 +212,7 @@ export function YardInspectorOverlay({
 	// focused, mirroring the click that opened it (#444).
 	const stateRef = useRef({ detailOpen, maxScroll, count: entries.length, rect, onClose });
 	stateRef.current = { detailOpen, maxScroll, count: entries.length, rect, onClose };
-	useEffect(() => {
+	useLayoutEffect(() => {
 		let press: { x: number; y: number } | null = null;
 		let moved = false;
 		let closed = false;

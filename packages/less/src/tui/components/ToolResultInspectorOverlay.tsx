@@ -1,7 +1,7 @@
 import type { Message } from "@bound/shared";
 import { Box, renderToString, Text, useInput } from "ink";
 import type React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import { isPlainClick, onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
 import { floatingPaneContainsCell, floatingPaneRect } from "../util/fullscreen-layout";
@@ -155,7 +155,7 @@ export function ToolResultInspectorOverlay({
 
 	const stateRef = useRef({ maxScroll, rect, onClose });
 	stateRef.current = { maxScroll, rect, onClose };
-	useEffect(() => {
+	useLayoutEffect(() => {
 		let press: { x: number; y: number } | null = null;
 		let moved = false;
 		let closed = false;

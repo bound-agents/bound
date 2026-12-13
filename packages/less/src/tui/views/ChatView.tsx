@@ -4,7 +4,7 @@ import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
 import { Box, type DOMElement, type Key, Text, useBoxMetrics, useInput, useStdout } from "ink";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
 	applySandboxOverride,
 	describeSandboxOverride,
@@ -1260,7 +1260,7 @@ export function ChatView({
 
 	// Mouse (primary scroll + drag-to-select): reports arrive from the
 	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!active || overlayOpen) return;
 		return onFullscreenMouse(handleMouseEvents);
 	}, [active, overlayOpen, handleMouseEvents]);

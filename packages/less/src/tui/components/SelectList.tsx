@@ -1,6 +1,6 @@
 import { Box, Text, useInput } from "ink";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTerminalSize } from "../hooks/useTerminalSize";
 import { tokens } from "../theme";
 import { onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
@@ -90,7 +90,10 @@ export function SelectList<T>({
 
 	const itemCountRef = useRef(items.length);
 	itemCountRef.current = items.length;
-	useEffect(() => {
+	// Layout effect, not a passive one: the list is visible as soon as it
+	// commits, so the subscription must exist by then or a wheel tick that
+	// lands between paint and the deferred passive-effect flush is dropped (#652).
+	useLayoutEffect(() => {
 		if (!wheel) return;
 		return onFullscreenMouse((events) => {
 			const delta = wheelScrollDelta(events);
