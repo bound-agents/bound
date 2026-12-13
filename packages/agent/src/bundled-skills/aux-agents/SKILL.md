@@ -73,6 +73,15 @@ investigator and overprompted to compensate.
 
 - `aux` action `define` — name, persona, optional `model_hint` and `tools`
   allowlist.
+- **The allowlist scopes session tools too.** From a boundless thread, an
+  aux inherits the client session's tools (`boundless_read`,
+  `boundless_edit`, `boundless_bash`, `boundless_processes`, ...) filtered
+  by the same `tools` list. A read-only list (`boundless_read`,
+  `boundless_search`, `bms_bash`) leaves the identity without a host shell:
+  it can read the checkout but cannot run `ps`, profilers, test runners, or
+  binaries, and its context names the withheld tools. Errands that measure
+  or execute on the host need an identity that lists the shell or has no
+  allowlist. Check the roster's tool lists before dispatching them.
 - **The model rides the identity.** Set `model_hint` from the
   `<stable-context>` block's decision metadata (cluster `role`, context window, max
   output — `heavy` is the most capable class), matched to the role's

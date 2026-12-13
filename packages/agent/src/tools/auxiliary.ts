@@ -63,7 +63,7 @@ const auxSchema = z.object({
 		.array(z.string())
 		.optional()
 		.describe(
-			"Allowlisted tool names — a subset of the toolset where the aux runs. Omit for unrestricted (structural denials still apply). (for define / update)",
+			"Allowlisted tool names — a subset of the toolset where the aux runs. Omit for unrestricted (structural denials still apply). The allowlist also scopes the dispatching client session's tools: an aux invoked from a boundless thread gets `boundless_bash` / `boundless_processes` only if they are listed (or the list is omitted), and its context names any session tools the list withheld. (for define / update)",
 		),
 	model_hint: z
 		.string()

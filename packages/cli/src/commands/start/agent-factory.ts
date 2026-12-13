@@ -218,6 +218,14 @@ function baseToolDefinitions(builtInTools: Map<string, BuiltInTool> | undefined)
 	];
 }
 
+/**
+ * The aux system-prompt note naming session client tools its persona's
+ * allowlist withheld (#663). Exported for tests.
+ */
+export function describeWithheldClientTools(withheld: string[]): string {
+	return `This aux identity's tool allowlist withholds these tools that the dispatching client session offers: ${withheld.map((n) => `\`${n}\``).join(", ")}. They are absent by configuration, not by fault. If the errand needs one (for example a host shell to run commands), report that as a tooling boundary rather than working around it.`;
+}
+
 function resolveMemoryLimits(appContext: AppContext): ToolContext["memoryLimits"] {
 	const result = appContext.optionalConfig.memory;
 	if (!result?.ok || !result.value) return undefined;
@@ -493,6 +501,20 @@ export function createAgentLoopFactory(
 				return scoped.size > 0 ? scoped : undefined;
 			})();
 			const auxClientToolDefs = auxClientTools ? Array.from(auxClientTools.values()) : [];
+			// A persona allowlist also scopes the session's client tools (#663): a
+			// read-only persona dispatched from a boundless thread gets the file
+			// readers but not `boundless_bash`. Name what it withheld so the aux
+			// reports a tooling boundary instead of guessing at a missing shell.
+			const withheldClientTools =
+				parentClientTools && params.allowlistedTools
+					? Array.from(parentClientTools.keys()).filter((name) => !auxClientTools?.has(name))
+					: [];
+			const auxSystemPromptAddition =
+				withheldClientTools.length > 0
+					? [parent.systemPromptAddition, describeWithheldClientTools(withheldClientTools)]
+							.filter((part): part is string => !!part)
+							.join("\n\n")
+					: parent.systemPromptAddition;
 
 			// Fail at dispatch rather than run an errand that cannot do its job
 			// (#295): the parent is attached to a client session, the aux needs
@@ -544,7 +566,7 @@ export function createAgentLoopFactory(
 				...(params.effort !== undefined && { effort: params.effort }),
 				// Preserve the parent surface's complete injected context verbatim —
 				// notably boundless cwd/git/context-file blocks.
-				systemPromptAddition: parent.systemPromptAddition,
+				systemPromptAddition: auxSystemPromptAddition,
 				frozenSessionPrompt: parent.frozenSessionPrompt,
 				// The aux identity replaces the main persona in the stable prefix.
 				personaOverride: params.persona,

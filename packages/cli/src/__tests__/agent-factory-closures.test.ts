@@ -953,6 +953,69 @@ describe("createAgentLoopFactory — aux dispatch needs a bindable client sessio
 		expect(result.rejected).toBeUndefined();
 		expect(result.summary).toContain("researched");
 	}, 30_000);
+
+	it("forwards the parent session's shell and process tools to an unrestricted aux (#663)", async () => {
+		const db = makeDb();
+		const seen: string[][] = [];
+		const backend: LLMBackend = {
+			async *chat(params: ChatParams): AsyncGenerator<StreamChunk> {
+				seen.push((params.tools ?? []).map((t) => t.function.name));
+				yield { type: "text" as const, content: "measured" };
+				yield {
+					type: "done" as const,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 5,
+						cache_write_tokens: null,
+						cache_read_tokens: null,
+						estimated: false,
+					},
+				};
+			},
+			capabilities: () => new TextBackend("").capabilities(),
+		} as LLMBackend;
+		const userId = seedUser(db);
+		const { threadId, agentId } = seedAuxThread(db, userId);
+		const def = (name: string) => ({
+			type: "function" as const,
+			function: { name, description: "", parameters: {} },
+		});
+		const sessionTools = [
+			"boundless_read",
+			"boundless_search",
+			"boundless_read_structure",
+			"boundless_edit",
+			"boundless_bash",
+			"boundless_processes",
+		];
+		const clientTools = new Map(sessionTools.map((name) => [name, def(name)]));
+		const factory = createAgentLoopFactory(
+			makeAppContext(db),
+			makeRouter(backend),
+			undefined,
+			createClusterFs({ db, siteId: "test-site-id" }),
+		);
+		const runner = factory.createAuxLoopRunner({
+			clientTools,
+			connectionId: "conn-1",
+			platform: "boundless",
+		});
+
+		const result = await runner({
+			threadId,
+			agentId,
+			persona: "performance-cartographer",
+			modelHint: "mock-model",
+			allowlistedTools: null,
+			instructions: "profile the daemon",
+			userId,
+			parentThreadId: randomUUID(),
+		});
+
+		expect(result.rejected).toBeUndefined();
+		const turnTools = seen.find((names) => names.length > 0) ?? [];
+		for (const name of sessionTools) expect(turnTools).toContain(name);
+	}, 30_000);
 });
 
 describe("createAgentLoopFactory — Yard aux() from a parent whose session is on another host (#295)", () => {
@@ -1297,5 +1360,149 @@ describe("createAgentLoopFactory — Yard aux() from a parent whose session is o
 				}
 			).n,
 		).toBe(0);
+	}, 60_000);
+});
+
+describe("createAgentLoopFactory — Yard aux() inherits the boundless shell unless the persona allowlist withholds it (#663)", () => {
+	const usage = {
+		input_tokens: 10,
+		output_tokens: 5,
+		cache_write_tokens: null,
+		cache_read_tokens: null,
+		estimated: false,
+	};
+
+	const sessionTools = [
+		"boundless_read",
+		"boundless_search",
+		"boundless_read_structure",
+		"boundless_edit",
+		"boundless_bash",
+		"boundless_processes",
+	];
+	const clientTools = new Map(
+		sessionTools.map((name) => [
+			name,
+			{ type: "function" as const, function: { name, description: name, parameters: {} } },
+		]),
+	);
+
+	/** Parent turn 1 runs the Yard; the aux answers with text; parent turn 2 ends. */
+	class YardAuxBackend implements LLMBackend {
+		mainCalls = 0;
+		auxToolNames: string[] = [];
+		auxSystem = "";
+		constructor(private readonly program: string) {}
+		async *chat(params: ChatParams): AsyncGenerator<StreamChunk> {
+			const names = (params.tools ?? []).map((t) => t.function.name);
+			if (names.length === 0) {
+				yield { type: "text" as const, content: "utility" };
+				yield { type: "done" as const, usage };
+				return;
+			}
+			if (!names.includes("aux")) {
+				this.auxToolNames = names;
+				this.auxSystem = `${params.system ?? ""}\n${JSON.stringify(params.messages)}`;
+				yield { type: "text" as const, content: "aux measured" };
+				yield { type: "done" as const, usage };
+				return;
+			}
+			this.mainCalls++;
+			if (this.mainCalls === 1) {
+				const id = "main_yard_1";
+				yield { type: "tool_use_start" as const, id, name: "yard" };
+				yield {
+					type: "tool_use_args" as const,
+					id,
+					partial_json: JSON.stringify({
+						program: this.program,
+						budget: { timeout_seconds: 20, concurrency: 2 },
+					}),
+				};
+				yield { type: "tool_use_end" as const, id };
+				yield { type: "done" as const, usage };
+				return;
+			}
+			yield { type: "text" as const, content: "parent done" };
+			yield { type: "done" as const, usage };
+		}
+		capabilities() {
+			return {
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				max_context: 8000,
+			};
+		}
+	}
+
+	function seedBoundlessParent(db: Database, userId: string): string {
+		const now = new Date().toISOString();
+		const parentThreadId = randomUUID();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, 'boundless', 'test-site-id', ?, ?, ?, 0)",
+			[parentThreadId, userId, now, now, now],
+		);
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, host_origin, deleted) VALUES (?, ?, 'user', 'profile the daemon', ?, 'test-site-id', 0)",
+			[randomUUID(), parentThreadId, now],
+		);
+		return parentThreadId;
+	}
+
+	async function runYard(program: string): Promise<YardAuxBackend> {
+		const db = makeDb();
+		const backend = new YardAuxBackend(program);
+		const factory = createAgentLoopFactory(
+			makeAppContext(db),
+			makeRouter(backend),
+			undefined,
+			createClusterFs({ db, siteId: "test-site-id" }),
+		);
+		const userId = seedUser(db);
+		const loop = factory({
+			threadId: seedBoundlessParent(db, userId),
+			userId,
+			modelId: "mock-model",
+			clientTools,
+			connectionId: "conn-1",
+			platform: "boundless",
+		} as never);
+		await loop.run();
+		return backend;
+	}
+
+	it("an unrestricted roster persona gets boundless_bash and boundless_processes", async () => {
+		const backend = await runYard(`function* main() {
+			yield tool("aux", { action: "define", name: "cartographer", persona: "measures before claiming" });
+			return yield aux("cartographer", "profile the daemon");
+		}`);
+
+		for (const name of sessionTools) expect(backend.auxToolNames).toContain(name);
+		expect(backend.auxToolNames).toContain("query");
+		expect(backend.auxSystem).not.toContain("withholds these tools");
+	}, 60_000);
+
+	it("a read-only allowlist removes the shell and names what it withheld", async () => {
+		const backend = await runYard(`function* main() {
+			yield tool("aux", { action: "define", name: "reader", persona: "reads only", tools: ["bms_bash", "boundless_read", "boundless_search", "boundless_read_structure"] });
+			return yield aux("reader", "profile the daemon");
+		}`);
+
+		expect(backend.auxToolNames).toContain("boundless_read");
+		expect(backend.auxToolNames).toContain("boundless_search");
+		expect(backend.auxToolNames).toContain("boundless_read_structure");
+		expect(backend.auxToolNames).not.toContain("boundless_bash");
+		expect(backend.auxToolNames).not.toContain("boundless_processes");
+		expect(backend.auxToolNames).not.toContain("query");
+		expect(backend.auxSystem).toContain("withholds these tools");
+		const note = backend.auxSystem.slice(backend.auxSystem.indexOf("withholds these tools"));
+		expect(note).toContain("`boundless_bash`");
+		expect(note).toContain("`boundless_processes`");
+		expect(note).toContain("`boundless_edit`");
+		expect(note).not.toContain("`boundless_read`");
+		expect(note).not.toContain("`boundless_search`");
 	}, 60_000);
 });
