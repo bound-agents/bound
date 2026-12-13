@@ -30,11 +30,13 @@ export interface GuestTreeFs {
 	rm(path: string, opts?: { recursive?: boolean; force?: boolean }): void;
 	list(path?: string): string[];
 	stat(path: string): { type: "file" | "dir" | "symlink"; mode?: number } | undefined;
+	/** Set attributes (here: the mtime a staged file carries over from the ClusterFs). */
+	setattr?(path: string, attr: { atimeMs?: number; mtimeMs?: number }): void;
 }
 
 type Entry =
 	| { kind: "dir"; mode?: number }
-	| { kind: "file"; hash: string; bytes?: Uint8Array; mode?: number }
+	| { kind: "file"; hash: string; bytes?: Uint8Array; mode?: number; mtimeMs?: number }
 	| { kind: "symlink"; target: string };
 
 /** Relative path (leading `/`, root = `/`) → entry signature. */
@@ -79,11 +81,13 @@ async function readHostTree(fs: IFileSystem, root: string): Promise<TreeManifest
 				await walk(childPath);
 			} else if (st.isFile) {
 				const bytes = await fs.readFileBuffer(childAbs);
+				const mtimeMs = st.mtime instanceof Date ? st.mtime.getTime() : Number.NaN;
 				manifest.set(childPath, {
 					kind: "file",
 					hash: hashBytes(bytes),
 					bytes,
 					mode: st.mode & 0o7777,
+					...(Number.isFinite(mtimeMs) ? { mtimeMs } : {}),
 				});
 			}
 		}
@@ -153,9 +157,23 @@ function applyToGuest(guest: GuestTreeFs, before: TreeManifest, diff: TreeDiff):
 				entry.bytes,
 				entry.mode === undefined ? undefined : { mode: entry.mode },
 			);
+			stampGuestMtime(guest, rel, entry.mtimeMs);
 		}
 	}
 	return diff.remove.length + diff.write.filter(([rel]) => rel !== "/").length;
+}
+
+/**
+ * Give a guest file the ClusterFs file's mtime. `MemoryFs.writeFile` stamps
+ * the write time, which would make every staged file look as old as the VM.
+ */
+export function stampGuestMtime(
+	guest: GuestTreeFs,
+	rel: string,
+	mtimeMs: number | undefined,
+): void {
+	if (mtimeMs === undefined || !guest.setattr) return;
+	guest.setattr(rel, { atimeMs: mtimeMs, mtimeMs });
 }
 
 /**

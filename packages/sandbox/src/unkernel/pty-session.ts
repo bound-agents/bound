@@ -39,6 +39,7 @@ import {
 	hashTreeBytes,
 	readGuestTree,
 	stageTreeIntoGuest,
+	stampGuestMtime,
 	type TreeManifest,
 	writeGuestTreeBack,
 } from "./workspace-bridge";
@@ -272,6 +273,8 @@ export async function createUnkernelPtySession(
 			forgetSubtree(rel);
 		}
 		guest.writeFile(rel, bytes);
+		const mtimeMs = st.mtime instanceof Date ? st.mtime.getTime() : Number.NaN;
+		stampGuestMtime(guest, rel, Number.isFinite(mtimeMs) ? mtimeMs : undefined);
 		noteAncestors(rel);
 		synced.set(rel, { kind: "file", hash });
 		return true;

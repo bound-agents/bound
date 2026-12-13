@@ -255,9 +255,24 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
 	return isBinary === 1 ? new Uint8Array(Buffer.from(raw, "base64")) : raw;
 }
 
+/**
+ * Write one `files` row into the VFS and stamp the file's mtime with the row's
+ * `modified_at`, so `ls -l` in a terminal (and anything else reading `stat`)
+ * shows when the file last changed rather than when this host hydrated it.
+ * A `modified_at` that does not parse keeps the write time.
+ */
+async function writeFileRow(
+	fs: MountableFs,
+	row: { path: string; content: string | null; is_binary: number; modified_at: string },
+): Promise<void> {
+	await fs.writeFile(row.path, decodeFileContent(row.content, row.is_binary));
+	const mtime = new Date(row.modified_at);
+	if (Number.isFinite(mtime.getTime())) await fs.utimes(row.path, mtime, mtime);
+}
+
 export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<void> {
 	for (const row of listWorkspaceFiles(db)) {
-		await fs.writeFile(row.path, decodeFileContent(row.content, row.is_binary));
+		await writeFileRow(fs, row);
 	}
 }
 
@@ -285,7 +300,7 @@ export async function rehydrateWorkspaceIncremental(
 ): Promise<string> {
 	const cursor = new Date().toISOString();
 	for (const row of listWorkspaceFilesModifiedSince(db, sinceIso)) {
-		await fs.writeFile(row.path, decodeFileContent(row.content, row.is_binary));
+		await writeFileRow(fs, row);
 	}
 
 	return cursor;

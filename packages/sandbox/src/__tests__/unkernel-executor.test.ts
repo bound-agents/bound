@@ -240,6 +240,24 @@ describe("ClusterFs ↔ guest workspace bridge", () => {
 		expect(await fs.readlink("/home/user/link")).toBe("edit.txt");
 	});
 
+	test("staging and host syncs carry file mtimes into the guest (#675)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const old = new Date("2026-01-02T03:04:05.000Z");
+		await fs.writeFile("/home/user/old.txt", "old");
+		await fs.utimes("/home/user/old.txt", old, old);
+
+		const guest = new MemoryFs();
+		const synced = await stageTreeIntoGuest(fs, "/home/user", guest);
+		expect(guest.stat("/old.txt")?.mtimeMs).toBe(old.getTime());
+
+		const later = new Date("2026-02-03T04:05:06.000Z");
+		await fs.writeFile("/home/user/new.txt", "new");
+		await fs.utimes("/home/user/new.txt", later, later);
+		await syncHostTreeIntoGuest(fs, "/home/user", guest, synced);
+		expect(guest.stat("/new.txt")?.mtimeMs).toBe(later.getTime());
+		expect(guest.stat("/old.txt")?.mtimeMs).toBe(old.getTime());
+	});
+
 	test("a host root that is missing stages and syncs as an empty tree", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const guest = new MemoryFs();

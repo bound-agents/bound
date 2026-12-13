@@ -112,15 +112,15 @@ export function listFilesActiveByCreatedDesc(db: Database): AgentFile[] {
 const workspaceFileRows = () =>
 	queryBuilder
 		.selectFrom("files")
-		.select(["path", "content", "is_binary"])
+		.select(["path", "content", "is_binary", "modified_at"])
 		.where("deleted", "=", 0)
 		.where("path", "not like", "/mnt/%")
 		.$narrowType<{ is_binary: NotNull }>();
 
-/** Active, non-mount files for full workspace hydration. */
+/** Active, non-mount files for full workspace hydration (`modified_at` restores each file's mtime). */
 export function listWorkspaceFiles(
 	db: Database,
-): Array<Pick<AgentFile, "path" | "content" | "is_binary">> {
+): Array<Pick<AgentFile, "path" | "content" | "is_binary" | "modified_at">> {
 	return getAll(db, workspaceFileRows());
 }
 
@@ -128,7 +128,7 @@ export function listWorkspaceFiles(
 export function listWorkspaceFilesModifiedSince(
 	db: Database,
 	sinceIso: string,
-): Array<Pick<AgentFile, "path" | "content" | "is_binary">> {
+): Array<Pick<AgentFile, "path" | "content" | "is_binary" | "modified_at">> {
 	return getAll(db, workspaceFileRows().where("modified_at", ">", sinceIso));
 }
 

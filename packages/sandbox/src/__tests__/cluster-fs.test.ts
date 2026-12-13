@@ -323,6 +323,26 @@ describe("hydrateWorkspace", () => {
 			Buffer.from(await fs.readFileBuffer("/home/user/utf8.txt")).equals(Buffer.from("héllo ✓")),
 		).toBe(true);
 	});
+
+	test("restores each file's mtime from files.modified_at (#675)", async () => {
+		const modifiedAt = "2026-01-02T03:04:05.000Z";
+		insertRow(
+			db,
+			"files",
+			{
+				id: "/home/user/old.txt",
+				path: "/home/user/old.txt",
+				content: "old",
+				deleted: 0,
+				size_bytes: 3,
+				created_at: modifiedAt,
+				modified_at: modifiedAt,
+			},
+			"test-site",
+		);
+		await hydrateWorkspace(fs, db);
+		expect((await fs.stat("/home/user/old.txt")).mtime.toISOString()).toBe(modifiedAt);
+	});
 });
 
 describe("rehydrateWorkspaceIncremental", () => {
@@ -371,6 +391,9 @@ describe("rehydrateWorkspaceIncremental", () => {
 		await rehydrateWorkspaceIncremental(fs, db, cursor);
 
 		expect(await fs.readFile("/home/user/uploads/notes.txt")).toBe("hello after boot");
+		expect((await fs.stat("/home/user/uploads/notes.txt")).mtime.toISOString()).toBe(
+			"2026-06-14T01:00:00.000Z",
+		);
 	});
 
 	test("does NOT restore a file modified at or before the cursor", async () => {
