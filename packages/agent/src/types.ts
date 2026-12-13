@@ -5,6 +5,8 @@ import type { AgentLoopConfig as LoopAgentLoopConfig } from "@bound/loop";
  * bound-specific prompt inputs.
  */
 export interface AgentLoopConfig extends LoopAgentLoopConfig {
+	/** Requester-local correlation for a scheduler wakeup, never sent to the executor. */
+	wakeupMessageId?: string;
 	/**
 	 * Session-frozen prompt bytes declared by the client session (boundless:
 	 * the exact `<git-context>` + `<context-files>` blocks read at attach).
@@ -82,6 +84,8 @@ export interface ToolContext {
 	 * `sync_state` read misidentifies the hub as one of its own spokes.
 	 */
 	topologyRole?: import("./topology.js").TopologyRole;
+	/** Hub identity used by the local rollout reconciler; null means unresolved. */
+	rolloutHubSiteId?: string | null;
 	/**
 	 * #201: auxiliary-agent namespace. NULL (or undefined) = main agent; a
 	 * non-null value scopes all memory reads/writes to the aux identity's

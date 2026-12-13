@@ -496,7 +496,8 @@ describe("createRelayStream$", () => {
 		await done;
 
 		expect(error).toBeDefined();
-		expect(error?.message).toContain("all 1 eligible host(s) timed out");
+		expect(error?.message).toContain(`1 route attempt(s) across 1 distinct host(s) timed out`);
+		expect(error?.message).toContain(_streamId);
 	});
 
 	it("AC1.12: Host returning error propagates error message", async () => {
@@ -534,7 +535,7 @@ describe("createRelayStream$", () => {
 			sourceSiteId: remoteHost,
 			kind: "error",
 			streamId,
-			payload: JSON.stringify({ error: "Model not found" }),
+			payload: JSON.stringify({ error: "Model not found", retriable: false }),
 		});
 
 		eventBus.emit("relay:inbox", { stream_id: streamId, kind: "error" as const });
@@ -762,7 +763,7 @@ describe("createRelayStream$", () => {
 			new Subject<void>(),
 		);
 		await expect(lastValueFrom(stream$, { defaultValue: undefined })).rejects.toThrow(
-			"all 0 eligible host(s) timed out",
+			"no eligible routes",
 		);
 	});
 
@@ -996,26 +997,58 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 		expect(info?.attemptedRouteKeys).toEqual(["site:spoke-1"]);
 	});
 
-	it("records every host consumed by an all-hosts first-token timeout, pre-output", async () => {
+	it("correlates two timed-out routes on one host by distinct stream IDs", async () => {
 		({ db } = createTestDb());
+		const enqueueLogs: unknown[] = [];
+		const logger = {
+			...mockLogger,
+			info: (message: string, fields: unknown) => {
+				if (message === "RELAY_STREAM: request enqueued") enqueueLogs.push(fields);
+			},
+		};
 		const stream$ = createRelayStream$(
-			{ db, eventBus: new TypedEventEmitter(), siteId: "hub", logger: mockLogger },
+			{ db, eventBus: new TypedEventEmitter(), siteId: "hub", logger },
 			payloadFixture as any,
 			[
 				{ ...eligibleHostFixture("spoke-1", "spoke-1.local"), routeId: "spoke-1:p:m" },
-				eligibleHostFixture("spoke-2", "spoke-2.local"),
+				{ ...eligibleHostFixture("spoke-1", "spoke-1.local"), routeId: "spoke-1:q:m" },
 			] as any,
 			new Subject<void>(),
 			undefined,
-			{ perHostTimeoutMs: 1000, firstTokenTimeoutMs: 60, pollIntervalMs: 20 },
+			{
+				perHostTimeoutMs: 1000,
+				firstTokenTimeoutMs: 60,
+				pollIntervalMs: 20,
+				taskId: "task-id",
+				wakeupMessageId: "wakeup-id",
+			},
 		);
 		let error: unknown = null;
 		await lastValueFrom(stream$, { defaultValue: undefined }).catch((err) => {
 			error = err;
 		});
-		expect((error as Error).message).toContain("all 2 eligible host(s) timed out");
+		const streams = db
+			.query<{ stream_id: string }, []>(
+				"SELECT stream_id FROM durable_work WHERE kind = 'inference'",
+			)
+			.all();
+		expect(new Set(streams.map((row) => row.stream_id)).size).toBe(2);
+		expect((error as Error).message).toContain(
+			"2 route attempt(s) across 1 distinct host(s) timed out",
+		);
+		for (const { stream_id } of streams) {
+			expect((error as Error).message).toContain(stream_id);
+			expect(enqueueLogs).toContainEqual(
+				expect.objectContaining({
+					streamId: stream_id,
+					targetSiteId: "spoke-1",
+					taskId: "task-id",
+					wakeupMessageId: "wakeup-id",
+				}),
+			);
+		}
 		expect(getRelayAttemptInfo(error)).toEqual({
-			attemptedRouteKeys: ["spoke-1:p:m", "site:spoke-2"],
+			attemptedRouteKeys: ["spoke-1:p:m", "spoke-1:q:m"],
 			delivered: false,
 			exhausted: true,
 		});
@@ -1062,6 +1095,7 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 		expect(chunks).toEqual([{ type: "text", content: "partial" }]);
 		expect(inferenceRows).toBe(1);
 		expect((error as Error).message).toContain("after streaming output");
+		expect((error as Error).message).toContain(firstStreamId);
 		expect(getRelayAttemptInfo(error)).toEqual({
 			attemptedRouteKeys: ["site:spoke-1"],
 			delivered: true,

@@ -128,7 +128,13 @@
 					{#each view.hosts as host (host.site_id)}
 						<div class="layer">
 							<span class="kicker">{host.host_name}{host.is_hub ? " (hub)" : ""}</span>
-							<span class="val mono">{host.version ?? "?"} · {host.state}</span>
+							<span class="val mono">
+								{host.version ?? "?"} · {host.state}
+								{#if host.waitingOn}
+									· waiting on {view.hosts.find((h) => h.site_id === host.waitingOn)?.host_name ??
+										host.waitingOn}
+								{/if}
+							</span>
 						</div>
 					{/each}
 				</div>

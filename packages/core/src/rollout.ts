@@ -23,8 +23,9 @@ import {
 	releaseHostStatusSchema,
 	releaseStatusKey,
 	releaseTargetSchema,
+	versionsMatch,
 } from "@bound/shared";
-import { insertRow, softDelete, updateRow } from "./change-log";
+import { insertRow, softDelete, updateRow, withTx } from "./change-log";
 import { findLiveAdvisoryByTitle } from "./repositories/advisories";
 import {
 	findClusterConfigKeyByKeyIncludingDeleted,
@@ -96,7 +97,7 @@ export function readRolloutSnapshot(db: Database, hubSiteId?: string | null): Ro
 		halt: readRolloutHalt(db),
 		statuses: listRolloutStatuses(db),
 		hosts: listHostRolloutRows(db),
-		hubSiteId: hubSiteId ?? resolveHubSiteId(db),
+		hubSiteId: hubSiteId === undefined ? resolveHubSiteId(db) : hubSiteId,
 		devMode: getClusterDevMode(db),
 	};
 }
@@ -125,23 +126,32 @@ function softDeleteIfLive(db: Database, key: string, siteId: string): void {
 	}
 }
 
-function clearStatuses(db: Database, siteId: string): void {
+function clearStatuses(db: Database, siteId: string, preserveInFlightVersion?: string): void {
 	for (const row of listClusterConfigEntriesByPrefix(db, RELEASE_STATUS_KEY_PREFIX)) {
+		const status = parseRolloutRecord(releaseHostStatusSchema, row.value);
+		if (status?.state === "upgrading" && versionsMatch(status.version, preserveInFlightVersion))
+			continue;
 		softDelete(db, "cluster_config", row.key, siteId);
 	}
 }
 
 /**
- * Sets the rollout target. Setting (or re-setting) it clears any halt and the
- * per-host statuses, so the rollout restarts from the first unfinished host.
+ * Sets the rollout target, clearing the halt and prior acknowledgements.
+ * Keep same-version attempts in flight: the new daemon may already be running
+ * while the previous launch is still watching for a rollback.
  */
 export function setRolloutTarget(db: Database, target: ReleaseTarget, siteId: string): void {
 	const parsed = releaseTargetSchema.parse(target);
-	db.transaction(() => {
+	withTx(db, () => {
+		const previous = readRolloutTarget(db);
 		upsertClusterConfigValue(db, RELEASE_TARGET_KEY, JSON.stringify(parsed), siteId);
 		softDeleteIfLive(db, RELEASE_HALT_KEY, siteId);
-		clearStatuses(db, siteId);
-	})();
+		clearStatuses(
+			db,
+			siteId,
+			versionsMatch(previous?.version, parsed.version) ? parsed.version : undefined,
+		);
+	});
 }
 
 /** Clears the target, any halt, and every per-host status. */

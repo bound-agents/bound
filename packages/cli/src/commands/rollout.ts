@@ -6,12 +6,14 @@ import type { Database } from "bun:sqlite";
 import {
 	clearRolloutTarget,
 	getSiteId,
+	loadOptionalConfigs,
 	loadRolloutView,
 	resumeRollout,
 	setRolloutTarget,
 } from "@bound/core";
 import { buildReleaseTarget, type ReleaseTarget, type RolloutView } from "@bound/shared";
 import type { CliIO } from "../lib/cli-app.js";
+import { findKeyringHubSiteId } from "./start/relay.js";
 
 export interface RolloutSetArgs {
 	version: string;
@@ -55,14 +57,28 @@ export function formatRolloutView(view: RolloutView): string[] {
 	lines.push("", "Order  State      Host                 Version    Site");
 	for (const [index, host] of view.hosts.entries()) {
 		lines.push(
-			`${String(index + 1).padEnd(6)} ${host.state.padEnd(10)} ${`${host.host_name}${host.is_hub ? " (hub)" : ""}`.padEnd(20)} ${(host.version ?? "-").padEnd(10)} ${host.site_id}`,
+			`${String(index + 1).padEnd(6)} ${host.state.padEnd(10)} ${`${host.host_name}${host.is_hub ? " (hub)" : ""}`.padEnd(20)} ${(host.version ?? "-").padEnd(10)} ${host.site_id}${host.waitingOn ? ` (waiting on ${host.waitingOn})` : ""}`,
 		);
 	}
 	return lines;
 }
 
-export function runRolloutStatus(db: Database, io: CliIO, json: boolean): number {
-	const view = loadRolloutView(db);
+export async function runRolloutStatus(
+	db: Database,
+	io: CliIO,
+	json: boolean,
+	configDir: string,
+): Promise<number> {
+	const { sync, keyring } = await loadOptionalConfigs(configDir);
+	const siteId = getSiteId(db);
+	const hubSiteId = sync?.ok
+		? sync.value.hub
+			? ((keyring?.ok ? findKeyringHubSiteId(keyring.value, sync.value.hub) : undefined) ?? null)
+			: siteId === "unknown"
+				? null
+				: siteId
+		: undefined;
+	const view = loadRolloutView(db, hubSiteId);
 	if (json) io.log(JSON.stringify(view, null, 2));
 	else for (const line of formatRolloutView(view)) io.log(line);
 	return view.halt ? 2 : 0;

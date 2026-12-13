@@ -102,26 +102,29 @@ export function readDurableResponsesByStreamId(
 }
 
 /**
- * All pending durable REQUEST rows of `kind` targeted at self for `streamId`,
- * oldest first. Multipart inference rides `inference_part` request rows keyed by
- * `stream_id = request_id`; {@link readDurableResponsesByStreamId} filters
- * {@link RELAY_RESPONSE_KINDS} and physically cannot see request kinds, so
- * `handleInferencePart` reassembles the split payload through this reader. The
- * caller passes the concrete request kind (`inference_part`) so a response row
- * sharing the same `stream_id` is never mistaken for a part.
+ * Durable REQUEST rows of `kind` targeted at self for `streamId`, oldest first.
+ * The multipart assembler opts into consumed rows: an incomplete fragment is
+ * acknowledged but its bytes remain staged until the full set arrives. Those
+ * rows are assembly inputs only; the remaining live siblings still fence launch.
+ * Response rows are never included.
  */
 export function readDurablePartsByStreamId(
 	db: Database,
 	streamId: string,
 	ownSiteId: string,
 	kind: string,
+	includeStagedParts = false,
 ): DurableWorkRow[] {
 	return getAll(
 		db,
 		fullDurableWorkRows()
 			.where("stream_id", "=", streamId)
 			.where("target_site_id", "in", [ownSiteId, LOCAL_WORK_TARGET])
-			.where("claim_state", "in", ["pending", "processing"])
+			.where(
+				"claim_state",
+				"in",
+				includeStagedParts ? ["pending", "processing", "consumed"] : ["pending", "processing"],
+			)
 			.where("kind", "=", kind)
 			.orderBy("created_at", "asc"),
 	);

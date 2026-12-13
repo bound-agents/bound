@@ -1,7 +1,13 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { applySchema, loadRolloutView, setClusterDevMode } from "@bound/core";
-import type { DaemonControl, DaemonControlResult } from "@bound/shared";
+import {
+	applySchema,
+	insertRow,
+	loadRolloutView,
+	setClusterDevMode,
+	setRolloutTarget,
+} from "@bound/core";
+import { buildReleaseTarget, type DaemonControl, type DaemonControlResult } from "@bound/shared";
 import type { ToolContext } from "../../types.js";
 import { createDaemonTool } from "../daemon.js";
 
@@ -135,6 +141,52 @@ describe("daemon tool (#532)", () => {
 			const result = await createDaemonTool(ctx).execute({ action: "rollout_status" });
 			expect(JSON.parse(result as string)).toMatchObject({ target: null, dev_mode: false });
 			db.close();
+		});
+
+		it("shows a URL-configured hub first on a spoke, with the blocking site (#657)", async () => {
+			using db = new Database(":memory:");
+			applySchema(db);
+			const now = new Date();
+			const hubSiteId = "site-z";
+			insertRow(
+				db,
+				"cluster_config",
+				{
+					key: "cluster_hub",
+					value: "https://hub.example.test",
+					modified_at: now.toISOString(),
+				},
+				"site-a",
+			);
+			for (const [site_id, host_name, version] of [
+				[hubSiteId, "renamed-hub", "0.0.302"],
+				["site-a", "release-spoke", "0.0.302"],
+				["site-b", "dev-spoke", "dev"],
+			]) {
+				insertRow(
+					db,
+					"hosts",
+					{ site_id, host_name, version, modified_at: now.toISOString() },
+					"site-a",
+				);
+			}
+			setRolloutTarget(
+				db,
+				buildReleaseTarget({ version: "0.0.303", hubFirst: true }, now),
+				"site-a",
+			);
+			const result = await createDaemonTool({
+				...ctxWith(),
+				db,
+				siteId: "site-a",
+				topologyRole: "spoke",
+				rolloutHubSiteId: hubSiteId,
+			}).execute({ action: "rollout_status" });
+			expect(JSON.parse(result as string).hosts).toMatchObject([
+				{ site_id: hubSiteId, is_hub: true, state: "pending" },
+				{ site_id: "site-a", is_hub: false, waitingOn: hubSiteId },
+				{ site_id: "site-b", is_hub: false, state: "skipped" },
+			]);
 		});
 
 		it("refuses mutations while cluster dev-mode is off", async () => {

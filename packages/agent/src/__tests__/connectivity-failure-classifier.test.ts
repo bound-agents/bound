@@ -14,8 +14,9 @@ describe("isConnectivityFailure (#67)", () => {
 			'Model "opus" not available on any remote host',
 			// relay-router.ts:90 — tool can't resolve to any reachable remote host
 			'Tool "github" not available on any remote host',
-			// relay-stream$.ts:291 — relay inference timed out across all hosts
+			// Relay inference exhausted its route attempts.
 			"Remote inference failed: all 2 eligible host(s) timed out",
+			"Remote inference failed: 2 route attempt(s) across 1 distinct host(s) timed out (streams: stream-1, stream-2)",
 			// raw network failures surfaced by direct cloud (Bedrock/Anthropic) calls
 			"fetch failed",
 			"getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com",

@@ -65,7 +65,9 @@ function runRolloutAction(
 	action: RolloutAction,
 	args: { version?: string; hub_first?: boolean; hub_only?: boolean },
 ): string {
-	if (action === "rollout_status") return JSON.stringify(loadRolloutView(ctx.db), null, 2);
+	if (action === "rollout_status") {
+		return JSON.stringify(loadRolloutView(ctx.db, ctx.rolloutHubSiteId), null, 2);
+	}
 	if (!getClusterDevMode(ctx.db)) {
 		return "Error: cluster dev-mode is off; an operator must enable it (web UI: Network > Rollout) before an agent can change the rollout";
 	}

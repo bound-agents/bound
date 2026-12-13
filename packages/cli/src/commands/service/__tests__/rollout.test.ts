@@ -300,6 +300,51 @@ describe("staged rollout across a three-host cluster", () => {
 		expect(await reconcileRolloutOnce(spokeB.deps)).toEqual({ action: "launched", version: NEW });
 	});
 
+	it("expands a same-version hub-only rollout without rebooting the already-current hub (#657)", async () => {
+		setRolloutTarget(db, target({ hub_only: true }), hub.siteId);
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		const boot = readRolloutSnapshot(db).hosts.find(
+			(host) => host.site_id === hub.siteId,
+		)?.online_at;
+		clock.ms += 60_000;
+		setRolloutTarget(
+			db,
+			target({ hub_first: true, set_at: new Date(clock.ms).toISOString() }),
+			hub.siteId,
+		);
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({
+			action: "waiting",
+			waitingOn: hub.siteId,
+		});
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+		expect(hub.launches).toEqual([NEW]);
+		expect(
+			readRolloutSnapshot(db).hosts.find((host) => host.site_id === hub.siteId)?.online_at,
+		).toBe(boot);
+	});
+
+	it("preserves a pending stability watch when expanding a same-version target", async () => {
+		hub.autoSettle = false;
+		setRolloutTarget(db, target({ hub_only: true }), hub.siteId);
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("launched");
+		clock.ms += 1000;
+		setRolloutTarget(
+			db,
+			target({ hub_first: true, set_at: new Date(clock.ms).toISOString() }),
+			hub.siteId,
+		);
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgrading");
+		expect(await reconcileRolloutOnce(spokeA.deps)).toEqual({
+			action: "waiting",
+			waitingOn: hub.siteId,
+		});
+		hub.settle(true);
+		expect((await reconcileRolloutOnce(hub.deps)).action).toBe("upgraded");
+		expect((await reconcileRolloutOnce(spokeA.deps)).action).toBe("launched");
+	});
+
 	it("holds the next host through the prior host's stability watch, then halts when it rolls back", async () => {
 		setRolloutTarget(db, target(), "site-hub");
 		spokeA.autoSettle = false;

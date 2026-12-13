@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, haltRollout, readRolloutSnapshot } from "@bound/core";
+import { applySchema, haltRollout, insertRow, readRolloutSnapshot } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { type CliIO, main } from "../boundctl-main";
 import { buildRolloutTarget, formatRolloutView } from "../commands/rollout";
@@ -58,6 +58,46 @@ describe("boundctl rollout (#344)", () => {
 		db = open();
 		expect(readRolloutSnapshot(db).target).toBeNull();
 		db.close();
+	});
+
+	it("reports the configured hub and blocker from a spoke", async () => {
+		const hub = "site-z";
+		const hubUrl = "https://hub.example.test";
+		writeFileSync(
+			join(dataDir, "config.json"),
+			JSON.stringify({
+				sync: { hub: hubUrl },
+				keyring: {
+					hosts: { [hub]: { url: `${hubUrl}/`, public_keys: { "ml-dsa-87": "bWxkc2E=" } } },
+				},
+			}),
+		);
+		using db = open();
+		for (const siteId of [SITE_ID, hub]) {
+			insertRow(
+				db,
+				"hosts",
+				{
+					site_id: siteId,
+					host_name: siteId,
+					version: "0.0.279",
+					modified_at: new Date().toISOString(),
+				},
+				SITE_ID,
+			);
+		}
+		expect(
+			await main(
+				["rollout", "set", "0.0.280", "--hub-first", "--data-dir", dataDir],
+				captureIO().io,
+			),
+		).toBe(0);
+		const status = captureIO();
+		expect(
+			await main(["rollout", "status", "--config-dir", dataDir, "--data-dir", dataDir], status.io),
+		).toBe(0);
+		expect(status.logs[5]).toContain(`${hub} (hub)`);
+		expect(status.logs[6]).toContain(`waiting on ${hub}`);
 	});
 
 	it("exits 2 on status while halted and resume lifts the halt", async () => {

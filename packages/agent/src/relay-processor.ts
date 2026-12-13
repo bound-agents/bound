@@ -828,7 +828,10 @@ export class RelayProcessor {
 			// missing it is malformed producer input, not an infrastructure failure —
 			// token-fenced dead-letter it immediately (workspool-redrivable after a
 			// producer fix) rather than consuming it responseless or cycling forever.
-			const writesResponse = relayKind.dispatch === "sync";
+			const writesResponse =
+				relayKind.dispatch === "sync" ||
+				claimed.kind === "inference" ||
+				claimed.kind === "inference_part";
 			if (writesResponse && !claimed.source_site) {
 				deadLetterClaimedDurableWork(
 					this.db,
@@ -839,6 +842,7 @@ export class RelayProcessor {
 				this.logger.warn("Dead-lettered durable relay row missing source_site", {
 					durableWorkId: claimed.id,
 					kind: claimed.kind,
+					streamId: claimed.stream_id,
 				});
 				continue;
 			}
@@ -872,18 +876,15 @@ export class RelayProcessor {
 				} finally {
 					this.inflightPartClaimTokens.delete(claimed.id);
 				}
-				// A multipart reassembly that ABORTED on
-				// concurrent-claim contention already released this part back to `pending`
-				// (handleInferencePart, so the full set stays recoverable). Acking it here
-				// would flip that just-released row to `consumed`, permanently shortening the
-				// set. Skip the ack for a released part; the release is its terminal disposition
-				// for this tick.
+				// On multipart claim contention the handler releases this part for a later
+				// tick. Leave it pending so a later claimant can finish the atomic consume.
 				if (this.releasedPartIds.delete(claimed.id)) {
 					continue;
 				}
 				if (
 					!claimed.claim_token ||
-					!acknowledgeDurableWork(this.db, claimed.id, claimed.claim_token)
+					(!acknowledgeDurableWork(this.db, claimed.id, claimed.claim_token) &&
+						claimed.kind !== "inference_part")
 				) {
 					this.logger.warn("Lost durable relay claim before acknowledgement", {
 						durableWorkId: claimed.id,
@@ -901,6 +902,7 @@ export class RelayProcessor {
 					this.logger.error("Durable relay row unroutable; dead-lettering", {
 						durableWorkId: claimed.id,
 						kind: claimed.kind,
+						streamId: claimed.stream_id,
 						targetSiteId: error.targetSiteId,
 						reason: error.reason,
 					});
@@ -919,6 +921,7 @@ export class RelayProcessor {
 				this.logger.error("Durable relay processing failed before dispatch completion", {
 					error,
 					durableWorkId: claimed.id,
+					streamId: claimed.stream_id,
 				});
 				if (claimed.attempt_count >= DURABLE_RELAY_MAX_ATTEMPTS) {
 					deadLetterClaimedDurableWork(
@@ -983,7 +986,13 @@ export class RelayProcessor {
 			// Step 2: Check expiry (AC9.2)
 			const now = new Date();
 			if (new Date(entry.expires_at) < now) {
-				// Discarded without execution; the durable lane acks the consumed row.
+				// Expiry keeps its no-response semantics; log the last observable stage.
+				if (entry.kind === "inference" || entry.kind === "inference_part") {
+					this.logger.debug("[relay] Inference request expired before dispatch", {
+						streamId: entry.stream_id,
+						requestId: entry.ref_id ?? entry.id,
+					});
+				}
 				return;
 			}
 
@@ -1025,8 +1034,10 @@ export class RelayProcessor {
 				// PayloadParseError: handler already wrote error response and marked
 				// processed — just record metrics and return.
 				if (executionError instanceof PayloadParseError) {
+					receiveSpan.setStatus({ code: SpanStatusCode.ERROR });
 					return;
 				}
+				if (executionError instanceof RelayResponseRoutingError) throw executionError;
 				// Step 5b: Handle execution errors
 				receiveSpan.recordException(
 					executionError instanceof Error ? executionError : new Error(String(executionError)),
@@ -1140,59 +1151,76 @@ export class RelayProcessor {
 	private async handleInference(entry: RelayInboxEntry): Promise<null> {
 		const payloadResult = parseJsonSafe(inferenceRequestPayloadSchema, entry.payload, entry.kind);
 		if (!payloadResult.ok) {
-			this.logger.error("Invalid relay payload", {
-				kind: entry.kind,
-				error: payloadResult.error,
-				entryId: entry.id,
-			});
-			this.writeResponse(
-				entry,
-				"error",
-				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
-			);
-			throw new PayloadParseError();
+			return this.rejectInferenceRequest(entry, "Invalid inference request payload");
 		}
-		// PRE-FLIGHT the response route before acking/executing.
-		// executeInference is fire-and-forget (below): once it launches, the durable lane
-		// acks this request row. If a later stream write throws RelayResponseRoutingError it
-		// lands in the .catch logger, NEVER the typed dead-letter catch in
-		// processPendingDurableWork — a silent-consume path. Catch the deterministic
-		// capability-gap class HERE, synchronously, before the row is consumed: if the
-		// response target (entry.source_site_id) is a peer that does not advertise
-		// work_spool_capable, throw so the typed catch dead-letters the request BEFORE
-		// execution. A self-targeted (loopback) response never rides the capability gate, so
-		// it is exempt — mirroring routeRelayResponse's own selfTargeted short-circuit. This
-		// cannot catch a capability flip AFTER pre-flight (mid-stream); that residual is
-		// handled by executeInference surfacing a structured logger.error (see below).
-		const responseTarget = entry.source_site_id;
-		if (responseTarget && responseTarget !== this.siteId) {
-			const routable = shouldRouteRelayDurable(this.db, {
-				targetSiteId: responseTarget,
-				localSiteId: this.siteId,
-				topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
-			});
-			if (!routable) {
-				throw new RelayResponseRoutingError(
-					responseTarget,
-					`inference response target ${responseTarget} does not advertise work_spool_capable; no legacy fallback after release N+1 (stale hosts snapshot or version-skewed peer)`,
-				);
-			}
-		}
+		this.requireInferenceResponseRoute(entry.source_site_id);
+		this.logger.debug("[relay] Inference request validated", {
+			streamId: entry.stream_id,
+			requestId: entry.id,
+			sourceSiteId: entry.source_site_id,
+		});
 		this.executeInference(entry, payloadResult.value as InferenceRequestPayload).catch((err) => {
-			this.logger.error("executeInference failed", { error: err, entryId: entry.id });
+			this.logger.error("executeInference failed", {
+				errorClass: err instanceof Error ? err.name : "unknown",
+				entryId: entry.id,
+				streamId: entry.stream_id,
+			});
 		});
 		return null;
 	}
 
+	// If the return path cannot carry even an error, leave this request in the
+	// durable lane's correlated dead letter instead of consuming it silently.
+	private requireInferenceResponseRoute(targetSiteId: string): void {
+		if (targetSiteId === this.siteId) return;
+		if (
+			!shouldRouteRelayDurable(this.db, {
+				targetSiteId,
+				localSiteId: this.siteId,
+				topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
+			})
+		) {
+			throw new RelayResponseRoutingError(
+				targetSiteId,
+				`inference response target ${targetSiteId} does not advertise work_spool_capable; no legacy fallback after release N+1 (stale hosts snapshot or version-skewed peer)`,
+			);
+		}
+	}
+
+	private rejectInferenceRequest(entry: RelayInboxEntry, reason: string): never {
+		this.logger.warn("[relay] Inference rejected before execution", {
+			kind: entry.kind,
+			streamId: entry.stream_id,
+			requestId: entry.id,
+			sourceSiteId: entry.source_site_id,
+			reason,
+		});
+		this.writeResponse(
+			entry,
+			"error",
+			JSON.stringify({
+				error: `${reason}${entry.stream_id ? ` (stream ${entry.stream_id})` : ""}`,
+				retriable: false,
+			} satisfies ErrorPayload),
+		);
+		throw new PayloadParseError();
+	}
+
 	private async handleInferencePart(entry: RelayInboxEntry): Promise<null> {
+		// Use the logical request ID for a rejection as well as a successful reassembly.
+		// Siblings reporting the same failure dedup at the response fence.
+		const request = { ...entry, id: entry.ref_id ?? entry.id };
 		const parsed = parseJsonSafe(inferenceRequestPartPayloadSchema, entry.payload, entry.kind);
 		if (!parsed.ok || !entry.ref_id) {
-			throw new Error(
-				`Invalid multipart inference payload: ${parsed.ok ? "missing ref_id" : parsed.error}`,
+			return this.rejectInferenceRequest(
+				request,
+				"Invalid multipart inference payload or missing ref_id",
 			);
 		}
 		const part = parsed.value as InferenceRequestPart;
-		if (part.request_id !== entry.ref_id) throw new Error("Multipart request_id/ref_id mismatch");
+		if (part.request_id !== entry.ref_id) {
+			return this.rejectInferenceRequest(request, "Multipart request_id/ref_id mismatch");
+		}
 		if (this.completedInferenceParts.has(part.request_id)) return null;
 
 		// Multipart inference rides the durable spool: the parts are durable_work
@@ -1201,73 +1229,52 @@ export class RelayProcessor {
 		// stream_id through a request-kind reader — readDurableResponsesByStreamId
 		// filters RELAY_RESPONSE_KINDS and can never see request rows. Assemble in
 		// receive order.
-		if (!entry.stream_id) throw new Error("Multipart inference part missing stream_id");
+		if (!entry.stream_id)
+			return this.rejectInferenceRequest(request, "Multipart inference part missing stream_id");
+		// A part can arrive on its own and be acknowledged before siblings land.
+		// Read those staged bytes back, without trying to claim or consume them again.
 		const rows = readDurablePartsByStreamId(
 			this.db,
 			entry.stream_id,
 			this.siteId,
 			"inference_part",
-		).map(
-			(row) =>
-				({
-					id: row.id,
-					source_site_id: row.source_site ?? entry.source_site_id,
-					kind: row.kind,
-					ref_id: row.ref_id,
-					idempotency_key: row.idempotency_key,
-					stream_id: row.stream_id,
-					payload: row.payload,
-					expires_at: row.expires_at ?? entry.expires_at,
-					received_at: row.received_at ?? "",
-					processed: 0,
-					trace_context: null,
-				}) as RelayInboxEntry,
+			true,
 		);
 		const assembler = new InferenceRequestPartAssembler();
 		let serialized: string | null = null;
 		for (const row of rows) {
 			if (
-				row.source_site_id !== entry.source_site_id ||
-				row.stream_id !== entry.stream_id ||
+				row.source_site !== entry.source_site_id ||
+				row.ref_id !== part.request_id ||
 				row.expires_at !== entry.expires_at
 			) {
-				throw new Error("Conflicting multipart inference request envelope");
+				return this.rejectInferenceRequest(
+					request,
+					"Conflicting multipart inference request envelope",
+				);
 			}
 			const rowPart = parseJsonSafe(inferenceRequestPartPayloadSchema, row.payload, row.kind);
-			if (!rowPart.ok) throw new Error(`Invalid multipart inference payload: ${rowPart.error}`);
-			const completed = assembler.add(rowPart.value as InferenceRequestPart);
-			if (completed !== null) serialized = completed;
+			if (!rowPart.ok || rowPart.value.request_id !== part.request_id) {
+				return this.rejectInferenceRequest(request, "Invalid multipart inference payload");
+			}
+			try {
+				const completed = assembler.add(rowPart.value);
+				if (completed !== null) serialized = completed;
+			} catch {
+				return this.rejectInferenceRequest(request, "Invalid multipart inference assembly");
+			}
 		}
-		if (serialized === null) return null;
-		if (this.pendingCancels.delete(part.request_id)) return null;
+		if (serialized === null || this.pendingCancels.has(part.request_id)) return null;
+		this.requireInferenceResponseRoute(entry.source_site_id);
 
-		// Consume ALL sibling part rows atomically BEFORE
-		// launching inference (claim-all-then-execute). This inverts the deliver-before-ack
-		// principle the RESPONSE path uses, and deliberately so: parts are REQUEST
-		// fragments, and the deliverable is the LAUNCHED INFERENCE, not the row content.
-		// For a response the row content IS the deliverable, so it must be delivered before
-		// the row is retired; for request parts the crash-recovery story is the requester's
-		// timeout+retry (the pre-existing at-least-once contract, response-side idempotency
-		// via `response:<requestId>` fences a duplicate response row), NOT part replay. If
-		// we consumed parts one-by-one AFTER launching (the old behavior), a crash between
-		// launch and the last sibling's ack left the full part set recoverable → boot
-		// recovery re-pends → the in-process completedInferenceParts Set is empty → the
-		// backend runs the logical request TWICE. Consuming every sibling in one
-		// transaction before launch means a crash after consumption leaves NO recoverable
-		// part rows, so recovery cannot re-assemble or re-execute. The (kind,idempotency_key)
-		// fence only blocks duplicate row INSERTION, never duplicate execution — this does.
-		const allIds = rows.map((r) => r.id);
-		const consumed = this.consumeInferenceParts(allIds);
+		// Consume the remaining live fragments atomically before launch. A restart
+		// can reread staged bytes but cannot launch once no live fragment remains.
+		const allIds = rows.filter((row) => row.claim_state !== "consumed").map((row) => row.id);
+		const target = rows.find((row) => row.id === entry.id)?.target_site_id ?? this.siteId;
+		const consumed = this.consumeInferenceParts(allIds, target);
 		if (!consumed) {
-			// A concurrent claimant (another tick / a peer / boot recovery) took a sibling
-			// before we could retire the whole set. The atomic claim-and-consume rolled back
-			// entirely: nothing was claimed, nothing consumed. Abandon this reassembly rather
-			// than double-launch. The current part is still `processing` under the lane's
-			// token; if we let the lane ack it (the normal post-dispatch path) the part set
-			// would be permanently one short and no future reassembly could complete. Release
-			// the current part back to `pending` and record its id so the lane skips its ack —
-			// the whole set stays recoverable for a later tick once the contended sibling is
-			// freed. The winning path owns whatever it claimed and launches exactly once.
+			// Leave this fragment claimable if another owner held a sibling. The
+			// winning claimant must consume all remaining live fragments before launch.
 			const currentToken = this.inflightPartClaimTokens.get(entry.id);
 			if (currentToken) {
 				releaseDurableWorkClaim(this.db, entry.id, currentToken);
@@ -1290,20 +1297,11 @@ export class RelayProcessor {
 	}
 
 	/**
-	 * Retire every sibling `inference_part` row for a completed multipart request in a
-	 * SINGLE transaction. The currently-claimed part already
-	 * sits in `processing` under the durable lane's own claim token (passed in via
-	 * `preClaimed`); its siblings are `pending`. `claimAndConsumeDurableWorkByIds` claims
-	 * the pending siblings by id AND flips the whole set — the current part included — to
-	 * `consumed`, all inside one `BEGIN IMMEDIATE`, so neither a crash NOR a concurrent
-	 * claimant can leave a partial set: on ANY shortfall (a sibling was claimed away) the
-	 * whole transaction rolls back — nothing claimed, nothing consumed — and this returns
-	 * false. Round-3 split the claim and the ack across two transactions, so a shortfall
-	 * rollback undid only the acks and left the freshly-committed sibling claims stranded
-	 * `processing`; folding both phases into the repository's single transaction closes
-	 * that window.
+	 * Consume the remaining live fragments in one transaction. The current
+	 * fragment already has a claim token; claim the pending siblings and fence
+	 * every acknowledgement. On contention, roll back the whole set.
 	 */
-	private consumeInferenceParts(allIds: readonly string[]): boolean {
+	private consumeInferenceParts(allIds: readonly string[], target: string): boolean {
 		if (allIds.length === 0) return false;
 		// The current part is already `processing` under a token the durable lane exposed via
 		// inflightPartClaimTokens; hand it in as pre-claimed so the repository consumes it
@@ -1313,7 +1311,7 @@ export class RelayProcessor {
 		for (const [id, token] of this.inflightPartClaimTokens) {
 			if (allIds.includes(id)) preClaimed.set(id, token);
 		}
-		return claimAndConsumeDurableWorkByIds(this.db, allIds, this.siteId, preClaimed);
+		return claimAndConsumeDurableWorkByIds(this.db, allIds, target, preClaimed);
 	}
 
 	private async handleIntake(entry: RelayInboxEntry): Promise<null> {
@@ -2728,6 +2726,11 @@ export class RelayProcessor {
 			parentContext,
 		);
 		try {
+			this.logger.info("[relay] Inference started", {
+				streamId,
+				requestId: entry.id,
+				sourceSiteId: entry.source_site_id,
+			});
 			const result = await decide({
 				threadId: payload.threadId ?? `legacy-relay-${streamId}`,
 				state: decision.state,
@@ -2810,13 +2813,6 @@ export class RelayProcessor {
 		entry: RelayInboxEntry,
 		payload: InferenceRequestPayload,
 	): Promise<void> {
-		this.logger.info("[relay] Inference started", {
-			model: payload.model,
-			source: entry.source_site_id,
-			streamId: entry.stream_id,
-			segmentCount: payload.segments?.length ?? 0,
-			hasTools: !!payload.tools?.length,
-		});
 		const FLUSH_INTERVAL_MS = 200;
 		const FLUSH_BUFFER_BYTES = 4096;
 
@@ -2889,12 +2885,16 @@ export class RelayProcessor {
 		let messages: ReturnType<typeof resolveSegments>;
 		try {
 			messages = resolveSegments(payload.segments, this.db, payload.nowMs);
-		} catch (err) {
+		} catch {
+			this.logger.warn("[relay] Failed to resolve inference context segments", {
+				streamId,
+				requestId: entry.id,
+			});
 			this.writeResponse(
 				entry,
 				"error",
 				JSON.stringify({
-					error: `Failed to resolve context segments: ${err instanceof Error ? err.message : String(err)}`,
+					error: `Failed to resolve context segments (stream ${streamId})`,
 					// Retriable: a range row may simply not have synced yet on this
 					// consumer. By construction (last_confirmed gate) this should not
 					// happen, but if it does, a retry after sync converges can succeed.
@@ -3013,6 +3013,11 @@ export class RelayProcessor {
 			// provider-defined model maximum.
 			const localMaxOutputTokens = this.modelRouter.getMaxOutputTokens(resolvedModelId);
 			const effectiveMaxTokens = clampMaxOutputTokens(payload.max_tokens, localMaxOutputTokens);
+			this.logger.info("[relay] Inference started", {
+				streamId,
+				requestId: entry.id,
+				sourceSiteId: entry.source_site_id,
+			});
 			const chatStream = backend.chat({
 				// Compatibility-only fallback for requests spooled before threadId existed.
 				// New producers always preserve the originating Bound thread exactly.

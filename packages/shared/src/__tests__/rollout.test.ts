@@ -85,31 +85,27 @@ describe("evaluateRolloutStep", () => {
 		});
 	});
 
-	it("needs the prior host's version AND an online_at at or after set_at", () => {
-		const staleOnline = hosts.map((h) =>
-			h.site_id === "site-a" ? { ...h, version: "v0.0.280", online_at: BEFORE } : h,
-		);
-		expect(
-			evaluateRolloutStep({
-				...base,
-				statuses: upgradedA,
-				hosts: staleOnline,
-				target: target(),
-				siteId: "site-c",
-			}).eligible,
-		).toBe(false);
-		const fresh = hosts.map((h) =>
-			h.site_id === "site-a" ? { ...h, version: "v0.0.280", online_at: AFTER } : h,
-		);
-		expect(
-			evaluateRolloutStep({
-				...base,
-				statuses: upgradedA,
-				hosts: fresh,
-				target: target(),
-				siteId: "site-c",
-			}),
-		).toEqual({ eligible: true });
+	it("requires a matching host version and a fresh acknowledgement, not a fresh boot", () => {
+		const next = {
+			...base,
+			target: target(),
+			siteId: "site-c",
+			hosts: hosts.map((h) => (h.site_id === "site-a" ? { ...h, version: "v0.0.280" } : h)),
+		};
+		expect(evaluateRolloutStep({ ...next, statuses: upgradedA })).toEqual({ eligible: true });
+		for (const input of [
+			{ ...next, hosts, statuses: upgradedA },
+			{ ...next, statuses: upgradedA.map((s) => ({ ...s, at: BEFORE })) },
+			{ ...next, statuses: upgradedA.map((s) => ({ ...s, at: "invalid" })) },
+		]) {
+			expect(evaluateRolloutStep(input)).toEqual({
+				eligible: false,
+				reason: "waiting",
+				waitingOn: "site-a",
+			});
+			expect(computeRolloutView(input).hosts[0]?.state).toBe("pending");
+			expect(computeRolloutView(input).hosts[1]?.waitingOn).toBe("site-a");
+		}
 	});
 
 	it("holds the next host while the prior host runs the target but has not reported upgraded", () => {
@@ -188,6 +184,48 @@ describe("evaluateRolloutStep", () => {
 		expect(
 			evaluateRolloutStep({ ...base, hosts: mixedHosts, target: target(), siteId: "site-c" }),
 		).toEqual({ eligible: true });
+	});
+
+	it("does not start spokes when a hub-first target has no known hub row", () => {
+		for (const hubSiteId of [null, "not-synced-yet"]) {
+			const input = { ...base, hubSiteId, target: target({ hub_first: true }), siteId: "site-a" };
+			expect(evaluateRolloutStep(input)).toEqual({
+				eligible: false,
+				reason: "waiting",
+				...(hubSiteId !== null && { waitingOn: hubSiteId }),
+			});
+			expect(computeRolloutView(input).hosts[0]?.waitingOn).toBe(hubSiteId ?? undefined);
+		}
+	});
+
+	it("trusts the running version over a stale dev row when evaluating the local host", () => {
+		const staleDev = hosts.map((h) => (h.site_id === "site-a" ? { ...h, version: "dev" } : h));
+		expect(
+			evaluateRolloutStep({ ...base, hosts: staleDev, target: target(), siteId: "site-a" }),
+		).toEqual({
+			eligible: true,
+		});
+		expect(
+			evaluateRolloutStep({ ...base, localVersion: "dev", target: target(), siteId: "site-a" }),
+		).toEqual({
+			eligible: false,
+			reason: "skipped",
+		});
+	});
+
+	it("does not skip a release host based on a dev opt-out", () => {
+		const input = {
+			...base,
+			devMode: true,
+			target: target(),
+			statuses: upgradedA.map((s) => ({ ...s, state: "skipped" as const })),
+		};
+		expect(evaluateRolloutStep({ ...input, siteId: "site-c" })).toEqual({
+			eligible: false,
+			reason: "waiting",
+			waitingOn: "site-a",
+		});
+		expect(computeRolloutView(input).hosts[0]?.state).toBe("pending");
 	});
 
 	it("skips all spokes and lets the hub upgrade immediately under hub_only", () => {

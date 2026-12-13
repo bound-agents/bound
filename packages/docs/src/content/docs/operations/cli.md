@@ -809,7 +809,7 @@ fields are not mutable through this command.
 ### Roll out a release across the cluster
 
 ```text
-boundctl rollout status [--json] [--data-dir DIR]
+boundctl rollout status [--json] [--config-dir DIR] [--data-dir DIR]
 boundctl rollout set <version> [--hub-first] [--hub-only] [--artifact-url-template URL] [--sha256sums-url URL]
     [--sha256sums-sig-url URL --signing-public-key KEY] [--repo OWNER/REPO] [--data-dir DIR]
 boundctl rollout resume [--data-dir DIR]
@@ -828,14 +828,15 @@ order: spokes in lexical host-ID order, then the hub.
 | `--sha256sums-url URL` | `SHA256SUMS` location for `--artifact-url-template` |
 | `--sha256sums-sig-url URL`, `--signing-public-key KEY` | Verify an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest |
 | `--data-dir DIR` | Use a data directory other than `data/` |
+| `--config-dir DIR` | Read topology for `status` from a config directory other than `config/` |
 
 A host whose upgrade fails halts the rollout cluster-wide and files a `rollout` advisory. No later
 host starts while the halt is live.
 
 | Command | Effect |
 | --- | --- |
-| `status` | Prints the target, the canary order with each host's state (`upgraded`, `upgrading`, `pending`, `halted`, `skipped`), and the halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
-| `set` | Sets or replaces the target. Clears any halt and the per-host statuses, so the rollout restarts from the first host not yet on the target. |
+| `status` | Prints the target, canary order, host states, which earlier host is blocking each pending host, and any halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
+| `set` | Sets or replaces the target and clears any halt. Already-current hosts acknowledge it without restarting. In-flight upgrades to the same version still finish their stability watch. |
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |
 

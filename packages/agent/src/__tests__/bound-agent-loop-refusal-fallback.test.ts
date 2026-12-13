@@ -80,6 +80,22 @@ class ThrowingRefusalBackend implements LLMBackend {
 	}
 }
 
+class FailingBackend implements LLMBackend {
+	calls = 0;
+	constructor(
+		private readonly message: string,
+		private readonly status: number,
+	) {}
+	// biome-ignore lint/correctness/useYield: throws before the first yield
+	async *chat(): AsyncGenerator<StreamChunk> {
+		this.calls++;
+		throw new LLMError(this.message, "openai-compatible", this.status);
+	}
+	capabilities() {
+		return CAPS;
+	}
+}
+
 class TextBackend implements LLMBackend {
 	calls = 0;
 	constructor(private readonly text: string) {}
@@ -738,6 +754,113 @@ describe("MainAgentLoop refusal-fallback walk (§7.3)", () => {
 		expect(messages().find((m) => m.role === "assistant")?.content).toBe(
 			"served by m2 second route",
 		);
+	});
+
+	it("advances the original custom walk only after the substitute's routes fail", async () => {
+		seedDefaults(["outside-policy"]);
+		seedPolicy("m1", { mode: "custom", models: ["m2", "m1", "route-b1", "m3"] });
+		const a = new RefusingBackend(declined({ category: null }));
+		const b1 = new FailingBackend("rate limited", 429);
+		const b2 = new FailingBackend("quota exhausted", 402);
+		const c = new TextBackend("served by m3");
+		const outside = new TextBackend("must not run");
+		const router = makeRouter(
+			{ "route-a": a, "route-b1": b1, "route-b2": b2, "route-c": c, outside },
+			{ "route-b1": "m2", "route-b2": "m2", outside: "outside-policy" },
+		);
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		expect([a.calls, b1.calls, b2.calls, c.calls, outside.calls]).toEqual([1, 1, 1, 1, 0]);
+		expect(turns()).toEqual([
+			expect.objectContaining({ model_id: "route-c", substituted_from: "m1" }),
+		]);
+		expect(byEvent("llm:refusal").map((event) => event.model)).toEqual(["m1"]);
+		const breakdown = JSON.parse(turns()[0].cost_breakdown ?? "{}");
+		expect(breakdown.attempts).toEqual([
+			expect.objectContaining({ model_id: "m1", outcome: "refusal" }),
+			expect.objectContaining({
+				model_id: "m2",
+				outcome: "route-error",
+				route_id: router.getRouteId("route-b1"),
+			}),
+			expect.objectContaining({
+				model_id: "m2",
+				outcome: "route-error",
+				route_id: router.getRouteId("route-b2"),
+			}),
+			expect.objectContaining({ model_id: "m3", outcome: "ok" }),
+		]);
+		expect(messages().find((m) => m.role === "assistant")?.content).toBe("served by m3");
+	});
+
+	it("reports each model's failure when all fallback routes exhaust", async () => {
+		seedDefaults(["m2", "m3", "m2"]);
+		const a = new ThrowingRefusalBackend(
+			declined({ category: null, raw_reason: "primary declined" }),
+		);
+		const b = new FailingBackend("m2 rate limit", 429);
+		const c = new FailingBackend("m3 quota exhausted", 402);
+		const result = await makeLoop(makeRouter({ "route-a": a, "route-b": b, "route-c": c })).run();
+
+		expect([a.calls, b.calls, c.calls]).toEqual([1, 1, 1]);
+		expect(result.error).toContain("m1: refused (primary declined)");
+		expect(result.error).toMatch(/m2: .*m2 rate limit/);
+		expect(result.error).toMatch(/m3: .*m3 quota exhausted/);
+		expect(messages().find((m) => m.role === "alert")?.content).toContain(
+			result.error ?? "missing error",
+		);
+		expect(byEvent("llm:fallback")).toEqual([
+			expect.objectContaining({ refused_model: "m1", substitute_model: null }),
+		]);
+	});
+
+	it("does not advance past a non-substitutable refusal after route exhaustion", async () => {
+		seedDefaults(["m2", "m3", "m4"]);
+		const a = new RefusingBackend(declined({ category: null }));
+		const b = new FailingBackend("m2 rate limit", 429);
+		const c = new ThrowingRefusalBackend(declined({ substitutable: false }));
+		const d = new TextBackend("must not run");
+		const router = makeRouter(
+			{ "route-a": a, "route-b": b, "route-c": c, "route-d": d },
+			{ "route-d": "m4" },
+		);
+
+		const result = await makeLoop(router).run();
+
+		expect([a.calls, b.calls, c.calls, d.calls]).toEqual([1, 1, 1, 0]);
+		expect(result.error).toContain("not substitutable");
+		expect(result.error).toMatch(/m2: .*m2 rate limit/);
+	});
+
+	it("does not advance after a substitute delivers partial output", async () => {
+		seedDefaults(["m2", "m3"]);
+		const a = new RefusingBackend(declined({ category: null }));
+		const b: LLMBackend = {
+			async *chat() {
+				yield { type: "text", content: "substitute partial" };
+				throw new LLMError("substitute stream failed", "openai-compatible", 503);
+			},
+			capabilities: () => CAPS,
+		};
+		const c = new TextBackend("must not run");
+		const result = await makeLoop(makeRouter({ "route-a": a, "route-b": b, "route-c": c })).run();
+
+		expect(c.calls).toBe(0);
+		expect(result.error).toContain("substitute stream failed");
+		expect(messages().some((message) => message.role === "assistant")).toBe(false);
+	});
+
+	it("does not open a fallback walk on primary route exhaustion", async () => {
+		seedDefaults(["m2"]);
+		const a = new FailingBackend("primary quota exhausted", 402);
+		const b = new TextBackend("must not run");
+		const result = await makeLoop(makeRouter({ "route-a": a, "route-b": b })).run();
+
+		expect([a.calls, b.calls]).toEqual([1, 0]);
+		expect(result.error).toContain("primary quota exhausted");
+		expect(byEvent("llm:fallback")).toEqual([]);
 	});
 
 	it("re-derives the frame for a smaller-window substitute and keeps it across a later rebuild", async () => {

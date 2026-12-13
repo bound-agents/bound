@@ -16,6 +16,8 @@ Every row moves through `claim_state IN ('pending', 'processing', 'transferring'
 - **Terminal TTL floor (`durableExpiresAt`):** When routing a relay request or response, `durableExpiresAt` clamps the caller's `timeoutMs` up to the kind's declared TTL in `DURABLE_WORK_REGISTRY` (5 minutes for RPC and stream kinds). Short caller timeouts (~15s on `platform_request` or `client_tool`) therefore stay live long enough for 30-second transfer reclaim to run, while longer timeouts (such as extended inference) and kinds with `ttlMs: null` keep the caller's value.
 - **Dead-lettering and periodic pruning:** Terminal failures and expiries transition to `dead_letter` with `dead_lettered_at = now` and `expires_at = now + 7d`. `startPruningLoop` (`packages/sync/src/pruning.ts`, every 5 minutes) physically deletes `consumed` rows older than 1 hour (`pruneConsumedDurableWork`, preserving the `(kind, idempotency_key)` fence during that window) and `dead_letter` rows past `expires_at` (`pruneExpiredDeadLetters`). Unclaimed `pending` rows are never age-pruned automatically.
 
+An incomplete inference part is acknowledged, but its bytes stay available until the request expires even if the consumed-row cutoff passes first. Once all parts are present, the executor atomically consumes the remaining live siblings before starting inference. A malformed or conflicting set returns a redacted stream error when the requester can be reached.
+
 ## Work kinds and consumer ownership
 
 `DURABLE_WORK_REGISTRY` (`packages/agent/src/durable-work-registry.ts`) partitions spool kinds across dedicated consumers so lanes never steal each other's rows:

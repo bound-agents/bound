@@ -61,6 +61,9 @@ export interface RelayStreamDeps {
 }
 
 export interface RelayStreamOptions {
+	/** Scheduler task ID for local diagnostic correlation only. */
+	taskId?: string;
+	wakeupMessageId?: string;
 	pollIntervalMs?: number;
 	/**
 	 * Per-chunk inactivity timeout: max gap allowed *between* chunks once the
@@ -320,8 +323,8 @@ function createStreamReducer(
 		type UnionEntry = { id: string; kind: string; payload: string; settle: () => void };
 		const unionEntries: UnionEntry[] = [];
 		for (const durable of readDurableResponsesByStreamId(deps.db, streamId, deps.siteId)) {
-			// Claim under a fresh token now so settle() acks exactly this generation.
-			const claimed = claimDurableWorkByIds(deps.db, [durable.id], deps.siteId)[0];
+			// Claim the exact target of the row (peer-addressed or loopback).
+			const claimed = claimDurableWorkByIds(deps.db, [durable.id], durable.target_site_id)[0];
 			if (!claimed?.claim_token) continue; // lost the race; a later tick re-reads
 			const token = claimed.claim_token;
 			unionEntries.push({
@@ -353,7 +356,7 @@ function createStreamReducer(
 			// only after that emission (queued into settlesToRun, run post-emission).
 			next.settlesToRun.push(errorEntry.settle);
 			if (!errResult.ok) {
-				next.error = new Error(`Remote inference error: ${errorEntry.payload}`);
+				next.error = new Error(`Invalid remote inference error response (stream ${streamId})`);
 			} else {
 				next.error = remoteInferenceError(errResult.value);
 				if (isHostScopedRemoteError(errResult.value)) hostFailoverErrors.add(next.error);
@@ -388,8 +391,9 @@ function createStreamReducer(
 					relayMetadataRef.hostName = host.host_name;
 					relayMetadataRef.firstChunkLatencyMs = firstChunkLatencyMs;
 				}
-				deps.logger.info("RELAY_STREAM: first chunk", {
-					host: host.host_name,
+				deps.logger.info("RELAY_STREAM: first response activity", {
+					streamId,
+					targetSiteId: host.site_id,
 					latencyMs: firstChunkLatencyMs,
 				});
 			}
@@ -414,21 +418,7 @@ function createStreamReducer(
 			next.buffer.delete(next.nextExpectedSeq);
 			next.nextExpectedSeq++;
 
-			for (const chunk of chunkPayload.chunks) {
-				if (!next.firstChunkReceived) {
-					next.firstChunkReceived = true;
-					const firstChunkLatencyMs = Date.now() - next.hostStartTime;
-					if (relayMetadataRef) {
-						relayMetadataRef.hostName = host.host_name;
-						relayMetadataRef.firstChunkLatencyMs = firstChunkLatencyMs;
-					}
-					deps.logger.info("RELAY_STREAM: first chunk", {
-						host: host.host_name,
-						latencyMs: firstChunkLatencyMs,
-					});
-				}
-				next.chunksToEmit.push(chunk);
-			}
+			next.chunksToEmit.push(...chunkPayload.chunks);
 
 			// This seq's chunks are now queued for downstream emission this tick, so its
 			// row may be acked — but only AFTER the pipeline emits chunksToEmit. Queue
@@ -517,9 +507,17 @@ export function createRelayStream$(
 	 */
 	const attemptHost = (
 		host: EligibleHost,
-		attempt: { delivered: boolean },
+		attempt: { delivered: boolean; receivedActivity: boolean },
+		streamId: string,
 	): Observable<StreamChunk> => {
-		const streamId = randomUUID();
+		const correlation = {
+			streamId,
+			threadId: payload.threadId,
+			taskId: options?.taskId,
+			wakeupMessageId: options?.wakeupMessageId,
+			targetSiteId: host.site_id,
+			routeKey: relayHostRouteKey(host),
+		};
 		const serializedPayload = JSON.stringify(payloadForHost(payload, host));
 		const traceContext = injectTraceContext();
 		const maxPayloadBytes = deps.maxPayloadBytes ?? 2 * 1024 * 1024;
@@ -575,10 +573,10 @@ export function createRelayStream$(
 		}
 		const logicalRequestId = requestParts ? requestId : outboxEntry.id;
 
-		deps.logger.info("RELAY_STREAM: connecting", {
-			host: host.host_name,
-			model: payload.model,
-			streamId,
+		deps.logger.info("RELAY_STREAM: request enqueued", {
+			...correlation,
+			requestId: logicalRequestId,
+			partCount: requestParts?.length ?? 1,
 		});
 
 		let hostSucceeded = false;
@@ -609,6 +607,7 @@ export function createRelayStream$(
 			scan(createStreamReducer(deps, streamId, host, relayMetadataRef), initialState),
 			takeWhile((s) => !s.done && !s.error, true),
 			tap((s) => {
+				attempt.receivedActivity = s.firstChunkReceived;
 				if (s.done) hostSucceeded = true;
 				// A remote terminal (stream_end or error) means the remote's `finally`
 				// may still publish trace_data. Cancelled/timed-out streams never reach
@@ -661,6 +660,7 @@ export function createRelayStream$(
 			// host over to the next eligible one (#223).
 			filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
 			tap(() => {
+				if (!attempt.delivered) deps.logger.info("RELAY_STREAM: first model chunk", correlation);
 				attempt.delivered = true;
 			}),
 			timeout({ first: firstTokenTimeoutMs }),
@@ -691,77 +691,88 @@ export function createRelayStream$(
 		);
 	};
 
-	// Fold the hosts right-to-left into one lazy chain: each host's attempt falls
-	// through to `next$` on TimeoutError, or on a host-scoped remote error
-	// (executor shutdown, model not available on that host, transport-retriable)
-	// raised before any chunk reached downstream (#510/#511). Completion
-	// short-circuits every later host (its defer() is never subscribed) and any
-	// other error propagates untouched (#494). A host-scoped error on the LAST
-	// host surfaces as itself rather than as a timeout. The seed is the
-	// all-hosts-timed-out error, so an empty host list fails immediately.
-	const exhausted$ = throwError(() => {
-		const err = new Error(
-			`Remote inference failed: all ${eligibleHosts.length} eligible host(s) timed out`,
-		);
-		exhaustionErrors.add(err);
-		return err;
-	});
-	const attemptedRouteKeys: string[] = [];
-	let anyDelivered = false;
-	const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
-		(next$, host, hostIndex) =>
-			defer(() => {
-				const attempt = { delivered: false };
-				attemptedRouteKeys.push(relayHostRouteKey(host));
-				return attemptHost(host, attempt).pipe(
-					catchError((err) => {
-						if (attempt.delivered) anyDelivered = true;
-						const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
-						if (err instanceof TimeoutError) {
-							if (attempt.delivered) {
-								// The host stalled after its output reached the caller:
-								// another host would replay it. End the stream here.
-								throw new Error(
-									`Remote inference stalled on host ${host.host_name} after streaming output (timed out)`,
-								);
+	// Keep attempt state subscription-local. Route candidates are not necessarily
+	// distinct hosts; the destination site ID, not the route key, counts hosts.
+	return defer(() => {
+		const attemptedRouteKeys: string[] = [];
+		const timeouts: Array<{ siteId: string; streamId: string }> = [];
+		let anyDelivered = false;
+		const exhausted$ = throwError(() => {
+			const hostCount = new Set(timeouts.map(({ siteId }) => siteId)).size;
+			const detail =
+				timeouts.length === 0
+					? "no eligible routes"
+					: `${timeouts.length} route attempt(s) across ${hostCount} distinct host(s) timed out (streams: ${timeouts.map(({ streamId }) => streamId).join(", ")})`;
+			const earlierFailures = attemptedRouteKeys.length - timeouts.length;
+			const err = new Error(
+				`Remote inference failed: ${detail}${earlierFailures ? `; ${earlierFailures} earlier route attempt(s) failed without timing out` : ""}`,
+			);
+			exhaustionErrors.add(err);
+			return err;
+		});
+		const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
+			(next$, host, hostIndex) =>
+				defer(() => {
+					const streamId = randomUUID();
+					const routeKey = relayHostRouteKey(host);
+					const attempt = { delivered: false, receivedActivity: false };
+					attemptedRouteKeys.push(routeKey);
+					return attemptHost(host, attempt, streamId).pipe(
+						catchError((err) => {
+							if (attempt.delivered) anyDelivered = true;
+							const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
+							const correlation = {
+								streamId,
+								targetSiteId: host.site_id,
+								routeKey,
+								nextRouteAvailable: nextHostAvailable,
+							};
+							if (err instanceof TimeoutError) {
+								deps.logger.warn("RELAY_STREAM: attempt timed out", {
+									...correlation,
+									stage: attempt.delivered
+										? "after-output"
+										: attempt.receivedActivity
+											? "before-output-after-activity"
+											: "before-response",
+								});
+								if (attempt.delivered) {
+									// The host stalled after its output reached the caller:
+									// another host would replay it. End the stream here.
+									throw new Error(
+										`Remote inference stalled on host ${host.host_name} after streaming output (timed out; stream ${streamId})`,
+									);
+								}
+								timeouts.push({ siteId: host.site_id, streamId });
+								return next$;
 							}
-							deps.logger.warn("RELAY_STREAM: timeout, failing over", {
-								host: host.host_name,
-								nextHostAvailable,
-							});
+							if (!isRelayHostFailoverError(err) || attempt.delivered || !nextHostAvailable) {
+								throw err;
+							}
+							deps.logger.warn("RELAY_STREAM: host-scoped error, failing over", correlation);
 							return next$;
-						}
-						if (!isRelayHostFailoverError(err) || attempt.delivered || !nextHostAvailable) {
-							throw err;
-						}
-						deps.logger.warn("RELAY_STREAM: host-scoped error, failing over", {
-							host: host.host_name,
-							error: err instanceof Error ? err.message : String(err),
-							nextHostAvailable,
-						});
-						return next$;
-					}),
-				);
-			}),
-		exhausted$,
-	);
+						}),
+					);
+				}),
+			exhausted$,
+		);
 
-	// Abort on the OUTER chain: it tears down the live host attempt (whose
-	// finalize sends the cancel) and completes the whole stream, so an abort can
-	// never look like host completion and advance to the next host. A terminal
-	// error carries the attempt record (getRelayAttemptInfo) so the loop host can
-	// exclude exactly these routes and never replay after delivered output.
-	return failover$.pipe(
-		catchError((err: unknown) => {
-			if (typeof err === "object" && err !== null) {
-				relayAttemptInfo.set(err, {
-					attemptedRouteKeys: [...attemptedRouteKeys],
-					delivered: anyDelivered,
-					exhausted: exhaustionErrors.has(err),
-				});
-			}
-			return throwError(() => err);
-		}),
-		takeUntil(aborted$),
-	);
+		// Abort on the OUTER chain: it tears down the live host attempt (whose
+		// finalize sends the cancel) and completes the whole stream, so an abort can
+		// never look like host completion and advance to the next host. A terminal
+		// error carries the attempt record (getRelayAttemptInfo) so the loop host can
+		// exclude exactly these routes and never replay after delivered output.
+		return failover$.pipe(
+			catchError((err: unknown) => {
+				if (typeof err === "object" && err !== null) {
+					relayAttemptInfo.set(err, {
+						attemptedRouteKeys: [...attemptedRouteKeys],
+						delivered: anyDelivered,
+						exhausted: exhaustionErrors.has(err),
+					});
+				}
+				return throwError(() => err);
+			}),
+		);
+	}).pipe(takeUntil(aborted$));
 }

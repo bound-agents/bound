@@ -21,8 +21,10 @@ type DurableRow = {
 	claim_state: string;
 };
 
+import { lastValueFrom, NEVER } from "rxjs";
 import { splitInferenceRequest } from "../inference-request-parts";
 import { RelayProcessor } from "../relay-processor";
+import { createRelayStream$ } from "../relay-stream$";
 import { waitFor } from "./helpers";
 
 class MockBackend implements LLMBackend {
@@ -143,6 +145,51 @@ function insertDurableInference(entry: {
 }
 
 describe("RelayProcessor - executeInference", () => {
+	it("delivers a redacted pre-executor rejection to the stream waiter", async () => {
+		const secret = "private-fixture-do-not-echo";
+		const logger = createMockLogger();
+		const warnings: unknown[] = [];
+		logger.warn = (message, fields) => warnings.push({ message, fields });
+		const eventBus = createMockEventBus();
+		const backend = new MockBackend();
+		const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+		const processor = new RelayProcessor(db, "target-site", new Map(), router, logger, eventBus);
+		const stream$ = createRelayStream$(
+			{ db, eventBus, logger, siteId: "target-site" },
+			{
+				model: "test-model",
+				segments: [],
+				nowMs: 0,
+			},
+			[
+				{
+					site_id: "target-site",
+					host_name: "target",
+					sync_url: null,
+					online_at: null,
+					modified_at: null,
+				},
+			],
+			NEVER,
+			undefined,
+			{ pollIntervalMs: 10, firstTokenTimeoutMs: 1_000, lateTraceDrainMs: 0 },
+		);
+		const outcome = lastValueFrom(stream$).catch((error: Error) => error.message);
+		const request = db
+			.query<DurableRow, []>("SELECT * FROM durable_work WHERE kind = 'inference'")
+			.get();
+		if (!request) throw new Error("expected enqueued request");
+		db.run("UPDATE durable_work SET payload = ? WHERE id = ?", [`{${secret}`, request.id]);
+		const handle = processor.start(10);
+		try {
+			expect(await outcome).toBe(`Invalid inference request payload (stream ${request.stream_id})`);
+			expect(JSON.stringify(warnings)).not.toContain(secret);
+			expect(JSON.stringify(warnings)).toContain(request.stream_id ?? "missing stream ID");
+			expect(backend.capturedParams).toHaveLength(0);
+		} finally {
+			handle.stop();
+		}
+	});
 	it("AC3.1: executes inference, writes stream_chunk and stream_end with monotonic seq", async () => {
 		const mockBackend = new MockBackend();
 		mockBackend.pushResponse(async function* () {
@@ -349,6 +396,79 @@ describe("RelayProcessor - executeInference", () => {
 		}
 		return { partCount: parts.length };
 	}
+
+	it.each([false, true])(
+		"settles multipart arriving across executor ticks (conflict=%s)",
+		async (conflict) => {
+			const backend = new MockBackend();
+			const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+			const eventBus = createMockEventBus();
+			const processor = new RelayProcessor(
+				db,
+				"target-site",
+				new Map(),
+				router,
+				createMockLogger(),
+				eventBus,
+			);
+			const streamId = randomUUID();
+			const requestId = randomUUID();
+			const expiresAt = new Date(Date.now() + 60_000).toISOString();
+			const parts = splitInferenceRequest(
+				JSON.stringify({
+					model: "test-model",
+					segments: [{ kind: "inline", message: { role: "user", content: "電".repeat(500) } }],
+					nowMs: 0,
+				}),
+				requestId,
+				512,
+			);
+			expect(parts.length).toBeGreaterThan(1);
+			const insertPart = (part: (typeof parts)[number]) => {
+				const id = randomUUID();
+				insertDurableWork(db, {
+					id,
+					target_site_id: "target-site",
+					kind: "inference_part",
+					ref_id: requestId,
+					idempotency_key: `part-${requestId}-${part.index}`,
+					stream_id: streamId,
+					payload: JSON.stringify(part),
+					source_site: "target-site",
+					expires_at:
+						conflict && part.index === 1 ? new Date(Date.now() + 120_000).toISOString() : expiresAt,
+				});
+				return id;
+			};
+			const firstId = insertPart(parts[0]);
+			const handle = processor.start(10);
+			try {
+				await waitFor(() => getDurableWork(db, firstId)?.claim_state === "consumed");
+				for (const part of parts.slice(1)) insertPart(part);
+				eventBus.emit("relay:inbox", { kind: "inference_part", stream_id: streamId });
+				const outcome = () =>
+					db
+						.query<DurableRow, [string]>(
+							"SELECT * FROM durable_work WHERE stream_id = ? AND kind IN ('error', 'stream_end')",
+						)
+						.all(streamId);
+				await waitFor(() => outcome().length > 0, {
+					message: "no stream outcome after staggered multipart delivery",
+				});
+				const rows = outcome();
+				expect(rows).toHaveLength(1);
+				expect(rows[0].ref_id).toBe(requestId);
+				expect(rows[0].kind).toBe(conflict ? "error" : "stream_end");
+				if (conflict)
+					expect(JSON.parse(rows[0].payload).error).toContain(
+						"Conflicting multipart inference request envelope",
+					);
+				expect(backend.capturedParams).toHaveLength(conflict ? 0 : 1);
+			} finally {
+				handle.stop();
+			}
+		},
+	);
 
 	it("consumes ALL sibling inference_part rows after reassembly — none leak for boot recovery", async () => {
 		const backend = new MockBackend();

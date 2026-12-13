@@ -237,6 +237,7 @@ export function createAgentLoopFactory(
 	daemonControl?: DaemonControl | null,
 	/** Web tool wiring (#169): vault key lookup for BYOK search provider keys. */
 	webTools?: { resolveVaultKey?: VaultKeyResolver | null; webSearch?: WebSearchService },
+	rolloutHubSiteId?: string | null,
 ): AgentLoopFactory {
 	// #169: one web search service per process so provider affinity and
 	// cooldowns hold across every loop (main and aux).
@@ -419,6 +420,7 @@ export function createAgentLoopFactory(
 				fs: clusterFsObj?.fs,
 				mcpClients,
 				daemonControl,
+				rolloutHubSiteId,
 				memoryLimits,
 				topologyRole,
 				agentId: params.agentId,
@@ -644,6 +646,7 @@ export function createAgentLoopFactory(
 			fs: clusterFsObj?.fs,
 			mcpClients,
 			daemonControl,
+			rolloutHubSiteId,
 			memoryLimits,
 			topologyRole,
 			auxLoopRunner,

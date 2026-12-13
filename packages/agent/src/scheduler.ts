@@ -200,7 +200,8 @@ export const DEFERRED_RETRY_BACKOFF_MS_DEFAULT = 5_000; // 5 seconds per consecu
  */
 const CONNECTIVITY_ERROR_SIGNATURES = [
 	"not available on any remote host", // relay-router: model/tool unresolvable (no reachable peer)
-	"eligible host(s) timed out", // relay-stream$: relay inference timed out across all hosts
+	"eligible host(s) timed out", // legacy relay-stream$ exhaustion
+	"distinct host(s) timed out", // relay-stream$: exhausted remote route attempts
 	"fetch failed", // undici/AI SDK wrapper for a failed network call
 	"getaddrinfo", // DNS resolution failed (offline)
 	"enotfound", // DNS: host not found
@@ -2125,6 +2126,11 @@ export class Scheduler {
 					},
 					this.ctx.siteId,
 				);
+				this.ctx.logger.debug("Task wakeup persisted", {
+					taskId: task.id,
+					threadId,
+					wakeupMessageId,
+				});
 
 				// Acknowledge (-> consumed) the durable_work intake rows we claimed
 				// and folded, under the same post-persist gate as markProcessed. On a
@@ -2348,6 +2354,7 @@ export class Scheduler {
 					threadId,
 					taskId: task.id,
 					taskType: task.type,
+					wakeupMessageId,
 					userId: "system",
 					modelId,
 					// The turn-boundary hint refresh compares against the stored hint the

@@ -666,6 +666,8 @@ async function bootNode(
 		db: appContext.db,
 		resolveVaultKey: webSearchResolveVaultKey,
 	});
+	const topologyRole = resolveTopologyRole(appContext.optionalConfig);
+	const effectiveHubSiteId = topologyRole === "hub" ? appContext.siteId : (hubSiteId ?? null);
 	const agentLoopFactory = modelRouter
 		? createAgentLoopFactory(
 				appContext,
@@ -675,6 +677,7 @@ async function bootNode(
 				mcpClientsMap,
 				daemonControl,
 				{ resolveVaultKey: webSearchResolveVaultKey, webSearch },
+				effectiveHubSiteId,
 			)
 		: null;
 	if (agentLoopFactory) {
@@ -970,8 +973,6 @@ async function bootNode(
 		const rolloutDataDir = resolveDataDir(rolloutConfigDir);
 		const outcomeFile = rollout.rolloutOutcomePath(rolloutDataDir);
 		const localVersion = getBuildInfo().version;
-		const topologyRole = resolveTopologyRole(appContext.optionalConfig);
-		const effectiveHubSiteId = topologyRole === "hub" ? appContext.siteId : (hubSiteId ?? null);
 		const rolloutHandle = rollout.startRolloutReconciler(
 			{
 				db: appContext.db,

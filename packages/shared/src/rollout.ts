@@ -64,7 +64,7 @@ export const releaseTargetSchema = z
 		hub_first: z.boolean().optional(),
 		/** Upgrade only the hub; skip all spokes. */
 		hub_only: z.boolean().optional(),
-		/** ISO 8601 time the target was set; gates `online_at` of upgraded hosts. */
+		/** ISO 8601 time the target was set; acknowledgements must be at least this new. */
 		set_at: nonEmpty,
 	})
 	.strict()
@@ -201,7 +201,7 @@ export function statusSkippedFor(
 	status: ReleaseHostStatus | undefined,
 	target: ReleaseTarget,
 ): boolean {
-	return status?.state === "skipped" && versionsMatch(status.version, target.version);
+	return status?.state === "skipped" && statusAppliesToTarget(status, target);
 }
 
 /** Substitutes `{asset}`, `{tag}` (`v`-prefixed) and `{version}` (bare) in an artifact URL template. */
@@ -237,19 +237,19 @@ export function canaryOrder(
 	return hubFirst ? [...hub, ...spokes] : [...spokes, ...hub];
 }
 
-/** True when a host runs the target and has come online since the target was set. */
-export function hostCompletedTarget(host: RolloutHost, target: ReleaseTarget): boolean {
-	if (!versionsMatch(host.version, target.version)) return false;
-	if (host.online_at === null) return false;
-	return Date.parse(host.online_at) >= Date.parse(target.set_at);
+function statusAppliesToTarget(status: ReleaseHostStatus, target: ReleaseTarget): boolean {
+	return (
+		versionsMatch(status.version, target.version) &&
+		Date.parse(status.at) >= Date.parse(target.set_at)
+	);
 }
 
-/** True when `status` records a finished, successful upgrade to the target. */
+/** True when `status` acknowledges this target after the stability watch, if any. */
 export function statusUpgradedTo(
 	status: ReleaseHostStatus | undefined,
 	target: ReleaseTarget,
 ): boolean {
-	return status?.state === "upgraded" && versionsMatch(status.version, target.version);
+	return status?.state === "upgraded" && statusAppliesToTarget(status, target);
 }
 
 /**
@@ -270,6 +270,36 @@ export function isRolloutHaltStale(
 	if (Number.isFinite(haltedMs) && Number.isFinite(setAtMs) && haltedMs < setAtMs) return true;
 	const haltedStatus = statuses.find((s) => s.site_id === halt.site_id);
 	return statusUpgradedTo(haltedStatus, target);
+}
+
+function hostCompletedTarget(
+	host: RolloutHost,
+	status: ReleaseHostStatus | undefined,
+	target: ReleaseTarget,
+): boolean {
+	return versionsMatch(host.version, target.version) && statusUpgradedTo(status, target);
+}
+
+function hostSkipsTarget(
+	host: Pick<RolloutHost, "site_id" | "version">,
+	status: ReleaseHostStatus | undefined,
+	target: ReleaseTarget,
+	hubSiteId: string | null,
+	devMode: boolean,
+): boolean {
+	return (
+		!isHostEligibleForRollout(host, target, hubSiteId, devMode) ||
+		(isDevVersion(host.version) && statusSkippedFor(status, target))
+	);
+}
+
+/** A hub-first rollout cannot start on a spoke before the hub is in the snapshot. */
+function missingHub(
+	target: ReleaseTarget,
+	hosts: readonly RolloutHost[],
+	hubSiteId: string | null,
+): boolean {
+	return target.hub_first === true && !hosts.some((host) => host.site_id === hubSiteId);
 }
 
 export type RolloutGate =
@@ -295,37 +325,47 @@ export interface RolloutGateInput {
 }
 
 /**
- * Whether `siteId` may start its upgrade now: a target is set, no halt is
- * live, this host does not already run the target, and every host before it
- * in canary order runs the target, has come online since it was set, and has
- * recorded `upgraded` for it. The status is what closes the stability window:
- * a new daemon registers its version at boot, before the upgrade that started
- * it has finished watching it, and a rollback inside that window must still
- * stop the next host.
+ * Every eligible predecessor must run the target and acknowledge this rollout.
+ * A daemon already on the target can acknowledge without rebooting; a daemon
+ * that just booted into an upgrade must wait for its stability verdict.
  */
 export function evaluateRolloutStep(input: RolloutGateInput): RolloutGate {
 	const { target, halt, statuses, hosts, hubSiteId, siteId, localVersion } = input;
 	const devMode = input.devMode === true;
 	if (target === null) return { eligible: false, reason: "no-target" };
-	if (isDevVersion(localVersion) && !devMode) return { eligible: false, reason: "skipped" };
-	if (target.hub_only === true && (hubSiteId === null || siteId !== hubSiteId)) {
+	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	// The local running version is authoritative even if its advertised row lags.
+	// The reconciler checks local self-upgrade capability directly, not an old opt-out.
+	if (
+		!isHostEligibleForRollout(
+			{ site_id: siteId, version: localVersion },
+			target,
+			hubSiteId,
+			devMode,
+		)
+	) {
 		return { eligible: false, reason: "skipped" };
 	}
-	const effectiveHalt = halt !== null && !isRolloutHaltStale(halt, target, statuses) ? halt : null;
-	if (effectiveHalt !== null) return { eligible: false, reason: "halted" };
+	if (halt !== null && !isRolloutHaltStale(halt, target, statuses)) {
+		return { eligible: false, reason: "halted" };
+	}
 	if (versionsMatch(localVersion, target.version)) {
 		return { eligible: false, reason: "already-upgraded" };
 	}
-	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true).filter((h) =>
-		isHostEligibleForRollout(h, target, hubSiteId, devMode),
-	);
+	const order = canaryOrder(hosts, hubSiteId, target.hub_first === true);
 	const index = order.findIndex((h) => h.site_id === siteId);
 	if (index === -1) return { eligible: false, reason: "unknown-host" };
-	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	if (missingHub(target, hosts, hubSiteId)) {
+		return {
+			eligible: false,
+			reason: "waiting",
+			...(hubSiteId !== null && { waitingOn: hubSiteId }),
+		};
+	}
 	for (const prior of order.slice(0, index)) {
-		const priorStatus = statusBySite.get(prior.site_id);
-		if (statusSkippedFor(priorStatus, target)) continue;
-		if (!hostCompletedTarget(prior, target) || !statusUpgradedTo(priorStatus, target)) {
+		const status = statusBySite.get(prior.site_id);
+		if (hostSkipsTarget(prior, status, target, hubSiteId, devMode)) continue;
+		if (!hostCompletedTarget(prior, status, target)) {
 			return { eligible: false, reason: "waiting", waitingOn: prior.site_id };
 		}
 	}
@@ -341,6 +381,8 @@ export interface RolloutHostView {
 	online_at: string | null;
 	is_hub: boolean;
 	state: RolloutHostState;
+	/** Earlier site that must finish before this pending host can start. */
+	waitingOn?: string;
 	error?: string;
 }
 
@@ -368,6 +410,8 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 	const effectiveHalt = halt !== null && !isRolloutHaltStale(halt, target, statuses) ? halt : null;
 	const order = canaryOrder(hosts, hubSiteId, target?.hub_first === true);
 	const statusBySite = new Map(statuses.map((s) => [s.site_id, s]));
+	const hubMissing = target !== null && missingHub(target, hosts, hubSiteId);
+	let blocker = hubMissing ? hubSiteId : null;
 	const views = order.map((host): RolloutHostView => {
 		const base = {
 			site_id: host.site_id,
@@ -380,16 +424,18 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 		if (effectiveHalt !== null && effectiveHalt.site_id === host.site_id) {
 			return { ...base, state: "halted", error: effectiveHalt.error };
 		}
-		if (!isHostEligibleForRollout(host, target, hubSiteId, devMode)) {
+		const status = statusBySite.get(host.site_id);
+		if (hostSkipsTarget(host, status, target, hubSiteId, devMode)) {
 			return { ...base, state: "skipped" };
 		}
-		const status = statusBySite.get(host.site_id);
-		if (statusSkippedFor(status, target)) return { ...base, state: "skipped" };
-		if (statusUpgradedTo(status, target)) return { ...base, state: "upgraded" };
-		if (status && versionsMatch(status.version, target.version) && status.state === "upgrading") {
+		if (hostCompletedTarget(host, status, target)) return { ...base, state: "upgraded" };
+		const waitingOn =
+			effectiveHalt === null && !versionsMatch(host.version, target.version) ? blocker : null;
+		if (!hubMissing) blocker ??= host.site_id;
+		if (status?.state === "upgrading" && versionsMatch(status.version, target.version)) {
 			return { ...base, state: "upgrading" };
 		}
-		return { ...base, state: "pending" };
+		return { ...base, state: "pending", ...(waitingOn !== null && { waitingOn }) };
 	});
 	return { target, halt: effectiveHalt, hosts: views, dev_mode: devMode };
 }

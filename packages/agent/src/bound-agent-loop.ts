@@ -1030,7 +1030,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const previousState = this.enterPhaseOverlay("RELAY_STREAM");
 			const streamWait = startLoopWait("loop.relay_stream", this.inferenceTimeoutMs, {
 				"wait.first_token_timeout_ms": this.firstTokenTimeoutMs,
-				"relay.eligible_hosts": resolution.hosts.length,
+				"relay.eligible_hosts": new Set(resolution.hosts.map((host) => host.site_id)).size,
+				"relay.eligible_routes": resolution.hosts.length,
 			});
 			const relayStream = createRelayStream$(
 				{
@@ -1046,6 +1047,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.aborted$,
 				this.relayMetadataRef,
 				{
+					taskId: this.config.taskId,
+					wakeupMessageId: this.config.wakeupMessageId,
 					perHostTimeoutMs: this.inferenceTimeoutMs,
 					firstTokenTimeoutMs: this.firstTokenTimeoutMs,
 				},
@@ -1235,11 +1238,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * fires for EVERY classified route failure — rate limit, 402/quota, auth, 5xx,
 	 * driver-bug 400, transport. It records the failure against the local route's
 	 * health (moving it to `backoff`) and fails over to the NEXT ranked route for
-	 * the SAME logical model — local or remote (R-RT7/R-RT8). There is no
-	 * cross-model substitution: switching models happens only on a refusal.
-	 * Returns a retry decision when another route is found (or when an auth
-	 * refresh left the route healthy), or null to fall through to terminal
-	 * handling, which reports the accumulated failover chain.
+	 * the SAME logical model — local or remote (R-RT7/R-RT8). Returns a retry
+	 * decision when another route is found (or when an auth refresh left the
+	 * route healthy), or null to fall through to terminal handling. Only an
+	 * already-active refusal walk can advance to another model after exhaustion.
 	 */
 	protected override async onRouteFailure(
 		error: unknown,
@@ -1415,8 +1417,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	/**
 	 * Loop-host refusal-fallback walk for the current turn (§7.3, R-RT17). Holds
 	 * the originally requested logical model, the resolved policy and ordered
-	 * candidates, the logical models already tried, and every DISCARDED refused
-	 * attempt so the turn records them all in one `turns` row (R-RT21). Null
+	 * candidates, the logical models already tried, and discarded inference
+	 * attempts so the turn records them all in one `turns` row (R-RT21). Null
 	 * when no refusal has occurred this turn.
 	 */
 	private refusalWalk: {
@@ -1425,11 +1427,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		candidates: string[];
 		/** Candidates consumed by the walk, including ones skipped as ineligible. */
 		tried: Set<string>;
-		/** Logical models actually dispatched (and refused) during the walk. */
+		/** Logical models dispatched during the walk that refused or exhausted their routes. */
 		attempted: Set<string>;
 		attempts: AttemptRecord[];
 		/** Candidates skipped without dispatch, with the reason each was ineligible. */
 		skipped: Array<{ model: string; reason: string }>;
+		/** Dispatched models' failure reasons, kept across per-model route chains. */
+		failures: Array<{ model: string; reason: string; kind: "refusal" | "route-exhaustion" }>;
 		lastDeclined: ModelDeclinedOutcome | null;
 	} | null = null;
 
@@ -1571,6 +1575,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				attempted: new Set([originalLogical]),
 				attempts: [],
 				skipped: [],
+				failures: [],
 				lastDeclined: null,
 			};
 		}
@@ -1578,9 +1583,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		walk.lastDeclined = declined;
 		walk.tried.add(currentLogical);
 		walk.attempted.add(currentLogical);
+		const reason = declined.category ?? (declined.raw_reason || "refusal");
+		walk.failures.push({ model: currentLogical, reason: `refused (${reason})`, kind: "refusal" });
+		return this.advanceRefusalWalk(frame, walk, `Model ${currentLogical} refused (${reason})`);
+	}
+
+	private advanceRefusalWalk(
+		frame: BoundPreparedFrame,
+		walk: NonNullable<BoundAgentLoop["refusalWalk"]>,
+		cause: string,
+	): boolean {
 		if (parseModelHint(this.config.modelId).pin !== null) return false;
-		if (!declined.substitutable) return false;
-		if (walk.policyMode === "never") return false;
+		if (!walk.lastDeclined?.substitutable || walk.policyMode === "never") return false;
 		while (walk.candidates.length > 0) {
 			const candidate = walk.candidates.shift() as string;
 			if (walk.tried.has(candidate)) continue;
@@ -1592,7 +1606,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.ctx.db,
 				this.ctx.siteId,
 				this.requirements,
-				{ claimTrial: true, effort: this.effortRequest() },
+				{ claimTrial: true, effort: this.effortRequest(), sameLogicalModelOnly: true },
 			);
 			if (next.kind === "error") {
 				walk.skipped.push({ model: candidate, reason: next.error });
@@ -1609,15 +1623,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				continue;
 			}
 			walk.tried.add(nextLogical);
-			this.ctx.logger.warn("[agent-loop] Model refused; substituting fallback model", {
-				refused: currentLogical,
+			this.ctx.logger.warn("[agent-loop] Advancing refusal fallback walk", {
+				cause,
 				substitute: nextLogical,
-				category: declined.category,
 				policy: walk.policyMode,
 			});
 			this.reportFriction(
 				"refusal_substitution",
-				`Model ${currentLogical} refused (${declined.category ?? declined.raw_reason ?? "refusal"}); substituted ${nextLogical}`,
+				`${cause}; substituted ${nextLogical}`,
 				"The turn continued on the substitute model.",
 			);
 			this.lastModelResolution = next;
@@ -1626,6 +1639,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			frame.resolvedModelForDebug = getResolvedModelId(next, this.config.modelId);
 			this.activeSubstitutedFrom = walk.originalLogical;
 			this.transportRetries = 0;
+			this.resetRouteFailureChain();
 			return true;
 		}
 		return false;
@@ -1665,7 +1679,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		} else {
 			tail = " No eligible fallback model was available.";
 		}
-		return `${base}${explanation}${stop}${tail}`;
+		return `${base}${explanation}${stop}${tail}${this.describeMixedWalkFailures(walk)}`;
+	}
+
+	private describeMixedWalkFailures(walk: BoundAgentLoop["refusalWalk"]): string {
+		if (!walk?.failures.some((failure) => failure.kind === "route-exhaustion")) return "";
+		const failures = walk.failures.map(({ model, reason }) => `${model}: ${reason}`);
+		const skipped = walk.skipped.map(({ model, reason }) => `${model}: ${reason}`);
+		return `\nFallback walk: ${failures.join("; ")}${skipped.length ? `; skipped ${skipped.join("; ")}` : ""}.`;
 	}
 
 	/**
@@ -1905,6 +1926,43 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				error: formatError(error),
 			});
 		}
+		const chainError = formatRouteFailureChain(formatError(error), failureChain);
+		const walk = this.refusalWalk;
+		const currentLogical = this.logicalModelOf(this.lastModelResolution);
+		// A recorded pre-output route failure reaches this point only after the
+		// same-model route walk found no next route. Do not replay delivered output
+		// or promote an unclassified/request-scoped error to route exhaustion.
+		const exhaustedSubstitute =
+			walk &&
+			currentLogical &&
+			currentLogical !== walk.originalLogical &&
+			!this.aborted &&
+			!this.modelCallDeliveredOutput &&
+			!getRelayAttemptInfo(error)?.delivered &&
+			this.routeFailureRecordedFor === error &&
+			failureChain.length > 0;
+		if (exhaustedSubstitute) {
+			walk.attempted.add(currentLogical);
+			for (const { routeId } of failureChain) {
+				walk.attempts.push({
+					model_id: currentLogical,
+					route_id: routeId,
+					outcome: "route-error",
+					refusal_category: null,
+					credit_redeemed: false,
+					tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+					cost_usd: null,
+				});
+			}
+			walk.failures.push({
+				model: currentLogical,
+				reason: `routes exhausted: ${chainError}`,
+				kind: "route-exhaustion",
+			});
+			if (frame && this.advanceRefusalWalk(frame, walk, `Routes exhausted for ${currentLogical}`)) {
+				return { action: "retry", rebuildFrame: true };
+			}
+		}
 		this.resetRouteFailureChain();
 		const errMsg = error instanceof Error ? error.message : String(error);
 		if (chunks.length > 0) {
@@ -1941,7 +1999,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// provider-reported reset instead of failing outright, bounded by the
 		// auto-park window and the per-thread park chain cap.
 		let rateLimitNote: string | null = null;
-		if (!this.aborted && failureChain.length <= 1) {
+		// A resume would start from the original hint, which already refused in
+		// an active walk. Do not park and restart that walk on the original model.
+		if (!walk && !this.aborted && failureChain.length <= 1) {
 			const parked = this.tryParkOnUsageLimit(error);
 			if (parked?.kind === "parked") return parked.decision;
 			if (parked?.kind === "terminal") rateLimitNote = parked.note;
@@ -1952,11 +2012,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			statusCode: getLlmStatusCode(error) ?? null,
 			model: getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
 		});
-		const chainError = formatRouteFailureChain(formatError(error), failureChain);
 		const payloadNote =
 			classifyRouteError(error) === "payload_too_large" ? PAYLOAD_TOO_LARGE_NOTE : null;
 		const notes = [payloadNote, rateLimitNote].filter((n): n is string => n !== null);
-		const finalError = notes.length > 0 ? `${chainError}\n${notes.join("\n")}` : chainError;
+		const walkError = this.describeMixedWalkFailures(walk);
+		const terminalError = exhaustedSubstitute ? walkError.trimStart() : chainError + walkError;
+		const finalError = notes.length > 0 ? `${terminalError}\n${notes.join("\n")}` : terminalError;
 		this.emitAlert(`Error: ${finalError}`);
 		return { action: "error", error: finalError };
 	}

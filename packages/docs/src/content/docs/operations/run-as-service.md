@@ -237,11 +237,12 @@ curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' 
 
 `boundctl rollout set v0.0.280` upgrades every release host in the cluster, one at a time: spokes first in
 lexical host-ID order, the hub last (or first with `--hub-first`, or the hub alone with `--hub-only`).
-Hosts running a `dev` build are skipped and never block later hosts. Each host's daemon
-runs a reconciler that starts its own upgrade once every eligible host before it reports `upgraded` for
-the target. Watch progress with `boundctl rollout status`; the commands are listed under
-[`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster). The web UI offers
-the same controls under **Network > Rollout**, backed by `POST /api/rollout` (set a target),
+Hosts running a `dev` build are skipped unless cluster dev-mode is on and the host can upgrade itself.
+Each host starts its upgrade once every eligible host ahead of it reports `upgraded` for the target.
+You can expand a hub-only rollout to the rest of the cluster at the same version without restarting
+an already-upgraded hub. Use `boundctl rollout status` to see which host each pending host is
+waiting on; see [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
+The web UI offers the same controls under **Network > Rollout**, backed by `POST /api/rollout` (set a target),
 `POST /api/rollout/resume`, and `POST /api/rollout/clear`. Scripts calling these endpoints
 directly must send the `x-bound-rollout-control: 1` header and, with a body,
 `content-type: application/json`; requests without them are refused, so a page on another site
@@ -268,8 +269,7 @@ newer release with `SHA256SUMS` is published. See
 When it is a host's turn, its daemon starts `bound service upgrade` in the background, so the
 host needs the compiled binary under `bound service install`. Its output goes to
 `<data_dir>/rollout-upgrade.log`. The host stays `upgrading`, and the next host keeps waiting,
-until the upgrade finishes. A rollback halts the rollout and files an advisory. A host that runs
-`bound` from source halts the rollout with that reason instead.
+until the upgrade finishes. A rollback halts the rollout and files an advisory.
 
 ### Hosts that cannot replace their own binary
 

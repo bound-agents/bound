@@ -1272,14 +1272,18 @@ const rolloutRoutes = buildRouteMap({
 		status: buildCommand({
 			docs: { brief: "Show the rollout target, canary order, per-host state, and any halt" },
 			parameters: {
-				flags: { json: booleanFlag("Print the status as JSON"), dataDir: dataDirFlag },
+				flags: {
+					json: booleanFlag("Print the status as JSON"),
+					dataDir: dataDirFlag,
+					configDir: configDirFlag,
+				},
 			},
-			async func(this: CliContext, flags: { json: boolean; dataDir: string }) {
+			async func(this: CliContext, flags: { json: boolean; dataDir: string; configDir: string }) {
 				const { runRolloutStatus } = await import("./commands/rollout.js");
 				exitWith(
 					this,
 					await withDb(this.io, flags.dataDir, "rollout status", (db) =>
-						runRolloutStatus(db, this.io, flags.json),
+						runRolloutStatus(db, this.io, flags.json, flags.configDir),
 					),
 				);
 			},

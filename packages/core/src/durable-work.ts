@@ -872,15 +872,20 @@ export function reclassifyTransferExhaustedDeadLetters(
 	});
 }
 
-/** Retain consumed idempotency fences for the same one-hour window as legacy dispatch acknowledgements. */
-export function pruneConsumedDurableWork(db: Database, cutoff: string): number {
+/** Retain consumed fences for one hour, and staged inference parts until their request expires. */
+export function pruneConsumedDurableWork(
+	db: Database,
+	cutoff: string,
+	now = new Date().toISOString(),
+): number {
 	return instrument(
 		"consumed-prune",
 		"any",
 		() =>
 			db.run(
-				"DELETE FROM durable_work WHERE claim_state = 'consumed' AND consumed_at IS NOT NULL AND consumed_at < ?",
-				[cutoff],
+				`DELETE FROM durable_work WHERE claim_state = 'consumed' AND consumed_at IS NOT NULL AND consumed_at < ?
+				 AND (kind != 'inference_part' OR expires_at IS NULL OR expires_at <= ?)`,
+				[cutoff, now],
 			).changes,
 	);
 }

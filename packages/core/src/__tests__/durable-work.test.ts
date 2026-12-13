@@ -149,6 +149,17 @@ describe("durable_work", () => {
 		expect(rowState(db, "done")).toBeNull();
 	});
 
+	it("retains staged multipart bytes until request expiry even past the consumed cutoff", () => {
+		const expiry = "9999-02-01T00:00:00.000Z";
+		insertDurableWork(db, { ...row("part", "local", expiry), kind: "inference_part" });
+		const claim = claimLocalDurableWork(db, "local");
+		if (!claim?.claim_token) throw new Error("expected claim token");
+		expect(acknowledgeDurableWork(db, "part", claim.claim_token)).toBe(true);
+		const cutoff = "9999-01-01T00:00:00.000Z";
+		expect(pruneConsumedDurableWork(db, cutoff, cutoff)).toBe(0);
+		expect(pruneConsumedDurableWork(db, cutoff, expiry)).toBe(1);
+	});
+
 	it("prunes dead letters mis-filed from consumed rows and keeps genuine expiries (#453)", () => {
 		const expired = "2026-01-01T00:00:00.000Z";
 		insertDurableWork(db, row("misfiled", "local", expired));

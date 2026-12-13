@@ -1830,6 +1830,7 @@ export class WsTransport {
 			entryCount: rows.length,
 			frameBytes: frame.byteLength,
 			sent,
+			streamIds: [...new Set(rows.flatMap((row) => (row.stream_id ? [row.stream_id] : [])))],
 		});
 		this.noteSpoolSendOutcome(peerSiteId, sent, frameClass, rows.length, frame.byteLength);
 		return sent;
@@ -2159,6 +2160,7 @@ export class WsTransport {
 					sourceSiteId,
 					id: entry.id,
 					kind: entry.kind,
+					streamId: entry.stream_id,
 					error_class: error.constructor.name,
 				});
 				continue;
@@ -2168,6 +2170,15 @@ export class WsTransport {
 			// The token is opaque to this receiver — it never inspects or trusts it,
 			// only reflects it — so no new trust surface crosses the channel.
 			acked.push({ id: entry.id, token: entry.token });
+			if (entry.stream_id) {
+				this.config.logger?.debug("WsTransport stream row accepted", {
+					sourceSiteId,
+					targetSiteId: entry.target_site_id,
+					streamId: entry.stream_id,
+					id: entry.id,
+					kind: entry.kind,
+				});
+			}
 
 			// Wake the local durable consumer lane for rows this host consumes. The
 			// 4D-A lane runs on the relay-processor tick, nudged by relay:inbox. For

@@ -24,10 +24,12 @@ import {
 	compareSemver,
 	evaluateRolloutStep,
 	isDevVersion,
+	isHostEligibleForRollout,
 	isRolloutHaltStale,
 	type ReleaseHalt,
 	type ReleaseTarget,
 	statusSkippedFor,
+	statusUpgradedTo,
 	versionsMatch,
 } from "@bound/shared";
 import { buildRolloutTarget } from "../rollout.js";
@@ -182,10 +184,9 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 		if (target === null || !versionsMatch(outcome.version, target.version)) {
 			deps.clearOutcome();
 		} else if (outcome.ok && upgraded) {
-			const tick =
-				own?.state === "upgraded" && versionsMatch(own.version, target.version)
-					? ({ action: "upgraded" } as const)
-					: recordUpgraded(deps, target, effectiveHalt);
+			const tick = statusUpgradedTo(own, target)
+				? ({ action: "upgraded" } as const)
+				: recordUpgraded(deps, target, effectiveHalt);
 			deps.clearOutcome();
 			return tick;
 		} else {
@@ -206,13 +207,16 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 
 	if (target === null) return { action: "idle" };
 	if (
-		target.hub_only === true &&
-		(snapshot.hubSiteId === null || deps.siteId !== snapshot.hubSiteId)
+		!isHostEligibleForRollout(
+			{ site_id: deps.siteId, version: deps.localVersion },
+			target,
+			snapshot.hubSiteId,
+			snapshot.devMode,
+		)
 	) {
 		return { action: "skipped" };
 	}
 	if (isDevVersion(deps.localVersion)) {
-		if (!snapshot.devMode) return { action: "skipped" };
 		const participation = deps.devParticipation ?? "from-source";
 		if (participation !== "eligible") {
 			// Record the opt-out so later hosts in canary order do not wait on this one.
@@ -237,7 +241,7 @@ export async function reconcileRolloutOnce(deps: RolloutReconcilerDeps): Promise
 	}
 	const inFlight = own?.state === "upgrading" && versionsMatch(own.version, target.version);
 	if (upgraded) {
-		if (own?.state === "upgraded" && versionsMatch(own.version, target.version)) {
+		if (statusUpgradedTo(own, target)) {
 			return { action: "upgraded" };
 		}
 		// A host that already ran the target without an attempt from this
