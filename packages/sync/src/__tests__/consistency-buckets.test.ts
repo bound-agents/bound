@@ -164,6 +164,36 @@ describe("consistency bucketed digests (#410)", () => {
 		expect(requests[1].table_bucket_digests).toBeDefined();
 	});
 
+	it("keeps omitting v1 digests after a reconnect to the same bucket-capable hub (#649)", async () => {
+		await runBackfill();
+		const transport = cluster.spokes[0].wsTransport;
+		const peers = (transport as unknown as { peerConnections: Map<string, object> })
+			.peerConnections;
+		const [hubSiteId, hubPeer] = [...peers.entries()][0] as [string, object];
+		// A reconnect allocates a fresh PeerConnection for the same peer site.
+		peers.set(hubSiteId, { ...hubPeer });
+		await runBackfill();
+		expect(requests).toHaveLength(2);
+		expect(requests[0].table_digests).toBeDefined();
+		expect(requests[1].table_digests).toBeUndefined();
+		expect(requests[1].table_bucket_digests).toBeDefined();
+	});
+
+	it("returns to v1 digests when a previously bucket-capable hub stops answering with buckets", async () => {
+		await runBackfill();
+		const hub = internals(cluster.hub.wsTransport);
+		const recording = hub.handleConsistencyRequest;
+		hub.handleConsistencyRequest = (peerSiteId, payload) => {
+			const { table_bucket_digests: _buckets, resume_bucket_scope: _scope, ...legacy } = payload;
+			recording(peerSiteId, legacy);
+		};
+		await runBackfill();
+		await runBackfill();
+		expect(requests).toHaveLength(3);
+		expect(requests[1].table_digests).toBeUndefined();
+		expect(requests[2].table_digests).toBeDefined();
+	});
+
 	it("an old hub that ignores bucket digests falls back to v1 digests and converges", async () => {
 		const hubTransport = cluster.hub.wsTransport;
 		const hub = internals(hubTransport);

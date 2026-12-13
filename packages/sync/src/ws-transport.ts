@@ -11,6 +11,7 @@ import {
 	createChangeLogEntry,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	type DurableWorkRow,
+	deadLetterDurableWork,
 	deadLetterExpiredDurableWork,
 	findAdvisoryById,
 	findChangeLogEntryByHlc,
@@ -188,6 +189,18 @@ export interface WsTransportConfig {
 	 */
 	spoolRefusalSummaryMs?: number;
 	/**
+	 * Encoded-byte budget for one batched SPOOL_TRANSFER frame (#664). A batch
+	 * whose frame exceeds it is split; a single row that exceeds it still ships
+	 * alone if it fits {@link spoolTransferMaxFrameBytes}. Default 1 MiB.
+	 */
+	spoolTransferFrameBudgetBytes?: number;
+	/**
+	 * Largest SPOOL_TRANSFER frame the transport can carry (#664). A row whose
+	 * single-entry frame exceeds it is dead-lettered instead of sent. Default
+	 * 16 MiB, Bun's WebSocket `maxPayloadLength`.
+	 */
+	spoolTransferMaxFrameBytes?: number;
+	/**
 	 * Local vault key ring (replicated credential store, R-CS9/R-CS10). When set,
 	 * every authenticated peer link exchanges `VAULT_KEY_SYNC` right after
 	 * `addPeer`; when absent the frame is ignored.
@@ -335,6 +348,90 @@ const MAX_SNAPSHOT_FRAME_BYTES = 4 * 1024 * 1024;
  * changelog frame does not immediately trip backpressure on an idle socket.
  */
 const MAX_CHANGELOG_FRAME_BYTES = 1 * 1024 * 1024;
+/**
+ * Default encoded-byte budget for a batched SPOOL_TRANSFER frame (1 MiB).
+ * Row count alone does not bound a frame: escape-heavy JSON payloads grow on
+ * re-serialization, and the envelope plus encryption add more (#664). Kept
+ * below the default 2 MiB backpressureLimit like changelog frames.
+ */
+const MAX_SPOOL_FRAME_BYTES = 1 * 1024 * 1024;
+/**
+ * Default hard ceiling for one SPOOL_TRANSFER frame: Bun's WebSocket
+ * `maxPayloadLength` (16 MiB), which neither sync endpoint overrides. A larger
+ * message is rejected by the receiving socket, so sending it would only loop.
+ */
+const SPOOL_TRANSFER_MAX_FRAME_BYTES = 16 * 1024 * 1024;
+
+interface EncodedSpoolFrame {
+	frame: Uint8Array;
+	rows: DurableWorkRow[];
+}
+
+interface OversizedSpoolRow {
+	row: DurableWorkRow;
+	frameBytes: number;
+}
+
+function toSpoolTransferPayload(rows: DurableWorkRow[]): SpoolTransferPayload {
+	return {
+		entries: rows.map((row) => ({
+			id: row.id,
+			target_site_id: row.target_site_id,
+			source_site: row.source_site,
+			kind: row.kind,
+			payload: JSON.parse(row.payload),
+			idempotency_key: row.idempotency_key,
+			ref_id: row.ref_id,
+			stream_id: row.stream_id,
+			expires_at: row.expires_at,
+			received_at: row.received_at,
+			// Carry the OTEL trace carrier byte-for-byte so a hub-forwarded or
+			// peer-delivered row's consumer span parents correctly across the hop (#261).
+			trace_context: row.trace_context,
+			// The row is `transferring` with its generation token retained
+			// (begun by beginDurableWorkTransfer, or resumed with the same token on
+			// reconnect). Ship the token so the receiver echoes it in the ack and
+			// the sender retires EXACTLY this generation — never whatever token the
+			// row currently carries after a boot-recovery re-begin.
+			token: row.claim_token ?? "",
+		})),
+	};
+}
+
+/**
+ * Encode rows into SPOOL_TRANSFER frames by measured encoded size (#664): a
+ * batch whose frame exceeds `budget` is halved until every multi-row frame
+ * fits it. A lone row may exceed the budget up to `limit`; past `limit` it is
+ * reported oversized instead of encoded into a frame the peer cannot accept.
+ * Frames preserve the input row order.
+ */
+function encodeSpoolTransferFrames(
+	rows: DurableWorkRow[],
+	symmetricKey: Uint8Array,
+	budget: number,
+	limit: number,
+): { frames: EncodedSpoolFrame[]; oversized: OversizedSpoolRow[] } {
+	if (rows.length === 0) return { frames: [], oversized: [] };
+	const frame = encodeFrame(
+		WsMessageType.SPOOL_TRANSFER,
+		toSpoolTransferPayload(rows),
+		symmetricKey,
+	);
+	if (frame.byteLength <= budget) return { frames: [{ frame, rows }], oversized: [] };
+	if (rows.length === 1) {
+		const [row] = rows as [DurableWorkRow];
+		return frame.byteLength <= limit
+			? { frames: [{ frame, rows }], oversized: [] }
+			: { frames: [], oversized: [{ row, frameBytes: frame.byteLength }] };
+	}
+	const mid = Math.floor(rows.length / 2);
+	const left = encodeSpoolTransferFrames(rows.slice(0, mid), symmetricKey, budget, limit);
+	const right = encodeSpoolTransferFrames(rows.slice(mid), symmetricKey, budget, limit);
+	return {
+		frames: [...left.frames, ...right.frames],
+		oversized: [...left.oversized, ...right.oversized],
+	};
+}
 
 function toChangelogWireEntries(entries: ChangeLogEntry[]): ChangelogPushPayload["entries"] {
 	return entries.map((entry) => ({
@@ -1632,10 +1729,9 @@ export class WsTransport {
 		// generation back to pending under its token. The next written-push or drain
 		// retries; no attempt is charged (nothing went over the wire). A racing ack
 		// that retired this generation first makes the rollback a no-op via the fence.
-		const sent = this.sendSpoolTransfer(nextHop, [
-			{ ...row, claim_state: "transferring", claim_token: token },
-		]);
-		if (!sent) {
+		const begunRow: DurableWorkRow = { ...row, claim_state: "transferring", claim_token: token };
+		const sent = this.sendSpoolTransfer(nextHop, [begunRow]);
+		if (sent === "refused") {
 			rollbackUnsentDurableWorkTransfer(this.config.db, row.id, token);
 			// #456: nothing else re-drives a pending row on a live, persistently
 			// connected channel, so schedule a backoff drain to retry it.
@@ -1792,37 +1888,42 @@ export class WsTransport {
 	}
 
 	/**
-	 * Encode and send a SPOOL_TRANSFER frame carrying immutable work identity.
-	 * Rows must already be in `transferring` (the caller begins the transfer).
+	 * Encode rows into budgeted SPOOL_TRANSFER frames (#664) and dead-letter any
+	 * row too large for the transport limit. Rows must already be `transferring`.
 	 */
-	private sendSpoolTransfer(peerSiteId: string, rows: DurableWorkRow[]): boolean {
-		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) return false;
-
-		const payload: SpoolTransferPayload = {
-			entries: rows.map((row) => ({
+	private planSpoolTransferFrames(
+		peerSiteId: string,
+		peer: PeerConnection,
+		rows: DurableWorkRow[],
+	): EncodedSpoolFrame[] {
+		const limit = this.config.spoolTransferMaxFrameBytes ?? SPOOL_TRANSFER_MAX_FRAME_BYTES;
+		const budget = Math.min(
+			this.config.spoolTransferFrameBudgetBytes ?? MAX_SPOOL_FRAME_BYTES,
+			limit,
+		);
+		const { frames, oversized } = encodeSpoolTransferFrames(rows, peer.symmetricKey, budget, limit);
+		for (const { row, frameBytes } of oversized) {
+			// The peer socket would reject this frame on every retry, so park the row
+			// where the operator can see it instead of looping on the wire.
+			const error = `spool transfer frame too large: ${frameBytes} encoded bytes exceeds the ${limit}-byte WebSocket payload limit to peer ${peerSiteId}; shrink the ${row.kind} payload (for inference, trim attachments or context) and redrive`;
+			deadLetterDurableWork(this.config.db, row.id, error);
+			this.config.logger?.error("WsTransport spool row too large to transfer; dead-lettered", {
+				peerSiteId,
 				id: row.id,
-				target_site_id: row.target_site_id,
-				source_site: row.source_site,
 				kind: row.kind,
-				payload: JSON.parse(row.payload),
-				idempotency_key: row.idempotency_key,
-				ref_id: row.ref_id,
-				stream_id: row.stream_id,
-				expires_at: row.expires_at,
-				received_at: row.received_at,
-				// Carry the OTEL trace carrier byte-for-byte so a hub-forwarded or
-				// peer-delivered row's consumer span parents correctly across the hop (#261).
-				trace_context: row.trace_context,
-				// The row is `transferring` with its generation token retained
-				// (begun by beginDurableWorkTransfer, or resumed with the same token on
-				// reconnect). Ship the token so the receiver echoes it in the ack and
-				// the sender retires EXACTLY this generation — never whatever token the
-				// row currently carries after a boot-recovery re-begin.
-				token: row.claim_token ?? "",
-			})),
-		};
-		const frame = encodeFrame(WsMessageType.SPOOL_TRANSFER, payload, peer.symmetricKey);
+				frameBytes,
+				limitBytes: limit,
+			});
+		}
+		return frames;
+	}
+
+	/** Send one encoded SPOOL_TRANSFER frame, with #253/#596 send-path observability. */
+	private sendSpoolFrame(
+		peerSiteId: string,
+		peer: PeerConnection,
+		{ frame, rows }: EncodedSpoolFrame,
+	): boolean {
 		const frameClass = classifySpoolBatch(rows);
 		const sent = this.sendTracked(peer, frame, frameClass);
 		// #253 send-path observability: one debug line per batch send attempt so a wedge can be
@@ -1839,6 +1940,25 @@ export class WsTransport {
 		});
 		this.noteSpoolSendOutcome(peerSiteId, sent, frameClass, rows.length, frame.byteLength);
 		return sent;
+	}
+
+	/**
+	 * Encode and send SPOOL_TRANSFER frames carrying immutable work identity.
+	 * Rows must already be in `transferring` (the caller begins the transfer).
+	 * `"oversized"` means every row was dead-lettered and nothing was sent.
+	 */
+	private sendSpoolTransfer(
+		peerSiteId: string,
+		rows: DurableWorkRow[],
+	): "sent" | "refused" | "oversized" {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return "refused";
+		const frames = this.planSpoolTransferFrames(peerSiteId, peer, rows);
+		if (frames.length === 0) return "oversized";
+		for (const frame of frames) {
+			if (!this.sendSpoolFrame(peerSiteId, peer, frame)) return "refused";
+		}
+		return "sent";
 	}
 
 	/**
@@ -1936,32 +2056,44 @@ export class WsTransport {
 		let rolledBack = 0;
 		let refused = false;
 
+		// Row count caps how much one pass encodes at a time; the encoded byte
+		// budget decides frame boundaries (#664).
 		const batchSize = 100;
-		for (let i = 0; i < all.length; i += batchSize) {
+		const settled = new Set<string>();
+		let frameIndex = 0;
+		drain: for (let i = 0; i < all.length; i += batchSize) {
 			const batch = all.slice(i, i + batchSize);
-			const sent = this.sendSpoolTransfer(peerSiteId, batch);
-			if (!sent) {
-				this.config.logger?.debug("WsTransport spool drain backpressured", {
-					peerSiteId,
-					batchIndex: i / batchSize,
-				});
-				// FLIP-ONLY-WHEN-SENDABLE (#253 Defect B): roll the rows this drain just
-				// BEGAN (not the pre-existing transferring resends, which retain their
-				// generation for the next reconnect) back to pending under their tokens,
-				// so a refused batch leaves nothing stranded transferring with no frame on
-				// the wire. Rows already transferring at entry keep their state — they had
-				// a prior in-flight generation and their recovery is the reconnect/sweep
-				// path, not this drain. The begun set carries a non-null claim_token.
-				for (const row of batch) {
-					if (begun.some((b) => b.id === row.id) && row.claim_token) {
-						rollbackUnsentDurableWorkTransfer(this.config.db, row.id, row.claim_token);
-						rolledBack++;
-					}
+			const frames = this.planSpoolTransferFrames(peerSiteId, peer, batch);
+			const framed = new Set(frames.flatMap((frame) => frame.rows.map((row) => row.id)));
+			// Rows dropped from the plan were dead-lettered as oversized.
+			for (const row of batch) if (!framed.has(row.id)) settled.add(row.id);
+			for (const frame of frames) {
+				if (!this.sendSpoolFrame(peerSiteId, peer, frame)) {
+					this.config.logger?.debug("WsTransport spool drain backpressured", {
+						peerSiteId,
+						batchIndex: frameIndex,
+					});
+					refused = true;
+					break drain;
 				}
-				refused = true;
-				break;
+				frameIndex++;
+				sentCount += frame.rows.length;
+				for (const row of frame.rows) settled.add(row.id);
 			}
-			sentCount += batch.length;
+		}
+		if (refused) {
+			// FLIP-ONLY-WHEN-SENDABLE (#253 Defect B): roll every row this drain just
+			// BEGAN whose frame never left (the refused frame and everything after it)
+			// back to pending under its token, so nothing is stranded transferring
+			// with no frame on the wire. Rows already transferring at entry keep their
+			// state — they had a prior in-flight generation and their recovery is the
+			// reconnect/sweep path, not this drain.
+			for (const row of begun) {
+				if (settled.has(row.id) || !row.claim_token) continue;
+				if (rollbackUnsentDurableWorkTransfer(this.config.db, row.id, row.claim_token)) {
+					rolledBack++;
+				}
+			}
 		}
 
 		// #456: a refused batch left rows unsent on a live channel. Retry on a
@@ -3181,7 +3313,12 @@ export class WsTransport {
 		const pageRows = rows.slice(0, pageSize);
 		const pks = pageRows.map((row) => row.pk);
 		const hashStartedAt = performance.now();
-		const cached = getCachedRowStateHashes(this.config.db, table, pks);
+		const cached = getCachedRowStateHashes(
+			this.config.db,
+			table,
+			pks,
+			bucketScope === undefined ? undefined : "by-pk",
+		);
 		const entries = pageRows.flatMap((row) => {
 			const hash = cached.hashes.get(row.pk);
 			return hash ? [{ pk: row.pk, hash, modified_at: row.modified_at }] : [];
@@ -3359,12 +3496,13 @@ export class WsTransport {
 	} | null = null;
 
 	/**
-	 * Connections whose responder has answered with bucket-digest semantics
-	 * (#410). Once a connection proves it, requests on it omit the O(N) v1
-	 * table digest; a new connection starts over, so a downgraded hub gets v1
-	 * digests again on its first exchange.
+	 * Peer site ids whose responder has answered with bucket-digest semantics
+	 * (#410). Once a peer proves it, requests to it omit the O(N) v1 table
+	 * digest. Keyed by site id rather than connection so a WebSocket reconnect
+	 * does not re-send full v1 digests (#649); a response that ignores the bucket
+	 * digests sent (a downgraded hub) clears the entry so v1 digests return.
 	 */
-	private bucketDigestPeers = new WeakSet<PeerConnection>();
+	private bucketDigestPeers = new Set<string>();
 
 	private pendingConsistencyRequests = new Map<
 		string,
@@ -3436,7 +3574,10 @@ export class WsTransport {
 			table_bucket_digests?: Record<string, string[]>;
 			resume_bucket_scope?: number[];
 		} = { tables, request_id: requestId, trace_context: injectConsistencyTraceCarrier() };
-		const local = this.computeLocalTableDigests(tables, !this.bucketDigestPeers.has(hubPeer));
+		const local = this.computeLocalTableDigests(
+			tables,
+			!this.bucketDigestPeers.has(hubPeer.peerSiteId),
+		);
 		const sentDigests = local.digests;
 		const sentBucketSummaries = new Map<string, string>();
 		for (const [table, buckets] of local.bucketDigests) {
@@ -3575,7 +3716,9 @@ export class WsTransport {
 				: undefined;
 		const scopeRejected = rawScope !== undefined && scope === undefined;
 		if (scope !== undefined || isBucketDigestSummary(payload.digest)) {
-			this.bucketDigestPeers.add(req.peer);
+			this.bucketDigestPeers.add(req.peer.peerSiteId);
+		} else if (req.sentBucketSummaries.has(payload.table)) {
+			this.bucketDigestPeers.delete(req.peer.peerSiteId);
 		}
 		// Track the cursor so that if this exchange times out, we can resume
 		// from where the hub left off rather than restarting from scratch. A

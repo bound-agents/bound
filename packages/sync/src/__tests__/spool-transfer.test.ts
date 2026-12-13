@@ -109,7 +109,11 @@ function createNode(
 	isHub = false,
 	extra: Pick<
 		WsTransportConfig,
-		"spoolBackoffInitialMs" | "spoolBackoffMaxMs" | "spoolRefusalSummaryMs"
+		| "spoolBackoffInitialMs"
+		| "spoolBackoffMaxMs"
+		| "spoolRefusalSummaryMs"
+		| "spoolTransferFrameBudgetBytes"
+		| "spoolTransferMaxFrameBytes"
 	> = {},
 ): Node {
 	const db = createDb();
@@ -1796,6 +1800,216 @@ describe("spool transfer (4D-B)", () => {
 
 			sender.transport.removePeer("receiver");
 			expect(sender.transport.getOutboundFrameStats("receiver")).toEqual({});
+		});
+	});
+
+	describe("(o) encoded-byte budget for spool frames (#664)", () => {
+		const BUDGET = 64 * 1024;
+		const LIMIT = 256 * 1024;
+		let sender: Node;
+		let receiver: Node;
+
+		beforeEach(() => {
+			sender = createNode("sender", false, {
+				spoolTransferFrameBudgetBytes: BUDGET,
+				spoolTransferMaxFrameBytes: LIMIT,
+			});
+			receiver = createNode("receiver");
+		});
+		afterEach(() => {
+			sender.stop();
+			receiver.stop();
+		});
+
+		/** A payload whose JSON body is roughly `bytes` long; escapes inflate it on the wire. */
+		function bulkyPayload(id: string, bytes: number): string {
+			return JSON.stringify({ id, body: '"x\n'.repeat(Math.ceil(bytes / 4)) });
+		}
+
+		function transferFrames(node: Node): Uint8Array[] {
+			return node.sent.filter((frame) => {
+				const decoded = decodeFrame(frame, KEY);
+				return decoded.ok && decoded.value.type === WsMessageType.SPOOL_TRANSFER;
+			});
+		}
+
+		it("splits a drain into frames that each fit the encoded byte budget", () => {
+			setPeerCapability(sender.db, "receiver", true);
+			connect(sender, "receiver");
+			// Each row is individually small, but escape-heavy JSON nearly doubles on
+			// the wire: 12 rows of ~12 KiB raw is far past the 64 KiB frame budget.
+			for (let index = 0; index < 12; index++) {
+				seedPendingRow(
+					sender,
+					{
+						id: `bulk-${index}`,
+						target_site_id: "receiver",
+						source_site: "sender",
+						payload: bulkyPayload(`bulk-${index}`, 12 * 1024),
+					},
+					false,
+				);
+			}
+			sender.transport.drainDurableWorkSpool("receiver");
+
+			const frames = transferFrames(sender);
+			expect(frames.length).toBeGreaterThan(1);
+			for (const frame of frames) expect(frame.byteLength).toBeLessThanOrEqual(BUDGET);
+			const ids = decodeSpoolFrames(sender).flatMap((frame) =>
+				frame.type === WsMessageType.SPOOL_TRANSFER
+					? frame.payload.entries.map((entry) => entry.id)
+					: [],
+			);
+			expect(ids.sort()).toEqual(Array.from({ length: 12 }, (_, i) => `bulk-${i}`).sort());
+
+			// Every split frame is acked independently and retires exactly its rows.
+			connect(receiver, "sender");
+			for (const frame of frames) {
+				const decoded = decodeFrame(frame, KEY);
+				if (!decoded.ok || decoded.value.type !== WsMessageType.SPOOL_TRANSFER) continue;
+				act(receiver, () =>
+					receiver.transport.handleSpoolTransfer(
+						"sender",
+						decoded.value.payload as SpoolTransferPayload,
+					),
+				);
+			}
+			for (const ack of decodeSpoolFrames(receiver)) {
+				if (ack.type !== WsMessageType.SPOOL_TRANSFER_ACK) continue;
+				act(sender, () => sender.transport.handleSpoolTransferAck("receiver", ack.payload));
+			}
+			for (let index = 0; index < 12; index++) {
+				expect(rowState(sender.db, `bulk-${index}`)).toBeNull();
+				expect(rowState(receiver.db, `bulk-${index}`)?.claim_state).toBe("pending");
+			}
+		});
+
+		it("sends a row larger than the budget alone when it still fits the transport limit", () => {
+			setPeerCapability(sender.db, "receiver", true);
+			connect(sender, "receiver");
+			seedPendingRow(
+				sender,
+				{
+					id: "big-alone",
+					target_site_id: "receiver",
+					source_site: "sender",
+					payload: bulkyPayload("big-alone", 80 * 1024),
+				},
+				false,
+			);
+			seedPendingRow(
+				sender,
+				{ id: "small-sibling", target_site_id: "receiver", source_site: "sender" },
+				false,
+			);
+			sender.transport.drainDurableWorkSpool("receiver");
+
+			const frames = transferFrames(sender);
+			expect(frames.length).toBe(2);
+			const sizes = frames.map((frame) => frame.byteLength).sort((a, b) => a - b);
+			expect(sizes[0]).toBeLessThanOrEqual(BUDGET);
+			expect(sizes[1]).toBeGreaterThan(BUDGET);
+			expect(sizes[1]).toBeLessThanOrEqual(LIMIT);
+			expect(rowState(sender.db, "big-alone")?.claim_state).toBe("transferring");
+			expect(rowState(sender.db, "small-sibling")?.claim_state).toBe("transferring");
+		});
+
+		it("dead-letters a row that cannot fit the transport limit with an actionable error and keeps its siblings moving", () => {
+			setPeerCapability(sender.db, "receiver", true);
+			connect(sender, "receiver");
+			seedPendingRow(
+				sender,
+				{
+					id: "too-big",
+					target_site_id: "receiver",
+					source_site: "sender",
+					kind: "inference_request",
+					payload: bulkyPayload("too-big", 400 * 1024),
+				},
+				false,
+			);
+			seedPendingRow(
+				sender,
+				{ id: "fits", target_site_id: "receiver", source_site: "sender" },
+				false,
+			);
+			sender.transport.drainDurableWorkSpool("receiver");
+
+			const ids = decodeSpoolFrames(sender).flatMap((frame) =>
+				frame.type === WsMessageType.SPOOL_TRANSFER
+					? frame.payload.entries.map((entry) => entry.id)
+					: [],
+			);
+			expect(ids).toEqual(["fits"]);
+			const dead = rowState(sender.db, "too-big");
+			expect(dead?.claim_state).toBe("dead_letter");
+			expect(dead?.last_error).toContain("spool transfer frame too large");
+			expect(dead?.last_error).toContain(`${LIMIT}-byte`);
+			expect(
+				sender.logs.some(
+					(log) =>
+						log.level === "error" &&
+						log.message.includes("too large") &&
+						log.context?.id === "too-big" &&
+						log.context?.kind === "inference_request",
+				),
+			).toBe(true);
+		});
+
+		it("dead-letters an oversized row on the written-push path instead of sending it", () => {
+			setPeerCapability(sender.db, "receiver", true);
+			connect(sender, "receiver");
+			seedPendingRow(sender, {
+				id: "push-too-big",
+				target_site_id: "receiver",
+				source_site: "sender",
+				payload: bulkyPayload("push-too-big", 400 * 1024),
+			});
+			expect(transferFrames(sender)).toHaveLength(0);
+			expect(rowState(sender.db, "push-too-big")?.claim_state).toBe("dead_letter");
+		});
+
+		it("rolls back every begun row whose split frame never left when a later frame is refused", () => {
+			setPeerCapability(sender.db, "receiver", true);
+			let accepted = 0;
+			sender.transport.addPeer(
+				"receiver",
+				(frame) => {
+					sender.sent.push(frame);
+					accepted++;
+					return accepted === 1;
+				},
+				KEY,
+			);
+			for (let index = 0; index < 12; index++) {
+				seedPendingRow(
+					sender,
+					{
+						id: `split-${index}`,
+						target_site_id: "receiver",
+						source_site: "sender",
+						payload: bulkyPayload(`split-${index}`, 12 * 1024),
+					},
+					false,
+				);
+			}
+			sender.transport.drainDurableWorkSpool("receiver");
+
+			const first = decodeFrame(sender.sent[0] as Uint8Array, KEY);
+			if (!first.ok || first.value.type !== WsMessageType.SPOOL_TRANSFER) {
+				throw new Error("expected the first frame to be a spool transfer");
+			}
+			const delivered = new Set(
+				(first.value.payload as SpoolTransferPayload).entries.map((entry) => entry.id),
+			);
+			expect(delivered.size).toBeGreaterThan(0);
+			expect(delivered.size).toBeLessThan(12);
+			for (let index = 0; index < 12; index++) {
+				const id = `split-${index}`;
+				expect(rowState(sender.db, id)?.claim_state).toBe(
+					delivered.has(id) ? "transferring" : "pending",
+				);
+			}
 		});
 	});
 });

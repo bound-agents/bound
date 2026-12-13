@@ -104,15 +104,18 @@ export interface CachedRowStateHashes {
  * select full rows and are populated before the surrounding consistency exchange
  * observes the returned map.
  *
- * With `bucket`, every requested PK must belong to that digest bucket (#410):
- * the cache is then read through the `(table_name, bucket, pk)` index instead
- * of a PK range, which for a hash-spread bucket would span the whole table.
+ * With `bucket`, the cache is read through the `(table_name, bucket, pk)` index
+ * bounded by each bucket's own PK range, never by one PK range over the whole
+ * request: hash-spread digest buckets (#410) put a page's PKs across nearly the
+ * full key space, so a single range would scan the table's entire cache (#649).
+ * A number asserts every PK belongs to that bucket; `"by-pk"` groups the PKs
+ * by their own bucket first, for pages that span several buckets.
  */
 export function getCachedRowStateHashes(
 	db: Database,
 	table: SyncedTableName,
 	pks: readonly string[],
-	bucket?: number,
+	bucket?: number | "by-pk",
 ): CachedRowStateHashes {
 	if (pks.length === 0) return { hashes: new Map(), cacheHitCount: 0, cacheMissCount: 0 };
 	const uniquePks = [...new Set(pks)];
@@ -156,11 +159,30 @@ export function getCachedRowStateHashes(
 				)
 				.all(table, firstPk, lastPk) as Array<{ pk: string; state_hash: string }>;
 		} else {
-			cached = db
-				.query(
-					"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND bucket = ? ORDER BY pk ASC",
-				)
-				.all(table, bucket) as Array<{ pk: string; state_hash: string }>;
+			const groups = new Map<number, string[]>();
+			if (bucket === "by-pk") {
+				for (const pk of uniquePks) {
+					const pkBucket = computePkBucket(pk);
+					const group = groups.get(pkBucket);
+					if (group) group.push(pk);
+					else groups.set(pkBucket, [pk]);
+				}
+			} else {
+				groups.set(bucket, uniquePks);
+			}
+			// Raw read justification: row_state_hashes is a host-local cache table, not a synced table.
+			const byBucket = db.query(
+				"SELECT pk, state_hash FROM row_state_hashes WHERE table_name = ? AND bucket = ? AND pk >= ? AND pk <= ? ORDER BY pk ASC",
+			);
+			cached = [];
+			for (const [groupBucket, groupPks] of groups) {
+				const [firstPk, lastPk] = utf8Range(groupPks);
+				const rows = byBucket.all(table, groupBucket, firstPk, lastPk) as Array<{
+					pk: string;
+					state_hash: string;
+				}>;
+				for (const row of rows) cached.push(row);
+			}
 		}
 		for (const row of cached) {
 			if (!requested.has(row.pk)) continue;

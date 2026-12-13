@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { HLC_ZERO } from "@bound/shared";
+import { HLC_ZERO, type SyncedTableName, TABLE_REDUCER_MAP } from "@bound/shared";
 import {
 	CONSISTENCY_TABLES,
 	getPkColumn,
@@ -450,28 +450,32 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		}
 		if (!consistencyTables.has(table)) continue;
 		// Bucket-scoped reads (`WHERE <bucket expr> = ? ORDER BY pk`) walk this
-		// index instead of the whole table. For `messages`, include `role` and
-		// `modified_at` so `recomputeBucketDigest` (`WHERE role != 'system'`) and
-		// `getBucketScopePage` stay covering-index scans instead of doing one
-		// random table lookup per message row.
+		// index instead of the whole table. It also carries every column
+		// `getBucketScopePage` selects (`modified_at`, or the `credentials`
+		// generation ordering key) so bucket pages stay covering-index scans
+		// instead of one random heap lookup per row on wide tables such as
+		// `turns` (#649). `messages` adds `role` for the invariant #19 filter.
 		const bucketIdxName = `idx_${table}_digest_bucket`;
-		if (table === "messages") {
-			const existingMsgBucketIdx = db
-				.query<{ sql: string | null }, [string]>(
-					"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-				)
-				.get(bucketIdxName);
-			if (existingMsgBucketIdx?.sql && !existingMsgBucketIdx.sql.includes("role")) {
-				db.run(`DROP INDEX ${bucketIdxName}`);
-			}
-			db.run(
-				`CREATE INDEX IF NOT EXISTS ${bucketIdxName} ON ${table} (${bucketSqlExpression(pk)}, ${pk}, role, modified_at)`,
-			);
-		} else {
-			db.run(
-				`CREATE INDEX IF NOT EXISTS ${bucketIdxName} ON ${table} (${bucketSqlExpression(pk)}, ${pk})`,
-			);
+		const coveringColumns =
+			table === "messages"
+				? ["role", "modified_at"]
+				: TABLE_REDUCER_MAP[table as SyncedTableName] === "credential-generation"
+					? ["generation", "modified_at", "updated_by"]
+					: ["modified_at"];
+		const existingBucketIdx = db
+			.query<{ sql: string | null }, [string]>(
+				"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(bucketIdxName);
+		if (
+			existingBucketIdx?.sql &&
+			!coveringColumns.every((column) => existingBucketIdx.sql?.includes(column))
+		) {
+			db.run(`DROP INDEX ${bucketIdxName}`);
 		}
+		db.run(
+			`CREATE INDEX IF NOT EXISTS ${bucketIdxName} ON ${table} (${bucketSqlExpression(pk)}, ${pk}, ${coveringColumns.join(", ")})`,
+		);
 		for (const [operation, references] of [
 			["insert", ["NEW"]],
 			["update", ["NEW", "OLD"]],

@@ -220,6 +220,7 @@ export function getBackfillableEntriesSorted(
 		db,
 		table,
 		rows.map((row) => String(row[pkCol])),
+		buckets === undefined ? undefined : "by-pk",
 	);
 	return rows.flatMap((row) => {
 		const pk = String(row[pkCol]);

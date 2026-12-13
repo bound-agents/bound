@@ -15,7 +15,9 @@ import {
 	refreshTableBucketDigests,
 	summarizeBucketDigests,
 } from "../consistency";
+import { applyMetricsSchema } from "../metrics-schema";
 import { bucketSqlExpression, computePkBucket, TABLE_DIGEST_BUCKET_COUNT } from "../row-buckets";
+import { getCachedRowStateHashes } from "../row-hash-cache";
 import { applySchema, installRowHashInvalidationTriggers } from "../schema";
 
 const NOW = Date.parse("2026-12-03T12:00:00.000Z");
@@ -479,5 +481,111 @@ describe("row_state_hashes bucket migration (#410)", () => {
 			.get();
 		expect(msgIdx?.sql).toContain("role");
 		expect(msgIdx?.sql).toContain("modified_at");
+	});
+
+	it("upgrades a legacy non-covering bucket index on other consistency tables (#649)", () => {
+		using db = freshDb();
+		applyMetricsSchema(db);
+		installRowHashInvalidationTriggers(db);
+		db.run("DROP INDEX idx_turns_digest_bucket");
+		db.run(`CREATE INDEX idx_turns_digest_bucket ON turns (${bucketSqlExpression("id")}, id)`);
+
+		installRowHashInvalidationTriggers(db);
+
+		const turnsIdx = db
+			.query<{ sql: string }, []>(
+				"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_turns_digest_bucket'",
+			)
+			.get();
+		expect(turnsIdx?.sql).toContain("modified_at");
+	});
+});
+
+describe("bucket-scoped reads stay index-bounded on large tables (#649)", () => {
+	function pagePlan(db: Database, table: string, pk: string, ordering: string): string[] {
+		const expr = bucketSqlExpression(pk);
+		return (
+			db
+				.query(
+					`EXPLAIN QUERY PLAN SELECT ${pk} AS pk, ${ordering}, ${expr} AS bucket FROM ${table} WHERE ${expr} IN (1, 3) ORDER BY ${expr} ASC, ${pk} ASC LIMIT 100`,
+				)
+				.all() as Array<{ detail: string }>
+		).map((step) => step.detail);
+	}
+
+	it("a turns bucket page is a covering-index scan", () => {
+		using db = freshDb();
+		applyMetricsSchema(db);
+		installRowHashInvalidationTriggers(db);
+		expect(
+			pagePlan(db, "turns", "id", "modified_at").some((detail) =>
+				detail.includes("COVERING INDEX idx_turns_digest_bucket"),
+			),
+		).toBe(true);
+	});
+
+	it("a credentials bucket page covers its generation ordering key", () => {
+		using db = freshDb();
+		expect(
+			pagePlan(
+				db,
+				"credentials",
+				"id",
+				"printf('%020d|%s|%s', generation, modified_at, updated_by) AS modified_at",
+			).some((detail) => detail.includes("COVERING INDEX idx_credentials_digest_bucket")),
+		).toBe(true);
+	});
+
+	/** Wrap `db` so every SQL text it prepares is recorded. */
+	function recordingDb(db: Database): { db: Database; sql: string[] } {
+		const sql: string[] = [];
+		const proxy = new Proxy(db, {
+			get(target, property, receiver) {
+				if (property === "query") {
+					return (text: string) => {
+						sql.push(text);
+						return target.query(text);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		return { db: proxy, sql };
+	}
+
+	it("bucket-scoped entries read row_state_hashes per bucket, never by a table-wide PK range", () => {
+		using db = freshDb();
+		for (let i = 0; i < 400; i++) insertMessage(db, crypto.randomUUID());
+		getBackfillableEntriesSorted(db, "messages");
+		const buckets = [2, 9, 40];
+		const recorder = recordingDb(db);
+		const entries = getBackfillableEntriesSorted(recorder.db, "messages", buckets);
+
+		expect(entries.length).toBeGreaterThan(0);
+		expect(entries.every((entry) => buckets.includes(computePkBucket(entry.pk)))).toBe(true);
+		const cacheReads = recorder.sql.filter((text) => text.includes("FROM row_state_hashes"));
+		expect(cacheReads.length).toBeGreaterThan(0);
+		expect(cacheReads.every((text) => text.includes("bucket = ?"))).toBe(true);
+		const plan = db
+			.query(`EXPLAIN QUERY PLAN ${cacheReads[0]}`)
+			.all("messages", 2, "a", "b") as Array<{ detail: string }>;
+		expect(plan.some((step) => step.detail.includes("idx_row_state_hashes_bucket"))).toBe(true);
+	});
+
+	it("a bucket-scoped page resolves cached hashes from its own buckets only", () => {
+		using db = freshDb();
+		for (let i = 0; i < 400; i++) insertMessage(db, crypto.randomUUID());
+		getBackfillableEntriesSorted(db, "messages");
+		const page = getBucketScopePage(db, "messages", [5, 6], {}, 1000);
+		const result = getCachedRowStateHashes(
+			db,
+			"messages",
+			page.map((row) => row.pk),
+			"by-pk",
+		);
+		expect(result.cacheMissCount).toBe(0);
+		expect(result.cacheHitCount).toBe(page.length);
+		expect(result.hashes.size).toBe(page.length);
 	});
 });
