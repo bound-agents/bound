@@ -375,7 +375,7 @@ subscriptions, with failover to standbys.
 | `signing_secret` | string | absent | Webhook signing secret. Rejected when `platform` is `telegram`. |
 | `allowed_users` | array&lt;string&gt; | `[]` | Connector-local platform user filter. For Discord, this filters DMs and interactions. For Telegram, entries must be numeric user IDs and combine with `allowlist.json` `platforms.telegram` mappings to gate both private chats and groups. |
 | `leadership` | enum | `auto` | `auto`, `leader`, `standby`, or `all` — this host's role in leader election. |
-| `failover_threshold_ms` | int > 0 | `30000` | How long a leader may be silent before a standby takes over. |
+| `failover_threshold_ms` | int > 0 | `300000` | How long a leader may be silent before a standby takes over. Values below `300000` are raised to `300000` (2.5 host heartbeats). |
 
 ---
 

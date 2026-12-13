@@ -1,8 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
-import type { Logger, PlatformConnectorConfig } from "@bound/shared";
+import { applySchema, setChangelogEventBus } from "@bound/core";
+import { type Logger, type PlatformConnectorConfig, TypedEventEmitter } from "@bound/shared";
 import { PlatformLeaderElection } from "../leader-election.js";
+
+// These tests use millisecond thresholds; drop the host-heartbeat floor (#659)
+// so the configured threshold applies verbatim.
+const noHeartbeatFloor = { hostHeartbeatIntervalMs: 0 };
 
 // Mock connector for testing
 class MockConnector {
@@ -84,6 +88,8 @@ describe("PlatformLeaderElection", () => {
 				db,
 				siteId,
 				"https://localhost:3000",
+				undefined,
+				noHeartbeatFloor,
 			);
 
 			await election.start();
@@ -100,6 +106,35 @@ describe("PlatformLeaderElection", () => {
 			expect(leaderRow?.value).toBe(siteId);
 
 			election.stop();
+		});
+
+		it("emits changelog:written for the claim so peers receive it without waiting for backfill (#659)", async () => {
+			const bus = new TypedEventEmitter();
+			const events: Array<{ hlc: string; tableName: string; siteId: string }> = [];
+			bus.on("changelog:written", (event) => events.push(event));
+			setChangelogEventBus(bus);
+			try {
+				const election = new PlatformLeaderElection(
+					mockConnector,
+					{ platform: "discord", failover_threshold_ms: 50, allowed_users: [] },
+					db,
+					"site-1",
+					undefined,
+					undefined,
+					noHeartbeatFloor,
+				);
+				await election.start();
+				election.stop();
+
+				const claim = events.find((event) => event.tableName === "cluster_config");
+				expect(claim?.siteId).toBe("site-1");
+				const entry = db
+					.query<{ row_id: string }, [string]>("SELECT row_id FROM change_log WHERE hlc = ?")
+					.get(claim?.hlc ?? "");
+				expect(entry?.row_id).toBe("platform_leader:discord");
+			} finally {
+				setChangelogEventBus(null);
+			}
 		});
 	});
 
@@ -133,7 +168,15 @@ describe("PlatformLeaderElection", () => {
 				[siteId, "host-1", "https://localhost:3000", now, 0],
 			);
 
-			const election = new PlatformLeaderElection(mockConnector, config, db, siteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				siteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 
 			await election.start();
 
@@ -175,7 +218,15 @@ describe("PlatformLeaderElection", () => {
 				[selfSiteId, "my-host", "https://localhost:3000", now, 0],
 			);
 
-			const election = new PlatformLeaderElection(mockConnector, config, db, selfSiteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				selfSiteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 
 			await election.start();
 
@@ -219,7 +270,15 @@ describe("PlatformLeaderElection", () => {
 				[usurperSiteId, "usurper-host", "https://usurper:3000", usurperFresh, 0],
 			);
 
-			const election = new PlatformLeaderElection(mockConnector, config, db, selfSiteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				selfSiteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 			await election.start();
 			expect(election.isLeader()).toBe(true);
 			expect(mockConnector.connectCallCount).toBe(1);
@@ -264,7 +323,15 @@ describe("PlatformLeaderElection", () => {
 			};
 
 			const siteId = "site-1";
-			const election = new PlatformLeaderElection(mockConnector, config, db, siteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				siteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 
 			await election.start();
 			expect(mockConnector.connectCallCount).toBe(1);
@@ -290,6 +357,7 @@ describe("PlatformLeaderElection", () => {
 				"site-1",
 				undefined,
 				logger,
+				noHeartbeatFloor,
 			);
 
 			await election.start();
@@ -317,7 +385,15 @@ describe("PlatformLeaderElection", () => {
 			mockConnector.disconnectError = new Error("Disconnect failed");
 
 			const siteId = "site-1";
-			const election = new PlatformLeaderElection(mockConnector, config, db, siteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				siteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 
 			await election.start();
 			expect(mockConnector.connectCallCount).toBe(1);
@@ -338,7 +414,15 @@ describe("PlatformLeaderElection", () => {
 			};
 
 			const siteId = "site-1";
-			const election = new PlatformLeaderElection(mockConnector, config, db, siteId);
+			const election = new PlatformLeaderElection(
+				mockConnector,
+				config,
+				db,
+				siteId,
+				undefined,
+				undefined,
+				noHeartbeatFloor,
+			);
 
 			await election.start();
 			expect(mockConnector.connectCallCount).toBe(1);

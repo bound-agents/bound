@@ -46,7 +46,7 @@ Standalone `platforms.json` and `platforms.js` files are deprecated; run `boundc
 
 Do not set `signing_secret` on a Telegram connector; startup validation rejects it.
 
-For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `30000`) sets how long a leader may be silent before a standby takes over. Only the leader host polls Telegram. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
+For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `300000`, 5 minutes) sets how long a leader may be silent before a standby takes over. Values below `300000` are raised to `300000`, because hosts only report liveness every 2 minutes. Only the leader host polls Telegram. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
 
 ## Map Telegram users to Bound users
 

@@ -75,6 +75,9 @@ it("refines a stopped/standby/serving machine under ownership changes and repeat
 				config,
 				db,
 				self,
+				undefined,
+				undefined,
+				{ hostHeartbeatIntervalMs: 0 },
 			);
 			let phase: "stopped" | "standby" | "serving" = "stopped";
 			let seat = self;
@@ -158,6 +161,9 @@ it("does not rearm a stopped election when an in-flight transition settles", asy
 				config,
 				db,
 				self,
+				undefined,
+				undefined,
+				{ hostHeartbeatIntervalMs: 0 },
 			);
 			try {
 				let pending: Promise<unknown>;

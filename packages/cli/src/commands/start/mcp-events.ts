@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { MCPClient } from "@bound/agent";
 import { PlatformLeaderElection, type PlatformMcpRegistry } from "@bound/platforms";
 import type { Logger } from "@bound/shared";
+import { DEFAULT_FAILOVER_THRESHOLD_MS } from "@bound/shared";
 
 /** Leader-election seat for one external MCP Events server (`platform_leader:<key>`). */
 export function mcpEventsLeaderPlatform(serverName: string): string {
@@ -25,7 +26,7 @@ const defaultElectionFactory: ElectionFactory = (connector, deps) =>
 			platform: connector.platform,
 			allowed_users: [],
 			leadership: "auto",
-			failover_threshold_ms: 30_000,
+			failover_threshold_ms: DEFAULT_FAILOVER_THRESHOLD_MS,
 		},
 		deps.db,
 		deps.siteId,

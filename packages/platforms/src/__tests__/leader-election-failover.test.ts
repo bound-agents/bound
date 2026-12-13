@@ -4,6 +4,9 @@ import { applySchema } from "@bound/core";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { PlatformLeaderElection, platformMetricName } from "../leader-election.js";
 
+// Millisecond thresholds below; drop the host-heartbeat floor (#659).
+const noHeartbeatFloor = { hostHeartbeatIntervalMs: 0 };
+
 // Covers the failure/transition branches leader-election.test.ts leaves cold:
 // the claimLeadership connect-rejection unwind, the ownership-watch disconnect
 // failure log ("ownership_replaced"), and the standby-staleness takeover when
@@ -63,6 +66,9 @@ it("stop during a pending connect disconnects the late activation without arming
 		config,
 		db,
 		"site-1",
+		undefined,
+		undefined,
+		noHeartbeatFloor,
 	);
 	try {
 		const started = election.start();
@@ -86,6 +92,9 @@ it("stop during a pending demotion does not bring the standby timer back", async
 		config,
 		db,
 		"site-1",
+		undefined,
+		undefined,
+		noHeartbeatFloor,
 	);
 	try {
 		await election.start();
@@ -118,6 +127,9 @@ it("retries standby promotion after a transient connect failure", async () => {
 		config,
 		db,
 		"site-1",
+		undefined,
+		undefined,
+		noHeartbeatFloor,
 	);
 	try {
 		const now = new Date().toISOString();
@@ -160,7 +172,15 @@ describe("claimLeadership failure unwind", () => {
 			},
 			disconnect: async () => {},
 		};
-		const election = new PlatformLeaderElection(connector, config, db, "site-1");
+		const election = new PlatformLeaderElection(
+			connector,
+			config,
+			db,
+			"site-1",
+			undefined,
+			undefined,
+			noHeartbeatFloor,
+		);
 
 		await expect(election.start()).rejects.toThrow("gateway login failed");
 		// The claim wrote cluster_config, but the connect rejection must leave the
@@ -198,7 +218,15 @@ describe("ownership watch disconnect-failure logging", () => {
 			[usurper, "usurper-host", "https://usurper:3000", fresh, 0],
 		);
 
-		const election = new PlatformLeaderElection(connector, config, db, self, undefined, logger);
+		const election = new PlatformLeaderElection(
+			connector,
+			config,
+			db,
+			self,
+			undefined,
+			logger,
+			noHeartbeatFloor,
+		);
 		await election.start();
 		expect(election.isLeader()).toBe(true);
 		expect(connectCalls).toBe(1);
@@ -252,7 +280,15 @@ describe("standby takeover when leader host record is gone", () => {
 			[self, "my-host", "https://localhost:3000", now, 0],
 		);
 
-		const election = new PlatformLeaderElection(connector, config, db, self);
+		const election = new PlatformLeaderElection(
+			connector,
+			config,
+			db,
+			self,
+			undefined,
+			undefined,
+			noHeartbeatFloor,
+		);
 		await election.start();
 		// No hosts row named us as leader; we enter standby.
 		expect(election.isLeader()).toBe(false);

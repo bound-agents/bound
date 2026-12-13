@@ -40,7 +40,7 @@ Connectors can also publish server-level `instructions` (for example, platform m
 
 ## Leader election and intake recovery
 
-Active event streams and pollers for a platform run on a single host elected through `cluster_config['platform_leader:<platform>']` (and `mcp-events:<name>` for external MCP event servers). Standby hosts poll the leader's `hosts.modified_at` heartbeat and claim leadership once it exceeds `failover_threshold_ms`; an active leader watches its seat and disconnects if replaced while asleep.
+Active event streams and pollers for a platform run on a single host elected through `cluster_config['platform_leader:<platform>']` (and `mcp-events:<name>` for external MCP event servers). Standby hosts poll the leader's `hosts.modified_at` heartbeat and claim leadership once it exceeds `failover_threshold_ms` (default 5 minutes; values below 2.5 host heartbeats, i.e. 300000 ms, are raised to that floor); an active leader watches its seat and disconnects if replaced while asleep.
 
 Accepted connector events land in host-local `durable_work` as `connector_intake` rows (7-day TTL) before `connector:event:<handleId>` fires, and cursors persist to `connector_handles.cursor`. Every host reconciles its own stale (> 15 min) unclaimed intake rows regardless of current leadership, re-emitting live bindings locally and dead-lettering orphaned ones (recoverable via `workspool` in `bms_bash`).
 

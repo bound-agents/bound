@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { createChangeLogEntry } from "@bound/core";
+import { HOST_HEARTBEAT_INTERVAL, withChangeLog } from "@bound/core";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { counter, histogram } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
@@ -18,6 +18,31 @@ export function platformMetricName(platform: string): string {
 	return KNOWN_PLATFORM_METRIC_NAMES.has(platform) ? platform : "other";
 }
 
+/**
+ * Staleness is judged from `hosts.modified_at`, which a healthy host only
+ * refreshes every host-heartbeat interval. A failover threshold at or below
+ * that interval makes a live leader look stale for most of every heartbeat
+ * period, so standbys would take the seat from healthy leaders (#659). The
+ * effective threshold is therefore never below this multiple of the
+ * heartbeat interval: one missed heartbeat plus jitter and sync delay.
+ */
+export const MIN_FAILOVER_HEARTBEAT_MULTIPLE = 2.5;
+
+export function effectiveFailoverThresholdMs(
+	configuredMs: number,
+	hostHeartbeatIntervalMs: number = HOST_HEARTBEAT_INTERVAL,
+): number {
+	return Math.max(
+		configuredMs,
+		Math.ceil(hostHeartbeatIntervalMs * MIN_FAILOVER_HEARTBEAT_MULTIPLE),
+	);
+}
+
+export interface PlatformLeaderElectionOptions {
+	/** Cadence of `hosts.modified_at` refreshes; defaults to HOST_HEARTBEAT_INTERVAL. */
+	hostHeartbeatIntervalMs?: number;
+}
+
 // NOTE: Host heartbeat (hosts.modified_at) is handled by startHostHeartbeat() in @bound/core.
 // This class only manages platform leader election via cluster_config.
 
@@ -29,7 +54,9 @@ export function platformMetricName(platform: string): string {
  *   - If this host is already leader, it reclaims (idempotent).
  *   - If another host is leader, enter standby and poll for staleness.
  *
- * Failover: standby promotes if leader's modified_at is older than failover_threshold_ms.
+ * Failover: standby promotes if leader's hosts.modified_at is older than the
+ * effective failover threshold (failover_threshold_ms, floored at
+ * MIN_FAILOVER_HEARTBEAT_MULTIPLE × the host heartbeat interval).
  * (Host heartbeat is handled separately by startHostHeartbeat in @bound/core.)
  */
 export class PlatformLeaderElection {
@@ -38,6 +65,7 @@ export class PlatformLeaderElection {
 	private ownershipTimer: ReturnType<typeof setInterval> | null = null;
 	private run: object | null = null;
 	private transition: Promise<void> | null = null;
+	private readonly thresholdMs: number;
 
 	constructor(
 		public readonly connector: {
@@ -45,12 +73,29 @@ export class PlatformLeaderElection {
 			connect?: (url?: string) => Promise<void>;
 			disconnect?: () => Promise<void>;
 		},
-		private readonly config: PlatformConnectorConfig,
+		config: PlatformConnectorConfig,
 		private readonly db: Database,
 		private readonly siteId: string,
 		private readonly hostBaseUrl?: string,
-		private readonly logger?: Pick<Logger, "warn">,
-	) {}
+		private readonly logger?: Pick<Logger, "warn" | "info">,
+		options: PlatformLeaderElectionOptions = {},
+	) {
+		const heartbeatMs = options.hostHeartbeatIntervalMs ?? HOST_HEARTBEAT_INTERVAL;
+		this.thresholdMs = effectiveFailoverThresholdMs(config.failover_threshold_ms, heartbeatMs);
+		if (this.thresholdMs !== config.failover_threshold_ms) {
+			this.logger?.warn("Platform failover threshold raised to cover the host heartbeat", {
+				platform: connector.platform,
+				configured_ms: config.failover_threshold_ms,
+				effective_ms: this.thresholdMs,
+				host_heartbeat_interval_ms: heartbeatMs,
+			});
+		}
+	}
+
+	/** Failover threshold actually applied, after the heartbeat floor. */
+	get failoverThresholdMs(): number {
+		return this.thresholdMs;
+	}
 
 	async start(): Promise<void> {
 		if (this.run) return;
@@ -121,23 +166,26 @@ export class PlatformLeaderElection {
 	private async claimLeadership(leaderKey: string, run: object): Promise<void> {
 		const now = new Date().toISOString();
 
-		// Write self as leader using INSERT OR REPLACE + manual change_log entry.
+		// Write self as leader using INSERT ... ON CONFLICT inside withChangeLog.
 		// cluster_config uses `key` as its PK (not `id`), so insertRow/updateRow cannot be used.
-		// Follow the pattern from packages/cli/src/commands/set-hub.ts.
-		this.db.transaction(() => {
+		// withChangeLog (not a bare createChangeLogEntry) matters: it emits
+		// changelog:written after COMMIT, which is what queues the claim for
+		// WsTransport push. Without the event, peers only learned of claims from
+		// the periodic consistency backfill (#659).
+		withChangeLog(this.db, this.siteId, () => {
 			// ON CONFLICT resets deleted = 0 so re-claiming a previously soft-deleted
 			// leader key un-tombstones it (otherwise the live-filtered read can't see it).
 			this.db.run(
-				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at, deleted = 0", // outbox-routed: explicit createChangeLogEntry follows the INSERT...CONFLICT in this transaction (cluster_config leader election)
+				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at, deleted = 0", // outbox-routed: withChangeLog writes the change_log entry in this transaction (cluster_config leader election)
 				[leaderKey, this.siteId, now],
 			);
-			createChangeLogEntry(this.db, "cluster_config", leaderKey, this.siteId, {
-				key: leaderKey,
-				value: this.siteId,
-				modified_at: now,
-				deleted: 0,
-			});
-		})();
+			return {
+				tableName: "cluster_config",
+				rowId: leaderKey,
+				rowData: { key: leaderKey, value: this.siteId, modified_at: now, deleted: 0 },
+				result: undefined,
+			};
+		});
 
 		const span = trace.getTracer("bound.platforms").startSpan("platform.leadership.claim", {
 			attributes: { "platform.name": this.connector.platform },
@@ -192,7 +240,7 @@ export class PlatformLeaderElection {
 	 * host can promote again later through the normal staleness path.
 	 */
 	private startOwnershipWatch(leaderKey: string, run: object): void {
-		const checkInterval = Math.floor(this.config.failover_threshold_ms / 3);
+		const checkInterval = Math.floor(this.thresholdMs / 3);
 
 		this.ownershipTimer = setInterval(async () => {
 			if (this.run !== run || this.ownershipTimer === null) return;
@@ -211,6 +259,11 @@ export class PlatformLeaderElection {
 				platform: platformMetricName(this.connector.platform),
 				outcome: "lost",
 			});
+			this.logger?.info("Platform leadership lost to rival", {
+				platform: this.connector.platform,
+				site_id: this.siteId,
+				rival_site_id: owner,
+			});
 			await this.trackTransition(this.disconnect("ownership_replaced"));
 			if (this.run === run) this.startStalenessCheck(leaderKey, run);
 		}, checkInterval);
@@ -227,7 +280,7 @@ export class PlatformLeaderElection {
 
 	private startStalenessCheck(leaderKey: string, run: object): void {
 		this.isLeaderFlag = false;
-		const checkInterval = Math.floor(this.config.failover_threshold_ms / 3);
+		const checkInterval = Math.floor(this.thresholdMs / 3);
 
 		this.stalenessTimer = setInterval(async () => {
 			if (this.run !== run || this.stalenessTimer === null) return;
@@ -241,7 +294,7 @@ export class PlatformLeaderElection {
 			if (
 				row &&
 				row.value !== this.siteId &&
-				!(Date.now() - Date.parse(row.modified_at) > this.config.failover_threshold_ms)
+				!(Date.now() - Date.parse(row.modified_at) > this.thresholdMs)
 			)
 				return;
 			if (this.stalenessTimer !== null) clearInterval(this.stalenessTimer);

@@ -662,6 +662,14 @@ export const sandboxConfigSchema = z
 
 export type SandboxConfig = z.infer<typeof sandboxConfigSchema>;
 
+/**
+ * Default platform failover threshold. Leader staleness is judged from
+ * `hosts.modified_at`, refreshed every 2 minutes, so the default leaves room
+ * for one missed heartbeat plus sync delay (#659). The leader election also
+ * floors lower values at runtime.
+ */
+export const DEFAULT_FAILOVER_THRESHOLD_MS = 300_000;
+
 const connectorConfigSchema = z
 	.object({
 		platform: z.string().min(1),
@@ -669,7 +677,7 @@ const connectorConfigSchema = z
 		signing_secret: z.string().optional(),
 		allowed_users: z.array(z.string()).default([]),
 		leadership: z.enum(["auto", "leader", "standby", "all"]).default("auto"),
-		failover_threshold_ms: durationMsSchema().default(30_000),
+		failover_threshold_ms: durationMsSchema().default(DEFAULT_FAILOVER_THRESHOLD_MS),
 	})
 	.strict()
 	.superRefine((connector, ctx) => {

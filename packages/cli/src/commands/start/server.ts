@@ -86,6 +86,7 @@ import type {
 } from "@bound/shared";
 import {
 	BOUND_NAMESPACE,
+	DEFAULT_FAILOVER_THRESHOLD_MS,
 	DEFAULT_WARM_POKE_ACTIVE_WINDOW_MS,
 	deterministicUUID,
 	formatError,
@@ -1903,7 +1904,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				platform: "rss",
 				allowed_users: [],
 				leadership: "auto",
-				failover_threshold_ms: 30_000,
+				failover_threshold_ms: DEFAULT_FAILOVER_THRESHOLD_MS,
 			},
 			appContext.db,
 			appContext.siteId,
@@ -1935,7 +1936,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				platform: "check",
 				allowed_users: [],
 				leadership: "auto",
-				failover_threshold_ms: 30_000,
+				failover_threshold_ms: DEFAULT_FAILOVER_THRESHOLD_MS,
 			},
 			appContext.db,
 			appContext.siteId,
