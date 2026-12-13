@@ -11,6 +11,7 @@ import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
+import { waitFor } from "./wait-helpers.js";
 
 interface TestInstance {
 	db: Database;
@@ -694,8 +695,25 @@ export async function createWsTestCluster(config: {
 		});
 	}
 
-	// Wait briefly for all spoke WebSocket connections to open
-	await new Promise((r) => setTimeout(r, 100));
+	// Wait until every spoke↔hub link is registered on both transports.
+	// `connect()` resolves once the socket opens; the handshake that calls
+	// `WsTransport.addPeer` lands later, and a fixed sleep lost that race on
+	// slow runners (#678: "Not connected to hub" from the first backfill).
+	await waitFor({
+		description: "every spoke and the hub to register each other as peers",
+		observe: () =>
+			spokeNodes
+				.map((spoke, index) => ({
+					spoke: index,
+					siteId: spoke.siteId,
+					spokeHasHub: spoke.wsTransport.hasPeer(hubSiteId),
+					hubHasSpoke: hubTransport.hasPeer(spoke.siteId),
+				}))
+				.filter((link) => !link.spokeHasHub || !link.hubHasSpoke),
+		isReady: (unconnected) => unconnected.length === 0,
+		timeoutMs: 10_000,
+		intervalMs: 5,
+	});
 
 	// ── Cluster membership seeding ────────────────────────────────────────────
 	//

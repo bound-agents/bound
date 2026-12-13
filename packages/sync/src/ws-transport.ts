@@ -584,6 +584,11 @@ export class WsTransport {
 		this.startVaultKeySync(peerSiteId);
 	}
 
+	/** Whether an authenticated connection to `peerSiteId` is currently registered. */
+	hasPeer(peerSiteId: string): boolean {
+		return this.peerConnections.has(peerSiteId);
+	}
+
 	/**
 	 * Remove a peer connection (called when WS disconnects).
 	 * Also cleans up the sync_state row if the peer was mid-seed
