@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { TerminalSessionInfo } from "@bound/client";
 	import { onDestroy, onMount } from "svelte";
-	import { client } from "../lib/bound";
+	import { client, connectWebSocket } from "../lib/bound";
 	import {
 		applyCtrl,
 		keyboardInset,
@@ -38,6 +38,7 @@
 	let ctrlArmed = $state(false);
 	let kbInset = $state(0);
 	let pendingRequest: string | null = null;
+	let queuedCreate: { cols: number; rows: number; requestId: string } | null = null;
 	const views = new Map<string, TermView>();
 	const attached = new Set<string>();
 	let xtermModules: Promise<{ Terminal: XTerm; FitAddon: XTerm }> | null = null;
@@ -122,15 +123,28 @@
 		activeId = pickActiveTerminal(ids, activeId);
 	}
 
+	function newRequestId(): string {
+		if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+			return crypto.randomUUID();
+		}
+		return `term-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+	}
+
 	function newTab(): void {
 		notice = null;
-		pendingRequest = crypto.randomUUID();
+		pendingRequest = newRequestId();
 		const view = activeId ? views.get(activeId) : undefined;
-		client.createTerminal({
+		const req = {
 			cols: view?.term.cols ?? 80,
 			rows: view?.term.rows ?? 24,
 			requestId: pendingRequest,
-		});
+		};
+		if (client.connectionState === "connected") {
+			client.createTerminal(req);
+		} else {
+			queuedCreate = req;
+			connectWebSocket();
+		}
 	}
 
 	function closeTab(id: string): void {
@@ -207,8 +221,18 @@
 					? "Terminals are unavailable on this host."
 					: `Terminal: ${e.message}`;
 		});
-		listen("open", () => client.listTerminals());
-		client.listTerminals();
+		listen("open", () => {
+			client.listTerminals();
+			if (queuedCreate) {
+				const req = queuedCreate;
+				queuedCreate = null;
+				client.createTerminal(req);
+			}
+		});
+		connectWebSocket();
+		if (client.connectionState === "connected") {
+			client.listTerminals();
+		}
 
 		const vv = window.visualViewport;
 		vv?.addEventListener("resize", updateInset);
@@ -221,6 +245,7 @@
 	});
 
 	onDestroy(() => {
+		queuedCreate = null;
 		for (const off of offs.splice(0)) off();
 		for (const id of [...views.keys()]) disposeView(id);
 	});
@@ -282,7 +307,7 @@
 		{#if sessions.length === 0}
 			<div class="empty">
 				<p class="kicker">No open shells</p>
-				<button type="button" class="tab-new" onclick={newTab}>Open a shell in /home/user</button>
+				<button type="button" class="tab-new" onclick={newTab}>Open a shell</button>
 			</div>
 		{/if}
 		{#each sessions as session (session.id)}
