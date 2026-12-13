@@ -222,7 +222,7 @@ function baseToolDefinitions(builtInTools: Map<string, BuiltInTool> | undefined)
  * The aux system-prompt note naming session client tools its persona's
  * allowlist withheld (#663). Exported for tests.
  */
-export function describeWithheldClientTools(withheld: string[]): string {
+function describeWithheldClientTools(withheld: string[]): string {
 	return `This aux identity's tool allowlist withholds these tools that the dispatching client session offers: ${withheld.map((n) => `\`${n}\``).join(", ")}. They are absent by configuration, not by fault. If the errand needs one (for example a host shell to run commands), report that as a tooling boundary rather than working around it.`;
 }
 

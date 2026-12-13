@@ -21,8 +21,8 @@ export interface LogRotationPolicy {
 	maxFiles: number;
 }
 
-export const DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024;
-export const DEFAULT_LOG_MAX_FILES = 5;
+const DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024;
+const DEFAULT_LOG_MAX_FILES = 5;
 
 const SIZE_UNITS: Record<string, number> = {
 	"": 1,

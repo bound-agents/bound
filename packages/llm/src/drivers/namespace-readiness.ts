@@ -16,7 +16,7 @@ const LINEUP_RETRY_MAX_MS = 60_000;
  * Longest a pending first fetch keeps the inventory "still loading" (#667).
  * Past it, a hung fetch no longer defers unknown-model verdicts.
  */
-export const LINEUP_SETTLE_GRACE_MS = 30_000;
+const LINEUP_SETTLE_GRACE_MS = 30_000;
 
 /** Per-model override entry (camelCase, from `toRouterConfig`). */
 export type NamespaceModelOverride = NonNullable<BackendConfig["modelOverrides"]>[string];

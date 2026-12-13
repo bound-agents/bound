@@ -236,7 +236,7 @@ const SPLASH_ITEM = { kind: "splash" } as const;
  * so the line cache rebuilds them once the highlighter becomes ready. Warm
  * sessions return the array untouched.
  */
-export function withSyntaxState(
+function withSyntaxState(
 	sources: TranscriptLineSource[],
 	syntaxReady: boolean,
 ): TranscriptLineSource[] {
