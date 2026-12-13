@@ -92,6 +92,11 @@ import {
 	withEncryptedReasoningRetry,
 } from "./shared";
 import { createSigV4Fetch, type SigV4Credentials } from "./sigv4-fetch";
+import {
+	type ThinkingBindingAttempt,
+	ThinkingBindingState,
+	withThinkingBindingRecovery,
+} from "./thinking-binding-recovery";
 import { anthropicCountTokensSupported, countAnthropicMessagesTokens } from "./token-count";
 
 /** SigV4 service name for the Bedrock mantle endpoint. */
@@ -321,6 +326,8 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	// never keyed across models. Remembers which cache fields this provider
 	// rejected so later turns skip the doomed field instead of re-failing.
 	private readonly cacheRecovery = new CacheFieldRecoveryState();
+	// Per-route thinking-binding recovery for the anthropic provider mode (#650).
+	private readonly thinkingBinding = new ThinkingBindingState();
 	// Mantle route-prefix recovery . The correct
 	// path prefix (`/v1` vs `/openai/v1`) for a model is only on its model card; a
 	// request on the wrong prefix is rejected with "model <id> isn't supported on
@@ -505,24 +512,31 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		if (this.providerMode === "anthropic") {
 			const provider = this.anthropicProvider;
 			if (!provider) throw new Error("Bedrock Mantle Anthropic provider was not initialized");
-			const messages = toModelMessages(params.messages, {
-				cacheProvider: "anthropic",
-				cacheTtl: quantizeCacheTtl(params.cache_ttl),
-				resolveFileRef: params.resolveFileRef,
-				targetEnvelope: ANTHROPIC_ENVELOPE,
-				reasoningProviderOptions: "anthropic",
-				midConversationSystem: true,
-			});
+			const buildMessages = (stripThinking: boolean) =>
+				toModelMessages(params.messages, {
+					cacheProvider: "anthropic",
+					cacheTtl: quantizeCacheTtl(params.cache_ttl),
+					resolveFileRef: params.resolveFileRef,
+					targetEnvelope: ANTHROPIC_ENVELOPE,
+					reasoningProviderOptions: "anthropic",
+					midConversationSystem: true,
+					...(stripThinking && { stripThinking: true }),
+				});
 			// Build one Mantle Anthropic-mode attempt for `effectiveModel`. `credit`,
 			// when set, carries the fallback-credit redemption state for an inline
 			// credited retry (R-RT18, §7.3): the `fallback-credit-2026-07-01` beta rides
 			// in the `anthropic-beta` header, the `fallback_credit_token` is added, and
 			// earlier thinking blocks are NOT stripped. withEmptyRetry still guards the
-			// empty-completion case per attempt.
+			// empty-completion case per attempt. `binding` (#650) sends
+			// `thinking.block_binding: drop_block` (the SDK adds its beta) unless thinking
+			// is disabled, and strips replayed thinking on the signature-rejection retry.
 			const buildStream = (
 				effectiveModel: string,
+				binding: ThinkingBindingAttempt,
 				credit?: { step: CreditStep; token: string },
 			): AsyncIterable<StreamChunk> => {
+				const messages = buildMessages(binding.stripThinking);
+				const thinkingDisabled = params.thinking?.type === "disabled";
 				const runAttempt = (): AsyncIterable<StreamChunk> =>
 					mapProviderStream({
 						providerName: PROVIDER_NAME,
@@ -540,9 +554,13 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 								abortSignal: params.signal,
 								providerOptions: {
 									anthropic: {
-										...(params.thinking?.type === "disabled" && {
+										...(thinkingDisabled && {
 											thinking: { type: "disabled" },
 										}),
+										...(!thinkingDisabled &&
+											binding.controls && {
+												thinking: { blockBinding: { prefixMismatchBehavior: "drop_block" } },
+											}),
 										// Credited retry: the beta rides in the anthropic-beta header
 										// and the token is sent when the step carries it (drop-token
 										// forfeits the credit by omitting both).
@@ -571,18 +589,26 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 			// through for the loop-host router. `reasoningOrigin` is this deployment's
 			// identity, which the bridge stamps onto the refusal's credit endpoint.
 			const endpoint = this.reasoningOrigin ?? "";
-			yield* redeemFallbackCredit(buildStream(modelId), {
-				driver: this.fallbackSupport(),
-				executingEndpoint: endpoint,
-				resolveTarget: () => resolveFallbackTargetFromParams(params, endpoint),
-				serverToolsRan: serverToolsRanInChunks,
-				runStep: (step, target, refusedChunks) => {
-					const token = creditTokenOf(refusedChunks);
-					return buildStream(
-						target.targetModel,
-						step.includeToken ? { step, token } : { step, token: "" },
-					);
-				},
+			yield* withThinkingBindingRecovery({
+				routeId: modelId,
+				state: this.thinkingBinding,
+				controlsApplicable: true,
+				isNonContent: (chunk) => chunk.type === "heartbeat",
+				run: (binding) =>
+					redeemFallbackCredit(buildStream(modelId, binding), {
+						driver: this.fallbackSupport(),
+						executingEndpoint: endpoint,
+						resolveTarget: () => resolveFallbackTargetFromParams(params, endpoint),
+						serverToolsRan: serverToolsRanInChunks,
+						runStep: (step, target, refusedChunks) => {
+							const token = creditTokenOf(refusedChunks);
+							return buildStream(
+								target.targetModel,
+								binding,
+								step.includeToken ? { step, token } : { step, token: "" },
+							);
+						},
+					}),
 			});
 			return;
 		}

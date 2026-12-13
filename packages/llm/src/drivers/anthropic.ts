@@ -65,6 +65,11 @@ import {
 import { quantizeCacheTtl } from "./shared";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "./system-cache";
 import {
+	type ThinkingBindingAttempt,
+	ThinkingBindingState,
+	withThinkingBindingRecovery,
+} from "./thinking-binding-recovery";
+import {
 	captureProviderRequest,
 	forwardableHeaders,
 	readTokenCount,
@@ -82,8 +87,31 @@ import {
 interface AnthropicReasoningOptions {
 	thinking?:
 		| { type: "enabled"; budgetTokens?: number }
-		| { type: "adaptive"; display?: "omitted" | "summarized" };
+		| {
+				type: "adaptive";
+				display?: "omitted" | "summarized";
+				blockBinding?: { prefixMismatchBehavior: "drop_block" };
+		  };
 	effort?: "low" | "medium" | "high" | "xhigh" | "max";
+}
+
+/**
+ * Attach `thinking.blockBinding: { prefixMismatchBehavior: "drop_block" }` to an
+ * adaptive-thinking payload (#650). `@ai-sdk/anthropic` serializes it as
+ * `thinking.block_binding.prefix_mismatch_behavior` and adds the
+ * `thinking-binding-controls-2026-08-01` beta alongside any other betas. Only the
+ * adaptive variant carries the field; other payloads are returned unchanged and
+ * rely on the signature-rejection retry.
+ */
+export function withAnthropicThinkingBinding(
+	reasoning: AnthropicReasoningOptions | undefined,
+	sendBinding: boolean,
+): AnthropicReasoningOptions | undefined {
+	if (!sendBinding || reasoning?.thinking?.type !== "adaptive") return reasoning;
+	return {
+		...reasoning,
+		thinking: { ...reasoning.thinking, blockBinding: { prefixMismatchBehavior: "drop_block" } },
+	};
 }
 
 /**
@@ -177,6 +205,8 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 	// rejected the Anthropic Messages `cache_control` field, so later requests skip
 	// the doomed field. In-memory, keyed by route; a fresh process re-learns.
 	private readonly cacheRecovery = new CacheFieldRecoveryState();
+	// Per-route thinking-binding recovery (#650).
+	private readonly thinkingBinding = new ThinkingBindingState();
 
 	constructor(config: {
 		apiKey: string;
@@ -313,7 +343,11 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 	 * the Anthropic Messages `cache_control` (its optional `ttl`). Shared by
 	 * `chat()` and `countTokens()` so the counted body is the sent body.
 	 */
-	private buildRequestMessages(params: ChatParams, decision: CacheFieldDecision | undefined) {
+	private buildRequestMessages(
+		params: ChatParams,
+		decision: CacheFieldDecision | undefined,
+		stripThinking = false,
+	) {
 		const effectiveTtl: "5m" | "1h" | undefined =
 			decision?.kind === "drop"
 				? undefined
@@ -327,6 +361,7 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 			resolveFileRef: params.resolveFileRef,
 			reasoningProviderOptions: "anthropic",
 			targetEnvelope: ANTHROPIC_ENVELOPE,
+			...(stripThinking && { stripThinking: true }),
 		});
 		const systemMessage = buildCachedSystemMessage("anthropic", {
 			system: params.system,
@@ -427,8 +462,8 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 
 		// Build the messages + system anchor for ONE attempt, applying any
 		// cache-field recovery decision for this route (see buildRequestMessages).
-		const buildMessages = (decision: CacheFieldDecision | undefined) =>
-			this.buildRequestMessages(params, decision);
+		const buildMessages = (decision: CacheFieldDecision | undefined, stripThinking: boolean) =>
+			this.buildRequestMessages(params, decision, stripThinking);
 
 		// Emit heartbeat immediately. Extended thinking can produce a 60s+ gap
 		// before the first content event, which would trip the relay silence
@@ -443,8 +478,10 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		const buildStream = (
 			serverSideFallback: boolean,
 			cacheDecision: CacheFieldDecision | undefined,
+			binding: ThinkingBindingAttempt,
 		): AsyncIterable<StreamChunk> => {
-			const messages = buildMessages(cacheDecision);
+			const messages = buildMessages(cacheDecision, binding.stripThinking);
+			const attemptReasoning = withAnthropicThinkingBinding(reasoning, binding.controls);
 			const result = streamText({
 				model: this.provider.languageModel(modelId),
 				messages,
@@ -457,10 +494,10 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 				// active; only set it when we're not asking for reasoning.
 				...(params.temperature !== undefined && !reasoning && { temperature: params.temperature }),
 				abortSignal: params.signal,
-				...((reasoning || serverSideFallback) && {
+				...((attemptReasoning || serverSideFallback) && {
 					providerOptions: {
 						anthropic: {
-							...(reasoning ?? {}),
+							...(attemptReasoning ?? {}),
 							// Server-side automatic fallback: the API selects a substitute
 							// model and redeems the prompt-cache credit inline.
 							...(serverSideFallback && {
@@ -498,21 +535,28 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		// single server-side-fallback step, so the replay re-issues with the
 		// server-side fallback directive; a non-co-located / token-less refusal flows
 		// through to the loop-host router.
-		yield* withCacheFieldRecovery({
+		yield* withThinkingBindingRecovery({
 			routeId: modelId,
-			state: this.cacheRecovery,
-			fields: ["cache_control"],
-			// Anthropic Messages `cache_control.ttl` accepts only "5m"/"1h"; a listed
-			// value outside that set is unusable, so the field is dropped.
-			validValuesFor: () => ["5m", "1h"],
-			run: (cacheDecision) =>
-				redeemFallbackCredit(buildStream(false, cacheDecision), {
-					driver: this.fallbackSupport(),
-					executingEndpoint: this.reasoningOrigin,
-					resolveTarget: () => resolveFallbackTargetFromParams(params, this.reasoningOrigin),
-					serverToolsRan: serverToolsRanInChunks,
-					runStep: (step: CreditStep) =>
-						buildStream(step.kind === "server-side-fallback", cacheDecision),
+			state: this.thinkingBinding,
+			controlsApplicable: true,
+			isNonContent: (chunk) => chunk.type === "heartbeat",
+			run: (binding) =>
+				withCacheFieldRecovery({
+					routeId: modelId,
+					state: this.cacheRecovery,
+					fields: ["cache_control"],
+					// Anthropic Messages `cache_control.ttl` accepts only "5m"/"1h"; a listed
+					// value outside that set is unusable, so the field is dropped.
+					validValuesFor: () => ["5m", "1h"],
+					run: (cacheDecision) =>
+						redeemFallbackCredit(buildStream(false, cacheDecision, binding), {
+							driver: this.fallbackSupport(),
+							executingEndpoint: this.reasoningOrigin,
+							resolveTarget: () => resolveFallbackTargetFromParams(params, this.reasoningOrigin),
+							serverToolsRan: serverToolsRanInChunks,
+							runStep: (step: CreditStep) =>
+								buildStream(step.kind === "server-side-fallback", cacheDecision, binding),
+						}),
 				}),
 		});
 	}

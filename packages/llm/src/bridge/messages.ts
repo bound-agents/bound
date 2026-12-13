@@ -111,6 +111,16 @@ export interface ToModelMessagesOptions {
 	 */
 	stripEncryptedReasoning?: boolean;
 	/**
+	 * Recovery escape hatch for signature-requiring targets (Anthropic direct,
+	 * Claude on Bedrock or Mantle). When true, every replayed `thinking` block is
+	 * dropped. Set by the executing driver only after the provider rejected the
+	 * request because a signed thinking block no longer matches the prefix it was
+	 * minted against (`isThinkingSignatureBindingRejection`). Anthropic permits
+	 * omitting prior-turn thinking blocks, so the inline text/tool_use in the same
+	 * assistant message still replays.
+	 */
+	stripThinking?: boolean;
+	/**
 	 * How image and binary-document blocks inside a tool_result reach the wire.
 	 *
 	 * - "file" (or omit): ai@7 `file` items inside `output: {type:"content"}`.
@@ -656,6 +666,7 @@ export function toModelMessages(
 						opts.reasoningProviderOptions,
 						opts.reasoningOrigin,
 						opts.stripEncryptedReasoning,
+						opts.stripThinking,
 					);
 					if (reasoningPart) parts.push(reasoningPart);
 				} else if (b.type === "tool_use") {
@@ -758,6 +769,7 @@ export function toModelMessages(
 					opts.reasoningProviderOptions,
 					opts.reasoningOrigin,
 					opts.stripEncryptedReasoning,
+					opts.stripThinking,
 				);
 				if (reasoningPart) parts.push(reasoningPart);
 			} else if (b.type === "tool_use") {
@@ -1230,7 +1242,9 @@ function buildReasoningPart(
 	providerKey: "bedrock" | "anthropic" | "openai" | null | undefined,
 	reasoningOrigin?: string,
 	stripEncryptedReasoning?: boolean,
+	stripThinking?: boolean,
 ): Record<string, unknown> | null {
+	if (stripThinking) return null;
 	// OpenAI Responses replays reasoning ONLY when it carries the provider's own
 	// encrypted reasoning state (returned under store:false). A block with it
 	// (native GPT-5.x on Mantle) replays the prior chain-of-thought, preserving

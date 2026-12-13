@@ -63,6 +63,13 @@ import {
 import { createSigV4Fetch } from "./sigv4-fetch";
 import { buildCachedSystemMessage, shouldEnableSystemCache } from "./system-cache";
 import {
+	THINKING_BINDING_BETA,
+	THINKING_BLOCK_BINDING_WIRE,
+	type ThinkingBindingAttempt,
+	ThinkingBindingState,
+	withThinkingBindingRecovery,
+} from "./thinking-binding-recovery";
+import {
 	bedrockCountTokensModelId,
 	bedrockSupportsCountTokens,
 	captureProviderRequest,
@@ -91,6 +98,9 @@ export class BedrockDriver implements LLMBackend {
 	// rejected the Bedrock Converse `cachePoint` field, so later requests skip the
 	// doomed field. In-memory, keyed by route; a fresh process re-learns.
 	private readonly cacheRecovery = new CacheFieldRecoveryState();
+	// Per-route thinking-binding recovery (#650): remembers routes that rejected
+	// `thinking.block_binding` / its beta so later requests stop sending it.
+	private readonly thinkingBinding = new ThinkingBindingState();
 	// Discovery (R-MC3): region + profile needed to sign a SigV4 control-
 	// plane request to the Bedrock models-list endpoints. Stored so `discoverModels()`
 	// can enumerate this host's own entitled lineup without reaching into the AI SDK.
@@ -220,6 +230,7 @@ export class BedrockDriver implements LLMBackend {
 		params: ChatParams,
 		modelId: string,
 		decision: CacheFieldDecision | undefined,
+		stripThinking = false,
 	): ModelMessage[] {
 		// Reasoning-block signature/redactedData passthrough is Anthropic-only.
 		// Non-Anthropic Bedrock models (Kimi, MiniMax, GLM, Nova, …) reject
@@ -251,6 +262,7 @@ export class BedrockDriver implements LLMBackend {
 			// encrypted content), matching every other non-signature leg.
 			reasoningProviderOptions: isAnthropicModel ? "bedrock" : "openai",
 			targetEnvelope: isAnthropicModel ? ANTHROPIC_ENVELOPE : BEDROCK_PERMISSIVE_ENVELOPE,
+			...(stripThinking && { stripThinking: true }),
 		});
 		const systemMessage = buildCachedSystemMessage("bedrock", {
 			system: params.system,
@@ -417,8 +429,10 @@ export class BedrockDriver implements LLMBackend {
 
 		// Build the messages + system anchor for ONE attempt, applying any
 		// cache-field recovery decision for this route (see buildRequestMessages).
-		const buildMessages = (decision: CacheFieldDecision | undefined): ModelMessage[] =>
-			this.buildRequestMessages(params, modelId, decision);
+		const buildMessages = (
+			decision: CacheFieldDecision | undefined,
+			stripThinking: boolean,
+		): ModelMessage[] => this.buildRequestMessages(params, modelId, decision, stripThinking);
 
 		// Build one Bedrock streaming attempt for `effectiveModel`. `credit`, when
 		// set, carries the fallback-credit redemption state for an inline credited
@@ -426,16 +440,27 @@ export class BedrockDriver implements LLMBackend {
 		// `anthropic_beta`, the `fallback_credit_token` is added, and earlier thinking
 		// blocks are NOT stripped (the shared executor's CreditStep carries
 		// stripThinking:false). The step kind decides whether the token is present.
+		// `binding` carries the thinking-binding attempt (#650): whether to send
+		// `thinking.block_binding` + its beta, and whether replayed thinking is stripped.
 		const buildStream = (
 			effectiveModel: string,
 			cacheDecision: CacheFieldDecision | undefined,
+			binding: ThinkingBindingAttempt,
 			credit?: { step: CreditStep; token: string },
 		): AsyncIterable<StreamChunk> => {
-			const messages = buildMessages(cacheDecision);
+			const messages = buildMessages(cacheDecision, binding.stripThinking);
 			const maxOutputTokens = clampBedrockMaxOutputTokens(params.max_tokens, reasoningConfig, {
 				isAnthropicModel: effectiveModel.includes("anthropic"),
 			});
 			const betaFlags = credit ? ["fallback-credit-2026-07-01"] : undefined;
+			const thinkingBinding = buildConverseThinkingBinding(
+				reasoningConfig,
+				binding.controls && effectiveModel.includes("anthropic"),
+			);
+			const additionalModelRequestFields = {
+				...thinkingBinding.additionalModelRequestFields,
+				...(credit?.step.includeToken && { fallback_credit_token: credit.token }),
+			};
 			return runProviderStream({
 				modelId: effectiveModel,
 				providerName: "bedrock",
@@ -454,13 +479,15 @@ export class BedrockDriver implements LLMBackend {
 						abortSignal: params.signal,
 						providerOptions: {
 							bedrock: {
-								...(reasoningConfig && { reasoningConfig }),
+								...(thinkingBinding.reasoningConfig && {
+									reasoningConfig: thinkingBinding.reasoningConfig,
+								}),
 								// Credited retry: send the fallback-credit beta in anthropic_beta
 								// and the redemption token when the step carries it. A drop-token
 								// step forfeits the credit and omits the token.
 								...(betaFlags && { anthropic_beta: betaFlags }),
-								...(credit?.step.includeToken && {
-									additionalModelRequestFields: { fallback_credit_token: credit.token },
+								...(Object.keys(additionalModelRequestFields).length > 0 && {
+									additionalModelRequestFields,
 								}),
 							} as Record<string, unknown> as never,
 						},
@@ -485,27 +512,38 @@ export class BedrockDriver implements LLMBackend {
 		// (R-RT18, §7.3). On a co-located credit-bearing refusal it walks the planned
 		// step-down, replaying the refused prompt against the fallback target; a
 		// non-co-located / token-less refusal flows through for the loop-host router.
-		yield* withCacheFieldRecovery({
+		// Thinking-binding recovery (#650) is outermost: a route that rejects the
+		// binding control is remembered and resent without it, and a stale-signature
+		// rejection is resent once with replayed thinking stripped.
+		yield* withThinkingBindingRecovery({
 			routeId: modelId,
-			state: this.cacheRecovery,
-			fields: ["cachepoint"],
-			// Bedrock Converse `cachePoint.ttl` accepts only "5m"/"1h"; a listed value
-			// outside that set is unusable, so the field is dropped.
-			validValuesFor: () => ["5m", "1h"],
-			run: (cacheDecision) =>
-				redeemFallbackCredit(buildStream(modelId, cacheDecision), {
-					driver: this.fallbackSupport(),
-					executingEndpoint: this.reasoningOrigin,
-					resolveTarget: () => resolveFallbackTargetFromParams(params, this.reasoningOrigin),
-					serverToolsRan: serverToolsRanInChunks,
-					runStep: (step, target, refusedChunks) => {
-						const token = creditTokenOf(refusedChunks);
-						return buildStream(
-							target.targetModel,
-							cacheDecision,
-							step.includeToken ? { step, token } : { step, token: "" },
-						);
-					},
+			state: this.thinkingBinding,
+			controlsApplicable: modelId.includes("anthropic"),
+			isNonContent: (chunk) => chunk.type === "heartbeat",
+			run: (binding) =>
+				withCacheFieldRecovery({
+					routeId: modelId,
+					state: this.cacheRecovery,
+					fields: ["cachepoint"],
+					// Bedrock Converse `cachePoint.ttl` accepts only "5m"/"1h"; a listed value
+					// outside that set is unusable, so the field is dropped.
+					validValuesFor: () => ["5m", "1h"],
+					run: (cacheDecision) =>
+						redeemFallbackCredit(buildStream(modelId, cacheDecision, binding), {
+							driver: this.fallbackSupport(),
+							executingEndpoint: this.reasoningOrigin,
+							resolveTarget: () => resolveFallbackTargetFromParams(params, this.reasoningOrigin),
+							serverToolsRan: serverToolsRanInChunks,
+							runStep: (step, target, refusedChunks) => {
+								const token = creditTokenOf(refusedChunks);
+								return buildStream(
+									target.targetModel,
+									cacheDecision,
+									binding,
+									step.includeToken ? { step, token } : { step, token: "" },
+								);
+							},
+						}),
 				}),
 		});
 	}
@@ -601,6 +639,40 @@ export function buildReasoningConfig(
 		}
 	}
 	return Object.keys(config).length > 0 ? config : undefined;
+}
+
+/**
+ * Place `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` and the
+ * `thinking-binding-controls-2026-08-01` beta on a Converse request (#650).
+ *
+ * `@ai-sdk/amazon-bedrock` rebuilds `additionalModelRequestFields.thinking` from
+ * `reasoningConfig.type`, overwriting any `block_binding` placed there. For
+ * adaptive thinking the driver therefore sends the whole `thinking` object
+ * itself and keeps only the non-type fields (`maxReasoningEffort`) in
+ * `reasoningConfig`. `enabled` (budget accounting) and `disabled` (the SDK's
+ * cannot-disable rewrite) stay on the SDK path without binding controls; the
+ * signature-rejection retry covers them.
+ */
+export function buildConverseThinkingBinding(
+	reasoningConfig: BedrockReasoningConfig | undefined,
+	sendBinding: boolean,
+): {
+	reasoningConfig: BedrockReasoningConfig | undefined;
+	additionalModelRequestFields?: Record<string, unknown>;
+} {
+	if (!sendBinding || reasoningConfig?.type !== "adaptive") return { reasoningConfig };
+	const { type: _type, display, ...rest } = reasoningConfig;
+	return {
+		reasoningConfig: Object.keys(rest).length > 0 ? rest : undefined,
+		additionalModelRequestFields: {
+			anthropic_beta: [THINKING_BINDING_BETA],
+			thinking: {
+				type: "adaptive",
+				...(display && { display }),
+				block_binding: { ...THINKING_BLOCK_BINDING_WIRE },
+			},
+		},
+	};
 }
 
 /**
