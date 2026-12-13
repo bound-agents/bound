@@ -95,7 +95,8 @@ Restarting Bound applies the change too.
 2. Find the configured server.
 3. Confirm that it shows a connected status and the expected tools.
 
-Expand a server to see each tool's call count across the cluster's history. Each tool row also
+Expand a server to see each tool's call count across the cluster's history. Counts refresh each
+time the server is expanded, not on the page's background poll. Each tool row also
 has an on/off switch: turning a tool off hides it from the agent's listing and refuses calls to it
 on every host, for both host-local servers and cluster-registered servers. Turning it back on
 allowed tool, but it cannot expose a tool that `allow_tools` excludes.

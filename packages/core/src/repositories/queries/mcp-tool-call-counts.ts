@@ -40,9 +40,12 @@ export function countMcpToolCalls(
 				sql<string>`json_extract(b.value, '$.input.subcommand')`.as("tool"),
 				sql<number>`COUNT(*)`.as("calls"),
 			])
-			.where("m.role", "=", "tool_call")
-			.where("m.deleted", "=", 0)
-			.where("m.content", "like", '%"subcommand"%')
+			// Literal predicate, verbatim from the partial idx_messages_mcp_tool_calls
+			// (#648), so the count reads only candidate rows instead of every live
+			// message. Bound values would hide the predicate from the planner.
+			.where(
+				sql<boolean>`m.role = 'tool_call' AND m.deleted = 0 AND instr(m.content, '"subcommand"') > 0`,
+			)
 			.where(sql<boolean>`json_type(b.value) = 'object'`)
 			.where(sql<boolean>`json_extract(b.value, '$.type') = 'tool_use'`)
 			.where(

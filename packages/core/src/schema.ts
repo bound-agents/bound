@@ -523,6 +523,26 @@ export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql:
 		table: "messages",
 		sql: "CREATE INDEX IF NOT EXISTS idx_messages_created_host ON messages(created_at, host_origin)",
 	},
+	{
+		// #676: the threads directory's includeEmpty=false gate asks "does this
+		// thread hold a live user message?" for every candidate thread. Only user
+		// rows enter this index, so the probe is one covering seek instead of a
+		// walk over the thread's history fetching table rows to test `role`.
+		// Queries must spell `deleted = 0 AND role = 'user'` as literals for the
+		// planner to prove the partial predicate.
+		name: "idx_messages_live_user_thread",
+		table: "messages",
+		sql: "CREATE INDEX IF NOT EXISTS idx_messages_live_user_thread ON messages(thread_id) WHERE deleted = 0 AND role = 'user'",
+	},
+	{
+		// #648: MCP call counts read only tool_call rows whose content mentions a
+		// subcommand. Without this partial index the count scanned every live
+		// message (24 s on a 4 GB database). countMcpToolCalls repeats the
+		// predicate verbatim so the planner can use it.
+		name: "idx_messages_mcp_tool_calls",
+		table: "messages",
+		sql: `CREATE INDEX IF NOT EXISTS idx_messages_mcp_tool_calls ON messages(created_at) WHERE role = 'tool_call' AND deleted = 0 AND instr(content, '"subcommand"') > 0`,
+	},
 ];
 
 /** Row count (by `max(rowid)`) at or above which a missing deferred index is built after boot. */

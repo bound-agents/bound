@@ -32,8 +32,12 @@ function largeDbWithoutDeferredIndexes(): Database {
 }
 
 describe("deferred schema indexes (#620)", () => {
-	it("lists idx_messages_created_host as deferrable", () => {
-		expect(DEFERRED_INDEXES.map((i) => i.name)).toContain("idx_messages_created_host");
+	it("lists the deferrable message indexes", () => {
+		expect(DEFERRED_INDEXES.map((i) => i.name)).toEqual([
+			"idx_messages_created_host",
+			"idx_messages_live_user_thread",
+			"idx_messages_mcp_tool_calls",
+		]);
 	});
 
 	it("builds deferred indexes inline by default and on small databases", () => {
@@ -49,12 +53,13 @@ describe("deferred schema indexes (#620)", () => {
 	});
 
 	it("skips them on a large table when asked, then ensureDeferredIndexes builds them", () => {
+		const names = DEFERRED_INDEXES.map((i) => i.name);
 		const db = largeDbWithoutDeferredIndexes();
-		expect(applySchema(db, { deferLargeIndexes: true })).toEqual(["idx_messages_created_host"]);
+		expect(applySchema(db, { deferLargeIndexes: true })).toEqual(names);
 		expect(hasIndex(db, "idx_messages_created_host")).toBe(false);
-		expect(listMissingDeferredIndexes(db)).toEqual(["idx_messages_created_host"]);
+		expect(listMissingDeferredIndexes(db)).toEqual(names);
 
-		expect(ensureDeferredIndexes(db)).toEqual(["idx_messages_created_host"]);
+		expect(ensureDeferredIndexes(db)).toEqual(names);
 		expect(hasIndex(db, "idx_messages_created_host")).toBe(true);
 		expect(listMissingDeferredIndexes(db)).toEqual([]);
 		expect(ensureDeferredIndexes(db)).toEqual([]);

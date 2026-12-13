@@ -36,13 +36,14 @@ function threadsDirectoryFilter(userId: string, includeEmpty: boolean) {
 			eb("t.agent_id", "is", null),
 			eb.or([
 				eb(eb.val(includeEmpty ? 1 : 0), "=", 1),
+				// Literal predicates so the planner proves the partial
+				// idx_messages_live_user_thread (#676); bound values hide them.
 				eb.exists(
 					eb
 						.selectFrom("messages as m")
 						.select(eb.lit(1).as("one"))
 						.whereRef("m.thread_id", "=", "t.id")
-						.where("m.role", "=", "user")
-						.where("m.deleted", "=", 0),
+						.where(sql<boolean>`m.deleted = 0 AND m.role = 'user'`),
 				),
 			]),
 		]);

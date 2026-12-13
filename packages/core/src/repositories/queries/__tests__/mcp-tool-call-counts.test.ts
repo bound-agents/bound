@@ -72,4 +72,35 @@ describe("countMcpToolCalls (#512)", () => {
 		seedMessage("tool_call", JSON.stringify([toolUse("github", { subcommand: "search" })]));
 		expect(countMcpToolCalls(db, [])).toEqual({});
 	});
+
+	// #648: the scan walked every live message (2 GB of content on a 4 GB db)
+	// for 24 s. The partial index holds only candidate MCP tool_call rows.
+	it("reads candidate rows from the MCP tool-call index, never the whole table", () => {
+		const issued: string[] = [];
+		const original = db.query.bind(db);
+		db.query = ((sql: string) => {
+			issued.push(sql);
+			return original(sql);
+		}) as typeof db.query;
+		try {
+			countMcpToolCalls(db, ["github"]);
+		} finally {
+			db.query = original;
+		}
+		expect(issued).toHaveLength(1);
+		const details = (
+			db.prepare(`EXPLAIN QUERY PLAN ${issued[0]}`).all('["github"]') as Array<{ detail: string }>
+		).map((row) => row.detail);
+		expect(details).toContain("SCAN m USING INDEX idx_messages_mcp_tool_calls");
+		expect(details.some((d) => /^SCAN m$|idx_messages_live_thread_created/.test(d))).toBe(false);
+	});
+
+	it("still counts every candidate row the index admits", () => {
+		for (let i = 0; i < 5; i++) {
+			seedMessage("tool_call", JSON.stringify([toolUse("github", { subcommand: "search" })]));
+			seedMessage("tool_call", JSON.stringify([toolUse("bms_bash", { command: "ls" })]));
+			seedMessage("assistant", "no tools");
+		}
+		expect(countMcpToolCalls(db, ["github"])).toEqual({ github: { search: 5 } });
+	});
 });

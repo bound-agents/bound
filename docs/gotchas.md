@@ -146,6 +146,10 @@ Install local builds with `just install`, which runs `bun run build` and atomica
 
 SQLite `datetime('now', ...)` formats timestamps with a space (`2026-03-28 22:23:33`), whereas JavaScript `toISOString()` uses `T` (`2026-03-28T22:23:33.091Z`). Because ASCII `'T'` sorts greater than `' '`, lexicographical SQL comparisons between the two formats misorder timestamps. Always compute ISO 8601 cutoffs in JavaScript (`new Date(Date.now() - ms).toISOString()`) and bind them as query parameters.
 
+### Partial indexes need literal predicates
+
+SQLite uses a partial index only when it can prove the index's `WHERE` clause from the query's terms at prepare time. Kysely binds `.where("m.role", "=", "user")` as `role = ?`, which proves nothing, so the planner falls back to a wider index or a full scan. Queries that target a partial index (`idx_messages_live_user_thread`, `idx_messages_mcp_tool_calls` in `DEFERRED_INDEXES`) spell the indexed predicate as literal SQL (`` sql`m.deleted = 0 AND m.role = 'user'` ``). Pin the plan with an `EXPLAIN QUERY PLAN` test over the compiled statement.
+
 ### Zod v4 z.record needs two arguments
 
 In Zod v4, `z.record(keySchema, valueSchema)` requires both key and value schemas; single-argument `z.record(valueSchema)` fails typechecking.

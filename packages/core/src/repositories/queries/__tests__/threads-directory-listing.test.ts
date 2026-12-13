@@ -762,4 +762,74 @@ describe("threads-directory-listing finders", () => {
 			expect(res).toEqual({ total: 1 });
 		});
 	});
+
+	// #676: the includeEmpty=false gate probes every candidate thread for a live
+	// user message. Through idx_messages_live_thread_created that probe fetched
+	// each message's table row to test `role`, walking the whole history of any
+	// thread with no user message (cold: seconds of page reads on a 4 GB db).
+	describe("query plans (#676)", () => {
+		/** Runs `fn` and returns EXPLAIN QUERY PLAN details for every statement it issued. */
+		function plansOf(fn: () => void): string[] {
+			const issued: string[] = [];
+			const original = db.query.bind(db);
+			db.query = ((sql: string) => {
+				issued.push(sql);
+				return original(sql);
+			}) as typeof db.query;
+			try {
+				fn();
+			} finally {
+				db.query = original;
+			}
+			return issued.flatMap((sql) => {
+				const params = Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => USER);
+				return (
+					db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>
+				).map((row) => row.detail);
+			});
+		}
+
+		const args = { userId: USER, includeEmpty: false, beforeTs: null, beforeId: null, limit: 50 };
+
+		it("answers the user-message probe from the user-message index alone", () => {
+			const details = plansOf(() => listThreadsDirectory(db, args));
+			expect(details).toContain(
+				"SEARCH m USING COVERING INDEX idx_messages_live_user_thread (thread_id=?)",
+			);
+			expect(details.some((d) => /^SCAN m\b/.test(d))).toBe(false);
+		});
+
+		it("counts with the same probe", () => {
+			const details = plansOf(() => countThreadsDirectory(db, args));
+			expect(details).toContain(
+				"SEARCH m USING COVERING INDEX idx_messages_live_user_thread (thread_id=?)",
+			);
+		});
+
+		it("keeps visibility, counts, and cursor order across pages", () => {
+			for (let i = 0; i < 6; i++) {
+				const id = `t-${i}`;
+				seedThread(db, { id, last_message_at: `2026-02-0${i + 1}T00:00:00.000Z` });
+				// Odd threads hold only assistant/tool traffic and stay hidden.
+				if (i % 2 === 0) seedMessage(db, { id: `${id}-u`, thread_id: id, role: "user" });
+				for (let j = 0; j < 3; j++) {
+					seedMessage(db, { id: `${id}-a${j}`, thread_id: id, role: "assistant" });
+				}
+			}
+			const first = listThreadsDirectory(db, { ...args, limit: 2 });
+			expect(first.map((r) => [r.id, r.messageCount])).toEqual([
+				["t-4", 4],
+				["t-2", 4],
+			]);
+			const last = first[1];
+			const next = listThreadsDirectory(db, {
+				...args,
+				beforeTs: last.last_message_at,
+				beforeId: last.id,
+				limit: 2,
+			});
+			expect(next.map((r) => r.id)).toEqual(["t-0"]);
+			expect(countThreadsDirectory(db, args)).toEqual({ total: 3 });
+		});
+	});
 });

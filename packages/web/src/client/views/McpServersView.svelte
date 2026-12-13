@@ -853,12 +853,13 @@
 		loadChallenges();
 		loadCallCounts();
 		client.on("mcp_challenges:updated", handleChallengesUpdated);
+		// Call counts stay off this poll (#648): they refresh when a server row
+		// opens, the only place they render.
 		pollInterval = setInterval(() => {
 			loadServers(true);
 			loadRemote(true);
 			loadBms(true);
 			loadChallenges(true);
-			loadCallCounts(true);
 		}, 30000);
 	});
 
@@ -869,7 +870,7 @@
 
 	function toggleExpanded(name: string): void {
 		expandedName = expandedName === name ? null : name;
-		if (expandedName !== null) void loadCallCounts();
+		if (expandedName !== null) void loadCallCounts(true);
 	}
 
 	function formatLastSeen(onlineAt: string | null): string {
