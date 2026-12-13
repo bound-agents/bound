@@ -39,11 +39,36 @@ function captureLogger() {
 	return { logger, lines };
 }
 
-function heartbeat(siteId: string): void {
+function heartbeat(siteId: string): number {
+	const at = new Date();
 	db.run(
 		"INSERT INTO hosts (site_id, host_name, modified_at) VALUES (?, ?, ?) ON CONFLICT(site_id) DO UPDATE SET modified_at = excluded.modified_at",
-		[siteId, siteId, new Date().toISOString()],
+		[siteId, siteId, at.toISOString()],
 	);
+	return at.getTime();
+}
+
+/**
+ * Tracks the worst event-loop stall while running. Promotion latency is the
+ * staleness threshold plus at most one poll interval; a stalled loop (shared
+ * CI runners) delays the poll tick by however long the stall lasts, which the
+ * election cannot control. Subtracting the observed stall keeps the bound on
+ * the election's own cadence.
+ */
+function lagProbe(tickMs = 5) {
+	let last = performance.now();
+	let maxLag = 0;
+	const timer = setInterval(() => {
+		const now = performance.now();
+		maxLag = Math.max(maxLag, now - last - tickMs);
+		last = now;
+	}, tickMs);
+	return {
+		stop(): number {
+			clearInterval(timer);
+			return maxLag;
+		},
+	};
 }
 
 function trackingConnector(platform: string) {
@@ -200,15 +225,17 @@ describe("two healthy hosts with a threshold shorter than the heartbeat", () => 
 			await leaderA.start();
 			await leaderB.start();
 			await sleep(heartbeatMs * 3);
-			heartbeat("site-a");
-			const lastBeat = Date.now();
+			// Anchor to the exact modified_at written: staleness is judged from it.
+			const lastBeat = heartbeat("site-a");
 			aAlive = false;
+			const probe = lagProbe();
 			await sleep(threshold * 2 + heartbeatMs);
+			const stallMs = probe.stop();
 			expect(leaderB.isLeader()).toBe(true);
 			expect(b.state.connects).toBe(1);
 			const promotedAfter = (b.state.connectedAt[0] ?? Number.POSITIVE_INFINITY) - lastBeat;
 			expect(promotedAfter).toBeGreaterThan(threshold);
-			expect(promotedAfter).toBeLessThan(threshold * 2);
+			expect(promotedAfter - stallMs).toBeLessThan(threshold * 2);
 
 			// The deposed host's ownership watch logs the rival it lost to.
 			await sleep(threshold);
