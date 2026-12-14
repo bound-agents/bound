@@ -51,6 +51,11 @@ export interface ServiceManager {
 	/** Absolute path of the unit file. */
 	readonly unitPath: string;
 	render(paths: ServicePaths, env: UnitEnv): string;
+	/**
+	 * The binary the rendered unit runs, when the manager installs its own copy
+	 * rather than running `paths.execPath` in place (Windows SCM, #665).
+	 */
+	installedExecPath?(paths: ServicePaths): string;
 	/** Reads `execPath` / `configDir` back out of a unit this manager rendered; null if unrecognized. */
 	parseInstalled(unitText: string): InstalledUnit | null;
 	/**
@@ -139,6 +144,8 @@ export function selectServiceManager(
 		helperPath?: (paths: ServicePaths) => string | null;
 		/** Windows: creates the service data/logs dirs; defaults to a recursive mkdirSync. */
 		mkdir?: (path: string) => void;
+		/** Windows: copies binaries into the service bin dir (#665); defaults to an atomic copy. */
+		installBinaries?: (copies: readonly { from: string; to: string }[]) => void;
 	} = {},
 ): Result<ServiceManager, string> {
 	const ctx = (): ManagerContext => ({
@@ -159,6 +166,7 @@ export function selectServiceManager(
 				createWindowsScmManager({
 					...base,
 					...(opts.mkdir ? { mkdir: opts.mkdir } : {}),
+					...(opts.installBinaries ? { installBinaries: opts.installBinaries } : {}),
 					// Null when no helper exists; install() then refuses before touching SCM (#616).
 					helperPath:
 						opts.helperPath ??

@@ -16,9 +16,15 @@ const paths = resolveServicePaths(
 	"win32",
 );
 const HELPER = "C:\\Users\\me\\bound\\data\\bound-service.exe";
+const SERVICE_BIN = "C:\\Users\\me\\bound\\data\\bin";
+const SERVICE_EXEC = `${SERVICE_BIN}\\bound.exe`;
 
-function manager(runner = mockRunner()) {
+function manager(
+	runner = mockRunner(),
+	opts: { exists?: (p: string) => boolean; copyFails?: boolean } = {},
+) {
 	const dirs: string[] = [];
+	const copied: { from: string; to: string }[][] = [];
 	const mgr = createWindowsScmManager({
 		runner,
 		uid: 0,
@@ -26,21 +32,26 @@ function manager(runner = mockRunner()) {
 		user: "me",
 		helperPath: () => HELPER,
 		mkdir: (p) => dirs.push(p),
-		exists: () => true,
+		exists: opts.exists ?? (() => true),
+		installBinaries: (copies) => {
+			if (opts.copyFails) throw new Error("EACCES: copy");
+			copied.push([...copies]);
+		},
 	});
-	return { mgr, runner, dirs };
+	return { mgr, runner, dirs, copied };
 }
 
 describe("windows-scm", () => {
-	it("renders a quoted binPath that parses back", () => {
+	it("renders a binPath that runs the service-owned copy and parses back", () => {
 		const { mgr } = manager();
 		const bin = mgr.render(paths, { home: "", path: "" });
 		expect(bin).toBe(
-			`"${HELPER}" --exec "C:\\Program Files\\Bound\\bound.exe" --config-dir "C:\\Users\\me\\bound\\config"`,
+			`"${HELPER}" --exec "${SERVICE_EXEC}" --config-dir "C:\\Users\\me\\bound\\config"`,
 		);
-		expect(parseBinPath(bin)).toEqual({ execPath: paths.execPath, configDir: paths.configDir });
+		expect(mgr.installedExecPath(paths)).toBe(SERVICE_EXEC);
+		expect(parseBinPath(bin)).toEqual({ execPath: SERVICE_EXEC, configDir: paths.configDir });
 		expect(mgr.parseInstalled(`        BINARY_PATH_NAME   : ${bin}\n`)).toEqual({
-			execPath: paths.execPath,
+			execPath: SERVICE_EXEC,
 			configDir: paths.configDir,
 		});
 		expect(parseBinPath('"C:\\other\\svc.exe" --exec x --config-dir y')).toBeNull();
@@ -84,6 +95,59 @@ describe("windows-scm", () => {
 		expect(firstAcl).toBeGreaterThan(joined.indexOf("sc.exe failureflag Bound 1"));
 		expect(joined.findIndex((c) => c.startsWith("sc.exe create"))).toBeLessThan(firstAcl);
 		expect(joined).toContain(`icacls C:\\Users\\me\\bound /grant ${SERVICE_ACCOUNT}:(RX)`);
+	});
+
+	it("install copies bound.exe and present siblings into the service bin dir before starting (#665)", async () => {
+		const present = new Set([
+			"C:\\Program Files\\Bound\\boundless.exe",
+			paths.dataDir,
+			"C:\\Users\\me\\bound\\logs",
+			HELPER,
+		]);
+		const { mgr, runner, dirs, copied } = manager(mockRunner(), { exists: (p) => present.has(p) });
+		const bin = mgr.render(paths, { home: "", path: "" });
+		expect((await mgr.install(bin, { linger: true, replace: false })).ok).toBe(true);
+		expect(dirs).toEqual([SERVICE_BIN]);
+		expect(copied).toEqual([
+			[
+				{ from: paths.execPath, to: SERVICE_EXEC },
+				{ from: "C:\\Program Files\\Bound\\boundless.exe", to: `${SERVICE_BIN}\\boundless.exe` },
+			],
+		]);
+		const joined = runner.calls.map((c) => c.join(" "));
+		expect(joined).toContain(`icacls ${SERVICE_BIN} /grant ${SERVICE_ACCOUNT}:(OI)(CI)M`);
+		// The source directory (a shared user bin dir) is never granted anything.
+		expect(joined.some((c) => c.startsWith("icacls C:\\Program Files\\Bound "))).toBe(false);
+		expect(joined.some((c) => c.includes("C:\\Program Files\\Bound\\bound.exe"))).toBe(false);
+		expect(joined.at(-1)).toBe("sc.exe start Bound");
+	});
+
+	it("install from the service copy itself copies nothing onto itself", async () => {
+		const fromCopy = resolveServicePaths(
+			"C:\\Users\\me\\bound\\config",
+			SERVICE_EXEC,
+			"B:/~BUN/root/bound",
+			"win32",
+		);
+		const { mgr, copied } = manager(mockRunner(), {
+			exists: (p) => p !== `${SERVICE_BIN}\\boundctl.exe` && p !== `${SERVICE_BIN}\\boundless.exe`,
+		});
+		const bin = mgr.render(fromCopy, { home: "", path: "" });
+		expect(bin).toContain(`--exec "${SERVICE_EXEC}"`);
+		expect((await mgr.install(bin, { linger: true, replace: false })).ok).toBe(true);
+		expect(copied).toEqual([]);
+	});
+
+	it("a failed binary copy deletes the new service and never starts it", async () => {
+		const runner = mockRunner({ "sc.exe queryex": { code: 1060, stdout: "FAILED 1060:" } });
+		const { mgr } = manager(runner, { copyFails: true });
+		const bin = mgr.render(paths, { home: "", path: "" });
+		const result = await mgr.install(bin, { linger: true, replace: false });
+		expect(!result.ok && result.error).toContain(`copying the binaries into ${SERVICE_BIN} failed`);
+		const joined = runner.calls.map((c) => c.join(" "));
+		expect(joined).toContain("sc.exe delete Bound");
+		expect(joined).not.toContain("sc.exe start Bound");
+		expect(joined.some((c) => c.startsWith("icacls"))).toBe(false);
 	});
 
 	it("replace stops then reconfigures", async () => {
@@ -153,7 +217,8 @@ describe("windows-scm", () => {
 	it("aclCommands grants the virtual account what the daemon needs", () => {
 		const cmds = aclCommands({
 			helperPath: HELPER,
-			execPath: paths.execPath,
+			execPath: SERVICE_EXEC,
+			binDir: SERVICE_BIN,
 			configDir: paths.configDir,
 			dataDir: paths.dataDir,
 			workDir: "C:\\Users\\me\\bound",
@@ -163,10 +228,9 @@ describe("windows-scm", () => {
 		}).map((c) => c.join(" "));
 		expect(cmds[0]).toContain(`${SERVICE_ACCOUNT}:(R)`);
 		expect(cmds).toContain(`icacls ${paths.dataDir} /grant ${SERVICE_ACCOUNT}:(OI)(CI)M`);
-		expect(cmds).toContain(
-			`icacls C:\\Program Files\\Bound /grant ${SERVICE_ACCOUNT}:(OI)(CI)(RX)`,
-		);
-		expect(cmds).toContain(`icacls ${paths.execPath} /grant ${SERVICE_ACCOUNT}:(RX)`);
+		expect(cmds).toContain(`icacls ${SERVICE_BIN} /grant ${SERVICE_ACCOUNT}:(OI)(CI)M`);
+		expect(cmds).toContain(`icacls ${SERVICE_EXEC} /grant ${SERVICE_ACCOUNT}:(RX)`);
 		expect(cmds).toContain(`icacls C:\\Users\\me\\bound /grant ${SERVICE_ACCOUNT}:(RX)`);
+		expect(cmds.some((c) => c.includes("Program Files"))).toBe(false);
 	});
 });

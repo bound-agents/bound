@@ -24,6 +24,7 @@ import { type SupervisorState, writeSupervisorState } from "../supervisor-state"
 import {
 	daemonStatusUrl,
 	parseSha256Sums,
+	probeWritableDir,
 	readinessTimeoutWarning,
 	reconcileInterruptedSwap,
 	releaseTarget,
@@ -1111,6 +1112,89 @@ describe("runServiceUpgrade on Windows", () => {
 		expect(errors.join("\n")).toContain(
 			"Rolled back to the previous binaries and restarted the daemon.",
 		);
+	});
+
+	it("fails before any download when the exec directory is not writable (#665)", async () => {
+		setupWindows();
+		const probed: string[] = [];
+		const code = await runServiceUpgrade(
+			args(),
+			winDeps({
+				probeWritable: (dir) => {
+					probed.push(dir);
+					return "creating a file there failed: EPERM: operation not permitted";
+				},
+			}),
+		);
+		expect(code).toBe(1);
+		expect(probed).toEqual([binDir]);
+		expect(fetched).toEqual([]);
+		const message = errors.join("\n");
+		expect(message).toContain(`${binDir} is not writable`);
+		expect(message).toContain("EPERM");
+		expect(message).toContain("bound service install");
+		expect(message).toContain("elevated");
+		expect(message).toContain("bound service upgrade");
+		expect(stagedFiles()).toEqual([]);
+		for (const name of ["bound", "boundctl", "boundless"])
+			expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
+	});
+
+	it("upgrades the service-owned copy the supervisor runs, not the invoking binary (#665)", async () => {
+		setupWindows();
+		const serviceBin = join(dataDir, "bin");
+		mkdirSync(serviceBin, { recursive: true });
+		const copy = join(serviceBin, "bound.exe");
+		writeFileSync(copy, "old-bound");
+		writeFileSync(join(serviceBin, "boundless.exe"), "old-boundless");
+		writeSupervisorState(stateFile, state({ binary: copy }));
+		const probed: string[] = [];
+		const restart = respawningRestart();
+		const code = await runServiceUpgrade(
+			args(),
+			winDeps({
+				restart: async (p, t) => {
+					const c = await restart(p, t);
+					writeSupervisorState(stateFile, { ...state({ binary: copy }), childPid: NEW_CHILD });
+					return c;
+				},
+				probeWritable: (dir) => {
+					probed.push(dir);
+					return null;
+				},
+			}),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(probed).toEqual([serviceBin]);
+		expect(read(copy)).toBe("new-bound");
+		expect(read(join(serviceBin, "boundless.exe"))).toBe("new-boundless");
+		expect(read(`${copy}.prev`)).toBe("old-bound");
+		// The invoking binary's directory (e.g. ~\.local\bin) is left alone.
+		for (const name of ["bound", "boundctl", "boundless"])
+			expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
+		expect(existsSync(join(serviceBin, "boundctl.exe"))).toBe(false);
+	});
+});
+
+describe("runServiceUpgrade writability probe off Windows", () => {
+	it("fails before any download without Windows-specific advice", async () => {
+		const code = await runServiceUpgrade(
+			args(),
+			deps({ probeWritable: () => "creating a file there failed: EACCES" }),
+		);
+		expect(code).toBe(1);
+		expect(fetched).toEqual([]);
+		const message = errors.join("\n");
+		expect(message).toContain(`${binDir} is not writable`);
+		expect(message).not.toContain("NT SERVICE");
+		expect(read(execPath)).toBe("old-bound");
+	});
+
+	it("the default probe passes on a writable directory and leaves no file behind", async () => {
+		expect(probeWritableDir(binDir)).toBeNull();
+		expect(readdirSync(binDir).filter((f) => f.includes("probe"))).toEqual([]);
+		expect(probeWritableDir(join(root, "missing-dir"))).toContain("creating a file there failed");
 	});
 });
 

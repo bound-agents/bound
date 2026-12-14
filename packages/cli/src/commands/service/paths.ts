@@ -55,6 +55,21 @@ function joinFor(dataDir: string, name: string): string {
 	return (/^[A-Za-z]:[\\/]|^\\\\/.test(dataDir) ? win32 : posix).join(dataDir, name);
 }
 
+/**
+ * Service-owned directory the Windows SCM service runs its binaries from
+ * (#665): `bound service install` copies `bound.exe` and its siblings here and
+ * grants `NT SERVICE\Bound` Modify on it, so the service can stage and swap
+ * its own upgrades without write access to a shared user bin directory.
+ */
+export function serviceBinDir(dataDir: string): string {
+	return joinFor(dataDir, "bin");
+}
+
+/** `<serviceBinDir>\<name>.exe`, e.g. the `bound.exe` the SCM service runs. */
+export function serviceBinary(dataDir: string, name: string): string {
+	return joinFor(serviceBinDir(dataDir), `${name}.exe`);
+}
+
 /** Control file the Windows SCM shim writes to ask `bound supervise` to stop. */
 export function supervisorStopFile(dataDir: string): string {
 	return joinFor(dataDir, "service.stop");

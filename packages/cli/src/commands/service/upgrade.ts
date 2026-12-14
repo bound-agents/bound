@@ -41,7 +41,7 @@ import { isPidAlive } from "../../lib/pid.js";
 import { readServiceEnvFile } from "./env-file.js";
 import { bunCommandRunner, type CommandResult, selectServiceManager } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
-import { resolveServicePaths, type ServicePaths } from "./paths.js";
+import { resolveServicePaths, type ServicePaths, serviceBinary, serviceBinDir } from "./paths.js";
 import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "./restart.js";
 import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
 
@@ -142,6 +142,11 @@ export interface ServiceUpgradeDeps {
 	 * restart failed because the supervisor is gone, stopped, or gave up (#617).
 	 */
 	startService: (paths: ServicePaths) => Promise<Result<void, string>>;
+	/**
+	 * Create-and-delete probe of the directory the swap writes into: null when
+	 * this process may create and delete files there, else why not (#665).
+	 */
+	probeWritable: (dir: string) => string | null;
 }
 
 /** Maps `(platform, arch)` to the release target, or explains why there is none. */
@@ -272,12 +277,73 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		env: process.env,
 		clearQuarantine: clearQuarantineWithXattr,
 		startService: () => startWithServiceManager(overrides.platform ?? process.platform),
+		probeWritable: probeWritableDir,
 		...overrides,
 	};
 }
 
 function isAlive(kill: ServiceUpgradeDeps["kill"], pid: number | null): pid is number {
 	return pid !== null && isPidAlive(pid, kill);
+}
+
+/**
+ * Creates and deletes a uniquely named file in `dir`: the two operations the
+ * swap needs (staging `.next`, renaming into place). Null when both work.
+ */
+export function probeWritableDir(dir: string): string | null {
+	const probe = join(dir, `.bound-upgrade-probe-${process.pid}-${Date.now()}`);
+	try {
+		writeFileSync(probe, "", { flag: "wx" });
+	} catch (error) {
+		return `creating a file there failed: ${errorMessage(error)}`;
+	}
+	try {
+		rmSync(probe, { force: true });
+	} catch (error) {
+		return `deleting a file there failed: ${errorMessage(error)}`;
+	}
+	return null;
+}
+
+function sameWin32Path(a: string, b: string): boolean {
+	const norm = (p: string) => p.replaceAll("/", "\\").toLowerCase();
+	return norm(a) === norm(b);
+}
+
+/**
+ * On Windows the SCM service runs a service-owned copy of `bound.exe` (#665).
+ * When supervisor.json shows the service running that copy, the upgrade
+ * replaces it, whichever `bound.exe` the operator invoked (e.g. the one in
+ * `~\.local\bin`). Other platforms, and legacy installs that still run the
+ * binary in place, upgrade `paths.execPath` as before.
+ */
+function serviceCopyPaths(deps: ServiceUpgradeDeps, paths: ServicePaths): ServicePaths {
+	if (deps.platform !== "win32") return paths;
+	const copy = serviceBinary(paths.dataDir, "bound");
+	if (sameWin32Path(copy, paths.execPath)) return paths;
+	const state = readSupervisorState(paths.stateFile);
+	if (state && sameWin32Path(state.binary, copy)) return { ...paths, execPath: state.binary };
+	return paths;
+}
+
+/** The fail-fast message when the swap directory is not writable (#665). */
+function unwritableMessage(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	binDir: string,
+	reason: string,
+): string {
+	const head = `${binDir} is not writable by this process (${reason}); staging the new binaries beside ${paths.execPath} and swapping them in needs create and delete rights on that directory. Nothing was downloaded and the installed binaries are unchanged.`;
+	if (deps.platform !== "win32") {
+		return `${head}\nRun \`bound service upgrade\` as an account that can write ${binDir}.`;
+	}
+	return [
+		head,
+		`The Windows service (NT SERVICE\\Bound) only has read/execute on ${binDir}. To fix it once, from an elevated (Administrator) terminal run:`,
+		`  bound service install --config-dir "${paths.configDir}"`,
+		`That copies the binaries into the service-owned ${serviceBinDir(paths.dataDir)} and points the service there, so later upgrades and rollouts run unattended.`,
+		`Or upgrade it yourself now with \`bound service upgrade --config-dir "${paths.configDir}"\` from an account that can write ${binDir}.`,
+	].join("\n");
 }
 
 /** One binary to replace: where it lives and which release asset replaces it. */
@@ -1063,7 +1129,10 @@ async function runUpgradeSteps(
 	// A local build needs no published release target; the platform alone picks `.exe` and the swap.
 	const target = releaseTarget(deps.platform, deps.arch);
 	if (!target.ok && args.local === undefined) return fail(target.error);
-	const paths = resolveServicePaths(args.configDir, deps.execPath, deps.main);
+	const paths = serviceCopyPaths(
+		deps,
+		resolveServicePaths(args.configDir, deps.execPath, deps.main),
+	);
 	if (paths.scriptPath !== null) {
 		return fail(
 			`bound is running from source (${paths.scriptPath}); upgrade replaces the compiled binary, so run it from a release download or \`just install\``,
@@ -1078,6 +1147,11 @@ async function runUpgradeSteps(
 	}
 	const supervised = checkSupervised(deps, paths);
 	if (!supervised.ok) return fail(supervised.error);
+	// Fail before any download (#665): staging `.next` and renaming it over the
+	// installed binary both need create/delete rights on its directory.
+	const binDir = dirname(paths.execPath);
+	const unwritable = deps.probeWritable(binDir);
+	if (unwritable !== null) return fail(unwritableMessage(deps, paths, binDir, unwritable));
 
 	// Both restarts wait out the old daemon's drain: a wait shorter than the
 	// drain would misread a busy daemon as a failed respawn, and the rollback's

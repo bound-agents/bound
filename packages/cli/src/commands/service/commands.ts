@@ -58,6 +58,8 @@ export interface ServiceCommandDeps {
 	 * backslash-named relative path that a real mkdir would create in the cwd.
 	 */
 	serviceMkdir?: (path: string) => void;
+	/** Windows: copies binaries into the service-owned bin dir (#665); tests inject it like serviceMkdir. */
+	serviceInstallBinaries?: (copies: readonly { from: string; to: string }[]) => void;
 }
 
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
@@ -84,6 +86,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 		sleep: deps.sleep,
 		helperPath: deps.serviceHelperPath,
 		mkdir: deps.serviceMkdir,
+		installBinaries: deps.serviceInstallBinaries,
 	});
 	if (!selected.ok) {
 		deps.io.error(selected.error);
@@ -166,7 +169,12 @@ export async function runServiceInstall(
 			);
 			return 1;
 		}
-		if (installed.execPath !== paths.execPath || installed.configDir !== paths.configDir) {
+		// A unit running the manager's own copy (#665), or a legacy one running
+		// this binary in place, is the same install; anything else needs --force.
+		const ours =
+			installed.execPath === paths.execPath ||
+			installed.execPath === mgr.installedExecPath?.(paths);
+		if (!ours || installed.configDir !== paths.configDir) {
 			deps.io.error(
 				`${mgr.unitPath} already runs ${installed.execPath} with --config-dir ${installed.configDir}; pass --force to replace it`,
 			);
@@ -205,6 +213,12 @@ export async function runServiceInstall(
 	for (const warning of installed.value) deps.io.error(`warning: ${warning}`);
 
 	deps.io.log(`Installed ${mgr.kind} service: ${mgr.unitPath}`);
+	const runs = mgr.installedExecPath?.(paths);
+	if (runs !== undefined && runs !== paths.execPath) {
+		deps.io.log(
+			`Service binaries: copied to ${runs} (upgrade the service with \`bound service upgrade\`; ${paths.execPath} is left as is)`,
+		);
+	}
 	deps.io.log(
 		mgr.kind === "scm"
 			? `Environment file (ACL: you, NT SERVICE\\Bound read, SYSTEM, Administrators; ${merged.env.size} variables): ${paths.envFile}`

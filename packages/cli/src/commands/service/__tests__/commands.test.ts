@@ -503,7 +503,9 @@ describe("runServiceCommand", () => {
 
 describe("Windows SCM", () => {
 	const WIN_EXEC = "C:\\Bound\\bound.exe";
+	let copiedBinaries: { from: string; to: string }[] = [];
 	const win = (runner = mockRunner(), o: Partial<ServiceCommandDeps> = {}) => {
+		copiedBinaries = [];
 		// A real helper file: install refuses before touching SCM when none exists (#616).
 		const helper = join(root, "bound-service.exe");
 		writeFileSync(helper, "MZ");
@@ -512,6 +514,7 @@ describe("Windows SCM", () => {
 			execPath: WIN_EXEC,
 			serviceHelperPath: () => helper,
 			serviceMkdir: () => {},
+			serviceInstallBinaries: (copies) => void copiedBinaries.push(...copies),
 			...o,
 		});
 	};
@@ -531,6 +534,23 @@ describe("Windows SCM", () => {
 		expect(joined.at(-1)).toBe("sc.exe start Bound");
 		expect(logs.join("\n")).toContain("Installed scm service");
 		expect(logs.join("\n")).toContain("NT SERVICE\\Bound read");
+		// #665: the service runs a service-owned copy, not the shared bin dir's binary.
+		expect(copiedBinaries[0]?.from).toBe(WIN_EXEC);
+		expect(copiedBinaries[0]?.to).toMatch(/[\\/]data[\\/]bin[\\/]bound\.exe$/);
+		const createCall = runner.calls.find((c) => c[1] === "create") ?? [];
+		const binPath = createCall[createCall.indexOf("binPath=") + 1] ?? "";
+		expect(binPath).toContain(`--exec "${copiedBinaries[0]?.to}"`);
+		expect(binPath).not.toContain(`--exec "${WIN_EXEC}"`);
+		expect(logs.join("\n")).toContain("Service binaries: copied to");
+	});
+
+	it("re-running install migrates a legacy in-place service to the service-owned copy (#665)", async () => {
+		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+		expect(await runServiceInstall(installArgs(), win(runner))).toBe(0);
+		const config = runner.calls.find((c) => c[1] === "config") ?? [];
+		const binPath = config[config.indexOf("binPath=") + 1] ?? "";
+		expect(binPath).toMatch(/--exec "[^"]*[\\/]data[\\/]bin[\\/]bound\.exe"/);
+		expect(copiedBinaries.map((c) => c.from)).toContain(WIN_EXEC);
 	});
 
 	it("reinstalls the same binary with stop + config", async () => {

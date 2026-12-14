@@ -290,6 +290,7 @@ describe("Windows SCM install/uninstall transactions", () => {
 			user: "me",
 			helperPath: () => HELPER,
 			mkdir: () => {},
+			installBinaries: () => {},
 			exists: () => opts.exists ?? true,
 			sleep: async (ms) => {
 				opts.sleeps?.push(ms);

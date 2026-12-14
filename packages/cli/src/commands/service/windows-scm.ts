@@ -3,8 +3,14 @@
 // elevated terminal (UAC) but never a password. SCM starts
 // `bound-service.exe`, a small native host that runs `bound supervise` and
 // translates SCM stop/shutdown controls into the supervisor's stop file.
+//
+// The service runs its binaries from a service-owned `<dataDir>\bin` (#665):
+// install copies `bound.exe` and its siblings there and grants the virtual
+// account Modify on that directory only, so self-update can stage `.next`
+// files and rename them into place without write access to a shared user bin
+// directory such as `~\.local\bin`.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { win32 } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
 import {
@@ -15,7 +21,7 @@ import {
 	type ServiceManager,
 	type ServiceStatus,
 } from "./manager.js";
-import type { ServicePaths } from "./paths.js";
+import { type ServicePaths, serviceBinary, serviceBinDir } from "./paths.js";
 
 const SERVICE_NAME = "Bound";
 const SERVICE_DISPLAY_NAME = "Bound Agent Daemon";
@@ -28,7 +34,10 @@ const ERROR_SERVICE_NOT_ACTIVE = 1062;
 /** Paths the SCM install grants `NT SERVICE\Bound` access to. */
 export interface ScmAclTargets {
 	helperPath: string;
+	/** The service-owned `bound.exe` binPath runs, inside `binDir`. */
 	execPath: string;
+	/** Service-owned binary directory; the virtual account may modify it (#665). */
+	binDir: string;
 	configDir: string;
 	dataDir: string;
 	/** Daemon working directory (parent of configDir); CreateProcessW needs RX on it. */
@@ -39,11 +48,47 @@ export interface ScmAclTargets {
 	user: string;
 }
 
+/** One binary install copies into the service bin dir. */
+export interface BinaryCopy {
+	from: string;
+	to: string;
+}
+
+/** Binaries the service bin dir carries; siblings are copied when they sit beside `bound.exe`. */
+const SERVICE_BINARIES = ["bound", "boundctl", "boundless"] as const;
+
 export interface WindowsScmContext extends ManagerContext {
 	/** Resolves the bound-service.exe path that `render` puts in binPath; null when none exists. */
 	helperPath: (paths: ServicePaths) => string | null;
 	mkdir?: (path: string) => void;
 	exists?: (path: string) => boolean;
+	/** Copies binaries into the service bin dir; defaults to {@link installBinariesAtomically}. */
+	installBinaries?: (copies: readonly BinaryCopy[]) => void;
+}
+
+/**
+ * Copies every binary to `<to>.tmp` first and renames them into place only
+ * once all copies succeeded, so a failed copy leaves the installed files as
+ * they were.
+ */
+export function installBinariesAtomically(copies: readonly BinaryCopy[]): void {
+	const staged: BinaryCopy[] = [];
+	try {
+		for (const copy of copies) {
+			const tmp = `${copy.to}.tmp`;
+			rmSync(tmp, { force: true });
+			copyFileSync(copy.from, tmp);
+			staged.push({ from: tmp, to: copy.to });
+		}
+	} catch (error) {
+		for (const tmp of staged) rmSync(tmp.from, { force: true });
+		throw error;
+	}
+	for (const tmp of staged) renameSync(tmp.from, tmp.to);
+}
+
+function samePath(a: string, b: string): boolean {
+	return win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase();
 }
 
 /** Poll cadence for `sc queryex` after a stop or delete. */
@@ -150,7 +195,9 @@ export function aclCommands(t: ScmAclTargets): string[][] {
 		grant(t.configDir, "(OI)(CI)M"),
 		grant(t.dataDir, "(OI)(CI)M"),
 		grant(t.logsDir, "(OI)(CI)M"),
-		grant(win32.dirname(t.execPath), "(OI)(CI)(RX)"),
+		// Modify on the service-owned bin dir only (#665): self-update stages and
+		// renames there. The source bin dir (e.g. ~\.local\bin) gets no grant.
+		grant(t.binDir, "(OI)(CI)M"),
 		grant(t.execPath, "(RX)"),
 		grant(t.workDir, "(RX)"),
 		grant(win32.dirname(t.helperPath), "(OI)(CI)(RX)"),
@@ -160,10 +207,11 @@ export function aclCommands(t: ScmAclTargets): string[][] {
 
 export function createWindowsScmManager(
 	ctx: WindowsScmContext,
-): ServiceManager & { aclTargets: ScmAclTargets | null } {
+): ServiceManager & { aclTargets: ScmAclTargets | null; binaryCopies: BinaryCopy[] } {
 	const run = ctx.runner.run.bind(ctx.runner);
 	const mkdir = ctx.mkdir ?? ((path: string) => mkdirSync(path, { recursive: true }));
 	const exists = ctx.exists ?? existsSync;
+	const installBinaries = ctx.installBinaries ?? installBinariesAtomically;
 	const accessHint = (failure: string) =>
 		`${failure}\nInstalling, removing, or stopping the Windows service needs an elevated (Administrator) terminal.`;
 	const sc = async (argv: string[]): Promise<Result<CommandResult, string>> => {
@@ -283,17 +331,31 @@ export function createWindowsScmManager(
 		kind: "scm" as const,
 		unitPath: `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${SERVICE_NAME}`,
 		aclTargets: null as ScmAclTargets | null,
+		binaryCopies: [] as BinaryCopy[],
+
+		/** The service-owned `bound.exe` binPath runs (#665). */
+		installedExecPath(paths: ServicePaths): string {
+			return serviceBinary(paths.dataDir, "bound");
+		},
 
 		render(paths: ServicePaths): string {
 			const helper = ctx.helperPath(paths);
 			if (helper === null) {
 				// install() refuses before touching SCM; nothing runs this text.
 				manager.aclTargets = null;
+				manager.binaryCopies = [];
 				return "";
 			}
+			const execPath = manager.installedExecPath(paths);
+			const sourceDir = win32.dirname(paths.execPath);
+			manager.binaryCopies = SERVICE_BINARIES.map((name) => ({
+				from: name === "bound" ? paths.execPath : win32.join(sourceDir, `${name}.exe`),
+				to: serviceBinary(paths.dataDir, name),
+			}));
 			manager.aclTargets = {
 				helperPath: helper,
-				execPath: paths.execPath,
+				execPath,
+				binDir: serviceBinDir(paths.dataDir),
 				configDir: paths.configDir,
 				dataDir: paths.dataDir,
 				workDir: win32.dirname(paths.configDir),
@@ -301,7 +363,7 @@ export function createWindowsScmManager(
 				envFile: paths.envFile,
 				user: ctx.user,
 			};
-			return `${quote(helper)} --exec ${quote(paths.execPath)} --config-dir ${quote(paths.configDir)}`;
+			return `${quote(helper)} --exec ${quote(execPath)} --config-dir ${quote(paths.configDir)}`;
 		},
 
 		parseInstalled(unitText: string): InstalledUnit | null {
@@ -365,9 +427,20 @@ export function createWindowsScmManager(
 			// ACLs go after sc.exe create/config + sidtype: a non-elevated run fails on
 			// sc.exe before touching any ACL, and NT SERVICE\Bound exists to be granted.
 			try {
-				for (const dir of [targets.dataDir, targets.logsDir]) if (!exists(dir)) mkdir(dir);
+				for (const dir of [targets.dataDir, targets.logsDir, targets.binDir])
+					if (!exists(dir)) mkdir(dir);
 			} catch (error) {
 				return undo(`creating the service directories failed: ${errorText(error)}`);
+			}
+			// The service is stopped (or not yet started), so its copies are not mapped.
+			// Re-running install from the service copy itself copies nothing onto itself.
+			const copies = manager.binaryCopies.filter(
+				(copy, index) => (index === 0 || exists(copy.from)) && !samePath(copy.from, copy.to),
+			);
+			try {
+				if (copies.length > 0) installBinaries(copies);
+			} catch (error) {
+				return undo(`copying the binaries into ${targets.binDir} failed: ${errorText(error)}`);
 			}
 			for (const argv of aclCommands(targets)) {
 				const result = await run(argv);
