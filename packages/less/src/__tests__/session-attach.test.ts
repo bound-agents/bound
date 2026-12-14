@@ -425,6 +425,65 @@ describe("performAttach", () => {
 		expect(result.messages.every((m) => !(m.metadata ?? "").includes("cache_usage"))).toBe(true);
 	});
 
+	it("hands the provenance-annotated history to onHistory once, before MCP startup (#683)", async () => {
+		mockClient.listMessages = vi.fn(async () => {
+			callOrder.push("listMessages");
+			return [
+				{
+					id: "m1",
+					thread_id: "thread1",
+					role: "assistant",
+					content: "done",
+					model_id: "sonnet-backend",
+					tool_name: null,
+					created_at: "2026-04-18T00:00:02Z",
+					modified_at: null,
+					host_origin: "local",
+				} as Message,
+			];
+		});
+		(mockClient as unknown as { getThreadProvenance: unknown }).getThreadProvenance = vi.fn(
+			async () => ({
+				turns: [
+					{
+						id: "turn1",
+						created_at: "2026-04-18T00:00:01Z",
+						model_id: "sonnet-backend",
+						route_id: "site:bedrock:sonnet-backend",
+						substituted_from: "claude-opus-5-5",
+						status: "ok",
+						cost_usd: 0,
+						attempts: null,
+					},
+				],
+			}),
+		);
+		(mockMcpManager as unknown as { setRoots: unknown }).setRoots = vi.fn(async () => {
+			callOrder.push("setRoots");
+			return [];
+		});
+		const seen: Array<readonly Message[]> = [];
+		const onHistory = vi.fn((messages: readonly Message[]) => {
+			callOrder.push("onHistory");
+			seen.push(messages);
+		});
+
+		const result = await performAttach({ ...baseParams(), onHistory });
+
+		expect(onHistory).toHaveBeenCalledTimes(1);
+		const metadata = JSON.parse(seen[0][0].metadata ?? "{}");
+		expect(metadata.provenance.substitutedFrom).toBe("claude-opus-5-5");
+		expect(seen[0]).toBe(result.messages);
+		expect(callOrder).toEqual([
+			"listMessages",
+			"onHistory",
+			"subscribe",
+			"setRoots",
+			"ensureAllEnabled",
+			"configureTools",
+		]);
+	});
+
 	function baseParams(): AttachParams {
 		return {
 			client: mockClient,

@@ -46,6 +46,12 @@ export interface AttachParams {
 	 * `"acp"` when an ACP editor (Zed et al.) is the front-end.
 	 */
 	surface?: { type: "terminal" } | { type: "acp"; clientInfo: Implementation };
+	/**
+	 * Called with the fetched history as soon as it arrives, before MCP startup
+	 * and tool configuration. The TUI uses it to start warming Shiki only when
+	 * the history renders code (#683), overlapping init with the rest of attach.
+	 */
+	onHistory?: (messages: readonly Message[]) => void;
 }
 
 export interface AttachResult {
@@ -171,6 +177,7 @@ async function performAttachInner(
 	// content (the row's tool_name column is empty); results carry it in their
 	// tool_name column. See collectToolCallPairing for the full pairing rules.
 	const { unpairedIds: pendingToolCallIds } = collectToolCallPairing(messages);
+	params.onHistory?.(messages);
 
 	logger.info("attach_flow_messages_scanned", {
 		threadId,

@@ -9,7 +9,6 @@ import {
 	getBuildInfo,
 	initTelemetry,
 	loadBuildInfo,
-	prewarmHighlighter,
 	shutdownTelemetry,
 	type Thread,
 } from "@bound/shared";
@@ -62,6 +61,7 @@ import { App } from "./tui/App";
 import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { createFullscreenStdout } from "./tui/util/fullscreen-stdout";
+import { prewarmForHistory } from "./tui/util/history-highlight";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "./tui/util/ink-render-options";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 import { StartupWaitStore, StartupWaitView } from "./tui/views/StartupWaitView";
@@ -555,10 +555,10 @@ async function main(): Promise<void> {
 		// Shiki (Oniguruma WASM + grammars, two 16 MiB+ WASM memories) loads
 		// lazily on the first code render and repaints on ready (#668), so a
 		// draft session, the thread picker, and plain-text chat never pay for
-		// it. Attaching to an existing thread still warms it here, overlapping
-		// the WebSocket connect and attach I/O below, so the initial transcript
-		// paints highlighted on its first frame.
-		const highlighterReady = attachArg !== null ? prewarmHighlighter() : null;
+		// it. Attaching warms it only when the fetched history renders code
+		// (#683), starting as soon as the messages arrive so init overlaps the
+		// rest of attach and the initial transcript paints highlighted.
+		let highlighterReady: Promise<void> | null = null;
 
 		// Load build metadata (commit hash, build time) used by the session
 		// splash header. Same fire-now/await-before-render pattern: cheap to
@@ -783,7 +783,13 @@ async function main(): Promise<void> {
 		// session prompt now, so the first send pays no cold-start latency.
 		const attachResult =
 			threadId !== null
-				? await performAttach({ ...attachParams, threadId })
+				? await performAttach({
+						...attachParams,
+						threadId,
+						onHistory: (messages) => {
+							highlighterReady = prewarmForHistory(messages);
+						},
+					})
 				: await configureSessionTools(attachParams).then(() => ({
 						messages: [],
 						lastUsedModelId: null,
@@ -808,12 +814,12 @@ async function main(): Promise<void> {
 		// keep the dispatcher's handler map current.
 		keepToolSetInSync(mcpManager, toolSet, { hostname, boundUrl: config.url, shell, sandbox });
 
-		// Attach only: block on the shiki highlighter before render so the
-		// initial message history is syntax-highlighted on its first frame.
-		// In practice this finishes during attach, so the await is usually
-		// a no-op; on a cold start it adds a few hundred ms. Highlighter
-		// failure degrades to plain text instead of aborting startup.
-		if (highlighterReady) await highlighterReady.catch(() => undefined);
+		// Attach with code in the history only: block on the shiki highlighter
+		// before render so the initial history is syntax-highlighted on its
+		// first frame. Init overlaps MCP startup and tool configuration, so the
+		// await is usually short. Highlighter failure degrades to plain text
+		// instead of aborting startup.
+		if (highlighterReady) await (highlighterReady as Promise<void>).catch(() => undefined);
 
 		// Hand the live client straight from the wait screen to <App>.
 		teardownWaitScreen();

@@ -167,7 +167,7 @@ In Zod v4, `z.record(keySchema, valueSchema)` requires both key and value schema
 
 ### Boundless loads Shiki lazily
 
-The TUI no longer warms the Shiki highlighter at startup except when attaching to an existing thread. `highlightToTokens()` returns uncolored tokens and starts init on the first non-`plaintext` call; components that tokenize code read `useHighlighterReady()` (and `ChatView` tags transcript signatures via `withSyntaxState`) so rows painted cold repaint once. Any new render path that calls `highlightCodeLines` / `highlightLineToRows` inside a memo must include the ready flag in its dependencies, or its code stays uncolored.
+The TUI no longer warms the Shiki highlighter at startup. Attaching to an existing thread warms it only when the fetched history renders code (`historyNeedsHighlighting()` in `packages/less/src/tui/util/history-highlight.ts`, fired from `performAttach`'s `onHistory` hook): a fence with a highlighted language tag, a shell/query/yard tool call, or a read/edit/write of a file whose extension maps to a bundled language. A plain-text history attaches without loading Oniguruma. `highlightToTokens()` returns uncolored tokens and starts init on the first non-`plaintext` call; components that tokenize code read `useHighlighterReady()` (and `ChatView` tags transcript signatures via `withSyntaxState`) so rows painted cold repaint once. Any new render path that calls `highlightCodeLines` / `highlightLineToRows` inside a memo must include the ready flag in its dependencies, or its code stays uncolored. A new transcript surface that highlights content the history check does not recognize must extend `historyNeedsHighlighting()`, or attach paints that content uncolored on the first frame.
 
 ### Typecheck is per-package
 
