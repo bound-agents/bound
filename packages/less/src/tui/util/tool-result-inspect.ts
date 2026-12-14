@@ -10,6 +10,7 @@ import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { splitToolDurationText } from "@bound/shared/shell-output";
 import { parseMessageContent } from "./message-text";
+import { parseQueryTable } from "./tool-result-format";
 import { textContentLines, withoutBoundlessProvenance } from "./transcript";
 import { expandTabs, wrapLinesAtWidth } from "./wrap";
 
@@ -69,7 +70,9 @@ export function toolResultInspectTarget(
 	}
 	const lines = text.split("\n");
 	if (lines.length > TOOL_RESULT_MAX_LINES) return { kind: "truncated", text };
-	if (toolName === "query" && lines.length - 1 > QUERY_TABLE_MAX_ROWS) {
+	// Every query result with rows opens in the pane (#666): the inline table
+	// flattens and clips cell values, the pane shows them whole and typed.
+	if (toolName === "query" && (parseQueryTable(lines)?.rows.length ?? 0) > 0) {
 		return { kind: "truncated", text };
 	}
 	// Same body budget as MessageBlock: stripe width − 6 for the generic body.

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { Message } from "@bound/shared";
+import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 import { prewarmHighlighter } from "@bound/shared/syntax";
 import { render } from "ink-testing-library";
 import React from "react";
@@ -230,10 +231,10 @@ describe("query TSV tables (#624)", () => {
 		);
 		await tick();
 		const out = plain(lastFrame());
-		expect(out).toContain("11 rows · 2 columns");
+		expect(out).toContain("11 rows · 2 columns · inspect");
 		expect(out).toMatch(/0\s+name-0/);
 		expect(out).not.toContain("name-9");
-		expect(out).toContain("… 3 more rows · inspect");
+		expect(out).toContain("… 3 more rows");
 	});
 
 	it("shows every row untruncated for the inspector", async () => {
@@ -246,6 +247,82 @@ describe("query TSV tables (#624)", () => {
 		const out = plain(lastFrame());
 		expect(out).toContain("name-10");
 		expect(out).not.toContain("inspect");
+	});
+});
+
+describe("query results in the inspector pane (#666)", () => {
+	const typed = (columns: string[], rows: unknown[][], rowCap?: number) => {
+		const { text, metadata } = formatQueryTsv(columns, rows, rowCap ? { rowCap } : {});
+		return msg({
+			id: "q",
+			role: "tool_result",
+			content: `${text}\n\n[duration: 0.010s]`,
+			metadata: JSON.stringify({ [QUERY_RESULT_METADATA_KEY]: metadata }),
+		});
+	};
+	const paneLines = (message: Message, columns = 80) =>
+		renderInspectedResultLines(message, { toolName: "query", columns }).map(plain);
+
+	it("opens every query result with rows, even a short one", () => {
+		const short = typed(["a"], [[1]]);
+		expect(toolResultInspectTarget(short, 100, "query")?.kind).toBe("truncated");
+		const empty = msg({ id: "e", role: "tool_result", content: "" });
+		expect(toolResultInspectTarget(empty, 100, "query")).toBeNull();
+	});
+
+	it("shows a long multiline value whole, not the flattened inline preview", () => {
+		const body = Array.from({ length: 40 }, (_, i) => `para ${i} ${"w".repeat(60)}`).join("\n");
+		const message = typed(["id", "body"], [[1, body]]);
+		const inline = renderBlock(message, { toolName: "query", toolInput: { sql: "SELECT 1" } });
+		expect(plain(inline.lastFrame())).not.toContain("para 39");
+		const out = paneLines(message).join("\n");
+		for (let i = 0; i < 40; i++) expect(out).toContain(`para ${i} `);
+		expect(out).not.toContain("…");
+	});
+
+	it("labels text, numbers, numeric-looking text, and NULL by type", () => {
+		const out = paneLines(typed(["n", "s", "z", "e"], [[7, "7", null, ""]])).join("\n");
+		expect(out).toContain("n · number");
+		expect(out).toContain("s · text");
+		expect(out).toContain("z · NULL");
+		expect(out).toContain('e · text\n  ""');
+		// A monochrome render still tells the number 7 from the text "7".
+		const mono = paneLines(typed(["n", "s"], [[7, "7"]])).join("\n");
+		expect(mono).toContain("n · number\n  7\ns · text\n  7");
+	});
+
+	it("types mixed columns per row", () => {
+		const out = paneLines(typed(["v"], [[1], ["one"], [null]])).join("\n");
+		expect(out).toMatch(/row 1 of 3\nv · number\n {2}1/);
+		expect(out).toMatch(/row 2 of 3\nv · text\n {2}one/);
+		expect(out).toMatch(/row 3 of 3\nv · NULL\n {2}NULL/);
+	});
+
+	it("wraps values inside a narrow pane without dropping characters", () => {
+		const value = "abcdefghij".repeat(10);
+		const lines = paneLines(typed(["col"], [[value]]), 24);
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(24);
+		expect(lines.map((l) => l.trim()).join("")).toContain(value);
+	});
+
+	it("keeps the tool's own limits visible", () => {
+		const capped = paneLines(typed(["x"], [[1]], 1000)).join("\n");
+		expect(capped).toContain("stopped at its 1,000-row limit");
+		const oneMb = msg({
+			id: "m",
+			role: "tool_result",
+			content: "a\tb\n1\t2\n\n[output truncated at 1MB]\n",
+		});
+		const out = paneLines(oneMb).join("\n");
+		expect(out).toContain("cut its output at 1 MB");
+		expect(out).toContain("stored without type information");
+		expect(out).not.toContain("· number");
+	});
+
+	it("reports a sidecar that no longer frames the stored text", () => {
+		const message = typed(["a"], [["x\ny"]]);
+		const cut = { ...message, content: "a\nx\n" };
+		expect(paneLines(cut).join("\n")).toContain("no longer matches its type information");
 	});
 });
 

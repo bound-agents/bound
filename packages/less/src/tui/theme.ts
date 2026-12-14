@@ -141,6 +141,13 @@ export const tokens = {
 	floatingPaneTitle: semantic.special,
 	floatingPaneHint: semantic.muted,
 
+	// --- Query result values by SQLite type (#666) ---
+	queryColumn: semantic.info,
+	queryNumber: semantic.data,
+	queryText: semantic.foreground,
+	queryNull: semantic.muted,
+	queryBlob: semantic.special,
+
 	// --- Startup daemon wait (#533) ---
 	startupHolding: semantic.warn,
 	startupArriving: semantic.accent,

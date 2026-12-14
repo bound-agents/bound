@@ -1,7 +1,8 @@
 import { Database, type Statement } from "bun:sqlite";
 import { formatError } from "@bound/shared";
+import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 import { z } from "zod";
-import type { RegisteredTool, ToolContext } from "../types.js";
+import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types.js";
 import { defineToolSchema } from "./tool-schema";
 
 const MAX_ROWS = 1000;
@@ -247,26 +248,25 @@ function openReadOnly(db: Database): Database {
 	return roDb;
 }
 
-function formatTsv(results: Array<Record<string, unknown>>): string {
-	const lines: string[] = [];
-	if (results.length > 0) {
-		const columns = Object.keys(results[0]);
-		lines.push(columns.join("\t"));
-		for (const row of results) {
-			const values = columns.map((col) => {
-				const val = row[col];
-				return val === null || val === undefined ? "" : String(val);
-			});
-			lines.push(values.join("\t"));
-		}
-	}
-
-	let output = lines.join("\n") + (lines.length > 0 ? "\n" : "");
+function formatTsv(
+	results: Array<Record<string, unknown>>,
+	rowCapped: boolean,
+): string | ToolResultWithMetadata {
+	if (results.length === 0) return "";
+	const columns = Object.keys(results[0]);
+	const { text, metadata } = formatQueryTsv(
+		columns,
+		results.map((row) => columns.map((col) => row[col])),
+		rowCapped ? { rowCap: MAX_ROWS } : {},
+	);
+	let output = text;
 	if (output.length > MAX_OUTPUT_BYTES) {
 		output = output.slice(0, MAX_OUTPUT_BYTES);
 		output += "\n[output truncated at 1MB]\n";
 	}
-	return output;
+	// The sidecar (#666) keeps NULL, numbers, and embedded tabs/newlines
+	// recoverable for clients; its `chars` stops matching once text is cut.
+	return { content: output, metadata: { [QUERY_RESULT_METADATA_KEY]: metadata } };
 }
 
 const querySchema = z.object({
@@ -312,11 +312,15 @@ export function createQueryTool(ctx: ToolContext): RegisteredTool {
 				if (!secretCheck.ok) return `Error: ${secretCheck.message}`;
 
 				const results: Array<Record<string, unknown>> = [];
+				let rowCapped = false;
 				for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+					if (results.length >= MAX_ROWS) {
+						rowCapped = true;
+						break;
+					}
 					results.push(row);
-					if (results.length >= MAX_ROWS) break;
 				}
-				return formatTsv(results);
+				return formatTsv(results, rowCapped);
 			} catch (error) {
 				return `Error: Query error: ${formatError(error)}`;
 			} finally {

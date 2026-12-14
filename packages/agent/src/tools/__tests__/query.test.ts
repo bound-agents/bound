@@ -5,8 +5,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
+import { parseFramedQueryResult, readQueryResultMetadata } from "@bound/shared/query-result";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import type { ToolContext } from "../../types.js";
+import { isToolResultWithMetadata, type ToolContext } from "../../types.js";
 import { createQueryTool } from "../query.js";
 
 function makeCtx(db: Database): ToolContext {
@@ -26,6 +27,17 @@ function makeCtx(db: Database): ToolContext {
 		},
 		threadId: "test-thread",
 		taskId: "test-task",
+	};
+}
+
+/** The query tool with its result unwrapped to the TSV text the model reads. */
+function queryTool(db: Database) {
+	const tool = createQueryTool(makeCtx(db));
+	return {
+		execute: async (input: Record<string, unknown>) => {
+			const out = await tool.execute?.(input);
+			return out !== null && typeof out === "object" && "content" in out ? out.content : out;
+		},
 	};
 }
 
@@ -62,7 +74,7 @@ afterAll(() => {
 
 describe("Query Tool", () => {
 	it("should reject missing sql parameter", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({});
 
 		expect(result).toContain("Error");
@@ -70,7 +82,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should handle SQL with = character (AC2.2)", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "SELECT type FROM sqlite_master WHERE type = 'table' LIMIT 1",
 		});
@@ -83,7 +95,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should reject INSERT queries", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "INSERT INTO hosts (id, site_id) VALUES ('x', 'y')",
 		});
@@ -92,7 +104,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should reject PRAGMA assignment form", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "PRAGMA journal_mode = WAL",
 		});
@@ -102,7 +114,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should accept read-only PRAGMA", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "PRAGMA table_info(hosts)",
 		});
@@ -112,7 +124,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should return TSV format for SELECT results", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "SELECT name FROM sqlite_master WHERE type='table' LIMIT 5",
 		});
@@ -124,7 +136,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should reject unknown PRAGMA", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "PRAGMA unknown_pragma_xyz",
 		});
@@ -133,7 +145,7 @@ describe("Query Tool", () => {
 	});
 
 	it("should run SELECT without LIMIT", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({
 			sql: "SELECT name FROM sqlite_master WHERE type='table'",
 		});
@@ -143,28 +155,28 @@ describe("Query Tool", () => {
 	});
 
 	it("should handle empty query string", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({ sql: "" });
 
 		expect(result).toContain("Error");
 	});
 
 	it("should handle whitespace-only query", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({ sql: "   \n\t  " });
 
 		expect(result).toContain("Error");
 	});
 
 	it("should reject comment-only query", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		const result = await tool.execute({ sql: "-- nothing\n/* here */" });
 
 		expect(result).toBe("Error: no SQL query provided");
 	});
 
 	it("should see rows committed on the writable connection after a previous call", async () => {
-		const tool = createQueryTool(makeCtx(fileDb));
+		const tool = queryTool(fileDb);
 		fileDb.exec("CREATE TABLE live_view (v INTEGER)");
 		try {
 			fileDb.exec("INSERT INTO live_view (v) VALUES (7)");
@@ -175,6 +187,32 @@ describe("Query Tool", () => {
 			fileDb.exec("DROP TABLE live_view");
 		}
 	});
+
+	it("stores a typed sidecar that frames NULL, numbers, and multiline text (#666)", async () => {
+		const out = await createQueryTool(makeCtx(memDb)).execute?.({
+			sql: "SELECT 7 AS n, '7' AS s, NULL AS z, 'a' || char(10) || 'b' || char(9) || 'c' AS body",
+		});
+		expect(isToolResultWithMetadata(out)).toBe(true);
+		const { content, metadata } = out as { content: string; metadata: Record<string, unknown> };
+		expect(content).toBe("n\ts\tz\tbody\n7\t7\t\ta\nb\tc\n");
+		const meta = readQueryResultMetadata(JSON.stringify(metadata));
+		expect(meta?.column_types).toBe("ntzt");
+		expect(meta?.row_cap).toBeUndefined();
+		const framed = parseFramedQueryResult(content, meta as NonNullable<typeof meta>);
+		expect(framed?.rows[0].map((c) => c.type)).toEqual(["number", "text", "null", "text"]);
+		expect(framed?.rows[0][3].value).toBe("a\nb\tc");
+	});
+
+	it("marks a result the 1000-row limit stopped (#666)", async () => {
+		const out = await createQueryTool(makeCtx(memDb)).execute?.({
+			sql: "WITH RECURSIVE inf(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM inf) SELECT x FROM inf",
+		});
+		const meta = readQueryResultMetadata(
+			JSON.stringify((out as { metadata: Record<string, unknown> }).metadata),
+		);
+		expect(meta?.row_cap).toBe(1000);
+		expect(meta?.rows).toBe(1000);
+	});
 });
 
 const variants: Array<[string, () => Database]> = [
@@ -183,7 +221,7 @@ const variants: Array<[string, () => Database]> = [
 ];
 
 describe.each(variants)("Query Tool on %s", (_label, getDb) => {
-	const run = (sql: string) => createQueryTool(makeCtx(getDb())).execute({ sql });
+	const run = (sql: string) => queryTool(getDb()).execute({ sql });
 
 	it("returns TSV rows for WITH ... SELECT", async () => {
 		const result = await run(
@@ -306,7 +344,7 @@ describe.each(variants)("Query Tool on %s", (_label, getDb) => {
 
 describe("query tool R-CS4 secret-read guard", () => {
 	let db: Database;
-	const run = async (sql: string) => createQueryTool(makeCtx(db)).execute({ sql });
+	const run = async (sql: string) => queryTool(db).execute({ sql });
 	const META =
 		"id, kind, scope_type, scope_id, key_id, generation, updated_by, refresh_owner, expires_at, status, last_refreshed_at, last_error, created_at, modified_at, deleted";
 

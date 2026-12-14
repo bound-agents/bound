@@ -1530,6 +1530,7 @@ export function MessageBlock({
 								<Text> {linkedTarget}</Text>
 							)}
 							<Text dimColor> · {summary}</Text>
+							{table ? <Text dimColor>{inspectSuffix}</Text> : null}
 							{slow ? <DurationFragment ms={durationMs} /> : null}
 						</Text>
 					</Box>
@@ -1544,12 +1545,7 @@ export function MessageBlock({
 									{row}
 								</Text>
 							))}
-							{tableMore ? (
-								<Text dimColor>
-									… {tableMore}
-									{table.hidden > 0 ? inspectSuffix : ""}
-								</Text>
-							) : null}
+							{tableMore ? <Text dimColor>… {tableMore}</Text> : null}
 						</Box>
 					) : null}
 					{renderResultImages()}

@@ -66,6 +66,7 @@ Pressing Ctrl-C twice within two seconds exits.
 | Copy the last agent message | `Alt+y` |
 | Search the transcript | `Ctrl+F` |
 | Inspect Yard runs and aux agents | `Ctrl+O`, or click a Yard card |
+| Open a shortened tool result or a `query` result in full | Click it, or `Alt+i` for the newest one |
 
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. Scrolling up stops following new output; a `↓ N more lines` row appears, and clicking it, pressing `Ctrl+G` or `End`, or sending a message resumes following. Clicking a hyperlink copies its target, and the activity line confirms it.
 
@@ -76,6 +77,10 @@ Yard cards render in the transcript where their run started.
 `Ctrl+O`, or a click on a Yard card, opens the Yard and aux inspector as a floating pane over the transcript. The list holds every Yard run on the thread with its effects, and every `aux` invocation from this thread, each with status and duration. `Enter` opens the selected entry: a Yard run shows its program, input, effects, and result; an effect shows its status, timing, error, and output; an aux invocation loads the aux thread's messages. Runs that finished before this terminal attached can still be opened from the thread's saved results, though their tool and `infer()` effects aren't recorded.
 
 In the inspector, `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g`/`G` jump to either end, `n`/`p` step between entries, and `Esc` goes back one level. A click outside the pane closes it.
+
+### Query results
+
+The transcript shows a `query` result as a short table with long values cut to one line. Clicking the result opens it in a pane that lists each row as a record: every column's name, its type, and the complete value, multiline text included. Numbers, text, and `NULL` are labeled and colored differently, so the number `7` and the text `"7"` stay distinct, and an empty string shows as `""`. The pane reads the stored result; it does not run the SQL again. When the `query` tool stopped at its 1,000-row limit, or a size cap shortened the stored output, the pane says so above the rows. Results stored before this feature, or shortened by a size cap, show their values without types.
 
 ### Copy and search
 
