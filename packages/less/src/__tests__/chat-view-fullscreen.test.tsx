@@ -90,8 +90,13 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick();
-		const frame = lastFrame() ?? "";
+		// The viewport measures the transcript after the first commit and pins to
+		// the bottom on a later repaint, so wait for the settled frame rather than
+		// sampling after a fixed sleep (which a loaded macOS runner outlasts).
+		const frame = await waitForFrame(
+			lastFrame,
+			(f) => f.includes("message number 29") && !/more lines? · Ctrl\+G/.test(f),
+		);
 		expect(frame).toContain("message number 29");
 		expect(frame).not.toContain("message number 0\n");
 		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
