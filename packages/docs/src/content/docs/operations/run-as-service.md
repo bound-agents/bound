@@ -163,6 +163,13 @@ default is the drain timeout plus one minute (three minutes with the default dra
 upgrade during a long turn waits for the drain instead of rolling back. `bound service restart`
 waits the same amount.
 
+If the upgrade itself is killed partway through replacing the binaries, the next
+`bound service upgrade` or `bound supervise` start restores the previous set from the `.prev`
+copies before it does anything else, so the daemon never starts on a mix of old and new
+binaries. The supervisor logs the restored paths. When it cannot read or apply the leftover
+record in the binary directory, it logs a warning and starts the daemon anyway; check the
+binaries and the `.prev` copies by hand in that case.
+
 The `.prev` copies stay after a successful upgrade. To return to the previous release by hand,
 move each `.prev` file over its binary and run `bound service restart`.
 

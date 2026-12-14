@@ -395,6 +395,106 @@ describe("runSupervisor (scripted child)", () => {
 	});
 });
 
+describe("runSupervisor interrupted-swap recovery (#635)", () => {
+	let binDir: string;
+	let execPath: string;
+	let binPaths: ServicePaths;
+	const journal = () => join(binDir, ".bound-upgrade-journal.json");
+	const writeJournal = (dests: string[]) =>
+		writeFileSync(
+			journal(),
+			JSON.stringify({ version: 1, platform: "linux", dests, started_at: "2026-12-14T00:00:00Z" }),
+		);
+
+	beforeEach(() => {
+		binDir = join(dir, "bin");
+		mkdirSync(binDir);
+		execPath = join(binDir, "bound");
+		binPaths = { ...paths, execPath, scriptPath: null };
+		setMode("exit:0");
+	});
+
+	it("restores the previous binaries from .prev before spawning the daemon", async () => {
+		const ctl = join(binDir, "boundctl");
+		// Interrupted after bound was swapped but before boundctl.
+		writeFileSync(execPath, "new-bound");
+		writeFileSync(`${execPath}.prev`, "old-bound");
+		writeFileSync(ctl, "old-boundctl");
+		writeFileSync(`${ctl}.prev`, "old-boundctl");
+		writeFileSync(`${ctl}.next`, "new-boundctl");
+		writeJournal([execPath, ctl]);
+		const seenAtSpawn: string[] = [];
+		const scripted = scriptedSpawn([0]);
+		const spawn: SupervisorDeps["spawn"] = (argv, env, cwd) => {
+			seenAtSpawn.push(readFileSync(execPath, "utf-8"));
+			return scripted.spawn(argv, env, cwd);
+		};
+		expect(await runSupervisor(binPaths, baseDeps({ spawn }))).toBe(0);
+		expect(seenAtSpawn).toEqual(["old-bound"]);
+		expect(readFileSync(ctl, "utf-8")).toBe("old-boundctl");
+		expect(existsSync(`${ctl}.next`)).toBe(false);
+		expect(existsSync(journal())).toBe(false);
+		expect(errors.join("\n")).toContain("recovered an interrupted upgrade");
+		expect(scripted.calls[0]?.argv[0]).toBe(execPath);
+	});
+
+	it("is silent without a journal", async () => {
+		writeFileSync(execPath, "bound");
+		const { spawn, calls } = scriptedSpawn([0]);
+		expect(await runSupervisor(binPaths, baseDeps({ spawn }))).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(errors.join("\n")).not.toContain("interrupted upgrade");
+	});
+
+	it("warns about an unreadable journal, keeps it, and still starts the daemon", async () => {
+		writeFileSync(journal(), "{not json");
+		const { spawn, calls } = scriptedSpawn([0]);
+		expect(await runSupervisor(binPaths, baseDeps({ spawn }))).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(existsSync(journal())).toBe(true);
+		const log = errors.join("\n");
+		expect(log).toContain("warning:");
+		expect(log).toContain("is unreadable");
+		expect(log).toContain("starting the daemon anyway");
+	});
+
+	it("reconciles the Windows binary directory with win32 path rules", async () => {
+		const seen: Array<{ binDir: string; platform: NodeJS.Platform }> = [];
+		const { spawn, calls } = scriptedSpawn([0]);
+		const code = await runSupervisor(
+			{ ...binPaths, execPath: "C:\\Program Files\\bound\\bound.exe" },
+			baseDeps({
+				spawn,
+				platform: "win32",
+				poll: () => () => {},
+				reconcileSwap: (d, platform) => {
+					seen.push({ binDir: d, platform });
+					return { ok: true, value: [] };
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		expect(seen).toEqual([{ binDir: "C:\\Program Files\\bound", platform: "win32" }]);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("logs a throwing reconciler and still starts the daemon", async () => {
+		const { spawn, calls } = scriptedSpawn([0]);
+		const code = await runSupervisor(
+			binPaths,
+			baseDeps({
+				spawn,
+				reconcileSwap: () => {
+					throw new Error("EACCES");
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(errors.join("\n")).toContain("checking for an interrupted upgrade failed: EACCES");
+	});
+});
+
 describe("supervisor.json", () => {
 	it("reads garbage and wrong shapes as null", async () => {
 		const { readSupervisorState: read, writeSupervisorState } = await import("../supervisor-state");

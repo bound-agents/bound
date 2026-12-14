@@ -6,6 +6,8 @@
 
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
+import { posix, win32 } from "node:path";
+import type { Result } from "@bound/shared";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
 import { readServiceEnvFile } from "./env-file.js";
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
@@ -17,6 +19,7 @@ import {
 	type SupervisorState,
 	writeSupervisorState,
 } from "./supervisor-state.js";
+import { reconcileInterruptedSwap } from "./upgrade.js";
 
 export interface ChildHandle {
 	pid: number;
@@ -47,6 +50,11 @@ export interface SupervisorDeps {
 	exists: (path: string) => boolean;
 	unlink: (path: string) => void;
 	writeFile: (path: string, text: string) => void;
+	/**
+	 * Finishes a multi-binary swap that a `bound service upgrade` left half done
+	 * (#617, #635); resolves with the restored paths.
+	 */
+	reconcileSwap: (binDir: string, platform: NodeJS.Platform) => Result<string[], string>;
 }
 
 /** More than this many restart exits inside {@link STORM_WINDOW_MS} ends the run. */
@@ -95,6 +103,36 @@ export function daemonArgv(paths: ServicePaths): string[] {
 	];
 }
 
+/**
+ * Restores the previous binary set when a `bound service upgrade` stopped
+ * mid-swap (#635), so the daemon never starts from a mix of old and new
+ * binaries. A failure is logged and boot continues: the supervisor is the
+ * service's only process, and refusing to start would leave it down.
+ */
+function reconcileBeforeSpawn(
+	paths: ServicePaths,
+	deps: SupervisorDeps,
+	log: (message: string) => void,
+): void {
+	const binDir = (deps.platform === "win32" ? win32 : posix).dirname(paths.execPath);
+	let reconciled: Result<string[], string>;
+	try {
+		reconciled = deps.reconcileSwap(binDir, deps.platform);
+	} catch (error) {
+		log(
+			`checking for an interrupted upgrade failed: ${error instanceof Error ? error.message : error}`,
+		);
+		return;
+	}
+	if (!reconciled.ok) {
+		log(`warning: ${reconciled.error}; starting the daemon anyway`);
+		return;
+	}
+	if (reconciled.value.length > 0) {
+		log(`recovered an interrupted upgrade: restored ${reconciled.value.join(", ")} from .prev`);
+	}
+}
+
 function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const [key, value] of Object.entries(env)) {
@@ -129,6 +167,7 @@ export async function runSupervisor(
 			}
 		},
 		writeFile: (path, text) => writeFileSync(path, text),
+		reconcileSwap: (binDir, platform) => reconcileInterruptedSwap(binDir, platform),
 		...overrides,
 	};
 	const log = (message: string) => deps.io.error(`[supervise] ${message}`);
@@ -138,6 +177,7 @@ export async function runSupervisor(
 		log(serviceEnv.error);
 		return 1;
 	}
+	reconcileBeforeSpawn(paths, deps, log);
 	const env = {
 		...definedEnv(deps.processEnv),
 		...Object.fromEntries(serviceEnv.value),
