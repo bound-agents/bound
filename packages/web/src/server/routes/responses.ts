@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
 	createFileRefResolver,
 	createRelayInferenceStream,
+	getRelayAttemptInfo,
 	priceTurn,
+	relayHostRouteKey,
 	resolveModel,
 	withRouteTrialSettlement,
 } from "@bound/agent";
@@ -16,7 +18,7 @@ import type {
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
-import { LLMError } from "@bound/llm";
+import { isModelRouteUnavailableError, LLMError } from "@bound/llm";
 import type { ContextSegment, Logger, TypedEventEmitter } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
 import { Hono } from "hono";
@@ -188,19 +190,24 @@ export function createResponsesRoutes(
 		const modelId = resolution.modelId;
 		// The Responses API is stateless, so one HTTP request is one provider session.
 		const providerSessionId = `responses-${randomUUID()}`;
+		// The route currently serving this request. A route that cannot serve the
+		// model (#651) is swapped for the next route of the same logical model.
+		let current = resolution;
+		const failedRouteIds = new Set<string>();
 
 		const createStream = (): AsyncIterable<StreamChunk> => {
-			if (resolution.kind === "local") {
-				const thinking = resolution.thinkingConfig;
-				const localEffort = effort ?? resolution.effort;
-				const maxOutputCap = resolution.maxOutputTokens;
+			const active = current;
+			if (active.kind === "local") {
+				const thinking = active.thinkingConfig;
+				const localEffort = effort ?? active.effort;
+				const maxOutputCap = active.maxOutputTokens;
 				const max_tokens = requestedMaxTokens
 					? maxOutputCap
 						? Math.min(requestedMaxTokens, maxOutputCap)
 						: requestedMaxTokens
 					: maxOutputCap;
 
-				const localStream = resolution.backend.chat({
+				const localStream = active.backend.chat({
 					threadId: providerSessionId,
 					messages,
 					tools,
@@ -211,15 +218,15 @@ export function createResponsesRoutes(
 					tool_choice: toolChoice,
 					thinking,
 					effort: localEffort,
-					cache_ttl: resolution.cacheTtl,
+					cache_ttl: active.cacheTtl,
 					resolveFileRef: createFileRefResolver(db),
 					signal: c.req.raw.signal,
 				});
 				// A claimed half-open trial (#361, R-RT12) settles on the stream: clean
 				// completion records route success, a provider failure backs it off, an
 				// abort releases the slot. Unclaimed resolutions pass straight through.
-				return resolution.trialClaimed
-					? withRouteTrialSettlement(localStream, modelRouter, resolution.modelId, {
+				return active.trialClaimed
+					? withRouteTrialSettlement(localStream, modelRouter, active.modelId, {
 							signal: c.req.raw.signal,
 						})
 					: localStream;
@@ -231,7 +238,7 @@ export function createResponsesRoutes(
 			}));
 			const payload: InferenceRequestPayload = {
 				threadId: providerSessionId,
-				model: modelId,
+				model: active.modelId,
 				segments,
 				nowMs: Date.now(),
 				tools,
@@ -244,15 +251,73 @@ export function createResponsesRoutes(
 				timeout_ms: inferenceTimeoutMs,
 			};
 			log.info("RESPONSES_RELAY: starting", {
-				model: modelId,
-				hosts: resolution.hosts.map((h) => h.host_name),
+				model: active.modelId,
+				hosts: active.hosts.map((h) => h.host_name),
 			});
 			return createRelayInferenceStream(
 				{ db, eventBus, siteId, logger: log, topologyRole },
 				payload,
-				resolution.hosts,
+				active.hosts,
 				c.req.raw.signal,
 			);
+		};
+
+		/**
+		 * Move the request to the next route for the same logical model after the
+		 * current route reported it cannot serve the model (#651). The failed route
+		 * is recorded against route health (cooled down at the backoff ceiling) so
+		 * later requests skip it. Returns false when no other route remains.
+		 */
+		const failOverUnavailableRoute = (error: unknown): boolean => {
+			const failed = current;
+			// Remote: a provider rejection ends the relay on the first host it reaches,
+			// so only the routes the relay actually dispatched to failed. Untried
+			// remote routes stay healthy and eligible for the re-resolution.
+			const keys =
+				failed.kind === "local"
+					? [failed.modelId]
+					: (getRelayAttemptInfo(error)?.attemptedRouteKeys ??
+						failed.hosts.slice(0, 1).map(relayHostRouteKey));
+			// A claimed local trial already recorded the failure in its settlement.
+			const alreadyRecorded = failed.kind === "local" && failed.trialClaimed === true;
+			for (const key of keys) {
+				if (!alreadyRecorded) {
+					modelRouter.recordRouteFailure(key, { errorKind: "model_unavailable" });
+				}
+				failedRouteIds.add(key);
+				const routeId = failed.kind === "local" ? modelRouter.getRouteId(key) : null;
+				if (routeId) failedRouteIds.add(routeId);
+			}
+			// A claimed remote trial the relay never reached must not keep its slot.
+			if (failed.kind === "remote" && failed.trialClaimed && failed.trialRouteKey) {
+				if (!keys.includes(failed.trialRouteKey))
+					modelRouter.releaseRouteTrial(failed.trialRouteKey);
+			}
+			const next = resolveModel(body.model || undefined, modelRouter, db, siteId, undefined, {
+				claimTrial: true,
+				excludeRouteIds: new Set(failedRouteIds),
+				sameLogicalModelOnly: true,
+			});
+			if (next.kind === "error") return false;
+			const repeats =
+				next.kind === "local"
+					? failedRouteIds.has(next.modelId)
+					: next.hosts.every((host) => failedRouteIds.has(relayHostRouteKey(host)));
+			if (repeats) {
+				// The discarded re-resolution may have claimed a half-open trial slot.
+				if (next.kind === "local" && next.trialClaimed) modelRouter.releaseRouteTrial(next.modelId);
+				if (next.kind === "remote" && next.trialClaimed && next.trialRouteKey) {
+					modelRouter.releaseRouteTrial(next.trialRouteKey);
+				}
+				return false;
+			}
+			log.warn("RESPONSES: route cannot serve the model, failing over", {
+				from: keys,
+				to: next.kind === "local" ? next.modelId : next.hosts.map((h) => h.host_name),
+				error: formatError(error),
+			});
+			current = next;
+			return true;
 		};
 
 		// Log every terminal failure with request-size context. Without this the
@@ -260,11 +325,15 @@ export function createResponsesRoutes(
 		// "prompt is too long" left nothing in bound.log to compare the provider's
 		// token count against what the caller actually sent.
 		const stream = withFailureLog(
-			withTransientRetry(createStream, {
-				maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
-				signal: c.req.raw.signal,
-				log,
-			}),
+			withUnavailableRouteFailover(
+				() =>
+					withTransientRetry(createStream, {
+						maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
+						signal: c.req.raw.signal,
+						log,
+					}),
+				failOverUnavailableRoute,
+			),
 			log,
 			{
 				model: modelId,
@@ -278,7 +347,9 @@ export function createResponsesRoutes(
 			},
 		);
 		const recorded = withUsageRecording(stream, c.req.raw.signal, (end) => {
-			const remoteHost = resolution.kind === "remote" ? resolution.hosts[0] : undefined;
+			const served = current;
+			const servedModelId = served.modelId;
+			const remoteHost = served.kind === "remote" ? served.hosts[0] : undefined;
 			const done = end.done;
 			const usage = {
 				inputTokens: done?.usage.input_tokens ?? 0,
@@ -294,17 +365,17 @@ export function createResponsesRoutes(
 				}),
 			};
 			const catalog =
-				resolution.kind === "local" ? modelRouter.getResolvedPricing(modelId) : undefined;
+				served.kind === "local" ? modelRouter.getResolvedPricing(servedModelId) : undefined;
 			const priced = done
 				? priceTurn({
-						modelId,
+						modelId: servedModelId,
 						usage,
 						backends: readBackends(),
 						providerCostUsd: done.cost_usd,
 						providerBreakdown: done.cost_breakdown ?? null,
 						catalogPricing: catalog?.pricing,
 						catalogPricingSource: catalog?.source,
-						...(resolution.kind === "remote" && {
+						...(served.kind === "remote" && {
 							relayed: {
 								costUsd: done.cost_usd,
 								breakdown: done.cost_breakdown,
@@ -319,10 +390,10 @@ export function createResponsesRoutes(
 					{
 						endpoint: "/v1/responses",
 						source: usageSource,
-						model_id: modelId,
+						model_id: servedModelId,
 						route_id:
-							resolution.kind === "local"
-								? (modelRouter.getRouteId(modelId) ?? null)
+							served.kind === "local"
+								? (modelRouter.getRouteId(servedModelId) ?? null)
 								: (remoteHost?.routeId ?? null),
 						relay_target: remoteHost?.site_id ?? null,
 						relay_latency_ms: remoteHost ? end.elapsedMs : null,
@@ -1388,6 +1459,32 @@ async function* withTransientRetry(
 				);
 			});
 			attempt++;
+		}
+	}
+}
+
+/**
+ * Re-run the stream on another route when the current one reports it cannot
+ * serve the model (#651, e.g. Bedrock's "data retention mode '<x>' is not
+ * available for this model"). Only before any chunk reached the caller, so no
+ * output is replayed. `failOver` swaps the route and returns false when no
+ * other route for the same logical model remains; the original error then
+ * surfaces.
+ */
+async function* withUnavailableRouteFailover(
+	createStream: () => AsyncIterable<StreamChunk>,
+	failOver: (error: unknown) => boolean,
+): AsyncIterable<StreamChunk> {
+	while (true) {
+		let chunksYielded = false;
+		try {
+			for await (const chunk of createStream()) {
+				chunksYielded = true;
+				yield chunk;
+			}
+			return;
+		} catch (err) {
+			if (chunksYielded || !isModelRouteUnavailableError(err) || !failOver(err)) throw err;
 		}
 	}
 }

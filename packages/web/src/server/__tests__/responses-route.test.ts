@@ -1,7 +1,13 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
-import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
+import type {
+	BackendCapabilities,
+	BackendConfig,
+	ChatParams,
+	LLMBackend,
+	StreamChunk,
+} from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
 import { createResponsesRoutes } from "../routes/responses";
@@ -499,6 +505,203 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 		});
 		expect(calls).toBe(1);
 		expect(res.status).toBe(502);
+	});
+});
+
+describe("POST /v1/responses — route that cannot serve the model (#651)", () => {
+	class CapsBackend extends StubBackend {
+		capabilities(): BackendCapabilities {
+			return CAPS;
+		}
+	}
+	const retentionError = () =>
+		new LLMError(
+			"ai-sdk request failed: The model returned the following errors: data retention mode 'default' is not available for this model",
+			"bedrock",
+			400,
+		);
+
+	function twoRouteRouter(a: LLMBackend, b: LLMBackend): ModelRouter {
+		const backends = new Map<string, LLMBackend>([
+			["route-a", a],
+			["route-b", b],
+		]);
+		const caps = new Map<string, BackendCapabilities>([
+			["route-a", CAPS],
+			["route-b", CAPS],
+		]);
+		const configs = new Map<string, BackendConfig>([
+			["route-a", { id: "route-a", provider: "bedrock", model: "m1", logicalModel: "m1" }],
+			["route-b", { id: "route-b", provider: "bedrock", model: "m1", logicalModel: "m1" }],
+		]);
+		return new ModelRouter(backends, "route-a", caps, configs);
+	}
+
+	const post = (app: ReturnType<typeof createResponsesRoutes>) =>
+		app.request("/", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ input: "hi", model: "m1" }),
+		});
+
+	it("fails the same request over to the next route and cools the failed route down", async () => {
+		const unavailable = new CapsBackend(() => errorStream(retentionError()));
+		const healthy = new CapsBackend(() =>
+			chunkStream([{ type: "text", content: "ok" } as StreamChunk, doneChunk()]),
+		);
+		const router = twoRouteRouter(unavailable, healthy);
+		const app = createResponsesRoutes(db, router, bus, SITE_ID);
+
+		const first = await post(app);
+		expect(first.status).toBe(200);
+		const json = (await first.json()) as { output: Array<{ content?: Array<{ text: string }> }> };
+		expect(json.output[0].content?.[0].text).toBe("ok");
+		expect(unavailable.calls).toBe(1);
+		expect(healthy.calls).toBe(1);
+		const state = router.getRouteHealthState("route-a");
+		expect(state.status).toBe("backoff");
+		if (state.status === "backoff") expect(state.last_error_kind).toBe("model_unavailable");
+
+		// The next request skips the cooled route without re-paying the 400.
+		const second = await post(app);
+		expect(second.status).toBe(200);
+		expect(unavailable.calls).toBe(1);
+		expect(healthy.calls).toBe(2);
+	});
+
+	it("surfaces the provider error when no other route serves the model", async () => {
+		const a = new CapsBackend(() => errorStream(retentionError()));
+		const b = new CapsBackend(() => errorStream(retentionError()));
+		const app = createResponsesRoutes(db, twoRouteRouter(a, b), bus, SITE_ID);
+		const res = await post(app);
+		expect(res.status).toBe(502);
+		expect(a.calls + b.calls).toBe(2);
+		expect(await res.text()).toContain("data retention mode");
+	});
+
+	it("does not fail over an unrelated 400", async () => {
+		const a = new CapsBackend(() => errorStream(new LLMError("bad request", "bedrock", 400)));
+		const b = new CapsBackend(() => chunkStream([doneChunk()]));
+		const app = createResponsesRoutes(db, twoRouteRouter(a, b), bus, SITE_ID);
+		const res = await post(app);
+		expect(res.status).toBe(502);
+		expect(b.calls).toBe(0);
+	});
+
+	describe("remote routes over the relay", () => {
+		const ROUTE_A = "peer-a:bedrock-main:m1";
+		const ROUTE_B = "peer-b:bedrock-share:m1";
+
+		function advertise(siteId: string, routeId: string): void {
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, models, deleted, online_at, modified_at, work_spool_capable) VALUES (?, ?, ?, 0, ?, ?, 1)",
+				[
+					siteId,
+					`${siteId}.local`,
+					JSON.stringify([
+						{ id: "m1", route_id: routeId, logical_model: "m1", capabilities: CAPS },
+					]),
+					now,
+					now,
+				],
+			);
+		}
+
+		function inferenceRequests(): Array<{ stream_id: string; target_site_id: string }> {
+			return db
+				.query<{ stream_id: string; target_site_id: string }, []>(
+					"SELECT stream_id, target_site_id FROM durable_work WHERE kind = 'inference' ORDER BY rowid",
+				)
+				.all();
+		}
+
+		async function waitForRequests(
+			count: number,
+		): Promise<Array<{ stream_id: string; target_site_id: string }>> {
+			const start = Date.now();
+			while (inferenceRequests().length < count) {
+				if (Date.now() - start > 5000) throw new Error(`expected ${count} relay requests`);
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			return inferenceRequests();
+		}
+
+		/** Write the executor's reply the way the spool delivers it back to this host. */
+		function reply(
+			streamId: string,
+			sourceSite: string,
+			kind: "error" | "stream_end",
+			payload: unknown,
+		): void {
+			const now = new Date().toISOString();
+			db.run(
+				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at, expires_at, received_at, stream_id, source_site)
+				 VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`,
+				[
+					`${streamId}-${kind}`,
+					SITE_ID,
+					kind,
+					JSON.stringify(payload),
+					`stream:${streamId}:${kind}:0`,
+					now,
+					new Date(Date.now() + 300_000).toISOString(),
+					now,
+					streamId,
+					sourceSite,
+				],
+			);
+			bus.emit("relay:inbox", { stream_id: streamId, kind });
+		}
+
+		it("cools down only the remote route that rejected and serves from the next one", async () => {
+			advertise("peer-a", ROUTE_A);
+			advertise("peer-b", ROUTE_B);
+			const local = new StubBackend(() => chunkStream([doneChunk()]));
+			const router = routerWith("other", local);
+			const app = createResponsesRoutes(db, router, bus, SITE_ID);
+
+			const pending = post(app);
+			const [first] = await waitForRequests(1);
+			expect(first.target_site_id).toBe("peer-a");
+			reply(first.stream_id, "peer-a", "error", {
+				error: retentionError().message,
+				retriable: false,
+				provider: "bedrock",
+				status_code: 400,
+			});
+
+			const requests = await waitForRequests(2);
+			const second = requests[1];
+			expect(second.target_site_id).toBe("peer-b");
+			reply(second.stream_id, "peer-b", "stream_end", {
+				seq: 0,
+				chunks: [{ type: "text", content: "served by share" }, doneChunk()],
+			});
+
+			const res = await pending;
+			expect(res.status).toBe(200);
+			const json = (await res.json()) as { output: Array<{ content?: Array<{ text: string }> }> };
+			// The provider text from the second route survives the relay hop.
+			expect(json.output[0].content?.[0].text).toBe("served by share");
+			expect(local.calls).toBe(0);
+
+			const failed = router.getRouteHealthState(ROUTE_A);
+			expect(failed.status).toBe("backoff");
+			if (failed.status === "backoff") expect(failed.last_error_kind).toBe("model_unavailable");
+			// The route that served was never tried before the failover: no cooldown.
+			expect(router.getRouteHealthState(ROUTE_B).status).toBe("healthy");
+
+			// The next request skips the cooled route and goes straight to peer-b.
+			const next = post(app);
+			const afterNext = await waitForRequests(3);
+			expect(afterNext[2].target_site_id).toBe("peer-b");
+			reply(afterNext[2].stream_id, "peer-b", "stream_end", {
+				seq: 0,
+				chunks: [{ type: "text", content: "again" }, doneChunk()],
+			});
+			expect((await next).status).toBe(200);
+		});
 	});
 });
 

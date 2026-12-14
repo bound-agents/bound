@@ -163,6 +163,15 @@ off the failed route. The wait grows after repeated failures, or honors the prov
 the route again and returns it to normal rotation if it succeeds. When every route fails, the
 surfaced error lists each route and its cause.
 
+Some providers reject a model on one account while the same model works on another. Amazon
+Bedrock, for example, rejects a model with "data retention mode '<mode>' is not available for
+this model" when that account's data-retention setting does not permit it. Bound treats this
+as the route being unavailable for that model: the request moves to the next route for the
+same model without an error, and the rejecting route stays out of rotation for several hours
+so later requests skip it. A Bedrock Mantle account that lists a model as unavailable never
+advertises it. Bound does not change retention settings; enabling the model on that account
+remains an operator decision.
+
 When a usage or rate limit hits the only route left for a model and the provider reports a reset
 time, the turn parks until the reset and then resumes. Sending a message, switching models, or
 cancelling the thread drops the pending resume.

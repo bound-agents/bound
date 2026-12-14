@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { ModelRouter } from "../model-router";
-import { BACKOFF_BASE_MS } from "../route-health";
+import { BACKOFF_BASE_MS, BACKOFF_CAP_MS } from "../route-health";
 import type { BackendCapabilities, LLMBackend } from "../types";
 
 /**
@@ -71,6 +71,18 @@ describe("ModelRouter route health — recordRouteFailure / isRateLimited (#285)
 		router.recordRouteSuccess("a");
 		expect(router.isRateLimited("a")).toBe(false);
 		expect(router.getRouteHealthState("a").status).toBe("healthy");
+	});
+
+	it("a model_unavailable failure cools the route down at the backoff ceiling (#651)", () => {
+		const now = 1_000;
+		const router = routerWith([{ id: "a" }], () => now);
+		router.recordRouteFailure("a", { errorKind: "model_unavailable" });
+		const state = router.getRouteHealthState("a");
+		expect(state.status).toBe("backoff");
+		if (state.status === "backoff") {
+			expect(state.next_trial_at).toBe(now + BACKOFF_CAP_MS);
+			expect(state.last_error_kind).toBe("model_unavailable");
+		}
 	});
 });
 

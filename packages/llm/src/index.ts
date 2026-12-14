@@ -61,6 +61,7 @@ export {
 } from "./image-utils";
 
 export { LLMRefusalError, type ModelDeclinedOutcome } from "./model-declined";
+export { isModelRouteUnavailableError } from "./model-route-unavailable";
 export {
 	createModelRouter,
 	DEFAULT_BACKEND_CAPABILITIES,

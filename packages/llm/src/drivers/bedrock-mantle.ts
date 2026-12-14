@@ -57,7 +57,7 @@ import {
 	toToolSet,
 } from "../bridge";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
-import { parseOpenAIModelsList } from "../catalog/discovery-fetch";
+import { parseMantleModelsList } from "../catalog/discovery-fetch";
 import type { CreditStep } from "../fallback-credit";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
@@ -894,7 +894,8 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	 * prefixes serve protocol surfaces, not the catalog; only the root path lists
 	 * models. The listing carries bare entitlement rows (`{id, object, owned_by,
 	 * status, data_retention}`) with no limits, pricing, or display name, so
-	 * `parseOpenAIModelsList` (same `{data:[{id}]}` envelope) suffices and the
+	 * `parseMantleModelsList` reads the ids (dropping rows the account marks
+	 * `status: "unavailable"`, #680) and the
 	 * lower layers (foundation-models output limit for bedrock, `models.dev`)
 	 * fill the rest. Per-region entitlement means a model the region does not
 	 * serve is never advertised by this host. Rejects on a non-OK response or
@@ -910,7 +911,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		if (!res.ok) {
 			throw new Error(`${PROVIDER_NAME} model discovery failed: HTTP ${res.status}`);
 		}
-		return parseOpenAIModelsList(await res.json());
+		return parseMantleModelsList(await res.json());
 	}
 
 	fallbackSupport(): DriverFallbackSupport {

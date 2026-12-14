@@ -126,6 +126,26 @@ export function parseOpenAIModelsList(body: unknown): DiscoveredModel[] {
 }
 
 /**
+ * Parse a Bedrock Mantle `/v1/models` body (#680). Same `{data:[{id}]}` envelope
+ * as {@link parseOpenAIModelsList}, but each row also carries the account's
+ * `status` for that model: a row marked `unavailable` (for example because the
+ * effective data-retention policy does not permit the model) is dropped so
+ * this route never advertises a model it cannot serve. A row with no status,
+ * or any other status, is kept. Exclusion is per listing, so the same model on
+ * another account's route is unaffected.
+ */
+export function parseMantleModelsList(body: unknown): DiscoveredModel[] {
+	const out: DiscoveredModel[] = [];
+	for (const row of dataArray(body)) {
+		const id = stringId(row);
+		if (!id) continue;
+		if (stringField(row, "status")?.toLowerCase() === "unavailable") continue;
+		out.push({ providerModelId: id });
+	}
+	return out;
+}
+
+/**
  * Parse a Bedrock `ListFoundationModels` body — `{ modelSummaries: [{ modelId,
  * providerName?, inputModalities?, converse?, ... }] }`. Captures the vendor from
  * `providerName`, surfaces an `IMAGE` input modality as a vision capability, and

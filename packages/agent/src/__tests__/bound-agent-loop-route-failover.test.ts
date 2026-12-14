@@ -143,6 +143,17 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 			1,
 		],
 		["transport error", () => new Error("socket hang up"), "transport", 4],
+		[
+			"Bedrock data-retention model unavailability (#651)",
+			() =>
+				new LLMError(
+					"ai-sdk request failed: The model returned the following errors: data retention mode 'default' is not available for this model",
+					"bedrock",
+					400,
+				),
+			"model_unavailable",
+			1,
+		],
 	];
 
 	for (const [label, makeError, kind, failingCalls] of cases) {
@@ -164,6 +175,42 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 			expect(router.getRouteHealthState("route-b").status).toBe("healthy");
 		}, 20_000);
 	}
+
+	it("cools an unavailable-model route down so the next turn skips it without a 400 (#651)", async () => {
+		const unavailable = new FailingBackend(
+			() =>
+				new LLMError(
+					"ValidationException: data retention mode 'default' is not available for this model",
+					"bedrock",
+					400,
+				),
+		);
+		const healthy = new TextBackend("served by route-b");
+		const router = makeRouter(unavailable, healthy);
+
+		const first = await makeLoop(router).run();
+		expect(first.error).toBeUndefined();
+		expect(unavailable.calls).toBe(1);
+		expect(healthy.calls).toBe(1);
+		const state = router.getRouteHealthState("route-a");
+		expect(state.status).toBe("backoff");
+		if (state.status === "backoff") {
+			expect(state.last_error_kind).toBe("model_unavailable");
+			// Cooled down at the ceiling, not the 30s first-failure step.
+			expect(state.next_trial_at - Date.now()).toBeGreaterThan(60 * 60 * 1000);
+		}
+		// No driver-bug advisory: this is route unavailability, not a malformed request.
+		const advisories = db
+			.query("SELECT COUNT(*) AS n FROM advisories WHERE evidence LIKE '%data retention%'")
+			.get() as { n: number };
+		expect(advisories.n).toBe(0);
+
+		threadId = randomUUID();
+		const second = await makeLoop(router).run();
+		expect(second.error).toBeUndefined();
+		expect(unavailable.calls).toBe(1);
+		expect(healthy.calls).toBe(2);
+	}, 20_000);
 
 	it("does not fail over on a model refusal", async () => {
 		const refusing = new FailingBackend(

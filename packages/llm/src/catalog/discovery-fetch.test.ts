@@ -11,6 +11,7 @@ import {
 	parseAnthropicModelsList,
 	parseBedrockFoundationModels,
 	parseBedrockInferenceProfiles,
+	parseMantleModelsList,
 	parseOpenAIModelsList,
 } from "./discovery-fetch";
 
@@ -66,6 +67,32 @@ describe("parseOpenAIModelsList", () => {
 	it("skips malformed rows and tolerates a missing data array", () => {
 		expect(parseOpenAIModelsList({ data: [{}, "x", undefined] })).toEqual([]);
 		expect(parseOpenAIModelsList("nope")).toEqual([]);
+	});
+});
+
+describe("parseMantleModelsList (#680)", () => {
+	it("drops rows the account marks unavailable and keeps available and status-less rows", () => {
+		const body = {
+			data: [
+				{ id: "anthropic.claude-sonnet-5-5", status: "ACTIVE" },
+				{
+					id: "anthropic.claude-fable-5-2",
+					status: "unavailable",
+					data_retention: { allowed_modes: ["aws_review"], mode: "default", source: "account" },
+				},
+				{ id: "openai.gpt-6.1-sol" },
+				{ id: "zai.glm-5", status: "UNAVAILABLE" },
+			],
+		};
+		expect(parseMantleModelsList(body).map((m) => m.providerModelId)).toEqual([
+			"anthropic.claude-sonnet-5-5",
+			"openai.gpt-6.1-sol",
+		]);
+	});
+
+	it("skips malformed rows and tolerates a missing data array", () => {
+		expect(parseMantleModelsList({ data: [{}, "x", undefined] })).toEqual([]);
+		expect(parseMantleModelsList("nope")).toEqual([]);
 	});
 });
 

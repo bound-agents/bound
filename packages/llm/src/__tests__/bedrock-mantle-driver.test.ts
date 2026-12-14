@@ -228,6 +228,12 @@ describe("BedrockMantleDriver", () => {
 							data_retention: { allowed_modes: ["disabled"], mode: "disabled", source: "account" },
 						},
 						{ id: "anthropic.claude-opus-5-5", object: "model", owned_by: "anthropic" },
+						{
+							id: "anthropic.claude-fable-5-2",
+							object: "model",
+							owned_by: "anthropic",
+							status: "unavailable",
+						},
 					],
 				}),
 				{ status: 200, headers: { "content-type": "application/json" } },
@@ -248,7 +254,8 @@ describe("BedrockMantleDriver", () => {
 		// Root /v1/models, SigV4-signed; the /openai and /anthropic prefixes both 404.
 		expect(seen?.url).toBe("https://bedrock-mantle.us-east-1.api.aws/v1/models");
 		expect(seen?.headers.get("authorization")).toContain("AWS4-HMAC-SHA256");
-		// Entitlement is provider-layer: only ids the region serves are returned.
+		// Entitlement is provider-layer: only ids the region serves are returned,
+		// and a row the account marks unavailable is dropped (#680).
 		expect(models.map((m) => m.providerModelId)).toEqual([
 			"openai.gpt-6.1-sol",
 			"anthropic.claude-opus-5-5",

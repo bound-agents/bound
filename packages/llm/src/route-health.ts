@@ -43,6 +43,7 @@ export type RouteErrorKind =
 	| "auth" // 401 / 403 — token refresh attempted before backoff
 	| "payload_too_large" // 413 — request-scoped; callers never record it against health
 	| "driver_bug" // sustained non-refusal 4xx — single advisory, keep recovering
+	| "model_unavailable" // this route's account cannot serve the model (#651) — cooldown at the cap
 	| "server" // 5xx / 402
 	| "transport" // network / TLS / DNS / relay timeout
 	| "unknown";
@@ -123,11 +124,16 @@ export class RouteHealth {
 		const consecutive_failures = priorFailures + 1;
 		const now = this.clock();
 		// Exact Retry-After wins only when the provider actually supplied one on a
-		// rate-limit response; otherwise fall back to the exponential schedule.
+		// rate-limit response; otherwise fall back to the exponential schedule. A
+		// route that cannot serve the model (#651) fails identically on every
+		// request, so it cools down for the full ceiling at once: later requests
+		// skip it instead of re-paying the rejection every 30s.
 		const waitMs =
 			opts.errorKind === "rate_limit" && typeof opts.retryAfterMs === "number"
 				? opts.retryAfterMs
-				: computeBackoffMs(consecutive_failures);
+				: opts.errorKind === "model_unavailable"
+					? BACKOFF_CAP_MS
+					: computeBackoffMs(consecutive_failures);
 		this.states.set(id, {
 			status: "backoff",
 			consecutive_failures,

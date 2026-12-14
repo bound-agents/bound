@@ -170,6 +170,20 @@ describe("classifyRouteError (#285, R-RT11/R-RT13 partition)", () => {
 		expect(classifyRouteError(err(400, "malformed request"))).toBe("driver_bug");
 	});
 
+	it("maps Bedrock's data-retention model rejection to model_unavailable (#651)", () => {
+		const message =
+			"ai-sdk request failed: The model returned the following errors: data retention mode 'default' is not available for this model";
+		expect(classifyRouteError(err(400, message))).toBe("model_unavailable");
+		// Wrapped: the provider text sits on the cause chain only.
+		const wrapped = new LLMError("Bad Request", "bedrock", 400, new Error(message));
+		expect(classifyRouteError(wrapped)).toBe("model_unavailable");
+		expect(isRouteFailure(err(400, message))).toBe(true);
+		// An unrelated ValidationException stays a driver bug.
+		expect(classifyRouteError(err(400, "ValidationException: messages: field required"))).toBe(
+			"driver_bug",
+		);
+	});
+
 	it("maps 5xx to server", () => {
 		fc.assert(
 			fc.property(

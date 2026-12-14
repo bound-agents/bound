@@ -1,4 +1,4 @@
-import { LLMError, LLMRefusalError } from "@bound/llm";
+import { isModelRouteUnavailableError, LLMError, LLMRefusalError } from "@bound/llm";
 
 /** A relay executor rejected an inference request before either driver ran. */
 export class InferenceModalityMismatchError extends Error {
@@ -225,6 +225,11 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  *   "payload too large" message). REQUEST-scoped, like a refusal: the route is
  *   healthy and every other route for the model receives the same oversized
  *   body, so it never backs a route off, never advises, and never fails over.
+ * - `model_unavailable` — this route's account cannot serve the model (Bedrock's
+ *   "data retention mode '<x>' is not available for this model", #651). Checked
+ *   before the status partition: the same model on another route may work, so
+ *   the request fails over and the route cools down at the backoff ceiling
+ *   without a driver-bug advisory.
  * - `driver_bug` — any other 400. A refusal 400 is classified upstream as a model
  *   refusal (R-RT15) and never reaches route health, so a 400 arriving here is a
  *   malformed-request/driver bug: back off and raise a single advisory while
@@ -237,7 +242,14 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  * terminal error lands in one of the concrete kinds above.
  */
 export type RouteErrorClassification =
-	"rate_limit" | "auth" | "payload_too_large" | "driver_bug" | "server" | "transport" | "unknown";
+	| "rate_limit"
+	| "auth"
+	| "payload_too_large"
+	| "model_unavailable"
+	| "driver_bug"
+	| "server"
+	| "transport"
+	| "unknown";
 
 /** Gateway/provider wording for an oversized request body (no status attached). */
 const PAYLOAD_TOO_LARGE_PATTERN =
@@ -261,6 +273,7 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
 	const statusCode = getLlmStatusCode(error);
 
 	if (isRateLimitStatus(statusCode, message)) return "rate_limit";
+	if (isModelRouteUnavailableError(error)) return "model_unavailable";
 	if (statusCode === 401 || statusCode === 403) return "auth";
 	if (isPayloadTooLargeError(error)) return "payload_too_large";
 	if (statusCode === 400) return "driver_bug";

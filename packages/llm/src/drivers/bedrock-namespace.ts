@@ -28,7 +28,7 @@ import type { DiscoveredModel } from "../catalog/discovery";
 import {
 	parseBedrockFoundationModels,
 	parseBedrockInferenceProfiles,
-	parseOpenAIModelsList,
+	parseMantleModelsList,
 } from "../catalog/discovery-fetch";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
@@ -226,7 +226,7 @@ class BedrockNamespaceLineup {
 		]);
 		const foundationModels = parseBedrockFoundationModels(foundation);
 		const result = selectMantleLineupWithExclusions(
-			parseOpenAIModelsList(models),
+			parseMantleModelsList(models),
 			foundationModels,
 		);
 		const discoveredById = new Map(
