@@ -54,3 +54,21 @@ export function isModelRouteUnavailableError(error: unknown): boolean {
 		MODEL_ROUTE_UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(text)),
 	);
 }
+
+/**
+ * Operator guidance appended to a route-unavailable error message (#681). The
+ * failover chain already names the route; this names the cause and where to
+ * look. It never implies a per-request override exists, and keeps disabled
+ * retention with another route as a valid choice.
+ */
+export const MODEL_ROUTE_RETENTION_GUIDANCE =
+	"this route's account cannot serve the model under its effective data-retention policy; " +
+	"review the data-retention setting on that account or project, or keep retention disabled " +
+	"and use another route for this model";
+
+/** Guidance for `text` when it carries a route-unavailable rejection, else undefined. */
+export function modelRouteUnavailableGuidance(text: string): string | undefined {
+	return MODEL_ROUTE_UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(text))
+		? MODEL_ROUTE_RETENTION_GUIDANCE
+		: undefined;
+}

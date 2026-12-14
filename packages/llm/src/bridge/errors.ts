@@ -4,6 +4,7 @@
 
 import { formatError } from "@bound/shared";
 import { classifyGeminiInteractions400, LLMRefusalError } from "../model-declined";
+import { modelRouteUnavailableGuidance } from "../model-route-unavailable";
 import { LLMError } from "../types";
 
 /**
@@ -85,10 +86,13 @@ export function mapError(err: unknown, provider: string): LLMError {
 		detail && !baseMessage.includes(detail)
 			? `${provider} request failed: ${baseMessage} — ${detail}`
 			: `${provider} request failed: ${baseMessage}`;
+	// Account-scoped model rejection (#681): name the cause and where to look.
+	const guidance = modelRouteUnavailableGuidance(detailedMessage);
+	const guidedMessage = guidance ? `${detailedMessage} (${guidance})` : detailedMessage;
 	const message =
 		resetsAt !== undefined
-			? `${detailedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`
-			: detailedMessage;
+			? `${guidedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`
+			: guidedMessage;
 	return new LLMError(
 		message,
 		provider,

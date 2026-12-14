@@ -8,7 +8,11 @@
  * error classifier catches the invalid-`input` family across the AI SDK's
  * wrapped-error shapes.
  */
-import { isResponsesInputRejection, summarizeRequestShape } from "../bridge/request-diagnostics";
+import {
+	isEncryptedReasoningRejection,
+	isResponsesInputRejection,
+	summarizeRequestShape,
+} from "../bridge/request-diagnostics";
 
 const PNG = Buffer.from("png-bytes").toString("base64");
 const SECRET_TEXT = "SENSITIVE prompt text that must never appear in diagnostics";
@@ -162,5 +166,32 @@ describe("isResponsesInputRejection — error classification", () => {
 		const a: { message: string; cause?: unknown } = { message: "outer" };
 		a.cause = a;
 		expect(isResponsesInputRejection(a)).toBe(false);
+	});
+});
+
+describe("isEncryptedReasoningRejection — error classification", () => {
+	it("matches Bedrock's different-account-or-provider rejection (#696)", () => {
+		expect(
+			isEncryptedReasoningRejection(
+				new Error("encrypted reasoning was created for a different account or provider"),
+			),
+		).toBe(true);
+		expect(
+			isEncryptedReasoningRejection({
+				message: "Bad Request",
+				responseBody: JSON.stringify({
+					message: "encrypted reasoning was created for a different account or provider",
+				}),
+			}),
+		).toBe(true);
+	});
+
+	it("does not match an unrelated account or retention rejection", () => {
+		expect(
+			isEncryptedReasoningRejection(
+				new Error("data retention mode 'default' is not available for this model"),
+			),
+		).toBe(false);
+		expect(isEncryptedReasoningRejection(new Error("created for a different account"))).toBe(false);
 	});
 });

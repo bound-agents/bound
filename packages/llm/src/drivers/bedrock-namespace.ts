@@ -313,6 +313,10 @@ class BedrockNamespaceLineup {
 				...(this.cfg.profile !== undefined && { profile: this.cfg.profile }),
 				...(this.cfg.logger !== undefined && { logger: this.cfg.logger }),
 				...(this.cfg.siteId !== undefined && { siteId: this.cfg.siteId }),
+				// Two namespaces on one host and region (two AWS accounts) mint distinct
+				// encrypted-reasoning origins, so one account's blob is dropped before it
+				// reaches the other (#696).
+				originDetail: this.cfg.namespaceId,
 				...(this.cfg.connectTimeoutMs !== undefined && {
 					connectTimeoutMs: this.cfg.connectTimeoutMs,
 				}),

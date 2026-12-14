@@ -198,9 +198,10 @@ export function isResponsesInputRejection(err: unknown): boolean {
  * Classify whether an error is the OpenAI-Responses encrypted-reasoning
  * rejection: the provider refuses the replayed `reasoning_encrypted_content`
  * because it was minted on a DIFFERENT deployment (the live cross-host bug for
- * a Bedrock Mantle model served by two hosts). The endpoint has used three
+ * a Bedrock Mantle model served by two hosts). The endpoints have used four
  * phrasings over time — "invalid encrypted reasoning", "could not be verified"
- * / "could not be decrypted or parsed", and "missing recognized prefix" — all
+ * / "could not be decrypted or parsed", "missing recognized prefix", and
+ * Bedrock's "was created for a different account or provider" — all
  * meaning the same thing: this deployment cannot decrypt that blob. The narrow
  * matcher gates a SINGLE strip-and-retry (reissue with all encrypted reasoning
  * dropped); a false positive costs one wasted retry, a false negative fails the
@@ -236,5 +237,10 @@ export function isEncryptedReasoningRejection(err: unknown): boolean {
 	if (text.includes("encrypted reasoning") && text.includes("could not be verified")) return true;
 	if (text.includes("encrypted") && text.includes("missing recognized prefix")) return true;
 	if (text.includes("could not be decrypted or parsed")) return true;
+	// Bedrock (OpenAI models over Responses) rejects a blob minted by another
+	// provider or AWS account: "encrypted reasoning was created for a different
+	// account or provider".
+	if (text.includes("encrypted reasoning") && text.includes("different account or provider"))
+		return true;
 	return false;
 }

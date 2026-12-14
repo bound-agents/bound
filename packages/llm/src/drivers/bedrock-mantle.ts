@@ -372,6 +372,12 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		 */
 		siteId?: string;
 		/**
+		 * Account discriminator appended to the deployment identity (the backend or
+		 * namespace id). Two AWS accounts on one host and region serve distinct
+		 * deployments whose encrypted reasoning does not cross-decrypt.
+		 */
+		originDetail?: string;
+		/**
 		 * Route publishes summarized reasoning on Responses (bedrock-runtime). When
 		 * true, a turn asking for `thinking.display: "summarized"` sends
 		 * `reasoning.summary: "auto"`. Absent/false keeps Mantle's pinned `null`.
@@ -387,7 +393,9 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		this.reasoningOrigin = buildReasoningOrigin({
 			siteId: config.siteId,
 			provider: PROVIDER_NAME,
-			detail: `${config.region}:${config.providerMode}`,
+			detail: config.originDetail
+				? `${config.region}:${config.providerMode}:${config.originDetail}`
+				: `${config.region}:${config.providerMode}`,
 		});
 
 		// Lazy credential provider — resolved per request inside the SigV4 fetch,

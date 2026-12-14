@@ -170,7 +170,9 @@ as the route being unavailable for that model: the request moves to the next rou
 same model without an error, and the rejecting route stays out of rotation for several hours
 so later requests skip it. A Bedrock Mantle account that lists a model as unavailable never
 advertises it. Bound does not change retention settings; enabling the model on that account
-remains an operator decision.
+remains an operator decision. When every route fails, the surfaced error names the rejecting
+route and points at that account's or project's data-retention setting. Keeping retention
+disabled and serving the model from another route is also a valid choice.
 
 When a usage or rate limit hits the only route left for a model and the provider reports a reset
 time, the turn parks until the reset and then resumes. Sending a message, switching models, or

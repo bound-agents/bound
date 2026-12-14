@@ -354,6 +354,7 @@ export function createBackendFromConfig(
 				fetch,
 				connectTimeoutMs: config.connectTimeoutMs,
 				siteId,
+				originDetail: config.id,
 			});
 		}
 

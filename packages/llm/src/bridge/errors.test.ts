@@ -20,6 +20,34 @@ function apiCallError(opts: {
 }
 
 describe("mapError", () => {
+	it("names the retention-policy cause on an account-scoped model rejection (#681)", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({
+				message: "data retention mode 'default' is not available for this model",
+			}),
+		});
+		const msg = mapError(err, "bedrock").message;
+		expect(msg).toContain("data retention mode 'default' is not available for this model");
+		expect(msg).toContain("effective data-retention policy");
+		expect(msg).toContain("review the data-retention setting on that account or project");
+		expect(msg).toContain("keep retention disabled and use another route");
+		// No per-request override is implied.
+		expect(msg).not.toMatch(/per-request|request field|set .*mode/i);
+	});
+
+	it("adds no retention guidance to an unrelated ValidationException", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({ message: "Malformed input request: messages.0 is invalid" }),
+		});
+		const msg = mapError(err, "bedrock").message;
+		expect(msg).toContain("Malformed input request");
+		expect(msg).not.toContain("data-retention");
+	});
+
 	it("surfaces the APICallError responseBody detail across the wire", () => {
 		// The Codex backend returns 400 with the actual reason in responseBody,
 		// while .message is only the bare status text. Without lifting the body,
