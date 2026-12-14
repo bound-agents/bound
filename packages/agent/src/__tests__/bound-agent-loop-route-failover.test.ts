@@ -335,4 +335,99 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 			if (state.status === "backoff") expect(state.consecutive_failures).toBe(1);
 		}
 	});
+
+	describe("another spoke's routes rank first (#684)", () => {
+		const REMOTE_ROUTE = "remote-site:openai-compatible:m1";
+
+		function seedRemoteSpoke(localRouteId: string) {
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, models, work_spool_capable, online_at, modified_at, deleted) VALUES (?, ?, ?, 0, ?, ?, 0)",
+				[
+					"remote-site",
+					"remote-host",
+					JSON.stringify([
+						{ id: "m1", logical_model: "m1", route_id: REMOTE_ROUTE, capabilities: CAPS },
+					]),
+					now,
+					now,
+				],
+			);
+			db.run(
+				"INSERT INTO model_routing_rules (logical_model, route_order, fallback_policy, deleted, modified_at) VALUES (?, ?, NULL, 0, ?)",
+				["m1", JSON.stringify([REMOTE_ROUTE, localRouteId]), now],
+			);
+		}
+
+		function clearRemoteSpoke() {
+			db.run("DELETE FROM hosts WHERE site_id = ?", ["remote-site"]);
+			db.run("DELETE FROM model_routing_rules WHERE logical_model = ?", ["m1"]);
+		}
+
+		it("serves the turn on the healthy local route after the remote spoke's route fails, on every turn", async () => {
+			const local = new TextBackend("served locally");
+			const backends = new Map<string, LLMBackend>([["route-a", local]]);
+			const configs = new Map<string, BackendConfig>([
+				[
+					"route-a",
+					{ id: "route-a", provider: "openai-compatible", model: "m1", logicalModel: "m1" },
+				],
+			]);
+			const router = new ModelRouter(backends, "route-a", undefined, configs);
+			seedRemoteSpoke(router.getRouteId("route-a") ?? "route-a");
+			try {
+				// First turn: the remote route ranks first, fails before output, and the
+				// same turn continues on the local route without a user bump.
+				const first = await makeLoop(router).run();
+				expect(first.error).toBeUndefined();
+				expect(local.calls).toBe(1);
+
+				// A fresh turn on the same thread after local success is served again,
+				// whether or not it re-tries the cooling remote route first.
+				const second = await makeLoop(router).run();
+				expect(second.error).toBeUndefined();
+				expect(local.calls).toBe(2);
+			} finally {
+				clearRemoteSpoke();
+			}
+		}, 20_000);
+	});
+
+	it("names ineligible routes the chain never tried, with their reasons (#684)", async () => {
+		const a = new FailingBackend(() => new LLMError("Weekly usage limit reached", "zai", 402));
+		const b = new TextBackend("cooling, never called");
+		const router = makeRouter(a, b);
+		// route-b is already cooling when the turn starts, so the walk skips it.
+		router.recordRouteFailure("route-b", { errorKind: "rate_limit", retryAfterMs: 600_000 });
+		const routeB = router.getRouteId("route-b") ?? "route-b";
+
+		const result = await makeLoop(router).run();
+
+		expect(a.calls).toBe(1);
+		expect(b.calls).toBe(0);
+		expect(result.error).toContain("Weekly usage limit reached");
+		expect(result.error).toContain("[not tried: ");
+		expect(result.error).toMatch(new RegExp(`not tried: [^\\]]*${routeB}: backoff until \\d{4}-`));
+	});
+
+	it("names a warming-up route the chain never tried (#684)", async () => {
+		const a = new FailingBackend(() => new LLMError("Unauthorized", "zai", 401));
+		const b = new TextBackend("warming, never called");
+		const router = makeRouter(a, b);
+		router.markNotReady("route-b");
+		const routeB = router.getRouteId("route-b") ?? "route-b";
+
+		const result = await makeLoop(router).run();
+
+		expect(b.calls).toBe(0);
+		expect(result.error).toContain(`${routeB}: backend warming up`);
+	});
+
+	it("omits the not-tried section when every route was tried", async () => {
+		const a = new FailingBackend(() => new LLMError("Weekly usage limit reached", "zai", 402));
+		const b = new FailingBackend(() => new LLMError("Unauthorized: token expired", "ocgo", 401));
+		const result = await makeLoop(makeRouter(a, b)).run();
+		expect(result.error).toContain("all 2 routes failed");
+		expect(result.error).not.toContain("not tried");
+	});
 });

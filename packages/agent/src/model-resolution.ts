@@ -926,7 +926,8 @@ function resolveModelRoute(
 			operatorDrainedRouteIds,
 			requirements.modality,
 		);
-		routes.states.push(
+		const states = [
+			...routes.states,
 			...describeUnavailableRemoteRoutes(
 				effectiveModelId,
 				db,
@@ -934,11 +935,10 @@ function resolveModelRoute(
 				operatorDrainedRouteIds,
 				requirements.modality,
 			),
-		);
+		].map(formatRouteState);
 		// Named route states say why; the generic remote error is the fallback only
 		// when no route condition could be named.
-		const routeDetail =
-			routes.states.length > 0 ? `: ${routes.states.join("; ")}.` : `. ${remote.error}`;
+		const routeDetail = states.length > 0 ? `: ${states.join("; ")}.` : `. ${remote.error}`;
 		return {
 			kind: "error",
 			error: `Model "${effectiveModelId}" is known in the cluster, but no route can serve it right now${routeDetail}`,
@@ -977,6 +977,36 @@ function buildRankedRemoteResolution(
 	return resolution ? { ...resolution, hosts: usable } : null;
 }
 
+/** One route that cannot serve a request right now, and why. */
+export interface IneligibleRoute {
+	route: string;
+	state: string;
+}
+
+function formatRouteState(entry: IneligibleRoute): string {
+	return `${entry.route}: ${entry.state}`;
+}
+
+/**
+ * Every route for `modelId` (local and remote) that is not eligible right now,
+ * with the reason: drained, warming up, backoff, half-open, or host offline.
+ * Healthy fresh routes are omitted. The loop appends these to a terminal
+ * failover error so an exhausted chain names the routes it never tried (#684).
+ */
+export function describeIneligibleRoutes(
+	modelId: string,
+	modelRouter: ModelRouter,
+	db: Database,
+	localSiteId: string,
+	modality: CapabilityRequirements["modality"],
+): IneligibleRoute[] {
+	const drained = loadDrainedRouteIds(db);
+	return [
+		...describeUnavailableLocalRoutes(modelId, modelRouter, drained, modality).states,
+		...describeUnavailableRemoteRoutes(modelId, db, localSiteId, drained, modality),
+	];
+}
+
 /**
  * Names why each matching local route of the requested modality is ineligible
  * (drained, warming, backoff, or half-open), plus the earliest backoff expiry.
@@ -988,8 +1018,8 @@ function describeUnavailableLocalRoutes(
 	modelRouter: ModelRouter,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
-): { states: string[]; earliestRecovery: number | null } {
-	const states: string[] = [];
+): { states: IneligibleRoute[]; earliestRecovery: number | null } {
+	const states: IneligibleRoute[] = [];
 	let earliestRecovery: number | null = null;
 	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
 		const caps = modelRouter.getEffectiveCapabilities(id);
@@ -997,25 +1027,29 @@ function describeUnavailableLocalRoutes(
 		const routeId = modelRouter.getRouteId(id);
 		const label = routeId ?? id;
 		if (routeId && drainedRouteIds.has(routeId)) {
-			states.push(`${label}: drained`);
+			states.push({ route: label, state: "drained" });
 			continue;
 		}
 		if (modelRouter.isNotReady(id)) {
-			states.push(`${label}: backend warming up`);
+			states.push({ route: label, state: "backend warming up" });
 			continue;
 		}
 		const state = modelRouter.getRouteHealthState(id);
 		if (state.status === "backoff") {
-			states.push(`${label}: backoff until ${new Date(state.next_trial_at).toISOString()}`);
+			states.push({
+				route: label,
+				state: `backoff until ${new Date(state.next_trial_at).toISOString()}`,
+			});
 			if (earliestRecovery === null || state.next_trial_at < earliestRecovery) {
 				earliestRecovery = state.next_trial_at;
 			}
 		} else if (state.status === "half_open") {
-			states.push(
-				state.trial_in_flight
-					? `${label}: half-open trial in flight`
-					: `${label}: half-open, trial reserved for a new or cold thread`,
-			);
+			states.push({
+				route: label,
+				state: state.trial_in_flight
+					? "half-open trial in flight"
+					: "half-open, trial reserved for a new or cold thread",
+			});
 		}
 	}
 	return { states, earliestRecovery };
@@ -1033,8 +1067,8 @@ function describeUnavailableRemoteRoutes(
 	localSiteId: string,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
-): string[] {
-	const states: string[] = [];
+): IneligibleRoute[] {
+	const states: IneligibleRoute[] = [];
 	for (const row of listRemoteHostModelLiveness(db, localSiteId)) {
 		let rawModels: unknown;
 		try {
@@ -1063,10 +1097,13 @@ function describeUnavailableRemoteRoutes(
 			if (!matches) continue;
 			const label = hostEntry.route_id ?? `${row.host_name}:${hostEntry.id}`;
 			if (hostEntry.route_id && drainedRouteIds.has(hostEntry.route_id)) {
-				states.push(`${label}: drained`);
+				states.push({ route: label, state: "drained" });
 			} else if (!fresh) {
 				const lastSeen = row.modified_at ?? row.online_at ?? "never";
-				states.push(`${label}: host "${row.host_name}" offline (last heartbeat ${lastSeen})`);
+				states.push({
+					route: label,
+					state: `host "${row.host_name}" offline (last heartbeat ${lastSeen})`,
+				});
 			}
 		}
 	}

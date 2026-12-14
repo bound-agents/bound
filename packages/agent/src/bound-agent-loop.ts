@@ -104,6 +104,7 @@ import { reportFriction } from "./friction";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import {
+	describeIneligibleRoutes,
 	isChatOnlyFallbackModel,
 	MAX_MODEL_RECONNECT_WAIT_MS,
 	type ModelResolution,
@@ -1932,7 +1933,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				error: formatError(error),
 			});
 		}
-		const chainError = formatRouteFailureChain(formatError(error), failureChain);
+		const chainError = formatRouteFailureChain(
+			formatError(error),
+			failureChain,
+			failureChain.length > 0 ? this.describeUntriedRoutes(failureChain) : [],
+		);
 		const walk = this.refusalWalk;
 		const currentLogical = this.logicalModelOf(this.lastModelResolution);
 		// A recorded pre-output route failure reaches this point only after the
@@ -2161,6 +2166,34 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return names ? `${names}:${resolution.modelId}` : resolution.modelId;
 		}
 		return null;
+	}
+
+	/**
+	 * Routes for the current logical model that the failover chain never tried
+	 * because they were ineligible (backoff, warming up, drained, half-open, host
+	 * offline), each with its reason (#684). Routes the chain already names are
+	 * left out. Best-effort: a lookup failure must not mask the terminal error.
+	 */
+	private describeUntriedRoutes(
+		chain: ReadonlyArray<{ routeId: string }>,
+	): Array<{ route: string; state: string }> {
+		const logical = this.logicalModelOf(this.lastModelResolution) ?? this.config.modelId;
+		if (!logical) return [];
+		try {
+			const tried = new Set(chain.map((step) => step.routeId));
+			return describeIneligibleRoutes(
+				logical,
+				this.modelRouter,
+				this.ctx.db,
+				this.ctx.siteId,
+				this.requirements?.modality,
+			).filter((entry) => !tried.has(entry.route));
+		} catch (describeError) {
+			this.ctx.logger.warn("[agent-loop] Failed to describe untried routes", {
+				error: formatError(describeError),
+			});
+			return [];
+		}
 	}
 
 	/** Start a fresh failover chain (after a served turn or a surfaced terminal error). */
@@ -4534,13 +4567,20 @@ function noticeIdentity(content: string): string | null {
  * usage cap on one provider and an expired key on the next are both visible in
  * the surfaced error. A single-route chain still names its route (#667): a
  * quota notice that names only the logical model hides which provider refused.
+ * Routes the chain skipped as ineligible follow with their reasons (#684), so
+ * an exhausted chain also says why no other route was tried.
  */
 function formatRouteFailureChain(
 	finalError: string,
 	chain: ReadonlyArray<{ routeId: string; error: string }>,
+	untried: ReadonlyArray<{ route: string; state: string }> = [],
 ): string {
 	if (chain.length === 0) return finalError;
-	if (chain.length === 1) return `${finalError} [route ${chain[0].routeId}]`;
+	const skipped =
+		untried.length > 0
+			? ` [not tried: ${untried.map((entry) => `${entry.route}: ${entry.state}`).join("; ")}]`
+			: "";
+	if (chain.length === 1) return `${finalError} [route ${chain[0].routeId}]${skipped}`;
 	const steps = chain.map((step, i) => `${i + 1}. ${step.routeId}: ${step.error}`).join("; ");
-	return `${finalError} [all ${chain.length} routes failed: ${steps}]`;
+	return `${finalError} [all ${chain.length} routes failed: ${steps}]${skipped}`;
 }
