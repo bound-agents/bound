@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, setClusterNetworkPolicy } from "@bound/core";
+import { InMemoryFs } from "@bound/sandbox";
 import type { NetworkPolicyLayer } from "@bound/shared";
-import type { ToolContext } from "../../types.js";
+import type { RegisteredTool, ToolContext } from "../../types.js";
 import { createWebFetchTool, WEB_FETCH_USER_AGENT, wrapUntrustedWebContent } from "../web-fetch.js";
+import { createYardTool } from "../yard.js";
 
 const SITE = "site-web-fetch";
 const PUBLIC = "93.184.216.34";
@@ -204,6 +206,92 @@ describe("web_fetch", () => {
 		expect(await run({ url: "https://example.com/", format: "pdf" })).toContain(
 			'invalid parameters for "web_fetch"',
 		);
+		expect(await run({ url: "https://example.com/", max_chars: 0 })).toContain(
+			'invalid parameters for "web_fetch"',
+		);
+	});
+
+	describe("content past the preview limit (#685)", () => {
+		const SENTINEL = "SENTINEL-AFTER-200K";
+		// ~300k chars (well under the 5 MB body limit) with the sentinel at the end.
+		const big = `${"x".repeat(299_000)}\n${SENTINEL}\n`;
+
+		beforeEach(() => {
+			routes.set(
+				"https://example.com/big.txt",
+				() => new Response(big, { headers: { "content-type": "text/plain" } }),
+			);
+		});
+
+		function attr(out: string, name: string): string | undefined {
+			return out.match(new RegExp(`^<untrusted-web-content [^>]*\\b${name}="([^"]*)"`))?.[1];
+		}
+
+		it("flags truncation in the opening tag and before the preview, and saves the full text", async () => {
+			const fs = new InMemoryFs();
+			const out = (await run({ url: "https://example.com/big.txt" }, { fs })) as string;
+			expect(out).not.toContain(SENTINEL);
+			expect(attr(out, "truncated")).toBe("true");
+			expect(attr(out, "total_chars")).toBe(String(big.length));
+			const path = attr(out, "full_content");
+			expect(path).toStartWith("/home/user/.tool-results/web_fetch-");
+			const notice = out.indexOf("[web_fetch: showing the first 200000 of");
+			expect(notice).toBeGreaterThan(-1);
+			expect(notice).toBeLessThan(out.indexOf("xxxxxxxx"));
+			expect(out).not.toContain("output truncated at");
+			expect(await fs.readFile(path ?? "")).toBe(big);
+		});
+
+		it("falls back to the synced files table when no VFS is wired", async () => {
+			const out = (await run({ url: "https://example.com/big.txt" })) as string;
+			const path = attr(out, "full_content");
+			const row = db
+				.query("SELECT content, is_binary FROM files WHERE path = ? AND deleted = 0")
+				.get(path ?? "") as { content: string; is_binary: number } | null;
+			expect(row?.is_binary).toBe(0);
+			expect(row?.content).toBe(big);
+		});
+
+		it("returns the whole accepted body when max_chars covers it", async () => {
+			const out = (await run({
+				url: "https://example.com/big.txt",
+				max_chars: 1_000_000,
+			})) as string;
+			expect(out).toContain(SENTINEL);
+			expect(attr(out, "truncated")).toBeUndefined();
+			expect(db.query("SELECT COUNT(*) AS n FROM files").get()).toEqual({ n: 0 });
+		});
+
+		it("reaches the tail from a Yard program without parsing a footer", async () => {
+			const registry = new Map<string, RegisteredTool>();
+			const yardCtx: ToolContext = {
+				db,
+				siteId: SITE,
+				eventBus: { emit: () => {} } as never,
+				logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+				getToolRegistry: () => registry,
+			};
+			registry.set("web_fetch", tool());
+			const yard = createYardTool(yardCtx);
+			registry.set("yard", yard);
+			const raw = await yard.execute?.({
+				program: `function* main() {
+					const preview = yield tool("web_fetch", { url: "https://example.com/big.txt" });
+					const full = yield tool("web_fetch", { url: "https://example.com/big.txt", max_chars: 5000000 });
+					return {
+						flagged: preview.startsWith("<untrusted-web-content") && preview.includes('truncated="true"'),
+						previewHas: preview.includes("${SENTINEL}"),
+						fullHas: full.includes("${SENTINEL}"),
+					};
+				}`,
+			});
+			const content = typeof raw === "string" ? raw : (raw as { content: string }).content;
+			expect(JSON.parse(content).result).toEqual({
+				flagged: true,
+				previewHas: false,
+				fullHas: true,
+			});
+		});
 	});
 });
 

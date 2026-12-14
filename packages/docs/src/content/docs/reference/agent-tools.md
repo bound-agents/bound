@@ -143,14 +143,23 @@ effects through `all()` for concurrency instead.
 both tools refuse to run there. An `allowed_hosts` list applies to the requested URL, to every
 redirect `web_fetch` follows, and to the search provider's API host.
 
-`web_fetch` takes a `url`, an optional `format` (`markdown` by default, `text`, or `html`), and an
-optional `timeout` in seconds (30 by default, 120 at most). It:
+`web_fetch` takes a `url`, an optional `format` (`markdown` by default, `text`, or `html`), an
+optional `timeout` in seconds (30 by default, 120 at most), and an optional `max_chars` preview
+length (200,000 by default). It:
 
 - Sends a plain `GET` with a desktop-browser `User-Agent`, and sends no cookies or credentials.
 - Refuses non-HTTP(S) URLs, URLs with embedded `user:pass@` credentials, and any destination that
   resolves to a private, loopback, or link-local address, including through a redirect.
 - Follows up to 10 redirects and refuses bodies over 5 MB.
 - Returns SVG and other binary types as an error instead of their bytes.
+
+Two limits apply. The 5 MB limit is on the downloaded body; a larger response is an error. The
+`max_chars` limit is on the converted text the tool returns. When the text is longer, the tool
+returns the first `max_chars` characters, saves the complete text under
+`/home/user/.tool-results/`, and marks the opening `<untrusted-web-content>` tag with
+`truncated="true"`, `total_chars`, and `full_content` (the saved file's path). A notice before the
+preview repeats this. Read the saved file, or fetch again with a larger `max_chars`, to get the
+rest. Saved files are pruned after 48 hours.
 
 Fetched text and search results arrive wrapped in an `<untrusted-web-content>` envelope that marks
 them as data rather than instructions.
