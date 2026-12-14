@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runYardProgram } from "../driver";
 
 /**
@@ -35,9 +37,9 @@ describe("Yard bundled runtime", () => {
 	});
 
 	it("runs from a standalone Bun binary with no emscripten-module.wasm sidecar", async () => {
-		const tmpRoot = join(process.cwd(), ".tmp-yard-bundle-test");
-		await Bun.$`rm -rf ${tmpRoot}`.quiet();
-		await Bun.$`mkdir -p ${tmpRoot}`.quiet();
+		// Unique dir under the OS temp root: a fixed in-repo name collides with
+		// leftovers from earlier or concurrent runs.
+		const tmpRoot = await mkdtemp(join(tmpdir(), "yard-bundle-"));
 		const entry = join(tmpRoot, "probe.ts");
 		const binary = join(tmpRoot, "yard-probe");
 		await Bun.write(
@@ -61,7 +63,10 @@ process.stdout.write(JSON.stringify(out.result));
 			expect(ran.exitCode).toBe(0);
 			expect(ran.stdout.toString()).toBe("42");
 		} finally {
-			await Bun.$`rm -rf ${tmpRoot}`.quiet();
+			// Windows keeps a just-exited process image mapped briefly, so deleting
+			// yard-probe.exe can hit EBUSY. cleanupTmpDir retries and swallows it
+			// rather than turning a passing test red.
+			await cleanupTmpDir(tmpRoot);
 		}
 	}, 30_000);
 });
