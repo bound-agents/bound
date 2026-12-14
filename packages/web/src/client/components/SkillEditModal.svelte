@@ -98,13 +98,7 @@
 		<div class="modal-body">
 			<div class="form-group">
 				<label for="edit-desc">Description</label>
-				<input
-					id="edit-desc"
-					bind:this={descInput}
-					type="text"
-					bind:value={description}
-					placeholder="What this skill does"
-				/>
+				<input id="edit-desc" bind:this={descInput} type="text" bind:value={description} />
 				<span class="char-count" class:over={description.length > MAX_DESCRIPTION_LENGTH}>
 					{description.length}/{MAX_DESCRIPTION_LENGTH}
 				</span>
@@ -115,8 +109,7 @@
 
 			<div class="form-group">
 				<label for="edit-body">Body (Markdown)</label>
-				<textarea id="edit-body" bind:value={body} rows={12} placeholder="Skill instructions..."
-				></textarea>
+				<textarea id="edit-body" bind:value={body} rows={12}></textarea>
 			</div>
 
 			<button

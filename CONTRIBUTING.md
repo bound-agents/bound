@@ -146,6 +146,7 @@ Check [docs/gotchas.md](docs/gotchas.md) before debugging unfamiliar failures or
 - Relevant unit, integration, or property tests added or updated, and per-package coverage floors in `scripts/coverage-baseline.json` respected.
 - **User-facing changes ship with operator docs in the same PR.** Update `packages/docs/src/content/docs/` (and `packages/docs/src/sidebar.ts` for new pages) whenever a change alters what an operator configures, invokes, or decides, and run `bun run --cwd packages/docs check`. Follow [packages/docs/STYLE_GUIDE.md](packages/docs/STYLE_GUIDE.md): keep internal mechanics, DB columns, timing/cap constants, and bugfix edge cases in `docs/design/`, `docs/invariants.md`, or `docs/gotchas.md`, not in user guides.
 - Update `README.md`, `docs/design/*`, [docs/invariants.md](docs/invariants.md), or [docs/gotchas.md](docs/gotchas.md) when architecture, invariants, or operational traps change.
+- **UI helper text adds information.** Don’t repeat nearby headings, labels, or actions. Keep format examples, keyboard hints, defaults, and consequences the controls don’t explain.
 - Use concise, present-tense conventional commit subjects (`feat(web):`, `fix(llm):`, etc.).
 
 ## Further Reading

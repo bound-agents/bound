@@ -260,7 +260,7 @@
 <div class="thread-list" bind:this={scrollEl} onscroll={onScroll}>
 	{#if items.length === 0}
 		<div class="empty-state">
-			<p>No threads yet. Start a new line to begin.</p>
+			<p>No threads yet.</p>
 		</div>
 	{:else}
 		<div class="virtual-spacer" style="height: {totalHeight}px;">

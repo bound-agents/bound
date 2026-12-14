@@ -984,7 +984,6 @@
 		{:else if allServers.length === 0}
 			<div class="state">
 				<p>No MCP servers connected anywhere in the cluster.</p>
-				<p class="state-hint">Add a server to connect it on every host.</p>
 			</div>
 		{:else}
 			<div class="server-list">
@@ -1624,10 +1623,6 @@
 		padding: 48px 0;
 		text-align: center;
 		color: var(--ink-3);
-	}
-
-	.state-hint {
-		font-size: 12px;
 	}
 
 	.server-list {

@@ -159,12 +159,7 @@
 
 				<div class="form-group">
 					<label for="skill-desc">Description</label>
-					<input
-						id="skill-desc"
-						type="text"
-						bind:value={description}
-						placeholder="What this skill does"
-					/>
+					<input id="skill-desc" type="text" bind:value={description} />
 					<span class="char-count" class:over={description.length > MAX_DESCRIPTION_LENGTH}>
 						{description.length}/{MAX_DESCRIPTION_LENGTH}
 					</span>
@@ -175,8 +170,7 @@
 
 				<div class="form-group">
 					<label for="skill-body">Body (Markdown)</label>
-					<textarea id="skill-body" bind:value={body} rows={10} placeholder="Skill instructions..."
-					></textarea>
+					<textarea id="skill-body" bind:value={body} rows={10}></textarea>
 				</div>
 
 				<button
