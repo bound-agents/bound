@@ -58,7 +58,12 @@ class FakeStdin extends EventEmitter {
 
 export function mountTerminal(
 	tree: React.ReactElement,
-	opts: { rows: number; columns: number; debug: boolean },
+	opts: {
+		rows: number;
+		columns: number;
+		debug: boolean;
+		inkOptions?: { incrementalRendering?: boolean; interactive?: boolean };
+	},
 ) {
 	const stdout = new FakeStdout(opts.rows, opts.columns);
 	const stdin = new FakeStdin();
@@ -69,6 +74,7 @@ export function mountTerminal(
 		debug: opts.debug,
 		exitOnCtrlC: false,
 		patchConsole: false,
+		...opts.inkOptions,
 	});
 	return { stdout, stdin, unmount: () => instance.unmount() };
 }

@@ -62,6 +62,7 @@ import { App } from "./tui/App";
 import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { createFullscreenStdout } from "./tui/util/fullscreen-stdout";
+import { BOUNDLESS_INK_RENDER_OPTIONS } from "./tui/util/ink-render-options";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 import { StartupWaitStore, StartupWaitView } from "./tui/views/StartupWaitView";
 import { resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
@@ -688,7 +689,7 @@ async function main(): Promise<void> {
 						startedAt={waitStartedEpoch}
 						onCancel={() => cancelStartup.abort()}
 					/>,
-					{ exitOnCtrlC: false, stdin: fullscreenStdin, stdout: fullscreenStdout },
+					{ ...BOUNDLESS_INK_RENDER_OPTIONS, stdin: fullscreenStdin, stdout: fullscreenStdout },
 				);
 				waitScreen = { store, clear: screen.clear, unmount: screen.unmount };
 			}
@@ -859,7 +860,7 @@ async function main(): Promise<void> {
 				onDaemonUpgraded={onDaemonUpgraded}
 				onActiveThreadChange={onActiveThreadChange}
 			/>,
-			{ exitOnCtrlC: false, stdin: fullscreenStdin, stdout: fullscreenStdout },
+			{ ...BOUNDLESS_INK_RENDER_OPTIONS, stdin: fullscreenStdin, stdout: fullscreenStdout },
 		);
 		unmountApp = unmount;
 
