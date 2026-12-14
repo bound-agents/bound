@@ -1106,6 +1106,16 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				async (shouldYield, abortSignal) => {
 					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
 					if (claimed.length === 0) return {};
+					// Every exit that ends the turn (completion, throw, abort) reports idle;
+					// a yield re-batches the same turn and keeps the busy status.
+					const emitThreadIdle = (): void => {
+						appContext.eventBus.emit("status:forward", {
+							thread_id: thread_id,
+							status: "idle",
+							tokens: 0,
+							detail: null,
+						});
+					};
 
 					const claimedIds = claimed.map((e) => e.message_id);
 
@@ -1276,7 +1286,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								rootSpan.end();
 								handleMessageTracker.touchTurn(thread_id);
 							}
-							if (abortSignal.aborted) return {};
+							if (abortSignal.aborted) {
+								emitThreadIdle();
+								return {};
+							}
 
 							const { agentResult: result } = agentLoopResult;
 
@@ -1304,7 +1317,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								threadId: thread_id,
 								turnStartAt,
 							});
-							if (abortSignal.aborted) return {};
+							if (abortSignal.aborted) {
+								emitThreadIdle();
+								return {};
+							}
 
 							// NOTE: No post-loop message:broadcast needed here. The agent loop's
 							// broadcastMessage() already emits message:broadcast for every message
@@ -1312,12 +1328,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							// broadcast here caused duplicate delivery to WebSocket clients.
 
 							// Emit status:forward with active: false to signal completion to MCP handler
-							appContext.eventBus.emit("status:forward", {
-								thread_id: thread_id,
-								status: "idle",
-								tokens: 0,
-								detail: null,
-							});
+							emitThreadIdle();
 						}
 
 						// Acknowledge the batch we just processed
@@ -1327,6 +1338,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						return { claimedIds };
 					} catch (error) {
 						appContext.logger.error(`[agent] Error: ${formatError(error)}`);
+						// A thrown turn is over: clear the busy status so live clients and
+						// the subscribe-time status seed (#694) do not report it running.
+						emitThreadIdle();
 						if (!abortSignal.aborted) {
 							try {
 								acknowledgeBatch(appContext.db, claimed);

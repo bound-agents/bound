@@ -346,6 +346,32 @@ export function App({
 		};
 	}, [client]);
 
+	// #695: a newer boundless session with the same satellite ref attached to
+	// this thread, so the daemon dropped our subscription. Live status and tool
+	// calls no longer reach this client; say so instead of looking idle.
+	// `/attach` on the same thread resubscribes and takes the thread back.
+	const evictedRef = useRef(false);
+	useEffect(() => {
+		evictedRef.current = false;
+		if (!client) return;
+		const onEvicted = (data: unknown) => {
+			const evicted = data as { thread_id?: unknown };
+			if (evicted.thread_id !== state.threadId) return;
+			evictedRef.current = true;
+			setIsProcessing(false);
+			dispatch({
+				type: "SET_BANNER",
+				message:
+					"Detached: another boundless session with this directory name took over this thread. Dismiss this banner, then run /attach and pick this thread to take it back, or start from a differently named directory to run both.",
+				bannerType: "error",
+			});
+		};
+		client.on("session:evicted", onEvicted);
+		return () => {
+			client.off("session:evicted", onEvicted);
+		};
+	}, [client, state.threadId]);
+
 	// #387: a turn parked on a single-route usage limit. Show the reset time in
 	// the info banner; a resume, a superseding send, or a cancel clears it.
 	useEffect(() => {
@@ -643,8 +669,16 @@ export function App({
 	const materializingRef = useRef<Promise<string | null> | null>(null);
 	const handleSetThread = async (threadId: string) => {
 		if (!client) return;
-		// Re-selecting the current thread just closes the picker.
+		// Re-selecting the current thread just closes the picker, unless the
+		// daemon evicted this session (#695): then resubscribe to take it back.
+		// The connection's session:configure is still on file daemon-side, so
+		// the subscribe alone re-records affinity and evicts the other session.
 		if (threadId === state.threadId) {
+			if (evictedRef.current) {
+				evictedRef.current = false;
+				client.subscribe(threadId);
+				dispatch({ type: "DISMISS_BANNER" });
+			}
 			dispatch({ type: "SET_VIEW", view: "chat" });
 			return;
 		}

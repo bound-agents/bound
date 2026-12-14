@@ -750,6 +750,12 @@ export class BoundClient {
 				this.backgroundCounts.set(msg.thread_id, msg.count);
 			}
 
+			// The daemon already dropped this subscription (#695). Forget it so a
+			// reconnect does not resubscribe and evict the session that took over.
+			if (msg.type === "session:evicted" && typeof msg.thread_id === "string") {
+				this.subscriptions.delete(msg.thread_id);
+			}
+
 			// Terminal frames (#613) are flat; `terminal:output` carries its text in a
 			// `data` field that must not be unwrapped like the envelope events below.
 			if (msg.type.startsWith("terminal:")) {

@@ -781,6 +781,23 @@ export class AcpSession {
 	}
 
 	/**
+	 * The daemon evicted this connection from the thread (#695): a newer
+	 * boundless session with the same satellite ref took it over. No further
+	 * status reaches this connection, so an in-flight prompt would never
+	 * resolve; fail it with an explanation. The next prompt resubscribes.
+	 */
+	handleEvicted(): void {
+		const message =
+			"Detached: another boundless session with this directory name took over this thread. Send another prompt to take it back.";
+		void this.send({
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: `\n\n${formatDaemonNotice(message)}` },
+		});
+		this.pendingClientToolCalls.clear();
+		this.rejectTurn(RequestError.internalError(undefined, message));
+	}
+
+	/**
 	 * Attaches the ACP message id to a streamed chunk and maintains the per-run
 	 * message boundary. A contiguous run of agent_message_chunk shares one id; a
 	 * run of agent_thought_chunk shares another; a tool_call (or a switch between

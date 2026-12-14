@@ -633,6 +633,34 @@ describe("BoundClient WebSocket lifecycle", () => {
 		expect(sub).toMatchObject({ type: "thread:subscribe", thread_id: "t-sub" });
 	});
 
+	it("forgets an evicted subscription so a reconnect does not resubscribe it (#695)", async () => {
+		client.subscribe("t-kept");
+		client.subscribe("t-evicted");
+		let evicted: Record<string, unknown> | null = null;
+		client.on("session:evicted", (e) => {
+			evicted = e as Record<string, unknown>;
+		});
+		await client.connect();
+		await waitFor(() => fake.wsFrames.filter((f) => f.type === "thread:subscribe").length === 2);
+		fake.broadcast(
+			JSON.stringify({
+				type: "session:evicted",
+				thread_id: "t-evicted",
+				reason: "superseded_by_new_tool_session",
+			}),
+		);
+		await waitFor(() => evicted !== null);
+		expect(evicted).toMatchObject({ thread_id: "t-evicted" });
+
+		fake.wsFrames.length = 0;
+		for (const ws of fake.sockets) ws.close();
+		await waitFor(() => fake.wsFrames.some((f) => f.type === "thread:subscribe"), 5000);
+		await new Promise((r) => setTimeout(r, 50));
+		expect(
+			fake.wsFrames.filter((f) => f.type === "thread:subscribe").map((f) => f.thread_id),
+		).toEqual(["t-kept"]);
+	});
+
 	it("configureTools before connect replays session:configure on open", async () => {
 		const tools: ToolDefinition[] = [
 			{ type: "function", function: { name: "t", description: "d", parameters: {} } },

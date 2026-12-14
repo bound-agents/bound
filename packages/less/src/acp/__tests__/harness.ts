@@ -67,6 +67,8 @@ export interface MockBoundClient {
 	emitStreamChunk(threadId: string, chunk: WsStreamChunk): void;
 	/** Drive a thread:status event. */
 	emitThreadStatus(threadId: string, active: boolean): void;
+	/** Drive a session:evicted event (#695). */
+	emitSessionEvicted(threadId: string): void;
 	/** Drive a message:created event (e.g. a daemon `role: "alert"` broadcast). */
 	emitMessageCreated(message: Partial<Message> & { thread_id: string; role: string }): void;
 	/** Invoke the registered tool-call handler and return its result. */
@@ -175,6 +177,13 @@ export function mockBoundClient(): MockBoundClient {
 				state: active ? "thinking" : "idle",
 				tokens: 0,
 				model: null,
+			});
+		},
+		emitSessionEvicted(threadId) {
+			listeners.get("session:evicted")?.({
+				type: "session:evicted",
+				thread_id: threadId,
+				reason: "superseded_by_new_tool_session",
 			});
 		},
 		emitMessageCreated(message) {

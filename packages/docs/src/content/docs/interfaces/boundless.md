@@ -82,9 +82,11 @@ rules. Satellites attached through different Bound hosts do not share a staging 
 copy between them fails; copy into `bms` from one and out of `bms` to the other instead.
 
 Two clients with the same `name@host` on one thread do not run side by side: the newer one takes
-over and the older one is told it was superseded. Start clients from directories with different
-names, or pass `--workspace-name`, to keep both attached. Tool cards in the terminal show which
-satellite ran each call.
+over and the older one shows a banner saying it was detached. Run `/attach` in the older client and
+pick the same thread to take it back (in an editor using `boundless --acp`, send another prompt), or
+start clients from directories with different names, or pass
+`--workspace-name`, to keep both attached. Tool cards in the terminal show which satellite ran each
+call.
 
 :::danger[Filesystem access]
 By default, read access follows the operating-system permissions of the `boundless` process — including Bound's own data directory (`bound.db`, `vault.key`, and sync keys), which means a session running on a Bound host without `sandbox.profile: "strict"` can read and decrypt replicated cluster credentials locally. Set `sandbox.profile` to `"strict"` to hide Bound's key files, host credential stores, and shell history. Writes and shell commands are confined to the working directory and temporary directories by the platform sandbox (seatbelt on macOS, bubblewrap on Linux, and an AppContainer lowbox on Windows). `.git/config` and `.git/hooks` stay read-only, and direct writes to Bound's system database are blocked. Because `.git/config` is read-only, `git config <key> <value>` and `git remote add` fail inside the shell. Start `boundless` in a directory whose contents are appropriate for the thread to access.

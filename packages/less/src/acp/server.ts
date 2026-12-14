@@ -111,6 +111,8 @@ export class BoundAcpAgent {
 	private readonly opts: BoundAcpAgentOptions;
 	private readonly sessions = new Map<string, SessionEntry>();
 	private readonly lockedThreads: Set<string>;
+	/** Threads whose subscription the daemon dropped on eviction (#695). */
+	private readonly evictedThreads = new Set<string>();
 	private routingInstalled = false;
 	private clientInfo?: Implementation | null = null;
 
@@ -241,6 +243,12 @@ export class BoundAcpAgent {
 			throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`);
 		}
 		const content = promptToContent(params.prompt);
+		// A newer boundless session with this satellite ref took the thread
+		// (#695). Prompting again takes it back: the subscribe re-records this
+		// connection's affinity and evicts the other session.
+		if (this.evictedThreads.delete(params.sessionId)) {
+			this.opts.client.subscribe(params.sessionId);
+		}
 		return entry.session.runPrompt(content);
 	}
 
@@ -541,6 +549,16 @@ export class BoundAcpAgent {
 		this.opts.client.on("thread:status", (data) => {
 			const entry = this.sessions.get(data.thread_id);
 			if (entry) entry.session.handleThreadStatus(data.active);
+		});
+
+		// #695: the daemon dropped this connection's subscription because a newer
+		// boundless session with the same satellite ref attached. No idle status
+		// will reach us, so fail the in-flight prompt now instead of hanging.
+		this.opts.client.on("session:evicted", (data) => {
+			const entry = this.sessions.get(data.thread_id);
+			if (!entry) return;
+			this.evictedThreads.add(data.thread_id);
+			entry.session.handleEvicted();
 		});
 
 		// Daemon alerts (`role: "alert"`) carry inference timeouts and

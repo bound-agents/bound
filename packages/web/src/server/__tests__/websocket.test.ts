@@ -115,8 +115,12 @@ describe("ClientConnection type and WS message schemas", () => {
 
 			handler.message(mockWs, subscribeMsg);
 
-			// No error should be sent - tools persist
-			expect((mockWs as unknown as MockWebSocket).messages).toHaveLength(0);
+			// No error should be sent - tools persist (subscribe still seeds thread:status)
+			expect(
+				(mockWs as unknown as MockWebSocket).messages.filter(
+					(m) => (m as { type?: string }).type === "error",
+				),
+			).toHaveLength(0);
 		});
 	});
 
@@ -478,7 +482,7 @@ describe("ClientConnection type and WS message schemas", () => {
 			);
 
 			// The subscribe should have succeeded (no new error)
-			expect(messages).toHaveLength(1);
+			expect(messages.filter((m) => (m as { type?: string }).type === "error")).toHaveLength(1);
 		});
 
 		it("should send error on schema-invalid message without closing connection", () => {
@@ -510,7 +514,7 @@ describe("ClientConnection type and WS message schemas", () => {
 			);
 
 			// The subscribe should have succeeded (no new error)
-			expect(messages).toHaveLength(1);
+			expect(messages.filter((m) => (m as { type?: string }).type === "error")).toHaveLength(1);
 		});
 
 		// Removed 4 "valid message produces no error" dispatcher tests
@@ -2130,7 +2134,11 @@ describe("ClientConnection type and WS message schemas", () => {
 			}).not.toThrow();
 
 			// No error messages
-			expect((mockWs as unknown as MockWebSocket).messages).toHaveLength(0);
+			expect(
+				(mockWs as unknown as MockWebSocket).messages.filter(
+					(m) => (m as { type?: string }).type === "error",
+				),
+			).toHaveLength(0);
 
 			handler.cleanup();
 		});
@@ -2513,5 +2521,89 @@ describe("background count subscription seeds", () => {
 
 		handler.cleanup();
 		db.close();
+	});
+});
+
+describe("subscribe replays live thread state (#694)", () => {
+	function setup() {
+		const eventBus = new TypedEventEmitter();
+		const handler = createWebSocketHandler({ eventBus });
+		const open = () => {
+			const ws = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(ws);
+			return ws;
+		};
+		const subscribe = (ws: ServerWebSocket<unknown>, threadId: string) =>
+			handler.message(ws, JSON.stringify({ type: "thread:subscribe", thread_id: threadId }));
+		const frames = (ws: ServerWebSocket<unknown>, type: string) =>
+			(ws as unknown as MockWebSocket).messages.filter(
+				(m) => (m as Record<string, unknown>).type === type,
+			) as Record<string, unknown>[];
+		return { eventBus, handler, open, subscribe, frames };
+	}
+
+	it("seeds the current non-idle thread:status to a client that attaches mid-turn", () => {
+		const { eventBus, handler, open, subscribe, frames } = setup();
+		eventBus.emit("status:forward", {
+			thread_id: "t-1",
+			status: "thinking",
+			detail: "model-a",
+			tokens: 42,
+		});
+
+		const late = open();
+		subscribe(late, "t-1");
+
+		expect(frames(late, "thread:status")).toEqual([
+			{
+				type: "thread:status",
+				thread_id: "t-1",
+				active: true,
+				state: "thinking",
+				tokens: 42,
+				model: "model-a",
+			},
+		]);
+		handler.cleanup();
+	});
+
+	it("seeds idle after the turn ends so a reconnecting client clears its spinner", () => {
+		const { eventBus, handler, open, subscribe, frames } = setup();
+		eventBus.emit("status:forward", { thread_id: "t-1", status: "thinking", tokens: 1 });
+		eventBus.emit("status:forward", { thread_id: "t-1", status: "idle", tokens: 1 });
+
+		const reconnected = open();
+		subscribe(reconnected, "t-1");
+
+		const seeded = frames(reconnected, "thread:status");
+		expect(seeded).toHaveLength(1);
+		expect(seeded[0]).toMatchObject({ thread_id: "t-1", active: false });
+		handler.cleanup();
+	});
+
+	it("replays an in-flight background aux:started and drops it after aux:completed", () => {
+		const { eventBus, handler, open, subscribe, frames } = setup();
+		const started = {
+			thread_id: "child-1",
+			parent_thread_id: "t-1",
+			agent_name: "scout",
+			call_id: "call-1",
+			background: true,
+		};
+		eventBus.emit("aux:started", started);
+
+		const first = open();
+		subscribe(first, "t-1");
+		expect(frames(first, "aux:started")).toEqual([{ type: "aux:started", data: started }]);
+
+		eventBus.emit("aux:completed", {
+			thread_id: "child-1",
+			parent_thread_id: "t-1",
+			call_id: "call-1",
+		});
+		const second = open();
+		subscribe(second, "t-1");
+		expect(frames(second, "aux:started")).toHaveLength(0);
+		handler.cleanup();
 	});
 });

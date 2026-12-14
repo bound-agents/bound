@@ -1422,6 +1422,11 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 		};
 
 		const appContext = makeAppContext(db, siteId);
+		// Listen before initServer: boot recovery may dispatch the pending entry.
+		const statuses: string[] = [];
+		appContext.eventBus.on("status:forward", (p: { thread_id: string; status: string }) => {
+			if (p.thread_id === threadId) statuses.push(p.status);
+		});
 		result = await initServer({
 			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
 			modelRouter,
@@ -1434,6 +1439,9 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 		await new Promise((r) => setTimeout(r, 50));
 
 		expect(loopRan).toBe(true);
+		// A thrown turn still reports idle, so live clients and the subscribe-time
+		// status seed (#694) do not show the thread busy forever.
+		expect(statuses).toEqual(["thinking", "idle"]);
 		// Error path still acknowledges so the entry is not stuck pending.
 		const pending = db
 			.query(

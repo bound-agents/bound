@@ -219,6 +219,39 @@ describe("BoundAcpAgent.prompt", () => {
 		const res = await promptP;
 		expect(res.stopReason).toBe("end_turn");
 	});
+
+	it("fails an in-flight prompt on session:evicted and resubscribes on the next prompt (#695)", async () => {
+		const mock = mockBoundClient();
+		const { agentProxy, recording, sessionId } = await newSession(mock);
+		const subscribesBefore = mock.calls.subscribe.length;
+
+		const promptP = agentProxy.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+		await flush();
+		mock.emitThreadStatus(sessionId, true);
+		mock.emitSessionEvicted(sessionId);
+
+		expect(String(await rejectionOf(promptP))).toMatch(/took over this thread/);
+		const texts = recording.notifications
+			.filter((n) => n.update.sessionUpdate === "agent_message_chunk")
+			.map((n) => (n.update as { content: { text: string } }).content.text);
+		expect(texts.some((t) => t.includes("took over this thread"))).toBe(true);
+		expect(mock.calls.subscribe.length).toBe(subscribesBefore);
+
+		const nextP = agentProxy.prompt({ sessionId, prompt: [{ type: "text", text: "again" }] });
+		await flush();
+		expect(mock.calls.subscribe.slice(subscribesBefore)).toEqual([sessionId]);
+		mock.emitThreadStatus(sessionId, true);
+		mock.emitThreadStatus(sessionId, false);
+		expect((await nextP).stopReason).toBe("end_turn");
+
+		// A later prompt with no new eviction does not resubscribe again.
+		const thirdP = agentProxy.prompt({ sessionId, prompt: [{ type: "text", text: "third" }] });
+		await flush();
+		expect(mock.calls.subscribe.length).toBe(subscribesBefore + 1);
+		mock.emitThreadStatus(sessionId, true);
+		mock.emitThreadStatus(sessionId, false);
+		await thirdP;
+	});
 });
 
 describe("BoundAcpAgent.cancel", () => {

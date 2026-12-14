@@ -986,6 +986,12 @@ export interface BoundClientEvents {
 	"workspace:thread_bound": (event: { type: string; thread_id: string }) => void;
 	/** A thread's workspace binding went away (unbound, rebound, or thread deleted). */
 	"workspace:thread_unbound": (event: { type: string; thread_id: string }) => void;
+	/**
+	 * The daemon dropped this connection's subscription to `thread_id` (#695):
+	 * a newer tool-bearing session with the same satellite ref took over the
+	 * thread. No further live frames for that thread reach this connection.
+	 */
+	"session:evicted": (event: { type: string; thread_id: string; reason: string }) => void;
 	/** The daemon's terminal sessions (#613): a `terminal:list` reply or a list change. */
 	"terminal:sessions": (event: { type: string; sessions: TerminalSessionInfo[] }) => void;
 	/** A `terminal:create` succeeded; `request_id` echoes the request. */

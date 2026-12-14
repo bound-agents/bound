@@ -1281,8 +1281,7 @@ describe("websocket real-server protocol", () => {
 		const got = await c.waitFor((f) => f.type === "aux:completed", "aux:completed");
 		expect((got.data as Frame).aux_thread_id).toBe("aux-2");
 	});
-
-	it("replays in-flight foreground aux:started to a client that subscribes mid-run", async () => {
+	it("replays in-flight foreground and background aux:started to a client that subscribes mid-run", async () => {
 		seedThread(srv.db, "thread-aux-replay");
 		srv.eventBus.emit("aux:started", {
 			thread_id: "aux-fg",
@@ -1311,21 +1310,36 @@ describe("websocket real-server protocol", () => {
 
 		const c = await connect();
 		c.send({ type: "thread:subscribe", thread_id: "thread-aux-replay" });
-		const got = await c.waitFor((f) => f.type === "aux:started", "replayed aux:started");
-		expect(got.data).toEqual({
-			thread_id: "aux-fg",
-			parent_thread_id: "thread-aux-replay",
-			agent_name: "implementer",
-			call_id: "call-fg",
-		});
+		await c.waitFor((f) => f.type === "background:count", "subscribe seed");
 		await Bun.sleep(40);
-		expect(c.frames.filter((f) => f.type === "aux:started")).toHaveLength(1);
+		// Both in-flight modes replay (#352 foreground, #694 background); the
+		// completed errand does not.
+		expect(c.frames.filter((f) => f.type === "aux:started").map((f) => f.data)).toEqual([
+			{
+				thread_id: "aux-fg",
+				parent_thread_id: "thread-aux-replay",
+				agent_name: "implementer",
+				call_id: "call-fg",
+			},
+			{
+				thread_id: "aux-bg",
+				parent_thread_id: "thread-aux-replay",
+				agent_name: "scout",
+				call_id: "call-bg",
+				background: true,
+			},
+		]);
 
-		// Once the foreground errand completes, a later subscriber gets no replay.
+		// Once both errands complete, a later subscriber gets no replay.
 		srv.eventBus.emit("aux:completed", {
 			thread_id: "aux-fg",
 			parent_thread_id: "thread-aux-replay",
 			call_id: "call-fg",
+		});
+		srv.eventBus.emit("aux:completed", {
+			thread_id: "aux-bg",
+			parent_thread_id: "thread-aux-replay",
+			call_id: "call-bg",
 		});
 		const late = await connect();
 		late.send({ type: "thread:subscribe", thread_id: "thread-aux-replay" });
