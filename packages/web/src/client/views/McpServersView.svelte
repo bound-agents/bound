@@ -984,7 +984,6 @@
 		{:else if allServers.length === 0}
 			<div class="state">
 				<p>No MCP servers connected anywhere in the cluster.</p>
-				<p class="state-hint">Add a server to connect it on every host.</p>
 			</div>
 		{:else}
 			<div class="server-list">
@@ -1445,7 +1444,7 @@
 								name="headerValue"
 								type="password"
 								aria-label="Header value"
-								placeholder={editing?.has_headers ? "Stored — leave blank to keep" : "Bearer …"}
+								placeholder={editing?.has_headers ? undefined : "Bearer …"}
 								autocomplete="new-password"
 								bind:value={row.value}
 							/>
@@ -1624,10 +1623,6 @@
 		padding: 48px 0;
 		text-align: center;
 		color: var(--ink-3);
-	}
-
-	.state-hint {
-		font-size: 12px;
 	}
 
 	.server-list {
@@ -2238,3 +2233,4 @@
 		resize: vertical;
 	}
 </style>
+x
