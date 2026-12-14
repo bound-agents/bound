@@ -1444,7 +1444,7 @@
 								name="headerValue"
 								type="password"
 								aria-label="Header value"
-								placeholder={editing?.has_headers ? undefined : "Bearer …"}
+								placeholder={editing?.has_headers ? "Stored — leave blank to keep" : "Bearer …"}
 								autocomplete="new-password"
 								bind:value={row.value}
 							/>
