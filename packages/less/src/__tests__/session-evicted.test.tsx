@@ -68,22 +68,43 @@ describe("App session:evicted (#695)", () => {
 		};
 	}
 
+	// Throw on timeout so a stalled step names itself instead of surfacing as a
+	// later assertion. The deadline tolerates loaded macOS runners.
+	async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5000) {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (predicate()) return;
+			await tick(40);
+		}
+		throw new Error(`timed out waiting for ${what}`);
+	}
+
 	async function waitForFrame(
 		r: { lastFrame: () => string | undefined },
 		predicate: (frame: string) => boolean,
+		timeoutMs = 5000,
 	): Promise<string> {
-		const deadline = Date.now() + 3000;
+		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
 			const frame = r.lastFrame() ?? "";
 			if (predicate(frame)) return frame;
 			await tick(40);
 		}
-		return r.lastFrame() ?? "";
+		throw new Error(`timed out waiting for frame; last frame:\n${r.lastFrame() ?? ""}`);
 	}
+
+	// App registers its session:evicted listener in an effect. Emitting before
+	// that effect runs drops the event: no banner, no evicted flag, and the
+	// later "x" lands in the prompt instead of dismissing anything.
+	const waitForEvictionListener = () =>
+		waitUntil(
+			() => (listeners.get("session:evicted")?.length ?? 0) > 0,
+			"the session:evicted listener",
+		);
 
 	it("/attach on the evicted thread resubscribes and clears the banner", async () => {
 		const r = renderApp([{ id: "thread-123", title: "Current" }]);
-		await tick();
+		await waitForEvictionListener();
 		const subscribe = r.client.subscribe as unknown as { mock: { calls: unknown[][] } };
 		const before = subscribe.mock.calls.length;
 		emit("session:evicted", {
@@ -92,6 +113,8 @@ describe("App session:evicted (#695)", () => {
 			reason: "superseded_by_new_tool_session",
 		});
 		await waitForFrame(r, (f) => f.includes("another boundless session"));
+		// Let the banner's useInput effect attach before pressing x.
+		await tick(40);
 
 		// A banner captures input until dismissed with x; then run /attach. The
 		// banner text names /attach, so wait for the input to settle instead.
@@ -117,11 +140,11 @@ describe("App session:evicted (#695)", () => {
 		await waitForFrame(r, (f) => !f.includes("Select Thread"));
 		expect(subscribe.mock.calls.slice(before)).toEqual([["thread-123"]]);
 		r.unmount();
-	});
+	}, 30_000);
 
 	it("/attach on the current thread without an eviction does not resubscribe", async () => {
 		const r = renderApp([{ id: "thread-123", title: "Current" }]);
-		await tick();
+		await waitForEvictionListener();
 		const subscribe = r.client.subscribe as unknown as { mock: { calls: unknown[][] } };
 		const before = subscribe.mock.calls.length;
 		r.stdin.write("/attach");
@@ -133,29 +156,25 @@ describe("App session:evicted (#695)", () => {
 		await waitForFrame(r, (f) => !f.includes("Select Thread"));
 		expect(subscribe.mock.calls.length).toBe(before);
 		r.unmount();
-	});
+	}, 30_000);
 
 	it("surfaces an eviction of the viewed thread with a recovery hint", async () => {
-		const { lastFrame, unmount } = renderApp();
-		await tick();
-		expect(listeners.get("session:evicted")?.length ?? 0).toBeGreaterThan(0);
+		const r = renderApp();
+		await waitForEvictionListener();
 
 		emit("session:evicted", {
 			type: "session:evicted",
 			thread_id: "thread-123",
 			reason: "superseded_by_new_tool_session",
 		});
-		await tick();
-
-		const frame = lastFrame() ?? "";
-		expect(frame).toContain("another boundless session");
+		const frame = await waitForFrame(r, (f) => f.includes("another boundless session"));
 		expect(frame).toContain("/attach");
-		unmount();
-	});
+		r.unmount();
+	}, 15_000);
 
 	it("ignores an eviction for a different thread", async () => {
 		const { lastFrame, unmount } = renderApp();
-		await tick();
+		await waitForEvictionListener();
 		emit("session:evicted", {
 			type: "session:evicted",
 			thread_id: "other-thread",
@@ -164,5 +183,5 @@ describe("App session:evicted (#695)", () => {
 		await tick();
 		expect(lastFrame() ?? "").not.toContain("another boundless session");
 		unmount();
-	});
+	}, 15_000);
 });
