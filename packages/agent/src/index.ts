@@ -158,7 +158,7 @@ export type {
 export { RelayProcessor } from "./relay-processor";
 export { routeRelayRequest, serializeRelayTraceCarrier } from "./relay-router";
 export { getRelayAttemptInfo, relayHostRouteKey } from "./relay-stream$";
-export { Scheduler } from "./scheduler";
+export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";

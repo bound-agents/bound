@@ -118,7 +118,7 @@ const MAX_BACKGROUND_AUX_TIMEOUT_ATTEMPTS = 2;
  * Client tools advertised by the WS sessions subscribed to a thread, the
  * connection that owns them, and the session's system-prompt addition.
  */
-function resolveThreadClientTools(
+export function resolveThreadClientTools(
 	wsRegistry: ClientToolResolver | undefined,
 	threadId: string,
 ): {

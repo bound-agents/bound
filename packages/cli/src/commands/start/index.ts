@@ -1026,7 +1026,13 @@ async function bootNode(
 	}
 	const { schedulerHandle } = agentLoopFactory
 		? timeStep(appContext.logger, "scheduler", () =>
-				initScheduler(appContext, agentLoopFactory, modelRouter, serverResult.platformMcpRegistry),
+				initScheduler(
+					appContext,
+					agentLoopFactory,
+					modelRouter,
+					serverResult.platformMcpRegistry,
+					serverResult.webServer?.wsRegistry,
+				),
 			)
 		: { schedulerHandle: null };
 	stack.defer(() => schedulerHandle?.stop());

@@ -1026,10 +1026,26 @@ interface SchedulerConfig {
 	 * for a thread. Returns undefined for threads not bound to a connector.
 	 */
 	platformInstructionsResolver?: (threadId: string) => string | undefined;
+	/**
+	 * Optional resolver for the client tools (boundless_*) a workspace-bound
+	 * firing thread's session advertises, the local connection holding them
+	 * (undefined when the session lives on another host, so calls relay there),
+	 * and the session's prompt additions (#697). Consulted only for threads with
+	 * a workspace binding.
+	 */
+	clientToolResolver?: (threadId: string) => SchedulerClientToolResolution;
 	/** Override deferred retry backoff (default 5000ms). Useful for tests. */
 	retryBackoffMs?: number;
 	/** Override base poll interval for getEffectivePollInterval (default 5000ms). Useful for tests. */
 	basePollIntervalMs?: number;
+}
+
+/** Client-tool surface of a workspace session, as resolved for one thread (#697). */
+export interface SchedulerClientToolResolution {
+	clientTools: AgentLoopConfig["clientTools"];
+	connectionId: string | undefined;
+	systemPromptAddition: string | undefined;
+	frozenSessionPrompt: string | undefined;
 }
 
 export class Scheduler {
@@ -2399,6 +2415,31 @@ export class Scheduler {
 				// Inject connector-authored instructions for connector-bound threads
 				if (this.config.platformInstructionsResolver) {
 					loopConfig.platformInstructions = this.config.platformInstructionsResolver(threadId);
+				}
+
+				// #697: a workspace-bound firing gets the session's client tools, the
+				// same resolution the interactive message path performs. The firing
+				// host is not pinned to the workspace host: with no local connection
+				// the tools resolve from synced session rows or the workspace
+				// advertisement and their calls relay to the session host.
+				if (
+					this.config.clientToolResolver &&
+					(taskWorkspace !== null || findThreadWorkspaceBinding(this.ctx.db, threadId) !== null)
+				) {
+					const session = this.config.clientToolResolver(threadId);
+					if (session.clientTools && session.clientTools.size > 0) {
+						loopConfig.clientTools = session.clientTools;
+						loopConfig.connectionId = session.connectionId;
+					}
+					if (session.systemPromptAddition !== undefined) {
+						// Keep the task's own errand instructions alongside the session's.
+						loopConfig.systemPromptAddition = loopConfig.systemPromptAddition
+							? `${loopConfig.systemPromptAddition}\n\n${session.systemPromptAddition}`
+							: session.systemPromptAddition;
+					}
+					if (session.frozenSessionPrompt !== undefined) {
+						loopConfig.frozenSessionPrompt = session.frozenSessionPrompt;
+					}
 				}
 
 				const agentLoop = this.agentLoopFactory(loopConfig);

@@ -1,10 +1,12 @@
 /** Scheduler subsystem: heartbeat/consolidation seeding and scheduler start. */
 
 import {
+	type ClientToolResolver,
 	generateThreadTitle,
 	registerAdvisoryEventDelivery,
 	resolveModel,
 	Scheduler,
+	type SchedulerClientToolResolution,
 	seedConsolidation,
 	seedHeartbeat,
 } from "@bound/agent";
@@ -18,7 +20,7 @@ import {
 import { formatError } from "@bound/shared";
 import type { AgentLoopFactory } from "./agent-factory.js";
 import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
-import { createRemotePlatformRequest } from "./server.js";
+import { createRemotePlatformRequest, resolveThreadClientTools } from "./server.js";
 
 export interface SchedulerResult {
 	schedulerHandle: ReturnType<Scheduler["start"]> | null;
@@ -47,6 +49,7 @@ export interface SchedulerResult {
 		generateTitle?: (threadId: string) => Promise<void>;
 		platformToolResolver?: (threadId: string) => PlatformRegisteredTool[];
 		platformInstructionsResolver?: (threadId: string) => string | undefined;
+		clientToolResolver?: (threadId: string) => SchedulerClientToolResolution;
 	} | null;
 }
 
@@ -55,6 +58,8 @@ export function initScheduler(
 	agentLoopFactory: AgentLoopFactory,
 	modelRouter: ModelRouter | null,
 	platformMcpRegistry?: PlatformMcpRegistry | null,
+	/** WS connection registry; workspace-bound task firings resolve session client tools through it (#697). */
+	wsRegistry?: ClientToolResolver | null,
 ): SchedulerResult {
 	try {
 		seedHeartbeat(appContext.db, appContext.siteId);
@@ -129,6 +134,9 @@ export function initScheduler(
 			platformInstructionsResolver: platformMcpRegistry
 				? (threadId: string) => platformMcpRegistry.getInstructionsForThread(threadId)
 				: undefined,
+			clientToolResolver: wsRegistry
+				? (threadId: string) => resolveThreadClientTools(wsRegistry, threadId)
+				: undefined,
 		};
 
 		const scheduler = new Scheduler(appContext, agentLoopFactory, {
@@ -136,6 +144,7 @@ export function initScheduler(
 			generateTitle: resolvers.generateTitle,
 			platformToolResolver: resolvers.platformToolResolver,
 			platformInstructionsResolver: resolvers.platformInstructionsResolver,
+			clientToolResolver: resolvers.clientToolResolver,
 		});
 		schedulerHandle = scheduler.start(30_000);
 		appContext.logger.info("[scheduler] Scheduler started (30s poll interval)");

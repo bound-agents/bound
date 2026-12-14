@@ -373,6 +373,36 @@ describe("initScheduler — platform resolver closures and scheduler-start catch
 		expect(instructions).toBeUndefined();
 	});
 
+	it("resolves workspace client tools through the WS registry (#697)", () => {
+		const tools = new Map([
+			[
+				"boundless_read",
+				{
+					type: "function" as const,
+					function: { name: "boundless_read", description: "read", parameters: {} },
+				},
+			],
+		]);
+		const wsRegistry = {
+			getClientToolsForThread: () => tools,
+			getConnectionForTool: (_t: string, name: string) =>
+				name === "boundless_read" ? "conn-1" : undefined,
+			getSystemPromptAdditionForThread: () => "session prompt",
+			getFrozenSessionPromptForThread: () => "frozen",
+		};
+		const withoutRegistry = initScheduler(appContext, makeAgentLoopFactory(), null, null);
+		withoutRegistry.schedulerHandle?.stop();
+		expect(withoutRegistry.resolvers?.clientToolResolver).toBeUndefined();
+
+		const result = initScheduler(appContext, makeAgentLoopFactory(), null, null, wsRegistry);
+		schedulerHandle = result.schedulerHandle;
+		const resolved = result.resolvers?.clientToolResolver?.(crypto.randomUUID());
+		expect([...(resolved?.clientTools?.keys() ?? [])]).toEqual(["boundless_read"]);
+		expect(resolved?.connectionId).toBe("conn-1");
+		expect(resolved?.systemPromptAddition).toBe("session prompt");
+		expect(resolved?.frozenSessionPrompt).toBe("frozen");
+	});
+
 	it("swallows a scheduler-start failure via connector:event registration throw (225-227)", () => {
 		// The main try block ends with registerConnectorEventDelivery, which registers
 		// a `connector:event` listener on the event bus (scheduler.ts 223). Poison

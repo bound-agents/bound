@@ -191,7 +191,7 @@ Bind a thread to the workspace by scheduling a task with the `task` tool's `work
 task action=schedule delay=now workspace=bound task_description="Run git status and bun test packages/core"
 ```
 
-`workspace` takes `name` (any host serving that name) or `name@host` (only the session on that host). The loop can run on a different host than the workspace.
+`workspace` takes `name` (any host serving that name) or `name@host` (only the session on that host). The loop can run on a different host than the workspace. Every firing of the task gets the workspace session's `boundless_*` tools from its first turn; when the loop runs on another host, its tool calls relay to the workspace host.
 
 Each bound thread gets its own git worktree at `<repo>/.worktrees/ws-<thread-id>`, so concurrent threads on one workspace never see each other's uncommitted changes. Set `--worktree-dir` to keep worktrees elsewhere, and add `.worktrees/` to the repository's `.gitignore`. The sandbox policy matches the terminal client, with writes confined to the thread's worktree and temporary directories.
 
