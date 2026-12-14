@@ -61,7 +61,7 @@ export function isModelRouteUnavailableError(error: unknown): boolean {
  * look. It never implies a per-request override exists, and keeps disabled
  * retention with another route as a valid choice.
  */
-export const MODEL_ROUTE_RETENTION_GUIDANCE =
+const MODEL_ROUTE_RETENTION_GUIDANCE =
 	"this route's account cannot serve the model under its effective data-retention policy; " +
 	"review the data-retention setting on that account or project, or keep retention disabled " +
 	"and use another route for this model";

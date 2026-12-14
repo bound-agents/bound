@@ -407,15 +407,18 @@ describe("runSupervisor interrupted-swap recovery (#635)", () => {
 		);
 
 	beforeEach(() => {
-		binDir = join(dir, "bin");
+		// These tests inject platform "linux" against the real filesystem, so the
+		// supervisor takes the bin directory with posix rules; forward slashes keep
+		// that dirname correct on a Windows runner, which accepts either separator.
+		binDir = `${dir.replaceAll("\\", "/")}/bin`;
 		mkdirSync(binDir);
-		execPath = join(binDir, "bound");
+		execPath = `${binDir}/bound`;
 		binPaths = { ...paths, execPath, scriptPath: null };
 		setMode("exit:0");
 	});
 
 	it("restores the previous binaries from .prev before spawning the daemon", async () => {
-		const ctl = join(binDir, "boundctl");
+		const ctl = `${binDir}/boundctl`;
 		// Interrupted after bound was swapped but before boundctl.
 		writeFileSync(execPath, "new-bound");
 		writeFileSync(`${execPath}.prev`, "old-bound");

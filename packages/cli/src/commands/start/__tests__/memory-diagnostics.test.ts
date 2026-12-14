@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { existsSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	type MemoryDiagnosticsDeps,
 	type MemorySample,
@@ -153,5 +156,33 @@ describe("startMemoryDiagnostics", () => {
 		const sample = infos.find((fields) => fields?.event === "memory_sample");
 		expect(Number(sample?.rss_mb)).toBeGreaterThan(0);
 		expect(Number(sample?.object_count)).toBeGreaterThan(0);
+	});
+
+	it("real default deps write a requested heap snapshot and consume the request", () => {
+		const dir = mkdtempSync(join(tmpdir(), "bound-heap-"));
+		try {
+			const snapDir = join(dir, "snaps");
+			const infos: Array<Record<string, unknown> | undefined> = [];
+			const handle = startMemoryDiagnostics(
+				{
+					intervalMs: 60_000,
+					logSamples: false,
+					snapshotDir: snapDir,
+					snapshotRssThresholdBytes: null,
+				},
+				{ info: (_msg, fields) => infos.push(fields as Record<string, unknown>), warn: () => {} },
+			);
+			expect(existsSync(snapDir)).toBe(true);
+			writeFileSync(join(snapDir, SNAPSHOT_REQUEST_FILE), "");
+			handle.tick();
+			handle.stop();
+			expect(existsSync(join(snapDir, SNAPSHOT_REQUEST_FILE))).toBe(false);
+			const written = readdirSync(snapDir).filter((name) => name.endsWith(".heapsnapshot"));
+			expect(written).toHaveLength(1);
+			expect(statSync(join(snapDir, written[0] as string)).size).toBeGreaterThan(0);
+			expect(infos.some((fields) => fields?.event === "heap_snapshot")).toBe(true);
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
 	});
 });
