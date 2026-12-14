@@ -547,6 +547,14 @@ export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql:
 		table: "messages",
 		sql: `CREATE INDEX IF NOT EXISTS idx_messages_mcp_tool_calls ON messages(created_at) WHERE role = 'tool_call' AND deleted = 0 AND instr(content, '"subcommand"') > 0`,
 	},
+	{
+		// #682: MCP calls made through bms_bash are recorded as
+		// metadata.mcp_calls on the tool_result row. countMcpToolCalls repeats
+		// this predicate verbatim so its shell-call scan reads only those rows.
+		name: "idx_messages_mcp_shell_calls",
+		table: "messages",
+		sql: `CREATE INDEX IF NOT EXISTS idx_messages_mcp_shell_calls ON messages(created_at) WHERE role = 'tool_result' AND deleted = 0 AND instr(metadata, '"mcp_calls"') > 0`,
+	},
 ];
 
 /** Row count (by `max(rowid)`) at or above which a missing deferred index is built after boot. */

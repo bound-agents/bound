@@ -95,7 +95,9 @@ Restarting Bound applies the change too.
 2. Find the configured server.
 3. Confirm that it shows a connected status and the expected tools.
 
-Expand a server to see each tool's call count across the cluster's history. Counts refresh each
+Expand a server to see each tool's call count across the cluster's history. Counts include calls
+the agent makes through `bms_bash` (one per tool call, even when a single command runs several); a
+help listing is not a call. Shell calls made before this release are not counted. Counts refresh each
 time the server is expanded, not on the page's background poll. Each tool row also
 has an on/off switch: turning a tool off hides it from the agent's listing and refuses calls to it
 on every host, for both host-local servers and cluster-registered servers. Turning it back on

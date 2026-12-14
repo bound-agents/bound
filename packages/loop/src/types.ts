@@ -1,5 +1,5 @@
 import type { ContentBlock, ToolDefinition } from "@bound/llm";
-import type { McpAppBinding, WsStreamChunk } from "@bound/shared";
+import type { McpAppBinding, McpCallRecord, WsStreamChunk } from "@bound/shared";
 import type { Context } from "@opentelemetry/api";
 
 export type BuiltInToolResult = string | ContentBlock[];
@@ -228,6 +228,11 @@ export interface ToolExecutionResult {
 	exitCode: number;
 	durationMs?: number;
 	mcpApp?: McpAppBinding;
+	/**
+	 * MCP dispatches a shell command made (#682). Persisted as
+	 * `metadata.mcp_calls` on the tool_result row for the per-tool call counts.
+	 */
+	mcpCalls?: McpCallRecord[];
 	/**
 	 * True when this result is the PLACEHOLDER for a tool that deferred (#76).
 	 * The persistence layer stamps `metadata.background` on the row so the

@@ -30,6 +30,8 @@ import { capToolResultContent, type Logger, type TypedEventEmitter } from "@boun
 interface BackgroundToolOutcome {
 	content: string;
 	exitCode: number;
+	/** Metadata merged onto the placeholder row on delivery (e.g. `mcp_calls`, #682). */
+	metadata?: Record<string, unknown>;
 }
 
 export interface BackgroundToolStart {
@@ -235,7 +237,7 @@ export class BackgroundToolManager {
 		if (job.settled) return;
 		job.settled = true;
 		this.jobs.delete(job.id);
-		this.deliver(job, content, outcome.exitCode !== 0);
+		this.deliver(job, content, outcome.exitCode !== 0, outcome.metadata);
 	}
 
 	private async waitForPlaceholder(job: Job): Promise<void> {
@@ -253,7 +255,12 @@ export class BackgroundToolManager {
 		}
 	}
 
-	private deliver(job: Job, content: string, isError: boolean): void {
+	private deliver(
+		job: Job,
+		content: string,
+		isError: boolean,
+		metadata?: Record<string, unknown>,
+	): void {
 		const state = findBackgroundPlaceholderDeliveryState(this.deps.db, job.threadId, job.callId);
 		if (state?.delivered) return;
 		try {
@@ -265,6 +272,7 @@ export class BackgroundToolManager {
 				isError,
 				this.deps.siteId,
 				this.deps.eventBus,
+				metadata,
 			);
 			// resolveDeferredToolResult only enqueues the wake; re-drive an idle
 			// thread the same way background aux delivery does (#220).

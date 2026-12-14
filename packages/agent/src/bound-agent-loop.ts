@@ -50,7 +50,13 @@ import {
 	traceLoopWait,
 } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
-import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
+import type {
+	ClientToolPayload,
+	ContextDebugInfo,
+	EventMap,
+	McpCallRecord,
+	RelayConfig,
+} from "@bound/shared";
 import {
 	appendToolDuration,
 	capToolResultContent,
@@ -386,6 +392,8 @@ type ToolDispatchResult =
 			content: string;
 			exitCode: number;
 			mcpApp?: McpAppBinding;
+			/** MCP dispatches a shell command made (#682), stamped as `metadata.mcp_calls`. */
+			mcpCalls?: McpCallRecord[];
 			metadata?: Record<string, unknown>;
 	  }
 	| RelayToolCallRequest
@@ -2971,6 +2979,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			let resultContent = "";
 			let exitCode = 0;
 			let mcpAppBinding: McpAppBinding | undefined;
+			let mcpCallRecords: McpCallRecord[] | undefined;
 			let deferredPlaceholder = false;
 			let toolMetadata: Record<string, unknown> | undefined;
 			const toolStartTime = Date.now();
@@ -3009,6 +3018,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				for (;;) {
 					if ("outboxEntryId" in dispatchResult) {
 						const relayRequest = dispatchResult;
+						// A retry re-dispatches; keep the latest attempt's record so one
+						// shell command counts its MCP calls once (#682).
+						mcpCallRecords = (relayRequest as { mcpCalls?: McpCallRecord[] }).mcpCalls;
 						const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
 						let waitResult: RelayWaitResult;
 						try {
@@ -3095,6 +3107,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					resultContent = dispatchResult.content;
 					exitCode = dispatchResult.exitCode;
 					mcpAppBinding = dispatchResult.mcpApp;
+					mcpCallRecords = dispatchResult.mcpCalls;
 					toolMetadata = dispatchResult.metadata;
 					break;
 				}
@@ -3114,6 +3127,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					exitCode,
 					durationMs: toolDurationMs,
 					mcpApp: mcpAppBinding,
+					mcpCalls: mcpCallRecords,
 					deferred: deferredPlaceholder || undefined,
 					metadata: toolMetadata,
 				},
@@ -3216,6 +3230,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// peer's LWW replay before its aux/background stamp has replicated.
 			const metadata: Record<string, unknown> = { ...result.metadata };
 			if (result.mcpApp) metadata.mcp_app = result.mcpApp;
+			if (result.mcpCalls && result.mcpCalls.length > 0) metadata.mcp_calls = result.mcpCalls;
 			if (result.deferred) metadata.background = true;
 			const toolResultMsgId = insertThreadMessage(
 				this.ctx.db,
@@ -4064,8 +4079,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						args.cwd,
 						signal,
 					);
+					// MCP dispatches the command made (#682) land on the row with the result.
+					const mcpCalls = (sandboxResult as { mcpCalls?: McpCallRecord[] }).mcpCalls;
+					const metadata = mcpCalls && mcpCalls.length > 0 ? { mcp_calls: mcpCalls } : undefined;
 					if (isRelayRequest(sandboxResult)) {
-						return this.awaitBackgroundRelay(sandboxResult, toolCall, signal);
+						const relayed = await this.awaitBackgroundRelay(sandboxResult, toolCall, signal);
+						return metadata ? { ...relayed, metadata } : relayed;
 					}
 					return {
 						content: buildCommandOutput(
@@ -4074,6 +4093,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							sandboxResult.exitCode,
 						),
 						exitCode: sandboxResult.exitCode,
+						...(metadata ? { metadata } : {}),
 					};
 				},
 			});
@@ -4230,6 +4250,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					content: string;
 					exitCode: number;
 					mcpApp?: McpAppBinding;
+					mcpCalls?: McpCallRecord[];
 					metadata?: Record<string, unknown>;
 				};
 
@@ -4322,8 +4343,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						// onto the result. Carry it through so it lands on the persisted
 						// tool_result row's metadata.
 						{
-							const mcpApp = (sandboxResult as { mcpApp?: McpAppBinding }).mcpApp;
-							if (mcpApp) result.mcpApp = mcpApp;
+							const lifted = sandboxResult as {
+								mcpApp?: McpAppBinding;
+								mcpCalls?: McpCallRecord[];
+							};
+							if (lifted.mcpApp) result.mcpApp = lifted.mcpApp;
+							// MCP dispatches the command made (#682), for the call counts.
+							if (lifted.mcpCalls) result.mcpCalls = lifted.mcpCalls;
 						}
 						break;
 					}

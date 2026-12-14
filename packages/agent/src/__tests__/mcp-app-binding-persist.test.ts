@@ -227,10 +227,15 @@ describe("MCP App binding persisted to tool_result metadata", () => {
 					taskId?: string;
 					relayRequest?: unknown;
 					mcpApp?: unknown;
+					mcpCalls?: unknown[];
 				} = { threadId: "test-thread", taskId: undefined };
 				const result = await loopContextStorage.run(store, () => run(cmd));
-				if (store.mcpApp) {
-					return { ...(result as object), mcpApp: store.mcpApp };
+				if (store.mcpApp || store.mcpCalls) {
+					return {
+						...(result as object),
+						...(store.mcpApp ? { mcpApp: store.mcpApp } : {}),
+						...(store.mcpCalls ? { mcpCalls: store.mcpCalls } : {}),
+					};
 				}
 				return result;
 			},
@@ -293,5 +298,28 @@ describe("MCP App binding persisted to tool_result metadata", () => {
 
 		const meta = readMessageMetadata(db, (row as { id: string }).id);
 		expect(meta?.mcp_app).toBeUndefined();
+		// #682: the shell-dispatched call is still recorded for the call counts.
+		expect(meta?.mcp_calls).toEqual([{ server: "github", tool: "list_issues" }]);
+	});
+
+	it("records no mcp_calls for a help listing (#682)", async () => {
+		const backend = new ScriptedLLMBackend();
+		backend.toolThenText("call-3", "github --help", "done");
+
+		const loop = new MainAgentLoop(makeCtx(db), sandbox, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			toolRegistry: BASH_REGISTRY,
+		});
+		await loop.run();
+
+		const row = db
+			.query(
+				"SELECT id FROM messages WHERE thread_id = ? AND role = 'tool_result' ORDER BY created_at ASC LIMIT 1",
+			)
+			.get(threadId) as { id: string } | null;
+		expect(row).not.toBeNull();
+		const meta = readMessageMetadata(db, (row as { id: string }).id);
+		expect(meta?.mcp_calls).toBeUndefined();
 	});
 });

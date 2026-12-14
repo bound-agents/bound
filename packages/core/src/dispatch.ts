@@ -209,6 +209,8 @@ export function resolveDeferredToolResult(
 	isError: boolean,
 	siteId: string,
 	eventBus?: TypedEventEmitter,
+	/** Metadata merged onto the row with the result (e.g. `mcp_calls`, #682). */
+	extraMetadata?: Record<string, unknown>,
 ): void {
 	const row = db
 		.prepare(
@@ -227,7 +229,7 @@ export function resolveDeferredToolResult(
 		// having been present (#220: a placeholder that missed its stamp must
 		// still be resolvable). Any sibling metadata is preserved.
 		const { background: _wasBackground, ...rest } = readMessageMetadata(db, row.id) ?? {};
-		const remaining = JSON.stringify({ ...rest, background_delivered: true });
+		const remaining = JSON.stringify({ ...rest, ...extraMetadata, background_delivered: true });
 
 		updateRow(
 			db,

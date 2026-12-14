@@ -124,6 +124,20 @@ function getToolUiResourceUri(tool: Tool): string | undefined {
 }
 
 /**
+ * Record one MCP tool dispatch on the loop-context store (#682). The exec
+ * wrapper lifts the list onto the shell result and the agent loop persists it
+ * as `metadata.mcp_calls` on the tool_result row, which the per-tool call
+ * counts read. Called only on paths that actually send a call; help listings,
+ * disabled tools, and unknown subcommands never record.
+ */
+function recordMcpCall(server: string, tool: string): void {
+	const store = loopContextStorage.getStore();
+	if (!store) return;
+	if (!store.mcpCalls) store.mcpCalls = [];
+	store.mcpCalls.push({ server, tool });
+}
+
+/**
  * Format a single resource_link as a structured text annotation.
  *
  * MCP `resource_link` items point at a resource without inlining bytes, so
@@ -679,6 +693,7 @@ export async function generateMCPCommands(
 					}
 				}
 
+				recordMcpCall(serverName, subcommand);
 				try {
 					const result = await currentClient.callTool(
 						subcommand,
@@ -1107,6 +1122,7 @@ export function generateRemoteMCPProxyCommands(
 				if (routed.path === "error") {
 					throw new Error(`Failed to relay tool call to ${targetHost.host_name}: ${routed.reason}`);
 				}
+				if (!isHelpRequest) recordMcpCall(serverName, subcommand);
 
 				// Resolve target host's annotations for the dispatched subcommand
 				// so the agent retry policy can consult them. Maps MCP-spec wire

@@ -37,6 +37,7 @@ describe("deferred schema indexes (#620)", () => {
 			"idx_messages_created_host",
 			"idx_messages_live_user_thread",
 			"idx_messages_mcp_tool_calls",
+			"idx_messages_mcp_shell_calls",
 		]);
 	});
 

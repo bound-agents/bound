@@ -1,4 +1,4 @@
-export type { McpAppBinding } from "@bound/shared";
+export type { McpAppBinding, McpCallRecord } from "@bound/shared";
 export {
 	type ClusterFsResult,
 	createClusterFs,

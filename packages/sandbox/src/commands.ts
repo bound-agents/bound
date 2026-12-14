@@ -1,6 +1,6 @@
 import type Database from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Logger, McpAppBinding, TypedEventEmitter } from "@bound/shared";
+import type { Logger, McpAppBinding, McpCallRecord, TypedEventEmitter } from "@bound/shared";
 import { formatError } from "@bound/shared";
 import { withCommandTelemetry } from "./telemetry";
 import type { IFileSystem } from "./vfs";
@@ -31,6 +31,12 @@ export const loopContextStorage = new AsyncLocalStorage<{
 	 * `.run()` returns.
 	 */
 	mcpApp?: McpAppBinding;
+	/**
+	 * Side-channel for MCP dispatches (#682): bridge command handlers push one
+	 * entry per tool call they actually send, so the agent loop can record
+	 * them on the persisted tool_result row. Help listings never append.
+	 */
+	mcpCalls?: McpCallRecord[];
 }>();
 
 export interface CommandResult {

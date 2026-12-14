@@ -1049,6 +1049,39 @@ describe("MCP Bridge", () => {
 		db.close();
 	});
 
+	// #682: shell-dispatched MCP calls are counted from the records the bridge
+	// leaves on the loop store, one per call it actually sends.
+	it("records one mcpCalls entry per dispatched call and none for help, disabled, or unknown", async () => {
+		const client = makeMockClient(
+			{ name: "github", transport: "http", url: "https://example.invalid/mcp" },
+			[
+				{ name: "issue_read", description: "Read", inputSchema: {} },
+				{ name: "search", description: "Search", inputSchema: {} },
+			] as unknown as Tool[],
+			[],
+			[],
+		);
+		const { commands } = await generateMCPCommands(new Map([["github", client]]));
+		const serverCommand = commands.find((command) => command.name === "github");
+		if (!serverCommand) throw new Error("expected github command");
+		const ctx = createMockCommandContext();
+		const store: { mcpCalls?: Array<{ server: string; tool: string }> } = {};
+		await loopContextStorage.run(store, async () => {
+			await serverCommand.handler({ subcommand: "issue_read" }, ctx);
+			await serverCommand.handler({ subcommand: "issue_read" }, ctx);
+			await serverCommand.handler({ subcommand: "search" }, ctx);
+			await serverCommand.handler({}, ctx);
+			await serverCommand.handler({ subcommand: "help" }, ctx);
+			await serverCommand.handler({ subcommand: "search", help: "" }, ctx);
+			await serverCommand.handler({ subcommand: "nope" }, ctx);
+		});
+		expect(store.mcpCalls).toEqual([
+			{ server: "github", tool: "issue_read" },
+			{ server: "github", tool: "issue_read" },
+			{ server: "github", tool: "search" },
+		]);
+	});
+
 	it("updateHostMCPInfo omits prompts/resources when the server lacks those capabilities", async () => {
 		const siteId = "test-site";
 		const db = await createHostDatabase(siteId);

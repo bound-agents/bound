@@ -346,4 +346,33 @@ describe("background tool dispatch (#384)", () => {
 		);
 		expect(countBackgroundToolCallsByThread(db, threadId)).toBe(0);
 	});
+
+	it("a background bms_bash keeps the MCP dispatches its command made on the resolved row (#682)", async () => {
+		const backend = new ScriptedLLMBackend();
+		backend.toolThenText("call-mcp", { command: "github issue_read", background: true }, "ok");
+		const sandbox = {
+			exec: async () => ({
+				stdout: "issue",
+				stderr: "",
+				exitCode: 0,
+				mcpCalls: [{ server: "github", tool: "issue_read" }],
+			}),
+		};
+		const loop = new MainAgentLoop(makeCtx(db, eventBus), sandbox, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			toolRegistry: REGISTRY,
+			backgroundTools: manager,
+		});
+		await loop.run();
+		await manager.whenIdle();
+		const row = db
+			.query(
+				"SELECT metadata FROM messages WHERE thread_id = ? AND tool_name = ? AND role = 'tool_result' AND deleted = 0",
+			)
+			.get(threadId, "call-mcp") as { metadata: string } | null;
+		expect(JSON.parse(row?.metadata ?? "{}").mcp_calls).toEqual([
+			{ server: "github", tool: "issue_read" },
+		]);
+	});
 });

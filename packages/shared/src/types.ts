@@ -1650,6 +1650,17 @@ export interface McpAppBinding {
 	input?: Record<string, unknown>;
 }
 
+/**
+ * One MCP tool dispatch made by a shell command (#682). MCP bridge command
+ * handlers record one entry per dispatched call on the loop-context store; the
+ * agent loop stamps the list onto the persisted tool_result row as
+ * `metadata.mcp_calls`, which the per-tool call counts read.
+ */
+export interface McpCallRecord {
+	server: string;
+	tool: string;
+}
+
 /** Minimal shape for commands displayed in the agent's orientation block. */
 export interface CommandRegistryEntry {
 	readonly name: string;

@@ -34,6 +34,7 @@ import {
 	diffWorkspace,
 	loopContextStorage,
 	type McpAppBinding,
+	type McpCallRecord,
 	persistWorkspaceChanges,
 } from "@bound/sandbox";
 import {
@@ -338,16 +339,25 @@ export function createAgentLoopFactory(
 							taskId: store.taskId,
 							relayRequest: undefined as unknown | undefined,
 							mcpApp: undefined as McpAppBinding | undefined,
+							mcpCalls: undefined as McpCallRecord[] | undefined,
 						};
 						const result = await loopContextStorage.run(loopStore, () => runCommand(cmd, opts));
+						// MCP dispatches the command made (#682) ride on every return shape,
+						// relay requests included, so the loop can stamp them on the row.
+						const mcpCalls =
+							loopStore.mcpCalls && loopStore.mcpCalls.length > 0 ? loopStore.mcpCalls : undefined;
 						if (loopStore.relayRequest && isRelayRequest(loopStore.relayRequest)) {
 							const req = loopStore.relayRequest;
 							loopStore.relayRequest = undefined;
 							// The agent loop detects the relay request by shape (isRelayRequest).
-							return req as unknown as SandboxExecResult;
+							return (mcpCalls ? { ...req, mcpCalls } : req) as unknown as SandboxExecResult;
 						}
-						if (loopStore.mcpApp) {
-							return { ...result, mcpApp: loopStore.mcpApp } as SandboxExecResult;
+						if (loopStore.mcpApp || mcpCalls) {
+							return {
+								...result,
+								...(loopStore.mcpApp ? { mcpApp: loopStore.mcpApp } : {}),
+								...(mcpCalls ? { mcpCalls } : {}),
+							} as SandboxExecResult;
 						}
 						return result;
 					}
