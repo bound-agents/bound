@@ -75,6 +75,7 @@ import {
 } from "./mcp.js";
 import { createMcpOAuthWiring } from "./mcp-oauth-wiring.js";
 import { createMcpConnectRetry } from "./mcp-retry.js";
+import { resolveMemoryDiagnosticsConfig, startMemoryDiagnostics } from "./memory-diagnostics.js";
 import { createOAuthCallbackRelayWiring, createOAuthProvidersWiring } from "./oauth-providers.js";
 import { createSyncReconnectAction } from "./operator-actions.js";
 import { timePhase, timeStep } from "./phase-timing.js";
@@ -245,6 +246,16 @@ async function bootNode(
 	// onto every subsequently-traced span (issue #152). initTelemetry ran at Phase 0
 	// before the site ID existed, so its span processor started empty.
 	setTelemetrySiteId(appContext.siteId);
+
+	// Opt-in memory sampling and heap snapshots (#662); off unless env enables it.
+	const memoryDiagnosticsConfig = resolveMemoryDiagnosticsConfig(process.env);
+	if (memoryDiagnosticsConfig) {
+		const memoryDiagnostics = startMemoryDiagnostics(
+			memoryDiagnosticsConfig,
+			createLogger("@bound/cli", "memory"),
+		);
+		stack.defer(() => memoryDiagnostics.stop());
+	}
 
 	// Phase 1b: Vault key ring (#493, R-CS8/R-CS9/R-CS31) — before any sync or web
 	// listener opens. Throws (startup fails closed) on a corrupted vault.key, or

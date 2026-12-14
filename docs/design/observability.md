@@ -157,6 +157,15 @@ When `boundless` runs with `OTEL_ENABLED=1` against the same OTLP collector as `
 
 `@bound/shared` configures Pino (`packages/shared/src/logger.ts`) with a `traceMixin` that injects `trace_id`, `span_id`, and `trace_flags` from `trace.getActiveSpan()` onto every log record emitted inside an active recording or non-recording span.
 
+## Memory diagnostics (opt-in)
+
+`packages/cli/src/commands/start/memory-diagnostics.ts` (#662) is off unless the daemon environment enables it:
+
+- `BOUND_MEMORY_LOG_MS=<ms>` logs one `memory_sample` line per interval: RSS, `heapUsed`/`heapTotal`, `external`, `arrayBuffers` (`process.memoryUsage()`), JSC heap size, extra memory, and object count (`bun:jsc` `heapStats()`), plus the running RSS peak and trough.
+- `BOUND_HEAP_SNAPSHOT_DIR=<dir>` writes V8-format `Bun.generateHeapSnapshot("v8")` files into `<dir>` when `<dir>/snapshot.request` appears (the file is consumed) and, with `BOUND_HEAP_SNAPSHOT_RSS_MB=<mb>`, once per upward crossing of that RSS threshold. Without `BOUND_MEMORY_LOG_MS` it polls every 5 s.
+
+On macOS, RSS is a residency figure: pages the kernel compresses or swaps leave RSS without being freed. Compare `vmmap --summary <pid>` "Physical footprint" (and its peak) against RSS before attributing an RSS swing to allocation. Service daemons only see these variables when installed with `bound service install --env KEY`.
+
 ## Key exports
 
 - **`@bound/shared`:** `initTelemetry`, `setTelemetrySiteId`, `shutdownTelemetry`, `TelemetryOptions`, `meter`, `counter`, `histogram`, `upDownCounter`, `SITE_ID_ATTR`, `SiteIdSpanProcessor`, `createScopedTraceCollector`, `serializeReadableSpan`, `extractTraceContext`, `injectTraceContext`, `reExportSpans`, `setTraceExporter`, `getTraceExporter`, `SerializedSpan`, `SerializedLink`
