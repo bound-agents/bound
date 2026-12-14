@@ -462,6 +462,89 @@ describe("runYardProgram — compound effects", () => {
 	});
 });
 
+// #686: a rejected program must name WHERE it went wrong — the program line
+// for constructor/runtime throws, the child index for all()/sequence(), the
+// first failing JSON path — without dumping payloads.
+describe("runYardProgram — failure locations", () => {
+	const failure = async (program: string, host: YardHost = fakeHost()): Promise<string> => {
+		try {
+			await runYardProgram({ program, host });
+		} catch (err) {
+			return (err as Error).message;
+		}
+		throw new Error("program unexpectedly succeeded");
+	};
+
+	it("describes a yielded non-effect", async () => {
+		const message = await failure("function* main() { yield all([]).then }");
+		expect(message).toContain(
+			"Yard effect validation failed: yielded value is undefined, not a branded effect",
+		);
+	});
+
+	it("names a generator iterator passed to all() with its index and program line", async () => {
+		const message = await failure(
+			"function* main() {\n  const x = 1;\n  yield all([1].map(function* () { return x }))\n}",
+		);
+		expect(message).toContain("all() child [0] is a generator iterator");
+		expect(message).toMatch(/at program line 3, column \d+/);
+	});
+
+	it("names the index and look-alike kind for sequence()", async () => {
+		const message = await failure(
+			'function* main() { yield sequence([tool("t"), { kind: "tool", name: "t" }]) }',
+		);
+		expect(message).toContain('sequence() child [1] is a plain object with kind "tool"');
+		expect(message).toMatch(/at program line 1, column \d+/);
+	});
+
+	it("reports the first failing JSON path of the return value", async () => {
+		const message = await failure("function* main() { return [{ titles: [undefined] }] }");
+		expect(message).toStartWith("Yard result validation failed:");
+		expect(message).toContain("found undefined at $[0].titles[0]");
+	});
+
+	it("identifies a bad return after completed effects as result validation, not a tool failure", async () => {
+		const message = await failure(
+			'function* main() { const a = yield tool("t"); const b = yield tool("t"); return { pages: [a, b, undefined] } }',
+			fakeHost({ dispatchTool: async () => "page" }),
+		);
+		expect(message).toStartWith("Yard result validation failed after 2 completed effects:");
+		expect(message).toContain("$.pages[2]");
+	});
+
+	it("still omits undefined object properties from the return value", async () => {
+		const out = await runYardProgram({
+			program: "function* main() { return { a: undefined, b: [1, { c: undefined }] } }",
+			host: fakeHost(),
+		});
+		expect(out.result).toEqual({ b: [1, {}] });
+	});
+
+	it("reports the JSON path and line for constructor args", async () => {
+		const message = await failure(
+			'function* main() {\n  yield tool("t", { opts: { "odd key": [() => 1] } })\n}',
+		);
+		expect(message).toContain(
+			'tool() args must be JSON-compatible: found function at $.opts["odd key"][0]',
+		);
+		expect(message).toMatch(/at program line 2, column \d+/);
+	});
+
+	it("locates runtime errors in the program", async () => {
+		const message = await failure("function* main() {\n  const x = null;\n  return x.y;\n}");
+		expect(message).toMatch(/at program line 3, column \d+/);
+	});
+
+	it("does not dump payload values", async () => {
+		const message = await failure(
+			'function* main() { return [{ secret: "s3cr3t-value", f: () => 1 }] }',
+		);
+		expect(message).toContain("found function at $[0].f");
+		expect(message).not.toContain("s3cr3t");
+	});
+});
+
 describe("runYardProgram — aux sugar", () => {
 	it("aux() constructs a tool effect targeting the aux tool", async () => {
 		const calls: Array<{ name: string; args: unknown }> = [];

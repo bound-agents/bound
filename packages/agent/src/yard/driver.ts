@@ -374,27 +374,55 @@ const BOOTSTRAP_SOURCE = `(() => {
 		return value;
 	};
 
-	const assertJsonCompatible = (value, what) => {
+	// First JSON-incompatible value as { kind, path segments }, or null. Path
+	// segments accumulate on a shared stack and render only on failure, so the
+	// happy path over large payloads stays allocation-free. Messages name the
+	// kind and path, never the value: payloads can carry secrets.
+	const jsonViolation = (value, segs) => {
 		const t = typeof value;
-		if (value === null || t === "boolean" || t === "string") return;
-		if (t === "number") {
-			if (!isFinite(value)) throw new Error(what + " must be JSON-compatible (non-finite number)");
-			return;
-		}
+		if (value === null || t === "boolean" || t === "string") return null;
+		if (t === "number") return isFinite(value) ? null : "non-finite number";
 		if (Array.isArray(value)) {
-			for (let i = 0; i < value.length; i++) assertJsonCompatible(value[i], what);
-			return;
+			for (let i = 0; i < value.length; i++) {
+				segs.push(i);
+				const found = jsonViolation(value[i], segs);
+				if (found !== null) return found;
+				segs.pop();
+			}
+			return null;
 		}
 		if (t === "object") {
 			for (const key of Object.keys(value)) {
 				// JSON.stringify (and detach()) drop undefined-valued properties, so
-				// they are not a compatibility hazard on objects.
+				// they are not a compatibility hazard on objects. An undefined ARRAY
+				// element is (it would silently become null).
 				if (value[key] === undefined) continue;
-				assertJsonCompatible(value[key], what);
+				segs.push(key);
+				const found = jsonViolation(value[key], segs);
+				if (found !== null) return found;
+				segs.pop();
 			}
-			return;
+			return null;
 		}
-		throw new Error(what + " must be JSON-compatible (found " + t + ")");
+		return t;
+	};
+	const jsonPathOf = (segs) => {
+		let out = "$";
+		for (const s of segs) {
+			if (typeof s === "number") out += "[" + s + "]";
+			else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s)) out += "." + s;
+			else out += "[" + JSON.stringify(s) + "]";
+		}
+		return out;
+	};
+	const jsonCompatibilityError = (value, what) => {
+		const segs = [];
+		const kind = jsonViolation(value, segs);
+		return kind === null ? null : what + " must be JSON-compatible: found " + kind + " at " + jsonPathOf(segs);
+	};
+	const assertJsonCompatible = (value, what) => {
+		const message = jsonCompatibilityError(value, what);
+		if (message !== null) throw new Error(message);
 	};
 
 	const brand = (payload) => {
@@ -537,12 +565,41 @@ const BOOTSTRAP_SOURCE = `(() => {
 		return toolCtor("aux", Object.assign({ action: "invoke", name: name, instructions: instructions }, extra));
 	};
 
+	// Name what a rejected non-effect actually is, without dumping it. The
+	// commonest mistake is mapping over function* callbacks, which hands
+	// all()/sequence() generator iterators instead of effects.
+	const isGeneratorIterator = (value) =>
+		value !== null &&
+		typeof value === "object" &&
+		typeof value.next === "function" &&
+		typeof value.throw === "function" &&
+		typeof value.return === "function";
+	const describeNonEffect = (value) => {
+		if (value === undefined) return "undefined";
+		if (value === null) return "null";
+		if (typeof value === "function") return "a function";
+		if (typeof value !== "object") return "a " + typeof value;
+		if (isGeneratorIterator(value)) return "a generator iterator";
+		if (Array.isArray(value)) return "an array";
+		if (typeof value.kind === "string") return "a plain object with kind " + JSON.stringify(value.kind.slice(0, 40));
+		return "a plain object";
+	};
+	const nonEffectHint = (value) =>
+		isGeneratorIterator(value)
+			? " (calling a function* returns a generator, not an effect: delegate with yield*, or build effects in a plain function)"
+			: "";
+
 	const validateChildren = (effects, ctor) => {
-		if (!Array.isArray(effects)) throw new TypeError(ctor + " requires an array of effects");
-		for (const e of effects) {
+		if (!Array.isArray(effects)) {
+			throw new TypeError(ctor + " requires an array of effects (got " + describeNonEffect(effects) + ")");
+		}
+		for (let i = 0; i < effects.length; i++) {
+			const e = effects[i];
 			if (!isEffect(e)) {
 				throw new TypeError(
-					ctor + " accepts only branded effects created by tool()/infer()/decide()/aux()/all()/sequence()",
+					ctor + " child [" + i + "] is " + describeNonEffect(e) + "; " + ctor +
+						" accepts only branded effects created by tool()/infer()/decide()/aux()/all()/sequence()" +
+						nonEffectHint(e),
 				);
 			}
 		}
@@ -589,7 +646,9 @@ const BOOTSTRAP_SOURCE = `(() => {
 	const serializeEffect = (value) => {
 		if (!isEffect(value)) {
 			throw new Error(
-				"yielded value is not a branded effect — construct effects with tool()/infer()/decide()/aux()/all()/sequence()",
+				"yielded value is " + describeNonEffect(value) +
+					", not a branded effect — construct effects with tool()/infer()/decide()/aux()/all()/sequence()" +
+					nonEffectHint(value),
 			);
 		}
 		if (value.kind === "tool") return { kind: "tool", name: value.name, args: value.args };
@@ -604,13 +663,23 @@ const BOOTSTRAP_SOURCE = `(() => {
 		throw new Error("unknown effect kind: " + value.kind);
 	};
 
+	// Validation failures of the yielded effect or the final return value come
+	// back as typed replies, not throws, so the host can tell them apart from
+	// errors raised by program code (which carry a program line).
 	const advance = (r) => {
 		if (r.done) {
 			const result = r.value === undefined ? null : r.value;
-			assertJsonCompatible(result, "return value");
+			const invalid = jsonCompatibilityError(result, "return value");
+			if (invalid !== null) return JSON.stringify({ done: true, invalid: "result", message: invalid });
 			return JSON.stringify({ done: true, result: result });
 		}
-		return JSON.stringify({ done: false, effect: serializeEffect(r.value) });
+		let effect;
+		try {
+			effect = serializeEffect(r.value);
+		} catch (e) {
+			return JSON.stringify({ done: false, invalid: "effect", message: e.message });
+		}
+		return JSON.stringify({ done: false, effect: effect });
 	};
 
 	let gen = null;
@@ -653,6 +722,26 @@ const BOOTSTRAP_SOURCE = `(() => {
 function errorMessage(err: unknown): string {
 	if (err instanceof Error) return err.message;
 	return String(err);
+}
+
+/** Innermost stack frame inside the program source (the bootstrap is a separate file). */
+const PROGRAM_FRAME = /yard-program\.js:(\d+):(\d+)/;
+
+/**
+ * Host-facing message for an error the guest threw: an effect failure the
+ * program let escape is named as such; anything else carries the innermost
+ * program line and column when the stack has one.
+ */
+function describeGuestError(dumped: unknown, stage: string): string {
+	const record =
+		dumped !== null && typeof dumped === "object" ? (dumped as Record<string, unknown>) : null;
+	const message = record && "message" in record ? String(record.message) : String(dumped);
+	if (record?.name === "YardEffectError") {
+		return `Yard effect failed and the program did not catch it: ${message}`;
+	}
+	const frame = typeof record?.stack === "string" ? PROGRAM_FRAME.exec(record.stack) : null;
+	const where = frame ? ` (at program line ${frame[1]}, column ${frame[2]})` : "";
+	return `Yard ${stage} failed: ${message}${where}`;
 }
 
 /**
@@ -855,6 +944,9 @@ interface StepReply {
 	done: boolean;
 	result?: JsonValue;
 	effect?: unknown;
+	/** Set when the yielded effect or the return value failed guest-side validation. */
+	invalid?: "effect" | "result";
+	message?: string;
 }
 
 /**
@@ -908,11 +1000,7 @@ export async function runYardProgram(options: RunYardProgramOptions): Promise<Ya
 		if ("error" in result) {
 			const dumped: unknown = vm.dump(result.error);
 			result.error.dispose();
-			const message =
-				dumped !== null && typeof dumped === "object" && "message" in dumped
-					? String((dumped as { message: unknown }).message)
-					: String(dumped);
-			throw new Error(`Yard ${stage} failed: ${message}`);
+			throw new Error(describeGuestError(dumped, stage));
 		}
 		return result.value;
 	};
@@ -968,14 +1056,36 @@ export async function runYardProgram(options: RunYardProgramOptions): Promise<Ya
 		);
 		programResult.dispose();
 
+		// Top-level effects that dispatched and resumed the program, so a bad
+		// return after expensive work reads as result validation, not a tool error.
+		let completedEffects = 0;
+		const rejectInvalid = (r: StepReply): void => {
+			if (r.invalid === "effect") {
+				throw new Error(`Yard effect validation failed: ${r.message}`);
+			}
+			if (r.invalid === "result") {
+				const after =
+					completedEffects > 0
+						? ` after ${completedEffects} completed effect${completedEffects === 1 ? "" : "s"}`
+						: "";
+				throw new Error(`Yard result validation failed${after}: ${r.message}`);
+			}
+		};
+
 		let reply = callStep(
 			"start",
 			options.input === undefined ? undefined : JSON.stringify(options.input),
-			"start",
+			"program",
 		);
+		rejectInvalid(reply);
 
 		while (!reply.done) {
-			const payload = validateEffectPayload(reply.effect);
+			let payload: YardEffectPayload;
+			try {
+				payload = validateEffectPayload(reply.effect);
+			} catch (err) {
+				throw new Error(`Yard effect validation failed: ${errorMessage(err)}`);
+			}
 			let op: "next" | "throw";
 			let json: string;
 			try {
@@ -986,6 +1096,7 @@ export async function runYardProgram(options: RunYardProgramOptions): Promise<Ya
 				}
 				op = "next";
 				json = serialized;
+				completedEffects += 1;
 			} catch (err) {
 				// A fatal dispatch error ends the run host-side; it is never
 				// handed to the guest, so no try/catch can keep the program going.
@@ -993,7 +1104,8 @@ export async function runYardProgram(options: RunYardProgramOptions): Promise<Ya
 				op = "throw";
 				json = JSON.stringify({ message: errorMessage(err), name: "YardEffectError" });
 			}
-			reply = callStep(op, json, "step");
+			reply = callStep(op, json, "program");
+			rejectInvalid(reply);
 		}
 
 		usage.elapsed_ms = Date.now() - startedAt;
