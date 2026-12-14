@@ -173,7 +173,7 @@
 		{/snippet}
 	</SectionHeader>
 
-	<p class="blurb">Synced across all hosts. Changes take effect on the next turn.</p>
+	<p class="blurb">Changes take effect on the next turn.</p>
 
 	<div class="agent-name">
 		<label class="name-label" for="agent-name-input">Main-agent name</label>
@@ -225,7 +225,7 @@
 			class="editor mono"
 			bind:value={persona}
 			spellcheck="false"
-			placeholder="No persona set. Write the system voice here."></textarea>
+			placeholder="No persona set."></textarea>
 
 		<div class="footer">
 			<span class="count tnum" class:over={overCap}>

@@ -85,7 +85,7 @@ function render(): void {
 
 	const list = el("ul", { className: "tb-list" });
 	if (tasks.length === 0) {
-		list.append(el("li", { className: "tb-empty", textContent: "No tasks yet — add one below." }));
+		list.append(el("li", { className: "tb-empty", textContent: "No tasks yet." }));
 	}
 	tasks.forEach((task, index) => {
 		const checkbox = el("input", { type: "checkbox", checked: task.done });
