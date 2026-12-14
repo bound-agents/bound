@@ -120,7 +120,7 @@ To support arbitrarily long threads without silent amnesia, the **Context Telesc
 
 1. **Stored sources:** Immutable/LWW rows in `messages` (soft-deleted excluded) and offloaded tool outputs in `files` (`/home/user/.tool-results/<callId>.txt`). Assembly never mutates DB rows.
 2. **Presented detail:** `systemPrompt` (provider `system` parameter) plus `messages` (containing zero `system`-role entries per [invariant #19](../invariants.md#19-the-system-role-is-forbidden-in-the-messages-table)).
-3. **Lossy projections:** Stage 7 middle-tier action folds (`tool-cycle-fold.ts`), warm-path `tool_result` stubs (`warm-compaction.ts`), purge stubs, Stage 5b capability placeholders, and rolling `threads.summary`.
+3. **Lossy projections:** Stage 7 middle-tier action folds (`tool-cycle-fold.ts`), warm-path `tool_result` stubs (`warm-compaction.ts`), purge stubs, Stage 5b capability placeholders, and rolling `threads.summary`. The middle digest is sized by a chars/4 line estimate, then the rendered digest is tiktoken-verified; when dense content makes that estimate undercount, `tieredHistoryTruncation` bisects over group-start cut points (~log2(groups) renders) rather than dropping one group per re-render. `packages/agent/scripts/context-assembly-bench.ts` benchmarks cold vs warm assembly on a seeded long thread.
 4. **Exact recovery:** Paged read-only SQL routes (`query` with `json_quote(substr(content, 1, 4000))`, JSON-decoded to preserve tabs/newlines inside TSV framing) embedded in every fold, stub, load-cap notice, and ancient marker — or `[Tool result unavailable: ...]` when an offloaded `files` row was deleted or never persisted.
 
 ### Cold Pipeline Stages

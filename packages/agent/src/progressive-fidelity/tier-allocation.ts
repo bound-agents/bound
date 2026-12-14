@@ -390,10 +390,21 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 				keepFromIdx++;
 			}
 
-			// Render, then verify the RENDERED digest still fits; drop the oldest
-			// group and retry otherwise. Bounded by the number of groups.
-			while (allFolded.length - keepFromIdx >= MIN_MIDDLE_LINES) {
-				const kept = allFolded.slice(keepFromIdx);
+			// Render, then verify the RENDERED digest still fits. The chars/4 line
+			// estimate above can undercount dense content badly (identifiers,
+			// numbers, paths tokenize near 1 token per 2-3 chars), so the first
+			// candidate may overflow. Shrinking one group at a time re-encoded the
+			// whole multi-KB digest per step — hundreds of full tiktoken passes on a
+			// long thread (#677: ~40 s cold AND warm, since each candidate's bytes
+			// are distinct). Rendered size shrinks as the kept suffix shrinks, so
+			// bisect over the candidate group starts for the largest suffix that
+			// fits: ~log2(groups) renders instead of O(groups).
+			const candidates: number[] = [];
+			for (let idx = keepFromIdx; allFolded.length - idx >= MIN_MIDDLE_LINES; idx++) {
+				if (allFolded[idx].groupStart) candidates.push(idx);
+			}
+			const renderAt = (fromIdx: number) => {
+				const kept = allFolded.slice(fromIdx);
 				const start = kept[0].sourceStart;
 				const skipped = listSkippedIndices(historyMessages, start, middleZoneEnd).length;
 				const content = buildMiddleDigest(
@@ -404,18 +415,39 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 					sourceIds,
 				);
 				const tokens = countContentTokens(content);
-				if (tokens <= remainingBudgetForMiddle) {
-					middleSliceStart = start;
-					middleFolded = middleZoneEnd - start;
-					middleSkipped = skipped;
-					middleTokens = tokens;
-					middleDigestContent = content;
-					break;
+				return { start, skipped, content, tokens, fits: tokens <= remainingBudgetForMiddle };
+			};
+			let chosen: ReturnType<typeof renderAt> | undefined;
+			if (candidates.length > 0) {
+				const first = renderAt(candidates[0]);
+				if (first.fits) {
+					chosen = first;
+				} else {
+					// Invariant: candidates[lo] does not fit; search (lo, hi].
+					let lo = 0;
+					let hi = candidates.length - 1;
+					const last = hi > lo ? renderAt(candidates[hi]) : undefined;
+					if (last?.fits) {
+						chosen = last;
+						while (hi - lo > 1) {
+							const mid = (lo + hi) >> 1;
+							const r = renderAt(candidates[mid]);
+							if (r.fits) {
+								hi = mid;
+								chosen = r;
+							} else {
+								lo = mid;
+							}
+						}
+					}
 				}
-				keepFromIdx++;
-				while (keepFromIdx < allFolded.length && !allFolded[keepFromIdx].groupStart) {
-					keepFromIdx++;
-				}
+			}
+			if (chosen) {
+				middleSliceStart = chosen.start;
+				middleFolded = middleZoneEnd - chosen.start;
+				middleSkipped = chosen.skipped;
+				middleTokens = chosen.tokens;
+				middleDigestContent = chosen.content;
 			}
 		}
 		if (middleFolded === 0) exceptions.push("middle-below-min-lines");

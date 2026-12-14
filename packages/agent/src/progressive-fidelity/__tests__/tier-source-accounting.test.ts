@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { LLMMessage } from "@bound/llm";
-import { countContentTokens } from "@bound/shared";
+import { __tokenCacheStats, countContentTokens } from "@bound/shared";
 import fc from "fast-check";
 import {
 	formatSourceLocator,
@@ -126,6 +126,50 @@ describe("#481 tier boundary agrees with the selected folded suffix", () => {
 			middleBudget,
 		);
 		expect(r.tierTokens.middle).toBe(countContentTokens(String(r.middleDigestMsg?.content)));
+	});
+});
+
+/** High-entropy text: tokenizes far denser than the chars/4 fold estimate. */
+function noisy(seed: number, words: number): string {
+	let s = seed;
+	const out: string[] = [];
+	for (let i = 0; i < words; i++) {
+		s = (s * 1103515245 + 12345) & 0x7fffffff;
+		out.push(s.toString(36));
+	}
+	return out.join(" ");
+}
+
+describe("#677 middle digest render cost", () => {
+	it("re-renders the digest a logarithmic number of times when chars/4 underestimates", () => {
+		const salt = Math.floor(Math.random() * 1e9);
+		const historyMessages: LLMMessage[] = [user("kick off")];
+		for (let g = 0; g < 600; g++) {
+			historyMessages.push(user(noisy(salt + g, 60)));
+			historyMessages.push(assistant(noisy(salt + g + 7, 60)));
+		}
+		historyMessages.push(user("final question"));
+		historyMessages.push(assistant("final answer"));
+
+		let digestEncodes = 0;
+		const stats = __tokenCacheStats();
+		stats.setEncodeObserver((text) => {
+			if (text.startsWith("[Compressed history:")) digestEncodes++;
+		});
+		let r: ReturnType<typeof tieredHistoryTruncation>;
+		try {
+			r = tieredHistoryTruncation({ historyMessages, historyBudget: 40_000, threadId: "t" });
+		} finally {
+			stats.setEncodeObserver(undefined);
+		}
+		expect(r.middleFolded).toBeGreaterThan(0);
+		// The rendered digest still fits the remaining middle budget exactly.
+		const remaining = Math.min(Math.floor(40_000 * 0.3), Math.max(0, 40_000 - r.tierTokens.recent));
+		expect(r.tierTokens.middle).toBe(countContentTokens(String(r.middleDigestMsg?.content)));
+		expect(r.tierTokens.middle).toBeLessThanOrEqual(remaining);
+		// ~1,200 candidate groups: a linear drop-one-and-retry loop re-encodes the
+		// whole digest hundreds of times; a bisection needs ~log2(n) + 1.
+		expect(digestEncodes).toBeLessThanOrEqual(14);
 	});
 });
 
