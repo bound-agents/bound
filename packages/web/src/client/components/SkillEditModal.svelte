@@ -98,12 +98,7 @@
 		<div class="modal-body">
 			<div class="form-group">
 				<label for="edit-desc">Description</label>
-				<input
-					id="edit-desc"
-					bind:this={descInput}
-					type="text"
-					bind:value={description}
-				/>
+				<input id="edit-desc" bind:this={descInput} type="text" bind:value={description} />
 				<span class="char-count" class:over={description.length > MAX_DESCRIPTION_LENGTH}>
 					{description.length}/{MAX_DESCRIPTION_LENGTH}
 				</span>
