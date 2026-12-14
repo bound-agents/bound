@@ -52,6 +52,12 @@ export interface ServiceCommandDeps {
 	sleep?: (ms: number) => Promise<void>;
 	/** Windows: resolves bound-service.exe (defaults to the embedded/sibling lookup). */
 	serviceHelperPath?: (paths: ServicePaths) => string | null;
+	/**
+	 * Windows: creates the service data/logs dirs. Tests that mock `win32` on a
+	 * POSIX host inject this, since `path.win32` turns their tmpdir into a
+	 * backslash-named relative path that a real mkdir would create in the cwd.
+	 */
+	serviceMkdir?: (path: string) => void;
 }
 
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
@@ -77,6 +83,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 		user: deps.user,
 		sleep: deps.sleep,
 		helperPath: deps.serviceHelperPath,
+		mkdir: deps.serviceMkdir,
 	});
 	if (!selected.ok) {
 		deps.io.error(selected.error);

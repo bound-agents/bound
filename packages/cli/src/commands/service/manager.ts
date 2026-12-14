@@ -137,6 +137,8 @@ export function selectServiceManager(
 		sleep?: (ms: number) => Promise<void>;
 		/** Windows: resolves bound-service.exe; defaults to {@link resolveServiceHelperPath}. */
 		helperPath?: (paths: ServicePaths) => string | null;
+		/** Windows: creates the service data/logs dirs; defaults to a recursive mkdirSync. */
+		mkdir?: (path: string) => void;
 	} = {},
 ): Result<ServiceManager, string> {
 	const ctx = (): ManagerContext => ({
@@ -156,6 +158,7 @@ export function selectServiceManager(
 			return ok(
 				createWindowsScmManager({
 					...base,
+					...(opts.mkdir ? { mkdir: opts.mkdir } : {}),
 					// Null when no helper exists; install() then refuses before touching SCM (#616).
 					helperPath:
 						opts.helperPath ??

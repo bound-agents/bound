@@ -507,7 +507,13 @@ describe("Windows SCM", () => {
 		// A real helper file: install refuses before touching SCM when none exists (#616).
 		const helper = join(root, "bound-service.exe");
 		writeFileSync(helper, "MZ");
-		return deps("win32", runner, { execPath: WIN_EXEC, serviceHelperPath: () => helper, ...o });
+		// No real mkdir: win32.join turns the POSIX tmpdir into a backslash-named relative path.
+		return deps("win32", runner, {
+			execPath: WIN_EXEC,
+			serviceHelperPath: () => helper,
+			serviceMkdir: () => {},
+			...o,
+		});
 	};
 	const qc = (exec: string, cfg = configDir) => ({
 		stdout: `        BINARY_PATH_NAME   : "C:\\Bound\\bound-service.exe" --exec "${exec}" --config-dir "${cfg}"\n`,
