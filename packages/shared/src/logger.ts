@@ -29,6 +29,16 @@ function traceMixin(): Record<string, unknown> {
 	return { trace_id: ctx.traceId, span_id: ctx.spanId, trace_flags: ctx.traceFlags };
 }
 
+/**
+ * Directory the daemon's structured log rotates in: `<cwd>/logs`, holding
+ * `bound.log` and its rotated generations `bound.log.1` … `bound.log.N`. The
+ * `log_search` relay kind and the `logs` tool read this directory on the host
+ * that owns it, so a service host's private data dir stays private.
+ */
+export function resolveLogDir(): string {
+	return join(process.cwd(), "logs");
+}
+
 function getRootLogger(): pino.Logger {
 	if (rootLogger) return rootLogger;
 
@@ -39,7 +49,7 @@ function getRootLogger(): pino.Logger {
 		return rootLogger;
 	}
 
-	const logDir = join(process.cwd(), "logs");
+	const logDir = resolveLogDir();
 	mkdirSync(logDir, { recursive: true });
 	const logFile = join(logDir, "bound.log");
 

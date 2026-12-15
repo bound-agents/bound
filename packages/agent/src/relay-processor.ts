@@ -66,6 +66,7 @@ import {
 	inferenceRequestPayloadSchema,
 	injectTraceContext,
 	intakePayloadSchema,
+	logSearchRequestPayloadSchema,
 	mcpAppProxyPayloadSchema,
 	mcpAuthHandoffPayloadSchema,
 	notifyWakeupPayloadSchema,
@@ -83,7 +84,9 @@ import {
 	RELAY_KIND_REGISTRY,
 	RESOURCE_READ_ENVELOPE_MARKER,
 	type RelayRequestKind,
+	resolveLogDir,
 	routeHealthRequestPayloadSchema,
+	searchLogDir,
 } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { type Attributes, context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -491,6 +494,7 @@ export class RelayProcessor {
 		mcp_auth_handoff: (entry) => this.handleMcpAuthHandoff(entry),
 		mcp_app_proxy: (entry) => this.handleMcpAppProxy(entry),
 		route_health: (entry) => this.handleRouteHealth(entry),
+		log_search: (entry) => this.handleLogSearch(entry),
 		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
 		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
 		oauth_provider_request: (entry) => this.handleOAuthProviderRequest(entry),
@@ -1493,6 +1497,43 @@ export class RelayProcessor {
 		const routes = this.modelRouter?.getRouteHealthSnapshot() ?? [];
 		const result: ResultPayload = {
 			stdout: JSON.stringify({ routes }),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
+
+	/** Directory `log_search` reads; defaults to the daemon's own `<cwd>/logs`. */
+	private logDir: string | null = null;
+
+	/** Point `log_search` at another log directory (tests, non-default layouts). */
+	setLogDir(dir: string): void {
+		this.logDir = dir;
+	}
+
+	/**
+	 * Answer a peer's `log_search` request (#738) by searching THIS host's own
+	 * `bound.log*`, current and rotated. The daemon reads its log dir itself, so a
+	 * Windows service host whose data dir is private to the service account still
+	 * answers. Read-only and bounded by {@link searchLogDir}; the capped match set
+	 * rides the `platform_request` result envelope (JSON in `stdout`).
+	 */
+	private async handleLogSearch(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(logSearchRequestPayloadSchema, entry.payload, entry.kind);
+		if (!payloadResult.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${payloadResult.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		const answer = await searchLogDir(this.logDir ?? resolveLogDir(), payloadResult.value);
+		const result: ResultPayload = {
+			stdout: JSON.stringify(answer),
 			stderr: "",
 			exit_code: 0,
 			execution_ms: Date.now() - started,

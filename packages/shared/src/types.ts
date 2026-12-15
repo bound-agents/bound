@@ -991,6 +991,12 @@ export const RELAY_KIND_REGISTRY = {
 	// awaiter like platform_request, and the requester bounds the wait.
 	route_health: { dispatch: "async" },
 
+	// `log_search` asks a peer to search ITS OWN `bound.log*` (current and
+	// rotated) for a pattern within an optional time window (#738). Read-only and
+	// bounded: the owner reads its own log dir (which can be private to a service
+	// account) and answers capped matches over the `response:<requestId>` awaiter.
+	log_search: { dispatch: "async" },
+
 	// `oauth_callback_listen` asks a capture host (the machine the operator's
 	// browser runs on) to bind or release a temporary 127.0.0.1:1455 ChatGPT
 	// OAuth callback listener for a web-UI login session owned by the requester

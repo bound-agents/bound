@@ -93,6 +93,10 @@ export interface ToolContext {
 	topologyRole?: import("./topology.js").TopologyRole;
 	/** Hub identity used by the local rollout reconciler; null means unresolved. */
 	rolloutHubSiteId?: string | null;
+	/** `logs` tool: local log dir override (tests); defaults to the daemon's `<cwd>/logs`. */
+	logDir?: string;
+	/** `logs` tool: foreground wait for a peer's `log_search` answer (tests). */
+	logSearchTimeoutMs?: number;
 	/**
 	 * #201: auxiliary-agent namespace. NULL (or undefined) = main agent; a
 	 * non-null value scopes all memory reads/writes to the aux identity's

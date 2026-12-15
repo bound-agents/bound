@@ -9,7 +9,7 @@ Your live tool declarations are the source of truth for which tools exist in thi
 3. **Client workspace tools (`boundless_*`)** — present only while a `boundless` TUI, `--acp`, or `--workspace` session is attached, relayed automatically when the loop runs on another host. They act on the operator's host checkout, not the VFS. The shell tool is named for the client's shell (`boundless_bash`, `boundless_pwsh`, or `boundless_cmd`) and may be absent.
 4. **Platform connector tools and MCP commands** — connectors register `connector` plus platform tools scoped by thread binding (`references/connectors.md`). Connected MCP servers expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
 
-Native set: `advisory`, `archive`, `aux`, `cancel`, `daemon`, `clusterinfo`, `memory`, `model_hint`, `notify`, `purge`, `query`, `show`, `skill`, `task`, `web_fetch`, `web_search`, `yard`.
+Native set: `advisory`, `archive`, `aux`, `cancel`, `daemon`, `clusterinfo`, `logs`, `memory`, `model_hint`, `notify`, `purge`, `query`, `show`, `skill`, `task`, `web_fetch`, `web_search`, `yard`.
 
 Aux exclusions: `aux`, `task`, `cancel`, `notify`.
 
@@ -35,6 +35,10 @@ Runs on a read-only connection. It refuses `change_log`, `durable_work`, raw pag
 Sends a message to another live thread owned by the same user and triggers inference there, routed to the host holding that thread's live client session. By default it waits for the correlated reply (up to `timeout`) and returns early if the target turn errors or aborts; a timeout leaves the message queued. `background: true` returns once the message is queued; use it for nudges and reminders.
 
 It refuses self-targets, cross-user targets, and aux threads with no `AuxAgentLoop` running on this host. A running aux thread receives the message before its next model call and never replies, so delivery there is always background. A `boundless` target with no live session still queues, with a warning that client tools wait for reconnect.
+
+### `logs`
+
+Searches one host's own daemon log (`bound.log` plus rotated `bound.log.N`) by plain text or regex, optionally within a `since`/`until` window on the pino record time (lines without a time are skipped when a window is set). The local host searches in-process; a peer (`host` = host name or site_id) answers over the `log_search` relay kind, so the daemon reads its own log dir even where a sandboxed workspace cannot (a Windows service host's data dir). It is read-only. The most recent `max_lines` matches are kept (default 200, max 2000), lines over 4000 chars are cut, and total output is capped; every omission is counted and marked `truncated`. A directory or file failure is reported as `access denied` or `not found`, never as an empty result. An unknown host fails with the list of known hosts.
 
 ### `archive`
 

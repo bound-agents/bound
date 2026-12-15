@@ -5,6 +5,7 @@ import { createAuxTool } from "./auxiliary.js";
 import { createCancelTool } from "./cancel.js";
 import { createClusterinfoTool } from "./clusterinfo.js";
 import { createDaemonTool } from "./daemon.js";
+import { createLogsTool } from "./logs.js";
 import { createMemoryTool } from "./memory.js";
 import { createModelHintTool } from "./model-hint.js";
 import { createNotifyTool } from "./notify.js";
@@ -31,6 +32,8 @@ export function createAgentTools(ctx: ToolContext): RegisteredTool[] {
 		createClusterinfoTool(ctx),
 		createShowTool(ctx),
 		createDaemonTool(ctx),
+		// Read-only daemon log search on any host (#738)
+		createLogsTool(ctx),
 		// Grouped (Phase 3)
 		createMemoryTool(ctx),
 		createSkillTool(ctx),

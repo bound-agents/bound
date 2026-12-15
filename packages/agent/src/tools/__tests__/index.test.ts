@@ -81,7 +81,7 @@ describe("createAgentTools", () => {
 		expect(uniqueNames.size).toBe(names.length);
 	});
 
-	it("includes all 17 expected tools", () => {
+	it("includes all 18 expected tools", () => {
 		const toolCtx: ToolContext = {
 			db,
 			siteId,
@@ -104,6 +104,7 @@ describe("createAgentTools", () => {
 			"clusterinfo",
 			"show",
 			"daemon",
+			"logs",
 			"memory",
 			"skill",
 			"aux",

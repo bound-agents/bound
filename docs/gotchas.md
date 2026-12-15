@@ -139,6 +139,8 @@ An interrupted install can leave a zero-file `*_patch_hash=*` directory skeleton
 
 `bound service install` (macOS `launchd`, Linux `systemd --user`, and Windows SCM `NT SERVICE\Bound`) does not source `.zshrc`, `.bashrc`, or shell profiles; the service unit sets only `HOME` and install-time `PATH` (or the SCM host environment). Store provider credentials and runtime variables in `<data_dir>/service.env` (`bound service install --env KEY` copies `KEY` from your shell at mode `0600`) rather than in readable unit files. Check both `<init root>/logs/bound.log` (daemon pino log, anchored by the unit's working directory) and `<data_dir>/service.log` (supervisor and service-manager output) when diagnosing service failures.
 
+On a Windows service host the data and log directories belong to the service account, so a `boundless` lowbox session (and often the interactive user) gets "Access is denied" reading `bound.log*`. Use the agent's `logs` tool instead: the daemon that owns the directory runs the search, relayed as `log_search` from any peer. It covers `bound.log*` only, not `service.log`.
+
 ### Stale binaries
 
 Install local builds with `just install`, which runs `bun run build` and atomically renames binaries into `~/.local/bin/` (avoiding in-place `cp` over a mapped inode, which triggers macOS AMFI `SIGKILL` on stale cached pages). Verify `bound --version`, `boundctl --version`, and `boundless --version` when runtime behavior diverges from source: release builds stamp `BOUND_RELEASE_VERSION`, while local builds report `dev` alongside the commit hash and build timestamp.

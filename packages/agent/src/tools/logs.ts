@@ -1,0 +1,166 @@
+import {
+	findHostSiteIdAndNameById,
+	findHostSiteIdByName,
+	listHostSiteIdAndName,
+} from "@bound/core";
+import {
+	formatError,
+	LOG_SEARCH_DEFAULT_MAX_LINES,
+	LOG_SEARCH_MAX_LINES,
+	type LogSearchRequest,
+	type LogSearchResult,
+	logSearchRequestPayloadSchema,
+	logSearchResultSchema,
+	resolveLogDir,
+	searchLogDir,
+} from "@bound/shared";
+import { z } from "zod";
+import { awaitPlatformRequestResponse } from "../relay-await-helpers.js";
+import { routeRelayRequest } from "../relay-router.js";
+import type { RegisteredTool, ToolContext } from "../types.js";
+import { defineToolSchema } from "./tool-schema.js";
+
+/** Foreground wait for a peer's `log_search` answer. */
+const LOG_SEARCH_RELAY_TIMEOUT_MS = 30_000;
+
+const logsSchema = z.object({
+	pattern: z
+		.string()
+		.describe("Text to find in each log line (a JavaScript regular expression when regex is true)"),
+	host: z
+		.string()
+		.optional()
+		.describe("Host name or site_id whose logs to search (default: this host)"),
+	regex: z.boolean().optional().describe("Treat pattern as a regular expression"),
+	ignore_case: z.boolean().optional().describe("Case-insensitive match"),
+	since: z
+		.string()
+		.optional()
+		.describe("ISO 8601 lower bound on the record time; lines without a time are skipped"),
+	until: z
+		.string()
+		.optional()
+		.describe("ISO 8601 upper bound on the record time; lines without a time are skipped"),
+	max_lines: z
+		.number()
+		.int()
+		.optional()
+		.describe(
+			`Most recent matches to return (default ${LOG_SEARCH_DEFAULT_MAX_LINES}, max ${LOG_SEARCH_MAX_LINES})`,
+		),
+});
+
+const DESCRIPTION =
+	"Search a host's own bound daemon log (bound.log and its rotated bound.log.N files) for a pattern, optionally within a time window, and return the most recent matching lines with their record timestamps. Read-only. The target host's daemon runs the search itself, in-process for this host and over the cluster relay for a peer, so it works when the log directory is private to a service account. Output is capped; omitted matches are counted, never dropped silently.";
+
+type HostRef = { site_id: string; host_name: string };
+
+function resolveHost(ctx: ToolContext, host: string | undefined): HostRef | string {
+	if (!host) {
+		return (
+			findHostSiteIdAndNameById(ctx.db, ctx.siteId) ?? {
+				site_id: ctx.siteId,
+				host_name: ctx.siteId,
+			}
+		);
+	}
+	const byId = findHostSiteIdAndNameById(ctx.db, host);
+	if (byId) return byId;
+	const byName = findHostSiteIdByName(ctx.db, host);
+	if (byName) return { site_id: byName.site_id, host_name: host };
+	const known = listHostSiteIdAndName(ctx.db)
+		.map((h) => h.host_name)
+		.sort();
+	return `Error: unknown host "${host}"${known.length ? `; known hosts: ${known.join(", ")}` : ""}`;
+}
+
+async function relaySearch(
+	ctx: ToolContext,
+	targetSiteId: string,
+	req: LogSearchRequest,
+): Promise<LogSearchResult> {
+	const routed = routeRelayRequest(ctx.db, {
+		targetSiteId,
+		sourceSiteId: ctx.siteId,
+		kind: "log_search",
+		payload: JSON.stringify(req),
+		timeoutMs: LOG_SEARCH_RELAY_TIMEOUT_MS,
+		topologyRole: ctx.topologyRole,
+	});
+	if (routed.path === "error") throw new Error(routed.reason);
+	const raw = await awaitPlatformRequestResponse({ db: ctx.db, siteId: ctx.siteId }, routed.id, {
+		deadline: Date.now() + (ctx.logSearchTimeoutMs ?? LOG_SEARCH_RELAY_TIMEOUT_MS),
+		targetSiteId,
+		pollIntervalMs: 100,
+	});
+	const parsed = logSearchResultSchema.safeParse(raw);
+	if (!parsed.success) {
+		throw new Error(`Invalid log_search answer from ${targetSiteId}: ${parsed.error.message}`);
+	}
+	return parsed.data;
+}
+
+function formatLogSearchResult(host: HostRef, result: LogSearchResult): string {
+	const lines: string[] = [];
+	lines.push(`host: ${host.host_name} (${host.site_id})`);
+	lines.push(`log dir: ${result.log_dir}`);
+	if (result.files.length > 0) {
+		lines.push(
+			`files: ${result.files
+				.map((f) => `${f.name} (${f.bytes} bytes${f.error ? `, ${f.error}` : ""})`)
+				.join(", ")}`,
+		);
+	}
+	if (result.error) lines.push(`error: ${result.error}`);
+	lines.push(
+		`matches: ${result.total_matches} total, ${result.matches.length} shown${
+			result.truncated
+				? `, ${result.omitted_matches} older omitted (truncated: ${result.truncated_reason})`
+				: ""
+		}`,
+	);
+	lines.push("");
+	for (const m of result.matches) {
+		const cut = m.line_chars ? ` [line cut from ${m.line_chars} chars]` : "";
+		lines.push(`${m.time ?? "-"} ${m.file}:${m.line} ${m.text}${cut}`);
+	}
+	if (result.truncated) {
+		lines.push("");
+		lines.push(
+			`[truncated: ${result.omitted_matches} older matches omitted; narrow the pattern or time window, or raise max_lines]`,
+		);
+	}
+	return lines.join("\n");
+}
+
+export function createLogsTool(ctx: ToolContext): RegisteredTool {
+	const toolSchema = defineToolSchema("logs", DESCRIPTION, logsSchema);
+	return {
+		kind: "builtin",
+		toolDefinition: toolSchema.definition,
+		readOnly: true,
+		execute: async (raw: Record<string, unknown>): Promise<string> => {
+			const parsed = toolSchema.safeParse(raw);
+			if (!parsed.ok) return parsed.error;
+			const { host, ...rest } = parsed.value;
+			const request = logSearchRequestPayloadSchema.safeParse(rest);
+			if (!request.success) {
+				const issues = request.error.issues
+					.map((i) => `${i.path.join(".")}: ${i.message}`)
+					.join("; ");
+				return `Error: invalid parameters for "logs": ${issues}`;
+			}
+			const target = resolveHost(ctx, host);
+			if (typeof target === "string") return target;
+			try {
+				const result =
+					target.site_id === ctx.siteId
+						? await searchLogDir(ctx.logDir ?? resolveLogDir(), request.data)
+						: await relaySearch(ctx, target.site_id, request.data);
+				return formatLogSearchResult(target, result);
+			} catch (error) {
+				return `Error: log search on ${target.host_name} failed: ${formatError(error)}`;
+			}
+		},
+	};
+}
