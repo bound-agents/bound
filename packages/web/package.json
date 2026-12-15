@@ -42,7 +42,7 @@
 		"@types/jsdom": "^30.0.0",
 		"fast-check": "^4.11.0",
 		"jsdom": "^31.0.1",
-		"svelte": "^5.59.2",
+		"svelte": "^5.60.2",
 		"vite": "^8.4.0",
 		"@opentelemetry/sdk-metrics": "^3.1.1",
 		"@opentelemetry/sdk-trace": "^3.1.2"
