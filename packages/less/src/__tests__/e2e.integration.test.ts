@@ -6,12 +6,20 @@ import { join } from "node:path";
 import { BoundClient } from "@bound/client";
 import { acquireLock, releaseLock } from "../lockfile";
 
-const BOUND_URL = process.env.BOUND_URL || "http://localhost:3001";
+// Opt-in only: this suite creates real threads on whatever daemon answers.
+// Defaulting to localhost:3001 meant every `bun test` on a dev machine with a
+// live daemon left two empty `web` threads (AC1.1 + AC1.2) in the operator's
+// directory. Set BOUND_URL to run it against a disposable daemon.
+const BOUND_URL = process.env.BOUND_URL;
 let client: BoundClient;
 let skipTests = false;
 
 describe("e2e integration tests", () => {
 	beforeAll(async () => {
+		if (!BOUND_URL) {
+			skipTests = true;
+			return;
+		}
 		client = new BoundClient(BOUND_URL);
 		try {
 			// Try to list threads as connectivity check
