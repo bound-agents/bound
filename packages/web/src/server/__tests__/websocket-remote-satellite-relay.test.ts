@@ -1,0 +1,259 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, it } from "bun:test";
+import { MainAgentLoop, RelayProcessor } from "@bound/agent";
+import type { AppContext } from "@bound/core";
+import { applyMetricsSchema, applySchema, insertDurableWork } from "@bound/core";
+import type { LLMBackend, StreamChunk } from "@bound/llm";
+import { ModelRouter } from "@bound/llm";
+import { TypedEventEmitter } from "@bound/shared";
+import type { ServerWebSocket } from "bun";
+import { createWebSocketHandler } from "../websocket";
+
+// #673: a boundless thread whose satellite lives on ANOTHER host. The producer
+// runs a real MainAgentLoop; the session host runs the real RelayProcessor and
+// WS handler with a simulated satellite socket. A pump stands in for the spool
+// transport between the two databases. Each call must end with exactly one
+// tool_result row cluster-wide, and the model must see the satellite's result.
+
+const PRODUCER = "producer-site";
+const SESSION = "session-site";
+const THREAD = "thread-673";
+const CALL = "call-673";
+
+const logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+function makeDb(): Database {
+	const db = new Database(":memory:");
+	applySchema(db);
+	applyMetricsSchema(db);
+	return db;
+}
+
+function seedHost(db: Database, siteId: string, hostName: string): void {
+	const now = new Date().toISOString();
+	db.run(
+		"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES (?, ?, '[]', 1, ?, ?, 0)",
+		[siteId, hostName, now, now],
+	);
+}
+
+class MockWebSocket {
+	readyState = 1;
+	messages: Array<Record<string, unknown>> = [];
+	send(message: string) {
+		this.messages.push(JSON.parse(message));
+	}
+}
+
+class ScriptedBackend implements LLMBackend {
+	seen: string[] = [];
+	private turn = 0;
+	async *chat(params?: { messages?: unknown }): AsyncGenerator<StreamChunk> {
+		this.seen.push(JSON.stringify(params?.messages ?? null));
+		const usage = {
+			input_tokens: 1,
+			output_tokens: 1,
+			cache_write_tokens: null,
+			cache_read_tokens: null,
+			estimated: false,
+		};
+		if (this.turn++ === 0) {
+			yield { type: "tool_use_start", id: CALL, name: "boundless_read" };
+			yield {
+				type: "tool_use_args",
+				id: CALL,
+				partial_json: JSON.stringify({ target: "bound@MSI", file_path: "package.json" }),
+			};
+			yield { type: "tool_use_end", id: CALL };
+		} else {
+			yield { type: "text", content: "read it" };
+		}
+		yield { type: "done", usage };
+	}
+	capabilities() {
+		return {
+			streaming: true,
+			tool_use: true,
+			system_prompt: true,
+			prompt_caching: false,
+			vision: false,
+			max_context: 8000,
+		};
+	}
+}
+
+/** Move durable rows addressed to the other host between the two databases. */
+function pump(from: Database, to: Database, target: string): void {
+	const rows = from
+		.query("SELECT * FROM durable_work WHERE target_site_id = ? AND claim_state = 'pending'")
+		.all(target) as Array<Record<string, string | null>>;
+	for (const row of rows) {
+		insertDurableWork(to, {
+			id: String(row.id),
+			target_site_id: target,
+			kind: String(row.kind),
+			payload: String(row.payload),
+			idempotency_key: String(row.idempotency_key),
+			expires_at: row.expires_at,
+			ref_id: row.ref_id,
+			source_site: row.source_site,
+			received_at: new Date().toISOString(),
+			stream_id: row.stream_id,
+			trace_context: row.trace_context,
+		});
+		from.run("DELETE FROM durable_work WHERE id = ?", [row.id]);
+	}
+}
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+	for (const fn of cleanups.splice(0).reverse()) fn();
+});
+
+describe("remote satellite client-tool relay through MainAgentLoop (#673)", () => {
+	it("returns the satellite's result to the model with exactly one tool_result row per call", async () => {
+		const producerDb = makeDb();
+		const sessionDb = makeDb();
+		cleanups.push(
+			() => producerDb.close(),
+			() => sessionDb.close(),
+		);
+		for (const db of [producerDb, sessionDb]) {
+			seedHost(db, PRODUCER, "laptop");
+			seedHost(db, SESSION, "MSI");
+		}
+		const now = new Date().toISOString();
+		producerDb.run(
+			"INSERT INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted) VALUES ('u', 'U', NULL, ?, ?, 0)",
+			[now, now],
+		);
+		// The synced client_sessions row the producer routes by.
+		producerDb.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-msi', ?, ?, 'bound@MSI', ?, ?, 0)",
+			[THREAD, SESSION, now, now],
+		);
+
+		// Session host: real WS handler + relay processor, simulated satellite.
+		const sessionBus = new TypedEventEmitter();
+		const handler = createWebSocketHandler({
+			eventBus: sessionBus,
+			db: sessionDb,
+			siteId: SESSION,
+			defaultUserId: "u",
+		});
+		cleanups.push(() => handler.cleanup());
+		const ws = new MockWebSocket();
+		const sws = ws as unknown as ServerWebSocket<unknown>;
+		handler.open(sws);
+		handler.message(sws, JSON.stringify({ type: "thread:subscribe", thread_id: THREAD }));
+		handler.message(
+			sws,
+			JSON.stringify({
+				type: "session:configure",
+				tools: [
+					{
+						type: "function",
+						function: {
+							name: "boundless_read",
+							description: "read",
+							parameters: { type: "object", properties: { target: { type: "string" } } },
+						},
+					},
+				],
+				satellite: { name: "bound", cwd: "/src/bound", os: "win32" },
+			}),
+		);
+		const processor = new RelayProcessor(
+			sessionDb,
+			SESSION,
+			new Map(),
+			new ModelRouter(new Map([["m", new ScriptedBackend()]]), "m"),
+			logger as never,
+			sessionBus,
+		);
+		processor.setWsRegistry(handler.registry);
+		const handle = processor.start(10);
+		cleanups.push(() => handle.stop());
+
+		// The satellite answers each tool:call it receives.
+		const answered = new Set<string>();
+		const pumpTimer = setInterval(() => {
+			pump(producerDb, sessionDb, SESSION);
+			pump(sessionDb, producerDb, PRODUCER);
+			for (const frame of ws.messages) {
+				const callId = String(frame.call_id);
+				if (frame.type !== "tool:call" || answered.has(callId)) continue;
+				answered.add(callId);
+				handler.message(
+					sws,
+					JSON.stringify({
+						type: "tool:result",
+						call_id: callId,
+						thread_id: THREAD,
+						content: "SATELLITE-BYTES",
+					}),
+				);
+			}
+		}, 10);
+		cleanups.push(() => clearInterval(pumpTimer));
+
+		// Producer: the real loop, with no local connection holding the satellite.
+		const backend = new ScriptedBackend();
+		const ctx = {
+			db: producerDb,
+			eventBus: new TypedEventEmitter(),
+			siteId: PRODUCER,
+			hostName: "laptop",
+			logger,
+		} as unknown as AppContext;
+		const loop = new MainAgentLoop(
+			ctx,
+			{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+			new ModelRouter(new Map([["test-model", backend]]), "test-model"),
+			{
+				threadId: THREAD,
+				userId: "u",
+				modelId: "test-model",
+				connectionId: "conn-local",
+				clientTools: new Map([
+					[
+						"boundless_read",
+						{
+							type: "function" as const,
+							function: { name: "boundless_read", description: "read", parameters: {} },
+						},
+					],
+				]),
+			},
+		);
+		const result = await loop.run();
+
+		expect(result.error).toBeUndefined();
+		expect(answered).toEqual(new Set([CALL]));
+		expect(backend.seen[1]).toContain("SATELLITE-BYTES");
+		expect(backend.seen[1]).not.toContain("did not complete");
+
+		const rowsIn = (db: Database) =>
+			db
+				.query(
+					"SELECT id, metadata FROM messages WHERE thread_id = ? AND role = 'tool_result' AND tool_name = ? AND deleted = 0",
+				)
+				.all(THREAD, CALL) as Array<{ id: string; metadata: string | null }>;
+		// Both databases replicate to each other; their union is the cluster view.
+		const ids = new Set([...rowsIn(producerDb), ...rowsIn(sessionDb)].map((r) => r.id));
+		expect(ids.size).toBe(1);
+		expect(rowsIn(producerDb)).toHaveLength(0);
+		expect(JSON.parse(rowsIn(sessionDb)[0]?.metadata ?? "{}")).toMatchObject({
+			target_host: "bound@MSI",
+		});
+		// The relay consumer owns continuation: no detached wake on either host.
+		for (const db of [producerDb, sessionDb]) {
+			const wakes = db
+				.query(
+					"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'tool_result' AND claim_state = 'pending'",
+				)
+				.get() as { n: number };
+			expect(wakes.n).toBe(0);
+		}
+	}, 20_000);
+});

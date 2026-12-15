@@ -1292,3 +1292,54 @@ describe("BoundClient HTTP — memory curation (#469)", () => {
 		expect((err as BoundApiError).status).toBe(409);
 	});
 });
+
+describe("BoundClient heartbeat (#673)", () => {
+	let hbFake: FakeServer;
+	let hbClient: BoundClient;
+
+	beforeEach(() => {
+		hbFake = startFakeServer();
+	});
+
+	afterEach(async () => {
+		hbClient?.disconnect();
+		await hbFake.stop();
+	});
+
+	it("reconnects and re-registers tools and workspace when the daemon goes silent", async () => {
+		hbClient = new BoundClient(hbFake.baseUrl, { heartbeatIntervalMs: 20, heartbeatStaleMs: 80 });
+		hbClient.configureTools([
+			{ type: "function", function: { name: "t", description: "d", parameters: {} } },
+		]);
+		hbClient.registerWorkspace("bound");
+		let opens = 0;
+		hbClient.on("open", () => {
+			opens++;
+		});
+		await hbClient.connect();
+		// The fake daemon never answers pings: the socket is half-open as far as
+		// the client can tell, and must be replaced without a `close` event.
+		await waitFor(() => opens >= 2, 5000);
+		const frames = (type: string) => hbFake.wsFrames.filter((f) => f.type === type);
+		expect(frames("ping").length).toBeGreaterThan(0);
+		expect(frames("session:configure").length).toBeGreaterThanOrEqual(2);
+		expect(frames("workspace:register").length).toBeGreaterThanOrEqual(2);
+	});
+
+	it("keeps a socket the daemon answers", async () => {
+		hbClient = new BoundClient(hbFake.baseUrl, { heartbeatIntervalMs: 20, heartbeatStaleMs: 80 });
+		let opens = 0;
+		hbClient.on("open", () => {
+			opens++;
+		});
+		const pong = setInterval(() => hbFake.broadcast(JSON.stringify({ type: "pong" })), 15);
+		try {
+			await hbClient.connect();
+			await new Promise((r) => setTimeout(r, 300));
+			expect(opens).toBe(1);
+			expect(hbClient.connectionState).toBe("connected");
+		} finally {
+			clearInterval(pong);
+		}
+	});
+});

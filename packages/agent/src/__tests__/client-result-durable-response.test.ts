@@ -317,7 +317,7 @@ describe("client_result durable-response awaiting (bound-agent-loop.ts createCli
 		const resolved = await firstValueFrom(clientResultWait$(loop, refId, 2000, new Subject()), {
 			defaultValue: null,
 		});
-		expect(resolved).toEqual({ content: "file contents", isError: false });
+		expect(resolved).toEqual({ content: "file contents", isError: false, sessionPersisted: true });
 
 		// (c) exactly-once: the durable row is acked to 'consumed'.
 		const row = db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(durableId) as {
@@ -382,6 +382,7 @@ describe("client_result durable-response awaiting (bound-agent-loop.ts createCli
 		expect(resolved).toEqual({
 			content: "Error: malformed client_result payload",
 			isError: true,
+			sessionPersisted: true,
 		});
 
 		// Exactly-once: the poison row is acked to 'consumed', not left claimed.
@@ -421,7 +422,7 @@ describe("client_result durable-response awaiting (bound-agent-loop.ts createCli
 		});
 		eventBus.emit("relay:inbox", { ref_id: refId, kind: "client_result" });
 
-		expect(await pending).toEqual({ content: "woke up", isError: false });
+		expect(await pending).toEqual({ content: "woke up", isError: false, sessionPersisted: true });
 
 		// Exactly-once: the durable row is acked to 'consumed' via the wakeup delivery.
 		const row = db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(durableId) as {
@@ -463,7 +464,11 @@ describe("client_result durable-response awaiting (bound-agent-loop.ts createCli
 		eventBus.emit("relay:inbox", { ref_id: refId, kind: "client_result" });
 		eventBus.emit("relay:inbox", { ref_id: refId, kind: "client_result" });
 
-		expect(await pending).toEqual({ content: "raced contents", isError: false });
+		expect(await pending).toEqual({
+			content: "raced contents",
+			isError: false,
+			sessionPersisted: true,
+		});
 
 		// Single row, consumed exactly once (no second consumed duplicate).
 		const rows = db

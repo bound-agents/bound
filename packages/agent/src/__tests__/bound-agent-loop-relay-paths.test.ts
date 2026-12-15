@@ -59,6 +59,8 @@ function makeCtx(db: Database, bus: TypedEventEmitter, siteId = "local-site"): A
 class MockBackend implements LLMBackend {
 	private responses: Array<() => AsyncGenerator<StreamChunk>> = [];
 	callCount = 0;
+	/** The `messages` each chat() call received, serialized. */
+	seen: string[] = [];
 
 	push(gen: () => AsyncGenerator<StreamChunk>) {
 		this.responses.push(gen);
@@ -100,7 +102,8 @@ class MockBackend implements LLMBackend {
 		});
 	}
 
-	async *chat(): AsyncGenerator<StreamChunk> {
+	async *chat(params?: { messages?: unknown }): AsyncGenerator<StreamChunk> {
+		this.seen.push(JSON.stringify(params?.messages ?? null));
 		const gen = this.responses[this.callCount];
 		this.callCount++;
 		if (gen) {
@@ -207,15 +210,11 @@ describe("MainAgentLoop deferred client-tool relay (afterToolPersistence)", () =
 
 		const result = await loop.run();
 
-		// Both turns ran: the no-session error result was pushed into batch.results
-		// during afterToolPersistence (after persistToolMessages already ran, so it is
-		// NOT persisted as a tool_result row — invariant #7 ordering). It reaches the
-		// model via the in-memory frame, which then produced its final text turn.
+		// Both turns ran: the no-session error result is resolved during
+		// afterToolPersistence, after the round's own results were persisted.
 		expect(backend.callCount).toBe(2);
 		expect(result.error).toBeUndefined();
 
-		// The model's final assistant message landed, proving the error was fed back
-		// and the loop continued rather than stalling on the dangling client call.
 		const assistant = db
 			.query(
 				"SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1",
@@ -223,12 +222,17 @@ describe("MainAgentLoop deferred client-tool relay (afterToolPersistence)", () =
 			.get(threadId) as { content: string } | null;
 		expect(assistant?.content).toBe("handled the error");
 
-		// No tool_result row for the dangling call (it was never in batch.results at
-		// persistToolMessages time).
+		// #673: the late result is persisted (one row, paired to the call) and
+		// reaches the next inference request, so the model sees the error rather
+		// than an orphaned call ("did not complete" / "interrupted").
 		const toolResults = db
-			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
-			.all(threadId) as Array<{ content: string }>;
-		expect(toolResults).toHaveLength(0);
+			.query("SELECT content, tool_name FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.all(threadId) as Array<{ content: string; tool_name: string }>;
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]?.tool_name).toBe("call-nosess");
+		expect(toolResults[0]?.content).toContain("no live boundless/client session");
+		expect(backend.seen[1]).toContain("no live boundless/client session");
+		expect(backend.seen[1]).not.toContain("did not complete");
 	});
 });
 
@@ -294,6 +298,76 @@ describe("MainAgentLoop.relayDeferredClientTool (remote session host)", () => {
 			.query("SELECT kind, target_site_id FROM durable_work WHERE kind = 'client_tool'")
 			.all() as Array<{ kind: string; target_site_id: string }>;
 		expect(durable.some((r) => r.target_site_id === "remote-site")).toBe(false);
+
+		// #673: the relay failure is the call's one persisted, paired result.
+		const rows = db
+			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.all(threadId) as Array<{ content: string }>;
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.content).toContain("failed to relay client tool");
+		expect(backend.seen[1]).toContain("failed to relay client tool");
+	});
+
+	it("pairs a remote satellite's relayed result into the frame without a producer row or re-wake (#673)", async () => {
+		const db = makeDb();
+		const bus = new TypedEventEmitter();
+		const threadId = randomUUID();
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES ('remote-site', 'MSI', '[]', 1, ?, ?, 0)",
+			[now, now],
+		);
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-remote', ?, 'remote-site', 'bound@MSI', ?, ?, 0)",
+			[threadId, now, now],
+		);
+		const readTool = {
+			type: "function" as const,
+			function: { name: "boundless_read", description: "read", parameters: { type: "object" } },
+		};
+		const backend = new MockBackend();
+		backend.toolThenText(
+			"call-sat",
+			"boundless_read",
+			{ target: "bound@MSI", file_path: "package.json" },
+			"read it",
+		);
+		const loop = new (class extends MainAgentLoop {
+			// A client_result relay: the session host's WS handler already wrote the
+			// call's synced tool_result row (covered end to end in
+			// packages/web websocket-remote-satellite-relay.test.ts).
+			protected override async relayDeferredClientTool() {
+				return { content: "REMOTE-BYTES", exitCode: 0, durationMs: 0, sessionPersisted: true };
+			}
+		})(
+			makeCtx(db, bus),
+			{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+			makeRouter(backend),
+			{
+				threadId,
+				userId: "user-1",
+				modelId: "test-model",
+				connectionId: "conn-local",
+				clientTools: new Map([["boundless_read", readTool]]),
+			},
+		);
+		const result = await loop.run();
+		expect(result.error).toBeUndefined();
+		expect(backend.callCount).toBe(2);
+		// The session host owns the call's one row; the producer writes none.
+		const rows = db
+			.query("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.get(threadId) as { n: number };
+		expect(rows.n).toBe(0);
+		expect(backend.seen[1]).toContain("REMOTE-BYTES");
+		expect(backend.seen[1]).not.toContain("did not complete");
+		// The synchronous relay result belongs to the live loop: no second wake.
+		const wakes = db
+			.query(
+				"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'tool_result'",
+			)
+			.get() as { n: number };
+		expect(wakes.n).toBe(0);
 	});
 });
 

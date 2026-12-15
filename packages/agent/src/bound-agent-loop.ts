@@ -341,6 +341,24 @@ const BACKGROUND_CLIENT_TOOL_SLACK_MS = 60_000;
 const CLIENT_RESULT_POLL_MS = 250;
 const DEFAULT_BACKGROUND_CLIENT_TOOL_TIMEOUT_MS = 360_000;
 
+/** A relayed client tool's verdict as the producer's wait observed it. */
+interface ClientResultOutcome {
+	content: string;
+	isError: boolean;
+	/**
+	 * True for a `client_result` response: the session host relays it only after
+	 * its WS handler wrote the call's synced `tool_result` row (#673).
+	 */
+	sessionPersisted?: boolean;
+}
+
+/**
+ * A relayed client tool result. `sessionPersisted` marks a result whose synced
+ * `tool_result` row the session host already wrote, so the producer pairs it
+ * into the live frame without inserting a second row (#673).
+ */
+type RelayedClientToolResult = ToolExecutionResult & { sessionPersisted?: boolean };
+
 /**
  * A relayed aux call may wait in the session host's per-session admission
  * queue (#315) before its execution clock starts there. The producer allows
@@ -3264,7 +3282,29 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		this.messagesCreated++;
 		frame.messages.push({ role: "tool_call", content: toolCallBlocks });
 
-		for (const { toolCall, result } of batch.results) {
+		this.persistToolResultRows(frame, batch.results);
+
+		// A placeholder just became in-flight — push the recomputed count so the
+		// client's indicator lights up on dispatch, not only on completion.
+		if (batch.results.some((r) => r.result.deferred)) {
+			this.ctx.eventBus.emit("background:count", {
+				thread_id: this.config.threadId,
+				count: countBackgroundToolCallsByThread(this.ctx.db, this.config.threadId),
+			});
+		}
+	}
+
+	/**
+	 * Persist tool results as paired `tool_result` rows and push them into the
+	 * live frame. Shared by the round's own results and by client-tool results
+	 * resolved in afterToolPersistence (#673), which run after persistToolMessages
+	 * and would otherwise reach neither the thread nor the next inference request.
+	 */
+	private persistToolResultRows(
+		frame: BoundPreparedFrame,
+		results: LoopToolExecutionBatch["results"],
+	): void {
+		for (const { toolCall, result } of results) {
 			// Include tool-provided metadata in the insert event. A follow-up metadata
 			// update can share the insert's millisecond modified_at and be dropped by a
 			// peer's LWW replay before its aux/background stamp has replicated.
@@ -3294,20 +3334,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				tool_use_id: toolCall.id,
 			});
 		}
-
-		// A placeholder just became in-flight — push the recomputed count so the
-		// client's indicator lights up on dispatch, not only on completion.
-		if (batch.results.some((r) => r.result.deferred)) {
-			this.ctx.eventBus.emit("background:count", {
-				thread_id: this.config.threadId,
-				count: countBackgroundToolCallsByThread(this.ctx.db, this.config.threadId),
-			});
-		}
 	}
 
 	protected override async afterToolPersistence(
 		_parsed: ParsedResponse,
-		_frame: BoundPreparedFrame,
+		frame: BoundPreparedFrame,
 		batch: LoopToolExecutionBatch,
 	): Promise<LoopTurnDecision> {
 		// Identical-error / routing-error hard aborts and the corrective nudge run
@@ -3327,6 +3358,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 		if (batch.deferred.length > 0) {
 			const stillDeferred: LoopToolExecutionBatch["deferred"] = [];
+			// Results resolved below land after persistToolMessages ran; pair each
+			// into the live frame here so the next request carries it (#673).
+			const alreadyPersisted = batch.results.length;
 			for (const pending of batch.deferred) {
 				const { toolCall } = pending;
 				const connectionId = this.config.connectionId;
@@ -3430,6 +3464,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				}
 				batch.results.push({ toolCall, result: remoteResult });
 			}
+			for (const resolved of batch.results.slice(alreadyPersisted)) {
+				if ((resolved.result as RelayedClientToolResult).sessionPersisted) {
+					// The session host's WS handler already wrote this call's synced
+					// tool_result row; a producer row would duplicate it cluster-wide.
+					frame.messages.push({
+						role: "tool_result",
+						content: parseContentBlocks(resolved.result.content),
+						tool_use_id: resolved.toolCall.id,
+					});
+				} else {
+					// Producer-local outcomes (routing error, relay-write failure, no
+					// session, producer-side timeout) have no row anywhere else.
+					this.persistToolResultRows(frame, [resolved]);
+				}
+			}
 			batch.deferred.splice(0, batch.deferred.length, ...stillDeferred);
 			if (stillDeferred.length > 0) return { action: "stop" };
 		}
@@ -3454,7 +3503,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		toolCall: ParsedToolCall,
 		sessionHost: EligibleHost,
 		sessionWaitMs?: number,
-	): Promise<ToolExecutionResult> {
+	): Promise<RelayedClientToolResult> {
 		// `sessionWaitMs` is how long the session host waits on the client once it
 		// dispatches the call; it owns that call's expiry and its single result.
 		// The call may first wait in the session host's admission queue (#315),
@@ -3525,7 +3574,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		this.reportActivity();
 
 		const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-		let resolved: { content: string; isError: boolean } | null;
+		let resolved: ClientResultOutcome | null;
 		try {
 			resolved = await traceLoopWait(
 				"loop.client_tool_wait",
@@ -3555,6 +3604,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				content: capToolResultContent(resolved.content),
 				exitCode: resolved.isError ? 1 : 0,
 				durationMs: 0,
+				...(resolved.sessionPersisted ? { sessionPersisted: true } : {}),
 			};
 		}
 		return {
@@ -3580,14 +3630,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		outboxEntryId: string,
 		timeoutMs: number,
 		aborted$: Observable<unknown>,
-	): Observable<{ content: string; isError: boolean } | null> {
+	): Observable<ClientResultOutcome | null> {
 		const db = this.ctx.db;
 		const eventBus = this.ctx.eventBus;
 		// A client_result (or error) response lands in the durable spool.
 		// readDurableResponseEntry claims the row under a fresh token and defers its
 		// ack to settle(); we settle() only AFTER taking delivery (parse) below,
 		// matching the claim → deliver → ack ordering awaitPlatformRequestResponse uses.
-		const read = (): { content: string; isError: boolean } | null => {
+		const read = (): ClientResultOutcome | null => {
 			const entry = readDurableResponseEntry(db, outboxEntryId, this.ctx.siteId);
 			if (!entry) return null;
 			// Parse + settle inside the read. Deliver BEFORE ack: settle() the row,
@@ -3599,10 +3649,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// only consumer — then emit a parse-error outcome through the same channel
 			// an error-kind row uses, rather than keep waiting.
 			if (entry.kind === "client_result") {
+				// The session host only relays a client_result after its WS handler
+				// persisted the call's tool_result row (#673).
 				const parsed = parseJsonSafe(clientResultPayloadSchema, entry.payload, entry.kind);
 				entry.settle();
-				if (!parsed.ok) return { content: "Error: malformed client_result payload", isError: true };
-				return { content: parsed.value.content, isError: parsed.value.is_error };
+				if (!parsed.ok)
+					return {
+						content: "Error: malformed client_result payload",
+						isError: true,
+						sessionPersisted: true,
+					};
+				return {
+					content: parsed.value.content,
+					isError: parsed.value.is_error,
+					sessionPersisted: true,
+				};
 			}
 			if (entry.kind === "error") {
 				const parsed = parseJsonSafe(errorPayloadSchema, entry.payload, entry.kind);

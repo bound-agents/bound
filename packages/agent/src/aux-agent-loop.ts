@@ -407,7 +407,12 @@ export class AuxAgentLoop extends BoundAgentLoop {
 						clientToolWaitMs(toolCall.input),
 					);
 					const isError = relayed.exitCode !== 0;
-					this.persistRelayedClientToolResult(toolCall.id, relayed.content, isError);
+					// A relayed client_result's tool_result row was already written (and
+					// synced) by the session host's WS handler; writing another here
+					// would duplicate it cluster-wide (#673).
+					if (!(relayed as { sessionPersisted?: boolean }).sessionPersisted) {
+						this.persistRelayedClientToolResult(toolCall.id, relayed.content, isError);
+					}
 					frame.messages.push({
 						role: "tool_result",
 						content: parseContentBlocks(relayed.content),

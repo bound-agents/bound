@@ -136,6 +136,27 @@ type EventName = keyof BoundClientEvents;
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
+/**
+ * Application-level heartbeat (#673). The daemon flags a connection that pings
+ * as liveness-tracked (its sweep reaps a wedged editor's in-flight call) and
+ * answers each ping with a pong. 15s lands at least two beats inside the
+ * daemon's 45s staleness window.
+ */
+const HEARTBEAT_INTERVAL_MS = 15_000;
+/**
+ * Silence after which the client treats its socket as dead and reconnects. A
+ * daemon restart can leave a half-open socket that never fires `close`; without
+ * this the client keeps a socket no `tool:call` will ever reach and never
+ * re-sends `session:configure` / `workspace:register`.
+ */
+const HEARTBEAT_STALE_MS = 45_000;
+
+export interface BoundClientOptions {
+	/** Override the heartbeat ping cadence (tests). */
+	heartbeatIntervalMs?: number;
+	/** Override the inbound-silence window that forces a reconnect (tests). */
+	heartbeatStaleMs?: number;
+}
 const httpRequestCounter = counter("bound.client.http.requests", {
 	description: "Bound client HTTP requests by method and outcome",
 });
@@ -296,6 +317,11 @@ export class BoundClient {
 	 * parent (and don't dangle under `web.handle-message` on the server trace).
 	 */
 	private tracingSession: ClientTracingSession | null = null;
+	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+	/** When the oldest ping still awaiting any inbound frame was sent; null when answered. */
+	private firstUnansweredPingAt: number | null = null;
+	private readonly heartbeatIntervalMs: number;
+	private readonly heartbeatStaleMs: number;
 
 	/** Public read-only accessor for the bound API base URL (trailing slash stripped). */
 	getBaseUrl(): string {
@@ -312,9 +338,11 @@ export class BoundClient {
 	 *   for browser usage with relative URLs. Server consumers should pass the
 	 *   full URL, e.g. "http://localhost:3001".
 	 */
-	constructor(baseUrl = "") {
+	constructor(baseUrl = "", options: BoundClientOptions = {}) {
 		// Strip trailing slash for consistent path joining
 		this.baseUrl = stripTrailingSlashes(baseUrl);
+		this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+		this.heartbeatStaleMs = options.heartbeatStaleMs ?? HEARTBEAT_STALE_MS;
 
 		// Derive WebSocket URL from baseUrl
 		if (baseUrl) {
@@ -427,6 +455,7 @@ export class BoundClient {
 
 	disconnect(): void {
 		this.shouldReconnect = false;
+		this.stopHeartbeat();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -622,6 +651,8 @@ export class BoundClient {
 			this.reconnectAttempt = 0;
 			this.wsOpenedAt = performance.now();
 			wsLifecycleCounter.add(1, { event: "opened" });
+			this.firstUnansweredPingAt = null;
+			this.startHeartbeat(ws);
 			this.sendSessionConfigure();
 			if (this.workspaceName !== null) {
 				this.sendWsMessage({ type: "workspace:register", name: this.workspaceName });
@@ -632,6 +663,7 @@ export class BoundClient {
 		};
 
 		ws.onmessage = (event) => {
+			this.firstUnansweredPingAt = null;
 			this.handleWsMessage(event.data as string);
 		};
 
@@ -641,29 +673,79 @@ export class BoundClient {
 		};
 
 		ws.onclose = () => {
-			if (this.wsAttemptFinished) return;
-			this.wsAttemptFinished = true;
-			if (this.wsOpenedAt !== null) {
-				wsConnectionDuration.record(performance.now() - this.wsOpenedAt);
-				this.wsOpenedAt = null;
-			}
-			wsTerminalOutcomeCounter.add(1, { outcome: this.wsAttemptHadError ? "error" : "closed" });
-			this.ws = null;
-			// End any active tracing session — children have already been shipped per-call.
-			// Trailing `boundless.session` span is lost on unclean close (we can't send
-			// over a closing socket); the children still group on the session traceID.
-			if (this.tracingSession) {
-				this.tracingSession.end();
-				this.tracingSession = null;
-			}
-			this.setConnectionState("disconnected");
-			this.emit("close");
-			if (this.shouldReconnect) {
-				this.scheduleReconnect();
-			}
+			this.finishSocket(ws);
 		};
 
 		this.ws = ws;
+	}
+
+	/**
+	 * Tear down one socket attempt exactly once (its `close` event, or a
+	 * heartbeat timeout on a half-open socket that never closes) and reconnect.
+	 */
+	private finishSocket(ws: WebSocket): void {
+		// A superseded socket's late close must not tear down its replacement;
+		// `this.ws === null` (disconnect, or a timed-out attempt) still finishes once.
+		if ((this.ws !== null && this.ws !== ws) || this.wsAttemptFinished) return;
+		this.wsAttemptFinished = true;
+		this.stopHeartbeat();
+		if (this.wsOpenedAt !== null) {
+			wsConnectionDuration.record(performance.now() - this.wsOpenedAt);
+			this.wsOpenedAt = null;
+		}
+		wsTerminalOutcomeCounter.add(1, { outcome: this.wsAttemptHadError ? "error" : "closed" });
+		this.ws = null;
+		// End any active tracing session — children have already been shipped per-call.
+		// Trailing `boundless.session` span is lost on unclean close (we can't send
+		// over a closing socket); the children still group on the session traceID.
+		if (this.tracingSession) {
+			this.tracingSession.end();
+			this.tracingSession = null;
+		}
+		this.setConnectionState("disconnected");
+		this.emit("close");
+		if (this.shouldReconnect) {
+			this.scheduleReconnect();
+		}
+	}
+
+	/**
+	 * Ping on a timer and force a reconnect once the daemon has been silent past
+	 * `heartbeatStaleMs` (#673). Any inbound frame counts as life; the daemon
+	 * answers every ping with a pong, so a live daemon is never silent that long.
+	 */
+	private startHeartbeat(ws: WebSocket): void {
+		this.stopHeartbeat();
+		this.heartbeatTimer = setInterval(() => {
+			if (this.ws !== ws) {
+				this.stopHeartbeat();
+				return;
+			}
+			// Measure from the oldest unanswered ping, not the last inbound frame, so
+			// a throttled timer (a hidden browser tab ticks about once a minute) never
+			// reads an answered quiet period as a dead socket.
+			const unanswered = this.firstUnansweredPingAt;
+			if (unanswered !== null && Date.now() - unanswered > this.heartbeatStaleMs) {
+				wsLifecycleCounter.add(1, { event: "heartbeat_timeout" });
+				this.wsAttemptHadError = true;
+				try {
+					ws.close();
+				} catch {
+					// A half-open socket may refuse; finishSocket below is what matters.
+				}
+				this.finishSocket(ws);
+				return;
+			}
+			if (unanswered === null) this.firstUnansweredPingAt = Date.now();
+			this.sendWsMessage({ type: "ping" });
+		}, this.heartbeatIntervalMs);
+	}
+
+	private stopHeartbeat(): void {
+		if (this.heartbeatTimer) {
+			clearInterval(this.heartbeatTimer);
+			this.heartbeatTimer = null;
+		}
 	}
 
 	/** Parse and dispatch a raw WS message. Extracted for testability. */
