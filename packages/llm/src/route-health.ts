@@ -59,6 +59,13 @@ export type RouteHealthState =
 			consecutive_failures: number;
 			next_trial_at: number;
 			last_error_kind: RouteErrorKind;
+			/**
+			 * The wait is a provider-reported reset (a `rate_limit` carrying
+			 * `retryAfterMs`), not the exponential schedule. The provider already
+			 * said every request before `next_trial_at` is rejected, so a loop host
+			 * never re-admits such a remote route through cooldown demotion.
+			 */
+			reset_backed?: true;
 	  }
 	| { status: "half_open"; trial_in_flight: boolean; consecutive_failures: number };
 
@@ -128,17 +135,18 @@ export class RouteHealth {
 		// route that cannot serve the model (#651) fails identically on every
 		// request, so it cools down for the full ceiling at once: later requests
 		// skip it instead of re-paying the rejection every 30s.
-		const waitMs =
-			opts.errorKind === "rate_limit" && typeof opts.retryAfterMs === "number"
-				? opts.retryAfterMs
-				: opts.errorKind === "model_unavailable"
-					? BACKOFF_CAP_MS
-					: computeBackoffMs(consecutive_failures);
+		const resetBacked = opts.errorKind === "rate_limit" && typeof opts.retryAfterMs === "number";
+		const waitMs = resetBacked
+			? (opts.retryAfterMs as number)
+			: opts.errorKind === "model_unavailable"
+				? BACKOFF_CAP_MS
+				: computeBackoffMs(consecutive_failures);
 		this.states.set(id, {
 			status: "backoff",
 			consecutive_failures,
 			next_trial_at: now + waitMs,
 			last_error_kind: opts.errorKind,
+			...(resetBacked ? { reset_backed: true as const } : {}),
 		});
 	}
 
@@ -234,6 +242,22 @@ export class RouteHealth {
 			if (state.status === "backoff" && state.next_trial_at > now) ids.push(id);
 		}
 		return ids;
+	}
+
+	/**
+	 * Routes still inside a provider-reported reset window (`reset_backed`), with
+	 * the reset deadline. Keys are whatever the caller recorded under, as for
+	 * {@link listBackedOff}.
+	 */
+	listResetBackedOff(): Array<{ id: string; until: number }> {
+		const now = this.clock();
+		const out: Array<{ id: string; until: number }> = [];
+		for (const [id, state] of this.states) {
+			if (state.status === "backoff" && state.reset_backed && state.next_trial_at > now) {
+				out.push({ id, until: state.next_trial_at });
+			}
+		}
+		return out;
 	}
 
 	/**

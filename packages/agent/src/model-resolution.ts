@@ -498,6 +498,12 @@ function claimRemoteTrial(
  * never one whose trial is already in flight: with no other route, the caller
  * waits (transient-unavailable) until that trial settles, exactly as a local
  * half_open route with its slot taken.
+ *
+ * A remote route backed off until a provider-reported usage-limit reset (#720)
+ * is never re-admitted by the fallback: the provider already said it rejects
+ * every request before the reset. A model whose only routes are in that state
+ * resolves to a transient-unavailable error naming the route and its reset, so
+ * a refusal walk lists the candidate under `skipped` without dispatching.
  */
 function resolveWithCooldownDemotion(
 	modelId: string | undefined,
@@ -514,6 +520,10 @@ function resolveWithCooldownDemotion(
 	const cooling = modelRouter
 		.listBackedOffRouteIds()
 		.filter((id) => !prefs?.excludeRouteIds?.has(id));
+	const resetHeld =
+		typeof modelRouter.listResetBackedOffRouteIds === "function"
+			? modelRouter.listResetBackedOffRouteIds().filter((entry) => keep(entry.id))
+			: [];
 	const halfOpen =
 		typeof modelRouter.listHalfOpenRouteIds === "function"
 			? modelRouter.listHalfOpenRouteIds().filter((entry) => keep(entry.id))
@@ -533,13 +543,34 @@ function resolveWithCooldownDemotion(
 		});
 		if (demoted.kind !== "error") return demoted;
 	}
-	if (trialBusy.length === 0) {
-		return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
-	}
-	return resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, {
-		...prefs,
-		excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...trialBusy]),
-	});
+	const held = [...trialBusy, ...resetHeld.map((entry) => entry.id)];
+	const fallback =
+		held.length === 0
+			? resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs)
+			: resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, {
+					...prefs,
+					excludeRouteIds: new Set([...(prefs?.excludeRouteIds ?? []), ...held]),
+				});
+	if (fallback.kind !== "error" || resetHeld.length === 0) return fallback;
+	// Name the reset-held routes of THIS model so the error says when it returns.
+	const unfiltered = resolveModelRoute(modelId, modelRouter, db, localSiteId, requirements, prefs);
+	const servedByHeld =
+		unfiltered.kind === "remote"
+			? resetHeld.filter((entry) =>
+					unfiltered.hosts.some((host) => remoteRouteKey(host) === entry.id),
+				)
+			: [];
+	if (servedByHeld.length === 0) return fallback;
+	const earliest = Math.min(...servedByHeld.map((entry) => entry.until));
+	const detail = servedByHeld
+		.map((entry) => `${entry.id}: usage limit resets at ${new Date(entry.until).toISOString()}`)
+		.join("; ");
+	return {
+		kind: "error",
+		error: `Model "${modelId ?? "default"}" has no route available before its usage-limit reset: ${detail}.`,
+		reason: "transient-unavailable",
+		earliestRecovery: earliest,
+	};
 }
 
 function resolveModelRoute(

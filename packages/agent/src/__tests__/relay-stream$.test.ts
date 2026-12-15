@@ -1067,11 +1067,18 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 				}),
 			);
 		}
-		expect(getRelayAttemptInfo(error)).toEqual({
+		const info = getRelayAttemptInfo(error);
+		expect(info).toMatchObject({
 			attemptedRouteKeys: ["spoke-1:p:m", "spoke-1:q:m"],
 			delivered: false,
 			exhausted: true,
 		});
+		// Each timed-out route keeps its own stream, stage, and transport class.
+		expect(info?.outcomes.map((o) => [o.routeKey, o.stage, o.errorKind, o.delivered])).toEqual([
+			["spoke-1:p:m", "before-response", "transport", false],
+			["spoke-1:q:m", "before-response", "transport", false],
+		]);
+		expect(new Set(info?.outcomes.map((o) => o.streamId)).size).toBe(2);
 	});
 
 	it("does not advance to another host when a host times out after delivering output", async () => {
@@ -1116,11 +1123,14 @@ describe("createRelayStream$ — host-scoped error failover (#510/#511)", () => 
 		expect(inferenceRows).toBe(1);
 		expect((error as Error).message).toContain("after streaming output");
 		expect((error as Error).message).toContain(firstStreamId);
-		expect(getRelayAttemptInfo(error)).toEqual({
+		expect(getRelayAttemptInfo(error)).toMatchObject({
 			attemptedRouteKeys: ["site:spoke-1"],
 			delivered: true,
 			exhausted: false,
 		});
+		expect(getRelayAttemptInfo(error)?.outcomes).toMatchObject([
+			{ routeKey: "site:spoke-1", stage: "after-output", delivered: true },
+		]);
 	});
 });
 

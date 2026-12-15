@@ -11,7 +11,12 @@ import {
 	type StreamChunk,
 	type StreamChunkPayload,
 } from "@bound/llm";
-import { InferenceModalityMismatchError } from "@bound/loop";
+import {
+	classifyRouteError,
+	getLlmRetryAfterMs,
+	InferenceModalityMismatchError,
+	type RouteErrorClassification,
+} from "@bound/loop";
 import type { ErrorPayload, Logger, TypedEventEmitter } from "@bound/shared";
 import {
 	errorPayloadSchema,
@@ -218,6 +223,45 @@ export interface RelayAttemptInfo {
 	 * candidate list only repeats them.
 	 */
 	exhausted: boolean;
+	/** One outcome per failed attempt, in dispatch order (#684). */
+	outcomes: RelayRouteOutcome[];
+}
+
+/**
+ * How one remote route attempt of a relay stream failed. A stream can walk
+ * several routes before its terminal error; each keeps its own cause, error
+ * class, and provider reset so the loop host never attributes the last
+ * route's error (or the first route's label) to every route it consumed.
+ */
+export interface RelayRouteOutcome {
+	routeKey: string;
+	routeId?: string;
+	siteId: string;
+	hostName: string;
+	streamId: string;
+	stage: "before-response" | "before-output-after-activity" | "after-output";
+	error: Error;
+	errorKind: RouteErrorClassification;
+	/** Wait until the provider-reported reset, re-based on this host's clock. */
+	retryAfterMs?: number;
+	resetsAt?: number;
+	/** Whether this attempt delivered a model chunk downstream before failing. */
+	delivered: boolean;
+}
+
+/**
+ * Caller-owned record of a relay stream's served route. The stream resets the
+ * route fields and `failedAttempts` on each subscription, sets the route
+ * fields when an attempt delivers its first model chunk, and appends every
+ * failed attempt, so a stream that succeeds on its second route still reports
+ * the first route's failure.
+ */
+export interface RelayMetadataRef {
+	hostName?: string;
+	firstChunkLatencyMs?: number;
+	routeKey?: string;
+	routeId?: string;
+	failedAttempts?: RelayRouteOutcome[];
 }
 
 const exhaustionErrors = new WeakSet<object>();
@@ -227,6 +271,49 @@ const relayAttemptInfo = new WeakMap<object, RelayAttemptInfo>();
 /** The attempt record attached to a relay stream's terminal error, if any. */
 export function getRelayAttemptInfo(err: unknown): RelayAttemptInfo | undefined {
 	return typeof err === "object" && err !== null ? relayAttemptInfo.get(err) : undefined;
+}
+
+function toError(err: unknown): Error {
+	return err instanceof Error ? err : new Error(String(err));
+}
+
+function outcomeResetFields(err: unknown): { retryAfterMs?: number; resetsAt?: number } {
+	const resetsAt = err instanceof LLMError ? err.resetsAt : undefined;
+	if (typeof resetsAt === "number" && Number.isFinite(resetsAt)) {
+		return { retryAfterMs: Math.max(0, resetsAt - Date.now()), resetsAt };
+	}
+	const retryAfterMs = getLlmRetryAfterMs(err);
+	return retryAfterMs !== undefined ? { retryAfterMs } : {};
+}
+
+/**
+ * Per-route outcomes for a relay stream's terminal error. An error without an
+ * outcome record (a peer path that attached none) attributes itself to every
+ * route the stream consumed, or to every candidate when nothing was recorded.
+ */
+export function getRelayRouteOutcomes(
+	err: unknown,
+	hosts: ReadonlyArray<Pick<EligibleHost, "routeId" | "site_id" | "host_name">>,
+): RelayRouteOutcome[] {
+	const info = getRelayAttemptInfo(err);
+	if (info && info.outcomes.length > 0) return info.outcomes;
+	const keys = info?.attemptedRouteKeys ?? hosts.map(relayHostRouteKey);
+	const error = toError(err);
+	return keys.map((routeKey) => {
+		const host = hosts.find((candidate) => relayHostRouteKey(candidate) === routeKey);
+		return {
+			routeKey,
+			...(host?.routeId ? { routeId: host.routeId } : {}),
+			siteId: host?.site_id ?? "",
+			hostName: host?.host_name ?? "",
+			streamId: "",
+			stage: info?.delivered ? "after-output" : "before-response",
+			error,
+			errorKind: classifyRouteError(err),
+			...outcomeResetFields(err),
+			delivered: info?.delivered ?? false,
+		};
+	});
 }
 
 /**
@@ -304,7 +391,7 @@ function createStreamReducer(
 	deps: RelayStreamDeps,
 	streamId: string,
 	host: EligibleHost,
-	relayMetadataRef?: { hostName?: string; firstChunkLatencyMs?: number },
+	relayMetadataRef?: RelayMetadataRef,
 ): (state: ScanOutput, tick: unknown) => ScanOutput {
 	return (state, _tick) => {
 		if (state.done || state.error) return state;
@@ -500,7 +587,7 @@ export function createRelayStream$(
 	payload: InferenceRequestPayload,
 	eligibleHosts: EligibleHost[],
 	aborted$: Observable<unknown>,
-	relayMetadataRef?: { hostName?: string; firstChunkLatencyMs?: number },
+	relayMetadataRef?: RelayMetadataRef,
 	options?: RelayStreamOptions,
 ): Observable<StreamChunk> {
 	const pollIntervalMs = options?.pollIntervalMs ?? POLL_INTERVAL_MS;
@@ -670,7 +757,15 @@ export function createRelayStream$(
 			// host over to the next eligible one (#223).
 			filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
 			tap(() => {
-				if (!attempt.delivered) deps.logger.info("RELAY_STREAM: first model chunk", correlation);
+				if (!attempt.delivered) {
+					deps.logger.info("RELAY_STREAM: first model chunk", correlation);
+					// The route that delivers output is the route that serves the turn.
+					if (relayMetadataRef) {
+						relayMetadataRef.hostName = host.host_name;
+						relayMetadataRef.routeKey = relayHostRouteKey(host);
+						if (host.routeId) relayMetadataRef.routeId = host.routeId;
+					}
+				}
 				attempt.delivered = true;
 			}),
 			timeout({ first: firstTokenTimeoutMs }),
@@ -705,8 +800,18 @@ export function createRelayStream$(
 	// distinct hosts; the destination site ID, not the route key, counts hosts.
 	return defer(() => {
 		const attemptedRouteKeys: string[] = [];
+		const outcomes: RelayRouteOutcome[] = [];
 		const timeouts: Array<{ siteId: string; streamId: string }> = [];
 		let anyDelivered = false;
+		if (relayMetadataRef) {
+			delete relayMetadataRef.routeKey;
+			delete relayMetadataRef.routeId;
+			relayMetadataRef.failedAttempts = [];
+		}
+		const recordOutcome = (outcome: RelayRouteOutcome) => {
+			outcomes.push(outcome);
+			relayMetadataRef?.failedAttempts?.push(outcome);
+		};
 		const exhausted$ = throwError(() => {
 			const hostCount = new Set(timeouts.map(({ siteId }) => siteId)).size;
 			const detail =
@@ -727,7 +832,9 @@ export function createRelayStream$(
 					const routeKey = relayHostRouteKey(host);
 					const attempt = { delivered: false, receivedActivity: false };
 					attemptedRouteKeys.push(routeKey);
-					return attemptHost(host, attempt, streamId).pipe(
+					// defer(): a synchronous dispatch failure (typed routing error) is
+					// still this route's outcome.
+					return defer(() => attemptHost(host, attempt, streamId)).pipe(
 						catchError((err) => {
 							if (attempt.delivered) anyDelivered = true;
 							const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
@@ -737,25 +844,45 @@ export function createRelayStream$(
 								routeKey,
 								nextRouteAvailable: nextHostAvailable,
 							};
+							const stage = attempt.delivered
+								? ("after-output" as const)
+								: attempt.receivedActivity
+									? ("before-output-after-activity" as const)
+									: ("before-response" as const);
+							const outcome = (cause: unknown): RelayRouteOutcome => ({
+								routeKey,
+								...(host.routeId ? { routeId: host.routeId } : {}),
+								siteId: host.site_id,
+								hostName: host.host_name,
+								streamId,
+								stage,
+								error: toError(cause),
+								errorKind: classifyRouteError(cause),
+								...outcomeResetFields(cause),
+								delivered: attempt.delivered,
+							});
 							if (err instanceof TimeoutError) {
-								deps.logger.warn("RELAY_STREAM: attempt timed out", {
-									...correlation,
-									stage: attempt.delivered
-										? "after-output"
-										: attempt.receivedActivity
-											? "before-output-after-activity"
-											: "before-response",
-								});
+								deps.logger.warn("RELAY_STREAM: attempt timed out", { ...correlation, stage });
 								if (attempt.delivered) {
 									// The host stalled after its output reached the caller:
 									// another host would replay it. End the stream here.
-									throw new Error(
+									const stalled = new Error(
 										`Remote inference stalled on host ${host.host_name} after streaming output (timed out; stream ${streamId})`,
 									);
+									recordOutcome(outcome(stalled));
+									throw stalled;
 								}
+								recordOutcome(
+									outcome(
+										new Error(
+											`Remote inference timed out ${stage} (host ${host.host_name}, stream ${streamId})`,
+										),
+									),
+								);
 								timeouts.push({ siteId: host.site_id, streamId });
 								return next$;
 							}
+							recordOutcome(outcome(err));
 							if (!isRelayHostFailoverError(err) || attempt.delivered || !nextHostAvailable) {
 								throw err;
 							}
@@ -771,7 +898,8 @@ export function createRelayStream$(
 		// finalize sends the cancel) and completes the whole stream, so an abort can
 		// never look like host completion and advance to the next host. A terminal
 		// error carries the attempt record (getRelayAttemptInfo) so the loop host can
-		// exclude exactly these routes and never replay after delivered output.
+		// exclude exactly these routes, record each route's own outcome, and never
+		// replay after delivered output.
 		return failover$.pipe(
 			catchError((err: unknown) => {
 				if (typeof err === "object" && err !== null) {
@@ -779,6 +907,7 @@ export function createRelayStream$(
 						attemptedRouteKeys: [...attemptedRouteKeys],
 						delivered: anyDelivered,
 						exhausted: exhaustionErrors.has(err),
+						outcomes: [...outcomes],
 					});
 				}
 				return throwError(() => err);

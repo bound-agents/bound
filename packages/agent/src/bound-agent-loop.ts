@@ -136,7 +136,14 @@ import {
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
-import { createRelayStream$, getRelayAttemptInfo, relayHostRouteKey } from "./relay-stream$";
+import {
+	createRelayStream$,
+	getRelayAttemptInfo,
+	getRelayRouteOutcomes,
+	type RelayMetadataRef,
+	type RelayRouteOutcome,
+	relayHostRouteKey,
+} from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 import {
 	clientToolTargetRef,
@@ -484,7 +491,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	// transport-retry counters are owned and reset by ModularAgentLoop.
 	private requirements: ReturnType<typeof deriveCapabilityRequirements> | undefined;
 	protected currentTurnId: string | null = null;
-	protected relayMetadataRef: { hostName?: string; firstChunkLatencyMs?: number } = {};
+	protected relayMetadataRef: RelayMetadataRef = {};
 	private latestResult: AgentLoopResult | null = null;
 	private currentDriverSpan: Span | null = null;
 	private currentDriverTtftRecorded = false;
@@ -1271,31 +1278,40 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (!resolution || resolution.kind === "error") return null;
 		// Every failed attempt belongs in the chain so the terminal error names
 		// each route's cause (local A → remote B → local C), not only the last.
-		this.routeFailureChain.push({
-			routeId: this.currentRouteLabel() ?? resolution.modelId,
-			error: formatError(error),
-		});
 		this.routeFailureRecordedFor = error;
 
 		let from: string;
 		if (resolution.kind === "remote") {
-			// The relay walked its remote candidates in rank order. Exclude exactly
-			// the routes it dispatched to (every candidate when it attached no
-			// record); untried remote routes and local routes stay in the walk.
+			// The relay walked its remote candidates in rank order and kept one
+			// outcome per failed attempt. Exclude exactly the routes it dispatched
+			// to (every candidate when it attached no record); untried remote routes
+			// and local routes stay in the walk. Each consumed route enters the chain
+			// with its OWN cause (#684), never the stream's final error.
 			const attempt = getRelayAttemptInfo(error);
 			const consumed = attempt?.attemptedRouteKeys ?? resolution.hosts.map(relayHostRouteKey);
+			const outcomes = getRelayRouteOutcomes(error, resolution.hosts);
 			for (const key of consumed) this.failedRouteIds.add(key);
-			if (!attempt?.delivered && !this.modelCallDeliveredOutput) {
-				// Remember the failure past this turn: route health is local per host
-				// (R-RT11), and this host is the one that waited out the remote's
-				// deadline. Later resolutions here (the next turn, another thread,
-				// loop-end summary extraction) demote the route while it backs off
-				// instead of spending another first-token deadline on it.
-				const errorKind = classifyRouteError(error);
-				for (const key of consumed) this.modelRouter.recordRouteFailure(key, { errorKind });
-				if (this.claimedTrialModelId !== null && consumed.includes(this.claimedTrialModelId)) {
-					this.settleClaimedTrial(this.claimedTrialModelId);
-				}
+			for (const outcome of outcomes) {
+				this.routeFailureChain.push({
+					routeId: outcome.routeId ?? outcome.routeKey,
+					error: formatError(outcome.error),
+				});
+			}
+			if (outcomes.length === 0) {
+				this.routeFailureChain.push({
+					routeId: this.currentRouteLabel() ?? resolution.modelId,
+					error: formatError(error),
+				});
+			}
+			// Remember each pre-output failure past this turn: route health is local
+			// per host (R-RT11), and this host is the one that waited out the
+			// remote's deadline. Later resolutions here (the next turn, another
+			// thread, loop-end summary extraction) demote the route while it backs
+			// off, and a provider-reported usage-limit reset holds it out until the
+			// reset (#720).
+			const recorded = recordRemoteRouteOutcomes(this.modelRouter, outcomes);
+			if (this.claimedTrialModelId !== null && recorded.includes(this.claimedTrialModelId)) {
+				this.settleClaimedTrial(this.claimedTrialModelId);
 			}
 			if (attempt?.delivered || this.modelCallDeliveredOutput) {
 				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
@@ -1306,6 +1322,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			}
 			from = consumed.join(",") || resolution.modelId;
 		} else {
+			this.routeFailureChain.push({
+				routeId: this.currentRouteLabel() ?? resolution.modelId,
+				error: formatError(error),
+			});
 			const backendId = resolution.modelId;
 			const routeId = this.modelRouter.getRouteId(backendId);
 			this.failedOverBackends.add(backendId);
@@ -1481,7 +1501,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const backends = this.ctx.config?.modelBackends?.backends ?? [];
 		const resolvedModelId = getResolvedModelId(resolution, this.config.modelId || "unknown");
 		const logical = this.logicalModelOf(resolution) ?? resolvedModelId;
-		const routeId = getResolvedRouteId(resolution, (id) => this.modelRouter.getRouteId(id));
+		const routeId = this.servedRouteId(resolution);
 		const requestedPricing = this.modelRouter.getResolvedPricing(resolvedModelId);
 		return attempts.map((a) => {
 			// An inline credited retry served this attempt on another model: label
@@ -2169,6 +2189,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return this.modelRouter.getRouteId(resolution.modelId) ?? resolution.modelId;
 		}
 		if (resolution?.kind === "remote") {
+			// The route that served (or last failed) this relay, before the first
+			// advertised candidate: a multi-route stream must not be labeled by
+			// whichever route ranked first.
+			const observed =
+				this.relayMetadataRef.routeId ??
+				this.relayMetadataRef.failedAttempts?.at(-1)?.routeId ??
+				this.relayMetadataRef.failedAttempts?.at(-1)?.routeKey;
+			if (observed) return observed;
 			const advertised = resolution.hosts.find((h) => h.routeId)?.routeId;
 			if (advertised) return advertised;
 			const names = resolution.hosts.map((h) => h.host_name).join("/");
@@ -2377,9 +2405,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// events. A single clean attempt keeps the bare four-component breakdown,
 			// byte-identical to a pre-slice-5 turn.
 			const dispatchedResolution = this.lastModelResolution;
-			const dispatchedRouteId = getResolvedRouteId(dispatchedResolution, (id) =>
-				this.modelRouter.getRouteId(id),
-			);
+			const dispatchedRouteId = this.servedRouteId(dispatchedResolution);
 			// When an inline credited retry served the turn on another model, resolve
 			// that substitute so `turns.route_id` names the substitute's route (never
 			// the original's) and later turns stay on the substitute (R-RT20).
@@ -2489,12 +2515,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.settleClaimedTrial(dispatchedResolution.modelId);
 			}
 			// A remote route this host backed off recovers when it serves a turn here.
+			// Routes the same stream walked past before the serving one still failed:
+			// record each with its own outcome (#684).
 			if (metrics.status === "success" && dispatchedResolution?.kind === "remote") {
-				const served = dispatchedResolution.hosts.find(
-					(host) => host.host_name === this.relayMetadataRef.hostName,
+				const recorded = recordRemoteRouteOutcomes(
+					this.modelRouter,
+					this.relayMetadataRef.failedAttempts ?? [],
 				);
-				if (served) {
-					const key = relayHostRouteKey(served);
+				for (const key of recorded) this.settleClaimedTrial(key);
+				const key = servedRelayRouteKey(dispatchedResolution.hosts, this.relayMetadataRef);
+				if (key !== null) {
 					this.modelRouter.recordRouteSuccess(key);
 					this.settleClaimedTrial(key);
 				}
@@ -2657,12 +2687,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	/** The route key of the remote host that served the current relay, if known. */
 	private servedRemoteRouteKey(resolution: ModelResolution | null | undefined): string | null {
 		if (resolution?.kind !== "remote") return null;
-		const hostName = this.relayMetadataRef.hostName;
-		const served =
-			(hostName !== undefined
-				? resolution.hosts.find((host) => host.host_name === hostName)
-				: undefined) ?? resolution.hosts[0];
-		return served ? relayHostRouteKey(served) : null;
+		const served = servedRelayRouteKey(resolution.hosts, this.relayMetadataRef);
+		if (served !== null) return served;
+		return resolution.hosts[0] ? relayHostRouteKey(resolution.hosts[0]) : null;
+	}
+
+	/**
+	 * The RouteId that served a resolution: for a relay, the route whose attempt
+	 * delivered output (a stream that failed over serves on a later candidate),
+	 * else the first advertised candidate.
+	 */
+	private servedRouteId(resolution: ModelResolution | null): string | null {
+		if (resolution?.kind === "remote" && this.relayMetadataRef.routeKey !== undefined) {
+			return this.relayMetadataRef.routeId ?? null;
+		}
+		return getResolvedRouteId(resolution, (id) => this.modelRouter.getRouteId(id));
 	}
 
 	/**
@@ -3832,7 +3871,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					resolution.modelId,
 				);
 			case "remote": {
-				const servedRef: { hostName?: string; firstChunkLatencyMs?: number } = {};
+				const servedRef: RelayMetadataRef = {};
 				return this.summaryRelayWithLocalFailover(
 					modelId,
 					createRelayBackend(
@@ -3871,7 +3910,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		modelId: string,
 		relay: LLMBackend,
 		hosts: EligibleHost[],
-		servedRef: { hostName?: string } = {},
+		servedRef: RelayMetadataRef = {},
 	): LLMBackend {
 		const modelRouter = this.modelRouter;
 		const ctx = this.ctx;
@@ -3887,9 +3926,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							if (chunk.type === "done") sawDone = true;
 							yield chunk;
 						}
-						const served = hosts.find((host) => host.host_name === servedRef.hostName);
-						if (sawDone && served && !params.signal?.aborted) {
-							modelRouter.recordRouteSuccess(relayHostRouteKey(served));
+						if (sawDone && !params.signal?.aborted) {
+							recordRemoteRouteOutcomes(modelRouter, servedRef.failedAttempts ?? []);
+							const served = servedRelayRouteKey(hosts, servedRef);
+							if (served !== null) modelRouter.recordRouteSuccess(served);
 						}
 						return;
 					} catch (error) {
@@ -3898,7 +3938,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						if (params.signal?.aborted) throw error;
 						const consumed = attempt?.attemptedRouteKeys ?? hosts.map(relayHostRouteKey);
 						const errorKind = classifyRouteError(error);
-						for (const key of consumed) modelRouter.recordRouteFailure(key, { errorKind });
+						// Each consumed route backs off with its own cause and provider
+						// reset, exactly as on the turn path (#684, #720).
+						recordRemoteRouteOutcomes(modelRouter, getRelayRouteOutcomes(error, hosts));
 						const next = resolveModel(modelId, modelRouter, ctx.db, ctx.siteId, undefined, {
 							excludeRouteIds: new Set(consumed),
 							sameLogicalModelOnly: true,
@@ -4609,6 +4651,40 @@ function noticeIdentity(content: string): string | null {
  * Routes the chain skipped as ineligible follow with their reasons (#684), so
  * an exhausted chain also says why no other route was tried.
  */
+/**
+ * Record each failed relay attempt against this host's health for that remote
+ * route, with the attempt's own error class and provider reset (#684, #720).
+ * An attempt that delivered output and a request-scoped 413 are not route
+ * failures. Returns the route keys recorded.
+ */
+function recordRemoteRouteOutcomes(
+	modelRouter: Pick<ModelRouter, "recordRouteFailure">,
+	outcomes: ReadonlyArray<RelayRouteOutcome>,
+): string[] {
+	const recorded: string[] = [];
+	for (const outcome of outcomes) {
+		if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+		if (outcome.error instanceof LLMRefusalError) continue;
+		modelRouter.recordRouteFailure(outcome.routeKey, {
+			errorKind: outcome.errorKind,
+			...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
+		});
+		recorded.push(outcome.routeKey);
+	}
+	return recorded;
+}
+
+/** The route key whose attempt delivered a relay's output, or null when unknown. */
+function servedRelayRouteKey(
+	hosts: ReadonlyArray<EligibleHost>,
+	ref: RelayMetadataRef,
+): string | null {
+	if (ref.routeKey !== undefined) return ref.routeKey;
+	if (ref.hostName === undefined) return null;
+	const served = hosts.find((host) => host.host_name === ref.hostName);
+	return served ? relayHostRouteKey(served) : null;
+}
+
 function formatRouteFailureChain(
 	finalError: string,
 	chain: ReadonlyArray<{ routeId: string; error: string }>,

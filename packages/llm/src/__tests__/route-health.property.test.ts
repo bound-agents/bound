@@ -32,7 +32,13 @@ test("route health matches a deadline/claim model with eager and delayed observa
 				const health = new RouteHealth(() => now);
 				const model = new Map<
 					string,
-					{ count: number; deadline: number; claimed: boolean; errorKind: string }
+					{
+						count: number;
+						deadline: number;
+						claimed: boolean;
+						errorKind: string;
+						resetBacked: boolean;
+					}
 				>();
 				function observe() {
 					// Observe aggregate recovery BEFORE querying individual routes, which may promote lazily.
@@ -57,6 +63,7 @@ test("route health matches a deadline/claim model with eager and delayed observa
 										consecutive_failures: x.count,
 										next_trial_at: x.deadline,
 										last_error_kind: x.errorKind,
+										...(x.resetBacked ? { reset_backed: true } : {}),
 									}
 								: {
 										status: "half_open",
@@ -79,7 +86,8 @@ test("route health matches a deadline/claim model with eager and delayed observa
 							let wait = 30_000;
 							for (let n = 1; n < count; n++) wait = Math.min(wait * 2, 14_400_000);
 							const deadline = now + (errorKind === "rate_limit" ? (retryAfterMs ?? wait) : wait);
-							model.set(id, { count, deadline, claimed: false, errorKind });
+							const resetBacked = errorKind === "rate_limit" && retryAfterMs !== undefined;
+							model.set(id, { count, deadline, claimed: false, errorKind, resetBacked });
 							health.recordFailure(id, { errorKind, retryAfterMs });
 							break;
 						}

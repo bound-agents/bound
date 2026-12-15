@@ -3049,6 +3049,9 @@ export class RelayProcessor {
 				streamId,
 				requestId: entry.id,
 				sourceSiteId: entry.source_site_id,
+				backendId: resolvedModelId,
+				routeId: this.modelRouter.getRouteId(resolvedModelId) ?? null,
+				requestedRouteId: payload.route_id ?? null,
 			});
 			const chatStream = backend.chat({
 				// Compatibility-only fallback for requests spooled before threadId existed.

@@ -537,6 +537,15 @@ export class ModelRouter {
 	}
 
 	/**
+	 * RouteIds (and local backend ids) backed off until a provider-reported
+	 * usage-limit reset, with the reset deadline (epoch ms). Unlike a transport
+	 * cooldown, the provider already rejected every request before `until`.
+	 */
+	listResetBackedOffRouteIds(): Array<{ id: string; until: number }> {
+		return this.routeHealth.listResetBackedOff();
+	}
+
+	/**
 	 * Remote RouteIds (and local backend ids) this host holds `half_open`, with
 	 * whether the single per-host trial slot is taken (R-RT12). A loop host uses
 	 * this to keep every thread but the one trial off a recovering remote route.
