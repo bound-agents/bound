@@ -1,6 +1,6 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, findTaskWorkspaceBinding } from "@bound/core";
+import { advertiseWorkspaceSession, applySchema, findTaskWorkspaceBinding } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createTaskTool } from "../task";
 
@@ -465,16 +465,60 @@ describe("Native Task Tool", () => {
 	});
 
 	describe("action=schedule workspace (#342)", () => {
-		it("binds the task to a headless workspace", async () => {
+		it("binds the task to a headless workspace and warns when nothing serves it (#749)", async () => {
 			const tool = createTaskTool(toolContext);
-			const taskId = await getExecute(tool)({
+			const result = await getExecute(tool)({
 				action: "schedule",
 				task_description: "run the tests",
 				delay: "now",
 				workspace: "bound@MSI",
 			});
+			const [taskId, note] = result.split("\n");
 			expect(taskId).not.toMatch(/Error/);
-			expect(findTaskWorkspaceBinding(db, taskId.trim())).toEqual({ name: "bound", host: "MSI" });
+			expect(findTaskWorkspaceBinding(db, taskId ?? "")).toEqual({ name: "bound", host: "MSI" });
+			expect(note).toContain("no live satellite serves workspace 'bound@MSI'");
+		});
+
+		it("reports the serving satellite when a workspace session is advertised (#749)", async () => {
+			advertiseWorkspaceSession(db, {
+				siteId,
+				connectionId: "conn-1",
+				name: "bound",
+				hostName: "MSI",
+				clientTools: "[]",
+			});
+			const tool = createTaskTool(toolContext);
+			const result = await getExecute(tool)({
+				action: "schedule",
+				task_description: "run the tests",
+				delay: "now",
+				workspace: "bound",
+			});
+			const [taskId, note] = result.split("\n");
+			expect(findTaskWorkspaceBinding(db, taskId ?? "")).toEqual({ name: "bound", host: null });
+			expect(note).toBe("Workspace 'bound' is served by bound@MSI.");
+		});
+
+		it("ignores an advertisement from a stale remote host (#749)", async () => {
+			const stale = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, online_at, modified_at, deleted, work_spool_capable, credentials_capable) VALUES ('peer', 'MSI', ?, ?, 0, 1, 0)",
+				[stale, stale],
+			);
+			advertiseWorkspaceSession(db, {
+				siteId: "peer",
+				connectionId: "conn-1",
+				name: "bound",
+				hostName: "MSI",
+				clientTools: "[]",
+			});
+			const result = await getExecute(createTaskTool(toolContext))({
+				action: "schedule",
+				task_description: "run the tests",
+				delay: "now",
+				workspace: "bound@MSI",
+			});
+			expect(result).toContain("no live satellite serves workspace 'bound@MSI'");
 		});
 
 		it("rejects a malformed workspace and creates no task", async () => {

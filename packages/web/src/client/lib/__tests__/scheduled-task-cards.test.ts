@@ -21,6 +21,41 @@ describe("extractScheduledTaskRefs", () => {
 		expect(refs[0]?.taskId).toBe(UUID);
 	});
 
+	it("returns a ref for a workspace-bound schedule whose result appends a serving note", () => {
+		const refs = extractScheduledTaskRefs(
+			[
+				{
+					id: "tu1",
+					name: "task",
+					input: { action: "schedule", workspace: "bound@host-a" },
+				},
+				{
+					id: "tu2",
+					name: "task",
+					input: { action: "schedule", workspace: "bound@host-b" },
+				},
+			],
+			{
+				tu1: { content: `${UUID}\nWorkspace bound@host-a is served by a live satellite.` },
+				tu2: {
+					content: `${UUID2}\nWarning: no live satellite serves workspace bound@host-b; firings fail until one connects.`,
+				},
+			},
+		);
+		expect(refs).toEqual([
+			{ toolUseId: "tu1", taskId: UUID },
+			{ toolUseId: "tu2", taskId: UUID2 },
+		]);
+	});
+
+	it("skips results whose first line is not a bare UUID even if a later line is", () => {
+		const refs = extractScheduledTaskRefs(
+			[{ id: "tu1", name: "task", input: { action: "schedule" } }],
+			{ tu1: { content: `scheduled:\n${UUID}` } },
+		);
+		expect(refs).toEqual([]);
+	});
+
 	it("skips non-task tool calls", () => {
 		const refs = extractScheduledTaskRefs(
 			[{ id: "tu1", name: "query", input: { sql: "SELECT 1" } }],

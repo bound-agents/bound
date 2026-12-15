@@ -2012,16 +2012,23 @@ export class Scheduler {
 				// headless workspace session on every firing (cron rotation mints a
 				// fresh thread), so the run gets boundless_* tools with no TUI.
 				const taskWorkspace = findTaskWorkspaceBinding(this.ctx.db, task.id);
+				// Resolved once per firing; reused for the loop's client tools below.
+				let workspaceSession: SchedulerClientToolResolution | undefined;
 				if (taskWorkspace) {
+					const workspaceRef = taskWorkspace.host
+						? `${taskWorkspace.name}@${taskWorkspace.host}`
+						: taskWorkspace.name;
 					const current = findThreadWorkspaceBinding(this.ctx.db, threadId);
 					if (current?.name !== taskWorkspace.name || current?.host !== taskWorkspace.host) {
-						setThreadWorkspaceBinding(
-							this.ctx.db,
-							threadId,
-							taskWorkspace.host
-								? `${taskWorkspace.name}@${taskWorkspace.host}`
-								: taskWorkspace.name,
-							this.ctx.siteId,
+						setThreadWorkspaceBinding(this.ctx.db, threadId, workspaceRef, this.ctx.siteId);
+					}
+					// #749: a firing no live satellite serves would run without its host
+					// tools. Fail it here, before any wakeup row or model turn, through the
+					// hard-error path (failure count, alert, normal retry/reschedule).
+					workspaceSession = this.config.clientToolResolver?.(threadId);
+					if (!workspaceSession?.clientTools || workspaceSession.clientTools.size === 0) {
+						throw new Error(
+							`no live satellite serves workspace '${workspaceRef}'; the task did not run. Start \`boundless --workspace\` for it (or reschedule against a served workspace).`,
 						);
 					}
 				}
@@ -2426,7 +2433,7 @@ export class Scheduler {
 					this.config.clientToolResolver &&
 					(taskWorkspace !== null || findThreadWorkspaceBinding(this.ctx.db, threadId) !== null)
 				) {
-					const session = this.config.clientToolResolver(threadId);
+					const session = workspaceSession ?? this.config.clientToolResolver(threadId);
 					if (session.clientTools && session.clientTools.size > 0) {
 						loopConfig.clientTools = session.clientTools;
 						loopConfig.connectionId = session.connectionId;

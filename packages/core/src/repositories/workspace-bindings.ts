@@ -326,6 +326,32 @@ export function listRemoteWorkspaceSessionsForThreads(
 		const ref = findThreadWorkspaceBinding(db, id);
 		return ref ? [ref] : [];
 	});
+	return listAdvertisementsMatching(db, refs, localSiteId, false, staleMs, now);
+}
+
+/**
+ * Workspace sessions currently serving `ref` (#749): this host's own
+ * advertisements plus those of other hosts whose heartbeat is fresh by the
+ * client-session rule. Empty when no live satellite serves the workspace.
+ */
+export function listWorkspaceSessionsServingRef(
+	db: Database,
+	ref: WorkspaceRef,
+	localSiteId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): WorkspaceSessionAdvertisement[] {
+	return listAdvertisementsMatching(db, [ref], localSiteId, true, staleMs, now);
+}
+
+function listAdvertisementsMatching(
+	db: Database,
+	refs: WorkspaceRef[],
+	localSiteId: string,
+	includeLocal: boolean,
+	staleMs: number,
+	now: number,
+): WorkspaceSessionAdvertisement[] {
 	if (refs.length === 0) return [];
 	const rows = getAll(
 		db,
@@ -335,12 +361,17 @@ export function listRemoteWorkspaceSessionsForThreads(
 			.where("key", "like", `${WORKSPACE_SESSION_KEY_PREFIX}%`)
 			.where("deleted", "=", 0),
 	);
+	const local: WorkspaceSessionAdvertisement[] = [];
 	const candidates = rows.flatMap(({ value }) => {
 		const ad = parseAdvertisement(value);
-		if (!ad || ad.siteId === localSiteId) return [];
-		return refs.some((ref) => workspaceRefMatches(ref, ad.name, ad.hostName)) ? [ad] : [];
+		if (!ad || !refs.some((ref) => workspaceRefMatches(ref, ad.name, ad.hostName))) return [];
+		if (ad.siteId === localSiteId) {
+			if (includeLocal) local.push(ad);
+			return [];
+		}
+		return [ad];
 	});
-	if (candidates.length === 0) return [];
+	if (candidates.length === 0) return local;
 	const hosts = getAll(
 		db,
 		queryBuilder
@@ -356,7 +387,8 @@ export function listRemoteWorkspaceSessionsForThreads(
 		const ts = tsRaw ? new Date(tsRaw).getTime() : Number.NaN;
 		if (ts >= cutoff) freshness.set(host.site_id, ts);
 	}
-	return candidates
+	const remote = candidates
 		.filter((c) => freshness.has(c.siteId))
 		.sort((a, b) => (freshness.get(b.siteId) ?? 0) - (freshness.get(a.siteId) ?? 0));
+	return [...local, ...remote];
 }

@@ -2,6 +2,7 @@ import {
 	findLiveThreadById,
 	findTaskExistenceById,
 	insertRow,
+	listWorkspaceSessionsServingRef,
 	parseWorkspaceRef,
 	setTaskWorkspaceBinding,
 	updateRow,
@@ -299,9 +300,24 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 
 	if (workspace !== undefined) {
 		setTaskWorkspaceBinding(ctx.db, taskId, workspace, ctx.siteId);
+		return `${taskId}\n${describeWorkspaceServing(ctx, workspace)}`;
 	}
 
 	return taskId;
+}
+
+/**
+ * #749: say at schedule time whether a live satellite serves the workspace, so
+ * a binding nothing serves is visible before the task fires (and fails fast).
+ */
+function describeWorkspaceServing(ctx: ToolContext, workspace: string): string {
+	const ref = parseWorkspaceRef(workspace);
+	const serving = ref ? listWorkspaceSessionsServingRef(ctx.db, ref, ctx.siteId) : [];
+	if (serving.length === 0) {
+		return `Warning: no live satellite serves workspace '${workspace}' right now. Unless a \`boundless --workspace\` session for it connects before the task fires, the firing fails without running.`;
+	}
+	const refs = [...new Set(serving.map((ad) => `${ad.name}@${ad.hostName}`))];
+	return `Workspace '${workspace}' is served by ${refs.join(", ")}.`;
 }
 
 function handleUpdate(input: TaskInput, ctx: ToolContext): string {

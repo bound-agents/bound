@@ -210,4 +210,73 @@ describe("Scheduler: workspace-bound tasks receive session client tools (#697)",
 		expect(config.frozenSessionPrompt).toBeUndefined();
 		expect(config.systemPromptAddition).toBe("Task errand instructions.");
 	});
+
+	// #749: a workspace-bound firing that no live satellite serves fails fast,
+	// naming the workspace, before any wakeup row is written or model turn runs.
+	async function fireUnserved(
+		resolver: ((threadId: string) => SchedulerClientToolResolution) | undefined,
+	): Promise<{ loopsCreated: number; taskId: string }> {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		insertTask(taskId, threadId, null);
+		setTaskWorkspaceBinding(db, taskId, "bound@MSI", siteId);
+		let loopsCreated = 0;
+		const factory = () => {
+			loopsCreated++;
+			return {
+				run: async (): Promise<AgentLoopResult> => ({
+					messagesCreated: 1,
+					toolCallsMade: 0,
+					filesChanged: 0,
+				}),
+			} as never;
+		};
+		const scheduler = new Scheduler(makeCtx(), factory, {
+			clientToolResolver: resolver,
+			retryBackoffMs: 60_000,
+		});
+		const { stop } = scheduler.start(10);
+		try {
+			await waitFor(
+				() => {
+					const row = db.query("SELECT error FROM tasks WHERE id = ?").get(taskId) as {
+						error: string | null;
+					} | null;
+					return Boolean(row?.error);
+				},
+				{ timeoutMs: 5000, message: "task did not fail" },
+			);
+		} finally {
+			stop();
+		}
+		return { loopsCreated, taskId };
+	}
+
+	for (const [label, resolver] of [
+		[
+			"the resolver finds no session tools",
+			(): SchedulerClientToolResolution => ({
+				clientTools: undefined,
+				connectionId: undefined,
+				systemPromptAddition: undefined,
+				frozenSessionPrompt: undefined,
+			}),
+		],
+		["no client-tool resolver is wired", undefined],
+	] as const) {
+		it(`fails a workspace-bound firing fast when ${label} (#749)`, async () => {
+			const { loopsCreated, taskId } = await fireUnserved(resolver);
+			expect(loopsCreated).toBe(0);
+			const row = db
+				.query("SELECT error, consecutive_failures FROM tasks WHERE id = ?")
+				.get(taskId) as { error: string; consecutive_failures: number };
+			expect(row.error).toContain("bound@MSI");
+			expect(row.error).toContain("no live satellite serves workspace");
+			expect(row.consecutive_failures).toBe(1);
+			const wakeups = db
+				.query("SELECT COUNT(*) AS n FROM messages WHERE role = 'developer'")
+				.get() as { n: number };
+			expect(wakeups.n).toBe(0);
+		});
+	}
 });
