@@ -49,6 +49,14 @@ if (mode.startsWith("exit:")) {
 } else if (mode === "ignore-term") {
 	process.on("SIGTERM", () => mark("term"));
 	stayAlive();
+} else if (mode === "drain") {
+	// A supervised daemon's drained restart: SIGUSR2 -> exit RESTART_EXIT_CODE.
+	process.on("SIGUSR2", () => {
+		mark("usr2");
+		process.exit(75);
+	});
+	process.on("SIGTERM", () => process.exit(0));
+	stayAlive();
 } else {
 	process.exit(2);
 }

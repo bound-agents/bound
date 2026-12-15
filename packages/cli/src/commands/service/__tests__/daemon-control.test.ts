@@ -11,8 +11,11 @@ import {
 	type DaemonControlOptions,
 	daemonRolloverLogPath,
 	daemonRolloverOutcomePath,
+	evaluateServiceEnvCheck,
 	isNativeExecutableHeader,
 	readOutcomeJson,
+	readServiceEnvCheck,
+	serviceEnvCheckPath,
 } from "../daemon-control";
 import { writeServiceEnvFile } from "../env-file";
 import { resolveServicePaths, type ServicePaths } from "../paths";
@@ -666,6 +669,114 @@ describe("daemon control (#532)", () => {
 			expect(existsSync(envFile())).toBe(false);
 			h.flush();
 			expect(h.signals).toEqual([]);
+		});
+
+		describe("post-respawn verification (#751)", () => {
+			const posix = it.skipIf(process.platform === "win32");
+			const capable = (): SupervisorState => ({ ...state, capabilities: ["env-reread", "reexec"] });
+
+			posix(
+				"says the change applies at next supervisor restart for a pre-#751 supervisor",
+				async () => {
+					const h = harness(state);
+					const result = await createDaemonControl(options, h.deps).setServiceEnv({
+						set: ["BOUND_MEMORY_LOG_MS=30000"],
+						unset: [],
+					});
+					const message = result.ok ? result.message : "";
+					expect(message).toContain("applies at next supervisor restart");
+					expect(message).toContain(`pid ${SUPERVISOR_PID}`);
+					expect(message).not.toContain("respawns it with the new environment");
+				},
+			);
+
+			posix("records digests, then the respawned daemon reports applied or mismatch", async () => {
+				writeServiceEnvFile(envFile(), new Map([["BOUND_LOG_MAX_SIZE", "10m"]]));
+				const h = harness(capable());
+				const result = await createDaemonControl(options, h.deps).setServiceEnv({
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: ["BOUND_LOG_MAX_SIZE"],
+				});
+				expect(result.ok && result.message).toContain("respawns it with the new environment");
+				const checkFile = serviceEnvCheckPath(dataDir);
+				const raw = readFileSync(checkFile, "utf-8");
+				expect(raw).not.toContain("30000");
+				expect(statSync(checkFile).mode & 0o777).toBe(0o600);
+				expect(readServiceEnvCheck(checkFile)?.status).toBe("pending");
+				// Same process: nothing to check yet.
+				const before = createDaemonControl(options, h.deps).status().lastServiceEnv;
+				expect(before?.status).toBe("pending");
+				expect(before?.keys).toEqual(["BOUND_LOG_MAX_SIZE", "BOUND_MEMORY_LOG_MS"]);
+
+				// A respawn that kept the old environment (stale supervisor).
+				const logs: Array<[string, string, Record<string, unknown>]> = [];
+				const stale = createDaemonControl(
+					{
+						...options,
+						pid: DAEMON_PID + 1,
+						env: { BOUND_SUPERVISED: "1", BOUND_LOG_MAX_SIZE: "10m" },
+						log: (level, message, meta) => logs.push([level, message, meta]),
+					},
+					h.deps,
+				);
+				const seen = stale.status().lastServiceEnv;
+				expect(seen?.status).toBe("mismatch");
+				expect(seen?.mismatched).toEqual(["BOUND_LOG_MAX_SIZE", "BOUND_MEMORY_LOG_MS"]);
+				expect(seen?.checked_pid).toBe(DAEMON_PID + 1);
+				expect(logs[0]?.[0]).toBe("warn");
+				expect(logs[0]?.[1]).toContain("applies at next supervisor restart");
+				expect(JSON.stringify(logs)).not.toContain("30000");
+
+				// A checked record is not re-evaluated by a later boot.
+				const later = createDaemonControl(
+					{ ...options, pid: DAEMON_PID + 2, env: { BOUND_SUPERVISED: "1" } },
+					h.deps,
+				);
+				expect(later.status().lastServiceEnv?.checked_pid).toBe(DAEMON_PID + 1);
+			});
+
+			it("evaluates applied, missing, and unset keys against the respawned env", () => {
+				const digest = (v: string) => new Bun.CryptoHasher("sha256").update(v).digest("hex");
+				const record = {
+					requested_at: "t",
+					requested_by_pid: 1,
+					expected: { A: digest("1"), B: null },
+					status: "pending" as const,
+					mismatched: [],
+					checked_at: null,
+					checked_pid: null,
+				};
+				const now = new Date("2026-12-15T23:00:00Z");
+				expect(evaluateServiceEnvCheck(record, { A: "1" }, 2, now)?.status).toBe("applied");
+				expect(evaluateServiceEnvCheck(record, { A: "2", B: "x" }, 2, now)?.mismatched).toEqual([
+					"A",
+					"B",
+				]);
+				expect(evaluateServiceEnvCheck(record, {}, 1, now)).toBeNull();
+				expect(evaluateServiceEnvCheck(null, {}, 2, now)).toBeNull();
+				expect(readServiceEnvCheck(join(root, "none.json"))).toBeNull();
+			});
+		});
+	});
+
+	describe("status reports the supervisor (#751)", () => {
+		it("names the supervisor pid, start time, commit, and flags a stale one", () => {
+			const h = harness({ ...state, capabilities: ["env-reread"] });
+			const status = createDaemonControl(options, h.deps).status();
+			expect(status.commit).toBe("old1234");
+			expect(status.supervisor).toEqual({
+				pid: SUPERVISOR_PID,
+				startedAt: state.startedAt,
+				commit: "abc",
+				capabilities: ["env-reread"],
+				stale: true,
+			});
+			const same = harness({ ...state, commit: "old1234" });
+			expect(createDaemonControl(options, same.deps).status().supervisor).toMatchObject({
+				stale: false,
+				capabilities: [],
+			});
+			expect(createDaemonControl(options, harness(null).deps).status().supervisor).toBeNull();
 		});
 	});
 });

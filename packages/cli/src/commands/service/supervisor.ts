@@ -3,6 +3,13 @@
 // RESTART_EXIT_CODE, so the daemon can restart itself without the service
 // manager seeing a failure. Any other exit is passed up for the manager's
 // on-failure policy to act on.
+//
+// On POSIX it also re-execs itself (#751): when `<data_dir>/supervisor.reexec`
+// appears (`bound service upgrade` writes it after swapping binaries), it
+// drains the daemon with SIGUSR2, waits for it to exit, and execve()s the
+// installed binary with its own argv. The pid stays the same, so launchd and
+// systemd keep tracking the same process, and supervisor-side code reaches the
+// host with the rollout instead of waiting for an out-of-band service restart.
 
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
@@ -11,10 +18,16 @@ import type { Result } from "@bound/shared";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
 import { readServiceEnvFile } from "./env-file.js";
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from "./exit-codes.js";
-import { daemonStopFile, type ServicePaths, supervisorStopFile } from "./paths.js";
+import {
+	daemonStopFile,
+	type ServicePaths,
+	supervisorReexecFile,
+	supervisorStopFile,
+} from "./paths.js";
 import { DATA_DIR_ENV } from "./shutdown-signal.js";
 import {
 	resolveCommitHash,
+	type SupervisorCapability,
 	type SupervisorEventKind,
 	type SupervisorState,
 	writeSupervisorState,
@@ -55,6 +68,12 @@ export interface SupervisorDeps {
 	 * (#617, #635); resolves with the restored paths.
 	 */
 	reconcileSwap: (binDir: string, platform: NodeJS.Platform) => Result<string[], string>;
+	/**
+	 * Replaces this process with `file` (#751). Never returns on success; a
+	 * throw is a failed exec, after which the supervisor keeps running. A test
+	 * double that returns normally ends the run with 0.
+	 */
+	execve: (file: string, argv: string[], env: Record<string, string>) => void;
 }
 
 /** More than this many restart exits inside {@link STORM_WINDOW_MS} ends the run. */
@@ -101,6 +120,22 @@ export function daemonArgv(paths: ServicePaths): string[] {
 		"--config-dir",
 		paths.configDir,
 	];
+}
+
+/** `[execPath, (script,) "supervise", "--config-dir", configDir]`: what a re-exec runs (#751). */
+export function supervisorArgv(paths: ServicePaths): string[] {
+	return [
+		paths.execPath,
+		...(paths.scriptPath ? [paths.scriptPath] : []),
+		"supervise",
+		"--config-dir",
+		paths.configDir,
+	];
+}
+
+/** What this supervisor advertises in supervisor.json (#751). Windows has no execve. */
+export function supervisorCapabilities(platform: NodeJS.Platform): SupervisorCapability[] {
+	return platform === "win32" ? ["env-reread"] : ["env-reread", "reexec"];
 }
 
 /**
@@ -168,6 +203,12 @@ export async function runSupervisor(
 		},
 		writeFile: (path, text) => writeFileSync(path, text),
 		reconcileSwap: (binDir, platform) => reconcileInterruptedSwap(binDir, platform),
+		execve: (file, argv, env) => {
+			if (typeof process.execve !== "function") {
+				throw new Error("process.execve is not available in this runtime");
+			}
+			process.execve(file, argv, env);
+		},
 		...overrides,
 	};
 	const log = (message: string) => deps.io.error(`[supervise] ${message}`);
@@ -194,6 +235,7 @@ export async function runSupervisor(
 		startedAt: deps.now().toISOString(),
 		restartCount: 0,
 		lastEvent: { kind: "start", at: deps.now().toISOString(), exitCode: null, signal: null },
+		capabilities: supervisorCapabilities(deps.platform),
 	};
 	const record = (kind: SupervisorEventKind, exitCode: number | null, signal: string | null) => {
 		state.lastEvent = { kind, at: deps.now().toISOString(), exitCode, signal };
@@ -202,6 +244,7 @@ export async function runSupervisor(
 
 	let child: ChildHandle | null = null;
 	let stopping = false;
+	let reexecRequested = false;
 	let killTimer: ReturnType<typeof setTimeout> | null = null;
 	const stop = () => {
 		if (stopping) return;
@@ -247,6 +290,21 @@ export async function runSupervisor(
 				if (child) stop();
 			}, 200),
 		);
+	} else {
+		// #751: a re-exec request drains the daemon (SIGUSR2, the same drained
+		// restart `bound service restart` asks for); the loop below execs once it exits.
+		const reexecFile = supervisorReexecFile(paths.dataDir);
+		deps.unlink(reexecFile);
+		unregister.push(
+			deps.poll(() => {
+				if (!deps.exists(reexecFile)) return;
+				deps.unlink(reexecFile);
+				if (stopping || reexecRequested) return;
+				reexecRequested = true;
+				log("re-exec requested; draining the daemon before replacing the supervisor");
+				child?.kill("SIGUSR2");
+			}, 200),
+		);
 	}
 
 	const restartTimes: number[] = [];
@@ -275,6 +333,24 @@ export async function runSupervisor(
 				record("stop", code, signal);
 				log("daemon stopped");
 				return 0;
+			}
+			if (reexecRequested) {
+				reexecRequested = false;
+				const next = supervisorArgv(paths);
+				log(`daemon exited with ${signal ?? `code ${code}`}; re-executing ${next.join(" ")}`);
+				try {
+					deps.execve(paths.execPath, next, definedEnv(deps.processEnv));
+					return 0;
+				} catch (error) {
+					// The old image is still running: respawn the daemon as for a restart.
+					log(
+						`re-exec failed: ${error instanceof Error ? error.message : error}; respawning the daemon under the running supervisor`,
+					);
+					state.restartCount += 1;
+					const reread = readServiceEnvFile(paths.envFile);
+					if (reread.ok) env = childEnv(reread.value);
+					continue;
+				}
 			}
 			if (signal === null && code === RESTART_EXIT_CODE) {
 				const nowMs = deps.now().getTime();

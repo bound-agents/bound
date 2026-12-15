@@ -41,9 +41,15 @@ import { isPidAlive } from "../../lib/pid.js";
 import { readServiceEnvFile } from "./env-file.js";
 import { bunCommandRunner, type CommandResult, selectServiceManager } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
-import { resolveServicePaths, type ServicePaths, serviceBinary, serviceBinDir } from "./paths.js";
+import {
+	resolveServicePaths,
+	type ServicePaths,
+	serviceBinary,
+	serviceBinDir,
+	supervisorReexecFile,
+} from "./paths.js";
 import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "./restart.js";
-import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
+import { readSupervisorState, type SupervisorState, supervisorCan } from "./supervisor-state.js";
 
 /** Release targets `bound service upgrade` can install. */
 export type ReleaseTarget = "darwin-arm64" | "linux-amd64" | "linux-arm64" | "windows-x64";
@@ -147,6 +153,14 @@ export interface ServiceUpgradeDeps {
 	 * this process may create and delete files there, else why not (#665).
 	 */
 	probeWritable: (dir: string) => string | null;
+	/**
+	 * The commit `binary --version` reports (`bound X (<commit>, built ...)`), or
+	 * null when it cannot tell (#751). Compared with the running supervisor's
+	 * recorded commit to decide whether the supervisor must re-exec.
+	 */
+	buildCommit: (binary: string) => Promise<string | null>;
+	/** Asks the running supervisor to drain its daemon and re-exec the installed binary (#751). */
+	requestReexec: (paths: ServicePaths) => void;
 }
 
 /** Maps `(platform, arch)` to the release target, or explains why there is none. */
@@ -278,12 +292,46 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		clearQuarantine: clearQuarantineWithXattr,
 		startService: () => startWithServiceManager(overrides.platform ?? process.platform),
 		probeWritable: probeWritableDir,
+		buildCommit: probeBuildCommit,
+		requestReexec: (paths) => writeFileSync(supervisorReexecFile(paths.dataDir), ""),
 		...overrides,
 	};
 }
 
 function isAlive(kill: ServiceUpgradeDeps["kill"], pid: number | null): pid is number {
 	return pid !== null && isPidAlive(pid, kill);
+}
+
+/** The commit in a `bound X (<commit>, built ...)` version line, or null. */
+export function parseVersionCommit(line: string): string | null {
+	const commit = /^bound \S+ \(([^,\s)]+)/.exec(line.trim())?.[1];
+	return commit && commit !== "dev" ? commit : null;
+}
+
+async function probeBuildCommit(binary: string): Promise<string | null> {
+	const result = await spawnPreflight([binary, "--version"], tmpdir());
+	if (result.code !== 0) return null;
+	return parseVersionCommit(result.stdout.split("\n")[0] ?? "");
+}
+
+/**
+ * How the upgrade restarts onto the new binaries (#751): `reexec` when the
+ * running supervisor's commit differs from the new build and it can re-exec
+ * itself; otherwise a drained daemon restart under the running supervisor,
+ * with `staleSupervisor` set when that supervisor keeps running old code.
+ */
+export function planSupervisorRestart(
+	state: SupervisorState,
+	newCommit: string | null,
+	platform: NodeJS.Platform,
+): { mode: "restart" | "reexec"; staleSupervisor: boolean } {
+	if (newCommit === null || state.commit === newCommit) {
+		return { mode: "restart", staleSupervisor: false };
+	}
+	if (platform !== "win32" && supervisorCan(state, "reexec")) {
+		return { mode: "reexec", staleSupervisor: false };
+	}
+	return { mode: "restart", staleSupervisor: true };
 }
 
 /**
@@ -1194,8 +1242,9 @@ async function runUpgradeSteps(
 	deps.io.log(`Installed ${label}; previous binaries kept as *.prev.`);
 
 	let failure: string | null;
+	const forward = { reexecRequested: false };
 	try {
-		failure = await restartAndVerify(deps, paths, restartTimeoutMs, supervised.value);
+		failure = await restartAndVerify(deps, paths, restartTimeoutMs, supervised.value, forward);
 	} catch (error) {
 		failure = `restarting the new binaries threw: ${errorMessage(error)}`;
 	}
@@ -1210,13 +1259,37 @@ async function runUpgradeSteps(
 		deps.io.error(`rollback failed: ${restored.error}`);
 		return 1;
 	}
+	// #751: a supervisor that already re-exec'd onto the new image must re-exec
+	// back onto the restored binary; a daemon restart would leave the new
+	// supervisor code in charge of the previous daemon.
+	const reexecedOnto = forward.reexecRequested
+		? reexecedSupervisor(deps, paths, supervised.value)
+		: null;
 	let restartCode: number;
 	let restartError = "";
-	try {
-		restartCode = await deps.restart(paths, restartTimeoutMs);
-	} catch (error) {
+	if (reexecedOnto !== null) {
+		let restoredCommit: string | null = null;
+		try {
+			restoredCommit = await deps.buildCommit(paths.execPath);
+		} catch {
+			// Unknown commit: accept whichever image the supervisor re-execs into.
+		}
+		const back = await reexecAndWait(deps, paths, restartTimeoutMs, reexecedOnto, restoredCommit);
+		if (back.ok) {
+			deps.io.error(
+				`Rolled back to the previous binaries and re-executed supervisor pid ${back.value.supervisorPid} on ${back.value.commit}.`,
+			);
+			return 1;
+		}
 		restartCode = 1;
-		restartError = ` (${errorMessage(error)})`;
+		restartError = ` (re-exec back onto the previous binary: ${back.error})`;
+	} else {
+		try {
+			restartCode = await deps.restart(paths, restartTimeoutMs);
+		} catch (error) {
+			restartCode = 1;
+			restartError = ` (${errorMessage(error)})`;
+		}
 	}
 	if (restartCode === 0) {
 		deps.io.error("Rolled back to the previous binaries and restarted the daemon.");
@@ -1224,6 +1297,12 @@ async function runUpgradeSteps(
 	}
 	const down = supervisorDown(deps, paths);
 	if (down === null) {
+		if (reexecedOnto !== null) {
+			deps.io.error(
+				`Rolled back to the previous binaries; restarting them failed${restartError}, and the supervisor still runs ${readSupervisorState(paths.stateFile)?.commit ?? reexecedOnto.commit} over them; run \`bound service stop\` then \`bound service start\`.`,
+			);
+			return 1;
+		}
 		deps.io.error(
 			`Rolled back to the previous binaries; restarting them failed${restartError}, but the supervisor is still running and respawns the daemon with them.`,
 		);
@@ -1271,9 +1350,34 @@ async function restartAndVerify(
 	paths: ServicePaths,
 	timeoutMs: number,
 	before: SupervisorState,
+	forward: { reexecRequested: boolean },
 ): Promise<string | null> {
-	const code = await deps.restart(paths, timeoutMs);
-	if (code !== 0) return `restart exited ${code}`;
+	let newCommit: string | null = null;
+	try {
+		newCommit = await deps.buildCommit(paths.execPath);
+	} catch {
+		// Unknown commit: fall back to the daemon restart.
+	}
+	const plan = planSupervisorRestart(before, newCommit, deps.platform);
+	if (plan.mode === "reexec") {
+		deps.io.log(
+			`The supervisor runs ${before.commit}, the new build is ${newCommit}; asking it to drain the daemon and re-exec.`,
+		);
+		forward.reexecRequested = true;
+		const reexeced = await reexecAndWait(deps, paths, timeoutMs, before, newCommit);
+		if (!reexeced.ok) return reexeced.error;
+		deps.io.log(
+			`Supervisor pid ${reexeced.value.supervisorPid} re-executed on ${reexeced.value.commit}.`,
+		);
+	} else {
+		if (plan.staleSupervisor) {
+			deps.io.log(
+				`warning: the supervisor (pid ${before.supervisorPid}) runs ${before.commit} and cannot re-exec itself; the daemon restarts onto ${newCommit}, but supervisor changes apply at the next service-manager restart (\`bound service stop\` then \`bound service start\`).`,
+			);
+		}
+		const code = await deps.restart(paths, timeoutMs);
+		if (code !== 0) return `restart exited ${code}`;
+	}
 	const stable = await verifyStable(deps, paths, before.childPid ?? -1);
 	if (!stable.ok) return stable.error;
 	deps.io.log(`Daemon pid ${stable.value} stayed up for ${deps.stabilityMs}ms.`);
@@ -1281,6 +1385,73 @@ async function restartAndVerify(
 	if (!ready.ok) return ready.error;
 	deps.io.log(`Daemon pid ${stable.value} answers ${ready.value}.`);
 	return null;
+}
+
+/**
+ * Writes the re-exec request, then waits up to `timeoutMs` for supervisor.json
+ * to come from a new supervisor image (a different `startedAt`) running a new
+ * daemon on `expectedCommit` (any commit when null). execve keeps the pid, but
+ * the check accepts whatever live supervisor pid the new state names.
+ */
+async function reexecAndWait(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	timeoutMs: number,
+	before: SupervisorState,
+	expectedCommit: string | null,
+): Promise<Result<SupervisorState, string>> {
+	try {
+		deps.requestReexec(paths);
+	} catch (error) {
+		return err(`requesting the supervisor re-exec failed: ${errorMessage(error)}`);
+	}
+	const deadline = deps.now() + timeoutMs;
+	for (;;) {
+		const state = readSupervisorState(paths.stateFile);
+		if (state) {
+			const kind = state.lastEvent.kind;
+			if (kind === "crash" || kind === "stop" || kind === "restart-storm") {
+				return err(`supervisor reported "${kind}" instead of a re-exec`);
+			}
+			const fresh = state.startedAt !== before.startedAt;
+			if (fresh && expectedCommit !== null && state.commit !== expectedCommit) {
+				return err(
+					`the supervisor re-executed on ${state.commit}, expected ${expectedCommit}; see service.log`,
+				);
+			}
+			if (
+				fresh &&
+				state.childPid !== null &&
+				state.childPid !== before.childPid &&
+				isAlive(deps.kill, state.supervisorPid)
+			) {
+				return ok(state);
+			}
+			if (!fresh && state.restartCount > before.restartCount && state.childPid !== null) {
+				return err(
+					"the supervisor could not re-exec and respawned the daemon under its old image; see service.log",
+				);
+			}
+		}
+		if (deps.now() >= deadline) {
+			return err(`the supervisor did not re-exec within ${timeoutMs}ms`);
+		}
+		await deps.sleep(deps.pollIntervalMs);
+	}
+}
+
+/**
+ * The live supervisor state when the supervisor has re-exec'd since `before`
+ * (a different `startedAt`), whatever commit it landed on; otherwise null.
+ */
+function reexecedSupervisor(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	before: SupervisorState,
+): SupervisorState | null {
+	const state = readSupervisorState(paths.stateFile);
+	if (!state || state.startedAt === before.startedAt) return null;
+	return isAlive(deps.kill, state.supervisorPid) ? state : null;
 }
 
 /**

@@ -75,6 +75,14 @@ export function supervisorStopFile(dataDir: string): string {
 	return joinFor(dataDir, "service.stop");
 }
 
+/**
+ * Control file `bound service upgrade` writes to ask `bound supervise` to
+ * drain its daemon and re-exec itself from the installed binary (#751, POSIX).
+ */
+export function supervisorReexecFile(dataDir: string): string {
+	return joinFor(dataDir, "supervisor.reexec");
+}
+
 /** Control file the supervisor writes to ask `bound start` to stop (Windows has no SIGTERM). */
 export function daemonStopFile(dataDir: string): string {
 	return joinFor(dataDir, "daemon.stop");

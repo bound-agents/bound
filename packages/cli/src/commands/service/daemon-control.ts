@@ -14,6 +14,7 @@ import {
 	readFileSync,
 	readSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -26,6 +27,7 @@ import type {
 	DaemonRolloverCaller,
 	DaemonRolloverOutcome,
 	DaemonServiceEnvChange,
+	DaemonServiceEnvCheck,
 	Result,
 } from "@bound/shared";
 import { getBuildInfo } from "@bound/shared";
@@ -45,7 +47,7 @@ import {
 	type RolloverHandoff,
 	writeHandoffFile,
 } from "./rollover-notice.js";
-import { readSupervisorState, type SupervisorState } from "./supervisor-state.js";
+import { readSupervisorState, type SupervisorState, supervisorCan } from "./supervisor-state.js";
 import { preflight, releaseTarget, spawnPreflight } from "./upgrade.js";
 
 /** Where the detached rollover upgrade records its {@link DaemonRolloverOutcome}. */
@@ -56,6 +58,107 @@ export function daemonRolloverOutcomePath(dataDir: string): string {
 /** The detached rollover upgrade's stdout/stderr. */
 export function daemonRolloverLogPath(dataDir: string): string {
 	return join(dataDir, "daemon-rollover.log");
+}
+
+/**
+ * Where a `service_env` change records what the respawned daemon must see
+ * (#751): per key a SHA-256 of the value (null for an unset key), never the
+ * value itself, plus the check's outcome.
+ */
+export function serviceEnvCheckPath(dataDir: string): string {
+	return join(dataDir, "service-env-check.json");
+}
+
+/** The on-disk {@link serviceEnvCheckPath} record. */
+export interface ServiceEnvCheckRecord {
+	requested_at: string;
+	requested_by_pid: number;
+	/** Key -> sha256(value), or null when the change removed the key. */
+	expected: Record<string, string | null>;
+	status: "pending" | "applied" | "mismatch";
+	mismatched: string[];
+	checked_at: string | null;
+	checked_pid: number | null;
+}
+
+function sha256(value: string): string {
+	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+}
+
+/** The record at `path`, or null when it is absent or malformed. */
+export function readServiceEnvCheck(path: string): ServiceEnvCheckRecord | null {
+	if (!existsSync(path)) return null;
+	try {
+		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<ServiceEnvCheckRecord>;
+		if (
+			typeof raw.requested_at !== "string" ||
+			typeof raw.requested_by_pid !== "number" ||
+			typeof raw.expected !== "object" ||
+			raw.expected === null ||
+			(raw.status !== "pending" && raw.status !== "applied" && raw.status !== "mismatch")
+		) {
+			return null;
+		}
+		return {
+			requested_at: raw.requested_at,
+			requested_by_pid: raw.requested_by_pid,
+			expected: raw.expected,
+			status: raw.status,
+			mismatched: Array.isArray(raw.mismatched) ? raw.mismatched : [],
+			checked_at: typeof raw.checked_at === "string" ? raw.checked_at : null,
+			checked_pid: typeof raw.checked_pid === "number" ? raw.checked_pid : null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function writeServiceEnvCheck(path: string, record: ServiceEnvCheckRecord): void {
+	const tmp = `${path}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(record, null, "\t")}\n`, { mode: 0o600 });
+	renameSync(tmp, path);
+}
+
+/**
+ * Compares a pending check against `env` (the respawned daemon's own
+ * `process.env`). Null when there is nothing to check: no record, already
+ * checked, or written by this same process (it has not restarted yet).
+ */
+export function evaluateServiceEnvCheck(
+	record: ServiceEnvCheckRecord | null,
+	env: NodeJS.ProcessEnv,
+	pid: number,
+	now: Date,
+): ServiceEnvCheckRecord | null {
+	if (!record || record.status !== "pending" || record.requested_by_pid === pid) return null;
+	const mismatched = Object.entries(record.expected)
+		.filter(([key, digest]) => {
+			const actual = env[key];
+			return digest === null
+				? actual !== undefined
+				: actual === undefined || sha256(actual) !== digest;
+		})
+		.map(([key]) => key)
+		.sort();
+	return {
+		...record,
+		status: mismatched.length === 0 ? "applied" : "mismatch",
+		mismatched,
+		checked_at: now.toISOString(),
+		checked_pid: pid,
+	};
+}
+
+function publicCheck(record: ServiceEnvCheckRecord | null): DaemonServiceEnvCheck | null {
+	if (!record) return null;
+	return {
+		requested_at: record.requested_at,
+		status: record.status,
+		keys: Object.keys(record.expected).sort(),
+		mismatched: record.mismatched,
+		checked_at: record.checked_at,
+		checked_pid: record.checked_pid,
+	};
 }
 
 /** Delay before the restart signal, so the HTTP response or tool result goes out first. */
@@ -78,6 +181,11 @@ export interface DaemonControlOptions {
 	 * restarts anything.
 	 */
 	readonly onRolloverLaunched?: () => void;
+	/**
+	 * Where the boot-time `service_env` check reports (#751): `warn` for a
+	 * mismatch, `info` when the change applied. Key names only.
+	 */
+	readonly log?: (level: "info" | "warn", message: string, meta: Record<string, unknown>) => void;
 }
 
 export interface DaemonControlDeps {
@@ -108,6 +216,8 @@ export interface DaemonControlDeps {
 	readEnvFile: (path: string) => Result<ServiceEnv, string>;
 	/** Writes `<data_dir>/service.env` atomically at 0600. */
 	writeEnvFile: (path: string, env: ServiceEnv) => void;
+	readEnvCheck: (path: string) => ServiceEnvCheckRecord | null;
+	writeEnvCheck: (path: string, record: ServiceEnvCheckRecord) => void;
 }
 
 function readFirstBytes(path: string, count: number): Uint8Array {
@@ -227,6 +337,8 @@ function productionDeps(): DaemonControlDeps {
 		},
 		readEnvFile: (path) => readServiceEnvFile(path),
 		writeEnvFile: writeServiceEnvFile,
+		readEnvCheck: readServiceEnvCheck,
+		writeEnvCheck: writeServiceEnvCheck,
 	};
 }
 
@@ -247,10 +359,38 @@ export function createDaemonControl(
 	);
 	const outcomeFile = daemonRolloverOutcomePath(paths.dataDir);
 	const handoffFile = daemonRolloverHandoffPath(paths.dataDir);
+	const envCheckFile = serviceEnvCheckPath(paths.dataDir);
 	const exe = options.platform === "win32" ? ".exe" : "";
 	// One restart per process: after the signal the daemon is draining.
 	let requested: string | null = null;
 	const ROLLOVER_IN_PROGRESS = "a rollover is already in progress";
+
+	// #751: a respawned daemon checks the last service_env change against its own env.
+	if (options.env[SUPERVISED_ENV] === "1") {
+		try {
+			const checked = evaluateServiceEnvCheck(
+				deps.readEnvCheck(envCheckFile),
+				options.env,
+				options.pid,
+				deps.now(),
+			);
+			if (checked) {
+				deps.writeEnvCheck(envCheckFile, checked);
+				const keys = Object.keys(checked.expected).sort();
+				if (checked.status === "mismatch") {
+					options.log?.(
+						"warn",
+						"[daemon] service_env change did not reach this daemon; it applies at next supervisor restart",
+						{ keys, mismatched: checked.mismatched },
+					);
+				} else {
+					options.log?.("info", "[daemon] service_env change applied", { keys });
+				}
+			}
+		} catch (error) {
+			options.log?.("warn", "[daemon] service_env check failed", { error: errorMessage(error) });
+		}
+	}
 
 	/** Null when `bound supervise` runs this daemon; otherwise why not. */
 	function supervisionProblem(): string | null {
@@ -306,12 +446,25 @@ export function createDaemonControl(
 	return {
 		status(): DaemonControlStatus {
 			const problem = guard();
+			const commit = deps.buildInfo().commitHash;
+			const state = deps.readState(paths.stateFile);
 			return {
 				supervised: supervisionProblem() === null,
 				reason: problem,
 				pid: options.pid,
+				commit,
 				binary: paths.execPath,
+				supervisor: state
+					? {
+							pid: state.supervisorPid,
+							startedAt: state.startedAt,
+							commit: state.commit,
+							capabilities: state.capabilities ?? [],
+							stale: state.commit !== commit,
+						}
+					: null,
 				lastRollover: deps.readOutcome(outcomeFile),
+				lastServiceEnv: publicCheck(deps.readEnvCheck(envCheckFile)),
 			};
 		},
 
@@ -363,6 +516,25 @@ export function createDaemonControl(
 			} catch (error) {
 				return failed(`writing ${paths.envFile} failed: ${errorMessage(error)}`);
 			}
+			// #751: record what the respawned daemon must see (digests, never values).
+			const expected: Record<string, string | null> = {};
+			for (const [key, value] of plan.value.set) expected[key] = sha256(value);
+			for (const key of plan.value.unset) expected[key] = null;
+			let checkNote =
+				" `daemon status` reports whether the respawned daemon sees the change as lastServiceEnv.";
+			try {
+				deps.writeEnvCheck(envCheckFile, {
+					requested_at: deps.now().toISOString(),
+					requested_by_pid: options.pid,
+					expected,
+					status: "pending",
+					mismatched: [],
+					checked_at: null,
+					checked_pid: null,
+				});
+			} catch (error) {
+				checkNote = ` Recording the post-respawn check failed (${errorMessage(error)}), so nothing will confirm it.`;
+			}
 			requestRestart();
 			const parts = [
 				...(plan.value.set.size > 0 ? [`set ${[...plan.value.set.keys()].join(", ")}`] : []),
@@ -372,9 +544,13 @@ export function createDaemonControl(
 						]
 					: []),
 			];
+			const state = deps.readState(paths.stateFile);
+			const respawn = supervisorCan(state, "env-reread")
+				? "`bound supervise` respawns it with the new environment."
+				: `the supervisor (pid ${state?.supervisorPid ?? "unknown"}, commit ${state?.commit ?? "unknown"}) does not report re-reading service.env on respawn, so the change applies at next supervisor restart (the next \`bound service upgrade\` re-execs a supervisor that supports it; otherwise \`bound service stop\` then \`bound service start\`).`;
 			return {
 				ok: true,
-				message: `Updated ${paths.envFile}: ${parts.join("; ")}. Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and \`bound supervise\` respawns it with the new environment.`,
+				message: `Updated ${paths.envFile}: ${parts.join("; ")}. Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and ${respawn}${checkNote}`,
 			};
 		},
 	};

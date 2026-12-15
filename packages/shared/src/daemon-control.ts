@@ -11,10 +11,42 @@ export interface DaemonControlStatus {
 	/** Why restart/rollover are refused; null when both are available. */
 	readonly reason: string | null;
 	readonly pid: number;
+	/** This daemon's build commit. */
+	readonly commit: string;
 	/** The installed `bound` binary the supervisor runs. */
 	readonly binary: string;
+	/** The supervisor's own record (#751); null without a readable supervisor.json. */
+	readonly supervisor: DaemonSupervisorInfo | null;
 	/** The last local-build rollover outcome, if one was recorded. */
 	readonly lastRollover: DaemonRolloverOutcome | null;
+	/** Whether the last `service_env` change reached the respawned daemon (#751). */
+	readonly lastServiceEnv: DaemonServiceEnvCheck | null;
+}
+
+/** `bound supervise` as supervisor.json records it (#751). */
+export interface DaemonSupervisorInfo {
+	readonly pid: number;
+	readonly startedAt: string;
+	readonly commit: string;
+	/** What it can do beyond respawning (`env-reread`, `reexec`); empty for a pre-#751 supervisor. */
+	readonly capabilities: readonly string[];
+	/** True when the supervisor's commit differs from this daemon's. */
+	readonly stale: boolean;
+}
+
+/**
+ * A `service_env` change checked against the respawned daemon's own
+ * environment (#751). Key names only; values never appear.
+ */
+export interface DaemonServiceEnvCheck {
+	readonly requested_at: string;
+	/** `pending` until a respawned daemon checks it. */
+	readonly status: "pending" | "applied" | "mismatch";
+	readonly keys: readonly string[];
+	/** Keys whose value (or absence) in the respawned daemon differs from the request. */
+	readonly mismatched: readonly string[];
+	readonly checked_at: string | null;
+	readonly checked_pid: number | null;
 }
 
 /** What a finished `bound service upgrade --local` recorded (its `--outcome-file`). */

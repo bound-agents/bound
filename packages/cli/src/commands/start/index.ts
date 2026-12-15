@@ -669,6 +669,7 @@ async function bootNode(
 		arch: process.arch,
 		pid: process.pid,
 		onRolloverLaunched: () => rolloverNotice.start(),
+		log: (level, message, meta) => appContext.logger[level](message, meta),
 	});
 	const webSearchResolveVaultKey = vaultKeyRing
 		? (keyId: string) => vaultKeyRing.getKey(keyId)

@@ -6,6 +6,16 @@ import { dirname } from "node:path";
 
 export type SupervisorEventKind = "start" | "restart" | "crash" | "stop" | "restart-storm";
 
+/**
+ * What a supervisor can do beyond respawning (#751). Supervisors built before
+ * #751 write no list, so readers treat a missing one as "none of these".
+ *
+ * - `env-reread`: reads service.env again before every respawn (#654).
+ * - `reexec`: replaces itself with the installed binary, same pid, when
+ *   `<data_dir>/supervisor.reexec` appears (POSIX only).
+ */
+export type SupervisorCapability = "env-reread" | "reexec";
+
 export interface SupervisorState {
 	supervisorPid: number;
 	childPid: number | null;
@@ -19,6 +29,15 @@ export interface SupervisorState {
 		exitCode: number | null;
 		signal: string | null;
 	};
+	capabilities?: SupervisorCapability[];
+}
+
+/** True when `state` advertises `capability`; a pre-#751 supervisor advertises nothing. */
+export function supervisorCan(
+	state: Pick<SupervisorState, "capabilities"> | null,
+	capability: SupervisorCapability,
+): boolean {
+	return state?.capabilities?.includes(capability) ?? false;
 }
 
 const EVENT_KINDS: ReadonlySet<string> = new Set([
@@ -50,7 +69,9 @@ function isSupervisorState(v: unknown): v is SupervisorState {
 		EVENT_KINDS.has(e.kind) &&
 		typeof e.at === "string" &&
 		(e.exitCode === null || (typeof e.exitCode === "number" && Number.isSafeInteger(e.exitCode))) &&
-		(e.signal === null || typeof e.signal === "string")
+		(e.signal === null || typeof e.signal === "string") &&
+		(s.capabilities === undefined ||
+			(Array.isArray(s.capabilities) && s.capabilities.every((c) => typeof c === "string")))
 	);
 }
 

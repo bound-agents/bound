@@ -20,10 +20,16 @@ import type { CommandResult } from "../manager";
 import type { ServicePaths } from "../paths";
 import { runServicePreflight } from "../preflight";
 import { loadRestartWaitMs, RESPAWN_MARGIN_MS, runServiceRestart } from "../restart";
-import { type SupervisorState, writeSupervisorState } from "../supervisor-state";
+import {
+	readSupervisorState,
+	type SupervisorState,
+	writeSupervisorState,
+} from "../supervisor-state";
 import {
 	daemonStatusUrl,
 	parseSha256Sums,
+	parseVersionCommit,
+	planSupervisorRestart,
 	probeWritableDir,
 	readinessTimeoutWarning,
 	reconcileInterruptedSwap,
@@ -225,6 +231,7 @@ function deps(overrides: Partial<ServiceUpgradeDeps> = {}): Partial<ServiceUpgra
 		probeStatus: async () => 200,
 		env: {},
 		clearQuarantine: async () => {},
+		buildCommit: async () => null,
 		...overrides,
 	};
 }
@@ -731,6 +738,194 @@ describe("runServiceUpgrade swap and readiness", () => {
 		);
 		expect(restarts).toBe(1);
 		expect(logs.join("\n")).toContain(`Upgrade to ${TAG} complete.`);
+	});
+
+	describe("stale supervisor (#751)", () => {
+		const REEXEC_START = "2026-12-15T23:00:00.000Z";
+		/** A supervisor that answers the re-exec request by re-exec'ing onto `commit`. */
+		function reexecingSupervisor(commit: string, newPid = SUPERVISOR) {
+			const requests: string[] = [];
+			const requestReexec: ServiceUpgradeDeps["requestReexec"] = (paths) => {
+				requests.push(paths.dataDir);
+				alive.delete(OLD_CHILD);
+				alive.add(NEW_CHILD);
+				alive.add(newPid);
+				writeSupervisorState(
+					stateFile,
+					state({
+						supervisorPid: newPid,
+						childPid: NEW_CHILD,
+						commit,
+						startedAt: REEXEC_START,
+						capabilities: ["env-reread", "reexec"],
+					}),
+				);
+			};
+			return { requests, requestReexec };
+		}
+
+		it("re-execs a reexec-capable supervisor whose commit differs from the new build", async () => {
+			writeSupervisorState(stateFile, state({ capabilities: ["env-reread", "reexec"] }));
+			const sup = reexecingSupervisor("new1234");
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: async () => "new1234", requestReexec: sup.requestReexec }),
+			);
+			expect(errors).toEqual([]);
+			expect(code).toBe(0);
+			expect(sup.requests).toEqual([dataDir]);
+			expect(restarts).toBe(0);
+			const log = logs.join("\n");
+			expect(log).toContain("asking it to drain the daemon and re-exec");
+			expect(log).toContain(`Supervisor pid ${SUPERVISOR} re-executed on new1234.`);
+		});
+
+		it("accepts a new supervisor pid after the re-exec", async () => {
+			writeSupervisorState(stateFile, state({ capabilities: ["env-reread", "reexec"] }));
+			const sup = reexecingSupervisor("new1234", 7100);
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: async () => "new1234", requestReexec: sup.requestReexec }),
+			);
+			expect(errors).toEqual([]);
+			expect(code).toBe(0);
+			expect(logs.join("\n")).toContain("Supervisor pid 7100 re-executed");
+		});
+
+		it("restarts only the daemon when the supervisor already runs the new commit", async () => {
+			writeSupervisorState(
+				stateFile,
+				state({ commit: "new1234", capabilities: ["env-reread", "reexec"] }),
+			);
+			const sup = reexecingSupervisor("new1234");
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: async () => "new1234", requestReexec: sup.requestReexec }),
+			);
+			expect(code).toBe(0);
+			expect(sup.requests).toEqual([]);
+			expect(restarts).toBe(1);
+		});
+
+		it("warns and restarts the daemon when a stale supervisor cannot re-exec (pre-#751)", async () => {
+			const sup = reexecingSupervisor("new1234");
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: async () => "new1234", requestReexec: sup.requestReexec }),
+			);
+			expect(code).toBe(0);
+			expect(sup.requests).toEqual([]);
+			expect(restarts).toBe(1);
+			expect(logs.join("\n")).toContain("cannot re-exec itself");
+		});
+
+		it("rolls back when the supervisor falls back to a respawn under its old image", async () => {
+			writeSupervisorState(stateFile, state({ capabilities: ["env-reread", "reexec"] }));
+			const code = await runServiceUpgrade(
+				args(),
+				deps({
+					buildCommit: async () => "new1234",
+					requestReexec: () => {
+						alive.delete(OLD_CHILD);
+						alive.add(NEW_CHILD);
+						writeSupervisorState(
+							stateFile,
+							state({ childPid: NEW_CHILD, restartCount: 1, capabilities: ["reexec"] }),
+						);
+					},
+				}),
+			);
+			expect(code).toBe(1);
+			expect(errors.join("\n")).toContain("could not re-exec");
+			expect(read(execPath)).toBe("old-bound");
+		});
+
+		/** The commit of whichever bound is installed at execPath. */
+		const installedCommit = async () => (read(execPath) === "new-bound" ? "new1234" : "old");
+
+		/** A supervisor that answers each re-exec request by exec'ing the installed binary. */
+		function execingInstalledSupervisor() {
+			const commits: string[] = [];
+			let child = OLD_CHILD;
+			const requestReexec: ServiceUpgradeDeps["requestReexec"] = () => {
+				const commit = read(execPath) === "new-bound" ? "new1234" : "old";
+				commits.push(commit);
+				alive.delete(child);
+				child = NEW_CHILD + commits.length - 1;
+				alive.add(child);
+				writeSupervisorState(
+					stateFile,
+					state({
+						childPid: child,
+						commit,
+						startedAt: `2026-12-15T23:0${commits.length}:00.000Z`,
+						capabilities: ["env-reread", "reexec"],
+					}),
+				);
+			};
+			return { commits, requestReexec };
+		}
+
+		it("re-execs the supervisor back onto the restored binary when the new daemon fails", async () => {
+			writeSupervisorState(stateFile, state({ capabilities: ["env-reread", "reexec"] }));
+			const sup = execingInstalledSupervisor();
+			let polls = 0;
+			const sleep = async () => {
+				polls += 1;
+				if (polls === 2) alive.delete(NEW_CHILD);
+			};
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: installedCommit, requestReexec: sup.requestReexec, sleep }),
+			);
+			expect(code).toBe(1);
+			expect(sup.commits).toEqual(["new1234", "old"]);
+			expect(restarts).toBe(0);
+			expect(read(execPath)).toBe("old-bound");
+			expect(readSupervisorState(stateFile)?.commit).toBe("old");
+			const message = errors.join("\n");
+			expect(message).toContain(`the new daemon (pid ${NEW_CHILD}) exited`);
+			expect(message).toContain(
+				`Rolled back to the previous binaries and re-executed supervisor pid ${SUPERVISOR} on old.`,
+			);
+		});
+
+		it("fails the upgrade when the supervisor re-execs onto a commit other than the new build", async () => {
+			writeSupervisorState(stateFile, state({ capabilities: ["env-reread", "reexec"] }));
+			const sup = execingInstalledSupervisor();
+			const code = await runServiceUpgrade(
+				args(),
+				deps({ buildCommit: async () => "want999", requestReexec: sup.requestReexec }),
+			);
+			expect(code).toBe(1);
+			const message = errors.join("\n");
+			expect(message).toContain("the supervisor re-executed on new1234, expected want999");
+			expect(message).not.toContain("Upgrade to");
+			expect(logs.join("\n")).not.toContain("re-executed on new1234.");
+			expect(read(execPath)).toBe("old-bound");
+			expect(sup.commits[0]).toBe("new1234");
+			expect(sup.commits.length).toBe(2);
+		});
+	});
+
+	it("parses the commit out of a version line and plans the restart", () => {
+		expect(parseVersionCommit("bound 0.0.311 (5012a45, built 2026-12-15)")).toBe("5012a45");
+		expect(parseVersionCommit("bound dev (dev, built unknown)")).toBeNull();
+		expect(parseVersionCommit("node v22")).toBeNull();
+		const capable = state({ capabilities: ["env-reread", "reexec"] });
+		expect(planSupervisorRestart(capable, "new", "darwin")).toEqual({
+			mode: "reexec",
+			staleSupervisor: false,
+		});
+		expect(planSupervisorRestart(capable, "new", "win32")).toEqual({
+			mode: "restart",
+			staleSupervisor: true,
+		});
+		expect(planSupervisorRestart(capable, null, "linux").mode).toBe("restart");
+		expect(planSupervisorRestart(state(), "old", "linux")).toEqual({
+			mode: "restart",
+			staleSupervisor: false,
+		});
 	});
 
 	it("only upgrades siblings that are installed beside bound, and skips quarantine off macOS", async () => {

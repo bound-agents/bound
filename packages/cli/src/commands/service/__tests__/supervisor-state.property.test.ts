@@ -159,6 +159,7 @@ it("matches restart history accounting at the 60s cutoff and hands crashes to th
 								exitCode: i === 0 ? null : RESTART_EXIT_CODE,
 								signal: null,
 							},
+							capabilities: ["env-reread", "reexec"],
 						})),
 					);
 					expect(readSupervisorState(paths.stateFile)).toMatchObject({

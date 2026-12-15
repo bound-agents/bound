@@ -18,6 +18,7 @@ import {
 	daemonStopFile,
 	resolveServicePaths,
 	type ServicePaths,
+	supervisorReexecFile,
 	supervisorStopFile,
 } from "../paths";
 import {
@@ -27,8 +28,10 @@ import {
 	type SupervisorDeps,
 	type SupervisorSignal,
 	signalExitCode,
+	supervisorArgv,
+	supervisorCapabilities,
 } from "../supervisor";
-import { readSupervisorState } from "../supervisor-state";
+import { readSupervisorState, supervisorCan } from "../supervisor-state";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "fake-daemon.ts");
 const posixIt = it.skipIf(process.platform === "win32");
@@ -132,6 +135,101 @@ describe("daemonArgv / signalExitCode", () => {
 		expect(signalExitCode("SIGTERM")).toBe(143);
 		expect(signalExitCode("SIGKILL")).toBe(137);
 		expect(signalExitCode("SIGNOPE")).toBe(1);
+	});
+
+	it("re-execs into `supervise` with the same config dir (#751)", () => {
+		expect(supervisorArgv({ ...paths, scriptPath: null })).toEqual([
+			process.execPath,
+			"supervise",
+			"--config-dir",
+			paths.configDir,
+		]);
+		expect(supervisorCapabilities("darwin")).toEqual(["env-reread", "reexec"]);
+		expect(supervisorCapabilities("win32")).toEqual(["env-reread"]);
+	});
+});
+
+describe("runSupervisor re-exec (#751)", () => {
+	posixIt(
+		"drains the daemon on supervisor.reexec, then execs the installed binary as `supervise`",
+		async () => {
+			setMode("drain");
+			const execs: Array<{ file: string; argv: string[]; env: Record<string, string> }> = [];
+			const run = runSupervisor(
+				paths,
+				baseDeps({
+					processEnv: { PATH: process.env.PATH, HOME: "/home/user" },
+					execve: (file, argv, env) => {
+						execs.push({ file, argv, env });
+					},
+				}),
+			);
+			await waitFor(readyFile);
+			const state = readSupervisorState(paths.stateFile);
+			expect(supervisorCan(state, "reexec")).toBe(true);
+			expect(supervisorCan(state, "env-reread")).toBe(true);
+			writeFileSync(supervisorReexecFile(paths.dataDir), "");
+			expect(await run).toBe(0);
+			// The daemon drained (SIGUSR2) before the exec, and the control file is consumed.
+			expect(existsSync(join(dir, "usr2"))).toBe(true);
+			expect(existsSync(supervisorReexecFile(paths.dataDir))).toBe(false);
+			expect(execs).toEqual([
+				{
+					file: process.execPath,
+					argv: supervisorArgv(paths),
+					// The manager's env, not service.env: the new image reads that itself.
+					env: { PATH: process.env.PATH as string, HOME: "/home/user" },
+				},
+			]);
+			expect(errors.join("\n")).toContain("re-exec requested");
+			expect(Object.keys(handlers)).toEqual([]);
+		},
+		30_000,
+	);
+
+	posixIt(
+		"keeps supervising when the exec fails: respawns the daemon and counts a restart",
+		async () => {
+			setMode("drain");
+			const run = runSupervisor(
+				paths,
+				baseDeps({
+					execve: () => {
+						throw new Error("ENOEXEC");
+					},
+				}),
+			);
+			await waitFor(readyFile);
+			const firstChild = readSupervisorState(paths.stateFile)?.childPid;
+			writeFileSync(supervisorReexecFile(paths.dataDir), "");
+			await waitFor(() => {
+				const s = readSupervisorState(paths.stateFile);
+				return s?.restartCount === 1 && s.childPid !== null && s.childPid !== firstChild;
+			});
+			expect(errors.join("\n")).toContain("re-exec failed: ENOEXEC");
+			handlers.SIGTERM?.();
+			expect(await run).toBe(0);
+		},
+		30_000,
+	);
+
+	it("ignores supervisor.reexec on Windows and advertises no reexec there", async () => {
+		const { spawn } = scriptedSpawn([0]);
+		const execs: string[] = [];
+		const code = await runSupervisor(
+			paths,
+			baseDeps({
+				spawn,
+				platform: "win32",
+				poll: () => () => {},
+				execve: (file) => {
+					execs.push(file);
+				},
+			}),
+		);
+		expect(code).toBe(0);
+		expect(execs).toEqual([]);
+		expect(supervisorCan(readSupervisorState(paths.stateFile), "reexec")).toBe(false);
 	});
 });
 

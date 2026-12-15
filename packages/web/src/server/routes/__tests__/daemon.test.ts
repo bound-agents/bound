@@ -11,8 +11,11 @@ function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonContr
 		supervised: true,
 		reason: null,
 		pid: 7,
+		commit: "abc1234",
 		binary: "/bin/bound",
+		supervisor: null,
 		lastRollover: null,
+		lastServiceEnv: null,
 	};
 	const control: DaemonControl = {
 		status: () => status,

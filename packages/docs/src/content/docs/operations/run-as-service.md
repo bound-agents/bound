@@ -155,9 +155,22 @@ The upgrade runs these steps in order and stops at the first failure:
    address comes from `WEB_PORT` and `WEB_BIND_HOST` in `service.env`, defaulting to
    `localhost:3001`.
 
+When the supervisor runs a different commit from the new build, step 5 replaces the supervisor
+too, so changes to `bound supervise` itself reach the host with the upgrade. On macOS and Linux
+the supervisor drains the daemon, then re-executes the new `bound` in the same process, so
+launchd and systemd keep tracking it; the stability check accepts the supervisor and daemon pids
+it reports afterwards. A supervisor installed before this behavior existed cannot re-execute:
+the upgrade restarts only the daemon and warns that supervisor changes apply at the next
+service-manager restart (`bound service stop`, then `bound service start`). Windows has no
+in-place re-exec, so the SCM supervisor always picks up a new build at its next service start.
+The upgrade checks that the re-executed supervisor reports the new build's commit and fails
+when it lands on any other commit.
+
 A failure before the replacement leaves the installed binaries and the running service untouched.
 A failure after it restores the previous binaries automatically, restarts the daemon on them, and
-exits `1` with both the upgrade error and the rollback result. The restart step fails when the
+exits `1` with both the upgrade error and the rollback result. When the upgrade had already
+re-executed the supervisor, the rollback re-executes it again onto the restored `bound`, so the
+previous supervisor and daemon run together. The restart step fails when the
 new daemon crashes, or when it doesn't appear within `--readiness-timeout` milliseconds. The
 default is the drain timeout plus one minute (three minutes with the default drain), so an
 upgrade during a long turn waits for the drain instead of rolling back. `bound service restart`
@@ -219,15 +232,21 @@ the daemon runs it outside the sandbox:
 - When a `rollover` finishes, whether it succeeded or rolled back, the daemon that comes up
   afterwards wakes the session that asked, once, with the version, commit, result, and finish
   time. If that session has been deleted or can no longer be woken, the notice is dropped.
-- `status` shows whether control is available and the last rollover result. The upgrade writes
-  its log to `<data_dir>/daemon-rollover.log`.
+- `status` shows whether control is available, the daemon's pid and commit, the supervisor's
+  pid, start time, and commit (marked `stale` when it differs from the daemon's), the last
+  rollover result, and whether the last `service_env` change reached the respawned daemon. The
+  upgrade writes its log to `<data_dir>/daemon-rollover.log`.
 - `service_env` sets (`set: ["KEY=VALUE"]`) or removes (`unset: ["KEY"]`) operational variables
   in `<data_dir>/service.env`, then requests the same drained restart so the new daemon picks them
   up. It accepts only `BOUND_MEMORY_LOG_MS`, `BOUND_HEAP_SNAPSHOT_DIR`,
   `BOUND_HEAP_SNAPSHOT_RSS_MB`, and `BOUND_LOG_MAX_SIZE`, and checks each value before writing. It
-  never shows existing values. API keys and every other variable still go through
-  `bound service install --env`. On Windows, `service_env` is refused; use
-  `bound service install --env` from an elevated terminal.
+  never shows existing values. The respawned daemon checks its own environment for the change and
+  logs a warning on a mismatch; `status` reports the result as `lastServiceEnv` (`applied` or
+  `mismatch`, with key names only). When the running supervisor predates re-reading
+  `service.env` on respawn, the reply says the change applies at the next supervisor restart; the
+  next `bound service upgrade` replaces such a supervisor once it can re-execute. API keys and
+  every other variable still go through `bound service install --env`. On Windows,
+  `service_env` is refused; use `bound service install --env` from an elevated terminal.
 
 All three actions refuse unless the daemon runs under `bound supervise`, and `rollover` refuses a
 daemon started from source. Restart and rollover are also available to local scripts at
