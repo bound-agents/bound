@@ -172,11 +172,22 @@ The same upload is available as `POST /api/mcp/bms/bundle` (multipart fields `bu
 `command`, `args` as a JSON array, `env` as a JSON object, `network`, and `replace=true`), and
 `POST /api/mcp/bms/bundle/inspect` previews a bundle without installing it.
 
-Bound starts each BMS-jailed server on demand in its own guest VM. The session stays warm while the
-agent uses it and closes after 10 minutes without requests; the next tool call, resource read, or
-listing restarts it. A server that exits on its own also restarts on its next use. Files the server
-writes under `/home/user` sync back to the workspace while it runs and when it exits. The server
-sees `/home/user` as its MCP root.
+Bound connects a BMS-jailed server as soon as its registration reaches a host, in its own guest VM
+booted from the host's `sandbox.distro` image. Once connected, its command appears in `bms_bash`.
+The session stays warm while the agent uses it and closes after 10 minutes without requests; the
+next tool call, resource read, or listing restarts it. A server that exits on its own also restarts
+on its next use. A server that fails to start is retried with backoff (up to every 5 minutes).
+Files the server writes under `/home/user` sync back to the workspace while it runs and when it
+exits. The server sees `/home/user` as its MCP root.
+
+Runtimes such as `bun` and `node` download on their first call in each server VM, so a server whose
+command is one of them needs `--network allow`. The guest root has little free space: `bun` fits,
+a full `node` install often does not. Install npm dependencies into the server's directory or
+bundle the server into one file.
+
+`bms-mcp inspect <name>` reports, for this host, the last start-up error, how the server program
+last exited, and its last 20 stderr lines; `bms-mcp list` shows the last error next to a
+disconnected server. Images a server's tools return reach vision-capable models as images.
 
 In **Interchanges > MCP Servers**, a BMS-jailed server carries a **BMS** badge. Expand it to see
 its command, working directory, network policy, environment variable names, and whether it is

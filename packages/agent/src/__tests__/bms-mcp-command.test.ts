@@ -5,6 +5,12 @@ import type { CommandContext } from "@bound/sandbox";
 import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { createBmsMcpCommand, parseEnvFlag, parseListFlag } from "../bms-mcp-command";
+import {
+	getBmsMcpDiagnostics,
+	recordBmsMcpConnectFailure,
+	recordBmsMcpStderr,
+	resetBmsMcpDiagnostics,
+} from "../bms-mcp-diagnostics";
 
 const SITE = "site-a";
 let db: Database;
@@ -175,6 +181,27 @@ describe("bms-mcp command (#467)", () => {
 		expect((await run({ action: "remove", name: "a" })).stdout).toContain("removed");
 		expect((await run({ action: "remove", name: "a" })).exitCode).toBe(1);
 		expect(getClusterBmsMcpServer(db, "a")).toBeNull();
+	});
+
+	it("inspect surfaces the last start-up error and stderr tail; remove clears them", async () => {
+		resetBmsMcpDiagnostics();
+		upsertClusterBmsMcpServer(db, { name: "b", transport: "bms", command: "bun" }, SITE);
+		const clean = JSON.parse((await run({ action: "inspect", name: "b" })).stdout);
+		expect(clean.last_error).toBeNull();
+		expect(clean.stderr_tail).toEqual([]);
+
+		recordBmsMcpStderr("b", "bun: no bun latest for linux-aarch64 on the npm registry");
+		recordBmsMcpConnectFailure("b", "Connection closed");
+		const status = JSON.parse((await run({ action: "inspect", name: "b" })).stdout);
+		expect(status.last_error).toBe("Connection closed");
+		expect(status.stderr_tail).toEqual([
+			"bun: no bun latest for linux-aarch64 on the npm registry",
+		]);
+		const list = await run({ action: "list" });
+		expect(list.stdout).toContain("last error: Connection closed");
+
+		await run({ action: "remove", name: "b" });
+		expect(getBmsMcpDiagnostics("b")).toBeNull();
 	});
 
 	it("rejects unknown actions with usage", async () => {

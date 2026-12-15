@@ -12,6 +12,7 @@ import {
 	serializeMessage,
 	type Transport,
 } from "@modelcontextprotocol/client";
+import { recordBmsMcpExit, recordBmsMcpSpawn, recordBmsMcpStderr } from "./bms-mcp-diagnostics";
 
 /** The slice of a spawned guest program the transport drives (an `UnkernelSubprocess`). */
 export interface BmsSubprocess {
@@ -73,11 +74,13 @@ export class BmsClientTransport implements Transport {
 			throw new Error("BmsClientTransport closed while starting");
 		}
 		this.process = proc;
+		recordBmsMcpSpawn(this.options.serverName);
 		this.writer = proc.stdin.getWriter();
 		void this.pumpStdout(proc.stdout);
 		void this.pumpStderr(proc.stderr);
 		void proc.ended.then(
 			(end) => {
+				recordBmsMcpExit(this.options.serverName, end.kind, end.exitCode);
 				if (!this.closed) {
 					this.options.logger?.warn("[mcp-bms] server process ended", {
 						server: this.options.serverName,
@@ -177,6 +180,7 @@ export class BmsClientTransport implements Transport {
 		const emit = (line: string) => {
 			const text = line.replace(/\r$/, "");
 			if (text.trim() === "") return;
+			recordBmsMcpStderr(this.options.serverName, text);
 			this.options.logger?.info("[mcp-bms] server stderr", {
 				server: this.options.serverName,
 				line: text,

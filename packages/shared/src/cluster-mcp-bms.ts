@@ -85,6 +85,13 @@ export interface ClusterBmsMcpServerStatus extends ClusterBmsMcpServerMetadata {
 	connection: "connected" | "idle" | "disconnected" | "unknown";
 	/** Tool names from the hosts inventory, when this host has listed them. */
 	tools: string[];
+	/** This host's last connect/start-up failure for the server, or null. */
+	last_error?: string | null;
+	last_error_at?: string | null;
+	/** How the server's most recent guest program ended on this host. */
+	last_exit?: { kind: string; exit_code: number | null } | null;
+	/** The latest stderr lines the server's guest program wrote on this host. */
+	stderr_tail?: string[];
 }
 
 /** The guest working directory a server runs in. */

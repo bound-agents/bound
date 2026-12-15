@@ -11,12 +11,19 @@
  * section), the same policy `bms_bash` boots with, so a cluster jail or an
  * `allowed_hosts` list also binds third-party MCP servers. These VMs never
  * get the `http://bound` internal route.
+ *
+ * Root filesystem: each VM boots the host's `sandbox.distro` image, the same
+ * one `bms_bash` boots, so a server sees the userland (CA roots, the distro's
+ * wget/curl, apk) the agent tested it in. Without it the VMs booted the
+ * embedded busybox base system, whose wget cannot fetch over TLS, so the kw
+ * shims for `bun`/`node` exited 127 before the server ever started.
  */
 import type { BmsSubprocess, BmsSubprocessSpawner, MCPServerConfig } from "@bound/agent";
 import {
 	createUnkernelExecutor,
 	type IFileSystem,
 	sameUnkernelNetworkPolicy,
+	type UnkernelDistroSpec,
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
 	type UnkernelNetworkPolicy,
@@ -55,6 +62,8 @@ export interface BmsMcpHostOptions {
 	 * `"allow"`, so a server's own `network` declaration decides.
 	 */
 	networkPolicy?: () => UnkernelNetworkPolicy;
+	/** Guest root filesystem for every server VM (the host's `sandbox.distro`). Default: the embedded base system. */
+	distro?: UnkernelDistroSpec;
 	/** Executor factory override (tests). */
 	createExecutor?: (options: UnkernelExecutorOptions) => UnkernelExecutor;
 	syncIntervalMs?: number;
@@ -101,6 +110,7 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 				clusterFs: options.clusterFs,
 				network,
 				idleTimeoutMs: BMS_MCP_VM_IDLE_MS,
+				...(options.distro && { distro: options.distro }),
 			});
 			executors.set(config.name, executor);
 		} else if (!sameUnkernelNetworkPolicy(executor.network, network)) {

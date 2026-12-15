@@ -103,6 +103,8 @@ Concurrent main loops and nested auxiliary loops share the live VFS without over
 
 `initSandbox` (`packages/cli/src/commands/start/sandbox.ts`) wires `workspool`, `bms-mcp`, local MCP commands, and remote MCP proxies into `createSandbox` alongside `readOnlyMounts: { "/mcp": mcpResourceFs }` and the resolved network policy.
 
+BMS-jailed MCP servers (#467) run in dedicated per-server `UnkernelExecutor`s owned by `createBmsMcpHost` (`packages/cli/src/commands/start/bms-mcp-host.ts`). Each boots the same `resolveSandboxDistro` spec as `bms_bash` (the embedded `builtin` root's busybox `wget` cannot fetch over TLS, so the kw `bun`/`node` shims would exit `127`) and the effective network policy narrowed by the server's own `network`. A `cluster_config['mcp.bms:*']` write drives the serialized MCP reload, which connects the server immediately; failures are retried by `createMcpConnectRetry` with backoff. Per-host start-up diagnostics (stderr tail, last exit, last connect error) live in memory in `packages/agent/src/bms-mcp-diagnostics.ts` and surface through `bms-mcp inspect` / `list`. MCP media returned through a server's shell command (JSON `ContentBlock[]` on stdout) is lifted to `file_ref` blocks by `liftMediaCommandOutput` (`packages/agent/src/agent-loop-utils.ts`) before the shell offload threshold applies.
+
 ---
 
 ### unkernel executor

@@ -241,6 +241,22 @@ describe("BMS MCP host (#467)", () => {
 		expect(made[1]?.fake.state.disposed).toBe(1);
 	});
 
+	it("boots each server VM on the host's sandbox distro, like bms_bash", async () => {
+		const seen: unknown[] = [];
+		const host = createBmsMcpHost({
+			clusterFs: {} as never,
+			logger: { warn() {}, info() {}, debug() {} },
+			distro: { kind: "named", name: "alpine", offlineFallback: true },
+			createExecutor: (options) => {
+				seen.push(options.distro);
+				return fakeExecutor().executor as never;
+			},
+		});
+		await host.spawnerFor({ name: "rt", transport: "bms", command: "bun" })();
+		expect(seen).toEqual([{ kind: "named", name: "alpine", offlineFallback: true }]);
+		await host.dispose();
+	});
+
 	it("setBmsMcpHost wires BMS spawners through initMcp", async () => {
 		const appCtx = {
 			...ctx(null),

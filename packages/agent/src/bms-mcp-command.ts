@@ -27,6 +27,7 @@ import {
 	reservedMcpServerNameMessage,
 	toClusterBmsMcpMetadata,
 } from "@bound/shared";
+import { getBmsMcpDiagnostics, resetBmsMcpDiagnostics } from "./bms-mcp-diagnostics";
 
 const USAGE = `Usage:
   bms-mcp install <name> --command <cmd> [--args <json-array> | --args <a> --args <b>]
@@ -157,11 +158,16 @@ export async function inspectBmsMcpServer(
 	const entry = getClusterBmsMcpServer(ctx.db, name);
 	if (!entry) return null;
 	const meta = toClusterBmsMcpMetadata(entry.server, entry.modified_at);
+	const diag = getBmsMcpDiagnostics(name);
 	return {
 		...meta,
 		directory_exists: await directoryExists(ctx, meta.cwd),
 		connection: connectionOf(ctx, name),
 		tools: toolsOf(ctx, name),
+		last_error: diag?.last_error ?? null,
+		last_error_at: diag?.last_error_at ?? null,
+		last_exit: diag?.last_exit ?? null,
+		stderr_tail: diag?.stderr_tail ?? [],
 	};
 }
 
@@ -238,7 +244,10 @@ function list(ctx: CommandContext): CommandResult {
 	if (entries.length === 0) return ok("no BMS MCP servers installed");
 	const lines = entries.map(({ server, modified_at }) => {
 		const meta = toClusterBmsMcpMetadata(server, modified_at);
-		return `${meta.name}\t${connectionOf(ctx, meta.name)}\tnetwork=${meta.network}\t${[meta.command, ...meta.args].join(" ")}\t(${meta.cwd})`;
+		const connection = connectionOf(ctx, meta.name);
+		const lastError =
+			connection === "connected" ? null : getBmsMcpDiagnostics(meta.name)?.last_error;
+		return `${meta.name}\t${connection}\tnetwork=${meta.network}\t${[meta.command, ...meta.args].join(" ")}\t(${meta.cwd})${lastError ? `\tlast error: ${lastError}` : ""}`;
 	});
 	return ok(lines.join("\n"));
 }
@@ -257,6 +266,7 @@ async function remove(args: Record<string, string>, ctx: CommandContext): Promis
 	}
 	// The server is gone, so its on/off toggle is orphaned state (#557).
 	clearMcpServerToggle(ctx.db, args.name, ctx.siteId);
+	resetBmsMcpDiagnostics(args.name);
 	return ok(
 		`removed BMS MCP server "${args.name}"; the MCP reload disconnects it. Its files stay in ${defaultBmsMcpCwd(args.name)}.`,
 	);

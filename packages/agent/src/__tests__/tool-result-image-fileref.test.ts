@@ -63,12 +63,16 @@ function imageToolRegistry(): Map<string, RegisteredTool> {
 class ScriptedLLMBackend implements LLMBackend {
 	private idx = 0;
 	private readonly toolId = "img-call-1";
+	constructor(
+		private readonly toolName = IMAGE_TOOL,
+		private readonly args = "{}",
+	) {}
 
 	async *chat() {
 		const turn = this.idx++;
 		if (turn === 0) {
-			yield { type: "tool_use_start" as const, id: this.toolId, name: IMAGE_TOOL };
-			yield { type: "tool_use_args" as const, id: this.toolId, partial_json: "{}" };
+			yield { type: "tool_use_start" as const, id: this.toolId, name: this.toolName };
+			yield { type: "tool_use_args" as const, id: this.toolId, partial_json: this.args };
 			yield { type: "tool_use_end" as const, id: this.toolId };
 			yield {
 				type: "done" as const,
@@ -187,5 +191,74 @@ describe("tool-result image blocks persisted as file_ref", () => {
 		expect(fileRow).not.toBeNull();
 		expect((fileRow as { is_binary: number }).is_binary).toBe(1);
 		expect((fileRow as { content: string }).content).toBe(PNG_BASE64);
+	});
+
+	it("lifts an MCP image from bms_bash stdout to a file_ref instead of offloading it as text", async () => {
+		// What an MCP server command prints when its tool returns an image: the
+		// bridge's JSON ContentBlock[], far past the 50,000-char offload threshold.
+		const bigImage = `${PNG_BASE64}${"B".repeat(120_000)}`;
+		const stdout = JSON.stringify([
+			{ type: "text", text: "item 123" },
+			{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: bigImage } },
+		]);
+		const written: string[] = [];
+		const mcpSandbox = {
+			exec: async () => ({ stdout, stderr: "", exitCode: 0 }),
+			writeFile: async (path: string) => {
+				written.push(path);
+			},
+		};
+		const registry = new Map<string, RegisteredTool>([
+			[
+				"bms_bash",
+				{
+					kind: "sandbox",
+					toolDefinition: {
+						type: "function",
+						function: { name: "bms_bash", description: "shell", parameters: { type: "object" } },
+					},
+				} as unknown as RegisteredTool,
+			],
+		]);
+		const backend = new ScriptedLLMBackend(
+			"bms_bash",
+			JSON.stringify({ command: "booth images 1" }),
+		);
+		const loop = new MainAgentLoop(makeCtx(db), mcpSandbox, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			toolRegistry: registry,
+		});
+		await loop.run();
+
+		const row = db
+			.query(
+				"SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result' ORDER BY created_at ASC LIMIT 1",
+			)
+			.get(threadId) as { content: string };
+		expect(written).toEqual([]);
+		expect(row.content).not.toContain(bigImage);
+		const blocks = JSON.parse(row.content) as Array<{
+			type: string;
+			source?: { type: string; file_id?: string; media_type?: string };
+		}>;
+		const image = blocks.find((b) => b.type === "image");
+		expect(image?.source?.type).toBe("file_ref");
+		expect(image?.source?.media_type).toBe("image/jpeg");
+		const fileRow = db
+			.query("SELECT content FROM files WHERE id = ? AND deleted = 0")
+			.get(image?.source?.file_id as string) as { content: string };
+		expect(fileRow.content).toBe(bigImage);
+	});
+
+	it("leaves ordinary JSON stdout and stderr-carrying output untouched", async () => {
+		const { liftMediaCommandOutput } = await import("../agent-loop-utils");
+		expect(liftMediaCommandOutput('[{"a":1}]', "", db, "s")).toBeNull();
+		expect(liftMediaCommandOutput("plain", "", db, "s")).toBeNull();
+		const media = JSON.stringify([
+			{ type: "image", source: { type: "base64", media_type: "image/png", data: "QQ==" } },
+		]);
+		expect(liftMediaCommandOutput(media, "warning\n", db, "s")).toBeNull();
+		expect(liftMediaCommandOutput(`${media}\n`, "", db, "s")).toContain("file_ref");
 	});
 });

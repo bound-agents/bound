@@ -86,6 +86,7 @@ import {
 	applySandboxNetworkPolicy,
 	initSandbox,
 	resolveHostSandboxNetworkPolicy,
+	resolveSandboxDistro,
 	subscribeClusterNetworkPolicy,
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -381,6 +382,7 @@ async function bootNode(
 			clusterFs: clusterFsObj.fs,
 			logger: appContext.logger,
 			networkPolicy: () => resolveHostSandboxNetworkPolicy(appContext),
+			distro: resolveSandboxDistro(appContext.optionalConfig.sandbox),
 		});
 		bmsMcpHost = host;
 		setBmsMcpHost(host);

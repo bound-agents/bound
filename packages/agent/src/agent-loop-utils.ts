@@ -11,6 +11,7 @@ import {
 import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/llm";
 import type { ModelResolution } from "./model-resolution";
 import { recordMessageSourceId } from "./source-locator";
+import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import type { RegisteredTool } from "./types";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
@@ -170,6 +171,26 @@ export function insertThreadMessage(db: Database, opts: ThreadMessageOpts, siteI
 		siteId,
 	);
 	return id;
+}
+
+/**
+ * An MCP server command in `bms_bash` prints a tool's mixed media as the
+ * bridge's JSON ContentBlock[] on stdout. Without this lift the shell path
+ * treats it as text: an image past the 50,000-char offload threshold becomes a
+ * file pointer and the model never sees it. When stdout alone (no stderr) is a
+ * ContentBlock[] carrying an image or document, rewrite inline images to
+ * `file_ref` (bytes to `files`) and return the light JSON; otherwise null.
+ */
+export function liftMediaCommandOutput(
+	stdout: string | undefined,
+	stderr: string | undefined,
+	db: Database,
+	siteId: string,
+): string | null {
+	if (!stdout || (stderr && stderr.trim() !== "")) return null;
+	const parsed = parseContentBlocks(stdout.trim());
+	if (!Array.isArray(parsed)) return null;
+	return JSON.stringify(persistImageBlocksAsFileRefs(parsed, db, siteId));
 }
 
 /** Build a human-readable result string from command stdout/stderr/exitCode. */

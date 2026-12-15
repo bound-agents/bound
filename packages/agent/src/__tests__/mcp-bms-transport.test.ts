@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { getBmsMcpDiagnostics, resetBmsMcpDiagnostics } from "../bms-mcp-diagnostics";
 import { BmsClientTransport, type BmsSubprocess } from "../mcp-bms-transport";
 import { MCPClient, toGuestMcpRoots } from "../mcp-client";
 
@@ -357,6 +358,58 @@ describe("MCPClient over transport: bms (#467)", () => {
 		expect(await client.setRoots(["/home/user/data"])).toBe(true);
 		expect(await client.setRoots(["/home/user/data"])).toBe(false);
 		await client.disconnect();
+	});
+});
+
+describe("BMS MCP start-up diagnostics", () => {
+	it("records the stderr tail, exit, and a connect error that names the exit", async () => {
+		resetBmsMcpDiagnostics();
+		const client = new MCPClient(
+			{ name: "dies", transport: "bms", command: "bun" },
+			{
+				bmsSpawn: async () =>
+					fakeProc((msg, proc) => {
+						if (msg.method !== "initialize") return;
+						proc.emitStderr("bun: no bun latest for linux-aarch64 on the npm registry\n");
+						setTimeout(() => proc.exit(127), 5);
+					}),
+				idleTimeoutMs: 0,
+			},
+		);
+		await expect(client.connect()).rejects.toThrow();
+		await Bun.sleep(10);
+		const diag = getBmsMcpDiagnostics("dies");
+		expect(diag?.stderr_tail).toEqual(["bun: no bun latest for linux-aarch64 on the npm registry"]);
+		expect(diag?.last_exit).toEqual({ kind: "exit", exit_code: 127 });
+		expect(diag?.last_error).toContain("exit 127");
+		expect(typeof diag?.last_error_at).toBe("string");
+	});
+
+	it("clears the error on a successful connect and caps the stderr tail", async () => {
+		resetBmsMcpDiagnostics();
+		const client = new MCPClient(
+			{ name: "chatty", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () =>
+					fakeProc((msg, proc) => {
+						if (msg.method === "initialize") {
+							for (let i = 0; i < 30; i++) proc.emitStderr(`line ${i}\n`);
+						}
+						miniServer(msg, proc);
+					}),
+				idleTimeoutMs: 0,
+			},
+		);
+		await client.connect();
+		await Bun.sleep(10);
+		const diag = getBmsMcpDiagnostics("chatty");
+		expect(diag?.last_error).toBeNull();
+		expect(typeof diag?.connected_at).toBe("string");
+		expect(diag?.stderr_tail.length).toBe(20);
+		expect(diag?.stderr_tail.at(-1)).toBe("line 29");
+		await client.disconnect();
+		resetBmsMcpDiagnostics("chatty");
+		expect(getBmsMcpDiagnostics("chatty")).toBeNull();
 	});
 });
 

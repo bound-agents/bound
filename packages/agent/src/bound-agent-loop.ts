@@ -98,6 +98,7 @@ import {
 	getResolvedModelId,
 	getResolvedRouteId,
 	insertThreadMessage,
+	liftMediaCommandOutput,
 	parseContentBlocks,
 	resolveToolAnnotations,
 	serializeAssistantText,
@@ -3989,6 +3990,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * OR a relay request the wrapper lifted onto it), so callers still run their
 	 * isRelayRequest check.
 	 */
+	/**
+	 * A shell result's persisted content: an MCP command's media ContentBlock[]
+	 * stdout is lifted to light file_ref JSON so the image reaches the model;
+	 * everything else is the usual stdout/stderr text.
+	 */
+	private commandResultContent(stdout: string, stderr: string, exitCode: number): string {
+		return (
+			liftMediaCommandOutput(stdout, stderr, this.ctx.db, this.ctx.siteId) ??
+			buildCommandOutput(stdout, stderr, exitCode)
+		);
+	}
+
 	private async execSandboxWithTimeout(
 		command: string,
 		timeoutArg: unknown,
@@ -4087,7 +4100,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						return metadata ? { ...relayed, metadata } : relayed;
 					}
 					return {
-						content: buildCommandOutput(
+						content: this.commandResultContent(
 							sandboxResult.stdout,
 							sandboxResult.stderr,
 							sandboxResult.exitCode,
@@ -4331,7 +4344,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							return sandboxResult; // finally block ends span
 						}
 						result = {
-							content: buildCommandOutput(
+							content: this.commandResultContent(
 								sandboxResult.stdout,
 								sandboxResult.stderr,
 								sandboxResult.exitCode,
@@ -4519,7 +4532,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 		return {
 			content: capToolResultContent(
-				buildCommandOutput(result.stdout, result.stderr, result.exitCode),
+				this.commandResultContent(result.stdout, result.stderr, result.exitCode),
 			),
 			exitCode: result.exitCode,
 		};
