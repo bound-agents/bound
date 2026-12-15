@@ -285,6 +285,42 @@ describe("runSupervisor (scripted child)", () => {
 		expect(calls[0]?.cwd).toBe(paths.workDir);
 	});
 
+	it("re-reads service.env for the respawn after a restart exit (#654)", async () => {
+		setMode("exit:0");
+		const scripted = scriptedSpawn([RESTART_EXIT_CODE, 0]);
+		const spawn: SupervisorDeps["spawn"] = (argv, env, cwd) => {
+			if (scripted.calls.length === 0) {
+				// The daemon rewrites service.env before it exits with the restart code.
+				setMode("exit:0", { BOUND_MEMORY_LOG_MS: "60000" });
+			}
+			return scripted.spawn(argv, env, cwd);
+		};
+		expect(await runSupervisor(paths, baseDeps({ spawn }))).toBe(0);
+		expect(scripted.calls).toHaveLength(2);
+		expect(scripted.calls[0]?.env.BOUND_MEMORY_LOG_MS).toBeUndefined();
+		expect(scripted.calls[1]?.env.BOUND_MEMORY_LOG_MS).toBe("60000");
+		expect(scripted.calls[1]?.env.BOUND_SUPERVISED).toBe("1");
+	});
+
+	posixIt(
+		"keeps the last good env when service.env turns unreadable before a respawn",
+		async () => {
+			setMode("exit:0", { BOUND_MEMORY_LOG_MS: "1000" });
+			const scripted = scriptedSpawn([RESTART_EXIT_CODE, 0]);
+			const spawn: SupervisorDeps["spawn"] = (argv, env, cwd) => {
+				if (scripted.calls.length === 0) {
+					setMode("exit:0", { BOUND_MEMORY_LOG_MS: "2000" });
+					chmodSync(paths.envFile, 0o644);
+				}
+				return scripted.spawn(argv, env, cwd);
+			};
+			expect(await runSupervisor(paths, baseDeps({ spawn }))).toBe(0);
+			expect(scripted.calls).toHaveLength(2);
+			expect(scripted.calls[1]?.env.BOUND_MEMORY_LOG_MS).toBe("1000");
+			expect(errors.join("\n")).toContain("restarting with the previous environment");
+		},
+	);
+
 	it("on Windows, a service.stop file triggers a graceful stop through daemon.stop", async () => {
 		let release: (code: number) => void = () => {};
 		const killed: string[] = [];

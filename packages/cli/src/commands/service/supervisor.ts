@@ -178,12 +178,13 @@ export async function runSupervisor(
 		return 1;
 	}
 	reconcileBeforeSpawn(paths, deps, log);
-	const env = {
+	const childEnv = (fileEnv: ReadonlyMap<string, string>): Record<string, string> => ({
 		...definedEnv(deps.processEnv),
-		...Object.fromEntries(serviceEnv.value),
+		...Object.fromEntries(fileEnv),
 		[SUPERVISED_ENV]: "1",
 		[DATA_DIR_ENV]: paths.dataDir,
-	};
+	});
+	let env = childEnv(serviceEnv.value);
 
 	const state: SupervisorState = {
 		supervisorPid: process.pid,
@@ -290,6 +291,14 @@ export async function runSupervisor(
 				}
 				state.restartCount += 1;
 				log("daemon requested a restart");
+				// The daemon may have changed service.env before asking (#654), so the
+				// respawn reads it again. An unreadable file keeps the last good env.
+				const reread = readServiceEnvFile(paths.envFile);
+				if (reread.ok) {
+					env = childEnv(reread.value);
+				} else {
+					log(`${reread.error}; restarting with the previous environment`);
+				}
 				continue;
 			}
 			if (signal === null && code === 0) {

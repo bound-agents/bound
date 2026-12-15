@@ -11,8 +11,14 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
-import { err, ok, type Result } from "@bound/shared";
+import { dirname, posix, win32 } from "node:path";
+import {
+	err,
+	ok,
+	type Result,
+	SERVICE_ENV_OPERATIONAL_KEYS,
+	type ServiceEnvOperationalKey,
+} from "@bound/shared";
 
 export type ServiceEnv = ReadonlyMap<string, string>;
 
@@ -103,4 +109,88 @@ export function readServiceEnvFile(
 	}
 	const parsed = parseServiceEnv(readFileSync(path, "utf-8"));
 	return parsed.ok ? parsed : err(`${path}: ${parsed.error}`);
+}
+
+const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
+
+/** What each operational key accepts; mirrors the parser that reads it at startup. */
+const OPERATIONAL_VALUES: Record<
+	ServiceEnvOperationalKey,
+	{ readonly accepts: (value: string) => boolean; readonly expected: string }
+> = {
+	BOUND_MEMORY_LOG_MS: {
+		accepts: (v) => POSITIVE_INTEGER.test(v),
+		expected: "a positive integer of milliseconds",
+	},
+	BOUND_HEAP_SNAPSHOT_RSS_MB: {
+		accepts: (v) => POSITIVE_INTEGER.test(v),
+		expected: "a positive integer of megabytes",
+	},
+	BOUND_HEAP_SNAPSHOT_DIR: {
+		accepts: (v) => v.trim() === v && v !== "" && (posix.isAbsolute(v) || win32.isAbsolute(v)),
+		expected: "an absolute directory path",
+	},
+	BOUND_LOG_MAX_SIZE: {
+		accepts: (v) => /^\d+\s*[kmg]?i?b?$/i.test(v),
+		expected: "a size in bytes or with a k, m, or g suffix (0 turns rotation off)",
+	},
+};
+
+function isOperationalKey(key: string): key is ServiceEnvOperationalKey {
+	return (SERVICE_ENV_OPERATIONAL_KEYS as readonly string[]).includes(key);
+}
+
+// Fixed text: a key outside the allowlist may be a pasted secret (a `ghp_…`
+// token is a valid variable name), so it is never echoed back.
+const NOT_OPERATIONAL = `an entry names a variable the daemon may not change (allowed: ${SERVICE_ENV_OPERATIONAL_KEYS.join(", ")}); set anything else with \`bound service install --env\``;
+
+export interface OperationalEnvPlan {
+	readonly set: ReadonlyMap<ServiceEnvOperationalKey, string>;
+	readonly unset: readonly ServiceEnvOperationalKey[];
+}
+
+/**
+ * Validates a daemon-side `service.env` change (#654): every key must be in
+ * {@link SERVICE_ENV_OPERATIONAL_KEYS}, each value must parse the way the
+ * daemon reads it, and no key may appear twice. Error text names allowlisted
+ * keys only, never values or other input, because a caller may paste a secret
+ * into either list.
+ */
+export function planOperationalEnvChange(change: {
+	readonly set: readonly string[];
+	readonly unset: readonly string[];
+}): Result<OperationalEnvPlan, string> {
+	if (change.set.length === 0 && change.unset.length === 0) {
+		return err("nothing to change: pass set (KEY=VALUE entries) or unset (keys)");
+	}
+	const set = new Map<ServiceEnvOperationalKey, string>();
+	const unset: ServiceEnvOperationalKey[] = [];
+	const seen = new Set<string>();
+	for (const entry of change.set) {
+		const eq = entry.indexOf("=");
+		if (eq === -1) {
+			return err(
+				isOperationalKey(entry)
+					? `set entry ${entry} needs a value (KEY=VALUE)`
+					: "set entries must be KEY=VALUE with an allowlisted key",
+			);
+		}
+		const key = entry.slice(0, eq);
+		const value = entry.slice(eq + 1);
+		if (!isOperationalKey(key)) return err(NOT_OPERATIONAL);
+		if (seen.has(key)) return err(`${key} appears more than once`);
+		seen.add(key);
+		const rule = OPERATIONAL_VALUES[key];
+		if (/[\r\n]/.test(value) || !rule.accepts(value)) {
+			return err(`${key} must be ${rule.expected}`);
+		}
+		set.set(key, value);
+	}
+	for (const key of change.unset) {
+		if (!isOperationalKey(key)) return err(NOT_OPERATIONAL);
+		if (seen.has(key)) return err(`${key} appears more than once`);
+		seen.add(key);
+		unset.push(key);
+	}
+	return ok({ set, unset });
 }

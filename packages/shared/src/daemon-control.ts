@@ -34,6 +34,27 @@ export interface DaemonRolloverCaller {
 	readonly userId: string | null;
 }
 
+/**
+ * The non-secret operational variables a daemon may change in its own
+ * `<data_dir>/service.env` (#654), through the `daemon` tool's `service_env`
+ * action. Everything else (API keys, tokens, ports) stays with
+ * `bound service install --env`.
+ */
+export const SERVICE_ENV_OPERATIONAL_KEYS = [
+	"BOUND_HEAP_SNAPSHOT_DIR",
+	"BOUND_HEAP_SNAPSHOT_RSS_MB",
+	"BOUND_LOG_MAX_SIZE",
+	"BOUND_MEMORY_LOG_MS",
+] as const;
+
+export type ServiceEnvOperationalKey = (typeof SERVICE_ENV_OPERATIONAL_KEYS)[number];
+
+/** A `service_env` request: `KEY=VALUE` entries to write and keys to remove. */
+export interface DaemonServiceEnvChange {
+	readonly set: readonly string[];
+	readonly unset: readonly string[];
+}
+
 export type DaemonControlResult =
 	| { readonly ok: true; readonly message: string }
 	| {
@@ -58,4 +79,11 @@ export interface DaemonControl {
 	 * one after a rollback) wakes `caller.threadId` once with the outcome (#577).
 	 */
 	rollover(path: string, caller?: DaemonRolloverCaller): Promise<DaemonControlResult>;
+	/**
+	 * Writes allowlisted operational variables ({@link SERVICE_ENV_OPERATIONAL_KEYS})
+	 * into `<data_dir>/service.env` (0600), then requests a drained supervised
+	 * restart so the supervisor respawns the daemon with them (#654). Existing
+	 * values are never returned.
+	 */
+	setServiceEnv(change: DaemonServiceEnvChange): Promise<DaemonControlResult>;
 }

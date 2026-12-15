@@ -25,11 +25,18 @@ import type {
 	DaemonControlStatus,
 	DaemonRolloverCaller,
 	DaemonRolloverOutcome,
+	DaemonServiceEnvChange,
 	Result,
 } from "@bound/shared";
 import { getBuildInfo } from "@bound/shared";
 import { errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
+import {
+	planOperationalEnvChange,
+	readServiceEnvFile,
+	type ServiceEnv,
+	writeServiceEnvFile,
+} from "./env-file.js";
 import { SUPERVISED_ENV } from "./exit-codes.js";
 import type { CommandResult } from "./manager.js";
 import { daemonRestartFile, resolveServicePaths, type ServicePaths } from "./paths.js";
@@ -97,6 +104,10 @@ export interface DaemonControlDeps {
 	newId: () => string;
 	/** Runs `fn` shortly, after the caller's reply is out. */
 	defer: (fn: () => void) => void;
+	/** Reads `<data_dir>/service.env` (refuses a group/world-readable file). */
+	readEnvFile: (path: string) => Result<ServiceEnv, string>;
+	/** Writes `<data_dir>/service.env` atomically at 0600. */
+	writeEnvFile: (path: string, env: ServiceEnv) => void;
 }
 
 function readFirstBytes(path: string, count: number): Uint8Array {
@@ -214,6 +225,8 @@ function productionDeps(): DaemonControlDeps {
 		defer: (fn) => {
 			setTimeout(fn, SIGNAL_DELAY_MS);
 		},
+		readEnvFile: (path) => readServiceEnvFile(path),
+		writeEnvFile: writeServiceEnvFile,
 	};
 }
 
@@ -328,6 +341,41 @@ export function createDaemonControl(
 			}
 			if (!result.ok) requested = null;
 			return result;
+		},
+
+		async setServiceEnv(change: DaemonServiceEnvChange) {
+			const problem = guard();
+			if (problem) return refused(`service_env refused: ${problem}`);
+			if (options.platform === "win32") {
+				return refused(
+					"service_env refused: on Windows the service account can only read service.env; change it from an elevated terminal with `bound service install --env KEY=VALUE`",
+				);
+			}
+			const plan = planOperationalEnvChange(change);
+			if (!plan.ok) return invalid(plan.error);
+			const existing = deps.readEnvFile(paths.envFile);
+			if (!existing.ok) return refused(`service_env refused: ${existing.error}`);
+			const next = new Map(existing.value);
+			for (const [key, value] of plan.value.set) next.set(key, value);
+			const removed = plan.value.unset.filter((key) => next.delete(key));
+			try {
+				deps.writeEnvFile(paths.envFile, next);
+			} catch (error) {
+				return failed(`writing ${paths.envFile} failed: ${errorMessage(error)}`);
+			}
+			requestRestart();
+			const parts = [
+				...(plan.value.set.size > 0 ? [`set ${[...plan.value.set.keys()].join(", ")}`] : []),
+				...(plan.value.unset.length > 0
+					? [
+							`unset ${plan.value.unset.join(", ")}${removed.length < plan.value.unset.length ? " (absent keys left as they were)" : ""}`,
+						]
+					: []),
+			];
+			return {
+				ok: true,
+				message: `Updated ${paths.envFile}: ${parts.join("; ")}. Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and \`bound supervise\` respawns it with the new environment.`,
+			};
 		},
 	};
 

@@ -221,9 +221,16 @@ the daemon runs it outside the sandbox:
   time. If that session has been deleted or can no longer be woken, the notice is dropped.
 - `status` shows whether control is available and the last rollover result. The upgrade writes
   its log to `<data_dir>/daemon-rollover.log`.
+- `service_env` sets (`set: ["KEY=VALUE"]`) or removes (`unset: ["KEY"]`) operational variables
+  in `<data_dir>/service.env`, then requests the same drained restart so the new daemon picks them
+  up. It accepts only `BOUND_MEMORY_LOG_MS`, `BOUND_HEAP_SNAPSHOT_DIR`,
+  `BOUND_HEAP_SNAPSHOT_RSS_MB`, and `BOUND_LOG_MAX_SIZE`, and checks each value before writing. It
+  never shows existing values. API keys and every other variable still go through
+  `bound service install --env`. On Windows, `service_env` is refused; use
+  `bound service install --env` from an elevated terminal.
 
-Both actions refuse unless the daemon runs under `bound supervise`, and `rollover` refuses a
-daemon started from source. The same actions are available to local scripts at
+All three actions refuse unless the daemon runs under `bound supervise`, and `rollover` refuses a
+daemon started from source. Restart and rollover are also available to local scripts at
 `GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` with a
 `{"path": "..."}` body. These routes answer only connections from the local machine, and each
 `POST` must send the `x-bound-daemon-control: 1` header.

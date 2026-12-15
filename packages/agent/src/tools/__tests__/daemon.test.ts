@@ -22,7 +22,9 @@ function ctxWith(daemonControl?: DaemonControl | null): ToolContext {
 	};
 }
 
-function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonControlResult>> = {}) {
+function fakeControl(
+	results: Partial<Record<"restart" | "rollover" | "setServiceEnv", DaemonControlResult>> = {},
+) {
 	const calls: string[] = [];
 	const control: DaemonControl = {
 		status: () => ({
@@ -40,6 +42,10 @@ function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonContr
 			calls.push(`rollover:${path}`);
 			return results.rollover ?? { ok: true, message: "Rollover to bound 1.0 started" };
 		},
+		setServiceEnv: async (change) => {
+			calls.push(`env:${change.set.join(",")}|${change.unset.join(",")}`);
+			return results.setServiceEnv ?? { ok: true, message: "Updated service.env" };
+		},
 	};
 	return { control, calls };
 }
@@ -56,6 +62,7 @@ describe("daemon tool (#532)", () => {
 			"status",
 			"restart",
 			"rollover",
+			"service_env",
 			"rollout_status",
 			"rollout_set",
 			"rollout_resume",
@@ -127,6 +134,84 @@ describe("daemon tool (#532)", () => {
 			{ threadId: "thread-1", userId: null },
 			undefined,
 		]);
+	});
+
+	describe("service_env (#654)", () => {
+		function recordingCtx(control: DaemonControl) {
+			const logged: unknown[] = [];
+			const record = (...args: unknown[]) => logged.push(args);
+			const ctx: ToolContext = {
+				...ctxWith(control),
+				logger: { debug: record, info: record, warn: record, error: record },
+			};
+			return { ctx, logged };
+		}
+
+		it("passes set and unset to daemon control and audits keys without values", async () => {
+			const { control, calls } = fakeControl();
+			const { ctx, logged } = recordingCtx(control);
+			const result = await createDaemonTool(ctx).execute({
+				action: "service_env",
+				set: ["BOUND_MEMORY_LOG_MS=30000"],
+				unset: ["BOUND_HEAP_SNAPSHOT_DIR"],
+			});
+			expect(result).toBe("Updated service.env");
+			expect(calls).toEqual(["env:BOUND_MEMORY_LOG_MS=30000|BOUND_HEAP_SNAPSHOT_DIR"]);
+			const audit = JSON.stringify(logged);
+			expect(audit).toContain("BOUND_MEMORY_LOG_MS");
+			expect(audit).toContain("BOUND_HEAP_SNAPSHOT_DIR");
+			expect(audit).not.toContain("30000");
+		});
+
+		it("treats null set/unset as empty and surfaces refusals without logging values", async () => {
+			const { control, calls } = fakeControl({
+				setServiceEnv: { ok: false, kind: "invalid", error: "OPENAI_API_KEY is not allowed" },
+			});
+			const { ctx, logged } = recordingCtx(control);
+			const tool = createDaemonTool(ctx);
+			expect(
+				await tool.execute({
+					action: "service_env",
+					set: ["OPENAI_API_KEY=sk-secret"],
+					unset: null,
+				}),
+			).toBe("Error: OPENAI_API_KEY is not allowed");
+			expect(JSON.stringify(logged)).not.toContain("sk-secret");
+			await tool.execute({ action: "service_env", set: null, unset: null });
+			expect(calls).toEqual(["env:OPENAI_API_KEY=sk-secret|", "env:|"]);
+		});
+
+		it("logs a refusal by kind only, never its error text", async () => {
+			// The error echoes the pasted token, as a careless planner would.
+			const { control } = fakeControl({
+				setServiceEnv: {
+					ok: false,
+					kind: "invalid",
+					error: "set entry sk-pasted-secret needs a value; ghp_another-secret refused",
+				},
+			});
+			const { ctx, logged } = recordingCtx(control);
+			await createDaemonTool(ctx).execute({
+				action: "service_env",
+				set: ["sk-pasted-secret", "BOUND_MEMORY_LOG_MS=30000"],
+				unset: ["ghp_another-secret", "BOUND_LOG_MAX_SIZE"],
+			});
+			const audit = JSON.stringify(logged);
+			expect(audit).not.toContain("sk-pasted-secret");
+			expect(audit).not.toContain("ghp_another-secret");
+			expect(audit).toContain("BOUND_MEMORY_LOG_MS");
+			expect(audit).toContain("BOUND_LOG_MAX_SIZE");
+			expect(audit).toContain('"redacted":2');
+			expect(audit).toContain('"kind":"invalid"');
+		});
+
+		it("reports unavailable without daemon control", async () => {
+			const result = await createDaemonTool(ctxWith()).execute({
+				action: "service_env",
+				set: ["BOUND_MEMORY_LOG_MS=30000"],
+			});
+			expect(result).toContain("not available");
+		});
 	});
 
 	describe("rollout actions (#623)", () => {

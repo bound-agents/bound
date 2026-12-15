@@ -41,6 +41,10 @@ It refuses self-targets, cross-user targets, and aux threads with no `AuxAgentLo
 
 Searches one host's own daemon log (`bound.log` plus rotated `bound.log.N`) by plain text or regex, optionally within a `since`/`until` window on the pino record time (lines without a time are skipped when a window is set). The local host searches in-process; a peer (`host` = host name or site_id) answers over the `log_search` relay kind, so the daemon reads its own log dir even where a sandboxed workspace cannot (a Windows service host's data dir). It is read-only. The most recent `max_lines` matches are kept (default 200, max 2000), lines over 4000 chars are cut, and total output is capped; every omission is counted and marked `truncated`. A directory or file failure is reported as `access denied` or `not found`, never as an empty result. An unknown host fails with the list of known hosts.
 
+### `daemon`
+
+`service_env` changes only the non-secret operational variables `BOUND_MEMORY_LOG_MS`, `BOUND_HEAP_SNAPSHOT_DIR`, `BOUND_HEAP_SNAPSHOT_RSS_MB`, and `BOUND_LOG_MAX_SIZE` in this host's `<data_dir>/service.env`; any other key, secrets included, is refused and stays with `bound service install --env`. Each value is validated the way the daemon parses it, the file stays `0600`, existing values are never read back, and the audit log records keys only. A successful change requests the same drained supervised restart as `restart`, so it needs `bound supervise`, takes the restart slot until respawn, and is refused on Windows (the service account only reads `service.env`).
+
 ### `archive`
 
 Threads referenced by a live `webhooks`, `rss_feeds`, `checks`, or `connector_handles` row, or by an active task, are refused on explicit `thread_id` and skipped by `older_than` sweeps.
