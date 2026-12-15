@@ -20,7 +20,13 @@ import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import { buildCacheMarkers, coldPathPlaceCacheMarker } from "./cache-marker";
 import { CACHE_TTL } from "./cache-prediction";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
-import { assembleContext, computeBaseTruncationTarget, realTimeClock } from "./context-assembly";
+import {
+	assembleContext,
+	buildAssemblyTiming,
+	type ContextAssemblyPhaseTimings,
+	computeBaseTruncationTarget,
+	realTimeClock,
+} from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
 import { injectNotificationMessage } from "./notification-injection";
 import { routeClientToolCall, runSatelliteToSatelliteCopy } from "./satellite-routing";
@@ -234,7 +240,13 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			resolveModelPromptAdditionText(this.ctx.db, this.logicalModelOf(resolution)),
 		);
 
+		// #750: wall time is measured here, outside the pure assembly.
+		let phaseTimings: ContextAssemblyPhaseTimings | undefined;
+		const assemblyStartedAt = performance.now();
 		const result = assembleContext({
+			onPhaseTimings: (timings) => {
+				phaseTimings = timings;
+			},
 			db: this.ctx.db,
 			threadId: this.config.threadId,
 			taskId: this.config.taskId,
@@ -263,6 +275,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			stableSubsectionCache: sharedStableSubsectionCache,
 			clock: assemblyClock,
 		});
+		const timing = buildAssemblyTiming(phaseTimings, performance.now() - assemblyStartedAt);
 
 		const fixedPlacement = this.prepareAuxCacheMarker(result.messages, cacheMarkerCaps);
 		const contextDebug: ContextDebugInfo = {
@@ -276,6 +289,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			cachePathReason: "no-stored-state",
 			truncationTargetTokens,
 			measuredInflation: null,
+			timing,
 		};
 		this.lastContextDebug = contextDebug;
 

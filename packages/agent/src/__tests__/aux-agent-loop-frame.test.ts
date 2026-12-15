@@ -191,6 +191,20 @@ describe("AuxAgentLoop.prepareFrame (cold context assembly)", () => {
 		expect(debug.cachePath).toBe("cold");
 		expect(debug.cachePathReason).toBe("no-stored-state");
 		expect(loop.contextDebug()).toBe(frame.assembled.debug);
+
+		// #750: aux frames carry the assembly phase timings too.
+		const timing = (frame.assembled.debug as { timing?: Record<string, unknown> }).timing ?? {};
+		expect(Object.keys(timing).sort()).toEqual([
+			"budgetMs",
+			"historyMs",
+			"totalMs",
+			"volatileTailMs",
+		]);
+		for (const value of Object.values(timing)) {
+			expect(typeof value).toBe("number");
+			expect(value as number).toBeGreaterThanOrEqual(0);
+		}
+		expect(timing.totalMs as number).toBeGreaterThan(0);
 	});
 
 	it("carries the persona override through to the assembled system prompt", async () => {

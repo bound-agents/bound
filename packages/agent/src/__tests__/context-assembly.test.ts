@@ -14,7 +14,9 @@ import { buildCacheMarkers } from "../cache-marker";
 import {
 	applyActualUsageToContextDebug,
 	assembleContext,
+	buildAssemblyTiming,
 	CONTEXT_SAFETY_MARGIN_FLOOR,
+	type ContextAssemblyPhaseTimings,
 	computeBaseTruncationTarget,
 	computeSafetyMargin,
 	formatTimestamp,
@@ -77,6 +79,48 @@ describe("Context Assembly Pipeline", () => {
 		if (tmpDir) {
 			await cleanupTmpDir(tmpDir);
 		}
+	});
+
+	describe("phase timing side channel (#750)", () => {
+		it("reports history, volatile-tail and budget durations without changing the output", () => {
+			let timings: ContextAssemblyPhaseTimings | undefined;
+			const clock = frozenClock(Date.UTC(2026, 11, 15, 12, 0, 0));
+			const timed = assembleContext({
+				db,
+				threadId,
+				userId,
+				clock,
+				onPhaseTimings: (t) => {
+					timings = t;
+				},
+			});
+			const untimed = assembleContext({ db, threadId, userId, clock });
+
+			expect(timings).toBeDefined();
+			expect(Object.keys(timings ?? {}).sort()).toEqual([
+				"budgetMs",
+				"historyMs",
+				"volatileTailMs",
+			]);
+			for (const value of Object.values(timings ?? {})) {
+				expect(value).toBeGreaterThanOrEqual(0);
+			}
+			expect(timed.messages).toEqual(untimed.messages);
+			expect(timed.systemPrompt).toBe(untimed.systemPrompt);
+			expect(timed.debug).toEqual(untimed.debug);
+		});
+
+		it("buildAssemblyTiming rounds, clamps, and zero-fills missing phases", () => {
+			expect(buildAssemblyTiming(undefined, 1.23456)).toEqual({
+				historyMs: 0,
+				volatileTailMs: 0,
+				budgetMs: 0,
+				totalMs: 1.235,
+			});
+			expect(
+				buildAssemblyTiming({ historyMs: 2.0004, volatileTailMs: -1, budgetMs: 0.5 }, 3),
+			).toEqual({ historyMs: 2, volatileTailMs: 0, budgetMs: 0.5, totalMs: 3 });
+		});
 	});
 
 	describe("systemPrompt separation", () => {

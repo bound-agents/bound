@@ -2387,6 +2387,48 @@ describe("MainAgentLoop", () => {
 		expect(debug.warmCompactionTokensSaved).toBeUndefined();
 	});
 
+	// #750: phase durations ride context_debug.timing so production p50/p95
+	// can be read from the synced turns table without tracing export.
+	it("records context-assembly phase timings on context_debug.timing", async () => {
+		const mockBackend = new MockLLMBackend();
+		mockBackend.setTextResponse("Timed response");
+		const agentLoop = new MainAgentLoop(
+			makeCtx(),
+			createMockSandbox(),
+			createMockRouter(mockBackend),
+			{ threadId, userId: "test-user" },
+		);
+
+		await agentLoop.run();
+
+		const row = db
+			.query(
+				"SELECT json_extract(context_debug, '$.timing') AS timing FROM turns WHERE thread_id = ? AND context_debug IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+			)
+			.get(threadId) as { timing: string | null } | null;
+		expect(row?.timing).toBeTruthy();
+		const timing = JSON.parse(row?.timing ?? "{}") as Record<string, unknown>;
+		expect(Object.keys(timing).sort()).toEqual([
+			"budgetMs",
+			"historyMs",
+			"totalMs",
+			"volatileTailMs",
+		]);
+		for (const value of Object.values(timing)) {
+			expect(typeof value).toBe("number");
+			expect(value as number).toBeGreaterThanOrEqual(0);
+		}
+		const t = timing as {
+			historyMs: number;
+			volatileTailMs: number;
+			budgetMs: number;
+			totalMs: number;
+		};
+		expect(t.totalMs).toBeGreaterThan(0);
+		expect(t.historyMs + t.volatileTailMs).toBeGreaterThan(0);
+		expect(t.historyMs + t.volatileTailMs + t.budgetMs).toBeLessThanOrEqual(t.totalMs + 0.01);
+	});
+
 	// Model unavailability: when a model_hint can't be resolved, fail the task
 	it("fails the task when model-hint is unavailable instead of silently falling back", async () => {
 		const mockBackend = new MockLLMBackend();

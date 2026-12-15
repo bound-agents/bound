@@ -350,6 +350,93 @@ describe("warm-cold-path", () => {
 			expect(pathLogs2[0]).toEqual({ path: "warm", reason: "warm-eligible" });
 		});
 
+		// #750: the warm path brackets its own phases in prepareFrame, so its
+		// timing needs a second invocation that actually takes the warm path.
+		it("#750: warm turns record context_debug.timing with all four phase keys", async () => {
+			const now = () => new Date().toISOString();
+			globalDb.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[globalThreadId, globalUserId, "web", "local", 0, "Timing Thread", now(), now(), now(), 0],
+			);
+			const mockBackend = new MockLLMBackend();
+			for (const [text, write, read] of [
+				["Hello", 100, 0],
+				["Follow-up response", 0, 100],
+			] as const) {
+				mockBackend.pushResponse(async function* () {
+					yield { type: "text" as const, content: text };
+					yield {
+						type: "done" as const,
+						usage: {
+							input_tokens: 100,
+							output_tokens: 5,
+							cache_write_tokens: write,
+							cache_read_tokens: read,
+							estimated: false,
+						},
+					};
+				});
+			}
+			const sharedStore = new InMemoryTurnStateStore();
+			const runOnce = async (pathLogs: CachePathLog[]) => {
+				const loop = new MainAgentLoop(
+					makeCtx(pathLogs, sharedStore),
+					createMockSandbox(),
+					createMockRouter(mockBackend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				);
+				await loop.run();
+			};
+
+			const pathLogs1: CachePathLog[] = [];
+			await runOnce(pathLogs1);
+			expect(pathLogs1[0]?.path).toBe("cold");
+
+			globalDb.run(
+				"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[
+					randomUUID(),
+					globalThreadId,
+					"user",
+					"Follow up question",
+					null,
+					null,
+					now(),
+					now(),
+					"local",
+					0,
+				],
+			);
+
+			const pathLogs2: CachePathLog[] = [];
+			await runOnce(pathLogs2);
+			expect(pathLogs2[0]).toEqual({ path: "warm", reason: "warm-eligible" });
+
+			const row = globalDb
+				.query(
+					"SELECT context_debug FROM turns WHERE thread_id = ? AND context_debug IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+				)
+				.get(globalThreadId) as { context_debug: string } | null;
+			expect(row).toBeTruthy();
+			const debug = JSON.parse(row?.context_debug ?? "{}") as {
+				cachePath?: string;
+				timing?: Record<string, unknown>;
+			};
+			expect(debug.cachePath).toBe("warm");
+			const timing = debug.timing ?? {};
+			expect(Object.keys(timing).sort()).toEqual([
+				"budgetMs",
+				"historyMs",
+				"totalMs",
+				"volatileTailMs",
+			]);
+			for (const value of Object.values(timing)) {
+				expect(typeof value).toBe("number");
+				expect(value as number).toBeGreaterThanOrEqual(0);
+			}
+			expect(timing.totalMs as number).toBeGreaterThan(0);
+		});
+
 		it("AC3.1-regression: warm path is taken even when the prior turn reported ZERO cache activity", async () => {
 			// The bug: warm eligibility used to require predictCacheState === "warm",
 			// which keys off the prior turn's cache_read/write tokens. A prior turn

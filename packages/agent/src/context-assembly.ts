@@ -19,6 +19,7 @@ import {
 import type { BackendCapabilities, LLMMessage } from "@bound/llm";
 import type {
 	CommandRegistryEntry,
+	ContextAssemblyTiming,
 	ContextDebugInfo,
 	ContextReductionReport,
 	ContextSection,
@@ -517,6 +518,37 @@ export interface ContextParams {
 	 * `0` to force detail.
 	 */
 	detailSpanThresholdMs?: number;
+	/**
+	 * #750: receives the per-phase durations once assembly finishes (or
+	 * throws). A side channel only: the returned `{messages, systemPrompt,
+	 * debug}` never depends on wall time, so purity over `(DB, clock)` holds.
+	 * The caller adds its own total and stores the result on
+	 * `context_debug.timing`.
+	 */
+	onPhaseTimings?: (timings: ContextAssemblyPhaseTimings) => void;
+}
+
+/** #750: the three phase durations `assembleContext` reports to its caller. */
+export type ContextAssemblyPhaseTimings = Omit<ContextAssemblyTiming, "totalMs">;
+
+function roundTimingMs(ms: number): number {
+	return Math.round(Math.max(0, ms) * 1000) / 1000;
+}
+
+/**
+ * #750: build the `context_debug.timing` record from phase durations and the
+ * caller-measured total. Missing phases (assembly threw early) count as 0.
+ */
+export function buildAssemblyTiming(
+	phases: ContextAssemblyPhaseTimings | undefined,
+	totalMs: number,
+): ContextAssemblyTiming {
+	return {
+		historyMs: roundTimingMs(phases?.historyMs ?? 0),
+		volatileTailMs: roundTimingMs(phases?.volatileTailMs ?? 0),
+		budgetMs: roundTimingMs(phases?.budgetMs ?? 0),
+		totalMs: roundTimingMs(totalMs),
+	};
 }
 
 export interface ContextAssemblyResult {
@@ -1606,6 +1638,17 @@ export function assembleContext(params: ContextParams): ContextAssemblyResult {
 			(phase): phase is DeferredPhaseSpan => phase !== undefined,
 		);
 		for (const phase of ordered) phase.end();
+		if (params.onPhaseTimings) {
+			try {
+				params.onPhaseTimings({
+					historyMs: phases.history.durationMs(),
+					volatileTailMs: phases.contextualize?.durationMs() ?? 0,
+					budgetMs: phases.budget?.durationMs() ?? 0,
+				});
+			} catch {
+				// Timing is observability only; never mask the assembly outcome.
+			}
+		}
 		publishContextPhaseTelemetry(
 			parentContext,
 			ordered,

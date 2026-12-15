@@ -30,7 +30,9 @@ import { CACHE_TTL } from "./cache-prediction";
 import { type CachedTurnState, computeToolFingerprint } from "./cached-turn-state";
 import {
 	assembleContext,
+	buildAssemblyTiming,
 	buildVolatileContext,
+	type ContextAssemblyPhaseTimings,
 	computeBaseTruncationTarget,
 	computeVolatileTailSection,
 	realTimeClock,
@@ -378,6 +380,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 			};
 			try {
 				const cached = cachedForWarm;
+				// #750: warm-path phase timing, measured in the caller.
+				const warmStartedAt = performance.now();
 				const deltaRows = listLiveMessageDeltaByThreadSince(
 					this.ctx.db,
 					this.config.threadId,
@@ -423,6 +427,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 						"rolling",
 						cacheMarkerCaps ?? undefined,
 					);
+					const warmHistoryMs = performance.now() - warmStartedAt;
+					const warmVolatileStartedAt = performance.now();
 					// Parent the volatile rebuild's helper spans and core reads under the
 					// warm assemble-context span, as the cold path does for assembleContext.
 					const volatileContext = context.with(
@@ -443,6 +449,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 							}),
 					);
 					storedMessages.push({ role: "developer", content: volatileContext.varyingContent });
+					const warmVolatileTailMs = performance.now() - warmVolatileStartedAt;
+					const warmBudgetStartedAt = performance.now();
 
 					const storedTokens = storedMessages.reduce(
 						(sum, msg) => sum + countContentTokens(msg.content),
@@ -470,6 +478,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 						}
 					}
 
+					const warmBudgetMs = performance.now() - warmBudgetStartedAt;
 					if (estimatedTotal <= warmEffectiveBudget) {
 						const newLastRow = findLatestLiveMessageCreatedAtByThread(
 							this.ctx.db,
@@ -509,6 +518,14 @@ export class MainAgentLoop extends BoundAgentLoop {
 							truncationTargetTokens,
 							measuredInflation,
 							warmCompactionTokensSaved,
+							timing: buildAssemblyTiming(
+								{
+									historyMs: warmHistoryMs,
+									volatileTailMs: warmVolatileTailMs,
+									budgetMs: warmBudgetMs,
+								},
+								performance.now() - warmStartedAt,
+							),
 							relevantMemory: volatileContext.relevantMemory,
 							// #483: same reduction vocabulary as cold. Warm never
 							// re-tiers; it carries the cold projection (whose tier
@@ -610,6 +627,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// SAME nowMs into resolveSegments so range bytes match the producer's.
 		const assemblyClock = realTimeClock();
 		const assemblyNowMs = assemblyClock.nowMs();
+		// #750: wall time is measured here, outside the pure assembly.
+		let phaseTimings: ContextAssemblyPhaseTimings | undefined;
+		const assemblyStartedAt = performance.now();
 		const result = await context.with(
 			trace.setSpan(context.active(), assembleContextSpan),
 			async () => {
@@ -646,10 +666,14 @@ export class MainAgentLoop extends BoundAgentLoop {
 					commandRegistry: this.ctx.commandRegistry,
 					stableSubsectionCache: sharedStableSubsectionCache,
 					clock: assemblyClock,
+					onPhaseTimings: (timings) => {
+						phaseTimings = timings;
+					},
 				});
 			},
 		);
 		assembleContextSpan.end();
+		const assemblyTiming = buildAssemblyTiming(phaseTimings, performance.now() - assemblyStartedAt);
 
 		const messages = result.messages;
 		const fixedPlacement = coldPathPlaceCacheMarker(
@@ -669,6 +693,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			cachePathReason,
 			truncationTargetTokens,
 			measuredInflation,
+			timing: assemblyTiming,
 		};
 		const lastRow = findLatestLiveMessageCreatedAtByThread(this.ctx.db, this.config.threadId);
 		this.setCachedTurnState({

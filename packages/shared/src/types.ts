@@ -1325,6 +1325,22 @@ export interface ContextReductionReport {
 	exceptions: string[];
 }
 
+/**
+ * #750: context-assembly phase durations in milliseconds. Cold turns take the
+ * phase figures from `assembleContext`'s own phase brackets; warm turns measure
+ * the same three phases around the warm-path rebuild.
+ */
+export interface ContextAssemblyTiming {
+	/** History preparation: load, purge substitution, pairing, annotation (cold Stages 1–5b; warm delta load + substitution). */
+	historyMs: number;
+	/** Volatile tail and system-prompt composition (cold Stage 6 + 5.5; warm `buildVolatileContext`). */
+	volatileTailMs: number;
+	/** Budget/digest fit: budget-pressure rebuild and tiered truncation (cold Stage 7; warm in-place compaction). */
+	budgetMs: number;
+	/** Whole assembly, measured by the caller around the assembly call. */
+	totalMs: number;
+}
+
 export interface ContextDebugInfo {
 	contextWindow: number;
 	/**
@@ -1499,6 +1515,13 @@ export interface ContextDebugInfo {
 	 * indistinguishable from "warm path stayed comfortably under budget".
 	 */
 	warmCompactionTokensSaved?: number;
+	/**
+	 * #750: wall-clock milliseconds spent assembling this turn's context, per
+	 * phase. Present on every turn assembled since #750 (cold, warm, and aux);
+	 * absent on older rows. Read p50/p95 straight from the synced `turns` table
+	 * with `json_extract(context_debug, '$.timing.totalMs')`.
+	 */
+	timing?: ContextAssemblyTiming;
 	/**
 	 * #483: shared warm/cold reduction and coverage report, present on every
 	 * assembled turn (not only when the middle tier fires). Content-safe:
