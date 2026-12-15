@@ -7,6 +7,7 @@ import {
 	searchFiles,
 	shouldSearchPath,
 } from "@bound/shared";
+import { classifyFsError, type FsErrorKind, fsErrorLabel } from "./fs-errors";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import { isReadDenied, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { TOOL_NAMES, type ToolHandler } from "./types";
@@ -14,9 +15,24 @@ import { TOOL_NAMES, type ToolHandler } from "./types";
 /** Skip individual files larger than this to avoid pulling huge blobs into memory. */
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
+/** Denied entries named individually in the search footer before collapsing to a count. */
+const DENIED_LIST_CAP = 10;
+
 /** Forward-slash relative path so grep-style output is identical across platforms. */
 function toRel(cwd: string, abs: string): string {
 	return relative(cwd, abs).split(sep).join("/");
+}
+
+/**
+ * What a walk could not read (#738). A root that is missing or denied, and any
+ * directory or file below it the OS refused, is recorded here so the tool can
+ * say so instead of answering "No matches" over a tree it never saw. Sandbox
+ * deny-read skips (strict profile) are deliberately not recorded.
+ */
+export interface SearchDiagnostics {
+	rootFailures: { root: string; kind: FsErrorKind }[];
+	/** cwd-relative paths of entries skipped because the OS denied access. */
+	deniedEntries: string[];
 }
 
 /**
@@ -27,9 +43,15 @@ function toRel(cwd: string, abs: string): string {
  * that names a single file yields just that file (when it passes the exclude
  * filter), so callers can search specific files. Under a deny-read sandbox
  * (strict profile) a denied root, directory, or file is skipped silently, so a
- * walk never enumerates or reads a credential store.
+ * walk never enumerates or reads a credential store. OS failures are reported
+ * into `diag` when one is passed.
  */
-export function collectPaths(root: string, cwd: string, sandbox?: ResolvedSandboxConfig): string[] {
+export function collectPaths(
+	root: string,
+	cwd: string,
+	sandbox?: ResolvedSandboxConfig,
+	diag?: SearchDiagnostics,
+): string[] {
 	const out: string[] = [];
 	if (isReadDenied(root, sandbox)) return out;
 	try {
@@ -38,8 +60,9 @@ export function collectPaths(root: string, cwd: string, sandbox?: ResolvedSandbo
 			if (shouldSearchPath(rel)) out.push(rel);
 			return out;
 		}
-	} catch {
-		return out; // missing root — nothing to search
+	} catch (err) {
+		diag?.rootFailures.push({ root, kind: classifyFsError(err) });
+		return out;
 	}
 	const stack: string[] = [root];
 	while (stack.length > 0) {
@@ -48,8 +71,11 @@ export function collectPaths(root: string, cwd: string, sandbox?: ResolvedSandbo
 		let entries: Dirent[];
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
-		} catch {
-			continue; // unreadable directory — skip
+		} catch (err) {
+			const kind = classifyFsError(err);
+			if (dir === root) diag?.rootFailures.push({ root, kind });
+			else if (kind === "access_denied") diag?.deniedEntries.push(toRel(cwd, dir));
+			continue;
 		}
 		for (const entry of entries) {
 			const abs = join(dir, entry.name);
@@ -73,14 +99,19 @@ export function collectPaths(root: string, cwd: string, sandbox?: ResolvedSandbo
  * until the consumer (the shared search core) pulls the file, so once the core
  * hits its match cap and stops iterating, remaining files are never read.
  */
-export function* readLazily(paths: string[], cwd: string): Generator<SearchFileInput> {
+export function* readLazily(
+	paths: string[],
+	cwd: string,
+	diag?: SearchDiagnostics,
+): Generator<SearchFileInput> {
 	for (const rel of paths) {
 		let content: string;
 		try {
 			const buffer = readFileSync(resolve(cwd, rel));
 			if (buffer.length > MAX_FILE_BYTES) continue;
 			content = buffer.toString("utf-8");
-		} catch {
+		} catch (err) {
+			if (classifyFsError(err) === "access_denied") diag?.deniedEntries.push(rel);
 			continue; // unreadable file — skip
 		}
 		if (isLikelyBinary(content)) continue;
@@ -142,22 +173,51 @@ export function createSearchTool(hostname: string): ToolHandler {
 		try {
 			// Collect across every root, deduplicating in first-seen order so
 			// overlapping roots (a dir plus a file inside it) report each file once.
+			const diag: SearchDiagnostics = { rootFailures: [], deniedEntries: [] };
 			const seen = new Set<string>();
 			const paths: string[] = [];
-			for (const root of roots) {
-				for (const rel of collectPaths(root, effectiveCwd, sandbox)) {
+			const failedRoots: string[] = [];
+			roots.forEach((root, index) => {
+				const before = diag.rootFailures.length;
+				for (const rel of collectPaths(root, effectiveCwd, sandbox, diag)) {
 					if (seen.has(rel)) continue;
 					seen.add(rel);
 					paths.push(rel);
 				}
+				const failure = diag.rootFailures[before];
+				if (failure) {
+					failedRoots.push(
+						`${failure.kind === "other" ? "unreadable" : fsErrorLabel(failure.kind)}: ${rootArgs[index] ?? "."}`,
+					);
+				}
+			});
+			// #738: every root missing or denied is an error, not an empty result.
+			if (failedRoots.length === roots.length) {
+				return {
+					content: [
+						provenance,
+						{ type: "text", text: failedRoots.map((f) => `Error: ${f}`).join("\n") },
+					],
+					isError: true,
+				};
 			}
-			const result = searchFiles(readLazily(paths, effectiveCwd), {
+			const result = searchFiles(readLazily(paths, effectiveCwd, diag), {
 				pattern,
 				flags: case_insensitive ? "i" : undefined,
 				fixedStrings: fixed_strings === true,
 			});
+			const notes = failedRoots.map((f) => `Note: ${f}`);
+			if (diag.deniedEntries.length > 0) {
+				const n = diag.deniedEntries.length;
+				const shown = diag.deniedEntries.slice(0, DENIED_LIST_CAP).join(", ");
+				const more = n > DENIED_LIST_CAP ? `, … ${n - DENIED_LIST_CAP} more` : "";
+				notes.push(
+					`Note: skipped ${n} unreadable ${n === 1 ? "entry" : "entries"} (access denied): ${shown}${more}`,
+				);
+			}
+			const text = [formatSearchResults(result), ...notes].join("\n");
 			return {
-				content: [provenance, { type: "text", text: formatSearchResults(result) }],
+				content: [provenance, { type: "text", text }],
 			};
 		} catch (err) {
 			// compileSearchPattern throws on an invalid regex — surface it cleanly.

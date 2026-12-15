@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { formatWithHashes, isLikelyBinary } from "@bound/shared";
 import { checkDbRead } from "./db-guard";
+import { describeReadFailure } from "./fs-errors";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import { DISABLED_SANDBOX, guardReadTarget, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { createSubtreeGuidanceTracker, type SubtreeGuidanceTracker } from "./subtree-context";
@@ -126,11 +127,8 @@ function readOne(
 		blocks.push({ type: "text", text: hashedContent });
 		return ok(blocks);
 	} catch (err) {
-		const error = err as NodeJS.ErrnoException;
-		const text =
-			error?.code === "ENOENT"
-				? `Error: ENOENT: no such file or directory: ${displayPath}`
-				: `Error: ${error?.message || String(err)}`;
+		// #738: a denial must not read as a missing path.
+		const text = describeReadFailure(err, displayPath);
 		return { blocks: [{ type: "text", text }], isError: true, readPaths: [] };
 	}
 }

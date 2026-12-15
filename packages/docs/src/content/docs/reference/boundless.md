@@ -128,7 +128,7 @@ The `sandbox` key in `~/.bound/less/config.json` (or `config.js`) accepts a bool
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | Enables OS-level write confinement and in-process path guards. |
-| `profile` | `"default"` or `"strict"` | `"default"` | Read posture. `"default"` leaves the filesystem readable (including Bound's `bound.db` and `vault.key` on the host); `"strict"` hides Bound's key files, host credential stores, and history files from commands and file tools. |
+| `profile` | `"default"` or `"strict"` | `"default"` | Read posture. On macOS and Linux, `"default"` leaves the filesystem readable (including Bound's `bound.db` and `vault.key` on the host); on Windows, lowbox commands read only granted paths (see `readPaths`). `"strict"` hides Bound's key files, host credential stores, and history files from commands and file tools. |
 | `denyRead` | string array | `[]` | Extra paths to block from reads and writes, added on top of `profile`. Accepts absolute paths, `~/...`, or home-relative paths. |
 | `writablePaths` | string array | `[]` | Extra directories commands and file tools may write to beyond the working directory and temporary directories. |
 | `readPaths` | string array | `[]` | Extra read-only paths granted to Windows lowbox commands beyond `PATH` entries and standard toolchain caches. Accepts absolute paths, `~/...`, or home-relative paths. |

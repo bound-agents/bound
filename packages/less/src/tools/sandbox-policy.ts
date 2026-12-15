@@ -118,8 +118,9 @@ type SandboxOnUnavailable = "passthrough" | "error";
 
 /**
  * Read posture of the sandbox. `default` keeps the whole filesystem readable
- * (deny-writes-only). `strict` additionally hides the host credential stores in
- * {@link STRICT_DENY_READ_PATHS} from sandboxed commands and the file tools.
+ * (deny-writes-only) on macOS and Linux; the Windows lowbox reads only granted
+ * roots (see `buildLowboxArgs`). `strict` additionally hides the host credential
+ * stores in {@link STRICT_DENY_READ_PATHS} from sandboxed commands and the file tools.
  */
 export type SandboxProfile = "default" | "strict";
 

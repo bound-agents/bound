@@ -302,7 +302,9 @@ function describeSandboxStatus(
 	const readLine =
 		denied.length > 0
 			? `\nprofile: ${profile} — reads denied for ${denied.length} credential path${denied.length === 1 ? "" : "s"}:\n${denied.map((p) => `  - ${p}`).join("\n")}`
-			: `\nprofile: ${profile} — the whole filesystem is readable.`;
+			: process.platform === "win32"
+				? `\nprofile: ${profile} — commands read only the working directory, temp, toolchains, Git configs, and sandbox.readPaths.`
+				: `\nprofile: ${profile} — the whole filesystem is readable.`;
 	return `/sandbox: ON (${overrideLabel}) — writes confined to:\n${rootList}${readLine}`;
 }
 
