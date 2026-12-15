@@ -71,7 +71,7 @@ export interface WindowsScmContext extends ManagerContext {
  * once all copies succeeded, so a failed copy leaves the installed files as
  * they were.
  */
-export function installBinariesAtomically(copies: readonly BinaryCopy[]): void {
+function installBinariesAtomically(copies: readonly BinaryCopy[]): void {
 	const staged: BinaryCopy[] = [];
 	try {
 		for (const copy of copies) {
