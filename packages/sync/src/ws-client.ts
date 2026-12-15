@@ -338,11 +338,11 @@ export class WsSyncClient {
 	 * Mirrors the semantics of the server's drain() handler. A genuinely full buffer
 	 * is left latched — the backpressure protection still holds.
 	 */
-	private recoverFromBackpressure(): void {
-		if (this.sendState !== "pressured") return;
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+	private recoverFromBackpressure(): boolean {
+		if (this.sendState !== "pressured") return false;
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
 		const limit = this.config.backpressureLimit ?? 2097152;
-		if (this.ws.bufferedAmount > limit) return; // still genuinely full — keep refusing
+		if (this.ws.bufferedAmount > limit) return false; // still genuinely full — keep refusing
 
 		this.sendState = "ready";
 		this.config.logger?.warn("WsSyncClient: backpressure recovered — pressured→ready", {
@@ -351,22 +351,28 @@ export class WsSyncClient {
 			backpressureLimit: limit,
 		});
 		// Re-drive the spool so rows parked while latched re-send now, not on the next
-		// organic write or reconnect.
-		this.config.wsTransport?.drainDurableWorkSpool(this.config.hubSiteId);
+		// organic write or reconnect. "writable" overrides an armed spool backoff, so
+		// the spool writes before the changelog re-drain refills the socket (#596).
+		this.config.wsTransport?.drainDurableWorkSpool(this.config.hubSiteId, "writable");
+		return true;
 	}
 
 	/**
 	 * Liveness-tick recovery for refused writes. Clears a stale backpressure latch
 	 * (re-driving the spool), then — whenever the socket is accepting writes —
-	 * lets the transport re-drain any changelog range it had refused (#305). The
-	 * second leg is unconditional on the latch because a refusal can also come
-	 * from a thrown send() that never latched `pressured`; it is a no-op unless
-	 * the transport recorded a refusal.
+	 * gives the spool the first write (overriding an armed backoff) and only then
+	 * lets the transport re-drain any changelog range it had refused (#305, #596).
+	 * The second leg is unconditional on the latch because a refusal can also come
+	 * from a thrown send() that never latched `pressured`; both drains are no-ops
+	 * unless the transport has work outstanding.
 	 */
 	private recoverRefusedSends(): void {
-		this.recoverFromBackpressure();
+		const drainedSpool = this.recoverFromBackpressure();
 		if (this.sendState === "pressured") return;
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+		if (!drainedSpool) {
+			this.config.wsTransport?.drainDurableWorkSpool(this.config.hubSiteId, "writable");
+		}
 		this.config.wsTransport?.resumeChangelogDrain?.(this.config.hubSiteId);
 	}
 

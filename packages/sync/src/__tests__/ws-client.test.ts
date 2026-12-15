@@ -729,6 +729,48 @@ describe("WsSyncClient", () => {
 			expect(internal.sendState).toBe("pressured");
 			expect(resumed).toEqual([]);
 		});
+
+		it("recoverRefusedSends gives the spool a writable drain before the changelog re-drain (#596)", () => {
+			const calls: string[] = [];
+			const client = new WsSyncClient({
+				hubUrl: "http://localhost:3000",
+				privateKey: spokeKeypair.privateKey,
+				siteId: spokeSiteId,
+				keyManager: spokeKeyManager,
+				hubSiteId,
+				backpressureLimit: 100,
+				wsTransport: {
+					addPeer: () => {},
+					removePeer: () => {},
+					handleChangelogPush: () => {},
+					handleChangelogAck: () => {},
+					drainChangelog: () => {},
+					resumeChangelogDrain: () => {
+						calls.push("changelog");
+					},
+					handleRelayDeliver: () => {},
+					handleRelayAck: () => {},
+					handleSpoolTransfer: () => {},
+					handleSpoolTransferAck: () => {},
+					drainDurableWorkSpool: (_peer: string, reason?: string) => {
+						calls.push(`spool:${reason}`);
+					},
+					applySnapshotChunk: () => 0,
+					applyColumnChunk: () => {},
+				},
+			});
+			clients.push(client);
+			const internal = client as unknown as Internal;
+			internal.ws = fakeWs(10);
+			internal.sendState = "pressured";
+			internal.recoverRefusedSends();
+			expect(calls).toEqual(["spool:writable", "changelog"]);
+
+			// Unlatched tick (a thrown send never latches): still spool first, once.
+			calls.length = 0;
+			internal.recoverRefusedSends();
+			expect(calls).toEqual(["spool:writable", "changelog"]);
+		});
 	});
 
 	describe("dead-but-OPEN socket detection (#253 spool-transfer wedge, third leg)", () => {

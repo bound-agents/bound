@@ -118,7 +118,10 @@ export interface WsServerConfig {
 			senderIsOriginator?: boolean,
 		) => void;
 		handleSpoolTransferAck: (sourceSiteId: string, payload: SpoolTransferAckPayload) => void;
-		drainDurableWorkSpool: (peerSiteId: string, reason?: "reconnect" | "sweep") => void;
+		drainDurableWorkSpool: (
+			peerSiteId: string,
+			reason?: "reconnect" | "sweep" | "writable",
+		) => void;
 		/** Seed a newly-connected peer with a full DB snapshot. */
 		seedNewPeer: (peerSiteId: string) => void;
 		/** Called when a spoke acks the final snapshot. Triggers changelog drain. */
@@ -195,11 +198,16 @@ export function createWsHandlers(config: WsServerConfig): {
 		}
 	};
 
-	/** The socket accepts writes again: resume every stream a refused send paused. */
+	/**
+	 * The socket accepts writes again: ship latency-sensitive spool work first
+	 * (a "writable" drain overrides an armed spool backoff), then resume the
+	 * bulk streams a refused send paused (#596 follow-up).
+	 */
 	const resumeWrites = (ws: ServerWebSocket<WsConnectionData>): void => {
 		clearSendRetry(ws);
 		ws.data.sendState = "ready";
 		if (config.wsTransport) {
+			config.wsTransport.drainDurableWorkSpool(ws.data.siteId, "writable");
 			config.wsTransport.continueSnapshotSeed(ws.data.siteId);
 			config.wsTransport.continueRowPull(ws.data.siteId);
 			config.wsTransport.continueConsistencyStream(ws.data.siteId);

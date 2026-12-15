@@ -35,7 +35,7 @@ describe("ws-server send retry after a queued (-1) send", () => {
 				handleRelayAck: noop,
 				handleSpoolTransfer: noop,
 				handleSpoolTransferAck: noop,
-				drainDurableWorkSpool: noop,
+				drainDurableWorkSpool: (_peer, reason) => resumes.push(`spool:${reason}`),
 				seedNewPeer: noop,
 				handleSnapshotAck: noop,
 				continueSnapshotSeed: () => resumes.push("snapshot"),
@@ -94,7 +94,14 @@ describe("ws-server send retry after a queued (-1) send", () => {
 
 		expect(t.ws.data.sendState).toBe("ready");
 		expect(t.resumes.filter((r) => r === "changelog")).toHaveLength(1);
-		expect(t.resumes).toEqual(["snapshot", "row_pull", "consistency", "changelog"]);
+		expect(t.resumes).toEqual([
+			"spool:reconnect",
+			"spool:writable",
+			"snapshot",
+			"row_pull",
+			"consistency",
+			"changelog",
+		]);
 		expect(t.sent).toHaveLength(1);
 	});
 
@@ -133,7 +140,7 @@ describe("ws-server send retry after a queued (-1) send", () => {
 		expect(t.send(new Uint8Array([1]))).toBe(true);
 		await sleep(RETRY_MS * 4);
 		expect(t.ws.data.sendState).toBe("ready");
-		expect(t.resumes).toEqual([]);
+		expect(t.resumes.filter((r) => !r.startsWith("spool:"))).toEqual([]);
 	});
 
 	it("a retry that fires after the connection is replaced does not resume the stale socket", async () => {
@@ -142,7 +149,7 @@ describe("ws-server send retry after a queued (-1) send", () => {
 		t.manager.add("spoke", { ...t.ws, close: () => {} } as any);
 		await sleep(RETRY_MS * 4);
 		expect(t.ws.data.sendState).toBe("pressured");
-		expect(t.resumes).toEqual([]);
+		expect(t.resumes.filter((r) => !r.startsWith("spool:"))).toEqual([]);
 	});
 
 	it("keeps sendState pressured while bufferedAmount is still at or above backpressureLimit", async () => {
@@ -155,12 +162,19 @@ describe("ws-server send retry after a queued (-1) send", () => {
 
 		await sleep(RETRY_MS * 3);
 		expect(t.ws.data.sendState).toBe("pressured");
-		expect(t.resumes).toEqual([]);
+		expect(t.resumes.filter((r) => !r.startsWith("spool:"))).toEqual([]);
 
 		// Once the kernel drains below backpressureLimit, the retry resumes writes.
 		buffered = 0;
 		await sleep(RETRY_MS * 3);
 		expect(t.ws.data.sendState).toBe("ready");
-		expect(t.resumes).toEqual(["snapshot", "row_pull", "consistency", "changelog"]);
+		expect(t.resumes).toEqual([
+			"spool:reconnect",
+			"spool:writable",
+			"snapshot",
+			"row_pull",
+			"consistency",
+			"changelog",
+		]);
 	});
 });

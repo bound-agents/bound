@@ -149,7 +149,10 @@ export interface HandshakeSpan {
 }
 
 export interface DrainSpan {
-	complete(outcome: "completed" | "empty" | "backpressured" | "skipped", entryCount: number): void;
+	complete(
+		outcome: "completed" | "empty" | "backpressured" | "yielded" | "skipped",
+		entryCount: number,
+	): void;
 	fail(error: unknown, entryCount?: number): void;
 }
 

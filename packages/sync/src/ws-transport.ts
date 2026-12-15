@@ -189,6 +189,14 @@ export interface WsTransportConfig {
 	 */
 	spoolRefusalSummaryMs?: number;
 	/**
+	 * Encoded bytes one synchronous changelog drain pass may write before it
+	 * yields the socket (#596 follow-up). The pass marks the peer for an ordered
+	 * re-drain and continues on the next event-loop turn, after a writable spool
+	 * drain, so a changelog backlog cannot monopolize every writable window.
+	 * Default 1 MiB, half the default 2 MiB backpressure limit.
+	 */
+	changelogDrainSliceBytes?: number;
+	/**
 	 * Encoded-byte budget for one batched SPOOL_TRANSFER frame (#664). A batch
 	 * whose frame exceeds it is split; a single row that exceeds it still ships
 	 * alone if it fits {@link spoolTransferMaxFrameBytes}. Default 1 MiB.
@@ -636,11 +644,14 @@ export class WsTransport {
 	private spoolRefusals = new Map<string, SpoolRefusalState>();
 	/** Per-peer outbound send counters by frame class (#596). */
 	private frameStats = new Map<string, Map<OutboundFrameClass, OutboundFrameClassStats>>();
+	/** Per-peer continuation of a changelog drain that yielded its slice (#596 follow-up). */
+	private changelogContinuations = new Map<string, ReturnType<typeof setTimeout>>();
 	/** True between {@link start} and {@link stop}; backoff retries arm only while running. */
 	private running = false;
 	private static readonly SPOOL_BACKOFF_INITIAL_MS = 200;
 	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
 	private static readonly SPOOL_REFUSAL_SUMMARY_MS = 30_000;
+	private static readonly CHANGELOG_DRAIN_SLICE_BYTES = 1_048_576;
 
 	constructor(private config: WsTransportConfig) {
 		this.changelogCoalescer = new MicrotaskCoalescer((entries) => {
@@ -715,6 +726,7 @@ export class WsTransport {
 		this.changelogResendNeeded.delete(peerSiteId);
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
+		this.clearChangelogContinuation(peerSiteId);
 		this.spoolRefusals.delete(peerSiteId);
 		this.frameStats.delete(peerSiteId);
 
@@ -1058,6 +1070,9 @@ export class WsTransport {
 		}
 		this.running = false;
 		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
+		for (const peerSiteId of [...this.changelogContinuations.keys()]) {
+			this.clearChangelogContinuation(peerSiteId);
+		}
 		this.spoolRefusals.clear();
 		this.config.logger?.debug("WsTransport stopped");
 	}
@@ -1401,11 +1416,50 @@ export class WsTransport {
 	/**
 	 * Backpressure-recovery hook (#305): if a changelog push or drain to this
 	 * peer was refused, re-drain from `last_sent` in HLC order. No-op otherwise.
-	 * Called from the server's `drain` event and the client's liveness tick.
+	 * Called from the server's `drain` event and the client's liveness tick,
+	 * after the writable spool drain (see {@link resumePeerWrites}).
 	 */
 	resumeChangelogDrain(peerSiteId: string): void {
 		if (!this.changelogResendNeeded.has(peerSiteId)) return;
 		this.drainChangelog(peerSiteId);
+	}
+
+	/**
+	 * The socket to this peer accepts writes again: ship latency-sensitive spool
+	 * work first (overriding an armed backoff), then resume the bulk changelog
+	 * re-drain. A yielded changelog slice continues through this same path, so
+	 * every writable window offers the spool the first write (#596 follow-up).
+	 */
+	resumePeerWrites(peerSiteId: string): void {
+		this.drainDurableWorkSpool(peerSiteId, "writable");
+		this.resumeChangelogDrain(peerSiteId);
+	}
+
+	private scheduleChangelogContinuation(peerSiteId: string): void {
+		if (this.changelogContinuations.has(peerSiteId)) return;
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return;
+		const timer = setTimeout(() => {
+			this.changelogContinuations.delete(peerSiteId);
+			if (!this.running || this.peerConnections.get(peerSiteId) !== peer) return;
+			try {
+				this.resumePeerWrites(peerSiteId);
+			} catch (error) {
+				this.config.logger?.warn("WsTransport changelog drain continuation failed", {
+					peerSiteId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}, 0);
+		(timer as { unref?: () => void }).unref?.();
+		this.changelogContinuations.set(peerSiteId, timer);
+	}
+
+	private clearChangelogContinuation(peerSiteId: string): void {
+		const timer = this.changelogContinuations.get(peerSiteId);
+		if (timer === undefined) return;
+		clearTimeout(timer);
+		this.changelogContinuations.delete(peerSiteId);
 	}
 
 	/**
@@ -1422,10 +1476,10 @@ export class WsTransport {
 	 */
 	drainChangelog(peerSiteId: string): void {
 		let __replicationDrain: ReturnType<typeof startReplicationDrain> | undefined;
-		let __replicationTerminal: ["completed" | "empty" | "backpressured" | "skipped", number] = [
-			"skipped",
-			0,
-		];
+		let __replicationTerminal: [
+			"completed" | "empty" | "backpressured" | "yielded" | "skipped",
+			number,
+		] = ["skipped", 0];
 		let __replicationError: unknown;
 		let __replicationFailed = false;
 		__replicationDrain = startReplicationDrain("changelog");
@@ -1462,8 +1516,16 @@ export class WsTransport {
 			let backpressured = false;
 			let totalEntries = 0;
 			let batchIndex = 0;
+			// #596 follow-up: bound how much one synchronous pass writes, so the
+			// spool gets the next write window. Without a running transport there is
+			// no continuation timer, so the pass stays unbounded.
+			const sliceBudget = this.running
+				? (this.config.changelogDrainSliceBytes ?? WsTransport.CHANGELOG_DRAIN_SLICE_BYTES)
+				: Number.POSITIVE_INFINITY;
+			let sliceBytes = 0;
+			let yielded = false;
 
-			for (; !backpressured; batchIndex++) {
+			for (; !backpressured && !yielded; batchIndex++) {
 				type DrainRow = {
 					hlc: string;
 					table_name: string;
@@ -1503,7 +1565,7 @@ export class WsTransport {
 				const wireEntries = toChangelogWireEntries(batch);
 
 				const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
-				for (const { frame, lastHlc, entryCount } of frames) {
+				for (const [frameIndex, { frame, lastHlc, entryCount }] of frames.entries()) {
 					if (!this.sendTracked(peer, frame, "changelog")) {
 						this.config.logger?.warn("WsTransport drain backpressured", {
 							peerSiteId,
@@ -1522,8 +1584,16 @@ export class WsTransport {
 					updatePeerCursor(this.config.db, peerSiteId, {
 						last_sent: lastHlc,
 					});
+					sliceBytes += frame.byteLength;
+					// Yield only when more may follow; the final frame of the final page
+					// completes the drain in this pass.
+					const morePossible = frameIndex < frames.length - 1 || rawRows.length === batchSize;
+					if (sliceBytes >= sliceBudget && morePossible) {
+						yielded = true;
+						break;
+					}
 				}
-				if (!backpressured && rawRows.length < batchSize) {
+				if (!backpressured && !yielded && rawRows.length < batchSize) {
 					break;
 				}
 			}
@@ -1534,6 +1604,16 @@ export class WsTransport {
 				});
 				this.changelogResendNeeded.delete(peerSiteId);
 				__replicationTerminal = ["empty", 0];
+				return;
+			}
+
+			if (yielded) {
+				// The slice is spent, not refused. Keep the ordered-gap protection
+				// (live pushes held, ACKs clamped) and continue on the next turn, after
+				// the spool has had its chance at the socket.
+				this.changelogResendNeeded.add(peerSiteId);
+				this.scheduleChangelogContinuation(peerSiteId);
+				__replicationTerminal = ["yielded", totalEntries];
 				return;
 			}
 
@@ -1972,13 +2052,30 @@ export class WsTransport {
 	 */
 	drainDurableWorkSpool(
 		peerSiteId: string,
-		reason: "reconnect" | "sweep" | "backoff" = "sweep",
+		reason: "reconnect" | "sweep" | "backoff" | "writable" = "sweep",
 		options: { resendTransferring?: boolean } = {},
 	): void {
-		const resendTransferring = options.resendTransferring ?? true;
+		let resendTransferring = options.resendTransferring ?? true;
 		// A genuine reconnect is a fresh channel: restart the backoff ladder so a
 		// refusal on it retries promptly rather than at the old channel's delay.
 		if (reason === "reconnect") this.clearSpoolBackoff(peerSiteId);
+		// #596 follow-up: a writable notification proves the socket accepts writes
+		// NOW. Fire the armed backoff retry early instead of folding into it, or a
+		// bulk changelog re-drain refills the socket before the timer fires. The
+		// ladder delay is kept, so a refusal here keeps backing off. Transferring
+		// rows re-send only when a refused pass still owes them.
+		if (reason === "writable") {
+			// Only override when this pass can actually send; otherwise the armed
+			// retry stays the row's owner.
+			if (!this.peerConnections.has(peerSiteId)) return;
+			if (!findHostWorkSpoolCapabilityById(this.config.db, peerSiteId)?.work_spool_capable) return;
+			const state = this.spoolBackoff.get(peerSiteId);
+			if (state?.timer) {
+				clearTimeout(state.timer);
+				state.timer = null;
+			}
+			resendTransferring = options.resendTransferring ?? state?.resendTransferring ?? false;
+		}
 		// #596: a sweep against a pressure-latched peer folds into the armed backoff
 		// retry (which re-reads every pending row) instead of a separate pass.
 		if (reason === "sweep" && this.coalesceIntoSpoolBackoff(peerSiteId, resendTransferring)) {
