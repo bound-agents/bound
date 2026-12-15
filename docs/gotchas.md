@@ -90,7 +90,7 @@ The native `query` tool (`packages/agent/src/tools/query.ts`) allows a single re
 
 ### Thread interface tag
 
-`POST /api/threads` (and `BoundClient.createThread`) accepts `{ interface?: string }` (default `"web"`, `/^[a-z0-9-]+$/i`, max 32 chars), stored on `threads.interface`. `isUserFacingInterface()` in `packages/shared/src/interface-tags.ts` exposes `platform: <name>` in volatile context and advances the thread palette color for every tag except `NON_USER_FACING_INTERFACES` (`scheduler`, `webhook`). Extend `NON_USER_FACING_INTERFACES` when adding a new system-driven thread source.
+`POST /api/threads` (and `BoundClient.createThread`) accepts `{ interface?: string }` (default `"web"`, `/^[a-z0-9-]+$/i`, max 32 chars), stored on `threads.interface`. `isUserFacingInterface()` in `packages/shared/src/interface-tags.ts` exposes `platform: <name>` in volatile context for every tag except `NON_USER_FACING_INTERFACES` (`scheduler`, `webhook`), which also hide threads from the directory. The palette color cycle is a separate, positive allowlist: `POST /api/threads` advances from the newest thread whose tag is in `COLOR_CYCLED_INTERFACES` (`web`, `boundless`). aux, rss, connector, and check threads hardcode color 0 and must stay out of that list, or the next user thread lands on color 1. Extend `NON_USER_FACING_INTERFACES` when adding a new system-driven thread source; extend `COLOR_CYCLED_INTERFACES` only when a new surface creates threads through `POST /api/threads`.
 
 ## Boundless filesystem sandbox
 
