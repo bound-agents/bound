@@ -54,7 +54,7 @@ export function formatNotification(payload: Record<string, unknown>): string {
  * (#737). Entries without a durable row (hand-built test fixtures) get a
  * fresh id.
  */
-export function notificationMessageId(entry: DispatchEntry): string {
+function notificationMessageId(entry: DispatchEntry): string {
 	if (!entry.durable_work_id) return randomUUID();
 	const hex = createHash("sha256").update(`notification:${entry.durable_work_id}`).digest("hex");
 	const variant = ((Number.parseInt(hex[16] ?? "0", 16) & 0x3) | 0x8).toString(16);
