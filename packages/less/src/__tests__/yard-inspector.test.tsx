@@ -887,8 +887,15 @@ describe("nested aux threads render through <MessageBlock> (#417)", () => {
 				baseLines: Array.from({ length: 40 }, (_, i) => `BASE-ROW-${i}`),
 			}),
 		);
-		await tick(200);
-		const frame = Bun.stripANSI(r.lastFrame() ?? "");
+		// listMessages resolves, then the rendered thread is built and painted in
+		// separate ticks; poll for the painted frame instead of a fixed sleep.
+		const rendered = (f: string) => f.includes("BOLD-WORD") && !f.includes("● assistant ·");
+		const deadline = performance.now() + 3000;
+		let frame = Bun.stripANSI(r.lastFrame() ?? "");
+		while (!rendered(frame) && performance.now() < deadline) {
+			await tick(10);
+			frame = Bun.stripANSI(r.lastFrame() ?? "");
+		}
 		expect(frame).toContain("BOLD-WORD");
 		expect(frame).not.toContain("**BOLD-WORD**");
 		expect(frame).not.toContain("● assistant ·");

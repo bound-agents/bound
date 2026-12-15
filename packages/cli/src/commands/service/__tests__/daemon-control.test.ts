@@ -552,38 +552,42 @@ describe("daemon control (#532)", () => {
 	describe("setServiceEnv (#654)", () => {
 		const envFile = () => join(dataDir, "service.env");
 
-		it("merges allowlisted keys into service.env at 0600, keeps other keys, and restarts", async () => {
-			writeServiceEnvFile(
-				envFile(),
-				new Map([
-					["OPENAI_API_KEY", "sk-keep"],
-					["BOUND_HEAP_SNAPSHOT_DIR", "/old"],
-				]),
-			);
-			const h = harness(state);
-			const control = createDaemonControl(options, h.deps);
-			const result = await control.setServiceEnv({
-				set: ["BOUND_MEMORY_LOG_MS=30000"],
-				unset: ["BOUND_HEAP_SNAPSHOT_DIR", "BOUND_LOG_MAX_SIZE"],
-			});
-			expect(result.ok).toBe(true);
-			const message = result.ok ? result.message : "";
-			expect(message).toContain("set BOUND_MEMORY_LOG_MS");
-			expect(message).toContain("absent keys left as they were");
-			expect(message).not.toContain("30000");
-			expect(message).not.toContain("sk-keep");
-			expect(readFileSync(envFile(), "utf-8")).toBe(
-				"BOUND_MEMORY_LOG_MS=30000\nOPENAI_API_KEY=sk-keep\n",
-			);
-			if (process.platform !== "win32") {
+		// POSIX only: production refuses setServiceEnv on win32, and these options
+		// say platform "linux", so on a Windows runner resolveServicePaths would
+		// posix-resolve the C:\ tmp dir under the cwd and write service.env elsewhere.
+		it.skipIf(process.platform === "win32")(
+			"merges allowlisted keys into service.env at 0600, keeps other keys, and restarts",
+			async () => {
+				writeServiceEnvFile(
+					envFile(),
+					new Map([
+						["OPENAI_API_KEY", "sk-keep"],
+						["BOUND_HEAP_SNAPSHOT_DIR", "/old"],
+					]),
+				);
+				const h = harness(state);
+				const control = createDaemonControl(options, h.deps);
+				const result = await control.setServiceEnv({
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: ["BOUND_HEAP_SNAPSHOT_DIR", "BOUND_LOG_MAX_SIZE"],
+				});
+				expect(result.ok).toBe(true);
+				const message = result.ok ? result.message : "";
+				expect(message).toContain("set BOUND_MEMORY_LOG_MS");
+				expect(message).toContain("absent keys left as they were");
+				expect(message).not.toContain("30000");
+				expect(message).not.toContain("sk-keep");
+				expect(readFileSync(envFile(), "utf-8")).toBe(
+					"BOUND_MEMORY_LOG_MS=30000\nOPENAI_API_KEY=sk-keep\n",
+				);
 				expect(statSync(envFile()).mode & 0o777).toBe(0o600);
-			}
-			h.flush();
-			expect(h.signals).toEqual([DAEMON_PID]);
-			// The restart slot is taken: a second change is refused until respawn.
-			const again = await control.setServiceEnv({ set: ["BOUND_MEMORY_LOG_MS=1"], unset: [] });
-			expect(again).toMatchObject({ ok: false, kind: "refused" });
-		});
+				h.flush();
+				expect(h.signals).toEqual([DAEMON_PID]);
+				// The restart slot is taken: a second change is refused until respawn.
+				const again = await control.setServiceEnv({ set: ["BOUND_MEMORY_LOG_MS=1"], unset: [] });
+				expect(again).toMatchObject({ ok: false, kind: "refused" });
+			},
+		);
 
 		it("refuses non-allowlisted keys before touching the file or restarting", async () => {
 			const h = harness(state);
