@@ -259,7 +259,7 @@ describe("tool registry", () => {
 	});
 
 	describe("merged tools discoverability (AC5.4)", () => {
-		it("all 17 native agent tools have defined parameters", () => {
+		it("all 18 native agent tools have defined parameters", () => {
 			const mockContext = {
 				db: {} as any,
 				siteId: "test-site",
@@ -273,10 +273,10 @@ describe("tool registry", () => {
 
 			const agentTools = createAgentTools(mockContext);
 
-			// Verify we have 17 agent tools (task, cancel, query, purge, advisory, notify,
+			// Verify we have 18 agent tools (task, cancel, query, purge, advisory, notify,
 			// archive, model_hint, clusterinfo, memory, skill, aux, yard, show, daemon,
-			// web_fetch, web_search)
-			expect(agentTools.length).toBe(17);
+			// web_fetch, web_search, logs)
+			expect(agentTools.length).toBe(18);
 
 			// Verify each tool's parameters are defined
 			for (const tool of agentTools) {
