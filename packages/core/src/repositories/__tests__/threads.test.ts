@@ -4,7 +4,7 @@ import type { Thread } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
-	findLatestThreadColorExcludingInterfaces,
+	findLatestThreadColorForInterfaces,
 	findLiveThreadById,
 	findLiveThreadIdById,
 	findThreadAgentIdById,
@@ -218,10 +218,10 @@ describe("threads repository", () => {
 		});
 	});
 
-	// --- findLatestThreadColorExcludingInterfaces: dynamic NOT IN + ORDER BY + LIMIT 1 ---
+	// --- findLatestThreadColorForInterfaces: dynamic IN + ORDER BY + LIMIT 1 ---
 
-	describe("findLatestThreadColorExcludingInterfaces", () => {
-		it("returns the color of the most-recently-created live, non-excluded thread", () => {
+	describe("findLatestThreadColorForInterfaces", () => {
+		it("returns the color of the most-recently-created live thread on an allowed interface", () => {
 			seedThread(db, {
 				id: "c-old",
 				interface: "web",
@@ -230,18 +230,20 @@ describe("threads repository", () => {
 			});
 			seedThread(db, {
 				id: "c-new",
-				interface: "web",
+				interface: "boundless",
 				color: 2,
 				created_at: "2026-03-01T00:00:00.000Z",
 			});
-			// newest overall but on an excluded interface — must be skipped
-			seedThread(db, {
-				id: "c-sched",
-				interface: "scheduler",
-				color: 99,
-				created_at: "2026-04-01T00:00:00.000Z",
-			});
-			expect(findLatestThreadColorExcludingInterfaces(db, ["scheduler", "webhook"])).toEqual({
+			// newer, but on interfaces outside the allowlist — must be skipped
+			for (const [i, iface] of ["aux", "scheduler", "rss", "discord"].entries()) {
+				seedThread(db, {
+					id: `c-sys-${iface}`,
+					interface: iface,
+					color: 0,
+					created_at: `2026-04-0${i + 1}T00:00:00.000Z`,
+				});
+			}
+			expect(findLatestThreadColorForInterfaces(db, ["web", "boundless"])).toEqual({
 				color: 2,
 			});
 		});
@@ -260,27 +262,15 @@ describe("threads repository", () => {
 				created_at: "2026-09-01T00:00:00.000Z",
 			});
 			softDelete(db, "threads", "c-deadcolor", SITE_ID);
-			expect(findLatestThreadColorExcludingInterfaces(db, ["scheduler"])).toEqual({ color: 5 });
+			expect(findLatestThreadColorForInterfaces(db, ["web"])).toEqual({ color: 5 });
 		});
 
-		it("empty exclusion list matches all live threads (NOT IN () must not match-all to empty)", () => {
-			seedThread(db, {
-				id: "e-old",
-				interface: "web",
-				color: 3,
-				created_at: "2026-01-01T00:00:00.000Z",
-			});
-			seedThread(db, {
-				id: "e-new",
-				interface: "scheduler",
-				color: 4,
-				created_at: "2026-02-01T00:00:00.000Z",
-			});
-			// With no exclusions, the newest live thread wins regardless of interface.
-			expect(findLatestThreadColorExcludingInterfaces(db, [])).toEqual({ color: 4 });
+		it("empty allowlist matches nothing", () => {
+			seedThread(db, { id: "e-web", interface: "web", color: 3 });
+			expect(findLatestThreadColorForInterfaces(db, [])).toBeNull();
 		});
 
-		it("single-element exclusion list", () => {
+		it("single-element allowlist", () => {
 			seedThread(db, {
 				id: "s-keep",
 				interface: "web",
@@ -289,20 +279,20 @@ describe("threads repository", () => {
 			});
 			seedThread(db, {
 				id: "s-drop",
-				interface: "webhook",
+				interface: "boundless",
 				color: 9,
 				created_at: "2026-02-01T00:00:00.000Z",
 			});
-			expect(findLatestThreadColorExcludingInterfaces(db, ["webhook"])).toEqual({ color: 8 });
+			expect(findLatestThreadColorForInterfaces(db, ["web"])).toEqual({ color: 8 });
 		});
 
-		it("returns null when no live, non-excluded thread exists", () => {
-			seedThread(db, { id: "only-excluded", interface: "scheduler", color: 1 });
-			expect(findLatestThreadColorExcludingInterfaces(db, ["scheduler"])).toBeNull();
+		it("returns null when no live thread on an allowed interface exists", () => {
+			seedThread(db, { id: "only-aux", interface: "aux", color: 1 });
+			expect(findLatestThreadColorForInterfaces(db, ["web"])).toBeNull();
 		});
 
 		it("returns null on an empty table", () => {
-			expect(findLatestThreadColorExcludingInterfaces(db, ["scheduler"])).toBeNull();
+			expect(findLatestThreadColorForInterfaces(db, ["web"])).toBeNull();
 		});
 	});
 	// #201 — the aux ancestry link. The WS layer walks it to route a client tool

@@ -5,7 +5,7 @@ import {
 	countThreadsDirectory,
 	findAgentById,
 	findLatestOkTurnRouteByThread,
-	findLatestThreadColorExcludingInterfaces,
+	findLatestThreadColorForInterfaces,
 	findLiveThreadById,
 	findRunningTaskIdForThread,
 	findThreadById,
@@ -21,7 +21,7 @@ import {
 	updateRow,
 } from "@bound/core";
 import type { StatusForwardPayload, Thread, TypedEventEmitter } from "@bound/shared";
-import { createLogger, NON_USER_FACING_INTERFACES } from "@bound/shared";
+import { COLOR_CYCLED_INTERFACES, createLogger } from "@bound/shared";
 import { Hono } from "hono";
 import { traceApiStep } from "../lib/api-tracing";
 
@@ -188,12 +188,12 @@ export function createThreadsRoutes(
 				const siteId = getSiteId(db);
 
 				// Assign next palette color by cycling (0-9) per spec R-U18.
-				// Pick up from the last *user-facing* thread's color so colors always
-				// advance. Excluding system-driven threads (scheduler, mcp, webhook)
-				// from the lookup prevents the user-visible cycle from being pinned
-				// to a single color by bursts of system thread creates that all
-				// hardcode color: 0.
-				const lastThread = findLatestThreadColorExcludingInterfaces(db, NON_USER_FACING_INTERFACES);
+				// Anchor on the newest thread among the surfaces that take part in
+				// the cycle (web, boundless). aux, rss, connector, check, scheduler
+				// and webhook threads all hardcode color 0; aux threads alone are
+				// created constantly, so anchoring on them pinned almost every new
+				// user thread to color 1.
+				const lastThread = findLatestThreadColorForInterfaces(db, COLOR_CYCLED_INTERFACES);
 				const nextColor = lastThread !== null ? (lastThread.color + 1) % 10 : 0;
 
 				insertRow(

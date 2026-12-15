@@ -201,4 +201,60 @@ describe("R-U18: Thread colors cycle sequentially 0-9", () => {
 			globalThis.Date = RealDate;
 		}
 	});
+
+	it("aux, rss, connector, and check threads do not anchor the cycle", async () => {
+		const RealDate = Date;
+		let nowMs = Date.parse("2026-12-14T21:00:00.000Z");
+		globalThis.Date = class extends RealDate {
+			constructor(...args: ConstructorParameters<typeof RealDate>) {
+				super(...(args.length === 0 ? [nowMs++] : args));
+			}
+
+			static now() {
+				return nowMs;
+			}
+		} as DateConstructor;
+
+		const post = async (body: Record<string, unknown>) =>
+			(await (
+				await app.fetch(
+					new Request("http://localhost:3000/api/threads", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify(body),
+					}),
+				)
+			).json()) as { color: number };
+
+		const insertSystemThreads = (prefix: string) => {
+			// These creators all hardcode color 0 (aux: agent/src/tools/auxiliary.ts;
+			// rss, discord connector, checks likewise).
+			for (const iface of ["aux", "rss", "discord", "check", "aux"]) {
+				const at = new Date().toISOString();
+				db.run(
+					"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+					[`${prefix}-${iface}-${at}`, "system", iface, "localhost", 0, at, at, at, 0],
+				);
+			}
+		};
+
+		try {
+			const colors: number[] = [];
+			colors.push((await post({})).color); // 0
+			colors.push((await post({})).color); // 1
+			colors.push((await post({})).color); // 2
+			insertSystemThreads("a");
+			// Pre-fix the newest row is aux:0, so this came out 1 instead of 3.
+			colors.push((await post({})).color);
+			insertSystemThreads("b");
+			// boundless participates in the same cycle.
+			colors.push((await post({ interface: "boundless" })).color);
+			insertSystemThreads("c");
+			colors.push((await post({})).color);
+
+			expect(colors).toEqual([0, 1, 2, 3, 4, 5]);
+		} finally {
+			globalThis.Date = RealDate;
+		}
+	});
 });
