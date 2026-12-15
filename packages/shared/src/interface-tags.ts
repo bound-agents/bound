@@ -7,17 +7,27 @@
  * user-facing (their threads appear in the web UI directory and the
  * agent's volatile context shows a `platform: <name>` line); some are
  * system-driven (cron wakeups, webhook intake) and should be invisible
- * to the operator and to cosmetic concerns like the thread-color cycle.
+ * to the operator.
  *
  * This module is the single source of truth for that distinction.
  */
 
 /**
  * Interface tags that represent system-driven, non-user-facing surfaces.
- * Threads with these tags should be hidden from the directory and excluded
- * from cosmetic distributions (color cycle, etc.).
+ * Threads with these tags are hidden from the directory. The thread-color
+ * cycle uses the positive allowlist `COLOR_CYCLED_INTERFACES` instead.
  */
 export const NON_USER_FACING_INTERFACES = ["scheduler", "webhook"] as const;
+
+/**
+ * Interface tags whose threads receive a cycled palette color from
+ * `POST /api/threads` (spec R-U18): the web UI's New Line button (`web`) and
+ * boundless/ACP sessions (`boundless`). The cycle anchors on the newest thread
+ * among exactly these tags. Every other creator (aux, rss, connectors such as
+ * discord, checks, scheduler, webhook) hardcodes color 0, so letting any of
+ * them anchor the cycle pins the next user thread to color 1.
+ */
+export const COLOR_CYCLED_INTERFACES = ["web", "boundless"] as const;
 
 /**
  * Returns true when a thread interface tag represents a user-facing surface.

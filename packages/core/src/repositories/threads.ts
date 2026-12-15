@@ -91,17 +91,26 @@ export function findThreadModelHintById(
 	return getOne(db, queryBuilder.selectFrom("threads").select("model_hint").where("id", "=", id));
 }
 
-export function findLatestThreadColorExcludingInterfaces(
+/**
+ * Color of the most recently created live thread whose interface is in
+ * `interfaces`. The thread-color cycle anchors on this, so it must be scoped
+ * to the surfaces that actually receive a cycled color: system threads (aux,
+ * rss, connectors, checks, scheduler, webhook) all store color 0 and would
+ * otherwise pin the next user thread to color 1. Empty `interfaces` matches
+ * nothing.
+ */
+export function findLatestThreadColorForInterfaces(
 	db: Database,
-	excludedInterfaces: readonly string[],
+	interfaces: readonly string[],
 ): { color: number } | null {
+	if (interfaces.length === 0) return null;
 	return getOne(
 		db,
 		queryBuilder
 			.selectFrom("threads")
 			.select("color")
 			.where("deleted", "=", 0)
-			.where("interface", "not in", excludedInterfaces)
+			.where("interface", "in", [...interfaces])
 			.orderBy("created_at", "desc")
 			.limit(1)
 			.$narrowType<{ color: number }>(),
