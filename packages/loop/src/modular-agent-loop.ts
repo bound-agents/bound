@@ -622,7 +622,14 @@ export abstract class ModularAgentLoop {
 						return { parseDecision, recordDecision };
 					},
 				);
-				const degenerateDecision = this.checkDegenerateRetry(parsed);
+				// A turn afterParse already ended (yield to queued work, cancellation)
+				// is not degenerate: it stopped on purpose, so it must not persist an
+				// empty-stream notice and retry a frame the yield is about to re-batch
+				// (#737).
+				const degenerateDecision: LoopTurnDecision =
+					parseDecision.action === "continue"
+						? this.checkDegenerateRetry(parsed)
+						: { action: "continue" };
 				const decision =
 					recordDecision.action !== "continue"
 						? recordDecision

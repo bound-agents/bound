@@ -24,13 +24,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runIntrospectResponseStamp } from "@bound/agent";
+import { formatNotification, runIntrospectResponseStamp } from "@bound/agent";
 import {
 	applySchema,
 	claimPending,
 	createDatabase,
 	enqueueMessage,
 	enqueueNotification,
+	resetProcessingDurableDispatchForThread,
 } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { injectTurnNotifications, resolveDelegationMessageId } from "../commands/start/server";
@@ -210,6 +211,90 @@ describe("Notification delegation message_id invariant", () => {
 		expect(injected.created_at >= turnStartAt).toBe(true);
 
 		// The turn's assistant reply.
+		const replyId = randomUUID();
+		const replyAt = new Date(Date.now() + 1).toISOString();
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, 'assistant', 'yes', NULL, NULL, ?, ?, ?, 0)",
+			[replyId, threadId, replyAt, replyAt, hostName],
+		);
+
+		await runIntrospectResponseStamp({ db, siteId, threadId, turnStartAt });
+
+		const reply = db.query("SELECT metadata FROM messages WHERE id = ?").get(replyId) as {
+			metadata: string | null;
+		};
+		expect(JSON.parse(reply.metadata ?? "{}").introspect_response_id).toBe(correlationId);
+	});
+
+	function developerRows(threadId: string): string[] {
+		return (
+			db
+				.query(
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' ORDER BY created_at, rowid",
+				)
+				.all(threadId) as Array<{ content: string }>
+		).map((row) => row.content);
+	}
+
+	function proactive(content: string): string {
+		return formatNotification({ type: "proactive", content });
+	}
+
+	/** One yielded run: claim, inject, then the executor re-batches the claim. */
+	function yieldedRun(threadId: string): string[] {
+		const claimed = claimPending(db, threadId, siteId);
+		const { insertedMessageIds } = injectTurnNotifications({
+			db,
+			siteId,
+			hostName,
+			threadId,
+			claimed,
+		});
+		resetProcessingDurableDispatchForThread(db, threadId);
+		return insertedMessageIds;
+	}
+
+	it("#737: a re-batched turn retried twice keeps one row per notification", () => {
+		const threadId = createThread();
+		enqueueNotification(db, threadId, { type: "proactive", content: "A" });
+
+		const first = yieldedRun(threadId);
+		const second = yieldedRun(threadId);
+		const third = yieldedRun(threadId);
+
+		expect(developerRows(threadId)).toEqual([proactive("A")]);
+		// Every retry hands the turn the same persisted row.
+		expect(second).toEqual(first);
+		expect(third).toEqual(first);
+	});
+
+	it("#737: notifications arriving between retries each land once, in order", () => {
+		const threadId = createThread();
+		enqueueNotification(db, threadId, { type: "proactive", content: "A" });
+		yieldedRun(threadId);
+		enqueueNotification(db, threadId, { type: "proactive", content: "B" });
+		yieldedRun(threadId);
+		enqueueNotification(db, threadId, { type: "proactive", content: "C" });
+		const last = yieldedRun(threadId);
+
+		expect(developerRows(threadId)).toEqual([proactive("A"), proactive("B"), proactive("C")]);
+		expect(last).toHaveLength(3);
+	});
+
+	it("#737: a re-batched introspect request is still stamped by the completing run", async () => {
+		const threadId = createThread();
+		const correlationId = randomUUID();
+		enqueueNotification(db, threadId, {
+			type: "introspect",
+			correlation_id: correlationId,
+			source_thread: "caller",
+			content: "are you there?",
+		});
+		yieldedRun(threadId);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+
+		const claimed = claimPending(db, threadId, siteId);
+		const { turnStartAt } = injectTurnNotifications({ db, siteId, hostName, threadId, claimed });
 		const replyId = randomUUID();
 		const replyAt = new Date(Date.now() + 1).toISOString();
 		db.run(

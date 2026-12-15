@@ -3309,6 +3309,50 @@ describe("MainAgentLoop", () => {
 			expect(result.error).toBeUndefined();
 		});
 
+		it("#737: a yield after streamed thinking is not reported as an empty stream", async () => {
+			const backend = new MockLLMBackend();
+			backend.pushResponse(async function* () {
+				yield { type: "thinking" as const, content: "Reading the " };
+				yield { type: "thinking" as const, content: "notification..." };
+				yield { type: "thinking" as const, content: " still thinking" };
+				yield {
+					type: "done" as const,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 5,
+						cache_write_tokens: null,
+						cache_read_tokens: null,
+						estimated: false,
+					},
+				};
+			});
+			let chunksSeen = 0;
+			const originalChat = backend.chat.bind(backend);
+			backend.chat = async function* (...args: [ChatParams]) {
+				for await (const chunk of originalChat(...args)) {
+					if (chunk.type === "thinking") chunksSeen++;
+					yield chunk;
+				}
+			};
+
+			const loop = new MainAgentLoop(makeCtx(), createMockSandbox(), createMockRouter(backend), {
+				threadId,
+				userId: "test-user",
+				// A second notification lands while the model is still thinking.
+				shouldYield: () => chunksSeen >= 2,
+			});
+
+			const result = await loop.run();
+
+			expect(result.yielded).toBe(true);
+			expect(result.error).toBeUndefined();
+			expect(backend.getCallCount()).toBe(1);
+			const notices = db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'developer'")
+				.all(threadId) as Array<{ content: string }>;
+			expect(notices.filter((n) => n.content.startsWith("[System]"))).toEqual([]);
+		});
+
 		it("sets yielded=false on normal completion", async () => {
 			const backend = new MockLLMBackend();
 			backend.setTextResponse("Normal response");

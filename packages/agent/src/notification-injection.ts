@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { type DispatchEntry, findMessageById, insertRow, writeMessageMetadata } from "@bound/core";
 import type { EventMap, TypedEventEmitter } from "@bound/shared";
 import {
@@ -47,15 +47,35 @@ export function formatNotification(payload: Record<string, unknown>): string {
 }
 
 /**
+ * The `messages.id` a claimed notification is injected under. A yielded turn
+ * re-batches its claim (the executor resets the row to `pending`) and the
+ * next run re-claims the same durable row, so the id is derived from the
+ * durable row id: every reclaim maps to the one row the first claim wrote
+ * (#737). Entries without a durable row (hand-built test fixtures) get a
+ * fresh id.
+ */
+export function notificationMessageId(entry: DispatchEntry): string {
+	if (!entry.durable_work_id) return randomUUID();
+	const hex = createHash("sha256").update(`notification:${entry.durable_work_id}`).digest("hex");
+	const variant = ((Number.parseInt(hex[16] ?? "0", 16) & 0x3) | 0x8).toString(16);
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
  * Write one claimed notification entry into `messages` as a `developer` row
- * (invariant #19) so context assembly hands it to the agent. Returns the new
+ * (invariant #19) so context assembly hands it to the agent. Returns the
  * message id, or null when the entry is not a notification or its payload is
- * unreadable. A fresh UUID is used because the dispatch entry id may already
- * exist in `messages` from a prior yield → reclaim cycle.
+ * unreadable.
  *
- * When `eventBus` is given, the persisted row is emitted as `message:broadcast`
- * so live WS clients render the notification card immediately. Cache-warm
- * pokes are skipped: they are not user-visible notifications.
+ * Idempotent per durable dispatch row: a re-claim after a yield returns the
+ * row the earlier claim persisted and writes nothing (#737). The dispatch
+ * entry's `message_id` is NOT reused, because sender-keyed notifications
+ * carry `notify:<id>` there and a user message's id already names its row.
+ *
+ * When `eventBus` is given, a newly persisted row is emitted as
+ * `message:broadcast` so live WS clients render the notification card
+ * immediately. Cache-warm pokes are skipped: they are not user-visible
+ * notifications.
  */
 export function injectNotificationMessage(
 	db: Database,
@@ -67,8 +87,9 @@ export function injectNotificationMessage(
 ): string | null {
 	if (entry.event_type !== "notification" || !entry.event_payload) return null;
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
+	const messageId = notificationMessageId(entry);
+	if (findMessageById(db, messageId)) return messageId;
 	const now = new Date().toISOString();
-	const messageId = randomUUID();
 	insertRow(
 		db,
 		"messages",

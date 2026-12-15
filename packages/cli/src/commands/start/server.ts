@@ -46,6 +46,7 @@ import {
 	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
+	findMessageById,
 	findThreadAgentIdById,
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
@@ -344,7 +345,10 @@ export interface ResolveDelegationMessageIdResult {
 	 * 3. Empty string (no claims).
 	 */
 	delegationMessageId: string;
-	/** IDs of newly inserted notification messages, in insertion order. */
+	/**
+	 * IDs of the batch's notification messages, in claim order. A re-claim
+	 * after a yield returns the rows the first claim persisted (#737).
+	 */
 	insertedMessageIds: string[];
 }
 
@@ -405,13 +409,20 @@ export function resolveDelegationMessageId(
  * `turnStartAt` is captured BEFORE the injection (#610): the post-turn
  * `runIntrospectResponseStamp` looks for `introspect_id` on developer rows
  * created at or after `turnStartAt`, so a boundary taken after injection
- * misses every synchronous `notify` request and its caller times out.
+ * misses every synchronous `notify` request and its caller times out. A
+ * re-claimed notification keeps the row an earlier, yielded run wrote (#737),
+ * so the boundary moves back to the oldest such row.
  */
 export function injectTurnNotifications(
 	params: ResolveDelegationMessageIdParams,
 ): ResolveDelegationMessageIdResult & { turnStartAt: string } {
-	const turnStartAt = new Date().toISOString();
-	return { turnStartAt, ...resolveDelegationMessageId(params) };
+	let turnStartAt = new Date().toISOString();
+	const result = resolveDelegationMessageId(params);
+	for (const id of result.insertedMessageIds) {
+		const createdAt = findMessageById(params.db, id)?.created_at;
+		if (createdAt !== undefined && createdAt < turnStartAt) turnStartAt = createdAt;
+	}
+	return { turnStartAt, ...result };
 }
 
 export interface ServerResult {
