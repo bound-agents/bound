@@ -3,7 +3,9 @@
 //
 //   1. Map the host to a release target and resolve the release tag.
 //   2. Download SHA256SUMS and each binary, and check every digest in memory.
-//   3. Stage the binaries as `<path>.next` beside the installed ones.
+//   3. Check the bin directory's volume has room for the staged binaries (and,
+//      off Windows, the `.prev` copies), then stage them as `<path>.next`
+//      beside the installed ones.
 //   4. Run the staged binary's `service preflight` against a VACUUM INTO copy
 //      of the live database; a failure removes the staged files and stops.
 //   5. Keep each installed binary as `<path>.prev`, then rename `.next` over it.
@@ -13,7 +15,9 @@
 //   6. Restart the supervised daemon and watch supervisor.json until it has run
 //      the new binary for a stability window, then wait for its web server to
 //      answer GET /api/status. Any failure renames the `.prev`
-//      copies back and restarts again.
+//      copies back and restarts again. A verified upgrade then removes stale
+//      `.next` / `.tmp` / `.failed` / `*.old` files and every `.prev` but this
+//      run's rollback set (#753).
 //
 // `--local <path>` replaces steps 1-2: the binaries come from a build output
 // directory (or a single `bound` binary) on this host, with no download and no
@@ -30,6 +34,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	statfsSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -153,6 +158,12 @@ export interface ServiceUpgradeDeps {
 	 * this process may create and delete files there, else why not (#665).
 	 */
 	probeWritable: (dir: string) => string | null;
+	/**
+	 * Bytes available to this process on the volume holding `dir`, or null when
+	 * it cannot be read (#753). Checked against the staging requirement before
+	 * any `.next` is written.
+	 */
+	freeSpace: (dir: string) => number | null;
 	/**
 	 * The commit `binary --version` reports (`bound X (<commit>, built ...)`), or
 	 * null when it cannot tell (#751). Compared with the running supervisor's
@@ -292,6 +303,7 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		clearQuarantine: clearQuarantineWithXattr,
 		startService: () => startWithServiceManager(overrides.platform ?? process.platform),
 		probeWritable: probeWritableDir,
+		freeSpace: probeFreeSpace,
 		buildCommit: probeBuildCommit,
 		requestReexec: (paths) => writeFileSync(supervisorReexecFile(paths.dataDir), ""),
 		...overrides,
@@ -351,6 +363,104 @@ export function probeWritableDir(dir: string): string | null {
 		return `deleting a file there failed: ${errorMessage(error)}`;
 	}
 	return null;
+}
+
+/** Bytes available to unprivileged writers on the volume holding `dir`, or null. */
+export function probeFreeSpace(dir: string): number | null {
+	try {
+		const stats = statfsSync(dir);
+		const bytes = Number(stats.bavail) * Number(stats.bsize);
+		return Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+	} catch {
+		return null;
+	}
+}
+
+function fileSize(path: string): number {
+	try {
+		return statSync(path).size;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * Bytes the staging and swap add to the bin directory's volume (#753): every
+ * new binary written as `.next` (less any leftover `.next` it replaces), plus,
+ * off Windows, a full `.prev` copy of each installed binary. The Windows swap
+ * renames the installed binary to `.prev`, which takes no space.
+ */
+function stagingRequirement(
+	slots: readonly UpgradeSlot[],
+	binaries: readonly Uint8Array[],
+	platform: NodeJS.Platform,
+): number {
+	let bytes = 0;
+	for (const [index, slot] of slots.entries()) {
+		const incoming = (binaries[index] as Uint8Array).length;
+		bytes += Math.max(0, incoming - fileSize(nextPath(slot.dest)));
+		if (platform !== "win32") bytes += fileSize(slot.dest);
+	}
+	return bytes;
+}
+
+function insufficientSpaceMessage(
+	binDir: string,
+	required: number,
+	available: number,
+	platform: NodeJS.Platform,
+): string {
+	const what =
+		platform === "win32"
+			? "the new binaries staged as .next"
+			: "the new binaries staged as .next plus a .prev copy of each installed binary";
+	return `not enough free space on the volume holding ${binDir}: the upgrade needs ${required} bytes (${what}) and ${available} bytes are available. Nothing was written and the installed binaries are unchanged. Free at least ${required - available} bytes on that volume (old *.prev, *.old, *.failed, or *.next copies beside the binaries can go) and retry.`;
+}
+
+/** Binary names an upgrade's leftovers derive from. */
+const UPGRADE_BINARIES = ["bound", ...SIBLINGS] as const;
+
+/**
+ * Removes upgrade leftovers from `binDir` after a verified upgrade (#753):
+ * `.next`, `.tmp`, `.prev.tmp`, `.failed` and `*.<ts>.old` files of the bound
+ * binaries, and every `.prev` except those of `keep` (this run's rollback
+ * set). Files that cannot be deleted (a Windows image still mapped) stay for
+ * a later run. Resolves with what was removed.
+ */
+export function pruneUpgradeLeftovers(
+	binDir: string,
+	keep: readonly string[],
+	platform: NodeJS.Platform,
+	remove: (path: string) => void = (path) => rmSync(path, { force: true }),
+): { files: string[]; bytes: number } {
+	const exe = platform === "win32" ? "\\.exe" : "";
+	const leftover = new RegExp(
+		`^(?:${UPGRADE_BINARIES.join("|")})${exe}(?:\\.next|\\.tmp|\\.prev\\.tmp|\\.failed|\\.prev|(?:\\.(?:prev|failed|next))?\\.\\d+\\.old)$`,
+		platform === "win32" ? "i" : "",
+	);
+	const same = (a: string, b: string) => (platform === "win32" ? sameWin32Path(a, b) : a === b);
+	const kept = keep.map(prevPath);
+	const removed = { files: [] as string[], bytes: 0 };
+	let names: string[];
+	try {
+		names = readdirSync(binDir);
+	} catch {
+		return removed;
+	}
+	for (const name of names) {
+		if (!leftover.test(name)) continue;
+		const path = join(binDir, name);
+		if (kept.some((k) => same(k, path))) continue;
+		const size = fileSize(path);
+		try {
+			remove(path);
+		} catch {
+			continue;
+		}
+		removed.files.push(path);
+		removed.bytes += size;
+	}
+	return removed;
 }
 
 function sameWin32Path(a: string, b: string): boolean {
@@ -1227,6 +1337,18 @@ async function runUpgradeSteps(
 	if (!resolved.ok) return fail(resolved.error);
 	const { label, slots, binaries } = resolved.value;
 
+	// #753: fail before the first `.next` write when the volume cannot hold the
+	// staged binaries (and the `.prev` copies); a mid-staging ENOSPC names no sizes.
+	const required = stagingRequirement(slots, binaries, deps.platform);
+	const available = deps.freeSpace(binDir);
+	if (available === null) {
+		deps.io.log(
+			`warning: could not read the free space on the volume holding ${binDir}; staging ${required} bytes without the space check.`,
+		);
+	} else if (available < required) {
+		return fail(insufficientSpaceMessage(binDir, required, available, deps.platform));
+	}
+
 	const staged = await stageAndPreflight(deps, paths, slots, binaries);
 	if (!staged.ok) {
 		removeStaged(slots);
@@ -1249,6 +1371,16 @@ async function runUpgradeSteps(
 		failure = `restarting the new binaries threw: ${errorMessage(error)}`;
 	}
 	if (failure === null) {
+		const pruned = pruneUpgradeLeftovers(
+			binDir,
+			slots.map((slot) => slot.dest),
+			deps.platform,
+		);
+		if (pruned.files.length > 0) {
+			deps.io.log(
+				`Removed ${pruned.files.length} stale upgrade files (${pruned.bytes} bytes) from ${binDir}.`,
+			);
+		}
 		deps.io.log(`Upgrade to ${label} complete.`);
 		return 0;
 	}

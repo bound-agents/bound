@@ -30,7 +30,9 @@ import {
 	parseSha256Sums,
 	parseVersionCommit,
 	planSupervisorRestart,
+	probeFreeSpace,
 	probeWritableDir,
+	pruneUpgradeLeftovers,
 	readinessTimeoutWarning,
 	reconcileInterruptedSwap,
 	releaseTarget,
@@ -1390,6 +1392,174 @@ describe("runServiceUpgrade writability probe off Windows", () => {
 		expect(probeWritableDir(binDir)).toBeNull();
 		expect(readdirSync(binDir).filter((f) => f.includes("probe"))).toEqual([]);
 		expect(probeWritableDir(join(root, "missing-dir"))).toContain("creating a file there failed");
+	});
+});
+
+describe("runServiceUpgrade free-space check (#753)", () => {
+	it("halts before any write when the volume cannot hold the new binaries and .prev copies", async () => {
+		const probed: string[] = [];
+		// new-bound (9 bytes staged) + old-bound (9 bytes copied to .prev) = 18.
+		const code = await runServiceUpgrade(
+			args(),
+			deps({
+				freeSpace: (dir) => {
+					probed.push(dir);
+					return 17;
+				},
+			}),
+		);
+		expect(code).toBe(1);
+		expect(probed).toEqual([binDir]);
+		const message = errors.join("\n");
+		expect(message).toContain("not enough free space");
+		expect(message).toContain(binDir);
+		expect(message).toContain("18 bytes");
+		expect(message).toContain("17 bytes");
+		expect(stagedFiles()).toEqual([]);
+		expect(readdirSync(binDir)).toEqual(["bound"]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("passes when the space exactly covers the requirement", async () => {
+		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => 18 }))).toBe(0);
+		expect(read(execPath)).toBe("new-bound");
+	});
+
+	it("credits a leftover .next the staging replaces", async () => {
+		// stale-next (10 bytes) covers new-bound (9); only the 9-byte .prev copy is new.
+		writeFileSync(`${execPath}.next`, "stale-next");
+		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => 8 }))).toBe(1);
+		expect(errors.join("\n")).toContain("needs 9 bytes");
+		errors.length = 0;
+		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => 9 }))).toBe(0);
+		expect(read(execPath)).toBe("new-bound");
+	});
+
+	it("counts only the staged binaries on Windows, where .prev is a rename", async () => {
+		execPath = join(binDir, "bound.exe");
+		writeFileSync(execPath, "old-bound");
+		rmSync(join(binDir, "bound"));
+		writeSupervisorState(stateFile, state());
+		assets = new Map();
+		publish("bound-windows-x64.exe", "new-bound");
+		const winDeps = (freeSpace: number) =>
+			deps({
+				platform: "win32",
+				arch: "x64",
+				execPath,
+				main: "B:/~BUN/root/bound.exe",
+				freeSpace: () => freeSpace,
+			});
+		expect(await runServiceUpgrade(args(), winDeps(8))).toBe(1);
+		const message = errors.join("\n");
+		expect(message).toContain("9 bytes");
+		expect(message).toContain("8 bytes");
+		expect(read(execPath)).toBe("old-bound");
+		errors.length = 0;
+		expect(await runServiceUpgrade(args(), winDeps(9))).toBe(0);
+		expect(read(execPath)).toBe("new-bound");
+	});
+
+	it("records both numbers in the rollout outcome file", async () => {
+		const outcomeFile = join(root, "outcome.json");
+		const code = await runServiceUpgrade({ ...args(), outcomeFile }, deps({ freeSpace: () => 17 }));
+		expect(code).toBe(1);
+		const outcome = JSON.parse(read(outcomeFile)) as { ok: boolean; error: string };
+		expect(outcome.ok).toBe(false);
+		expect(outcome.error).toContain("18 bytes");
+		expect(outcome.error).toContain("17 bytes");
+	});
+
+	it("stages without the check when the free space cannot be read", async () => {
+		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => null }))).toBe(0);
+		expect(logs.join("\n")).toContain("could not read the free space");
+	});
+
+	it("the default probe reads a real volume and returns null for a missing path", () => {
+		expect(probeFreeSpace(binDir)).toBeGreaterThan(0);
+		expect(probeFreeSpace(join(root, "missing-dir"))).toBeNull();
+	});
+});
+
+describe("runServiceUpgrade leftover cleanup (#753)", () => {
+	it("leaves exactly one .prev set and no .next files after a successful upgrade", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl", { mode: 0o755 });
+		writeFileSync(join(binDir, "boundless"), "old-boundless", { mode: 0o755 });
+		for (const leftover of [
+			"bound.prev.tmp",
+			"bound.tmp",
+			"bound.failed",
+			"bound.prev.1700000000000.old",
+			"boundless.failed.12.old",
+			"boundctl.next",
+		]) {
+			writeFileSync(join(binDir, leftover), "stale");
+		}
+		writeFileSync(join(binDir, "notes.old"), "not ours");
+		writeFileSync(join(binDir, "bound.config"), "not ours");
+		const code = await runServiceUpgrade(args(), deps());
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(readdirSync(binDir).sort()).toEqual(
+			[
+				"bound",
+				"bound.config",
+				"bound.prev",
+				"boundctl",
+				"boundctl.prev",
+				"boundless",
+				"boundless.prev",
+				"notes.old",
+			].sort(),
+		);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(read(join(binDir, `${name}.prev`))).toBe(`old-${name}`);
+		}
+		// boundctl.next and bound.prev.tmp are reused by staging and the .prev copy.
+		expect(logs.join("\n")).toContain("Removed 4 stale upgrade files");
+	});
+
+	it("removes a .prev that is not this run's rollback copy", async () => {
+		// boundctl is no longer installed; its .prev is from an older upgrade.
+		writeFileSync(join(binDir, "boundctl.prev"), "older-boundctl");
+		expect(await runServiceUpgrade(args(), deps())).toBe(0);
+		expect(readdirSync(binDir).sort()).toEqual(["bound", "bound.prev"]);
+	});
+
+	it("keeps every leftover when the upgrade rolls back", async () => {
+		writeFileSync(join(binDir, "bound.failed"), "stale");
+		const restart: ServiceUpgradeDeps["restart"] = async () => {
+			restarts += 1;
+			return restarts === 1 ? 1 : 0;
+		};
+		expect(await runServiceUpgrade(args(), deps({ restart }))).toBe(1);
+		expect(existsSync(join(binDir, "bound.failed"))).toBe(true);
+	});
+
+	it("prunes Windows .exe leftovers and skips a file it cannot delete", () => {
+		const dest = join(binDir, "bound.exe");
+		for (const name of [
+			"bound.exe",
+			"bound.exe.prev",
+			"bound.exe.next",
+			"bound.exe.failed",
+			"bound.exe.prev.42.old",
+			"boundless.exe.prev",
+			"bound.prev",
+		]) {
+			writeFileSync(join(binDir, name), "x");
+		}
+		const locked = join(binDir, "bound.exe.prev.42.old");
+		const pruned = pruneUpgradeLeftovers(binDir, [dest], "win32", (path) => {
+			if (path === locked) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+			rmSync(path, { force: true });
+		});
+		expect(pruned.bytes).toBe(3);
+		expect(readdirSync(binDir).sort()).toEqual(
+			["bound", "bound.exe", "bound.exe.prev", "bound.exe.prev.42.old", "bound.prev"].sort(),
+		);
 	});
 });
 

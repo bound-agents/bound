@@ -148,15 +148,20 @@ The upgrade runs these steps in order and stops at the first failure:
 1. Resolve the release through the GitHub API and pick the asset for this host: `darwin-arm64`,
    `linux-amd64`, `linux-arm64`, or `windows-x64`.
 2. Download the binaries and verify every digest against `SHA256SUMS` before anything is written.
-3. Check the new binary against a copy of the live database, so a release that cannot start on
+3. Check that the volume holding the binaries has room for the new binaries and, on macOS and
+   Linux, a `.prev` copy of each installed binary (on Windows the installed binary is renamed
+   to `.prev`, which takes no extra space). When it doesn't, the upgrade stops before writing
+   anything and names the volume, the bytes it needs, and the bytes available. A rollout that
+   stops here halts with the same message.
+4. Check the new binary against a copy of the live database, so a release that cannot start on
    this database fails before the service is touched.
-4. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.
-5. Restart the daemon under the supervisor, wait until the new daemon has stayed up for 10
+5. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.
+6. Restart the daemon under the supervisor, wait until the new daemon has stayed up for 10
    seconds, then wait up to two minutes for its web server to answer `GET /api/status`. The
    address comes from `WEB_PORT` and `WEB_BIND_HOST` in `service.env`, defaulting to
    `localhost:3001`.
 
-When the supervisor runs a different commit from the new build, step 5 replaces the supervisor
+When the supervisor runs a different commit from the new build, step 6 replaces the supervisor
 too, so changes to `bound supervise` itself reach the host with the upgrade. On macOS and Linux
 the supervisor drains the daemon, then re-executes the new `bound` in the same process, so
 launchd and systemd keep tracking it; the stability check accepts the supervisor and daemon pids
@@ -184,8 +189,11 @@ binaries. The supervisor logs the restored paths. When it cannot read or apply t
 record in the binary directory, it logs a warning and starts the daemon anyway; check the
 binaries and the `.prev` copies by hand in that case.
 
-The `.prev` copies stay after a successful upgrade. To return to the previous release by hand,
-move each `.prev` file over its binary and run `bound service restart`.
+After a successful upgrade, only this upgrade's `.prev` copies stay beside the binaries. The
+upgrade removes leftover `.next`, `.tmp`, `.failed`, and `*.old` files and any older `.prev`
+copies; on Windows a file a running process still holds stays until a later upgrade. To return
+to the previous release by hand, move each `.prev` file over its binary and run
+`bound service restart`.
 
 `--repo owner/repo` installs from a fork's releases. Upgrade requires the compiled binary,
 because it replaces the file at its own path.

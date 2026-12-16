@@ -218,8 +218,12 @@ Notes on `upgrade`:
   Release upgrades support `darwin-arm64`, `linux-amd64`, `linux-arm64`, and `windows-x64`;
   `--local` works on any host.
 - It upgrades `boundctl` and `boundless` too when they sit in the same directory as `bound`.
+- Before staging, it checks free space on the volume holding the binaries against the new
+  binaries plus (off Windows) a `.prev` copy of each installed one, and exits `1` without writing
+  anything when the volume is short, naming the required and available bytes.
 - It replaces each installed binary atomically so a running process keeps its original file, and
-  retains the previous binaries as `<binary>.prev`.
+  retains the previous binaries as `<binary>.prev`. A successful upgrade removes older `.prev`
+  copies and leftover `.next`, `.tmp`, `.failed`, and `*.old` files.
 - Before the swap, the new binary runs `bound service preflight` against a temporary copy of
   `<data_dir>/bound.db`. A failed preflight cleans up the staged files and exits `1` without
   restarting.
