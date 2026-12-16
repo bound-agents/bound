@@ -1,0 +1,205 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { applyMetricsSchema, applySchema, enqueueClientToolCall, insertRow } from "@bound/core";
+import { TypedEventEmitter } from "@bound/shared";
+import type { ServerWebSocket } from "bun";
+import { createWebSocketHandler } from "../websocket";
+
+const LOCAL = "site-local";
+
+class MockWebSocket {
+	readyState = 1;
+	messages: Array<Record<string, unknown>> = [];
+	send(message: string) {
+		this.messages.push(JSON.parse(message));
+	}
+	frames(type: string) {
+		return this.messages.filter((m) => m.type === type);
+	}
+}
+
+const tool = (name: string) => ({
+	type: "function" as const,
+	function: { name, description: name, parameters: { type: "object" } },
+});
+
+let db: Database;
+let eventBus: TypedEventEmitter;
+let handler: ReturnType<typeof createWebSocketHandler>;
+
+beforeEach(() => {
+	db = new Database(":memory:");
+	applySchema(db);
+	applyMetricsSchema(db);
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"hosts",
+		{
+			site_id: LOCAL,
+			host_name: "laptop",
+			online_at: now,
+			modified_at: now,
+			work_spool_capable: 1,
+			deleted: 0,
+		},
+		LOCAL,
+	);
+	eventBus = new TypedEventEmitter();
+	handler = createWebSocketHandler({ eventBus, db, siteId: LOCAL, defaultUserId: "u" });
+});
+
+afterEach(() => {
+	handler.cleanup();
+	db.close();
+});
+
+function attach(opts: { observe?: boolean } = {}): {
+	ws: MockWebSocket;
+	sws: ServerWebSocket<unknown>;
+} {
+	const ws = new MockWebSocket();
+	const sws = ws as unknown as ServerWebSocket<unknown>;
+	handler.open(sws);
+	handler.message(
+		sws,
+		JSON.stringify({
+			type: "thread:subscribe",
+			thread_id: "t1",
+			...(opts.observe ? { observe: true } : {}),
+		}),
+	);
+	handler.message(
+		sws,
+		JSON.stringify({
+			type: "session:configure",
+			tools: [tool("boundless_bash")],
+			satellite: { name: "bound" },
+		}),
+	);
+	return { ws, sws };
+}
+
+function startCall(callId: string): void {
+	const args = { command: "sleep 60" };
+	const entryId = enqueueClientToolCall(
+		db,
+		"t1",
+		{ call_id: callId, tool_name: "boundless_bash", arguments: args },
+		"any",
+	);
+	eventBus.emit("client_tool_call:created", {
+		threadId: "t1",
+		callId,
+		entryId,
+		toolName: "boundless_bash",
+		arguments: args,
+	});
+}
+
+function liveSessions(): number {
+	return (
+		db
+			.query("SELECT COUNT(*) AS c FROM client_sessions WHERE thread_id = 't1' AND deleted = 0")
+			.get() as { c: number }
+	).c;
+}
+
+function resultRows(callId: string): Array<{ content: string }> {
+	return db
+		.query("SELECT content FROM messages WHERE role = 'tool_result' AND tool_name = ?")
+		.all(callId) as Array<{ content: string }>;
+}
+
+describe("tool-session takeover during an in-flight call (#759)", () => {
+	it("a second attach does not evict the busy session or take its call", () => {
+		const first = attach();
+		startCall("c1");
+		expect(first.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c1"]);
+
+		const second = attach();
+		expect(first.ws.frames("session:evicted")).toHaveLength(0);
+		expect(first.ws.frames("tool:cancel")).toHaveLength(0);
+		expect(second.ws.frames("tool:call")).toHaveLength(0);
+
+		// The busy session finishes its call; the result pairs, not unknown_call_id.
+		handler.message(
+			first.sws,
+			JSON.stringify({ type: "tool:result", call_id: "c1", thread_id: "t1", content: "ok" }),
+		);
+		expect(first.ws.frames("error")).toHaveLength(0);
+		const rows = resultRows("c1");
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.content).not.toContain("session_reset");
+
+		// With the call settled, the deferred takeover completes.
+		expect(first.ws.frames("session:evicted")).toMatchObject([{ thread_id: "t1" }]);
+		expect(liveSessions()).toBe(1);
+		startCall("c2");
+		expect(second.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c2"]);
+		expect(first.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c1"]);
+	});
+
+	it("closing the second attach mid-call cancels nothing the first session runs", () => {
+		const first = attach();
+		startCall("c1");
+		const second = attach();
+		handler.close(second.sws);
+		expect(resultRows("c1")).toHaveLength(0);
+		handler.message(
+			first.sws,
+			JSON.stringify({ type: "tool:result", call_id: "c1", thread_id: "t1", content: "done" }),
+		);
+		expect(first.ws.frames("error")).toHaveLength(0);
+		expect(resultRows("c1")).toHaveLength(1);
+		expect(first.ws.frames("session:evicted")).toHaveLength(0);
+	});
+
+	it("completes a deferred takeover when the busy session disconnects", () => {
+		const first = attach();
+		startCall("c1");
+		const second = attach();
+		handler.close(first.sws);
+		// The close reaper answers c1; the waiting session now holds the thread.
+		expect(resultRows("c1")[0]?.content).toContain("session_reset");
+		startCall("c2");
+		expect(second.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c2"]);
+	});
+});
+
+describe("observer attach (#759)", () => {
+	it("never claims the tool session, even while the holder is idle", () => {
+		const first = attach();
+		const observer = attach({ observe: true });
+		expect(first.ws.frames("session:evicted")).toHaveLength(0);
+		expect(liveSessions()).toBe(1);
+
+		startCall("c1");
+		expect(first.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c1"]);
+		expect(observer.ws.frames("tool:call")).toHaveLength(0);
+
+		// Live frames still reach the observer.
+		eventBus.emit("status:forward", {
+			thread_id: "t1",
+			status: "thinking",
+			tokens: 0,
+			detail: null,
+		} as never);
+		expect(observer.ws.frames("thread:status").length).toBeGreaterThan(0);
+	});
+
+	it("is not evicted by a later tool-bearing attach", () => {
+		const observer = attach({ observe: true });
+		const holder = attach();
+		expect(observer.ws.frames("session:evicted")).toHaveLength(0);
+		startCall("c1");
+		expect(holder.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c1"]);
+		expect(observer.ws.frames("tool:call")).toHaveLength(0);
+	});
+
+	it("serves no tools when it is the only session on the thread", () => {
+		attach({ observe: true });
+		expect(handler.registry.getConnectionForTool("t1", "boundless_bash")).toBeUndefined();
+		expect(liveSessions()).toBe(0);
+	});
+});

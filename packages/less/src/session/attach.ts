@@ -52,6 +52,11 @@ export interface AttachParams {
 	 * the history renders code (#683), overlapping init with the rest of attach.
 	 */
 	onHistory?: (messages: readonly Message[]) => void;
+	/**
+	 * Subscribe as a read-only observer (`--observe`, #759): the daemon never
+	 * makes this session the thread's tool session.
+	 */
+	observe?: boolean;
 }
 
 export interface AttachResult {
@@ -187,7 +192,8 @@ async function performAttachInner(
 
 	// Subscribe to thread
 	logger.info("attach_flow_subscribe", { threadId });
-	client.subscribe(threadId);
+	if (params.observe) client.subscribe(threadId, { observe: true });
+	else client.subscribe(threadId);
 	span.addEvent("boundless.attach.transport.subscribed");
 
 	const { mcpFailures } = await configureSessionToolsInner(params, span);

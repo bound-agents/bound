@@ -46,6 +46,8 @@ export interface TransitionParams {
 	sandbox: ResolvedSandboxConfig;
 	/** Context files injected into the system prompt during re-attach. */
 	injectContextFiles?: string[];
+	/** Read-only observer session (#759): no thread locks, observer subscribe. */
+	observe?: boolean;
 	/** Override deps for testing (avoids mock.module leaks in bun). */
 	deps?: Partial<TransitionDeps>;
 }
@@ -88,10 +90,16 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 		shell,
 		sandbox,
 		injectContextFiles,
+		observe = false,
 		deps: _deps,
 	} = params;
 
-	const { acquireLock, releaseLock, performAttach } = { ...defaultDeps, ..._deps };
+	const deps = { ...defaultDeps, ..._deps };
+	const { performAttach } = deps;
+	// An observer never holds thread locks (#759), so it cannot block or be
+	// blocked by the session that runs the thread's tools.
+	const acquireLock = observe ? () => {} : deps.acquireLock;
+	const releaseLock = observe ? () => {} : deps.releaseLock;
 
 	const newThreadId = _newThreadId;
 
@@ -138,7 +146,16 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 	} catch (error) {
 		const errorMsg = error instanceof Error ? error.message : String(error);
 		logger.error("transition_acquire_new_lock_failed", { error: errorMsg });
-		return await rollback(client, oldThreadId, configDir, cwd, logger, errorMsg, acquireLock);
+		return await rollback(
+			client,
+			oldThreadId,
+			configDir,
+			cwd,
+			logger,
+			errorMsg,
+			acquireLock,
+			observe,
+		);
 	}
 
 	logger.info("transition_verify_thread", { newThreadId });
@@ -148,7 +165,16 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 		const errorMsg = error instanceof Error ? error.message : String(error);
 		logger.error("transition_verify_thread_failed", { error: errorMsg });
 		releaseLock(configDir, newThreadId);
-		return await rollback(client, oldThreadId, configDir, cwd, logger, errorMsg, acquireLock);
+		return await rollback(
+			client,
+			oldThreadId,
+			configDir,
+			cwd,
+			logger,
+			errorMsg,
+			acquireLock,
+			observe,
+		);
 	}
 
 	logger.info("transition_attach", { newThreadId });
@@ -165,6 +191,7 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 			shell,
 			sandbox,
 			injectContextFiles,
+			observe,
 		});
 
 		logger.info("transition_complete", {
@@ -181,7 +208,16 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 		const errorMsg = error instanceof Error ? error.message : String(error);
 		logger.error("transition_attach_failed", { error: errorMsg });
 		releaseLock(configDir, newThreadId);
-		return await rollback(client, oldThreadId, configDir, cwd, logger, errorMsg, acquireLock);
+		return await rollback(
+			client,
+			oldThreadId,
+			configDir,
+			cwd,
+			logger,
+			errorMsg,
+			acquireLock,
+			observe,
+		);
 	}
 }
 
@@ -197,6 +233,7 @@ async function rollback(
 	logger: AppLogger,
 	originalError: string,
 	acquireLock: (configDir: string, threadId: string, cwd: string) => void,
+	observe = false,
 ): Promise<TransitionResult> {
 	logger.info("transition_rollback_start", { oldThreadId: oldThreadId ?? "draft" });
 
@@ -206,7 +243,8 @@ async function rollback(
 	}
 
 	try {
-		client.subscribe(oldThreadId);
+		if (observe) client.subscribe(oldThreadId, { observe: true });
+		else client.subscribe(oldThreadId);
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
 		logger.error("transition_rollback_resubscribe_failed", { error: msg });

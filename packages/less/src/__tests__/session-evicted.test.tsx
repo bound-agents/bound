@@ -184,4 +184,67 @@ describe("App session:evicted (#695)", () => {
 		expect(lastFrame() ?? "").not.toContain("another boundless session");
 		unmount();
 	}, 15_000);
+
+	// #759: after an eviction the daemon no longer sends this thread's frames, so
+	// the next send's echo never reconciled the "sending…" placeholder.
+	it("a send after eviction takes the thread back and is acknowledged", async () => {
+		const r = renderApp([{ id: "thread-123", title: "Current" }]);
+		await waitForEvictionListener();
+		const subscribe = r.client.subscribe as unknown as { mock: { calls: unknown[][] } };
+		const before = subscribe.mock.calls.length;
+		emit("session:evicted", {
+			type: "session:evicted",
+			thread_id: "thread-123",
+			reason: "superseded_by_new_tool_session",
+		});
+		await waitForFrame(r, (f) => f.includes("another boundless session"));
+		await tick(40);
+		r.stdin.write("x");
+		await waitForFrame(r, (f) => !f.includes("another boundless session"));
+		r.stdin.write("hello there");
+		await waitForFrame(r, (f) => f.includes("hello there"));
+		r.stdin.write("\r");
+		await waitUntil(
+			() =>
+				(r.client.sendMessage as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0,
+			"the send",
+		);
+		expect(subscribe.mock.calls.slice(before)).toEqual([["thread-123"]]);
+		await waitForFrame(r, (f) => f.includes("sending…"));
+		emit("message:created", {
+			id: "m-1",
+			thread_id: "thread-123",
+			role: "user",
+			content: "hello there",
+			model_id: null,
+			tool_name: null,
+			created_at: new Date().toISOString(),
+			modified_at: null,
+			host_origin: "h",
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+		});
+		const frame = await waitForFrame(r, (f) => !f.includes("sending…"));
+		expect(frame).toContain("hello there");
+		r.unmount();
+	}, 30_000);
+
+	// #759: a late result for a call the daemon already settled answers
+	// unknown_call_id. Nothing is left to pair, so no banner.
+	it("does not banner unknown_call_id for a call the daemon already settled", async () => {
+		const r = renderApp();
+		await waitUntil(() => (listeners.get("error")?.length ?? 0) > 0, "the error listener");
+		emit("error", {
+			type: "error",
+			code: "unknown_call_id",
+			message: "No pending tool call with this call_id",
+			call_id: "c1",
+		});
+		await tick();
+		expect(r.lastFrame() ?? "").not.toContain("No pending tool call");
+		emit("error", { type: "error", code: "invalid_content", message: "Content must not be empty" });
+		await waitForFrame(r, (f) => f.includes("Content must not be empty"));
+		r.unmount();
+	}, 15_000);
 });

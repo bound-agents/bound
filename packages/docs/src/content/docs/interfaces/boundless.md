@@ -173,6 +173,20 @@ boundless --attach <thread-id>
 Replace `<thread-id>` with the target thread. This starts a new live client
 session attached to that thread.
 
+While the thread's current session is running a tool call, a new attach from the same directory name waits for that call to finish before it takes over the thread's tools, so the running call is never cancelled.
+
+### Watch a thread without taking it over
+
+To follow a thread that another `boundless` session is driving, attach as an observer:
+
+```bash
+boundless --attach <thread-id> --observe
+```
+
+An observer shows the thread live and can send messages, but it never runs the thread's tools and never takes the thread from the session that does. It also takes no thread lock, so it can run next to that session from the same directory. `--observe` requires `--attach`.
+
+If another session takes over the thread, `boundless` shows a banner. Sending a message, or picking the thread again in `/attach`, takes it back.
+
 ## Follow Yard execution
 
 Running `yard` workflows display live progress in the terminal as effects execute and record their program, input, and result on completion. Press `Ctrl+O` (or click a Yard card) to open the inspector and examine runs and auxiliary agents; see [Fullscreen layout](/bound/reference/boundless/#fullscreen-layout).

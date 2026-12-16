@@ -169,6 +169,8 @@ export interface ParsedArgs {
 	urlArg: string | null;
 	/** Run as an ACP agent server over stdio instead of rendering the TUI. */
 	acp: boolean;
+	/** Read-only observer attach (#759): never the thread's tool session, no lock. */
+	observe: boolean;
 	/** Windows: one-time elevated lowbox host setup (#335). */
 	setupSandbox: boolean;
 	/** Windows: remove the boot task and helper copy installed by --setup-sandbox. */
@@ -204,6 +206,12 @@ const parseArgsCommand = buildCommand({
 			acp: {
 				kind: "boolean",
 				brief: "Run as an ACP agent server over stdio",
+				default: false,
+				withNegated: false,
+			},
+			observe: {
+				kind: "boolean",
+				brief: "With --attach: watch the thread read-only, never taking its tools",
 				default: false,
 				withNegated: false,
 			},
@@ -256,6 +264,7 @@ const parseArgsCommand = buildCommand({
 			attach?: string;
 			url?: string;
 			acp: boolean;
+			observe: boolean;
 			setupSandbox: boolean;
 			uninstallSandboxSetup: boolean;
 			workspace?: string;
@@ -269,6 +278,7 @@ const parseArgsCommand = buildCommand({
 			attachArg: flags.attach ?? null,
 			urlArg: flags.url ?? null,
 			acp: flags.acp,
+			observe: flags.observe,
 			setupSandbox: flags.setupSandbox,
 			uninstallSandboxSetup: flags.uninstallSandboxSetup,
 			workspace: flags.workspace ?? null,
@@ -531,7 +541,11 @@ async function main(): Promise<void> {
 			process.exit(1);
 		}
 		if (!parsed) process.exit(0);
-		const { attachArg, urlArg, acp } = parsed;
+		const { attachArg, urlArg, acp, observe } = parsed;
+		if (observe && (attachArg === null || acp || parsed.workspace !== null)) {
+			process.stderr.write("Error: --observe requires --attach and the terminal UI.\n");
+			process.exit(1);
+		}
 		if (parsed.setupSandbox || parsed.uninstallSandboxSetup) {
 			const result = parsed.setupSandbox ? setupSandbox() : uninstallSandboxSetup();
 			(result.ok ? process.stdout : process.stderr).write(`${result.message}\n`);
@@ -740,7 +754,9 @@ async function main(): Promise<void> {
 		}
 		const threadId = initialThread?.id ?? null;
 
-		if (threadId !== null) {
+		// An observer (#759) takes no lock and no registry entry: it must neither
+		// block nor be blocked by the session running the thread's tools.
+		if (threadId !== null && !observe) {
 			try {
 				acquireLock(configDir, threadId, process.cwd());
 			} catch (error) {
@@ -786,6 +802,7 @@ async function main(): Promise<void> {
 				? await performAttach({
 						...attachParams,
 						threadId,
+						observe,
 						onHistory: (messages) => {
 							highlighterReady = prewarmForHistory(messages);
 						},
@@ -797,7 +814,7 @@ async function main(): Promise<void> {
 					}));
 		if (cancelStartup.signal.aborted) {
 			await mcpManager.terminateAll();
-			if (threadId !== null) releaseLock(configDir, threadId);
+			if (threadId !== null && !observe) releaseLock(configDir, threadId);
 			await abandonStartup(130, null);
 		}
 
@@ -865,6 +882,7 @@ async function main(): Promise<void> {
 				sandboxOverrides={sandboxOverrides}
 				onDaemonUpgraded={onDaemonUpgraded}
 				onActiveThreadChange={onActiveThreadChange}
+				observe={observe}
 			/>,
 			{ ...BOUNDLESS_INK_RENDER_OPTIONS, stdin: fullscreenStdin, stdout: fullscreenStdout },
 		);
@@ -882,7 +900,7 @@ async function main(): Promise<void> {
 		// Release the active thread's lock; a draft session (#541) holds none.
 		const releaseActiveLock = () => {
 			const active = session.activeThreadId;
-			if (active !== null) releaseLock(configDir, active);
+			if (active !== null && !observe) releaseLock(configDir, active);
 		};
 
 		// SIGTERM handler for graceful shutdown

@@ -278,6 +278,11 @@ const messageSendSchema = z.object({
 const threadSubscribeSchema = z.object({
 	type: z.literal("thread:subscribe"),
 	thread_id: z.string(),
+	/**
+	 * Read-only observer subscription (#759): live frames for the thread, but
+	 * the connection never becomes its tool session, even with tools configured.
+	 */
+	observe: z.boolean().optional(),
 });
 
 const threadUnsubscribeSchema = z.object({
@@ -424,6 +429,13 @@ interface ClientConnection {
 	pendingWorkspaceThreads: Map<string, number>;
 	/** Terminal sessions this connection streams, keyed to their detach (#613). */
 	terminalAttachments: Map<string, () => void>;
+	/** Threads subscribed as a read-only observer: never the tool session (#759). */
+	observedThreads: Set<string>;
+	/**
+	 * Threads whose tool-session takeover waits for the current session's
+	 * in-flight client tool call to settle (#759).
+	 */
+	deferredThreads: Set<string>;
 }
 
 export interface WebSocketConfig {
@@ -552,6 +564,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 */
 	function redeliverPendingToolCalls(conn: ClientConnection, threadId: string): void {
 		if (!db || !siteId) return;
+		// An observer or a deferred takeover (#759) runs no calls for the thread.
+		if (!servesThreadTools(conn, threadId)) return;
 
 		const pending = getPendingClientToolCalls(db, threadId);
 		for (const entry of pending) {
@@ -784,9 +798,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		// affinity target here.
 		for (const threadId of conn.subscriptions) {
 			if (conn.clientTools.size > 0) {
-				evictOtherToolBearingSessions(conn, threadId);
-				recordClientSession(conn, threadId);
+				claimToolSession(conn, threadId);
 			} else {
+				conn.deferredThreads.delete(threadId);
 				clearClientSession(conn, threadId);
 			}
 		}
@@ -794,6 +808,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		for (const threadId of conn.subscriptions) {
 			redeliverPendingToolCalls(conn, threadId);
 		}
+		promoteDeferredTakeovers();
 
 		if (conn.workspaceName !== undefined) {
 			advertiseWorkspace(conn);
@@ -806,13 +821,14 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		msg: z.infer<typeof threadSubscribeSchema>,
 	): void {
 		conn.subscriptions.add(msg.thread_id);
+		if (msg.observe === true) conn.observedThreads.add(msg.thread_id);
+		else conn.observedThreads.delete(msg.thread_id);
 
 		// Record client-session affinity only for tool-bearing clients. A web UI
 		// subscription is just a viewport; pinning inference to that host would
 		// mask the actual boundless session on another spoke.
 		if (conn.clientTools.size > 0) {
-			evictOtherToolBearingSessions(conn, msg.thread_id);
-			recordClientSession(conn, msg.thread_id);
+			claimToolSession(conn, msg.thread_id);
 		}
 
 		if (conn.systemPromptAddition !== undefined) {
@@ -824,6 +840,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		// Re-deliver in case session:configure happened before thread:subscribe
 		redeliverPendingToolCalls(conn, msg.thread_id);
+		// An observer resubscribe can release the tool session to a waiting one.
+		if (msg.observe === true) promoteDeferredTakeovers();
 
 		// Replaying this server's in-memory trace lets a reload continue an active
 		// graph. Terminal traces are evicted and reconstruct from tool messages.
@@ -864,12 +882,81 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		msg: z.infer<typeof threadUnsubscribeSchema>,
 	): void {
 		conn.subscriptions.delete(msg.thread_id);
+		conn.observedThreads.delete(msg.thread_id);
+		conn.deferredThreads.delete(msg.thread_id);
 
 		// Drop client-session affinity for this (connection, thread) pair.
 		clearClientSession(conn, msg.thread_id);
 
 		conn.threadSystemPromptAdditions.delete(msg.thread_id);
 		conn.threadFrozenSessionPrompts.delete(msg.thread_id);
+		promoteDeferredTakeovers();
+	}
+
+	/**
+	 * Whether `conn` serves client tools for `threadId` (#759): subscribed, not
+	 * as an observer, and not waiting for a busy session to finish first.
+	 */
+	function servesThreadTools(conn: ClientConnection, threadId: string): boolean {
+		return (
+			conn.subscriptions.has(threadId) &&
+			!conn.observedThreads.has(threadId) &&
+			!conn.deferredThreads.has(threadId)
+		);
+	}
+
+	/**
+	 * True while another tool-bearing session with `conn`'s satellite ref holds
+	 * `threadId` and has a client tool call in flight (#759). Taking the thread
+	 * now would re-deliver that call to `conn` while the holder is still running
+	 * it, so the holder's result lands as `unknown_call_id`.
+	 */
+	function toolSessionBusy(conn: ClientConnection, threadId: string): boolean {
+		if (!db) return false;
+		const ref = satelliteRefOf(conn);
+		for (const other of clients.values()) {
+			if (other === conn || other.clientTools.size === 0) continue;
+			if (!servesThreadTools(other, threadId) || satelliteRefOf(other) !== ref) continue;
+			if (hasInFlightClientToolCallsForConnection(db, other.connectionId)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Make tool-bearing `conn` the tool session for `threadId` (#189, #759). An
+	 * observer subscription never claims it. While the current session has a
+	 * call in flight the claim waits, and `promoteDeferredTakeovers` completes it
+	 * once that session's calls settle or it leaves.
+	 */
+	function claimToolSession(conn: ClientConnection, threadId: string): void {
+		if (conn.observedThreads.has(threadId)) {
+			conn.deferredThreads.delete(threadId);
+			clearClientSession(conn, threadId);
+			return;
+		}
+		if (toolSessionBusy(conn, threadId)) {
+			conn.deferredThreads.add(threadId);
+			clearClientSession(conn, threadId);
+			return;
+		}
+		conn.deferredThreads.delete(threadId);
+		evictOtherToolBearingSessions(conn, threadId);
+		recordClientSession(conn, threadId);
+	}
+
+	/** Complete every deferred takeover whose holder went idle or left (#759). */
+	function promoteDeferredTakeovers(): void {
+		for (const conn of [...clients.values()]) {
+			for (const threadId of [...conn.deferredThreads]) {
+				if (!conn.subscriptions.has(threadId) || conn.clientTools.size === 0) {
+					conn.deferredThreads.delete(threadId);
+					continue;
+				}
+				if (toolSessionBusy(conn, threadId)) continue;
+				claimToolSession(conn, threadId);
+				redeliverPendingToolCalls(conn, threadId);
+			}
+		}
 	}
 
 	/**
@@ -885,19 +972,21 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 * additions, and receives `session:evicted`. Connections with a different
 	 * ref are untouched.
 	 *
-	 * In-flight client tool calls the evicted connection had claimed are
-	 * re-delivered to `keep` by the `redeliverPendingToolCalls` pass that
-	 * follows configure/subscribe, so no call is stranded.
+	 * A session with a client tool call in flight is not evicted:
+	 * `claimToolSession` defers the takeover until its calls settle (#759), so
+	 * no running call is re-delivered out from under it. An observer
+	 * subscription is never evicted and never evicts.
 	 */
 	function evictOtherToolBearingSessions(keep: ClientConnection, threadId: string): void {
 		const ref = satelliteRefOf(keep);
 		for (const [ws, other] of clients) {
 			if (other === keep) continue;
-			if (!other.subscriptions.has(threadId)) continue;
+			if (!other.subscriptions.has(threadId) || other.observedThreads.has(threadId)) continue;
 			if (other.clientTools.size === 0) continue;
 			if (satelliteRefOf(other) !== ref) continue;
 
 			other.subscriptions.delete(threadId);
+			other.deferredThreads.delete(threadId);
 			other.threadSystemPromptAdditions.delete(threadId);
 			other.threadFrozenSessionPrompts.delete(threadId);
 			clearClientSession(other, threadId);
@@ -935,6 +1024,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			if (
 				other.clientTools.size > 0 &&
 				other.subscriptions.has(threadId) &&
+				!other.observedThreads.has(threadId) &&
 				satelliteRefOf(other) === ref
 			) {
 				return true;
@@ -1732,6 +1822,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			queuedTraceCarriers.delete(entryId);
 			const ranOn = findConnectionById(matchingEntry.claimed_by) ?? conn;
 			drainQueueForConnection(ranOn);
+			// A takeover waiting on this call can complete now (#759).
+			promoteDeferredTakeovers();
 
 			// Re-export client trace_data spans if present
 			if (msg.trace_data) {
@@ -1936,7 +2028,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					};
 					if (!payload.call_id || !payload.tool_name) continue;
 					if (!connectionServesCall(conn, payload.tool_name, payload.arguments)) continue;
-					if (!subscriptionCandidates(entry.thread_id).some((t) => conn.subscriptions.has(t))) {
+					if (!subscriptionCandidates(entry.thread_id).some((t) => servesThreadTools(conn, t))) {
 						continue;
 					}
 					next = {
@@ -1973,7 +2065,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		const candidates = subscriptionCandidates(data.threadId);
 		for (const [, conn] of clients) {
 			if (
-				!candidates.some((t) => conn.subscriptions.has(t)) ||
+				!candidates.some((t) => servesThreadTools(conn, t)) ||
 				!connectionServesCall(conn, data.toolName, data.arguments)
 			) {
 				continue;
@@ -2188,6 +2280,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				// Ignore parse errors and continue
 			}
 		}
+		// A takeover waiting on these calls can complete now (#759).
+		promoteDeferredTakeovers();
 	}
 
 	// Connection registry implementation
@@ -2213,7 +2307,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// whatever order satellites connected, disconnected, or reconnected in.
 			const mergeLocal = (): void => {
 				const serving = [...clients.values()]
-					.filter((conn) => candidates.some((candidate) => conn.subscriptions.has(candidate)))
+					.filter((conn) => candidates.some((candidate) => servesThreadTools(conn, candidate)))
 					.sort((a, b) => satelliteRefOf(a).localeCompare(satelliteRefOf(b)));
 				for (const conn of serving) {
 					for (const [name, def] of conn.clientTools) {
@@ -2262,7 +2356,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			const candidates = subscriptionCandidates(threadId);
 			const find = (): string | undefined => {
 				for (const [, conn] of clients) {
-					if (!candidates.some((t) => conn.subscriptions.has(t))) continue;
+					if (!candidates.some((t) => servesThreadTools(conn, t))) continue;
 					if (!conn.clientTools.has(toolName)) continue;
 					if (target !== undefined && satelliteRefOf(conn) !== target) continue;
 					return conn.connectionId;
@@ -2285,7 +2379,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {
 			for (const [, conn] of clients) {
-				if (conn.subscriptions.has(threadId)) {
+				if (servesThreadTools(conn, threadId)) {
 					const addition = conn.threadSystemPromptAdditions.get(threadId);
 					if (addition !== undefined) {
 						return addition;
@@ -2297,7 +2391,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 		getFrozenSessionPromptForThread(threadId: string): string | undefined {
 			for (const [, conn] of clients) {
-				if (conn.subscriptions.has(threadId)) {
+				if (servesThreadTools(conn, threadId)) {
 					const frozen = conn.threadFrozenSessionPrompts.get(threadId);
 					if (frozen !== undefined) {
 						return frozen;
@@ -2526,6 +2620,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 		}
 		clients.delete(ws);
+		// A takeover waiting on the departed session completes now (#759).
+		promoteDeferredTakeovers();
 	}
 
 	return {
@@ -2545,6 +2641,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				pendingWorkspaceThreads: new Map(),
 				satelliteMeta: {},
 				terminalAttachments: new Map(),
+				observedThreads: new Set(),
+				deferredThreads: new Set(),
 			};
 			clients.set(ws, conn);
 			// Advertise optional session:configure fields this daemon understands.

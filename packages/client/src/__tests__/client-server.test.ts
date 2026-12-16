@@ -661,6 +661,25 @@ describe("BoundClient WebSocket lifecycle", () => {
 		).toEqual(["t-kept"]);
 	});
 
+	it("replays an observer subscription as observe on reconnect (#759)", async () => {
+		client.subscribe("t-watch", { observe: true });
+		client.subscribe("t-own");
+		await client.connect();
+		await waitFor(() => fake.wsFrames.filter((f) => f.type === "thread:subscribe").length === 2);
+		expect(fake.wsFrames.filter((f) => f.type === "thread:subscribe")).toEqual([
+			{ type: "thread:subscribe", thread_id: "t-watch", observe: true },
+			{ type: "thread:subscribe", thread_id: "t-own" },
+		]);
+		fake.wsFrames.length = 0;
+		for (const ws of fake.sockets) ws.close();
+		await waitFor(
+			() => fake.wsFrames.filter((f) => f.type === "thread:subscribe").length === 2,
+			5000,
+		);
+		expect(fake.wsFrames.find((f) => f.thread_id === "t-watch")).toMatchObject({ observe: true });
+		expect(fake.wsFrames.find((f) => f.thread_id === "t-own")).not.toHaveProperty("observe");
+	});
+
 	it("configureTools before connect replays session:configure on open", async () => {
 		const tools: ToolDefinition[] = [
 			{ type: "function", function: { name: "t", description: "d", parameters: {} } },

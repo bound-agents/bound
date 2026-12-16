@@ -279,11 +279,19 @@ export interface SessionConfigureOptions {
 	satellite?: { name?: string; cwd?: string; os?: string; shell?: string };
 }
 
+/** The `thread:subscribe` frame; `observe` only rides when set (#759). */
+function subscribeFrame(threadId: string, observe: boolean): Record<string, unknown> {
+	return observe
+		? { type: "thread:subscribe", thread_id: threadId, observe: true }
+		: { type: "thread:subscribe", thread_id: threadId };
+}
+
 export class BoundClient {
 	private readonly baseUrl: string;
 	private ws: WebSocket | null = null;
 	private readonly wsUrl: string;
-	private readonly subscriptions = new Set<string>();
+	/** Subscribed threads; `true` marks a read-only observer subscription (#759). */
+	private readonly subscriptions = new Map<string, boolean>();
 	/** Latest server-derived in-flight count, retained for listeners that mount after subscribe. */
 	private readonly backgroundCounts = new Map<string, number>();
 	private clientTools: ToolDefinition[] = [];
@@ -474,9 +482,15 @@ export class BoundClient {
 		}
 	}
 
-	subscribe(threadId: string): void {
-		this.subscriptions.add(threadId);
-		this.sendWsMessage({ type: "thread:subscribe", thread_id: threadId });
+	/**
+	 * Subscribe to a thread's live frames. `observe` (#759) subscribes read-only:
+	 * the daemon never makes this connection the thread's tool session, so it
+	 * neither takes over nor evicts the session that runs the thread's tools.
+	 */
+	subscribe(threadId: string, options?: { observe?: boolean }): void {
+		const observe = options?.observe === true;
+		this.subscriptions.set(threadId, observe);
+		this.sendWsMessage(subscribeFrame(threadId, observe));
 	}
 
 	unsubscribe(threadId: string): void {
@@ -881,10 +895,8 @@ export class BoundClient {
 	}
 
 	private resendSubscriptions(): void {
-		if (this.subscriptions.size > 0) {
-			for (const threadId of this.subscriptions) {
-				this.sendWsMessage({ type: "thread:subscribe", thread_id: threadId });
-			}
+		for (const [threadId, observe] of this.subscriptions) {
+			this.sendWsMessage(subscribeFrame(threadId, observe));
 		}
 		// Daemon-owned terminal sessions (#613) survive the socket; reattach them.
 		for (const [sessionId, size] of this.terminalAttachments) {

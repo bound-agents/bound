@@ -159,6 +159,11 @@ export interface AppProps {
 	onActiveThreadChange?: (threadId: string | null) => void;
 	/** Override draft materialization deps (lock, session registry) for tests. */
 	materializeDeps?: Partial<MaterializeDeps>;
+	/**
+	 * Read-only observer session (`--observe`, #759): subscribes without ever
+	 * becoming the thread's tool session, and holds no thread lock.
+	 */
+	observe?: boolean;
 }
 
 /**
@@ -190,6 +195,7 @@ export function App({
 	onDaemonUpgraded,
 	onActiveThreadChange,
 	materializeDeps,
+	observe = false,
 }: AppProps): React.ReactElement {
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
@@ -333,6 +339,13 @@ export function App({
 			if (typeof data !== "object" || data === null) return;
 			const err = data as { code?: unknown; message?: unknown };
 			if (typeof err.code !== "string" || typeof err.message !== "string") return;
+			// #759: a result for a call the daemon already settled (cancelled, or
+			// re-delivered to another session). Nothing is left to pair or wait on,
+			// and no turn state changes, so it is not an operator-facing error.
+			if (err.code === "unknown_call_id") {
+				logger.warn("tool_result_unknown_call_id", { message: err.message });
+				return;
+			}
 			setIsProcessing(false);
 			dispatch({
 				type: "SET_BANNER",
@@ -344,7 +357,7 @@ export function App({
 		return () => {
 			client.off("error", handler);
 		};
-	}, [client]);
+	}, [client, logger]);
 
 	// #695: a newer boundless session with the same satellite ref attached to
 	// this thread, so the daemon dropped our subscription. Live status and tool
@@ -721,6 +734,7 @@ export function App({
 				injectContextFiles: contextFiles,
 				shell,
 				sandbox,
+				observe,
 			});
 
 			if (!result.ok || result.attachResult === null) {
@@ -899,6 +913,7 @@ export function App({
 			injectContextFiles: contextFiles,
 			shell,
 			sandbox,
+			observe,
 		}).finally(() => {
 			transitionInFlightRef.current = false;
 		});
@@ -931,6 +946,7 @@ export function App({
 		clearMessages,
 		shell,
 		sandbox,
+		observe,
 	]);
 
 	// Draft session (#541): create the thread on first send. Concurrent sends
@@ -995,6 +1011,15 @@ export function App({
 			// No thread, no send: drop the placeholder (the banner says why).
 			clearPendingUserMessage();
 			return;
+		}
+		// #759: an evicted session no longer hears this thread, so the daemon's
+		// echo of the send (which reconciles the placeholder) and the reply would
+		// never arrive. Sending from here takes the thread back first, the same
+		// recovery `/attach` performs.
+		if (evictedRef.current && threadId === state.threadId) {
+			evictedRef.current = false;
+			client.subscribe(threadId);
+			dispatch({ type: "DISMISS_BANNER" });
 		}
 		try {
 			await client.sendMessage(threadId, message, { modelId: state.model || undefined });
