@@ -4,10 +4,12 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
-import type { Logger, TypedEventEmitter } from "@bound/shared";
+import type { Logger, RelayKind, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { MCPClient } from "../../mcp-client.js";
+import { awaitPlatformRequestResponse } from "../../relay-await-helpers.js";
 import { RelayProcessor } from "../../relay-processor.js";
+import { routeRelayRequest } from "../../relay-router.js";
 import type { ToolContext } from "../../types.js";
 import { createLogsTool } from "../logs.js";
 
@@ -27,12 +29,12 @@ let db: Database;
 let localDir: string;
 let peerDir: string;
 
-function addHost(siteId: string, name: string): void {
+function addHost(siteId: string, name: string, version = "0"): void {
 	const now = new Date().toISOString();
 	db.run(
-		`INSERT INTO hosts (site_id, host_name, version, online_at, modified_at, work_spool_capable, deleted)
-		 VALUES (?, ?, '0', ?, ?, 1, 0)`,
-		[siteId, name, now, now],
+		`INSERT OR REPLACE INTO hosts (site_id, host_name, version, online_at, modified_at, work_spool_capable, deleted)
+		 VALUES (?, ?, ?, ?, ?, 1, 0)`,
+		[siteId, name, version, now, now],
 	);
 }
 
@@ -143,6 +145,74 @@ describe("logs tool", () => {
 			host: PEER,
 		});
 		expect(out).toStartWith("Error: log search on winbox failed: Timeout waiting");
+	});
+
+	it("fails fast against a peer whose release predates log_search, without relaying", async () => {
+		addHost(PEER, "winbox", "0.0.308");
+		const started = Date.now();
+		const out = await createLogsTool(ctx({ logSearchTimeoutMs: 5_000 })).execute({
+			pattern: "x",
+			host: "winbox",
+		});
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(out).toBe(
+			"Error: host winbox does not support log search (version 0.0.308; needs 0.0.309 or later); upgrade it",
+		);
+		expect((db.query("SELECT COUNT(*) AS n FROM durable_work").get() as { n: number }).n).toBe(0);
+	});
+
+	it("relays to a peer on a supporting or dev release", async () => {
+		for (const version of ["0.0.309", "v0.1.0", "dev"]) {
+			addHost(PEER, "winbox", version);
+			const out = await createLogsTool(ctx({ logSearchTimeoutMs: 50 })).execute({
+				pattern: "x",
+				host: "winbox",
+			});
+			// No peer processor runs, so a relayed request times out; the gate let it through.
+			expect(out).toStartWith("Error: log search on winbox failed: Timeout waiting");
+		}
+	});
+
+	it("reports a peer's unsupported-kind reply promptly instead of timing out", async () => {
+		const peer = new RelayProcessor(
+			db,
+			PEER,
+			new Map<string, MCPClient>(),
+			null,
+			logger,
+			eventBus(),
+		);
+		const handle = peer.start(10);
+		// The peer's registry lacks the kind: simulate with a kind no build knows.
+		const routed = routeRelayRequest(db, {
+			targetSiteId: PEER,
+			sourceSiteId: LOCAL,
+			kind: "future_kind" as RelayKind,
+			payload: "{}",
+			timeoutMs: 30_000,
+			topologyRole: "hub",
+		});
+		if (routed.path === "error") throw new Error(routed.reason);
+		const started = Date.now();
+		try {
+			await expect(
+				awaitPlatformRequestResponse({ db, siteId: LOCAL }, routed.id, {
+					deadline: Date.now() + 5_000,
+					targetSiteId: PEER,
+					pollIntervalMs: 10,
+				}),
+			).rejects.toThrow("host winbox does not support relay kind future_kind (version 0)");
+		} finally {
+			handle.stop();
+		}
+		expect(Date.now() - started).toBeLessThan(2_000);
+		const request = db
+			.query("SELECT claim_state, attempt_count, last_error FROM durable_work WHERE id = ?")
+			.get(routed.id) as { claim_state: string; attempt_count: number; last_error: string };
+		// Terminal on the first claim: no retry cycle.
+		expect(request.claim_state).toBe("dead_letter");
+		expect(request.attempt_count).toBe(1);
+		expect(request.last_error).toContain("does not support relay kind future_kind");
 	});
 
 	it("rejects invalid search parameters before routing", async () => {

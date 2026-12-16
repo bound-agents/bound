@@ -119,6 +119,7 @@ export {
 	claimAndConsumeDurableWorkByIds,
 	claimDurableWorkByIds,
 	claimLocalDurableWork,
+	claimLocalDurableWorkOutsideKinds,
 	consumePendingDispatchByIdempotencyKey,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	DURABLE_WORK_TRANSFER_STALE_MS,

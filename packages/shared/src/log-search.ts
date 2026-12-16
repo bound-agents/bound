@@ -17,6 +17,8 @@ export const LOG_SEARCH_MAX_PATTERN_CHARS = 1024;
 export const LOG_SEARCH_MAX_LINE_CHARS = 4000;
 /** Budget for all returned match text; older matches past it are omitted and counted. */
 export const LOG_SEARCH_MAX_OUTPUT_CHARS = 192 * 1024;
+/** First release whose relay processor serves `log_search`; older peers are rejected before relaying. */
+export const LOG_SEARCH_MIN_VERSION = "0.0.309";
 
 const LOG_FILE_RE = /^bound\.log(?:\.(\d+))?$/;
 const TIME_RE = /"time":(\d{10,})/;

@@ -246,6 +246,21 @@ export function findHostSiteIdByName(db: Database, hostName: string): { site_id:
 	);
 }
 
+/** Name and advertised release version of a live host row (relay capability gates, #745). */
+export function findHostNameAndVersionById(
+	db: Database,
+	siteId: string,
+): { host_name: string; version: string | null } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["host_name", "version"])
+			.where("site_id", "=", siteId)
+			.where("deleted", "=", 0),
+	);
+}
+
 /**
  * Every live host's raw `hosts.sync_crypto` advertisement (#430, #427), for
  * `boundctl sync-status` PSK/suite diagnostics. Membership only, never keys.

@@ -6,6 +6,7 @@ import {
 	acknowledgeToolResultForCall,
 	claimAndConsumeDurableWorkByIds,
 	claimLocalDurableWork,
+	claimLocalDurableWorkOutsideKinds,
 	claimPending,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	deadLetterClaimedDurableWork,
@@ -13,6 +14,7 @@ import {
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	findHostNameAndVersionById,
 	getClientToolCallStatus,
 	getMcpDisabledTools,
 	isMcpToolDisabled,
@@ -201,6 +203,14 @@ const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 
 const isControlLaneKind = (kind: string): boolean => CONTROL_LANE_KINDS.has(kind);
 const isMainLaneKind = (kind: string): boolean => !CONTROL_LANE_KINDS.has(kind);
+
+/**
+ * Every durable_work kind some consumer on this build claims. A pending row
+ * addressed to this host outside this set is a newer peer's request kind.
+ */
+const KNOWN_DURABLE_KINDS: readonly string[] = DURABLE_WORK_REGISTRY.map((r) => r.kind);
+/** Lane selector probe: only the main lane rejects unknown kinds. */
+const UNKNOWN_KIND_LANE_PROBE = "\u0000unknown-kind";
 
 /** Whether a `relay:inbox` wakeup names a request the relay consumer could claim. */
 function isRelayRequestWake(kind: string): boolean {
@@ -943,6 +953,63 @@ export class RelayProcessor {
 					);
 				}
 			}
+		}
+		if (includeKind(UNKNOWN_KIND_LANE_PROBE) && !this.remoteClaimsPaused) {
+			this.rejectUnsupportedDurableKinds();
+		}
+	}
+
+	/**
+	 * Answer every pending peer request whose kind this build does not know (#745).
+	 * A newer peer's relay kind would otherwise sit `pending` until its TTL while
+	 * the requester waits out its whole deadline. Each row gets a non-retriable
+	 * `unsupported_relay_kind` error naming this host and its version, and is
+	 * dead-lettered on its first claim, so it never enters a retry cycle.
+	 */
+	private rejectUnsupportedDurableKinds(): void {
+		for (;;) {
+			const claimed = claimLocalDurableWorkOutsideKinds(this.db, this.siteId, KNOWN_DURABLE_KINDS);
+			if (!claimed) return;
+			const self = findHostNameAndVersionById(this.db, this.siteId);
+			const message = `host ${self?.host_name ?? this.siteId} does not support relay kind ${claimed.kind} (version ${self?.version ?? "unknown"}); upgrade it`;
+			this.logger.warn("Rejecting unsupported durable relay kind", {
+				durableWorkId: claimed.id,
+				kind: claimed.kind,
+				sourceSite: claimed.source_site,
+			});
+			if (claimed.source_site) {
+				const errorResponse: ErrorPayload = {
+					error: message,
+					retriable: false,
+					code: "unsupported_relay_kind",
+				};
+				try {
+					this.writeResponse(
+						{
+							id: claimed.id,
+							source_site_id: claimed.source_site,
+							kind: claimed.kind as RelayInboxEntry["kind"],
+							ref_id: claimed.ref_id,
+							stream_id: claimed.stream_id,
+							idempotency_key: claimed.idempotency_key,
+							payload: claimed.payload,
+							expires_at: claimed.expires_at ?? claimed.created_at,
+							received_at: claimed.received_at ?? claimed.created_at,
+							processed: 0,
+							trace_context: claimed.trace_context,
+						},
+						"error",
+						JSON.stringify(errorResponse),
+					);
+				} catch (error) {
+					// An unaddressable requester still gets the row dead-lettered below.
+					this.logger.warn("Unsupported-kind reply could not be routed", {
+						durableWorkId: claimed.id,
+						error,
+					});
+				}
+			}
+			deadLetterClaimedDurableWork(this.db, claimed.id, claimed.claim_token ?? "", message);
 		}
 	}
 

@@ -70,6 +70,7 @@ A peer-targeted row can stall in `transferring` if `SPOOL_TRANSFER` leaves the h
 
 - **Validation failure (`InvalidDurableWorkRowError` — missing identity field or invalid/empty JSON payload):** Logged and skipped per entry without aborting the batch or closing the socket. Valid siblings insert and ack normally; the malformed entry goes unacknowledged and hits the sender's 3-attempt transfer cap.
 - **Local storage failure (SQLite I/O error, full disk, corruption, schema drift, closed DB):** Rethrown to the WebSocket server dispatch catch, which closes the connection with code `1011`.
+- **Unknown request kind (a newer peer's relay kind during a mixed-version rollout):** The row inserts normally. On each `main`-lane pass `RelayProcessor` claims pending rows addressed to this host whose `kind` is absent from `DURABLE_WORK_REGISTRY` (`claimLocalDurableWorkOutsideKinds`), answers each with a non-retriable `error` response (`code: "unsupported_relay_kind"`, naming this host and its `hosts.version`), and dead-letters it on the first claim. The requester's awaiter rejects immediately instead of waiting out its deadline, and the row never enters a retry cycle.
 
 ## `workspool` command
 

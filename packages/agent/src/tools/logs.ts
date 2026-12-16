@@ -1,12 +1,15 @@
 import {
+	findHostNameAndVersionById,
 	findHostSiteIdAndNameById,
 	findHostSiteIdByName,
 	listHostSiteIdAndName,
 } from "@bound/core";
 import {
+	compareSemver,
 	formatError,
 	LOG_SEARCH_DEFAULT_MAX_LINES,
 	LOG_SEARCH_MAX_LINES,
+	LOG_SEARCH_MIN_VERSION,
 	type LogSearchRequest,
 	type LogSearchResult,
 	logSearchRequestPayloadSchema,
@@ -72,6 +75,18 @@ function resolveHost(ctx: ToolContext, host: string | undefined): HostRef | stri
 		.map((h) => h.host_name)
 		.sort();
 	return `Error: unknown host "${host}"${known.length ? `; known hosts: ${known.join(", ")}` : ""}`;
+}
+
+/**
+ * Capability gate (#745): a peer whose advertised release predates
+ * {@link LOG_SEARCH_MIN_VERSION} has no `log_search` handler, so relaying would
+ * only wait out the deadline. Dev and unparseable versions pass through; such a
+ * peer answers an unknown kind with an explicit unsupported-kind error.
+ */
+function unsupportedPeerError(ctx: ToolContext, host: HostRef): string | null {
+	const version = findHostNameAndVersionById(ctx.db, host.site_id)?.version;
+	if (!version || compareSemver(version, LOG_SEARCH_MIN_VERSION) !== -1) return null;
+	return `Error: host ${host.host_name} does not support log search (version ${version}; needs ${LOG_SEARCH_MIN_VERSION} or later); upgrade it`;
 }
 
 async function relaySearch(
@@ -152,6 +167,10 @@ export function createLogsTool(ctx: ToolContext): RegisteredTool {
 			}
 			const target = resolveHost(ctx, host);
 			if (typeof target === "string") return target;
+			if (target.site_id !== ctx.siteId) {
+				const unsupported = unsupportedPeerError(ctx, target);
+				if (unsupported) return unsupported;
+			}
 			try {
 				const result =
 					target.site_id === ctx.siteId

@@ -435,7 +435,8 @@ export const errorPayloadSchema = z.object({
 	error: z.string(),
 	retriable: z.boolean(),
 	// Request-scoped rejection: neither the relay nor the calling loop should retry it.
-	code: z.literal("inference_modality_mismatch").optional(),
+	// `unsupported_relay_kind`: the target's build has no consumer for the request kind.
+	code: z.enum(["inference_modality_mismatch", "unsupported_relay_kind"]).optional(),
 	// True when the hub or originator can attest that the target tool DEFINITELY
 	// did not execute (e.g. hub fast-fail because target spoke was offline). The
 	// agent loop uses this to retry safely regardless of tool idempotency.

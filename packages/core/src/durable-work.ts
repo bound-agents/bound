@@ -235,6 +235,58 @@ export function claimLocalDurableWork(
 }
 
 /**
+ * Claim one pending row addressed to `targetSiteId` whose kind is NOT in
+ * `knownKinds` — a request kind this build has no consumer for (a newer peer's
+ * relay kind during a mixed-version rollout). The caller answers it with an
+ * explicit unsupported-kind error and dead-letters it, so the requester fails
+ * fast instead of waiting out its deadline on a row nobody will ever claim.
+ */
+export function claimLocalDurableWorkOutsideKinds(
+	db: Database,
+	targetSiteId: string,
+	knownKinds: readonly string[],
+): DurableWorkRow | null {
+	return instrument("claim", "unknown", () => {
+		db.exec("BEGIN IMMEDIATE");
+		try {
+			const placeholders = knownKinds.map(() => "?").join(", ");
+			const row = db
+				.query(
+					`SELECT * FROM durable_work WHERE target_site_id = ? AND claim_state = 'pending'${
+						knownKinds.length > 0 ? ` AND kind NOT IN (${placeholders})` : ""
+					} ORDER BY created_at LIMIT 1`,
+				)
+				.get(targetSiteId, ...knownKinds) as DurableWorkRow | null;
+			if (!row) {
+				db.exec("COMMIT");
+				return null;
+			}
+			const token = randomUUID();
+			const now = new Date().toISOString();
+			db.run(
+				`UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'`,
+				[token, now, row.id],
+			);
+			db.exec("COMMIT");
+			return {
+				...row,
+				claim_state: "processing",
+				claim_token: token,
+				claimed_at: now,
+				attempt_count: row.attempt_count + 1,
+			};
+		} catch (error) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				/* original error wins */
+			}
+			throw error;
+		}
+	});
+}
+
+/**
  * Claim a specific set of pending rows by id under one BEGIN IMMEDIATE, minting
  * a fresh per-row token so each claimed generation is independently fenced —
  * the same ownership discipline as {@link claimLocalDurableWork}, but for a
