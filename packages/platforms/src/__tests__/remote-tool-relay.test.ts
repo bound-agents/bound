@@ -269,7 +269,7 @@ describe("PlatformMcpRegistry: remote tool relay (Option 2)", () => {
 		expect(statuses[0]?.message).toBe("tools/list remote error after 2 attempts: unknown error");
 	});
 
-	it("coalesces concurrent discovery triggers into one in-flight pass plus one trailing pass", async () => {
+	it("coalesces discovery triggers: early joiners share the pass, late ones one trailing pass", async () => {
 		seedRemoteHost("remote-A", ["discord"]);
 		let calls = 0;
 		let release: () => void = () => {};
@@ -283,18 +283,20 @@ describe("PlatformMcpRegistry: remote tool relay (Option 2)", () => {
 		});
 
 		const first = registry.discoverRemoteTools();
-		const joined = [
-			registry.discoverRemoteTools(),
-			registry.discoverRemoteTools(),
-			registry.discoverRemoteTools(),
-		];
-		release();
-		await Promise.all([first, ...joined]);
-
-		// One pass for the first trigger, one trailing pass for the three that
-		// arrived mid-flight — not four.
-		expect(calls).toBe(2);
+		const joined = [registry.discoverRemoteTools(), registry.discoverRemoteTools()];
 		for (const p of joined) expect(p).toBe(first);
+		await new Promise((r) => setTimeout(r, 5));
+		expect(calls).toBe(1);
+
+		// The first pass's request is on the wire: later triggers share one trailing pass.
+		const late = [registry.discoverRemoteTools(), registry.discoverRemoteTools()];
+		expect(late[1]).toBe(late[0] as Promise<void>);
+		expect(late[0]).not.toBe(first);
+		release();
+		await Promise.all([first, ...joined, ...late]);
+
+		// One pass for the early triggers, one trailing pass for the late ones — not five.
+		expect(calls).toBe(2);
 	});
 
 	it("startRemoteToolRefresh discovers eagerly, on connector:handle_synced, and every 15 minutes", async () => {

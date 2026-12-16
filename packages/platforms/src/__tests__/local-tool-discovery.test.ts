@@ -99,6 +99,25 @@ function gateListTools(entry: PlatformServerEntry) {
 	return { state, gates, releaseAll };
 }
 
+/** Delay every `tools/list` on the entry by `ms`, counting calls (a fake slow server). */
+function delayListTools(entry: PlatformServerEntry, ms: number) {
+	const original = entry.client.listTools.bind(entry.client);
+	const state = { calls: 0 };
+	entry.client.listTools = (async (...args: Parameters<typeof original>) => {
+		state.calls++;
+		await new Promise((r) => setTimeout(r, ms));
+		return original(...args);
+	}) as typeof entry.client.listTools;
+	return state;
+}
+
+function percentile(values: number[], p: number): number {
+	const sorted = [...values].sort((a, b) => a - b);
+	return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] ?? 0;
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
 type RefreshFn = (entry: PlatformServerEntry, reason: LocalToolRefreshReason) => Promise<void>;
 function refresh(registry: PlatformMcpRegistry): RefreshFn {
 	const fn = (registry as unknown as { refreshServerTools: RefreshFn }).refreshServerTools;
@@ -108,7 +127,7 @@ function refresh(registry: PlatformMcpRegistry): RefreshFn {
 describe("PlatformMcpRegistry local tool discovery (#574)", () => {
 	afterEach(() => setPlatformTelemetry());
 
-	it("coalesces concurrent refreshes into one in-flight pass plus one trailing pass", async () => {
+	it("serves triggers that arrive before tools/list is sent from that one pass", async () => {
 		const registry = makeRegistry();
 		try {
 			const entry = await registry.registerServer("burst", toolServer("alpha"));
@@ -122,22 +141,158 @@ describe("PlatformMcpRegistry local tool discovery (#574)", () => {
 			await gate.releaseAll();
 			await Promise.all([first, ...joiners]);
 
-			expect(gate.state.calls).toBe(2);
+			expect(gate.state.calls).toBe(1);
 			const discovery = spans.filter((s) => s.name === "platform.mcp.tool-discovery");
-			expect(discovery).toHaveLength(2);
+			expect(discovery).toHaveLength(1);
 			expect(discovery[0]?.attributes["discovery.reason"]).toBe("list_changed");
 			expect(discovery[0]?.attributes["server.category"]).toBe("local");
 			expect(discovery[0]?.attributes["discovery.pass"]).toBe(0);
-			expect(discovery[1]?.attributes["discovery.pass"]).toBe(1);
-			expect(discovery[1]?.attributes["discovery.coalesced"]).toBe(4);
-			expect(discovery[1]?.attributes["discovery.outcome"]).toBe("success");
+			expect(discovery[0]?.attributes["discovery.coalesced"]).toBe(4);
+			expect(discovery[0]?.attributes["discovery.outcome"]).toBe("success");
 
 			// The flight is gone once settled: the next trigger starts fresh.
 			const next = run(entry, "list_changed");
 			expect(next).not.toBe(first);
 			await gate.releaseAll();
 			await next;
-			expect(gate.state.calls).toBe(3);
+			expect(gate.state.calls).toBe(2);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("sends late triggers to one trailing pass without delaying early joiners", async () => {
+		const registry = makeRegistry();
+		try {
+			const entry = await registry.registerServer("late", toolServer("alpha"));
+			const spans = recordTelemetry();
+			const gate = gateListTools(entry);
+			const run = refresh(registry);
+
+			const early = [run(entry, "list_changed"), run(entry, "list_changed")];
+			await tick();
+			expect(gate.state.calls).toBe(1);
+
+			// tools/list is on the wire: these triggers need a pass sent after them.
+			const late = [1, 2, 3].map(() => run(entry, "list_changed"));
+			for (const p of late) expect(p).toBe(late[0] as Promise<void>);
+			expect(late[0]).not.toBe(early[0]);
+
+			let earlyDone = false;
+			let lateDone = false;
+			void Promise.all(early).then(() => {
+				earlyDone = true;
+			});
+			void Promise.all(late).then(() => {
+				lateDone = true;
+			});
+
+			for (const g of gate.gates.splice(0)) g.resolve();
+			await tick();
+			expect(earlyDone).toBe(true);
+			expect(lateDone).toBe(false);
+			expect(gate.state.calls).toBe(2);
+
+			await gate.releaseAll();
+			await Promise.all(late);
+			expect(gate.state.calls).toBe(2);
+			const discovery = spans.filter((s) => s.name === "platform.mcp.tool-discovery");
+			expect(discovery.map((s) => s.attributes["discovery.pass"])).toEqual([0, 1]);
+			expect(discovery.map((s) => s.attributes["discovery.coalesced"])).toEqual([1, 2]);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("cuts discovery rounds without raising per-trigger latency under concurrent bursts", async () => {
+		const DELAY_MS = 100;
+		const N = 10;
+		const BURSTS = 3;
+		const registry = makeRegistry();
+		try {
+			const entry = await registry.registerServer("bench", toolServer("alpha"));
+			const server = delayListTools(entry, DELAY_MS);
+			const run = refresh(registry);
+			const latencies: number[] = [];
+			for (let burst = 0; burst < BURSTS; burst++) {
+				await Promise.all(
+					Array.from({ length: N }, async () => {
+						const startedAt = performance.now();
+						await run(entry, "list_changed");
+						latencies.push(performance.now() - startedAt);
+					}),
+				);
+			}
+
+			// One tools/list per burst instead of one per trigger (N * BURSTS).
+			expect(server.calls).toBe(BURSTS);
+			// Every trigger is answered by the single pass it joined: about one
+			// server delay, not two sequential passes.
+			expect(percentile(latencies, 50)).toBeLessThan(DELAY_MS * 1.5);
+			expect(percentile(latencies, 95)).toBeLessThan(DELAY_MS * 1.5);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("runs the trailing pass after a failed pass and publishes its result", async () => {
+		const registry = makeRegistry();
+		try {
+			const server = toolServer("alpha");
+			const entry = await registry.registerServer("flaky-trailing", server);
+			const gate = gateListTools(entry);
+			const run = refresh(registry);
+
+			gate.state.failNext = true;
+			const failing = run(entry, "list_changed");
+			await tick();
+			server.registerTool("beta", { description: "beta" }, async () => ({
+				content: [{ type: "text", text: "beta" }],
+			}));
+			const trailing = run(entry, "list_changed");
+			await gate.releaseAll();
+			await expect(failing).resolves.toBeUndefined();
+			await trailing;
+			expect(gate.state.calls).toBe(2);
+			expect([...registry.getToolsForServer("flaky-trailing").keys()].sort()).toEqual([
+				"alpha",
+				"beta",
+			]);
+		} finally {
+			await registry.shutdown();
+		}
+	});
+
+	it("skips a superseded generation's trailing pass and its late triggers", async () => {
+		const registry = makeRegistry();
+		try {
+			const oldEntry = await registry.registerServer("regen", toolServer("old_tool"));
+			const gate = gateListTools(oldEntry);
+			const run = refresh(registry);
+			const inFlight = run(oldEntry, "list_changed");
+			await tick();
+			const trailing = run(oldEntry, "list_changed");
+			expect(gate.state.calls).toBe(1);
+
+			await registry.unregisterServer("regen");
+			const newEntry = await registry.registerServer("regen", toolServer("new_tool"));
+			const newGate = gateListTools(newEntry);
+
+			for (const g of gate.gates.splice(0)) g.resolve();
+			await Promise.all([inFlight.catch(() => {}), trailing]);
+			// The old generation's trailing pass never issued tools/list.
+			expect(gate.state.calls).toBe(1);
+
+			// A trigger from the superseded connection starts nothing.
+			await run(oldEntry, "list_changed");
+			expect(gate.state.calls).toBe(1);
+
+			// The new generation still refreshes on its own flight.
+			const fresh = run(newEntry, "list_changed");
+			await newGate.releaseAll();
+			await fresh;
+			expect(newGate.state.calls).toBe(1);
+			expect([...registry.getToolsForServer("regen").keys()]).toEqual(["new_tool"]);
 		} finally {
 			await registry.shutdown();
 		}

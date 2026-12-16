@@ -180,16 +180,79 @@ export interface PlatformServerEntry {
 /** Why a local `tools/list` refresh ran; recorded on the discovery span. */
 export type LocalToolRefreshReason = "register" | "list_changed";
 
-/** One in-flight local discovery per server+generation; concurrent triggers join it. */
-interface LocalDiscoveryFlight {
-	generation: number;
-	promise: Promise<void>;
-	/** Set when a trigger arrives mid-pass, forcing one trailing pass. */
-	rerun: boolean;
-	/** Reasons accumulated for the next pass. */
-	reasons: Set<LocalToolRefreshReason>;
-	/** Triggers absorbed by this flight beyond the one that started it. */
+interface RefreshPassInfo {
+	/** Reasons of every trigger this pass serves, sorted and comma-joined. */
+	reasons: string;
+	/** Position in the chain of back-to-back passes; 0 for a pass started from idle. */
+	pass: number;
+	/** Triggers served by this pass beyond the one that opened it. */
 	coalesced: number;
+}
+
+interface RefreshPass {
+	promise: Promise<void>;
+	/** Set when the pass begins its request; later triggers need a newer pass. */
+	started: boolean;
+	reasons: Set<string>;
+	coalesced: number;
+	index: number;
+}
+
+/**
+ * Coalesces refresh triggers without making any trigger wait longer than the
+ * first pass that starts after it (#574). A trigger joins the open pass: the
+ * active pass while it has not started its request yet, else the single queued
+ * pass that starts when the active one settles. A pass that has issued its
+ * request cannot reflect state that changed after it, so later triggers queue
+ * a trailing pass, but triggers the active pass already serves resolve with it
+ * and never wait for the trailing pass. A pass opened from idle starts one
+ * microtask later, so a synchronous burst of triggers shares it.
+ */
+class RefreshCoalescer {
+	private active: RefreshPass | null = null;
+	private queued: RefreshPass | null = null;
+
+	constructor(
+		private readonly run: (info: RefreshPassInfo) => Promise<void>,
+		private readonly onIdle: () => void = () => {},
+	) {}
+
+	trigger(reason: string): Promise<void> {
+		const open = this.queued ?? (this.active && !this.active.started ? this.active : null);
+		if (open) {
+			open.reasons.add(reason);
+			open.coalesced++;
+			return open.promise;
+		}
+		const previous = this.active;
+		const pass: RefreshPass = {
+			promise: Promise.resolve(),
+			started: false,
+			reasons: new Set([reason]),
+			coalesced: 0,
+			index: previous ? previous.index + 1 : 0,
+		};
+		pass.promise = (async () => {
+			if (previous) await previous.promise.catch(() => {});
+			else await null;
+			if (this.queued === pass) this.queued = null;
+			this.active = pass;
+			pass.started = true;
+			try {
+				await this.run({
+					reasons: [...pass.reasons].sort().join(","),
+					pass: pass.index,
+					coalesced: pass.coalesced,
+				});
+			} finally {
+				if (this.active === pass) this.active = null;
+				if (!this.active && !this.queued) this.onIdle();
+			}
+		})();
+		if (previous) this.queued = pass;
+		else this.active = pass;
+		return pass.promise;
+	}
 }
 
 /**
@@ -410,16 +473,14 @@ export class PlatformMcpRegistry {
 	// getReadOnlyPlatformTools() / getAllPlatformTools().
 	private remoteTools = new Map<string, Map<string, PlatformRegisteredTool>>(); // serverName → toolName → PlatformRegisteredTool
 	private remotePlatformRequest: RemotePlatformRequest | null = null;
-	/** In-flight remote discovery pass; concurrent callers join it (see discoverRemoteTools). */
-	private remoteDiscovery: Promise<void> | null = null;
-	/** Set when a trigger arrives mid-pass, forcing one trailing pass over fresher state. */
-	private remoteDiscoveryRerun = false;
+	/** Coalesces remote discovery triggers (see discoverRemoteTools). */
+	private remoteDiscovery = new RefreshCoalescer(() => this.runRemoteDiscovery());
 	/** Monotonic registration counter feeding {@link PlatformServerEntry.toolGeneration}. */
 	private toolGenerationSeq = 0;
 	/** Current tool generation per registered server name. */
 	private toolGenerations = new Map<string, number>();
-	/** In-flight local `tools/list` discovery per server name (#574). */
-	private localDiscovery = new Map<string, LocalDiscoveryFlight>();
+	/** Local `tools/list` refresh coalescer per `<server>#<generation>` (#574). */
+	private localDiscovery = new Map<string, RefreshCoalescer>();
 	private deps: PlatformMcpRegistryDeps;
 	private readonly pollIntervalSeconds: number;
 	/** `status:forward` listener; installed with the first server, removed on shutdown. */
@@ -441,50 +502,36 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Single-flight local tool refresh (#574). A trigger while a pass for the
-	 * same server generation is in flight joins it and schedules at most one
-	 * trailing pass, so a burst of `list_changed` notifications costs two
-	 * `tools/list` rounds, not one per notification. A newer generation
-	 * (reconnect) starts its own flight; the older flight's results are
-	 * discarded at publish time. The flight is dropped when it settles, so a
-	 * failed refresh never blocks the next trigger.
+	 * Coalesced local tool refresh (#574), one {@link RefreshCoalescer} per
+	 * server generation. Triggers that arrive before a pass sends `tools/list`
+	 * resolve with that pass; triggers after it share one trailing pass, so a
+	 * burst of `list_changed` notifications costs at most two rounds and no
+	 * trigger waits past the first pass sent after it. A newer generation
+	 * (reconnect) gets its own coalescer; a superseded generation's triggers and
+	 * trailing passes issue nothing, and its in-flight result is discarded at
+	 * publish time. Passes never throw, so a failed refresh never blocks the next.
 	 */
 	private refreshServerTools(
 		entry: PlatformServerEntry,
 		reason: LocalToolRefreshReason,
 	): Promise<void> {
-		const generation = entry.toolGeneration ?? 0;
-		const existing = this.localDiscovery.get(entry.name);
-		if (existing && existing.generation === generation) {
-			existing.rerun = true;
-			existing.reasons.add(reason);
-			existing.coalesced++;
-			return existing.promise;
+		if (!this.isCurrentToolGeneration(entry)) return Promise.resolve();
+		const key = `${entry.name}#${entry.toolGeneration ?? 0}`;
+		let coalescer = this.localDiscovery.get(key);
+		if (!coalescer) {
+			const created: RefreshCoalescer = new RefreshCoalescer(
+				async (info) => {
+					if (!this.isCurrentToolGeneration(entry)) return;
+					await this.discoverTools(entry, info);
+				},
+				() => {
+					if (this.localDiscovery.get(key) === created) this.localDiscovery.delete(key);
+				},
+			);
+			coalescer = created;
+			this.localDiscovery.set(key, coalescer);
 		}
-		const flight: LocalDiscoveryFlight = {
-			generation,
-			promise: Promise.resolve(),
-			rerun: false,
-			reasons: new Set([reason]),
-			coalesced: 0,
-		};
-		flight.promise = (async () => {
-			try {
-				let pass = 0;
-				do {
-					const reasons = [...flight.reasons].sort().join(",");
-					flight.reasons.clear();
-					flight.rerun = false;
-					const coalesced = flight.coalesced;
-					flight.coalesced = 0;
-					await this.discoverTools(entry, { reasons, pass: pass++, coalesced });
-				} while (flight.rerun && this.isCurrentToolGeneration(entry));
-			} finally {
-				if (this.localDiscovery.get(entry.name) === flight) this.localDiscovery.delete(entry.name);
-			}
-		})();
-		this.localDiscovery.set(entry.name, flight);
-		return flight.promise;
+		return coalescer.trigger(reason);
 	}
 
 	private isCurrentToolGeneration(entry: PlatformServerEntry): boolean {
@@ -983,27 +1030,14 @@ export class PlatformMcpRegistry {
 	 * No-op when `setRemotePlatformRequest()` has not been called yet, so
 	 * tests/single-host setups without a relay proxy stay quiet.
 	 *
-	 * Concurrent triggers coalesce: a call while a pass is in flight joins it and
-	 * schedules at most one trailing pass, so a burst of `connector:handle_synced`
-	 * events costs two relay rounds per server, not one per event.
+	 * Concurrent triggers coalesce through a {@link RefreshCoalescer}: a trigger
+	 * before the active pass starts joins it; triggers after it share one
+	 * trailing pass, so a burst of `connector:handle_synced` events costs at
+	 * most two relay rounds per server, and no trigger waits past the first pass
+	 * that starts after it.
 	 */
 	discoverRemoteTools(): Promise<void> {
-		if (this.remoteDiscovery) {
-			this.remoteDiscoveryRerun = true;
-			return this.remoteDiscovery;
-		}
-		const run = (async () => {
-			try {
-				do {
-					this.remoteDiscoveryRerun = false;
-					await this.runRemoteDiscovery();
-				} while (this.remoteDiscoveryRerun);
-			} finally {
-				this.remoteDiscovery = null;
-			}
-		})();
-		this.remoteDiscovery = run;
-		return run;
+		return this.remoteDiscovery.trigger("remote");
 	}
 
 	/**
