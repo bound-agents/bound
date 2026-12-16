@@ -20,9 +20,12 @@
  * that crosses into tool execution.
  *
  * SESSION-SCOPED. State lives in this process's memory keyed by thread ID. It
- * is never persisted: it resets when boundless restarts, `/attach` to a
- * different thread sees that thread's override (default none), and `/clear` (a
- * new thread) starts with none.
+ * is never persisted or rehydrated: it resets when boundless restarts (including
+ * the automatic re-exec after a daemon upgrade), `/attach` to a different thread
+ * sees that thread's override (default none), and `/clear` (a new thread)
+ * starts with none. The `onChange` listener lets the client record a reset
+ * MARKER (./sandbox-override-marker) so the next session warns that an
+ * override was dropped (#763); the marker never restores the override.
  *
  * Pure config math (SDK-free, like `./sandbox-policy`) so it loads and tests on
  * every platform.
@@ -94,8 +97,18 @@ export type AddWritablePathResult = { ok: true; value: string } | { ok: false; e
  * client process; mutated ONLY by the TUI `/sandbox` dispatch. The bash tool
  * sees this store solely through {@link resolverFor}, which exposes no mutation.
  */
+export interface SandboxOverrideStoreOptions {
+	/** Called after every mutation with the thread's new override (`undefined`: default). */
+	onChange?: (threadId: string, override: SandboxOverride | undefined) => void;
+}
+
 export class SandboxOverrideStore {
 	private readonly overrides = new Map<string, SandboxOverride>();
+	private readonly onChange: SandboxOverrideStoreOptions["onChange"];
+
+	constructor(options: SandboxOverrideStoreOptions = {}) {
+		this.onChange = options.onChange;
+	}
 
 	/** The thread's override, or `undefined` for the configured default. */
 	get(threadId: string): SandboxOverride | undefined {
@@ -105,11 +118,13 @@ export class SandboxOverrideStore {
 	/** Replace the thread's override wholesale (operator-only caller). */
 	set(threadId: string, override: SandboxOverride): void {
 		this.overrides.set(threadId, override);
+		this.onChange?.(threadId, override);
 	}
 
 	/** Return the thread to the configured default by dropping any override. */
 	clear(threadId: string): void {
 		this.overrides.delete(threadId);
+		this.onChange?.(threadId, undefined);
 	}
 
 	/**
@@ -142,7 +157,9 @@ export class SandboxOverrideStore {
 		const existing = this.overrides.get(threadId);
 		const basePaths = existing?.mode === "allow" ? existing.writablePaths : [];
 		const writablePaths = basePaths.includes(resolved) ? basePaths : [...basePaths, resolved];
-		this.overrides.set(threadId, { mode: "allow", writablePaths });
+		const next: SandboxOverride = { mode: "allow", writablePaths };
+		this.overrides.set(threadId, next);
+		this.onChange?.(threadId, next);
 		return { ok: true, value: resolved };
 	}
 

@@ -146,7 +146,7 @@ The sandbox default comes from the `sandbox` key in `~/.bound/less/config.json`.
 - `/sandbox allow <path>` keeps the sandbox on and grants one more writable path for this thread, for shell commands and the file tools alike. Repeat to add several. The path must exist.
 - `/sandbox on` clears the override and returns to the configured default.
 
-The override applies only to the current thread and lasts until a thread switch, `/clear`, or a restart of `boundless`. The status line marks a thread whose sandbox is off or loosened.
+The override applies only to the current thread and lasts until a thread switch, `/clear`, or a restart of `boundless`, including the automatic restart after a daemon upgrade. It is never restored on restart. When `boundless` starts on a thread whose previous session had an override, a banner says it was reset and gives the command to set it again. The status line marks a thread whose sandbox is off or loosened.
 
 The override is reachable only from `/sandbox` typed in the client. The agent cannot change its own confinement.
 

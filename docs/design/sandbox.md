@@ -226,7 +226,9 @@ Setting `sandbox: false` (or `sandbox.enabled: false`) disables both OS shell sa
 - `/sandbox off` maps the thread to `DISABLED_SANDBOX` (disabling shell confinement, `.git` protection, and `strict`/`denyRead` guards for that thread).
 - `/sandbox on` clears the thread's entry, restoring the configured default.
 
-The model cannot reach this store: `/sandbox` is parsed exclusively from local TUI input (never exposed as a tool, tool argument, or ACP method), and tool execution receives only `store.resolverFor(threadId)` — a read-only `(base) => effective` closure pinned to that thread. Overrides vanish on `/clear` or client restart and surface in a persistent HUD badge while active.
+The model cannot reach this store: `/sandbox` is parsed exclusively from local TUI input (never exposed as a tool, tool argument, or ACP method), and tool execution receives only `store.resolverFor(threadId)` — a read-only `(base) => effective` closure pinned to that thread. Overrides vanish on `/clear` or client restart (including the `UpgradeReexecGate` re-exec) and surface in a persistent HUD badge while active.
+
+Overrides are never rehydrated, since widening confinement across a restart would weaken the boundary (#532). Instead, the store's `onChange` listener writes a per-thread reset marker (`<configDir>/sandbox-overrides/<threadId>.json`, `packages/less/src/tools/sandbox-override-marker.ts`), and `/sandbox on` removes it. The next non-observer session on that thread consumes the marker once and shows an info banner naming the dropped override (#763). The marker only feeds that notice and never reaches the effective config.
 
 ### The Windows backend
 

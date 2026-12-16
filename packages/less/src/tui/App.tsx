@@ -24,6 +24,11 @@ import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { checkLowboxAvailable } from "../tools/lowbox-runtime";
 import { checkSandboxAvailable } from "../tools/sandbox";
 import { SandboxOverrideStore } from "../tools/sandbox-override";
+import {
+	recordSandboxOverride,
+	resetSandboxOverrideNotice,
+	takeResetSandboxOverride,
+} from "../tools/sandbox-override-marker";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import type { ToolHandler } from "../tools/types";
@@ -200,7 +205,14 @@ export function App({
 	// Callers that don't wire the store (tests, embedded renders) get a private
 	// session-scoped one, so `/sandbox` still works and the tool path still reads
 	// through a resolver.
-	const [fallbackSandboxOverrides] = useState(() => new SandboxOverrideStore());
+	const [fallbackSandboxOverrides] = useState(
+		() =>
+			new SandboxOverrideStore(
+				observe
+					? {}
+					: { onChange: (id, override) => recordSandboxOverride(configDir, id, override) },
+			),
+	);
 	const sandboxOverrides = providedSandboxOverrides ?? fallbackSandboxOverrides;
 	const [state, dispatch] = useReducer(appReducer, {
 		view: "chat",
@@ -427,6 +439,23 @@ export function App({
 	useEffect(() => {
 		onActiveThreadChange?.(state.threadId);
 	}, [onActiveThreadChange, state.threadId]);
+	// #763: the `/sandbox` override is session-scoped and is never rehydrated.
+	// When a previous session left one active on this thread (a restart, or the
+	// re-exec after a daemon upgrade), say it was reset instead of silently
+	// running sandboxed again. An observer leaves the marker for the tool session.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: fires per thread; the store and observe flag are fixed for the session
+	useEffect(() => {
+		const threadId = state.threadId;
+		if (observe || threadId === null || sandboxOverrides.get(threadId)) return;
+		const reset = takeResetSandboxOverride(configDir, threadId);
+		if (reset) {
+			dispatch({
+				type: "SET_BANNER",
+				message: resetSandboxOverrideNotice(reset),
+				bannerType: "info",
+			});
+		}
+	}, [state.threadId]);
 	useEffect(() => {
 		if (!client) return;
 		const handler = (data: unknown) => {

@@ -148,6 +148,29 @@ describe("SandboxOverrideStore — per-thread, session-scoped", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("reports every mutation to the onChange listener with the thread's new override", () => {
+		const dir = mkdtempSync(join(tmpdir(), "sbo-change-"));
+		try {
+			const seen: [string, SandboxOverride | undefined][] = [];
+			const store = new SandboxOverrideStore({
+				onChange: (threadId, override) => seen.push([threadId, override]),
+			});
+			store.set("thread-a", { mode: "off" });
+			const added = store.addWritablePath("thread-a", dir);
+			store.addWritablePath("thread-a", join(dir, "missing"));
+			store.clear("thread-a");
+			expect(seen.map(([id]) => id)).toEqual(["thread-a", "thread-a", "thread-a"]);
+			expect(seen[0]?.[1]).toEqual({ mode: "off" });
+			expect(seen[1]?.[1]).toEqual({
+				mode: "allow",
+				writablePaths: [added.ok ? added.value : ""],
+			});
+			expect(seen[2]?.[1]).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("describeSandboxOverride — HUD / notice phrasing", () => {

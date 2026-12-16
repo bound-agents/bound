@@ -55,6 +55,7 @@ import { configureLessTelemetryFromOpenTelemetry } from "./telemetry";
 import { setupSandbox, uninstallSandboxSetup } from "./tools/lowbox-setup";
 import { buildToolSet, keepToolSetInSync } from "./tools/registry";
 import { SandboxOverrideStore } from "./tools/sandbox-override";
+import { recordSandboxOverride } from "./tools/sandbox-override-marker";
 import { resolveSandboxConfig } from "./tools/sandbox-policy";
 import { type ResolvedShell, resolveShell } from "./tools/shell";
 import { App } from "./tui/App";
@@ -609,8 +610,14 @@ async function main(): Promise<void> {
 		// Per-thread sandbox override store (the `/sandbox` TUI command). Session-
 		// scoped, in-process, operator-only — see sandbox-override.ts. Created once
 		// per boundless session and shared by the tool-call hook (read-only resolver)
-		// and the ChatView `/sandbox` dispatch (mutator).
-		const sandboxOverrides = new SandboxOverrideStore();
+		// and the ChatView `/sandbox` dispatch (mutator). Each change records a
+		// reset marker so the next session on the thread says the override was
+		// dropped (#763); an observer never records one.
+		const sandboxOverrides = new SandboxOverrideStore(
+			observe
+				? {}
+				: { onChange: (id, override) => recordSandboxOverride(configDir, id, override) },
+		);
 
 		// Ink requires raw-mode stdin — without a TTY it throws "Raw mode is
 		// not supported", and the error path inside Ink has a race condition
