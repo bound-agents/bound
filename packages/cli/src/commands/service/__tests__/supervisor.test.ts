@@ -13,8 +13,13 @@ import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import { writeServiceEnvFile } from "../env-file";
-import { RESTART_EXIT_CODE } from "../exit-codes";
 import {
+	RESTART_EXIT_CODE,
+	SERVICE_RELAUNCH_ENV,
+	SUPERVISOR_RELAUNCH_EXIT_CODE,
+} from "../exit-codes";
+import {
+	daemonRestartFile,
 	daemonStopFile,
 	resolveServicePaths,
 	type ServicePaths,
@@ -146,6 +151,11 @@ describe("daemonArgv / signalExitCode", () => {
 		]);
 		expect(supervisorCapabilities("darwin")).toEqual(["env-reread", "reexec"]);
 		expect(supervisorCapabilities("win32")).toEqual(["env-reread"]);
+		// #764: only under a bound-service.exe that relaunches the supervisor.
+		expect(supervisorCapabilities("win32", { [SERVICE_RELAUNCH_ENV]: "1" })).toEqual([
+			"env-reread",
+			"reexec",
+		]);
 	});
 });
 
@@ -213,23 +223,121 @@ describe("runSupervisor re-exec (#751)", () => {
 		30_000,
 	);
 
-	it("ignores supervisor.reexec on Windows and advertises no reexec there", async () => {
-		const { spawn } = scriptedSpawn([0]);
-		const execs: string[] = [];
-		const code = await runSupervisor(
+	it("ignores supervisor.reexec on Windows under a helper that cannot relaunch it", async () => {
+		let release: (code: number) => void = () => {};
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 7171,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: () => {},
+		});
+		let tick: (() => void) | null = null;
+		const written: string[] = [];
+		const run = runSupervisor(
 			paths,
 			baseDeps({
 				spawn,
 				platform: "win32",
-				poll: () => () => {},
+				poll: (fn) => {
+					tick = fn;
+					return () => {};
+				},
+				writeFile: (path) => written.push(path),
+			}),
+		);
+		await waitFor(() => tick !== null && readSupervisorState(paths.stateFile)?.childPid === 7171);
+		expect(supervisorCan(readSupervisorState(paths.stateFile), "reexec")).toBe(false);
+		writeFileSync(supervisorReexecFile(paths.dataDir), "");
+		(tick as unknown as () => void)();
+		expect(written).toEqual([]);
+		release(0);
+		expect(await run).toBe(0);
+	});
+
+	it("on Windows under a relaunching helper, drains through daemon.restart and exits with the relaunch code (#764)", async () => {
+		let release: (code: number) => void = () => {};
+		const killed: string[] = [];
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 8181,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: (sig) => killed.push(String(sig)),
+		});
+		let tick: (() => void) | null = null;
+		const written: Array<[string, string]> = [];
+		const execs: string[] = [];
+		const run = runSupervisor(
+			paths,
+			baseDeps({
+				spawn,
+				platform: "win32",
+				processEnv: { PATH: process.env.PATH, [SERVICE_RELAUNCH_ENV]: "1" },
+				poll: (fn) => {
+					tick = fn;
+					return () => {};
+				},
+				writeFile: (path, text) => {
+					written.push([path, text]);
+					// The daemon drains and exits with the restart code.
+					release(RESTART_EXIT_CODE);
+				},
 				execve: (file) => {
 					execs.push(file);
 				},
 			}),
 		);
-		expect(code).toBe(0);
+		await waitFor(() => tick !== null && readSupervisorState(paths.stateFile)?.childPid === 8181);
+		expect(supervisorCan(readSupervisorState(paths.stateFile), "reexec")).toBe(true);
+		writeFileSync(supervisorReexecFile(paths.dataDir), "");
+		(tick as unknown as () => void)();
+		expect(await run).toBe(SUPERVISOR_RELAUNCH_EXIT_CODE);
+		expect(written).toEqual([[daemonRestartFile(paths.dataDir), "8181"]]);
+		expect(killed).toEqual([]);
 		expect(execs).toEqual([]);
-		expect(supervisorCan(readSupervisorState(paths.stateFile), "reexec")).toBe(false);
+		expect(existsSync(supervisorReexecFile(paths.dataDir))).toBe(false);
+		expect(errors.join("\n")).toContain(
+			`exiting with ${SUPERVISOR_RELAUNCH_EXIT_CODE} so bound-service.exe relaunches`,
+		);
+	});
+
+	it("on Windows a stop request wins over a pending re-exec", async () => {
+		let release: (code: number) => void = () => {};
+		const spawn: SupervisorDeps["spawn"] = () => ({
+			pid: 9191,
+			exited: new Promise<number>((r) => {
+				release = r;
+			}),
+			signalCode: null,
+			kill: () => {},
+		});
+		let tick: (() => void) | null = null;
+		const written: string[] = [];
+		const run = runSupervisor(
+			paths,
+			baseDeps({
+				spawn,
+				platform: "win32",
+				processEnv: { [SERVICE_RELAUNCH_ENV]: "1" },
+				poll: (fn) => {
+					tick = fn;
+					return () => {};
+				},
+				writeFile: (path) => {
+					written.push(path);
+					release(0);
+				},
+			}),
+		);
+		await waitFor(() => tick !== null && readSupervisorState(paths.stateFile)?.childPid === 9191);
+		writeFileSync(supervisorReexecFile(paths.dataDir), "");
+		writeFileSync(supervisorStopFile(paths.dataDir), "");
+		(tick as unknown as () => void)();
+		expect(await run).toBe(0);
+		expect(written).toEqual([daemonStopFile(paths.dataDir)]);
 	});
 });
 

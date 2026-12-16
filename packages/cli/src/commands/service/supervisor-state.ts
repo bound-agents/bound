@@ -11,8 +11,10 @@ export type SupervisorEventKind = "start" | "restart" | "crash" | "stop" | "rest
  * #751 write no list, so readers treat a missing one as "none of these".
  *
  * - `env-reread`: reads service.env again before every respawn (#654).
- * - `reexec`: replaces itself with the installed binary, same pid, when
- *   `<data_dir>/supervisor.reexec` appears (POSIX only).
+ * - `reexec`: replaces itself with the installed binary when
+ *   `<data_dir>/supervisor.reexec` appears: execve with the same pid on POSIX;
+ *   on Windows an exit that bound-service.exe relaunches (#764), advertised
+ *   only when the helper set `BOUND_SERVICE_RELAUNCH`.
  */
 export type SupervisorCapability = "env-reread" | "reexec";
 

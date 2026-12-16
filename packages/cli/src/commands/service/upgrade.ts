@@ -328,19 +328,19 @@ async function probeBuildCommit(binary: string): Promise<string | null> {
 
 /**
  * How the upgrade restarts onto the new binaries (#751): `reexec` when the
- * running supervisor's commit differs from the new build and it can re-exec
- * itself; otherwise a drained daemon restart under the running supervisor,
+ * running supervisor's commit differs from the new build and it advertises
+ * `reexec` (on Windows, only under a bound-service.exe that relaunches it,
+ * #764); otherwise a drained daemon restart under the running supervisor,
  * with `staleSupervisor` set when that supervisor keeps running old code.
  */
 export function planSupervisorRestart(
 	state: SupervisorState,
 	newCommit: string | null,
-	platform: NodeJS.Platform,
 ): { mode: "restart" | "reexec"; staleSupervisor: boolean } {
 	if (newCommit === null || state.commit === newCommit) {
 		return { mode: "restart", staleSupervisor: false };
 	}
-	if (platform !== "win32" && supervisorCan(state, "reexec")) {
+	if (supervisorCan(state, "reexec")) {
 		return { mode: "reexec", staleSupervisor: false };
 	}
 	return { mode: "restart", staleSupervisor: true };
@@ -1490,7 +1490,7 @@ async function restartAndVerify(
 	} catch {
 		// Unknown commit: fall back to the daemon restart.
 	}
-	const plan = planSupervisorRestart(before, newCommit, deps.platform);
+	const plan = planSupervisorRestart(before, newCommit);
 	if (plan.mode === "reexec") {
 		deps.io.log(
 			`The supervisor runs ${before.commit}, the new build is ${newCommit}; asking it to drain the daemon and re-exec.`,

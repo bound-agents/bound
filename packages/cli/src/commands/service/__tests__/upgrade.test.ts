@@ -915,16 +915,17 @@ describe("runServiceUpgrade swap and readiness", () => {
 		expect(parseVersionCommit("bound dev (dev, built unknown)")).toBeNull();
 		expect(parseVersionCommit("node v22")).toBeNull();
 		const capable = state({ capabilities: ["env-reread", "reexec"] });
-		expect(planSupervisorRestart(capable, "new", "darwin")).toEqual({
+		expect(planSupervisorRestart(capable, "new")).toEqual({
 			mode: "reexec",
 			staleSupervisor: false,
 		});
-		expect(planSupervisorRestart(capable, "new", "win32")).toEqual({
+		// #764: a Windows supervisor advertises reexec only under a relaunching helper.
+		expect(planSupervisorRestart(state({ capabilities: ["env-reread"] }), "new")).toEqual({
 			mode: "restart",
 			staleSupervisor: true,
 		});
-		expect(planSupervisorRestart(capable, null, "linux").mode).toBe("restart");
-		expect(planSupervisorRestart(state(), "old", "linux")).toEqual({
+		expect(planSupervisorRestart(capable, null).mode).toBe("restart");
+		expect(planSupervisorRestart(state(), "old")).toEqual({
 			mode: "restart",
 			staleSupervisor: false,
 		});

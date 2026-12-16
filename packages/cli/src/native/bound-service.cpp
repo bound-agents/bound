@@ -6,7 +6,11 @@
 // <configDir>` inside a kill-on-close job, logs to <dataDir>\service.log, and
 // turns SCM stop/shutdown into <dataDir>\service.stop, which the supervisor
 // polls. A non-zero supervisor exit is reported as a service-specific error so
-// the SCM failure actions restart the service.
+// the SCM failure actions restart the service. The one exception is
+// kRelaunchExitCode (#764): the supervisor drained its daemon so an upgrade can
+// replace it, and the helper starts `<exec> supervise` again in the same job and
+// service process. Every supervisor it starts gets BOUND_SERVICE_RELAUNCH=1, so
+// a supervisor only advertises `reexec` under a helper that relaunches it.
 
 #ifndef UNICODE
 #define UNICODE
@@ -26,6 +30,12 @@ std::wstring g_exec;
 std::wstring g_configDir;
 std::wstring g_serviceName = L"Bound";
 std::wstring g_stopFile;
+
+// Must match SUPERVISOR_RELAUNCH_EXIT_CODE in packages/cli/src/commands/service/exit-codes.ts.
+constexpr DWORD kRelaunchExitCode = 76;
+// More relaunches than this inside kRelaunchWindowMs is a loop, not an upgrade.
+constexpr int kRelaunchLimit = 5;
+constexpr ULONGLONG kRelaunchWindowMs = 60000;
 
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 SERVICE_STATUS g_status = {};
@@ -160,20 +170,10 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 	DeleteFileW(g_stopFile.c_str());
 
 	g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	SetEnvironmentVariableW(L"BOUND_SERVICE_RELAUNCH", L"1");
 
 	std::wstring cmd =
 		Quote(g_exec) + L" supervise --config-dir " + Quote(g_configDir);
-	AppendLogLine(serviceLog, "starting: " + WideToUtf8(cmd) + " (cwd=" + WideToUtf8(workDir) + ")");
-
-	SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
-	HANDLE log = CreateFileW(serviceLog.c_str(),
-		FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
-		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherit,
-		OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	const DWORD logErr = log == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-	HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | SYNCHRONIZE,
-		FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
-		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
 	HANDLE job = CreateJobObjectW(nullptr, nullptr);
 	if (job) {
@@ -182,63 +182,102 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 		SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
 	}
 
-	STARTUPINFOW si = {};
-	si.cb = sizeof(si);
-	if (log != INVALID_HANDLE_VALUE && nul != INVALID_HANDLE_VALUE) {
-		si.dwFlags = STARTF_USESTDHANDLES;
-		si.hStdInput = nul;
-		si.hStdOutput = log;
-		si.hStdError = log;
-	} else {
-		AppendLogLine(serviceLog, "warning: stdio redirect unavailable (logErr=" + std::to_string(logErr) + ")");
-	}
-	PROCESS_INFORMATION pi = {};
-	const BOOL spawned = CreateProcessW(g_exec.c_str(), &cmd[0], nullptr, nullptr, TRUE,
-		CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, workDir.c_str(), &si, &pi);
-	if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
-	if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-	if (!spawned) {
-		const DWORD error = GetLastError();
-		AppendLogLine(serviceLog, "CreateProcessW failed with Win32 error " + std::to_string(error));
-		if (job) CloseHandle(job);
-		ReportStatus(SERVICE_STOPPED, error, 0, 0);
-		return;
-	}
-	if (job) AssignProcessToJobObject(job, pi.hProcess);
-	ResumeThread(pi.hThread);
-	CloseHandle(pi.hThread);
-	AppendLogLine(serviceLog, "spawned supervisor pid " + std::to_string(pi.dwProcessId));
-	ReportStatus(SERVICE_RUNNING, NO_ERROR, 0, 0);
+	ULONGLONG relaunchTimes[kRelaunchLimit + 1] = {};
+	int relaunches = 0;
+	bool running = false;
+	for (;;) {
+		AppendLogLine(serviceLog, "starting: " + WideToUtf8(cmd) + " (cwd=" + WideToUtf8(workDir) + ")");
 
-	HANDLE waits[2] = {pi.hProcess, g_stopEvent};
-	const DWORD which = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-	DWORD exitCode = 0;
-	if (which == WAIT_OBJECT_0 + 1) {
-		AppendLogLine(serviceLog, "stop requested; waiting up to 40s for supervisor pid " + std::to_string(pi.dwProcessId));
-		// Stop requested: give the supervisor up to 40s to stop the daemon.
-		for (int i = 0; i < 40; ++i) {
-			if (WaitForSingleObject(pi.hProcess, 1000) == WAIT_OBJECT_0) break;
-			ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 0, 45000);
+		SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
+		HANDLE log = CreateFileW(serviceLog.c_str(),
+			FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherit,
+			OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		const DWORD logErr = log == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+		HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | SYNCHRONIZE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+		STARTUPINFOW si = {};
+		si.cb = sizeof(si);
+		if (log != INVALID_HANDLE_VALUE && nul != INVALID_HANDLE_VALUE) {
+			si.dwFlags = STARTF_USESTDHANDLES;
+			si.hStdInput = nul;
+			si.hStdOutput = log;
+			si.hStdError = log;
+		} else {
+			AppendLogLine(serviceLog, "warning: stdio redirect unavailable (logErr=" + std::to_string(logErr) + ")");
 		}
-		if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
-			AppendLogLine(serviceLog, "supervisor did not exit within 40s; terminating job");
-			if (job) TerminateJobObject(job, 1);
-			else TerminateProcess(pi.hProcess, 1);
-			WaitForSingleObject(pi.hProcess, 5000);
+		PROCESS_INFORMATION pi = {};
+		std::wstring cmdLine = cmd;  // CreateProcessW may modify its command-line buffer.
+		const BOOL spawned = CreateProcessW(g_exec.c_str(), &cmdLine[0], nullptr, nullptr, TRUE,
+			CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, workDir.c_str(), &si, &pi);
+		if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+		if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+		if (!spawned) {
+			const DWORD error = GetLastError();
+			AppendLogLine(serviceLog, "CreateProcessW failed with Win32 error " + std::to_string(error));
+			if (job) CloseHandle(job);
+			ReportStatus(SERVICE_STOPPED, error, 0, 0);
+			return;
 		}
+		if (job) AssignProcessToJobObject(job, pi.hProcess);
+		ResumeThread(pi.hThread);
+		CloseHandle(pi.hThread);
+		AppendLogLine(serviceLog, "spawned supervisor pid " + std::to_string(pi.dwProcessId));
+		if (!running) {
+			ReportStatus(SERVICE_RUNNING, NO_ERROR, 0, 0);
+			running = true;
+		}
+
+		HANDLE waits[2] = {pi.hProcess, g_stopEvent};
+		const DWORD which = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+		DWORD exitCode = 0;
+		if (which == WAIT_OBJECT_0 + 1) {
+			AppendLogLine(serviceLog, "stop requested; waiting up to 40s for supervisor pid " + std::to_string(pi.dwProcessId));
+			// Stop requested: give the supervisor up to 40s to stop the daemon.
+			for (int i = 0; i < 40; ++i) {
+				if (WaitForSingleObject(pi.hProcess, 1000) == WAIT_OBJECT_0) break;
+				ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 0, 45000);
+			}
+			if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+				AppendLogLine(serviceLog, "supervisor did not exit within 40s; terminating job");
+				if (job) TerminateJobObject(job, 1);
+				else TerminateProcess(pi.hProcess, 1);
+				WaitForSingleObject(pi.hProcess, 5000);
+			}
+			CloseHandle(pi.hProcess);
+			if (job) CloseHandle(job);
+			DeleteFileW(g_stopFile.c_str());
+			AppendLogLine(serviceLog, "stopped");
+			ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
+			return;
+		}
+		GetExitCodeProcess(pi.hProcess, &exitCode);
 		CloseHandle(pi.hProcess);
+		AppendLogLine(serviceLog, "supervisor exited with code " + std::to_string(exitCode));
+
+		if (exitCode == kRelaunchExitCode && WaitForSingleObject(g_stopEvent, 0) != WAIT_OBJECT_0) {
+			// #764: the job stays open, so a detached upgrade child in it keeps running.
+			const ULONGLONG now = GetTickCount64();
+			int kept = 0;
+			for (int i = 0; i < relaunches; ++i) {
+				if (now - relaunchTimes[i] <= kRelaunchWindowMs) relaunchTimes[kept++] = relaunchTimes[i];
+			}
+			relaunches = kept;
+			if (relaunches < kRelaunchLimit) {
+				relaunchTimes[relaunches++] = now;
+				AppendLogLine(serviceLog, "supervisor asked to be relaunched; starting it again");
+				continue;
+			}
+			AppendLogLine(serviceLog, "supervisor asked to be relaunched more than " +
+				std::to_string(kRelaunchLimit) + " times within 60s; giving up");
+		}
 		if (job) CloseHandle(job);
-		DeleteFileW(g_stopFile.c_str());
-		AppendLogLine(serviceLog, "stopped");
-		ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
+		if (exitCode == 0) ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
+		else ReportStatus(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, exitCode, 0);
 		return;
 	}
-	GetExitCodeProcess(pi.hProcess, &exitCode);
-	CloseHandle(pi.hProcess);
-	if (job) CloseHandle(job);
-	AppendLogLine(serviceLog, "supervisor exited with code " + std::to_string(exitCode));
-	if (exitCode == 0) ReportStatus(SERVICE_STOPPED, NO_ERROR, 0, 0);
-	else ReportStatus(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, exitCode, 0);
 }
 
 }  // namespace

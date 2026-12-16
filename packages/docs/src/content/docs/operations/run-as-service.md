@@ -165,11 +165,15 @@ When the supervisor runs a different commit from the new build, step 6 replaces 
 too, so changes to `bound supervise` itself reach the host with the upgrade. On macOS and Linux
 the supervisor drains the daemon, then re-executes the new `bound` in the same process, so
 launchd and systemd keep tracking it; the stability check accepts the supervisor and daemon pids
-it reports afterwards. A supervisor installed before this behavior existed cannot re-execute:
-the upgrade restarts only the daemon and warns that supervisor changes apply at the next
-service-manager restart (`bound service stop`, then `bound service start`). Windows has no
-in-place re-exec, so the SCM supervisor always picks up a new build at its next service start.
-The upgrade checks that the re-executed supervisor reports the new build's commit and fails
+it reports afterwards. On Windows the supervisor drains the daemon and exits, and
+`bound-service.exe` starts the new `bound` again inside the same running service, so the upgrade
+itself keeps running. This needs the `bound-service.exe` that `bound service install` writes from
+a build with this behavior; under an older helper, rerun `bound service install` once from an
+elevated terminal. A supervisor that cannot be replaced this way, because it or its helper predates
+the behavior, keeps running: the upgrade restarts only the daemon and warns that supervisor
+changes apply at the next service-manager restart (`bound service stop`, then
+`bound service start`). `bound service restart` restarts only the daemon on every platform.
+The upgrade checks that the replaced supervisor reports the new build's commit and fails
 when it lands on any other commit.
 
 A failure before the replacement leaves the installed binaries and the running service untouched.
