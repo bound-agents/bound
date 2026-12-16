@@ -227,8 +227,14 @@ describe("ChatView fullscreen", () => {
 		short.unmount();
 
 		const long = render(React.createElement(ChatView, makeProps({ messages: manyMessages })));
-		await tick(160);
-		const rows = stripAnsi(long.lastFrame() ?? "").split("\n");
+		// The scrollbar appears only after the viewport measures the transcript on
+		// a later repaint; wait for that frame instead of a fixed sleep.
+		const settled = await waitForFrame(long.lastFrame, (f) =>
+			stripAnsi(f)
+				.split("\n")
+				.some((row) => row.endsWith("┃")),
+		);
+		const rows = stripAnsi(settled).split("\n");
 		// Pinned to the bottom: the thumb sits on the viewport's last rows.
 		const thumbRows = rows.filter((row) => row.endsWith("┃"));
 		expect(thumbRows.length).toBeGreaterThan(0);
@@ -242,7 +248,7 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick(160);
+		await waitForFrame(lastFrame, (f) => f.includes("message number 29"));
 		emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
 		await tick();
 		const rows = stripAnsi(lastFrame() ?? "").split("\n");
