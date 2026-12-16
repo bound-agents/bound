@@ -7,10 +7,7 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { render } from "ink-testing-library";
 import React from "react";
 import type { McpServerManager } from "../mcp/manager";
-import {
-	recordSandboxOverride,
-	takeResetSandboxOverride,
-} from "../tools/sandbox-override-marker";
+import { recordSandboxOverride, takeResetSandboxOverride } from "../tools/sandbox-override-marker";
 import { App } from "../tui/App";
 
 /**

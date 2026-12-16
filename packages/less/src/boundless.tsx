@@ -614,9 +614,7 @@ async function main(): Promise<void> {
 		// reset marker so the next session on the thread says the override was
 		// dropped (#763); an observer never records one.
 		const sandboxOverrides = new SandboxOverrideStore(
-			observe
-				? {}
-				: { onChange: (id, override) => recordSandboxOverride(configDir, id, override) },
+			observe ? {} : { onChange: (id, override) => recordSandboxOverride(configDir, id, override) },
 		);
 
 		// Ink requires raw-mode stdin — without a TTY it throws "Raw mode is

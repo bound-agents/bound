@@ -101,7 +101,6 @@ export function resetSandboxOverrideNotice(override: SandboxOverride): string {
 		override.mode === "off"
 			? "/sandbox off"
 			: override.writablePaths.map((p) => `/sandbox allow ${p}`).join(", ");
-	const what =
-		override.mode === "off" ? "sandbox OFF" : "extra writable paths (/sandbox allow)";
+	const what = override.mode === "off" ? "sandbox OFF" : "extra writable paths (/sandbox allow)";
 	return `The /sandbox override on this thread (${what}) was reset when boundless restarted; commands run under the configured sandbox. Run ${restore} to set it again.`;
 }
