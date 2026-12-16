@@ -961,6 +961,7 @@ function resolveModelRoute(
 			...routes.states,
 			...describeUnavailableRemoteRoutes(
 				effectiveModelId,
+				modelRouter,
 				db,
 				localSiteId,
 				operatorDrainedRouteIds,
@@ -1034,7 +1035,7 @@ export function describeIneligibleRoutes(
 	const drained = loadDrainedRouteIds(db);
 	return [
 		...describeUnavailableLocalRoutes(modelId, modelRouter, drained, modality).states,
-		...describeUnavailableRemoteRoutes(modelId, db, localSiteId, drained, modality),
+		...describeUnavailableRemoteRoutes(modelId, modelRouter, db, localSiteId, drained, modality),
 	];
 }
 
@@ -1088,12 +1089,15 @@ function describeUnavailableLocalRoutes(
 
 /**
  * Names why each remote route advertising `modelId` is ineligible right now:
- * drained, or its host offline (stale heartbeat). Fresh, undrained routes are
- * omitted; they failed for a reason findEligibleHostsByModel already states
- * (capability or context-window filtering).
+ * drained, its host offline (stale heartbeat), or held by THIS host's health
+ * for that RouteId (backoff, including a usage-limit reset, or half-open) after
+ * an earlier relay attempt failed here (R-RT11). Fresh, undrained, healthy
+ * routes are omitted; they failed for a reason findEligibleHostsByModel
+ * already states (capability or context-window filtering).
  */
 function describeUnavailableRemoteRoutes(
 	modelId: string,
+	modelRouter: Pick<ModelRouter, "getRouteHealthState">,
 	db: Database,
 	localSiteId: string,
 	drainedRouteIds: Set<string>,
@@ -1135,6 +1139,21 @@ function describeUnavailableRemoteRoutes(
 					route: label,
 					state: `host "${row.host_name}" offline (last heartbeat ${lastSeen})`,
 				});
+			} else if (hostEntry.route_id && typeof modelRouter.getRouteHealthState === "function") {
+				const health = modelRouter.getRouteHealthState(hostEntry.route_id);
+				if (health.status === "backoff") {
+					states.push({
+						route: label,
+						state: `backoff until ${new Date(health.next_trial_at).toISOString()}`,
+					});
+				} else if (health.status === "half_open") {
+					states.push({
+						route: label,
+						state: health.trial_in_flight
+							? "half-open trial in flight"
+							: "half-open, trial reserved for a new or cold thread",
+					});
+				}
 			}
 		}
 	}
