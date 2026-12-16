@@ -143,6 +143,33 @@ describe("boundctl rollout (#344)", () => {
 	});
 
 	it("formats an empty view and honours explicit URLs", () => {
+		expect(
+			formatRolloutView({
+				target: {
+					version: "0.0.280",
+					artifact_url_template: "u",
+					sha256sums_url: "s",
+					set_at: "t",
+				},
+				halt: null,
+				dev_mode: false,
+				hosts: [
+					{
+						site_id: "site-a",
+						host_name: "spoke-a",
+						version: "0.0.280",
+						online_at: null,
+						is_hub: false,
+						state: "upgraded",
+						supervisor_pid: 7,
+						supervisor_started_at: "t",
+						supervisor_commit: "old1234",
+						supervisor_capabilities: ["env-reread"],
+						supervisor_stale: true,
+					},
+				],
+			}).at(-1),
+		).toContain("site-a [supervisor old1234, stale]");
 		expect(formatRolloutView({ target: null, halt: null, hosts: [] })).toEqual([
 			"No rollout target is set.",
 		]);

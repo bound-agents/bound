@@ -219,6 +219,64 @@ export interface RolloutHost {
 	host_name: string;
 	version: string | null;
 	online_at: string | null;
+	/** The daemon's build commit (`hosts.commit_hash`). */
+	commit_hash?: string | null;
+	/** Raw `hosts.supervisor` advertisement (#754); see {@link parseHostSupervisor}. */
+	supervisor?: string | null;
+}
+
+/**
+ * What a supervised daemon advertises about its `bound supervise` process on
+ * the synced `hosts.supervisor` column (#754), read from supervisor.json at
+ * boot. NULL when the daemon is not supervised or predates the column.
+ */
+export interface HostSupervisorAdvertisement {
+	pid: number;
+	startedAt: string;
+	commit: string;
+	/** `env-reread`, `reexec`; empty for a supervisor built before #751. */
+	capabilities: string[];
+}
+
+/** Stable JSON for `hosts.supervisor` (fixed key order, so unchanged values compare equal). */
+export function serializeHostSupervisor(ad: HostSupervisorAdvertisement): string {
+	return JSON.stringify({
+		pid: ad.pid,
+		startedAt: ad.startedAt,
+		commit: ad.commit,
+		capabilities: [...ad.capabilities],
+	});
+}
+
+/** Parses `hosts.supervisor`; null when absent or malformed. Non-string capabilities are dropped. */
+export function parseHostSupervisor(
+	raw: string | null | undefined,
+): HostSupervisorAdvertisement | null {
+	if (!raw) return null;
+	let v: unknown;
+	try {
+		v = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (typeof v !== "object" || v === null) return null;
+	const o = v as Record<string, unknown>;
+	if (
+		typeof o.pid !== "number" ||
+		!Number.isSafeInteger(o.pid) ||
+		o.pid < 1 ||
+		typeof o.startedAt !== "string" ||
+		typeof o.commit !== "string" ||
+		!Array.isArray(o.capabilities)
+	) {
+		return null;
+	}
+	return {
+		pid: o.pid,
+		startedAt: o.startedAt,
+		commit: o.commit,
+		capabilities: o.capabilities.filter((c): c is string => typeof c === "string"),
+	};
 }
 
 /**
@@ -406,6 +464,13 @@ export interface RolloutHostView {
 	/** Earlier site that must finish before this pending host can start. */
 	waitingOn?: string;
 	error?: string;
+	/** The host's supervisor (#754); all null when it advertises none. */
+	supervisor_pid: number | null;
+	supervisor_started_at: string | null;
+	supervisor_commit: string | null;
+	supervisor_capabilities: string[] | null;
+	/** True when the supervisor's commit differs from the daemon's; null when either is unknown. */
+	supervisor_stale: boolean | null;
 }
 
 export interface RolloutView {
@@ -435,12 +500,19 @@ export function computeRolloutView(input: RolloutViewInput): RolloutView {
 	const hubMissing = target !== null && missingHub(target, hosts, hubSiteId);
 	let blocker = hubMissing ? hubSiteId : null;
 	const views = order.map((host): RolloutHostView => {
+		const supervisor = parseHostSupervisor(host.supervisor);
+		const commit = host.commit_hash ?? null;
 		const base = {
 			site_id: host.site_id,
 			host_name: host.host_name,
 			version: host.version,
 			online_at: host.online_at,
 			is_hub: host.site_id === hubSiteId,
+			supervisor_pid: supervisor?.pid ?? null,
+			supervisor_started_at: supervisor?.startedAt ?? null,
+			supervisor_commit: supervisor?.commit ?? null,
+			supervisor_capabilities: supervisor?.capabilities ?? null,
+			supervisor_stale: supervisor && commit !== null ? supervisor.commit !== commit : null,
 		};
 		if (target === null) return { ...base, state: "pending" };
 		if (effectiveHalt !== null && effectiveHalt.site_id === host.site_id) {

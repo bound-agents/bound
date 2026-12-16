@@ -91,6 +91,7 @@ import {
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
+import { publishHostSupervisor, supervisorAdvertisementFrom } from "./supervisor-advertisement.js";
 import { initSync } from "./sync.js";
 import { publishSyncCryptoStatus } from "./sync-crypto-status.js";
 import { createWsTransportHolderStubs, wireWsTransportHolder } from "./wire-ws-transport-holder.js";
@@ -671,6 +672,19 @@ async function bootNode(
 		onRolloverLaunched: () => rolloverNotice.start(),
 		log: (level, message, meta) => appContext.logger[level](message, meta),
 	});
+	// #754: advertise this daemon's supervisor (pid, start, commit, capabilities)
+	// on the synced hosts row so every host's rollout view shows peers' stale flags.
+	try {
+		publishHostSupervisor(
+			appContext.db,
+			appContext.siteId,
+			supervisorAdvertisementFrom(daemonControl.status()),
+		);
+	} catch (error) {
+		appContext.logger.warn("[daemon] Failed to advertise the supervisor", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 	const webSearchResolveVaultKey = vaultKeyRing
 		? (keyId: string) => vaultKeyRing.getKey(keyId)
 		: null;

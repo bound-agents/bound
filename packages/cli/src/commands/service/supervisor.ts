@@ -237,6 +237,10 @@ export async function runSupervisor(
 		lastEvent: { kind: "start", at: deps.now().toISOString(), exitCode: null, signal: null },
 		capabilities: supervisorCapabilities(deps.platform),
 	};
+	// #754: one start-up line so the `logs` tool can confirm which supervisor runs.
+	log(
+		`supervisor started (pid ${state.supervisorPid}, commit ${state.commit}, capabilities ${(state.capabilities ?? []).join(",") || "none"})`,
+	);
 	const record = (kind: SupervisorEventKind, exitCode: number | null, signal: string | null) => {
 		state.lastEvent = { kind, at: deps.now().toISOString(), exitCode, signal };
 		writeSupervisorState(paths.stateFile, state);

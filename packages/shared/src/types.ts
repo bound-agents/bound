@@ -327,6 +327,11 @@ export interface Host extends SoftDeletable {
 	 * pre-shared key for. Never key material. NULL when sync is not configured.
 	 */
 	sync_crypto: string | null;
+	/**
+	 * The host's `bound supervise` process as `{"pid", "startedAt", "commit",
+	 * "capabilities"}` JSON (#754). NULL when unsupervised or predating the column.
+	 */
+	supervisor?: string | null;
 }
 
 /**

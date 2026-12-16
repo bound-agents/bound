@@ -47,6 +47,8 @@ Searches one host's own daemon log (`bound.log` plus rotated `bound.log.N`) by p
 
 `status` also reports this daemon's `commit` and a `supervisor` block (`pid`, `startedAt`, `commit`, `capabilities`, and `stale` when its commit differs from the daemon's). A stale supervisor keeps running old supervisor code until it is replaced: `bound service upgrade` (and `rollover`) re-execs a supervisor that advertises `reexec` in place, same pid, after draining the daemon; an older one needs `bound service stop` then `bound service start`.
 
+Each supervised daemon also publishes that block at boot on the synced `hosts.supervisor` column, so `rollout_status` shows every host's `supervisor_pid`, `supervisor_started_at`, `supervisor_commit`, `supervisor_capabilities`, and `supervisor_stale` (all `null` for an unsupervised host or one on a build that predates the column). The value is the one recorded when that host's daemon last started. The supervisor itself logs one `supervisor started (pid …, commit …, capabilities …)` line at start, which `logs` can find once supervisor logs are searchable.
+
 ### `archive`
 
 Threads referenced by a live `webhooks`, `rss_feeds`, `checks`, or `connector_handles` row, or by an active task, are refused on explicit `thread_id` and skipped by `older_than` sweeps.

@@ -841,7 +841,7 @@ host starts while the halt is live.
 
 | Command | Effect |
 | --- | --- |
-| `status` | Prints the target, canary order, host states, which earlier host is blocking each pending host, and any halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
+| `status` | Prints the target, canary order, host states, which earlier host is blocking each pending host, each supervised host's supervisor commit (marked `stale` when it differs from the daemon's), and any halt reason. Exits `2` while halted. `--json` prints the same view as `GET /api/rollout`. |
 | `set` | Sets or replaces the target and clears any halt. Already-current hosts acknowledge it without restarting. In-flight upgrades to the same version still finish their stability watch. |
 | `resume` | Lifts the halt and keeps the target. The failed host retries on its next pass. |
 | `clear` | Removes the target, the halt, and the per-host statuses. Hosts keep the version they run. |

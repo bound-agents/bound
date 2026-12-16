@@ -203,19 +203,32 @@ export function listWorkSpoolPeersWithLiveness(
 	);
 }
 
-/** Live hosts with the columns the staged rollout (#344) gates on. */
+/** Live hosts with the columns the staged rollout (#344) gates on and reports (#754). */
 export function listHostRolloutRows(db: Database): Array<{
 	site_id: string;
 	host_name: string;
 	version: string | null;
 	online_at: string | null;
+	commit_hash: string | null;
+	supervisor: string | null;
 }> {
 	return getAll(
 		db,
 		queryBuilder
 			.selectFrom("hosts")
-			.select(["site_id", "host_name", "version", "online_at"])
+			.select(["site_id", "host_name", "version", "online_at", "commit_hash", "supervisor"])
 			.where("deleted", "=", 0),
+	);
+}
+
+/** The raw `hosts.supervisor` advertisement for one host row (#754), or null when no row. */
+export function findHostSupervisorById(
+	db: Database,
+	siteId: string,
+): { supervisor: string | null } | null {
+	return getOne(
+		db,
+		queryBuilder.selectFrom("hosts").select("supervisor").where("site_id", "=", siteId),
 	);
 }
 

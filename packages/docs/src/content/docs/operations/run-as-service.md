@@ -245,6 +245,10 @@ the daemon runs it outside the sandbox:
   pid, start time, and commit (marked `stale` when it differs from the daemon's), the last
   rollover result, and whether the last `service_env` change reached the respawned daemon. The
   upgrade writes its log to `<data_dir>/daemon-rollover.log`.
+- `rollout_status`, like `boundctl rollout status`, lists every host's supervisor commit and
+  `supervisor_stale` flag as that host's daemon reported them when it last started, so a stale
+  supervisor on another host is visible from here. The supervisor also logs one
+  `supervisor started` line with its pid, commit, and capabilities each time it starts.
 - `service_env` sets (`set: ["KEY=VALUE"]`) or removes (`unset: ["KEY"]`) operational variables
   in `<data_dir>/service.env`, then requests the same drained restart so the new daemon picks them
   up. It accepts only `BOUND_MEMORY_LOG_MS`, `BOUND_HEAP_SNAPSHOT_DIR`,

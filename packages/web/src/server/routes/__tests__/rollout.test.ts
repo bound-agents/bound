@@ -46,6 +46,11 @@ describe("GET /api/rollout (#344)", () => {
 				online_at: null,
 				is_hub: false,
 				state: "upgraded",
+				supervisor_pid: null,
+				supervisor_started_at: null,
+				supervisor_commit: null,
+				supervisor_capabilities: null,
+				supervisor_stale: null,
 			},
 		]);
 		db.close();

@@ -10,10 +10,12 @@ import {
 	isHostEligibleForRollout,
 	isRolloutComplete,
 	isRolloutHaltStale,
+	parseHostSupervisor,
 	parseRolloutRecord,
 	type ReleaseTarget,
 	type RolloutHost,
 	releaseTargetSchema,
+	serializeHostSupervisor,
 	versionsMatch,
 } from "../rollout";
 
@@ -351,6 +353,69 @@ describe("computeRolloutView", () => {
 				localVersion: "0.0.279",
 			}),
 		).toEqual({ eligible: true });
+	});
+
+	it("reports each host's supervisor commit and whether it is stale (#754)", () => {
+		const supervisor = (commit: string) =>
+			JSON.stringify({
+				pid: 42,
+				startedAt: BEFORE,
+				commit,
+				capabilities: ["env-reread", "reexec"],
+			});
+		const view = computeRolloutView({
+			target: null,
+			halt: null,
+			statuses: [],
+			hosts: [
+				{ ...hosts[2], commit_hash: "new", supervisor: supervisor("new") } as RolloutHost,
+				{ ...hosts[0], commit_hash: "new", supervisor: supervisor("old") } as RolloutHost,
+				{ ...hosts[1], commit_hash: "new", supervisor: null } as RolloutHost,
+			],
+			hubSiteId: "site-hub",
+		});
+		expect(
+			view.hosts.map((h) => [
+				h.site_id,
+				h.supervisor_commit,
+				h.supervisor_stale,
+				h.supervisor_pid,
+				h.supervisor_started_at,
+			]),
+		).toEqual([
+			["site-a", "new", false, 42, BEFORE],
+			["site-c", "old", true, 42, BEFORE],
+			["site-hub", null, null, null, null],
+		]);
+		// A host that predates the column reports nothing rather than "fresh".
+		const legacy = computeRolloutView({
+			target: null,
+			halt: null,
+			statuses: [],
+			hosts,
+			hubSiteId: "site-hub",
+		});
+		expect(legacy.hosts[0]).toMatchObject({ supervisor_commit: null, supervisor_stale: null });
+	});
+});
+
+describe("host supervisor advertisement (#754)", () => {
+	it("round-trips and rejects malformed values", () => {
+		const ad = { pid: 7, startedAt: BEFORE, commit: "abc", capabilities: ["env-reread"] };
+		const raw = serializeHostSupervisor(ad);
+		expect(raw).toBe(
+			`{"pid":7,"startedAt":"${BEFORE}","commit":"abc","capabilities":["env-reread"]}`,
+		);
+		expect(parseHostSupervisor(raw)).toEqual(ad);
+		expect(parseHostSupervisor(null)).toBeNull();
+		expect(parseHostSupervisor("not json")).toBeNull();
+		expect(parseHostSupervisor('{"pid":7}')).toBeNull();
+		expect(
+			parseHostSupervisor('{"pid":0,"startedAt":"t","commit":"c","capabilities":[]}'),
+		).toBeNull();
+		expect(
+			parseHostSupervisor('{"pid":1,"startedAt":"t","commit":"c","capabilities":["a",2]}'),
+		).toEqual({ pid: 1, startedAt: "t", commit: "c", capabilities: ["a"] });
 	});
 });
 

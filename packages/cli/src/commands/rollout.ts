@@ -57,7 +57,7 @@ export function formatRolloutView(view: RolloutView): string[] {
 	lines.push("", "Order  State      Host                 Version    Site");
 	for (const [index, host] of view.hosts.entries()) {
 		lines.push(
-			`${String(index + 1).padEnd(6)} ${host.state.padEnd(10)} ${`${host.host_name}${host.is_hub ? " (hub)" : ""}`.padEnd(20)} ${(host.version ?? "-").padEnd(10)} ${host.site_id}${host.waitingOn ? ` (waiting on ${host.waitingOn})` : ""}`,
+			`${String(index + 1).padEnd(6)} ${host.state.padEnd(10)} ${`${host.host_name}${host.is_hub ? " (hub)" : ""}`.padEnd(20)} ${(host.version ?? "-").padEnd(10)} ${host.site_id}${host.waitingOn ? ` (waiting on ${host.waitingOn})` : ""}${host.supervisor_commit ? ` [supervisor ${host.supervisor_commit}${host.supervisor_stale ? ", stale" : ""}]` : ""}`,
 		);
 	}
 	return lines;

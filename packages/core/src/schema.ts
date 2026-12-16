@@ -801,6 +801,7 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			modified_at  TEXT NOT NULL,
 			platforms    TEXT,
 			sync_crypto  TEXT,
+			supervisor   TEXT,
 			deleted      INTEGER DEFAULT 0
 		) STRICT
 	`);
@@ -1602,6 +1603,12 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// pre-shared key configured; never key material). NULL when sync is not
 	// configured or the host predates the column.
 	ensureColumn(db, "hosts", "sync_crypto", "TEXT");
+
+	// #754: each supervised daemon advertises its `bound supervise` process as
+	// `{"pid", "startedAt", "commit", "capabilities"}` JSON read from
+	// supervisor.json at boot, so every host can tell a peer's stale supervisor.
+	// NULL when unsupervised or the host predates the column.
+	ensureColumn(db, "hosts", "supervisor", "TEXT");
 
 	// Add platforms column to hosts
 	try {

@@ -134,6 +134,11 @@
 									· waiting on {view.hosts.find((h) => h.site_id === host.waitingOn)?.host_name ??
 										host.waitingOn}
 								{/if}
+								{#if host.supervisor_commit}
+									· supervisor {host.supervisor_commit.slice(0, 8)}{host.supervisor_stale
+										? " (stale)"
+										: ""}
+								{/if}
 							</span>
 						</div>
 					{/each}

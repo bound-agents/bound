@@ -248,6 +248,10 @@ describe("runSupervisor (real child)", () => {
 		expect(state?.supervisorPid).toBe(process.pid);
 		expect(errors.join("\n")).toContain("daemon requested a restart");
 		expect(errors.join("\n")).toContain("daemon restarted");
+		// #754: exactly one start-up line carrying the commit and capabilities.
+		expect(errors.filter((m) => m.includes("supervisor started"))).toEqual([
+			`[supervise] supervisor started (pid ${process.pid}, commit abc1234, capabilities env-reread,reexec)`,
+		]);
 	}, 30_000);
 
 	it("propagates a crash code so the manager's on-failure policy restarts it", async () => {
