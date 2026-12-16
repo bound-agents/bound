@@ -87,10 +87,27 @@ describe("parseEnvAssignment", () => {
 		expect(r.ok && r.value).toEqual(["TOKEN", "secret"]);
 	});
 
-	it("errors when a bare KEY is unset", () => {
+	it("names both forms when a bare KEY is unset", () => {
 		const r = parseEnvAssignment("TOKEN", {});
 		expect(r.ok).toBe(false);
-		expect(!r.ok && r.error).toContain("TOKEN is not set");
+		expect(!r.ok && r.error).toBe(
+			"--env TOKEN: TOKEN is not set in the current environment; pass --env TOKEN=<value> or export TOKEN first",
+		);
+	});
+
+	it("says an existing service.env value is kept when the flag is omitted", () => {
+		const r = parseEnvAssignment("TOKEN", {}, new Map([["TOKEN", "old"]]));
+		expect(r.ok).toBe(false);
+		expect(!r.ok && r.error).toBe(
+			"--env TOKEN: TOKEN is not set in the current environment; pass --env TOKEN=<value> or export TOKEN first (service.env already sets TOKEN; omit --env TOKEN to keep that value)",
+		);
+		// The existing value is never echoed back: it may be a secret.
+		expect(!r.ok && r.error).not.toContain("old");
+	});
+
+	it("prefers the current environment over an existing service.env value", () => {
+		const r = parseEnvAssignment("TOKEN", { TOKEN: "new" }, new Map([["TOKEN", "old"]]));
+		expect(r.ok && r.value).toEqual(["TOKEN", "new"]);
 	});
 
 	it("rejects an invalid key", () => {

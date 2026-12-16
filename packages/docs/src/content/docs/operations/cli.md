@@ -193,7 +193,9 @@ Notes on `install`:
 
 - It requires the compiled `bound` binary, because the unit records the binary's path.
 - It checks that `DIR` holds `config.js` or `config.json` (or legacy `allowlist` and `model_backends` files) without loading them.
-- A bare `--env KEY` copies the value from the current environment.
+- A bare `--env KEY` copies the value from the current environment. If `KEY` is not set there,
+  install fails and names both fixes: pass `--env KEY=<value>`, or export `KEY` first. When
+  `service.env` already holds `KEY`, omitting the flag keeps that value.
 - Values from `service.env` never appear in the unit file.
 - It refuses to replace a unit that runs a different binary or config directory unless `--force`
   is set.

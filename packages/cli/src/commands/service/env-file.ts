@@ -63,11 +63,14 @@ export function serializeServiceEnv(env: ServiceEnv): string {
 /**
  * Parses one `--env` argument. `KEY=VALUE` is taken as written; a bare `KEY`
  * copies `processEnv[KEY]`, so a secret never has to appear in argv or shell
- * history.
+ * history. When a bare `KEY` is unset, the error names both ways to supply it,
+ * and, if `existing` (the current `service.env`) already holds `KEY`, says that
+ * omitting the flag keeps that value. The existing value is never echoed.
  */
 export function parseEnvAssignment(
 	arg: string,
 	processEnv: NodeJS.ProcessEnv,
+	existing?: ServiceEnv,
 ): Result<[string, string], string> {
 	const eq = arg.indexOf("=");
 	const key = eq === -1 ? arg : arg.slice(0, eq);
@@ -75,7 +78,12 @@ export function parseEnvAssignment(
 	if (eq !== -1) return ok([key, arg.slice(eq + 1)]);
 	const value = processEnv[key];
 	if (typeof value !== "string") {
-		return err(`--env ${key}: ${key} is not set in the current environment`);
+		const kept = existing?.has(key)
+			? ` (service.env already sets ${key}; omit --env ${key} to keep that value)`
+			: "";
+		return err(
+			`--env ${key}: ${key} is not set in the current environment; pass --env ${key}=<value> or export ${key} first${kept}`,
+		);
 	}
 	return ok([key, value]);
 }

@@ -44,7 +44,8 @@ bound service install --config-dir ~/bound/config --env AWS_PROFILE=bedrock --en
 
 - `--env KEY=VALUE` adds a variable to `service.env`.
 - A bare `--env KEY` copies the value from your current shell, so the secret never appears in
-  your shell history.
+  your shell history. If the shell does not set `KEY`, install stops and asks for
+  `--env KEY=<value>` or an `export KEY` first.
 - `--env-file FILE` merges `KEY=VALUE` lines from a file.
 
 Variables already in `service.env` are kept; `--env-file` values override them, and `--env`

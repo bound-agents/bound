@@ -125,7 +125,7 @@ function mergeEnv(
 		for (const [key, value] of parsed.value) env.set(key, value);
 	}
 	for (const arg of args.env) {
-		const parsed = parseEnvAssignment(arg, processEnv);
+		const parsed = parseEnvAssignment(arg, processEnv, existing);
 		if (!parsed.ok) return { ok: false, error: parsed.error };
 		env.set(parsed.value[0], parsed.value[1]);
 	}
