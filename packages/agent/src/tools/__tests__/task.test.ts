@@ -175,10 +175,44 @@ describe("Native Task Tool", () => {
 				thread_id: "explicit-thread-456",
 			});
 
-			const taskId = result.trim();
+			const [taskId] = result.trim().split("\n");
 			const task = db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as any;
 			expect(task.origin_thread_id).toBe("explicit-thread-456");
 			expect(task.owner_user_id).toBe(OWNER);
+			// The firing still runs in its own execution thread.
+			expect(task.thread_id).toBeNull();
+		});
+
+		it("warns that an explicit thread_id is the origin, not the execution thread", async () => {
+			insertThread(db, "explicit-thread-789", OWNER);
+			const result = await getExecute(createTaskTool(toolContext))({
+				action: "schedule",
+				task_description: "Test task",
+				delay: "now",
+				thread_id: "explicit-thread-789",
+			});
+			const lines = result.trim().split("\n");
+			expect(lines[0]).not.toMatch(/Error/);
+			expect(lines[1]).toMatch(/^Note: /);
+			expect(lines[1]).toContain("explicit-thread-789");
+			expect(lines[1]).toMatch(/own new thread/);
+			expect(lines[1]).toMatch(/notify/);
+		});
+
+		it("does not warn when thread_id is omitted or names the calling thread", async () => {
+			const omitted = await getExecute(createTaskTool(toolContext))({
+				action: "schedule",
+				task_description: "x",
+				delay: "5m",
+			});
+			expect(omitted.trim().split("\n")).toHaveLength(1);
+			const self = await getExecute(createTaskTool(toolContext))({
+				action: "schedule",
+				task_description: "x",
+				delay: "5m",
+				thread_id: "caller-thread",
+			});
+			expect(self.trim().split("\n")).toHaveLength(1);
 		});
 
 		describe("ownership provenance", () => {

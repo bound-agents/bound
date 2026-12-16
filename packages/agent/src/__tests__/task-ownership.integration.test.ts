@@ -612,7 +612,6 @@ describe("system/operator principal crosses system delivery threads (#645, #647)
 		});
 		expect(String(result)).toMatch(/^Notification enqueued for thread/);
 	});
-
 	it("heartbeat schedules a recovery task against a system-owned delivery thread", async () => {
 		const result = await createTaskTool(ctxFor(heartbeatThread, heartbeatTask)).execute?.({
 			action: "schedule",
@@ -620,7 +619,7 @@ describe("system/operator principal crosses system delivery threads (#645, #647)
 			delay: "now",
 			thread_id: discordThread,
 		});
-		const id = String(result).trim();
+		const [id] = String(result).trim().split("\n");
 		const row = db
 			.query("SELECT owner_user_id, origin_thread_id FROM tasks WHERE id = ?")
 			.get(id) as {

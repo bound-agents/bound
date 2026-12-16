@@ -84,6 +84,10 @@ Use `task` for one-time deferred work, recurring cron work, and work woken by co
 webhook, RSS, or advisory events. Tasks can depend on earlier tasks and use their results as
 input. See [Agent system](/bound/concepts/agent-system/) for scheduler behavior.
 
+Every task firing runs in its own new thread. Passing `thread_id` to `schedule` records that
+thread as the task's origin but doesn't run the task there; the schedule result adds a `Note:`
+line saying so. To get results into that thread, have the task `notify` it.
+
 Tasks triggered by advisory events wait for an operator decision; see
 [Advisories](/bound/interfaces/web-ui/#advisories) for available triggers.
 

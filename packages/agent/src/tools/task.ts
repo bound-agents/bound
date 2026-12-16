@@ -75,7 +75,12 @@ const taskSchema = z.object({
 		),
 	on_event: z.string().optional().describe("Event name for event-driven tasks (for schedule)"),
 	payload: z.string().optional().describe("Task payload as JSON string (for schedule)"),
-	thread_id: z.string().optional().describe("Thread ID for task context (for schedule)"),
+	thread_id: z
+		.string()
+		.optional()
+		.describe(
+			"Origin thread to record for the task (for schedule; defaults to the calling thread). Must be live and owned by the same user. The task still runs in its own new thread, never in this one; have the task `notify` this thread to post results back.",
+		),
 	after: z.string().optional().describe("Task ID this depends on (for schedule)"),
 	require_success: z.boolean().optional().describe("Require dependency to succeed (for schedule)"),
 	inject_mode: z
@@ -234,6 +239,7 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 	const owner = resolveCallerOwner(ctx);
 	if (!owner.ok) return owner.error;
 	let threadId: string | null = ctx.threadId ?? null;
+	let originNote: string | null = null;
 	if (input.thread_id !== undefined && input.thread_id !== ctx.threadId) {
 		const contextThread = findLiveThreadById(ctx.db, input.thread_id);
 		if (!contextThread) {
@@ -249,6 +255,7 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 			return `Error: thread '${input.thread_id}' is owned by a different user; a task can only use a thread owned by the user scheduling it`;
 		}
 		threadId = contextThread.id;
+		originNote = `Note: thread_id '${contextThread.id}' is recorded as the task's origin thread; each firing runs in its own new thread, not in '${contextThread.id}'. To post results there, have the task call notify on that thread.`;
 	}
 
 	const workspace = input.workspace?.trim() ? input.workspace.trim() : undefined;
@@ -298,12 +305,14 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 		ctx.siteId,
 	);
 
+	const lines = [taskId];
+	if (originNote) lines.push(originNote);
 	if (workspace !== undefined) {
 		setTaskWorkspaceBinding(ctx.db, taskId, workspace, ctx.siteId);
-		return `${taskId}\n${describeWorkspaceServing(ctx, workspace)}`;
+		lines.push(describeWorkspaceServing(ctx, workspace));
 	}
 
-	return taskId;
+	return lines.join("\n");
 }
 
 /**
