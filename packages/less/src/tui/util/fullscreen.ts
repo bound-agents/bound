@@ -167,6 +167,11 @@ export function isFullscreenReservedInput(input: string, key: ScrollKeyLike): bo
 export interface FullscreenTerminalController {
 	/** Write {@link ENTER_FULLSCREEN} once. Repeated calls are no-ops. */
 	enter(): void;
+	/**
+	 * Record that {@link ENTER_FULLSCREEN} was written by another writer (Ink's
+	 * own, so its frame repaints on the new buffer), arming {@link restore}.
+	 */
+	markEntered(): void;
 	/** Write {@link EXIT_FULLSCREEN} if entered. Idempotent, so every exit path may call it. */
 	restore(): void;
 	readonly active: boolean;
@@ -182,6 +187,9 @@ export function createFullscreenTerminalController(
 			if (active) return;
 			active = true;
 			write(ENTER_FULLSCREEN);
+		},
+		markEntered() {
+			active = true;
 		},
 		restore() {
 			if (!active) return;
