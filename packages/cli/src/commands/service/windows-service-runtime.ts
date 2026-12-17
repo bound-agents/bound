@@ -5,7 +5,15 @@
 // its hash changes so a reinstall picks up a new build), then a sibling of
 // `bound.exe`.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { SERVICE_EMBEDDED_HELPER, SERVICE_HELPER_HASH } from "../../_service/embedded";
 
@@ -18,15 +26,64 @@ export interface ResolveServiceHelperOptions {
 	embeddedHash?: string;
 }
 
-/** Writes `bytes` to `dest` through a same-directory temp file and a rename. */
-function writeAtomically(dest: string, bytes: Uint8Array | string): void {
+/** Rename seam for {@link materializeServiceHelper}; tests inject an EPERM for an in-use target. */
+export interface HelperFsOps {
+	rename: (from: string, to: string) => void;
+	now: () => number;
+}
+
+const defaultFsOps: HelperFsOps = { rename: renameSync, now: Date.now };
+
+function isInUse(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+/**
+ * Writes `bytes` to `dest` through a same-directory temp file and a rename.
+ * Windows refuses to rename over an executable a running process maps (the
+ * service's own bound-service.exe, #776), but allows renaming that file
+ * aside; so an in-use `dest` moves to `<dest>.<ts>.old` and the new file
+ * takes its name. The next install removes the aside copy.
+ */
+function writeAtomically(dest: string, bytes: Uint8Array | string, fsOps: HelperFsOps): void {
 	const tmp = `${dest}.${process.pid}.tmp`;
 	try {
 		writeFileSync(tmp, bytes);
-		renameSync(tmp, dest);
+		try {
+			fsOps.rename(tmp, dest);
+		} catch (error) {
+			if (!isInUse(error) || !existsSync(dest)) throw error;
+			const aside = `${dest}.${fsOps.now()}.old`;
+			fsOps.rename(dest, aside);
+			try {
+				fsOps.rename(tmp, dest);
+			} catch (second) {
+				fsOps.rename(aside, dest);
+				throw second;
+			}
+		}
 	} catch (error) {
 		rmSync(tmp, { force: true });
 		throw error;
+	}
+}
+
+/** Best-effort removal of helpers renamed aside by an earlier install; locked ones stay. */
+function removeAsideHelpers(dataDir: string): void {
+	let names: string[];
+	try {
+		names = readdirSync(dataDir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!/^bound-service\.exe\.\d+\.old$/.test(name)) continue;
+		try {
+			rmSync(join(dataDir, name), { force: true });
+		} catch {
+			// Still mapped by the service; a later install removes it.
+		}
 	}
 }
 
@@ -41,14 +98,16 @@ export function materializeServiceHelper(
 	hash: string,
 	embeddedPath: string,
 	dataDir: string,
+	fsOps: HelperFsOps = defaultFsOps,
 ): string {
 	const dest = join(dataDir, "bound-service.exe");
 	const stamp = `${dest}.hash`;
+	removeAsideHelpers(dataDir);
 	const current = existsSync(stamp) ? readFileSync(stamp, "utf-8").trim() : null;
 	if (!existsSync(dest) || current !== hash) {
 		mkdirSync(dataDir, { recursive: true });
-		writeAtomically(dest, readFileSync(embeddedPath));
-		writeAtomically(stamp, hash);
+		writeAtomically(dest, readFileSync(embeddedPath), fsOps);
+		writeAtomically(stamp, hash, fsOps);
 	}
 	return dest;
 }

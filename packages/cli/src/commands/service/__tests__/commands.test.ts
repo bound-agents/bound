@@ -26,6 +26,7 @@ import {
 	STATUS_NOT_INSTALLED,
 } from "../commands";
 import { readServiceEnvFile, writeServiceEnvFile } from "../env-file";
+import { type BinaryVersion, binaryDowngrade, parseBinaryVersion } from "../paths";
 import { writeSupervisorState } from "../supervisor-state";
 import { quoteSystemdWord } from "../systemd";
 import { mockRunner } from "./mock-runner";
@@ -74,6 +75,8 @@ function deps(
 		processEnv: { HOME: home, PATH: "/usr/bin:/bin", SECRET_TOKEN: "s3cr3t-from-shell" },
 		kill: () => {},
 		sleep: async () => {},
+		probeVersion: async () => null,
+		selfVersion: async () => ({ version: "0.0.316", commit: "abc1234" }),
 		...overrides,
 	};
 }
@@ -633,5 +636,198 @@ describe("Windows SCM", () => {
 		});
 		expect(await runServiceStop(win(denied))).toBe(1);
 		expect(errors.join("\n")).toContain("elevated (Administrator)");
+	});
+
+	describe("service binary version guard (#776)", () => {
+		const v = (version: string, commit = "c0ffee1", buildTime?: string): BinaryVersion => ({
+			version,
+			commit,
+			...(buildTime ? { buildTime } : {}),
+		});
+		const versions = (existing: BinaryVersion | null, self: BinaryVersion) => {
+			const probed: string[] = [];
+			return {
+				probed,
+				overrides: {
+					probeVersion: async (binary: string) => {
+						probed.push(binary);
+						return existing;
+					},
+					selfVersion: async () => self,
+				},
+			};
+		};
+
+		it("refuses to replace a 0.0.316 service binary with a dev build and leaves it unchanged", async () => {
+			const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+			const { probed, overrides } = versions(v("0.0.316", "a4fa2ef"), v("dev", "5bad4d4f"));
+			expect(await runServiceInstall(installArgs(), win(runner, overrides))).toBe(1);
+			const error = errors.join("\n");
+			expect(error).toContain("bound 0.0.316 (a4fa2ef)");
+			expect(error).toContain("bound dev (5bad4d4f)");
+			expect(error).toContain("a dev build with no build time");
+			expect(error).toContain("bound service upgrade");
+			expect(error).toContain("--force");
+			expect(probed[0]).toMatch(/[\\/]data[\\/]bin[\\/]bound\.exe$/);
+			expect(copiedBinaries).toEqual([]);
+			// Nothing past reading the service config ran: no stop, config, or copy.
+			expect(runner.calls.every((c) => c[0] === "sc.exe" && c[1] === "qc")).toBe(true);
+		});
+
+		it("refuses an older release the same way", async () => {
+			const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+			const { overrides } = versions(v("0.0.316", "rel0316"), v("0.0.315", "rel0315"));
+			expect(await runServiceInstall(installArgs(), win(runner, overrides))).toBe(1);
+			expect(errors.join("\n")).toContain("release 0.0.315 is older than 0.0.316");
+			expect(copiedBinaries).toEqual([]);
+		});
+
+		for (const self of ["0.0.316", "0.0.317"]) {
+			it(`replaces the binary from ${self} and prints both versions`, async () => {
+				const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+				const { overrides } = versions(v("0.0.316", "old1111"), v(self, "new2222"));
+				expect(await runServiceInstall(installArgs(), win(runner, overrides))).toBe(0);
+				const out = logs.join("\n");
+				expect(out).toContain(`Service binary: ${WIN_EXEC} (bound ${self} (new2222))`);
+				expect(out).toContain("replacing");
+				expect(out).toContain("(bound 0.0.316 (old1111))");
+				expect(copiedBinaries[0]?.from).toBe(WIN_EXEC);
+				expect(errors).toEqual([]);
+			});
+		}
+
+		it("--force allows the downgrade and logs it", async () => {
+			const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+			const { overrides } = versions(v("0.0.316", "a4fa2ef"), v("dev", "5bad4d4f"));
+			expect(await runServiceInstall(installArgs({ force: true }), win(runner, overrides))).toBe(0);
+			const error = errors.join("\n");
+			expect(error).toContain("warning: --force: downgrading the service binary");
+			expect(error).toContain("bound 0.0.316 (a4fa2ef)");
+			expect(error).toContain("bound dev (5bad4d4f)");
+			expect(copiedBinaries[0]?.from).toBe(WIN_EXEC);
+		});
+
+		it("replaces a dev or unreadable service binary without --force", async () => {
+			for (const existing of [v("dev"), null]) {
+				const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });
+				const { overrides } = versions(existing, v("dev"));
+				expect(await runServiceInstall(installArgs(), win(runner, overrides))).toBe(0);
+				expect(copiedBinaries[0]?.from).toBe(WIN_EXEC);
+			}
+			expect(errors).toEqual([]);
+		});
+
+		it("does not copy the service binary onto itself when install runs from the service bin dir", async () => {
+			const serviceExe = "C:\\Bound\\data\\bin\\bound.exe";
+			const runner = mockRunner({ "sc.exe qc": qc(serviceExe) });
+			const { overrides } = versions(v("0.0.316"), v("0.0.316"));
+			expect(
+				await runServiceInstall(installArgs(), win(runner, { ...overrides, execPath: serviceExe })),
+			).toBe(0);
+			expect(copiedBinaries.some((c) => c.from.toLowerCase() === c.to.toLowerCase())).toBe(false);
+		});
+
+		it("does not probe or copy onto itself when install runs from the service bin dir", async () => {
+			const { serviceBinary } = await import("../paths");
+			const serviceExe = serviceBinary(dataDir, "bound");
+			const runner = mockRunner({ "sc.exe qc": qc(serviceExe) });
+			const { probed, overrides } = versions(v("0.0.316"), v("0.0.316"));
+			expect(
+				await runServiceInstall(installArgs(), win(runner, { ...overrides, execPath: serviceExe })),
+			).toBe(0);
+			expect(probed).toEqual([]);
+			expect(copiedBinaries.map((c) => c.from)).not.toContain(serviceExe);
+		});
+
+		it("checks a POSIX unit's binary when --force moves it, and logs the downgrade", async () => {
+			const svc = "/opt/svc/bound";
+			expect(
+				await runServiceInstall(installArgs(), deps("linux", mockRunner(), { execPath: svc })),
+			).toBe(0);
+			const { probed, overrides } = versions(v("0.0.316", "rel0316"), v("dev", "dev5bad"));
+			expect(
+				await runServiceInstall(
+					installArgs({ force: true }),
+					deps("linux", mockRunner(), overrides),
+				),
+			).toBe(0);
+			expect(probed).toEqual([svc]);
+			expect(errors.join("\n")).toContain("warning: --force: downgrading the service binary");
+			expect(readFileSync(unitPath(), "utf-8")).toContain(EXEC);
+		});
+
+		it("does not probe a POSIX unit that runs this binary in place", async () => {
+			expect(await runServiceInstall(installArgs(), deps("darwin"))).toBe(0);
+			const { probed, overrides } = versions(v("0.0.316"), v("dev"));
+			expect(await runServiceInstall(installArgs(), deps("darwin", mockRunner(), overrides))).toBe(
+				0,
+			);
+			expect(probed).toEqual([]);
+			expect(logs.join("\n")).toContain(`Service binary: ${EXEC} (bound dev (c0ffee1))`);
+		});
+
+		it("allows a dev build newer than the release and refuses an older one, by build time", async () => {
+			const release = {
+				version: "0.0.316",
+				commit: "a4fa2ef",
+				buildTime: "2026-12-16T22:00:00.000Z",
+			};
+			const fresh = { version: "dev", commit: "9e9e9e9", buildTime: "2026-12-17T04:00:00.000Z" };
+			const stale = { version: "dev", commit: "5bad4d4f", buildTime: "2026-12-15T10:00:00.000Z" };
+			const ok = versions(release, fresh);
+			expect(
+				await runServiceInstall(
+					installArgs(),
+					win(mockRunner({ "sc.exe qc": qc(WIN_EXEC) }), ok.overrides),
+				),
+			).toBe(0);
+			expect(logs.join("\n")).toContain("bound dev (9e9e9e9, built 2026-12-17T04:00:00.000Z)");
+			expect(logs.join("\n")).toContain("bound 0.0.316 (a4fa2ef, built 2026-12-16T22:00:00.000Z)");
+			expect(errors).toEqual([]);
+			const bad = versions(release, stale);
+			expect(
+				await runServiceInstall(
+					installArgs(),
+					win(mockRunner({ "sc.exe qc": qc(WIN_EXEC) }), bad.overrides),
+				),
+			).toBe(1);
+			expect(errors.join("\n")).toContain(
+				"built 2026-12-15T10:00:00.000Z, before 2026-12-16T22:00:00.000Z",
+			);
+		});
+
+		it("parses version lines and classifies downgrades", () => {
+			expect(parseBinaryVersion("bound 0.0.316 (a4fa2ef, built 2026-12-17T00:00:00Z)\n")).toEqual({
+				version: "0.0.316",
+				commit: "a4fa2ef",
+				buildTime: "2026-12-17T00:00:00Z",
+			});
+			expect(parseBinaryVersion("bound dev (dev, built unknown)")).toEqual({
+				version: "dev",
+				commit: "dev",
+				buildTime: "unknown",
+			});
+			expect(parseBinaryVersion("not bound")).toBeNull();
+			expect(binaryDowngrade(v("0.0.316", "a"), v("dev", "b"))).toContain("a dev build");
+			expect(binaryDowngrade(v("0.0.316", "a"), v("0.0.2", "b"))).toContain("older than");
+			expect(binaryDowngrade(v("0.0.316", "a"), v("weird", "b"))).toContain("non-release build");
+			expect(binaryDowngrade(v("0.0.316", "a"), v("v0.0.316", "b"))).toBeNull();
+			expect(binaryDowngrade(v("0.0.316", "a"), v("0.1.0", "b"))).toBeNull();
+			expect(binaryDowngrade(v("0.0.316", "same"), v("dev", "same"))).toBeNull();
+			expect(binaryDowngrade(v("dev", "a"), v("dev", "b"))).toBeNull();
+			expect(binaryDowngrade(null, v("dev"))).toBeNull();
+			expect(
+				binaryDowngrade(
+					v("dev", "a", "2026-12-17T00:00:00Z"),
+					v("dev", "b", "2026-12-16T00:00:00Z"),
+				),
+			).toContain("before");
+			expect(
+				binaryDowngrade(
+					v("0.0.316", "a", "2026-12-17T00:00:00Z"),
+					v("dev", "b", "2026-12-18T00:00:00Z"),
+				),
+			).toBeNull();
+		});
 	});
 });

@@ -199,6 +199,15 @@ Notes on `install`:
 - Values from `service.env` never appear in the unit file.
 - It refuses to replace a unit that runs a different binary or config directory unless `--force`
   is set.
+- The service runs the binary that ran install (on Windows, install copies it into
+  `<data_dir>\bin`). Install prints that binary's version, commit, and build time, and those of
+  the service binary it replaces. It refuses to replace the service binary with an older build,
+  names both versions, and points at `bound service upgrade`. Two releases compare by version;
+  a `dev` build (such as `just install` output) compares by build time, so a build of current
+  main replaces a release and a stale one does not. `--force` allows the downgrade and prints a
+  warning.
+- On Windows, install replaces a running service's `bound-service.exe` by renaming the in-use
+  copy aside to `bound-service.exe.<ts>.old`; a later install deletes it.
 
 Notes on `upgrade`:
 

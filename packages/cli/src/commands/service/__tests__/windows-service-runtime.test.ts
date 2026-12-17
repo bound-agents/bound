@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
@@ -57,5 +64,49 @@ describe("windows-service-runtime", () => {
 				embeddedHelper: null,
 			}),
 		).toBeNull();
+	});
+
+	it("renames an in-use helper aside when rename-over fails with EPERM (#776)", () => {
+		const src = join(dir, "embedded.bin");
+		writeFileSync(src, "v1");
+		const dataDir = join(dir, "data");
+		const dest = materializeServiceHelper("h1", src, dataDir);
+		writeFileSync(src, "v2");
+		const renames: string[][] = [];
+		const fsOps = {
+			rename: (from: string, to: string) => {
+				renames.push([from, to]);
+				// Windows: renaming over the running (mapped) bound-service.exe is refused.
+				if (to === dest && existsSync(dest)) {
+					throw Object.assign(new Error("EPERM: operation not permitted, rename"), {
+						code: "EPERM",
+					});
+				}
+				renameSync(from, to);
+			},
+			now: () => 1234,
+		};
+		expect(materializeServiceHelper("h2", src, dataDir, fsOps)).toBe(dest);
+		expect(readFileSync(dest, "utf-8")).toBe("v2");
+		expect(readFileSync(`${dest}.1234.old`, "utf-8")).toBe("v1");
+		expect(readFileSync(`${dest}.hash`, "utf-8")).toBe("h2");
+		expect(renames.some(([from, to]) => from === dest && to === `${dest}.1234.old`)).toBe(true);
+		// The next materialization prunes the aside copy.
+		materializeServiceHelper("h2", src, dataDir);
+		expect(readdirSync(dataDir).filter((n) => n.endsWith(".old"))).toEqual([]);
+	});
+
+	it("rethrows a rename failure that is not an in-use error", () => {
+		const src = join(dir, "embedded.bin");
+		writeFileSync(src, "v1");
+		const dataDir = join(dir, "data");
+		const fsOps = {
+			rename: () => {
+				throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+			},
+			now: () => 1,
+		};
+		expect(() => materializeServiceHelper("h1", src, dataDir, fsOps)).toThrow("ENOSPC");
+		expect(readdirSync(dataDir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
 	});
 });

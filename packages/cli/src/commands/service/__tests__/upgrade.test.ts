@@ -234,6 +234,7 @@ function deps(overrides: Partial<ServiceUpgradeDeps> = {}): Partial<ServiceUpgra
 		env: {},
 		clearQuarantine: async () => {},
 		buildCommit: async () => null,
+		findPathBinary: () => null,
 		...overrides,
 	};
 }
@@ -740,6 +741,34 @@ describe("runServiceUpgrade swap and readiness", () => {
 		);
 		expect(restarts).toBe(1);
 		expect(logs.join("\n")).toContain(`Upgrade to ${TAG} complete.`);
+	});
+
+	it("warns when the bound on PATH is older than the version it installed (#776)", async () => {
+		const onPath = join(root, "path-bin", "bound");
+		const versionOf = async (binary: string) =>
+			binary === onPath
+				? { version: "dev", commit: "5bad4d4f", buildTime: "2026-12-15T10:00:00.000Z" }
+				: { version: "0.0.316", commit: "a4fa2ef", buildTime: "2026-12-16T22:00:00.000Z" };
+		const code = await runServiceUpgrade(
+			args(),
+			deps({ findPathBinary: () => onPath, binaryVersion: versionOf }),
+		);
+		expect(code).toBe(0);
+		const warning = errors.join("\n");
+		expect(warning).toContain(`the bound on PATH (${onPath}) is bound dev (5bad4d4f`);
+		expect(warning).toContain("bound 0.0.316 (a4fa2ef");
+		expect(warning).toContain("just install");
+	});
+
+	it("does not warn when the PATH bound is as new as the service binary", async () => {
+		const current = async () => ({ version: "0.0.316", commit: "a4fa2ef" });
+		expect(
+			await runServiceUpgrade(
+				args(),
+				deps({ findPathBinary: () => join(root, "elsewhere", "bound"), binaryVersion: current }),
+			),
+		).toBe(0);
+		expect(errors.filter((e) => e.includes("on PATH"))).toEqual([]);
 	});
 
 	describe("stale supervisor (#751)", () => {

@@ -83,7 +83,7 @@ OPTIONS:
   bound service install --env KEY=VALUE --env-file FILE
                                     Add variables to <data_dir>/service.env (bare --env KEY copies your shell's value)
   bound service install --no-linger systemd: skip loginctl enable-linger
-  bound service install --force     Replace a unit that runs another binary or config dir
+  bound service install --force     Replace a unit that runs another binary or config dir, or downgrade the service binary
   bound service uninstall           Stop and remove the unit (--purge-env also deletes service.env)
   bound service status              Show manager, supervisor, and daemon state (exit 0 active, 3 inactive, 1 not installed)
   bound service stop                Stop the service until the next login or boot
@@ -350,7 +350,9 @@ function buildServiceCommands(action: ServiceAction) {
 						"systemd: enable lingering so the service outlives your login (--no-linger to skip)",
 					default: true,
 				},
-				force: booleanFlag("Replace a unit that runs another binary or config dir"),
+				force: booleanFlag(
+					"Replace a unit that runs another binary or config dir, or replace a release service binary with an older release or dev build",
+				),
 			},
 		},
 		async func(

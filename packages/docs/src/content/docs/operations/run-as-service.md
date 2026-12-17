@@ -66,7 +66,23 @@ using the embedded helper, and sets Windows ACLs with `icacls`:
 - `bound.exe`, `bound-service.exe`, their directories, and the working directory (parent of
   `config/`): grants Read & Execute to `NT SERVICE\Bound`.
 
-Install prints the unit path, the environment file, and both log paths.
+Install prints the unit path, the service binary's version, commit, and build time, those of
+the service binary it replaces, the environment file, and both log paths.
+
+The service runs whichever `bound` ran install; on Windows, install copies it into
+`<data_dir>\bin`. Install refuses to replace the service binary with an older build, for
+example a stale `just install` build in `~/.local/bin` earlier on `PATH`. Two releases compare
+by version; a `dev` build compares by build time, so a build of current main still replaces a
+release:
+
+```text
+refusing to replace the service binary: <data_dir>\bin\bound.exe runs bound 0.0.316 (a4fa2ef, built ...), and <path>\bound.exe is bound dev (5bad4d4f, built ...) (built ..., before ...). Run `bound service upgrade` to change the service's version, or pass --force to install this build anyway
+```
+
+Check `bound --version` in that shell, or change the service's version with
+`bound service upgrade`. `--force` installs the older build anyway and prints a warning naming
+both versions. `bound service upgrade` swaps only the service's binaries; when the `bound` on
+`PATH` is older than what it installed, it prints a warning with the path to update.
 
 ## 2. Check that it is running
 
@@ -395,7 +411,8 @@ service host) holds it open and appends to it. Rotate it with the platform's too
 ## Change the binary or config directory
 
 Install refuses to overwrite a unit that runs a different binary or config directory. After
-moving the binary or the config, rerun install with `--force`:
+moving the binary or the config, rerun install with `--force` (which also allows replacing a
+release service binary with an older or `dev` build):
 
 ```bash
 bound service install --config-dir ~/new/bound/config --force

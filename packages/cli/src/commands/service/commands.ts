@@ -3,7 +3,8 @@
 // daemon needs (API keys, tokens) goes to `<data_dir>/service.env` at 0600.
 
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
+import { getBuildInfo, loadBuildInfo } from "@bound/shared";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
 import {
@@ -20,10 +21,17 @@ import {
 	type ServiceManager,
 	selectServiceManager,
 } from "./manager.js";
-import { isCompiledBinary, resolveServicePaths, type ServicePaths } from "./paths.js";
+import {
+	type BinaryVersion,
+	binaryDowngrade,
+	describeBinaryVersion,
+	isCompiledBinary,
+	resolveServicePaths,
+	type ServicePaths,
+} from "./paths.js";
 import { missingConfigs, runServicePreflight, type ServicePreflightArgs } from "./preflight.js";
 import { readSupervisorState } from "./supervisor-state.js";
-import { runServiceUpgrade, type ServiceUpgradeArgs } from "./upgrade.js";
+import { probeBinaryVersion, runServiceUpgrade, type ServiceUpgradeArgs } from "./upgrade.js";
 
 const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 
@@ -60,6 +68,42 @@ export interface ServiceCommandDeps {
 	serviceMkdir?: (path: string) => void;
 	/** Windows: copies binaries into the service-owned bin dir (#665); tests inject it like serviceMkdir. */
 	serviceInstallBinaries?: (copies: readonly { from: string; to: string }[]) => void;
+	/**
+	 * Version of the binary at `binary` (`binary --version`), or null when it is
+	 * missing or prints no bound version line (#776).
+	 */
+	probeVersion: (binary: string) => Promise<BinaryVersion | null>;
+	/** Version of the running binary: the one install copies or points the unit at (#776). */
+	selfVersion: () => Promise<BinaryVersion>;
+}
+
+async function runningBinaryVersion(): Promise<BinaryVersion> {
+	await loadBuildInfo();
+	const info = getBuildInfo();
+	return {
+		version: info.version,
+		commit: info.commitHash,
+		...(info.buildTime && info.buildTime !== "unknown" ? { buildTime: info.buildTime } : {}),
+	};
+}
+
+function sameBinary(a: string, b: string, platform: NodeJS.Platform): boolean {
+	return platform === "win32"
+		? win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase()
+		: posix.normalize(a) === posix.normalize(b);
+}
+
+/**
+ * The binary the installed service runs today, which this install replaces:
+ * the manager's own copy (Windows SCM, #665) or the binary the unit names.
+ */
+function currentServiceBinary(
+	mgr: ServiceManager,
+	paths: ServicePaths,
+	current: Awaited<ReturnType<typeof readInstalledUnit>>,
+): string | null {
+	if (mgr.installedExecPath) return mgr.installedExecPath(paths);
+	return current !== null && current !== "foreign" ? current.execPath : null;
 }
 
 function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps {
@@ -75,6 +119,8 @@ function resolveDeps(overrides: Partial<ServiceCommandDeps>): ServiceCommandDeps
 		execPath: process.execPath,
 		processEnv: process.env,
 		kill: process.kill.bind(process),
+		probeVersion: probeBinaryVersion,
+		selfVersion: runningBinaryVersion,
 		...overrides,
 	};
 }
@@ -106,7 +152,10 @@ export interface ServiceInstallArgs {
 	readonly envFile?: string;
 	/** systemd: run `loginctl enable-linger` (default true; `--no-linger` skips it). */
 	readonly linger: boolean;
-	/** Replace a unit that points at another binary or config dir. */
+	/**
+	 * Replace a unit that points at another binary or config dir, and allow
+	 * replacing a release service binary with an older release or a dev build (#776).
+	 */
 	readonly force: boolean;
 }
 
@@ -182,6 +231,27 @@ export async function runServiceInstall(
 		}
 	}
 
+	// #776: the service runs whatever binary ran install, so check it against
+	// the binary it replaces before anything is written.
+	const incoming = await deps.selfVersion();
+	const target = currentServiceBinary(mgr, paths, current);
+	let binaryLine = `Service binary: ${paths.execPath} (${describeBinaryVersion(incoming)})`;
+	if (target !== null && !sameBinary(target, paths.execPath, deps.platform)) {
+		const replaced = await deps.probeVersion(target);
+		const downgrade = binaryDowngrade(replaced, incoming);
+		if (downgrade !== null) {
+			const what = `${target} runs ${describeBinaryVersion(replaced)}, and ${paths.execPath} is ${describeBinaryVersion(incoming)} (${downgrade})`;
+			if (!args.force) {
+				deps.io.error(
+					`refusing to replace the service binary: ${what}. Run \`bound service upgrade\` to change the service's version, or pass --force to install this build anyway`,
+				);
+				return 1;
+			}
+			deps.io.error(`warning: --force: downgrading the service binary: ${what}`);
+		}
+		binaryLine += `, replacing ${target} (${describeBinaryVersion(replaced)})`;
+	}
+
 	const existing = readServiceEnvFile(paths.envFile, deps.fsPlatform);
 	if (!existing.ok) {
 		deps.io.error(existing.error);
@@ -213,6 +283,7 @@ export async function runServiceInstall(
 	for (const warning of installed.value) deps.io.error(`warning: ${warning}`);
 
 	deps.io.log(`Installed ${mgr.kind} service: ${mgr.unitPath}`);
+	deps.io.log(binaryLine);
 	const runs = mgr.installedExecPath?.(paths);
 	if (runs !== undefined && runs !== paths.execPath) {
 		deps.io.log(

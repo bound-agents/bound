@@ -1,4 +1,5 @@
 import { posix, win32 } from "node:path";
+import { compareSemver, isDevVersion } from "@bound/shared";
 
 /** Every path the service commands touch, derived from one config dir. */
 export interface ServicePaths {
@@ -21,6 +22,68 @@ export interface ServicePaths {
 /** True when `main` is the entry of a `bun build --compile` binary. */
 export function isCompiledBinary(main: string = Bun.main): boolean {
 	return main.startsWith("/$bunfs/") || main.startsWith("B:/~BUN/");
+}
+
+/** What a bound binary's `--version` reports (#776). */
+export interface BinaryVersion {
+	version: string;
+	commit: string;
+	/** `built <time>` from the version line; absent when the line has none. */
+	buildTime?: string;
+}
+
+/** `{ version, commit, buildTime }` from a `bound X (<commit>, built <time>)` line, or null. */
+export function parseBinaryVersion(line: string): BinaryVersion | null {
+	const match = /^bound (\S+) \(([^,\s)]+)(?:, built ([^)]+))?\)/.exec(line.trim());
+	if (!match?.[1] || !match[2]) return null;
+	return {
+		version: match[1],
+		commit: match[2],
+		...(match[3] ? { buildTime: match[3].trim() } : {}),
+	};
+}
+
+/** `bound 0.0.316 (a4fa2ef, built <time>)`, or `an unknown version` when the probe failed. */
+export function describeBinaryVersion(v: BinaryVersion | null): string {
+	if (!v) return "an unknown version";
+	return v.buildTime
+		? `bound ${v.version} (${v.commit}, built ${v.buildTime})`
+		: `bound ${v.version} (${v.commit})`;
+}
+
+function buildTimeMs(v: BinaryVersion): number | null {
+	if (!v.buildTime) return null;
+	const ms = Date.parse(v.buildTime);
+	return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Why `incoming` is an older build than `existing` (#776), or null when it is
+ * not. Two releases compare by version. Otherwise (a `dev` build on either
+ * side, e.g. `just install` output) the build timestamps decide, so a dev
+ * build from current main replaces a release and a stale one does not. When
+ * neither applies, a non-release build is refused over a release, since its
+ * age is unknown. The same commit is never a downgrade.
+ */
+export function binaryDowngrade(
+	existing: BinaryVersion | null,
+	incoming: BinaryVersion | null,
+): string | null {
+	if (existing === null || incoming === null) return null;
+	if (existing.commit === incoming.commit && !isDevVersion(existing.commit)) return null;
+	const cmp = compareSemver(incoming.version, existing.version);
+	if (cmp !== null) {
+		return cmp < 0 ? `release ${incoming.version} is older than ${existing.version}` : null;
+	}
+	const inMs = buildTimeMs(incoming);
+	const exMs = buildTimeMs(existing);
+	if (inMs !== null && exMs !== null) {
+		return inMs < exMs ? `built ${incoming.buildTime}, before ${existing.buildTime}` : null;
+	}
+	if (compareSemver(existing.version, existing.version) !== null) {
+		return `${isDevVersion(incoming.version) ? "a dev build" : "a non-release build"} with no build time, over release ${existing.version}`;
+	}
+	return null;
 }
 
 /**

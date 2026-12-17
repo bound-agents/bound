@@ -47,6 +47,10 @@ import { readServiceEnvFile } from "./env-file.js";
 import { bunCommandRunner, type CommandResult, selectServiceManager } from "./manager.js";
 import { verifyManifestSignature } from "./manifest-signature.js";
 import {
+	type BinaryVersion,
+	binaryDowngrade,
+	describeBinaryVersion,
+	parseBinaryVersion,
 	resolveServicePaths,
 	type ServicePaths,
 	serviceBinary,
@@ -172,6 +176,18 @@ export interface ServiceUpgradeDeps {
 	buildCommit: (binary: string) => Promise<string | null>;
 	/** Asks the running supervisor to drain its daemon and re-exec the installed binary (#751). */
 	requestReexec: (paths: ServicePaths) => void;
+	/** The `bound` the operator's PATH resolves to, or null (#776). */
+	findPathBinary: () => string | null;
+	/** What `binary --version` reports, or null when it cannot tell (#776). */
+	binaryVersion: (binary: string) => Promise<BinaryVersion | null>;
+}
+
+/** What `binary --version` reports, or null when it is missing or not a bound binary (#776). */
+export async function probeBinaryVersion(binary: string): Promise<BinaryVersion | null> {
+	if (!existsSync(binary)) return null;
+	const result = await spawnPreflight([binary, "--version"], tmpdir());
+	if (result.code !== 0) return null;
+	return parseBinaryVersion(result.stdout.split("\n")[0] ?? "");
 }
 
 /** Maps `(platform, arch)` to the release target, or explains why there is none. */
@@ -306,6 +322,8 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		freeSpace: probeFreeSpace,
 		buildCommit: probeBuildCommit,
 		requestReexec: (paths) => writeFileSync(supervisorReexecFile(paths.dataDir), ""),
+		findPathBinary: () => Bun.which("bound"),
+		binaryVersion: probeBinaryVersion,
 		...overrides,
 	};
 }
@@ -1382,6 +1400,7 @@ async function runUpgradeSteps(
 			);
 		}
 		deps.io.log(`Upgrade to ${label} complete.`);
+		await warnStalePathBinary(deps, paths);
 		return 0;
 	}
 
@@ -1473,6 +1492,33 @@ async function stageAndPreflight(
 		return await preflight(deps, paths, nextPath(paths.execPath));
 	} catch (error) {
 		return err(`preflight of the new binary could not run: ${errorMessage(error)}`);
+	}
+}
+
+/**
+ * #776: upgrade swaps the service's binaries, not the `bound` on the operator's
+ * PATH (on Windows the service runs its own copy in `<data_dir>\bin`). A PATH
+ * copy older than the new service binary would downgrade the service on the
+ * next `bound service install` from that shell, so say so.
+ */
+async function warnStalePathBinary(deps: ServiceUpgradeDeps, paths: ServicePaths): Promise<void> {
+	try {
+		const onPath = deps.findPathBinary();
+		if (onPath === null) return;
+		const same =
+			deps.platform === "win32"
+				? sameWin32Path(onPath, paths.execPath)
+				: resolve(onPath) === resolve(paths.execPath);
+		if (same) return;
+		const installed = await deps.binaryVersion(paths.execPath);
+		const pathVersion = await deps.binaryVersion(onPath);
+		const older = binaryDowngrade(installed, pathVersion);
+		if (older === null) return;
+		deps.io.error(
+			`warning: the bound on PATH (${onPath}) is ${describeBinaryVersion(pathVersion)}, older than the service's ${describeBinaryVersion(installed)} (${older}). \`bound service install\` run from that shell refuses to downgrade the service; update the PATH copy with the install script or \`just install\`.`,
+		);
+	} catch {
+		// Advisory only: the upgrade itself succeeded.
 	}
 }
 
