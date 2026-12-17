@@ -792,6 +792,7 @@ describe("daemon control (#532)", () => {
 				platform?: NodeJS.Platform;
 				state?: SupervisorState | null;
 				probe?: BinaryVersion | null;
+				deps?: Partial<DaemonControlDeps>;
 			} = {},
 		) {
 			const platform = opts.platform ?? "linux";
@@ -812,6 +813,7 @@ describe("daemon control (#532)", () => {
 						return opts.probe ?? null;
 					},
 					requestReexec: (path) => reexecs.push(path),
+					...opts.deps,
 				},
 			);
 			const control = createDaemonControl({ ...options, platform }, h.deps);
@@ -921,6 +923,221 @@ describe("daemon control (#532)", () => {
 			).reinstallService();
 			expect(!unsupervised.ok && unsupervised.error).toContain("bound supervise");
 			expect(t.writes).toEqual([]);
+		});
+
+		const BUSY = "a service reinstall is already in progress";
+
+		async function expectAllRefused(control: ReturnType<typeof createDaemonControl>) {
+			const results = [
+				await control.restart(),
+				await control.rollover(dist),
+				await control.setServiceEnv({ set: ["BOUND_MEMORY_LOG_MS=1"], unset: [] }),
+				await control.reinstallService(),
+			];
+			for (const r of results) {
+				expect(r.ok).toBe(false);
+				expect(!r.ok && r.error).toContain(BUSY);
+			}
+			expect(control.status().reason).toBe(BUSY);
+		}
+
+		it("reserves the slot before the version probe and releases it on a refusal", async () => {
+			const other = join(root, "other", "bound");
+			let answer: (v: BinaryVersion | null) => void = () => {};
+			const t = reinstallHarness((p) => renderSystemdUnit({ ...p, execPath: other }, env), {
+				deps: {
+					probeVersion: () =>
+						new Promise<BinaryVersion | null>((resolve) => {
+							answer = resolve;
+						}),
+				},
+			});
+			const first = t.control.reinstallService();
+			await expectAllRefused(t.control);
+			answer({ version: "0.0.316", commit: "a4fa2ef" });
+			const result = await first;
+			expect(result).toMatchObject({ ok: false, kind: "refused" });
+			expect(t.h.launches).toEqual([]);
+			expect(t.writes).toEqual([]);
+			// Released: the next request goes through.
+			expect(t.control.status().reason).toBeNull();
+			expect((await t.control.restart()).ok).toBe(true);
+		});
+
+		it("holds the slot through daemon-reload and keeps it for the re-exec", async () => {
+			let finish: (code: number) => void = () => {};
+			const t = reinstallHarness((p) => renderSystemdUnit(p, env), {
+				deps: {
+					run: (argv) =>
+						new Promise((resolve) => {
+							finish = (code) => resolve({ code, stdout: argv.join(" "), stderr: "" });
+						}),
+				},
+			});
+			const first = t.control.reinstallService();
+			// Let it reach the reload.
+			for (let i = 0; i < 5; i++) await Promise.resolve();
+			expect(t.writes).toHaveLength(1);
+			await expectAllRefused(t.control);
+			finish(1);
+			const result = await first;
+			expect(result.ok && result.message).toContain("exited 1");
+			expect(t.writes).toHaveLength(1);
+			t.h.flush();
+			expect(t.reexecs).toHaveLength(1);
+			expect(t.control.status().reason).toBe(BUSY);
+		});
+
+		it("releases the slot when a step throws or a write fails", async () => {
+			const thrower = reinstallHarness((p) => renderSystemdUnit(p, env), {
+				deps: {
+					serviceManager: () => {
+						throw new Error("no uid");
+					},
+				},
+			});
+			await expect(thrower.control.reinstallService()).rejects.toThrow("no uid");
+			expect(thrower.control.status().reason).toBeNull();
+
+			const other = join(root, "other", "bound");
+			const probeThrows = reinstallHarness(
+				(p) => renderSystemdUnit({ ...p, execPath: other }, env),
+				{
+					deps: {
+						probeVersion: async () => {
+							throw new Error("spawn EACCES");
+						},
+					},
+				},
+			);
+			await expect(probeThrows.control.reinstallService()).rejects.toThrow("EACCES");
+			expect((await probeThrows.control.restart()).ok).toBe(true);
+
+			const unwritable = reinstallHarness((p) => renderSystemdUnit(p, env), {
+				deps: {
+					writeUnit: () => {
+						throw new Error("EPERM");
+					},
+				},
+			});
+			expect(await unwritable.control.reinstallService()).toMatchObject({
+				ok: false,
+				kind: "failed",
+			});
+			unwritable.h.flush();
+			expect(unwritable.reexecs).toEqual([]);
+			expect((await unwritable.control.restart()).ok).toBe(true);
+
+			// A deferred re-exec request that throws frees the slot too.
+			const reexecFails = reinstallHarness((p) => renderSystemdUnit(p, env), {
+				deps: {
+					requestReexec: () => {
+						throw new Error("EROFS");
+					},
+				},
+			});
+			expect((await reexecFails.control.reinstallService()).ok).toBe(true);
+			expect(reexecFails.control.status().reason).toBe(BUSY);
+			reexecFails.h.flush();
+			expect(reexecFails.control.status().reason).toBeNull();
+		});
+
+		describe("with a service_env change", () => {
+			const posix = it.skipIf(process.platform === "win32");
+			const envFile = () => join(dataDir, "service.env");
+
+			posix("applies it with the unit in one drain and keeps other keys", async () => {
+				writeServiceEnvFile(
+					envFile(),
+					new Map([
+						["OPENAI_API_KEY", "sk-keep"],
+						["BOUND_LOG_MAX_SIZE", "10m"],
+					]),
+				);
+				const t = reinstallHarness((p) => renderSystemdUnit(p, env));
+				const result = await t.control.reinstallService({
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: ["BOUND_LOG_MAX_SIZE"],
+				});
+				expect(result.ok).toBe(true);
+				const message = result.ok ? result.message : "";
+				expect(message).toContain("set BOUND_MEMORY_LOG_MS");
+				expect(message).toContain("unset BOUND_LOG_MAX_SIZE");
+				expect(message).not.toContain("30000");
+				expect(message).not.toContain("sk-keep");
+				expect(readFileSync(envFile(), "utf-8")).toBe(
+					"BOUND_MEMORY_LOG_MS=30000\nOPENAI_API_KEY=sk-keep\n",
+				);
+				expect(statSync(envFile()).mode & 0o777).toBe(0o600);
+				expect(readServiceEnvCheck(serviceEnvCheckPath(dataDir))?.status).toBe("pending");
+				expect(t.writes).toHaveLength(1);
+				t.h.flush();
+				// One drain: the re-exec only, no separate restart signal.
+				expect(t.reexecs).toHaveLength(1);
+				expect(t.h.signals).toEqual([]);
+			});
+
+			posix("refuses an invalid change before writing the unit or service.env", async () => {
+				writeServiceEnvFile(envFile(), new Map([["OPENAI_API_KEY", "sk-keep"]]));
+				const before = readFileSync(envFile(), "utf-8");
+				const t = reinstallHarness((p) => renderSystemdUnit(p, env));
+				for (const change of [
+					{ set: ["OPENAI_API_KEY=sk-new"], unset: [] },
+					{ set: ["BOUND_MEMORY_LOG_MS=soon"], unset: [] },
+					{ set: ["ghp_pastedSECRET"], unset: [] },
+					{ set: [], unset: ["PATH"] },
+				]) {
+					const result = await t.control.reinstallService(change);
+					expect(result).toMatchObject({ ok: false, kind: "invalid" });
+					expect(!result.ok && result.error).not.toContain("sk-new");
+					expect(!result.ok && result.error).not.toContain("pastedSECRET");
+				}
+				expect(t.writes).toEqual([]);
+				expect(readFileSync(envFile(), "utf-8")).toBe(before);
+				t.h.flush();
+				expect(t.reexecs).toEqual([]);
+				expect(t.h.signals).toEqual([]);
+				expect(t.control.status().reason).toBeNull();
+			});
+
+			it("refuses when service.env is unreadable, and when the unit check fails, writing nothing", async () => {
+				const envWrites: unknown[] = [];
+				const badRead = reinstallHarness((p) => renderSystemdUnit(p, env), {
+					deps: {
+						readEnvFile: () => ({ ok: false, error: "service.env has mode 644" }),
+						writeEnvFile: (...args) => envWrites.push(args),
+					},
+				});
+				const unreadable = await badRead.control.reinstallService({
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: [],
+				});
+				expect(!unreadable.ok && unreadable.error).toContain("mode 644");
+				expect(badRead.writes).toEqual([]);
+
+				const foreign = reinstallHarness(() => "[Service]\nExecStart=/usr/bin/other\n", {
+					deps: {
+						readEnvFile: () => ({ ok: true, value: new Map() }),
+						writeEnvFile: (...args) => envWrites.push(args),
+					},
+				});
+				const refusedUnit = await foreign.control.reinstallService({
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: [],
+				});
+				expect(!refusedUnit.ok && refusedUnit.error).toContain("not written by bound");
+				expect(envWrites).toEqual([]);
+				expect(foreign.control.status().reason).toBeNull();
+			});
+
+			it("treats an empty change as a plain reinstall", async () => {
+				const envWrites: unknown[] = [];
+				const t = reinstallHarness((p) => renderSystemdUnit(p, env), {
+					deps: { writeEnvFile: (...args) => envWrites.push(args) },
+				});
+				expect((await t.control.reinstallService({ set: [], unset: [] })).ok).toBe(true);
+				expect(envWrites).toEqual([]);
+			});
 		});
 	});
 });

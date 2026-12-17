@@ -35,6 +35,7 @@ import { getBuildInfo } from "@bound/shared";
 import { errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
 import {
+	type OperationalEnvPlan,
 	planOperationalEnvChange,
 	readServiceEnvFile,
 	type ServiceEnv,
@@ -396,6 +397,7 @@ export function createDaemonControl(
 	// One restart per process: after the signal the daemon is draining.
 	let requested: string | null = null;
 	const ROLLOVER_IN_PROGRESS = "a rollover is already in progress";
+	const REINSTALL_IN_PROGRESS = "a service reinstall is already in progress";
 
 	// #751: a respawned daemon checks the last service_env change against its own env.
 	if (options.env[SUPERVISED_ENV] === "1") {
@@ -536,70 +538,129 @@ export function createDaemonControl(
 					"service_env refused: on Windows the service account can only read service.env; change it from an elevated terminal with `bound service install --env KEY=VALUE`",
 				);
 			}
-			const plan = planOperationalEnvChange(change);
-			if (!plan.ok) return invalid(plan.error);
-			const existing = deps.readEnvFile(paths.envFile);
-			if (!existing.ok) return refused(`service_env refused: ${existing.error}`);
-			const next = new Map(existing.value);
-			for (const [key, value] of plan.value.set) next.set(key, value);
-			const removed = plan.value.unset.filter((key) => next.delete(key));
-			try {
-				deps.writeEnvFile(paths.envFile, next);
-			} catch (error) {
-				return failed(`writing ${paths.envFile} failed: ${errorMessage(error)}`);
-			}
-			// #751: record what the respawned daemon must see (digests, never values).
-			const expected: Record<string, string | null> = {};
-			for (const [key, value] of plan.value.set) expected[key] = sha256(value);
-			for (const key of plan.value.unset) expected[key] = null;
-			let checkNote =
-				" `daemon status` reports whether the respawned daemon sees the change as lastServiceEnv.";
-			try {
-				deps.writeEnvCheck(envCheckFile, {
-					requested_at: deps.now().toISOString(),
-					requested_by_pid: options.pid,
-					expected,
-					status: "pending",
-					mismatched: [],
-					checked_at: null,
-					checked_pid: null,
-				});
-			} catch (error) {
-				checkNote = ` Recording the post-respawn check failed (${errorMessage(error)}), so nothing will confirm it.`;
-			}
+			const prepared = prepareEnvChange("service_env", change);
+			if (!prepared.ok) return prepared.error;
+			const committed = commitEnvChange(prepared.value);
+			if (!committed.ok) return committed.error;
 			requestRestart();
-			const parts = [
-				...(plan.value.set.size > 0 ? [`set ${[...plan.value.set.keys()].join(", ")}`] : []),
-				...(plan.value.unset.length > 0
-					? [
-							`unset ${plan.value.unset.join(", ")}${removed.length < plan.value.unset.length ? " (absent keys left as they were)" : ""}`,
-						]
-					: []),
-			];
 			const state = deps.readState(paths.stateFile);
 			const respawn = supervisorCan(state, "env-reread")
 				? "`bound supervise` respawns it with the new environment."
 				: `the supervisor (pid ${state?.supervisorPid ?? "unknown"}, commit ${state?.commit ?? "unknown"}) does not report re-reading service.env on respawn, so the change applies at next supervisor restart (the next \`bound service upgrade\` re-execs a supervisor that supports it; otherwise \`bound service stop\` then \`bound service start\`).`;
 			return {
 				ok: true,
-				message: `Updated ${paths.envFile}: ${parts.join("; ")}. Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and ${respawn}${checkNote}`,
+				message: `${describeEnvChange(prepared.value)} Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and ${respawn}${committed.value}`,
 			};
 		},
 
-		async reinstallService() {
+		async reinstallService(change?: DaemonServiceEnvChange) {
 			const problem = guard();
 			if (problem) return refused(`service_reinstall refused: ${problem}`);
-			return reinstall();
+			// Reserve the slot before the first await (as rollover does, #617), so a
+			// restart, rollover, service_env, or second reinstall arriving while this
+			// one probes `--version` or runs `daemon-reload` is refused. Every exit
+			// that does not end in a drain request releases it, including a throw.
+			requested = REINSTALL_IN_PROGRESS;
+			let result: DaemonControlResult;
+			try {
+				result = await reinstall(
+					change && (change.set.length > 0 || change.unset.length > 0) ? change : undefined,
+				);
+			} catch (error) {
+				requested = null;
+				throw error;
+			}
+			if (!result.ok) requested = null;
+			return result;
 		},
 	};
+
+	interface PreparedEnvChange {
+		readonly next: ServiceEnv;
+		readonly plan: OperationalEnvPlan;
+		readonly removed: readonly string[];
+	}
+
+	/**
+	 * Validates a `service_env` change against the allowlist and merges it into
+	 * the current `service.env` in memory; writes nothing. Other keys are kept.
+	 */
+	function prepareEnvChange(
+		label: string,
+		change: DaemonServiceEnvChange,
+	): Result<PreparedEnvChange, DaemonControlResult> {
+		const plan = planOperationalEnvChange(change);
+		if (!plan.ok) return { ok: false, error: invalid(plan.error) };
+		const existing = deps.readEnvFile(paths.envFile);
+		if (!existing.ok) return { ok: false, error: refused(`${label} refused: ${existing.error}`) };
+		const next = new Map(existing.value);
+		for (const [key, value] of plan.value.set) next.set(key, value);
+		const removed = plan.value.unset.filter((key) => next.delete(key));
+		return { ok: true, value: { next, plan: plan.value, removed } };
+	}
+
+	/** Writes the merged `service.env` and the #751 check record; returns the check note. */
+	function commitEnvChange(prepared: PreparedEnvChange): Result<string, DaemonControlResult> {
+		try {
+			deps.writeEnvFile(paths.envFile, prepared.next);
+		} catch (error) {
+			return {
+				ok: false,
+				error: failed(`writing ${paths.envFile} failed: ${errorMessage(error)}`),
+			};
+		}
+		// #751: record what the respawned daemon must see (digests, never values).
+		const expected: Record<string, string | null> = {};
+		for (const [key, value] of prepared.plan.set) expected[key] = sha256(value);
+		for (const key of prepared.plan.unset) expected[key] = null;
+		try {
+			deps.writeEnvCheck(envCheckFile, {
+				requested_at: deps.now().toISOString(),
+				requested_by_pid: options.pid,
+				expected,
+				status: "pending",
+				mismatched: [],
+				checked_at: null,
+				checked_pid: null,
+			});
+		} catch (error) {
+			return {
+				ok: true,
+				value: ` Recording the post-respawn check failed (${errorMessage(error)}), so nothing will confirm it.`,
+			};
+		}
+		return {
+			ok: true,
+			value:
+				" `daemon status` reports whether the respawned daemon sees the change as lastServiceEnv.",
+		};
+	}
+
+	/** `Updated <file>: set A; unset B.` Key names only. */
+	function describeEnvChange(prepared: PreparedEnvChange): string {
+		const { plan, removed } = prepared;
+		const parts = [
+			...(plan.set.size > 0 ? [`set ${[...plan.set.keys()].join(", ")}`] : []),
+			...(plan.unset.length > 0
+				? [
+						`unset ${plan.unset.join(", ")}${removed.length < plan.unset.length ? " (absent keys left as they were)" : ""}`,
+					]
+				: []),
+		];
+		return `Updated ${paths.envFile}: ${parts.join("; ")}.`;
+	}
 
 	/**
 	 * `service_reinstall` (#654) after the supervision guard: re-renders the
 	 * launchd plist or systemd user unit for this daemon's installed binary and
-	 * config dir, then has the supervisor drain the daemon and re-exec into that
-	 * binary. Windows SCM registration needs elevation, so it is refused there.
+	 * config dir, optionally applies an allowlisted `service_env` change, then
+	 * has the supervisor drain the daemon once and re-exec into that binary.
+	 * Everything is validated before the first write. Windows SCM registration
+	 * needs elevation, so it is refused there.
 	 */
-	async function reinstall(): Promise<DaemonControlResult> {
+	async function reinstall(
+		change: DaemonServiceEnvChange | undefined,
+	): Promise<DaemonControlResult> {
 		const no = (why: string) => refused(`service_reinstall refused: ${why}`);
 		if (options.platform === "win32") {
 			return no(
@@ -610,6 +671,12 @@ export function createDaemonControl(
 			return no(
 				`this daemon runs from source (${paths.scriptPath}); the service unit must name a compiled bound binary`,
 			);
+		}
+		let envChange: PreparedEnvChange | null = null;
+		if (change) {
+			const prepared = prepareEnvChange("service_reinstall", change);
+			if (!prepared.ok) return prepared.error;
+			envChange = prepared.value;
 		}
 		const state = deps.readState(paths.stateFile);
 		if (state && state.binary !== paths.execPath) {
@@ -665,11 +732,20 @@ export function createDaemonControl(
 		});
 		const changed = unit !== current;
 		const notes: string[] = [];
+		let envNote = "";
+		if (envChange) {
+			const committed = commitEnvChange(envChange);
+			if (!committed.ok) return committed.error;
+			envNote = `${describeEnvChange(envChange)}${committed.value}`;
+		}
+		const envWritten = envChange
+			? ` ${paths.envFile} was already updated and applies at the next restart.`
+			: "";
 		if (changed) {
 			try {
 				deps.writeUnit(mgr.unitPath, unit);
 			} catch (error) {
-				return failed(`writing ${mgr.unitPath} failed: ${errorMessage(error)}`);
+				return failed(`writing ${mgr.unitPath} failed: ${errorMessage(error)}.${envWritten}`);
 			}
 			if (mgr.kind === "systemd") {
 				const argv = ["systemctl", "--user", "daemon-reload"];
@@ -688,9 +764,10 @@ export function createDaemonControl(
 		const wrote = changed
 			? `Rewrote ${mgr.unitPath} for ${paths.execPath} (${describeBinaryVersion(incoming)})${replacing}.`
 			: `${mgr.unitPath} already matches ${paths.execPath} (${describeBinaryVersion(incoming)}); left it unchanged.`;
+		if (envNote) notes.push(envNote);
 
 		if (supervisorCan(state, "reexec")) {
-			requested = "a service reinstall is already in progress";
+			requested = REINSTALL_IN_PROGRESS;
 			deps.defer(() => {
 				try {
 					deps.requestReexec(supervisorReexecFile(paths.dataDir));
@@ -708,12 +785,17 @@ export function createDaemonControl(
 			};
 		}
 		requestRestart();
+		const envStale =
+			envChange && !supervisorCan(state, "env-reread")
+				? ["The service.env change also waits for that restart."]
+				: [];
 		return {
 			ok: true,
 			message: [
 				wrote,
 				...notes,
 				`The supervisor (pid ${state?.supervisorPid ?? "unknown"}, commit ${state?.commit ?? "unknown"}) cannot re-exec itself, so only the daemon restarts (drained); supervisor changes apply at the next service-manager restart (\`bound service stop\` then \`bound service start\`).`,
+				...envStale,
 			].join(" "),
 		};
 	}

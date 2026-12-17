@@ -122,8 +122,10 @@ export interface DaemonControl {
 	 * Re-renders this host's launchd plist or systemd user unit for the daemon's
 	 * own installed binary and config dir, refusing an older build than the one
 	 * the unit runs (#776), then asks the supervisor to drain and re-exec into
-	 * that binary (#654). Refused on Windows, where SCM registration needs
-	 * elevation.
+	 * that binary (#654). An optional `change` applies the same allowlisted
+	 * `service.env` update as {@link setServiceEnv}, validated before anything is
+	 * written, so both land in one drain. Refused on Windows, where SCM
+	 * registration needs elevation.
 	 */
-	reinstallService(): Promise<DaemonControlResult>;
+	reinstallService(change?: DaemonServiceEnvChange): Promise<DaemonControlResult>;
 }

@@ -287,13 +287,19 @@ the daemon runs it outside the sandbox:
   directory, and when the unit runs a newer build than the daemon's (use `bound service upgrade`
   instead). An unchanged unit is left as is. On Linux it runs `systemctl --user daemon-reload`; on
   macOS launchd reads the new plist the next time it loads the agent. A supervisor that cannot
-  re-execute gets a daemon-only restart. It leaves `service.env` alone and is refused on Windows,
-  where the service needs an elevated `bound service install`.
+  re-execute gets a daemon-only restart. With `set` and `unset`, it also makes the same
+  `service.env` change as `service_env`, in the same restart. The change is checked first, and
+  nothing is written if it is refused; other keys in `service.env` are kept. It is refused on
+  Windows, where the service needs an elevated `bound service install`.
+- While a `restart`, `rollover`, `service_env`, or `service_reinstall` is in progress, the others
+  are refused until the daemon comes back.
 
 All four actions refuse unless the daemon runs under `bound supervise`, and `rollover` and
-`service_reinstall` refuse a daemon started from source. Restart and rollover are also available to local scripts at
-`GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` with a
-`{"path": "..."}` body. These routes answer only connections from the local machine, and each
+`service_reinstall` refuse a daemon started from source. Local scripts can reach restart,
+rollover, and reinstall at `GET /api/daemon/status`, `POST /api/daemon/restart`,
+`POST /api/daemon/rollover` with a `{"path": "..."}` body, and `POST /api/daemon/reinstall` with
+an empty body or `{"set": ["KEY=VALUE"], "unset": ["KEY"]}` (the `service_env` keys only; the
+endpoint takes no paths). These routes answer only connections from the local machine, and each
 `POST` must send the `x-bound-daemon-control: 1` header.
 
 :::caution[Reverse proxies on the same host]
@@ -306,6 +312,8 @@ requests from remote clients. If you front the web port with a local proxy, bloc
 ```bash
 curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' \
   -d '{"path": "/path/to/bound/dist"}' http://localhost:3001/api/daemon/rollover
+curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' \
+  -d '{"set": ["BOUND_MEMORY_LOG_MS=30000"]}' http://localhost:3001/api/daemon/reinstall
 ```
 
 ## Roll out a release across the cluster

@@ -30,6 +30,14 @@ export function isLoopbackPeer(env: unknown, request: Request): boolean {
 
 const rolloverBody = z.object({ path: z.string().min(1) }).strict();
 
+/** `POST /reinstall`: an optional allowlisted `service.env` change, nothing else (no paths). */
+const reinstallBody = z
+	.object({
+		set: z.array(z.string()).max(16).optional(),
+		unset: z.array(z.string()).max(16).optional(),
+	})
+	.strict();
+
 function resultStatus(result: DaemonControlResult): 200 | 400 | 409 | 500 {
 	if (result.ok) return 200;
 	if (result.kind === "invalid") return 400;
@@ -38,7 +46,9 @@ function resultStatus(result: DaemonControlResult): 200 | 400 | 409 | 500 {
 
 /**
  * Daemon control (#532): `GET /status`, `POST /restart`, `POST /rollover`
- * (`{ "path": "<abs build dir or bound binary>" }`). Loopback peers only, and
+ * (`{ "path": "<abs build dir or bound binary>" }`), and `POST /reinstall`
+ * (#654; optional `{ "set": ["KEY=VALUE"], "unset": ["KEY"] }` limited to the
+ * `service_env` allowlist). Loopback peers only, and
  * every POST needs the {@link DAEMON_CONTROL_HEADER} header. The daemon runs
  * the action outside the `boundless` sandbox; `null` control (no supervision
  * wiring) answers 503.
@@ -78,6 +88,35 @@ export function createDaemonRoutes(control: DaemonControl | null) {
 				);
 			}
 			const result = await (control as DaemonControl).rollover(parsed.data.path);
+			return c.json(result, resultStatus(result));
+		})
+		.post("/reinstall", async (c) => {
+			const text = await c.req.text();
+			let body: unknown = {};
+			if (text.trim() !== "") {
+				try {
+					body = JSON.parse(text);
+				} catch {
+					return c.json({ ok: false, kind: "invalid", error: "body must be JSON" }, 400);
+				}
+			}
+			const parsed = reinstallBody.safeParse(body);
+			if (!parsed.success) {
+				// Fixed text: the body may carry a pasted secret, so it is never echoed.
+				return c.json(
+					{
+						ok: false,
+						kind: "invalid",
+						error: 'body must be empty or { "set": ["KEY=VALUE"], "unset": ["KEY"] }',
+					},
+					400,
+				);
+			}
+			const set = parsed.data.set ?? [];
+			const unset = parsed.data.unset ?? [];
+			const result = await (control as DaemonControl).reinstallService(
+				set.length > 0 || unset.length > 0 ? { set, unset } : undefined,
+			);
 			return c.json(result, resultStatus(result));
 		});
 }

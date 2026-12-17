@@ -48,8 +48,10 @@ function fakeControl(
 			calls.push(`env:${change.set.join(",")}|${change.unset.join(",")}`);
 			return results.setServiceEnv ?? { ok: true, message: "Updated service.env" };
 		},
-		reinstallService: async () => {
-			calls.push("reinstall");
+		reinstallService: async (change) => {
+			calls.push(
+				change ? `reinstall:${change.set.join(",")}|${change.unset.join(",")}` : "reinstall",
+			);
 			return results.reinstallService ?? { ok: true, message: "Rewrote the unit" };
 		},
 	};
@@ -222,6 +224,31 @@ describe("daemon tool (#532)", () => {
 	});
 
 	describe("service_reinstall (#654)", () => {
+		it("forwards an optional service_env change and logs keys only", async () => {
+			const { control, calls } = fakeControl();
+			const logged: unknown[] = [];
+			const record = (...args: unknown[]) => logged.push(args);
+			const ctx: ToolContext = {
+				...ctxWith(control),
+				logger: { debug: record, info: record, warn: record, error: record },
+			};
+			const tool = createDaemonTool(ctx);
+			expect(
+				await tool.execute({
+					action: "service_reinstall",
+					set: ["BOUND_MEMORY_LOG_MS=30000"],
+					unset: ["ghp_pasted-secret"],
+				}),
+			).toBe("Rewrote the unit");
+			await tool.execute({ action: "service_reinstall", set: [], unset: null });
+			expect(calls).toEqual(["reinstall:BOUND_MEMORY_LOG_MS=30000|ghp_pasted-secret", "reinstall"]);
+			const audit = JSON.stringify(logged);
+			expect(audit).toContain("Service reinstall requested");
+			expect(audit).toContain("BOUND_MEMORY_LOG_MS");
+			expect(audit).not.toContain("30000");
+			expect(audit).not.toContain("pasted-secret");
+		});
+
 		it("passes through to daemon control and surfaces refusals", async () => {
 			const { control, calls } = fakeControl();
 			expect(

@@ -5,7 +5,9 @@ import { createDaemonRoutes, DAEMON_CONTROL_HEADER, isLoopbackPeer } from "../da
 const LOOPBACK_ENV = { requestIP: () => ({ address: "127.0.0.1" }) };
 const REMOTE_ENV = { requestIP: () => ({ address: "192.168.1.20" }) };
 
-function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonControlResult>> = {}) {
+function fakeControl(
+	results: Partial<Record<"restart" | "rollover" | "reinstallService", DaemonControlResult>> = {},
+) {
 	const calls: string[] = [];
 	const status: DaemonControlStatus = {
 		supervised: true,
@@ -28,7 +30,12 @@ function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonContr
 			return results.rollover ?? { ok: true, message: "Rollover started" };
 		},
 		setServiceEnv: async () => ({ ok: true, message: "Updated" }),
-		reinstallService: async () => ({ ok: true, message: "Rewrote" }),
+		reinstallService: async (change) => {
+			calls.push(
+				change ? `reinstall:${change.set.join(",")}|${change.unset.join(",")}` : "reinstall",
+			);
+			return results.reinstallService ?? { ok: true, message: "Rewrote" };
+		},
 	};
 	return { control, calls };
 }
@@ -123,6 +130,72 @@ describe("/api/daemon routes (#532)", () => {
 		);
 		expect(notJson.status).toBe(400);
 		expect(calls).toEqual([]);
+	});
+
+	it("serves reinstall with an empty body or an allowlist-shaped change only (#654)", async () => {
+		const { control, calls } = fakeControl();
+		const app = createDaemonRoutes(control);
+		const empty = await app.request(
+			"/reinstall",
+			{ method: "POST", headers: { [DAEMON_CONTROL_HEADER]: "1" } },
+			LOOPBACK_ENV,
+		);
+		expect(empty.status).toBe(200);
+		expect(await empty.json()).toEqual({ ok: true, message: "Rewrote" });
+		expect((await app.request("/reinstall", post({}), LOOPBACK_ENV)).status).toBe(200);
+		expect(
+			(await app.request("/reinstall", post({ set: [], unset: [] }), LOOPBACK_ENV)).status,
+		).toBe(200);
+		const withEnv = await app.request(
+			"/reinstall",
+			post({ set: ["BOUND_MEMORY_LOG_MS=30000"], unset: ["BOUND_LOG_MAX_SIZE"] }),
+			LOOPBACK_ENV,
+		);
+		expect(withEnv.status).toBe(200);
+		expect(calls).toEqual([
+			"reinstall",
+			"reinstall",
+			"reinstall",
+			"reinstall:BOUND_MEMORY_LOG_MS=30000|BOUND_LOG_MAX_SIZE",
+		]);
+	});
+
+	it("refuses reinstall without the header, from a remote peer, or with extra fields", async () => {
+		const { control, calls } = fakeControl();
+		const app = createDaemonRoutes(control);
+		expect((await app.request("/reinstall", post({}, false), LOOPBACK_ENV)).status).toBe(403);
+		expect((await app.request("/reinstall", post({}), REMOTE_ENV)).status).toBe(403);
+		for (const body of [
+			{ path: "/tmp/unit" },
+			{ env: { OPENAI_API_KEY: "sk-secret" } },
+			{ set: "BOUND_MEMORY_LOG_MS=1" },
+			{ set: [1] },
+			{ set: Array.from({ length: 17 }, () => "BOUND_MEMORY_LOG_MS=1") },
+		]) {
+			const res = await app.request("/reinstall", post(body), LOOPBACK_ENV);
+			expect(res.status).toBe(400);
+			expect(await res.text()).not.toContain("sk-secret");
+		}
+		const notJson = await app.request(
+			"/reinstall",
+			{ method: "POST", headers: { [DAEMON_CONTROL_HEADER]: "1" }, body: "nope" },
+			LOOPBACK_ENV,
+		);
+		expect(notJson.status).toBe(400);
+		expect(calls).toEqual([]);
+
+		const refused = fakeControl({
+			reinstallService: { ok: false, kind: "refused", error: "in progress" },
+		});
+		const r = await createDaemonRoutes(refused.control).request(
+			"/reinstall",
+			post({}),
+			LOOPBACK_ENV,
+		);
+		expect(r.status).toBe(409);
+		expect(
+			(await createDaemonRoutes(null).request("/reinstall", post({}), LOOPBACK_ENV)).status,
+		).toBe(503);
 	});
 
 	it("classifies loopback peers", () => {

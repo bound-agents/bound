@@ -45,16 +45,16 @@ const daemonSchema = z.object({
 		.array(z.string())
 		.optional()
 		.describe(
-			`service_env only: KEY=VALUE entries to write; keys limited to ${SERVICE_ENV_OPERATIONAL_KEYS.join(", ")}`,
+			`service_env and service_reinstall: KEY=VALUE entries to write; keys limited to ${SERVICE_ENV_OPERATIONAL_KEYS.join(", ")}`,
 		),
 	unset: z
 		.array(z.string())
 		.optional()
-		.describe("service_env only: keys to remove (same allowlist)"),
+		.describe("service_env and service_reinstall: keys to remove (same allowlist)"),
 });
 
 const DESCRIPTION =
-	"Restart this host's bound daemon, roll it onto a local build, change its operational service environment, reinstall its service unit, or drive the staged cluster rollout. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it, writes its data dir, or copies binaries. restart, rollover, service_env and service_reinstall require the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover. service_env writes only the allowlisted non-secret operational variables into <data_dir>/service.env (kept 0600; never reads values back) and then requests the same drained restart; anything else, secrets included, is refused and stays with `bound service install --env`; it is refused on Windows. service_reinstall re-renders the launchd plist or systemd user unit from the daemon's own installed binary and config dir (refusing an older build than the one the unit names), then the supervisor drains the daemon and re-execs onto that binary (a supervisor without re-exec gets a daemon-only restart); it is refused on Windows, where the SCM needs an elevated `bound service install`. rollout_status reads the cluster rollout; rollout_set, rollout_resume and rollout_clear change it and are refused unless cluster dev-mode is on (an operator turns it on in the web UI under Network > Rollout).";
+	"Restart this host's bound daemon, roll it onto a local build, change its operational service environment, reinstall its service unit, or drive the staged cluster rollout. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it, writes its data dir, or copies binaries. restart, rollover, service_env and service_reinstall require the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover. service_env writes only the allowlisted non-secret operational variables into <data_dir>/service.env (kept 0600; never reads values back) and then requests the same drained restart; anything else, secrets included, is refused and stays with `bound service install --env`; it is refused on Windows. service_reinstall re-renders the launchd plist or systemd user unit from the daemon's own installed binary and config dir (refusing an older build than the one the unit names), then the supervisor drains the daemon and re-execs onto that binary (a supervisor without re-exec gets a daemon-only restart); optional set/unset apply the same allowlisted service.env change in that one drain, validated before anything is written; it is refused on Windows, where the SCM needs an elevated `bound service install`. rollout_status reads the cluster rollout; rollout_set, rollout_resume and rollout_clear change it and are refused unless cluster dev-mode is on (an operator turns it on in the web UI under Network > Rollout).";
 
 /** The calling thread and its owner, so the post-rollover daemon can wake it (#577). */
 function rolloverCaller(ctx: ToolContext): DaemonRolloverCaller | undefined {
@@ -136,10 +136,15 @@ export function createDaemonTool(ctx: ToolContext): RegisteredTool {
 					const result = await control.restart();
 					return result.ok ? result.message : `Error: ${result.error}`;
 				}
-				if (action === "service_env") {
+				if (action === "service_env" || action === "service_reinstall") {
 					const set = parsed.value.set ?? [];
 					const unset = parsed.value.unset ?? [];
-					const result = await control.setServiceEnv({ set, unset });
+					const reinstall = action === "service_reinstall";
+					const result = reinstall
+						? await control.reinstallService(
+								set.length > 0 || unset.length > 0 ? { set, unset } : undefined,
+							)
+						: await control.setServiceEnv({ set, unset });
 					// Audit by key only: values never reach the log or the reply. Entries
 					// that are not an allowlisted key (a malformed set entry, a pasted
 					// secret in unset) are counted, never logged.
@@ -156,22 +161,21 @@ export function createDaemonTool(ctx: ToolContext): RegisteredTool {
 						threadId: ctx.threadId,
 					};
 					if (result.ok) {
-						ctx.logger.info("[daemon] Service environment changed", keys);
+						ctx.logger.info(
+							reinstall
+								? "[daemon] Service reinstall requested"
+								: "[daemon] Service environment changed",
+							keys,
+						);
 						return result.message;
 					}
 					// The refusal is logged by kind only; its text stays in the reply.
-					ctx.logger.warn("[daemon] Service environment change refused", {
-						...keys,
-						kind: result.kind,
-					});
-					return `Error: ${result.error}`;
-				}
-				if (action === "service_reinstall") {
-					const result = await control.reinstallService();
-					if (result.ok) {
-						ctx.logger.info("[daemon] Service reinstall requested", { threadId: ctx.threadId });
-						return result.message;
-					}
+					ctx.logger.warn(
+						reinstall
+							? "[daemon] Service reinstall refused"
+							: "[daemon] Service environment change refused",
+						{ ...keys, kind: result.kind },
+					);
 					return `Error: ${result.error}`;
 				}
 				if (!path)

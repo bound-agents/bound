@@ -11,6 +11,7 @@ import {
 	formatRolloutView,
 	rolloutWriteFailure,
 	runRolloutClear,
+	runRolloutResume,
 	runRolloutSet,
 } from "../commands/rollout";
 
@@ -217,10 +218,23 @@ describe("boundctl rollout (#344)", () => {
 	});
 
 	it("points a read-only database at the daemon tool's rollout actions (#654)", async () => {
-		// A live target, so clear has something to write.
+		// A live target and halt, so clear and resume have something to write.
 		expect(await main(["rollout", "set", "v0.0.299", "--data-dir", dataDir], captureIO().io)).toBe(
 			0,
 		);
+		const writable = open();
+		haltRollout(
+			writable,
+			{
+				site_id: "site-b",
+				host_name: "spoke-b",
+				version: "0.0.299",
+				error: "preflight failed",
+				halted_at: new Date().toISOString(),
+			},
+			"site-b",
+		);
+		writable.close();
 		// What a sandboxed shell sees: SQLITE_READONLY on the first write.
 		const db = new Database(join(dataDir, "bound.db"), { readonly: true });
 		try {
@@ -228,8 +242,11 @@ describe("boundctl rollout (#344)", () => {
 				(io: CliIO) =>
 					runRolloutSet(db, io, { version: "0.0.303", hubFirst: false, hubOnly: true }),
 				(io: CliIO) => runRolloutClear(db, io),
+				(io: CliIO) => runRolloutResume(db, io),
 			]) {
 				const out = captureIO();
+				expect(run(out.io)).toBe(1);
+				expect(out.logs).toEqual([]);
 				expect(run(out.io)).toBe(1);
 				const text = out.errors.join("\n");
 				expect(text).toContain("readonly database");
@@ -240,6 +257,12 @@ describe("boundctl rollout (#344)", () => {
 		} finally {
 			db.close();
 		}
+		// Nothing changed: the halt and target are still live.
+		const after = open();
+		const snapshot = readRolloutSnapshot(after);
+		after.close();
+		expect(snapshot.target?.version).toBe("0.0.299");
+		expect(snapshot.halt?.host_name).toBe("spoke-b");
 		expect(rolloutWriteFailure("rollout set", new Error("disk I/O error"))).toBe(
 			"rollout set failed: disk I/O error",
 		);
