@@ -37,8 +37,7 @@ function props(): ChatViewProps {
 					toolName: "boundless_bash",
 					startTime: Date.now(),
 					args: { command: "bun test" },
-					stdout: "line 1
-line 2",
+					stdout: "line 1\nline 2",
 				},
 			],
 		]),
