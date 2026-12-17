@@ -50,6 +50,13 @@ describe("memory tool", () => {
 		}
 	});
 
+	it("advertises the bundled memory skill and explains what pinning changes", () => {
+		const description = createMemoryTool(ctx).toolDefinition.function.description ?? "";
+		expect(description).toContain("Activate `bound-memory`");
+		expect(description).toContain("prompt space on every turn");
+		expect(description).toContain("not authority");
+	});
+
 	describe("store action", () => {
 		it("should persist a memory entry with key and value", async () => {
 			const tool = createMemoryTool(ctx);

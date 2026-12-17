@@ -26,14 +26,14 @@ Each tier gives an entry a different role in context:
 
 | Tier | Context role |
 | --- | --- |
-| `pinned` | Supplies a full body to working knowledge for durable rules and corrections |
+| `pinned` | Includes the full body in working knowledge on every turn |
 | `summary` | Supplies condensed working knowledge when selected within the summary budget |
 | `default` | Remains searchable and eligible for relevance retrieval |
 | `detail` | Remains archive detail, normally represented by its title until retrieved |
 
-Pinned and summary material consume prompt space, so Bound enforces configured budgets for
-each tier. See the [configuration reference](/bound/reference/configuration/) for current
-memory limits and defaults.
+Pinning takes prompt space on unrelated turns and can change how the model handles them. It
+changes how often the model sees an entry, not how authoritative the entry is. See the
+[configuration reference](/bound/reference/configuration/) for memory limits and defaults.
 
 ## Knowledge graph
 
@@ -47,9 +47,9 @@ context.
 
 ## Context model
 
-Bound pins high-priority rules and a set of summaries so they stay in context across turns,
-surfaces the entries relevant to the current turn, and keeps deeper details searchable by
-title. Searching memory returns short snippets for matching entries. When a turn needs the full
+Bound includes pinned entries and a bounded set of summaries in working knowledge, surfaces
+entries relevant to the current turn, and keeps deeper details searchable by title. Searching
+memory returns short snippets for matching entries. When a turn needs the full
 body behind a title or search hit, the agent reads it on demand through the read-only `query`
 tool, which keeps the default prompt small while the archive stays reachable.
 

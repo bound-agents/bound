@@ -26,6 +26,16 @@ describe("bundled-skills generated module", () => {
 		expect(BUNDLED_SKILLS).toEqual(fromSource);
 	});
 
+	it("embeds bound-memory verbatim with its declared tools", () => {
+		const skill = BUNDLED_SKILLS.find((entry) => entry.name === "bound-memory");
+		const source = readFileSync(
+			new URL("../bundled-skills/bound-memory/SKILL.md", import.meta.url),
+			"utf-8",
+		);
+		expect(skill?.allowedTools).toBe("memory query");
+		expect(skill?.files).toContainEqual({ path: "SKILL.md", content: source });
+	});
+
 	it("every bundled skill has a SKILL.md with matching name", () => {
 		for (const skill of BUNDLED_SKILLS) {
 			const skillMd = skill.files.find((f) => f.path === "SKILL.md");

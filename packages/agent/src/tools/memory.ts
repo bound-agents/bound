@@ -29,7 +29,7 @@ const memorySchema = z.object({
 		.enum(["pinned", "summary", "default", "detail"])
 		.optional()
 		.describe(
-			"Memory tier (for store). Pass 'pinned' to make a memory durable across context compaction (operational rules, feedback corrections, policy pointers, explicit pins). Defaults to 'default'.",
+			"Memory tier (for store). A new entry defaults to 'default'; omitting tier on update preserves it. 'pinned' includes the full body every turn, even when unrelated. Key names never auto-pin.",
 		),
 	prefix: z.string().optional().describe("Key prefix for batch forget"),
 	source_key: z.string().optional().describe("Source memory key (for connect, disconnect)"),
@@ -470,12 +470,12 @@ function handleNeighbors(args: MemoryInput, ctx: ToolContext): string {
 export function createMemoryTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"memory",
-		"Your durable cross-session knowledge graph — entries persist across sessions and surface back into context automatically, so reach for it instead of re-deriving what you already worked out. Actions, and when to use each:\n" +
-			"- store: when you learn something worth reusing later — a durable fact, a research finding, a user preference, a correction, or an operating rule. Use a descriptive, namespaced key (e.g. 'curiosity:*', 'person:*'). Pass tier='pinned' for rules/corrections/policy that must survive context compaction; tier is the single source of truth for pinning (key naming never auto-pins), and pinned space is capped, so keep pinned entries lean.\n" +
+		"Your durable cross-session knowledge graph. Activate `bound-memory` when deciding what to remember, how to write it, or when to revise or retire it. Actions, and when to use each:\n" +
+			"- store: keep knowledge worth reusing later under a descriptive, namespaced key (e.g. 'curiosity:*', 'person:*'). Use 'pinned' only for entries needed before relevance can tell you to look. The full text takes prompt space on every turn and can steer unrelated work. Pinning changes visibility, not authority; keep pinned entries short.\n" +
 			"- search: before answering or starting work that prior knowledge might bear on, rather than researching from scratch. Returns up to 20 FTS5-ranked matches with 100-character snippets; to read a full entry body (including detail-tier entries), use the read-only `query` tool against `semantic_memory`.\n" +
 			"- connect / disconnect: link related entries so retrieval surfaces them together; relation must be one of CANONICAL_RELATIONS, with any bespoke phrasing in 'context' rather than the relation.\n" +
 			"- traverse / neighbors: walk the graph outward from a known entry to gather related context.\n" +
-			"- forget: retire an entry that is obsolete or wrong.\n" +
+			"- forget: retire an entry that no longer serves a purpose, is wrong, or that someone asked you to forget.\n" +
 			"- agent_name: optional. Target an auxiliary agent's memory namespace (main agent only; ignored when running as an aux). Lets the main agent read and write an aux identity's memory.",
 		memorySchema,
 	);

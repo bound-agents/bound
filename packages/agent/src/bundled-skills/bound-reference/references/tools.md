@@ -65,7 +65,7 @@ Activate `yard-recipes` before writing a nontrivial program. The QuickJS generat
 
 ### `memory`
 
-On the main agent, `agent_name` targets an active aux identity's namespace; inside an aux, it is ignored and operations stay in that aux's namespace. `search` returns snippets only, so read full bodies through `query`. See `references/memory.md`.
+Activate `bound-memory` for writing, weighing, and revising memories. On the main agent, `agent_name` targets an active aux identity's namespace; inside an aux, it is ignored and operations stay in that aux's namespace. `search` returns snippets only, so read full bodies through `query`. See `references/memory.md` for tier and retrieval mechanics.
 
 ### `web_fetch` and `web_search`
 

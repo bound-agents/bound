@@ -57,7 +57,7 @@ Bound stores cross-session knowledge in a replicated graph and loads a bounded v
 
 | Tier | Best used for | Context behavior |
 | --- | --- | --- |
-| `pinned` | Standing rules, operator preferences, and corrections | Included in full on every turn within configured caps |
+| `pinned` | Entries the agent needs even on unrelated turns | Included in full on every turn within configured caps |
 | `summary` | Condensed overviews of ongoing projects or topics | Included in working knowledge within the summary budget |
 | `default` | General facts and working notes | Searchable and eligible for turn-relevance retrieval |
 | `detail` | Deep reference notes and large findings | Surfaced by title until retrieved on demand |
@@ -67,7 +67,7 @@ Bound stores cross-session knowledge in a replicated graph and loads a bounded v
 Ask the agent directly in any thread to record durable instructions at the appropriate tier:
 
 ```text
-Remember as a pinned rule under policy:releases that we always verify SHA256SUMS before publishing.
+Remember under policy:releases that we always verify SHA256SUMS before publishing.
 ```
 
 For longer background material that belongs in the archive:
@@ -76,7 +76,9 @@ For longer background material that belongs in the archive:
 Store the deployment checklist under ops:deploy-checklist as a detail entry.
 ```
 
-Keep `pinned` entries short and specific so they fit within the pinned-memory budget.
+Keep pinned entries short. Pinning makes the text more visible, not more authoritative. If a
+rule is temporary, add a `Sunset: review when …` note with the condition for revisiting it.
+Bound does not expire entries based on that note.
 
 ### Connect related memory entries
 

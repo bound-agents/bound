@@ -37,9 +37,9 @@ additional material without adding all of it to the thread's instructions. See t
 [HTTP API reference](/bound/reference/http-api/#skills) for name, description, and body size
 limits.
 
-Bound ships a small set of bundled (built-in) skills, such as `bound-reference` and
-`skill-authoring`, so deep guidance lives in activatable bodies instead of occupying every
-turn's context. A bundled skill that an operator deletes stays deleted.
+Bound ships bundled skills such as `bound-reference` and `skill-authoring`. Activate
+`bound-memory` when deciding what to keep in memory or how to revisit older entries. Skill
+bodies load on activation. A bundled skill that an operator deletes stays deleted.
 
 ## Import a skill
 

@@ -197,7 +197,7 @@ All agent tools register in one `Map<string, RegisteredTool>` tagged by `kind` (
 
 ### Embedded and Synced Skills
 
-Bundled agent skills (`bound-reference`, `aux-agents`, `yard-recipes`, `skill-authoring`) live under `packages/agent/src/bundled-skills/`, compile into `bundled-skills.generated.ts` via `scripts/embed-bundled-skills.ts`, and seed idempotently into `files` and `skills` at boot (`seedBundledSkills` updates stale file bodies without re-activating operator-deleted skill rows). At runtime, the native `skill` tool supports `activate`, `list`, `read`, and per-thread `deactivate`; operator deletion (`boundctl skill delete` or `DELETE /api/skills/:id`) is the single removal surface and can be reversed by re-importing.
+Bundled agent skills (`bound-reference`, `bound-memory`, `aux-agents`, `yard-recipes`, `skill-authoring`) live under `packages/agent/src/bundled-skills/`, compile into `bundled-skills.generated.ts` via `scripts/embed-bundled-skills.ts`, and seed idempotently into `files` and `skills` at boot (`seedBundledSkills` updates stale file bodies without re-activating operator-deleted skill rows). At runtime, the native `skill` tool supports `activate`, `list`, `read`, and per-thread `deactivate`; operator deletion (`boundctl skill delete` or `DELETE /api/skills/:id`) is the single removal surface and can be reversed by re-importing.
 
 ## Further Reading
 
