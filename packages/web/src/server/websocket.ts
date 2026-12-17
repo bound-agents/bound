@@ -1811,7 +1811,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					siteId,
 				);
 				acknowledgeClientToolCall(db, entryId);
-				enqueueToolResult(db, msg.thread_id, msg.call_id);
+				// A relayed call's loop runs on the producer host (#783): the relay
+				// awaiter returns this row as `client_result`. A local wake here would
+				// start a second loop on a thread whose live owner is elsewhere.
+				if (!matchingEntry.relay_owned) enqueueToolResult(db, msg.thread_id, msg.call_id);
 				return true;
 			});
 			if (!persisted) return;
@@ -2163,7 +2166,12 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 * For TTL expiry and connection close, synthesizes error messages.
 	 */
 	function emitToolCancel(
-		entries: Array<{ event_payload: string | null; claimed_by: string | null; message_id: string }>,
+		entries: Array<{
+			event_payload: string | null;
+			claimed_by: string | null;
+			message_id: string;
+			relay_owned?: boolean;
+		}>,
 		threadId: string,
 		reason: "thread_canceled" | "dispatch_expired" | "session_reset" | "timeout" | "aborted",
 		claimedByConnectionId?: string,
@@ -2253,8 +2261,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						siteId,
 					);
 
-					// Enqueue tool result to wake the agent loop
-					enqueueToolResult(db, threadId, payload.call_id);
+					// Enqueue tool result to wake the agent loop, unless the loop runs
+					// on another host: its relay awaiter returns this row (#783).
+					if (!entry.relay_owned) enqueueToolResult(db, threadId, payload.call_id);
 
 					// Drive resume the same way the happy path does. enqueueToolResult
 					// alone only leaves a dispatch row; the thread does not

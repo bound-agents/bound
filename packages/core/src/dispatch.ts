@@ -34,6 +34,11 @@ export interface DispatchEntry {
 	modified_at: string;
 	durable_work_id?: string;
 	durable_claim_token?: string | null;
+	/**
+	 * A `client_tool_call` enqueued for a call relayed from another host's loop
+	 * (#783). Its result belongs to the relay awaiter, never to a local wake.
+	 */
+	relay_owned?: boolean;
 }
 
 /** JSON payload of a `dispatch_message` durable row. */
@@ -44,6 +49,8 @@ export interface DispatchWorkPayload {
 	event_payload: string | null;
 	/** Connection a `client_tool_call` is bound to; null when unbound. */
 	connection_id?: string | null;
+	/** Set on a `client_tool_call` whose loop runs on another host (#783). */
+	relay_owned?: boolean;
 }
 
 // Event type constants
@@ -126,6 +133,11 @@ export function enqueueNotification(
  * Enqueue a client tool call for dispatch. The call waits on the client to
  * execute and return a result. The durable row's id IS the entry id, and the
  * connection the call is bound to rides in `payload.connection_id`.
+ *
+ * `relayOwned` marks a call relayed from a loop running on another host
+ * (#783). The result of such a call is the relay awaiter's to return: the WS
+ * result handler must not queue a local `tool_result` wake for it, or this
+ * host starts a second loop on a thread whose live owner is elsewhere.
  * Returns the generated entry ID.
  */
 export function enqueueClientToolCall(
@@ -133,6 +145,7 @@ export function enqueueClientToolCall(
 	threadId: string,
 	payload: { call_id: string; tool_name: string; arguments: Record<string, unknown> },
 	connectionId: string,
+	options: { relayOwned?: boolean } = {},
 ): string {
 	const messageId = randomUUID();
 	insertDurableWork(db, {
@@ -145,6 +158,7 @@ export function enqueueClientToolCall(
 			event_type: CLIENT_TOOL_CALL,
 			event_payload: JSON.stringify(payload),
 			connection_id: connectionId,
+			...(options.relayOwned ? { relay_owned: true } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -281,6 +295,7 @@ function toClientEntry(row: ClientCallRow): DispatchEntry {
 		created_at: row.created_at,
 		modified_at: row.consumed_at ?? row.claimed_at ?? row.created_at,
 		durable_work_id: row.id,
+		...(payload.relay_owned ? { relay_owned: true } : {}),
 	};
 }
 

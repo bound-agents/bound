@@ -2001,6 +2001,9 @@ export class RelayProcessor {
 					arguments: payload.args,
 				},
 				connectionId,
+				// The producer's loop owns continuation (#783): the WS result
+				// handler must not wake a local loop for this call.
+				{ relayOwned: true },
 			);
 		} catch (error) {
 			this.logger.error("[relay] client_tool: enqueue failed", {
