@@ -23,7 +23,9 @@ function ctxWith(daemonControl?: DaemonControl | null): ToolContext {
 }
 
 function fakeControl(
-	results: Partial<Record<"restart" | "rollover" | "setServiceEnv", DaemonControlResult>> = {},
+	results: Partial<
+		Record<"restart" | "rollover" | "setServiceEnv" | "reinstallService", DaemonControlResult>
+	> = {},
 ) {
 	const calls: string[] = [];
 	const control: DaemonControl = {
@@ -46,6 +48,10 @@ function fakeControl(
 			calls.push(`env:${change.set.join(",")}|${change.unset.join(",")}`);
 			return results.setServiceEnv ?? { ok: true, message: "Updated service.env" };
 		},
+		reinstallService: async () => {
+			calls.push("reinstall");
+			return results.reinstallService ?? { ok: true, message: "Rewrote the unit" };
+		},
 	};
 	return { control, calls };
 }
@@ -63,6 +69,7 @@ describe("daemon tool (#532)", () => {
 			"restart",
 			"rollover",
 			"service_env",
+			"service_reinstall",
 			"rollout_status",
 			"rollout_set",
 			"rollout_resume",
@@ -211,6 +218,29 @@ describe("daemon tool (#532)", () => {
 				set: ["BOUND_MEMORY_LOG_MS=30000"],
 			});
 			expect(result).toContain("not available");
+		});
+	});
+
+	describe("service_reinstall (#654)", () => {
+		it("passes through to daemon control and surfaces refusals", async () => {
+			const { control, calls } = fakeControl();
+			expect(
+				await createDaemonTool(ctxWith(control)).execute({ action: "service_reinstall" }),
+			).toBe("Rewrote the unit");
+			expect(calls).toEqual(["reinstall"]);
+			const refused = fakeControl({
+				reinstallService: {
+					ok: false,
+					kind: "refused",
+					error: "service_reinstall refused: Windows",
+				},
+			});
+			expect(
+				await createDaemonTool(ctxWith(refused.control)).execute({ action: "service_reinstall" }),
+			).toBe("Error: service_reinstall refused: Windows");
+			expect(await createDaemonTool(ctxWith()).execute({ action: "service_reinstall" })).toContain(
+				"not available",
+			);
 		});
 	});
 

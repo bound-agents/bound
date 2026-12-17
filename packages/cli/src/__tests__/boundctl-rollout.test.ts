@@ -6,7 +6,13 @@ import { join } from "node:path";
 import { applySchema, haltRollout, insertRow, readRolloutSnapshot } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { type CliIO, main } from "../boundctl-main";
-import { buildRolloutTarget, formatRolloutView } from "../commands/rollout";
+import {
+	buildRolloutTarget,
+	formatRolloutView,
+	rolloutWriteFailure,
+	runRolloutClear,
+	runRolloutSet,
+} from "../commands/rollout";
 
 const SITE_ID = "site-rollout-ctl";
 
@@ -208,5 +214,34 @@ describe("boundctl rollout (#344)", () => {
 		const status = captureIO();
 		expect(await main(["rollout", "status", "--data-dir", dataDir], status.io)).toBe(0);
 		expect(status.logs[0]).toBe("Target:   0.0.299 (hub only)");
+	});
+
+	it("points a read-only database at the daemon tool's rollout actions (#654)", async () => {
+		// A live target, so clear has something to write.
+		expect(await main(["rollout", "set", "v0.0.299", "--data-dir", dataDir], captureIO().io)).toBe(
+			0,
+		);
+		// What a sandboxed shell sees: SQLITE_READONLY on the first write.
+		const db = new Database(join(dataDir, "bound.db"), { readonly: true });
+		try {
+			for (const run of [
+				(io: CliIO) =>
+					runRolloutSet(db, io, { version: "0.0.303", hubFirst: false, hubOnly: true }),
+				(io: CliIO) => runRolloutClear(db, io),
+			]) {
+				const out = captureIO();
+				expect(run(out.io)).toBe(1);
+				const text = out.errors.join("\n");
+				expect(text).toContain("readonly database");
+				expect(text).toContain("`daemon` tool");
+				expect(text).toContain("rollout_set");
+				expect(text).toContain("Network > Rollout");
+			}
+		} finally {
+			db.close();
+		}
+		expect(rolloutWriteFailure("rollout set", new Error("disk I/O error"))).toBe(
+			"rollout set failed: disk I/O error",
+		);
 	});
 });

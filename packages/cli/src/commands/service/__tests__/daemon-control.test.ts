@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentTools } from "@bound/agent";
 import type { Result } from "@bound/shared";
@@ -18,9 +18,12 @@ import {
 	serviceEnvCheckPath,
 } from "../daemon-control";
 import { writeServiceEnvFile } from "../env-file";
-import { resolveServicePaths, type ServicePaths } from "../paths";
+import { createLaunchdManager, renderLaunchdPlist } from "../launchd";
+import { type BinaryVersion, resolveServicePaths, type ServicePaths } from "../paths";
 import { daemonRolloverHandoffPath, type RolloverHandoff } from "../rollover-notice";
 import type { SupervisorState } from "../supervisor-state";
+import { createSystemdManager, renderSystemdUnit } from "../systemd";
+import { mockRunner } from "./mock-runner";
 
 const ELF = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
 const DAEMON_PID = 4242;
@@ -777,6 +780,147 @@ describe("daemon control (#532)", () => {
 				capabilities: [],
 			});
 			expect(createDaemonControl(options, harness(null).deps).status().supervisor).toBeNull();
+		});
+	});
+
+	describe("service_reinstall (#654)", () => {
+		const mgrCtx = () => ({ runner: mockRunner(), uid: 501, home: root, user: "user" });
+
+		function reinstallHarness(
+			unitText: (paths: ServicePaths) => string | null,
+			opts: {
+				platform?: NodeJS.Platform;
+				state?: SupervisorState | null;
+				probe?: BinaryVersion | null;
+			} = {},
+		) {
+			const platform = opts.platform ?? "linux";
+			const mgr =
+				platform === "darwin" ? createLaunchdManager(mgrCtx()) : createSystemdManager(mgrCtx());
+			const paths = resolveServicePaths(configDir, installed, COMPILED_MAIN, platform);
+			const writes: Array<[string, string]> = [];
+			const reexecs: string[] = [];
+			const probed: string[] = [];
+			const h = harness(
+				opts.state === undefined ? { ...state, capabilities: ["reexec"] } : opts.state,
+				{
+					serviceManager: () => ({ ok: true, value: mgr }),
+					readUnitText: () => unitText(paths),
+					writeUnit: (path, text) => writes.push([path, text]),
+					probeVersion: async (binary) => {
+						probed.push(binary);
+						return opts.probe ?? null;
+					},
+					requestReexec: (path) => reexecs.push(path),
+				},
+			);
+			const control = createDaemonControl({ ...options, platform }, h.deps);
+			return { h, mgr, paths, writes, reexecs, probed, control };
+		}
+
+		const env = { home: "/old-home", path: "/old/bin" };
+
+		it("rewrites a stale systemd unit, reloads systemd, and asks the supervisor to re-exec", async () => {
+			const t = reinstallHarness((p) => renderSystemdUnit(p, env));
+			const result = await t.control.reinstallService();
+			expect(result.ok).toBe(true);
+			if (!result.ok) return;
+			expect(result.message).toContain("Rewrote");
+			expect(result.message).toContain("Re-exec requested");
+			expect(t.writes).toHaveLength(1);
+			expect(t.writes[0]?.[0]).toBe(t.mgr.unitPath);
+			expect(t.mgr.parseInstalled(t.writes[0]?.[1] ?? "")).toEqual({
+				execPath: installed,
+				configDir: t.paths.configDir,
+			});
+			expect(t.h.probes).toContainEqual(["systemctl", "--user", "daemon-reload"]);
+			// The same binary: no version probe of the unit's binary.
+			expect(t.probed).toEqual([]);
+			expect(t.reexecs).toEqual([]);
+			t.h.flush();
+			expect(t.reexecs).toEqual([join(dataDir, "supervisor.reexec")]);
+			expect(t.h.signals).toEqual([]);
+			// The slot is taken until the re-exec lands.
+			expect((await t.control.restart()).ok).toBe(false);
+		});
+
+		it("leaves a matching launchd plist alone and still re-execs", async () => {
+			const paths = resolveServicePaths(configDir, installed, COMPILED_MAIN, "darwin");
+			const current = renderLaunchdPlist(paths, {
+				home: homedir(),
+				path: "/usr/local/bin:/usr/bin:/bin",
+			});
+			const same = reinstallHarness(() => current, { platform: "darwin" });
+			const result = await same.control.reinstallService();
+			expect(result.ok && result.message).toContain("left it unchanged");
+			expect(same.writes).toEqual([]);
+			same.h.flush();
+			expect(same.reexecs).toHaveLength(1);
+		});
+
+		it("refuses to point the unit at an older build than the one it runs (#776)", async () => {
+			const other = join(root, "other", "bound");
+			const t = reinstallHarness((p) => renderSystemdUnit({ ...p, execPath: other }, env), {
+				probe: { version: "0.0.316", commit: "a4fa2ef" },
+			});
+			const result = await t.control.reinstallService();
+			expect(result.ok).toBe(false);
+			if (result.ok) return;
+			expect(result.kind).toBe("refused");
+			expect(result.error).toContain("0.0.316");
+			expect(result.error).toContain("0.0.299");
+			expect(result.error).toContain("bound service upgrade");
+			expect(t.probed).toEqual([other]);
+			expect(t.writes).toEqual([]);
+			t.h.flush();
+			expect(t.reexecs).toEqual([]);
+		});
+
+		it("replaces a unit naming an older binary and names both versions", async () => {
+			const other = join(root, "other", "bound");
+			const t = reinstallHarness((p) => renderSystemdUnit({ ...p, execPath: other }, env), {
+				probe: { version: "0.0.200", commit: "0ld0000" },
+			});
+			const result = await t.control.reinstallService();
+			expect(result.ok && result.message).toContain(`replacing ${other} (bound 0.0.200 (0ld0000))`);
+			expect(t.writes).toHaveLength(1);
+		});
+
+		it("falls back to a drained daemon restart under a supervisor without re-exec", async () => {
+			const t = reinstallHarness((p) => renderSystemdUnit(p, env), { state });
+			const result = await t.control.reinstallService();
+			expect(result.ok && result.message).toContain("cannot re-exec itself");
+			t.h.flush();
+			expect(t.reexecs).toEqual([]);
+			expect(t.h.signals).toEqual([DAEMON_PID]);
+		});
+
+		it("refuses on Windows, without a unit, for a foreign unit, and when unsupervised", async () => {
+			const win = await reinstallHarness(() => "x", {
+				platform: "win32",
+			}).control.reinstallService();
+			expect(!win.ok && win.error).toContain("elevat");
+
+			const none = await reinstallHarness(() => null).control.reinstallService();
+			expect(!none.ok && none.error).toContain("bound service install` first");
+
+			const foreign = await reinstallHarness(
+				() => "[Service]\nExecStart=/usr/bin/other\n",
+			).control.reinstallService();
+			expect(!foreign.ok && foreign.error).toContain("not written by bound");
+
+			const elsewhere = await reinstallHarness((p) =>
+				renderSystemdUnit({ ...p, configDir: "/elsewhere/config" }, env),
+			).control.reinstallService();
+			expect(!elsewhere.ok && elsewhere.error).toContain("/elsewhere/config");
+
+			const t = reinstallHarness((p) => renderSystemdUnit(p, env));
+			const unsupervised = await createDaemonControl(
+				{ ...options, env: {} },
+				t.h.deps,
+			).reinstallService();
+			expect(!unsupervised.ok && unsupervised.error).toContain("bound supervise");
+			expect(t.writes).toEqual([]);
 		});
 	});
 });

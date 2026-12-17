@@ -28,6 +28,7 @@ function fakeControl(results: Partial<Record<"restart" | "rollover", DaemonContr
 			return results.rollover ?? { ok: true, message: "Rollover started" };
 		},
 		setServiceEnv: async () => ({ ok: true, message: "Updated" }),
+		reinstallService: async () => ({ ok: true, message: "Rewrote" }),
 	};
 	return { control, calls };
 }

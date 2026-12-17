@@ -150,6 +150,18 @@ The override applies only to the current thread and lasts until a thread switch,
 
 The override is reachable only from `/sandbox` typed in the client. The agent cannot change its own confinement.
 
+### Deploying without `/sandbox off`
+
+A routine deploy runs from a sandboxed session. The shell builds; the agent's `daemon` tool does everything that writes the daemon's data directory, install directory, or service unit, because the daemon runs it outside the sandbox:
+
+- Build in the shell with `bun run build`.
+- Install the build and restart onto it with the `daemon` tool's `rollover` and the build path.
+- Change operational variables such as `BOUND_MEMORY_LOG_MS` with `service_env`.
+- Rewrite the launchd plist or systemd user unit and replace a stale supervisor with `service_reinstall`. It refuses to point the service at an older build than the one it runs.
+- Set, resume, or clear a cluster rollout with `rollout_set`, `rollout_resume`, or `rollout_clear` while cluster dev-mode is on, or from the web UI under **Network > Rollout**. `boundctl rollout set` in the sandboxed shell fails on the read-only database and says so.
+
+These steps still need a terminal outside the sandbox: adding secrets or other variables with `bound service install --env`, moving the binary or config directory (`bound service install --force`), and any Windows service change, which needs an elevated terminal. See [Restart and roll over from an agent session](/bound/operations/run-as-service/#restart-and-roll-over-from-an-agent-session).
+
 ## Add attachments
 
 Attach several files to one message before sending it. Paste an image into the composer to stage it as an attachment. On macOS, `boundless` reads images through `pngpaste` or `osascript`; on Linux it uses `wl-paste` or `xclip`; on Windows it uses PowerShell. Install a reader appropriate to your platform when pasting an image.

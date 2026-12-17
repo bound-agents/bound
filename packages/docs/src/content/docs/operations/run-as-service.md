@@ -280,9 +280,18 @@ the daemon runs it outside the sandbox:
   next `bound service upgrade` replaces such a supervisor once it can re-execute. API keys and
   every other variable still go through `bound service install --env`. On Windows,
   `service_env` is refused; use `bound service install --env` from an elevated terminal.
+- `service_reinstall` rewrites the launchd plist or systemd user unit for the daemon's own
+  installed binary and config directory, as `bound service install` would, then has the supervisor
+  drain the daemon and re-execute onto that binary, so a stale supervisor is replaced too. It
+  refuses when no unit is installed, when the unit was not written by Bound or names another config
+  directory, and when the unit runs a newer build than the daemon's (use `bound service upgrade`
+  instead). An unchanged unit is left as is. On Linux it runs `systemctl --user daemon-reload`; on
+  macOS launchd reads the new plist the next time it loads the agent. A supervisor that cannot
+  re-execute gets a daemon-only restart. It leaves `service.env` alone and is refused on Windows,
+  where the service needs an elevated `bound service install`.
 
-All three actions refuse unless the daemon runs under `bound supervise`, and `rollover` refuses a
-daemon started from source. Restart and rollover are also available to local scripts at
+All four actions refuse unless the daemon runs under `bound supervise`, and `rollover` and
+`service_reinstall` refuse a daemon started from source. Restart and rollover are also available to local scripts at
 `GET /api/daemon/status`, `POST /api/daemon/restart`, and `POST /api/daemon/rollover` with a
 `{"path": "..."}` body. These routes answer only connections from the local machine, and each
 `POST` must send the `x-bound-daemon-control: 1` header.

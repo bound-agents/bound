@@ -25,9 +25,9 @@ const ROLLOUT_ACTIONS = [
 
 const daemonSchema = z.object({
 	action: z
-		.enum(["status", "restart", "rollover", "service_env", ...ROLLOUT_ACTIONS])
+		.enum(["status", "restart", "rollover", "service_env", "service_reinstall", ...ROLLOUT_ACTIONS])
 		.describe(
-			"status: supervision state and the last rollover outcome; restart: drained supervised restart; rollover: install a local build and restart onto it; service_env: set or unset allowlisted operational variables in this host's service.env, then drained restart; rollout_status: the staged cluster rollout (target, canary order, halt, dev-mode); rollout_set: target a release version across the cluster; rollout_resume: lift a halt so the failed host retries; rollout_clear: abandon the rollout",
+			"status: supervision state and the last rollover outcome; restart: drained supervised restart; rollover: install a local build and restart onto it; service_env: set or unset allowlisted operational variables in this host's service.env, then drained restart; service_reinstall: rewrite this host's launchd plist or systemd user unit for the daemon's installed binary, then drain and re-exec the supervisor onto it; rollout_status: the staged cluster rollout (target, canary order, halt, dev-mode); rollout_set: target a release version across the cluster; rollout_resume: lift a halt so the failed host retries; rollout_clear: abandon the rollout",
 		),
 	path: z
 		.string()
@@ -54,7 +54,7 @@ const daemonSchema = z.object({
 });
 
 const DESCRIPTION =
-	"Restart this host's bound daemon, roll it onto a local build, change its operational service environment, or drive the staged cluster rollout. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it, writes its data dir, or copies binaries. restart, rollover and service_env require the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover. service_env writes only the allowlisted non-secret operational variables into <data_dir>/service.env (kept 0600; never reads values back) and then requests the same drained restart; anything else, secrets included, is refused and stays with `bound service install --env`; it is refused on Windows. rollout_status reads the cluster rollout; rollout_set, rollout_resume and rollout_clear change it and are refused unless cluster dev-mode is on (an operator turns it on in the web UI under Network > Rollout).";
+	"Restart this host's bound daemon, roll it onto a local build, change its operational service environment, reinstall its service unit, or drive the staged cluster rollout. The daemon does the work itself, outside the boundless shell sandbox, so a sandboxed session never signals it, writes its data dir, or copies binaries. restart, rollover, service_env and service_reinstall require the daemon to run under `bound supervise`. restart drains in-flight turns (this reply still lands) before the supervisor respawns it. rollover validates the build as a compiled bound binary that passes `service preflight` against a copy of the database, then a detached `bound service upgrade --local` swaps the installed binaries, restarts, watches the new daemon, and rolls back on failure; when it finishes (success or rollback), this thread is woken once with the version, commit, and outcome, and action=status reports it as lastRollover. service_env writes only the allowlisted non-secret operational variables into <data_dir>/service.env (kept 0600; never reads values back) and then requests the same drained restart; anything else, secrets included, is refused and stays with `bound service install --env`; it is refused on Windows. service_reinstall re-renders the launchd plist or systemd user unit from the daemon's own installed binary and config dir (refusing an older build than the one the unit names), then the supervisor drains the daemon and re-execs onto that binary (a supervisor without re-exec gets a daemon-only restart); it is refused on Windows, where the SCM needs an elevated `bound service install`. rollout_status reads the cluster rollout; rollout_set, rollout_resume and rollout_clear change it and are refused unless cluster dev-mode is on (an operator turns it on in the web UI under Network > Rollout).";
 
 /** The calling thread and its owner, so the post-rollover daemon can wake it (#577). */
 function rolloverCaller(ctx: ToolContext): DaemonRolloverCaller | undefined {
@@ -164,6 +164,14 @@ export function createDaemonTool(ctx: ToolContext): RegisteredTool {
 						...keys,
 						kind: result.kind,
 					});
+					return `Error: ${result.error}`;
+				}
+				if (action === "service_reinstall") {
+					const result = await control.reinstallService();
+					if (result.ok) {
+						ctx.logger.info("[daemon] Service reinstall requested", { threadId: ctx.threadId });
+						return result.message;
+					}
 					return `Error: ${result.error}`;
 				}
 				if (!path)

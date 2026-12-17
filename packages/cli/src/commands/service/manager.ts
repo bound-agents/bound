@@ -40,6 +40,9 @@ export interface InstalledUnit {
 	configDir: string;
 }
 
+/** `PATH` a unit gets when the installing environment has none. */
+export const DEFAULT_UNIT_PATH = "/usr/local/bin:/usr/bin:/bin";
+
 /** Environment the unit hands the supervisor. Secrets stay in service.env. */
 export interface UnitEnv {
 	home: string;

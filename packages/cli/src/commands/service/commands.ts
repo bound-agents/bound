@@ -17,6 +17,7 @@ import {
 import {
 	bunCommandRunner,
 	type CommandRunner,
+	DEFAULT_UNIT_PATH,
 	readInstalledUnit,
 	type ServiceManager,
 	selectServiceManager,
@@ -33,7 +34,7 @@ import { missingConfigs, runServicePreflight, type ServicePreflightArgs } from "
 import { readSupervisorState } from "./supervisor-state.js";
 import { probeBinaryVersion, runServiceUpgrade, type ServiceUpgradeArgs } from "./upgrade.js";
 
-const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
+const DEFAULT_PATH = DEFAULT_UNIT_PATH;
 
 export interface ServiceCommandDeps {
 	/** Picks the service manager (launchd, systemd, or the Windows refusal). */

@@ -95,7 +95,11 @@ export function runRolloutSet(
 		return 1;
 	}
 	const target = buildRolloutTarget(args, now);
-	setRolloutTarget(db, target, requireSiteId(db));
+	if (
+		!guardRolloutWrite(io, "rollout set", () => setRolloutTarget(db, target, requireSiteId(db)))
+	) {
+		return 1;
+	}
 	io.log(
 		target.hub_only
 			? `Rollout target set to ${target.version} (hub only). Only the hub will upgrade.`
@@ -104,14 +108,51 @@ export function runRolloutSet(
 	return 0;
 }
 
+/**
+ * Why a rollout write failed, with a pointer at the sandbox-safe path when the
+ * database is read-only (#654): a sandboxed `boundless` shell can read
+ * `<data_dir>/bound.db` but not write it, while the daemon can.
+ */
+export function rolloutWriteFailure(label: string, error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	if (!/readonly database|read-only database|SQLITE_READONLY/i.test(message)) {
+		return `${label} failed: ${message}`;
+	}
+	return [
+		`${label} failed: ${message}.`,
+		"This shell cannot write the daemon's database (a sandboxed boundless session can only read it).",
+		"Ask the agent to use the `daemon` tool instead: `rollout_set` (with `version`, `hub_first`, `hub_only`), `rollout_resume`, or `rollout_clear`; the daemon writes the change itself.",
+		"Those actions need cluster dev-mode on (web UI: Network > Rollout); the web UI's Rollout controls also work without a shell.",
+	].join("\n");
+}
+
+function guardRolloutWrite(io: CliIO, label: string, write: () => unknown): boolean {
+	try {
+		write();
+		return true;
+	} catch (error) {
+		io.error(rolloutWriteFailure(label, error));
+		return false;
+	}
+}
+
 export function runRolloutClear(db: Database, io: CliIO): number {
-	clearRolloutTarget(db, requireSiteId(db));
+	if (!guardRolloutWrite(io, "rollout clear", () => clearRolloutTarget(db, requireSiteId(db)))) {
+		return 1;
+	}
 	io.log("Rollout target cleared. No host starts a new upgrade.");
 	return 0;
 }
 
 export function runRolloutResume(db: Database, io: CliIO): number {
-	const lifted = resumeRollout(db, requireSiteId(db));
+	let lifted = false;
+	if (
+		!guardRolloutWrite(io, "rollout resume", () => {
+			lifted = resumeRollout(db, requireSiteId(db));
+		})
+	) {
+		return 1;
+	}
 	io.log(
 		lifted
 			? "Halt lifted. The failed host retries the same target on its next reconciler pass."

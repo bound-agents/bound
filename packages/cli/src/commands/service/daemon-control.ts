@@ -19,6 +19,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type {
 	DaemonControl,
@@ -40,15 +41,30 @@ import {
 	writeServiceEnvFile,
 } from "./env-file.js";
 import { SUPERVISED_ENV } from "./exit-codes.js";
-import type { CommandResult } from "./manager.js";
-import { daemonRestartFile, resolveServicePaths, type ServicePaths } from "./paths.js";
+import {
+	bunCommandRunner,
+	type CommandResult,
+	DEFAULT_UNIT_PATH,
+	type ServiceManager,
+	selectServiceManager,
+	writeUnitFile,
+} from "./manager.js";
+import {
+	type BinaryVersion,
+	binaryDowngrade,
+	daemonRestartFile,
+	describeBinaryVersion,
+	resolveServicePaths,
+	type ServicePaths,
+	supervisorReexecFile,
+} from "./paths.js";
 import {
 	daemonRolloverHandoffPath,
 	type RolloverHandoff,
 	writeHandoffFile,
 } from "./rollover-notice.js";
 import { readSupervisorState, type SupervisorState, supervisorCan } from "./supervisor-state.js";
-import { preflight, releaseTarget, spawnPreflight } from "./upgrade.js";
+import { preflight, probeBinaryVersion, releaseTarget, spawnPreflight } from "./upgrade.js";
 
 /** Where the detached rollover upgrade records its {@link DaemonRolloverOutcome}. */
 export function daemonRolloverOutcomePath(dataDir: string): string {
@@ -206,8 +222,8 @@ export interface DaemonControlDeps {
 	/** Records who asked for the rollover (#577). */
 	writeHandoff: (path: string, handoff: RolloverHandoff) => void;
 	removeHandoff: (path: string) => void;
-	/** This daemon's version and commit. */
-	buildInfo: () => { version: string; commitHash: string };
+	/** This daemon's version, commit, and build time (when stamped). */
+	buildInfo: () => { version: string; commitHash: string; buildTime?: string };
 	now: () => Date;
 	newId: () => string;
 	/** Runs `fn` shortly, after the caller's reply is out. */
@@ -218,6 +234,16 @@ export interface DaemonControlDeps {
 	writeEnvFile: (path: string, env: ServiceEnv) => void;
 	readEnvCheck: (path: string) => ServiceEnvCheckRecord | null;
 	writeEnvCheck: (path: string, record: ServiceEnvCheckRecord) => void;
+	/** This platform's per-user service manager (launchd, systemd) for `service_reinstall` (#654). */
+	serviceManager: (platform: NodeJS.Platform) => Result<ServiceManager, string>;
+	/** The installed unit file's text, or null when there is none. */
+	readUnitText: (path: string) => string | null;
+	/** Writes the unit file atomically. */
+	writeUnit: (path: string, text: string) => void;
+	/** What `binary --version` reports, or null (#776's downgrade guard). */
+	probeVersion: (binary: string) => Promise<BinaryVersion | null>;
+	/** Writes `<data_dir>/supervisor.reexec`, asking the supervisor to drain and re-exec (#751). */
+	requestReexec: (path: string) => void;
 }
 
 function readFirstBytes(path: string, count: number): Uint8Array {
@@ -339,6 +365,12 @@ function productionDeps(): DaemonControlDeps {
 		writeEnvFile: writeServiceEnvFile,
 		readEnvCheck: readServiceEnvCheck,
 		writeEnvCheck: writeServiceEnvCheck,
+		serviceManager: (platform) =>
+			selectServiceManager(platform, bunCommandRunner, process.getuid?.() ?? 0),
+		readUnitText: (path) => (existsSync(path) ? readFileSync(path, "utf-8") : null),
+		writeUnit: writeUnitFile,
+		probeVersion: probeBinaryVersion,
+		requestReexec: (path) => writeFileSync(path, ""),
 	};
 }
 
@@ -553,7 +585,138 @@ export function createDaemonControl(
 				message: `Updated ${paths.envFile}: ${parts.join("; ")}. Restart requested (daemon pid ${options.pid}): the daemon drains in-flight turns, exits, and ${respawn}${checkNote}`,
 			};
 		},
+
+		async reinstallService() {
+			const problem = guard();
+			if (problem) return refused(`service_reinstall refused: ${problem}`);
+			return reinstall();
+		},
 	};
+
+	/**
+	 * `service_reinstall` (#654) after the supervision guard: re-renders the
+	 * launchd plist or systemd user unit for this daemon's installed binary and
+	 * config dir, then has the supervisor drain the daemon and re-exec into that
+	 * binary. Windows SCM registration needs elevation, so it is refused there.
+	 */
+	async function reinstall(): Promise<DaemonControlResult> {
+		const no = (why: string) => refused(`service_reinstall refused: ${why}`);
+		if (options.platform === "win32") {
+			return no(
+				"on Windows the service is registered with the Service Control Manager, which needs elevation; run `bound service install` from an elevated terminal",
+			);
+		}
+		if (paths.scriptPath !== null) {
+			return no(
+				`this daemon runs from source (${paths.scriptPath}); the service unit must name a compiled bound binary`,
+			);
+		}
+		const state = deps.readState(paths.stateFile);
+		if (state && state.binary !== paths.execPath) {
+			return no(`the supervisor runs ${state.binary}, not this daemon's ${paths.execPath}`);
+		}
+		const selected = deps.serviceManager(options.platform);
+		if (!selected.ok) return no(selected.error);
+		const mgr = selected.value;
+		let current: string | null;
+		try {
+			current = deps.readUnitText(mgr.unitPath);
+		} catch (error) {
+			return failed(`reading ${mgr.unitPath} failed: ${errorMessage(error)}`);
+		}
+		if (current === null) {
+			return no(
+				`no ${mgr.kind} service is installed at ${mgr.unitPath}; run \`bound service install\` first`,
+			);
+		}
+		const installed = mgr.parseInstalled(current);
+		if (!installed) {
+			return no(
+				`${mgr.unitPath} was not written by bound; replace it with \`bound service install --force\` from a terminal`,
+			);
+		}
+		if (installed.configDir !== paths.configDir) {
+			return no(
+				`${mgr.unitPath} runs --config-dir ${installed.configDir}, not this daemon's ${paths.configDir}; change it with \`bound service install --force\` from a terminal`,
+			);
+		}
+		const build = deps.buildInfo();
+		const incoming: BinaryVersion = {
+			version: build.version,
+			commit: build.commitHash,
+			...(build.buildTime && build.buildTime !== "unknown" ? { buildTime: build.buildTime } : {}),
+		};
+		let replacing = "";
+		if (installed.execPath !== paths.execPath) {
+			// #776: never point the service at an older build than the one it runs.
+			const replaced = await deps.probeVersion(installed.execPath);
+			const downgrade = binaryDowngrade(replaced, incoming);
+			if (downgrade !== null) {
+				return no(
+					`${mgr.unitPath} runs ${installed.execPath} (${describeBinaryVersion(replaced)}), and this daemon's ${paths.execPath} is ${describeBinaryVersion(incoming)} (${downgrade}); run \`bound service upgrade\` to change the service's version, or \`bound service install --force\` from a terminal`,
+				);
+			}
+			replacing = `, replacing ${installed.execPath} (${describeBinaryVersion(replaced)})`;
+		}
+
+		const unit = mgr.render(paths, {
+			home: options.env.HOME ?? homedir(),
+			path: options.env.PATH ?? DEFAULT_UNIT_PATH,
+		});
+		const changed = unit !== current;
+		const notes: string[] = [];
+		if (changed) {
+			try {
+				deps.writeUnit(mgr.unitPath, unit);
+			} catch (error) {
+				return failed(`writing ${mgr.unitPath} failed: ${errorMessage(error)}`);
+			}
+			if (mgr.kind === "systemd") {
+				const argv = ["systemctl", "--user", "daemon-reload"];
+				const reload = await deps.run(argv);
+				notes.push(
+					reload.code === 0
+						? "systemd reloaded the unit."
+						: `\`${argv.join(" ")}\` exited ${reload.code}, so systemd loads the new unit at its next reload.`,
+				);
+			} else {
+				notes.push(
+					"launchd reads the new plist the next time it loads the agent (login or `bound service install`).",
+				);
+			}
+		}
+		const wrote = changed
+			? `Rewrote ${mgr.unitPath} for ${paths.execPath} (${describeBinaryVersion(incoming)})${replacing}.`
+			: `${mgr.unitPath} already matches ${paths.execPath} (${describeBinaryVersion(incoming)}); left it unchanged.`;
+
+		if (supervisorCan(state, "reexec")) {
+			requested = "a service reinstall is already in progress";
+			deps.defer(() => {
+				try {
+					deps.requestReexec(supervisorReexecFile(paths.dataDir));
+				} catch {
+					requested = null;
+				}
+			});
+			return {
+				ok: true,
+				message: [
+					wrote,
+					...notes,
+					`Re-exec requested: the supervisor (pid ${state?.supervisorPid}) drains this daemon (pid ${options.pid}), then replaces itself with ${paths.execPath} and starts a new daemon. \`daemon status\` shows the new supervisor commit.`,
+				].join(" "),
+			};
+		}
+		requestRestart();
+		return {
+			ok: true,
+			message: [
+				wrote,
+				...notes,
+				`The supervisor (pid ${state?.supervisorPid ?? "unknown"}, commit ${state?.commit ?? "unknown"}) cannot re-exec itself, so only the daemon restarts (drained); supervisor changes apply at the next service-manager restart (\`bound service stop\` then \`bound service start\`).`,
+			].join(" "),
+		};
+	}
 
 	/** The rollover after its slot is reserved: validation, preflight, and the detached launch. */
 	async function prepareAndLaunch(

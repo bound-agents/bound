@@ -142,6 +142,22 @@ An interrupted install can leave a zero-file `*_patch_hash=*` directory skeleton
 
 On a Windows service host, a `boundless` lowbox shell gets "Access is denied" reading `<init root>\logs\bound.log*` because nothing grants the lowbox capability SID that directory. `bound service install` grants `NT SERVICE\Bound` modify rights on the config, data, and log directories without removing inherited entries (`aclCommands` in `windows-scm.ts`), so the interactive user and the unsandboxed `boundless_read` / `boundless_search` keep their access. To search a host's logs from another host (or without a session there), use the agent's `logs` tool: that host's daemon runs the search, relayed as `log_search` from any peer. It covers `bound.log*` only, not `service.log`.
 
+### Deploying from a sandboxed `boundless` session
+
+The `boundless` shell sandbox can read `<data_dir>` but not write it, and cannot signal the daemon, touch `~/Library/LaunchAgents` or `~/.config/systemd/user`, or run `launchctl bootstrap`. Every routine deploy step therefore has a daemon-side path through the `daemon` agent tool, which the daemon runs outside the sandbox:
+
+| Step | Sandboxed shell | Daemon-side (`daemon` tool) |
+| --- | --- | --- |
+| Build (`bun run build`) | runs (output stays in the repo) | — |
+| Install a local build | `bound service upgrade --local` fails (`EPERM` on the install dir) | `rollover` with an absolute build path |
+| Restart | `bound service restart` cannot signal the daemon | `restart` |
+| Operational `service.env` keys | `EPERM` on `<data_dir>/service.env` | `service_env` (allowlisted keys only) |
+| Rewrite the plist/unit and replace the supervisor | `bound service install` fails (`EPERM`) | `service_reinstall` (refuses a downgrade, #776) |
+| Set, resume, or clear a rollout | `boundctl rollout set` fails with `attempt to write a readonly database`; the error points at the tool | `rollout_set` / `rollout_resume` / `rollout_clear` (need cluster dev-mode on), or the web UI under **Network > Rollout** |
+| Read rollout state | `boundctl rollout status` works (read-only) | `rollout_status` |
+
+What still needs an operator outside the sandbox: secrets and any non-allowlisted `service.env` key (`bound service install --env`), changing the unit's binary path or config dir (`bound service install --force`), and everything on Windows SCM (`service install`/`stop`/`start`, `service_env`, `service_reinstall` all need an elevated terminal). `service_reinstall` rewrites the unit only for the daemon's own installed binary; launchd reads a rewritten plist at its next load, systemd after the `daemon-reload` the action runs.
+
 ### Stale binaries
 
 Install local builds with `just install`, which runs `bun run build` and atomically renames binaries into `~/.local/bin/` (avoiding in-place `cp` over a mapped inode, which triggers macOS AMFI `SIGKILL` on stale cached pages). Verify `bound --version`, `boundctl --version`, and `boundless --version` when runtime behavior diverges from source: release builds stamp `BOUND_RELEASE_VERSION`, while local builds report `dev` alongside the commit hash and build timestamp.

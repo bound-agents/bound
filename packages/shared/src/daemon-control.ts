@@ -118,4 +118,12 @@ export interface DaemonControl {
 	 * values are never returned.
 	 */
 	setServiceEnv(change: DaemonServiceEnvChange): Promise<DaemonControlResult>;
+	/**
+	 * Re-renders this host's launchd plist or systemd user unit for the daemon's
+	 * own installed binary and config dir, refusing an older build than the one
+	 * the unit runs (#776), then asks the supervisor to drain and re-exec into
+	 * that binary (#654). Refused on Windows, where SCM registration needs
+	 * elevation.
+	 */
+	reinstallService(): Promise<DaemonControlResult>;
 }
