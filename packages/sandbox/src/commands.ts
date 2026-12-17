@@ -62,6 +62,12 @@ export interface CommandContext {
 	stdin?: string;
 	/** Cancellation of the invoking guest process, set only by the unkernel host-command bridge. */
 	signal?: AbortSignal;
+	/**
+	 * Every value of each flag passed more than once, in command-line order, set
+	 * only for a definition with `preserveRepeatedFlags`. The handler's `args`
+	 * still holds the last value, so `args` never re-encodes a flag value.
+	 */
+	repeatedFlags?: Record<string, string[]>;
 }
 
 /** Per-invocation I/O an executor forwards into a {@link CommandDefinition} handler. */
@@ -76,10 +82,11 @@ export interface CommandDefinition {
 	helpText?: string;
 	customHelp?: boolean;
 	/**
-	 * When true, repeated --flag value calls for the same flag accumulate into
-	 * a JSON array string: `--tag a --tag b` → `args.tag = '["a","b"]'`.
-	 * Set on all MCP-generated commands to support array-typed tool parameters.
-	 * The MCP bridge's coerceArgsFromSchema decodes these on the way to callTool.
+	 * When true, every value of a flag passed more than once is kept on
+	 * `ctx.repeatedFlags`: `--tag a --tag b` → `args.tag = "b"` and
+	 * `ctx.repeatedFlags.tag = ["a", "b"]`. A flag passed once stays a plain
+	 * string whatever its JSON shape. Set on all MCP-generated commands so
+	 * array-typed tool parameters can be built from repeated flags.
 	 */
 	preserveRepeatedFlags?: boolean;
 	args: Array<{ name: string; required: boolean; description?: string }>;
@@ -129,6 +136,7 @@ export async function runCommandDefinition(
 	}
 
 	const args: Record<string, string> = {};
+	const repeated = new Map<string, string[]>();
 
 	// Detect if argv uses --key value or key=value format.
 	// Use a strict regex: a key=value token must start with an identifier
@@ -153,24 +161,16 @@ export async function runCommandDefinition(
 				const flag = arg.slice(2);
 				const next = argv[i + 1];
 				if (next !== undefined && !next.startsWith("--")) {
-					// --flag value: consume next token as the value.
-					// When preserveRepeatedFlags is set and the flag was already seen,
-					// accumulate values as a JSON array string so MCP array params can
-					// be built from multiple --flag passes (e.g. --tag a --tag b).
-					if (def.preserveRepeatedFlags && flag in args) {
-						const prev = args[flag];
-						let arr: string[];
-						try {
-							const parsed = JSON.parse(prev);
-							arr = Array.isArray(parsed) ? parsed : [prev];
-						} catch {
-							arr = [prev];
-						}
-						arr.push(next);
-						args[flag] = JSON.stringify(arr);
-					} else {
-						args[flag] = next;
+					// --flag value: consume next token as the value (last wins in args).
+					// With preserveRepeatedFlags, a flag seen before also keeps every
+					// value in `repeated`, so MCP array params can be built from
+					// multiple --flag passes (e.g. --tag a --tag b).
+					if (def.preserveRepeatedFlags && Object.hasOwn(args, flag)) {
+						const values = repeated.get(flag) ?? [args[flag]];
+						values.push(next);
+						repeated.set(flag, values);
 					}
+					args[flag] = next;
 					i++;
 				} else {
 					// Bare --flag (last token or followed by another --flag): boolean true
@@ -228,6 +228,12 @@ export async function runCommandDefinition(
 				}
 			: context;
 		if (io) effectiveCtx = { ...effectiveCtx, stdin: io.stdin, signal: io.signal };
+		if (repeated.size > 0 || context.repeatedFlags) {
+			effectiveCtx = {
+				...effectiveCtx,
+				repeatedFlags: repeated.size > 0 ? Object.fromEntries(repeated) : undefined,
+			};
+		}
 
 		return await withCommandTelemetry(def.name, (span) => {
 			span.addEvent("sandbox.command.dispatch");

@@ -184,4 +184,30 @@ describe("Remote MCP proxy commands via relay", () => {
 		expect(relayReq.outboxEntryId).toBeDefined();
 		expect(relayReq.targetSiteId).toBe("remote-spoke-1");
 	});
+
+	it("relays a JSON flag value verbatim and repeated flags as arrays (#781)", async () => {
+		const { commands } = generateRemoteMCPProxyCommands(db, "local-hub-site", new Set());
+		const def = commands.find((c) => c.name === "github");
+		if (!def) throw new Error("expected github command");
+		const elements = '[{"type":"rectangle"}]';
+		await loopContextStorage.run({ threadId: "test-thread" }, () =>
+			runCommandDefinition(def, createTestContext(), [
+				"create_view",
+				"--elements",
+				elements,
+				"--tag",
+				"a",
+				"--tag",
+				"b",
+			]),
+		);
+		const row = db.query("SELECT payload FROM durable_work WHERE kind = 'tool_call'").get() as {
+			payload: string;
+		};
+		expect(JSON.parse(row.payload).args).toEqual({
+			subcommand: "create_view",
+			elements,
+			tag: ["a", "b"],
+		});
+	});
 });

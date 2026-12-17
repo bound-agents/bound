@@ -87,7 +87,7 @@ Concurrent main loops and nested auxiliary loops share the live VFS without over
 
 `runCommandDefinition(def, context, argv, io?)` handles `--help` / `-h` (unless `customHelp: true`), parses `argv` into `Record<string, string>`, and runs `def.handler(args, effectiveCtx)` inside an OpenTelemetry command span, catching throws into `{ stdout: "", stderr, exitCode: 1 }`:
 
-1. **Flag / `key=value` mode** (triggered when any token is `-h`, starts with `--`, or matches `/^[^\s=]+=/` so SQL strings containing spaces before `=` do not false-trigger): parses `--flag value`, boolean `--flag`, `key=value`, and leading/interleaved positional tokens in a single pass. When `preserveRepeatedFlags: true` (set on all MCP commands), repeated `--tag a --tag b` flags accumulate as a JSON array string `'["a","b"]'` for schema coercion.
+1. **Flag / `key=value` mode** (triggered when any token is `-h`, starts with `--`, or matches `/^[^\s=]+=/` so SQL strings containing spaces before `=` do not false-trigger): parses `--flag value`, boolean `--flag`, `key=value`, and leading/interleaved positional tokens in a single pass. A repeated flag is last-wins in `args`. When `preserveRepeatedFlags: true` (set on all MCP commands), every value of a repeated `--tag a --tag b` flag is also kept on `ctx.repeatedFlags` (`{ tag: ["a", "b"] }`), which the MCP bridge merges into the tool arguments as a real array for schema coercion.
 2. **Positional mode** (no flags, `def.args.length > 0`): maps tokens to `def.args` in order and exits `1` on missing `required` args.
 3. **JSON fallback** (no flags, `def.args.length === 0`): parses `argv.join(" ")` as a JSON object if valid, else binds `arg0`, `arg1`, ….
 

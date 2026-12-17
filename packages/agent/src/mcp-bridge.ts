@@ -9,7 +9,7 @@ import type { CommandContext, CommandDefinition, CommandResult } from "@bound/sa
 import { loopContextStorage } from "@bound/sandbox";
 import { createLogger, formatError } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
-import { coerceArgsFromSchema } from "./mcp-arg-coercion";
+import { coerceArgsFromSchema, mergeRepeatedFlags } from "./mcp-arg-coercion";
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider";
 import { upsertWaiter } from "./mcp-auth/waiters";
 import type { MCPClient, McpRequestOptions } from "./mcp-client";
@@ -679,7 +679,8 @@ export async function generateMCPCommands(
 				// validate against their input schema, so "10" when number is expected
 				// or "true" when boolean is expected causes validation failures.
 				// Coerce values using the tool's input schema before dispatch.
-				const { subcommand: _, ...rawArgs } = args as Record<string, unknown>;
+				// Repeated flags arrive on ctx.repeatedFlags and merge in as real arrays.
+				const { subcommand: _, ...rawArgs } = mergeRepeatedFlags(args, ctx.repeatedFlags);
 				const toolArgs = coerceArgsFromSchema(rawArgs, entry.tool.inputSchema);
 				if (typeof uiResourceUri === "string") {
 					const store = loopContextStorage.getStore();
@@ -1105,7 +1106,7 @@ export function generateRemoteMCPProxyCommands(
 				// Build relay payload — matches ToolCallPayload consumed by RelayProcessor.executeToolCall
 				const payload = JSON.stringify({
 					tool: serverName,
-					args: args as Record<string, unknown>,
+					args: mergeRepeatedFlags(args, ctx.repeatedFlags),
 					timeout_ms: 30_000,
 				});
 

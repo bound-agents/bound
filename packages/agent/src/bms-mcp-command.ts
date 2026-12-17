@@ -51,11 +51,24 @@ function fail(message: string, exitCode = 1): CommandResult {
 }
 
 /**
- * A repeated flag arrives as a JSON array string; a single flag as its raw
- * value, which may itself be a JSON array. Returns null on a non-string entry.
+ * A flag passed once arrives as its raw value, which may itself be a JSON
+ * array; a repeated flag arrives as every value (`ctx.repeatedFlags`).
+ * Returns null on a non-string entry.
  */
-export function parseListFlag(value: string | undefined): string[] | null | undefined {
+export function parseListFlag(
+	value: string | readonly string[] | undefined,
+): string[] | null | undefined {
 	if (value === undefined) return undefined;
+	if (typeof value !== "string") {
+		// A repeated flag whose own values were JSON arrays: flatten one level.
+		const out: string[] = [];
+		for (const item of value) {
+			const nested = item.trim().startsWith("[") ? parseListFlag(item) : [item];
+			if (!nested) return null;
+			out.push(...nested);
+		}
+		return out;
+	}
 	const trimmed = value.trim();
 	if (trimmed.startsWith("[")) {
 		let parsed: unknown;
@@ -82,9 +95,11 @@ export function parseListFlag(value: string | undefined): string[] | null | unde
 }
 
 /** `KEY=VAL` pairs (repeated flags or a JSON object) into an env map. */
-export function parseEnvFlag(value: string | undefined): Record<string, string> | null | undefined {
+export function parseEnvFlag(
+	value: string | readonly string[] | undefined,
+): Record<string, string> | null | undefined {
 	if (value === undefined) return undefined;
-	const trimmed = value.trim();
+	const trimmed = typeof value === "string" ? value.trim() : "";
 	if (trimmed.startsWith("{")) {
 		try {
 			const parsed: unknown = JSON.parse(trimmed);
@@ -180,13 +195,14 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 		return fail(reservedMcpServerNameMessage(name), 2);
 	}
 	if (!args.command) return fail("install needs --command <cmd>", 2);
-	const argv = parseListFlag(args.args);
+	const flag = (key: string) => ctx.repeatedFlags?.[key] ?? args[key];
+	const argv = parseListFlag(flag("args"));
 	if (argv === null) return fail("--args must be a JSON array of strings or repeated flags", 2);
-	const env = parseEnvFlag(args.env);
+	const env = parseEnvFlag(flag("env"));
 	if (env === null) return fail("--env must be KEY=VAL (repeatable) or a JSON object", 2);
-	const allowTools = parseListFlag(args.allow_tools);
+	const allowTools = parseListFlag(flag("allow_tools"));
 	if (allowTools === null) return fail("--allow_tools must be a JSON array of strings", 2);
-	const confirm = parseListFlag(args.confirm);
+	const confirm = parseListFlag(flag("confirm"));
 	if (confirm === null) return fail("--confirm must be a JSON array of strings", 2);
 	if (args.network !== undefined && args.network !== "deny" && args.network !== "allow") {
 		return fail("--network must be deny or allow", 2);

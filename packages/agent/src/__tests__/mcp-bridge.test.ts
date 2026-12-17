@@ -1,6 +1,6 @@
 import type Database from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { type CommandContext, loopContextStorage } from "@bound/sandbox";
+import { type CommandContext, loopContextStorage, runCommandDefinition } from "@bound/sandbox";
 import type { Logger } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import {
@@ -1576,7 +1576,7 @@ describe("MCP Bridge — coerceArgsFromSchema extended types", () => {
 		expect(calledArgs.limit).toBe(10);
 	});
 
-	it("safety: JSON array string for string-typed param falls back to last element (last-wins)", async () => {
+	it("passes a single JSON-array value to a string-typed param verbatim (#781)", async () => {
 		const client = makeMockClient(
 			{ name: "scalar-server", transport: "stdio", command: "test" },
 			[
@@ -1599,15 +1599,20 @@ describe("MCP Bridge — coerceArgsFromSchema extended types", () => {
 		const serverCmd = commands.find((c) => c.name === "scalar-server")!;
 		expect(serverCmd).toBeDefined();
 
-		const ctx = createMockCommandContext();
-		// Simulates accidental --name foo --name bar on a string param:
-		// preserveRepeatedFlags produces '["foo","bar"]' — must NOT reach the tool raw.
-		const result = await serverCmd.handler({ subcommand: "greet", name: '["foo","bar"]' }, ctx);
+		const single = await serverCmd.handler(
+			{ subcommand: "greet", name: '["foo","bar"]' },
+			createMockCommandContext(),
+		);
+		expect(single.exitCode).toBe(0);
+		expect(extractArgs(single.stdout).name).toBe('["foo","bar"]');
 
-		expect(result.exitCode).toBe(0);
-		const calledArgs = extractArgs(result.stdout);
-		// Last element wins; raw JSON array string is never forwarded
-		expect(calledArgs.name).toBe("bar");
+		// --name foo --name bar: the parser keeps the last value and lists both.
+		const repeated = await serverCmd.handler(
+			{ subcommand: "greet", name: "bar" },
+			createMockCommandContext({ repeatedFlags: { name: ["foo", "bar"] } }),
+		);
+		expect(repeated.exitCode).toBe(0);
+		expect(extractArgs(repeated.stdout).name).toBe("bar");
 	});
 
 	it("safety: JSON array string for number-typed param falls back to last element and coerces to number", async () => {
@@ -1633,14 +1638,79 @@ describe("MCP Bridge — coerceArgsFromSchema extended types", () => {
 		const serverCmd = commands.find((c) => c.name === "num-server")!;
 		expect(serverCmd).toBeDefined();
 
-		const ctx = createMockCommandContext();
-		// --count 5 --count 10 with preserveRepeatedFlags → '["5","10"]'; schema is number.
-		// Safety: extract last element "10", coerce to number 10.
-		const result = await serverCmd.handler({ subcommand: "calculate", count: '["5","10"]' }, ctx);
+		// --count 5 --count 10: last-wins, then coerced to number 10.
+		const result = await serverCmd.handler(
+			{ subcommand: "calculate", count: "10" },
+			createMockCommandContext({ repeatedFlags: { count: ["5", "10"] } }),
+		);
 
 		expect(result.exitCode).toBe(0);
 		const calledArgs = extractArgs(result.stdout);
 		expect(calledArgs.count).toBe(10);
+	});
+});
+
+describe("MCP Bridge — flag values through the bms_bash parser (#781)", () => {
+	async function dispatch(argv: string[]): Promise<Record<string, unknown>> {
+		const client = makeMockClient(
+			{ name: "draw", transport: "stdio", command: "test" },
+			[
+				{
+					name: "create_view",
+					description: "Draw",
+					inputSchema: {
+						type: "object",
+						properties: {
+							elements: { type: "string" },
+							label: { type: "string" },
+							count: { type: "number" },
+							tags: { type: "array" },
+						},
+					},
+				},
+			],
+			[],
+			[],
+		);
+		const { commands } = await generateMCPCommands(new Map([["draw", client]]));
+		const cmd = commands.find((c) => c.name === "draw");
+		if (!cmd) throw new Error("expected draw command");
+		const result = await runCommandDefinition(cmd, createMockCommandContext(), argv);
+		expect(result.exitCode).toBe(0);
+		return JSON.parse(result.stdout.slice(result.stdout.indexOf("{")));
+	}
+
+	it("a single JSON-array value on a string param arrives verbatim", async () => {
+		const elements = '[{"type":"cameraUpdate","width":400,"height":300,"x":0,"y":0}]';
+		expect(await dispatch(["create_view", "--elements", elements])).toEqual({ elements });
+	});
+
+	it("a single JSON-object value on a string param arrives verbatim", async () => {
+		const elements = '{"type":"rectangle"}';
+		expect(await dispatch(["create_view", "--elements", elements])).toEqual({ elements });
+	});
+
+	it("repeated scalar flags keep last-wins", async () => {
+		expect(
+			await dispatch([
+				"create_view",
+				"--label",
+				"a",
+				"--label",
+				"b",
+				"--count",
+				"5",
+				"--count",
+				"10",
+			]),
+		).toEqual({ label: "b", count: 10 });
+	});
+
+	it("repeated array flags collect in order", async () => {
+		expect(await dispatch(["create_view", "--tags", "a", "--tags", "b"])).toEqual({
+			tags: ["a", "b"],
+		});
+		expect(await dispatch(["create_view", "--tags", '["x","y"]'])).toEqual({ tags: ["x", "y"] });
 	});
 });
 

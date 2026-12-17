@@ -769,8 +769,9 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 		expect(capturedTag).toBe("second");
 	});
 
-	test("with preserveRepeatedFlags, repeated --flag accumulates as JSON array", async () => {
+	test("with preserveRepeatedFlags, repeated --flag keeps every value on ctx.repeatedFlags", async () => {
 		let capturedTag: string | undefined;
+		let capturedRepeated: Record<string, string[]> | undefined;
 
 		const definitions: CommandDefinition[] = [
 			{
@@ -779,8 +780,9 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 				customHelp: true,
 				preserveRepeatedFlags: true,
 				args: [{ name: "subcommand", required: false }],
-				handler: async (args) => {
+				handler: async (args, ctx) => {
 					capturedTag = args.tag;
+					capturedRepeated = ctx.repeatedFlags;
 					return { stdout: "", stderr: "", exitCode: 0 };
 				},
 			},
@@ -796,7 +798,41 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tag", "first", "--tag", "second"]);
 
-		expect(capturedTag).toBe(JSON.stringify(["first", "second"]));
+		expect(capturedTag).toBe("second");
+		expect(capturedRepeated).toEqual({ tag: ["first", "second"] });
+	});
+
+	test("with preserveRepeatedFlags, a single JSON-array value stays a plain string (#781)", async () => {
+		let capturedTag: string | undefined;
+		let capturedRepeated: Record<string, string[]> | undefined;
+
+		const definitions: CommandDefinition[] = [
+			{
+				name: "server",
+				description: "test",
+				customHelp: true,
+				preserveRepeatedFlags: true,
+				args: [{ name: "subcommand", required: false }],
+				handler: async (args, ctx) => {
+					capturedTag = args.tag;
+					capturedRepeated = ctx.repeatedFlags;
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+		];
+
+		const context = {
+			db: createDatabase(":memory:"),
+			siteId: "test-site",
+			eventBus: mockEventBus,
+			logger: mockLogger,
+		};
+
+		const commands = bindCommands(definitions, context);
+		await commands[0].handler(["subtool", "--tag", '["a","b"]']);
+
+		expect(capturedTag).toBe('["a","b"]');
+		expect(capturedRepeated).toBeUndefined();
 	});
 
 	test("with preserveRepeatedFlags, single --flag value is not wrapped in array", async () => {
@@ -831,7 +867,7 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 	});
 
 	test("with preserveRepeatedFlags, three occurrences accumulate in order", async () => {
-		let capturedTags: string | undefined;
+		let capturedTags: string[] | undefined;
 
 		const definitions: CommandDefinition[] = [
 			{
@@ -840,8 +876,8 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 				customHelp: true,
 				preserveRepeatedFlags: true,
 				args: [{ name: "subcommand", required: false }],
-				handler: async (args) => {
-					capturedTags = args.tags;
+				handler: async (_args, ctx) => {
+					capturedTags = ctx.repeatedFlags?.tags;
 					return { stdout: "", stderr: "", exitCode: 0 };
 				},
 			},
@@ -857,12 +893,13 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 		const commands = bindCommands(definitions, context);
 		await commands[0].handler(["subtool", "--tags", "a", "--tags", "b", "--tags", "c"]);
 
-		expect(capturedTags).toBe(JSON.stringify(["a", "b", "c"]));
+		expect(capturedTags).toEqual(["a", "b", "c"]);
 	});
 
 	test("with preserveRepeatedFlags, different flags are independent", async () => {
 		let capturedA: string | undefined;
 		let capturedB: string | undefined;
+		let capturedRepeated: Record<string, string[]> | undefined;
 
 		const definitions: CommandDefinition[] = [
 			{
@@ -871,9 +908,10 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 				customHelp: true,
 				preserveRepeatedFlags: true,
 				args: [{ name: "subcommand", required: false }],
-				handler: async (args) => {
+				handler: async (args, ctx) => {
 					capturedA = args.a;
 					capturedB = args.b;
+					capturedRepeated = ctx.repeatedFlags;
 					return { stdout: "", stderr: "", exitCode: 0 };
 				},
 			},
@@ -890,7 +928,8 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 		await commands[0].handler(["subtool", "--a", "x", "--b", "y", "--a", "z"]);
 
 		// --a accumulated, --b single value
-		expect(capturedA).toBe(JSON.stringify(["x", "z"]));
+		expect(capturedA).toBe("z");
 		expect(capturedB).toBe("y");
+		expect(capturedRepeated).toEqual({ a: ["x", "z"] });
 	});
 });

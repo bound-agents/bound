@@ -16,7 +16,7 @@ const frame = fc.oneof(
 	object.map((value) => ({ schema: { type: "object" }, wire: JSON.stringify(value), value })),
 	object.map((value) => ({
 		schema: { type: "object" },
-		wire: JSON.stringify(["{}", JSON.stringify(value)]),
+		wire: ["{}", JSON.stringify(value)],
 		value,
 	})),
 	fc
@@ -54,7 +54,7 @@ test("MCP coerces declared string flags without rewriting typed or undeclared JS
 					// Compare against the JSON-roundtripped input: JSON encodes -0 as 0.
 					expect(out.typed).toEqual(args.typed);
 					expect(Object.hasOwn(out, name)).toBe(true);
-					expect(args[name]).toBe(wire);
+					expect(args[name]).toEqual(wire);
 					const undeclared = JSON.parse(JSON.stringify({ [name]: '["1"]' }));
 					expect(coerceArgsFromSchema(undeclared, { type: "object", properties: {} })).toEqual(
 						undeclared,

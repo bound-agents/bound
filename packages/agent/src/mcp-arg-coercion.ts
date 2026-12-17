@@ -37,10 +37,10 @@ function hasType(propSchema: PropSchema, typeName: string): boolean {
 }
 
 /**
- * Coerce a single string value to the JS type declared by a JSON Schema property.
+ * Coerce one flag value to the JS type declared by a JSON Schema property.
  *
- * Handles: array, object, number/integer, boolean, enum, and a safety case for
- * scalar params that received a JSON array string via preserveRepeatedFlags.
+ * Handles array, object, number/integer, boolean and enum. A string-typed
+ * property gets the value verbatim, whatever its JSON shape.
  */
 function coerceStringValue(value: string, propSchema: PropSchema): unknown {
 	// Array: parse JSON array string, or wrap a lone value in a single-element array.
@@ -50,15 +50,8 @@ function coerceStringValue(value: string, propSchema: PropSchema): unknown {
 		return [value];
 	}
 
-	// Non-array flags use the last element of the parser's repeated-flag frame.
-	// A raw object is not an array, so it passes straight through to object decoding.
-	const parsed = parseJsonValue(value);
-	if (Array.isArray(parsed) && parsed.length > 0) {
-		const last = parsed[parsed.length - 1];
-		return typeof last === "string" ? coerceStringValue(last, propSchema) : last;
-	}
-
 	if (hasType(propSchema, "object")) {
+		const parsed = parseJsonValue(value);
 		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : value;
 	}
 
@@ -87,17 +80,45 @@ function coerceStringValue(value: string, propSchema: PropSchema): unknown {
 	return value;
 }
 
+/** A repeated flag collects for an array property and is last-wins otherwise. */
+function coerceRepeatedValues(values: string[], propSchema: PropSchema): unknown {
+	if (hasType(propSchema, "array")) return values;
+	return coerceStringValue(values[values.length - 1], propSchema);
+}
+
+function isFlagValueList(value: unknown): value is string[] {
+	return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string");
+}
+
+/**
+ * Build MCP tool arguments from a command's flag values. `args` holds each
+ * flag's last value; `repeatedFlags` (from `ctx.repeatedFlags`) holds every
+ * value of a flag passed more than once, which replaces the single value as a
+ * real array. `subcommand` names the tool and is never repeated.
+ */
+export function mergeRepeatedFlags(
+	args: Record<string, string>,
+	repeatedFlags: Record<string, readonly string[]> | undefined,
+): Record<string, unknown> {
+	const merged = new Map<string, unknown>(Object.entries(args));
+	if (repeatedFlags) {
+		for (const [key, values] of Object.entries(repeatedFlags)) {
+			if (key !== "subcommand") merged.set(key, [...values]);
+		}
+	}
+	return Object.fromEntries(merged);
+}
+
 /**
  * Coerce string argument values to the types declared in an MCP tool's input schema.
  * The bash --key value parser produces strings for all values; MCP servers validate
  * against their JSON Schema and reject e.g. "10" when number is expected. This function
  * uses the schema's property types and enum values to convert a copy of args.
  *
- * When the command was generated with preserveRepeatedFlags: true, repeated flags
- * like --tag a --tag b arrive as a JSON array string '["a","b"]'. For array-typed
- * params this is decoded to a JS array; for scalar-typed params the last element is
- * extracted, preserving last-wins semantics and preventing raw JSON strings from
- * reaching the tool.
+ * A repeated flag arrives as a real array of strings (see mergeRepeatedFlags): an
+ * array-typed param keeps every value, any other param takes the last one. A string
+ * is always a single flag value, so a JSON-shaped value on a string param reaches the
+ * tool verbatim.
  */
 export function coerceArgsFromSchema(
 	args: Record<string, unknown>,
@@ -110,11 +131,14 @@ export function coerceArgsFromSchema(
 
 	const coerced: Record<string, unknown> = { ...args };
 	for (const [key, value] of Object.entries(coerced)) {
-		if (typeof value !== "string") continue;
+		if (typeof value !== "string" && !isFlagValueList(value)) continue;
 		if (!Object.hasOwn(props, key)) continue;
 		const propSchema = props[key];
 		if (!propSchema) continue;
-		coerced[key] = coerceStringValue(value, propSchema);
+		coerced[key] =
+			typeof value === "string"
+				? coerceStringValue(value, propSchema)
+				: coerceRepeatedValues(value, propSchema);
 	}
 	return coerced;
 }

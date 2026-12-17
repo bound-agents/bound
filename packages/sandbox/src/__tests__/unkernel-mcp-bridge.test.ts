@@ -90,7 +90,7 @@ const echoDef: CommandDefinition = {
 	preserveRepeatedFlags: true,
 	args: [{ name: "subcommand", required: false, description: "tool" }],
 	handler: async (args, ctx) => ({
-		stdout: `${JSON.stringify(args)}|stdin=${ctx.stdin ?? "<none>"}\n`,
+		stdout: `${JSON.stringify({ ...args, ...ctx.repeatedFlags })}|stdin=${ctx.stdin ?? "<none>"}\n`,
 		stderr: "",
 		exitCode: 0,
 	}),
@@ -104,7 +104,7 @@ describe("host-command bridge (adapter)", () => {
 		});
 		expect(await handler(p.ctx)).toEqual({ exitCode: 0 });
 		expect(p.out.stdout).toBe(
-			`${JSON.stringify({ subcommand: "search", q: "x", tag: '["a","b"]', k: "v" })}|stdin=hello\n`,
+			`${JSON.stringify({ subcommand: "search", q: "x", tag: ["a", "b"], k: "v" })}|stdin=hello\n`,
 		);
 
 		// The same argv through runCommandDefinition directly parses identically.
@@ -730,7 +730,7 @@ describe.skipIf(!hostSupported)("unkernel MCP bridge (live guest)", () => {
 					preserveRepeatedFlags: true,
 					args: [],
 					handler: async (args, ctx) => ({
-						stdout: `${(ctx.stdin ?? "").trim()} flag=${args.flag} tags=${args.tag}\n`,
+						stdout: `${(ctx.stdin ?? "").trim()} flag=${args.flag} tags=${JSON.stringify(ctx.repeatedFlags?.tag)}\n`,
 						stderr: args.fail ? "failing\n" : "",
 						exitCode: args.fail ? 7 : 0,
 					}),

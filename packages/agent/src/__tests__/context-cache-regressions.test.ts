@@ -133,7 +133,7 @@ test("string enum matching tolerates JSON null before a string member", () => {
 test("repeated object flags use the final parsed object", () => {
 	expect(
 		coerceArgsFromSchema(
-			{ x: '["{}","{\\"a\\":1}"]' },
+			{ x: ["{}", '{"a":1}'] },
 			{ type: "object", properties: { x: { type: "object" } } },
 		),
 	).toEqual({ x: { a: 1 } });

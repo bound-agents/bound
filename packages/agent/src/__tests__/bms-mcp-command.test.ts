@@ -39,6 +39,8 @@ describe("bms-mcp flag parsing", () => {
 		expect(parseListFlag("[not json")).toEqual(["[not json"]);
 		expect(parseListFlag("[1]")).toBeNull();
 		expect(parseListFlag('{"a":1}')).toEqual(['{"a":1}']);
+		expect(parseListFlag(["a", '["b","c"]'])).toEqual(["a", "b", "c"]);
+		expect(parseListFlag(["a", "[1]"])).toBeNull();
 	});
 
 	it("parses env from KEY=VAL pairs and JSON objects", () => {
@@ -52,6 +54,8 @@ describe("bms-mcp flag parsing", () => {
 		expect(parseEnvFlag('["1"]')).toBeNull();
 		expect(parseEnvFlag("=x")).toBeNull();
 		expect(parseEnvFlag("[]")).toEqual({});
+		expect(parseEnvFlag(["A=1", "B=2"])).toEqual({ A: "1", B: "2" });
+		expect(parseEnvFlag(["{}"])).toBeNull();
 	});
 });
 

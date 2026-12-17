@@ -82,7 +82,7 @@ The native `query` tool (`packages/agent/src/tools/query.ts`) allows a single re
 
 ### Mixed positional and flag arg parsing
 
-`packages/sandbox/src/commands.ts` hand-parses argv for MCP bridge commands dispatched through `bms_bash`: bare tokens fill positionals in declaration order, a `--flag` followed by another `--flag` or end-of-input becomes `"true"`, and a flag value starting with `--` is misread as a second flag. CLI binaries (`bound`, `boundctl`, `boundless`) use Stricli instead, and native agent tools receive structured JSON schemas directly.
+`packages/sandbox/src/commands.ts` hand-parses argv for MCP bridge commands dispatched through `bms_bash`: bare tokens fill positionals in declaration order, a `--flag` followed by another `--flag` or end-of-input becomes `"true"`, and a flag value starting with `--` is misread as a second flag. A flag passed once reaches the handler as its raw string, so a JSON-shaped value on a `string` tool param arrives verbatim. A repeated flag keeps its last value in `args` and every value in `ctx.repeatedFlags`; the MCP bridge merges those in as a real array, which array params collect and other params read last-wins. Never encode a repeated flag into the `args` string, where it is indistinguishable from a literal JSON value (#781). CLI binaries (`bound`, `boundctl`, `boundless`) use Stricli instead, and native agent tools receive structured JSON schemas directly.
 
 ### loopContextStorage scope (AsyncLocalStorage)
 

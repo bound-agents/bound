@@ -466,6 +466,51 @@ describe("RelayProcessor - executeToolCall", () => {
 		expect(parsed.exit_code).toBe(1);
 		expect(parsed.stderr).toContain("boom");
 	});
+
+	it("coerces relayed flag values without unwrapping a literal JSON string (#781)", async () => {
+		const client = new StubClient([
+			{
+				name: "create_view",
+				description: "d",
+				inputSchema: {
+					type: "object",
+					properties: {
+						elements: { type: "string" },
+						shape: { type: "string" },
+						label: { type: "string" },
+						count: { type: "number" },
+						tags: { type: "array" },
+					},
+				},
+			},
+		]);
+		const processor = makeProcessor(client);
+		const elements = '[{"type":"rectangle","x":0}]';
+		const shape = '{"type":"ellipse"}';
+		const out = await (
+			processor as unknown as {
+				executeToolCall: (p: unknown) => Promise<string>;
+			}
+		).executeToolCall({
+			tool: "github",
+			args: {
+				subcommand: "create_view",
+				elements,
+				shape,
+				label: ["a", "b"],
+				count: ["5", "10"],
+				tags: ["x", "y"],
+			},
+		});
+		expect(JSON.parse(out).exit_code).toBe(0);
+		expect(client.calls[0]?.args).toEqual({
+			elements,
+			shape,
+			label: "b",
+			count: 10,
+			tags: ["x", "y"],
+		});
+	});
 });
 
 // --- executePlatformRequest ----------------------------------------------
