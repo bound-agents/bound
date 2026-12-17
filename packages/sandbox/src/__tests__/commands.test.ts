@@ -932,4 +932,86 @@ describe("preserveRepeatedFlags — MCP array param accumulation", () => {
 		expect(capturedB).toBe("y");
 		expect(capturedRepeated).toEqual({ a: ["x", "z"] });
 	});
+
+	async function runRepeated(argv: string[]) {
+		let captured: { args: Record<string, string>; repeated?: Record<string, string[]> } | undefined;
+		const definitions: CommandDefinition[] = [
+			{
+				name: "server",
+				description: "test",
+				customHelp: true,
+				preserveRepeatedFlags: true,
+				args: [{ name: "subcommand", required: false }],
+				handler: async (args, ctx) => {
+					captured = { args, repeated: ctx.repeatedFlags };
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+		];
+		const context = {
+			db: createDatabase(":memory:"),
+			siteId: "test-site",
+			eventBus: mockEventBus,
+			logger: mockLogger,
+		};
+		const commands = bindCommands(definitions, context);
+		await commands[0].handler(argv);
+		if (!captured) throw new Error("handler not called");
+		return captured;
+	}
+
+	test("a repeated bare --flag records every value, last wins", async () => {
+		const { args, repeated } = await runRepeated([
+			"subtool",
+			"--foo",
+			"true",
+			"--foo",
+			"false",
+			"--foo",
+		]);
+
+		expect(args.foo).toBe("true");
+		expect(repeated).toEqual({ foo: ["true", "false", "true"] });
+	});
+
+	test("a repeated flag mixing --flag value and key=value records every value, last wins", async () => {
+		const { args, repeated } = await runRepeated([
+			"subtool",
+			"--foo",
+			"true",
+			"--foo",
+			"false",
+			"foo=last",
+		]);
+
+		expect(args.foo).toBe("last");
+		expect(repeated).toEqual({ foo: ["true", "false", "last"] });
+	});
+
+	test("key=value then --flag value keeps order across syntaxes", async () => {
+		const { args, repeated } = await runRepeated(["subtool", "foo=a", "--foo", "b"]);
+
+		expect(args.foo).toBe("b");
+		expect(repeated).toEqual({ foo: ["a", "b"] });
+	});
+
+	test("a __proto__ flag is an own property, not a prototype write", async () => {
+		const { args, repeated } = await runRepeated([
+			"subtool",
+			"--__proto__",
+			"x",
+			"__proto__=y",
+			"--toString",
+			"z",
+		]);
+
+		expect(Object.hasOwn(args, "__proto__")).toBe(true);
+		expect(args.__proto__).toBe("y");
+		expect(Object.hasOwn(args, "toString")).toBe(true);
+		expect(args.toString).toBe("z");
+		expect(repeated && Object.hasOwn(repeated, "__proto__")).toBe(true);
+		expect(repeated?.__proto__).toEqual(["x", "y"]);
+		// A single toString write never reads the inherited method as a prior value.
+		expect(repeated && Object.hasOwn(repeated, "toString")).toBe(false);
+	});
 });

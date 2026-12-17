@@ -135,8 +135,21 @@ export async function runCommandDefinition(
 		return formatHelp(def);
 	}
 
-	const args: Record<string, string> = {};
+	// Null prototype: a flag named `__proto__` (or any Object.prototype key)
+	// becomes an own property instead of touching the prototype chain.
+	const args: Record<string, string> = Object.create(null);
 	const repeated = new Map<string, string[]>();
+	// Every named write (--flag value, bare --flag, key=value) goes through
+	// here, so a flag seen again under any syntax appends to `repeated` and
+	// the last write wins in both `args` and the repeated list.
+	const setNamed = (key: string, value: string): void => {
+		if (def.preserveRepeatedFlags && Object.hasOwn(args, key)) {
+			const values = repeated.get(key) ?? [args[key]];
+			values.push(value);
+			repeated.set(key, values);
+		}
+		args[key] = value;
+	};
 
 	// Detect if argv uses --key value or key=value format.
 	// Use a strict regex: a key=value token must start with an identifier
@@ -165,20 +178,15 @@ export async function runCommandDefinition(
 					// With preserveRepeatedFlags, a flag seen before also keeps every
 					// value in `repeated`, so MCP array params can be built from
 					// multiple --flag passes (e.g. --tag a --tag b).
-					if (def.preserveRepeatedFlags && Object.hasOwn(args, flag)) {
-						const values = repeated.get(flag) ?? [args[flag]];
-						values.push(next);
-						repeated.set(flag, values);
-					}
-					args[flag] = next;
+					setNamed(flag, next);
 					i++;
 				} else {
 					// Bare --flag (last token or followed by another --flag): boolean true
-					args[flag] = "true";
+					setNamed(flag, "true");
 				}
 			} else if (/^[^\s=]+=/.test(arg)) {
 				const eqIdx = arg.indexOf("=");
-				args[arg.slice(0, eqIdx)] = arg.slice(eqIdx + 1);
+				setNamed(arg.slice(0, eqIdx), arg.slice(eqIdx + 1));
 			} else if (positionalCount < def.args.length) {
 				args[def.args[positionalCount].name] = arg;
 				positionalCount++;
