@@ -6,7 +6,7 @@
 	"main": "src/index.ts",
 	"types": "src/index.ts",
 	"dependencies": {
-		"@ai-sdk/amazon-bedrock": "^5.0.150",
+		"@ai-sdk/amazon-bedrock": "^5.0.161",
 		"@ai-sdk/anthropic": "^4.0.120",
 		"@ai-sdk/openai": "^4.0.133",
 		"@ai-sdk/openai-compatible": "^3.0.104",
