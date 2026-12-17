@@ -1,7 +1,7 @@
 import { Text } from "ink";
 import type React from "react";
 import { useRef } from "react";
-import { useFrameClock } from "../util/frame-clock";
+import { useSpinnerFrame } from "../util/frame-clock";
 
 const SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".split("");
 
@@ -39,8 +39,8 @@ export interface SpinnerProps {
 	/**
 	 * Explicit animation frame index for stateless snapshot renders
 	 * (`renderToString` viewport snapshots, where `useEffect` timers never
-	 * fire). When omitted, the shared frame clock (util/frame-clock.ts) drives
-	 * the frame, so every live spinner on screen advances in phase.
+	 * fire). When omitted, the shared 4 Hz spinner clock (util/frame-clock.ts)
+	 * drives the frame, so every live spinner on screen advances in phase.
 	 */
 	frame?: number;
 }
@@ -49,7 +49,7 @@ export function Spinner({
 	startTime,
 	frame: externalFrame,
 }: SpinnerProps): React.ReactElement {
-	const clockFrame = useFrameClock(externalFrame === undefined);
+	const clockFrame = useSpinnerFrame(externalFrame === undefined);
 	const mountTime = useRef(Date.now());
 	return (
 		<Text>

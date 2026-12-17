@@ -1,19 +1,21 @@
 /**
- * One shared animation/flush clock for the TUI's live region (#535).
+ * Shared animation/flush clocks for the TUI's live region (#535, #761).
  *
- * Every live surface — the bottom activity spinner, the in-viewport tool and
- * streaming-input cards, coalesced shell stdout, and coalesced `stream:chunk`
- * deltas — advances on the same frame boundary instead of each running its own
- * timer. Two properties follow:
+ * Bursty producers — coalesced shell stdout and coalesced `stream:chunk`
+ * deltas — flush on the ~15.6 Hz frame clock instead of each running its own
+ * timer, so they collapse into at most one React state update per frame and
+ * the UI repaints at the frame rate rather than at the producer's rate.
+ * Streamed prose also reveals through `@bound/shared/stream-smoother` on this
+ * clock (#587).
  *
- * - Spinners stay in phase (one glyph index for the whole screen).
- * - Bursty producers (a pipe read per few hundred bytes, a token per delta)
- *   collapse into at most one React state update per frame, so the UI repaints
- *   at the frame rate rather than at the producer's rate. Streamed prose also
- *   reveals through `@bound/shared/stream-smoother` on this clock (#587), so
- *   each frame shows a rate-adapted slice rather than the whole burst.
+ * Spinners run on a separate 4 Hz clock (#761). Every Ink repaint rebuilds
+ * the whole frame (layout, cell widths, ANSI tokenizing) before the
+ * incremental writer diffs it, so a spinner tick is a full-frame cost; at
+ * 4 Hz an idle running card costs a quarter of the frame-clock rate, every
+ * spinner on screen stays in phase, and the elapsed-seconds counter it
+ * formats changes once a second.
  *
- * The clock only runs while something needs it: it starts on the first
+ * A clock only runs while something needs it: it starts on the first
  * subscriber or frame request and stops once both sets drain, so an idle TUI
  * keeps no interval alive.
  */
@@ -109,6 +111,14 @@ export function createFrameClock(
 /** The process-wide clock every live TUI surface shares. */
 export const sharedFrameClock: FrameClock = createFrameClock();
 
+/** Spinner period: 4 Hz (#761). */
+const SPINNER_FRAME_INTERVAL_MS = 250;
+
+/** The process-wide clock every live spinner glyph shares. */
+export const sharedSpinnerClock: FrameClock = createFrameClock({
+	intervalMs: SPINNER_FRAME_INTERVAL_MS,
+});
+
 /**
  * The current frame index while `active`; frozen (no re-renders) otherwise.
  * Components that pass the same clock repaint on the same frame boundary.
@@ -121,4 +131,9 @@ export function useFrameClock(active: boolean, clock: FrameClock = sharedFrameCl
 		return clock.subscribe(setFrame);
 	}, [active, clock]);
 	return frame;
+}
+
+/** The current spinner frame while `active` (4 Hz shared clock); frozen otherwise. */
+export function useSpinnerFrame(active: boolean): number {
+	return useFrameClock(active, sharedSpinnerClock);
 }

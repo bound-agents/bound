@@ -5,7 +5,7 @@ import {
 } from "@bound/shared/streaming-tool-input";
 import { Box, Text } from "ink";
 import type React from "react";
-import { useFrameClock } from "../util/frame-clock";
+import { useSpinnerFrame } from "../util/frame-clock";
 import { cellWidth, fitCells, paint } from "../util/fullscreen-layout";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import { classifyTool, displayToolName } from "../util/tool-names";
@@ -36,7 +36,7 @@ export function StreamingToolInputCard({
 	startTime,
 	spinnerFrame,
 }: StreamingToolInputCardProps): React.ReactElement {
-	const clockFrame = useFrameClock(spinnerFrame === undefined);
+	const clockFrame = useSpinnerFrame(spinnerFrame === undefined);
 	return (
 		<Box flexDirection="column">
 			<Text wrap="truncate-end">

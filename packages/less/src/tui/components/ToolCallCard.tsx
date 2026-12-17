@@ -3,7 +3,7 @@ import { shellLangForTool } from "@bound/shared/shell-output";
 import { Box, Text } from "ink";
 import type React from "react";
 import { tokens } from "../theme";
-import { useFrameClock } from "../util/frame-clock";
+import { useSpinnerFrame } from "../util/frame-clock";
 import { cellWidth, fitCells, paint, tokensToAnsi } from "../util/fullscreen-layout";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import { classifyTool, displayToolName } from "../util/tool-names";
@@ -277,7 +277,7 @@ export function ToolCallCard({
 	// render the spinner line alone — see computeStdoutRowBudget for why that
 	// prevents the card from stranding in scrollback.
 	const stdoutDisplay = formatToolCardStdout(stdout, terminalColumns, maxStdoutRows);
-	const clockFrame = useFrameClock(spinnerFrame === undefined);
+	const clockFrame = useSpinnerFrame(spinnerFrame === undefined);
 	const header = formatToolCardHeader({
 		toolName,
 		startTime,

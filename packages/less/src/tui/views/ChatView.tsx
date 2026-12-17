@@ -40,6 +40,7 @@ import {
 	ToolCallStdoutBody,
 } from "../components/ToolCallCard";
 import { ToolResultInspectorOverlay } from "../components/ToolResultInspectorOverlay";
+import { ViewportRow } from "../components/ViewportRow";
 import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
@@ -48,7 +49,6 @@ import { useTerminalSize } from "../hooks/useTerminalSize";
 import { useYardExecutions, type YardTreeSnapshot } from "../hooks/useYardExecutions";
 import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
-import { useFrameClock } from "../util/frame-clock";
 import {
 	applyScrollAction,
 	type CellPoint,
@@ -582,13 +582,14 @@ export function ChatView({
 	);
 
 	// In-flight tool cards and streaming tool inputs render inside the
-	// viewport (#396) through renderToString snapshots. Their spinner rows
-	// advance on the shared frame clock (util/frame-clock.ts) — the same clock
-	// the bottom activity Spinner subscribes to, so every glyph on screen moves
-	// in phase — and are formatted as plain strings each frame. The
-	// frame-independent bodies (stdout tail, argument rows) render through Ink
-	// only when their content changes (#535). A ref tracks each streaming
-	// input's start time so its elapsed counter advances across snapshots.
+	// viewport (#396) through renderToString snapshots. Their spinner header
+	// rows are `liveRow` formatters: the viewport row that shows one subscribes
+	// to the 4 Hz spinner clock and repaints itself (components/ViewportRow),
+	// so a tick re-renders that leaf row only, not ChatView or the transcript
+	// (#761). The frame-independent bodies (stdout tail, argument rows) render
+	// through Ink only when their content changes (#535). A ref tracks each
+	// streaming input's start time so its elapsed counter advances across
+	// snapshots.
 	const streamingStartTimesRef = useRef(new Map<string, number>());
 	const activeInputIds = new Set(visibleStreamingInputs.map((i) => i.id));
 	for (const input of visibleStreamingInputs) {
@@ -599,8 +600,6 @@ export function ChatView({
 	for (const id of streamingStartTimesRef.current.keys()) {
 		if (!activeInputIds.has(id)) streamingStartTimesRef.current.delete(id);
 	}
-	const hasLiveTools = visibleInFlight.length > 0 || visibleStreamingInputs.length > 0;
-	const liveTick = useFrameClock(hasLiveTools);
 	// Args summaries per call: the args object is fixed for a call's lifetime,
 	// so the per-frame header never re-summarizes a large argument payload.
 	const argsSummaryCacheRef = useRef(new WeakMap<object, string>());
@@ -788,14 +787,13 @@ export function ChatView({
 				signature: `${input.partialArgs.length}\u0000${input.done}`,
 				marginTop: 0,
 				marginBottom: 1,
-				prefix: (columns) => [
+				liveRow: (frame, columns) =>
 					formatStreamingToolInputHeader({
 						input,
-						frame: liveTick,
+						frame,
 						startTime: inputStartTime,
 						terminalColumns: columns,
 					}),
-				],
 				render: () => (
 					<StreamingToolInputFields input={input} terminalColumns={transcriptColumns} />
 				),
@@ -819,15 +817,14 @@ export function ChatView({
 				signature: `${tool.stdoutSeq ?? 0}\u0000${tool.stdout?.length ?? 0}\u0000${stdoutBudget}`,
 				marginTop: 0,
 				marginBottom: 1,
-				prefix: (columns) => [
+				liveRow: (frame, columns) =>
 					formatToolCardHeader({
 						toolName: tool.toolName,
 						startTime: tool.startTime,
 						argsSummary,
 						terminalColumns: columns,
-						frame: liveTick,
+						frame,
 					}),
-				],
 				render: () => {
 					const display = formatToolCardStdout(tool.stdout, transcriptColumns, stdoutBudget);
 					return display === undefined ? <Text /> : <ToolCallStdoutBody display={display} />;
@@ -842,7 +839,6 @@ export function ChatView({
 		streamingOutput,
 		threadId,
 		visibleInFlight,
-		liveTick,
 		transcriptColumns,
 		termRows,
 		cwd,
@@ -1734,26 +1730,16 @@ export function ChatView({
 				) : null}
 				{resultInspectorOpen ? renderResultInspector() : null}
 				{!overlayOpen &&
-					win.visible.map((line, i) => {
-						const text = paint(line, win.top + i);
-						if (!scrollbar) {
-							return (
-								// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-								<Text key={win.top + i} wrap="truncate">
-									{text.length > 0 ? text : " "}
-								</Text>
-							);
-						}
-						return (
+					win.visible.map((line, i) => (
+						<ViewportRow
 							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-							<Box key={win.top + i} flexDirection="row">
-								<Box width={transcriptColumns} flexShrink={0}>
-									<Text wrap="truncate">{text.length > 0 ? text : " "}</Text>
-								</Box>
-								<Text dimColor>{scrollbar[i]}</Text>
-							</Box>
-						);
-					})}
+							key={win.top + i}
+							line={line}
+							text={paint(line, win.top + i)}
+							scrollbarCell={scrollbar ? scrollbar[i] : undefined}
+							columns={transcriptColumns}
+						/>
+					))}
 			</Box>
 			<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 				{!win.pinned && (

@@ -36,6 +36,15 @@ export interface TranscriptLineSource {
 	 * renderToString for the item's frame-independent body (#535).
 	 */
 	prefix?: (columns: number) => string[];
+	/**
+	 * One animated header row (spinner glyph, elapsed counter) placed above the
+	 * prefix and the cached render. The line carries the formatter as
+	 * `TranscriptLine.live`, and the viewport row that shows it owns the
+	 * spinner-clock subscription, so a tick re-renders that one leaf row instead
+	 * of rebuilding the transcript or re-rendering the view (#761). The line's
+	 * `text` is the row at frame 0, for search, selection, and copy.
+	 */
+	liveRow?: (frame: number, columns: number) => string;
 }
 
 export type RenderLines = (element: React.ReactElement, columns: number) => string[];
@@ -44,6 +53,7 @@ export type RenderLines = (element: React.ReactElement, columns: number) => stri
 interface PreparedLine {
 	text: string;
 	images?: TranscriptLineImage[];
+	live?: (frame: number) => string;
 }
 
 export type PrepareLine = (text: string) => PreparedLine;
@@ -89,8 +99,24 @@ function sourceLines(
 		};
 		cache.set(source.cacheRef, entry);
 	}
-	if (!source.prefix) return entry.lines;
-	return [...source.prefix(columns).map(prepare), ...entry.lines];
+	if (!source.prefix && !source.liveRow) return entry.lines;
+	const head: PreparedLine[] = [];
+	const liveRow = source.liveRow;
+	if (liveRow) {
+		head.push({
+			text: prepare(liveRow(0, columns)).text,
+			live: (frame) => prepare(liveRow(frame, columns)).text,
+		});
+	}
+	if (source.prefix) head.push(...source.prefix(columns).map(prepare));
+	return [...head, ...entry.lines];
+}
+
+function toTranscriptLine(itemKey: string, line: PreparedLine): TranscriptLine {
+	const out: TranscriptLine = { itemKey, text: line.text };
+	if (line.images && line.images.length > 0) out.images = line.images;
+	if (line.live) out.live = line.live;
+	return out;
 }
 
 export function buildTranscriptLines(
@@ -107,13 +133,7 @@ export function buildTranscriptLines(
 		// either, matching the default transcript's zero-height rows.
 		if (lines.length === 0) continue;
 		for (let i = 0; i < source.marginTop; i++) out.push({ itemKey: source.key, text: "" });
-		for (const line of lines) {
-			out.push(
-				line.images && line.images.length > 0
-					? { itemKey: source.key, text: line.text, images: line.images }
-					: { itemKey: source.key, text: line.text },
-			);
-		}
+		for (const line of lines) out.push(toTranscriptLine(source.key, line));
 		for (let i = 0; i < source.marginBottom; i++) out.push({ itemKey: source.key, text: "" });
 	}
 	return out;

@@ -24,6 +24,12 @@ export interface TranscriptLine {
 	 * the reserved blank rows and the caption.
 	 */
 	images?: readonly TranscriptLineImage[];
+	/**
+	 * Formatter for an animated row (a live card's spinner header, #761). The
+	 * viewport row subscribes to the spinner clock and repaints itself from
+	 * this; `text` holds the frame-0 row for search, selection, and copy.
+	 */
+	live?: (frame: number) => string;
 }
 
 export interface TranscriptLineImage {
