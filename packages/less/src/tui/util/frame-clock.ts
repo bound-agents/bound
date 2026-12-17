@@ -123,7 +123,7 @@ export const sharedSpinnerClock: FrameClock = createFrameClock({
  * The current frame index while `active`; frozen (no re-renders) otherwise.
  * Components that pass the same clock repaint on the same frame boundary.
  */
-export function useFrameClock(active: boolean, clock: FrameClock = sharedFrameClock): number {
+function useFrameClock(active: boolean, clock: FrameClock = sharedFrameClock): number {
 	const [frame, setFrame] = useState(() => clock.current());
 	useEffect(() => {
 		if (!active) return;

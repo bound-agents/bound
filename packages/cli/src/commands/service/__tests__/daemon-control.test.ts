@@ -19,7 +19,12 @@ import {
 } from "../daemon-control";
 import { writeServiceEnvFile } from "../env-file";
 import { createLaunchdManager, renderLaunchdPlist } from "../launchd";
-import { type BinaryVersion, resolveServicePaths, type ServicePaths } from "../paths";
+import {
+	type BinaryVersion,
+	resolveServicePaths,
+	type ServicePaths,
+	supervisorReexecFile,
+} from "../paths";
 import { daemonRolloverHandoffPath, type RolloverHandoff } from "../rollover-notice";
 import type { SupervisorState } from "../supervisor-state";
 import { createSystemdManager, renderSystemdUnit } from "../systemd";
@@ -840,7 +845,10 @@ describe("daemon control (#532)", () => {
 			expect(t.probed).toEqual([]);
 			expect(t.reexecs).toEqual([]);
 			t.h.flush();
-			expect(t.reexecs).toEqual([join(dataDir, "supervisor.reexec")]);
+			// The control posix-resolves its paths for platform "linux"; on a Windows
+			// runner that puts the data dir under the cwd, not the C:\ tmp root.
+			expect(t.reexecs).toEqual([supervisorReexecFile(t.paths.dataDir)]);
+			if (process.platform !== "win32") expect(t.paths.dataDir).toBe(dataDir);
 			expect(t.h.signals).toEqual([]);
 			// The slot is taken until the re-exec lands.
 			expect((await t.control.restart()).ok).toBe(false);
