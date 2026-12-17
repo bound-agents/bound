@@ -1338,11 +1338,16 @@ describe("BoundClient heartbeat (#673)", () => {
 		await hbClient.connect();
 		// The fake daemon never answers pings: the socket is half-open as far as
 		// the client can tell, and must be replaced without a `close` event.
-		await waitFor(() => opens >= 2, 5000);
 		const frames = (type: string) => hbFake.wsFrames.filter((f) => f.type === type);
+		// Wait on what the fake daemon recorded, not on the client's `open`
+		// event: the replayed frames are sent from the open path and land in
+		// `wsFrames` only after the server's message handler runs.
+		await waitFor(
+			() => frames("session:configure").length >= 2 && frames("workspace:register").length >= 2,
+			5000,
+		);
+		expect(opens).toBeGreaterThanOrEqual(2);
 		expect(frames("ping").length).toBeGreaterThan(0);
-		expect(frames("session:configure").length).toBeGreaterThanOrEqual(2);
-		expect(frames("workspace:register").length).toBeGreaterThanOrEqual(2);
 	});
 
 	it("keeps a socket the daemon answers", async () => {
