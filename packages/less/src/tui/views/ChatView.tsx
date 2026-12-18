@@ -40,7 +40,7 @@ import {
 	ToolCallStdoutBody,
 } from "../components/ToolCallCard";
 import { ToolResultInspectorOverlay } from "../components/ToolResultInspectorOverlay";
-import { ViewportRow } from "../components/ViewportRow";
+import { ViewportRows } from "../components/ViewportRow";
 import { useAuxRuns } from "../hooks/useAuxRuns";
 import { PENDING_USER_MESSAGE_ID } from "../hooks/useMessages";
 import { useSessionHud } from "../hooks/useSessionHud";
@@ -1729,17 +1729,15 @@ export function ChatView({
 					/>
 				) : null}
 				{resultInspectorOpen ? renderResultInspector() : null}
-				{!overlayOpen &&
-					win.visible.map((line, i) => (
-						<ViewportRow
-							// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
-							key={win.top + i}
-							line={line}
-							text={paint(line, win.top + i)}
-							scrollbarCell={scrollbar ? scrollbar[i] : undefined}
-							columns={transcriptColumns}
-						/>
-					))}
+				{!overlayOpen && (
+					<ViewportRows
+						lines={win.visible}
+						top={win.top}
+						paint={paint}
+						scrollbar={scrollbar}
+						columns={transcriptColumns}
+					/>
+				)}
 			</Box>
 			<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 				{!win.pinned && (

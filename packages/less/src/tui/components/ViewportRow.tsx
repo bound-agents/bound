@@ -8,8 +8,6 @@ export interface ViewportRowProps {
 	line: TranscriptLine;
 	/** The row as painted (selection or search highlights applied). */
 	text: string;
-	/** This row's scrollbar cell, when the scrollbar shows. */
-	scrollbarCell?: string;
 	/** Transcript width beside the scrollbar. */
 	columns: number;
 }
@@ -54,7 +52,6 @@ function samePaint(prev: ViewportRowProps, next: ViewportRowProps): boolean {
 	return (
 		prev.text === next.text &&
 		prev.columns === next.columns &&
-		prev.scrollbarCell === next.scrollbarCell &&
 		prev.line.itemKey === next.line.itemKey &&
 		prev.line.text === next.line.text &&
 		prev.line.live === next.line.live &&
@@ -71,8 +68,6 @@ function samePaint(prev: ViewportRowProps, next: ViewportRowProps): boolean {
 export const ViewportRow = memo(function ViewportRow({
 	line,
 	text,
-	scrollbarCell,
-	columns,
 }: ViewportRowProps): React.ReactElement {
 	const live = text === line.text ? line.live : undefined;
 	const frame = useSpinnerFrame(live !== undefined);
@@ -84,14 +79,51 @@ export const ViewportRow = memo(function ViewportRow({
 	}
 	lastFrame.current = frame;
 	const shown = live ? live(frame) : text;
-	const body = <Text wrap="truncate">{shown.length > 0 ? shown : " "}</Text>;
-	if (scrollbarCell === undefined) return body;
+	return <Text wrap="truncate">{shown.length > 0 ? shown : " "}</Text>;
+}, samePaint);
+
+export interface ViewportRowsProps {
+	lines: readonly TranscriptLine[];
+	/** Transcript index of `lines[0]`; rows key on their transcript slot. */
+	top: number;
+	/** Paints the row at transcript index `index` (selection or search highlights). */
+	paint: (line: TranscriptLine, index: number) => string;
+	/** One glyph per viewport row, or null when no bar shows. */
+	scrollbar: readonly string[] | null;
+	/** Transcript width beside the scrollbar. */
+	columns: number;
+}
+
+/**
+ * The viewport's rows plus the scrollbar as ONE dim text column beside them.
+ * Ink walks, measures and writes every node on every frame even when React
+ * skips the subtree, so a per-row `Box > Box > Text + Text` scrollbar cost
+ * four nodes per row on each spinner tick. Ink applies a Text's color
+ * transform per line, so the joined column paints the same cells.
+ */
+export function ViewportRows({
+	lines,
+	top,
+	paint,
+	scrollbar,
+	columns,
+}: ViewportRowsProps): React.ReactElement {
+	const rows = lines.map((line, i) => (
+		<ViewportRow
+			// biome-ignore lint/suspicious/noArrayIndexKey: rows are positional slots in the viewport window
+			key={top + i}
+			line={line}
+			text={paint(line, top + i)}
+			columns={columns}
+		/>
+	));
+	if (!scrollbar || lines.length === 0) return <>{rows}</>;
 	return (
 		<Box flexDirection="row">
-			<Box width={columns} flexShrink={0}>
-				{body}
+			<Box flexDirection="column" width={columns} flexShrink={0}>
+				{rows}
 			</Box>
-			<Text dimColor>{scrollbarCell}</Text>
+			<Text dimColor>{scrollbar.slice(0, lines.length).join("\n")}</Text>
 		</Box>
 	);
-}, samePaint);
+}
