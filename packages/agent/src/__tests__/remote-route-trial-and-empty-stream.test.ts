@@ -280,6 +280,9 @@ describe("remote route trials and empty relayed turns (#549, #575)", () => {
 			expect(classifyEmptyTurn({ finishReason: undefined }, false)).toBe(
 				"stream_ended_without_completion",
 			);
+			// A provider completion whose output rows the relay skipped is relay loss.
+			expect(classifyEmptyTurn({ finishReason: "stop" }, false, [0])).toBe("relay_seq_loss");
+			expect(classifyEmptyTurn({ finishReason: "stop" }, true, [0])).toBe("cancellation");
 		});
 
 		type Hooks = {

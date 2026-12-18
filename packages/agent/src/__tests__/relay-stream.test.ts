@@ -220,4 +220,93 @@ describe("createRelayStream$() seq-gap handling", () => {
 		expect(text.filter((c) => c.startsWith("stale-"))).toEqual([]);
 		expect(text.filter((c) => c.startsWith("chunk-"))).toEqual(["chunk-0", "chunk-1", "chunk-2"]);
 	});
+
+	it("does not skip a late seq because a burst of inbox events outpaced the gap window (#575)", async () => {
+		// A relayed answer reaches the requester as sequenced rows over sync. A
+		// sync batch can carry the executor's empty heartbeat rows and the
+		// stream_end ahead of the row holding the model output. Each delivered row
+		// raises a relay:inbox event, and each event is a scan tick: counting the
+		// gap window in ticks let one burst exhaust it in milliseconds and drop the
+		// text and tool call, so the turn ended with no answer and no tool call.
+		const host = makeMockHost("relay-host-burst");
+		const payload = { model: "glm-5-4", segments: [], nowMs: 0, tools: [] };
+		const chunks: StreamChunk[] = [];
+		const aborted$ = new Subject<void>();
+
+		const streamPromise = lastValueFrom(
+			createRelayStream$(
+				createDeps(),
+				payload,
+				[host],
+				aborted$,
+				{},
+				{
+					pollIntervalMs: 200,
+					perHostTimeoutMs: 5000,
+				},
+			).pipe(tap((chunk) => chunks.push(chunk))),
+			{ defaultValue: undefined },
+		);
+
+		await new Promise((r) => setTimeout(r, 10));
+		const streamId = getStreamId();
+		expect(streamId).not.toBeNull();
+		if (streamId) {
+			// seq 0 (the model output) is still in flight; heartbeats 1..8 and the
+			// stream_end land first, each announced by its own inbox event.
+			for (let seq = 1; seq <= 8; seq++) {
+				insertDurableRow(host, streamId, "stream_chunk", seq, []);
+				eventBus.emit("relay:inbox", { stream_id: streamId, kind: "stream_chunk" });
+			}
+			insertDurableRow(host, streamId, "stream_end", 9, [
+				{
+					type: "done",
+					usage: { input_tokens: 10, output_tokens: 5 },
+					finish_reason: "tool-calls",
+				},
+			]);
+			eventBus.emit("relay:inbox", { stream_id: streamId, kind: "stream_end" });
+			await new Promise((r) => setTimeout(r, 50));
+			insertDurableRow(host, streamId, "stream_chunk", 0, [
+				{ type: "text", content: "answer" },
+				{ type: "tool_use_start", id: "call-1", name: "bash" },
+				{ type: "tool_use_args", id: "call-1", partial_json: '{"command":"ls"}' },
+				{ type: "tool_use_end", id: "call-1" },
+			]);
+			eventBus.emit("relay:inbox", { stream_id: streamId, kind: "stream_chunk" });
+		}
+
+		await streamPromise;
+
+		expect(chunks.filter((c) => c.type === "text").map((c) => c.content)).toEqual(["answer"]);
+		expect(chunks.some((c) => c.type === "tool_use_end" && c.id === "call-1")).toBe(true);
+		expect(chunks.at(-1)?.type).toBe("done");
+	});
+
+	it("records a seq the gap window skipped on the relay metadata (#575)", async () => {
+		const host = makeMockHost("relay-host-lost");
+		const payload = { model: "glm-5-4", segments: [], nowMs: 0, tools: [] };
+		const aborted$ = new Subject<void>();
+		const metadata: { skippedSeqs?: number[] } = {};
+
+		const streamPromise = lastValueFrom(
+			createRelayStream$(createDeps(), payload, [host], aborted$, metadata, {
+				pollIntervalMs: 5,
+				perHostTimeoutMs: 500,
+			}),
+			{ defaultValue: undefined },
+		);
+
+		await new Promise((r) => setTimeout(r, 10));
+		const streamId = getStreamId();
+		if (streamId) {
+			insertDurableRow(host, streamId, "stream_end", 1, [
+				{ type: "done", usage: { input_tokens: 10, output_tokens: 5 }, finish_reason: "stop" },
+			]);
+		}
+
+		await streamPromise;
+
+		expect(metadata.skippedSeqs).toEqual([0]);
+	});
 });

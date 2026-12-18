@@ -30,6 +30,7 @@ import {
 	type SerializedSpan,
 } from "@bound/shared";
 import {
+	asyncScheduler,
 	catchError,
 	concat,
 	defer,
@@ -95,6 +96,13 @@ export interface RelayStreamOptions {
 
 const POLL_INTERVAL_MS = 500;
 const LATE_TRACE_DRAIN_MS = 60_000;
+/**
+ * How many poll intervals a missing seq may stay missing before the consumer
+ * skips it. The window is measured in elapsed time on the stream's scheduler,
+ * never in scan ticks: every delivered row also raises a relay:inbox event, so
+ * a burst of heartbeat rows landing ahead of a late output row would otherwise
+ * exhaust a tick-counted window in milliseconds and drop that output (#575).
+ */
 const MAX_GAP_CYCLES = 6;
 
 interface BufferedChunk {
@@ -110,6 +118,8 @@ interface ScanOutput {
 	buffer: Map<number, BufferedChunk>;
 	nextExpectedSeq: number;
 	gapCyclesWaited: number;
+	/** Scheduler time the current seq gap opened; null while delivery is contiguous. */
+	gapOpenedAt: number | null;
 	streamEndSeq: number | null;
 	streamEndConsumed: boolean;
 	firstChunkReceived: boolean;
@@ -263,6 +273,12 @@ export interface RelayMetadataRef {
 	routeKey?: string;
 	routeId?: string;
 	failedAttempts?: RelayRouteOutcome[];
+	/**
+	 * Seqs the consumer skipped after the gap window expired (#575). A skipped
+	 * seq's chunks never reached the caller, so an empty turn with skipped seqs
+	 * is relay loss, not a provider empty completion.
+	 */
+	skippedSeqs?: number[];
 }
 
 const exhaustionErrors = new WeakSet<object>();
@@ -386,7 +402,9 @@ function createStreamReducer(
 	deps: RelayStreamDeps,
 	streamId: string,
 	host: EligibleHost,
-	relayMetadataRef?: RelayMetadataRef,
+	relayMetadataRef: RelayMetadataRef | undefined,
+	gapWindowMs: number,
+	now: () => number,
 ): (state: ScanOutput, tick: unknown) => ScanOutput {
 	return (state, _tick) => {
 		if (state.done || state.error) return state;
@@ -519,6 +537,7 @@ function createStreamReducer(
 				next.streamEndConsumed = true;
 			}
 			next.gapCyclesWaited = 0;
+			next.gapOpenedAt = null;
 		}
 
 		if (next.streamEndConsumed && next.buffer.size === 0) {
@@ -528,12 +547,15 @@ function createStreamReducer(
 
 		if (next.buffer.size > 0) {
 			next.gapCyclesWaited++;
-			if (next.gapCyclesWaited >= MAX_GAP_CYCLES) {
+			next.gapOpenedAt ??= now();
+			if (now() - next.gapOpenedAt >= gapWindowMs) {
 				const sortedSeqs = Array.from(next.buffer.keys()).sort((a, b) => a - b);
 				const lowestBuffered = sortedSeqs[0];
 				deps.logger.warn("RELAY_STREAM: seq gap detected, skipping", {
+					streamId,
 					expectedSeq: next.nextExpectedSeq,
 					bufferedSeqs: sortedSeqs,
+					gapMs: now() - next.gapOpenedAt,
 				});
 				if (lowestBuffered < next.nextExpectedSeq) {
 					for (const seq of sortedSeqs) {
@@ -548,9 +570,15 @@ function createStreamReducer(
 						}
 					}
 				} else {
+					if (relayMetadataRef) {
+						const skipped = relayMetadataRef.skippedSeqs ?? [];
+						for (let seq = next.nextExpectedSeq; seq < lowestBuffered; seq++) skipped.push(seq);
+						relayMetadataRef.skippedSeqs = skipped;
+					}
 					next.nextExpectedSeq = lowestBuffered;
 				}
 				next.gapCyclesWaited = 0;
+				next.gapOpenedAt = null;
 			}
 		}
 
@@ -676,6 +704,7 @@ export function createRelayStream$(
 			buffer: new Map(),
 			nextExpectedSeq: 0,
 			gapCyclesWaited: 0,
+			gapOpenedAt: null,
 			streamEndSeq: null,
 			streamEndConsumed: false,
 			firstChunkReceived: false,
@@ -694,7 +723,17 @@ export function createRelayStream$(
 		);
 
 		const relayEmissions$ = merge(pollInterval$, inboxEvents$).pipe(
-			scan(createStreamReducer(deps, streamId, host, relayMetadataRef), initialState),
+			scan(
+				createStreamReducer(
+					deps,
+					streamId,
+					host,
+					relayMetadataRef,
+					MAX_GAP_CYCLES * pollIntervalMs,
+					() => (options?.scheduler ?? asyncScheduler).now(),
+				),
+				initialState,
+			),
 			takeWhile((s) => !s.done && !s.error, true),
 			tap((s) => {
 				attempt.receivedActivity = s.firstChunkReceived;
@@ -802,6 +841,7 @@ export function createRelayStream$(
 			delete relayMetadataRef.routeKey;
 			delete relayMetadataRef.routeId;
 			relayMetadataRef.failedAttempts = [];
+			delete relayMetadataRef.skippedSeqs;
 		}
 		const recordOutcome = (outcome: RelayRouteOutcome) => {
 			outcomes.push(outcome);

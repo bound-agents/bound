@@ -408,20 +408,26 @@ function releaseUntrackedTrial(router: ModelRouter, resolution: ModelResolution)
  * - `output_truncated`: the provider stopped at the output-token limit.
  * - `provider_empty_completion`: the provider completed (a finish reason
  *   arrived) without producing any text or tool call.
+ * - `relay_seq_loss`: the relay consumer skipped one or more sequenced rows
+ *   after its gap window, so output the provider produced never reached the
+ *   loop. This is relay loss, not an empty provider completion.
  * - `stream_ended_without_completion`: the stream closed with no completion at
  *   all — a relay or transport stream that ended early.
  */
 export type EmptyTurnKind =
 	| "cancellation"
 	| "output_truncated"
+	| "relay_seq_loss"
 	| "provider_empty_completion"
 	| "stream_ended_without_completion";
 
 export function classifyEmptyTurn(
 	parsed: Pick<ParsedResponse, "finishReason">,
 	aborted: boolean,
+	skippedSeqs: readonly number[] = [],
 ): EmptyTurnKind {
 	if (aborted) return "cancellation";
+	if (skippedSeqs.length > 0) return "relay_seq_loss";
 	if (parsed.finishReason === "length") return "output_truncated";
 	if (parsed.finishReason) return "provider_empty_completion";
 	return "stream_ended_without_completion";
@@ -2678,7 +2684,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const frame = this.degenerateCandidateFrame;
 		this.degenerateCandidateFrame = null;
 		const degenerate = this.isDegenerateTurn(parsed);
-		const kind = degenerate ? classifyEmptyTurn(parsed, this.aborted) : null;
+		const kind = degenerate
+			? classifyEmptyTurn(parsed, this.aborted, this.relayMetadataRef.skippedSeqs)
+			: null;
 		const decision = super.checkDegenerateRetry(parsed);
 		if (kind !== null) {
 			this.logEmptyTurnDiagnostic(kind, parsed, decision, frame);
@@ -2727,6 +2735,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			model: resolution && resolution.kind !== "error" ? resolution.modelId : null,
 			relayHost: this.relayMetadataRef.hostName ?? null,
 			relayFirstChunkMs: this.relayMetadataRef.firstChunkLatencyMs ?? null,
+			relaySkippedSeqs: this.relayMetadataRef.skippedSeqs ?? [],
 			routeKey: servedKey,
 			substitutedFrom: this.activeSubstitutedFrom ?? this.refusalWalk?.originalLogical ?? null,
 			retry: this.degenerateRetries,
