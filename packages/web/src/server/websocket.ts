@@ -1684,16 +1684,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		try {
 			const now = new Date().toISOString();
 
-			// A late tool:result for an expired (canceled) call is silently
-			// discarded (accepted but not persisted, no error response).
-			if (hasExpiredClientToolCall(db, msg.thread_id, msg.call_id)) return;
-
-			// Look up the pending client tool call entry
+			// A queued call has not been sent. Only the socket owning a sent dispatch
+			// may settle it; subscription membership does not grant ownership.
 			const pendingCalls = getPendingClientToolCalls(db, msg.thread_id);
 			let matchingEntry = null;
 
 			for (const entry of pendingCalls) {
-				if (!entry.event_payload) continue;
+				if (
+					entry.status !== "processing" ||
+					entry.claimed_by !== conn.connectionId ||
+					!entry.event_payload
+				)
+					continue;
 				try {
 					const payload = JSON.parse(entry.event_payload) as {
 						call_id?: string;
@@ -1717,6 +1719,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 
 			if (!matchingEntry) {
+				// An expired dispatch can silence only its own connection, and never
+				// takes precedence over a live dispatch when the call ID is reused.
+				if (hasExpiredClientToolCall(db, msg.thread_id, msg.call_id, conn.connectionId)) return;
 				conn.ws.send(
 					JSON.stringify({
 						type: "error",
@@ -1732,9 +1737,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Expiry is owned by the two reapers — the TTL sweep (which deliberately
 			// spares threads with a live session, so a slow local exec or a human at
 			// a permission gate isn't reaped out from under a connected client) and
-			// the connection-close reaper. A result that arrives for an entry still
-			// pending/processing is by definition one nothing expired: discarding it
-			// here left the row wedged in 'processing' forever, and the client-side
+			// the session-loss reaper. A result for an entry still processing is
+			// one nothing expired: discarding it here left the row wedged in
+			// 'processing' forever, and the client-side
 			// boundless_bash default timeout (300s) equals the old 5-minute cutoff,
 			// so any command running to its full timeout — git commit with slow
 			// pre-commit hooks being the canonical case — ALWAYS came back a few
@@ -1792,8 +1797,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// a persisted result behind an entry a reaper would answer again.
 			const entryId = matchingEntry.message_id;
 			const persisted = withTx(db, (): boolean => {
-				const status = getClientToolCallStatus(db, entryId);
-				if (status !== "pending" && status !== "processing") return false;
+				const current = findClientToolCallEntry(db, entryId);
+				if (current?.status !== "processing" || current.claimed_by !== conn.connectionId)
+					return false;
 				insertRow(
 					db,
 					"messages",
@@ -1827,8 +1833,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// queued call on the connection that ran it (#315).
 			dispatchedEntryIds.delete(entryId);
 			queuedTraceCarriers.delete(entryId);
-			const ranOn = findConnectionById(matchingEntry.claimed_by) ?? conn;
-			drainQueueForConnection(ranOn);
+			drainQueueForConnection(conn);
 			// A takeover waiting on this call can complete now (#759).
 			promoteDeferredTakeovers();
 

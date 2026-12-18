@@ -360,21 +360,26 @@ export function getClientToolCallStatus(db: Database, entryId: string): string |
 }
 
 /**
- * True when a `tool:result` for `(threadId, callId)` belongs to a client tool
- * call that already expired (TTL, connection close, cancel). The WS result
- * handler silently discards such a late result.
+ * True when this connection owned an expired call for the given thread and call ID.
+ * The WS result handler checks this only when the sender owns no live dispatch.
  */
-export function hasExpiredClientToolCall(db: Database, threadId: string, callId: string): boolean {
+export function hasExpiredClientToolCall(
+	db: Database,
+	threadId: string,
+	callId: string,
+	connectionId: string,
+): boolean {
 	const row = db
 		.query(
 			`SELECT 1 AS hit FROM durable_work
 			 WHERE ${CLIENT_CALL_SCOPE}
 			   AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.connection_id') = ?
 			   AND ((claim_state = 'consumed' AND last_error = ?) OR claim_state = 'dead_letter')
 			   AND json_extract(json_extract(payload, '$.event_payload'), '$.call_id') = ?
 			 LIMIT 1`,
 		)
-		.get(threadId, CLIENT_TOOL_CALL_EXPIRED, callId) as { hit: number } | null;
+		.get(threadId, connectionId, CLIENT_TOOL_CALL_EXPIRED, callId) as { hit: number } | null;
 	return row !== null;
 }
 

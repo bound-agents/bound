@@ -215,6 +215,27 @@ describe("websocket real-server protocol", () => {
 		return c;
 	}
 
+	async function dispatchTool(c: TestClient, threadId: string, callId: string): Promise<string> {
+		const entryId = enqueueClientToolCall(
+			srv.db,
+			threadId,
+			{ call_id: callId, tool_name: "my_tool", arguments: {} },
+			"unassigned",
+		);
+		c.send({
+			type: "session:configure",
+			tools: [
+				{
+					type: "function",
+					function: { name: "my_tool", description: "d", parameters: { type: "object" } },
+				},
+			],
+		});
+		await c.subscribe(threadId);
+		await c.waitFor((f) => f.type === "tool:call" && f.call_id === callId, "tool:call delivery");
+		return entryId;
+	}
+
 	it("delivers message:created only to clients subscribed to the thread", async () => {
 		seedThread(srv.db, "thread-1");
 		const subscribed = await connect();
@@ -363,15 +384,7 @@ describe("websocket real-server protocol", () => {
 	it("persists a client tool:result, caps it at 256 KiB, and acknowledges the dispatch", async () => {
 		seedThread(srv.db, "thread-res");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-res" });
-		await Bun.sleep(10);
-
-		const messageId = enqueueClientToolCall(
-			srv.db,
-			"thread-res",
-			{ call_id: "call-cap", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		const messageId = await dispatchTool(c, "thread-res", "call-cap");
 
 		// Oversized text content — well past the 256 KiB cap.
 		const huge = "x".repeat(MAX_TOOL_RESULT_BYTES + 50_000);
@@ -403,14 +416,7 @@ describe("websocket real-server protocol", () => {
 	it("emits the tool result's changelog:written only after the persist transaction commits", async () => {
 		seedThread(srv.db, "thread-commit");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-commit" });
-		await Bun.sleep(10);
-		enqueueClientToolCall(
-			srv.db,
-			"thread-commit",
-			{ call_id: "call-commit", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		await dispatchTool(c, "thread-commit", "call-commit");
 
 		// Invariant #6: a changelog:written listener must never observe an open
 		// transaction. A plain db.transaction() around insertRow demotes its inner
@@ -439,15 +445,7 @@ describe("websocket real-server protocol", () => {
 	it("marks an is_error tool:result with exit_code 1 and an Error-prefixed body", async () => {
 		seedThread(srv.db, "thread-err");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-err" });
-		await Bun.sleep(10);
-
-		enqueueClientToolCall(
-			srv.db,
-			"thread-err",
-			{ call_id: "call-err", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		await dispatchTool(c, "thread-err", "call-err");
 
 		c.send({
 			type: "tool:result",
@@ -487,24 +485,8 @@ describe("websocket real-server protocol", () => {
 	it("silently discards a late tool:result for an expired (canceled) call", async () => {
 		seedThread(srv.db, "thread-expired");
 		const c = await connect();
-		await c.subscribe("thread-expired");
-
-		// Seed an expired client_tool_call row directly: cancellation marks the
-		// dispatch 'expired', and a result arriving after that is accepted but
-		// never persisted (AC3.4) with no error frame.
-		const now = new Date().toISOString();
-		srv.db
-			.prepare(
-				`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, last_error, attempt_count, created_at, consumed_at)
-				 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', NULL), 'client-tool-call:' || ?1, 'consumed', 'client_tool_call expired', 0, ?4, ?5)`,
-			)
-			.run(
-				crypto.randomUUID(),
-				"thread-expired",
-				JSON.stringify({ call_id: "call-late", tool_name: "my_tool", arguments: {} }),
-				now,
-				now,
-			);
+		const entryId = await dispatchTool(c, "thread-expired", "call-late");
+		expect(expireClientToolCallIfInFlight(srv.db, entryId)).toBe(true);
 
 		c.send({
 			type: "tool:result",
@@ -523,13 +505,7 @@ describe("websocket real-server protocol", () => {
 	it("keeps the aux's single result when the call expires between lookup and persist (#278)", async () => {
 		seedThread(srv.db, "thread-race");
 		const c = await connect();
-		await c.subscribe("thread-race");
-		const entryId = enqueueClientToolCall(
-			srv.db,
-			"thread-race",
-			{ call_id: "call-race", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		const entryId = await dispatchTool(c, "thread-race", "call-race");
 
 		// The handler finds the entry in flight, then an aux loop gives up on the
 		// call before the persist transaction opens: the aux wins the expiry and
@@ -705,15 +681,7 @@ describe("websocket real-server protocol", () => {
 	it("persists a ContentBlock-array tool:result verbatim after lightening image blocks", async () => {
 		seedThread(srv.db, "thread-blockres");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-blockres" });
-		await Bun.sleep(10);
-
-		enqueueClientToolCall(
-			srv.db,
-			"thread-blockres",
-			{ call_id: "call-block", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		await dispatchTool(c, "thread-blockres", "call-block");
 
 		const pngBase64 =
 			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -1099,15 +1067,7 @@ describe("websocket real-server protocol", () => {
 	it("surfaces a tool_result_failed error frame when persistence throws mid-handler", async () => {
 		seedThread(srv.db, "thread-dberr");
 		const c = await connect();
-		c.send({ type: "thread:subscribe", thread_id: "thread-dberr" });
-		await Bun.sleep(10);
-
-		enqueueClientToolCall(
-			srv.db,
-			"thread-dberr",
-			{ call_id: "call-dberr", tool_name: "my_tool", arguments: {} },
-			"conn",
-		);
+		await dispatchTool(c, "thread-dberr", "call-dberr");
 
 		// Drop the messages table so the insert inside handleToolResult throws
 		// after the matching dispatch entry is found — exercising the catch path

@@ -389,14 +389,16 @@ describe("client tool call lifecycle", () => {
 		expect(getClientToolCallStatus(db, live)).toBe("expired");
 	});
 
-	it("hasExpiredClientToolCall matches the expired call by call_id", () => {
+	it("hasExpiredClientToolCall matches the expired call by thread, call ID, and owner", () => {
 		const threadId = randomUUID();
 		const entryId = enqueueClientToolCall(db, threadId, toolPayload, "conn");
-		expect(hasExpiredClientToolCall(db, threadId, "call-456")).toBe(false);
+		expect(hasExpiredClientToolCall(db, threadId, "call-456", "conn")).toBe(false);
+		updateClaimedBy(db, entryId, "owner");
 		expireClientToolCallIfInFlight(db, entryId);
-		expect(hasExpiredClientToolCall(db, threadId, "call-456")).toBe(true);
-		expect(hasExpiredClientToolCall(db, threadId, "other")).toBe(false);
-		expect(hasExpiredClientToolCall(db, randomUUID(), "call-456")).toBe(false);
+		expect(hasExpiredClientToolCall(db, threadId, "call-456", "owner")).toBe(true);
+		expect(hasExpiredClientToolCall(db, threadId, "call-456", "conn")).toBe(false);
+		expect(hasExpiredClientToolCall(db, threadId, "other", "owner")).toBe(false);
+		expect(hasExpiredClientToolCall(db, randomUUID(), "call-456", "owner")).toBe(false);
 	});
 
 	it("hasPendingClientToolCalls covers pending and processing", () => {

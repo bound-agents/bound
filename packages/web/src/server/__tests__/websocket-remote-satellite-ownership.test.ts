@@ -333,11 +333,21 @@ describe("remote satellite results never start a loop on the session host (#783)
 		seedHost(sessionDb, SESSION, "MSI");
 		const session = startSessionHost(sessionDb);
 		// The loop ran here and handed off (stopped awaiting): it owns continuation.
-		enqueueClientToolCall(
+		const entryId = enqueueClientToolCall(
 			sessionDb,
 			THREAD,
 			{ call_id: "call-l", tool_name: "boundless_read", arguments: {} },
-			"conn-x",
+			"unassigned",
+		);
+		session.bus.emit("client_tool_call:created", {
+			threadId: THREAD,
+			callId: "call-l",
+			entryId,
+			toolName: "boundless_read",
+			arguments: {},
+		});
+		expect(session.ws.messages).toContainEqual(
+			expect.objectContaining({ type: "tool:call", call_id: "call-l" }),
 		);
 		session.handler.message(
 			session.sws,

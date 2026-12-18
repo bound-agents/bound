@@ -282,6 +282,47 @@ describe("tool-session eviction (#760)", () => {
 		expect(resultRows("lost")).toHaveLength(1);
 		expect(first.ws.frames("error")).toHaveLength(0);
 	});
+
+	it("settles a reused call ID only from its new dispatch owner", () => {
+		const first = attach();
+		const second = attach({ name: "other" });
+		const previous = startCall("reused");
+		startCall("retained", "t1", "other@laptop");
+		configure(first.sws, "other");
+		configure(second.sws, "other");
+		expect(first.ws.frames("session:evicted")).toMatchObject([{ thread_id: "t1" }]);
+		expect(getClientToolCallStatus(db, previous)).toBe("expired");
+
+		const current = startCall("reused", "t1", "other@laptop");
+		expect(second.ws.frames("tool:call").map((frame) => frame.call_id)).toEqual([
+			"retained",
+			"reused",
+		]);
+		const sendResult = (sws: ServerWebSocket<unknown>, content: string) =>
+			handler.message(
+				sws,
+				JSON.stringify({ type: "tool:result", call_id: "reused", thread_id: "t1", content }),
+			);
+
+		const observer = attach({ observe: true });
+		sendResult(observer.sws, "not the owner");
+		expect(observer.ws.frames("error")).toMatchObject([{ code: "unknown_call_id" }]);
+		sendResult(first.sws, "late result from evicted owner");
+		expect(first.ws.frames("error")).toHaveLength(0);
+		expect(getClientToolCallStatus(db, current)).toBe("processing");
+		expect(resultRows("reused")).toMatchObject([
+			{ content: expect.stringContaining("session_evicted") },
+		]);
+
+		sendResult(second.sws, "result from current owner");
+		expect(second.ws.frames("error")).toHaveLength(0);
+		expect(getClientToolCallStatus(db, current)).toBe("acknowledged");
+		expect(getClientToolCallStatus(db, previous)).toBe("expired");
+		expect(resultRows("reused")).toHaveLength(2);
+		expect(resultRows("reused")).toContainEqual({
+			content: expect.stringContaining("result from current owner"),
+		});
+	});
 });
 
 describe("observer attach (#759)", () => {

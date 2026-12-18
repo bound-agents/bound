@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { Message } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import type { ServerWebSocket } from "bun";
@@ -41,12 +41,21 @@ function createMockDb(overrides?: {
 	} as unknown as Database;
 }
 
-/** A client tool call row as `durable_work` stores it (dispatch reads go through `query().all`). */
-function durableClientCall(opts: {
-	status: "pending" | "processing";
-	connectionId: string | null;
-	at: string;
-}): Record<string, unknown> {
+const RESULT_OWNER = "11111111-1111-4111-8111-111111111111";
+
+function openResultOwner(handler: ReturnType<typeof createWebSocketHandler>) {
+	const ws = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+	const uuid = spyOn(crypto, "randomUUID").mockReturnValue(RESULT_OWNER);
+	try {
+		handler.open(ws);
+	} finally {
+		uuid.mockRestore();
+	}
+	return ws;
+}
+
+/** A dispatched client tool call row as `durable_work` stores it. */
+function durableClientCall(at: string): Record<string, unknown> {
 	return {
 		id: "msg-1",
 		payload: JSON.stringify({
@@ -54,12 +63,12 @@ function durableClientCall(opts: {
 			thread_id: "thread-123",
 			event_type: "client_tool_call",
 			event_payload: JSON.stringify({ call_id: "call-123" }),
-			connection_id: opts.connectionId,
+			connection_id: RESULT_OWNER,
 		}),
-		claim_state: opts.status,
+		claim_state: "processing",
 		last_error: null,
-		created_at: opts.at,
-		claimed_at: opts.status === "processing" ? opts.at : null,
+		created_at: at,
+		claimed_at: at,
 		consumed_at: null,
 	};
 }
@@ -865,15 +874,8 @@ describe("ClientConnection type and WS message schemas", () => {
 					return { changes: 1 };
 				},
 				query: (sql: string) => ({
-					// The handler re-reads the entry status inside its persist transaction.
-					get: () =>
-						sql.includes("SELECT claim_state, last_error FROM durable_work")
-							? { claim_state: "pending", last_error: null }
-							: null,
-					all: () =>
-						sql.includes("FROM durable_work")
-							? [durableClientCall({ status: "pending", connectionId: null, at: recentTime })]
-							: [],
+					get: (id: string) => (id === "msg-1" ? durableClientCall(recentTime) : null),
+					all: () => (sql.includes("FROM durable_work") ? [durableClientCall(recentTime)] : []),
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -885,8 +887,7 @@ describe("ClientConnection type and WS message schemas", () => {
 				defaultUserId: "user-1",
 			});
 
-			const mockWs = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
-			testHandler.open(mockWs);
+			const mockWs = openResultOwner(testHandler);
 
 			testHandler.message(
 				mockWs,
@@ -941,15 +942,8 @@ describe("ClientConnection type and WS message schemas", () => {
 					return { changes: 1 };
 				},
 				query: (sql: string) => ({
-					// The handler re-reads the entry status inside its persist transaction.
-					get: () =>
-						sql.includes("SELECT claim_state, last_error FROM durable_work")
-							? { claim_state: "processing", last_error: null }
-							: null,
-					all: () =>
-						sql.includes("FROM durable_work")
-							? [durableClientCall({ status: "processing", connectionId: "conn-1", at: oldTime })]
-							: [],
+					get: (id: string) => (id === "msg-1" ? durableClientCall(oldTime) : null),
+					all: () => (sql.includes("FROM durable_work") ? [durableClientCall(oldTime)] : []),
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -961,8 +955,7 @@ describe("ClientConnection type and WS message schemas", () => {
 				defaultUserId: "user-1",
 			});
 
-			const mockWs = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
-			testHandler.open(mockWs);
+			const mockWs = openResultOwner(testHandler);
 
 			testHandler.message(
 				mockWs,
@@ -1009,15 +1002,8 @@ describe("ClientConnection type and WS message schemas", () => {
 					return { changes: 1 };
 				},
 				query: (sql: string) => ({
-					// The handler re-reads the entry status inside its persist transaction.
-					get: () =>
-						sql.includes("SELECT claim_state, last_error FROM durable_work")
-							? { claim_state: "pending", last_error: null }
-							: null,
-					all: () =>
-						sql.includes("FROM durable_work")
-							? [durableClientCall({ status: "pending", connectionId: null, at: recentTime })]
-							: [],
+					get: (id: string) => (id === "msg-1" ? durableClientCall(recentTime) : null),
+					all: () => (sql.includes("FROM durable_work") ? [durableClientCall(recentTime)] : []),
 				}),
 				exec: () => {},
 			} as unknown as Database;
@@ -1029,8 +1015,7 @@ describe("ClientConnection type and WS message schemas", () => {
 				defaultUserId: "user-1",
 			});
 
-			const mockWs = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
-			testHandler.open(mockWs);
+			const mockWs = openResultOwner(testHandler);
 
 			testHandler.message(
 				mockWs,
