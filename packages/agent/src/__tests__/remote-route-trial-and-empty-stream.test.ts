@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
@@ -9,6 +9,7 @@ import { MainAgentLoop } from "../agent-loop";
 import { classifyEmptyTurn } from "../bound-agent-loop";
 import { type ModelResolution, resolveModel } from "../model-resolution";
 import type { EligibleHost } from "../relay-router";
+import { getRelayAttemptInfo } from "../relay-stream$";
 
 /**
  * #549: half-open REMOTE routes admit one trial per host (R-RT12), and summary /
@@ -65,7 +66,7 @@ describe("remote route trials and empty relayed turns (#549, #575)", () => {
 		db.close();
 	});
 
-	function addRemote(siteId: string, routeId: string): void {
+	function addRemote(siteId: string, routeId?: string): void {
 		const now = new Date().toISOString();
 		db.run(
 			"INSERT INTO hosts (site_id, host_name, models, work_spool_capable, online_at, modified_at, deleted) VALUES (?, ?, ?, 0, ?, ?, 0)",
@@ -197,6 +198,39 @@ describe("remote route trials and empty relayed turns (#549, #575)", () => {
 			expect(firstKey(resolution)).toBe(ROUTE_A);
 			const state = router.getRouteHealthState(ROUTE_A);
 			expect(state.status === "half_open" && state.trial_in_flight).toBe(false);
+		});
+
+		it("attempts a summary relay without an advertised route ID only once", async () => {
+			// The peer advertises a context window, but not a route ID or work spool.
+			// Dispatch fails before output; no other route serves this model.
+			addRemote(SITE_A);
+			const loop = makeLoop(makeRouter()) as unknown as {
+				acquireSummaryBackend(modelId: string): LLMBackend | null;
+				createSummaryRelay(...args: unknown[]): LLMBackend;
+			};
+			const backend = loop.acquireSummaryBackend("m1");
+			if (!backend) throw new Error("Expected a summary backend");
+			// Stop a broken retry immediately instead of letting the test spin forever.
+			const retry = spyOn(loop, "createSummaryRelay").mockImplementation(() => {
+				throw new Error("Unexpected retry of the exhausted summary route");
+			});
+			try {
+				let failure: unknown;
+				try {
+					for await (const _chunk of backend.chat({
+						threadId: "t",
+						messages: [{ role: "user", content: "summarize" }],
+					})) {
+						// drain
+					}
+				} catch (error) {
+					failure = error;
+				}
+				expect(retry).not.toHaveBeenCalled();
+				expect(getRelayAttemptInfo(failure)?.attemptedRouteKeys).toEqual([`site:${SITE_A}`]);
+			} finally {
+				retry.mockRestore();
+			}
 		});
 
 		it("records route success when summary extraction completes on a remote route", async () => {

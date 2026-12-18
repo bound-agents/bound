@@ -35,15 +35,19 @@ import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 
 type SharedBackendRow = SharedModelBackendsConfig["backends"][number];
 
-/**
- * True when a `bun:sqlite` handle is already closed. Guards the DETACHED
- * `models.dev` refresh continuation (R-MC6): the node can tear down and close
- * its DB before an in-flight background refresh resolves, and touching a closed
- * handle throws `RangeError: Cannot use a closed database`. Probes the
- * `inTransaction` getter — it reads only connection state (throws
- * `Database has closed` when closed) and issues no SQL, so this stays out of the
- * read-centralization gate while needing no liveness flag on `AppContext`.
- */
+const CATALOG_CONTENTION_MAX_RETRIES = 8;
+const CATALOG_CONTENTION_BASE_DELAY_MS = 100;
+const CATALOG_CONTENTION_MAX_DELAY_MS = 5_000;
+
+/** True for a transient SQLite lock error (`SQLITE_BUSY` / `SQLITE_LOCKED`, #698). */
+export function isSqliteContention(error: unknown): boolean {
+	const code = (error as { code?: unknown } | null)?.code;
+	if (typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code)) return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return /database (table )?is locked|SQLITE_(BUSY|LOCKED)/i.test(message);
+}
+
+/** Probe connection state without issuing SQL. */
 function isDbClosed(db: AppContext["db"]): boolean {
 	try {
 		void db.inTransaction;
@@ -469,7 +473,7 @@ export type CatalogPassOutcome = { ok: true } | { ok: false; error: unknown };
  * ignore it. `settled()` resolves once the queue drains.
  */
 export function createCoalescedPass(
-	run: () => Promise<void>,
+	run: (coverPending: () => void) => Promise<void>,
 	onError: (error: unknown) => void,
 ): { schedule(): Promise<CatalogPassOutcome>; settled(): Promise<void> } {
 	let draining: Promise<void> | null = null;
@@ -485,7 +489,13 @@ export function createCoalescedPass(
 			waiters = [];
 			let outcome: CatalogPassOutcome;
 			try {
-				await run();
+				await run(() => {
+					// A retry re-reads the live config. Schedules since the previous
+					// attempt are covered by that retry, not a new retry budget.
+					covered.push(...waiters);
+					waiters = [];
+					pending = false;
+				});
 				outcome = { ok: true };
 			} catch (error) {
 				onError(error);
@@ -515,18 +525,33 @@ export function createCoalescedPass(
  */
 const expandedCatalogPasses = new WeakMap<
 	ReturnType<typeof createModelRouter>,
-	{ cache: ModelsDevCache | null; pass: ReturnType<typeof createCoalescedPass> }
+	{
+		cache: ModelsDevCache | null;
+		pass: ReturnType<typeof createCoalescedPass>;
+		stopped: boolean;
+		cancelRetry?: () => void;
+	}
 >();
 
 /**
  * Resolves once every scheduled post-registration catalog pass for `modelRouter`
- * has finished. Node teardown awaits this before closing the DB; tests await it
- * to observe the settled advertisement.
+ * including any backoff and retry. Tests await it to observe the settled advertisement.
  */
 export function settleExpandedBackendPasses(
 	modelRouter: ReturnType<typeof createModelRouter>,
 ): Promise<void> {
 	return expandedCatalogPasses.get(modelRouter)?.pass.settled() ?? Promise.resolve();
+}
+
+/** Cancel a pending retry and drain any active pass before closing SQLite. */
+export function stopExpandedBackendPasses(
+	modelRouter: ReturnType<typeof createModelRouter>,
+): Promise<void> {
+	const state = expandedCatalogPasses.get(modelRouter);
+	if (!state) return Promise.resolve();
+	state.stopped = true;
+	state.cancelRetry?.();
+	return state.pass.settled();
 }
 
 export interface WireBackendReadinessOptions {
@@ -569,11 +594,12 @@ export function wireBackendReadiness(
 	// through a per-router coalescing runner: namespaces registering together at
 	// boot share one pass, and a registration during a running pass gets one
 	// trailing pass over the latest live config.
-	const catalogPass = ensureCatalogPass(appContext, modelRouter, options?.modelsDevCache).pass;
+	const catalog = ensureCatalogPass(appContext, modelRouter, options?.modelsDevCache);
 
 	for (const { id: namespaceId } of readinessBackends) {
 		const registrar: ModelRegistrar = {
 			register(providerId, models) {
+				if (catalog.stopped) return;
 				// Capture the CURRENT live config object on each register call.
 				const sharedConfig = appContext.config.modelBackends;
 				const placeholder = sharedConfig.backends.find((b) => b.id === namespaceId);
@@ -673,8 +699,21 @@ export function wireBackendReadiness(
 				//    then resolve the catalog over the live config so the advertised
 				//    rows and the router carry resolved logical model, window,
 				//    pricing and reasoning, and unready models are gated (R-MC4).
-				advertiseLocalModels(appContext, modelRouter, appContext.config.modelBackends);
-				void catalogPass.schedule();
+				//    A transient SQLITE_BUSY/LOCKED here must not strand the partial
+				//    snapshot: the pass below re-advertises the latest lineup and retries
+				//    contention with backoff (#698).
+				if (!catalog.cancelRetry) {
+					try {
+						advertiseLocalModels(appContext, modelRouter, appContext.config.modelBackends);
+					} catch (error) {
+						if (!isSqliteContention(error)) throw error;
+						appContext.logger.warn(
+							"[llm] Model advertisement hit SQLite contention; deferring to catalog pass",
+							{ providerId, error: formatError(error as Error) },
+						);
+					}
+				}
+				void catalog.pass.schedule();
 
 				appContext.logger.info("[llm] Dynamic backend lineup registered", {
 					providerId,
@@ -701,32 +740,63 @@ function ensureCatalogPass(
 	appContext: AppContext,
 	modelRouter: ReturnType<typeof createModelRouter>,
 	cache?: ModelsDevCache | null,
-): { cache: ModelsDevCache | null; pass: ReturnType<typeof createCoalescedPass> } {
+) {
 	const existing = expandedCatalogPasses.get(modelRouter);
 	if (existing) {
 		if (cache !== undefined) existing.cache = cache;
 		return existing;
 	}
-	const created: { cache: ModelsDevCache | null; pass: ReturnType<typeof createCoalescedPass> } = {
+	const created: NonNullable<ReturnType<typeof expandedCatalogPasses.get>> = {
 		cache: cache ?? null,
+		stopped: false,
 		pass: createCoalescedPass(
-			async () => {
-				if (isDbClosed(appContext.db)) return;
-				const aliases = new Map<string, string | null>(
-					listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
-				);
-				await resolveGateApplyAdvertise(
-					appContext,
-					modelRouter,
-					appContext.config.modelBackends,
-					created.cache,
-					aliases,
-				);
+			async (coverPending) => {
+				for (let retries = 0; !created.stopped && !isDbClosed(appContext.db); retries++) {
+					try {
+						const aliases = new Map<string, string | null>(
+							listModelAliases(appContext.db).map((a) => [a.provider_key, a.logical_model]),
+						);
+						await resolveGateApplyAdvertise(
+							appContext,
+							modelRouter,
+							appContext.config.modelBackends,
+							created.cache,
+							aliases,
+							() => created.stopped,
+						);
+						return;
+					} catch (error) {
+						if (created.stopped) return;
+						if (!isSqliteContention(error) || retries >= CATALOG_CONTENTION_MAX_RETRIES) {
+							throw error;
+						}
+						const delayMs = Math.min(
+							CATALOG_CONTENTION_BASE_DELAY_MS * 2 ** retries,
+							CATALOG_CONTENTION_MAX_DELAY_MS,
+						);
+						const delay = new Promise<void>((resolve) => {
+							const timer = setTimeout(resolve, delayMs);
+							created.cancelRetry = () => {
+								clearTimeout(timer);
+								resolve();
+							};
+						});
+						appContext.logger.warn("[llm] Catalog pass hit SQLite contention; retrying", {
+							attempt: retries + 1,
+							delayMs,
+							error: formatError(error as Error),
+						});
+						await delay;
+						created.cancelRetry = undefined;
+						coverPending();
+					}
+				}
 			},
-			(error) =>
+			(error) => {
 				appContext.logger.warn("[llm] Catalog resolve/gate/advertise pass failed", {
 					error: formatError(error as Error),
-				}),
+				});
+			},
 		),
 	};
 	expandedCatalogPasses.set(modelRouter, created);
@@ -953,6 +1023,7 @@ export async function resolveGateApplyAdvertise(
 	rawBackends: SharedModelBackendsConfig,
 	cache: ModelsDevCache | null,
 	aliases: ReadonlyMap<string, string | null>,
+	isStopped?: () => boolean,
 ): Promise<Map<string, ResolvedBackend>> {
 	const catalog = await resolveLocalCatalog(
 		modelRouter,
@@ -963,7 +1034,7 @@ export async function resolveGateApplyAdvertise(
 	);
 	// Resolution is async and can straddle node teardown; never advertise into a
 	// closed DB.
-	if (isDbClosed(appContext.db)) return catalog;
+	if (isStopped?.() || isDbClosed(appContext.db)) return catalog;
 	gateUnreadyBackends(modelRouter, catalog, appContext.logger);
 	modelRouter.applyResolvedCatalog(catalog, appContext.logger);
 	advertiseLocalModels(appContext, modelRouter, rawBackends, catalog);

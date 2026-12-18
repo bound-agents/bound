@@ -979,10 +979,12 @@ export class RelayProcessor {
 				sourceSite: claimed.source_site,
 			});
 			if (claimed.source_site) {
+				// No `code` on the wire: requesters before 0.0.313 decode `code` as a
+				// closed enum and would drop this reply, then wait out their deadline
+				// (#756). `retriable: false` alone makes every requester stop.
 				const errorResponse: ErrorPayload = {
 					error: message,
 					retriable: false,
-					code: "unsupported_relay_kind",
 				};
 				try {
 					this.writeResponse(

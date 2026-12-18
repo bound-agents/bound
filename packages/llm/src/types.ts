@@ -651,6 +651,32 @@ export type StreamChunk =
 	| { type: "error"; error: string }
 	| { type: "heartbeat" };
 
+/**
+ * True when a chunk carries model output: text or reasoning content (or its
+ * signature / encrypted state), a tool-call part, or the terminal `done`. A
+ * contentless text/thinking chunk (a stream-start or metadata part) and a
+ * heartbeat are not output, so a route that fails after one still fails over
+ * as a pre-output failure (#768).
+ */
+export function isModelOutputChunk(chunk: StreamChunk): boolean {
+	switch (chunk.type) {
+		case "text":
+			return chunk.content.length > 0;
+		case "thinking":
+			return (
+				chunk.content.length > 0 ||
+				Boolean(chunk.signature) ||
+				Boolean(chunk.redacted_data) ||
+				Boolean(chunk.reasoning_encrypted_content)
+			);
+		case "heartbeat":
+		case "error":
+			return false;
+		default:
+			return true;
+	}
+}
+
 export interface BackendCapabilities {
 	streaming: boolean;
 	tool_use: boolean;

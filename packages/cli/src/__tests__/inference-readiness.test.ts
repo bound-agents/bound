@@ -22,14 +22,17 @@ import type {
 	UmansUsage,
 } from "@bound/llm";
 import { createModelRouter, GitHubCopilotDriver, ModelsDevCache } from "@bound/llm";
-import { createLogger } from "@bound/shared";
+import { type ChangeLogEntry, createLogger } from "@bound/shared";
+import { applyLWWReducer } from "@bound/sync";
 import { BedrockNamespaceDriver } from "../../../llm/src/drivers/bedrock-namespace";
 import {
 	advertiseLocalModels,
 	createCoalescedPass,
 	gateUnreadyBackends,
+	isSqliteContention,
 	resolveLocalCatalog,
 	settleExpandedBackendPasses,
+	stopExpandedBackendPasses,
 	toRouterConfig,
 	wireBackendReadiness,
 } from "../commands/start/inference";
@@ -1198,6 +1201,133 @@ describe("expanded-backend catalog pass failure", () => {
 
 		expect(warnings).toContain("[llm] Catalog resolve/gate/advertise pass failed");
 		expect(advertisedModels().map((m) => m.id)).toContain("bedrock-main-openai.gpt-5.6-sol");
+	});
+
+	it("coalesces a second namespace into the pending retry and replicates the latest lineup (#698)", async () => {
+		const shared = bedrockMainShared();
+		const alternate = { ...shared.backends[0], id: "bedrock-alt" };
+		shared.backends.push(alternate);
+		const router = createModelRouter({ backends: [], default: "bedrock-main" });
+		seedBedrockMain(router, shared);
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const fixtureFetch = bedrockFixtureFetch();
+		router.addDynamicBackend(
+			"bedrock-alt",
+			new BedrockNamespaceDriver({
+				namespaceId: "bedrock-alt",
+				region: "us-east-1",
+				fetch: (async (...args: Parameters<typeof fetch>) => {
+					await gate;
+					return fixtureFetch(...args);
+				}) as typeof fetch,
+			}),
+			NAMESPACE_CAPS,
+		);
+		router.markNotReady("bedrock-alt");
+		const appContext = makeAppContext(shared);
+		const originalQuery = db.query.bind(db);
+		let attempts = 0;
+		let attemptsWhenAltRegistered = -1;
+		let retryScheduled = false;
+		db.query = ((sql: string) => {
+			if (sql.includes("SELECT site_id FROM hosts") && ++attempts <= 2)
+				throw new Error("database is locked");
+			return originalQuery(sql);
+		}) as typeof db.query;
+		appContext.logger.warn = ((msg: string) => {
+			if (msg === "[llm] Catalog pass hit SQLite contention; retrying") {
+				retryScheduled = true;
+				release();
+			}
+		}) as typeof appContext.logger.warn;
+		appContext.logger.info = ((msg: string, data?: { providerId?: string }) => {
+			if (msg === "[llm] Dynamic backend lineup registered" && data?.providerId === "bedrock-alt") {
+				attemptsWhenAltRegistered = attempts;
+			}
+		}) as typeof appContext.logger.info;
+		wireBackendReadiness(appContext, router, { modelsDevCache: await loadedModelsDevCache() });
+		try {
+			await waitFor(() => router.tryGetBackend("bedrock-alt") === null);
+			await settleExpandedBackendPasses(router);
+			expect(retryScheduled).toBe(true);
+			expect(attemptsWhenAltRegistered).toBe(2);
+			expect(attempts).toBe(3);
+			const ids = advertisedModels()
+				.map((m) => m.id)
+				.sort();
+			expect(ids).toContain("bedrock-main-openai.gpt-5.6-sol");
+			expect(ids).toContain("bedrock-alt-openai.gpt-5.6-sol");
+			const peer = createDatabase(":memory:");
+			try {
+				applySchema(peer);
+				const changes = originalQuery<ChangeLogEntry, [string]>(
+					"SELECT * FROM change_log WHERE table_name = 'hosts' AND row_id = ? ORDER BY hlc",
+				).all(siteId);
+				for (const change of changes) applyLWWReducer(peer, change);
+				const replicated = peer
+					.query<{ models: string }, [string]>("SELECT models FROM hosts WHERE site_id = ?")
+					.get(siteId);
+				expect(replicated).not.toBeNull();
+				expect(JSON.parse(replicated?.models ?? "[]")).toEqual(advertisedModels());
+			} finally {
+				peer.close();
+			}
+		} finally {
+			await stopExpandedBackendPasses(router);
+		}
+	});
+
+	it.each(["stop", "exhaust"] as const)(
+		"bounds contention retries on %s (#698)",
+		async (mode) => {
+			const shared = bedrockMainShared();
+			const router = createModelRouter({ backends: [], default: "bedrock-main" });
+			seedBedrockMain(router, shared);
+			const appContext = makeAppContext(shared);
+			let attempts = 0;
+			let retries = 0;
+			let exhausted = 0;
+			const originalQuery = db.query.bind(db);
+			db.query = ((sql: string) => {
+				if (sql.includes("SELECT site_id FROM hosts")) {
+					attempts++;
+					throw new Error("database is locked");
+				}
+				return originalQuery(sql);
+			}) as typeof db.query;
+			let firstRetry!: () => void;
+			const retry = new Promise<void>((resolve) => {
+				firstRetry = resolve;
+			});
+			appContext.logger.warn = ((msg: string) => {
+				if (msg === "[llm] Catalog pass hit SQLite contention; retrying") {
+					retries++;
+					firstRetry();
+				}
+				if (msg === "[llm] Catalog resolve/gate/advertise pass failed") exhausted++;
+			}) as typeof appContext.logger.warn;
+			wireBackendReadiness(appContext, router, { modelsDevCache: await loadedModelsDevCache() });
+			try {
+				await retry;
+				if (mode === "stop") await stopExpandedBackendPasses(router);
+				await settleExpandedBackendPasses(router);
+				await Bun.sleep(120);
+				expect([attempts, retries, exhausted]).toEqual(mode === "stop" ? [2, 1, 0] : [10, 8, 1]);
+			} finally {
+				await stopExpandedBackendPasses(router);
+			}
+		},
+		20_000,
+	);
+
+	it("classifies SQLITE_BUSY/LOCKED as contention and other errors as not (#698)", () => {
+		expect(isSqliteContention(new Error("database is locked"))).toBe(true);
+		expect(isSqliteContention(Object.assign(new Error("x"), { code: "SQLITE_BUSY" }))).toBe(true);
+		expect(isSqliteContention(new Error("SQLITE_LOCKED: database table is locked"))).toBe(true);
+		expect(isSqliteContention(new Error("apply failed"))).toBe(false);
 	});
 });
 

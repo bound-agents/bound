@@ -1,4 +1,5 @@
 import type { ContentBlock, LLMMessage, StreamChunk, ToolDefinition } from "@bound/llm";
+import { isModelOutputChunk } from "@bound/llm";
 import { counter, histogram, upDownCounter } from "@bound/shared";
 import { context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
@@ -38,7 +39,6 @@ import {
 	type ToolExecutionResult,
 	VALID_TRANSITIONS,
 } from "./types";
-
 export interface ModularAgentLoopOptions {
 	/**
 	 * Optional hard cap on turn count. Unset by default: the loop's actual
@@ -918,7 +918,9 @@ export abstract class ModularAgentLoop {
 						continue;
 					}
 					await this.afterModelStreamChunk(chunk, chunks, frame, _turn, attempt);
-					this.modelCallDeliveredOutput = true;
+					// Only a chunk carrying output blocks failover; a contentless
+					// stream-start part before a route error does not (#768).
+					if (isModelOutputChunk(chunk)) this.modelCallDeliveredOutput = true;
 					this.loopConfig.onStreamChunk?.(chunk);
 					chunks.push(chunk);
 					// Observed only after delivery: a delivered call is never retried,

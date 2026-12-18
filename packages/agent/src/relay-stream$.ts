@@ -7,6 +7,7 @@ import {
 } from "@bound/core";
 import {
 	type InferenceRequestPayload,
+	isModelOutputChunk,
 	LLMError,
 	type StreamChunk,
 	type StreamChunkPayload,
@@ -52,7 +53,7 @@ import {
 	timer,
 } from "rxjs";
 import { splitInferenceRequest } from "./inference-request-parts";
-import { type EligibleHost, routeRelayRequest } from "./relay-router";
+import { type EligibleHost, relayHostRouteKey, routeRelayRequest } from "./relay-router";
 import { fromEventBus } from "./rx-utils";
 import type { TopologyRole } from "./topology";
 
@@ -316,13 +317,7 @@ export function getRelayRouteOutcomes(
 	});
 }
 
-/**
- * Stable per-turn key for a remote candidate: its advertised RouteId, else a
- * site-scoped placeholder so an unadvertised host still counts as attempted.
- */
-export function relayHostRouteKey(host: Pick<EligibleHost, "routeId" | "site_id">): string {
-	return host.routeId ?? `site:${host.site_id}`;
-}
+export { relayHostRouteKey } from "./relay-router";
 
 /** Re-export a claimed trace_data payload; unparseable payloads are retired unexported. */
 function reExportTracePayload(deps: RelayStreamDeps, payload: string, kind: string): void {
@@ -477,9 +472,7 @@ function createStreamReducer(
 				next.settlesToRun.push(entry.settle);
 				continue;
 			}
-			// An empty stream_chunk is a source heartbeat. Receiving a valid,
-			// sequenced payload proves the target is alive even before its backend
-			// emits the first model token, so it satisfies the first-activity timeout.
+			// A valid envelope proves liveness and resets only the inactivity clock.
 			next.activity = true;
 			if (!next.firstChunkReceived) {
 				next.firstChunkReceived = true;
@@ -751,12 +744,14 @@ export function createRelayStream$(
 		);
 
 		return relayEmissions$.pipe(
-			// Strip heartbeats BEFORE the first-token deadline: liveness must not
-			// satisfy progress. The deadline arms at host subscribe and is cleared
-			// by the first real model chunk; on expiry the TimeoutError fails this
-			// host over to the next eligible one (#223).
-			filter((value): value is StreamChunk => value !== RELAY_ACTIVITY),
-			tap(() => {
+			// Heartbeats and empty deltas reset inactivity above, but are not model
+			// progress. Keep the first-token clock armed until real output (#768).
+			filter(
+				(value): value is StreamChunk =>
+					value !== RELAY_ACTIVITY && (value.type === "error" || isModelOutputChunk(value)),
+			),
+			tap((chunk) => {
+				if (chunk.type === "error") return;
 				if (!attempt.delivered) {
 					deps.logger.info("RELAY_STREAM: first model chunk", correlation);
 					// The route that delivers output is the route that serves the turn.

@@ -62,7 +62,7 @@ import {
 import {
 	initInference,
 	resolveGateApplyAdvertise,
-	settleExpandedBackendPasses,
+	stopExpandedBackendPasses,
 	toRouterConfig,
 	wireBackendReadiness,
 } from "./inference.js";
@@ -504,14 +504,13 @@ async function bootNode(
 		"inference",
 		() => initInference(appContext, commandContext, { configDir }),
 	);
-	// Stop the models.dev cache (periodic timer, queued run, in-flight fetch, and
-	// a result hook already re-advertising) BEFORE the DB it writes closes, then
-	// await the detached startup refresh and any trailing catalog pass. Nothing
-	// here rejects.
+	// Cancel catalog backoff before stopping the cache: its result hook may
+	// be awaiting that pass. Drain both before closing SQLite.
 	stack.defer(async () => {
+		const catalogStopped = modelRouter && stopExpandedBackendPasses(modelRouter);
 		await modelsDevCache?.stop();
 		await modelsDevRefresh;
-		if (modelRouter) await settleExpandedBackendPasses(modelRouter);
+		await catalogStopped;
 	});
 
 	// Phase 5: Relay processor, KeyManager

@@ -74,6 +74,11 @@ export interface EligibleHost {
 	unverified?: boolean;
 }
 
+/** Stable key for a remote route, including peers that omit the advertised RouteId. */
+export function relayHostRouteKey(host: Pick<EligibleHost, "routeId" | "site_id">): string {
+	return host.routeId ?? `site:${host.site_id}`;
+}
+
 export interface RelayRoutingResult {
 	ok: true;
 	hosts: EligibleHost[];
@@ -149,7 +154,7 @@ export function findEligibleHostsByModel(
 	prefs?: {
 		/** Per-model route_order (RouteId[]) — listed routes rank first (§5.2). */
 		routeOrder?: string[] | null;
-		/** RouteIds currently drained (§6.2) — excluded from candidates entirely. */
+		/** Drained or excluded route keys, including the fallback key for peers without a RouteId. */
 		drainedRouteIds?: ReadonlySet<string>;
 		/** Hard pin: admit only this route, even before literal-id precedence. */
 		onlyRouteId?: string;
@@ -212,7 +217,12 @@ export function findEligibleHostsByModel(
 		// Parse each entry as either a legacy string or a HostModelEntry object
 		for (const entry of rawModels) {
 			if (typeof entry === "string") {
-				if (requirements?.modality === "decision" || prefs?.onlyRouteId) continue;
+				if (
+					requirements?.modality === "decision" ||
+					prefs?.onlyRouteId ||
+					prefs?.drainedRouteIds?.has(relayHostRouteKey(row))
+				)
+					continue;
 				// Legacy format: plain model ID string, no capability metadata. A legacy
 				// advertisement carries no logical_model, so its only logical identity is
 				// the id itself.
@@ -247,8 +257,6 @@ export function findEligibleHostsByModel(
 					(hostEntry.capabilities?.modality === "decision")
 				)
 					continue;
-				if (hostEntry.route_id && prefs?.drainedRouteIds?.has(hostEntry.route_id)) continue;
-
 				const host: EligibleHost = {
 					site_id: row.site_id,
 					host_name: row.host_name,
@@ -262,6 +270,7 @@ export function findEligibleHostsByModel(
 					reasoning: hostEntry.reasoning,
 					unverified: false,
 				};
+				if (prefs?.drainedRouteIds?.has(relayHostRouteKey(host))) continue;
 				const verifiedBucket = isLiteral ? verified : logicalVerified;
 				const unverifiedBucket = isLiteral ? unverified : logicalUnverified;
 
@@ -391,7 +400,8 @@ export function findAnyRemoteModel(
 			const capabilities = hostEntry?.capabilities;
 			if ((requirements?.modality === "decision") !== (capabilities?.modality === "decision"))
 				continue;
-			if (hostEntry?.route_id && excludedRouteIds?.has(hostEntry.route_id)) continue;
+			if (excludedRouteIds?.has(relayHostRouteKey({ ...row, routeId: hostEntry?.route_id })))
+				continue;
 			if (requirements?.vision && !capabilities?.vision) continue;
 			if (requirements?.tool_use && !capabilities?.tool_use) continue;
 			if (requirements?.system_prompt && !capabilities?.system_prompt) continue;

@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { applySchema } from "@bound/core";
 import { resolveToolAnnotations, shouldRetryRelayCall } from "@bound/loop";
 import type { Logger, RelayKind, TypedEventEmitter } from "@bound/shared";
+import { errorPayloadSchema } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { z } from "zod";
 import type { MCPClient } from "../../mcp-client.js";
 import { awaitPlatformRequestResponse } from "../../relay-await-helpers.js";
 import { RelayProcessor } from "../../relay-processor.js";
@@ -317,6 +319,42 @@ describe("logs tool", () => {
 		expect(request.claim_state).toBe("dead_letter");
 		expect(request.attempt_count).toBe(1);
 		expect(request.last_error).toContain("does not support relay kind future_kind");
+		// #756: a requester on an older build decodes errors with a code enum that
+		// predates unsupported_relay_kind; the reply must still parse there.
+		const reply = db
+			.query("SELECT payload FROM durable_work WHERE kind = 'error' AND target_site_id = ?")
+			.get(LOCAL) as { payload: string } | null;
+		const legacyErrorSchema = z.object({
+			error: z.string(),
+			retriable: z.boolean(),
+			code: z.enum(["inference_modality_mismatch"]).optional(),
+		});
+		const legacy = legacyErrorSchema.safeParse(JSON.parse(reply?.payload ?? "null"));
+		expect(legacy.success).toBe(true);
+		if (legacy.success) {
+			expect(legacy.data.retriable).toBe(false);
+			expect(legacy.data.error).toContain("does not support relay kind future_kind");
+		}
+	});
+
+	it("decodes an error reply carrying a code this build does not know (#756)", () => {
+		const parsed = errorPayloadSchema.safeParse({
+			error: "newer peer rejection",
+			retriable: false,
+			code: "some_future_code",
+		});
+		expect(parsed.success).toBe(true);
+		if (parsed.success) {
+			expect(parsed.data.retriable).toBe(false);
+			expect(parsed.data.code).toBeUndefined();
+		}
+		expect(
+			errorPayloadSchema.parse({
+				error: "x",
+				retriable: false,
+				code: "inference_modality_mismatch",
+			}).code,
+		).toBe("inference_modality_mismatch");
 	});
 
 	it("rejects invalid search parameters before routing", async () => {

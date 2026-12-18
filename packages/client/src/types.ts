@@ -365,6 +365,12 @@ export interface TurnProvenanceInfo {
 	created_at: string;
 	model_id: string;
 	route_id: string | null;
+	/**
+	 * `verified` (the route was observed delivering output), `uncertain` (a
+	 * route was recorded without execution evidence), or `none`.
+	 * Absent on older servers.
+	 */
+	route_attribution?: "verified" | "uncertain" | "none";
 	substituted_from: string | null;
 	status: string | null;
 	cost_usd: number | null;

@@ -27,7 +27,12 @@ import {
 	resolveModelRoleTarget,
 } from "@bound/shared";
 import { type EffortRequest, resolveRuntimeEffort } from "./effort-resolution";
-import { type EligibleHost, findAnyRemoteModel, findEligibleHostsByModel } from "./relay-router";
+import {
+	type EligibleHost,
+	findAnyRemoteModel,
+	findEligibleHostsByModel,
+	relayHostRouteKey,
+} from "./relay-router";
 import {
 	cacheTtlToMs,
 	loadDrainedRouteIds,
@@ -455,11 +460,6 @@ export function resolveModel(
 	return resolution;
 }
 
-/** Route key a loop host records remote route health under (mirrors relayHostRouteKey). */
-function remoteRouteKey(host: Pick<EligibleHost, "routeId" | "site_id">): string {
-	return host.routeId ?? `site:${host.site_id}`;
-}
-
 /**
  * Claim the single per-host half-open trial slot of the remote route a relay
  * dispatches to first (#549, R-RT12). Demotion already kept every caller that
@@ -473,7 +473,7 @@ function claimRemoteTrial(
 ): void {
 	const first = resolution.hosts[0];
 	if (!first || typeof modelRouter.getRouteHealthState !== "function") return;
-	const key = remoteRouteKey(first);
+	const key = relayHostRouteKey(first);
 	if (modelRouter.getRouteHealthState(key).status !== "half_open") return;
 	if (modelRouter.canTrialRoute(key, { coldOrNewThread: true, claim: true })) {
 		resolution.trialClaimed = true;
@@ -557,7 +557,7 @@ function resolveWithCooldownDemotion(
 	const servedByHeld =
 		unfiltered.kind === "remote"
 			? resetHeld.filter((entry) =>
-					unfiltered.hosts.some((host) => remoteRouteKey(host) === entry.id),
+					unfiltered.hosts.some((host) => relayHostRouteKey(host) === entry.id),
 				)
 			: [];
 	if (servedByHeld.length === 0) return fallback;

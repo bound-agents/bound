@@ -53,6 +53,8 @@ export interface TurnRecord {
 		cacheRead?: number;
 		cacheWrite?: number;
 		source?: string;
+		/** `"delivered"`: the loop observed this turn's `route_id` deliver output (#736). */
+		route_source?: "delivered";
 	} | null;
 	/**
 	 * The `RouteId` (`${siteId}:${provider}:${backendId}`) that served this turn.

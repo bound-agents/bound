@@ -2,7 +2,13 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	classifyTurnRouteAttribution,
+	insertRow,
+	listTurnsByThread,
+} from "@bound/core";
 import type { BackendConfig, LLMBackend, ModelDeclinedOutcome, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter, makeRouteId } from "@bound/llm";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY, relaySchema, TypedEventEmitter } from "@bound/shared";
@@ -187,13 +193,14 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 		).cnt;
 	}
 
-	/** Answer every inference request to `routeId` with one response row. */
-	function respond(
-		siteId: string,
-		routeId: string,
-		answer: () => { kind: "error" | "stream_end"; payload: unknown },
-	): void {
-		const seen = new Set<string>();
+	type Answer = { kind: "error" | "stream_chunk" | "stream_end"; payload: unknown };
+
+	/**
+	 * Answer every inference request to `routeId`. A list of answers is written
+	 * one row per poll tick, so a chunk is consumed before the error after it.
+	 */
+	function respond(siteId: string, routeId: string, answer: () => Answer | Answer[]): void {
+		const queues = new Map<string, Answer[]>();
 		responders.push(
 			setInterval(() => {
 				const rows = db
@@ -202,10 +209,14 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 					)
 					.all(siteId) as Array<{ stream_id: string; payload: string }>;
 				for (const row of rows) {
-					if (seen.has(row.stream_id)) continue;
 					if (JSON.parse(row.payload).route_id !== routeId) continue;
-					seen.add(row.stream_id);
-					const { kind, payload } = answer();
+					if (!queues.has(row.stream_id)) {
+						const answers = answer();
+						queues.set(row.stream_id, Array.isArray(answers) ? [...answers] : [answers]);
+					}
+					const next = queues.get(row.stream_id)?.shift();
+					if (!next) continue;
+					const { kind, payload } = next;
 					const now = new Date();
 					db.prepare(
 						`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at, expires_at, received_at, stream_id, source_site)
@@ -215,7 +226,7 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 						SITE,
 						kind,
 						JSON.stringify(payload),
-						`stream:${row.stream_id}:${kind}:0`,
+						`stream:${row.stream_id}:${kind}:${randomUUID()}`,
 						now.toISOString(),
 						new Date(now.getTime() + 300_000).toISOString(),
 						now.toISOString(),
@@ -226,6 +237,61 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 				}
 			}, 20),
 		);
+	}
+
+	/** A metadata-only first chunk, then a monthly-quota 402 (#768). */
+	function contentlessThenQuota(): Answer[] {
+		return [
+			{ kind: "stream_chunk", payload: { seq: 0, chunks: [{ type: "text", content: "" }] } },
+			{
+				kind: "error",
+				payload: {
+					error: "Payment Required — You have exceeded your monthly quota",
+					retriable: false,
+					provider: "github-copilot",
+					status_code: 402,
+				},
+			},
+		];
+	}
+
+	function servedBy(text: string): () => Answer {
+		return () => ({
+			kind: "stream_end",
+			payload: {
+				seq: 0,
+				chunks: [
+					{ type: "text", content: text },
+					{ type: "done", usage: USAGE },
+				],
+			},
+		});
+	}
+
+	function setFallbackModels(models: string[]): void {
+		insertRow(
+			db,
+			"cluster_config",
+			{
+				key: ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
+				value: JSON.stringify(models),
+				modified_at: new Date().toISOString(),
+			},
+			SITE,
+		);
+	}
+
+	function turnRows(id = threadId) {
+		return db
+			.query(
+				"SELECT route_id, status, substituted_from, cost_breakdown FROM turns WHERE thread_id = ? ORDER BY created_at",
+			)
+			.all(id) as Array<{
+			route_id: string | null;
+			status: string;
+			substituted_from: string | null;
+			cost_breakdown: string | null;
+		}>;
 	}
 
 	function quotaAnswer(resetsAt: number) {
@@ -275,6 +341,9 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 		expect(inferenceRequestsTo(SITE_A)).toBe(1);
 		expect(inferenceRequestsTo(SITE_B)).toBe(1);
 		expect(local.calls).toBe(1);
+		const [served] = listTurnsByThread(db, threadId);
+		expect(served).toMatchObject({ status: "ok", route_id: LOCAL_C, relay_target: null });
+		expect(classifyTurnRouteAttribution(served)).toBe("verified");
 		const a = router.getRouteHealthState(ROUTE_A);
 		const b = router.getRouteHealthState(ROUTE_B);
 		expect(a.status).toBe("backoff");
@@ -351,6 +420,9 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 		const first = await makeLoop(router).run();
 		expect(first.error).toBeDefined();
 		expect(inferenceRequestsTo(SITE_B)).toBe(1);
+		const [failed] = listTurnsByThread(db, threadId);
+		expect(failed).toMatchObject({ status: "error", route_id: ROUTE_B, relay_target: null });
+		expect(classifyTurnRouteAttribution(failed)).toBe("uncertain");
 		const state = router.getRouteHealthState(ROUTE_B);
 		expect(state.status).toBe("backoff");
 
@@ -402,6 +474,159 @@ describe("relay per-attempt route outcomes (#720, #684)", () => {
 		expect(alert).toContain("No eligible fallback model was available (skipped m1: ");
 		expect(alert).toContain(ROUTE_B);
 		expect(alert).toContain("resets at");
+	}, 20_000);
+
+	it("keeps same-host routes independent through the loop: streams, causes, cooldowns, resets (#735)", async () => {
+		const A1 = `${SITE_A}:openai-compatible:m1`;
+		const A2 = `${SITE_A}:opencode-go:m1`;
+		const A3 = `${SITE_A}:anthropic:m1`;
+		addRemote(SITE_A, [A1, A2, A3]);
+		setRouteOrder([A1, A2, A3]);
+		const resetsAt = Date.now() + TWELVE_DAYS_MS;
+		// A1 never answers (first-token timeout), A2 returns a quota reset, A3 serves.
+		respond(SITE_A, A2, quotaAnswer(resetsAt));
+		respond(SITE_A, A3, servedBy("served by A3"));
+		const router = makeRouter([["m2-local", new TextBackend("unrelated"), "m2"]]);
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		const requests = db
+			.query(
+				"SELECT stream_id, payload FROM durable_work WHERE kind = 'inference' AND target_site_id = ?",
+			)
+			.all(SITE_A) as Array<{ stream_id: string; payload: string }>;
+		expect(requests.map((r) => JSON.parse(r.payload).route_id).sort()).toEqual([A1, A2, A3].sort());
+		expect(new Set(requests.map((r) => r.stream_id)).size).toBe(3);
+
+		const a1 = router.getRouteHealthState(A1);
+		const a2 = router.getRouteHealthState(A2);
+		if (a1.status !== "backoff" || a2.status !== "backoff") throw new Error("expected backoff");
+		expect(a1.last_error_kind).toBe("transport");
+		expect(a2.last_error_kind).toBe("rate_limit");
+		// Only A2 carries the provider reset; A1 cools on the exponential schedule.
+		expect(a1.next_trial_at - Date.now()).toBeLessThan(60_000);
+		expect(a2.next_trial_at).toBeGreaterThan(resetsAt - 60_000);
+		expect(router.getRouteHealthState(A3).status).toBe("healthy");
+		// The turn records the delivering sibling, not the first candidate.
+		expect(turnRows().map((row) => [row.route_id, row.status])).toEqual([[A3, "ok"]]);
+		// #736: the relay saw A3 deliver, so the row carries independent evidence.
+		expect(JSON.parse(turnRows()[0]?.cost_breakdown ?? "{}").route_source).toBe("delivered");
+
+		// A second loop on another thread skips both cooled siblings and goes straight to A3.
+		const second = await makeLoop(router, randomUUID()).run();
+		expect(second.error).toBeUndefined();
+		const after = db
+			.query("SELECT payload FROM durable_work WHERE kind = 'inference' AND target_site_id = ?")
+			.all(SITE_A) as Array<{ payload: string }>;
+		// Unordered SELECT (UUID primary key): compare per-route counts.
+		const counts = new Map<string, number>();
+		for (const r of after) {
+			const id = JSON.parse(r.payload).route_id as string;
+			counts.set(id, (counts.get(id) ?? 0) + 1);
+		}
+		expect(Object.fromEntries(counts)).toEqual({ [A1]: 1, [A2]: 1, [A3]: 2 });
+		expect(router.getRouteHealthState(A1).status).toBe("backoff");
+		expect(router.getRouteHealthState(A2).status).toBe("backoff");
+	}, 20_000);
+
+	it("fails over past a route whose contentless first chunk precedes a quota error (#768)", async () => {
+		addRemote(SITE_A, [ROUTE_A]);
+		addRemote(SITE_B, [ROUTE_B]);
+		setRouteOrder([ROUTE_A, ROUTE_B]);
+		respond(SITE_A, ROUTE_A, contentlessThenQuota);
+		respond(SITE_B, ROUTE_B, servedBy("served by B"));
+		const router = makeRouter([["m2-local", new TextBackend("unrelated"), "m2"]]);
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		expect(inferenceRequestsTo(SITE_B)).toBe(1);
+		expect(turnRows().map((row) => [row.route_id, row.status])).toEqual([[ROUTE_B, "ok"]]);
+		expect(router.getRouteHealthState(ROUTE_A).status).toBe("backoff");
+	}, 20_000);
+
+	it("summary backs off same-host siblings after empty chunks and quota, then serves locally", async () => {
+		const sibling = `${SITE_A}:opencode-go:m1`;
+		addRemote(SITE_A, [ROUTE_A, sibling]);
+		setRouteOrder([ROUTE_A, sibling, LOCAL_C]);
+		respond(SITE_A, ROUTE_A, contentlessThenQuota);
+		const resetsAt = Date.now() + TWELVE_DAYS_MS;
+		respond(SITE_A, sibling, () => [contentlessThenQuota()[0], quotaAnswer(resetsAt)()]);
+		const local = new TextBackend("local summary");
+		const router = makeRouter([["route-c", local]]);
+		const loop = makeLoop(router) as unknown as {
+			acquireSummaryBackend(id: string): LLMBackend | null;
+		};
+		const backend = loop.acquireSummaryBackend("m1");
+		if (!backend) throw new Error("expected summary backend");
+		const chunks = await Array.fromAsync(
+			backend.chat({ threadId, messages: [{ role: "user", content: "summarize" }] }),
+		);
+		expect(chunks.find((chunk) => chunk.type === "text")).toEqual({
+			type: "text",
+			content: "local summary",
+		});
+		expect(inferenceRequestsTo(SITE_A)).toBe(2);
+		expect(local.calls).toBe(1);
+		expect(router.getRouteHealthState(ROUTE_A)).toMatchObject({
+			status: "backoff",
+			last_error_kind: "rate_limit",
+		});
+		const second = router.getRouteHealthState(sibling);
+		if (second.status !== "backoff") throw new Error("expected quota backoff for sibling");
+		expect(second.last_error_kind).toBe("rate_limit");
+		expect(second.next_trial_at).toBeGreaterThan(resetsAt - 60_000);
+		expect(router.getRouteHealthState(LOCAL_C).status).toBe("healthy");
+	}, 20_000);
+
+	it("advances the refusal walk past a substitute whose only route sends a contentless chunk then 402 (#768)", async () => {
+		addRemote(SITE_A, [ROUTE_A]);
+		respond(SITE_A, ROUTE_A, contentlessThenQuota);
+		setFallbackModels(["m1", "m2"]);
+		const refusing = new RefusingBackend();
+		const fallback = new TextBackend("served by m2");
+		const router = makeRouter([
+			["m0-local", refusing, "m0"],
+			["m2-local", fallback, "m2"],
+		]);
+
+		const result = await makeLoop(router, threadId, "m0").run();
+
+		expect(result.error).toBeUndefined();
+		expect(refusing.calls).toBe(1);
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		expect(fallback.calls).toBe(1);
+		const rows = turnRows();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.substituted_from).toBe("m0");
+		// The refused attempt and the failed substitute route stay visible on the turn row.
+		const attempts = JSON.parse(rows[0]?.cost_breakdown ?? "{}").attempts as Array<{
+			model_id: string;
+			outcome: string;
+		}>;
+		expect(attempts.map((a) => [a.model_id, a.outcome])).toEqual([
+			["m0", "refusal"],
+			["m1", "route-error"],
+			["m2", "ok"],
+		]);
+	}, 20_000);
+
+	it("records a refused attempt on the turn row when the walk ends in an error (#768)", async () => {
+		addRemote(SITE_A, [ROUTE_A]);
+		respond(SITE_A, ROUTE_A, contentlessThenQuota);
+		setFallbackModels(["m1"]);
+		const router = makeRouter([["m0-local", new RefusingBackend(), "m0"]]);
+
+		const result = await makeLoop(router, threadId, "m0").run();
+
+		expect(result.error).toBeDefined();
+		expect(inferenceRequestsTo(SITE_A)).toBe(1);
+		const rows = turnRows();
+		expect(rows.length).toBeGreaterThan(0);
+		const text = rows.map((row) => row.cost_breakdown ?? "").join("\n");
+		expect(text).toContain('"refusal"');
 	}, 20_000);
 
 	it("keeps demote-then-fallback for a transport cooldown on the only remote route", () => {

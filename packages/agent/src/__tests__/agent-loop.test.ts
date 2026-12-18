@@ -1065,7 +1065,9 @@ describe("MainAgentLoop", () => {
 
 		const result = await agentLoop.run();
 
-		expect(result.error).toBe("API rate limit exceeded");
+		// An error chunk is not model output, so the failure is a pre-output route
+		// failure and the terminal error names the route (#768).
+		expect(result.error).toContain("API rate limit exceeded");
 
 		// Check that alert message was persisted
 		const alerts = db

@@ -59,7 +59,6 @@ export {
 	PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES,
 	sniffImageMediaType,
 } from "./image-utils";
-
 export { LLMRefusalError, type ModelDeclinedOutcome } from "./model-declined";
 export { isModelRouteUnavailableError } from "./model-route-unavailable";
 export {
@@ -96,5 +95,5 @@ export type {
 	StreamChunkPayload,
 	ToolDefinition,
 } from "./types";
-export { isDecisionModality, LLMError } from "./types";
+export { isDecisionModality, isModelOutputChunk, LLMError } from "./types";
 export type { UmansModelMeta, UmansUsage } from "./umans-metadata";

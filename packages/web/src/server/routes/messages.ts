@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { redactMessage, redactThread } from "@bound/agent";
 import {
+	classifyTurnRouteAttribution,
 	findLiveMessageByIdAndThread,
 	findLiveThreadById,
 	getSiteId,
@@ -159,6 +160,7 @@ export function createMessagesRoutes(db: Database) {
 						created_at: t.created_at,
 						model_id: t.model_id,
 						route_id: t.route_id,
+						route_attribution: classifyTurnRouteAttribution(t),
 						substituted_from: t.substituted_from,
 						status: t.status,
 						cost_usd: t.cost_usd,

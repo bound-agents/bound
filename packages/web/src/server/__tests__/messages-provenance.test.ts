@@ -145,6 +145,43 @@ describe("GET /:threadId/provenance", () => {
 		expect(res.status).toBe(404);
 	});
 
+	it("exposes verified attribution only for routes stamped as delivered (#736)", async () => {
+		seedThread("th3");
+		seedTurn({
+			id: "l1",
+			thread_id: "th3",
+			route_id: "a:p:m",
+			cost_breakdown: '{"route_source":"delivered"}',
+		});
+		seedTurn({ id: "f1", thread_id: "th3", route_id: "b:p:m", status: "error" });
+		seedTurn({
+			id: "r1",
+			thread_id: "th3",
+			created_at: "2026-01-02T00:00:00.000Z",
+			route_id: "b:p:m",
+			relay_target: "host-b",
+		});
+		seedTurn({
+			id: "r2",
+			thread_id: "th3",
+			created_at: "2026-01-03T00:00:00.000Z",
+			route_id: "b:p:m",
+			relay_target: "host-b",
+			cost_breakdown: JSON.stringify({ input: 0, route_source: "delivered" }),
+		});
+		const app = createMessagesRoutes(db);
+		const res = await app.fetch(new Request("http://localhost/th3/provenance"));
+		const body = (await res.json()) as {
+			turns: Array<{ id: string; route_id: string | null; route_attribution: string }>;
+		};
+		expect(body.turns.map((t) => [t.id, t.route_id, t.route_attribution])).toEqual([
+			["l1", "a:p:m", "verified"],
+			["f1", "b:p:m", "uncertain"],
+			["r1", "b:p:m", "uncertain"],
+			["r2", "b:p:m", "verified"],
+		]);
+	});
+
 	it("tolerates malformed cost_breakdown by omitting attempts", async () => {
 		seedThread("th2");
 		seedTurn({

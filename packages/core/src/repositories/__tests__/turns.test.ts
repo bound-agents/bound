@@ -4,6 +4,7 @@ import type { Turn } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
+	classifyTurnRouteAttribution,
 	computeEffectiveCacheWindowMs,
 	findLatestTurnCacheStateByThread,
 	findMaxTurnCreatedAtByThreadAndTask,
@@ -260,6 +261,7 @@ describe("listTurnsByThread", () => {
 			substituted_from: "opus-4.8",
 			status: null,
 			cost_usd: 0.5,
+			relay_target: null,
 			cost_breakdown: JSON.stringify({ input: 0.4, output: 0.1, cacheRead: 0, cacheWrite: 0 }),
 		});
 	});
@@ -450,5 +452,45 @@ describe("computeEffectiveCacheWindowMs", () => {
 		expect(computeEffectiveCacheWindowMs(db, ROUTE, { nowIso: "2026-01-01T12:00:00.000Z" })).toBe(
 			null,
 		);
+	});
+});
+
+describe("classifyTurnRouteAttribution (#736)", () => {
+	it("verifies both local and relayed turns stamped as delivered", () => {
+		expect(
+			classifyTurnRouteAttribution({
+				route_id: "a:p:m",
+				relay_target: null,
+				cost_breakdown: '{"route_source":"delivered"}',
+			}),
+		).toBe("verified");
+		expect(
+			classifyTurnRouteAttribution({
+				route_id: "b:p:m",
+				relay_target: "host-b",
+				cost_breakdown: JSON.stringify({ input: 0, route_source: "delivered" }),
+			}),
+		).toBe("verified");
+	});
+
+	it("marks any route without delivery evidence uncertain, even without relay telemetry", () => {
+		expect(
+			classifyTurnRouteAttribution({ route_id: "a:p:m", relay_target: null, cost_breakdown: null }),
+		).toBe("uncertain");
+		for (const cost_breakdown of [null, "{}", "{not json", JSON.stringify({ input: 1 })]) {
+			expect(
+				classifyTurnRouteAttribution({ route_id: "b:p:m", relay_target: "host-b", cost_breakdown }),
+			).toBe("uncertain");
+		}
+	});
+
+	it("reports none when no route was recorded", () => {
+		expect(
+			classifyTurnRouteAttribution({
+				route_id: null,
+				relay_target: "host-b",
+				cost_breakdown: null,
+			}),
+		).toBe("none");
 	});
 });

@@ -51,6 +51,8 @@ export interface AttemptRecord {
 export interface TurnCostBreakdownWithAttempts extends TurnCostBreakdown {
 	/** Which pricing layer priced the served turn (requirement 3), when known. */
 	source?: string;
+	/** `"delivered"`: the loop observed `turns.route_id` deliver output (#736). */
+	route_source?: "delivered";
 	/**
 	 * Present only when a turn executed more than one attempt (refusal +
 	 * fallback, or a route trial + failover). Absent for a single clean attempt.

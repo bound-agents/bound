@@ -41,8 +41,39 @@ export interface TurnProvenanceRow {
 	substituted_from: string | null;
 	status: string | null;
 	cost_usd: number | null;
+	/** Remote inference telemetry, when recorded; null does not prove local execution. */
+	relay_target: string | null;
 	/** JSON `TurnCostBreakdownWithAttempts`; the `attempts` array drives the expanded footer. */
 	cost_breakdown: string | null;
+}
+
+/**
+ * How far a turn's `route_id` can be trusted (#736).
+ *
+ * - `verified`: `cost_breakdown.route_source` is `"delivered"` (the writer
+ *   observed output from that route).
+ * - `uncertain`: a route was recorded without execution evidence. It may
+ *   name the first advertised candidate rather than the route that served.
+ *   Missing relay telemetry does not distinguish local calls from failed relays.
+ * - `none`: no route recorded.
+ */
+export type TurnRouteAttribution = "verified" | "uncertain" | "none";
+
+export function classifyTurnRouteAttribution(turn: {
+	route_id: string | null;
+	relay_target: string | null;
+	cost_breakdown: string | null;
+}): TurnRouteAttribution {
+	if (turn.route_id === null) return "none";
+	if (turn.cost_breakdown) {
+		try {
+			const parsed = JSON.parse(turn.cost_breakdown) as { route_source?: unknown };
+			if (parsed?.route_source === "delivered") return "verified";
+		} catch {
+			// Malformed breakdown carries no evidence.
+		}
+	}
+	return "uncertain";
 }
 
 /**
@@ -64,6 +95,7 @@ export function listTurnsByThread(db: Database, threadId: string): TurnProvenanc
 				"substituted_from",
 				"status",
 				"cost_usd",
+				"relay_target",
 				"cost_breakdown",
 			])
 			.where("thread_id", "=", threadId)

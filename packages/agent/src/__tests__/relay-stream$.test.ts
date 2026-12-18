@@ -547,7 +547,7 @@ describe("createRelayStream$", () => {
 		expect(error?.message).toContain("Model not found");
 	});
 
-	it("fails over when heartbeats arrive but no model content reaches the first-token deadline", async () => {
+	it("fails over at the first-token deadline despite heartbeats and empty text", async () => {
 		({ db } = createTestDb());
 		const eventBus = new TypedEventEmitter();
 		const aborted$ = new Subject<void>();
@@ -567,31 +567,40 @@ describe("createRelayStream$", () => {
 		const done = lastValueFrom(stream$.pipe(tap((chunk) => chunks.push(chunk))), {
 			defaultValue: undefined,
 		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
 		const firstStreamId = getStreamIdFromOutbox(db);
-		let heartbeatSeq = 0;
-		const heartbeatTimer = setInterval(() => {
+		const keepAlive = (seq: number) => {
 			insertRelayInboxEntry(db, {
-				id: `heartbeat-${heartbeatSeq}`,
+				id: `heartbeat-${seq}`,
 				sourceSiteId: "spoke-1",
 				kind: "stream_chunk",
 				streamId: firstStreamId,
-				payload: JSON.stringify({ seq: heartbeatSeq++, chunks: [] }),
+				payload: JSON.stringify({
+					seq,
+					chunks: seq % 2 === 0 ? [{ type: "text", content: "" }] : [],
+				}),
 			});
 			eventBus.emit("relay:inbox", { stream_id: firstStreamId, kind: "stream_chunk" as const });
-		}, 20);
-		await pollUntil(
-			() =>
-				(
+		};
+		keepAlive(0);
+		let seq = 1;
+		const heartbeatTimer = setInterval(() => keepAlive(seq++), 20);
+		try {
+			await pollUntil(
+				() =>
 					db
-						.prepare("SELECT COUNT(*) AS count FROM durable_work WHERE kind = 'inference'")
-						.get() as {
-						count: number;
-					}
-				).count === 2,
-			{ timeoutMs: 500, intervalMs: 10 },
-		);
-		clearInterval(heartbeatTimer);
+						.query<{ count: number }, []>(
+							"SELECT COUNT(*) AS count FROM durable_work WHERE kind = 'inference'",
+						)
+						.get()?.count === 2,
+				{ timeoutMs: 300, intervalMs: 5 },
+			);
+		} catch (error) {
+			aborted$.next();
+			await done;
+			throw error;
+		} finally {
+			clearInterval(heartbeatTimer);
+		}
 		const secondStreamId = getStreamIdFromOutbox(db);
 		insertRelayInboxEntry(db, {
 			id: "real-0",
