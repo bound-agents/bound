@@ -500,7 +500,70 @@ type SpawnLowboxOptions = {
 	resolveCredentialHosts?: (configPath: string) => Promise<ReadonlySet<string>>;
 	/** Test seam: start the host-side credential broker. */
 	startBroker?: typeof startCredentialBroker;
+	/** Receives each stale-authority diagnostic the helper reports before readiness (#779). */
+	onStaleAuthority?: (description: string, diagnostic: LowboxStaleAuthority) => void;
 };
+
+/** Informational fd 3 report about a journal the helper skipped before continuing to spawn (#779). */
+export interface LowboxStaleAuthority {
+	code: string;
+	operation: string;
+	owner_pid: number;
+	owner_created: string | null;
+	owner_status: "alive" | "dead" | "unknown";
+	watcher_pid: number;
+	watcher_created: string | null;
+}
+
+function exactFileTime(value: unknown): string | null {
+	if (typeof value === "string" && /^\d+$/.test(value)) return value;
+	// Older helpers sent numbers. Never display a rounded FILETIME as an exact identity.
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+		? String(value)
+		: null;
+}
+
+export function parseStaleAuthorityDiagnostic(line: string): LowboxStaleAuthority | null {
+	try {
+		const value = JSON.parse(line) as Partial<LowboxStaleAuthority> & { ok?: unknown };
+		if (
+			value.ok === false &&
+			typeof value.code === "string" &&
+			value.code.startsWith("LOWBOX_STALE_AUTHORITY_") &&
+			typeof value.operation === "string" &&
+			typeof value.owner_pid === "number" &&
+			typeof value.watcher_pid === "number"
+		) {
+			const ownerCreated = exactFileTime(value.owner_created);
+			return {
+				code: value.code,
+				operation: value.operation,
+				owner_pid: value.owner_pid,
+				owner_created: ownerCreated,
+				owner_status:
+					ownerCreated !== null && (value.owner_status === "alive" || value.owner_status === "dead")
+						? value.owner_status
+						: "unknown",
+				watcher_pid: value.watcher_pid,
+				watcher_created: exactFileTime(value.watcher_created),
+			};
+		}
+	} catch {
+		// Not protocol JSON.
+	}
+	return null;
+}
+
+function describeStaleAuthority(diagnostic: LowboxStaleAuthority): string {
+	const { code, operation, owner_pid, owner_created, owner_status, watcher_pid, watcher_created } =
+		diagnostic;
+	const reason = {
+		alive: "live sibling session",
+		dead: "dead owner",
+		unknown: "owner liveness unknown",
+	}[owner_status];
+	return `${code}: journal ${operation} (recorded owner PID ${owner_pid}, creation ${owner_created ?? "unknown"}: ${reason}; recorded watcher PID ${watcher_pid}, creation ${watcher_created ?? "unknown"})`;
+}
 
 const CREDENTIAL_HOSTS_TTL_MS = 10_000;
 const credentialHostsCache = new Map<string, { at: number; hosts: Promise<ReadonlySet<string>> }>();
@@ -576,7 +639,7 @@ export async function spawnLowbox(
 	cfg: ResolvedSandboxConfig,
 	testNamespace?: string,
 	options: SpawnLowboxOptions = {},
-): Promise<SandboxSpawnResult> {
+): Promise<SandboxSpawnResult & { staleAuthorityNotes: readonly string[] }> {
 	const helper = resolveLowboxHelperPath();
 	const controlFd = 3;
 	// #414: git inside the lowbox gets credentials only through the get-only host broker,
@@ -659,6 +722,9 @@ export async function spawnLowbox(
 		resolveReady = resolve;
 		rejectReady = reject;
 	});
+	const staleAuthorityNotes: string[] = [];
+	const withStaleNotes = (message: string) =>
+		staleAuthorityNotes.length > 0 ? `${message}; ${staleAuthorityNotes.join("; ")}` : message;
 	const terminalWatcherDiagnostics: string[] = [];
 	const reportTerminalWatcherDiagnostic = (line: string) => {
 		terminalWatcherDiagnostics.push(line);
@@ -675,6 +741,15 @@ export async function spawnLowbox(
 				reportTerminalWatcherDiagnostic(line);
 				continue;
 			}
+			// The helper skips the journal and keeps spawning; this is not the readiness reply.
+			const stale = parseStaleAuthorityDiagnostic(line);
+			if (stale) {
+				const description = describeStaleAuthority(stale);
+				staleAuthorityNotes.push(description);
+				if (options.onStaleAuthority) options.onStaleAuthority(description, stale);
+				else console.error(`[boundless] lowbox: ${description}`);
+				continue;
+			}
 			try {
 				const value = JSON.parse(line) as { ok?: boolean; pid?: number; missingGrants?: unknown };
 				readySettled = true;
@@ -685,15 +760,19 @@ export async function spawnLowbox(
 					const failure = parseLowboxFailure(line);
 					rejectReady(
 						new LowboxUnavailableError(
-							failure
-								? `${failure.code} (${failure.operation}): ${failure.message}`
-								: `invalid native helper response: ${line}`,
+							withStaleNotes(
+								failure
+									? `${failure.code} (${failure.operation}): ${failure.message}`
+									: `invalid native helper response: ${line}`,
+							),
 						),
 					);
 				}
 			} catch {
 				readySettled = true;
-				rejectReady(new LowboxUnavailableError(`invalid native helper response: ${line}`));
+				rejectReady(
+					new LowboxUnavailableError(withStaleNotes(`invalid native helper response: ${line}`)),
+				);
 			}
 		}
 	};
@@ -702,15 +781,28 @@ export async function spawnLowbox(
 		controlPending += chunk;
 		consumeControlLines();
 	});
-	control.on("end", () => {
-		if (controlPending) {
-			if (readySettled) reportTerminalWatcherDiagnostic(controlPending);
-			else
-				rejectReady(
-					new LowboxUnavailableError(`invalid native helper response: ${controlPending}`),
-				);
-			controlPending = "";
+	const flushControl = () => {
+		if (!controlPending) return;
+		if (readySettled) reportTerminalWatcherDiagnostic(controlPending);
+		else {
+			readySettled = true;
+			rejectReady(
+				new LowboxUnavailableError(
+					withStaleNotes(`invalid native helper response: ${controlPending}`),
+				),
+			);
 		}
+		controlPending = "";
+	};
+	control.once("end", flushControl);
+	control.once("error", (error) => {
+		if (readySettled) return;
+		readySettled = true;
+		rejectReady(
+			new LowboxUnavailableError(
+				withStaleNotes(`native helper control pipe failed: ${error.message}`),
+			),
+		);
 	});
 	child.once("error", (error) => {
 		if (!readySettled) {
@@ -718,11 +810,15 @@ export async function spawnLowbox(
 			rejectReady(new LowboxUnavailableError(`native helper failed: ${error.message}`));
 		}
 	});
-	child.once("exit", (code) => {
+	// `exit` can precede bytes already written to fd 3. `close` follows the stdio drain.
+	void exited.then((code) => {
+		flushControl();
 		if (!readySettled) {
 			readySettled = true;
 			rejectReady(
-				new LowboxUnavailableError(`native helper exited before readiness (${code ?? -1})`),
+				new LowboxUnavailableError(
+					withStaleNotes(`native helper exited before readiness (${code})`),
+				),
 			);
 		}
 	});
@@ -737,6 +833,7 @@ export async function spawnLowbox(
 		stderr: isWindowsPowerShell51(shell)
 			? filterPowerShellStartupStderr(toWeb(child.stderr))
 			: toWeb(child.stderr),
+		staleAuthorityNotes,
 		exited,
 		pid: readyResult.pid,
 		kill: () => {

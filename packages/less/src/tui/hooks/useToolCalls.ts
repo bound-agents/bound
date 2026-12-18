@@ -81,6 +81,8 @@ export function useToolCalls(
 	// Live controllers, aborted OUTSIDE setState updaters (updaters must be pure;
 	// StrictMode/concurrent React may run them twice).
 	const controllersRef = useRef(new Map<string, AbortController>());
+	// Key by the dispatching thread, not the viewed thread: aux calls share this handler.
+	const rejectionCounters = useRef(new Map<string, { count: number }>());
 	// Shell stdout is folded into per-call bounded tails off-state and flushed
 	// to React once per frame of the shared clock (#535), instead of cloning the
 	// map and re-rendering at raw pipe-read frequency.
@@ -159,31 +161,40 @@ export function useToolCalls(
 				// per-call `context.sandbox` instead of their startup policy (#426). No
 				// resolver → the configured `sandbox` verbatim. The shell streams stdout.
 				const effectiveSandbox = sandboxResolver ? sandboxResolver(sandbox) : sandbox;
-				const result =
-					toolName === shell.toolName
-						? await bashToolWithStreaming(args, controller.signal, cwd, {
-								onStdoutChunk: (chunk: string) => {
-									stdoutCoalescerRef.current?.append(callId, chunk);
-								},
-								hostname,
-								shell,
-								sandbox: effectiveSandbox,
-								logger,
-							})
-						: await handler(args, controller.signal, cwd, {
-								sandbox: effectiveSandbox,
-								// MCP `notifications/progress` (#521): the latest status line
-								// replaces the in-flight card's live output.
-								onProgress: (status: string) => {
-									setInFlightTools((prev) => {
-										const tool = prev.get(callId);
-										if (!tool) return prev;
-										const updated = new Map(prev);
-										updated.set(callId, { ...tool, stdout: status });
-										return updated;
-									});
-								},
-							});
+				const streamsShell = toolName === shell.toolName;
+				let rejectionCounter: { count: number } | undefined;
+				if (streamsShell) {
+					rejectionCounter = rejectionCounters.current.get(call.thread_id);
+					if (!rejectionCounter) {
+						rejectionCounter = { count: 0 };
+						rejectionCounters.current.set(call.thread_id, rejectionCounter);
+					}
+				}
+				const result = streamsShell
+					? await bashToolWithStreaming(args, controller.signal, cwd, {
+							onStdoutChunk: (chunk: string) => {
+								stdoutCoalescerRef.current?.append(callId, chunk);
+							},
+							hostname,
+							shell,
+							sandbox: effectiveSandbox,
+							logger,
+							rejectionCounter,
+						})
+					: await handler(args, controller.signal, cwd, {
+							sandbox: effectiveSandbox,
+							// MCP `notifications/progress` (#521): the latest status line
+							// replaces the in-flight card's live output.
+							onProgress: (status: string) => {
+								setInFlightTools((prev) => {
+									const tool = prev.get(callId);
+									if (!tool) return prev;
+									const updated = new Map(prev);
+									updated.set(callId, { ...tool, stdout: status });
+									return updated;
+								});
+							},
+						});
 
 				// Return result to client
 				return {

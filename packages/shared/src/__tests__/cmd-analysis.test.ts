@@ -271,6 +271,7 @@ describe("analyzeCmdCommand", () => {
 				hasSyntaxError: false,
 				commandCount: 0,
 				controlFlowTypes: [],
+				commands: [],
 			});
 		}
 		expect(count("dir\n")).toBe(1);
@@ -283,6 +284,7 @@ describe("analyzeCmdCommand", () => {
 			hasSyntaxError: true,
 			commandCount: 0,
 			controlFlowTypes: [],
+			commands: [],
 		});
 	});
 

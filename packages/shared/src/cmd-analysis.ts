@@ -49,6 +49,8 @@
  * malformed `for`, or nesting deeper than {@link MAX_CMD_NESTING}.
  */
 
+import type { ShellCommandFacts } from "./bash-analysis.js";
+
 export type CmdOperator = "&" | "&&" | "||" | "|";
 
 export interface CmdRedirect {
@@ -405,6 +407,25 @@ export interface CmdCommandAnalysis {
 	commandCount: number;
 	/** Distinct of `for`, `if`, `label`, `goto`, `call_label` in first-appearance order. */
 	controlFlowTypes: string[];
+	/** Every command node, for construct-specific complexity guidance (#700). */
+	commands: ShellCommandFacts[];
+}
+
+function unquoteCmdWord(word: string): string {
+	return word.length >= 2 && word.startsWith('"') && word.endsWith('"') ? word.slice(1, -1) : word;
+}
+
+function cmdCommandFacts(node: { words: string[]; redirects: CmdRedirect[] }): ShellCommandFacts {
+	const rawArgs = node.words.slice(1);
+	return {
+		name: unquoteCmdWord(node.words[0] ?? ""),
+		args: rawArgs.map(unquoteCmdWord),
+		rawArgs,
+		writesFile: node.redirects.some(
+			(r) => r.op !== "<" && !r.target.startsWith("&") && r.target.toLowerCase() !== "nul",
+		),
+		heredoc: false,
+	};
 }
 
 function commandControlFlow(words: readonly string[]): string | null {
@@ -429,9 +450,11 @@ export function analyzeCmdCommand(command: string): CmdCommandAnalysis {
 			hasSyntaxError: result.kind === "syntax",
 			commandCount: 0,
 			controlFlowTypes: [],
+			commands: [],
 		};
 	}
 	let commandCount = 0;
+	const commands: ShellCommandFacts[] = [];
 	const controlFlowTypes: string[] = [];
 	const note = (type: string) => {
 		if (!controlFlowTypes.includes(type)) controlFlowTypes.push(type);
@@ -445,6 +468,7 @@ export function analyzeCmdCommand(command: string): CmdCommandAnalysis {
 				const flow = commandControlFlow(node.words);
 				if (flow) note(flow);
 				if (flow !== "label") commandCount++;
+				commands.push(cmdCommandFacts(node));
 				break;
 			}
 			case "comment":
@@ -466,5 +490,5 @@ export function analyzeCmdCommand(command: string): CmdCommandAnalysis {
 				break;
 		}
 	}
-	return { parsed: true, hasSyntaxError: false, commandCount, controlFlowTypes };
+	return { parsed: true, hasSyntaxError: false, commandCount, controlFlowTypes, commands };
 }

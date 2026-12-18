@@ -20,7 +20,9 @@ describe("analyzeBashCommand", () => {
 			controlFlowCount: 0,
 			controlFlowTypes: [],
 			heredocCount: 0,
+			hereStringCount: 0,
 			maxCommandSubstitutionDepth: 0,
+			commands: [{ name: "ls", args: ["-la", "/tmp"], writesFile: false, heredoc: false }],
 			complexityScore: 1,
 			length: 11,
 		});

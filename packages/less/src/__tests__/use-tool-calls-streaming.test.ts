@@ -40,6 +40,7 @@ const STREAM_TEST_TIMEOUT_MS = 30_000;
 type EventHandler = (...args: unknown[]) => void;
 interface MockClient extends BoundClient {
 	fireToolCall: (call: ToolCallRequest) => Promise<ToolCallResult>;
+	hasToolHandler: () => boolean;
 }
 
 function createMockClient(): MockClient {
@@ -54,6 +55,7 @@ function createMockClient(): MockClient {
 			listeners.get(event)?.add(handler);
 		}),
 		off: vi.fn(),
+		hasToolHandler: () => toolHandler !== null,
 		fireToolCall: (call: ToolCallRequest) => {
 			if (!toolHandler) throw new Error("no tool handler registered");
 			return toolHandler(call);
@@ -83,6 +85,36 @@ describe("useToolCalls shell streaming branch", () => {
 		const { unmount } = render(React.createElement(Harness));
 		return { result: () => latest as ReturnType<typeof useToolCalls>, unmount };
 	}
+
+	it("counts shell guard rejections separately for the parent and each aux thread", async () => {
+		const client = createMockClient();
+		const noop: ToolHandler = vi.fn(async () => ({ content: [], isError: false }));
+		const { unmount } = mountHook(client, new Map([[shell.toolName, noop]]));
+		try {
+			await waitUntil(client.hasToolHandler);
+			let id = 0;
+			const fire = async (thread_id: string) => {
+				const result = await client.fireToolCall({
+					call_id: `guard-${++id}`,
+					tool_name: shell.toolName,
+					arguments: { command: "echo a | echo b | echo c | echo d" },
+					thread_id,
+				});
+				expect(result.is_error).toBe(true);
+				const text = JSON.stringify(result.content);
+				expect(text).toContain("[guard:shell-complexity]");
+				return text;
+			};
+			expect(await fire("parent")).not.toContain("rejection in this session");
+			expect(await fire("aux-a")).not.toContain("rejection in this session");
+			expect(await fire("parent")).toContain("2nd rejection in this session");
+			expect(await fire("aux-b")).not.toContain("rejection in this session");
+			expect(await fire("aux-a")).toContain("2nd rejection in this session");
+			expect(noop).not.toHaveBeenCalled();
+		} finally {
+			unmount();
+		}
+	});
 
 	it(
 		"streams stdout chunks into the in-flight card and returns the command output",

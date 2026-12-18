@@ -18,6 +18,7 @@ import {
 	filterPowerShellStartupStderr,
 	materializeLowboxHelper,
 	parseLowboxFailure,
+	parseStaleAuthorityDiagnostic,
 	resetMaterializedHelperForTest,
 	resolveLowboxHelperPath,
 	spawnLowbox,
@@ -55,10 +56,10 @@ it("captures helper close before awaiting readiness", async () => {
 	const spawn = () => {
 		queueMicrotask(() => {
 			child.emit("spawn");
-			control.write('{"ok":true,"pid":4242}\n');
+			control.end('{"ok":true,"pid":4242}\n');
 			child.emit("exit", 0);
-			child.emit("close", 0);
 		});
+		control.once("end", () => child.emit("close", 0));
 		return child;
 	};
 	const originalHelper = process.env.BOUND_LOWBOX_HELPER;
@@ -73,7 +74,7 @@ it("captures helper close before awaiting readiness", async () => {
 			shell,
 			sandbox,
 			"close-before-return-test",
-			{ spawn },
+			{ spawn, resolveCredentialHosts: async () => new Set<string>() },
 		);
 		expect(result.pid).toBe(4242);
 		expect(await Promise.race([result.exited, Bun.sleep(100).then(() => "timeout")])).toBe(0);
@@ -642,4 +643,132 @@ it("buildLowboxEnv: operator sandbox.env overrides defaults but never the creden
 	expect(env.BOUND_CREDENTIAL_PIPE).toBe("\\\\.\\pipe\\x");
 	expect(env.GIT_CONFIG_COUNT).toBe("2");
 	expect(env.GIT_CONFIG_VALUE_1).toBe("!'C:/h/bound-lowbox.exe' credential-helper");
+});
+
+const STALE_LINE = JSON.stringify({
+	ok: false,
+	code: "LOWBOX_STALE_AUTHORITY_ACTIVE",
+	operation: "C:\\tmp\\bound-lowbox-Bound.Lowbox.x.authority",
+	owner_pid: 111,
+	owner_created: "134420000000000001",
+	owner_status: "alive",
+	watcher_pid: 222,
+	watcher_created: "134420000000000002",
+});
+
+async function spawnWithControl(lines: string[], exitCode: number) {
+	const { PassThrough } = await import("node:stream");
+	const { EventEmitter } = await import("node:events");
+	const child = new EventEmitter() as EventEmitter & {
+		stdio: Array<InstanceType<typeof PassThrough> | null>;
+		stdout: InstanceType<typeof PassThrough>;
+		stderr: InstanceType<typeof PassThrough>;
+		pid: number;
+		kill: () => boolean;
+	};
+	const control = new PassThrough();
+	child.stdout = new PassThrough();
+	child.stderr = new PassThrough();
+	child.stdio = [null, child.stdout, child.stderr, control];
+	child.pid = 99;
+	child.kill = () => true;
+	const spawn = () => {
+		// A child can exit before the parent receives any bytes already written to fd 3.
+		setImmediate(() => {
+			child.emit("exit", exitCode);
+			setImmediate(() => {
+				control.end(lines.map((line) => `${line}\n`).join(""));
+			});
+		});
+		control.once("end", () => child.emit("close", exitCode));
+		return child;
+	};
+	const notes: string[] = [];
+	const originalHelper = process.env.BOUND_LOWBOX_HELPER;
+	process.env.BOUND_LOWBOX_HELPER = process.execPath;
+	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+	Object.defineProperty(process, "platform", { value: "win32" });
+	try {
+		const result = await spawnLowbox(
+			"echo ok",
+			process.cwd(),
+			process.cwd(),
+			shell,
+			sandbox,
+			"stale-authority-test",
+			{
+				spawn: spawn as never,
+				resolveCredentialHosts: async () => new Set<string>(),
+				onStaleAuthority: (description) => notes.push(description),
+			},
+		).then(
+			(value) => ({ ok: true as const, value }),
+			(error: Error) => ({ ok: false as const, error }),
+		);
+		return { result, notes };
+	} finally {
+		if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		if (originalHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
+		else process.env.BOUND_LOWBOX_HELPER = originalHelper;
+	}
+}
+
+it("parses the stale-authority diagnostic as its own code (#779)", () => {
+	expect(parseStaleAuthorityDiagnostic(STALE_LINE)).toMatchObject({
+		code: "LOWBOX_STALE_AUTHORITY_ACTIVE",
+		owner_pid: 111,
+		owner_created: "134420000000000001",
+		owner_status: "alive",
+		watcher_pid: 222,
+		watcher_created: "134420000000000002",
+	});
+	expect(parseStaleAuthorityDiagnostic('{"ok":true,"pid":1}')).toBeNull();
+	expect(parseStaleAuthorityDiagnostic("not json")).toBeNull();
+});
+
+it("does not present rounded legacy FILETIMEs as exact or guess the owner's status", () => {
+	const legacy = STALE_LINE.replace('"owner_status":"alive",', "")
+		.replace('"134420000000000001"', "134420000000000001")
+		.replace('"134420000000000002"', "2");
+	expect(parseStaleAuthorityDiagnostic(legacy)).toMatchObject({
+		owner_status: "unknown",
+		owner_created: null,
+		watcher_created: "2",
+	});
+});
+
+it("accepts readiness buffered on fd 3 after exit and reports journal identities (#779)", async () => {
+	const { result, notes } = await spawnWithControl([STALE_LINE, '{"ok":true,"pid":4242}'], 0);
+	expect(result.ok && result.value.pid).toBe(4242);
+	if (result.ok) {
+		expect(result.value.staleAuthorityNotes).toEqual(notes);
+		expect(await result.value.exited).toBe(0);
+	}
+	expect(notes).toEqual([
+		"LOWBOX_STALE_AUTHORITY_ACTIVE: journal C:\\tmp\\bound-lowbox-Bound.Lowbox.x.authority (recorded owner PID 111, creation 134420000000000001: live sibling session; recorded watcher PID 222, creation 134420000000000002)",
+	]);
+});
+
+it("prefers the buffered native failure to an exit fallback (#779)", async () => {
+	const failure = JSON.stringify({
+		ok: false,
+		code: "LOWBOX_FIXTURE_FAILURE",
+		operation: "spawn",
+		message: "denied",
+	});
+	const dead = STALE_LINE.replace('"owner_status":"alive"', '"owner_status":"dead"');
+	const { result, notes } = await spawnWithControl([dead, failure], 125);
+	expect(result.ok).toBe(false);
+	expect(notes[0]).toContain("recorded owner PID 111, creation 134420000000000001: dead owner");
+	expect(result.ok ? "" : result.error.message).toContain(
+		`LOWBOX_FIXTURE_FAILURE (spawn): denied; ${notes[0]}`,
+	);
+});
+
+it("reports exit with journal context when fd 3 drains without readiness (#779)", async () => {
+	const { result, notes } = await spawnWithControl([STALE_LINE], 125);
+	expect(result.ok).toBe(false);
+	expect(result.ok ? "" : result.error.message).toContain(
+		`native helper exited before readiness (125); ${notes[0]}`,
+	);
 });

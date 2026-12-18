@@ -33,7 +33,7 @@ export function describeReadFailure(err: unknown, displayPath: string): string {
 		case "not_found":
 			return `Error: ${error?.code}: no such file or directory: ${displayPath}`;
 		case "access_denied":
-			return `Error: ${error?.code}: access denied: ${displayPath} exists but this process may not read it (OS permissions or the platform sandbox).`;
+			return `Error: ${error?.code}: access denied: ${displayPath} (OS permissions or the platform sandbox).`;
 		default:
 			return `Error: ${error?.message || String(err)}`;
 	}

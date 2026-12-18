@@ -4,6 +4,7 @@ import { MAX_BASH_ANALYSIS_INPUT_LENGTH } from "../bash-analysis";
 import {
 	analyzePowerShellCommand,
 	checkShellComplexity,
+	MAX_INLINE_INTERPRETER_BODY_LENGTH,
 	MAX_SHELL_SIMPLE_COMMANDS,
 	type ShellComplexityDialect,
 } from "../shell-complexity";
@@ -23,7 +24,7 @@ describe("checkShellComplexity (bash)", () => {
 			"a; b; c",
 			"echo $(date)",
 			'grep -rn "while true; do" src',
-			"cat <<< word",
+			'echo "<<< word"',
 			"",
 		]) {
 			expect(checkShellComplexity(command, "bash")).toEqual({ rejected: false, parsed: true });
@@ -46,7 +47,9 @@ describe("checkShellComplexity (bash)", () => {
 		expect(reasons("f() { :; }", "bash")).toEqual(["a function definition"]);
 	});
 
-	it("rejects heredocs but not herestrings", () => {
+	it("rejects heredocs and Bash here-strings", () => {
+		expect(reasons("cat <<< word", "bash")).toEqual(["a here-string"]);
+		expect(reasons(`bash -c 'cat <<< word'`, "bash")).toEqual(["a here-string inside bash -c"]);
 		expect(reasons("cat <<EOF\nbody\nEOF", "bash")).toEqual(["a heredoc"]);
 		expect(reasons("cat <<-'EOF'\n\tbody\n\tEOF", "bash")).toEqual(["a heredoc"]);
 	});
@@ -202,5 +205,132 @@ describe("checkShellComplexity fail-open", () => {
 		});
 		const lastLine = result.stdout.toString().trim().split("\n").at(-1) ?? "";
 		expect(JSON.parse(lastLine)).toEqual({ rejected: false, parsed: false });
+	});
+});
+
+describe("checkShellComplexity wrapped shells and inline programs (#699)", () => {
+	it("applies the same limits to bash -c, sh -c, and zsh -c scripts", () => {
+		expect(reasons("bash -c 'a; b; c; d'", "bash")).toEqual(["5 simple commands (limit 3)"]);
+		expect(reasons('bash -lc "a | b | c | d"', "bash")).toEqual(["5 simple commands (limit 3)"]);
+		expect(reasons("sh -c 'for x in 1; do a; done'", "bash")).toEqual(["a for loop inside sh -c"]);
+		expect(reasons("/bin/zsh -c 'cat <<EOF\nx\nEOF'", "bash")).toEqual(["a heredoc inside zsh -c"]);
+		expect(checkShellComplexity("bash -c 'a; b'", "bash")).toEqual({
+			rejected: false,
+			parsed: true,
+		});
+	});
+
+	it("applies the same limits to pwsh -Command, Invoke-Expression, and cmd /c", () => {
+		expect(reasons("pwsh -Command 'a; b; c; d'", "powershell")).toEqual([
+			"5 simple commands (limit 3)",
+		]);
+		expect(reasons("Invoke-Expression 'a; b; c; d'", "powershell")).toEqual([
+			"5 simple commands (limit 3)",
+		]);
+		expect(reasons('cmd /c "a & b & c & d"', "cmd")).toEqual(["5 simple commands (limit 3)"]);
+		expect(reasons('cmd /c "a & b & c & d"', "powershell")).toEqual([
+			"5 simple commands (limit 3)",
+		]);
+		expect(reasons("pwsh -Command 'foreach ($x in 1) { a }'", "bash")).toEqual([
+			"a foreach loop inside pwsh -Command",
+		]);
+		expect(checkShellComplexity('cmd /c echo "a & b & c & d"', "cmd")).toEqual({
+			rejected: false,
+			parsed: true,
+		});
+	});
+
+	it("follows nested wrappers and fails open on an unparseable wrapped script", () => {
+		expect(reasons(`bash -c "sh -c 'a; b; c; d'"`, "bash")).toEqual([
+			"6 simple commands (limit 3)",
+		]);
+		expect(checkShellComplexity("bash -c 'if then fi ( a | b | c | d'", "bash")).toEqual({
+			rejected: false,
+			parsed: true,
+		});
+	});
+
+	it("shares the command budget across outer, sibling, and nested scripts", () => {
+		expect(reasons(`a; bash -c 'b; c'`, "bash")).toEqual(["4 simple commands (limit 3)"]);
+		expect(reasons(`bash -c 'a'; sh -c 'b'`, "bash")).toEqual(["4 simple commands (limit 3)"]);
+		expect(reasons(`bash -c "sh -c 'a; b'"`, "bash")).toEqual(["4 simple commands (limit 3)"]);
+		expect(reasons(`bash -c "sh -c 'a'"`, "bash")).toEqual([]);
+		expect(reasons(`pwsh -Command 'a; b'; c`, "powershell")).toEqual([
+			"4 simple commands (limit 3)",
+		]);
+		expect(reasons(`cmd /c "a & b" & c`, "cmd")).toEqual(["4 simple commands (limit 3)"]);
+	});
+
+	it("recognizes quoted literal shell and interpreter executables", () => {
+		expect(reasons(`'/bin/bash' -c 'a; b; c'`, "bash")).toEqual(["4 simple commands (limit 3)"]);
+		expect(reasons(`ba"sh" -c 'a; b; c'`, "bash")).toEqual(["4 simple commands (limit 3)"]);
+		expect(reasons(`& ./pwsh.exe -Command 'a; b; c'`, "powershell")).toEqual([
+			"4 simple commands (limit 3)",
+		]);
+		expect(reasons(`& "C:\\Program Files\\pwsh.exe" -Command 'a; b; c'`, "powershell")).toEqual([
+			"4 simple commands (limit 3)",
+		]);
+		expect(reasons(`"C:\\Windows\\cmd.exe" /c "a & b & c"`, "cmd")).toEqual([
+			"4 simple commands (limit 3)",
+		]);
+		const program = "x".repeat(MAX_INLINE_INTERPRETER_BODY_LENGTH + 1);
+		expect(reasons(`"/bin/node" -e '${program}'`, "bash")).toEqual([
+			"a 401-character inline node -e program (limit 400)",
+		]);
+		expect(reasons(`& 'C:\\Program Files\\node.exe' -e '${program}'`, "powershell")).toEqual([
+			"a 401-character inline node -e program (limit 400)",
+		]);
+		// Do not treat an interpolated executable as a literal basename.
+		expect(reasons(`"$(where)bash" -c 'a; b; c'`, "bash")).toEqual([]);
+		expect(reasons(`& "$prefix\\pwsh.exe" -Command 'a; b; c'`, "powershell")).toEqual([]);
+	});
+
+	it("rejects inline interpreter programs over the length limit and allows short filters", () => {
+		expect(MAX_INLINE_INTERPRETER_BODY_LENGTH).toBe(400);
+		const program = `print(${"1".repeat(MAX_INLINE_INTERPRETER_BODY_LENGTH - 6)})`;
+		expect(program.length).toBe(MAX_INLINE_INTERPRETER_BODY_LENGTH + 1);
+		expect(reasons(`python3 -c '${program}'`, "bash")).toEqual([
+			"a 401-character inline python3 -c program (limit 400)",
+		]);
+		expect(reasons(`node -e '${program}'`, "bash")).toEqual([
+			"a 401-character inline node -e program (limit 400)",
+		]);
+		expect(reasons(`perl -ne '${program}' f`, "bash")).toEqual([
+			"a 401-character inline perl -ne program (limit 400)",
+		]);
+		expect(reasons(`bun -e '${program}'`, "powershell")).toEqual([
+			"a 401-character inline bun -e program (limit 400)",
+		]);
+		for (const command of [
+			"python3 -c 'import json,sys; print(json.load(sys.stdin)[\"x\"])'",
+			"bun -e 'console.log(1)' | head",
+			`python3 -c '${program.slice(1)}'`,
+		]) {
+			expect(checkShellComplexity(command, "bash")).toEqual({ rejected: false, parsed: true });
+		}
+	});
+});
+
+describe("checkShellComplexity constructs (#700)", () => {
+	function constructs(command: string, dialect: ShellComplexityDialect) {
+		const verdict = checkShellComplexity(command, dialect);
+		return verdict.rejected ? verdict.constructs : null;
+	}
+
+	it("names the construct behind a rejection so guidance can be specific", () => {
+		expect(constructs("cat > f <<'EOF'\nx\nEOF", "bash")).toEqual(["file-write"]);
+		expect(constructs("python3 - <<'EOF'\nprint(1)\nEOF", "bash")).toEqual(["interpreter-program"]);
+		expect(constructs("for f in *.ts; do grep x $f; done", "bash")).toEqual(["search", "loop"]);
+		expect(constructs("sed -i s/a/b/ f; a; b; c", "bash")).toEqual(["file-edit"]);
+		expect(constructs("find . -name x | head; ls; ls", "bash")).toEqual(["listing"]);
+		expect(constructs("cat a; head b; tail c; wc d", "bash")).toEqual(["file-read"]);
+		expect(constructs("bash -c 'grep a x; b; c; d'", "bash")).toEqual(["search", "wrapped-shell"]);
+		expect(
+			constructs(
+				"Get-ChildItem | ForEach-Object { Get-Content $_ | Select-String x }",
+				"powershell",
+			),
+		).toEqual(["file-read", "search", "listing"]);
+		expect(constructs("a | b | c | d", "bash")).toEqual([]);
 	});
 });

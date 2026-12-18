@@ -6,23 +6,40 @@ import {
 	queryStructure,
 	type SymbolKindFilter,
 } from "@bound/shared";
+import { fsErrorLabel } from "./fs-errors";
 import { formatProvenance, resolveEffectiveCwd } from "./provenance";
 import type { ResolvedSandboxConfig } from "./sandbox-policy";
-import { collectPaths, readLazily } from "./search";
+import { collectPaths, readLazily, type SearchDiagnostics } from "./search";
 import { TOOL_NAMES, type ToolHandler, type ToolResult } from "./types";
 
 type ScopedArgs = { path?: unknown; paths?: unknown; max_results?: unknown };
+
+/** Denied entries named individually in the footer before collapsing to a count. */
+const DENIED_LIST_CAP = 10;
 
 function errorResult(provenance: ToolResult["content"][number], message: string): ToolResult {
 	return { content: [provenance, { type: "text", text: `Error: ${message}` }], isError: true };
 }
 
-/** Resolve path/paths scopes to relative candidate files, or an error message. */
+interface ScopedFiles {
+	paths: string[];
+	diag: SearchDiagnostics;
+	/** `access denied: <arg>` / `path not found: <arg>` per failed root. */
+	failedRoots: string[];
+	rootCount: number;
+}
+
+/**
+ * Resolve path/paths scopes to relative candidate files, or an error message.
+ * Missing and denied roots, and entries the OS refused during the walk, are
+ * recorded so the result never reads as "no matches" over a tree the tool
+ * never saw (#742).
+ */
 function collectScopedFiles(
 	args: ScopedArgs,
 	effectiveCwd: string,
 	sandbox?: ResolvedSandboxConfig,
-): string[] | string {
+): ScopedFiles | string {
 	if (
 		args.paths !== undefined &&
 		(!Array.isArray(args.paths) || !args.paths.every((p) => typeof p === "string" && p.length > 0))
@@ -47,15 +64,38 @@ function collectScopedFiles(
 			: [effectiveCwd];
 	const seen = new Set<string>();
 	const paths: string[] = [];
-	for (const root of roots) {
+	const diag: SearchDiagnostics = { rootFailures: [], deniedEntries: [] };
+	const failedRoots: string[] = [];
+	roots.forEach((root, index) => {
+		const before = diag.rootFailures.length;
 		// Sorted so hits come back in a stable order across platforms and runs.
-		for (const rel of collectPaths(root, effectiveCwd, sandbox).sort()) {
+		for (const rel of collectPaths(root, effectiveCwd, sandbox, diag).sort()) {
 			if (seen.has(rel)) continue;
 			seen.add(rel);
 			paths.push(rel);
 		}
+		const failure = diag.rootFailures[before];
+		if (failure) {
+			failedRoots.push(
+				`${failure.kind === "other" ? "unreadable" : fsErrorLabel(failure.kind)}: ${rootArgs[index] ?? "."}`,
+			);
+		}
+	});
+	return { paths, diag, failedRoots, rootCount: roots.length };
+}
+
+function diagnosticNotes(scoped: ScopedFiles): string[] {
+	const notes = scoped.failedRoots.map((f) => `Note: ${f}`);
+	const denied = scoped.diag.deniedEntries;
+	if (denied.length > 0) {
+		const n = denied.length;
+		const shown = denied.slice(0, DENIED_LIST_CAP).join(", ");
+		const more = n > DENIED_LIST_CAP ? `, … ${n - DENIED_LIST_CAP} more` : "";
+		notes.push(
+			`Note: skipped ${n} unreadable ${n === 1 ? "entry" : "entries"} (access denied): ${shown}${more}`,
+		);
 	}
-	return paths;
+	return notes;
 }
 
 function createCodeIntelTool(
@@ -69,12 +109,23 @@ function createCodeIntelTool(
 	return async (args, _signal, cwd, context) => {
 		const effectiveCwd = resolveEffectiveCwd(cwd, args.cwd);
 		const provenance = formatProvenance(hostname, effectiveCwd, toolName);
-		const paths = collectScopedFiles(args, effectiveCwd, context?.sandbox);
-		if (typeof paths === "string") return errorResult(provenance, paths);
+		const scoped = collectScopedFiles(args, effectiveCwd, context?.sandbox);
+		if (typeof scoped === "string") return errorResult(provenance, scoped);
+		// #742: every root missing or denied is an error, not an empty result.
+		if (scoped.failedRoots.length > 0 && scoped.failedRoots.length === scoped.rootCount) {
+			return {
+				content: [
+					provenance,
+					{ type: "text", text: scoped.failedRoots.map((f) => `Error: ${f}`).join("\n") },
+				],
+				isError: true,
+			};
+		}
 		try {
-			const result = run(args, readLazily(paths, effectiveCwd));
+			const result = run(args, readLazily(scoped.paths, effectiveCwd, scoped.diag));
 			if (typeof result === "string") return errorResult(provenance, result);
-			return { content: [provenance, { type: "text", text: formatCodeIntelResults(result) }] };
+			const text = [formatCodeIntelResults(result), ...diagnosticNotes(scoped)].join("\n");
+			return { content: [provenance, { type: "text", text }] };
 		} catch (err) {
 			return errorResult(provenance, err instanceof Error ? err.message : String(err));
 		}

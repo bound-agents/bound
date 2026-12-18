@@ -931,14 +931,25 @@ struct AuthorityRecoveryLock {
 	explicit operator bool() const { return acquired; }
 };
 
-bool isProcessIdentityAlive(DWORD pid, ULONGLONG expectedCreationTime) {
-	if (pid == 0) return false;
+enum class ProcessIdentityStatus { Alive, Dead, Unknown };
+
+ProcessIdentityStatus processIdentityStatus(DWORD pid, ULONGLONG expectedCreationTime) {
+	if (pid == 0 || expectedCreationTime == 0) return ProcessIdentityStatus::Unknown;
 	Handle process;
 	process.value = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-	if (!process.value) return false;
+	if (!process.value) {
+		// A nonzero nonexistent PID yields ERROR_INVALID_PARAMETER; access denied is not death.
+		return GetLastError() == ERROR_INVALID_PARAMETER
+			? ProcessIdentityStatus::Dead : ProcessIdentityStatus::Unknown;
+	}
 	ULONGLONG creationTime = 0;
-	return processCreationTime(process.value, creationTime) && creationTime == expectedCreationTime &&
-		WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT;
+	if (!processCreationTime(process.value, creationTime)) return ProcessIdentityStatus::Unknown;
+	if (creationTime != expectedCreationTime) return ProcessIdentityStatus::Dead;
+	switch (WaitForSingleObject(process.value, 0)) {
+	case WAIT_OBJECT_0: return ProcessIdentityStatus::Dead;
+	case WAIT_TIMEOUT: return ProcessIdentityStatus::Alive;
+	default: return ProcessIdentityStatus::Unknown;
+	}
 }
 
 const char* staleAuthorityCode(AuthorityJournalState state) {
@@ -947,13 +958,17 @@ const char* staleAuthorityCode(AuthorityJournalState state) {
 		: "LOWBOX_STALE_AUTHORITY_ACTIVE";
 }
 
-void reportStaleAuthorityDiagnostic(const std::wstring& path, const AuthorityJournal& journal) {
+void reportStaleAuthorityDiagnostic(const std::wstring& path, const AuthorityJournal& journal,
+	ProcessIdentityStatus ownerStatus) {
+	const char* status = ownerStatus == ProcessIdentityStatus::Alive ? "alive" :
+		ownerStatus == ProcessIdentityStatus::Dead ? "dead" : "unknown";
+	// FILETIMEs exceed the exact integer range of a JSON number in JavaScript.
 	writeControl("{\"ok\":false,\"code\":\"" + std::string(staleAuthorityCode(journal.state)) +
 		"\",\"operation\":\"" + jsonEscape(utf8(path)) + "\",\"owner_pid\":" +
-		std::to_string(journal.ownerPid) + ",\"owner_created\":" +
-		std::to_string(journal.ownerCreationTime) + ",\"watcher_pid\":" +
-		std::to_string(journal.watcherPid) + ",\"watcher_created\":" +
-		std::to_string(journal.watcherCreationTime) + "}");
+		std::to_string(journal.ownerPid) + ",\"owner_created\":\"" +
+		std::to_string(journal.ownerCreationTime) + "\",\"owner_status\":\"" + status +
+		"\",\"watcher_pid\":" + std::to_string(journal.watcherPid) + ",\"watcher_created\":\"" +
+		std::to_string(journal.watcherCreationTime) + "\"}");
 }
 
 bool rewriteAuthorityJournal(const std::wstring& path, const AuthorityJournal& parsed,
@@ -1193,11 +1208,14 @@ bool recoverStaleAuthority(const std::wstring& namespaceValue) {
 		if (!recoveryLock) return false;
 		AuthorityJournal journal;
 		if (!readAuthorityJournal(path, journal)) return false;
+		if (journal.state == AuthorityJournalState::Recoverable) {
+			if (!recoverAuthorityJournalLocked(path)) return false;
+			continue;
+		}
+		const auto ownerStatus = processIdentityStatus(journal.ownerPid, journal.ownerCreationTime);
 		if (journal.state == AuthorityJournalState::Transferring && journal.watcherPid == 0 &&
-			journal.watcherCreationTime == 0 &&
-			!isProcessIdentityAlive(journal.ownerPid, journal.ownerCreationTime) &&
-			journal.childPid != 0 && journal.childCreationTime != 0 &&
-			!isProcessIdentityAlive(journal.childPid, journal.childCreationTime)) {
+			journal.watcherCreationTime == 0 && ownerStatus == ProcessIdentityStatus::Dead &&
+			processIdentityStatus(journal.childPid, journal.childCreationTime) == ProcessIdentityStatus::Dead) {
 			// Owner died before any watcher was published, and the child is gone too: nothing can
 			// still hold the authority, so the journal is recoverable.
 			if (!rewriteAuthorityJournal(path, journal, AuthorityJournalState::Recoverable, 0, 0, 0, 0,
@@ -1207,11 +1225,8 @@ bool recoverStaleAuthority(const std::wstring& namespaceValue) {
 			if (!cleanupRecoverableAuthorityLocked(path, recoverable)) return false;
 			continue;
 		}
-		if (journal.state != AuthorityJournalState::Recoverable) {
-			reportStaleAuthorityDiagnostic(path, journal);
-			continue;
-		}
-		if (!recoverAuthorityJournalLocked(path)) return false;
+		// Owner liveness alone never authorizes cleanup of a watcher-owned journal.
+		reportStaleAuthorityDiagnostic(path, journal, ownerStatus);
 	} while (FindNextFileW(search.value, &found));
 	return GetLastError() == ERROR_NO_MORE_FILES;
 }

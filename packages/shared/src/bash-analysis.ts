@@ -12,6 +12,32 @@
 import type Parser from "tree-sitter";
 import { createTreeSitterParser } from "./tree-sitter-grammars.js";
 
+/**
+ * One simple command as the shell complexity guidance sees it (#700): its
+ * name, its arguments with shell quoting removed, and whether its redirects
+ * write a file or feed it a heredoc.
+ */
+export interface ShellCommandFacts {
+	name: string;
+	args: string[];
+	/** Arguments as written, quotes kept (cmd.exe `/c` rejoins these). */
+	rawArgs?: string[];
+	/** An output redirect targets a real file (not `/dev/null`, `NUL`, or a handle). */
+	writesFile: boolean;
+	/** A heredoc or here-string feeds the command's stdin. */
+	heredoc: boolean;
+}
+
+const OUTPUT_REDIRECT = /^\s*(?:\d+|&)?>>?\|?\s*(\S[\s\S]*)$/;
+
+/** True when a redirect's text sends output to a file rather than a handle or the null device. */
+export function redirectWritesFile(text: string): boolean {
+	const match = OUTPUT_REDIRECT.exec(text);
+	if (!match) return false;
+	const target = (match[1] ?? "").trim();
+	return !target.startsWith("&") && target !== "/dev/null" && !/^(nul|\$null)$/i.test(target);
+}
+
 export interface BashCommandAnalysis {
 	/** False when the parser could not run; every count is then zero. */
 	parsed: boolean;
@@ -35,11 +61,15 @@ export interface BashCommandAnalysis {
 	controlFlowTypes: string[];
 	/** Heredoc redirections (`<<EOF`, `<<-EOF`); herestrings are not heredocs. */
 	heredocCount: number;
+	/** Here-string redirections (`<<< word`). */
+	hereStringCount: number;
 	/**
 	 * Deepest nesting of command substitutions (`$( … )` / backticks): 0 with
 	 * none, 1 for `$(a)`, 2 for `$(a $(b))`.
 	 */
 	maxCommandSubstitutionDepth: number;
+	/** Every `command` node in source order, for construct-specific guidance. */
+	commands: ShellCommandFacts[];
 	/** Weighted sum of the counts above; see {@link BASH_COMPLEXITY_WEIGHTS}. */
 	complexityScore: number;
 	/** Input length in UTF-16 code units. */
@@ -110,7 +140,9 @@ function emptyAnalysis(length: number): BashCommandAnalysis {
 		controlFlowCount: 0,
 		controlFlowTypes: [],
 		heredocCount: 0,
+		hereStringCount: 0,
 		maxCommandSubstitutionDepth: 0,
+		commands: [],
 		complexityScore: 0,
 		length,
 	};
@@ -123,6 +155,79 @@ function commandName(node: Parser.SyntaxNode): string | undefined {
 	}
 	// `export`, `local`, `declare`, `unset`, … are the first (anonymous) token.
 	return node.child(0)?.text;
+}
+
+/** Strip one layer of bash quoting from an argument node's text. */
+function unquoteBash(node: Parser.SyntaxNode): string {
+	const text = node.text;
+	if (node.type === "raw_string") return text.slice(1, -1);
+	if (node.type === "string") return text.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+	return text;
+}
+
+/** Resolve only static Bash command words; never expand variables or substitutions. */
+function literalBashName(node: Parser.SyntaxNode): string | undefined {
+	switch (node.type) {
+		case "word":
+			return node.text.replace(/\\(\r?\n|[\s\S])/g, (_, char: string) =>
+				char.endsWith("\n") ? "" : char,
+			);
+		case "raw_string":
+			return unquoteBash(node);
+		case "string":
+			return node.namedChildren.every((child) => child.type === "string_content")
+				? unquoteBash(node)
+				: undefined;
+		case "concatenation": {
+			const parts = node.namedChildren.map(literalBashName);
+			return parts.includes(undefined) ? undefined : parts.join("");
+		}
+		default:
+			return undefined;
+	}
+}
+
+const NON_ARGUMENT_TYPES: ReadonlySet<string> = new Set([
+	"command_name",
+	"variable_assignment",
+	"file_redirect",
+	"heredoc_redirect",
+	"herestring_redirect",
+	"comment",
+]);
+
+function commandFacts(node: Parser.SyntaxNode): ShellCommandFacts {
+	const nameNode = node.childForFieldName("name");
+	const args: string[] = [];
+	const redirects: Parser.SyntaxNode[] = [];
+	for (const child of node.namedChildren) {
+		if (REDIRECTION_TYPES.has(child.type)) redirects.push(child);
+		else if (!NON_ARGUMENT_TYPES.has(child.type) && child.id !== nameNode?.id) {
+			args.push(unquoteBash(child));
+		}
+	}
+	const parent = node.parent;
+	if (parent?.type === "redirected_statement" && parent.childForFieldName("body")?.id === node.id) {
+		for (const child of parent.namedChildren) {
+			if (REDIRECTION_TYPES.has(child.type)) redirects.push(child);
+		}
+	}
+	let writesFile = false;
+	let heredoc = false;
+	while (redirects.length > 0) {
+		const redirect = redirects.pop() as Parser.SyntaxNode;
+		if (redirect.type === "herestring_redirect") heredoc = true;
+		else if (redirect.type === "heredoc_redirect") {
+			heredoc = true;
+			for (const child of redirect.namedChildren) {
+				if (child.type === "file_redirect") redirects.push(child);
+			}
+		} else if (redirect.type === "file_redirect" && redirectWritesFile(redirect.text)) {
+			writesFile = true;
+		}
+	}
+	const name = nameNode?.firstNamedChild;
+	return { name: (name && literalBashName(name)) ?? "", args, writesFile, heredoc };
 }
 
 /** The grammar can wrap a prefix pipeline in a redirect, e.g. `a | b >x | c`. */
@@ -197,7 +302,9 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 	let controlFlowCount = 0;
 	const controlFlowTypes: string[] = [];
 	let heredocCount = 0;
+	let hereStringCount = 0;
 	let maxCommandSubstitutionDepth = 0;
+	const commands: ShellCommandFacts[] = [];
 
 	// Each entry carries the command-substitution depth of its enclosing scope.
 	const pending: Array<[Parser.SyntaxNode, number]> = [[root, 0]];
@@ -213,6 +320,7 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 			const type = node.type;
 			if (COMMAND_TYPES.has(type)) {
 				commandCount++;
+				if (type === "command") commands.push(commandFacts(node));
 				const name = commandName(node);
 				if (name && !seenNames.has(name)) {
 					seenNames.add(name);
@@ -240,6 +348,7 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 			} else if (REDIRECTION_TYPES.has(type)) {
 				redirectionCount++;
 				if (type === "heredoc_redirect") heredocCount++;
+				else if (type === "herestring_redirect") hereStringCount++;
 			} else if (SUBSHELL_TYPES.has(type)) {
 				subshellCount++;
 				if (type === "command_substitution") {
@@ -274,7 +383,9 @@ export function analyzeBashCommand(command: string): BashCommandAnalysis {
 		controlFlowCount,
 		controlFlowTypes,
 		heredocCount,
+		hereStringCount,
 		maxCommandSubstitutionDepth,
+		commands,
 		complexityScore:
 			commandCount * weights.command +
 			pipelineCount * weights.pipeline +

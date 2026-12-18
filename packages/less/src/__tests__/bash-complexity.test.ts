@@ -54,21 +54,57 @@ async function run(command: string, shell: ResolvedShell) {
 }
 
 describe("shell complexity check (#170)", () => {
-	it("rejects a compound bash script without spawning and names the boundless tools", async () => {
+	it("rejects a compound bash script without spawning and names the specific tools", async () => {
 		const { result, text, spawned } = await run("for f in *.ts; do cat $f; done", BASH);
 		expect(result.isError).toBe(true);
 		expect(spawned).toEqual([]);
 		expect(text).toContain("a for loop");
 		expect(text).toContain("not a security boundary");
-		for (const tool of [
-			"boundless_read",
-			"boundless_search",
-			"boundless_edit",
-			"boundless_write",
-			"boundless_processes",
-		]) {
-			expect(text).toContain(tool);
-		}
+		expect(text).toContain("every later shell call in this session");
+		expect(text).toContain("boundless_read");
+		expect(text).toContain("paths[]");
+		expect(text).not.toContain("boundless_processes");
+	});
+
+	it("maps each detected construct to its dedicated tool (#700)", async () => {
+		const write = await run("cat > out.txt <<'EOF'\nbody\nEOF", BASH);
+		expect(write.text).toContain("a heredoc");
+		expect(write.text).toContain("boundless_write");
+		expect(write.text).not.toContain("boundless_search");
+
+		const patch = await run("python3 - <<'EOF'\nopen('f').write('x')\nEOF", BASH);
+		expect(patch.text).toContain("boundless_edit");
+
+		const sed = await run("sed -i s/a/b/ f; a; b; c", BASH);
+		expect(sed.text).toContain("boundless_edit");
+		expect(sed.text).toContain("LINE:HASH");
+
+		const grep = await run("grep -rn x src | sort | uniq | head", BASH);
+		expect(grep.text).toContain("boundless_search");
+		expect(grep.text).not.toContain("boundless_write");
+
+		const wrapped = await run("bash -c 'a; b; c; d'", BASH);
+		expect(wrapped.text).toContain("inside bash -c");
+		expect(wrapped.text).toContain("does not lift the limit");
+
+		const generic = await run("a | b | c | d", BASH);
+		expect(generic.text).toContain("boundless_read / boundless_read_structure");
+	});
+
+	it("counts repeat rejections per tool session (#700)", async () => {
+		const tool = createBashTool("test-host", BASH, DISABLED_SANDBOX);
+		const call = async (command: string) => {
+			const result = await tool({ command }, new AbortController().signal, process.cwd());
+			return result.content.map((block) => ("text" in block ? block.text : "")).join("\n");
+		};
+		const first = await call("a | b | c | d");
+		expect(first).not.toContain("rejection in this session");
+		expect(await call("a | b | c | d")).toContain("2nd rejection in this session");
+		expect(await call("for x in 1; do :; done")).toContain("3rd rejection in this session");
+		const other = createBashTool("test-host", BASH, DISABLED_SANDBOX);
+		const fresh = await other({ command: "a | b | c | d" }, new AbortController().signal, "/");
+		const freshText = fresh.content.map((b) => ("text" in b ? b.text : "")).join("\n");
+		expect(freshText).not.toContain("rejection in this session");
 	});
 
 	it("rejects more than three simple commands in bash", async () => {

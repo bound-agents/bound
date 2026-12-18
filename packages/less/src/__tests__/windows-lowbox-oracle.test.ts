@@ -376,6 +376,83 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		expect(bad.status).not.toBe(0);
 	});
 
+	it("reports live, dead, and unknown journal owners without removing active journals (#779)", async () => {
+		expect(lowboxHelperPath(), LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		// The helper uses GetTempPathW, which checks TMP before TEMP.
+		const temp = process.env.TMP || process.env.TEMP || tmpdir();
+		const cwd = join(temp, `bound-lowbox-authority-${runId}`);
+		const probe = spawnSync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-Command",
+				`$ErrorActionPreference = 'Stop'; $live = Get-Process -Id ${process.pid}; $self = Get-Process -Id $PID; "$($live.StartTime.ToFileTimeUtc())|$PID|$($self.StartTime.ToFileTimeUtc())"`,
+			],
+			{ encoding: "utf8", windowsHide: true, timeout: 20_000 },
+		);
+		expect(probe.status, probe.stderr).toBe(0);
+		const [liveCreated, deadPid, deadCreated] = probe.stdout.trim().split("|") as [
+			string,
+			string,
+			string,
+		];
+		for (const value of [liveCreated, deadPid, deadCreated]) expect(value).toMatch(/^[1-9]\d*$/);
+		const cases = [
+			{ name: "live", pid: process.pid, created: liveCreated, reason: "live sibling session" },
+			{ name: "dead", pid: deadPid, created: deadCreated, reason: "dead owner" },
+			{
+				name: "reused",
+				pid: process.pid,
+				created: (BigInt(liveCreated) + 1n).toString(),
+				reason: "dead owner",
+			},
+			{ name: "unknown", pid: process.pid, created: "0", reason: "owner liveness unknown" },
+		];
+		// No AppContainer profile or ACL grants belong to these synthetic active records.
+		const journals = cases.map(({ name, pid, created }) => {
+			const profile = `Bound.Lowbox.${runId}.${name}`;
+			return {
+				path: join(temp, `bound-lowbox-${runId}-${profile}.authority`),
+				text: `bound-lowbox-authority-v1\nactive\n${pid}\n${created}\n${process.pid}\n${liveCreated}\n0\n0\nunproven\n${profile}\n`,
+			};
+		});
+		mkdirSync(cwd, { recursive: true });
+		try {
+			for (const { path, text } of journals) writeFileSync(path, text);
+			const warnings: string[] = [];
+			const tool = createBashTool(
+				"windows-latest",
+				resolveShell(undefined),
+				resolveSandboxConfig({ network: "blocked", onUnavailable: "error" }, cwd),
+				{
+					info() {},
+					warn(event, fields) {
+						if (event === "lowbox_stale_authority") warnings.push(String(fields?.description));
+					},
+				},
+				runId,
+			);
+			const result = await tool(
+				{ command: "Write-Output AUTHORITY_OK", timeout: 60_000 },
+				new AbortController().signal,
+				cwd,
+			);
+			const text = result.content.map((item) => ("text" in item ? item.text : "")).join("\n");
+			expect(text).toMatch(/Exit code: 0\nstdout:\nAUTHORITY_OK\r?\n/);
+			expect(warnings).toHaveLength(cases.length);
+			for (const { pid, created, reason } of cases) {
+				const diagnostic = `recorded owner PID ${pid}, creation ${created}: ${reason}; recorded watcher PID ${process.pid}, creation ${liveCreated}`;
+				expect(text).toContain(diagnostic);
+				expect(warnings.some((warning) => warning.includes(diagnostic))).toBe(true);
+			}
+			for (const journal of journals) expect(readFileSync(journal.path, "utf8")).toBe(journal.text);
+		} finally {
+			for (const { path } of journals) rmSync(path, { force: true });
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
 	it("reports invalid arguments on the control pipe once --control-handle parsed", async () => {
 		const helper = lowboxHelperPath();
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();

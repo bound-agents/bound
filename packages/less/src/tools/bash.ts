@@ -6,6 +6,7 @@ import {
 	buildOffloadMessage,
 	checkShellComplexity,
 	MAX_SHELL_SIMPLE_COMMANDS,
+	type ShellComplexityConstruct,
 	type ShellComplexityDialect,
 	TOOL_RESULT_OFFLOAD_THRESHOLD,
 } from "@bound/shared";
@@ -36,19 +37,66 @@ function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | nu
 	return null;
 }
 
+/** Dedicated-tool guidance per detected construct (#700), in report order. */
+const CONSTRUCT_GUIDANCE: Record<ShellComplexityConstruct, string> = {
+	"file-write": "Write whole files with boundless_write, not `cat > file`, `tee`, or a heredoc.",
+	"file-edit":
+		"Change existing files with boundless_edit (LINE:HASH anchors from boundless_read), not `sed -i` or `perl -i`.",
+	"interpreter-program":
+		"Patch files with boundless_edit or write them with boundless_write, not an inline or heredoc interpreter script.",
+	"file-read": "Read files with boundless_read; paths[] reads several in one call.",
+	search:
+		"Search contents with boundless_search (paths[] + cwd), or boundless_find_symbol / boundless_ast_query for code.",
+	listing:
+		"Find files with boundless_search scoped by path, or run one listing command per shell call.",
+	loop: "Replace a loop over files with one dedicated-tool call per file, or one call with paths[].",
+	"wrapped-shell":
+		"Wrapping the script in bash -c, pwsh -Command, Invoke-Expression, or cmd /c does not lift the limit.",
+};
+
+const GENERIC_GUIDANCE =
+	"Use the dedicated tools instead: boundless_read / boundless_read_structure to read files, boundless_search / boundless_find_symbol / boundless_ast_query to search code, boundless_edit / boundless_write / boundless_copy to change files, and boundless_processes to inspect processes. Otherwise split the work into several short shell calls.";
+
+function ordinal(n: number): string {
+	const mod100 = n % 100;
+	if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+	return `${n}${["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
+}
+
+/** Mutable per-tool-session count of complexity rejections (#700). */
+interface ComplexityRejectionCounter {
+	count: number;
+}
+
 /**
  * Blocked guard verdict for a command that fails the complexity check (#170),
  * in the shared tool-guard format (#581). Tool-use pressure toward the
- * dedicated tools, not a security boundary.
+ * dedicated tools, not a security boundary. The text states the rule as a
+ * standing limit, names the tool for each detected construct, and counts
+ * repeat hits so the model sees a pattern rather than a one-off (#700).
  */
-function formatComplexityRejection(toolName: string, reasons: readonly string[]): string {
+function formatComplexityRejection(
+	toolName: string,
+	reasons: readonly string[],
+	constructs: readonly ShellComplexityConstruct[] = [],
+	rejectionNumber = 1,
+): string {
+	const repeat =
+		rejectionNumber > 1 ? ` (${ordinal(rejectionNumber)} rejection in this session)` : "";
+	const guidance =
+		constructs.length > 0
+			? [
+					...constructs.map((construct) => CONSTRUCT_GUIDANCE[construct]),
+					"Otherwise split the work into several short shell calls.",
+				].join("\n")
+			: GENERIC_GUIDANCE;
 	return formatToolGuard({
 		guard: "shell-complexity",
 		action: "blocked",
-		summary: `${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.`,
+		summary: `${toolName} rejected this command as too complex: it contains ${reasons.join(", ")}.${repeat}`,
 		detail: [
-			`Each call may run at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, or nested command substitution. This is tool-use guidance, not a security boundary.`,
-			"Use the dedicated tools instead: boundless_read / boundless_read_structure to read files, boundless_search / boundless_find_symbol / boundless_ast_query to search code, boundless_edit / boundless_write / boundless_copy to change files, and boundless_processes to inspect processes. Otherwise split the work into several short shell calls.",
+			`This limit applies to every later shell call in this session, not only this one: at most ${MAX_SHELL_SIMPLE_COMMANDS} simple commands per call, with no loops, conditionals, case/switch, function definitions, heredocs/here-strings, nested command substitution, or long inline interpreter programs, including inside bash -c / pwsh -Command / cmd /c. This is tool-use guidance, not a security boundary.`,
+			guidance,
 		],
 	});
 }
@@ -110,10 +158,29 @@ async function trySandboxedViaLowbox(
 	sandbox: ResolvedSandboxConfig,
 	logger?: BashEventLogger,
 	testNamespace?: string,
-): Promise<SandboxSpawnResult | { unavailable: string }> {
+): Promise<{ proc: SandboxSpawnResult; note?: string } | { unavailable: string }> {
 	if (process.platform !== "win32") return { unavailable: "not win32" };
 	try {
-		const proc = await spawnLowbox(command, cwd, policyCwd, shell, sandbox, testNamespace);
+		const proc = await spawnLowbox(command, cwd, policyCwd, shell, sandbox, testNamespace, {
+			// #779: record another session's unreclaimable authority journal in the client log.
+			onStaleAuthority: (description, diagnostic) => {
+				if (!logger) {
+					console.error(`[boundless] lowbox: ${description}`);
+					return;
+				}
+				logger.warn("lowbox_stale_authority", {
+					cwd,
+					code: diagnostic.code,
+					journal: diagnostic.operation,
+					ownerPid: diagnostic.owner_pid,
+					ownerCreated: diagnostic.owner_created,
+					ownerStatus: diagnostic.owner_status,
+					watcherPid: diagnostic.watcher_pid,
+					watcherCreated: diagnostic.watcher_created,
+					description,
+				});
+			},
+		});
 		logger?.info("sandbox_spawn", {
 			cwd,
 			pid: proc.pid,
@@ -121,7 +188,12 @@ async function trySandboxedViaLowbox(
 			writableExtras: sandbox.writablePaths.length,
 			backend: "appcontainer_lowbox",
 		});
-		return proc;
+		return {
+			proc,
+			note: proc.staleAuthorityNotes.length
+				? proc.staleAuthorityNotes.map((note) => `[sandbox] ${note}`).join("\n")
+				: undefined,
+		};
 	} catch (err) {
 		logger?.warn("lowbox_unavailable", {
 			cwd,
@@ -159,7 +231,7 @@ async function spawnForBash(
 			logger,
 			testNamespace,
 		);
-		if (!("unavailable" in lowbox)) return { proc: lowbox };
+		if (!("unavailable" in lowbox)) return lowbox;
 		if (sandbox.onUnavailable === "passthrough") {
 			logger?.warn("sandbox_passthrough", {
 				cwd,
@@ -294,6 +366,8 @@ export interface BashToolWithStreamingOptions {
 	 * `false` skips the check so sandbox oracles can drive multi-statement scripts.
 	 */
 	checkComplexity?: typeof checkShellComplexity | false;
+	/** Per-session rejection count; {@link createBashTool} owns one per tool instance. */
+	rejectionCounter?: ComplexityRejectionCounter;
 }
 
 /**
@@ -314,6 +388,7 @@ export function createBashTool(
 	processTracker?: SessionProcessTracker,
 	testOptions: CreateBashToolTestOptions = {},
 ): ToolHandler {
+	const rejectionCounter: ComplexityRejectionCounter = { count: 0 };
 	return (args, signal, cwd, context) => {
 		return bashToolWithStreaming(args, signal, cwd, {
 			hostname,
@@ -323,6 +398,7 @@ export function createBashTool(
 			testNamespace,
 			processTracker,
 			checkComplexity: testOptions.checkComplexity,
+			rejectionCounter,
 		});
 	};
 }
@@ -341,6 +417,7 @@ export async function bashToolWithStreaming(
 		spawn = spawnForBash,
 		processTracker,
 		checkComplexity = checkShellComplexity,
+		rejectionCounter,
 	}: BashToolWithStreamingOptions = {},
 ): Promise<ToolResult> {
 	const {
@@ -397,11 +474,25 @@ export async function bashToolWithStreaming(
 			});
 		}
 		if (verdict?.rejected) {
-			logger?.info("shell_complexity_rejected", { tool: shell.toolName, reasons: verdict.reasons });
+			const rejectionNumber = rejectionCounter ? ++rejectionCounter.count : 1;
+			logger?.info("shell_complexity_rejected", {
+				tool: shell.toolName,
+				reasons: verdict.reasons,
+				constructs: verdict.constructs,
+				rejectionNumber,
+			});
 			return {
 				content: [
 					provenance,
-					{ type: "text", text: formatComplexityRejection(shell.toolName, verdict.reasons) },
+					{
+						type: "text",
+						text: formatComplexityRejection(
+							shell.toolName,
+							verdict.reasons,
+							verdict.constructs ?? [],
+							rejectionNumber,
+						),
+					},
 				],
 				isError: true,
 			};

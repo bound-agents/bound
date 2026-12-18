@@ -100,6 +100,7 @@ test("simple commands joined by operators count exactly, whatever their quoted a
 					hasSyntaxError: false,
 					commandCount: commands.length,
 					controlFlowTypes: [],
+					commands: expect.any(Array),
 				});
 			},
 		),

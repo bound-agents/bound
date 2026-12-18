@@ -65,7 +65,9 @@ test("shell punctuation quoted as arguments does not change the script's structu
 				controlFlowCount: 0,
 				controlFlowTypes: [],
 				heredocCount: 0,
+				hereStringCount: 0,
 				maxCommandSubstitutionDepth: 0,
+				commands: expect.any(Array),
 				complexityScore: names.length + 2 * depths.length + redirects,
 			});
 		}),
