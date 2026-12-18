@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "bun:test";
 import { prewarmHighlighter } from "@bound/shared/syntax";
 import React from "react";
+import { SCROLLBAR_THUMB } from "../tui/util/fullscreen";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "../tui/util/ink-render-options";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
-import { mountTerminal, tick } from "./ink-terminal-harness";
+import { frameLines, mountTerminal, tick } from "./ink-terminal-harness";
 import { messageFixture as msg } from "./tui-message-fixtures";
 
 /**
@@ -61,6 +62,31 @@ function props(): ChatViewProps {
 	};
 }
 
+/** Wait for the scrolled transcript and a subsequent live tool spinner write. */
+async function waitForLiveViewport(stdout: ReturnType<typeof mountTerminal>["stdout"]) {
+	const deadline = performance.now() + 10_000;
+	let nextWrite = 0;
+	let tailPainted = false;
+	while (performance.now() < deadline) {
+		for (; nextWrite < stdout.writes.length; nextWrite++) {
+			const lines = frameLines(stdout.writes[nextWrite]);
+			if (
+				tailPainted &&
+				lines.some(
+					(line) => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] \d+s bash\b/.test(line) && line.endsWith(SCROLLBAR_THUMB),
+				)
+			) {
+				return;
+			}
+			// The first transcript paint can use the full width. Wait for a
+			// subsequent tool spinner write with the scrollbar beside it.
+			tailPainted ||= lines.some((line) => line.startsWith("line 3"));
+		}
+		await tick(20);
+	}
+	throw new Error("Timed out waiting for the scrolled transcript and live tool spinner to paint");
+}
+
 /** Bytes Ink writes per frame once the view has settled. */
 async function bytesPerFrame(incrementalRendering: boolean) {
 	const t = mountTerminal(React.createElement(ChatView, props()), {
@@ -70,7 +96,7 @@ async function bytesPerFrame(incrementalRendering: boolean) {
 		inkOptions: { interactive: true, incrementalRendering },
 	});
 	try {
-		await tick(600);
+		await waitForLiveViewport(t.stdout);
 		const start = t.stdout.writes.length;
 		const cpu0 = process.cpuUsage();
 		await tick(1_000);
@@ -93,11 +119,8 @@ describe("live region redraw cost (#693)", () => {
 	});
 
 	it("a spinner tick rewrites the changed rows, not the whole live region", async () => {
-		// The shiki singleton loads lazily (#668) and its landing recolors the
-		// `bun test` args row and stdout block, a one-shot near-full-region write.
-		// Cold, the load is kicked off by the first mount and can finish inside a
-		// later measurement window on a slow runner (#794). Load it up front so
-		// both windows count spinner-tick frames only.
+		// Shiki's lazy startup recolors the live tool row (#794). Warm it
+		// before either mount so it cannot repaint during the sample.
 		await prewarmHighlighter();
 		const full = await bytesPerFrame(false);
 		const incremental = await bytesPerFrame(true);
