@@ -16,18 +16,39 @@ import { HighlightedCodeBlock } from ${JSON.stringify(COMPONENT)};
 const ESC = String.fromCharCode(27);
 const out = {};
 out.coldAtStart = getHighlighterSync() === null;
+let first;
+let paintedColor;
+const firstPaint = new Promise((resolve) => { first = resolve; });
+const coloredPaint = new Promise((resolve) => { paintedColor = resolve; });
 const app = render(React.createElement(HighlightedCodeBlock, { code: "const x = 1;", lang: "typescript" }));
-const first = app.lastFrame() ?? "";
-out.firstText = first.includes("const x = 1;");
-out.firstUncolored = !first.includes(ESC + "[38;");
-const deadline = Date.now() + 20000;
-while (!(app.lastFrame() ?? "").includes(ESC + "[38;") && Date.now() < deadline) {
-	await new Promise((r) => setTimeout(r, 25));
+let sawFirst = false;
+const observe = (frame) => {
+	if (!sawFirst) {
+		sawFirst = true;
+		first(frame);
+	}
+	if (frame.includes(ESC + "[38;")) paintedColor(frame);
+};
+const write = app.stdout.write;
+app.stdout.write = (frame) => {
+	write(frame);
+	observe(frame);
+};
+for (const frame of app.frames) observe(frame);
+let timer;
+const deadline = new Promise((_, reject) => {
+	timer = setTimeout(() => reject(new Error("No cold frame and highlighted repaint within 20s")), 20000);
+});
+try {
+	const [initial, repainted] = await Promise.race([Promise.all([firstPaint, coloredPaint]), deadline]);
+	out.firstText = initial.includes("const x = 1;");
+	out.firstUncolored = !initial.includes(ESC + "[38;");
+	out.repaintedColored = repainted.includes(ESC + "[38;");
+} finally {
+	clearTimeout(timer);
+	app.unmount();
 }
-out.repaintedColored = (app.lastFrame() ?? "").includes(ESC + "[38;");
-app.unmount();
 console.log(JSON.stringify(out));
-process.exit(0);
 `;
 
 describe("lazy highlighter repaint (#668)", () => {
@@ -35,6 +56,7 @@ describe("lazy highlighter repaint (#668)", () => {
 		const proc = Bun.spawn([process.execPath, "-e", PROBE], {
 			cwd: LESS_ROOT,
 			env: { ...process.env, FORCE_COLOR: "3" },
+			signal: AbortSignal.timeout(25_000),
 			stdout: "pipe",
 			stderr: "pipe",
 		});

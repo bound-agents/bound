@@ -363,11 +363,10 @@ describe("runMcpLogin — daemon-backed claim flow", () => {
 		).rejects.toThrow("did not return an authorize URL");
 	});
 
-	it("falls back to the real best-effort browser opener when openBrowser is not injected", async () => {
-		// No openBrowser injected: the success path calls the module-internal
-		// openInBrowser(), which spawns the platform opener detached + unref'd with
-		// stdio ignored and swallows any spawn error. The claim must still resolve
-		// without throwing regardless of whether a browser exists in the sandbox.
+	it("uses the default opener path without launching a browser", async () => {
+		// This path calls the real openInBrowser; do not rely on root test preload.
+		const saved = process.env.BOUND_NO_BROWSER;
+		process.env.BOUND_NO_BROWSER = "1";
 		const fetchImpl = (async (input: RequestInfo | URL) => {
 			const url = typeof input === "string" ? input : input.toString();
 			if (url.endsWith("/api/status")) return new Response("{}", { status: 200 });
@@ -377,59 +376,72 @@ describe("runMcpLogin — daemon-backed claim flow", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		await expect(
-			runMcpLogin({ mcp: "ghserver", daemonUrl: "http://daemon.test", fetchImpl }),
-		).resolves.toBeUndefined();
+		try {
+			await expect(
+				runMcpLogin({ mcp: "ghserver", daemonUrl: "http://daemon.test", fetchImpl }),
+			).resolves.toBeUndefined();
+		} finally {
+			restoreNoBrowser(saved);
+		}
 	});
 });
 
+function restoreNoBrowser(value: string | undefined) {
+	if (value === undefined) delete process.env.BOUND_NO_BROWSER;
+	else process.env.BOUND_NO_BROWSER = value;
+}
+
 describe("openInBrowser", () => {
-	it("does nothing when BOUND_NO_BROWSER=1 (the test preload sets it)", () => {
+	let saved: string | undefined;
+	beforeEach(() => {
+		saved = process.env.BOUND_NO_BROWSER;
+		process.env.BOUND_NO_BROWSER = "1";
+	});
+	afterEach(() => restoreNoBrowser(saved));
+
+	it("does nothing when BOUND_NO_BROWSER=1", () => {
 		expect(process.env.BOUND_NO_BROWSER).toBe("1");
 		const calls: string[] = [];
 		const fakeSpawn = ((cmd: string) => {
 			calls.push(cmd);
 			throw new Error("must not spawn");
 		}) as unknown as typeof import("node:child_process").spawn;
+		// Exercise the same opener after a launch-enabled invocation: the gate
+		// must read the current flag, not cache the preceding call's decision.
+		process.env.BOUND_NO_BROWSER = "0";
+		openInBrowser("https://idp.example/authz", fakeSpawn);
+		expect(calls).toHaveLength(1);
+		calls.length = 0;
+		process.env.BOUND_NO_BROWSER = "1";
 		openInBrowser("https://idp.example/authz", fakeSpawn);
 		expect(calls).toEqual([]);
 	});
 
 	it("spawns the platform opener detached when allowed", () => {
-		const saved = process.env.BOUND_NO_BROWSER;
 		process.env.BOUND_NO_BROWSER = "0";
-		try {
-			const calls: Array<{ cmd: string; args: string[] }> = [];
-			const fakeSpawn = ((cmd: string, args: string[]) => {
-				calls.push({ cmd, args });
-				return { on() {}, unref() {} };
-			}) as unknown as typeof import("node:child_process").spawn;
-			openInBrowser("https://idp.example/authz", fakeSpawn);
-			expect(calls).toHaveLength(1);
-			expect(calls[0]?.args).toContain("https://idp.example/authz");
-		} finally {
-			process.env.BOUND_NO_BROWSER = saved;
-		}
+		const calls: Array<{ cmd: string; args: string[] }> = [];
+		const fakeSpawn = ((cmd: string, args: string[]) => {
+			calls.push({ cmd, args });
+			return { on() {}, unref() {} };
+		}) as unknown as typeof import("node:child_process").spawn;
+		openInBrowser("https://idp.example/authz", fakeSpawn);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.args).toContain("https://idp.example/authz");
 	});
 
 	it("swallows an async spawn error from the opener", () => {
-		const saved = process.env.BOUND_NO_BROWSER;
 		process.env.BOUND_NO_BROWSER = "0";
-		try {
-			let unrefed = false;
-			const fakeSpawn = (() => ({
-				on(event: string, handler: (error: Error) => void) {
-					if (event === "error") handler(new Error("ENOENT: xdg-open"));
-				},
-				unref() {
-					unrefed = true;
-				},
-			})) as unknown as typeof import("node:child_process").spawn;
-			expect(() => openInBrowser("https://idp.example/authz", fakeSpawn)).not.toThrow();
-			expect(unrefed).toBe(true);
-		} finally {
-			process.env.BOUND_NO_BROWSER = saved;
-		}
+		let unrefed = false;
+		const fakeSpawn = (() => ({
+			on(event: string, handler: (error: Error) => void) {
+				if (event === "error") handler(new Error("ENOENT: xdg-open"));
+			},
+			unref() {
+				unrefed = true;
+			},
+		})) as unknown as typeof import("node:child_process").spawn;
+		expect(() => openInBrowser("https://idp.example/authz", fakeSpawn)).not.toThrow();
+		expect(unrefed).toBe(true);
 	});
 });
 

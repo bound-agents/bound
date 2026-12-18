@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomUUID } from "node:crypto";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { HLC_ZERO, SYSTEM_TASK_OWNER } from "@bound/shared";
@@ -21,7 +20,9 @@ describe("shouldDispatchHere under an asymmetric outbound sync stall (#592)", ()
 	let db: Database;
 	const localSite = "local-site";
 	const nextRunAt = "2026-12-11T12:00:00.000Z";
-	let remoteSite: string;
+	// This firing ranks remote-0 ahead of local-site. Each test gets a fresh DB.
+	const taskId = "00000000-0000-4000-8000-000000000592";
+	const remoteSite = "remote-0";
 
 	function registerHost(siteId: string, hostName: string): void {
 		const now = new Date().toISOString();
@@ -89,20 +90,6 @@ describe("shouldDispatchHere under an asymmetric outbound sync stall (#592)", ()
 		return row.hlc;
 	}
 
-	/** Pick a remote site id that wins the rendezvous for this firing. */
-	function remoteWinnerFor(taskId: string): string {
-		const key = computeFiringKey(taskId, nextRunAt) as string;
-		for (let i = 0; i < 1000; i++) {
-			const candidate = `remote-${i}`;
-			const winner = selectFiringHost(key, [
-				{ siteId: localSite, hostName: "local" },
-				{ siteId: candidate, hostName: "remote" },
-			]);
-			if (winner === candidate) return candidate;
-		}
-		throw new Error("no remote winner found");
-	}
-
 	beforeEach(() => {
 		db = createDatabase(":memory:");
 		applySchema(db);
@@ -113,8 +100,13 @@ describe("shouldDispatchHere under an asymmetric outbound sync stall (#592)", ()
 	});
 
 	function setup(): Task {
-		const taskId = randomUUID();
-		remoteSite = remoteWinnerFor(taskId);
+		const key = computeFiringKey(taskId, nextRunAt) as string;
+		expect(
+			selectFiringHost(key, [
+				{ siteId: localSite, hostName: "local" },
+				{ siteId: remoteSite, hostName: "remote" },
+			]),
+		).toBe(remoteSite);
 		registerHost(localSite, "local");
 		registerHost(remoteSite, "remote"); // fresh inbound heartbeat
 		return createLocalTask(taskId);
@@ -151,12 +143,8 @@ describe("shouldDispatchHere under an asymmetric outbound sync stall (#592)", ()
 	});
 
 	it("defers to the remote winner when the task row was authored by a peer", () => {
-		const taskId = randomUUID();
-		remoteSite = remoteWinnerFor(taskId);
-		registerHost(localSite, "local");
-		registerHost(remoteSite, "remote");
+		const task = setup();
 		// Row arrived from the peer: its change_log entry carries the peer's site id.
-		const task = createLocalTask(taskId);
 		db.run("UPDATE change_log SET site_id = ? WHERE row_id = ?", [remoteSite, taskId]);
 		setPeerConfirmed(remoteSite, HLC_ZERO);
 

@@ -79,10 +79,12 @@ describe("fullscreen frame stays painted (#780)", () => {
 			for (; seen < t.stdout.writes.length; seen++) vt.write(t.stdout.writes[seen]);
 			return vt.lines().join("\n");
 		};
-		const missing = (text: string) =>
-			[THREAD, "/help", "Ctrl-C", ...words("A"), ...words("B")].filter(
-				(w) => !new RegExp(`(^|\\s)${w.replace(/[/-]/g, "\\$&")}(\\s|$)`, "m").test(text),
+		const missing = (text: string) => {
+			const tokens = new Set(text.split(/\s+/));
+			return [THREAD, "/help", "Ctrl-C", ...words("A"), ...words("B")].filter(
+				(word) => !tokens.has(word),
 			);
+		};
 		try {
 			await tick(800);
 			const frames: Array<[string, string[]]> = [["settled", missing(screen())]];

@@ -108,7 +108,7 @@ describe("target badges (#627)", () => {
 			}),
 			{ toolName: "boundless_bash", toolInput: { command: "echo hi" }, localHostName: "laptop" },
 		);
-		await tick();
+		await expectFrame(lastFrame, "[sat-west] bash");
 		const out = plain(lastFrame());
 		expect(out).toContain("[sat-west] bash");
 		expect(out).not.toContain("[remote]");
@@ -124,7 +124,7 @@ describe("bms_edit / bms_write parity (#624)", () => {
 				edits: [{ start: "3:abcd", end: "4:ef01", content: "const a = 1;\nconst b = 2;" }],
 			}),
 		);
-		await tick();
+		await expectFrame(lastFrame, "+ const b = 2;");
 		const out = plain(lastFrame());
 		expect(out).toContain("[bms] edit");
 		expect(out).toContain("/home/user/app.ts");
@@ -139,7 +139,7 @@ describe("bms_edit / bms_write parity (#624)", () => {
 		const { lastFrame } = renderBlock(
 			toolCall("bms_write", { path: "/home/user/notes.md", content: "# Title\nbody\nend" }),
 		);
-		await tick();
+		await expectFrame(lastFrame, "+ end");
 		const out = plain(lastFrame());
 		expect(out).toContain("[bms] write");
 		expect(out).toContain("· 3 lines");
@@ -155,7 +155,7 @@ describe("bms_edit / bms_write parity (#624)", () => {
 				edits: [{ start: "1:aaaa", end: "2:bbbb", content: "x" }],
 			},
 		});
-		await tick();
+		await expectFrame(lastFrame, "+1 −~2");
 		const out = plain(lastFrame());
 		expect(out).toContain("[bms] edit");
 		expect(out).toContain("+1 −~2");
@@ -190,7 +190,7 @@ describe("formatted tool parameters (#624, #464 parity)", () => {
 
 	it("renders multi-argument calls as key/value rows under the call header", async () => {
 		const { lastFrame } = renderBlock(toolCall("memory", { action: "search", key: "bound:issue" }));
-		await tick();
+		await expectFrame(lastFrame, "bound:issue");
 		const out = plain(lastFrame());
 		expect(out).toContain("⏵ memory");
 		expect(out).toMatch(/action\s+search/);
@@ -229,7 +229,7 @@ describe("query TSV tables (#624)", () => {
 			msg({ id: "r", role: "tool_result", content: `id\tname\n${rows}` }),
 			{ toolName: "query", toolInput: { sql: "SELECT id, name FROM t" } },
 		);
-		await tick();
+		await expectFrame(lastFrame, "… 3 more rows");
 		const out = plain(lastFrame());
 		expect(out).toContain("11 rows · 2 columns · inspect");
 		expect(out).toMatch(/0\s+name-0/);
@@ -243,7 +243,7 @@ describe("query TSV tables (#624)", () => {
 			msg({ id: "r", role: "tool_result", content: `id\tname\n${rows}` }),
 			{ toolName: "query", toolInput: { sql: "SELECT 1" }, untruncated: true },
 		);
-		await tick();
+		await expectFrame(lastFrame, "name-10");
 		const out = plain(lastFrame());
 		expect(out).toContain("name-10");
 		expect(out).not.toContain("inspect");
@@ -388,7 +388,7 @@ describe("structured built-in results (#624)", () => {
 			}),
 			{ toolName: "memory", toolInput: { action: "search", key: "bound" } },
 		);
-		await tick();
+		await expectFrame(lastFrame, "the value");
 		const out = plain(lastFrame());
 		expect(out).toContain("✓ memory · 1 memory");
 		expect(out).toContain("bound:key · agent · mod 2026-12-01");
@@ -440,7 +440,8 @@ describe("inspectable results (#625)", () => {
 			toolName: "boundless_bash",
 			toolInput: { command: "make" },
 		});
-		await tick();
+		await expectFrame(clipped.lastFrame, "more lines · inspect");
+		await expectFrame(offloaded.lastFrame, "output offloaded · 2,048 chars · inspect");
 		expect(plain(clipped.lastFrame())).toMatch(/… \d+ more lines · inspect/);
 		expect(plain(offloaded.lastFrame())).toContain("output offloaded · 2,048 chars · inspect");
 	});
@@ -497,19 +498,18 @@ describe("inspectable results (#625)", () => {
 				loadOffload: async () => ({ status: "missing", reason: "unused" }),
 			}),
 		);
-		await tick(20);
+		await expectFrame(lastFrame, "line 0");
 		const first = plain(lastFrame());
 		expect(first).toContain("github · full output");
 		expect(first).toContain("line 0");
 		expect(first).not.toContain("line 49");
 		stdin.write("G");
-		await tick(20);
-		expect(plain(lastFrame())).toContain("line 49");
+		await expectFrame(lastFrame, "line 49");
 		stdin.write("g");
-		await tick(20);
-		expect(plain(lastFrame())).toContain("line 0");
+		await expectFrame(lastFrame, "line 0");
 		stdin.write("\u001B");
-		await tick(40);
+		const deadline = performance.now() + 2000;
+		while (closed === 0 && performance.now() < deadline) await tick(5);
 		expect(closed).toBeGreaterThan(0);
 	});
 
@@ -591,7 +591,7 @@ describe("inspectable results (#625)", () => {
 				loadOffload: async () => ({ status: "missing", reason: "offload file was pruned" }),
 			}),
 		);
-		await tick(20);
+		await expectFrame(lastFrame, "Offloaded output unavailable: offload file was pruned.");
 		const out = plain(lastFrame());
 		expect(out).toContain("Offloaded output unavailable: offload file was pruned.");
 		expect(out).toContain("→ /gone.txt");
@@ -656,7 +656,7 @@ describe("image-read previews and multi-image layout (#627)", () => {
 			toolInput: { file_path: "/x/shot.png" },
 			filePath: "/x/shot.png",
 		});
-		await tick();
+		await expectFrame(lastFrame, "[2/2] shot-1.png loading…");
 		const out = plain(lastFrame());
 		expect(out).toContain("[1/2] shot-0.png loading…");
 		expect(out).toContain("[2/2] shot-1.png loading…");
@@ -673,7 +673,7 @@ describe("image-read previews and multi-image layout (#627)", () => {
 			filePath: "/x/shot.png",
 			terminalColumns: 30,
 		});
-		await tick();
+		await expectFrame(lastFrame, "[2/2]");
 		const out = plain(lastFrame());
 		const row = out.split("\n").find((l) => l.includes("[1/2]"));
 		expect(row).toBeDefined();

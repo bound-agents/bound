@@ -21,10 +21,10 @@ import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
-import { TypedEventEmitter } from "@bound/shared";
+import { type Task, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { computeQuiescenceMultiplier, formatIdleDuration, Scheduler } from "../scheduler";
-import { ownFixtureTasksAsSystem } from "./helpers";
+import { ownFixtureTasksAsSystem, waitFor } from "./helpers";
 
 describe("computeQuiescenceMultiplier", () => {
 	it("returns 1x for active user (0ms idle)", () => {
@@ -101,6 +101,7 @@ describe("Quiescence note injection", () => {
 	let db: Database;
 	let siteId: string;
 	let eventBus: TypedEventEmitter;
+	let scheduler: Scheduler | undefined;
 
 	beforeAll(() => {
 		tmpDir = mkdtempSync(join(tmpdir(), `quiescence-${randomBytes(4).toString("hex")}-`));
@@ -119,7 +120,13 @@ describe("Quiescence note injection", () => {
 		db.run("INSERT INTO host_meta (key, value) VALUES ('site_id', ?)", [siteId]);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		scheduler?.pauseIntake();
+		await waitFor(() => !scheduler?.activeTaskCount, {
+			message: "drain scheduler before deleting fixtures",
+		});
+		scheduler?.stop();
+		scheduler = undefined;
 		db.run("DELETE FROM tasks");
 		db.run("DELETE FROM threads");
 		db.run("DELETE FROM messages");
@@ -270,33 +277,29 @@ describe("Quiescence note injection", () => {
 			.all(threadId) as any[];
 	}
 
+	async function runClaimedTask(taskId: string, idleSince: Date) {
+		const instance = new Scheduler(makeCtx(), makeAgentLoopFactory());
+		scheduler = instance;
+		const internals = instance as unknown as {
+			lastUserInteractionAt: Date;
+			runTask(task: Task): void;
+		};
+		internals.lastUserInteractionAt = idleSince;
+		const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
+		internals.runTask(task);
+		// runTask claims synchronously, then verifies the lease and runs in an
+		// asynchronous callback. Only the scheduler may remove the active entry.
+		expect(instance.activeTaskCount).toBe(1);
+		await waitFor(() => instance.activeTaskCount === 0, {
+			message: "scheduler callback to finish",
+		});
+	}
+
 	// AC5.2: Heartbeat quiescence note
 	it("injects quiescence note for heartbeat tasks when idle > 30min (AC5.2)", async () => {
 		const { taskId, threadId } = insertHeartbeatTask(30 * 60 * 1000);
-
-		// Simulate 2 hours idle (falls into tier 1: 3x)
 		const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		// Manually set scheduler's lastUserInteractionAt to 2 hours ago
-		// We access private field for test purposes
-		(scheduler as any).lastUserInteractionAt = twoHoursAgo;
-
-		// Run the task (which triggers runTask and note injection)
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			// Give the async runTask time to complete
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, twoHoursAgo);
 
 		// Verify quiescence note was injected
 		const messages = getThreadMessages(threadId);
@@ -314,24 +317,7 @@ describe("Quiescence note injection", () => {
 		// Simulate 3 hours idle (falls into tier 1: 3x)
 		const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		// Set lastUserInteractionAt to 3 hours ago
-		(scheduler as any).lastUserInteractionAt = threeHoursAgo;
-
-		// Run the task
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, threeHoursAgo);
 
 		// Verify quiescence note was injected with cron expression
 		const messages = getThreadMessages(threadId);
@@ -349,24 +335,7 @@ describe("Quiescence note injection", () => {
 		// Simulate only 5 minutes idle (below QUIESCENCE_NOTE_THRESHOLD of 30 minutes)
 		const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		// Set lastUserInteractionAt to 5 minutes ago
-		(scheduler as any).lastUserInteractionAt = fiveMinutesAgo;
-
-		// Run the task
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, fiveMinutesAgo);
 
 		// Verify NO quiescence note was injected
 		const messages = getThreadMessages(threadId);
@@ -381,22 +350,7 @@ describe("Quiescence note injection", () => {
 		// 5 hours ago (tier 2: 5x)
 		const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		(scheduler as any).lastUserInteractionAt = fiveHoursAgo;
-
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, fiveHoursAgo);
 
 		const messages = getThreadMessages(threadId);
 		const quiescenceMessage = messages.find((m) => m.content.includes("Quiescence is active"));
@@ -411,22 +365,7 @@ describe("Quiescence note injection", () => {
 		// 13 hours ago (tier 3: 10x)
 		const thirteenHoursAgo = new Date(Date.now() - 13 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		(scheduler as any).lastUserInteractionAt = thirteenHoursAgo;
-
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, thirteenHoursAgo);
 
 		const messages = getThreadMessages(threadId);
 		const quiescenceMessage = messages.find((m) => m.content.includes("Quiescence is active"));
@@ -442,22 +381,7 @@ describe("Quiescence note injection", () => {
 		// 2 hours idle
 		const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		(scheduler as any).lastUserInteractionAt = twoHoursAgo;
-
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, twoHoursAgo);
 
 		const messages = getThreadMessages(threadId);
 		const quiescenceMessage = messages.find((m) => m.content.includes("Quiescence is active"));
@@ -471,22 +395,7 @@ describe("Quiescence note injection", () => {
 		// 3 hours idle
 		const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		(scheduler as any).lastUserInteractionAt = threeHoursAgo;
-
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, threeHoursAgo);
 
 		const messages = getThreadMessages(threadId);
 		const quiescenceMessage = messages.find((m) => m.content.includes("Quiescence is active"));
@@ -534,23 +443,7 @@ describe("Quiescence note injection", () => {
 		// Simulate 2 hours idle
 		const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
 
-		const ctx = makeCtx();
-		const scheduler = new Scheduler(ctx as any, makeAgentLoopFactory());
-
-		(scheduler as any).lastUserInteractionAt = twoHoursAgo;
-
-		// Should not crash even with invalid trigger_spec
-		await new Promise<void>((resolve) => {
-			const originalRunningTasks = (scheduler as any).runningTasks;
-			(scheduler as any).runningTasks = new Map([
-				[taskId, { leaseId: randomUUID(), startedAt: new Date() }],
-			]);
-			(scheduler as any).runTask(db.query("SELECT * FROM tasks WHERE id = ?").get(taskId));
-			setTimeout(() => {
-				(scheduler as any).runningTasks = originalRunningTasks;
-				resolve();
-			}, 20);
-		});
+		await runClaimedTask(taskId, twoHoursAgo);
 
 		// Should have injected a note with fallback values
 		const messages = getThreadMessages(tid);
