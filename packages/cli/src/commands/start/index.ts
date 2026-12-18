@@ -39,7 +39,7 @@ import { registerSighupHandler } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
-import { type BmsMcpHost, createBmsMcpHost } from "./bms-mcp-host.js";
+import { type BmsMcpHost, type BmsMcpHostOptions, createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
 import {
@@ -122,6 +122,8 @@ export interface StartNodeOptions {
 	 * boot and `stop()` repeatedly in one process.
 	 */
 	installSignalHandlers?: boolean;
+	/** BMS MCP executor factory override for in-process boot tests. */
+	createBmsMcpExecutor?: BmsMcpHostOptions["createExecutor"];
 }
 
 /**
@@ -384,6 +386,7 @@ async function bootNode(
 			logger: appContext.logger,
 			networkPolicy: () => resolveHostSandboxNetworkPolicy(appContext),
 			distro: resolveSandboxDistro(appContext.optionalConfig.sandbox),
+			...(options.createBmsMcpExecutor && { createExecutor: options.createBmsMcpExecutor }),
 		});
 		bmsMcpHost = host;
 		setBmsMcpHost(host);

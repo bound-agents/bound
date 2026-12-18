@@ -87,6 +87,7 @@ import {
 	RESOURCE_READ_ENVELOPE_MARKER,
 	type RelayRequestKind,
 	resolveLogDir,
+	resolveServiceLogDir,
 	routeHealthRequestPayloadSchema,
 	searchLogDir,
 } from "@bound/shared";
@@ -1580,9 +1581,15 @@ export class RelayProcessor {
 		this.logDir = dir;
 	}
 
+	private serviceLogDir: string | null = null;
+
+	setServiceLogDir(dir: string): void {
+		this.serviceLogDir = dir;
+	}
+
 	/**
 	 * Answer a peer's `log_search` request (#738) by searching THIS host's own
-	 * `bound.log*`, current and rotated. The daemon reads its log dir itself, so a
+	 * logs (`bound.log*` or the allowlisted event view of `service.log`). The daemon reads its own files, so a
 	 * Windows service host whose data dir is private to the service account still
 	 * answers. Read-only and bounded by {@link searchLogDir}; the capped match set
 	 * rides the `platform_request` result envelope (JSON in `stdout`).
@@ -1598,7 +1605,12 @@ export class RelayProcessor {
 			);
 			throw new PayloadParseError();
 		}
-		const answer = await searchLogDir(this.logDir ?? resolveLogDir(), payloadResult.value);
+		const req = payloadResult.value;
+		const dir =
+			req.source === "supervisor_events"
+				? (this.serviceLogDir ?? resolveServiceLogDir(this.db.filename))
+				: (this.logDir ?? resolveLogDir());
+		const answer = await searchLogDir(dir, req);
 		const result: ResultPayload = {
 			stdout: JSON.stringify(answer),
 			stderr: "",

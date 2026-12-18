@@ -20,6 +20,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createWebhookBinding } from "@bound/core";
+import type { UnkernelExecutor, UnkernelExecutorOptions } from "@bound/sandbox";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
@@ -62,6 +63,8 @@ describe("bound start — fully configured boot wiring", () => {
 	let siteId: string;
 	let webhookSecret: string;
 	const WEBHOOK_NAME = "ci-wiring-hook";
+	const bmsExecutorOptions: UnkernelExecutorOptions[] = [];
+	const bmsExecutorCreated = Promise.withResolvers<void>();
 
 	beforeAll(async () => {
 		tempDir = mkdtempSync(join(tmpdir(), "bound-boot-wiring-"));
@@ -110,9 +113,28 @@ describe("bound start — fully configured boot wiring", () => {
 			`${JSON.stringify({ connectors: [] }, null, 2)}\n`,
 		);
 
+		writeConfigSection(configDir, "sandbox", { distro: "debian", offline_fallback: false });
+		writeConfigSection(configDir, "mcp", {
+			servers: [{ name: "boot-distro", transport: "bms", command: "probe" }],
+		});
 		node = await startNode(
 			{ configDir },
-			{ webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
+			{
+				webPort: 0,
+				syncPort: 0,
+				webHost: "localhost",
+				syncHost: "localhost",
+				createBmsMcpExecutor: (options: UnkernelExecutorOptions) => {
+					bmsExecutorOptions.push(options);
+					bmsExecutorCreated.resolve();
+					return {
+						spawn: async () => {
+							throw new Error("fixture stops at the executor boundary");
+						},
+						dispose: async () => {},
+					} as unknown as UnkernelExecutor;
+				},
+			},
 		);
 
 		// Persist a webhook binding directly (the production creation path writes
@@ -133,6 +155,15 @@ describe("bound start — fully configured boot wiring", () => {
 		await node?.stop();
 		fake?.stop();
 		cleanupTmpDirSync(tempDir);
+	});
+
+	it("forwards the configured sandbox distro to the BMS MCP executor at startup", async () => {
+		await bmsExecutorCreated.promise;
+		expect(bmsExecutorOptions[0]?.distro).toEqual({
+			kind: "named",
+			name: "debian",
+			offlineFallback: false,
+		});
 	});
 
 	it("boots the sync server when a keyring is present (keyManager + sync-server branch)", () => {

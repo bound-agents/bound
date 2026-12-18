@@ -9,6 +9,7 @@ interface FakeProc extends BmsSubprocess {
 	/** Push raw bytes onto stdout. */
 	emitStdout(text: string): void;
 	emitStderr(text: string): void;
+	endStderr(): void;
 	/** End the program as if it exited. */
 	exit(code: number): void;
 	closed: boolean;
@@ -19,7 +20,10 @@ interface FakeProc extends BmsSubprocess {
  * A fake guest program. With `serve`, it answers JSON-RPC requests like a tiny
  * MCP server (initialize, tools/list, tools/call, roots via a server request).
  */
-function fakeProc(serve?: (msg: Record<string, unknown>, proc: FakeProc) => void): FakeProc {
+function fakeProc(
+	serve?: (msg: Record<string, unknown>, proc: FakeProc) => void,
+	keepStderrOpen = false,
+): FakeProc {
 	let out!: ReadableStreamDefaultController<Uint8Array>;
 	let err!: ReadableStreamDefaultController<Uint8Array>;
 	let resolveEnded!: (end: { kind: string; exitCode: number | null }) => void;
@@ -37,7 +41,7 @@ function fakeProc(serve?: (msg: Record<string, unknown>, proc: FakeProc) => void
 			out.close();
 		} catch {}
 		try {
-			err.close();
+			if (!keepStderrOpen) err.close();
 		} catch {}
 		resolveEnded(end);
 	};
@@ -71,6 +75,7 @@ function fakeProc(serve?: (msg: Record<string, unknown>, proc: FakeProc) => void
 		}),
 		emitStdout: (text) => out.enqueue(enc.encode(text)),
 		emitStderr: (text) => err.enqueue(enc.encode(text)),
+		endStderr: () => err.close(),
 		exit: (code) => finish({ kind: "exit", exitCode: code }),
 		kill: (sig) => {
 			proc.killed.push(sig ?? "SIGTERM");
@@ -130,7 +135,8 @@ const quietLogger = () => {
 			warn: log,
 			error: log,
 			child: () => undefined,
-		} as never,
+			isLevelEnabled: () => true,
+		},
 	};
 };
 
@@ -383,6 +389,86 @@ describe("BMS MCP start-up diagnostics", () => {
 		expect(diag?.last_exit).toEqual({ kind: "exit", exit_code: 127 });
 		expect(diag?.last_error).toContain("exit 127");
 		expect(typeof diag?.last_error_at).toBe("string");
+	});
+
+	it("includes stderr delivered after both exit and connect rejection in the recorded error", async () => {
+		const name = "late-stderr";
+		const proc = fakeProc((msg, child) => {
+			if (msg.method === "initialize") child.exit(127);
+		}, true);
+		const emitted = Promise.withResolvers<void>();
+		const client = new MCPClient(
+			{ name, transport: "bms", command: "bun" },
+			{
+				bmsSpawn: async () => proc,
+				idleTimeoutMs: 0,
+				logger: {
+					...quietLogger().logger,
+					info: (msg: string) => {
+						if (msg === "[mcp-bms] server stderr") emitted.resolve();
+					},
+				},
+			},
+		);
+		try {
+			await expect(client.connect()).rejects.toThrow("exit 127");
+			const before = getBmsMcpDiagnostics(name);
+			expect(before?.stderr_tail).toEqual([]);
+			proc.emitStderr("final diagnostic\n");
+			await emitted.promise;
+			const after = getBmsMcpDiagnostics(name);
+			expect(after?.stderr_tail).toEqual(["final diagnostic"]);
+			expect(after?.last_error).toBe(`${before?.last_error}; stderr: final diagnostic`);
+			expect(after?.last_error_at).toBe(before?.last_error_at);
+		} finally {
+			proc.endStderr();
+			resetBmsMcpDiagnostics(name);
+		}
+	});
+
+	it("does not attribute a previous spawn's late stderr to a failed retry", async () => {
+		const name = "retry-before-stderr-drains";
+		const previous = fakeProc((msg, child) => {
+			if (msg.method === "initialize") child.exit(127);
+		}, true);
+		const retry = fakeProc((msg, child) => {
+			if (msg.method === "initialize") child.exit(2);
+		}, true);
+		const oldLineRead = Promise.withResolvers<void>();
+		const newLineRead = Promise.withResolvers<void>();
+		const client = (proc: FakeProc, lineRead: () => void) =>
+			new MCPClient(
+				{ name, transport: "bms", command: "bun" },
+				{
+					bmsSpawn: async () => proc,
+					idleTimeoutMs: 0,
+					logger: {
+						...quietLogger().logger,
+						info: (msg) => {
+							if (msg === "[mcp-bms] server stderr") lineRead();
+						},
+					},
+				},
+			);
+		try {
+			await expect(client(previous, oldLineRead.resolve).connect()).rejects.toThrow("exit 127");
+			await expect(client(retry, newLineRead.resolve).connect()).rejects.toThrow("exit 2");
+			const before = getBmsMcpDiagnostics(name);
+			previous.emitStderr("previous spawn diagnostic\n");
+			await oldLineRead.promise;
+			expect(getBmsMcpDiagnostics(name)).toEqual(before);
+			retry.emitStderr("retry diagnostic\n");
+			await newLineRead.promise;
+			expect(getBmsMcpDiagnostics(name)).toMatchObject({
+				last_exit: { kind: "exit", exit_code: 2 },
+				last_error: `${before?.last_error}; stderr: retry diagnostic`,
+				stderr_tail: ["retry diagnostic"],
+			});
+		} finally {
+			previous.endStderr();
+			retry.endStderr();
+			resetBmsMcpDiagnostics(name);
+		}
 	});
 
 	it("clears the error on a successful connect and caps the stderr tail", async () => {

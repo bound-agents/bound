@@ -428,6 +428,7 @@ type ToolDispatchResult =
 
 /** A precommitted `think` call: no dispatch happens, the round answers it inline. */
 const THINK_PRECOMMIT = Symbol("think-precommit");
+type TimedPrecommit = { dispatch: ToolDispatchResult; durationMs: number };
 
 /**
  * Read-only boundless client tools (#622). Their precommit start only builds
@@ -2974,14 +2975,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return resolveToolAnnotations(registry, call.name, call.input).readOnly === true;
 	}
 
-	protected override startPrecommittedToolCall(
+	protected override async startPrecommittedToolCall(
 		call: ParsedToolCall,
 		frame: BoundPreparedFrame,
-	): Promise<unknown> {
-		if (call.name === "think" && frame.resolution.thinkingTool) {
-			return Promise.resolve(THINK_PRECOMMIT);
-		}
-		return this.raceToolAgainstAbort(this.executeToolCall(call, context.active()), call.name);
+	): Promise<typeof THINK_PRECOMMIT | TimedPrecommit> {
+		if (call.name === "think" && frame.resolution.thinkingTool) return THINK_PRECOMMIT;
+		const started = performance.now();
+		const dispatch = await this.raceToolAgainstAbort(
+			this.executeToolCall(call, context.active()),
+			call.name,
+		);
+		return { dispatch, durationMs: performance.now() - started };
 	}
 
 	/**
@@ -2992,7 +2996,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 */
 	protected override haltToolPrecommitAfter(value: unknown): boolean {
 		if (value === THINK_PRECOMMIT) return false;
-		return isDeferredToolResult(value as ToolDispatchResult);
+		return isDeferredToolResult((value as TimedPrecommit).dispatch);
 	}
 
 	protected override describePrecommittedToolResult(value: unknown): {
@@ -3000,7 +3004,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		isError: boolean;
 	} {
 		if (value === THINK_PRECOMMIT) return { complete: true, isError: false };
-		const dispatch = value as ToolDispatchResult;
+		const { dispatch } = value as TimedPrecommit;
 		if (
 			"outboxEntryId" in dispatch ||
 			isClientToolCallRequest(dispatch) ||
@@ -3040,7 +3044,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			let mcpCallRecords: McpCallRecord[] | undefined;
 			let deferredPlaceholder = false;
 			let toolMetadata: Record<string, unknown> | undefined;
-			const toolStartTime = Date.now();
+			let toolStartTime = performance.now();
+			let precommitMs = 0;
 
 			if (hasUnparseableArgs(toolCall)) {
 				results.push({
@@ -3066,13 +3071,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				let retryAttempt = 0;
 				const precommitOutcome = precommitted ? await precommitted : undefined;
 				if (precommitOutcome?.status === "failed") throw precommitOutcome.error;
-				let dispatchResult =
+				const early =
 					precommitOutcome?.status === "executed"
-						? (precommitOutcome.value as ToolDispatchResult)
-						: await this.raceToolAgainstAbort(
-								this.executeToolCall(toolCall, context.active()),
-								toolCall.name,
-							);
+						? (precommitOutcome.value as TimedPrecommit)
+						: undefined;
+				if (early) {
+					precommitMs = early.durationMs;
+					// The start-to-result time already includes any wait for this dispatch.
+					toolStartTime = performance.now();
+				}
+				let dispatchResult =
+					early?.dispatch ??
+					(await this.raceToolAgainstAbort(
+						this.executeToolCall(toolCall, context.active()),
+						toolCall.name,
+					));
 				for (;;) {
 					if ("outboxEntryId" in dispatchResult) {
 						const relayRequest = dispatchResult;
@@ -3177,7 +3190,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (deferred.some((pending) => pending.toolCall.id === toolCall.id)) {
 				continue;
 			}
-			const toolDurationMs = Date.now() - toolStartTime;
+			const toolDurationMs = precommitMs + performance.now() - toolStartTime;
 			results.push({
 				toolCall,
 				result: {

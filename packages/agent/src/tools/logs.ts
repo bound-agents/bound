@@ -15,6 +15,7 @@ import {
 	logSearchRequestPayloadSchema,
 	logSearchResultSchema,
 	resolveLogDir,
+	resolveServiceLogDir,
 	searchLogDir,
 } from "@bound/shared";
 import { z } from "zod";
@@ -34,6 +35,12 @@ const logsSchema = z.object({
 		.string()
 		.optional()
 		.describe("Host name or site_id whose logs to search (default: this host)"),
+	source: z
+		.enum(["daemon", "supervisor"])
+		.optional()
+		.describe(
+			"Search the daemon log and its rotations (default), or allowlisted supervisor events",
+		),
 	regex: z.boolean().optional().describe("Treat pattern as a regular expression"),
 	ignore_case: z.boolean().optional().describe("Case-insensitive match"),
 	since: z
@@ -54,7 +61,7 @@ const logsSchema = z.object({
 });
 
 const DESCRIPTION =
-	"Search a host's own bound daemon log (bound.log and its rotated bound.log.N files) for a pattern, optionally within a time window, and return the most recent matching lines with their record timestamps. Read-only. The target host's daemon runs the search itself, in-process for this host and over the cluster relay for a peer, so it works when the log directory is private to a service account. Output is capped; omitted matches are counted, never dropped silently.";
+	"Search a host's own Bound logs for a pattern. The default daemon source searches bound.log and its rotations; the supervisor source searches only allowlisted service events, not raw process output. Time bounds skip untimed events. The target daemon runs the read-only search itself (locally or over the relay); output is capped and omitted matches are counted.";
 
 type HostRef = { site_id: string; host_name: string };
 
@@ -154,11 +161,16 @@ export function createLogsTool(ctx: ToolContext): RegisteredTool {
 		kind: "builtin",
 		toolDefinition: toolSchema.definition,
 		readOnly: true,
+		idempotent: true,
 		execute: async (raw: Record<string, unknown>): Promise<string> => {
 			const parsed = toolSchema.safeParse(raw);
 			if (!parsed.ok) return parsed.error;
-			const { host, ...rest } = parsed.value;
-			const request = logSearchRequestPayloadSchema.safeParse(rest);
+			const { host, source, ...rest } = parsed.value;
+			const request = logSearchRequestPayloadSchema.safeParse({
+				...rest,
+				// Omit the default source on the wire for older peers with a strict schema.
+				...(source === "supervisor" ? { source: "supervisor_events" } : {}),
+			});
 			if (!request.success) {
 				const issues = request.error.issues
 					.map((i) => `${i.path.join(".")}: ${i.message}`)
@@ -172,10 +184,16 @@ export function createLogsTool(ctx: ToolContext): RegisteredTool {
 				if (unsupported) return unsupported;
 			}
 			try {
+				const req = request.data;
 				const result =
 					target.site_id === ctx.siteId
-						? await searchLogDir(ctx.logDir ?? resolveLogDir(), request.data)
-						: await relaySearch(ctx, target.site_id, request.data);
+						? await searchLogDir(
+								req.source === "supervisor_events"
+									? (ctx.serviceLogDir ?? resolveServiceLogDir(ctx.db.filename))
+									: (ctx.logDir ?? resolveLogDir()),
+								req,
+							)
+						: await relaySearch(ctx, target.site_id, req);
 				return formatLogSearchResult(target, result);
 			} catch (error) {
 				return `Error: log search on ${target.host_name} failed: ${formatError(error)}`;

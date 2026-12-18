@@ -95,6 +95,8 @@ export interface ToolContext {
 	rolloutHubSiteId?: string | null;
 	/** `logs` tool: local log dir override (tests); defaults to the daemon's `<cwd>/logs`. */
 	logDir?: string;
+	/** `logs` tool: supervisor log directory override (tests). */
+	serviceLogDir?: string;
 	/** `logs` tool: foreground wait for a peer's `log_search` answer (tests). */
 	logSearchTimeoutMs?: number;
 	/**

@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
+import { resolveToolAnnotations, shouldRetryRelayCall } from "@bound/loop";
 import type { Logger, RelayKind, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { MCPClient } from "../../mcp-client.js";
@@ -11,6 +12,7 @@ import { awaitPlatformRequestResponse } from "../../relay-await-helpers.js";
 import { RelayProcessor } from "../../relay-processor.js";
 import { routeRelayRequest } from "../../relay-router.js";
 import type { ToolContext } from "../../types.js";
+import { createAgentTools } from "../index.js";
 import { createLogsTool } from "../logs.js";
 
 const LOCAL = "site-a";
@@ -78,6 +80,27 @@ afterEach(() => {
 });
 
 describe("logs tool", () => {
+	it.each([{ pattern: "x" }, { pattern: "x", host: PEER }])(
+		"declares registered local and peer searches retry-safe (%j)",
+		(args) => {
+			const registry = new Map(
+				createAgentTools(ctx()).map((tool) => [tool.toolDefinition.function.name, tool]),
+			);
+			const annotations = resolveToolAnnotations(registry, "logs", args);
+			expect(annotations).toEqual({ readOnly: true, idempotent: true });
+			const retry = {
+				waitResult: { content: "transient failure", retriable: true },
+				attempt: 0,
+				maxAttempts: 2,
+				aborted: false,
+			};
+			expect(shouldRetryRelayCall({ ...retry, annotations })).toBe(true);
+			expect(shouldRetryRelayCall({ ...retry, annotations, attempt: 2 })).toBe(false);
+			// Read-only alone was already sufficient for this policy.
+			expect(shouldRetryRelayCall({ ...retry, annotations: { readOnly: true } })).toBe(true);
+		},
+	);
+
 	it("searches this host's own log dir in-process by default", async () => {
 		const out = await createLogsTool(ctx()).execute({ pattern: "22026b6b" });
 		expect(out).toContain("host: mac (site-a)");
@@ -118,6 +141,87 @@ describe("logs tool", () => {
 			.get() as { target_site_id: string; source_site: string } | null;
 		// The request row is consumed by the peer; if it remains, it was addressed to the peer.
 		if (request) expect(request).toEqual({ target_site_id: PEER, source_site: LOCAL });
+	});
+
+	it("searches only allowlisted service events and excludes untimed events with time bounds", async () => {
+		writeFileSync(
+			join(localDir, "service.log"),
+			[
+				"[supervise] supervisor started (pid 42, commit abc1234, capabilities env-reread,reexec)",
+				`[${new Date(T0).toISOString()}] [bound-service] spawned supervisor pid 42`,
+				"[supervise] daemon started (pid 43)",
+				"child stderr: Authorization: Bearer test-secret",
+				JSON.stringify({
+					time: T0,
+					msg: "[supervise] daemon started (pid 99)",
+					token: "json-secret",
+				}),
+				"[supervise] failed to spawn /bin/bound: spawn-secret",
+				"[supervise] supervisor started (pid 42, commit abc1234, capabilities invalid-secret)",
+				"[supervise] daemon started (pid 99999999999999)",
+				"[supervise] daemon started (pid 99) trailing-secret",
+				"[2026-02-31T07:00:00.000Z] [bound-service] spawned supervisor pid 99",
+				"[supervise] daemon exited with SIGsecret",
+				"[supervise] daemon exited with SIGTERM",
+			].join("\n"),
+		);
+		const logs = createLogsTool(ctx({ serviceLogDir: localDir }));
+		const broad = await logs.execute({ source: "supervisor", pattern: ".", regex: true });
+		expect(broad).toContain("matches: 5 total, 5 shown");
+		expect(broad).toContain("- service.log:1 [supervise] supervisor started");
+		expect(broad).toContain("- service.log:6 [supervise] failed to spawn daemon");
+		expect(broad).toContain("- service.log:12 [supervise] daemon exited with SIGTERM");
+		expect(broad).not.toContain("secret");
+		expect(broad).not.toContain("bound.log");
+		const omitted = await logs.execute({
+			source: "supervisor",
+			pattern: ".",
+			regex: true,
+			max_lines: 1,
+		});
+		expect(omitted).toContain("matches: 5 total, 1 shown, 4 older omitted");
+		const filtered = await logs.execute({ source: "supervisor", pattern: "secret" });
+		expect(filtered).toContain("matches: 0 total, 0 shown");
+		const window = await logs.execute({
+			source: "supervisor",
+			pattern: "supervisor",
+			since: new Date(T0).toISOString(),
+		});
+		expect(window).toContain("matches: 1 total, 1 shown");
+		expect(window).toContain(`${new Date(T0).toISOString()} service.log:2`);
+	});
+
+	it("resolves the supervisor source on the peer and names a missing file", async () => {
+		const peer = new RelayProcessor(db, PEER, new Map(), null, logger, eventBus());
+		peer.setServiceLogDir(peerDir);
+		const handle = peer.start(10);
+		try {
+			const logs = createLogsTool(ctx({ serviceLogDir: localDir, logSearchTimeoutMs: 5000 }));
+			const request = { source: "supervisor", host: PEER, pattern: ".", regex: true };
+			expect(await logs.execute(request)).toContain(`not found: ${join(peerDir, "service.log")}`);
+			writeFileSync(join(localDir, "service.log"), "[supervise] daemon started (pid 42)\n");
+			writeFileSync(
+				join(peerDir, "service.log"),
+				[
+					"[supervise] daemon started (pid 43)",
+					"child stdout: relay-secret-token",
+					"[supervise] daemon exited with code 1; re-executing relay-secret-argv",
+				].join("\n"),
+			);
+			const out = await logs.execute(request);
+			expect(out).toContain("- service.log:1 [supervise] daemon started (pid 43)");
+			expect(out).toContain("matches: 1 total, 1 shown");
+			expect(out).not.toContain("pid 42");
+			expect(out).not.toContain("relay-secret");
+			const payloads = db.query("SELECT payload FROM durable_work WHERE kind = 'result'").all();
+			const requests = db.query("SELECT payload FROM durable_work WHERE kind = 'log_search'").all();
+			expect(JSON.stringify(requests)).toContain("supervisor_events");
+			const persisted = JSON.stringify(payloads);
+			expect(persisted).toContain("daemon started (pid 43)");
+			expect(persisted).not.toContain("relay-secret");
+		} finally {
+			handle.stop();
+		}
 	});
 
 	it("notes truncation when matches exceed max_lines", async () => {
@@ -225,7 +329,10 @@ describe("logs tool", () => {
 });
 
 describe("RelayProcessor log_search", () => {
-	it("answers an invalid payload with an error response", async () => {
+	it.each([
+		{ pattern: "x", write: true },
+		{ pattern: "x", source: "supervisor" },
+	])("rejects an unsupported wire payload without a log result (%j)", async (payload) => {
 		const peer = new RelayProcessor(
 			db,
 			PEER,
@@ -243,7 +350,7 @@ describe("RelayProcessor log_search", () => {
 			[
 				id,
 				PEER,
-				JSON.stringify({ pattern: "x", write: true }),
+				JSON.stringify(payload),
 				id,
 				now.toISOString(),
 				new Date(now.getTime() + 60_000).toISOString(),

@@ -181,9 +181,9 @@ Files the server writes under `/home/user` sync back to the workspace while it r
 exits. The server sees `/home/user` as its MCP root.
 
 Runtimes such as `bun` and `node` download on their first call in each server VM, so a server whose
-command is one of them needs `--network allow`. The guest root has little free space: `bun` fits,
-a full `node` install often does not. Install npm dependencies into the server's directory or
-bundle the server into one file.
+command is one of them needs `--network allow`. Installing Node can exhaust the guest root's free
+space; the space required and available depend on the runtime and the guest image. Install npm
+dependencies into the server's directory or bundle the server into one file.
 
 `bms-mcp inspect <name>` reports, for this host, the last start-up error, how the server program
 last exited, and its last 20 stderr lines; `bms-mcp list` shows the last error next to a

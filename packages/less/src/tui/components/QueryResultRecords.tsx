@@ -29,6 +29,19 @@ function valueRows(value: string, width: number): string[] {
 	return wrapLinesAtWidth(lines, width);
 }
 
+/** SQLite's stored Uint8Array text is comma-separated decimal bytes. */
+function blobRows(value: string, width: number): string[] {
+	const bytes = value === "" ? [] : value.split(",");
+	if (bytes.some((byte) => !/^\d{1,3}$/.test(byte) || Number(byte) > 255)) {
+		return valueRows(`Hex unavailable for this stored BLOB: ${value}`, width);
+	}
+	const hex = bytes.map((byte) => Number(byte).toString(16).padStart(2, "0")).join("");
+	return valueRows(
+		`${bytes.length} ${bytes.length === 1 ? "byte" : "bytes"}${hex ? ` · hex\n${hex}` : ""}`,
+		width,
+	);
+}
+
 /**
  * A stored query result as one record per row: each column's name, its
  * SQLite type, and the complete value. Text, numbers, and NULL differ by
@@ -67,11 +80,13 @@ export function QueryResultRecords({
 							const column = stripTerminalControlSequences(view.columns[c] ?? "");
 							const label = TYPE_LABEL[cell.type];
 							const shown =
-								cell.type === "null"
-									? ["NULL"]
-									: cell.value === ""
-										? ['""']
-										: valueRows(cell.value, valueWidth);
+								cell.type === "blob"
+									? blobRows(cell.value, valueWidth)
+									: cell.type === "null"
+										? ["NULL"]
+										: cell.value === ""
+											? ['""']
+											: valueRows(cell.value, valueWidth);
 							return (
 								// biome-ignore lint/suspicious/noArrayIndexKey: columns are positional
 								<Box key={c} flexDirection="column">

@@ -409,6 +409,10 @@ The service writes two logs:
 | `<data_dir>/service.log` | Supervisor messages and anything the daemon prints to stdout or stderr |
 | `<config_dir>/../logs/bound.log` | The daemon's structured log, the same file `bound start` writes when run from the init root |
 
+The agent's [`logs` tool](/bound/reference/agent-tools/) with `source: "supervisor"` searches
+only known service events and validated fields. Read `service.log` on the host when you need the
+raw stdout, stderr, or full startup error. Time bounds exclude events without timestamps.
+
 Bound rotates `bound.log` by size. When the active file would grow past the limit, it becomes
 `bound.log.1`, older files shift up one number, and the oldest is deleted. The defaults are 50 MiB
 per file and 5 files in total, about 250 MiB for the structured log. If the rename fails, for

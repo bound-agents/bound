@@ -6,9 +6,8 @@ import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { createBmsMcpCommand, parseEnvFlag, parseListFlag } from "../bms-mcp-command";
 import {
+	beginBmsMcpSpawn,
 	getBmsMcpDiagnostics,
-	recordBmsMcpConnectFailure,
-	recordBmsMcpStderr,
 	resetBmsMcpDiagnostics,
 } from "../bms-mcp-diagnostics";
 
@@ -194,8 +193,9 @@ describe("bms-mcp command (#467)", () => {
 		expect(clean.last_error).toBeNull();
 		expect(clean.stderr_tail).toEqual([]);
 
-		recordBmsMcpStderr("b", "bun: no bun latest for linux-aarch64 on the npm registry");
-		recordBmsMcpConnectFailure("b", "Connection closed");
+		const diagnostics = beginBmsMcpSpawn("b");
+		diagnostics.stderr("bun: no bun latest for linux-aarch64 on the npm registry");
+		diagnostics.connectFailed("Connection closed");
 		const status = JSON.parse((await run({ action: "inspect", name: "b" })).stdout);
 		expect(status.last_error).toBe("Connection closed");
 		expect(status.stderr_tail).toEqual([

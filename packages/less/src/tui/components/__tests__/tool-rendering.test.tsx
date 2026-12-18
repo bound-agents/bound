@@ -291,6 +291,19 @@ describe("query results in the inspector pane (#666)", () => {
 		expect(mono).toContain("n · number\n  7\ns · text\n  7");
 	});
 
+	it("renders complete stored BLOBs in hex with a byte count", () => {
+		const bytes = Uint8Array.from({ length: 512 }, (_, i) => i % 256);
+		const lines = paneLines(
+			typed(["empty", "text", "nil", "binary"], [[new Uint8Array(), "", null, bytes]]),
+		);
+		const out = lines.join("\n");
+		expect(out).toContain("empty · blob\n  0 bytes");
+		expect(out).toContain('text · text\n  ""');
+		expect(out).toContain("nil · NULL\n  NULL");
+		expect(out).toContain("512 bytes");
+		expect(lines.map((line) => line.trim()).join("")).toContain(Buffer.from(bytes).toString("hex"));
+	});
+
 	it("types mixed columns per row", () => {
 		const out = paneLines(typed(["v"], [[1], ["one"], [null]])).join("\n");
 		expect(out).toMatch(/row 1 of 3\nv · number\n {2}1/);

@@ -12,7 +12,7 @@ import {
 	serializeMessage,
 	type Transport,
 } from "@modelcontextprotocol/client";
-import { recordBmsMcpExit, recordBmsMcpSpawn, recordBmsMcpStderr } from "./bms-mcp-diagnostics";
+import { beginBmsMcpSpawn } from "./bms-mcp-diagnostics";
 
 /** The slice of a spawned guest program the transport drives (an `UnkernelSubprocess`). */
 export interface BmsSubprocess {
@@ -54,6 +54,7 @@ export class BmsClientTransport implements Transport {
 	private readonly readBuffer = new ReadBuffer();
 	private closed = false;
 	private readonly encoder = new TextEncoder();
+	private diagnostics?: ReturnType<typeof beginBmsMcpSpawn>;
 
 	constructor(
 		private readonly spawn: BmsSubprocessSpawner,
@@ -65,22 +66,31 @@ export class BmsClientTransport implements Transport {
 		return this.process?.pid;
 	}
 
+	describeConnectFailure(error: unknown): string | undefined {
+		return this.diagnostics?.connectFailed(error);
+	}
+
+	recordConnected(): void {
+		this.diagnostics?.connected();
+	}
+
 	async start(): Promise<void> {
-		if (this.process) throw new Error("BmsClientTransport already started");
+		if (this.diagnostics) throw new Error("BmsClientTransport already started");
 		if (this.closed) throw new Error("BmsClientTransport is closed");
+		const diagnostics = beginBmsMcpSpawn(this.options.serverName);
+		this.diagnostics = diagnostics;
 		const proc = await this.spawn();
 		if (this.closed) {
 			await proc.close().catch(() => {});
 			throw new Error("BmsClientTransport closed while starting");
 		}
 		this.process = proc;
-		recordBmsMcpSpawn(this.options.serverName);
 		this.writer = proc.stdin.getWriter();
 		void this.pumpStdout(proc.stdout);
-		void this.pumpStderr(proc.stderr);
+		void this.pumpStderr(proc.stderr, diagnostics.stderr);
 		void proc.ended.then(
 			(end) => {
-				recordBmsMcpExit(this.options.serverName, end.kind, end.exitCode);
+				diagnostics.exit(end.kind, end.exitCode);
 				if (!this.closed) {
 					this.options.logger?.warn("[mcp-bms] server process ended", {
 						server: this.options.serverName,
@@ -173,14 +183,17 @@ export class BmsClientTransport implements Transport {
 		}
 	}
 
-	private async pumpStderr(stream: ReadableStream<Uint8Array>): Promise<void> {
+	private async pumpStderr(
+		stream: ReadableStream<Uint8Array>,
+		recordStderr: (line: string) => void,
+	): Promise<void> {
 		const reader = stream.getReader();
 		const decoder = new TextDecoder();
 		let pending = "";
 		const emit = (line: string) => {
 			const text = line.replace(/\r$/, "");
 			if (text.trim() === "") return;
-			recordBmsMcpStderr(this.options.serverName, text);
+			recordStderr(text);
 			this.options.logger?.info("[mcp-bms] server stderr", {
 				server: this.options.serverName,
 				line: text,

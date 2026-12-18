@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,7 @@ import { ModelRouter } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { MainAgentLoop } from "../agent-loop";
 import type { BuiltInTool } from "../built-in-tools";
+import { createQueryTool } from "../tools/query";
 
 class MockLLMBackend implements LLMBackend {
 	private responses: Array<() => AsyncGenerator<StreamChunk>> = [];
@@ -225,6 +226,57 @@ describe("built-in tool dispatch in MainAgentLoop", () => {
 			.get(threadId) as { content: string } | null;
 		expect(toolResultMsg).not.toBeNull();
 		expect(toolResultMsg?.content).toContain("Error: file not found");
+	});
+
+	it("reports monotonic wall time for a slow query even when Date.now does not advance", async () => {
+		const ctx = makeCtx();
+		const query = createQueryTool(ctx);
+		let executionMs = 0;
+		const toolRegistry = new Map([
+			[
+				"query",
+				{
+					...query,
+					execute: async (input: Record<string, unknown>) => {
+						const started = performance.now();
+						try {
+							return await query.execute(input);
+						} finally {
+							executionMs = performance.now() - started;
+						}
+					},
+				},
+			],
+		]);
+		const backend = new MockLLMBackend();
+		backend.setToolThenTextResponse(
+			"slow-query",
+			"query",
+			{
+				sql: "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000) SELECT sum(x) AS total FROM n",
+			},
+			"Done.",
+		);
+		const loop = new MainAgentLoop(ctx, {}, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			tools: [query.toolDefinition],
+			toolRegistry,
+		});
+		const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+		try {
+			await loop.run();
+		} finally {
+			clock.mockRestore();
+		}
+		const row = db
+			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.get(threadId) as { content: string };
+		expect(row.content).toContain("500000500000");
+		const reportedMs = Number(/\[duration: (\d+\.\d{3})s\]$/.exec(row.content)?.[1]) * 1000;
+		expect(executionMs).toBeGreaterThan(10);
+		expect(reportedMs).toBeGreaterThanOrEqual(executionMs - 1);
+		expect(reportedMs).toBeLessThan(executionMs + Math.max(100, executionMs / 4));
 	});
 
 	it("persists ContentBlock[] result as JSON and recognizes error blocks", async () => {

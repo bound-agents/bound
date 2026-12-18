@@ -25,52 +25,45 @@ export interface BmsMcpDiagnostics {
 	connected_at: string | null;
 }
 
-const records = new Map<string, BmsMcpDiagnostics>();
+type DiagnosticRecord = BmsMcpDiagnostics & { connectFailureBase?: string };
+const records = new Map<string, DiagnosticRecord>();
 
-function recordFor(name: string): BmsMcpDiagnostics {
-	let record = records.get(name);
-	if (!record) {
-		record = {
-			last_error: null,
-			last_error_at: null,
-			last_exit: null,
-			stderr_tail: [],
-			connected_at: null,
-		};
-		records.set(name, record);
-	}
-	return record;
-}
-
-export function recordBmsMcpStderr(name: string, line: string): void {
-	const tail = recordFor(name).stderr_tail;
-	tail.push(line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS - 1)}…` : line);
-	if (tail.length > BMS_MCP_STDERR_TAIL_LINES)
-		tail.splice(0, tail.length - BMS_MCP_STDERR_TAIL_LINES);
-}
-
-export function recordBmsMcpExit(name: string, kind: string, exitCode: number | null): void {
-	recordFor(name).last_exit = { kind, exit_code: exitCode };
-}
-
-/** A fresh spawn: the previous program's exit no longer describes this one. */
-export function recordBmsMcpSpawn(name: string): void {
-	const record = recordFor(name);
-	record.last_exit = null;
-	record.stderr_tail = [];
-}
-
-export function recordBmsMcpConnectFailure(name: string, message: string): void {
-	const record = recordFor(name);
-	record.last_error = message;
-	record.last_error_at = new Date().toISOString();
-}
-
-export function recordBmsMcpConnected(name: string): void {
-	const record = recordFor(name);
-	record.last_error = null;
-	record.last_error_at = null;
-	record.connected_at = new Date().toISOString();
+/** Each transport owns one record; callbacks cannot mutate a newer spawn's record. */
+export function beginBmsMcpSpawn(name: string) {
+	const previous = records.get(name);
+	const record: DiagnosticRecord = {
+		// Keep the previous error visible during retries, without attaching the
+		// new spawn's stderr or exit until that spawn itself fails to connect.
+		last_error: previous?.last_error ?? null,
+		last_error_at: previous?.last_error_at ?? null,
+		connected_at: previous?.connected_at ?? null,
+		last_exit: null,
+		stderr_tail: [],
+	};
+	records.set(name, record);
+	return {
+		stderr(line: string): void {
+			const tail = record.stderr_tail;
+			tail.push(line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS - 1)}…` : line);
+			if (tail.length > BMS_MCP_STDERR_TAIL_LINES) tail.shift();
+			refreshConnectError(record);
+		},
+		exit(kind: string, exitCode: number | null): void {
+			record.last_exit = { kind, exit_code: exitCode };
+			refreshConnectError(record);
+		},
+		connectFailed(error: unknown): string {
+			record.connectFailureBase = error instanceof Error ? error.message : String(error);
+			record.last_error_at = new Date().toISOString();
+			return refreshConnectError(record) ?? record.connectFailureBase;
+		},
+		connected(): void {
+			delete record.connectFailureBase;
+			record.last_error = null;
+			record.last_error_at = null;
+			record.connected_at = new Date().toISOString();
+		},
+	};
 }
 
 /** A copy of the server's record, or null when nothing was recorded. */
@@ -78,7 +71,9 @@ export function getBmsMcpDiagnostics(name: string): BmsMcpDiagnostics | null {
 	const record = records.get(name);
 	if (!record) return null;
 	return {
-		...record,
+		last_error: record.last_error,
+		last_error_at: record.last_error_at,
+		connected_at: record.connected_at,
 		last_exit: record.last_exit ? { ...record.last_exit } : null,
 		stderr_tail: [...record.stderr_tail],
 	};
@@ -90,16 +85,15 @@ export function resetBmsMcpDiagnostics(name?: string): void {
 	else records.delete(name);
 }
 
-/**
- * The connect error to report for a BMS server whose program already ended:
- * "Connection closed" plus how it exited and its last stderr line.
- */
-export function describeBmsMcpConnectFailure(name: string, error: unknown): string {
-	const base = error instanceof Error ? error.message : String(error);
-	const record = records.get(name);
-	const exit = record?.last_exit;
-	if (!exit) return base;
-	const how = exit.exit_code !== null ? `exit ${exit.exit_code}` : exit.kind;
+function refreshConnectError(record: DiagnosticRecord): string | undefined {
+	const base = record.connectFailureBase;
+	if (base === undefined) return;
+	const exit = record.last_exit;
 	const last = record.stderr_tail.at(-1);
-	return `${base}: server program ended (${how})${last ? `; stderr: ${last}` : ""}`;
+	const how = exit && (exit.exit_code !== null ? `exit ${exit.exit_code}` : exit.kind);
+	const message = how
+		? `${base}: server program ended (${how})${last ? `; stderr: ${last}` : ""}`
+		: base;
+	record.last_error = message;
+	return message;
 }

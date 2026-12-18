@@ -35,7 +35,10 @@ interface PrecommitHost {
 		frame: unknown,
 		turn: number,
 	): Promise<{
-		results: Array<{ toolCall: ParsedToolCall; result: { content: string; exitCode: number } }>;
+		results: Array<{
+			toolCall: ParsedToolCall;
+			result: { content: string; exitCode: number; durationMs: number };
+		}>;
 	}>;
 	toolPrecommit: { take(call: ParsedToolCall): Promise<ToolPrecommitOutcome> | undefined } | null;
 }
@@ -132,7 +135,7 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 
 	it("starts a read-only client tool as a descriptor only: no enqueue before persistence", async () => {
 		const value = await host.startPrecommittedToolCall(call("boundless_read"), frame(false));
-		expect(value).toMatchObject({ clientToolCall: true, toolName: "boundless_read" });
+		expect(value).toMatchObject({ dispatch: { clientToolCall: true, toolName: "boundless_read" } });
 		expect(host.haltToolPrecommitAfter(value)).toBe(false);
 		expect(host.describePrecommittedToolResult(value)).toEqual({ complete: false, isError: false });
 		const pending = db
@@ -150,7 +153,10 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 
 	it("starts a precommitted registry call through the normal dispatch", async () => {
 		const value = await host.startPrecommittedToolCall(call("reader"), frame(false));
-		expect(value).toMatchObject({ content: "ran", exitCode: 0 });
+		expect(value).toMatchObject({
+			dispatch: { content: "ran", exitCode: 0 },
+			durationMs: expect.any(Number),
+		});
 		expect(host.haltToolPrecommitAfter(value)).toBe(false);
 	});
 
@@ -169,18 +175,19 @@ describe("BoundAgentLoop tool precommit eligibility (#604)", () => {
 			callId: "c",
 			arguments: {},
 		};
-		expect(host.haltToolPrecommitAfter(relay)).toBe(false);
-		expect(host.haltToolPrecommitAfter(client)).toBe(false);
-		expect(host.haltToolPrecommitAfter({ deferred: true, description: "later" })).toBe(true);
-		expect(host.haltToolPrecommitAfter({ content: "ok", exitCode: 0 })).toBe(false);
+		const timed = (dispatch: object) => ({ dispatch, durationMs: 12 });
+		expect(host.haltToolPrecommitAfter(timed(relay))).toBe(false);
+		expect(host.haltToolPrecommitAfter(timed(client))).toBe(false);
+		expect(host.haltToolPrecommitAfter(timed({ deferred: true, description: "later" }))).toBe(true);
+		expect(host.haltToolPrecommitAfter(timed({ content: "ok", exitCode: 0 }))).toBe(false);
 		// Only finished results surface a mid-stream tool_use_complete.
-		expect(host.describePrecommittedToolResult(relay).complete).toBe(false);
-		expect(host.describePrecommittedToolResult(client).complete).toBe(false);
-		expect(host.describePrecommittedToolResult({ content: "x", exitCode: 2 })).toEqual({
+		expect(host.describePrecommittedToolResult(timed(relay)).complete).toBe(false);
+		expect(host.describePrecommittedToolResult(timed(client)).complete).toBe(false);
+		expect(host.describePrecommittedToolResult(timed({ content: "x", exitCode: 2 }))).toEqual({
 			complete: true,
 			isError: true,
 		});
-		expect(host.describePrecommittedToolResult({ content: "x", exitCode: 0 })).toEqual({
+		expect(host.describePrecommittedToolResult(timed({ content: "x", exitCode: 0 }))).toEqual({
 			complete: true,
 			isError: false,
 		});
@@ -219,13 +226,20 @@ describe("BoundAgentLoop claims precommitted outcomes in the tool round (#604)",
 		const reader = call("reader");
 		const { host, taken, executions } = hostWithClaims(
 			new Map([
-				[reader.id, { status: "executed", value: { content: "precommitted", exitCode: 0 } }],
+				[
+					reader.id,
+					{
+						status: "executed",
+						value: { dispatch: { content: "precommitted", exitCode: 0 }, durationMs: 123 },
+					},
+				],
 			]),
 		);
 		const batch = await host.executeToolRoundTrip({ toolCalls: [reader] }, frame(false), 1);
 		expect(taken).toEqual([reader.id]);
 		expect(executions()).toBe(0);
 		expect(batch.results[0]?.result).toMatchObject({ content: "precommitted", exitCode: 0 });
+		expect(batch.results[0]?.result.durationMs).toBeGreaterThanOrEqual(123);
 	});
 
 	it("re-throws a failed precommit into the round's error result", async () => {

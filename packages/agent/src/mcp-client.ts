@@ -31,11 +31,6 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import {
-	describeBmsMcpConnectFailure,
-	recordBmsMcpConnected,
-	recordBmsMcpConnectFailure,
-} from "./bms-mcp-diagnostics";
 import { McpOAuthProvider } from "./mcp-auth/oauth-provider";
 import { BmsClientTransport, type BmsSubprocessSpawner } from "./mcp-bms-transport";
 import type { McpElicitationHandler } from "./mcp-elicitation";
@@ -925,14 +920,13 @@ export class MCPClient {
 			} catch (error) {
 				// A program that dies during initialize only closes stdout, so the SDK
 				// says "Connection closed"; name the exit and the last stderr line.
-				const message = describeBmsMcpConnectFailure(this.serverConfig.name, error);
-				recordBmsMcpConnectFailure(this.serverConfig.name, message);
-				if (error instanceof Error && message !== error.message) {
+				const message = transport.describeConnectFailure(error);
+				if (error instanceof Error && message !== undefined && message !== error.message) {
 					throw new Error(message, { cause: error });
 				}
 				throw error;
 			}
-			recordBmsMcpConnected(this.serverConfig.name);
+			transport.recordConnected();
 			// The guest program exiting on its own (crash, OOM, VM teardown) parks
 			// the session; the next request respawns it.
 			sdk.onclose = () => {

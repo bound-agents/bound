@@ -1,5 +1,6 @@
 import { createReadStream, openSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { constants } from "node:os";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 
@@ -23,6 +24,13 @@ export const LOG_SEARCH_MIN_VERSION = "0.0.309";
 const LOG_FILE_RE = /^bound\.log(?:\.(\d+))?$/;
 const TIME_RE = /"time":(\d{10,})/;
 
+/** A real daemon opens <data_dir>/bound.db alongside its supervisor log. */
+export function resolveServiceLogDir(dbFilename: string): string {
+	return dbFilename && dbFilename !== ":memory:"
+		? dirname(dbFilename)
+		: join(process.cwd(), "data");
+}
+
 const isoTimestamp = z
 	.string()
 	.refine((s) => !Number.isNaN(Date.parse(s)), { message: "must be an ISO 8601 timestamp" });
@@ -31,6 +39,9 @@ const isoTimestamp = z
 export const logSearchRequestPayloadSchema = z
 	.strictObject({
 		pattern: z.string().min(1).max(LOG_SEARCH_MAX_PATTERN_CHARS),
+		// The wire value names the filtered view. A peer with a raw supervisor
+		// source must reject this request before it reads or persists any lines.
+		source: z.enum(["daemon", "supervisor_events"]).optional(),
 		regex: z.boolean().optional(),
 		ignore_case: z.boolean().optional(),
 		since: isoTimestamp.optional(),
@@ -113,11 +124,94 @@ function buildMatcher(req: LogSearchRequest): (line: string) => boolean {
 	return (line) => line.includes(req.pattern);
 }
 
-function extractTimeMs(line: string): number | null {
-	const m = TIME_RE.exec(line);
-	if (!m?.[1]) return null;
-	const ms = Number(m[1]);
-	return Number.isFinite(ms) ? ms : null;
+function extractDaemonTimeMs(line: string): number | null {
+	const match = TIME_RE.exec(line);
+	if (!match?.[1]) return null;
+	const ms = Number(match[1]);
+	return ms <= 8.64e15 ? ms : null;
+}
+
+const SUPERVISOR_START =
+	/^supervisor started \(pid ([1-9]\d{0,9}), commit ([0-9a-f]{7,40}|dev|unknown), capabilities (env-reread,reexec|env-reread|none)\)$/;
+const SUPERVISOR_CHILD_START = /^daemon (started|restarted) \(pid ([1-9]\d{0,9})\)$/;
+const SUPERVISOR_EXIT = /^daemon exited with (?:code (-?\d{1,10})|(SIG[A-Z0-9]+))$/;
+const WINDOWS_PREFIX = /^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] \[bound-service\] /;
+const WINDOWS_SPAWN = /^spawned supervisor pid ([1-9]\d{0,9})$/;
+const WINDOWS_EXIT = /^supervisor exited with code (\d{1,10})$/;
+const WINDOWS_SPAWN_FAILURE = /^CreateProcessW failed with Win32 error (\d{1,10})$/;
+const SUPERVISOR_FIXED_EVENTS = new Set([
+	"daemon stopped",
+	"daemon exited cleanly",
+	"daemon requested a restart",
+	"daemon requested more than 5 restarts within 60s; giving up",
+	"re-exec requested; draining the daemon before replacing the supervisor",
+]);
+const WINDOWS_FIXED_EVENTS = new Set([
+	"stopped",
+	"supervisor asked to be relaunched; starting it again",
+	"supervisor did not exit within 40s; terminating job",
+]);
+// Failure details can contain paths, argv, environment names, or exception
+// text. Recognize these supervisor emissions but never retain their suffixes.
+const SUPERVISOR_FAILURES = [
+	["failed to spawn ", "failed to spawn daemon"],
+	["checking for an interrupted upgrade failed: ", "checking for an interrupted upgrade failed"],
+	["writing the daemon stop file failed: ", "writing the daemon stop file failed"],
+	["writing the daemon restart file failed: ", "writing the daemon restart file failed"],
+	["re-exec failed: ", "re-exec failed"],
+] as const;
+
+function u32(value: string | undefined): number | null {
+	if (value === undefined) return null;
+	const n = Number(value);
+	return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
+}
+
+function supervisorMessage(body: string): string | null {
+	if (SUPERVISOR_FIXED_EVENTS.has(body)) return body;
+	const start = SUPERVISOR_START.exec(body);
+	if (start && u32(start[1]) !== null) {
+		return `supervisor started (pid ${Number(start[1])}, commit ${start[2]}, capabilities ${start[3]})`;
+	}
+	const child = SUPERVISOR_CHILD_START.exec(body);
+	if (child && u32(child[2]) !== null) return `daemon ${child[1]} (pid ${Number(child[2])})`;
+	const exit = SUPERVISOR_EXIT.exec(body);
+	if (exit?.[2] && Object.hasOwn(constants.signals, exit[2]))
+		return `daemon exited with ${exit[2]}`;
+	if (exit?.[1]) {
+		const code = Number(exit[1]);
+		if (code >= -0x80000000 && code <= 0xffffffff) return `daemon exited with code ${code}`;
+	}
+	for (const [prefix, event] of SUPERVISOR_FAILURES) {
+		if (body.startsWith(prefix)) return event;
+	}
+	return null;
+}
+
+function windowsServiceMessage(body: string): string | null {
+	if (WINDOWS_FIXED_EVENTS.has(body)) return body;
+	const pid = u32(WINDOWS_SPAWN.exec(body)?.[1]);
+	if (pid !== null) return `spawned supervisor pid ${pid}`;
+	const code = u32(WINDOWS_EXIT.exec(body)?.[1]);
+	if (code !== null) return `supervisor exited with code ${code}`;
+	const error = u32(WINDOWS_SPAWN_FAILURE.exec(body)?.[1]);
+	return error === null ? null : `CreateProcessW failed with Win32 error ${error}`;
+}
+
+/** Project the actual supervisor/SCM formats onto a closed vocabulary before matching or relaying. */
+function projectServiceEvent(line: string): { text: string; ms: number | null } | null {
+	const supervisorPrefix = "[supervise] ";
+	if (line.startsWith(supervisorPrefix)) {
+		const text = supervisorMessage(line.slice(supervisorPrefix.length));
+		return text === null ? null : { text: `${supervisorPrefix}${text}`, ms: null };
+	}
+	const prefix = WINDOWS_PREFIX.exec(line);
+	const timestamp = prefix?.[1];
+	if (!timestamp) return null;
+	const ms = Date.parse(timestamp);
+	if (!Number.isFinite(ms) || new Date(ms).toISOString() !== timestamp) return null;
+	const text = windowsServiceMessage(line.slice(prefix[0].length));
+	return text === null ? null : { text: `[bound-service] ${text}`, ms };
 }
 
 function toMatch(file: string, line: number, ms: number | null, text: string): LogSearchMatch {
@@ -132,10 +226,10 @@ function toMatch(file: string, line: number, ms: number | null, text: string): L
 }
 
 /**
- * Search `logDir`'s `bound.log` and rotated `bound.log.N` files, oldest
- * generation first, for lines matching `req`. With a time window, lines without
- * a pino `time` are skipped. Keeps the most recent `max_lines` matches within
- * {@link LOG_SEARCH_MAX_OUTPUT_CHARS}; every omission is counted in
+ * Search `logDir`'s `bound.log` plus numbered rotations (oldest first), or an
+ * allowlisted event view of `service.log`. Time windows skip untimed matches.
+ * Keeps the most recent `max_lines` matches within {@link LOG_SEARCH_MAX_OUTPUT_CHARS};
+ * all older matching records outside the cap are counted in
  * `omitted_matches` with a `truncated_reason`. Never writes.
  */
 export async function searchLogDir(
@@ -157,16 +251,20 @@ export async function searchLogDir(
 		truncated: false,
 	};
 
-	let names: string[];
-	try {
-		names = readdirSync(logDir);
-	} catch (error) {
-		return { ...empty, error: describeFsError(error, logDir) };
+	let logFiles: string[];
+	const supervisor = req.source === "supervisor_events";
+	if (supervisor) {
+		logFiles = ["service.log"];
+	} else {
+		try {
+			logFiles = readdirSync(logDir)
+				.filter((n) => LOG_FILE_RE.test(n))
+				.sort((a, b) => generation(b) - generation(a));
+		} catch (error) {
+			return { ...empty, error: describeFsError(error, logDir) };
+		}
+		if (logFiles.length === 0) return { ...empty, error: `no bound.log files in ${logDir}` };
 	}
-	const logFiles = names
-		.filter((n) => LOG_FILE_RE.test(n))
-		.sort((a, b) => generation(b) - generation(a));
-	if (logFiles.length === 0) return { ...empty, error: `no bound.log files in ${logDir}` };
 
 	const kept: LogSearchMatch[] = [];
 	let total = 0;
@@ -185,15 +283,18 @@ export async function searchLogDir(
 			let lineNo = 0;
 			for await (const line of lines) {
 				lineNo++;
-				if (!matches(line)) continue;
-				const ms = extractTimeMs(line);
+				const event = supervisor ? projectServiceEvent(line) : null;
+				if (supervisor && event === null) continue;
+				const text = event ? event.text : line;
+				if (!matches(text)) continue;
+				const ms = event ? event.ms : extractDaemonTimeMs(line);
 				if (windowed) {
 					if (ms === null) continue;
 					if (sinceMs !== null && ms < sinceMs) continue;
 					if (untilMs !== null && ms > untilMs) continue;
 				}
 				total++;
-				kept.push(toMatch(name, lineNo, ms, line));
+				kept.push(toMatch(name, lineNo, ms, text));
 				if (kept.length > maxLines) kept.shift();
 			}
 		} catch (error) {

@@ -68,6 +68,8 @@ Pressing Ctrl-C twice within two seconds exits.
 | Inspect Yard runs and aux agents | `Ctrl+O`, or click a Yard card |
 | Open a shortened tool result or a `query` result in full | Click it, or `Alt+i` for the newest one |
 
+The query inspector shows stored BLOBs as a byte count and full hexadecimal value. It does not rerun the query.
+
 Plain `↑` / `↓` still recall input history, and printable keys still type into the input. Scrolling up stops following new output; a `↓ N more lines` row appears, and clicking it, pressing `Ctrl+G` or `End`, or sending a message resumes following. Clicking a hyperlink copies its target, and the activity line confirms it.
 
 ### Yard cards and the inspector

@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { searchLogDir } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import { writeServiceEnvFile } from "../env-file";
@@ -359,6 +360,19 @@ describe("runSupervisor (real child)", () => {
 		// #754: exactly one start-up line carrying the commit and capabilities.
 		expect(errors.filter((m) => m.includes("supervisor started"))).toEqual([
 			`[supervise] supervisor started (pid ${process.pid}, commit abc1234, capabilities env-reread,reexec)`,
+		]);
+		writeFileSync(paths.serviceLog, errors.join("\n"));
+		const projected = await searchLogDir(paths.dataDir, {
+			source: "supervisor_events",
+			pattern: ".",
+			regex: true,
+		});
+		expect(projected.matches.map(({ text }) => text)).toEqual([
+			`[supervise] supervisor started (pid ${process.pid}, commit abc1234, capabilities env-reread,reexec)`,
+			expect.stringMatching(/^\[supervise\] daemon started \(pid \d+\)$/),
+			"[supervise] daemon requested a restart",
+			expect.stringMatching(/^\[supervise\] daemon restarted \(pid \d+\)$/),
+			"[supervise] daemon exited cleanly",
 		]);
 	}, 30_000);
 
