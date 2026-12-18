@@ -41,6 +41,7 @@ import {
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
+import { isTaskWakeupLLMMessage } from "./task-wakeup";
 import { compactStoredMessagesInPlace, computeRecentWindow } from "./warm-compaction";
 import { buildWarmReductionReport, substituteWarmDelta } from "./warm-reduction";
 
@@ -196,8 +197,18 @@ export class MainAgentLoop extends BoundAgentLoop {
 		let userTokens = 0;
 		let assistantTokens = 0;
 		let toolResultTokens = 0;
-		for (const m of llmMessages) {
-			if (m.role === "cache" || m.role === "developer") continue;
+		let wakeupTokens = 0;
+		for (let i = 0; i < llmMessages.length; i++) {
+			const m = llmMessages[i];
+			if (m.role === "cache") continue;
+			// #748: a scheduler wakeup is a developer row but carries the folded
+			// event payload; count it. The dev tail is accounted below.
+			if (m.role === "developer") {
+				if (i !== tailDevIdx && isTaskWakeupLLMMessage(m)) {
+					wakeupTokens += fastApproxContentTokens(m.content);
+				}
+				continue;
+			}
 			const tokens = fastApproxContentTokens(m.content);
 			if (m.role === "user") userTokens += tokens;
 			else if (m.role === "assistant" || m.role === "tool_call") assistantTokens += tokens;
@@ -209,7 +220,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 		if (assistantTokens > 0) historyChildren.push({ name: "assistant", tokens: assistantTokens });
 		if (toolResultTokens > 0)
 			historyChildren.push({ name: "tool_result", tokens: toolResultTokens });
-		const historyTokens = userTokens + assistantTokens + toolResultTokens;
+		if (wakeupTokens > 0) historyChildren.push({ name: "task-wakeup", tokens: wakeupTokens });
+		const historyTokens = userTokens + assistantTokens + toolResultTokens + wakeupTokens;
 
 		// Volatile-tail subsection: shared with cold-path and warm-rebuild
 		// via computeVolatileTailSection (memory + task-digest +

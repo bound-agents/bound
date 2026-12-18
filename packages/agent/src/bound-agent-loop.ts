@@ -31,6 +31,7 @@ import {
 	getLlmRetryAfterMs,
 	getLlmStatusCode,
 	hasUnparseableArgs,
+	isContextLengthExceededError,
 	isRouteFailure,
 	type LoopGuardReason,
 	type LoopModelResolution,
@@ -172,6 +173,7 @@ function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
 
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { resolveRequestFallback } from "./resolve-request-fallback";
+import { formatRouteFailureChain, type RouteFailureStep } from "./route-failure-chain";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
@@ -215,6 +217,13 @@ const MAX_DEGENERATE_RETRIES = 2;
  */
 const PAYLOAD_TOO_LARGE_NOTE =
 	"The request payload exceeded the provider's size limit (HTTP 413), usually from large or multiple image/document attachments. Other routes for this model receive the same payload, so none was tried. Remove or shrink attachments (or start a new thread) and retry.";
+
+/**
+ * Appended to a terminal prompt-too-long rejection (#748). Every route for the
+ * model shares its context window, so no other route was tried.
+ */
+const CONTEXT_LENGTH_NOTE =
+	"The prompt exceeded the model's context window. Other routes for this model share the same window, so none was tried. Shrink the oversized input (a large event payload, attachment, or tool result) or start a new thread, then retry.";
 
 /**
  * Status wording for the driver-bug advisory: the real 4xx when the error
@@ -1320,6 +1329,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				this.routeFailureChain.push({
 					routeId: outcome.routeId ?? outcome.routeKey,
 					error: formatError(outcome.error),
+					requestScoped: outcome.errorKind === "payload_too_large",
 				});
 			}
 			if (outcomes.length === 0) {
@@ -1756,7 +1766,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * operator sees every route's cause, not only the last one (#265). Cleared
 	 * on a successful turn.
 	 */
-	private routeFailureChain: Array<{ routeId: string; error: string }> = [];
+	private routeFailureChain: RouteFailureStep[] = [];
 
 	/** Local backends already failed over away from in the current chain. */
 	private failedOverBackends = new Set<string>();
@@ -1985,6 +1995,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			failureChain.push({
 				routeId: this.currentRouteLabel() ?? "unknown route",
 				error: formatError(error),
+				requestScoped: classifyRouteError(error) === "payload_too_large",
 			});
 		}
 		const chainError = formatRouteFailureChain(
@@ -2077,8 +2088,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			statusCode: getLlmStatusCode(error) ?? null,
 			model: getResolvedModelId(this.lastModelResolution, this.config.modelId || "unknown"),
 		});
-		const payloadNote =
-			classifyRouteError(error) === "payload_too_large" ? PAYLOAD_TOO_LARGE_NOTE : null;
+		const payloadNote = isContextLengthExceededError(error)
+			? CONTEXT_LENGTH_NOTE
+			: classifyRouteError(error) === "payload_too_large"
+				? PAYLOAD_TOO_LARGE_NOTE
+				: null;
 		const notes = [payloadNote, rateLimitNote].filter((n): n is string => n !== null);
 		const walkError = this.describeMixedWalkFailures(walk);
 		const terminalError = exhaustedSubstitute ? walkError.trimStart() : chainError + walkError;
@@ -4759,15 +4773,6 @@ function noticeIdentity(content: string): string | null {
 }
 
 /**
- * Compose the terminal error for a failed failover chain (#265): the final
- * error first, then every route that failed in order with its own cause, so a
- * usage cap on one provider and an expired key on the next are both visible in
- * the surfaced error. A single-route chain still names its route (#667): a
- * quota notice that names only the logical model hides which provider refused.
- * Routes the chain skipped as ineligible follow with their reasons (#684), so
- * an exhausted chain also says why no other route was tried.
- */
-/**
  * Record each failed relay attempt against this host's health for that remote
  * route, with the attempt's own error class and provider reset (#684, #720).
  * An attempt that delivered output and a request-scoped 413 are not route
@@ -4799,19 +4804,4 @@ function servedRelayRouteKey(
 	if (ref.hostName === undefined) return null;
 	const served = hosts.find((host) => host.host_name === ref.hostName);
 	return served ? relayHostRouteKey(served) : null;
-}
-
-function formatRouteFailureChain(
-	finalError: string,
-	chain: ReadonlyArray<{ routeId: string; error: string }>,
-	untried: ReadonlyArray<{ route: string; state: string }> = [],
-): string {
-	if (chain.length === 0) return finalError;
-	const skipped =
-		untried.length > 0
-			? ` [not tried: ${untried.map((entry) => `${entry.route}: ${entry.state}`).join("; ")}]`
-			: "";
-	if (chain.length === 1) return `${finalError} [route ${chain[0].routeId}]${skipped}`;
-	const steps = chain.map((step, i) => `${i + 1}. ${step.routeId}: ${step.error}`).join("; ");
-	return `${finalError} [all ${chain.length} routes failed: ${steps}]${skipped}`;
 }

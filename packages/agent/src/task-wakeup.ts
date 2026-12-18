@@ -138,6 +138,28 @@ export function parseTaskWakeup(
 	return attrs;
 }
 
+const WAKEUP_MARKER_RE = /<task-wakeup\s/;
+
+/**
+ * Whether an assembled LLM message is a scheduler wakeup (#748), so context
+ * accounting can give it its own section. Looks for the open tag near the
+ * start of the leading text, tolerating annotation prefixes.
+ */
+export function isTaskWakeupLLMMessage(message: {
+	role: string;
+	content: string | ReadonlyArray<{ type: string; text?: unknown }>;
+}): boolean {
+	if (message.role !== "developer") return false;
+	let text: string;
+	if (typeof message.content === "string") {
+		text = leadingText(message.content);
+	} else {
+		const first = message.content[0];
+		text = first?.type === "text" && typeof first.text === "string" ? first.text : "";
+	}
+	return WAKEUP_MARKER_RE.test(text.slice(0, 512));
+}
+
 /** Compact one-line marker for an earlier firing. */
 function collapsedTaskWakeupMarker(attrs: Record<string, string>): string {
 	const parts = [`<${TASK_WAKEUP_TAG}`];

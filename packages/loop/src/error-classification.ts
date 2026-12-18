@@ -222,9 +222,11 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  * - `auth`       — 401 / 403. The loop attempts a token refresh before backing
  *   off and only advises the operator when refresh fails (R-RT13).
  * - `payload_too_large` — 413 (or, with no status, a "request entity too large" /
- *   "payload too large" message). REQUEST-scoped, like a refusal: the route is
- *   healthy and every other route for the model receives the same oversized
- *   body, so it never backs a route off, never advises, and never fails over.
+ *   "payload too large" message), or a prompt past the model's context window
+ *   ("prompt is too long", "context_length_exceeded"; #748). REQUEST-scoped, like
+ *   a refusal: the route is healthy and every other route for the model receives
+ *   the same oversized request, so it never backs a route off, never advises,
+ *   and never fails over.
  * - `model_unavailable` — this route's account cannot serve the model (Bedrock's
  *   "data retention mode '<x>' is not available for this model", #651). Checked
  *   before the status partition: the same model on another route may work, so
@@ -268,6 +270,32 @@ export function isPayloadTooLargeError(error: unknown): boolean {
 	return messages.some((message) => PAYLOAD_TOO_LARGE_PATTERN.test(message));
 }
 
+/**
+ * Provider wording for a prompt past the model's context window (#748):
+ * Anthropic/Bedrock `prompt is too long`, OpenAI `maximum context length` /
+ * `context_length_exceeded`, Bedrock Converse `Input is too long`.
+ */
+const CONTEXT_LENGTH_EXCEEDED_PATTERN =
+	/\bprompt is too long\b|\bmaximum context length\b|\bcontext_length_exceeded\b|\binput is too long\b|\bcontext window\b.*\bexceed/i;
+
+/**
+ * Whether an error rejects the prompt as longer than the model's context
+ * window. Request-scoped like a 413: every route for the model shares the
+ * window, so another route rejects the same prompt. Only a client-error status
+ * (or none) qualifies; a rate limit, auth failure, or 5xx quoting the phrase
+ * keeps its own class.
+ */
+export function isContextLengthExceededError(error: unknown): boolean {
+	const statusCode = getLlmStatusCode(error);
+	if (statusCode !== undefined) {
+		if (statusCode < 400 || statusCode >= 500) return false;
+		if (statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429)
+			return false;
+	}
+	const { messages } = collectErrorSignals(error);
+	return messages.some((message) => CONTEXT_LENGTH_EXCEEDED_PATTERN.test(message));
+}
+
 export function classifyRouteError(error: unknown): RouteErrorClassification {
 	const message = error instanceof Error ? error.message : String(error);
 	const statusCode = getLlmStatusCode(error);
@@ -275,7 +303,9 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
 	if (isRateLimitStatus(statusCode, message)) return "rate_limit";
 	if (isModelRouteUnavailableError(error)) return "model_unavailable";
 	if (statusCode === 401 || statusCode === 403) return "auth";
-	if (isPayloadTooLargeError(error)) return "payload_too_large";
+	if (isPayloadTooLargeError(error) || isContextLengthExceededError(error)) {
+		return "payload_too_large";
+	}
 	if (statusCode === 400) return "driver_bug";
 	if (statusCode !== undefined && statusCode >= 500) return "server";
 	// No HTTP status: a known transport signature is a transport fault; anything
@@ -337,12 +367,13 @@ function isStreamTerminationError(error: unknown): boolean {
  * Whether an error is a route failure that warrants same-model failover
  * (spec §7.1): rate limit, 402/quota, auth, 5xx, driver-bug 400, transport.
  * Request-scoped outcomes are NOT route failures: a model refusal (R-RT15),
- * a 413 payload-too-large, and a relay executor's modality rejection. None
- * should back off the route or dispatch the same request to another route.
+ * a 413 payload-too-large, a prompt past the context window (#748), and a
+ * relay executor's modality rejection. None should back off the route or
+ * dispatch the same request to another route.
  */
 export function isRouteFailure(error: unknown): boolean {
 	if (error instanceof LLMRefusalError || error instanceof InferenceModalityMismatchError) {
 		return false;
 	}
-	return !isPayloadTooLargeError(error);
+	return !isPayloadTooLargeError(error) && !isContextLengthExceededError(error);
 }

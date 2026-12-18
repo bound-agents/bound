@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { claimDurableWorkByIds, listPendingIntakeDurableWorkForRef } from "@bound/core";
+import { randomUUID } from "node:crypto";
+import {
+	claimDurableWorkByIds,
+	findFileIdContentDeletedByPath,
+	insertRow,
+	listPendingIntakeDurableWorkForRef,
+	updateRow,
+} from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
 import type { Task } from "@bound/shared";
 import { escapeXmlAttr } from "@bound/shared";
@@ -55,6 +62,86 @@ interface IntakeEntry {
 }
 
 const DEFAULT_FALLBACK = "Execute scheduled task.";
+
+/**
+ * #748: default character budget for the folded `<connector-events>` block.
+ * About 75k tokens, which leaves room in the smallest context window that
+ * serves event threads. Rows past the budget stay `pending` and re-arm the
+ * task for the next firing.
+ */
+const DEFAULT_EVENT_WAKEUP_BUDGET_CHARS = 300_000;
+
+export interface EventWakeupOptions {
+	/** Character budget for the folded event block (default {@link DEFAULT_EVENT_WAKEUP_BUDGET_CHARS}). */
+	budgetChars?: number;
+}
+
+/** VFS path holding the full body of an event truncated to fit a wakeup. */
+function wakeupPayloadPath(durableId: string): string {
+	return `/home/user/.wakeup-payloads/${durableId}.txt`;
+}
+
+/**
+ * Persist an oversized event's raw payload to the synced `files` table so the
+ * truncated wakeup can point at it. A re-fold of the same row (boot recovery
+ * reset it to pending) reuses the stored copy.
+ */
+function persistWakeupPayload(db: Database, siteId: string, path: string, payload: string): void {
+	const existing = findFileIdContentDeletedByPath(db, path);
+	const now = new Date().toISOString();
+	if (existing) {
+		if (existing.deleted === 0 && existing.content === payload) return;
+		updateRow(
+			db,
+			"files",
+			existing.id,
+			{ content: payload, size_bytes: payload.length, deleted: 0, modified_at: now },
+			siteId,
+		);
+		return;
+	}
+	insertRow(
+		db,
+		"files",
+		{
+			id: randomUUID(),
+			path,
+			content: payload,
+			is_binary: 0,
+			size_bytes: payload.length,
+			created_at: now,
+			modified_at: now,
+			deleted: 0,
+			created_by: null,
+			host_origin: siteId,
+		},
+		siteId,
+	);
+}
+
+function eventAttrs(entry: IntakeEntry, index: number): string {
+	return [
+		`index="${index}"`,
+		`received="${escapeXmlAttr(entry.received_at)}"`,
+		`kind="${escapeXmlAttr(entry.kind)}"`,
+		`source-site="${escapeXmlAttr(entry.source_site_id)}"`,
+	].join(" ");
+}
+
+/**
+ * Side-effect-free size estimate of an event node, used to pick rows before
+ * claiming them. Connector bodies are sized by their raw payload, which only
+ * shrinks once inline base64 images are lifted out.
+ */
+function estimateEventNodeChars(entry: IntakeEntry, index: number): number {
+	const body =
+		entry.kind === "advisory_event"
+			? renderAdvisoryEventBody(entry.payload)
+			: entry.kind === "connector_intake"
+				? entry.payload
+				: inlineWebhookEnvelopeBody(entry.payload);
+	return `<event ${eventAttrs(entry, index)}>\n`.length + body.length + "\n</event>\n".length;
+}
 
 /**
  * #177: webhook envelopes are stored as a JSON string whose `body` field holds
@@ -218,8 +305,10 @@ export function buildEventWakeupContent(
 	db: Database,
 	task: Task,
 	targetSiteId: string,
+	options: EventWakeupOptions = {},
 ): EventWakeupContent {
 	const fallback = task.payload ?? DEFAULT_FALLBACK;
+	const budget = Math.max(1, options.budgetChars ?? DEFAULT_EVENT_WAKEUP_BUDGET_CHARS);
 
 	if (task.type !== "event" || !task.thread_id) {
 		return { content: fallback, durableClaims: [], images: [] };
@@ -250,6 +339,20 @@ export function buildEventWakeupContent(
 		a.received_at < b.received_at ? -1 : a.received_at > b.received_at ? 1 : 0,
 	);
 
+	// #748: take rows oldest-first until the budget runs out. The first row is
+	// always taken (truncated below when it alone exceeds the budget), so one
+	// oversized event can never wedge the queue. Rows past the cut are never
+	// claimed: they stay pending and the scheduler re-arms for them.
+	const selected: IntakeEntry[] = [];
+	let used = 0;
+	for (const entry of merged) {
+		const size = estimateEventNodeChars(entry, selected.length + 1);
+		if (selected.length > 0 && used + size > budget) break;
+		selected.push(entry);
+		used += size;
+	}
+	const remaining = merged.length - selected.length;
+
 	// Claim the durable rows we're about to fold (pending -> processing) under a
 	// fresh per-row token. Ordering is preserved: we already have the rows; the
 	// claim only stamps ownership. A row that lost its pending state between the
@@ -257,11 +360,11 @@ export function buildEventWakeupContent(
 	// we can't acknowledge.
 	const claimedRows = claimDurableWorkByIds(
 		db,
-		merged.map((entry) => entry.durableId),
+		selected.map((entry) => entry.durableId),
 		targetSiteId,
 	);
 	const claimTokenById = new Map(claimedRows.map((row) => [row.id, row.claim_token as string]));
-	const folded = merged.filter((entry) => claimTokenById.has(entry.durableId));
+	const folded = selected.filter((entry) => claimTokenById.has(entry.durableId));
 
 	if (folded.length === 0) {
 		return { content: fallback, durableClaims: [], images: [] };
@@ -286,23 +389,25 @@ export function buildEventWakeupContent(
 	const images: ContentBlock[] = [];
 	const eventNodes = folded
 		.map((entry, i) => {
-			const attrs = [
-				`index="${i + 1}"`,
-				`received="${escapeXmlAttr(entry.received_at)}"`,
-				`kind="${escapeXmlAttr(entry.kind)}"`,
-				`source-site="${escapeXmlAttr(entry.source_site_id)}"`,
-			].join(" ");
-			const body =
+			const attrs = eventAttrs(entry, i + 1);
+			let body =
 				entry.kind === "advisory_event"
 					? renderAdvisoryEventBody(entry.payload)
 					: entry.kind === "connector_intake"
 						? extractConnectorImages(db, targetSiteId, entry.payload, images)
 						: inlineWebhookEnvelopeBody(entry.payload);
+			if (body.length > budget) {
+				const path = wakeupPayloadPath(entry.durableId);
+				persistWakeupPayload(db, targetSiteId, path, entry.payload);
+				const preview = body.slice(0, Math.floor(budget / 2));
+				body = `[Event body truncated: ${body.length} characters exceeded the ${budget}-character wakeup budget. Full payload: query "SELECT length(content) AS chars, json_quote(substr(content, 1, 4000)) AS body_json FROM files WHERE path = '${path}' AND deleted = 0" (page with substr offsets)]\n${preview}`;
+			}
 			return `<event ${attrs}>\n${body}\n</event>`;
 		})
 		.join("\n");
 
-	const envelope = `<connector-events trigger="${escapeXmlAttr(triggerSpec)}" count="${folded.length}">\n${eventNodes}\n</connector-events>`;
+	const remainingAttr = remaining > 0 ? ` remaining="${remaining}"` : "";
+	const envelope = `<connector-events trigger="${escapeXmlAttr(triggerSpec)}" count="${folded.length}"${remainingAttr}>\n${eventNodes}\n</connector-events>`;
 
 	const standing = task.payload ? `\n\nStanding task payload:\n${task.payload}` : "";
 

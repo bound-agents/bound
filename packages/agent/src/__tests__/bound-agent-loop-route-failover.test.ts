@@ -430,4 +430,42 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 		expect(result.error).toContain("all 2 routes failed");
 		expect(result.error).not.toContain("not tried");
 	});
+
+	it("does not walk same-window routes on a prompt-too-long rejection (#748)", async () => {
+		const tooLong = new FailingBackend(
+			() => new LLMError("prompt is too long: 1206928 tokens > 1000000 maximum", "bedrock", 400),
+		);
+		const other = new TextBackend("same window, must not run");
+		const router = makeRouter(tooLong, other);
+
+		const result = await makeLoop(router).run();
+
+		expect(tooLong.calls).toBe(1);
+		expect(other.calls).toBe(0);
+		expect(router.getRouteHealthState("route-a").status).toBe("healthy");
+		expect(result.error).toContain("prompt is too long");
+		expect(result.error).toContain("exceeded the model's context window");
+		const advisories = db
+			.query(
+				"SELECT COUNT(*) AS n FROM advisories WHERE thread_id = ? AND type = 'route_driver_bug'",
+			)
+			.get(threadId) as { n: number };
+		expect(advisories.n).toBe(0);
+	});
+
+	it("headlines a prompt-too-long cause ahead of an earlier route's quota error (#748)", async () => {
+		const quota = new FailingBackend(
+			() => new LLMError("You have exceeded your monthly quota", "github-copilot", 402),
+		);
+		const tooLong = new FailingBackend(
+			() => new LLMError("prompt is too long: 1206928 tokens > 1000000 maximum", "bedrock", 400),
+		);
+
+		const result = await makeLoop(makeRouter(quota, tooLong)).run();
+
+		const error = result.error ?? "";
+		expect(error.indexOf("prompt is too long")).toBeGreaterThanOrEqual(0);
+		expect(error.indexOf("prompt is too long")).toBeLessThan(error.indexOf("monthly quota"));
+		expect(error).toContain("all 2 routes failed");
+	});
 });

@@ -104,7 +104,7 @@ import {
 	wrapVolatileContext,
 } from "./summary-extraction.js";
 import { buildStaticSystemParts } from "./system-parts";
-import { collapseTaskWakeups } from "./task-wakeup";
+import { collapseTaskWakeups, isTaskWakeupLLMMessage } from "./task-wakeup";
 import { sanitizeToolPairs } from "./tool-pair-sanitize";
 import { TOOL_RESULT_OFFLOAD_THRESHOLD } from "./tool-result-offload";
 import { collectThreadPinnedSkills } from "./tools/skill-utils";
@@ -2137,21 +2137,26 @@ Original output was too large for the context window. If you need the full conte
 	let userTokens = 0;
 	let assistantTokens = 0;
 	let toolResultTokens = 0;
+	// #748: scheduler wakeups are developer rows that carry folded event
+	// payloads. They count toward history under their own child section.
+	let wakeupTokens = 0;
 
 	for (const msg of finalAnnotated) {
 		const tokens = tokensForMessage(msg);
 		if (msg.role === "user") userTokens += tokens;
 		else if (msg.role === "assistant" || msg.role === "tool_call") assistantTokens += tokens;
 		else if (msg.role === "tool_result") toolResultTokens += tokens;
+		else if (isTaskWakeupLLMMessage(msg)) wakeupTokens += tokens;
 	}
 
 	if (userTokens > 0) historyChildren.push({ name: "user", tokens: userTokens });
 	if (assistantTokens > 0) historyChildren.push({ name: "assistant", tokens: assistantTokens });
 	if (toolResultTokens > 0) historyChildren.push({ name: "tool_result", tokens: toolResultTokens });
+	if (wakeupTokens > 0) historyChildren.push({ name: "task-wakeup", tokens: wakeupTokens });
 
 	sections.push({
 		name: "history",
-		tokens: userTokens + assistantTokens + toolResultTokens,
+		tokens: userTokens + assistantTokens + toolResultTokens + wakeupTokens,
 		children: historyChildren.length > 0 ? historyChildren : undefined,
 	});
 
@@ -2646,7 +2651,8 @@ Original output was too large for the context window. If you need the full conte
 		const suffixTokens = suffixContent ? countTokens(suffixContent) : 0;
 		// The stable system prompt is not in `assembled`, so the session-frozen
 		// block (part of it) is added explicitly; it is counted exactly once here.
-		const nonHistoryTokens = systemTokens + suffixTokens + toolTokens + frozenSessionTokens;
+		const nonHistoryTokens =
+			systemTokens + suffixTokens + toolTokens + frozenSessionTokens + wakeupTokens;
 		const headroom = contextWindow - nonHistoryTokens;
 
 		if (headroom < 2000) {
@@ -2864,12 +2870,14 @@ Original output was too large for the context window. If you need the full conte
 				let postTruncUserTokens = 0;
 				let postTruncAssistantTokens = 0;
 				let postTruncToolResultTokens = 0;
+				let postTruncWakeupTokens = 0;
 				for (const msg of remaining) {
 					const tokens = tokensForMessage(msg);
 					if (msg.role === "user") postTruncUserTokens += tokens;
 					else if (msg.role === "assistant" || msg.role === "tool_call")
 						postTruncAssistantTokens += tokens;
 					else if (msg.role === "tool_result") postTruncToolResultTokens += tokens;
+					else if (isTaskWakeupLLMMessage(msg)) postTruncWakeupTokens += tokens;
 				}
 
 				const histIdx = sections.findIndex((s) => s.name === "history");
@@ -2881,6 +2889,8 @@ Original output was too large for the context window. If you need the full conte
 						postTruncChildren.push({ name: "assistant", tokens: postTruncAssistantTokens });
 					if (postTruncToolResultTokens > 0)
 						postTruncChildren.push({ name: "tool_result", tokens: postTruncToolResultTokens });
+					if (postTruncWakeupTokens > 0)
+						postTruncChildren.push({ name: "task-wakeup", tokens: postTruncWakeupTokens });
 
 					// Replace the pre-truncation history section with post-truncation
 					// values. When the middle tier is active, also insert sections for
@@ -2894,7 +2904,11 @@ Original output was too large for the context window. If you need the full conte
 					}
 					newSections.push({
 						name: "history",
-						tokens: postTruncUserTokens + postTruncAssistantTokens + postTruncToolResultTokens,
+						tokens:
+							postTruncUserTokens +
+							postTruncAssistantTokens +
+							postTruncToolResultTokens +
+							postTruncWakeupTokens,
 						children: postTruncChildren.length > 0 ? postTruncChildren : undefined,
 					});
 
@@ -3159,6 +3173,7 @@ export function rebuildWarmSections(params: {
 	let userTokens = 0;
 	let assistantTokens = 0;
 	let toolResultTokens = 0;
+	let wakeupTokens = 0;
 	const historyEnd = params.storedMessages.length - 1; // exclude trailing volatile dev
 	for (let i = 0; i < historyEnd; i++) {
 		const msg = params.storedMessages[i];
@@ -3167,14 +3182,16 @@ export function rebuildWarmSections(params: {
 		if (msg.role === "user") userTokens += tokens;
 		else if (msg.role === "assistant" || msg.role === "tool_call") assistantTokens += tokens;
 		else if (msg.role === "tool_result") toolResultTokens += tokens;
+		else if (isTaskWakeupLLMMessage(msg)) wakeupTokens += tokens;
 	}
 	if (userTokens > 0) historyChildren.push({ name: "user", tokens: userTokens });
 	if (assistantTokens > 0) historyChildren.push({ name: "assistant", tokens: assistantTokens });
 	if (toolResultTokens > 0) historyChildren.push({ name: "tool_result", tokens: toolResultTokens });
+	if (wakeupTokens > 0) historyChildren.push({ name: "task-wakeup", tokens: wakeupTokens });
 
 	sections.push({
 		name: "history",
-		tokens: userTokens + assistantTokens + toolResultTokens,
+		tokens: userTokens + assistantTokens + toolResultTokens + wakeupTokens,
 		children: historyChildren.length > 0 ? historyChildren : undefined,
 	});
 
