@@ -339,8 +339,8 @@ Root filesystem for the `bms_bash` guest.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `distro` | `"alpine"` \| `"debian"` \| `"builtin"` \| `{ "file": string }` | `"alpine"` | `alpine` or `debian` downloads that image from the unkernel release once, checks its SHA-256, and reuses the cached copy. `builtin` boots the BusyBox base system embedded in Bound, which needs no download but has no CA certificates. `{ "file": path }` boots a local read-only erofs or ext4 image labelled `kwroot`. |
-| `offline_fallback` | bool | `true` | For `alpine` and `debian`: when the image cannot be downloaded because the network is unreachable and no cached copy exists, boot the embedded base system instead of failing every `bms_bash` command. A checksum mismatch always fails. |
+| `distro` | `"alpine"` \| `"debian"` \| `"builtin"` \| `{ "file": string }` | `"alpine"` | `alpine` or `debian` downloads that image from the unkernel release once, checks its SHA-256, and reuses the cached copy. `builtin` boots the BusyBox base system embedded in Bound, which needs no download but has no CA certificates and no network access. `{ "file": path }` boots a local read-only erofs or ext4 image labelled `kwroot`. |
+| `offline_fallback` | bool | `true` | For `alpine` and `debian`: when the image cannot be downloaded because the network is unreachable and no cached copy exists, boot the embedded base system instead of failing every `bms_bash` command. The fallback system has no network access. A checksum mismatch always fails. |
 
 ```json
 {

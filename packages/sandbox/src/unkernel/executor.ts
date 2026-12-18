@@ -899,20 +899,25 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		}
 		const bootCommands = new Map(registered);
 		const bootNetwork = network;
+		// The embedded base system (builtin, or an offlineFallback boot) has no CA
+		// bundle, and its busybox wget speaks TLS without verifying certificates
+		// (#728). It never reaches an external name: only internal routes, which
+		// are host-side plain-HTTP services, stay reachable.
+		const externalNetwork: UnkernelNetworkPolicy = distro ? bootNetwork : "deny";
 		const bootRoutes = options.internalRoutes?.() ?? [];
 		const relay =
 			bootRoutes.length > 0
 				? startHostAllowlistRelay({
-						allowedHosts: typeof bootNetwork === "object" ? bootNetwork.allowedHosts : [],
-						allowAll: bootNetwork === "allow",
+						allowedHosts: typeof externalNetwork === "object" ? externalNetwork.allowedHosts : [],
+						allowAll: externalNetwork === "allow",
 						internalRoutes: bootRoutes,
 					})
-				: typeof bootNetwork === "object"
-					? startHostAllowlistRelay({ allowedHosts: bootNetwork.allowedHosts })
+				: typeof externalNetwork === "object"
+					? startHostAllowlistRelay({ allowedHosts: externalNetwork.allowedHosts })
 					: null;
 		const bootNet = relay
 			? allowlistNetSpec(relay)
-			: bootNetwork === "allow"
+			: externalNetwork === "allow"
 				? UNKERNEL_DIRECT_NET
 				: undefined;
 		bootCount++;

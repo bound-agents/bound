@@ -320,6 +320,8 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		await file.close?.();
 	}
 	const base = { platform: "linux", arch: "arm64" } as const;
+	/** Network policies apply to distro images; the base system never gets a NIC (#728). */
+	const imageRoot = { kind: "file", path: UNKERNEL_WASM_PATH } as const;
 
 	test("returns aborted immediately when AbortSignal is already aborted", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
@@ -380,6 +382,7 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			createUnkernelExecutor({
 				clusterFs: fs,
 				...base,
+				distro: imageRoot,
 				...(network ? { network } : {}),
 				loadModule: fakeLoader(async (opts) => {
 					bootNets.push((opts as unknown as { net?: unknown }).net);
@@ -406,6 +409,7 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		const executor = createUnkernelExecutor({
 			clusterFs: fs,
 			...base,
+			distro: imageRoot,
 			network: { allowedHosts: ["api.github.com"] },
 			loadModule: fakeLoader(async (opts) => {
 				bootNets.push((opts as unknown as { net: (typeof bootNets)[number] }).net);
@@ -538,6 +542,7 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		const executor = createUnkernelExecutor({
 			clusterFs: fs,
 			...base,
+			distro: imageRoot,
 			network: "allow",
 			loadModule: fakeLoader(async (opts) => {
 				bootNets.push((opts as unknown as { net?: unknown }).net);

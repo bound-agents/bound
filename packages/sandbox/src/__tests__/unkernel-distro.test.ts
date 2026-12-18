@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { DistroFetchError, type FetchDistroOptions, MemoryFs } from "unkernel";
+import { DistroFetchError, type FetchDistroOptions, MemoryFs, wispBackend } from "unkernel";
 import { createClusterFs } from "../cluster-fs";
 import { createSandbox } from "../sandbox-factory";
 import {
@@ -15,7 +15,11 @@ import {
 } from "../unkernel/distro";
 import { createUnkernelExecutor } from "../unkernel/executor";
 
-type BootOpts = { distro?: unknown; mounts: Record<string, { fs: MemoryFs }> };
+type BootOpts = {
+	distro?: unknown;
+	net?: { kind: string; backend: { kind: string; servers?: string } };
+	mounts: Record<string, { fs: MemoryFs }>;
+};
 type ExecCall = { args: string[]; opts: Record<string, unknown> };
 
 let dir: string;
@@ -77,7 +81,12 @@ const base = { platform: "linux", arch: "arm64" } as const;
 
 function executorWith(
 	distro: UnkernelDistroSpec | undefined,
-	extra: { fetchDistro?: FetchUnkernelDistro; idleTimeoutMs?: number } = {},
+	extra: Partial<
+		Pick<
+			Parameters<typeof createUnkernelExecutor>[0],
+			"fetchDistro" | "idleTimeoutMs" | "network" | "internalRoutes"
+		>
+	> = {},
 ) {
 	const fake = fakeUnkernel();
 	const executor = createUnkernelExecutor({
@@ -427,5 +436,73 @@ describe("unkernel executor distro wiring (host-independent)", () => {
 			unkernel: { distro: { kind: "file", path: "" } as UnkernelDistroSpec },
 		}).catch((e: unknown) => e);
 		expect(sandbox).toBeInstanceOf(UnkernelDistroError);
+	});
+});
+
+describe("builtin root never reaches the network (#728)", () => {
+	// The base system's busybox wget speaks TLS without verifying certificates
+	// and has no CA bundle, so a builtin-rooted guest boots with no external
+	// network under every policy.
+	test("builtin boots with no net device under allow and allowedHosts", async () => {
+		for (const network of ["allow", { allowedHosts: ["example.com"] }] as const) {
+			const { fake, executor } = executorWith({ kind: "builtin" }, { network });
+			expect((await executor.exec("true")).exitCode).toBe(0);
+			expect((await executor.exec("true")).exitCode).toBe(0);
+			// The requested policy is kept; the warm VM is reused, not rebooted per command.
+			expect(executor.network).toEqual(network);
+			expect(executor.bootCount).toBe(1);
+			expect(fake.boots[0]?.net).toBeUndefined();
+			await executor.dispose();
+		}
+	});
+
+	test("an offlineFallback boot of the base system gets no network either", async () => {
+		const { fake, executor } = executorWith(
+			{ kind: "named", name: "alpine", offlineFallback: true },
+			{ fetchDistro: offlineFetch(), network: "allow" },
+		);
+		expect((await executor.exec("true")).exitCode).toBe(0);
+		expect(executor.distroFallback?.name).toBe("alpine");
+		expect(fake.boots[0]?.net).toBeUndefined();
+		await executor.dispose();
+	});
+
+	test("a distro image keeps the requested network", async () => {
+		const { fake, executor } = executorWith({ kind: "file", path: image }, { network: "allow" });
+		await executor.exec("true");
+		expect(fake.boots[0]?.net).toEqual({ kind: "net", backend: { kind: "direct" } });
+		await executor.dispose();
+	});
+
+	test("builtin keeps internal routes but refuses every external name", async () => {
+		const { fake, executor } = executorWith(
+			{ kind: "builtin" },
+			{
+				network: "allow",
+				internalRoutes: () => [{ host: "bound", port: 80, target: { host: "127.0.0.1", port: 9 } }],
+			},
+		);
+		await executor.exec("true");
+		const net = fake.boots[0]?.net;
+		expect(net?.backend.kind).toBe("wisp");
+		const backend = wispBackend(net?.backend.servers as string);
+		try {
+			const refused = await new Promise<Error | null>((resolve) => {
+				backend.connect(
+					{ host: "expired.badssl.com", port: 443 },
+					{
+						onConnect: () => {},
+						onData: () => {},
+						onEnd: () => {},
+						onDrain: () => {},
+						onClose: (e: Error | null) => resolve(e),
+					},
+				);
+			});
+			expect(refused?.message).toContain("blocked by the proxy");
+		} finally {
+			backend.close();
+			await executor.dispose();
+		}
 	});
 });
