@@ -149,6 +149,7 @@ export {
 	type LateResponseTracker,
 	type ScalarResponseOutcome,
 } from "./relay-await-helpers.js";
+export { recoverRelayOwnedClientToolCalls } from "./relay-client-reconcile.js";
 export { createRelayInferenceStream } from "./relay-inference-stream.js";
 export type {
 	ClientToolResolver,

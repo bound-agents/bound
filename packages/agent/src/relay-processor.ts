@@ -14,6 +14,7 @@ import {
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	findClientToolCallByRelayRequest,
 	findHostNameAndVersionById,
 	getClientToolCallStatus,
 	getMcpDisabledTools,
@@ -117,6 +118,7 @@ import {
 	InferenceRequestPartAssembler,
 } from "./inference-request-parts.js";
 import { coerceArgsFromSchema } from "./mcp-arg-coercion.js";
+import { RELAY_CLIENT_INDETERMINATE_ERROR } from "./relay-client-reconcile.js";
 import {
 	resolveTopologyRole,
 	routeRelayRequest,
@@ -2004,6 +2006,22 @@ export class RelayProcessor {
 		// under re-drive: a duplicated relay re-enqueues, and the WS handler dedups
 		// the result on call_id (AC.7c) while enqueueToolResult is idempotent on
 		// (thread_id, call_id).
+		// A redelivered request (the inbound row went back to pending, e.g. after
+		// a restart) must never run the call a second time (#786). Re-await a call
+		// still in flight; otherwise answer from what is already known.
+		const prior = findClientToolCallByRelayRequest(this.db, entry.id);
+		if (prior) {
+			if (prior.status === "pending" || prior.status === "processing") {
+				const timeoutMs = payload.timeout_ms > 0 ? payload.timeout_ms : 30_000;
+				this.awaitClientResult(entry, payload, timeoutMs, prior.message_id).catch(() => {});
+				return null;
+			}
+			const known = this.readClientToolResult(payload.thread_id, payload.call_id);
+			if (known) this.relayClientResult(entry, payload.call_id, known.content, known.isError);
+			else this.relayClientError(entry, RELAY_CLIENT_INDETERMINATE_ERROR, { retriable: false });
+			return null;
+		}
+
 		let dispatchEntryId: string;
 		try {
 			dispatchEntryId = enqueueClientToolCall(
@@ -2016,8 +2034,13 @@ export class RelayProcessor {
 				},
 				connectionId,
 				// The producer's loop owns continuation (#783): the WS result
-				// handler must not wake a local loop for this call.
-				{ relayOwned: true },
+				// handler must not wake a local loop for this call. The request
+				// identity lets boot recovery answer the producer (#786).
+				{
+					relayOwned: true,
+					relayRequestId: entry.id,
+					...(entry.source_site_id ? { relaySourceSite: entry.source_site_id } : {}),
+				},
 			);
 		} catch (error) {
 			this.logger.error("[relay] client_tool: enqueue failed", {

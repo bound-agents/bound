@@ -96,6 +96,8 @@ export {
 	expireClientToolCallIfInFlight,
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
+	expireRelayOwnedClientToolCalls,
+	findClientToolCallByRelayRequest,
 	findClientToolCallEntry,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,

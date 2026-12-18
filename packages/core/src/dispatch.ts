@@ -39,6 +39,10 @@ export interface DispatchEntry {
 	 * (#783). Its result belongs to the relay awaiter, never to a local wake.
 	 */
 	relay_owned?: boolean;
+	/** Relay request id a relayed call's verdict correlates by (#786). */
+	relay_request_id?: string;
+	/** Producer site that relayed the call and awaits its verdict (#786). */
+	relay_source_site?: string;
 }
 
 /** JSON payload of a `dispatch_message` durable row. */
@@ -51,6 +55,10 @@ export interface DispatchWorkPayload {
 	connection_id?: string | null;
 	/** Set on a `client_tool_call` whose loop runs on another host (#783). */
 	relay_owned?: boolean;
+	/** Relay request id a relayed call's verdict correlates by (#786). */
+	relay_request_id?: string;
+	/** Producer site that relayed the call (#786). */
+	relay_source_site?: string;
 }
 
 // Event type constants
@@ -145,7 +153,7 @@ export function enqueueClientToolCall(
 	threadId: string,
 	payload: { call_id: string; tool_name: string; arguments: Record<string, unknown> },
 	connectionId: string,
-	options: { relayOwned?: boolean } = {},
+	options: { relayOwned?: boolean; relayRequestId?: string; relaySourceSite?: string } = {},
 ): string {
 	const messageId = randomUUID();
 	insertDurableWork(db, {
@@ -159,6 +167,8 @@ export function enqueueClientToolCall(
 			event_payload: JSON.stringify(payload),
 			connection_id: connectionId,
 			...(options.relayOwned ? { relay_owned: true } : {}),
+			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
+			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -296,6 +306,8 @@ function toClientEntry(row: ClientCallRow): DispatchEntry {
 		modified_at: row.consumed_at ?? row.claimed_at ?? row.created_at,
 		durable_work_id: row.id,
 		...(payload.relay_owned ? { relay_owned: true } : {}),
+		...(payload.relay_request_id ? { relay_request_id: payload.relay_request_id } : {}),
+		...(payload.relay_source_site ? { relay_source_site: payload.relay_source_site } : {}),
 	};
 }
 
@@ -619,6 +631,29 @@ export function resetProcessingClientToolCalls(db: Database): number {
 		     payload = json_set(payload, '$.connection_id', NULL)
 		 WHERE ${CLIENT_CALL_SCOPE} AND claim_state = 'processing'`,
 	).changes;
+}
+
+/**
+ * Boot recovery for relay-owned client tool calls (#786). The relay awaiter
+ * that would have returned their verdict to the producer died with the
+ * previous process, and the inbound request may already be consumed, so a
+ * redelivered call could repeat a side effect with nowhere to send the
+ * result. Expire every in-flight relay-owned call instead and return the
+ * entries as they were before expiry (`status` tells a call sent to the
+ * client from one that never left the admission queue).
+ */
+export function expireRelayOwnedClientToolCalls(db: Database): DispatchEntry[] {
+	return expireAndReturnClientCalls(db, "json_extract(payload, '$.relay_owned') = 1", []);
+}
+
+/** The client tool call enqueued for one relay request, or null (#786). */
+export function findClientToolCallByRelayRequest(
+	db: Database,
+	requestId: string,
+): DispatchEntry | null {
+	return (
+		selectClientCalls(db, "json_extract(payload, '$.relay_request_id') = ?", [requestId])[0] ?? null
+	);
 }
 
 type DispatchRow = { id: string; payload: string; created_at: string };

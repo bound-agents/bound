@@ -13,7 +13,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { loadModelBackendsConfig, seedBundledSkills } from "@bound/agent";
+import {
+	loadModelBackendsConfig,
+	recoverRelayOwnedClientToolCalls,
+	resolveTopologyRole,
+	seedBundledSkills,
+} from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
 	createAppContext,
@@ -448,6 +453,20 @@ export async function initBootstrap(
 			);
 		} else {
 			appContext.logger.info("[recovery] No crashed tasks found");
+		}
+
+		// Relay-owned calls lost their awaiter with the previous process: answer
+		// the producer and retire them so the reset below never redelivers them
+		// to a reconnecting client (#786).
+		const relayOwnedRecovered = recoverRelayOwnedClientToolCalls(
+			appContext.db,
+			appContext.siteId,
+			resolveTopologyRole(appContext.optionalConfig),
+		);
+		if (relayOwnedRecovered > 0) {
+			appContext.logger.info(
+				`[recovery] Answered ${relayOwnedRecovered} relay-owned client tool call(s) without redelivery`,
+			);
 		}
 
 		// Client tool calls sent to a connection that died with the previous

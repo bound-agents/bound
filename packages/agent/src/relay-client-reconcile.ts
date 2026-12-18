@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+	expireRelayOwnedClientToolCalls,
 	findLatestToolResultRowByCallId,
 	listRelayPendingClientToolResults,
 	updateRow,
@@ -11,6 +12,85 @@ import {
 	parseJsonSafe,
 } from "@bound/shared";
 import { readDurableResponseEntry } from "./relay-await-helpers";
+import { routeRelayResponse } from "./relay-router";
+import type { TopologyRole } from "./topology";
+
+/**
+ * Error a session host relays for a call it sent to the client but can no
+ * longer answer for (#786): the call may have run, so it must not be retried.
+ */
+export const RELAY_CLIENT_INDETERMINATE_ERROR =
+	"The session host restarted while this client tool call was running; its outcome is unknown. Check its effect before repeating it.";
+
+/**
+ * Session-host boot recovery for relay-owned client tool calls (#786).
+ *
+ * The relay awaiter that would have returned a verdict died with the previous
+ * process, and the inbound request was already consumed, so the ordinary
+ * client-call reset would redeliver the call to a reconnecting client and
+ * repeat its side effect with no route back to the producer. Instead every
+ * in-flight relay-owned call is expired (never redelivered) and answered:
+ * a persisted result relays as `client_result`; a call never sent to the
+ * client relays a retriable error that attests it did not run; a call sent
+ * to the client relays a non-retriable indeterminate error. Responses use the
+ * awaiter's `response:<requestId>` fence, so one that already left is not
+ * duplicated. No local wake is queued: the producer owns the loop.
+ *
+ * Must run before `resetProcessingClientToolCalls`. Returns calls answered.
+ */
+export function recoverRelayOwnedClientToolCalls(
+	db: Database,
+	siteId: string,
+	topologyRole?: TopologyRole,
+): number {
+	let answered = 0;
+	for (const entry of expireRelayOwnedClientToolCalls(db)) {
+		if (!entry.relay_request_id || !entry.relay_source_site || !entry.event_payload) continue;
+		let callId: string | undefined;
+		try {
+			callId = (JSON.parse(entry.event_payload) as { call_id?: string }).call_id;
+		} catch {
+			callId = undefined;
+		}
+		if (!callId) continue;
+		const known = findLatestToolResultRowByCallId(db, entry.thread_id, callId);
+		const response = known
+			? {
+					kind: "client_result" as const,
+					payload: {
+						call_id: callId,
+						content: known.content,
+						is_error: (known.exit_code ?? 0) !== 0,
+					},
+				}
+			: entry.status === "pending"
+				? {
+						kind: "error" as const,
+						payload: {
+							error:
+								"The session host restarted before sending this client tool call to the client",
+							retriable: true,
+							definitely_not_executed: true,
+						},
+					}
+				: {
+						kind: "error" as const,
+						payload: { error: RELAY_CLIENT_INDETERMINATE_ERROR, retriable: false },
+					};
+		const routed = routeRelayResponse(db, {
+			targetSiteId: entry.relay_source_site,
+			sourceSiteId: siteId,
+			kind: response.kind,
+			refId: entry.relay_request_id,
+			idempotencyKey: `response:${entry.relay_request_id}`,
+			payload: JSON.stringify(response.payload),
+			timeoutMs: 5 * 60 * 1000,
+			topologyRole,
+		});
+		if (routed.path !== "error") answered++;
+	}
+	return answered;
+}
 
 /**
  * Metadata key on a producer `tool_result` row whose relayed client tool wait
