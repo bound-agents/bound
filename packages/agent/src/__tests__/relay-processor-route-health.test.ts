@@ -280,7 +280,70 @@ describe("RelayProcessor durable lanes (#455)", () => {
 		}
 	});
 
-	it("stop() unsubscribes both lanes from relay:inbox", async () => {
+	// #658: a relayed inference queued behind a slow main-lane handler sat pending
+	// past the requester's first-token deadline. The requester then cancelled, the
+	// control lane recorded the cancel, and the late claim skipped the request
+	// silently: no executor log line, no response, a `before-response` timeout.
+	it("inference starts while a slow platform_request handler is in flight", async () => {
+		const bus = eventBus();
+		const infos: Array<{ message: string; fields: unknown }> = [];
+		const capture = {
+			...logger,
+			info: (message: string, fields?: unknown) => {
+				infos.push({ message, fields });
+			},
+		} as Logger;
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map(),
+			routerWith(new ScriptedBackend("ok")),
+			capture,
+			bus,
+		);
+		let releaseSlow: () => void = () => {};
+		let slowStarted = false;
+		processor.setPlatformMcpRegistry({
+			getClient: () => ({
+				request: () => {
+					slowStarted = true;
+					return new Promise((resolve) => {
+						releaseSlow = () => resolve({ ok: true });
+					});
+				},
+			}),
+		} as never);
+		const slowId = insertWork("platform_request", {
+			server_name: "discord",
+			method: "tools/call",
+			params: {},
+		});
+		const handle = processor.start(10);
+		try {
+			await waitFor(() => slowStarted, { message: "slow platform_request never started" });
+			const { id, streamId } = insertInference();
+			bus.emit("relay:inbox", { stream_id: streamId, kind: "inference" });
+			await waitFor(
+				() =>
+					(
+						db
+							.query(
+								"SELECT COUNT(*) AS n FROM durable_work WHERE stream_id = ? AND kind = 'stream_end'",
+							)
+							.get(streamId) as { n: number }
+					).n > 0,
+				{ timeoutMs: 1_000, message: "inference stalled behind the slow platform_request" },
+			);
+			expect(responseKind(slowId)).toBeUndefined();
+			const claimed = infos.find((entry) => entry.message === "[relay] Inference request claimed");
+			expect(claimed?.fields).toMatchObject({ kind: "inference", streamId, requestId: id });
+		} finally {
+			releaseSlow();
+			handle.stop();
+		}
+	});
+
+	it("stop() unsubscribes every lane from relay:inbox", async () => {
 		const bus = eventBus();
 		const processor = new RelayProcessor(db, SITE, new Map(), null, logger, bus);
 		const handle = processor.start(60_000);

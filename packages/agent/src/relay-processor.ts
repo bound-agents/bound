@@ -204,8 +204,20 @@ const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 	"credential_mutate",
 ]);
 
+/**
+ * Inference request kinds served by their own durable lane (#658). Their
+ * handlers only validate the request and launch the stream without awaiting it,
+ * but on the main lane they queued behind every awaited handler there. A
+ * `tool_call` or `platform_request` that runs for a minute held a relayed
+ * inference `pending` past the requester's 60s first-token deadline, so the
+ * requester timed out `before-response` with nothing logged on the executor.
+ */
+const INFERENCE_LANE_KINDS: ReadonlySet<string> = new Set(["inference", "inference_part"]);
+
 const isControlLaneKind = (kind: string): boolean => CONTROL_LANE_KINDS.has(kind);
-const isMainLaneKind = (kind: string): boolean => !CONTROL_LANE_KINDS.has(kind);
+const isInferenceLaneKind = (kind: string): boolean => INFERENCE_LANE_KINDS.has(kind);
+const isMainLaneKind = (kind: string): boolean =>
+	!CONTROL_LANE_KINDS.has(kind) && !INFERENCE_LANE_KINDS.has(kind);
 
 /**
  * Every durable_work kind some consumer on this build claims. A pending row
@@ -683,6 +695,7 @@ export class RelayProcessor {
 
 		const process$ = lane$("main", isMainLaneKind, () => this.pruneIdempotencyCache());
 		const control$ = lane$("control", isControlLaneKind);
+		const inference$ = lane$("inference", isInferenceLaneKind);
 
 		// Separate prune interval (~every 60s)
 		const pruneInterval$ = scheduler ? interval(60_000, scheduler) : interval(60_000);
@@ -757,6 +770,7 @@ export class RelayProcessor {
 
 		sub.add(process$.subscribe());
 		sub.add(control$.subscribe());
+		sub.add(inference$.subscribe());
 		sub.add(prune$.subscribe());
 
 		return {
@@ -871,6 +885,20 @@ export class RelayProcessor {
 				continue;
 			}
 
+			if (claimed.kind === "inference" || claimed.kind === "inference_part") {
+				// Executor-side receipt (#658): the first info line a relayed inference
+				// leaves on this host. queuedMs separates a request that arrived late
+				// (transport) from one that waited here for a lane.
+				const arrivedAt = Date.parse(claimed.received_at ?? claimed.created_at);
+				this.logger.info("[relay] Inference request claimed", {
+					kind: claimed.kind,
+					streamId: claimed.stream_id,
+					requestId: claimed.ref_id ?? claimed.id,
+					sourceSiteId: claimed.source_site,
+					attemptCount: claimed.attempt_count,
+					queuedMs: Number.isFinite(arrivedAt) ? Date.now() - arrivedAt : null,
+				});
+			}
 			const entry: RelayInboxEntry = {
 				id: claimed.id,
 				source_site_id: claimed.source_site ?? "",
@@ -1083,6 +1111,13 @@ export class RelayProcessor {
 			if (this.pendingCancels.has(entry.id)) {
 				// Skip execution; the durable lane acks the consumed row.
 				this.pendingCancels.delete(entry.id);
+				if (entry.kind === "inference" || entry.kind === "inference_part") {
+					// #658: a request the requester cancelled before this host claimed it.
+					this.logger.info("[relay] Inference request cancelled before dispatch", {
+						streamId: entry.stream_id,
+						requestId: entry.ref_id ?? entry.id,
+					});
+				}
 				return;
 			}
 
