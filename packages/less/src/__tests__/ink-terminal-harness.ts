@@ -76,7 +76,7 @@ export function mountTerminal(
 		patchConsole: false,
 		...opts.inkOptions,
 	});
-	return { stdout, stdin, unmount: () => instance.unmount() };
+	return { stdout, stdin, rerender: instance.rerender, unmount: () => instance.unmount() };
 }
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching ANSI escapes

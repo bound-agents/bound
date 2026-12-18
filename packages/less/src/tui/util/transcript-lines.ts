@@ -43,6 +43,11 @@ export interface TranscriptLineSource {
 	 * spinner-clock subscription, so a tick re-renders that one leaf row instead
 	 * of rebuilding the transcript or re-rendering the view (#761). The line's
 	 * `text` is the row at frame 0, for search, selection, and copy.
+	 *
+	 * The formatter must depend only on `cacheRef`, `columns`, and `frame`: the
+	 * row is cached per (cacheRef, columns) and keeps its identity across
+	 * signature changes and live-tail rebuilds, so the viewport row's memo holds
+	 * and only spinner ticks repaint it (#793).
 	 */
 	liveRow?: (frame: number, columns: number) => string;
 }
@@ -64,6 +69,8 @@ interface CacheEntry {
 	signature: string;
 	columns: number;
 	lines: PreparedLine[];
+	/** The `liveRow` header at `columns`, identity-stable across signature changes (#793). */
+	head?: PreparedLine;
 }
 
 export interface TranscriptLineCache {
@@ -92,21 +99,24 @@ function sourceLines(
 ): PreparedLine[] {
 	let entry = cache.get(source.cacheRef);
 	if (!entry || entry.signature !== source.signature || entry.columns !== columns) {
+		const prior = entry;
 		entry = {
 			signature: source.signature,
 			columns,
 			lines: renderLines(source.render(), columns).map(prepare),
 		};
+		if (prior?.head && prior.columns === columns) entry.head = prior.head;
 		cache.set(source.cacheRef, entry);
 	}
 	if (!source.prefix && !source.liveRow) return entry.lines;
 	const head: PreparedLine[] = [];
 	const liveRow = source.liveRow;
 	if (liveRow) {
-		head.push({
+		entry.head ??= {
 			text: prepare(liveRow(0, columns)).text,
 			live: (frame) => prepare(liveRow(frame, columns)).text,
-		});
+		};
+		head.push(entry.head);
 	}
 	if (source.prefix) head.push(...source.prefix(columns).map(prepare));
 	return [...head, ...entry.lines];

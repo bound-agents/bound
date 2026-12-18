@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "bun:test";
 import React from "react";
-import { observeViewportRowRenders } from "../tui/components/ViewportRow";
+import {
+	observeViewportRowRenders,
+	type ViewportRowRenderCause,
+} from "../tui/components/ViewportRow";
 import { sharedSpinnerClock } from "../tui/util/frame-clock";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "../tui/util/ink-render-options";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
@@ -65,10 +68,13 @@ describe("live row isolation (#761)", () => {
 
 	it("a spinner tick re-renders the live header row, not settled transcript rows", async () => {
 		const renders = new Map<string, number>();
-		const stop = observeViewportRowRenders((key) => {
+		const liveCauses = new Map<ViewportRowRenderCause, number>();
+		const stop = observeViewportRowRenders((key, cause) => {
 			renders.set(key, (renders.get(key) ?? 0) + 1);
+			if (key === "live:tool:c1") liveCauses.set(cause, (liveCauses.get(cause) ?? 0) + 1);
 		});
-		const t = mountTerminal(React.createElement(ChatView, props()), {
+		const base = props();
+		const t = mountTerminal(React.createElement(ChatView, base), {
 			rows: 40,
 			columns: 120,
 			debug: false,
@@ -77,17 +83,27 @@ describe("live row isolation (#761)", () => {
 		try {
 			await tick(600);
 			renders.clear();
+			liveCauses.clear();
 			const windowStart = performance.now();
-			await tick(1_100);
-			const live = renders.get("live:tool:c1") ?? 0;
+			await tick(300);
+			// A parent re-render that rebuilds the live tail with unchanged content
+			// (#793: on a slow runner the lazy highlighter or the scrollbar lands
+			// here) hands every row a fresh line object. Rows must not repaint for it.
+			t.rerender(
+				React.createElement(ChatView, { ...base, inFlightTools: new Map(base.inFlightTools) }),
+			);
+			await tick(800);
+			const spinner = liveCauses.get("frame") ?? 0;
 			const elapsedMs = performance.now() - windowStart;
 			const settled = [...renders.entries()].filter(([key]) => !key.startsWith("live:"));
 			// ~4 ticks in 1.1 s at 4 Hz; the header row repaints on each. A loaded
 			// runner overshoots the sleep, so the ceiling follows the measured window
-			// (#785): one repaint per elapsed tick plus slack, never a repaint storm.
+			// (#785): one repaint per elapsed tick plus slack. A per-frame (~15 Hz)
+			// repaint regression exceeds it.
 			const maxLive = Math.ceil(elapsedMs / sharedSpinnerClock.intervalMs) + 2;
-			expect(live).toBeGreaterThanOrEqual(2);
-			expect(live).toBeLessThanOrEqual(maxLive);
+			expect(spinner).toBeGreaterThanOrEqual(2);
+			expect(spinner).toBeLessThanOrEqual(maxLive);
+			expect(liveCauses.get("props") ?? 0).toBe(0);
 			expect(settled).toEqual([]);
 		} finally {
 			t.unmount();
