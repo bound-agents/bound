@@ -63,6 +63,7 @@ import { takeFullscreenExitSummary } from "./tui/util/fullscreen";
 import { createFullscreenStdin } from "./tui/util/fullscreen-stdin";
 import { createFullscreenStdout } from "./tui/util/fullscreen-stdout";
 import { prewarmForHistory } from "./tui/util/history-highlight";
+import { installInkOutputCache } from "./tui/util/ink-output-cache";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "./tui/util/ink-render-options";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 import { StartupWaitStore, StartupWaitView } from "./tui/views/StartupWaitView";
@@ -864,6 +865,7 @@ async function main(): Promise<void> {
 			session.setActiveThread(currentThreadId);
 		};
 
+		const uninstallInkCache = installInkOutputCache();
 		const { waitUntilExit, unmount } = render(
 			<App
 				client={client}
@@ -920,7 +922,7 @@ async function main(): Promise<void> {
 			process.exit(0);
 		});
 
-		await waitUntilExit();
+		await waitUntilExit().finally(uninstallInkCache);
 
 		// The alternate screen took the transcript with it; leave a short
 		// summary on the primary screen (Ink has unmounted, so the alternate
