@@ -8,12 +8,13 @@
  * Streamed prose also reveals through `@bound/shared/stream-smoother` on this
  * clock (#587).
  *
- * Spinners run on a separate 4 Hz clock (#761). Every Ink repaint rebuilds
- * the whole frame (layout, cell widths, ANSI tokenizing) before the
- * incremental writer diffs it, so a spinner tick is a full-frame cost; at
- * 4 Hz an idle running card costs a quarter of the frame-clock rate, every
- * spinner on screen stays in phase, and the elapsed-seconds counter it
- * formats changes once a second.
+ * Spinners run on a separate 12.5 Hz clock (#761). Every Ink repaint still
+ * rebuilds the whole frame before the incremental writer diffs it, so a
+ * spinner tick is not free; the frame-reuse caches in ink-output-cache.ts
+ * keep that cost low enough for 12.5 Hz. The 80 ms period sits just above
+ * Ink's 15 fps render throttle (66.7 ms): a 64 ms tick lands inside the
+ * throttle window and Ink coalesces every other one, so 80 ms paints more
+ * spinner frames than 64 ms does. Every spinner on screen stays in phase.
  *
  * A clock only runs while something needs it: it starts on the first
  * subscriber or frame request and stops once both sets drain, so an idle TUI
@@ -111,8 +112,8 @@ export function createFrameClock(
 /** The process-wide clock every live TUI surface shares. */
 export const sharedFrameClock: FrameClock = createFrameClock();
 
-/** Spinner period: 4 Hz (#761). */
-const SPINNER_FRAME_INTERVAL_MS = 250;
+/** Spinner period: 12.5 Hz, one paint per tick under the 15 fps cap (#761). */
+const SPINNER_FRAME_INTERVAL_MS = 80;
 
 /** The process-wide clock every live spinner glyph shares. */
 export const sharedSpinnerClock: FrameClock = createFrameClock({
@@ -133,7 +134,7 @@ function useFrameClock(active: boolean, clock: FrameClock = sharedFrameClock): n
 	return frame;
 }
 
-/** The current spinner frame while `active` (4 Hz shared clock); frozen otherwise. */
+/** The current spinner frame while `active` (shared spinner clock); frozen otherwise. */
 export function useSpinnerFrame(active: boolean): number {
 	return useFrameClock(active, sharedSpinnerClock);
 }

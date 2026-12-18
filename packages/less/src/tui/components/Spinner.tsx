@@ -39,7 +39,7 @@ export interface SpinnerProps {
 	/**
 	 * Explicit animation frame index for stateless snapshot renders
 	 * (`renderToString` viewport snapshots, where `useEffect` timers never
-	 * fire). When omitted, the shared 4 Hz spinner clock (util/frame-clock.ts)
+	 * fire). When omitted, the shared spinner clock (util/frame-clock.ts)
 	 * drives the frame, so every live spinner on screen advances in phase.
 	 */
 	frame?: number;

@@ -62,9 +62,13 @@ function props(): ChatViewProps {
 }
 
 describe("live row isolation (#761)", () => {
-	it("caps Ink's repaint rate and runs spinners at 4 Hz", () => {
+	it("caps Ink's repaint rate and keeps the spinner tick outside its throttle window", () => {
 		expect(BOUNDLESS_INK_RENDER_OPTIONS.maxFps).toBeLessThanOrEqual(15);
-		expect(sharedSpinnerClock.intervalMs).toBe(250);
+		// A tick shorter than Ink's frame interval gets coalesced with the next.
+		expect(sharedSpinnerClock.intervalMs).toBeGreaterThanOrEqual(
+			1000 / BOUNDLESS_INK_RENDER_OPTIONS.maxFps,
+		);
+		expect(sharedSpinnerClock.intervalMs).toBe(80);
 	});
 
 	it("a spinner tick re-renders the live header row, not settled transcript rows", async () => {
@@ -106,10 +110,10 @@ describe("live row isolation (#761)", () => {
 			const spinner = liveCauses.get("frame") ?? 0;
 			const elapsedMs = performance.now() - windowStart;
 			const settled = [...renders.entries()].filter(([key]) => !key.startsWith("live:"));
-			// ~4 ticks in 1.1 s at 4 Hz; the header row repaints on each. A loaded
-			// runner overshoots the sleep, so the ceiling follows the measured window
-			// (#785): one repaint per elapsed tick plus slack. A per-frame (~15 Hz)
-			// repaint regression exceeds it.
+			// ~14 ticks in 1.1 s at 12.5 Hz; the header row repaints on each. A
+			// loaded runner overshoots the sleep, so the ceiling follows the measured
+			// window (#785): one repaint per elapsed tick plus slack. Repainting the
+			// row more than once per tick exceeds it.
 			const maxLive = Math.ceil(elapsedMs / sharedSpinnerClock.intervalMs) + 2;
 			expect(spinner).toBeGreaterThanOrEqual(2);
 			expect(spinner).toBeLessThanOrEqual(maxLive);

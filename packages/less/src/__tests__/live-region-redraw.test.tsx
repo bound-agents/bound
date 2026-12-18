@@ -9,7 +9,7 @@ import { messageFixture as msg } from "./tui-message-fixtures";
 
 /**
  * #693: while a tool or aux card runs, the spinner clock repaints the live
- * region (4 Hz since #761). Only the card's spinner/elapsed row
+ * region (12.5 Hz, #761). Only the card's spinner/elapsed row
  * changes per tick, so a frame must rewrite that row, not the whole region.
  */
 
@@ -128,7 +128,7 @@ describe("live region redraw cost (#693)", () => {
 			`#693 ${ROWS}x${COLUMNS}: full ${full.frames} frames @ ${Math.round(full.perFrame)} B/frame, ${Math.round(full.cpuMs)} ms CPU/s; ` +
 				`incremental ${incremental.frames} frames @ ${Math.round(incremental.perFrame)} B/frame, ${Math.round(incremental.cpuMs)} ms CPU/s`,
 		);
-		// The 4 Hz spinner clock (#761) keeps ticking in both modes; only the
+		// The spinner clock (#761) keeps ticking in both modes; only the
 		// bytes per frame differ.
 		expect(full.frames).toBeGreaterThanOrEqual(3);
 		expect(incremental.frames).toBeGreaterThanOrEqual(3);

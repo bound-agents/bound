@@ -61,7 +61,7 @@ function samePaint(prev: ViewportRowProps, next: ViewportRowProps): boolean {
 /**
  * One row of the fullscreen transcript viewport (#761). Memoized on what the
  * row paints, so a ChatView re-render leaves unchanged rows alone. A live
- * card's header row (`line.live`) owns the 4 Hz spinner-clock subscription and
+ * card's header row (`line.live`) owns the spinner-clock subscription and
  * repaints itself, so a tick re-renders that leaf only. A highlighted live row
  * shows its frozen text so the highlight ranges line up.
  */

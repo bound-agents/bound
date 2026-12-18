@@ -584,7 +584,7 @@ export function ChatView({
 	// In-flight tool cards and streaming tool inputs render inside the
 	// viewport (#396) through renderToString snapshots. Their spinner header
 	// rows are `liveRow` formatters: the viewport row that shows one subscribes
-	// to the 4 Hz spinner clock and repaints itself (components/ViewportRow),
+	// to the shared spinner clock and repaints itself (components/ViewportRow),
 	// so a tick re-renders that leaf row only, not ChatView or the transcript
 	// (#761). The frame-independent bodies (stdout tail, argument rows) render
 	// through Ink only when their content changes (#535). A ref tracks each
