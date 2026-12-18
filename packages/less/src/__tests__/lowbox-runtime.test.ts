@@ -654,6 +654,7 @@ const STALE_LINE = JSON.stringify({
 	owner_status: "alive",
 	watcher_pid: 222,
 	watcher_created: "134420000000000002",
+	watcher_status: "alive",
 });
 
 async function spawnWithControl(lines: string[], exitCode: number) {
@@ -745,7 +746,7 @@ it("accepts readiness buffered on fd 3 after exit and reports journal identities
 		expect(await result.value.exited).toBe(0);
 	}
 	expect(notes).toEqual([
-		"LOWBOX_STALE_AUTHORITY_ACTIVE: journal C:\\tmp\\bound-lowbox-Bound.Lowbox.x.authority (recorded owner PID 111, creation 134420000000000001: live sibling session; recorded watcher PID 222, creation 134420000000000002)",
+		"LOWBOX_STALE_AUTHORITY_ACTIVE: journal C:\\tmp\\bound-lowbox-Bound.Lowbox.x.authority (recorded owner PID 111, creation 134420000000000001: live sibling session; recorded watcher PID 222, creation 134420000000000002: watcher alive)",
 	]);
 });
 
@@ -771,4 +772,44 @@ it("reports exit with journal context when fd 3 drains without readiness (#779)"
 	expect(result.ok ? "" : result.error.message).toContain(
 		`native helper exited before readiness (125); ${notes[0]}`,
 	);
+});
+
+it("reports watcher liveness separately from owner liveness (#779)", () => {
+	const orphaned = STALE_LINE.replace('"owner_status":"alive"', '"owner_status":"dead"');
+	expect(parseStaleAuthorityDiagnostic(orphaned)).toMatchObject({
+		owner_status: "dead",
+		watcher_status: "alive",
+	});
+	// Helpers that predate watcher_status never claim a watcher state they did not report.
+	const legacy = STALE_LINE.replace(',"watcher_status":"alive"', "");
+	expect(parseStaleAuthorityDiagnostic(legacy)?.watcher_status).toBe("unknown");
+});
+
+const UNRECOVERED_LINE = JSON.stringify({
+	ok: false,
+	code: "LOWBOX_STALE_AUTHORITY_UNRECOVERED",
+	operation: "C:\\tmp\\bound-lowbox-Bound.Lowbox.y.authority",
+	stage: "read",
+	win32: 32,
+	owner_pid: 0,
+	owner_created: "0",
+	watcher_pid: 0,
+	watcher_created: "0",
+});
+
+it("spawns past a journal the helper could not read or reclaim and names it (#779)", async () => {
+	const { result, notes } = await spawnWithControl([UNRECOVERED_LINE, '{"ok":true,"pid":4243}'], 0);
+	expect(result.ok && result.value.pid).toBe(4243);
+	expect(notes).toEqual([
+		"LOWBOX_STALE_AUTHORITY_UNRECOVERED: journal C:\\tmp\\bound-lowbox-Bound.Lowbox.y.authority could not be read (win32 32; recorded owner PID 0, watcher PID 0); this command runs under a fresh profile",
+	]);
+	if (result.ok) expect(result.value.staleAuthorityNotes).toEqual(notes);
+});
+
+it("names the reclaim stage for a parsed journal whose cleanup failed (#779)", () => {
+	const line = UNRECOVERED_LINE.replace('"stage":"read"', '"stage":"reclaim"').replace(
+		'"win32":32',
+		'"win32":5',
+	);
+	expect(parseStaleAuthorityDiagnostic(line)).toMatchObject({ stage: "reclaim", win32: 5 });
 });

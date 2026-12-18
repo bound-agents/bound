@@ -513,6 +513,15 @@ export interface LowboxStaleAuthority {
 	owner_status: "alive" | "dead" | "unknown";
 	watcher_pid: number;
 	watcher_created: string | null;
+	/** Absent from helpers older than the dead-owner-and-watcher reclaim (#779). */
+	watcher_status: "alive" | "dead" | "unknown";
+	/** LOWBOX_STALE_AUTHORITY_UNRECOVERED only: the step that failed and its Win32 error. */
+	stage?: string;
+	win32?: number;
+}
+
+function identityStatus(created: string | null, status: unknown): "alive" | "dead" | "unknown" {
+	return created !== null && (status === "alive" || status === "dead") ? status : "unknown";
 }
 
 function exactFileTime(value: unknown): string | null {
@@ -535,17 +544,18 @@ export function parseStaleAuthorityDiagnostic(line: string): LowboxStaleAuthorit
 			typeof value.watcher_pid === "number"
 		) {
 			const ownerCreated = exactFileTime(value.owner_created);
+			const watcherCreated = exactFileTime(value.watcher_created);
 			return {
 				code: value.code,
 				operation: value.operation,
 				owner_pid: value.owner_pid,
 				owner_created: ownerCreated,
-				owner_status:
-					ownerCreated !== null && (value.owner_status === "alive" || value.owner_status === "dead")
-						? value.owner_status
-						: "unknown",
+				owner_status: identityStatus(ownerCreated, value.owner_status),
 				watcher_pid: value.watcher_pid,
-				watcher_created: exactFileTime(value.watcher_created),
+				watcher_created: watcherCreated,
+				watcher_status: identityStatus(watcherCreated, value.watcher_status),
+				...(typeof value.stage === "string" ? { stage: value.stage } : {}),
+				...(typeof value.win32 === "number" ? { win32: value.win32 } : {}),
 			};
 		}
 	} catch {
@@ -555,14 +565,30 @@ export function parseStaleAuthorityDiagnostic(line: string): LowboxStaleAuthorit
 }
 
 function describeStaleAuthority(diagnostic: LowboxStaleAuthority): string {
-	const { code, operation, owner_pid, owner_created, owner_status, watcher_pid, watcher_created } =
-		diagnostic;
+	const {
+		code,
+		operation,
+		owner_pid,
+		owner_created,
+		owner_status,
+		watcher_pid,
+		watcher_created,
+		watcher_status,
+	} = diagnostic;
+	if (diagnostic.stage !== undefined) {
+		return `${code}: journal ${operation} could not be ${diagnostic.stage === "read" ? "read" : "reclaimed"} (win32 ${diagnostic.win32 ?? "unknown"}; recorded owner PID ${owner_pid}, watcher PID ${watcher_pid}); this command runs under a fresh profile`;
+	}
 	const reason = {
 		alive: "live sibling session",
 		dead: "dead owner",
 		unknown: "owner liveness unknown",
 	}[owner_status];
-	return `${code}: journal ${operation} (recorded owner PID ${owner_pid}, creation ${owner_created ?? "unknown"}: ${reason}; recorded watcher PID ${watcher_pid}, creation ${watcher_created ?? "unknown"})`;
+	const watcher = {
+		alive: "watcher alive",
+		dead: "watcher dead",
+		unknown: "watcher liveness unknown",
+	}[watcher_status];
+	return `${code}: journal ${operation} (recorded owner PID ${owner_pid}, creation ${owner_created ?? "unknown"}: ${reason}; recorded watcher PID ${watcher_pid}, creation ${watcher_created ?? "unknown"}: ${watcher})`;
 }
 
 const CREDENTIAL_HOSTS_TTL_MS = 10_000;

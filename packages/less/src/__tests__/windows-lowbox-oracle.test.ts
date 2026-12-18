@@ -417,9 +417,14 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				text: `bound-lowbox-authority-v1\nactive\n${pid}\n${created}\n${process.pid}\n${liveCreated}\n0\n0\nunproven\n${profile}\n`,
 			};
 		});
+		const orphanProfile = `Bound.Lowbox.${runId}.orphan`;
+		const orphan = {
+			path: join(temp, `bound-lowbox-${runId}-${orphanProfile}.authority`),
+			text: `bound-lowbox-authority-v1\nactive\n${deadPid}\n${deadCreated}\n${deadPid}\n${deadCreated}\n${deadPid}\n${deadCreated}\nunproven\n${orphanProfile}\n`,
+		};
 		mkdirSync(cwd, { recursive: true });
 		try {
-			for (const { path, text } of journals) writeFileSync(path, text);
+			for (const { path, text } of [...journals, orphan]) writeFileSync(path, text);
 			const warnings: string[] = [];
 			const tool = createBashTool(
 				"windows-latest",
@@ -447,8 +452,11 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				expect(warnings.some((warning) => warning.includes(diagnostic))).toBe(true);
 			}
 			for (const journal of journals) expect(readFileSync(journal.path, "utf8")).toBe(journal.text);
+			// Dead owner, dead watcher and dead child: nothing holds the job, so the pass reclaims it.
+			expect(existsSync(orphan.path)).toBe(false);
+			expect(text).not.toContain(orphan.path);
 		} finally {
-			for (const { path } of journals) rmSync(path, { force: true });
+			for (const { path } of [...journals, orphan]) rmSync(path, { force: true });
 			await removeFixtureAfterHandlesClose(cwd);
 		}
 	});

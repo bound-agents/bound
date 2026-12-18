@@ -282,7 +282,7 @@ blocks it, the default `sandbox.onUnavailable: "error"` refuses shell commands. 
 unprivileged profile creation, or set `sandbox.onUnavailable` to `"passthrough"` in
 `~/.bound/less/config.json` to run commands unsandboxed (the tool reports `ran UNSANDBOXED`).
 
-A `LOWBOX_STALE_AUTHORITY_*` warning names a journal the helper left in place. If it reports a live sibling session, let that session finish. If it reports a dead owner or cannot verify the owner, keep the journal path and process details from the client log for troubleshooting. Don't delete the journal by hand: the owner status alone doesn't show whether the watcher or its job has finished.
+Before each command the helper reclaims journals whose recorded owner, watcher, and sandboxed process have all exited. A `LOWBOX_STALE_AUTHORITY_*` warning names a journal the helper left in place, with the owner and watcher status. If it reports a live sibling session or a live watcher, let that session finish. If it reports a dead owner or cannot verify the owner, keep the journal path and process details from the client log for troubleshooting. Don't delete the journal by hand: the owner status alone doesn't show whether the watcher or its job has finished. `LOWBOX_STALE_AUTHORITY_UNRECOVERED` names a journal the helper could not read or reclaim; the command still runs under a fresh profile.
 
 ## Related concepts
 

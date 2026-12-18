@@ -958,17 +958,22 @@ const char* staleAuthorityCode(AuthorityJournalState state) {
 		: "LOWBOX_STALE_AUTHORITY_ACTIVE";
 }
 
+const char* processIdentityStatusName(ProcessIdentityStatus status) {
+	return status == ProcessIdentityStatus::Alive ? "alive" :
+		status == ProcessIdentityStatus::Dead ? "dead" : "unknown";
+}
+
 void reportStaleAuthorityDiagnostic(const std::wstring& path, const AuthorityJournal& journal,
-	ProcessIdentityStatus ownerStatus) {
-	const char* status = ownerStatus == ProcessIdentityStatus::Alive ? "alive" :
-		ownerStatus == ProcessIdentityStatus::Dead ? "dead" : "unknown";
+	ProcessIdentityStatus ownerStatus, ProcessIdentityStatus watcherStatus) {
 	// FILETIMEs exceed the exact integer range of a JSON number in JavaScript.
 	writeControl("{\"ok\":false,\"code\":\"" + std::string(staleAuthorityCode(journal.state)) +
 		"\",\"operation\":\"" + jsonEscape(utf8(path)) + "\",\"owner_pid\":" +
 		std::to_string(journal.ownerPid) + ",\"owner_created\":\"" +
-		std::to_string(journal.ownerCreationTime) + "\",\"owner_status\":\"" + status +
-		"\",\"watcher_pid\":" + std::to_string(journal.watcherPid) + ",\"watcher_created\":\"" +
-		std::to_string(journal.watcherCreationTime) + "\"}");
+		std::to_string(journal.ownerCreationTime) + "\",\"owner_status\":\"" +
+		processIdentityStatusName(ownerStatus) + "\",\"watcher_pid\":" +
+		std::to_string(journal.watcherPid) + ",\"watcher_created\":\"" +
+		std::to_string(journal.watcherCreationTime) + "\",\"watcher_status\":\"" +
+		processIdentityStatusName(watcherStatus) + "\"}");
 }
 
 bool rewriteAuthorityJournal(const std::wstring& path, const AuthorityJournal& parsed,
@@ -1190,7 +1195,82 @@ bool recoverAuthorityJournal(const std::wstring& path) {
 	return recoverAuthorityJournalLocked(path);
 }
 
-bool recoverStaleAuthority(const std::wstring& namespaceValue) {
+// #779: one journal this pass cannot read or reclaim belongs to another profile, so it must not
+// refuse the new spawn (which mints a fresh profile). Name it on the control pipe and move on.
+void reportUnrecoveredAuthority(const std::wstring& path, const char* stage, DWORD win32,
+	const AuthorityJournal* journal) {
+	writeControl("{\"ok\":false,\"code\":\"LOWBOX_STALE_AUTHORITY_UNRECOVERED\",\"operation\":\"" +
+		jsonEscape(utf8(path)) + "\",\"stage\":\"" + stage + "\",\"win32\":" + std::to_string(win32) +
+		",\"owner_pid\":" + std::to_string(journal ? journal->ownerPid : 0) + ",\"owner_created\":\"" +
+		std::to_string(journal ? journal->ownerCreationTime : 0) + "\",\"watcher_pid\":" +
+		std::to_string(journal ? journal->watcherPid : 0) + ",\"watcher_created\":\"" +
+		std::to_string(journal ? journal->watcherCreationTime : 0) + "\"}");
+}
+
+enum class JournalRecovery { Reclaimed, LeftInPlace, Vanished, Failed };
+
+JournalRecovery reclaimDeadAuthorityLocked(const std::wstring& path, const AuthorityJournal& journal) {
+	if (!rewriteAuthorityJournal(path, journal, AuthorityJournalState::Recoverable, 0, 0, 0, 0,
+		journal.childPid, journal.childCreationTime, true)) return JournalRecovery::Failed;
+	AuthorityJournal recoverable;
+	if (!readAuthorityJournal(path, recoverable) ||
+		!cleanupRecoverableAuthorityLocked(path, recoverable)) return JournalRecovery::Failed;
+	DeleteFileW((path + L".pins").c_str());
+	return JournalRecovery::Reclaimed;
+}
+
+JournalRecovery recoverOneAuthorityJournalLocked(const std::wstring& path, AuthorityJournal& journal) {
+	if (!readAuthorityJournal(path, journal)) {
+		// A sibling session finished and deleted its journal between enumeration and the lock.
+		return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+				GetLastError() == ERROR_FILE_NOT_FOUND
+			? JournalRecovery::Vanished : JournalRecovery::Failed;
+	}
+	if (journal.state == AuthorityJournalState::Recoverable) {
+		return recoverAuthorityJournalLocked(path) ? JournalRecovery::Reclaimed : JournalRecovery::Failed;
+	}
+	const auto ownerStatus = processIdentityStatus(journal.ownerPid, journal.ownerCreationTime);
+	const auto childDead = [&]() {
+		return processIdentityStatus(journal.childPid, journal.childCreationTime) ==
+			ProcessIdentityStatus::Dead;
+	};
+	if (journal.state == AuthorityJournalState::Transferring && journal.watcherPid == 0 &&
+		journal.watcherCreationTime == 0 && ownerStatus == ProcessIdentityStatus::Dead && childDead()) {
+		// Owner died before any watcher was published, and the child is gone too: nothing can
+		// still hold the authority, so the journal is recoverable.
+		return reclaimDeadAuthorityLocked(path, journal);
+	}
+	const auto watcherStatus =
+		processIdentityStatus(journal.watcherPid, journal.watcherCreationTime);
+	if (journal.watcherPid != 0 && ownerStatus == ProcessIdentityStatus::Dead &&
+		watcherStatus == ProcessIdentityStatus::Dead && childDead()) {
+		// #779: the owner and the published watcher are the only processes that ever hold the job
+		// handle. With both exact identities dead, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE has already
+		// ended the job tree, so nothing can still use the authority. A watcher killed alongside its
+		// owner (process-tree kill, service stop, logoff) otherwise leaves this journal, its ACEs
+		// and its profile in place forever and every later spawn reports it again.
+		return reclaimDeadAuthorityLocked(path, journal);
+	}
+	// Owner liveness alone never authorizes cleanup of a watcher-owned journal.
+	reportStaleAuthorityDiagnostic(path, journal, ownerStatus, watcherStatus);
+	return JournalRecovery::LeftInPlace;
+}
+
+JournalRecovery recoverOneAuthorityJournal(const std::wstring& path, AuthorityJournal& journal,
+	DWORD& error) {
+	AuthorityRecoveryLock recoveryLock(path);
+	const JournalRecovery outcome = recoveryLock
+		? recoverOneAuthorityJournalLocked(path, journal)
+		: JournalRecovery::Failed;
+	// Capture before the lock's ReleaseMutex/CloseHandle can overwrite the thread error.
+	error = outcome == JournalRecovery::Failed ? GetLastError() : ERROR_SUCCESS;
+	return outcome;
+}
+
+// Returns false only when the journal directory cannot be enumerated. `unrecovered` counts journals
+// that could not be read or reclaimed; each one is reported and skipped.
+bool recoverStaleAuthority(const std::wstring& namespaceValue, DWORD* unrecovered = nullptr) {
+	if (unrecovered) *unrecovered = 0;
 	wchar_t temp[MAX_PATH]{};
 	const DWORD length = GetTempPathW(MAX_PATH, temp);
 	if (!length || length >= MAX_PATH) return false;
@@ -1204,29 +1284,12 @@ bool recoverStaleAuthority(const std::wstring& namespaceValue) {
 	}
 	do {
 		const std::wstring path = std::wstring(temp) + found.cFileName;
-		AuthorityRecoveryLock recoveryLock(path);
-		if (!recoveryLock) return false;
 		AuthorityJournal journal;
-		if (!readAuthorityJournal(path, journal)) return false;
-		if (journal.state == AuthorityJournalState::Recoverable) {
-			if (!recoverAuthorityJournalLocked(path)) return false;
-			continue;
-		}
-		const auto ownerStatus = processIdentityStatus(journal.ownerPid, journal.ownerCreationTime);
-		if (journal.state == AuthorityJournalState::Transferring && journal.watcherPid == 0 &&
-			journal.watcherCreationTime == 0 && ownerStatus == ProcessIdentityStatus::Dead &&
-			processIdentityStatus(journal.childPid, journal.childCreationTime) == ProcessIdentityStatus::Dead) {
-			// Owner died before any watcher was published, and the child is gone too: nothing can
-			// still hold the authority, so the journal is recoverable.
-			if (!rewriteAuthorityJournal(path, journal, AuthorityJournalState::Recoverable, 0, 0, 0, 0,
-				journal.childPid, journal.childCreationTime, true)) return false;
-			AuthorityJournal recoverable;
-			if (!readAuthorityJournal(path, recoverable)) return false;
-			if (!cleanupRecoverableAuthorityLocked(path, recoverable)) return false;
-			continue;
-		}
-		// Owner liveness alone never authorizes cleanup of a watcher-owned journal.
-		reportStaleAuthorityDiagnostic(path, journal, ownerStatus);
+		DWORD error = ERROR_SUCCESS;
+		if (recoverOneAuthorityJournal(path, journal, error) != JournalRecovery::Failed) continue;
+		if (unrecovered) ++*unrecovered;
+		const bool parsed = !journal.profileName.empty();
+		reportUnrecoveredAuthority(path, parsed ? "reclaim" : "read", error, parsed ? &journal : nullptr);
 	} while (FindNextFileW(search.value, &found));
 	return GetLastError() == ERROR_NO_MORE_FILES;
 }
@@ -3897,7 +3960,8 @@ int wmain(int argc, wchar_t** argv) {
 	if ((argc == 2 || (argc == 4 && std::wstring(argv[2]) == L"--test-namespace")) &&
 		std::wstring(argv[1]) == L"cleanup-stale") {
 		if (argc == 4) testNamespace = argv[3];
-		return recoverStaleAuthority(testNamespace) ? 0 : 125;
+		DWORD unrecovered = 0;
+		return recoverStaleAuthority(testNamespace, &unrecovered) && unrecovered == 0 ? 0 : 125;
 	}
 	if (argc == 2 && std::wstring(argv[1]) == L"check-host") {
 		return reportHostGrants(ensureHostDeviceGrants(false));
@@ -4019,8 +4083,11 @@ int wmain(int argc, wchar_t** argv) {
 			L"--writable <dir>... [--readonly <dir>...] [--shell-arg <arg>...] [--git-protected <path>...] [--deny-read <path>...] | setup-host | check-host | revoke-grants" << std::endl;
 		return fail("LOWBOX_ARGUMENTS", L"parseArguments", ERROR_INVALID_PARAMETER);
 	}
+	// Only an unenumerable journal directory refuses the spawn. A journal that cannot be read or
+	// reclaimed belongs to another profile; recoverStaleAuthority reports it and this spawn mints
+	// a fresh one (#779).
 	if (!recoverStaleAuthority(testNamespace)) {
-		return fail("LOWBOX_STALE_AUTHORITY", L"recoverAuthorityJournal");
+		return fail("LOWBOX_STALE_AUTHORITY", L"recoverStaleAuthority(enumerate journals)");
 	}
 
 	const HostGrants hostGrants = ensureHostDeviceGrants(true);
