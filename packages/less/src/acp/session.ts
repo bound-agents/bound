@@ -450,7 +450,7 @@ export class AcpSession {
 	 * ACP permission request. Surfaces the tool_call lifecycle as notifications
 	 * and returns the result for the daemon to feed back to the model.
 	 */
-	async handleToolCall(call: ToolCallRequest): Promise<ToolCallResult> {
+	async handleToolCall(call: ToolCallRequest, signal?: AbortSignal): Promise<ToolCallResult> {
 		// Mark this client tool call outstanding for the current turn from the
 		// moment of dispatch — crucially BEFORE the permission round-trip, because
 		// the daemon emits `thread:status` idle the instant it suspends the loop
@@ -460,13 +460,16 @@ export class AcpSession {
 		// the daemon, which then resumes the loop.
 		this.pendingClientToolCalls.add(call.call_id);
 		try {
-			return await this.dispatchToolCall(call);
+			return await this.dispatchToolCall(call, signal);
 		} finally {
 			this.pendingClientToolCalls.delete(call.call_id);
 		}
 	}
 
-	private async dispatchToolCall(call: ToolCallRequest): Promise<ToolCallResult> {
+	private async dispatchToolCall(
+		call: ToolCallRequest,
+		signal?: AbortSignal,
+	): Promise<ToolCallResult> {
 		const { call_id: callId, tool_name: toolName, arguments: args } = call;
 		// Zed-facing id: session-unique even when the model reuses a per-request id
 		// across turns (Responses API call_1). The daemon-facing call_id below
@@ -500,6 +503,11 @@ export class AcpSession {
 			locations,
 			meta,
 		);
+		if (signal?.aborted) {
+			const text = "Tool call cancelled by the daemon";
+			await this.updateToolCall(acpId, "failed", text);
+			return { call_id: callId, thread_id: call.thread_id, content: text, is_error: true };
+		}
 		if (decision === "reject") {
 			await this.send({
 				sessionUpdate: "tool_call_update",
@@ -542,12 +550,11 @@ export class AcpSession {
 				{ "tool.name": toolName, "tool.kind": isShellToolName(toolName) ? "shell" : "client" },
 				async (span) => {
 					span.addEvent("boundless.tool.permission.allowed");
-					const value = await handler(
-						args,
-						controller.signal,
-						this.deps.cwd,
-						this.toolCallContext(),
-					);
+					const executionSignal = signal
+						? AbortSignal.any([signal, controller.signal])
+						: controller.signal;
+					executionSignal.throwIfAborted();
+					const value = await handler(args, executionSignal, this.deps.cwd, this.toolCallContext());
 					span.addEvent("boundless.tool.completed", { "tool.is_error": value.isError ?? false });
 					return value;
 				},

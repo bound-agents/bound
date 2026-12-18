@@ -91,6 +91,26 @@ const call = (overrides?: Partial<ToolCallRequest>): ToolCallRequest => ({
 });
 
 describe("AcpSession permission gating", () => {
+	it("does not execute a daemon-cancelled call after permission is granted", async () => {
+		const controller = new AbortController();
+		let ran = false;
+		const { session, rec } = setup({
+			toolHandlers: new Map([
+				[
+					"boundless_read",
+					async () => {
+						ran = true;
+						return { content: [] };
+					},
+				],
+			]),
+		});
+		const result = session.handleToolCall(call(), controller.signal);
+		controller.abort();
+		expect((await result).is_error).toBe(true);
+		expect(rec.permissionRequests).toHaveLength(1);
+		expect(ran).toBe(false);
+	});
 	it("requests permission and executes the handler on allow_once", async () => {
 		const ran: Array<{ args: Record<string, unknown>; cwd: string }> = [];
 		const handlers = new Map([

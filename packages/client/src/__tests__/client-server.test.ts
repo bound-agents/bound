@@ -938,6 +938,43 @@ describe("BoundClient WebSocket message handling", () => {
 		expect(cancel).toEqual({ callId: "c-1", threadId: "t-1", reason: "user" });
 	});
 
+	it("drops the result of an evicted call but replies to the same call ID on another thread", async () => {
+		const evicted = Promise.withResolvers<void>();
+		const signals = new Map<string, AbortSignal>();
+		await client.connect();
+		client.onToolCall(async (call, signal) => {
+			signals.set(call.thread_id, signal);
+			if (call.thread_id === "evicted") await evicted.promise;
+			return { call_id: call.call_id, thread_id: call.thread_id, content: [] };
+		});
+		const call = {
+			type: "tool:call",
+			call_id: "shared",
+			tool_name: "browser_click",
+			arguments: {},
+		};
+		client.handleWsMessage(JSON.stringify({ ...call, thread_id: "evicted" }));
+		client.handleWsMessage(
+			JSON.stringify({
+				type: "tool:cancel",
+				call_id: "shared",
+				thread_id: "evicted",
+				reason: "session_evicted",
+			}),
+		);
+		evicted.resolve();
+		// The matching cancellation leaves the other thread's reply alone.
+		client.handleWsMessage(JSON.stringify({ ...call, thread_id: "unrelated" }));
+		await waitFor(() =>
+			fake.wsFrames.some((f) => f.type === "tool:result" && f.thread_id === "unrelated"),
+		);
+		expect(fake.wsFrames.filter((f) => f.type === "tool:result").map((f) => f.thread_id)).toEqual([
+			"unrelated",
+		]);
+		expect(signals.get("evicted")?.aborted).toBe(true);
+		expect(signals.get("unrelated")?.aborted).toBe(false);
+	});
+
 	it("retains background:count so a late getBackgroundCount reader hydrates", async () => {
 		await client.connect();
 		await waitFor(() => fake.sockets.size === 1);

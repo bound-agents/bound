@@ -560,22 +560,24 @@ export function expireClientToolCalls(
  * Expire all in-flight (pending|processing) client tool calls bound to a
  * specific connection, returning the affected entries.
  *
- * Used on WS close: a connection that just died can never deliver results for
- * the calls it was handling, so they move to a terminal 'expired' state and the
- * caller synthesizes paired error tool_results + clears the resume barrier. The
- * connection scope is the right invariant here — unlike the TTL scan, which has
- * to exclude live sessions (1c0027f6) because a held call may belong to a
- * passenger still deliberating at a permission gate, a *closed* connection has
- * no one left to complete its calls regardless of TTL. Atomic SELECT + UPDATE
- * inside BEGIN IMMEDIATE to prevent TOCTOU races, matching expireClientToolCalls.
+ * On WS close, reap the entire connection. On eviction, limit the reap to the
+ * lost subscription and its inherited aux calls: the socket can still serve
+ * its other threads. Atomic SELECT + UPDATE inside BEGIN IMMEDIATE.
  */
 export function expireClientToolCallsForConnection(
 	db: Database,
 	connectionId: string,
+	sessionThreadId?: string,
 ): DispatchEntry[] {
-	return expireAndReturnClientCalls(db, "json_extract(payload, '$.connection_id') = ?", [
-		connectionId,
-	]);
+	const connection = "json_extract(payload, '$.connection_id') = ?";
+	if (sessionThreadId === undefined)
+		return expireAndReturnClientCalls(db, connection, [connectionId]);
+	const thread = "json_extract(payload, '$.thread_id')";
+	return expireAndReturnClientCalls(
+		db,
+		`${connection} AND (${thread} = ? OR ${thread} IN (SELECT id FROM threads WHERE parent_thread_id = ? AND deleted = 0))`,
+		[connectionId, sessionThreadId, sessionThreadId],
+	);
 }
 
 /**

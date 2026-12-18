@@ -352,10 +352,17 @@ describe("WebSocket Reconnect and Expiry (AC7.1-AC7.3)", () => {
 		}
 
 		it("force-closes a heartbeating connection gone silent while holding an in-flight call", () => {
-			const { entryId } = setupInFlightConnection({ heartbeat: true });
+			const { ws, entryId } = setupInFlightConnection({ heartbeat: true });
 			// Now far past the staleness window → wedged.
 			const closed = handler.sweepUnresponsiveConnections(45_000, Date.now() + 120_000);
 			expect(closed).toBe(1);
+			const messages = (ws as unknown as MockWebSocket).getSentMessages();
+			expect(
+				messages.filter((msg) => (msg as { type: string }).type === "tool:cancel"),
+			).toMatchObject([{ thread_id: threadId, reason: "session_reset" }]);
+			expect(
+				messages.filter((msg) => (msg as { type: string }).type === "session:evicted"),
+			).toHaveLength(0);
 			// The in-flight call was reaped (terminal 'expired').
 			const row = db
 				.prepare(

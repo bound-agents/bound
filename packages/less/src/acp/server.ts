@@ -587,7 +587,7 @@ export class BoundAcpAgent {
 			}
 		});
 
-		this.opts.client.onToolCall(async (call) => {
+		this.opts.client.onToolCall(async (call, signal) => {
 			const entry = this.sessions.get(call.thread_id);
 			if (!entry) {
 				return {
@@ -597,7 +597,7 @@ export class BoundAcpAgent {
 					is_error: true,
 				};
 			}
-			return entry.session.handleToolCall(call);
+			return entry.session.handleToolCall(call, signal);
 		});
 	}
 }

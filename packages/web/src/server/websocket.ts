@@ -979,27 +979,31 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 */
 	function evictOtherToolBearingSessions(keep: ClientConnection, threadId: string): void {
 		const ref = satelliteRefOf(keep);
-		for (const [ws, other] of clients) {
+		for (const other of clients.values()) {
 			if (other === keep) continue;
 			if (!other.subscriptions.has(threadId) || other.observedThreads.has(threadId)) continue;
 			if (other.clientTools.size === 0) continue;
 			if (satelliteRefOf(other) !== ref) continue;
 
+			const reason = "superseded_by_new_tool_session";
+			logger?.warn("client tool session evicted", {
+				threadId,
+				satelliteRef: ref,
+				evictingConnectionId: keep.connectionId,
+				evictedConnectionId: other.connectionId,
+				reason,
+			});
 			other.subscriptions.delete(threadId);
 			other.deferredThreads.delete(threadId);
 			other.threadSystemPromptAdditions.delete(threadId);
 			other.threadFrozenSessionPrompts.delete(threadId);
 			clearClientSession(other, threadId);
-
-			if (ws.readyState === 1) {
-				ws.send(
-					JSON.stringify({
-						type: "session:evicted",
-						thread_id: threadId,
-						reason: "superseded_by_new_tool_session",
-					}),
-				);
-			}
+			reapConnectionCalls(other, "session_evicted", {
+				sessionThreadId: threadId,
+				notifyOwner: true,
+			});
+			sendFrame(other, { type: "session:evicted", thread_id: threadId, reason });
+			drainQueueForConnection(other);
 		}
 	}
 
@@ -2163,7 +2167,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	/**
 	 * Helper to emit tool:cancel for pending client tool calls.
 	 * Takes pre-fetched dispatch entries, threadId, and reason.
-	 * For TTL expiry and connection close, synthesizes error messages.
+	 * Expiry and session loss also synthesize error results.
 	 */
 	function emitToolCancel(
 		entries: Array<{
@@ -2173,56 +2177,53 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			relay_owned?: boolean;
 		}>,
 		threadId: string,
-		reason: "thread_canceled" | "dispatch_expired" | "session_reset" | "timeout" | "aborted",
-		claimedByConnectionId?: string,
+		reason:
+			| "thread_canceled"
+			| "dispatch_expired"
+			| "session_reset"
+			| "session_evicted"
+			| "timeout"
+			| "aborted",
+		liveReapedOwner?: ClientConnection,
 	): void {
+		const sessionLost = reason === "session_reset" || reason === "session_evicted";
 		for (const entry of entries) {
 			if (!entry.event_payload) continue;
 			try {
 				const payload = JSON.parse(entry.event_payload) as { call_id?: string; tool_name?: string };
 				if (!payload.call_id) continue;
 
-				// Find the connection that claimed this entry
-				let targetConnection: ClientConnection | undefined;
-				if (claimedByConnectionId) {
-					// For connection close: find by claimed_by
-					for (const [, conn] of clients) {
-						if (conn.connectionId === claimedByConnectionId) {
-							targetConnection = conn;
-							break;
-						}
-					}
-				} else if (entry.claimed_by) {
-					// General case: find by claimed_by
-					for (const [, conn] of clients) {
-						if (conn.connectionId === entry.claimed_by) {
-							targetConnection = conn;
-							break;
-						}
-					}
-				} else {
-					// Fallback: find any subscribed connection
-					for (const [, conn] of clients) {
-						if (conn.subscriptions.has(threadId)) {
-							targetConnection = conn;
-							break;
-						}
-					}
-				}
+				const wasDispatched = dispatchedEntryIds.has(entry.message_id);
+				// Session loss has no fallback: only the exact live owner that was
+				// sent this call can stop it. A normal close has no live recipient.
+				const targetConnection = sessionLost
+					? wasDispatched && entry.claimed_by === liveReapedOwner?.connectionId
+						? liveReapedOwner
+						: undefined
+					: entry.claimed_by
+						? findConnectionById(entry.claimed_by)
+						: [...clients.values()].find((conn) => conn.subscriptions.has(threadId));
 
 				// A call still held in the admission queue (#315) never reached the
 				// client, so there is nothing for it to stop: no tool:cancel frame.
-				const neverSent =
-					!dispatchedEntryIds.has(entry.message_id) && queuedTraceCarriers.has(entry.message_id);
-				if (!neverSent && targetConnection && targetConnection.ws.readyState === 1) {
-					targetConnection.ws.send(
-						JSON.stringify({
+				const neverSent = !wasDispatched && queuedTraceCarriers.has(entry.message_id);
+				if (!neverSent && targetConnection?.ws.readyState === 1) {
+					try {
+						sendFrame(targetConnection, {
 							type: "tool:cancel",
 							call_id: payload.call_id,
 							thread_id: threadId,
 							reason,
-						}),
-					);
+						});
+					} catch (error) {
+						// The socket may fail during send; still persist the paired result.
+						logger?.warn("client tool cancel send failed", {
+							threadId,
+							connectionId: targetConnection.connectionId,
+							reason,
+							error: String(error),
+						});
+					}
 				}
 				dispatchedEntryIds.delete(entry.message_id);
 				queuedTraceCarriers.delete(entry.message_id);
@@ -2232,13 +2233,14 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				// agree on the cancellation cause.
 				handleMessageTracker?.closeDispatch(payload.call_id, "error", reason);
 
-				// For TTL expiry and connection close, synthesize error messages
-				if ((reason === "dispatch_expired" || reason === "session_reset") && db && siteId) {
+				if ((reason === "dispatch_expired" || sessionLost) && db && siteId) {
 					const now = new Date().toISOString();
 					const errorContent =
 						reason === "dispatch_expired"
 							? "Error: Tool call expired (dispatch_expired)"
-							: "Error: Client tool call cancelled: client disconnected (session_reset)";
+							: reason === "session_evicted"
+								? "Error: Client tool call cancelled: client tool session evicted (session_evicted)"
+								: "Error: Client tool call cancelled: client disconnected (session_reset)";
 
 					const errorMessageId = randomUUID();
 					insertRow(
@@ -2282,7 +2284,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				}
 
 				// The freed in-flight or queued slot admits the next queued call.
-				if (reason !== "session_reset" && targetConnection) {
+				if (!sessionLost && targetConnection) {
 					drainQueueForConnection(targetConnection);
 				}
 			} catch {
@@ -2290,7 +2292,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 		}
 		// A takeover waiting on these calls can complete now (#759).
-		promoteDeferredTakeovers();
+		if (!sessionLost) promoteDeferredTakeovers();
 	}
 
 	// Connection registry implementation
@@ -2574,15 +2576,34 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		}
 	}
 
+	/** Reap either a lost subscription or a whole closing connection. */
+	function reapConnectionCalls(
+		conn: ClientConnection,
+		reason: "session_reset" | "session_evicted",
+		{ sessionThreadId, notifyOwner }: { sessionThreadId?: string; notifyOwner?: boolean } = {},
+	): void {
+		if (!db || !siteId) return;
+		const expired = expireClientToolCallsForConnection(db, conn.connectionId, sessionThreadId);
+		const byThread = new Map<string, typeof expired>();
+		for (const entry of expired) {
+			const list = byThread.get(entry.thread_id) ?? [];
+			list.push(entry);
+			byThread.set(entry.thread_id, list);
+		}
+		for (const [threadId, entries] of byThread) {
+			emitToolCancel(entries, threadId, reason, notifyOwner ? conn : undefined);
+		}
+	}
+
 	/**
 	 * Reap a connection's in-flight client tool calls and drop its session
 	 * affinity, then forget it. Shared by the WS `close` handler (socket
 	 * actually closed) and the liveness sweep (socket still open but the client
-	 * has gone silent — we close it ourselves first). Idempotent: a second call
+	 * has gone silent — send cancellations before closing if it is still open).
 	 * for the same ws finds no `conn` and no-ops, so the re-entrant `close` Bun
 	 * fires after the sweep calls `ws.close()` is harmless.
 	 */
-	function closeConnection(ws: ServerWebSocket<unknown>): void {
+	function closeConnection(ws: ServerWebSocket<unknown>, heartbeatTimeout = false): void {
 		const conn = clients.get(ws);
 		if (conn) {
 			// Terminal sessions outlive the socket; only this connection's listeners go.
@@ -2607,18 +2628,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// reliably reap a delivered-but-unanswered call. The two are complementary:
 			// the TTL scan spares calls a live session may still complete; close reaps
 			// calls whose session just went away.
-			const expired = expireClientToolCallsForConnection(db, conn.connectionId);
-			if (expired.length > 0) {
-				const byThread = new Map<string, typeof expired>();
-				for (const entry of expired) {
-					const list = byThread.get(entry.thread_id) ?? [];
-					list.push(entry);
-					byThread.set(entry.thread_id, list);
-				}
-				for (const [threadId, entries] of byThread) {
-					emitToolCancel(entries, threadId, "session_reset", conn.connectionId);
-				}
-			}
+			reapConnectionCalls(conn, "session_reset", { notifyOwner: heartbeatTimeout });
 
 			// Drop client-session affinity rows held by this connection so
 			// notify/introspect wakeups stop being routed to a host whose
@@ -2849,7 +2859,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				if (!conn.heartbeatSeen) continue;
 				if (nowMs - conn.lastSeenAt <= staleMs) continue;
 				if (!hasInFlightClientToolCallsForConnection(db, conn.connectionId)) continue;
-				closeConnection(ws);
+				logger?.warn("client tool connection closed", {
+					connectionId: conn.connectionId,
+					satelliteRef: satelliteRefOf(conn),
+					reason: "heartbeat_timeout",
+					lastSeenAt: new Date(conn.lastSeenAt).toISOString(),
+				});
+				closeConnection(ws, true);
 				try {
 					ws.close();
 				} catch {

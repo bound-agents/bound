@@ -217,7 +217,9 @@ describe("useToolCalls", () => {
 		await tick();
 		expect(h.result().inFlightTools.size).toBe(1);
 
-		client.emit("tool:cancel", { callId: "c1" });
+		client.emit("tool:cancel", { callId: "c1", threadId: "unrelated" });
+		expect(capturedSignal?.aborted).toBe(false);
+		client.emit("tool:cancel", { callId: "c1", threadId: "t1" });
 		await tick();
 		expect(capturedSignal?.aborted).toBe(true);
 		expect(h.result().inFlightTools.size).toBe(0);

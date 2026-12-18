@@ -79,7 +79,7 @@ export class WorkspaceWorker {
 	private stopped = false;
 
 	private readonly onCancel = (event: ToolCancelEvent): void => {
-		this.inFlight.get(event.callId)?.abort();
+		this.inFlight.get(JSON.stringify([event.threadId, event.callId]))?.abort();
 	};
 	private readonly onUnbound = (event: { thread_id: string }): void => {
 		void this.releaseThread(event.thread_id);
@@ -113,7 +113,7 @@ export class WorkspaceWorker {
 		const tools = this.toolDefinitions();
 		this.toolNames = new Set(tools.map((t) => t.function.name));
 		const { client } = this.opts;
-		client.onToolCall((call) => this.handleToolCall(call));
+		client.onToolCall((call, signal) => this.handleToolCall(call, signal));
 		client.on("tool:cancel", this.onCancel);
 		client.on("workspace:thread_bound", this.onBound);
 		client.on("workspace:thread_unbound", this.onUnbound);
@@ -151,7 +151,7 @@ export class WorkspaceWorker {
 	}
 
 	/** Execute one daemon-dispatched client tool call in the thread's worktree. */
-	async handleToolCall(call: ToolCallRequest): Promise<ToolCallResult> {
+	async handleToolCall(call: ToolCallRequest, signal?: AbortSignal): Promise<ToolCallResult> {
 		const fail = (text: string): ToolCallResult => ({
 			call_id: call.call_id,
 			thread_id: call.thread_id,
@@ -159,6 +159,7 @@ export class WorkspaceWorker {
 			is_error: true,
 		});
 		if (this.stopped) return fail("Error: boundless workspace is shutting down");
+		if (signal?.aborted) return fail("Error: tool call cancelled by the daemon");
 		if (!this.toolNames.has(call.tool_name)) {
 			return fail(`Error: Tool '${call.tool_name}' not found`);
 		}
@@ -168,14 +169,19 @@ export class WorkspaceWorker {
 		} catch (error) {
 			return fail(`Error: ${error instanceof Error ? error.message : String(error)}`);
 		}
+		if (this.stopped || signal?.aborted) return fail("Error: tool call cancelled");
 		const handler = tools.handlers.get(call.tool_name);
 		if (!handler) return fail(`Error: Tool '${call.tool_name}' not found`);
 
 		const controller = new AbortController();
-		this.inFlight.set(call.call_id, controller);
+		const key = JSON.stringify([call.thread_id, call.call_id]);
+		this.inFlight.set(key, controller);
 		const releaseHold = this.worktrees.acquire(call.thread_id);
 		try {
-			const result = await handler(call.arguments ?? {}, controller.signal, tools.cwd);
+			const executionSignal = signal
+				? AbortSignal.any([signal, controller.signal])
+				: controller.signal;
+			const result = await handler(call.arguments ?? {}, executionSignal, tools.cwd);
 			return {
 				call_id: call.call_id,
 				thread_id: call.thread_id,
@@ -186,7 +192,7 @@ export class WorkspaceWorker {
 			return fail(`Error: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			releaseHold();
-			this.inFlight.delete(call.call_id);
+			if (this.inFlight.get(key) === controller) this.inFlight.delete(key);
 		}
 	}
 

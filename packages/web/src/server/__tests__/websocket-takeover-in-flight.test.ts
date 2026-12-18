@@ -1,6 +1,13 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applyMetricsSchema, applySchema, enqueueClientToolCall, insertRow } from "@bound/core";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	applyMetricsSchema,
+	applySchema,
+	assignQueuedClientToolCallConnection,
+	enqueueClientToolCall,
+	getClientToolCallStatus,
+	insertRow,
+} from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import type { ServerWebSocket } from "bun";
 import { createWebSocketHandler } from "../websocket";
@@ -26,6 +33,7 @@ const tool = (name: string) => ({
 let db: Database;
 let eventBus: TypedEventEmitter;
 let handler: ReturnType<typeof createWebSocketHandler>;
+const warn = mock((_message: string, _fields: Record<string, unknown>) => {});
 
 beforeEach(() => {
 	db = new Database(":memory:");
@@ -46,7 +54,14 @@ beforeEach(() => {
 		LOCAL,
 	);
 	eventBus = new TypedEventEmitter();
-	handler = createWebSocketHandler({ eventBus, db, siteId: LOCAL, defaultUserId: "u" });
+	warn.mockClear();
+	handler = createWebSocketHandler({
+		eventBus,
+		db,
+		siteId: LOCAL,
+		defaultUserId: "u",
+		logger: { warn },
+	});
 });
 
 afterEach(() => {
@@ -54,7 +69,7 @@ afterEach(() => {
 	db.close();
 });
 
-function attach(opts: { observe?: boolean } = {}): {
+function attach(opts: { observe?: boolean; name?: string } = {}): {
 	ws: MockWebSocket;
 	sws: ServerWebSocket<unknown>;
 } {
@@ -69,32 +84,37 @@ function attach(opts: { observe?: boolean } = {}): {
 			...(opts.observe ? { observe: true } : {}),
 		}),
 	);
+	configure(sws, opts.name ?? "bound");
+	return { ws, sws };
+}
+
+function configure(sws: ServerWebSocket<unknown>, name: string): void {
 	handler.message(
 		sws,
 		JSON.stringify({
 			type: "session:configure",
 			tools: [tool("boundless_bash")],
-			satellite: { name: "bound" },
+			satellite: { name },
 		}),
 	);
-	return { ws, sws };
 }
 
-function startCall(callId: string): void {
-	const args = { command: "sleep 60" };
+function startCall(callId: string, threadId = "t1", target?: string): string {
+	const args = { command: "sleep 60", ...(target && { target }) };
 	const entryId = enqueueClientToolCall(
 		db,
-		"t1",
+		threadId,
 		{ call_id: callId, tool_name: "boundless_bash", arguments: args },
 		"any",
 	);
 	eventBus.emit("client_tool_call:created", {
-		threadId: "t1",
+		threadId,
 		callId,
 		entryId,
 		toolName: "boundless_bash",
 		arguments: args,
 	});
+	return entryId;
 }
 
 function liveSessions(): number {
@@ -162,8 +182,105 @@ describe("tool-session takeover during an in-flight call (#759)", () => {
 		handler.close(first.sws);
 		// The close reaper answers c1; the waiting session now holds the thread.
 		expect(resultRows("c1")[0]?.content).toContain("session_reset");
+		expect(first.ws.frames("tool:cancel")).toHaveLength(0);
+		expect(first.ws.frames("session:evicted")).toHaveLength(0);
+		expect(second.ws.frames("tool:cancel")).toHaveLength(0);
 		startCall("c2");
 		expect(second.ws.frames("tool:call").map((f) => f.call_id)).toEqual(["c2"]);
+	});
+});
+
+describe("tool-session eviction (#760)", () => {
+	it("reaps only calls for the lost subscription and cancels only calls sent to its owner", () => {
+		const first = attach();
+		const firstId = handler.registry.getConnectionForTool("t1", "boundless_bash");
+		if (!firstId) throw new Error("missing first connection");
+		handler.message(first.sws, JSON.stringify({ type: "thread:subscribe", thread_id: "t2" }));
+		const second = attach({ name: "other" });
+		const secondId = handler.registry.getConnectionForTool(
+			"t1",
+			"boundless_bash",
+			undefined,
+			"other@laptop",
+		);
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id: "aux",
+				user_id: "u",
+				interface: "web",
+				host_origin: "local",
+				parent_thread_id: "t1",
+				created_at: now,
+				last_message_at: now,
+				modified_at: now,
+			},
+			LOCAL,
+		);
+		const lost = startCall("lost");
+		const inherited = startCall("inherited", "aux");
+		const unrelated = startCall("unrelated", "t2");
+		const retained = startCall("retained", "t1", "other@laptop");
+		const queued = enqueueClientToolCall(
+			db,
+			"t1",
+			{ call_id: "queued", tool_name: "boundless_bash", arguments: {} },
+			"any",
+		);
+		assignQueuedClientToolCallConnection(db, queued, firstId);
+		expect(first.ws.frames("tool:call").map((frame) => frame.call_id)).toEqual([
+			"lost",
+			"inherited",
+			"unrelated",
+		]);
+		expect(second.ws.frames("tool:call").map((frame) => frame.call_id)).toEqual(["retained"]);
+
+		// Reconfiguring to an occupied ref defers the new claim without settling
+		// calls dispatched under the old ref. The incumbent then reasserts its claim.
+		configure(first.sws, "other");
+		expect(first.ws.frames("session:evicted")).toHaveLength(0);
+		configure(second.sws, "other");
+
+		expect(
+			first.ws.messages.filter(
+				(frame) => frame.type === "tool:cancel" || frame.type === "session:evicted",
+			),
+		).toEqual([
+			{ type: "tool:cancel", call_id: "lost", thread_id: "t1", reason: "session_evicted" },
+			{ type: "tool:cancel", call_id: "inherited", thread_id: "aux", reason: "session_evicted" },
+			{ type: "session:evicted", thread_id: "t1", reason: "superseded_by_new_tool_session" },
+		]);
+		expect(second.ws.frames("tool:cancel")).toHaveLength(0);
+		expect(second.ws.frames("tool:call").map((frame) => frame.call_id)).toEqual(["retained"]);
+		expect(warn).toHaveBeenCalledWith(
+			"client tool session evicted",
+			expect.objectContaining({
+				threadId: "t1",
+				evictingConnectionId: secondId,
+				evictedConnectionId: firstId,
+				reason: "superseded_by_new_tool_session",
+			}),
+		);
+		for (const [id, callId] of [
+			[lost, "lost"],
+			[queued, "queued"],
+			[inherited, "inherited"],
+		] as const) {
+			expect(getClientToolCallStatus(db, id)).toBe("expired");
+			expect(resultRows(callId)).toMatchObject([
+				{ content: expect.stringContaining("session_evicted") },
+			]);
+		}
+		expect(getClientToolCallStatus(db, unrelated)).toBe("processing");
+		expect(getClientToolCallStatus(db, retained)).toBe("processing");
+		handler.message(
+			first.sws,
+			JSON.stringify({ type: "tool:result", call_id: "lost", thread_id: "t1", content: "late" }),
+		);
+		expect(resultRows("lost")).toHaveLength(1);
+		expect(first.ws.frames("error")).toHaveLength(0);
 	});
 });
 

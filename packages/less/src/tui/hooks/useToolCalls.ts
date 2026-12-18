@@ -114,13 +114,20 @@ export function useToolCalls(
 		if (!client) return;
 
 		// Register the tool call handler with the client
-		const toolCallHandler = async (call: ToolCallRequest): Promise<ToolCallResult> => {
+		const toolCallHandler = async (
+			call: ToolCallRequest,
+			signal?: AbortSignal,
+		): Promise<ToolCallResult> => {
 			const { call_id: callId, tool_name: toolName, arguments: args } = call;
 
 			// Create AbortController for this tool call
 			const controller = new AbortController();
 			const startTime = Date.now();
-			controllersRef.current.set(callId, controller);
+			const key = JSON.stringify([call.thread_id, callId]);
+			controllersRef.current.set(key, controller);
+			const executionSignal = signal
+				? AbortSignal.any([signal, controller.signal])
+				: controller.signal;
 
 			// Track in-flight tool
 			setInFlightTools((prev) => {
@@ -171,7 +178,7 @@ export function useToolCalls(
 					}
 				}
 				const result = streamsShell
-					? await bashToolWithStreaming(args, controller.signal, cwd, {
+					? await bashToolWithStreaming(args, executionSignal, cwd, {
 							onStdoutChunk: (chunk: string) => {
 								stdoutCoalescerRef.current?.append(callId, chunk);
 							},
@@ -181,7 +188,7 @@ export function useToolCalls(
 							logger,
 							rejectionCounter,
 						})
-					: await handler(args, controller.signal, cwd, {
+					: await handler(args, executionSignal, cwd, {
 							sandbox: effectiveSandbox,
 							// MCP `notifications/progress` (#521): the latest status line
 							// replaces the in-flight card's live output.
@@ -219,9 +226,10 @@ export function useToolCalls(
 				};
 			} finally {
 				// Remove from in-flight
-				controllersRef.current.delete(callId);
+				if (controllersRef.current.get(key) === controller) controllersRef.current.delete(key);
 				stdoutCoalescerRef.current?.drop(callId);
 				setInFlightTools((prev) => {
+					if (prev.get(callId)?.controller !== controller) return prev;
 					const updated = new Map(prev);
 					updated.delete(callId);
 					return updated;
@@ -230,14 +238,15 @@ export function useToolCalls(
 		};
 
 		const handleToolCancel = (event: ToolCancelEvent) => {
-			const { callId } = event;
-			const controller = controllersRef.current.get(callId);
+			const { callId, threadId } = event;
+			const key = JSON.stringify([threadId, callId]);
+			const controller = controllersRef.current.get(key);
 			if (!controller) return;
 			controller.abort();
-			controllersRef.current.delete(callId);
+			controllersRef.current.delete(key);
 			stdoutCoalescerRef.current?.drop(callId);
 			setInFlightTools((prev) => {
-				if (!prev.has(callId)) return prev;
+				if (prev.get(callId)?.controller !== controller) return prev;
 				const updated = new Map(prev);
 				updated.delete(callId);
 				return updated;

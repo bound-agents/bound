@@ -295,7 +295,9 @@ export class BoundClient {
 	/** Latest server-derived in-flight count, retained for listeners that mount after subscribe. */
 	private readonly backgroundCounts = new Map<string, number>();
 	private clientTools: ToolDefinition[] = [];
-	private toolCallHandler: ((call: ToolCallRequest) => Promise<ToolCallResult>) | null = null;
+	private toolCallHandler:
+		((call: ToolCallRequest, signal: AbortSignal) => Promise<ToolCallResult>) | null = null;
+	private readonly toolReplies = new Map<string, AbortController>();
 	private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 	private shouldReconnect = false;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -611,7 +613,9 @@ export class BoundClient {
 		this.sendWsMessage({ type: "terminal:close", session_id: sessionId });
 	}
 
-	onToolCall(handler: (call: ToolCallRequest) => Promise<ToolCallResult>): void {
+	onToolCall(
+		handler: (call: ToolCallRequest, signal: AbortSignal) => Promise<ToolCallResult>,
+	): void {
 		this.toolCallHandler = handler;
 	}
 
@@ -709,6 +713,7 @@ export class BoundClient {
 		}
 		wsTerminalOutcomeCounter.add(1, { outcome: this.wsAttemptHadError ? "error" : "closed" });
 		this.ws = null;
+		this.toolReplies.clear();
 		// End any active tracing session — children have already been shipped per-call.
 		// Trailing `boundless.session` span is lost on unclean close (we can't send
 		// over a closing socket); the children still group on the session traceID.
@@ -775,14 +780,20 @@ export class BoundClient {
 			if (msg.type === "tool:call" && this.toolCallHandler) {
 				const toolCall = msg as unknown as ToolCallRequest;
 				const handler = this.toolCallHandler;
+				const key = JSON.stringify([toolCall.thread_id, toolCall.call_id]);
+				const reply = new AbortController();
+				const socket = this.ws;
+				this.toolReplies.set(key, reply);
 				if (!this.tracingSession) {
 					this.tracingSession = createClientTracingSession();
 				}
 				this.tracingSession
-					.wrapToolCall(toolCall.trace_context, () => handler(toolCall), {
+					.wrapToolCall(toolCall.trace_context, () => handler(toolCall, reply.signal), {
 						toolName: toolCall.tool_name,
 					})
 					.then(({ result, traceData }) => {
+						if (reply.signal.aborted || this.ws !== socket || this.toolReplies.get(key) !== reply)
+							return;
 						this.sendWsMessage({
 							type: "tool:result",
 							...result,
@@ -790,10 +801,15 @@ export class BoundClient {
 						});
 					})
 					.catch((err) => {
+						if (reply.signal.aborted || this.ws !== socket || this.toolReplies.get(key) !== reply)
+							return;
 						this.emit("error", {
 							code: "TOOL_CALL_ERROR",
 							message: String(err),
 						});
+					})
+					.finally(() => {
+						if (this.toolReplies.get(key) === reply) this.toolReplies.delete(key);
 					});
 				return;
 			}
@@ -828,6 +844,8 @@ export class BoundClient {
 
 			// Handle tool:cancel
 			if (msg.type === "tool:cancel") {
+				const reply = this.toolReplies.get(JSON.stringify([msg.thread_id, msg.call_id]));
+				reply?.abort();
 				this.emit("tool:cancel", {
 					callId: msg.call_id,
 					threadId: msg.thread_id,
