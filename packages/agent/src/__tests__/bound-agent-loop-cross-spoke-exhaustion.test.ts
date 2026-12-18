@@ -497,6 +497,62 @@ describe("#684: exhaustion on spoke B returns control to spoke A's eligible rout
 		expect(okTurnRoutes().at(-1)).toBe(A_LOCAL);
 	}, 30_000);
 
+	it("walks both of A's local routes after B exhausts: local Copilot's quota fails over to local Codex", async () => {
+		// The reported order: B Bedrock x2, B Copilot, A Copilot, A Codex.
+		serveOnB(B_BEDROCK_1, [throttled]);
+		serveOnB(B_BEDROCK_2, [throttled]);
+		serveOnB(B_COPILOT, [quotaExhausted]);
+		const A_COPILOT = makeRouteId(SITE_A, "github-copilot", "copilot-m1");
+		let copilotCalls = 0;
+		const localCopilot: LLMBackend = {
+			async *chat(params?: { system?: string }): AsyncGenerator<StreamChunk> {
+				if (!isSummaryRequest(params?.system)) copilotCalls++;
+				yield* [] as StreamChunk[];
+				throw new LLMError("You have exceeded your monthly quota", "github-copilot", 402);
+			},
+			capabilities: () => CAPS,
+		};
+		const codex = new ScriptedBackend();
+		const router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				["copilot-m1", localCopilot],
+				["codex", codex],
+			]),
+			"copilot-m1",
+			undefined,
+			new Map<string, BackendConfig>([
+				[
+					"copilot-m1",
+					{ id: "copilot-m1", provider: "github-copilot", model: "m1", logicalModel: "m1" },
+				],
+				["codex", { id: "codex", provider: "openai-compatible", model: "m1", logicalModel: "m1" }],
+			]),
+			undefined,
+			Date.now,
+			new Map([
+				["copilot-m1", { routeId: A_COPILOT, reasoningOrigin: `${SITE_A}:github-copilot` }],
+				["codex", { routeId: A_LOCAL, reasoningOrigin: `${SITE_A}:openai-compatible` }],
+			]),
+		);
+		db.run("UPDATE model_routing_rules SET route_order = ? WHERE logical_model = 'm1'", [
+			JSON.stringify([B_BEDROCK_1, B_BEDROCK_2, B_COPILOT, A_COPILOT, A_LOCAL]),
+		]);
+		const streamed: StreamChunk[] = [];
+		addUserMessage("two local routes");
+
+		const result = await makeLoop(router, "m1", streamed).run();
+
+		expect(result.error).toBeUndefined();
+		expect(rows("alert")).toHaveLength(0);
+		expect(requestsTo(B_BEDROCK_1)).toBe(1);
+		expect(requestsTo(B_BEDROCK_2)).toBe(1);
+		expect(requestsTo(B_COPILOT)).toBe(1);
+		expect(copilotCalls).toBe(1);
+		expect(codex.calls).toBe(1);
+		expect(streamed.filter((c) => c.type === "text")).toHaveLength(1);
+		expect(okTurnRoutes().at(-1)).toBe(A_LOCAL);
+	}, 30_000);
+
 	describe("loop on the exhausting spoke B, client attached to A", () => {
 		/** B's own routes: local to the loop host. A's Codex is the remote candidate. */
 		function makeRouterOnB(backends: {
