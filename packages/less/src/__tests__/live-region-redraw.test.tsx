@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { prewarmHighlighter } from "@bound/shared/syntax";
 import React from "react";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "../tui/util/ink-render-options";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
@@ -92,6 +93,12 @@ describe("live region redraw cost (#693)", () => {
 	});
 
 	it("a spinner tick rewrites the changed rows, not the whole live region", async () => {
+		// The shiki singleton loads lazily (#668) and its landing recolors the
+		// `bun test` args row and stdout block, a one-shot near-full-region write.
+		// Cold, the load is kicked off by the first mount and can finish inside a
+		// later measurement window on a slow runner (#794). Load it up front so
+		// both windows count spinner-tick frames only.
+		await prewarmHighlighter();
 		const full = await bytesPerFrame(false);
 		const incremental = await bytesPerFrame(true);
 		console.log(
