@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { prewarmHighlighter } from "@bound/shared/syntax";
 import React from "react";
 import {
 	observeViewportRowRenders,
@@ -67,6 +68,9 @@ describe("live row isolation (#761)", () => {
 	});
 
 	it("a spinner tick re-renders the live header row, not settled transcript rows", async () => {
+		// The lazy highlighter can invalidate the transcript cache. Start with
+		// the same syntax state the view will have throughout the measurement.
+		await prewarmHighlighter();
 		const renders = new Map<string, number>();
 		const liveCauses = new Map<ViewportRowRenderCause, number>();
 		const stop = observeViewportRowRenders((key, cause) => {
@@ -75,20 +79,26 @@ describe("live row isolation (#761)", () => {
 		});
 		const base = props();
 		const t = mountTerminal(React.createElement(ChatView, base), {
-			rows: 40,
+			// Fit the whole transcript: introducing a scrollbar at startup
+			// changes the row width and legitimately re-renders the live header.
+			rows: 200,
 			columns: 120,
 			debug: false,
 			inkOptions: { interactive: true, incrementalRendering: true },
 		});
 		try {
-			await tick(600);
+			// Observe a mounted history row and a working spinner before
+			// resetting the counters. Startup does not have a time budget.
+			const ready = () => renders.has("m39") && (liveCauses.get("frame") ?? 0) > 0;
+			const deadline = performance.now() + 10_000;
+			while (!ready() && performance.now() < deadline) await tick(20);
+			expect(ready()).toBe(true);
 			renders.clear();
 			liveCauses.clear();
 			const windowStart = performance.now();
 			await tick(300);
-			// A parent re-render that rebuilds the live tail with unchanged content
-			// (#793: on a slow runner the lazy highlighter or the scrollbar lands
-			// here) hands every row a fresh line object. Rows must not repaint for it.
+			// A parent re-render rebuilds the live tail with fresh line objects
+			// but unchanged content (#793). The rows must not repaint for it.
 			t.rerender(
 				React.createElement(ChatView, { ...base, inFlightTools: new Map(base.inFlightTools) }),
 			);
