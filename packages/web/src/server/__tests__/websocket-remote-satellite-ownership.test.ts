@@ -7,6 +7,7 @@ import {
 	applySchema,
 	claimPending,
 	enqueueClientToolCall,
+	expireClientToolCalls,
 	hasPendingClientToolCalls,
 	insertDurableWork,
 } from "@bound/core";
@@ -684,5 +685,94 @@ describe("#783 ownership holds when the session host also serves inference, and 
 		expect(finalReplies(c.sessionDb)).toBe(0);
 		expect(c.session.loopStarts).toEqual([]);
 		expect(c.sessionLoops).toHaveLength(0);
+	}, 30_000);
+});
+
+describe("#787 a relayed call cancelled on the session host reaches the producer as an error", () => {
+	const cancellations: Array<[string, (c: ReturnType<typeof twoHostCluster>) => void]> = [
+		["session_reset", (c) => c.session.handler.close(c.session.sws)],
+		[
+			"dispatch_expired",
+			(c) => {
+				// The daemon's TTL sweep (server.ts): expire, then synthesize the result.
+				const expired = expireClientToolCalls(c.sessionDb, -60_000);
+				c.session.handler.emitToolCancel(expired, THREAD, "dispatch_expired");
+			},
+		],
+	];
+	for (const [reason, cancel] of cancellations) {
+		it(`${reason}: one terminal error per call, no false success, no local wake`, async () => {
+			const c = twoHostCluster(new ScriptBackend([]));
+			c.state.hold = true;
+			c.state.onCall = () => queueMicrotask(() => cancel(c));
+			const producerBackend = new ScriptBackend([["call-a"], []]);
+			const loop = new MainAgentLoop(
+				c.producerCtx(),
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				new ModelRouter(new Map([["test-model", producerBackend]]), "test-model"),
+				{
+					threadId: THREAD,
+					userId: "u",
+					modelId: "test-model",
+					connectionId: "conn-local",
+					clientTools: new Map([["boundless_read", READ_TOOL]]),
+				},
+			);
+			const result = await loop.run();
+			await new Promise((r) => setTimeout(r, 100));
+
+			expect(result.error).toBeUndefined();
+			const verdicts = c.producerDb
+				.query("SELECT payload FROM durable_work WHERE kind = 'client_result'")
+				.all() as Array<{ payload: string }>;
+			expect(verdicts).toHaveLength(1);
+			const verdict = JSON.parse(verdicts[0].payload) as { is_error: boolean; content: string };
+			expect(verdict.is_error).toBe(true);
+			expect(verdict.content).toContain(reason);
+			// The session host's synthesized row is the call's single, failed answer.
+			const rows = c.sessionDb
+				.query("SELECT exit_code FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+				.all(THREAD) as Array<{ exit_code: number | null }>;
+			expect(rows).toEqual([{ exit_code: 1 }]);
+			expect(Object.fromEntries(c.executions)).toEqual({ "call-a": 1 });
+			// Later backend calls are post-reply summary/memory extraction.
+			expect(producerBackend.seen.length).toBeGreaterThanOrEqual(2);
+			expect(producerBackend.seen[1]).toContain(reason);
+			expect(finalReplies(c.producerDb)).toBe(1);
+			expect(c.session.loopStarts).toEqual([]);
+			expect(c.sessionLoops).toHaveLength(0);
+			expect(toolResultWakes(c.sessionDb)).toBe(0);
+		}, 30_000);
+	}
+
+	it("a successful result persisted with no exit code still relays as success", async () => {
+		const c = twoHostCluster(new ScriptBackend([]));
+		const now = new Date().toISOString();
+		c.sessionDb.run(
+			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted, exit_code, metadata) VALUES ('m-null', ?, 'tool_result', 'NULL-EXIT-OK', NULL, 'call-n', ?, ?, 'MSI', 0, NULL, NULL)",
+			[THREAD, now, now],
+		);
+		const producerBackend = new ScriptBackend([["call-n"], []]);
+		const loop = new MainAgentLoop(
+			c.producerCtx(),
+			{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+			new ModelRouter(new Map([["test-model", producerBackend]]), "test-model"),
+			{
+				threadId: THREAD,
+				userId: "u",
+				modelId: "test-model",
+				connectionId: "conn-local",
+				clientTools: new Map([["boundless_read", READ_TOOL]]),
+			},
+		);
+		await loop.run();
+		const verdicts = c.producerDb
+			.query("SELECT payload FROM durable_work WHERE kind = 'client_result'")
+			.all() as Array<{ payload: string }>;
+		expect(verdicts).toHaveLength(1);
+		expect(JSON.parse(verdicts[0].payload)).toMatchObject({
+			is_error: false,
+			content: "NULL-EXIT-OK",
+		});
 	}, 30_000);
 });

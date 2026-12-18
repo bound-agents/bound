@@ -2262,7 +2262,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 							modified_at: now,
 							host_origin: hostOrigin,
 							deleted: 0,
-							exit_code: null,
+							// A synthetic cancellation is a failed call. Readers derive
+							// `isError` from a nonzero exit code, and the relay awaiter
+							// forwards that flag to a remote producer (#787).
+							exit_code: 1,
 							metadata: null,
 						},
 						siteId,
