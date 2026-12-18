@@ -673,13 +673,36 @@ describe("#783 ownership holds when the session host also serves inference, and 
 		await new Promise((r) => setTimeout(r, 100));
 		expect(result.error).toBeUndefined();
 		expect(recoveryBackend.seen).toHaveLength(1);
-		// The aborted run already closed both calls with producer-local error rows, so
-		// recovery sees each call answered exactly once and never re-dispatches it.
+		// The aborted run closed both calls with producer placeholders; recovery
+		// settles them from the late verdicts in place (#788), so the model sees
+		// each call answered exactly once, with its real output, never re-dispatched.
 		for (const id of ["call-a", "call-b"]) {
 			const answered = recoveryBackend.seen[0].split(`\\"tool_use_id\\":\\"${id}\\"`).length - 1;
 			const plain = recoveryBackend.seen[0].split(`"tool_use_id":"${id}"`).length - 1;
 			expect(answered + plain).toBe(1);
+			expect(recoveryBackend.seen[0]).toContain(`BYTES-${id}`);
 		}
+		expect(recoveryBackend.seen[0]).not.toContain("outcome is unknown");
+		// The producer's own rows were rewritten, not joined by new ones.
+		const producerRows = c.producerDb
+			.query(
+				"SELECT tool_name, exit_code, content FROM messages WHERE thread_id = ? AND role = 'tool_result' AND host_origin = ? ORDER BY tool_name",
+			)
+			.all(THREAD, PRODUCER) as Array<{ tool_name: string; exit_code: number; content: string }>;
+		expect(producerRows.map((r) => [r.tool_name, r.exit_code])).toEqual([
+			["call-a", 0],
+			["call-b", 0],
+		]);
+		// Both late verdicts were consumed from the spool.
+		expect(
+			(
+				c.producerDb
+					.query(
+						"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'client_result' AND claim_state = 'pending'",
+					)
+					.get() as { n: number }
+			).n,
+		).toBe(0);
 		expect(Object.fromEntries(c.executions)).toEqual({ "call-a": 1, "call-b": 1 });
 		expect(finalReplies(c.producerDb)).toBe(1);
 		expect(finalReplies(c.sessionDb)).toBe(0);

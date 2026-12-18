@@ -387,6 +387,48 @@ export function findToolResultByThreadAndCallId(
 }
 
 /**
+ * Producer-side `tool_result` rows for relayed client tool calls whose wait
+ * ended without a verdict (#788). The row carries
+ * `metadata.relay_client_pending.await_id`: the relay request id a late
+ * `client_result`/`error` response correlates by. Oldest first; optionally
+ * scoped to one thread.
+ */
+export function listRelayPendingClientToolResults(
+	db: Database,
+	threadId?: string,
+): Array<{
+	id: string;
+	thread_id: string;
+	tool_name: string;
+	metadata: string;
+	await_id: string;
+}> {
+	let q = queryBuilder
+		.selectFrom("messages")
+		.select([
+			"id",
+			"thread_id",
+			sql<string>`tool_name`.as("tool_name"),
+			sql<string>`metadata`.as("metadata"),
+			sql<string>`json_extract(metadata, '$.relay_client_pending.await_id')`.as("await_id"),
+		])
+		.where("role", "=", "tool_result")
+		.where("deleted", "=", 0)
+		.where(sql<boolean>`json_extract(metadata, '$.relay_client_pending.await_id') IS NOT NULL`);
+	if (threadId !== undefined) q = q.where("thread_id", "=", threadId);
+	return getAll(db, q.orderBy("created_at", "asc"));
+}
+
+/** Newest live `tool_result` row id + verdict for `(thread, call_id)`. */
+export function findLatestToolResultRowByCallId(
+	db: Database,
+	threadId: string,
+	callId: string,
+): { id: string; content: string; exit_code: number | null } | null {
+	return getOne(db, latestLiveToolResult(threadId, callId).select(["id", "content", "exit_code"]));
+}
+
+/**
  * #76: durable correlation for a dispatcher-owned background aux invocation.
  *
  * A background `aux.invoke` stamps `metadata.background_parent` (parent thread

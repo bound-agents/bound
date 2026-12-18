@@ -136,6 +136,11 @@ import {
 } from "./refusal-fallback-accounting";
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
+import {
+	RELAY_CLIENT_PENDING_KEY,
+	reconcileRelayedClientResults,
+	relayClientPendingContent,
+} from "./relay-client-reconcile";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
 import {
 	createRelayStream$,
@@ -3632,12 +3637,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				...(resolved.sessionPersisted ? { sessionPersisted: true } : {}),
 			};
 		}
+		// No verdict before the wait ended (timeout or loop abort). The call may
+		// still run on the session host, so its outcome is unknown, not a
+		// retriable failure. The row records the relay request id so a verdict
+		// that lands later settles this row in place (#788).
 		return {
-			content: capToolResultContent(
-				`Error: client tool "${toolCall.name}" relay timed out or the session dropped before returning a result (retriable)`,
-			),
+			content: capToolResultContent(relayClientPendingContent(toolCall.name)),
 			exitCode: 1,
 			durationMs: 0,
+			metadata: { [RELAY_CLIENT_PENDING_KEY]: { await_id: awaitId } },
 		};
 	}
 
@@ -3725,6 +3733,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		callId: string,
 		content: string,
 		isError: boolean,
+		metadata?: Record<string, unknown>,
 	): void {
 		const capped = capToolResultContent(content);
 		const messageId = insertThreadMessage(
@@ -3737,6 +3746,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				modelId: null,
 				toolName: callId,
 				exitCode: isError ? 1 : 0,
+				...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
 			},
 			this.ctx.siteId,
 		);
@@ -3750,6 +3760,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// Media staged by an earlier run that never reached a final reply
 		// (abort, error) must not attach to this run's reply (#458).
 		clearStagedInlineMedia(this.config.threadId);
+		// A relayed client call an earlier run gave up on may have a verdict in
+		// the spool or a synced session row by now: settle it before assembly
+		// so this run sees the known outcome, not an unknown one (#788).
+		try {
+			reconcileRelayedClientResults(this.ctx.db, this.ctx.siteId, this.config.threadId);
+		} catch (error) {
+			this.ctx.logger.warn("[agent-loop] relayed client result reconcile failed", {
+				threadId: this.config.threadId,
+				error: formatError(error),
+			});
+		}
 		return super.run();
 	}
 

@@ -425,7 +425,12 @@ export class AuxAgentLoop extends BoundAgentLoop {
 					// synced) by the session host's WS handler; writing another here
 					// would duplicate it cluster-wide (#673).
 					if (!(relayed as { sessionPersisted?: boolean }).sessionPersisted) {
-						this.persistRelayedClientToolResult(toolCall.id, relayed.content, isError);
+						this.persistRelayedClientToolResult(
+							toolCall.id,
+							relayed.content,
+							isError,
+							relayed.metadata,
+						);
 					}
 					frame.messages.push({
 						role: "tool_result",
