@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkShellComplexity } from "@bound/shared";
 import { bashToolWithStreaming } from "../tools/bash";
 import {
 	collectTree,
@@ -182,19 +183,38 @@ const SANDBOXED: ResolvedSandboxConfig = {
 	onUnavailable: "error",
 };
 
+// Keep the actual command under the wrapped-shell budget. The child records
+// its own PID before exec, which preserves both PID and ignored dispositions.
+const childCommand = "sh child.sh & wait";
+const childScript = 'trap "" HUP TERM\necho $$ > child.pid\nexec sleep 60\n';
+
+it("the timeout fixture reaches the shell through the production guard", () => {
+	expect(checkShellComplexity(childCommand, "bash").rejected).toBe(false);
+});
+
 describe.skipIf(!canManageProcesses)("bash tool kills the whole tree on timeout", () => {
-	async function survivorAfterTimeout(sandbox: ResolvedSandboxConfig): Promise<boolean> {
+	async function survivorAfterTimeout(
+		sandbox: ResolvedSandboxConfig,
+		timeout: number,
+	): Promise<boolean> {
 		const dir = mkdtempSync(join(tmpdir(), "tree-kill-"));
 		const pidFile = join(dir, "child.pid");
 		try {
-			const command = `sh -c 'trap "" HUP TERM; echo $ > "${pidFile}"; exec sleep 60' & wait`;
-			await bashToolWithStreaming({ command, timeout: 1500 }, new AbortController().signal, dir, {
-				hostname: "test",
-				shell: resolveShell(undefined),
-				sandbox,
-			});
+			writeFileSync(join(dir, "child.sh"), childScript);
+			const result = await bashToolWithStreaming(
+				{ command: childCommand, timeout },
+				new AbortController().signal,
+				dir,
+				{
+					hostname: "test",
+					shell: resolveShell(undefined),
+					sandbox,
+				},
+			);
+			expect(result.content.length).toBeGreaterThan(0);
 			expect(existsSync(pidFile)).toBe(true);
 			const childPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(Number.isSafeInteger(childPid) && childPid > 1).toBe(true);
 			for (let i = 0; i < 30; i++) {
 				try {
 					process.kill(childPid, 0);
@@ -213,38 +233,12 @@ describe.skipIf(!canManageProcesses)("bash tool kills the whole tree on timeout"
 	it.skipIf(!sandboxLive)(
 		"sandboxed: leaves no SIGHUP/SIGTERM-ignoring descendant running",
 		async () => {
-			expect(await survivorAfterTimeout(SANDBOXED)).toBe(false);
+			expect(await survivorAfterTimeout(SANDBOXED, 1500)).toBe(false);
 		},
 		15_000,
 	);
 
 	it("unsandboxed: leaves no SIGHUP/SIGTERM-ignoring descendant running", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "tree-kill-"));
-		const pidFile = join(dir, "child.pid");
-		try {
-			const command = `sh -c 'trap "" HUP TERM; echo $$ > "${pidFile}"; exec sleep 60' & wait`;
-			const result = await bashToolWithStreaming(
-				{ command, timeout: 1000 },
-				new AbortController().signal,
-				dir,
-				{ hostname: "test", shell: resolveShell(undefined), sandbox: DISABLED_SANDBOX },
-			);
-			expect(result.content.length).toBeGreaterThan(0);
-			expect(existsSync(pidFile)).toBe(true);
-			const childPid = Number(readFileSync(pidFile, "utf8").trim());
-			let alive = true;
-			for (let i = 0; i < 30 && alive; i++) {
-				try {
-					process.kill(childPid, 0);
-					await Bun.sleep(100);
-				} catch {
-					alive = false;
-				}
-			}
-			if (alive) process.kill(childPid, "SIGKILL");
-			expect(alive).toBe(false);
-		} finally {
-			rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-		}
+		expect(await survivorAfterTimeout(DISABLED_SANDBOX, 1000)).toBe(false);
 	}, 15_000);
 });
