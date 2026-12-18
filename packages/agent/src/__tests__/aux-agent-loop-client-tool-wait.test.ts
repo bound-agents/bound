@@ -9,13 +9,9 @@ import {
 	updateClaimedBy,
 } from "@bound/core";
 import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
-import {
-	AuxAgentLoop,
-	CLIENT_TOOL_TIMEOUT_MS,
-	clientToolWaitMs,
-	describeClientToolGiveUp,
-} from "../aux-agent-loop";
+import { AuxAgentLoop, describeClientToolGiveUp } from "../aux-agent-loop";
 import type { BoundPreparedFrame } from "../bound-agent-loop";
+import { CLIENT_TOOL_TIMEOUT_MS, clientToolWaitMs } from "../client-tool-wait";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 

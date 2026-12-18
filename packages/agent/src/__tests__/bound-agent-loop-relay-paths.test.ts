@@ -369,6 +369,59 @@ describe("MainAgentLoop.relayDeferredClientTool (remote session host)", () => {
 			.get() as { n: number };
 		expect(wakes.n).toBe(0);
 	});
+
+	for (const [input, expectedWaitMs] of [
+		[{ target: "bound@MSI", command: "Write-Output alive", timeout: 15_000 }, 45_000],
+		[{ target: "bound@MSI", command: "Write-Output alive" }, 300_000],
+	] as const) {
+		it(`sizes the session host's wait from the call's own timeout (${expectedWaitMs}ms) (#673)`, async () => {
+			const db = makeDb();
+			const bus = new TypedEventEmitter();
+			const threadId = randomUUID();
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES ('remote-site', 'MSI', '[]', 1, ?, ?, 0)",
+				[now, now],
+			);
+			db.run(
+				"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-remote', ?, 'remote-site', 'bound@MSI', ?, ?, 0)",
+				[threadId, now, now],
+			);
+			const shellTool = {
+				type: "function" as const,
+				function: { name: "boundless_pwsh", description: "shell", parameters: { type: "object" } },
+			};
+			const backend = new MockBackend();
+			backend.toolThenText("call-probe", "boundless_pwsh", { ...input }, "probed");
+			const waits: Array<number | undefined> = [];
+			const loop = new (class extends MainAgentLoop {
+				protected override async relayDeferredClientTool(
+					_toolCall: unknown,
+					_host: unknown,
+					sessionWaitMs?: number,
+				) {
+					waits.push(sessionWaitMs);
+					return { content: "alive", exitCode: 0, durationMs: 0, sessionPersisted: true };
+				}
+			})(
+				makeCtx(db, bus),
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				makeRouter(backend),
+				{
+					threadId,
+					userId: "user-1",
+					modelId: "test-model",
+					connectionId: "conn-local",
+					clientTools: new Map([["boundless_pwsh", shellTool]]),
+				},
+			);
+			const result = await loop.run();
+			expect(result.error).toBeUndefined();
+			// A 15s probe against a satellite that stopped answering must come back as a
+			// bounded error near its own timeout, not after the 300s inference budget.
+			expect(waits).toEqual([expectedWaitMs]);
+		});
+	}
 });
 
 describe("MainAgentLoop.onRouteFailure (no cross-model substitution)", () => {

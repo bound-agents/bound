@@ -172,6 +172,7 @@ function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
 }
 
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
+import { clientToolWaitMs } from "./client-tool-wait";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { formatRouteFailureChain, type RouteFailureStep } from "./route-failure-chain";
 import { parseModelHint } from "./routing-preferences";
@@ -3511,7 +3512,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 				// A remote client result is awaited synchronously, so it belongs to this
 				// active loop and can take the normal persistence/continuation track.
-				const remoteResult = await this.relayDeferredClientTool(toolCall, sessionHost);
+				// #673: the session host waits the call's own timeout plus grace and owns
+				// its expiry; without it both sides used the 300s inference budget, so a
+				// 15s probe on a stalled satellite hung for minutes and the producer's
+				// timeout raced the session host's verdict.
+				const remoteResult = await this.relayDeferredClientTool(
+					toolCall,
+					sessionHost,
+					clientToolWaitMs(toolCall.input),
+				);
 				if (route.kind === "remote") {
 					remoteResult.metadata = { ...remoteResult.metadata, target_host: route.ref };
 				}
