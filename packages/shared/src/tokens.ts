@@ -13,12 +13,153 @@ interface TokenCountableBlock {
 
 let encoding: Tiktoken | null = null;
 
-function getEncoding(): Tiktoken {
+/** Reference js-tiktoken encoder; only constructed by tests that compare against it. */
+function getReferenceEncoding(): Tiktoken {
 	if (!encoding) {
 		encoding = new Tiktoken(cl100k_base);
 	}
 	return encoding;
 }
+
+/**
+ * Exact cl100k_base token COUNTER, equivalent to
+ * `new Tiktoken(cl100k_base).encode(text, [], []).length` but several times
+ * faster on first-seen text.
+ *
+ * js-tiktoken's BPE keys its rank map on `bytes.join(",")`, so every regex
+ * piece pays a TextEncoder allocation plus a string join for the whole-piece
+ * lookup, and every merge round of `bytePairMerge` re-slices and re-joins
+ * EVERY adjacent pair (quadratic allocations per piece). Cold context assembly
+ * tokenizes the whole thread history once after a restart, and that path was
+ * dominated by those allocations (#677).
+ *
+ * This counter keeps the same pre-tokenization regex and the same greedy merge
+ * rule (lowest rank first, lowest index on ties — js-tiktoken's strict `<`), so
+ * the resulting token count is identical; equivalence is property-tested
+ * against js-tiktoken in tokens.test.ts. Differences are representation only:
+ * the rank map is keyed by "binary strings" (one char per UTF-8 byte, so ASCII
+ * pieces are their own key with no encoding step), adjacent-pair ranks are
+ * cached and only the two neighbours of a merge are re-ranked, and per-piece
+ * counts are memoized (prose repeats words heavily).
+ *
+ * Special-token strings are counted as ordinary text, matching
+ * `encode(text, [], [])` (see memoizedEncodeLength).
+ */
+let byteRanks: Map<string, number> | null = null;
+let pieceRegex: RegExp | null = null;
+
+function getByteRanks(): Map<string, number> {
+	if (byteRanks) return byteRanks;
+	const ranks = new Map<string, number>();
+	for (const line of cl100k_base.bpe_ranks.split("\n")) {
+		if (line.length === 0) continue;
+		const fields = line.split(" ");
+		const offset = Number.parseInt(fields[1] ?? "", 10);
+		for (let i = 2; i < fields.length; i++) {
+			// atob yields a latin1 string with one char per decoded byte.
+			ranks.set(atob(fields[i] as string), offset + i - 2);
+		}
+	}
+	byteRanks = ranks;
+	return ranks;
+}
+
+const utf8Encoder = new TextEncoder();
+
+function isAscii(piece: string): boolean {
+	for (let i = 0; i < piece.length; i++) {
+		if (piece.charCodeAt(i) > 0x7f) return false;
+	}
+	return true;
+}
+
+function toByteString(piece: string): string {
+	if (isAscii(piece)) return piece;
+	// TextEncoder replaces lone surrogates with U+FFFD, exactly as js-tiktoken does.
+	const bytes = utf8Encoder.encode(piece);
+	let out = "";
+	for (let i = 0; i < bytes.length; i += 4096) {
+		out += String.fromCharCode(...bytes.subarray(i, i + 4096));
+	}
+	return out;
+}
+
+/** Token count of one BPE piece (byte string not itself a rank). */
+function bytePairCount(piece: string, ranks: Map<string, number>): number {
+	const n = piece.length;
+	if (n === 1) return 1;
+	// bounds[k]..bounds[k+1] is part k; pair[k] ranks parts k and k+1 merged.
+	const bounds: number[] = new Array(n + 1);
+	for (let i = 0; i <= n; i++) bounds[i] = i;
+	const pair: number[] = new Array(n - 1);
+	for (let i = 0; i < n - 1; i++) {
+		pair[i] = ranks.get(piece.slice(i, i + 2)) ?? Number.POSITIVE_INFINITY;
+	}
+	while (pair.length > 0) {
+		let minIdx = -1;
+		let minRank = Number.POSITIVE_INFINITY;
+		for (let i = 0; i < pair.length; i++) {
+			const r = pair[i] as number;
+			if (r < minRank) {
+				minRank = r;
+				minIdx = i;
+			}
+		}
+		if (minIdx < 0) break;
+		// Merge parts minIdx and minIdx+1: drop their shared boundary.
+		bounds.splice(minIdx + 1, 1);
+		pair.splice(minIdx, 1);
+		if (minIdx > 0) {
+			pair[minIdx - 1] =
+				ranks.get(piece.slice(bounds[minIdx - 1], bounds[minIdx + 1])) ?? Number.POSITIVE_INFINITY;
+		}
+		if (minIdx < pair.length) {
+			pair[minIdx] =
+				ranks.get(piece.slice(bounds[minIdx], bounds[minIdx + 2])) ?? Number.POSITIVE_INFINITY;
+		}
+	}
+	// js-tiktoken drops parts without a rank (`.filter(x => x != null)`).
+	let count = 0;
+	for (let k = 0; k + 1 < bounds.length; k++) {
+		if (ranks.has(piece.slice(bounds[k], bounds[k + 1]))) count++;
+	}
+	return count;
+}
+
+const PIECE_CACHE_MAX = 200_000;
+const pieceCache = new Map<string, number>();
+
+function fastEncodeLength(text: string): number {
+	const ranks = getByteRanks();
+	if (!pieceRegex) pieceRegex = new RegExp(cl100k_base.pat_str, "ug");
+	const re = pieceRegex;
+	re.lastIndex = 0;
+	let total = 0;
+	for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+		const piece = m[0];
+		if (piece.length === 0) {
+			re.lastIndex++;
+			continue;
+		}
+		const cached = pieceCache.get(piece);
+		if (cached !== undefined) {
+			total += cached;
+			continue;
+		}
+		const bytes = toByteString(piece);
+		const count = ranks.has(bytes) ? 1 : bytePairCount(bytes, ranks);
+		if (pieceCache.size >= PIECE_CACHE_MAX) pieceCache.clear();
+		pieceCache.set(piece, count);
+		total += count;
+	}
+	return total;
+}
+
+function referenceEncodeLength(text: string): number {
+	return getReferenceEncoding().encode(text, [], []).length;
+}
+
+let encodeLength: (text: string) => number = fastEncodeLength;
 
 /**
  * Bounded LRU cache for token counts, keyed on the exact input string.
@@ -67,7 +208,7 @@ function memoizedEncodeLength(text: string): number {
 	// ordinary text. js-tiktoken's default throws on them, and message content
 	// is arbitrary user/tool text, so one literal occurrence would make every
 	// later context assembly over that thread fail.
-	const count = getEncoding().encode(text, [], []).length;
+	const count = encodeLength(text);
 	tokenCache.set(text, count);
 	tokenCacheBytes += text.length;
 	tokenCacheMisses++;
@@ -226,6 +367,15 @@ export function __tokenCacheStats(): {
 	idMisses: number;
 	hasId(id: string, modifiedAt: string): boolean;
 	setEncodeObserver(observer: ((text: string) => void) | undefined): void;
+	/** js-tiktoken's own count, the reference the fast counter must equal. */
+	referenceCount(text: string): number;
+	/** The production (fast) counter, bypassing every memo cache except per-piece. */
+	fastCount(text: string): number;
+	/**
+	 * Route every count through js-tiktoken (`true`) or the fast counter
+	 * (`false`), clearing all memo caches so no count leaks across modes.
+	 */
+	useReferenceTokenizer(on: boolean): void;
 } {
 	return {
 		size: tokenCache.size,
@@ -242,6 +392,15 @@ export function __tokenCacheStats(): {
 		hasId: (id: string, modifiedAt: string) => tokenIdCache.has(`${id} ${modifiedAt}`),
 		setEncodeObserver: (observer) => {
 			encodeObserver = observer;
+		},
+		referenceCount: referenceEncodeLength,
+		fastCount: fastEncodeLength,
+		useReferenceTokenizer: (on: boolean) => {
+			encodeLength = on ? referenceEncodeLength : fastEncodeLength;
+			tokenCache.clear();
+			tokenCacheBytes = 0;
+			tokenIdCache.clear();
+			pieceCache.clear();
 		},
 	};
 }
