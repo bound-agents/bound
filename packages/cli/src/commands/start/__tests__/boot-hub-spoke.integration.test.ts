@@ -1,9 +1,5 @@
 /** Two isolated Bound processes with real sync, inference relay and satellite sockets on loopback. */
-import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
 import { BoundClient } from "@bound/client";
 import {
 	findHostRowForChangeLog,
@@ -11,10 +7,12 @@ import {
 	listSatelliteSessionsForThreads,
 	listTurnsByThread,
 } from "@bound/core";
-import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
-import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
-import { runInit } from "../../init.js";
+import {
+	bootHubAndSpoke,
+	type DaemonPair,
+	type FixtureNode,
+	waitFor,
+} from "./fixtures/two-daemon-harness.js";
 
 const MODEL = "fake";
 const SEED = "acceptance seed 783";
@@ -77,171 +75,40 @@ function startFakeOpenAiServer() {
 	};
 }
 
-async function waitFor(check: () => boolean, reason: string, timeoutMs = 15_000) {
-	const deadline = performance.now() + timeoutMs;
-	while (!check()) {
-		if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${reason}`);
-		await Bun.sleep(20);
-	}
-}
-
-interface LoopEvent {
-	type: "loop";
-	message: string;
-	details: { threadId: string; taskId: string | null };
-}
-interface Ready {
-	type: "ready";
-	webUrl: string;
-	syncPort: number;
-}
-
-function launchNode(configDir: string) {
-	let ready: Ready | undefined;
-	const loops: LoopEvent[] = [];
-	const child = Bun.spawn(
-		[process.execPath, join(import.meta.dir, "fixtures/relay-acceptance-node.ts"), configDir],
-		{
-			stdout: "ignore",
-			stderr: "inherit",
-			ipc(message: Ready | LoopEvent) {
-				if (message.type === "ready") ready = message;
-				else if (message.type === "loop") loops.push(message);
-			},
-		},
-	);
-	return {
-		async connect(dataDir: string) {
-			await waitFor(
-				() => child.exitCode !== null || child.signalCode !== null || ready !== undefined,
-				"fixture daemon readiness",
-			);
-			if (!ready)
-				throw new Error(
-					`Fixture daemon exited before ready: ${child.exitCode ?? child.signalCode}`,
-				);
-			return { ...ready, db: new Database(join(dataDir, "bound.db"), { readonly: true }), loops };
-		},
-		async stop() {
-			if (child.exitCode !== null || child.signalCode !== null) return;
-			try {
-				child.send("stop");
-				await Promise.race([child.exited, Bun.sleep(2_000)]);
-			} finally {
-				if (child.exitCode === null && child.signalCode === null) child.kill();
-				await child.exited;
-			}
-		},
-	};
-}
-
-type FixtureNode = Awaited<ReturnType<ReturnType<typeof launchNode>["connect"]>>;
-
-/** The data dir startNode derives for a given configDir (sibling `data`). */
-function dataDirFor(configDir: string): string {
-	return join(dirname(resolve(configDir)), "data");
-}
-
 describe("bound start — isolated hub and spoke", () => {
-	let hubTemp: string;
-	let spokeTemp: string;
 	let fake: ReturnType<typeof startFakeOpenAiServer>;
+	let pair: DaemonPair | undefined;
 	let hub: FixtureNode | undefined;
 	let spoke: FixtureNode | undefined;
-	let hubProcess: ReturnType<typeof launchNode> | undefined;
-	let spokeProcess: ReturnType<typeof launchNode> | undefined;
 	let hubSiteId: string;
 	let spokeSiteId: string;
 
 	beforeAll(async () => {
-		hubTemp = mkdtempSync(join(tmpdir(), "bound-boot-hub-"));
-		spokeTemp = mkdtempSync(join(tmpdir(), "bound-boot-spoke-"));
-		const hubConfigDir = join(hubTemp, "config");
-		const spokeConfigDir = join(spokeTemp, "config");
-
 		fake = startFakeOpenAiServer();
-
-		await runInit({ ollama: true, name: "operator", configDir: hubConfigDir });
-		await runInit({ ollama: true, name: "operator", configDir: spokeConfigDir });
-
-		// Pre-generate both keypairs into each data dir so both site IDs exist
-		// before either node boots — the shared keyring needs both public keys up
-		// front. startNode's own ensureKeypair call is idempotent and reuses these.
-		const hubData = dataDirFor(hubConfigDir);
-		const spokeData = dataDirFor(spokeConfigDir);
-		mkdirSync(hubData, { recursive: true });
-		mkdirSync(spokeData, { recursive: true });
-		const hubKp = await ensureKeypair(hubData);
-		const spokeKp = await ensureKeypair(spokeData);
-		hubSiteId = hubKp.siteId;
-		spokeSiteId = spokeKp.siteId;
-		const hubPub = encodeKeyringPublicKey(hubKp);
-		const spokePub = encodeKeyringPublicKey(spokeKp);
-
-		// Hub model_backends → fake server; spoke has NO local backend so inference
+		// Hub backend → fake server; the spoke has NO local backend so inference
 		// must route to the hub (exercises the relay path).
-		writeConfigSection(hubConfigDir, "models", {
-			backends: [
-				{
-					id: MODEL,
-					provider: "openai-compatible",
-					model: "fake-model",
-					context_window: 8192,
-					base_url: fake.baseUrl,
-					api_key: "test-key",
-				},
-			],
-			default: MODEL,
+		pair = await bootHubAndSpoke({
+			hub: {
+				backends: [
+					{
+						id: MODEL,
+						provider: "openai-compatible",
+						model: "fake-model",
+						context_window: 8192,
+						base_url: fake.baseUrl,
+						api_key: "test-key",
+					},
+				],
+				default: MODEL,
+			},
+			spoke: { backends: [], default: "" },
 		});
-		writeConfigSection(spokeConfigDir, "models", { backends: [], default: "" });
-
-		// Boot the hub first on ephemeral ports so we know its real sync port
-		// before writing the spoke's sync config. The hub has no hub URL (it IS
-		// the hub); its keyring lists both peers so it accepts the spoke's dial.
-		const hubKeyring = {
-			hosts: {
-				[hubSiteId]: { public_keys: { "ml-dsa-87": hubPub }, url: "http://localhost:0" },
-				[spokeSiteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
-			},
-		};
-		writeFileSync(join(hubConfigDir, "keyring.json"), `${JSON.stringify(hubKeyring, null, 2)}\n`);
-		// Hub sync.json with no hub URL marks it as the hub (isHub = !syncConfig.hub).
-		writeFileSync(join(hubConfigDir, "sync.json"), `${JSON.stringify({}, null, 2)}\n`);
-
-		hubProcess = launchNode(hubConfigDir);
-		hub = await hubProcess.connect(hubData);
-
-		const hubSyncUrl = `http://localhost:${hub.syncPort}`;
-
-		// Now write the spoke's keyring (hub entry carries the REAL sync URL so the
-		// spoke dials it) and sync.json pointing at the hub.
-		const spokeKeyring = {
-			hosts: {
-				[hubSiteId]: { public_keys: { "ml-dsa-87": hubPub }, url: hubSyncUrl },
-				[spokeSiteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
-			},
-		};
-		writeFileSync(
-			join(spokeConfigDir, "keyring.json"),
-			`${JSON.stringify(spokeKeyring, null, 2)}\n`,
-		);
-		writeFileSync(
-			join(spokeConfigDir, "sync.json"),
-			`${JSON.stringify({ hub: hubSyncUrl }, null, 2)}\n`,
-		);
-
-		spokeProcess = launchNode(spokeConfigDir);
-		spoke = await spokeProcess.connect(spokeData);
+		({ hub, spoke, hubSiteId, spokeSiteId } = pair);
 	}, 60_000);
 
 	afterAll(async () => {
-		spoke?.db.close();
-		hub?.db.close();
-		await spokeProcess?.stop();
-		await hubProcess?.stop();
+		await pair?.stop();
 		fake?.stop();
-		cleanupTmpDirSync(spokeTemp);
-		cleanupTmpDirSync(hubTemp);
 	});
 
 	it("boots two independent daemons on distinct ports", () => {
