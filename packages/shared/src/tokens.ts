@@ -63,7 +63,11 @@ function memoizedEncodeLength(text: string): number {
 	}
 	encodedTexts.push(text);
 	encodeObserver?.(text);
-	const count = getEncoding().encode(text).length;
+	// Encode special-token strings (`<|endoftext|>`, `<|fim_prefix|>`, ...) as
+	// ordinary text. js-tiktoken's default throws on them, and message content
+	// is arbitrary user/tool text, so one literal occurrence would make every
+	// later context assembly over that thread fail.
+	const count = getEncoding().encode(text, [], []).length;
 	tokenCache.set(text, count);
 	tokenCacheBytes += text.length;
 	tokenCacheMisses++;

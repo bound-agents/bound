@@ -23,6 +23,19 @@ describe("tokens", () => {
 			expect(count).toBeGreaterThan(100);
 			expect(count).toBeLessThan(500);
 		});
+
+		it("counts special-token strings as ordinary text instead of throwing", () => {
+			for (const special of ["<|endoftext|>", "<|fim_prefix|>", "<|endofprompt|>"]) {
+				const text = `Error: unexpected ${special} in tool output`;
+				expect(() => countTokens(text)).not.toThrow();
+				// Ordinary-text encoding splits the marker into several BPE pieces;
+				// a single special-token id would add exactly one.
+				expect(countTokens(text)).toBeGreaterThan(
+					countTokens("Error: unexpected  in tool output") + 1,
+				);
+			}
+			expect(() => countContentTokens([{ type: "text", text: "a <|endoftext|> b" }])).not.toThrow();
+		});
 	});
 
 	describe("countContentTokens", () => {
