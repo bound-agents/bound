@@ -148,8 +148,11 @@ function fastEncodeLength(text: string): number {
 		}
 		const bytes = toByteString(piece);
 		const count = ranks.has(bytes) ? 1 : bytePairCount(bytes, ranks);
-		if (pieceCache.size >= PIECE_CACHE_MAX) pieceCache.clear();
-		pieceCache.set(piece, count);
+		// Bound retained key lengths too; large unique pieces rarely recur.
+		if (piece.length <= 64) {
+			if (pieceCache.size >= PIECE_CACHE_MAX) pieceCache.clear();
+			pieceCache.set(piece, count);
+		}
 		total += count;
 	}
 	return total;
@@ -190,7 +193,6 @@ const tokenCache = new Map<string, number>();
 let tokenCacheBytes = 0;
 let tokenCacheHits = 0;
 let tokenCacheMisses = 0;
-const encodedTexts: string[] = [];
 let encodeObserver: ((text: string) => void) | undefined;
 
 function memoizedEncodeLength(text: string): number {
@@ -202,7 +204,6 @@ function memoizedEncodeLength(text: string): number {
 		tokenCacheHits++;
 		return cached;
 	}
-	encodedTexts.push(text);
 	encodeObserver?.(text);
 	// Encode special-token strings (`<|endoftext|>`, `<|fim_prefix|>`, ...) as
 	// ordinary text. js-tiktoken's default throws on them, and message content
@@ -359,7 +360,6 @@ export function __tokenCacheStats(): {
 	maxBytes: number;
 	hits: number;
 	misses: number;
-	encodedTexts: readonly string[];
 	has(text: string): boolean;
 	idSize: number;
 	idMaxEntries: number;
@@ -383,7 +383,6 @@ export function __tokenCacheStats(): {
 		maxBytes: TOKEN_CACHE_MAX_BYTES,
 		hits: tokenCacheHits,
 		misses: tokenCacheMisses,
-		encodedTexts,
 		has: (text: string) => tokenCache.has(text),
 		idSize: tokenIdCache.size,
 		idMaxEntries: TOKEN_ID_CACHE_MAX,
