@@ -6,6 +6,7 @@ import type {
 	ToolDefinition,
 } from "@bound/client";
 import type { AppLogger } from "../logging";
+import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { readDetailedProcessTable, SessionProcessTracker } from "../tools/process-tree";
 import { buildToolSet } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
@@ -16,7 +17,13 @@ import { type GitRunner, WorkspaceWorktreeManager } from "./worktree-manager";
 /** The BoundClient surface a workspace worker drives (narrow for tests). */
 export type WorkspaceClient = Pick<
 	BoundClient,
-	"configureTools" | "registerWorkspace" | "onToolCall" | "on" | "off" | "getBaseUrl"
+	| "configureTools"
+	| "registerWorkspace"
+	| "onToolCall"
+	| "on"
+	| "off"
+	| "getBaseUrl"
+	| "daemonVersionChanged"
 >;
 
 export interface WorkspaceWorkerOptions {
@@ -44,6 +51,12 @@ export interface WorkspaceWorkerOptions {
 	contextFiles?: string[];
 	git?: GitRunner;
 	now?: () => number;
+	/**
+	 * Called once after the daemon came back on a different build (#807) and no
+	 * tool call is in flight, after the last call's result went to the client.
+	 * The caller stops the worker and re-execs onto the installed binary.
+	 */
+	onDaemonUpgradeReady?: () => void;
 }
 
 interface ThreadTools {
@@ -77,6 +90,23 @@ export class WorkspaceWorker {
 	private toolNames = new Set<string>();
 	private sweepTimer: ReturnType<typeof setInterval> | null = null;
 	private stopped = false;
+	/** Calls between dispatch and their handler returning, including worktree setup. */
+	private activeCalls = 0;
+	private settleTimer: ReturnType<typeof setTimeout> | null = null;
+	private readonly upgradeGate = new UpgradeReexecGate(() => {
+		if (this.stopped) return;
+		this.opts.logger.info("workspace_worker_upgrade_reexec", { workspace: this.opts.name });
+		this.opts.onDaemonUpgradeReady?.();
+	});
+
+	private readonly onDaemonUpgraded = (change: { current?: { version?: string } }): void => {
+		this.opts.logger.info("workspace_daemon_upgraded", {
+			workspace: this.opts.name,
+			version: change.current?.version,
+			activeCalls: this.activeCalls,
+		});
+		this.upgradeGate.noteDaemonUpgraded();
+	};
 
 	private readonly onCancel = (event: ToolCancelEvent): void => {
 		this.inFlight.get(JSON.stringify([event.threadId, event.callId]))?.abort();
@@ -113,10 +143,11 @@ export class WorkspaceWorker {
 		const tools = this.toolDefinitions();
 		this.toolNames = new Set(tools.map((t) => t.function.name));
 		const { client } = this.opts;
-		client.onToolCall((call, signal) => this.handleToolCall(call, signal));
+		client.onToolCall((call, signal) => this.serveToolCall(call, signal));
 		client.on("tool:cancel", this.onCancel);
 		client.on("workspace:thread_bound", this.onBound);
 		client.on("workspace:thread_unbound", this.onUnbound);
+		client.on("daemon:version_changed", this.onDaemonUpgraded);
 		client.configureTools(tools, {
 			systemPromptAddition: this.systemPromptAddition(),
 			satellite: {
@@ -134,6 +165,8 @@ export class WorkspaceWorker {
 			repoPath: this.worktrees.repoPath,
 			worktreeBaseDir: this.worktrees.baseDir,
 		});
+		// A reconnect that already reached another build before the worker started.
+		if (client.daemonVersionChanged) this.upgradeGate.noteDaemonUpgraded();
 	}
 
 	/**
@@ -146,13 +179,47 @@ export class WorkspaceWorker {
 		this.stopped = true;
 		if (this.sweepTimer) clearInterval(this.sweepTimer);
 		this.sweepTimer = null;
+		if (this.settleTimer) clearTimeout(this.settleTimer);
+		this.settleTimer = null;
 		for (const controller of this.inFlight.values()) controller.abort();
 		this.inFlight.clear();
 		const { client } = this.opts;
 		client.off("tool:cancel", this.onCancel);
 		client.off("workspace:thread_bound", this.onBound);
 		client.off("workspace:thread_unbound", this.onUnbound);
+		client.off("daemon:version_changed", this.onDaemonUpgraded);
 		this.processTracker.dispose();
+	}
+
+	/**
+	 * The client's tool-call handler: counts the call as in flight until its
+	 * handler returns, so a pending upgrade waits for it (#807).
+	 */
+	private async serveToolCall(
+		call: ToolCallRequest,
+		signal?: AbortSignal,
+	): Promise<ToolCallResult> {
+		this.activeCalls++;
+		this.upgradeGate.setTurnActive(true);
+		try {
+			return await this.handleToolCall(call, signal);
+		} finally {
+			this.activeCalls--;
+			if (this.activeCalls === 0) this.scheduleIdleCheck();
+		}
+	}
+
+	/**
+	 * The client sends `tool:result` in a promise continuation of the handler.
+	 * Re-check idleness a macrotask later, after those continuations ran, so a
+	 * pending upgrade never swaps the process before the result is on the socket.
+	 */
+	private scheduleIdleCheck(): void {
+		if (this.settleTimer || this.stopped) return;
+		this.settleTimer = setTimeout(() => {
+			this.settleTimer = null;
+			if (!this.stopped) this.upgradeGate.setTurnActive(this.activeCalls > 0);
+		}, 0);
 	}
 
 	/** Execute one daemon-dispatched client tool call in the thread's worktree. */

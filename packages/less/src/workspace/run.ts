@@ -4,6 +4,8 @@ import { BoundClient } from "@bound/client";
 import { parseDurationMs } from "@bound/shared";
 import type { AppLogger } from "../logging";
 import { DaemonWaitError, waitForDaemon } from "../session/daemon-readiness";
+import { reexecBoundless } from "../session/reexec-handoff";
+import { buildReexecArgv } from "../session/upgrade-reexec";
 import { resolveSandboxConfig, type SandboxSetting } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import { WorkspaceWorker } from "./worker";
@@ -76,18 +78,29 @@ export interface RunWorkspaceWorkerOptions extends ResolvedWorkspaceArgs {
 	createClient?: (url: string) => BoundClient;
 }
 
+/** How a workspace session ended: an operator stop, or a daemon upgrade that wants a re-exec (#807). */
+export type WorkspaceWorkerExit = "stopped" | "upgrade";
+
 /**
  * Entry point for `boundless --workspace <repo>`. Holds up to 2 minutes for
  * the daemon (#533), serves the workspace until SIGINT/SIGTERM, then stops the
  * worker and drops the WebSocket so the daemon reaps the session and fails any
  * pending call with the existing lost-session result. Signals are wired before
  * the wait so Ctrl+C during a cold start stops cleanly.
+ *
+ * When the daemon comes back on a different build (#807), the worker waits
+ * until no tool call is in flight and every result was sent, then this
+ * resolves to `"upgrade"` so the caller re-execs onto the installed binary.
  */
-export async function runWorkspaceWorker(opts: RunWorkspaceWorkerOptions): Promise<void> {
+export async function runWorkspaceWorker(
+	opts: RunWorkspaceWorkerOptions,
+): Promise<WorkspaceWorkerExit> {
 	const writeStatus = opts.writeStatus ?? ((text: string) => process.stderr.write(text));
 	const signals = opts.signals ?? process;
 	const client = (opts.createClient ?? ((url) => new BoundClient(url)))(opts.url);
 	const cancel = new AbortController();
+	// Assigned from the worker's upgrade callback; the cast keeps TS from narrowing it.
+	let exit = "stopped" as WorkspaceWorkerExit;
 	let resolveStop: () => void = () => {};
 	const stopped = new Promise<void>((resolve) => {
 		resolveStop = resolve;
@@ -116,7 +129,7 @@ export async function runWorkspaceWorker(opts: RunWorkspaceWorkerOptions): Promi
 		});
 	} catch (error) {
 		client.disconnect();
-		if (error instanceof DaemonWaitError && error.failure === "cancelled") return;
+		if (error instanceof DaemonWaitError && error.failure === "cancelled") return "stopped";
 		signals.off("SIGINT", stop);
 		signals.off("SIGTERM", stop);
 		throw error;
@@ -132,6 +145,12 @@ export async function runWorkspaceWorker(opts: RunWorkspaceWorkerOptions): Promi
 		worktreeBaseDir: opts.worktreeBaseDir,
 		logger: opts.logger,
 		contextFiles: opts.contextFiles,
+		onDaemonUpgradeReady: () => {
+			exit = "upgrade";
+			signals.off("SIGINT", stop);
+			signals.off("SIGTERM", stop);
+			resolveStop();
+		},
 	});
 	worker.start();
 	writeStatus(
@@ -141,4 +160,36 @@ export async function runWorkspaceWorker(opts: RunWorkspaceWorkerOptions): Promi
 	await stopped;
 	worker.stop();
 	client.disconnect();
+	if (exit === "upgrade") {
+		writeStatus(`Daemon upgraded; restarting boundless workspace "${opts.name}".\n`);
+	}
+	return exit;
+}
+
+export interface ReexecWorkspaceOptions {
+	/** The worker's own flags (`process.argv.slice(2)`), replayed unchanged. */
+	args: readonly string[];
+	execPath?: string;
+	main?: string;
+	env?: Readonly<Record<string, string | undefined>>;
+	onExecFailed?: (reason: string) => void;
+	/** The #545 handoff (injectable for tests); defaults to {@link reexecBoundless}. */
+	reexec?: typeof reexecBoundless;
+}
+
+/**
+ * Restart a workspace worker onto the installed binary after a daemon upgrade
+ * (#807), with the same `--workspace` flags. Goes through the #545 handoff: an
+ * in-place exec on POSIX, or the supervisor on Windows and when exec fails, so
+ * restarts never stack processes. Resolves to the exit code to exit with.
+ */
+export function reexecWorkspaceWorker(opts: ReexecWorkspaceOptions): Promise<number> {
+	const execPath = opts.execPath ?? process.execPath;
+	const main = opts.main ?? Bun.main;
+	return (opts.reexec ?? reexecBoundless)({
+		threadId: null,
+		buildArgv: () => buildReexecArgv(execPath, main, opts.args, null),
+		env: opts.env ?? process.env,
+		onExecFailed: opts.onExecFailed,
+	});
 }

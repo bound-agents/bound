@@ -864,7 +864,8 @@ For canary ordering, readiness conditions, and how each host performs its upgrad
 
 An attached `boundless` notices when its daemon comes back on a different build, waits for the
 current turn to finish, and re-execs itself with `--attach <thread-id>` so its tool schemas
-match the upgraded daemon.
+match the upgraded daemon. A headless `boundless --workspace` session does the same once no tool
+call is running, with its original `--workspace` flags.
 
 ### Reclaim database space
 

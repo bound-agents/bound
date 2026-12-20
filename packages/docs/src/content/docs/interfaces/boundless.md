@@ -231,6 +231,8 @@ Each bound thread gets its own git worktree at `<repo>/.worktrees/ws-<thread-id>
 
 Worktrees are removed when the thread is deleted or its binding goes away, and after `--idle-ttl` without a tool call (default 24 hours). A worktree with uncommitted changes is kept past the idle timeout. An interactive `boundless --attach` to a bound thread takes precedence until it detaches.
 
+When the Bound daemon comes back on a different build, for example after `bound service upgrade` or a staged rollout, the workspace session restarts itself onto the installed `boundless` with the same `--workspace` flags, so its tools match the upgraded daemon. It first lets every running tool call finish and send its result. The restart replaces the process in place on macOS and Linux; on Windows, the first `boundless --workspace` process stays as a small supervisor that starts each new build, so restarts never pile up processes. Keep the `boundless` binary beside `bound` so `bound service upgrade` replaces it too; otherwise the session restarts onto the build it already runs.
+
 ## Connect an ACP editor
 
 To use `boundless` from an Agent Client Protocol (ACP) editor instead of the terminal UI,

@@ -67,7 +67,7 @@ import { installInkOutputCache } from "./tui/util/ink-output-cache";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "./tui/util/ink-render-options";
 import { formatThreadTitleForTerminal, TerminalTitleController } from "./tui/util/terminal-title";
 import { StartupWaitStore, StartupWaitView } from "./tui/views/StartupWaitView";
-import { resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
+import { reexecWorkspaceWorker, resolveWorkspaceArgs, runWorkspaceWorker } from "./workspace/run";
 
 export async function shutdownBeforeFatalExit(
 	shutdown: () => Promise<void> = shutdownTelemetry,
@@ -505,8 +505,9 @@ async function runWorkspaceMode(parsed: ParsedArgs & { workspace: string }): Pro
 		process.exit(1);
 	}
 	const logger = new AppLogger(configDir);
+	let exit: Awaited<ReturnType<typeof runWorkspaceWorker>> = "stopped";
 	try {
-		await runWorkspaceWorker({
+		exit = await runWorkspaceWorker({
 			...resolved,
 			url: config.url,
 			hostname: getHostname(),
@@ -521,6 +522,16 @@ async function runWorkspaceMode(parsed: ParsedArgs & { workspace: string }): Pro
 	} finally {
 		logger.close();
 		await shutdownTelemetry();
+	}
+	// #807: the daemon came back on another build and no tool call is in flight.
+	if (exit === "upgrade") {
+		process.exit(
+			await reexecWorkspaceWorker({
+				args: process.argv.slice(2),
+				// The logger is closed; write synchronously before exec replaces the image.
+				onExecFailed: (reason) => writeSync(2, execFailedMessage(reason)),
+			}),
+		);
 	}
 }
 
