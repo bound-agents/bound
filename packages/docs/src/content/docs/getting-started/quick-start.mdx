@@ -38,9 +38,13 @@ to pin a release or `--dir PATH` to change the install directory (default `~/.lo
 irm https://bound-agents.github.io/bound/install.ps1 | iex
 ```
 
-The installer puts the three commands in the Windows service's `data\bin` directory and adds
-it to your user `PATH`. Set `$env:BOUND_VERSION` to pin a release. If you set
-`$env:BOUND_INSTALL_DIR` to a separate directory, service upgrades won't update those copies.
+The installer looks up the Windows service and puts its `data\bin` directory first on your
+user `PATH`. Without a service, it installs to `%USERPROFILE%\bound\data\bin`. If you plan
+to use a different location, set `$env:BOUND_CONFIG_DIR` to the directory you'll pass to
+`bound service install --config-dir` before running the installer or `just install`.
+
+Set `$env:BOUND_VERSION` to pin a release. If you set `$env:BOUND_INSTALL_DIR` to a separate
+directory, service upgrades won't update those copies.
 [Check which binaries your shell uses](/bound/operations/run-as-service/#use-the-same-windows-binaries-in-your-shell-and-service)
 if you previously installed Bound elsewhere.
 
