@@ -471,6 +471,7 @@ export interface ServerDeps {
 		setAgentLoopFactory(factory: AgentLoopFactory): void;
 		setThreadExecutor(executor: ThreadExecutor): void;
 		setWsRegistry(registry: ClientToolResolver): void;
+		satelliteTransfers?: import("@bound/agent").RelayProcessor["satelliteTransfers"];
 	};
 	/**
 	 * The resolving host's in-process MCP OAuth resolver bridge (slice 3.5,
@@ -738,6 +739,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			},
 			handleMessageTracker,
 			clusterFs: clusterFsObj?.fs ?? null,
+			satelliteTransfers: relayProcessor.satelliteTransfers,
 			modelRouter,
 			topologyRole: resolveTopologyRole(appContext.optionalConfig),
 			oauthMcpBridge: oauthMcpBridge ?? null,

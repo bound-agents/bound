@@ -342,7 +342,7 @@ export function buildToolSet({
 			function: {
 				name: TOOL_NAMES.copy,
 				description:
-					"Copy a file between stations without round-tripping bytes through the LLM context: the Bound Main Station (`bms`, the virtualized bound VFS) and any live Boundless Satellite Station (a host disk where boundless runs, named name@host). Supports bms ↔ satellite and satellite ↔ satellite. Use this instead of read+write whenever you only need to move file contents from one station to another.",
+					"Copy a file between stations without sending the bytes through model context. Use `bms` for the Bound virtual filesystem and `name@host` for a live satellite. Copies between satellites work even when the satellites are on different hosts (up to 8 MiB per cross-host copy).",
 				parameters: {
 					type: "object",
 					required: ["source", "source_path", "target", "target_path"],

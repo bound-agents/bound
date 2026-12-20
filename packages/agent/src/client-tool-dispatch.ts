@@ -7,11 +7,14 @@ import {
 	findToolResultByThreadAndCallId,
 } from "@bound/core";
 import {
+	BMS_STATION_REF,
 	type ClientToolPayload,
 	clientResultPayloadSchema,
 	errorPayloadSchema,
 	injectTraceContext,
 	parseJsonSafe,
+	SATELLITE_TRANSFER_PATH_PREFIX,
+	type SatelliteTransferPayload,
 	type TypedEventEmitter,
 	YARD_CLIENT_CALL_ID_PREFIX,
 } from "@bound/shared";
@@ -29,7 +32,12 @@ import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delega
 import { readDurableResponseEntry } from "./relay-await-helpers";
 import { routeRelayRequest, type TopologyRole } from "./relay-router";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
-import { routeClientToolCall, runSatelliteToSatelliteCopy } from "./satellite-routing";
+import {
+	type ClientToolRoute,
+	routeClientToolCall,
+	runSatelliteToSatelliteCopy,
+} from "./satellite-routing";
+import { requestSatelliteTransfer } from "./satellite-transfer";
 
 const POLL_MS = 100;
 
@@ -181,6 +189,97 @@ function awaitPolled(
 	);
 }
 
+async function dispatchCrossDaemonCopy(
+	deps: AwaitableClientToolDeps,
+	route: Extract<ClientToolRoute, { kind: "satellite-copy" }>,
+	{ sourceSiteId, targetSiteId }: NonNullable<typeof route.transfer>,
+): Promise<AwaitableClientToolResult> {
+	const { source_path: sourcePath, target_path: targetPath } = deps.args;
+	if (
+		typeof sourcePath !== "string" ||
+		!sourcePath ||
+		typeof targetPath !== "string" ||
+		!targetPath
+	) {
+		return { content: "Error: boundless_copy requires source_path and target_path", isError: true };
+	}
+	const id = randomUUID();
+	const staging = `${SATELLITE_TRANSFER_PATH_PREFIX}${id}`;
+	const deadline = Date.now() + Math.min(deps.timeoutMs, 4 * 60_000);
+	const send = (site: string, request: SatelliteTransferPayload) =>
+		requestSatelliteTransfer(deps, site, request, deadline);
+	const hop = async (args: Record<string, unknown>, host: string) => {
+		deps.signal?.throwIfAborted();
+		const timeoutMs = deadline - Date.now();
+		if (timeoutMs <= 0) throw new Error("Copy deadline expired before satellite dispatch");
+		return dispatchAwaitableClientTool(
+			{ ...deps, args: { ...args, transfer_deadline_ms: deadline }, timeoutMs },
+			host,
+		);
+	};
+	let sourceRequested = false;
+	let targetRequested = false;
+	let phase = "reserving source staging";
+	try {
+		deps.signal?.throwIfAborted();
+		sourceRequested = true;
+		await send(sourceSiteId, { op: "reserve", id, deadline_ms: deadline });
+		phase = `reading ${route.source}:${sourcePath}`;
+		const first = await hop(
+			{
+				source: route.source,
+				source_path: sourcePath,
+				target: BMS_STATION_REF,
+				target_path: staging,
+			},
+			sourceSiteId,
+		);
+		if (!first) throw new Error("Source satellite did not answer");
+		if (first.isError) return first;
+		phase = "relaying staged bytes";
+		const { data } = await send(sourceSiteId, { op: "read", id, deadline_ms: deadline });
+		if (data === undefined) throw new Error("Source staging response did not contain bytes");
+		targetRequested = true;
+		await send(targetSiteId, { op: "write", id, deadline_ms: deadline, data });
+		phase = `writing ${route.target}:${targetPath}`;
+		const second = await hop(
+			{
+				source: BMS_STATION_REF,
+				source_path: staging,
+				target: route.target,
+				target_path: targetPath,
+			},
+			targetSiteId,
+		);
+		if (!second) throw new Error("Target satellite did not answer; destination state is unknown");
+		return second.isError
+			? second
+			: {
+					content: `${first.content}\n${second.content}\nCopied ${route.source}:${sourcePath} to ${route.target}:${targetPath} via the cluster relay.`,
+					isError: false,
+				};
+	} catch (error) {
+		return {
+			content: `Error: boundless_copy: ${phase}: ${error instanceof Error ? error.message : String(error)}`,
+			isError: true,
+		};
+	} finally {
+		// Do not reuse the cancellation signal. Expiry also reclaims a stage when
+		// a disconnected holder cannot receive this best-effort drop.
+		const clean = (site: string) =>
+			requestSatelliteTransfer(
+				{ db: deps.db, siteId: deps.siteId, topologyRole: deps.topologyRole },
+				site,
+				{ op: "drop", id },
+				Date.now() + 2_000,
+			);
+		await Promise.allSettled([
+			...(sourceRequested ? [clean(sourceSiteId)] : []),
+			...(targetRequested ? [clean(targetSiteId)] : []),
+		]);
+	}
+}
+
 /**
  * Execute a client-kind tool as an awaitable operation.
  *
@@ -194,6 +293,8 @@ function awaitPolled(
  */
 export async function dispatchAwaitableClientTool(
 	deps: AwaitableClientToolDeps,
+	/** Internal copy hop: do not send a staged leg to a different holding daemon. */
+	expectedSiteId?: string,
 ): Promise<AwaitableClientToolResult | null> {
 	const callId = `${YARD_CLIENT_CALL_ID_PREFIX}${randomUUID()}`;
 	const sessionThreadId = deps.sessionThreadId ?? deps.threadId;
@@ -206,7 +307,21 @@ export async function dispatchAwaitableClientTool(
 		args: deps.args,
 	});
 	if (route.kind === "error") return { content: route.error, isError: true };
+	if (expectedSiteId !== undefined) {
+		const actual =
+			route.kind === "local"
+				? deps.siteId
+				: route.kind === "remote"
+					? route.host.site_id
+					: undefined;
+		if (actual !== expectedSiteId)
+			return {
+				content: "Error: boundless_copy: satellite changed its holding daemon",
+				isError: true,
+			};
+	}
 	if (route.kind === "satellite-copy") {
+		if (route.transfer) return dispatchCrossDaemonCopy(deps, route, route.transfer);
 		return runSatelliteToSatelliteCopy(deps.args, (args) =>
 			dispatchAwaitableClientTool({ ...deps, args }),
 		);
@@ -246,11 +361,13 @@ export async function dispatchAwaitableClientTool(
 		return result;
 	}
 
-	const sessionHost =
+	const sessionSiteId =
 		route.kind === "remote"
-			? route.host
-			: resolveClientSessionHost(deps.db, sessionThreadId, deps.siteId);
-	if (!sessionHost) return null;
+			? route.host.site_id
+			: route.kind === "local"
+				? deps.siteId
+				: resolveClientSessionHost(deps.db, sessionThreadId, deps.siteId)?.site_id;
+	if (!sessionSiteId) return null;
 	const workspace = findThreadWorkspaceRefString(deps.db, sessionThreadId);
 	const payload: ClientToolPayload = {
 		thread_id: deps.threadId,
@@ -259,13 +376,13 @@ export async function dispatchAwaitableClientTool(
 		args: deps.args,
 		timeout_ms: deps.timeoutMs,
 		...(workspace ? { workspace } : {}),
-		...(route.kind === "remote" ? { target: route.ref } : {}),
+		...(route.kind === "remote" || route.kind === "local" ? { target: route.ref } : {}),
 	};
 	const dispatchContext = context.active();
 	const traceContext = context.with(dispatchContext, () => injectTraceContext());
 	const routed = context.with(dispatchContext, () =>
 		routeRelayRequest(deps.db, {
-			targetSiteId: sessionHost.site_id,
+			targetSiteId: sessionSiteId,
 			sourceSiteId: deps.siteId,
 			kind: "client_tool",
 			payload: JSON.stringify(payload),

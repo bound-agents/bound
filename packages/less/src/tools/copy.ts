@@ -1,9 +1,21 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import {
 	BMS_STATION_REF,
 	isBmsStationRef,
 	parseSatelliteRef,
+	SATELLITE_TRANSFER_ID_PATTERN,
+	SATELLITE_TRANSFER_MAX_BYTES,
+	SATELLITE_TRANSFER_PATH_PREFIX,
 	SATELLITE_TRANSFER_STAGING_DIR,
 } from "@bound/shared";
 import { checkDbRead, checkDbWrite } from "./db-guard";
@@ -31,6 +43,7 @@ interface CopyArgs {
 	target_path?: unknown;
 	/** Internal (#547): delete a staged `bms` source after a successful copy. */
 	remove_source?: unknown;
+	transfer_deadline_ms?: unknown;
 }
 
 /** Normalize the param value to a station kind. */
@@ -63,6 +76,38 @@ function resolveHostPath(p: string, cwd: string): string {
 	return isAbsolute(p) ? p : resolve(cwd, p);
 }
 
+function mainFileUrl(boundUrl: string, path: string): string {
+	const base = `${boundUrl.replace(/\/$/, "")}/api/sandbox`;
+	const id =
+		path.startsWith(SATELLITE_TRANSFER_PATH_PREFIX) &&
+		path.slice(SATELLITE_TRANSFER_PATH_PREFIX.length);
+	return id && SATELLITE_TRANSFER_ID_PATTERN.test(id)
+		? `${base}/transfer/${id}`
+		: `${base}/file?path=${encodeURIComponent(path)}`;
+}
+
+function readTransferFile(path: string): Buffer {
+	// A named pipe must not block open() before we can reject non-regular files.
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new Error("Cross-daemon copies require a regular source file");
+		if (stat.size > SATELLITE_TRANSFER_MAX_BYTES)
+			throw new Error("Cross-daemon copy exceeds the 8 MiB file limit");
+		const bytes = Buffer.alloc(stat.size + 1);
+		let offset = 0;
+		while (offset < bytes.length) {
+			const n = readSync(fd, bytes, offset, bytes.length - offset, null);
+			if (n === 0) break;
+			offset += n;
+		}
+		if (offset !== stat.size) throw new Error("Source file changed size during copy");
+		return bytes.subarray(0, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Read raw bytes from the source filesystem. Sandbox reads round-trip
  * through bound's `/api/sandbox/file` HTTP endpoint, which is the whole
@@ -74,11 +119,13 @@ async function readSource(
 	path: string,
 	cwd: string,
 	boundUrl: string,
+	signal?: AbortSignal,
+	bounded = false,
 ): Promise<{ bytes: Buffer } | { error: string; status: "not_found" | "is_dir" | "other" }> {
 	if (fs === "satellite") {
 		try {
 			const resolved = resolveHostPath(path, cwd);
-			return { bytes: readFileSync(resolved) };
+			return { bytes: bounded ? readTransferFile(resolved) : readFileSync(resolved) };
 		} catch (err) {
 			const e = err as NodeJS.ErrnoException;
 			if (e?.code === "ENOENT") {
@@ -95,17 +142,25 @@ async function readSource(
 	}
 
 	// main (the bound VFS)
-	const url = `${boundUrl.replace(/\/$/, "")}/api/sandbox/file?path=${encodeURIComponent(path)}`;
+	const url = mainFileUrl(boundUrl, path);
 	let res: Response;
 	try {
-		res = await fetch(url);
+		res = await fetch(url, signal ? { signal } : undefined);
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
+		// Fetch errors can echo the URL; never put the stage capability in a tool result.
+		const msg = signal
+			? "relay staging request failed"
+			: err instanceof Error
+				? err.message
+				: String(err);
 		return { error: `main source request failed: ${msg}`, status: "other" };
 	}
 
 	if (res.status === 404) {
-		return { error: `main source not found: ${path}`, status: "not_found" };
+		return {
+			error: signal ? "relay staging is missing or expired" : `main source not found: ${path}`,
+			status: "not_found",
+		};
 	}
 	if (!res.ok) {
 		let detail = "";
@@ -137,6 +192,7 @@ async function writeTarget(
 	cwd: string,
 	boundUrl: string,
 	bytes: Buffer,
+	signal?: AbortSignal,
 ): Promise<{ bytesWritten: number } | { error: string }> {
 	if (fs === "satellite") {
 		try {
@@ -151,7 +207,7 @@ async function writeTarget(
 	}
 
 	// main (the bound VFS)
-	const url = `${boundUrl.replace(/\/$/, "")}/api/sandbox/file?path=${encodeURIComponent(path)}`;
+	const url = mainFileUrl(boundUrl, path);
 	let res: Response;
 	try {
 		// Wrap bytes in a Blob — Bun's fetch typings narrow BodyInit such
@@ -164,9 +220,14 @@ async function writeTarget(
 		res = await fetch(url, {
 			method: "PUT",
 			body,
+			...(signal && { signal }),
 		});
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
+		const msg = signal
+			? "relay staging request failed"
+			: err instanceof Error
+				? err.message
+				: String(err);
 		return { error: `main target request failed: ${msg}` };
 	}
 
@@ -198,8 +259,8 @@ export interface CopyToolDeps {
 }
 
 export function createCopyTool(deps: CopyToolDeps): ToolHandler {
-	return async (args, _signal, cwd, context) => {
-		return copyToolImpl(deps, args as CopyArgs, cwd, context?.sandbox ?? deps.sandbox);
+	return async (args, signal, cwd, context) => {
+		return copyToolImpl(deps, args as CopyArgs, cwd, context?.sandbox ?? deps.sandbox, signal);
 	};
 }
 
@@ -208,6 +269,7 @@ async function copyToolImpl(
 	args: CopyArgs,
 	cwd: string,
 	sandbox: ResolvedSandboxConfig | undefined,
+	signal: AbortSignal | undefined,
 ): Promise<ToolResult> {
 	const provenance = formatProvenance(deps.hostname, cwd, TOOL_NAMES.copy);
 
@@ -235,6 +297,24 @@ async function copyToolImpl(
 
 	const sourcePath: string = args.source_path;
 	const targetPath: string = args.target_path;
+	const transfer =
+		(source === "main" && sourcePath.startsWith(SATELLITE_TRANSFER_PATH_PREFIX)) ||
+		(target === "main" && targetPath.startsWith(SATELLITE_TRANSFER_PATH_PREFIX));
+	let transferSignal: AbortSignal | undefined;
+	if (transfer) {
+		const remaining =
+			typeof args.transfer_deadline_ms === "number" ? args.transfer_deadline_ms - Date.now() : 0;
+		if (
+			!Number.isSafeInteger(remaining) ||
+			remaining <= 0 ||
+			remaining > 5 * 60_000 ||
+			signal?.aborted
+		) {
+			return errorResult(provenance, "Error: cross-daemon copy cancelled or expired");
+		}
+		const deadlineSignal = AbortSignal.timeout(remaining);
+		transferSignal = signal ? AbortSignal.any([signal, deadlineSignal]) : deadlineSignal;
+	}
 
 	// System-DB guard (#207): a satellite-target copy onto the bound database
 	// is a direct write that bypasses soft-deletion and sync triggers — block.
@@ -260,7 +340,14 @@ async function copyToolImpl(
 		if (readDenied) return errorResult(provenance, readDenied);
 	}
 
-	const readResult = await readSource(source, sourcePath, cwd, deps.boundUrl);
+	const readResult = await readSource(
+		source,
+		sourcePath,
+		cwd,
+		deps.boundUrl,
+		transferSignal,
+		transfer,
+	);
 	if ("error" in readResult) {
 		return errorResult(provenance, `Error: ${readResult.error}`);
 	}
@@ -277,7 +364,17 @@ async function copyToolImpl(
 		if (writeDenied) return errorResult(provenance, writeDenied);
 	}
 
-	const writeResult = await writeTarget(target, targetPath, cwd, deps.boundUrl, readResult.bytes);
+	if (transferSignal?.aborted || (transfer && Number(args.transfer_deadline_ms) <= Date.now())) {
+		return errorResult(provenance, "Error: cross-daemon copy cancelled or expired");
+	}
+	const writeResult = await writeTarget(
+		target,
+		targetPath,
+		cwd,
+		deps.boundUrl,
+		readResult.bytes,
+		transferSignal,
+	);
 	if ("error" in writeResult) {
 		return errorResult(provenance, `Error: ${writeResult.error}`);
 	}
@@ -299,9 +396,15 @@ async function copyToolImpl(
 	if (cleanupNote) blocks.push({ type: "text", text: cleanupNote });
 	blocks.push({
 		type: "text",
-		text: `Copied ${writeResult.bytesWritten} bytes from ${stationLabel(args.source, source)}:${sourcePath} to ${stationLabel(args.target, target)}:${targetPath}`,
+		text: `Copied ${writeResult.bytesWritten} bytes from ${copyEndpoint(args.source, source, sourcePath)} to ${copyEndpoint(args.target, target, targetPath)}`,
 	});
 	return { content: blocks };
+}
+
+function copyEndpoint(station: unknown, fs: Filesystem, path: string): string {
+	return fs === "main" && path.startsWith(SATELLITE_TRANSFER_PATH_PREFIX)
+		? "relay staging"
+		: `${stationLabel(station, fs)}:${path}`;
 }
 
 /** Delete a staged bms file; returns a note when the delete failed (the copy itself succeeded). */

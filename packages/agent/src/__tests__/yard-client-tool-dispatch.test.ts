@@ -353,7 +353,7 @@ describe("dispatchAwaitableClientTool", () => {
 		});
 	});
 
-	it("refuses a satellite → satellite copy across two hosts without dispatching a hop (#547)", async () => {
+	it("fails without dispatching a copy hop when the staging relay does not answer", async () => {
 		const now = new Date().toISOString();
 		insertRow(
 			db,
@@ -390,7 +390,8 @@ describe("dispatchAwaitableClientTool", () => {
 			timeoutMs: 1000,
 		});
 		expect(result?.isError).toBe(true);
-		expect(result?.content).toContain("held by different hosts");
+		expect(result?.content).toContain("staging");
+		expect(result?.content).not.toContain("held by different hosts");
 		expect(created).toBe(0);
 		const relayed = db
 			.prepare("SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'client_tool'")

@@ -540,6 +540,8 @@ export async function createWsTestCluster(config: {
 	testRunId: string;
 	/** Optional per-node transport overrides (index 0 = hub, 1..N = spokes). */
 	transportOverrides?: Array<Partial<WsTransportConfig> | undefined>;
+	/** Use a fixture-specific schema instead of the sync harness schema. */
+	initializeDb?: (db: Database) => void;
 }): Promise<WsTestCluster> {
 	const { spokeCount, basePort, testRunId } = config;
 	const totalNodes = 1 + spokeCount; // hub + spokes
@@ -591,7 +593,8 @@ export async function createWsTestCluster(config: {
 		const db = new Database(dbPath);
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
-		db.exec(FULL_SCHEMA);
+		if (config.initializeDb) config.initializeDb(db);
+		else db.exec(FULL_SCHEMA);
 		return db;
 	};
 

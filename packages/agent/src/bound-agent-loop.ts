@@ -153,11 +153,7 @@ import {
 	relayHostRouteKey,
 } from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
-import {
-	clientToolTargetRef,
-	routeClientToolCall,
-	runSatelliteToSatelliteCopy,
-} from "./satellite-routing";
+import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
 const RELAY_WAIT_CANCELLED: RelayWaitResult = {
@@ -3524,25 +3520,23 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					continue;
 				}
 				if (route.kind === "satellite-copy") {
-					const copied = await runSatelliteToSatelliteCopy(toolCall.input, (args) =>
-						dispatchAwaitableClientTool({
-							db: this.ctx.db,
-							eventBus: this.ctx.eventBus,
-							siteId: this.ctx.siteId,
-							threadId: this.config.threadId,
-							toolName: toolCall.name,
-							args,
-							connectionId,
-							timeoutMs: this.inferenceTimeoutMs,
-							signal: this.config.abortSignal,
-							topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-						}),
-					);
+					const copied = await dispatchAwaitableClientTool({
+						db: this.ctx.db,
+						eventBus: this.ctx.eventBus,
+						siteId: this.ctx.siteId,
+						threadId: this.config.threadId,
+						toolName: toolCall.name,
+						args: toolCall.input,
+						connectionId,
+						timeoutMs: this.inferenceTimeoutMs,
+						signal: this.config.abortSignal,
+						topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+					});
 					batch.results.push({
 						toolCall,
 						result: {
-							content: capToolResultContent(copied.content),
-							exitCode: copied.isError ? 1 : 0,
+							content: capToolResultContent(copied?.content ?? "Error: copy did not complete"),
+							exitCode: !copied || copied.isError ? 1 : 0,
 							durationMs: 0,
 							metadata: { target_host: route.source },
 						},

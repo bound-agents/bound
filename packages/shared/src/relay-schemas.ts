@@ -4,6 +4,25 @@
  */
 import { z } from "zod";
 import { durationStringSchema } from "./durations.js";
+import { SATELLITE_TRANSFER_ID_PATTERN, SATELLITE_TRANSFER_MAX_BYTES } from "./satellite-ref.js";
+
+const transferId = z.string().regex(SATELLITE_TRANSFER_ID_PATTERN);
+const transferDeadline = z.number().int().positive();
+export const satelliteTransferDataSchema = z
+	.base64()
+	.max(4 * Math.ceil(SATELLITE_TRANSFER_MAX_BYTES / 3));
+export const satelliteTransferPayloadSchema = z.discriminatedUnion("op", [
+	z.strictObject({ op: z.literal("reserve"), id: transferId, deadline_ms: transferDeadline }),
+	z.strictObject({ op: z.literal("read"), id: transferId, deadline_ms: transferDeadline }),
+	z.strictObject({
+		op: z.literal("write"),
+		id: transferId,
+		deadline_ms: transferDeadline,
+		data: satelliteTransferDataSchema,
+	}),
+	z.strictObject({ op: z.literal("drop"), id: transferId }),
+]);
+export type SatelliteTransferPayload = z.infer<typeof satelliteTransferPayloadSchema>;
 
 export const toolCallPayloadSchema = z.object({
 	tool: z.string().min(1),

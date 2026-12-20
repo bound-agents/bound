@@ -78,10 +78,9 @@ client it addresses. Any live satellite in the cluster can be named, including o
 different thread or connected through a different Bound host, and a headless `boundless --workspace`
 worker bound to no thread. When that client is offline or unknown, the call fails with the list of live
 satellites instead of running somewhere else. `boundless_copy` copies a file between `bms` and a
-satellite, or directly between two satellites attached through the same Bound host, without
-sending the bytes through the conversation; each side still applies its own sandbox and write
-rules. Satellites attached through different Bound hosts do not share a staging area, so a direct
-copy between them fails; copy into `bms` from one and out of `bms` to the other instead.
+satellite, or between two satellites in one call, without putting file bytes in the conversation.
+Each side applies its own filesystem rules. Copies between satellites connected to different Bound
+hosts require up-to-date daemons and clients and are limited to 8 MiB per regular file.
 
 Two clients with the same `name@host` on one thread do not run side by side: the newer one takes
 over and the older one shows a banner saying it was detached. Run `/attach` in the older client and

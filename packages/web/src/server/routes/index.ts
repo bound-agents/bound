@@ -91,6 +91,7 @@ export interface RoutesConfig {
 	 * without round-tripping bytes through the LLM context window.
 	 */
 	clusterFs?: MountableFs | null;
+	satelliteTransfers?: import("@bound/agent").RelayProcessor["satelliteTransfers"];
 	/**
 	 * The agent-side MCP server config (`mcp.json`). The MCP-Apps route reads it
 	 * to source app-bearing http servers (joined against the synced capability
@@ -295,7 +296,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 		checks: createChecksRoutes(db, config.runCheck),
 		skills: createSkillsRoutes(db),
 		metrics: createMetricsRoutes(db, backendPricing),
-		sandbox: createSandboxRoutes(clusterFs ?? null),
+		sandbox: createSandboxRoutes(clusterFs ?? null, config.satelliteTransfers),
 		networkPolicy: createNetworkPolicyRoutes(db, config.hostNetworkConfig),
 		webSearch: createWebSearchRoutes(db, {
 			hostNetwork: config.hostNetworkConfig,

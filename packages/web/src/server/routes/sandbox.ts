@@ -1,6 +1,9 @@
 import { posix } from "node:path";
+import type { RelayProcessor } from "@bound/agent";
 import type { MountableFs } from "@bound/sandbox";
+import { SATELLITE_TRANSFER_ID_PATTERN, SATELLITE_TRANSFER_MAX_BYTES } from "@bound/shared";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 
 /**
  * Routes for direct read/write access to the sandbox cluster filesystem at
@@ -18,7 +21,10 @@ import { Hono } from "hono";
  * the rest of `/api/*`. No additional auth — the boundless TUI is the
  * intended caller.
  */
-export function createSandboxRoutes(clusterFs: MountableFs | null) {
+export function createSandboxRoutes(
+	clusterFs: MountableFs | null,
+	transfers?: RelayProcessor["satelliteTransfers"],
+) {
 	function validateSandboxPath(path: string): { ok: true } | { ok: false; error: string } {
 		if (!path.startsWith("/")) {
 			return { ok: false, error: "Path must be absolute" };
@@ -32,6 +38,29 @@ export function createSandboxRoutes(clusterFs: MountableFs | null) {
 		return { ok: true };
 	}
 	const app = new Hono()
+		.get("/transfer/:id", (c) => {
+			const id = c.req.param("id");
+			const bytes = SATELLITE_TRANSFER_ID_PATTERN.test(id) && transfers?.download(id);
+			if (!bytes) return c.json({ error: "Copy staging is missing or expired" }, 404);
+			return new Response(Buffer.from(bytes), {
+				headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" },
+			});
+		})
+		.put("/transfer/:id", bodyLimit({ maxSize: SATELLITE_TRANSFER_MAX_BYTES }), async (c) => {
+			const id = c.req.param("id");
+			if (!SATELLITE_TRANSFER_ID_PATTERN.test(id) || !transfers?.canUpload(id)) {
+				return c.json({ error: "Copy staging is missing, expired, or already filled" }, 404);
+			}
+			try {
+				const bytes = new Uint8Array(await c.req.arrayBuffer());
+				if (c.req.raw.signal.aborted || !transfers.upload(id, bytes)) {
+					return c.json({ error: "Copy staging is no longer accepting uploads" }, 409);
+				}
+				return c.json({ bytes: bytes.byteLength });
+			} catch (error) {
+				return c.json({ error: (error as Error).message }, 400);
+			}
+		})
 
 		.get("/file", async (c) => {
 			if (!clusterFs) {

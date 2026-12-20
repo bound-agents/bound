@@ -55,7 +55,7 @@ Several clients can serve one thread at once. Each is a satellite addressed as `
 
 - Every `boundless_*` tool takes a required `target` satellite ref in its fixed schema. The call runs only on that satellite; an unknown or offline ref returns an error listing the live satellites, never a fallback to another session. There is no unqualified `"satellite"` alias.
 - Live satellites render in the Live State tail as `<session satellite="name@host" host="…" cwd="…" os="…" shell="…" live="…"/>`, so the cached tool schemas do not change as satellites come and go.
-- `boundless_copy` takes `source` and `target`, each `bms` or a satellite ref, and moves bytes without streaming them through model context: bms ↔ satellite in one call, satellite ↔ satellite by staging through a one-off `bms:/tmp/.boundless-transfer/` file that the target satellite deletes. Each satellite applies its own sandbox, DB guard, and path policy to its end. The staging file lives in the holding host's live VFS, which does not replicate, so a direct satellite ↔ satellite copy requires both satellites on one holding host; a cross-host pair is refused — copy through `bms` in two calls instead.
+- `boundless_copy` takes `source` and `target`, each `bms` or a satellite ref. It copies between `bms` and a satellite or between two satellites in one call without sending file bytes through model context. Cross-daemon copies require current daemons and clients and support regular files up to 8 MiB.
 - A second connection claiming the same `name@host` on a thread supersedes the first (`session:evicted`); different refs coexist.
 - Tool results carry `metadata.target_host` (the satellite ref that ran the call).
 

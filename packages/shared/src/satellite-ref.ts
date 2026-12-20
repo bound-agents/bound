@@ -130,3 +130,12 @@ export function isSatelliteToolName(toolName: string): boolean {
 
 /** VFS directory where a satellite → satellite copy stages its bytes. */
 export const SATELLITE_TRANSFER_STAGING_DIR = "/tmp/.boundless-transfer";
+
+/** Bounded so a base64 file plus relay envelope fits a single spool frame. */
+export const SATELLITE_TRANSFER_MAX_BYTES = 8 * 1024 * 1024;
+
+export const SATELLITE_TRANSFER_ID_PATTERN =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Not an absolute BMS path: older satellites fail closed at /api/sandbox/file. */
+export const SATELLITE_TRANSFER_PATH_PREFIX = "transfer:";

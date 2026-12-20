@@ -214,17 +214,17 @@ describe("routeClientToolCall (#547)", () => {
 		expect(deadEnd.kind).toBe("error");
 	});
 
-	it("refuses a satellite ↔ satellite copy across two holding hosts, which share no staging VFS", () => {
-		for (const [source, target] of [
-			["bound@laptop", "bound@MSI"],
-			["bound@MSI", "bound@laptop"],
+	it("pins cross-daemon copies to the two staging owners", () => {
+		for (const [source, target, sourceSiteId, targetSiteId] of [
+			["bound@laptop", "bound@MSI", LOCAL, REMOTE],
+			["bound@MSI", "bound@laptop", REMOTE, LOCAL],
 		]) {
-			const crossHost = route("boundless_copy", { source, target });
-			expect(crossHost.kind).toBe("error");
-			if (crossHost.kind === "error") {
-				expect(crossHost.error).toContain("held by different hosts");
-				expect(crossHost.error).toContain(`${source} → bms and bms → ${target}`);
-			}
+			expect(route("boundless_copy", { source, target })).toEqual({
+				kind: "satellite-copy",
+				source,
+				target,
+				transfer: { sourceSiteId, targetSiteId },
+			});
 		}
 	});
 });

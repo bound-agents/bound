@@ -34,7 +34,8 @@ import {
 } from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
 import { injectNotificationMessage } from "./notification-injection";
-import { routeClientToolCall, runSatelliteToSatelliteCopy } from "./satellite-routing";
+import { resolveTopologyRole } from "./relay-router";
+import { routeClientToolCall } from "./satellite-routing";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import type { AgentLoopResult } from "./types";
 
@@ -359,19 +360,19 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				const outcome =
 					route.kind === "error"
 						? { content: route.error, isError: true }
-						: await runSatelliteToSatelliteCopy(toolCall.input, (args) =>
-								dispatchAwaitableClientTool({
-									db: this.ctx.db,
-									eventBus: this.ctx.eventBus,
-									siteId: this.ctx.siteId,
-									threadId: this.config.threadId,
-									sessionThreadId: parentThreadId ?? undefined,
-									toolName: toolCall.name,
-									args,
-									connectionId,
-									timeoutMs: clientToolWaitMs(toolCall.input),
-								}),
-							);
+						: ((await dispatchAwaitableClientTool({
+								db: this.ctx.db,
+								eventBus: this.ctx.eventBus,
+								siteId: this.ctx.siteId,
+								threadId: this.config.threadId,
+								sessionThreadId: parentThreadId ?? undefined,
+								toolName: toolCall.name,
+								args: toolCall.input,
+								connectionId,
+								timeoutMs: clientToolWaitMs(toolCall.input),
+								signal: this.config.abortSignal,
+								topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+							})) ?? { content: "Error: copy did not complete", isError: true });
 				this.persistRelayedClientToolResult(toolCall.id, outcome.content, outcome.isError);
 				// Like the no-session failure below, a routing error leaves the frame
 				// unpaired; a completed copy pairs its result in-frame.

@@ -190,6 +190,12 @@ Configuration lives in `~/.bound/less/config.js` (read-only QuickJS base) overla
 
 On macOS and Linux, `spawnSandboxed` (`packages/less/src/tools/sandbox.ts`) lazy-loads `@microsoft/mxc-sdk/v1` (avoiding top-level `node-pty` / koffi loads when unsandboxed) and stages embedded `libmxc_ffi` bytes into `~/.bound/less/mxc-runtime/<hash>/<arch>/` (`mxc-runtime.ts`) in compiled binaries. See [`docs/gotchas.md`](../gotchas.md#boundless-filesystem-sandbox) for the five mxc 1.1.0 runtime/build patches Bound carries.
 
+### Satellite-to-satellite copies
+
+When both satellites use the same daemon, `boundless_copy` stages through its local VFS `/tmp`. When the holding daemons differ, the calling daemon reserves a short-lived, direction-scoped stage on the source daemon. The source satellite uploads to that daemon after its read checks. The caller uses the existing durable relay to move the bytes to a stage on the destination daemon, then the destination satellite downloads the bytes and applies its normal write checks. The stage URL carries a per-copy capability; the durable relay scopes stage operations to the caller's site ID.
+
+Cross-daemon stages live in daemon memory, outside the VFS. The caller drops both stages on completion or error, and an expiry reclaims them if the caller disappears. The relay carries one bounded payload per leg; its transient local spool rows retain bytes under ordinary durable-work retention. Neither path stages cross-daemon bytes in the synced `files` table or in model messages.
+
 ### The `.git` carve-out
 
 Inside a writable repository, Git control surfaces that execute arbitrary code as the operator on a later host `git` invocation must remain read-only while `.git/index`, `refs/`, `logs/`, and `objects/` stay writable.

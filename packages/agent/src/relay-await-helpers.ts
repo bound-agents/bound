@@ -46,7 +46,7 @@ export function readDurableResponseEntry(
 ): DurableResponseEntry | null {
 	const durable = readDurableResponseByRefId(db, refId, ownSiteId);
 	if (!durable) return null;
-	const claimed = claimDurableWorkByIds(db, [durable.id], ownSiteId);
+	const claimed = claimDurableWorkByIds(db, [durable.id], durable.target_site_id);
 	const row = claimed[0];
 	// Lost the claim race (another reader took it) — treat as not-yet-available;
 	// the winning reader delivers it.

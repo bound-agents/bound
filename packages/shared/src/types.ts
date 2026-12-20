@@ -1032,6 +1032,9 @@ export const RELAY_KIND_REGISTRY = {
 	// update_bundle through the owner's single-flight gate (R-CS11–R-CS14).
 	credential_mutate: { dispatch: "async" },
 
+	// Private staging operations for cross-daemon boundless_copy (#637).
+	satellite_transfer: { dispatch: "sync" },
+
 	// Passive kinds — durable mailbox rows owned by a non-relay-processor
 	// consumer. The relay-processor must NOT markProcessed these.
 	//

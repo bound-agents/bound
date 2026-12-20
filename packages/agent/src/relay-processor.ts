@@ -91,6 +91,7 @@ import {
 	resolveLogDir,
 	resolveServiceLogDir,
 	routeHealthRequestPayloadSchema,
+	satelliteTransferPayloadSchema,
 	searchLogDir,
 } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
@@ -180,6 +181,7 @@ import type { MCPClient } from "./mcp-client.js";
 import { reconcileModelReferenceAdvisories } from "./model-reference-reconciler.js";
 import { fromEventBus } from "./rx-utils.js";
 import { clientToolTargetRef } from "./satellite-routing.js";
+import { SatelliteTransferStore } from "./satellite-transfer.js";
 import type { AgentLoopConfig } from "./types.js";
 import { deliverNotificationWakeup } from "./wakeup-routing.js";
 import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
@@ -526,6 +528,7 @@ export class RelayProcessor {
 		oauth_provider_request: (entry) => this.handleOAuthProviderRequest(entry),
 		credential_refresh: (entry) => this.handleCredentialRefresh(entry),
 		credential_mutate: (entry) => this.handleCredentialMutate(entry),
+		satellite_transfer: (entry) => this.handleSatelliteTransfer(entry),
 	};
 
 	constructor(
@@ -585,6 +588,8 @@ export class RelayProcessor {
 	setIntakeInactivityTimeoutMs(timeoutMs: number): void {
 		this.intakeInactivityTimeoutMs = timeoutMs;
 	}
+
+	readonly satelliteTransfers = new SatelliteTransferStore();
 
 	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: wired by setFileReader; no reader consumes it yet
 	private fileReader?: (path: string) => Promise<Uint8Array>;
@@ -1754,6 +1759,27 @@ export class RelayProcessor {
 			execution_ms: Date.now() - started,
 		};
 		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
+
+	private async handleSatelliteTransfer(entry: RelayInboxEntry): Promise<null> {
+		const parsed = parseJsonSafe(satelliteTransferPayloadSchema, entry.payload);
+		let response: ResultPayload;
+		try {
+			// Do not forward JSON parser errors: they can quote the byte payload.
+			if (!parsed.ok) throw new Error("Invalid satellite staging request");
+			const result = this.satelliteTransfers.execute(entry.source_site_id, parsed.value);
+			response = { stdout: JSON.stringify(result), stderr: "", exit_code: 0, execution_ms: 0 };
+		} catch (error) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: (error as Error).message, retriable: false }),
+			);
+			return null;
+		}
+		// Write directly so the generic relay idempotency cache does not retain file bytes.
+		this.writeResponse(entry, "result", JSON.stringify(response));
 		return null;
 	}
 
