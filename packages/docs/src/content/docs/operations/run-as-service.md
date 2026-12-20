@@ -69,9 +69,9 @@ using the embedded helper, and sets Windows ACLs with `icacls`:
 Install prints the unit path, the service binary's version, commit, and build time, those of
 the service binary it replaces, the environment file, and both log paths.
 
-The service runs whichever `bound` ran install; on Windows, install copies it into
-`<data_dir>\bin`. Install refuses to replace the service binary with an older build, for
-example a stale `just install` build in `~/.local/bin` earlier on `PATH`. Two releases compare
+On Windows, the service runs `<data_dir>\bin\bound.exe`. If you run `bound service install`
+from another directory, it copies the binaries into `<data_dir>\bin`. It refuses to replace
+an existing service binary with an older build. Two releases compare
 by version; a `dev` build compares by build time, so a build of current main still replaces a
 release:
 
@@ -81,15 +81,24 @@ refusing to replace the service binary: <data_dir>\bin\bound.exe runs bound 0.0.
 
 Check `bound --version` in that shell, or change the service's version with
 `bound service upgrade`. `--force` installs the older build anyway and prints a warning naming
-both versions. On Windows, `bound service upgrade` also replaces the `bound.exe`, `boundctl.exe`
-and `boundless.exe` beside the `bound` that ran it and beside the `bound` on `PATH` (for example
-`~\.local\bin`), after the service's own copies pass. A running `boundless.exe` is renamed
-aside to `<name>.<timestamp>.old` and the new file renamed into its place; the next upgrade
-deletes the leftover once nothing runs it. A staged rollout runs as `NT SERVICE\Bound`, which can
-only read `~\.local\bin`, so it leaves those copies as they were and lists them as skipped in the
-rollout outcome; run `bound service upgrade` once from your own terminal to update them. On macOS
-and Linux the upgrade swaps the service's binaries in place; when the `bound` on `PATH` is older
-than what it installed, it prints a warning with the path to update.
+both versions.
+
+### Use the same Windows binaries in your shell and service
+
+Run the [Windows installer](/bound/getting-started/quick-start/) from your usual account.
+It puts `<data_dir>\bin` on your user `PATH`. The installer, `just install`, and staged rollouts
+then replace the same executables. The service needs no write access to `~\.local\bin`.
+
+Open a new PowerShell session and check which files run:
+
+```powershell
+Get-Command bound, boundctl, boundless | Select-Object Name, Source
+```
+
+All three should resolve to the service's `bin` directory. If another copy takes precedence,
+check the machine and user `PATH` entries and any PowerShell aliases. Restart workspace workers
+launched from an old directory once using the new `boundless`. A rollout doesn't update copies
+in other directories.
 
 ## 2. Check that it is running
 
