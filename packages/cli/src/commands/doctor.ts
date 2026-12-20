@@ -6,7 +6,7 @@
 
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import {
 	type ConfigError,
 	countLiveCredentials,
@@ -39,6 +39,7 @@ import { resolveDataDir } from "../lib/db.js";
 import { isPidAlive } from "../lib/pid.js";
 import { parseServiceEnv } from "./service/env-file.js";
 import { bunCommandRunner, type CommandRunner, type ServiceStatus } from "./service/manager.js";
+import { serviceBinary, serviceBinDir } from "./service/paths.js";
 
 type DoctorStatus = "pass" | "warn" | "fail" | "skip";
 
@@ -89,6 +90,8 @@ export interface DoctorDeps {
 	fetch: (url: string, init?: RequestInit) => Promise<Response>;
 	kill: (pid: number, signal: 0) => void;
 	runner: CommandRunner;
+	/** Read-only executable lookup in the supplied PATH. */
+	which: (name: string, path: string) => string | null;
 	loadConfigs: (configDir: string) => Promise<DoctorConfigs>;
 	/** Service manager status, or an error string when the platform has no supported manager. */
 	serviceStatus: () => Promise<Result<ServiceStatus, string>>;
@@ -152,6 +155,7 @@ function resolveDeps(overrides: Partial<DoctorDeps>): DoctorDeps {
 		fetch: (url, init) => fetch(url, init),
 		kill: process.kill.bind(process),
 		runner,
+		which: (name, path) => Bun.which(name, { PATH: path }),
 		loadConfigs: defaultLoadConfigs,
 		serviceStatus: () => defaultServiceStatus(platform, runner),
 		buildInfo: defaultBuildInfo,
@@ -1225,6 +1229,37 @@ async function checkMcp(state: DoctorState): Promise<void> {
 
 // 7. Sandbox readiness ------------------------------------------------------
 
+function checkWindowsPath(state: DoctorState): void {
+	const { deps, dataDir } = state;
+	if (deps.platform !== "win32") return;
+	const binDir = serviceBinDir(dataDir);
+	const path = Object.entries(deps.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+	for (const name of ["bound", "boundctl", "boundless"]) {
+		const canonical = serviceBinary(dataDir, name);
+		if (!existsSync(canonical) || !statSync(canonical).isFile()) continue;
+		const resolved = deps.which(name, path);
+		const id = `daemon.path.${name}`;
+		if (resolved === null) {
+			add(state, "daemon", id, "skip", `${name} not found on PATH`);
+			continue;
+		}
+		const matches =
+			win32.normalize(resolved).toLowerCase() === win32.normalize(canonical).toLowerCase();
+		add(
+			state,
+			"daemon",
+			id,
+			matches ? "pass" : "warn",
+			matches
+				? `PATH resolves ${name} to the canonical binary ${canonical}`
+				: `PATH resolves ${name} to ${resolved}, outside the canonical directory ${binDir}; service upgrades do not update this copy`,
+			matches
+				? undefined
+				: `rerun the Windows installer in PowerShell: irm https://bound-agents.github.io/bound/install.ps1 | iex ; use the same data directory ${dataDir}, put ${binDir} before stale copies on PATH, then open a new terminal and run bound doctor`,
+		);
+	}
+}
+
 async function checkSandbox(state: DoctorState): Promise<void> {
 	const { deps } = state;
 	const unkernel = deps.unkernelSupport();
@@ -1401,6 +1436,7 @@ export async function collectDoctorReport(
 		await checkConfig(state);
 		checkDatabase(state);
 		checkVault(state);
+		checkWindowsPath(state);
 		await checkDaemon(state);
 		await checkModels(state);
 		await checkSync(state);

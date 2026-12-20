@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,7 @@ import {
 	runDoctor,
 } from "../commands/doctor.js";
 import type { CommandResult } from "../commands/service/manager.js";
+import { serviceBinary, serviceBinDir } from "../commands/service/paths.js";
 
 const SITE = "doctor-local-site-0001";
 const API_KEY = "sk-live-abcdefghijklmnopqrstuvwxyz0123456789";
@@ -440,6 +441,99 @@ describe("bound doctor", () => {
 		const check = byId(report, "sandbox.boundless");
 		expect(check?.status).toBe("warn");
 		expect(check?.remediation).toContain("install bubblewrap");
+	});
+
+	describe("Windows PATH binaries (#808)", () => {
+		const names = ["bound", "boundctl", "boundless"] as const;
+
+		function installCanonical(): void {
+			mkdirSync(serviceBinDir(dataDir), { recursive: true });
+			for (const name of names) writeFileSync(serviceBinary(dataDir, name), `canonical ${name}`);
+		}
+
+		it("warns for each shadowed binary without changing files or PATH", async () => {
+			writeBaseConfigs();
+			installCanonical();
+			const env = { Path: "C:\\old-bin;C:\\canonical-bin" };
+			const lookedUp: string[] = [];
+			const report = await collectDoctorReport(
+				{ configDir, json: true },
+				deps({
+					platform: "win32",
+					env,
+					which: (name, path) => {
+						lookedUp.push(name);
+						expect(path).toBe(env.Path);
+						return `C:\\old-bin\\${name}.exe`;
+					},
+				}),
+			);
+			expect(lookedUp).toEqual([...names]);
+			for (const name of names) {
+				const check = byId(report, `daemon.path.${name}`);
+				expect(check?.status).toBe("warn");
+				expect(check?.summary).toContain(`C:\\old-bin\\${name}.exe`);
+				expect(check?.summary).toContain(serviceBinDir(dataDir));
+				expect(check?.remediation).toContain("https://bound-agents.github.io/bound/install.ps1");
+				expect(check?.remediation).toContain("new terminal");
+				expect(readFileSync(serviceBinary(dataDir, name), "utf8")).toBe(`canonical ${name}`);
+			}
+			expect(env).toEqual({ Path: "C:\\old-bin;C:\\canonical-bin" });
+			expect(report.ok).toBe(true);
+			expect(renderHuman(report)).toContain("Windows installer");
+		});
+
+		it("accepts canonical paths with Windows case and separator differences", async () => {
+			writeBaseConfigs();
+			installCanonical();
+			const report = await collectDoctorReport(
+				{ configDir, json: true },
+				deps({
+					platform: "win32",
+					which: (name) => serviceBinary(dataDir, name).replaceAll("/", "\\").toUpperCase(),
+				}),
+			);
+			for (const name of names) expect(byId(report, `daemon.path.${name}`)?.status).toBe("pass");
+		});
+
+		it("only probes binaries installed in the canonical directory", async () => {
+			writeBaseConfigs();
+			mkdirSync(serviceBinDir(dataDir), { recursive: true });
+			writeFileSync(serviceBinary(dataDir, "boundctl"), "canonical");
+			const lookedUp: string[] = [];
+			const report = await collectDoctorReport(
+				{ configDir, json: true },
+				deps({
+					platform: "win32",
+					which: (name) => {
+						lookedUp.push(name);
+						return null;
+					},
+				}),
+			);
+			expect(lookedUp).toEqual(["boundctl"]);
+			expect(byId(report, "daemon.path.boundctl")?.status).toBe("skip");
+			expect(byId(report, "daemon.path.bound")).toBeUndefined();
+			expect(byId(report, "daemon.path.boundless")).toBeUndefined();
+		});
+
+		it.each(["linux", "darwin", "win32"] as const)(
+			"does not probe absent canonical binaries on %s",
+			async (platform) => {
+				writeBaseConfigs();
+				if (platform !== "win32") installCanonical();
+				const report = await collectDoctorReport(
+					{ configDir, json: true },
+					deps({
+						platform,
+						which: () => {
+							throw new Error("unexpected PATH lookup");
+						},
+					}),
+				);
+				expect(report.checks.filter((c) => c.id.startsWith("daemon.path."))).toEqual([]);
+			},
+		);
 	});
 
 	it("runs the lowbox check-host helper on windows", async () => {
