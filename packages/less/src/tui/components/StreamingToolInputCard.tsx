@@ -9,6 +9,7 @@ import { useSpinnerFrame } from "../util/frame-clock";
 import { cellWidth, fitCells, paint } from "../util/fullscreen-layout";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import { classifyTool, displayToolName } from "../util/tool-names";
+import { isLocalToolCall } from "../util/tool-target";
 import { formatLiveHeaderChrome, liveArgsAnsi } from "./ToolCallCard";
 
 /** Argument rows shown per streaming call; keeps the dynamic region short. */
@@ -21,6 +22,8 @@ export interface StreamingToolInputCardProps {
 	startTime?: number;
 	/** Optional spinner frame index for stateless fullscreen snapshots. */
 	spinnerFrame?: number;
+	/** This client's host name, for the tool-name locality style. */
+	localHost?: string | null;
 }
 
 /**
@@ -35,6 +38,7 @@ export function StreamingToolInputCard({
 	terminalColumns,
 	startTime,
 	spinnerFrame,
+	localHost,
 }: StreamingToolInputCardProps): React.ReactElement {
 	const clockFrame = useSpinnerFrame(spinnerFrame === undefined);
 	return (
@@ -45,6 +49,7 @@ export function StreamingToolInputCard({
 					frame: spinnerFrame ?? clockFrame,
 					startTime: startTime ?? Date.now(),
 					terminalColumns,
+					localHost,
 				})}
 			</Text>
 			<StreamingToolInputFields input={input} terminalColumns={terminalColumns} />
@@ -52,8 +57,8 @@ export function StreamingToolInputCard({
 	);
 }
 
-/** The card's spinner label (`write writing arguments…`), sanitized. */
-function streamingToolInputLabel(input: StreamingToolInput): string {
+/** The card's spinner label parts (`write`, `writing arguments…`), sanitized. */
+function streamingToolInputLabel(input: StreamingToolInput): { name: string; state: string } {
 	// Name, keys, and values all come from model-emitted JSON; a decoded
 	// "\u001b[2J" in any of them must not reach the terminal.
 	const name = stripTerminalControlSequences(displayToolName(input.name || "tool"));
@@ -64,7 +69,16 @@ function streamingToolInputLabel(input: StreamingToolInput): string {
 		: input.done
 			? "ready"
 			: "writing arguments…";
-	return `${name} ${state}`;
+	return { name, state };
+}
+
+/** Whether a streaming call targets this client's host, once its `target` argument has arrived. */
+function streamingInputIsLocal(
+	input: StreamingToolInput,
+	localHost: string | null | undefined,
+): boolean {
+	const target = parsePartialToolArgs(input.partialArgs).find((f) => f.key === "target")?.value;
+	return isLocalToolCall(input.name, { targetHost: target, localHost });
 }
 
 /**
@@ -79,13 +93,16 @@ export function formatStreamingToolInputHeader(options: {
 	startTime: number;
 	terminalColumns: number;
 	now?: number;
+	/** This client's host name; a call targeting it gets the local name style. */
+	localHost?: string | null;
 }): string {
 	const elapsed = Math.max(0, Math.floor(((options.now ?? Date.now()) - options.startTime) / 1000));
-	const label = streamingToolInputLabel(options.input);
+	const { name, state } = streamingToolInputLabel(options.input);
 	const columns = Math.max(1, options.terminalColumns);
-	const plain = `${"⠋"} ${elapsed}s ${label}`;
+	const plain = `${"⠋"} ${elapsed}s ${name} ${state}`;
 	if (cellWidth(plain) > columns) return fitCells(plain, columns).trimEnd();
-	return formatLiveHeaderChrome(options.frame, elapsed, label);
+	const local = streamingInputIsLocal(options.input, options.localHost);
+	return formatLiveHeaderChrome(options.frame, elapsed, name, local, state);
 }
 
 /**

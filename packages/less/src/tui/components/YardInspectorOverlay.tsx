@@ -61,6 +61,8 @@ export interface YardInspectorOverlayProps {
 	baseLines?: readonly string[];
 	/** Workspace root, for tool cards in nested aux threads. */
 	cwd?: string;
+	/** This client's host name, for the tool-name locality style. */
+	localHostName?: string | null;
 	userDisplayName?: string;
 }
 
@@ -99,6 +101,7 @@ export function YardInspectorOverlay({
 	now = Date.now,
 	baseLines = [],
 	cwd = "",
+	localHostName = null,
 	userDisplayName,
 }: YardInspectorOverlayProps): React.ReactElement {
 	const [selected, setSelected] = useState(() => {
@@ -168,6 +171,7 @@ export function YardInspectorOverlay({
 				buildAuxThreadSources(loadedMessages, {
 					columns: bodyWidth,
 					cwd,
+					localHostName,
 					userDisplayName,
 					agentName: auxAgentName,
 				}),
@@ -179,7 +183,16 @@ export function YardInspectorOverlay({
 			);
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [auxThreadId, loadedMessages, bodyWidth, cwd, userDisplayName, auxAgentName, rendered]);
+	}, [
+		auxThreadId,
+		loadedMessages,
+		bodyWidth,
+		cwd,
+		localHostName,
+		userDisplayName,
+		auxAgentName,
+		rendered,
+	]);
 
 	const threadFor = (threadId: string | undefined): AuxThreadState | undefined => {
 		if (!threadId) return undefined;

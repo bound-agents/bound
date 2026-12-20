@@ -7,6 +7,7 @@ import { useSpinnerFrame } from "../util/frame-clock";
 import { cellWidth, fitCells, paint, tokensToAnsi } from "../util/fullscreen-layout";
 import { stripTerminalControlSequences } from "../util/terminal-control";
 import { classifyTool, displayToolName } from "../util/tool-names";
+import { toolNameStyle } from "../util/tool-target";
 import { expandTabs, wrapLineAtWidth } from "../util/wrap";
 import { Collapsible } from "./Collapsible";
 import { highlightCodeLines } from "./HighlightedCode";
@@ -211,19 +212,22 @@ export function liveArgsAnsi(toolName: string, text: string): string {
 }
 
 /**
- * The live header's chrome: a colored status glyph, then the dim elapsed
- * counter and dim tool name — the same hierarchy as a committed card's
- * `✓ name` (#572), so the card doesn't jump in weight when it settles.
+ * The live header's chrome: a colored status glyph, the dim elapsed counter,
+ * then the tool name in its host-locality style (`toolNameStyle`) — the same
+ * name style the committed `✓ name` row uses, so the card doesn't change
+ * color when it settles. Call state lives in the glyph, never the name.
  */
 export function formatLiveHeaderChrome(
 	frame: number,
 	elapsedSeconds: number,
 	label: string,
+	local = true,
+	state?: string,
 ): string {
-	return `${paint(spinnerGlyph(frame), { color: tokens.toolRequestMarker, bold: true })} ${paint(
-		`${elapsedSeconds}s ${label}`,
-		{ dim: true },
-	)}`;
+	const glyph = paint(spinnerGlyph(frame), { color: tokens.toolRequestMarker, bold: true });
+	const name = paint(label, toolNameStyle(local));
+	const tail = state ? ` ${paint(state, { dim: true })}` : "";
+	return `${glyph} ${paint(`${elapsedSeconds}s`, { dim: true })} ${name}${tail}`;
 }
 
 /**
@@ -240,13 +244,18 @@ export function formatToolCardHeader(options: {
 	terminalColumns: number;
 	frame: number;
 	now?: number;
+	/**
+	 * Whether the call runs on this client's host. In-flight cards are this
+	 * client's own handler invocations, so they are local unless told otherwise.
+	 */
+	local?: boolean;
 }): string {
 	const elapsed = Math.max(0, Math.floor(((options.now ?? Date.now()) - options.startTime) / 1000));
 	const label = stripTerminalControlSequences(displayToolName(options.toolName));
 	const headPlain = `${spinnerGlyph(options.frame)} ${elapsed}s ${label}`;
 	const columns = Math.max(1, options.terminalColumns);
 	if (cellWidth(headPlain) > columns) return fitCells(headPlain, columns).trimEnd();
-	const head = formatLiveHeaderChrome(options.frame, elapsed, label);
+	const head = formatLiveHeaderChrome(options.frame, elapsed, label, options.local ?? true);
 	const args = toolCardArgsLine(options.toolName, options.argsSummary, options.terminalColumns);
 	if (!args) return head;
 	// The truncate-end the Ink row applies when the header overflows the width.

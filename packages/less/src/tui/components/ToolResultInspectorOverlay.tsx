@@ -33,6 +33,8 @@ export interface ToolResultInspectorOverlayProps {
 	/** Lazily reads an offloaded body when the pane opens (#535: never at transcript render). */
 	loadOffload: (path: string) => Promise<OffloadLoad>;
 	cwd?: string;
+	/** This client's host name, for the tool-name locality style. */
+	localHostName?: string | null;
 	/** Body renderer; injectable so tests can count full-body render passes. */
 	renderLines?: typeof renderInspectedResultLines;
 }
@@ -58,6 +60,7 @@ export function renderInspectedResultLines(
 		filePath?: string;
 		columns: number;
 		cwd?: string;
+		localHostName?: string | null;
 	},
 ): string[] {
 	// Query results (#666) render as typed full-value records built from the
@@ -79,6 +82,7 @@ export function renderInspectedResultLines(
 			filePath={options.filePath}
 			terminalColumns={options.columns}
 			cwd={options.cwd}
+			localHostName={options.localHostName}
 			untruncated
 		/>,
 		{ columns: options.columns },
@@ -103,6 +107,7 @@ export function ToolResultInspectorOverlay({
 	onClose,
 	loadOffload,
 	cwd,
+	localHostName,
 	renderLines = renderInspectedResultLines,
 }: ToolResultInspectorOverlayProps): React.ReactElement {
 	const rect = floatingPaneRect(width, height);
@@ -156,11 +161,12 @@ export function ToolResultInspectorOverlay({
 					filePath,
 					columns: bodyWidth,
 					cwd,
+					localHostName,
 				}),
 			);
 		}, 0);
 		return () => clearTimeout(timer);
-	}, [body, toolName, toolInput, filePath, bodyWidth, cwd, renderLines]);
+	}, [body, toolName, toolInput, filePath, bodyWidth, cwd, localHostName, renderLines]);
 
 	const rows = lines ?? [];
 	const maxScroll = Math.max(0, rows.length - bodyHeight);

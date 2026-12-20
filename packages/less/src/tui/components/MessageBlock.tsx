@@ -63,7 +63,13 @@ import {
 	layoutImageRows,
 	toolResultImages,
 } from "../util/tool-result-media";
-import { readToolTargetHost, toolTargetBadge } from "../util/tool-target";
+import {
+	isLocalToolCall,
+	readToolInputTarget,
+	readToolTargetHost,
+	toolNameStyle,
+	toolTargetBadge,
+} from "../util/tool-target";
 import {
 	analyzeToolCallContent,
 	exitCodeHint,
@@ -389,6 +395,20 @@ function TargetBadge({
 }
 
 /**
+ * A tool name in its host-locality style: the request accent when the call ran
+ * on this client's own host, muted for every other target. The one name style
+ * for every tool row and status; status rides the ⏵/✓/✗ glyph.
+ */
+function ToolNameText({ name, local }: { name: string; local: boolean }): React.ReactElement {
+	const style = toolNameStyle(local);
+	return (
+		<Text color={style.color} bold={style.bold} dimColor={style.dim}>
+			{name}
+		</Text>
+	);
+}
+
+/**
  * Render a single tool_use block. Most tools collapse to a single
  * `⏵ name args` row; edit and write calls (`boundless_*` and `bms_*` alike,
  * #624) get a richer header + body rendering so the actual change content is
@@ -414,7 +434,9 @@ function ToolCallRow({
 }): React.ReactElement {
 	// Bodies render inside a paddingLeft={2} box.
 	const bodyWidth = width !== undefined ? Math.max(10, width - 2) : undefined;
-	const badge = toolTargetBadge(block.name, { targetHost, localHost });
+	const callTarget = targetHost ?? readToolInputTarget(block.input);
+	const badge = toolTargetBadge(block.name, { targetHost: callTarget, localHost });
+	const local = isLocalToolCall(block.name, { targetHost: callTarget, localHost });
 	// Server VFS paths are not this host's files: no tildify, no file:// link,
 	// no local diff measurement.
 	const sandboxed = block.name.startsWith("bms_");
@@ -435,9 +457,7 @@ function ToolCallRow({
 		<Text>
 			<Text color={tokens.toolRequestMarker}>⏵ </Text>
 			<TargetBadge badge={badge} />
-			<Text color={tokens.toolRequestMarker} bold>
-				{name}
-			</Text>
+			<ToolNameText name={name} local={local} />
 			{linkedPath || detail ? (
 				<Text dimColor>
 					{linkedPath ? " " : ""}
@@ -514,9 +534,7 @@ function ToolCallRow({
 		<Text>
 			<Text color={tokens.toolRequestMarker}>⏵ </Text>
 			<TargetBadge badge={badge} />
-			<Text color={tokens.toolRequestMarker} bold>
-				{name}
-			</Text>
+			<ToolNameText name={name} local={local} />
 			{sqlArg ? (
 				<HighlightedWrappedLine line={sqlArg} lang="sql" firstPrefix=" " />
 			) : argSummary ? (
@@ -1048,9 +1066,7 @@ export function MessageBlock({
 			<StripeBox color={tokens.agentStripe} width={stripeWidth}>
 				<Text>
 					<Text color={tokens.toolRequestMarker}>⏵ </Text>
-					<Text color={tokens.toolRequestMarker} bold>
-						{displayToolName(message.tool_name || "tool")}
-					</Text>
+					<ToolNameText name={displayToolName(message.tool_name || "tool")} local={false} />
 					<Text dimColor>: {stripTerminalControlSequences(message.content)}</Text>
 				</Text>
 			</StripeBox>
@@ -1076,8 +1092,8 @@ export function MessageBlock({
 						<Text>
 							<Text color={tokens.successIndicator} bold>
 								✓
-							</Text>
-							<Text dimColor> aux</Text>
+							</Text>{" "}
+							<ToolNameText name="aux" local={false} />
 						</Text>
 						<Markdown text={clipped.text} width={Math.max(10, contentWidth - 2)} />
 					</Box>
@@ -1144,11 +1160,22 @@ export function MessageBlock({
 		// committed footprint when the ⏵ call row is suppressed (compact tools)
 		// or reduced to a status line (edit/write), so they re-carry the explicit
 		// target badge (`bms`, or a satellite host) — same resolver as ToolCallRow.
-		const resultTargetHost = readToolTargetHost(message.metadata);
+		const resultTargetHost =
+			readToolTargetHost(message.metadata) ?? readToolInputTarget(toolInput ?? undefined);
 		const resultBadge = toolTargetBadge(resolvedToolName, {
 			targetHost: resultTargetHost,
 			localHost: localHostName,
 		});
+		const resultLocal = isLocalToolCall(resolvedToolName, {
+			targetHost: resultTargetHost,
+			localHost: localHostName,
+		});
+		const nameNode = toolName ? (
+			<>
+				{" "}
+				<ToolNameText name={toolName} local={resultLocal} />
+			</>
+		) : null;
 		const resultSandboxed = resolvedToolName?.startsWith("bms_") ?? false;
 		const badgeNode = <TargetBadge badge={resultBadge} leading />;
 		const requestRow =
@@ -1178,12 +1205,7 @@ export function MessageBlock({
 						<Text color={guardColor} bold>
 							{guardVerdict.action === "blocked" ? "⛔" : "▲"}
 						</Text>
-						{toolName ? (
-							<Text color={tokens.toolRequestMarker} bold>
-								{" "}
-								{toolName}
-							</Text>
-						) : null}
+						{nameNode}
 						<Text color={guardColor}> guard: {toolGuardLabel(guardVerdict)}</Text>
 					</Text>
 					<Box flexDirection="column" paddingLeft={2}>
@@ -1305,7 +1327,7 @@ export function MessageBlock({
 						</Text>
 						{badgeNode}
 						{/* #572: the tool name is chrome; the command is the content. */}
-						<Text dimColor> {toolName}</Text>
+						{nameNode}
 						{commandLines[0] ? (
 							<HighlightedWrappedLine
 								line={commandLines[0]}
@@ -1361,7 +1383,8 @@ export function MessageBlock({
 							<Text color={indicatorColor} bold>
 								{indicator}
 							</Text>
-							<Text dimColor> {toolName} · </Text>
+							{nameNode}
+							<Text dimColor> · </Text>
 							<Text>{summarizeProcessList(processList)}</Text>
 							{slow ? <DurationFragment ms={durationMs} /> : null}
 						</Text>
@@ -1416,7 +1439,8 @@ export function MessageBlock({
 								{indicator}
 							</Text>
 							{badgeNode}
-							<Text dimColor> {toolName} · </Text>
+							{nameNode}
+							<Text dimColor> · </Text>
 							<Text>{tildifyText(structured.summary)}</Text>
 							{slow ? <DurationFragment ms={durationMs} /> : null}
 						</Text>
@@ -1522,7 +1546,7 @@ export function MessageBlock({
 								{indicator}
 							</Text>
 							{badgeNode}
-							<Text dimColor> {toolName}</Text>
+							{nameNode}
 							{isQuery && typeof toolInput?.sql === "string" ? (
 								// #463: the query tool's argument is always SQL — highlight it.
 								<HighlightedWrappedLine line={target} lang="sql" firstPrefix=" " />
@@ -1599,7 +1623,8 @@ export function MessageBlock({
 								{indicator}
 							</Text>
 							{badgeNode}
-							<Text dimColor> {toolName} · </Text>
+							{nameNode}
+							<Text dimColor> · </Text>
 							<Text>{linkedTarget}</Text>
 							<Text dimColor> · {summary}</Text>
 							{diffStat ? (
@@ -1770,7 +1795,8 @@ export function MessageBlock({
 						{toolName ? (
 							<>
 								{badgeNode}
-								<Text dimColor> {toolName} · </Text>
+								{nameNode}
+								<Text dimColor> · </Text>
 							</>
 						) : (
 							<Text> </Text>

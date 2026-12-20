@@ -11,6 +11,8 @@ export interface AuxThreadTranscriptOptions {
 	/** Render width for each message (the floating pane's body width). */
 	columns: number;
 	cwd: string;
+	/** This client's host name, for the tool-name locality style. */
+	localHostName?: string | null;
 	userDisplayName?: string;
 	/** Display name for the aux agent's own assistant turns. */
 	agentName?: string;
@@ -52,6 +54,7 @@ export function buildAuxThreadSources(
 					activitySummary={activity.get(msg.id)}
 					terminalColumns={options.columns}
 					cwd={options.cwd}
+					localHostName={options.localHostName}
 					userDisplayName={options.userDisplayName}
 					agentName={options.agentName}
 				/>

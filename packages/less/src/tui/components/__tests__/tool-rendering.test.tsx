@@ -721,7 +721,7 @@ describe("live tool card chrome (#626)", () => {
 		}
 	});
 
-	it("dims the elapsed counter and tool name like committed chrome", () => {
+	it("dims the elapsed counter and styles the tool name by host locality", () => {
 		const header = formatToolCardHeader({
 			toolName: "boundless_read",
 			startTime: 0,
@@ -729,7 +729,8 @@ describe("live tool card chrome (#626)", () => {
 			frame: 0,
 			now: 3_000,
 		});
-		expect(header).toContain("\u001B[2m3s read\u001B[0m");
+		expect(header).toContain("\u001B[2m3s\u001B[0m");
+		expect(header).toContain("\u001B[1;36mread\u001B[0m");
 	});
 
 	it("formats the streaming input header as one bounded, sanitized row", () => {

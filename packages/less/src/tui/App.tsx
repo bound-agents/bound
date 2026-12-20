@@ -1079,6 +1079,7 @@ export function App({
 				model={modelDisplay}
 				connectionState={connectionState}
 				cwd={cwd}
+				localHostName={hostname}
 				commitHash={commitHash}
 				messages={annotatedMessages}
 				inFlightTools={inFlightTools}

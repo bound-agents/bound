@@ -321,6 +321,11 @@ export interface ChatViewProps {
 	connectionState: ConnectionState;
 	cwd: string;
 	/**
+	 * This client's host name. Tool calls whose satellite target names it render
+	 * their tool name in the local accent; every other target is muted.
+	 */
+	localHostName?: string | null;
+	/**
 	 * Short git SHA of the running build, shown in the session header at the
 	 * top of the transcript. Plumbed from boundless.tsx → App → here.
 	 */
@@ -444,6 +449,7 @@ export function ChatView({
 	model,
 	connectionState,
 	cwd,
+	localHostName = null,
 	commitHash,
 	messages,
 	inFlightTools,
@@ -709,6 +715,7 @@ export function ChatView({
 						auxAgentName={auxAgentName}
 						inlineImageMarkers
 						mediaBaseUrl={mediaBaseUrl}
+						localHostName={localHostName}
 					/>
 				),
 			};
@@ -727,6 +734,7 @@ export function ChatView({
 		transcriptColumns,
 		commitHash,
 		cwd,
+		localHostName,
 		userDisplayName,
 		agentName,
 		auxAgentName,
@@ -756,6 +764,7 @@ export function ChatView({
 						agentName={agentName}
 						auxAgentName={auxAgentName}
 						inlineImageMarkers
+						localHostName={localHostName}
 					/>
 				),
 			});
@@ -793,6 +802,7 @@ export function ChatView({
 						frame,
 						startTime: inputStartTime,
 						terminalColumns: columns,
+						localHost: localHostName,
 					}),
 				render: () => (
 					<StreamingToolInputFields input={input} terminalColumns={transcriptColumns} />
@@ -842,6 +852,7 @@ export function ChatView({
 		transcriptColumns,
 		termRows,
 		cwd,
+		localHostName,
 		userDisplayName,
 		agentName,
 		auxAgentName,
@@ -1695,6 +1706,7 @@ export function ChatView({
 				onClose={closeResultInspector}
 				loadOffload={loadOffload}
 				cwd={cwd}
+				localHostName={localHostName}
 			/>
 		);
 	};
@@ -1725,6 +1737,7 @@ export function ChatView({
 						onClose={closeInspector}
 						baseLines={win.visible.map((line) => line.text)}
 						cwd={cwd}
+						localHostName={localHostName}
 						userDisplayName={userDisplayName ?? undefined}
 					/>
 				) : null}
