@@ -51,6 +51,12 @@ interface RelayCase {
 	args: Record<string, unknown>;
 	/** `satellite.shell` the Windows satellite declares in session:configure. */
 	satelliteShell?: string;
+	/** Tool name the Windows satellite registers, when it differs from `tool`. */
+	satelliteTool?: string;
+	/** The host answers without a `tool:call` frame (legacy `boundless_shell_info`). */
+	synthesized?: boolean;
+	/** Text the model must see in the result; defaults to `result`. */
+	expectSeen?: string[];
 	result: string;
 }
 
@@ -163,6 +169,54 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		expect(satelliteShellOf(sessionDb)).toBe("powershell");
 	}, 20_000);
 
+	// #806 follow-up: a Windows client that predates #806 still registers
+	// boundless_pwsh. A targeted boundless_shell reaches it under that name,
+	// with the same arguments, and its output returns as one tool_result.
+	it("runs boundless_shell on a pre-#806 satellite that registers only boundless_pwsh", async () => {
+		const { ws } = await runRelay(OTHER_THREAD, {
+			tool: "boundless_shell",
+			satelliteTool: "boundless_pwsh",
+			args: { target: "bound@MSI", command: "Get-ChildItem" },
+			satelliteShell: "powershell",
+			result: "Exit code: 0\nstdout:\nWINDOWS-DIR-LISTING\nstderr:\n",
+		});
+		const callFrames = ws.messages.filter((frame) => frame.type === "tool:call");
+		expect(callFrames).toHaveLength(1);
+		expect(callFrames[0]?.tool_name).toBe("boundless_pwsh");
+		expect(callFrames[0]?.arguments).toEqual({ target: "bound@MSI", command: "Get-ChildItem" });
+	}, 20_000);
+
+	// boundless_shell_info against a pre-#806 satellite: the session host
+	// answers from satellite_meta and sends the client nothing.
+	it("answers boundless_shell_info for a pre-#806 satellite from its satellite_meta", async () => {
+		const { sessionDb, ws } = await runRelay(OTHER_THREAD, {
+			tool: "boundless_shell_info",
+			satelliteTool: "boundless_pwsh",
+			args: { target: "bound@MSI" },
+			synthesized: true,
+			expectSeen: ["powershell", "win32", "/src/bound", "predates #806"],
+			result: "",
+		});
+		expect(ws.messages.filter((frame) => frame.type === "tool:call")).toHaveLength(0);
+		const row = sessionDb
+			.query(
+				"SELECT content FROM messages WHERE role = 'tool_result' AND tool_name = ? AND deleted = 0",
+			)
+			.get(CALL) as { content: string };
+		const text = (JSON.parse(row.content) as Array<{ text: string }>).map((b) => b.text).join("");
+		const info = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+		expect(info).toMatchObject({
+			kind: "powershell",
+			os: "win32",
+			cwd: "/src/bound",
+			path: "unknown",
+			version: "unknown",
+			sandbox: { mode: "unknown" },
+		});
+		expect(info.note).toContain("predates #806");
+		expect(text).not.toContain("may have disconnected");
+	}, 20_000);
+
 	function satelliteShellOf(db: Database): unknown {
 		const row = db
 			.query(
@@ -218,7 +272,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 					{
 						type: "function",
 						function: {
-							name: relayCase.tool,
+							name: relayCase.satelliteTool ?? relayCase.tool,
 							description: "satellite tool",
 							parameters: { type: "object", properties: { target: { type: "string" } } },
 						},
@@ -300,10 +354,12 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		const result = await loop.run();
 
 		expect(result.error).toBeUndefined();
-		expect(answered).toEqual(new Set([CALL]));
-		expect(backend.seen[1]).toContain(
+		expect(answered).toEqual(relayCase.synthesized ? new Set() : new Set([CALL]));
+		for (const seen of relayCase.expectSeen ?? [
 			relayCase.result.includes("WINDOWS") ? "WINDOWS-DIR-LISTING" : relayCase.result,
-		);
+		]) {
+			expect(backend.seen[1]).toContain(seen);
+		}
 		expect(backend.seen[1]).not.toContain("did not complete");
 
 		const rowsIn = (db: Database) =>
@@ -340,7 +396,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		}
 		// The satellite received the call for T, not for its own thread.
 		const callFrame = ws.messages.find((frame) => frame.type === "tool:call");
-		expect(callFrame?.thread_id).toBe(THREAD);
+		if (!relayCase.synthesized) expect(callFrame?.thread_id).toBe(THREAD);
 		return { sessionDb, ws };
 	}
 });

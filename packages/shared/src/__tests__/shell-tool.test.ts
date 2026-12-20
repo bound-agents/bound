@@ -2,9 +2,12 @@ import { describe, expect, it } from "bun:test";
 import { isShellDisplayToolName, shellLangForTool } from "../shell-output";
 import {
 	describeRetiredShellTool,
+	isLegacyShellInfoCall,
 	isShellToolName,
+	legacyShellInfoText,
 	legacyShellKind,
 	normalizeShellKind,
+	registeredShellToolFor,
 	SHELL_TOOL_NAME,
 } from "../shell-tool";
 
@@ -43,5 +46,30 @@ describe("shell tool names (#806)", () => {
 	it("names the rename for a call to a retired name", () => {
 		expect(describeRetiredShellTool("boundless_pwsh")).toContain("renamed boundless_shell");
 		expect(describeRetiredShellTool("boundless_read")).toBeUndefined();
+	});
+
+	it("bridges boundless_shell to a pre-#806 client's registered shell name", () => {
+		const legacy = new Set(["boundless_read", "boundless_pwsh"]);
+		expect(registeredShellToolFor("boundless_shell", legacy)).toBe("boundless_pwsh");
+		expect(registeredShellToolFor("boundless_read", legacy)).toBe("boundless_read");
+		expect(registeredShellToolFor("boundless_write", legacy)).toBeUndefined();
+		const current = new Set(["boundless_shell", "boundless_shell_info"]);
+		expect(registeredShellToolFor("boundless_shell", current)).toBe("boundless_shell");
+		expect(isLegacyShellInfoCall("boundless_shell_info", legacy)).toBe(true);
+		expect(isLegacyShellInfoCall("boundless_shell_info", current)).toBe(false);
+		expect(isLegacyShellInfoCall("boundless_shell_info", new Set(["boundless_read"]))).toBe(false);
+	});
+
+	it("builds shell info for a pre-#806 client from its descriptor", () => {
+		const info = JSON.parse(legacyShellInfoText({ shell: "boundless_cmd", os: "win32" }));
+		expect(info).toMatchObject({
+			kind: "cmd",
+			os: "win32",
+			cwd: "unknown",
+			version: "unknown",
+			path: "unknown",
+			sandbox: { mode: "unknown" },
+		});
+		expect(info.note).toContain("predates #806");
 	});
 });

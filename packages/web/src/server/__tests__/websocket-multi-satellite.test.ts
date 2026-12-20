@@ -184,4 +184,48 @@ describe("multiple satellites on one thread (#547)", () => {
 			.get() as { metadata: string } | null;
 		expect(JSON.parse(row?.metadata ?? "{}")).toEqual({ target_host: "beta@laptop" });
 	});
+
+	// #806 follow-up: a local client that predates #806 registers only
+	// boundless_pwsh and is bound to another thread. A targeted boundless_shell
+	// reaches it under that name and persists exactly one result.
+	it("delivers boundless_shell to a legacy-only local satellite under its registered name", async () => {
+		const legacy = attach("win", ["boundless_pwsh"], "t-other");
+		const args = { target: "win@laptop", command: "Get-Location" };
+		expect(
+			handler.registry.getConnectionForTool("t1", "boundless_shell", undefined, "win@laptop"),
+		).toBeDefined();
+		const entryId = enqueueClientToolCall(
+			db,
+			"t1",
+			{ call_id: "c-legacy", tool_name: "boundless_shell", arguments: args },
+			"any",
+		);
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c-legacy",
+			entryId,
+			toolName: "boundless_shell",
+			arguments: args,
+		});
+		const frames = legacy.ws.frames("tool:call");
+		expect(frames).toHaveLength(1);
+		expect(frames[0]).toMatchObject({ tool_name: "boundless_pwsh", arguments: args });
+		handler.message(
+			legacy.sws,
+			JSON.stringify({
+				type: "tool:result",
+				call_id: "c-legacy",
+				thread_id: "t1",
+				content: "C:\\src",
+			}),
+		);
+		await Bun.sleep(20);
+		const rows = db
+			.query(
+				"SELECT content FROM messages WHERE role = 'tool_result' AND tool_name = 'c-legacy' AND deleted = 0",
+			)
+			.all() as Array<{ content: string }>;
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.content).toContain("C:\\\\src");
+	});
 });

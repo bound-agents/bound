@@ -59,9 +59,12 @@ import {
 	formatFileAttachment,
 	getBuildInfo,
 	getTraceExporter,
+	isLegacyShellInfoCall,
 	isSatelliteToolName,
+	legacyShellInfoText,
 	normalizeShellKind,
 	reExportSpans,
+	registeredShellToolFor,
 	resolveClientToolTarget,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
@@ -1082,7 +1085,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		toolName: string,
 		args: Record<string, unknown> | undefined,
 	): boolean {
-		if (!conn.clientTools.has(toolName)) return false;
+		// A pre-#806 client registers a retired shell name; it still serves
+		// `boundless_shell` (and `boundless_shell_info`, answered from its meta).
+		if (registeredShellToolFor(toolName, conn.clientTools) === undefined) return false;
 		const ref = callTargetRef(toolName, args);
 		return ref === undefined || satelliteRefOf(conn) === ref;
 	}
@@ -1253,7 +1258,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			return undefined;
 		}
 		for (const conn of clients.values()) {
-			if (conn.workspaceName === undefined || !conn.clientTools.has(toolName)) continue;
+			if (conn.workspaceName === undefined) continue;
+			if (registeredShellToolFor(toolName, conn.clientTools) === undefined) continue;
 			if (!workspaceRefMatches(ref, conn.workspaceName, hostName)) continue;
 			if (target !== undefined && satelliteRefOf(conn) !== target) continue;
 			if (hasOtherToolBearingSubscriber(conn, threadId)) return undefined;
@@ -1992,11 +1998,43 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		// The carrier was captured while agent-loop.tool-execute was active. This async
 		// listener extracts it explicitly instead of inheriting an unrelated callback context.
 		const carrierContext = call.traceContext ? extractTraceContext(call.traceContext) : undefined;
+		// A pre-#806 client has no `boundless_shell_info`: answer it from the
+		// satellite's descriptor, through the same result path a client reply takes.
+		if (isLegacyShellInfoCall(call.toolName, conn.clientTools)) {
+			dispatchedEntryIds.add(call.entryId);
+			queuedTraceCarriers.delete(call.entryId);
+			if (db) updateClaimedBy(db, call.entryId, conn.connectionId);
+			eventBus.emit("client_tool_call:dispatched", {
+				threadId: call.threadId,
+				callId: call.callId,
+				entryId: call.entryId,
+				connectionId: conn.connectionId,
+			});
+			const text = `[satellite ${satelliteRefOf(conn)}] tool=${call.toolName}\n${legacyShellInfoText(
+				{
+					...conn.satelliteMeta,
+					shell: satelliteMetaOf(conn).shell,
+				},
+			)}`;
+			queueMicrotask(() =>
+				handleToolResult(conn, {
+					type: "tool:result",
+					call_id: call.callId,
+					thread_id: call.threadId,
+					content: text,
+				}),
+			);
+			return true;
+		}
+		// A pre-#806 client gets a `boundless_shell` call under the retired name
+		// it registers, with the same arguments; the result persists under the
+		// call's own id, so the transcript keeps `boundless_shell`.
+		const wireToolName = registeredShellToolFor(call.toolName, conn.clientTools) ?? call.toolName;
 		const toolCallMessage = JSON.stringify({
 			type: "tool:call",
 			call_id: call.callId,
 			thread_id: call.threadId,
-			tool_name: call.toolName,
+			tool_name: wireToolName,
 			arguments: call.arguments,
 			...(call.traceContext ? { trace_context: JSON.stringify(call.traceContext) } : {}),
 		});
@@ -2422,7 +2460,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			const find = (): string | undefined => {
 				for (const [, conn] of clients) {
 					if (!candidates.some((t) => servesThreadTools(conn, t))) continue;
-					if (!conn.clientTools.has(toolName)) continue;
+					if (registeredShellToolFor(toolName, conn.clientTools) === undefined) continue;
 					if (target !== undefined && satelliteRefOf(conn) !== target) continue;
 					return conn.connectionId;
 				}
