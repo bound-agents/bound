@@ -81,8 +81,15 @@ refusing to replace the service binary: <data_dir>\bin\bound.exe runs bound 0.0.
 
 Check `bound --version` in that shell, or change the service's version with
 `bound service upgrade`. `--force` installs the older build anyway and prints a warning naming
-both versions. `bound service upgrade` swaps only the service's binaries; when the `bound` on
-`PATH` is older than what it installed, it prints a warning with the path to update.
+both versions. On Windows, `bound service upgrade` also replaces the `bound.exe`, `boundctl.exe`
+and `boundless.exe` beside the `bound` that ran it and beside the `bound` on `PATH` (for example
+`~\.local\bin`), after the service's own copies pass. A running `boundless.exe` is renamed
+aside to `<name>.<timestamp>.old` and the new file renamed into its place; the next upgrade
+deletes the leftover once nothing runs it. A staged rollout runs as `NT SERVICE\Bound`, which can
+only read `~\.local\bin`, so it leaves those copies as they were and lists them as skipped in the
+rollout outcome; run `bound service upgrade` once from your own terminal to update them. On macOS
+and Linux the upgrade swaps the service's binaries in place; when the `bound` on `PATH` is older
+than what it installed, it prints a warning with the path to update.
 
 ## 2. Check that it is running
 

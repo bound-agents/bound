@@ -138,6 +138,25 @@ describe("readOutcomeFile (#621)", () => {
 			finished_at: "",
 		});
 	});
+
+	it("keeps the replaced and skipped binary lists (#808)", () => {
+		const text = JSON.stringify({
+			version: "0.0.329",
+			ok: true,
+			error: null,
+			finished_at: "t",
+			replaced: ["C:\\data\\bin\\bound.exe", 7],
+			skipped: [{ path: "C:\\u\\boundless.exe", reason: "not writable" }, { path: 1 }],
+		});
+		expect(readOutcomeFile(write(text))).toEqual({
+			version: "0.0.329",
+			ok: true,
+			error: null,
+			finished_at: "t",
+			replaced: ["C:\\data\\bin\\bound.exe"],
+			skipped: [{ path: "C:\\u\\boundless.exe", reason: "not writable" }],
+		});
+	});
 });
 
 describe("reconciler with a malformed outcome (#621)", () => {

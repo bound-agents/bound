@@ -206,6 +206,13 @@ async function reconcileRolloutPass(
 		if (target === null || !versionsMatch(outcome.version, target.version)) {
 			deps.clearOutcome();
 		} else if (outcome.ok && upgraded) {
+			if (outcome.replaced !== undefined || outcome.skipped !== undefined) {
+				deps.log?.("[rollout] Upgrade replaced binaries", {
+					version: target.version,
+					replaced: outcome.replaced ?? [],
+					skipped: outcome.skipped ?? [],
+				});
+			}
 			const tick = statusUpgradedTo(own, target)
 				? ({ action: "upgraded" } as const)
 				: recordUpgraded(deps, target, effectiveHalt);
@@ -406,11 +413,22 @@ export function readOutcomeFile(
 	if (typeof raw.version !== "string" || typeof raw.ok !== "boolean") {
 		return malformed("missing string `version` or boolean `ok`");
 	}
+	const replaced = Array.isArray(raw.replaced)
+		? raw.replaced.filter((p): p is string => typeof p === "string")
+		: undefined;
+	const skipped = Array.isArray(raw.skipped)
+		? raw.skipped.filter(
+				(s): s is { path: string; reason: string } =>
+					typeof s?.path === "string" && typeof s.reason === "string",
+			)
+		: undefined;
 	return {
 		version: raw.version,
 		ok: raw.ok,
 		error: typeof raw.error === "string" ? raw.error : null,
 		finished_at: typeof raw.finished_at === "string" ? raw.finished_at : "",
+		...(replaced ? { replaced } : {}),
+		...(skipped ? { skipped } : {}),
 	};
 }
 

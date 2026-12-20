@@ -39,7 +39,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
@@ -180,6 +180,8 @@ export interface ServiceUpgradeDeps {
 	findPathBinary: () => string | null;
 	/** What `binary --version` reports, or null when it cannot tell (#776). */
 	binaryVersion: (binary: string) => Promise<BinaryVersion | null>;
+	/** File operations for replacing the operator's Windows copies (#808); injectable to simulate a locked image. */
+	win32Fs: Win32FsOps;
 }
 
 /** What `binary --version` reports, or null when it is missing or not a bound binary (#776). */
@@ -324,6 +326,7 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		requestReexec: (paths) => writeFileSync(supervisorReexecFile(paths.dataDir), ""),
 		findPathBinary: () => Bun.which("bound"),
 		binaryVersion: probeBinaryVersion,
+		win32Fs: defaultWin32FsOps,
 		...overrides,
 	};
 }
@@ -1108,6 +1111,16 @@ export interface UpgradeOutcome {
 	ok: boolean;
 	error: string | null;
 	finished_at: string;
+	/** Every binary the upgrade replaced and kept (#808); empty after a rollback. */
+	replaced?: string[];
+	/** Installed copies the upgrade left as they were, and why (#808). */
+	skipped?: Array<{ path: string; reason: string }>;
+}
+
+/** Which binaries an upgrade replaced and which installed copies it left alone (#808). */
+interface UpgradeReport {
+	replaced: string[];
+	skipped: Array<{ path: string; reason: string }>;
 }
 
 /**
@@ -1119,25 +1132,32 @@ export async function runServiceUpgrade(
 	args: ServiceUpgradeArgs & { readonly outcomeFile?: string },
 	overrides: Partial<ServiceUpgradeDeps> = {},
 ): Promise<number> {
-	if (args.outcomeFile === undefined) return runUpgradeSteps(args, overrides);
+	const report: UpgradeReport = { replaced: [], skipped: [] };
+	if (args.outcomeFile === undefined) return runUpgradeSteps(args, overrides, report);
 	const io = overrides.io ?? defaultCliIO();
 	const errors: string[] = [];
-	const code = await runUpgradeSteps(args, {
-		...overrides,
-		io: {
-			...io,
-			log: (message: string) => io.log(message),
-			error: (message: string) => {
-				errors.push(message);
-				io.error(message);
+	const code = await runUpgradeSteps(
+		args,
+		{
+			...overrides,
+			io: {
+				...io,
+				log: (message: string) => io.log(message),
+				error: (message: string) => {
+					errors.push(message);
+					io.error(message);
+				},
 			},
 		},
-	});
+		report,
+	);
 	const outcome: UpgradeOutcome = {
 		version: args.version,
 		ok: code === 0,
 		error: code === 0 ? null : errors.join("\n") || `upgrade exited ${code}`,
 		finished_at: new Date().toISOString(),
+		replaced: report.replaced,
+		skipped: report.skipped,
 	};
 	try {
 		writeFileSync(args.outcomeFile, `${JSON.stringify(outcome)}\n`);
@@ -1295,6 +1315,7 @@ export function readinessTimeoutWarning(
 async function runUpgradeSteps(
 	args: ServiceUpgradeArgs,
 	overrides: Partial<ServiceUpgradeDeps>,
+	report: UpgradeReport,
 ): Promise<number> {
 	const deps = resolveDeps(overrides);
 	const fail = (message: string) => {
@@ -1380,6 +1401,7 @@ async function runUpgradeSteps(
 		return fail(swapped.error);
 	}
 	deps.io.log(`Installed ${label}; previous binaries kept as *.prev.`);
+	report.replaced.push(...slots.map((slot) => slot.dest));
 
 	let failure: string | null;
 	const forward = { reexecRequested: false };
@@ -1399,6 +1421,7 @@ async function runUpgradeSteps(
 				`Removed ${pruned.files.length} stale upgrade files (${pruned.bytes} bytes) from ${binDir}.`,
 			);
 		}
+		refreshOperatorCopies(deps, paths, slots, binaries, report);
 		deps.io.log(`Upgrade to ${label} complete.`);
 		await warnStalePathBinary(deps, paths);
 		return 0;
@@ -1406,6 +1429,7 @@ async function runUpgradeSteps(
 
 	deps.io.error(`upgrade failed after the swap: ${failure}; rolling back`);
 	const restored = restore(slots, deps.platform);
+	report.replaced.length = 0;
 	if (!restored.ok) {
 		deps.io.error(`rollback failed: ${restored.error}`);
 		return 1;
@@ -1492,6 +1516,134 @@ async function stageAndPreflight(
 		return await preflight(deps, paths, nextPath(paths.execPath));
 	} catch (error) {
 		return err(`preflight of the new binary could not run: ${errorMessage(error)}`);
+	}
+}
+
+/**
+ * On Windows the service runs its own copies in `<data_dir>\bin` (#665), so
+ * the `bound.exe`, `boundctl.exe` and `boundless.exe` the operator runs (in the
+ * invoking binary's directory and beside the `bound` on PATH, e.g.
+ * `~\.local\bin`) are separate files the swap never touches (#808). After a
+ * verified upgrade each one present there is replaced from the same verified
+ * bytes, one file at a time: staged as `.next`, the old file renamed aside to
+ * `<name>.<ts>.old` (Windows lets a running image be renamed, not overwritten),
+ * then `.next` renamed into place. A directory this process cannot write (a
+ * rollout runs as NT SERVICE\Bound, which only reads `~\.local\bin`) is
+ * skipped and reported.
+ */
+function refreshOperatorCopies(
+	deps: ServiceUpgradeDeps,
+	paths: ServicePaths,
+	slots: readonly UpgradeSlot[],
+	binaries: readonly Uint8Array[],
+	report: UpgradeReport,
+): void {
+	if (deps.platform !== "win32") return;
+	const serviceDir = dirname(paths.execPath);
+	const dirs: string[] = [];
+	const add = (binary: string | null) => {
+		if (binary === null) return;
+		const dir = dirname(binary);
+		if (sameWin32Path(dir, serviceDir) || dirs.some((d) => sameWin32Path(d, dir))) return;
+		dirs.push(dir);
+	};
+	add(deps.execPath);
+	try {
+		add(deps.findPathBinary());
+	} catch {
+		// No PATH lookup: the invoking binary's directory still gets refreshed.
+	}
+	const before = { replaced: report.replaced.length, skipped: report.skipped.length };
+	for (const dir of dirs) refreshInstallDir(deps, dir, slots, binaries, report);
+	const replaced = report.replaced.slice(before.replaced);
+	const skipped = report.skipped.slice(before.skipped);
+	if (replaced.length > 0) deps.io.log(`Also replaced ${replaced.join(", ")}.`);
+	for (const skip of skipped) {
+		deps.io.log(
+			`warning: left ${skip.path} as it was: ${skip.reason}. Update it with the install script, or run \`bound service upgrade\` from an account that can write it.`,
+		);
+	}
+}
+
+function refreshInstallDir(
+	deps: ServiceUpgradeDeps,
+	dir: string,
+	slots: readonly UpgradeSlot[],
+	binaries: readonly Uint8Array[],
+	report: UpgradeReport,
+): void {
+	const installed = UPGRADE_BINARIES.map((name) => join(dir, `${name}.exe`)).filter((path) =>
+		deps.win32Fs.existsSync(path),
+	);
+	if (installed.length === 0) return;
+	const unwritable = deps.probeWritable(dir);
+	if (unwritable === null) sweepOperatorSetAside(dir, deps.win32Fs);
+	for (const dest of installed) {
+		if (unwritable !== null) {
+			report.skipped.push({
+				path: dest,
+				reason: `${dir} is not writable by this process (${unwritable})`,
+			});
+			continue;
+		}
+		const index = slots.findIndex((slot) => sameWin32Path(basename(slot.dest), basename(dest)));
+		if (index < 0) {
+			report.skipped.push({
+				path: dest,
+				reason: `the service install has no ${basename(dest)}, so this upgrade fetched none`,
+			});
+			continue;
+		}
+		try {
+			replaceAside(dest, binaries[index] as Uint8Array, deps.win32Fs);
+			report.replaced.push(dest);
+		} catch (error) {
+			report.skipped.push({ path: dest, reason: `replacing it failed: ${errorMessage(error)}` });
+		}
+	}
+}
+
+/** Best-effort removal of earlier runs' `<name>.exe.<ts>.old` files; other tools' files are left alone. */
+function sweepOperatorSetAside(dir: string, fsOps: Win32FsOps): void {
+	const old = new RegExp(`^(?:${UPGRADE_BINARIES.join("|")})\\.exe\\.\\d+\\.old$`, "i");
+	let names: string[];
+	try {
+		names = fsOps.readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!old.test(name)) continue;
+		try {
+			fsOps.rmSync(join(dir, name), { force: true });
+		} catch {
+			// Still mapped by a running process; a later upgrade sweeps it.
+		}
+	}
+}
+
+/** Stages `bytes` as `<dest>.next`, renames `dest` aside, and renames `.next` into place. */
+function replaceAside(dest: string, bytes: Uint8Array, fsOps: Win32FsOps): void {
+	const next = nextPath(dest);
+	fsOps.rmSync(next, { force: true });
+	writeFileSync(next, bytes);
+	const aside = `${dest}.${fsOps.now()}.old`;
+	try {
+		fsOps.renameSync(dest, aside);
+	} catch (error) {
+		fsOps.rmSync(next, { force: true });
+		throw error;
+	}
+	try {
+		fsOps.renameSync(next, dest);
+	} catch (error) {
+		fsOps.renameSync(aside, dest);
+		throw error;
+	}
+	try {
+		fsOps.rmSync(aside, { force: true });
+	} catch {
+		// Still mapped by a running process; a later upgrade's cleanup removes it.
 	}
 }
 

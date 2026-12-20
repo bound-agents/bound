@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -1367,24 +1368,35 @@ describe("runServiceUpgrade on Windows", () => {
 			expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
 	});
 
-	it("upgrades the service-owned copy the supervisor runs, not the invoking binary (#665)", async () => {
+	/** The #665 layout: the service runs `<data_dir>\bin`, the operator's copies sit in binDir. */
+	function setupServiceCopy(): string {
 		setupWindows();
 		const serviceBin = join(dataDir, "bin");
 		mkdirSync(serviceBin, { recursive: true });
 		const copy = join(serviceBin, "bound.exe");
-		writeFileSync(copy, "old-bound");
-		writeFileSync(join(serviceBin, "boundless.exe"), "old-boundless");
+		for (const name of ["bound", "boundctl", "boundless"])
+			writeFileSync(join(serviceBin, `${name}.exe`), `old-${name}`);
 		writeSupervisorState(stateFile, state({ binary: copy }));
-		const probed: string[] = [];
+		return copy;
+	}
+	const copyRestart = (copy: string): ServiceUpgradeDeps["restart"] => {
 		const restart = respawningRestart();
+		return async (p, t) => {
+			const c = await restart(p, t);
+			writeSupervisorState(stateFile, { ...state({ binary: copy }), childPid: NEW_CHILD });
+			return c;
+		};
+	};
+
+	it("upgrades the service-owned copy the supervisor runs, then the operator's copies (#665, #808)", async () => {
+		const copy = setupServiceCopy();
+		const serviceBin = join(dataDir, "bin");
+		const probed: string[] = [];
+		const outcomeFile = join(root, "outcome.json");
 		const code = await runServiceUpgrade(
-			args(),
+			{ ...args(), outcomeFile },
 			winDeps({
-				restart: async (p, t) => {
-					const c = await restart(p, t);
-					writeSupervisorState(stateFile, { ...state({ binary: copy }), childPid: NEW_CHILD });
-					return c;
-				},
+				restart: copyRestart(copy),
 				probeWritable: (dir) => {
 					probed.push(dir);
 					return null;
@@ -1393,14 +1405,105 @@ describe("runServiceUpgrade on Windows", () => {
 		);
 		expect(errors).toEqual([]);
 		expect(code).toBe(0);
-		expect(probed).toEqual([serviceBin]);
-		expect(read(copy)).toBe("new-bound");
-		expect(read(join(serviceBin, "boundless.exe"))).toBe("new-boundless");
+		expect(probed).toEqual([serviceBin, binDir]);
+		for (const name of ["bound", "boundctl", "boundless"]) {
+			expect(read(join(serviceBin, `${name}.exe`))).toBe(`new-${name}`);
+			expect(read(join(binDir, `${name}.exe`))).toBe(`new-${name}`);
+		}
 		expect(read(`${copy}.prev`)).toBe("old-bound");
-		// The invoking binary's directory (e.g. ~\.local\bin) is left alone.
+		expect(readdirSync(binDir).filter((f) => /\.(next|old)$/.test(f))).toEqual([]);
+		const outcome = JSON.parse(read(outcomeFile)) as { replaced: string[]; skipped: unknown[] };
+		expect(outcome.replaced).toEqual([
+			...["bound", "boundctl", "boundless"].map((n) => join(serviceBin, `${n}.exe`)),
+			...["bound", "boundctl", "boundless"].map((n) => join(binDir, `${n}.exe`)),
+		]);
+		expect(outcome.skipped).toEqual([]);
+		expect(logs.join("\n")).toContain(`Also replaced ${join(binDir, "bound.exe")}`);
+	});
+
+	it("replaces the copies beside the PATH bound when another binary ran the upgrade (#808)", async () => {
+		const copy = setupServiceCopy();
+		const pathBin = join(root, "path-bin");
+		mkdirSync(pathBin);
+		for (const name of ["bound", "boundctl", "boundless"])
+			writeFileSync(join(pathBin, `${name}.exe`), `stale-${name}`);
+		const code = await runServiceUpgrade(
+			args(),
+			winDeps({
+				// A rollout runs the service's own copy.
+				execPath: copy,
+				restart: copyRestart(copy),
+				findPathBinary: () => join(pathBin, "bound.exe"),
+			}),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		for (const name of ["bound", "boundctl", "boundless"])
+			expect(read(join(pathBin, `${name}.exe`))).toBe(`new-${name}`);
+	});
+
+	it("renames a locked running boundless.exe aside, then replaces it (#808)", async () => {
+		const copy = setupServiceCopy();
+		const lockedOld = /boundless\.exe\.\d+\.old$/;
+		const renames: [string, string][] = [];
+		const win32Fs: Win32FsOps = {
+			rmSync: (path, options) => {
+				// The running boundless still maps its image: delete fails, rename works.
+				if (lockedOld.test(path) || path === join(binDir, "boundless.exe")) {
+					throw Object.assign(new Error(`EPERM: ${path}`), { code: "EPERM" });
+				}
+				rmSync(path, options);
+			},
+			renameSync: (from, to) => {
+				renames.push([from, to]);
+				renameSync(from, to);
+			},
+			existsSync,
+			readdirSync: (dir) => readdirSync(dir),
+			now: () => 77,
+		};
+		const outcomeFile = join(root, "outcome.json");
+		const code = await runServiceUpgrade(
+			{ ...args(), outcomeFile },
+			winDeps({ restart: copyRestart(copy), win32Fs }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		const live = join(binDir, "boundless.exe");
+		expect(renames).toContainEqual([live, `${live}.77.old`]);
+		expect(renames).toContainEqual([`${live}.next`, live]);
+		expect(read(live)).toBe("new-boundless");
+		// The set-aside image stays until the process holding it exits.
+		expect(read(`${live}.77.old`)).toBe("old-boundless");
+		const outcome = JSON.parse(read(outcomeFile)) as { replaced: string[] };
+		expect(outcome.replaced).toContain(live);
+	});
+
+	it("reports operator copies it cannot write instead of failing the upgrade (#808)", async () => {
+		const copy = setupServiceCopy();
+		const outcomeFile = join(root, "outcome.json");
+		const code = await runServiceUpgrade(
+			{ ...args(), outcomeFile },
+			winDeps({
+				restart: copyRestart(copy),
+				probeWritable: (dir) => (dir === binDir ? "EPERM: operation not permitted" : null),
+			}),
+		);
+		expect(code).toBe(0);
 		for (const name of ["bound", "boundctl", "boundless"])
 			expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
-		expect(existsSync(join(serviceBin, "boundctl.exe"))).toBe(false);
+		const outcome = JSON.parse(read(outcomeFile)) as {
+			ok: boolean;
+			replaced: string[];
+			skipped: Array<{ path: string; reason: string }>;
+		};
+		expect(outcome.ok).toBe(true);
+		expect(outcome.replaced).toHaveLength(3);
+		expect(outcome.skipped.map((s) => s.path)).toEqual(
+			["bound", "boundctl", "boundless"].map((n) => join(binDir, `${n}.exe`)),
+		);
+		expect(outcome.skipped[0]?.reason).toContain("not writable");
+		expect(logs.join("\n")).toContain(`warning: left ${join(binDir, "bound.exe")} as it was`);
 	});
 });
 

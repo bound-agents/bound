@@ -220,7 +220,7 @@ Notes on `upgrade`:
 | `--sha256sums-url URL` | none | `SHA256SUMS` location for `--artifact-url-template` |
 | `--sha256sums-sig-url URL` | none | Detached ML-DSA-87 signature over the exact `SHA256SUMS` bytes, raw or base64. Needs `--signing-public-key`. |
 | `--signing-public-key KEY` | none | Base64 SPKI ML-DSA-87 public key. A signature that does not verify fails the upgrade before any digest is trusted. |
-| `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at }` as JSON when the upgrade ends. The staged rollout uses it. |
+| `--outcome-file PATH` | none | Write `{ version, ok, error, finished_at, replaced, skipped }` as JSON when the upgrade ends: `replaced` lists every binary it replaced, `skipped` the installed copies it left alone and why. The staged rollout uses it. |
 | `--local PATH` | none | Install from a local build instead of a release: a directory such as `dist/` holding `bound` and the installed siblings, or one `bound` binary. Skips the GitHub lookup, the download, and `SHA256SUMS`. Cannot be combined with `--artifact-url-template` or `--sha256sums-sig-url`. See [Upgrade from a local build](/bound/operations/run-as-service/#upgrade-from-a-local-build). |
 
 - It requires the compiled `bound` binary and a running supervised service for that binary.
