@@ -147,7 +147,9 @@ describe("durable intake producer→consumer handoff", () => {
 
 		// ── CONSUMER: the scheduler folds the produced row into the wakeup.
 		const task = makeEventTask(threadId);
-		const wakeup = buildEventWakeupContent(db, task, siteId);
+		const wakeup = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// The folded content carries the producer's payload body.
 		expect(wakeup.content).toContain("Body of the handoff post");
@@ -167,7 +169,9 @@ describe("durable intake producer→consumer handoff", () => {
 		expect(getDurableWork(db, produced[0].id)?.claim_state).toBe("consumed");
 
 		// ── SECOND FOLD: a consumed row no longer folds; nothing to hand off.
-		const second = buildEventWakeupContent(db, task, siteId);
+		const second = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 		expect(second.content).not.toContain("Body of the handoff post");
 		expect(second.durableClaims).toEqual([]);
 		expect(second.content).toBe(task.payload ?? "Execute scheduled task.");

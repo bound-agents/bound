@@ -112,19 +112,25 @@ describe("buildEventWakeupContent", () => {
 
 	test("returns default fallback when task has no thread_id", () => {
 		const task = makeTask({ thread_id: null });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 		expect(result.content).toBe("Execute scheduled task.");
 	});
 
 	test("returns task.payload when task has no inbox entries", () => {
 		const task = makeTask({ payload: "Standing instruction" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 		expect(result.content).toBe("Standing instruction");
 	});
 
 	test("returns default fallback when task has no payload and no inbox entries", () => {
 		const task = makeTask({ payload: null });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 		expect(result.content).toBe("Execute scheduled task.");
 	});
 
@@ -140,7 +146,9 @@ describe("buildEventWakeupContent", () => {
 		const inboxId = insertEnvelope(threadId, envelopeJson, "2026-05-18T21:02:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// The agent must see the trigger spec + delivery info + body. Body
 		// is a JSON string nested inside the envelope JSON, so its quotes
@@ -162,7 +170,9 @@ describe("buildEventWakeupContent", () => {
 		const id3 = insertEnvelope(threadId, "envelope-C", "2026-05-18T21:02:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("envelope-A");
 		expect(result.content).toContain("envelope-B");
@@ -180,7 +190,9 @@ describe("buildEventWakeupContent", () => {
 		const newId = insertEnvelope(threadId, "fresh-envelope", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("fresh-envelope");
 		expect(result.content).not.toContain("stale-envelope");
@@ -194,7 +206,9 @@ describe("buildEventWakeupContent", () => {
 		const myId = insertEnvelope(myThreadId, "my-envelope", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: myThreadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("my-envelope");
 		expect(result.content).not.toContain("wrong-thread-envelope");
@@ -206,7 +220,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "shouldnt-show", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ type: "cron", thread_id: threadId, payload: "cron payload" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toBe("cron payload");
 		expect(result.durableClaims).toEqual([]);
@@ -217,7 +233,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "envelope-body", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId, payload: "Standing context" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("envelope-body");
 		expect(result.content).toContain("Standing context");
@@ -229,7 +247,9 @@ describe("buildEventWakeupContent", () => {
 		const id2 = insertEnvelope(threadId, "body-two", "2026-05-18T21:01:00Z");
 
 		const task = makeTask({ thread_id: threadId, trigger_spec: "connector:github" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// Parent envelope carries the trigger + event count.
 		expect(result.content).toContain('<connector-events trigger="connector:github" count="2">');
@@ -255,7 +275,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "solo-body", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId, trigger_spec: "connector:stripe" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain('<connector-events trigger="connector:stripe" count="1">');
 		expect(result.content).toMatch(/<event index="1" received="2026-05-18T21:00:00Z"/);
@@ -268,7 +290,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "body", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId, trigger_spec: 'weird"&<spec>' });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// The raw, unescaped trigger must never reach the attribute.
 		expect(result.content).not.toContain('trigger="weird"&<spec>"');
@@ -283,7 +307,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "envelope-body", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId, payload: "Standing context" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("Standing context");
 		// Standing payload sits after the closed envelope, not nested in it.
@@ -302,7 +328,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "real-webhook-payload", "2026-05-18T21:00:00Z", "webhook_intake");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("real-webhook-payload");
 		expect(result.content).not.toContain("platform-mcp-payload");
@@ -335,7 +363,9 @@ describe("buildEventWakeupContent", () => {
 			// The bare static payload that used to be all the model saw.
 			payload: JSON.stringify({ handle_id: "9380eb6c", server_name: "discord" }),
 		});
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// The triggering message is now in the wakeup itself.
 		expect(result.content).toContain("testing receive");
@@ -361,7 +391,9 @@ describe("buildEventWakeupContent", () => {
 		);
 
 		const task = makeTask({ thread_id: threadId, trigger_spec: "connector:event:h1" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("connector-body");
 		expect(result.content).toContain("webhook-body");
@@ -388,7 +420,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, envelope, "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		// The double-escaped form must NOT survive into the wakeup.
 		expect(result.content).not.toContain('\\"action\\"');
@@ -410,7 +444,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, envelope, "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("name=foo&value=bar");
 	});
@@ -420,7 +456,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "not json at all", "2026-05-18T21:00:00Z");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("not json at all");
 	});
@@ -433,7 +471,9 @@ describe("buildEventWakeupContent", () => {
 		insertEnvelope(threadId, "durable-newest", "2026-08-31T00:02:00Z", "webhook_intake");
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("durable-oldest");
 		expect(result.content).toContain("durable-middle");
@@ -463,7 +503,9 @@ describe("buildEventWakeupContent", () => {
 		);
 
 		const task = makeTask({ thread_id: threadId, trigger_spec: "rss:example" });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content).toContain("durable-only-body");
 		expect(result.content).toContain('<connector-events trigger="rss:example" count="1">');
@@ -492,7 +534,9 @@ describe("buildEventWakeupContent", () => {
 		]);
 
 		const task = makeTask({ thread_id: threadId });
-		const result = buildEventWakeupContent(db, task, siteId);
+		const result = buildEventWakeupContent(db, task, siteId, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 
 		expect(result.content.indexOf("durable-fallback")).toBeLessThan(
 			result.content.indexOf("durable-late"),
@@ -529,7 +573,9 @@ describe("buildEventWakeupContent", () => {
 				"connector_intake",
 			);
 
-			const result = buildEventWakeupContent(db, task, siteId);
+			const result = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			expect(result.images).toEqual([
 				{
 					type: "image",
@@ -561,7 +607,9 @@ describe("buildEventWakeupContent", () => {
 				"2026-01-01T00:00:00.000Z",
 				"connector_intake",
 			);
-			const result = buildEventWakeupContent(db, task, siteId);
+			const result = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			const attrs = taskWakeupAttributes(task, "2026-01-01T00:00:01.000Z");
 			const content = buildTaskWakeupContent(attrs, result.content, result.images);
 			const blocks = JSON.parse(content) as Array<Record<string, unknown>>;
@@ -598,7 +646,9 @@ describe("buildEventWakeupContent", () => {
 				"connector_intake",
 			);
 
-			const result = buildEventWakeupContent(db, task, siteId);
+			const result = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			expect(result.content).not.toContain(PNG_B64);
 			expect(result.images.length).toBe(1);
 			const block = result.images[0] as {
@@ -622,7 +672,9 @@ describe("buildEventWakeupContent", () => {
 				"2026-01-01T00:00:00.000Z",
 				"connector_intake",
 			);
-			const result = buildEventWakeupContent(db, task, siteId);
+			const result = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			expect(result.images).toEqual([]);
 			expect(result.content).toContain('"content":"hi"');
 		});

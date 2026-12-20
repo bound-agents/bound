@@ -14,6 +14,16 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 */
 	frozenSessionPrompt?: string;
 	/**
+	 * #748: an event firing's intake fold, deferred to the loop. The loop calls
+	 * `fold` once, after it has assembled the rest of the turn, with the tokens
+	 * that remain under the turn's truncation target. The scheduler's closure
+	 * claims the intake rows that fit, persists the `<task-wakeup>` row, and
+	 * acknowledges the claims; rows that do not fit stay pending. A loop that
+	 * never assembles a frame (model resolution failed) never folds, so the
+	 * firing fails with every row still pending.
+	 */
+	eventWakeup?: { fold(budgetTokens: number): { folded: number } };
+	/**
 	 * Per-invocation reasoning effort (aux `invoke` `effort`). Highest runtime
 	 * precedence; validated against `REASONING_EFFORT_LEVELS` at the tool
 	 * boundary. Forwarded on a relay payload; the executing host applies the

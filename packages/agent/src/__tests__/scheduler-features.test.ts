@@ -105,13 +105,18 @@ describe("Scheduler features", () => {
 	function makeAgentLoopFactory(
 		result?: AgentLoopResult,
 	): (config: AgentLoopConfig) => { run: () => Promise<AgentLoopResult> } {
-		return () => ({
-			run: async () =>
-				result ?? {
-					messagesCreated: 1,
-					toolCallsMade: 0,
-					filesChanged: 0,
-				},
+		// Stands in for the loop: folds any event wakeup with unbounded room (#748).
+		return (config) => ({
+			run: async () => {
+				config.eventWakeup?.fold(Number.POSITIVE_INFINITY);
+				return (
+					result ?? {
+						messagesCreated: 1,
+						toolCallsMade: 0,
+						filesChanged: 0,
+					}
+				);
+			},
 		});
 	}
 
@@ -2349,9 +2354,10 @@ describe("Scheduler features", () => {
 			});
 
 			let loopRuns = 0;
-			const factory = () => ({
+			const factory = (config: AgentLoopConfig) => ({
 				run: async (): Promise<AgentLoopResult> => {
 					loopRuns++;
+					config.eventWakeup?.fold(Number.POSITIVE_INFINITY);
 					return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
 				},
 			});
@@ -2691,7 +2697,9 @@ describe("Scheduler features", () => {
 			// failure), then running boot recovery.
 			const { buildEventWakeupContent } = await import("../event-payload");
 			const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
-			const folded = buildEventWakeupContent(db, task, siteId);
+			const folded = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			expect(folded.durableClaims.map((c) => c.id)).toEqual([durableId]);
 			// Row is now processing (claimed) but NOT consumed — persistence failed
 			// before ack, so the scheduler never called acknowledgeDurableWork.
@@ -2702,7 +2710,9 @@ describe("Scheduler features", () => {
 			expect(getDurableWork(db, durableId)?.claim_state).toBe("pending");
 
 			// A re-fold now succeeds and re-claims the row.
-			const refold = buildEventWakeupContent(db, task, siteId);
+			const refold = buildEventWakeupContent(db, task, siteId, {
+				budgetTokens: Number.POSITIVE_INFINITY,
+			});
 			expect(refold.durableClaims.map((c) => c.id)).toEqual([durableId]);
 			expect(refold.content).toContain("durable-crash-body");
 			expect(getDurableWork(db, durableId)?.claim_state).toBe("processing");

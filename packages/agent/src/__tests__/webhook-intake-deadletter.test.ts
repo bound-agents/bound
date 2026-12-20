@@ -6,6 +6,7 @@ import { registerConnectorEventDelivery } from "@bound/platforms";
 import { TypedEventEmitter } from "@bound/shared";
 import { getPendingAdvisories } from "../advisories";
 import { Scheduler } from "../scheduler";
+import type { AgentLoopConfig } from "../types";
 import { reconcileStaleWebhookIntake } from "../webhook-intake-reconciler";
 import { ownFixtureTasksAsSystem } from "./helpers";
 
@@ -188,10 +189,11 @@ it("routes repeated stale re-emissions through scheduler CAS into one durable wa
 			},
 			optionalConfig: {},
 		} as any,
-		() =>
+		(config: AgentLoopConfig) =>
 			({
 				run: async () => {
 					runs++;
+					config.eventWakeup?.fold(Number.POSITIVE_INFINITY);
 					await runReleased;
 					return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
 				},

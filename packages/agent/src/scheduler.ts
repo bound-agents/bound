@@ -24,7 +24,6 @@ import {
 	updateRowIf,
 	withTx,
 } from "@bound/core";
-import type { ContentBlock } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import type { Task } from "@bound/shared";
 import {
@@ -41,7 +40,7 @@ import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { createAdvisory } from "./advisories";
 import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
-import { buildEventWakeupContent } from "./event-payload";
+import { foldEventWakeup } from "./event-payload";
 import { reportFriction } from "./friction";
 import { buildHeartbeatContext } from "./heartbeat-context";
 import {
@@ -2085,28 +2084,23 @@ export class Scheduler {
 					this.runningTasks.delete(task.id);
 					return;
 				}
-				let taskContent: string;
-				let taskImages: ContentBlock[] = [];
-				let durableClaimsToAck: { id: string; token: string }[] = [];
-				if (task.type === "heartbeat") {
-					taskContent = buildHeartbeatContext(this.ctx.db, task.last_run_at, {
-						siteId: this.ctx.siteId,
-						logger: this.ctx.logger,
-					});
-				} else if (task.type === "consolidation") {
-					taskContent = buildConsolidationContext(this.ctx.db);
-				} else if (task.type === "event") {
-					// Event tasks carry their dynamic payload in durable intake rows keyed
-					// by thread_id. The helper claims the rows it folds; the claims are
-					// acknowledged after the wakeup triple persists (below).
-					const eventResult = buildEventWakeupContent(this.ctx.db, task, this.ctx.siteId);
+				const wakeupAttrs = taskWakeupAttributes(task, taskNow);
+				// #748: an event wakeup is folded by the agent loop, not here. The
+				// loop assembles the rest of the turn first and folds only the intake
+				// that fits in the room left; rows past it stay pending and the
+				// completion reset re-arms for them.
+				let eventWakeup: AgentLoopConfig["eventWakeup"];
+				if (task.type === "event") {
 					// `next_run_at` on an event task is the mid-run re-arm path. Intake
 					// rows are local-only, but the re-armed task row syncs; a peer can
 					// therefore claim this firing without the rows that caused it. Do not
-					// persist a synthetic wakeup or invoke the loop without locally
-					// foldable intake. Resetting returns the listener to pending; the host
-					// holding the rows consumes them on its own re-arm.
-					if ((task.run_count ?? 0) > 0 && eventResult.durableClaims.length === 0) {
+					// invoke the loop without locally foldable intake. Resetting returns
+					// the listener to pending; the host holding the rows consumes them on
+					// its own re-arm.
+					if (
+						(task.run_count ?? 0) > 0 &&
+						countPendingIntakeDurableWork(this.ctx.db, threadId) === 0
+					) {
 						this.ctx.logger.info(
 							"[scheduler] Skipping re-armed event task with no local inbox payload",
 							{
@@ -2118,51 +2112,60 @@ export class Scheduler {
 						this.runningTasks.delete(task.id);
 						return;
 					}
-					taskContent = eventResult.content;
-					taskImages = eventResult.images;
-					durableClaimsToAck = eventResult.durableClaims;
+					const db = this.ctx.db;
+					const siteId = this.ctx.siteId;
+					const foldThreadId = threadId;
+					eventWakeup = {
+						fold: (budgetTokens: number) => {
+							const folded = foldEventWakeup(db, task, siteId, {
+								messageId: wakeupMessageId,
+								threadId: foldThreadId,
+								attrs: wakeupAttrs,
+								createdAt: taskNow,
+								budgetTokens,
+							});
+							return { folded: folded.durableClaims.length };
+						},
+					};
 				} else {
-					taskContent = task.payload ?? "Execute scheduled task.";
-				}
+					let taskContent: string;
+					if (task.type === "heartbeat") {
+						taskContent = buildHeartbeatContext(this.ctx.db, task.last_run_at, {
+							siteId: this.ctx.siteId,
+							logger: this.ctx.logger,
+						});
+					} else if (task.type === "consolidation") {
+						taskContent = buildConsolidationContext(this.ctx.db);
+					} else {
+						taskContent = task.payload ?? "Execute scheduled task.";
+					}
 
-				// One developer row per firing: <task-wakeup> run identity + payload,
-				// scheduler provenance in metadata. #506 connector image attachments
-				// ride as file_ref image blocks next to the text (Stage 5b hydrates
-				// them); plain text otherwise.
-				const wakeupAttrs = taskWakeupAttributes(task, taskNow);
-				insertRow(
-					this.ctx.db,
-					"messages",
-					{
-						id: wakeupMessageId,
-						thread_id: threadId,
-						role: "developer",
-						content: buildTaskWakeupContent(wakeupAttrs, taskContent, taskImages),
-						model_id: null,
-						tool_name: null,
-						created_at: taskNow,
-						modified_at: taskNow,
-						host_origin: this.ctx.siteId,
-						deleted: 0,
-						exit_code: null,
-						metadata: JSON.stringify(buildTaskWakeupMetadata(wakeupAttrs)),
-					},
-					this.ctx.siteId,
-				);
-				this.ctx.logger.debug("Task wakeup persisted", {
-					taskId: task.id,
-					threadId,
-					wakeupMessageId,
-				});
-
-				// Acknowledge (-> consumed) the durable_work intake rows we claimed
-				// and folded, under the same post-persist gate as markProcessed. On a
-				// persistence failure we NEVER reach here, so the rows stay
-				// `processing` and boot recovery (resetProcessingDurableWork) returns
-				// them to `pending` for a redundant re-fold — never a silent loss.
-				// Token-fenced: only our own claim generation is retired.
-				for (const claim of durableClaimsToAck) {
-					acknowledgeDurableWork(this.ctx.db, claim.id, claim.token);
+					// One developer row per firing: <task-wakeup> run identity + payload,
+					// scheduler provenance in metadata.
+					insertRow(
+						this.ctx.db,
+						"messages",
+						{
+							id: wakeupMessageId,
+							thread_id: threadId,
+							role: "developer",
+							content: buildTaskWakeupContent(wakeupAttrs, taskContent, []),
+							model_id: null,
+							tool_name: null,
+							created_at: taskNow,
+							modified_at: taskNow,
+							host_origin: this.ctx.siteId,
+							deleted: 0,
+							exit_code: null,
+							metadata: JSON.stringify(buildTaskWakeupMetadata(wakeupAttrs)),
+						},
+						this.ctx.siteId,
+					);
+					this.ctx.logger.debug("Task wakeup persisted", {
+						taskId: task.id,
+						threadId,
+						wakeupMessageId,
+					});
 				}
 
 				// Inject quiescence note for scheduled tasks when system is idle
@@ -2378,6 +2381,7 @@ export class Scheduler {
 					taskId: task.id,
 					taskType: task.type,
 					wakeupMessageId,
+					...(eventWakeup ? { eventWakeup } : {}),
 					userId: "system",
 					modelId,
 					// The turn-boundary hint refresh compares against the stored hint the

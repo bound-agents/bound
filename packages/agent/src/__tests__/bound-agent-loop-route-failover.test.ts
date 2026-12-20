@@ -453,6 +453,74 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 		expect(advisories.n).toBe(0);
 	});
 
+	it("moves a prompt-too-long rejection from a 200k route to a 1M route, never another 200k route (#748)", async () => {
+		class NarrowFailing extends FailingBackend {
+			override capabilities() {
+				return { ...CAPS, max_context: 200_000 };
+			}
+		}
+		class WindowBackend extends TextBackend {
+			constructor(
+				text: string,
+				private readonly window: number,
+			) {
+				super(text);
+			}
+			override capabilities() {
+				return { ...CAPS, max_context: this.window };
+			}
+		}
+		const tooLong = new NarrowFailing(
+			() => new LLMError("prompt is too long: 210000 tokens > 200000 maximum", "bedrock", 400),
+		);
+		const sameWindow = new WindowBackend("same 200k window, must not run", 200_000);
+		const wide = new WindowBackend("served on the 1M window", 1_000_000);
+		// RouteIds as production mints them, so the walk can exclude the rejecting
+		// route without recording a health failure against it.
+		const ids = ["route-a", "route-b", "route-c"];
+		const cfg = (id: string): BackendConfig => ({
+			id,
+			provider: "openai-compatible",
+			model: "m1",
+			logicalModel: "m1",
+		});
+		const router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				["route-a", tooLong],
+				["route-b", sameWindow],
+				["route-c", wide],
+			]),
+			"route-a",
+			undefined,
+			new Map(ids.map((id) => [id, cfg(id)])),
+			undefined,
+			Date.now,
+			new Map(
+				ids.map((id) => [
+					id,
+					{
+						routeId: `site:openai-compatible:${id}` as never,
+						reasoningOrigin: "site:openai-compatible",
+					},
+				]),
+			),
+		);
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		expect(tooLong.calls).toBe(1);
+		expect(sameWindow.calls).toBe(0);
+		expect(wide.calls).toBe(1);
+		expect(router.getRouteHealthState("site:openai-compatible:route-a").status).toBe("healthy");
+		const advisories = db
+			.query(
+				"SELECT COUNT(*) AS n FROM advisories WHERE thread_id = ? AND type = 'route_driver_bug'",
+			)
+			.get(threadId) as { n: number };
+		expect(advisories.n).toBe(0);
+	});
+
 	it("headlines a prompt-too-long cause ahead of an earlier route's quota error (#748)", async () => {
 		const quota = new FailingBackend(
 			() => new LLMError("You have exceeded your monthly quota", "github-copilot", 402),

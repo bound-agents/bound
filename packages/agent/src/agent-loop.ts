@@ -296,7 +296,42 @@ export class MainAgentLoop extends BoundAgentLoop {
 		}
 	}
 
+	/** Set once this run has folded its event wakeup (#748); a rebuild never re-folds. */
+	private eventWakeupFolded = false;
+
+	/**
+	 * #748: an event firing folds its intake here, after the rest of the turn is
+	 * assembled. The room left for the wakeup is the turn's truncation target
+	 * (window minus output reserve, inflation-adjusted, clamped to the
+	 * safety-margined budget) minus everything already assembled: stable system
+	 * prompt, tool schemas, history after normal reduction, and the varying
+	 * tail. The fold persists the wakeup row; the frame is then re-assembled so
+	 * the turn carries it. Assembly stays pure: the fold is a DB write between
+	 * two assemblies, not a side effect inside one.
+	 */
 	protected override async prepareFrame(input: {
+		resolution: BoundPreparedFrame["resolution"];
+	}): Promise<Omit<BoundPreparedFrame, "resolution">> {
+		const frame = await this.assembleFrame(input);
+		const wakeup = this.config.eventWakeup;
+		if (!wakeup || this.eventWakeupFolded) return frame;
+		this.eventWakeupFolded = true;
+		const debug = frame.assembled.debug;
+		const target = Math.min(
+			frame.truncationTargetTokens,
+			debug.effectiveBudget ?? frame.truncationTargetTokens,
+		);
+		const { folded } = wakeup.fold(Math.max(0, target - debug.totalEstimated));
+		this.ctx.logger.info("[agent-loop] Event wakeup folded", {
+			threadId: this.config.threadId,
+			folded,
+			roomTokens: target - debug.totalEstimated,
+		});
+		this.clearCachedTurnState();
+		return this.assembleFrame(input);
+	}
+
+	private async assembleFrame(input: {
 		resolution: BoundPreparedFrame["resolution"];
 	}): Promise<Omit<BoundPreparedFrame, "resolution">> {
 		const resolution = input.resolution;

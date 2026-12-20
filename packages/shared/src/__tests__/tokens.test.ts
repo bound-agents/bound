@@ -38,6 +38,39 @@ describe("tokens", () => {
 		});
 	});
 
+	describe("long single BPE pieces (#748)", () => {
+		const stats = __tokenCacheStats();
+		const base64Like = (chars: number): string => {
+			const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+			let seed = 7;
+			let out = "";
+			for (let i = 0; i < chars; i++) {
+				seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+				out += alphabet[seed % alphabet.length];
+			}
+			return out;
+		};
+
+		it("matches js-tiktoken on long letter/digit runs", () => {
+			for (const text of ["a".repeat(3_000), "ab".repeat(1_500), base64Like(3_000)]) {
+				expect(stats.fastCount(text)).toBe(stats.referenceCount(text));
+			}
+		});
+
+		it("counts a 100k-character base64-like body exactly through countTokens", () => {
+			const body = base64Like(100_000);
+			const started = performance.now();
+			const count = countTokens(body);
+			const elapsed = performance.now() - started;
+			// Exact count, not a chars-per-token estimate: the memoized path and the
+			// raw counter agree, and the run finishes without the quadratic merge.
+			expect(count).toBe(stats.fastCount(body));
+			expect(count).not.toBe(Math.ceil(body.length / 3));
+			expect(count).not.toBe(Math.ceil(body.length / 4));
+			expect(elapsed).toBeLessThan(2_000);
+		});
+	});
+
 	describe("countContentTokens", () => {
 		it("AC1.2 (string): matches countTokens for string input", () => {
 			const text = "hello world";

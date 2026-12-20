@@ -135,7 +135,9 @@ describe("advisory transition events (#343)", () => {
 		expect(rows).toHaveLength(2);
 		expect(rows.every((r) => r.target_site_id === SITE)).toBe(true);
 
-		const wakeup = buildEventWakeupContent(db, taskRow(db, approvedTask), SITE);
+		const wakeup = buildEventWakeupContent(db, taskRow(db, approvedTask), SITE, {
+			budgetTokens: Number.POSITIVE_INFINITY,
+		});
 		expect(wakeup.durableClaims).toHaveLength(1);
 		expect(wakeup.content).toContain('kind="advisory_event"');
 		expect(wakeup.content).toContain('status="approved"');

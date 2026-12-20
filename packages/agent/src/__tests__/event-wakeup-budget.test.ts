@@ -90,15 +90,15 @@ describe("buildEventWakeupContent budget (#748)", () => {
 			);
 		}
 
-		const budget = 50_000;
+		const budget = 5_000;
 		const firings: string[][] = [];
-		for (let n = 0; n < 50; n++) {
-			const result = buildEventWakeupContent(db, task, siteId, { budgetChars: budget });
+		for (let n = 0; n < 200; n++) {
+			const result = buildEventWakeupContent(db, task, siteId, { budgetTokens: budget });
 			if (result.durableClaims.length === 0) {
 				expect(result.content).toBe("Execute scheduled task.");
 				break;
 			}
-			expect(result.content.length).toBeLessThanOrEqual(budget + 1_000);
+			expect(countTokens(result.content)).toBeLessThanOrEqual(budget + 200);
 			const claimed = result.durableClaims.map((c) => c.id);
 			const remaining = 200 - firings.flat().length - claimed.length;
 			if (remaining > 0) {
@@ -128,10 +128,10 @@ describe("buildEventWakeupContent budget (#748)", () => {
 			"2026-12-15T00:00:01.000Z",
 		);
 
-		const result = buildEventWakeupContent(db, task, siteId, { budgetChars: 10_000 });
+		const result = buildEventWakeupContent(db, task, siteId, { budgetTokens: 1_000 });
 
 		expect(result.durableClaims.map((c) => c.id)).toEqual([bigId]);
-		expect(result.content.length).toBeLessThan(12_000);
+		expect(countTokens(result.content)).toBeLessThan(1_300);
 		const path = `/home/user/.wakeup-payloads/${bigId}.txt`;
 		expect(result.content).toContain(path);
 		expect(result.content).toContain("Event body truncated");
@@ -144,7 +144,7 @@ describe("buildEventWakeupContent budget (#748)", () => {
 		// A re-fold of the same row (boot recovery reset it to pending) reuses
 		// the stored body instead of colliding on the unique path.
 		db.run("UPDATE durable_work SET claim_state = 'pending' WHERE id = ?", [bigId]);
-		const again = buildEventWakeupContent(db, task, siteId, { budgetChars: 10_000 });
+		const again = buildEventWakeupContent(db, task, siteId, { budgetTokens: 1_000 });
 		expect(again.durableClaims.map((c) => c.id)).toEqual([bigId]);
 		expect(again.content).toContain(path);
 	});

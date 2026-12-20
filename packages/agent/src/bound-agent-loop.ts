@@ -1975,6 +1975,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.emitAlert(`Error: ${message}`);
 			return { action: "error", error: message };
 		}
+		// #748: a prompt-too-long rejection is request-scoped for every route
+		// sharing this window, but a same-model route with a LARGER window can
+		// still serve it. Walk there (no health record) before surfacing.
+		if (frame && !this.aborted && isContextLengthExceededError(error)) {
+			const larger = this.failOverToLargerWindow(error, frame);
+			if (larger) return larger;
+		}
 		// Record the route failure against health before surfacing the error (#285,
 		// R-RT11/R-RT13). onRouteFailure already recorded every route failure it saw
 		// (and fell through here only when no further route existed), so record only
@@ -2279,7 +2286,88 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return [];
 		}
 	}
+	/**
+	 * #748: after a prompt-too-long rejection, move to a route for the SAME
+	 * logical model whose context window is strictly larger than the one that
+	 * rejected the prompt. Same- or smaller-window routes would reject the same
+	 * prompt, so they are skipped without dispatch. The rejecting route is not a
+	 * route failure: no health record. Returns null when no larger route exists.
+	 */
+	private failOverToLargerWindow(
+		error: unknown,
+		frame: BoundPreparedFrame,
+	): LoopTurnDecision | null {
+		const resolution = frame.resolution;
+		if (this.modelCallDeliveredOutput) return null;
+		if (parseModelHint(this.config.modelId).pin !== null) return null;
+		const rejectedWindow = resolution.max_context;
+		const routeKeysOf = (r: ModelResolution): string[] =>
+			r.kind === "remote"
+				? r.hosts.map(relayHostRouteKey)
+				: r.kind === "local"
+					? [this.modelRouter.getRouteId(r.modelId) ?? r.modelId]
+					: [];
+		const rejectedKeys = routeKeysOf(resolution);
+		this.routeFailureChain.push({
+			routeId: this.currentRouteLabel() ?? rejectedKeys[0] ?? resolution.modelId,
+			error: formatError(error),
+			requestScoped: true,
+		});
+		this.routeFailureRecordedFor = error;
+		for (const key of rejectedKeys) this.failedRouteIds.add(key);
+		const hint =
+			this.refusalWalk !== null || this.activeSubstitutedFrom !== null
+				? (this.logicalModelOf(resolution) ?? this.config.modelId)
+				: this.config.modelId;
+		const exclude = new Set(this.failedRouteIds);
+		// Bounded walk: each pass excludes the routes it rejected for size.
+		for (let pass = 0; pass < 16; pass++) {
+			const next = resolveModel(
+				hint,
+				this.modelRouter,
+				this.ctx.db,
+				this.ctx.siteId,
+				this.requirements,
+				{
+					claimTrial: true,
+					effort: this.effortRequest(),
+					excludeRouteIds: new Set(exclude),
+					sameLogicalModelOnly: true,
+				},
+			);
+			if (next.kind === "error") return null;
+			const keys = routeKeysOf(next);
+			if (next.max_context <= rejectedWindow || keys.some((key) => exclude.has(key))) {
+				releaseUntrackedTrial(this.modelRouter, next);
+				if (keys.every((key) => exclude.has(key))) return null;
+				for (const key of keys) exclude.add(key);
+				continue;
+			}
+			if (next.kind === "local") this.failedOverBackends.add(resolution.modelId);
+			this.ctx.logger.warn(
+				"[agent-loop] Prompt exceeded the context window; moving to a larger-window route",
+				{
+					threadId: this.config.threadId,
+					from: rejectedKeys.join(","),
+					to: keys.join(","),
+					fromWindow: rejectedWindow,
+					toWindow: next.max_context,
+				},
+			);
+			if (this.activeSubstitutedFrom !== null && next.substitutedFrom === undefined) {
+				next.substitutedFrom = this.activeSubstitutedFrom;
+			}
+			this.lastModelResolution = next;
+			this.trackClaimedTrial(next);
+			frame.resolution = next;
+			frame.resolvedModelForDebug = getResolvedModelId(next, this.config.modelId);
+			this.transportRetries = 0;
+			return { action: "retry", rebuildFrame: true };
+		}
+		return null;
+	}
 
+	/** Start a fresh failover chain (after a served turn or a surfaced terminal error). */
 	/** Start a fresh failover chain (after a served turn or a surfaced terminal error). */
 	private resetRouteFailureChain(): void {
 		this.routeFailureChain = [];

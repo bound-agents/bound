@@ -84,44 +84,99 @@ function toByteString(piece: string): string {
 	return out;
 }
 
-/** Token count of one BPE piece (byte string not itself a rank). */
+/**
+ * Token count of one BPE piece (byte string not itself a rank).
+ *
+ * Same greedy rule as js-tiktoken's `bytePairMerge` (merge the lowest-ranked
+ * adjacent pair, lowest index on ties), but parts live in a linked list and
+ * candidate pairs in a min-heap keyed on (rank, start). A linear min-scan plus
+ * array splice per merge is quadratic in the piece length; one regex piece can
+ * be a 100k-character run of letters or digits (minified code, hex, base64
+ * without `+`/`/`), which took seconds. The heap makes it O(n log n).
+ */
 function bytePairCount(piece: string, ranks: Map<string, number>): number {
 	const n = piece.length;
 	if (n === 1) return 1;
-	// bounds[k]..bounds[k+1] is part k; pair[k] ranks parts k and k+1 merged.
-	const bounds: number[] = new Array(n + 1);
-	for (let i = 0; i <= n; i++) bounds[i] = i;
-	const pair: number[] = new Array(n - 1);
-	for (let i = 0; i < n - 1; i++) {
-		pair[i] = ranks.get(piece.slice(i, i + 2)) ?? Number.POSITIVE_INFINITY;
+	// Part k spans [k, next[k]); next[k] === n marks the last part.
+	const next = new Int32Array(n);
+	const prev = new Int32Array(n);
+	for (let i = 0; i < n; i++) {
+		next[i] = i + 1;
+		prev[i] = i - 1;
 	}
-	while (pair.length > 0) {
-		let minIdx = -1;
-		let minRank = Number.POSITIVE_INFINITY;
-		for (let i = 0; i < pair.length; i++) {
-			const r = pair[i] as number;
-			if (r < minRank) {
-				minRank = r;
-				minIdx = i;
-			}
+	const alive = new Uint8Array(n).fill(1);
+	// rank[k]: rank of part k merged with its successor.
+	const rank = new Float64Array(n).fill(Number.POSITIVE_INFINITY);
+	const heapRank: number[] = [];
+	const heapStart: number[] = [];
+	const less = (a: number, b: number): boolean =>
+		(heapRank[a] as number) < (heapRank[b] as number) ||
+		(heapRank[a] === heapRank[b] && (heapStart[a] as number) < (heapStart[b] as number));
+	const swap = (a: number, b: number): void => {
+		const r = heapRank[a] as number;
+		heapRank[a] = heapRank[b] as number;
+		heapRank[b] = r;
+		const s = heapStart[a] as number;
+		heapStart[a] = heapStart[b] as number;
+		heapStart[b] = s;
+	};
+	const push = (r: number, start: number): void => {
+		heapRank.push(r);
+		heapStart.push(start);
+		let i = heapRank.length - 1;
+		while (i > 0) {
+			const parent = (i - 1) >> 1;
+			if (!less(i, parent)) break;
+			swap(i, parent);
+			i = parent;
 		}
-		if (minIdx < 0) break;
-		// Merge parts minIdx and minIdx+1: drop their shared boundary.
-		bounds.splice(minIdx + 1, 1);
-		pair.splice(minIdx, 1);
-		if (minIdx > 0) {
-			pair[minIdx - 1] =
-				ranks.get(piece.slice(bounds[minIdx - 1], bounds[minIdx + 1])) ?? Number.POSITIVE_INFINITY;
+	};
+	const pop = (): void => {
+		const last = heapRank.length - 1;
+		swap(0, last);
+		heapRank.pop();
+		heapStart.pop();
+		let i = 0;
+		for (;;) {
+			const l = 2 * i + 1;
+			const r = l + 1;
+			let m = i;
+			if (l < heapRank.length && less(l, m)) m = l;
+			if (r < heapRank.length && less(r, m)) m = r;
+			if (m === i) break;
+			swap(i, m);
+			i = m;
 		}
-		if (minIdx < pair.length) {
-			pair[minIdx] =
-				ranks.get(piece.slice(bounds[minIdx], bounds[minIdx + 2])) ?? Number.POSITIVE_INFINITY;
-		}
+	};
+	const rerank = (k: number): void => {
+		const j = next[k] as number;
+		const r =
+			j < n
+				? (ranks.get(piece.slice(k, next[j] as number)) ?? Number.POSITIVE_INFINITY)
+				: Number.POSITIVE_INFINITY;
+		rank[k] = r;
+		if (r !== Number.POSITIVE_INFINITY) push(r, k);
+	};
+	for (let k = 0; k < n - 1; k++) rerank(k);
+	while (heapRank.length > 0) {
+		const r = heapRank[0] as number;
+		const k = heapStart[0] as number;
+		pop();
+		// Stale entry: the part was absorbed, or its pair was re-ranked.
+		if (alive[k] === 0 || rank[k] !== r) continue;
+		const j = next[k] as number;
+		alive[j] = 0;
+		const after = next[j] as number;
+		next[k] = after;
+		if (after < n) prev[after] = k;
+		rerank(k);
+		const p = prev[k] as number;
+		if (p >= 0) rerank(p);
 	}
 	// js-tiktoken drops parts without a rank (`.filter(x => x != null)`).
 	let count = 0;
-	for (let k = 0; k + 1 < bounds.length; k++) {
-		if (ranks.has(piece.slice(bounds[k], bounds[k + 1]))) count++;
+	for (let k = 0; k < n; k = next[k] as number) {
+		if (ranks.has(piece.slice(k, next[k] as number))) count++;
 	}
 	return count;
 }
