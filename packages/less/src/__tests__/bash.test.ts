@@ -20,7 +20,7 @@ setDefaultTimeout(15000);
 // powershell.exe ships in System32 on every Windows install, so the non-POSIX
 // branch is always the PowerShell one in practice.)
 const shell = resolveShell(undefined);
-const isPosix = shell.toolName === "boundless_bash";
+const isPosix = shell.kind === "posix";
 
 /** Per-shell command variants for the behaviors each test exercises. */
 const cmd = {
@@ -47,7 +47,7 @@ const cmd = {
 /** Collapse CRLF → LF so PowerShell output matches the POSIX assertions. */
 const normalizeEol = (s: string) => s.replace(/\r\n/g, "\n");
 
-describe("boundless_bash", () => {
+describe("boundless_shell", () => {
 	let tempDir: string;
 
 	beforeEach(() => {

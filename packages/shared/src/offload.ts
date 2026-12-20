@@ -7,7 +7,7 @@
  * WITHOUT losing any bytes — the full output stays grep-able on disk.
  *
  * The threshold and the pointer-message format live here so both surfaces that
- * offload (the agent VFS path and the host `boundless_bash` path) cannot drift
+ * offload (the agent VFS path and the host `boundless_shell` path) cannot drift
  * on either value. The destination PATH is surface-specific (VFS vs. real fs),
  * so each surface computes its own.
  */

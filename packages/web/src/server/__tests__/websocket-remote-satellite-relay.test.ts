@@ -46,9 +46,24 @@ class MockWebSocket {
 	}
 }
 
+interface RelayCase {
+	tool: string;
+	args: Record<string, unknown>;
+	/** `satellite.shell` the Windows satellite declares in session:configure. */
+	satelliteShell?: string;
+	result: string;
+}
+
+const READ_CASE: RelayCase = {
+	tool: "boundless_read",
+	args: { target: "bound@MSI", file_path: "package.json" },
+	result: "SATELLITE-BYTES",
+};
+
 class ScriptedBackend implements LLMBackend {
 	seen: string[] = [];
 	private turn = 0;
+	constructor(private readonly relayCase: RelayCase = READ_CASE) {}
 	async *chat(params?: { messages?: unknown }): AsyncGenerator<StreamChunk> {
 		this.seen.push(JSON.stringify(params?.messages ?? null));
 		const usage = {
@@ -59,11 +74,11 @@ class ScriptedBackend implements LLMBackend {
 			estimated: false,
 		};
 		if (this.turn++ === 0) {
-			yield { type: "tool_use_start", id: CALL, name: "boundless_read" };
+			yield { type: "tool_use_start", id: CALL, name: this.relayCase.tool };
 			yield {
 				type: "tool_use_args",
 				id: CALL,
-				partial_json: JSON.stringify({ target: "bound@MSI", file_path: "package.json" }),
+				partial_json: JSON.stringify(this.relayCase.args),
 			};
 			yield { type: "tool_use_end", id: CALL };
 		} else {
@@ -122,7 +137,45 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		await runRelay(OTHER_THREAD);
 	}, 20_000);
 
-	async function runRelay(sessionThread: string): Promise<void> {
+	// #806: a thread attached to a POSIX satellite runs boundless_shell on a
+	// Windows satellite bound to another thread. One tool name serves both
+	// shells; the Windows satellite runs it with PowerShell.
+	it("runs boundless_shell on a Windows satellite from a POSIX-attached thread", async () => {
+		const { sessionDb, ws } = await runRelay(OTHER_THREAD, {
+			tool: "boundless_shell",
+			args: { target: "bound@MSI", command: "Get-ChildItem" },
+			satelliteShell: "powershell",
+			result: "Exit code: 0\nstdout:\nWINDOWS-DIR-LISTING\nstderr:\n",
+		});
+		const callFrame = ws.messages.find((frame) => frame.type === "tool:call");
+		expect(callFrame?.tool_name).toBe("boundless_shell");
+		expect(callFrame?.arguments).toMatchObject({ command: "Get-ChildItem" });
+		expect(satelliteShellOf(sessionDb)).toBe("powershell");
+	}, 20_000);
+
+	// A pre-#806 Windows client still sends its retired tool name as
+	// `satellite.shell`; the roster records the shell kind.
+	it("records a legacy satellite.shell tool name as its shell kind", async () => {
+		const { sessionDb } = await runRelay(OTHER_THREAD, {
+			...READ_CASE,
+			satelliteShell: "boundless_pwsh",
+		});
+		expect(satelliteShellOf(sessionDb)).toBe("powershell");
+	}, 20_000);
+
+	function satelliteShellOf(db: Database): unknown {
+		const row = db
+			.query(
+				"SELECT satellite_meta FROM client_sessions WHERE satellite_ref = 'bound@MSI' AND deleted = 0",
+			)
+			.get() as { satellite_meta: string | null } | null;
+		return JSON.parse(row?.satellite_meta ?? "{}").shell;
+	}
+
+	async function runRelay(
+		sessionThread: string,
+		relayCase: RelayCase = READ_CASE,
+	): Promise<{ sessionDb: Database; ws: MockWebSocket }> {
 		const producerDb = makeDb();
 		const sessionDb = makeDb();
 		cleanups.push(
@@ -165,13 +218,18 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 					{
 						type: "function",
 						function: {
-							name: "boundless_read",
-							description: "read",
+							name: relayCase.tool,
+							description: "satellite tool",
 							parameters: { type: "object", properties: { target: { type: "string" } } },
 						},
 					},
 				],
-				satellite: { name: "bound", cwd: "/src/bound", os: "win32" },
+				satellite: {
+					name: "bound",
+					cwd: "/src/bound",
+					os: "win32",
+					...(relayCase.satelliteShell ? { shell: relayCase.satelliteShell } : {}),
+				},
 			}),
 		);
 		const processor = new RelayProcessor(
@@ -201,7 +259,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 						type: "tool:result",
 						call_id: callId,
 						thread_id: THREAD,
-						content: "SATELLITE-BYTES",
+						content: relayCase.result,
 					}),
 				);
 			}
@@ -209,7 +267,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		cleanups.push(() => clearInterval(pumpTimer));
 
 		// Producer: the real loop, with no local connection holding the satellite.
-		const backend = new ScriptedBackend();
+		const backend = new ScriptedBackend(relayCase);
 		const ctx = {
 			db: producerDb,
 			eventBus: new TypedEventEmitter(),
@@ -226,12 +284,14 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 				userId: "u",
 				modelId: "test-model",
 				connectionId: "conn-local",
+				// The producer's own satellite is POSIX; it registers the same
+				// boundless_shell the Windows satellite does.
 				clientTools: new Map([
 					[
-						"boundless_read",
+						relayCase.tool,
 						{
 							type: "function" as const,
-							function: { name: "boundless_read", description: "read", parameters: {} },
+							function: { name: relayCase.tool, description: "satellite tool", parameters: {} },
 						},
 					],
 				]),
@@ -241,7 +301,9 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 
 		expect(result.error).toBeUndefined();
 		expect(answered).toEqual(new Set([CALL]));
-		expect(backend.seen[1]).toContain("SATELLITE-BYTES");
+		expect(backend.seen[1]).toContain(
+			relayCase.result.includes("WINDOWS") ? "WINDOWS-DIR-LISTING" : relayCase.result,
+		);
 		expect(backend.seen[1]).not.toContain("did not complete");
 
 		const rowsIn = (db: Database) =>
@@ -279,5 +341,6 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		// The satellite received the call for T, not for its own thread.
 		const callFrame = ws.messages.find((frame) => frame.type === "tool:call");
 		expect(callFrame?.thread_id).toBe(THREAD);
+		return { sessionDb, ws };
 	}
 });

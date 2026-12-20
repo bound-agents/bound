@@ -27,7 +27,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
-import type { WsStreamChunk } from "@bound/shared";
+import { legacyShellKind, type WsStreamChunk } from "@bound/shared";
 import type { AppLogger } from "../logging";
 import { parseContentBlocks } from "../session/tool-call-pairing";
 import { withLessTelemetry } from "../telemetry";
@@ -133,9 +133,10 @@ export interface AcpSessionDeps {
 	sandbox?: ResolvedSandboxConfig;
 }
 
-function shellDisplayName(toolName: string): string {
-	if (toolName.includes("pwsh") || toolName.includes("powershell")) return "PowerShell";
-	if (toolName.includes("cmd")) return "Command";
+function shellDisplayName(toolName: string, shell?: ResolvedShell): string {
+	const kind = legacyShellKind(toolName) ?? shell?.kind ?? "posix";
+	if (kind === "powershell") return "PowerShell";
+	if (kind === "cmd") return "Command";
 	return "Bash";
 }
 
@@ -143,6 +144,7 @@ function shellTerminalOutput(
 	toolName: string,
 	toolCallId: string,
 	content: ToolCallResult["content"],
+	shell?: ResolvedShell,
 ): {
 	meta: Record<string, unknown>;
 	rawOutput: Record<string, unknown>;
@@ -163,8 +165,8 @@ function shellTerminalOutput(
 	if (output.length === 0) {
 		output =
 			exitCode && exitCode !== 0
-				? `(${shellDisplayName(toolName)} exited with code ${exitCode})\n`
-				: `(${shellDisplayName(toolName)} completed with no output)\n`;
+				? `(${shellDisplayName(toolName, shell)} exited with code ${exitCode})\n`
+				: `(${shellDisplayName(toolName, shell)} completed with no output)\n`;
 	}
 
 	return {
@@ -561,7 +563,7 @@ export class AcpSession {
 			);
 			const status: ToolCallStatus = result.isError ? "failed" : "completed";
 			const shellOutput = isShellToolName(toolName)
-				? shellTerminalOutput(toolName, acpId, result.content)
+				? shellTerminalOutput(toolName, acpId, result.content, this.deps.shell)
 				: null;
 			// A diff sent in the pending frame is the editor's rendered
 			// representation of the change. ACP tool_call_update content

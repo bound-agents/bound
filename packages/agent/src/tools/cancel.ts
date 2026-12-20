@@ -24,7 +24,7 @@ const cancelSchema = z.object({
 		.string()
 		.optional()
 		.describe(
-			"Cancel an in-flight background tool execution (bms_bash / boundless_bash / MCP command run with background: true) by the id its placeholder reported",
+			"Cancel an in-flight background tool execution (bms_bash / boundless_shell / MCP command run with background: true) by the id its placeholder reported",
 		),
 });
 

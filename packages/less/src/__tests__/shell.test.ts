@@ -7,8 +7,9 @@ describe("resolveShell — auto-detect (no override)", () => {
 		expect(r).toEqual({
 			command: "sh",
 			execFlag: "-c",
-			toolName: "boundless_bash",
+			toolName: "boundless_shell",
 			label: "POSIX shell (sh)",
+			kind: "posix",
 		});
 	});
 
@@ -16,7 +17,8 @@ describe("resolveShell — auto-detect (no override)", () => {
 		const r = resolveShell(undefined, { platform: "darwin" });
 		expect(r.command).toBe("sh");
 		expect(r.execFlag).toBe("-c");
-		expect(r.toolName).toBe("boundless_bash");
+		expect(r.toolName).toBe("boundless_shell");
+		expect(r.kind).toBe("posix");
 	});
 
 	it("prefers PowerShell on win32 when pwsh is present", () => {
@@ -27,8 +29,9 @@ describe("resolveShell — auto-detect (no override)", () => {
 		expect(r).toEqual({
 			command: "C:\\\\pwsh.exe",
 			execFlag: "-Command",
-			toolName: "boundless_pwsh",
+			toolName: "boundless_shell",
 			label: "PowerShell",
+			kind: "powershell",
 		});
 	});
 
@@ -37,7 +40,7 @@ describe("resolveShell — auto-detect (no override)", () => {
 			platform: "win32",
 			which: (c) => (c === "powershell.exe" ? "C:\\\\WINDOWS\\\\powershell.exe" : null),
 		});
-		expect(r.toolName).toBe("boundless_pwsh");
+		expect(r.kind).toBe("powershell");
 		expect(r.execFlag).toBe("-Command");
 		expect(r.command).toBe("C:\\\\WINDOWS\\\\powershell.exe");
 	});
@@ -51,8 +54,9 @@ describe("resolveShell — auto-detect (no override)", () => {
 		expect(r).toEqual({
 			command: "C:\\\\WINDOWS\\\\system32\\\\cmd.exe",
 			execFlag: "/c",
-			toolName: "boundless_cmd",
+			toolName: "boundless_shell",
 			label: "Windows Command Prompt (cmd.exe)",
+			kind: "cmd",
 		});
 	});
 
@@ -64,7 +68,17 @@ describe("resolveShell — auto-detect (no override)", () => {
 		});
 		expect(r.command).toBe("cmd.exe");
 		expect(r.execFlag).toBe("/c");
-		expect(r.toolName).toBe("boundless_cmd");
+		expect(r.kind).toBe("cmd");
+	});
+
+	it("names the tool boundless_shell on every platform (#806)", () => {
+		const names = new Set([
+			resolveShell(undefined, { platform: "linux" }).toolName,
+			resolveShell(undefined, { platform: "win32", which: (c) => (c === "pwsh" ? "pwsh" : null) })
+				.toolName,
+			resolveShell(undefined, { platform: "win32", which: () => null, env: {} }).toolName,
+		]);
+		expect([...names]).toEqual(["boundless_shell"]);
 	});
 });
 
@@ -74,8 +88,9 @@ describe("resolveShell — explicit override", () => {
 		expect(r).toEqual({
 			command: "/bin/zsh",
 			execFlag: "-c",
-			toolName: "boundless_bash",
+			toolName: "boundless_shell",
 			label: "POSIX shell (zsh)",
+			kind: "posix",
 		});
 	});
 
@@ -84,21 +99,22 @@ describe("resolveShell — explicit override", () => {
 		expect(r).toEqual({
 			command: "pwsh",
 			execFlag: "-Command",
-			toolName: "boundless_pwsh",
+			toolName: "boundless_shell",
 			label: "PowerShell",
+			kind: "powershell",
 		});
 	});
 
 	it("classifies a cmd.exe override (with .exe suffix) as cmd", () => {
 		const r = resolveShell("C:\\\\WINDOWS\\\\system32\\\\cmd.exe", { exists: () => true });
 		expect(r.execFlag).toBe("/c");
-		expect(r.toolName).toBe("boundless_cmd");
+		expect(r.kind).toBe("cmd");
 	});
 
-	it("classifies a powershell.exe override as pwsh", () => {
+	it("classifies a powershell.exe override as powershell", () => {
 		const r = resolveShell("C:\\\\WINDOWS\\\\powershell.exe", { exists: () => true });
 		expect(r.execFlag).toBe("-Command");
-		expect(r.toolName).toBe("boundless_pwsh");
+		expect(r.kind).toBe("powershell");
 	});
 
 	it("treats an empty-string override as no override (auto-detect)", () => {
@@ -118,13 +134,14 @@ describe("resolveShell — explicit override", () => {
 });
 
 describe("isShellToolName", () => {
-	it("recognizes every name classifyShell can mint", () => {
+	it("recognizes boundless_shell", () => {
+		expect(isShellToolName("boundless_shell")).toBe(true);
+	});
+
+	it("recognizes the retired per-platform names history may carry", () => {
 		expect(isShellToolName("boundless_bash")).toBe(true);
 		expect(isShellToolName("boundless_pwsh")).toBe(true);
 		expect(isShellToolName("boundless_cmd")).toBe(true);
-	});
-
-	it("recognizes the defensively-accepted POSIX aliases", () => {
 		expect(isShellToolName("boundless_sh")).toBe(true);
 		expect(isShellToolName("boundless_zsh")).toBe(true);
 		expect(isShellToolName("boundless_powershell")).toBe(true);
@@ -132,7 +149,7 @@ describe("isShellToolName", () => {
 
 	it("rejects non-shell boundless tools and unrelated names", () => {
 		expect(isShellToolName("boundless_read")).toBe(false);
-		expect(isShellToolName("boundless_write")).toBe(false);
+		expect(isShellToolName("boundless_shell_info")).toBe(false);
 		expect(isShellToolName("boundless_mcp_github")).toBe(false);
 		expect(isShellToolName("bms_bash")).toBe(false);
 		expect(isShellToolName("bash")).toBe(false);

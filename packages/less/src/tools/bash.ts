@@ -6,6 +6,7 @@ import {
 	buildOffloadMessage,
 	checkShellComplexity,
 	MAX_SHELL_SIMPLE_COMMANDS,
+	SHELL_TOOL_NAME,
 	type ShellComplexityConstruct,
 	type ShellComplexityDialect,
 	TOOL_RESULT_OFFLOAD_THRESHOLD,
@@ -31,9 +32,9 @@ import type { ToolHandler, ToolResult } from "./types";
  * airbus-cert/tree-sitter-powershell, and the in-house cmd.exe parser.
  */
 function complexityDialectFor(shell: ResolvedShell): ShellComplexityDialect | null {
-	if (shell.toolName === "boundless_bash") return "bash";
-	if (shell.toolName === "boundless_pwsh") return "powershell";
-	if (shell.toolName === "boundless_cmd") return "cmd";
+	if (shell.kind === "posix") return "bash";
+	if (shell.kind === "powershell") return "powershell";
+	if (shell.kind === "cmd") return "cmd";
 	return null;
 }
 
@@ -330,8 +331,9 @@ function offloadIfOversized(output: string, toolName: string): string | null {
 const POSIX_DEFAULT_SHELL: ResolvedShell = {
 	command: "sh",
 	execFlag: "-c",
-	toolName: "boundless_bash",
+	toolName: SHELL_TOOL_NAME,
 	label: "POSIX shell (sh)",
+	kind: "posix",
 };
 
 /**

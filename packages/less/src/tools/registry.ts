@@ -1,6 +1,6 @@
 import type { Implementation } from "@agentclientprotocol/sdk";
 import type { ToolDefinition } from "@bound/client";
-import { SATELLITE_TARGET_ARG } from "@bound/shared";
+import { SATELLITE_TARGET_ARG, SHELL_INFO_TOOL_NAME } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
@@ -16,9 +16,10 @@ import { readDetailedProcessTable, SessionProcessTracker } from "./process-tree"
 import { createProcessesTool } from "./processes";
 import { createReadTool } from "./read";
 import { createReadStructureTool } from "./read-structure";
-import type { ResolvedSandboxConfig } from "./sandbox-policy";
+import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { createSearchTool } from "./search";
 import { type ResolvedShell, resolveShell } from "./shell";
+import { createShellInfoProbe, createShellInfoTool } from "./shell-info";
 import { TOOL_NAMES, type ToolCallContext, type ToolHandler, type ToolResult } from "./types";
 import { createWriteTool } from "./write";
 
@@ -40,10 +41,12 @@ export interface BuildToolSetOptions {
 	contextFiles?: readonly string[];
 	/** Session process tracker shared by the shell tool and boundless_processes. */
 	processTracker?: SessionProcessTracker;
+	/** Cached `boundless_shell_info` probe; one per satellite process (#806). */
+	shellInfoProbe?: ReturnType<typeof createShellInfoProbe>;
 }
 
 /**
- * Shared `cwd` parameter for the file tools. Like `boundless_bash`'s `cwd`, it
+ * Shared `cwd` parameter for the file tools. Like `boundless_shell`'s `cwd`, it
  * only moves where relative paths resolve; write confinement stays anchored to
  * the session working directory.
  */
@@ -84,6 +87,7 @@ export function buildToolSet({
 	logger,
 	contextFiles,
 	processTracker,
+	shellInfoProbe,
 }: BuildToolSetOptions): BuildToolSetResult {
 	const resolvedShell = shell ?? resolveShell(undefined);
 	const tracker =
@@ -297,7 +301,7 @@ export function buildToolSet({
 			type: "function",
 			function: {
 				name: resolvedShell.toolName,
-				description: `Execute a command via ${resolvedShell.label} with AbortSignal support. Every command starts in the working directory shown in your context; to run in a different directory pass the \`cwd\` parameter instead of prefixing the command with a \`cd\` (an inline \`cd\` only lasts for that one command).`,
+				description: `Execute a command on the target satellite with that satellite's own shell (this one runs ${resolvedShell.label}; the session roster and boundless_shell_info name each satellite's shell) with AbortSignal support. Every command starts in the working directory shown in your context; to run in a different directory pass the \`cwd\` parameter instead of prefixing the command with a \`cd\` (an inline \`cd\` only lasts for that one command).`,
 				parameters: {
 					type: "object",
 					required: ["command"],
@@ -322,6 +326,15 @@ export function buildToolSet({
 						},
 					},
 				},
+			},
+		},
+		{
+			type: "function",
+			function: {
+				name: SHELL_INFO_TOOL_NAME,
+				description:
+					"Report the target satellite's shell facts without running a command: shell kind (posix, powershell, cmd), executable path, version (e.g. bash 5.2, PowerShell 7.4 Core vs Windows PowerShell 5.1, cmd 10.0), OS and arch, and sandbox mode. Call it before writing boundless_shell syntax for a satellite whose shell the session roster does not already show.",
+				parameters: { type: "object", required: [], properties: {} },
 			},
 		},
 		{
@@ -459,6 +472,14 @@ export function buildToolSet({
 	handlers.set(
 		resolvedShell.toolName,
 		createBashTool(hostname, resolvedShell, sandbox, logger, undefined, tracker),
+	);
+	handlers.set(
+		SHELL_INFO_TOOL_NAME,
+		createShellInfoTool(
+			hostname,
+			shellInfoProbe ?? createShellInfoProbe(resolvedShell),
+			sandbox ?? DISABLED_SANDBOX,
+		),
 	);
 	handlers.set(TOOL_NAMES.processes, createProcessesTool(hostname, tracker));
 	handlers.set(

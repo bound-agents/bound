@@ -63,7 +63,7 @@ export function createProcessesTool(
 
 		if (platform === "win32") {
 			return fail(
-				"boundless_processes is unsupported on Windows (no POSIX process table or process groups); use boundless_pwsh with Get-Process / Stop-Process for processes you started.",
+				"boundless_processes is unsupported on Windows (no POSIX process table or process groups); use boundless_shell with Get-Process / Stop-Process for processes you started.",
 			);
 		}
 

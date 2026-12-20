@@ -382,7 +382,7 @@ describe("buildStaticSystemParts — property tests", () => {
 		}
 	});
 
-	it("Y9c: MCP servers line carries the bms_bash access note (not boundless_bash)", () => {
+	it("Y9c: MCP servers line carries the bms_bash access note (not boundless_shell)", () => {
 		const db = freshDb();
 		seedHost(db, "site-X", {
 			mcpServers: JSON.stringify(["github", "atproto", "pdf"]),
@@ -401,8 +401,8 @@ describe("buildStaticSystemParts — property tests", () => {
 		if (!orientation.includes("bms_bash")) {
 			throw new Error("MCP servers access note should name bms_bash");
 		}
-		if (!orientation.includes("boundless_bash")) {
-			throw new Error("MCP servers access note should contrast with boundless_bash");
+		if (!orientation.includes("boundless_shell")) {
+			throw new Error("MCP servers access note should contrast with boundless_shell");
 		}
 		// The example uses the first (bytewise-sorted) server name.
 		if (!orientation.includes("atproto --help")) {

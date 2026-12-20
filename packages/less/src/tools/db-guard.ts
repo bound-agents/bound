@@ -312,7 +312,7 @@ export function checkDbCommand(
 	command: string,
 	options: DbCommandCheckOptions = {},
 ): string | null {
-	const { toolName = "boundless_bash", cwd = process.cwd(), dialect = "bash" } = options;
+	const { toolName = "boundless_shell", cwd = process.cwd(), dialect = "bash" } = options;
 	const bash = dialect === "bash";
 	const normalized = unquote(command, bash);
 	if (!RAW_SQLITE_CLI_RE.test(normalized) && !RAW_DB_FILE_RE.test(normalized)) return null;

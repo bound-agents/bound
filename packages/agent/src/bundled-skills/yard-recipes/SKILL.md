@@ -114,7 +114,7 @@ re-dispatch once with the specific objections.
 ```js
 function* main(input) {
   // Partitions via one glue tool() call.
-  const listing = String(yield tool("boundless_bash", { command: "ls -d packages/*/" }));
+  const listing = String(yield tool("boundless_shell", { command: "ls -d packages/*/" }));
   const pkgs = listing.match(/^packages\/[\w-]+(?=\/)/gm) ?? [];
   if (pkgs.length === 0) throw new Error("no partitions");
 
@@ -274,7 +274,7 @@ function* main(input) {
 
   const report = yield aux("implementer", `Apply this change at the sites below, then run ${input.verify_command} and report per-file outcomes. Do NOT commit or push.\n\nChange: ${input.instruction}\n\nSites:\n${hits}`);
 
-  const check = String(yield tool("boundless_bash", { command: input.verify_command }));
+  const check = String(yield tool("boundless_shell", { command: input.verify_command }));
   if (!check.includes("Exit code: 0")) return { report, verified: false, released: false };
 
   const release = yield aux("implementer", `The verified uncommitted diff for "${input.instruction}" is approved. Commit it with the required author, let the pre-commit gate run (never --no-verify), push, and report the commit hash.`);
@@ -388,7 +388,7 @@ burns ~70s per lane. A linked worktree shares the object store:
   (`.worktrees/` is gitignored).
 - Pass `cwd: ".worktrees/<lane>"` straight to `boundless_read`,
   `boundless_edit`, `boundless_write`, `boundless_search`, and
-  `boundless_bash` in the lane's errand.
+  `boundless_shell` in the lane's errand.
 - Lanes commit locally in their worktree; ONE release errand cherry-picks or
   applies the reviewed commits onto `main` and runs the gate there.
 - Clean up with `git worktree remove --force .worktrees/<lane>`.

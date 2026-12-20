@@ -79,7 +79,8 @@ describe("listSatelliteSessionsForThreads (#547)", () => {
 			["bound@laptop", "laptop", true],
 			["bound@MSI", "MSI", false],
 		]);
-		expect(sats[0]?.meta).toEqual({ cwd: "/r", shell: "boundless_bash" });
+		// A pre-#806 client sent its tool name; the descriptor normalizes it to the shell kind.
+		expect(sats[0]?.meta).toEqual({ cwd: "/r", shell: "posix" });
 		expect(sats[1]?.meta).toEqual({ os: "win32" });
 	});
 
@@ -95,6 +96,13 @@ describe("listSatelliteSessionsForThreads (#547)", () => {
 		expect(parseSatelliteMeta("not json")).toEqual({});
 		expect(parseSatelliteMeta(JSON.stringify({ cwd: 3, os: "linux" }))).toEqual({ os: "linux" });
 		expect(parseSatelliteMeta(null)).toEqual({});
+		expect(parseSatelliteMeta(JSON.stringify({ shell: "powershell" }))).toEqual({
+			shell: "powershell",
+		});
+		expect(parseSatelliteMeta(JSON.stringify({ shell: "boundless_cmd" }))).toEqual({
+			shell: "cmd",
+		});
+		expect(parseSatelliteMeta(JSON.stringify({ shell: "fish-tool" }))).toEqual({});
 	});
 
 	it("adds the satellite_ref / satellite_meta columns to a legacy table", () => {
@@ -140,9 +148,9 @@ describe("workspace advertisement satellite meta (#547)", () => {
 			name: "bound",
 			hostName: "box",
 			clientTools: "[]",
-			meta: { cwd: "/srv/bound", shell: "boundless_bash" },
+			meta: { cwd: "/srv/bound", shell: "posix" },
 		});
 		const [ad] = listRemoteWorkspaceSessionsForThreads(db, ["t"], "site-a");
-		expect(ad?.meta).toEqual({ cwd: "/srv/bound", shell: "boundless_bash" });
+		expect(ad?.meta).toEqual({ cwd: "/srv/bound", shell: "posix" });
 	});
 });

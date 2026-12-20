@@ -23,7 +23,7 @@ export function formatMcpProvenance(
 
 /**
  * Resolve a tool call's optional `cwd` argument against the session working
- * directory. Mirrors `boundless_bash`'s `spawnCwd`: an absolute arg wins, a
+ * directory. Mirrors `boundless_shell`'s `spawnCwd`: an absolute arg wins, a
  * relative arg resolves against the session cwd, anything else falls back to
  * the session cwd. This only moves where relative paths resolve — it never
  * moves write confinement, which stays anchored to the session cwd.

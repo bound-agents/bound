@@ -121,7 +121,7 @@ runs do not send replies back, so `notify` to an active auxiliary run always beh
 ## Background tool execution
 
 `bms_bash`, the MCP server commands that run through it, and client shell tools such as
-`boundless_bash` take an optional `background: true`. A background call returns a placeholder at
+`boundless_shell` take an optional `background: true`. A background call returns a placeholder at
 once and the thread keeps working. The placeholder names a background execution id
 (`bg-...`) and how to stop it.
 
@@ -227,12 +227,13 @@ client's working directory:
 | `boundless_search` | Searches directories or individual files with regular expressions; `paths` searches several at once. |
 | `boundless_find_symbol` | Finds a symbol's definitions and references with tree-sitter; each hit carries an edit-ready line anchor. |
 | `boundless_ast_query` | Runs a structural tree-sitter query (preset, node types, or S-expression) over source files. |
-| `boundless_bash` | Executes a shell command under platform write confinement. |
+| `boundless_shell` | Executes a command with the target satellite's own shell (bash/sh, PowerShell, or Command Prompt) under platform write confinement. |
+| `boundless_shell_info` | Reports the target satellite's shell kind, executable path, version, OS and architecture, and sandbox mode without running a command. |
 | `boundless_copy` | Copies a file between the host and Bound's virtual filesystem. |
 | `boundless_processes` | Lists the current user's host processes and kills processes descended from this session's shell commands. Not available on Windows. |
 | `boundless_mcp_tasks` | Lists, resumes, or cancels MCP tasks started by task-backed `boundless` MCP tool calls. `action` is `list` (default; optional `server` filter), `resume`, or `cancel`; `resume` and `cancel` take `server` and `task_id` and need the server to be running. Registered when `boundless` manages MCP servers. |
 
-The file tools and `boundless_bash` accept an optional `cwd` that sets the directory relative
+The file tools and `boundless_shell` accept an optional `cwd` that sets the directory relative
 paths resolve against, such as a worktree or subdirectory. Write confinement and the system
 database guard stay anchored to the session working directory whatever `cwd` names.
 `boundless_read_structure` only reads files inside its effective `cwd`.

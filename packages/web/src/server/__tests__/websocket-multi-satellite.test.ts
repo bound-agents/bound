@@ -76,7 +76,7 @@ function attach(
 		JSON.stringify({
 			type: "session:configure",
 			tools: tools.map(tool),
-			satellite: { name, cwd: `/src/${name}`, os: "darwin" },
+			satellite: { name, cwd: `/src/${name}`, os: "darwin", shell: "posix" },
 		}),
 	);
 	return { ws, sws };
@@ -88,8 +88,8 @@ function toolPrefix(threadId = "t1"): string {
 
 describe("multiple satellites on one thread (#547)", () => {
 	it("keeps every tool-bearing session registered with its own satellite ref", () => {
-		attach("alpha", ["boundless_read", "boundless_bash"]);
-		const beta = attach("beta", ["boundless_read", "boundless_bash"]);
+		attach("alpha", ["boundless_read", "boundless_shell"]);
+		const beta = attach("beta", ["boundless_read", "boundless_shell"]);
 		expect(beta.ws.frames("session:evicted")).toHaveLength(0);
 		const rows = db
 			.query(
@@ -100,7 +100,7 @@ describe("multiple satellites on one thread (#547)", () => {
 		expect(JSON.parse(rows[0]?.satellite_meta ?? "{}")).toEqual({
 			cwd: "/src/alpha",
 			os: "darwin",
-			shell: "boundless_bash",
+			shell: "posix",
 		});
 	});
 

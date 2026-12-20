@@ -63,6 +63,7 @@ import {
 	capToolResultContent,
 	clientResultPayloadSchema,
 	countTokens,
+	describeRetiredShellTool,
 	errorPayloadSchema,
 	formatError,
 	HLC_ZERO,
@@ -272,9 +273,9 @@ function containsRoutingSuggestion(content: string): boolean {
 
 /**
  * Default wall-clock ceiling for a single bms_bash (sandbox) command, in ms.
- * Mirrors boundless_bash's DEFAULT_TIMEOUT_MS (packages/less/src/tools/bash.ts)
+ * Mirrors boundless_shell's DEFAULT_TIMEOUT_MS (packages/less/src/tools/bash.ts)
  * so the two bash tools expose the same `timeout` contract and default. NOTE on
- * the residual difference: boundless_bash runs a subprocess and enforces the
+ * the residual difference: boundless_shell runs a subprocess and enforces the
  * timeout with SIGTERM/SIGKILL, whereas the sandbox runs in the unkernel Linux
  * guest — the timeout fires an AbortSignal and the executor's watchdog stops
  * the VM, so the next command boots a fresh one.
@@ -348,7 +349,7 @@ export interface BoundPreparedFrame extends PreparedLoopFrame {
 const RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS = 30_000;
 
 /**
- * #384: a background client tool call (e.g. `boundless_bash` with
+ * #384: a background client tool call (e.g. `boundless_shell` with
  * `background: true`) waits this long past its own `timeout` arg for the
  * client's verdict; without a `timeout` arg it waits the default below.
  */
@@ -4381,6 +4382,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		toolCall: ParsedToolCall,
 		parentCtx?: Context,
 	): Promise<ToolDispatchResult> {
+		// #806: the per-platform shell names are retired. A call naming one that
+		// nothing registers (a pre-#806 client still may) gets the rename, never a
+		// sandbox fallback or a missing-session error.
+		const registered =
+			this.config.clientTools?.has(toolCall.name) || this.config.toolRegistry?.has(toolCall.name);
+		const retiredShell = registered ? undefined : describeRetiredShellTool(toolCall.name);
+		if (retiredShell) return { content: `Error: ${retiredShell}`, exitCode: 1 };
 		// Registry-based dispatch (new path)
 		if (this.config.toolRegistry) {
 			const tool = this.config.toolRegistry.get(toolCall.name);
@@ -4392,7 +4400,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			}
 
 			// #384: opt-in background execution for sandbox (bms_bash, MCP bridge
-			// commands) and client (boundless_bash, ...) tools. The placeholder
+			// commands) and client (boundless_shell, ...) tools. The placeholder
 			// returns now; the dispatcher-owned runner delivers the real result.
 			if (
 				toolCall.input.background === true &&

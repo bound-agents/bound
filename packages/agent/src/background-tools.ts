@@ -3,7 +3,7 @@
  *
  * A tool call made with `background: true` (bms_bash — including MCP bridge
  * subcommands dispatched through it — and client tools such as
- * boundless_bash) returns a `DeferredToolResult` immediately so the loop keeps
+ * boundless_shell) returns a `DeferredToolResult` immediately so the loop keeps
  * going. The real work runs here, out of band, and its result lands on the
  * persisted placeholder through `resolveDeferredToolResult` — the same
  * resolution path a background `aux.invoke` (#76) uses — which re-wakes the

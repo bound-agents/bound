@@ -119,7 +119,12 @@ export class WorkspaceWorker {
 		client.on("workspace:thread_unbound", this.onUnbound);
 		client.configureTools(tools, {
 			systemPromptAddition: this.systemPromptAddition(),
-			satellite: { name: this.opts.name, cwd: this.worktrees.repoPath, os: process.platform },
+			satellite: {
+				name: this.opts.name,
+				cwd: this.worktrees.repoPath,
+				os: process.platform,
+				shell: this.opts.shell.kind,
+			},
 		});
 		client.registerWorkspace(this.opts.name);
 		const interval = this.opts.sweepIntervalMs ?? Math.min(this.opts.idleTtlMs, 60_000);

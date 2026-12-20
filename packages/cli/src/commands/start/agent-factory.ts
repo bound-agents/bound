@@ -513,7 +513,7 @@ export function createAgentLoopFactory(
 			const auxClientToolDefs = auxClientTools ? Array.from(auxClientTools.values()) : [];
 			// A persona allowlist also scopes the session's client tools (#663): a
 			// read-only persona dispatched from a boundless thread gets the file
-			// readers but not `boundless_bash`. Name what it withheld so the aux
+			// readers but not `boundless_shell`. Name what it withheld so the aux
 			// reports a tooling boundary instead of guessing at a missing shell.
 			const withheldClientTools =
 				parentClientTools && params.allowlistedTools

@@ -431,8 +431,9 @@ describe("Windows lowbox strict grants", () => {
 	const shell = {
 		command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
 		execFlag: "-Command",
-		toolName: "boundless_pwsh",
+		toolName: "boundless_shell",
 		label: "PowerShell",
+		kind: "powershell",
 	};
 	const deny = ["C:\\Users\\alice\\.ssh", "C:\\Users\\alice\\.aws"];
 

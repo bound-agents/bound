@@ -250,10 +250,10 @@ describe("satellite roster in Live State (#547)", () => {
 	it("renders each satellite with cwd, OS, shell, and liveness", () => {
 		const lines = render(listThreadSatellites(db, ["t"], LOCAL));
 		expect(lines).toContain(
-			'<session satellite="bound@laptop" host="laptop" cwd="/src/bound" shell="boundless_bash" live="true"/>',
+			'<session satellite="bound@laptop" host="laptop" cwd="/src/bound" shell="posix" live="true"/>',
 		);
 		expect(lines).toContain(
-			'<session satellite="bound@MSI" host="MSI" os="win32" shell="boundless_pwsh" live="true"/>',
+			'<session satellite="bound@MSI" host="MSI" os="win32" shell="powershell" live="true"/>',
 		);
 		expect(lines).toContain('<session satellite="bound@old" host="old" live="false"/>');
 	});

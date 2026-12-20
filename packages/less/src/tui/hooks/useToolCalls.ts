@@ -46,7 +46,7 @@ export interface UseToolCallsResult {
  * - State: `Map<string, { controller: AbortController, toolName: string, startTime: number, stdout?: string }>`
  * - Uses client.onToolCall to register handler which receives tool:call events
  * - Listens to `client.on("tool:cancel", ...)`: aborts matching controller
- * - For boundless_bash: uses bashToolWithStreaming with onStdoutChunk callback
+ * - For boundless_shell: uses bashToolWithStreaming with onStdoutChunk callback
  */
 export function useToolCalls(
 	client: BoundClient | null,

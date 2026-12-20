@@ -6,20 +6,23 @@ import { type ResolvedShell, resolveShell } from "../tools/shell";
 const BASH: ResolvedShell = {
 	command: "bash",
 	execFlag: "-c",
-	toolName: "boundless_bash",
+	toolName: "boundless_shell",
 	label: "POSIX shell (bash)",
+	kind: "posix",
 };
 const PWSH: ResolvedShell = {
 	command: "pwsh",
 	execFlag: "-Command",
-	toolName: "boundless_pwsh",
+	toolName: "boundless_shell",
 	label: "PowerShell",
+	kind: "powershell",
 };
 const CMD: ResolvedShell = {
 	command: "cmd.exe",
 	execFlag: "/c",
-	toolName: "boundless_cmd",
+	toolName: "boundless_shell",
 	label: "Windows Command Prompt (cmd.exe)",
+	kind: "cmd",
 };
 
 function emptyStream(): ReadableStream<Uint8Array> {
@@ -143,7 +146,7 @@ describe("shell complexity check (#170)", () => {
 		expect(loop.result.isError).toBe(true);
 		expect(loop.spawned).toEqual([]);
 		expect(loop.text).toContain("a for loop");
-		expect(loop.text).toContain("boundless_cmd rejected");
+		expect(loop.text).toContain("boundless_shell rejected");
 		expect(loop.text).toContain("boundless_read");
 
 		for (const [command, reason] of [

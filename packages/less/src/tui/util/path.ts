@@ -76,7 +76,7 @@ export function tildifyTextFrom(home: string, text: string): string {
  *
  * Used for tool_result bodies, where absolute paths appear as substrings (e.g.
  * `Wrote 1234 bytes to /Users/.../foo.ts`, `Error: ENOENT: ...`, or arbitrary
- * stdout from boundless_bash).
+ * stdout from boundless_shell).
  */
 export function tildifyText(text: string): string {
 	return tildifyTextFrom(HOME, text);

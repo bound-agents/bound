@@ -37,6 +37,7 @@ export * from "./rollout.js";
 export * from "./satellite-ref.js";
 export * from "./search.js";
 export * from "./shell-complexity.js";
+export * from "./shell-tool.js";
 export * from "./site-id-span-processor.js";
 export * from "./strings.js";
 export * from "./syntax.js";

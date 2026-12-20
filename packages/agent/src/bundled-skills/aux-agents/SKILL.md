@@ -75,7 +75,7 @@ investigator and overprompted to compensate.
   allowlist.
 - **The allowlist scopes session tools too.** From a boundless thread, an
   aux inherits the client session's tools (`boundless_read`,
-  `boundless_edit`, `boundless_bash`, `boundless_processes`, ...) filtered
+  `boundless_edit`, `boundless_shell`, `boundless_processes`, ...) filtered
   by the same `tools` list. A read-only list (`boundless_read`,
   `boundless_search`, `bms_bash`) leaves the identity without a host shell:
   it can read the checkout but cannot run `ps`, profilers, test runners, or

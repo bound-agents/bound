@@ -9,8 +9,8 @@ export type ToolDisplayKind =
 	"shell" | "read" | "search" | "query" | "write" | "edit" | "yard" | "other";
 
 export function classifyTool(name: string): ToolDisplayKind {
-	// isShellToolName is anchored on `boundless_`; the `_bash` suffix also
-	// covers the sandbox shell (bms_bash).
+	// isShellToolName covers boundless_shell and the retired per-platform
+	// names in history; the `_bash` suffix also covers the sandbox shell (bms_bash).
 	if (isShellToolName(name) || name.endsWith("_bash")) return "shell";
 	if (name === "query") return "query";
 	if (name === "yard") return "yard";

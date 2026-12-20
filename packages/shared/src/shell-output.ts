@@ -2,7 +2,7 @@
  * Display projection for shell tool results (#534).
  *
  * Shell tools persist a model-facing body the agent reads verbatim:
- * `boundless_bash` / `boundless_pwsh` / `boundless_cmd` emit
+ * `boundless_shell` (and the retired `boundless_bash` / `boundless_pwsh` / `boundless_cmd`) emit
  * `Exit code: N\nstdout:\n…\nstderr:\n…` (optionally preceded by sandbox /
  * guard note lines), and `bms_bash` merges non-empty stdout and stderr with a
  * `Command completed successfully` / `Exit code: N` placeholder for silent
@@ -11,20 +11,20 @@
  * render through this projection: the LLM-facing contract stays unchanged.
  */
 
+import { isShellToolName, legacyShellKind, type ShellKind, shellKindLang } from "./shell-tool.js";
 import { splitToolGuardNotes, type ToolGuardVerdict } from "./tool-guard.js";
 
-/** Shell tool names across the sandbox (`bms_bash`) and boundless host shells. */
-const SHELL_TOOL_RE = /^(?:bash|bms_bash|boundless_(?:bash|sh|zsh|pwsh|powershell|cmd))$/;
-
 export function isShellDisplayToolName(name: string): boolean {
-	return SHELL_TOOL_RE.test(name);
+	return name === "bash" || name === "bms_bash" || isShellToolName(name);
 }
 
-/** Highlighter language for a shell tool's `command` argument. */
-export function shellLangForTool(name: string): "bash" | "powershell" | "bat" {
-	if (/_(?:pwsh|powershell)$/.test(name)) return "powershell";
-	if (name.endsWith("_cmd")) return "bat";
-	return "bash";
+/**
+ * Highlighter language for a shell tool's `command` argument. A retired name
+ * carries its shell; `boundless_shell` uses `kind` when the caller knows the
+ * satellite's shell, else bash.
+ */
+export function shellLangForTool(name: string, kind?: ShellKind): "bash" | "powershell" | "bat" {
+	return shellKindLang(kind ?? legacyShellKind(name) ?? "posix");
 }
 
 const DURATION_TAIL_RE = /(?:^|\n)\[duration: (\d+(?:\.\d+)?)s\]\s*$/;

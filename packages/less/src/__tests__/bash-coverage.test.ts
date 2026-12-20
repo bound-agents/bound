@@ -11,7 +11,7 @@ import { resolveShell } from "../tools/shell";
 setDefaultTimeout(15000);
 
 const shell = resolveShell(undefined);
-const isPosix = shell.toolName === "boundless_bash";
+const isPosix = shell.kind === "posix";
 const normalizeEol = (s: string) => s.replace(/\r\n/g, "\n");
 
 /** First text item after the provenance block. */
@@ -90,7 +90,8 @@ describe("bash tool — streaming, db-guard, abort", () => {
 		const badShell: ResolvedShell = {
 			command: "/nonexistent/boundless-shell-xyz-does-not-exist",
 			execFlag: "-c",
-			toolName: "boundless_bash",
+			toolName: "boundless_shell",
+			kind: "posix",
 			label: "missing shell",
 		};
 		const result = (await bashToolWithStreaming(

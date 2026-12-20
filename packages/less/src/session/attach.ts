@@ -394,6 +394,6 @@ function satelliteIdentity(
 		name: satelliteNameFromBasename(basename(cwd)),
 		cwd,
 		os: process.platform,
-		shell: (shell ?? resolveShell(undefined)).toolName,
+		shell: (shell ?? resolveShell(undefined)).kind,
 	};
 }

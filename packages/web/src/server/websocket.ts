@@ -60,6 +60,7 @@ import {
 	getBuildInfo,
 	getTraceExporter,
 	isSatelliteToolName,
+	normalizeShellKind,
 	reExportSpans,
 	resolveClientToolTarget,
 	SESSION_CAPABILITIES_FRAME,
@@ -1059,12 +1060,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		return `${conn.workspaceName ?? conn.satelliteName ?? "boundless"}@${localHostName()}`;
 	}
 
-	/** The shell tool a connection registers, for the satellite roster. */
+	/** The shell kind a connection runs `boundless_shell` with, for the satellite roster. */
 	function satelliteMetaOf(conn: ClientConnection): SatelliteMeta {
+		// A pre-#806 client registers a per-platform shell tool and may send that
+		// tool name as `satellite.shell`; both normalize to the shell kind.
 		const shell =
-			conn.satelliteMeta.shell ??
-			["boundless_bash", "boundless_pwsh", "boundless_cmd"].find((t) => conn.clientTools.has(t));
-		return { ...conn.satelliteMeta, ...(shell ? { shell } : {}) };
+			normalizeShellKind(conn.satelliteMeta.shell) ??
+			[...conn.clientTools.keys()].map(normalizeShellKind).find((k) => k !== undefined);
+		const { shell: _raw, ...rest } = conn.satelliteMeta;
+		return { ...rest, ...(shell ? { shell } : {}) };
 	}
 
 	/**
@@ -1764,7 +1768,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// the session-loss reaper. A result for an entry still processing is
 			// one nothing expired: discarding it here left the row wedged in
 			// 'processing' forever, and the client-side
-			// boundless_bash default timeout (300s) equals the old 5-minute cutoff,
+			// boundless_shell default timeout (300s) equals the old 5-minute cutoff,
 			// so any command running to its full timeout — git commit with slow
 			// pre-commit hooks being the canonical case — ALWAYS came back a few
 			// kill-grace seconds past the cutoff and was silently dropped, stalling
@@ -1799,7 +1803,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Universal tool-result cap. Backstop for client-side tools that don't
 			// enforce their own byte caps (or for misbehaving clients writing
 			// arbitrary content). Per-tool caps in well-behaved client tools
-			// (e.g., boundless_bash's 50KB/half) run first; this catches the gap.
+			// (e.g., boundless_shell's 50KB/half) run first; this catches the gap.
 			// The truncation marker embedded in the content is itself observable
 			// in the persisted messages row, so no separate log is emitted here.
 			//
@@ -2898,7 +2902,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		 *      liveness signal and is left to the TTL/idle path — never force-closed.
 		 *   2. It has not been heard from within `staleMs`. The client heartbeats on
 		 *      a timer independent of tool execution, so a healthy editor mid-long-
-		 *      `boundless_bash` keeps its stamp fresh and is spared; only a stalled
+		 *      `boundless_shell` keeps its stamp fresh and is spared; only a stalled
 		 *      event loop lets the stamp age out.
 		 *   3. It is holding an in-flight client tool call — the only case with a
 		 *      wedged thread to free. This bounds the blast radius: a silent-but-idle

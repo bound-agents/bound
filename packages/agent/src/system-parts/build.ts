@@ -21,7 +21,7 @@ export const ENVIRONMENT_PARAGRAPH =
 	"interfaces, or **boundless** — a terminal coding client that connects to a bound daemon " +
 	"over WebSocket and renders your responses in an Ink-based TUI. Boundless provides its " +
 	"own filesystem tools (`boundless_read`, `boundless_write`, `boundless_edit`, " +
-	"`boundless_bash`) scoped to the user's local working directory; those tools are only " +
+	"`boundless_shell`) scoped to the user's local working directory; those tools are only " +
 	"present when the current thread is a boundless thread. Which surface originated the " +
 	"current turn is noted in the context that follows this prompt. If you ever need to know " +
 	"more about the system and its capabilities — _your_ capabilities — check the `bound-reference` " +
@@ -127,7 +127,7 @@ function buildOrientationBlock(
 			"### Additional MCP Commands",
 			commandList,
 			"",
-			`These are MCP server commands dispatched through the \`${SANDBOX_BASH_TOOL_NAME}\` sandbox shell — NOT \`boundless_bash\`, which a boundless session surfaces separately and which targets the host's real working directory. Run \`<server-name> --help\` for details.`,
+			`These are MCP server commands dispatched through the \`${SANDBOX_BASH_TOOL_NAME}\` sandbox shell — NOT \`boundless_shell\`, which a boundless session surfaces separately and which targets the host's real working directory. Run \`<server-name> --help\` for details.`,
 			"",
 		);
 	}
@@ -256,7 +256,7 @@ function buildHostCapabilitiesBlock(db: Database, siteId: string | undefined): s
 	if (servers.length > 0) {
 		lines.push(`MCP servers: ${servers.join(", ")}`);
 		lines.push(
-			`  ↳ Reach these as commands through the \`${SANDBOX_BASH_TOOL_NAME}\` sandbox shell (e.g. \`${servers[0]} --help\`) — see the Additional MCP Commands section. \`boundless_bash\`, when present, runs on the host disk and cannot reach them.`,
+			`  ↳ Reach these as commands through the \`${SANDBOX_BASH_TOOL_NAME}\` sandbox shell (e.g. \`${servers[0]} --help\`) — see the Additional MCP Commands section. \`boundless_shell\`, when present, runs on the host disk and cannot reach them.`,
 		);
 	}
 	if (platforms.length > 0) {

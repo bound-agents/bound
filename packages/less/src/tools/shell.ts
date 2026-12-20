@@ -1,4 +1,9 @@
 import { existsSync } from "node:fs";
+import {
+	isShellToolName as isSharedShellToolName,
+	SHELL_TOOL_NAME,
+	type ShellKind,
+} from "@bound/shared";
 
 /**
  * Extract the final path segment, splitting on both POSIX (`/`) and Windows
@@ -12,21 +17,23 @@ function shellBasename(shellPath: string): string {
 }
 
 /**
- * A resolved shell for the boundless `bash`-family tool. The shell determines
- * both the subprocess invocation (`command` + `execFlag`) and the LLM-facing
- * tool identity (`toolName` + `label`). The tool name varies with the shell so
- * that smaller models are not confused by a name/semantics mismatch — e.g. a
- * PowerShell session surfaces `boundless_pwsh`, not `boundless_bash`.
+ * A resolved shell for the boundless shell tool. The shell determines the
+ * subprocess invocation (`command` + `execFlag`) and the `kind` reported by
+ * `boundless_shell_info` and the satellite roster. The LLM-facing name is
+ * always `boundless_shell` (#806): each satellite runs it with its own shell,
+ * so `target` reaches any satellite regardless of the caller's shell.
  */
 export interface ResolvedShell {
 	/** Executable to spawn (bare name resolved on PATH, or an absolute path). */
 	command: string;
 	/** Flag that introduces the command string: `-c`, `/c`, or `-Command`. */
 	execFlag: string;
-	/** LLM-facing tool name: `boundless_bash` | `boundless_cmd` | `boundless_pwsh`. */
+	/** LLM-facing tool name: always `boundless_shell`. */
 	toolName: string;
 	/** Human-readable shell description for the tool's `description` field. */
 	label: string;
+	/** Shell family: picks the complexity parser and highlighter. */
+	kind: ShellKind;
 }
 
 /** Injectable dependencies so platform/PATH behavior is testable off-Windows. */
@@ -45,13 +52,9 @@ export interface ShellResolverDeps {
  * Classify a shell executable (path or bare name) into a {@link ResolvedShell}.
  * The family is derived from the basename, lowercased and with a trailing
  * `.exe` stripped:
- *   - `cmd`                  → `/c`,       `boundless_cmd`
- *   - `powershell` | `pwsh`  → `-Command`, `boundless_pwsh`
- *   - everything else        → `-c`,       `boundless_bash` (POSIX `-c` semantics)
- *
- * POSIX variants (sh/bash/zsh/dash/fish/…) share `boundless_bash` because they
- * share the `<shell> -c "<command>"` invocation contract and POSIX-style command
- * strings; the genuinely different shells (cmd, PowerShell) get distinct names.
+ *   - `cmd`                  → `/c`,       kind `cmd`
+ *   - `powershell` | `pwsh`  → `-Command`, kind `powershell`
+ *   - everything else        → `-c`,       kind `posix` (POSIX `-c` semantics)
  */
 function classifyShell(shellPath: string): ResolvedShell {
 	const base = shellBasename(shellPath)
@@ -61,40 +64,37 @@ function classifyShell(shellPath: string): ResolvedShell {
 		return {
 			command: shellPath,
 			execFlag: "/c",
-			toolName: "boundless_cmd",
+			toolName: SHELL_TOOL_NAME,
 			label: "Windows Command Prompt (cmd.exe)",
+			kind: "cmd",
 		};
 	}
 	if (base === "powershell" || base === "pwsh") {
 		return {
 			command: shellPath,
 			execFlag: "-Command",
-			toolName: "boundless_pwsh",
+			toolName: SHELL_TOOL_NAME,
 			label: "PowerShell",
+			kind: "powershell",
 		};
 	}
 	return {
 		command: shellPath,
 		execFlag: "-c",
-		toolName: "boundless_bash",
+		toolName: SHELL_TOOL_NAME,
 		label: `POSIX shell (${base})`,
+		kind: "posix",
 	};
 }
 
 /**
- * Whether a tool name is the boundless shell tool, across every name
- * {@link classifyShell} can mint (`boundless_bash` for the POSIX family,
- * `boundless_pwsh` for PowerShell, `boundless_cmd` for cmd.exe). The `sh`/`zsh`/
- * `powershell` alternatives are accepted defensively even though the POSIX
- * family currently collapses to `boundless_bash`.
- *
- * Single source of truth co-located with the names it recognizes, so display
- * (`tui`) and ACP mapping (`acp`) layers can't drift from the minted set —
- * which is exactly how the old `toolName.endsWith("_bash")` guess missed
- * PowerShell and cmd.
+ * Whether a tool name is the boundless shell tool: `boundless_shell`, or a
+ * retired per-platform name (`boundless_bash` / `boundless_pwsh` /
+ * `boundless_cmd`) that persisted history may still carry. Display and ACP
+ * mapping use it; dispatch only ever sees `boundless_shell`.
  */
 export function isShellToolName(toolName: string): boolean {
-	return /^boundless_(bash|sh|zsh|pwsh|powershell|cmd)$/.test(toolName);
+	return isSharedShellToolName(toolName);
 }
 
 /**

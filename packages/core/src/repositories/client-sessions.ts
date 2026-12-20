@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { normalizeShellKind } from "@bound/shared";
 import type { NotNull } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
@@ -120,7 +121,7 @@ export function listRemoteClientToolsForThreads(
 export interface SatelliteMeta {
 	cwd?: string;
 	os?: string;
-	/** Shell tool the satellite registers (`boundless_bash` / `boundless_pwsh` / `boundless_cmd`). */
+	/** Shell kind the satellite runs `boundless_shell` with (`posix` / `powershell` / `cmd`). */
 	shell?: string;
 }
 
@@ -133,7 +134,8 @@ export function parseSatelliteMeta(raw: string | null | undefined): SatelliteMet
 		const out: SatelliteMeta = {};
 		if (typeof parsed.cwd === "string") out.cwd = parsed.cwd;
 		if (typeof parsed.os === "string") out.os = parsed.os;
-		if (typeof parsed.shell === "string") out.shell = parsed.shell;
+		const shell = normalizeShellKind(parsed.shell);
+		if (shell) out.shell = shell;
 		return out;
 	} catch {
 		return {};

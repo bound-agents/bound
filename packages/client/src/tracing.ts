@@ -17,7 +17,7 @@ export interface ClientToolTracingResult<T> {
 }
 
 export interface WrapToolCallOptions {
-	/** Tool name for the `tool.name` attribute (e.g. "boundless_bash"). */
+	/** Tool name for the `tool.name` attribute (e.g. "boundless_shell"). */
 	toolName?: string;
 }
 

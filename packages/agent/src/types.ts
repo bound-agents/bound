@@ -23,7 +23,7 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	/**
 	 * Dispatcher-owned background runner (#384). When set, `background: true`
 	 * on a sandbox (`bms_bash`, MCP bridge commands) or client tool
-	 * (`boundless_bash`, ...) returns a placeholder immediately and the tool
+	 * (`boundless_shell`, ...) returns a placeholder immediately and the tool
 	 * runs out of band; absent, such calls are refused with an error.
 	 */
 	backgroundTools?: import("./background-tools").BackgroundToolManager;

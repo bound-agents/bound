@@ -9,7 +9,7 @@
  * The collapsed-row preview follows the TUI's `summarizeToolArgs`: the one
  * argument that identifies the call (command, path, SQL) instead of a blob.
  */
-import { shellLangForTool } from "@bound/shared/shell-output";
+import { isShellDisplayToolName, shellLangForTool } from "@bound/shared/shell-output";
 
 type ToolInputField =
 	| { key: string; kind: "scalar"; value: string; tone: "string" | "number" | "boolean" | "null" }
@@ -26,7 +26,7 @@ type ToolKind = "shell" | "query" | "read" | "write" | "edit" | "search" | "othe
 
 function classifyTool(name: string): ToolKind {
 	if (name === "query") return "query";
-	if (name === "bash" || /_(bash|pwsh|cmd)$/.test(name)) return "shell";
+	if (isShellDisplayToolName(name)) return "shell";
 	if (name === "read" || name.endsWith("_read")) return "read";
 	if (name === "write" || name.endsWith("_write")) return "write";
 	if (name === "edit" || name.endsWith("_edit")) return "edit";

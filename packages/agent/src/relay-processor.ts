@@ -62,6 +62,7 @@ import {
 	createScopedTraceCollector,
 	credentialMutatePayloadSchema,
 	credentialRefreshPayloadSchema,
+	describeRetiredShellTool,
 	extractTraceContext,
 	hostMcpToolsSchema,
 	hostModelsSchema,
@@ -2023,15 +2024,27 @@ export class RelayProcessor {
 			payload.target ?? clientToolTargetRef(payload.tool_name, payload.args),
 		);
 		if (!connectionId) {
+			const targetRef = payload.target ?? clientToolTargetRef(payload.tool_name, payload.args);
 			this.logger.warn("[relay] client_tool: no live local WS session for thread/tool", {
 				threadId: payload.thread_id,
 				tool: payload.tool_name,
+				target: targetRef,
 				entryId: entry.id,
 			});
-			this.relayClientError(entry, "No live client session on this host for the requested tool", {
-				retriable: true,
-				definitely_not_executed: true,
-			});
+			// #806: name the mismatch. A retired shell name is a rename, not a
+			// missing session; a targeted call names the satellite it missed.
+			const retired = describeRetiredShellTool(payload.tool_name);
+			this.relayClientError(
+				entry,
+				retired ??
+					(targetRef
+						? `satellite ${targetRef} is not attached to ${this.siteId} with ${payload.tool_name} (it may have disconnected, or it does not register that tool)`
+						: `no live client session on ${this.siteId} registers ${payload.tool_name} for this thread`),
+				{
+					retriable: retired === undefined,
+					definitely_not_executed: true,
+				},
+			);
 			return null;
 		}
 

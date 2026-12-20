@@ -44,9 +44,9 @@ export const PERMISSION_OPTIONS: PermissionOption[] = [
  * ACP ToolKind hint, which clients use to pick icons and UI treatment. Unknown
  * names fall back to "other".
  *
- * The boundless shell tool is named dynamically (`resolveShell().toolName`,
- * e.g. `boundless_bash` / `boundless_pwsh`), so we match by suffix rather than
- * an exact name. MCP tools carry the `boundless_mcp_` prefix and are treated as
+ * The shell tool is `boundless_shell`; persisted history may still carry the
+ * retired `boundless_bash` / `boundless_pwsh` names, so `isShellToolName`
+ * accepts both. MCP tools carry the `boundless_mcp_` prefix and are treated as
  * generic "other" since their behavior is opaque.
  */
 /**

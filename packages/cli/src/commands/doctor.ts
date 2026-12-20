@@ -1254,7 +1254,7 @@ async function checkSandbox(state: DoctorState): Promise<void> {
 				"sandbox",
 				"sandbox.boundless",
 				"pass",
-				"seatbelt (/usr/bin/sandbox-exec) available for boundless_bash",
+				"seatbelt (/usr/bin/sandbox-exec) available for boundless_shell",
 			);
 		} else {
 			add(
@@ -1262,7 +1262,7 @@ async function checkSandbox(state: DoctorState): Promise<void> {
 				"sandbox",
 				"sandbox.boundless",
 				"warn",
-				"/usr/bin/sandbox-exec missing; boundless_bash cannot confine writes",
+				"/usr/bin/sandbox-exec missing; boundless_shell cannot confine writes",
 				"reinstall the macOS command-line tools or use /sandbox off per thread",
 			);
 		}
@@ -1282,7 +1282,7 @@ async function checkSandbox(state: DoctorState): Promise<void> {
 				"sandbox",
 				"sandbox.boundless",
 				"warn",
-				"bubblewrap (bwrap) not installed; boundless_bash cannot confine writes",
+				"bubblewrap (bwrap) not installed; boundless_shell cannot confine writes",
 				"install bubblewrap (apt install bubblewrap / dnf install bubblewrap)",
 			);
 		} else {
