@@ -4,7 +4,9 @@
 worktrees := justfile_directory() / ".worktrees"
 
 # On Windows, resolve relative config paths from the caller, not the checkout.
-export BOUND_INSTALL_CWD := invocation_directory()
+# invocation_directory() is cygpath-converted on Windows (/c/...), which
+# PowerShell cannot resolve; the _native variant keeps C:\... as-is.
+export BOUND_INSTALL_CWD := invocation_directory_native()
 
 # Show available recipes.
 _default:
