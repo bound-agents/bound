@@ -595,12 +595,10 @@ export class WsSyncClient {
 
 		// Wire up WsTransport peer
 		if (this.config.wsTransport && this.symmetricKey) {
-			const sendFrame = (frame: Uint8Array): boolean => {
-				if (this.sendState === "pressured") {
-					return false;
-				}
-				return this.send(frame);
-			};
+			// send() re-polls the live buffer and clears a stale `pressured` latch.
+			// Short-circuiting on the latch here refused every spool retry after a
+			// large frame drained, until the next liveness tick (#637).
+			const sendFrame = (frame: Uint8Array): boolean => this.send(frame);
 
 			this.config.wsTransport.addPeer(
 				this.config.hubSiteId,

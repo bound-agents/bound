@@ -771,6 +771,56 @@ describe("WsSyncClient", () => {
 			internal.recoverRefusedSends();
 			expect(calls).toEqual(["spool:writable", "changelog"]);
 		});
+
+		it("the transport's sendFrame re-polls a drained buffer instead of trusting a stale latch (#637)", () => {
+			// A large spool frame fills the buffer; the next small frame latches
+			// pressured. Once the buffer drains, the spool's backoff retries go
+			// through the transport's sendFrame, which must clear the latch the same
+			// way send() does rather than refuse until the next liveness tick.
+			let sendFrame: ((frame: Uint8Array) => boolean) | undefined;
+			const client = new WsSyncClient({
+				hubUrl: "http://localhost:3000",
+				privateKey: spokeKeypair.privateKey,
+				siteId: spokeSiteId,
+				keyManager: spokeKeyManager,
+				hubSiteId,
+				backpressureLimit: 100,
+				wsTransport: {
+					addPeer: (_peer: string, fn: (frame: Uint8Array) => boolean) => {
+						sendFrame = fn;
+					},
+					removePeer: () => {},
+					handleChangelogPush: () => {},
+					handleChangelogAck: () => {},
+					drainChangelog: () => {},
+					handleRelayDeliver: () => {},
+					handleRelayAck: () => {},
+					handleSpoolTransfer: () => {},
+					handleSpoolTransferAck: () => {},
+					drainDurableWorkSpool: () => {},
+					runBackfill: async () => {},
+					applySnapshotChunk: () => 0,
+					applyColumnChunk: () => {},
+				} as never,
+			});
+			clients.push(client);
+			const internal = client as unknown as Internal & {
+				symmetricKey: Uint8Array | null;
+				handleOpen(): void;
+			};
+			internal.symmetricKey = new Uint8Array(32).fill(9);
+			internal.ws = fakeWs(200);
+			internal.handleOpen();
+			expect(sendFrame).toBeDefined();
+
+			expect(sendFrame?.(FRAME)).toBe(false);
+			expect(internal.sendState).toBe("pressured");
+
+			if (internal.ws) internal.ws.bufferedAmount = 10;
+			expect(sendFrame?.(FRAME)).toBe(true);
+			expect(internal.sendState).toBe("ready");
+			expect(internal.ws?.sent).toHaveLength(1);
+		});
 	});
 
 	describe("dead-but-OPEN socket detection (#253 spool-transfer wedge, third leg)", () => {
