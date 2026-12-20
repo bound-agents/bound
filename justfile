@@ -3,6 +3,9 @@
 # Absolute path to the .worktrees/ directory, derived from this justfile's location.
 worktrees := justfile_directory() / ".worktrees"
 
+# On Windows, resolve relative config paths from the caller, not the checkout.
+export BOUND_INSTALL_CWD := invocation_directory()
+
 # Show available recipes.
 _default:
     @just --list
@@ -22,6 +25,19 @@ worktree-delete name:
 build:
     bun run build
 
+# Build and install. On Windows, use the service's <config parent>/data/bin.
+[extension(".ps1")]
+[script("powershell.exe", "-NoProfile", "-File")]
+[windows]
+install:
+    $ErrorActionPreference = 'Stop'
+    bun run build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $Installer = Join-Path $PWD 'packages\docs\public\install.ps1'
+    $Dist = Join-Path $PWD 'dist'
+    Push-Location -LiteralPath $env:BOUND_INSTALL_CWD
+    try { & $Installer -SourceDir $Dist } finally { Pop-Location }
+
 # Build, then atomically install bound/boundctl/boundless into ~/.local/bin.
 #
 # Deliberately NOT a plain `cp dist/bound* ~/.local/bin/`: `cp` onto an existing
@@ -36,6 +52,7 @@ build:
 # *same directory* and renaming it over the destination swaps the inode the path
 # points to instead of mutating the one that might still be mapped, which
 # sidesteps the race the same way at the install hop.
+[unix]
 install: build
     mkdir -p ~/.local/bin
     for bin in bound boundctl boundless; do \

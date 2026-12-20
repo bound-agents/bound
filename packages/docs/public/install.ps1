@@ -2,189 +2,242 @@
 # Usage:
 #   irm https://bound-agents.github.io/bound/install.ps1 | iex
 #
+# Local build: .\install.ps1 -SourceDir path\to\dist [-ConfigDir path\to\config]
+#
 # Optional environment variables:
-#   $env:BOUND_VERSION        Specific release tag (e.g. "v0.0.292"). Defaults to latest.
-#   $env:BOUND_INSTALL_DIR    Target directory. Defaults to "$env:LOCALAPPDATA\bound".
-#   $env:BOUND_NO_MODIFY_PATH Set to "1" to skip updating User PATH.
+#   BOUND_CONFIG_DIR     Same directory as bound service install --config-dir.
+#                        Defaults to the installed Bound service's config or $HOME\bound\config.
+#   BOUND_INSTALL_DIR    Legacy explicit destination override (default: <config parent>\data\bin).
+#   BOUND_VERSION        Specific release tag (default: latest).
+#   BOUND_REPO           Release repository (default: bound-agents/bound).
+#   BOUND_NO_MODIFY_PATH Set to "1" to leave user and process PATH unchanged.
 
-$ErrorActionPreference = "Stop"
+param([string] $SourceDir, [string] $ConfigDir)
 
-$Repo = if ($env:BOUND_REPO) { $env:BOUND_REPO } else { "bound-agents/bound" }
-$InstallDir = if ($env:BOUND_INSTALL_DIR) { $env:BOUND_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "bound" }
-$RequestedVersion = $env:BOUND_VERSION
-$NoModifyPath = $env:BOUND_NO_MODIFY_PATH -eq "1"
+# Scope functions and preferences, but keep process environment changes visible to irm | iex.
+& {
+    param([string] $SourceDir, [string] $ConfigDir)
+    $ErrorActionPreference = 'Stop'
+    $Binaries = @('bound', 'boundctl', 'boundless')
 
-# Detect host architecture.
-$Arch = $null
-try {
-    $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-} catch {
-    $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    function Get-FullPath([string] $Path) {
+        [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+    }
+
+    function Get-PathKey([string] $Path) {
+        $Path = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+        if (-not $Path) { return '' }
+        try {
+            $Full = Get-FullPath $Path
+            $Root = [IO.Path]::GetPathRoot($Full)
+            if ($Full.Length -le $Root.Length) { $Root } else { $Full.TrimEnd('\', '/') }
+        } catch { '' }
+    }
+
+    function Add-BinToPath([string] $Path) {
+        $Entries = if ($Path) { @($Path.Split(';') | Where-Object { (Get-PathKey $_) -ine $InstallKey }) }
+        (@($InstallDir) + @($Entries | Where-Object { $null -ne $_ })) -join ';'
+    }
+
+    function Send-EnvironmentChange {
+        # SetEnvironmentVariable would replace REG_EXPAND_SZ with REG_SZ. Keep
+        # unexpanded entries and notify Explorer after writing the registry value.
+        if (-not ('BoundInstaller.EnvironmentChange' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace BoundInstaller {
+    public static class EnvironmentChange {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam,
+            string lParam, uint flags, uint timeout, out UIntPtr result);
+    }
 }
-
-switch -Regex ($Arch) {
-    "^(X64|AMD64)$" {
-        $Target = "windows-x64"
-    }
-    "^Arm64$" {
-        Write-Host "Windows ARM64 detected; installing the windows-x64 binaries (runs via Windows x64 emulation)."
-        $Target = "windows-x64"
-    }
-    default {
-        throw "Unsupported Windows architecture '$Arch'. Bound requires 64-bit Windows (x64 or ARM64)."
-    }
-}
-
-if ($RequestedVersion) {
-    $Tag = "v" + $RequestedVersion.TrimStart("v")
-    $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
-    $VersionLabel = $Tag
-} else {
-    $BaseUrl = "https://github.com/$Repo/releases/latest/download"
-    $VersionLabel = "latest"
-}
-
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bound-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
-$StagedFiles = @()
-
-try {
-    Write-Host "Installing Bound ($VersionLabel) for $Target into $InstallDir..."
-
-    $SumsPath = Join-Path $TempDir "SHA256SUMS"
-    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
-
-    $Checksums = @{}
-    foreach ($line in (Get-Content -Path $SumsPath)) {
-        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-            $Checksums[$matches[2]] = $matches[1].ToLowerInvariant()
+'@
         }
+        $Result = [UIntPtr]::Zero
+        [void][BoundInstaller.EnvironmentChange]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref] $Result)
     }
 
-    $Binaries = @("bound", "boundctl", "boundless")
-    foreach ($bin in $Binaries) {
-        $Asset = "$bin-$Target.exe"
-        $TempFile = Join-Path $TempDir $Asset
-        Write-Host "  downloading $Asset..."
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $TempFile
-
-        if (-not $Checksums.ContainsKey($Asset)) {
-            throw "Checksum for '$Asset' not found in SHA256SUMS."
-        }
-        $Actual = (Get-FileHash -Algorithm SHA256 -Path $TempFile).Hash.ToLowerInvariant()
-        $Expected = $Checksums[$Asset]
-        if ($Actual -ne $Expected) {
-            throw "Checksum mismatch for $Asset (expected $Expected, got $Actual)."
-        }
-    }
-
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-    # 1. Stage every verified binary inside $InstallDir (same volume, so each
-    #    later Move-Item is a rename) before any live target changes.
-    $RunId = [System.Guid]::NewGuid().ToString("N")
-    foreach ($bin in $Binaries) {
-        $Asset = "$bin-$Target.exe"
-        $StagedFile = Join-Path $InstallDir ".$bin.exe.new.$RunId"
-        $StagedFiles += $StagedFile
-        Copy-Item -Path (Join-Path $TempDir $Asset) -Destination $StagedFile -Force
-    }
-
-    # 2. Move each existing target aside as a backup (Windows can rename a
-    #    running .exe), swap the staged one in, and on any failure restore the
-    #    previous set.
-    $Replaced = @()
-    try {
-        foreach ($bin in $Binaries) {
-            $Dest = Join-Path $InstallDir "$bin.exe"
-            $Backup = Join-Path $InstallDir ".$bin.exe.bak.$RunId"
-            $Entry = @{ Dest = $Dest; Backup = $null }
-            if (Test-Path -LiteralPath $Dest) {
-                Move-Item -LiteralPath $Dest -Destination $Backup -Force
-                $Entry.Backup = $Backup
+    function Install-BoundBinaries([string] $InputDir, [string] $AssetSuffix) {
+        [void][IO.Directory]::CreateDirectory($InstallDir)
+        $RunId = [Guid]::NewGuid().ToString('N')
+        $Entries = foreach ($Bin in $Binaries) {
+            @{
+                Source = Join-Path $InputDir "$Bin$AssetSuffix.exe"
+                Dest = Join-Path $InstallDir "$Bin.exe"
+                Stage = Join-Path $InstallDir ".$Bin.exe.new.$RunId"
+                Backup = Join-Path $InstallDir ".$Bin.exe.bak.$RunId"
+                Saved = $false
+                Installed = $false
             }
-            $Replaced += $Entry
-            Move-Item -LiteralPath (Join-Path $InstallDir ".$bin.exe.new.$RunId") -Destination $Dest -Force
         }
-    } catch {
-        $Primary = $_
-        $RestoreFailures = @()
-        foreach ($Entry in $Replaced) {
+        try {
+            # All copies are staged before any live target changes. File.Move
+            # renames a mapped exe without overwriting it or stopping its process.
+            foreach ($Entry in $Entries) { [IO.File]::Copy($Entry.Source, $Entry.Stage) }
             try {
-                if (Test-Path -LiteralPath $Entry.Dest) {
-                    Remove-Item -LiteralPath $Entry.Dest -Force
-                }
-                if ($Entry.Backup) {
-                    Move-Item -LiteralPath $Entry.Backup -Destination $Entry.Dest -Force
+                foreach ($Entry in $Entries) {
+                    if ([IO.File]::Exists($Entry.Dest)) {
+                        [IO.File]::Move($Entry.Dest, $Entry.Backup)
+                        $Entry.Saved = $true
+                    }
+                    [IO.File]::Move($Entry.Stage, $Entry.Dest)
+                    $Entry.Installed = $true
                 }
             } catch {
-                $RestoreFailures += "$($Entry.Dest): $_"
+                $Primary = $_
+                $RestoreFailures = @()
+                for ($Index = $Entries.Count - 1; $Index -ge 0; $Index--) {
+                    $Entry = $Entries[$Index]
+                    try {
+                        if ($Entry.Installed) { [IO.File]::Move($Entry.Dest, $Entry.Stage) }
+                        if ($Entry.Saved) { [IO.File]::Move($Entry.Backup, $Entry.Dest) }
+                    } catch {
+                        $RestoreFailures += "$($Entry.Dest): $_"
+                    }
+                }
+                if ($RestoreFailures.Count) {
+                    throw "Replacing the binaries failed ($Primary); restore also failed: $($RestoreFailures -join '; '). Backups are kept as $InstallDir\.<name>.exe.bak.$RunId"
+                }
+                throw "Replacing the binaries failed ($Primary); the previous binaries were restored."
+            }
+            foreach ($Entry in $Entries) {
+                if ($Entry.Saved) {
+                    # A backup still mapped by a running process may stay behind.
+                    Remove-Item -LiteralPath $Entry.Backup -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } finally {
+            foreach ($Entry in $Entries) {
+                Remove-Item -LiteralPath $Entry.Stage -Force -ErrorAction SilentlyContinue
             }
         }
-        if ($RestoreFailures.Count -gt 0) {
-            throw "Replacing the binaries failed ($Primary); restoring the previous binaries also failed: $($RestoreFailures -join '; '). Backups are kept as $InstallDir\.<name>.exe.bak.$RunId"
-        }
-        throw "Replacing the binaries failed ($Primary); the previous binaries were restored."
     }
 
-    # 3. Drop the backups; one still mapped by a running process stays behind.
-    foreach ($Entry in $Replaced) {
-        if ($Entry.Backup -and (Test-Path -LiteralPath $Entry.Backup)) {
-            Remove-Item -LiteralPath $Entry.Backup -Force -ErrorAction SilentlyContinue
-        }
-    }
-} finally {
-    foreach ($StagedFile in $StagedFiles) {
-        if (Test-Path -LiteralPath $StagedFile) {
-            Remove-Item -LiteralPath $StagedFile -Force -ErrorAction SilentlyContinue
+    function Get-ServiceConfigDir {
+        try {
+            $Service = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Bound' -Name ImagePath -ErrorAction Stop
+        } catch { return }
+        # SCM registers the quoted helper followed by --exec and --config-dir.
+        $Argv = @([regex]::Matches([string] $Service.ImagePath, '"([^"]*)"|(\S+)') | ForEach-Object {
+            if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value }
+        })
+        if (-not $Argv.Count -or [IO.Path]::GetFileName($Argv[0]) -ine 'bound-service.exe') { return }
+        $Index = [Array]::IndexOf($Argv, '--config-dir')
+        if ($Index -ge 0 -and $Index + 1 -lt $Argv.Count -and $Argv[$Index + 1] -match '^(?:[A-Za-z]:[\\/]|\\\\)') {
+            $Argv[$Index + 1]
         }
     }
-    if (Test-Path $TempDir) {
-        Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    if (Test-Path $TempDir) {
-        Write-Warning "Could not remove the temporary download directory $TempDir; delete it by hand."
-    }
-}
 
-$PathAdded = $false
-if (-not $NoModifyPath) {
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Entries = @()
-    if ($UserPath) {
-        $Entries = $UserPath -split ";" | Where-Object { $_ -ne "" }
+    if (-not $ConfigDir) { $ConfigDir = $env:BOUND_CONFIG_DIR }
+    if (-not $ConfigDir) { $ConfigDir = Get-ServiceConfigDir }
+    if (-not $ConfigDir) { $ConfigDir = Join-Path $env:USERPROFILE 'bound\config' }
+    $ConfigDir = Get-FullPath $ConfigDir
+    # Match resolveServicePaths(): data is a sibling of the resolved config directory.
+    $Parent = [IO.Path]::GetDirectoryName($ConfigDir.TrimEnd('\', '/'))
+    if (-not $Parent) { $Parent = [IO.Path]::GetPathRoot($ConfigDir) }
+    $CanonicalDir = [IO.Path]::Combine($Parent, 'data', 'bin')
+    $InstallDir = $CanonicalDir
+    if ($env:BOUND_INSTALL_DIR) { $InstallDir = Get-FullPath $env:BOUND_INSTALL_DIR }
+    $InstallKey = Get-PathKey $InstallDir
+    if ($InstallKey -ine (Get-PathKey $CanonicalDir)) {
+        Write-Warning "BOUND_INSTALL_DIR overrides the service directory ($CanonicalDir); service upgrades won't update $InstallDir."
     }
-    $NormalizedTarget = $InstallDir.TrimEnd("\")
-    $AlreadyPresent = $Entries | Where-Object { $_.TrimEnd("\") -ieq $NormalizedTarget }
-    if (-not $AlreadyPresent) {
-        $NewUserPath = (@($InstallDir) + $Entries) -join ";"
-        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        $PathAdded = $true
+    if ($env:BOUND_NO_MODIFY_PATH -ne '1' -and $InstallDir.Contains(';')) {
+        throw 'The installation directory cannot contain a PATH separator (;) unless BOUND_NO_MODIFY_PATH=1.'
     }
-    if (($env:Path -split ";" | Where-Object { $_.TrimEnd("\") -ieq $NormalizedTarget }).Count -eq 0) {
-        $env:Path = "$InstallDir;$env:Path"
-    }
-}
 
-$BoundExe = Join-Path $InstallDir "bound.exe"
-$InstalledVersion = ""
-try {
-    $InstalledVersion = (& $BoundExe --version 2>$null | Out-String).Trim()
-} catch {
-    $InstalledVersion = ""
-}
+    if ($SourceDir) {
+        Install-BoundBinaries (Get-FullPath $SourceDir) ''
+    } else {
+        $Repo = if ($env:BOUND_REPO) { $env:BOUND_REPO } else { 'bound-agents/bound' }
+        try {
+            $Arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        } catch {
+            $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+        }
+        switch -Regex ($Arch) {
+            '^(X64|AMD64)$' { }
+            '^Arm64$' { Write-Host 'Windows ARM64 detected; installing windows-x64 (via x64 emulation).' }
+            default { throw "Unsupported Windows architecture '$Arch'. Bound requires 64-bit Windows (x64 or ARM64)." }
+        }
+        $Target = 'windows-x64'
+        $VersionLabel = 'latest'
+        $BaseUrl = "https://github.com/$Repo/releases/latest/download"
+        if ($env:BOUND_VERSION) {
+            $VersionLabel = 'v' + $env:BOUND_VERSION.TrimStart('v')
+            $BaseUrl = "https://github.com/$Repo/releases/download/$VersionLabel"
+        }
 
-Write-Host ""
-if ($InstalledVersion) {
-    Write-Host "Installed $InstalledVersion (bound.exe, boundctl.exe, boundless.exe)."
-} else {
+        $TempDir = Join-Path ([IO.Path]::GetTempPath()) ('bound-install-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($TempDir)
+        try {
+            Write-Host "Installing Bound ($VersionLabel) for $Target into $InstallDir..."
+            $SumsPath = Join-Path $TempDir 'SHA256SUMS'
+            Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
+            $Checksums = @{}
+            foreach ($Line in (Get-Content -LiteralPath $SumsPath)) {
+                if ($Line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') { $Checksums[$Matches[2]] = $Matches[1] }
+            }
+            foreach ($Bin in $Binaries) {
+                $Asset = "$Bin-$Target.exe"
+                $TempFile = Join-Path $TempDir $Asset
+                if (-not $Checksums.ContainsKey($Asset)) { throw "Checksum for '$Asset' not found in SHA256SUMS." }
+                Write-Host "  downloading $Asset..."
+                Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $TempFile
+                $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $TempFile).Hash
+                if ($Actual -ine $Checksums[$Asset]) { throw "Checksum mismatch for $Asset (expected $($Checksums[$Asset]), got $Actual)." }
+            }
+            Install-BoundBinaries $TempDir "-$Target"
+        } finally {
+            Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+            if ([IO.Directory]::Exists($TempDir)) { Write-Warning "Could not remove temporary download directory $TempDir." }
+        }
+    }
+
+    $ProcessPath = $env:Path
+    $MachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $ChangePath = $env:BOUND_NO_MODIFY_PATH -ne '1'
+    $UserEnv = if ($ChangePath) { [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+               else { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment') }
+    try {
+        $UserPath = if ($UserEnv) { $UserEnv.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+        if ($ChangePath) {
+            $NewUserPath = Add-BinToPath $UserPath
+            if ($NewUserPath -cne $UserPath) {
+                $Kind = if ($null -eq $UserPath) { 'ExpandString' } else { $UserEnv.GetValueKind('Path') }
+                $UserEnv.SetValue('Path', $NewUserPath, $Kind)
+                try { Send-EnvironmentChange } catch { Write-Warning 'User PATH was saved; sign out and back in to refresh Explorer.' }
+            }
+            $env:Path = Add-BinToPath $ProcessPath
+        }
+    } finally {
+        if ($UserEnv) { $UserEnv.Dispose() }
+    }
+
+    $SearchDirs = @($ProcessPath -split ';') + @($UserPath -split ';') + @($MachinePath -split ';')
+    $SearchDirs += @('.', $CanonicalDir, (Join-Path $env:USERPROFILE '.local\bin'))
+    if ($env:LOCALAPPDATA) { $SearchDirs += Join-Path $env:LOCALAPPDATA 'bound' }
+    $OtherBinaries = foreach ($Dir in ($SearchDirs | ForEach-Object { Get-PathKey $_ } | Sort-Object -Unique)) {
+        if (-not $Dir -or $Dir -ieq $InstallKey) { continue }
+        foreach ($Bin in $Binaries) {
+            $Other = [IO.Path]::Combine($Dir, "$Bin.exe")
+            if ([IO.File]::Exists($Other)) { $Other }
+        }
+    }
+    if ($OtherBinaries) {
+        Write-Warning "Other Bound binaries were left untouched. Copies on machine PATH or in the current directory can take precedence: $($OtherBinaries -join '; ')"
+    }
+
     Write-Host "Installed bound.exe, boundctl.exe, and boundless.exe to $InstallDir."
-}
-if ($PathAdded) {
-    Write-Host "Added $InstallDir to your user PATH (active in this shell and new terminals)."
-}
-Write-Host ""
-Write-Host "Next steps:"
-Write-Host "  mkdir bound; cd bound"
-Write-Host "  bound init --ollama    # or: bound init --hub; bound login --chatgpt"
-Write-Host "  bound start"
+    if ($ChangePath) { Write-Host "Prepended $InstallDir to user and installer-process PATH." }
+    if (-not $SourceDir) {
+        Write-Host 'Use this config directory for bound init, start, and service install:'
+        # Quote for PowerShell, including paths with apostrophes or dollar signs.
+        $ConfigArg = "'" + $ConfigDir.Replace("'", "''") + "'"
+        Write-Host "  bound init --ollama --config-dir $ConfigArg"
+        Write-Host "  bound start --config-dir $ConfigArg"
+        Write-Host "  bound service install --config-dir $ConfigArg  # optional; run as Administrator"
+    }
+} $SourceDir $ConfigDir

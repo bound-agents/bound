@@ -251,6 +251,11 @@ jobs:
           BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe
         run: bun test packages/less/src/__tests__/windows-lowbox-oracle.test.ts --timeout 30000
 
+      - name: Windows installer integration (PowerShell 5.1)
+        if: ${{ runner.os == 'Windows' }}
+        shell: powershell
+        run: .\scripts\__tests__\windows-installer.test.ps1
+
       - name: Unit tests
         # Step-level (not job-level) timeout: a wedged test fails THIS step
         # without cancelling the job, so the summary + upload steps below
