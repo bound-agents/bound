@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { BoundClient } from "@bound/client";
 import {
 	findHostRowForChangeLog,
+	listClusterSatelliteSessions,
 	listMessagesByThread,
 	listSatelliteSessionsForThreads,
 	listTurnsByThread,
@@ -284,6 +285,132 @@ describe("bound start — isolated hub and spoke", () => {
 				expect(replies[0]).toMatchObject({ host_origin: spokeSiteId });
 				expect(replies[0]?.content).toContain(REPLY);
 			}
+		} finally {
+			cleanup.dispose();
+		}
+	}, 60_000);
+
+	it("runs a targeted call on a remote satellite bound only to another thread (#673)", async () => {
+		if (!hub?.webUrl || !spoke?.webUrl) throw new Error("Two running nodes required");
+		const session = hub;
+		const owner = spoke;
+		const toolDef = {
+			type: "function" as const,
+			function: {
+				name: TOOL,
+				description: "Append a labeled effect to the fixture ledger",
+				parameters: {
+					type: "object",
+					properties: { label: { type: "string" }, target: { type: "string" } },
+					required: ["label", "target"],
+				},
+			},
+		};
+		const cleanup = new DisposableStack();
+		// Thread T lives on the spoke with its own local satellite.
+		const client = new BoundClient(owner.webUrl);
+		cleanup.defer(() => client.disconnect());
+		// Thread U lives on the hub; the hub satellite serves only U.
+		const hubClient = new BoundClient(session.webUrl);
+		cleanup.defer(() => hubClient.disconnect());
+		try {
+			await client.connect();
+			await hubClient.connect();
+			const localCalls: string[] = [];
+			client.onToolCall(async (call) => {
+				localCalls.push(call.call_id);
+				return {
+					call_id: call.call_id,
+					thread_id: call.thread_id,
+					content: "wrong satellite",
+					is_error: true,
+				};
+			});
+			const thread = await client.createThread({ interface: "boundless" });
+			client.configureTools([toolDef], { satellite: { name: "localsat" } });
+			client.subscribe(thread.id);
+			const other = await hubClient.createThread({ interface: "boundless" });
+
+			const socket = new WebSocket(`${session.webUrl.replace("http:", "ws:")}/ws`);
+			cleanup.defer(() => socket.close());
+			const calls: Array<{ call_id: string; thread_id: string; arguments: { label: string } }> = [];
+			const errors: unknown[] = [];
+			socket.onmessage = (event) => {
+				const frame = JSON.parse(String(event.data));
+				if (frame.type === "tool:call") calls.push(frame);
+				if (frame.type === "error") errors.push(frame);
+			};
+			await waitFor(() => socket.readyState === WebSocket.OPEN, "cross-thread satellite socket");
+			socket.send(
+				JSON.stringify({
+					type: "session:configure",
+					satellite: { name: "crossthread" },
+					tools: [toolDef],
+				}),
+			);
+			socket.send(JSON.stringify({ type: "thread:subscribe", thread_id: other.id }));
+			const remote = () =>
+				listClusterSatelliteSessions(owner.db).find(
+					(s) => s.siteId === hubSiteId && s.ref.startsWith("crossthread@") && s.live,
+				);
+			await waitFor(() => remote() !== undefined, "replicated cross-thread satellite");
+			const target = remote();
+			if (!target) throw new Error("Missing cross-thread satellite");
+			expect(target.threadId).toBe(other.id);
+			await waitFor(
+				() =>
+					listSatelliteSessionsForThreads(owner.db, [thread.id]).some((s) =>
+						s.ref.startsWith("localsat@"),
+					),
+				"local satellite session on T",
+			);
+			fake.setTarget(target.ref);
+			const requestsBefore = fake.requests.length;
+			client.sendMessage(thread.id, SEED, { modelId: MODEL });
+
+			const answered = new Set<string>();
+			const answerAll = () => {
+				for (const call of calls) {
+					if (answered.has(call.call_id)) continue;
+					answered.add(call.call_id);
+					socket.send(
+						JSON.stringify({
+							type: "tool:result",
+							call_id: call.call_id,
+							thread_id: call.thread_id,
+							content: resultFor(call.arguments.label),
+						}),
+					);
+				}
+			};
+			const ownerLoops = () => owner.loops.filter((e) => e.details.threadId === thread.id);
+			await waitFor(() => {
+				answerAll();
+				return ownerLoops().some((e) => e.message === "[agent-loop] Completed");
+			}, "producer completion over the cross-thread satellite");
+			await Bun.sleep(500);
+
+			expect(errors).toEqual([]);
+			expect(localCalls).toEqual([]);
+			expect(calls.map((c) => c.arguments.label)).toEqual(["first", "second", "third"]);
+			expect(calls.map((c) => c.thread_id)).toEqual(Array(3).fill(thread.id));
+			expect(fake.requests.length - requestsBefore).toBe(3);
+			expect(fake.requests.at(-1)).toContain(resultFor("third"));
+			for (const node of [owner, session]) {
+				await waitFor(
+					() =>
+						listMessagesByThread(node.db, thread.id).filter((r) => r.role === "tool_result")
+							.length === 3,
+					"three replicated tool results on T",
+				);
+				const results = listMessagesByThread(node.db, thread.id).filter(
+					(r) => r.role === "tool_result",
+				);
+				expect(results.map((r) => r.tool_name).sort()).toEqual(calls.map((c) => c.call_id).sort());
+				expect(listMessagesByThread(node.db, other.id)).toEqual([]);
+			}
+			expect(session.loops.filter((e) => e.details.threadId === other.id)).toEqual([]);
+			expect(session.loops.filter((e) => e.details.threadId === thread.id)).toEqual([]);
 		} finally {
 			cleanup.dispose();
 		}

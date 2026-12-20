@@ -1,6 +1,11 @@
 import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, CLIENT_SESSION_HOST_STALE_MS, insertRow } from "@bound/core";
+import {
+	advertiseWorkspaceSession,
+	applySchema,
+	CLIENT_SESSION_HOST_STALE_MS,
+	insertRow,
+} from "@bound/core";
 import { assembleContext, frozenClock } from "../context-assembly";
 import { listThreadSatellites, resolveSatelliteSessionHost } from "../delegation";
 import { clientToolTargetRef, routeClientToolCall } from "../satellite-routing";
@@ -28,14 +33,20 @@ function seedHost(siteId: string, hostName: string, ageMs: number): void {
 	);
 }
 
-function seedSatellite(threadId: string, siteId: string, ref: string, meta?: object): void {
+function seedSatellite(
+	threadId: string,
+	siteId: string,
+	ref: string,
+	meta?: object,
+	connectionId = `${ref}-conn`,
+): void {
 	const at = new Date().toISOString();
 	insertRow(
 		db,
 		"client_sessions",
 		{
 			id: `${ref}::${threadId}`,
-			connection_id: `${ref}-conn`,
+			connection_id: connectionId,
 			thread_id: threadId,
 			site_id: siteId,
 			client_tools: "[]",
@@ -93,10 +104,79 @@ describe("resolveSatelliteSessionHost (#547)", () => {
 	});
 });
 
-describe("routeClientToolCall (#547)", () => {
-	const route = (toolName: string, args: Record<string, unknown>) =>
-		routeClientToolCall(db, { threadIds: ["t"], localSiteId: LOCAL, toolName, args });
+describe("resolveSatelliteSessionHost across threads (#673)", () => {
+	it("finds a live satellite on a remote host bound only to another thread", () => {
+		seedHost("site-win", "WIN", 500);
+		seedSatellite("u", "site-win", "bound@WIN", { os: "win32" });
+		const located = resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@WIN");
+		expect(located.kind).toBe("remote");
+		if (located.kind === "remote") expect(located.host.site_id).toBe("site-win");
+		expect(route("boundless_read", { target: "bound@WIN" }).kind).toBe("remote");
+	});
 
+	it("names the connection of a local satellite bound to another thread", () => {
+		seedSatellite("u", LOCAL, "side@laptop", undefined, "side-conn");
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "side@laptop")).toEqual({
+			kind: "local",
+			connectionId: "side-conn",
+		});
+	});
+
+	it("prefers the session bound to the calling thread when one ref has several", () => {
+		seedSatellite("u", LOCAL, "dup@laptop", { cwd: "/other" }, "other-conn");
+		seedSatellite("t", LOCAL, "dup@laptop", { cwd: "/mine" }, "own-conn");
+		// The thread's own binding wins: the loop keeps its own connection.
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "dup@laptop")).toEqual({ kind: "local" });
+		const entry = listThreadSatellites(db, ["t"], LOCAL).find((s) => s.ref === "dup@laptop");
+		expect(entry?.connectionId).toBe("own-conn");
+		expect(entry?.meta.cwd).toBe("/mine");
+		// From the other thread, its own binding wins.
+		const other = listThreadSatellites(db, ["u"], LOCAL).find((s) => s.ref === "dup@laptop");
+		expect(other?.connectionId).toBe("other-conn");
+		expect(other?.meta.cwd).toBe("/other");
+		// From a third thread bound to neither, the freshest live session is named.
+		const third = resolveSatelliteSessionHost(db, ["x"], LOCAL, "dup@laptop");
+		expect(third.kind).toBe("local");
+		if (third.kind === "local") expect(["own-conn", "other-conn"]).toContain(third.connectionId);
+	});
+
+	it("reports offline vs unknown over the cluster-wide roster", () => {
+		seedHost("site-win", "WIN", 500);
+		seedSatellite("u", "site-win", "bound@WIN");
+		seedSatellite("u", STALE, "gone@old");
+		const offline = resolveSatelliteSessionHost(db, ["t"], LOCAL, "gone@old");
+		expect(offline).toEqual({
+			kind: "missing",
+			error:
+				"satellite gone@old is offline (its host has not heartbeated recently); live satellites: bound@MSI, bound@WIN, bound@laptop",
+		});
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "ghost@WIN")).toEqual({
+			kind: "missing",
+			error: "unknown satellite ghost@WIN; live satellites: bound@MSI, bound@WIN, bound@laptop",
+		});
+	});
+
+	it("includes a live headless workspace advertisement bound to no thread", () => {
+		seedHost("site-win", "WIN", 500);
+		advertiseWorkspaceSession(db, {
+			siteId: "site-win",
+			connectionId: "ws-conn",
+			name: "boundless",
+			hostName: "WIN",
+			clientTools: "[]",
+			meta: { cwd: "C:/src/bound" },
+		});
+		const located = resolveSatelliteSessionHost(db, ["t"], LOCAL, "boundless@WIN");
+		expect(located.kind).toBe("remote");
+		const entry = listThreadSatellites(db, ["t"], LOCAL).find((s) => s.ref === "boundless@WIN");
+		expect(entry?.meta.cwd).toBe("C:/src/bound");
+	});
+});
+
+const route = (toolName: string, args: Record<string, unknown>) =>
+	routeClientToolCall(db, { threadIds: ["t"], localSiteId: LOCAL, toolName, args });
+
+describe("routeClientToolCall (#547)", () => {
 	it("leaves non-satellite client tools on the legacy path", () => {
 		expect(route("external_tool", {})).toEqual({ kind: "legacy" });
 		expect(clientToolTargetRef("external_tool", { target: "bound@MSI" })).toBeUndefined();

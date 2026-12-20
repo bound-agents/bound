@@ -1092,6 +1092,30 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		return resolved.ok ? resolved.ref : undefined;
 	}
 
+	/**
+	 * The local connection holding a targeted call's satellite, whatever thread
+	 * it is subscribed to (#673): `target` names a satellite, not a thread
+	 * binding. `preferredConnectionId` (the connection the call was bound to)
+	 * wins when it holds the ref; otherwise the first open connection does.
+	 * Undefined for an untargeted call.
+	 */
+	function crossThreadSatelliteConnection(
+		toolName: string,
+		args: Record<string, unknown> | undefined,
+		preferredConnectionId?: string | null,
+	): ClientConnection | undefined {
+		if (callTargetRef(toolName, args) === undefined) return undefined;
+		const preferred = findConnectionById(preferredConnectionId);
+		if (preferred && connectionServesCall(preferred, toolName, args)) return preferred;
+		let fallback: ClientConnection | undefined;
+		for (const conn of clients.values()) {
+			if (!connectionServesCall(conn, toolName, args)) continue;
+			if (conn.ws.readyState === 1) return conn;
+			fallback ??= conn;
+		}
+		return fallback;
+	}
+
 	function sendFrame(conn: ClientConnection, payload: unknown): void {
 		if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(payload));
 	}
@@ -2040,7 +2064,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					};
 					if (!payload.call_id || !payload.tool_name) continue;
 					if (!connectionServesCall(conn, payload.tool_name, payload.arguments)) continue;
-					if (!subscriptionCandidates(entry.thread_id).some((t) => servesThreadTools(conn, t))) {
+					// A targeted call reaches its satellite whatever thread that
+					// session is bound to (#673); connectionServesCall checked the ref.
+					const targeted = callTargetRef(payload.tool_name, payload.arguments) !== undefined;
+					if (
+						!targeted &&
+						!subscriptionCandidates(entry.thread_id).some((t) => servesThreadTools(conn, t))
+					) {
 						continue;
 					}
 					next = {
@@ -2075,33 +2105,45 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		// whose satellite is not connected here stays pending; it never falls
 		// back to another satellite.
 		const candidates = subscriptionCandidates(data.threadId);
+		let target: ClientConnection | undefined;
 		for (const [, conn] of clients) {
 			if (
-				!candidates.some((t) => servesThreadTools(conn, t)) ||
-				!connectionServesCall(conn, data.toolName, data.arguments)
+				candidates.some((t) => servesThreadTools(conn, t)) &&
+				connectionServesCall(conn, data.toolName, data.arguments)
 			) {
-				continue;
-			}
-			// The parent thread's own calls bypass admission (#315): the operator's
-			// loop never stalls behind its auxes' work.
-			if (!db || !isChildThread(data.threadId)) {
-				dispatchCallToConnection(conn, data);
+				target = conn;
 				break;
 			}
-			// Aux calls join this connection's FIFO queue, then the drain admits
-			// them in order while slots are free.
-			assignQueuedClientToolCallConnection(db, data.entryId, conn.connectionId);
-			queuedTraceCarriers.set(data.entryId, data.traceContext);
-			drainQueueForConnection(conn);
-			if (!dispatchedEntryIds.has(data.entryId) && queuedTraceCarriers.has(data.entryId)) {
-				eventBus.emit("client_tool_call:queued", {
-					threadId: data.threadId,
-					callId: data.callId,
-					entryId: data.entryId,
-					connectionId: conn.connectionId,
-				});
-			}
-			break;
+		}
+		// #673: a `target` names a satellite, not a thread binding. A call for a
+		// satellite whose session serves another thread goes to the connection
+		// the call was bound to, else to the live connection holding that ref.
+		if (!target && db && callTargetRef(data.toolName, data.arguments) !== undefined) {
+			target = crossThreadSatelliteConnection(
+				data.toolName,
+				data.arguments,
+				findClientToolCallEntry(db, data.entryId)?.claimed_by,
+			);
+		}
+		if (!target) return;
+		// The parent thread's own calls bypass admission (#315): the operator's
+		// loop never stalls behind its auxes' work.
+		if (!db || !isChildThread(data.threadId)) {
+			dispatchCallToConnection(target, data);
+			return;
+		}
+		// Aux calls join this connection's FIFO queue, then the drain admits
+		// them in order while slots are free.
+		assignQueuedClientToolCallConnection(db, data.entryId, target.connectionId);
+		queuedTraceCarriers.set(data.entryId, data.traceContext);
+		drainQueueForConnection(target);
+		if (!dispatchedEntryIds.has(data.entryId) && queuedTraceCarriers.has(data.entryId)) {
+			eventBus.emit("client_tool_call:queued", {
+				threadId: data.threadId,
+				callId: data.callId,
+				entryId: data.entryId,
+				connectionId: target.connectionId,
+			});
 		}
 	};
 
@@ -2388,12 +2430,19 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// 10s reconcile tick attaches the synced binding (#342).
 			reconcileWorkspaceSessions();
 			const reconciled = find();
-			if (reconciled !== undefined || workspace === undefined) return reconciled;
-			// The relayed call names the workspace its session thread is bound to,
-			// but the binding row has not synced here yet (#421): attach the
-			// session thread (the parent, for an aux call) on demand.
-			const sessionThreadId = candidates[candidates.length - 1] ?? threadId;
-			return attachWorkspaceOnDemand(sessionThreadId, toolName, workspace, target);
+			if (reconciled !== undefined) return reconciled;
+			if (workspace !== undefined) {
+				// The relayed call names the workspace its session thread is bound
+				// to, but the binding row has not synced here yet (#421): attach the
+				// session thread (the parent, for an aux call) on demand.
+				const sessionThreadId = candidates[candidates.length - 1] ?? threadId;
+				const attached = attachWorkspaceOnDemand(sessionThreadId, toolName, workspace, target);
+				if (attached !== undefined) return attached;
+			}
+			// #673: a targeted call reaches its satellite even when that session
+			// is bound to another thread (or to none).
+			if (target === undefined) return undefined;
+			return crossThreadSatelliteConnection(toolName, { target })?.connectionId;
 		},
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {

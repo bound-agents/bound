@@ -3417,7 +3417,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const alreadyPersisted = batch.results.length;
 			for (const pending of batch.deferred) {
 				const { toolCall } = pending;
-				const connectionId = this.config.connectionId;
+				let connectionId = this.config.connectionId;
 				// #547: a `boundless_*` call runs only on the satellite its `target`
 				// names; an unknown/offline target is the tool result, never a
 				// fallback to another session.
@@ -3460,6 +3460,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					});
 					continue;
 				}
+				// #673: a satellite held here but bound to another thread is
+				// reached through its own connection.
+				if (route.kind === "local" && route.connectionId) connectionId = route.connectionId;
 				if (connectionId && route.kind !== "remote") {
 					// A local client result arrives asynchronously after this loop exits.
 					stillDeferred.push(pending);

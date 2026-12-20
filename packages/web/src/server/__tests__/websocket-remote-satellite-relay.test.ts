@@ -19,6 +19,7 @@ const PRODUCER = "producer-site";
 const SESSION = "session-site";
 const THREAD = "thread-673";
 const CALL = "call-673";
+const OTHER_THREAD = "thread-673-other";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -112,6 +113,16 @@ afterEach(() => {
 
 describe("remote satellite client-tool relay through MainAgentLoop (#673)", () => {
 	it("returns the satellite's result to the model with exactly one tool_result row per call", async () => {
+		await runRelay(THREAD);
+	}, 20_000);
+
+	// #673: thread T (producer host) targets a satellite on another host whose
+	// session is bound to a different thread U. The call must still run there.
+	it("reaches a remote satellite bound only to another thread, with no wake on that thread", async () => {
+		await runRelay(OTHER_THREAD);
+	}, 20_000);
+
+	async function runRelay(sessionThread: string): Promise<void> {
 		const producerDb = makeDb();
 		const sessionDb = makeDb();
 		cleanups.push(
@@ -130,7 +141,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		// The synced client_sessions row the producer routes by.
 		producerDb.run(
 			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-msi', ?, ?, 'bound@MSI', ?, ?, 0)",
-			[THREAD, SESSION, now, now],
+			[sessionThread, SESSION, now, now],
 		);
 
 		// Session host: real WS handler + relay processor, simulated satellite.
@@ -145,7 +156,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		const ws = new MockWebSocket();
 		const sws = ws as unknown as ServerWebSocket<unknown>;
 		handler.open(sws);
-		handler.message(sws, JSON.stringify({ type: "thread:subscribe", thread_id: THREAD }));
+		handler.message(sws, JSON.stringify({ type: "thread:subscribe", thread_id: sessionThread }));
 		handler.message(
 			sws,
 			JSON.stringify({
@@ -254,6 +265,19 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 				)
 				.get() as { n: number };
 			expect(wakes.n).toBe(0);
+			const otherWakes = db
+				.query(
+					"SELECT COUNT(*) AS n FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'tool_result'",
+				)
+				.get(OTHER_THREAD) as { n: number };
+			expect(otherWakes.n).toBe(0);
+			const otherRows = db
+				.query("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ? AND deleted = 0")
+				.get(OTHER_THREAD) as { n: number };
+			expect(otherRows.n).toBe(0);
 		}
-	}, 20_000);
+		// The satellite received the call for T, not for its own thread.
+		const callFrame = ws.messages.find((frame) => frame.type === "tool:call");
+		expect(callFrame?.thread_id).toBe(THREAD);
+	}
 });

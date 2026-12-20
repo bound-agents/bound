@@ -74,7 +74,9 @@ named `name@host`, where `name` is the basename of its working directory (or the
 `bound@MSI` or `w2-m1@laptop`. The Bound Main Station (the server-side sandbox) is `bms`.
 
 The agent names a satellite on every file and shell tool call, so a command runs only in the
-client it addresses. When that client is offline or unknown, the call fails with the list of live
+client it addresses. Any live satellite in the cluster can be named, including one attached to a
+different thread or connected through a different Bound host, and a headless `boundless --workspace`
+worker bound to no thread. When that client is offline or unknown, the call fails with the list of live
 satellites instead of running somewhere else. `boundless_copy` copies a file between `bms` and a
 satellite, or directly between two satellites attached through the same Bound host, without
 sending the bytes through the conversation; each side still applies its own sandbox and write

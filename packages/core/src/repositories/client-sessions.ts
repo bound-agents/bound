@@ -166,28 +166,49 @@ export function listSatelliteSessionsForThreads(
 	now = Date.now(),
 ): ThreadSatelliteSession[] {
 	if (threadIds.length === 0) return [];
+	return querySatelliteSessions(db, threadIds, staleMs, now);
+}
+
+/**
+ * Every satellite-tagged client session in the cluster, whatever thread it is
+ * bound to (#673): a `target` names a satellite, not a thread binding. One
+ * entry per (satellite ref, host), freshest host first.
+ */
+export function listClusterSatelliteSessions(
+	db: Database,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): ThreadSatelliteSession[] {
+	return querySatelliteSessions(db, null, staleMs, now);
+}
+
+function querySatelliteSessions(
+	db: Database,
+	threadIds: string[] | null,
+	staleMs: number,
+	now: number,
+): ThreadSatelliteSession[] {
+	let query = queryBuilder
+		.selectFrom("client_sessions as cs")
+		.leftJoin("hosts as h", (join) =>
+			join.onRef("h.site_id", "=", "cs.site_id").on("h.deleted", "=", 0),
+		)
+		.select([
+			"cs.thread_id as thread_id",
+			"cs.site_id as site_id",
+			"cs.connection_id as connection_id",
+			"cs.satellite_ref as satellite_ref",
+			"cs.satellite_meta as satellite_meta",
+			"h.host_name as host_name",
+			"h.modified_at as modified_at",
+			"h.online_at as online_at",
+		])
+		.where("cs.deleted", "=", 0)
+		.where("cs.satellite_ref", "is not", null);
+	if (threadIds !== null) query = query.where("cs.thread_id", "in", threadIds);
 	const rows = getAll(
 		db,
-		queryBuilder
-			.selectFrom("client_sessions as cs")
-			.leftJoin("hosts as h", (join) =>
-				join.onRef("h.site_id", "=", "cs.site_id").on("h.deleted", "=", 0),
-			)
-			.select([
-				"cs.thread_id as thread_id",
-				"cs.site_id as site_id",
-				"cs.connection_id as connection_id",
-				"cs.satellite_ref as satellite_ref",
-				"cs.satellite_meta as satellite_meta",
-				"h.host_name as host_name",
-				"h.modified_at as modified_at",
-				"h.online_at as online_at",
-			])
-			.where("cs.thread_id", "in", threadIds)
-			.where("cs.deleted", "=", 0)
-			.where("cs.satellite_ref", "is not", null)
-			.orderBy("cs.modified_at", "desc")
-			.$narrowType<{ satellite_ref: NotNull }>(),
+		query.orderBy("cs.modified_at", "desc").$narrowType<{ satellite_ref: NotNull }>(),
 	);
 	const cutoff = now - staleMs;
 	const seen = new Set<string>();

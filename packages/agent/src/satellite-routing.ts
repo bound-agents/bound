@@ -15,7 +15,9 @@ import type { EligibleHost } from "./relay-router";
  * - `legacy`: not a satellite tool (an external BoundClient's own tool); it
  *   keeps the pre-#547 thread-session routing.
  * - `local` / `remote`: the named `target` satellite is held by this host's
- *   WS registry, or by `host`.
+ *   WS registry, or by `host`. A local route names the satellite's
+ *   `connectionId` when its session is bound to another thread (#673), so a
+ *   loop with no connection of its own can still dispatch to it.
  * - `satellite-copy`: a `boundless_copy` between two satellites held by the
  *   same host; the caller stages the bytes through that host's Bound Main
  *   Station in two hops.
@@ -23,7 +25,7 @@ import type { EligibleHost } from "./relay-router";
  */
 export type ClientToolRoute =
 	| { kind: "legacy" }
-	| { kind: "local"; ref: string }
+	| { kind: "local"; ref: string; connectionId?: string }
 	| { kind: "remote"; ref: string; host: EligibleHost }
 	| { kind: "satellite-copy"; source: string; target: string }
 	| { kind: "error"; error: string };
@@ -78,7 +80,11 @@ export function routeClientToolCall(
 		input.localSiteId,
 		resolved.ref,
 	);
-	if (location.kind === "local") return { kind: "local", ref: resolved.ref };
+	if (location.kind === "local") {
+		return location.connectionId
+			? { kind: "local", ref: resolved.ref, connectionId: location.connectionId }
+			: { kind: "local", ref: resolved.ref };
+	}
 	if (location.kind === "remote") return { kind: "remote", ref: resolved.ref, host: location.host };
 	return { kind: "error", error: `Error: ${input.toolName}: ${location.error}` };
 }

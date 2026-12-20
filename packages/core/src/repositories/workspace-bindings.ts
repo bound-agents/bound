@@ -330,6 +330,7 @@ export function listRemoteWorkspaceSessionsForThreads(
 }
 
 /**
+/**
  * Workspace sessions currently serving `ref` (#749): this host's own
  * advertisements plus those of other hosts whose heartbeat is fresh by the
  * client-session rule. Empty when no live satellite serves the workspace.
@@ -344,15 +345,30 @@ export function listWorkspaceSessionsServingRef(
 	return listAdvertisementsMatching(db, [ref], localSiteId, true, staleMs, now);
 }
 
+/**
+ * Every live workspace session advertisement in the cluster (#673), bound to
+ * a thread or not: this host's own plus other hosts' whose heartbeat is fresh
+ * by the client-session rule. Freshest remote host after the local ones.
+ */
+export function listLiveWorkspaceSessionAdvertisements(
+	db: Database,
+	localSiteId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): WorkspaceSessionAdvertisement[] {
+	return listAdvertisementsMatching(db, null, localSiteId, true, staleMs, now);
+}
+
+/** `refs === null` matches every advertisement. */
 function listAdvertisementsMatching(
 	db: Database,
-	refs: WorkspaceRef[],
+	refs: WorkspaceRef[] | null,
 	localSiteId: string,
 	includeLocal: boolean,
 	staleMs: number,
 	now: number,
 ): WorkspaceSessionAdvertisement[] {
-	if (refs.length === 0) return [];
+	if (refs !== null && refs.length === 0) return [];
 	const rows = getAll(
 		db,
 		queryBuilder
@@ -364,7 +380,10 @@ function listAdvertisementsMatching(
 	const local: WorkspaceSessionAdvertisement[] = [];
 	const candidates = rows.flatMap(({ value }) => {
 		const ad = parseAdvertisement(value);
-		if (!ad || !refs.some((ref) => workspaceRefMatches(ref, ad.name, ad.hostName))) return [];
+		if (!ad) return [];
+		if (refs !== null && !refs.some((ref) => workspaceRefMatches(ref, ad.name, ad.hostName))) {
+			return [];
+		}
 		if (ad.siteId === localSiteId) {
 			if (includeLocal) local.push(ad);
 			return [];

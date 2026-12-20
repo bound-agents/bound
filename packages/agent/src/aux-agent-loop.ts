@@ -342,7 +342,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		}
 
 		for (const { toolCall } of batch.deferred) {
-			const connectionId = this.config.connectionId;
+			let connectionId = this.config.connectionId;
 			const parentThreadId = findThreadParentIdById(
 				this.ctx.db,
 				this.config.threadId,
@@ -385,6 +385,9 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				acknowledgeToolResultForCall(this.ctx.db, this.config.threadId, toolCall.id);
 				continue;
 			}
+			// #673: a satellite held here but bound to another thread is reached
+			// through its own connection.
+			if (route.kind === "local" && route.connectionId) connectionId = route.connectionId;
 			if (!connectionId || route.kind === "remote") {
 				// No local WS connection. The parent's session may live on another
 				// host (#295): relay the call there (invariant #21). The session

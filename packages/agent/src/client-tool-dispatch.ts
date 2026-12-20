@@ -211,12 +211,16 @@ export async function dispatchAwaitableClientTool(
 			dispatchAwaitableClientTool({ ...deps, args }),
 		);
 	}
-	if (deps.connectionId && route.kind !== "remote") {
+	// #673: a satellite held here but bound to another thread is reached
+	// through its own connection.
+	const connectionId =
+		route.kind === "local" && route.connectionId ? route.connectionId : deps.connectionId;
+	if (connectionId && route.kind !== "remote") {
 		const entryId = enqueueClientToolCall(
 			deps.db,
 			deps.threadId,
 			{ call_id: callId, tool_name: deps.toolName, arguments: deps.args },
-			deps.connectionId,
+			connectionId,
 		);
 		deps.eventBus.emit("client_tool_call:created", {
 			threadId: deps.threadId,
