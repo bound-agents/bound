@@ -122,21 +122,23 @@ describe("windows-scm", () => {
 		expect(joined.at(-1)).toBe("sc.exe start Bound");
 	});
 
-	it("install from the service copy itself copies nothing onto itself", async () => {
-		const fromCopy = resolveServicePaths(
-			"C:\\Users\\me\\bound\\config",
-			SERVICE_EXEC,
-			"B:/~BUN/root/bound",
-			"win32",
-		);
-		const { mgr, copied } = manager(mockRunner(), {
-			exists: (p) => p !== `${SERVICE_BIN}\\boundctl.exe` && p !== `${SERVICE_BIN}\\boundless.exe`,
+	for (const replace of [false, true]) {
+		it(`${replace ? "reinstall" : "install"} uses canonical binaries and the existing shim in place`, async () => {
+			const { mgr, copied } = manager(
+				mockRunner({
+					"sc.exe qc": {
+						stdout: `BINARY_PATH_NAME : "${HELPER}" --exec "${SERVICE_EXEC}" --config-dir "${paths.configDir}"\n`,
+					},
+					"sc.exe stop": { code: 1062, stdout: "FAILED 1062:" },
+				}),
+				{ copyFails: true }, // Any attempted binary copy would fail on mapped images.
+			);
+			const bin = mgr.render({ ...paths, execPath: SERVICE_EXEC }, { home: "", path: "" });
+			expect(bin).toBe(`"${HELPER}" --exec "${SERVICE_EXEC}" --config-dir "${paths.configDir}"`);
+			expect((await mgr.install(bin, { linger: true, replace })).ok).toBe(true);
+			expect(copied).toEqual([]);
 		});
-		const bin = mgr.render(fromCopy, { home: "", path: "" });
-		expect(bin).toContain(`--exec "${SERVICE_EXEC}"`);
-		expect((await mgr.install(bin, { linger: true, replace: false })).ok).toBe(true);
-		expect(copied).toEqual([]);
-	});
+	}
 
 	it("a failed binary copy deletes the new service and never starts it", async () => {
 		const runner = mockRunner({ "sc.exe queryex": { code: 1060, stdout: "FAILED 1060:" } });

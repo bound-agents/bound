@@ -221,10 +221,11 @@ export async function runServiceInstall(
 		}
 		// A unit running the manager's own copy (#665), or a legacy one running
 		// this binary in place, is the same install; anything else needs --force.
+		const managed = mgr.installedExecPath?.(paths);
 		const ours =
-			installed.execPath === paths.execPath ||
-			installed.execPath === mgr.installedExecPath?.(paths);
-		if (!ours || installed.configDir !== paths.configDir) {
+			sameBinary(installed.execPath, paths.execPath, deps.platform) ||
+			(managed !== undefined && sameBinary(installed.execPath, managed, deps.platform));
+		if (!ours || !sameBinary(installed.configDir, paths.configDir, deps.platform)) {
 			deps.io.error(
 				`${mgr.unitPath} already runs ${installed.execPath} with --config-dir ${installed.configDir}; pass --force to replace it`,
 			);
@@ -286,7 +287,7 @@ export async function runServiceInstall(
 	deps.io.log(`Installed ${mgr.kind} service: ${mgr.unitPath}`);
 	deps.io.log(binaryLine);
 	const runs = mgr.installedExecPath?.(paths);
-	if (runs !== undefined && runs !== paths.execPath) {
+	if (runs !== undefined && !sameBinary(runs, paths.execPath, deps.platform)) {
 		deps.io.log(
 			`Service binaries: copied to ${runs} (upgrade the service with \`bound service upgrade\`; ${paths.execPath} is left as is)`,
 		);

@@ -39,7 +39,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
@@ -180,7 +180,7 @@ export interface ServiceUpgradeDeps {
 	findPathBinary: () => string | null;
 	/** What `binary --version` reports, or null when it cannot tell (#776). */
 	binaryVersion: (binary: string) => Promise<BinaryVersion | null>;
-	/** File operations for replacing the operator's Windows copies (#808); injectable to simulate a locked image. */
+	/** File operations for the Windows swap, rollback and cleanup. */
 	win32Fs: Win32FsOps;
 }
 
@@ -485,8 +485,7 @@ export function pruneUpgradeLeftovers(
 }
 
 function sameWin32Path(a: string, b: string): boolean {
-	const norm = (p: string) => p.replaceAll("/", "\\").toLowerCase();
-	return norm(a) === norm(b);
+	return win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase();
 }
 
 /**
@@ -499,7 +498,6 @@ function sameWin32Path(a: string, b: string): boolean {
 function serviceCopyPaths(deps: ServiceUpgradeDeps, paths: ServicePaths): ServicePaths {
 	if (deps.platform !== "win32") return paths;
 	const copy = serviceBinary(paths.dataDir, "bound");
-	if (sameWin32Path(copy, paths.execPath)) return paths;
 	const state = readSupervisorState(paths.stateFile);
 	if (state && sameWin32Path(state.binary, copy)) return { ...paths, execPath: state.binary };
 	return paths;
@@ -967,10 +965,14 @@ export function reconcileInterruptedSwap(
  * The journal goes down after every `.prev` exists and before the first rename,
  * so an interrupted swap is detectable and reversible (#617).
  */
-function swap(slots: readonly UpgradeSlot[], platform: NodeJS.Platform): Result<void, string> {
+function swap(
+	slots: readonly UpgradeSlot[],
+	platform: NodeJS.Platform,
+	fsOps: Win32FsOps,
+): Result<void, string> {
 	const first = slots[0];
 	const journal = first ? swapJournalPath(dirname(first.dest)) : null;
-	if (platform === "win32") return swapWin32(slots, defaultWin32FsOps, journal);
+	if (platform === "win32") return swapWin32(slots, fsOps, journal);
 	try {
 		for (const slot of slots) copyAtomically(slot.dest, prevPath(slot.dest));
 	} catch (error) {
@@ -1167,14 +1169,14 @@ export async function runServiceUpgrade(
 	return code;
 }
 
-/** Local build files to install, one per slot, read from `--local`. */
-interface LocalBuild {
+/** Binaries to install, from a published release or a local build. */
+interface ResolvedBinaries {
 	/** How the logs name the build. */
 	label: string;
 	slots: UpgradeSlot[];
 	binaries: Uint8Array[];
 	/** Installed siblings a single-binary `--local` left alone. */
-	skipped: string[];
+	skipped: UpgradeReport["skipped"];
 }
 
 function isFile(path: string): boolean {
@@ -1206,7 +1208,7 @@ function resolveLocalBuild(
 	names: readonly string[],
 	exe: string,
 	target: ReleaseTarget | null,
-): Result<LocalBuild, string> {
+): Result<ResolvedBinaries, string> {
 	const path = resolve(local);
 	if (!existsSync(path)) return err(`--local ${path} does not exist`);
 	const isDir = statSync(path).isDirectory();
@@ -1215,7 +1217,7 @@ function resolveLocalBuild(
 		join(dir, `${name}${exe}`),
 		...(target === null ? [] : [join(dir, `${name}-${target}${exe}`)]),
 	];
-	const build: LocalBuild = {
+	const build: ResolvedBinaries = {
 		label: isDir ? `the local build in ${path}` : `the local build ${path}`,
 		slots: [],
 		binaries: [],
@@ -1232,7 +1234,7 @@ function resolveLocalBuild(
 		}
 		if (source === undefined) {
 			if (!isDir) {
-				build.skipped.push(name);
+				build.skipped.push({ path: slot.dest, reason: `no ${name}${exe} build beside ${path}` });
 				continue;
 			}
 			const wanted = candidates(name).map((c) => c.slice(dir.length + 1));
@@ -1262,7 +1264,7 @@ async function resolveBinaries(
 	args: ServiceUpgradeArgs,
 	paths: ServicePaths,
 	target: ReleaseTarget | null,
-): Promise<Result<{ label: string; slots: UpgradeSlot[]; binaries: Uint8Array[] }, string>> {
+): Promise<Result<ResolvedBinaries, string>> {
 	const binDir = dirname(paths.execPath);
 	const exe = deps.platform === "win32" ? ".exe" : "";
 	const names = ["bound", ...SIBLINGS.filter((name) => existsSync(join(binDir, `${name}${exe}`)))];
@@ -1275,10 +1277,8 @@ async function resolveBinaries(
 		const build = resolveLocalBuild(args.local, slots, names, exe, target);
 		if (!build.ok) return build;
 		deps.io.log(`Upgrading to ${build.value.label}.`);
-		if (build.value.skipped.length > 0) {
-			deps.io.log(
-				`No ${build.value.skipped.join(", ")} beside ${resolve(args.local)}; leaving the installed ${build.value.skipped.join(", ")} unchanged.`,
-			);
+		for (const { path, reason } of build.value.skipped) {
+			deps.io.log(`Leaving ${path} unchanged: ${reason}.`);
 		}
 		return ok(build.value);
 	}
@@ -1293,7 +1293,7 @@ async function resolveBinaries(
 	const binaries = await downloadVerified(deps, release.value, slots, args.signature);
 	if (!binaries.ok) return binaries;
 	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
-	return ok({ label: release.value.tag, slots, binaries: binaries.value });
+	return ok({ label: release.value.tag, slots, binaries: binaries.value, skipped: [] });
 }
 
 /**
@@ -1374,7 +1374,8 @@ async function runUpgradeSteps(
 
 	const resolved = await resolveBinaries(deps, args, paths, target.ok ? target.value : null);
 	if (!resolved.ok) return fail(resolved.error);
-	const { label, slots, binaries } = resolved.value;
+	const { label, slots, binaries, skipped } = resolved.value;
+	report.skipped.push(...skipped);
 
 	// #753: fail before the first `.next` write when the volume cannot hold the
 	// staged binaries (and the `.prev` copies); a mid-staging ENOSPC names no sizes.
@@ -1395,7 +1396,7 @@ async function runUpgradeSteps(
 	}
 	deps.io.log("Preflight passed against a copy of the database.");
 
-	const swapped = swap(slots, deps.platform);
+	const swapped = swap(slots, deps.platform, deps.win32Fs);
 	if (!swapped.ok) {
 		removeStaged(slots);
 		return fail(swapped.error);
@@ -1415,20 +1416,20 @@ async function runUpgradeSteps(
 			binDir,
 			slots.map((slot) => slot.dest),
 			deps.platform,
+			deps.platform === "win32" ? (path) => deps.win32Fs.rmSync(path, { force: true }) : undefined,
 		);
 		if (pruned.files.length > 0) {
 			deps.io.log(
 				`Removed ${pruned.files.length} stale upgrade files (${pruned.bytes} bytes) from ${binDir}.`,
 			);
 		}
-		refreshOperatorCopies(deps, paths, slots, binaries, report);
 		deps.io.log(`Upgrade to ${label} complete.`);
 		await warnStalePathBinary(deps, paths);
 		return 0;
 	}
 
 	deps.io.error(`upgrade failed after the swap: ${failure}; rolling back`);
-	const restored = restore(slots, deps.platform);
+	const restored = restore(slots, deps.platform, deps.win32Fs);
 	report.replaced.length = 0;
 	if (!restored.ok) {
 		deps.io.error(`rollback failed: ${restored.error}`);
@@ -1520,138 +1521,8 @@ async function stageAndPreflight(
 }
 
 /**
- * On Windows the service runs its own copies in `<data_dir>\bin` (#665), so
- * the `bound.exe`, `boundctl.exe` and `boundless.exe` the operator runs (in the
- * invoking binary's directory and beside the `bound` on PATH, e.g.
- * `~\.local\bin`) are separate files the swap never touches (#808). After a
- * verified upgrade each one present there is replaced from the same verified
- * bytes, one file at a time: staged as `.next`, the old file renamed aside to
- * `<name>.<ts>.old` (Windows lets a running image be renamed, not overwritten),
- * then `.next` renamed into place. A directory this process cannot write (a
- * rollout runs as NT SERVICE\Bound, which only reads `~\.local\bin`) is
- * skipped and reported.
- */
-function refreshOperatorCopies(
-	deps: ServiceUpgradeDeps,
-	paths: ServicePaths,
-	slots: readonly UpgradeSlot[],
-	binaries: readonly Uint8Array[],
-	report: UpgradeReport,
-): void {
-	if (deps.platform !== "win32") return;
-	const serviceDir = dirname(paths.execPath);
-	const dirs: string[] = [];
-	const add = (binary: string | null) => {
-		if (binary === null) return;
-		const dir = dirname(binary);
-		if (sameWin32Path(dir, serviceDir) || dirs.some((d) => sameWin32Path(d, dir))) return;
-		dirs.push(dir);
-	};
-	add(deps.execPath);
-	try {
-		add(deps.findPathBinary());
-	} catch {
-		// No PATH lookup: the invoking binary's directory still gets refreshed.
-	}
-	const before = { replaced: report.replaced.length, skipped: report.skipped.length };
-	for (const dir of dirs) refreshInstallDir(deps, dir, slots, binaries, report);
-	const replaced = report.replaced.slice(before.replaced);
-	const skipped = report.skipped.slice(before.skipped);
-	if (replaced.length > 0) deps.io.log(`Also replaced ${replaced.join(", ")}.`);
-	for (const skip of skipped) {
-		deps.io.log(
-			`warning: left ${skip.path} as it was: ${skip.reason}. Update it with the install script, or run \`bound service upgrade\` from an account that can write it.`,
-		);
-	}
-}
-
-function refreshInstallDir(
-	deps: ServiceUpgradeDeps,
-	dir: string,
-	slots: readonly UpgradeSlot[],
-	binaries: readonly Uint8Array[],
-	report: UpgradeReport,
-): void {
-	const installed = UPGRADE_BINARIES.map((name) => join(dir, `${name}.exe`)).filter((path) =>
-		deps.win32Fs.existsSync(path),
-	);
-	if (installed.length === 0) return;
-	const unwritable = deps.probeWritable(dir);
-	if (unwritable === null) sweepOperatorSetAside(dir, deps.win32Fs);
-	for (const dest of installed) {
-		if (unwritable !== null) {
-			report.skipped.push({
-				path: dest,
-				reason: `${dir} is not writable by this process (${unwritable})`,
-			});
-			continue;
-		}
-		const index = slots.findIndex((slot) => sameWin32Path(basename(slot.dest), basename(dest)));
-		if (index < 0) {
-			report.skipped.push({
-				path: dest,
-				reason: `the service install has no ${basename(dest)}, so this upgrade fetched none`,
-			});
-			continue;
-		}
-		try {
-			replaceAside(dest, binaries[index] as Uint8Array, deps.win32Fs);
-			report.replaced.push(dest);
-		} catch (error) {
-			report.skipped.push({ path: dest, reason: `replacing it failed: ${errorMessage(error)}` });
-		}
-	}
-}
-
-/** Best-effort removal of earlier runs' `<name>.exe.<ts>.old` files; other tools' files are left alone. */
-function sweepOperatorSetAside(dir: string, fsOps: Win32FsOps): void {
-	const old = new RegExp(`^(?:${UPGRADE_BINARIES.join("|")})\\.exe\\.\\d+\\.old$`, "i");
-	let names: string[];
-	try {
-		names = fsOps.readdirSync(dir);
-	} catch {
-		return;
-	}
-	for (const name of names) {
-		if (!old.test(name)) continue;
-		try {
-			fsOps.rmSync(join(dir, name), { force: true });
-		} catch {
-			// Still mapped by a running process; a later upgrade sweeps it.
-		}
-	}
-}
-
-/** Stages `bytes` as `<dest>.next`, renames `dest` aside, and renames `.next` into place. */
-function replaceAside(dest: string, bytes: Uint8Array, fsOps: Win32FsOps): void {
-	const next = nextPath(dest);
-	fsOps.rmSync(next, { force: true });
-	writeFileSync(next, bytes);
-	const aside = `${dest}.${fsOps.now()}.old`;
-	try {
-		fsOps.renameSync(dest, aside);
-	} catch (error) {
-		fsOps.rmSync(next, { force: true });
-		throw error;
-	}
-	try {
-		fsOps.renameSync(next, dest);
-	} catch (error) {
-		fsOps.renameSync(aside, dest);
-		throw error;
-	}
-	try {
-		fsOps.rmSync(aside, { force: true });
-	} catch {
-		// Still mapped by a running process; a later upgrade's cleanup removes it.
-	}
-}
-
-/**
- * #776: upgrade swaps the service's binaries, not the `bound` on the operator's
- * PATH (on Windows the service runs its own copy in `<data_dir>\bin`). A PATH
- * copy older than the new service binary would downgrade the service on the
- * next `bound service install` from that shell, so say so.
+ * #776: a legacy PATH copy can shadow the installed service binary. Warn if
+ * it is older; only the service's own binary directory is updated.
  */
 async function warnStalePathBinary(deps: ServiceUpgradeDeps, paths: ServicePaths): Promise<void> {
 	try {

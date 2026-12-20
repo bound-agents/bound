@@ -565,6 +565,17 @@ describe("Windows SCM", () => {
 		expect(joined.some((c) => c.startsWith("sc.exe create"))).toBe(false);
 	});
 
+	it("reinstalls from the canonical bin even when SCM spelled its paths differently (#808)", async () => {
+		const canonical = join(configDir, "..", "data", "bin", "bound.exe");
+		const runner = mockRunner({
+			"sc.exe qc": qc(canonical.toUpperCase(), configDir.toUpperCase()),
+		});
+		expect(await runServiceInstall(installArgs(), win(runner, { execPath: canonical }))).toBe(0);
+		expect(copiedBinaries).toEqual([]);
+		expect(logs.join("\n")).not.toContain("Service binaries: copied to");
+		expect(runner.calls.at(-1)).toEqual(["sc.exe", "start", "Bound"]);
+	});
+
 	it("refuses a foreign or mismatched service unless --force", async () => {
 		const foreign = mockRunner({ "sc.exe qc": { stdout: "BINARY_PATH_NAME : C:\\x.exe\n" } });
 		expect(await runServiceInstall(installArgs(), win(foreign))).toBe(1);

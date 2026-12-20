@@ -119,10 +119,10 @@ function joinFor(dataDir: string, name: string): string {
 }
 
 /**
- * Service-owned directory the Windows SCM service runs its binaries from
- * (#665): `bound service install` copies `bound.exe` and its siblings here and
- * grants `NT SERVICE\Bound` Modify on it, so the service can stage and swap
- * its own upgrades without write access to a shared user bin directory.
+ * Canonical Windows binary directory. SCM runs `bound.exe` from here and
+ * grants `NT SERVICE\Bound` Modify on it, so upgrades can stage and swap
+ * binaries without write access to a shared user bin directory (#665).
+ * Service install copies binaries here only when invoked from elsewhere.
  */
 export function serviceBinDir(dataDir: string): string {
 	return joinFor(dataDir, "bin");
