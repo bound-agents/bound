@@ -246,3 +246,68 @@ describe("runWorkspaceWorker upgrade exit and re-exec (#807)", () => {
 		expect(await run).toBe("stopped");
 	});
 });
+
+describe("workspace worker waits for the installed binary (#814)", () => {
+	it("does not ask for the re-exec while the binary is stale, then warns when the window expires", async () => {
+		const client = new FakeClient();
+		const ready = mock(() => {});
+		const warnings: Array<[string, unknown]> = [];
+		const stale = deferred<"ready" | "stale" | "cancelled">();
+		const builds: unknown[] = [];
+		worker = new WorkspaceWorker({
+			client: client as unknown as WorkspaceClient,
+			name: "demo",
+			repoPath: repo,
+			hostname: "test-host",
+			shell: resolveShell(undefined),
+			resolveSandbox: () => DISABLED_SANDBOX,
+			idleTtlMs: 60_000,
+			sweepIntervalMs: 3_600_000,
+			logger: {
+				...silentLogger,
+				warn: (event: string, data: unknown) => warnings.push([event, data]),
+			},
+			onDaemonUpgradeReady: ready,
+			awaitInstalledBuild: (build) => {
+				builds.push(build);
+				return stale.promise;
+			},
+		});
+		worker.start();
+		client.emit("daemon:version_changed", versionChange);
+		await tick();
+		expect(builds).toEqual([versionChange.current]);
+		expect(ready).not.toHaveBeenCalled();
+		stale.resolve("stale");
+		await tick();
+		expect(ready).not.toHaveBeenCalled();
+		expect(warnings.map(([event]) => event)).toEqual(["workspace_worker_upgrade_binary_stale"]);
+	});
+
+	it("asks for the re-exec once the binary reports the new build", async () => {
+		const client = new FakeClient();
+		const ready = mock(() => {});
+		const installed = deferred<"ready" | "stale" | "cancelled">();
+		worker = new WorkspaceWorker({
+			client: client as unknown as WorkspaceClient,
+			name: "demo",
+			repoPath: repo,
+			hostname: "test-host",
+			shell: resolveShell(undefined),
+			resolveSandbox: () => DISABLED_SANDBOX,
+			idleTtlMs: 60_000,
+			sweepIntervalMs: 3_600_000,
+			logger: silentLogger,
+			onDaemonUpgradeReady: ready,
+			awaitInstalledBuild: () => installed.promise,
+		});
+		worker.start();
+		client.emit("daemon:version_changed", versionChange);
+		client.emit("daemon:version_changed", versionChange);
+		await tick();
+		expect(ready).not.toHaveBeenCalled();
+		installed.resolve("ready");
+		await tick();
+		expect(ready).toHaveBeenCalledTimes(1);
+	});
+});

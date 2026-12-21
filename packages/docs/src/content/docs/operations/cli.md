@@ -865,7 +865,11 @@ For canary ordering, readiness conditions, and how each host performs its upgrad
 An attached `boundless` notices when its daemon comes back on a different build, waits for the
 current turn to finish, and re-execs itself with `--attach <thread-id>` so its tool schemas
 match the upgraded daemon. A headless `boundless --workspace` session does the same once no tool
-call is running, with its original `--workspace` flags.
+call is running, with its original `--workspace` flags. Before restarting, `boundless` checks that
+the installed binary reports the daemon's new version and commit, retrying for up to 3 minutes
+while the rollout replaces it. If the binary never catches up, the session keeps running its
+current build: the terminal UI shows a banner and a workspace session logs a warning. Restart
+`boundless` by hand once the new binary is installed.
 
 ### Reclaim database space
 

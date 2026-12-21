@@ -14,6 +14,7 @@ import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
+import { createInstalledBuildCheck, type InstalledBuildCheck } from "../session/installed-build";
 import {
 	DRAFT_VIEW_THREAD_ID,
 	type MaterializeDeps,
@@ -160,6 +161,11 @@ export interface AppProps {
 	 * itself with `--attach <threadId>` (no `--attach` for a draft).
 	 */
 	onDaemonUpgraded?: (threadId: string | null) => void;
+	/**
+	 * Waits until the binary the re-exec runs reports the daemon's new build
+	 * (#814). Defaults to probing the compiled boundless with `--version`.
+	 */
+	awaitInstalledBuild?: InstalledBuildCheck;
 	/** Called whenever /clear, a thread switch, or a first send changes the thread (#438, #541). */
 	onActiveThreadChange?: (threadId: string | null) => void;
 	/** Override draft materialization deps (lock, session registry) for tests. */
@@ -198,6 +204,7 @@ export function App({
 	sandbox,
 	sandboxOverrides: providedSandboxOverrides,
 	onDaemonUpgraded,
+	awaitInstalledBuild,
 	onActiveThreadChange,
 	materializeDeps,
 	observe = false,
@@ -432,10 +439,21 @@ export function App({
 	onDaemonUpgradedRef.current = onDaemonUpgraded;
 	const upgradeGateRef = useRef<UpgradeReexecGate | null>(null);
 	if (upgradeGateRef.current === null && onDaemonUpgraded) {
-		upgradeGateRef.current = new UpgradeReexecGate(() =>
-			onDaemonUpgradedRef.current?.(activeThreadRef.current),
+		upgradeGateRef.current = new UpgradeReexecGate(
+			() => onDaemonUpgradedRef.current?.(activeThreadRef.current),
+			{
+				// #814: re-exec only once the binary on disk is the daemon's build.
+				awaitInstalledBuild: awaitInstalledBuild ?? createInstalledBuildCheck(),
+				onStale: (build) =>
+					dispatch({
+						type: "SET_BANNER",
+						message: `Daemon upgraded to ${build.version}, but the installed boundless still reports an older build; staying on this one. Restart boundless once the new binary is installed.`,
+						bannerType: "error",
+					}),
+			},
 		);
 	}
+	useEffect(() => () => upgradeGateRef.current?.dispose(), []);
 	useEffect(() => {
 		onActiveThreadChange?.(state.threadId);
 	}, [onActiveThreadChange, state.threadId]);
@@ -459,15 +477,19 @@ export function App({
 	useEffect(() => {
 		if (!client) return;
 		const handler = (data: unknown) => {
-			const change = data as { current?: { version?: unknown } };
-			const version =
-				typeof change.current?.version === "string" ? change.current.version : "a new build";
+			const change = data as { current?: { version?: unknown; commit_hash?: unknown } };
+			const current = change.current;
+			const version = typeof current?.version === "string" ? current.version : "a new build";
 			dispatch({
 				type: "SET_BANNER",
-				message: `Daemon upgraded to ${version}; boundless restarts after the current turn.`,
+				message: `Daemon upgraded to ${version}; boundless restarts after the current turn once the new binary is installed.`,
 				bannerType: "info",
 			});
-			upgradeGateRef.current?.noteDaemonUpgraded();
+			upgradeGateRef.current?.noteDaemonUpgraded(
+				typeof current?.version === "string" && typeof current.commit_hash === "string"
+					? { version: current.version, commit_hash: current.commit_hash }
+					: null,
+			);
 		};
 		client.on("daemon:version_changed", handler);
 		return () => {

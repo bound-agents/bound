@@ -7,6 +7,11 @@ import type {
 } from "@bound/client";
 import { SATELLITE_FEATURES } from "@bound/shared";
 import type { AppLogger } from "../logging";
+import {
+	createInstalledBuildCheck,
+	type DaemonBuild,
+	type InstalledBuildCheck,
+} from "../session/installed-build";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { readDetailedProcessTable, SessionProcessTracker } from "../tools/process-tree";
 import { buildToolSet } from "../tools/registry";
@@ -25,6 +30,7 @@ export type WorkspaceClient = Pick<
 	| "off"
 	| "getBaseUrl"
 	| "daemonVersionChanged"
+	| "daemonBuild"
 >;
 
 export interface WorkspaceWorkerOptions {
@@ -58,6 +64,12 @@ export interface WorkspaceWorkerOptions {
 	 * The caller stops the worker and re-execs onto the installed binary.
 	 */
 	onDaemonUpgradeReady?: () => void;
+	/**
+	 * Waits until the binary the re-exec runs reports the daemon's new build
+	 * (#814); defaults to probing `process.execPath --version` for a compiled
+	 * boundless. When it gives up, the worker logs a warning and keeps serving.
+	 */
+	awaitInstalledBuild?: InstalledBuildCheck;
 }
 
 interface ThreadTools {
@@ -94,19 +106,15 @@ export class WorkspaceWorker {
 	/** Calls between dispatch and their handler returning, including worktree setup. */
 	private activeCalls = 0;
 	private settleTimer: ReturnType<typeof setTimeout> | null = null;
-	private readonly upgradeGate = new UpgradeReexecGate(() => {
-		if (this.stopped) return;
-		this.opts.logger.info("workspace_worker_upgrade_reexec", { workspace: this.opts.name });
-		this.opts.onDaemonUpgradeReady?.();
-	});
+	private readonly upgradeGate: UpgradeReexecGate;
 
-	private readonly onDaemonUpgraded = (change: { current?: { version?: string } }): void => {
+	private readonly onDaemonUpgraded = (change: { current?: Partial<DaemonBuild> }): void => {
 		this.opts.logger.info("workspace_daemon_upgraded", {
 			workspace: this.opts.name,
 			version: change.current?.version,
 			activeCalls: this.activeCalls,
 		});
-		this.upgradeGate.noteDaemonUpgraded();
+		this.upgradeGate.noteDaemonUpgraded(toDaemonBuild(change.current));
 	};
 
 	private readonly onCancel = (event: ToolCancelEvent): void => {
@@ -124,6 +132,27 @@ export class WorkspaceWorker {
 
 	constructor(opts: WorkspaceWorkerOptions) {
 		this.opts = opts;
+		this.upgradeGate = new UpgradeReexecGate(
+			() => {
+				if (this.stopped) return;
+				this.opts.logger.info("workspace_worker_upgrade_reexec", { workspace: this.opts.name });
+				this.opts.onDaemonUpgradeReady?.();
+			},
+			{
+				awaitInstalledBuild: opts.awaitInstalledBuild ?? createInstalledBuildCheck(),
+				onStale: (build) => {
+					if (this.stopped) return;
+					this.opts.logger.warn("workspace_worker_upgrade_binary_stale", {
+						workspace: this.opts.name,
+						daemonVersion: build.version,
+						daemonCommit: build.commit_hash,
+						execPath: process.execPath,
+						message:
+							"installed boundless never reported the daemon's build; staying on the running build",
+					});
+				},
+			},
+		);
 		this.worktrees = new WorkspaceWorktreeManager({
 			repoPath: opts.repoPath,
 			baseDir: opts.worktreeBaseDir,
@@ -168,7 +197,9 @@ export class WorkspaceWorker {
 			worktreeBaseDir: this.worktrees.baseDir,
 		});
 		// A reconnect that already reached another build before the worker started.
-		if (client.daemonVersionChanged) this.upgradeGate.noteDaemonUpgraded();
+		if (client.daemonVersionChanged) {
+			this.upgradeGate.noteDaemonUpgraded(toDaemonBuild(client.daemonBuild ?? undefined));
+		}
 	}
 
 	/**
@@ -179,6 +210,7 @@ export class WorkspaceWorker {
 	stop(): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.upgradeGate.dispose();
 		if (this.sweepTimer) clearInterval(this.sweepTimer);
 		this.sweepTimer = null;
 		if (this.settleTimer) clearTimeout(this.settleTimer);
@@ -322,4 +354,10 @@ Repository: ${this.worktrees.repoPath}
 Working directory: each thread runs in its own linked git worktree, ${this.worktrees.baseDir}/ws-<thread-id>, created detached at the repository's HEAD on the thread's first tool call. Tools default to that directory and writes are confined to it; other threads cannot see its uncommitted changes. Idle worktrees are removed after a while unless they hold uncommitted changes, so commit or push work you want to keep.
 Tool results include provenance metadata showing which host and directory produced them.`;
 	}
+}
+
+function toDaemonBuild(build: Partial<DaemonBuild> | undefined): DaemonBuild | null {
+	return typeof build?.version === "string" && typeof build.commit_hash === "string"
+		? { version: build.version, commit_hash: build.commit_hash }
+		: null;
 }
