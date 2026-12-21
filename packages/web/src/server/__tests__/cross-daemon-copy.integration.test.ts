@@ -116,7 +116,12 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 							},
 						},
 					],
-					satellite: { name, cwd: paths[index], os: process.platform },
+					satellite: {
+						name,
+						cwd: paths[index],
+						os: process.platform,
+						features: ["copy-transfer"],
+					},
 				}),
 			);
 			return { ref: `${name}@${host}`, app, pending };
@@ -124,11 +129,11 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 		// Seed the producer's remote roster snapshot; the real transport carries the copy RPCs.
 		const remote = target.db
 			.query(
-				"SELECT id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at FROM client_sessions WHERE satellite_ref = ? AND deleted = 0",
+				"SELECT id, connection_id, thread_id, site_id, satellite_ref, satellite_meta, created_at, modified_at FROM client_sessions WHERE satellite_ref = ? AND deleted = 0",
 			)
 			.get(stations[1].ref) as Record<string, string>;
 		source.db.run(
-			"INSERT OR IGNORE INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at) VALUES ($id, $connection_id, $thread_id, $site_id, $satellite_ref, $created_at, $modified_at)",
+			"INSERT OR IGNORE INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, satellite_meta, created_at, modified_at) VALUES ($id, $connection_id, $thread_id, $site_id, $satellite_ref, $satellite_meta, $created_at, $modified_at)",
 			Object.fromEntries(Object.entries(remote).map(([k, v]) => [`$${k}`, v])),
 		);
 		const data = randomBytes(8 * 1024 * 1024);

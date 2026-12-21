@@ -5,6 +5,7 @@ import type {
 	ToolCancelEvent,
 	ToolDefinition,
 } from "@bound/client";
+import { SATELLITE_FEATURES } from "@bound/shared";
 import type { AppLogger } from "../logging";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { readDetailedProcessTable, SessionProcessTracker } from "../tools/process-tree";
@@ -155,6 +156,7 @@ export class WorkspaceWorker {
 				cwd: this.worktrees.repoPath,
 				os: process.platform,
 				shell: this.opts.shell.kind,
+				features: [...SATELLITE_FEATURES],
 			},
 		});
 		client.registerWorkspace(this.opts.name);

@@ -232,6 +232,7 @@ const sessionConfigureSchema = z.object({
 			cwd: z.string().max(4096).optional(),
 			os: z.string().max(64).optional(),
 			shell: z.string().max(64).optional(),
+			features: z.array(z.string().max(64)).max(32).optional(),
 		})
 		.optional(),
 });
@@ -772,6 +773,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			...(msg.satellite?.cwd !== undefined ? { cwd: msg.satellite.cwd } : {}),
 			...(msg.satellite?.os !== undefined ? { os: msg.satellite.os } : {}),
 			...(msg.satellite?.shell !== undefined ? { shell: msg.satellite.shell } : {}),
+			...(msg.satellite?.features?.length ? { features: msg.satellite.features } : {}),
 		};
 
 		conn.systemPromptAddition = msg.systemPromptAddition;

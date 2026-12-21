@@ -5,7 +5,7 @@
 import { basename } from "node:path";
 import type { Implementation } from "@agentclientprotocol/sdk";
 import type { BoundClient } from "@bound/client";
-import { type Message, satelliteNameFromBasename } from "@bound/shared";
+import { type Message, SATELLITE_FEATURES, satelliteNameFromBasename } from "@bound/shared";
 import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { McpServerManager } from "../mcp/manager";
@@ -389,11 +389,12 @@ async function configureSessionToolsInner(
 function satelliteIdentity(
 	cwd: string,
 	shell: ResolvedShell | undefined,
-): { name: string; cwd: string; os: string; shell: string } {
+): { name: string; cwd: string; os: string; shell: string; features: string[] } {
 	return {
 		name: satelliteNameFromBasename(basename(cwd)),
 		cwd,
 		os: process.platform,
 		shell: (shell ?? resolveShell(undefined)).kind,
+		features: [...SATELLITE_FEATURES],
 	};
 }

@@ -4,9 +4,10 @@ import {
 	BMS_STATION_REF,
 	isSatelliteToolName,
 	resolveClientToolTarget,
+	SATELLITE_FEATURE_COPY_TRANSFER,
 	SATELLITE_TRANSFER_STAGING_DIR,
 } from "@bound/shared";
-import { resolveSatelliteSessionHost } from "./delegation";
+import { listThreadSatellites, resolveSatelliteSessionHost } from "./delegation";
 import type { EligibleHost } from "./relay-router";
 
 /**
@@ -81,6 +82,19 @@ export function routeClientToolCall(
 			sourceLocation.kind === "local" ? input.localSiteId : sourceLocation.host.site_id;
 		const targetSiteId =
 			targetLocation.kind === "local" ? input.localSiteId : targetLocation.host.site_id;
+		if (sourceSiteId !== targetSiteId) {
+			// #637: each leg of a cross-daemon copy hands its satellite a
+			// `transfer:<id>` stage. A satellite running an older boundless sends
+			// that path to its daemon's VFS route, which fails with "Path must be
+			// absolute"; refuse up front and name the stale end instead.
+			const stale = staleTransferSatellites(db, input, [source, target]);
+			if (stale.length > 0) {
+				return {
+					kind: "error",
+					error: `Error: ${input.toolName}: copies between satellites on different hosts need an up-to-date boundless and daemon on both ends; ${stale.join(" and ")} did not advertise relay staging support. Restart ${stale.length === 1 ? "that boundless" : "those boundless sessions"} on the current release, or copy through bms in two calls.`,
+				};
+			}
+		}
 		return {
 			kind: "satellite-copy",
 			source,
@@ -101,6 +115,19 @@ export function routeClientToolCall(
 	}
 	if (location.kind === "remote") return { kind: "remote", ref: resolved.ref, host: location.host };
 	return { kind: "error", error: `Error: ${input.toolName}: ${location.error}` };
+}
+
+/** Satellites among `refs` that do not advertise relay-staging support (#637). */
+function staleTransferSatellites(
+	db: Database,
+	input: { threadIds: string[]; localSiteId: string },
+	refs: string[],
+): string[] {
+	const roster = listThreadSatellites(db, input.threadIds, input.localSiteId);
+	return refs.filter((ref) => {
+		const features = roster.find((s) => s.ref === ref)?.meta.features;
+		return !features?.includes(SATELLITE_FEATURE_COPY_TRANSFER);
+	});
 }
 
 /** The satellite ref a call targets, for the relayed payload; undefined for non-satellite tools. */

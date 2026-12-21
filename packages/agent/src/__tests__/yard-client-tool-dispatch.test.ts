@@ -41,6 +41,7 @@ function seedSatellite(db: Database, threadId: string, siteId: string, ref: stri
 			thread_id: threadId,
 			site_id: siteId,
 			satellite_ref: ref,
+			satellite_meta: JSON.stringify({ features: ["copy-transfer"] }),
 			created_at: now,
 			modified_at: now,
 			deleted: 0,

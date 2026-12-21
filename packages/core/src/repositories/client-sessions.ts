@@ -123,6 +123,8 @@ export interface SatelliteMeta {
 	os?: string;
 	/** Shell kind the satellite runs `boundless_shell` with (`posix` / `powershell` / `cmd`). */
 	shell?: string;
+	/** Client features the satellite advertised (e.g. `copy-transfer`, #637). */
+	features?: string[];
 }
 
 /** Parse a synced satellite descriptor; malformed or non-string fields are dropped. */
@@ -136,6 +138,10 @@ export function parseSatelliteMeta(raw: string | null | undefined): SatelliteMet
 		if (typeof parsed.os === "string") out.os = parsed.os;
 		const shell = normalizeShellKind(parsed.shell);
 		if (shell) out.shell = shell;
+		if (Array.isArray(parsed.features)) {
+			const features = parsed.features.filter((f): f is string => typeof f === "string");
+			if (features.length > 0) out.features = features;
+		}
 		return out;
 	} catch {
 		return {};

@@ -139,3 +139,14 @@ export const SATELLITE_TRANSFER_ID_PATTERN =
 
 /** Not an absolute BMS path: older satellites fail closed at /api/sandbox/file. */
 export const SATELLITE_TRANSFER_PATH_PREFIX = "transfer:";
+
+/**
+ * Satellite feature (#637): the client's `boundless_copy` can read and write
+ * `transfer:<id>` relay stages, so it can serve one leg of a cross-daemon
+ * copy. A satellite without it hands the stage path to its daemon's VFS
+ * route, which rejects it as not absolute.
+ */
+export const SATELLITE_FEATURE_COPY_TRANSFER = "copy-transfer";
+
+/** Features this build's satellites advertise in `session:configure`. */
+export const SATELLITE_FEATURES: readonly string[] = [SATELLITE_FEATURE_COPY_TRANSFER];

@@ -60,6 +60,20 @@ function seedSatellite(
 	);
 }
 
+/** Mark every session of `ref` as advertising relay-staging support (#637). */
+function advertiseCopyTransfer(ref: string): void {
+	const rows = db
+		.query("SELECT id, satellite_meta FROM client_sessions WHERE satellite_ref = ?")
+		.all(ref) as Array<{ id: string; satellite_meta: string | null }>;
+	for (const row of rows) {
+		const meta = { ...JSON.parse(row.satellite_meta ?? "{}"), features: ["copy-transfer"] };
+		db.run("UPDATE client_sessions SET satellite_meta = ? WHERE id = ?", [
+			JSON.stringify(meta),
+			row.id,
+		]);
+	}
+}
+
 beforeEach(() => {
 	db = new Database(":memory:");
 	applySchema(db);
@@ -215,6 +229,8 @@ describe("routeClientToolCall (#547)", () => {
 	});
 
 	it("pins cross-daemon copies to the two staging owners", () => {
+		advertiseCopyTransfer("bound@laptop");
+		advertiseCopyTransfer("bound@MSI");
 		for (const [source, target, sourceSiteId, targetSiteId] of [
 			["bound@laptop", "bound@MSI", LOCAL, REMOTE],
 			["bound@MSI", "bound@laptop", REMOTE, LOCAL],
@@ -226,6 +242,40 @@ describe("routeClientToolCall (#547)", () => {
 				transfer: { sourceSiteId, targetSiteId },
 			});
 		}
+	});
+
+	// #637 live: the calling satellite's own boundless predated relay staging,
+	// so its copy handler sent `transfer:<id>` to /api/sandbox/file and got
+	// "Path must be absolute". The route must refuse before any hop and name it.
+	it("refuses a cross-daemon copy when either satellite predates relay staging", () => {
+		advertiseCopyTransfer("bound@MSI");
+		for (const targetPath of [
+			".copy-637/bun.lock",
+			"C:\\Users\\user\\bound\\.copy-637\\bun.lock",
+		]) {
+			const refused = route("boundless_copy", {
+				source: "bound@laptop",
+				source_path: "bun.lock",
+				target: "bound@MSI",
+				target_path: targetPath,
+			});
+			expect(refused.kind).toBe("error");
+			if (refused.kind === "error") {
+				expect(refused.error).toContain("bound@laptop did not advertise relay staging");
+				expect(refused.error).not.toContain("bound@MSI");
+			}
+		}
+		// A satellite bound to another thread is judged by its own advertisement.
+		seedSatellite("u", REMOTE, "tf@MSI", { os: "win32" });
+		advertiseCopyTransfer("bound@laptop");
+		const stale = route("boundless_copy", { source: "bound@laptop", target: "tf@MSI" });
+		expect(stale).toMatchObject({ kind: "error" });
+		if (stale.kind === "error") expect(stale.error).toContain("tf@MSI did not advertise");
+		// Same-daemon staging needs no relay stage, so older satellites still copy.
+		seedSatellite("t", LOCAL, "other@laptop");
+		expect(route("boundless_copy", { source: "bound@laptop", target: "other@laptop" }).kind).toBe(
+			"satellite-copy",
+		);
 	});
 });
 

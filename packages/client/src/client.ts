@@ -276,7 +276,7 @@ export interface SessionConfigureOptions {
 	 * the `name` half of the session's `name@host` ref; `cwd`, `os`, and `shell`
 	 * render in the daemon's live satellite roster.
 	 */
-	satellite?: { name?: string; cwd?: string; os?: string; shell?: string };
+	satellite?: { name?: string; cwd?: string; os?: string; shell?: string; features?: string[] };
 }
 
 /** The `thread:subscribe` frame; `observe` only rides when set (#759). */
