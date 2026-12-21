@@ -32,6 +32,8 @@ jobs:
       - name: Prepare Linux Tree-sitter native addons
         shell: bash
         run: |
+          # Drop the flaky Microsoft apt source; nothing here needs it (packages.microsoft.com intermittently returns 403).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential python3 make g++ curl ca-certificates
           NODE_VERSION=22.15.0
@@ -140,6 +142,8 @@ jobs:
       - name: Prepare Linux Tree-sitter native addons
         shell: bash
         run: |
+          # Drop the flaky Microsoft apt source; nothing here needs it (packages.microsoft.com intermittently returns 403).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential python3 make g++ curl ca-certificates
           NODE_VERSION=22.15.0
@@ -203,6 +207,8 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: |
+          # Drop the flaky Microsoft apt source; nothing here needs it (packages.microsoft.com intermittently returns 403).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential python3 make g++ curl ca-certificates
           NODE_VERSION=22.15.0
