@@ -27,6 +27,38 @@ async function* splitDelayIterable(
 	}
 }
 
+/**
+ * Source whose i-th item is released only after `gates[i]` heartbeats have
+ * fired. The test then observes heartbeats by construction instead of by
+ * sampling wall-clock time: on a starved runner `setInterval` does not catch
+ * up on missed ticks, so a fixed-delay source can resolve after a single tick.
+ */
+function heartbeatGatedSource(
+	items: string[],
+	gates: number[],
+	opts: { throwFromHeartbeat?: boolean } = {},
+) {
+	let count = 0;
+	let wake: (() => void) | null = null;
+	const onHeartbeat = () => {
+		count++;
+		wake?.();
+		if (opts.throwFromHeartbeat) throw new Error("heartbeat callback exploded");
+	};
+	async function* source(): AsyncGenerator<string> {
+		for (let i = 0; i < items.length; i++) {
+			while (count < gates[i]) {
+				await new Promise<void>((resolve) => {
+					wake = resolve;
+				});
+				wake = null;
+			}
+			yield items[i];
+		}
+	}
+	return { source: source(), onHeartbeat, heartbeats: () => count };
+}
+
 describe("withSilenceTimeout", () => {
 	it("should pass through items from source iterable", async () => {
 		const source = delayedIterable(10, ["a", "b", "c"]);
@@ -83,27 +115,18 @@ describe("withSilenceTimeout", () => {
 
 	describe("onHeartbeat callback", () => {
 		it("fires onHeartbeat at the configured interval while waiting for next chunk", async () => {
-			// One chunk after 150ms, with a 500ms silence timeout and a 30ms
-			// heartbeat interval. We expect ~4-5 heartbeats in the 150ms wait.
-			const source = delayedIterable(150, ["only-chunk"]);
-			let heartbeatCount = 0;
+			// The only chunk is released by the third heartbeat, so completing at
+			// all proves the interval keeps firing while the iterator is parked.
+			// The silence timeout is the failure ceiling, not a timing window.
+			const { source, onHeartbeat, heartbeats } = heartbeatGatedSource(["only-chunk"], [3]);
 			const result: string[] = [];
 
-			for await (const item of withSilenceTimeout(
-				source,
-				500,
-				() => {
-					heartbeatCount++;
-				},
-				30,
-			)) {
+			for await (const item of withSilenceTimeout(source, 10_000, onHeartbeat, 30)) {
 				result.push(item);
 			}
 
 			expect(result).toEqual(["only-chunk"]);
-			// Allow slop for timer jitter but require at least a few heartbeats.
-			expect(heartbeatCount).toBeGreaterThanOrEqual(3);
-			expect(heartbeatCount).toBeLessThanOrEqual(10);
+			expect(heartbeats()).toBe(3);
 		});
 
 		it("does not fire onHeartbeat when chunks arrive faster than the interval", async () => {
@@ -154,24 +177,20 @@ describe("withSilenceTimeout", () => {
 		});
 
 		it("swallows exceptions thrown from onHeartbeat without breaking the stream", async () => {
-			const source = delayedIterable(80, ["a", "b"]);
-			let heartbeatCount = 0;
+			// Each chunk waits on a heartbeat that throws, so the stream only
+			// completes if the thrown callbacks were swallowed and the interval
+			// kept running across both waits.
+			const { source, onHeartbeat, heartbeats } = heartbeatGatedSource(["a", "b"], [1, 2], {
+				throwFromHeartbeat: true,
+			});
 			const result: string[] = [];
 
-			for await (const item of withSilenceTimeout(
-				source,
-				500,
-				() => {
-					heartbeatCount++;
-					throw new Error("heartbeat callback exploded");
-				},
-				20,
-			)) {
+			for await (const item of withSilenceTimeout(source, 10_000, onHeartbeat, 20)) {
 				result.push(item);
 			}
 
 			expect(result).toEqual(["a", "b"]);
-			expect(heartbeatCount).toBeGreaterThanOrEqual(2);
+			expect(heartbeats()).toBe(2);
 		});
 
 		it("clears the heartbeat interval after the stream completes", async () => {
