@@ -25,6 +25,7 @@ import {
 import { render } from "ink";
 // biome-ignore lint/correctness/noUnusedImports: React is used implicitly in JSX
 import React from "react";
+import { ACP_RESUME_FILE_ENV, createAcpReexec, readAcpResumeFile } from "./acp/resume-state";
 import { runAcpServer } from "./acp/server";
 import { rememberLocalSession } from "./acp/session-registry";
 import { loadConfig, loadMcpConfig } from "./config";
@@ -456,8 +457,26 @@ async function runAcpMode(args: {
 	const logger = new AppLogger(configDir);
 	const hostname = getHostname();
 
+	// An upgrade re-exec (#816) names the previous process's state here. Drop it
+	// from the environment so tool subprocesses and later re-execs never see it.
+	const resumeFile = process.env[ACP_RESUME_FILE_ENV];
+	delete process.env[ACP_RESUME_FILE_ENV];
+	let resume = null;
+	if (resumeFile) {
+		try {
+			resume = readAcpResumeFile(resumeFile);
+		} catch (error) {
+			process.stderr.write(
+				`boundless: cannot resume the ACP sessions after an upgrade (${(error as Error).message}); restart the agent from the editor.\n`,
+			);
+			logger.close();
+			process.exit(1);
+		}
+	}
+
+	let exitCode: number | null = null;
 	try {
-		await runAcpServer({
+		exitCode = await runAcpServer({
 			url: config.url,
 			configDir,
 			mcpConfigs: mcpConfig.servers,
@@ -467,11 +486,20 @@ async function runAcpMode(args: {
 			logger,
 			modelId: config.model,
 			contextFiles: config.contextFiles,
+			resume,
+			reexec: createAcpReexec({
+				execPath: process.execPath,
+				main: Bun.main,
+				args: process.argv.slice(2),
+				env: process.env,
+				onExecFailed: (reason) => logger.warn("acp_reexec_exec_failed", { reason }),
+			}),
 		});
 	} finally {
 		logger.close();
 		await shutdownTelemetry();
 	}
+	if (exitCode !== null) process.exit(exitCode);
 }
 
 /**

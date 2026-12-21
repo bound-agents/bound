@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
+	createInheritingSpawn,
 	execFailedMessage,
 	REEXEC_FILE_ENV,
 	REEXEC_TOKEN_ENV,
@@ -20,10 +21,15 @@ const argvFor = (threadId: string) => ["/bin/boundless", "--url", "http://x", "-
 const attachOf = (argv: readonly string[]) => argv[argv.indexOf("--attach") + 1];
 
 /** A child-side reexecBoundless that must take the handoff path, never exec or nest. */
-async function childRequestsReexec(env: Env, threadId: string): Promise<number> {
+async function childRequestsReexec(
+	env: Env,
+	threadId: string,
+	extraEnv?: Record<string, string>,
+): Promise<number> {
 	return reexecBoundless({
 		threadId,
 		buildArgv: argvFor,
+		extraEnv,
 		env,
 		platform: "darwin",
 		execInPlace: () => {
@@ -74,6 +80,32 @@ describe("runReexecSupervisor", () => {
 		expect(existsSync(dirname(file))).toBe(false);
 	});
 
+	it("applies request env to the next child only", async () => {
+		const baseEnv = { MODE: "base" };
+		const spawned: [string, string | undefined, string | undefined][] = [];
+		const code = await runReexecSupervisor({
+			initialThreadId: "t1",
+			buildArgv: argvFor,
+			env: baseEnv,
+			spawn: async (argv, env) => {
+				const threadId = attachOf(argv);
+				spawned.push([threadId, env.MODE, env.RESUME]);
+				if (threadId === "t1") {
+					return childRequestsReexec(env, "t2", { MODE: "override", RESUME: "state" });
+				}
+				if (threadId === "t2") return childRequestsReexec(env, "t3");
+				return 6;
+			},
+		});
+		expect(code).toBe(6);
+		expect(spawned).toEqual([
+			["t1", "base", undefined],
+			["t2", "override", "state"],
+			["t3", "base", undefined],
+		]);
+		expect(baseEnv).toEqual({ MODE: "base" });
+	});
+
 	it("cleans the handoff file and directory when the child exits normally", async () => {
 		let file = "";
 		const code = await runReexecSupervisor({
@@ -116,6 +148,10 @@ describe("runReexecSupervisor", () => {
 		["non-string threadId", '{"token":"TOKEN","threadId":42}'],
 		["empty threadId", '{"token":"TOKEN","threadId":""}'],
 		["JSON array", "[]"],
+		["null env", '{"token":"TOKEN","threadId":"t2","env":null}'],
+		["string env", '{"token":"TOKEN","threadId":"t2","env":"state"}'],
+		["array env", '{"token":"TOKEN","threadId":"t2","env":["state"]}'],
+		["non-string env value", '{"token":"TOKEN","threadId":"t2","env":{"RESUME":42}}'],
 	] as const) {
 		it(`exits cleanly on a malformed handoff file (${label})`, async () => {
 			let spawns = 0;
@@ -233,18 +269,21 @@ describe("reexecBoundless (unsupervised)", () => {
 			threadId: "t2",
 			buildArgv: argvFor,
 			env: { HOME: "/h" },
+			extraEnv: { RESUME: "state" },
 			platform: "linux",
 			execInPlace: (argv, env) => {
-				calls.push(`exec:${attachOf(argv)}:${env.HOME}`);
+				calls.push(`exec:${attachOf(argv)}:${env.HOME}:${env.RESUME}`);
 				return { ok: false, reason: "ENOENT" };
 			},
 			runSupervisor: async (opts) => {
 				calls.push(`supervise:${opts.initialThreadId}`);
+				expect(opts.env).toEqual({ HOME: "/h" });
+				expect(opts.initialEnv).toEqual({ RESUME: "state" });
 				return 4;
 			},
 		});
 		expect(code).toBe(4);
-		expect(calls).toEqual(["exec:t2:/h", "supervise:t2"]);
+		expect(calls).toEqual(["exec:t2:/h:state", "supervise:t2"]);
 	});
 
 	it("reports the exec failure reason before supervising (#565)", async () => {
@@ -267,24 +306,32 @@ describe("reexecBoundless (unsupervised)", () => {
 		);
 	});
 
-	it("goes straight to the supervisor on Windows", async () => {
-		const calls: string[] = [];
+	it("passes Windows resume env to the first supervised child with inherited stdio", async () => {
+		const spawned: string[] = [];
+		const spawn = createInheritingSpawn(({ cmd, env, stdio }) => {
+			const threadId = attachOf(cmd);
+			spawned.push(threadId);
+			expect(stdio).toEqual(["inherit", "inherit", "inherit"]);
+			expect(env.PATH).toBe("fixture-path");
+			expect(env.RESUME).toBe(threadId === "t2" ? "state" : undefined);
+			return {
+				exited: threadId === "t2" ? childRequestsReexec(env, "t3") : Promise.resolve(7),
+				kill: () => {},
+			};
+		});
 		const code = await reexecBoundless({
 			threadId: "t2",
 			buildArgv: argvFor,
-			env: {},
+			env: { PATH: "fixture-path" },
+			extraEnv: { RESUME: "state" },
 			platform: "win32",
 			execInPlace: () => {
-				calls.push("exec");
-				return { ok: false, reason: "n/a" };
+				throw new Error("Windows must not exec in place");
 			},
-			runSupervisor: async (opts) => {
-				calls.push(`supervise:${opts.initialThreadId}`);
-				return 0;
-			},
+			runSupervisor: (opts) => runReexecSupervisor({ ...opts, spawn }),
 		});
-		expect(code).toBe(0);
-		expect(calls).toEqual(["supervise:t2"]);
+		expect(code).toBe(7);
+		expect(spawned).toEqual(["t2", "t3"]);
 	});
 
 	it("falls back to a supervisor when the supervisor's handoff file cannot be written", async () => {

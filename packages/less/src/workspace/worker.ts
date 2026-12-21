@@ -11,6 +11,7 @@ import {
 	createInstalledBuildCheck,
 	type DaemonBuild,
 	type InstalledBuildCheck,
+	toDaemonBuild,
 } from "../session/installed-build";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { readDetailedProcessTable, SessionProcessTracker } from "../tools/process-tree";
@@ -354,10 +355,4 @@ Repository: ${this.worktrees.repoPath}
 Working directory: each thread runs in its own linked git worktree, ${this.worktrees.baseDir}/ws-<thread-id>, created detached at the repository's HEAD on the thread's first tool call. Tools default to that directory and writes are confined to it; other threads cannot see its uncommitted changes. Idle worktrees are removed after a while unless they hold uncommitted changes, so commit or push work you want to keep.
 Tool results include provenance metadata showing which host and directory produced them.`;
 	}
-}
-
-function toDaemonBuild(build: Partial<DaemonBuild> | undefined): DaemonBuild | null {
-	return typeof build?.version === "string" && typeof build.commit_hash === "string"
-		? { version: build.version, commit_hash: build.commit_hash }
-		: null;
 }

@@ -4,9 +4,11 @@
 // Windows, or when exec fails: the process becomes a supervisor, lazily, on
 // its first restart. It spawns the new boundless with BOUNDLESS_REEXEC_FILE
 // and BOUNDLESS_REEXEC_TOKEN set. A supervised child that needs to restart
-// writes `{ token, threadId }` to that file and exits instead of spawning, and
-// the supervisor starts the next child itself. Every hop therefore stays one
-// level below the same supervisor.
+// writes `{ token, threadId, env? }` to that file and exits instead of spawning,
+// and the supervisor starts the next child itself, adding `env` to that one
+// child's environment (the ACP server passes its resume state this way, #816).
+// Every hop therefore stays one level below the same supervisor, and every
+// child inherits the supervisor's own stdio handles.
 
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -34,17 +36,35 @@ export function readSupervisorHandoff(env: Readonly<Env>): SupervisorHandoff | n
 
 /**
  * Child side: ask the supervisor to restart onto `threadId` (null: a draft
- * session that relaunches without `--attach`, #541). Atomic (temp + rename).
+ * session that relaunches without `--attach`, #541), with `env` added to the
+ * next child's environment. Atomic (temp + rename).
  */
-function writeReexecHandoff(handoff: SupervisorHandoff, threadId: string | null): void {
+function writeReexecHandoff(
+	handoff: SupervisorHandoff,
+	threadId: string | null,
+	env?: Readonly<Record<string, string>>,
+): void {
 	const temp = `${handoff.file}.${process.pid}.tmp`;
-	writeFileSync(temp, JSON.stringify({ token: handoff.token, threadId }));
+	writeFileSync(temp, JSON.stringify({ token: handoff.token, threadId, ...(env ? { env } : {}) }));
 	renameSync(temp, handoff.file);
 }
 
 /** A restart request read from the handoff file; `threadId: null` restarts a draft session. */
 export interface ReexecRequest {
 	threadId: string | null;
+	/** Variables added to the next child's environment only. */
+	env?: Record<string, string>;
+}
+
+function parseHandoffEnv(value: unknown): Record<string, string> | null | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+	const env: Record<string, string> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (typeof entry !== "string") return null;
+		env[key] = entry;
+	}
+	return env;
 }
 
 /**
@@ -67,11 +87,14 @@ export function takeReexecHandoff(file: string, token: string): ReexecRequest | 
 		return null;
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-	const record = parsed as { token?: unknown; threadId?: unknown };
+	const record = parsed as { token?: unknown; threadId?: unknown; env?: unknown };
 	if (record.token !== token) return null;
-	if (record.threadId === null) return { threadId: null };
+	const env = parseHandoffEnv(record.env);
+	if (env === null) return null;
+	const extra = env ? { env } : {};
+	if (record.threadId === null) return { threadId: null, ...extra };
 	if (typeof record.threadId !== "string" || record.threadId.length === 0) return null;
-	return { threadId: record.threadId };
+	return { threadId: record.threadId, ...extra };
 }
 
 /** Runs one child to completion and resolves to its exit code. */
@@ -81,6 +104,8 @@ export interface SupervisorOptions {
 	initialThreadId: string | null;
 	buildArgv: (threadId: string | null) => string[];
 	env: Readonly<Env>;
+	/** Variables added to the first child's environment only. */
+	initialEnv?: Readonly<Record<string, string>>;
 	spawn?: SupervisorSpawn;
 }
 
@@ -96,25 +121,47 @@ export async function runReexecSupervisor(options: SupervisorOptions): Promise<n
 	const childEnv: Env = { ...env, [REEXEC_FILE_ENV]: file, [REEXEC_TOKEN_ENV]: token };
 	try {
 		let threadId = options.initialThreadId;
+		let extraEnv: Readonly<Record<string, string>> = options.initialEnv ?? {};
 		for (;;) {
 			rmSync(file, { force: true });
-			const code = await spawn(buildArgv(threadId), childEnv);
+			const code = await spawn(buildArgv(threadId), { ...childEnv, ...extraEnv });
 			const next = takeReexecHandoff(file, token);
 			if (next === null) return code;
 			threadId = next.threadId;
+			extraEnv = next.env ?? {};
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
 
+/** The `Bun.spawn` surface the supervisor uses (injectable for tests). */
+export type InheritingSpawnImpl = (options: {
+	cmd: string[];
+	env: Env;
+	stdio: ["inherit", "inherit", "inherit"];
+}) => { exited: Promise<number>; kill(signal?: NodeJS.Signals): void };
+
 /**
- * Default supervisor spawn: the child owns the terminal. Ctrl-C reaches the
- * whole foreground group, so the supervisor ignores SIGINT and leaves it to the
- * child; SIGTERM and SIGHUP are forwarded.
+ * Supervisor spawn: the child gets the supervisor's own stdin, stdout, and
+ * stderr handles. For a terminal that is the TTY; for `boundless --acp` on
+ * Windows it is the editor's pipes, so the editor keeps talking to whichever
+ * child is current (#816). Ctrl-C reaches the whole foreground group, so the
+ * supervisor ignores SIGINT and leaves it to the child; SIGTERM and SIGHUP
+ * are forwarded.
  */
-async function spawnInheritingStdio(argv: string[], env: Env): Promise<number> {
-	const child = Bun.spawn({ cmd: argv, env, stdio: ["inherit", "inherit", "inherit"] });
+export function createInheritingSpawn(spawnImpl: InheritingSpawnImpl): SupervisorSpawn {
+	return (argv, env) => runInheritingChild(spawnImpl, argv, env);
+}
+
+const spawnInheritingStdio = createInheritingSpawn((options) => Bun.spawn(options));
+
+async function runInheritingChild(
+	spawnImpl: InheritingSpawnImpl,
+	argv: string[],
+	env: Env,
+): Promise<number> {
+	const child = spawnImpl({ cmd: argv, env, stdio: ["inherit", "inherit", "inherit"] });
 	const ignore = () => {};
 	const forward = (signal: NodeJS.Signals) => () => {
 		try {
@@ -142,6 +189,8 @@ export interface ReexecOptions {
 	threadId: string | null;
 	buildArgv: (threadId: string | null) => string[];
 	env: Readonly<Env>;
+	/** Variables added to the restarted process's environment (and no later one). */
+	extraEnv?: Readonly<Record<string, string>>;
 	platform?: NodeJS.Platform;
 	execInPlace?: ExecInPlace;
 	runSupervisor?: (options: SupervisorOptions) => Promise<number>;
@@ -163,6 +212,7 @@ export async function reexecBoundless(options: ReexecOptions): Promise<number> {
 		threadId,
 		buildArgv,
 		env,
+		extraEnv,
 		platform = process.platform,
 		execInPlace = defaultExecInPlace,
 		runSupervisor = runReexecSupervisor,
@@ -172,7 +222,7 @@ export async function reexecBoundless(options: ReexecOptions): Promise<number> {
 	const handoff = readSupervisorHandoff(env);
 	if (handoff !== null) {
 		try {
-			writeReexecHandoff(handoff, threadId);
+			writeReexecHandoff(handoff, threadId, extraEnv);
 			return 0;
 		} catch {
 			// The supervisor's channel is gone; supervise from here instead.
@@ -183,8 +233,13 @@ export async function reexecBoundless(options: ReexecOptions): Promise<number> {
 	delete ownEnv[REEXEC_TOKEN_ENV];
 
 	if (platform !== "win32") {
-		const result = execInPlace(buildArgv(threadId), ownEnv);
+		const result = execInPlace(buildArgv(threadId), { ...ownEnv, ...extraEnv });
 		onExecFailed?.(result.reason);
 	}
-	return runSupervisor({ initialThreadId: threadId, buildArgv, env: ownEnv });
+	return runSupervisor({
+		initialThreadId: threadId,
+		buildArgv,
+		env: ownEnv,
+		...(extraEnv ? { initialEnv: extraEnv } : {}),
+	});
 }

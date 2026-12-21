@@ -13,7 +13,6 @@
  * {@link AppLogger}.
  */
 
-import { Readable, Writable } from "node:stream";
 import {
 	type AgentApp,
 	type AgentContext,
@@ -33,7 +32,6 @@ import {
 	methods,
 	type NewSessionRequest,
 	type NewSessionResponse,
-	ndJsonStream,
 	PROTOCOL_VERSION,
 	type PromptRequest,
 	type PromptResponse,
@@ -50,7 +48,13 @@ import type { AppLogger } from "../logging";
 import { McpServerManager } from "../mcp/manager";
 import { defaultLessMcpAuthPath } from "../mcp/oauth";
 import { HISTORY_WINDOW_MESSAGES, performAttach } from "../session/attach";
+import {
+	createInstalledBuildCheck,
+	type InstalledBuildCheck,
+	toDaemonBuild,
+} from "../session/installed-build";
 import { collectToolCallPairing } from "../session/tool-call-pairing";
+import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { buildToolSet, keepToolSetInSync } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
@@ -63,8 +67,10 @@ import {
 	modeConfigOption,
 	type SessionModeId,
 } from "./modes";
+import type { AcpResumeSession, AcpResumeState } from "./resume-state";
 import { type AcpClientConn, AcpSession } from "./session";
 import { listRememberedLocalSessions, rememberLocalSession } from "./session-registry";
+import { type AcpStdio, AcpWire, processStdio } from "./wire";
 
 export interface BoundAcpAgentOptions {
 	client: BoundClient;
@@ -82,6 +88,8 @@ export interface BoundAcpAgentOptions {
 	contextFiles?: string[];
 	/** Thread IDs this server has acquired locks for (released on close). */
 	lockedThreads?: Set<string>;
+	/** Called when the number of daemon tool calls in flight changes. */
+	onActivity?: () => void;
 }
 
 /** Internal per-session bookkeeping held by the agent. */
@@ -90,6 +98,8 @@ interface SessionEntry {
 	clientToolNames: Set<string>;
 	modelId: string | null;
 	modeId: SessionModeId;
+	cwd: string;
+	mcpServers: McpServer[];
 	/** Stops keeping this session's tool handlers in sync with the MCP catalog. */
 	stopToolSync?: () => void;
 }
@@ -115,6 +125,9 @@ export class BoundAcpAgent {
 	private readonly evictedThreads = new Set<string>();
 	private routingInstalled = false;
 	private clientInfo?: Implementation | null = null;
+	/** The editor's last `initialize`, replayed by an upgrade replacement (#816). */
+	private initializeParams: InitializeRequest | null = null;
+	private activeToolCalls = 0;
 
 	constructor(opts: BoundAcpAgentOptions) {
 		this.opts = opts;
@@ -124,6 +137,7 @@ export class BoundAcpAgent {
 
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.clientInfo = params.clientInfo;
+		this.initializeParams = params;
 		const { commitHash } = getBuildInfo();
 		return {
 			protocolVersion: PROTOCOL_VERSION,
@@ -298,6 +312,60 @@ export class BoundAcpAgent {
 		throw RequestError.invalidParams(undefined, `Unknown config option: ${params.configId}`);
 	}
 
+	/** Whether a daemon tool call is executing locally. */
+	get toolCallsActive(): boolean {
+		return this.activeToolCalls > 0;
+	}
+
+	/** The state an upgrade replacement needs to keep serving this editor (#816). */
+	exportResumeState(pendingInput: string): AcpResumeState {
+		return {
+			version: 1,
+			initialize: this.initializeParams,
+			sessions: [...this.sessions.entries()].map(([sessionId, entry]) => ({
+				sessionId,
+				cwd: entry.cwd,
+				mcpServers: entry.mcpServers,
+				modelId: entry.modelId,
+				modeId: entry.modeId,
+			})),
+			pendingInput,
+		};
+	}
+
+	/**
+	 * Re-attach sessions an earlier process served, without replaying history
+	 * (the editor already shows it). Throws naming the session that failed.
+	 */
+	async restoreSessions(sessions: readonly AcpResumeSession[]): Promise<void> {
+		for (const saved of sessions) {
+			let entry: SessionEntry;
+			try {
+				entry = await this.attachAndRegister(saved.sessionId, saved.cwd, saved.mcpServers);
+			} catch (error) {
+				throw new Error(
+					`cannot restore ACP session ${saved.sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			entry.modelId = saved.modelId;
+			entry.session.setModelId(saved.modelId);
+			entry.modeId = saved.modeId;
+			entry.session.setMode(saved.modeId);
+		}
+	}
+
+	/**
+	 * Release what the replacement process takes over: thread locks, MCP server
+	 * processes, and the daemon connection. Sessions stay open for the editor.
+	 */
+	async prepareForHandoff(): Promise<void> {
+		for (const entry of this.sessions.values()) entry.stopToolSync?.();
+		for (const threadId of this.lockedThreads) releaseLock(this.opts.configDir, threadId);
+		this.lockedThreads.clear();
+		await this.opts.mcpManager.terminateAll();
+		this.opts.client.disconnect();
+	}
+
 	/** Releases all session resources. Called on connection close. */
 	async dispose(): Promise<void> {
 		for (const threadId of this.lockedThreads) {
@@ -443,6 +511,8 @@ export class BoundAcpAgent {
 			clientToolNames,
 			modelId,
 			modeId: DEFAULT_MODE_ID,
+			cwd,
+			mcpServers: mcpServers ?? [],
 			stopToolSync,
 		};
 		this.sessions.set(threadId, entry);
@@ -597,7 +667,14 @@ export class BoundAcpAgent {
 					is_error: true,
 				};
 			}
-			return entry.session.handleToolCall(call, signal);
+			this.activeToolCalls++;
+			this.opts.onActivity?.();
+			try {
+				return await entry.session.handleToolCall(call, signal);
+			} finally {
+				this.activeToolCalls--;
+				this.opts.onActivity?.();
+			}
 		});
 	}
 }
@@ -612,6 +689,10 @@ export interface RunAcpServerOptions {
 	logger: AppLogger;
 	modelId: string | null;
 	contextFiles?: string[];
+	/** State handed over by the process this one replaced after an upgrade (#816). */
+	resume?: AcpResumeState | null;
+	/** Re-exec onto the upgraded build; resolves only when a supervisor ran the replacement. */
+	reexec: (state: AcpResumeState) => Promise<number>;
 }
 
 /** Adapts an SDK agent-side peer context to the calls an {@link AcpSession} makes. */
@@ -650,14 +731,123 @@ export function createBoundAcpApp(makeAgent: (conn: AcpClientConn) => BoundAcpAg
 		.onNotification(methods.agent.session.cancel, ({ params }) => current().cancel(params));
 }
 
+interface ServeAcpOptions {
+	stdio: AcpStdio;
+	agent: Omit<BoundAcpAgentOptions, "conn" | "onActivity">;
+	resume?: AcpResumeState | null;
+	reexec: (state: AcpResumeState) => Promise<number>;
+	/** Waits for the installed binary to report the daemon's build (#814). */
+	awaitInstalledBuild?: InstalledBuildCheck;
+	stderr?: (text: string) => void;
+}
+
+const RESUME_INITIALIZE_ID = "boundless-resume-initialize";
+
 /**
- * Entry point for `boundless --acp`. Connects the shared BoundClient, wires
- * stdio into an ACP agent app, and resolves once the connection closes.
+ * Serves the ACP agent over `stdio` until the editor closes it (resolves null)
+ * or the process handed off to an upgraded build on the supervisor path
+ * (resolves with the exit code). After `daemon:version_changed`, once no editor
+ * request and no daemon tool call is in flight and the installed binary
+ * reports the new build, it stops reading stdin, flushes every response, and
+ * re-execs with the editor's sessions in the resume state (#816). With
+ * `resume`, it replays the saved `initialize` internally and re-attaches the
+ * sessions before reading stdin, so the editor never repeats `initialize`.
+ */
+async function serveAcp(opts: ServeAcpOptions): Promise<number | null> {
+	const { client, logger } = opts.agent;
+	const stderr = opts.stderr ?? ((text: string) => void process.stderr.write(text));
+	let agent: BoundAcpAgent | undefined;
+	let gate: UpgradeReexecGate | undefined;
+	const syncGate = () => gate?.setTurnActive(wire.busy || (agent?.toolCallsActive ?? false));
+	const wire = new AcpWire({
+		stdio: opts.stdio,
+		onActivity: syncGate,
+		onInvalidLine: (error) => logger.warn("acp_invalid_input_line", { error }),
+	});
+	const app = createBoundAcpApp((conn): BoundAcpAgent => {
+		agent = new BoundAcpAgent({ ...opts.agent, conn, onActivity: syncGate });
+		return agent;
+	});
+	const connection = app.connect(wire.stream);
+
+	let finishReexec: (code: number) => void = () => {};
+	const reexecDone = new Promise<number>((resolve) => {
+		finishReexec = resolve;
+	});
+	const handOff = async () => {
+		try {
+			const pending = await wire.handOff();
+			if (!agent) throw new Error("ACP agent is not connected");
+			const state = agent.exportResumeState(Buffer.from(pending).toString("base64"));
+			await agent.prepareForHandoff();
+			logger.info("acp_upgrade_reexec", { sessions: state.sessions.length });
+			finishReexec(await opts.reexec(state));
+		} catch (error) {
+			stderr(
+				`boundless: restarting the ACP agent onto the upgraded build failed (${error instanceof Error ? error.message : String(error)}); restart the agent from the editor.\n`,
+			);
+			finishReexec(1);
+		}
+	};
+	gate = new UpgradeReexecGate(() => void handOff(), {
+		awaitInstalledBuild: opts.awaitInstalledBuild ?? createInstalledBuildCheck(),
+		onStale: (build) => {
+			logger.warn("acp_upgrade_binary_stale", {
+				daemonVersion: build.version,
+				daemonCommit: build.commit_hash,
+				execPath: process.execPath,
+			});
+			stderr(
+				`boundless: the daemon is on ${build.version} (${build.commit_hash}) but the installed boundless never reported that build; staying on the running build.\n`,
+			);
+		},
+	});
+	syncGate();
+	const onDaemonUpgraded = (change: { current?: { version?: string; commit_hash?: string } }) => {
+		logger.info("acp_daemon_upgraded", { version: change.current?.version });
+		gate?.noteDaemonUpgraded(toDaemonBuild(change.current));
+	};
+	client.on("daemon:version_changed", onDaemonUpgraded);
+
+	try {
+		if (opts.resume) {
+			const { initialize, sessions, pendingInput } = opts.resume;
+			if (initialize) {
+				const response = await wire.requestInternally({
+					jsonrpc: "2.0",
+					id: RESUME_INITIALIZE_ID,
+					method: methods.agent.initialize,
+					params: initialize,
+				});
+				if ("error" in response) {
+					throw new Error(`replaying initialize failed: ${JSON.stringify(response.error)}`);
+				}
+			}
+			if (!agent) throw new Error("ACP agent is not connected");
+			await agent.restoreSessions(sessions);
+			logger.info("acp_resumed_after_upgrade", { sessions: sessions.length });
+			wire.startReading(new Uint8Array(Buffer.from(pendingInput, "base64")));
+		} else {
+			wire.startReading();
+		}
+		const outcome = await Promise.race([connection.closed.then(() => null), reexecDone]);
+		if (outcome === null) await agent?.dispose();
+		return outcome;
+	} finally {
+		gate.dispose();
+		client.off("daemon:version_changed", onDaemonUpgraded);
+	}
+}
+
+/**
+ * Entry point for `boundless --acp`. Connects the shared BoundClient and
+ * serves the editor over stdio (see {@link serveAcp}). Resolves null once the
+ * connection closes, or with an exit code after a supervised upgrade restart.
  *
  * stdout is the JSON-RPC channel: this function must run before any other code
  * writes to stdout, and the caller must not render a TUI in this mode.
  */
-export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
+export async function runAcpServer(opts: RunAcpServerOptions): Promise<number | null> {
 	const client = new BoundClient(opts.url);
 	client.connect();
 
@@ -672,17 +862,11 @@ export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
 		},
 	});
 
-	// Node stdio → Web Streams → ndJSON ACP stream. Per the SDK, ndJsonStream
-	// takes (output, input): writable stdout first, readable stdin second.
-	const output = Writable.toWeb(process.stdout) as WritableStream<Uint8Array>;
-	const input = Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>;
-	const stream = ndJsonStream(output, input);
-
-	let agent: BoundAcpAgent | undefined;
-	const app = createBoundAcpApp((conn): BoundAcpAgent => {
-		agent = new BoundAcpAgent({
+	opts.logger.info("acp_server_started", { url: opts.url, resumed: Boolean(opts.resume) });
+	const outcome = await serveAcp({
+		stdio: processStdio(),
+		agent: {
 			client,
-			conn,
 			mcpManager,
 			mcpConfigs: opts.mcpConfigs,
 			configDir: opts.configDir,
@@ -692,15 +876,10 @@ export async function runAcpServer(opts: RunAcpServerOptions): Promise<void> {
 			logger: opts.logger,
 			modelId: opts.modelId,
 			contextFiles: opts.contextFiles,
-		});
-		return agent;
+		},
+		resume: opts.resume ?? null,
+		reexec: opts.reexec,
 	});
-	const connection = app.connect(stream);
-
-	opts.logger.info("acp_server_started", { url: opts.url });
-	await connection.closed;
-	opts.logger.info("acp_server_closed", {});
-	if (agent) {
-		await agent.dispose();
-	}
+	opts.logger.info("acp_server_closed", { exitCode: outcome });
+	return outcome;
 }

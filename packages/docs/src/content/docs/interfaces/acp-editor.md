@@ -54,4 +54,11 @@ ACP clients create and resume threads through the editor's session controls rath
 `--attach` flag. `boundless` writes logs to `~/.bound/less/logs` and reports fatal startup
 errors to standard error so your editor can display them.
 
+When the Bound daemon upgrades and the newly installed `boundless` reports the same build,
+the agent restarts itself onto that build at the next idle moment: after every editor request
+has been answered and no tool call is running. Open sessions stay attached to their threads,
+with the same working directory, MCP servers, model, and mode, so the editor needs no restart.
+If the installed binary never reports the daemon's build, the agent keeps running the old one
+and says so on standard error.
+
 For more detail, see [Use the `boundless` terminal client](/bound/interfaces/boundless/), [security boundaries](/bound/concepts/security-boundaries/), and [`boundless` CLI options](/bound/operations/cli/#boundless).

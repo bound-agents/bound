@@ -9,6 +9,13 @@ export interface DaemonBuild {
 	commit_hash: string;
 }
 
+/** The build in a `session:welcome`-shaped payload, or null when it is incomplete. */
+export function toDaemonBuild(build: Partial<DaemonBuild> | null | undefined): DaemonBuild | null {
+	return typeof build?.version === "string" && typeof build.commit_hash === "string"
+		? { version: build.version, commit_hash: build.commit_hash }
+		: null;
+}
+
 /** Version and commit a binary reports from `--version`. */
 export interface ProbedBuild {
 	version: string;
