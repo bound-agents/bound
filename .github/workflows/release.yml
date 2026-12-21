@@ -165,6 +165,8 @@ jobs:
       - name: Install native addon build prerequisites
         if: runner.os == 'Linux'
         run: |
+          # Drop the flaky Microsoft apt source; nothing here needs it (packages.microsoft.com intermittently returns 403).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential python3 make g++ curl ca-certificates
           NODE_VERSION=22.15.0
