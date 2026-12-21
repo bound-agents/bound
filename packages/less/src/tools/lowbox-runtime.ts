@@ -721,7 +721,7 @@ export async function spawnLowbox(
 	}
 	child.once("close", closeBroker);
 	child.once("error", closeBroker);
-	// Bun 1.4.5 on Windows starts a 4-fd stdio child synchronously (pid is set on
+	// Bun on Windows (last verified on 1.4.5) starts a 4-fd stdio child synchronously (pid is set on
 	// return) and never emits 'spawn' under `bun test`; only wait for the event
 	// when no pid exists yet. See docs/gotchas.md.
 	const spawned = new Promise<void>((resolve, reject) => {

@@ -202,7 +202,7 @@ Put `--cwd` **after** `run`: `bun run --cwd packages/docs check`. Placing `--cwd
 
 Bun's isolated linker runs trusted dependency `install` scripts while sibling packages are still being linked into `node_modules`. Because `tree-sitter-kotlin@0.3.8` ships no prebuilds and sits on Bun's default-trusted list, allowing it to run at link time invokes `node-gyp rebuild` before `node-gyp`'s own dependencies (`tar`, `env-paths`, `nopt`) are linked, failing cold-cache `bun install --frozen-lockfile` runs.
 
-Declaring an explicit `trustedDependencies` array in root `package.json` replaces Bun's default-trusted list (verified on Bun 1.4.5): it keeps `esbuild`, `node-pty`, `sharp`, and `tree-sitter`, excludes `tree-sitter-cli` (an unused transitive dependency whose GitHub download flakes CI), and defers `tree-sitter-kotlin` to root `postinstall` (`scripts/build-tree-sitter-kotlin.ts`), which runs after linking completes. `scripts/validate-kotlin-not-link-built.ts` enforces this in `bun check`; route any new prebuild-less `node-gyp` dependency through root `postinstall` the same way.
+Declaring an explicit `trustedDependencies` array in root `package.json` replaces Bun's default-trusted list (verified on Bun 1.5.0 with `bun pm untrusted`): it keeps `esbuild`, `node-pty`, `sharp`, and `tree-sitter`, excludes `tree-sitter-cli` (an unused transitive dependency whose GitHub download flakes CI), and defers `tree-sitter-kotlin` to root `postinstall` (`scripts/build-tree-sitter-kotlin.ts`), which runs after linking completes. `scripts/validate-kotlin-not-link-built.ts` enforces this in `bun check`; route any new prebuild-less `node-gyp` dependency through root `postinstall` the same way.
 
 ### bun test cli prints init stdout
 
@@ -232,12 +232,12 @@ Mount components via `installDom()` (`packages/web/src/client/__tests__/harness/
 `scripts/validate-coverage.ts` enforces per-package line and function floors in `scripts/coverage-baseline.json` instead of `bunfig.toml` `coverageThreshold` because:
 
 - `coverageThreshold` (valid keys: `lines`, `functions`; singular `line` / `function` are silently ignored) applies to **every individual file**, not the package total, and package-local `bunfig.toml` files are ignored when `bun test packages/<pkg>` runs from repo root.
-- `bun test --parallel` drops coverage from worker processes, and Bun `1.4.0` over-reports line hits; always measure serially (`bun run scripts/validate-coverage.ts --measure`) on the Bun version pinned in `.github/workflows/ci.yml` (`1.4.5`).
+- `bun test --parallel` drops coverage from worker processes, and Bun `1.4.0` over-reports line hits; always measure serially (`bun run scripts/validate-coverage.ts --measure`) on the Bun version pinned in `.github/workflows/ci.yml` (`1.5.0`).
 - Bun omits unimported files from `lcov.info`; `validate-coverage.ts` adds unloaded `.ts` and `.svelte` files back at 0% using transpiled line/function estimates so adding a file's first test never lowers package coverage.
 
 ### `.rejects.toThrow` on a timer-settled promise can pin `bun test` on Windows
 
-On Bun 1.4.5, `await expect(p).rejects.toThrow(...)` can spin at 100% CPU past `--timeout` when an `await` yield separates creating `p` from attaching `.rejects` and `p` later rejects from a timer (Windows) or a `MessageChannel` task (macOS, such as `@agentclientprotocol/sdk` `Connection.receive()`). Catch the rejection explicitly instead:
+On Bun 1.4.5, `await expect(p).rejects.toThrow(...)` can spin at 100% CPU past `--timeout` when an `await` yield separates creating `p` from attaching `.rejects` and `p` later rejects from a timer (Windows) or a `MessageChannel` task (macOS, such as `@agentclientprotocol/sdk` `Connection.receive()`). Last reproduced on 1.4.5; minimal timer and `MessageChannel` probes pass on macOS under both 1.4.5 and 1.5.0, so 1.5.0 is unconfirmed either way. Catch the rejection explicitly instead:
 
 ```ts
 let caught: unknown;
@@ -251,8 +251,8 @@ expect(caught).toBeInstanceOf(Error);
 
 ### Bun's `child_process.spawn` never emits `'spawn'` for 4-fd stdio on Windows
 
-On Bun 1.4.5 for Windows, `node:child_process.spawn` with a 4-fd `stdio` array (`["ignore", "pipe", "pipe", "pipe"]`) starts the process synchronously (`typeof child.pid === "number"` on return) and never emits `'spawn'` under `bun test`. Unconditionally awaiting `once(child, "spawn")` hangs indefinitely; wait for `'spawn'` only when `typeof child.pid !== "number"` (for EventEmitter test doubles) while keeping an `'error'` listener attached (`spawnLowbox` in `packages/less/src/tools/lowbox-runtime.ts`).
+On Bun for Windows (last verified on 1.4.5), `node:child_process.spawn` with a 4-fd `stdio` array (`["ignore", "pipe", "pipe", "pipe"]`) starts the process synchronously (`typeof child.pid === "number"` on return) and never emits `'spawn'` under `bun test`. Unconditionally awaiting `once(child, "spawn")` hangs indefinitely; wait for `'spawn'` only when `typeof child.pid !== "number"` (for EventEmitter test doubles) while keeping an `'error'` listener attached (`spawnLowbox` in `packages/less/src/tools/lowbox-runtime.ts`).
 
 ### pino 10.4 crashes once `Error.prepareStackTrace` has been deleted under Bun
 
-`@bound/shared` pins `pino` at `10.3.1`. `pino` 10.4.0 calls `util.getCallSites().slice(2).map(...)` on logger creation, and on Bun 1.4.5 `node:util.getCallSites()` permanently returns a formatted stack `string` instead of `CallSite[]` once `Error.prepareStackTrace` is deleted anywhere in the process — even after restoring the original function — crashing subsequent `createLogger()` calls with `TypeError: getCallSites().slice(2).map is not a function`. Keep `pino` on `10.3.1` until Bun or `pino` fixes `getCallSites()` handling.
+`@bound/shared` pins `pino` at `10.3.1`. `pino` 10.4.0 calls `util.getCallSites().slice(2).map(...)` on logger creation, and on Bun 1.5.0 (as on 1.4.5) `node:util.getCallSites()` permanently returns a formatted stack `string` instead of `CallSite[]` once `Error.prepareStackTrace` is deleted anywhere in the process — even after restoring the original function — crashing subsequent `createLogger()` calls with `TypeError: getCallSites().slice(2).map is not a function`. Keep `pino` on `10.3.1` until Bun or `pino` fixes `getCallSites()` handling.

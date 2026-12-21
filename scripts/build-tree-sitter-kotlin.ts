@@ -15,7 +15,7 @@
  * The fix removes tree-sitter-kotlin from the trusted set (an explicit
  * `trustedDependencies` in the root package.json that reproduces the rest of the
  * currently-running set) so Bun never runs its install script at link time, and
- * builds the addon here instead. Bun 1.4.5 runs the root `postinstall` only after
+ * builds the addon here instead. Bun runs the root `postinstall` only after
  * every dependency is linked, so node-gyp's own dependencies exist by the time
  * this runs and the build cannot race the linker.
  *

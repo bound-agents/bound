@@ -14,7 +14,7 @@
  *
  * The fix declares an explicit `trustedDependencies` in the root package.json.
  * That list REPLACES Bun's default-trusted list entirely (verified against Bun
- * 1.4.5), so any scripted dependency not named in it has its lifecycle script
+ * 1.5.0 with `bun pm untrusted`), so any scripted dependency not named in it has its lifecycle script
  * blocked at link time. By reproducing the rest of the currently-running set and
  * omitting tree-sitter-kotlin, kotlin's install script no longer runs during
  * linking. kotlin's native addon is instead built from the root `postinstall`

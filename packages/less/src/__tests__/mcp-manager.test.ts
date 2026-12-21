@@ -546,10 +546,9 @@ describe("McpServerManager", () => {
 				},
 			];
 
-			// Should not throw when processing HTTP config
-			expect(async () => {
-				await manager.ensureAllEnabled(configs);
-			}).not.toThrow();
+			// Should not throw when processing HTTP config. Await it: an unawaited async
+			// callback inside expect().not.toThrow() races the state check below.
+			await manager.ensureAllEnabled(configs);
 
 			// Verify the server state was created with HTTP transport
 			const states = manager.getServerStates();

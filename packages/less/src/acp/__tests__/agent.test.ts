@@ -19,7 +19,7 @@ function flush(): Promise<void> {
 }
 
 /**
- * Awaits a promise expected to reject and returns the rejection. Bun 1.4.5's
+ * Awaits a promise expected to reject and returns the rejection. On Bun 1.4.5
  * `await expect(p).rejects.toThrow()` can pin the event loop when `p` settles
  * from a MessageChannel task (the ACP SDK's `Connection.receive()`), so tests
  * catch the rejection explicitly. See docs/gotchas.md.

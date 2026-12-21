@@ -150,13 +150,11 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 				timeoutMs: 10_000,
 			});
 		const result = await copyTo("nested/output.bin");
-		// Bun 1.4.5's toMatchObject writes asymmetric matchers back into the received
-		// object, so read the content before matching against it.
-		const content = result?.content;
-		expect(typeof content).toBe("string");
-		expect(content).toContain("via the cluster relay");
-		expect(content).not.toContain(data.subarray(0, 32).toString("base64"));
-		expect(result?.isError).toBe(false);
+		expect(result).toMatchObject({
+			isError: false,
+			content: expect.stringContaining("via the cluster relay"),
+		});
+		expect(result?.content).not.toContain(data.subarray(0, 32).toString("base64"));
 		expect(readFileSync(join(paths[1], "nested/output.bin")).equals(data)).toBe(true);
 		writeFileSync(join(paths[0], "input.bin"), Buffer.alloc(0));
 		expect(await copyTo("empty.bin")).toMatchObject({ isError: false });

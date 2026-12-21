@@ -4,7 +4,7 @@ Developer setup, commands, testing rules, and change checklists for the Bound mo
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) 1.4.5+ (matches `bun-version` in `.github/workflows/ci.yml`; required for `bun check`, `bun fmt`, and `bun --no-orphans`)
+- [Bun](https://bun.sh) 1.5.0+ (matches `bun-version` in `.github/workflows/ci.yml`; required for `bun check`, `bun fmt`, and `bun --no-orphans`)
 - An LLM backend for live runs (Ollama works offline; see [README.md](README.md))
 - Playwright browsers and system dependencies for E2E (`bun run test:e2e`)
 
@@ -76,7 +76,7 @@ packages/
 
 ## Tech Stack
 
-- **Runtime & language**: Bun 1.4.5+, TypeScript 7.x (`strict`, `ES2022`, `bundler` module resolution)
+- **Runtime & language**: Bun 1.5.0+, TypeScript 7.x (`strict`, `ES2022`, `bundler` module resolution)
 - **Database**: `bun:sqlite` in WAL mode with `STRICT` tables; compile-only Kysely SQL builder (`packages/core/src/query-builder.ts`) executed synchronously via `bun:sqlite`
 - **Validation**: Zod v4 (`.strict()` config schemas)
 - **Web**: Hono server + Svelte 5 SPA (Vite build)
