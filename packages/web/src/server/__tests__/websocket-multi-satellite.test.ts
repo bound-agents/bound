@@ -228,4 +228,46 @@ describe("multiple satellites on one thread (#547)", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0]?.content).toContain("C:\\\\src");
 	});
+
+	// #637 live shape: the target leg of a cross-daemon copy is relayed to the
+	// daemon holding the target satellite, whose session is bound to a different
+	// thread than the caller's. The relay consumer looks it up by ref; a
+	// boundless_copy leg names its satellite in source/target, not in `target`
+	// alone, so the lookup must not depend on rebuilding call args from the ref.
+	it("resolves a relayed boundless_copy leg to a satellite bound to another thread", async () => {
+		const msi = attach("bound", ["boundless_copy"], "t-other");
+		const connectionId = handler.registry.getConnectionForTool(
+			"t1",
+			"boundless_copy",
+			undefined,
+			"bound@laptop",
+		);
+		expect(connectionId).toBeDefined();
+		const args = {
+			source: "bms",
+			source_path: "transfer:00000000-0000-4000-8000-000000000000",
+			target: "bound@laptop",
+			target_path: ".copy-637/bun.lock",
+		};
+		const entryId = enqueueClientToolCall(
+			db,
+			"t1",
+			{ call_id: "c-copy", tool_name: "boundless_copy", arguments: args },
+			connectionId ?? "",
+		);
+		eventBus.emit("client_tool_call:created", {
+			threadId: "t1",
+			callId: "c-copy",
+			entryId,
+			toolName: "boundless_copy",
+			arguments: args,
+		});
+		expect(msi.ws.frames("tool:call")).toMatchObject([{ call_id: "c-copy", arguments: args }]);
+		expect(
+			handler.registry.getConnectionForTool("t1", "boundless_copy", undefined, "ghost@laptop"),
+		).toBeUndefined();
+		expect(
+			handler.registry.getConnectionForTool("t1", "boundless_read", undefined, "bound@laptop"),
+		).toBeUndefined();
+	});
 });

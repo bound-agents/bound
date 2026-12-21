@@ -1127,6 +1127,21 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		return fallback;
 	}
 
+	/**
+	 * The local connection holding satellite `ref` that registers `toolName`,
+	 * whatever thread it is subscribed to; an open socket wins over a closing one.
+	 */
+	function satelliteConnectionForRef(toolName: string, ref: string): ClientConnection | undefined {
+		let fallback: ClientConnection | undefined;
+		for (const conn of clients.values()) {
+			if (registeredShellToolFor(toolName, conn.clientTools) === undefined) continue;
+			if (satelliteRefOf(conn) !== ref) continue;
+			if (conn.ws.readyState === 1) return conn;
+			fallback ??= conn;
+		}
+		return fallback;
+	}
+
 	function sendFrame(conn: ClientConnection, payload: unknown): void {
 		if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify(payload));
 	}
@@ -2484,9 +2499,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				if (attached !== undefined) return attached;
 			}
 			// #673: a targeted call reaches its satellite even when that session
-			// is bound to another thread (or to none).
+			// is bound to another thread (or to none). Match on the ref itself:
+			// rebuilding call args from `target` alone cannot express a
+			// `boundless_copy` leg, whose ref comes from `source`/`target` (#637).
 			if (target === undefined) return undefined;
-			return crossThreadSatelliteConnection(toolName, { target })?.connectionId;
+			return satelliteConnectionForRef(toolName, target)?.connectionId;
 		},
 
 		getSystemPromptAdditionForThread(threadId: string): string | undefined {
