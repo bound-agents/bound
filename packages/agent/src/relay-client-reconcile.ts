@@ -53,6 +53,8 @@ export function recoverRelayOwnedClientToolCalls(
 			callId = undefined;
 		}
 		if (!callId) continue;
+		// As on the live path, only a persisted row can justify `client_result`:
+		// the producer will not append a row for that response kind.
 		const known = findLatestToolResultRowByCallId(db, entry.thread_id, callId);
 		const response = known
 			? {

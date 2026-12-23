@@ -2244,6 +2244,7 @@ export class RelayProcessor {
 				else if (status !== "pending") finish(null);
 			};
 			const onMessage = (data: { thread_id: string }): void => {
+				// A notification wakes the lookup; it is not proof that the row exists.
 				if (data.thread_id === payload.thread_id) check();
 			};
 			const onDispatched = (data: { entryId: string }): void => {
@@ -2295,7 +2296,12 @@ export class RelayProcessor {
 		}
 	}
 
-	/** Relay a `client_result` response back to the producer that sent `entry`. */
+	/**
+	 * Relay a `client_result` only from an already-persisted session-host
+	 * `tool_result` row for this thread and call. The producer skips persistence
+	 * for `client_result` (including a client-reported failure); relay failures
+	 * use `error` instead and remain the producer's responsibility.
+	 */
 	private relayClientResult(
 		entry: RelayInboxEntry,
 		callId: string,

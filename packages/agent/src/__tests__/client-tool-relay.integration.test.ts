@@ -147,20 +147,14 @@ function insertClientToolInbox(
 	return { id, source_site_id: sourceSiteId };
 }
 
-/**
- * Simulate websocket.ts#handleToolResult: persist the tool_result + enqueue.
- * Returns the persisted row so a caller can emit `message:created` the way
- * the real handler does.
- */
-function simulateClientToolResult(
-	db: Database,
+function clientToolResultMessage(
 	threadId: string,
 	callId: string,
 	content: string,
 	isError: boolean,
 ): Message {
 	const now = new Date().toISOString();
-	const message: Message = {
+	return {
 		id: crypto.randomUUID(),
 		thread_id: threadId,
 		role: "tool_result",
@@ -174,6 +168,17 @@ function simulateClientToolResult(
 		exit_code: isError ? 1 : 0,
 		metadata: null,
 	};
+}
+
+/** Simulate websocket.ts#handleToolResult: persist the result before announcing it. */
+function simulateClientToolResult(
+	db: Database,
+	threadId: string,
+	callId: string,
+	content: string,
+	isError: boolean,
+): Message {
+	const message = clientToolResultMessage(threadId, callId, content, isError);
 	insertRow(db, "messages", { ...message }, "session-host");
 	enqueueToolResult(db, threadId, callId);
 	return message;
@@ -378,6 +383,60 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 		expect(payload.content).toContain("file contents here");
 		// No error response was produced.
 		expect(readErrors(db, entry.id).length).toBe(0);
+	});
+
+	it("#747: treats message:created as a wakeup, not proof of a persisted client result", async () => {
+		const threadId = "thread-result-prerequisite";
+		const callId = "call-result-prerequisite";
+		const bus = new TypedEventEmitter();
+		const processor = new RelayProcessor(
+			db,
+			"session-host",
+			new Map<string, MCPClient>(),
+			createMockModelRouter(),
+			createMockLogger(),
+			bus,
+		);
+		processor.setWsRegistry(makeWsRegistry(new Set([`${threadId}::boundless_read`])));
+		bus.on("client_tool_call:created", (event) => {
+			// Hold the call in the queue so the negative check needs no timeout.
+			bus.emit("client_tool_call:queued", { ...event, connectionId: "conn-1" });
+		});
+		const entry = insertClientToolInbox(db, "inbox-result-prerequisite", PRODUCER, {
+			thread_id: threadId,
+			call_id: callId,
+			tool_name: "boundless_read",
+			args: {},
+			timeout_ms: 5000,
+		});
+
+		await (
+			processor as unknown as { processPendingDurableWork: () => Promise<void> }
+		).processPendingDurableWork();
+		bus.emit("message:created", {
+			thread_id: threadId,
+			message: clientToolResultMessage(threadId, callId, "unpersisted output", false),
+		});
+		// Let the async relay awaiter resume if the event settled it by mistake.
+		await Promise.resolve();
+		const responsesBeforePersist = readClientResults(db, entry.id);
+		const errorsBeforePersist = readErrors(db, entry.id);
+
+		const message = simulateClientToolResult(db, threadId, callId, "persisted tool failure", true);
+		bus.emit("message:created", { thread_id: threadId, message });
+		await waitFor(() => readClientResults(db, entry.id).length > 0, {
+			message: "persisted client result not relayed back",
+		});
+		expect(responsesBeforePersist).toHaveLength(0);
+		expect(errorsBeforePersist).toHaveLength(0);
+		const responses = readClientResults(db, entry.id);
+		expect(responses).toHaveLength(1);
+		expect(JSON.parse(responses[0].payload)).toEqual({
+			call_id: callId,
+			content: message.content,
+			is_error: true,
+		});
+		expect(readErrors(db, entry.id)).toHaveLength(0);
 	});
 
 	it("AC.7b: relays a retriable error when no live local session holds the tool", async () => {

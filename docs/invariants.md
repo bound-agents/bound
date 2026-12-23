@@ -122,6 +122,8 @@ Inbound `intake` work carrying a `platform` field prefers the host running that 
 
 `client`-kind tools (`boundless_*`) execute on the host holding the thread's live WebSocket session or bound workspace. When a loop woken elsewhere (`notify` / scheduled task) has no local connection, `resolveClientSessionHost()` (`packages/agent/src/delegation.ts`) locates the live remote host from `client_sessions` (falling back to remote workspace advertisements) and relays `client_tool` → `client_result` over `durable_work`. `enqueueToolResult()` is idempotent on `(thread_id, call_id)` so redeliveries never double-run. Keep `client_sessions` in `TABLE_REDUCER_MAP` and `SNAPSHOT_TABLE_ORDER`; `isClientSessionLive()`, `getClientSessions()`, and `clientSessionWakeupWarning()` back `clusterinfo` and sessionless-wakeup warnings.
 
+The session host must persist the matching `tool_result` row before emitting `client_result`, including when the client reports a tool failure. A `message:created` notification wakes the relay awaiter but does not prove the row exists. The producer skips appending a result for `client_result`; it still owns persistence for routing or relay-write failures, missing sessions, relayed `error` responses, and producer timeouts.
+
 ### 18. Forwarded message_id must reference a real messages row (RETIRED)
 
 Reserved retired ID. Whole-loop `ProcessPayload` delegation was removed in favor of the single delegation path (invariant #22); loops run on the trigger host and no `message_id` is forwarded to start a remote loop.
