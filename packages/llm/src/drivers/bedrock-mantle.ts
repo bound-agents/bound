@@ -559,6 +559,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 								...(params.temperature !== undefined && { temperature: params.temperature }),
 								...(params.top_p !== undefined && { topP: params.top_p }),
 								...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
+								maxRetries: 0,
 								abortSignal: params.signal,
 								providerOptions: {
 									anthropic: {
@@ -731,6 +732,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 						...(params.temperature !== undefined && { temperature: params.temperature }),
 						...(params.top_p !== undefined && { topP: params.top_p }),
 						...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
+						maxRetries: 0,
 						abortSignal: params.signal,
 						providerOptions: {
 							openai: buildMantleOpenAIOptions(

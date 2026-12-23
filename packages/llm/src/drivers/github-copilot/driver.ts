@@ -1065,6 +1065,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 			...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
 			...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
 			...(params.temperature !== undefined && !reasoning && { temperature: params.temperature }),
+			maxRetries: 0,
 			abortSignal: params.signal,
 			...(reasoning && {
 				providerOptions: { anthropic: reasoning as Record<string, unknown> as never },
@@ -1143,6 +1144,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 			// Gemini and other reasoners burn the whole budget on reasoning when
 			// the output budget is tiny; only forward a sane cap.
 			...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
+			maxRetries: 0,
 			abortSignal: params.signal,
 			...(Object.keys(openaiOptions).length > 0 && {
 				providerOptions: { openai: openaiOptions },
@@ -1200,6 +1202,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 			...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
 			...(params.max_tokens && { maxOutputTokens: params.max_tokens }),
 			...(params.temperature !== undefined && { temperature: params.temperature }),
+			maxRetries: 0,
 			abortSignal: params.signal,
 			...(effort && { providerOptions: { openai: { reasoningEffort: effort } } }),
 		}).fullStream;

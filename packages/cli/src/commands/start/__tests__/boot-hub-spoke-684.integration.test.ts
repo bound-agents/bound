@@ -38,6 +38,8 @@ interface ProviderOptions {
 	toolCallFirst: boolean;
 	/** A's route fails this many in-turn requests (429) before answering. */
 	localFailures: number;
+	/** Exercise a sole remote route, not the three-route 684 walk. */
+	soleRemote?: boolean;
 }
 
 /** One provider for every route, keyed by the request's model name. */
@@ -101,6 +103,15 @@ function startProvider(options: ProviderOptions) {
 					"rate_limit_exceeded",
 				);
 			if (!inTurn) return sse({ content: "summary" }, "stop");
+			if (options.soleRemote) {
+				if (requests["b-bedrock-1"].length === 1) {
+					return Response.json(
+						{ error: { message: "Try again", type: "rate_limit_exceeded" } },
+						{ status: 429, headers: { "retry-after": "0" } },
+					);
+				}
+				return sse({ content: "served by sole remote route" }, "stop");
+			}
 			if (body.model === "a-codex") {
 				if (requests["a-codex"].length <= options.localFailures) return throttle();
 				localReplies++;
@@ -165,12 +176,17 @@ function scenario(options: ProviderOptions, spokeSync?: Record<string, unknown>)
 
 	beforeAll(async () => {
 		state.provider = startProvider(options);
+		const routes = options.soleRemote ? B_ROUTES.slice(0, 1) : B_ROUTES;
+		const local = backend(A_ROUTE, state.provider.baseUrl);
 		state.pair = await bootHubAndSpoke({
 			hub: {
-				backends: B_ROUTES.map((id) => backend(id, state.provider.baseUrl)),
+				backends: routes.map((id) => backend(id, state.provider.baseUrl)),
 				default: B_ROUTES[0],
 			},
-			spoke: { backends: [backend(A_ROUTE, state.provider.baseUrl)], default: A_ROUTE },
+			spoke: {
+				backends: [options.soleRemote ? { ...local, logical_model: "other-model" } : local],
+				default: A_ROUTE,
+			},
 			...(spokeSync && { spokeSync }),
 		});
 		state.a = state.pair.spoke;
@@ -191,14 +207,15 @@ function scenario(options: ProviderOptions, spokeSync?: Record<string, unknown>)
 					route_id?: string;
 					logical_model?: string;
 				}>;
-				return B_ROUTES.every((id) =>
+				return routes.every((id) =>
 					models.some((m) => m.route_id === routeOf(bSite, id) && m.logical_model === LOGICAL),
 				);
 			},
 			"B's routes advertised to A under the shared logical model",
 			30_000,
 		);
-		const order = [...B_ROUTES.map((id) => routeOf(bSite, id)), routeOf(aSite, A_ROUTE)];
+		const order = routes.map((id) => routeOf(bSite, id));
+		if (!options.soleRemote) order.push(routeOf(aSite, A_ROUTE));
 		const put = await fetch(`${a.webUrl}/api/routing/models/${LOGICAL}/route-order`, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
@@ -317,10 +334,9 @@ describe("#684 — B's HTTP 429/402 over the relay, continuation then fresh turn
 			const turn1Loops = t.completed().length;
 			expect(t.rows().filter((r) => r.role === "alert")).toEqual([]);
 			expect(t.calls).toHaveLength(1);
-			// The openai-compatible driver keeps the AI SDK's own 429 retries, so a
-			// throttled route sees up to three provider requests per relay attempt.
-			expect(provider.requests["b-bedrock-1"].length).toBeGreaterThanOrEqual(2);
-			expect(provider.requests["b-bedrock-2"].length).toBeGreaterThanOrEqual(1);
+			// B's first route served the tool call, then made one request on the continuation.
+			expect(provider.requests["b-bedrock-1"]).toHaveLength(2);
+			expect(provider.requests["b-bedrock-2"]).toHaveLength(1);
 			expect(provider.requests["b-copilot"]).toHaveLength(1);
 			expect(provider.requests["a-codex"]).toHaveLength(1);
 			expect(provider.requests["a-codex"][0]).toContain(TOOL_RESULT);
@@ -391,12 +407,12 @@ describe("#684 — B's failures as in-stream error events before output", () => 
 });
 
 describe("#684 — A's route already in A's own backoff", () => {
-	// A's route throttles three times: the AI SDK's whole retry budget on the
-	// first turn, so it enters backoff behind B's exhausted routes.
+	// A's Retry-After exceeds the inline-retry window, so it enters backoff
+	// behind B's exhausted routes after one request.
 	const { state, routeOf, openThread } = scenario({
 		failMode: "http",
 		toolCallFirst: false,
-		localFailures: 3,
+		localFailures: 1,
 	});
 
 	it("the terminal error tries every eligible route and names A's held route under not tried", async () => {
@@ -450,4 +466,31 @@ describe("#684 — B goes silent (SIGKILL) after advertising its routes", () => 
 			cleanup.dispose();
 		}
 	}, 240_000);
+});
+
+describe("#803 — a brief 429 from the sole eligible remote route", () => {
+	const { state, routeOf, openThread } = scenario({
+		failMode: "http",
+		toolCallFirst: false,
+		localFailures: 0,
+		soleRemote: true,
+	});
+
+	it("the requester retries the remote route once without inventing a local fallback", async () => {
+		using cleanup = new DisposableStack();
+		const t = await openThread(cleanup);
+		t.client.sendMessage(t.thread.id, "recover from the brief throttle", { modelId: LOGICAL });
+		await waitFor(() => t.completed().length > 0, "sole remote turn completed", 15_000);
+		const rows = t.rows();
+		expect(rows.filter((r) => r.role === "alert")).toEqual([]);
+		expect(rows.filter((r) => r.role === "assistant").map((r) => r.content)).toEqual([
+			"served by sole remote route",
+		]);
+		expect(state.provider.requests["b-bedrock-1"]).toHaveLength(2);
+		expect(state.provider.requests["a-codex"]).toHaveLength(0);
+		expect(listTurnsByThread(state.a.db, t.thread.id).at(-1)).toMatchObject({
+			status: "ok",
+			route_id: routeOf(state.bSite, "b-bedrock-1"),
+		});
+	}, 30_000);
 });

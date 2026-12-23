@@ -253,7 +253,7 @@ Route failures indicate that the **endpoint or pipe** failed, not that the model
 
 **Recovery:**
 
-- **Pre-output failure:** mark the `RouteId` unhealthy (§6.1) and immediately fail over to the next ranked route for the **same** logical model — local or remote. Route failover is silent in the thread timeline unless failures are sustained (§9.2).
+- **Pre-output failure:** Bound owns bounded same-route retries for transient transport and server errors. A brief `429` without a quota cap or reset may retry when no other eligible route can take over, honoring a short `Retry-After` if supplied. If no retry applies or the budget is exhausted, mark the `RouteId` unhealthy (§6.1) and fail over to the next ranked route for the **same** logical model — local or remote. Route failover is silent in the thread timeline unless failures are sustained (§9.2).
 - **Mid-stream failure:** if partial text was already streamed before the pipe broke, preserve the existing salvage behavior: persist up to 2000 characters as a labeled `developer`-role message (`[Partial response - stream failed before completion]`) so work is not lost. When failing over to another route, strip route-bound state (such as mismatched `reasoning_origin` encrypted reasoning) at the boundary.
 
 ### 7.2 Model refusals (`model-declined`)

@@ -279,6 +279,7 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 								"thread-id": params.threadId,
 							},
 						}),
+						maxRetries: 0,
 						abortSignal: params.signal,
 					}).fullStream,
 				map: {

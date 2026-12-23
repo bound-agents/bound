@@ -63,16 +63,22 @@ class TextBackend implements LLMBackend {
 	}
 }
 
-function makeRouter(a: LLMBackend, b: LLMBackend): ModelRouter {
-	const backends = new Map<string, LLMBackend>([
-		["route-a", a],
-		["route-b", b],
-	]);
+function makeRouter(a: LLMBackend, b?: LLMBackend): ModelRouter {
+	const backends = new Map<string, LLMBackend>([["route-a", a]]);
 	const configs = new Map<string, BackendConfig>([
 		["route-a", { id: "route-a", provider: "openai-compatible", model: "m1", logicalModel: "m1" }],
-		["route-b", { id: "route-b", provider: "openai-compatible", model: "m1", logicalModel: "m1" }],
 	]);
-	return new ModelRouter(backends, "route-a", undefined, configs);
+	if (b) {
+		backends.set("route-b", b);
+		configs.set("route-b", {
+			id: "route-b",
+			provider: "openai-compatible",
+			model: "m1",
+			logicalModel: "m1",
+		});
+	}
+	const now = Date.now();
+	return new ModelRouter(backends, "route-a", undefined, configs, undefined, () => now);
 }
 
 describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
@@ -116,11 +122,52 @@ describe("MainAgentLoop same-model route failover (#265, §7.1)", () => {
 		});
 	}
 
+	it.each([429, 503])("recovers from a transient %i on a single route (#803)", async (status) => {
+		const backend = new (class extends TextBackend {
+			override async *chat(): AsyncGenerator<StreamChunk> {
+				if (this.calls === 0) {
+					this.calls++;
+					throw new LLMError("Try again", "openai-compatible", status, undefined, 1);
+				}
+				yield* super.chat();
+			}
+		})("recovered");
+		const router = makeRouter(backend);
+		const result = await makeLoop(router).run();
+		expect(result.error).toBeUndefined();
+		expect(backend.calls).toBe(2);
+		expect(router.getRouteHealthState("route-a").status).toBe("healthy");
+	});
+
+	it("backs off once after exhausting the sole route's brief throttle retry budget (#803)", async () => {
+		const backend = new FailingBackend(() => new LLMError("Throttled", "test", 429, undefined, 1));
+		const router = makeRouter(backend);
+		const result = await makeLoop(router).run();
+		expect(result.error).toContain("Throttled");
+		expect(backend.calls).toBe(4);
+		expect(router.getRouteHealthState("route-a")).toMatchObject({
+			status: "backoff",
+			last_error_kind: "rate_limit",
+			consecutive_failures: 1,
+		});
+	});
+
+	it.each([
+		new LLMError("Throttled", "test", 429, undefined, 60_000),
+		new LLMError("Monthly quota exceeded", "test", 429, undefined, 1),
+	])("does not retry a long throttle or quota cap on a sole route: %s (#803)", async (error) => {
+		const backend = new FailingBackend(() => error);
+		const result = await makeLoop(makeRouter(backend)).run();
+		expect(result.error).toContain(error.message);
+		expect(backend.calls).toBe(1);
+	});
+
 	// [label, error factory, expected route-health kind, calls on the failing
 	// route]. Transient kinds (5xx, transport) first spend the same-route retry
 	// budget (MAX_SILENCE_RETRIES = 3) so a blip keeps its prompt cache; every
 	// other kind fails over on the first failure.
 	const cases: Array<[string, () => unknown, string, number]> = [
+		["429 throttling", () => new LLMError("Throttled", "test", 429, undefined, 1), "rate_limit", 1],
 		[
 			"402 payment/quota exhaustion",
 			() => new LLMError("Weekly usage limit reached", "opencode-go", 402),

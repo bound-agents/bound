@@ -681,10 +681,10 @@ function resolveModelRoute(
 	const eligibleLocalSiblings = compatibleLocalIds
 		.filter((id) => {
 			if (id === primaryLocalModelId || !modelRouter.isHealthyForSticky(id)) return false;
-			const routeId = modelRouter.getRouteId(id);
+			const routeKey = modelRouter.getRouteId(id) ?? id;
 			const caps = modelRouter.getEffectiveCapabilities(id);
 			return (
-				!(routeId && drainedRouteIds.has(routeId)) &&
+				!drainedRouteIds.has(routeKey) &&
 				!!caps?.max_context &&
 				getUnmetCapabilities(caps, requirements).length === 0
 			);
@@ -705,7 +705,7 @@ function resolveModelRoute(
 		healthyAlternative !== undefined &&
 		(!modelRouter.tryGetBackend(primaryLocalModelId) ||
 			modelRouter.isRateLimited(primaryLocalModelId) ||
-			(primaryRouteId !== null && drainedRouteIds.has(primaryRouteId)) ||
+			drainedRouteIds.has(primaryRouteId ?? primaryLocalModelId) ||
 			!primaryCaps?.max_context ||
 			getUnmetCapabilities(primaryCaps, requirements).length > 0 ||
 			rank(modelRouter.getRouteId(healthyAlternative)) < rank(primaryRouteId) ||
@@ -789,7 +789,7 @@ function resolveModelRoute(
 	if (
 		localBackend &&
 		!modelRouter.isRateLimited(localModelId) &&
-		!(localRouteId && drainedRouteIds.has(localRouteId)) &&
+		!drainedRouteIds.has(localRouteId ?? localModelId) &&
 		localTrialSelectable
 	) {
 		// Phase 2: Qualify (local)
@@ -814,12 +814,8 @@ function resolveModelRoute(
 						modelRouter.getLogicalModel(altId) !== requestedLogical
 					)
 						continue;
-					const altRouteId = modelRouter.getRouteId(altId);
-					if (
-						(altRouteId && drainedRouteIds.has(altRouteId)) ||
-						!modelRouter.isHealthyForSticky(altId)
-					)
-						continue;
+					const altRouteKey = modelRouter.getRouteId(altId) ?? altId;
+					if (drainedRouteIds.has(altRouteKey) || !modelRouter.isHealthyForSticky(altId)) continue;
 					const altBackend = modelRouter.tryGetBackend(altId);
 					const altResolution = altBackend
 						? buildLocalResolution(modelRouter, altBackend, altId, true)

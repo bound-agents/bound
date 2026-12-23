@@ -89,7 +89,14 @@ class FailingBackend implements LLMBackend {
 	// biome-ignore lint/correctness/useYield: throws before the first yield
 	async *chat(): AsyncGenerator<StreamChunk> {
 		this.calls++;
-		throw new LLMError(this.message, "openai-compatible", this.status);
+		// These cases exercise route exhaustion, not a brief throttle recovery.
+		throw new LLMError(
+			this.message,
+			"openai-compatible",
+			this.status,
+			undefined,
+			this.status === 429 ? 60_000 : undefined,
+		);
 	}
 	capabilities() {
 		return CAPS;

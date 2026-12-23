@@ -493,6 +493,7 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 				// Anthropic disallows temperature when extended thinking / effort is
 				// active; only set it when we're not asking for reasoning.
 				...(params.temperature !== undefined && !reasoning && { temperature: params.temperature }),
+				maxRetries: 0,
 				abortSignal: params.signal,
 				...((attemptReasoning || serverSideFallback) && {
 					providerOptions: {

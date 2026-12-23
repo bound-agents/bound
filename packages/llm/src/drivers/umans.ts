@@ -631,6 +631,7 @@ export class UmansDriver implements LLMBackend {
 								!reasoningEffort && {
 									temperature: params.temperature,
 								}),
+							maxRetries: 0,
 							abortSignal: params.signal,
 							providerOptions: {
 								anthropic: {

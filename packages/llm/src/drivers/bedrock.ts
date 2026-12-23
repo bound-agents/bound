@@ -476,6 +476,7 @@ export class BedrockDriver implements LLMBackend {
 						// when we're not in thinking mode. Mirrors the old validator gate.
 						...(params.temperature !== undefined &&
 							!reasoningConfig && { temperature: params.temperature }),
+						maxRetries: 0,
 						abortSignal: params.signal,
 						providerOptions: {
 							bedrock: {

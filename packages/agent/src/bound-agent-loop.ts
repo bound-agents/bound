@@ -27,7 +27,7 @@ import type {
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
-import { isModelOutputChunk, LLMRefusalError } from "@bound/llm";
+import { isModelOutputChunk, LLMError, LLMRefusalError } from "@bound/llm";
 import {
 	classifyRouteError,
 	DEFAULT_SILENCE_TIMEOUT_MS,
@@ -35,6 +35,7 @@ import {
 	getLlmStatusCode,
 	hasUnparseableArgs,
 	isContextLengthExceededError,
+	isQuotaCapMessage,
 	isRouteFailure,
 	type LoopGuardReason,
 	type LoopModelResolution,
@@ -202,6 +203,7 @@ import type {
 import { isClientToolCallRequest, isDeferredToolResult, isToolResultWithMetadata } from "./types";
 
 export const MAX_SILENCE_RETRIES = 3;
+const MAX_INLINE_THROTTLE_WAIT_MS = 5_000;
 
 const THINK_TOOL_RESULT = "Thinking complete - please continue your work.";
 
@@ -1317,6 +1319,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (classifyRouteError(error) === "payload_too_large") return null;
 		const resolution = this.lastModelResolution;
 		if (!resolution || resolution.kind === "error") return null;
+		const throttleRetry = await this.retryBriefThrottle(error, resolution);
+		if (throttleRetry) return throttleRetry;
 		// Every failed attempt belongs in the chain so the terminal error names
 		// each route's cause (local A → remote B → local C), not only the last.
 		this.routeFailureRecordedFor = error;
@@ -1478,6 +1482,66 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// or capability set: rebuild the frame against it instead of replaying the
 		// message array and tools assembled for the failed route.
 		return { action: "retry", rebuildFrame: true };
+	}
+
+	/** Retry a brief 429 only when no other route can take over. Do not park the
+	 * route in cooldown before the retry: the normal failure path settles it if
+	 * the retry budget runs out. Quota caps keep the failover/parking path. */
+	private async retryBriefThrottle(
+		error: unknown,
+		resolution: Exclude<ModelResolution, { kind: "error" }>,
+	): Promise<LoopTurnDecision | null> {
+		if (
+			!(error instanceof LLMError) ||
+			error.statusCode !== 429 ||
+			error.resetsAt !== undefined ||
+			isQuotaCapMessage(error.message) ||
+			this.modelCallDeliveredOutput ||
+			this.transportRetries >= MAX_SILENCE_RETRIES ||
+			parseModelHint(this.config.modelId).pin !== null
+		)
+			return null;
+
+		const delay = error.retryAfterMs ?? 1_000 * 2 ** this.transportRetries;
+		if (!Number.isFinite(delay) || delay < 0 || delay > MAX_INLINE_THROTTLE_WAIT_MS) return null;
+
+		let currentKey: string;
+		if (resolution.kind === "remote") {
+			const host = resolution.hosts[0];
+			const attempt = getRelayAttemptInfo(error);
+			if (!host || resolution.hosts.length !== 1 || attempt?.delivered || attempt?.exhausted) {
+				return null;
+			}
+			currentKey = relayHostRouteKey(host);
+		} else {
+			currentKey = this.modelRouter.getRouteId(resolution.modelId) ?? resolution.modelId;
+		}
+		const excludeRouteIds = new Set([...this.failedRouteIds, currentKey]);
+		const alternative = resolveModel(
+			this.logicalModelOf(resolution) ?? this.config.modelId,
+			this.modelRouter,
+			this.ctx.db,
+			this.ctx.siteId,
+			this.requirements,
+			{ effort: this.effortRequest(), excludeRouteIds, sameLogicalModelOnly: true },
+		);
+		if (
+			alternative.kind === "remote" ||
+			(alternative.kind === "local" &&
+				(resolution.kind !== "local" || alternative.modelId !== resolution.modelId))
+		)
+			return null;
+
+		this.transportRetries++;
+		this.ctx.logger.warn("[agent-loop] Transient throttle, retrying sole eligible route", {
+			route: currentKey,
+			attempt: this.transportRetries,
+			backoffMs: delay,
+		});
+		if (!(await this.waitUnlessAborted(delay))) {
+			return { action: "stop", outcome: "aborted", reason: "cancelled during throttle backoff" };
+		}
+		return { action: "retry" };
 	}
 
 	/**
