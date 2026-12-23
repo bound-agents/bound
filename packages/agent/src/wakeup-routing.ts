@@ -1,8 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { enqueueNotification } from "@bound/core";
+import {
+	CLIENT_SESSION_HOST_STALE_MS,
+	enqueueNotification,
+	findHostRoutingRowById,
+	findLatestTurnHostForThread,
+	listClientSessionSiteIdsByThreadId,
+	listUndeliveredPeerDurableWorkByKind,
+	takeUndeliveredDurableWork,
+} from "@bound/core";
 import { RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { resolveClientSessionHost } from "./delegation";
-import { routeRelayRequest } from "./relay-router";
+import { type EligibleHost, routeRelayRequest } from "./relay-router";
 import type { TopologyRole } from "./topology";
 
 /**
@@ -24,17 +32,25 @@ import type { TopologyRole } from "./topology";
  * session host over the relay (kind "notify_wakeup"); that host enqueues
  * into its own dispatch spool and wakes the thread beside its session.
  *
- * Routing (mirrors resolveClientSessionHost semantics):
- *   1. live session on a REMOTE host → relay the wakeup there; NO local
- *      enqueue (that's the whole point).
- *   2. live session on THIS host, or no session anywhere, or only stale
- *      sessions → enqueue locally + emit notify:enqueued (current behavior).
+ * Routing, first match wins:
+ *   1. live session on a REMOTE host → relay the wakeup there.
+ *   2. a session on THIS host → enqueue locally.
+ *   3. the thread's loop host — the site that recorded its latest turn — is
+ *      a live REMOTE host → relay the wakeup there (#818). Web and platform
+ *      threads have no client session, so without this step a notify run on
+ *      another host enqueued locally and that host's dispatcher started a
+ *      second loop beside the live one. A loop records every turn under its
+ *      own site id, including turns whose inference relayed elsewhere.
+ *   4. otherwise → enqueue locally + emit notify:enqueued.
+ *
+ * On the receiving host the enqueue makes `hasPending` true, so a live loop
+ * yields at its next tool boundary and the re-batched run injects the
+ * notification: one loop, one reply.
  *
  * The receiving host enqueues UNCONDITIONALLY — it does not re-run this
- * router — so a session row churning mid-flight cannot ping-pong the wakeup
- * between hosts. Worst case (session died in flight) the wakeup runs where
- * the session was last seen, which is exactly the pre-#91 behavior for a
- * just-disconnected client.
+ * router — so routing state churning mid-flight cannot ping-pong the wakeup
+ * between hosts. A relay row whose target host goes stale before delivery is
+ * pulled back and delivered locally by {@link rerouteStrandedNotifyWakeups}.
  */
 export interface WakeupRoutingResult {
 	delivery: "local" | "relayed";
@@ -61,9 +77,9 @@ export function routeNotificationWakeup(
 	payload: Record<string, unknown>,
 	topologyRole?: TopologyRole,
 ): WakeupRoutingResult {
-	const sessionHost = resolveClientSessionHost(db, threadId, localSiteId);
+	const target = resolveWakeupHost(db, threadId, localSiteId);
 
-	if (sessionHost) {
+	if (target) {
 		// A sender without an identity stays unkeyed: each delivery gets a fresh
 		// dispatch ID and duplicates are accepted.
 		const notificationId =
@@ -78,7 +94,7 @@ export function routeNotificationWakeup(
 			idempotency_key: idempotencyKey,
 		};
 		routeRelayRequest(db, {
-			targetSiteId: sessionHost.site_id,
+			targetSiteId: target.site_id,
 			sourceSiteId: localSiteId,
 			kind: "notify_wakeup",
 			payload: JSON.stringify(wire),
@@ -90,14 +106,91 @@ export function routeNotificationWakeup(
 		});
 		return {
 			delivery: "relayed",
-			targetSiteId: sessionHost.site_id,
-			targetHostName: sessionHost.host_name,
+			targetSiteId: target.site_id,
+			targetHostName: target.host_name,
 		};
 	}
 
 	enqueueNotification(db, threadId, payload);
 	eventBus.emit("notify:enqueued", { thread_id: threadId });
 	return { delivery: "local" };
+}
+
+/** The remote host a wakeup must go to, or null to enqueue locally. */
+function resolveWakeupHost(
+	db: Database,
+	threadId: string,
+	localSiteId: string,
+): EligibleHost | null {
+	const sessionHost = resolveClientSessionHost(db, threadId, localSiteId);
+	if (sessionHost) return sessionHost;
+	const sessionSites = listClientSessionSiteIdsByThreadId(db, threadId);
+	if (sessionSites.some((s) => s.site_id === localSiteId)) return null;
+	const loopSite = findLatestTurnHostForThread(db, threadId);
+	if (!loopSite || loopSite === localSiteId) return null;
+	return liveHost(db, loopSite, CLIENT_SESSION_HOST_STALE_MS);
+}
+
+/** The host row when its heartbeat is within `staleMs`, else null. */
+function liveHost(
+	db: Database,
+	siteId: string,
+	staleMs: number,
+	nowMs = Date.now(),
+): EligibleHost | null {
+	const host = findHostRoutingRowById(db, siteId);
+	const ts = host?.modified_at ?? host?.online_at;
+	if (!host || !ts || new Date(ts).getTime() < nowMs - staleMs) return null;
+	return host;
+}
+
+/**
+ * Pull back `notify_wakeup` relay rows this host never handed off whose
+ * target host has stopped heartbeating, and deliver them locally (#818).
+ * Without this a wakeup routed to a loop host that then died would never run
+ * anywhere.
+ *
+ * Rows the terminal expiry sweep already dead-lettered are recovered too. That
+ * sweep runs on the sync transport's own timer, and a wakeup's TTL
+ * ({@link RPC_REQUEST_TTL_MS}) equals the staleness window, so a wakeup routed
+ * just before its host died typically expires before the host reads as stale.
+ * A host that was live at routing time is stale no later than `staleMs` after
+ * the row expires, so expiry dead letters stay eligible for `2 * staleMs`
+ * after they were written; older ones are left alone.
+ *
+ * {@link takeUndeliveredDurableWork} makes the pull exclusive with a racing
+ * transfer ack, the expiry sweep, and a second scan; a transfer the dead host
+ * already accepted was durably enqueued there and runs when it returns.
+ * Returns the number of wakeups delivered locally.
+ */
+export function rerouteStrandedNotifyWakeups(
+	db: Database,
+	eventBus: TypedEventEmitter,
+	localSiteId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	nowMs = Date.now(),
+): number {
+	let delivered = 0;
+	const expiredSince = new Date(nowMs - 2 * staleMs).toISOString();
+	const rows = listUndeliveredPeerDurableWorkByKind(db, "notify_wakeup", localSiteId, expiredSince);
+	for (const row of rows) {
+		if (liveHost(db, row.target_site_id, staleMs, nowMs)) continue;
+		let wire: NotifyWakeupPayload;
+		try {
+			wire = JSON.parse(row.payload) as NotifyWakeupPayload;
+		} catch {
+			continue;
+		}
+		if (typeof wire.thread_id !== "string" || !wire.payload) continue;
+		const now = new Date(nowMs).toISOString();
+		if (!takeUndeliveredDurableWork(db, row.id, "rerouted: target host stale", now)) continue;
+		deliverNotificationWakeup(db, eventBus, {
+			...wire,
+			idempotency_key: wire.idempotency_key ?? row.idempotency_key,
+		});
+		delivered++;
+	}
+	return delivered;
 }
 
 /**

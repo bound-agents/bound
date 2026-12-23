@@ -113,9 +113,9 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 				// replies (only the main dispatcher runs runIntrospectResponseStamp),
 				// so a synchronous wait would always time out. Deliver in background.
 				if (background || isAuxTarget) {
-					// Route the wakeup to the host holding the thread's live WS session
-					// (#91 under unified delegation): a local enqueue on THIS host would
-					// mint a second, detached loop when the session lives elsewhere.
+					// Route the wakeup to the host that should run the woken loop (#91,
+					// #818): a live WS session's host, else the thread's live loop host. A
+					// local enqueue on THIS host would mint a second loop beside that one.
 					const routed = routeNotificationWakeup(
 						ctx.db,
 						ctx.eventBus,
@@ -132,7 +132,7 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 					const confirmation = isAuxTarget
 						? `Notification queued for running aux thread ${thread_id}; its loop injects it before its next model call.${background ? "" : " Aux threads do not return correlated replies, so this was delivered in background mode."}`
 						: routed.delivery === "relayed"
-							? `Notification enqueued for thread ${thread_id} (routed to session host ${routed.targetHostName}).`
+							? `Notification enqueued for thread ${thread_id} (routed to host ${routed.targetHostName}).`
 							: `Notification enqueued for thread ${thread_id}.`;
 					return warning ? `${confirmation}\n${warning}` : confirmation;
 				}

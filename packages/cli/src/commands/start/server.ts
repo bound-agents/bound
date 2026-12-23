@@ -20,6 +20,7 @@ import {
 	injectNotificationMessage,
 	isWarmPokeNotificationPayload,
 	listRunningAuxLoopThreadIds,
+	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
 	resolveTopologyRole,
 	routeNotificationWakeup,
@@ -1469,11 +1470,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				notification_id: randomUUID(),
 			};
 
-			// Route through the session-host resolver (#91): if the task's thread
-			// has a live boundless session on
-			// another host, the wakeup ships there instead of waking a second,
-			// detached loop here. Local delivery emits notify:enqueued, which the
-			// listener below turns into handleThread — no direct call needed.
+			// Route through the wakeup-host resolver (#91, #818): if the task's
+			// thread has a live session or a live loop on another host, the wakeup
+			// ships there instead of waking a second loop here. Local delivery
+			// emits notify:enqueued, which the listener below turns into
+			// handleThread — no direct call needed.
 			routeNotificationWakeup(
 				appContext.db,
 				appContext.eventBus,
@@ -1504,6 +1505,22 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const EXPIRY_SCAN_INTERVAL_MS = scanIntervals?.expiryScanIntervalMs ?? 60 * 1000; // Scan every 60 seconds
 
 		const expiryScanInterval = setInterval(() => {
+			// A notify wakeup routed to a loop host that stopped heartbeating
+			// before taking it is delivered here instead (#818).
+			try {
+				const rerouted = rerouteStrandedNotifyWakeups(
+					appContext.db,
+					appContext.eventBus,
+					appContext.siteId,
+				);
+				if (rerouted > 0) {
+					appContext.logger.info("[notify] Rerouted stranded wakeups locally", { rerouted });
+				}
+			} catch (err) {
+				appContext.logger.error("[notify] Stranded wakeup reroute failed", {
+					error: formatError(err),
+				});
+			}
 			try {
 				// A client tool call holding for a live session — a human at a
 				// permission gate, a slow local exec — is not stuck; the TTL clock

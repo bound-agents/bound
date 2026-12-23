@@ -189,7 +189,7 @@ export type {
 	RegisteredTool,
 	ToolContext,
 } from "./types";
-export { routeNotificationWakeup } from "./wakeup-routing";
+export { rerouteStrandedNotifyWakeups, routeNotificationWakeup } from "./wakeup-routing";
 export {
 	formatWebSearchResults,
 	type WebSearchProviderStatus,

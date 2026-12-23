@@ -26,21 +26,34 @@ interface Ready {
 	webUrl: string;
 	syncPort: number;
 }
+interface Notified {
+	type: "notified";
+	delivery: "local" | "relayed";
+}
 
 function launchNode(configDir: string) {
 	let ready: Ready | undefined;
 	const loops: LoopEvent[] = [];
+	const notified: Notified[] = [];
 	const child = Bun.spawn(
 		[process.execPath, join(import.meta.dir, "relay-acceptance-node.ts"), configDir],
 		{
 			stdout: "ignore",
 			stderr: "inherit",
-			ipc(message: Ready | LoopEvent) {
+			ipc(message: Ready | LoopEvent | Notified) {
 				if (message.type === "ready") ready = message;
 				else if (message.type === "loop") loops.push(message);
+				else if (message.type === "notified") notified.push(message);
 			},
 		},
 	);
+	/** Route a notify wakeup for `threadId` from this daemon, as the notify tool does. */
+	async function notify(threadId: string, content: string): Promise<Notified["delivery"]> {
+		const before = notified.length;
+		child.send({ type: "notify", threadId, content });
+		await waitFor(() => notified.length > before, "notify routed");
+		return (notified[before] as Notified).delivery;
+	}
 	return {
 		async connect(dataDir: string) {
 			await waitFor(
@@ -52,7 +65,12 @@ function launchNode(configDir: string) {
 				throw new Error(
 					`Fixture daemon exited before ready: ${child.exitCode ?? child.signalCode}`,
 				);
-			return { ...ready, db: new Database(join(dataDir, "bound.db"), { readonly: true }), loops };
+			return {
+				...ready,
+				db: new Database(join(dataDir, "bound.db"), { readonly: true }),
+				loops,
+				notify,
+			};
 		},
 		async stop() {
 			if (child.killed || child.exitCode !== null || child.signalCode !== null) {

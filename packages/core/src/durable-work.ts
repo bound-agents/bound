@@ -1167,3 +1167,67 @@ export function readTransferringDurableWork(db: Database, targetSiteId?: string)
 		)
 		.all(LOCAL_WORK_TARGET) as DurableWorkRow[];
 }
+
+/** `last_error` {@link deadLetterExpiredDurableWork} stamps on a row that had none. */
+const EXPIRED_LAST_ERROR = "expired";
+
+/**
+ * Peer-targeted rows of `kind` this host still holds as sender and never
+ * handed off: `pending` (not yet sent), `transferring` (sent, unacknowledged),
+ * or dead-lettered by the terminal expiry sweep at or after `expiredSince`.
+ * The expiry rows are included because that sweep runs on its own timer: a row
+ * can reach its `expires_at` before the caller's own staleness check fires, and
+ * a caller that wants to recover the work must still see it. `expiredSince`
+ * bounds how old a recovered expiry may be, so week-old dead letters are never
+ * revived. Excludes the host's own local-consumer rows and the
+ * {@link LOCAL_WORK_TARGET} sentinel. Oldest-first.
+ */
+export function listUndeliveredPeerDurableWorkByKind(
+	db: Database,
+	kind: string,
+	ownSiteId: string,
+	expiredSince: string,
+): DurableWorkRow[] {
+	return db
+		.query(
+			`SELECT * FROM durable_work WHERE kind = ?
+			 AND (claim_state IN ('pending', 'transferring')
+			   OR (claim_state = 'dead_letter' AND last_error = ? AND dead_lettered_at >= ?))
+			 AND target_site_id != ? AND target_site_id != ? ORDER BY created_at`,
+		)
+		.all(kind, EXPIRED_LAST_ERROR, expiredSince, ownSiteId, LOCAL_WORK_TARGET) as DurableWorkRow[];
+}
+
+/**
+ * Exclusive take of a row returned by {@link listUndeliveredPeerDurableWorkByKind}
+ * for redelivery elsewhere: a `pending`/`transferring` row is dead-lettered
+ * with `reason`, and an expiry dead letter has its `last_error` replaced by
+ * `reason` so it is never taken twice. The single conditional UPDATE is the
+ * compare-and-swap against a racing transfer ack, the expiry sweep, and a
+ * concurrent take. Returns whether this caller won the row.
+ */
+export function takeUndeliveredDurableWork(
+	db: Database,
+	id: string,
+	reason: string,
+	now = new Date().toISOString(),
+): boolean {
+	return instrument(
+		"dead-letter",
+		"unknown",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
+				 last_error = ?, dead_lettered_at = COALESCE(dead_lettered_at, ?), expires_at = ?
+				 WHERE id = ? AND (claim_state IN ('pending', 'transferring')
+				   OR (claim_state = 'dead_letter' AND last_error = ?))`,
+				[
+					reason,
+					now,
+					new Date(Date.parse(now) + DEAD_LETTER_RETENTION_MS).toISOString(),
+					id,
+					EXPIRED_LAST_ERROR,
+				],
+			).changes === 1,
+	);
+}

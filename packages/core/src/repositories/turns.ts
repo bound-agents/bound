@@ -238,3 +238,32 @@ export function findMaxTurnCreatedAtByThreadAndTask(
 			.where("task_id", "=", taskId),
 	);
 }
+
+/**
+ * Site id of the host that recorded the thread's most recent turn. A loop
+ * records every turn under its own site id, so this names the host that last
+ * ran (or is running) the thread's loop. `null` when the thread has no turn,
+ * or when the database has no `turns` table: `turns` comes from
+ * `applyMetricsSchema`, which a database set up by `applySchema` alone lacks.
+ */
+export function findLatestTurnHostForThread(db: Database, threadId: string): string | null {
+	try {
+		return (
+			getOne(
+				db,
+				queryBuilder
+					.selectFrom("turns")
+					.select("host_origin")
+					.where("thread_id", "=", threadId)
+					.where("host_origin", "is not", null)
+					.where("deleted", "=", 0)
+					.orderBy("created_at", "desc")
+					.orderBy(sql`rowid`, "desc")
+					.limit(1),
+			)?.host_origin ?? null
+		);
+	} catch (err) {
+		if (err instanceof Error && err.message.includes("no such table: turns")) return null;
+		throw err;
+	}
+}
