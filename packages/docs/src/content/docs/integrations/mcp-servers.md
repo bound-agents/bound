@@ -154,11 +154,16 @@ replacing any files already there, and registers the server for the whole cluste
 - **Wrapper folder.** When every file sits under one top-level folder, Bound drops that folder, so
   `notes-1.2/server.js` lands at `/home/user/mcp-servers/notes/server.js`.
 - **`manifest.json`.** A `manifest.json` at the bundle root fills in the name, command, arguments,
-  and environment. Bound reads the `.mcpb` form (`server.mcp_config`, or `server.type` plus
+  environment, and runtimes. Bound reads the `.mcpb` form (`server.mcp_config`, or `server.type` plus
   `server.entry_point`) and a minimal `{ "command": ..., "args": [...], "env": {...} }` form.
   `${__dirname}` becomes the server's directory; Bound leaves other placeholders, such as
   `${user_config.*}`, in place and warns about them. Edit any field before uploading. A bundle
   without a manifest needs a name and a command.
+- **Runtimes.** Use the **Runtimes** field for dependencies the command does not imply, such as
+  `bun` when `sh` launches a script that invokes Bun. Enter a comma-separated list from `bun`,
+  `node`, `uv`, `claude`, `opencode`, and `fx`. A manifest can declare `"runtimes": ["bun"]` at the
+  root or in `server.mcp_config` (which takes precedence). Clear the field to remove those
+  declarations without disabling inference from the command. Invalid declarations reject the upload.
 - **Network.** Uploads default to `deny`. A manifest never grants network access; choose **Allow
   outbound network** in the form to opt in.
 - **Replacing a server.** Uploading over an existing BMS server asks you to confirm the replacement.
@@ -169,7 +174,8 @@ files, encrypted, or paths that would escape the server directory. Names follow 
 `bms-mcp install`, and reserved built-in names are refused.
 
 The same upload is available as `POST /api/mcp/bms/bundle` (multipart fields `bundle`, `name`,
-`command`, `args` as a JSON array, `env` as a JSON object, `network`, and `replace=true`), and
+`command`, `args` and `runtimes` as JSON arrays, `env` as a JSON object, `network`, and
+`replace=true`). Omit `runtimes` to use the manifest or send `[]` to clear its declaration.
 `POST /api/mcp/bms/bundle/inspect` previews a bundle without installing it.
 
 Bound connects a BMS-jailed server as soon as its registration reaches a host, in its own guest VM

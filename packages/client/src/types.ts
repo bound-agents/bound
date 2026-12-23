@@ -392,6 +392,7 @@ export interface BmsMcpBundleManifest {
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
+	runtimes?: string[];
 }
 
 /** `POST /api/mcp/bms/bundle/inspect`: a preview of an uploaded bundle. */
@@ -413,6 +414,8 @@ export interface BmsMcpBundleUploadInput {
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
+	/** Pass an empty array to clear any runtimes declared by the manifest. */
+	runtimes?: string[];
 	/** Guest network access; defaults to `deny`. */
 	network?: "deny" | "allow";
 	/** Overwrite an existing server of the same name. */

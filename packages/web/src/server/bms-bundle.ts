@@ -6,6 +6,7 @@
  * The ZIP reader exposes central-directory metadata so bundles can reject
  * symlinks and special files and bound inflated sizes before decompression.
  */
+import { type BmsMcpRuntime, bmsMcpRuntimeInputSchema } from "@bound/shared";
 import { openZipArchive } from "./zip-archive";
 
 export interface BmsBundleLimits {
@@ -43,6 +44,7 @@ export interface BmsBundleManifestDefaults {
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
+	runtimes?: BmsMcpRuntime[];
 }
 
 /** What a bundle's `manifest.json` proposes for one install directory. */
@@ -180,7 +182,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Launch defaults from a `manifest.json`: MCPB (`server.mcp_config`, or
  * `server.type: "node" | "python"` plus `server.entry_point`) or the minimal
- * `{ command, args, env }` form. A manifest never chooses network access.
+ * `{ command, args, env, runtimes }` form. A manifest never chooses network access.
  */
 export function parseBmsBundleManifest(
 	text: string,
@@ -204,6 +206,16 @@ export function parseBmsBundleManifest(
 
 	const server = isRecord(raw.server) ? raw.server : undefined;
 	const launch = server && isRecord(server.mcp_config) ? server.mcp_config : server ? null : raw;
+	const runtimeInput = launch?.runtimes === undefined ? raw.runtimes : launch.runtimes;
+	if (runtimeInput !== undefined) {
+		const runtimes = bmsMcpRuntimeInputSchema.safeParse(runtimeInput);
+		if (!runtimes.success) {
+			throw new BmsBundleError(
+				`Invalid manifest.json runtimes: ${runtimes.error.issues[0]?.message}`,
+			);
+		}
+		out.runtimes = runtimes.data;
+	}
 	if (launch) {
 		if (typeof launch.command === "string" && launch.command !== "") {
 			out.command = substitute(launch.command, installDir, unresolved);

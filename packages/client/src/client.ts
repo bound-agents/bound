@@ -1434,6 +1434,7 @@ export class BoundClient {
 		if (input.command) formData.append("command", input.command);
 		if (input.args) formData.append("args", JSON.stringify(input.args));
 		if (input.env) formData.append("env", JSON.stringify(input.env));
+		if (input.runtimes !== undefined) formData.append("runtimes", JSON.stringify(input.runtimes));
 		if (input.network) formData.append("network", input.network);
 		if (input.replace) formData.append("replace", "true");
 		return this.fetchJson("/api/mcp/bms/bundle", { method: "POST", body: formData });

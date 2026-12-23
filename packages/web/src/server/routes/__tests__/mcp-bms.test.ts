@@ -189,6 +189,73 @@ describe("/api/mcp/bms/bundle (#589)", () => {
 		});
 	});
 
+	it("previews and persists a runtime not inferred from the command", async () => {
+		const bytes = bundleZip({
+			"manifest.json": JSON.stringify({
+				name: "runner",
+				command: "sh",
+				runtimes: [" bun ", "bun"],
+			}),
+			"run.sh": "exec bun server.js",
+		});
+		const app = mount({ writeBundle });
+		const preview = await post(app, uploadBody(bytes), "/api/mcp/bms/bundle/inspect");
+		expect(preview.status).toBe(200);
+		expect(await preview.json()).toMatchObject({ manifest: { command: "sh", runtimes: ["bun"] } });
+		expect(writes).toHaveLength(0);
+		const res = await post(app, uploadBody(bytes));
+		expect(res.status).toBe(201);
+		expect(await res.json()).toMatchObject({ server: { command: "sh", runtimes: ["bun"] } });
+		expect(getClusterBmsMcpServer(db, "runner")?.server.runtimes).toEqual(["bun"]);
+	});
+
+	it.each([
+		['[" node ","node","uv"]', ["node", "uv"]],
+		["[]", []],
+	])(
+		"uses the multipart runtime override %s instead of the manifest",
+		async (runtimes, expected) => {
+			const bytes = bundleZip({
+				"manifest.json": JSON.stringify({ name: "runner", command: "sh", runtimes: ["bun"] }),
+			});
+			const res = await post(mount({ writeBundle }), uploadBody(bytes, { runtimes }));
+			expect(res.status).toBe(201);
+			expect(await res.json()).toMatchObject({ server: { runtimes: expected } });
+			expect(getClusterBmsMcpServer(db, "runner")?.server.runtimes ?? []).toEqual(expected);
+		},
+	);
+
+	it.each(['["ruby"]', "[1]", '"bun"', "null", "["])(
+		"rejects invalid multipart runtimes %s before writing files or registering",
+		async (runtimes) => {
+			const bytes = bundleZip({
+				"manifest.json": JSON.stringify({ name: "runner", command: "sh", runtimes: ["bun"] }),
+			});
+			const res = await post(mount({ writeBundle }), uploadBody(bytes, { runtimes }));
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({
+				error: "invalid_request",
+				details: expect.stringContaining("runtimes"),
+			});
+			expect(writes).toHaveLength(0);
+			expect(getClusterBmsMcpServer(db, "runner")).toBeNull();
+		},
+	);
+
+	it("rejects an invalid manifest runtime before writing files or registering", async () => {
+		const bytes = bundleZip({
+			"manifest.json": JSON.stringify({ name: "runner", command: "sh", runtimes: ["ruby"] }),
+		});
+		const res = await post(mount({ writeBundle }), uploadBody(bytes));
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			error: "invalid_bundle",
+			details: expect.stringContaining("runtimes"),
+		});
+		expect(writes).toHaveLength(0);
+		expect(getClusterBmsMcpServer(db, "runner")).toBeNull();
+	});
+
 	it("accepts the minimal manifest form and lets form fields override it", async () => {
 		const bytes = bundleZip({
 			"manifest.json": JSON.stringify({ command: "python3", args: ["a.py"], env: { A: "1" } }),

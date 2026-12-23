@@ -39,9 +39,23 @@ export type BmsMcpNetwork = z.infer<typeof bmsMcpNetworkSchema>;
  */
 export const BMS_MCP_RUNTIMES = ["bun", "node", "uv", "claude", "opencode", "fx"] as const;
 
-export const bmsMcpRuntimeSchema = z.enum(BMS_MCP_RUNTIMES);
+const bmsMcpRuntimeSchema = z.enum(BMS_MCP_RUNTIMES);
+const bmsMcpRuntimeListSchema = z.array(bmsMcpRuntimeSchema);
 
 export type BmsMcpRuntime = z.infer<typeof bmsMcpRuntimeSchema>;
+
+/** Normalize a runtime declaration at an install boundary before validating names. */
+export const bmsMcpRuntimeInputSchema = z
+	.array(z.string())
+	.transform((list) => [
+		...new Set(
+			list
+				.flatMap((name) => name.split(","))
+				.map((name) => name.trim())
+				.filter(Boolean),
+		),
+	])
+	.pipe(bmsMcpRuntimeListSchema);
 
 /** An absolute guest path without `.`/`..` segments or NUL bytes. */
 const guestPathSchema = z
@@ -67,7 +81,7 @@ export const clusterBmsMcpServerSchema = z.strictObject({
 	confirm: z.array(z.string()).optional(),
 	log_level: mcpLogLevelSchema.optional(),
 	network: bmsMcpNetworkSchema.optional(),
-	runtimes: z.array(bmsMcpRuntimeSchema).optional(),
+	runtimes: bmsMcpRuntimeListSchema.optional(),
 });
 
 export type ClusterBmsMcpServer = z.infer<typeof clusterBmsMcpServerSchema>;

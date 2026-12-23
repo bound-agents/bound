@@ -126,6 +126,7 @@ describe("loadBmsBundle", () => {
 					command: "node",
 					args: ["${__dirname}/server/index.js", "--root", "${user_config.root}"],
 					env: { LOG_DIR: "${__dirname}/logs", "bad-name": "x" },
+					runtimes: ["bun"],
 				},
 			},
 		};
@@ -138,6 +139,7 @@ describe("loadBmsBundle", () => {
 			command: "node",
 			args: [`${DIR}/server/index.js`, "--root", "${user_config.root}"],
 			env: { LOG_DIR: `${DIR}/logs` },
+			runtimes: ["bun"],
 		});
 		expect(warnings.join("\n")).toContain("${user_config.root}");
 		expect(warnings.join("\n")).toContain('"bad-name"');

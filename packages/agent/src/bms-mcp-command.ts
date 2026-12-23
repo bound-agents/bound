@@ -18,6 +18,7 @@ import {
 } from "@bound/core";
 import type { CommandContext, CommandDefinition, CommandResult } from "@bound/sandbox";
 import {
+	bmsMcpRuntimeInputSchema,
 	type ClusterBmsMcpServer,
 	type ClusterBmsMcpServerStatus,
 	clusterBmsMcpServerSchema,
@@ -212,11 +213,10 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 		return fail("--network must be deny or allow", 2);
 	}
 	const runtimeList = parseListFlag(flag("runtimes"));
-	if (runtimeList === null) return fail("--runtimes must be a comma list or JSON array", 2);
-	const runtimes = runtimeList
-		?.flatMap((r) => r.split(","))
-		.map((r) => r.trim())
-		.filter((r) => r.length > 0);
+	const runtimes = bmsMcpRuntimeInputSchema.safeParse(runtimeList === undefined ? [] : runtimeList);
+	if (!runtimes.success) {
+		return fail(`invalid --runtimes: ${runtimes.error.issues[0]?.message}`, 2);
+	}
 
 	const candidate = {
 		name,
@@ -229,7 +229,7 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 		...(confirm && { confirm }),
 		...(args.log_level && { log_level: args.log_level }),
 		...(args.network && { network: args.network }),
-		...(runtimes && runtimes.length > 0 && { runtimes: [...new Set(runtimes)] }),
+		...(runtimes.data.length > 0 && { runtimes: runtimes.data }),
 	};
 	const parsed = clusterBmsMcpServerSchema.safeParse(candidate);
 	if (!parsed.success) {

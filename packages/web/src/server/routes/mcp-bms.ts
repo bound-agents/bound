@@ -9,6 +9,7 @@ import {
 } from "@bound/core";
 import {
 	bmsMcpNetworkSchema,
+	bmsMcpRuntimeInputSchema,
 	type ClusterBmsMcpServer,
 	type ClusterBmsMcpServerStatus,
 	clusterBmsMcpServerSchema,
@@ -114,6 +115,15 @@ function buildUploadedServer(
 		throw new UploadInputError("`args` must be a JSON array of strings");
 	}
 	const env = jsonField(fields, "env") ?? manifest.env;
+	if (fields.runtimes instanceof File)
+		throw new UploadInputError("`runtimes` must be a JSON array");
+	const runtimeInput = jsonField(fields, "runtimes");
+	const runtimes = bmsMcpRuntimeInputSchema.safeParse(
+		runtimeInput === undefined ? (manifest.runtimes ?? []) : runtimeInput,
+	);
+	if (!runtimes.success) {
+		throw new UploadInputError(`Invalid runtimes: ${runtimes.error.issues[0]?.message}`);
+	}
 	const networkRaw = textField(fields, "network") ?? "deny";
 	const network = bmsMcpNetworkSchema.safeParse(networkRaw);
 	if (!network.success) throw new UploadInputError('`network` must be "deny" or "allow"');
@@ -129,6 +139,7 @@ function buildUploadedServer(
 		command,
 		...(args !== undefined && (args as string[]).length > 0 && { args }),
 		...(env !== undefined && Object.keys(env as object).length > 0 && { env }),
+		...(runtimes.data.length > 0 && { runtimes: runtimes.data }),
 		network: network.data,
 	};
 	const parsed = clusterBmsMcpServerSchema.safeParse(candidate);
@@ -227,9 +238,9 @@ export function createMcpBmsRoutes(db: Database, deps: McpBmsRoutesDeps) {
 			 * Install an uploaded `.zip` / `.mcpb` bundle (#589) into
 			 * `/home/user/mcp-servers/<name>/` and register it. Multipart fields:
 			 * `bundle` (file), `name`, `command`, `args` (JSON array), `env` (JSON
-			 * object), `network` (`deny` | `allow`, default `deny`), and `replace`
-			 * (`true` to overwrite an existing server). Omitted launch fields fall back
-			 * to the bundle's `manifest.json`; network access never does.
+			 * object), `runtimes` (JSON array), `network` (`deny` | `allow`, default
+			 * `deny`), and `replace` (`true` to overwrite an existing server). Omitted
+			 * launch fields fall back to `manifest.json`; network access never does.
 			 */
 			.post("/bundle", async (c) => {
 				if (!deps.writeBundle) {

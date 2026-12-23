@@ -690,6 +690,7 @@ describe("McpServersView cluster registrations (#492)", () => {
 					command: "node",
 					args: ["/home/user/mcp-servers/files/server/index.js"],
 					env: { MODE: "ro" },
+					runtimes: ["bun"],
 				},
 				files: 2,
 				total_bytes: 10,
@@ -728,6 +729,10 @@ describe("McpServersView cluster registrations (#492)", () => {
 			"files-1.0/",
 		);
 
+		const runtimes = modal.querySelector('input[name="bundleRuntimes"]') as HTMLInputElement;
+		expect(runtimes.value).toBe("bun");
+		runtimes.value = "";
+		await d.fire(runtimes, "input");
 		await d.fire(modal.querySelector("form.bundle-form") as Element, "submit");
 		await d.settle();
 		const upload = d.requests.find((r) => r.method === "POST" && r.path === "/api/mcp/bms/bundle");
@@ -740,6 +745,7 @@ describe("McpServersView cluster registrations (#492)", () => {
 		]);
 		expect(JSON.parse(String(body.get("env")))).toEqual({ MODE: "ro" });
 		expect(body.get("network")).toBe("deny");
+		expect(body.get("runtimes")).toBe("[]");
 		expect(document.querySelector('[aria-label="Upload BMS server bundle"]')).toBeNull();
 	});
 

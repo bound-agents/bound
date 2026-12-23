@@ -144,6 +144,7 @@ describe("BoundClient admin endpoints", () => {
 				command: "node",
 				args: ["index.js", "--stdio"],
 				env: { TOKEN: "t" },
+				runtimes: ["bun"],
 				network: "allow",
 				replace: true,
 			});
@@ -152,6 +153,7 @@ describe("BoundClient admin endpoints", () => {
 			expect(form.get("command")).toBe("node");
 			expect(JSON.parse(String(form.get("args")))).toEqual(["index.js", "--stdio"]);
 			expect(JSON.parse(String(form.get("env")))).toEqual({ TOKEN: "t" });
+			expect(form.get("runtimes")).toBe('["bun"]');
 			expect(form.get("network")).toBe("allow");
 			expect(form.get("replace")).toBe("true");
 		});

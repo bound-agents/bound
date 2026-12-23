@@ -197,6 +197,7 @@
 		args: string;
 		/** One `KEY=value` per line. */
 		env: string;
+		runtimes: string;
 		network: "deny" | "allow";
 		replace: boolean;
 	}
@@ -215,6 +216,7 @@
 		command: "",
 		args: "",
 		env: "",
+		runtimes: "",
 		network: "deny",
 		replace: false,
 	});
@@ -263,6 +265,7 @@
 			if (preview.name && !bundleForm.name.trim()) bundleForm.name = preview.name;
 			if (manifest?.command) bundleForm.command = manifest.command;
 			if (manifest?.args) bundleForm.args = manifest.args.join("\n");
+			bundleForm.runtimes = manifest?.runtimes?.join(", ") ?? "";
 			if (manifest?.env) {
 				bundleForm.env = Object.entries(manifest.env)
 					.map(([key, value]) => `${key}=${value}`)
@@ -333,6 +336,7 @@
 				command: bundleForm.command.trim(),
 				args: bundleForm.args.split("\n").filter((arg) => arg.trim() !== ""),
 				env,
+				runtimes: bundleForm.runtimes.trim() ? bundleForm.runtimes.split(",") : [],
 				network: bundleForm.network,
 				replace: bundleForm.replace,
 			});
@@ -1591,6 +1595,15 @@
 				Environment (KEY=value per line)
 				<textarea class="field mono" name="bundleEnv" rows="3" bind:value={bundleForm.env}
 				></textarea>
+			</label>
+			<label>
+				Runtimes (comma-separated)
+				<input
+					class="field mono"
+					name="bundleRuntimes"
+					bind:value={bundleForm.runtimes}
+					placeholder="bun, node"
+				/>
 			</label>
 			<label>
 				Network
