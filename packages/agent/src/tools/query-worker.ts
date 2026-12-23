@@ -1,9 +1,14 @@
 /**
- * Query worker entry (#713). Runs read-only SQL off the daemon's main thread
+ * Query worker process (#713, #826). Runs read-only SQL in a child process
  * so a long scan cannot stall inference streams, turn persistence, or any
- * other thread on the host. Loaded by `QueryWorkerPool` via `new Worker(...)`;
- * `scripts/build.ts` bundles it as an extra entrypoint of the compiled binary
- * at `QUERY_WORKER_BUNDLE_PATH`.
+ * other thread on the daemon, and so a statement over budget can be stopped
+ * with SIGKILL even while SQLite is inside one native `sqlite3_step`. The OS
+ * then releases the process's CPU and its WAL read lock at once.
+ *
+ * `QueryWorkerPool` spawns it two ways (see `queryWorkerCommand`): from
+ * source as `bun query-worker.ts`, and from a compiled binary as the binary
+ * itself with `QUERY_WORKER_ENV=1`, which the binary's entry point checks
+ * before loading anything else (`packages/cli/src/bound.ts`).
  *
  * Each worker keeps one read-only connection per database file (WAL lets it
  * read alongside the writer). Between statements it holds no read
@@ -17,12 +22,16 @@ import {
 	runReadOnlyQuery,
 } from "./query-sql";
 
-interface WorkerScope {
-	onmessage: ((event: MessageEvent<QueryJobMessage>) => void) | null;
-	postMessage(message: QueryReplyMessage): void;
+/** Set to `1` in a query worker's environment. */
+export const QUERY_WORKER_ENV = "BOUND_QUERY_WORKER";
+
+/** True when this process was spawned as a query worker. */
+export function isQueryWorkerProcess(
+	env: Record<string, string | undefined> = process.env,
+): boolean {
+	return env[QUERY_WORKER_ENV] === "1";
 }
 
-const scope = globalThis as unknown as WorkerScope;
 let cached: { filename: string; db: Database } | undefined;
 
 function fileHandle(filename: string): Database {
@@ -34,25 +43,39 @@ function fileHandle(filename: string): Database {
 	return db;
 }
 
-scope.onmessage = (event) => {
-	const { id, source, sql } = event.data;
-	let reply: QueryReplyMessage;
+/** Run one job. Never throws. */
+export function handleQueryJob(job: QueryJobMessage): QueryReplyMessage {
+	const { id, source, sql } = job;
 	try {
-		if (source.kind === "file") {
-			reply = { id, ...runReadOnlyQuery(fileHandle(source.filename), sql) };
-		} else {
-			const db = openReadOnlySource(source);
-			try {
-				reply = { id, ...runReadOnlyQuery(db, sql) };
-			} finally {
-				db.close();
-			}
+		if (source.kind === "file")
+			return { id, ...runReadOnlyQuery(fileHandle(source.filename), sql) };
+		const db = openReadOnlySource(source);
+		try {
+			return { id, ...runReadOnlyQuery(db, sql) };
+		} finally {
+			db.close();
 		}
 	} catch (error) {
-		reply = {
+		return {
 			id,
 			content: `Error: Query error: ${error instanceof Error ? error.message : String(error)}`,
 		};
 	}
-	scope.postMessage(reply);
-};
+}
+
+let started = false;
+
+/** Serve jobs over the IPC channel until the parent goes away. Idempotent. */
+export function startQueryWorker(): void {
+	if (started) return;
+	started = true;
+	process.on("message", (message) => {
+		process.send?.(handleQueryJob(message as QueryJobMessage));
+	});
+	// The parent exited or was killed: nothing will read our replies.
+	process.on("disconnect", () => process.exit(0));
+}
+
+// Bundled into compiled binaries, so guard on the env flag too: there the
+// module can share the binary's entry chunk.
+if (import.meta.main && isQueryWorkerProcess()) startQueryWorker();

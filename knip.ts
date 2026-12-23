@@ -47,7 +47,7 @@ const config: KnipConfig = {
 			],
 		},
 		"packages/agent": {
-			// query-worker.ts is a Worker entry loaded by specifier string (query-pool.ts).
+			// query-worker.ts is also run directly as a child process (query-pool.ts).
 			entry: ["scripts/**/*.ts", "src/tools/query-worker.ts"],
 			project: ["src/**/*.ts", "scripts/**/*.ts"],
 		},

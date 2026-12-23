@@ -1,21 +1,18 @@
 #!/usr/bin/env bun
 /**
- * Compile only `dist/query-worker-probe` (#713), with the query worker bundled
- * as an extra entrypoint exactly as `scripts/build.ts` bundles it into
- * `dist/bound`. CI uses this to smoke-test the worker path from a compiled
- * binary on Linux, macOS, and Windows without running the full build.
+ * Compile only `dist/query-worker-probe` (#713, #826) with the same compile
+ * settings `scripts/build.ts` uses for `dist/bound`. The probe re-runs itself
+ * as a query worker process, as `dist/bound` does. CI uses this to smoke-test
+ * the worker path from a compiled binary on Linux, macOS, and Windows without
+ * running the full build.
  */
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
-const QUERY_WORKER_ENTRYPOINT = "packages/agent/src/tools/query-worker.ts";
-
 async function main(): Promise<void> {
 	const outfile = resolve("dist/query-worker-probe");
 	const result = await Bun.build({
-		entrypoints: [resolve("scripts/query-worker-probe.ts"), resolve(QUERY_WORKER_ENTRYPOINT)],
-		// Pin the embedded layout so the worker lands at /$bunfs/root/<repo path>.
-		root: resolve("."),
+		entrypoints: [resolve("scripts/query-worker-probe.ts")],
 		compile: {
 			target: `bun-${process.platform}-${process.arch}` as `bun-${string}-${string}`,
 			outfile,

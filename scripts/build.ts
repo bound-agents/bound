@@ -188,17 +188,7 @@ interface CompileBinaryOptions {
 	 * Only `boundless` bundles ink — see stubReactDevtoolsPlugin.
 	 */
 	stubReactDevtools?: boolean;
-	/**
-	 * Extra entrypoints bundled into the binary's embedded filesystem, such as a
-	 * `Worker` entry. Setting any pins `root` to the repository root, so each one
-	 * lands at `/$bunfs/root/<repo-relative path>` and the binary loads it with
-	 * `new Worker("./<repo-relative path>")` (see `QUERY_WORKER_ENTRY`).
-	 */
-	extraEntrypoints?: string[];
 }
-
-/** The `query` tool's worker entry (#713), bundled into every binary that runs agent tools. */
-const QUERY_WORKER_ENTRYPOINT = "packages/agent/src/tools/query-worker.ts";
 
 /**
  * Flatten a Bun.build failure into printable text. AggregateError.message is
@@ -233,10 +223,8 @@ async function compileBinary(
 		plugins.push(stubReactDevtoolsPlugin());
 	}
 
-	const extra = options.extraEntrypoints ?? [];
 	const result = await Bun.build({
-		entrypoints: [resolve(entrypoint), ...extra.map((path) => resolve(path))],
-		...(extra.length > 0 ? { root: resolve(".") } : {}),
+		entrypoints: [resolve(entrypoint)],
 		compile: {
 			target: `bun-${process.platform}-${process.arch}` as `bun-${string}-${string}`,
 			outfile,
@@ -395,9 +383,8 @@ async function build() {
 	// Step 3: Compile bound (main agent binary).
 	console.log("\n3. Compiling bound binary...");
 	try {
-		await compileBinary("packages/cli/src/bound.ts", "dist/bound", {
-			extraEntrypoints: [QUERY_WORKER_ENTRYPOINT],
-		});
+		// `bound` re-runs itself as the `query` tool's worker process (#826).
+		await compileBinary("packages/cli/src/bound.ts", "dist/bound");
 	} catch (e) {
 		console.error("bound compilation failed:", formatBuildError(e));
 		if (process.env.CI) process.exit(1);
@@ -433,14 +420,12 @@ async function build() {
 	console.log("\n3d. Compiling unkernel executor probe...");
 	await compileBinary("scripts/unkernel-sandbox-probe.ts", "dist/unkernel-sandbox-probe");
 
-	// Step 3e: Compile the query worker probe (#713). It loads the bundled
-	// query-worker entry from the binary's embedded filesystem and checks a read,
-	// read-only enforcement, timer latency during a long scan, and replacement of
-	// an over-budget worker.
+	// Step 3e: Compile the query worker probe (#713, #826). It re-runs itself as
+	// a query worker process and checks a read, read-only enforcement, timer
+	// latency during a long scan, replacement of an over-budget worker, and that
+	// killing a statement inside one native step releases its WAL snapshot.
 	console.log("\n3e. Compiling query worker probe...");
-	await compileBinary("scripts/query-worker-probe.ts", "dist/query-worker-probe", {
-		extraEntrypoints: [QUERY_WORKER_ENTRYPOINT],
-	});
+	await compileBinary("scripts/query-worker-probe.ts", "dist/query-worker-probe");
 
 	// Step 4: Compile boundctl (management CLI)
 	console.log("\n4. Compiling boundctl binary...");

@@ -1,15 +1,16 @@
 /**
- * Query worker probe for compiled-binary smoke tests (#713). Compiled with
- * `bun build --compile` and the query worker as an extra entrypoint (exactly
- * as `dist/bound` is), it proves the binary loads `query-worker` from its
- * embedded filesystem with NO node_modules on disk, and that the pool behaves
- * there as it does from source:
+ * Query worker probe for compiled-binary smoke tests (#713, #826). Compiled
+ * with `bun build --compile` (exactly as `dist/bound` is), it proves the
+ * binary re-runs itself as a query worker process with NO node_modules on
+ * disk, and that the pool behaves there as it does from source:
  *
  * 1. a read on a file-backed WAL database returns TSV plus the typed sidecar;
  * 2. a write is rejected and leaves the database unchanged;
  * 3. the main thread's timers keep firing while a multi-second scan runs;
  * 4. a statement over budget returns the budget error, the worker is
- *    replaced, and the next statement runs on the fresh worker.
+ *    replaced, and the next statement runs on the fresh worker;
+ * 5. a statement killed inside one native step releases its WAL read
+ *    snapshot within seconds, so the writer can truncate the WAL again.
  *
  * Exit 0 = worker path works; non-zero = a load, enforcement, latency, or
  * replacement failure. This file is NOT a test and NOT imported by the product.
@@ -18,7 +19,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { QueryWorkerPool, queryWorkerSpecifier } from "../packages/agent/src/tools/query-pool";
+import { QueryWorkerPool, queryWorkerCommand } from "../packages/agent/src/tools/query-pool";
+import { isQueryWorkerProcess, startQueryWorker } from "../packages/agent/src/tools/query-worker";
 
 function assert(condition: unknown, message: string): asserts condition {
 	if (!condition) throw new Error(message);
@@ -30,16 +32,29 @@ const LONG_SCAN =
 /** Several times the probe's 2s budget on any runner; finite so its worker drains. */
 const OVER_BUDGET =
 	"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 80000000) SELECT count(*) AS n FROM c";
+/** Minutes inside one aggregate step that reads `t`, so it holds a WAL read snapshot. */
+const SNAPSHOT_SCAN =
+	"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 2000000000) SELECT count(*) AS n FROM c, t WHERE t.a = 1";
+
+async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean> {
+	const deadline = performance.now() + timeoutMs;
+	while (performance.now() < deadline) {
+		if (check()) return true;
+		await Bun.sleep(50);
+	}
+	return check();
+}
 
 async function main(): Promise<void> {
 	console.log("Bun.main:", Bun.main);
-	console.log("worker specifier:", queryWorkerSpecifier());
+	console.log("worker command:", queryWorkerCommand().cmd.join(" "));
 	const dir = mkdtempSync(join(tmpdir(), "query-worker-probe-"));
 	const filename = join(dir, "probe.db");
 	const db = new Database(filename);
 	db.exec("PRAGMA journal_mode = WAL");
 	db.exec("CREATE TABLE t (a INTEGER NOT NULL, b TEXT)");
 	db.exec("INSERT INTO t (a, b) VALUES (1, 'one'), (2, NULL)");
+	db.exec("CREATE TABLE pad (b INTEGER NOT NULL)");
 	const replaced: string[] = [];
 	const pool = new QueryWorkerPool({
 		size: 2,
@@ -94,27 +109,50 @@ async function main(): Promise<void> {
 		const after = await pool.run(source, "SELECT count(*) AS n FROM t");
 		assert(after.content === "n\n2\n", `post-replacement read failed: ${after.content}`);
 		console.log("over-budget replacement: OK");
+
+		// 5. A kill inside one native step releases the WAL read snapshot.
+		const checkpointBusy = () => {
+			db.exec("INSERT INTO pad (b) VALUES (1)");
+			const row = db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+			return row.busy !== 0;
+		};
+		const held = pool.run(source, SNAPSHOT_SCAN);
+		assert(await waitFor(checkpointBusy, 1_800), "scan never held a WAL read snapshot");
+		const killed = await held;
+		assert(
+			killed.content.startsWith("Error: query cancelled after exceeding the 2s wall-clock budget"),
+			`expected budget error, got: ${killed.content.slice(0, 200)}`,
+		);
+		const cancelled = performance.now();
+		assert(
+			await waitFor(() => pool.stats().draining === 0 && !checkpointBusy(), 5_000),
+			"killed statement kept its WAL read snapshot",
+		);
+		console.log(`snapshot released ${Math.round(performance.now() - cancelled)}ms after the kill`);
+		console.log("native-step cancellation: OK");
 	} finally {
-		// The cancelled worker holds its SQLite handle until its native step returns.
-		const drainDeadline = performance.now() + 60_000;
+		const drainDeadline = performance.now() + 10_000;
 		while (pool.stats().draining > 0 && performance.now() < drainDeadline) await Bun.sleep(50);
 		pool.close();
 		db.close();
 		try {
 			rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 		} catch (err) {
-			// Windows can keep a terminated worker's handle open until process exit.
 			// Leftover scratch is not a worker failure, and must not mask a real one.
 			console.warn("probe scratch cleanup skipped:", err instanceof Error ? err.message : err);
 		}
 	}
-	console.log("query worker ran from the compiled binary (bundled query-worker entry)");
+	console.log("query worker ran from the compiled binary (self re-exec as a worker process)");
 }
 
-main().then(
-	() => process.exit(0),
-	(err) => {
-		console.error("query-worker-probe FAILED:", err instanceof Error ? err.message : String(err));
-		process.exit(1);
-	},
-);
+if (isQueryWorkerProcess()) {
+	startQueryWorker();
+} else {
+	main().then(
+		() => process.exit(0),
+		(err) => {
+			console.error("query-worker-probe FAILED:", err instanceof Error ? err.message : String(err));
+			process.exit(1);
+		},
+	);
+}
