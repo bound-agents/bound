@@ -225,7 +225,7 @@
         "tree-sitter": "^0.25.0",
         "tree-sitter-bash": "^0.25.1",
         "tree-sitter-c": "0.24.1",
-        "tree-sitter-c-sharp": "0.24.0",
+        "tree-sitter-c-sharp": "0.25.0",
         "tree-sitter-cpp": "0.23.4",
         "tree-sitter-go": "^0.25.0",
         "tree-sitter-java": "^0.23.5",
@@ -1935,7 +1935,7 @@
 
     "tree-sitter-c": ["tree-sitter-c@0.24.1", "", { "dependencies": { "node-addon-api": "^8.3.1", "node-gyp-build": "^4.8.4" }, "peerDependencies": { "tree-sitter": "^0.22.4" }, "optionalPeers": ["tree-sitter"] }, "sha512-lkYwWN3SRecpvaeqmFKkuPNR3ZbtnvHU+4XAEEkJdrp3JfSp2pBrhXOtvfsENUneye76g889Y0ddF2DM0gEDpA=="],
 
-    "tree-sitter-c-sharp": ["tree-sitter-c-sharp@0.24.0", "", { "dependencies": { "node-addon-api": "^8.2.2", "node-gyp-build": "^4.8.4" }, "peerDependencies": { "tree-sitter": "^0.25.0" }, "optionalPeers": ["tree-sitter"] }, "sha512-M7VLq8mZEmPz3HNyocw484Pdai/DdSycrSlFrLqzjmhUPqhph3VellWbtx9mWcyTXgHWpNQzymFDrLt8IIna5w=="],
+    "tree-sitter-c-sharp": ["tree-sitter-c-sharp@0.25.0", "", { "dependencies": { "node-addon-api": "^8.2.2", "node-gyp-build": "^4.8.4" }, "peerDependencies": { "tree-sitter": "^0.25.0" }, "optionalPeers": ["tree-sitter"] }, "sha512-Wg80E+Se1of+qzrqZ+hx8aSZYPxwJPeoYz5E1KdoH7caiqZFcI8nUirm/wGrETuxfqfg9c+WPBxr9aVmEu7tdQ=="],
 
     "tree-sitter-cli": ["tree-sitter-cli@0.23.2", "", { "bin": { "tree-sitter": "cli.js" } }, "sha512-kPPXprOqREX+C/FgUp2Qpt9jd0vSwn+hOgjzVv/7hapdoWpa+VeWId53rf4oNNd29ikheF12BYtGD/W90feMbA=="],
 
