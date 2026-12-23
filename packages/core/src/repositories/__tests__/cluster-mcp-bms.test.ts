@@ -52,6 +52,7 @@ describe("BMS MCP schema (#467)", () => {
 			cwd: "/home/user/mcp-servers/fs",
 			network: "deny",
 			env_keys: [],
+			runtimes: [],
 			modified_at: "t",
 		});
 	});
