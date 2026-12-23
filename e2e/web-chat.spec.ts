@@ -52,9 +52,9 @@ test.describe("Web Chat E2E", () => {
 		// Check that at least one of these elements exists
 		await expect(appElement)
 			.toBeVisible()
-			.catch(() => {
+			.catch(async () => {
 				// If not visible, at least verify one exists
-				expect(appElement.count()).resolves.toBeGreaterThan(0);
+				await expect(appElement.count()).resolves.toBeGreaterThan(0);
 			});
 
 		// Try to verify the page is interactive

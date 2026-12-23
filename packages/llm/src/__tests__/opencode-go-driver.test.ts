@@ -92,7 +92,9 @@ describe("OpenCodeGoDriver request identity", () => {
 			},
 		});
 
-		expect(drain(driver.chat({ messages: [{ role: "user", content: "hello" }] }))).rejects.toThrow(
+		await expect(
+			drain(driver.chat({ messages: [{ role: "user", content: "hello" }] })),
+		).rejects.toThrow(
 			"OpenCode Go requests require a non-empty Bound threadId of at most 256 characters",
 		);
 		expect(requested).toBe(false);
@@ -111,7 +113,7 @@ describe("OpenCodeGoDriver request identity", () => {
 			},
 		});
 
-		expect(
+		await expect(
 			drain(
 				driver.chat({
 					threadId: "x".repeat(257),

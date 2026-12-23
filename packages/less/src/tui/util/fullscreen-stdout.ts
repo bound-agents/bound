@@ -3,13 +3,15 @@
  * ride inside Ink's own frame writes.
  *
  * iTerm2-protocol images live in the cells they were drawn into, and Ink
- * erases every line of the previous frame before writing the next. An image
- * drawn between frames is wiped by the very next spinner tick. So the
- * viewport registers a frame overlay (the escapes that draw every visible
- * iTerm2 image, see fullscreen-images.ts), and this proxy splices it in
- * right before the end of each synchronized update Ink writes: the terminal
- * paints the frame and its images as one update, with no flicker between
- * the erase and the redraw.
+ * overwrites those cells on the next repaint that touches them: incremental
+ * rendering (ink-render-options.ts) rewrites every row whose text changed, and
+ * a frame that fills the viewport falls back to clearing and redrawing the
+ * whole screen. An image drawn between frames is therefore wiped by the next
+ * repaint over its rows. So the viewport registers a frame overlay (the
+ * escapes that draw every visible iTerm2 image, see fullscreen-images.ts), and
+ * this proxy splices it in right before the end of each synchronized update
+ * Ink writes: the terminal paints the frame and its images as one update,
+ * with no flicker between the rewrite and the image redraw.
  *
  * Ink 8 brackets every interactive frame in DEC 2026 (BSU … ESU), writing the
  * ESU as its own chunk or at the tail of the frame chunk; a chunk ending in
