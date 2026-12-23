@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { type DispatchEntry, findMessageById, insertRow, writeMessageMetadata } from "@bound/core";
+import {
+	type DispatchEntry,
+	findIntrospectRequestByCorrelationId,
+	findMessageById,
+	insertRow,
+	writeMessageMetadata,
+} from "@bound/core";
 import type { EventMap, TypedEventEmitter } from "@bound/shared";
 import {
 	buildIntrospectNotificationPrefix,
@@ -89,6 +95,18 @@ export function injectNotificationMessage(
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
 	const messageId = notificationMessageId(entry);
 	if (findMessageById(db, messageId)) return messageId;
+	// Before stable IDs, only introspect persisted a link back to the dispatch:
+	// correlation_id in the payload and introspect_id on the random-ID row.
+	// Without that link there is no safe way to identify an older delivery.
+	if (
+		entry.durable_work_id &&
+		payload.type === "introspect" &&
+		typeof payload.correlation_id === "string" &&
+		payload.correlation_id.length > 0
+	) {
+		const prior = findIntrospectRequestByCorrelationId(db, threadId, payload.correlation_id);
+		if (prior) return prior.id;
+	}
 	const now = new Date().toISOString();
 	insertRow(
 		db,

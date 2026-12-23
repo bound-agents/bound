@@ -18,6 +18,33 @@ export function findMessageById(db: Database, id: string): Message | null {
 	return getOne(db, selectMessageRow().where("id", "=", id));
 }
 
+/** The oldest live request carrying the pre-stable-ID introspect correlation. */
+export function findIntrospectRequestByCorrelationId(
+	db: Database,
+	threadId: string,
+	correlationId: string,
+): { id: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select("id")
+			.where("thread_id", "=", threadId)
+			.where("role", "=", "developer")
+			.where("deleted", "=", 0)
+			// Legacy IDs were random UUIDv4; do not adopt another dispatch's stable UUIDv5.
+			.where(sql`substr(id, 15, 1)`, "=", "4")
+			.where(
+				sql`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.introspect_id') END`,
+				"=",
+				correlationId,
+			)
+			.orderBy("created_at", "asc")
+			.orderBy("id", "asc")
+			.limit(1),
+	);
+}
+
 /**
  * Map each given message row id to the HIGHEST `change_log` HLC recorded for it
  * (its latest write — insert or edit). Rows with no change_log entry (e.g. a

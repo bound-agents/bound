@@ -230,7 +230,7 @@ describe("Notification delegation message_id invariant", () => {
 		return (
 			db
 				.query(
-					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' ORDER BY created_at, rowid",
+					"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' AND deleted = 0 ORDER BY created_at, rowid",
 				)
 				.all(threadId) as Array<{ content: string }>
 		).map((row) => row.content);
@@ -279,6 +279,61 @@ describe("Notification delegation message_id invariant", () => {
 
 		expect(developerRows(threadId)).toEqual([proactive("A"), proactive("B"), proactive("C")]);
 		expect(last).toHaveLength(3);
+	});
+
+	it("#739: two reclaims reuse the random-ID introspect row written before the upgrade", () => {
+		const threadId = createThread();
+		const correlationId = randomUUID();
+		const payload = {
+			type: "introspect",
+			correlation_id: correlationId,
+			source_thread: "caller",
+			content: "are you there?",
+		};
+		enqueueNotification(db, threadId, payload);
+		const legacyClaim = claimPending(db, threadId, siteId);
+		expect(legacyClaim).toHaveLength(1);
+		expect(legacyClaim[0]?.durable_work_id).toBeDefined();
+
+		// v0.0.308 injected a fresh message UUID and stamped introspect_id. The
+		// dispatch payload retained the matching correlation_id, not the UUID.
+		const legacyId = randomUUID();
+		const now = new Date().toISOString();
+		const content = formatNotification(payload);
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, metadata) VALUES (?, ?, 'developer', ?, ?, ?, ?, ?)",
+			[
+				legacyId,
+				threadId,
+				content,
+				now,
+				now,
+				hostName,
+				JSON.stringify({ introspect_id: correlationId }),
+			],
+		);
+		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(1);
+
+		const first = yieldedRun(threadId);
+		const second = yieldedRun(threadId);
+
+		expect(developerRows(threadId)).toEqual([content]);
+		expect(first).toEqual([legacyId]);
+		expect(second).toEqual(first);
+	});
+
+	it("#739: distinct dispatches with identical payloads stay distinct across reclaims", () => {
+		const threadId = createThread();
+		const payload = { type: "proactive", content: "same text" };
+		enqueueNotification(db, threadId, payload);
+		enqueueNotification(db, threadId, payload);
+
+		const first = yieldedRun(threadId);
+		const second = yieldedRun(threadId);
+
+		expect(new Set(first).size).toBe(2);
+		expect(second).toEqual(first);
+		expect(developerRows(threadId)).toEqual([proactive("same text"), proactive("same text")]);
 	});
 
 	it("#737: a re-batched introspect request is still stamped by the completing run", async () => {
