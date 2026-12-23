@@ -2,7 +2,7 @@
 // every step that can fail done before the running service is touched.
 //
 //   1. Map the host to a release target and resolve the release tag.
-//   2. Download SHA256SUMS and each binary, and check every digest in memory.
+//   2. Download SHA256SUMS and stream each binary to private scratch while hashing.
 //   3. Check the bin directory's volume has room for the staged binaries (and,
 //      off Windows, the `.prev` copies), then stage them as `<path>.next`
 //      beside the installed ones.
@@ -38,6 +38,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
 import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
@@ -114,6 +115,9 @@ interface ManifestSignature {
 }
 
 const SIGNATURE_ASSET = "SHA256SUMS.sig";
+const MAX_RELEASE_METADATA_BYTES = 1024 * 1024;
+// Per binary, with headroom for compiled releases. Never trust a server's size hint.
+const MAX_RELEASE_ASSET_BYTES = 1024 * 1024 * 1024;
 
 export interface ServiceUpgradeDeps {
 	platform: NodeJS.Platform;
@@ -123,6 +127,8 @@ export interface ServiceUpgradeDeps {
 	main: string;
 	io: CliIO;
 	fetch: (url: string, init?: RequestInit) => Promise<Response>;
+	downloadScratchRoot: string;
+	maxAssetBytes: number;
 	/** Runs the staged binary's `service preflight`; `cwd` is a scratch dir that catches its logs. */
 	runPreflight: (
 		argv: string[],
@@ -224,10 +230,6 @@ function normalizeVersion(version: string): string {
 	return /^\d/.test(version) ? `v${version}` : version;
 }
 
-function sha256Hex(bytes: Uint8Array): string {
-	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-}
-
 /** Runs `argv` in `cwd` and collects its output; a spawn failure is exit 127. */
 export async function spawnPreflight(
 	argv: string[],
@@ -307,6 +309,8 @@ function resolveDeps(overrides: Partial<ServiceUpgradeDeps>): ServiceUpgradeDeps
 		main: Bun.main,
 		io,
 		fetch: (url, init) => fetch(url, init),
+		downloadScratchRoot: tmpdir(),
+		maxAssetBytes: MAX_RELEASE_ASSET_BYTES,
 		runPreflight: spawnPreflight,
 		restart: restartWithServiceRestart(io),
 		restartWaitMs: loadRestartWaitMs,
@@ -413,12 +417,12 @@ function fileSize(path: string): number {
  */
 function stagingRequirement(
 	slots: readonly UpgradeSlot[],
-	binaries: readonly Uint8Array[],
+	binaries: readonly UpgradeBinary[],
 	platform: NodeJS.Platform,
 ): number {
 	let bytes = 0;
 	for (const [index, slot] of slots.entries()) {
-		const incoming = (binaries[index] as Uint8Array).length;
+		const incoming = (binaries[index] as UpgradeBinary).size;
 		bytes += Math.max(0, incoming - fileSize(nextPath(slot.dest)));
 		if (platform !== "win32") bytes += fileSize(slot.dest);
 	}
@@ -435,7 +439,7 @@ function insufficientSpaceMessage(
 		platform === "win32"
 			? "the new binaries staged as .next"
 			: "the new binaries staged as .next plus a .prev copy of each installed binary";
-	return `not enough free space on the volume holding ${binDir}: the upgrade needs ${required} bytes (${what}) and ${available} bytes are available. Nothing was written and the installed binaries are unchanged. Free at least ${required - available} bytes on that volume (old *.prev, *.old, *.failed, or *.next copies beside the binaries can go) and retry.`;
+	return `not enough free space on the volume holding ${binDir}: the upgrade needs ${required} bytes (${what}) and ${available} bytes are available. Nothing was staged and the installed binaries are unchanged. Free at least ${required - available} bytes on that volume (old *.prev, *.old, *.failed, or *.next copies beside the binaries can go) and retry.`;
 }
 
 /** Binary names an upgrade's leftovers derive from. */
@@ -529,6 +533,14 @@ interface UpgradeSlot {
 	asset: string;
 }
 
+interface DownloadedBinary {
+	path: string;
+	size: number;
+}
+
+// Keep the existing --local snapshot behavior; release binaries are file-backed.
+type UpgradeBinary = DownloadedBinary | { bytes: Uint8Array; size: number };
+
 interface ReleaseAsset {
 	name: string;
 	browser_download_url: string;
@@ -580,11 +592,13 @@ async function fetchRelease(
 	return ok({ tag: body.tag_name, assets });
 }
 
-async function download(
+async function readDownload(
 	deps: ServiceUpgradeDeps,
 	release: Release,
 	name: string,
-): Promise<Result<Uint8Array, string>> {
+	limit: number,
+	consume: (chunk: Uint8Array) => void | Promise<void>,
+): Promise<Result<number, string>> {
 	const url = release.assets.get(name);
 	if (url === undefined) return err(`release ${release.tag} has no asset ${name}`);
 	let response: Response;
@@ -593,11 +607,73 @@ async function download(
 	} catch (error) {
 		return err(`downloading ${name} failed: ${errorMessage(error)}`);
 	}
-	if (!response.ok) return err(`downloading ${name} returned HTTP ${response.status}`);
+	const reader = response.body?.getReader();
 	try {
-		return ok(new Uint8Array(await response.arrayBuffer()));
+		if (!response.ok) return err(`downloading ${name} returned HTTP ${response.status}`);
+		if (!reader) return err(`reading the ${name} download failed: response has no body`);
+		const tooLarge = () => err(`the ${name} download exceeds the ${limit}-byte limit`);
+		if (Number(response.headers.get("Content-Length")) > limit) return tooLarge();
+		let size = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) return ok(size);
+			size += value.byteLength;
+			if (size > limit) return tooLarge();
+			await consume(value);
+		}
 	} catch (error) {
 		return err(`reading the ${name} download failed: ${errorMessage(error)}`);
+	} finally {
+		if (reader) {
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
+		}
+	}
+}
+
+async function downloadMetadata(
+	deps: ServiceUpgradeDeps,
+	release: Release,
+	name: string,
+): Promise<Result<Uint8Array, string>> {
+	const chunks: Uint8Array[] = [];
+	const result = await readDownload(deps, release, name, MAX_RELEASE_METADATA_BYTES, (chunk) => {
+		if (chunk.byteLength > 0) chunks.push(chunk);
+	});
+	return result.ok ? ok(Buffer.concat(chunks, result.value)) : result;
+}
+
+async function downloadBinary(
+	deps: ServiceUpgradeDeps,
+	release: Release,
+	name: string,
+	path: string,
+	expected: string,
+): Promise<Result<DownloadedBinary, string>> {
+	try {
+		const file = await open(path, "wx", 0o600);
+		const hasher = new Bun.CryptoHasher("sha256");
+		try {
+			const size = await readDownload(deps, release, name, deps.maxAssetBytes, async (chunk) => {
+				hasher.update(chunk);
+				let offset = 0;
+				while (offset < chunk.byteLength) {
+					const { bytesWritten } = await file.write(chunk, offset, chunk.byteLength - offset);
+					if (bytesWritten === 0) throw new Error("scratch write made no progress");
+					offset += bytesWritten;
+				}
+			});
+			if (!size.ok) return size;
+			const actual = hasher.digest("hex");
+			if (actual !== expected) {
+				return err(`${name} digest mismatch: SHA256SUMS says ${expected}, download is ${actual}`);
+			}
+			return ok({ path, size: size.value });
+		} finally {
+			await file.close();
+		}
+	} catch (error) {
+		return err(`writing the ${name} download to scratch failed: ${errorMessage(error)}`);
 	}
 }
 
@@ -616,22 +692,23 @@ function releaseFromSource(
 
 /**
  * Downloads every slot's asset and checks it against SHA256SUMS, after
- * verifying SHA256SUMS itself when a signature is configured. Writes nothing.
+ * verifying SHA256SUMS itself when a signature is configured. Writes only to scratch.
  */
 async function downloadVerified(
 	deps: ServiceUpgradeDeps,
 	release: Release,
 	slots: readonly UpgradeSlot[],
+	scratchDir: string,
 	signature?: ManifestSignature,
-): Promise<Result<Uint8Array[], string>> {
-	const sumsBytes = await download(deps, release, "SHA256SUMS");
+): Promise<Result<DownloadedBinary[], string>> {
+	const sumsBytes = await downloadMetadata(deps, release, "SHA256SUMS");
 	if (!sumsBytes.ok) return sumsBytes;
 	if (signature !== undefined) {
 		const sigRelease: Release = {
 			tag: release.tag,
 			assets: new Map([[SIGNATURE_ASSET, signature.url]]),
 		};
-		const sigBytes = await download(deps, sigRelease, SIGNATURE_ASSET);
+		const sigBytes = await downloadMetadata(deps, sigRelease, SIGNATURE_ASSET);
 		if (!sigBytes.ok) return sigBytes;
 		const verified = await verifyManifestSignature(
 			sumsBytes.value,
@@ -643,19 +720,19 @@ async function downloadVerified(
 	}
 	const sums = parseSha256Sums(new TextDecoder().decode(sumsBytes.value));
 	if (!sums.ok) return sums;
-	const verified: Uint8Array[] = [];
+	const verified: DownloadedBinary[] = [];
 	for (const slot of slots) {
 		const expected = sums.value.get(slot.asset);
 		if (expected === undefined) return err(`SHA256SUMS has no entry for ${slot.asset}`);
-		const bytes = await download(deps, release, slot.asset);
-		if (!bytes.ok) return bytes;
-		const actual = sha256Hex(bytes.value);
-		if (actual !== expected) {
-			return err(
-				`${slot.asset} digest mismatch: SHA256SUMS says ${expected}, download is ${actual}`,
-			);
-		}
-		verified.push(bytes.value);
+		const binary = await downloadBinary(
+			deps,
+			release,
+			slot.asset,
+			join(scratchDir, slot.asset),
+			expected,
+		);
+		if (!binary.ok) return binary;
+		verified.push(binary.value);
 	}
 	return ok(verified);
 }
@@ -671,12 +748,14 @@ function removeStaged(slots: readonly UpgradeSlot[]): void {
 async function stage(
 	deps: ServiceUpgradeDeps,
 	slots: readonly UpgradeSlot[],
-	binaries: readonly Uint8Array[],
+	binaries: readonly UpgradeBinary[],
 ): Promise<void> {
 	for (const [index, slot] of slots.entries()) {
 		const next = nextPath(slot.dest);
 		rmSync(next, { force: true });
-		writeFileSync(next, binaries[index] as Uint8Array, { mode: 0o755 });
+		const binary = binaries[index] as UpgradeBinary;
+		if ("path" in binary) copyFileSync(binary.path, next);
+		else writeFileSync(next, binary.bytes, { mode: 0o755 });
 		if (deps.platform !== "win32") chmodSync(next, 0o755);
 		if (deps.platform === "darwin") {
 			try {
@@ -1174,7 +1253,7 @@ interface ResolvedBinaries {
 	/** How the logs name the build. */
 	label: string;
 	slots: UpgradeSlot[];
-	binaries: Uint8Array[];
+	binaries: UpgradeBinary[];
 	/** Installed siblings a single-binary `--local` left alone. */
 	skipped: UpgradeReport["skipped"];
 }
@@ -1253,7 +1332,7 @@ function resolveLocalBuild(
 		}
 		if (bytes.length === 0) return err(`${source} is empty`);
 		build.slots.push(slot);
-		build.binaries.push(bytes);
+		build.binaries.push({ bytes, size: bytes.length });
 	}
 	return ok(build);
 }
@@ -1264,6 +1343,7 @@ async function resolveBinaries(
 	args: ServiceUpgradeArgs,
 	paths: ServicePaths,
 	target: ReleaseTarget | null,
+	scratchDir: string | null,
 ): Promise<Result<ResolvedBinaries, string>> {
 	const binDir = dirname(paths.execPath);
 	const exe = deps.platform === "win32" ? ".exe" : "";
@@ -1290,7 +1370,8 @@ async function resolveBinaries(
 	if (!release.ok) return release;
 	deps.io.log(`Upgrading to ${release.value.tag} (${target}).`);
 
-	const binaries = await downloadVerified(deps, release.value, slots, args.signature);
+	if (scratchDir === null) return err("no release download scratch directory");
+	const binaries = await downloadVerified(deps, release.value, slots, scratchDir, args.signature);
 	if (!binaries.ok) return binaries;
 	deps.io.log(`Verified ${slots.map((s) => s.asset).join(", ")} against SHA256SUMS.`);
 	return ok({ label: release.value.tag, slots, binaries: binaries.value, skipped: [] });
@@ -1372,27 +1453,25 @@ async function runUpgradeSteps(
 		restartTimeoutMs = derivedMs as number;
 	}
 
-	const resolved = await resolveBinaries(deps, args, paths, target.ok ? target.value : null);
+	const resolved = await resolveAndStageBinaries(
+		deps,
+		args,
+		paths,
+		target.ok ? target.value : null,
+		report,
+	);
 	if (!resolved.ok) return fail(resolved.error);
-	const { label, slots, binaries, skipped } = resolved.value;
-	report.skipped.push(...skipped);
+	const { label, slots } = resolved.value;
 
-	// #753: fail before the first `.next` write when the volume cannot hold the
-	// staged binaries (and the `.prev` copies); a mid-staging ENOSPC names no sizes.
-	const required = stagingRequirement(slots, binaries, deps.platform);
-	const available = deps.freeSpace(binDir);
-	if (available === null) {
-		deps.io.log(
-			`warning: could not read the free space on the volume holding ${binDir}; staging ${required} bytes without the space check.`,
-		);
-	} else if (available < required) {
-		return fail(insufficientSpaceMessage(binDir, required, available, deps.platform));
+	let checked: Result<void, string>;
+	try {
+		checked = await preflight(deps, paths, nextPath(paths.execPath));
+	} catch (error) {
+		checked = err(`preflight of the new binary could not run: ${errorMessage(error)}`);
 	}
-
-	const staged = await stageAndPreflight(deps, paths, slots, binaries);
-	if (!staged.ok) {
+	if (!checked.ok) {
 		removeStaged(slots);
-		return fail(`${staged.error}\nThe installed binaries and the running service are unchanged.`);
+		return fail(`${checked.error}\nThe installed binaries and the running service are unchanged.`);
 	}
 	deps.io.log("Preflight passed against a copy of the database.");
 
@@ -1501,22 +1580,50 @@ async function runUpgradeSteps(
 	return 1;
 }
 
-/** Stages the verified binaries and preflights the staged `bound`; never throws. */
-async function stageAndPreflight(
+/** Owns release scratch files until staging finishes, including every early return. */
+async function resolveAndStageBinaries(
 	deps: ServiceUpgradeDeps,
+	args: ServiceUpgradeArgs,
 	paths: ServicePaths,
-	slots: readonly UpgradeSlot[],
-	binaries: readonly Uint8Array[],
-): Promise<Result<void, string>> {
+	target: ReleaseTarget | null,
+	report: UpgradeReport,
+): Promise<Result<ResolvedBinaries, string>> {
+	let scratchDir: string | null = null;
+	let staging: readonly UpgradeSlot[] | null = null;
 	try {
-		await stage(deps, slots, binaries);
+		if (args.local === undefined) {
+			scratchDir = mkdtempSync(join(deps.downloadScratchRoot, "bound-upgrade-download-"));
+		}
+		try {
+			const resolved = await resolveBinaries(deps, args, paths, target, scratchDir);
+			if (!resolved.ok) return resolved;
+			const { slots, binaries, skipped } = resolved.value;
+			report.skipped.push(...skipped);
+
+			// #753: fail before the first `.next` write when the volume cannot hold the
+			// staged binaries and rollback copies. Any scratch on this volume is already allocated.
+			const binDir = dirname(paths.execPath);
+			const required = stagingRequirement(slots, binaries, deps.platform);
+			const available = deps.freeSpace(binDir);
+			if (available === null) {
+				deps.io.log(
+					`warning: could not read the free space on the volume holding ${binDir}; staging ${required} bytes without the space check.`,
+				);
+			} else if (available < required) {
+				return err(insufficientSpaceMessage(binDir, required, available, deps.platform));
+			}
+
+			staging = slots;
+			await stage(deps, slots, binaries);
+			return resolved;
+		} finally {
+			if (scratchDir !== null) rmSync(scratchDir, { recursive: true, force: true });
+		}
 	} catch (error) {
-		return err(`staging the new binaries failed: ${errorMessage(error)}`);
-	}
-	try {
-		return await preflight(deps, paths, nextPath(paths.execPath));
-	} catch (error) {
-		return err(`preflight of the new binary could not run: ${errorMessage(error)}`);
+		if (staging !== null) removeStaged(staging);
+		return err(
+			`preparing the new binaries failed: ${errorMessage(error)}\nThe installed binaries and the running service are unchanged.`,
+		);
 	}
 }
 

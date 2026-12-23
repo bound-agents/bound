@@ -179,12 +179,14 @@ The upgrade runs these steps in order and stops at the first failure:
 
 1. Resolve the release through the GitHub API and pick the asset for this host: `darwin-arm64`,
    `linux-amd64`, `linux-arm64`, or `windows-x64`.
-2. Download the binaries and verify every digest against `SHA256SUMS` before anything is written.
+2. Download the binaries into private scratch files in the system temporary directory and verify
+   every digest against `SHA256SUMS`. The temporary volume needs room for the downloads. Bound
+   removes the scratch files after staging or if the upgrade fails.
 3. Check that the volume holding the binaries has room for the new binaries and, on macOS and
    Linux, a `.prev` copy of each installed binary (on Windows the installed binary is renamed
-   to `.prev`, which takes no extra space). When it doesn't, the upgrade stops before writing
-   anything and names the volume, the bytes it needs, and the bytes available. A rollout that
-   stops here halts with the same message.
+   to `.prev`, which takes no extra space). If it doesn't, the upgrade stops before staging
+   and names the volume, the bytes it needs, and the bytes available. A rollout that stops here
+   halts with the same message.
 4. Check the new binary against a copy of the live database, so a release that cannot start on
    this database fails before the service is touched.
 5. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.

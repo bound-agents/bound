@@ -223,6 +223,7 @@ function deps(overrides: Partial<ServiceUpgradeDeps> = {}): Partial<ServiceUpgra
 		main: "/$bunfs/root/bound",
 		io,
 		fetch: fakeFetch(),
+		downloadScratchRoot: root,
 		runPreflight: inProcessPreflight,
 		restart: respawningRestart(),
 		kill: kill(),
@@ -506,6 +507,94 @@ describe("runServiceUpgrade release verification", () => {
 		expect(errors.pop()).toContain(`reading the bound-${TARGET} download failed`);
 		expect(stagedFiles()).toEqual([]);
 		expect(read(execPath)).toBe("old-bound");
+	});
+
+	it("removes partial and previously verified scratch files when a download aborts", async () => {
+		writeFileSync(join(binDir, "boundctl"), "old-boundctl");
+		const inner = fakeFetch();
+		const abort = new AbortController();
+		const chunk = new TextEncoder().encode("partial");
+		let observedFiles: { size: number; mode: number }[] = [];
+		let scratchMode: number | undefined;
+		let scratch: string | undefined;
+		const fetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			if (!url.endsWith(`boundctl-${TARGET}`)) return inner(url, init);
+			let sent = false;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						pull(controller) {
+							if (!sent) {
+								sent = true;
+								controller.enqueue(chunk);
+								return;
+							}
+							const name = readdirSync(root).find((entry) =>
+								entry.startsWith("bound-upgrade-download-"),
+							);
+							if (name !== undefined) {
+								scratch = join(root, name);
+								scratchMode = statSync(scratch).mode;
+								observedFiles = readdirSync(scratch).map((file) =>
+									statSync(join(root, name, file)),
+								);
+							}
+							abort.abort();
+							controller.error(abort.signal.reason);
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+			);
+		};
+		expect(await runServiceUpgrade(args(), deps({ fetch }))).toBe(1);
+		expect(errors.join("\n")).toContain(`reading the boundctl-${TARGET} download failed`);
+		expect(abort.signal.aborted).toBe(true);
+		expect(observedFiles.map(({ size }) => size).sort((a, b) => a - b)).toEqual([
+			chunk.length,
+			"new-bound".length,
+		]);
+		if (POSIX) {
+			expect((scratchMode ?? -1) & 0o077).toBe(0);
+			for (const { mode } of observedFiles) expect(mode & 0o077).toBe(0);
+		}
+		expect(scratch).toBeDefined();
+		expect(existsSync(scratch as string)).toBe(false);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(preflightCalls).toEqual([]);
+		expect(restarts).toBe(0);
+	});
+
+	it("enforces the byte limit on the body even without Content-Length and cancels the stream", async () => {
+		const inner = fakeFetch();
+		let cancelled = false;
+		let sent = 0;
+		const fetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			if (!url.endsWith(`bound-${TARGET}`)) return inner(url, init);
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						pull(controller) {
+							if (sent++ === 2) controller.close();
+							else controller.enqueue(new Uint8Array(4));
+						},
+						cancel() {
+							cancelled = true;
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+			);
+		};
+		expect(await runServiceUpgrade(args(), deps({ fetch, maxAssetBytes: 7 }))).toBe(1);
+		expect(errors.join("\n")).toContain("exceeds the 7-byte limit");
+		expect(cancelled).toBe(true);
+		expect(readdirSync(root).some((name) => name.startsWith("bound-upgrade-download-"))).toBe(
+			false,
+		);
+		expect(stagedFiles()).toEqual([]);
+		expect(restarts).toBe(0);
 	});
 
 	it("upgrades from an explicit URL template source and verifies ML-DSA-87 SHA256SUMS signature", async () => {
@@ -1489,7 +1578,7 @@ describe("runServiceUpgrade writability probe off Windows", () => {
 });
 
 describe("runServiceUpgrade free-space check (#753)", () => {
-	it("halts before any write when the volume cannot hold the new binaries and .prev copies", async () => {
+	it("cleans scratch and halts before staging when the volume cannot hold the new binaries and .prev copies", async () => {
 		const probed: string[] = [];
 		// new-bound (9 bytes staged) + old-bound (9 bytes copied to .prev) = 18.
 		const code = await runServiceUpgrade(
@@ -1510,13 +1599,22 @@ describe("runServiceUpgrade free-space check (#753)", () => {
 		expect(message).toContain("17 bytes");
 		expect(stagedFiles()).toEqual([]);
 		expect(readdirSync(binDir)).toEqual(["bound"]);
+		expect(readdirSync(root).some((name) => name.startsWith("bound-upgrade-download-"))).toBe(
+			false,
+		);
 		expect(read(execPath)).toBe("old-bound");
 		expect(preflightCalls).toEqual([]);
 		expect(restarts).toBe(0);
 	});
 
-	it("passes when the space exactly covers the requirement", async () => {
-		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => 18 }))).toBe(0);
+	it("passes when the space exactly covers the requirement and cleans scratch before preflight", async () => {
+		const runPreflight: ServiceUpgradeDeps["runPreflight"] = async (argv, cwd) => {
+			expect(readdirSync(root).some((name) => name.startsWith("bound-upgrade-download-"))).toBe(
+				false,
+			);
+			return inProcessPreflight(argv, cwd);
+		};
+		expect(await runServiceUpgrade(args(), deps({ freeSpace: () => 18, runPreflight }))).toBe(0);
 		expect(read(execPath)).toBe("new-bound");
 	});
 
