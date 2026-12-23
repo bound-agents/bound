@@ -64,7 +64,20 @@ export function QueryResultRecords({
 					{notice}
 				</Text>
 			))}
-			{total === 0 ? <Text dimColor>no rows</Text> : null}
+			{view.rawText !== undefined ? (
+				view.rawText.length === 0 ? (
+					<Text dimColor>No stored text remains.</Text>
+				) : (
+					valueRows(view.rawText, width).map((line, i) => (
+						// biome-ignore lint/suspicious/noArrayIndexKey: wrapped rows are positional
+						<Text key={i} wrap="truncate">
+							{line || " "}
+						</Text>
+					))
+				)
+			) : total === 0 ? (
+				<Text dimColor>no rows</Text>
+			) : null}
 			{view.rows
 				.map((row, r) => ({ row, r, id: `row-${r + 1}` }))
 				.map(({ row, r, id }) => (

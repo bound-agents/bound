@@ -82,7 +82,9 @@ In the inspector, `↑`/`↓` or `j`/`k` move and scroll, `PgUp`/`PgDn` page, `g
 
 ### Query results
 
-The transcript shows a `query` result as a short table with long values cut to one line. Clicking the result opens it in a pane that lists each row as a record: every column's name, its type, and the complete value, multiline text included. Numbers, text, and `NULL` are labeled and colored differently, so the number `7` and the text `"7"` stay distinct, and an empty string shows as `""`. The pane reads the stored result; it does not run the SQL again. When the `query` tool stopped at its 1,000-row limit, or a size cap shortened the stored output, the pane says so above the rows. Results stored before this feature, or shortened by a size cap, show their values without types.
+The transcript shows a `query` result as a short table with long values cut to one line. Clicking the result opens it in a pane that lists each row as a record: every column's name, its type, and the complete value, multiline text included. Numbers, text, and `NULL` are labeled and colored differently, so the number `7` and the text `"7"` stay distinct, and an empty string shows as `""`. The pane reads the stored result; it does not run the SQL again.
+
+The pane reports when the query hit its row limit or a size cap shortened the output. If the stored text is missing, the pane marks it unavailable. If the text no longer matches its type information, the pane warns and shows what remains without type labels, even when it can't reconstruct a table.
 
 ### Copy and search
 

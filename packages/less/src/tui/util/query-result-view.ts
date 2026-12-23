@@ -36,6 +36,8 @@ export interface QueryResultView {
 	typed: boolean;
 	/** Limits and fallbacks the operator must see (row cap, byte caps, untyped values). */
 	notices: string[];
+	/** Original untyped text when there is no table to display. */
+	rawText?: string;
 }
 
 const ONE_MB_MARKER_RE = /\n\[output truncated at 1MB\]\n?$/;
@@ -70,13 +72,16 @@ export function buildQueryResultView(
 		);
 		text = text.replace(MIDDLE_CUT_RE, "");
 	}
+	const table = parseQueryTable(text.replace(/\n+$/, "").split("\n"));
+	// Leave ordinary non-tabular results (e.g. query errors) to MessageBlock.
+	// A framed or capped result still needs its warnings if no table survives.
+	if (!table && !meta && notices.length === 0) return null;
 	notices.push(
 		meta
 			? "Values are untyped: the stored text no longer matches its type information."
 			: "Values are untyped: this result was stored without type information.",
 	);
-	const table = parseQueryTable(text.replace(/\n+$/, "").split("\n"));
-	if (!table) return null;
+	if (!table) return { columns: [], rows: [], typed: false, notices, rawText: text };
 	return {
 		columns: table.columns,
 		rows: table.rows.map((row) =>
