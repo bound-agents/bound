@@ -182,8 +182,14 @@ describe("release workflow contract", () => {
 		expect(unkernel.run).toContain('dist/unkernel-sandbox-probe"');
 		expect(unkernel.run).toContain("SYSTEMROOT=");
 		expect(step(build, "Assert build outputs exist").run).toContain(
-			"expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe)",
+			"expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe query-worker-probe)",
 		);
+
+		const queryWorker = step(build, "Smoke-test compiled query worker");
+		expect(queryWorker.if).toBeUndefined();
+		expect(queryWorker.run).toContain("dist/query-worker-probe.exe");
+		expect(queryWorker.run).toContain('dist/query-worker-probe"');
+		expect(queryWorker.run).toContain("SYSTEMROOT=");
 
 		const oracle = step(build, "Windows AppContainer lowbox oracle");
 		expect(oracle.if).toBe("runner.os == 'Windows'");
@@ -197,7 +203,7 @@ describe("release workflow contract", () => {
 
 		const names = build.steps.map((s) => s.name);
 		const rename = names.indexOf("Rename binaries for release");
-		for (const probe of [mxc, treeSitter, unkernel, oracle, version]) {
+		for (const probe of [mxc, treeSitter, unkernel, queryWorker, oracle, version]) {
 			expect(names.indexOf(probe.name)).toBeLessThan(rename);
 		}
 	});

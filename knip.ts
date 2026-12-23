@@ -43,7 +43,8 @@ const config: KnipConfig = {
 			],
 		},
 		"packages/agent": {
-			entry: ["scripts/**/*.ts"],
+			// query-worker.ts is a Worker entry loaded by specifier string (query-pool.ts).
+			entry: ["scripts/**/*.ts", "src/tools/query-worker.ts"],
 			project: ["src/**/*.ts", "scripts/**/*.ts"],
 		},
 		"packages/shared": {

@@ -1,0 +1,111 @@
+/**
+ * Query worker probe for compiled-binary smoke tests (#713). Compiled with
+ * `bun build --compile` and the query worker as an extra entrypoint (exactly
+ * as `dist/bound` is), it proves the binary loads `query-worker` from its
+ * embedded filesystem with NO node_modules on disk, and that the pool behaves
+ * there as it does from source:
+ *
+ * 1. a read on a file-backed WAL database returns TSV plus the typed sidecar;
+ * 2. a write is rejected and leaves the database unchanged;
+ * 3. the main thread's timers keep firing while a multi-second scan runs;
+ * 4. a statement over budget returns the budget error, the worker is
+ *    replaced, and the next statement runs on the fresh worker.
+ *
+ * Exit 0 = worker path works; non-zero = a load, enforcement, latency, or
+ * replacement failure. This file is NOT a test and NOT imported by the product.
+ */
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { QueryWorkerPool, queryWorkerSpecifier } from "../packages/agent/src/tools/query-pool";
+
+function assert(condition: unknown, message: string): asserts condition {
+	if (!condition) throw new Error(message);
+}
+
+/** Seconds of work inside one aggregate step (no return to JS until done). */
+const LONG_SCAN =
+	"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 30000000) SELECT count(*) AS n FROM c";
+/** Several times the probe's 2s budget on any runner; finite so its worker drains. */
+const OVER_BUDGET =
+	"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 80000000) SELECT count(*) AS n FROM c";
+
+async function main(): Promise<void> {
+	console.log("Bun.main:", Bun.main);
+	console.log("worker specifier:", queryWorkerSpecifier());
+	const dir = mkdtempSync(join(tmpdir(), "query-worker-probe-"));
+	const filename = join(dir, "probe.db");
+	const db = new Database(filename);
+	db.exec("PRAGMA journal_mode = WAL");
+	db.exec("CREATE TABLE t (a INTEGER NOT NULL, b TEXT)");
+	db.exec("INSERT INTO t (a, b) VALUES (1, 'one'), (2, NULL)");
+	const replaced: string[] = [];
+	const pool = new QueryWorkerPool({
+		size: 2,
+		budgetMs: 2_000,
+		onReplace: (reason) => replaced.push(reason),
+	});
+	const source = { kind: "file" as const, filename };
+	try {
+		// 1. Read through the bundled worker.
+		const read = await pool.run(source, "SELECT a, b FROM t ORDER BY a");
+		assert(read.content === "a\tb\n1\tone\n2\t\n", `unexpected read: ${JSON.stringify(read)}`);
+		assert(read.metadata?.query_result, "read lost the typed sidecar");
+		console.log("read through bundled worker: OK");
+
+		// 2. Read-only enforcement in the worker.
+		const write = await pool.run(source, "DELETE FROM t RETURNING a");
+		assert(
+			write.content === "Error: statement is not read-only",
+			`write not rejected: ${write.content}`,
+		);
+		const count = db.query("SELECT count(*) AS n FROM t").get() as { n: number };
+		assert(count.n === 2, "rejected write mutated the database");
+		console.log("read-only enforcement: OK");
+
+		// 3. Timer latency while a long scan runs on a worker.
+		let last = performance.now();
+		let maxLag = 0;
+		const tick = setInterval(() => {
+			const now = performance.now();
+			maxLag = Math.max(maxLag, now - last - 20);
+			last = now;
+		}, 20);
+		const started = performance.now();
+		const scanPool = new QueryWorkerPool({ size: 1, budgetMs: 120_000 });
+		const scan = await scanPool.run(source, LONG_SCAN);
+		scanPool.close();
+		const scanMs = performance.now() - started;
+		clearInterval(tick);
+		assert(scan.content === "n\n30000000\n", `long scan failed: ${scan.content}`);
+		console.log(`long scan ${Math.round(scanMs)}ms, worst timer lag ${Math.round(maxLag)}ms`);
+		assert(scanMs > 500, "long scan finished too fast to prove anything");
+		assert(maxLag < Math.max(250, scanMs / 4), "main-thread timers stalled during the scan");
+		console.log("timer latency during long scan: OK");
+
+		// 4. Over budget: budget error, worker replaced, next statement served.
+		const over = await pool.run(source, OVER_BUDGET);
+		assert(
+			over.content.startsWith("Error: query cancelled after exceeding the 2s wall-clock budget"),
+			`expected budget error, got: ${over.content.slice(0, 200)}`,
+		);
+		assert(replaced.includes("budget"), "over-budget worker was not replaced");
+		const after = await pool.run(source, "SELECT count(*) AS n FROM t");
+		assert(after.content === "n\n2\n", `post-replacement read failed: ${after.content}`);
+		console.log("over-budget replacement: OK");
+	} finally {
+		pool.close();
+		db.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+	console.log("query worker ran from the compiled binary (bundled query-worker entry)");
+}
+
+main().then(
+	() => process.exit(0),
+	(err) => {
+		console.error("query-worker-probe FAILED:", err instanceof Error ? err.message : String(err));
+		process.exit(1);
+	},
+);

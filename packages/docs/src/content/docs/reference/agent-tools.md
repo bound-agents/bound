@@ -18,7 +18,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `task` | Creates and manages deferred, recurring, and event-driven scheduled work. `workspace` (`name` or `name@host`) binds the task's thread to a headless `boundless --workspace` session; see [Serve unattended threads from a workspace](/bound/interfaces/boundless/#serve-unattended-threads-from-a-workspace). |
 | `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
 | `model_hint` | Changes the model selection for the current task. |
-| `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. |
+| `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. Each statement runs off the daemon's main thread and is cancelled after 30 seconds. |
 | `purge` | Marks distracting or unnecessary messages for context substitution. |
 | `advisory` | Creates and manages operational advisories. |
 | `notify` | Sends a message to another thread owned by the same user and triggers a reply there. Waits for that reply by default; `background: true` returns as soon as the message is queued. |

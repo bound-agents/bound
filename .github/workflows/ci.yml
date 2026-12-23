@@ -262,6 +262,24 @@ jobs:
         shell: powershell
         run: .\scripts\__tests__\windows-installer.test.ps1
 
+      # #713: the query tool runs read-only SQL on a Worker whose entry must be
+      # bundled into the compiled binary. Compile the probe with the worker as an
+      # extra entrypoint (as dist/bound is) and run it from an empty dir with a
+      # bare environment: read, read-only enforcement, timer latency during a
+      # long scan, and replacement of an over-budget worker.
+      - name: Smoke-test compiled query worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run scripts/build-query-worker-probe.ts
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/query-worker-probe.exe"
+          else
+            env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/query-worker-probe"
+          fi
+
       - name: Unit tests
         # Step-level (not job-level) timeout: a wedged test fails THIS step
         # without cancelling the job, so the summary + upload steps below

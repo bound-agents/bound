@@ -204,7 +204,7 @@ jobs:
           set -euo pipefail
           ext=""
           [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
-          expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe)
+          expected=(bound boundctl boundless tree-sitter-native-probe unkernel-sandbox-probe query-worker-probe)
           if [ "$RUNNER_OS" = "Windows" ]; then
             expected+=(bound-lowbox bound-service)
           else
@@ -245,6 +245,18 @@ jobs:
             env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe.exe"
           else
             env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/unkernel-sandbox-probe"
+          fi
+
+      # #713: the query tool's Worker entry must load from the binary's embedded
+      # filesystem. The probe is compiled with the same extra entrypoint as bound.
+      - name: Smoke-test compiled query worker
+        run: |
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/query-worker-probe.exe"
+          else
+            env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/query-worker-probe"
           fi
 
       # Windows needs SYSTEMROOT/WINDIR for Winsock and crypto initialization,
