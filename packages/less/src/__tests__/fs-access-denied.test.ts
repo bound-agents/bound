@@ -12,7 +12,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAstQueryTool, createFindSymbolTool } from "../tools/code-intel";
@@ -124,6 +124,20 @@ describe.skipIf(!canDeny)("access-denied reporting (POSIX permission bits)", () 
 		expect(text).not.toContain("no such file");
 	});
 
+	it("boundless_read keeps readable files in a batch beside denied and missing ones (#742)", async () => {
+		lock(join(dir, "secret.log"));
+		const result = await readTool(
+			{ paths: ["open/a.log", "secret.log", "nope.log"] },
+			new AbortController().signal,
+			dir,
+		);
+		expect(result.isError).toBeUndefined();
+		const text = result.content[1]?.text ?? "";
+		expect(text).toContain("needle open");
+		expect(text).toContain("access denied: secret.log");
+		expect(text).toContain("Error: ENOENT: no such file or directory: nope.log");
+	});
+
 	it("boundless_search fails a denied-only root as access denied", async () => {
 		lock(join(dir, "logs"));
 		const result = await createSearchTool("h")(
@@ -151,6 +165,31 @@ describe.skipIf(!canDeny)("access-denied reporting (POSIX permission bits)", () 
 		expect(text).toContain("Note: skipped 2 unreadable entries (access denied): logs, secret.log");
 	});
 
+	it("boundless_search fails a denied file root as access denied, not an empty search (#742)", async () => {
+		lock(join(dir, "secret.log"));
+		const result = await createSearchTool("h")(
+			{ pattern: "needle", path: "secret.log" },
+			new AbortController().signal,
+			dir,
+		);
+		expect(result.isError).toBe(true);
+		expect(result.content[1]?.text).toBe("Error: access denied: secret.log");
+	});
+
+	it("boundless_search keeps matches beside a denied file root (#742)", async () => {
+		lock(join(dir, "secret.log"));
+		const result = await createSearchTool("h")(
+			{ pattern: "needle", paths: ["open", "secret.log", "nope"] },
+			new AbortController().signal,
+			dir,
+		);
+		expect(result.isError).toBeUndefined();
+		const text = result.content[1]?.text ?? "";
+		expect(text).toContain("open/a.log:1:");
+		expect(text).toContain("Note: access denied: secret.log");
+		expect(text).toContain("Note: path not found: nope");
+	});
+
 	for (const [name, make, args] of [
 		["boundless_find_symbol", createFindSymbolTool, { symbol: "needle" }],
 		["boundless_ast_query", createAstQueryTool, { query: "functions" }],
@@ -161,6 +200,18 @@ describe.skipIf(!canDeny)("access-denied reporting (POSIX permission bits)", () 
 			expect(result.isError).toBe(true);
 			const text = result.content[1]?.text ?? "";
 			expect(text).toBe("Error: access denied: logs");
+		});
+
+		it(`${name} fails a denied file root as access denied (#742)`, async () => {
+			writeFileSync(join(dir, "locked.ts"), "function needle() {}\n");
+			lock(join(dir, "locked.ts"));
+			const result = await make("h")(
+				{ ...args, path: "locked.ts" },
+				new AbortController().signal,
+				dir,
+			);
+			expect(result.isError).toBe(true);
+			expect(result.content[1]?.text).toBe("Error: access denied: locked.ts");
 		});
 
 		it(`${name} keeps matches and notes denied entries in a mixed walk (#742)`, async () => {
@@ -301,16 +352,18 @@ async function withoutBackupPrivilege(run: () => Promise<void>): Promise<void> {
 }
 
 it.skipIf(process.platform !== "win32")(
-	"code-intel distinguishes NTFS denial, absence, and readable matches (#742)",
+	"file tools distinguish NTFS denial, absence, and readable matches (#742)",
 	() =>
 		withoutBackupPrivilege(async () => {
 			const dir = join(tmpdir(), `boundless-ntfs-${randomBytes(4).toString("hex")}`);
 			const denied = join(dir, "locked");
+			const deniedFile = join(dir, "secret.ts");
 			const readable = join(dir, "src");
-			// On a directory RD is List Directory. Deny only that right, on this fixture only.
-			// Do not grant access or modify the DACL on any real workspace or profile path.
-			const acl = (...args: string[]) =>
-				spawnSync("icacls.exe", [denied, ...args], {
+			// RD is List Directory on a directory and Read Data on a file. Deny only that right,
+			// on these fixtures only. Do not grant access or modify the DACL on any real
+			// workspace or profile path.
+			const acl = (target: string, ...args: string[]) =>
+				spawnSync("icacls.exe", [target, ...args], {
 					encoding: "utf8",
 					windowsHide: true,
 				});
@@ -319,32 +372,59 @@ it.skipIf(process.platform !== "win32")(
 				mkdirSync(readable);
 				writeFileSync(join(readable, "a.ts"), "function needle() {}\n");
 				writeFileSync(join(denied, "hidden.ts"), "function needle() {}\n");
-				const lock = acl("/deny", "*S-1-1-0:(RD)");
-				expect(lock.status, `${lock.stdout}\n${lock.stderr}`).toBe(0);
-				// Verify the fixture through the same OS call the code-intel walker uses.
+				writeFileSync(deniedFile, "function needle() {}\n");
+				for (const target of [denied, deniedFile]) {
+					const lock = acl(target, "/deny", "*S-1-1-0:(RD)");
+					expect(lock.status, `${lock.stdout}\n${lock.stderr}`).toBe(0);
+				}
+				// Verify the fixtures through the same OS calls the tools use.
 				expect(() => readdirSync(denied, { withFileTypes: true })).toThrow(/\b(?:EACCES|EPERM)\b/);
+				expect(() => readFileSync(deniedFile)).toThrow(/\b(?:EACCES|EPERM)\b/);
 				const signal = new AbortController().signal;
-				for (const [make, args] of [
-					[createFindSymbolTool, { symbol: "needle" }],
-					[createAstQueryTool, { query: "functions" }],
+
+				const read = await readTool({ file_path: "secret.ts" }, signal, dir);
+				expect(read.isError).toBe(true);
+				const readText = read.content[1]?.text ?? "";
+				expect(readText).toContain("access denied: secret.ts");
+				expect(readText).not.toContain("no such file");
+				const readMissing = await readTool({ file_path: "nope.ts" }, signal, dir);
+				expect(readMissing.content[1]?.text).toBe(
+					"Error: ENOENT: no such file or directory: nope.ts",
+				);
+				const readMixed = await readTool({ paths: ["src/a.ts", "secret.ts"] }, signal, dir);
+				expect(readMixed.isError).toBeUndefined();
+				const readMixedText = readMixed.content[1]?.text ?? "";
+				expect(readMixedText).toContain("function needle");
+				expect(readMixedText).toContain("access denied: secret.ts");
+
+				for (const [make, args, hit] of [
+					[createSearchTool, { pattern: "needle" }, "src/a.ts:1:"],
+					[createFindSymbolTool, { symbol: "needle" }, "src/a.ts:1:"],
+					[createAstQueryTool, { query: "functions" }, "src/a.ts:1:"],
 				] as const) {
 					const run = make("h");
 					const locked = await run({ ...args, path: "locked" }, signal, dir);
 					expect(locked.isError).toBe(true);
 					expect(locked.content[1]?.text).toBe("Error: access denied: locked");
+					const lockedFile = await run({ ...args, path: "secret.ts" }, signal, dir);
+					expect(lockedFile.isError).toBe(true);
+					expect(lockedFile.content[1]?.text).toBe("Error: access denied: secret.ts");
 					const missing = await run({ ...args, path: "nope" }, signal, dir);
 					expect(missing.isError).toBe(true);
 					expect(missing.content[1]?.text).toBe("Error: path not found: nope");
 					const mixed = await run({ ...args, paths: [".", "nope"] }, signal, dir);
 					expect(mixed.isError).toBeUndefined();
 					const text = mixed.content[1]?.text ?? "";
-					expect(text).toContain("src/a.ts:1:");
-					expect(text).toContain("Note: skipped 1 unreadable entry (access denied): locked");
+					expect(text).toContain(hit);
+					expect(text).toContain(
+						"Note: skipped 2 unreadable entries (access denied): locked, secret.ts",
+					);
 					expect(text).toContain("Note: path not found: nope");
 					expect(text).not.toContain("hidden.ts");
 				}
 			} finally {
-				acl("/remove:d", "*S-1-1-0");
+				acl(denied, "/remove:d", "*S-1-1-0");
+				acl(deniedFile, "/remove:d", "*S-1-1-0");
 				rmSync(dir, { recursive: true, force: true });
 			}
 		}),

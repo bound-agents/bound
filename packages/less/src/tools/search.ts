@@ -1,4 +1,4 @@
-import { type Dirent, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, type Dirent, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	formatSearchResults,
@@ -56,6 +56,9 @@ export function collectPaths(
 	if (isReadDenied(root, sandbox)) return out;
 	try {
 		if (statSync(root).isFile()) {
+			// #742: a file root the OS refuses is a root failure, like a denied
+			// directory root, not a silent skip that leaves "0 files searched".
+			closeSync(openSync(root, "r"));
 			const rel = toRel(cwd, root);
 			if (shouldSearchPath(rel)) out.push(rel);
 			return out;
