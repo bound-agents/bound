@@ -10,7 +10,7 @@
 		"@ai-sdk/anthropic": "^4.0.125",
 		"@ai-sdk/openai": "^4.0.133",
 		"@ai-sdk/openai-compatible": "^3.0.104",
-		"@aws-sdk/credential-providers": "^3.1180.0",
+		"@aws-sdk/credential-providers": "^3.1194.0",
 		"@bound/shared": "workspace:*",
 		"@opentelemetry/api": "^1.10.0",
 		"ai": "^7.1.6",
