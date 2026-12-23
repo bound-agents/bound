@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import { isPlainClick, onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
 import { floatingPaneContainsCell, floatingPaneRect } from "../util/fullscreen-layout";
+import { formatQueryResultLines } from "../util/query-result-lines";
 import { buildQueryResultView, storedQueryText } from "../util/query-result-view";
 import { displayToolName } from "../util/tool-names";
 import {
@@ -15,7 +16,6 @@ import {
 import { stripGraphicsEscapes } from "../util/transcript-lines";
 import { MessageBlock } from "./MessageBlock";
 import { ModalOverlay } from "./ModalOverlay";
-import { QueryResultRecords } from "./QueryResultRecords";
 import { ScrollRegion } from "./ScrollRegion";
 
 export interface ToolResultInspectorOverlayProps {
@@ -67,12 +67,7 @@ export function renderInspectedResultLines(
 	// stored text and its sidecar, never by rerunning the SQL.
 	if (options.toolName === "query") {
 		const view = buildQueryResultView(storedQueryText(message), message.metadata);
-		if (view) {
-			const out = renderToString(<QueryResultRecords view={view} width={options.columns} />, {
-				columns: options.columns,
-			});
-			return stripGraphicsEscapes(out).split("\n");
-		}
+		if (view) return formatQueryResultLines(view, options.columns);
 	}
 	const out = renderToString(
 		<MessageBlock

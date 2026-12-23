@@ -52,3 +52,5 @@ Live-inference harnesses under `packages/agent/scripts/` share the hermetic in-m
 
 - [`../packages/agent/scripts/agent-harness/README.md`](../packages/agent/scripts/agent-harness/README.md) — multi-turn wire capture, prompt-cache marker/byte-diff inspection (`cache`), and progressive-fidelity truncation analysis (`fidelity`), with a mandatory `--budget` ceiling.
 - [`../packages/agent/scripts/persona-lab/README.md`](../packages/agent/scripts/persona-lab/README.md) — side-by-side multi-model persona evaluation against deterministic seed transcripts.
+
+The [Boundless query inspector benchmark](design/query-pane-benchmark.md) measures pane-open and scrolling costs for synthetic stored results, including the 1,000-row cap.

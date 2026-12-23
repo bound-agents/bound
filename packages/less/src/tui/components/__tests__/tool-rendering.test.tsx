@@ -318,6 +318,58 @@ describe("query results in the inspector pane (#666)", () => {
 		expect(lines.map((l) => l.trim()).join("")).toContain(value);
 	});
 
+	it("keeps every wide grapheme and blank line when a value crosses the pane width", () => {
+		const value = "東🧑🏽‍💻".repeat(20);
+		const lines = paneLines(typed(["v"], [[`${value}\n\nend`]]), 24);
+		expect(
+			lines
+				.slice(2, -2)
+				.map((line) => line.slice(2))
+				.join(""),
+		).toBe(value);
+		expect(lines.at(-2)?.trim()).toBe("");
+		expect(lines.at(-1)).toBe("  end");
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(24);
+	});
+
+	it("keeps the type label visible when a long column name is clipped", () => {
+		const lines = paneLines(typed(["long column name".repeat(10)], [[42]]), 24);
+		expect(lines[1]).toEndWith(" · number");
+		expect(lines[2]).toBe("  42");
+	});
+
+	it("scrolls to the complete typed value at the 1,000-row cap", async () => {
+		const message = typed(
+			["n", "v"],
+			Array.from({ length: 1000 }, (_, i) => [i, `first-${i}\nlast-${i}`]),
+			1000,
+		);
+		const { lastFrame, stdin, unmount } = render(
+			<ToolResultInspectorOverlay
+				message={message}
+				target={{ kind: "truncated", text: message.content }}
+				toolName="query"
+				width={80}
+				height={20}
+				onClose={() => {}}
+				loadOffload={async () => ({ status: "missing", reason: "unused" })}
+			/>,
+		);
+		try {
+			await expectFrame(lastFrame, "1,000-row limit");
+			stdin.write("G");
+			await expectFrame(lastFrame, "last-999");
+			const end = plain(lastFrame());
+			for (const text of ["row 1000 of 1000", "n · number", "v · text", "first-999"]) {
+				expect(end).toContain(text);
+			}
+			stdin.write("g");
+			await expectFrame(lastFrame, "1,000-row limit");
+		} finally {
+			unmount();
+		}
+	});
+
 	it("keeps the tool's own limits visible", () => {
 		const capped = paneLines(typed(["x"], [[1]], 1000)).join("\n");
 		expect(capped).toContain("stopped at its 1,000-row limit");
