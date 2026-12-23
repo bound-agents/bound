@@ -318,17 +318,54 @@ describe("skills routes", () => {
 			expect((await res.json()).error).toContain("must contain SKILL.md");
 		});
 
-		it("400s a zip whose contents exceed the 16 MiB SKILL_LIMITS budget", async () => {
-			const big = new Uint8Array(16 * 1024 * 1024 + 1).fill(97);
+		it("rejects a zip bomb from the aggregate size before inflating any entry", async () => {
 			const zipped = zipSync({
 				"SKILL.md": new TextEncoder().encode(skillMd("huge", "x")),
-				"big.txt": big,
+				"a.txt": new Uint8Array(8 * 1024 * 1024).fill(97),
+				"b.txt": new Uint8Array(8 * 1024 * 1024).fill(98),
 			});
-			const file = new File([zipped], "skill.zip", { type: "application/zip" });
-			const res = await multipart(app, file);
+			expect(zipped.length).toBeLessThan(64 * 1024);
+			const view = new DataView(zipped.buffer, zipped.byteOffset, zipped.byteLength);
+			const firstPayload = 30 + view.getUint16(26, true) + view.getUint16(28, true);
+			zipped[firstPayload] = 7; // Invalid DEFLATE block type; inflation must not reach this.
+			const res = await multipart(app, new File([zipped], "skill.zip"));
 			expect(res.status).toBe(400);
 			expect((await res.json()).error).toContain("exceed 16 MiB");
 		});
+
+		it("rejects a stored entry whose compressed and uncompressed sizes differ", async () => {
+			const zipped = zipSync(
+				{
+					"SKILL.md": new TextEncoder().encode(skillMd("stored", "x")),
+				},
+				{ level: 0 },
+			);
+			const view = new DataView(zipped.buffer, zipped.byteOffset, zipped.byteLength);
+			const central = view.getUint32(zipped.length - 22 + 16, true);
+			view.setUint32(central + 24, 1, true);
+			view.setUint32(22, 1, true);
+			const res = await multipart(app, new File([zipped], "skill.zip"));
+			expect(res.status).toBe(400);
+			expect((await res.json()).details).toContain("stored entry size");
+		});
+
+		it.each([0, 10, 4097])(
+			"rejects an entry declaring %i bytes when it contains 4096",
+			async (size) => {
+				const zipped = zipSync({
+					"SKILL.md": new TextEncoder().encode(skillMd("mismatch", "x")),
+					"notes.txt": new Uint8Array(4096).fill(97),
+				});
+				const view = new DataView(zipped.buffer, zipped.byteOffset, zipped.byteLength);
+				const first = view.getUint32(zipped.length - 22 + 16, true);
+				const second = first + 46 + view.getUint16(first + 28, true);
+				view.setUint32(second + 24, size, true);
+				view.setUint32(view.getUint32(second + 42, true) + 22, size, true);
+				const res = await multipart(app, new File([zipped], "skill.zip"));
+				expect(res.status).toBe(400);
+				expect((await res.json()).details).toContain("size");
+			},
+		);
 
 		it("accepts a zip above the old 64 KB cap and keeps binary assets as base64", async () => {
 			const binary = new Uint8Array([0xff, 0xfe, 0x00, 0x81]);
@@ -355,7 +392,9 @@ describe("skills routes", () => {
 				"SKILL.md": new TextEncoder().encode(skillMd("many", "x")),
 			};
 			for (let i = 0; i < 512; i++) entries[`f/${i}.txt`] = new TextEncoder().encode("x");
-			const file = new File([zipSync(entries)], "skill.zip", { type: "application/zip" });
+			const zipped = zipSync(entries);
+			zipped[30 + "SKILL.md".length] = 7; // An early inflate would fail before the count check.
+			const file = new File([zipped], "skill.zip", { type: "application/zip" });
 			const res = await multipart(app, file);
 			expect(res.status).toBe(400);
 			expect((await res.json()).error).toContain("more than 512 files");

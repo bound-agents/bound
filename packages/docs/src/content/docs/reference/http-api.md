@@ -134,6 +134,8 @@ Skill authoring limits:
 | `description` | Up to 1,024 characters |
 | Skill files | Up to 512 files and 16 MiB in total (SEP-2640 `SKILL_LIMITS`); `SKILL.md` has no line cap and binary assets are allowed |
 
+For ZIP uploads, put `SKILL.md` at the archive root. Use a single-disk ZIP with stored or deflated files, not ZIP64. Directory entries do not count toward the file limit. Bound rejects archives that exceed either limit before extracting files, and rejects files whose extracted sizes do not match the ZIP metadata.
+
 ## Tasks, advisories, and connectors
 
 | Method and path | Purpose |

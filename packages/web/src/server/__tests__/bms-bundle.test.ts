@@ -78,11 +78,11 @@ describe("readBmsBundleArchive", () => {
 
 	it("never inflates past an entry's declared size", () => {
 		const bytes = zip({ "bomb.txt": "z".repeat(100_000) });
-		// Shrink the declared uncompressed size in the central directory record.
+		// Make both headers agree on a size smaller than the actual output.
 		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-		let cd = bytes.byteLength - 22;
-		while (view.getUint32(cd, true) !== 0x02014b50) cd--;
+		const cd = view.getUint32(bytes.byteLength - 22 + 16, true);
 		view.setUint32(cd + 24, 10, true);
+		view.setUint32(22, 10, true);
 		expect(() => readBmsBundleArchive(bytes)).toThrow("inflates past its declared size");
 	});
 

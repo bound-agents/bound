@@ -22,8 +22,8 @@ import {
 	updateRow,
 } from "@bound/core";
 import type { Skill, SkillFileEntry } from "@bound/shared";
-import { unzipSync } from "fflate";
 import { Hono } from "hono";
+import { openZipArchive } from "../zip-archive";
 
 const MAX_SKILL_DESCRIPTION_LENGTH = 1024;
 
@@ -233,11 +233,12 @@ export function createSkillsRoutes(db: Database) {
 					} else if (file.name.endsWith(".zip")) {
 						// Zip file
 						try {
-							const zipData = new Uint8Array(await file.arrayBuffer());
-							const extracted = unzipSync(zipData);
-
-							// Security: validate paths
-							for (const path of Object.keys(extracted)) {
+							const archive = openZipArchive(new Uint8Array(await file.arrayBuffer()));
+							const entries = [];
+							const paths = new Set<string>();
+							let totalSize = 0;
+							for (const entry of archive.entries()) {
+								const { path } = entry;
 								if (
 									path.includes("../") ||
 									path.startsWith("/") ||
@@ -245,45 +246,31 @@ export function createSkillsRoutes(db: Database) {
 									path.includes("\\")
 								) {
 									return c.json(
+										{ error: "Invalid zip: path traversal detected", details: path },
+										400,
+									);
+								}
+								if (path.endsWith("/")) continue;
+								entries.push(entry);
+								if (entries.length > MAX_SKILL_FILES) {
+									return c.json({ error: `Zip contains more than ${MAX_SKILL_FILES} files` }, 400);
+								}
+								totalSize += entry.size;
+								if (totalSize > MAX_FILE_SIZE_BYTES) {
+									return c.json(
 										{
-											error: "Invalid zip: path traversal detected",
-											details: path,
+											error: `Zip contents exceed ${MAX_FILE_SIZE_BYTES / (1024 * 1024)} MiB limit`,
 										},
 										400,
 									);
 								}
+								if (paths.has(path)) throw new Error(`Duplicate entry: ${path}`);
+								paths.add(path);
 							}
-
-							// Validate SKILL.md exists
-							if (!extracted["SKILL.md"]) {
-								return c.json(
-									{
-										error: "Zip must contain SKILL.md at root",
-									},
-									400,
-								);
+							if (!paths.has("SKILL.md")) {
+								return c.json({ error: "Zip must contain SKILL.md at root" }, 400);
 							}
-
-							// Size validation (SEP-2640 SKILL_LIMITS); directory entries are skipped
-							const entries = Object.entries(extracted).filter(([path]) => !path.endsWith("/"));
-							if (entries.length > MAX_SKILL_FILES) {
-								return c.json({ error: `Zip contains more than ${MAX_SKILL_FILES} files` }, 400);
-							}
-							let totalSize = 0;
-							for (const [, data] of entries) {
-								totalSize += data.length;
-							}
-							if (totalSize > MAX_FILE_SIZE_BYTES) {
-								return c.json(
-									{
-										error: `Zip contents exceed ${MAX_FILE_SIZE_BYTES / (1024 * 1024)} MiB limit`,
-									},
-									400,
-								);
-							}
-
-							// Convert to SkillFileEntry[]; non-UTF-8 entries are binary assets
-							files = entries.map(([path, data]) => toSkillFileEntry(path, data));
+							files = entries.map((entry) => toSkillFileEntry(entry.path, archive.read(entry)));
 						} catch (error) {
 							const message = error instanceof Error ? error.message : "Unknown error";
 							return c.json(

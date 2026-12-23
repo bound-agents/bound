@@ -3,11 +3,10 @@
  * archive (including `.mcpb` desktop-extension bundles, which are zips with a
  * `manifest.json`) unpacked under `/home/user/mcp-servers/<name>/`.
  *
- * The reader parses the ZIP central directory itself so it can reject
- * symlinks and special files by their external attributes and bound every
- * entry's inflated size before decompressing it.
+ * The ZIP reader exposes central-directory metadata so bundles can reject
+ * symlinks and special files and bound inflated sizes before decompression.
  */
-import { inflateRawSync } from "node:zlib";
+import { openZipArchive } from "./zip-archive";
 
 export interface BmsBundleLimits {
 	/** Largest accepted archive, in bytes. */
@@ -62,9 +61,6 @@ export interface BmsBundle {
 	manifestFor(installDir: string): BmsBundleManifestResult;
 }
 
-const EOCD_SIGNATURE = 0x06054b50;
-const CENTRAL_SIGNATURE = 0x02014b50;
-const LOCAL_SIGNATURE = 0x04034b50;
 const UNIX_HOST = 3;
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -94,105 +90,6 @@ function assertSafeEntryPath(path: string): void {
 	}
 }
 
-function findEndOfCentralDirectory(view: DataView): number {
-	const minOffset = Math.max(0, view.byteLength - 22 - 0xffff);
-	for (let offset = view.byteLength - 22; offset >= minOffset; offset--) {
-		if (view.getUint32(offset, true) === EOCD_SIGNATURE) return offset;
-	}
-	throw new BmsBundleError("Not a zip archive (no end-of-central-directory record)");
-}
-
-interface CentralEntry {
-	path: string;
-	method: number;
-	compressedSize: number;
-	size: number;
-	localOffset: number;
-	isDirectory: boolean;
-}
-
-function readCentralDirectory(
-	bytes: Uint8Array,
-	view: DataView,
-	limits: BmsBundleLimits,
-): CentralEntry[] {
-	const eocd = findEndOfCentralDirectory(view);
-	const count = view.getUint16(eocd + 10, true);
-	const cdSize = view.getUint32(eocd + 12, true);
-	const cdOffset = view.getUint32(eocd + 16, true);
-	if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-		throw new BmsBundleError("ZIP64 archives are not supported");
-	}
-	if (count > limits.maxEntries) {
-		throw new BmsBundleError(`Archive has ${count} entries; the limit is ${limits.maxEntries}`);
-	}
-	if (cdOffset + cdSize > eocd) throw new BmsBundleError("Corrupt zip central directory");
-
-	const decoder = new TextDecoder("utf-8", { fatal: false });
-	const entries: CentralEntry[] = [];
-	let offset = cdOffset;
-	for (let i = 0; i < count; i++) {
-		if (offset + 46 > eocd || view.getUint32(offset, true) !== CENTRAL_SIGNATURE) {
-			throw new BmsBundleError("Corrupt zip central directory");
-		}
-		const madeBy = view.getUint16(offset + 4, true);
-		const flags = view.getUint16(offset + 8, true);
-		const method = view.getUint16(offset + 10, true);
-		const compressedSize = view.getUint32(offset + 20, true);
-		const size = view.getUint32(offset + 24, true);
-		const nameLength = view.getUint16(offset + 28, true);
-		const extraLength = view.getUint16(offset + 30, true);
-		const commentLength = view.getUint16(offset + 32, true);
-		const externalAttrs = view.getUint32(offset + 38, true);
-		const localOffset = view.getUint32(offset + 42, true);
-		const path = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLength));
-		offset += 46 + nameLength + extraLength + commentLength;
-
-		if (isFinderJunk(path)) continue;
-		assertSafeEntryPath(path);
-		if (flags & 0x1) throw new BmsBundleError(`Encrypted entries are not supported: ${path}`);
-		const mode = madeBy >> 8 === UNIX_HOST ? (externalAttrs >>> 16) & S_IFMT : 0;
-		if (mode === S_IFLNK) throw new BmsBundleError(`Symlinks are not allowed: ${path}`);
-		if (mode !== 0 && mode !== S_IFREG && mode !== S_IFDIR) {
-			throw new BmsBundleError(`Special files are not allowed: ${path}`);
-		}
-		const isDirectory = path.endsWith("/") || mode === S_IFDIR;
-		if (!isDirectory && method !== 0 && method !== 8) {
-			throw new BmsBundleError(`Unsupported compression method ${method}: ${path}`);
-		}
-		entries.push({ path, method, compressedSize, size, localOffset, isDirectory });
-	}
-	return entries;
-}
-
-function readEntryData(bytes: Uint8Array, view: DataView, entry: CentralEntry): Uint8Array {
-	const at = entry.localOffset;
-	if (at + 30 > bytes.byteLength || view.getUint32(at, true) !== LOCAL_SIGNATURE) {
-		throw new BmsBundleError(`Corrupt local header: ${entry.path}`);
-	}
-	const start = at + 30 + view.getUint16(at + 26, true) + view.getUint16(at + 28, true);
-	const end = start + entry.compressedSize;
-	if (end > bytes.byteLength) throw new BmsBundleError(`Truncated entry: ${entry.path}`);
-	const raw = bytes.subarray(start, end);
-	if (entry.method === 0) {
-		if (entry.compressedSize !== entry.size) {
-			throw new BmsBundleError(`Corrupt stored entry: ${entry.path}`);
-		}
-		return raw.slice();
-	}
-	let inflated: Buffer;
-	try {
-		// The declared size already passed the caps; never inflate beyond it.
-		inflated = inflateRawSync(raw, { maxOutputLength: Math.max(1, entry.size) });
-	} catch {
-		throw new BmsBundleError(`Entry inflates past its declared size or is corrupt: ${entry.path}`);
-	}
-	if (inflated.byteLength !== entry.size) {
-		throw new BmsBundleError(`Entry size mismatch: ${entry.path}`);
-	}
-	return new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
-}
-
 /** Every regular file in `bytes`, validated against `limits`. Directory entries are dropped. */
 export function readBmsBundleArchive(
 	bytes: Uint8Array,
@@ -201,26 +98,49 @@ export function readBmsBundleArchive(
 	if (bytes.byteLength > limits.maxArchiveBytes) {
 		throw new BmsBundleError(`Archive is larger than ${formatMiB(limits.maxArchiveBytes)}`);
 	}
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	const entries = readCentralDirectory(bytes, view, limits);
-
-	let total = 0;
-	const seen = new Set<string>();
-	const files = entries.filter((entry) => !entry.isDirectory);
-	for (const entry of files) {
-		if (entry.size > limits.maxFileBytes) {
-			throw new BmsBundleError(
-				`${entry.path} is larger than the ${formatMiB(limits.maxFileBytes)} per-file limit`,
-			);
+	try {
+		const archive = openZipArchive(bytes, (count) => {
+			if (count > limits.maxEntries) {
+				throw new BmsBundleError(`Archive has ${count} entries; the limit is ${limits.maxEntries}`);
+			}
+		});
+		let total = 0;
+		const seen = new Set<string>();
+		const files = [];
+		for (const entry of archive.entries()) {
+			const { path, madeBy, flags, method, externalAttrs, size } = entry;
+			if (isFinderJunk(path)) continue;
+			assertSafeEntryPath(path);
+			if (flags & 1) throw new BmsBundleError(`Encrypted entries are not supported: ${path}`);
+			const mode = madeBy >> 8 === UNIX_HOST ? (externalAttrs >>> 16) & S_IFMT : 0;
+			if (mode === S_IFLNK) throw new BmsBundleError(`Symlinks are not allowed: ${path}`);
+			if (mode !== 0 && mode !== S_IFREG && mode !== S_IFDIR) {
+				throw new BmsBundleError(`Special files are not allowed: ${path}`);
+			}
+			if (path.endsWith("/") || mode === S_IFDIR) continue;
+			if (method !== 0 && method !== 8) {
+				throw new BmsBundleError(`Unsupported compression method ${method}: ${path}`);
+			}
+			if (size > limits.maxFileBytes) {
+				throw new BmsBundleError(
+					`${path} is larger than the ${formatMiB(limits.maxFileBytes)} per-file limit`,
+				);
+			}
+			total += size;
+			if (total > limits.maxTotalBytes) {
+				throw new BmsBundleError(
+					`Archive extracts to more than ${formatMiB(limits.maxTotalBytes)}`,
+				);
+			}
+			if (seen.has(path)) throw new BmsBundleError(`Duplicate entry: ${path}`);
+			seen.add(path);
+			files.push(entry);
 		}
-		total += entry.size;
-		if (total > limits.maxTotalBytes) {
-			throw new BmsBundleError(`Archive extracts to more than ${formatMiB(limits.maxTotalBytes)}`);
-		}
-		if (seen.has(entry.path)) throw new BmsBundleError(`Duplicate entry: ${entry.path}`);
-		seen.add(entry.path);
+		return files.map((entry) => ({ path: entry.path, data: archive.read(entry) }));
+	} catch (error) {
+		if (error instanceof BmsBundleError) throw error;
+		throw new BmsBundleError(error instanceof Error ? error.message : String(error));
 	}
-	return files.map((entry) => ({ path: entry.path, data: readEntryData(bytes, view, entry) }));
 }
 
 function formatMiB(bytes: number): string {
