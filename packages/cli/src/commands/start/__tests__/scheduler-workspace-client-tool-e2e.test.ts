@@ -5,9 +5,8 @@
  * wiring against a scripted model backend:
  *
  *   - local session: the workspace satellite is connected to the firing host's
- *     web server (`initServer`). The first turn sees the session tools, the
- *     call goes to the satellite, and its `tool:result` wakes the continuation
- *     through `handleThread`, which sees the result.
+ *     web server (`initServer`). The first turn sees the session tools and the
+ *     firing retains its identity, prompt, and lease across the tool wait (#703).
  *   - remote session: the satellite lives on another live host. The firing
  *     host relays the call (`client_tool` durable work) and the result returns
  *     to the same scheduler run, which continues with it.
@@ -40,6 +39,7 @@ import { initServer, resolveThreadClientTools } from "../server.js";
 
 const MODEL = "test-model";
 const RESULT = "SATELLITE-BYTES-702";
+const TASK_PROMPT = "Keep the scheduler's errand instructions across the workspace tool call.";
 const LOCAL_SITE = "laptop-site";
 const SESSION_SITE = "msi-site";
 
@@ -72,7 +72,7 @@ async function waitFor(condition: () => boolean, message: string, timeoutMs = 10
  * so `agentTurns` counts only inference the loop drove.
  */
 class ScriptedBackend implements LLMBackend {
-	requests: Array<{ tools: string[]; messages: string; agentTurn: boolean }> = [];
+	requests: Array<{ tools: string[]; messages: string; system: string; agentTurn: boolean }> = [];
 	private called = false;
 	constructor(private readonly target: string) {}
 
@@ -82,11 +82,17 @@ class ScriptedBackend implements LLMBackend {
 
 	async *chat(params?: {
 		messages?: unknown;
+		system?: string;
 		tools?: Array<{ function: { name: string } }>;
 	}): AsyncGenerator<StreamChunk> {
 		const tools = (params?.tools ?? []).map((t) => t.function.name);
 		const messages = JSON.stringify(params?.messages ?? null);
-		this.requests.push({ tools, messages, agentTurn: params !== undefined && "tools" in params });
+		this.requests.push({
+			tools,
+			messages,
+			system: params?.system ?? "",
+			agentTurn: params !== undefined && "tools" in params,
+		});
 		const sawResult = messages.includes(RESULT);
 		if (!sawResult && !this.called && tools.includes("boundless_read")) {
 			this.called = true;
@@ -173,6 +179,7 @@ function insertTask(
 	threadId: string,
 	requires: string | null,
 	id: string = randomUUID(),
+	systemPromptAddition: string | null = null,
 ): string {
 	const now = new Date().toISOString();
 	const due = new Date(Date.now() - 60_000).toISOString();
@@ -181,10 +188,10 @@ function insertTask(
 			id, type, status, trigger_spec, payload, thread_id, next_run_at,
 			run_count, no_history, inject_mode, require_success, alert_threshold,
 			consecutive_failures, event_depth, no_quiescence, created_at, created_by,
-			modified_at, deleted, requires, model_hint, owner_user_id
+			modified_at, deleted, requires, model_hint, owner_user_id, system_prompt_addition
 		) VALUES (?, 'deferred', 'pending', '{"type":"deferred"}', 'read package.json', ?, ?,
-			0, 0, 'results', 0, 5, 0, 0, 0, ?, 'system', ?, 0, ?, ?, 'system')`,
-		[id, threadId, due, now, now, requires, MODEL],
+			0, 0, 'results', 0, 5, 0, 0, 0, ?, 'system', ?, 0, ?, ?, 'system', ?)`,
+		[id, threadId, due, now, now, requires, MODEL, systemPromptAddition],
 	);
 	return id;
 }
@@ -241,6 +248,8 @@ interface LocalNode {
 	backend: ScriptedBackend;
 	resolverCalls: string[];
 	satelliteCalls: Array<Record<string, unknown>>;
+	replyToToolCall(frame: Record<string, unknown>): void;
+	disconnectSatellite(): void;
 }
 
 async function startLocalNode(): Promise<LocalNode> {
@@ -284,8 +293,7 @@ async function startLocalNode(): Promise<LocalNode> {
 	const registry = server.webServer?.wsRegistry;
 	if (!registry || !server.webServer) throw new Error("web server did not start");
 
-	// The headless workspace satellite (`boundless --workspace bound`), over a
-	// real socket. It answers every tool:call with RESULT.
+	// Hold the reply until the test has sampled accounting while the tool is outstanding.
 	const satelliteCalls: Array<Record<string, unknown>> = [];
 	const ws = new WebSocket(`ws://localhost:${server.webServer.port()}/ws`);
 	await new Promise<void>((resolve, reject) => {
@@ -295,8 +303,9 @@ async function startLocalNode(): Promise<LocalNode> {
 	cleanups.push(() => ws.close());
 	ws.onmessage = (event) => {
 		const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
-		if (frame.type !== "tool:call") return;
-		satelliteCalls.push(frame);
+		if (frame.type === "tool:call") satelliteCalls.push(frame);
+	};
+	const replyToToolCall = (frame: Record<string, unknown>) => {
 		ws.send(
 			JSON.stringify({
 				type: "tool:result",
@@ -328,18 +337,38 @@ async function startLocalNode(): Promise<LocalNode> {
 		},
 	);
 	const handle = scheduler.start(10);
-	cleanups.push(() => handle.stop());
+	cleanups.push(async () => {
+		handle.stop();
+		ws.close();
+		await waitFor(() => handle.activeTaskCount === 0, "scheduler drained");
+	});
 
-	return { db, backend, resolverCalls, satelliteCalls };
+	return {
+		db,
+		backend,
+		resolverCalls,
+		satelliteCalls,
+		replyToToolCall,
+		disconnectSatellite: () => ws.close(),
+	};
 }
 
 describe("scheduler-fired workspace tools end to end (#702)", () => {
-	it("local session: first turn has session tools, the call runs on the satellite, and the result reaches the continuation", async () => {
+	it("local session: the firing retains task identity and prompt and completes only after the tool wait (#703)", async () => {
 		const node = await startLocalNode();
 		const threadId = randomUUID();
-		const taskId = insertTask(node.db, threadId, null);
+		const taskId = insertTask(node.db, threadId, null, randomUUID(), TASK_PROMPT);
 		setTaskWorkspaceBinding(node.db, taskId, "bound@laptop", LOCAL_SITE);
 
+		const accounting = node.db.query<
+			{ status: string; run_count: number; last_run_at: string | null; result: string | null },
+			[string]
+		>("SELECT status, run_count, last_run_at, result FROM tasks WHERE id = ?");
+		await waitFor(() => node.satelliteCalls.length > 0, "satellite received the call");
+		const duringWait = accounting.get(taskId);
+		const call = node.satelliteCalls[0];
+		if (!call) throw new Error("missing satellite call");
+		node.replyToToolCall(call);
 		await waitFor(() => assistantTextCount(node.db, threadId, "read it") > 0, "continuation ran");
 		await waitFor(() => taskStatus(node.db, taskId) === "completed", "task completed");
 		await settle();
@@ -355,6 +384,22 @@ describe("scheduler-fired workspace tools end to end (#702)", () => {
 		// The continuation saw the satellite's bytes and still had the tools.
 		const continued = node.backend.agentTurns.find((r) => r.messages.includes(RESULT));
 		expect(continued?.tools).toContain("boundless_read");
+		const turns = node.db
+			.query<{ task_id: string | null }, [string]>(
+				"SELECT task_id FROM turns WHERE thread_id = ? AND deleted = 0",
+			)
+			.all(threadId);
+		expect({
+			turns,
+			promptPresent: node.backend.agentTurns.map((r) =>
+				`${r.system}\n${r.messages}`.includes(TASK_PROMPT),
+			),
+			duringWait,
+		}).toEqual({
+			turns: [{ task_id: taskId }, { task_id: taskId }],
+			promptPresent: [true, true],
+			duringWait: { status: "running", run_count: 0, last_run_at: null, result: null },
+		});
 		// Exactly once: one tool-call request, one continuation, one final answer.
 		expect(node.backend.agentTurns).toHaveLength(2);
 		expect(assistantTextCount(node.db, threadId, "read it")).toBe(1);
@@ -363,7 +408,41 @@ describe("scheduler-fired workspace tools end to end (#702)", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0]?.content).toContain(RESULT);
 		expect(JSON.parse(rows[0]?.metadata ?? "{}")).toMatchObject({ target_host: "bound@laptop" });
-		expect(taskStatus(node.db, taskId)).toBe("completed");
+		const completed = accounting.get(taskId);
+		expect(completed).toMatchObject({
+			status: "completed",
+			run_count: 1,
+			last_run_at: expect.any(String),
+		});
+		expect(JSON.parse(completed?.result ?? "null")).toMatchObject({
+			toolCallsMade: 1,
+			messagesCreated: 2,
+		});
+	}, 30_000);
+
+	it("local session: disconnect settles the outstanding tool in the original firing", async () => {
+		const node = await startLocalNode();
+		const threadId = randomUUID();
+		const taskId = insertTask(node.db, threadId, null, randomUUID(), TASK_PROMPT);
+		setTaskWorkspaceBinding(node.db, taskId, "bound@laptop", LOCAL_SITE);
+
+		await waitFor(() => node.satelliteCalls.length === 1, "satellite received the call");
+		node.disconnectSatellite();
+		await waitFor(
+			() => taskStatus(node.db, taskId) === "completed",
+			"task processed the disconnect",
+		);
+		await settle();
+
+		const rows = toolResultRows(node.db, threadId);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.content).toContain("client disconnected");
+		expect(node.backend.agentTurns).toHaveLength(2);
+		expect(node.backend.agentTurns[1]?.messages).toContain("client disconnected");
+		expect(node.db.query("SELECT task_id FROM turns WHERE thread_id = ?").all(threadId)).toEqual([
+			{ task_id: taskId },
+			{ task_id: taskId },
+		]);
 	}, 30_000);
 
 	it("unbound control: a task with no workspace binding gets no session tools", async () => {

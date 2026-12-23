@@ -51,8 +51,8 @@ export function fromAbortSignal(signal?: AbortSignal): Observable<void> {
 export interface PollUntilOptions {
 	/** Re-read cadence. The first read fires on timer(0). */
 	pollIntervalMs: number;
-	/** Error with rxjs `TimeoutError` when no value lands within this budget. */
-	timeoutMs: number;
+	/** If set, error with rxjs `TimeoutError` when no value lands within this budget. */
+	timeoutMs?: number;
 	/** Extra read triggers (e.g. an event-bus wakeup) between poll ticks. */
 	wake$?: Observable<unknown>;
 	/** Complete without a value as soon as this emits. */
@@ -62,9 +62,9 @@ export interface PollUntilOptions {
 
 /**
  * Poll `read` on a fixed cadence (plus optional `wake$` triggers) until it
- * returns a non-null value, emit that value once, and complete. Errors with
- * `TimeoutError` after `timeoutMs`; completes empty when `aborted$` emits. A
- * `read` that throws errors the stream.
+ * returns a non-null value, emit that value once, and complete. A configured
+ * deadline errors with `TimeoutError`; an `aborted$` emission completes empty.
+ * A `read` that throws errors the stream.
  */
 export function pollUntil$<T>(
 	read: () => T | null | undefined,
@@ -77,7 +77,10 @@ export function pollUntil$<T>(
 		map(() => read()),
 		filter((value): value is T => value !== null && value !== undefined),
 		take(1),
-		timeout({ first: opts.timeoutMs, scheduler: opts.scheduler }),
 	);
-	return opts.aborted$ ? value$.pipe(takeUntil(opts.aborted$)) : value$;
+	const bounded$ =
+		opts.timeoutMs === undefined
+			? value$
+			: value$.pipe(timeout({ first: opts.timeoutMs, scheduler: opts.scheduler }));
+	return opts.aborted$ ? bounded$.pipe(takeUntil(opts.aborted$)) : bounded$;
 }

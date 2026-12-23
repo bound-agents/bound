@@ -1534,9 +1534,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 					for (const threadId of threadIds) {
 						const threadExpired = expired.filter((e) => e.thread_id === threadId);
-						// A relayed call's loop runs on another host (#783): emitToolCancel
-						// writes its error row, and the relay awaiter returns it upstream.
-						const ownsLoop = threadExpired.some((e) => !e.relay_owned);
+						// Calls with a live awaiter consume the error row written by
+						// emitToolCancel; only detached interactive calls need a wake.
+						const needsWake = threadExpired.some((e) => !e.relay_owned && !e.inline_owned);
 
 						// Emit tool:cancel for expired entries (AC3.2)
 						if (webServer?.emitToolCancel) {
@@ -1546,7 +1546,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Inject interruption notice as a developer-role message so
 						// Stage 2.5 of context assembly delivers it to the agent.
 						// Invariant #19 forbids role='system' in the messages table.
-						if (!ownsLoop) continue;
+						if (!needsWake) continue;
 						try {
 							insertRow(
 								appContext.db,

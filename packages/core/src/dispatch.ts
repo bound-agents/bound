@@ -39,6 +39,8 @@ export interface DispatchEntry {
 	 * (#783). Its result belongs to the relay awaiter, never to a local wake.
 	 */
 	relay_owned?: boolean;
+	/** The local scheduler loop is awaiting this call; do not enqueue a resume. */
+	inline_owned?: boolean;
 	/** Relay request id a relayed call's verdict correlates by (#786). */
 	relay_request_id?: string;
 	/** Producer site that relayed the call and awaits its verdict (#786). */
@@ -55,6 +57,8 @@ export interface DispatchWorkPayload {
 	connection_id?: string | null;
 	/** Set on a `client_tool_call` whose loop runs on another host (#783). */
 	relay_owned?: boolean;
+	/** Set on a client call awaited by the local scheduler loop. */
+	inline_owned?: boolean;
 	/** Relay request id a relayed call's verdict correlates by (#786). */
 	relay_request_id?: string;
 	/** Producer site that relayed the call (#786). */
@@ -153,7 +157,12 @@ export function enqueueClientToolCall(
 	threadId: string,
 	payload: { call_id: string; tool_name: string; arguments: Record<string, unknown> },
 	connectionId: string,
-	options: { relayOwned?: boolean; relayRequestId?: string; relaySourceSite?: string } = {},
+	options: {
+		inlineOwned?: boolean;
+		relayOwned?: boolean;
+		relayRequestId?: string;
+		relaySourceSite?: string;
+	} = {},
 ): string {
 	const messageId = randomUUID();
 	insertDurableWork(db, {
@@ -166,6 +175,7 @@ export function enqueueClientToolCall(
 			event_type: CLIENT_TOOL_CALL,
 			event_payload: JSON.stringify(payload),
 			connection_id: connectionId,
+			...(options.inlineOwned ? { inline_owned: true } : {}),
 			...(options.relayOwned ? { relay_owned: true } : {}),
 			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
 			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
@@ -305,6 +315,7 @@ function toClientEntry(row: ClientCallRow): DispatchEntry {
 		created_at: row.created_at,
 		modified_at: row.consumed_at ?? row.claimed_at ?? row.created_at,
 		durable_work_id: row.id,
+		...(payload.inline_owned ? { inline_owned: true } : {}),
 		...(payload.relay_owned ? { relay_owned: true } : {}),
 		...(payload.relay_request_id ? { relay_request_id: payload.relay_request_id } : {}),
 		...(payload.relay_source_site ? { relay_source_site: payload.relay_source_site } : {}),
@@ -625,6 +636,9 @@ export function updateClaimedBy(db: Database, entryId: string, connectionId: str
  * Returns the number of entries reset.
  */
 export function resetProcessingClientToolCalls(db: Database): number {
+	// The scheduler awaiter did not survive the restart. Replaying its call
+	// could repeat a side effect and cannot resume the original firing.
+	expireClientCallsWhere(db, "json_extract(payload, '$.inline_owned') = 1", []);
 	return db.run(
 		`UPDATE durable_work
 		 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,

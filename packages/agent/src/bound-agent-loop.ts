@@ -3,8 +3,11 @@ import {
 	countBackgroundToolCallsByThread,
 	enqueueClientToolCall,
 	enqueueToolResult,
+	expireClientToolCallIfInFlight,
 	findMessageById,
 	findTaskById,
+	findToolResultByThreadAndCallId,
+	getClientToolCallStatus,
 	getLatestChangeLogHlcForRows,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessagesByThreadNewestFirst,
@@ -3547,8 +3550,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// reached through its own connection.
 				if (route.kind === "local" && route.connectionId) connectionId = route.connectionId;
 				if (connectionId && route.kind !== "remote") {
-					// A local client result arrives asynchronously after this loop exits.
-					stillDeferred.push(pending);
+					// Interactive loops stop and let the result wake the thread. A
+					// scheduler firing must keep its loop and lease until the answer.
+					const inlineOwned = this.config.taskId !== undefined;
+					if (!inlineOwned) stillDeferred.push(pending);
 					const entryId = enqueueClientToolCall(
 						this.ctx.db,
 						this.config.threadId,
@@ -3558,6 +3563,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							arguments: toolCall.input,
 						},
 						connectionId,
+						{ inlineOwned },
 					);
 					const tracker = this.config.handleMessageTracker;
 					const dispatchCtx = tracker
@@ -3572,6 +3578,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						arguments: toolCall.input,
 						traceContext,
 					});
+					if (inlineOwned) {
+						batch.results.push({
+							toolCall,
+							result: await this.awaitScheduledClientTool(toolCall, entryId),
+						});
+					}
 					continue;
 				}
 
@@ -3614,8 +3626,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			}
 			for (const resolved of batch.results.slice(alreadyPersisted)) {
 				if ((resolved.result as RelayedClientToolResult).sessionPersisted) {
-					// The session host's WS handler already wrote this call's synced
-					// tool_result row; a producer row would duplicate it cluster-wide.
+					// The WS handler already wrote this call's synced result row;
+					// another row here would duplicate it.
 					frame.messages.push({
 						role: "tool_result",
 						content: parseContentBlocks(resolved.result.content),
@@ -3636,6 +3648,79 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return { action: "yield" };
 		}
 		return { action: "continue" };
+	}
+
+	private async awaitScheduledClientTool(
+		toolCall: ParsedToolCall,
+		entryId: string,
+	): Promise<RelayedClientToolResult> {
+		const threadId = this.config.threadId;
+		const read = () => findToolResultByThreadAndCallId(this.ctx.db, threadId, toolCall.id);
+		const waitMs = clientToolWaitMs(toolCall.input);
+		// Admission can queue the call. Start its execution budget only when
+		// the WS layer sends it. Polling also covers missed events and expiry.
+		let deadline: number | undefined;
+		const outcome = await traceLoopWait(
+			"loop.client_tool_wait",
+			waitMs,
+			() =>
+				firstValueFrom(
+					pollUntil$(
+						() => {
+							if (read()) return "resolved" as const;
+							const status = getClientToolCallStatus(this.ctx.db, entryId);
+							if (status === "processing") {
+								deadline ??= performance.now() + waitMs;
+								if (performance.now() >= deadline) return "timeout" as const;
+							} else if (status !== "pending") {
+								return "dropped" as const;
+							}
+							return null;
+						},
+						{
+							pollIntervalMs: 150,
+							wake$: fromEventBus(this.ctx.eventBus, "message:created").pipe(
+								filter((event) => event.thread_id === threadId),
+							),
+							aborted$: this.aborted$,
+						},
+					),
+					{ defaultValue: "aborted" as const },
+				),
+			(value) => (value === "dropped" ? "aborted" : value),
+			{
+				attributes: { "tool.name": toolCall.name, "tool.call_id": toolCall.id },
+				detachFromPhase: true,
+			},
+		);
+		const row = read();
+		if (row) {
+			return {
+				content: row.content,
+				exitCode: row.exit_code ?? 0,
+				durationMs: 0,
+				sessionPersisted: true,
+			};
+		}
+		if (expireClientToolCallIfInFlight(this.ctx.db, entryId)) {
+			this.ctx.eventBus.emit("client_tool_call:cancel", {
+				threadId,
+				entryId,
+				callId: toolCall.id,
+				reason: outcome === "aborted" ? "aborted" : "timeout",
+			});
+		}
+		const explanation =
+			outcome === "timeout"
+				? "timed out; check whether it ran before repeating it"
+				: outcome === "aborted"
+					? "was cancelled before returning a result"
+					: "lost its session before returning a result";
+		return {
+			content: `Error: client tool "${toolCall.name}" ${explanation}`,
+			exitCode: 1,
+			durationMs: 0,
+		};
 	}
 
 	/**

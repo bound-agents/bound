@@ -603,6 +603,21 @@ describe("boot recovery for client tool calls", () => {
 		});
 	});
 
+	it("expires queued and sent scheduler-owned calls instead of replaying them after restart", () => {
+		const threadId = randomUUID();
+		const sent = enqueueClientToolCall(db, threadId, toolPayload, "old", { inlineOwned: true });
+		updateClaimedBy(db, sent, "old");
+		const queued = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "q" }, "old", {
+			inlineOwned: true,
+		});
+		expect(resetProcessingClientToolCalls(db)).toBe(0);
+		expect(findClientToolCallEntry(db, sent)).toMatchObject({
+			status: "expired",
+			inline_owned: true,
+		});
+		expect(getClientToolCallStatus(db, queued)).toBe("expired");
+	});
+
 	it("listThreadsWithPendingDispatch covers every pending dispatch row", () => {
 		const a = randomUUID();
 		const b = randomUUID();
