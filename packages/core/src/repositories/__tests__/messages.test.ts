@@ -12,6 +12,7 @@ import {
 	findBackgroundAuxSeed,
 	findFirstLiveUserMessageByThreadSince,
 	findFirstMessageContentByThreadAndRole,
+	findIntrospectRequestByCorrelationId,
 	findLatestLiveAssistantMessageCreatedAtByThread,
 	findLatestLiveMessageCreatedAtByThread,
 	findLatestLiveUserMessageCreatedAtByThread,
@@ -87,6 +88,31 @@ describe("messages repository finders", () => {
 
 		it("miss: returns null for an absent id", () => {
 			expect(findMessageById(db, "nope")).toBeNull();
+		});
+	});
+
+	describe("findIntrospectRequestByCorrelationId (#739)", () => {
+		const LEGACY = "00000000-0000-4000-8000-000000000001";
+		const metadata = JSON.stringify({ introspect_id: "corr-1" });
+
+		it("finds only a live legacy request with the same thread and correlation", () => {
+			seed(db, { id: LEGACY, role: "developer", metadata });
+			expect(findIntrospectRequestByCorrelationId(db, THREAD, "corr-1")).toEqual({ id: LEGACY });
+			expect(findIntrospectRequestByCorrelationId(db, THREAD, "corr-2")).toBeNull();
+			expect(findIntrospectRequestByCorrelationId(db, OTHER_THREAD, "corr-1")).toBeNull();
+			softDelete(db, "messages", LEGACY, SITE);
+			expect(findIntrospectRequestByCorrelationId(db, THREAD, "corr-1")).toBeNull();
+		});
+
+		it("never adopts a stable-ID row, another role, or malformed metadata", () => {
+			seed(db, { id: "00000000-0000-5000-8000-000000000001", role: "developer", metadata });
+			seed(db, { id: "00000000-0000-4000-8000-000000000002", role: "user", metadata });
+			seed(db, {
+				id: "00000000-0000-4000-8000-000000000003",
+				role: "developer",
+				metadata: "{not json",
+			});
+			expect(findIntrospectRequestByCorrelationId(db, THREAD, "corr-1")).toBeNull();
 		});
 	});
 

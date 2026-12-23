@@ -7,6 +7,7 @@ import {
 	classifyTurnRouteAttribution,
 	computeEffectiveCacheWindowMs,
 	findLatestTurnCacheStateByThread,
+	findLatestTurnHostForThread,
 	findMaxTurnCreatedAtByThreadAndTask,
 	listContextDebugTurnsByThread,
 	listTurnsByThread,
@@ -226,6 +227,34 @@ describe("findMaxTurnCreatedAtByThreadAndTask", () => {
 		expect(findMaxTurnCreatedAtByThreadAndTask(db, "nope", "nada")).toEqual({
 			last_turn_at: null,
 		});
+	});
+});
+
+describe("findLatestTurnHostForThread (#818)", () => {
+	it("names the host of the latest live turn, breaking ties by insertion order", () => {
+		const at = "2026-01-02T00:00:00.000Z";
+		seed({
+			id: "t1",
+			thread_id: "th1",
+			host_origin: "site-a",
+			created_at: "2026-01-01T00:00:00.000Z",
+		});
+		seed({ id: "z", thread_id: "th1", host_origin: "site-b", created_at: at });
+		seed({ id: "a", thread_id: "th1", host_origin: "site-c", created_at: at });
+		seed({ id: "unstamped", thread_id: "th1", created_at: "2026-01-03T00:00:00.000Z" });
+		seed({ id: "other", thread_id: "th2", host_origin: "site-d", created_at: at });
+		expect(findLatestTurnHostForThread(db, "th1")).toBe("site-c");
+
+		softDelete(db, "turns", "a", SITE);
+		expect(findLatestTurnHostForThread(db, "th1")).toBe("site-b");
+		expect(findLatestTurnHostForThread(db, "missing")).toBeNull();
+	});
+
+	it("returns null without a turns table but surfaces other database errors", () => {
+		const bare = createCoreTestDb();
+		expect(findLatestTurnHostForThread(bare, "th1")).toBeNull();
+		bare.close();
+		expect(() => findLatestTurnHostForThread(bare, "th1")).toThrow();
 	});
 });
 

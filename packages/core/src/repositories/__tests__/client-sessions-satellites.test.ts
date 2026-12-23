@@ -2,7 +2,12 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { insertRow, softDelete } from "../../change-log";
 import { applySchema } from "../../schema";
-import { listSatelliteSessionsForThreads, parseSatelliteMeta } from "../client-sessions";
+import {
+	listLiveSatelliteClientToolsForUser,
+	listSatelliteSessionsForThreads,
+	listSatelliteSessionsForUser,
+	parseSatelliteMeta,
+} from "../client-sessions";
 import {
 	advertiseWorkspaceSession,
 	listRemoteWorkspaceSessionsForThreads,
@@ -28,12 +33,32 @@ function seedHost(siteId: string, hostName: string, heartbeat: string): void {
 	);
 }
 
+function seedThread(id: string, userId: string): void {
+	const at = new Date(NOW).toISOString();
+	insertRow(
+		db,
+		"threads",
+		{
+			id,
+			user_id: userId,
+			interface: "web",
+			host_origin: "site-a",
+			created_at: at,
+			last_message_at: at,
+			modified_at: at,
+			deleted: 0,
+		} as never,
+		"site-a",
+	);
+}
+
 function seedSession(
 	id: string,
 	threadId: string,
 	siteId: string,
 	satelliteRef: string | null,
 	meta: string | null = null,
+	clientTools: string | null = "[]",
 ): void {
 	const at = new Date(NOW).toISOString();
 	insertRow(
@@ -44,7 +69,7 @@ function seedSession(
 			connection_id: `${id}-conn`,
 			thread_id: threadId,
 			site_id: siteId,
-			client_tools: "[]",
+			client_tools: clientTools,
 			satellite_ref: satelliteRef,
 			satellite_meta: meta,
 			created_at: at,
@@ -122,6 +147,39 @@ describe("listSatelliteSessionsForThreads (#547)", () => {
 	});
 });
 
+describe("satellites reached through the thread's user (#805)", () => {
+	const STALE_MS = 5 * 60 * 1000;
+
+	beforeEach(() => {
+		seedThread("mine", "u");
+		seedThread("theirs", "other");
+		seedSession("s1", "mine", "site-a", "bound@laptop", null, "laptop-tools");
+		seedSession("s2", "mine", "site-b", "bound@MSI", null, "msi-tools");
+		seedSession("no-ref", "mine", "site-a", null, null, "untagged");
+		seedSession("no-tools", "mine", "site-a", "empty@laptop", null, null);
+		seedSession("foreign", "theirs", "site-a", "secret@laptop", null, "foreign-tools");
+	});
+
+	it("offers only the user's live satellite tools, counting this host as live", () => {
+		const tools = (site: string) =>
+			listLiveSatelliteClientToolsForUser(db, "u", site, STALE_MS, NOW);
+		expect(tools("site-a")).toEqual(["laptop-tools"]);
+		expect(tools("site-b")).toEqual(["msi-tools", "laptop-tools"]);
+		softDelete(db, "threads", "mine", "site-a");
+		expect(tools("site-b")).toEqual([]);
+	});
+
+	it("never lists another user's satellites in the roster", () => {
+		const refs = (userId: string) =>
+			listSatelliteSessionsForUser(db, userId, STALE_MS, NOW)
+				.map((s) => s.ref)
+				.sort();
+		expect(refs("u")).toEqual(["bound@MSI", "bound@laptop", "empty@laptop"]);
+		expect(refs("other")).toEqual(["secret@laptop"]);
+		expect(refs("nobody")).toEqual([]);
+	});
+});
+
 describe("workspace advertisement satellite meta (#547)", () => {
 	it("round-trips meta through the synced advertisement", () => {
 		const at = new Date(NOW).toISOString();
@@ -149,8 +207,10 @@ describe("workspace advertisement satellite meta (#547)", () => {
 			hostName: "box",
 			clientTools: "[]",
 			meta: { cwd: "/srv/bound", shell: "posix" },
+			userId: "u",
 		});
 		const [ad] = listRemoteWorkspaceSessionsForThreads(db, ["t"], "site-a");
 		expect(ad?.meta).toEqual({ cwd: "/srv/bound", shell: "posix" });
+		expect(ad).toMatchObject({ connectionId: "c", userId: "u" });
 	});
 });

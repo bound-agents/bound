@@ -13,6 +13,7 @@ import {
 	deadLetterPendingDurableWork,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
+	listUndeliveredPeerDurableWorkByKind,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
 	pruneMisfiledConsumedDeadLetters,
@@ -24,6 +25,7 @@ import {
 	resetTransferringLocalDurableWork,
 	sweepStaleTransferringDurableWork,
 	TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET,
+	takeUndeliveredDurableWork,
 } from "../durable-work";
 import { countPendingPeerTargetedDurableWork } from "../repositories/durable-work";
 import { applySchema } from "../schema";
@@ -132,6 +134,46 @@ describe("durable_work", () => {
 		).toEqual({ claim_state: "dead_letter", last_error: "expired" });
 		expect(pruneExpiredDeadLetters(db, "2026-01-07T00:00:00.000Z")).toBe(0);
 		expect(pruneExpiredDeadLetters(db, "2026-01-08T00:00:00.001Z")).toBe(1);
+	});
+
+	it("lists undelivered peer work, including recent expiries, and nothing else (#818)", () => {
+		const expired = "2026-01-01T00:00:00.000Z";
+		const list = (since: string) =>
+			listUndeliveredPeerDurableWorkByKind(db, "client_tool", "me", since)
+				.map((r) => r.id)
+				.sort();
+		insertDurableWork(db, row("expired", "peer", expired));
+		expect(deadLetterExpiredDurableWork(db, expired)).toBe(1);
+		insertDurableWork(db, row("pending", "peer"));
+		transferringRow("transferring", null, expired);
+		insertDurableWork(db, row("failed", "peer"));
+		deadLetterDurableWork(db, "failed", "boom", expired);
+		insertDurableWork(db, row("own", "me"));
+		insertDurableWork(db, row("local"));
+		insertDurableWork(db, { ...row("other-kind", "peer"), kind: "notify" });
+
+		expect(list(expired)).toEqual(["expired", "pending", "transferring"]);
+		expect(list("2026-01-01T00:00:00.001Z")).toEqual(["pending", "transferring"]);
+	});
+
+	it("lets exactly one caller take an undelivered row (#818)", () => {
+		const expired = "2026-01-01T00:00:00.000Z";
+		const now = "2026-01-01T00:05:00.000Z";
+		insertDurableWork(db, row("expired", "peer", expired));
+		deadLetterExpiredDurableWork(db, expired);
+		insertDurableWork(db, row("sent", "peer"));
+		const token = beginDurableWorkTransfer(db, "sent");
+		if (!token) throw new Error("expected transfer token");
+
+		for (const id of ["expired", "sent"]) {
+			expect(takeUndeliveredDurableWork(db, id, "rerouted", now)).toBe(true);
+			expect(takeUndeliveredDurableWork(db, id, "rerouted", now)).toBe(false);
+			expect(rowState(db, id)).toMatchObject(
+				terminalRow(id, "rerouted", "2026-01-08T00:05:00.000Z"),
+			);
+		}
+		expect(acknowledgeDurableWorkTransfer(db, "sent", token)).toBe(false);
+		expect(takeUndeliveredDurableWork(db, "missing", "rerouted", now)).toBe(false);
 	});
 
 	it("leaves consumed rows past expires_at alone so the consumed prune reaps them (#453)", () => {
