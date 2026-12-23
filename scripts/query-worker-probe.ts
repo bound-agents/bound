@@ -95,9 +95,18 @@ async function main(): Promise<void> {
 		assert(after.content === "n\n2\n", `post-replacement read failed: ${after.content}`);
 		console.log("over-budget replacement: OK");
 	} finally {
+		// The cancelled worker holds its SQLite handle until its native step returns.
+		const drainDeadline = performance.now() + 60_000;
+		while (pool.stats().draining > 0 && performance.now() < drainDeadline) await Bun.sleep(50);
 		pool.close();
 		db.close();
-		rmSync(dir, { recursive: true, force: true });
+		try {
+			rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+		} catch (err) {
+			// Windows can keep a terminated worker's handle open until process exit.
+			// Leftover scratch is not a worker failure, and must not mask a real one.
+			console.warn("probe scratch cleanup skipped:", err instanceof Error ? err.message : err);
+		}
 	}
 	console.log("query worker ran from the compiled binary (bundled query-worker entry)");
 }

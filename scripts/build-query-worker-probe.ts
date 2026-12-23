@@ -5,7 +5,7 @@
  * `dist/bound`. CI uses this to smoke-test the worker path from a compiled
  * binary on Linux, macOS, and Windows without running the full build.
  */
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
 const QUERY_WORKER_ENTRYPOINT = "packages/agent/src/tools/query-worker.ts";
@@ -30,7 +30,7 @@ async function main(): Promise<void> {
 		throw new Error("query-worker-probe build failed");
 	}
 	if (process.platform === "darwin") {
-		execSync(`codesign --force --sign - ${JSON.stringify(outfile)}`, { stdio: "ignore" });
+		execFileSync("codesign", ["--force", "--sign", "-", outfile], { stdio: "ignore" });
 	}
 	console.log(`built ${outfile}`);
 }
