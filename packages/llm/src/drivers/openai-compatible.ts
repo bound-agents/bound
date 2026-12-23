@@ -7,7 +7,7 @@
  *   - Tool call assembly from delta fragments (no more `tooluse_` / `call_`
  *     prefix parse mismatches — tool IDs are opaque at the V2 boundary)
  *   - Developer-role passthrough where upstream supports it
- *   - Retry and error shape normalization
+ *   - Error shape normalization
  *
  * Used for: qwen-3.6 (primary post-rip-and-replace), cerebras, z.ai, any
  * other OpenAI-compatible endpoint. The provider name is included in the
@@ -237,6 +237,8 @@ export class OpenAICompatibleDriver implements LLMBackend, SupportsModelDiscover
 					...(params.top_p !== undefined && { topP: params.top_p }),
 					...(tools && params.tool_choice && { toolChoice: params.tool_choice }),
 					abortSignal: params.signal,
+					// Let route health and failover handle transport errors, including 429s.
+					maxRetries: 0,
 					// Reasoning effort: @ai-sdk/openai-compatible maps `reasoningEffort`
 					// → `reasoning_effort` on the wire body (index.js:551) and routes it
 					// via `providerOptions[this.providerOptionsName]`, where

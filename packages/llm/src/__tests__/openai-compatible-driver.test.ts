@@ -27,6 +27,27 @@ const baseParams: ChatParams = {
 	messages: [{ role: "user", content: "hello" }],
 };
 
+it("OpenAICompatibleDriver makes one provider request per chat attempt on a 429", async () => {
+	let requests = 0;
+	const throttle: typeof fetch = async () => {
+		requests++;
+		return Response.json(
+			{ error: { message: "Rate limited" } },
+			{ status: 429, headers: { "retry-after": "1" } },
+		);
+	};
+	const driver = new OpenAICompatibleDriver({
+		baseUrl: "https://example.test/v1",
+		apiKey: "sk-test",
+		model: "test-model",
+		fetch: throttle,
+	});
+
+	const error = await drain(driver.chat(baseParams)).catch((error: unknown) => error);
+	expect(requests).toBe(1);
+	expect(error).toMatchObject({ statusCode: 429, retryAfterMs: 1000 });
+});
+
 describe("OpenAICompatibleDriver custom headers", () => {
 	it("forwards additionalHeaders onto the outgoing request", async () => {
 		let seen: Request | undefined;
