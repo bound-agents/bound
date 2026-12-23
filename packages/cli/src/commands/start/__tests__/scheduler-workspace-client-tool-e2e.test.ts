@@ -452,6 +452,10 @@ describe("scheduler-fired workspace tools end to end (#702)", () => {
 		const threadId = randomUUID();
 		const taskId = insertTask(node.db, threadId, null);
 
+		await waitFor(() => node.satelliteCalls.length > 0, "satellite received the call");
+		const call = node.satelliteCalls[0];
+		if (!call) throw new Error("missing satellite call");
+		node.replyToToolCall(call);
 		await waitFor(() => assistantTextCount(node.db, threadId, "read it") > 0, "continuation ran");
 		await waitFor(() => taskStatus(node.db, taskId) === "completed", "task completed");
 		await settle();

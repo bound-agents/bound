@@ -19,7 +19,7 @@ import { availableParallelism } from "node:os";
 import type { QueryJobMessage, QueryOutcome, QueryReplyMessage, QuerySource } from "./query-sql";
 
 /** Default wall-clock budget per statement. */
-export const QUERY_BUDGET_MS = 30_000;
+const QUERY_BUDGET_MS = 30_000;
 
 /**
  * The worker entry's path relative to the repository root. `scripts/build.ts`

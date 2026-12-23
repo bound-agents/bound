@@ -7,8 +7,8 @@
 import { Database, type Statement } from "bun:sqlite";
 import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 
-export const MAX_ROWS = 1000;
-export const MAX_OUTPUT_BYTES = 1_048_576; // 1MB
+const MAX_ROWS = 1000;
+const MAX_OUTPUT_BYTES = 1_048_576; // 1MB
 
 /**
  * PRAGMAs whose parenthesized `PRAGMA name(arg)` form is an inspection call.
