@@ -898,6 +898,40 @@ describe("toModelMessages — content blocks", () => {
 		expect(Array.from(part.image)).toEqual([...Buffer.from("hello")]);
 	});
 
+	it.each([
+		["padded binary", "+/8="],
+		["unpadded base64url", "-_8"],
+		["whitespace and non-alphabet characters", "aG\t!Vs\nbG8"],
+		["trailing text after padding", "Zg==ignored"],
+		["incomplete final group", "Zm9va"],
+		["no decodable bytes", "!!!"],
+		["non-ASCII input", "😀Zm9v"],
+	])("preserves decoded media bytes and plain typed arrays for %s", (_label, data) => {
+		const out = toModelMessages(
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "image", source: { type: "base64", media_type: "image/png", data } },
+						{
+							type: "document",
+							source: { type: "base64", media_type: "application/pdf", data },
+						},
+						{ type: "document", source: { type: "file_ref", file_id: "doc" } },
+					],
+				},
+			],
+			{ resolveFileRef: () => data },
+		);
+		const parts = out[0].content as Array<Record<string, unknown>>;
+		expect(parts.map((part) => part.type)).toEqual(["image", "file", "file"]);
+		const expected = [...Buffer.from(data, "base64")];
+		for (const bytes of [parts[0].image, parts[1].data, parts[2].data]) {
+			expect(Object.getPrototypeOf(bytes)).toBe(Uint8Array.prototype);
+			expect([...(bytes as Uint8Array)]).toEqual(expected);
+		}
+	});
+
 	it("emits a placeholder when a file_ref image has no resolver (no silent drop)", () => {
 		const out = toModelMessages([
 			{

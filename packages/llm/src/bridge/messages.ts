@@ -1518,6 +1518,13 @@ function buildToolResultOutput(
 	return { type: "content", value: items };
 }
 
+function decodeMediaBytes(data: string): Uint8Array {
+	// Keep Buffer's permissive decoding for persisted media. A plain view over
+	// the decoded range gives the SDK a Uint8Array without copying the bytes.
+	const decoded = Buffer.from(data, "base64");
+	return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+}
+
 /**
  * Build either an ImagePart (UserContent) or a FilePart (AssistantContent)
  * from an image ContentBlock. AssistantContent in @ai-sdk/provider-utils
@@ -1540,7 +1547,7 @@ function buildImageOrFilePart(
 ): Record<string, unknown> | null {
 	const resolved = resolveImageSource(b.source, opts.resolveFileRef);
 	if (!resolved) return null;
-	const buf = Uint8Array.from(Buffer.from(resolved.data, "base64"));
+	const buf = decodeMediaBytes(resolved.data);
 	if (opts.asFile) {
 		return {
 			type: "file",
@@ -1613,7 +1620,7 @@ function buildDocumentPart(
 	resolveFileRef: ((fileId: string) => string | null) | undefined,
 ): Record<string, unknown> | null {
 	if (b.source.type === "base64") {
-		const buf = Uint8Array.from(Buffer.from(b.source.data, "base64"));
+		const buf = decodeMediaBytes(b.source.data);
 		return {
 			type: "file",
 			data: buf,
@@ -1624,7 +1631,7 @@ function buildDocumentPart(
 	if (b.source.type === "file_ref" && resolveFileRef) {
 		const data = resolveFileRef(b.source.file_id);
 		if (data) {
-			const buf = Uint8Array.from(Buffer.from(data, "base64"));
+			const buf = decodeMediaBytes(data);
 			return {
 				type: "file",
 				data: buf,
