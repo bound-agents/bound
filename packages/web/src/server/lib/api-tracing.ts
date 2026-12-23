@@ -7,8 +7,7 @@ import {
 	SpanStatusCode,
 	trace,
 } from "@opentelemetry/api";
-import type { Context, MiddlewareHandler } from "hono";
-import { routePath } from "hono/route";
+import type { Context, Hono, MiddlewareHandler } from "hono";
 
 const TRACER_NAME = "bound.web";
 
@@ -22,16 +21,44 @@ function recordSpanError(span: Span, error: unknown): void {
 	span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
 }
 
-/**
- * The route template that produced the response, or null when no concrete
- * route handled the request (404 fallthrough, or a wildcard middleware that
- * answered on its own). Templates such as `/api/threads/:id` keep span names
- * low-cardinality; raw request paths never become span names.
- */
-function resolveRouteTemplate(c: Context): string | null {
-	const template = routePath(c);
-	if (!template || template === "*" || template.endsWith("/*")) return null;
-	return template;
+const handledRoutes = new WeakMap<Context, string>();
+
+/** Install before registering routes, so the router wraps handlers as Hono mounts them. */
+export function trackApiRouteHandlers(app: Hono): void {
+	const router = app.router;
+	app.router = {
+		get name() {
+			return router.name;
+		},
+		match: (method, path) => router.match(method, path),
+		add(method, path, entry) {
+			if (!path.startsWith("/api/") || path.endsWith("/*")) {
+				router.add(method, path, entry);
+				return;
+			}
+
+			const [handler, route] = entry;
+			router.add(method, path, [
+				async (c, next) => {
+					// A pattern match is not evidence that the handler ran. Middleware
+					// that passes control downstream leaves attribution to that handler.
+					let delegated = false;
+					try {
+						const response = await handler(c, () => {
+							delegated = true;
+							return next();
+						});
+						if (!delegated) handledRoutes.set(c, path);
+						return response;
+					} catch (error) {
+						handledRoutes.set(c, path);
+						throw error;
+					}
+				},
+				route,
+			]);
+		},
+	};
 }
 
 /**
@@ -68,7 +95,7 @@ export function apiTracingMiddleware(): MiddlewareHandler {
 					span.end();
 					throw error;
 				}
-				const route = resolveRouteTemplate(c);
+				const route = handledRoutes.get(c);
 				if (route) {
 					span.setAttribute("http.route", route);
 					span.updateName(`${method} ${route}`);

@@ -6,7 +6,7 @@ import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace";
 import { Hono } from "hono";
 import { createWebApp } from "../index";
-import { apiTracingMiddleware, traceApiStep } from "../lib/api-tracing";
+import { apiTracingMiddleware, traceApiStep, trackApiRouteHandlers } from "../lib/api-tracing";
 
 let exporter: InMemorySpanExporter;
 
@@ -47,6 +47,7 @@ function tracedApp(): Hono {
 		})
 		.get("/:id/unavailable", (c) => c.json({ error: "down" }, 503));
 	const app = new Hono();
+	trackApiRouteHandlers(app);
 	app.use("/api/*", apiTracingMiddleware());
 	app.route("/api/widgets", sub);
 	return app;
@@ -65,6 +66,37 @@ describe("apiTracingMiddleware", () => {
 		expect(span.attributes["http.response.status_code"]).toBe(200);
 		expect(span.attributes["url.path"]).toBe("/api/widgets/abc-123");
 		expect(span.status.code).not.toBe(SpanStatusCode.ERROR);
+	});
+
+	it("names a literal handler that answers before a matching parameter route", async () => {
+		const skills = new Hono().get("/mcp", (c) => c.text("mcp")).get("/:id", (c) => c.text("id"));
+		const app = new Hono();
+		trackApiRouteHandlers(app);
+		app.use("/api/*", apiTracingMiddleware());
+		app.route("/api/skills", skills);
+		app.get("*", (c) => c.text("fallback"));
+
+		const res = await app.request("/api/skills/mcp");
+		expect(await res.text()).toBe("mcp");
+		const [span] = serverSpans();
+		expect(span.name).toBe("GET /api/skills/mcp");
+		expect(span.attributes["http.route"]).toBe("/api/skills/mcp");
+	});
+
+	it("attributes a route that answers after a concrete handler delegates with next()", async () => {
+		const app = new Hono();
+		trackApiRouteHandlers(app);
+		app.use("/api/*", apiTracingMiddleware());
+		app.get("/api/skills/mcp", async (_c, next) => {
+			await next();
+		});
+		app.get("/api/skills/:id", (c) => c.text(c.req.param("id")));
+
+		const res = await app.request("/api/skills/mcp");
+		expect(await res.text()).toBe("mcp");
+		const [span] = serverSpans();
+		expect(span.name).toBe("GET /api/skills/:id");
+		expect(span.attributes["http.route"]).toBe("/api/skills/:id");
 	});
 
 	it("parents traceApiStep child spans under the request span", async () => {
@@ -214,6 +246,17 @@ describe("createWebApp API spans", () => {
 		}
 	});
 
+	it.each(["/api/skills/mcp", "/api/webhooks/unauthenticated-switch"])(
+		"attributes the mounted literal route %s rather than its parameter sibling",
+		async (path) => {
+			const res = await app.request(path, { headers: { host: "localhost" } });
+			expect(res.status).toBe(200);
+			const [span] = serverSpans();
+			expect(span.name).toBe(`GET ${path}`);
+			expect(span.attributes["http.route"]).toBe(path);
+		},
+	);
+
 	it("traces requests the Host-header guard rejects", async () => {
 		const res = await app.fetch(
 			new Request("http://localhost:3001/api/status", { headers: { host: "evil.example.com" } }),
@@ -222,5 +265,7 @@ describe("createWebApp API spans", () => {
 		const [server] = serverSpans();
 		expect(server.attributes["http.response.status_code"]).toBe(400);
 		expect(server.attributes["http.request.method"]).toBe("GET");
+		expect(server.name).toBe("GET");
+		expect(server.attributes["http.route"]).toBeUndefined();
 	});
 });

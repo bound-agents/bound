@@ -84,7 +84,7 @@ OTLP operational metrics mirror these boundaries: loop/turn/tool/scheduler count
 
 `apiTracingMiddleware()` (`packages/web/src/server/lib/api-tracing.ts`) is mounted on `/api/*` in `createWebApp()` ahead of the loopback Host-header guard, so rejected requests are traced too. Each request opens one `SERVER` span on `bound.web`:
 
-- **Name:** `<METHOD> <route template>` (e.g. `GET /api/threads/:threadId/messages`) once Hono resolves the responding handler. Requests no concrete route answers (404 fallthrough, or a wildcard middleware responding itself) keep the bare `<METHOD>` name. Raw IDs never appear in span names.
+- **Name:** `<METHOD> <route template>` (e.g. `GET /api/threads/:threadId/messages`). Bound records the responding concrete handler's registered template during dispatch, not the last matching pattern. A Host-header rejection or wildcard-only response keeps the bare `<METHOD>` name. Raw IDs never appear in span names.
 - **Attributes:** `http.request.method`, `http.route` (template, only when resolved), `http.response.status_code`, and `url.path` (raw path, span-only).
 - **Status:** `ERROR` on any 5xx response. A handler exception that Hono routes through `onError` also records an `exception` event with the error message as the status message. 4xx responses leave status `UNSET`.
 - **Parent:** an incoming W3C `traceparent` (and `tracestate`) header continues the caller's trace through `extractTraceContext()`; otherwise the span is a root.

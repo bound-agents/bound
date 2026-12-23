@@ -8,10 +8,10 @@ import type {
 	RelayAckPayload,
 	RelaySendPayload,
 } from "@bound/sync";
+import { serveStatic } from "@hono/bun";
 import { Hono } from "hono";
-import { serveStatic } from "hono/bun";
 import { decodeAssetContent } from "./embedded-assets-codec";
-import { apiTracingMiddleware } from "./lib/api-tracing";
+import { apiTracingMiddleware, trackApiRouteHandlers } from "./lib/api-tracing";
 import { hasLoopbackHostHeader } from "./lib/loopback";
 import { type ModelsConfig, mountRoutes, type RoutesConfig, registerRoutes } from "./routes/index";
 
@@ -99,6 +99,7 @@ export async function createWebApp(
 	}
 
 	const app = new Hono();
+	trackApiRouteHandlers(app);
 	const routes = registerRoutes(db, eventBus, config);
 
 	const { onRequest } = config;
