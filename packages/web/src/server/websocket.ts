@@ -30,6 +30,7 @@ import {
 	listQueuedClientToolCallsForConnection,
 	listRemoteClientToolsForThreads,
 	listRemoteWorkspaceSessionsForThreads,
+	listThreadsWithPendingClientToolCalls,
 	parseWorkspaceRef,
 	reapStaleWorkspaceSessions,
 	type SatelliteMeta,
@@ -566,61 +567,132 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 * Skips entries already claimed by this connection to prevent redundant
 	 * re-sends. Child-thread calls that were never sent respect the per-session
 	 * cap (#315): over the cap they bind to this connection and stay queued.
+	 * `handled` collects the entries this pass took, so a later scan in the
+	 * same pass never sends one twice.
 	 */
-	function redeliverPendingToolCalls(conn: ClientConnection, threadId: string): void {
+	function redeliverPendingToolCalls(
+		conn: ClientConnection,
+		threadId: string,
+		handled: Set<string> = new Set(),
+	): void {
 		if (!db || !siteId) return;
 		// An observer or a deferred takeover (#759) runs no calls for the thread.
 		if (!servesThreadTools(conn, threadId)) return;
 
-		const pending = getPendingClientToolCalls(db, threadId);
-		for (const entry of pending) {
-			// Skip entries already claimed by this connection
-			if (entry.claimed_by === conn.connectionId) {
+		for (const entry of getPendingClientToolCalls(db, threadId)) {
+			redeliverEntry(conn, entry, handled);
+		}
+		drainQueueForConnection(conn);
+	}
+
+	/**
+	 * Re-deliver pending calls on threads `conn` is not subscribed to whose
+	 * `target` names `conn`'s satellite ref (#804). A targeted call reaches its
+	 * satellite whatever thread that session serves (#673), so a reconnect must
+	 * find it by ref as well as by thread.
+	 */
+	function redeliverTargetedToolCalls(
+		conn: ClientConnection,
+		handled: Set<string> = new Set(),
+	): void {
+		if (!db || !siteId || conn.clientTools.size === 0) return;
+		// Waiting on a busy session with the same ref (#759); the takeover's
+		// promotion runs this scan again.
+		if (conn.deferredThreads.size > 0) return;
+		// A connection that only observes its threads runs no calls.
+		if (
+			conn.subscriptions.size > 0 &&
+			![...conn.subscriptions].some((t) => servesThreadTools(conn, t))
+		) {
+			return;
+		}
+		const ref = satelliteRefOf(conn);
+		for (const threadId of listThreadsWithPendingClientToolCalls(db)) {
+			// A subscribed thread belongs to the thread scan, and an observed or
+			// deferred one (or parent) runs nothing here.
+			if (conn.subscriptions.has(threadId)) continue;
+			if (
+				subscriptionCandidates(threadId).some(
+					(t) => conn.subscriptions.has(t) && !servesThreadTools(conn, t),
+				)
+			) {
 				continue;
 			}
-
-			if (!entry.event_payload) continue;
-			try {
-				const payload = JSON.parse(entry.event_payload) as {
-					call_id?: string;
-					tool_name?: string;
-					arguments?: Record<string, unknown>;
-				};
-
-				// Check if this tool matches one of the client's registered tools and
-				// (for a `target`-qualified call, #547) this connection's satellite ref.
+			for (const entry of getPendingClientToolCalls(db, threadId)) {
+				const payload = parseCallPayload(entry);
+				if (!payload || callTargetRef(payload.tool_name, payload.arguments) !== ref) continue;
+				// A live session holding the same ref already owns this call.
+				const holder = findConnectionById(entry.claimed_by);
 				if (
-					payload.call_id &&
-					payload.tool_name &&
-					connectionServesCall(conn, payload.tool_name, payload.arguments)
+					holder &&
+					holder !== conn &&
+					holder.ws.readyState === 1 &&
+					connectionServesCall(holder, payload.tool_name, payload.arguments)
 				) {
-					if (
-						entry.status === "pending" &&
-						isChildThread(entry.thread_id) &&
-						countProcessingClientToolCallsForConnection(db, conn.connectionId) >= maxInflight
-					) {
-						assignQueuedClientToolCallConnection(db, entry.message_id, conn.connectionId);
-						if (!queuedTraceCarriers.has(entry.message_id)) {
-							queuedTraceCarriers.set(entry.message_id, undefined);
-						}
-						continue;
-					}
-					const traceContext = queuedTraceCarriers.get(entry.message_id);
-					queuedTraceCarriers.delete(entry.message_id);
-					dispatchCallToConnection(conn, {
-						entryId: entry.message_id,
-						threadId,
-						callId: payload.call_id,
-						toolName: payload.tool_name,
-						arguments: payload.arguments ?? {},
-						traceContext,
-					});
+					continue;
 				}
-			} catch {
-				// Ignore parse errors and continue
+				redeliverEntry(conn, entry, handled);
 			}
 		}
 		drainQueueForConnection(conn);
+	}
+
+	function parseCallPayload(
+		entry: ReturnType<typeof getPendingClientToolCalls>[number],
+	): { call_id: string; tool_name: string; arguments?: Record<string, unknown> } | undefined {
+		if (!entry.event_payload) return undefined;
+		try {
+			const payload = JSON.parse(entry.event_payload) as {
+				call_id?: string;
+				tool_name?: string;
+				arguments?: Record<string, unknown>;
+			};
+			if (!payload.call_id || !payload.tool_name) return undefined;
+			return {
+				call_id: payload.call_id,
+				tool_name: payload.tool_name,
+				arguments: payload.arguments,
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Send (or, over the #315 cap, queue) one pending call to `conn`, at most once per pass. */
+	function redeliverEntry(
+		conn: ClientConnection,
+		entry: ReturnType<typeof getPendingClientToolCalls>[number],
+		handled: Set<string>,
+	): void {
+		if (!db || handled.has(entry.message_id)) return;
+		// Skip entries already claimed by this connection
+		if (entry.claimed_by === conn.connectionId) return;
+		const payload = parseCallPayload(entry);
+		// The tool must be one of the client's registered tools and (for a
+		// `target`-qualified call, #547) this connection's satellite ref.
+		if (!payload || !connectionServesCall(conn, payload.tool_name, payload.arguments)) return;
+		handled.add(entry.message_id);
+		if (
+			entry.status === "pending" &&
+			isChildThread(entry.thread_id) &&
+			countProcessingClientToolCallsForConnection(db, conn.connectionId) >= maxInflight
+		) {
+			assignQueuedClientToolCallConnection(db, entry.message_id, conn.connectionId);
+			if (!queuedTraceCarriers.has(entry.message_id)) {
+				queuedTraceCarriers.set(entry.message_id, undefined);
+			}
+			return;
+		}
+		const traceContext = queuedTraceCarriers.get(entry.message_id);
+		queuedTraceCarriers.delete(entry.message_id);
+		dispatchCallToConnection(conn, {
+			entryId: entry.message_id,
+			threadId: entry.thread_id,
+			callId: payload.call_id,
+			toolName: payload.tool_name,
+			arguments: payload.arguments ?? {},
+			traceContext,
+		});
 	}
 
 	const handleMessageCreated = (data: { message: unknown; thread_id: string }): void => {
@@ -811,9 +883,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 		}
 
+		const handled = new Set<string>();
 		for (const threadId of conn.subscriptions) {
-			redeliverPendingToolCalls(conn, threadId);
+			redeliverPendingToolCalls(conn, threadId, handled);
 		}
+		redeliverTargetedToolCalls(conn, handled);
 		promoteDeferredTakeovers();
 
 		if (conn.workspaceName !== undefined) {
@@ -961,6 +1035,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				if (toolSessionBusy(conn, threadId)) continue;
 				claimToolSession(conn, threadId);
 				redeliverPendingToolCalls(conn, threadId);
+				redeliverTargetedToolCalls(conn);
 			}
 		}
 	}
