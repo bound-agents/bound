@@ -19,7 +19,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.9",
-		"@playwright/test": "^1.65.1",
+		"@playwright/test": "^1.66.1",
 		"@types/bun": "latest",
 		"abbrev": "5.0.0",
 		"knip": "^6.56.0",
