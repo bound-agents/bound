@@ -305,6 +305,14 @@ export function sandboxDataDiskDir(dataDir: string): string {
 	return join(dataDir, "sandbox");
 }
 
+/**
+ * Host path of the web terminals' shared data disk (#828). Distinct from the
+ * `bms_bash` image, whose executor may hold it while a terminal is open.
+ */
+export function terminalDataDiskPath(dataDir: string): string {
+	return join(sandboxDataDiskDir(dataDir), "terminal.kwdata");
+}
+
 function describeDistro(spec: UnkernelDistroSpec): string {
 	if (spec.kind === "builtin") return "builtin";
 	if (spec.kind === "file") return `file:${spec.path}`;

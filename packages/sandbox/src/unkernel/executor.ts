@@ -73,6 +73,7 @@ import { type CommandContext, type CommandDefinition, loopContextStorage } from 
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
 import {
+	createUnkernelDataDiskFromTemplate,
 	ensureUnkernelDataDisk,
 	guestDiskFullHint,
 	type ResolvedUnkernelDataDisk,
@@ -765,10 +766,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		if (!spec) return null;
 		dataDiskResolution ??= ensureUnkernelDataDisk(spec, async (path) => {
 			const uk = (await getUnkernel()) as unknown as typeof import("unkernel/node");
-			const module = new WebAssembly.Module(loadUnkernelKernel(options.kernelPath));
-			const template = uk.bundledBoot(module).datadisk;
-			if (!template) throw new Error("the kernel image carries no data disk template");
-			await uk.createImageFromKwsparse(path, template);
+			await createUnkernelDataDiskFromTemplate(uk, loadUnkernelKernel(options.kernelPath), path);
 		});
 		try {
 			return await dataDiskResolution;

@@ -59,4 +59,51 @@ describe("createTerminalSessions (#613)", () => {
 		expect(infos).toEqual([{ paths: ["/home/user/x"] }]);
 		expect(await manager!.close(info.id)).toBe(true);
 	});
+
+	test("passes the shared data disk to distro terminals and notes a terminal that booted without it (#828)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const seen: Record<string, unknown>[] = [];
+		const infos: string[] = [];
+		const session = (dataDisk: unknown) => {
+			let end!: (e: { kind: "closed"; exitCode: null }) => void;
+			return {
+				output: new ReadableStream(),
+				write: async () => {},
+				resize: () => {},
+				close: async () => end({ kind: "closed", exitCode: null }),
+				ended: new Promise((r) => {
+					end = r;
+				}),
+				dataDisk,
+			};
+		};
+		const make = (distro: string | null) =>
+			createTerminalSessions({
+				clusterFs: fs,
+				db: new Database(":memory:"),
+				siteId: "s",
+				eventBus: new TypedEventEmitter(),
+				logger: { info: (m) => infos.push(m), warn: () => {} },
+				support: () => ({ supported: true }),
+				sandboxExecutor: { activeDistro: distro ? { path: distro } : null } as never,
+				dataDiskPath: "/data/sandbox/terminal.kwdata",
+				createSession: (async (options: Record<string, unknown>) => {
+					seen.push(options);
+					return session(seen.length === 1 ? { path: "/data/sandbox/terminal.kwdata" } : null);
+				}) as never,
+			});
+		const distroManager = make("/img/alpine");
+		const a = await distroManager!.create({ cols: 80, rows: 24 });
+		const b = await distroManager!.create({ cols: 80, rows: 24 });
+		expect(seen[0]?.dataDisk).toEqual({ path: "/data/sandbox/terminal.kwdata" });
+		expect(infos.filter((m) => m.includes("without the persistent data disk")).length).toBe(1);
+		await distroManager!.close(a.id);
+		await distroManager!.close(b.id);
+
+		// The embedded base system never gets the disk.
+		const baseManager = make(null);
+		const c = await baseManager!.create({ cols: 80, rows: 24 });
+		expect(seen[2]?.dataDisk).toBeUndefined();
+		await baseManager!.close(c.id);
+	});
 });

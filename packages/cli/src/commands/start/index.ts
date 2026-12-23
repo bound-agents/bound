@@ -89,6 +89,7 @@ import {
 	resolveSandboxDistro,
 	sandboxDataDiskDir,
 	subscribeClusterNetworkPolicy,
+	terminalDataDiskPath,
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
 import { initServer } from "./server.js";
@@ -799,6 +800,7 @@ async function bootNode(
 						serveStdioMcpApp,
 						mcpClients: mcpClientsMap,
 						sandboxExecutor: sandbox?.executor ?? null,
+						terminalDataDiskPath: terminalDataDiskPath(dataDir),
 						forceSyncReconnect,
 						credentialService,
 						vaultKeyRing,

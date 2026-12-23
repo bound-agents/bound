@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { MemoryFs } from "unkernel";
 import { createClusterFs } from "../cluster-fs";
-import { ensureUnkernelDataDisk, guestDiskFullHint } from "../unkernel/data-disk";
+import {
+	claimUnkernelDataDisk,
+	createUnkernelDataDiskFromTemplate,
+	ensureUnkernelDataDisk,
+	guestDiskFullHint,
+} from "../unkernel/data-disk";
 import { createUnkernelExecutor, UNKERNEL_GUEST_PATH } from "../unkernel/executor";
 
 let dir: string;
@@ -45,6 +50,55 @@ describe("ensureUnkernelDataDisk (#817)", () => {
 		await expect(ensureUnkernelDataDisk({ path }, async () => {})).rejects.toThrow(
 			"is not a regular file",
 		);
+	});
+});
+
+describe("claimUnkernelDataDisk (#828)", () => {
+	test("one holder at a time per resolved path; release is idempotent", () => {
+		const path = join(dir, "claim.kwdata");
+		const release = claimUnkernelDataDisk(path);
+		expect(release).not.toBeNull();
+		expect(claimUnkernelDataDisk(join(dir, ".", "claim.kwdata"))).toBeNull();
+		const other = claimUnkernelDataDisk(join(dir, "other.kwdata"));
+		expect(other).not.toBeNull();
+		release?.();
+		release?.();
+		const again = claimUnkernelDataDisk(path);
+		expect(again).not.toBeNull();
+		expect(claimUnkernelDataDisk(path)).toBeNull();
+		again?.();
+		other?.();
+	});
+});
+
+describe("createUnkernelDataDiskFromTemplate (#828)", () => {
+	// The smallest valid wasm module: magic plus version.
+	const kernel = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+	test("writes the kernel's datadisk template to the path", async () => {
+		const written: Array<[string, Uint8Array]> = [];
+		const template = new Uint8Array([1, 2, 3]);
+		await createUnkernelDataDiskFromTemplate(
+			{
+				bundledBoot: () => ({ datadisk: template }),
+				createImageFromKwsparse: async (p, img) => {
+					written.push([p, img]);
+				},
+			},
+			kernel,
+			"/x.kwdata",
+		);
+		expect(written).toEqual([["/x.kwdata", template]]);
+	});
+
+	test("rejects a kernel without a template", async () => {
+		await expect(
+			createUnkernelDataDiskFromTemplate(
+				{ bundledBoot: () => ({}), createImageFromKwsparse: async () => {} },
+				kernel,
+				"/x.kwdata",
+			),
+		).rejects.toThrow("carries no data disk template");
 	});
 });
 

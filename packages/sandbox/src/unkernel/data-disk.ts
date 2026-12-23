@@ -17,8 +17,11 @@
  * replicates instead is the declaration (a BMS MCP server's `runtimes`), and
  * each host installs from it once into its own disk.
  *
- * One image backs at most one running VM: the executor that owns it opens it
- * at boot and closes it at teardown.
+ * One image backs at most one running VM. The `bms_bash` and BMS MCP server
+ * executors each own a distinct image and open it at boot and close it at
+ * teardown. Web terminal VMs (#828) share one image, so each boot claims it
+ * first ({@link claimUnkernelDataDisk}); a terminal that finds it claimed
+ * boots without it.
  */
 
 import { existsSync, mkdirSync, statSync } from "node:fs";
@@ -64,6 +67,42 @@ export async function ensureUnkernelDataDisk(
 		throw new Error(`unkernel data disk ${path} is not a regular file`);
 	}
 	return { path, sizeBytes: stat.size, created };
+}
+
+/** Resolved image paths a running VM in this process holds now. */
+const claimedDataDisks = new Set<string>();
+
+/**
+ * Claim the image at `path` for one VM in this process. Returns the release
+ * function, or `null` while another holder has it. Releasing twice is a no-op.
+ */
+export function claimUnkernelDataDisk(path: string): (() => void) | null {
+	const key = resolvePath(path);
+	if (claimedDataDisks.has(key)) return null;
+	claimedDataDisks.add(key);
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		claimedDataDisks.delete(key);
+	};
+}
+
+/** The slice of `unkernel/node` that creates an image from the kernel's template. */
+export interface UnkernelDataDiskTemplateModule {
+	bundledBoot(module: WebAssembly.Module): { datadisk?: Uint8Array | null };
+	createImageFromKwsparse(path: string, image: Uint8Array): Promise<unknown>;
+}
+
+/** Create a fresh image at `path` from the `unkernel.datadisk` section of `kernel`. */
+export async function createUnkernelDataDiskFromTemplate(
+	uk: UnkernelDataDiskTemplateModule,
+	kernel: Uint8Array,
+	path: string,
+): Promise<void> {
+	const template = uk.bundledBoot(new WebAssembly.Module(kernel)).datadisk;
+	if (!template) throw new Error("the kernel image carries no data disk template");
+	await uk.createImageFromKwsparse(path, template);
 }
 
 const DISK_FULL =

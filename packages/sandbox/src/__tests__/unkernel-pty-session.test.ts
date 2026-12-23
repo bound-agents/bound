@@ -1,7 +1,11 @@
 import Database from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { MemoryFs } from "unkernel";
 import { createClusterFs } from "../cluster-fs";
 import { clampPtySize, spawnGuestPty, UNKERNEL_PTY_TERM } from "../unkernel/executor";
@@ -81,6 +85,7 @@ function harness(opts: { bootError?: Error; spawnError?: Error } = {}) {
 		bootOptions: null as Record<string, unknown> | null,
 		spawnArgs: null as unknown,
 		stops: 0,
+		syncs: 0,
 		execs: [] as unknown[],
 	};
 	const pty = fakePty();
@@ -107,6 +112,9 @@ function harness(opts: { bootError?: Error; spawnError?: Error } = {}) {
 				stop: () => {
 					state.stops++;
 					exit();
+				},
+				sync: async () => {
+					state.syncs++;
 				},
 				exited,
 				exec: async (...a: unknown[]) => {
@@ -398,5 +406,98 @@ describe("createUnkernelPtySession (#613)", () => {
 		session.kill("SIGHUP");
 		expect(await session.ended).toEqual({ kind: "signal", exitCode: null, signal: 1 });
 		expect(h.state.stops).toBe(1);
+	});
+
+	test("distro terminals share one data disk: one holder at a time, synced before stop (#828)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pty-data-disk-"));
+		try {
+			const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+			const created: string[] = [];
+			const dataDisk = {
+				path: join(dir, "terminal.kwdata"),
+				create: async (p: string) => {
+					created.push(p);
+					writeFileSync(p, new Uint8Array(4096));
+				},
+			};
+			const open = (h: ReturnType<typeof harness>) =>
+				createUnkernelPtySession({
+					clusterFs: fs,
+					loadModule: h.loadModule,
+					kernelPath: FAKE_KERNEL_PATH,
+					distroPath: "/images/alpine.kwroot",
+					dataDisk,
+				});
+			const first = harness();
+			const a = await open(first);
+			expect(first.state.bootOptions?.disks).toEqual([{ kind: "file", path: dataDisk.path }]);
+			expect(a.dataDisk?.path).toBe(dataDisk.path);
+
+			// A second terminal while the first is open never mounts the same image.
+			const second = harness();
+			const b = await open(second);
+			expect(second.state.bootOptions?.disks).toBeUndefined();
+			expect(b.dataDisk).toBeNull();
+			await b.close();
+			expect(second.state.syncs).toBe(0);
+
+			await a.close();
+			expect(first.state.syncs).toBe(1);
+			expect(first.state.stops).toBe(1);
+
+			// Reopening after close reuses the same image.
+			const third = harness();
+			const c = await open(third);
+			expect(third.state.bootOptions?.disks).toEqual([{ kind: "file", path: dataDisk.path }]);
+			await c.close();
+			expect(created).toEqual([dataDisk.path]);
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	});
+
+	test("a failed boot releases the data disk; base-system terminals never claim it (#828)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pty-data-disk-"));
+		try {
+			const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+			const dataDisk = {
+				path: join(dir, "terminal.kwdata"),
+				create: async (p: string) => writeFileSync(p, new Uint8Array(4096)),
+			};
+			const bad = harness({ bootError: new Error("boom") });
+			await expect(
+				createUnkernelPtySession({
+					clusterFs: fs,
+					loadModule: bad.loadModule,
+					kernelPath: FAKE_KERNEL_PATH,
+					distroPath: "/images/alpine.kwroot",
+					dataDisk,
+				}),
+			).rejects.toThrow("terminal boot failed: boom");
+
+			const base = harness();
+			const s = await createUnkernelPtySession({
+				clusterFs: fs,
+				loadModule: base.loadModule,
+				kernelPath: FAKE_KERNEL_PATH,
+				dataDisk,
+			});
+			expect(base.state.bootOptions?.disks).toBeUndefined();
+			expect(s.dataDisk).toBeNull();
+			await s.close();
+
+			const ok = harness();
+			const t = await createUnkernelPtySession({
+				clusterFs: fs,
+				loadModule: ok.loadModule,
+				kernelPath: FAKE_KERNEL_PATH,
+				distroPath: "/images/alpine.kwroot",
+				dataDisk,
+			});
+			expect(t.dataDisk?.path).toBe(dataDisk.path);
+			await t.close();
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
 	});
 });

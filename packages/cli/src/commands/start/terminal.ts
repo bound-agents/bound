@@ -24,6 +24,11 @@ export interface TerminalWiringDeps {
 	logger: Pick<Logger, "info" | "warn">;
 	/** The agent executor: a terminal boots the distro image it already resolved. */
 	sandboxExecutor?: UnkernelExecutor | null;
+	/**
+	 * Host path of the terminals' shared persistent data disk (#828). The first
+	 * open terminal on a distro image holds it; others boot without it.
+	 */
+	dataDiskPath?: string;
 	/** Session factory override (tests). */
 	createSession?: typeof createUnkernelPtySession;
 	support?: () => { supported: boolean };
@@ -46,6 +51,7 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 				cols,
 				rows,
 				...(distroPath && { distroPath }),
+				...(distroPath && deps.dataDiskPath && { dataDisk: { path: deps.dataDiskPath } }),
 				onConflict: (paths) =>
 					deps.logger.info("terminal flush overwrote concurrent edits (last writer wins)", {
 						paths,
@@ -56,6 +62,12 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 					}),
 			};
 			const session = await createSession(options);
+			if (options.dataDisk && !session.dataDisk) {
+				deps.logger.info(
+					"terminal booted without the persistent data disk: another terminal holds it, so root changes last until this one closes",
+					{ path: options.dataDisk.path },
+				);
+			}
 			return {
 				output: session.output,
 				write: (data) => session.write(data),

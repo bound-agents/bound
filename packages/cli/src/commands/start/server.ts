@@ -555,6 +555,8 @@ export interface ServerDeps {
 	 * records an infrastructure error instead of executing.
 	 */
 	sandboxExecutor?: UnkernelExecutor | null;
+	/** Host path of the web terminals' shared persistent data disk (#828). */
+	terminalDataDiskPath?: string;
 }
 
 export async function initServer(deps: ServerDeps): Promise<ServerResult> {
@@ -585,6 +587,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		refreshModelsDev,
 		oauthProviders,
 		sandboxExecutor,
+		terminalDataDiskPath,
 		credentialService,
 		getMcpConfig,
 		vaultKeyRing,
@@ -662,6 +665,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			eventBus: appContext.eventBus,
 			logger: appContext.logger,
 			sandboxExecutor: sandboxExecutor ?? null,
+			...(terminalDataDiskPath && { dataDiskPath: terminalDataDiskPath }),
 		});
 
 		webServer = await createWebServer(appContext.db, appContext.eventBus, {

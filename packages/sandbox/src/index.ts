@@ -19,6 +19,7 @@ export { persistWorkspaceChanges } from "./fs-persist";
 
 export { createSandbox, type Sandbox, type SandboxConfig } from "./sandbox-factory";
 export {
+	claimUnkernelDataDisk,
 	ensureUnkernelDataDisk,
 	guestDiskFullHint,
 	type ResolvedUnkernelDataDisk,

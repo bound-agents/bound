@@ -29,6 +29,14 @@ import { persistWorkspaceChanges } from "../fs-persist";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
 import {
+	claimUnkernelDataDisk,
+	createUnkernelDataDiskFromTemplate,
+	ensureUnkernelDataDisk,
+	type ResolvedUnkernelDataDisk,
+	type UnkernelDataDiskOptions,
+	type UnkernelDataDiskTemplateModule,
+} from "./data-disk";
+import {
 	type GuestPtySpawner,
 	spawnGuestPty,
 	type UnkernelPty,
@@ -50,6 +58,8 @@ const DEFAULT_FLUSH_DEBOUNCE_MS = 750;
 const DEFAULT_INBOUND_DEBOUNCE_MS = 50;
 const DEFAULT_MEMORY_MIB = 256;
 const STOP_WAIT_MS = 5_000;
+/** How long teardown waits for the guest to sync its data disk before stopping it. */
+const DATA_DISK_SYNC_WAIT_MS = 5_000;
 
 /** A guest `MemoryFs` change, as `onChange` reports it. */
 interface GuestChange {
@@ -66,6 +76,7 @@ export interface PtyGuestFs extends GuestTreeFs {
 /** The booted kernel: a pty spawner plus the lifecycle calls teardown needs. */
 interface PtyKernel extends GuestPtySpawner {
 	stop(): unknown;
+	sync?(): unknown;
 	readonly exited: Promise<unknown>;
 	exec?(file: string, args: readonly string[], opts?: Record<string, unknown>): Promise<unknown>;
 }
@@ -95,6 +106,13 @@ export interface UnkernelPtySessionOptions {
 	memoryMiB?: number;
 	/** Read-only distro image path (the agent executor's resolved image); default the base system. */
 	distroPath?: string;
+	/**
+	 * Persistent data disk for the guest root's changes (#828), attached only
+	 * with `distroPath`. Every terminal shares one image, so a boot claims it
+	 * first; while another terminal holds it this one boots without it (its
+	 * root changes then last only until it closes) and `dataDisk` reports null.
+	 */
+	dataDisk?: UnkernelDataDiskOptions;
 	/** Idle debounce before guest writes flush back, in ms. Default 750. */
 	flushDebounceMs?: number;
 	/** Debounce for inbound host edits, in ms. Default 50. */
@@ -117,6 +135,8 @@ export interface UnkernelPtySession extends UnkernelPty {
 	flush(): Promise<void>;
 	/** Guest-relative paths dirtied since the last flush. */
 	readonly dirtyPaths: ReadonlySet<string>;
+	/** The data disk this VM booted with, or `null` (none configured, held by another terminal, or a base-system boot). */
+	readonly dataDisk: ResolvedUnkernelDataDisk | null;
 }
 
 function errorText(error: unknown): string {
@@ -132,6 +152,29 @@ function normalizeGuestPath(path: string): string {
 
 async function defaultLoadModule(): Promise<PtyKernelModule> {
 	return (await import("unkernel")) as unknown as PtyKernelModule;
+}
+
+/**
+ * Claim and open the session's data disk, or `null` when none applies or
+ * another terminal holds it. The returned release must run after the VM stops.
+ */
+async function acquireDataDisk(
+	options: UnkernelPtySessionOptions,
+): Promise<{ disk: ResolvedUnkernelDataDisk; release: () => void } | null> {
+	const spec = options.dataDisk;
+	if (!spec || !options.distroPath) return null;
+	const release = claimUnkernelDataDisk(spec.path);
+	if (!release) return null;
+	try {
+		const disk = await ensureUnkernelDataDisk(spec, async (path) => {
+			const uk = (await import("unkernel/node")) as unknown as UnkernelDataDiskTemplateModule;
+			await createUnkernelDataDiskFromTemplate(uk, loadUnkernelKernel(options.kernelPath), path);
+		});
+		return { disk, release };
+	} catch (error) {
+		release();
+		throw new Error(`unkernel data disk ${spec.path}: ${errorText(error)}`, { cause: error });
+	}
 }
 
 /**
@@ -312,10 +355,20 @@ export async function createUnkernelPtySession(
 	};
 
 	let kernel: PtyKernel | null = null;
+	let dataDisk: Awaited<ReturnType<typeof acquireDataDisk>> = null;
+	try {
+		dataDisk = await acquireDataDisk(options);
+	} catch (error) {
+		unsubscribeGuest();
+		throw new Error(`unkernel: terminal boot failed: ${errorText(error)}`);
+	}
+	const bootDisk = dataDisk?.disk ?? null;
+	const releaseDisk = dataDisk?.release ?? (() => {});
 	try {
 		kernel = await uk.createKernel({
 			kernel: loadUnkernelKernel(options.kernelPath),
 			...(options.distroPath ? { distro: options.distroPath } : {}),
+			...(bootDisk ? { disks: [{ kind: "file", path: bootDisk.path }] } : {}),
 			memoryMiB: options.memoryMiB ?? DEFAULT_MEMORY_MIB,
 			memoryFallbackMiB: [],
 			cpus: 1,
@@ -326,26 +379,40 @@ export async function createUnkernelPtySession(
 		});
 	} catch (error) {
 		unsubscribeGuest();
+		releaseDisk();
 		throw new Error(`unkernel: terminal boot failed: ${errorText(error)}`);
 	}
 	const vm = kernel;
 
+	/** Bounded wait for `promise`, so a stuck guest cannot hold teardown. */
+	async function bounded(promise: Promise<unknown>, ms: number): Promise<void> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			promise.catch(() => null),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, ms);
+				timer.unref?.();
+			}),
+		]);
+		if (timer !== undefined) clearTimeout(timer);
+	}
+
 	async function stopVm(): Promise<void> {
+		// Flush the guest's page cache to the data disk before the worker is killed.
+		if (bootDisk && typeof vm.sync === "function") {
+			await bounded(
+				Promise.resolve().then(() => vm.sync?.()),
+				DATA_DISK_SYNC_WAIT_MS,
+			);
+		}
 		try {
 			const stopped = vm.stop() as unknown;
 			if (stopped instanceof Promise) await stopped.catch(() => {});
 		} catch {
 			// A VM that already exited may refuse stop().
 		}
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([
-			Promise.resolve(vm.exited).catch(() => null),
-			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, STOP_WAIT_MS);
-				timer.unref?.();
-			}),
-		]);
-		if (timer !== undefined) clearTimeout(timer);
+		await bounded(Promise.resolve(vm.exited), STOP_WAIT_MS);
+		releaseDisk();
 	}
 
 	let pty: UnkernelPty;
@@ -405,5 +472,6 @@ export async function createUnkernelPtySession(
 		get dirtyPaths() {
 			return dirty;
 		},
+		dataDisk: bootDisk,
 	};
 }
