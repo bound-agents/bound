@@ -309,10 +309,23 @@ export function countTokens(text: string): number {
 const IMAGE_BLOCK_TOKEN_ESTIMATE = 1_600;
 
 /**
+ * Thinking-block fields that never reach the provider as billed input.
+ *
+ * `signature` is the Anthropic/Bedrock cryptographic proof over the reasoning
+ * text. It is echoed back for verification but is not tokenized as input, and
+ * since adaptive thinking with block binding it runs to ~9k characters per
+ * block, so counting it inflated the history estimate by roughly 2x on long
+ * threads (#819). `reasoning_origin` is a Bound-local provenance stamp that is
+ * never serialized onto the wire at all.
+ */
+const UNBILLED_THINKING_FIELDS = ["signature", "reasoning_origin"] as const;
+
+/**
  * Count tokens in message content (string or content block array).
  * For text blocks, counts tokens of the text content.
  * For image/document blocks, uses a fixed estimate (see
  * {@link IMAGE_BLOCK_TOKEN_ESTIMATE}) rather than tokenizing the base64 payload.
+ * For thinking blocks, omits the fields in {@link UNBILLED_THINKING_FIELDS}.
  * For other block types (tool_use, etc.), counts tokens of the JSON representation.
  */
 export function countContentTokens(content: string | TokenCountableBlock[]): number {
@@ -330,6 +343,11 @@ export function countContentTokens(content: string | TokenCountableBlock[]): num
 				data?: unknown;
 			};
 			return sum + IMAGE_BLOCK_TOKEN_ESTIMATE + countTokens(JSON.stringify(rest));
+		}
+		if (block.type === "thinking") {
+			const billed: Record<string, unknown> = { ...block };
+			for (const field of UNBILLED_THINKING_FIELDS) delete billed[field];
+			return sum + countTokens(JSON.stringify(billed));
 		}
 		return sum + countTokens(JSON.stringify(block));
 	}, 0);

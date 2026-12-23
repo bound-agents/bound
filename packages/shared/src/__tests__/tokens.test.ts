@@ -117,6 +117,23 @@ describe("tokens", () => {
 			expect(countContentTokens(content)).toBe(expected);
 		});
 
+		it("thinking blocks exclude unbilled signature and provenance bytes (#819)", () => {
+			const thinking = "First check the config loader, then the schema.";
+			const bare = { type: "thinking", thinking };
+			const signed = {
+				type: "thinking",
+				thinking,
+				signature: "EqQBCkgIARABGAIiQ".repeat(600),
+				reasoning_origin: "bedrock:us-west-2",
+			};
+			expect(countContentTokens([signed])).toBe(countTokens(JSON.stringify(bare)));
+			// The reasoning text itself is still billed input.
+			expect(countContentTokens([signed])).toBeGreaterThanOrEqual(countTokens(thinking));
+			// Non-thinking blocks keep their full JSON count.
+			const toolUse = { type: "tool_use", id: "t", name: "n", input: { signature: "x" } };
+			expect(countContentTokens([toolUse])).toBe(countTokens(JSON.stringify(toolUse)));
+		});
+
 		it("does not submit multi-megabyte image or document base64 payloads to the tokenizer", () => {
 			const imagePayload = "A".repeat(5_000_000);
 			const documentPayload = "B".repeat(3_000_000);
