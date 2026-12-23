@@ -53,6 +53,11 @@ bun run build
 bun run --cwd packages/docs check                    # Markdown lint, Astro build, sidebar & link checks
 ```
 
+Set `BOUND_TYPECHECK_INCREMENTAL=1` when running `bun run typecheck`, `bun check`,
+or `git commit` to reuse Bun's per-package typecheck cache locally. The pre-commit
+hook still runs lint, static invariant checks, and affected tests. Without the
+opt-in, and always in CI, typechecking runs in full.
+
 ## Repo Layout
 
 13 workspace packages (12 runtime packages plus `docs`). Full dependency graph and request/sync flows live in [docs/design/architecture.md](docs/design/architecture.md).

@@ -8,6 +8,8 @@
  * during the pre-commit gate on memory-constrained hosts.)
  *
  * Usage: bun scripts/typecheck-all.ts [package ...]
+ * Set BOUND_TYPECHECK_INCREMENTAL=1 to opt into Bun's per-project cache locally.
+ * CI always runs the full check.
  * Set BOUND_TYPECHECK_CONCURRENCY > 1 to restore parallelism where memory
  * allows (e.g. CI). Fails with the failing package names; the full set is
  * always reported so one early failure never hides the rest.
@@ -18,6 +20,7 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 
 const root = process.cwd();
+const incremental = process.env.BOUND_TYPECHECK_INCREMENTAL === "1" && !process.env.CI;
 const parsedConcurrency = Number.parseInt(process.env.BOUND_TYPECHECK_CONCURRENCY ?? "1", 10);
 const concurrency =
 	Number.isFinite(parsedConcurrency) && parsedConcurrency > 0 ? parsedConcurrency : 1;
@@ -50,7 +53,9 @@ if (packages.length === 0) {
 function runPackage(pkg: string): Promise<boolean> {
 	return new Promise((resolve) => {
 		console.log(`[typecheck-all] ${pkg}: start`);
-		const child = spawn(process.execPath, ["run", "typecheck"], {
+		const args = ["run", "typecheck"];
+		if (incremental) args.push("-i");
+		const child = spawn(process.execPath, args, {
 			cwd: join(root, "packages", pkg),
 		});
 		const forward = (source: Readable | null, out: NodeJS.WriteStream) => {
