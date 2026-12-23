@@ -1,19 +1,35 @@
 /**
- * Repeatable large-history benchmark for cold vs warm `assembleContext`.
+ * Repeatable large-history benchmark for cold vs warm `assembleContext`,
+ * including restart and cache-loss cases (#705).
  *
  * Seeds a long synthetic thread (user/assistant turns interleaved with tool
- * call/result cycles) into a temp SQLite DB, then runs `assembleContext` once
- * in a fresh process (cold: empty token caches) and N more times (warm: token
- * caches populated). Per-phase timings come from the same
- * `context.*_ms` attributes production records on `agent-loop.assemble-context`.
+ * call/result cycles) into a temp SQLite DB, then measures three cases:
  *
- *   bun run packages/agent/scripts/context-assembly-bench.ts [--turns 1500] [--runs 5]
+ *   seeded     The seeding process assembles once (cold token caches) and N
+ *              more times (warm). This is the original cold/warm comparison.
+ *   cache-loss Same process, every token memo cache cleared before each run
+ *              (content, per-message identity and per-piece caches). The
+ *              cl100k rank map, JIT state and SQLite page cache survive, so
+ *              `cache-loss history - warm history` is the first-pass
+ *              tokenization cost that persisted or warmed counts could save.
+ *   restart    Each sample is a fresh `bun` process opening the same DB file:
+ *              empty caches, cold JIT, cold SQLite page cache. The child loads
+ *              the cl100k rank map first and reports that separately
+ *              (`ranks`), then runs one cold and N warm assemblies.
+ *
+ * Per-phase timings come from the same `context.*_ms` attributes production
+ * records on `agent-loop.assemble-context`. Memory is `process.memoryUsage()`
+ * in MB before the first assembly and after the last one.
+ *
+ *   bun run packages/agent/scripts/context-assembly-bench.ts \
+ *     [--turns 1500] [--runs 5] [--restarts 3] [--window 240000]
  */
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
+import { __tokenCacheStats } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
@@ -28,10 +44,101 @@ function arg(name: string, fallback: number): number {
 	const i = process.argv.indexOf(`--${name}`);
 	return i >= 0 ? Number(process.argv[i + 1]) : fallback;
 }
+function strArg(name: string): string | undefined {
+	const i = process.argv.indexOf(`--${name}`);
+	return i >= 0 ? process.argv[i + 1] : undefined;
+}
 
 const TURNS = arg("turns", 1500);
 const RUNS = arg("runs", 5);
+const RESTARTS = arg("restarts", 3);
 const CONTEXT_WINDOW = arg("window", 240_000);
+const CHILD_DB = strArg("child-db");
+
+type Attrs = Record<string, unknown>;
+interface Sample {
+	label: string;
+	wallMs: number;
+	attrs: Attrs;
+	messages: number;
+}
+interface Memory {
+	rssMb: number;
+	heapMb: number;
+}
+interface ChildReport {
+	ranksMs: number;
+	samples: Sample[];
+	before: Memory;
+	after: Memory;
+	idEntries: number;
+	contentEntries: number;
+	contentMb: number;
+}
+
+const tokenStats = __tokenCacheStats;
+
+function memory(): Memory {
+	const m = process.memoryUsage();
+	return { rssMb: m.rss / 1e6, heapMb: m.heapUsed / 1e6 };
+}
+
+/** Clears every token memo cache (content, identity, per-piece); keeps the rank map. */
+function dropTokenCaches(): void {
+	tokenStats().useReferenceTokenizer(false);
+}
+
+context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+const provider = new TracerProvider({
+	spanProcessors: [new SimpleSpanProcessor({ exporter: new InMemorySpanExporter() })],
+});
+trace.setGlobalTracerProvider(provider);
+
+function runOnce(
+	db: ReturnType<typeof createDatabase>,
+	threadId: string,
+	userId: string,
+	label: string,
+): Sample {
+	const parent = trace.getTracer("bench").startSpan("agent-loop.assemble-context");
+	const start = performance.now();
+	const result = context.with(trace.setSpan(context.active(), parent), () =>
+		assembleContext({ db, threadId, userId, contextWindow: CONTEXT_WINDOW }),
+	);
+	const wallMs = performance.now() - start;
+	const attrs = { ...(parent as unknown as { attributes: Attrs }).attributes };
+	parent.end();
+	return { label, wallMs, attrs, messages: result.messages.length };
+}
+
+if (CHILD_DB) {
+	// Restart sample: fresh process over an existing DB.
+	const threadId = strArg("thread") as string;
+	const userId = strArg("user") as string;
+	const before = memory();
+	const ranksStart = performance.now();
+	tokenStats().fastCount("load cl100k ranks");
+	const ranksMs = performance.now() - ranksStart;
+	const db = createDatabase(CHILD_DB);
+	const samples: Sample[] = [];
+	for (let i = 0; i <= RUNS; i++) {
+		samples.push(runOnce(db, threadId, userId, i === 0 ? "cold" : `warm${i}`));
+	}
+	const stats = tokenStats();
+	const report: ChildReport = {
+		ranksMs,
+		samples,
+		before,
+		after: memory(),
+		idEntries: stats.idSize,
+		contentEntries: stats.size,
+		contentMb: stats.bytes / 1e6,
+	};
+	db.close();
+	await provider.shutdown();
+	console.log(JSON.stringify(report));
+	process.exit(0);
+}
 
 // Deterministic pseudo-random content so every run tokenizes the same bytes.
 let seed = 42;
@@ -58,7 +165,8 @@ function prose(words: number): string {
 	return out.join(" ");
 }
 const tmpDir = mkdtempSync(join(tmpdir(), "ctx-bench-"));
-const db = createDatabase(join(tmpDir, "bench.db"));
+const dbPath = join(tmpDir, "bench.db");
+const db = createDatabase(dbPath);
 applySchema(db);
 applyMetricsSchema(db);
 
@@ -120,38 +228,96 @@ db.transaction(() => {
 	}
 })();
 
-context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
-const provider = new TracerProvider({
-	spanProcessors: [new SimpleSpanProcessor({ exporter: new InMemorySpanExporter() })],
-});
-trace.setGlobalTracerProvider(provider);
-
-type Attrs = Record<string, unknown>;
-function runOnce(): { wallMs: number; attrs: Attrs; messages: number } {
-	const parent = trace.getTracer("bench").startSpan("agent-loop.assemble-context");
-	const start = performance.now();
-	const result = context.with(trace.setSpan(context.active(), parent), () =>
-		assembleContext({ db, threadId, userId, contextWindow: CONTEXT_WINDOW }),
-	);
-	const wallMs = performance.now() - start;
-	const attrs = { ...(parent as unknown as { attributes: Attrs }).attributes };
-	parent.end();
-	return { wallMs, attrs, messages: result.messages.length };
-}
-
 const fmt = (n: unknown) => (typeof n === "number" ? n.toFixed(0).padStart(6) : "     -");
+const fmtMb = (m: Memory) => `rss ${m.rssMb.toFixed(0)} MB, heap ${m.heapMb.toFixed(0)} MB`;
+const header = "case        run    wall  assembly  history  contextualize  budget  out_msgs";
+function line(kase: string, s: Sample): string {
+	return `${kase.padEnd(11)} ${s.label.padEnd(5)} ${fmt(s.wallMs)} ${fmt(s.attrs["context.assembly_ms"])}    ${fmt(s.attrs["context.history_ms"])}         ${fmt(s.attrs["context.contextualize_ms"])}  ${fmt(s.attrs["context.budget_ms"])}  ${s.messages}`;
+}
+const median = (xs: number[]): number => {
+	const sorted = [...xs].sort((a, b) => a - b);
+	return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
+};
+const hist = (s: Sample) => (s.attrs["context.history_ms"] as number) ?? Number.NaN;
+
 console.log(
 	`thread: ${TURNS} turns, ${db.query("SELECT count(*) AS n FROM messages").get()?.n ?? "?"} rows, ${(totalChars / 1e6).toFixed(2)} MB content, window ${CONTEXT_WINDOW}`,
 );
-console.log("run    wall  assembly  history  contextualize  budget  out_msgs");
-const rows: Array<{ wallMs: number; attrs: Attrs }> = [];
+console.log(header);
+
+// Case 1: seeded process, cold then warm.
+const seededBefore = memory();
+const seeded: Sample[] = [];
 for (let i = 0; i <= RUNS; i++) {
-	const r = runOnce();
-	rows.push(r);
+	const s = runOnce(db, threadId, userId, i === 0 ? "cold" : `warm${i}`);
+	seeded.push(s);
+	console.log(line("seeded", s));
+}
+const seededAfter = memory();
+const warmCaches = tokenStats();
+const warmCacheLine = `token caches: ${warmCaches.idSize} identity entries, ${warmCaches.size} content entries (${(warmCaches.bytes / 1e6).toFixed(1)} MB of keys)`;
+
+// Case 2: in-process cache loss before every run.
+const lost: Sample[] = [];
+for (let i = 1; i <= RUNS; i++) {
+	dropTokenCaches();
+	const s = runOnce(db, threadId, userId, `lost${i}`);
+	lost.push(s);
+	console.log(line("cache-loss", s));
+}
+const lostAfter = memory();
+
+// Case 3: fresh processes over the same DB file.
+const restarts: ChildReport[] = [];
+for (let i = 1; i <= RESTARTS; i++) {
+	const child = Bun.spawnSync(
+		[
+			process.execPath,
+			import.meta.path,
+			"--child-db",
+			dbPath,
+			"--thread",
+			threadId,
+			"--user",
+			userId,
+			"--runs",
+			String(RUNS),
+			"--window",
+			String(CONTEXT_WINDOW),
+		],
+		{ stdout: "pipe", stderr: "inherit" },
+	);
+	if (child.exitCode !== 0) throw new Error(`restart sample ${i} exited ${child.exitCode}`);
+	const out = child.stdout.toString().trim().split("\n").pop() ?? "";
+	const report = JSON.parse(out) as ChildReport;
+	restarts.push(report);
+	for (const s of report.samples) console.log(line(`restart${i}`, s));
+}
+
+const warmHistory = median(seeded.slice(1).map(hist));
+const lostHistory = median(lost.map(hist));
+const restartHistory = median(restarts.map((r) => hist(r.samples[0] as Sample)));
+const restartRanks = median(restarts.map((r) => r.ranksMs));
+const restartWall = median(restarts.map((r) => (r.samples[0] as Sample).wallMs));
+const restartWarmWall = median(restarts.flatMap((r) => r.samples.slice(1).map((s) => s.wallMs)));
+console.log("");
+console.log(warmCacheLine);
+console.log(`memory seeded:     before ${fmtMb(seededBefore)}; after warm ${fmtMb(seededAfter)}`);
+console.log(`memory cache-loss: after ${fmtMb(lostAfter)}`);
+for (const [i, r] of restarts.entries()) {
 	console.log(
-		`${(i === 0 ? "cold" : `warm${i}`).padEnd(5)} ${fmt(r.wallMs)} ${fmt(r.attrs["context.assembly_ms"])}    ${fmt(r.attrs["context.history_ms"])}         ${fmt(r.attrs["context.contextualize_ms"])}  ${fmt(r.attrs["context.budget_ms"])}  ${r.messages}`,
+		`memory restart${i + 1}:   before ${fmtMb(r.before)}; after ${fmtMb(r.after)}; ${r.idEntries} identity entries`,
 	);
 }
+console.log(
+	`median history_ms: warm ${warmHistory.toFixed(0)}, cache-loss ${lostHistory.toFixed(0)}, restart cold ${restartHistory.toFixed(0)} (+ ranks load ${restartRanks.toFixed(0)})`,
+);
+console.log(
+	`first-pass tokenization (cache-loss - warm history): ${(lostHistory - warmHistory).toFixed(0)} ms`,
+);
+console.log(
+	`median restart wall: cold ${restartWall.toFixed(0)} ms (+ ranks ${restartRanks.toFixed(0)}), warm ${restartWarmWall.toFixed(0)} ms`,
+);
 
 db.close();
 await provider.shutdown();
