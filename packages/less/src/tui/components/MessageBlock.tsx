@@ -163,28 +163,13 @@ function splitDiffLines(text: string): string[] {
 	return (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
 }
 
-/** Small line-level LCS diff; edit previews are capped and source files are ordinary code files. */
 function lineDiff(before: string, after: string): DiffLine[] {
-	const a = splitDiffLines(before);
-	const b = splitDiffLines(after);
-	const lcs = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
-	for (let i = a.length - 1; i >= 0; i--) {
-		for (let j = b.length - 1; j >= 0; j--) {
-			lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-		}
-	}
+	// The preview compares logical lines, not whether the last one has an LF.
+	const terminate = (text: string) => (text === "" || text.endsWith("\n") ? text : `${text}\n`);
 	const lines: DiffLine[] = [];
-	let i = 0;
-	let j = 0;
-	while (i < a.length || j < b.length) {
-		if (i < a.length && j < b.length && a[i] === b[j]) {
-			lines.push({ kind: "same", text: a[i++] });
-			j++;
-		} else if (j < b.length && (i === a.length || lcs[i][j + 1] >= lcs[i + 1][j])) {
-			lines.push({ kind: "added", text: b[j++] });
-		} else {
-			lines.push({ kind: "removed", text: a[i++] });
-		}
+	for (const change of Bun.diff.lines(terminate(before), terminate(after))) {
+		const kind = change.added ? "added" : change.removed ? "removed" : "same";
+		for (const text of splitDiffLines(change.value)) lines.push({ kind, text });
 	}
 	return lines;
 }

@@ -188,6 +188,38 @@ describe("MessageBlock", () => {
 		}
 	});
 
+	it("renders a one-line edit in a 12,000-line file within the preview budget", () => {
+		const dir = mkdtempSync(join(tmpdir(), "bound-large-edit-diff-"));
+		const filePath = join(dir, "sample.txt");
+		const before = Array.from({ length: 12_000 }, (_, i) => `original line ${i + 1}`).join("\n");
+		const anchor = formatWithHashes(before).split("\n")[5999].split("|")[0];
+		const edits = [{ start: anchor, end: anchor, content: "replacement line 6000" }];
+		const message = messageFixture({
+			id: "large-edit-call",
+			role: "tool_call",
+			content: JSON.stringify([
+				{
+					type: "tool_use",
+					id: "large-edit",
+					name: "boundless_edit",
+					input: { file_path: filePath, edits },
+				},
+			]),
+		});
+		try {
+			writeFileSync(filePath, before);
+			const start = performance.now();
+			const frame = renderMessageBlock(message, { terminalColumns: 120 }).lastFrame() ?? "";
+			// Allow headroom for Ink and a busy runner, not a 144M-cell LCS table.
+			expect(performance.now() - start).toBeLessThan(500);
+			expect(frame).toContain("− original line 6000");
+			expect(frame).toContain("+ replacement line 6000");
+			expect(frame).not.toContain("original line 5999");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("marks unreadable hashline removal counts as estimates", () => {
 		const edits = [{ start: "4:aaaa", end: "6:bbbb", content: "replacement" }];
 		const message = messageFixture({

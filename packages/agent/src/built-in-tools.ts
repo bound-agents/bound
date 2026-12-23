@@ -216,108 +216,13 @@ function isExpectedFsError(err: unknown, code: string): err is Error & { code?: 
 // ─── Unified diff ───────────────────────────────────────────────────
 
 function unifiedDiff(path: string, oldText: string, newText: string): string {
-	const oldLines = oldText.split("\n");
-	const newLines = newText.split("\n");
-
-	const hunks: string[] = [];
-	hunks.push(`--- ${path}`);
-	hunks.push(`+++ ${path}`);
-
-	// Simple LCS-based diff with context
-	const CONTEXT = 3;
-
-	// Build edit script via Myers-like approach (simplified O(n*m))
-	type Change = { type: "keep" | "del" | "add"; line: string };
-	const changes: Change[] = [];
-
-	// LCS table
-	const m = oldLines.length;
-	const n = newLines.length;
-	const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-	for (let i = m - 1; i >= 0; i--) {
-		for (let j = n - 1; j >= 0; j--) {
-			if (oldLines[i] === newLines[j]) {
-				dp[i][j] = dp[i + 1][j + 1] + 1;
-			} else {
-				dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-			}
-		}
-	}
-
-	let i = 0;
-	let j = 0;
-	while (i < m || j < n) {
-		if (i < m && j < n && oldLines[i] === newLines[j]) {
-			changes.push({ type: "keep", line: oldLines[i] });
-			i++;
-			j++;
-		} else if (j < n && (i >= m || dp[i][j + 1] >= dp[i + 1][j])) {
-			changes.push({ type: "add", line: newLines[j] });
-			j++;
-		} else {
-			changes.push({ type: "del", line: oldLines[i] });
-			i++;
-		}
-	}
-
-	// Group changes into hunks with context
-	let ci = 0;
-	while (ci < changes.length) {
-		// Find next changed line
-		while (ci < changes.length && changes[ci].type === "keep") ci++;
-		if (ci >= changes.length) break;
-
-		const hunkStart = Math.max(0, ci - CONTEXT);
-		// Find end of this change group (include context between nearby changes)
-		let hunkEnd = ci;
-		while (hunkEnd < changes.length) {
-			if (changes[hunkEnd].type !== "keep") {
-				hunkEnd++;
-				continue;
-			}
-			// Check if there's another change within context distance
-			let nextChange = hunkEnd;
-			while (nextChange < changes.length && changes[nextChange].type === "keep") nextChange++;
-			if (nextChange < changes.length && nextChange - hunkEnd <= CONTEXT * 2) {
-				hunkEnd = nextChange + 1;
-			} else {
-				break;
-			}
-		}
-		hunkEnd = Math.min(changes.length, hunkEnd + CONTEXT);
-
-		// Compute line numbers
-		let oldStart = 1;
-		let newStart = 1;
-		for (let k = 0; k < hunkStart; k++) {
-			if (changes[k].type === "keep" || changes[k].type === "del") oldStart++;
-			if (changes[k].type === "keep" || changes[k].type === "add") newStart++;
-		}
-
-		let oldCount = 0;
-		let newCount = 0;
-		const hunkLines: string[] = [];
-		for (let k = hunkStart; k < hunkEnd; k++) {
-			const c = changes[k];
-			if (c.type === "keep") {
-				hunkLines.push(` ${c.line}`);
-				oldCount++;
-				newCount++;
-			} else if (c.type === "del") {
-				hunkLines.push(`-${c.line}`);
-				oldCount++;
-			} else {
-				hunkLines.push(`+${c.line}`);
-				newCount++;
-			}
-		}
-
-		hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
-		hunks.push(...hunkLines);
-		ci = hunkEnd;
-	}
-
-	return hunks.join("\n");
+	// Bun omits the file headers when there are no hunks. Keep the target in the tool result.
+	if (oldText === newText) return `--- ${path}\n+++ ${path}`;
+	return Bun.diff.createPatch(oldText, newText, {
+		oldFileName: path,
+		newFileName: path,
+		context: 3,
+	});
 }
 
 // ─── Image detection ────────────────────────────────────────────────

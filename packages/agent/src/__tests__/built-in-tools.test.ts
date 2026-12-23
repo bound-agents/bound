@@ -518,6 +518,78 @@ describe("built-in-tools", () => {
 			expect(await fs.readFile("/home/user/code.ts")).toBe("const x = 42;\nconst y = 2;\n");
 		});
 
+		it("keeps three context lines and correct ranges across separated hunks", async () => {
+			const path = "context.txt";
+			const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+			fs.writeFileSync(`/home/user/${path}`, `${lines.join("\n")}\n`);
+			const result = await tool("bms_edit").execute({
+				path,
+				edits: [
+					{ start: anchor(5, "line 5"), end: anchor(5, "line 5"), content: "first\nextra" },
+					{ start: anchor(15, "line 15"), end: anchor(15, "line 15"), content: "" },
+				],
+			});
+			expect(result).toBe(
+				[
+					`--- /home/user/${path}`,
+					`+++ /home/user/${path}`,
+					"@@ -2,7 +2,8 @@",
+					" line 2",
+					" line 3",
+					" line 4",
+					"-line 5",
+					"+first",
+					"+extra",
+					" line 6",
+					" line 7",
+					" line 8",
+					"@@ -12,7 +13,6 @@",
+					" line 12",
+					" line 13",
+					" line 14",
+					"-line 15",
+					" line 16",
+					" line 17",
+					" line 18",
+					"",
+				].join("\n"),
+			);
+		});
+
+		it("marks unterminated lines on both sides of a patch", async () => {
+			const path = "/home/user/unterminated.txt";
+			fs.writeFileSync(path, "keep\nold");
+			const result = await tool("bms_edit").execute({
+				path,
+				edits: [{ start: anchor(2, "old"), end: anchor(2, "old"), content: "new" }],
+			});
+			expect(result).toBe(
+				`--- ${path}\n+++ ${path}\n@@ -1,2 +1,2 @@\n keep\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n`,
+			);
+			expect(await fs.readFile(path)).toBe("keep\nnew");
+		});
+
+		it("uses a zero-length new range when deleting the entire file", async () => {
+			const path = "/home/user/empty.txt";
+			fs.writeFileSync(path, "old\n");
+			const result = await tool("bms_edit").execute({
+				path,
+				edits: [{ start: anchor(1, "old"), end: anchor(1, "old"), content: "" }],
+			});
+			expect(result).toBe(`--- ${path}\n+++ ${path}\n@@ -1 +0,0 @@\n-old\n`);
+			expect(await fs.readFile(path)).toBe("");
+		});
+
+		it("keeps file headers for a no-op edit", async () => {
+			const path = "/home/user/unchanged.txt";
+			fs.writeFileSync(path, "same\n");
+			const result = await tool("bms_edit").execute({
+				path,
+				edits: [{ start: anchor(1, "same"), end: anchor(1, "same"), content: "same" }],
+			});
+			expect(result).toBe(`--- ${path}\n+++ ${path}`);
+		});
+
 		it("returns error when an anchor's hash is not found", async () => {
 			fs.writeFileSync("/home/user/code.ts", "const x = 1;\n");
 			const result = await tool("bms_edit").execute({
@@ -528,14 +600,17 @@ describe("built-in-tools", () => {
 			expect(result).toContain("not found");
 		});
 
-		it("disambiguates duplicate lines by proximity to the line hint", async () => {
-			fs.writeFileSync("/home/user/code.ts", "foo\nbar\nfoo\n");
+		it("disambiguates duplicate lines and keeps their order in the patch", async () => {
+			const path = "/home/user/repeated.txt";
+			fs.writeFileSync(path, "foo\nbar\nfoo\nbar\nfoo\n");
 			const result = await tool("bms_edit").execute({
-				path: "/home/user/code.ts",
+				path,
 				edits: [{ start: anchor(3, "foo"), end: anchor(3, "foo"), content: "baz" }],
 			});
-			expect(result).not.toStartWith("Error:");
-			expect(await fs.readFile("/home/user/code.ts")).toBe("foo\nbar\nbaz\n");
+			expect(result).toBe(
+				`--- ${path}\n+++ ${path}\n@@ -1,5 +1,5 @@\n foo\n bar\n-foo\n+baz\n bar\n foo\n`,
+			);
+			expect(await fs.readFile(path)).toBe("foo\nbar\nbaz\nbar\nfoo\n");
 		});
 
 		it("applies multiple edits atomically", async () => {
@@ -577,14 +652,17 @@ describe("built-in-tools", () => {
 			expect(result).toContain("not found");
 		});
 
-		it("preserves CRLF line endings", async () => {
-			fs.writeFileSync("/home/user/win.txt", "line1\r\nline2\r\nline3\r\n");
-			await tool("bms_edit").execute({
-				path: "/home/user/win.txt",
+		it("preserves CRLF on disk and reports a normalized patch without a phantom EOF line", async () => {
+			const path = "/home/user/win.txt";
+			fs.writeFileSync(path, "line1\r\nline2\r\nline3\r\n");
+			const result = await tool("bms_edit").execute({
+				path,
 				edits: [{ start: anchor(2, "line2"), end: anchor(2, "line2"), content: "LINE2" }],
 			});
-			const content = await fs.readFile("/home/user/win.txt");
-			expect(content).toBe("line1\r\nLINE2\r\nline3\r\n");
+			expect(result).toBe(
+				`--- ${path}\n+++ ${path}\n@@ -1,3 +1,3 @@\n line1\n-line2\n+LINE2\n line3\n`,
+			);
+			expect(await fs.readFile(path)).toBe("line1\r\nLINE2\r\nline3\r\n");
 		});
 
 		it("edits file that originally had a BOM (InMemoryFs strips BOM on read)", async () => {
