@@ -1015,6 +1015,7 @@ const mcpServerBmsSchema = mcpServerBaseSchema
 		cwd: z.string().min(1).optional(),
 		env: z.record(z.string(), z.string()).optional(),
 		network: z.enum(["deny", "allow"]).optional(),
+		runtimes: z.array(z.enum(["bun", "node", "uv", "claude", "opencode", "fx"])).optional(),
 	})
 	.strict();
 

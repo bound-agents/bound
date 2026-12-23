@@ -58,12 +58,26 @@
  *   prelude and command as root on every root filesystem, because the `/tmp`
  *   bind mount and the cache drop need it (the base system's default user is
  *   root already).
+ * - `dataDisk` (#817) attaches a host-local ext4 image labelled `kwdata`
+ *   (see `./data-disk`) to image boots; unkernel then keeps the overlay's
+ *   upper layer on it, so `apk add` and runtime installs survive reboots.
+ *   Teardown asks the guest to sync before stopping it.
+ * - On image boots, programs get {@link UNKERNEL_GUEST_PATH}, which leaves
+ *   out the kw first-call download shims (`/usr/lib/kw/bin`): a runtime is
+ *   installed explicitly (`/usr/lib/kw/bin/bun --version`) and stays
+ *   installed on the data disk.
  */
 
 import type { HostCommand } from "unkernel";
 import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
+import {
+	ensureUnkernelDataDisk,
+	guestDiskFullHint,
+	type ResolvedUnkernelDataDisk,
+	type UnkernelDataDiskOptions,
+} from "./data-disk";
 import {
 	type FetchUnkernelDistro,
 	type ResolvedUnkernelDistro,
@@ -121,6 +135,16 @@ const GUEST_PRELUDE = `grep -qs '^[^ ]* /tmp 9p ' /proc/mounts || mount -o bind 
 [ "$3" = 1 ] && echo 3 > /proc/sys/vm/drop_caches
 cd "$2" || exit 1
 exec sh -c "$1"`;
+
+/**
+ * PATH for programs on distro images: unkernel's fixed PATH without
+ * `/usr/lib/kw/bin`, whose kw shims download a runtime on first call (#817).
+ */
+export const UNKERNEL_GUEST_PATH =
+	"/run/kw/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/** How long teardown waits for the guest to sync its disks before stopping it. */
+const DATA_DISK_SYNC_WAIT_MS = 5_000;
 
 const UNKERNEL_DEFAULT_MEMORY_MIB = 256;
 const UNKERNEL_MIN_MEMORY_MIB = 64;
@@ -238,6 +262,12 @@ export interface UnkernelExecutorOptions {
 	distro?: UnkernelDistroSpec;
 	/** `fetchDistro` override for `named` distros (tests); defaults to unkernel's. */
 	fetchDistro?: FetchUnkernelDistro;
+	/**
+	 * Persistent data disk for the guest root's changes (#817), attached to
+	 * distro-image boots only; created from the kernel's template when the
+	 * file is missing. One image must back at most one running VM.
+	 */
+	dataDisk?: UnkernelDataDiskOptions;
 	/** Module loader override (tests); lets unit tests exercise exec/watchdog/error paths without booting a guest. */
 	loadModule?: () => Promise<UnkernelModule>;
 	/** Raw unkernel host commands, by name, linked into every VM this executor boots. */
@@ -316,6 +346,8 @@ export interface UnkernelExecutor {
 	readonly activeDistro: ResolvedUnkernelDistro | null;
 	/** Set when a `named` distro with `offlineFallback` booted the base system instead. */
 	readonly distroFallback: UnkernelDistroFallback | null;
+	/** The data disk the last boot attached, or `null` (none configured, or a base-system boot). */
+	readonly activeDataDisk: ResolvedUnkernelDataDisk | null;
 	exec(command: string, options?: UnkernelExecOptions): Promise<UnkernelExecResult>;
 	/**
 	 * Stop the warm VM, if any, after the running command (if any) finishes,
@@ -634,6 +666,8 @@ interface WarmVm {
 	mounts: WarmMount[];
 	/** The distro image this VM booted, or `null` for the base system. */
 	distro: ResolvedUnkernelDistro | null;
+	/** The persistent data disk this VM booted with, if any. */
+	dataDisk: ResolvedUnkernelDataDisk | null;
 	/** The network policy this VM booted with. */
 	network: UnkernelNetworkPolicy;
 	/** The allowlist relay this VM's network goes through, if any; closed with the VM. */
@@ -722,6 +756,27 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	let distroResolution: Promise<ResolvedUnkernelDistro | null> | null = null;
 	let activeDistro: ResolvedUnkernelDistro | null = null;
 	let distroFallback: UnkernelDistroFallback | null = null;
+	let dataDiskResolution: Promise<ResolvedUnkernelDataDisk> | null = null;
+	let activeDataDisk: ResolvedUnkernelDataDisk | null = null;
+
+	/** The data disk for image boots, opened (or created) once per executor. */
+	async function resolveDataDisk(): Promise<ResolvedUnkernelDataDisk | null> {
+		const spec = options.dataDisk;
+		if (!spec) return null;
+		dataDiskResolution ??= ensureUnkernelDataDisk(spec, async (path) => {
+			const uk = (await getUnkernel()) as unknown as typeof import("unkernel/node");
+			const module = new WebAssembly.Module(loadUnkernelKernel(options.kernelPath));
+			const template = uk.bundledBoot(module).datadisk;
+			if (!template) throw new Error("the kernel image carries no data disk template");
+			await uk.createImageFromKwsparse(path, template);
+		});
+		try {
+			return await dataDiskResolution;
+		} catch (error) {
+			dataDiskResolution = null;
+			throw new Error(`unkernel data disk ${spec.path}: ${errorMessage(error)}`, { cause: error });
+		}
+	}
 
 	/**
 	 * The root image for the next boot, resolved once per executor. A failed
@@ -800,6 +855,21 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		clearIdleTimer();
 		w.stopping = true;
 		if (!w.dead) {
+			// Flush the guest's page cache to the data disk before the worker is
+			// killed; a guest that cannot sync in time is stopped anyway.
+			if (w.dataDisk) {
+				const sync = (w.vm as unknown as { sync?: () => Promise<unknown> }).sync;
+				if (typeof sync === "function") {
+					const wait = delay(DATA_DISK_SYNC_WAIT_MS, null);
+					await Promise.race([
+						Promise.resolve()
+							.then(() => sync.call(w.vm))
+							.catch(() => null),
+						wait.promise,
+					]);
+					wait.cancel();
+				}
+			}
 			// stop() terminates the kernel's worker thread, which reclaims a
 			// guest that never yields (pithings/unkernel#6).
 			stopQuietly(w.vm);
@@ -831,6 +901,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		vm: KernelHandle,
 		mounts: WarmMount[],
 		distro: ResolvedUnkernelDistro | null,
+		dataDisk: ResolvedUnkernelDataDisk | null,
 		bootNetwork: UnkernelNetworkPolicy,
 		relay: HostAllowlistRelay | null,
 	): WarmVm {
@@ -840,6 +911,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			network: bootNetwork,
 			relay,
 			distro,
+			dataDisk,
 			died: Promise.resolve({ kind: "error", message: "" }),
 			dead: false,
 			stopping: false,
@@ -869,6 +941,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		watchdog: Promise<Outcome>,
 		aborted: Promise<Outcome>,
 		distro: ResolvedUnkernelDistro | null,
+		dataDisk: ResolvedUnkernelDataDisk | null = null,
 	): Promise<{ kind: "ready"; vm: WarmVm; hostChanged: boolean } | Outcome> {
 		if (warm) {
 			let hostChanged = false;
@@ -922,9 +995,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				: undefined;
 		bootCount++;
 		activeDistro = distro;
+		activeDataDisk = distro ? dataDisk : null;
+		const bootDisk = distro ? dataDisk : null;
 		const bootPromise = uk.createKernel({
 			kernel: loadUnkernelKernel(options.kernelPath),
 			...(distro ? { distro: distro.path } : {}),
+			...(bootDisk ? { disks: [{ kind: "file", path: bootDisk.path }] } : {}),
 			memoryMiB,
 			memoryFallbackMiB: [],
 			cpus: 1,
@@ -964,27 +1040,33 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			for (const mount of mounts) mount.unsubscribe();
 			return { kind: "aborted" };
 		}
-		warm = adopt(booted.handle, mounts, distro, bootNetwork, relay);
+		warm = adopt(booted.handle, mounts, distro, bootDisk, bootNetwork, relay);
 		// Commands added or removed while the VM booted.
 		await reconcileCommands(warm, bootCommands);
 		return { kind: "ready", vm: warm, hostChanged: false };
 	}
 
 	/** Reclaim a dead or stale-policy VM and resolve the next boot's image. */
-	async function reclaimAndResolve(
-		signal: AbortSignal | undefined,
-	): Promise<{ kind: "resolved"; distro: ResolvedUnkernelDistro | null } | Outcome> {
+	async function reclaimAndResolve(signal: AbortSignal | undefined): Promise<
+		| {
+				kind: "resolved";
+				distro: ResolvedUnkernelDistro | null;
+				dataDisk: ResolvedUnkernelDataDisk | null;
+		  }
+		| Outcome
+	> {
 		// A VM that died while idle is reclaimed (and its last writes kept)
 		// before a fresh one boots. So is one booted under a network policy
 		// that has since changed.
 		if (warm?.dead || (warm && !sameUnkernelNetworkPolicy(warm.network, network))) await teardown();
 		// The image is resolved outside the watchdog: a first download of a
 		// named distro can outlast any one command's limit.
-		if (warm) return { kind: "resolved", distro: null };
+		if (warm) return { kind: "resolved", distro: null, dataDisk: null };
 		try {
 			const distro = await resolveDistro(signal);
 			if (signal?.aborted) return { kind: "aborted" };
-			return { kind: "resolved", distro };
+			const dataDisk = distro ? await resolveDataDisk() : null;
+			return { kind: "resolved", distro, dataDisk };
 		} catch (error) {
 			if (signal?.aborted) return { kind: "aborted" };
 			throw error;
@@ -1015,13 +1097,26 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		clearIdleTimer();
 		const resolved = await reclaimAndResolve(signal);
 		if (resolved.kind !== "resolved") return result(resolved, limitMs);
+		const withHint = (r: UnkernelExecResult): UnkernelExecResult => {
+			if (r.exitCode === 0 || !activeDistro) return r;
+			const hint = guestDiskFullHint(r.stderr, activeDataDisk);
+			return hint
+				? { ...r, stderr: `${r.stderr}${r.stderr.endsWith("\n") ? "" : "\n"}${hint}\n` }
+				: r;
+		};
 
 		// One watchdog covers boot, sync and the command: a kernel that wedges
 		// while booting is reclaimed the same way as one that wedges mid-command.
 		const guard = guards(signal, limitMs);
 		let outcome: Outcome;
 		try {
-			const prepared = await prepareVm(signal, guard.watchdog, guard.aborted, resolved.distro);
+			const prepared = await prepareVm(
+				signal,
+				guard.watchdog,
+				guard.aborted,
+				resolved.distro,
+				resolved.dataDisk,
+			);
 			if (prepared.kind !== "ready") return result(prepared, limitMs);
 			const current = prepared.vm;
 			const exec = current.vm
@@ -1037,7 +1132,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					],
 					{
 						cwd: "/",
-						env: execOptions.env,
+						env: current.distro
+							? { PATH: UNKERNEL_GUEST_PATH, ...execOptions.env }
+							: execOptions.env,
 						input: execOptions.stdin,
 						maxBuffer: maxOutputBytes,
 						// Distro images default to `user`; the bind mount needs root.
@@ -1067,7 +1164,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			await flushGuestChanges(warm);
 			armIdleTimer();
 		}
-		return result(outcome, limitMs);
+		return withHint(result(outcome, limitMs));
 	}
 
 	/** Guest programs on pipes started by `spawn()` that have not ended yet. */
@@ -1104,7 +1201,13 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		let proc: GuestSubprocess | null = null;
 		let current: WarmVm | null = null;
 		try {
-			const prepared = await prepareVm(signal, guard.watchdog, guard.aborted, resolved.distro);
+			const prepared = await prepareVm(
+				signal,
+				guard.watchdog,
+				guard.aborted,
+				resolved.distro,
+				resolved.dataDisk,
+			);
 			if (prepared.kind !== "ready") {
 				failure = prepared;
 			} else {
@@ -1141,7 +1244,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						.spawn(file, args, {
 							pty: false,
 							cwd,
-							...(spawnOptions.env && { env: spawnOptions.env }),
+							...(current.distro
+								? { env: { PATH: UNKERNEL_GUEST_PATH, ...spawnOptions.env } }
+								: spawnOptions.env && { env: spawnOptions.env }),
 							...(signal && { signal }),
 							...asRoot,
 						})
@@ -1361,6 +1466,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		},
 		get distroFallback() {
 			return distroFallback;
+		},
+		get activeDataDisk() {
+			return activeDataDisk;
 		},
 		exec,
 		dispose: () => serialize(teardown),

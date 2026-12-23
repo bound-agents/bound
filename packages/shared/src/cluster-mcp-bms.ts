@@ -32,6 +32,17 @@ export const bmsMcpNetworkSchema = z.enum(["deny", "allow"]);
 
 export type BmsMcpNetwork = z.infer<typeof bmsMcpNetworkSchema>;
 
+/**
+ * Runtimes a BMS-jailed server can declare (#817). Each is installed once
+ * into the server VM's persistent guest root by its kw installer, before the
+ * first spawn on a host; later boots find it installed and download nothing.
+ */
+export const BMS_MCP_RUNTIMES = ["bun", "node", "uv", "claude", "opencode", "fx"] as const;
+
+export const bmsMcpRuntimeSchema = z.enum(BMS_MCP_RUNTIMES);
+
+export type BmsMcpRuntime = z.infer<typeof bmsMcpRuntimeSchema>;
+
 /** An absolute guest path without `.`/`..` segments or NUL bytes. */
 const guestPathSchema = z
 	.string()
@@ -56,6 +67,7 @@ export const clusterBmsMcpServerSchema = z.strictObject({
 	confirm: z.array(z.string()).optional(),
 	log_level: mcpLogLevelSchema.optional(),
 	network: bmsMcpNetworkSchema.optional(),
+	runtimes: z.array(bmsMcpRuntimeSchema).optional(),
 });
 
 export type ClusterBmsMcpServer = z.infer<typeof clusterBmsMcpServerSchema>;
@@ -69,6 +81,8 @@ export interface ClusterBmsMcpServerMetadata {
 	/** Resolved guest working directory (the default when unset). */
 	cwd: string;
 	network: BmsMcpNetwork;
+	/** Declared runtimes installed before the first spawn (#817). */
+	runtimes: string[];
 	/** Environment variable names only; values stay out of list views. */
 	env_keys: string[];
 	allow_tools?: string[];
@@ -116,6 +130,7 @@ export function toClusterBmsMcpMetadata(
 		args: server.args ?? [],
 		cwd: resolveBmsMcpCwd(server),
 		network: resolveBmsMcpNetwork(server),
+		runtimes: server.runtimes ?? [],
 		env_keys: Object.keys(server.env ?? {}).sort(),
 		...(server.allow_tools && { allow_tools: server.allow_tools }),
 		...(server.confirm && { confirm: server.confirm }),

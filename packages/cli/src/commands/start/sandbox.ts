@@ -2,6 +2,7 @@
  * Sandbox subsystem: ClusterFs creation, command registry, VFS hydration.
  */
 
+import { join } from "node:path";
 import type { MCPClient } from "@bound/agent";
 import {
 	createBmsMcpCommand,
@@ -58,6 +59,12 @@ export async function initSandbox(
 	mcpServerNames: Set<string>,
 	/** Host-side routes the bms_bash guest reaches by name (#615), read per boot. */
 	internalRoutes?: () => readonly UnkernelInternalRoute[],
+	/**
+	 * Host directory for the guest's persistent data disk (#817): the root's
+	 * installed state (apk packages, runtimes) survives reboots there. Absent:
+	 * the guest root is an in-memory overlay discarded at every reboot.
+	 */
+	dataDiskDir?: string,
 ): Promise<SandboxResult> {
 	appContext.logger.info("Setting up sandbox...");
 	let sandbox: Awaited<ReturnType<typeof createSandbox>> | null = null;
@@ -159,6 +166,7 @@ export async function initSandbox(
 				distro,
 				readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs },
 				...(internalRoutes && { internalRoutes }),
+				...(dataDiskDir && { dataDisk: { path: join(dataDiskDir, BMS_BASH_DATA_DISK_FILE) } }),
 			},
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
@@ -284,6 +292,17 @@ export function resolveSandboxDistro(
 	if (distro === "builtin") return { kind: "builtin" };
 	if (typeof distro === "object") return { kind: "file", path: distro.file };
 	return { kind: "named", name: distro, offlineFallback: offline_fallback };
+}
+
+/** File name of the `bms_bash` guest's data disk under {@link sandboxDataDiskDir}. */
+const BMS_BASH_DATA_DISK_FILE = "bms-bash.kwdata";
+
+/**
+ * Host directory for guest data disks (#817): `<data_dir>/sandbox`. The
+ * images stay on this host; they never enter the synced `files` table.
+ */
+export function sandboxDataDiskDir(dataDir: string): string {
+	return join(dataDir, "sandbox");
 }
 
 function describeDistro(spec: UnkernelDistroSpec): string {

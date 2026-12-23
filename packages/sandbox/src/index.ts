@@ -19,6 +19,13 @@ export { persistWorkspaceChanges } from "./fs-persist";
 
 export { createSandbox, type Sandbox, type SandboxConfig } from "./sandbox-factory";
 export {
+	ensureUnkernelDataDisk,
+	guestDiskFullHint,
+	type ResolvedUnkernelDataDisk,
+	UNKERNEL_DATA_DISK_MOUNT,
+	type UnkernelDataDiskOptions,
+} from "./unkernel/data-disk";
+export {
 	type FetchUnkernelDistro,
 	type ResolvedUnkernelDistro,
 	UNKERNEL_DISTRO_NAMES,
@@ -33,6 +40,7 @@ export {
 	createUnkernelExecutor,
 	sameUnkernelNetworkPolicy,
 	spawnGuestPty,
+	UNKERNEL_GUEST_PATH,
 	UNKERNEL_PTY_TERM,
 	type UnkernelExecOptions,
 	type UnkernelExecResult,

@@ -386,6 +386,7 @@ export function materializeClusterBmsMcpServer(server: ClusterBmsMcpServer): Bms
 		cwd: resolveBmsMcpCwd(server),
 		...(server.env && { env: server.env }),
 		network: resolveBmsMcpNetwork(server),
+		...(server.runtimes && server.runtimes.length > 0 && { runtimes: server.runtimes }),
 		...(server.allow_tools && { allow_tools: server.allow_tools }),
 		...(server.confirm && { confirm: server.confirm }),
 		...(server.log_level && { log_level: server.log_level }),

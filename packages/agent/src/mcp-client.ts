@@ -105,6 +105,8 @@ export interface MCPServerConfig {
 	cwd?: string;
 	/** Guest networking of a `bms` server's VM (#467); default `deny`. */
 	network?: "deny" | "allow";
+	/** Runtimes installed into a `bms` server's persistent guest root before it spawns (#817). */
+	runtimes?: string[];
 	headers?: Record<string, string>;
 	allow_tools?: string[];
 	confirm?: string[];

@@ -32,6 +32,7 @@ import { getBmsMcpDiagnostics, resetBmsMcpDiagnostics } from "./bms-mcp-diagnost
 const USAGE = `Usage:
   bms-mcp install <name> --command <cmd> [--args <json-array> | --args <a> --args <b>]
                   [--cwd <path>] [--network deny|allow] [--env KEY=VAL ...]
+                  [--runtimes bun,node,...]
                   [--allow_tools <json-array>] [--confirm <json-array>]
   bms-mcp list
   bms-mcp inspect <name>
@@ -40,7 +41,10 @@ const USAGE = `Usage:
 Installs an MCP server that runs inside this BMS guest. Put the server's files
 under /home/user/mcp-servers/<name>/ (the default working directory; install
 creates it when missing). The registration replicates cluster-wide; every
-host starts the server on demand in its own guest. Network defaults to deny.`;
+host starts the server on demand in its own guest. Network defaults to deny.
+--runtimes (bun, node, uv, claude, opencode, fx) are installed once per host
+into the server VM's persistent root before its first start; a command that
+names one (bun, node, npx, ...) declares it implicitly.`;
 
 function ok(stdout: string): CommandResult {
 	return { stdout: stdout.endsWith("\n") ? stdout : `${stdout}\n`, stderr: "", exitCode: 0 };
@@ -207,6 +211,12 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 	if (args.network !== undefined && args.network !== "deny" && args.network !== "allow") {
 		return fail("--network must be deny or allow", 2);
 	}
+	const runtimeList = parseListFlag(flag("runtimes"));
+	if (runtimeList === null) return fail("--runtimes must be a comma list or JSON array", 2);
+	const runtimes = runtimeList
+		?.flatMap((r) => r.split(","))
+		.map((r) => r.trim())
+		.filter((r) => r.length > 0);
 
 	const candidate = {
 		name,
@@ -219,6 +229,7 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 		...(confirm && { confirm }),
 		...(args.log_level && { log_level: args.log_level }),
 		...(args.network && { network: args.network }),
+		...(runtimes && runtimes.length > 0 && { runtimes: [...new Set(runtimes)] }),
 	};
 	const parsed = clusterBmsMcpServerSchema.safeParse(candidate);
 	if (!parsed.success) {
@@ -250,6 +261,7 @@ async function install(args: Record<string, string>, ctx: CommandContext): Promi
 			`  command: ${[server.command, ...(server.args ?? [])].join(" ")}`,
 			`  cwd: ${cwd}`,
 			`  network: ${server.network ?? "deny"}`,
+			...(server.runtimes ? [`  runtimes: ${server.runtimes.join(", ")}`] : []),
 			"The MCP reload picks it up; it starts on first use.",
 		].join("\n"),
 	);
@@ -302,6 +314,11 @@ export function createBmsMcpCommand(): CommandDefinition {
 			{ name: "cwd", required: false, description: "Guest working directory (install)" },
 			{ name: "network", required: false, description: "deny | allow (install)" },
 			{ name: "env", required: false, description: "KEY=VAL environment (install)" },
+			{
+				name: "runtimes",
+				required: false,
+				description: "Runtimes installed persistently before the first start (install)",
+			},
 			{ name: "allow_tools", required: false, description: "Tool allowlist (install)" },
 			{ name: "confirm", required: false, description: "Tools that need confirmation (install)" },
 			{ name: "log_level", required: false, description: "MCP logging level (install)" },

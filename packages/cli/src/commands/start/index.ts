@@ -87,6 +87,7 @@ import {
 	initSandbox,
 	resolveHostSandboxNetworkPolicy,
 	resolveSandboxDistro,
+	sandboxDataDiskDir,
 	subscribeClusterNetworkPolicy,
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -366,8 +367,13 @@ async function bootNode(
 		appContext.logger,
 		"sandbox",
 		() =>
-			initSandbox(appContext, mcpClientsMap, mcpCommands, mcpServerNames, () =>
-				boundInternalRoute ? [boundInternalRoute] : [],
+			initSandbox(
+				appContext,
+				mcpClientsMap,
+				mcpCommands,
+				mcpServerNames,
+				() => (boundInternalRoute ? [boundInternalRoute] : []),
+				sandboxDataDiskDir(dataDir),
 			),
 	);
 	// A warm unkernel VM runs on a worker thread that pins process exit; stop it
@@ -386,6 +392,8 @@ async function bootNode(
 			logger: appContext.logger,
 			networkPolicy: () => resolveHostSandboxNetworkPolicy(appContext),
 			distro: resolveSandboxDistro(appContext.optionalConfig.sandbox),
+			// #817: each server VM's installed runtimes persist on a host-local disk.
+			dataDiskDir: sandboxDataDiskDir(dataDir),
 			...(options.createBmsMcpExecutor && { createExecutor: options.createBmsMcpExecutor }),
 		});
 		bmsMcpHost = host;

@@ -17,7 +17,18 @@
  * wget/curl, apk) the agent tested it in. Without it the VMs booted the
  * embedded busybox base system, whose wget cannot fetch over TLS, so the kw
  * shims for `bun`/`node` exited 127 before the server ever started.
+ *
+ * Runtimes (#817): with `dataDiskDir`, each server VM keeps its guest root's
+ * changes on its own host-local data disk (`mcp-<name>.kwdata`), so a runtime
+ * installed once stays installed across VM reboots and daemon restarts. A
+ * server's declared `runtimes` are checked before every spawn and installed
+ * only when missing: the install runs under the host's effective network
+ * policy (it fetches the runtime, never the server's code), then the VM
+ * reboots under the server's own policy. Once installed, a server boots with
+ * no download and no network.
  */
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { BmsSubprocess, BmsSubprocessSpawner, MCPServerConfig } from "@bound/agent";
 import {
 	createUnkernelExecutor,
@@ -28,7 +39,7 @@ import {
 	type UnkernelExecutorOptions,
 	type UnkernelNetworkPolicy,
 } from "@bound/sandbox";
-import { formatError, type Logger } from "@bound/shared";
+import { BMS_MCP_RUNTIMES, type BmsMcpRuntime, formatError, type Logger } from "@bound/shared";
 
 /** How often a running server's guest writes are synced back to the ClusterFs. */
 const BMS_MCP_WORKSPACE_SYNC_MS = 30_000;
@@ -36,6 +47,52 @@ const BMS_MCP_WORKSPACE_SYNC_MS = 30_000;
 const BMS_MCP_SPAWN_TIMEOUT_MS = 120_000;
 /** How long a server's VM lingers with no program running. */
 const BMS_MCP_VM_IDLE_MS = 60_000;
+/** Limit on checking and installing a server's declared runtimes. */
+const BMS_MCP_RUNTIME_INSTALL_TIMEOUT_MS = 600_000;
+
+/** Guest directory of the kw installers (`<dir>/bun --version` installs bun). */
+const KW_INSTALLER_DIR = "/usr/lib/kw/bin";
+
+/** Host path of server `name`'s data disk under `dir`. */
+export function bmsMcpDataDiskPath(dir: string, name: string): string {
+	return join(dir, `mcp-${name}.kwdata`);
+}
+
+/**
+ * Guest script that exits 0 when every runtime resolves on PATH, and 3 (with
+ * the missing names on stdout) otherwise. With `install`, installs each
+ * missing runtime through its kw installer instead.
+ */
+export function bmsRuntimeScript(runtimes: readonly string[], install: boolean): string {
+	const names = runtimes.filter((r) => /^[a-z]+$/.test(r)).join(" ");
+	const missing = install
+		? `${KW_INSTALLER_DIR}/$r --version >/dev/null || { echo "installing $r failed" >&2; exit 1; }`
+		: "echo $r; m=1";
+	return `m=0; for r in ${names}; do command -v $r >/dev/null 2>&1 || { ${missing}; }; done; [ $m = 0 ] || exit 3`;
+}
+
+/** Programs a kw installer provides, by the runtime that installs them. */
+const RUNTIME_OF_PROGRAM: Record<string, BmsMcpRuntime> = {
+	bunx: "bun",
+	npm: "node",
+	npx: "node",
+	uvx: "uv",
+};
+
+/**
+ * The runtimes a server needs: its declared `runtimes`, plus the one its
+ * `command` names (`bun server.js` needs bun), so a server registered before
+ * runtimes were declared still gets its runtime installed once.
+ */
+export function bmsMcpRuntimesFor(config: Pick<MCPServerConfig, "command" | "runtimes">): string[] {
+	const out = new Set(config.runtimes ?? []);
+	const program = (config.command ?? "").split("/").pop() ?? "";
+	const runtime =
+		RUNTIME_OF_PROGRAM[program] ??
+		((BMS_MCP_RUNTIMES as readonly string[]).includes(program) ? program : undefined);
+	if (runtime) out.add(runtime);
+	return [...out];
+}
 
 export interface BmsMcpHost {
 	/** The spawner a `bms` server's MCPClient connects through. */
@@ -64,6 +121,8 @@ export interface BmsMcpHostOptions {
 	networkPolicy?: () => UnkernelNetworkPolicy;
 	/** Guest root filesystem for every server VM (the host's `sandbox.distro`). Default: the embedded base system. */
 	distro?: UnkernelDistroSpec;
+	/** Host directory holding each server VM's persistent data disk (#817). Absent: guest roots are in memory. */
+	dataDiskDir?: string;
 	/** Executor factory override (tests). */
 	createExecutor?: (options: UnkernelExecutorOptions) => UnkernelExecutor;
 	syncIntervalMs?: number;
@@ -111,6 +170,9 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 				network,
 				idleTimeoutMs: BMS_MCP_VM_IDLE_MS,
 				...(options.distro && { distro: options.distro }),
+				...(options.dataDiskDir && {
+					dataDisk: { path: bmsMcpDataDiskPath(options.dataDiskDir, config.name) },
+				}),
 			});
 			executors.set(config.name, executor);
 		} else if (!sameUnkernelNetworkPolicy(executor.network, network)) {
@@ -119,11 +181,51 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 		return executor;
 	};
 
+	/**
+	 * Make sure `config.runtimes` resolve in the server's guest. Checks under
+	 * the server's own policy (no network needed once installed); installs the
+	 * missing ones under the host's effective policy, then restores the
+	 * server's policy, which reboots the VM after the data disk is synced.
+	 */
+	const ensureRuntimes = async (
+		config: MCPServerConfig,
+		executor: UnkernelExecutor,
+	): Promise<void> => {
+		const runtimes = bmsMcpRuntimesFor(config);
+		if (runtimes.length === 0) return;
+		const limit = { timeoutMs: BMS_MCP_RUNTIME_INSTALL_TIMEOUT_MS };
+		const check = await executor.exec(bmsRuntimeScript(runtimes, false), limit);
+		if (check.exitCode === 0) return;
+		if (check.exitCode !== 3) {
+			throw new Error(
+				`BMS MCP server "${config.name}": runtime check failed (exit ${check.exitCode}): ${check.stderr.trim()}`,
+			);
+		}
+		const serverNetwork = networkFor(config);
+		const installNetwork = options.networkPolicy?.() ?? "allow";
+		options.logger.info("[mcp-bms] installing declared runtimes", {
+			server: config.name,
+			missing: check.stdout.trim().split(/\s+/),
+		});
+		await executor.setNetwork(installNetwork);
+		try {
+			const install = await executor.exec(bmsRuntimeScript(runtimes, true), limit);
+			if (install.exitCode !== 0) {
+				throw new Error(
+					`BMS MCP server "${config.name}": installing runtimes ${runtimes.join(", ")} failed (exit ${install.exitCode}): ${install.stderr.trim()}`,
+				);
+			}
+		} finally {
+			await executor.setNetwork(serverNetwork);
+		}
+	};
+
 	return {
 		spawnerFor(config) {
 			return async (): Promise<BmsSubprocess> => {
 				if (!config.command) throw new Error(`BMS MCP server "${config.name}" has no command`);
 				const executor = await executorFor(config);
+				await ensureRuntimes(config, executor);
 				return executor.spawn(config.command, config.args ?? [], {
 					...(config.cwd && { cwd: config.cwd }),
 					...(config.env && { env: config.env }),
@@ -140,6 +242,10 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 			executors.delete(name);
 			configs.delete(name);
 			await executor.dispose();
+			// A removed server's installed runtimes go with it.
+			if (options.dataDiskDir) {
+				rmSync(bmsMcpDataDiskPath(options.dataDiskDir, name), { force: true });
+			}
 		},
 		async applyNetworkPolicy() {
 			for (const [name, executor] of executors) {

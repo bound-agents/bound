@@ -151,6 +151,10 @@ describe("BMS MCP host (#467)", () => {
 			get subprocessCount() {
 				return state.subprocessCount;
 			},
+			// #817: the declared-runtime check finds everything installed.
+			async exec() {
+				return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+			},
 			async syncWorkspace() {
 				state.synced++;
 			},
@@ -323,6 +327,9 @@ describe("BMS MCP host (#467)", () => {
 						warm: false,
 						subprocessCount: 0,
 						async syncWorkspace() {},
+						async exec() {
+							return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+						},
 						async spawn() {
 							return { pid: 1 } as never;
 						},

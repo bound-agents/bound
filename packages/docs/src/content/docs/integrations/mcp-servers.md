@@ -180,10 +180,14 @@ on its next use. A server that fails to start is retried with backoff (up to eve
 Files the server writes under `/home/user` sync back to the workspace while it runs and when it
 exits. The server sees `/home/user` as its MCP root.
 
-Runtimes such as `bun` and `node` download on their first call in each server VM, so a server whose
-command is one of them needs `--network allow`. Installing Node can exhaust the guest root's free
-space; the space required and available depend on the runtime and the guest image. Install npm
-dependencies into the server's directory or bundle the server into one file.
+Each server VM keeps its installed state (system packages and runtimes) on its own persistent disk
+on the host, so a runtime is installed once per host and the server then boots with no download.
+A server whose command is `bun`, `bunx`, `node`, `npm`, `npx`, `uv`, or `uvx` gets that runtime
+automatically; declare others with `--runtimes`, for example `--runtimes bun,node`. Before the
+first start on a host, Bound installs any missing runtime under the host's network policy, even
+for a server set to `deny`, then starts the server under its own policy. Removing the server
+deletes its disk. Install npm dependencies into the server's directory or bundle the server into
+one file.
 
 `bms-mcp inspect <name>` reports, for this host, the last start-up error, how the server program
 last exited, and its last 20 stderr lines; `bms-mcp list` shows the last error next to a
@@ -196,8 +200,8 @@ running on this host, or to **Remove** it. The same data is available from `GET 
 same name takes precedence.
 
 A BMS-jailed server can also be declared in the `mcp` section of `config.json` (or `config.js`) with
-`transport: "bms"`, `command`, and optional `args`, `cwd`, `env`, and `network`; that entry applies
-to its host only.
+`transport: "bms"`, `command`, and optional `args`, `cwd`, `env`, `network`, and `runtimes`; that
+entry applies to its host only.
 
 ## Register a remote server cluster-wide
 
