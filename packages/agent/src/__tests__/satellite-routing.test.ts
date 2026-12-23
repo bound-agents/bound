@@ -60,6 +60,15 @@ function seedSatellite(
 	);
 }
 
+/** A live thread owned by `userId`: the roster reaches its user's satellites (#805). */
+function seedThread(id: string, userId: string): void {
+	const at = new Date().toISOString();
+	db.run(
+		"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, 'web', ?, 0, ?, ?, ?, 0)",
+		[id, userId, LOCAL, at, at, at],
+	);
+}
+
 /** Mark every session of `ref` as advertising relay-staging support (#637). */
 function advertiseCopyTransfer(ref: string): void {
 	const rows = db
@@ -77,6 +86,8 @@ function advertiseCopyTransfer(ref: string): void {
 beforeEach(() => {
 	db = new Database(":memory:");
 	applySchema(db);
+	for (const id of ["t", "u", "x"]) seedThread(id, "owner");
+	seedThread("theirs", "someone-else");
 	seedHost(LOCAL, "laptop", 0);
 	seedHost(REMOTE, "MSI", 1000);
 	seedHost(STALE, "old", 60 * 60 * 1000);
@@ -179,11 +190,52 @@ describe("resolveSatelliteSessionHost across threads (#673)", () => {
 			hostName: "WIN",
 			clientTools: "[]",
 			meta: { cwd: "C:/src/bound" },
+			userId: "owner",
 		});
 		const located = resolveSatelliteSessionHost(db, ["t"], LOCAL, "boundless@WIN");
 		expect(located.kind).toBe("remote");
 		const entry = listThreadSatellites(db, ["t"], LOCAL).find((s) => s.ref === "boundless@WIN");
 		expect(entry?.meta.cwd).toBe("C:/src/bound");
+	});
+});
+
+// #805: a target reaches only the satellites the calling thread's user runs.
+describe("satellite roster stays within the thread's user (#805)", () => {
+	it("never lists or routes to another user's satellite session", () => {
+		seedHost("site-win", "WIN", 500);
+		seedSatellite("theirs", "site-win", "private@WIN");
+		const refs = listThreadSatellites(db, ["t"], LOCAL).map((s) => s.ref);
+		expect(refs).not.toContain("private@WIN");
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "private@WIN")).toEqual({
+			kind: "missing",
+			error: "unknown satellite private@WIN; live satellites: bound@MSI, bound@laptop",
+		});
+		expect(route("boundless_read", { target: "private@WIN" }).kind).toBe("error");
+		// Its own user still reaches it.
+		expect(resolveSatelliteSessionHost(db, ["theirs"], LOCAL, "private@WIN").kind).toBe("remote");
+		// A thread whose row has not replicated has no user, so no roster beyond
+		// its own bindings.
+		expect(listThreadSatellites(db, ["ghost"], LOCAL)).toEqual([]);
+	});
+
+	it("lists an unbound headless workspace only for the user it runs for", () => {
+		seedHost("site-win", "WIN", 500);
+		const advertise = (connectionId: string, name: string, userId?: string) =>
+			advertiseWorkspaceSession(db, {
+				siteId: "site-win",
+				connectionId,
+				name,
+				hostName: "WIN",
+				clientTools: "[]",
+				...(userId ? { userId } : {}),
+			});
+		advertise("c1", "mine", "owner");
+		advertise("c2", "other", "someone-else");
+		advertise("c3", "anon");
+		const refs = listThreadSatellites(db, ["t"], LOCAL).map((s) => s.ref);
+		expect(refs).toContain("mine@WIN");
+		expect(refs).not.toContain("other@WIN");
+		expect(refs).not.toContain("anon@WIN");
 	});
 });
 

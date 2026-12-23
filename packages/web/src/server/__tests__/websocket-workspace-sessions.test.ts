@@ -187,7 +187,9 @@ describe("headless workspace sessions (#342)", () => {
 				.map((f) => f.thread_id)
 				.sort(),
 		).toEqual(["t1", "t2"]);
-		expect(handler.registry.getClientToolsForThread("t1").size).toBe(0);
+		// Unbound, t1 holds no session; it still sees the live workspace's tools
+		// through the cluster roster (#805), with no connection of its own.
+		expect(handler.registry.getConnectionForTool("t1", "boundless_read")).toBeUndefined();
 	});
 
 	it("defers to an interactive session holding the same satellite ref and resumes after it leaves", () => {

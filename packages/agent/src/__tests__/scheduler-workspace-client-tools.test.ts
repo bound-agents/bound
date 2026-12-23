@@ -188,7 +188,7 @@ describe("Scheduler: workspace-bound tasks receive session client tools (#697)",
 		expect(config.frozenSessionPrompt).toBeUndefined();
 	});
 
-	it("leaves a task without a workspace binding unchanged", async () => {
+	it("hands a task without a workspace binding its owner's satellite tools (#805)", async () => {
 		const taskId = randomUUID();
 		const threadId = randomUUID();
 		insertTask(taskId, threadId, "Task errand instructions.");
@@ -197,15 +197,15 @@ describe("Scheduler: workspace-bound tasks receive session client tools (#697)",
 		const config = await runOne(
 			() => ({
 				clientTools: BOUNDLESS_TOOLS,
-				connectionId: "conn-1",
-				systemPromptAddition: "session",
-				frozenSessionPrompt: "frozen",
+				connectionId: undefined,
+				systemPromptAddition: undefined,
+				frozenSessionPrompt: undefined,
 			}),
 			calls,
 		);
 
-		expect(calls).toEqual([]);
-		expect(config.clientTools).toBeUndefined();
+		expect(calls).toEqual([threadId]);
+		expect([...(config.clientTools?.keys() ?? [])]).toEqual(["boundless_read", "boundless_pwsh"]);
 		expect(config.connectionId).toBeUndefined();
 		expect(config.frozenSessionPrompt).toBeUndefined();
 		expect(config.systemPromptAddition).toBe("Task errand instructions.");

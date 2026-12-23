@@ -19,6 +19,7 @@ import {
 	findLiveThreadIdById,
 	findMessageById,
 	findThreadParentIdById,
+	findThreadWorkspaceBinding,
 	findUserDisplayNameById,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,
@@ -26,7 +27,9 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	insertRow,
 	listClientSessionIdsByConnectionId,
+	listLiveSatelliteClientToolsForUser,
 	listLiveThreadWorkspaceBindings,
+	listLiveWorkspaceSessionAdvertisements,
 	listQueuedClientToolCallsForConnection,
 	listRemoteClientToolsForThreads,
 	listRemoteWorkspaceSessionsForThreads,
@@ -1243,6 +1246,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				hostName: findHostSiteIdAndNameById(db, siteId)?.host_name ?? "",
 				clientTools,
 				meta: satelliteMetaOf(conn),
+				...(defaultUserId ? { userId: defaultUserId } : {}),
 			});
 		} catch (error) {
 			logger?.warn("workspace session advertisement failed", {
@@ -2537,6 +2541,29 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// workspace advertisement, so its first turn already has them (#342).
 			for (const ad of listRemoteWorkspaceSessionsForThreads(db, candidates, siteId)) {
 				mergeRaw(ad.clientTools);
+			}
+			if (merged.size > 0) return sorted();
+			// #805: a thread with no satellite of its own (web, Discord, a task
+			// without a workspace) reaches the live satellites and headless
+			// workspaces its user runs anywhere in the cluster; another user's
+			// never appear. Only `boundless_*` tools: they route by `target`,
+			// while other client tools belong to their own thread.
+			// A workspace-bound thread keeps to its binding (#342): an unserved
+			// binding offers nothing rather than another satellite's tools.
+			if (candidates.some((id) => findThreadWorkspaceBinding(db, id) !== null)) return sorted();
+			const userId = findLiveThreadById(db, threadId)?.user_id;
+			if (!userId) return sorted();
+			const raws = [
+				...listLiveSatelliteClientToolsForUser(db, userId, siteId),
+				...listLiveWorkspaceSessionAdvertisements(db, siteId)
+					.filter((ad) => ad.userId === userId)
+					.map((ad) => ad.clientTools),
+			];
+			for (const raw of raws) {
+				for (const def of parseClientTools(raw)) {
+					const name = def.function.name;
+					if (isSatelliteToolName(name) && !merged.has(name)) merged.set(name, def);
+				}
 			}
 			return sorted();
 		},

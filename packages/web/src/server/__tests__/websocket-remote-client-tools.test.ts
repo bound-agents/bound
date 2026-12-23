@@ -124,3 +124,81 @@ describe("cross-host client tool discovery", () => {
 		expect(log.n).toBeGreaterThanOrEqual(2);
 	});
 });
+
+describe("satellite tools for a thread with no satellite of its own (#805)", () => {
+	function seedThread(id: string, userId: string): void {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id,
+				user_id: userId,
+				interface: "web",
+				host_origin: LOCAL,
+				color: 0,
+				created_at: now,
+				last_message_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			LOCAL,
+		);
+	}
+
+	function seedSatellite(threadId: string, ref: string, tools: string[], ageMs = 0): void {
+		const at = new Date(Date.now() - ageMs).toISOString();
+		const site = `site-${ref}`;
+		insertRow(
+			db,
+			"hosts",
+			{
+				site_id: site,
+				host_name: ref.split("@")[1] ?? ref,
+				online_at: at,
+				modified_at: at,
+				work_spool_capable: 1,
+				deleted: 0,
+			},
+			site,
+		);
+		insertRow(
+			db,
+			"client_sessions",
+			{
+				id: `${ref}::${threadId}`,
+				connection_id: `${ref}-conn`,
+				thread_id: threadId,
+				site_id: site,
+				client_tools: JSON.stringify(tools.map(tool)),
+				satellite_ref: ref,
+				created_at: at,
+				modified_at: at,
+				deleted: 0,
+			},
+			site,
+		);
+	}
+
+	it("offers the user's live satellites' boundless tools and nothing else", () => {
+		seedThread("web", "u");
+		seedThread("tui", "u");
+		seedThread("theirs", "other");
+		seedSatellite("tui", "bound@MSI", ["boundless_shell", "boundless_read", "external_tool"]);
+		seedSatellite("tui", "old@gone", ["boundless_edit"], 60 * 60 * 1000);
+		seedSatellite("theirs", "mine@not", ["boundless_write"]);
+		expect([...handler.registry.getClientToolsForThread("web").keys()]).toEqual([
+			"boundless_read",
+			"boundless_shell",
+		]);
+		// No local connection: a targeted call relays to the satellite's host.
+		expect(handler.registry.getConnectionForTool("web", "boundless_read")).toBeUndefined();
+	});
+
+	it("offers nothing when the user runs no live satellite", () => {
+		seedThread("web", "u");
+		seedThread("theirs", "other");
+		seedSatellite("theirs", "bound@MSI", ["boundless_read"]);
+		expect(handler.registry.getClientToolsForThread("web").size).toBe(0);
+	});
+});

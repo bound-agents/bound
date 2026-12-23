@@ -2,11 +2,12 @@ import type { Database } from "bun:sqlite";
 import {
 	CLIENT_SESSION_HOST_STALE_MS,
 	findHostRoutingRowById,
+	findLiveThreadById,
 	findThreadWorkspaceBinding,
-	listClusterSatelliteSessions,
 	listLiveWorkspaceSessionAdvertisements,
 	listRemoteWorkspaceSessionsForThreads,
 	listSatelliteSessionsForThreads,
+	listSatelliteSessionsForUser,
 	type ThreadSatelliteSession,
 } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
@@ -258,12 +259,14 @@ export type SatelliteSessionLocation =
 	| { kind: "missing"; error: string };
 
 /**
- * Every satellite in the cluster, as seen from `threadIds` (the thread and,
- * for an aux thread, its parent). A `target` names a satellite, not a thread
- * binding (#673), so the roster covers satellite sessions bound to any thread
- * and every live workspace advertisement. When one ref has several sessions,
- * a live session bound to `threadIds` wins, then the freshest live one. One
- * entry per ref, in code-unit ref order.
+ * Every satellite reachable from `threadIds` (the thread and, for an aux
+ * thread, its parent). A `target` names a satellite, not a thread binding
+ * (#673), so the roster covers satellite sessions bound to any thread owned
+ * by the same user, and every live workspace advertisement. Another user's
+ * sessions never appear (#805): a satellite is reached through the user who
+ * runs it. When one ref has several sessions, a live session bound to
+ * `threadIds` wins, then the freshest live one. One entry per ref, in
+ * code-unit ref order.
  */
 export function listThreadSatellites(
 	db: Database,
@@ -284,19 +287,35 @@ export function listThreadSatellites(
 	for (const session of listSatelliteSessionsForThreads(db, threadIds, staleMs, nowMs)) {
 		consider(session);
 	}
-	for (const session of listClusterSatelliteSessions(db, staleMs, nowMs)) consider(session);
+	const userIds = new Set(
+		threadIds.flatMap((id) => {
+			const userId = findLiveThreadById(db, id)?.user_id;
+			return userId ? [userId] : [];
+		}),
+	);
+	for (const userId of userIds) {
+		for (const session of listSatelliteSessionsForUser(db, userId, staleMs, nowMs)) {
+			consider(session);
+		}
+	}
+	// Bound workspaces serve their threads whoever advertised them; an unbound
+	// headless workspace is reachable only by the user it runs for (#805).
 	const ads = [
 		...listRemoteWorkspaceSessionsForThreads(db, threadIds, localSiteId, staleMs, nowMs),
-		...listLiveWorkspaceSessionAdvertisements(db, localSiteId, staleMs, nowMs),
+		...listLiveWorkspaceSessionAdvertisements(db, localSiteId, staleMs, nowMs).filter(
+			(ad) => ad.userId !== undefined && userIds.has(ad.userId),
+		),
 	];
 	for (const ad of ads) {
 		const ref = `${ad.name}@${ad.hostName}`;
 		if (byRef.get(ref)?.live) continue;
 		byRef.set(ref, {
 			ref,
-			threadId: threadIds[threadIds.length - 1] ?? "",
+			// An advertisement belongs to no thread: a local one is reached
+			// through its own connection (#805).
+			threadId: "",
 			siteId: ad.siteId,
-			connectionId: "",
+			connectionId: ad.connectionId ?? "",
 			hostName: ad.hostName,
 			meta: ad.meta ?? {},
 			live: true,

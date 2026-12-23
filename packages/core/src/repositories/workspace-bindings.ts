@@ -208,6 +208,14 @@ export interface WorkspaceSessionAdvertisement {
 	clientTools: string;
 	/** Satellite descriptor (#547), when the advertising host recorded one. */
 	meta?: SatelliteMeta;
+	/** The advertising host's connection id, from the row key (#805). */
+	connectionId?: string;
+	/**
+	 * User the advertising host runs the workspace for (#805). Only that user's
+	 * threads reach the workspace by `target` without a binding; an
+	 * advertisement without one is reachable only through a binding.
+	 */
+	userId?: string;
 }
 
 function workspaceSessionKey(siteId: string, connectionId: string): string {
@@ -224,6 +232,7 @@ export function advertiseWorkspaceSession(
 		hostName: string;
 		clientTools: string;
 		meta?: SatelliteMeta;
+		userId?: string;
 	},
 ): void {
 	const value = JSON.stringify({
@@ -232,6 +241,7 @@ export function advertiseWorkspaceSession(
 		host_name: input.hostName,
 		client_tools: input.clientTools,
 		...(input.meta && Object.keys(input.meta).length > 0 ? { meta: input.meta } : {}),
+		...(input.userId ? { user_id: input.userId } : {}),
 	});
 	const key = workspaceSessionKey(input.siteId, input.connectionId);
 	const current = getOne(
@@ -282,7 +292,7 @@ export function reapStaleWorkspaceSessions(
 	return reaped;
 }
 
-function parseAdvertisement(raw: string): WorkspaceSessionAdvertisement | null {
+function parseAdvertisement(raw: string, key?: string): WorkspaceSessionAdvertisement | null {
 	try {
 		const parsed = JSON.parse(raw) as Record<string, unknown>;
 		if (
@@ -297,12 +307,16 @@ function parseAdvertisement(raw: string): WorkspaceSessionAdvertisement | null {
 			parsed.meta && typeof parsed.meta === "object"
 				? parseSatelliteMeta(JSON.stringify(parsed.meta))
 				: undefined;
+		const prefix = `${WORKSPACE_SESSION_KEY_PREFIX}${parsed.site_id}:`;
+		const connectionId = key?.startsWith(prefix) ? key.slice(prefix.length) : undefined;
 		return {
 			name: parsed.name,
 			siteId: parsed.site_id,
 			hostName: parsed.host_name,
 			clientTools: parsed.client_tools,
 			...(meta ? { meta } : {}),
+			...(connectionId ? { connectionId } : {}),
+			...(typeof parsed.user_id === "string" ? { userId: parsed.user_id } : {}),
 		};
 	} catch {
 		return null;
@@ -373,13 +387,13 @@ function listAdvertisementsMatching(
 		db,
 		queryBuilder
 			.selectFrom("cluster_config")
-			.select("value")
+			.select(["key", "value"])
 			.where("key", "like", `${WORKSPACE_SESSION_KEY_PREFIX}%`)
 			.where("deleted", "=", 0),
 	);
 	const local: WorkspaceSessionAdvertisement[] = [];
-	const candidates = rows.flatMap(({ value }) => {
-		const ad = parseAdvertisement(value);
+	const candidates = rows.flatMap(({ key, value }) => {
+		const ad = parseAdvertisement(value, key);
 		if (!ad) return [];
 		if (refs !== null && !refs.some((ref) => workspaceRefMatches(ref, ad.name, ad.hostName))) {
 			return [];

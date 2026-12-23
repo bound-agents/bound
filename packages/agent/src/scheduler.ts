@@ -2432,11 +2432,11 @@ export class Scheduler {
 				// same resolution the interactive message path performs. The firing
 				// host is not pinned to the workspace host: with no local connection
 				// the tools resolve from synced session rows or the workspace
-				// advertisement and their calls relay to the session host.
-				if (
-					this.config.clientToolResolver &&
-					(taskWorkspace !== null || findThreadWorkspaceBinding(this.ctx.db, threadId) !== null)
-				) {
+				// advertisement and their calls relay to the session host. #805: a
+				// firing with no workspace resolves too: the registry offers it the
+				// owner's live satellites (addressed by `target`) and no session
+				// prompts, since no session serves its thread.
+				if (this.config.clientToolResolver) {
 					const session = workspaceSession ?? this.config.clientToolResolver(threadId);
 					if (session.clientTools && session.clientTools.size > 0) {
 						loopConfig.clientTools = session.clientTools;

@@ -143,6 +143,12 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 		await runRelay(OTHER_THREAD);
 	}, 20_000);
 
+	// #805: a web thread with no satellite session anywhere is offered the
+	// user's satellites and reaches one by `target`.
+	it("lets a thread with no satellite of its own call a remote satellite by target", async () => {
+		await runRelay(OTHER_THREAD, READ_CASE, { producerHasNoSession: true });
+	}, 20_000);
+
 	// #806: a thread attached to a POSIX satellite runs boundless_shell on a
 	// Windows satellite bound to another thread. One tool name serves both
 	// shells; the Windows satellite runs it with PowerShell.
@@ -229,6 +235,7 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 	async function runRelay(
 		sessionThread: string,
 		relayCase: RelayCase = READ_CASE,
+		opts: { producerHasNoSession?: boolean } = {},
 	): Promise<{ sessionDb: Database; ws: MockWebSocket }> {
 		const producerDb = makeDb();
 		const sessionDb = makeDb();
@@ -246,10 +253,26 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 			[now, now],
 		);
 		// The synced client_sessions row the producer routes by.
+		const syncedTools = JSON.stringify([
+			{
+				type: "function",
+				function: {
+					name: relayCase.tool,
+					description: "satellite tool",
+					parameters: { type: "object", properties: { target: { type: "string" } } },
+				},
+			},
+		]);
 		producerDb.run(
-			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-msi', ?, ?, 'bound@MSI', ?, ?, 0)",
-			[sessionThread, SESSION, now, now],
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, client_tools, satellite_ref, created_at, modified_at, deleted) VALUES ('s', 'conn-msi', ?, ?, ?, 'bound@MSI', ?, ?, 0)",
+			[sessionThread, SESSION, syncedTools, now, now],
 		);
+		for (const id of new Set([THREAD, sessionThread])) {
+			producerDb.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES (?, 'u', 'web', ?, 0, ?, ?, ?, 0)",
+				[id, PRODUCER, now, now, now],
+			);
+		}
 
 		// Session host: real WS handler + relay processor, simulated satellite.
 		const sessionBus = new TypedEventEmitter();
@@ -329,6 +352,32 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 			hostName: "laptop",
 			logger,
 		} as unknown as AppContext;
+		// #805: a thread with no satellite of its own takes its tools from the
+		// producer's registry, which offers the user's live satellites.
+		let clientTools: NonNullable<ConstructorParameters<typeof MainAgentLoop>[3]["clientTools"]>;
+		if (opts.producerHasNoSession) {
+			const producerHandler = createWebSocketHandler({
+				eventBus: new TypedEventEmitter(),
+				db: producerDb,
+				siteId: PRODUCER,
+				defaultUserId: "u",
+			});
+			cleanups.push(() => producerHandler.cleanup());
+			clientTools = producerHandler.registry.getClientToolsForThread(THREAD);
+			expect([...clientTools.keys()]).toEqual([relayCase.tool]);
+		} else {
+			// The producer's own satellite is POSIX; it registers the same
+			// boundless_shell the Windows satellite does.
+			clientTools = new Map([
+				[
+					relayCase.tool,
+					{
+						type: "function" as const,
+						function: { name: relayCase.tool, description: "satellite tool", parameters: {} },
+					},
+				],
+			]);
+		}
 		const loop = new MainAgentLoop(
 			ctx,
 			{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
@@ -337,18 +386,8 @@ describe("remote satellite client-tool relay through MainAgentLoop (#673)", () =
 				threadId: THREAD,
 				userId: "u",
 				modelId: "test-model",
-				connectionId: "conn-local",
-				// The producer's own satellite is POSIX; it registers the same
-				// boundless_shell the Windows satellite does.
-				clientTools: new Map([
-					[
-						relayCase.tool,
-						{
-							type: "function" as const,
-							function: { name: relayCase.tool, description: "satellite tool", parameters: {} },
-						},
-					],
-				]),
+				...(opts.producerHasNoSession ? {} : { connectionId: "conn-local" }),
+				clientTools,
 			},
 		);
 		const result = await loop.run();

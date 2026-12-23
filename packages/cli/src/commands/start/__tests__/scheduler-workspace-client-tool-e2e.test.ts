@@ -445,20 +445,29 @@ describe("scheduler-fired workspace tools end to end (#702)", () => {
 		]);
 	}, 30_000);
 
-	it("unbound control: a task with no workspace binding gets no session tools", async () => {
+	// #805: a task with no workspace binding is offered the live satellites and
+	// reaches the headless workspace by `target`, with no session prompts.
+	it("unbound task: offered the live satellite, its targeted call runs there", async () => {
 		const node = await startLocalNode();
 		const threadId = randomUUID();
 		const taskId = insertTask(node.db, threadId, null);
 
+		await waitFor(() => assistantTextCount(node.db, threadId, "read it") > 0, "continuation ran");
 		await waitFor(() => taskStatus(node.db, taskId) === "completed", "task completed");
 		await settle();
 
-		expect(node.resolverCalls).toEqual([]);
-		expect(node.backend.agentTurns[0]?.tools).not.toContain("boundless_read");
-		expect(node.satelliteCalls).toHaveLength(0);
-		expect(toolResultRows(node.db, threadId)).toHaveLength(0);
-		expect(node.backend.agentTurns).toHaveLength(1);
-		expect(assistantTextCount(node.db, threadId, "nothing to read")).toBe(1);
+		expect(node.resolverCalls).toContain(threadId);
+		expect(node.backend.agentTurns[0]?.tools).toContain("boundless_read");
+		expect(node.satelliteCalls).toHaveLength(1);
+		expect(node.satelliteCalls[0]).toMatchObject({
+			thread_id: threadId,
+			tool_name: "boundless_read",
+		});
+		const rows = toolResultRows(node.db, threadId);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.content).toContain(RESULT);
+		expect(assistantTextCount(node.db, threadId, "read it")).toBe(1);
+		expect(taskStatus(node.db, taskId)).toBe("completed");
 	}, 30_000);
 
 	// -------------------------------------------------------------------------

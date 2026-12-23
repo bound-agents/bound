@@ -117,6 +117,56 @@ export function listRemoteClientToolsForThreads(
 	return out;
 }
 
+/**
+ * Serialized client tool definitions of every live satellite session bound to
+ * a thread owned by `userId` (#805), for a thread with no satellite of its
+ * own. A satellite is reached through the user who runs it: another user's
+ * sessions never appear. This host's own rows count as live whatever its
+ * synced heartbeat says. Ordered by satellite ref, freshest session first.
+ */
+export function listLiveSatelliteClientToolsForUser(
+	db: Database,
+	userId: string,
+	localSiteId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): string[] {
+	const rows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("client_sessions as cs")
+			.innerJoin("threads as t", (join) =>
+				join.onRef("t.id", "=", "cs.thread_id").on("t.deleted", "=", 0),
+			)
+			.leftJoin("hosts as h", (join) =>
+				join.onRef("h.site_id", "=", "cs.site_id").on("h.deleted", "=", 0),
+			)
+			.select([
+				"cs.client_tools as client_tools",
+				"cs.site_id as site_id",
+				"h.modified_at as modified_at",
+				"h.online_at as online_at",
+			])
+			.where("t.user_id", "=", userId)
+			.where("cs.deleted", "=", 0)
+			.where("cs.satellite_ref", "is not", null)
+			.where("cs.client_tools", "is not", null)
+			.orderBy("cs.satellite_ref")
+			.orderBy("cs.modified_at", "desc")
+			.$narrowType<{ client_tools: NotNull }>(),
+	);
+	const cutoff = now - staleMs;
+	const out: string[] = [];
+	for (const row of rows) {
+		if (row.site_id !== localSiteId) {
+			const tsRaw = row.modified_at ?? row.online_at;
+			if (!tsRaw || !(new Date(tsRaw).getTime() >= cutoff)) continue;
+		}
+		out.push(row.client_tools);
+	}
+	return out;
+}
+
 /** Parsed `client_sessions.satellite_meta` descriptor (#547). */
 export interface SatelliteMeta {
 	cwd?: string;
@@ -174,7 +224,7 @@ export function listSatelliteSessionsForThreads(
 	now = Date.now(),
 ): ThreadSatelliteSession[] {
 	if (threadIds.length === 0) return [];
-	return querySatelliteSessions(db, threadIds, staleMs, now);
+	return querySatelliteSessions(db, { threadIds }, staleMs, now);
 }
 
 /**
@@ -190,9 +240,24 @@ export function listClusterSatelliteSessions(
 	return querySatelliteSessions(db, null, staleMs, now);
 }
 
+/**
+ * Satellite-tagged client sessions bound to threads owned by `userId` (#805):
+ * the roster of a thread with no satellite of its own, which reaches only
+ * the satellites its user runs. One entry per (satellite ref, host), freshest
+ * host first.
+ */
+export function listSatelliteSessionsForUser(
+	db: Database,
+	userId: string,
+	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	now = Date.now(),
+): ThreadSatelliteSession[] {
+	return querySatelliteSessions(db, { userId }, staleMs, now);
+}
+
 function querySatelliteSessions(
 	db: Database,
-	threadIds: string[] | null,
+	scope: { threadIds: string[] } | { userId: string } | null,
 	staleMs: number,
 	now: number,
 ): ThreadSatelliteSession[] {
@@ -213,7 +278,18 @@ function querySatelliteSessions(
 		])
 		.where("cs.deleted", "=", 0)
 		.where("cs.satellite_ref", "is not", null);
-	if (threadIds !== null) query = query.where("cs.thread_id", "in", threadIds);
+	if (scope && "threadIds" in scope) query = query.where("cs.thread_id", "in", scope.threadIds);
+	if (scope && "userId" in scope) {
+		query = query.where(
+			"cs.thread_id",
+			"in",
+			queryBuilder
+				.selectFrom("threads")
+				.select("id")
+				.where("user_id", "=", scope.userId)
+				.where("deleted", "=", 0),
+		);
+	}
 	const rows = getAll(
 		db,
 		query.orderBy("cs.modified_at", "desc").$narrowType<{ satellite_ref: NotNull }>(),
