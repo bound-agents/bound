@@ -670,7 +670,7 @@ describe("WsSyncClient — handleMessage transport-dispatch branches (direct con
 	it("handleError logs the websocket error event without throwing", () => {
 		const calls: string[] = [];
 		const client = makeClient(calls);
-		const inj = client as unknown as { handleError(e: Event): void };
+		const inj = client as unknown as { handleError(e: Event, ws?: WebSocket): void };
 		expect(() => inj.handleError(new ErrorEvent("error", { message: "boom" }))).not.toThrow();
 		// A plain Event (non-ErrorEvent) takes the String(event) branch.
 		expect(() => inj.handleError(new Event("error"))).not.toThrow();

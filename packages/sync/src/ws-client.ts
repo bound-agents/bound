@@ -81,11 +81,12 @@ export interface WsClientConfig {
 	 *  0 = disabled, default 300000 (5 min). The hub heartbeat writes every
 	 *  ~2 min, so 5 min of silence means 2+ missed cycles = stuck drain. */
 	receiveTimeoutMs?: number;
-	/** Handshake deadline in ms. A socket that reaches neither `open` nor
-	 *  `close` within this window is torn down and reconnected. Without it a
-	 *  half-open CONNECTING socket latches the client dark forever: the only
-	 *  paths that re-arm the reconnect timer are `handleClose()` and `connect()`'s
-	 *  synchronous catch, and a stalled upgrade reaches neither.
+	/** Handshake deadline in ms. A socket that reaches neither `open`, `close`,
+	 *  nor a pre-open `error` within this window is torn down and reconnected.
+	 *  Without it a half-open CONNECTING socket latches the client dark forever:
+	 *  the paths that re-arm the reconnect timer are `handleClose()`,
+	 *  `handleError()` before open, and `connect()`'s synchronous catch, and a
+	 *  stalled upgrade reaches none of them.
 	 *  0 = disabled, default 20000 (20s). */
 	handshakeTimeoutMs?: number;
 	/** Partial-wedge detection (#377): consecutive periodic consistency passes
@@ -164,8 +165,8 @@ export class WsSyncClient {
 	private lastStuckBufferedAmount: number | null = null;
 
 	/** Handshake deadline: armed when a socket is created, cleared on the first
-	 *  `open` or `close`. If it fires, the socket reached neither — a half-open
-	 *  CONNECTING zombie that no other path will ever reconnect. */
+	 *  `open`, `close`, or pre-open `error`. If it fires, the socket reached none
+	 *  of them — a half-open CONNECTING zombie that no other path will ever reconnect. */
 	private handshakeTimer: Timer | null = null;
 	private handshakeSpan: HandshakeSpan | null = null;
 	/** Handshake suites: the signed INIT awaiting the hub's HANDSHAKE_RESPONSE. */
@@ -173,6 +174,10 @@ export class WsSyncClient {
 	/** Frames that arrived while the HANDSHAKE_RESPONSE was still verifying. */
 	private handshakeBacklog: Uint8Array[] | null = null;
 	private lastHandshakeErrorReason: string | null = null;
+	/** Sockets abandonHandshakeSocket() already counted and retried. Their
+	 *  handlers are detached, but a close event captured before detachment must
+	 *  still not re-run teardown, double-count the attempt, or reschedule. */
+	private abandonedSockets = new WeakSet<WebSocket>();
 
 	onMessage: ((data: Uint8Array) => void) | null = null;
 	onConnected: (() => void) | null = null;
@@ -219,8 +224,8 @@ export class WsSyncClient {
 				ws.send(pending.frame);
 			};
 			ws.onmessage = (event) => this.handleMessage(event);
-			ws.onclose = (event) => this.handleClose(event);
-			ws.onerror = (event) => this.handleError(event);
+			ws.onclose = (event) => this.handleClose(event, ws);
+			ws.onerror = (event) => this.handleError(event, ws);
 			this.startHandshakeTimer();
 		} catch (error) {
 			this.config.logger?.error("WsSyncClient: failed to establish connection", {
@@ -855,7 +860,8 @@ export class WsSyncClient {
 		this.reconnectBackfillTimer = null;
 	}
 
-	private handleClose(event?: { code?: number; reason?: string }): void {
+	private handleClose(event?: { code?: number; reason?: string }, ws?: WebSocket): void {
+		if (ws && this.abandonedSockets.has(ws)) return;
 		this.config.logger?.debug("WsSyncClient: connection closed");
 		const handshakePhase = this.handshakeSpan?.currentPhase;
 		this.ws = null;
@@ -895,11 +901,18 @@ export class WsSyncClient {
 		}
 	}
 
-	private handleError(event: Event): void {
-		// Error events typically trigger close events which handle reconnection
-		this.config.logger?.warn("WsSyncClient: WebSocket error", {
-			message: event instanceof ErrorEvent ? event.message : String(event),
-		});
+	private handleError(event: Event, ws: WebSocket): void {
+		const message = event instanceof ErrorEvent ? event.message : String(event);
+		this.config.logger?.warn("WsSyncClient: WebSocket error", { message });
+		// #573: an error before `open` already ends the attempt. Waiting for the
+		// follow-up close parks the retry on a socket that may never emit one, so
+		// tear down and schedule the redial now; abandonHandshakeSocket() detaches
+		// the handlers, so a late close neither double-counts nor reschedules.
+		// After `open`, errors are left to the close / handshake-response paths.
+		if (this.ws !== ws || this.handshakeSpan?.currentPhase !== "upgrade") return;
+		const reason = `socket error before open: ${message || "unknown error"}`;
+		this.recordHandshakeFailure(reason);
+		this.abandonHandshakeSocket(ws, "error", new Error(reason), { readyState: ws.readyState });
 	}
 
 	// ── Snapshot seeding handlers (spoke-side) ────────────────────────────
@@ -1190,8 +1203,8 @@ export class WsSyncClient {
 	}
 
 	/**
-	 * Tear down a socket whose handshake attempt is over (deadline, rejection, or
-	 * verification failure) without waiting for its `close` event: a CONNECTING
+	 * Tear down a socket whose handshake attempt is over (deadline, rejection,
+	 * verification failure, or pre-open socket error) without waiting for its `close` event: a CONNECTING
 	 * or wedged socket may never emit one, so handleClose() cannot be relied on
 	 * to schedule the retry. Handlers are detached first so a late close does
 	 * not double-count the attempt.
@@ -1209,6 +1222,7 @@ export class WsSyncClient {
 			error,
 			details.readyState === undefined ? undefined : { "ws.ready_state": details.readyState },
 		);
+		this.abandonedSockets.add(dead);
 		this.ws = null;
 		this.pendingHandshake = null;
 		this.handshakeBacklog = null;

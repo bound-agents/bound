@@ -1499,5 +1499,125 @@ describe("WsSyncClient", () => {
 				setSyncTelemetry();
 			}
 		}, 10000);
+
+		it("ends the attempt on a pre-open error with no close, and ignores a late close (#573)", async () => {
+			const handshakes: Array<Record<string, unknown> | undefined> = [];
+			const exceptions: string[] = [];
+			const statuses: Array<{ code: number; message?: string }> = [];
+			setSyncTelemetry({
+				handshakes: { add: (_value, attributes) => handshakes.push(attributes) },
+				drains: { add() {} },
+				drainedEntries: { add() {} },
+				drainDuration: { record() {} },
+				activeConnections: { add() {} },
+				startSpan: () => ({
+					addEvent() {},
+					recordException: (error: Error) => exceptions.push(error.message),
+					setAttribute() {},
+					setStatus: (status: { code: number; message?: string }) => statuses.push(status),
+					end() {},
+				}),
+			});
+			try {
+				const { server } = serveNeverUpgrading();
+				const db = makeSyncStateDb();
+				const client = new WsSyncClient({
+					hubUrl: `http://localhost:${server.port}`,
+					privateKey: spokeKeypair.privateKey,
+					siteId: spokeSiteId,
+					keyManager: spokeKeyManager,
+					hubSiteId,
+					reconnectMaxInterval: 1,
+					// Far beyond the test window: the retry must come from the error path.
+					handshakeTimeoutMs: 30_000,
+					db,
+				});
+				clients.push(client);
+				const ci = client as unknown as {
+					ws: WebSocket | null;
+					reconnectTimer: ReturnType<typeof setTimeout> | null;
+					handshakeTimer: ReturnType<typeof setTimeout> | null;
+					reconnectInterval: number;
+				};
+				await client.connect();
+				const ws = ci.ws;
+				expect(ws).not.toBeNull();
+				if (!ws) return;
+				expect(ci.reconnectTimer).toBeNull();
+				// Capture the close handler before the error path detaches it, so the
+				// test can deliver a close the runtime had already queued.
+				const lateClose = ws.onclose;
+				const onerror = ws.onerror;
+				expect(onerror).toBeTruthy();
+
+				// The error arrives; no close follows.
+				onerror?.call(ws, new ErrorEvent("error", { message: "ECONNRESET" }));
+
+				const retry = ci.reconnectTimer;
+				const interval = ci.reconnectInterval;
+				expect(retry).not.toBeNull();
+				expect(ci.ws).toBeNull();
+				expect(ci.handshakeTimer).toBeNull();
+				expect(ws.onclose).toBeNull();
+				expect(handshakes).toEqual([{ outcome: "error", phase: "upgrade", peer: hubSiteId }]);
+				expect(exceptions).toEqual(["socket error before open: ECONNRESET"]);
+				expect(statuses.at(-1)?.message).toBe("socket error before open: ECONNRESET");
+				expect(client.lastHandshakeError).toBe("socket error before open: ECONNRESET");
+				const errorsAfter = () =>
+					(
+						db
+							.query("SELECT sync_errors FROM sync_state WHERE peer_site_id = ?")
+							.get(hubSiteId) as {
+							sync_errors: number;
+						} | null
+					)?.sync_errors;
+				expect(errorsAfter()).toBe(1);
+
+				// A late close for the abandoned socket: no second terminal record, no
+				// extra sync error, and the pending retry and backoff stay untouched.
+				lateClose?.call(ws, new CloseEvent("close", { code: 1006 }));
+				onerror?.call(ws, new ErrorEvent("error", { message: "late" }));
+				expect(handshakes).toHaveLength(1);
+				expect(exceptions).toHaveLength(1);
+				expect(errorsAfter()).toBe(1);
+				expect(ci.reconnectTimer).toBe(retry);
+				expect(ci.reconnectInterval).toBe(interval);
+
+				// The scheduled retry still dials a fresh socket.
+				await new Promise((r) => setTimeout(r, 1_500));
+				expect(ci.ws).not.toBeNull();
+				expect(ci.ws).not.toBe(ws);
+				db.close();
+			} finally {
+				setSyncTelemetry();
+			}
+		}, 10000);
+
+		it("leaves a post-open error to the close path (#573)", async () => {
+			const { server } = serveNeverUpgrading();
+			const client = new WsSyncClient({
+				hubUrl: `http://localhost:${server.port}`,
+				privateKey: spokeKeypair.privateKey,
+				siteId: spokeSiteId,
+				keyManager: spokeKeyManager,
+				hubSiteId,
+				reconnectMaxInterval: 1,
+				handshakeTimeoutMs: 30_000,
+			});
+			clients.push(client);
+			const ci = client as unknown as {
+				ws: WebSocket | null;
+				reconnectTimer: ReturnType<typeof setTimeout> | null;
+				handshakeSpan: { phase(p: string): void } | null;
+			};
+			await client.connect();
+			const ws = ci.ws;
+			if (!ws) throw new Error("no socket");
+			// Pretend the upgrade landed: the attempt is in the protocol phase.
+			ci.handshakeSpan?.phase("protocol");
+			ws.onerror?.call(ws, new ErrorEvent("error", { message: "after open" }));
+			expect(ci.ws).toBe(ws);
+			expect(ci.reconnectTimer).toBeNull();
+		}, 10000);
 	});
 });
