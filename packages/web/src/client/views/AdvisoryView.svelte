@@ -8,6 +8,7 @@
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
 	import { renderMarkdown } from "../lib/markdown";
+	import { enableMarkdownImages } from "../lib/remote-image";
 	import { navigateTo } from "../lib/router";
 	import { fetchCached, peekCache } from "../lib/swr-cache";
 
@@ -250,7 +251,10 @@
 										<div class="field-block">
 											<div class="kicker">Detail</div>
 											{#if renderedDetail[detailCacheKey(adv)]}
-												<div class="field-body md-content">
+												<div
+													class="field-body md-content"
+													use:enableMarkdownImages={renderedDetail[detailCacheKey(adv)]}
+												>
 													{@html renderedDetail[detailCacheKey(adv)]}
 												</div>
 											{:else}
@@ -418,7 +422,10 @@
 													<div class="field-block">
 														<div class="kicker">Detail</div>
 														{#if renderedDetail[detailCacheKey(adv)]}
-															<div class="field-body md-content">
+															<div
+																class="field-body md-content"
+																use:enableMarkdownImages={renderedDetail[detailCacheKey(adv)]}
+															>
 																{@html renderedDetail[detailCacheKey(adv)]}
 															</div>
 														{:else}

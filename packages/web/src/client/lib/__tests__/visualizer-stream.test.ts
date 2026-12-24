@@ -4,7 +4,7 @@ import {
 	VISUALIZER_SVG_EXPORT_REQUEST,
 	VISUALIZER_SVG_EXPORT_RESPONSE,
 } from "@bound/shared/visualizer-widget";
-import { buildAppFrameSrcdoc, buildCspString } from "../mcp-app-frame";
+import { mcpAppCsp } from "../../../server/lib/browser-security";
 import {
 	type ExportHostWindow,
 	hasWidgetHtml,
@@ -64,7 +64,7 @@ describe("visualizer widget CSP (#552a)", () => {
 	};
 
 	it("admits exactly the four CDN origins for scripts and connections", () => {
-		const policy = buildCspString(csp);
+		const policy = mcpAppCsp(csp);
 		const directive = (name: string) =>
 			policy
 				.split("; ")
@@ -78,14 +78,6 @@ describe("visualizer widget CSP (#552a)", () => {
 		expect(directive("frame-src")).toEqual(["'none'"]);
 		expect(directive("object-src")).toEqual(["'none'"]);
 		expect(policy).not.toContain("*");
-	});
-
-	it("injects the policy ahead of the widget shell", () => {
-		const doc = buildAppFrameSrcdoc("<html><head><title>w</title></head><body></body></html>", csp);
-		const meta = doc.indexOf('http-equiv="Content-Security-Policy"');
-		expect(meta).toBeGreaterThan(-1);
-		expect(meta).toBeLessThan(doc.indexOf("<title>"));
-		expect(doc).toContain("https://esm.sh");
 	});
 });
 

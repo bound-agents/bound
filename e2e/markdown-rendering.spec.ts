@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { foreignFrameFailure } from "./helpers/foreign-frame";
 
 // Skip E2E tests if SKIP_E2E env var is set (consistent with other e2e tests)
 const skipE2E = process.env.SKIP_E2E === "1";
@@ -53,6 +54,204 @@ function makeMessageFixture(
 // ---------------------------------------------------------------------------
 
 test.describe("Markdown rendering in MessageBubble", () => {
+	test("loads a notification image only after opt-in", async ({ page, request }) => {
+		const image = "https://notification.test/report.png";
+		await page.route(image, (route) => route.fulfill({ status: 204 }));
+		const thread = await request.post("/api/threads", { data: {} });
+		expect(thread.ok()).toBe(true);
+		const { id } = await thread.json();
+		await page.route(`**/api/threads/${id}/messages*`, (route) =>
+			route.fulfill({
+				contentType: "application/json",
+				body: makeMessageFixture(id, "developer", `[notification] Report: ![chart](${image})`),
+			}),
+		);
+		await page.goto(`/#/line/${id}`);
+		const body = page.locator(".notification-body");
+		const load = body.getByRole("button", { name: "Load image from notification.test: chart" });
+		await expect(load).toBeVisible();
+		await expect(body.locator("img")).toHaveCount(0);
+		const requested = page.waitForRequest(image);
+		await load.click();
+		await requested;
+	});
+
+	test("enforces CSP while rendering diagrams, code and opt-in images", async ({
+		page,
+		request,
+	}) => {
+		const violations: string[] = [];
+		await page.exposeFunction("recordPolicyViolation", (directive: string) =>
+			violations.push(directive),
+		);
+		await page.addInitScript(() => {
+			document.addEventListener("securitypolicyviolation", (event) => {
+				(window as unknown as { recordPolicyViolation(d: string): void }).recordPolicyViolation(
+					`${event.effectiveDirective}: ${event.blockedURI} (${event.sourceFile}:${event.lineNumber}:${event.columnNumber})`,
+				);
+			});
+		});
+		const png = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPw0AAAAASUVORK5CYII=",
+			"base64",
+		);
+		const seen: string[] = [];
+		await page.route("https://images.test/**", (route) => {
+			seen.push(route.request().url());
+			expect(route.request().headers().referer).toBeUndefined();
+			return route.fulfill({ contentType: "image/png", body: png });
+		});
+		await page.route("**/test-local.png", (route) =>
+			route.fulfill({ contentType: "image/png", body: png }),
+		);
+		const thread = await request.post("/api/threads", { data: {} });
+		expect(thread.ok()).toBe(true);
+		const { id } = await thread.json();
+		await page.route(`**/api/threads/${id}/messages*`, (route) =>
+			route.fulfill({
+				contentType: "application/json",
+				body: makeMessageFixture(
+					id,
+					"assistant",
+					[
+						"```javascript\nconst x = 1;\n```",
+						"```mermaid\nflowchart TD\n A --> B\n```",
+						"![Remote](https://images.test/remote.png) <img src='/test-local.png' alt='Local' srcset='https://images.test/alternate.png'>",
+					].join("\n\n"),
+				),
+			}),
+		);
+		const socket = page.waitForEvent("websocket", { predicate: (ws) => ws.url().endsWith("/ws") });
+		const response = await page.goto(`/#/line/${id}`);
+		expect(response?.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+		expect(response?.headers()["x-frame-options"]).toBe("DENY");
+		await socket;
+		await expect(page.locator(".md-content pre.shiki span[style]").first()).toBeVisible();
+		await expect(page.locator(".mermaid-diagram svg")).toBeVisible();
+		const loaded = (alt: string) =>
+			page.getByAltText(alt, { exact: true }).evaluate((img: HTMLImageElement) => img.naturalWidth);
+		await expect.poll(() => loaded("Local")).toBe(1);
+		const placeholder = page.getByRole("button", { name: "Load image from images.test: Remote" });
+		await expect(placeholder).toBeVisible();
+		expect(seen).toEqual([]);
+		await placeholder.click();
+		await expect.poll(() => loaded("Remote")).toBe(1);
+		expect(seen).toEqual(["https://images.test/remote.png"]);
+		expect(violations).toEqual([]);
+	});
+
+	test("isolates Mermaid image decoding until opt-in and keeps diagram styling", async ({
+		page,
+		request,
+	}) => {
+		const image = "https://diagram.test/node.png";
+		const seen: string[] = [];
+		await page.route(image, (route) => {
+			seen.push(route.request().url());
+			expect(route.request().headers().referer).toBeUndefined();
+			return route.fulfill({ status: 204 });
+		});
+		const thread = await request.post("/api/threads", { data: {} });
+		expect(thread.ok()).toBe(true);
+		const { id } = await thread.json();
+		await page.route(`**/api/threads/${id}/messages*`, (route) =>
+			route.fulfill({
+				contentType: "application/json",
+				body: makeMessageFixture(
+					id,
+					"assistant",
+					[
+						"```mermaid\nflowchart TD\n A --> B\n```",
+						`\`\`\`mermaid\nflowchart TD\n A@{ img: "${image}", label: "Remote", w: 40, h: 40 }\n\`\`\``,
+					].join("\n\n"),
+				),
+			}),
+		);
+		await page.goto(`/#/line/${id}`);
+		const diagrams = page.locator(".mermaid-diagram svg");
+		await expect(diagrams).toHaveCount(2);
+		await expect(diagrams.first().locator(".node rect").first()).toHaveCSS(
+			"fill",
+			"rgb(232, 226, 213)",
+		);
+		await expect(diagrams.first().locator("path[marker-end]").first()).toHaveAttribute(
+			"marker-end",
+			/^url\(#/,
+		);
+		const load = page.getByRole("button", { name: "Load image from diagram.test" });
+		await expect(load).toBeVisible();
+		expect(seen).toEqual([]);
+		const requested = page.waitForRequest(image);
+		await load.click();
+		await requested;
+	});
+
+	test("opts in separately to gallery thumbnails and lightbox images", async ({
+		page,
+		request,
+	}) => {
+		const png = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPw0AAAAASUVORK5CYII=",
+			"base64",
+		);
+		const galleryUrl = "https://gallery.test/thumbnail.png";
+		const lightboxUrl = "https://lightbox.test/detail.png";
+		const seen = new Set<string>();
+		await page.route(/^https:\/\/(gallery|lightbox)\.test\//, (route) => {
+			seen.add(route.request().url());
+			return route.fulfill({ contentType: "image/png", body: png });
+		});
+		const thread = await request.post("/api/threads", { data: {} });
+		expect(thread.ok()).toBe(true);
+		const { id } = await thread.json();
+		const [message] = JSON.parse(makeMessageFixture(id, "assistant", "Gallery"));
+		message.metadata = JSON.stringify({
+			inline_media: [
+				{ kind: "image", media_type: "image/png", name: "Thumbnail", url: galleryUrl },
+				{ kind: "image", media_type: "image/png", name: "Detail", url: lightboxUrl },
+			],
+		});
+		await page.route(`**/api/threads/${id}/messages*`, (route) =>
+			route.fulfill({ json: [message] }),
+		);
+		await page.goto(`/#/line/${id}`);
+		const gallery = page.locator(".media-gallery");
+		const load = gallery.getByRole("button", { name: "Load image from gallery.test" });
+		await expect(load).toBeVisible();
+		await expect(
+			gallery.getByRole("button", { name: "Load image from lightbox.test" }),
+		).toBeVisible();
+		await expect(gallery.locator("img")).toHaveCount(0);
+		expect([...seen]).toEqual([]);
+		const thumbnail = page.waitForRequest(galleryUrl);
+		await load.click();
+		await thumbnail;
+		await gallery.getByRole("button", { name: "Open Thumbnail" }).click();
+		const dialog = page.getByRole("dialog", { name: "Media viewer" });
+		await dialog.getByRole("button", { name: "Next" }).click();
+		const loadDetail = dialog.getByRole("button", { name: "Load image from lightbox.test" });
+		await expect(loadDetail).toBeVisible();
+		await expect(dialog.locator("img")).toHaveCount(0);
+		expect([...seen]).toEqual([galleryUrl]);
+		const detail = page.waitForRequest(lightboxUrl);
+		await loadDetail.click();
+		await detail;
+		await expect
+			.poll(() =>
+				dialog.getByAltText("Detail").evaluate((img: HTMLImageElement) => img.naturalWidth),
+			)
+			.toBe(1);
+	});
+
+	test("refuses embedding the SPA in another site", async ({ page, request, baseURL }) => {
+		const url = new URL("/", baseURL).href;
+		const response = await request.get(url);
+		expect(response.ok()).toBe(true);
+		// Either header can block the browser; require both independently.
+		expect(response.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+		expect(response.headers()["x-frame-options"]).toBe("DENY");
+		expect(await foreignFrameFailure(page, url)).toContain("ERR_BLOCKED_BY_RESPONSE");
+	});
 	// AC1.1 — assistant messages render as formatted HTML
 	test("assistant message with markdown renders formatted HTML (AC1.1)", async ({ page }) => {
 		await page.goto("/");

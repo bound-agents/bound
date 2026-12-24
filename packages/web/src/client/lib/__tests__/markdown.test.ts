@@ -10,12 +10,7 @@ import {
 	fenceCaseSource,
 	toolResultFenceCases,
 } from "../../../../../shared/src/__tests__/tool-result-fence-fixtures";
-import {
-	highlightCode,
-	openLinksInNewTab,
-	renderMarkdown,
-	splitOnThinkingBlocks,
-} from "../markdown";
+import { highlightCode, renderMarkdown, splitOnThinkingBlocks } from "../markdown";
 
 // ---------------------------------------------------------------------------
 // DOMPurify instance backed by jsdom — used only for XSS tests (AC5.*)
@@ -87,11 +82,6 @@ describe("renderMarkdown links (#591)", () => {
 			doc,
 		);
 		expectNewTab(anchors(html)[0]);
-	});
-
-	it("leaves HTML without links untouched and passes through without a DOM", () => {
-		expect(openLinksInNewTab("<p>plain</p>", doc)).toBe("<p>plain</p>");
-		expect(openLinksInNewTab('<a href="/x">x</a>', undefined)).toBe('<a href="/x">x</a>');
 	});
 });
 

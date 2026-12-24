@@ -9,6 +9,7 @@
 
 import { COPIED_FEEDBACK_MS, copyText } from "./clipboard";
 import { type MermaidLoader, renderDiagrams } from "./mermaid";
+import { bindMarkdownImages } from "./remote-image";
 
 type Copier = (text: string) => Promise<boolean>;
 
@@ -59,6 +60,7 @@ export async function enhanceRenderedMarkdown(
 	node: HTMLElement,
 	options: EnhanceOptions = {},
 ): Promise<void> {
+	bindMarkdownImages(node);
 	addCodeCopyButtons(node, options.copy);
 	await renderDiagrams(node, options.loadMermaid);
 }

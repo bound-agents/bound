@@ -142,6 +142,7 @@ export default defineConfig({
 	},
 	build: {
 		outDir: "dist/client",
+		rolldownOptions: { input: ["index.html", "mermaid-renderer.html"] },
 		emptyOutDir: true,
 		minify: true,
 	},

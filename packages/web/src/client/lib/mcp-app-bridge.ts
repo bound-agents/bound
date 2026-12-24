@@ -8,14 +8,9 @@ import type { CallToolResult, Client } from "@modelcontextprotocol/client";
 // on a second origin; under a single origin the proxy must be sandboxed to an
 // opaque origin, which forces the nested app frame opaque too (sandbox flags
 // are inherited + intersected) — so the proxy adds a relay hop and zero extra
-// isolation. We render the app directly in ONE iframe with
-// sandbox="allow-scripts allow-forms" (opaque origin, isolated from :3001) and
-// deliver the app HTML via srcdoc. The host<->app channel is the MCP-Apps
-// postMessage protocol (ext-apps PostMessageTransport validates window identity
-// via event.source, which works against an opaque-origin frame).
-//
-// The DOM/iframe wiring (newAppBridge, mountApp) is exercised by typecheck +
-// manual smoke; getUiResource is DOM-free and unit tested.
+// isolation. We render the app directly in one opaque-origin iframe, navigated
+// to a dedicated response with its own CSP. PostMessageTransport validates
+// window identity via event.source, which works against an opaque-origin frame.
 import {
 	AppBridge,
 	type McpUiAppCapabilities,
@@ -27,7 +22,7 @@ import {
 	PostMessageTransport,
 	RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/app-bridge";
-import { APP_FRAME_SANDBOX, buildAppFrameSrcdoc, frameAllowAttribute } from "./mcp-app-frame";
+import { APP_FRAME_SANDBOX, frameAllowAttribute, navigateAppFrame } from "./mcp-app-frame";
 import { IMPLEMENTATION } from "./mcp-app-host";
 
 /** The UI resource payload backing an MCP App, extracted from `resources/read`. */
@@ -436,23 +431,24 @@ export interface MountAppParams {
 	streaming?: boolean;
 }
 
-/**
- * Mount an MCP App into an iframe under the single-origin sandbox model and run
- * the tool-call handshake. Order matters: sandbox/allow attributes are set
- * before navigation so they apply to the loaded document; the AppBridge
- * transport starts listening before srcdoc is assigned so the app's
- * `ui/initialize` (sent on load) is not missed. The iframe's WindowProxy is
- * stable across the srcdoc navigation, so the transport's source-identity check
- * keeps matching. Once the app reports initialized, tool input is sent and the
- * tool result (or cancellation) is forwarded when the call settles.
- */
+const mountingOrMountedFrames = new WeakSet<HTMLIFrameElement>();
+
+/** Attach the sandbox and bridge before navigating, so ui/initialize is not missed. */
 export async function mountApp(
 	iframe: HTMLIFrameElement,
 	appBridge: AppBridge,
 	{ resource, input, resultPromise, streaming }: MountAppParams,
 ): Promise<void> {
-	if (iframe.srcdoc) return; // already mounted
+	if (mountingOrMountedFrames.has(iframe)) return;
 
+	const contentWindow = iframe.contentWindow;
+	if (!contentWindow) {
+		throw new Error("App iframe has no contentWindow; attach it to the DOM before mounting.");
+	}
+	if (!iframe.name) {
+		throw new Error("App iframe has no form target; set its name before attaching it to the DOM.");
+	}
+	mountingOrMountedFrames.add(iframe);
 	iframe.setAttribute("sandbox", APP_FRAME_SANDBOX);
 	const allow = frameAllowAttribute(resource.permissions);
 	if (allow) iframe.setAttribute("allow", allow);
@@ -465,16 +461,9 @@ export async function mountApp(
 		appBridge.addEventListener("initialized", handler);
 	});
 
-	const contentWindow = iframe.contentWindow;
-	if (!contentWindow) {
-		throw new Error("App iframe has no contentWindow; attach it to the DOM before mounting.");
-	}
-
 	// Start the transport listener BEFORE the app loads.
 	await appBridge.connect(new PostMessageTransport(contentWindow, contentWindow));
-
-	// Navigate the (already-sandboxed) frame to the app HTML.
-	iframe.srcdoc = buildAppFrameSrcdoc(resource.html, resource.csp);
+	navigateAppFrame(iframe, resource.html, resource.csp);
 
 	await initialized;
 	if (streaming) return;

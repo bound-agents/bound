@@ -5,14 +5,8 @@
 // text content is the raw diagram source. This module turns those carriers into
 // rendered SVG after the HTML has been injected into the DOM via `{@html}`.
 //
-// Mermaid is dynamically imported on first use so its (substantial) bundle stays
-// out of the initial page load — a conversation with no diagrams never pays for
-// it. It is initialized once with `securityLevel: "strict"`, which makes mermaid
-// sanitize its own SVG output (strips scripts, disables click bindings). The
-// rendered SVG still passes through a local DOMPurify pass (#636) and is
-// inserted as a DOM fragment, never through `innerHTML`, so a mermaid sanitizer
-// regression cannot reach the page. The theme is `base` fed from the
-// paper-and-ink design tokens.
+// A lazy, network-restricted renderer document owns Mermaid's measurement DOM.
+// Only sanitized SVG crosses into the SPA. The theme uses paper-and-ink tokens.
 //
 // Everything rendered stays INSIDE the carrier `<pre>`: `{@html}` owns the
 // carrier node itself, so replacing or wrapping it would desync Svelte's
@@ -20,6 +14,13 @@
 
 import createDOMPurify from "dompurify";
 import { copyText } from "./clipboard";
+import {
+	isLocalFragment,
+	safePresentationValue,
+	sanitizeDiagramStylesheet,
+	sanitizeInlineStyle,
+} from "./mermaid-css";
+import { bindMarkdownImages, remoteImagePlaceholder, remoteImageUrl } from "./remote-image";
 
 interface MermaidRenderer {
 	initialize(config: Record<string, unknown>): void;
@@ -75,7 +76,38 @@ export function mermaidThemeVariables(): Record<string, string> {
 	};
 }
 
-const defaultLoader: MermaidLoader = async () => (await import("mermaid")).default;
+const defaultLoader: MermaidLoader = () =>
+	new Promise((resolve, reject) => {
+		const frame = document.createElement("iframe");
+		frame.src = "/mermaid-renderer.html";
+		frame.title = "Diagram renderer";
+		frame.setAttribute("aria-hidden", "true");
+		frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+		frame.tabIndex = -1;
+		frame.style.cssText =
+			"position:absolute;visibility:hidden;pointer-events:none;border:0;width:100%;height:0";
+		const fail = () => {
+			frame.remove();
+			reject(new Error("Diagram renderer did not load"));
+		};
+		frame.addEventListener("error", fail, { once: true });
+		frame.addEventListener(
+			"load",
+			() => {
+				try {
+					const renderer = (
+						frame.contentWindow as (Window & { boundMermaid?: MermaidRenderer }) | null
+					)?.boundMermaid;
+					if (renderer) resolve(renderer);
+					else fail();
+				} catch {
+					fail();
+				}
+			},
+			{ once: true },
+		);
+		document.body.append(frame);
+	});
 
 function getMermaid(loader: MermaidLoader): Promise<MermaidRenderer> {
 	if (loader !== defaultLoader) {
@@ -101,6 +133,7 @@ function initialize(m: MermaidRenderer): void {
 	m.initialize({
 		startOnLoad: false,
 		securityLevel: "strict",
+		suppressErrorRendering: true,
 		theme: "base",
 		themeVariables: mermaidThemeVariables(),
 		fontFamily: "inherit",
@@ -117,32 +150,115 @@ function button(doc: Document, action: string, label: string): HTMLButtonElement
 	return btn;
 }
 
-/**
- * Sanitize mermaid's SVG with DOMPurify bound to the block's own window and
- * return it as a fragment of that document (#636). `foreignObject` and
- * `dominant-baseline` are mermaid's label plumbing; `foreignObject` is an
- * HTML integration point so its HTML labels survive the SVG namespace.
- */
-function sanitizeSvg(block: HTMLElement, svg: string): DocumentFragment {
-	const view = block.ownerDocument.defaultView;
-	if (!view) return block.ownerDocument.createDocumentFragment();
+// Preserve Mermaid's SVG presentation attributes and foreignObject label plumbing.
+const PRESENTATION_URL_ATTRS = new Set([
+	"clip-path",
+	"cursor",
+	"fill",
+	"filter",
+	"marker",
+	"marker-end",
+	"marker-mid",
+	"marker-start",
+	"mask",
+	"stroke",
+	"color-profile",
+]);
+
+function sanitizeSvg(
+	block: HTMLElement,
+	svg: string,
+	scope: string,
+	placeholders: Map<string, URL>,
+): DocumentFragment {
+	const doc = block.ownerDocument;
+	const view = doc.defaultView;
+	if (!view) return doc.createDocumentFragment();
 	const purify = createDOMPurify(view as unknown as Parameters<typeof createDOMPurify>[0]);
-	return purify.sanitize(svg, {
+	const fragment = purify.sanitize(svg, {
 		RETURN_DOM_FRAGMENT: true,
 		ADD_TAGS: ["foreignobject"],
 		ADD_ATTR: ["dominant-baseline"],
 		HTML_INTEGRATION_POINTS: { foreignobject: true },
-	}) as DocumentFragment;
+		FORBID_TAGS: [
+			"animate",
+			"animatecolor",
+			"animatemotion",
+			"animatetransform",
+			"set",
+			"audio",
+			"video",
+			"source",
+			"picture",
+			"track",
+			"form",
+			"button",
+			"input",
+			"textarea",
+			"select",
+			"noscript",
+			"template",
+		],
+		ADD_FORBID_CONTENTS: ["noscript", "template"],
+		FORBID_ATTR: [
+			"srcset",
+			"background",
+			"poster",
+			"ping",
+			"form",
+			"formaction",
+			"xml:base",
+			"data-bound-remote-image",
+		],
+	});
+	for (const element of fragment.querySelectorAll("*")) {
+		if (element.localName === "image" || element.localName === "img") {
+			const src =
+				element.getAttribute("href") ??
+				element.getAttribute("xlink:href") ??
+				element.getAttribute("src");
+			const url = src ? remoteImageUrl(src, doc) : null;
+			if (url) placeholders.set(url.href, url);
+			element.remove();
+			continue;
+		}
+		if (element.localName === "feImage") {
+			element.remove();
+			continue;
+		}
+		for (const { name, value } of Array.from(element.attributes)) {
+			const key = name.toLowerCase();
+			if (key === "style") {
+				const safe = sanitizeInlineStyle(doc, value);
+				if (safe) element.setAttribute(name, safe);
+				else element.removeAttribute(name);
+			} else if (
+				key === "src" ||
+				((key === "href" || key === "xlink:href") && !isLocalFragment(value)) ||
+				(PRESENTATION_URL_ATTRS.has(key) && !safePresentationValue(value))
+			) {
+				element.removeAttribute(name);
+			}
+		}
+		if (element.localName === "style") {
+			element.textContent = sanitizeDiagramStylesheet(view, element.textContent ?? "", scope);
+		}
+	}
+	return fragment;
 }
 
 /** Replace a carrier's source text with the diagram, a toolbar, and the hidden source. */
-function mountDiagram(block: HTMLElement, svg: string, source: string): void {
+function mountDiagram(block: HTMLElement, svg: string, source: string, id: string): void {
 	const doc = block.ownerDocument;
-	const fragment = sanitizeSvg(block, svg);
-	block.textContent = "";
 	const diagram = doc.createElement("div");
+	diagram.id = `${id}-scope`;
 	diagram.className = "mermaid-diagram";
-	diagram.replaceChildren(fragment);
+	const placeholders = new Map<string, URL>();
+	const fragment = sanitizeSvg(block, svg, diagram.id, placeholders);
+	block.textContent = "";
+	diagram.append(fragment);
+	for (const url of placeholders.values()) diagram.append(remoteImagePlaceholder(doc, url));
+	bindMarkdownImages(diagram);
 	const toolbar = doc.createElement("div");
 	toolbar.className = "mermaid-toolbar";
 	const toggle = button(doc, "toggle", "Source");
@@ -214,11 +330,9 @@ export async function renderDiagrams(
 		const id = `mermaid-diagram-${diagramCounter++}`;
 		try {
 			const { svg } = await mermaid.render(id, source);
-			mountDiagram(block, svg, source);
+			mountDiagram(block, svg, source, id);
 			block.classList.add("mermaid-rendered");
 		} catch (err) {
-			// Mermaid leaves a stray error SVG in <body> on failure; drop it.
-			block.ownerDocument.getElementById(`d${id}`)?.remove();
 			markError(block, err);
 		}
 	}

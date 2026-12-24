@@ -3,6 +3,7 @@
 	import { untrack } from "svelte";
 	import { client } from "../lib/bound";
 	import { renderMarkdown } from "../lib/markdown";
+	import { enableMarkdownImages } from "../lib/remote-image";
 	import Btn from "./Btn.svelte";
 	import LoadingState from "./LoadingState.svelte";
 
@@ -250,7 +251,7 @@
 			<Btn size="sm" variant="danger" disabled={busy} onclick={forget}>Delete</Btn>
 		</div>
 		<!-- Sanitized by renderMarkdown (DOMPurify). -->
-		<div class="body markdown">{@html bodyHtml}</div>
+		<div class="body markdown" use:enableMarkdownImages={bodyHtml}>{@html bodyHtml}</div>
 
 		<h4>Edges</h4>
 		{#if edges.length === 0}

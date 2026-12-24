@@ -7,10 +7,10 @@ test.describe.configure({ mode: skipE2E ? "skip" : "default" });
 
 /**
  * Browser test for the built-in document viewer MCP App (#553). The page plays
- * the MCP Apps host: it mounts the viewer HTML in the same opaque-origin
- * sandboxed srcdoc iframe the web UI uses, answers `ui/initialize`, delivers
- * `ui/notifications/tool-input` + `tool-result`, and serves the viewer's
- * `tools/call read_document_page` requests from a 1200-line fixture.
+ * the MCP Apps host in isolation: it mounts the viewer in an opaque-origin
+ * sandboxed srcdoc iframe, handles `ui/initialize` and tool notifications, and
+ * serves page requests from a 1200-line fixture. The SPA integration test below
+ * exercises the production frame navigation and response policy.
  */
 
 const LINE_COUNT = 1200;
@@ -347,7 +347,20 @@ test.describe("Document viewer in the web UI (#586)", () => {
 	test("a later show_document for the same path retargets the open viewer in place", async ({
 		page,
 	}) => {
+		const violations: string[] = [];
+		page.on("console", (msg) => {
+			if (/violates the following Content Security Policy/i.test(msg.text()))
+				violations.push(msg.text());
+		});
 		const log = await routeDocumentsServer(page);
+		const popups: Page[] = [];
+		page.on("popup", (popup) => popups.push(popup));
+		const framePolicies: string[] = [];
+		page.on("response", (response) => {
+			if (response.url().endsWith("/mcp-app-frame")) {
+				framePolicies.push(response.headers()["content-security-policy"] ?? "");
+			}
+		});
 		await page.goto("/");
 		const threadId = await page.evaluate(async () => {
 			const r = await fetch("/api/threads", {
@@ -378,6 +391,11 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		await expect(panels).toHaveCount(1, { timeout: 15_000 });
 		await expect(panels.first().locator(".kicker")).toHaveText("App · bound-documents");
 		const app = page.frameLocator("iframe.app-frame");
+		const frame = await page.locator("iframe.app-frame").elementHandle();
+		const child = await frame?.contentFrame();
+		const frameUrl = new URL("/mcp-app-frame", page.url()).href;
+		await expect.poll(() => child?.url(), { timeout: 15_000 }).toBe(frameUrl);
+		expect(popups).toEqual([]);
 		await expect(app.locator("#path")).toHaveText("/doc.txt", { timeout: 15_000 });
 		await expect(app.locator("#L700")).toHaveClass(/focus/);
 		await expect(app.locator("#L702")).toHaveClass(/hl/);
@@ -404,5 +422,11 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		// Retargeted in place: the viewer HTML was read once and the app re-paged.
 		expect(log.resourceReads).toBe(1);
 		expect(log.toolCalls).toEqual(["read_document_page", "read_document_page"]);
+		const currentFrame = await page.locator("iframe.app-frame").elementHandle();
+		expect(await currentFrame?.contentFrame()).toBe(child);
+		expect(child?.url()).toBe(frameUrl);
+		expect(popups).toEqual([]);
+		expect(framePolicies).toEqual([expect.stringContaining("connect-src 'none'")]);
+		expect(violations).toEqual([]);
 	});
 });

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { ChevronLeft, ChevronRight, Play, X } from "lucide-svelte";
 	import { GALLERY_MAX_VISIBLE, galleryLayout, type VisualMediaItem } from "../lib/media-gallery";
+	import { remoteImageUrl } from "../lib/remote-image";
 
 	// Thumbnail grid for one or more media attachments (#475). Each tile opens a
 	// lightbox with the full-size item; arrow keys and the side buttons page
@@ -17,7 +18,16 @@
 	const visibleItems = $derived(items.slice(0, layout.visible));
 
 	let openIndex = $state<number | null>(null);
+	let loaded = $state<Set<string>>(new Set());
 	const current = $derived(openIndex === null ? null : (items[openIndex] ?? null));
+
+	function remote(item: VisualMediaItem): URL | null {
+		return item.kind === "image" ? remoteImageUrl(item.src, document) : null;
+	}
+
+	function load(url: URL): void {
+		loaded = new Set([...loaded, url.href]);
+	}
 
 	function open(index: number): void {
 		openIndex = index;
@@ -64,25 +74,37 @@
 >
 	{#each visibleItems as item, idx (idx)}
 		{@const isOverflowTile = layout.overflow > 0 && idx === layout.visible - 1}
-		<button
-			type="button"
-			class="media-tile"
-			aria-label={isOverflowTile
-				? `Open ${caption(item) ?? item.kind} and ${layout.overflow} more`
-				: `Open ${caption(item) ?? item.kind}`}
-			onclick={() => open(idx)}
-		>
-			{#if item.kind === "video"}
-				<!-- svelte-ignore a11y_media_has_caption -->
-				<video src={item.src} preload="metadata" muted></video>
-				<span class="media-play" aria-hidden="true"><Play size={18} /></span>
-			{:else}
-				<img src={item.src} alt={item.alt} loading="lazy" />
-			{/if}
-			{#if isOverflowTile}
-				<span class="media-overflow">+{layout.overflow}</span>
-			{/if}
-		</button>
+		{@const url = remote(item)}
+		{#if url && !loaded.has(url.href)}
+			<button type="button" class="media-tile remote-tile" onclick={() => load(url)}>
+				Load image from {url.hostname}
+			</button>
+		{:else}
+			<button
+				type="button"
+				class="media-tile"
+				aria-label={isOverflowTile
+					? `Open ${caption(item) ?? item.kind} and ${layout.overflow} more`
+					: `Open ${caption(item) ?? item.kind}`}
+				onclick={() => open(idx)}
+			>
+				{#if item.kind === "video"}
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video src={item.src} preload="metadata" muted></video>
+					<span class="media-play" aria-hidden="true"><Play size={18} /></span>
+				{:else}
+					<img
+						src={url?.href ?? item.src}
+						alt={item.alt}
+						loading="lazy"
+						referrerpolicy="no-referrer"
+					/>
+				{/if}
+				{#if isOverflowTile}
+					<span class="media-overflow">+{layout.overflow}</span>
+				{/if}
+			</button>
+		{/if}
 	{/each}
 </div>
 {#if layout.visible === 1 && items[0] && caption(items[0])}
@@ -90,6 +112,7 @@
 {/if}
 
 {#if current && openIndex !== null}
+	{@const url = remote(current)}
 	<div
 		class="media-lightbox"
 		role="dialog"
@@ -108,11 +131,20 @@
 			</button>
 		{/if}
 		<figure class="lb-figure">
-			{#if current.kind === "video"}
+			{#if url && !loaded.has(url.href)}
+				<button type="button" class="media-tile remote-tile" onclick={() => load(url)}>
+					Load image from {url.hostname}
+				</button>
+			{:else if current.kind === "video"}
 				<!-- svelte-ignore a11y_media_has_caption -->
 				<video class="lb-media" src={current.src} controls autoplay></video>
 			{:else}
-				<img class="lb-media" src={current.src} alt={current.alt} />
+				<img
+					class="lb-media"
+					src={url?.href ?? current.src}
+					alt={current.alt}
+					referrerpolicy="no-referrer"
+				/>
 			{/if}
 			<figcaption class="lb-caption">
 				{#if caption(current)}<span>{caption(current)}</span>{/if}
@@ -153,6 +185,13 @@
 		overflow: hidden;
 		cursor: zoom-in;
 		aspect-ratio: 1 / 1;
+	}
+
+	.remote-tile {
+		aspect-ratio: auto;
+		cursor: pointer;
+		padding: 0.5rem;
+		overflow-wrap: anywhere;
 	}
 
 	.media-gallery-single .media-tile {
