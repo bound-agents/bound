@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
-import { WsTransport } from "../ws-transport.js";
+import { ConsistencyTimeoutError, WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";
 
 /**
@@ -238,5 +238,41 @@ describe("consistency requests across disconnect (#306)", () => {
 		// Timeout still preserves resume state for the next attempt.
 		transport.requestConsistency([]).catch(() => {});
 		expect(requests[1].payload.resume_offset).toBe(2);
+	});
+
+	it("a timeout reports its request id, last response phase, cursor and elapsed time", async () => {
+		connect("live");
+		const pending = transport.requestConsistency([]);
+		const requestId = lastRequestId();
+		partialPage(requestId);
+		const [fire] = [...deadlines.values()];
+		fire();
+		const error = (await prompt(pending).catch((e: unknown) => e)) as ConsistencyTimeoutError;
+		expect(error).toBeInstanceOf(ConsistencyTimeoutError);
+		expect(error.message).toStartWith("Consistency check timed out (5m)");
+		expect(error.message).toContain(requestId);
+		expect(error.details).toMatchObject({
+			requestId,
+			responseCount: 1,
+			lastPhase: "between_pages",
+			cursor: { tableIndex: 0, offset: 2 },
+			lastResponse: { table: "semantic_memory", tableIndex: 0, hasMore: true, rows: 2 },
+		});
+		expect(error.details?.elapsedMs).toBeGreaterThanOrEqual(0);
+	});
+
+	it("a timeout with no response reports awaiting_first_response", async () => {
+		connect("live");
+		const pending = transport.requestConsistency([]);
+		const requestId = lastRequestId();
+		const [fire] = [...deadlines.values()];
+		fire();
+		const error = (await prompt(pending).catch((e: unknown) => e)) as ConsistencyTimeoutError;
+		expect(error.details).toMatchObject({
+			requestId,
+			responseCount: 0,
+			lastPhase: "awaiting_first_response",
+		});
+		expect(error.details?.lastResponse).toBeUndefined();
 	});
 });

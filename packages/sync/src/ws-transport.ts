@@ -571,15 +571,72 @@ type ConsistencyBucketStreamState = {
 /** Requester-side resume position; `bucketScope` belongs to `tableIndex`. */
 type ConsistencyCursor = { tableIndex: number; offset: number; bucketScope?: number[] };
 
+/** Responder-side progress of one consistency stream, carried across its pages. */
+type ConsistencyStreamProgress = {
+	startedAt: number;
+	pagesSent: number;
+	pauses: number;
+	pausedMs: number;
+};
+
+function newConsistencyStreamProgress(): ConsistencyStreamProgress {
+	return { startedAt: performance.now(), pagesSent: 0, pauses: 0, pausedMs: 0 };
+}
+
+/** A consistency stream parked on a refused send, waiting for the socket to drain. */
+type ParkedConsistencyStream = {
+	frame: Uint8Array;
+	allDone: boolean;
+	nextTableIndex: number;
+	nextOffset: number;
+	nextCursor?: string;
+	tables: SyncedTableName[];
+	requestId?: string;
+	serving: ConsistencyServingSpan;
+	backpressureStartedAt?: number;
+	counts: Map<number, number>;
+	remoteDigests: Map<string, string>;
+	bucketState: ConsistencyBucketStreamState;
+	progress: ConsistencyStreamProgress;
+};
+
+/** Where a timed-out consistency exchange stood when its deadline fired. */
+interface ConsistencyTimeoutDetails {
+	requestId: string;
+	elapsedMs: number;
+	responseCount: number;
+	lastPhase: "awaiting_first_response" | "between_pages";
+	cursor: { tableIndex: number; offset: number };
+	lastResponse?: {
+		table: string;
+		tableIndex?: number;
+		hasMore: boolean;
+		rows: number;
+		agoMs: number;
+	};
+}
+
+function describeConsistencyTimeout(details: ConsistencyTimeoutDetails): string {
+	const last = details.lastResponse;
+	const lastText = last
+		? `, last response ${last.table} (table ${last.tableIndex ?? "?"}, ${last.rows} rows, has_more=${last.hasMore}) ${Math.round(last.agoMs)}ms ago`
+		: "";
+	return ` [request ${details.requestId}, ${details.lastPhase}, ${details.responseCount} responses, elapsed ${Math.round(details.elapsedMs)}ms, cursor table ${details.cursor.tableIndex} offset ${details.cursor.offset}${lastText}]`;
+}
+
 /**
  * A consistency request got no completing response within its deadline. The
  * spoke's partial-wedge detector treats repeated timeouts with a frozen hub
- * changelog cursor as a stall.
+ * changelog cursor as a stall. `details` names the request and how far the
+ * exchange got, so a timeout log distinguishes a hub that never answered from
+ * one that stalled between pages.
  */
 export class ConsistencyTimeoutError extends Error {
-	constructor() {
-		super("Consistency check timed out (5m)");
+	readonly details?: ConsistencyTimeoutDetails;
+	constructor(details?: ConsistencyTimeoutDetails) {
+		super(`Consistency check timed out (5m)${details ? describeConsistencyTimeout(details) : ""}`);
 		this.name = "ConsistencyTimeoutError";
+		this.details = details;
 	}
 }
 
@@ -730,10 +787,20 @@ export class WsTransport {
 		this.spoolRefusals.delete(peerSiteId);
 		this.frameStats.delete(peerSiteId);
 
-		const consistencyState = this.pendingConsistencyStream.get(peerSiteId);
-		if (consistencyState) {
+		const parkedConsistency = this.pendingConsistencyStream.get(peerSiteId);
+		if (parkedConsistency) {
 			this.pendingConsistencyStream.delete(peerSiteId);
-			consistencyState.serving.fail(new Error("Consistency connection closed during backpressure"));
+			for (const state of parkedConsistency.values()) {
+				state.serving.fail(new Error("Consistency connection closed during backpressure"));
+				this.config.logger?.debug(
+					"[consistency] Parked response stream dropped: connection closed",
+					{
+						peerSiteId,
+						requestId: state.requestId,
+						pagesSent: state.progress.pagesSent,
+					},
+				);
+			}
 		}
 
 		if (wasSeeding) {
@@ -3124,6 +3191,7 @@ export class WsTransport {
 				new Map(),
 				remoteDigests,
 				{ remote: remoteBucketDigests, scope: resumeBucketScope },
+				newConsistencyStreamProgress(),
 			);
 		} catch (error) {
 			this.failConsistencyServing(peerSiteId, payload.request_id, serving, error);
@@ -3177,42 +3245,87 @@ export class WsTransport {
 	): void {
 		serving.fail(error);
 		if (this.consistencyErrorSent.has(serving)) return;
+		const message = error instanceof Error ? error.message : String(error);
 		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) return;
+		if (!peer) {
+			this.config.logger?.warn("[consistency] Serving failed; peer gone, no error frame sent", {
+				peerSiteId,
+				requestId,
+				error: message,
+			});
+			return;
+		}
 		this.consistencyErrorSent.add(serving);
-		peer.sendFrame(
+		const sent = peer.sendFrame(
 			encodeFrame(
 				WsMessageType.ERROR,
 				{
 					code: "consistency_error",
-					message: error instanceof Error ? error.message : String(error),
+					message,
 					request_id: requestId,
 					trace_data: serving.getTraceData?.(),
 				},
 				peer.symmetricKey,
 			),
 		);
+		this.config.logger?.warn(
+			sent
+				? "[consistency] Serving failed; error frame sent"
+				: "[consistency] Serving failed; error frame refused, requester waits for its deadline",
+			{ peerSiteId, requestId, error: message },
+		);
 	}
 
 	private consistencyErrorSent = new WeakSet<ConsistencyServingSpan>();
 
-	private pendingConsistencyStream = new Map<
-		string,
-		{
-			frame: Uint8Array;
-			allDone: boolean;
-			nextTableIndex: number;
-			nextOffset: number;
-			nextCursor?: string;
-			tables: SyncedTableName[];
-			requestId?: string;
-			serving: ConsistencyServingSpan;
-			backpressureStartedAt?: number;
-			counts: Map<number, number>;
-			remoteDigests: Map<string, string>;
-			bucketState: ConsistencyBucketStreamState;
+	/**
+	 * Streams parked on a refused send, per peer and then per request key
+	 * (`request_id`, or "" for a requester that sent none). One peer can have
+	 * several streams in flight: a backfill plus an operator consistency check,
+	 * or a stream still serving a request its requester already timed out on.
+	 * Keying per request keeps one parked stream from displacing (or, on
+	 * completion, clearing) another; a displaced stream is never resumed and its
+	 * requester waits out the full deadline.
+	 */
+	private pendingConsistencyStream = new Map<string, Map<string, ParkedConsistencyStream>>();
+
+	/** Park a refused stream; returns how many streams are now parked for the peer. */
+	private parkConsistencyStream(peerSiteId: string, stream: ParkedConsistencyStream): number {
+		let parked = this.pendingConsistencyStream.get(peerSiteId);
+		if (!parked) {
+			parked = new Map();
+			this.pendingConsistencyStream.set(peerSiteId, parked);
 		}
-	>();
+		const key = stream.requestId ?? "";
+		const displaced = parked.get(key);
+		if (displaced && displaced.serving !== stream.serving) {
+			displaced.serving.fail(
+				new Error("Consistency stream displaced by a request with the same id"),
+			);
+			this.config.logger?.warn("[consistency] Parked stream displaced by a same-id request", {
+				peerSiteId,
+				requestId: stream.requestId,
+			});
+		}
+		parked.delete(key);
+		parked.set(key, stream);
+		return parked.size;
+	}
+
+	private logConsistencyStreamComplete(
+		peerSiteId: string,
+		requestId: string | undefined,
+		progress: ConsistencyStreamProgress,
+	): void {
+		this.config.logger?.info("[consistency] Response stream complete", {
+			peerSiteId,
+			requestId,
+			pagesSent: progress.pagesSent,
+			pauses: progress.pauses,
+			pausedMs: Math.round(progress.pausedMs),
+			elapsedMs: Math.round(performance.now() - progress.startedAt),
+		});
+	}
 
 	/**
 	 * Compare the requester's bucket digests with ours at the start of a table
@@ -3266,10 +3379,17 @@ export class WsTransport {
 		counts: Map<number, number> = new Map(),
 		remoteDigests: Map<string, string> = new Map(),
 		bucketState: ConsistencyBucketStreamState = { remote: new Map() },
+		progress: ConsistencyStreamProgress = newConsistencyStreamProgress(),
 	): void {
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) {
 			serving?.fail(new Error("Consistency peer is not connected"));
+			this.config.logger?.warn("[consistency] Response stream stopped: peer not connected", {
+				peerSiteId,
+				requestId,
+				tableIndex,
+				pagesSent: progress.pagesSent,
+			});
 			return;
 		}
 
@@ -3321,6 +3441,7 @@ export class WsTransport {
 						counts,
 						remoteDigests,
 						deferredState,
+						progress,
 					);
 				} catch (error) {
 					if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
@@ -3494,7 +3615,8 @@ export class WsTransport {
 		const sent = this.sendTracked(peer, frame, "consistency");
 		if (!sent) {
 			serving?.backpressured();
-			this.pendingConsistencyStream.set(peerSiteId, {
+			progress.pauses++;
+			const parkedStreams = this.parkConsistencyStream(peerSiteId, {
 				frame,
 				allDone,
 				nextTableIndex,
@@ -3507,12 +3629,31 @@ export class WsTransport {
 				counts,
 				remoteDigests,
 				bucketState: nextBucketState,
+				progress,
 			});
+			const fields = {
+				peerSiteId,
+				requestId,
+				table,
+				tableIndex,
+				pagesSent: progress.pagesSent,
+				pauses: progress.pauses,
+				parkedStreams,
+			};
+			if (progress.pauses === 1) {
+				this.config.logger?.info("[consistency] Response stream paused under backpressure", fields);
+			} else {
+				this.config.logger?.debug(
+					"[consistency] Response stream paused under backpressure",
+					fields,
+				);
+			}
 			return;
 		}
+		progress.pagesSent++;
 
 		if (allDone) {
-			this.pendingConsistencyStream.delete(peerSiteId);
+			this.logConsistencyStreamComplete(peerSiteId, requestId, progress);
 			return;
 		}
 
@@ -3529,6 +3670,7 @@ export class WsTransport {
 					counts,
 					remoteDigests,
 					nextBucketState,
+					progress,
 				);
 			} catch (error) {
 				if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
@@ -3536,46 +3678,80 @@ export class WsTransport {
 		}, 0);
 	}
 
+	/**
+	 * The socket accepts writes again: resend each parked stream's frame in park
+	 * order and continue it, stopping at the first refusal (the socket is still
+	 * pressured; the next drain or send retry comes back for the rest).
+	 */
 	continueConsistencyStream(peerSiteId: string): void {
-		const state = this.pendingConsistencyStream.get(peerSiteId);
-		if (!state) return;
+		const parked = this.pendingConsistencyStream.get(peerSiteId);
+		if (!parked) return;
 
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) {
 			this.pendingConsistencyStream.delete(peerSiteId);
-			state.serving.fail(new Error("Consistency peer disconnected before drain resume"));
-			return;
-		}
-
-		const sent = this.sendTracked(peer, state.frame, "consistency");
-		if (!sent) return;
-		state.serving.resumed(performance.now() - (state.backpressureStartedAt ?? performance.now()));
-
-		this.pendingConsistencyStream.delete(peerSiteId);
-
-		if (state.allDone) {
-			state.serving.complete("all_done");
-			return;
-		}
-
-		setTimeout(() => {
-			try {
-				this.streamConsistencyPages(
+			for (const state of parked.values()) {
+				state.serving.fail(new Error("Consistency peer disconnected before drain resume"));
+				this.config.logger?.warn("[consistency] Parked response stream dropped: peer gone", {
 					peerSiteId,
-					state.tables,
-					state.nextTableIndex,
-					state.nextOffset,
-					state.nextCursor,
-					state.requestId,
-					state.serving,
-					state.counts,
-					state.remoteDigests,
-					state.bucketState,
-				);
-			} catch (error) {
-				this.failConsistencyServing(peerSiteId, state.requestId, state.serving, error);
+					requestId: state.requestId,
+					pagesSent: state.progress.pagesSent,
+				});
 			}
-		}, 0);
+			return;
+		}
+
+		for (const [key, state] of [...parked]) {
+			const sent = this.sendTracked(peer, state.frame, "consistency");
+			if (!sent) {
+				this.config.logger?.debug("[consistency] Resume refused; socket still pressured", {
+					peerSiteId,
+					requestId: state.requestId,
+					parkedStreams: parked.size,
+				});
+				break;
+			}
+			const pausedMs = performance.now() - (state.backpressureStartedAt ?? performance.now());
+			state.serving.resumed(pausedMs);
+			state.progress.pausedMs += pausedMs;
+			state.progress.pagesSent++;
+			parked.delete(key);
+			this.config.logger?.debug("[consistency] Response stream resumed", {
+				peerSiteId,
+				requestId: state.requestId,
+				pausedMs: Math.round(pausedMs),
+				pagesSent: state.progress.pagesSent,
+			});
+
+			if (state.allDone) {
+				state.serving.complete("all_done");
+				this.logConsistencyStreamComplete(peerSiteId, state.requestId, state.progress);
+				continue;
+			}
+
+			setTimeout(() => {
+				try {
+					this.streamConsistencyPages(
+						peerSiteId,
+						state.tables,
+						state.nextTableIndex,
+						state.nextOffset,
+						state.nextCursor,
+						state.requestId,
+						state.serving,
+						state.counts,
+						state.remoteDigests,
+						state.bucketState,
+						state.progress,
+					);
+				} catch (error) {
+					this.failConsistencyServing(peerSiteId, state.requestId, state.serving, error);
+				}
+			}, 0);
+		}
+		if (parked.size === 0 && this.pendingConsistencyStream.get(peerSiteId) === parked) {
+			this.pendingConsistencyStream.delete(peerSiteId);
+		}
 	}
 
 	// ── Spoke-side: request + collect ────────────────────────────────────
@@ -3616,8 +3792,50 @@ export class WsTransport {
 			sentDigests: Map<string, string>;
 			/** `bt1:` summaries of the bucket digests sent; also gate bucket scopes. */
 			sentBucketSummaries: Map<string, string>;
+			/** `performance.now()` when the request frame was sent. */
+			sentAt: number;
+			responseCount: number;
+			lastResponse?: {
+				table: string;
+				tableIndex?: number;
+				hasMore: boolean;
+				rows: number;
+				at: number;
+			};
 		}
 	>();
+
+	/**
+	 * Recently timed-out request ids and when they expired (bounded). A response
+	 * that still arrives for one shows the responder was slow rather than stalled.
+	 */
+	private expiredConsistencyRequests = new Map<string, number>();
+	private static readonly EXPIRED_CONSISTENCY_REQUEST_LIMIT = 32;
+
+	private rememberExpiredConsistencyRequest(requestId: string): void {
+		this.expiredConsistencyRequests.set(requestId, performance.now());
+		while (this.expiredConsistencyRequests.size > WsTransport.EXPIRED_CONSISTENCY_REQUEST_LIMIT) {
+			const oldest = this.expiredConsistencyRequests.keys().next().value;
+			if (oldest === undefined) break;
+			this.expiredConsistencyRequests.delete(oldest);
+		}
+	}
+
+	private noteLateConsistencyResponse(
+		requestId: string,
+		payload: { table: string; table_index?: number; all_done?: boolean },
+	): void {
+		const expiredAt = this.expiredConsistencyRequests.get(requestId);
+		if (expiredAt === undefined) return;
+		this.expiredConsistencyRequests.delete(requestId);
+		this.config.logger?.info("[consistency] Response arrived after the request timed out", {
+			requestId,
+			msAfterTimeout: Math.round(performance.now() - expiredAt),
+			table: payload.table,
+			tableIndex: payload.table_index,
+			allDone: payload.all_done === true,
+		});
+	}
 
 	/**
 	 * Settle every pending consistency request that was sent on `peer` (#306).
@@ -3711,18 +3929,46 @@ export class WsTransport {
 			resumeOffset,
 		});
 
+		const sentAt = performance.now();
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				const req = this.pendingConsistencyRequests.get(requestId);
+				let details: ConsistencyTimeoutDetails | undefined;
 				if (req) {
 					this.consistencyResumeState = {
 						cursor: { ...req.cursor },
 						data: req.data,
 					};
 					req.observer?.timeout(this.consistencyResumeState.cursor);
+					const firedAt = performance.now();
+					const last = req.lastResponse;
+					details = {
+						requestId,
+						elapsedMs: firedAt - req.sentAt,
+						responseCount: req.responseCount,
+						lastPhase: last ? "between_pages" : "awaiting_first_response",
+						cursor: { tableIndex: req.cursor.tableIndex, offset: req.cursor.offset },
+						...(last
+							? {
+									lastResponse: {
+										table: last.table,
+										tableIndex: last.tableIndex,
+										hasMore: last.hasMore,
+										rows: last.rows,
+										agoMs: firedAt - last.at,
+									},
+								}
+							: {}),
+					};
+					this.rememberExpiredConsistencyRequest(requestId);
+					this.config.logger?.warn("[consistency] Request timed out", {
+						...details,
+						elapsedMs: Math.round(details.elapsedMs),
+						peerSiteId: req.peer.peerSiteId,
+					});
 				}
 				this.pendingConsistencyRequests.delete(requestId);
-				reject(new ConsistencyTimeoutError());
+				reject(new ConsistencyTimeoutError(details));
 			}, 300_000);
 			this.pendingConsistencyRequests.set(requestId, {
 				resolve,
@@ -3738,6 +3984,8 @@ export class WsTransport {
 				peer: hubPeer,
 				sentDigests,
 				sentBucketSummaries,
+				sentAt,
+				responseCount: 0,
 			});
 		});
 	}
@@ -3801,7 +4049,18 @@ export class WsTransport {
 		const rid = payload.request_id;
 		if (!rid) return;
 		const req = this.pendingConsistencyRequests.get(rid);
-		if (!req) return;
+		if (!req) {
+			this.noteLateConsistencyResponse(rid, payload);
+			return;
+		}
+		req.responseCount++;
+		req.lastResponse = {
+			table: payload.table,
+			tableIndex: payload.table_index,
+			hasMore: payload.has_more === true,
+			rows: payload.pks.length,
+			at: performance.now(),
+		};
 		// A bucket scope narrows the diff, so it is trusted only for a table we
 		// sent bucket digests for, and only in canonical form.
 		const rawScope = payload.bucket_scope;
