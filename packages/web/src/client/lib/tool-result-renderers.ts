@@ -9,13 +9,15 @@
  * - `boundless_read` / `bms_read` results → `LINE:HASH|content` bodies split
  *   into line-numbered code sections (multi-path reads keep their
  *   `=== path ===` headers);
- * - `query` results → TSV tables;
+ * - `query` results → tables with stored SQLite cell types;
  * - `boundless_processes` list results → PID / ELAPSED / COMMAND tables.
  *
  * Every parser returns null for input it does not recognize, so callers fall
  * back to the generic renderers.
  */
 
+import { buildQueryResultView, type QueryViewCell } from "@bound/shared/query-result";
+import { stripToolDuration } from "@bound/shared/strings";
 import { langFromPath } from "./tool-input-format";
 
 // ---------------------------------------------------------------------------
@@ -197,32 +199,27 @@ export interface ResultTable {
 	note: string | null;
 	/** Right-align these column indexes (numeric columns). */
 	numeric: number[];
+	query?: { types: QueryViewCell["type"][][]; notices: string[]; rawText?: string };
 }
 
-function numericColumns(columns: string[], rows: string[][]): number[] {
-	const out: number[] = [];
-	for (let c = 0; c < columns.length; c++) {
-		const values = rows.map((r) => r[c] ?? "").filter((v) => v !== "");
-		if (values.length > 0 && values.every((v) => /^-?\d+(\.\d+)?$/.test(v))) out.push(c);
-	}
-	return out;
-}
-
-/** Parse `query` TSV output (header row + rows); null for errors and non-TSV text. */
-export function parseTsvTable(text: string): ResultTable | null {
-	const lines = text.replace(/\n+$/, "").split("\n");
-	let note: string | null = null;
-	const last = lines.at(-1) ?? "";
-	if (/^\[output truncated/.test(last)) {
-		note = last;
-		lines.pop();
-		while (lines.at(-1) === "") lines.pop();
-	}
-	if (lines.length < 2 || !lines[0].includes("\t")) return null;
-	const columns = lines[0].split("\t");
-	const rows = lines.slice(1).map((l) => l.split("\t"));
-	if (rows.some((r) => r.length !== columns.length)) return null;
-	return { columns, rows, note, numeric: numericColumns(columns, rows) };
+/** Project stored query text before the generic renderer can normalize it. */
+export function queryResultTable(
+	content: string,
+	metadata: string | Record<string, unknown> | null | undefined,
+): ResultTable | null {
+	const view = buildQueryResultView(stripToolDuration(content), metadata);
+	if (!view) return null;
+	return {
+		columns: view.columns,
+		rows: view.rows.map((row) => row.map((cell) => cell.value)),
+		note: null,
+		numeric: [],
+		query: {
+			types: view.rows.map((row) => row.map((cell) => cell.type)),
+			notices: view.notices,
+			rawText: view.rawText,
+		},
+	};
 }
 
 /** Parse a `boundless_processes` list JSON body (#571); null for kill results and errors. */
@@ -256,11 +253,4 @@ export function parseProcessTable(text: string): ResultTable | null {
 	if (owned > 0) parts.push(`${owned} session-owned`);
 	if (body.truncated === true) parts.push(`showing ${rows.length}`);
 	return { columns: ["PID", "ELAPSED", "COMMAND"], rows, note: parts.join(" · "), numeric: [0] };
-}
-
-/** Pick the table projection for a tool's text result, if any. */
-export function tableForToolResult(name: string, text: string): ResultTable | null {
-	if (name === "query") return parseTsvTable(text);
-	if (name === "boundless_processes" || name.endsWith("_processes")) return parseProcessTable(text);
-	return null;
 }

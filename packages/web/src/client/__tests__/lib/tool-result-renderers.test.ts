@@ -2,9 +2,8 @@ import { describe, expect, it } from "bun:test";
 import {
 	parseProcessTable,
 	parseReadResult,
-	parseTsvTable,
+	queryResultTable,
 	summarizeEditInput,
-	tableForToolResult,
 	unifiedDiffStats,
 } from "../../lib/tool-result-renderers";
 
@@ -82,17 +81,22 @@ describe("parseReadResult", () => {
 });
 
 describe("tables", () => {
-	it("parses query TSV output with numeric alignment and truncation note", () => {
-		const t = parseTsvTable("id\tname\tn\n1\talpha\t10\n2\tbeta\t\n[output truncated at 1MB]\n");
-		expect(t?.columns).toEqual(["id", "name", "n"]);
-		expect(t?.rows).toHaveLength(2);
-		expect(t?.numeric).toEqual([0, 2]);
-		expect(t?.note).toBe("[output truncated at 1MB]");
+	it("does not infer numeric types from untyped TSV", () => {
+		const table = queryResultTable("id\tname\n1\talpha\n2\tbeta\n", null);
+		expect(table?.columns).toEqual(["id", "name"]);
+		expect(table?.rows).toEqual([
+			["1", "alpha"],
+			["2", "beta"],
+		]);
+		expect(table?.numeric).toEqual([]);
+		expect(table?.query?.types).toEqual([
+			["unknown", "unknown"],
+			["unknown", "unknown"],
+		]);
 	});
 
-	it("rejects non-TSV and ragged output", () => {
-		expect(parseTsvTable("Error: no such table")).toBeNull();
-		expect(parseTsvTable("a\tb\n1")).toBeNull();
+	it("returns no projection for ordinary query errors", () => {
+		expect(queryResultTable("Error: no such table", null)).toBeNull();
 	});
 
 	it("parses boundless_processes list JSON", () => {
@@ -117,10 +121,5 @@ describe("tables", () => {
 		expect(t?.rows[1][2]).toBe("launchd");
 		expect(t?.note).toBe("2 processes · 1 session-owned");
 		expect(parseProcessTable("Sent SIGTERM to pid 300 (sleep).")).toBeNull();
-	});
-
-	it("routes by tool name", () => {
-		expect(tableForToolResult("query", "a\tb\n1\t2")?.rows).toHaveLength(1);
-		expect(tableForToolResult("boundless_bash", "a\tb\n1\t2")).toBeNull();
 	});
 });

@@ -108,14 +108,16 @@ export function formatQueryTsv(
 
 /** The sidecar from a tool_result row's `metadata` JSON; null when absent or malformed. */
 export function readQueryResultMetadata(
-	metadataJson: string | null | undefined,
+	metadata: string | Record<string, unknown> | null | undefined,
 ): QueryResultMetadata | null {
-	if (!metadataJson) return null;
-	let bag: unknown;
-	try {
-		bag = JSON.parse(metadataJson);
-	} catch {
-		return null;
+	if (!metadata) return null;
+	let bag: unknown = metadata;
+	if (typeof metadata === "string") {
+		try {
+			bag = JSON.parse(metadata);
+		} catch {
+			return null;
+		}
 	}
 	if (bag === null || typeof bag !== "object") return null;
 	const meta = (bag as Record<string, unknown>)[QUERY_RESULT_METADATA_KEY];
@@ -175,11 +177,83 @@ export function parseFramedQueryResult(
 		for (let c = 0; c < cells.length; c++) {
 			const columnCode = meta.column_types[c];
 			const code = columnCode === MIXED ? meta.row_types?.[i]?.[c] : columnCode;
-			const type = code === undefined ? undefined : CODE_TYPES[code];
+			const type = typeof code === "string" && code.length === 1 ? CODE_TYPES[code] : undefined;
 			if (!type) return null;
 			row.push({ value: cells[c], type });
 		}
 		rows.push(row);
 	}
 	return pos === text.length ? { columns, rows } : null;
+}
+
+export interface QueryViewCell {
+	value: string;
+	type: QueryCellType | "unknown";
+}
+
+export interface QueryResultView {
+	columns: string[];
+	rows: QueryViewCell[][];
+	/** True when every cell carries its SQLite storage class. */
+	typed: boolean;
+	notices: string[];
+	/** Original untyped text when there is no table to display. */
+	rawText?: string;
+}
+
+const ONE_MB_MARKER_RE = /\n\[output truncated at 1MB\]\n?$/;
+const MIDDLE_CUT_RE =
+	/\.\.\. \[truncated (\d+) bytes from middle; tool result exceeded (\d+)-byte cap[^\n]*\] \.\.\./;
+
+const count = (n: number) => n.toLocaleString("en-US");
+
+/** Recover the stored cell values or fall back to untyped TSV with visible cap notices. */
+export function buildQueryResultView(
+	raw: string,
+	metadata: string | Record<string, unknown> | null | undefined,
+): QueryResultView | null {
+	const meta = readQueryResultMetadata(metadata);
+	const notices: string[] = [];
+	if (meta?.row_cap !== undefined) {
+		notices.push(
+			`The query tool stopped at its ${count(meta.row_cap)}-row limit; later rows were not returned.`,
+		);
+	}
+	const framed = meta ? parseFramedQueryResult(raw, meta) : null;
+	if (framed) return { ...framed, typed: true, notices };
+
+	let text = raw;
+	if (ONE_MB_MARKER_RE.test(text)) {
+		notices.push("The query tool cut its output at 1 MB; the last row may be partial.");
+		text = text.replace(ONE_MB_MARKER_RE, "\n");
+	}
+	const cut = MIDDLE_CUT_RE.exec(text);
+	if (cut) {
+		notices.push(
+			`The ${count(Number(cut[2]))}-byte tool-result cap removed ${count(Number(cut[1]))} bytes from the middle.`,
+		);
+		text = text.replace(MIDDLE_CUT_RE, "");
+	}
+	const [header, ...lines] = text.replace(/\n+$/, "").split("\n");
+	const hasTable = header.includes("\t") || (header.trim() !== "" && lines.length > 0);
+	// Leave ordinary non-tabular results (e.g. query errors) to the generic renderer.
+	if (!hasTable && !meta && notices.length === 0) return null;
+	notices.push(
+		meta
+			? "Values are untyped: the stored text no longer matches its type information."
+			: "Values are untyped: this result was stored without type information.",
+	);
+	if (!hasTable) return { columns: [], rows: [], typed: false, notices, rawText: text };
+	const columns = header.split("\t");
+	return {
+		columns,
+		rows: lines
+			.filter((line) => line.length > 0)
+			.map((line) => {
+				const values = line.split("\t");
+				return columns.map((_, c) => ({ value: values[c] ?? "", type: "unknown" }));
+			}),
+		typed: false,
+		notices,
+	};
 }

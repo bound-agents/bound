@@ -29,6 +29,8 @@ The composer accepts multiple attachments, including images pasted from the clip
 
 When an MCP server requests structured input or an out-of-band URL action during a tool call, an elicitation card appears inline in the thread so an operator can submit, decline, or cancel the request.
 
+Expand a `query` tool call to see its stored results. Each cell shows its type, so text such as `007`, numbers, `NULL`, and empty strings (`""`) stay distinct. Multiline values keep their line breaks and tabs. If a result was cut short or its types cannot be recovered, the table shows a notice. For results saved to a file, select **Inspect output** to open the same view without running the query again.
+
 ### Yard execution graphs
 
 Yard runs render as a series-parallel execution schematic paired with a live stage timeline and untruncated step inspector. The panel shows the trace ID, elapsed time, overall status, and the Yard source program. Sequential and parallel stages show each step's kind (`aux`, `infer`, `decide`, or `tool`), target, and status. Select any node in the schematic or expand a step in the timeline to inspect its full arguments, prompt, and result, or open an aux step's thread directly.

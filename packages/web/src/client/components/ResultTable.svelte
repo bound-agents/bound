@@ -15,38 +15,53 @@
 	const numeric = $derived(new Set(table.numeric));
 </script>
 
-<div class="result-table" data-result-table>
-	<div class="rt-scroll">
-		<table>
-			<thead>
-				<tr>
-					{#each table.columns as col, c (c)}
-						<th class:rt-num={numeric.has(c)}>{col}</th>
-					{/each}
-				</tr>
-			</thead>
-			<tbody>
-				{#each visible as row, r (r)}
+<div class="result-table" class:rt-query={table.query} data-result-table>
+	{#each table.query?.notices ?? [] as notice}
+		<p class="rt-notice">{notice}</p>
+	{/each}
+	{#if table.query?.rawText !== undefined}
+		<pre class="rt-raw">{table.query.rawText || "No stored text remains."}</pre>
+	{:else}
+		<div class="rt-scroll">
+			<table>
+				<thead>
 					<tr>
-						{#each row as cell, c (c)}
-							<td class:rt-num={numeric.has(c)}>{cell}</td>
+						{#each table.columns as col, c (c)}
+							<th class:rt-num={numeric.has(c)}>{col}</th>
 						{/each}
 					</tr>
-				{/each}
-			</tbody>
-		</table>
-	</div>
-	<div class="rt-foot">
-		<span>{table.rows.length} row{table.rows.length === 1 ? "" : "s"}</span>
-		{#if table.note}<span class="rt-note">· {table.note}</span>{/if}
-		{#if hidden > 0}
-			<button type="button" class="rt-more" onclick={() => (showAll = true)}>
-				Show {hidden} more
-			</button>
-		{:else if showAll && table.rows.length > ROW_CAP}
-			<button type="button" class="rt-more" onclick={() => (showAll = false)}>Show fewer</button>
-		{/if}
-	</div>
+				</thead>
+				<tbody>
+					{#each visible as row, r (r)}
+						<tr>
+							{#each row as cell, c (c)}
+								{@const type = table.query?.types[r]?.[c]}
+								<td class:rt-num={type === "number" || numeric.has(c)} data-query-type={type}>
+									{#if type && type !== "unknown"}
+										{#if type !== "null"}<span class="rt-type">{type}</span>{/if}
+										<div class="rt-value">
+											{type === "null" ? "NULL" : type === "text" && cell === "" ? '""' : cell}
+										</div>
+									{:else}{cell}{/if}
+								</td>
+							{/each}
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+		<div class="rt-foot">
+			<span>{table.rows.length} row{table.rows.length === 1 ? "" : "s"}</span>
+			{#if table.note}<span class="rt-note">· {table.note}</span>{/if}
+			{#if hidden > 0}
+				<button type="button" class="rt-more" onclick={() => (showAll = true)}>
+					Show {hidden} more
+				</button>
+			{:else if showAll && table.rows.length > ROW_CAP}
+				<button type="button" class="rt-more" onclick={() => (showAll = false)}>Show fewer</button>
+			{/if}
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -84,6 +99,25 @@
 		max-width: 48ch;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	.rt-query th,
+	.rt-query td,
+	.rt-raw {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+	.rt-query td {
+		max-width: none;
+		vertical-align: top;
+	}
+	.rt-type,
+	.rt-notice {
+		font-family: var(--font-body);
+		font-size: 10.5px;
+		color: var(--ink-3);
+	}
+	.rt-notice {
+		margin: 0 0 5px;
 	}
 	.rt-num {
 		text-align: right;

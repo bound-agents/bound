@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 import {
 	applyLiveMcpProgress,
 	EMPTY_LIVE_TOOLS,
@@ -229,6 +230,114 @@ describe("ToolCallCard structured renderers (#630)", () => {
 		expect(table.querySelectorAll("tbody tr")).toHaveLength(25);
 		await dom.fire(table.querySelector(".rt-more") as Element, "click");
 		expect(table.querySelectorAll("tbody tr")).toHaveLength(30);
+	});
+
+	async function mountQuery(content: string, metadata?: unknown) {
+		const { target } = await mountCard({
+			messages: [call([{ type: "tool_use", id: "q", name: "query", input: {} }])],
+			resultsByToolUseId: { q: { content, metadata } },
+		});
+		await expandAll(target);
+		return target;
+	}
+
+	it("renders stored cell types in mixed columns without changing full cell values", async () => {
+		const multiline = "  first\tline\n\n<second>\n";
+		const { text, metadata } = formatQueryTsv(
+			["mixed\theader", "value"],
+			[
+				["007", multiline],
+				[7, ""],
+				[null, new Uint8Array([1, 255])],
+			],
+			{ rowCap: 1000 },
+		);
+		const target = await mountQuery(
+			`${text}\n\n[duration: 0.001s]`,
+			JSON.stringify({ [QUERY_RESULT_METADATA_KEY]: metadata }),
+		);
+		const cells = Array.from(target.querySelectorAll("td"));
+		expect(cells.map((cell) => cell.dataset.queryType)).toEqual([
+			"text",
+			"text",
+			"number",
+			"text",
+			"null",
+			"blob",
+		]);
+		expect(cells.map((cell) => cell.querySelector(".rt-value")?.textContent)).toEqual([
+			"007",
+			multiline,
+			"7",
+			'""',
+			"NULL",
+			"1,255",
+		]);
+		expect(cells[0].querySelector(".rt-type")?.textContent).toBe("text");
+		expect(cells[2].querySelector(".rt-type")?.textContent).toBe("number");
+		expect(cells[0].classList.contains("rt-num")).toBe(false);
+		expect(cells[2].classList.contains("rt-num")).toBe(true);
+		expect(target.querySelector("th")?.textContent).toBe("mixed\theader");
+		expect(target.textContent).toContain("1,000-row limit");
+	});
+
+	it.each([undefined, "{malformed"])(
+		"shows untyped values without usable metadata (%s)",
+		async (metadata) => {
+			const target = await mountQuery("value\n007\n", metadata);
+			expect(target.textContent).toContain("stored without type information");
+			expect(target.querySelector("td")?.textContent).toBe("007");
+			expect(target.querySelector("td.rt-num, .rt-type")).toBeNull();
+		},
+	);
+
+	it.each([
+		["value\tname\n007\ta\n", "no longer matches"],
+		["value\tname\n007\n[output truncated at 1MB]\n", "cut its output at 1 MB"],
+		[
+			"value\tname\n007\n... [truncated 500 bytes from middle; tool result exceeded 262144-byte cap] ...\na\tb",
+			"262,144-byte tool-result cap removed 500 bytes",
+		],
+	])("keeps cap notices and degrades to untyped rows (%s)", async (body, notice) => {
+		const { metadata } = formatQueryTsv(["value", "name"], [[7, "original"]], { rowCap: 1000 });
+		const target = await mountQuery(body, { [QUERY_RESULT_METADATA_KEY]: metadata });
+		expect(target.textContent).toContain(notice);
+		expect(target.textContent).toContain("Values are untyped");
+		expect(target.textContent).toContain("1,000-row limit");
+		expect(target.querySelector("td")?.textContent).toBe("007");
+		expect(target.querySelector(".rt-type")).toBeNull();
+	});
+
+	it("retains raw text and warnings when no table survives", async () => {
+		const target = await mountQuery("partial header\n[output truncated at 1MB]\n");
+		expect(target.querySelector("table")).toBeNull();
+		expect(target.querySelector("pre")?.textContent).toBe("partial header\n");
+		expect(target.textContent).toContain("Values are untyped");
+		expect(target.textContent).toContain("cut its output at 1 MB");
+	});
+
+	it("applies the stored types in the lazy offloaded query preview", async () => {
+		const path = "/.tool-results/query-test.txt";
+		const { text, metadata } = formatQueryTsv(["value"], [["foo\tbar\nbaz"]]);
+		dom.route("GET", /\/api\/files\//, () => ({
+			path,
+			content: text,
+			size_bytes: text.length,
+			is_binary: 0,
+		}));
+		const before = dom.requests.filter((req) => req.path.startsWith("/api/files/")).length;
+		const target = await mountQuery(
+			`[Tool result offloaded: ${text.length} characters from "query"]\nThe full output was saved to: ${path}`,
+			{ [QUERY_RESULT_METADATA_KEY]: metadata },
+		);
+		expect(dom.requests.filter((req) => req.path.startsWith("/api/files/")).length).toBe(before);
+		await dom.fire(target.querySelector(".tr-offload-inspect") as Element, "click");
+		await dom.settle(10);
+		const dialog = dom.document.querySelector('[role="dialog"]');
+		expect(dialog?.querySelector('td[data-query-type="text"] .rt-value')?.textContent).toBe(
+			"foo\tbar\nbaz",
+		);
+		await dom.fire(dialog?.querySelector(".close-btn") as Element, "click");
 	});
 
 	it("renders boundless_processes lists as a table and falls back for kill results", async () => {

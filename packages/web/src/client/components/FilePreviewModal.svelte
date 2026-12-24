@@ -5,6 +5,8 @@
 	import { extensionToLanguage, getFileCategory } from "../lib/file-categories";
 	import type { FileMetadata } from "../lib/file-tree";
 	import { enhanceMarkdown } from "../lib/md-enhance";
+	import { queryResultTable } from "../lib/tool-result-renderers";
+	import ResultTable from "./ResultTable.svelte";
 
 	// Re-parent to the app root so the modal escapes Page's stacking context
 	// (z-index 2, below the top bar) while staying inside Svelte's event root.
@@ -22,15 +24,20 @@
 		 * e.g. an offloaded tool result whose file was pruned (#629).
 		 */
 		unavailableText?: string | null;
+		/** The originating query's sidecar, when previewing offloaded query output. */
+		query?: { metadata: string | Record<string, unknown> | null | undefined };
 	}
 
-	const { file, onClose, unavailableText = null }: Props = $props();
+	const { file, onClose, unavailableText = null, query }: Props = $props();
 
 	let content = $state<string | null>(null);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
 	let renderedHtml = $state<string | null>(null);
 	let blobUrl = $state<string | null>(null);
+	const queryTable = $derived(
+		query && content !== null ? queryResultTable(content, query.metadata) : null,
+	);
 
 	let modalRef: HTMLDivElement | undefined;
 	let previouslyFocused: HTMLElement | null = null;
@@ -61,6 +68,7 @@
 			}
 
 			content = data.content;
+			if (query) return;
 
 			// Render based on category
 			if (category === "code") {
@@ -195,6 +203,10 @@
 				<div class="modal-empty">
 					<p>This file is empty</p>
 				</div>
+			{:else if queryTable}
+				<ResultTable table={queryTable} />
+			{:else if query}
+				<pre class="preview-text">{content}</pre>
 			{:else if category === "code" && renderedHtml}
 				<div class="preview-code">{@html renderedHtml}</div>
 			{:else if category === "markdown" && renderedHtml}

@@ -27,11 +27,12 @@
 	} from "../lib/tool-result-content";
 	import {
 		isReadTool,
+		parseProcessTable,
 		parseReadResult,
+		queryResultTable,
 		type ReadSection,
 		type ResultTable as ResultTableData,
 		summarizeEditInput,
-		tableForToolResult,
 		unifiedDiffStats,
 	} from "../lib/tool-result-renderers";
 	import CodeLines from "./CodeLines.svelte";
@@ -199,12 +200,19 @@
 
 	function tableFor(
 		name: string,
+		result: ToolResultMsg,
 		display: ToolResultDisplay,
 		isErr: boolean,
 	): ResultTableData | null {
 		if (isErr || display.guard || display.offload) return null;
-		if (!display.parts.every((p) => p.kind === "text")) return null;
-		return tableForToolResult(name, textOf(display));
+		if (name === "query") return queryResultTable(result.content, result.metadata);
+		if (
+			(name === "boundless_processes" || name.endsWith("_processes")) &&
+			display.parts.every((p) => p.kind === "text")
+		) {
+			return parseProcessTable(textOf(display));
+		}
+		return null;
 	}
 
 	/** `+N −M` for edit calls: from the input hunks, or a unified diff in the result. */
@@ -220,11 +228,19 @@
 
 	// #629: open an offloaded result's full output in the file preview modal.
 	// The modal fetches lazily on mount, so nothing loads until the click.
-	let offloadPreview = $state<{ file: FileMetadata; missing: string } | null>(null);
+	let offloadPreview = $state<{
+		file: FileMetadata;
+		missing: string;
+		query?: { metadata: ToolResultMsg["metadata"] };
+	} | null>(null);
 
-	function inspectOffload(offload: ToolResultOffload): void {
+	function inspectOffload(
+		offload: ToolResultOffload,
+		query?: { metadata: ToolResultMsg["metadata"] },
+	): void {
 		if (!offload.path) return;
 		offloadPreview = {
+			query,
 			file: {
 				path: offload.path,
 				size_bytes: offload.chars ?? 1,
@@ -502,7 +518,9 @@
 									{#if result && display}
 										{#if hasBody}
 											{@const readSections = readSectionsFor(tu.name, tu.input, display, isErr)}
-											{@const table = readSections ? null : tableFor(tu.name, display, isErr)}
+											{@const table = readSections
+												? null
+												: tableFor(tu.name, result, display, isErr)}
 											<div class="tr-divider"></div>
 											<div class="tr-result">
 												{#if !guard && !offload}
@@ -523,7 +541,13 @@
 															<button
 																type="button"
 																class="tr-offload-inspect"
-																onclick={() => inspectOffload(offload)}
+																onclick={() =>
+																	inspectOffload(
+																		offload,
+																		tu.name === "query" && !isErr
+																			? { metadata: result.metadata }
+																			: undefined,
+																	)}
 															>
 																<FileSearch size={11} /> Inspect output
 															</button>
@@ -634,6 +658,7 @@
 	<FilePreviewModal
 		file={offloadPreview.file}
 		unavailableText={offloadPreview.missing}
+		query={offloadPreview.query}
 		onClose={() => (offloadPreview = null)}
 	/>
 {/if}
