@@ -139,12 +139,24 @@ async function mountApp(hash: string) {
 	const App = (await import("../App.svelte")).default;
 	const mounted = await dom.mount(App, {});
 	active = mounted;
-	await dom.settle();
 	return mounted;
 }
 
 function label(target: HTMLElement): string | null {
 	return target.querySelector(".container")?.getAttribute("data-screen-label") ?? null;
+}
+
+// The screen label updates before the lazy route module resolves. Wait for the
+// child to mount before reading its DOM; the harness only settles queued work.
+const VIEW_POLL_TIMEOUT_MS = 4000;
+
+async function waitForView(target: HTMLElement, selector: string, hash: string) {
+	await expect
+		.poll(() => target.querySelector(selector), {
+			timeout: VIEW_POLL_TIMEOUT_MS,
+			message: `Waiting for ${selector} at ${hash}`,
+		})
+		.not.toBeNull();
 }
 
 describe("App hash router", () => {
@@ -188,12 +200,17 @@ describe("App hash router", () => {
 			last_message_at: new Date().toISOString(),
 			created_at: new Date().toISOString(),
 		}));
+		const priorRequests = dom.requests.length;
 		const { target } = await mountApp("#/line/abc123");
 		expect(label(target)).toBe("01 System Map · Line");
-		// A thread fetch for the routed id proves the /line/ branch mounted LineView
-		// keyed to that id (App.svelte {#key lineRoute.threadId}).
-		expect(dom.requests.some((r) => r.path.includes("/api/threads/abc123"))).toBe(true);
-	});
+		// A request for the routed thread proves the lazy LineView mounted.
+		await expect
+			.poll(() => dom.requests.slice(priorRequests).some((r) => r.path === "/api/threads/abc123"), {
+				timeout: VIEW_POLL_TIMEOUT_MS,
+				message: "Waiting for a request matching /api/threads/abc123 at #/line/abc123",
+			})
+			.toBe(true);
+	}, 8000);
 
 	it("routes /timetable and its sections to the Timetable tab", async () => {
 		for (const hash of [
@@ -204,20 +221,20 @@ describe("App hash router", () => {
 		]) {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("02 Timetable");
-			expect(target.querySelector('section[aria-label="Timetable navigator"]')).not.toBeNull();
+			await waitForView(target, 'section[aria-label="Timetable navigator"]', hash);
 			expect(target.querySelector('nav[aria-label="Timetable sections"]')).not.toBeNull();
 			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
-	});
+	}, 20000);
 
 	it("routes /network and its sections to the Network tab", async () => {
 		for (const hash of ["#/network", "#/network/models", "#/network/access"]) {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("03 Network");
+			await waitForView(target, 'nav[aria-label="Network sections"]', hash);
+			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
-		const { target } = await mountApp("#/network/models");
-		expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe("#/network/models");
-	});
+	}, 16000);
 
 	it("routes /interchanges and its sections to the Interchanges tab", async () => {
 		for (const hash of [
@@ -227,27 +244,36 @@ describe("App hash router", () => {
 		]) {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("04 Interchanges");
-			expect(target.querySelector('nav[aria-label="Interchanges sections"]')).not.toBeNull();
+			await waitForView(target, 'nav[aria-label="Interchanges sections"]', hash);
 			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
-	});
+	}, 16000);
 
 	it("routes /advisories to the Advisory view", async () => {
 		const { target } = await mountApp("#/advisories");
 		expect(label(target)).toBe("05 Advisories");
-	});
+		await expect
+			.poll(() => target.querySelector("main")?.textContent, {
+				timeout: VIEW_POLL_TIMEOUT_MS,
+				message: "Waiting for ‘No open advisories’ in main at #/advisories",
+			})
+			.toContain("No open advisories");
+	}, 8000);
 
 	it("routes /operations to the metrics view", async () => {
 		const { target } = await mountApp("#/operations");
 		expect(label(target)).toBe("06 Operations");
-	});
+		await waitForView(target, "main .date-range-bar", "#/operations");
+	}, 8000);
 
 	it("routes /depot and its sections to the Depot tab", async () => {
 		for (const hash of ["#/depot", "#/depot/skills", "#/depot/memory", "#/depot/files"]) {
 			const { target } = await mountApp(hash);
 			expect(label(target)).toBe("07 Depot");
+			await waitForView(target, 'nav[aria-label="Depot sections"]', hash);
+			expect(target.querySelector(".sub-link.active")?.getAttribute("href")).toBe(hash);
 		}
-	});
+	}, 20000);
 
 	it("falls back to the System Map for an unknown hash", async () => {
 		const { target } = await mountApp("#/does-not-exist");
@@ -286,14 +312,16 @@ describe("App hash router", () => {
 		expect(label(target)).toBe("01 System Map");
 		await dom.navigate("#/operations");
 		expect(label(target)).toBe("06 Operations");
+		await waitForView(target, "main .date-range-bar", "#/operations");
 		// A legacy hash navigated after mount is redirected too.
 		await dom.navigate("#/persona");
 		expect(label(target)).toBe("07 Depot");
+		await waitForView(target, 'nav[aria-label="Depot sections"]', "#/depot");
 		// And back to the map.
 		await dom.navigate("#/");
 		expect(label(target)).toBe("01 System Map");
 		expect(target.textContent).toContain("Directory");
-	});
+	}, 12000);
 
 	it("serves cached page data without refetching when navigating away and back within the SWR window", async () => {
 		const { target } = await mountApp("#/");
@@ -307,6 +335,7 @@ describe("App hash router", () => {
 		// Navigate away to Timetable, then back to System Map.
 		await dom.navigate("#/timetable");
 		expect(label(target)).toBe("02 Timetable");
+		await waitForView(target, 'nav[aria-label="Timetable sections"]', "#/timetable");
 		await dom.navigate("#/");
 		expect(label(target)).toBe("01 System Map");
 
@@ -317,5 +346,5 @@ describe("App hash router", () => {
 		expect(dom.requests.filter((r) => r.path === "/api/memory/graph").length).toBe(
 			initialGraphFetches,
 		);
-	});
+	}, 8000);
 });
