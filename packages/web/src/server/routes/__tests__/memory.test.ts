@@ -102,7 +102,7 @@ describe("memory routes — GET /graph", () => {
 	it("returns an empty graph when there are no memories", async () => {
 		const res = await app.request("/graph");
 		expect(res.status).toBe(200);
-		expect(await res.json()).toEqual({ nodes: [], edges: [] });
+		expect(await res.json()).toEqual({ nodes: [], edges: [], totalNodes: 0, totalEdges: 0 });
 	});
 
 	it("maps non-deleted memories to nodes and edges", async () => {

@@ -450,6 +450,10 @@ export interface MemoryGraphEdge {
 export interface MemoryGraphResponse {
 	nodes: MemoryGraphNode[];
 	edges: MemoryGraphEdge[];
+	/** Live main-namespace nodes, before the overview limit. */
+	totalNodes: number;
+	/** Live edges whose endpoints are live main-namespace nodes, before overview limits. */
+	totalEdges: number;
 }
 
 /** One curated memory entry (#469). `agent` is the aux namespace name, null = main. */

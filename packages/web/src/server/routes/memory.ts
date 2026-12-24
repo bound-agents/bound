@@ -12,31 +12,9 @@ import {
 	type PinnedMemoryLimits,
 	setCuratedMemory,
 } from "@bound/agent";
-import { getSiteId } from "@bound/core";
+import { getSiteId, readMemoryGraphOverview } from "@bound/core";
 import { Hono } from "hono";
 import { traceApiStep } from "../lib/api-tracing";
-
-interface MemoryGraphNode {
-	key: string;
-	value: string;
-	tier: string;
-	source: string | null;
-	sourceThreadTitle: string | null;
-	lineIndex: number | null;
-	modifiedAt: string;
-}
-
-interface MemoryGraphEdge {
-	sourceKey: string;
-	targetKey: string;
-	relation: string;
-	modifiedAt: string;
-}
-
-interface MemoryGraphResponse {
-	nodes: MemoryGraphNode[];
-	edges: MemoryGraphEdge[];
-}
 
 /** Live pinned-cap getter so a SIGHUP memory reload reaches the next write. */
 export type MemoryLimitsGetter = () => PinnedMemoryLimits | undefined;
@@ -60,11 +38,9 @@ async function readBody(c: {
 
 const optString = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
-/**
- * Characters of each entry body that `/graph` ships as `value`. The graph only
- * needs a preview for search; the curator reads the full body from `/entry`,
- * so thousands of multi-KB bodies never cross the wire on page load.
- */
+// Bound both dimensions: even a small set of memories can be densely connected.
+const GRAPH_NODE_LIMIT = 2000;
+const GRAPH_EDGE_LIMIT = 4000;
 export const GRAPH_VALUE_PREVIEW_CHARS = 200;
 
 /**
@@ -193,77 +169,34 @@ export function createMemoryRoutes(
 		})
 		.get("/graph", (c) => {
 			try {
-				// Query all non-deleted memories
-				const memoryRows = traceApiStep("web.api.memory.graph.nodes", () =>
-					db
-						.query(
-							`
-				SELECT sm.id, sm.key, substr(sm.value, 1, ?) AS value, sm.tier, sm.source, sm.modified_at,
-					   t.title as source_thread_title, t.color as source_color
-				FROM semantic_memory sm
-				LEFT JOIN threads t ON sm.source = t.id AND t.deleted = 0
-				WHERE sm.deleted = 0 AND sm.agent_id IS NULL
-			`,
-						)
-						.all(GRAPH_VALUE_PREVIEW_CHARS),
-				) as Array<{
-					id: string;
-					key: string;
-					value: string;
-					tier: string;
-					source: string | null;
-					modified_at: string;
-					source_thread_title: string | null;
-					source_color: number | null;
-				}>;
-
-				// Query all non-deleted edges
-				const edgeRows = traceApiStep("web.api.memory.graph.edges", () =>
-					db
-						.query(
-							`
-				SELECT source_key, target_key, relation, modified_at
-				FROM memory_edges
-				WHERE deleted = 0 AND agent_id IS NULL
-			`,
-						)
-						.all(),
-				) as Array<{
-					source_key: string;
-					target_key: string;
-					relation: string;
-					modified_at: string;
-				}>;
-
-				// Build nodes response
-				const nodes: MemoryGraphNode[] = memoryRows.map((row) => ({
-					key: row.key,
-					value: row.value,
-					tier: row.tier,
-					source: row.source,
-					sourceThreadTitle: row.source_thread_title,
-					lineIndex: row.source_color,
-					modifiedAt: row.modified_at,
-				}));
-
-				// Build edges response
-				// Drop edges whose endpoints are not live main-namespace nodes.
-				const nodeKeys = new Set(memoryRows.map((row) => row.key));
-				const edges: MemoryGraphEdge[] = edgeRows
-					.filter((row) => nodeKeys.has(row.source_key) && nodeKeys.has(row.target_key))
-					.map((row) => ({
+				const { nodes, edges, totalNodes, totalEdges } = traceApiStep(
+					"web.api.memory.graph.overview",
+					() =>
+						readMemoryGraphOverview(db, {
+							nodeLimit: GRAPH_NODE_LIMIT,
+							edgeLimit: GRAPH_EDGE_LIMIT,
+							previewChars: GRAPH_VALUE_PREVIEW_CHARS,
+						}),
+				);
+				return c.json({
+					nodes: nodes.map((row) => ({
+						key: row.key,
+						value: row.value,
+						tier: row.tier,
+						source: row.source,
+						sourceThreadTitle: row.source_thread_title,
+						lineIndex: row.source_color,
+						modifiedAt: row.modified_at,
+					})),
+					edges: edges.map((row) => ({
 						sourceKey: row.source_key,
 						targetKey: row.target_key,
 						relation: row.relation,
 						modifiedAt: row.modified_at,
-					}));
-
-				const response: MemoryGraphResponse = {
-					nodes,
-					edges,
-				};
-
-				return c.json(response);
+					})),
+					totalNodes,
+					totalEdges,
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(

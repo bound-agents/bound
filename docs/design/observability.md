@@ -99,7 +99,7 @@ Handlers behind page navigation wrap their DB and aggregation steps in `traceApi
 | `GET /api/threads/:id/context-debug` | `web.api.threads.context_debug` |
 | `GET /api/threads/:threadId/messages` | `web.api.threads.lookup`, `web.api.messages.list` (`bound.web.messages.limited`) |
 | `GET /api/threads/:threadId/provenance` | `web.api.threads.lookup`, `web.api.messages.provenance` |
-| `GET /api/memory/graph` | `web.api.memory.graph.nodes`, `web.api.memory.graph.edges` |
+| `GET /api/memory/graph` | `web.api.memory.graph.overview` |
 | `GET /api/memory/meta`, `/entries`, `/entry` | `web.api.memory.meta`, `web.api.memory.entries`, `web.api.memory.entry` |
 | `GET /api/tasks` | `web.api.tasks.list`, `web.api.tasks.enrich` (`bound.web.tasks.count`) |
 | `GET /api/status/network` | `web.api.status.network.hosts`, `web.api.status.network.sync_state` |

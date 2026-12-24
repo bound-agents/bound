@@ -321,6 +321,28 @@ describe("GET /api/memory/graph", () => {
 		});
 	});
 
+	it("bounds the overview while the entries endpoint finds omitted memory bodies", async () => {
+		const now = "2026-01-01T00:00:00.000Z";
+		const ins = db.prepare(
+			"INSERT INTO semantic_memory (id, key, value, tier, created_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, 0)",
+		);
+		db.transaction(() => {
+			for (let i = 0; i < 5500; i++) {
+				ins.run(`id-${i}`, `entry:${String(i).padStart(4, "0")}`, "body", "default", now, now);
+			}
+			ins.run("old", "old:omitted", `${"x".repeat(300)} needle-after-preview`, "detail", now, now);
+		})();
+		const res = await app.request("/graph");
+		expect(res.status).toBe(200);
+		const graph = await res.json();
+		expect(graph).toMatchObject({ totalNodes: 5501, totalEdges: 0 });
+		expect(graph.nodes).toHaveLength(2000);
+		expect(graph.nodes).not.toContainEqual(expect.objectContaining({ key: "old:omitted" }));
+		const search = await app.request("/entries?q=needle-after-preview&limit=12");
+		expect(search.status).toBe(200);
+		expect(await search.json()).toMatchObject({ entries: [{ key: "old:omitted" }], total: 1 });
+	});
+
 	describe("#257: bounded value preview", () => {
 		it("ships at most GRAPH_VALUE_PREVIEW_CHARS of each body as value", async () => {
 			const now = new Date().toISOString();

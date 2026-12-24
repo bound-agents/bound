@@ -163,7 +163,7 @@ For ZIP uploads, put `SKILL.md` at the archive root. Use a single-disk ZIP with 
 | `POST /api/memory/forget` | Soft-delete every entry whose key starts with `prefix` (`{ prefix, agent? }`) |
 | `POST /api/memory/edges` | Connect two live entries (`{ source_key, target_key, relation, weight?, context?, agent? }`); returns `201` |
 | `DELETE /api/memory/edges` | Remove edges between `source_key` and `target_key` (optional `relation` and `agent`) |
-| `GET /api/memory/graph` | Read the main agent's memory knowledge graph |
+| `GET /api/memory/graph` | Read a bounded overview of the main agent's memory graph |
 
 Notes on memory endpoints:
 
@@ -171,6 +171,7 @@ Notes on memory endpoints:
 - Pass `agent` (as a query parameter or JSON field) to target an active auxiliary agent's namespace; omit it for the main agent. An unknown agent returns `404`.
 - `PUT /api/memory/entry` requires a non-empty `value` when creating an entry and accepts `tier` alone to promote or demote an existing entry. Writes that exceed the configured pinned count or size cap return `409 Conflict`; demoting a pinned entry is always allowed.
 - `POST /api/memory/edges` requires a canonical relation and a `weight` between `0` and `10` (default `1`). Connecting a `summarizes` edge moves a `default` target to `detail`; removing the last incoming `summarizes` edge or forgetting the summary returns a `detail` target to `default`.
+- `GET /api/memory/graph` returns `nodes` and `edges` alongside `totalNodes` and `totalEdges` for the live main-namespace graph. Returned edges connect only returned nodes; totals exclude deleted and dangling edges. Use `GET /api/memory/entries?q=…` to search beyond the overview.
 
 ## MCP, files, persona, and status
 

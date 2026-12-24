@@ -46,9 +46,10 @@ thread advances through the agent loop and the states around active and interrup
 **Line**, and a two-level **Macro/Micro** memory schematic with an integrated Markdown curator.
 The Macro overview shows pinned entries as a labeled trunk with the pinned budget and groups other
 memories into namespace clusters joined by weighted lines. Hovering a thread highlights the pinned
-entries and clusters it wrote. Open a cluster or search for an entry to enter the Micro view, inspect
-its neighbors within two hops, and view, edit, pin, retier, connect, or prune it in the curator
-below.
+entries and clusters it wrote. Large graphs show a partial overview, prioritizing pinned and summary
+entries, then the most recently modified entries. Search can still find and open any memory in the
+main namespace. Open a cluster or an entry on the map to inspect its visible neighbors within two hops.
+Use the curator to view, edit, pin, retier, connect, or prune an entry, even if it is not on the map.
 
 **Related documentation:** [System model](/bound/concepts/system-model/) explains the place
 of threads in Bound. [Memory and knowledge graph](/bound/concepts/memory/) explains the

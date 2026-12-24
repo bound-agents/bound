@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type {
 		MemoryCurationMeta,
+		MemoryEntry,
 		MemoryGraphNode,
 		MemoryGraphResponse,
 		ThreadListEntry,
@@ -69,8 +70,7 @@
 
 	type Focus = { kind: "cluster"; id: string } | { kind: "node"; key: string } | null;
 
-	// Raw state: thousands of nodes and edges are replaced wholesale on each load,
-	// never mutated in place, so deep reactive proxies would only add cost.
+	// Replace the snapshot wholesale rather than creating reactive proxies for graph rows.
 	// Hydrate synchronously from the SWR cache so navigating back paints immediately.
 	const cachedGraph = peekCache<MemoryGraphResponse>("memory:graph");
 	const cachedMeta = peekCache<MemoryCurationMeta>("memory:meta");
@@ -136,7 +136,10 @@
 	const nodeByKey = $derived(graphIndex.byKey);
 	const schematic = $derived(buildSchematic(nodes, edges));
 	const bySource = $derived(indexBySource(nodes, schematic));
-	const searchable = $derived(buildSearchIndex(nodes));
+	const totalNodes = $derived(graph?.totalNodes ?? nodes.length);
+	const totalEdges = $derived(graph?.totalEdges ?? edges.length);
+	const partial = $derived(nodes.length < totalNodes || edges.length < totalEdges);
+	const searchable = $derived(partial ? [] : buildSearchIndex(nodes));
 	const clusterById = $derived(new Map(schematic.clusters.map((c) => [c.id, c] as const)));
 	const macro = $derived(layoutMacro(schematic.clusters, narrow));
 	const maxWeight = $derived(Math.max(1, ...schematic.interchanges.map((i) => i.weight)));
@@ -163,12 +166,40 @@
 	const pinnedCap = $derived(Math.max(meta?.pinned.count_cap ?? 0, schematic.pinned.length, 1));
 	const pinnedFreePct = $derived(Math.max(0, 100 - (schematic.pinned.length / pinnedCap) * 100));
 
-	const searchHits = $derived(searchIndex(searchable, query));
+	const searchQuery = $derived(query.trim());
+	let searchResult = $state.raw<{ query: string; entries: MemoryEntry[]; failed?: boolean } | null>(
+		null,
+	);
+	const currentSearch = $derived(searchResult?.query === searchQuery ? searchResult : null);
+	const searchHits = $derived(
+		partial ? (currentSearch?.entries ?? []) : searchIndex(searchable, searchQuery),
+	);
+
+	$effect(() => {
+		const q = searchQuery;
+		searchResult = null;
+		if (!partial || !q) return;
+		let active = true;
+		const timer = setTimeout(() => {
+			void client.listMemory({ q, limit: 12 }).then(
+				({ entries }) => {
+					if (active) searchResult = { query: q, entries };
+				},
+				() => {
+					if (active) searchResult = { query: q, entries: [], failed: true };
+				},
+			);
+		}, 150);
+		return () => {
+			active = false;
+			clearTimeout(timer);
+		};
+	});
 
 	// Micro level.
 	const focusKey = $derived.by<string | null>(() => {
 		if (!focus) return null;
-		if (focus.kind === "node") return nodeByKey.has(focus.key) ? focus.key : null;
+		if (focus.kind === "node") return focus.key;
 		const c = clusterById.get(focus.id);
 		return c ? clusterCenter(c, nodes, edges, graphIndex) : null;
 	});
@@ -179,7 +210,7 @@
 		return id ? (clusterById.get(id) ?? null) : null;
 	});
 	const ego = $derived(
-		focusKey
+		focusKey && nodeByKey.has(focusKey)
 			? buildEgoGraph(
 					focusKey,
 					nodes,
@@ -280,8 +311,12 @@
 			<h2 class="title">Memory</h2>
 			{#if !loading && !error && nodes.length > 0}
 				<span class="header-meta mono tnum">
-					{nodes.length} memories · {edges.length} edges · {schematic.clusters.length} clusters · {schematic
-						.interchanges.length} links
+					{#if partial}
+						Partial graph: {nodes.length} of {totalNodes} memories · {edges.length} of {totalEdges} edges
+					{:else}
+						{nodes.length} memories · {edges.length} edges · {schematic.clusters.length} clusters · {schematic
+							.interchanges.length} links
+					{/if}
 				</span>
 			{/if}
 		</div>
@@ -318,6 +353,14 @@
 						</li>
 					{/each}
 				</ul>
+			{:else if partial && searchQuery}
+				<p class="search-hits search-status" role="status">
+					{currentSearch?.failed
+						? "Memory search failed."
+						: currentSearch
+							? "No matching memories."
+							: "Searching all memories…"}
+				</p>
 			{/if}
 		</div>
 	</div>
@@ -376,7 +419,7 @@
 		</div>
 	{:else if nodes.length === 0}
 		<div class="center-state"><p>No memories yet.</p></div>
-	{:else if !focus || !ego}
+	{:else if !focus || !focusKey}
 		<!-- Macro level -->
 		<section class="trunk" aria-label="Pinned memories">
 			<div class="trunk-head">
@@ -553,78 +596,91 @@
 			{/if}
 		</nav>
 
-		<section class="stations" aria-label="Local neighborhood graph">
-			<div class="trunk-head stations-head">
-				<div class="head-left">
-					<span class="kicker">Local neighborhood</span>
-					<span class="mono tnum hint">
-						{ego.nodes.length} shown{ego.hidden > 0 ? ` · ${ego.hidden} more within two hops` : ""}
-					</span>
+		{#if ego}
+			<section class="stations" aria-label="Local neighborhood graph">
+				<div class="trunk-head stations-head">
+					<div class="head-left">
+						<span class="kicker">Local neighborhood</span>
+						<span class="mono tnum hint">
+							{ego.nodes.length} shown{ego.hidden > 0
+								? ` · ${ego.hidden} more within two hops`
+								: ""}
+						</span>
+					</div>
+					<span class="head-sub">Click any node to re-center</span>
 				</div>
-				<span class="head-sub">Click any node to re-center</span>
-			</div>
-			<svg
-				class="ego-map"
-				viewBox="0 0 {ego.width} {ego.height}"
-				width="100%"
-				preserveAspectRatio="xMidYMin meet"
-				role="group"
-				aria-label="Local interchange around {ego.center}"
-			>
-				<g class="ego-edges">
-					{#each ego.edges as e (`${e.source}|${e.target}|${e.relation}`)}
-						{@const a = egoPos.get(e.source)}
-						{@const b = egoPos.get(e.target)}
-						{#if a && b}
-							<line class="ego-edge" class:extra={!e.labeled} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
-							{#if e.labeled}
-								<text
-									class="rel-label"
-									x={(a.x + b.x) / 2}
-									y={(a.y + b.y) / 2 - 3}
-									text-anchor="middle"
-								>
-									{e.relation}
-								</text>
+				<svg
+					class="ego-map"
+					viewBox="0 0 {ego.width} {ego.height}"
+					width="100%"
+					preserveAspectRatio="xMidYMin meet"
+					role="group"
+					aria-label="Local interchange around {ego.center}"
+				>
+					<g class="ego-edges">
+						{#each ego.edges as e (`${e.source}|${e.target}|${e.relation}`)}
+							{@const a = egoPos.get(e.source)}
+							{@const b = egoPos.get(e.target)}
+							{#if a && b}
+								<line
+									class="ego-edge"
+									class:extra={!e.labeled}
+									x1={a.x}
+									y1={a.y}
+									x2={b.x}
+									y2={b.y}
+								/>
+								{#if e.labeled}
+									<text
+										class="rel-label"
+										x={(a.x + b.x) / 2}
+										y={(a.y + b.y) / 2 - 3}
+										text-anchor="middle"
+									>
+										{e.relation}
+									</text>
+								{/if}
 							{/if}
-						{/if}
-					{/each}
-				</g>
-				{#each ego.nodes as n (n.key)}
-					{@const isCenter = n.key === ego.center}
-					<g
-						class="ego-node tier-{n.tier}"
-						class:center={isCenter}
-						class:touched={threadActive && nodeByKey.get(n.key)?.source === selectedThreadId}
-						role="button"
-						tabindex="0"
-						aria-label="{n.key} ({n.tier})"
-						data-key={n.key}
-						data-hop={n.hop}
-						onclick={() => openNode(n.key)}
-						onkeydown={(e) => activateKey(e, () => openNode(n.key))}
-					>
-						<!-- 52 units tall: >= 44px even when the 360-unit stack renders at 320px wide. -->
-						<rect class="hit" x={n.x - 80} y={n.y - 26} width="160" height="52" rx="4" />
-						<circle
-							cx={n.x}
-							cy={n.y}
-							r={TIER_R[n.tier] * (isCenter ? 1.5 : 1)}
-							fill={lineColor(nodeByKey.get(n.key))}
-						/>
-						<text
-							class="node-label"
-							x={n.x}
-							y={n.y + TIER_R[n.tier] * (isCenter ? 1.5 : 1) + 13}
-							text-anchor="middle"
-						>
-							{egoLabel(n)}
-						</text>
-						<title>{n.key}</title>
+						{/each}
 					</g>
-				{/each}
-			</svg>
-		</section>
+					{#each ego.nodes as n (n.key)}
+						{@const isCenter = n.key === ego.center}
+						<g
+							class="ego-node tier-{n.tier}"
+							class:center={isCenter}
+							class:touched={threadActive && nodeByKey.get(n.key)?.source === selectedThreadId}
+							role="button"
+							tabindex="0"
+							aria-label="{n.key} ({n.tier})"
+							data-key={n.key}
+							data-hop={n.hop}
+							onclick={() => openNode(n.key)}
+							onkeydown={(e) => activateKey(e, () => openNode(n.key))}
+						>
+							<!-- 52 units tall: >= 44px even when the 360-unit stack renders at 320px wide. -->
+							<rect class="hit" x={n.x - 80} y={n.y - 26} width="160" height="52" rx="4" />
+							<circle
+								cx={n.x}
+								cy={n.y}
+								r={TIER_R[n.tier] * (isCenter ? 1.5 : 1)}
+								fill={lineColor(nodeByKey.get(n.key))}
+							/>
+							<text
+								class="node-label"
+								x={n.x}
+								y={n.y + TIER_R[n.tier] * (isCenter ? 1.5 : 1) + 13}
+								text-anchor="middle"
+							>
+								{egoLabel(n)}
+							</text>
+							<title>{n.key}</title>
+						</g>
+					{/each}
+				</svg>
+			</section>
+		{:else}
+			<p class="state">This memory is outside the graph overview.</p>
+		{/if}
 		<section class="curation" aria-label="Memory curation">
 			{#if focusNode?.source}
 				<button
@@ -734,6 +790,10 @@
 		background: var(--paper);
 		border: 1px solid var(--rule-soft);
 		box-shadow: 0 6px 18px rgba(26, 24, 20, 0.12);
+	}
+	.search-status {
+		padding: 6px 8px;
+		font-size: 12px;
 	}
 	.search-hit {
 		display: flex;

@@ -54,7 +54,7 @@ function entryFor(n: Node) {
 }
 
 async function mount(
-	graph: { nodes: Node[]; edges: Edge[] } | null,
+	graph: { nodes: Node[]; edges: Edge[]; totalNodes?: number; totalEdges?: number } | null,
 	props: Record<string, unknown> = {},
 ) {
 	dom = installDom();
@@ -331,6 +331,36 @@ describe("MemoryGraph (#498)", () => {
 			expect(navigatedTo).toBe("/line/thread-abc");
 			await dom?.fire(button(target, "← Overview"), "click");
 			expect(target.querySelectorAll("g.hub").length).toBe(2);
+		});
+
+		it("labels a partial graph and opens search matches outside the overview", async () => {
+			const { target } = await mount({
+				nodes: [node({ key: "visible:a" })],
+				edges: [],
+				totalNodes: 5500,
+				totalEdges: 11000,
+			});
+			const omitted = node({ key: "old:omitted", value: "found outside the map" });
+			dom?.route("GET", "/api/memory/entries", ({ url }) => {
+				expect(url.searchParams.get("q")).toBe("omitted");
+				return { entries: [entryFor(omitted)], total: 1, limit: 12, offset: 0 };
+			});
+			expect(target.textContent).toContain("Partial graph: 1 of 5500 memories · 0 of 11000 edges");
+			const input = target.querySelector(
+				'input[aria-label="Search memory graph"]',
+			) as HTMLInputElement;
+			input.value = "omitted";
+			input.dispatchEvent(new Event("input"));
+			await dom?.settle();
+			await Bun.sleep(200);
+			await dom?.settle();
+			const hit = target.querySelector('button.search-hit[data-key="old:omitted"]');
+			expect(hit).not.toBeNull();
+			if (!hit) throw new Error("missing off-map search hit");
+			await dom?.fire(hit, "click");
+			await dom?.settle(8);
+			expect(target.querySelector(".curation .entry-key")?.textContent).toBe("old:omitted");
+			expect(target.querySelector(".ego-map")).toBeNull();
 		});
 
 		it("selecting a search hit opens the entry", async () => {

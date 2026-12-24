@@ -215,7 +215,7 @@ describe("createWebApp API spans", () => {
 			{
 				path: "/api/memory/graph",
 				name: "GET /api/memory/graph",
-				step: "web.api.memory.graph.nodes",
+				step: "web.api.memory.graph.overview",
 				status: 200,
 			},
 			{ path: "/api/tasks", name: "GET /api/tasks", step: "web.api.tasks.list", status: 200 },
