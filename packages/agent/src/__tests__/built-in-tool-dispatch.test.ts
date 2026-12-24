@@ -8,6 +8,7 @@ import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
+import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { MainAgentLoop } from "../agent-loop";
 import type { BuiltInTool } from "../built-in-tools";
@@ -226,6 +227,41 @@ describe("built-in tool dispatch in MainAgentLoop", () => {
 			.get(threadId) as { content: string } | null;
 		expect(toolResultMsg).not.toBeNull();
 		expect(toolResultMsg?.content).toContain("Error: file not found");
+	});
+
+	it("emits tool:started before executing a daemon-side registry tool", async () => {
+		const eventBus = new TypedEventEmitter();
+		const ctx = { ...makeCtx(), eventBus };
+		const query = createQueryTool(ctx);
+		const calls: unknown[] = [];
+		eventBus.on("tool:started", (event) => calls.push(event));
+		const args = { sql: "SELECT 1" };
+		const backend = new MockLLMBackend();
+		backend.setToolThenTextResponse("daemon-call", "query", args, "Done.");
+		const loop = new MainAgentLoop(ctx, {}, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			tools: [query.toolDefinition],
+			toolRegistry: new Map([
+				[
+					"query",
+					{
+						...query,
+						execute: async (input) => {
+							calls.push("execute");
+							return query.execute(input);
+						},
+					},
+				],
+			]),
+		});
+
+		await loop.run();
+
+		expect(calls).toEqual([
+			{ thread_id: threadId, call_id: "daemon-call", tool: "query", args },
+			"execute",
+		]);
 	});
 
 	it("reports monotonic wall time for a slow query even when Date.now does not advance", async () => {

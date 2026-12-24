@@ -789,6 +789,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		broadcastToThread(data.thread_id, { type: "mcp:progress", ...data });
 	};
 
+	/** Forward a daemon-side tool start (#655) to thread subscribers, flat-framed. */
+	const handleToolStarted = (data: EventMap["tool:started"]): void => {
+		broadcastToThread(data.thread_id, { type: "tool:started", ...data });
+	};
+
 	/** Forward a thread title change (#540) to the thread's subscribers, flat-framed. */
 	const handleThreadUpdated = (data: EventMap["thread:updated"]): void => {
 		broadcastToThread(data.thread_id, {
@@ -2678,6 +2683,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("yard:execution", handleYardExecution);
 	eventBus.on("background:count", handleBackgroundCount);
 	eventBus.on("mcp:progress", handleMcpProgress);
+	eventBus.on("tool:started", handleToolStarted);
 	eventBus.on("thread:updated", handleThreadUpdated);
 	eventBus.on("mcp:elicitation", handleMcpElicitation);
 	eventBus.on("llm:refusal", handleLlmRefusal);
@@ -3017,6 +3023,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("yard:execution", handleYardExecution);
 			eventBus.off("background:count", handleBackgroundCount);
 			eventBus.off("mcp:progress", handleMcpProgress);
+			eventBus.off("tool:started", handleToolStarted);
 			eventBus.off("thread:updated", handleThreadUpdated);
 			eventBus.off("mcp:elicitation", handleMcpElicitation);
 			eventBus.off("llm:refusal", handleLlmRefusal);

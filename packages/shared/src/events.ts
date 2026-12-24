@@ -193,6 +193,17 @@ export interface EventMap {
 		message?: string;
 	};
 	/**
+	 * A daemon-side tool call (sandbox, platform, or builtin) is about to run
+	 * (#655). Ephemeral: forwarded to the thread's live subscribers so clients
+	 * can show a running card before any result exists; never persisted.
+	 */
+	"tool:started": {
+		thread_id: string;
+		call_id: string;
+		tool: string;
+		args: Record<string, unknown>;
+	};
+	/**
 	 * An MCP server's `elicitation/create` request was queued for the operator,
 	 * or a queued one settled (#525). Ephemeral: the broker holds pending
 	 * elicitations in memory only.

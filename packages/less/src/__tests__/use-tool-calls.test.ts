@@ -66,14 +66,28 @@ function callRequest(overrides: Partial<ToolCallRequest> = {}): ToolCallRequest 
 function mountHook(
 	client: MockClient,
 	handlers: Map<string, ToolHandler>,
-): { result: () => ReturnType<typeof useToolCalls>; unmount: () => void } {
+	viewedThreadId?: string,
+) {
 	let latest: ReturnType<typeof useToolCalls> | null = null;
-	function Harness() {
-		latest = useToolCalls(client, handlers, "host", "/cwd", shell, DISABLED_SANDBOX);
+	function Harness({ threadId }: { threadId?: string }) {
+		latest = useToolCalls(
+			client,
+			handlers,
+			"host",
+			"/cwd",
+			shell,
+			DISABLED_SANDBOX,
+			undefined,
+			threadId,
+		);
 		return React.createElement(Text, null, `n:${latest.inFlightTools.size}`);
 	}
-	const { unmount } = render(React.createElement(Harness));
-	return { result: () => latest as ReturnType<typeof useToolCalls>, unmount };
+	const { rerender, unmount } = render(React.createElement(Harness, { threadId: viewedThreadId }));
+	return {
+		result: () => latest as ReturnType<typeof useToolCalls>,
+		switchThread: (threadId: string) => rerender(React.createElement(Harness, { threadId })),
+		unmount,
+	};
 }
 
 describe("useToolCalls", () => {
@@ -259,6 +273,57 @@ describe("useToolCalls", () => {
 		await tick();
 		expect(h.result().inFlightTools.get("aux:aux1")).toBeUndefined();
 	});
+
+	it.each(["result", "idle", "thread switch", "reconnect"] as const)(
+		"starts a daemon shell card on tool:started and clears it on %s",
+		async (clearOn) => {
+			const client = createMockClient();
+			const h = mountHook(client, new Map(), "t1");
+			try {
+				await tick();
+				const args = { command: "pwd" };
+				client.emit("tool:started", {
+					thread_id: "t1",
+					call_id: "daemon-call",
+					tool: "bms_bash",
+					args,
+				});
+				await tick();
+				const card = h.result().inFlightTools.get("daemon-call");
+				expect(card).toMatchObject({
+					daemonOwned: true,
+					threadId: "t1",
+					toolName: "bms_bash",
+					args,
+				});
+				expect(card?.controller).toBeUndefined();
+
+				switch (clearOn) {
+					case "result":
+						client.emit("message:created", {
+							thread_id: "t1",
+							role: "tool_result",
+							tool_name: "daemon-call",
+						});
+						break;
+					case "idle":
+						client.emit("thread:status", { thread_id: "t1", active: false });
+						break;
+					case "thread switch":
+						h.switchThread("t2");
+						break;
+					case "reconnect":
+						client.emit("connection:state", "reconnecting");
+						client.emit("connection:state", "connected");
+						break;
+				}
+				await tick();
+				expect(h.result().inFlightTools.has("daemon-call")).toBe(false);
+			} finally {
+				h.unmount();
+			}
+		},
+	);
 
 	it("abortAll aborts every in-flight controller and empties the map", async () => {
 		const client = createMockClient();

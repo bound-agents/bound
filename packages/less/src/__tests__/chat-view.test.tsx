@@ -63,6 +63,29 @@ function makeProps(overrides: Partial<ChatViewProps> = {}): ChatViewProps {
 	};
 }
 
+it("renders a controller-less daemon shell card from the live tool map", async () => {
+	const props = makeProps({
+		isProcessing: true,
+		inFlightTools: new Map([
+			[
+				"daemon-call",
+				{
+					daemonOwned: true,
+					threadId: "thread-123",
+					toolName: "bms_bash",
+					args: { command: "echo daemon-card-marker" },
+					startTime: Date.now(),
+				},
+			],
+		]),
+	});
+	const { lastFrame } = render(React.createElement(ChatView, props));
+	await waitForFrame(lastFrame, "bash echo daemon-card-marker");
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: ignore shell syntax highlighting
+	const frame = (lastFrame() ?? "").replace(/\u001B\[[0-9;]*m/g, "");
+	expect(frame).toMatch(/\d+s bash echo daemon-card-marker/);
+});
+
 async function typeAndSubmit(stdin: NodeJS.WritableStream, text: string) {
 	stdin.write(text);
 	await tick();

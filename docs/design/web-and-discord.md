@@ -187,6 +187,7 @@ Frames are pushed only to sockets with `readyState === 1` (`WebSocket.OPEN`). Wi
 | `yard:execution` | Flat | Thread subscribers | `{ type: "yard:execution", ...YardExecutionEvent }`; active non-terminal traces are cached in `YardExecutionCache` and replayed on `thread:subscribe`. |
 | `background:count` | Flat | Thread subscribers | `{ thread_id, count }` server-recomputed in-flight background tool count; also seeded on `thread:subscribe`. |
 | `mcp:progress` | Flat | Thread subscribers | `{ thread_id, server, tool, progress, total?, message? }` forwarded from MCP `notifications/progress`. |
+| `tool:started` | Flat | Thread subscribers | `{ thread_id, call_id, tool, args }` emitted immediately before a foreground daemon-side registry tool runs. |
 | `llm:refusal` / `llm:fallback` | `{ type, data }` | Thread subscribers | Classified provider refusal and refusal-fallback substitution outcome. |
 | `llm:rate_limit_parked` / `llm:rate_limit_park_cleared` | `{ type, data }` | Thread subscribers | Single-route usage-limit park (`resets_at`, `resume_at`, `resume_task_id`) and its resolution (`resumed \| superseded \| cancelled`). |
 | `tool:call` / `tool:cancel` | Flat | Claiming connection | Client tool invocation (`{ call_id, thread_id, tool_name, arguments, trace_context? }`) and cancellation (`{ call_id, thread_id, reason }`). |

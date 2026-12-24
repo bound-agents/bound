@@ -40,7 +40,7 @@ import { useFullscreenTerminal } from "./hooks/useFullscreenTerminal";
 import { useMcpServers } from "./hooks/useMcpServers";
 import { useMessages } from "./hooks/useMessages";
 import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
-import { useToolCalls } from "./hooks/useToolCalls";
+import { localAbortControllers, useToolCalls } from "./hooks/useToolCalls";
 import {
 	annotateMessagesWithProvenance,
 	availabilityLabel,
@@ -766,7 +766,7 @@ export function App({
 		{
 			// Adapt the InFlightTool map to the AbortController map that
 			// transitionThread expects for its drain step.
-			const abortMap = new Map(Array.from(inFlightTools, ([id, t]) => [id, t.controller]));
+			const abortMap = new Map(localAbortControllers(inFlightTools));
 
 			const result = await transitionThread({
 				client,
@@ -944,7 +944,7 @@ export function App({
 			return;
 		}
 
-		const abortMap = new Map(Array.from(inFlightTools, ([id, t]) => [id, t.controller]));
+		const abortMap = new Map(localAbortControllers(inFlightTools));
 
 		transitionInFlightRef.current = true;
 		const result = await transitionThread({

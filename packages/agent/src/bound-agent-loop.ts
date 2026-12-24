@@ -4664,6 +4664,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			);
 
 			const toolStartedAt = performance.now();
+			// #655: clients show a running card for daemon-side calls (bms_bash,
+			// platform and builtin tools) before the result row lands.
+			this.ctx.eventBus.emit("tool:started", {
+				thread_id: this.config.threadId,
+				call_id: toolCall.id,
+				tool: toolCall.name,
+				args: toolCall.input,
+			});
 
 			try {
 				let result: {

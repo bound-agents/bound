@@ -1,15 +1,19 @@
 import type { BoundClient, ToolCallRequest, ToolCallResult, ToolCancelEvent } from "@bound/client";
+import type { Message } from "@bound/shared";
 import { useEffect, useRef, useState } from "react";
 import { type BashEventLogger, bashToolWithStreaming } from "../../tools/bash";
 import type { SandboxResolver } from "../../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../../tools/sandbox-policy";
-import type { ResolvedShell } from "../../tools/shell";
+import { isLiveShellToolName, type ResolvedShell } from "../../tools/shell";
 import type { ToolHandler } from "../../tools/types";
 import { sharedFrameClock } from "../util/frame-clock";
 import { createLiveStdoutCoalescer, type LiveStdoutUpdate } from "../util/live-tail";
 
 export interface InFlightTool {
-	controller: AbortController;
+	/** Local abort handle; absent for daemon-owned cards (#655), cancelled through the daemon. */
+	controller?: AbortController;
+	/** A daemon-side call (`bms_bash`) shown from `tool:started`; never aborted locally. */
+	daemonOwned?: boolean;
 	toolName: string;
 	startTime: number;
 	/**
@@ -107,6 +111,42 @@ export function useToolCalls(
 		client.on("connection:state", onState);
 		return () => {
 			client.off("connection:state", onState);
+		};
+	}, [client]);
+
+	// Daemon-side shell calls (#655): `tool:started` opens the same live card a
+	// boundless shell gets; the matching tool_result, the thread going idle, a
+	// thread switch, or a reconnect clears it.
+	useEffect(() => {
+		if (!client || typeof client.on !== "function" || typeof client.off !== "function") return;
+		const onStarted = (event: {
+			thread_id: string;
+			call_id: string;
+			tool: string;
+			args: Record<string, unknown>;
+		}) => {
+			if (!event || typeof event.call_id !== "string" || typeof event.tool !== "string") return;
+			if (!isLiveShellToolName(event.tool)) return;
+			setInFlightTools((prev) => addDaemonEntry(prev, event, Date.now()));
+		};
+		const onMessage = (msg: Message) => {
+			if (msg?.role !== "tool_result" || !msg.tool_name) return;
+			const callId = msg.tool_name;
+			setInFlightTools((prev) => dropDaemonEntries(prev, (id) => id === callId));
+		};
+		const onStatus = (data: { thread_id: string; active: boolean }) => {
+			if (data.active) return;
+			setInFlightTools((prev) =>
+				dropDaemonEntries(prev, (_id, t) => t.threadId === data.thread_id),
+			);
+		};
+		client.on("tool:started", onStarted);
+		client.on("message:created", onMessage);
+		client.on("thread:status", onStatus);
+		return () => {
+			client.off("tool:started", onStarted);
+			client.off("message:created", onMessage);
+			client.off("thread:status", onStatus);
 		};
 	}, [client]);
 
@@ -321,13 +361,56 @@ export function applyStdoutUpdates(
 	return next ?? prev;
 }
 
-/** Remove every aux card (keys `aux:<thread>`); returns `prev` when there are none. */
+/** Remove every aux card (keys `aux:<thread>`) and daemon-owned card; returns `prev` when there are none. */
 export function dropAuxEntries(prev: Map<string, InFlightTool>): Map<string, InFlightTool> {
 	let next: Map<string, InFlightTool> | null = null;
-	for (const key of prev.keys()) {
-		if (!key.startsWith("aux:")) continue;
+	for (const [key, tool] of prev) {
+		if (!key.startsWith("aux:") && !tool.daemonOwned) continue;
 		next ??= new Map(prev);
 		next.delete(key);
 	}
 	return next ?? prev;
+}
+
+/** Add a daemon-owned card for `tool:started` unless the call is already in flight. */
+export function addDaemonEntry(
+	prev: Map<string, InFlightTool>,
+	event: { thread_id: string; call_id: string; tool: string; args: Record<string, unknown> },
+	startTime: number,
+): Map<string, InFlightTool> {
+	if (prev.has(event.call_id)) return prev;
+	const next = new Map(prev);
+	next.set(event.call_id, {
+		daemonOwned: true,
+		toolName: event.tool,
+		startTime,
+		args: event.args && typeof event.args === "object" ? event.args : {},
+		threadId: event.thread_id,
+	});
+	return next;
+}
+
+/** Remove the daemon-owned cards `match` selects; returns `prev` when none match. */
+export function dropDaemonEntries(
+	prev: Map<string, InFlightTool>,
+	match: (callId: string, tool: InFlightTool) => boolean,
+): Map<string, InFlightTool> {
+	let next: Map<string, InFlightTool> | null = null;
+	for (const [key, tool] of prev) {
+		if (!tool.daemonOwned || !match(key, tool)) continue;
+		next ??= new Map(prev);
+		next.delete(key);
+	}
+	return next ?? prev;
+}
+
+/** The locally abortable calls; daemon-owned cards have no controller and are skipped. */
+export function localAbortControllers(
+	tools: ReadonlyMap<string, InFlightTool>,
+): Array<[string, AbortController]> {
+	const out: Array<[string, AbortController]> = [];
+	for (const [id, tool] of tools) {
+		if (tool.controller && !tool.daemonOwned) out.push([id, tool.controller]);
+	}
+	return out;
 }

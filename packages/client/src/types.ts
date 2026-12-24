@@ -993,6 +993,13 @@ export interface BoundClientEvents {
 		total?: number;
 		message?: string;
 	}) => void;
+	/** A daemon-side tool call started on a thread (#655); clears when its tool_result lands. */
+	"tool:started": (data: {
+		thread_id: string;
+		call_id: string;
+		tool: string;
+		args: Record<string, unknown>;
+	}) => void;
 	"tool:call": (call: ToolCallRequest) => void;
 	"tool:cancel": (event: ToolCancelEvent) => void;
 	/** A thread was bound to this headless workspace session (#342). */
