@@ -8,6 +8,7 @@ import {
 	installRowHashInvalidationTriggers,
 	TABLE_DIGEST_BUCKET_COUNT,
 } from "@bound/core";
+import type { SyncedTableName } from "@bound/shared";
 import type { ConsistencyResponsePayload } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
@@ -30,6 +31,7 @@ type TransportInternals = {
 		tables: readonly string[],
 		includeV1: boolean,
 	) => { digests: Map<string, string>; bucketDigests: Map<string, string[]> };
+	refreshBucketDigestSlice: (table: SyncedTableName) => boolean;
 	handleConsistencyRequest: (peerSiteId: string, payload: Record<string, unknown>) => void;
 	handleConsistencyResponse: (payload: ConsistencyResponsePayload) => void;
 };
@@ -390,24 +392,57 @@ describe("consistency bucketed digests (#410)", () => {
 		it("the requester warms its cold bucket cache across event-loop turns before asking", async () => {
 			const transport = cluster.spokes[0].wsTransport;
 			const spoke = internals(transport);
-			cluster.spokes[0].db.run("DELETE FROM table_bucket_digests");
+			const spokeDb = cluster.spokes[0].db;
+			// Two stale buckets exercise the second turn on every table. Leave four
+			// in semantic_memory so even two deferred rounds cannot finish it.
+			// Include a populated bucket so warm-up must hash real rows.
+			for (const db of [cluster.hub.db, spokeDb]) {
+				db.transaction(() => {
+					for (const table of CONSISTENCY_TABLES) computeTableBucketDigests(db, table);
+				})();
+			}
+			const populatedBucket = computePkBucket("mem-0");
+			spokeDb.run("DELETE FROM table_bucket_digests WHERE bucket IN (?, ?)", [
+				populatedBucket,
+				(populatedBucket + 1) % TABLE_DIGEST_BUCKET_COUNT,
+			]);
+			spokeDb.run("DELETE FROM table_bucket_digests WHERE table_name = ? AND bucket IN (?, ?)", [
+				"semantic_memory",
+				(populatedBucket + 2) % TABLE_DIGEST_BUCKET_COUNT,
+				(populatedBucket + 3) % TABLE_DIGEST_BUCKET_COUNT,
+			]);
+			for (const table of CONSISTENCY_TABLES) {
+				const stale = table === "semantic_memory" ? 4 : 2;
+				expect(storedBuckets(spokeDb, table)).toBe(TABLE_DIGEST_BUCKET_COUNT - stale);
+			}
 			let ticks = 0;
 			const ticker = setInterval(() => ticks++, 0);
-			const atCompute: Array<{ stored: number; ticks: number }> = [];
+			let memorySlices = 0;
+			const refresh = spoke.refreshBucketDigestSlice;
+			spoke.refreshBucketDigestSlice = (table) => {
+				if (table === "semantic_memory") memorySlices++;
+				return refresh.call(transport, table);
+			};
+			const atCompute: Array<{ stored: number; ticks: number; memorySlices: number }> = [];
 			const real = spoke.computeLocalTableDigests.bind(transport);
 			spoke.computeLocalTableDigests = (tables, includeV1) => {
-				atCompute.push({ stored: storedBuckets(cluster.spokes[0].db), ticks });
+				atCompute.push({ stored: storedBuckets(spokeDb), ticks, memorySlices });
 				return real(tables, includeV1);
 			};
 			try {
 				const { result, frames } = await runBackfill();
 				expect(result).toMatchObject({ backfilled: 0, requested: 0, pulled: 0 });
+				expect(requests).toHaveLength(1);
+				expect(frames).toHaveLength(CONSISTENCY_TABLES.length);
 				expect(frames.every((frame) => frame.digest_match === true)).toBe(true);
 			} finally {
 				clearInterval(ticker);
 				spoke.computeLocalTableDigests = real;
+				spoke.refreshBucketDigestSlice = refresh;
 			}
 			expect(atCompute).toHaveLength(1);
+			// One initial slice plus at least three deferred slices on the same table.
+			expect(atCompute[0].memorySlices).toBeGreaterThanOrEqual(4);
 			// Every table was already warm when the request was built...
 			expect(atCompute[0].stored).toBe(TABLE_DIGEST_BUCKET_COUNT * CONSISTENCY_TABLES.length);
 			// ...and the warm-up let other timers run while it worked.
