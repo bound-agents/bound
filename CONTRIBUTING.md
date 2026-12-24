@@ -97,6 +97,17 @@ packages/
 - **Mock LLM**: implement `LLMBackend` (`setTextResponse()` / `setToolThenTextResponse()`, see `packages/agent` tests).
 - **Typecheck in tests**: package `tsconfig.json` files exclude `__tests__/`, so missing fields on test fixtures do not fail `bun run typecheck`. Match production shapes (`StreamChunk.done.usage`, etc.) explicitly.
 
+### Windows CI
+
+`Windows test setup` builds and uploads the native helpers. `Windows test probes` runs
+the lowbox oracle, PowerShell installer integration, and compiled query-worker probe once.
+The `Test (windows-2022 / …)` jobs run in parallel on separate runners. Each runs its packages
+serially and uploads a distinct `junit-test-results-windows-2022-<shard>` artifact.
+
+When adding a workspace package, assign it to exactly one Windows shard in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) and add it to the Linux/macOS test list.
+The Lint job rejects missing, unknown, and duplicate Windows assignments.
+
 ## Critical Invariants
 
 Read [docs/invariants.md](docs/invariants.md) before touching SQL, sync reducers, context assembly, tool persistence, or inference/tool relay. It holds the numbered invariants (`#1`–`#24`; `#18` reserved as retired) and the `dangerouslyExecuteRawWrite` audit table, grouped into five areas:

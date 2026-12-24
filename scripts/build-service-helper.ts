@@ -102,11 +102,15 @@ export function writeEmbeddedServiceModule(stagedExe: string | null, stageDir = 
 if (import.meta.main || import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
 	const optional = process.argv.includes("--optional");
 	try {
-		const output = compileServiceHelper();
+		const output =
+			process.platform === "win32" && process.env.BOUND_WINDOWS_CI_RUNTIME === "restore"
+				? join(ROOT, "dist", "bound-service.exe")
+				: compileServiceHelper();
+		if (output && !existsSync(output)) throw new Error(`Missing Windows service helper: ${output}`);
 		writeEmbeddedServiceModule(output);
 		if (output) console.log(`[build-service-helper] Built ${output} and staged it for embedding.`);
 	} catch (error) {
-		if (!optional) throw error;
+		if (!optional || process.env.BOUND_WINDOWS_CI_RUNTIME) throw error;
 		console.warn(
 			`[build-service-helper] ${error instanceof Error ? error.message : String(error)} - continuing without an embedded helper.`,
 		);

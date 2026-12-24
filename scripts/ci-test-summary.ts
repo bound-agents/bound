@@ -12,7 +12,7 @@
  * the "what/where" index and the fold is the "why".
  *
  * Run: bun run scripts/ci-test-summary.ts [test-results-dir]
- * Wired into: .github/workflows/ci.yml (Test job, after the unit-test step)
+ * Wired into: .github/workflows/ci.yml (Linux/macOS Test jobs and Windows test shards).
  */
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";

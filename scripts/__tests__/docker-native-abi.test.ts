@@ -128,7 +128,7 @@ describe("release Docker native ABI contract", () => {
 					cmd: [
 						"bash",
 						"-c",
-						`set -euo pipefail; log="${results}/core.log"; ${match[0]}; run_test_with_log "${results}/core.exit" bun test`,
+						`set -euo pipefail; log="${results}/core.log"; ${match[0]}; if run_test_with_log "${results}/core.exit" bun test; then exit 0; else exit "$?"; fi`,
 					],
 					env: {
 						...process.env,
@@ -148,7 +148,8 @@ describe("release Docker native ABI contract", () => {
 	});
 
 	test("prepares pinned native headers only on Linux and captures every package's complete test log", () => {
-		expect(ciWorkflow).toContain("os: [ubuntu-latest, macos-latest, windows-2022]");
+		expect(ciWorkflow).toContain("os: [ubuntu-latest, macos-latest]");
+		expect(ciWorkflow).toContain("runs-on: windows-2022");
 		expect(ciWorkflow).toContain("34018618564");
 		expect(ciWorkflow).toContain("node-gyp could not recognize VS2026");
 		expect(ciWorkflow).toContain("this is not ABI validation");

@@ -95,7 +95,12 @@ export function stageKotlinPrebuild(
 
 async function main(): Promise<void> {
 	const packageRoot = resolveKotlinPackageRoot();
+	// CI rebuilds the dependency links on each runner; transfer only the native addon.
+	const ciMode = process.platform === "win32" ? process.env.BOUND_WINDOWS_CI_RUNTIME : undefined;
+	const ciAddon = join(workspaceRoot, "dist", "ci-tree-sitter-kotlin.node");
 	if (!packageRoot) {
+		if (ciMode)
+			throw new Error("[build-tree-sitter-kotlin] Windows CI requires tree-sitter-kotlin");
 		// A linked-but-empty skeleton (#447) also fails resolution; name the
 		// poisoned cache entry instead of silently skipping the build.
 		const skeleton = describeSkeletonPackage("tree-sitter-kotlin", [
@@ -107,12 +112,23 @@ async function main(): Promise<void> {
 		console.log("[build-tree-sitter-kotlin] tree-sitter-kotlin not resolvable; skipping");
 		return;
 	}
-	if (hasBuiltAddon(packageRoot)) {
-		console.log(`[build-tree-sitter-kotlin] addon already built at ${packageRoot}; skipping`);
-		console.log(`[build-tree-sitter-kotlin] prebuild: ${stageKotlinPrebuild(packageRoot)}`);
+	if (ciMode === "restore") {
+		const destination = kotlinPrebuildPath(packageRoot, process.platform, process.arch);
+		mkdirSync(dirname(destination), { recursive: true });
+		copyFileSync(ciAddon, destination);
 		return;
 	}
+	if (!hasBuiltAddon(packageRoot)) await buildAddon(packageRoot);
+	const prebuild = stageKotlinPrebuild(packageRoot);
+	if (!prebuild) throw new Error("[build-tree-sitter-kotlin] missing Kotlin prebuild");
+	if (ciMode === "build") {
+		mkdirSync(dirname(ciAddon), { recursive: true });
+		copyFileSync(prebuild, ciAddon);
+	}
+	console.log(`[build-tree-sitter-kotlin] prebuild: ${prebuild}`);
+}
 
+async function buildAddon(packageRoot: string): Promise<void> {
 	// node-gyp-build's bin builds from source when no prebuild/build is present.
 	// Resolve it from the kotlin package so we use kotlin's own node-gyp-build.
 	const requireFromKotlin = createRequire(join(packageRoot, "package.json"));
@@ -138,9 +154,6 @@ async function main(): Promise<void> {
 	if (code !== 0) throw new Error(`[build-tree-sitter-kotlin] node-gyp-build exited ${code}`);
 	if (!hasBuiltAddon(packageRoot))
 		throw new Error("[build-tree-sitter-kotlin] build produced no build/Release/*.node");
-	console.log(
-		`[build-tree-sitter-kotlin] native addon built; prebuild: ${stageKotlinPrebuild(packageRoot)}`,
-	);
 }
 
 interface RetryOptions {

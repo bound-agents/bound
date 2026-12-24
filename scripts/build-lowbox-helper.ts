@@ -217,7 +217,11 @@ export function writeEmbeddedLowboxModule(
 }
 
 function buildLowboxHelper(): void {
-	const output = compileLowboxHelper();
+	const output =
+		process.platform === "win32" && process.env.BOUND_WINDOWS_CI_RUNTIME === "restore"
+			? join(import.meta.dir, "..", "dist", "bound-lowbox.exe")
+			: compileLowboxHelper();
+	if (output && !existsSync(output)) throw new Error(`Missing lowbox helper: ${output}`);
 
 	// Regenerate the embedded importer on every platform so a stale staged
 	// helper from a previous Windows checkout can't leak into a build.
@@ -240,7 +244,7 @@ if (import.meta.main || import.meta.url === pathToFileURL(process.argv[1] ?? "")
 		// Optional mode (postinstall): a host without a C++ toolchain still
 		// installs cleanly with a null importer Ã¢ÂÂ the compiled binary falls back
 		// to sibling/env resolution or the onUnavailable posture.
-		if (!optional) throw error;
+		if (!optional || process.env.BOUND_WINDOWS_CI_RUNTIME) throw error;
 		console.warn(
 			`[build-lowbox-helper] ${error instanceof Error ? error.message : String(error)} Ã¢ÂÂ continuing without an embedded helper.`,
 		);

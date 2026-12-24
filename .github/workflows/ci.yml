@@ -98,6 +98,9 @@ jobs:
       - name: Knip dead-code gate
         run: bun run knip
 
+      - name: Validate Windows shard assignments
+        run: bun test ./scripts/__tests__/ci-lowbox-helper-env.test.ts
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest
@@ -178,10 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run 34018618564 failed during tree-sitter-kotlin installation because
-        # node-gyp could not recognize VS2026 on windows-latest. Keep the known
-        # compatible image until node-gyp supports it; this is not ABI validation.
-        os: [ubuntu-latest, macos-latest, windows-2022]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -240,33 +240,7 @@ jobs:
           go-version: "1.24.x"
           cache: false
 
-      - name: Build Windows AppContainer lowbox helper
-        if: ${{ runner.os == 'Windows' }}
-        shell: bash
-        run: bun run scripts/build-lowbox-helper.ts
-
-      - name: Build Windows SCM service host
-        if: ${{ runner.os == 'Windows' }}
-        shell: bash
-        run: bun run scripts/build-service-helper.ts
-
-      - name: Mandatory Windows AppContainer lowbox oracle
-        if: ${{ runner.os == 'Windows' }}
-        shell: bash
-        env:
-          BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe
-        run: bun test packages/less/src/__tests__/windows-lowbox-oracle.test.ts --timeout 30000
-
-      - name: Windows installer integration (PowerShell 5.1)
-        if: ${{ runner.os == 'Windows' }}
-        shell: powershell
-        run: .\scripts\__tests__\windows-installer.test.ps1
-
-      # #713: the query tool runs read-only SQL on a Worker whose entry must be
-      # bundled into the compiled binary. Compile the probe with the worker as an
-      # extra entrypoint (as dist/bound is) and run it from an empty dir with a
-      # bare environment: read, read-only enforcement, timer latency during a
-      # long scan, and replacement of an over-budget worker.
+      # #713: compile the probe with the worker as an extra entrypoint, as in dist/bound.
       - name: Smoke-test compiled query worker
         shell: bash
         run: |
@@ -274,36 +248,17 @@ jobs:
           bun run scripts/build-query-worker-probe.ts
           probe_dir="$(mktemp -d)"
           cd "$probe_dir"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/query-worker-probe.exe"
-          else
-            env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/query-worker-probe"
-          fi
+          env -i HOME="$HOME" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin "$GITHUB_WORKSPACE/dist/query-worker-probe"
 
       - name: Unit tests
-        # Step-level (not job-level) timeout: a wedged test fails THIS step
-        # without cancelling the job, so the summary + upload steps below
-        # (gated on !cancelled()) still run and surface partial diagnostics.
-        # Windows runs package files serially to avoid worker contention; give
-        # that lane 30 minutes while keeping the other lanes at 20. GitHub's
-        # expression resolves to a number for timeout-minutes.
-        timeout-minutes: ${{ runner.os == 'Windows' && 30 || 20 }}
+        # Keep diagnostics running if the test step fails or times out.
+        timeout-minutes: 20
         shell: bash
         env:
-          BOUND_LOWBOX_HELPER: ${{ runner.os == 'Windows' && format('{0}\\dist\\bound-lowbox.exe', github.workspace) || '' }}
-        run: |
-          # bun test --recursive silently skips 5 packages on Linux due to a
-          # workspace test-discovery bug. Run each package explicitly instead.
-          # --reporter=junit writes a machine-parseable result file per package
-          # (the console reporter still prints the assertion diff to stderr, so
-          # the per-package log group keeps the "why").
-          #
-          # We also write a per-package "<pkg>.exit" sidecar with that package's
-          # process exit code. The summary step reconciles it against the JUnit
-          # failure count: a package that exits nonzero with zero recorded test
-          # failures is a process-level failure (crash / unhandled rejection /
-          # teardown error like Windows EBUSY) that a pure-JUnit summary would
-          # render as "all green". The sidecar is what makes that case visible.
+          TEST_PACKAGES: shared core sync sandbox llm loop agent platforms web client cli less scripts docs
+        run: &run-unit-tests |
+          # Explicit package paths avoid Bun's recursive workspace discovery bug.
+          # Keep per-package JUnit, logs and exit codes for the summary.
           mkdir -p test-results
           # Per-test default ceiling. Bun's own default is 5s, which tripped
           # intermittently on GitHub's ~2-core, I/O-slow runners — a different
@@ -324,36 +279,22 @@ jobs:
           TEST_TIMEOUT=15000
           if [ "$RUNNER_OS" = "Windows" ]; then TEST_TIMEOUT=30000; fi
           exit_code=0
-          for pkg in shared core sync sandbox llm loop agent platforms web client cli less scripts; do
-            # `scripts` is the repo-level scripts/ suite, not a package. bunfig's
-            # [test] root is `packages`, so a bare `scripts` filter only matches
-            # packages/*/scripts; the ./ prefix makes it a path outside the root.
+          for pkg in $TEST_PACKAGES; do
+            # Use paths, not bare filters, including ./scripts outside bunfig's test root.
             test_path="packages/$pkg"
             if [ "$pkg" = "scripts" ]; then test_path="./scripts"; fi
             echo "::group::$test_path"
-            pkg_code=0
-            # --parallel spreads a package's test FILES across worker processes
-            # (default: core count). The loop is sequential across 11 packages,
-            # which on a ~2-core Windows runner walked the whole step up to
-            # GitHub's 20-minute ceiling and killed it mid-`agent` — nothing after
-            # `llm` ran at all. Measured locally on packages/agent, the heaviest
-            # of the eleven: 67.1s sequential -> 23.4s parallel, same 2472 pass /
-            # 0 fail, JUnit output unaffected. On Windows the step dropped from
-            # 20m07s (capped) to 11m46s (completed).
-            #
-            # macOS packages/agent and every Windows package run serially.
-            # Isolated workers made macOS agent exit nonzero on a different
-            # timing-sensitive set each run, while on Windows they caused worker
-            # crashes, DB-closed errors, many arbitrary 30s test timeouts, and a
-            # 20-minute step overrun. The worker setup improved nominal throughput
-            # but destroyed per-test latency on the constrained runners.
+            # Windows parallelism is between runners, not between test files.
+            # In-process timing on Windows and macOS agent regressed with worker contention.
             PARALLEL_ARG=--parallel
             if [ "$RUNNER_OS" = "Windows" ] || { [ "$RUNNER_OS" = "macOS" ] && [ "$pkg" = "agent" ]; }; then PARALLEL_ARG=; fi
-            #
-            # The Windows lowbox oracle is excluded here because the dedicated
-            # step above already runs it, serially and with its own timeout. On
-            # Linux/macOS all 8 cases are win32-gated skips, so excluding it
-            # everywhere costs no coverage.
+            TEST_EXTRA_ARG=
+            # Docs has no unit tests today. Run any added later without requiring
+            # a test file in this workspace; all other suites must find tests.
+            if [ "$pkg" = "docs" ]; then TEST_EXTRA_ARG=--pass-with-no-tests; fi
+
+            # The dedicated Windows step runs the lowbox oracle. Its cases are
+            # win32-gated, so the unchanged exclusion on Linux/macOS loses no coverage.
             log="test-results/$pkg.log"
             # `tee` keeps output live and retains the complete package log. Snapshot
             # every pipeline status before another command can overwrite PIPESTATUS:
@@ -361,24 +302,23 @@ jobs:
             run_test_with_log() {
               local exit_sidecar="$1"
               shift
-              set +e
               "$@" 2>&1 | tee "$log"
               local -a pipeline_status=("${PIPESTATUS[@]}")
-              set -e
               printf '%s\n' "${pipeline_status[0]}" > "$exit_sidecar"
               if [ "${pipeline_status[0]}" -ne 0 ]; then return "${pipeline_status[0]}"; fi
               return "${pipeline_status[1]}"
             }
-            set +e
-            run_test_with_log "test-results/$pkg.exit" bun test "$test_path" $PARALLEL_ARG --timeout "$TEST_TIMEOUT" --path-ignore-patterns='**/windows-lowbox-oracle.test.ts' --reporter=junit --reporter-outfile="test-results/$pkg.xml"
-            pkg_code=$?
-            set -e
-            if [ "$pkg_code" -ne 0 ]; then exit_code=$pkg_code; fi
+            if run_test_with_log "test-results/$pkg.exit" bun test "$test_path" $PARALLEL_ARG $TEST_EXTRA_ARG --timeout "$TEST_TIMEOUT" --path-ignore-patterns='**/windows-lowbox-oracle.test.ts' --reporter=junit --reporter-outfile="test-results/$pkg.xml"; then
+              :
+            else
+              exit_code=$?
+            fi
             echo "::endgroup::"
           done
           exit $exit_code
 
-      - name: Test summary
+      - &test-summary
+        name: Test summary
         if: ${{ !cancelled() }}
         # Renders the per-package JUnit into the job summary (queryable table +
         # failing-test index with file:line) and emits one ::error annotation
@@ -400,6 +340,134 @@ jobs:
           name: junit-test-results-${{ matrix.os }}
           # Whole dir: the *.xml JUnit plus the *.exit sidecars, so a
           # process-level failure is reconstructable offline from the artifact.
+          path: test-results/
+          if-no-files-found: ignore
+
+  windows-test-setup:
+    name: Windows test setup
+    # node-gyp could not recognize VS2026 on windows-latest (run 34018618564).
+    # Keep the compatible image; this is not ABI validation.
+    runs-on: windows-2022
+    env:
+      BOUND_WINDOWS_CI_RUNTIME: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - &windows-test-bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - &windows-test-cache
+        uses: actions/cache/restore@v4
+        id: windows-test-cache
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - &windows-test-install
+        name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Save dependency cache before fan-out
+        if: ${{ steps.windows-test-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.windows-test-cache.outputs.cache-primary-key }}
+
+      - name: Upload Windows test runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-runtime
+          path: |
+            dist/bound-lowbox.exe
+            dist/bound-service.exe
+            dist/ci-tree-sitter-kotlin.node
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-test-probes:
+    name: Windows test probes
+    runs-on: windows-2022
+    needs: windows-test-setup
+    env:
+      BOUND_WINDOWS_CI_RUNTIME: restore
+    steps:
+      - uses: actions/checkout@v4
+      - *windows-test-bun
+      - *windows-test-cache
+
+      - &windows-test-download
+        name: Download Windows test runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-test-runtime
+          path: dist
+
+      - *windows-test-install
+
+      - name: Mandatory Windows AppContainer lowbox oracle
+        shell: bash
+        env:
+          BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe
+        run: bun test packages/less/src/__tests__/windows-lowbox-oracle.test.ts --timeout 30000
+
+      - name: Windows installer integration (PowerShell 5.1)
+        shell: powershell
+        run: .\scripts\__tests__\windows-installer.test.ps1
+
+      - name: Smoke-test compiled query worker on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run scripts/build-query-worker-probe.ts
+          probe_dir="$(mktemp -d)"
+          cd "$probe_dir"
+          env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" PATH="/c/Windows/System32" "$GITHUB_WORKSPACE/dist/query-worker-probe.exe"
+
+  windows-test:
+    name: Test (windows-2022 / ${{ matrix.shard }})
+    runs-on: windows-2022
+    needs: windows-test-setup
+    strategy:
+      fail-fast: false
+      matrix:
+        # Balanced against the job logs from runs 51445168895 and 51268001370.
+        # The Lint job checks this matrix against the workspace on every run.
+        include:
+          - shard: agent-web
+            packages: shared agent web
+          - shard: sync-less
+            packages: sync less
+          - shard: remaining
+            packages: core sandbox llm loop platforms client cli scripts docs
+    env:
+      BOUND_WINDOWS_CI_RUNTIME: restore
+      BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe
+      TEST_PACKAGES: ${{ matrix.packages }}
+    steps:
+      - uses: actions/checkout@v4
+      - *windows-test-bun
+      - *windows-test-cache
+      - *windows-test-download
+
+      - *windows-test-install
+
+      - name: Unit tests
+        # Preserve the Windows step ceiling and serial execution within each package.
+        timeout-minutes: 30
+        shell: bash
+        run: *run-unit-tests
+
+      - *test-summary
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-test-results-windows-2022-${{ matrix.shard }}
           path: test-results/
           if-no-files-found: ignore
 
