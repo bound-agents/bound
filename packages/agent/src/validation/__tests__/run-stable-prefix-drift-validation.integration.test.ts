@@ -5,6 +5,7 @@ import { STABLE_PREFIX_DRIFT_VERSION } from "../../stable-prefix/hash";
 import {
 	runStablePrefixDriftValidation,
 	shouldRunStablePrefixDriftValidation,
+	stablePrefixDriftSteps,
 } from "../run-stable-prefix-drift-validation";
 
 const SITE_ID = "test-site";
@@ -92,6 +93,24 @@ describe("runStablePrefixDriftValidation (integration)", () => {
 		expect(report.pairsExamined).toBe(1);
 		expect(report.composeDriftCount).toBe(0);
 		expect(report.collectDriftCount).toBe(0);
+	});
+
+	it("keeps consecutive pairs across pages including equal timestamps", () => {
+		const at = new Date(NOW - 60_000).toISOString();
+		for (let i = 0; i < 257; i++) {
+			insertColdTurn(db, `turn-${i}`, "thread-A", at, i < 256 ? "old" : "new", "fp");
+		}
+		const steps = stablePrefixDriftSteps(db, SITE_ID, NOW);
+		expect(steps.next().done).toBe(false);
+		expect(steps.next().done).toBe(false);
+		const end = steps.next();
+		expect(end.done).toBe(true);
+		if (end.done) {
+			expect(end.value.pairsExamined).toBe(256);
+			expect(end.value.leaks).toMatchObject([
+				{ prev_turn_id: "turn-255", curr_turn_id: "turn-256" },
+			]);
+		}
 	});
 
 	it("flags compose drift when output differs but input fingerprint matches", () => {
@@ -328,6 +347,36 @@ describe("runStablePrefixDriftValidation (integration)", () => {
 			reason: "incomplete-history",
 			curr_turn_id: "turn-2",
 		});
+	});
+
+	it("does not infer a collect leak after exhausting the sibling evidence budget", () => {
+		const before = new Date(NOW - 40 * 60 * 1000).toISOString();
+		const from = new Date(NOW - 30 * 60 * 1000).toISOString();
+		const to = new Date(NOW - 25 * 60 * 1000).toISOString();
+		insertColdTurn(db, "turn-1", "thread-A", from, "hash-old", "fp-old");
+		insertColdTurn(db, "turn-2", "thread-A", to, "hash-new", "fp-new");
+		for (let i = 0; i < 257; i++) {
+			const sibling = `sibling-${i}`;
+			insertChangeLog(db, "threads", before, sibling, { summary: "unchanged" });
+			insertChangeLog(db, "threads", new Date(Date.parse(from) + i + 1).toISOString(), sibling, {
+				summary: "unchanged",
+			});
+		}
+		insertChangeLog(db, "threads", before, "later-sibling", { summary: "old" });
+		insertChangeLog(
+			db,
+			"threads",
+			new Date(Date.parse(from) + 258).toISOString(),
+			"later-sibling",
+			{
+				summary: "new",
+			},
+		);
+
+		const report = runStablePrefixDriftValidation(db, SITE_ID, NOW);
+		expect(report.pairsExamined).toBe(1);
+		expect(report.collectDriftCount).toBe(0);
+		expect(report.unknown[0]?.reason).toBe("incomplete-history");
 	});
 
 	it("#304: a proven sibling summary change still covers alongside an unprovable sibling", () => {

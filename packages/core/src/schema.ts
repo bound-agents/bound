@@ -555,6 +555,23 @@ export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql:
 		table: "messages",
 		sql: `CREATE INDEX IF NOT EXISTS idx_messages_mcp_shell_calls ON messages(created_at) WHERE role = 'tool_result' AND deleted = 0 AND instr(metadata, '"mcp_calls"') > 0`,
 	},
+	{
+		// Outbox audit, relay confirmation and drift predecessor probes must not
+		// scan the retained log once per message or candidate row.
+		name: "idx_change_log_entity_hlc",
+		table: "change_log",
+		sql: "CREATE INDEX IF NOT EXISTS idx_change_log_entity_hlc ON change_log(table_name, row_id, hlc)",
+	},
+	{
+		name: "idx_change_log_timestamp",
+		table: "change_log",
+		sql: "CREATE INDEX IF NOT EXISTS idx_change_log_timestamp ON change_log(timestamp)",
+	},
+	{
+		name: "idx_change_log_table_timestamp",
+		table: "change_log",
+		sql: "CREATE INDEX IF NOT EXISTS idx_change_log_table_timestamp ON change_log(table_name, timestamp)",
+	},
 ];
 
 /** Row count (by `max(rowid)`) at or above which a missing deferred index is built after boot. */

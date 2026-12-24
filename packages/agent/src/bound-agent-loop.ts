@@ -158,6 +158,7 @@ import {
 } from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
+import { logSlowStep } from "./slow-step";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
 const RELAY_WAIT_CANCELLED: RelayWaitResult = {
@@ -1068,6 +1069,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// is <= the confirmed watermark for EVERY candidate target host — the
 			// conservative gate guarantees the consumer holds the row whichever host
 			// the relay stream lands on (R-UD6).
+			const log = (step: string, startedAt: number) =>
+				logSlowStep(this.ctx.logger, "RELAY_STREAM: slow enqueue step", step, startedAt, {
+					threadId: this.config.threadId,
+					taskId: this.config.taskId,
+				});
+			let startedAt = performance.now();
 			const candidateWatermarks = resolution.hosts.map((h) =>
 				getConfirmedSyncWatermark(this.ctx.db, h.site_id),
 			);
@@ -1076,12 +1083,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					? // biome-ignore lint/complexity/useMathMinMax: HLC watermarks are strings
 						candidateWatermarks.reduce((min, w) => (w < min ? w : min))
 					: HLC_ZERO;
+			log("confirmed-watermarks", startedAt);
+			startedAt = performance.now();
 			const rowIds = listLiveMessageProjectionByThreadNewestFirst(
 				this.ctx.db,
 				this.config.threadId,
 				100_000,
 			).map((m) => m.id);
+			log("message-projection", startedAt);
+			startedAt = performance.now();
 			const latestHlcByRow = getLatestChangeLogHlcForRows(this.ctx.db, rowIds);
+			log("latest-message-hlcs", startedAt);
+			startedAt = performance.now();
 			const segments = segmentAssembledMessages({
 				db: this.ctx.db,
 				threadId: this.config.threadId,
@@ -1093,6 +1106,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					return hlc !== undefined && hlc <= minConfirmedWatermark;
 				},
 			});
+			log("segment-context", startedAt);
 
 			const inferencePayload: InferenceRequestPayload = {
 				threadId: this.config.threadId,

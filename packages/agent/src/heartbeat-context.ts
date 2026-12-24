@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { DEFERRED_INDEXES, listMissingDeferredIndexes } from "@bound/core";
 import type { Logger } from "@bound/shared";
 import { pruneResolvedAdvisories } from "./advisories";
 import {
@@ -7,37 +8,65 @@ import {
 	cleanupStaleFiles,
 } from "./cleanup-stale-files";
 import { buildDetectorSection } from "./heartbeat-detectors";
+import { logSlowStep } from "./slow-step";
 import {
-	runOutboxAuditValidation,
+	outboxAuditSteps,
 	shouldRunOutboxAuditValidation,
 } from "./validation/run-outbox-audit-validation";
 import { runR_VC9Validation, shouldRunR_VC9Validation } from "./validation/run-r-vc9-validation";
 import {
-	runStablePrefixDriftValidation,
 	shouldRunStablePrefixDriftValidation,
+	stablePrefixDriftSteps,
 } from "./validation/run-stable-prefix-drift-validation";
+import { drainValidationInBatches } from "./validation/validation-batches";
 
 const DEFAULT_INSTRUCTIONS =
 	"Review system state. If advisories need attention, address them. If tasks have failed, investigate. Otherwise, note what you observed.";
 
 /** Per-row outbox-audit violations logged per run; the rest are summarized. */
 const OUTBOX_AUDIT_LOG_SAMPLE_CAP = 10;
+const CHANGE_LOG_VALIDATION_INDEXES = new Set(
+	DEFERRED_INDEXES.filter(({ table }) => table === "change_log").map(({ name }) => name),
+);
 
 export function buildHeartbeatContext(
 	db: Database,
 	lastRunAt: string | null,
-	options?: { siteId?: string; logger?: Logger },
-): string {
+	options?: HeartbeatOptions,
+): Promise<string> {
+	return drainValidationInBatches(heartbeatSteps(db, lastRunAt, options));
+}
+
+type HeartbeatOptions = { siteId?: string; logger?: Logger; taskId?: string };
+
+function* heartbeatSteps(
+	db: Database,
+	lastRunAt: string | null,
+	options?: HeartbeatOptions,
+): Generator<void, string> {
+	const log = (step: string, startedAt: number) =>
+		logSlowStep(options?.logger, "[heartbeat] Slow setup step", step, startedAt, {
+			taskId: options?.taskId,
+		});
+	const timed = <T>(step: string, run: () => T): T => {
+		const startedAt = performance.now();
+		try {
+			return run();
+		} finally {
+			log(step, startedAt);
+		}
+	};
 	// Maintenance: prune stale resolved advisories
-	if (options?.siteId) {
-		const { pruned } = pruneResolvedAdvisories(db, options.siteId);
+	const siteId = options?.siteId;
+	if (siteId) {
+		const { pruned } = timed("prune-advisories", () => pruneResolvedAdvisories(db, siteId));
 		if (pruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${pruned} resolved advisories`);
 		}
 
 		// Cleanup: soft-delete stale ephemeral files (/tmp, .tool-results) older
 		// than 48h. Purely mechanical — no agent involvement needed.
-		const { pruned: filesPruned } = cleanupStaleFiles(db, options.siteId);
+		const { pruned: filesPruned } = timed("cleanup-files", () => cleanupStaleFiles(db, siteId));
 		if (filesPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${filesPruned} stale files`);
 		}
@@ -45,23 +74,27 @@ export function buildHeartbeatContext(
 		// Cleanup: drain legacy per-row outbox-audit findings from
 		// semantic_memory, 500 per heartbeat so the changelog burst stays
 		// bounded. The audit no longer writes them (#370).
-		const { pruned: auditPruned } = cleanupOutboxAuditEntries(db, options.siteId);
+		const { pruned: auditPruned } = timed("cleanup-legacy-audit", () =>
+			cleanupOutboxAuditEntries(db, siteId),
+		);
 		if (auditPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${auditPruned} legacy outbox-audit entries`);
 		}
 
 		// Cleanup: soft-delete live threads with zero messages older than 24h
 		// that nothing still references, 200 per heartbeat (#542).
-		const { pruned: threadsPruned } = cleanupEmptyThreads(db, options.siteId);
+		const { pruned: threadsPruned } = timed("cleanup-empty-threads", () =>
+			cleanupEmptyThreads(db, siteId),
+		);
 		if (threadsPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${threadsPruned} stale empty threads`);
 		}
 	}
 
 	// Run R-VC9 validation daily
-	if (options?.siteId && shouldRunR_VC9Validation(db, Date.now())) {
+	if (siteId && timed("memory-compliance-due", () => shouldRunR_VC9Validation(db, Date.now()))) {
 		try {
-			const report = runR_VC9Validation(db, options.siteId, Date.now());
+			const report = timed("memory-compliance", () => runR_VC9Validation(db, siteId, Date.now()));
 			if (report.rVc9NonCompliantCount > 0 || report.rVc9bNonCompliantCount > 0) {
 				options.logger?.info(
 					`[heartbeat] Memory compliance validation: ${report.rVc9NonCompliantCount} non-compliant entries, ${report.rVc9bNonCompliantCount} summary-gloss coverage issues detected`,
@@ -78,6 +111,25 @@ export function buildHeartbeatContext(
 		}
 	}
 
+	const nowMs = Date.now();
+	const auditDue =
+		siteId && timed("outbox-audit-due", () => shouldRunOutboxAuditValidation(db, nowMs));
+	const driftDue =
+		siteId &&
+		timed("stable-prefix-drift-due", () => shouldRunStablePrefixDriftValidation(db, nowMs));
+	// Check the schema, not the worker's lifecycle: a failed build can leave
+	// individual indexes missing until the next boot. Keep both cadence markers
+	// untouched so the next eligible heartbeat can run the checks.
+	const missingIndexes =
+		auditDue || driftDue
+			? listMissingDeferredIndexes(db).filter((name) => CHANGE_LOG_VALIDATION_INDEXES.has(name))
+			: [];
+	if (missingIndexes.length > 0) {
+		options?.logger?.info("[heartbeat] change_log validations skipped: required indexes missing", {
+			indexes: missingIndexes,
+		});
+	}
+
 	// Run outbox audit hourly. Surfaces synced-table rows whose
 	// modified_at has no matching change_log entry — a runtime
 	// detector for direct writes that bypass the
@@ -85,9 +137,10 @@ export function buildHeartbeatContext(
 	// `scripts/validate-outbox-invariant.ts` catches the common
 	// raw-SQL-string case at commit time; this catches dynamic
 	// constructions and library-introduced bypasses at runtime.
-	if (options?.siteId && shouldRunOutboxAuditValidation(db, Date.now())) {
+	if (siteId && auditDue && missingIndexes.length === 0) {
+		const startedAt = performance.now();
 		try {
-			const report = runOutboxAuditValidation(db, options.siteId, Date.now());
+			const report = yield* outboxAuditSteps(db, siteId, nowMs, log);
 			if (report.evidenceHorizon === null) {
 				options.logger?.info(
 					"[heartbeat] Outbox audit: no surviving change_log entries — audit skipped (evidence horizon empty)",
@@ -114,6 +167,8 @@ export function buildHeartbeatContext(
 			options.logger?.warn("[heartbeat] Outbox audit validation error (advisory, non-blocking)", {
 				error: String(validationError),
 			});
+		} finally {
+			log("outbox-audit-total", startedAt);
 		}
 	}
 
@@ -124,9 +179,10 @@ export function buildHeartbeatContext(
 	// the renderer declares as relevant having changed. See
 	// `validation/run-stable-prefix-drift-validation.ts` for the
 	// full diagnosis story (compose vs collect).
-	if (options?.siteId && shouldRunStablePrefixDriftValidation(db, Date.now())) {
+	if (siteId && driftDue && missingIndexes.length === 0) {
+		const startedAt = performance.now();
 		try {
-			const report = runStablePrefixDriftValidation(db, options.siteId, Date.now());
+			const report = yield* stablePrefixDriftSteps(db, siteId, nowMs, log);
 			if (report.composeDriftCount > 0 || report.collectDriftCount > 0 || report.unknownCount > 0) {
 				// Unknown pairs (cross-host producers, pruned change_log history)
 				// are counted, not warned: they carry no leak evidence (#304).
@@ -158,14 +214,16 @@ export function buildHeartbeatContext(
 					error: String(validationError),
 				},
 			);
+		} finally {
+			log("stable-prefix-drift-total", startedAt);
 		}
 	}
 
-	const instructions = loadStandingInstructions(db);
-	const advisorySection = buildAdvisorySection(db, lastRunAt);
-	const taskSection = buildTaskSection(db, lastRunAt);
-	const threadSection = buildThreadSection(db, lastRunAt);
-	const detectorSection = buildDetectorSection(db);
+	const instructions = timed("standing-instructions", () => loadStandingInstructions(db));
+	const advisorySection = timed("advisory-section", () => buildAdvisorySection(db, lastRunAt));
+	const taskSection = timed("task-section", () => buildTaskSection(db, lastRunAt));
+	const threadSection = timed("thread-section", () => buildThreadSection(db, lastRunAt));
+	const detectorSection = timed("detectors", () => buildDetectorSection(db));
 
 	return `You are running a scheduled heartbeat check.
 

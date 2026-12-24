@@ -2,6 +2,7 @@ import Database from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import {
+	outboxAuditSteps,
 	runOutboxAuditValidation,
 	shouldRunOutboxAuditValidation,
 } from "../run-outbox-audit-validation";
@@ -221,6 +222,22 @@ describe("runOutboxAuditValidation (integration)", () => {
 		const horizon = report.evidenceHorizon;
 		expect(horizon).not.toBeNull();
 		expect(horizon !== null && horizon > ANCIENT).toBe(true);
+	});
+
+	it("yields across pages even when none of the visited rows qualify", () => {
+		seedHorizonAnchor(db);
+		const old = new Date(FIXED_NOW - 24 * 60 * 60 * 1000).toISOString();
+		db.run(
+			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 768)
+			INSERT INTO semantic_memory (id, key, value, created_at, modified_at)
+			SELECT 'old-' || i, 'old-' || i, 'v', ?, ? FROM n`,
+			[old, old],
+		);
+		const steps = outboxAuditSteps(db, SITE_ID, FIXED_NOW);
+		for (let batch = 0; batch < 4; batch++) expect(steps.next().done).toBe(false);
+		const end = steps.next();
+		expect(end.done).toBe(true);
+		if (end.done) expect(end.value.violations).toEqual([]);
 	});
 
 	it("cadence gate fires once per hour", () => {

@@ -25,6 +25,7 @@ import {
 	expect,
 	it,
 	setSystemTime,
+	spyOn,
 } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
@@ -311,6 +312,42 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		expect(note.content).toBe("peer quiescence note");
 		// Single wakeup row + the one pre-existing quiescence note.
 		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(2);
+	});
+
+	it("excludes the lease settle wait from scheduler preflight timing", async () => {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		insertThread(threadId);
+		insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt: new Date().toISOString() });
+		const ctx = makeCtx();
+		using warnings = spyOn(ctx.logger, "warn");
+		let monotonicMs = 0;
+		let waits = 0;
+		using _clock = spyOn(performance, "now").mockImplementation(() => monotonicMs);
+		const originalSetTimeout = globalThis.setTimeout;
+		using _timers = spyOn(globalThis, "setTimeout").mockImplementation(
+			(callback, delay, ...args) => {
+				if (delay !== 250) return originalSetTimeout(callback, delay, ...args);
+				return originalSetTimeout(() => {
+					waits++;
+					monotonicMs += 250;
+					callback(...args);
+				}, 0);
+			},
+		);
+		const configs: AgentLoopConfig[] = [];
+		const { stop } = new Scheduler(ctx, recordingFactory(configs), {
+			leaseVerifySettleMs: 250,
+		}).start(10);
+		try {
+			await waitFor(() => configs.length === 1 && taskRow(taskId).status === "pending");
+			expect(waits).toBe(1);
+			expect(warnings.mock.calls.some(([, fields]) => fields?.step === "scheduler-preflight")).toBe(
+				false,
+			);
+		} finally {
+			stop();
+		}
 	});
 
 	// The 2026-12-05T06:07Z incident (#445): the hub ran the 06:00 heartbeat

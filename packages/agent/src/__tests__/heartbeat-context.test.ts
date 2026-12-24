@@ -6,12 +6,20 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase, insertRow } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	buildDeferredIndexesOffThread,
+	createDatabase,
+	DEFERRED_INDEXES,
+	insertRow,
+} from "@bound/core";
+import type { Logger } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { buildHeartbeatContext } from "../heartbeat-context";
 
@@ -44,7 +52,7 @@ describe("buildHeartbeatContext", () => {
 	});
 
 	// AC2.1: Standing instructions loaded from _heartbeat_instructions memory key
-	it("loads standing instructions from semantic_memory key", () => {
+	it("loads standing instructions from semantic_memory key", async () => {
 		const customInstructions = "Check disk space and report.";
 		insertRow(
 			db,
@@ -61,20 +69,20 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, null);
+		const context = await buildHeartbeatContext(db, null);
 		expect(context).toContain("## Standing Instructions");
 		expect(context).toContain(customInstructions);
 	});
 
 	// AC2.2: Default prompt used when _heartbeat_instructions key is missing
-	it("uses default instructions when key is missing", () => {
-		const context = buildHeartbeatContext(db, null);
+	it("uses default instructions when key is missing", async () => {
+		const context = await buildHeartbeatContext(db, null);
 		expect(context).toContain("## Standing Instructions");
 		expect(context).toContain("Review system state");
 	});
 
 	// AC2.3: Pending advisory titles listed in context
-	it("lists pending advisories in context", () => {
+	it("lists pending advisories in context", async () => {
 		insertRow(
 			db,
 			"advisories",
@@ -119,14 +127,14 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, null);
+		const context = await buildHeartbeatContext(db, null);
 		expect(context).toContain("Pending (2):");
 		expect(context).toContain("High CPU Usage");
 		expect(context).toContain("Low Disk Space");
 	});
 
 	// AC2.4: Advisory status changes since last run shown (approved/dismissed/applied)
-	it("shows advisory status changes since last run", () => {
+	it("shows advisory status changes since last run", async () => {
 		const lastRunAt = new Date(Date.now() - 3600_000).toISOString(); // 1 hour ago
 		const now = new Date().toISOString();
 
@@ -152,14 +160,14 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, lastRunAt);
+		const context = await buildHeartbeatContext(db, lastRunAt);
 		expect(context).toContain("Since last check:");
 		expect(context).toContain("Issue Fixed");
 		expect(context).toContain("approved");
 	});
 
 	// AC2.5: Recent task completions with status and error snippets included
-	it("includes recent task completions with status and error snippets", () => {
+	it("includes recent task completions with status and error snippets", async () => {
 		const lastRunAt = new Date(Date.now() - 3600_000).toISOString();
 		const completedAt = new Date().toISOString();
 
@@ -239,7 +247,7 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, lastRunAt);
+		const context = await buildHeartbeatContext(db, lastRunAt);
 		expect(context).toContain("## Recent Tasks");
 		expect(context).toContain("[completed]");
 		expect(context).toContain("[failed]");
@@ -247,7 +255,7 @@ describe("buildHeartbeatContext", () => {
 	});
 
 	// AC2.6: Per-thread activity counts since last run included
-	it("includes per-thread activity counts since last run", () => {
+	it("includes per-thread activity counts since last run", async () => {
 		const lastRunAt = new Date(Date.now() - 3600_000).toISOString();
 		const now = new Date().toISOString();
 
@@ -295,22 +303,22 @@ describe("buildHeartbeatContext", () => {
 			);
 		}
 
-		const context = buildHeartbeatContext(db, lastRunAt);
+		const context = await buildHeartbeatContext(db, lastRunAt);
 		expect(context).toContain("## Thread Activity");
 		expect(context).toContain("Debug Session");
 		expect(context).toContain("3 new message(s)");
 	});
 
 	// AC2.7: Edge case - gracefully handle zero advisories/tasks/threads
-	it("gracefully handles empty database state", () => {
-		const context = buildHeartbeatContext(db, new Date().toISOString());
+	it("gracefully handles empty database state", async () => {
+		const context = await buildHeartbeatContext(db, new Date().toISOString());
 		expect(context).toContain("Pending (0): None");
 		expect(context).toContain("No recent task completions.");
 		expect(context).toContain("No thread activity since last check.");
 	});
 
 	// Additional: Soft-deleted advisory not included in pending count
-	it("excludes soft-deleted advisories from pending count", () => {
+	it("excludes soft-deleted advisories from pending count", async () => {
 		insertRow(
 			db,
 			"advisories",
@@ -355,14 +363,14 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, null);
+		const context = await buildHeartbeatContext(db, null);
 		expect(context).toContain("Pending (1):");
 		expect(context).toContain("Active Advisory");
 		expect(context).not.toContain("Deleted Advisory");
 	});
 
 	// Additional: Error snippet truncation
-	it("truncates long error messages to 150 characters", () => {
+	it("truncates long error messages to 150 characters", async () => {
 		const lastRunAt = new Date(Date.now() - 3600_000).toISOString();
 		const now = new Date().toISOString();
 		const longError = "A".repeat(200); // 200 chars
@@ -405,13 +413,13 @@ describe("buildHeartbeatContext", () => {
 			siteId,
 		);
 
-		const context = buildHeartbeatContext(db, lastRunAt);
+		const context = await buildHeartbeatContext(db, lastRunAt);
 		const errorInContext = context.match(/Error: (.+?)(?:\n|-|$)/)?.[1] ?? "";
 		expect(errorInContext.length).toBeLessThanOrEqual(150);
 	});
 
 	// Additional: Thread activity cap at 10
-	it("caps thread activity display at 10 threads", () => {
+	it("caps thread activity display at 10 threads", async () => {
 		const lastRunAt = new Date(Date.now() - 3600_000).toISOString();
 
 		// Insert 15 threads with recent messages
@@ -459,14 +467,68 @@ describe("buildHeartbeatContext", () => {
 			);
 		}
 
-		const context = buildHeartbeatContext(db, lastRunAt);
+		const context = await buildHeartbeatContext(db, lastRunAt);
 		const threadMatches = context.match(/- Thread \d+:/g);
 		expect(threadMatches?.length ?? 0).toBeLessThanOrEqual(10);
 	});
 
 	// Additional: First run (null lastRunAt) shows appropriate messages
-	it("shows first run messages when lastRunAt is null", () => {
-		const context = buildHeartbeatContext(db, null);
+	it("shows first run messages when lastRunAt is null", async () => {
+		const context = await buildHeartbeatContext(db, null);
 		expect(context).toContain("First heartbeat run - no previous check to compare against.");
 	});
+
+	for (const index of DEFERRED_INDEXES.filter(({ table }) => table === "change_log")) {
+		it(`defers both change_log validations while ${index.name} is missing, including after a build failure`, async () => {
+			const path = join(tmpDir, `${index.name}.db`);
+			using validationDb = createDatabase(path);
+			applySchema(validationDb);
+			applyMetricsSchema(validationDb);
+			validationDb.run(`DROP INDEX ${index.name}`);
+			const logs: unknown[][] = [];
+			const logger = {
+				info: (...args: unknown[]) => logs.push(args),
+				warn: (...args: unknown[]) => logs.push(args),
+			} as unknown as Logger;
+			using queries = spyOn(validationDb, "query");
+			using prepares = spyOn(validationDb, "prepare");
+			const statements = () => [...queries.mock.calls, ...prepares.mock.calls].map(([sql]) => sql);
+			const auditQuery = /MIN\("?timestamp"?\).*FROM "?change_log"?/i;
+			const driftQuery = /SELECT MAX\(rowid\) AS n FROM turns/i;
+			const opts = { siteId, logger };
+			const markerCount = () =>
+				validationDb
+					.query<{ n: number }, []>(
+						`SELECT COUNT(*) AS n FROM semantic_memory
+					WHERE key IN ('_validation:outbox-audit-last-run', '_validation:stable-prefix-drift-last-run')`,
+					)
+					.get()?.n;
+
+			await buildHeartbeatContext(validationDb, null, opts);
+			const failed = buildDeferredIndexesOffThread(path, {
+				indexes: [{ name: index.name, sql: "CREATE INDEX broken_index ON missing_table (id)" }],
+			});
+			await expect(failed.done).rejects.toThrow(/no such table/);
+			const context = await buildHeartbeatContext(validationDb, null, opts);
+			expect(context).toContain("## Anomaly Detection");
+			expect(statements().some((sql) => auditQuery.test(sql) || driftQuery.test(sql))).toBe(false);
+			expect(markerCount()).toBe(0);
+			expect(logs.filter(([message]) => String(message).includes("validations skipped"))).toEqual([
+				[
+					"[heartbeat] change_log validations skipped: required indexes missing",
+					{ indexes: [index.name] },
+				],
+				[
+					"[heartbeat] change_log validations skipped: required indexes missing",
+					{ indexes: [index.name] },
+				],
+			]);
+
+			await buildDeferredIndexesOffThread(path, { indexes: [index] }).done;
+			await buildHeartbeatContext(validationDb, null, opts);
+			expect(statements().some((sql) => auditQuery.test(sql))).toBe(true);
+			expect(statements().some((sql) => driftQuery.test(sql))).toBe(true);
+			expect(markerCount()).toBe(2);
+		});
+	}
 });

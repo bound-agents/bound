@@ -18,7 +18,7 @@ function hasIndex(db: Database, name: string): boolean {
 	);
 }
 
-/** A database that looks large: one message row at the threshold rowid. */
+/** A database that looks large: one row at the threshold rowid in each indexed table. */
 function largeDbWithoutDeferredIndexes(): Database {
 	const db = new Database(":memory:");
 	applySchema(db);
@@ -28,16 +28,23 @@ function largeDbWithoutDeferredIndexes(): Database {
 		"INSERT INTO messages (rowid, id, thread_id, role, content, created_at, host_origin, deleted) VALUES (?, 'm1', 't1', 'user', 'hi', ?, 'h', 0)",
 		[DEFERRED_INDEX_ROW_THRESHOLD, now],
 	);
+	db.run(
+		"INSERT INTO change_log (rowid, hlc, table_name, row_id, site_id, timestamp, row_data) VALUES (?, 'hlc', 'messages', 'm1', 'site', ?, '{}')",
+		[DEFERRED_INDEX_ROW_THRESHOLD, now],
+	);
 	return db;
 }
 
 describe("deferred schema indexes (#620)", () => {
-	it("lists the deferrable message indexes", () => {
+	it("lists the deferrable performance indexes", () => {
 		expect(DEFERRED_INDEXES.map((i) => i.name)).toEqual([
 			"idx_messages_created_host",
 			"idx_messages_live_user_thread",
 			"idx_messages_mcp_tool_calls",
 			"idx_messages_mcp_shell_calls",
+			"idx_change_log_entity_hlc",
+			"idx_change_log_timestamp",
+			"idx_change_log_table_timestamp",
 		]);
 	});
 

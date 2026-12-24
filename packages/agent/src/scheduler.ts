@@ -50,6 +50,7 @@ import {
 	recordSchedulerExecutionDuration,
 } from "./operational-metrics";
 import { resolveRequestFallback } from "./resolve-request-fallback";
+import { logSlowStep } from "./slow-step";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
 	computeFiringKey,
@@ -965,6 +966,8 @@ interface SchedulerConfig {
 	clientToolResolver?: (threadId: string) => SchedulerClientToolResolution;
 	/** Override deferred retry backoff (default 5000ms). Useful for tests. */
 	retryBackoffMs?: number;
+	/** Override the sync settle delay before checking a firing's lease. */
+	leaseVerifySettleMs?: number;
 	/** Override base poll interval for getEffectivePollInterval (default 5000ms). Useful for tests. */
 	basePollIntervalMs?: number;
 }
@@ -1867,10 +1870,20 @@ export class Scheduler {
 			threadId: task.thread_id ?? null,
 			runCount: task.run_count ?? 0,
 		});
+		const dispatchStartedAt = performance.now();
 
 		// Create agent loop and run asynchronously
 		setImmediate(async () => {
 			const executionStartedAt = performance.now();
+			if (task.type === "heartbeat") {
+				logSlowStep(
+					this.ctx.logger,
+					"[heartbeat] Slow setup step",
+					"scheduler-dispatch",
+					dispatchStartedAt,
+					{ taskId: task.id },
+				);
+			}
 			let schedulerOutcome = "hard_failed";
 			let activeThreadId: string | undefined;
 			let rootSpan: import("@opentelemetry/api").Span | undefined;
@@ -1884,9 +1897,13 @@ export class Scheduler {
 			// has overwritten our claim with a peer's. This is defense-in-depth —
 			// the settle wait is heuristic (sync RTT-bound), not consensus. The
 			// proper fix is cluster-wide singleton coordination (tracked separately).
-			if (LEASE_VERIFY_SETTLE_MS > 0) {
-				await new Promise<void>((resolve) => setTimeout(resolve, LEASE_VERIFY_SETTLE_MS));
+			const leaseVerifySettleMs = this.config.leaseVerifySettleMs ?? LEASE_VERIFY_SETTLE_MS;
+			if (leaseVerifySettleMs > 0) {
+				await new Promise<void>((resolve) => setTimeout(resolve, leaseVerifySettleMs));
 			}
+			// Preflight starts after the deliberate sync wait; execution metrics
+			// still capture end-to-end task duration.
+			const preflightStartedAt = performance.now();
 			const verification = verifyLeaseStillHeld(this.ctx.db, task.id, this.ctx.siteId, leaseId);
 			if (!verification.held) {
 				this.ctx.logger.warn(
@@ -2040,6 +2057,40 @@ export class Scheduler {
 					}
 				}
 
+				let heartbeatContent: string | undefined;
+				if (task.type === "heartbeat") {
+					logSlowStep(
+						this.ctx.logger,
+						"[heartbeat] Slow setup step",
+						"scheduler-preflight",
+						preflightStartedAt,
+						{ taskId: task.id },
+					);
+					heartbeatContent = await buildHeartbeatContext(this.ctx.db, task.last_run_at, {
+						siteId: this.ctx.siteId,
+						logger: this.ctx.logger,
+						taskId: task.id,
+					});
+					const lease = verifyLeaseStillHeld(this.ctx.db, task.id, this.ctx.siteId, leaseId);
+					if (!lease.held) {
+						schedulerOutcome = "lease_lost";
+						return;
+					}
+					if (findThreadById(this.ctx.db, threadId)?.deleted === 1) {
+						parkTask(
+							this.ctx.db,
+							task,
+							this.ctx.logger,
+							`task ${task.id} is bound to a thread deleted during heartbeat setup; cancel this task and schedule a replacement on a live thread.`,
+							this.ctx.siteId,
+							leaseId,
+							"associated thread deleted",
+						);
+						schedulerOutcome = "parked_deleted_thread";
+						return;
+					}
+				}
+
 				// Deliver the task payload as ONE developer-role <task-wakeup> row (#51)
 				// carrying the run identity. No forged tool call: the old
 				// tool_call(retrieve_task) -> tool_result triplet taught models to emit
@@ -2151,11 +2202,8 @@ export class Scheduler {
 					};
 				} else {
 					let taskContent: string;
-					if (task.type === "heartbeat") {
-						taskContent = buildHeartbeatContext(this.ctx.db, task.last_run_at, {
-							siteId: this.ctx.siteId,
-							logger: this.ctx.logger,
-						});
+					if (heartbeatContent !== undefined) {
+						taskContent = heartbeatContent;
 					} else if (task.type === "consolidation") {
 						taskContent = buildConsolidationContext(this.ctx.db);
 					} else {

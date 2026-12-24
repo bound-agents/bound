@@ -59,7 +59,7 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 		const { buildHeartbeatContext } = await import("../heartbeat-context");
 		const logs: CapturedLog[] = [];
 		// Fresh DB: no last-run markers, so all three validation gates fire.
-		const out = buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		const out = await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
 		expect(out).toContain("scheduled heartbeat check");
 		// The validation sweeps wrote their last-run markers.
 		const markers = db
@@ -101,7 +101,7 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 			SITE,
 		);
 		const logs: CapturedLog[] = [];
-		buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
 		// Either it logged a prune or there was nothing old enough; assert the call
 		// is stable and, when a prune happened, it was logged at info.
 		const prunedLogs = logs.filter((l) => l.msg.includes("Pruned"));
@@ -135,7 +135,7 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 			SITE,
 		);
 		const logs: CapturedLog[] = [];
-		buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
 		const row = db.prepare("SELECT deleted FROM threads WHERE id = 'stale-empty'").get() as {
 			deleted: number;
 		} | null;
@@ -149,13 +149,13 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 		const { buildHeartbeatContext } = await import("../heartbeat-context");
 		const logs: CapturedLog[] = [];
 		// First run writes the markers.
-		buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
 		const firstMarker = db
 			.prepare("SELECT value FROM semantic_memory WHERE key = '_validation:r-vc9-last-run'")
 			.get() as { value: string } | null;
 		expect(firstMarker).not.toBeNull();
 		// Second run within the window: the gate should not re-run (marker unchanged).
-		buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
 		const secondMarker = db
 			.prepare("SELECT value FROM semantic_memory WHERE key = '_validation:r-vc9-last-run'")
 			.get() as { value: string } | null;
@@ -205,7 +205,7 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 			},
 			SITE,
 		);
-		const out = buildHeartbeatContext(db, lastRun, { siteId: SITE });
+		const out = await buildHeartbeatContext(db, lastRun, { siteId: SITE });
 		// Raw string used as the task name, and the error snippet is present.
 		expect(out).toContain("not-json{");
 		expect(out).toContain("Error: boom error");
@@ -259,7 +259,7 @@ describe("buildHeartbeatContext outbox-audit reporting (#370)", () => {
 		);
 
 		const logs: CapturedRecord[] = [];
-		buildHeartbeatContext(db, null, { siteId: SITE, logger: recordingLogger(logs) });
+		await buildHeartbeatContext(db, null, { siteId: SITE, logger: recordingLogger(logs) });
 
 		const violationLogs = logs.filter((l) => l.msg === "[heartbeat] Outbox audit violation");
 		expect(violationLogs).toHaveLength(10);

@@ -56,6 +56,7 @@ import {
 import { splitInferenceRequest } from "./inference-request-parts";
 import { type EligibleHost, relayHostRouteKey, routeRelayRequest } from "./relay-router";
 import { fromEventBus } from "./rx-utils";
+import { logSlowStep } from "./slow-step";
 import type { TopologyRole } from "./topology";
 
 export interface RelayStreamDeps {
@@ -636,15 +637,22 @@ export function createRelayStream$(
 			targetSiteId: host.site_id,
 			routeKey: relayHostRouteKey(host),
 		};
+		const log = (step: string, startedAt: number) =>
+			logSlowStep(deps.logger, "RELAY_STREAM: slow enqueue step", step, startedAt, correlation);
+		let startedAt = performance.now();
 		const serializedPayload = JSON.stringify(payloadForHost(payload, host));
 		const traceContext = injectTraceContext();
 		const maxPayloadBytes = deps.maxPayloadBytes ?? 2 * 1024 * 1024;
 		const serializedBytes = new TextEncoder().encode(serializedPayload).byteLength;
+		log("serialize-payload", startedAt);
+		startedAt = performance.now();
 		const requestId = randomUUID();
 		const requestParts =
 			serializedBytes <= maxPayloadBytes
 				? null
 				: splitInferenceRequest(serializedPayload, requestId, maxPayloadBytes);
+		log("split-request", startedAt);
+		startedAt = performance.now();
 		// Multi-part inference REQUESTs (payload exceeds the transport ceiling)
 		// route each part through the router (part-scoped keys) for reassembly on
 		// the receiver. Stream chunks ride back by stream_id through the consumer
@@ -689,6 +697,7 @@ export function createRelayStream$(
 			if (routed.path === "error") throw new Error(routed.reason);
 			outboxEntry = { id: routed.id };
 		}
+		log("route-and-insert-spool", startedAt);
 		const logicalRequestId = requestParts ? requestId : outboxEntry.id;
 
 		deps.logger.info("RELAY_STREAM: request enqueued", {

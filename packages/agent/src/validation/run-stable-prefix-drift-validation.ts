@@ -59,6 +59,7 @@
 
 import type { Database } from "bun:sqlite";
 import { STABLE_PREFIX_DRIFT_VERSION } from "../stable-prefix";
+import { drainValidation } from "./validation-batches";
 import { isValidationDue, recordValidationRun } from "./validation-entries";
 
 const DRIFT_LAST_RUN_KEY = "_validation:stable-prefix-drift-last-run";
@@ -148,29 +149,39 @@ export function runStablePrefixDriftValidation(
 	siteId: string,
 	nowMs: number,
 ): StablePrefixDriftReport {
+	return drainValidation(stablePrefixDriftSteps(db, siteId, nowMs));
+}
+
+export function* stablePrefixDriftSteps(
+	db: Database,
+	siteId: string,
+	nowMs: number,
+	logStep?: (step: string, startedAt: number) => void,
+): Generator<void, StablePrefixDriftReport> {
+	let startedAt = performance.now();
 	// Record the run BEFORE scanning so an empty window still records a pass.
 	recordValidationRun(db, siteId, DRIFT_LAST_RUN_KEY, "validation:stable-prefix-drift", nowMs);
 
 	const cutoff = new Date(nowMs - LOOKBACK_HOURS * 60 * 60 * 1000).toISOString();
-	const rows = db
-		.prepare(
-			`SELECT
-				thread_id,
-				id,
-				created_at,
-				json_extract(context_debug, '$.stableSubsectionHash') AS hash,
-				json_extract(context_debug, '$.stablePrefixInputFingerprint') AS input_fp,
-				json_extract(context_debug, '$.stablePrefixDriftVersion') AS drift_version,
-				json_extract(context_debug, '$.stablePrefixRenderedAt') AS rendered_at,
-				host_origin
-			FROM turns
-			WHERE created_at >= ?
-				AND deleted = 0
-				AND json_extract(context_debug, '$.cachePath') = 'cold'
-				AND json_extract(context_debug, '$.stableSubsectionHash') IS NOT NULL
-			ORDER BY thread_id ASC, created_at ASC`,
-		)
-		.all(cutoff) as ColdTurnRow[];
+	const endRowid =
+		db.query<{ n: number | null }, []>("SELECT MAX(rowid) AS n FROM turns").get()?.n ?? 0;
+	const projection = `SELECT rowid AS cursor, thread_id, id, created_at, host_origin,
+		CASE WHEN deleted = 0 AND json_extract(context_debug, '$.cachePath') = 'cold'
+			THEN json_extract(context_debug, '$.stableSubsectionHash') END AS hash,
+		json_extract(context_debug, '$.stablePrefixInputFingerprint') AS input_fp,
+		json_extract(context_debug, '$.stablePrefixDriftVersion') AS drift_version,
+		json_extract(context_debug, '$.stablePrefixRenderedAt') AS rendered_at
+		FROM turns INDEXED BY idx_turns_created_at`;
+	type TurnWithCursor = ColdTurnRow & { cursor: number };
+	// Separate equal timestamps from later timestamps so an index seek can
+	// advance past every row already visited, even when timestamps are tied.
+	const tied = db.prepare<TurnWithCursor, [string, number, number]>(
+		`${projection} WHERE created_at = ? AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 256`,
+	);
+	const later = db.prepare<TurnWithCursor, [string, number]>(
+		`${projection} WHERE created_at > ? AND rowid <= ? ORDER BY created_at, rowid LIMIT 256`,
+	);
+	logStep?.("stable-prefix-drift-setup", startedAt);
 
 	let pairsExamined = 0;
 	let composeDriftCount = 0;
@@ -192,75 +203,92 @@ export function runStablePrefixDriftValidation(
 		});
 	};
 
-	for (let i = 1; i < rows.length; i++) {
-		const prev = rows[i - 1];
-		const curr = rows[i];
-		// Only pair within the same thread.
-		if (prev.thread_id !== curr.thread_id) continue;
-		// Only compare records of the current renderer/fingerprint generation.
-		// Rows from another generation (including pre-#303 rows, which hashed
-		// the whole system prompt) measure a different scope, so any
-		// difference between them says nothing about a leak. The turn still
-		// acts as a pairing boundary: it is a cold rebuild between the two.
-		if (
-			prev.drift_version !== STABLE_PREFIX_DRIFT_VERSION ||
-			curr.drift_version !== STABLE_PREFIX_DRIFT_VERSION
-		) {
-			continue;
+	const lastByThread = new Map<string, ColdTurnRow>();
+	let afterTime = cutoff;
+	let afterRowid = Number.MIN_SAFE_INTEGER;
+	for (;;) {
+		startedAt = performance.now();
+		const rows = tied.all(afterTime, afterRowid, endRowid);
+		if (rows.length === 0) rows.push(...later.all(afterTime, endRowid));
+		const last = rows.at(-1);
+		if (!last) {
+			logStep?.("stable-prefix-drift-batch", startedAt);
+			break;
 		}
-
-		// Pair must fall within the cache TTL window. Across-TTL
-		// drift is expected (fresh cache write) and uninteresting.
-		const prevMs = Date.parse(prev.created_at);
-		const currMs = Date.parse(curr.created_at);
-		if (!Number.isFinite(prevMs) || !Number.isFinite(currMs)) continue;
-		if (currMs - prevMs > PAIR_WINDOW_MS) continue;
-
-		pairsExamined++;
-
-		if (curr.hash === prev.hash) continue; // No drift.
-
-		// Different producers render from different host-local inputs and
-		// different replicas; neither flavor can be attributed (#304).
-		if (prev.host_origin !== curr.host_origin) {
-			markUnknown("cross-host", curr, prev);
-			continue;
-		}
-
-		// Same input fingerprint, different output hash → compose leak.
-		if (curr.input_fp !== null && prev.input_fp !== null && curr.input_fp === prev.input_fp) {
-			composeDriftCount++;
-			leaks.push(buildLeak("compose", curr, prev));
-			continue;
-		}
-
-		// Different input fingerprint with no covering change_log row → collect leak.
-		// We check `change_log` for any row touching the stable-side
-		// data sources between the two turns. If no covering change
-		// is found, the input fingerprint shifted without a
-		// declared write — the collector is reading something it
-		// shouldn't.
-		if (curr.input_fp !== prev.input_fp) {
-			// The window spans the two fingerprints' collect instants, not the
-			// turns' times: a stable-subsection cache hit records the fingerprint
-			// taken when its bytes were rendered, up to one cache TTL before the
-			// turn, so a write between that render and the turn already moved
-			// the fingerprint the turn reports (#303).
-			const fromIso = renderedAt(prev);
-			const toIso = renderedAt(curr);
-			const coverage = changeLogTouchedStableSources(db, curr.thread_id, fromIso, toIso);
-			if (coverage === "covered") continue;
-			// An uncovered shift is only evidence of a collector leak when the
-			// local change_log provably still holds every row in the window, and
-			// every sibling `threads` write in it can be compared against that
-			// sibling's previous logged row.
-			if (coverage === "unprovable" || !changeLogRetainedSince(db, fromIso)) {
-				markUnknown("incomplete-history", curr, prev);
+		afterTime = last.created_at;
+		afterRowid = last.cursor;
+		for (const curr of rows) {
+			if (curr.hash === null) continue;
+			const prev = lastByThread.get(curr.thread_id);
+			lastByThread.set(curr.thread_id, curr);
+			if (!prev) continue;
+			// Only compare records of the current renderer/fingerprint generation.
+			// Rows from another generation (including pre-#303 rows, which hashed
+			// the whole system prompt) measure a different scope, so any
+			// difference between them says nothing about a leak. The turn still
+			// acts as a pairing boundary: it is a cold rebuild between the two.
+			if (
+				prev.drift_version !== STABLE_PREFIX_DRIFT_VERSION ||
+				curr.drift_version !== STABLE_PREFIX_DRIFT_VERSION
+			) {
 				continue;
 			}
-			collectDriftCount++;
-			leaks.push(buildLeak("collect", curr, prev));
+
+			// Pair must fall within the cache TTL window. Across-TTL
+			// drift is expected (fresh cache write) and uninteresting.
+			const prevMs = Date.parse(prev.created_at);
+			const currMs = Date.parse(curr.created_at);
+			if (!Number.isFinite(prevMs) || !Number.isFinite(currMs)) continue;
+			if (currMs - prevMs > PAIR_WINDOW_MS) continue;
+
+			pairsExamined++;
+
+			if (curr.hash === prev.hash) continue; // No drift.
+
+			// Different producers render from different host-local inputs and
+			// different replicas; neither flavor can be attributed (#304).
+			if (prev.host_origin !== curr.host_origin) {
+				markUnknown("cross-host", curr, prev);
+				continue;
+			}
+
+			// Same input fingerprint, different output hash → compose leak.
+			if (curr.input_fp !== null && prev.input_fp !== null && curr.input_fp === prev.input_fp) {
+				composeDriftCount++;
+				leaks.push(buildLeak("compose", curr, prev));
+				continue;
+			}
+
+			// Different input fingerprint with no covering change_log row → collect leak.
+			// We check `change_log` for any row touching the stable-side
+			// data sources between the two turns. If no covering change
+			// is found, the input fingerprint shifted without a
+			// declared write — the collector is reading something it
+			// shouldn't.
+			if (curr.input_fp !== prev.input_fp) {
+				// The window spans the two fingerprints' collect instants, not the
+				// turns' times: a stable-subsection cache hit records the fingerprint
+				// taken when its bytes were rendered, up to one cache TTL before the
+				// turn, so a write between that render and the turn already moved
+				// the fingerprint the turn reports (#303).
+				const fromIso = renderedAt(prev);
+				const toIso = renderedAt(curr);
+				const coverage = changeLogTouchedStableSources(db, curr.thread_id, fromIso, toIso);
+				if (coverage === "covered") continue;
+				// An uncovered shift is only evidence of a collector leak when the
+				// local change_log provably still holds every row in the window, and
+				// every sibling `threads` write in it can be compared against that
+				// sibling's previous logged row.
+				if (coverage === "unprovable" || !changeLogRetainedSince(db, fromIso)) {
+					markUnknown("incomplete-history", curr, prev);
+					continue;
+				}
+				collectDriftCount++;
+				leaks.push(buildLeak("collect", curr, prev));
+			}
 		}
+		logStep?.("stable-prefix-drift-batch", startedAt);
+		yield;
 	}
 
 	return {
@@ -390,31 +418,32 @@ function siblingSummaryCoverage(
 	const row = db
 		.prepare(
 			`SELECT
-				MAX(prev_hlc IS NOT NULL AND summary IS NOT prev_summary) AS changed,
-				MAX(prev_hlc IS NULL) AS orphaned
+				MAX(row_id != ?1 AND prev_hlc IS NOT NULL AND summary IS NOT prev_summary) AS changed,
+				MAX(row_id != ?1 AND prev_hlc IS NULL) AS orphaned,
+				COUNT(*) AS inspected
 			FROM (
-				SELECT
-					json_extract(c.row_data, '$.summary') AS summary,
-					p.hlc AS prev_hlc,
-					json_extract(p.row_data, '$.summary') AS prev_summary
-				FROM change_log c
+				SELECT json_extract(c.row_data, '$.summary') AS summary, p.hlc AS prev_hlc,
+					json_extract(p.row_data, '$.summary') AS prev_summary, c.row_id
+				FROM (
+					SELECT row_id, hlc, row_data FROM change_log
+					WHERE table_name = 'threads' AND timestamp > ?2 AND timestamp <= ?3
+					ORDER BY timestamp
+					LIMIT 257
+				) c
 				LEFT JOIN change_log p ON p.hlc = (
 					SELECT q.hlc FROM change_log q
-					WHERE q.table_name = 'threads'
-						AND q.row_id = c.row_id
-						AND q.hlc < c.hlc
-					ORDER BY q.hlc DESC
-					LIMIT 1
+					WHERE q.table_name = 'threads' AND q.row_id = c.row_id AND q.hlc < c.hlc
+					ORDER BY q.hlc DESC LIMIT 1
 				)
-				WHERE c.table_name = 'threads'
-					AND c.row_id != ?
-					AND c.timestamp > ?
-					AND c.timestamp <= ?
 			)`,
 		)
-		.get(threadId, fromIso, toIso) as { changed: number | null; orphaned: number | null } | null;
+		.get(threadId, fromIso, toIso) as {
+		changed: number | null;
+		orphaned: number | null;
+		inspected: number;
+	} | null;
 	if (row?.changed === 1) return "covered";
-	if (row?.orphaned === 1) return "unprovable";
+	if (row?.orphaned === 1 || row?.inspected === 257) return "unprovable";
 	return "uncovered";
 }
 

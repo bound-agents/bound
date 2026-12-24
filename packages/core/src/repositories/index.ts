@@ -63,6 +63,7 @@ export * from "./queries/memory-graph-overview";
 export * from "./queries/memory-summary-children";
 export * from "./queries/memory-with-source";
 export * from "./queries/model-reference-health";
+export * from "./queries/outbox-audit";
 export * from "./queries/prunable-empty-threads";
 export * from "./queries/recent-task-runs-with-host";
 export * from "./queries/recent-threads-with-messages";

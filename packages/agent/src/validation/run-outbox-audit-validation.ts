@@ -62,7 +62,13 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { getChangeLogHorizon, getPkColumn, SYNCED_TABLE_NAMES } from "@bound/core";
+import {
+	getChangeLogHorizon,
+	prepareOutboxAuditEvidence,
+	prepareOutboxAuditPages,
+	SYNCED_TABLE_NAMES,
+} from "@bound/core";
+import { drainValidation } from "./validation-batches";
 import { isValidationDue, recordValidationRun } from "./validation-entries";
 
 const VALIDATION_INTERVAL_MS = 60 * 60 * 1000;
@@ -75,8 +81,6 @@ const OUTBOX_AUDIT_LAST_RUN_KEY = "_validation:outbox-audit-last-run";
  * ahead of change_log replay).
  */
 const STABILITY_THRESHOLD_MS = 30 * 60 * 1000;
-
-const MODIFIED_AT_COLUMN = "modified_at";
 
 export interface OutboxAuditReport {
 	rowsExamined: number;
@@ -112,9 +116,20 @@ export function runOutboxAuditValidation(
 	siteId: string,
 	nowMs: number,
 ): OutboxAuditReport {
+	return drainValidation(outboxAuditSteps(db, siteId, nowMs));
+}
+
+export function* outboxAuditSteps(
+	db: Database,
+	siteId: string,
+	nowMs: number,
+	logStep?: (step: string, startedAt: number) => void,
+): Generator<void, OutboxAuditReport> {
+	let startedAt = performance.now();
 	const evidenceHorizon = getEvidenceHorizon(db);
 
 	updateLastRun(db, siteId, nowMs);
+	logStep?.("outbox-audit-setup", startedAt);
 
 	// No surviving change_log entries → the audit has no anchor
 	// and cannot distinguish bypass from pruned-but-legitimate. Skip
@@ -135,69 +150,37 @@ export function runOutboxAuditValidation(
 	const violations: OutboxAuditReport["violations"] = [];
 	let tablesScanned = 0;
 
+	const hasEntry = prepareOutboxAuditEvidence(db);
 	for (const table of SYNCED_TABLE_NAMES) {
-		// Some tables may not exist in older schemas; defensive try.
-		let rows: Array<{ row_id: string; modified_at: string }>;
-		try {
-			const pkCol = getPkColumn(table);
-			// Lower bound: the evidence horizon. Rows older than the
-			// earliest surviving change_log entry have ambiguous
-			// provenance and are skipped to avoid false positives on
-			// nodes with active changelog pruning.
-			//
-			// Upper bound: the stability cutoff. Rows newer than 30
-			// minutes are skipped to avoid false positives during
-			// snapshot seeding on new spokes.
-			//
-			// Provenance exemption: rows whose current image was written by
-			// the snapshot / row-pull apply path carry a matching
-			// `snapshot_applied_rows` marker and have no local change_log
-			// entry by design. `IS` compares NULL-safely.
-			rows = db
-				.prepare(
-					`SELECT ${pkCol} AS row_id, ${MODIFIED_AT_COLUMN} AS modified_at
-					FROM ${table}
-					WHERE ${MODIFIED_AT_COLUMN} >= ?
-						AND ${MODIFIED_AT_COLUMN} <= ?
-						AND NOT EXISTS (
-							SELECT 1 FROM snapshot_applied_rows s
-							WHERE s.table_name = ?
-								AND s.row_id = CAST(${table}.${pkCol} AS TEXT)
-								AND s.modified_at IS ${table}.${MODIFIED_AT_COLUMN}
-						)
-					LIMIT 1000`,
-				)
-				.all(evidenceHorizon, stabilityCutoff, table) as Array<{
-				row_id: string;
-				modified_at: string;
-			}>;
-		} catch {
-			continue;
-		}
+		const queries = prepareOutboxAuditPages(db, table);
+		if (!queries) continue;
 		tablesScanned++;
-		rowsExamined += rows.length;
-
-		for (const row of rows) {
-			// We don't constrain on `change_log.timestamp` vs the row's
-			// `modified_at` — the changelog's timestamp tracks
-			// wall-clock at write time (HLC source), not the row's
-			// reported `modified_at`. The mere existence of any
-			// change_log entry for `(table, row_id)` proves the row
-			// was reachable through the outbox helpers at some point.
-			// A row that bypasses the outbox entirely will produce
-			// zero entries.
-			const hasEntry = db
-				.prepare(
-					`SELECT 1 AS hit FROM change_log
-					WHERE table_name = ?
-						AND row_id = ?
-					LIMIT 1`,
-				)
-				.get(table, row.row_id) as { hit: number } | null;
-
-			if (hasEntry === null) {
-				violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
+		const { end, page, candidates } = queries;
+		if (end == null) continue;
+		let cursor = Number.MIN_SAFE_INTEGER;
+		let remaining = 1000;
+		while (cursor < end && remaining > 0) {
+			startedAt = performance.now();
+			const next = page(cursor, end)?.n;
+			if (next == null) break;
+			const rows = candidates(cursor, next, evidenceHorizon, stabilityCutoff, remaining);
+			cursor = next;
+			remaining -= rows.length;
+			rowsExamined += rows.length;
+			// Between batches pruning may have removed evidence. Never call a
+			// missing entry a violation against a stale lower bound.
+			const horizon = getEvidenceHorizon(db);
+			for (const row of rows) {
+				if (
+					horizon !== null &&
+					row.modified_at >= horizon &&
+					hasEntry(table, row.row_id) === null
+				) {
+					violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
+				}
 			}
+			logStep?.(`outbox-audit-batch:${table}`, startedAt);
+			yield;
 		}
 	}
 
