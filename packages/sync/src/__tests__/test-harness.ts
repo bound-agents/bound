@@ -1,8 +1,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -540,6 +539,8 @@ export async function createWsTestCluster(config: {
 	testRunId: string;
 	/** Optional per-node transport overrides (index 0 = hub, 1..N = spokes). */
 	transportOverrides?: Array<Partial<WsTransportConfig> | undefined>;
+	/** Keep each DB in memory when the test never reopens it or tests disk behavior. */
+	inMemoryDb?: boolean;
 	/** Use a fixture-specific schema instead of the sync harness schema. */
 	initializeDb?: (db: Database) => void;
 }): Promise<WsTestCluster> {
@@ -584,14 +585,10 @@ export async function createWsTestCluster(config: {
 		),
 	};
 
-	// Helper: create a DB with full schema at a given path
-	const createDb = async (dbPath: string): Promise<Database> => {
-		const dir = dirname(dbPath);
-		if (!existsSync(dir)) {
-			await mkdir(dir, { recursive: true });
-		}
-		const db = new Database(dbPath);
-		db.run("PRAGMA journal_mode = WAL");
+	const dbFile = (node: string) => join(tmpdir(), `bound-ws-cluster-${testRunId}-${node}.db`);
+	const createDb = (node: string): Database => {
+		const db = new Database(config.inMemoryDb ? ":memory:" : dbFile(node));
+		if (!config.inMemoryDb) db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
 		if (config.initializeDb) config.initializeDb(db);
 		else db.exec(FULL_SCHEMA);
@@ -603,7 +600,7 @@ export async function createWsTestCluster(config: {
 	const hubKeypair = keypairs[0];
 	const hubSiteId = hubKeypair.siteId;
 
-	const hubDb = await createDb(join(tmpdir(), `bound-ws-cluster-${testRunId}-hub.db`));
+	const hubDb = createDb("hub");
 
 	const hubKeyManager = new KeyManager(
 		{ publicKey: hubKeypair.publicKey, privateKey: hubKeypair.privateKey },
@@ -658,7 +655,7 @@ export async function createWsTestCluster(config: {
 	for (let i = 0; i < spokeCount; i++) {
 		const spokeKeypair = keypairs[1 + i];
 		const spokeSiteId = spokeKeypair.siteId;
-		const spokeDb = await createDb(join(tmpdir(), `bound-ws-cluster-${testRunId}-spoke-${i}.db`));
+		const spokeDb = createDb(`spoke-${i}`);
 
 		const spokeKeyManager = new KeyManager(
 			{ publicKey: spokeKeypair.publicKey, privateKey: spokeKeypair.privateKey },
@@ -795,15 +792,16 @@ export async function createWsTestCluster(config: {
 			}
 		}
 
-		// Clean up DB files
-		const hubDbPath = join(tmpdir(), `bound-ws-cluster-${testRunId}-hub.db`);
-		if (existsSync(hubDbPath)) {
-			await cleanupTmpDir(hubDbPath).catch(() => {});
-		}
-		for (let i = 0; i < spokeCount; i++) {
-			const spokeDbPath = join(tmpdir(), `bound-ws-cluster-${testRunId}-spoke-${i}.db`);
-			if (existsSync(spokeDbPath)) {
-				await cleanupTmpDir(spokeDbPath).catch(() => {});
+		if (!config.inMemoryDb) {
+			const hubDbPath = dbFile("hub");
+			if (existsSync(hubDbPath)) {
+				await cleanupTmpDir(hubDbPath).catch(() => {});
+			}
+			for (let i = 0; i < spokeCount; i++) {
+				const spokeDbPath = dbFile(`spoke-${i}`);
+				if (existsSync(spokeDbPath)) {
+					await cleanupTmpDir(spokeDbPath).catch(() => {});
+				}
 			}
 		}
 	};

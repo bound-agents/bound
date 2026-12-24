@@ -67,13 +67,18 @@ describe("consistency bucketed digests (#410)", () => {
 			spokeCount: 1,
 			basePort: 0,
 			testRunId: `buckets-${randomBytes(4).toString("hex")}`,
+			// These tests exercise the wire protocol and digest cache, not durability.
+			// Each cold cache rebuild commits once per bucket, so keep it off disk.
+			inMemoryDb: true,
 		});
 		const spoke = internals(cluster.spokes[0].wsTransport);
 		await until("backfill idle", () => !spoke.backfillRunning);
 		for (const db of [cluster.hub.db, cluster.spokes[0].db]) {
-			installRowHashInvalidationTriggers(db);
-			for (let i = 0; i < MEMORY_ROWS; i++) insertMemory(db, `mem-${i}`, `value-${i}`);
-			insertMessage(db, "msg-1", "user");
+			db.transaction(() => {
+				installRowHashInvalidationTriggers(db);
+				for (let i = 0; i < MEMORY_ROWS; i++) insertMemory(db, `mem-${i}`, `value-${i}`);
+				insertMessage(db, "msg-1", "user");
+			})();
 		}
 		// Unsyncable rows must not break bucket equality (invariant #19).
 		insertMessage(cluster.hub.db, "sys-hub", "system");
@@ -237,11 +242,13 @@ describe("consistency bucketed digests (#410)", () => {
 		const real = spoke.computeLocalTableDigests.bind(transport);
 		spoke.computeLocalTableDigests = (tables, includeV1) => {
 			const local = real(tables, includeV1);
-			const buckets = local.bucketDigests.get("semantic_memory") ?? [];
-			local.bucketDigests.set("semantic_memory", buckets.slice(1));
+			const buckets = local.bucketDigests.get("semantic_memory");
+			expect(buckets).toHaveLength(TABLE_DIGEST_BUCKET_COUNT);
+			local.bucketDigests.set("semantic_memory", buckets?.slice(1) ?? []);
 			return local;
 		};
 		const { result, frames } = await runBackfill();
+		expect(frames.map((frame) => frame.table)).toEqual(CONSISTENCY_TABLES);
 		const memory = frames.find((frame) => frame.table === "semantic_memory");
 		expect(memory?.digest_match).toBe(true);
 		expect(memory?.digest?.startsWith("v1:")).toBe(true);
