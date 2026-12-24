@@ -431,7 +431,7 @@ export interface MountAppParams {
 	streaming?: boolean;
 }
 
-let nextFrameId = 0;
+const mountingOrMountedFrames = new WeakSet<HTMLIFrameElement>();
 
 /** Attach the sandbox and bridge before navigating, so ui/initialize is not missed. */
 export async function mountApp(
@@ -439,13 +439,16 @@ export async function mountApp(
 	appBridge: AppBridge,
 	{ resource, input, resultPromise, streaming }: MountAppParams,
 ): Promise<void> {
-	if (iframe.name) return; // already mounting or mounted
+	if (mountingOrMountedFrames.has(iframe)) return;
 
 	const contentWindow = iframe.contentWindow;
 	if (!contentWindow) {
 		throw new Error("App iframe has no contentWindow; attach it to the DOM before mounting.");
 	}
-	iframe.name = `bound-mcp-app-${++nextFrameId}`;
+	if (!iframe.name) {
+		throw new Error("App iframe has no form target; set its name before attaching it to the DOM.");
+	}
+	mountingOrMountedFrames.add(iframe);
 	iframe.setAttribute("sandbox", APP_FRAME_SANDBOX);
 	const allow = frameAllowAttribute(resource.permissions);
 	if (allow) iframe.setAttribute("allow", allow);

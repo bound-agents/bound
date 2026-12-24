@@ -353,7 +353,14 @@ test.describe("Document viewer in the web UI (#586)", () => {
 				violations.push(msg.text());
 		});
 		const log = await routeDocumentsServer(page);
-		const frameResponse = page.waitForResponse((r) => r.url().endsWith("/mcp-app-frame"));
+		const popups: Page[] = [];
+		page.on("popup", (popup) => popups.push(popup));
+		const framePolicies: string[] = [];
+		page.on("response", (response) => {
+			if (response.url().endsWith("/mcp-app-frame")) {
+				framePolicies.push(response.headers()["content-security-policy"] ?? "");
+			}
+		});
 		await page.goto("/");
 		const threadId = await page.evaluate(async () => {
 			const r = await fetch("/api/threads", {
@@ -384,6 +391,11 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		await expect(panels).toHaveCount(1, { timeout: 15_000 });
 		await expect(panels.first().locator(".kicker")).toHaveText("App · bound-documents");
 		const app = page.frameLocator("iframe.app-frame");
+		const frame = await page.locator("iframe.app-frame").elementHandle();
+		const child = await frame?.contentFrame();
+		const frameUrl = new URL("/mcp-app-frame", page.url()).href;
+		await expect.poll(() => child?.url(), { timeout: 15_000 }).toBe(frameUrl);
+		expect(popups).toEqual([]);
 		await expect(app.locator("#path")).toHaveText("/doc.txt", { timeout: 15_000 });
 		await expect(app.locator("#L700")).toHaveClass(/focus/);
 		await expect(app.locator("#L702")).toHaveClass(/hl/);
@@ -410,8 +422,11 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		// Retargeted in place: the viewer HTML was read once and the app re-paged.
 		expect(log.resourceReads).toBe(1);
 		expect(log.toolCalls).toEqual(["read_document_page", "read_document_page"]);
-		const frameHeaders = (await frameResponse).headers();
-		expect(frameHeaders["content-security-policy"]).toContain("connect-src 'none'");
+		const currentFrame = await page.locator("iframe.app-frame").elementHandle();
+		expect(await currentFrame?.contentFrame()).toBe(child);
+		expect(child?.url()).toBe(frameUrl);
+		expect(popups).toEqual([]);
+		expect(framePolicies).toEqual([expect.stringContaining("connect-src 'none'")]);
 		expect(violations).toEqual([]);
 	});
 });

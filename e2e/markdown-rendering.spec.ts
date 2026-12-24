@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { foreignFrameFailure } from "./helpers/foreign-frame";
 
 // Skip E2E tests if SKIP_E2E env var is set (consistent with other e2e tests)
 const skipE2E = process.env.SKIP_E2E === "1";
@@ -86,7 +87,7 @@ test.describe("Markdown rendering in MessageBubble", () => {
 		await page.addInitScript(() => {
 			document.addEventListener("securitypolicyviolation", (event) => {
 				(window as unknown as { recordPolicyViolation(d: string): void }).recordPolicyViolation(
-					`${event.effectiveDirective}: ${event.blockedURI}`,
+					`${event.effectiveDirective}: ${event.blockedURI} (${event.sourceFile}:${event.lineNumber}:${event.columnNumber})`,
 				);
 			});
 		});
@@ -242,18 +243,14 @@ test.describe("Markdown rendering in MessageBubble", () => {
 			.toBe(1);
 	});
 
-	test("refuses embedding the SPA in another site", async ({ page, baseURL }) => {
-		await page.route("https://embed.test/", (route) =>
-			route.fulfill({
-				contentType: "text/html",
-				body: `<iframe src="${baseURL}/"></iframe>`,
-			}),
-		);
-		const blocked = page.waitForEvent("requestfailed", {
-			predicate: (r) => r.url() === `${baseURL}/`,
-		});
-		await page.goto("https://embed.test/");
-		expect((await blocked).failure()?.errorText).toContain("ERR_BLOCKED_BY_RESPONSE");
+	test("refuses embedding the SPA in another site", async ({ page, request, baseURL }) => {
+		const url = new URL("/", baseURL).href;
+		const response = await request.get(url);
+		expect(response.ok()).toBe(true);
+		// Either header can block the browser; require both independently.
+		expect(response.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+		expect(response.headers()["x-frame-options"]).toBe("DENY");
+		expect(await foreignFrameFailure(page, url)).toContain("ERR_BLOCKED_BY_RESPONSE");
 	});
 	// AC1.1 — assistant messages render as formatted HTML
 	test("assistant message with markdown renders formatted HTML (AC1.1)", async ({ page }) => {

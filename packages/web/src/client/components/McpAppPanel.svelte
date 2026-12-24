@@ -1,3 +1,7 @@
+<script module lang="ts">
+	let nextFrameId = 0;
+</script>
+
 <script lang="ts">
 	// Renders one UI-bearing MCP tool call as an inline app. On mount it reads the
 	// app's `ui://` resource, builds an AppBridge wired to the in-page MCP SDK
@@ -77,6 +81,8 @@
 		}
 	}
 
+	// Name the browsing context when it is created, before form submission can target it.
+	const frameName = `bound-mcp-app-${++nextFrameId}`;
 	let panelEl = $state<HTMLDivElement | null>(null);
 	let iframeEl = $state<HTMLIFrameElement | null>(null);
 	let status = $state<"loading" | "ready" | "error">("loading");
@@ -334,9 +340,10 @@
 		</div>
 	{/if}
 
-	<!-- mountApp applies sandbox/allow before navigating this opaque-origin iframe. -->
+	<!-- Keep the named, sandboxed iframe in place across document retargets. -->
 	<iframe
 		bind:this={iframeEl}
+		name={frameName}
 		class="app-frame"
 		class:hidden={status === "error"}
 		title={`MCP App: ${instance.boundName}`}

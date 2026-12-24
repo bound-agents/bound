@@ -286,9 +286,10 @@ function fakeBridgeClient(
 	} as unknown as import("@modelcontextprotocol/client").Client;
 }
 
-/** A detached iframe appended under <body> so it has a live contentWindow. */
-function makeIframe(): HTMLIFrameElement {
+/** Give the browsing context its form target before attaching it. */
+function makeIframe(name = "bound-mcp-app-test"): HTMLIFrameElement {
 	const iframe = dom.document.createElement("iframe");
+	iframe.name = name;
 	dom.document.body.appendChild(iframe);
 	return iframe;
 }
@@ -628,7 +629,7 @@ describe("mountApp", () => {
 		expect(iframe.getAttribute("allow")).toContain("camera");
 		expect(navigation).toEqual({
 			path: "/mcp-app-frame",
-			target: iframe.name,
+			target: "bound-mcp-app-test",
 			html: expect.stringContaining("mounted-app"),
 		});
 		sendInitialized(bridge);
@@ -691,18 +692,38 @@ describe("mountApp", () => {
 
 	it("is a no-op when the iframe is already mounting or mounted", async () => {
 		const iframe = makeIframe();
-		iframe.name = "bound-mcp-app-mounted";
-		const { bridge, sent } = bridgeWithSentNotifications(fakeBridgeClient(), iframe);
-		await mountApp(iframe, bridge, {
-			resource: { html: "<p>new</p>" },
-			input: {},
-			resultPromise: Promise.resolve({ content: [] }) as Promise<
-				import("@modelcontextprotocol/client").CallToolResult
-			>,
-		});
-		expect(iframe.name).toBe("bound-mcp-app-mounted");
-		expect(sent.length).toBe(0);
-		expect(iframe.getAttribute("sandbox")).toBeNull();
+		const { bridge } = bridgeWithSentNotifications(fakeBridgeClient(), iframe);
+		const submit = spyOn(dom.window.HTMLFormElement.prototype, "submit").mockImplementation(
+			() => {},
+		);
+		try {
+			const params = {
+				resource: { html: "<p>app</p>" },
+				input: {},
+				resultPromise: Promise.resolve({ content: [] }),
+			};
+			const first = mountApp(iframe, bridge, params);
+			await mountApp(iframe, bridge, params);
+			await new Promise((r) => setTimeout(r, 0));
+			expect(submit).toHaveBeenCalledTimes(1);
+			sendInitialized(bridge);
+			await first;
+		} finally {
+			submit.mockRestore();
+			bridge.onclose?.();
+		}
+	});
+
+	it("rejects an unnamed frame instead of submitting to an unintended target", async () => {
+		const iframe = makeIframe("");
+		const bridge = newAppBridge(fakeBridgeClient(), iframe);
+		await expect(
+			mountApp(iframe, bridge, {
+				resource: { html: "<p>app</p>" },
+				input: {},
+				resultPromise: Promise.resolve({ content: [] }),
+			}),
+		).rejects.toThrow(/form target/);
 		bridge.onclose?.();
 	});
 
