@@ -6,6 +6,16 @@
  */
 
 import { beforeEach, describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createLogger, resetLogger, resolveLogDir } from "@bound/shared";
+import {
+	classifyRouteError,
+	isConnectionLevelError,
+	isRouteFailure,
+	isTransientLLMError,
+} from "../../../loop/src/error-classification";
+import { mapError } from "../bridge/errors";
 import {
 	type AwsCredentialProviderFactories,
 	consumeAwsCredentialCacheBust,
@@ -100,5 +110,121 @@ describe("resolveAwsCredentials — bust hand-off", () => {
 			secretAccessKey: "secret",
 			sessionToken: "token",
 		});
+	});
+});
+
+describe("resolveAwsCredentials — safe diagnostics", () => {
+	const command = "./synthetic-helper --profile fixture-private";
+	const stderr = "synthetic private metadata";
+
+	it.each([
+		[
+			"helper stderr",
+			"test-profile",
+			"Command failed",
+			"getaddrinfo ENOTFOUND",
+			undefined,
+			"network fault: fetch failed",
+		],
+		[
+			"nested errno",
+			undefined,
+			"Command failed",
+			"",
+			"ETIMEDOUT",
+			"network fault: socket hang up or request timed out",
+		],
+		[
+			"ordinary failure",
+			"test-profile",
+			"Command failed",
+			"",
+			undefined,
+			"no network fault detected",
+		],
+		[
+			"coded non-network failure",
+			undefined,
+			"fetch failed",
+			"",
+			"CERT_HAS_EXPIRED",
+			"no network fault detected",
+		],
+	] as const)(
+		"sanitizes %s before mapping and logging",
+		async (scenario, profile, prefix, signal, code, classification) => {
+			const cause = Object.assign(new Error(stderr), { code, stderr });
+			const raw = Object.assign(
+				new Error(`${prefix}: ${command}\n${signal} ${stderr}`, { cause }),
+				{
+					cmd: command,
+					stderr,
+					originalError: cause,
+				},
+			);
+			const reject = async () => {
+				throw raw;
+			};
+			const error = await resolveAwsCredentials(profile, {
+				fromIni: () => reject,
+				fromNodeProviderChain: () => reject,
+			}).catch((error: unknown) => error);
+			expect(error).toBeInstanceOf(Error);
+			const safe = error as Error;
+			expect(safe.cause).toBeUndefined();
+			expect(safe).not.toHaveProperty("originalError");
+			expect(safe.message).toBe(`AWS credential refresh failed (${classification})`);
+
+			const mapped = mapError(new Error("Request failed", { cause: safe }), "bedrock");
+			expect(mapped.message).toContain(safe.message);
+			const transient = classification !== "no network fault detected";
+			for (const reported of [safe, mapped]) {
+				expect(isTransientLLMError(reported)).toBe(transient);
+				expect(isConnectionLevelError(reported)).toBe(
+					classification === "network fault: fetch failed",
+				);
+				expect(classifyRouteError(reported)).toBe(transient ? "transport" : "server");
+				expect(isRouteFailure(reported)).toBe(true);
+			}
+			const previousLevel = process.env.LOG_LEVEL;
+			const previousStderr = process.env.BOUND_LOG_STDERR;
+			try {
+				process.env.LOG_LEVEL = "error";
+				process.env.BOUND_LOG_STDERR = "0";
+				resetLogger();
+				const label = `Credential refresh regression: ${scenario}`;
+				createLogger("llm", "credentials-test").error(label, {
+					err: mapped,
+					credentialError: safe,
+				});
+				const line = readFileSync(join(resolveLogDir(), "bound.log"), "utf8")
+					.trimEnd()
+					.split("\n")
+					.at(-1);
+				expect(line).toContain(label);
+				expect(line).toContain(safe.message);
+				for (const text of [safe.stack, mapped.message, line]) {
+					expect(text).not.toContain(command);
+					expect(text).not.toContain(stderr);
+				}
+			} finally {
+				if (previousLevel === undefined) delete process.env.LOG_LEVEL;
+				else process.env.LOG_LEVEL = previousLevel;
+				if (previousStderr === undefined) delete process.env.BOUND_LOG_STDERR;
+				else process.env.BOUND_LOG_STDERR = previousStderr;
+				resetLogger();
+			}
+		},
+	);
+
+	it("also sanitizes a synchronous factory throw", async () => {
+		await expect(
+			resolveAwsCredentials(undefined, {
+				...recordingFactories().factories,
+				fromNodeProviderChain: () => {
+					throw new Error(`Command failed: ${command}\n${stderr}`);
+				},
+			}),
+		).rejects.toThrow("AWS credential refresh failed (no network fault detected)");
 	});
 });

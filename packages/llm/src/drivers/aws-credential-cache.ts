@@ -66,6 +66,59 @@ const defaultFactories: AwsCredentialProviderFactories = {
 	fromNodeProviderChain,
 };
 
+const CONNECTION_SIGNAL =
+	/\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENETUNREACH|EHOSTUNREACH|EPIPE)\b/;
+const STALL_SIGNAL =
+	/\b(?:ETIMEDOUT|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/;
+
+function credentialFailure(error: unknown): Error {
+	let connection = false;
+	let stall = false;
+	let hasCode = false;
+	let textConnection = false;
+	let textStall = false;
+	let current = error;
+	for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth++) {
+		const link =
+			typeof current === "object"
+				? (current as {
+						code?: unknown;
+						message?: unknown;
+						cause?: unknown;
+						originalError?: unknown;
+					})
+				: { message: current };
+		if (typeof link.code === "string" && /^[A-Z][A-Z0-9_]+$/.test(link.code)) {
+			hasCode = true;
+			connection ||= CONNECTION_SIGNAL.test(link.code);
+			stall ||= STALL_SIGNAL.test(link.code);
+		}
+		if (typeof link.message === "string") {
+			// credential_process folds exec's stderr into the message after the command line.
+			const newline = link.message.indexOf("\n");
+			const text = link.message.startsWith("Command failed:")
+				? newline === -1
+					? ""
+					: link.message.slice(newline + 1)
+				: link.message;
+			textConnection ||=
+				CONNECTION_SIGNAL.test(text) || /\b(?:fetch failed|getaddrinfo)\b/.test(text);
+			textStall ||=
+				STALL_SIGNAL.test(text) ||
+				/\b(?:timed out|http2|socket hang up|socket connection was closed)\b/.test(text);
+		}
+		current = link.cause ?? link.originalError;
+	}
+	// Use fixed retry markers: the Converse SDK copies only .message when it
+	// wraps a credential rejection. Do not attach the original error as a cause.
+	const classification = (hasCode ? connection : textConnection)
+		? "network fault: fetch failed"
+		: (hasCode ? stall : textStall)
+			? "network fault: socket hang up or request timed out"
+			: "no network fault detected";
+	return new Error(`AWS credential refresh failed (${classification})`);
+}
+
 /**
  * Resolve AWS credentials for an optional profile, honoring a pending one-shot
  * cache bust. With a `profile` set, uses `fromIni` (SSO / sts:AssumeRole / MFA);
@@ -84,13 +137,17 @@ export async function resolveAwsCredentials(
 	sessionToken: string | undefined;
 }> {
 	const ignoreCache = consumeAwsCredentialCacheBust();
-	const provider = profile
-		? factories.fromIni({ profile, ignoreCache })
-		: factories.fromNodeProviderChain({ ignoreCache });
-	const creds = await provider();
-	return {
-		accessKeyId: creds.accessKeyId,
-		secretAccessKey: creds.secretAccessKey,
-		sessionToken: creds.sessionToken,
-	};
+	try {
+		const provider = profile
+			? factories.fromIni({ profile, ignoreCache })
+			: factories.fromNodeProviderChain({ ignoreCache });
+		const creds = await provider();
+		return {
+			accessKeyId: creds.accessKeyId,
+			secretAccessKey: creds.secretAccessKey,
+			sessionToken: creds.sessionToken,
+		};
+	} catch (error) {
+		throw credentialFailure(error);
+	}
 }
