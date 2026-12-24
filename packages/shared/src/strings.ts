@@ -7,6 +7,127 @@ export function formatFileAttachment(name: string, path: string, sizeBytes: numb
 	return `[Attached file: ${name} — saved to ${path} (${sizeBytes} bytes)]`;
 }
 
+/** Source/visual row budget for the terminal tool-result preview and inspector. */
+export const TOOL_RESULT_HEAD_ROWS = 16;
+export const TOOL_RESULT_TAIL_ROWS = 16;
+export const TOOL_RESULT_MAX_LINES = TOOL_RESULT_HEAD_ROWS + TOOL_RESULT_TAIL_ROWS;
+export const TOOL_RESULT_INSPECT_HINT = "inspect";
+
+type MarkdownContainer = { kind: "quote" } | { kind: "item"; marker: string; row: number };
+
+interface MarkdownFence {
+	prefix: string;
+	delimiter: string;
+	opener: string;
+}
+
+const quotePrefix = /^ {0,3}>[ \t]?/;
+const itemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)/;
+const fencePrefix = /^( {0,3})(`{3,}|~{3,})/;
+
+/** Find the fences crossing either cut boundary. Only scan block prefixes;
+ * a full Markdown parse would also tokenize all of the discarded content. */
+function fencesAtCut(lines: readonly string[], tailStart: number) {
+	const containers: MarkdownContainer[] = [];
+	let open: MarkdownFence | undefined;
+	let headFence: MarkdownFence | undefined;
+	for (let row = 0; row <= tailStart; row++) {
+		const line = lines[row].replace(/\r$/, "");
+		let offset = 0;
+		let depth = 0;
+		let prefix = "";
+		let openerPrefix = "";
+		for (const container of containers) {
+			if (container.kind === "quote") {
+				const quote = quotePrefix.exec(line.slice(offset))?.[0];
+				if (!quote) break;
+				offset += quote.length;
+				prefix += quote;
+				openerPrefix += quote;
+			} else {
+				const width = container.marker.length;
+				let spaces = 0;
+				while (spaces < width && line[offset + spaces] === " ") spaces++;
+				// Blank lines can omit list indentation but still need any outer `>`.
+				if (spaces < width && offset + spaces < line.length) break;
+				offset += spaces;
+				const padding = " ".repeat(width);
+				prefix += padding;
+				// Restart items introduced in the omitted region without copying prose.
+				openerPrefix += container.row >= TOOL_RESULT_HEAD_ROWS ? container.marker : padding;
+			}
+			depth++;
+		}
+		if (depth < containers.length) {
+			containers.length = depth;
+			open = undefined;
+		}
+		if (row === tailStart) break;
+		if (!open) {
+			while (offset < line.length) {
+				const rest = line.slice(offset);
+				const quote = quotePrefix.exec(rest)?.[0];
+				if (quote) {
+					containers.push({ kind: "quote" });
+					offset += quote.length;
+					prefix += quote;
+					openerPrefix += quote;
+					continue;
+				}
+				const item = itemPrefix.exec(rest);
+				// A thematic break is not a list item.
+				if (!item || /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,})$/.test(rest)) break;
+				const marker = item[1].length > 4 ? item[0].slice(0, 1 - item[1].length) : item[0];
+				containers.push({ kind: "item", marker: item[1] ? marker : `${marker} `, row });
+				offset += marker.length;
+				prefix += " ".repeat(marker.length);
+				openerPrefix += marker;
+			}
+		}
+		const match = fencePrefix.exec(line.slice(offset));
+		if (match) {
+			const [, indent, delimiter] = match;
+			const info = line.slice(offset + match[0].length);
+			if (open) {
+				if (delimiter.startsWith(open.delimiter) && /^[ \t]*$/.test(info)) open = undefined;
+			} else if (delimiter[0] !== "`" || !info.includes("`")) {
+				open = {
+					prefix: prefix + indent,
+					delimiter,
+					opener: openerPrefix + lines[row].slice(offset),
+				};
+			}
+		}
+		if (row + 1 === TOOL_RESULT_HEAD_ROWS) headFence = open;
+	}
+	return { headFence, tailFence: open };
+}
+
+/** Clip Markdown source before rendering an aux result's head and tail. */
+export function clipToolResultSourceLines(
+	lines: readonly string[],
+	maxLines: number = TOOL_RESULT_MAX_LINES,
+): string {
+	if (lines.length <= maxLines) return lines.join("\n");
+	const omitted = lines.length - TOOL_RESULT_MAX_LINES;
+	const tailStart = lines.length - TOOL_RESULT_TAIL_ROWS;
+	const { headFence, tailFence } = fencesAtCut(lines, tailStart);
+	const eol = lines[TOOL_RESULT_HEAD_ROWS - 1]?.endsWith("\r") ? "\r" : "";
+	const marker = `… ${omitted} more ${omitted === 1 ? "line" : "lines"} · ${TOOL_RESULT_INSPECT_HINT}`;
+	const clipped = lines.slice(0, TOOL_RESULT_HEAD_ROWS);
+	// Keep the marker in a fence when either side has one so the highlighter
+	// can style it without feeding it into the grammar. An unchanged opener
+	// means the same block: keep it continuous to carry syntax state across.
+	if (!headFence && tailFence) clipped.push(tailFence.opener);
+	clipped.push(`${(headFence ?? tailFence)?.prefix ?? ""}${marker}${eol}`);
+	if (headFence && headFence !== tailFence) {
+		clipped.push(`${headFence.prefix}${headFence.delimiter}${eol}`);
+		if (tailFence) clipped.push(tailFence.opener);
+	}
+	clipped.push(...lines.slice(tailStart));
+	return clipped.join("\n");
+}
+
 /**
  * Universal cap on tool result content size, in bytes.
  *

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "bun:test";
+import {
+	capToolResultContent,
+	clipToolResultSourceLines,
+	MAX_TOOL_RESULT_BYTES,
+} from "@bound/shared/strings";
 import createDOMPurify from "dompurify";
 import { JSDOM } from "jsdom";
+import {
+	fenceCaseSource,
+	toolResultFenceCases,
+} from "../../../../../shared/src/__tests__/tool-result-fence-fixtures";
 import {
 	highlightCode,
 	openLinksInNewTab,
@@ -196,10 +205,117 @@ describe("renderMarkdown — tables", () => {
 // renderMarkdown — fenced code blocks (AC2)
 // ---------------------------------------------------------------------------
 describe("renderMarkdown — fenced code blocks", () => {
+	for (const fixture of toolResultFenceCases) {
+		it(`matches the uncut tail when ${fixture[0]}`, async () => {
+			const lines = fenceCaseSource(fixture);
+			const tailMarkup = async (source: string) => {
+				const template = jsdomWindow.document.createElement("template");
+				template.innerHTML = await renderMarkdown(source, realSanitize);
+				const row = [...template.content.querySelectorAll("code .line, h1")].find((el) =>
+					el.textContent?.includes("314159"),
+				);
+				if (row?.tagName === "H1") return row.outerHTML;
+				if (!row) {
+					// Some container forms render as plain code rather than Shiki rows.
+					const walker = jsdomWindow.document.createTreeWalker(template.content, 4);
+					for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+						if (node.textContent?.includes("314159")) {
+							return JSON.stringify([
+								node.parentElement?.tagName,
+								node.textContent.split("\n").find((line) => line.includes("314159")),
+							]);
+						}
+					}
+					return undefined;
+				}
+				// Shiki can style whitespace separately on the marker path. Check
+				// indentation and content exactly, and styles on visible tokens.
+				return JSON.stringify([
+					row.textContent,
+					[...row.querySelectorAll("span")].flatMap((span) => {
+						const text = span.textContent?.trim();
+						return text ? [[text, span.getAttribute("style")]] : [];
+					}),
+				]);
+			};
+			const full = await tailMarkup(lines.join("\n"));
+			expect(full).toContain("314159");
+			const clipped = clipToolResultSourceLines(lines);
+			expect(await tailMarkup(clipped)).toBe(full);
+			if (fixture[4]) {
+				const template = jsdomWindow.document.createElement("template");
+				template.innerHTML = await renderMarkdown(clipped, realSanitize);
+				const marker = [...template.content.querySelectorAll("code .line > span[style]")].find(
+					(span) => /^… \d+ more lines? · inspect$/.test(span.textContent?.trim() ?? ""),
+				);
+				const reference = await highlightCode("/* marker */", "javascript", realSanitize);
+				expect(marker).toBeDefined();
+				expect(reference).toContain(
+					`<span style="${marker?.getAttribute("style")}">/* marker */</span>`,
+				);
+			}
+		});
+	}
+	it.each([
+		[
+			"aux line clip",
+			clipToolResultSourceLines([
+				"```js",
+				"const value = `head",
+				...Array.from({ length: 36 }, () => "body"),
+				"tail`",
+				"const after = 42;",
+				"```",
+			]),
+			/^… \d+ more lines · inspect$/,
+		],
+		[
+			"tool-result byte cap",
+			capToolResultContent(
+				`\`\`\`js\nconst value = \`head\n${"x".repeat(MAX_TOOL_RESULT_BYTES)}\ntail\`;\nconst after = 42;\n\`\`\``,
+			),
+			/^\.\.\. \[truncated /,
+		],
+	])(
+		"styles the %s marker and preserves the fenced tail",
+		async (_label, source, markerPattern) => {
+			const marker = source.split("\n").find((line) => markerPattern.test(line));
+			expect(marker).toBeDefined();
+			const render = async (text: string) => {
+				const template = jsdomWindow.document.createElement("template");
+				template.innerHTML = await renderMarkdown(text, realSanitize);
+				return (token: string) =>
+					[...template.content.querySelectorAll("code span[style]")]
+						.find((span) => span.textContent?.trim() === token)
+						?.getAttribute("style");
+			};
+			const reference = await render(
+				"```js\n/* marker */\nconst value = `head\ntail`;\nconst after = 42;\n```",
+			);
+			const clipped = await render(source);
+			expect(reference("/* marker */")).toBeDefined();
+			expect(clipped(marker ?? "")).toBe(reference("/* marker */"));
+			expect(reference("tail")).toBeDefined();
+			expect(clipped("tail")).toBe(reference("tail"));
+			expect(reference("42")).toBeDefined();
+			expect(clipped("42")).toBe(reference("42"));
+		},
+	);
 	it("renders fenced code with a known language using Shiki inline styles (AC2.1)", async () => {
 		const html = await renderMarkdown("```javascript\nconst x = 1;\n```", passthroughSanitize);
 		// Shiki emits style="color:..." on token spans
 		expect(html).toMatch(/style="[^"]*color:/);
+	});
+
+	it("styles an aux clip marker in an untagged fence without coloring its source lines", async () => {
+		const source = clipToolResultSourceLines([
+			"```",
+			...Array.from({ length: 34 }, () => "source"),
+			"```",
+		]);
+		const html = await renderMarkdown(source, realSanitize);
+		expect(html).toMatch(/<span style="color:[^"]*">… 4 more lines · inspect<\/span>/);
+		expect(html).not.toMatch(/<span style="[^"]*">source<\/span>/);
 	});
 
 	it("renders fenced code with no language without Shiki color styles (AC2.2)", async () => {

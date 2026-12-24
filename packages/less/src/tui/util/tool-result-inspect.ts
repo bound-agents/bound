@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { splitToolDurationText } from "@bound/shared/shell-output";
+import { TOOL_RESULT_MAX_LINES } from "@bound/shared/strings";
 import { parseMessageContent } from "./message-text";
 import { thinkingCardView, thinkingIsClipped, thinkingRuns } from "./thinking";
 import { parseQueryTable } from "./tool-result-format";
@@ -18,20 +19,10 @@ import { expandTabs, wrapLinesAtWidth } from "./wrap";
 /** Columns a thinking card body loses to its indent (mirrors ThinkingCard). */
 const THINKING_CARD_INDENT = 2;
 
-/** Visual body rows a committed tool_result shows before it clips to head + tail. */
-export const TOOL_RESULT_MAX_LINES = 32;
-/** Rows kept from the start of a clipped body. */
-export const TOOL_RESULT_HEAD_ROWS = 16;
-/** Rows kept from the end of a clipped body. */
-export const TOOL_RESULT_TAIL_ROWS = 16;
-
 /** Query table rows shown under the compact query line (#624). */
 export const QUERY_TABLE_MAX_ROWS = 8;
 /** Structured built-in result items (`memory` / `task` / `advisory`) shown inline. */
 export const STRUCTURED_RESULT_MAX_ITEMS = 12;
-
-/** Muted affordance appended to a clipped/offloaded card's marker row. */
-export const INSPECT_HINT = "inspect";
 
 /** The operator facts of an offload pointer; null for any other text. */
 export function parseOffloadStub(text: string): { chars: string; path: string | null } | null {

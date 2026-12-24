@@ -10,6 +10,13 @@ import {
 	shellLangForTool,
 	splitToolDurationText,
 } from "@bound/shared/shell-output";
+import {
+	clipToolResultSourceLines,
+	TOOL_RESULT_INSPECT_HINT as INSPECT_HINT,
+	TOOL_RESULT_HEAD_ROWS,
+	TOOL_RESULT_MAX_LINES,
+	TOOL_RESULT_TAIL_ROWS,
+} from "@bound/shared/strings";
 import { parseToolGuard, toolGuardLabel } from "@bound/shared/tool-guard";
 import { Box, Text } from "ink";
 import type React from "react";
@@ -50,13 +57,9 @@ import {
 	parseStructuredToolResult,
 } from "../util/tool-result-format";
 import {
-	INSPECT_HINT,
 	parseOffloadStub,
 	QUERY_TABLE_MAX_ROWS,
 	STRUCTURED_RESULT_MAX_ITEMS,
-	TOOL_RESULT_HEAD_ROWS,
-	TOOL_RESULT_MAX_LINES,
-	TOOL_RESULT_TAIL_ROWS,
 } from "../util/tool-result-inspect";
 import {
 	IMAGE_GALLERY_GAP,
@@ -88,28 +91,6 @@ import { HighlightedWrappedLine, highlightCodeLines, langFromPath } from "./High
 import { Markdown } from "./Markdown";
 import { ThinkingCard } from "./ThinkingCard";
 
-// Body budgets (TOOL_RESULT_MAX_LINES and its 16+16 head/tail split) live in
-// tool-result-inspect.ts so the inspector (#625) and this renderer agree on
-// which results clipped. A full terminal-sized excerpt keeps ordinary commands
-// readable (a five-row preview hid a deliberately bounded `tail -25`); build and
-// test output puts its verdict on the LAST lines, so a clipped body keeps both
-// ends instead of only the preamble.
-
-function clipToolResultSourceLines(
-	lines: string[],
-	maxLines: number = TOOL_RESULT_MAX_LINES,
-): { text: string; omitted: number } {
-	if (lines.length <= maxLines) return { text: lines.join("\n"), omitted: 0 };
-	const omitted = lines.length - TOOL_RESULT_HEAD_ROWS - TOOL_RESULT_TAIL_ROWS;
-	const clipped = [
-		...lines.slice(0, TOOL_RESULT_HEAD_ROWS),
-		`… ${omitted} more ${omitted === 1 ? "line" : "lines"} · ${INSPECT_HINT}`,
-		...lines.slice(lines.length - TOOL_RESULT_TAIL_ROWS),
-	];
-	const openFences = clipped.reduce((count, line) => (/^\s*```/.test(line) ? count + 1 : count), 0);
-	if (openFences % 2 === 1) clipped.push("```");
-	return { text: clipped.join("\n"), omitted };
-}
 /** Hard cap on rendered diff entries (after hunking) per edit call. */
 const EDIT_DIFF_MAX_LINES = 24;
 /** Preview lines shown under a `boundless_write` / `bms_write` call. */
@@ -1152,7 +1133,7 @@ export function MessageBlock({
 							</Text>{" "}
 							<ToolNameText name="aux" local={false} />
 						</Text>
-						<Markdown text={clipped.text} width={Math.max(10, contentWidth - 2)} />
+						<Markdown text={clipped} width={Math.max(10, contentWidth - 2)} />
 					</Box>
 				</StripeBox>
 			);

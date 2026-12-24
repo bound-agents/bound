@@ -1,4 +1,4 @@
-import { heredocTransformer, truncationMarkerTransformer } from "@bound/shared/syntax";
+import { hasTruncationMarker, syntaxTransformer } from "@bound/shared/syntax";
 import DOMPurify from "dompurify";
 import { Marked, type Tokens } from "marked";
 import { markedHighlight } from "marked-highlight";
@@ -41,7 +41,7 @@ export async function highlightCode(
 	const html = highlighter.codeToHtml(code, {
 		lang: normalizeLang(lang),
 		theme: SYNTAX_THEME,
-		transformers: [heredocTransformer(), truncationMarkerTransformer()],
+		transformers: [syntaxTransformer()],
 	});
 	// Sanitize with DOMPurify for safe {@html} injection.
 	// Preserves Shiki inline color attributes on code tokens.
@@ -63,24 +63,16 @@ const markedInstance = new Marked(
 	markedHighlight({
 		async: true,
 		highlight: async (code: string, lang: string): Promise<string> => {
-			// No language specified: return the original code so marked-highlight
-			// leaves the token unmodified and renders a plain <pre><code> block.
-			// Returning "" would replace the code content with nothing (empty block).
-			if (!lang) {
-				return code;
-			}
+			// Leave an untagged fence plain unless it contains a clip marker.
+			if (!lang && !hasTruncationMarker(code)) return code;
 			// Mermaid blocks are rendered as diagrams, not syntax-highlighted —
 			// pass the source through untouched (the code renderer below emits the
 			// carrier). Skips a pointless Shiki pass on every diagram.
 			if (lang === "mermaid") {
 				return code;
 			}
-			const highlighter = await getHighlighter();
-			return highlighter.codeToHtml(code, {
-				lang: normalizeLang(lang),
-				theme: SYNTAX_THEME,
-				transformers: [heredocTransformer()],
-			});
+			// Sanitize once after parsing the complete Markdown document.
+			return highlightCode(code, lang, (html) => html);
 		},
 	}),
 	{

@@ -169,7 +169,7 @@ export async function highlightToHtml(
 	return h.codeToHtml(code, {
 		lang: normalizeLang(lang),
 		theme: SYNTAX_THEME,
-		transformers: [heredocTransformer(), truncationMarkerTransformer()],
+		transformers: [syntaxTransformer()],
 	});
 }
 
@@ -182,86 +182,35 @@ export async function highlightToHtml(
  * correctly when the grammar carries state across lines.
  *
  * Synchronous. Before the highlighter is warm this returns one plain
- * token per line (uncolored) and, for any language other than plaintext,
- * starts the lazy init so onHighlighterReady() listeners can repaint.
+ * token per line (uncolored) and starts lazy init for a supported language or
+ * a clip marker, so onHighlighterReady() listeners can repaint.
  */
 export function highlightToTokens(code: string, lang: string | null | undefined): ThemedToken[][] {
 	const h = highlighter;
 	if (!h) {
-		if (normalizeLang(lang) !== PLAINTEXT) startHighlighter();
+		if (normalizeLang(lang) !== PLAINTEXT || hasTruncationMarker(code)) startHighlighter();
 		// Fallback: one token per line, no color. Preserves layout so
 		// callers don't need to special-case the unwarmed path.
 		return code.split("\n").map((line) => [{ content: line, offset: 0 } as ThemedToken]);
 	}
-	const normalized = normalizeLang(lang);
-	if (normalized === "bash") {
-		return highlightBashTokens(
-			code,
-			(source) => h.codeToTokens(source, { lang: "bash", theme: SYNTAX_THEME }).tokens,
-			SYNTAX_THEME,
-		);
-	}
-	if (normalized !== PLAINTEXT) {
-		const cut = highlightAcrossCuts(
-			code,
-			(source, grammarState) =>
-				h.codeToTokens(source, {
-					lang: normalized,
-					theme: SYNTAX_THEME,
-					...(grammarState ? { grammarState } : {}),
-				}),
-			() =>
-				truncationMarkerStyle(
-					(c) => h.codeToTokens(c, { lang: "javascript", theme: SYNTAX_THEME }).tokens,
-					SYNTAX_THEME,
-				),
-		);
-		if (cut) return cut;
-	}
-	const result = h.codeToTokens(code, {
-		lang: normalized,
-		theme: SYNTAX_THEME,
-	});
-	return result.tokens;
-}
-
-/**
- * Shiki transformer applying the heredoc correction to HTML output
- * (`codeToHtml` runs `tokens` hooks; `codeToTokens` does not, so
- * highlightToTokens calls highlightBashTokens directly).
- */
-export function heredocTransformer(): ShikiTransformer {
-	return {
-		name: "bound:heredoc",
-		tokens() {
-			// `theme` exists only on the single-theme arm of the options union.
-			const { lang, theme } = this.options as { lang?: unknown; theme?: unknown };
-			if (lang !== "bash" || typeof theme !== "string") return;
-			return highlightBashTokens(
-				this.source,
-				(source) => this.codeToTokens(source, { lang: "bash", theme }).tokens,
-				theme,
-			);
-		},
-	};
+	return tokenizeCode(h.codeToTokens, code, normalizeLang(lang), SYNTAX_THEME);
 }
 
 // ---------------------------------------------------------------------------
 // Middle-cut previews (#716)
 //
-// Two producers cut the middle out of a long value and leave a marker line
-// between head and tail: Yard previews (`… truncated N chars …`) and the
-// universal tool-result cap (`... [truncated N bytes from middle; …] ...`,
-// `capToolResultContent` in strings.ts). Tokenizing the cut text as one block
-// colors the marker as whatever construct the head was inside (a JSON string,
-// usually) and leaves the tail in that wrong state. Instead the head is
-// tokenized, the marker gets the theme's comment style, and the tail resumes
-// from the head's grammar state, so it carries the color the cut interrupted.
+// Yard previews, the universal tool-result cap and aux transcript previews
+// leave a standalone marker in the code. Don't feed that marker to the grammar:
+// draw it in the theme's comment style and resume with the head's grammar state.
 // ---------------------------------------------------------------------------
 
-/** A whole line that marks a middle cut (Yard preview or tool-result cap). */
+/** A whole line inserted by a preview or tool-result cap, not source code. */
 export const TRUNCATION_MARKER_LINE =
-	/^(?:… truncated \d+ chars …|\.\.\. \[truncated \d+ bytes from middle; [^\n]*\] \.\.\.)$/;
+	/^(?:… truncated \d+ chars …|[ \t]*… \d+ more lines? · inspect|\.\.\. \[truncated \d+ bytes from middle; [^\r\n]*\] \.\.\.)\r?$/m;
+
+export function hasTruncationMarker(code: string): boolean {
+	return TRUNCATION_MARKER_LINE.test(code);
+}
 
 type SegmentTokenizer = (
 	source: string,
@@ -288,8 +237,9 @@ function highlightAcrossCuts(
 	tokenize: SegmentTokenizer,
 	markerStyle: () => TokenStyle,
 ): ThemedToken[][] | null {
-	const lines = code.split("\n");
+	const lines = code.split(/\r?\n/);
 	if (!lines.some((line) => TRUNCATION_MARKER_LINE.test(line))) return null;
+	const newlines = code.match(/\r?\n/g) ?? [];
 	const style = markerStyle();
 	const result: ThemedToken[][] = [];
 	let state: GrammarState | undefined;
@@ -304,7 +254,7 @@ function highlightAcrossCuts(
 				return out;
 			}),
 		);
-		offset += text.length + 1;
+		offset += text.length + (newlines[result.length - 1]?.length ?? 0);
 	};
 	const flush = () => {
 		if (segment.length === 0) return;
@@ -325,30 +275,32 @@ function highlightAcrossCuts(
 	return result;
 }
 
-/** Shiki transformer applying the middle-cut handling to HTML output. */
-export function truncationMarkerTransformer(): ShikiTransformer {
+function tokenizeCode(
+	codeToTokens: Highlighter["codeToTokens"],
+	code: string,
+	lang: LangTag,
+	theme: string,
+): ThemedToken[][] {
+	const tokenize = (source: string, grammarState?: GrammarState) =>
+		codeToTokens(source, { lang, theme, ...(grammarState ? { grammarState } : {}) });
+	const tokenizeWithCuts = (source: string) =>
+		highlightAcrossCuts(source, tokenize, () =>
+			truncationMarkerStyle((c) => codeToTokens(c, { lang: "javascript", theme }).tokens, theme),
+		) ?? tokenize(source).tokens;
+	return lang === "bash"
+		? highlightBashTokens(code, tokenizeWithCuts, theme)
+		: tokenizeWithCuts(code);
+}
+
+/** Shiki transformer for the same token corrections used in the terminal. */
+export function syntaxTransformer(): ShikiTransformer {
 	return {
-		name: "bound:truncation-marker",
+		name: "bound:syntax",
 		tokens() {
 			const { lang, theme } = this.options as { lang?: unknown; theme?: unknown };
-			if (typeof lang !== "string" || lang === PLAINTEXT || typeof theme !== "string") return;
-			const language = lang as BundledLanguage;
-			return (
-				highlightAcrossCuts(
-					this.source,
-					(source, grammarState) =>
-						this.codeToTokens(source, {
-							lang: language,
-							theme,
-							...(grammarState ? { grammarState } : {}),
-						}),
-					() =>
-						truncationMarkerStyle(
-							(c) => this.codeToTokens(c, { lang: "javascript", theme }).tokens,
-							theme,
-						),
-				) ?? undefined
-			);
+			if (typeof lang !== "string" || typeof theme !== "string") return;
+			if (lang !== "bash" && !hasTruncationMarker(this.source)) return;
+			return tokenizeCode(this.codeToTokens, this.source, normalizeLang(lang), theme);
 		},
 	};
 }
@@ -698,6 +650,7 @@ function highlightBashTokens(
 		);
 		openerRanges.set(span.openerLine, ranges);
 		for (let k = span.bodyStart; k < span.bodyEnd; k++) {
+			if (TRUNCATION_MARKER_LINE.test(lines[k])) continue;
 			masked[k] = "";
 			bodyOf.set(k, span);
 		}

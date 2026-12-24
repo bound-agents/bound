@@ -2,10 +2,10 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import type { ThemedToken } from "shiki";
 import {
 	getHighlighter,
-	heredocTransformer,
 	highlightToHtml,
 	highlightToTokens,
 	SYNTAX_THEME,
+	syntaxTransformer,
 } from "../syntax";
 
 // Heredoc bodies and PowerShell here-strings are literal data: their lines must
@@ -167,7 +167,7 @@ describe("bash heredoc bodies highlight as strings", () => {
 		const withT = h.codeToHtml("# x", {
 			lang: "python",
 			theme: SYNTAX_THEME,
-			transformers: [heredocTransformer()],
+			transformers: [syntaxTransformer()],
 		});
 		expect(withT).toBe(plain);
 	});
