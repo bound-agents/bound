@@ -4,7 +4,7 @@ import { applyMetricsSchema, applySchema, recordApiUsage } from "@bound/core";
 import type { BackendCapabilities, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
-import { createInternalResponsesApp } from "../internal-responses";
+import { createInternalResponsesApp, startInternalResponsesServer } from "../internal-responses";
 import { createMetricsRoutes } from "../routes/metrics";
 import { createResponsesRoutes, withUsageRecording } from "../routes/responses";
 
@@ -258,7 +258,37 @@ describe("withUsageRecording (#615)", () => {
 	});
 });
 
-describe("internal http://bound listener app (#615)", () => {
+describe("internal http://bound listener (#615)", () => {
+	it("rejects cross-origin browser requests and still accepts the guest Host", async () => {
+		const server = startInternalResponsesServer(db, bus, {
+			modelRouter: routerWith("m", () => chunkStream([{ type: "text", content: "hi" }, DONE])),
+			siteId: SITE_ID,
+			port: 0,
+		});
+		const base = `http://${server.host}:${server.port}`;
+		const send = (headers: Record<string, string>) =>
+			fetch(`${base}/v1/responses`, {
+				method: "POST",
+				headers: { "content-type": "text/plain", ...headers },
+				body: JSON.stringify({ model: "m", input: "hello" }),
+			});
+		try {
+			expect((await send({ origin: "https://foreign.example" })).status).toBe(403);
+			expect((await send({ origin: "null" })).status).toBe(403);
+			const models = await fetch(`${base}/v1/models`, {
+				headers: { "sec-fetch-site": "same-site" },
+			});
+			expect(models.status).toBe(403);
+			expect(usageRows()).toHaveLength(0);
+			const guest = await send({ host: "bound" });
+			expect(guest.status).toBe(200);
+			await guest.json();
+			expect(usageRows()[0]?.source).toBe("bms");
+		} finally {
+			server.stop();
+		}
+	});
+
 	it("serves only /v1/responses and /v1/models, tagging usage as bms", async () => {
 		const app = createInternalResponsesApp(db, bus, {
 			modelRouter: routerWith("m", () => chunkStream([{ type: "text", content: "hi" }, DONE])),

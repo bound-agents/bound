@@ -293,9 +293,16 @@ export function createFilesRoutes(db: Database, operatorUserId = "default_web_us
 		})
 
 		.get("/*", (c) => {
+			// Hono's routing path is already partially decoded. Decode the raw
+			// path once so a literal %41 remains %41 and encoded #/? stay in the name.
+			const target = c.req.url.split(/[?#]/, 1)[0].replace(/^[^:]+:\/\/[^/]*/, "");
+			let path: string;
 			try {
-				const path = c.req.path.replace(/^\/api\/files\/?/, "") || "/";
-
+				path = decodeURIComponent(target).replace(/^\/api\/files\/?/, "") || "/";
+			} catch {
+				return c.json({ error: "Invalid request path" }, 400);
+			}
+			try {
 				const file = findFileByPathActive(db, path);
 
 				if (!file) {

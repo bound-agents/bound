@@ -105,6 +105,17 @@ describe("FilePreviewModal", () => {
 		unmount();
 	});
 
+	it("previews a nested file with URL-significant characters", async () => {
+		const path = "dir/雪 100% #?%41.txt";
+		const url = "/api/files/dir/%E9%9B%AA%20100%25%20%23%3F%2541.txt";
+		dom.route("GET", url, () => ({ path, content: "exact file", is_binary: 0, size_bytes: 10 }));
+		const Comp = await load();
+		const { target, unmount } = await dom.mount(Comp, { file: meta({ path }), onClose() {} });
+		await dom.settle();
+		expect(target.querySelector(".preview-text")?.textContent).toBe("exact file");
+		unmount();
+	});
+
 	it("renders an empty file with the empty-state message", async () => {
 		dom.route("GET", /\/api\/files\//, () => ({
 			path: "empty.txt",

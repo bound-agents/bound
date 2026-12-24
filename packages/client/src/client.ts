@@ -996,28 +996,28 @@ export class BoundClient {
 	}
 
 	async renameThread(id: string, title: string): Promise<ThreadDetail> {
-		return this.json(`/api/threads/${id}`, "PATCH", { title });
+		return this.json(`/api/threads/${encodeURIComponent(id)}`, "PATCH", { title });
 	}
 
 	async getThread(id: string): Promise<ThreadDetail> {
-		return this.fetchJson(`/api/threads/${id}`);
+		return this.fetchJson(`/api/threads/${encodeURIComponent(id)}`);
 	}
 
 	/** Live child threads (aux invocations) of a thread, oldest first (#418). */
 	async listChildThreads(threadId: string): Promise<ChildThreadSummary[]> {
 		const data = await this.fetchJson<{ children: ChildThreadSummary[] }>(
-			`/api/threads/${threadId}/children`,
+			`/api/threads/${encodeURIComponent(threadId)}/children`,
 		);
 		return data.children;
 	}
 
 	async getThreadStatus(id: string): Promise<ThreadStatus> {
-		const data = await this.fetchJson(`/api/threads/${id}/status`);
+		const data = await this.fetchJson(`/api/threads/${encodeURIComponent(id)}/status`);
 		return threadStatusSchema.parse(data);
 	}
 
 	async getContextDebug(threadId: string): Promise<ContextDebugTurn[]> {
-		return this.fetchJson(`/api/threads/${threadId}/context-debug`);
+		return this.fetchJson(`/api/threads/${encodeURIComponent(threadId)}/context-debug`);
 	}
 
 	/**
@@ -1026,7 +1026,9 @@ export class BoundClient {
 	 * is cluster-wide truth without a hub round-trip (#236).
 	 */
 	async getThreadCost(threadId: string): Promise<number> {
-		const data = await this.fetchJson<{ cost_usd: number }>(`/api/threads/${threadId}/cost`);
+		const data = await this.fetchJson<{ cost_usd: number }>(
+			`/api/threads/${encodeURIComponent(threadId)}/cost`,
+		);
 		return data.cost_usd;
 	}
 
@@ -1049,7 +1051,9 @@ export class BoundClient {
 		const params = new URLSearchParams();
 		if (options?.limit) params.set("limit", String(options.limit));
 		const qs = params.toString();
-		return this.fetchJson(`/api/threads/${threadId}/messages${qs ? `?${qs}` : ""}`);
+		return this.fetchJson(
+			`/api/threads/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ""}`,
+		);
 	}
 
 	/**
@@ -1142,13 +1146,18 @@ export class BoundClient {
 	}
 
 	async redactMessage(threadId: string, messageId: string): Promise<RedactMessageResult> {
-		return this.fetchJson(`/api/threads/${threadId}/messages/${messageId}/redact`, {
-			method: "POST",
-		});
+		return this.fetchJson(
+			`/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/redact`,
+			{
+				method: "POST",
+			},
+		);
 	}
 
 	async redactThread(threadId: string): Promise<RedactThreadResult> {
-		return this.fetchJson(`/api/threads/${threadId}/redact`, { method: "POST" });
+		return this.fetchJson(`/api/threads/${encodeURIComponent(threadId)}/redact`, {
+			method: "POST",
+		});
 	}
 
 	async listFiles(): Promise<FileListEntry[]> {
@@ -1156,7 +1165,7 @@ export class BoundClient {
 	}
 
 	async getFile(path: string): Promise<AgentFile> {
-		return this.fetchJson(`/api/files/${path}`);
+		return this.fetchJson(`/api/files/${path.split("/").map(encodeURIComponent).join("/")}`);
 	}
 
 	async downloadFile(path: string): Promise<Response> {
@@ -1205,11 +1214,11 @@ export class BoundClient {
 	}
 
 	async getTask(id: string): Promise<TaskListEntry> {
-		return this.fetchJson(`/api/tasks/${id}`);
+		return this.fetchJson(`/api/tasks/${encodeURIComponent(id)}`);
 	}
 
 	async cancelTask(id: string): Promise<Task> {
-		return this.fetchJson(`/api/tasks/${id}/cancel`, { method: "POST" });
+		return this.fetchJson(`/api/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 	}
 	async updateTask(
 		id: string,
@@ -1220,7 +1229,7 @@ export class BoundClient {
 			allow_fallback?: boolean;
 		},
 	): Promise<Task> {
-		return this.json(`/api/tasks/${id}`, "PATCH", updates);
+		return this.json(`/api/tasks/${encodeURIComponent(id)}`, "PATCH", updates);
 	}
 
 	async listAdvisories(options?: { status?: AdvisoryStatus }): Promise<Advisory[]> {
@@ -1235,19 +1244,19 @@ export class BoundClient {
 	}
 
 	async approveAdvisory(id: string, note: string): Promise<Advisory> {
-		return this.json(`/api/advisories/${id}/approve`, "POST", { note });
+		return this.json(`/api/advisories/${encodeURIComponent(id)}/approve`, "POST", { note });
 	}
 
 	async dismissAdvisory(id: string, note: string): Promise<Advisory> {
-		return this.json(`/api/advisories/${id}/dismiss`, "POST", { note });
+		return this.json(`/api/advisories/${encodeURIComponent(id)}/dismiss`, "POST", { note });
 	}
 
 	async deferAdvisory(id: string, note: string): Promise<Advisory> {
-		return this.json(`/api/advisories/${id}/defer`, "POST", { note });
+		return this.json(`/api/advisories/${encodeURIComponent(id)}/defer`, "POST", { note });
 	}
 
 	async applyAdvisory(id: string, note: string): Promise<Advisory> {
-		return this.json(`/api/advisories/${id}/apply`, "POST", { note });
+		return this.json(`/api/advisories/${encodeURIComponent(id)}/apply`, "POST", { note });
 	}
 
 	async listWebhooks(): Promise<WebhookListEntry[]> {
@@ -1255,7 +1264,7 @@ export class BoundClient {
 	}
 
 	async getWebhook(id: string): Promise<WebhookListEntry> {
-		return this.fetchJson(`/api/webhooks/${id}`);
+		return this.fetchJson(`/api/webhooks/${encodeURIComponent(id)}`);
 	}
 
 	async createWebhook(options: CreateWebhookOptions): Promise<WebhookCreateResponse> {
@@ -1263,15 +1272,15 @@ export class BoundClient {
 	}
 
 	async updateWebhook(id: string, options: UpdateWebhookOptions): Promise<WebhookListEntry> {
-		return this.json(`/api/webhooks/${id}`, "PATCH", options);
+		return this.json(`/api/webhooks/${encodeURIComponent(id)}`, "PATCH", options);
 	}
 
 	async deleteWebhook(id: string): Promise<void> {
-		await this.fetchOk(`/api/webhooks/${id}`, { method: "DELETE" });
+		await this.fetchOk(`/api/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
 	}
 
 	async rotateWebhookSecret(id: string): Promise<WebhookRotateResponse> {
-		return this.fetchJson(`/api/webhooks/${id}/rotate`, { method: "POST" });
+		return this.fetchJson(`/api/webhooks/${encodeURIComponent(id)}/rotate`, { method: "POST" });
 	}
 
 	/**
@@ -1281,7 +1290,7 @@ export class BoundClient {
 	 * per peer host with a non-empty `sync_url`.
 	 */
 	async listWebhookUrls(id: string): Promise<WebhookUrlsResponse> {
-		return this.fetchJson(`/api/webhooks/${id}/urls`);
+		return this.fetchJson(`/api/webhooks/${encodeURIComponent(id)}/urls`);
 	}
 
 	/**
@@ -1305,7 +1314,7 @@ export class BoundClient {
 	}
 
 	async getRssFeed(id: string): Promise<RssFeedListEntry> {
-		return this.fetchJson(`/api/rss-feeds/${id}`);
+		return this.fetchJson(`/api/rss-feeds/${encodeURIComponent(id)}`);
 	}
 
 	async createRssFeed(options: CreateRssFeedOptions): Promise<RssFeedListEntry> {
@@ -1313,11 +1322,11 @@ export class BoundClient {
 	}
 
 	async updateRssFeed(id: string, options: UpdateRssFeedOptions): Promise<RssFeedListEntry> {
-		return this.json(`/api/rss-feeds/${id}`, "PATCH", options);
+		return this.json(`/api/rss-feeds/${encodeURIComponent(id)}`, "PATCH", options);
 	}
 
 	async deleteRssFeed(id: string): Promise<void> {
-		await this.fetchOk(`/api/rss-feeds/${id}`, { method: "DELETE" });
+		await this.fetchOk(`/api/rss-feeds/${encodeURIComponent(id)}`, { method: "DELETE" });
 	}
 
 	async listChecks(): Promise<CheckListEntry[]> {
@@ -1329,16 +1338,18 @@ export class BoundClient {
 	}
 
 	async updateCheck(id: string, options: UpdateCheckOptions): Promise<CheckListEntry> {
-		return this.json(`/api/checks/${id}`, "PATCH", options);
+		return this.json(`/api/checks/${encodeURIComponent(id)}`, "PATCH", options);
 	}
 
 	async deleteCheck(id: string): Promise<void> {
-		await this.fetchOk(`/api/checks/${id}`, { method: "DELETE" });
+		await this.fetchOk(`/api/checks/${encodeURIComponent(id)}`, { method: "DELETE" });
 	}
 
 	/** Test-run a check on the server host; `fire` runs for real. */
 	async runCheck(id: string, options: { fire?: boolean } = {}): Promise<CheckRunResult> {
-		return this.json(`/api/checks/${id}/run`, "POST", { fire: options.fire === true });
+		return this.json(`/api/checks/${encodeURIComponent(id)}/run`, "POST", {
+			fire: options.fire === true,
+		});
 	}
 
 	/** Live credential metadata (R-CS6: never secret material). */
@@ -1455,7 +1466,7 @@ export class BoundClient {
 	}
 
 	async detachConnectorBinding(id: string): Promise<void> {
-		await this.fetchOk(`/api/connectors/bindings/${id}`, { method: "DELETE" });
+		await this.fetchOk(`/api/connectors/bindings/${encodeURIComponent(id)}`, { method: "DELETE" });
 	}
 
 	/**
@@ -1467,7 +1478,7 @@ export class BoundClient {
 		id: string,
 		options: UpdateConnectorBindingOptions,
 	): Promise<ConnectorBindingEntry> {
-		return this.json(`/api/connectors/bindings/${id}`, "PATCH", options);
+		return this.json(`/api/connectors/bindings/${encodeURIComponent(id)}`, "PATCH", options);
 	}
 
 	async getStatus(): Promise<HostStatus> {
@@ -1815,7 +1826,7 @@ export class BoundClient {
 	}
 
 	async cancelThread(threadId: string): Promise<CancelResult> {
-		return this.fetchJson(`/api/status/cancel/${threadId}`, { method: "POST" });
+		return this.fetchJson(`/api/status/cancel/${encodeURIComponent(threadId)}`, { method: "POST" });
 	}
 
 	async getMemoryGraph(): Promise<MemoryGraphResponse> {
@@ -1873,7 +1884,7 @@ export class BoundClient {
 	async getSkill(
 		id: string,
 	): Promise<{ skill: SkillResponse; content: string; files: { path: string; size: number }[] }> {
-		return this.fetchJson(`/api/skills/${id}`);
+		return this.fetchJson(`/api/skills/${encodeURIComponent(id)}`);
 	}
 
 	async createSkill(
@@ -1905,7 +1916,7 @@ export class BoundClient {
 			compatibility?: string;
 		},
 	): Promise<{ skill: Skill }> {
-		return this.json(`/api/skills/${id}`, "PATCH", data);
+		return this.json(`/api/skills/${encodeURIComponent(id)}`, "PATCH", data);
 	}
 
 	/** Skills served by connected MCP servers across the cluster (SEP-2640). */
@@ -1922,7 +1933,7 @@ export class BoundClient {
 	}
 
 	async deleteSkill(id: string): Promise<void> {
-		await this.fetchOk(`/api/skills/${id}`, { method: "DELETE" });
+		await this.fetchOk(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" });
 	}
 }
 

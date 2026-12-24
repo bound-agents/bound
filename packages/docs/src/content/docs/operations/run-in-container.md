@@ -162,6 +162,8 @@ Place a TLS-terminating reverse proxy (such as Caddy or nginx) in front of a con
 - **Sync and webhooks (`:3000`):** Forward WebSocket upgrades on `/sync/ws` and HTTP POST requests on `/webhook/:name`. Use long read/idle timeouts on `/sync/ws` so persistent peer connections stay open.
 - **Web UI and API (`:3001`):** Require authentication at the proxy (for example, SSO, client certificates, or a private tailnet). Forward WebSocket upgrades on `/ws` and set the upstream `Host` header to `localhost:3001` so Bound's DNS-rebinding check accepts proxied requests.
 
+If your reverse proxy rewrites `Host`, it must send the browser-facing host and port in `X-Forwarded-Host`. Configure the proxy to set this header rather than trusting a client-supplied value. Without it, browser API requests and WebSocket connections receive `403 Forbidden` after upgrading. Caddy sets `X-Forwarded-Host` by default.
+
 Example Caddyfile fragment for the sync endpoint and an authenticated web endpoint:
 
 ```text

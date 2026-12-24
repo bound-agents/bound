@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { ModelRouter } from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
+import { CROSS_ORIGIN_REJECTED, checkBrowserOrigin } from "./lib/origin-guard";
 import type { BackendPricing } from "./routes/metrics.js";
 import { createResponsesRoutes } from "./routes/responses";
 
@@ -65,6 +66,12 @@ export function createInternalResponsesApp(
 		{ source: "bms", backends: config.backends ?? (() => []) },
 	);
 	return new Hono()
+		.use("*", async (c, next) => {
+			if (checkBrowserOrigin(c.req.raw, "127.0.0.1", c.req.path)) {
+				return c.json({ error: CROSS_ORIGIN_REJECTED }, 403);
+			}
+			return next();
+		})
 		.route("/v1/responses", responses)
 		.get("/v1/models", (c) =>
 			c.json({

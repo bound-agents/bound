@@ -12,7 +12,8 @@ import { serveStatic } from "@hono/bun";
 import { Hono } from "hono";
 import { decodeAssetContent } from "./embedded-assets-codec";
 import { apiTracingMiddleware, trackApiRouteHandlers } from "./lib/api-tracing";
-import { hasLoopbackHostHeader } from "./lib/loopback";
+import { hasAllowedHostHeader } from "./lib/loopback";
+import { CROSS_ORIGIN_REJECTED, checkBrowserOrigin } from "./lib/origin-guard";
 import { type ModelsConfig, mountRoutes, type RoutesConfig, registerRoutes } from "./routes/index";
 
 type AssetMap = Map<string, { content: string; contentType: string }>;
@@ -114,9 +115,24 @@ export async function createWebApp(
 	// ahead of the Host-header guard so rejected requests are traced too.
 	app.use("/api/*", apiTracingMiddleware());
 
+	const bindHost = config.webBindHost ?? "localhost";
 	app.use("*", async (c, next) => {
-		if (!hasLoopbackHostHeader(c.req.header("host"))) {
+		if (!hasAllowedHostHeader(c.req.header("host"), bindHost)) {
 			return c.json({ error: "Invalid Host header" }, 400);
+		}
+		// Hono tolerates malformed percent escapes. Validate the URL up to the
+		// query or fragment without reparsing it and normalizing dot segments.
+		const target = c.req.url.split(/[?#]/, 1)[0];
+		if (target.includes("%")) {
+			try {
+				decodeURI(target);
+			} catch {
+				return c.json({ error: "Invalid request path" }, 400);
+			}
+		}
+		// Classify using the exact path Hono matched, not the validation decode.
+		if (checkBrowserOrigin(c.req.raw, bindHost, c.req.path)) {
+			return c.json({ error: CROSS_ORIGIN_REJECTED }, 403);
 		}
 		return next();
 	});

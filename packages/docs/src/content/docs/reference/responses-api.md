@@ -174,6 +174,9 @@ limited to an `allowed_hosts` list. Only those two paths answer on `bound`, and 
 the web API on the web port stays unreachable from the guest. BMS-jailed MCP servers do not get
 this route.
 
+The internal listener also [rejects cross-origin browser requests](/bound/reference/http-api/).
+Guest commands such as `curl` can still call it without an `Origin` header.
+
 ```bash
 curl http://bound/v1/responses \
   -H "Content-Type: application/json" \

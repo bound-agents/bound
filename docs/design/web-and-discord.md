@@ -48,10 +48,13 @@
 
 Both `WebServer` handles expose `start()`, `stop()` (`server.stop(true)`), `address()`, and `port()` (reading back the live OS-assigned port when started with `port: 0` in tests).
 
-Because `/api/*`, `/v1/responses`, and `/ws` carry no bearer authentication, `createWebServer` enforces two loopback guards:
+Because `/api/*`, `/v1/responses`, and `/ws` carry no bearer authentication, `createWebServer` enforces three guards:
 
 1. **Bind-host refusal (`assertSafeWebBindHost`):** Startup throws unless `host` is in `LOOPBACK_HOSTS` (`localhost`, `127.0.0.1`, `::1`, `[::1]`) or `BOUND_ALLOW_UNSAFE_WEB_BIND=1` is set explicitly.
-2. **DNS-rebinding `Host` check (`hasLoopbackHostHeader`):** Both Hono's global `app.use("*")` middleware and the `/ws` WebSocket upgrade branch strip any `:port` suffix (preserving IPv6 brackets) and reject requests whose `Host` header resolves outside `LOOPBACK_HOSTS` with `400 Invalid Host header`. Requests with no `Host` header pass.
+2. **DNS-rebinding `Host` check (`hasAllowedHostHeader`, `lib/loopback.ts`):** Both Hono's global `app.use("*")` middleware and the `/ws` WebSocket upgrade branch strip any `:port` suffix (preserving IPv6 brackets) and reject requests whose `Host` header names neither a loopback host nor the configured bind host (`webBindHost`, defaulting to the listener's `host`; wildcard binds such as `0.0.0.0` and `::` add nothing) with `400 Invalid Host header`. Requests with no `Host` header pass.
+3. **Cross-origin browser check (`checkBrowserOrigin`, `lib/origin-guard.ts`):** Runs after the `Host` check in the same middleware and before `server.upgrade` on `/ws`, answering `403 Cross-origin request rejected`. It applies to every method on `/api/*`, `/v1/*`, and `/ws` (GET routes can have side effects), to any WebSocket upgrade, and to unsafe methods (anything but `GET`/`HEAD`/`OPTIONS`) on other paths. A `Sec-Fetch-Site` of `cross-site` or `same-site` is rejected outright, which also covers other localhost ports. A present `Origin` must be `http(s)` and equal the request's `Host` authority or the first `X-Forwarded-Host` authority (default ports normalized); with no `Host` header its host name must pass the `Host` allow-list. `Origin: null` (sandboxed MCP App frames, `file:` pages, cross-origin redirects) is rejected. Requests with neither header (`boundless`, `boundctl`, `curl`) pass, so the check does not authenticate non-browser callers ([#21](https://github.com/bound-agents/bound/issues/21)). Cross-site navigations to the UI and `GET /oauth/mcp/callback` still pass. The sync listener (`/sync/ws`, `/webhook/:name`) has neither guard.
+
+The HTTP check uses Hono's matched request path (`c.req.path`); malformed percent escapes and invalid percent-encoded UTF-8 in the request path receive `400` before any handler runs. The WebSocket upgrade path is dispatched directly by Bun and uses the same path for dispatch and the check.
 
 ### HTTP Route Surface and Key Boundaries
 

@@ -5,7 +5,8 @@ import { createWsHandlers, WsConnectionManager } from "@bound/sync";
 import type { SyncAppConfig, WebAppConfig } from "./index";
 import { createWebApp } from "./index";
 import type { EmitToolCancel, HandleMessageTracker } from "./lib/handler-types";
-import { hasLoopbackHostHeader, isLoopbackHost } from "./lib/loopback";
+import { hasAllowedHostHeader, isLoopbackHost } from "./lib/loopback";
+import { CROSS_ORIGIN_REJECTED, checkBrowserOrigin } from "./lib/origin-guard";
 import { instrumentSyncWebSocketHandlers } from "./sync-websocket-lifecycle.js";
 import type { TerminalSessionManager } from "./terminal-sessions";
 import { handleWebhookRequest, MAX_WEBHOOK_BODY_BYTES } from "./webhook-handler.js";
@@ -102,8 +103,10 @@ export async function createWebServer(
 		terminalSessions,
 		...shared
 	} = config;
+	const webBindHost = shared.webBindHost ?? host;
 	const app = await createWebApp(db, eventBus, {
 		...shared,
+		webBindHost,
 		modelsConfig: models,
 		emitToolCancel: wsHandler.emitToolCancel,
 		onRequest: (method, path) => logger.debug("request", { method, path }),
@@ -129,8 +132,12 @@ export async function createWebServer(
 				fetch(request: Request, server) {
 					const url = new URL(request.url);
 					if (url.pathname === "/ws" && request.headers.get("upgrade") === "websocket") {
-						if (!hasLoopbackHostHeader(request.headers.get("host"))) {
+						if (!hasAllowedHostHeader(request.headers.get("host"), webBindHost)) {
 							return new Response("Invalid Host header", { status: 400 });
+						}
+						// Chat and web terminals ride this socket; a foreign page must not open it.
+						if (checkBrowserOrigin(request, webBindHost, url.pathname)) {
+							return new Response(CROSS_ORIGIN_REJECTED, { status: 403 });
 						}
 						if (server.upgrade(request, { data: undefined })) {
 							return;

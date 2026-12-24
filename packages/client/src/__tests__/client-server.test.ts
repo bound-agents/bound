@@ -329,6 +329,21 @@ describe("BoundClient HTTP — files", () => {
 		expect((file as { content: string }).content).toBe("hi");
 	});
 
+	it.each([
+		["100%.txt", "100%25.txt"],
+		["/nested/50%off.md", "/nested/50%25off.md"],
+		["dir %41/雪 #?.txt", "dir%20%2541/%E9%9B%AA%20%23%3F.txt"],
+	])("getFile encodes each segment of %s", async (path, encoded) => {
+		fake.route(`GET /api/files/${encoded}`, () => json({ path }));
+		expect(await client.getFile(path)).toMatchObject({ path });
+	});
+
+	it("encodes an id as one path segment", async () => {
+		const id = "a/%41 #?雪";
+		fake.route("GET /api/tasks/a%2F%2541%20%23%3F%E9%9B%AA", () => json({ id }));
+		expect(await client.getTask(id)).toMatchObject({ id });
+	});
+
 	it("downloadFile returns the raw Response for a 200", async () => {
 		fake.route("GET /api/files/download", () => new Response("raw-bytes", { status: 200 }));
 		const res = await client.downloadFile("some/path.bin");

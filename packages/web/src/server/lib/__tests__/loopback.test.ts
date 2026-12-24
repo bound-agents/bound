@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { extractHostName, hasLoopbackHostHeader, isLoopbackHost } from "../loopback";
+import {
+	extractHostName,
+	hasAllowedHostHeader,
+	isAllowedWebHostName,
+	isLoopbackHost,
+} from "../loopback";
 
 describe("loopback helpers", () => {
 	it("recognizes every loopback spelling, including ::1", () => {
@@ -17,8 +22,18 @@ describe("loopback helpers", () => {
 	});
 
 	it("accepts a missing Host header and rejects a non-loopback one", () => {
-		expect(hasLoopbackHostHeader(null)).toBe(true);
-		expect(hasLoopbackHostHeader("[::1]:3001")).toBe(true);
-		expect(hasLoopbackHostHeader("evil.example.com:3001")).toBe(false);
+		expect(hasAllowedHostHeader(null)).toBe(true);
+		expect(hasAllowedHostHeader("[::1]:3001")).toBe(true);
+		expect(hasAllowedHostHeader("evil.example.com:3001")).toBe(false);
+	});
+
+	it("accepts the configured specific bind host but never a wildcard bind", () => {
+		expect(hasAllowedHostHeader("bound.lan:3001", "bound.lan")).toBe(true);
+		expect(hasAllowedHostHeader("BOUND.LAN", "bound.lan")).toBe(true);
+		expect(hasAllowedHostHeader("other.lan:3001", "bound.lan")).toBe(false);
+		expect(hasAllowedHostHeader("0.0.0.0:3001", "0.0.0.0")).toBe(false);
+		expect(isAllowedWebHostName("[::]", "::")).toBe(false);
+		expect(isAllowedWebHostName("[fd00::1]", "fd00::1")).toBe(true);
+		expect(isAllowedWebHostName("localhost", "0.0.0.0")).toBe(true);
 	});
 });

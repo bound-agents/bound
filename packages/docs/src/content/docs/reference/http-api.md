@@ -8,8 +8,16 @@ under `/api/*`. Webhook delivery ingress runs separately on the sync server (`ht
 by default) at `/webhook/:name`.
 
 By default, the web server accepts requests with `Host` headers matching `localhost`, `127.0.0.1`,
-or `[::1]`. See [Security boundaries](/bound/concepts/security-boundaries/) before exposing the
-server beyond loopback.
+`[::1]`, or a specific `WEB_BIND_HOST` name. It rejects browser requests from other origins with
+`403`: a `/ws` connection, any `/api/*` or `/v1/*` request, or a request to another path using a
+method other than `GET`, `HEAD`, or `OPTIONS`. The check rejects `Origin: null`, an `Origin` with a
+different host or port, and `Sec-Fetch-Site: cross-site` or `same-site`. Clients such as `boundless`
+and `curl` that send neither header are not affected by the origin check.
+
+If a reverse proxy rewrites `Host`, set `X-Forwarded-Host` to the browser-facing host and port.
+Without it, affected browser requests receive `403` after upgrading. See
+[Reverse proxy setup](/bound/operations/run-in-container/#reverse-proxy-setup) and
+[Security boundaries](/bound/concepts/security-boundaries/) before exposing the server beyond loopback.
 
 For stateless OpenAI-compatible inference at `POST /v1/responses`, see the
 [Responses API reference](/bound/reference/responses-api/).
@@ -183,6 +191,7 @@ Notes on memory endpoints:
 | `GET /api/mcp-challenges/by-server` | List OAuth challenge status per MCP server |
 | `POST /api/mcp-challenges/:id/claim` | Claim a pending OAuth challenge |
 | `GET /api/files` | List virtual filesystem entries |
+| `GET /api/files/*` | Read a virtual file by path |
 | `GET /api/files/download` | Download a virtual file |
 | `POST /api/files/upload` | Upload a virtual file |
 | `GET /api/agent-name` | Read the main agent's name as `{ agent_name, modified_at, max_length }`; `agent_name` is `null` when unset |
@@ -193,6 +202,10 @@ Notes on memory endpoints:
 | `GET /api/status/network` | Read cluster network and sync status |
 | `POST /api/status/cancel/:threadId` | Cancel an active turn on a thread |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |
+
+To read a virtual file, percent-encode each path segment and keep the `/` separators.
+For example, read `reports/100%.txt` at `/api/files/reports/100%25.txt`.
+Malformed path escapes return `400`.
 
 `POST /api/persona` accepts an optional `expected_modified_at` for optimistic concurrency and
 returns `409 Conflict` when it does not match the stored `modified_at`. `GET /api/status/network`
