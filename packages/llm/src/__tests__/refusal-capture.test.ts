@@ -399,9 +399,15 @@ describe("createModelRouter refusal capture", () => {
 	};
 
 	async function refuseThrough(router: ReturnType<typeof createModelRouter>): Promise<void> {
-		await drain(
+		const chunks = await drain(
 			router.getBackend("o").chat({ model: "m", messages: [{ role: "user", content: "hi" }] }),
-		).catch(() => undefined);
+		);
+		expect(chunks.at(-1)).toMatchObject({
+			type: "done",
+			finish_reason: "content-filter",
+			usage: { output_tokens: 0 },
+			declined: { kind: "model-declined", vendor: "openai", substitutable: true },
+		});
 	}
 
 	it("writes nothing on a refusal when no recorder is configured (the default)", async () => {
@@ -418,7 +424,7 @@ describe("createModelRouter refusal capture", () => {
 			]),
 		});
 		await refuseThrough(router);
-		expect(requests).toBeGreaterThan(0);
+		expect(requests).toBe(1);
 		expect(readdirSync(root)).toEqual([]);
 	});
 
@@ -437,8 +443,7 @@ describe("createModelRouter refusal capture", () => {
 			refusalCapture: new RefusalCaptureRecorder({ dir, retentionMs: 60_000, maxFiles: 10 }),
 		});
 		await refuseThrough(router);
-		// The driver may re-send within one attempt; the capture holds the last body sent.
-		expect(sent.length).toBeGreaterThan(0);
-		expect(bodies().map((f) => readFileSync(join(dir, f), "utf8"))).toEqual([sent.at(-1)]);
+		expect(sent).toHaveLength(1);
+		expect(bodies().map((f) => readFileSync(join(dir, f), "utf8"))).toEqual(sent);
 	});
 });

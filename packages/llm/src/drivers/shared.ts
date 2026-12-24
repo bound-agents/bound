@@ -139,8 +139,9 @@ export const EMPTY_COMPLETION_MAX_RETRIES = 2;
  * substantive chunk is yielded, `sawContent` latches and the turn can no
  * longer be retried — content already on the wire cannot be un-yielded, so a
  * streamed turn whose usage happens to round to 0 is passed through as-is.
- * Errors are not retried: `mapChunks` throws on error events, which propagates
- * out to the driver's existing `mapError` path.
+ * Refusals are terminal even without content or output tokens. Errors are not
+ * retried: `mapChunks` throws on error events, which propagates out to the
+ * driver's existing `mapError` path.
  */
 export function withEmptyRetry(
 	runAttempt: () => AsyncIterable<StreamChunk>,
@@ -193,7 +194,8 @@ export function withEmptyRetry(
 						const chunk = next.value;
 						if (chunk.type === "done") {
 							sawDone = true;
-							const isEmpty = !sawContent && chunk.usage.output_tokens === 0;
+							const isDeclined = chunk.declined != null || chunk.finish_reason === "content-filter";
+							const isEmpty = !isDeclined && !sawContent && chunk.usage.output_tokens === 0;
 							if (isEmpty && !isLastAttempt && !opts.isAborted()) {
 								// Swallow this empty `done` and re-issue. Nothing substantive
 								// was yielded, so the consumer never sees the discarded turn.
@@ -209,7 +211,7 @@ export function withEmptyRetry(
 								retrying = true;
 								break;
 							}
-							outcome = isEmpty ? "empty" : "success";
+							outcome = isDeclined ? "declined" : isEmpty ? "empty" : "success";
 							recordLlmDriverMetric("attempt", 1, { ...dimensions, outcome });
 							requestSpan.setAttribute("llm.outcome", outcome);
 							for (const [type, value] of [

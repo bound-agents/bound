@@ -13,7 +13,7 @@ import {
 } from "../drivers/shared";
 import type { StreamChunk } from "../types";
 
-function emptyDone(): StreamChunk {
+function emptyDone(): Extract<StreamChunk, { type: "done" }> {
 	return {
 		type: "done",
 		usage: {
@@ -98,6 +98,39 @@ describe("LLM driver metrics", () => {
 			]),
 		);
 		setLlmDriverMetricRecorderForTest();
+	});
+
+	it("yields a zero-token refusal unchanged on the first attempt", async () => {
+		const refusal: StreamChunk = {
+			...emptyDone(),
+			finish_reason: "content-filter",
+			declined: {
+				kind: "model-declined",
+				vendor: "openai",
+				category: null,
+				raw_reason: "content_filter",
+				substitutable: true,
+			},
+		};
+		let attempts = 0;
+		async function* run(): AsyncIterable<StreamChunk> {
+			attempts++;
+			yield refusal;
+		}
+
+		const chunks: StreamChunk[] = [];
+		for await (const chunk of withEmptyRetry(run, {
+			maxRetries: 2,
+			isAborted: () => false,
+			providerName: "test-provider",
+			modelId: "test-model",
+		})) {
+			chunks.push(chunk);
+		}
+
+		expect(attempts).toBe(1);
+		expect(chunks).toHaveLength(1);
+		expect(chunks[0]).toBe(refusal);
 	});
 
 	it("traces every physical backend request and annotates empty retries", async () => {
