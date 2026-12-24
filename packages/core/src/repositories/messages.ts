@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { type Message, type MessageRole, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
-import { sql } from "kysely";
+import { type SqlBool, sql } from "kysely";
 import { chunkKeys, getAll, getOne, queryBuilder, withRows } from "../query-builder";
 
 /**
@@ -503,6 +503,83 @@ export function exceedsLiveMessageProjectionLimit(
 			threadId,
 		) !== null
 	);
+}
+
+/** Range named by a delegation `range` segment, as the receiver resolves it. */
+export interface LiveMessageProjectionRange {
+	anchorCreatedAt: string;
+	count: number;
+}
+
+// UTF-8 byte order (SQLite BINARY) and UTF-16 unit order (JS `<=`) agree when
+// one side is ASCII: the first differing character decides both comparisons.
+function isAscii(value: string): boolean {
+	for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 0x7f) return false;
+	return true;
+}
+
+/**
+ * The rows a range pointer names, read up to the last returned row only.
+ *
+ * Same result as taking the newest `windowLimit` live rows, reversing them to
+ * (created_at, rowid) ASC, dropping `skip` rows and rows whose `created_at` is
+ * after the anchor (JS string order), then keeping the first `count`. A short
+ * result therefore holds every match in the window. Neither the window bound
+ * nor the anchor filter reads `content`, and the partial live index supplies
+ * the order, so rows after the range are never visited.
+ */
+export function listLiveMessageProjectionRange(
+	db: Database,
+	threadId: string,
+	{ anchorCreatedAt, count }: LiveMessageProjectionRange,
+	windowLimit: number,
+	skip: (row: Message) => boolean,
+): Message[] {
+	if (count <= 0) return [];
+	const rowId = sql<number>`rowid`;
+	// One read snapshot: a concurrent insert must not move the window between reads.
+	return db.transaction(() => {
+		// Index-only: the oldest row of the newest-first window, if the window is full.
+		const start = getOne(
+			db,
+			queryBuilder
+				.selectFrom("messages")
+				.select(["created_at", rowId.as("rid")])
+				.where("thread_id", "=", threadId)
+				.where("deleted", "=", sql<number>`0`)
+				.orderBy("created_at", "desc")
+				.orderBy(rowId, "desc")
+				.limit(1)
+				.offset(windowLimit - 1),
+			threadId,
+		);
+		let query = queryBuilder
+			.selectFrom("messages")
+			.select(MESSAGE_PROJECTION_COLUMNS)
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", sql<number>`0`);
+		if (isAscii(anchorCreatedAt)) query = query.where("created_at", "<=", anchorCreatedAt);
+		if (start) {
+			query = query
+				.where("created_at", ">=", start.created_at)
+				.where(sql<SqlBool>`(created_at, rowid) >= (${start.created_at}, ${start.rid})`);
+		}
+		return withRows(
+			db,
+			query.orderBy("created_at", "asc").orderBy(rowId, "asc").$castTo<Message>(),
+			(rows) => {
+				const out: Message[] = [];
+				for (const row of rows) {
+					// Repeat the anchor test in JS: it is the authority for non-ASCII anchors.
+					if (skip(row) || !(row.created_at <= anchorCreatedAt)) continue;
+					out.push(row);
+					if (out.length === count) break;
+				}
+				return out;
+			},
+			threadId,
+		);
+	})();
 }
 
 export function listLiveMessageProjectionByThreadSince(

@@ -28,8 +28,8 @@ import type { Database } from "bun:sqlite";
 import {
 	exceedsLiveMessageProjectionLimit,
 	getLatestChangeLogHlcForRows,
-	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessageProjectionPrefix,
+	listLiveMessageProjectionRange,
 } from "@bound/core";
 import type { LLMMessage } from "@bound/llm";
 import { type ContextSegment, HLC_ZERO, type Message } from "@bound/shared";
@@ -45,13 +45,6 @@ const HARD_LIMIT = 100_000;
 /** Driver-agnostic deep equality via canonical JSON. */
 function bytesEqual(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
-}
-
-/** Legacy wire range window. Keep the read order and filters for old pointers. */
-function loadRowsAsc(db: Database, threadId: string): Message[] {
-	const newestFirst = listLiveMessageProjectionByThreadNewestFirst(db, threadId, HARD_LIMIT);
-	// `.reverse()` mutates, but `newestFirst` is a fresh array from the finder.
-	return newestFirst.reverse().filter((row) => !isYardClientBookkeepingRow(row));
 }
 
 export interface SegmentAssembledMessagesParams {
@@ -213,15 +206,21 @@ export function resolveSegments(
 			continue;
 		}
 
-		// range: load live rows ASC, clamp to the anchor, take the leading count.
-		const rowsAsc = loadRowsAsc(db, segment.thread_id);
-		const upToAnchor = rowsAsc.filter((r) => r.created_at <= segment.anchor_created_at);
-		if (upToAnchor.length < segment.count) {
+		// range: the first `count` live, non-Yard rows up to the anchor, counted from
+		// the start of the newest-HARD_LIMIT window. Reads stop at the last row.
+		const window = listLiveMessageProjectionRange(
+			db,
+			segment.thread_id,
+			{ anchorCreatedAt: segment.anchor_created_at, count: segment.count },
+			HARD_LIMIT,
+			isYardClientBookkeepingRow,
+		);
+		// A short read holds every matching row, so its length is the legacy count.
+		if (window.length < segment.count) {
 			throw new Error(
-				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${upToAnchor.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
+				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${window.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
 			);
 		}
-		const window = upToAnchor.slice(0, segment.count);
 		for (const m of annotateMessages({ messages: window, nowMs })) {
 			out.push(m);
 		}
