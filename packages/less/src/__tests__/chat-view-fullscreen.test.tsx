@@ -86,6 +86,38 @@ const manyMessages = Array.from({ length: 30 }, (_, i) =>
 );
 
 describe("ChatView fullscreen", () => {
+	it.each(["click", "Alt+i"])("opens the full clipped thinking card via %s", async (trigger) => {
+		const reasoning = Array.from({ length: 8 }, (_, i) => `Reasoning step ${i + 1}`);
+		const { lastFrame, stdin } = render(
+			<ChatView
+				{...makeProps({
+					messages: [
+						msg({
+							id: "think",
+							role: "assistant",
+							content: JSON.stringify([{ type: "thinking", thinking: reasoning.join("\n") }]),
+						}),
+					],
+				})}
+			/>,
+		);
+		const readFrame = () => stripAnsi(lastFrame() ?? "");
+		await expect.poll(readFrame).toContain(reasoning[7]);
+		const collapsed = readFrame();
+		expect(collapsed).toContain("∴ thinking · 8 lines · inspect");
+		expect(collapsed).not.toContain(reasoning[0]);
+		if (trigger === "click") {
+			const y = collapsed.split("\n").findIndex((row) => row.includes(reasoning[7])) + 1;
+			emitFullscreenMouse(parseSgrMouse(`\u001B[<0;5;${y}M\u001B[<0;5;${y}m`) ?? []);
+		} else {
+			stdin.write("\u001Bi");
+		}
+		await expect.poll(readFrame, { timeout: 2000 }).toContain(reasoning[0]);
+		const opened = readFrame();
+		expect(opened).toContain("thinking · full reasoning");
+		for (const line of reasoning) expect(opened).toContain(line);
+	});
+
 	it("follows the bottom of a long transcript inside the viewport", async () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
