@@ -8,7 +8,6 @@ import {
 	findTaskById,
 	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
-	getLatestChangeLogHlcForRows,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessagesByThreadNewestFirst,
 	recordContextDebug,
@@ -70,13 +69,11 @@ import {
 	describeRetiredShellTool,
 	errorPayloadSchema,
 	formatError,
-	HLC_ZERO,
 	INLINE_MEDIA_METADATA_KEY,
 	injectTraceContext,
 	inlineMediaReplyMarker,
 	parseJsonSafe,
 } from "@bound/shared";
-import { getConfirmedSyncWatermark } from "@bound/sync";
 import type { Context, Span } from "@opentelemetry/api";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
@@ -111,7 +108,7 @@ import {
 } from "./agent-loop-utils";
 import { applyActualUsageToContextDebug } from "./context-assembly";
 import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
-import { segmentAssembledMessages } from "./delegation-segments";
+import { getCandidateConfirmedWatermark, segmentConfirmedMessages } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
@@ -1075,37 +1072,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					taskId: this.config.taskId,
 				});
 			let startedAt = performance.now();
-			const candidateWatermarks = resolution.hosts.map((h) =>
-				getConfirmedSyncWatermark(this.ctx.db, h.site_id),
-			);
-			const minConfirmedWatermark =
-				candidateWatermarks.length > 0
-					? // biome-ignore lint/complexity/useMathMinMax: HLC watermarks are strings
-						candidateWatermarks.reduce((min, w) => (w < min ? w : min))
-					: HLC_ZERO;
+			const minConfirmedWatermark = getCandidateConfirmedWatermark(this.ctx.db, resolution.hosts);
 			log("confirmed-watermarks", startedAt);
 			startedAt = performance.now();
-			const rowIds = listLiveMessageProjectionByThreadNewestFirst(
-				this.ctx.db,
-				this.config.threadId,
-				100_000,
-			).map((m) => m.id);
-			log("message-projection", startedAt);
-			startedAt = performance.now();
-			const latestHlcByRow = getLatestChangeLogHlcForRows(this.ctx.db, rowIds);
-			log("latest-message-hlcs", startedAt);
-			startedAt = performance.now();
-			const segments = segmentAssembledMessages({
-				db: this.ctx.db,
-				threadId: this.config.threadId,
-				producerMessages: frame.messages,
-				nowMs: frame.assembled.assemblyNowMs,
-				isRangeCoverable: (row) => {
-					const hlc = latestHlcByRow.get(row.id);
-					// No change_log row => not confirmed-synced => not coverable.
-					return hlc !== undefined && hlc <= minConfirmedWatermark;
+			const segments = segmentConfirmedMessages(
+				{
+					db: this.ctx.db,
+					threadId: this.config.threadId,
+					producerMessages: frame.messages,
+					nowMs: frame.assembled.assemblyNowMs,
 				},
-			});
+				minConfirmedWatermark,
+			);
 			log("segment-context", startedAt);
 
 			const inferencePayload: InferenceRequestPayload = {

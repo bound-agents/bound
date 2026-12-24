@@ -4,7 +4,7 @@
  * Repository functions are synchronous, so Kysely never executes anything: the
  * `DummyDriver` has no connection, and callers compile a query and run
  * `compiled.sql` / `compiled.parameters` through the existing `db.query(...)`.
- * `getOne` / `getAll` do that and carry the builder's inferred row type.
+ * `getOne`, `getAll`, and `withRows` carry the builder's inferred row type.
  */
 
 import type { Database, SQLQueryBindings } from "bun:sqlite";
@@ -52,6 +52,28 @@ export function getAll<O>(db: Database, query: Compilable<O>, threadId?: string)
 		() => {
 			const { sql, params } = compileForBun(query);
 			return db.query<O, SQLQueryBindings[]>(sql).all(...params);
+		},
+		threadId,
+	);
+}
+
+/** Consume a lazy read synchronously; the statement is finalized even on early exit. */
+export function withRows<O, T>(
+	db: Database,
+	query: Compilable<O>,
+	consume: (rows: Iterable<O>) => T,
+	threadId?: string,
+): T {
+	return withEventLoopLabel(
+		"query",
+		() => {
+			const { sql, params } = compileForBun(query);
+			const statement = db.prepare<O, SQLQueryBindings[]>(sql);
+			try {
+				return consume(statement.iterate(...params));
+			} finally {
+				statement.finalize();
+			}
 		},
 		threadId,
 	);

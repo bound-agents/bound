@@ -6,10 +6,9 @@
  * producer/consumer pair that round-trips an assembled message list through
  * that wire format:
  *
- *   - {@link segmentAssembledMessages} (PRODUCER) compresses the longest
- *     confirmed-synced leading prefix of the producer's assembled messages into
- *     ONE `range` segment (a kilobytes-sized pointer regardless of token count)
- *     and ships the rest verbatim as `inline` segments.
+ *   - The producer compresses a bounded, confirmed-synced leading prefix of
+ *     its assembled messages into one `range` pointer and ships the rest as
+ *     `inline` segments.
  *   - {@link resolveSegments} (CONSUMER) rebuilds the exact same `LLMMessage[]`
  *     on the target host by re-running the Stage-1 projection finder + Stage-5
  *     annotation the producer used for the range, and trusting `inline` bytes.
@@ -26,31 +25,29 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { listLiveMessageProjectionByThreadNewestFirst } from "@bound/core";
+import {
+	exceedsLiveMessageProjectionLimit,
+	getLatestChangeLogHlcForRows,
+	listLiveMessageProjectionByThreadNewestFirst,
+	listLiveMessageProjectionPrefix,
+} from "@bound/core";
 import type { LLMMessage } from "@bound/llm";
-import type { ContextSegment, Message } from "@bound/shared";
+import { type ContextSegment, HLC_ZERO, type Message } from "@bound/shared";
+import { getConfirmedSyncWatermark } from "@bound/sync";
 import { annotateMessages } from "./annotation/annotate";
+import { getMessageSourceId } from "./source-locator";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
-/**
- * Hard cap on how many live message rows the producer/consumer load when
- * reproducing a thread's history. A thread can never realistically reach this,
- * so it functions as "load everything" while staying a bounded query.
- */
-const HARD_LIMIT = 100000;
+// Part of the legacy receiver's range semantics: it takes its newest 100,000
+// live rows BEFORE reversing and filtering Yard bookkeeping rows.
+const HARD_LIMIT = 100_000;
 
 /** Driver-agnostic deep equality via canonical JSON. */
 function bytesEqual(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/**
- * Loads a thread's live message rows oldest-first (ASC), minus Yard
- * client-dispatch bookkeeping rows. The SAME filter must run on producer and
- * consumer (both call this loader) or the range's `count` stops describing
- * the same rows on both sides and R-UD10 fires. Mirrors cold Stage 1 and the
- * warm delta path — see yard-client-rows.ts.
- */
+/** Legacy wire range window. Keep the read order and filters for old pointers. */
 function loadRowsAsc(db: Database, threadId: string): Message[] {
 	const newestFirst = listLiveMessageProjectionByThreadNewestFirst(db, threadId, HARD_LIMIT);
 	// `.reverse()` mutates, but `newestFirst` is a fresh array from the finder.
@@ -81,69 +78,121 @@ export interface SegmentAssembledMessagesParams {
 	isRangeCoverable: (messageRow: Message) => boolean;
 }
 
-/**
- * PRODUCER. Builds the segment list. The range covers the LONGEST LEADING RUN
- * of `producerMessages` that is byte-identical to the consumer-reproducible
- * annotation of confirmed-synced Stage-1 rows; everything after ships inline.
- */
+/** A range has to resolve on every eligible route, including failover routes. */
+export function getCandidateConfirmedWatermark(
+	db: Database,
+	candidates: readonly { site_id: string }[],
+): string {
+	const watermarks = candidates.map(({ site_id }) => getConfirmedSyncWatermark(db, site_id));
+	return watermarks.length > 0
+		? // biome-ignore lint/complexity/useMathMinMax: HLC watermarks are strings
+			watermarks.reduce((min, watermark) => (watermark < min ? watermark : min))
+		: HLC_ZERO;
+}
+
+/** Production gate: look up HLCs only for the bounded range candidates. */
+export function segmentConfirmedMessages(
+	params: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
+	minConfirmedWatermark: string,
+): ContextSegment[] {
+	if (minConfirmedWatermark === HLC_ZERO) return inlineMessages(params.producerMessages);
+	return segmentMessages(params, (rows) => {
+		const hlcs = getLatestChangeLogHlcForRows(
+			params.db,
+			rows.map((row) => row.id),
+		);
+		return (row) => {
+			const hlc = hlcs.get(row.id);
+			return hlc !== undefined && hlc <= minConfirmedWatermark;
+		};
+	});
+}
+
+function inlineMessages(messages: LLMMessage[]): ContextSegment[] {
+	return messages.map((message) => ({ kind: "inline", message }));
+}
+
+/** Segment with an explicit coverability predicate (used by codec tests). */
 export function segmentAssembledMessages(params: SegmentAssembledMessagesParams): ContextSegment[] {
-	const { db, threadId, producerMessages, nowMs, isRangeCoverable } = params;
+	return segmentMessages(params, () => params.isRangeCoverable);
+}
 
-	// 1. Live rows ASC + 2. annotate them exactly as the consumer will.
-	const rows = loadRowsAsc(db, threadId);
-	const annotatedRows = annotateMessages({ messages: rows, nowMs });
-
-	// 3. Walk producerMessages against annotatedRows from i=0. Extend the run
-	//    while indices align 1:1, the annotated bytes match, AND the underlying
-	//    row is confirmed-synced. The first divergence ends the run.
-	//
-	//    `annotateMessages` can insert "Model switched" developer messages, so
-	//    `annotatedRows` is not guaranteed 1:1 with `rows`. We index `rows` by a
-	//    separate cursor that only advances on a NON-injected annotated message
-	//    (injected developer messages carry no `host_origin`, unlike row-derived
-	//    messages which always do). This keeps the coverable gate aligned to the
-	//    real backing row while still comparing every annotated byte in order.
-	let runLen = 0; // number of leading producerMessages covered by the range
-	let rowCursor = 0; // index into `rows` for the coverable check + anchor
-	const limit = Math.min(producerMessages.length, annotatedRows.length);
-	for (let i = 0; i < limit; i++) {
-		const annotated = annotatedRows[i];
-		if (!bytesEqual(producerMessages[i], annotated)) break;
-
-		// Advance the backing-row cursor for any annotated message that came from
-		// a real row. Injected model-switch messages are `developer`-role with no
-		// `host_origin`; they consume no row. (Defensive: if the cursor ever runs
-		// past the rows array, treat the run as ended — cannot happen by
-		// construction since each non-injected annotated message maps to a row.)
-		const isInjected = annotated.role === "developer" && annotated.host_origin === undefined;
-		if (!isInjected) {
-			if (rowCursor >= rows.length) break;
-			if (!isRangeCoverable(rows[rowCursor])) break;
-			rowCursor++;
+function segmentMessages(
+	{
+		db,
+		threadId,
+		producerMessages,
+		nowMs,
+	}: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
+	makeGate: (rows: Message[]) => (row: Message) => boolean,
+): ContextSegment[] {
+	// An annotation-injected developer notice cannot open a range; it requires
+	// a preceding assistant row. Synthetic heads (no-history, folds, etc.)
+	// consequently need no DB work. Count only row-shaped messages in the bound.
+	if (producerMessages[0]?.host_origin === undefined) return inlineMessages(producerMessages);
+	const sourceIds: Array<string | undefined> = [];
+	let byteLimit = 0;
+	for (const message of producerMessages) {
+		if (message.host_origin === undefined) {
+			if (
+				message.role === "developer" &&
+				typeof message.content === "string" &&
+				message.content.startsWith("Model switched from ")
+			)
+				continue;
+			break;
 		}
-		runLen = i + 1;
+		sourceIds.push(getMessageSourceId(message));
+		byteLimit += Buffer.byteLength(
+			typeof message.content === "string" ? message.content : JSON.stringify(message.content),
+		);
 	}
 
-	// 4. Nothing confirmed/reproducible: everything ships inline (cold start).
-	if (runLen === 0) {
-		return producerMessages.map((message) => ({ kind: "inline", message }));
+	// Keep the receiver's live/Yard filters and (created_at, rowid) order.
+	// Size candidates without materializing their content. A mismatching tool
+	// result can still require an overflow read to check its Yard marker.
+	const rows = listLiveMessageProjectionPrefix(db, threadId, sourceIds, byteLimit);
+	if (rows.length === 0) return inlineMessages(producerMessages);
+
+	// Check only the leading reproducible bytes. Stop at a skipped role rather
+	// than accidentally applying the watermark check to the wrong backing row.
+	const annotated = annotateMessages({ messages: rows, nowMs });
+	let matchedRows = 0;
+	let matchedMessages = 0;
+	let completeMessages = 0;
+	for (const message of annotated) {
+		if (!bytesEqual(message, producerMessages[matchedMessages])) break;
+		matchedMessages++;
+		if (message.role === "developer" && message.host_origin === undefined) continue;
+		if (!rows[matchedRows] || message.role !== rows[matchedRows].role) break;
+		matchedRows++;
+		completeMessages = matchedMessages;
+	}
+	if (matchedRows === 0 || exceedsLiveMessageProjectionLimit(db, threadId, HARD_LIMIT)) {
+		return inlineMessages(producerMessages);
 	}
 
-	// 5. One range over the first `rowCursor` rows, then inline for the tail.
-	//    `rowCursor` is the count of backing rows the run consumed; the anchor is
-	//    the last such row's created_at.
-	const segments: ContextSegment[] = [
-		{
-			kind: "range",
-			thread_id: threadId,
-			anchor_created_at: rows[rowCursor - 1].created_at,
-			count: rowCursor,
-		},
+	const isRangeCoverable = makeGate(rows.slice(0, matchedRows));
+	let count = 0;
+	while (count < matchedRows && isRangeCoverable(rows[count])) count++;
+	if (count === 0) return inlineMessages(producerMessages);
+
+	// The receiver only annotates the exact range. In particular, a model-switch
+	// notice belongs to its following row, and tool-result ID resolution can
+	// depend on tool calls outside a shortened range. Compare again after a cut.
+	const prefix =
+		count === rows.length ? annotated : annotateMessages({ messages: rows.slice(0, count), nowMs });
+	const runLen = prefix.length;
+	if (
+		runLen > completeMessages ||
+		!prefix.every((message, i) => bytesEqual(message, producerMessages[i]))
+	) {
+		return inlineMessages(producerMessages);
+	}
+	return [
+		{ kind: "range", thread_id: threadId, anchor_created_at: rows[count - 1].created_at, count },
+		...inlineMessages(producerMessages.slice(runLen)),
 	];
-	for (let i = runLen; i < producerMessages.length; i++) {
-		segments.push({ kind: "inline", message: producerMessages[i] });
-	}
-	return segments;
 }
 
 /**

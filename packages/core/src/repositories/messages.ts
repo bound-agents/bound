@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
-import type { Message, MessageRole } from "@bound/shared";
+import { type Message, type MessageRole, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import { sql } from "kysely";
-import { getAll, getOne, queryBuilder } from "../query-builder";
+import { chunkKeys, getAll, getOne, queryBuilder, withRows } from "../query-builder";
 
 /**
  * `SELECT *` over `messages`, narrowed to the `Message` domain shape: `role` is
@@ -405,6 +405,103 @@ export function listLiveMessageProjectionByThreadNewestFirst(
 			.limit(limit)
 			.$castTo<Message>(),
 		threadId,
+	);
+}
+
+// Bound the expensive point reads even if the thread starts with a run of Yard rows.
+const MAX_PREFIX_YARD_SKIPS = 64;
+
+/** Oldest live prefix matching the already Yard-filtered assembled source IDs. */
+export function listLiveMessageProjectionPrefix(
+	db: Database,
+	threadId: string,
+	sourceIds: readonly (string | undefined)[],
+	byteLimit: number,
+): Message[] {
+	if (sourceIds.length === 0) return [];
+	const rowId = sql<number>`rowid`;
+	// The partial live index supplies the predicate and order. Reading a table
+	// column after content (even tool_name) can traverse its overflow pages.
+	const candidates = queryBuilder
+		.selectFrom("messages")
+		.select(["id", rowId.as("rid"), "role", sql<number>`octet_length(content)`.as("bytes")])
+		.where("thread_id", "=", threadId)
+		.where("deleted", "=", sql<number>`0`)
+		.orderBy("created_at", "asc")
+		.orderBy(rowId, "asc")
+		.limit(sourceIds.length + MAX_PREFIX_YARD_SKIPS);
+	const ids = withRows(
+		db,
+		candidates,
+		(rows) => {
+			const ids: number[] = [];
+			let bytes = 0;
+			let skipped = 0;
+			for (const candidate of rows) {
+				const expected = sourceIds[ids.length];
+				if (candidate.id !== expected) {
+					// Known matching IDs were already filtered by assembly. When an ID
+					// differs or is unavailable, only a tool result could be Yard bookkeeping.
+					if (candidate.role === "tool_result") {
+						if (skipped === MAX_PREFIX_YARD_SKIPS) break;
+						const row = getOne(
+							db,
+							queryBuilder
+								.selectFrom("messages")
+								.select("tool_name")
+								.where(rowId, "=", candidate.rid),
+							threadId,
+						);
+						if (row?.tool_name?.startsWith(YARD_CLIENT_CALL_ID_PREFIX)) {
+							skipped++;
+							continue;
+						}
+					}
+					if (expected !== undefined) break;
+				}
+				bytes += candidate.bytes;
+				if (bytes > byteLimit) break;
+				ids.push(candidate.rid);
+				if (ids.length === sourceIds.length) break;
+			}
+			return ids;
+		},
+		threadId,
+	);
+	return chunkKeys(ids).flatMap((chunk) =>
+		getAll(
+			db,
+			queryBuilder
+				.selectFrom("messages")
+				.select(MESSAGE_PROJECTION_COLUMNS)
+				.where(rowId, "in", chunk)
+				.orderBy("created_at", "asc")
+				.orderBy(rowId, "asc")
+				.$castTo<Message>(),
+		),
+	);
+}
+
+/** A legacy receiver discards live rows beyond its newest-first window. No content is read. */
+export function exceedsLiveMessageProjectionLimit(
+	db: Database,
+	threadId: string,
+	limit: number,
+): boolean {
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("messages")
+				.select(sql<number>`1`.as("present"))
+				.where("thread_id", "=", threadId)
+				.where("deleted", "=", sql<number>`0`)
+				.orderBy("created_at", "desc")
+				.orderBy(sql`rowid`, "desc")
+				.limit(1)
+				.offset(limit),
+			threadId,
+		) !== null
 	);
 }
 

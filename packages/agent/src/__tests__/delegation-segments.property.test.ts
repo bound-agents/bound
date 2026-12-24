@@ -122,8 +122,24 @@ describe("delegation-segments codec", () => {
 					isRangeCoverable,
 				});
 				const resolved = resolveSegments(segments, db, nowMs);
-
+				// The legacy producer compares the full live projection and emits its
+				// confirmed prefix. Here every row annotates to exactly one message.
+				const legacy = [
+					...(k === 0
+						? []
+						: [
+								{
+									kind: "range",
+									thread_id: threadId,
+									anchor_created_at: rows[k - 1].created_at,
+									count: k,
+								},
+							]),
+					...producerMessages.slice(k).map((message) => ({ kind: "inline", message })),
+				];
+				expect(segments).toEqual(legacy);
 				expect(JSON.stringify(resolved)).toBe(JSON.stringify(producerMessages));
+				db.close();
 			}),
 			{ numRuns: 200 },
 		);
@@ -154,6 +170,7 @@ describe("delegation-segments codec", () => {
 				if (rangeIdxs.length === 1) {
 					expect(rangeIdxs[0]).toBe(0);
 				}
+				db.close();
 			}),
 			{ numRuns: 200 },
 		);
@@ -181,6 +198,7 @@ describe("delegation-segments codec", () => {
 				if (range && range.kind === "range") {
 					expect(range.count).toBeLessThanOrEqual(k);
 				}
+				db.close();
 			}),
 			{ numRuns: 200 },
 		);
@@ -238,6 +256,7 @@ describe("delegation-segments codec", () => {
 				if (range && range.kind === "range") {
 					expect(range.count).toBeLessThanOrEqual(spliceAt);
 				}
+				db.close();
 			}),
 			{ numRuns: 200 },
 		);
