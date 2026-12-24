@@ -136,6 +136,7 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 | `default` | string | `""` | Backend `id` used when a turn names no model. Must reference a configured backend, a self-configuring namespace's expanded id (`<entry-id>-<provider-model-id>`), or `""` when `backends` is empty. See [Model providers](/bound/getting-started/model-providers/). |
 | `daily_budget_usd` | number ≥ 0 | absent | Optional soft daily spend ceiling. |
 | `models_dev` | models.dev block | absent | `models.dev` fallback-registry settings (see below). Absent means fetch the public catalog every 24h. |
+| `refusal_capture` | refusal-capture block | absent | Opt-in saving of the raw provider request body when a model refuses a request (see below). Absent means nothing is saved. |
 | `defaults` | defaults block | absent | Top-level operator-preference defaults applied to every backend that does not set the same field (see below). |
 
 **Backend entry:**
@@ -231,6 +232,33 @@ A failed fetch never blocks startup: the host falls back to its cached snapshot,
 or to local config and provider APIs alone when no cache exists. A backend whose
 `max_context` is unresolved across all three layers (local config, provider
 discovery, `models.dev`) stays unready.
+
+**Refusal-capture block** (`refusal_capture`) — saves the exact request body
+Bound sent to the provider when the provider refuses it (a `refusal` stop, a
+`content-filter` finish, or a provider safety block). Only the refused attempt is
+saved; retries, fallbacks to another model, and every other outcome save nothing.
+Use it to diagnose why a model refuses: the stored conversation can't reproduce
+request-time inputs such as volatile context.
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `enabled` | bool | `false` | Master toggle. Read at startup; restart after changing it. |
+| `retention_ms` | duration | `7d` | Captures older than this are deleted. |
+| `max_files` | int ≥ 1 | `50` | Newest captures kept; older ones are deleted. |
+
+Captures go to `refusal-captures/` in the host's data directory (next to
+`bound.db`). Each refusal writes `<time>-<attempt-id>.body`, the request body byte for
+byte, and `<time>-<attempt-id>.json`, with the timestamp, provider, model, backend,
+route, attempt ID, and refusal reason. Captures stay on the host that made the
+request: they are never synced, logged, or added to the agent's context. HTTP
+headers and credentials are not saved. Files are readable only by the user running
+Bound.
+
+The body itself is sensitive: it holds the full prompt, including memory, tool
+results, and file contents. Delete captures by removing the files from
+`refusal-captures/`, or disable the setting and remove the directory. A capture that
+fails to write is logged as a warning and never changes how the refusal is
+handled.
 
 **Defaults block** (`defaults`) — top-level operator-preference defaults applied to
 every backend that does not set the same field itself. A per-backend value always wins.

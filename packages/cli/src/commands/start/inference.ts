@@ -22,6 +22,7 @@ import {
 	createModelRouter,
 	ModelsDevCache,
 	makeRouteId,
+	RefusalCaptureRecorder,
 	resolveCatalog,
 	resolveTokenStorePath,
 	supportsModelDiscovery,
@@ -1070,9 +1071,27 @@ export async function initInference(
 	let refreshModelsDev: InferenceResult["refreshModelsDev"];
 	let modelRouter: ReturnType<typeof createModelRouter> | null = null;
 	try {
+		// #802: opt-in, host-local capture of refused request bodies. Never synced:
+		// the directory sits beside the node's database, outside every synced table.
+		const captureCfg = rawBackends.refusal_capture;
+		const dbFile = appContext.db.filename;
+		const refusalCapture =
+			captureCfg?.enabled && dbFile !== ":memory:" && dbFile !== ""
+				? new RefusalCaptureRecorder({
+						dir: join(dirname(dbFile), "refusal-captures"),
+						retentionMs: captureCfg.retention_ms,
+						maxFiles: captureCfg.max_files,
+						logger: appContext.logger,
+					})
+				: undefined;
+		if (refusalCapture) {
+			appContext.logger.info(`[llm] Refusal request-body capture enabled (${refusalCapture.dir})`);
+			void refusalCapture.prune().catch(() => {});
+		}
 		modelRouter = createModelRouter(routerConfig, {
 			logger: aiSdkFetchLogger,
 			siteId: appContext.siteId,
+			...(refusalCapture && { refusalCapture }),
 		});
 		const ids = [...new Set(routerConfig.backends.map((b) => b.id))].join(", ");
 		appContext.logger.info(

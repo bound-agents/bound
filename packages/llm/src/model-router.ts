@@ -6,6 +6,11 @@ import {
 } from "@bound/shared";
 import { createBackendFromConfig } from "./backend-factory";
 import { normalizeModelKey } from "./catalog/normalize";
+import {
+	type RefusalCaptureRecorder,
+	tapRequestBodies,
+	withRefusalCapture,
+} from "./refusal-capture";
 import { type RouteErrorKind, RouteHealth } from "./route-health";
 import type {
 	BackendCapabilities,
@@ -136,6 +141,7 @@ export class ModelRouter {
 	private readonly logger?: Logger;
 	private readonly fetchByBackendId?: Map<string, typeof globalThis.fetch>;
 	private readonly siteId?: string;
+	private readonly refusalCapture?: RefusalCaptureRecorder;
 	/**
 	 * An expanded backend id named by `model_backends.default` that the lineup
 	 * has not registered yet (see `buildRouterState`), plus the namespace entry
@@ -172,6 +178,7 @@ export class ModelRouter {
 			logger?: Logger;
 			fetchByBackendId?: Map<string, typeof globalThis.fetch>;
 			siteId?: string;
+			refusalCapture?: RefusalCaptureRecorder;
 		},
 		pendingDefault: { id: string; namespaceId: string } | null = null,
 	) {
@@ -189,6 +196,7 @@ export class ModelRouter {
 		this.logger = reloadContext?.logger;
 		this.fetchByBackendId = reloadContext?.fetchByBackendId;
 		this.siteId = reloadContext?.siteId;
+		this.refusalCapture = reloadContext?.refusalCapture;
 		this.pendingDefault = pendingDefault;
 		this.notReady =
 			notReady ??
@@ -213,7 +221,13 @@ export class ModelRouter {
 	 * driver instances.
 	 */
 	reload(config: ModelBackendsConfig): void {
-		const next = buildRouterState(config, this.logger, this.fetchByBackendId, this.siteId);
+		const next = buildRouterState(
+			config,
+			this.logger,
+			this.fetchByBackendId,
+			this.siteId,
+			this.refusalCapture,
+		);
 		// Dispose readiness on superseded backends BEFORE reassigning so an
 		// in-flight lineup fetch holding the OLD registrar (bound to the same
 		// live router) cannot register stale models / clobber the re-seeded
@@ -672,7 +686,17 @@ export class ModelRouter {
 		this.carriedDynamic.delete(id);
 		if (ownerNamespaceId !== undefined) this.dynamicOwners.set(id, ownerNamespaceId);
 		else this.dynamicOwners.delete(id);
-		this.backends.set(id, backend);
+		this.backends.set(
+			id,
+			this.refusalCapture
+				? withRefusalCapture(backend, this.refusalCapture, {
+						provider: config?.provider ?? "unknown",
+						model: config?.model ?? id,
+						backendId: id,
+						routeId: routeIdentity?.routeId ?? null,
+					})
+				: backend,
+		);
 		this.effectiveCaps.set(id, caps);
 		if (routeIdentity) this.routeIdentities.set(id, routeIdentity);
 		// Catalog metadata belonged to the prior registration, not just its id.
@@ -1175,6 +1199,7 @@ function buildRouterState(
 	logger?: Logger,
 	fetchByBackendId?: Map<string, typeof globalThis.fetch>,
 	siteId?: string,
+	refusalCapture?: RefusalCaptureRecorder,
 ): RouterState {
 	// ModelRouter is a flat local route registry (R-RT1): one route per backend
 	// id, no same-id pooling. Same-model pooling across providers/hosts is
@@ -1186,8 +1211,22 @@ function buildRouterState(
 	const routeIdentities = new Map<string, { routeId: RouteId; reasoningOrigin: string }>();
 
 	for (const backendConfig of config.backends) {
-		const fetchOverride = fetchByBackendId?.get(backendConfig.id);
-		const backend = createBackendFromConfig(backendConfig, logger, fetchOverride, siteId);
+		const override = fetchByBackendId?.get(backendConfig.id);
+		// An explicit fetch override bypasses the logging fetch that records bodies.
+		const fetchOverride = override && refusalCapture ? tapRequestBodies(override) : override;
+		const created = createBackendFromConfig(backendConfig, logger, fetchOverride, siteId);
+		// #802: opt-in capture of the refused attempt's request body.
+		const backend = refusalCapture
+			? withRefusalCapture(created, refusalCapture, {
+					provider: backendConfig.provider,
+					model: backendConfig.model ?? backendConfig.id,
+					backendId: backendConfig.id,
+					routeId:
+						siteId !== undefined
+							? makeRouteId(siteId, backendConfig.provider, backendConfig.id)
+							: null,
+				})
+			: created;
 		const baseline = backend.capabilities();
 		const capOverride =
 			(backendConfig.capabilities as Partial<BackendCapabilities> | undefined) ?? {};
@@ -1276,6 +1315,11 @@ export interface CreateModelRouterOptions {
 	 * cross-host encrypted-reasoning path.
 	 */
 	siteId?: string;
+	/**
+	 * #802: when set, every backend's refused `chat()` attempt writes its raw
+	 * request body through this recorder. Unset (the default) captures nothing.
+	 */
+	refusalCapture?: RefusalCaptureRecorder;
 }
 
 export function createModelRouter(
@@ -1287,6 +1331,7 @@ export function createModelRouter(
 		options?.logger,
 		options?.fetchByBackendId,
 		options?.siteId,
+		options?.refusalCapture,
 	);
 	return new ModelRouter(
 		state.backends,
@@ -1300,6 +1345,7 @@ export function createModelRouter(
 			logger: options?.logger,
 			fetchByBackendId: options?.fetchByBackendId,
 			siteId: options?.siteId,
+			refusalCapture: options?.refusalCapture,
 		},
 		state.pendingDefault,
 	);

@@ -5,6 +5,7 @@
  */
 
 import type { Logger } from "@bound/shared";
+import { noteRequestBody } from "./refusal-capture";
 
 /** Upper bound on tool names surfaced in a request summary. */
 export const MAX_TOOL_NAMES = 10;
@@ -129,6 +130,8 @@ export function createLoggingFetch(
 	timeoutScheduler: TimeoutScheduler = realTimeoutScheduler,
 ): typeof fetch {
 	const wrapped = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+		// #802: inside a refusal-capture scope, hold this request's body (no-op otherwise).
+		noteRequestBody(input, init);
 		if (logger.isLevelEnabled("debug")) {
 			logger.debug(`[ai-sdk:${provider}] outgoing request shape`, {
 				provider,

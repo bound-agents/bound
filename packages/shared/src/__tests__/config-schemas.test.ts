@@ -95,6 +95,20 @@ describe("Config schemas", () => {
 			expect(result.success).toBe(true);
 		});
 
+		it("leaves refusal capture off when refusal_capture is absent or empty", () => {
+			const base = { backends: [], default: "" };
+			const absent = modelBackendsSchema.parse(base);
+			expect(absent.refusal_capture?.enabled ?? false).toBe(false);
+			const empty = modelBackendsSchema.parse({ ...base, refusal_capture: {} });
+			expect(empty.refusal_capture?.enabled).toBe(false);
+			expect(empty.refusal_capture?.max_files).toBe(50);
+			expect(empty.refusal_capture?.retention_ms).toBe(7 * 24 * 60 * 60 * 1000);
+			expect(
+				modelBackendsSchema.safeParse({ ...base, refusal_capture: { enabled: true, bogus: 1 } })
+					.success,
+			).toBe(false);
+		});
+
 		it("accepts a default under a namespace entry's expanded-id prefix", () => {
 			const result = modelBackendsSchema.safeParse({
 				backends: [{ id: "zai", provider: "zai", api_key: "k" }],

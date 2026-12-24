@@ -407,6 +407,18 @@ export const modelBackendsSchema = z
 		// Opt-in cache-warming driver (issue #10). Co-located here because its
 		// economics derive from per-backend `cache_ttl` + cache pricing above.
 		cache_warming: cacheWarmingConfigSchema.optional(),
+		// Opt-in capture of the raw provider request body on a content refusal
+		// (#802). Off by default. Captures are host-local files under the data
+		// directory (owner-only permissions), never synced, never logged, and pruned
+		// by age and count. Read once at startup; a change needs a restart.
+		refusal_capture: z
+			.object({
+				enabled: z.boolean().default(false),
+				retention_ms: durationMsSchema({ min: 1 }).default(7 * 24 * 60 * 60 * 1000),
+				max_files: z.number().int().min(1).default(50),
+			})
+			.strict()
+			.optional(),
 		// `models.dev` fallback-registry settings (slice 6, R-MC5/R-MC6,
 		// 2026-11-21-model-catalog.md §5). The registry is a gap-filling metadata
 		// source only — it never grants model availability. All optional with safe
