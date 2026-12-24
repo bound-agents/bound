@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
+import { attachEventLoopLabel, eventLoopOperations } from "@bound/shared";
 import { parseFramedQueryResult, readQueryResultMetadata } from "@bound/shared/query-result";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { isToolResultWithMetadata, type ToolContext } from "../../types.js";
@@ -186,6 +187,35 @@ describe("Query Tool", () => {
 		} finally {
 			fileDb.exec("DROP TABLE live_view");
 		}
+	});
+
+	it("labels in-memory serialization with the query thread prefix", async () => {
+		using db = new Database(":memory:");
+		seedScratch(db);
+		const label = new BigInt64Array(new SharedArrayBuffer(8));
+		const serialize = db.serialize.bind(db);
+		let duringSerialize: bigint | undefined;
+		db.serialize = (...args: Parameters<Database["serialize"]>) => {
+			duringSerialize = Atomics.load(label, 0);
+			return serialize(...args);
+		};
+		const tool = createQueryTool({
+			...makeCtx(db),
+			threadId: "abcdef01-0000-4000-8000-000000000000",
+		});
+		const detach = attachEventLoopLabel(label);
+		const pending = (() => {
+			try {
+				return tool.execute?.({ sql: "SELECT sum(a) AS total FROM scratch" });
+			} finally {
+				detach();
+			}
+		})();
+		expect(await pending).toMatchObject({ content: "total\n6\n" });
+		expect(duringSerialize).toBe(
+			(BigInt(eventLoopOperations["query.snapshot"]) << 33n) | 0xabcdef02n,
+		);
+		expect(Atomics.load(label, 0)).toBe(0n);
 	});
 
 	it("stores a typed sidecar that frames NULL, numbers, and multiline text (#666)", async () => {

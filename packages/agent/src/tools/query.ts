@@ -1,3 +1,4 @@
+import { withEventLoopLabel } from "@bound/shared";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types.js";
 import { getSharedQueryWorkerPool, type QueryWorkerPool } from "./query-pool";
@@ -17,11 +18,14 @@ const querySchema = z.object({
  * the worker; an in-memory database (tests, utilities) can't be shared across
  * threads, so the worker gets a `serialize()` snapshot.
  */
-function sourceFor(db: ToolContext["db"]): QuerySource {
+function sourceFor(db: ToolContext["db"], threadId?: string): QuerySource {
 	const filename = db.filename;
 	return filename && filename !== ":memory:"
 		? { kind: "file", filename }
-		: { kind: "snapshot", bytes: db.serialize() };
+		: {
+				kind: "snapshot",
+				bytes: withEventLoopLabel("query.snapshot", () => db.serialize(), threadId),
+			};
 }
 
 export interface QueryToolOptions {
@@ -53,7 +57,7 @@ export function createQueryTool(ctx: ToolContext, options: QueryToolOptions = {}
 
 			let source: QuerySource;
 			try {
-				source = sourceFor(ctx.db);
+				source = sourceFor(ctx.db, ctx.threadId);
 			} catch (error) {
 				return `Error: Query error: ${error instanceof Error ? error.message : String(error)}`;
 			}

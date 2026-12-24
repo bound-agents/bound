@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { parseDiagnosticJson } from "./event-loop-label.js";
 import type { Result } from "./result.js";
 
 /**
@@ -22,7 +23,7 @@ export function parseJsonSafe<T>(
 ): Result<T, string> {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(json);
+		parsed = parseDiagnosticJson(json);
 	} catch (e) {
 		return { ok: false, error: failure("JSON parse failed", context, e) };
 	}
@@ -42,7 +43,7 @@ export function parseJsonSafe<T>(
  */
 export function parseJsonUntyped(json: string, context?: string): Result<unknown, string> {
 	try {
-		return { ok: true, value: JSON.parse(json) };
+		return { ok: true, value: parseDiagnosticJson(json) };
 	} catch (e) {
 		return { ok: false, error: failure("JSON parse failed", context, e) };
 	}

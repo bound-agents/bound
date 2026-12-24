@@ -86,6 +86,7 @@ export function listMessagesByThread(db: Database, threadId: string): Message[] 
 			.where("thread_id", "=", threadId)
 			.where("deleted", "=", 0)
 			.orderBy("created_at", "asc"),
+		threadId,
 	);
 }
 
@@ -227,7 +228,7 @@ export function listSummaryDeltaByThread(
 			]),
 		);
 	}
-	return getAll(db, q.orderBy("created_at", "asc").orderBy("id", "asc"));
+	return getAll(db, q.orderBy("created_at", "asc").orderBy("id", "asc"), threadId);
 }
 
 /** #480: count of live rows after the summary cursor (same predicate as {@link listSummaryDeltaByThread}). */
@@ -250,7 +251,7 @@ export function countSummaryDeltaByThread(
 			]),
 		);
 	}
-	return getOne(db, q)?.count ?? 0;
+	return getOne(db, q, threadId)?.count ?? 0;
 }
 
 export function findLatestLiveUserMessageCreatedAtByThread(
@@ -274,6 +275,7 @@ export function listRecentLiveMessageContentByThread(
 			.where("deleted", "=", 0)
 			.orderBy("created_at", "desc")
 			.limit(limit),
+		threadId,
 	);
 }
 
@@ -355,6 +357,7 @@ export function listLiveMessageDeltaByThreadSince(
 			.orderBy("created_at", "asc")
 			.orderBy(sql`rowid`, "asc")
 			.$castTo<Message>(),
+		threadId,
 	);
 }
 
@@ -374,6 +377,7 @@ export function listLiveMessageProjectionByThreadNewestFirst(
 			.orderBy(sql`rowid`, "desc")
 			.limit(limit)
 			.$castTo<Message>(),
+		threadId,
 	);
 }
 
@@ -393,6 +397,7 @@ export function listLiveMessageProjectionByThreadSince(
 			.orderBy("created_at", "asc")
 			.orderBy(sql`rowid`, "asc")
 			.$castTo<Message>(),
+		threadId,
 	);
 }
 

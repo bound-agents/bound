@@ -9,6 +9,7 @@ import {
 	listRecentLiveMessageContentByThread,
 } from "@bound/core";
 import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/llm";
+import { parseDiagnosticJson } from "@bound/shared";
 import type { ModelResolution } from "./model-resolution";
 import { recordMessageSourceId } from "./source-locator";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
@@ -62,9 +63,9 @@ export function acquireSummaryBackendWithFallback<T>(
  * guard avoids false-positives on plain-text content that happens to be valid
  * JSON: text-only content is delivered identically as a string.
  */
-export function parseContentBlocks(content: string): string | ContentBlock[] {
+export function parseContentBlocks(content: string, threadId?: string): string | ContentBlock[] {
 	try {
-		const parsed = JSON.parse(content);
+		const parsed = parseDiagnosticJson(content, threadId);
 		if (
 			Array.isArray(parsed) &&
 			parsed.length > 0 &&
@@ -88,7 +89,7 @@ export function parseContentBlocks(content: string): string | ContentBlock[] {
  */
 export function extractAssistantText(content: string): string {
 	try {
-		const parsed: unknown = JSON.parse(content);
+		const parsed = parseDiagnosticJson(content);
 		if (!Array.isArray(parsed) || !parsed.every((block) => block && typeof block === "object")) {
 			return content;
 		}
@@ -291,7 +292,7 @@ export function deriveCapabilityRequirements(
 
 		const hasImageBlock = recentMsgs.some((m) => {
 			try {
-				const blocks = JSON.parse(m.content);
+				const blocks = parseDiagnosticJson(m.content, threadId);
 				return Array.isArray(blocks) && blocks.some((b: { type?: string }) => b.type === "image");
 			} catch {
 				return false;
@@ -383,6 +384,7 @@ function convertDbRowToLLMMessage(
 		// just-executed case; this covers every DB-readback path.
 		content: parseContentBlocks(
 			isAlert && typeof content === "string" ? `[system alert] ${content}` : content,
+			row.thread_id,
 		),
 	};
 

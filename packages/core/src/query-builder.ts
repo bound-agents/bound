@@ -8,6 +8,7 @@
  */
 
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { withEventLoopLabel } from "@bound/shared";
 import {
 	type Compilable,
 	DummyDriver,
@@ -33,15 +34,27 @@ function compileForBun<O>(query: Compilable<O>): { sql: string; params: SQLQuery
 }
 
 /** First row of `query`, or `null` when it matches nothing. */
-export function getOne<O>(db: Database, query: Compilable<O>): O | null {
-	const { sql, params } = compileForBun(query);
-	return db.query<O, SQLQueryBindings[]>(sql).get(...params);
+export function getOne<O>(db: Database, query: Compilable<O>, threadId?: string): O | null {
+	return withEventLoopLabel(
+		"query",
+		() => {
+			const { sql, params } = compileForBun(query);
+			return db.query<O, SQLQueryBindings[]>(sql).get(...params);
+		},
+		threadId,
+	);
 }
 
 /** Every row of `query`, in the order SQLite returns them. */
-export function getAll<O>(db: Database, query: Compilable<O>): O[] {
-	const { sql, params } = compileForBun(query);
-	return db.query<O, SQLQueryBindings[]>(sql).all(...params);
+export function getAll<O>(db: Database, query: Compilable<O>, threadId?: string): O[] {
+	return withEventLoopLabel(
+		"query",
+		() => {
+			const { sql, params } = compileForBun(query);
+			return db.query<O, SQLQueryBindings[]>(sql).all(...params);
+		},
+		threadId,
+	);
 }
 
 /**
@@ -50,8 +63,10 @@ export function getAll<O>(db: Database, query: Compilable<O>): O[] {
  * where each distinct arity would otherwise add a `db.query` cache entry.
  */
 export function getAllUncached<O>(db: Database, query: Compilable<O>): O[] {
-	const { sql, params } = compileForBun(query);
-	return db.prepare<O, SQLQueryBindings[]>(sql).all(...params);
+	return withEventLoopLabel("query", () => {
+		const { sql, params } = compileForBun(query);
+		return db.prepare<O, SQLQueryBindings[]>(sql).all(...params);
+	});
 }
 
 /**

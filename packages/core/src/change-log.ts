@@ -7,6 +7,7 @@ import {
 	type SyncedTableRowMap,
 	TABLE_REDUCER_MAP,
 	type TypedEventEmitter,
+	withEventLoopLabel,
 } from "@bound/shared";
 import {
 	recordChangeLogPostcommitEvent,
@@ -149,7 +150,7 @@ export function withChangeLog<T>(
 	return withCoreSpan("changelog.transaction", (span) => {
 		let committed: { result: T; hlc: string; tableName: SyncedTableName };
 		try {
-			committed = transaction() as typeof committed;
+			committed = withEventLoopLabel("sqlite.write", transaction) as typeof committed;
 			recordChangeLogTransaction("committed");
 			span.addEvent?.("changelog.committed", { table_name: committed.tableName });
 		} catch (error) {
@@ -253,7 +254,8 @@ export function insertRow<T extends SyncedTableName>(
 		return createChangeLogEntry(db, table, rowId, siteId, rowData);
 	});
 
-	const hlc = txFn();
+	const threadId = typeof rowData.thread_id === "string" ? rowData.thread_id : undefined;
+	const hlc = withEventLoopLabel("sqlite.write", txFn, threadId);
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -293,7 +295,7 @@ export function updateRow<T extends SyncedTableName>(
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
 
-	const hlc = txFn();
+	const hlc = withEventLoopLabel("sqlite.write", txFn);
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -358,7 +360,7 @@ export function updateRowIf<T extends SyncedTableName>(
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
 
-	const hlc = txFn();
+	const hlc = withEventLoopLabel("sqlite.write", txFn);
 
 	// Emit event after transaction commits (only if we actually wrote).
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -378,7 +380,7 @@ export function withTx<T>(db: Database, fn: () => T): T {
 	pendingChangeLogEvents.set(db, scopes);
 
 	try {
-		const result = db.transaction(fn)();
+		const result = withEventLoopLabel("sqlite.write", db.transaction(fn));
 		if (scopes.length > 1) {
 			scopes.pop();
 			scopes.at(-1)?.events.push(...scope.events);
@@ -418,7 +420,7 @@ export function softDelete(db: Database, table: SyncedTableName, id: string, sit
 		return createChangeLogEntry(db, table, id, siteId, deletedRow);
 	});
 
-	const hlc = txFn();
+	const hlc = withEventLoopLabel("sqlite.write", txFn);
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -455,7 +457,7 @@ export function dangerouslyExecuteRawWrite(
 			"dangerouslyExecuteRawWrite: a non-empty `reason` is required to document why this write bypasses the outbox.",
 		);
 	}
-	db.run(opts.sql, opts.params ?? []);
+	withEventLoopLabel("sqlite.write", () => db.run(opts.sql, opts.params ?? []));
 }
 
 export function insertMessage(

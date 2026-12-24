@@ -15,6 +15,8 @@ export * from "./daemon-control.js";
 export * from "./durations.js";
 export * from "./errors.js";
 export * from "./event-emitter.js";
+export * from "./event-loop-delay.js";
+export * from "./event-loop-label.js";
 export * from "./events.js";
 export * from "./hashline.js";
 export * from "./hlc.js";

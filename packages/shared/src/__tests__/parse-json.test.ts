@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { z } from "zod";
+import { attachEventLoopLabel, eventLoopOperations, withEventLoopLabel } from "../event-loop-label";
 import { parseJsonSafe, parseJsonUntyped } from "../parse-json";
 
 const schema = z.object({ name: z.string(), count: z.number() });
@@ -45,6 +46,45 @@ describe("parseJsonUntyped", () => {
 		expect(result.ok).toBe(true);
 		if (result.ok) {
 			expect(result.value).toEqual({ a: [1, 2, 3] });
+		}
+	});
+
+	it("labels large parses and restores the enclosing label on success and failure", () => {
+		const label = new BigInt64Array(new SharedArrayBuffer(8));
+		const detach = attachEventLoopLabel(label);
+		const parse = JSON.parse;
+		const observed: bigint[] = [];
+		const spy = spyOn(JSON, "parse").mockImplementation((...args) => {
+			observed.push(Atomics.load(label, 0));
+			return parse(...args);
+		});
+		const value = "x".repeat(64 * 1024 - 2);
+		const large = JSON.stringify(value);
+		const prefix = 0xabcdef02n;
+		const query = (BigInt(eventLoopOperations.query) << 33n) | prefix;
+		const json = (BigInt(eventLoopOperations["json.parse"]) << 33n) | prefix;
+		try {
+			withEventLoopLabel(
+				"query",
+				() => {
+					const valid = parseJsonUntyped(large);
+					const afterSuccess = Atomics.load(label, 0);
+					const invalid = parseJsonUntyped(`${large}!`);
+					const afterFailure = Atomics.load(label, 0);
+					const small = parseJsonUntyped("42");
+					expect(valid).toEqual({ ok: true, value });
+					expect(invalid.ok).toBe(false);
+					expect(small).toEqual({ ok: true, value: 42 });
+					expect(afterSuccess).toBe(query);
+					expect(afterFailure).toBe(query);
+				},
+				"abcdef01",
+			);
+			expect(observed).toEqual([json, json, query]);
+			expect(Atomics.load(label, 0)).toBe(0n);
+		} finally {
+			spy.mockRestore();
+			detach();
 		}
 	});
 

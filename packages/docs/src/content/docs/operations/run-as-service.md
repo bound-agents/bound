@@ -431,6 +431,11 @@ The agent's [`logs` tool](/bound/reference/agent-tools/) with `source: "supervis
 only known service events and validated fields. Read `service.log` on the host when you need the
 raw stdout, stderr, or full startup error. Time bounds exclude events without timestamps.
 
+When the daemon stops responding, look in `service.log` for `event_loop_blocked` and
+`event_loop_recovered`. The watchdog writes there even while the daemon cannot write to
+`bound.log`. A report includes the operation and thread ID prefix when known. With
+`OTEL_ENABLED=1`, check `bound.event_loop.delay` for the `p99` and `max` timer delays after recovery.
+
 Bound rotates `bound.log` by size. When the active file would grow past the limit, it becomes
 `bound.log.1`, older files shift up one number, and the oldest is deleted. The defaults are 50 MiB
 per file and 5 files in total, about 250 MiB for the structured log. If the rename fails, for

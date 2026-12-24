@@ -157,6 +157,14 @@ When `boundless` runs with `OTEL_ENABLED=1` against the same OTLP collector as `
 
 `@bound/shared` configures Pino (`packages/shared/src/logger.ts`) with a `traceMixin` that injects `trace_id`, `span_id`, and `trace_flags` from `trace.getActiveSpan()` onto every log record emitted inside an active recording or non-recording span.
 
+## Event loop diagnostics
+
+`bound start` publishes a heartbeat once a second to a shared buffer. A worker polls it once a second, reports a stall after five seconds without a heartbeat, repeats roughly every five seconds, and reports the observed heartbeat gap on recovery. Reports go directly to stderr without waiting for the daemon loop or touching the rotating log. An uninstrumented stall reports `unlabeled work`.
+
+The same buffer holds one atomic operation label with an optional eight-hex-digit thread ID prefix. SQLite transactions, typed repository reads, in-memory query snapshots, and selected large JSON parses mark only their synchronous work. Nested scopes restore the enclosing label; no label contains SQL or payload text. The native `query` tool executes its statements in a subprocess and does not label that wait as a main-loop stall.
+
+With OpenTelemetry enabled, `bound.event_loop.delay` reports `min`, `max`, `mean`, `p50`, and `p99` in milliseconds via the `statistic` attribute. The native histogram uses a 100 ms sampling interval and resets on collection; empty windows emit nothing. Timer samples include the sampling interval and a stall is measurable only once the main loop runs again.
+
 ## Memory diagnostics (opt-in)
 
 `packages/cli/src/commands/start/memory-diagnostics.ts` (#662) is off unless the daemon environment enables it:

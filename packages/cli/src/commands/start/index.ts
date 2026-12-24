@@ -28,7 +28,10 @@ import {
 	createLogger,
 	getBuildInfo,
 	initTelemetry,
+	isTelemetryEnabled,
 	type McpConfig,
+	meter,
+	monitorDaemonEventLoopDelay,
 	setTelemetrySiteId,
 	shutdownTelemetry,
 } from "@bound/shared";
@@ -59,6 +62,7 @@ import {
 	retireOrphanedLocalMcpAuthChallenges,
 	subscribeMcpConfigSources,
 } from "./effective-mcp-config.js";
+import { startEventLoopWatchdog } from "./event-loop-watchdog.js";
 import {
 	initInference,
 	resolveGateApplyAdvertise,
@@ -212,6 +216,10 @@ async function bootNode(
 
 	// Phase 0: Telemetry (must be first so all subsequent operations are traced)
 	initTelemetry("bound");
+	const stopDelay =
+		installSignalHandlers && isTelemetryEnabled()
+			? monitorDaemonEventLoopDelay(meter())
+			: undefined;
 
 	// Phase 1: Bootstrap (config, DB, keypair, users, host, crash recovery)
 	let bootstrap: Awaited<ReturnType<typeof initBootstrap>>;
@@ -220,6 +228,7 @@ async function bootNode(
 			initBootstrap(args, { installSignalHandlers }),
 		);
 	} catch (error) {
+		stopDelay?.();
 		await shutdownTelemetry();
 		throw error;
 	}
@@ -247,6 +256,7 @@ async function bootNode(
 	// Telemetry flushes after every span producer below has stopped, and before
 	// the DB closes.
 	stack.defer(() => shutdownTelemetry());
+	if (stopDelay) stack.defer(stopDelay);
 
 	// Now that bootstrap has derived the site ID from the host keypair, stamp it
 	// onto every subsequently-traced span (issue #152). initTelemetry ran at Phase 0
@@ -1186,6 +1196,7 @@ export async function runStart(
 	args: StartArgs,
 	signals: ShutdownSignals = installShutdownSignals(),
 ): Promise<number> {
+	const stopWatchdog = startEventLoopWatchdog(createLogger("@bound/cli", "event-loop"));
 	try {
 		const handle = await startNode(args, { installSignalHandlers: true });
 		return await signals.attach(
@@ -1196,6 +1207,7 @@ export async function runStart(
 			},
 		);
 	} finally {
+		stopWatchdog();
 		signals.dispose();
 	}
 }
