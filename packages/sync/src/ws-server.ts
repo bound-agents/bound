@@ -309,7 +309,15 @@ export function createWsHandlers(config: WsServerConfig): {
 		}
 		clearHandshakeTimer(ws);
 		pendingSockets.delete(ws);
-		const { peerSiteId, fingerprint, sessionKey, responseFrame } = result.value;
+		const { peerSiteId, fingerprint, sessionKey, responseFrame, peerSpki, psk } = result.value;
+		// Verification yields. Do not activate a handshake using superseded credentials.
+		if (
+			keyManager.getPeerSigningKey(peerSiteId) !== peerSpki ||
+			keyManager.getPsk(peerSiteId) !== psk
+		) {
+			ws.close(HandshakeCloseCode.UNAUTHORIZED, "Peer credentials changed");
+			return;
+		}
 		ws.data.siteId = peerSiteId;
 		ws.data.fingerprint = fingerprint;
 		ws.data.symmetricKey = sessionKey;
@@ -326,7 +334,7 @@ export function createWsHandlers(config: WsServerConfig): {
 		// Wire up WsTransport peer
 		if (config.wsTransport) {
 			const sendFrame = (frame: Uint8Array): boolean => {
-				if (ws.data.sendState === "pressured") {
+				if ((ws.readyState ?? 1) >= 2 || ws.data.sendState === "pressured") {
 					return false;
 				}
 				try {
@@ -459,7 +467,7 @@ export function createWsHandlers(config: WsServerConfig): {
 				return;
 			}
 			// Only the current authenticated socket owns this peer's streams.
-			if (connectionManager.get(ws.data.siteId) !== ws) return;
+			if ((ws.readyState ?? 1) >= 2 || connectionManager.get(ws.data.siteId) !== ws) return;
 
 			// Validate binary frame (reject text messages with close code 1003)
 			if (typeof message === "string") {

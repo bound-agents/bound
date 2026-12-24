@@ -60,7 +60,7 @@ export class KeyManager {
 			(await suite.signature.exportPublicKey(this.localKeypair.publicKey));
 		this.localFingerprint = suite.fingerprint(localSpki);
 
-		this.peers = this.buildPeers(keyring, new Map());
+		this.peers = await this.buildPeers(keyring, new Map());
 	}
 
 	getFingerprint(siteId: string): string | null {
@@ -104,39 +104,37 @@ export class KeyManager {
 	 * removed, or changed, so callers can drop sessions keyed under the old value.
 	 */
 	setPsks(psks: ReadonlyMap<string, Uint8Array>): string[] {
-		const changed = new Set<string>();
-		for (const [siteId, oldKey] of this.psks) {
-			const newKey = psks.get(siteId);
-			if (!newKey || !Buffer.from(newKey).equals(Buffer.from(oldKey))) changed.add(siteId);
+		const changed = new Set(this.psks.keys());
+		const next = new Map<string, Uint8Array>();
+		for (const [siteId, key] of psks) {
+			const previous = this.psks.get(siteId);
+			if (previous && Buffer.from(key).equals(previous)) {
+				changed.delete(siteId);
+				next.set(siteId, previous);
+			} else {
+				changed.add(siteId);
+				next.set(siteId, new Uint8Array(key));
+			}
 		}
-		for (const siteId of psks.keys()) {
-			if (!this.psks.has(siteId)) changed.add(siteId);
-		}
-		this.psks = new Map(Array.from(psks, ([siteId, key]) => [siteId, new Uint8Array(key)]));
+		this.psks = next;
 		return [...changed];
 	}
 
-	/**
-	 * Reload keyring: evict removed peers, load new/changed peers, and keep
-	 * unchanged peers (same fingerprint = same key, no recomputation). Entries
-	 * for other suites' algorithms are ignored. Throws, leaving the current
-	 * peers in place, when a peer lacks a valid key for the booted suite.
-	 */
-	reloadKeyring(newKeyring: KeyringConfig): void {
+	/** Validate before swapping the keyring. Return peers whose installed key changed or was removed. */
+	async reloadKeyring(newKeyring: KeyringConfig): Promise<string[]> {
 		if (!this.localFingerprint) {
 			throw new Error("KeyManager not initialized");
 		}
-		const oldByFingerprint = new Map<string, PeerCrypto>();
-		for (const peer of this.peers.values()) {
-			oldByFingerprint.set(peer.fingerprint, peer);
-		}
-		this.peers = this.buildPeers(newKeyring, oldByFingerprint);
+		const previous = this.peers;
+		const next = await this.buildPeers(newKeyring, previous);
+		this.peers = next;
+		return [...previous.keys()].filter((siteId) => previous.get(siteId) !== next.get(siteId));
 	}
 
-	private buildPeers(
+	private async buildPeers(
 		keyring: KeyringConfig,
 		reuse: Map<string, PeerCrypto>,
-	): Map<string, PeerCrypto> {
+	): Promise<Map<string, PeerCrypto>> {
 		const suite = this.cryptoSuite;
 		const alg = suite.signature.algorithm;
 		const peers = new Map<string, PeerCrypto>();
@@ -157,14 +155,17 @@ export class KeyManager {
 				);
 			}
 
-			const fingerprint = suite.fingerprint(spki);
-			const existing = reuse.get(fingerprint);
-			if (existing) {
+			const existing = reuse.get(hostName);
+			if (existing && Buffer.from(spki).equals(existing.signingKeySpki)) {
 				peers.set(hostName, existing);
 				continue;
 			}
-
-			peers.set(hostName, { fingerprint, signingKeySpki: spki });
+			try {
+				await suite.signature.importPublicKey(spki);
+			} catch {
+				throw new Error(`Keyring host '${hostName}' has an invalid ${alg} SPKI`);
+			}
+			peers.set(hostName, { fingerprint: suite.fingerprint(spki), signingKeySpki: spki });
 		}
 		return peers;
 	}

@@ -229,6 +229,9 @@ export interface AcceptedHandshake {
 	peerSiteId: string;
 	fingerprint: string;
 	sessionKey: Uint8Array;
+	/** Identity and PSK references used by this attempt, checked again before activation. */
+	peerSpki: Uint8Array;
+	psk: Uint8Array | null;
 	/** The HANDSHAKE_RESPONSE frame to send back. */
 	responseFrame: Uint8Array;
 }
@@ -306,6 +309,7 @@ export async function acceptHandshakeInit(
 		return fail("unknown_site", `site '${siteId}' has no ${suite.signature.algorithm} key`);
 	}
 
+	const psk = deps.keyManager.getPsk(siteId);
 	const signedBytes = concat(INIT_LABEL, encodeFields(fields.slice(0, 6)));
 	let valid = false;
 	try {
@@ -342,11 +346,7 @@ export async function acceptHandshakeInit(
 		deps.keyManager.getLocalPrivateKey(),
 		concat(RESPONSE_LABEL, transcript),
 	);
-	const sessionKey = await suite.deriveSessionKey(
-		encapsulated.sharedSecret,
-		transcript,
-		deps.keyManager.getPsk(siteId),
-	);
+	const sessionKey = await suite.deriveSessionKey(encapsulated.sharedSecret, transcript, psk);
 	const confirmation = await keyConfirmation(sessionKey, transcript);
 
 	// Re-frame with the signature and key confirmation appended.
@@ -360,7 +360,7 @@ export async function acceptHandshakeInit(
 			confirmation,
 		]),
 	);
-	return ok({ peerSiteId: siteId, fingerprint, sessionKey, responseFrame });
+	return ok({ peerSiteId: siteId, fingerprint, sessionKey, responseFrame, peerSpki, psk });
 }
 
 /**
@@ -374,7 +374,9 @@ export async function completeHandshake(
 	responseFrame: Uint8Array,
 	pending: PendingClientHandshake,
 	deps: { keyManager: KeyManager; hubSiteId: string },
-): Promise<Result<{ sessionKey: Uint8Array }, HandshakeError>> {
+): Promise<
+	Result<{ sessionKey: Uint8Array; hubSpki: Uint8Array; psk: Uint8Array | null }, HandshakeError>
+> {
 	const suite = deps.keyManager.suite;
 	const kemScheme = suite.kem;
 	if (!kemScheme) return fail("suite_mismatch", `booted suite ${suite.id} has no handshake`);
@@ -398,6 +400,7 @@ export async function completeHandshake(
 	}
 	const hubSpki = deps.keyManager.getPeerSigningKey(hubSiteId);
 	if (!hubSpki) return fail("unknown_site", `hub '${hubSiteId}' is not in the keyring`);
+	const psk = deps.keyManager.getPsk(hubSiteId);
 
 	const transcript = concat(
 		pending.frame,
@@ -414,16 +417,12 @@ export async function completeHandshake(
 	if (!valid) return fail("invalid_signature", "HANDSHAKE_RESPONSE signature does not verify");
 
 	const sharedSecret = await kemScheme.decapsulate(pending.kemPrivateKey, ciphertext);
-	const sessionKey = await suite.deriveSessionKey(
-		sharedSecret,
-		transcript,
-		deps.keyManager.getPsk(hubSiteId),
-	);
+	const sessionKey = await suite.deriveSessionKey(sharedSecret, transcript, psk);
 	if (!constantTimeEqual(confirmation, await keyConfirmation(sessionKey, transcript))) {
 		return fail(
 			"psk_mismatch",
 			"hub key confirmation failed: the pre-shared key differs or is configured on only one side",
 		);
 	}
-	return ok({ sessionKey });
+	return ok({ sessionKey, hubSpki, psk });
 }

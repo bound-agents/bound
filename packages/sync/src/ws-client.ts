@@ -229,7 +229,9 @@ export class WsSyncClient {
 				this.handshakeSpan?.phase("protocol");
 				ws.send(pending.frame);
 			};
-			ws.onmessage = (event) => this.handleMessage(event);
+			ws.onmessage = (event) => {
+				if (this.ws === ws) this.handleMessage(event);
+			};
 			ws.onclose = (event) => this.handleClose(event, ws);
 			ws.onerror = (event) => this.handleError(event, ws);
 			this.startHandshakeTimer();
@@ -540,6 +542,24 @@ export class WsSyncClient {
 		return "cycling";
 	}
 
+	/** Cycle immediately after credentials change, settling the old session before redial. */
+	reconnectAfterCredentialChange(): void {
+		if (this.stopped) return;
+		const ws = this.ws;
+		if (!ws) {
+			// An INIT still being built has not read the peer's credentials yet.
+			this.forceReconnect("peer credentials changed");
+			return;
+		}
+		this.forceReconnectPending = true;
+		this.abandonedSockets.add(ws);
+		try {
+			ws.close();
+		} finally {
+			this.handleClose();
+		}
+	}
+
 	/**
 	 * Check if connected and ready to send.
 	 */
@@ -714,6 +734,14 @@ export class WsSyncClient {
 							? undefined
 							: { code: closeCode, reason: "Pre-shared key mismatch" },
 					);
+					return;
+				}
+				const { hubSiteId, keyManager } = this.config;
+				if (
+					keyManager.getPeerSigningKey(hubSiteId) !== result.value.hubSpki ||
+					keyManager.getPsk(hubSiteId) !== result.value.psk
+				) {
+					this.reconnectAfterCredentialChange();
 					return;
 				}
 				const backlog = this.handshakeBacklog ?? [];

@@ -124,6 +124,21 @@ For each additional spoke, repeat steps 2 through 4 with a unique host name. Con
 full hub URL and matching hub URL/public-key entry before starting it, and verify its actual
 connection before proceeding to the next host.
 
+## Remove or rotate a peer's credentials
+
+To revoke a spoke's sync access, remove its entry from the hub's `keyring` and apply the
+configuration on the hub. The spoke cannot rejoin until you restore its entry. This does not
+remove data already synced to the spoke. Deleting the keyring file revokes every peer if no
+other keyring configuration remains.
+
+On macOS and Linux, run `boundctl config reload all`. On Windows, restart Bound; Windows has
+no `SIGHUP` reload. If a peer's SPKI cannot be imported, Bound refuses to start.
+
+Apply the configuration on affected hosts after rotating a peer's public key or pre-shared key.
+On reload, only sessions using changed credentials disconnect. They can reconnect once both sides
+have matching configuration. If the reload rejects the sync credentials, the previous sessions
+stay open.
+
 ## Non-automatic hub replacement
 
 Hub replacement is a coordinated maintenance procedure that an operator runs deliberately. The cluster continues to serve the current hub until that procedure completes. Schedule a

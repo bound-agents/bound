@@ -50,7 +50,7 @@ Each host boots a single crypto suite from `sync.crypto_suite` (`CRYPTO_SUITE_ID
 
 `host_meta` persists the host's durable `site_id`. The key-derived `deriveSiteId(spki)` value is adopted only when `host_meta` has no `site_id` yet, so rotating a host's ML-DSA-87 keypair preserves its `site_id` and peer keyring keys.
 
-`KeyManager.init(keyring)` validates the local key algorithm against the booted suite and loads every non-self peer's `ml-dsa-87` public key from `keyring.hosts` (an optional `ml-dsa-87:` prefix is stripped at schema load; the removed `public_key` string field is rejected). Startup fails closed if any peer lacks a valid `2,614`-byte SPKI. On `SIGHUP`, `KeyManager.reloadKeyring(newKeyring)` reuses unchanged peers by fingerprint and throws without mutating the live peer map if the new keyring is invalid.
+`KeyManager.init(keyring)` validates the local key algorithm against the booted suite and loads every non-self peer's `ml-dsa-87` public key from `keyring.hosts` (an optional `ml-dsa-87:` prefix is stripped at schema load; the removed `public_key` string field is rejected). Startup fails closed if any peer lacks a valid `2,614`-byte SPKI or the booted suite cannot import it. The key manager reuses byte-identical keys on reload.
 
 ### Optional Pre-Shared Keys
 
@@ -58,7 +58,7 @@ Operators can mix a per-peer 32-byte pre-shared key into session derivation (`ps
 
 - **Storage:** Spokes store base64(32 bytes) in `<data_dir>/host.psk` (`loadLocalPsk` enforces mode `0600` on POSIX; `generateLocalPsk` refuses to overwrite). Hubs map spoke site IDs to base64 keys in `psk` config (`psk.peers.<site_id>`), keeping `keyring` public-only.
 - **Derivation and mismatch detection:** `buildPskMap` feeds `KeyManager.setPsks()`. When present for a peer, `deriveSessionKey` appends the PSK to the KEM shared secret (`sharedSecret || psk`). The hub includes a 32-byte HMAC-SHA-512 `keyConfirmation` tag in `HANDSHAKE_RESPONSE`; if only one side configured a PSK or the keys differ, the spoke's confirmation check fails after signature verification as `psk_mismatch`, closes the socket with `4009` (`PSK_MISMATCH`), increments `sync_state.sync_errors`, and exposes the reason on `WsSyncClient.lastHandshakeError`.
-- **Hot reload:** `SIGHUP` re-runs `loadPsks()` and passes the map to `KeyManager.setPsks()`, which returns the peer site IDs whose PSK was added, removed, or changed. The hub closes those peers' live sockets with `4010` (`PSK_ROTATED`), and a spoke force-reconnects when its own `host.psk` changes.
+- **Hot reload:** On a valid reload, the daemon installs the new keyring and PSKs before closing sessions for removed peers or peers whose public key or PSK changed. Deleting the keyring file revokes every peer if no other keyring configuration takes precedence or remains as a fallback. Other sessions stay open. Handshakes that were verifying during the reload recheck the credentials they used before registering a peer. The normal disconnect paths settle consistency requests and leave unacknowledged spool work eligible for retry. An invalid config or unreadable `host.psk` leaves the active sync credentials and sessions untouched.
 
 ---
 

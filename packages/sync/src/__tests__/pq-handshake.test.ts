@@ -322,6 +322,25 @@ function recorder(calls: Call[]) {
 	);
 }
 
+// Pause one local handshake after it has captured its credential references.
+function pauseSessionDerivation(manager: KeyManager) {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const suite = manager.suite;
+	Object.defineProperty(manager, "suite", {
+		value: {
+			...suite,
+			async deriveSessionKey(...args: Parameters<typeof suite.deriveSessionKey>) {
+				entered.resolve();
+				await release.promise;
+				return suite.deriveSessionKey(...args);
+			},
+		},
+	});
+	cleanups.unshift(() => release.resolve());
+	return { entered: entered.promise, resume: () => release.resolve() };
+}
+
 async function startHub(opts: { handshakeTimeoutMs?: number; maxPendingHandshakes?: number } = {}) {
 	const { handshakeTimeoutMs = 20_000, maxPendingHandshakes } = opts;
 	const net = await mesh(2);
@@ -358,6 +377,55 @@ function rawSocket(url: string): Promise<{ ws: WebSocket; closed: Promise<number
 }
 
 describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
+	it("hub rechecks credentials before accepting an in-flight handshake", async () => {
+		const env = await startHub();
+		const spoke = env.hosts[1];
+		const manager = env.managers[0];
+		const pause = pauseSessionDerivation(manager);
+		const init = await createHandshakeInit(pq, spoke.siteId, env.hub.siteId, spoke.privateKey);
+		const { ws, closed } = await rawSocket(env.url);
+		const response = Promise.withResolvers<string>();
+		ws.onmessage = () => response.resolve("response sent");
+		ws.send(init.frame);
+		await pause.entered;
+		await manager.reloadKeyring({ hosts: {} });
+		pause.resume();
+
+		expect(await Promise.race([closed, response.promise])).toBe(HandshakeCloseCode.UNAUTHORIZED);
+		expect(env.connectionManager.has(spoke.siteId)).toBe(false);
+		expect(env.hubCalls.some((call) => call.name === "addPeer")).toBe(false);
+	});
+
+	it("spoke rechecks credentials before accepting an in-flight handshake", async () => {
+		const env = await startHub();
+		const spoke = env.hosts[1];
+		const manager = env.managers[1];
+		const pause = pauseSessionDerivation(manager);
+		const spokeCalls: Call[] = [];
+		const client = new WsSyncClient({
+			hubUrl: env.url,
+			privateKey: spoke.privateKey,
+			siteId: spoke.siteId,
+			keyManager: manager,
+			hubSiteId: env.hub.siteId,
+			wsTransport: recorder(spokeCalls) as any,
+		});
+		cleanups.push(() => client.close());
+		const outcome = Promise.withResolvers<string>();
+		client.onConnected = () => outcome.resolve("connected");
+		client.onDisconnected = () => outcome.resolve("disconnected");
+		await client.connect();
+		await pause.entered;
+		// Update the manager without cycling the socket so only the recheck can
+		// prevent this attempt from activating with the superseded credentials.
+		manager.setPsks(new Map([[env.hub.siteId, PSK_A]]));
+		pause.resume();
+
+		expect(await outcome.promise).toBe("disconnected");
+		expect(client.connected).toBe(false);
+		expect(spokeCalls.some((call) => call.name === "addPeer")).toBe(false);
+	});
+
 	it("authenticates a spoke and exchanges XChaCha20-Poly1305 frames under the session key", async () => {
 		const env = await startHub();
 		const spoke = env.hosts[1];

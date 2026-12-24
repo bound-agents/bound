@@ -58,16 +58,12 @@ interface SighupHandlerConfig {
 	 */
 	onKeyringChanged?: (newKeyring: KeyringConfig) => void;
 	/**
-	 * Resolve the current pre-shared key set (psk.json peers plus the spoke's
-	 * host.psk). Invoked on every reload after optional configs update; the
-	 * result replaces KeyManager's PSKs. A throw keeps the previous set.
+	 * Resolve the candidate pre-shared key set, including the spoke's host.psk.
+	 * Invoked on every reload, even when the config files have not changed.
 	 */
-	loadPsks?: () => ReadonlyMap<string, Uint8Array>;
-	/**
-	 * Called with the site ids whose pre-shared key was added, removed, or
-	 * changed, so their live sessions can be dropped and re-handshaken.
-	 */
-	onPskChanged?: (siteIds: string[]) => void;
+	loadPsks?: (pskConfig: OptionalConfigMap["psk"]) => ReadonlyMap<string, Uint8Array>;
+	/** Discard affected sessions after both the keyring and PSKs are installed. */
+	onPeerCredentialsChanged?: (siteIds: string[], changedPsks: string[]) => void;
 	/**
 	 * Called once at the start of every reload, before any config file is read,
 	 * regardless of what (if anything) changed. The composition root uses this
@@ -101,7 +97,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		onModelBackendsChanged,
 		onKeyringChanged,
 		loadPsks,
-		onPskChanged,
+		onPeerCredentialsChanged,
 		onReloadStart,
 		logger,
 		delayMs,
@@ -178,6 +174,9 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				continue;
 			}
 
+			// Publish these together only after validating the sync credentials.
+			if (keyManager && (key === "keyring" || key === "psk")) continue;
+
 			// crypto_suite is latched at boot: keep the booted suite and warn.
 			if (key === "sync") {
 				const bootSuite = oldSyncConfig?.crypto_suite ?? DEFAULT_CRYPTO_SUITE;
@@ -202,41 +201,6 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			}
 		}
 
-		// Handle keyring changes specifically
-		if (keyManager && changes.includes("keyring")) {
-			const keyringResult = appContext.optionalConfig.keyring;
-			if (keyringResult?.ok) {
-				const newKeyring = keyringResult.value;
-				keyManager.reloadKeyring(newKeyring);
-				logger.info("KeyManager reloaded with updated keyring", {
-					peerCount: Object.keys(newKeyring.hosts).length,
-				});
-				// Propagate new site IDs to any component (e.g. RelayProcessor) that
-				// captured keyringSiteIds at construction time.
-				onKeyringChanged?.(newKeyring);
-			}
-		}
-
-		// Pre-shared keys: host.psk is not a config file, so re-resolve the set on
-		// every reload and let KeyManager report which peers actually changed.
-		if (keyManager && loadPsks) {
-			try {
-				const changedPeers = keyManager.setPsks(loadPsks());
-				if (changedPeers.length > 0) {
-					changes.push("psk");
-					logger.info("Pre-shared keys changed; dropping affected sessions", {
-						peers: changedPeers.length,
-					});
-					onPskChanged?.(changedPeers);
-				}
-			} catch (err) {
-				errors.push("psk");
-				logger.error("Failed to reload pre-shared keys; keeping previous set", {
-					error: err instanceof Error ? err.message : String(err),
-				});
-			}
-		}
-
 		// Handle MCP config changes — reconnect servers
 		if (onMcpConfigChanged && changes.includes("mcp")) {
 			const mcpResult = appContext.optionalConfig.mcp;
@@ -245,6 +209,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				try {
 					await onMcpConfigChanged(oldMcpConfig ?? { servers: [] }, newConfig);
 				} catch (err) {
+					errors.push("mcp");
 					logger.error("MCP reload failed", {
 						error: err instanceof Error ? err.message : String(err),
 					});
@@ -280,6 +245,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			try {
 				await onNetworkConfigChanged();
 			} catch (err) {
+				errors.push("network");
 				logger.error("Network config reload failed", {
 					error: err instanceof Error ? err.message : String(err),
 				});
@@ -298,6 +264,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 					try {
 						await onWsConfigChanged(newWsConfig);
 					} catch (err) {
+						errors.push("sync");
 						logger.error("WS config reload failed", {
 							error: err instanceof Error ? err.message : String(err),
 						});
@@ -306,11 +273,59 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			}
 		}
 
+		// Do not change the active trust set if any reload validation or apply step failed.
+		if (keyManager && errors.length === 0) {
+			const { keyring, psk } = newOptionalConfigs;
+			const previousKeyring = appContext.optionalConfig.keyring;
+			const newKeyring = keyring?.ok ? keyring.value : { hosts: {} };
+			const keyringChanged =
+				JSON.stringify(keyring?.ok ? keyring.value : undefined) !==
+				JSON.stringify(previousKeyring?.ok ? previousKeyring.value : undefined);
+			let psks: ReadonlyMap<string, Uint8Array> | undefined;
+			try {
+				psks = loadPsks?.(psk);
+			} catch (err) {
+				errors.push("psk");
+				logger.error("Failed to reload pre-shared keys; keeping previous set", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+			let changedKeys: string[] = [];
+			if (errors.length === 0 && keyringChanged) {
+				try {
+					changedKeys = await keyManager.reloadKeyring(newKeyring);
+				} catch (err) {
+					errors.push("keyring");
+					logger.error("Failed to reload keyring; keeping previous sync credentials", {
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			}
+			if (errors.length === 0) {
+				const changedPsks = psks ? keyManager.setPsks(psks) : [];
+				appContext.optionalConfig.keyring = keyringChanged ? keyring : previousKeyring;
+				appContext.optionalConfig.psk = psk;
+				if (keyringChanged) changes.push("keyring");
+				if (changedPsks.length > 0) changes.push("psk");
+				const affected = [...new Set([...changedKeys, ...changedPsks])];
+				if (affected.length > 0) onPeerCredentialsChanged?.(affected, changedPsks);
+				if (keyringChanged) onKeyringChanged?.(newKeyring);
+			}
+		}
+
+		const deferred = keyManager && errors.length > 0 ? ["keyring", "psk"] : [];
+		if (deferred.length > 0) {
+			logger.warn("Sync credentials were not applied because config reload failed", {
+				errors,
+				deferred,
+			});
+		}
 		logger.info("Config reload complete", {
 			changed: changes,
-			errors: errors,
+			errors,
+			deferred,
 			unchanged: Object.keys(newOptionalConfigs).filter(
-				(k) => !changes.includes(k) && !errors.includes(k),
+				(k) => !changes.includes(k) && !errors.includes(k) && !deferred.includes(k),
 			),
 		});
 	} catch (err) {

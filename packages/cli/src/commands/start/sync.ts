@@ -6,20 +6,18 @@
 import type { AppContext, VaultKeyRingManager } from "@bound/core";
 import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { formatError, wsSchema } from "@bound/shared";
-import type { KeyManager, WsTransport as WsTransportType } from "@bound/sync";
+import type {
+	KeyManager,
+	WsSyncClient as WsSyncClientType,
+	WsTransport as WsTransportType,
+} from "@bound/sync";
 import { timeStep } from "./phase-timing.js";
 import { findKeyringHubSiteId } from "./relay.js";
 
 export interface SyncResult {
 	pruningHandle: { stop: () => void } | null;
 	wsTransport: WsTransportType | undefined;
-	wsClient: {
-		close: () => void;
-		forceReconnect: (reason?: string) => "cycling" | "dialing" | "in_progress" | "stopped";
-		updateReconnectConfig: (max?: number) => void;
-		updateBackpressureLimit: (limit?: number) => void;
-		updateBackfillInterval: (seconds?: number) => void;
-	} | null;
+	wsClient: WsSyncClientType | null;
 }
 
 /** Replicated credential store hooks threaded into WsTransport (#493). */
@@ -38,7 +36,7 @@ export async function initSync(
 	credentials: SyncCredentialOptions = {},
 ): Promise<SyncResult> {
 	let wsTransport: WsTransportType | undefined;
-	let wsClient: { close: () => void } | null = null;
+	let wsClient: WsSyncClientType | null = null;
 
 	appContext.logger.info("Initializing sync...");
 	const syncResult = appContext.optionalConfig.sync;
@@ -110,8 +108,7 @@ export async function initSync(
 						});
 
 						await wsClientInstance.connect();
-						// biome-ignore lint/suspicious/noExplicitAny: WsSyncClient instance has the required methods
-						wsClient = wsClientInstance as any;
+						wsClient = wsClientInstance;
 						appContext.logger.info("[sync] WebSocket client connected to hub");
 					}
 				} catch (error) {
@@ -138,5 +135,5 @@ export async function initSync(
 		appContext.logger.warn(`[sync] Failed to start pruning: ${formatError(error)}`);
 	}
 
-	return { pruningHandle, wsTransport, wsClient } as SyncResult;
+	return { pruningHandle, wsTransport, wsClient };
 }

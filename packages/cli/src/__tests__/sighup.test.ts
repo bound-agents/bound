@@ -154,9 +154,10 @@ describe("SIGHUP handler", () => {
 		let reloadCalled = false;
 		let receivedKeyring: KeyringConfig | null = null;
 		const mockKeyManager: Partial<KeyManager> = {
-			reloadKeyring(_newKeyring: KeyringConfig) {
+			async reloadKeyring(newKeyring: KeyringConfig) {
 				reloadCalled = true;
-				receivedKeyring = _newKeyring;
+				receivedKeyring = newKeyring;
+				return [];
 			},
 		};
 
@@ -196,8 +197,9 @@ describe("SIGHUP handler", () => {
 
 		let reloadCount = 0;
 		const mockKeyManager: Partial<KeyManager> = {
-			reloadKeyring(_newKeyring: KeyringConfig) {
+			async reloadKeyring() {
 				reloadCount++;
+				return [];
 			},
 		};
 
@@ -235,9 +237,10 @@ describe("SIGHUP handler", () => {
 		let reloadCalled = false;
 		let receivedKeyring: KeyringConfig | null = null;
 		const mockKeyManager: Partial<KeyManager> = {
-			reloadKeyring(newKeyring: KeyringConfig) {
+			async reloadKeyring(newKeyring: KeyringConfig) {
 				reloadCalled = true;
 				receivedKeyring = newKeyring;
+				return ["peer_b"];
 			},
 		};
 
@@ -682,7 +685,9 @@ describe("SIGHUP handler", () => {
 
 		let reloadCalled = false;
 		const mockKeyManager: Partial<KeyManager> = {
-			reloadKeyring(_newKeyring: KeyringConfig) {},
+			async reloadKeyring() {
+				return [];
+			},
 		};
 
 		let callbackSiteIds: string[] = [];
@@ -726,7 +731,9 @@ describe("SIGHUP handler", () => {
 
 		let callCount = 0;
 		const mockKeyManager: Partial<KeyManager> = {
-			reloadKeyring(_newKeyring: KeyringConfig) {},
+			async reloadKeyring() {
+				return [];
+			},
 		};
 
 		const keyringValue = {

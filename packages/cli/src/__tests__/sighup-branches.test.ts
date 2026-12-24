@@ -234,6 +234,31 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 		expect(logger.getMessages("error")).toContain("WS config reload failed");
 	});
 
+	it("warns and reports deferred sync credentials when another section is rejected", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const appContext: TestAppContext = { logger, optionalConfig: {} };
+		writeFileSync(join(tempDir, "keyring.json"), JSON.stringify({ hosts: {} }));
+		writeFileSync(join(tempDir, "psk.json"), JSON.stringify({ peers: {} }));
+		writeFileSync(join(tempDir, "network.json"), JSON.stringify({ allowedMethods: ["GET"] }));
+
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			keyManager: {} as never,
+		});
+
+		expect(logger.logs).toContainEqual({
+			level: "warn",
+			message: "Sync credentials were not applied because config reload failed",
+			details: { errors: ["network"], deferred: ["keyring", "psk"] },
+		});
+		const summary = logger.logs.find((entry) => entry.message === "Config reload complete");
+		expect(summary?.details).toMatchObject({ errors: ["network"], deferred: ["keyring", "psk"] });
+		expect((summary?.details as { unchanged: string[] }).unchanged).not.toContain("keyring");
+		expect((summary?.details as { unchanged: string[] }).unchanged).not.toContain("psk");
+	});
+
 	it("swaps pre-shared keys on reload and reports only the peers whose key changed", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		const appContext: TestAppContext = { logger, optionalConfig: {} };
@@ -264,7 +289,7 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 				logger,
 				keyManager: keyManager as never,
 				loadPsks: () => current,
-				onPskChanged: (ids) => dropped.push(ids),
+				onPeerCredentialsChanged: (ids) => dropped.push(ids),
 			});
 
 		await run();
@@ -285,7 +310,7 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 			loadPsks: () => {
 				throw new Error("host.psk must hold 32 bytes");
 			},
-			onPskChanged: (ids) => dropped.push(ids),
+			onPeerCredentialsChanged: (ids) => dropped.push(ids),
 		});
 		expect(dropped).toHaveLength(1);
 		expect(logger.getMessages("error")).toContain(

@@ -1,6 +1,6 @@
 /** Sync pre-shared keys (#403): resolve the KeyManager PSK set from psk.json and host.psk. */
 
-import type { AppContext } from "@bound/core";
+import type { OptionalConfigMap } from "@bound/core";
 import { buildPskMap, loadLocalPsk } from "@bound/sync";
 
 /**
@@ -10,11 +10,10 @@ import { buildPskMap, loadLocalPsk } from "@bound/sync";
  * never silently drop out of the key schedule. Never logs key material.
  */
 export function resolvePeerPsks(
-	appContext: Pick<AppContext, "optionalConfig">,
+	pskResult: OptionalConfigMap["psk"],
 	dataDir: string,
 	hubSiteId: string | undefined,
 ): Map<string, Uint8Array> {
-	const pskResult = appContext.optionalConfig.psk;
 	if (pskResult && !pskResult.ok) {
 		throw new Error(`psk config is invalid: ${pskResult.error.message}`);
 	}

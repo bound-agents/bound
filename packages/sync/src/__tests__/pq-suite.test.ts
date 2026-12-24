@@ -176,7 +176,7 @@ describe("KeyManager", () => {
 
 		// Reloading an identical keyring keeps the same peer object.
 		const before = km.getPeerSigningKey(b.siteId);
-		km.reloadKeyring(keyring);
+		expect(await km.reloadKeyring(keyring)).toEqual([]);
 		expect(km.getPeerSigningKey(b.siteId)).toBe(before);
 	});
 
@@ -195,7 +195,7 @@ describe("KeyManager", () => {
 				},
 			}),
 		);
-		km.reloadKeyring(
+		const rotated = await km.reloadKeyring(
 			keyringSchema.parse({
 				hosts: {
 					[b.siteId]: {
@@ -205,8 +205,9 @@ describe("KeyManager", () => {
 				},
 			}),
 		);
+		expect(rotated).toEqual([b.siteId]);
 		expect(km.getPeerSigningKey(b.siteId)).toEqual(b2.ml.publicKeySpki);
-		km.reloadKeyring({ hosts: {} });
+		expect(await km.reloadKeyring({ hosts: {} })).toEqual([b.siteId]);
 		expect(km.getPeerSigningKey(b.siteId)).toBeNull();
 	});
 

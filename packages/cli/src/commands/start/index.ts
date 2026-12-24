@@ -542,7 +542,8 @@ async function bootNode(
 
 	// #403: optional pre-shared keys join the handshake key schedule. A PSK the
 	// operator configured that fails to load is fatal rather than silently dropped.
-	const loadPsks = () => resolvePeerPsks(appContext, dataDir, hubSiteId);
+	const loadPsks = (psk: typeof appContext.optionalConfig.psk) =>
+		resolvePeerPsks(psk, dataDir, hubSiteId);
 	// #427/#430: record the booted suite and PSK-protected peers (membership only,
 	// never key material) in local host_meta for boundctl sync-status, and advertise
 	// it on the synced hosts row so every node's clusterinfo and Network page see it.
@@ -553,7 +554,7 @@ async function bootNode(
 			keyManager ? { suite: keyManager.suite.id, pskPeers: keyManager.getPskPeerIds() } : null,
 		);
 	if (keyManager) {
-		const psks = loadPsks();
+		const psks = loadPsks(appContext.optionalConfig.psk);
 		keyManager.setPsks(psks);
 		if (psks.size > 0 && !keyManager.suite.kem) {
 			appContext.logger.warn(
@@ -647,13 +648,7 @@ async function bootNode(
 	});
 
 	// Initialize wsClient reference for SIGHUP callback
-	let wsClient: {
-		close: () => void;
-		forceReconnect: (reason?: string) => "cycling" | "dialing" | "in_progress" | "stopped";
-		updateReconnectConfig: (max?: number) => void;
-		updateBackpressureLimit: (limit?: number) => void;
-		updateBackfillInterval: (seconds?: number) => void;
-	} | null = null;
+	let wsClient: Awaited<ReturnType<typeof initSync>>["wsClient"] = null;
 	// #377 operator reconnect. Late-bound: the web server starts before Phase 8
 	// creates wsClient, so the action reads the live reference per call.
 	const forceSyncReconnect = createSyncReconnectAction({
@@ -911,15 +906,17 @@ async function bootNode(
 		keyManager,
 		logger: appContext.logger,
 		loadPsks,
-		onPskChanged: (siteIds) => {
-			recordSyncCryptoStatus();
-			// Sessions keyed under the old PSK must re-handshake under the new one.
+		onPeerCredentialsChanged: (siteIds, changedPsks) => {
 			for (const siteId of siteIds) {
-				if (siteId === hubSiteId && wsClient) wsClient.forceReconnect("pre-shared key rotated");
+				if (siteId === hubSiteId) wsClient?.reconnectAfterCredentialChange();
+				const code = changedPsks.includes(siteId)
+					? HandshakeCloseCode.PSK_ROTATED
+					: HandshakeCloseCode.UNAUTHORIZED;
 				serverResult.syncServer?.wsConnectionManager
 					?.get(siteId)
-					?.close(HandshakeCloseCode.PSK_ROTATED, "Pre-shared key rotated");
+					?.close(code, "Peer credentials changed");
 			}
+			if (changedPsks.length > 0) recordSyncCryptoStatus();
 		},
 		// Bust the AWS shared-config credential cache once per reload so an
 		// edited ~/.aws profile (or a newly-added one) is picked up on SIGHUP
