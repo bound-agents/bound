@@ -1,4 +1,6 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, mock } from "bun:test";
+import type { ComponentProps } from "svelte";
+import type AppComponent from "../App.svelte";
 import { __resetMcpAppsForTests } from "../lib/mcp-apps-bootstrap";
 import { installDom } from "./harness/dom";
 
@@ -129,7 +131,7 @@ function installRoutes() {
 // label into the assertion.
 let active: { unmount: () => void } | null = null;
 
-async function mountApp(hash: string) {
+async function mountApp(hash: string, props: ComponentProps<typeof AppComponent> = {}) {
 	if (active) {
 		active.unmount();
 		active = null;
@@ -137,7 +139,7 @@ async function mountApp(hash: string) {
 	dom.window.location.hash = hash;
 	installRoutes();
 	const App = (await import("../App.svelte")).default;
-	const mounted = await dom.mount(App, {});
+	const mounted = await dom.mount(App, props);
 	active = mounted;
 	return mounted;
 }
@@ -157,6 +159,14 @@ async function waitForView(target: HTMLElement, selector: string, hash: string) 
 			message: `Waiting for ${selector} at ${hash}`,
 		})
 		.not.toBeNull();
+}
+
+async function clickViewErrorAction(target: HTMLElement, action: string) {
+	const button = [...target.querySelectorAll('main [role="alert"] button')].find(
+		(btn) => btn.textContent === action,
+	);
+	if (!button) throw new Error(`Missing view error action: ${action}`);
+	await dom.fire(button, "click");
 }
 
 describe("App hash router", () => {
@@ -322,6 +332,113 @@ describe("App hash router", () => {
 		expect(label(target)).toBe("01 System Map");
 		expect(target.textContent).toContain("Directory");
 	}, 12000);
+
+	it("offers Retry after a failed import and keeps the successful view cached", async () => {
+		const view = await import("../views/AdvisoryView.svelte");
+		const load = mock(async () => {
+			if (load.mock.calls.length === 1) throw new Error("Temporary failure");
+			return view;
+		});
+		const { target } = await mountApp("#/advisories", { viewLoaders: { advisories: load } });
+		const error = target.querySelector('main [role="alert"]');
+		expect(error?.textContent).toContain("Could not load advisories");
+		await clickViewErrorAction(target, "Retry");
+		expect(target.querySelector('main [role="alert"]')).toBeNull();
+		expect(target.querySelector("main")?.textContent).toContain("No open advisories");
+
+		await dom.navigate("#/");
+		await dom.navigate("#/advisories");
+		expect(target.querySelector("main")?.textContent).toContain("No open advisories");
+		expect(load).toHaveBeenCalledTimes(2);
+	}, 20000);
+
+	it("shares a pending import on quick return and retries when revisited after rejection", async () => {
+		const view = await import("../views/AdvisoryView.svelte");
+		const first = Promise.withResolvers<typeof view>();
+		const load = mock(() => (load.mock.calls.length === 1 ? first.promise : Promise.resolve(view)));
+		const { target } = await mountApp("#/advisories", { viewLoaders: { advisories: load } });
+		expect(target.querySelector(".loading-state")?.textContent).toContain("Loading advisories");
+		await dom.navigate("#/");
+		await dom.navigate("#/advisories");
+		expect(load).toHaveBeenCalledTimes(1);
+		await dom.navigate("#/");
+		first.reject(new Error("Import failed while away"));
+		await dom.settle();
+		expect(target.querySelector("main")?.textContent).toContain("Directory");
+		expect(target.querySelector('main [role="alert"]')).toBeNull();
+
+		await dom.navigate("#/advisories");
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(target.querySelector("main")?.textContent).toContain("No open advisories");
+	}, 20000);
+
+	it("reports a loaded view's render exception to the outer error boundary", async () => {
+		// A test-only boundary observes the render error without leaking an unhandled
+		// exception from Svelte's asynchronous await block into the runner.
+		const { boundary } = await import("svelte/internal/client");
+		const App = (await import("../App.svelte")).default;
+		const renderError = new Error("View failed to render");
+		const load = mock(async () => ({
+			default: () => {
+				throw renderError;
+			},
+		}));
+		const onerror = mock((_error: unknown) => {});
+		if (active) {
+			active.unmount();
+			active = null;
+		}
+		dom.window.location.hash = "#/advisories";
+		installRoutes();
+		const { target, unmount } = await dom.mount((anchor: Comment) => {
+			boundary(anchor, { onerror }, (childAnchor: Comment) => {
+				App(childAnchor, { viewLoaders: { advisories: load } });
+			});
+			return {};
+		});
+		try {
+			expect(load).toHaveBeenCalledTimes(1);
+			expect(onerror).toHaveBeenCalledTimes(1);
+			expect(onerror).toHaveBeenCalledWith(renderError, expect.any(Function));
+			expect(target.querySelector(".view-load-error")).toBeNull();
+		} finally {
+			unmount();
+		}
+	});
+
+	it("offers a page reload at the same hash when the chunk still fails on retry", async () => {
+		const load = mock(async () => {
+			throw new TypeError("Failed to fetch dynamically imported module");
+		});
+		const { target } = await mountApp("#/network/models", { viewLoaders: { network: load } });
+		const firstRetry = target.querySelector<HTMLButtonElement>(".view-load-actions button");
+		if (!firstRetry) throw new Error("Missing initial Retry button");
+		expect(dom.document.activeElement).toBe(dom.document.body);
+		firstRetry.focus();
+		await dom.fire(firstRetry, "click");
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(target.querySelector('main [role="alert"]')?.textContent).toContain("upgraded");
+		const nextRetry = target.querySelector(".view-load-actions button");
+		expect(nextRetry).not.toBeNull();
+		expect(nextRetry).not.toBe(firstRetry);
+		expect(dom.document.activeElement).toBe(nextRetry);
+
+		await dom.navigate("#/");
+		await dom.navigate("#/network/models");
+		expect(load).toHaveBeenCalledTimes(3);
+		expect(dom.document.activeElement).toBe(dom.document.body);
+		const previousLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+		if (!previousLocation) throw new Error("Expected a location from the DOM harness");
+		const reload = mock(() => dom.window.location.hash);
+		Object.defineProperty(globalThis, "location", { ...previousLocation, value: { reload } });
+		try {
+			await clickViewErrorAction(target, "Reload page");
+			expect(reload).toHaveBeenCalledTimes(1);
+			expect(reload.mock.results[0]?.value).toBe("#/network/models");
+		} finally {
+			Object.defineProperty(globalThis, "location", previousLocation);
+		}
+	}, 20000);
 
 	it("serves cached page data without refetching when navigating away and back within the SWR window", async () => {
 		const { target } = await mountApp("#/");

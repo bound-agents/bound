@@ -1,6 +1,7 @@
 <script lang="ts">
-	import type { Component } from "svelte";
+	import type { Component, Snippet } from "svelte";
 	import { onMount } from "svelte";
+	import Btn from "./components/Btn.svelte";
 	import LoadingState from "./components/LoadingState.svelte";
 	import TerminalDrawer from "./components/TerminalDrawer.svelte";
 	import TopBar from "./components/TopBar.svelte";
@@ -24,19 +25,39 @@
 		operations: () => import("./views/MetricsView.svelte"),
 		depot: () => import("./views/DepotShell.svelte"),
 	};
-	let resolvedViews = $state.raw<Partial<Record<LazyViewKey, AnyView>>>({});
+	let { viewLoaders }: { viewLoaders?: Partial<typeof VIEW_LOADERS> } = $props();
+	const resolvedViews = new Map<LazyViewKey, AnyView>();
 	const pendingViews = new Map<LazyViewKey, Promise<AnyView>>();
+	let viewAttempt = $state(0);
+	let restoreRetryFocus = false;
 
-	function loadView(key: LazyViewKey): Promise<AnyView> {
-		const cached = resolvedViews[key];
-		if (cached) return Promise.resolve(cached);
+	function retryView() {
+		restoreRetryFocus = true;
+		viewAttempt++;
+	}
+
+	function focusFailedRetry(actions: HTMLDivElement) {
+		if (!restoreRetryFocus) return;
+		restoreRetryFocus = false;
+		// Do not steal focus if the user moved it while the retry was pending.
+		if (document.activeElement === document.body) {
+			actions.querySelector("button")?.focus({ preventScroll: true });
+		}
+	}
+
+	function loadView(key: LazyViewKey): AnyView | Promise<AnyView> {
+		const cached = resolvedViews.get(key);
+		if (cached) return cached;
 		const inflight = pendingViews.get(key);
 		if (inflight) return inflight;
-		const promise = VIEW_LOADERS[key]().then((mod) => {
-			resolvedViews = { ...resolvedViews, [key]: mod.default };
-			pendingViews.delete(key);
-			return mod.default;
-		});
+		const loader = viewLoaders?.[key] ?? VIEW_LOADERS[key];
+		const promise = Promise.resolve()
+			.then(loader)
+			.then(({ default: view }) => {
+				resolvedViews.set(key, view);
+				return view;
+			})
+			.finally(() => pendingViews.delete(key));
 		pendingViews.set(key, promise);
 		return promise;
 	}
@@ -83,7 +104,9 @@
 
 	onMount(() => {
 		window.addEventListener("hashchange", () => {
-			route = currentRoute();
+			const nextRoute = currentRoute();
+			if (nextRoute !== route) restoreRetryFocus = false;
+			route = nextRoute;
 		});
 		// Connect to MCP App servers so persisted UI-bearing tool results can
 		// render. Loaded dynamically after first paint so the MCP Apps SDK + zod
@@ -111,6 +134,27 @@
 	}
 </script>
 
+{#snippet lazyView(key: LazyViewKey, label: string, content: Snippet<[AnyView]>)}
+	{#key viewAttempt}
+		{#await loadView(key)}
+			<LoadingState label={`Loading ${label}…`} variant="bar" />
+		{:then View}
+			{@render content(View)}
+		{:catch}
+			<div class="view-load-error" role="alert">
+				<p>
+					Could not load {label}. If the server was upgraded, reload the page to get the new
+					version.
+				</p>
+				<div class="view-load-actions" {@attach focusFailedRetry}>
+					<Btn size="sm" onclick={retryView}>Retry</Btn>
+					<Btn size="sm" variant="ghost" onclick={() => location.reload()}>Reload page</Btn>
+				</div>
+			</div>
+		{/await}
+	{/key}
+{/snippet}
+
 <div class="container" data-screen-label={screenLabel(route)}>
 	<TopBar />
 	<main>
@@ -123,90 +167,46 @@
 				     graph) tears down and remounts: onMount-driven state (thread
 				     fetch, WS subscription, panel reconstruction guard) is all
 				     keyed to one threadId. -->
-				{#if resolvedViews.line}
-					{@const LineView = resolvedViews.line}
+				{#snippet content(LineView: AnyView)}
 					{#key lineRoute.threadId}
 						<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
 					{/key}
-				{:else}
-					{#await loadView("line")}
-						<LoadingState label="Loading thread…" variant="bar" />
-					{:then LineView}
-						{#key lineRoute.threadId}
-							<LineView threadId={lineRoute.threadId} from={lineRoute.from} />
-						{/key}
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("line", "thread", content)}
 			{:else if isUnderRoute(route, "/timetable")}
 				{@const section = routeSection(route, "/timetable", TIMETABLE_SECTIONS)}
-				{#if resolvedViews.timetable}
-					{@const TimetableShell = resolvedViews.timetable}
+				{#snippet content(TimetableShell: AnyView)}
 					<TimetableShell {section} />
-				{:else}
-					{#await loadView("timetable")}
-						<LoadingState label="Loading timetable…" variant="bar" />
-					{:then TimetableShell}
-						<TimetableShell {section} />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("timetable", "timetable", content)}
 			{:else if isUnderRoute(route, "/network")}
 				{@const section = routeSection(route, "/network", NETWORK_SECTIONS)}
-				{#if resolvedViews.network}
-					{@const NetworkShell = resolvedViews.network}
+				{#snippet content(NetworkShell: AnyView)}
 					<NetworkShell {section} />
-				{:else}
-					{#await loadView("network")}
-						<LoadingState label="Loading network…" variant="bar" />
-					{:then NetworkShell}
-						<NetworkShell {section} />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("network", "network", content)}
 			{:else if isUnderRoute(route, "/interchanges")}
 				{@const section = routeSection(route, "/interchanges", INTERCHANGES_SECTIONS)}
-				{#if resolvedViews.interchanges}
-					{@const InterchangesShell = resolvedViews.interchanges}
+				{#snippet content(InterchangesShell: AnyView)}
 					<InterchangesShell {section} />
-				{:else}
-					{#await loadView("interchanges")}
-						<LoadingState label="Loading interchanges…" variant="bar" />
-					{:then InterchangesShell}
-						<InterchangesShell {section} />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("interchanges", "interchanges", content)}
 			{:else if isUnderRoute(route, "/advisories")}
-				{#if resolvedViews.advisories}
-					{@const AdvisoryView = resolvedViews.advisories}
+				{#snippet content(AdvisoryView: AnyView)}
 					<AdvisoryView />
-				{:else}
-					{#await loadView("advisories")}
-						<LoadingState label="Loading advisories…" variant="bar" />
-					{:then AdvisoryView}
-						<AdvisoryView />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("advisories", "advisories", content)}
 			{:else if isUnderRoute(route, "/operations")}
-				{#if resolvedViews.operations}
-					{@const MetricsView = resolvedViews.operations}
+				{#snippet content(MetricsView: AnyView)}
 					<MetricsView />
-				{:else}
-					{#await loadView("operations")}
-						<LoadingState label="Loading operations…" variant="bar" />
-					{:then MetricsView}
-						<MetricsView />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("operations", "operations", content)}
 			{:else if isUnderRoute(route, "/depot")}
 				{@const section = routeSection(route, "/depot", DEPOT_SECTIONS)}
-				{#if resolvedViews.depot}
-					{@const DepotShell = resolvedViews.depot}
+				{#snippet content(DepotShell: AnyView)}
 					<DepotShell {section} />
-				{:else}
-					{#await loadView("depot")}
-						<LoadingState label="Loading depot…" variant="bar" />
-					{:then DepotShell}
-						<DepotShell {section} />
-					{/await}
-				{/if}
+				{/snippet}
+				{@render lazyView("depot", "depot", content)}
 			{:else}
 				<SystemMap />
 			{/if}
@@ -551,6 +551,21 @@
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
+	}
+
+	.view-load-error {
+		padding: 24px;
+		color: var(--err);
+		text-align: center;
+	}
+	.view-load-error p {
+		margin: 0 0 12px;
+	}
+	.view-load-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: center;
+		gap: 8px;
 	}
 
 	@keyframes viewFadeIn {
