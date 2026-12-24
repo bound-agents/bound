@@ -17,6 +17,7 @@
  * structured metadata, and `models.dev` is the metadata fallback layer.
  */
 
+import type { Logger } from "@bound/shared";
 import { isRecord } from "../is-record";
 import type { BedrockDiscoveryFields, DiscoveredModel } from "./discovery";
 
@@ -125,24 +126,74 @@ export function parseOpenAIModelsList(body: unknown): DiscoveredModel[] {
 	return out;
 }
 
-/**
- * Parse a Bedrock Mantle `/v1/models` body (#680). Same `{data:[{id}]}` envelope
- * as {@link parseOpenAIModelsList}, but each row also carries the account's
- * `status` for that model: a row marked `unavailable` (for example because the
- * effective data-retention policy does not permit the model) is dropped so
- * this route never advertises a model it cannot serve. A row with no status,
- * or any other status, is kept. Exclusion is per listing, so the same model on
- * another account's route is unaffected.
- */
+function parseMantleRetention(row: unknown): DiscoveredModel["dataRetention"] {
+	if (!isRecord(row) || !isRecord(row.data_retention)) return undefined;
+	const retention = row.data_retention;
+	const modes: unknown = retention.allowed_modes;
+	if (
+		!Array.isArray(modes) ||
+		!modes.every((mode): mode is string => typeof mode === "string" && mode.trim().length > 0)
+	) {
+		return undefined;
+	}
+	const mode = stringField(retention, "mode");
+	const source = stringField(retention, "source");
+	return {
+		allowedModes: modes,
+		...(mode !== undefined && { mode }),
+		...(source !== undefined && { source }),
+	};
+}
+
+/** Parse Mantle's inventory before filtering, so unavailable rows retain their policy evidence. */
 export function parseMantleModelsList(body: unknown): DiscoveredModel[] {
 	const out: DiscoveredModel[] = [];
 	for (const row of dataArray(body)) {
 		const id = stringId(row);
 		if (!id) continue;
-		if (stringField(row, "status")?.toLowerCase() === "unavailable") continue;
-		out.push({ providerModelId: id });
+		const dataRetention = parseMantleRetention(row);
+		out.push({
+			providerModelId: id,
+			...(stringField(row, "status")?.toLowerCase() === "unavailable" && { unavailable: true }),
+			...(dataRetention !== undefined && { dataRetention }),
+		});
 	}
 	return out;
+}
+
+// AWS defines the effective setting as an upper limit, not exact membership.
+const MANTLE_RETENTION_ORDER = ["none", "default", "aws_review", "provider_data_share"];
+
+function mantleRetentionRank(mode: string | undefined): number {
+	return MANTLE_RETENTION_ORDER.indexOf(mode === "disabled" ? "none" : (mode ?? ""));
+}
+
+function hasNoUsableMantleRetentionMode(model: DiscoveredModel): boolean {
+	const retention = model.dataRetention;
+	if (retention === undefined) return false;
+	if (retention.allowedModes.length === 0) return true;
+	if (!model.unavailable) return false;
+	const rank = mantleRetentionRank(retention.mode);
+	return rank >= 0 && retention.allowedModes.every((mode) => mantleRetentionRank(mode) > rank);
+}
+
+/** Unavailable rows never enter the entitled lineup (#680). */
+export function isMantleModelAvailable(model: DiscoveredModel): boolean {
+	return !model.unavailable && model.dataRetention?.allowedModes.length !== 0;
+}
+
+export function warnMantleRetentionConflict(
+	logger: Pick<Logger, "warn"> | undefined,
+	backend: string,
+	region: string,
+	model: DiscoveredModel,
+): void {
+	if (!hasNoUsableMantleRetentionMode(model)) return;
+	logger?.warn(
+		"[bedrock-mantle] No usable mode under the effective data-retention policy; " +
+			"keep retention disabled and use another route if required",
+		{ backend, region, model: model.providerModelId, dataRetention: model.dataRetention },
+	);
 }
 
 /**

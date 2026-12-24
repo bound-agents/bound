@@ -57,7 +57,11 @@ import {
 	toToolSet,
 } from "../bridge";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
-import { parseMantleModelsList } from "../catalog/discovery-fetch";
+import {
+	isMantleModelAvailable,
+	parseMantleModelsList,
+	warnMantleRetentionConflict,
+} from "../catalog/discovery-fetch";
 import type { CreditStep } from "../fallback-credit";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
@@ -317,6 +321,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	// region-root `/v1/models` endpoint without reaching into the AI SDK provider.
 	private readonly discoveryRegion: string;
 	private readonly discoveryFetch: typeof fetch;
+	private readonly discoveryBackendId: string;
 	// Anthropic Messages base on the mantle host for `countTokens()`. In anthropic
 	// mode it honors a `baseUrl` override; in openai_responses mode the override
 	// names the Responses surface, so the default mantle Anthropic base is used.
@@ -390,6 +395,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		this.logger = config.logger;
 		this.reasoningSummaries = config.reasoningSummaries === true;
 		this.discoveryRegion = config.region;
+		this.discoveryBackendId = config.originDetail ?? config.model;
 		this.reasoningOrigin = buildReasoningOrigin({
 			siteId: config.siteId,
 			provider: PROVIDER_NAME,
@@ -904,10 +910,9 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 	 * prefixes serve protocol surfaces, not the catalog; only the root path lists
 	 * models. The listing carries bare entitlement rows (`{id, object, owned_by,
 	 * status, data_retention}`) with no limits, pricing, or display name, so
-	 * `parseMantleModelsList` reads the ids (dropping rows the account marks
-	 * `status: "unavailable"`, #680) and the
-	 * lower layers (foundation-models output limit for bedrock, `models.dev`)
-	 * fill the rest. Per-region entitlement means a model the region does not
+	 * discovery reports a proven retention conflict for the configured route,
+	 * then excludes unavailable rows (#680). Lower metadata layers fill limits
+	 * and pricing. Per-region entitlement means a model the region does not
 	 * serve is never advertised by this host. Rejects on a non-OK response or
 	 * transport failure so the caller degrades to config + `models.dev` (R-MC6);
 	 * a reachable-but-empty account returns `[]`.
@@ -921,7 +926,17 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 		if (!res.ok) {
 			throw new Error(`${PROVIDER_NAME} model discovery failed: HTTP ${res.status}`);
 		}
-		return parseMantleModelsList(await res.json());
+		const models = parseMantleModelsList(await res.json());
+		const configuredModel = models.find((model) => model.providerModelId === this.model);
+		if (configuredModel && !signal?.aborted) {
+			warnMantleRetentionConflict(
+				this.logger,
+				this.discoveryBackendId,
+				this.discoveryRegion,
+				configuredModel,
+			);
+		}
+		return models.filter(isMantleModelAvailable);
 	}
 
 	fallbackSupport(): DriverFallbackSupport {

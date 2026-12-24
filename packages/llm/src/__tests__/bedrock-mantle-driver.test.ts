@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, mock } from "bun:test";
+import type { Logger } from "@bound/shared";
 import {
 	BedrockMantleDriver,
 	buildMantleOpenAIOptions,
@@ -260,13 +261,53 @@ describe("BedrockMantleDriver", () => {
 			"openai.gpt-6.1-sol",
 			"anthropic.claude-opus-5-5",
 		]);
-		// The listing carries no limits/pricing/display name, and data_retention is
-		// not plumbed (no consumer) — bare ids only, limits come from models.dev.
+		expect(models[0]?.dataRetention).toEqual({
+			allowedModes: ["disabled"],
+			mode: "disabled",
+			source: "account",
+		});
+		expect(models[1]?.dataRetention).toBeUndefined();
 		expect(models[0]?.maxOutputTokens).toBeUndefined();
 		expect(models[0]?.pricing).toBeUndefined();
 	});
 
-	it("rejects on a non-OK discovery response so the caller degrades to config + models.dev", async () => {
+	it("warns only for the configured route when discovery explicitly allows no modes", async () => {
+		const warn = mock();
+		const fetch: typeof globalThis.fetch = async () =>
+			Response.json({
+				data: [
+					{
+						id: "openai.gpt-6-sol",
+						data_retention: { allowed_modes: [], mode: "none", source: "project" },
+					},
+					{ id: "openai.gpt-6.1-sol", data_retention: { allowed_modes: [] } },
+				],
+			});
+		const driver = new BedrockMantleDriver({
+			region: "us-east-2",
+			model: "openai.gpt-6-sol",
+			contextWindow: 400_000,
+			providerMode: "openai_responses",
+			originDetail: "mantle-project",
+			logger: { warn } as unknown as Logger,
+			fetch,
+			credentials: fakeCredentials,
+		});
+		expect(await driver.discoverModels()).toEqual([]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining("keep retention disabled and use another route"),
+			{
+				backend: "mantle-project",
+				model: "openai.gpt-6-sol",
+				region: "us-east-2",
+				dataRetention: { allowedModes: [], mode: "none", source: "project" },
+			},
+		);
+	});
+
+	it("rejects on a non-OK discovery response without diagnosing retention", async () => {
+		const warn = mock();
 		const failFetch: typeof fetch = async () => new Response("forbidden", { status: 403 });
 		const driver = new BedrockMantleDriver({
 			region: "us-east-2",
@@ -275,8 +316,10 @@ describe("BedrockMantleDriver", () => {
 			providerMode: "openai_responses",
 			fetch: failFetch,
 			credentials: fakeCredentials,
+			logger: { warn } as unknown as Logger,
 		});
 		await expect(driver.discoverModels()).rejects.toThrow(/403/);
+		expect(warn).not.toHaveBeenCalled();
 	});
 });
 

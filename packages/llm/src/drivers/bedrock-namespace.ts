@@ -26,9 +26,11 @@ import {
 } from "../catalog/bedrock-lineup";
 import type { DiscoveredModel } from "../catalog/discovery";
 import {
+	isMantleModelAvailable,
 	parseBedrockFoundationModels,
 	parseBedrockInferenceProfiles,
 	parseMantleModelsList,
+	warnMantleRetentionConflict,
 } from "../catalog/discovery-fetch";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
@@ -225,15 +227,33 @@ class BedrockNamespaceLineup {
 			getJson(`https://${fmHost}/foundation-models`),
 		]);
 		const foundationModels = parseBedrockFoundationModels(foundation);
-		const result = selectMantleLineupWithExclusions(
-			parseMantleModelsList(models),
-			foundationModels,
-		);
+		const mantleModels = parseMantleModelsList(models);
+		if (!signal.aborted) {
+			for (const model of mantleModels) {
+				warnMantleRetentionConflict(
+					this.cfg.logger,
+					`${this.cfg.namespaceId}-${model.providerModelId}`,
+					this.cfg.region,
+					model,
+				);
+			}
+		}
+		const available = mantleModels.filter(isMantleModelAvailable);
+		const result = selectMantleLineupWithExclusions(available, foundationModels);
 		const discoveredById = new Map(
 			foundationModels
 				.filter((m) => m.bedrock?.modelArn !== undefined)
 				.map((m) => [m.providerModelId, m]),
 		);
+		for (const model of available) {
+			const foundationModel = discoveredById.get(model.providerModelId);
+			if (foundationModel && model.dataRetention !== undefined) {
+				discoveredById.set(model.providerModelId, {
+					...foundationModel,
+					dataRetention: model.dataRetention,
+				});
+			}
+		}
 		return { ...result, discoveredById };
 	}
 

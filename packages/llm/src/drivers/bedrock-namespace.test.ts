@@ -8,7 +8,8 @@
  * contract; no model-ID branch.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, mock } from "bun:test";
+import type { Logger } from "@bound/shared";
 import type { BackendReadiness, LLMBackend, ModelDescriptor } from "../types";
 import { BedrockNamespaceDriver } from "./bedrock-namespace";
 
@@ -218,6 +219,66 @@ const ergoFoundationModels = {
 		},
 	],
 };
+
+describe("Mantle namespace retention diagnostics", () => {
+	it("warns on policy exclusions without mislabelling unrelated unavailable rows", async () => {
+		const warn = mock();
+		const fetch = (async (input: RequestInfo | URL) => {
+			if (new URL(input.toString()).pathname === "/foundation-models") {
+				return Response.json(ergoFoundationModels);
+			}
+			return Response.json({
+				data: [
+					{
+						id: "amazon.ergo-1.0",
+						status: "available",
+						data_retention: { allowed_modes: ["none"], mode: "default", source: "account" },
+					},
+					{
+						id: "openai.gpt-6.1-sol",
+						status: "unavailable",
+						data_retention: { allowed_modes: ["aws_review"], mode: "none", source: "project" },
+					},
+					{ id: "unavailable-without-metadata", status: "unavailable" },
+					{
+						id: "unavailable-with-compatible-mode",
+						status: "unavailable",
+						data_retention: { allowed_modes: ["none"], mode: "default" },
+					},
+					{
+						id: "unavailable-with-unknown-mode",
+						status: "unavailable",
+						data_retention: { allowed_modes: ["future_mode"], mode: "none" },
+					},
+				],
+			});
+		}) as typeof globalThis.fetch;
+		const registered = await expand(
+			new BedrockNamespaceDriver({
+				namespaceId: "mantle-project",
+				region: "us-east-1",
+				mantle: true,
+				fetch,
+				logger: { warn } as unknown as Logger,
+			}),
+		);
+		expect(registered.map(({ descriptor }) => descriptor.id)).toEqual([
+			"mantle-project-amazon.ergo-1.0",
+		]);
+		expect(registered[0]?.descriptor.discovered?.dataRetention).toEqual({
+			allowedModes: ["none"],
+			mode: "default",
+			source: "account",
+		});
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("effective data-retention policy"), {
+			backend: "mantle-project-openai.gpt-6.1-sol",
+			model: "openai.gpt-6.1-sol",
+			region: "us-east-1",
+			dataRetention: { allowedModes: ["aws_review"], mode: "none", source: "project" },
+		});
+	});
+});
 
 describe("BedrockNamespaceDriver descriptor vision + pricing (#374)", () => {
 	const find = (

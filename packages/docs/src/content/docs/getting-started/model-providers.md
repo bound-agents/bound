@@ -250,6 +250,8 @@ export default {
 
 A concrete `bedrock-mantle` entry with a `model` requires `provider_mode`: `anthropic` or `openai_responses`. `base_url` overrides the endpoint, which is otherwise derived from `region` and `provider_mode`.
 
+If Mantle reports that the account or project policy permits no retention mode for a model, Bound logs the affected backend, model, and region. You can keep retention disabled and use another route for that model. Bound does not change the policy or send a per-request override.
+
 ### OpenCode Go
 
 An `opencode-go` entry with no `model` is a self-configuring namespace for its API key. At startup it expands into one backend per chat model the account can call. Display names, limits, capabilities, and pricing come from the listing.

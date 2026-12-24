@@ -36,6 +36,14 @@ export interface DiscoveredModel {
 	vendor?: string | null;
 	/** Provider-published fallback targets (Anthropic fallback beta; catalog §4.1). */
 	allowedFallbackModels?: string[];
+	/** Provider explicitly marked this discovery row unavailable. */
+	unavailable?: true;
+	/** Route-local policy facts; absent metadata is unknown, not an empty list. */
+	dataRetention?: {
+		allowedModes: readonly string[];
+		mode?: string;
+		source?: string;
+	};
 	/**
 	 * Bedrock control-plane lineup-filter fields (`ListFoundationModels`), carried
 	 * verbatim from the two undocumented-but-live blocks AWS publishes:

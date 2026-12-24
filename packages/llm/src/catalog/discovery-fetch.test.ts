@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+	isMantleModelAvailable,
 	parseAnthropicModelsList,
 	parseBedrockFoundationModels,
 	parseBedrockInferenceProfiles,
@@ -71,7 +72,7 @@ describe("parseOpenAIModelsList", () => {
 });
 
 describe("parseMantleModelsList (#680)", () => {
-	it("drops rows the account marks unavailable and keeps available and status-less rows", () => {
+	it("preserves unavailable rows for diagnostics before filtering the lineup", () => {
 		const body = {
 			data: [
 				{ id: "anthropic.claude-sonnet-5-5", status: "ACTIVE" },
@@ -84,9 +85,34 @@ describe("parseMantleModelsList (#680)", () => {
 				{ id: "zai.glm-5", status: "UNAVAILABLE" },
 			],
 		};
-		expect(parseMantleModelsList(body).map((m) => m.providerModelId)).toEqual([
+		const rows = parseMantleModelsList(body);
+		expect(rows[1]).toEqual({
+			providerModelId: "anthropic.claude-fable-5-2",
+			unavailable: true,
+			dataRetention: { allowedModes: ["aws_review"], mode: "default", source: "account" },
+		});
+		expect(rows.filter(isMantleModelAvailable).map((m) => m.providerModelId)).toEqual([
 			"anthropic.claude-sonnet-5-5",
 			"openai.gpt-6.1-sol",
+		]);
+	});
+
+	it("does not turn an absent or malformed mode list into an empty list", () => {
+		const rows = parseMantleModelsList({
+			data: [
+				{ id: "absent" },
+				{ id: "malformed", data_retention: { allowed_modes: [null] } },
+				{ id: "empty", data_retention: { allowed_modes: [] } },
+			],
+		});
+		expect(rows).toEqual([
+			{ providerModelId: "absent" },
+			{ providerModelId: "malformed" },
+			{ providerModelId: "empty", dataRetention: { allowedModes: [] } },
+		]);
+		expect(rows.filter(isMantleModelAvailable).map((m) => m.providerModelId)).toEqual([
+			"absent",
+			"malformed",
 		]);
 	});
 
