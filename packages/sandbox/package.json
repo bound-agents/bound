@@ -9,7 +9,7 @@
 		"@bound/core": "workspace:*",
 		"@bound/shared": "workspace:*",
 		"@opentelemetry/api": "^1.10.0",
-		"unkernel": "0.3.0-261202-b033dc7"
+		"unkernel": "0.3.0-261211-8c60aa6"
 	},
 	"devDependencies": {
 		"fast-check": "^4.11.0"
