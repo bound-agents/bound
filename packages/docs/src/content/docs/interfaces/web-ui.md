@@ -16,7 +16,19 @@ When a shell write or deletion replaces a concurrent edit, the drawer names the 
 
 Shells keep running until you close their tab or the daemon stops. Reloading the page reattaches open tabs and replays their recent output. On phones the drawer fills the screen above the on-screen keyboard and adds **Ctrl**, **Esc**, **Tab**, arrow, **Copy**, and **Paste** keys.
 
-When the sandbox runs a distro image (the default `alpine`), packages and runtimes you install outside `/home/user`, such as `apk add` or `/usr/lib/kw/bin/bun --version`, stay installed the next time you open a terminal on the same host, and then run without network. Only one open tab at a time keeps those installs: tabs opened while another is open start from the image and lose their installs when they close. Installs stay on the host where you made them and don't follow the workspace to other hosts.
+Terminal tabs have no network access. Before installing, put the packages or runtime archives
+and their dependencies in the shared workspace (`/home/user`):
+
+- Attach the files to a message in **Line** and send it. Installer files can be up to 50 MiB
+  each. Bound saves them under `/home/user/uploads/` and adds a short hash to each filename.
+  Find the stored names in **Depot > Files**.
+- Ask the agent to fetch the files and save them under `/home/user`. The source must be
+  reachable under the agent's network policy.
+
+Install from the local files. Commands that fetch installers, such as the Bun download shim,
+need network access and cannot install from a terminal tab.
+
+When a tab runs a distro image (the default is Alpine), installs outside `/home/user` persist when you close and reopen the tab on the same host. Only one tab at a time uses that persistent disk. Tabs opened while it is in use start from the distro image and lose their installs when they close. Installs do not follow the workspace to other hosts.
 
 ## Line
 
