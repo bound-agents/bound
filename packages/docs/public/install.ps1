@@ -59,6 +59,26 @@ namespace BoundInstaller {
         [void][BoundInstaller.EnvironmentChange]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref] $Result)
     }
 
+    function Invoke-BinaryFileOperation([string] $Action, [string] $From, [string] $To) {
+        for ($Attempt = 1; ; $Attempt++) {
+            try {
+                if ($Action -eq 'move') { [IO.File]::Move($From, $To) }
+                else { [IO.File]::Copy($From, $To, $true) } # Only run-private copies; replace a partial copy on retry.
+                return
+            } catch {
+                $Cause = $_.Exception.GetBaseException()
+                # Windows HRESULTs: access denied, sharing/lock violation, file already
+                # exists, delete pending, and mapped file. A directory will not clear.
+                $Retryable = ($Cause.HResult -band -65536) -eq -2147024896 -and
+                    ($Cause.HResult -band 65535) -in @(5, 32, 33, 80, 183, 303, 1224)
+                if (-not $Retryable -or $Attempt -ge 8 -or [IO.Directory]::Exists($To)) {
+                    throw "Cannot $Action '$From' to '$To': $($Cause.Message)"
+                }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+
     function Install-BoundBinaries([string] $InputDir, [string] $AssetSuffix) {
         [void][IO.Directory]::CreateDirectory($InstallDir)
         $RunId = [Guid]::NewGuid().ToString('N')
@@ -68,21 +88,25 @@ namespace BoundInstaller {
                 Dest = Join-Path $InstallDir "$Bin.exe"
                 Stage = Join-Path $InstallDir ".$Bin.exe.new.$RunId"
                 Backup = Join-Path $InstallDir ".$Bin.exe.bak.$RunId"
+                Restore = Join-Path $InstallDir ".$Bin.exe.restore.$RunId"
                 Saved = $false
                 Installed = $false
+                KeepStage = $false
             }
         }
         try {
             # All copies are staged before any live target changes. File.Move
             # renames a mapped exe without overwriting it or stopping its process.
-            foreach ($Entry in $Entries) { [IO.File]::Copy($Entry.Source, $Entry.Stage) }
+            foreach ($Entry in $Entries) { Invoke-BinaryFileOperation copy $Entry.Source $Entry.Stage }
             try {
                 foreach ($Entry in $Entries) {
+                    # Directory.Exists also distinguishes a foreign directory from a missing exe.
+                    if ([IO.Directory]::Exists($Entry.Dest)) { throw "Expected a binary, found a directory at '$($Entry.Dest)'." }
                     if ([IO.File]::Exists($Entry.Dest)) {
-                        [IO.File]::Move($Entry.Dest, $Entry.Backup)
+                        Invoke-BinaryFileOperation move $Entry.Dest $Entry.Backup
                         $Entry.Saved = $true
                     }
-                    [IO.File]::Move($Entry.Stage, $Entry.Dest)
+                    Invoke-BinaryFileOperation move $Entry.Stage $Entry.Dest
                     $Entry.Installed = $true
                 }
             } catch {
@@ -91,14 +115,39 @@ namespace BoundInstaller {
                 for ($Index = $Entries.Count - 1; $Index -ge 0; $Index--) {
                     $Entry = $Entries[$Index]
                     try {
-                        if ($Entry.Installed) { [IO.File]::Move($Entry.Dest, $Entry.Stage) }
-                        if ($Entry.Saved) { [IO.File]::Move($Entry.Backup, $Entry.Dest) }
+                        if ($Entry.Saved) {
+                            # The old image can still be open without delete sharing. Read it
+                            # into a sibling first; leave the backup alone until rollback succeeds.
+                            Invoke-BinaryFileOperation copy $Entry.Backup $Entry.Restore
+                        }
+                        if ($Entry.Installed) { Invoke-BinaryFileOperation move $Entry.Dest $Entry.Stage }
+                        if ($Entry.Saved) {
+                            try {
+                                Invoke-BinaryFileOperation move $Entry.Restore $Entry.Dest
+                            } catch {
+                                $RestoreError = $_
+                                if ($Entry.Installed) {
+                                    # The replacement is now at Stage. File.Move cannot overwrite
+                                    # a file or directory that appeared at Dest during rollback.
+                                    try {
+                                        Invoke-BinaryFileOperation move $Entry.Stage $Entry.Dest
+                                    } catch {
+                                        $Entry.KeepStage = $true
+                                        throw "$RestoreError; could not put the replacement back ($_). The replacement was left at '$($Entry.Stage)'."
+                                    }
+                                }
+                                throw $RestoreError
+                            }
+                        }
                     } catch {
                         $RestoreFailures += "$($Entry.Dest): $_"
                     }
                 }
                 if ($RestoreFailures.Count) {
-                    throw "Replacing the binaries failed ($Primary); restore also failed: $($RestoreFailures -join '; '). Backups are kept as $InstallDir\.<name>.exe.bak.$RunId"
+                    throw "Replacing the binaries failed ($Primary); restore also failed: $($RestoreFailures -join '; '). Check for backups in '$InstallDir' with suffix '.bak.$RunId' before retrying."
+                }
+                foreach ($Entry in $Entries) {
+                    if ($Entry.Saved) { Remove-Item -LiteralPath $Entry.Backup -Force -ErrorAction SilentlyContinue }
                 }
                 throw "Replacing the binaries failed ($Primary); the previous binaries were restored."
             }
@@ -110,7 +159,8 @@ namespace BoundInstaller {
             }
         } finally {
             foreach ($Entry in $Entries) {
-                Remove-Item -LiteralPath $Entry.Stage -Force -ErrorAction SilentlyContinue
+                if (-not $Entry.KeepStage) { Remove-Item -LiteralPath $Entry.Stage -Force -ErrorAction SilentlyContinue }
+                Remove-Item -LiteralPath $Entry.Restore -Force -ErrorAction SilentlyContinue
             }
         }
     }

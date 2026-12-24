@@ -48,6 +48,11 @@ directory, service upgrades won't update those copies.
 [Check which binaries your shell uses](/bound/operations/run-as-service/#use-the-same-windows-binaries-in-your-shell-and-service)
 if you previously installed Bound elsewhere.
 
+If an upgrade reports that it could not restore the previous binaries, stop the Bound service and
+close any running Bound commands. Keep files in the directory shown in the error that end with
+its `.bak.<id>` suffix until the installer succeeds or the previous binaries are restored.
+If the error also names a `.new.<id>` file, keep that file too until the install is repaired.
+
 </TabItem>
 </Tabs>
 

@@ -31,6 +31,19 @@ function Get-ItemProperty {
     [pscustomobject] @{ ImagePath = $ServiceImagePath }
 }
 
+# Release a real sharing lock on the first retry, without depending on a timer or scanner.
+$Retry = @{ Lock = $null; Count = 0; DuringSleep = $null }
+function Start-Sleep {
+    param([int] $Milliseconds)
+    if ($Retry.Lock) {
+        $Retry.Count++
+        $Retry.Lock.Dispose()
+        $Retry.Lock = $null
+    }
+    if ($Retry.DuringSleep) { & $Retry.DuringSleep }
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($FixtureDir)
     foreach ($Name in @('bound', 'boundctl', 'boundless')) {
@@ -76,17 +89,101 @@ try {
     Assert-Equal $env:Path "$Bin;$ProcessTail" 'process PATH idempotence'
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $Shadow 'bound.exe'))) 'keep old copy' 'shadow copy untouched'
 
-    # Start a real executable at the target path. Replacing it must not stop the child.
     $Dest = Join-Path $Bin 'bound.exe'
+    $Retry.Lock = [IO.File]::Open($Dest, 'Open', 'Read', 'None')
+    try {
+        & $Installer -SourceDir $FixtureDir
+        Assert-Equal $Retry.Count 1 'transient sharing violation retried'
+        Assert-Equal ([IO.File]::ReadAllText($Dest)) 'fixture bound' 'binary replaced after sharing violation'
+    } finally {
+        if ($Retry.Lock) { $Retry.Lock.Dispose(); $Retry.Lock = $null }
+    }
+
+    # A persistent lock can defeat rollback. The original bytes must still survive.
+    $RecoveryConfig = Join-Path $Root 'recovery\config'
+    $RecoveryBin = Join-Path $Root 'recovery\data\bin'
+    & $Installer -SourceDir $FixtureDir -ConfigDir $RecoveryConfig
+    $RecoveryDest = Join-Path $RecoveryBin 'bound.exe'
+    [IO.File]::WriteAllText($RecoveryDest, 'previous bound')
+    $Recovery = @{ NewLock = $null; Sleeps = 0 }
+    $CtlLock = [IO.File]::Open((Join-Path $RecoveryBin 'boundctl.exe'), 'Open', 'Read', 'None')
+    $Retry.DuringSleep = {
+        $Recovery.Sleeps++
+        if (-not $Recovery.NewLock) { $Recovery.NewLock = [IO.File]::Open($RecoveryDest, 'Open', 'Read', 'None') }
+    }
+    try {
+        $Failed = $false
+        try { & $Installer -SourceDir $FixtureDir -ConfigDir $RecoveryConfig } catch {
+            if ($_ -notmatch 'restore also failed') { throw }
+            $Failed = $true
+        }
+        if (-not $Failed) { throw 'replacement with persistent sharing locks did not fail' }
+        Assert-Equal $Recovery.Sleeps 14 'bounded retries for replacement and rollback'
+    } finally {
+        $Retry.DuringSleep = $null
+        if ($Recovery.NewLock) { $Recovery.NewLock.Dispose() }
+        $CtlLock.Dispose()
+    }
+    $RecoveryBackups = @([IO.Directory]::GetFiles($RecoveryBin, '.bound.exe.bak.*'))
+    Assert-Equal $RecoveryBackups.Count 1 'backup retained after failed rollback'
+    Assert-Equal ([IO.File]::ReadAllText($RecoveryBackups[0])) 'previous bound' 'original bytes retained'
+    Assert-Equal ([IO.File]::ReadAllText($RecoveryDest)) 'fixture bound' 'locked replacement left intact'
+
+    # Keep the old image readable but unrenamable after it becomes a backup.
+    $LockedRollbackConfig = Join-Path $Root 'locked backup\config'
+    $LockedRollbackBin = Join-Path $Root 'locked backup\data\bin'
+    & $Installer -SourceDir $FixtureDir -ConfigDir $LockedRollbackConfig
+    $LockedRollbackDest = Join-Path $LockedRollbackBin 'bound.exe'
+    $LockedRollbackCtl = Join-Path $LockedRollbackBin 'boundctl.exe'
+    [IO.File]::WriteAllText($LockedRollbackDest, 'previous bound with locked backup')
+    $LockedRollbackHash = (Get-FileHash -LiteralPath $LockedRollbackDest).Hash
+    $LockedRollback = @{ CtlLock = $null; BackupLock = $null }
+    try {
+        $LockedRollback.CtlLock = [IO.File]::Open($LockedRollbackCtl, 'Open', 'Read', 'None')
+        $Retry.DuringSleep = {
+            if (-not $LockedRollback.BackupLock) {
+                $Backups = @([IO.Directory]::GetFiles($LockedRollbackBin, '.bound.exe.bak.*'))
+                Assert-Equal $Backups.Count 1 'old binary backed up before the retry'
+                $LockedRollback.BackupLock = [IO.File]::Open($Backups[0], 'Open', 'Read', [IO.FileShare]::Read)
+            }
+        }
+        $Failed = $false
+        try { & $Installer -SourceDir $FixtureDir -ConfigDir $LockedRollbackConfig } catch {
+            $Message = $_.Exception.Message
+            if (-not $Message.Contains("Cannot move '$LockedRollbackCtl' to") -or
+                -not $Message.Contains('previous binaries were restored')) { throw }
+            $Failed = $true
+        }
+        if (-not $Failed) { throw 'replacement with a locked boundctl.exe did not fail' }
+        if (-not $LockedRollback.BackupLock) { throw 'rollback ran without the backup lock' }
+        Assert-Equal (Get-FileHash -LiteralPath $LockedRollbackDest).Hash $LockedRollbackHash 'old hash restored while backup is locked'
+        Assert-Equal @([IO.Directory]::GetFiles($LockedRollbackBin, '*.new.*')).Count 0 'staging files removed after rollback'
+        Assert-Equal @([IO.Directory]::GetFiles($LockedRollbackBin, '*.restore.*')).Count 0 'restore siblings removed after rollback'
+    } finally {
+        $Retry.DuringSleep = $null
+        if ($LockedRollback.BackupLock) { $LockedRollback.BackupLock.Dispose() }
+        if ($LockedRollback.CtlLock) { $LockedRollback.CtlLock.Dispose() }
+    }
+
+    # Wait for the child to reach Main, so CLR startup does not race the first rename.
     $FixtureExe = Join-Path $Root 'sleeper.exe'
+    $Ready = Join-Path $Root 'sleeper ready'
     Add-Type -OutputAssembly $FixtureExe -OutputType ConsoleApplication -TypeDefinition @'
 public static class InstallerSleeper {
-    public static void Main() { System.Threading.Thread.Sleep(120000); }
+    public static void Main(string[] args) {
+        System.IO.File.WriteAllText(args[0], "ready");
+        System.Threading.Thread.Sleep(120000);
+    }
 }
 '@
     Copy-Item -LiteralPath $FixtureExe -Destination $Dest -Force
     $OldHash = (Get-FileHash -LiteralPath $Dest).Hash
-    $Running = Start-Process -FilePath $Dest -WindowStyle Hidden -PassThru
+    $Running = Start-Process -FilePath $Dest -ArgumentList ('"' + $Ready + '"') -WindowStyle Hidden -PassThru
+    $Startup = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($Ready)) {
+        if ($Running.HasExited -or $Startup.Elapsed.TotalSeconds -ge 10) { throw 'installer fixture did not reach Main' }
+        Start-Sleep -Milliseconds 50
+    }
     $Shim = Join-Path (Split-Path -Parent $Bin) 'bound-service.exe'
     [IO.File]::WriteAllText($Shim, 'existing service shim')
     $Ctl = Join-Path $Bin 'boundctl.exe'
@@ -95,6 +192,7 @@ public static class InstallerSleeper {
     $Failed = $false
     try { & $Installer -SourceDir $FixtureDir } catch {
         if ($_ -notmatch 'previous binaries were restored') { throw }
+        if (-not $_.Exception.Message.Contains("Expected a binary, found a directory at '$Ctl'.")) { throw }
         $Failed = $true
     }
     if (-not $Failed) { throw 'replacement with a blocked target did not fail' }
