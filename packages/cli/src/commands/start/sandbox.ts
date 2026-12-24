@@ -5,6 +5,7 @@
 import { join } from "node:path";
 import type { MCPClient } from "@bound/agent";
 import {
+	createBmsInstallCommand,
 	createBmsMcpCommand,
 	createRelayResourceReader,
 	createWorkspoolCommand,
@@ -15,10 +16,15 @@ import {
 	updateHostMCPInfo,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { type ClusterNetworkPolicyState, getClusterNetworkPolicy } from "@bound/core";
+import {
+	type ClusterNetworkPolicyState,
+	getClusterGuestInstalls,
+	getClusterNetworkPolicy,
+} from "@bound/core";
 import type {
 	CommandDefinition,
 	UnkernelDistroSpec,
+	UnkernelGuestSetup,
 	UnkernelInternalRoute,
 	UnkernelNetworkPolicy,
 } from "@bound/sandbox";
@@ -33,6 +39,8 @@ import {
 import {
 	DEFAULT_SANDBOX_DISTRO,
 	formatError,
+	guestInstallScript,
+	isEmptyGuestInstalls,
 	mergeNetworkPolicies,
 	type NetworkPolicyLayer,
 } from "@bound/shared";
@@ -107,6 +115,7 @@ export async function initSandbox(
 		const allDefinitions = [
 			createWorkspoolCommand(),
 			createBmsMcpCommand(),
+			createBmsInstallCommand(),
 			...mcpCommands,
 			...remoteMcpCommands,
 		];
@@ -167,6 +176,7 @@ export async function initSandbox(
 				readOnlyMounts: { [MCP_RESOURCE_MOUNT]: mcpResourceFs },
 				...(internalRoutes && { internalRoutes }),
 				...(dataDiskDir && { dataDisk: { path: join(dataDiskDir, BMS_BASH_DATA_DISK_FILE) } }),
+				guestSetup: () => readGuestInstallSetup(appContext),
 			},
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
@@ -223,6 +233,29 @@ export function subscribeClusterNetworkPolicy(
 	};
 	eventBus.on("changelog:written", listener);
 	return () => eventBus.off("changelog:written", listener);
+}
+
+/**
+ * The `bms_bash` guest setup from the replicated install declaration (#817):
+ * every host reinstalls what `bms-install add` recorded into its own guest
+ * root, under its own network policy. `null` when nothing is declared; a
+ * malformed row installs nothing.
+ */
+function readGuestInstallSetup(
+	appContext: Pick<AppContext, "db" | "logger">,
+): UnkernelGuestSetup | null {
+	const state = getClusterGuestInstalls(appContext.db);
+	if (state.status === "invalid") {
+		appContext.logger.warn("[sandbox] cluster guest install declaration is malformed; ignoring it");
+		return null;
+	}
+	if (state.status === "unset" || isEmptyGuestInstalls(state.installs)) return null;
+	const script = guestInstallScript(state.installs);
+	return {
+		key: script,
+		script,
+		failureNote: "bms_bash: reinstalling the declared guest installs (bms-install list) failed",
+	};
 }
 
 /** The cluster policy row, read fail-closed: a read error counts as invalid. */

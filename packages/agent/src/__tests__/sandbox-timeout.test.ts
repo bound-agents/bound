@@ -1,13 +1,4 @@
-/**
- * bms_bash timeout semantics: the sandbox dispatch derives a wall-clock ceiling
- * from the tool call's optional `timeout` arg (default 300000ms), fires an
- * AbortSignal at the deadline, and surfaces a 124 timeout result rather than
- * hanging. This pins the contract that aligns bms_bash with boundless_bash.
- *
- * Drives the real production path: ScriptedLLM emits a {command, timeout} tool
- * call → MainAgentLoop "sandbox" dispatch → execSandboxWithTimeout → mock exec that
- * honors opts.signal (mirroring the executor's abort).
- */
+/** bms_bash forwards the runtime deadline and caller cancellation separately. */
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -128,36 +119,8 @@ function makeCtx(db: Database): AppContext {
 	} as unknown as AppContext;
 }
 
-/**
- * Mock sandbox exec that honors opts.signal the way the executor does:
- * a "slow" command never resolves on its own — it only settles when the signal
- * aborts (rejecting at the boundary).
- * Any other command resolves immediately.
- */
-function makeSandbox(): {
-	exec: (cmd: string, opts?: { signal?: AbortSignal }) => Promise<unknown>;
-	lastOpts: { signal?: AbortSignal } | undefined;
-} {
-	const holder: { lastOpts: { signal?: AbortSignal } | undefined } = { lastOpts: undefined };
-	return {
-		lastOpts: undefined,
-		exec: async (cmd: string, opts?: { signal?: AbortSignal }) => {
-			holder.lastOpts = opts;
-			// reflect back for assertions on signal plumbing
-			(makeSandbox as unknown as { _last?: unknown })._last = opts;
-			if (cmd === "slow") {
-				return await new Promise((_resolve, reject) => {
-					const sig = opts?.signal;
-					if (sig?.aborted) {
-						reject(new Error("aborted"));
-						return;
-					}
-					sig?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-				});
-			}
-			return { stdout: "ok", stderr: "", exitCode: 0 };
-		},
-	};
+function makeSandbox() {
+	return { exec: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }) };
 }
 
 describe("bms_bash timeout dispatch", () => {
@@ -188,10 +151,17 @@ describe("bms_bash timeout dispatch", () => {
 		return row?.content ?? "";
 	}
 
-	it("aborts a command that exceeds the provided timeout and reports exit 124", async () => {
+	it("forwards the command budget without starting a dispatch timer", async () => {
 		const backend = new ScriptedLLMBackend();
-		backend.toolThenText("call-1", { command: "slow", timeout: 20 }, "done");
-		const sandbox = makeSandbox();
+		backend.toolThenText("call-1", { command: "echo after setup", timeout: 150 }, "done");
+		const sandbox = {
+			exec: async (_cmd: string, opts?: Record<string, unknown>) => {
+				expect(opts?.timeout).toBe(150);
+				await Bun.sleep(400);
+				expect((opts?.signal as AbortSignal | undefined)?.aborted).not.toBe(true);
+				return { stdout: "after setup", stderr: "", exitCode: 0 };
+			},
+		};
 
 		const loop = new MainAgentLoop(makeCtx(db), sandbox, createMockRouter(backend), {
 			threadId,
@@ -201,7 +171,7 @@ describe("bms_bash timeout dispatch", () => {
 		await loop.run();
 
 		const content = firstToolResult();
-		expect(content).toContain("timed out after 20ms");
+		expect(content).toContain("after setup");
 	});
 
 	it("passes a fast command straight through without timing out", async () => {
@@ -221,13 +191,14 @@ describe("bms_bash timeout dispatch", () => {
 		expect(content).not.toContain("timed out");
 	});
 
-	it("supplies an AbortSignal to exec even when no timeout arg is given", async () => {
+	it("forwards the caller signal and default command budget", async () => {
 		const backend = new ScriptedLLMBackend();
 		backend.toolThenText("call-3", { command: "echo hi" }, "done");
-		let sawSignal = false;
+		const controller = new AbortController();
+		let optsSeen: Record<string, unknown> | undefined;
 		const sandbox = {
-			exec: async (_cmd: string, opts?: { signal?: AbortSignal }) => {
-				sawSignal = opts?.signal instanceof AbortSignal;
+			exec: async (_cmd: string, opts?: Record<string, unknown>) => {
+				optsSeen = opts;
 				return { stdout: "ok", stderr: "", exitCode: 0 };
 			},
 		};
@@ -236,10 +207,11 @@ describe("bms_bash timeout dispatch", () => {
 			threadId,
 			userId: "test-user",
 			toolRegistry: BASH_REGISTRY,
+			abortSignal: controller.signal,
 		});
 		await loop.run();
 
-		expect(sawSignal).toBe(true);
+		expect(optsSeen).toEqual({ signal: controller.signal, timeout: 300_000 });
 	});
 
 	it("forwards the cwd arg into exec opts so the executor scopes the run dir", async () => {

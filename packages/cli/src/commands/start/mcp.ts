@@ -5,6 +5,7 @@
 import type { BmsSubprocess, MCPServerConfig, Tool } from "@bound/agent";
 import {
 	AuthChallengeRaisedError,
+	createBmsInstallCommand,
 	createBmsMcpCommand,
 	createClusterConfigMcpTaskRefStore,
 	createDocumentsMcpServer,
@@ -50,7 +51,13 @@ async function syncLinuxExecutorCommands(
 	if (!executor) return;
 	try {
 		await executor.syncCommands(
-			[createWorkspoolCommand(), createBmsMcpCommand(), ...mcpCommands, ...remoteMcpCommands],
+			[
+				createWorkspoolCommand(),
+				createBmsMcpCommand(),
+				createBmsInstallCommand(),
+				...mcpCommands,
+				...remoteMcpCommands,
+			],
 			commandContext,
 		);
 	} catch (error) {

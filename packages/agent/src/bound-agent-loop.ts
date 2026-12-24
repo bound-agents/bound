@@ -275,11 +275,8 @@ function containsRoutingSuggestion(content: string): boolean {
 /**
  * Default wall-clock ceiling for a single bms_bash (sandbox) command, in ms.
  * Mirrors boundless_shell's DEFAULT_TIMEOUT_MS (packages/less/src/tools/bash.ts)
- * so the two bash tools expose the same `timeout` contract and default. NOTE on
- * the residual difference: boundless_shell runs a subprocess and enforces the
- * timeout with SIGTERM/SIGKILL, whereas the sandbox runs in the unkernel Linux
- * guest — the timeout fires an AbortSignal and the executor's watchdog stops
- * the VM, so the next command boots a fresh one.
+ * so both tools default to the same command budget. The guest executor
+ * starts its watchdog after setup and stops the VM on timeout.
  */
 const DEFAULT_SANDBOX_EXEC_TIMEOUT_MS = 300_000;
 
@@ -4404,18 +4401,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	/**
-	 * Run a sandbox (bms_bash) command with a wall-clock timeout derived from the
-	 * tool call's optional `timeout` arg (ms), defaulting to
-	 * DEFAULT_SANDBOX_EXEC_TIMEOUT_MS. The timeout fires an AbortSignal that
-	 * the unkernel executor honors (see the constant's note). On timeout we
-	 * synthesize a 124 result (the conventional `timeout(1)` exit code) rather
-	 * than letting the abort throw escape the dispatch.
-	 *
-	 * Returns whatever `sandbox.exec` returns (a {stdout,stderr,exitCode} result
-	 * OR a relay request the wrapper lifted onto it), so callers still run their
-	 * isRelayRequest check.
-	 */
-	/**
 	 * A shell result's persisted content: an MCP command's media ContentBlock[]
 	 * stdout is lifted to light file_ref JSON so the image reaches the model;
 	 * everything else is the usual stdout/stderr text.
@@ -4445,28 +4430,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// gives the same one-command scope an inline `cd` would, without leaking the
 		// directory into the next command.
 		const cwd = typeof cwdArg === "string" && cwdArg.length > 0 ? cwdArg : undefined;
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), timeoutMs);
-		const onExternalAbort = (): void => controller.abort();
-		if (externalSignal?.aborted) controller.abort();
-		else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+		// Only caller cancellation flows through the signal. The executor owns the
+		// command deadline so boot, queueing, and guest setup cannot spend it.
+		const signal = externalSignal ?? this.config.abortSignal;
 		try {
-			return await exec(command, { signal: controller.signal, ...(cwd ? { cwd } : {}) });
+			return await exec(command, {
+				timeout: timeoutMs,
+				...(signal && { signal }),
+				...(cwd && { cwd }),
+			});
 		} catch (err) {
-			if (externalSignal?.aborted) {
-				return { stdout: "", stderr: "Command cancelled", exitCode: 130 };
-			}
-			if (controller.signal.aborted) {
-				return {
-					stdout: "",
-					stderr: `Command timed out after ${timeoutMs}ms`,
-					exitCode: 124,
-				};
-			}
+			if (signal?.aborted) return { stdout: "", stderr: "Command cancelled", exitCode: 130 };
 			throw err;
-		} finally {
-			clearTimeout(timer);
-			externalSignal?.removeEventListener("abort", onExternalAbort);
 		}
 	}
 

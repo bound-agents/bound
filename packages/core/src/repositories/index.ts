@@ -24,6 +24,7 @@ export * from "./check-bindings";
 export * from "./checks";
 export * from "./client-sessions";
 export * from "./cluster-config";
+export * from "./cluster-guest-installs";
 export * from "./cluster-mcp";
 export * from "./cluster-mcp-bms";
 export * from "./cluster-network-policy";

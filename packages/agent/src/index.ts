@@ -17,6 +17,7 @@ export {
 } from "./aux-agent-loop";
 export type { BackgroundToolExecution } from "./background-tools";
 export { BackgroundToolManager } from "./background-tools";
+export { createBmsInstallCommand } from "./bms-install-command";
 export {
 	createBmsMcpCommand,
 	inspectBmsMcpServer,

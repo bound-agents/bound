@@ -146,6 +146,20 @@ export const UNKERNEL_GUEST_PATH =
 
 /** How long teardown waits for the guest to sync its disks before stopping it. */
 const DATA_DISK_SYNC_WAIT_MS = 5_000;
+/** Limit on one run of the guest setup script (package and runtime installs). */
+const GUEST_SETUP_TIMEOUT_MS = 600_000;
+
+/**
+ * A setup script the executor runs on a distro VM before its first command
+ * (#817), and again whenever `key` changes. `key` identifies the script's
+ * content, so an unchanged declaration never reruns on a warm VM.
+ */
+export interface UnkernelGuestSetup {
+	key: string;
+	script: string;
+	/** First words of the warning appended to a command's stderr when the script fails. */
+	failureNote?: string;
+}
 
 const UNKERNEL_DEFAULT_MEMORY_MIB = 256;
 const UNKERNEL_MIN_MEMORY_MIB = 64;
@@ -296,6 +310,16 @@ export interface UnkernelExecutorOptions {
 	 * with every external name admitted plus the routes (TCP only).
 	 */
 	internalRoutes?: () => readonly UnkernelInternalRoute[];
+	/**
+	 * Guest setup (#817), read before every `exec()` on a distro VM: returns
+	 * the script that reinstalls the replicated install declaration, or `null`
+	 * when there is nothing to install. It runs as root under the executor's
+	 * network policy, once per boot and key; a failure is reported on the
+	 * command's stderr and does not stop the command.
+	 */
+	guestSetup?: () => UnkernelGuestSetup | null;
+	/** Independent setup watchdog in milliseconds (default 600,000). */
+	guestSetupTimeoutMs?: number;
 }
 
 export interface UnkernelExecOptions {
@@ -677,6 +701,8 @@ interface WarmVm {
 	died: Promise<Outcome>;
 	dead: boolean;
 	stopping: boolean;
+	/** The guest setup key this VM last ran ({@link UnkernelExecutorOptions.guestSetup}). */
+	setupKey: string | null;
 }
 
 function stopQuietly(vm: KernelHandle): void {
@@ -699,6 +725,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	const timeoutMs = validatePositiveInt(
 		"timeoutMs",
 		options.timeoutMs ?? UNKERNEL_DEFAULT_TIMEOUT_MS,
+		1,
+		ONE_DAY_MS,
+	);
+	const guestSetupTimeoutMs = validatePositiveInt(
+		"guestSetupTimeoutMs",
+		options.guestSetupTimeoutMs ?? GUEST_SETUP_TIMEOUT_MS,
 		1,
 		ONE_DAY_MS,
 	);
@@ -913,6 +945,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			died: Promise.resolve({ kind: "error", message: "" }),
 			dead: false,
 			stopping: false,
+			setupKey: null,
 		};
 		w.died = new Promise<Outcome>((resolve) => {
 			const onExit = (reason: string): void => {
@@ -1077,7 +1110,8 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		let onAbort: (() => void) | undefined;
 		const aborted = new Promise<Outcome>((resolve) => {
 			onAbort = () => resolve({ kind: "aborted" });
-			signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 		return {
 			watchdog: watchdog.promise,
@@ -1089,12 +1123,33 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		};
 	}
 
+	async function prepareExecVm(
+		signal: AbortSignal | undefined,
+		bootLimitMs: number,
+		resolved: Awaited<ReturnType<typeof reclaimAndResolve>>,
+	) {
+		if (resolved.kind !== "resolved") return resolved;
+		// Keep boot bounded, without starting the command's clock.
+		const guard = guards(signal, bootLimitMs);
+		try {
+			return await prepareVm(
+				signal,
+				guard.watchdog,
+				guard.aborted,
+				resolved.distro,
+				resolved.dataDisk,
+			);
+		} finally {
+			guard.dispose();
+		}
+	}
+
 	async function run(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
 		const signal = execOptions.signal;
 		if (signal?.aborted) return abortedBeforeStart();
 		clearIdleTimer();
 		const resolved = await reclaimAndResolve(signal);
-		if (resolved.kind !== "resolved") return result(resolved, limitMs);
+		const bootLimitMs = options.guestSetup ? timeoutMs : limitMs;
 		const withHint = (r: UnkernelExecResult): UnkernelExecResult => {
 			if (r.exitCode === 0 || !activeDistro) return r;
 			const hint = guestDiskFullHint(r.stderr, activeDataDisk);
@@ -1103,20 +1158,57 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				: r;
 		};
 
-		// One watchdog covers boot, sync and the command: a kernel that wedges
-		// while booting is reclaimed the same way as one that wedges mid-command.
-		const guard = guards(signal, limitMs);
 		let outcome: Outcome;
+		let outcomeLimitMs = limitMs;
+		let setupWarning: string | null = null;
 		try {
-			const prepared = await prepareVm(
-				signal,
-				guard.watchdog,
-				guard.aborted,
-				resolved.distro,
-				resolved.dataDisk,
-			);
-			if (prepared.kind !== "ready") return result(prepared, limitMs);
-			const current = prepared.vm;
+			let prepared = await prepareExecVm(signal, bootLimitMs, resolved);
+			if (prepared.kind !== "ready") return result(prepared, bootLimitMs);
+			const setup = await runGuestSetup(prepared.vm, signal);
+			setupWarning = setup.warning;
+			if (setup.reboot && !signal?.aborted) {
+				const attemptedKey = prepared.vm.setupKey;
+				await teardown();
+				prepared = await prepareExecVm(signal, bootLimitMs, await reclaimAndResolve(signal));
+				// Recovery is part of the same attempt. Don't make the next queued
+				// command pay for the same wedged installer on the replacement VM.
+				if (prepared.kind === "ready") prepared.vm.setupKey = attemptedKey;
+				else outcomeLimitMs = bootLimitMs;
+			}
+			outcome = signal?.aborted
+				? { kind: "aborted" }
+				: prepared.kind === "ready"
+					? await runCommand(prepared.vm, prepared.hostChanged, command, execOptions, limitMs)
+					: prepared;
+		} catch (error) {
+			outcome = { kind: "error", message: errorMessage(error) };
+		}
+
+		if (outcome.kind !== "done" || (idleTimeoutMs === 0 && liveSubprocesses.size === 0)) {
+			// A timed-out, aborted, failed or dead VM is never reused.
+			await teardown();
+		} else if (warm) {
+			await flushGuestChanges(warm);
+			armIdleTimer();
+		}
+		const final = withHint(result(outcome, outcomeLimitMs));
+		return setupWarning
+			? {
+					...final,
+					stderr: `${final.stderr}${final.stderr === "" || final.stderr.endsWith("\n") ? "" : "\n"}${setupWarning}\n`,
+				}
+			: final;
+	}
+
+	async function runCommand(
+		current: WarmVm,
+		hostChanged: boolean,
+		command: string,
+		execOptions: UnkernelExecOptions,
+		limitMs: number,
+	): Promise<Outcome> {
+		const guard = guards(execOptions.signal, limitMs);
+		try {
 			const exec = current.vm
 				.exec(
 					"sh",
@@ -1126,7 +1218,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						"sh",
 						command,
 						execOptions.cwd ?? "/home/user",
-						prepared.hostChanged ? "1" : "0",
+						hostChanged ? "1" : "0",
 					],
 					{
 						cwd: "/",
@@ -1148,21 +1240,68 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					}),
 					(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
 				);
-			outcome = await Promise.race([exec, guard.watchdog, guard.aborted, current.died]);
-		} catch (error) {
-			outcome = { kind: "error", message: errorMessage(error) };
+			return await Promise.race([exec, guard.watchdog, guard.aborted, current.died]);
 		} finally {
 			guard.dispose();
 		}
+	}
 
-		if (outcome.kind !== "done" || (idleTimeoutMs === 0 && liveSubprocesses.size === 0)) {
-			// A timed-out, aborted, failed or dead VM is never reused.
-			await teardown();
-		} else if (warm) {
-			await flushGuestChanges(warm);
-			armIdleTimer();
+	/** Attempt setup under this VM's policy while holding the executor queue. */
+	async function runGuestSetup(
+		w: WarmVm,
+		signal: AbortSignal | undefined,
+	): Promise<{ warning: string | null; reboot: boolean }> {
+		const none = { warning: null, reboot: false };
+		if (!w.distro || !options.guestSetup || signal?.aborted) return none;
+		let setup: UnkernelGuestSetup | null;
+		try {
+			setup = options.guestSetup();
+		} catch (error) {
+			return {
+				...none,
+				warning: `bms_bash: reading the guest setup failed: ${errorMessage(error)}`,
+			};
 		}
-		return withHint(result(outcome, limitMs));
+		if (!setup || setup.key === w.setupKey || signal?.aborted) return none;
+		w.setupKey = setup.key;
+		const budget = guestSetupTimeoutMs;
+		const guard = guards(signal, budget);
+		const note = setup.failureNote ?? "bms_bash: the guest setup failed";
+		try {
+			const { script } = setup;
+			const ran = Promise.resolve()
+				.then(() =>
+					w.vm.exec("sh", ["-c", script], {
+						cwd: "/",
+						env: { PATH: UNKERNEL_GUEST_PATH },
+						maxBuffer: maxOutputBytes,
+						user: "root",
+					}),
+				)
+				.then(
+					(r): Outcome => ({
+						kind: "done",
+						stdout: String(r.stdout),
+						stderr: String(r.stderr),
+						exitCode: r.exitCode ?? 128,
+					}),
+					(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
+				);
+			const r = await Promise.race([ran, guard.watchdog, guard.aborted, w.died]);
+			if (r.kind === "aborted") return none;
+			if (r.kind === "done") {
+				if (r.exitCode === 0) return none;
+				const tail = r.stderr.trim().split("\n").slice(-5).join("\n");
+				return {
+					...none,
+					warning: `${note} (exit ${r.exitCode}); the command ran anyway.${tail ? `\n${tail}` : ""}`,
+				};
+			}
+			const detail = r.kind === "timeout" ? `guest setup exceeded ${budget} ms` : r.message;
+			return { warning: `${note}: ${detail}`, reboot: true };
+		} finally {
+			guard.dispose();
+		}
 	}
 
 	/** Guest programs on pipes started by `spawn()` that have not ended yet. */

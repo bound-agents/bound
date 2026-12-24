@@ -820,9 +820,8 @@ describe.skipIf(!checkUnkernelSupport().supported)(
 			const sandbox = await makeRealSandbox();
 			await runMain(sandbox, new ToolThenTextBackend(SCRIPT, "done"));
 			expectPreserved(sandbox);
-			// The loop's own signal still reaches the sandbox exec unchanged.
 			const call = sandbox.calls.find((c) => c.cmd === SCRIPT);
-			expect(call?.opts?.signal).toBeInstanceOf(AbortSignal);
+			expect(call?.opts?.timeoutMs).toBe(300_000);
 		}, 30_000);
 
 		it("aux loop: direct bms_bash keeps quoted indentation, heredocs, and literals", async () => {

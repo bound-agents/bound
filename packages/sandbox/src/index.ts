@@ -47,6 +47,7 @@ export {
 	type UnkernelExecResult,
 	type UnkernelExecutor,
 	type UnkernelExecutorOptions,
+	type UnkernelGuestSetup,
 	type UnkernelHostAllowlist,
 	type UnkernelInternalRoute,
 	type UnkernelNetworkPolicy,

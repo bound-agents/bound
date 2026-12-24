@@ -23,6 +23,7 @@ import { join } from "node:path";
 import type { MCPClient, Tool } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
+	addClusterGuestInstalls,
 	applyMetricsSchema,
 	applySchema,
 	loadOptionalConfigs,
@@ -151,6 +152,35 @@ describe("initSandbox executor (#431)", () => {
 		expect(result.stdout).toContain("mcp-readonly");
 	}, 120_000);
 
+	const alpineImage = process.env.BOUND_TEST_ALPINE_IMAGE;
+	it.skipIf(!alpineImage)(
+		"reads a new DB declaration on a warm Alpine guest and respects the host jail",
+		async () => {
+			if (!alpineImage) throw new Error("Alpine image required");
+			const db = makeDb();
+			const appContext = makeAppContext(db);
+			Object.assign(appContext.optionalConfig, {
+				network: { ok: true, value: { jail: true } },
+				sandbox: { ok: true, value: { distro: { file: alpineImage } } },
+			});
+			const { sandbox } = await initSandbox(appContext, new Map(), [], new Set());
+			if (!sandbox) throw new Error("initSandbox returned no sandbox");
+			const { executor } = sandbox;
+			executors.push(executor);
+			expect(executor.network).toBe("deny");
+			const before = await executor.exec("command -v jq || echo missing");
+			expect(before).toMatchObject({ exitCode: 0, stdout: "missing\n", stderr: "" });
+			addClusterGuestInstalls(db, { packages: ["jq"] }, appContext.siteId);
+			const after = await executor.exec("command -v jq || echo still-missing");
+			expect(after).toMatchObject({ exitCode: 0, stdout: "still-missing\n" });
+			expect(after.stderr).toContain("reinstalling the declared guest installs");
+			expect(after.stderr).toContain("apk add jq failed");
+			expect((await executor.exec("true")).stderr).toBe("");
+			expect(executor.bootCount).toBe(1);
+		},
+		60_000,
+	);
+
 	it("still builds the sandbox without WebAssembly JSPI, with a failing shell", async () => {
 		stubNoJspi();
 		const infos: string[] = [];
@@ -269,12 +299,19 @@ describe("createAgentLoopFactory bms_bash routing (#431)", () => {
 			createClusterFs({ db, siteId: "test-site-id" }),
 		);
 		const { threadId, userId } = seedThread(db);
-		await factory({ threadId, userId, modelId: "mock-model" } as never).run();
+		const controller = new AbortController();
+		await factory({
+			threadId,
+			userId,
+			modelId: "mock-model",
+			abortSignal: controller.signal,
+		} as never).run();
 
 		expect(linuxCalls).toHaveLength(1);
 		expect(linuxCalls[0]?.cmd).toBe("uname -s");
 		expect(linuxCalls[0]?.opts?.cwd).toBe("/tmp");
-		expect(linuxCalls[0]?.opts?.signal).toBeInstanceOf(AbortSignal);
+		expect(linuxCalls[0]?.opts?.signal).toBe(controller.signal);
+		expect(linuxCalls[0]?.opts?.timeoutMs).toBe(300_000);
 		expect(linuxCalls[0]?.store?.threadId).toBe(threadId);
 		const toolRow = db
 			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
@@ -346,6 +383,7 @@ describe("MCP live reload syncs the unkernel executor (#431)", () => {
 		expect(recorder.syncs[0]).toContain("workspool");
 		expect(recorder.syncs[0]).toContain("fresh");
 		expect(recorder.syncs[0]).not.toContain("old");
+		expect(recorder.syncs[0]).toContain("bms-install");
 	});
 
 	it("reloadMcpServers syncs a removal-only reload", async () => {
