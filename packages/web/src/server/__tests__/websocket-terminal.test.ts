@@ -62,17 +62,19 @@ function fakeBackend() {
 function setup() {
 	const backends: Array<ReturnType<typeof fakeBackend>> = [];
 	let n = 0;
+	const notices: Array<(message: string) => void> = [];
 	const terminalSessions = new TerminalSessionManager({
-		spawn: async () => {
+		spawn: async (_size, reportNotice) => {
 			const b = fakeBackend();
 			backends.push(b);
+			notices.push(reportNotice);
 			return b.backend;
 		},
 		newId: () => `term-${++n}`,
 	});
 	const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter(), terminalSessions });
 	const send = (ws: WebSocket, msg: Sent) => handler.message(ws as never, JSON.stringify(msg));
-	return { handler, backends, terminalSessions, send };
+	return { handler, backends, terminalSessions, send, notices };
 }
 
 const tick = () => Bun.sleep(10);
@@ -117,6 +119,51 @@ describe("WebSocket terminal frames (#613)", () => {
 		await tick();
 		expect(a.of("terminal:closed")).toEqual([{ type: "terminal:closed", session_id: "term-1" }]);
 		expect(a.of("terminal:sessions").at(-1)).toMatchObject({ sessions: [] });
+	});
+
+	it("sends notices outside the PTY byte stream and does not replay delivered notices", async () => {
+		const { handler, send, notices, backends } = setup();
+		const a = mockSocket();
+		handler.open(a.ws as never);
+		send(a.ws, { type: "terminal:create", cols: 80, rows: 24 });
+		await tick();
+		const [reportNotice] = notices;
+		const [backend] = backends;
+		if (!reportNotice || !backend) throw new Error("expected a spawned terminal");
+		reportNotice("Overwrote a concurrent edit while detached");
+		send(a.ws, { type: "terminal:attach", session_id: "term-1" });
+		backend.emit("\x1b[?1049h");
+		reportNotice("Overwrote another concurrent edit");
+		await tick();
+		expect(a.of("terminal:output")).toEqual([
+			{ type: "terminal:output", session_id: "term-1", data: "\x1b[?1049h" },
+		]);
+		expect(a.of("terminal:notice")).toEqual([
+			{
+				type: "terminal:notice",
+				session_id: "term-1",
+				message: "Overwrote a concurrent edit while detached",
+			},
+			{
+				type: "terminal:notice",
+				session_id: "term-1",
+				message: "Overwrote another concurrent edit",
+			},
+		]);
+		send(a.ws, { type: "terminal:attach", session_id: "term-1" });
+		expect(a.of("terminal:attached").at(-1)).toMatchObject({ replay: "\x1b[?1049h" });
+		expect(a.of("terminal:notice")).toHaveLength(2);
+		const close = backend.backend.close;
+		backend.backend.close = async () => {
+			reportNotice("Overwrote a concurrent edit during the final flush");
+			await close();
+		};
+		send(a.ws, { type: "terminal:close", session_id: "term-1" });
+		await tick();
+		expect(a.of("terminal:notice").at(-1)).toMatchObject({
+			message: "Overwrote a concurrent edit during the final flush",
+		});
+		handler.cleanup();
 	});
 
 	it("keeps sessions across socket close and replays on reattach from a new socket", async () => {

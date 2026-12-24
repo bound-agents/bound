@@ -1027,6 +1027,7 @@ export interface BoundClientEvents {
 		replay: string;
 	}) => void;
 	"terminal:output": (event: { type: string; session_id: string; data: string }) => void;
+	"terminal:notice": (event: { type: string; session_id: string; message: string }) => void;
 	/** The session's shell ended; the session stays listed until closed. */
 	"terminal:exit": (event: {
 		type: string;

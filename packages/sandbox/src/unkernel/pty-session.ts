@@ -17,9 +17,9 @@
  *   replicates over `change_log`). The shell's exit flushes once more.
  * - Inbound: `file:changed` events under `/home/user` (agent tool writes,
  *   rehydrated peer edits) are applied to the live guest for every path the
- *   guest has not dirtied since its last flush. A path both sides changed is
- *   last-writer-wins at the next flush; OCC reports it in `conflictPaths`,
- *   which only reach `onConflict` as a quiet notice.
+ *   guest has not dirtied since its last flush. The next flush reports
+ *   concurrent changes it replaces, whether they were already in the live
+ *   workspace or detected by the database OCC check.
  */
 
 import type { Database } from "bun:sqlite";
@@ -125,6 +125,8 @@ export interface UnkernelPtySessionOptions {
 	loadModule?: () => Promise<PtyKernelModule>;
 	/** Paths a flush overwrote while another writer had changed them (LWW notice). */
 	onConflict?: (paths: string[]) => void;
+	/** Conflicting paths whose stored versions were kept. */
+	onSkippedConflict?: (paths: string[]) => void;
 	/** A background flush or inbound apply failed. */
 	onSyncError?: (error: unknown) => void;
 }
@@ -228,7 +230,9 @@ export async function createUnkernelPtySession(
 		if (dirty.size === 0) return;
 		dirty.clear();
 		const pre = options.persistence ? await snapshotWorkspace(fs) : null;
-		const summary = await writeGuestTreeBack(fs, root, synced, readGuestTree(guest));
+		const beforeGuest = synced;
+		const afterGuest = readGuestTree(guest);
+		const summary = await writeGuestTreeBack(fs, root, beforeGuest, afterGuest);
 		synced = summary.synced;
 		if (!pre || !options.persistence || !options.eventBus) return;
 		if (summary.written.length === 0 && summary.removed.length === 0) return;
@@ -243,8 +247,21 @@ export async function createUnkernelPtySession(
 			fs,
 		);
 		if (!persisted.ok) throw persisted.error;
-		if (persisted.value.conflictPaths.length > 0) {
-			options.onConflict?.(persisted.value.conflictPaths);
+		const dbConflicts = new Set(persisted.value.conflictPaths);
+		const fileHash = (entry: ReturnType<TreeManifest["get"]>) =>
+			entry?.kind === "file" ? entry.hash : undefined;
+		const overwritten = persisted.value.changedPaths.filter((path) => {
+			if (dbConflicts.has(path)) return true;
+			const rel = path.slice(root.length);
+			const baseline = fileHash(beforeGuest.get(rel));
+			const final = fileHash(afterGuest.get(rel));
+			return baseline !== final && baseline !== pre.get(path) && final === post.get(path);
+		});
+		if (overwritten.length > 0) options.onConflict?.(overwritten);
+		if (dbConflicts.size > 0) {
+			const changed = new Set(persisted.value.changedPaths);
+			const skipped = persisted.value.conflictPaths.filter((path) => !changed.has(path));
+			if (skipped.length > 0) options.onSkippedConflict?.(skipped);
 		}
 	}
 

@@ -31,7 +31,6 @@ import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
 	type ClusterFsResult,
 	createVfsRehydrator,
-	diffWorkspace,
 	loopContextStorage,
 	type McpAppBinding,
 	type McpCallRecord,
@@ -380,7 +379,7 @@ export function createAgentLoopFactory(
 				preSnapshot = snap.hashes;
 				preVersion = snap.version;
 			},
-			persistFs: async (): Promise<{ changes: number; changedPaths?: string[] }> => {
+			persistFs: async () => {
 				if (!clusterFsObj || !preSnapshot) {
 					return { changes: 0 };
 				}
@@ -391,7 +390,6 @@ export function createAgentLoopFactory(
 				}
 				const post = await clusterFsObj.snapshot();
 				const postSnapshot = post.hashes;
-				const changedPaths = diffWorkspace(preSnapshot, postSnapshot).map((c) => c.path);
 				const result = await persistWorkspaceChanges(
 					appContext.db,
 					appContext.siteId,
@@ -406,7 +404,7 @@ export function createAgentLoopFactory(
 				if (!result.ok) {
 					return { changes: 0 };
 				}
-				return { changes: result.value.changes, changedPaths };
+				return result.value;
 			},
 			builtInTools,
 		};

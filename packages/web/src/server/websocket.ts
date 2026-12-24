@@ -2756,6 +2756,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				}
 				const attachment = manager.attach(id, {
 					onOutput: (data) => sendTerminal(conn, { type: "terminal:output", session_id: id, data }),
+					onNotice: (message) =>
+						sendTerminal(conn, { type: "terminal:notice", session_id: id, message }),
 					onExit: (session) =>
 						sendTerminal(conn, { type: "terminal:exit", session_id: id, session }),
 				});
@@ -2769,6 +2771,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					session: attachment.info,
 					replay: attachment.replay,
 				});
+				if (attachment.notice !== undefined) {
+					sendTerminal(conn, {
+						type: "terminal:notice",
+						session_id: id,
+						message: attachment.notice,
+					});
+				}
 				return;
 			}
 			case "terminal:detach": {
@@ -2794,9 +2803,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 			case "terminal:close": {
 				const id = message.session_id;
-				conn.terminalAttachments.get(id)?.();
-				conn.terminalAttachments.delete(id);
+				// Keep the listener attached until the backend's final workspace flush.
 				void manager.close(id).then((closed) => {
+					conn.terminalAttachments.get(id)?.();
+					conn.terminalAttachments.delete(id);
 					if (closed) sendTerminal(conn, { type: "terminal:closed", session_id: id });
 					else terminalError(conn, "not_found", "no such terminal session", { session_id: id });
 				});

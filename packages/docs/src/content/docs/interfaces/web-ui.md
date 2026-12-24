@@ -12,6 +12,8 @@ The Bound web UI runs on the web server, which defaults to
 
 The **Terminal** ribbon at the bottom of every view opens a tabbed shell drawer. Each tab runs a shell in its own sandbox guest, separate from the one the agent's `bms_bash` commands use, so an open shell never waits on agent commands and an agent sandbox restart never ends it. The shell starts in `/home/user`: files you write there reach the agent's workspace and the rest of the cluster shortly after you stop typing, and the agent's edits appear in the shell unless you changed the same file first. When both sides change one file, the last write wins.
 
+When a shell write or deletion replaces a concurrent edit, the drawer names the affected files in a dismissible notice.
+
 Shells keep running until you close their tab or the daemon stops. Reloading the page reattaches open tabs and replays their recent output. On phones the drawer fills the screen above the on-screen keyboard and adds **Ctrl**, **Esc**, **Tab**, arrow, **Copy**, and **Paste** keys.
 
 When the sandbox runs a distro image (the default `alpine`), packages and runtimes you install outside `/home/user`, such as `apk add` or `/usr/lib/kw/bin/bun --version`, stay installed the next time you open a terminal on the same host, and then run without network. Only one open tab at a time keeps those installs: tabs opened while another is open start from the image and lose their installs when they close. Installs stay on the host where you made them and don't follow the workspace to other hosts.

@@ -53,13 +53,22 @@ describe("BoundClient terminal frames (#613)", () => {
 	test("emits terminal events from daemon frames", () => {
 		const client = new BoundClient("http://localhost:3001");
 		const output: string[] = [];
+		const notices: string[] = [];
 		const sessions: number[] = [];
 		const errors: string[] = [];
 		client.on("terminal:output", (e) => output.push(`${e.session_id}:${e.data}`));
+		client.on("terminal:notice", (e) => notices.push(`${e.session_id}:${e.message}`));
 		client.on("terminal:sessions", (e) => sessions.push(e.sessions.length));
 		client.on("terminal:error", (e) => errors.push(e.code));
 		client.handleWsMessage(
 			JSON.stringify({ type: "terminal:output", session_id: "t1", data: "hi" }),
+		);
+		client.handleWsMessage(
+			JSON.stringify({
+				type: "terminal:notice",
+				session_id: "t1",
+				message: "Concurrent edit replaced",
+			}),
 		);
 		client.handleWsMessage(
 			JSON.stringify({
@@ -81,6 +90,7 @@ describe("BoundClient terminal frames (#613)", () => {
 			JSON.stringify({ type: "terminal:error", code: "unavailable", message: "m" }),
 		);
 		expect(output).toEqual(["t1:hi"]);
+		expect(notices).toEqual(["t1:Concurrent edit replaced"]);
 		expect(sessions).toEqual([1]);
 		expect(errors).toEqual(["unavailable"]);
 	});

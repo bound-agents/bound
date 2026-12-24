@@ -42,7 +42,7 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 	const createSession = deps.createSession ?? createUnkernelPtySession;
 	return new TerminalSessionManager({
 		logger: deps.logger,
-		spawn: async ({ cols, rows }): Promise<TerminalBackend> => {
+		spawn: async ({ cols, rows }, reportNotice): Promise<TerminalBackend> => {
 			const distroPath = deps.sandboxExecutor?.activeDistro?.path;
 			const options: UnkernelPtySessionOptions = {
 				clusterFs,
@@ -52,10 +52,18 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 				rows,
 				...(distroPath && { distroPath }),
 				...(distroPath && deps.dataDiskPath && { dataDisk: { path: deps.dataDiskPath } }),
-				onConflict: (paths) =>
-					deps.logger.info("terminal flush overwrote concurrent edits (last writer wins)", {
+				onConflict: (paths) => {
+					deps.logger.warn("terminal flush overwrote concurrent edits (last writer wins)", {
 						paths,
-					}),
+					});
+					const shown = paths
+						.slice(0, 3)
+						.map((path) => JSON.stringify(path.length > 120 ? `${path.slice(0, 120)}…` : path));
+					if (paths.length > shown.length) shown.push(`(+${paths.length - shown.length} more)`);
+					reportNotice(`Terminal changes replaced concurrent edits: ${shown.join(", ")}`);
+				},
+				onSkippedConflict: (paths) =>
+					deps.logger.warn("terminal flush skipped concurrent edits", { paths }),
 				onSyncError: (error) =>
 					deps.logger.warn("terminal workspace sync failed", {
 						error: error instanceof Error ? error.message : String(error),

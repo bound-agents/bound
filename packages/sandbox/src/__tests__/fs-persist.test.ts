@@ -203,6 +203,7 @@ describe("Filesystem Persistence with OCC", () => {
 		if (result.ok) {
 			expect(result.value.conflicts).toBeGreaterThan(0);
 			expect(result.value.conflictPaths).toContain("/home/user/contested.txt");
+			expect(result.value.changedPaths).toEqual(["/home/user/contested.txt"]);
 		}
 	});
 
@@ -237,7 +238,10 @@ describe("Filesystem Persistence with OCC", () => {
 				{ maxFileSizeBytes: 1 },
 				fs,
 			),
-		).toEqual({ ok: true, value: { changes: 1, conflicts: 0, conflictPaths: [] } });
+		).toEqual({
+			ok: true,
+			value: { changes: 1, conflicts: 0, conflictPaths: [], changedPaths: [path] },
+		});
 		expect(findFileByPathActive(db, path)).toMatchObject({
 			is_binary: 1,
 			content: "/w==",
@@ -260,7 +264,7 @@ describe("Filesystem Persistence with OCC", () => {
 		await fs.rm(path);
 		expect(await persistWorkspaceChanges(db, "test-site", before, new Map(), eventBus)).toEqual({
 			ok: true,
-			value: { changes: 1, conflicts: 0, conflictPaths: [] },
+			value: { changes: 1, conflicts: 0, conflictPaths: [], changedPaths: [path] },
 		});
 		expect(findFileByPathActive(db, path)).toBeNull();
 	});
@@ -319,7 +323,7 @@ describe("Filesystem Persistence with OCC", () => {
 			),
 		).toEqual({
 			ok: true,
-			value: { changes: 0, conflicts: 1, conflictPaths: [path] },
+			value: { changes: 0, conflicts: 1, conflictPaths: [path], changedPaths: [] },
 		});
 		expect(findFileByPathActive(db, path)?.content).toBe("remote");
 	});

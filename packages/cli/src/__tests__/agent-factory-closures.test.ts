@@ -21,7 +21,13 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	findFileByPathActive,
+	insertRow,
+	listMessagesByThread,
+} from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import {
@@ -581,17 +587,22 @@ describe("createAgentLoopFactory — platform tool projection", () => {
 });
 
 describe("createAgentLoopFactory — aux runner sandbox + persist", () => {
-	it("drives the aux sandbox exec wrapper and records a file change through persistFs", async () => {
+	it("reports a delete that replaced a concurrent edit through the aux persistFs adapter", async () => {
 		const db = makeDb();
 		const appContext = makeAppContext(db);
-		// The aux LLM writes a file via bms_bash, then finishes. The write lands
-		// in the shared VFS, so the aux persistFs snapshot-diff path sees a change.
-		const backend = new ToolThenTextBackend("sh -c 'true'", "aux complete: wrote the file");
+		const path = "/home/user/contested.txt";
+		const backend = new ToolThenTextBackend("sh -c 'true'", "aux complete");
 		const clusterFsObj = createClusterFs({ db, siteId: "test-site-id" });
-		// The aux sandbox exec writes a file into the VFS as a side effect, so a
-		// post-snapshot diff is non-empty — exercising persistFs's changed branch.
+		await clusterFsObj.fs.writeFile(path, "base");
 		const sandbox = makeSandbox(async () => {
-			await clusterFsObj.fs.writeFile("/home/user/aux-output.txt", "hello from aux");
+			const now = new Date().toISOString();
+			insertRow(
+				db,
+				"files",
+				{ id: path, path, content: "other", size_bytes: 5, created_at: now, modified_at: now },
+				"test-site-id",
+			);
+			await clusterFsObj.fs.rm(path);
 			return { stdout: "", stderr: "", exitCode: 0, env: {} };
 		});
 		const factory = createAgentLoopFactory(appContext, makeRouter(backend), sandbox, clusterFsObj);
@@ -605,15 +616,20 @@ describe("createAgentLoopFactory — aux runner sandbox + persist", () => {
 			persona: "a focused aux",
 			modelHint: "mock-model",
 			allowlistedTools: null,
-			instructions: "write a file",
+			instructions: "delete the file",
 			userId,
 			parentThreadId: randomUUID(),
 		});
 
 		expect(result.error).toBeUndefined();
 		expect(result.summary).toContain("aux complete");
-		// The aux sandbox wrapper forwarded the command.
-		expect(sandbox.calls.length).toBeGreaterThan(0);
+		expect(findFileByPathActive(db, path)).toBeNull();
+		const notices = listMessagesByThread(db, threadId).filter(
+			(m) => m.role === "developer" && m.content.startsWith("[Workspace file changes]"),
+		);
+		expect(notices.map((m) => m.content)).toEqual([
+			`[Workspace file changes]\nReplaced concurrent changes: ${JSON.stringify(path)}`,
+		]);
 	}, 30_000);
 
 	it("lifts relay-request and mcp-app side channels off the aux store, and writes via the aux writeFile closure", async () => {

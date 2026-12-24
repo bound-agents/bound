@@ -24,7 +24,10 @@ export interface TerminalBackend {
 	readonly ended: Promise<TerminalEnd>;
 }
 
-export type TerminalSpawner = (size: { cols: number; rows: number }) => Promise<TerminalBackend>;
+export type TerminalSpawner = (
+	size: { cols: number; rows: number },
+	reportNotice: (message: string) => void,
+) => Promise<TerminalBackend>;
 
 export interface TerminalSessionInfo {
 	id: string;
@@ -38,6 +41,7 @@ export interface TerminalSessionInfo {
 
 export interface TerminalListener {
 	onOutput(data: string): void;
+	onNotice?(message: string): void;
 	onExit(info: TerminalSessionInfo): void;
 }
 
@@ -45,6 +49,8 @@ export interface TerminalAttachment {
 	info: TerminalSessionInfo;
 	/** Recent output (at most the scrollback cap), oldest first. */
 	replay: string;
+	/** Latest notice issued with no attached listener, consumed on attach. */
+	notice?: string;
 	detach(): void;
 }
 
@@ -119,6 +125,7 @@ interface Session {
 	ring: ScrollbackRing;
 	listeners: Set<TerminalListener>;
 	pump: Promise<void>;
+	pendingNotice?: string;
 }
 
 export interface TerminalSessionManagerOptions {
@@ -164,8 +171,22 @@ export class TerminalSessionManager {
 			throw new TerminalSessionError("limit", `at most ${this.maxSessions} terminal sessions`);
 		}
 		let backend: TerminalBackend;
+		let session: Session | undefined;
+		let pendingNotice: string | undefined;
 		try {
-			backend = await this.options.spawn({ cols: request.cols, rows: request.rows });
+			backend = await this.options.spawn({ cols: request.cols, rows: request.rows }, (message) => {
+				if (!session) {
+					pendingNotice = message;
+					return;
+				}
+				let delivered = false;
+				for (const listener of session.listeners) {
+					if (!listener.onNotice) continue;
+					delivered = true;
+					listener.onNotice(message);
+				}
+				if (!delivered) session.pendingNotice = message;
+			});
 		} catch (error) {
 			throw new TerminalSessionError(
 				"spawn_failed",
@@ -186,18 +207,20 @@ export class TerminalSessionManager {
 			status: "running",
 			exit_code: null,
 		};
-		const session: Session = {
+		session = {
 			info,
 			backend,
 			ring: new ScrollbackRing(this.scrollbackChars),
 			listeners: new Set(),
 			pump: Promise.resolve(),
+			pendingNotice,
 		};
-		this.sessions.set(info.id, session);
-		session.pump = this.pump(session);
+		const liveSession = session;
+		this.sessions.set(info.id, liveSession);
+		liveSession.pump = this.pump(liveSession);
 		void backend.ended.then(
-			(end) => this.markExited(session, end.exitCode),
-			() => this.markExited(session, null),
+			(end) => this.markExited(liveSession, end.exitCode),
+			() => this.markExited(liveSession, null),
 		);
 		this.notifyChanged();
 		return { ...info };
@@ -254,9 +277,12 @@ export class TerminalSessionManager {
 		const session = this.sessions.get(id);
 		if (!session) return null;
 		session.listeners.add(listener);
+		const notice = listener.onNotice ? session.pendingNotice : undefined;
+		if (notice !== undefined) session.pendingNotice = undefined;
 		return {
 			info: { ...session.info },
 			replay: session.ring.toString(),
+			...(notice !== undefined && { notice }),
 			detach: () => {
 				session.listeners.delete(listener);
 			},
@@ -290,8 +316,8 @@ export class TerminalSessionManager {
 		const session = this.sessions.get(id);
 		if (!session) return false;
 		this.sessions.delete(id);
-		session.listeners.clear();
 		await session.backend.close().catch(() => {});
+		session.listeners.clear();
 		this.notifyChanged();
 		return true;
 	}

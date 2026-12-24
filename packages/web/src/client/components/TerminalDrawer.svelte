@@ -35,6 +35,7 @@
 	let sessions = $state<TerminalSessionInfo[]>([]);
 	let activeId = $state<string | null>(saved.activeId);
 	let notice = $state<string | null>(null);
+	let workspaceNotice = $state<string | null>(null);
 	let ctrlArmed = $state(false);
 	let kbInset = $state(0);
 	let pendingRequest: string | null = null;
@@ -208,6 +209,10 @@
 			if (e.replay) view.term.write(e.replay);
 		});
 		listen("terminal:output", (e) => views.get(e.session_id)?.term.write(e.data));
+		listen("terminal:notice", (e) => {
+			const title = sessions.find((s) => s.id === e.session_id)?.title;
+			workspaceNotice = title ? `${title}: ${e.message}` : e.message;
+		});
 		listen("terminal:exit", (e) => {
 			sessions = sessions.map((s) => (s.id === e.session_id ? e.session : s));
 			const code = e.session.exit_code === null ? "" : ` ${e.session.exit_code}`;
@@ -314,6 +319,12 @@
 			<div class="pane" class:visible={session.id === activeId} use:terminalPane={session.id}></div>
 		{/each}
 	</div>
+	{#if workspaceNotice}
+		<div class="workspace-notice notice">
+			<span role="status">{workspaceNotice}</span>
+			<button type="button" onclick={() => (workspaceNotice = null)}>Dismiss</button>
+		</div>
+	{/if}
 
 	<div class="touch-keys" aria-label="Terminal keys">
 		<button
@@ -405,6 +416,14 @@
 		font-size: 12px;
 		color: var(--accent-2);
 		background: var(--accent-wash);
+	}
+	.workspace-notice {
+		position: absolute;
+		top: 36px;
+		right: 8px;
+		z-index: 1;
+		max-width: calc(100% - 16px);
+		overflow-wrap: anywhere;
 	}
 	.panes {
 		flex: 1;

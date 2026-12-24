@@ -286,7 +286,7 @@ export interface BashLike {
 		options?: Record<string, unknown>,
 	) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 	writeFile?: (path: string, content: string) => Promise<void>;
-	persistFs?: () => Promise<{ changes: number; changedPaths?: string[] }>;
+	persistFs?: () => Promise<{ changes: number; changedPaths?: string[]; conflictPaths?: string[] }>;
 	checkMemoryThreshold?: () => {
 		overThreshold: boolean;
 		usageBytes: number;
@@ -735,6 +735,33 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							filesChanged: persistResult.changes,
 							paths: persistResult.changedPaths?.slice(0, 10) ?? [],
 						});
+					}
+					if (persistResult.conflictPaths?.length) {
+						const changed = new Set(persistResult.changedPaths);
+						const replaced: string[] = [];
+						const skipped: string[] = [];
+						for (const path of persistResult.conflictPaths) {
+							(changed.has(path) ? replaced : skipped).push(path);
+						}
+						const summarize = (paths: string[]) => {
+							const shown = paths
+								.slice(0, 10)
+								.map((path) =>
+									JSON.stringify(path.length > 200 ? `${path.slice(0, 200)}…` : path).replace(
+										/<(\/?system-context)\b/gi,
+										"&lt;$1",
+									),
+								);
+							if (paths.length > shown.length) shown.push(`(+${paths.length - shown.length} more)`);
+							return shown.join(", ");
+						};
+						this.emitDeveloperNotice(
+							[
+								"[Workspace file changes]",
+								...(replaced.length ? [`Replaced concurrent changes: ${summarize(replaced)}`] : []),
+								...(skipped.length ? [`Skipped: ${summarize(skipped)}`] : []),
+							].join("\n"),
+						);
 					}
 				}
 			}

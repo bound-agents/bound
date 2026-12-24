@@ -337,11 +337,22 @@ describe("createUnkernelPtySession (#613)", () => {
 		await session.close();
 	});
 
-	test("reports OCC conflicts as a quiet notice", async () => {
+	test("reports an overwritten live-workspace edit and a winning delete once per flush", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const db = makeDb();
 		const eventBus = new TypedEventEmitter();
 		const h = harness();
+		const seed = async (path: string, content: string) => {
+			await fs.writeFile(path, content);
+			const now = new Date().toISOString();
+			db.query(
+				"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, ?, 0, ?, ?, ?, 0) ON CONFLICT(id) DO UPDATE SET content = excluded.content",
+			).run(path, path, content, content.length, now, now);
+		};
+		const writePath = "/home/user/c.txt";
+		const deletePath = "/home/user/d.txt";
+		await seed(writePath, "base");
+		await seed(deletePath, "base");
 		const conflicts: string[][] = [];
 		const session = await createUnkernelPtySession({
 			clusterFs: fs,
@@ -352,15 +363,50 @@ describe("createUnkernelPtySession (#613)", () => {
 			flushDebounceMs: 10_000,
 			onConflict: (paths) => conflicts.push(paths),
 		});
-		// Another writer persisted the path behind the ClusterFs's back.
-		const now = new Date().toISOString();
-		db.query(
-			"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, ?, 0, 5, ?, ?, 0)",
-		).run("/home/user/c.txt", "/home/user/c.txt", "other", now, now);
 		h.state.guest!.guestWrite("/c.txt", "mine");
+		h.state.guest!.guestRemove("/d.txt");
+		await seed(writePath, "other");
+		await seed(deletePath, "other");
 		await session.flush();
-		expect(conflicts).toEqual([["/home/user/c.txt"]]);
+		await session.flush();
 		await session.close();
+		expect(conflicts.map((paths) => paths.sort())).toEqual([[writePath, deletePath]]);
+		expect(await fs.readFile(writePath)).toBe("mine");
+		expect(await fs.exists(deletePath)).toBe(false);
+		db.close();
+	});
+
+	test("reports a future-dated conflict as skipped, not overwritten", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const eventBus = new TypedEventEmitter();
+		const h = harness();
+		const path = "/home/user/future.txt";
+		await fs.writeFile(path, "base");
+		db.query(
+			"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, 'other', 0, 5, ?, ?, 0)",
+		).run(path, path, new Date().toISOString(), "9999-01-01T00:00:00.000Z");
+		const overwritten: string[][] = [];
+		const skipped: string[][] = [];
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus,
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+			onConflict: (paths) => overwritten.push(paths),
+			onSkippedConflict: (paths) => skipped.push(paths),
+		});
+		h.state.guest!.guestWrite("/future.txt", "mine");
+		await session.flush();
+		await session.close();
+		expect(skipped).toEqual([[path]]);
+		expect(overwritten).toEqual([]);
+		expect(db.query("SELECT content FROM files WHERE id = ?").get(path)).toEqual({
+			content: "other",
+		});
+		db.close();
 	});
 
 	test("boot and shell failures reject and stop the VM", async () => {

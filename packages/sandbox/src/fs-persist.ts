@@ -15,7 +15,10 @@ import type { IFileSystem } from "./vfs";
 export interface PersistResult {
 	changes: number;
 	conflicts: number;
+	/** Every hash mismatch, whether or not the local operation was applied. */
 	conflictPaths: string[];
+	/** Paths whose operations were committed, including deletes. */
+	changedPaths: string[];
 }
 
 export interface PersistError extends Error {
@@ -47,6 +50,7 @@ export async function persistWorkspaceChanges(
 			changes: 0,
 			conflicts: 0,
 			conflictPaths: [],
+			changedPaths: [],
 		});
 	}
 
@@ -79,7 +83,6 @@ export async function persistWorkspaceChanges(
 	// Persist changes via database
 	const conflictPaths: string[] = [];
 	let conflictCount = 0;
-	let changeCount = 0;
 
 	db.exec("BEGIN IMMEDIATE");
 
@@ -138,8 +141,6 @@ export async function persistWorkspaceChanges(
 					);
 				}
 			}
-			changeCount++;
-
 			// Collect events to emit after commit
 			pendingEvents.push({
 				path: change.path,
@@ -159,8 +160,9 @@ export async function persistWorkspaceChanges(
 	}
 
 	return ok({
-		changes: changeCount,
+		changes: pendingEvents.length,
 		conflicts: conflictCount,
 		conflictPaths,
+		changedPaths: pendingEvents.map(({ path }) => path),
 	});
 }

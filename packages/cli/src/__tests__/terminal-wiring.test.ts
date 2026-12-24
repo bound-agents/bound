@@ -22,18 +22,21 @@ describe("createTerminalSessions (#613)", () => {
 		const eventBus = new TypedEventEmitter();
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const seen: Record<string, unknown>[] = [];
-		const infos: unknown[] = [];
+		const warnings: unknown[] = [];
+		let reportConflict!: (paths: string[]) => void;
+		let reportSkippedConflict!: (paths: string[]) => void;
 		const manager = createTerminalSessions({
 			clusterFs: fs,
 			db,
 			siteId: "site-1",
 			eventBus,
-			logger: { info: (_m, ctx) => infos.push(ctx), warn: () => {} },
+			logger: { info: () => {}, warn: (message, ctx) => warnings.push({ message, ctx }) },
 			support: () => ({ supported: true }),
 			sandboxExecutor: { activeDistro: { path: "/img/alpine" } } as never,
 			createSession: (async (options: Record<string, unknown>) => {
 				seen.push(options);
-				(options.onConflict as (p: string[]) => void)(["/home/user/x"]);
+				reportConflict = options.onConflict as (p: string[]) => void;
+				reportSkippedConflict = options.onSkippedConflict as (p: string[]) => void;
 				let end!: (e: { kind: "closed"; exitCode: null }) => void;
 				return {
 					output: new ReadableStream(),
@@ -46,8 +49,8 @@ describe("createTerminalSessions (#613)", () => {
 				};
 			}) as never,
 		});
-		expect(manager).not.toBeNull();
-		const info = await manager!.create({ cols: 90, rows: 30 });
+		if (!manager) throw new Error("expected a terminal manager");
+		const info = await manager.create({ cols: 90, rows: 30 });
 		expect(seen[0]).toMatchObject({
 			clusterFs: fs,
 			persistence: { db, siteId: "site-1" },
@@ -56,8 +59,34 @@ describe("createTerminalSessions (#613)", () => {
 			rows: 30,
 			distroPath: "/img/alpine",
 		});
-		expect(infos).toEqual([{ paths: ["/home/user/x"] }]);
-		expect(await manager!.close(info.id)).toBe(true);
+		const output: string[] = [];
+		const notices: string[] = [];
+		const listener = {
+			onOutput: (data: string) => output.push(data),
+			onNotice: (message: string) => notices.push(message),
+			onExit: () => {},
+		};
+		const attachment = manager.attach(info.id, listener);
+		if (!attachment) throw new Error("expected a terminal attachment");
+		reportConflict(["/workspace/x"]);
+		reportSkippedConflict(["/workspace/y"]);
+		expect(warnings).toEqual([
+			{
+				message: "terminal flush overwrote concurrent edits (last writer wins)",
+				ctx: { paths: ["/workspace/x"] },
+			},
+			{
+				message: "terminal flush skipped concurrent edits",
+				ctx: { paths: ["/workspace/y"] },
+			},
+		]);
+		expect(notices).toEqual(['Terminal changes replaced concurrent edits: "/workspace/x"']);
+		expect(output).toEqual([]);
+		attachment.detach();
+		expect(manager.attach(info.id, listener)?.replay).toBe("");
+		expect(notices).toHaveLength(1);
+		expect(await manager.close(info.id)).toBe(true);
+		db.close();
 	});
 
 	test("passes the shared data disk to distro terminals and notes a terminal that booted without it (#828)", async () => {

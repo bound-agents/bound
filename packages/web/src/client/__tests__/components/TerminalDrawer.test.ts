@@ -47,6 +47,19 @@ describe("TerminalDrawer", () => {
 		expect(connectSpy).toHaveBeenCalled();
 	});
 
+	it("shows a dismissible workspace notice outside the shell pane", async () => {
+		spies.push(spyOn(client, "connect").mockImplementation(() => Promise.resolve()));
+		const { target } = await mountDrawer();
+		const message = 'Terminal changes replaced concurrent edits: "/workspace/file"';
+		client.handleWsMessage(JSON.stringify({ type: "terminal:notice", session_id: "t1", message }));
+		await dom.settle();
+		expect(target.querySelector('.workspace-notice [role="status"]')?.textContent).toBe(message);
+		expect(target.querySelector(".panes .workspace-notice")).toBeNull();
+		target.querySelector<HTMLButtonElement>(".workspace-notice button")?.click();
+		await dom.settle();
+		expect(target.querySelector(".workspace-notice")).toBeNull();
+	});
+
 	it("queues terminal:create until the WebSocket opens instead of silently dropping it", async () => {
 		let state: "disconnected" | "connecting" | "connected" = "disconnected";
 		const openHandlers: Array<() => void> = [];

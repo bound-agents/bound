@@ -77,6 +77,9 @@ Concurrent main loops and nested auxiliary loops share the live VFS without over
 3. **Outbox-routed write:** Deletions call `softDelete(db, "files", active.id, siteId)`. Creations and updates call `updateRow` when an active row or path-keyed tombstone already exists (`findFileById(db, change.path)`, preserving natural-key tombstones per [Invariant #2](../invariants.md#2-soft-deletes-only)) and `insertRow` otherwise.
 4. **Post-commit events:** Emits `file:changed` (`{ path, operation }`) on `eventBus` only after `COMMIT` succeeds.
 
+The result carries both the OCC conflict paths and the paths actually committed. At `FS_PERSIST` the agent loop writes one developer notice to the thread, listing conflicts it replaced (including by deleting the file) separately from conflicts it skipped. Each list shows up to ten paths and a count of any omitted paths. Only committed paths update the file-to-thread tracker.
+
+A terminal flush also compares its last shared guest snapshot to the live workspace before write-back, so it can report a concurrent edit already present in the VFS as well as one detected by database OCC. A flush reports the union of committed overwrites once, at warning level and through the terminal WebSocket as a status notice, not PTY bytes. Reattach consumes the latest undelivered notice without replaying it as scrollback. Neither notice changes which version wins.
 ---
 
 ### Command Framework
