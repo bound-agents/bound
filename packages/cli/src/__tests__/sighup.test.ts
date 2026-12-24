@@ -5,7 +5,22 @@ import { join } from "node:path";
 import type { KeyringConfig, Logger, ModelBackendsConfig } from "@bound/shared";
 import { keyringSchema } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import type { KeyManager } from "@bound/sync";
+import { encodeKeyringPublicKey, ensureKeypair, KeyManager } from "@bound/sync";
+
+async function captureSighup(
+	config: Parameters<typeof import("../sighup.js").registerSighupHandler>[0],
+) {
+	const { registerSighupHandler } = await import("../sighup.js");
+	const before = new Set(process.listeners("SIGHUP"));
+	const unregister = registerSighupHandler(config);
+	const signal = process.listeners("SIGHUP").find((listener) => !before.has(listener)) as
+		(() => Promise<void>) | undefined;
+	if (!signal) {
+		unregister();
+		throw new Error("expected a SIGHUP listener");
+	}
+	return { signal, unregister };
+}
 
 // Test type for AppContext used in unit tests
 interface TestAppContext {
@@ -639,45 +654,201 @@ describe("SIGHUP handler", () => {
 		).toBe(true);
 	});
 
-	it("AC12.6: concurrent reloads handled gracefully", async () => {
-		const mockAppContext: TestAppContext = {
-			logger: testLogger,
-			optionalConfig: {},
+	it.each(["success", "failure", "shutdown"] as const)(
+		"AC12.6: coalesces SIGHUPs after the active reload reads the keyring (%s)",
+		async (outcome) => {
+			const { registerSighupHandler } = await import("../sighup.js");
+			const local = await ensureKeypair(join(tempDir, "local"));
+			const peer = await ensureKeypair(join(tempDir, "peer"));
+			const keyring = keyringSchema.parse({
+				hosts: {
+					[peer.siteId]: {
+						public_keys: { "ml-dsa-87": encodeKeyringPublicKey(peer) },
+						url: "http://peer.invalid",
+					},
+				},
+			});
+			const keyManager = new KeyManager(local, local.siteId);
+			await keyManager.init(keyring);
+			const appContext: TestAppContext = {
+				logger: testLogger,
+				optionalConfig: { keyring: { ok: true, value: keyring } },
+			};
+			const writeConfig = (nextKeyring: KeyringConfig, cap: number) => {
+				writeFileSync(
+					join(tempDir, "config.json"),
+					JSON.stringify({
+						keyring: nextKeyring,
+						mcp: { servers: [] },
+						memory: { pinned_count_cap: cap },
+					}),
+				);
+			};
+			writeConfig(keyring, 4);
+
+			const readFinished = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const order: string[] = [];
+			const disconnected: string[][] = [];
+			const before = new Set(process.listeners("SIGHUP"));
+			const unregister = registerSighupHandler({
+				appContext: appContext as never,
+				configDir: tempDir,
+				logger: testLogger as unknown as Logger,
+				keyManager,
+				onReloadStart: () => order.push("start"),
+				onMcpConfigChanged: async () => {
+					readFinished.resolve();
+					await release.promise;
+					order.push("callback settled");
+					if (outcome === "failure") throw new Error("MCP reload failed in test");
+				},
+				onPeerCredentialsChanged: (ids) => disconnected.push(ids),
+			});
+			const signal = process.listeners("SIGHUP").find((listener) => !before.has(listener)) as
+				(() => Promise<void>) | undefined;
+			let active: Promise<void> | undefined;
+			let overlapping: Promise<void>[] = [];
+			try {
+				if (!signal) throw new Error("expected a SIGHUP listener");
+				active = signal();
+				await readFinished.promise;
+				writeConfig({ hosts: {} }, 5);
+				overlapping = [signal(), signal(), signal()];
+				expect(
+					testLogger.getMessages("info").filter((message) => message.includes("queued")),
+				).toEqual(["SIGHUP queued a config reload behind the active pass"]);
+				expect(order).toEqual(["start"]);
+				expect(keyManager.getFingerprint(peer.siteId)).not.toBeNull();
+				expect(disconnected).toEqual([]);
+				if (outcome === "shutdown") unregister();
+				release.resolve();
+				await Promise.all([active, ...overlapping]);
+
+				if (outcome === "shutdown") {
+					expect(testLogger.getMessages("info")).toContain(
+						"Discarding pending SIGHUP config reload on shutdown",
+					);
+					expect(order).toEqual(["start", "callback settled"]);
+					expect(keyManager.getFingerprint(peer.siteId)).not.toBeNull();
+					expect(disconnected).toEqual([]);
+				} else {
+					expect(order).toEqual(["start", "callback settled", "start"]);
+					expect(keyManager.getFingerprint(peer.siteId)).toBeNull();
+					expect(appContext.optionalConfig.keyring?.value).toEqual({ hosts: {} });
+					expect(appContext.optionalConfig.memory?.value).toMatchObject({ pinned_count_cap: 5 });
+					expect(disconnected).toEqual([[peer.siteId]]);
+					if (outcome === "failure") {
+						expect(testLogger.getMessages("error")).toContain("MCP reload failed");
+					}
+				}
+			} finally {
+				unregister();
+				release.resolve();
+				await Promise.all([active, ...overlapping]);
+			}
+		},
+	);
+
+	it("drains one more full pass for signals received during the follow-up", async () => {
+		const first = {
+			entered: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
 		};
-
-		writeFileSync(join(tempDir, "sync.json"), JSON.stringify({ hub: "http://hub" }));
-
-		const config = {
-			appContext: mockAppContext,
+		const followUp = {
+			entered: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		};
+		const writeConfig = (revision: number) => {
+			writeFileSync(
+				join(tempDir, "config.json"),
+				JSON.stringify({
+					mcp: { servers: [{ name: `server-${revision}`, transport: "stdio", command: "echo" }] },
+					memory: { pinned_count_cap: revision },
+				}),
+			);
+		};
+		const context: TestAppContext = { logger: testLogger as unknown as Logger, optionalConfig: {} };
+		const callbacks: string[] = [];
+		let starts = 0;
+		writeConfig(1);
+		const handler = await captureSighup({
+			appContext: context as never,
 			configDir: tempDir,
-			logger: testLogger,
-			delayMs: 50, // Inject delay to force both calls to overlap during work
-		};
+			logger: context.logger,
+			onReloadStart: () => starts++,
+			onMcpConfigChanged: async (_old, next) => {
+				callbacks.push(next.servers[0].name);
+				const gate = [first, followUp][callbacks.length - 1];
+				gate?.entered.resolve();
+				await gate?.release.promise;
+			},
+		});
+		const drain = handler.signal();
+		try {
+			await first.entered.promise;
+			writeConfig(2);
+			expect(handler.signal()).toBe(drain);
+			first.release.resolve();
+			await followUp.entered.promise;
+			writeConfig(3);
+			expect(handler.signal()).toBe(drain);
+			expect(handler.signal()).toBe(drain);
+			followUp.release.resolve();
+			await drain;
+			expect(starts).toBe(3);
+			expect(callbacks).toEqual(["server-1", "server-2", "server-3"]);
+			expect(context.optionalConfig.memory?.value).toMatchObject({ pinned_count_cap: 3 });
+		} finally {
+			handler.unregister();
+			first.release.resolve();
+			followUp.release.resolve();
+			await drain;
+		}
+	});
 
-		// Import the module
-		const { reloadConfigs } = await import("../sighup.js");
-
-		// Start two reloads concurrently via Promise.all
-		// The delayMs will cause both to be running simultaneously during the work phase
-		// The second call will check reloadInProgress while the first is still running
-		const [result1, result2] = await Promise.all([reloadConfigs(config), reloadConfigs(config)]);
-
-		// Both should complete successfully (one does work, one skips due to guard)
-		expect(result1).toBeUndefined();
-		expect(result2).toBeUndefined();
-
-		// Verify the guard worked by checking message counts
-		const infoLogs = testLogger.getMessages("info");
-		const reloadingLogs = infoLogs.filter((m) => m.includes("Reloading optional configs"));
-
-		const warnLogs = testLogger.getMessages("warn");
-		const skipLogs = warnLogs.filter((m) => m.includes("reload already in progress"));
-
-		// With the delay, second call should definitely see reloadInProgress as true
-		// and log the skip message
-		expect(skipLogs.length).toBe(1);
-		// Only first call should log "Reloading"
-		expect(reloadingLogs.length).toBe(1);
+	it("keeps active, pending, and stopped state separate for two handlers", async () => {
+		writeFileSync(join(tempDir, "config.json"), JSON.stringify({ mcp: { servers: [] } }));
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const logger = testLogger as unknown as Logger;
+		let firstStarts = 0;
+		let secondStarts = 0;
+		const first = await captureSighup({
+			appContext: { logger, optionalConfig: {} } as never,
+			configDir: tempDir,
+			logger,
+			onReloadStart: () => firstStarts++,
+			onMcpConfigChanged: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const second = await captureSighup({
+			appContext: { logger, optionalConfig: {} } as never,
+			configDir: tempDir,
+			logger,
+			onReloadStart: () => secondStarts++,
+		});
+		const firstDrain = first.signal();
+		try {
+			await entered.promise;
+			expect(first.signal()).toBe(firstDrain);
+			const secondDrain = second.signal();
+			expect(secondDrain).not.toBe(firstDrain);
+			await secondDrain;
+			expect([firstStarts, secondStarts]).toEqual([1, 1]);
+			first.unregister();
+			await second.signal();
+			release.resolve();
+			await firstDrain;
+			expect([firstStarts, secondStarts]).toEqual([1, 2]);
+		} finally {
+			first.unregister();
+			second.unregister();
+			release.resolve();
+			await firstDrain;
+		}
 	});
 
 	it("calls onKeyringChanged callback when keyring changes", async () => {

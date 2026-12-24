@@ -73,18 +73,13 @@ interface SighupHandlerConfig {
 	 * generic here so the reload mechanism stays free of provider specifics.
 	 */
 	onReloadStart?: () => void;
-	// For testing: inject a delay into the reload work to allow true concurrency testing
-	delayMs?: number;
 }
 
-let reloadInProgress = false;
-
 /**
- * Reload all optional configs and update appContext in place.
+ * Run one full reload of optional configs and update appContext in place.
  * Bad config files are non-fatal — errors are logged and previous values kept,
  * except `network`, which stores the failed result so the guest fails closed.
  * KeyManager is reloaded only when keyring config actually changed.
- * Concurrent reloads are prevented by reloadInProgress flag (AC12.6).
  */
 export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> {
 	const {
@@ -100,39 +95,18 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		onPeerCredentialsChanged,
 		onReloadStart,
 		logger,
-		delayMs,
 	} = config;
 
-	// Yield control to allow concurrent calls to be scheduled.
-	// Use setTimeout to ensure the check happens in the next event loop tick.
-	await new Promise((resolve) => setTimeout(resolve, 0));
-
-	if (reloadInProgress) {
-		logger.warn("Config reload already in progress, skipping");
-		return;
-	}
-
-	reloadInProgress = true;
-	logger.info("Reloading optional configs...");
-
-	// Fire before any config file is read so process-global caches are
-	// invalidated regardless of what changed (e.g. the AWS shared-config
-	// credential cache — a SIGHUP should pick up an edited ~/.aws profile).
 	try {
-		onReloadStart?.();
-	} catch (err) {
-		logger.warn("onReloadStart hook threw; continuing reload", {
-			error: err instanceof Error ? err.message : String(err),
-		});
-	}
+		logger.info("Reloading optional configs...");
 
-	try {
-		// Yield to allow concurrent calls a chance to check reloadInProgress before we finish
-		await Promise.resolve();
-
-		// For testing: inject optional delay to force true concurrency
-		if (delayMs) {
-			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		// Invalidate process-global caches before reading any config files.
+		try {
+			onReloadStart?.();
+		} catch (err) {
+			logger.warn("onReloadStart hook threw; continuing reload", {
+				error: err instanceof Error ? err.message : String(err),
+			});
 		}
 
 		const newOptionalConfigs = await loadOptionalConfigs(configDir);
@@ -332,27 +306,43 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		logger.error("Unexpected error during config reload", {
 			error: err instanceof Error ? err.message : String(err),
 		});
-	} finally {
-		reloadInProgress = false;
 	}
 }
 
 /**
- * Register SIGHUP signal handler for config hot-reload.
- * The handler calls reloadConfigs() to reload all optional configs and update KeyManager.
- * Returns a function that removes the listener; node shutdown calls it so a
- * process that boots several nodes (tests) does not accumulate listeners.
+ * Register a serial reload drain for this node. Requests during a pass share one
+ * pending follow-up. Unregistering discards pending work without interrupting
+ * the active pass.
  */
 export function registerSighupHandler(config: SighupHandlerConfig): () => void {
 	const { logger } = config;
+	let active: Promise<void> | undefined;
+	let pending = false;
+	let stopped = false;
 
-	const onSighup = async () => {
-		await reloadConfigs(config);
+	const onSighup = () => {
+		if (stopped) return Promise.resolve();
+		if (active && !pending) logger.info("SIGHUP queued a config reload behind the active pass");
+		pending = true;
+		active ??= Promise.resolve().then(async () => {
+			try {
+				while (pending && !stopped) {
+					pending = false;
+					await reloadConfigs(config);
+				}
+			} finally {
+				active = undefined;
+			}
+		});
+		return active;
 	};
 	process.on("SIGHUP", onSighup);
 
 	logger.info("SIGHUP handler registered for config reload");
 	return () => {
+		stopped = true;
+		if (active && pending) logger.info("Discarding pending SIGHUP config reload on shutdown");
+		pending = false;
 		process.off("SIGHUP", onSighup);
 	};
 }
