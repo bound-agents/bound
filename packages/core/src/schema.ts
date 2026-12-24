@@ -1419,6 +1419,16 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	ensureColumn(db, "durable_work", "received_at");
 	ensureColumn(db, "durable_work", "stream_id");
 	ensureColumn(db, "durable_work", "trace_context");
+	// Older executors did not distinguish dispatch claims from retained launch claims.
+	// Preserve their no-replay recovery behavior for in-flight multipart rows on upgrade.
+	db.transaction(() => {
+		const columns = db.query<{ name: string }, []>("PRAGMA table_info(durable_work)").all();
+		if (columns.some((column) => column.name === "retained_claim_token")) return;
+		db.run("ALTER TABLE durable_work ADD COLUMN retained_claim_token TEXT");
+		db.run(
+			"UPDATE durable_work SET retained_claim_token = claim_token WHERE kind = 'inference_part' AND claim_state = 'processing'",
+		);
+	})();
 	// #253 reconnect auto-redrive budget: a persistent per-row cap on how many times
 	// a transfer-exhausted dead letter may be reclassified back to pending, so the
 	// reconnect leg cannot resurrect the same row forever. Local-only, added via

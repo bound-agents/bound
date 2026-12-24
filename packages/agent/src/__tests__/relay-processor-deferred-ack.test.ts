@@ -104,6 +104,15 @@ const responses = (streamId: string, kind: string) =>
 		.query("SELECT payload FROM durable_work WHERE stream_id = ? AND kind = ?")
 		.all(streamId, kind) as Array<{ payload: string }>;
 
+// A new process sees claims from the old process as strictly older than its boot.
+// Make the ordering explicit even when backend admission and startup share a millisecond.
+function ageClaimedInference(streamId: string): void {
+	db.run(
+		"UPDATE durable_work SET claimed_at = ? WHERE stream_id = ? AND claim_state = 'processing'",
+		[new Date(Date.now() - 1_000).toISOString(), streamId],
+	);
+}
+
 function processorFor(backend: LLMBackend): RelayProcessor {
 	const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
 	return new RelayProcessor(db, SITE, new Map(), router, logger(), new TypedEventEmitter());
@@ -163,7 +172,7 @@ describe("RelayProcessor - deferred inference acknowledgement", () => {
 		expect(
 			responses(streamId, "stream_chunk").filter((r) => !r.payload.includes('"chunks":[]')),
 		).toHaveLength(0);
-		await new Promise((r) => setTimeout(r, 5));
+		ageClaimedInference(streamId);
 
 		// Boot recovery leaves the claimed inference row alone.
 		resetProcessingDurableWork(db, SITE, DEFERRED_ACK_KINDS);
@@ -236,6 +245,14 @@ describe("RelayProcessor - deferred inference acknowledgement", () => {
 		const launched = states();
 		expect(launched.filter((s) => s === "processing")).toHaveLength(1);
 		expect(launched.filter((s) => s === "consumed")).toHaveLength(parts.length - 1);
+		const retained = db
+			.query(
+				"SELECT claim_token, retained_claim_token FROM durable_work WHERE stream_id = ? AND kind = 'inference_part' AND claim_state = 'processing'",
+			)
+			.get(streamId) as { claim_token: string; retained_claim_token: string | null } | null;
+		if (!retained?.claim_token) throw new Error("expected retained multipart claim");
+		expect(retained.retained_claim_token).toBe(retained.claim_token);
+		ageClaimedInference(streamId);
 
 		resetProcessingDurableWork(db, SITE, DEFERRED_ACK_KINDS);
 		const restartedBackend = new GatedBackend();

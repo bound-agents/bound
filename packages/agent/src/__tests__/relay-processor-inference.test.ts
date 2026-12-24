@@ -522,27 +522,27 @@ describe("RelayProcessor - executeInference", () => {
 		expect(consumed.n).toBe(partCount);
 	});
 
-	// Objection 1 round-4 (#253): the claim-and-consume must be ONE atomic transaction.
-	// Round-3 split it across two transactions — claimDurableWorkByIds committed its
-	// sibling claims, THEN a separate BEGIN IMMEDIATE acked the set. On a concurrent-claim
-	// shortfall the ack rollback undid only the acks; the freshly-committed sibling claims
-	// were NOT undone, stranding those siblings in `processing` under the lane's tokens,
-	// and the outer lane then acked the CURRENT part into `consumed` (handleInferencePart
-	// returned null) — permanently shortening the part set. The fix runs sibling selection,
-	// pending→processing claims, cardinality validation, and processing→consumed acks in
-	// ONE BEGIN IMMEDIATE: on ANY shortfall the whole transaction rolls back (nothing
-	// claimed, nothing consumed) and the current part is RELEASED back to pending so a
-	// future reassembly can complete the set — never consumed while the set is short.
+	function runInferencePartPass(processor: RelayProcessor): Promise<void> {
+		// biome-ignore lint/complexity/useLiteralKeys: Await the actual lane pass without exposing a production API.
+		return processor["processPendingDurableWork"]((kind) => kind === "inference_part");
+	}
+
+	// A live foreign claim must survive the losing lane's rollback.
 	it("concurrent-claim contention aborts atomically — nothing consumed, nothing stranded, current part recoverable", async () => {
 		const backend = new MockBackend();
 		backend.setTextResponse("multipart-ok");
-		const router = new ModelRouter(new Map([["test-model", backend as LLMBackend]]), "test-model");
+		const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+		const logger = createMockLogger();
+		const laneClaims: unknown[] = [];
+		logger.info = (message, fields) => {
+			if (message === "[relay] Inference request claimed") laneClaims.push(fields);
+		};
 		const processor = new RelayProcessor(
 			db,
 			"target-site",
 			new Map(),
 			router,
-			createMockLogger(),
+			logger,
 			createMockEventBus(),
 		);
 		const requestId = randomUUID();
@@ -550,30 +550,18 @@ describe("RelayProcessor - executeInference", () => {
 		const { partCount } = seedMultipartInference(streamId, requestId);
 		expect(partCount).toBeGreaterThan(1);
 
-		// A concurrent claimant (another tick / a different node in a live cluster) has
-		// already claimed ONE sibling under its OWN token before this lane assembles the
-		// set. That sibling is `processing` under a FOREIGN token — visible for assembly
-		// (readDurablePartsByStreamId includes pending+processing) but NOT ackable by this
-		// lane. consumeInferenceParts must therefore fail to claim/ack it and roll the whole
-		// transaction back.
-		const foreignToken = randomUUID();
-		const siblingRows = db
-			.query(
-				"SELECT id FROM durable_work WHERE stream_id = ? AND kind = 'inference_part' ORDER BY id",
-			)
-			.all(streamId) as Array<{ id: string }>;
-		expect(siblingRows.length).toBe(partCount);
-		const foreignSiblingId = siblingRows[0].id;
-		db.run(
-			"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ? WHERE id = ?",
-			[foreignToken, new Date().toISOString(), foreignSiblingId],
-		);
-
-		const handle = processor.start(10);
-		// Give the lane several ticks to claim every claimable part and reach the assembling
-		// tick where consumeInferenceParts runs against the contended set.
-		await new Promise((r) => setTimeout(r, 120));
-		handle.stop();
+		// The winner holds one fragment before the lane assembles the set. The
+		// remaining siblings can be claimed, but the winner's token is not ours.
+		const foreignClaim = claimLocalDurableWork(db, "target-site", "inference_part");
+		if (!foreignClaim?.claim_token) throw new Error("expected foreign claim");
+		const { id: foreignSiblingId, claim_token: foreignToken } = foreignClaim;
+		await runInferencePartPass(processor);
+		expect(laneClaims).toHaveLength(1);
+		expect(
+			db
+				.query("SELECT id FROM durable_work WHERE stream_id = ? AND kind != 'inference_part'")
+				.all(streamId),
+		).toEqual([]);
 
 		// The reassembly aborted: the backend never fired.
 		expect(backend.capturedParams).toHaveLength(0);
@@ -612,6 +600,46 @@ describe("RelayProcessor - executeInference", () => {
 			)
 			.get(streamId) as { n: number };
 		expect(recoverable.n).toBe(partCount);
+	});
+
+	it("resumes multipart assembly after a restart before the claimed fragment reached dispatch", async () => {
+		const backend = new MockBackend();
+		backend.setTextResponse("multipart-ok");
+		const router = new ModelRouter(new Map([["test-model", backend]]), "test-model");
+		const processor = new RelayProcessor(
+			db,
+			"target-site",
+			new Map(),
+			router,
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const streamId = randomUUID();
+		seedMultipartInference(streamId, randomUUID());
+		const abandoned = claimLocalDurableWork(db, "target-site", "inference_part");
+		if (!abandoned) throw new Error("expected pre-dispatch claim");
+		// Force the claim to predate startup, without racing the millisecond clock.
+		db.run("UPDATE durable_work SET claimed_at = ? WHERE id = ?", [
+			new Date(Date.now() - 1_000).toISOString(),
+			abandoned.id,
+		]);
+		const handle = processor.start(60_000);
+		try {
+			const stateAfterStartup = getDurableWork(db, abandoned.id)?.claim_state;
+			await runInferencePartPass(processor);
+			await waitFor(() => getDurableWork(db, abandoned.id)?.claim_state === "consumed");
+			await waitFor(() => processor.activeInferenceCount === 0);
+			const outcomes = db
+				.query(
+					"SELECT kind FROM durable_work WHERE stream_id = ? AND kind IN ('error', 'stream_end') ORDER BY kind",
+				)
+				.all(streamId);
+			expect(outcomes).toEqual([{ kind: "stream_end" }]);
+			expect(stateAfterStartup).toBe("pending");
+			expect(backend.capturedParams).toHaveLength(1);
+		} finally {
+			handle.stop();
+		}
 	});
 
 	it("re-pending consumed parts (boot recovery) does NOT execute the backend twice", async () => {

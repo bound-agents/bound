@@ -29,7 +29,7 @@ import {
 	TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET,
 	takeUndeliveredDurableWork,
 } from "../durable-work";
-import { countPendingPeerTargetedDurableWork } from "../repositories/durable-work";
+import { countPendingPeerTargetedDurableWork, getDurableWork } from "../repositories/durable-work";
 import { applySchema } from "../schema";
 import { createCoreTestDb } from "./test-database";
 
@@ -45,12 +45,7 @@ const row = (id: string, target = "local", expires_at: string | null = null) => 
 	idempotency_key: `key:${id}`,
 	expires_at,
 });
-const rowState = (db: Database, id: string) =>
-	db.query("SELECT * FROM durable_work WHERE id = ?").get(id) as {
-		claim_state: string;
-		claim_token: string | null;
-		attempt_count: number;
-	} | null;
+const rowState = (db: Database, id: string) => getDurableWork(db, id);
 const terminalRow = (id: string, lastError: string, expiresAt: string) => ({
 	id,
 	claim_state: "dead_letter",
@@ -660,9 +655,49 @@ describe("durable_work purge — dead-letter age filtering under --all-unclaimed
 			expect(ok).toBe(true);
 			expect(rowState(db, claim.id)?.claim_state).toBe("processing");
 			expect(rowState(db, claim.id)?.claim_token).toBe(claim.claim_token);
+			expect(rowState(db, claim.id)?.retained_claim_token).toBe(claim.claim_token);
 			expect(rowState(db, sibling)?.claim_state).toBe("consumed");
 		});
 
+		it("rolls back the retained generation and sibling ack on contention", () => {
+			insertDurableWork(db, inferenceRow("current", "inference_part"));
+			const current = claimLocalDurableWork(db, "local", "inference_part");
+			insertDurableWork(db, inferenceRow("foreign", "inference_part"));
+			const foreign = claimLocalDurableWork(db, "local", "inference_part");
+			insertDurableWork(db, inferenceRow("sibling", "inference_part"));
+			if (!current?.claim_token || !foreign?.claim_token) throw new Error("expected claims");
+			expect(
+				claimAndConsumeDurableWorkByIds(
+					db,
+					[current.id, "sibling", foreign.id],
+					"local",
+					new Map([[current.id, current.claim_token]]),
+					new Set([current.id]),
+				),
+			).toBe(false);
+			expect(rowState(db, current.id)).toEqual(current);
+			expect(rowState(db, foreign.id)).toEqual(foreign);
+			expect(rowState(db, "sibling")).toMatchObject({
+				claim_state: "pending",
+				claim_token: null,
+				attempt_count: 0,
+				consumed_at: null,
+			});
+		});
+
+		it("preserves the no-replay policy for claims predating the retained token column", () => {
+			db.run("ALTER TABLE durable_work DROP COLUMN retained_claim_token");
+			insertDurableWork(db, inferenceRow("old", "inference_part"));
+			const old = claimLocalDurableWork(db, "local", "inference_part");
+			if (!old?.claim_token) throw new Error("expected claim");
+			applySchema(db);
+			expect(rowState(db, old.id)?.retained_claim_token).toBe(old.claim_token);
+			insertDurableWork(db, inferenceRow("new", "inference_part"));
+			const fresh = claimLocalDurableWork(db, "local", "inference_part");
+			if (!fresh) throw new Error("expected claim");
+			applySchema(db);
+			expect(rowState(db, fresh.id)?.retained_claim_token).toBeNull();
+		});
 		it("retainIds with a stale token rolls the whole set back", () => {
 			insertDurableWork(db, inferenceRow("cur", "inference_part"));
 			insertDurableWork(db, inferenceRow("sib", "inference_part"));

@@ -37,6 +37,8 @@ export interface DurableWorkRow {
 	claim_state: DurableWorkClaimState;
 	claim_token: string | null;
 	claimed_at: string | null;
+	/** Token of the generation retained for execution, not just claimed for dispatch. */
+	retained_claim_token: string | null;
 	attempt_count: number;
 	last_error: string | null;
 	created_at: string;
@@ -358,12 +360,10 @@ export function claimDurableWorkByIds(
  * back: no sibling this call claimed survives, and no row is consumed. Returns
  * true only when EVERY id reached `consumed` (or, for `retainIds`, was verified live).
  *
- * `retainIds` names pre-claimed ids that must stay `processing` under their
- * token instead of being consumed: the caller keeps ownership of that row and
- * acknowledges it later (a launched inference keeps its request row claimed
- * until its terminal response is written). The transaction still verifies each
- * retained row is live under its token, so a stale retained claim rolls the set
- * back like any other shortfall.
+ * `retainIds` names pre-claimed ids that must stay `processing` instead of
+ * being consumed. The transaction marks the verified generation as retained for
+ * execution so restart recovery can distinguish it from a claim awaiting dispatch.
+ * A stale retained claim rolls the set back like any other shortfall.
  *
  * Splitting claim and consume across two transactions (claim helper commits,
  * then a separate ack transaction) is unsafe: a shortfall rollback would undo
@@ -412,11 +412,10 @@ export function claimAndConsumeDurableWorkByIds(
 					break;
 				}
 				const acked = retainIds.has(id)
-					? db
-							.query(
-								"SELECT 1 AS live FROM durable_work WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
-							)
-							.get(id, token) !== null
+					? db.run(
+							"UPDATE durable_work SET retained_claim_token = claim_token WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
+							[id, token],
+						).changes === 1
 					: db.run(
 							"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
 							[consumedAt, id, token],
@@ -546,14 +545,10 @@ export function acknowledgeDurableWorkTransfer(
 }
 
 /**
- * Request kinds whose consumer keeps the row `processing` while a detached
- * execution runs and acknowledges it only after the terminal response is
- * written. A process that dies mid-execution leaves the row `processing`;
- * boot recovery must not return it to `pending` (re-running it could replay
- * output the requester already received). The relay consumer answers such rows
- * with a retriable error on startup instead, and the expiry sweep leaves live
- * claims of these kinds alone so a long stream is not dead-lettered under its
- * executor.
+ * Kinds whose execution can keep a claim until the terminal response. Generic
+ * boot recovery leaves these claims to the relay processor, which distinguishes
+ * abandoned multipart dispatch claims from generations retained for execution.
+ * The expiry sweep leaves processing rows of these kinds alone.
  */
 export const DEFERRED_ACK_KINDS: readonly string[] = ["inference", "inference_part"];
 

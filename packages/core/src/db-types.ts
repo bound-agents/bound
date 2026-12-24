@@ -132,6 +132,7 @@ export const BOUND_TABLE_COLUMNS = {
 		claim_state: "text",
 		claim_token: "text?",
 		claimed_at: "text?",
+		retained_claim_token: "text?",
 		attempt_count: "integer",
 		last_error: "text?",
 		created_at: "text",

@@ -1377,13 +1377,10 @@ export class RelayProcessor {
 	}
 
 	/**
-	 * Answer every inference request a previous process claimed but never
-	 * finished. A request row stays `processing` from claim until its stream's
-	 * terminal response is written, and boot recovery leaves these kinds claimed,
-	 * so any such row claimed before this start belongs to an executor that died.
-	 * Each gets a retriable error under the request's single response key, then is
-	 * acknowledged. The request is never re-run: its stream may already have
-	 * delivered output the requester consumed.
+	 * Recover inference claims left by a previous process. A multipart row
+	 * claimed for dispatch alone has not crossed the launch fence; release it
+	 * so assembly can finish. Once the sibling transaction retains a claim for
+	 * execution, answer with a retriable error instead of replaying inference.
 	 */
 	private recoverInterruptedInference(): void {
 		let rows: ReturnType<typeof listProcessingDurableWorkByKinds>;
@@ -1406,6 +1403,10 @@ export class RelayProcessor {
 			const token = row.claim_token ?? "";
 			const requestId = row.kind === "inference_part" ? (row.ref_id ?? row.id) : row.id;
 			try {
+				if (row.kind === "inference_part" && row.retained_claim_token !== token) {
+					releaseDurableWorkClaim(this.db, row.id, token);
+					continue;
+				}
 				if (!row.source_site) {
 					deadLetterClaimedDurableWork(
 						this.db,
