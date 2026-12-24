@@ -321,6 +321,8 @@ export interface UnkernelExecutorOptions {
 }
 
 export interface UnkernelExecOptions {
+	/** Observes decoded command output (not setup or bootstrap output). */
+	onOutput?: (stream: "stdout" | "stderr", text: string) => void;
 	/** Working directory in the guest. Default `/home/user`. */
 	cwd?: string;
 	/** Extra environment variables, applied over the guest's fixed environment. */
@@ -1203,41 +1205,107 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		limitMs: number,
 	): Promise<Outcome> {
 		const guard = guards(execOptions.signal, limitMs);
+		let active = true;
+		const args = [
+			"-c",
+			GUEST_PRELUDE,
+			"sh",
+			command,
+			execOptions.cwd ?? "/home/user",
+			hostChanged ? "1" : "0",
+		];
+		const opts = {
+			cwd: "/",
+			env: current.distro ? { PATH: UNKERNEL_GUEST_PATH, ...execOptions.env } : execOptions.env,
+			// Distro images default to `user`; the bind mount needs root.
+			...(current.distro ? { user: "root" } : {}),
+		};
+		const observe = execOptions.onOutput;
 		try {
-			const exec = current.vm
-				.exec(
-					"sh",
-					[
-						"-c",
-						GUEST_PRELUDE,
-						"sh",
-						command,
-						execOptions.cwd ?? "/home/user",
-						hostChanged ? "1" : "0",
-					],
-					{
-						cwd: "/",
-						env: current.distro
-							? { PATH: UNKERNEL_GUEST_PATH, ...execOptions.env }
-							: execOptions.env,
+			const running = observe
+				? capture()
+				: current.vm.exec("sh", args, {
+						...opts,
 						input: execOptions.stdin,
 						maxBuffer: maxOutputBytes,
-						// Distro images default to `user`; the bind mount needs root.
-						...(current.distro ? { user: "root" } : {}),
-					},
-				)
-				.then(
-					(r): Outcome => ({
-						kind: "done",
-						stdout: String(r.stdout),
-						stderr: String(r.stderr),
-						exitCode: r.exitCode ?? 128,
-					}),
-					(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
-				);
+					});
+			const exec = running.then(
+				(r): Outcome => ({
+					kind: "done",
+					stdout: String(r.stdout),
+					stderr: String(r.stderr),
+					exitCode: r.exitCode ?? 128,
+				}),
+				(error: unknown): Outcome => ({ kind: "error", message: errorMessage(error) }),
+			);
 			return await Promise.race([exec, guard.watchdog, guard.aborted, current.died]);
 		} finally {
+			active = false;
 			guard.dispose();
+		}
+
+		async function capture() {
+			// The upstream exec API buffers internally and has no pipe callbacks.
+			const proc = await (current.vm as unknown as GuestSpawner).spawn("sh", args, {
+				...opts,
+				pty: false,
+			});
+			async function collect(stream: "stdout" | "stderr") {
+				const reader = proc[stream].getReader();
+				const decoder = new TextDecoder();
+				let size = 0;
+				let output = "";
+				const append = (text: string) => {
+					output += text;
+					if (!text || !active || execOptions.signal?.aborted) return;
+					try {
+						observe?.(stream, text);
+					} catch {
+						/* Preview is best-effort. */
+					}
+				};
+				try {
+					while (active) {
+						const { value, done } = await reader.read();
+						if (done || !active) break;
+						size += value.byteLength;
+						if (size > maxOutputBytes) {
+							proc.kill("KILL");
+							throw new Error(
+								`kwtty: ${stream} went over maxBuffer (${maxOutputBytes} bytes); the program got SIGKILL`,
+							);
+						}
+						append(decoder.decode(value, { stream: true }));
+					}
+					append(decoder.decode());
+					return output;
+				} finally {
+					reader.releaseLock();
+				}
+			}
+			async function feed() {
+				const writer = proc.stdin.getWriter();
+				if (execOptions.stdin?.length) await writer.write(execOptions.stdin).catch(() => {});
+				await writer.close().catch(() => {});
+			}
+			try {
+				if (!active) throw new Error("Command no longer active");
+				const [stdout, stderr, , end] = await Promise.all([
+					collect("stdout"),
+					collect("stderr"),
+					feed(),
+					proc.ended,
+				]);
+				if (end.type !== "exit" && end.type !== "signal")
+					throw new Error("kwtty: the session was lost before the program exited");
+				return { stdout, stderr, exitCode: end.type === "exit" ? end.code : null };
+			} catch (error) {
+				active = false;
+				// The executor tears down the VM on failure. Do not wait for a
+				// guest close handshake before entering that teardown path.
+				void proc.close().catch(() => {});
+				throw error;
+			}
 		}
 	}
 

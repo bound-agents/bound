@@ -65,6 +65,7 @@ import {
 	getTraceExporter,
 	isLegacyShellInfoCall,
 	isSatelliteToolName,
+	isShellToolName,
 	legacyShellInfoText,
 	normalizeShellKind,
 	reExportSpans,
@@ -82,6 +83,13 @@ import {
 	normalizeMediaType,
 	sniffVideoMediaType,
 } from "@bound/shared/attachment-media";
+import {
+	plainShellOutput,
+	SESSION_CAPABILITY_TOOL_OUTPUT,
+	SHELL_OUTPUT_INTERVAL_MS,
+	SHELL_OUTPUT_WS_BUFFER_LIMIT,
+	SHELL_TAIL_CHARS,
+} from "@bound/shared/shell-output";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import type { ServerWebSocket } from "bun";
 import { z } from "zod";
@@ -375,12 +383,21 @@ const terminalClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 // Discriminated union for all message types
+const toolOutputSchema = z.object({
+	type: z.literal("tool:output"),
+	thread_id: z.string().max(256),
+	call_id: z.string().max(256),
+	stream: z.enum(["stdout", "stderr"]),
+	chunk: z.string().max(SHELL_TAIL_CHARS),
+});
+
 const wsClientMessageSchema = z.discriminatedUnion("type", [
 	sessionConfigureSchema,
 	messageSendSchema,
 	threadSubscribeSchema,
 	threadUnsubscribeSchema,
 	toolResultSchema,
+	toolOutputSchema,
 	contextStageSchema,
 	pingSchema,
 	workspaceRegisterSchema,
@@ -390,6 +407,10 @@ const wsClientMessageSchema = z.discriminatedUnion("type", [
 interface ClientConnection {
 	ws: ServerWebSocket<unknown>;
 	connectionId: string;
+	/** Per-socket ingress rate limit, checked before consulting the dispatch store. */
+	nextToolOutputAt?: number;
+	/** Only dispatched shell calls on this socket, keyed by [thread, call]. */
+	shellPreviewEntries?: Map<string, string>;
 	subscriptions: Set<string>;
 	/** Satellite name from `session:configure` (#547); a workspace name takes precedence. */
 	satelliteName?: string;
@@ -789,7 +810,41 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		broadcastToThread(data.thread_id, { type: "mcp:progress", ...data });
 	};
 
-	/** Forward a daemon-side tool start (#655) to thread subscribers, flat-framed. */
+	const handleToolOutput = (data: EventMap["tool:output"]): void => {
+		const frame = JSON.stringify({ type: "tool:output", ...data });
+		for (const [ws, conn] of clients) {
+			if (!conn.subscriptions.has(data.thread_id) || ws.readyState !== 1) continue;
+			try {
+				if (ws.getBufferedAmount() < SHELL_OUTPUT_WS_BUFFER_LIMIT) ws.send(frame);
+			} catch {
+				// No retry queue; the final result still uses the ordinary message path.
+			}
+		}
+	};
+
+	function acceptClientToolOutput(
+		conn: ClientConnection,
+		{ type: _, ...data }: z.infer<typeof toolOutputSchema>,
+	): void {
+		if (!db) return;
+		const now = performance.now();
+		if (now < (conn.nextToolOutputAt ?? 0)) return;
+		conn.nextToolOutputAt = now + SHELL_OUTPUT_INTERVAL_MS / 2;
+		const key = JSON.stringify([data.thread_id, data.call_id]);
+		const entryId = conn.shellPreviewEntries?.get(key);
+		if (!entryId || !dispatchedEntryIds.has(entryId)) return;
+		// Cancellation can retire the row before its event reaches this handler.
+		const entry = findClientToolCallEntry(db, entryId);
+		if (
+			entry?.status !== "processing" ||
+			entry.claimed_by !== conn.connectionId ||
+			entry.relay_owned
+		)
+			return;
+		const chunk = plainShellOutput(data.chunk);
+		if (chunk) eventBus.emit("tool:output", { ...data, chunk });
+	}
+
 	const handleToolStarted = (data: EventMap["tool:started"]): void => {
 		broadcastToThread(data.thread_id, { type: "tool:started", ...data });
 	};
@@ -1968,6 +2023,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// The call left flight: free its admission slot and admit the next
 			// queued call on the connection that ran it (#315).
 			dispatchedEntryIds.delete(entryId);
+			conn.shellPreviewEntries?.delete(JSON.stringify([msg.thread_id, msg.call_id]));
 			queuedTraceCarriers.delete(entryId);
 			drainQueueForConnection(conn);
 			// A takeover waiting on this call can complete now (#759).
@@ -2172,6 +2228,12 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			} catch {
 				// Ignore errors from updating dispatch queue
 			}
+		}
+		if (db && isShellToolName(call.toolName)) {
+			conn.shellPreviewEntries ??= new Map();
+			const active = conn.shellPreviewEntries;
+			const key = JSON.stringify([call.threadId, call.callId]);
+			if (active.size < maxInflight || active.has(key)) active.set(key, call.entryId);
 		}
 		eventBus.emit("client_tool_call:dispatched", {
 			threadId: call.threadId,
@@ -2418,6 +2480,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					}
 				}
 				dispatchedEntryIds.delete(entry.message_id);
+				targetConnection?.shellPreviewEntries?.delete(JSON.stringify([threadId, payload.call_id]));
 				queuedTraceCarriers.delete(entry.message_id);
 
 				// Close the dispatch span with ERROR status. The reason is
@@ -2684,6 +2747,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("background:count", handleBackgroundCount);
 	eventBus.on("mcp:progress", handleMcpProgress);
 	eventBus.on("tool:started", handleToolStarted);
+	eventBus.on("tool:output", handleToolOutput);
 	eventBus.on("thread:updated", handleThreadUpdated);
 	eventBus.on("mcp:elicitation", handleMcpElicitation);
 	eventBus.on("llm:refusal", handleLlmRefusal);
@@ -2909,7 +2973,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			ws.send(
 				JSON.stringify({
 					type: SESSION_CAPABILITIES_FRAME,
-					capabilities: [SESSION_CAPABILITY_FROZEN_SESSION_PROMPT],
+					capabilities: [SESSION_CAPABILITY_FROZEN_SESSION_PROMPT, SESSION_CAPABILITY_TOOL_OUTPUT],
 				}),
 			);
 			// Daemon build identity (#344): a client that reconnects to a different
@@ -2976,6 +3040,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						handleToolResult(conn, message);
 						break;
 					}
+					case "tool:output": {
+						acceptClientToolOutput(conn, message);
+						break;
+					}
 					case "workspace:register": {
 						conn.workspaceName = message.name;
 						advertiseWorkspace(conn);
@@ -3034,6 +3102,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("background:count", handleBackgroundCount);
 			eventBus.off("mcp:progress", handleMcpProgress);
 			eventBus.off("tool:started", handleToolStarted);
+			eventBus.off("tool:output", handleToolOutput);
 			eventBus.off("thread:updated", handleThreadUpdated);
 			eventBus.off("mcp:elicitation", handleMcpElicitation);
 			eventBus.off("llm:refusal", handleLlmRefusal);

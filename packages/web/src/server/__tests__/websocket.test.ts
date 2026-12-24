@@ -400,7 +400,7 @@ describe("ClientConnection type and WS message schemas", () => {
 			const mockWs = new MockWebSocket();
 			handler.open(mockWs as unknown as ServerWebSocket<unknown>);
 			expect(mockWs.capabilityFrames).toEqual([
-				{ type: "session:capabilities", capabilities: ["frozen-session-prompt"] },
+				{ type: "session:capabilities", capabilities: ["frozen-session-prompt", "tool-output"] },
 			]);
 			expect(mockWs.messages).toEqual([]);
 		});

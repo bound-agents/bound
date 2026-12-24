@@ -127,3 +127,125 @@ export function parseShellOutput(text: string): ShellOutputDisplay {
 	if (silent) return { notes: "", guards: [], stdout: "", stderr: "", exitCode: Number(silent[1]) };
 	return { notes: "", guards: [], stdout: trimBlankEdges(text), stderr: "", exitCode: null };
 }
+
+export type ShellOutputStream = "stdout" | "stderr";
+
+export interface ToolOutputEvent {
+	thread_id: string;
+	call_id: string;
+	stream: ShellOutputStream;
+	chunk: string;
+}
+
+export const SHELL_TAIL_CHARS = 4000;
+export const SHELL_OUTPUT_INTERVAL_MS = 100;
+export const SHELL_OUTPUT_WS_BUFFER_LIMIT = 64 * 1024;
+export const SESSION_CAPABILITY_TOOL_OUTPUT = "tool-output";
+
+function tailStart(text: string, limit: number): number {
+	const start = Math.max(0, text.length - limit);
+	const first = text.charCodeAt(start);
+	return start > 0 && first >= 0xdc00 && first <= 0xdfff ? start + 1 : start;
+}
+
+/** Keep at most 4000 UTF-16 units and 12 lines (not counting the trailing newline). */
+export function appendShellTail(tail: string, chunk: string): string {
+	const start = tailStart(chunk, SHELL_TAIL_CHARS);
+	const text = start > 0 ? chunk.slice(start) : tail + chunk;
+	const floor = tailStart(text, SHELL_TAIL_CHARS);
+	let lines = 1;
+	for (let i = text.length - (text.endsWith("\n") ? 2 : 1); i >= floor; i--) {
+		if (text[i] === "\n" && ++lines > 12) return text.slice(i + 1);
+	}
+	return text.slice(floor);
+}
+
+/** Strip terminal commands before truncation. Parser state, not escape text, crosses reads. */
+function createTerminalFilter() {
+	let mode: "text" | "esc" | "esc-intermediate" | "csi" | "osc" | "string" | "st" = "text";
+	return (text: string): string => {
+		let clean = "";
+		for (let i = 0; i < text.length; i++) {
+			const c = text.charCodeAt(i);
+			if (mode === "osc" || mode === "string") {
+				if (c === 0x9c || (mode === "osc" && c === 7)) mode = "text";
+				else if (c === 27) mode = "st";
+				continue;
+			}
+			if (mode === "st") {
+				mode = c === 92 || c === 0x9c ? "text" : c === 27 ? "st" : "string";
+				continue;
+			}
+			if (c === 27) {
+				mode = "esc";
+				continue;
+			}
+			if (mode === "csi" || mode === "esc-intermediate") {
+				if (c >= (mode === "csi" ? 0x40 : 0x30) || c === 0x18 || c === 0x1a) mode = "text";
+				continue;
+			}
+			if (mode === "esc") {
+				if (c === 91) mode = "csi";
+				else if (c === 93) mode = "osc";
+				else if (c === 80 || c === 88 || c === 94 || c === 95) mode = "string";
+				else mode = c >= 0x20 && c <= 0x2f ? "esc-intermediate" : "text";
+				continue;
+			}
+			if (c === 0x9b) mode = "csi";
+			else if (c === 0x9d) mode = "osc";
+			else if (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) mode = "string";
+			else if (c === 9 || c === 10 || (c >= 32 && (c < 127 || c > 159))) clean += text[i];
+		}
+		return clean;
+	};
+}
+
+/** Defense at an inbound WS boundary: each frame must already be self-contained plain text. */
+export function plainShellOutput(text: string): string {
+	return createTerminalFilter()(text);
+}
+
+/** Lossy, bounded frame buffer; preserves observed pipe order for retained chunks. */
+export function createShellOutputBuffer(emit: (stream: ShellOutputStream, chunk: string) => void) {
+	const filters = { stdout: createTerminalFilter(), stderr: createTerminalFilter() };
+	const pending: Array<{ stream: ShellOutputStream; chunk: string }> = [];
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let closed = false;
+	const flush = () => {
+		clearTimeout(timer);
+		timer = undefined;
+		for (const { stream, chunk } of pending.splice(0)) {
+			try {
+				emit(stream, chunk);
+			} catch {
+				// A preview consumer cannot fail or hold up the command.
+			}
+		}
+	};
+	return {
+		write(stream: ShellOutputStream, text: string) {
+			if (closed) return;
+			// Limit temporary decoded/sanitized strings as well as retained text.
+			for (let offset = 0; offset < text.length;) {
+				let end = Math.min(offset + SHELL_TAIL_CHARS, text.length);
+				const next = text.charCodeAt(end);
+				if (next >= 0xdc00 && next <= 0xdfff) end++;
+				const clean = filters[stream](text.slice(offset, end));
+				offset = end;
+				if (!clean) continue;
+				const previous = pending.at(-1);
+				if (previous?.stream === stream) previous.chunk = appendShellTail(previous.chunk, clean);
+				else {
+					if (pending.length === 4) pending.shift();
+					pending.push({ stream, chunk: appendShellTail("", clean) });
+				}
+			}
+			if (pending.length && timer === undefined)
+				timer = setTimeout(flush, SHELL_OUTPUT_INTERVAL_MS);
+		},
+		close() {
+			closed = true;
+			flush();
+		},
+	};
+}

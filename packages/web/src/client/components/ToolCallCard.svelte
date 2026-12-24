@@ -370,6 +370,9 @@
 		{#if live?.progress}
 			<div class="live-progress">{live.progress}</div>
 		{/if}
+		{#if live?.tail}
+			<pre class="live-tail">{live.tail}</pre>
+		{/if}
 	{/snippet}
 
 	{#if totalCount > 0}
@@ -1061,6 +1064,14 @@
 		color: var(--accent);
 	}
 
+	.live-tail {
+		margin: 0.25rem 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		max-height: 14em;
+		overflow: auto;
+		font-size: 0.8em;
+	}
 	.live-progress {
 		padding: 2px 11px 6px;
 		font-family: var(--font-mono);

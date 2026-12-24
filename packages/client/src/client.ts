@@ -28,6 +28,12 @@ import {
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 	SESSION_WELCOME_FRAME,
 } from "@bound/shared";
+import {
+	SESSION_CAPABILITY_TOOL_OUTPUT,
+	SHELL_OUTPUT_WS_BUFFER_LIMIT,
+	SHELL_TAIL_CHARS,
+	type ToolOutputEvent,
+} from "@bound/shared/shell-output";
 import { counter, histogram } from "@bound/shared/telemetry-api";
 import { injectTraceContext } from "@bound/shared/trace-collector";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -898,6 +904,23 @@ export class BoundClient {
 				handler(data);
 			}
 		}
+	}
+
+	/** Best-effort preview for a call still owned by this socket. Never queues a retry. */
+	sendToolOutput(data: ToolOutputEvent): void {
+		const reply = this.toolReplies.get(JSON.stringify([data.thread_id, data.call_id]));
+		const ws = this.ws;
+		if (
+			!reply ||
+			reply.signal.aborted ||
+			!ws ||
+			ws.readyState !== WebSocket.OPEN ||
+			ws.bufferedAmount >= SHELL_OUTPUT_WS_BUFFER_LIMIT ||
+			data.chunk.length > SHELL_TAIL_CHARS ||
+			!this.daemonCapabilities.has(SESSION_CAPABILITY_TOOL_OUTPUT)
+		)
+			return;
+		this.sendWsMessage({ type: "tool:output", ...data });
 	}
 
 	private sendWsMessage(msg: Record<string, unknown>): boolean {

@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 import {
 	applyLiveMcpProgress,
+	applyLiveToolOutput,
 	EMPTY_LIVE_TOOLS,
 	settleLiveTools,
 	startLiveTools,
@@ -88,6 +89,17 @@ describe("ToolCallCard live running calls (#628)", () => {
 		expect(target.querySelector(".tg-running")).toBeNull();
 		await dom.fire(target.querySelector(".tg-header") as Element, "click");
 		expect(target.querySelector('[data-tool-use-id="sh"] .tr-done')).not.toBeNull();
+	});
+
+	it("renders only the bounded live tail for the running shell", async () => {
+		let live = startLiveTools(EMPTY_LIVE_TOOLS, [{ id: "sh", name: "boundless_bash" }], Date.now());
+		live = applyLiveToolOutput(live, "sh", "x".repeat(5000));
+		expect(live.get("sh")?.tail).toHaveLength(4000);
+		live = applyLiveToolOutput(live, "sh", `\n${"row\n".repeat(11)}<img>`);
+		const { target } = await mountCard({ messages, liveTools: live });
+		expect(target.querySelector(".live-tail")?.textContent).toBe(`${"row\n".repeat(11)}<img>`);
+		expect(target.querySelector(".live-tail img")).toBeNull();
+		expect(applyLiveToolOutput(settleLiveTools(live, ["sh"]), "sh", "late").size).toBe(0);
 	});
 
 	it("renders the running row inside the expanded group", async () => {

@@ -74,6 +74,7 @@ import {
 	inlineMediaReplyMarker,
 	parseJsonSafe,
 } from "@bound/shared";
+import { createShellOutputBuffer } from "@bound/shared/shell-output";
 import type { Context, Span } from "@opentelemetry/api";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
@@ -4436,6 +4437,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		timeoutArg: unknown,
 		cwdArg?: unknown,
 		externalSignal?: AbortSignal,
+		previewCallId?: string,
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 		const exec = this.sandbox.exec;
 		if (!exec) {
@@ -4452,15 +4454,29 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// Only caller cancellation flows through the signal. The executor owns the
 		// command deadline so boot, queueing, and guest setup cannot spend it.
 		const signal = externalSignal ?? this.config.abortSignal;
+		const preview =
+			previewCallId &&
+			createShellOutputBuffer((stream, chunk) => {
+				if (signal?.aborted) return;
+				this.ctx.eventBus.emit("tool:output", {
+					thread_id: this.config.threadId,
+					call_id: previewCallId,
+					stream,
+					chunk,
+				});
+			});
 		try {
 			return await exec(command, {
 				timeout: timeoutMs,
 				...(signal && { signal }),
 				...(cwd && { cwd }),
+				...(preview && { onOutput: preview.write }),
 			});
 		} catch (err) {
 			if (signal?.aborted) return { stdout: "", stderr: "Command cancelled", exitCode: 130 };
 			throw err;
+		} finally {
+			if (preview) preview.close();
 		}
 	}
 
@@ -4762,6 +4778,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							command,
 							toolCall.input.timeout,
 							toolCall.input.cwd,
+							undefined,
+							toolCall.name === "bms_bash" ? toolCall.id : undefined,
 						);
 						if (isRelayRequest(sandboxResult)) {
 							toolSpan.addEvent("bound.tool.dispatch.outcome", { "tool.outcome": "relayed" });

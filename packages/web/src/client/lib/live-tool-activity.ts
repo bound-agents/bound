@@ -9,9 +9,9 @@
  * one component carries the call from start to finish and nothing renders
  * twice.
  *
- * Progress arrives as `mcp:progress` messages for MCP calls. Shell tools show
- * elapsed time only: no server path streams their stdout yet.
+ * Progress arrives as `mcp:progress`; shell previews arrive as `tool:output`.
  */
+import { appendShellTail, isShellDisplayToolName } from "@bound/shared/shell-output";
 
 interface LiveToolActivity {
 	id: string;
@@ -20,6 +20,7 @@ interface LiveToolActivity {
 	startedAt: number;
 	/** Latest MCP progress line (`3/10 · indexing`), when any. */
 	progress: string | null;
+	tail?: string;
 }
 
 export type LiveToolState = ReadonlyMap<string, LiveToolActivity>;
@@ -80,6 +81,18 @@ export function applyLiveMcpProgress(
 	if (!line) return state;
 	const next = new Map(state);
 	next.set(target.id, { ...target, progress: line });
+	return next;
+}
+
+export function applyLiveToolOutput(
+	state: LiveToolState,
+	callId: string,
+	chunk: string,
+): LiveToolState {
+	const entry = state.get(callId);
+	if (!entry || !isShellDisplayToolName(entry.name) || !chunk) return state;
+	const next = new Map(state);
+	next.set(callId, { ...entry, tail: appendShellTail(entry.tail ?? "", chunk) });
 	return next;
 }
 

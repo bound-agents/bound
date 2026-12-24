@@ -125,7 +125,7 @@ External services deliver webhooks to **`POST /webhook/:name` on the sync listen
 ### Connection Lifecycle and Liveness Reapers
 
 - **`open(ws)`:** Allocates a `ClientConnection` (`connectionId = crypto.randomUUID()`) with empty `subscriptions` and `clientTools` sets and immediately sends two flat handshake frames:
-  - `{ "type": "session:capabilities", "capabilities": ["frozen-session-prompt"] }`
+  - `{ "type": "session:capabilities", "capabilities": ["frozen-session-prompt", "tool-output"] }`
   - `{ "type": "session:welcome", "version": "<semver>", "commit_hash": "<sha>" }`
 - **`message(ws, raw)`:** Ignores non-string frames, updates `conn.lastSeenAt = Date.now()`, parses JSON, and validates against the `wsClientMessageSchema` discriminated union on `type`. Invalid JSON returns `{ "type": "error", "code": "invalid_json", "message": "Invalid JSON" }`; schema failures return `{ "type": "error", "code": "invalid_message", "message": "<zod details>" }`.
 - **`close(ws)` (`closeConnection`):** Idempotently expires all `pending` and `processing` `client_tool_call` dispatch rows claimed by `conn.connectionId` (`expireClientToolCallsForConnection`), synthesizes error `tool_result` rows (`session_reset`), calls `enqueueToolResult`, and emits `message:created` so waiting turns resume cleanly instead of wedging on an unanswered tool barrier. Also soft-deletes all `client_sessions` rows for the connection and withdraws any workspace advertisement.
@@ -176,7 +176,7 @@ Frames are pushed only to sockets with `readyState === 1` (`WebSocket.OPEN`). Wi
 
 | Frame `type` | Wire shape | Scope | Source & payload summary |
 |---|---|---|---|
-| `session:capabilities` | Flat | Connection (`open`) | `{ capabilities: ["frozen-session-prompt"] }`. |
+| `session:capabilities` | Flat | Connection (`open`) | `{ capabilities: ["frozen-session-prompt", "tool-output"] }`. |
 | `session:welcome` | Flat | Connection (`open`) | `{ version, commit_hash }` from `getBuildInfo()`. |
 | `session:evicted` | Flat | Evicted connection | `{ thread_id, reason: "superseded_by_new_tool_session" }`. |
 | `pong` | Flat | Connection | Reply to client `ping`. |
@@ -191,6 +191,7 @@ Frames are pushed only to sockets with `readyState === 1` (`WebSocket.OPEN`). Wi
 | `background:count` | Flat | Thread subscribers | `{ thread_id, count }` server-recomputed in-flight background tool count; also seeded on `thread:subscribe`. |
 | `mcp:progress` | Flat | Thread subscribers | `{ thread_id, server, tool, progress, total?, message? }` forwarded from MCP `notifications/progress`. |
 | `tool:started` | Flat | Thread subscribers | `{ thread_id, call_id, tool, args }` emitted immediately before a foreground daemon-side registry tool runs. |
+| `tool:output` | Flat | Thread subscribers | `{ thread_id, call_id, stream, chunk }`: best-effort shell preview. No replay, persistence, or parent-thread fanout. |
 | `llm:refusal` / `llm:fallback` | `{ type, data }` | Thread subscribers | Classified provider refusal and refusal-fallback substitution outcome. |
 | `llm:rate_limit_parked` / `llm:rate_limit_park_cleared` | `{ type, data }` | Thread subscribers | Single-route usage-limit park (`resets_at`, `resume_at`, `resume_task_id`) and its resolution (`resumed \| superseded \| cancelled`). |
 | `tool:call` / `tool:cancel` | Flat | Claiming connection | Client tool invocation (`{ call_id, thread_id, tool_name, arguments, trace_context? }`) and cancellation (`{ call_id, thread_id, reason }`). |
@@ -199,6 +200,8 @@ Frames are pushed only to sockets with `readyState === 1` (`WebSocket.OPEN`). Wi
 | `file:updated` | `{ type, data }` | All connections | `{ path, operation: "created" \| "modified" \| "deleted" }` on post-commit `file:changed`. |
 | `mcp_challenges:updated` | `{ type, data }` | All connections | `{}` whenever `change_log` records a write to `mcp_auth_challenges`. |
 | `mcp_elicitations:updated` | `{ type, data }` | All connections | `{ kind: "created", elicitation }` or `{ kind: "resolved", id, action }`. |
+
+Shell preview frames are dropped rather than queued for backpressured sockets. A TUI shell client sends stdout only after the daemon advertises `tool-output`. The daemon rate-limits ingress and accepts frames only from the connection that owns the active local shell dispatch. Cross-daemon `client_tool` / `client_result` does not carry preview frames. The final `tool_result` is the record on every path.
 
 ---
 

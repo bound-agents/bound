@@ -33,6 +33,7 @@
 	import { fmtHhmm, formatRelativeTime } from "../lib/format-time";
 	import {
 		applyLiveMcpProgress,
+		applyLiveToolOutput,
 		EMPTY_LIVE_TOOLS,
 		type LiveToolState,
 		type McpProgressUpdate,
@@ -158,6 +159,11 @@
 		const update = data as McpProgressUpdate & { thread_id?: string };
 		if (!update || update.thread_id !== threadId) return;
 		liveTools = applyLiveMcpProgress(liveTools, update);
+	}
+
+	function handleToolOutput(data: import("@bound/shared/shell-output").ToolOutputEvent): void {
+		if (data?.thread_id !== threadId || typeof data.chunk !== "string") return;
+		liveTools = applyLiveToolOutput(liveTools, data.call_id, data.chunk);
 	}
 
 	// --- Transcript search (#631) ---
@@ -602,6 +608,7 @@
 		client.on("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.on("stream:chunk", handleStreamChunk);
 		client.on("mcp:progress", handleMcpProgress);
+		client.on("tool:output", handleToolOutput);
 		window.addEventListener("keydown", onWindowKeydown);
 		client.on("error", handleServerError);
 		connectWebSocket();
@@ -652,6 +659,7 @@
 		client.off("llm:rate_limit_park_cleared", onRateLimitParkCleared);
 		client.off("stream:chunk", handleStreamChunk);
 		client.off("mcp:progress", handleMcpProgress);
+		client.off("tool:output", handleToolOutput);
 		if (typeof window !== "undefined") window.removeEventListener("keydown", onWindowKeydown);
 		client.off("error", handleServerError);
 	});

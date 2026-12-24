@@ -127,6 +127,8 @@ Every `bms_bash` command runs inside `unkernel` — a Linux kernel compiled to W
 | **Watchdog & abort** | `timeoutMs` (default 60 s; `bms_bash` tool default 300 s) runs on the host thread and calls `stop()` to terminate the worker thread (`timedOut: true`, exit `124`), killing even a kernel livelock (`pithings/unkernel#6`). `AbortSignal` tears down the VM identically (`aborted: true`, exit `130`) |
 | **Stream caps** | Guest stdout/stderr capped at `maxOutputBytes` (default 8 MiB each; kills the guest process on overflow). Bridged host commands cap piped stdin at `maxStdinBytes` (default 1 MiB, exit `1` on overflow) and truncate stdout/stderr at `maxOutputBytes` (8 MiB) |
 
+Foreground `bms_bash` observes both guest pipes. The executor decodes each pipe incrementally and still enforces the same final-output cap. The agent strips terminal controls and batches bounded preview chunks before publishing `tool:output`. Neither callbacks nor preview frames alter the final stdout or stderr.
+
 #### MCP host commands
 
 **Source:** `packages/sandbox/src/unkernel/host-commands.ts`

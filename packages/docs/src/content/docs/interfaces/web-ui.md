@@ -46,6 +46,8 @@ The composer accepts multiple attachments, including images pasted from the clip
 
 If you try to send while the connection is down, the composer keeps your draft and attachments. Send again when the connection returns; the draft does not send automatically.
 
+Running `bms_bash` cards can show recent stdout and stderr. Shell calls served by a Boundless terminal attached to the same daemon can also show recent stdout. The preview can skip output and disappears when the final result arrives. For shell calls relayed across daemons, look for the final result instead.
+
 When an MCP server requests structured input or an out-of-band URL action during a tool call, an elicitation card appears inline in the thread so an operator can submit, decline, or cancel the request.
 
 Expand a `query` tool call to see its stored results. Each cell shows its type, so text such as `007`, numbers, `NULL`, and empty strings (`""`) stay distinct. Multiline values keep their line breaks and tabs. If a result was cut short or its types cannot be recovered, the table shows a notice. For results saved to a file, select **Inspect output** to open the same view without running the query again.

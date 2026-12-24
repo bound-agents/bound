@@ -197,6 +197,7 @@ export interface EventMap {
 	 * (#655). Ephemeral: forwarded to the thread's live subscribers so clients
 	 * can show a running card before any result exists; never persisted.
 	 */
+	"tool:output": import("./shell-output.js").ToolOutputEvent;
 	"tool:started": {
 		thread_id: string;
 		call_id: string;

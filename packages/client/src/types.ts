@@ -994,6 +994,7 @@ export interface BoundClientEvents {
 		message?: string;
 	}) => void;
 	/** A daemon-side tool call started on a thread (#655); clears when its tool_result lands. */
+	"tool:output": (data: import("@bound/shared/shell-output").ToolOutputEvent) => void;
 	"tool:started": (data: {
 		thread_id: string;
 		call_id: string;

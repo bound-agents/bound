@@ -1011,6 +1011,31 @@ describe.skipIf(!hostSupported)("unkernel executor (live guest)", () => {
 		expect(rows.find((r) => r.path === "/home/user/out.txt")?.content).toBe("guest\n");
 	}, 60_000);
 
+	test("streams UTF-8 from both pipes before completion, without changing the result", async () => {
+		const executor = createUnkernelExecutor({
+			clusterFs: createClusterFs({ hostName: "t", syncEnabled: false }),
+		});
+		await withExecutor(executor, async () => {
+			const output = { stdout: "", stderr: "" };
+			const first = Promise.withResolvers<void>();
+			let completed = false;
+			const run = executor
+				.exec("printf '\\360\\237'; sleep 1; printf '\\224\\245'; printf 'err' >&2", {
+					onOutput(stream, chunk) {
+						output[stream] += chunk;
+						first.resolve();
+					},
+				})
+				.finally(() => {
+					completed = true;
+				});
+			await Promise.race([first.promise, run]);
+			expect(completed).toBe(false);
+			expect(await run).toMatchObject({ stdout: "🔥", stderr: "err", exitCode: 0 });
+			expect(output).toEqual({ stdout: "🔥", stderr: "err" });
+		});
+	}, 60_000);
+
 	test("consecutive commands reuse one warm VM and see host writes made between them", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		await fs.writeFile("/home/user/note.txt", "one\n");

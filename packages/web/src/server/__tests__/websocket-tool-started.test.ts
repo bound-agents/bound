@@ -38,3 +38,34 @@ it("forwards a flat tool:started frame only to subscribers of the invoking threa
 		handler.cleanup();
 	}
 });
+
+it("sends ephemeral output only to subscribed sockets without backpressure", () => {
+	const eventBus = new TypedEventEmitter();
+	const handler = createWebSocketHandler({ eventBus });
+	function connect(threadId: string, buffered: number) {
+		const output: unknown[] = [];
+		const ws = {
+			readyState: 1,
+			getBufferedAmount: () => buffered,
+			send(raw: string) {
+				const frame = JSON.parse(raw);
+				if (frame.type === "tool:output") output.push(frame);
+			},
+		} as unknown as ServerWebSocket<unknown>;
+		handler.open(ws);
+		handler.message(ws, JSON.stringify({ type: "thread:subscribe", thread_id: threadId }));
+		return output;
+	}
+	try {
+		const live = connect("one", 0);
+		const slow = connect("one", 128 * 1024);
+		const other = connect("two", 0);
+		const data = { thread_id: "one", call_id: "id", stream: "stdout" as const, chunk: "hello" };
+		eventBus.emit("tool:output", data);
+		expect(live).toEqual([{ type: "tool:output", ...data }]);
+		expect(slow).toEqual([]);
+		expect(other).toEqual([]);
+	} finally {
+		handler.cleanup();
+	}
+});

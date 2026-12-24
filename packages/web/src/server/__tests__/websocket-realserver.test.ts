@@ -1011,6 +1011,56 @@ describe("websocket real-server protocol", () => {
 		expect(claimed?.status).toBe("processing");
 	});
 
+	it("accepts preview frames only from the active local shell owner and never persists them", async () => {
+		const thread = "shell-preview";
+		const toolName = "boundless_shell";
+		const callId = "shell-call";
+		seedThread(srv.db, thread);
+		const owner = await connect();
+		const watcher = await connect();
+		owner.send({
+			type: "session:configure",
+			tools: [
+				{ type: "function", function: { name: toolName, description: "Shell", parameters: {} } },
+			],
+		});
+		await owner.subscribe(thread);
+		await watcher.subscribe(thread);
+		const entryId = enqueueClientToolCall(
+			srv.db,
+			thread,
+			{ call_id: callId, tool_name: toolName, arguments: {} },
+			"placeholder",
+		);
+		srv.eventBus.emit("client_tool_call:created", {
+			threadId: thread,
+			callId,
+			entryId,
+			toolName,
+			arguments: {},
+		});
+		await owner.waitFor((f) => f.type === "tool:call", "shell dispatch");
+		const preview = { type: "tool:output", thread_id: thread, call_id: callId, stream: "stdout" };
+		watcher.send({ ...preview, chunk: "unowned" });
+		watcher.send({ type: "ping" });
+		await watcher.waitFor((f) => f.type === "pong", "watcher ping barrier");
+		expect(watcher.frames.filter((f) => f.type === "tool:output")).toEqual([]);
+		owner.send({ ...preview, chunk: "\x1b[31mhello\x1b[0m" });
+		owner.send({ ...preview, chunk: "burst" });
+		const output = await watcher.waitFor((f) => f.type === "tool:output", "live shell preview");
+		expect(output).toEqual({ ...preview, chunk: "hello" });
+		expect(
+			srv.db.query("SELECT count(*) AS total FROM messages WHERE thread_id = ?").get(thread),
+		).toEqual({ total: 0 });
+		owner.send({ type: "tool:result", thread_id: thread, call_id: callId, content: "record" });
+		await watcher.waitFor((f) => f.type === "message:created", "final result");
+		await Bun.sleep(60);
+		owner.send({ ...preview, chunk: "late" });
+		owner.send({ type: "ping" });
+		await owner.waitFor((f) => f.type === "pong", "owner ping barrier");
+		expect(watcher.frames.filter((f) => f.type === "tool:output")).toEqual([output]);
+	});
+
 	it("synthesizes an error tool_result and resumes the loop when a connection holding an in-flight tool disconnects", async () => {
 		seedThread(srv.db, "thread-disc");
 		const c = await connect();

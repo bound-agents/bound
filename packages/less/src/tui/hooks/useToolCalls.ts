@@ -1,5 +1,10 @@
 import type { BoundClient, ToolCallRequest, ToolCallResult, ToolCancelEvent } from "@bound/client";
 import type { Message } from "@bound/shared";
+import {
+	appendShellTail,
+	createShellOutputBuffer,
+	type ToolOutputEvent,
+} from "@bound/shared/shell-output";
 import { useEffect, useRef, useState } from "react";
 import { type BashEventLogger, bashToolWithStreaming } from "../../tools/bash";
 import type { SandboxResolver } from "../../tools/sandbox-override";
@@ -140,10 +145,26 @@ export function useToolCalls(
 				dropDaemonEntries(prev, (_id, t) => t.threadId === data.thread_id),
 			);
 		};
+		const onOutput = (event: ToolOutputEvent) => {
+			if (!event || typeof event.chunk !== "string") return;
+			setInFlightTools((prev) => {
+				const tool = prev.get(event.call_id);
+				if (!tool?.daemonOwned || tool.threadId !== event.thread_id) return prev;
+				const next = new Map(prev);
+				next.set(event.call_id, {
+					...tool,
+					stdout: appendShellTail(tool.stdout ?? "", event.chunk),
+					stdoutSeq: (tool.stdoutSeq ?? 0) + 1,
+				});
+				return next;
+			});
+		};
+		client.on("tool:output", onOutput);
 		client.on("tool:started", onStarted);
 		client.on("message:created", onMessage);
 		client.on("thread:status", onStatus);
 		return () => {
+			client.off("tool:output", onOutput);
 			client.off("tool:started", onStarted);
 			client.off("message:created", onMessage);
 			client.off("thread:status", onStatus);
@@ -183,6 +204,12 @@ export function useToolCalls(
 				return updated;
 			});
 
+			const preview =
+				toolName === shell.toolName &&
+				createShellOutputBuffer((stream, chunk) => {
+					if (!executionSignal.aborted)
+						client.sendToolOutput({ thread_id: call.thread_id, call_id: callId, stream, chunk });
+				});
 			try {
 				// Get handler for this tool
 				const handler = handlers.get(toolName);
@@ -221,6 +248,7 @@ export function useToolCalls(
 					? await bashToolWithStreaming(args, executionSignal, cwd, {
 							onStdoutChunk: (chunk: string) => {
 								stdoutCoalescerRef.current?.append(callId, chunk);
+								if (preview) preview.write("stdout", chunk);
 							},
 							hostname,
 							shell,
@@ -265,6 +293,7 @@ export function useToolCalls(
 					is_error: true,
 				};
 			} finally {
+				if (preview) preview.close();
 				// Remove from in-flight
 				if (controllersRef.current.get(key) === controller) controllersRef.current.delete(key);
 				stdoutCoalescerRef.current?.drop(callId);

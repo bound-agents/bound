@@ -211,7 +211,7 @@ describe("bms_bash timeout dispatch", () => {
 		});
 		await loop.run();
 
-		expect(optsSeen).toEqual({ signal: controller.signal, timeout: 300_000 });
+		expect(optsSeen).toMatchObject({ signal: controller.signal, timeout: 300_000 });
 	});
 
 	it("forwards the cwd arg into exec opts so the executor scopes the run dir", async () => {

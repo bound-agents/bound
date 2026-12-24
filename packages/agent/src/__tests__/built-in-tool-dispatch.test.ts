@@ -264,6 +264,59 @@ describe("built-in tool dispatch in MainAgentLoop", () => {
 		]);
 	});
 
+	it("publishes bms_bash output before the result and drops late callbacks", async () => {
+		const eventBus = new TypedEventEmitter();
+		const ctx = { ...makeCtx(), eventBus };
+		const output: unknown[] = [];
+		const finished = Promise.withResolvers<void>();
+		const published = Promise.withResolvers<void>();
+		eventBus.on("tool:output", (event) => {
+			output.push(event);
+			published.resolve();
+		});
+		let late: (() => void) | undefined;
+		const exec = async (_command: string, options?: Record<string, unknown>) => {
+			const write = options?.onOutput as (stream: "stdout", chunk: string) => void;
+			write("stdout", "preview-");
+			write("stdout", "only");
+			late = () => write("stdout", "late");
+			await finished.promise;
+			return { stdout: "final-record", stderr: "", exitCode: 0 };
+		};
+		const backend = new MockLLMBackend();
+		const toolDefinition = {
+			type: "function" as const,
+			function: { name: "bms_bash", description: "shell", parameters: {} },
+		};
+		backend.setToolThenTextResponse("shell-call", "bms_bash", { command: "pwd" }, "Done.");
+		const loop = new MainAgentLoop(ctx, { exec }, createMockRouter(backend), {
+			threadId,
+			userId: "test-user",
+			tools: [toolDefinition],
+			toolRegistry: new Map([["bms_bash", { kind: "sandbox", toolDefinition }]]),
+		});
+		const run = loop.run();
+		try {
+			await Promise.race([published.promise, run]);
+			expect(output).toEqual([
+				{ thread_id: threadId, call_id: "shell-call", stream: "stdout", chunk: "preview-only" },
+			]);
+		} finally {
+			finished.resolve();
+			await run;
+		}
+		late?.();
+		await Bun.sleep(110);
+		expect(output).toHaveLength(1);
+		const result = db
+			.query<{ content: string }, [string]>(
+				"SELECT content FROM messages WHERE tool_name = ? AND role = 'tool_result'",
+			)
+			.get("shell-call");
+		expect(result?.content).toContain("final-record");
+		expect(result?.content).not.toContain("preview-only");
+	});
+
 	it("reports monotonic wall time for a slow query even when Date.now does not advance", async () => {
 		const ctx = makeCtx();
 		const query = createQueryTool(ctx);

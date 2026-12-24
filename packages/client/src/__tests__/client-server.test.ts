@@ -939,6 +939,40 @@ describe("BoundClient WebSocket message handling", () => {
 		expect(result).toMatchObject({ type: "tool:result", call_id: "c-1", output: "done" });
 	});
 
+	it("sends previews only after capability advertisement and only while the call is active", async () => {
+		await client.connect();
+		const finish = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const data = { thread_id: "t-1", call_id: "c-1", stream: "stdout" as const, chunk: "live" };
+		client.onToolCall(async () => {
+			client.sendToolOutput({ ...data, chunk: "legacy" });
+			started.resolve();
+			await finish.promise;
+			return { thread_id: data.thread_id, call_id: data.call_id, content: "final" };
+		});
+		client.handleWsMessage(
+			JSON.stringify({
+				type: "tool:call",
+				call_id: data.call_id,
+				thread_id: data.thread_id,
+				tool_name: "boundless_shell",
+				arguments: {},
+			}),
+		);
+		await started.promise;
+		client.handleWsMessage(
+			JSON.stringify({ type: "session:capabilities", capabilities: ["tool-output"] }),
+		);
+		client.sendToolOutput(data);
+		finish.resolve();
+		await waitFor(() => fake.wsFrames.some((f) => f.type === "tool:result"));
+		client.sendToolOutput({ ...data, chunk: "late" });
+		await Bun.sleep(20);
+		expect(fake.wsFrames.filter((f) => f.type === "tool:output")).toEqual([
+			{ type: "tool:output", ...data },
+		]);
+	});
+
 	it("emits tool:cancel to listeners with callId/threadId/reason", async () => {
 		await client.connect();
 		await waitFor(() => fake.sockets.size === 1);

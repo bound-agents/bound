@@ -314,6 +314,11 @@ export function createAgentLoopFactory(
 					...(cwd ? { cwd } : {}),
 					...(signal ? { signal } : {}),
 					...(timeoutMs ? { timeoutMs } : {}),
+					...(typeof opts?.onOutput === "function" && {
+						onOutput: opts.onOutput as NonNullable<
+							import("@bound/sandbox").UnkernelExecOptions["onOutput"]
+						>,
+					}),
 				})
 				.then(
 					(r) =>
