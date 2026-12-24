@@ -344,10 +344,39 @@ You can expand a hub-only rollout to the rest of the cluster at the same version
 an already-upgraded hub. Use `boundctl rollout status` to see which host each pending host is
 waiting on; see [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
 The web UI offers the same controls under **Network > Rollout**, backed by `POST /api/rollout` (set a target),
-`POST /api/rollout/resume`, and `POST /api/rollout/clear`. Scripts calling these endpoints
-directly must send the `x-bound-rollout-control: 1` header and, with a body,
+`POST /api/rollout/resume`, and `POST /api/rollout/clear`. These endpoints and
+`PUT /api/rollout/dev-mode` accept only connections from the host itself (a loopback peer), as
+`/api/daemon` does. For a web server running directly on the host, open the web UI on `localhost`
+to change the rollout. Docker port forwarding is not loopback from the container's point of view;
+run `boundctl rollout` [inside the container](/bound/operations/run-in-container/#run-boundctl) instead.
+Scripts calling these endpoints directly must send the `x-bound-rollout-control: 1` header and, with a body,
 `content-type: application/json`; requests without them are refused, so a page on another site
 cannot change the rollout through your browser.
+
+### What a host will install
+
+A rollout target replicates to every host, but each host decides for itself whether to install it,
+before it downloads or runs anything:
+
+- With no extra configuration, a host accepts only the official `bound-agents/bound` GitHub release
+  for the target's version. A plain `boundctl rollout set v0.0.280` needs nothing more.
+- A target that points at a fork (`--repo`), a mirror (`--artifact-url-template`,
+  `--sha256sums-url`), or a signature location must fall under a `service.rollout.trusted_url_prefixes`
+  entry on that host.
+- A target that names a signing key is accepted only by hosts whose `service.rollout.signing_public_key`
+  is that key. A host with a key configured verifies every rollout against it, whatever the target says,
+  and looks for `SHA256SUMS.sig` beside `SHA256SUMS` when the target names no signature.
+- A target older than the running version is refused unless `service.rollout.allow_downgrade` is set.
+- Downloads may not be redirected off `https`. `SHA256SUMS` and its signature may be redirected only
+  within the same origin, or from `github.com` to GitHub's release asset CDN.
+
+For a GitHub fork, trust `https://github.com/OWNER/REPO/releases/download/` rather than the whole
+repository. A broader prefix can also admit raw content from that fork. Setting `service.auto_rollout.repo`
+does not grant trust: if the hub does not trust the release, it logs a refusal and does not set an
+automatic target. For a cluster rollout, each participating spoke must opt in on its own.
+
+A host that refuses an existing target halts the rollout and reports why. See the
+[configuration reference](/bound/reference/configuration/#servicejs--servicejson).
 
 ### Cluster dev-mode
 
@@ -378,7 +407,8 @@ shows no target.
 
 A hub in a container cannot swap its image from inside. Set `BOUND_ROLLOUT_HOOK` in the daemon's
 environment to a shell command (`/bin/sh -c`; `cmd /c` on Windows), and the reconciler runs it
-instead of `bound service upgrade`. The hook receives the target in its environment:
+instead of `bound service upgrade`. The hook runs only after the target passes the host's trust
+check, and receives the target in its environment:
 
 | Variable | Value |
 | --- | --- |
@@ -386,8 +416,8 @@ instead of `bound service upgrade`. The hook receives the target in its environm
 | `BOUND_ROLLOUT_TAG` | `v0.0.280` |
 | `BOUND_ROLLOUT_ARTIFACT_URL_TEMPLATE` | The target's per-asset URL template |
 | `BOUND_ROLLOUT_SHA256SUMS_URL` | The target's `SHA256SUMS` URL |
-| `BOUND_ROLLOUT_SHA256SUMS_SIG_URL` | The signature URL, or empty |
-| `BOUND_ROLLOUT_SIGNING_PUBLIC_KEY` | The ML-DSA-87 key, or empty |
+| `BOUND_ROLLOUT_SHA256SUMS_SIG_URL` | The signature URL the host requires, or empty |
+| `BOUND_ROLLOUT_SIGNING_PUBLIC_KEY` | This host's `service.rollout.signing_public_key`, or empty |
 | `BOUND_ROLLOUT_OUTCOME_FILE` | Where the hook must write its outcome for the next daemon |
 
 Hook exit and outcome rules:

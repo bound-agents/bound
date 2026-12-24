@@ -1023,6 +1023,10 @@ async function bootNode(
 		const rolloutDataDir = resolveDataDir(rolloutConfigDir);
 		const outcomeFile = rollout.rolloutOutcomePath(rolloutDataDir);
 		const localVersion = getBuildInfo().version;
+		const getRolloutTrust = () => {
+			const service = appContext.optionalConfig.service;
+			return service?.ok ? service.value.rollout : undefined;
+		};
 		const rolloutHandle = rollout.startRolloutReconciler(
 			{
 				db: appContext.db,
@@ -1038,6 +1042,8 @@ async function bootNode(
 					main: Bun.main,
 					env: process.env,
 					platform: process.platform,
+					localVersion,
+					getTrust: getRolloutTrust,
 				}),
 				readOutcome: () =>
 					rollout.readOutcomeFile(outcomeFile, (message, meta) =>
@@ -1068,6 +1074,7 @@ async function bootNode(
 				siteId: appContext.siteId,
 				localVersion,
 				config: autoRollout,
+				getTrust: getRolloutTrust,
 				now: () => new Date(),
 				log: (message, meta) => appContext.logger.info(message, meta),
 			});

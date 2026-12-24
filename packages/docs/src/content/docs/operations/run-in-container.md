@@ -141,6 +141,11 @@ docker compose -f /srv/bound/compose.yml exec bound boundctl sync-status
 docker compose -f /srv/bound/compose.yml exec bound boundctl config reload all
 ```
 
+With a Docker-published web port, Bound sees the connection as coming from a non-loopback peer,
+even if the host port is bound to `127.0.0.1`. The web UI can show rollout status, but changes
+return HTTP `403`. From the Compose project directory, run `docker compose exec bound boundctl rollout ...`
+to manage the rollout inside the container. See [`boundctl rollout`](/bound/operations/cli/#roll-out-a-release-across-the-cluster).
+
 ### Signals and configuration reload
 
 - **Graceful shutdown:** `docker compose stop` sends `SIGTERM`. Bound flushes state, closes listeners, and exits `0`. `stop_grace_period: 30s` gives active operations time to finish before Docker sends `SIGKILL`.
@@ -174,7 +179,7 @@ bound.example.com {
 
 ## Automated cluster rollouts with `BOUND_ROLLOUT_HOOK`
 
-A containerized node cannot replace its own binary during a `boundctl rollout set <version>` upgrade. Instead, set `BOUND_ROLLOUT_HOOK` so Bound delegates container recreation to a helper process that outlives the container. See [Hosts that cannot replace their own binary](/bound/operations/run-as-service/#hosts-that-cannot-replace-their-own-binary) for the full environment-variable and outcome-file contract.
+A containerized node cannot replace its own binary during a `boundctl rollout set <version>` upgrade. Instead, set `BOUND_ROLLOUT_HOOK` so Bound delegates container recreation to a helper process that outlives the container. The hook runs only after the target passes the host's [rollout trust check](/bound/operations/run-as-service/#what-a-host-will-install). See [Hosts that cannot replace their own binary](/bound/operations/run-as-service/#hosts-that-cannot-replace-their-own-binary) for the hook's environment variables and outcome file.
 
 The official `ghcr.io/bound-agents/bound` image ships minimal runtime dependencies (`ca-certificates` and `libstdc++6`) to keep image size and attack surface small. Because `BOUND_ROLLOUT_HOOK` invokes `docker run` from inside the container, build a derived image that adds the `docker` CLI binary.
 

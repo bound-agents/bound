@@ -672,6 +672,74 @@ describe("runServiceUpgrade release verification", () => {
 		expect(stagedFiles()).toEqual([]);
 		expect(read(execPath)).toBe("old-bound");
 	});
+
+	it("refuses a SHA256SUMS download redirected to another origin", async () => {
+		const inner = fakeFetch();
+		const redirecting: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			const response = await inner(url, init);
+			if (url.endsWith("/SHA256SUMS")) {
+				Object.defineProperty(response, "url", { value: "https://evil.test/SHA256SUMS" });
+			}
+			return response;
+		};
+		const code = await runServiceUpgrade(
+			args({
+				version: TAG.slice(1),
+				source: {
+					artifactUrlTemplate: "https://mirror.test/{tag}/{asset}",
+					sha256sumsUrl: `https://mirror.test/${TAG}/SHA256SUMS`,
+				},
+			}),
+			deps({ fetch: redirecting }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("redirected to https://evil.test/SHA256SUMS");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+	});
+
+	it("refuses a binary download redirected from HTTPS to HTTP", async () => {
+		const assetUrl = `https://dl.test/${TAG}/bound-${TARGET}`;
+		const finalUrl = assetUrl.replace("https:", "http:");
+		const inner = fakeFetch();
+		const fetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			const response = await inner(url, init);
+			if (url === assetUrl) Object.defineProperty(response, "url", { value: finalUrl });
+			return response;
+		};
+
+		expect(await runServiceUpgrade(args(), deps({ fetch }))).toBe(1);
+		expect(errors.join("\n")).toContain(`downloading bound-${TARGET} redirected to ${finalUrl}`);
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(0);
+	});
+
+	it("accepts SHA256SUMS redirected from github.com to GitHub's release asset CDN", async () => {
+		const sha256sumsUrl = `https://github.com/bound-agents/bound/releases/download/${TAG}/SHA256SUMS`;
+		const inner = fakeFetch();
+		const fetch: ServiceUpgradeDeps["fetch"] = async (url, init) => {
+			const response = await inner(url, init);
+			if (url === sha256sumsUrl) {
+				Object.defineProperty(response, "url", {
+					value: "https://release-assets.githubusercontent.com/fixture/SHA256SUMS",
+				});
+			}
+			return response;
+		};
+
+		const code = await runServiceUpgrade(
+			args({
+				version: TAG.slice(1),
+				source: { artifactUrlTemplate: "https://dl.test/{tag}/{asset}", sha256sumsUrl },
+			}),
+			deps({ fetch }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(fetched).toContain(sha256sumsUrl);
+		expect(read(execPath)).toBe("new-bound");
+	});
 });
 
 describe("runServiceUpgrade database preflight", () => {

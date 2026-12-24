@@ -838,15 +838,16 @@ order: spokes in lexical host-ID order, then the hub.
 | --- | --- |
 | `--hub-first` | Upgrade the hub first, for a release whose spokes need an endpoint only the new hub serves |
 | `--hub-only` | Upgrade only the hub and skip all spokes |
-| `--repo OWNER/REPO` | GitHub repository for the release (default `bound-agents/bound`) |
-| `--artifact-url-template URL` | Download binaries from this URL instead of the GitHub release |
+| `--repo OWNER/REPO` | GitHub repository for the release (default `bound-agents/bound`). Hosts install another repository's release only when it is under their `service.rollout.trusted_url_prefixes` |
+| `--artifact-url-template URL` | Download binaries from this URL instead of the GitHub release. Needs a matching `service.rollout.trusted_url_prefixes` entry on each host |
 | `--sha256sums-url URL` | `SHA256SUMS` location for `--artifact-url-template` |
-| `--sha256sums-sig-url URL`, `--signing-public-key KEY` | Verify an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest |
+| `--sha256sums-sig-url URL`, `--signing-public-key KEY` | Verify an ML-DSA-87 signature over `SHA256SUMS` before trusting any digest. Hosts accept the key only when it equals their `service.rollout.signing_public_key` |
 | `--data-dir DIR` | Use a data directory other than `data/` |
 | `--config-dir DIR` | Read topology for `status` from a config directory other than `config/` |
 
 A host whose upgrade fails halts the rollout cluster-wide and files a `rollout` advisory. No later
-host starts while the halt is live.
+host starts while the halt is live. A host also halts the rollout when the target fails its own
+trust check; see [What a host will install](/bound/operations/run-as-service/#what-a-host-will-install).
 
 | Command | Effect |
 | --- | --- |

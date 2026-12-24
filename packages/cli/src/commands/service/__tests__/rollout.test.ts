@@ -15,7 +15,7 @@ import {
 	setRolloutTarget,
 	updateRow,
 } from "@bound/core";
-import type { ReleaseTarget } from "@bound/shared";
+import type { ReleaseTarget, RolloutTrust } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	createRolloutLauncher,
@@ -642,6 +642,48 @@ describe("auto-rollout poller", () => {
 		expect(upToDate).toEqual({ action: "up-to-date", latest: "0.0.299" });
 	});
 
+	it("logs and leaves rollout state unchanged until the hub explicitly trusts the fork", async () => {
+		const prefix = "https://github.com/example/bound-fork/releases/download/";
+		const logged: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+		let trust: RolloutTrust | undefined;
+		const etagState: { etag?: string } = {};
+		const poll = () =>
+			pollAutoRolloutOnce(
+				{
+					db,
+					siteId: "site-hub",
+					localVersion: "0.0.298",
+					config: { ...baseConfig, repo: "example/bound-fork", scope: "cluster" },
+					getTrust: () => trust,
+					now: () => new Date(SET_AT),
+					fetch: (async (_url: string, init?: RequestInit) =>
+						new Headers(init?.headers).has("If-None-Match")
+							? new Response(null, { status: 304 })
+							: releaseResponse("v0.0.299")) as unknown as typeof fetch,
+					log: (message, meta) => logged.push({ message, meta }),
+				},
+				etagState,
+			);
+
+		const before = readRolloutSnapshot(db);
+		expect(await poll()).toEqual({ action: "skipped", reason: "untrusted-target" });
+		expect(readRolloutSnapshot(db)).toEqual(before);
+		expect(logged).toEqual([
+			{
+				message: "[rollout] Auto-rollout refused to set an untrusted target",
+				meta: {
+					version: "0.0.299",
+					repo: "example/bound-fork",
+					error: expect.stringContaining("service.rollout.trusted_url_prefixes"),
+				},
+			},
+		]);
+
+		trust = { trusted_url_prefixes: [prefix], allow_downgrade: false };
+		expect(await poll()).toEqual({ action: "targeted", version: "0.0.299" });
+		expect(readRolloutSnapshot(db).target?.sha256sums_url).toBe(`${prefix}v0.0.299/SHA256SUMS`);
+	});
+
 	it("skips dev builds, 304 responses, prereleases, and incomplete releases without SHA256SUMS", async () => {
 		const devRes = await pollAutoRolloutOnce({
 			db,
@@ -705,12 +747,17 @@ describe("auto-rollout poller", () => {
 });
 
 describe("rollout helpers", () => {
-	it("builds the upgrade argv, with the signature when configured", () => {
+	it("builds the upgrade argv, with the host-decided signature only", () => {
 		const signed = target({
 			sha256sums_sig_url: "https://example.test/SHA256SUMS.sig",
 			signing_public_key: "AAAA",
 		});
-		expect(upgradeArgv(signed, "/srv/bound/config", "/srv/bound/data/out.json")).toEqual([
+		expect(
+			upgradeArgv(signed, "/srv/bound/config", "/srv/bound/data/out.json", {
+				url: "https://example.test/SHA256SUMS.sig",
+				publicKey: "AAAA",
+			}),
+		).toEqual([
 			"service",
 			"upgrade",
 			"--config-dir",
@@ -728,6 +775,8 @@ describe("rollout helpers", () => {
 			"--signing-public-key",
 			"AAAA",
 		]);
+		// A target's own key never reaches the argv without the host's trust decision.
+		expect(upgradeArgv(signed, "/c", "/o")).not.toContain("--signing-public-key");
 		expect(upgradeArgv(target(), "/c", "/o")).not.toContain("--signing-public-key");
 	});
 
@@ -808,6 +857,8 @@ describe("rollout helpers", () => {
 
 	it("createRolloutLauncher runs BOUND_ROLLOUT_HOOK, surfaces failures, and refuses source runs", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "rollout-launcher-"));
+		const trust = { trusted_url_prefixes: ["https://example.test/"], allow_downgrade: false };
+		let currentTrust: typeof trust | undefined;
 		try {
 			const markerFile = join(dir, "hook-ran.txt");
 			const okHook =
@@ -821,7 +872,12 @@ describe("rollout helpers", () => {
 				main: "/$bunfs/root/bound",
 				env: { ...process.env, BOUND_ROLLOUT_HOOK: okHook },
 				platform: process.platform,
+				localVersion: OLD,
+				getTrust: () => currentTrust,
 			});
+			await expect(launcher(target())).rejects.toThrow("untrusted artifact location");
+			expect(await Bun.file(markerFile).exists()).toBe(false);
+			currentTrust = trust;
 			await launcher(target());
 			expect((await Bun.file(markerFile).text()).trim()).toBe(NEW);
 
@@ -838,6 +894,8 @@ describe("rollout helpers", () => {
 							: "echo hook-failed >&2; exit 2",
 				},
 				platform: process.platform,
+				localVersion: OLD,
+				getTrust: () => trust,
 			});
 			await expect(failLauncher(target())).rejects.toThrow("BOUND_ROLLOUT_HOOK exited 2");
 
@@ -848,8 +906,82 @@ describe("rollout helpers", () => {
 				main: join(dir, "bound.ts"),
 				env: {},
 				platform: process.platform,
+				localVersion: OLD,
+				getTrust: () => trust,
 			});
 			await expect(sourceLauncher(target())).rejects.toThrow("runs bound from source");
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	});
+
+	it("createRolloutLauncher refuses an untrusted target before the hook or upgrade runs", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "rollout-trust-"));
+		try {
+			const markerFile = join(dir, "hook-ran.txt");
+			const hook =
+				process.platform === "win32" ? `echo ran> "${markerFile}"` : `printf ran > "${markerFile}"`;
+			const launch = (trust?: RolloutTrust) =>
+				createRolloutLauncher({
+					configDir: dir,
+					dataDir: dir,
+					execPath: "/usr/local/bin/bound",
+					main: "/$bunfs/root/bound",
+					env: { ...process.env, BOUND_ROLLOUT_HOOK: hook },
+					platform: process.platform,
+					localVersion: OLD,
+					getTrust: () => trust,
+				});
+			// Default trust: only the official GitHub release.
+			await expect(launch()(target())).rejects.toThrow("untrusted artifact location");
+			// A downgrade below the running version.
+			const official = {
+				version: "0.0.278",
+				artifact_url_template:
+					"https://github.com/bound-agents/bound/releases/download/{tag}/{asset}",
+				sha256sums_url:
+					"https://github.com/bound-agents/bound/releases/download/v0.0.278/SHA256SUMS",
+				set_at: SET_AT,
+			};
+			await expect(launch()(official)).rejects.toThrow("older than this host");
+			// A target-supplied signing key the host does not hold.
+			await expect(
+				launch({ trusted_url_prefixes: ["https://example.test/"], allow_downgrade: false })(
+					target({
+						sha256sums_sig_url: "https://example.test/SHA256SUMS.sig",
+						signing_public_key: "AAAA",
+					}),
+				),
+			).rejects.toThrow("signing key");
+			expect(await Bun.file(markerFile).exists()).toBe(false);
+
+			// The host key is enforced and handed to the hook even when the target names none.
+			const envFile = join(dir, "hook-env.txt");
+			const envHook =
+				process.platform === "win32"
+					? `echo %BOUND_ROLLOUT_SIGNING_PUBLIC_KEY% %BOUND_ROLLOUT_SHA256SUMS_SIG_URL%> "${envFile}"`
+					: `printf "%s %s" "$BOUND_ROLLOUT_SIGNING_PUBLIC_KEY" "$BOUND_ROLLOUT_SHA256SUMS_SIG_URL" > "${envFile}"`;
+			await createRolloutLauncher({
+				configDir: dir,
+				dataDir: dir,
+				execPath: "/usr/local/bin/bound",
+				main: "/$bunfs/root/bound",
+				env: { ...process.env, BOUND_ROLLOUT_HOOK: envHook },
+				platform: process.platform,
+				localVersion: OLD,
+				getTrust: () => ({
+					trusted_url_prefixes: [],
+					signing_public_key: "HOSTKEY",
+					allow_downgrade: false,
+				}),
+			})({
+				...official,
+				version: NEW,
+				sha256sums_url: official.sha256sums_url.replace("0.0.278", NEW),
+			});
+			expect((await Bun.file(envFile).text()).trim()).toBe(
+				`HOSTKEY https://github.com/bound-agents/bound/releases/download/v${NEW}/SHA256SUMS.sig`,
+			);
 		} finally {
 			cleanupTmpDirSync(dir);
 		}

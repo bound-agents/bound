@@ -1101,6 +1101,44 @@ export const autoRolloutConfigSchema = z
 
 export type AutoRolloutConfig = z.infer<typeof autoRolloutConfigSchema>;
 
+const trustedUrlPrefixSchema = z
+	.string()
+	.min(1)
+	.refine(
+		(prefix) => {
+			try {
+				const url = new URL(prefix);
+				return (
+					url.protocol === "https:" &&
+					url.username === "" &&
+					url.password === "" &&
+					url.search === "" &&
+					url.href === prefix &&
+					prefix.endsWith("/")
+				);
+			} catch {
+				return false;
+			}
+		},
+		{ message: "must be a normalized https URL without credentials or query, ending in /" },
+	);
+
+/**
+ * Host-local rollout trust. A replicated `release.target` may point only at
+ * the official GitHub release for its version unless this host lists other
+ * locations; `signing_public_key`, when set, is required on every rollout and
+ * cannot be replaced or dropped by the target.
+ */
+export const rolloutTrustConfigSchema = z
+	.object({
+		trusted_url_prefixes: z.array(trustedUrlPrefixSchema).default([]),
+		signing_public_key: z.string().min(1).optional(),
+		allow_downgrade: z.boolean().default(false),
+	})
+	.strict();
+
+export type RolloutTrustConfig = z.infer<typeof rolloutTrustConfigSchema>;
+
 /**
  * Daemon lifecycle settings. `drain_timeout_ms` bounds how long a graceful
  * restart (`bound service restart`, upgrade, rollout) waits for in-flight
@@ -1110,6 +1148,7 @@ export const serviceConfigSchema = z
 	.object({
 		drain_timeout_ms: durationMsSchema({ min: 0 }).default(DEFAULT_DRAIN_TIMEOUT_MS),
 		auto_rollout: autoRolloutConfigSchema.optional(),
+		rollout: rolloutTrustConfigSchema.optional(),
 	})
 	.strict();
 

@@ -41,7 +41,7 @@ import {
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
-import { err, expandArtifactUrl, ok, type Result } from "@bound/shared";
+import { err, expandArtifactUrl, isAllowedDownloadRedirect, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
 import { readServiceEnvFile } from "./env-file.js";
@@ -608,6 +608,19 @@ async function readDownload(
 		return err(`downloading ${name} failed: ${errorMessage(error)}`);
 	}
 	const reader = response.body?.getReader();
+	if (response.url !== "" && response.url !== url) {
+		// SHA256SUMS and its signature anchor trust, so they may not leave the
+		// requested origin (GitHub's asset CDN aside). A binary is digest-checked
+		// against them, so it only has to stay on https.
+		const manifest = name === "SHA256SUMS" || name === SIGNATURE_ASSET;
+		const allowed = manifest
+			? isAllowedDownloadRedirect(url, response.url)
+			: !(url.startsWith("https:") && !response.url.startsWith("https:"));
+		if (!allowed) {
+			await reader?.cancel().catch(() => {});
+			return err(`downloading ${name} redirected to ${response.url}, which is not allowed`);
+		}
+	}
 	try {
 		if (!response.ok) return err(`downloading ${name} returned HTTP ${response.status}`);
 		if (!reader) return err(`reading the ${name} download failed: response has no body`);

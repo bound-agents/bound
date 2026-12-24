@@ -37,6 +37,7 @@ export * from "./reasoning-effort.js";
 export * from "./relay-schemas.js";
 export * from "./result.js";
 export * from "./rollout.js";
+export * from "./rollout-trust.js";
 export * from "./satellite-ref.js";
 export * from "./search.js";
 export * from "./shell-complexity.js";

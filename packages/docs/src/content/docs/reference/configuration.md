@@ -595,9 +595,16 @@ Daemon lifecycle settings. When this file is absent, the defaults below apply.
 | `drain_timeout_ms` | [duration](#duration-fields) ≥ 0 | `120000` (`"PT2M"`) | How long a graceful restart (`bound service restart`, `bound service upgrade`, staged rollouts) waits for running turns and tasks to finish before stopping anyway. `0` stops at once. See [Run Bound as a service](/bound/operations/run-as-service/#graceful-restarts-drain-in-flight-work). |
 | `auto_rollout.enabled` | boolean | `false` | When `true` on a hub running a release build, polls GitHub for newer releases and writes `release.target` automatically. Ignored on spokes and `dev` builds. |
 | `auto_rollout.scope` | `"hub"` \| `"cluster"` | `"hub"` | `"hub"` sets `hub_only` so only the hub upgrades; `"cluster"` rolls out across all non-`dev` hosts in canary order. |
-| `auto_rollout.repo` | string | `"bound-agents/bound"` | GitHub `owner/repo` polled for releases. |
+| `auto_rollout.repo` | string | `"bound-agents/bound"` | GitHub `owner/repo` polled for releases. For a fork, add `https://github.com/OWNER/REPO/releases/download/` to `service.rollout.trusted_url_prefixes` on the hub and on each host that will install the release. The hub logs a refusal and leaves the target unchanged if its own policy does not trust the release. |
 | `auto_rollout.interval_ms` | [duration](#duration-fields) ≥ 10000 | `300000` (`"PT5M"`) | How often the hub checks `/releases/latest` (uses conditional `ETag` requests). |
 | `auto_rollout.hub_first` | boolean | `false` | When `scope` is `"cluster"`, upgrade the hub before spokes. |
+| `rollout.trusted_url_prefixes` | string[] | `[]` | Extra download locations this host accepts for a rollout target, each an `https://` URL ending in `/` (for example `https://mirror.example/bound/`). Every binary, `SHA256SUMS`, and signature URL in a target must be the official `bound-agents/bound` GitHub release for its version or start with one of these prefixes; otherwise the host refuses the upgrade before downloading anything. |
+| `rollout.signing_public_key` | string | none | Base64 SPKI ML-DSA-87 key. When set, every rollout on this host must verify a `SHA256SUMS` signature by this key. A target cannot replace it or turn it off, and a target that names a different key is refused. |
+| `rollout.allow_downgrade` | boolean | `false` | Accept a rollout target older than the version this host runs. |
+
+The `rollout` settings are local to each host and never replicate. For GitHub forks, use a prefix ending in `/releases/download/`; a broader repository prefix can also admit raw content from the fork. Each host applies its own policy before installing. A host that refuses an existing target halts the rollout and reports why.
+
+A successful configuration reload applies edits to `service.rollout` on the next trust check. To restore default trust by reload, keep the `service` section and remove its `rollout` settings rather than deleting the whole section.
 
 ---
 

@@ -23,15 +23,19 @@ import {
 import {
 	type AutoRolloutConfig,
 	bareVersion,
+	checkRolloutTargetTrust,
 	compareSemver,
+	DEFAULT_ROLLOUT_TRUST,
 	evaluateRolloutStep,
 	isDevVersion,
 	isHostEligibleForRollout,
 	isRolloutHaltStale,
 	type ReleaseHalt,
 	type ReleaseTarget,
+	type RolloutTrust,
 	statusSkippedFor,
 	statusUpgradedTo,
+	type TrustedRolloutPlan,
 	versionsMatch,
 } from "@bound/shared";
 import { buildRolloutTarget } from "../rollout.js";
@@ -432,11 +436,19 @@ export function readOutcomeFile(
 	};
 }
 
-/** `bound service upgrade` argv for a target, run by the detached upgrade process. */
+/** The signature an upgrade must verify, as decided by this host's rollout trust. */
+export type RolloutSignature = TrustedRolloutPlan["signature"];
+
+/**
+ * `bound service upgrade` argv for a target, run by the detached upgrade
+ * process. `signature` comes from {@link checkRolloutTargetTrust}, never from
+ * the target itself, so a target cannot drop or swap the host's signing key.
+ */
 export function upgradeArgv(
 	target: ReleaseTarget,
 	configDir: string,
 	outcomeFile: string,
+	signature?: RolloutSignature,
 ): string[] {
 	const argv = [
 		"service",
@@ -452,27 +464,26 @@ export function upgradeArgv(
 		"--outcome-file",
 		outcomeFile,
 	];
-	if (target.sha256sums_sig_url !== undefined && target.signing_public_key !== undefined) {
-		argv.push(
-			"--sha256sums-sig-url",
-			target.sha256sums_sig_url,
-			"--signing-public-key",
-			target.signing_public_key,
-		);
+	if (signature !== undefined) {
+		argv.push("--sha256sums-sig-url", signature.url, "--signing-public-key", signature.publicKey);
 	}
 	return argv;
 }
 
-/** The environment a rollout hook receives. */
-export function rolloutHookEnv(target: ReleaseTarget, outcomeFile: string): Record<string, string> {
+/** The environment a rollout hook receives; the signature fields carry the host-enforced key. */
+export function rolloutHookEnv(
+	target: ReleaseTarget,
+	outcomeFile: string,
+	signature?: RolloutSignature,
+): Record<string, string> {
 	const bare = bareVersion(target.version);
 	return {
 		BOUND_ROLLOUT_VERSION: bare,
 		BOUND_ROLLOUT_TAG: `v${bare}`,
 		BOUND_ROLLOUT_ARTIFACT_URL_TEMPLATE: target.artifact_url_template,
 		BOUND_ROLLOUT_SHA256SUMS_URL: target.sha256sums_url,
-		BOUND_ROLLOUT_SHA256SUMS_SIG_URL: target.sha256sums_sig_url ?? "",
-		BOUND_ROLLOUT_SIGNING_PUBLIC_KEY: target.signing_public_key ?? "",
+		BOUND_ROLLOUT_SHA256SUMS_SIG_URL: signature?.url ?? "",
+		BOUND_ROLLOUT_SIGNING_PUBLIC_KEY: signature?.publicKey ?? "",
 		BOUND_ROLLOUT_OUTCOME_FILE: outcomeFile,
 	};
 }
@@ -484,6 +495,10 @@ export interface ProductionLauncherOptions {
 	main: string;
 	env: NodeJS.ProcessEnv;
 	platform: NodeJS.Platform;
+	/** The version this daemon runs; a target older than it is a downgrade. */
+	localVersion: string;
+	/** Reads this host's current `service.rollout` settings. */
+	getTrust?: () => RolloutTrust | undefined;
 }
 
 /**
@@ -519,6 +534,11 @@ export function createRolloutLauncher(
 	const outcomeFile = rolloutOutcomePath(options.dataDir);
 	const logFile = join(options.dataDir, "rollout-upgrade.log");
 	return async (target) => {
+		// Decide trust before anything is downloaded, executed, or handed to the hook.
+		const trust = options.getTrust?.() ?? DEFAULT_ROLLOUT_TRUST;
+		const plan = checkRolloutTargetTrust(target, trust, options.localVersion);
+		if (!plan.ok) throw new Error(`refusing rollout target: ${plan.error}`);
+		const signature = plan.value.signature;
 		rmSync(outcomeFile, { force: true });
 		const hook = options.env[ROLLOUT_HOOK_ENV];
 		if (hook !== undefined && hook.trim() !== "") {
@@ -526,7 +546,7 @@ export function createRolloutLauncher(
 			const proc = Bun.spawn({
 				cmd,
 				windowsVerbatimArguments,
-				env: { ...options.env, ...rolloutHookEnv(target, outcomeFile) },
+				env: { ...options.env, ...rolloutHookEnv(target, outcomeFile, signature) },
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",
@@ -550,11 +570,15 @@ export function createRolloutLauncher(
 		}
 		const log = openSync(logFile, "a");
 		try {
-			const child = spawn(paths.execPath, upgradeArgv(target, paths.configDir, outcomeFile), {
-				detached: true,
-				stdio: ["ignore", log, log],
-				env: options.env,
-			});
+			const child = spawn(
+				paths.execPath,
+				upgradeArgv(target, paths.configDir, outcomeFile, signature),
+				{
+					detached: true,
+					stdio: ["ignore", log, log],
+					env: options.env,
+				},
+			);
 			child.unref();
 		} finally {
 			closeSync(log);
@@ -574,6 +598,7 @@ export interface AutoRolloutDeps {
 	siteId: string;
 	localVersion: string;
 	config: AutoRolloutConfig;
+	getTrust?: () => RolloutTrust | undefined;
 	now: () => Date;
 	fetch?: typeof fetch;
 	log?: (message: string, meta?: Record<string, unknown>) => void;
@@ -582,7 +607,13 @@ export interface AutoRolloutDeps {
 export type AutoRolloutTick =
 	| {
 			action: "skipped";
-			reason: "dev-build" | "not-modified" | "no-release" | "prerelease" | "incomplete-assets";
+			reason:
+				| "dev-build"
+				| "not-modified"
+				| "no-release"
+				| "prerelease"
+				| "incomplete-assets"
+				| "untrusted-target";
 	  }
 	| { action: "up-to-date"; latest: string }
 	| { action: "already-targeted"; latest: string }
@@ -670,6 +701,18 @@ export async function pollAutoRolloutOnce(
 		},
 		deps.now(),
 	);
+	const trust = deps.getTrust?.() ?? DEFAULT_ROLLOUT_TRUST;
+	const plan = checkRolloutTargetTrust(target, trust, deps.localVersion);
+	if (!plan.ok) {
+		// Retry this release after a local trust edit, even if GitHub's ETag hasn't changed.
+		if (etagState) delete etagState.etag;
+		deps.log?.("[rollout] Auto-rollout refused to set an untrusted target", {
+			version: target.version,
+			repo: deps.config.repo,
+			error: plan.error,
+		});
+		return { action: "skipped", reason: "untrusted-target" };
+	}
 	setRolloutTarget(deps.db, target, deps.siteId);
 	deps.log?.("[rollout] Auto-rollout targeted new release", {
 		version: target.version,

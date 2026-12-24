@@ -11,6 +11,7 @@ import {
 import { buildReleaseTarget, ROLLOUT_CONTROL_HEADER } from "@bound/shared";
 import { Hono } from "hono";
 import { z } from "zod";
+import { isLoopbackPeer } from "./daemon";
 
 /** `POST /api/rollout` body: the fields of `boundctl rollout set`. */
 const setRolloutBody = z
@@ -42,8 +43,10 @@ function failure(error: unknown): string {
  * dev-mode. `POST /` sets a target (the body of `boundctl rollout set`),
  * `POST /resume` lifts a halt, `POST /clear` abandons the rollout, and
  * `GET|PUT /dev-mode` reads and sets the replicated `cluster.dev_mode` flag.
- * Every non-GET request needs the {@link ROLLOUT_CONTROL_HEADER} header, and
- * a request with a body must declare `content-type: application/json`.
+ * Every non-GET request must come from a loopback TCP peer (as `/api/daemon`),
+ * carry the {@link ROLLOUT_CONTROL_HEADER} header, and declare
+ * `content-type: application/json` when it has a body. Where a target may
+ * download from is decided by each host's own `service.rollout` trust, not here.
  */
 export function createRolloutRoutes(db: Database, hubSiteId?: string | null) {
 	const view = () => loadRolloutView(db, hubSiteId);
@@ -51,6 +54,9 @@ export function createRolloutRoutes(db: Database, hubSiteId?: string | null) {
 		.use("*", async (c, next) => {
 			const method = c.req.method;
 			if (method === "GET" || method === "HEAD") return next();
+			if (!isLoopbackPeer(c.env, c.req.raw)) {
+				return c.json({ error: "rollout control is loopback-only" }, 403);
+			}
 			if (c.req.header(ROLLOUT_CONTROL_HEADER) !== "1") {
 				return c.json(
 					{ error: `rollout control requests need the ${ROLLOUT_CONTROL_HEADER}: 1 header` },

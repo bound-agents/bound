@@ -65,6 +65,8 @@ describe("GET /api/rollout (#344)", () => {
 });
 
 describe("mutating /api/rollout routes (#623)", () => {
+	const LOOPBACK_ENV = { requestIP: () => ({ address: "127.0.0.1" }) };
+	const REMOTE_ENV = { requestIP: () => ({ address: "192.168.1.20" }) };
 	const controlHeaders = {
 		"content-type": "application/json",
 		[ROLLOUT_CONTROL_HEADER]: "1",
@@ -82,9 +84,17 @@ describe("mutating /api/rollout routes (#623)", () => {
 		return db;
 	}
 
+	/** The routes as a loopback caller (the web UI on this host, boundctl, curl on localhost) sees them. */
+	function localApp(db: Database) {
+		const app = createRolloutRoutes(db);
+		return {
+			request: (path: string, init?: RequestInit) => app.request(path, init, LOOPBACK_ENV),
+		};
+	}
+
 	it("sets, resumes, and clears a target", async () => {
 		const db = freshDb();
-		const app = createRolloutRoutes(db);
+		const app = localApp(db);
 		const set = await app.request("/", post({ version: "v0.0.300", hub_only: true }));
 		expect(set.status).toBe(200);
 		const view = (await set.json()) as RolloutView;
@@ -104,7 +114,7 @@ describe("mutating /api/rollout routes (#623)", () => {
 
 	it("rejects malformed set bodies", async () => {
 		const db = freshDb();
-		const app = createRolloutRoutes(db);
+		const app = localApp(db);
 		expect(
 			(await app.request("/", { method: "POST", headers: controlHeaders, body: "nope" })).status,
 		).toBe(400);
@@ -115,7 +125,7 @@ describe("mutating /api/rollout routes (#623)", () => {
 
 	it("reads and toggles cluster dev-mode", async () => {
 		const db = freshDb();
-		const app = createRolloutRoutes(db);
+		const app = localApp(db);
 		expect(await (await app.request("/dev-mode")).json()).toEqual({ enabled: false });
 		const put = await app.request("/dev-mode", {
 			method: "PUT",
@@ -133,9 +143,35 @@ describe("mutating /api/rollout routes (#623)", () => {
 		db.close();
 	});
 
-	it("rejects cross-origin-style requests that lack the control header or a JSON content-type", async () => {
+	it("refuses every mutation from a non-loopback or unknown peer, header or not", async () => {
 		const db = freshDb();
 		const app = createRolloutRoutes(db);
+		for (const env of [REMOTE_ENV, { requestIP: () => null }, undefined]) {
+			const set = await app.request("/", post({ version: "0.0.300" }), env);
+			expect(set.status).toBe(403);
+			expect(((await set.json()) as { error: string }).error).toContain("loopback-only");
+			for (const path of ["/resume", "/clear"]) {
+				expect((await app.request(path, post(), env)).status).toBe(403);
+			}
+			const devMode = await app.request(
+				"/dev-mode",
+				{ method: "PUT", headers: controlHeaders, body: JSON.stringify({ enabled: true }) },
+				env,
+			);
+			expect(devMode.status).toBe(403);
+		}
+		// Reads stay open to any peer.
+		const read = await app.request("/", undefined, REMOTE_ENV);
+		expect(read.status).toBe(200);
+		const view = (await read.json()) as RolloutView;
+		expect(view.target).toBeNull();
+		expect(view.dev_mode).toBe(false);
+		db.close();
+	});
+
+	it("rejects cross-origin-style requests that lack the control header or a JSON content-type", async () => {
+		const db = freshDb();
+		const app = localApp(db);
 		const attack = JSON.stringify({
 			version: "9.9.9",
 			artifact_url_template: "https://evil.test/{asset}",
