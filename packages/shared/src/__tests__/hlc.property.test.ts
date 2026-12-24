@@ -24,11 +24,9 @@
  *      causal order. This is what makes `ORDER BY hlc ASC` correct
  *      in SQL.
  *
- *   H4 Counter overflow within same wall-clock millisecond — a
- *      tight loop of generateHlc calls, all sharing the same
- *      wallClock string, produces strictly increasing counters
- *      (0000, 0001, 0002, ...). Verifies counter increment is
- *      monotonic across at least 4096 ticks within one ms.
+ *   H4 Counter overflow with a frozen wall clock — generation stays
+ *      lexicographically increasing through ffff, then advances the
+ *      timestamp by 1 ms and starts the counter again at 0000.
  *
  *   H5 Site-id preservation — the siteId of a generated/merged HLC
  *      always equals the siteId argument, regardless of the
@@ -73,6 +71,9 @@ describe("HLC — property tests", () => {
 	});
 
 	it("H2: mergeHlc(local, remote, site) > local AND > remote", () => {
+		const counterArb = fc
+			.oneof(fc.integer({ min: 0, max: 0xffff }), fc.integer({ min: 0xfffe, max: 0x10001 }))
+			.map((counter) => counter.toString(16).padStart(4, "0"));
 		fc.assert(
 			fc.property(
 				wallClockArb,
@@ -80,11 +81,13 @@ describe("HLC — property tests", () => {
 				siteIdArb,
 				siteIdArb,
 				siteIdArb,
-				(wc1, wc2, siteA, siteB, mergeSite) => {
-					const local = generateHlc(wc1, null, siteA);
-					const remote = generateHlc(wc2, null, siteB);
+				counterArb,
+				counterArb,
+				(wc1, wc2, siteA, siteB, mergeSite, counterA, counterB) => {
+					const local = `${wc1}_${counterA}_${siteA}`;
+					const remote = `${wc2}_${counterB}_${siteB}`;
 					const merged = mergeHlc(local, remote, mergeSite);
-					return merged > local && merged > remote;
+					return merged > local && merged > remote && /^[0-9a-f]{4}$/.test(parseHlc(merged)[1]);
 				},
 			),
 			{ numRuns: 200 },
@@ -117,20 +120,23 @@ describe("HLC — property tests", () => {
 		);
 	});
 
-	it("H4: counter increments monotonically when wall clock is held constant", () => {
+	it("H4: generation stays ordered across counter rollover with a frozen wall clock", () => {
 		fc.assert(
-			fc.property(wallClockArb, siteIdArb, fc.integer({ min: 2, max: 100 }), (wc, site, n) => {
-				let prev: string | null = null;
-				const counters: number[] = [];
-				for (let i = 0; i < n; i++) {
-					const h = generateHlc(wc, prev, site);
-					const [, counterHex] = parseHlc(h);
-					counters.push(Number.parseInt(counterHex, 16));
-					prev = h;
-				}
-				// Counters must be strictly monotonic.
-				for (let i = 1; i < counters.length; i++) {
-					if (counters[i] <= counters[i - 1]) return false;
+			fc.property(wallClockArb, siteIdArb, fc.integer({ min: 1, max: 100 }), (wc, site, n) => {
+				const start = 0xffff - n;
+				const nextMs = new Date(Date.parse(wc) + 1).toISOString();
+				let prev = `${wc}_${start.toString(16)}_${site}`;
+				for (let i = 1; i <= n + 2; i++) {
+					const next = generateHlc(wc, prev, site);
+					const expectedTs = i <= n ? wc : nextMs;
+					const expectedCounter = i <= n ? start + i : i - n - 1;
+					if (
+						next <= prev ||
+						next !== `${expectedTs}_${expectedCounter.toString(16).padStart(4, "0")}_${site}`
+					) {
+						return false;
+					}
+					prev = next;
 				}
 				return true;
 			}),

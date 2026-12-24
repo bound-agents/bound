@@ -19,6 +19,11 @@ describe("parseHlc", () => {
 		expect(counter).toBe("0000");
 		expect(siteId).toBe("0000");
 	});
+
+	it("preserves a legacy five-digit counter", () => {
+		const ts = "2026-04-11T04:30:00.000Z";
+		expect(parseHlc(`${ts}_10000_${SITE_A}`)).toEqual([ts, "10000", SITE_A]);
+	});
 });
 
 describe("generateHlc", () => {
@@ -50,6 +55,19 @@ describe("generateHlc", () => {
 		expect(ts).toBe("2026-04-11T04:31:00.000Z");
 		expect(counter).toBe("0001");
 	});
+
+	it.each(["ffff", "10000", "fffff"])("carries counter %s into the next millisecond", (counter) => {
+		const ts = "2026-04-11T04:30:00.999Z";
+		const prev = `${ts}_${counter}_${SITE_A}`;
+		const next = generateHlc(ts, prev, SITE_B);
+		expect(next > prev).toBe(true);
+		expect(next).toBe(`2026-04-11T04:30:01.000Z_0000_${SITE_B}`);
+	});
+
+	it("rejects rollover past the last sortable four-digit year", () => {
+		const ts = "9999-12-31T23:59:59.999Z";
+		expect(() => generateHlc(ts, `${ts}_ffff_${SITE_A}`, SITE_A)).toThrow(RangeError);
+	});
 });
 
 describe("mergeHlc", () => {
@@ -73,6 +91,17 @@ describe("mergeHlc", () => {
 		expect(mergedTs).toBe(ts);
 		// max(5, 3) + 1 = 6
 		expect(counter).toBe("0006");
+	});
+
+	it.each(["ffff", "10000", "fffff"])("carries counter %s from either input", (counter) => {
+		const ts = "2099-12-31T23:59:59.999Z";
+		const local = `${ts}_0005_${SITE_A}`;
+		const remote = `${ts}_${counter}_${SITE_B}`;
+		const expected = `2100-01-01T00:00:00.000Z_0000_${SITE_A}`;
+		const merged = mergeHlc(local, remote, SITE_A);
+		expect(merged > local && merged > remote).toBe(true);
+		expect(merged).toBe(expected);
+		expect(mergeHlc(remote, local, SITE_A)).toBe(expected);
 	});
 });
 

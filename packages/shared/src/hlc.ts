@@ -1,8 +1,8 @@
 /**
  * Hybrid Logical Clock (HLC) implementation.
  *
- * Format: {ISO-8601 timestamp}_{4-digit hex counter}_{site_id}
- * String comparison preserves causal order.
+ * Output format: {ISO-8601 timestamp}_{4-digit hex counter}_{site_id}
+ * String comparison preserves causal order for newly generated clocks.
  */
 
 /** Sentinel for "no events seen" — compares less than any real HLC. */
@@ -10,7 +10,7 @@ export const HLC_ZERO = "0000-00-00T00:00:00.000Z_0000_0000";
 
 /**
  * Parse an HLC string into its three components.
- * Splits on the last two underscores.
+ * Splits on the last two underscores, preserving wider legacy counters.
  */
 export function parseHlc(hlc: string): [timestamp: string, counter: string, siteId: string] {
 	const lastUnderscore = hlc.lastIndexOf("_");
@@ -22,11 +22,24 @@ export function parseHlc(hlc: string): [timestamp: string, counter: string, site
 	return [timestamp, counter, siteId];
 }
 
+function incrementHlc(timestamp: string, counter: number, siteId: string): string {
+	if (counter >= 0xffff) {
+		// Legacy counters may already exceed ffff. Only a newer timestamp
+		// can guarantee that the next clock sorts after every such input.
+		const nextTimestamp = new Date(Date.parse(timestamp) + 1).toISOString();
+		if (nextTimestamp <= timestamp) {
+			throw new RangeError("HLC timestamp overflow");
+		}
+		return `${nextTimestamp}_0000_${siteId}`;
+	}
+	return `${timestamp}_${(counter + 1).toString(16).padStart(4, "0")}_${siteId}`;
+}
+
 /**
  * Generate a new HLC value.
  *
  * - If wall clock advanced past lastHlc's timestamp, resets counter to 0000.
- * - Otherwise, keeps the higher timestamp and increments counter.
+ * - Otherwise, increments the counter, carrying overflow into the timestamp.
  */
 export function generateHlc(wallClock: string, lastHlc: string | null, siteId: string): string {
 	if (!lastHlc) {
@@ -39,8 +52,7 @@ export function generateHlc(wallClock: string, lastHlc: string | null, siteId: s
 		return `${wallClock}_0000_${siteId}`;
 	}
 
-	const newCounter = (Number.parseInt(lastCounter, 16) + 1).toString(16).padStart(4, "0");
-	return `${lastTs}_${newCounter}_${siteId}`;
+	return incrementHlc(lastTs, Number.parseInt(lastCounter, 16), siteId);
 }
 
 /**
@@ -62,6 +74,5 @@ export function mergeHlc(localHlc: string, remoteHlc: string, siteId: string): s
 		Number.parseInt(localCounter, 16),
 		Number.parseInt(remoteCounter, 16),
 	);
-	const newCounter = (maxCounter + 1).toString(16).padStart(4, "0");
-	return `${maxTs}_${newCounter}_${siteId}`;
+	return incrementHlc(maxTs, maxCounter, siteId);
 }
