@@ -332,6 +332,45 @@ describe("LineView", () => {
 		expect(target.textContent).not.toContain("staged");
 	});
 
+	it("keeps the draft and attachment when Enter is pressed before the socket opens", async () => {
+		const { target } = await mountView({ thread: thread(), messages: [] });
+		const harness = requireDom();
+		client.disconnect();
+		client.connect(); // FakeWebSocket remains CONNECTING until openSockets drives it.
+		harness.route("POST", "/api/files/upload", () => ({ id: "file-1" }));
+		const fileInput = target.querySelector("input[type=file]") as HTMLInputElement;
+		const file = new File(["data"], "a.txt", { type: "text/plain" });
+		Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+		await harness.fire(fileInput, "change");
+		const textarea = target.querySelector("textarea") as HTMLTextAreaElement;
+		await harness.type(textarea, "keep me");
+		const ws = harness.window.WebSocket as unknown as { instances: Array<{ sent: string[] }> };
+		const sendFrames = () =>
+			ws.instances
+				.flatMap((i) => i.sent.map((s) => JSON.parse(s)))
+				.filter((m) => m.type === "message:send");
+
+		await harness.fire(textarea, "keydown", { key: "Enter" });
+		await harness.settle();
+		expect(textarea.value).toBe("keep me");
+		expect(target.textContent).toContain("1 attachment staged");
+		expect(target.querySelector(".send-error")?.textContent).toContain("Try again");
+		expect(target.querySelector(".thinking-row")).toBeNull();
+		expect(sendFrames()).toEqual([]);
+
+		await openSockets(harness);
+		expect(sendFrames()).toEqual([]);
+		await harness.fire(textarea, "keydown", { key: "Enter" });
+		await harness.settle();
+		expect(sendFrames()).toEqual([
+			expect.objectContaining({ content: "keep me", file_ids: ["file-1"] }),
+		]);
+		expect(textarea.value).toBe("");
+		expect(target.textContent).not.toContain("attachment staged");
+		expect(target.querySelector(".send-error")).toBeNull();
+		expect(target.querySelector(".thinking-row")).not.toBeNull();
+	});
+
 	it("aborts the send when the upload fails, keeping text and showing an error", async () => {
 		const { target } = await mountView({ thread: thread(), messages: [] });
 		dom?.route("POST", "/api/files/upload", () => new Response("no", { status: 500 }));

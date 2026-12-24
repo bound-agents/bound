@@ -29,6 +29,7 @@ interface Recorder {
 function setup(opts?: {
 	permissionAnswers?: string[];
 	defaultPermission?: string;
+	acceptSend?: boolean;
 	toolHandlers?: Map<
 		string,
 		AcpSessionDeps["toolHandlers"] extends Map<string, infer H> ? H : never
@@ -56,6 +57,7 @@ function setup(opts?: {
 	const client: AcpSessionDeps["client"] = {
 		sendMessage: (threadId: string, content: string) => {
 			rec.sentMessages.push({ threadId, content });
+			return opts?.acceptSend ?? true;
 		},
 		cancelThread: async (threadId: string) => {
 			rec.cancelled.push(threadId);
@@ -88,6 +90,11 @@ const call = (overrides?: Partial<ToolCallRequest>): ToolCallRequest => ({
 	tool_name: "boundless_read",
 	arguments: { file_path: "a.txt" },
 	...overrides,
+});
+
+it("rejects a prompt immediately when the socket does not accept it", async () => {
+	const { session } = setup({ acceptSend: false });
+	await expect(session.runPrompt("hello")).rejects.toThrow("Not connected");
 });
 
 describe("AcpSession permission gating", () => {
@@ -869,7 +876,7 @@ describe("AcpSession mode-driven sandbox (#424)", () => {
 				}),
 			},
 			client: {
-				sendMessage: () => {},
+				sendMessage: () => true,
 				cancelThread: async (threadId: string) => ({
 					cancelled: true as const,
 					thread_id: threadId,

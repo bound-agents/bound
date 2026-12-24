@@ -28,7 +28,7 @@ describe("App round4 uncovered branches", () => {
 			off: vi.fn(),
 			onToolCall: vi.fn(),
 			getThread: vi.fn().mockResolvedValue({ id: "thread-123", title: "A Thread Title" }),
-			sendMessage: vi.fn().mockResolvedValue(undefined),
+			sendMessage: vi.fn().mockReturnValue(true),
 			connectionState: "connected",
 		} as unknown as BoundClient;
 

@@ -22,7 +22,7 @@ function makeClient(overrides: Record<string, unknown> = {}): BoundClient {
 		on: vi.fn().mockReturnValue(() => {}),
 		off: vi.fn(),
 		onToolCall: vi.fn(),
-		sendMessage: vi.fn().mockResolvedValue(undefined),
+		sendMessage: vi.fn().mockReturnValue(true),
 		configureTools: vi.fn(),
 		connectionState: "connected",
 		...overrides,

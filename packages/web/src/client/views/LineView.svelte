@@ -703,10 +703,14 @@
 				}
 			}
 			const text = inputText.trim();
-			client.sendMessage(threadId, text, {
+			const accepted = client.sendMessage(threadId, text, {
 				modelId: modelStore.getModel() || undefined,
 				fileIds,
 			});
+			if (!accepted) {
+				showSendFailure("Not connected. Try again when the connection returns.");
+				return;
+			}
 			lastSend = { text: inputText, files: pendingFiles };
 			inputText = "";
 			pendingFiles = [];
@@ -715,9 +719,18 @@
 			waiting = true;
 		} catch (error) {
 			console.error("Failed to send message:", error);
+			showSendFailure(error instanceof Error ? error.message : String(error));
 		} finally {
 			sending = false;
 		}
+	}
+
+	function showSendFailure(message: string): void {
+		sendError = message;
+		uploadStatus =
+			pendingFiles.length > 0
+				? `${pendingFiles.length} attachment${pendingFiles.length === 1 ? "" : "s"} staged`
+				: null;
 	}
 
 	async function handleCancel(): Promise<void> {
@@ -1244,7 +1257,8 @@
 					</label>
 					{#if sendError}
 						<span class="send-error" role="alert">Send failed: {sendError}</span>
-					{:else if uploadStatus}
+					{/if}
+					{#if uploadStatus}
 						<span class="upload-status">{uploadStatus}</span>
 					{/if}
 					<div class="spacer"></div>

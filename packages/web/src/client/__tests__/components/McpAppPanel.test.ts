@@ -109,6 +109,7 @@ beforeEach(() => {
 	// Capture the panel's two client calls without replacing the module.
 	(client as unknown as Record<string, unknown>).sendMessage = (threadId: string, text: string) => {
 		sentMessages.push({ threadId, text: typeof text === "string" ? text : JSON.stringify(text) });
+		return true;
 	};
 	(client as unknown as Record<string, unknown>).stageContext = (
 		threadId: string,
@@ -175,6 +176,16 @@ describe("McpAppPanel", () => {
 		await dom.settle();
 		bridgeState.lastCallbacks?.onMessage?.({ content: "hello from app" });
 		expect(sentMessages).toEqual([{ threadId: "thread-1", text: "[server app] hello from app" }]);
+		unmount();
+	});
+
+	it("reports a rejected app send back through the bridge callback", async () => {
+		client.sendMessage = () => false;
+		const { unmount } = await mountPanel(makeInstance());
+		await dom.settle();
+		expect(() => bridgeState.lastCallbacks?.onMessage?.({ content: "hello from app" })).toThrow(
+			"Not connected",
+		);
 		unmount();
 	});
 

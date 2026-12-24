@@ -24,7 +24,7 @@ const mockClient = (): BoundClient => {
 		on: mock(() => void 0),
 		off: mock(() => void 0),
 		onToolCall: mock((_handler) => void 0),
-		sendMessage: mock(() => Promise.resolve()),
+		sendMessage: mock(() => true),
 	} as unknown as BoundClient;
 	return instance;
 };

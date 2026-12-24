@@ -60,7 +60,7 @@ async function sample(intervalMs: number, mode: "stock" | "base" | "clip") {
 		onInspect: noop,
 		onClear: noop,
 		onBannerDismiss: noop,
-		onSendMessage: noop,
+		onSendMessage: () => true,
 	};
 	const view = mountTerminal(<ChatView {...props} />, {
 		rows: 54,

@@ -366,7 +366,7 @@ export interface ChatViewProps {
 	onInspect: () => void;
 	onClear: () => void;
 	onBannerDismiss: () => void;
-	onSendMessage: (message: string | ContentBlock[]) => void;
+	onSendMessage: (message: string | ContentBlock[]) => boolean | undefined | Promise<boolean>;
 	/**
 	 * When false, ChatView yields the screen to the picker / MCP / inspector
 	 * view App renders below it, keeping its viewport state mounted for the
@@ -1419,10 +1419,7 @@ export function ChatView({
 	/**
 	 * Parse and handle slash commands.
 	 */
-	const handleSubmit = async (input: string) => {
-		// Reject blank text before mutating UI state or calling the app-level sender,
-		// which otherwise creates an optimistic "sending…" placeholder before the
-		// server rejects the empty message.
+	const handleSubmit = (input: string) => {
 		if (stagedImages.length === 0 && input.trim().length === 0) return;
 
 		setCommandError(null);
@@ -1491,27 +1488,32 @@ export function ChatView({
 			return;
 		}
 
-		// Keep the draft editable through reconnect flaps; just refuse the send.
+		// The status is a fast path only; App reports whether the socket
+		// actually accepted the message, including after thread creation.
 		if (connectionState !== "connected") {
-			setCommandError(
-				"Not connected - message not sent. Your text is kept; press Enter again once reconnected.",
-			);
-			return;
+			setCommandError("Not connected. Draft kept; press Enter again once reconnected.");
+			return false;
 		}
 
-		// Attach the staged image (if any): text rides as a leading text block,
-		// image after — caption order. Staging clears immediately so a slow
-		// send can't double-attach on a second Enter.
-		if (stagedImages.length > 0) {
-			const blocks: ContentBlock[] = [
-				...(input.trim().length > 0 ? [{ type: "text", text: input } as ContentBlock] : []),
-				...stagedImages.map((image) => image.block),
-			];
-			setStagedImages([]);
-			onSendMessage(blocks);
-			return;
-		}
-		onSendMessage(input);
+		const submittedImages = stagedImages;
+		const message =
+			submittedImages.length > 0
+				? [
+						...(input.trim().length > 0 ? [{ type: "text" as const, text: input }] : []),
+						...submittedImages.map((image) => image.block),
+					]
+				: input;
+		const finish = (accepted: boolean | undefined): boolean => {
+			if (accepted === false) return false;
+			// Drop only the submitted attachments. Pastes made while this send
+			// was in flight belong to the next draft.
+			if (submittedImages.length > 0) {
+				setStagedImages((images) => images.filter((image) => !submittedImages.includes(image)));
+			}
+			return true;
+		};
+		const result = onSendMessage(message);
+		return result instanceof Promise ? result.then(finish) : finish(result);
 	};
 
 	/**
@@ -1633,21 +1635,7 @@ export function ChatView({
 				<Box flexGrow={1} flexShrink={1}>
 					<TextInput
 						placeholder="Enter message or /help"
-						onSubmit={(value) => {
-							// Offline: refuse a message send synchronously so TextInput keeps
-							// the draft. Slash commands still run.
-							if (
-								connectionState !== "connected" &&
-								value.trim().length > 0 &&
-								!value.trim().startsWith("/")
-							) {
-								setCommandError(
-									"Not connected - message not sent. Your text is kept; press Enter again once reconnected.",
-								);
-								return false;
-							}
-							return handleSubmit(value);
-						}}
+						onSubmit={handleSubmit}
 						columns={inputColumns}
 						hasFocus={!overlayCapturingInput && search === null && !overlayOpen}
 						history={inputHistory}

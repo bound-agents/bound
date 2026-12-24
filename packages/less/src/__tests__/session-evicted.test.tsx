@@ -37,7 +37,7 @@ describe("App session:evicted (#695)", () => {
 			}),
 			onToolCall: vi.fn(),
 			getThread: vi.fn().mockResolvedValue({ id: "thread-123", title: "T" }),
-			sendMessage: vi.fn().mockResolvedValue(undefined),
+			sendMessage: vi.fn().mockReturnValue(true),
 			connectionState: "connected",
 		} as unknown as BoundClient;
 		const mcpManager = {

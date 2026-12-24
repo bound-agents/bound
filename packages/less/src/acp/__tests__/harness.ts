@@ -148,6 +148,7 @@ export function mockBoundClient(): MockBoundClient {
 				content,
 				...(options?.modelId ? { modelId: options.modelId } : {}),
 			});
+			return true;
 		},
 		cancelThread: async (threadId: string) => {
 			calls.cancelThread.push(threadId);

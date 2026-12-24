@@ -241,9 +241,19 @@ export class AcpSession {
 				agentMessageId: null,
 				thoughtMessageId: null,
 			};
-			this.deps.client.sendMessage(this.deps.sessionId, content, {
-				modelId: this.modelId ?? undefined,
-			});
+			try {
+				const accepted = this.deps.client.sendMessage(this.deps.sessionId, content, {
+					modelId: this.modelId ?? undefined,
+				});
+				if (!accepted) {
+					throw RequestError.internalError(
+						undefined,
+						"Not connected. Try again when the connection returns.",
+					);
+				}
+			} catch (error) {
+				this.rejectTurn(error);
+			}
 		});
 	}
 

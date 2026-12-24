@@ -34,7 +34,7 @@ describe("App: /sandbox override reset notice", () => {
 			on: vi.fn().mockReturnValue(() => {}),
 			off: vi.fn(),
 			onToolCall: vi.fn(),
-			sendMessage: vi.fn().mockResolvedValue(undefined),
+			sendMessage: vi.fn().mockReturnValue(true),
 			connectionState: "connected",
 		} as unknown as BoundClient;
 		mcpManager = {

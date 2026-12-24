@@ -244,13 +244,11 @@ export function App({
 	activeThreadRef.current = state.threadId;
 
 	// Wire in React hooks for state management
-	const {
-		messages,
-		clearMessages,
-		replaceMessages,
-		appendPendingUserMessage,
-		clearPendingUserMessage,
-	} = useMessages(client, initialMessages, viewedThreadRef);
+	const { messages, clearMessages, replaceMessages, appendPendingUserMessage } = useMessages(
+		client,
+		initialMessages,
+		viewedThreadRef,
+	);
 	// Alternate screen + mouse tracking + exit summary (#322).
 	useFullscreenTerminal(state.threadId, messages);
 	const { inFlightTools, abortAll } = useToolCalls(
@@ -1000,8 +998,8 @@ export function App({
 		observe,
 	]);
 
-	// Draft session (#541): create the thread on first send. Concurrent sends
-	// share one creation; a failure leaves the session in draft.
+	// Draft session (#541): create the thread on first send; a failure leaves
+	// the session in draft.
 	const ensureThread = (activeClient: BoundClient): Promise<string | null> => {
 		if (state.threadId !== null) return Promise.resolve(state.threadId);
 		if (materializingRef.current) return materializingRef.current;
@@ -1037,49 +1035,44 @@ export function App({
 		return pending;
 	};
 
-	const handleSendMessage = async (message: string | ContentBlock[]) => {
-		if (!client) return;
-		// A thread switch moves the session; a draft send now would race it.
-		if (state.threadId === null && transitionInFlightRef.current) {
+	const handleSendMessage = async (message: string | ContentBlock[]): Promise<boolean> => {
+		if (!client) {
+			handleSetBanner("Not connected. Try again when the connection returns.", "error");
+			return false;
+		}
+		if (transitionInFlightRef.current) {
 			handleSetBanner("A thread switch is in progress; send again once it finishes.", "info");
-			return;
-		}
-		// Optimistically render the user's message immediately. The real
-		// `message:created` (sometimes >3s later) reconciles this placeholder;
-		// see #88 and useMessages.appendPendingUserMessage. Block sends
-		// (image paste) flatten to a text sketch for the placeholder — the
-		// real message renders the preview when it arrives.
-		const placeholderText =
-			typeof message === "string"
-				? message
-				: message
-						.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : ""))
-						.filter((t) => t.length > 0)
-						.join(" ");
-		appendPendingUserMessage(viewThreadId, placeholderText);
-		const threadId = await ensureThread(client);
-		if (threadId === null) {
-			// No thread, no send: drop the placeholder (the banner says why).
-			clearPendingUserMessage();
-			return;
-		}
-		// #759: an evicted session no longer hears this thread, so the daemon's
-		// echo of the send (which reconciles the placeholder) and the reply would
-		// never arrive. Sending from here takes the thread back first, the same
-		// recovery `/attach` performs.
-		if (evictedRef.current && threadId === state.threadId) {
-			evictedRef.current = false;
-			client.subscribe(threadId);
-			dispatch({ type: "DISMISS_BANNER" });
+			return false;
 		}
 		try {
-			await client.sendMessage(threadId, message, { modelId: state.model || undefined });
+			const threadId = state.threadId ?? (await ensureThread(client));
+			if (threadId === null) return false; // ensureThread already explained why.
+			// #759: take an evicted session back before sending so the reply and
+			// the user-message echo can reach this view.
+			const evicted = evictedRef.current && threadId === state.threadId;
+			if (evicted) client.subscribe(threadId);
+			if (!client.sendMessage(threadId, message, { modelId: state.model || undefined })) {
+				throw new Error("Not connected. Try again when the connection returns.");
+			}
+			if (evicted) {
+				evictedRef.current = false;
+				dispatch({ type: "DISMISS_BANNER" });
+			}
+			// Echo only after socket acceptance. An unopened or closed socket
+			// must not leave a pending transcript row, even after materialization.
+			const placeholderText =
+				typeof message === "string"
+					? message
+					: message
+							.map((b) => (b.type === "text" ? b.text : b.type === "image" ? "[image]" : ""))
+							.filter((t) => t.length > 0)
+							.join(" ");
+			appendPendingUserMessage(threadId, placeholderText);
+			return true;
 		} catch (error) {
-			// The send never reached the server — drop the placeholder so it
-			// doesn't linger as a phantom turn.
-			clearPendingUserMessage();
 			const errorMsg = error instanceof Error ? error.message : String(error);
 			handleSetBanner(`Failed to send message: ${errorMsg}`, "error");
+			return false;
 		}
 	};
 

@@ -205,7 +205,9 @@
 			// the model distinguish app-originated input from the user typing.
 			const sendToThread = (text: string): void => {
 				if (!text) return;
-				client.sendMessage(instance.threadId, `[${instance.serverName} app] ${text}`);
+				if (!client.sendMessage(instance.threadId, `[${instance.serverName} app] ${text}`)) {
+					throw new Error("Not connected. Try again when the connection returns.");
+				}
 			};
 			const stageToThread = (text: string): void => {
 				if (!text) return;

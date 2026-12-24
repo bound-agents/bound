@@ -900,10 +900,11 @@ export class BoundClient {
 		}
 	}
 
-	private sendWsMessage(msg: Record<string, unknown>): void {
-		if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-			this.ws.send(JSON.stringify(msg));
-		}
+	private sendWsMessage(msg: Record<string, unknown>): boolean {
+		const ws = this.ws;
+		if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+		ws.send(JSON.stringify(msg));
+		return true;
 	}
 
 	private sendSessionConfigure(): void {
@@ -1051,11 +1052,15 @@ export class BoundClient {
 		return this.fetchJson(`/api/threads/${threadId}/messages${qs ? `?${qs}` : ""}`);
 	}
 
+	/**
+	 * Returns true when the local WebSocket accepts the frame, not when the server
+	 * receives it. Returns false if the socket is not open; no retry is queued.
+	 */
 	sendMessage(
 		threadId: string,
 		content: string | ContentBlock[],
 		options?: SendMessageOptions,
-	): void {
+	): boolean {
 		// Open a span for the user-facing send so the server-side
 		// `web.handle-message` becomes a child of this client root. When OTEL
 		// is not initialized the API returns no-op spans and `injectTraceContext`
@@ -1073,7 +1078,7 @@ export class BoundClient {
 			},
 		});
 		try {
-			context.with(trace.setSpan(context.active(), span), () => {
+			const accepted = context.with(trace.setSpan(context.active(), span), () => {
 				const traceContext = injectTraceContext();
 				const msg: Record<string, unknown> = {
 					type: "message:send",
@@ -1097,9 +1102,14 @@ export class BoundClient {
 				if (typeof tzOffset === "number" && Number.isFinite(tzOffset)) {
 					msg.tz_offset = tzOffset;
 				}
-				this.sendWsMessage(msg);
+				return this.sendWsMessage(msg);
 			});
-			span.setStatus({ code: SpanStatusCode.OK });
+			span.setStatus(
+				accepted
+					? { code: SpanStatusCode.OK }
+					: { code: SpanStatusCode.ERROR, message: "WebSocket is not open" },
+			);
+			return accepted;
 		} catch (err) {
 			span.setStatus({
 				code: SpanStatusCode.ERROR,

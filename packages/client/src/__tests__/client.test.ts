@@ -23,12 +23,34 @@ describe("BoundClient connection state machine", () => {
 });
 
 describe("BoundClient sendMessage", () => {
-	it("sends every uploaded attachment id in one message", () => {
+	it("returns false without a socket", () => {
 		const client = new BoundClient("http://localhost:3001");
-		const send = vi.fn();
-		(client as unknown as { sendWsMessage: typeof send }).sendWsMessage = send;
-		client.sendMessage("thread-1", "hello", { fileIds: ["first", "second"] });
-		expect(send).toHaveBeenCalledWith(expect.objectContaining({ file_ids: ["first", "second"] }));
+		expect(client.sendMessage("thread-1", "hello")).toBe(false);
+	});
+
+	it.each([WebSocket.CONNECTING, WebSocket.CLOSING, WebSocket.CLOSED])(
+		"returns false and writes no frame in socket state %i",
+		(readyState) => {
+			const client = new BoundClient("http://localhost:3001");
+			const send = vi.fn();
+			(client as unknown as { ws: unknown }).ws = { readyState, send };
+			expect(client.sendMessage("thread-1", "hello")).toBe(false);
+			expect(send).not.toHaveBeenCalled();
+		},
+	);
+
+	it("returns true after sending one frame with every uploaded attachment id", () => {
+		const client = new BoundClient("http://localhost:3001");
+		const send = vi.fn((_data: string) => {});
+		(client as unknown as { ws: unknown }).ws = { readyState: WebSocket.OPEN, send };
+		expect(client.sendMessage("thread-1", "hello", { fileIds: ["first", "second"] })).toBe(true);
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(send.mock.calls[0][0])).toMatchObject({
+			type: "message:send",
+			thread_id: "thread-1",
+			content: "hello",
+			file_ids: ["first", "second"],
+		});
 	});
 });
 

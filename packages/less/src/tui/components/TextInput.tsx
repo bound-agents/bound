@@ -14,8 +14,8 @@ interface SlashCompletion {
 	takesArgs?: boolean;
 }
 export interface TextInputProps {
-	/** Return `false` to refuse the submit and keep the draft. */
-	onSubmit: (value: string) => boolean | undefined | Promise<void>;
+	/** Return `false` to keep the draft, or resolve to `false` to restore it. */
+	onSubmit: (value: string) => boolean | undefined | Promise<boolean>;
 	placeholder?: string;
 	disabled?: boolean;
 	/** Available columns for text. When set, the component renders explicit
@@ -279,6 +279,7 @@ export function TextInput({
 		pos: 0,
 	});
 	const { value, pos } = state;
+	const submittingRef = useRef(false);
 
 	// Slash-command completion menu (derived)
 	// Active only while the buffer is a bare "/token" — the moment a space
@@ -444,13 +445,35 @@ export function TextInput({
 			}
 
 			if (key.return) {
-				// With the menu open, Enter runs the SELECTED command — the buffer
-				// may only hold "/mo" but the operator's intent is the highlighted
-				// "/model".
-				// onSubmit returning false refuses the submit and keeps the draft.
-				if (onSubmit(menuActive ? menuItems[menuSel].value : value) === false) return;
+				if (submittingRef.current) return;
+				// Enter runs the highlighted command, but on refusal restore what
+				// was actually in the input, not the expanded completion.
+				const result = onSubmit(menuActive ? menuItems[menuSel].value : value);
+				if (result === false) return;
 				setState({ value: "", pos: 0 });
 				setHist({ idx: null, draft: "" });
+				if (result instanceof Promise) {
+					submittingRef.current = true;
+					const restore = () => {
+						if (!value) return;
+						setState((current) => {
+							if (!current.value) return state;
+							const prefix = /\s$/.test(value) || /^\s/.test(current.value) ? value : `${value} `;
+							return { value: prefix + current.value, pos: prefix.length + current.pos };
+						});
+						detachHistory();
+					};
+					void result.then(
+						(accepted) => {
+							if (accepted === false) restore();
+							submittingRef.current = false;
+						},
+						() => {
+							restore();
+							submittingRef.current = false;
+						},
+					);
+				}
 				return;
 			}
 

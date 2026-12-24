@@ -27,6 +27,8 @@ Threads can be renamed inline from the header. Replies, reasoning, and tool call
 
 The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. Video attachments in MP4, WebM, QuickTime, or Ogg format are accepted up to 50 MB each and render in the message's media gallery; the composer rejects other video formats, and larger videos, before upload. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
 
+If you try to send while the connection is down, the composer keeps your draft and attachments. Send again when the connection returns; the draft does not send automatically.
+
 When an MCP server requests structured input or an out-of-band URL action during a tool call, an elicitation card appears inline in the thread so an operator can submit, decline, or cancel the request.
 
 Expand a `query` tool call to see its stored results. Each cell shows its type, so text such as `007`, numbers, `NULL`, and empty strings (`""`) stay distinct. Multiline values keep their line breaks and tabs. If a result was cut short or its types cannot be recovered, the table shows a notice. For results saved to a file, select **Inspect output** to open the same view without running the query again.

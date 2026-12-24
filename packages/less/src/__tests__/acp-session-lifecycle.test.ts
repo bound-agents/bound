@@ -43,6 +43,7 @@ function makeClient() {
 	const client = {
 		sendMessage(sessionId: string, content: unknown, opts: unknown) {
 			sent.push({ sessionId, content, opts });
+			return true;
 		},
 		async cancelThread(sessionId: string) {
 			if (cancelError) throw cancelError;
