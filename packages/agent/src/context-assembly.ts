@@ -46,6 +46,7 @@ import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
 import { listThreadSatellites } from "./delegation";
+import { buildErrandPin, loadCurrentErrand } from "./errand-pin";
 import { listAgentSkillIndex } from "./mcp-skills";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
 import { resolveOffloadPointer } from "./offload-recovery";
@@ -416,6 +417,8 @@ export interface ContextParams {
 	targetCapabilities?: BackendCapabilities;
 	/** Estimated token count for tool definitions (counted by caller since tools are at ChatParams level) */
 	toolTokenEstimate?: number;
+	/** Whether the aux's effective tool set includes the persisted errand recovery route. */
+	errandQueryAvailable?: boolean;
 	/** Model-resolved text appended to the stable system prompt. */
 	systemPromptSuffix?: string;
 	/** Optional system prompt addition from client connection. Appended to system suffix. */
@@ -2823,22 +2826,69 @@ Original output was too large for the context window. If you need the full conte
 			const threadRow = findThreadSummaryById(params.db, params.threadId);
 			summaryStateLabel = describeSummaryState(params.db, params.threadId).label;
 
-			const tieredResult = withChildSpan(
-				"context.helper.tiered-history-truncation",
-				() =>
-					tieredHistoryTruncation({
-						historyMessages,
-						historyTokenCounts: historyMessages.map(tokensForMessage),
-						historyBudget,
-						threadId: params.threadId,
-						threadSummary: threadRow?.summary ?? undefined,
-						recentHardCeiling,
-						historySourceIds: historyMessages.map((m) => getMessageSourceId(m) ?? null),
-						summaryState: summaryStateLabel,
-						olderOmittedCount: retrievalCapOmitted,
-					}),
-				{ history_message_count: historyMessages.length },
-			);
+			const runTiers = (history: LLMMessage[], reservedTokens = 0) =>
+				withChildSpan(
+					"context.helper.tiered-history-truncation",
+					() =>
+						tieredHistoryTruncation({
+							historyMessages: history,
+							historyTokenCounts: history.map(tokensForMessage),
+							historyBudget: Math.max(0, historyBudget - reservedTokens),
+							threadId: params.threadId,
+							threadSummary: threadRow?.summary ?? undefined,
+							recentHardCeiling: recentHardCeiling - reservedTokens,
+							historySourceIds: history.map((m) => getMessageSourceId(m) ?? null),
+							summaryState: summaryStateLabel,
+							olderOmittedCount: retrievalCapOmitted,
+						}),
+					{ history_message_count: history.length },
+				);
+
+			let tieredResult = runTiers(historyMessages);
+			let errandPin: ReturnType<typeof buildErrandPin> = null;
+			let reservedTokens = 0;
+			const current = noHistory ? null : loadCurrentErrand(params.db, params.threadId);
+			if (current) {
+				const id = current.errand.id;
+				const isErrand = (m: LLMMessage) => getMessageSourceId(m) === id;
+				// Do not resurrect explicitly purged instructions from the stored row.
+				const purged =
+					messages.some((m) => m.id === id) && !messagesAfterPurge.some((m) => m.id === id);
+				if (!purged && !tieredResult.recentMessages.some(isErrand)) {
+					const unpinnedHistory = historyMessages.filter((m) => !isErrand(m));
+					const recentFloorTokens = unpinnedHistory
+						.slice(-2)
+						.reduce((sum, m) => sum + tokensForMessage(m), 0);
+					const recentFloor = Math.max(1, recentFloorTokens);
+					const fitWithMarker = (markerTokens: number) => {
+						// Zero disables the allocator's clamp. Reserve the recent floor and
+						// the ancient marker, which can exceed its nominal allocation.
+						const pin = buildErrandPin({
+							threadId: params.threadId,
+							...current,
+							queryAvailable: params.errandQueryAvailable === true,
+							tokenBudget: recentHardCeiling - recentFloor - markerTokens,
+						});
+						if (!pin) return null;
+						const reserved = pin.tokens + markerTokens;
+						const tiers = runTiers(unpinnedHistory, reserved);
+						const { ancient, middle, recent } = tiers.tierTokens;
+						return {
+							pin,
+							reserved,
+							tiers,
+							fits: pin.tokens + ancient + middle + recent <= physicalHistoryHeadroom,
+						};
+					};
+					let fit = fitWithMarker(tieredResult.tierTokens.ancient);
+					if (fit && !fit.fits) fit = fitWithMarker(fit.tiers.tierTokens.ancient);
+					if (fit?.fits) {
+						errandPin = fit.pin;
+						reservedTokens = fit.reserved;
+						tieredResult = fit.tiers;
+					}
+				}
+			}
 
 			const remaining = tieredResult.recentMessages;
 			truncatedCount = tieredResult.ancientDropped + tieredResult.middleFolded;
@@ -2853,6 +2903,7 @@ Original output was too large for the context window. If you need the full conte
 			const truncationMarker: LLMMessage[] = [];
 			if (tieredResult.ancientMarker) truncationMarker.push(tieredResult.ancientMarker);
 			if (tieredResult.middleDigestMsg) truncationMarker.push(tieredResult.middleDigestMsg);
+			if (errandPin) truncationMarker.push({ role: "developer", content: errandPin.content });
 
 			// Re-append the detached volatile tail so it ALWAYS survives
 			// truncation, regardless of how aggressively the tiers cut history.
@@ -2866,7 +2917,7 @@ Original output was too large for the context window. If you need the full conte
 			// Recalculate history section tokens from the KEPT messages, not the
 			// pre-truncation total. Without this, context_debug reports wildly inflated
 			// token counts (e.g. 3M instead of 5k when thousands of messages were dropped).
-			if (truncatedCount > 0) {
+			if (truncatedCount > 0 || errandPin) {
 				let postTruncUserTokens = 0;
 				let postTruncAssistantTokens = 0;
 				let postTruncToolResultTokens = 0;
@@ -2902,6 +2953,7 @@ Original output was too large for the context window. If you need the full conte
 					if (tieredResult.tierTokens.middle > 0) {
 						newSections.push({ name: "middle-digest", tokens: tieredResult.tierTokens.middle });
 					}
+					if (errandPin) newSections.push({ name: "errand-pin", tokens: errandPin.tokens });
 					newSections.push({
 						name: "history",
 						tokens:
@@ -2929,6 +2981,7 @@ Original output was too large for the context window. If you need the full conte
 			startContextStage(budgetSpan, "context.stage-8-metric-recording").finish();
 
 			// Progressive fidelity debug info — present when the middle tier fired.
+			const tierBudget = Math.max(0, historyBudget - reservedTokens);
 			const progressiveFidelity =
 				tieredResult.middleFolded > 0
 					? {
@@ -2936,9 +2989,9 @@ Original output was too large for the context window. If you need the full conte
 							middleFolded: tieredResult.middleFolded,
 							recentKept: tieredResult.recentKept,
 							tierBudgets: {
-								ancient: Math.floor(historyBudget * ANCIENT_RATIO),
-								middle: Math.floor(historyBudget * MIDDLE_RATIO),
-								recent: Math.floor(historyBudget * RECENT_RATIO),
+								ancient: Math.floor(tierBudget * ANCIENT_RATIO),
+								middle: Math.floor(tierBudget * MIDDLE_RATIO),
+								recent: Math.floor(tierBudget * RECENT_RATIO),
 							},
 							tierTokens: tieredResult.tierTokens,
 						}
@@ -2956,7 +3009,10 @@ Original output was too large for the context window. If you need the full conte
 					recentKept: tieredResult.recentKept,
 				},
 				summaryState: summaryStateLabel,
-				fixedCostTokens: totalTokens - historyTokensBeforeReduction(bodyMessages, tokensForMessage),
+				fixedCostTokens:
+					totalTokens -
+					historyTokensBeforeReduction(bodyMessages, tokensForMessage) +
+					(errandPin?.tokens ?? 0),
 				effectiveTarget: truncationTarget,
 				exceptions: [...tieredResult.exceptions],
 			};

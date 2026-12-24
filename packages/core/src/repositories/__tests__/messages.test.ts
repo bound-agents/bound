@@ -21,6 +21,7 @@ import {
 	findToolResultByThreadAndCallId,
 	findUnresolvedBackgroundPlaceholder,
 	getLatestChangeLogHlcForRows,
+	listLiveMainSenderUserMessagesByThread,
 	listLiveMessageDeltaByThreadSince,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessageProjectionByThreadSince,
@@ -177,6 +178,40 @@ describe("messages repository finders", () => {
 			seed(db, { id: "m1" });
 			softDelete(db, "messages", "m1", SITE);
 			expect(findLiveMessageByIdAndThread(db, "m1", THREAD)).toBeNull();
+		});
+	});
+
+	describe("listLiveMainSenderUserMessagesByThread", () => {
+		const metadata = JSON.stringify({ sender_role: "main" });
+
+		it("ignores malformed and NULL metadata, other senders, roles, threads, and deleted rows", () => {
+			seed(db, { id: "malformed", metadata: "{not json" });
+			seed(db, { id: "no-metadata", metadata: null });
+			seed(db, { id: "operator", metadata: JSON.stringify({ sender_role: "user" }) });
+			seed(db, { id: "not-user", role: "developer", metadata });
+			seed(db, { id: "other-thread", thread_id: OTHER_THREAD, metadata });
+			seed(db, { id: "deleted", metadata });
+			softDelete(db, "messages", "deleted", SITE);
+			seed(db, { id: "errand", content: "full\nbody", metadata });
+
+			expect(listLiveMainSenderUserMessagesByThread(db, THREAD)).toEqual([
+				{
+					id: "errand",
+					content: "full\nbody",
+					created_at: makeMessage({ id: "errand" }).created_at,
+				},
+			]);
+		});
+
+		it("orders by timestamp then persisted id, independently of replica insertion order", () => {
+			seed(db, { id: "b", metadata });
+			seed(db, { id: "a", metadata });
+			seed(db, { id: "z", created_at: "2025-12-31T23:59:59.000Z", metadata });
+			expect(listLiveMainSenderUserMessagesByThread(db, THREAD).map((row) => row.id)).toEqual([
+				"z",
+				"a",
+				"b",
+			]);
 		});
 	});
 

@@ -325,6 +325,33 @@ function latestLiveCreatedAt(threadId: string) {
 }
 
 /**
+ * Live user-role rows a main agent dispatched into this thread, oldest first:
+ * the aux errand seeds (`metadata.sender_role = "main"`, see the aux tool's
+ * invoke). Malformed metadata never matches (and never throws).
+ */
+export function listLiveMainSenderUserMessagesByThread(
+	db: Database,
+	threadId: string,
+): Array<{ id: string; content: string; created_at: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(["id", "content", "created_at"])
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0)
+			.where("role", "=", "user")
+			.where(
+				sql<number>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.sender_role') = 'main' ELSE 0 END`,
+				"=",
+				1,
+			)
+			.orderBy("created_at", "asc")
+			.orderBy("id", "asc"),
+	);
+}
+
+/**
  * Columns the delta/projection readers select. They omit `exit_code` and
  * `metadata` (and the projections omit `deleted`) yet are typed `Message[]`, so
  * those three readers keep a `$castTo<Message>()`.

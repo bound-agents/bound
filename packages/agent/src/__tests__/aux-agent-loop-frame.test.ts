@@ -8,7 +8,7 @@ import {
 	saveStoredModelGroups,
 	saveStoredPromptAdditions,
 } from "@bound/core";
-import type { LLMBackend } from "@bound/llm";
+import type { LLMBackend, ToolDefinition } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
 import { TypedEventEmitter } from "@bound/shared";
@@ -68,6 +68,7 @@ interface LoopOpts {
 	threadId?: string;
 	connectionId?: string;
 	personaOverride?: string;
+	tools?: ToolDefinition[];
 }
 
 /** Surfaces the protected frame/tool seams and lets tests abort the inline wait. */
@@ -137,6 +138,7 @@ function makeLoop(
 			modelId: "test-model",
 			connectionId: opts.connectionId,
 			personaOverride: opts.personaOverride,
+			tools: opts.tools,
 		},
 	);
 	activeLoops.push(loop);
@@ -205,6 +207,45 @@ describe("AuxAgentLoop.prepareFrame (cold context assembly)", () => {
 			expect(value as number).toBeGreaterThanOrEqual(0);
 		}
 		expect(timing.totalMs as number).toBeGreaterThan(0);
+	});
+
+	it("only advertises errand recovery when the effective aux allowlist includes query", async () => {
+		const db = makeDb();
+		const threadId = "aux-thread";
+		const at = "2026-01-01T00:00:00.000Z";
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted, agent_id) VALUES (?, 'user-1', 'aux', 'local', ?, ?, ?, 0, 'agent-1')",
+			[threadId, at, at, at],
+		);
+		const insert = db.query(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, host_origin, deleted, metadata) VALUES (?, ?, ?, ?, ?, 'local', 0, ?)",
+		);
+		insert.run(
+			"errand",
+			threadId,
+			"user",
+			"instructions ".repeat(10_000),
+			at,
+			'{"sender_role":"main"}',
+		);
+		insert.run("first", threadId, "assistant", "I started.", "2026-01-01T00:00:01.000Z", null);
+		insert.run("last", threadId, "assistant", "Still working.", "2026-01-01T00:00:02.000Z", null);
+		const tool = (name: string): ToolDefinition => ({
+			type: "function",
+			function: { name, description: "test tool", parameters: { type: "object" } },
+		});
+		const read = tool("bms_read");
+		const restricted = makeLoop(db, { threadId, tools: [read] }).loop;
+		const allowed = makeLoop(db, { threadId, tools: [read, tool("query")] }).loop;
+		const getPin = async (loop: ProbeAuxLoop) =>
+			(await loop.callPrepareFrame(localResolution)).messages.find(
+				(m) =>
+					m.role === "developer" &&
+					typeof m.content === "string" &&
+					m.content.startsWith("[Errand pinned"),
+			)?.content;
+		expect(await getPin(restricted)).toContain("No recovery tool is available");
+		expect(await getPin(allowed)).toContain("Recover the full text with query:");
 	});
 
 	it("carries the persona override through to the assembled system prompt", async () => {

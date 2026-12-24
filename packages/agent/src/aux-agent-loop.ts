@@ -244,6 +244,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			topologyRole,
 			targetCapabilities: resolvedCaps ?? undefined,
 			toolTokenEstimate,
+			errandQueryAvailable: mergedTools?.some((tool) => tool.function.name === "query"),
 			truncationTargetTokens,
 			recentHardCeilingDeflator: 1,
 			platformInstructions: this.config.platformInstructions,
