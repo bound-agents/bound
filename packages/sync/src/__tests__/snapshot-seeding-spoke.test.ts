@@ -4,7 +4,7 @@
 // wsTransport (the DB-apply boundary) and a captured socket send, so the chunk
 // bookkeeping and ack emission are exercised without a live WebSocket.
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, jest } from "bun:test";
 
 import type { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
@@ -79,7 +79,9 @@ interface SpokeInjector {
 	symmetricKey: Uint8Array | null;
 	snapshotRowCount: number;
 	snapshotHlc: string | null;
-	ws: { readyState: number; send: (data: unknown) => void } | null;
+	ws: { readyState: number; bufferedAmount: number; send: (data: unknown) => void } | null;
+	stopped: boolean;
+	handleClose(): void;
 	reseedSent: boolean;
 	handleSnapshotBegin(payload: SnapshotBeginPayload): void;
 	handleSnapshotChunk(payload: SnapshotChunkPayload): void;
@@ -91,7 +93,8 @@ function captureSocket(client: WsSyncClient): Uint8Array[] {
 	const sent: Uint8Array[] = [];
 	(client as unknown as SpokeInjector).symmetricKey = symKey;
 	(client as unknown as SpokeInjector).ws = {
-		readyState: 1, // WebSocket.OPEN
+		readyState: WebSocket.OPEN,
+		bufferedAmount: 0,
 		send: (data: unknown) => {
 			sent.push(new Uint8Array(data as ArrayBufferLike));
 		},
@@ -105,6 +108,7 @@ describe("spoke snapshot seeding", () => {
 	afterEach(() => {
 		client?.close();
 		client = null;
+		jest.useRealTimers();
 	});
 
 	it("handleSnapshotBegin resets the row counter and marks reseed as satisfied", () => {
@@ -219,6 +223,57 @@ describe("spoke snapshot seeding", () => {
 		// State reset so a subsequent snapshot starts clean.
 		expect(inj.snapshotHlc).toBeNull();
 		expect(inj.snapshotRowCount).toBe(0);
+	});
+
+	it("discards the refused ACK when a newer snapshot begins", () => {
+		jest.useFakeTimers();
+		const { transport } = makeStubTransport();
+		const acked: string[] = [];
+		transport.markCredentialsSnapshotAcked = (peer) => acked.push(peer);
+		client = makeClient(transport);
+		client.updateBackpressureLimit(1);
+		const inj = client as unknown as SpokeInjector;
+		const sent = captureSocket(client);
+		const ws = inj.ws;
+		if (!ws) throw new Error("Expected a test socket");
+
+		ws.bufferedAmount = 2;
+		inj.handleSnapshotBegin({ snapshot_hlc: "2025-06-01T00:00:00.000Z_0000_hub", tables: [] });
+		inj.handleSnapshotEnd({ table_count: 0, row_count: 0 });
+		expect(acked).toEqual([]);
+		const hlc = "2025-06-01T00:00:00.000Z_0001_hub";
+		inj.handleSnapshotBegin({ snapshot_hlc: hlc, tables: [] });
+		ws.bufferedAmount = 0;
+		jest.advanceTimersByTime(1000);
+		expect(sent).toEqual([]);
+
+		inj.handleSnapshotEnd({ table_count: 0, row_count: 0 });
+		expect(sent).toHaveLength(1);
+		expect(decodeFrame(sent[0], symKey)).toEqual({
+			ok: true,
+			value: { type: WsMessageType.SNAPSHOT_ACK, payload: { snapshot_hlc: hlc } },
+		});
+		expect(acked).toEqual(["hub-site"]);
+	});
+
+	it("does not retry a refused ACK on a replacement socket after disconnect", () => {
+		jest.useFakeTimers();
+		client = makeClient(undefined);
+		client.updateBackpressureLimit(1);
+		const inj = client as unknown as SpokeInjector;
+		const sent = captureSocket(client);
+		if (!inj.ws) throw new Error("Expected a test socket");
+		inj.ws.bufferedAmount = 2;
+		inj.handleSnapshotBegin({ snapshot_hlc: "2025-06-01T00:00:00.000Z_0000_hub", tables: [] });
+		inj.handleSnapshotEnd({ table_count: 0, row_count: 0 });
+		expect(sent).toEqual([]);
+
+		inj.stopped = true; // Suppress the real reconnect; install the replacement below.
+		inj.handleClose();
+		inj.stopped = false;
+		const replacement = captureSocket(client);
+		jest.advanceTimersByTime(1000);
+		expect(replacement).toEqual([]);
 	});
 
 	it("handleSnapshotEnd sends no ACK when the begin HLC is missing", () => {

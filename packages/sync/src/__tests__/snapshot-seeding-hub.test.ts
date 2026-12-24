@@ -5,14 +5,15 @@
 // the snapshot path is now consistency-pull-first on connect).
 
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 
 import { CONSISTENCY_TABLES } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 
 import { clearColumnCache } from "../reducers.js";
+import { WsSyncClient } from "../ws-client.js";
 import type { SnapshotAckPayload, SnapshotChunkPayload } from "../ws-frames.js";
-import { decodeFrame, WsMessageType } from "../ws-frames.js";
+import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
 
 // Minimal schema with the first few SNAPSHOT_TABLE_ORDER tables plus the
@@ -346,6 +347,86 @@ describe("hub snapshot seeding — reseed and ack handlers", () => {
 		// Snapshot state cleared after ack.
 		const inj = transport as unknown as SnapshotStateInjector;
 		expect(inj.snapshotStates.has(peer)).toBe(false);
+	});
+
+	it("a refused spoke SNAPSHOT_ACK retries when writable and resumes the hub drain", () => {
+		jest.useFakeTimers();
+		const key = new Uint8Array(32).fill(7);
+		const stub = registerStubPeer(transport, peer, key);
+		const hlc = "2025-06-01T00:00:00.000Z_0000_hub";
+		const catchupHlc = "2025-06-01T00:00:00.000Z_0001_hub";
+		startSeed(transport, peer, hlc);
+		db.run("INSERT INTO change_log VALUES (?, ?, ?, ?, ?, ?)", [
+			catchupHlc,
+			"users",
+			"catchup",
+			"hub-site",
+			"2025-06-01T00:00:00.000Z",
+			JSON.stringify({ id: "catchup" }),
+		]);
+		const client = new WsSyncClient({
+			hubUrl: "http://localhost:3000",
+			privateKey: {} as CryptoKey,
+			keyManager: {} as ConstructorParameters<typeof WsSyncClient>[0]["keyManager"],
+			siteId: peer,
+			hubSiteId: "hub-site",
+			backpressureLimit: 1,
+			receiveTimeoutMs: 0,
+		});
+		const acked: SnapshotAckPayload[] = [];
+		const ws = {
+			readyState: WebSocket.OPEN,
+			bufferedAmount: 2,
+			close() {},
+			send(frame: Uint8Array) {
+				const ack = decodeFrame(frame, key);
+				if (!ack.ok || ack.value.type !== WsMessageType.SNAPSHOT_ACK) {
+					throw new Error("Expected SNAPSHOT_ACK");
+				}
+				acked.push(ack.value.payload);
+				transport.handleSnapshotAck(peer, ack.value.payload);
+			},
+		};
+		const spoke = client as unknown as {
+			ws: typeof ws;
+			symmetricKey: Uint8Array;
+			processFrame(frame: Uint8Array): void;
+		};
+		spoke.ws = ws;
+		spoke.symmetricKey = key;
+		try {
+			spoke.processFrame(
+				encodeFrame(WsMessageType.SNAPSHOT_BEGIN, { snapshot_hlc: hlc, tables: [] }, key),
+			);
+			spoke.processFrame(
+				encodeFrame(WsMessageType.SNAPSHOT_END, { table_count: 0, row_count: 0 }, key),
+			);
+			transport.drainChangelog(peer);
+			jest.advanceTimersByTime(1000);
+			expect(acked).toEqual([]);
+			expect(stub.frames).toEqual([]);
+
+			ws.bufferedAmount = 0;
+			jest.advanceTimersByTime(1000);
+			jest.advanceTimersByTime(1000); // No duplicate ACK on subsequent ticks.
+			expect(acked).toEqual([{ snapshot_hlc: hlc }]);
+			const frames = stub.frames.map((frame) => decodeFrame(frame, key));
+			expect(frames).toContainEqual({
+				ok: true,
+				value: { type: WsMessageType.DRAIN_COMPLETE, payload: { success: true } },
+			});
+			expect(frames).toContainEqual(
+				expect.objectContaining({
+					value: expect.objectContaining({
+						type: WsMessageType.CHANGELOG_PUSH,
+						payload: { entries: [expect.objectContaining({ hlc: catchupHlc })] },
+					}),
+				}),
+			);
+		} finally {
+			client.close();
+			jest.useRealTimers();
+		}
 	});
 
 	it("handleSnapshotAck without a tracked state does not create a cursor row", () => {

@@ -37,6 +37,9 @@ import { ConsistencyTimeoutError, type WsTransport } from "./ws-transport.js";
  */
 const DEAD_SOCKET_CHECK_INTERVAL_MS = 30_000;
 
+// Client WebSockets have no drain event. Poll only while a snapshot ACK is pending.
+const SNAPSHOT_ACK_RETRY_MS = 250;
+
 export interface WsClientConfig {
 	hubUrl: string; // e.g., "https://polaris.karashiiro.moe"
 	privateKey: CryptoKey;
@@ -138,6 +141,8 @@ export class WsSyncClient {
 
 	/** Snapshot seeding state (spoke-side): tracks the current snapshot_hlc. */
 	private snapshotHlc: string | null = null;
+	private pendingSnapshotAck: Uint8Array | null = null;
+	private snapshotAckRetryTimer: Timer | null = null;
 	/** Count of rows applied during the current snapshot session. */
 	private snapshotRowCount = 0;
 	/** Guard: only send RESEED_REQUEST once per WsSyncClient lifetime.
@@ -205,6 +210,7 @@ export class WsSyncClient {
 		try {
 			const { wsUrl } = this.deriveWsUrl(this.config.hubUrl);
 			const suite = this.config.keyManager.suite;
+			this.clearPendingSnapshotAck();
 			this.symmetricKey = null;
 			this.handshakeBacklog = null;
 			const pending = await createHandshakeInit(
@@ -464,6 +470,7 @@ export class WsSyncClient {
 	 */
 	close(): void {
 		this.stopped = true;
+		this.clearPendingSnapshotAck();
 		this.forceReconnectPending = false;
 		this.stopBackfillTimer();
 		this.stopReconnectBackfillTimer();
@@ -886,6 +893,7 @@ export class WsSyncClient {
 		}
 
 		// Reset snapshot state — a reconnection starts a fresh seeding session.
+		this.clearPendingSnapshotAck();
 		this.snapshotHlc = null;
 		this.snapshotRowCount = 0;
 
@@ -922,6 +930,7 @@ export class WsSyncClient {
 	 * Resets the per-session counter so interrupted seeding can be retried cleanly.
 	 */
 	private handleSnapshotBegin(payload: SnapshotBeginPayload): void {
+		this.clearPendingSnapshotAck();
 		this.snapshotHlc = payload.snapshot_hlc;
 		this.snapshotRowCount = 0;
 		this.reseedSent = true; // Hub is already seeding us — no need to request reseed
@@ -983,17 +992,41 @@ export class WsSyncClient {
 			`[snapshot] Snapshot complete: ${payload.table_count} tables, ${this.snapshotRowCount} rows applied`,
 		);
 
-		// Send acknowledgement so the hub can clean up and start the changelog drain.
-		if (this.snapshotHlc && this.symmetricKey) {
-			const ackPayload: SnapshotAckPayload = { snapshot_hlc: this.snapshotHlc };
-			const frame = encodeFrame(WsMessageType.SNAPSHOT_ACK, ackPayload, this.symmetricKey);
-			if (this.send(frame)) {
-				this.config.wsTransport?.markCredentialsSnapshotAcked?.(this.config.hubSiteId);
-			}
-		}
-
+		const snapshotHlc = this.snapshotHlc;
 		this.snapshotHlc = null;
 		this.snapshotRowCount = 0;
+		if (!snapshotHlc || !this.symmetricKey) return;
+
+		const ackPayload: SnapshotAckPayload = { snapshot_hlc: snapshotHlc };
+		this.pendingSnapshotAck = encodeFrame(
+			WsMessageType.SNAPSHOT_ACK,
+			ackPayload,
+			this.symmetricKey,
+		);
+		this.flushSnapshotAck();
+	}
+
+	private flushSnapshotAck(): void {
+		if (!this.pendingSnapshotAck) return;
+		if (this.send(this.pendingSnapshotAck)) {
+			this.clearPendingSnapshotAck();
+			this.config.wsTransport?.markCredentialsSnapshotAcked?.(this.config.hubSiteId);
+		} else if (this.connected && !this.snapshotAckRetryTimer) {
+			// Retry independently of receive liveness, which may be disabled and
+			// cannot rely on more traffic while the hub is waiting for this ACK.
+			this.snapshotAckRetryTimer = setTimeout(() => {
+				this.snapshotAckRetryTimer = null;
+				this.flushSnapshotAck();
+			}, SNAPSHOT_ACK_RETRY_MS);
+		}
+	}
+
+	private clearPendingSnapshotAck(): void {
+		this.pendingSnapshotAck = null;
+		if (this.snapshotAckRetryTimer) {
+			clearTimeout(this.snapshotAckRetryTimer);
+			this.snapshotAckRetryTimer = null;
+		}
 	}
 
 	private startBackfillTimer(): void {
