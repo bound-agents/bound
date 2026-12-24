@@ -470,7 +470,7 @@ describe("builtin root never reaches the network (#728)", () => {
 	test("a distro image keeps the requested network", async () => {
 		const { fake, executor } = executorWith({ kind: "file", path: image }, { network: "allow" });
 		await executor.exec("true");
-		expect(fake.boots[0]?.net).toEqual({ kind: "net", backend: { kind: "direct" } });
+		expect(fake.boots[0]?.net?.backend.kind).toBe("wisp");
 		await executor.dispose();
 	});
 

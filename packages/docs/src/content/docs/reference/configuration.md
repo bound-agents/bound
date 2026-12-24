@@ -331,7 +331,7 @@ are unaffected.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `jail` | bool | `false` | When `true`, boots the `bms_bash` guest without a network device (loopback only). When `false` or omitted, the guest has direct network access through the host's sockets. |
+| `jail` | bool | `false` | When `true`, boots the `bms_bash` guest without a network device (loopback only). When `false` or omitted, the guest can open TCP connections to any external host. UDP is refused, and so is every connection to this host's own addresses (see below). |
 | `allowed_hosts` | string[] | unset | Host names the guest may connect to, on any port. Entries are exact names (`api.github.com`), `*.` wildcards that match every subdomain but not the apex (`*.githubusercontent.com`), or IPv4 addresses. When set, every other host and all UDP traffic is refused. Cannot be combined with `jail: true`. |
 
 ```json
@@ -342,11 +342,26 @@ are unaffected.
 }
 ```
 
-`allowed_hosts` matches the host name the guest connects to, and Bound connects to that same name
+`allowed_hosts` matches the host name the guest connects to, and Bound resolves that same name
 itself, so a guest cannot reach an unlisted server by spoofing a name. A connection to a bare IP
 address is allowed only when that address is listed. Entries must be host names: a value with a
 scheme, port, or path, such as `https://api.github.com`, fails validation. A refused connection
 reaches the guest as a reset connection, not a DNS failure.
+
+Under every policy, Bound refuses guest connections to the host itself: loopback (`127.0.0.0/8`,
+`::1`), unspecified (`0.0.0.0`, `::`), the host's own interface addresses, and the IPv4-mapped
+IPv6 forms of each. Bound checks every address a name resolves to and connects to the address it
+checked, so a name that resolves to `127.0.0.1`, or changes its answer between lookups, cannot
+reach the web API or other local services. Listing such a name or address in `allowed_hosts` does
+not override this. The guest reaches Bound's own Responses API only at `http://bound` (see the
+[Responses API](/bound/reference/responses-api/)). Private network and link-local addresses, such
+as a NAS on `192.168.1.0/24`, stay reachable; use `allowed_hosts` or `jail` to restrict them.
+
+An unjailed guest carries TCP only. UDP is refused under every policy, including the default, so
+guest tools that send UDP themselves (`dig`, `nslookup` against an outside server, NTP, QUIC) fail.
+DNS inside the guest answers every name with a placeholder address from `198.18.0.0/15`, not the
+real one; Bound resolves the real address on the host when the guest connects. Commands that print
+or compare resolved addresses therefore show the placeholder.
 
 Bound does not filter guest traffic by URL, HTTP method, or header, so it rejects
 `allowedUrlPrefixes`, `allowedMethods`, and `transform` with a validation error that names the

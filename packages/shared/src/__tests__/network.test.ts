@@ -1,5 +1,62 @@
 import { describe, expect, it } from "bun:test";
-import { isBlockedAddress } from "../network.js";
+import { canonicalIpAddress, isBlockedAddress, isHostLocalAddress } from "../network.js";
+
+describe("canonicalIpAddress", () => {
+	it.each([
+		["012.0.0.5", "12.0.0.5"],
+		["127.000.000.001", "127.0.0.1"],
+		["::FFFF:203.0.113.9", "203.0.113.9"],
+		["::ffff:cb00:7109", "203.0.113.9"],
+		["[::1]", "0:0:0:0:0:0:0:1"],
+		["2001:DB8:0:0::0A", "2001:db8:0:0:0:0:0:a"],
+	])("spells %s as %s", (input, expected) => {
+		expect(canonicalIpAddress(input)).toBe(expected);
+	});
+
+	it.each(["0177.0.0.1", "0x7f.0.0.1", "2130706433", "example.com", "fe80::1%en0", ""])(
+		"rejects %s, which is not a literal this parser reads unambiguously",
+		(input) => {
+			expect(canonicalIpAddress(input)).toBeNull();
+		},
+	);
+});
+
+describe("isHostLocalAddress", () => {
+	it.each([
+		"127.0.0.1",
+		"127.255.0.9",
+		"0.0.0.0",
+		"0.1.2.3",
+		"::1",
+		"::",
+		"[::1]",
+		"::ffff:127.0.0.1",
+		"::ffff:7f00:1",
+		"::127.0.0.1",
+		"::ffff:0.0.0.0",
+		"0:0:0:0:0:0:0:1",
+		"not-an-address",
+		"",
+	])("treats %s as host-local", (address) => {
+		expect(isHostLocalAddress(address)).toBe(true);
+	});
+
+	it("matches the host's own interface addresses in any notation", () => {
+		const own = ["192.0.2.7", "2001:db8::7"];
+		expect(isHostLocalAddress("192.0.2.7", own)).toBe(true);
+		expect(isHostLocalAddress("::ffff:192.0.2.7", own)).toBe(true);
+		expect(isHostLocalAddress("::ffff:c000:207", own)).toBe(true);
+		expect(isHostLocalAddress("2001:DB8:0::7", own)).toBe(true);
+		expect(isHostLocalAddress("192.0.2.8", own)).toBe(false);
+	});
+
+	it.each(["8.8.8.8", "192.168.1.20", "10.0.0.5", "169.254.169.254", "2001:4860:4860::8888"])(
+		"leaves %s to other policy (not host-local)",
+		(address) => {
+			expect(isHostLocalAddress(address)).toBe(false);
+		},
+	);
+});
 
 describe("isBlockedAddress", () => {
 	it.each([

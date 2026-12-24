@@ -10,11 +10,12 @@
  * Wisp carries the host *name*: the guest's DNS lookups are answered inside
  * the worker with placeholder addresses, and each TCP stream's CONNECT names
  * the host the guest looked up. The relay checks that name against the
- * allowlist and, when it matches, dials that same name itself, so the
- * connection always goes where the check said (no SNI or Host header to
- * spoof). Raw IPv4 connects carry the address string and match only an IPv4
- * entry. UDP streams are refused. Matching is by host name only; ports are
- * not restricted, and URLs, methods, and headers are never inspected.
+ * allowlist, resolves it on the host once, and dials the checked addresses
+ * (never the name), so the connection always goes where the check said (no
+ * SNI or Host header to spoof). Raw IP connects carry the address string and
+ * match only an identical entry. UDP streams are refused. Matching is by host
+ * name only; ports are not restricted, and URLs, methods, and headers are
+ * never inspected.
  *
  * Internal routes (#615) map one `(name, port)` pair the guest dials, such as
  * `bound:80`, to a fixed loopback target on this host. They are checked before
@@ -23,11 +24,23 @@
  * `bound` on any other port is refused. `allowAll` admits every external name
  * (an unrestricted guest that still needs the internal routes).
  *
+ * Host-address guard: an external name is resolved on the host, refused when
+ * any answer names this host itself (loopback, unspecified, or one of its own
+ * interface addresses, in IPv4, IPv6, or IPv4-mapped form), and the checked
+ * answers are dialed in canonical form and in answer order, with a limit on
+ * attempts and one deadline covering DNS and all attempts. There is no second
+ * lookup, so rebinding cannot reach host services. Internal routes are the
+ * one explicit path to those.
+ * Private LAN and link-local addresses stay reachable.
+ *
  * The server binds 127.0.0.1 on an ephemeral port and accepts upgrades only on
  * a random per-relay path, so another local process cannot use it as a proxy
  * without reading this process's memory.
  */
 
+import { lookup } from "node:dns/promises";
+import { networkInterfaces } from "node:os";
+import { canonicalIpAddress, isHostLocalAddress } from "@bound/shared";
 import type { Server, ServerWebSocket, Socket } from "bun";
 
 const TYPE_CONNECT = 1;
@@ -39,11 +52,16 @@ const STREAM_TCP = 1;
 const CLOSE_VOLUNTARY = 0x02;
 const CLOSE_NETWORK_ERROR = 0x03;
 const CLOSE_INVALID_INFO = 0x41;
+const CLOSE_UNREACHABLE = 0x42;
 const CLOSE_REFUSED = 0x44;
 const CLOSE_BLOCKED = 0x48;
 
 /** Packets a stream may send before the relay grants more (Wisp CONTINUE). */
 const STREAM_CREDIT = 128;
+
+const CONNECT_DEADLINE_MS = 15_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 3_000;
+const MAX_DIAL_ADDRESSES = 4;
 
 /** Lower-case, no trailing dot: the form allowlist entries and names compare in. */
 export function normalizeHostName(name: string): string {
@@ -80,14 +98,53 @@ export interface HostRelayInternalRoute {
 	readonly target: { readonly host: string; readonly port: number };
 }
 
+/** Resolve a host name to every address it answers with. */
+type RelayResolveHost = (host: string) => Promise<readonly string[]>;
+
+interface DialTarget {
+	host: string;
+	port: number;
+}
+
+/** The host's own interface addresses, read live so a new NIC is covered. */
+function ownInterfaceAddresses(): string[] {
+	const out: string[] = [];
+	for (const entries of Object.values(networkInterfaces())) {
+		for (const entry of entries ?? []) out.push(entry.address);
+	}
+	return out;
+}
+
+/** Production guard: refuse addresses that name this host itself. */
+function isRefusedGuestAddress(address: string): boolean {
+	return isHostLocalAddress(address, ownInterfaceAddresses());
+}
+
+const resolveOnHost: RelayResolveHost = async (host) =>
+	(await lookup(host, { all: true, verbatim: true })).map(({ address }) => address);
+
 export interface HostAllowlistRelayOptions {
 	allowedHosts: readonly string[];
 	/** Admit every external name (the allowlist is ignored). Default false. */
 	allowAll?: boolean;
 	/** Fixed `(name, port)` routes checked before the allowlist (#615). */
 	internalRoutes?: readonly HostRelayInternalRoute[];
-	/** Where an allowed `(host, port)` is dialed; defaults to the same pair (tests). */
-	dial?: (host: string, port: number) => { host: string; port: number };
+	/** DNS for external names (tests); defaults to the host resolver. */
+	resolve?: RelayResolveHost;
+	/** Whether a resolved address is refused (tests); defaults to {@link isRefusedGuestAddress}. */
+	isRefusedAddress?: (address: string) => boolean;
+	/**
+	 * Where an allowed, address-checked connect is dialed (tests), called once
+	 * per checked address in the order they are tried. Defaults to the
+	 * canonical `address` itself, never the name.
+	 */
+	dial?: (host: string, port: number, address: string) => DialTarget;
+	/** TCP connect implementation (tests); defaults to Bun.connect. */
+	connect?: typeof Bun.connect<undefined>;
+	/** Overall connect budget override (tests), including DNS. Default 15 s. */
+	connectDeadlineMs?: number;
+	/** Per-address connect timeout before fallback. Default 3 s. */
+	connectTimeoutMs?: number;
 	/** Called for each refused connect, with the requested name and port. */
 	onBlocked?: (host: string, port: number) => void;
 }
@@ -106,6 +163,10 @@ interface RelayStream {
 	queue: Uint8Array[];
 	received: number;
 	closed: boolean;
+	cancelLookup: (() => void) | null;
+	deadline: number;
+	deadlineTimer: ReturnType<typeof setTimeout> | null;
+	attemptTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Session {
@@ -135,7 +196,13 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 		target: { host: route.target.host, port: route.target.port },
 	}));
 	const internalNames = new Set(internalRoutes.map((route) => route.host));
-	const dial = options.dial ?? ((host: string, port: number) => ({ host, port }));
+	const dial =
+		options.dial ?? ((_host: string, port: number, address: string) => ({ host: address, port }));
+	const resolve = options.resolve ?? resolveOnHost;
+	const isRefusedAddress = options.isRefusedAddress ?? isRefusedGuestAddress;
+	const connect = options.connect ?? Bun.connect<undefined>;
+	const connectDeadlineMs = options.connectDeadlineMs ?? CONNECT_DEADLINE_MS;
+	const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 	const token = crypto.randomUUID();
 	const sessions = new Set<ServerWebSocket<Session>>();
 	const decoder = new TextDecoder();
@@ -144,13 +211,31 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 		ws.send(packet(TYPE_CLOSE, id, Uint8Array.of(reason)));
 	}
 
+	function clearConnectTimers(stream: RelayStream): void {
+		if (stream.deadlineTimer !== null) clearTimeout(stream.deadlineTimer);
+		if (stream.attemptTimer !== null) clearTimeout(stream.attemptTimer);
+		stream.deadlineTimer = stream.attemptTimer = null;
+	}
+
 	function dropStream(ws: ServerWebSocket<Session>, id: number, reason: number | null): void {
 		const stream = ws.data.streams.get(id);
 		if (!stream || stream.closed) return;
 		stream.closed = true;
+		stream.cancelLookup?.();
+		stream.cancelLookup = null;
+		clearConnectTimers(stream);
 		ws.data.streams.delete(id);
+		stream.queue.length = 0;
 		stream.socket?.end();
+		stream.socket = null;
 		if (reason !== null) sendClose(ws, id, reason);
+	}
+
+	function canConnect(ws: ServerWebSocket<Session>, id: number, stream: RelayStream): boolean {
+		if (stream.closed) return false;
+		if (performance.now() < stream.deadline) return true;
+		dropStream(ws, id, CLOSE_UNREACHABLE);
+		return false;
 	}
 
 	/** Write queued guest bytes; grant more credit once the queue is empty. */
@@ -197,38 +282,117 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 			sendClose(ws, id, CLOSE_BLOCKED);
 			return;
 		}
-		const stream: RelayStream = { socket: null, queue: [], received: 0, closed: false };
+		const stream: RelayStream = {
+			socket: null,
+			queue: [],
+			received: 0,
+			closed: false,
+			cancelLookup: null,
+			deadline: performance.now() + connectDeadlineMs,
+			deadlineTimer: setTimeout(() => dropStream(ws, id, CLOSE_UNREACHABLE), connectDeadlineMs),
+			attemptTimer: null,
+		};
 		ws.data.streams.set(id, stream);
-		const target = internal ? internal.target : dial(host, port);
-		Bun.connect<undefined>({
-			hostname: target.host,
-			port: target.port,
-			socket: {
-				open(socket) {
-					if (stream.closed) {
-						socket.end();
-						return;
-					}
-					stream.socket = socket;
-					flush(ws, id, stream);
+		if (internal) {
+			openOutbound(ws, id, stream, [() => internal.target]);
+			return;
+		}
+		// The host resolver cannot be cancelled. Settle the wrapper on stream
+		// close so a stalled lookup cannot retain the guest session.
+		const literal = canonicalIpAddress(host);
+		const answers = literal !== null ? Promise.resolve([literal]) : resolve(host);
+		const resolved = Promise.withResolvers<readonly string[] | null>();
+		stream.cancelLookup = () => resolved.resolve(null);
+		void answers.then(resolved.resolve, () => resolved.resolve([]));
+		void resolved.promise.then((answers) => {
+			stream.cancelLookup = null;
+			if (answers === null || !canConnect(ws, id, stream)) return;
+			if (answers.length === 0) {
+				dropStream(ws, id, CLOSE_UNREACHABLE);
+				return;
+			}
+			const checked = new Set<string>();
+			for (const answer of answers) {
+				const canonical = canonicalIpAddress(answer);
+				if (canonical === null || isRefusedAddress(canonical)) {
+					options.onBlocked?.(host, port);
+					dropStream(ws, id, CLOSE_BLOCKED);
+					return;
+				}
+				// Cap dialing, not validation: a local answer at the end still blocks.
+				if (checked.size < MAX_DIAL_ADDRESSES) checked.add(canonical);
+			}
+			openOutbound(
+				ws,
+				id,
+				stream,
+				[...checked].map((address) => () => dial(host, port, address)),
+			);
+		});
+	}
+
+	/**
+	 * Dial `targets` in order, resolving each lazily when its turn comes. A
+	 * target that refuses, errors before opening, or does not open within the
+	 * connect timeout is abandoned for the next one; the stream closes as
+	 * refused once every target has failed.
+	 */
+	function openOutbound(
+		ws: ServerWebSocket<Session>,
+		id: number,
+		stream: RelayStream,
+		targets: readonly (() => DialTarget)[],
+	): void {
+		const attempt = (index: number): void => {
+			if (!canConnect(ws, id, stream)) return;
+			const target = targets[index]?.();
+			if (!target) {
+				dropStream(ws, id, CLOSE_REFUSED);
+				return;
+			}
+			let settled = false;
+			const next = () => {
+				if (settled) return;
+				settled = true;
+				if (stream.attemptTimer !== null) clearTimeout(stream.attemptTimer);
+				stream.attemptTimer = null;
+				attempt(index + 1);
+			};
+			stream.attemptTimer = setTimeout(next, connectTimeoutMs);
+			void connect({
+				hostname: target.host,
+				port: target.port,
+				socket: {
+					open(socket) {
+						if (settled || !canConnect(ws, id, stream)) {
+							socket.terminate();
+							return;
+						}
+						settled = true;
+						clearConnectTimers(stream);
+						stream.socket = socket;
+						flush(ws, id, stream);
+					},
+					data(socket, data) {
+						if (stream.socket === socket && !stream.closed) ws.send(packet(TYPE_DATA, id, data));
+					},
+					drain(socket) {
+						if (stream.socket === socket) flush(ws, id, stream);
+					},
+					close(socket) {
+						if (stream.socket === socket) dropStream(ws, id, CLOSE_VOLUNTARY);
+					},
+					error(socket) {
+						if (stream.socket === socket) dropStream(ws, id, CLOSE_NETWORK_ERROR);
+						else next();
+					},
+					connectError() {
+						next();
+					},
 				},
-				data(_socket, data) {
-					if (!stream.closed) ws.send(packet(TYPE_DATA, id, data));
-				},
-				drain() {
-					flush(ws, id, stream);
-				},
-				close() {
-					dropStream(ws, id, CLOSE_VOLUNTARY);
-				},
-				error() {
-					dropStream(ws, id, CLOSE_NETWORK_ERROR);
-				},
-				connectError() {
-					dropStream(ws, id, CLOSE_REFUSED);
-				},
-			},
-		}).catch(() => dropStream(ws, id, CLOSE_REFUSED));
+			}).catch(next);
+		};
+		attempt(0);
 	}
 
 	function onPacket(ws: ServerWebSocket<Session>, message: Uint8Array): void {

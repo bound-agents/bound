@@ -375,7 +375,7 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		await executor.dispose();
 	});
 
-	test("network defaults to deny and boots with no net device; allow passes the direct net spec", async () => {
+	test("network defaults to deny and boots with no net device; allow boots over the guarded wisp relay", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const bootNets: unknown[] = [];
 		const boot = (network?: "allow" | "deny") =>
@@ -397,7 +397,8 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		expect(open.network).toBe("allow");
 		await open.exec("true");
 		await open.dispose();
-		expect(bootNets).toEqual([undefined, { kind: "net", backend: { kind: "direct" } }]);
+		expect(bootNets[0]).toBeUndefined();
+		expect((bootNets[1] as { backend: { kind: string } }).backend.kind).toBe("wisp");
 		expect(() =>
 			createUnkernelExecutor({ clusterFs: fs, network: "open" as unknown as "allow" }),
 		).toThrow(TypeError);
@@ -571,7 +572,8 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 
 		await executor.exec("true");
 		expect(executor.bootCount).toBe(2);
-		expect(bootNets).toEqual([{ kind: "net", backend: { kind: "direct" } }, undefined]);
+		expect((bootNets[0] as { backend: { kind: string } }).backend.kind).toBe("wisp");
+		expect(bootNets[1]).toBeUndefined();
 		expect(() => executor.setNetwork("open" as unknown as "allow")).toThrow(TypeError);
 		await executor.dispose();
 	});

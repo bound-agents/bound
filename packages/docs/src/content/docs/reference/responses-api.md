@@ -171,8 +171,9 @@ table lists failures for unknown or unavailable models.
 Commands in a `bms_bash` guest reach this host's Responses API at `http://bound/v1/responses`
 (and the model list at `http://bound/v1/models`), even when the guest's network is jailed or
 limited to an `allowed_hosts` list. Only those two paths answer on `bound`, and only on port 80;
-the web API on the web port stays unreachable from the guest. BMS-jailed MCP servers do not get
-this route.
+the web API and every other service on this host stay unreachable from the guest, including
+through a name that resolves to `127.0.0.1` or to the host's own addresses. BMS-jailed MCP
+servers do not get this route.
 
 The internal listener also [rejects cross-origin browser requests](/bound/reference/http-api/).
 Guest commands such as `curl` can still call it without an `Origin` header.

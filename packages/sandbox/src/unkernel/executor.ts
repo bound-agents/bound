@@ -23,10 +23,10 @@
  *
  * Containment:
  * - Network follows `network`: `"deny"` (the default) never passes `net`, so
- *   the guest has only `lo`; `"allow"` gives it an `eth0` over the host's
- *   sockets (unkernel's `direct` backend); `{ allowedHosts }` gives it an
- *   `eth0` over the `wisp` backend, pointed at a per-VM host-name allowlist
- *   relay on this thread (`host-allowlist-relay.ts`).
+ *   the guest has only `lo`; `"allow"` and `{ allowedHosts }` give it an
+ *   `eth0` over the `wisp` backend, pointed at a per-VM relay on this thread
+ *   (`host-allowlist-relay.ts`) that admits every name or only the listed
+ *   ones, and refuses connects that resolve to this host's own addresses.
  * - A fixed guest memory size (`memoryMiB`, bounded), one CPU, no JIT, no
  *   disks, no display/sound/USB/serial devices.
  * - Host commands are only the ones the owner registers (`commands`,
@@ -180,8 +180,9 @@ export type UnkernelSupport =
 
 /**
  * Guest networking: `"deny"` boots with no network device, `"allow"` with one
- * over the host's sockets, and `{ allowedHosts }` with one whose TCP
- * connections reach only the listed host names (#551).
+ * whose TCP connections reach any external host, and `{ allowedHosts }` with
+ * one whose TCP connections reach only the listed host names (#551). Neither
+ * reaches this host's own addresses; only internal routes do.
  */
 export type UnkernelNetworkPolicy = "allow" | "deny" | UnkernelHostAllowlist;
 
@@ -200,9 +201,6 @@ export function sameUnkernelNetworkPolicy(
 	const right = [...new Set(b.allowedHosts)].sort();
 	return left.length === right.length && left.every((host, i) => host === right[i]);
 }
-
-/** The `net` spec an `"allow"` guest boots with; worker mode takes a spec only. */
-const UNKERNEL_DIRECT_NET = { kind: "net", backend: { kind: "direct" } } as const;
 
 /** The `net` spec a relayed guest boots with: wisp to the VM's relay. */
 function allowlistNetSpec(relay: HostAllowlistRelay) {
@@ -263,9 +261,9 @@ export interface UnkernelExecutorOptions {
 	worker?: boolean;
 	/**
 	 * Guest networking. `"deny"` (default): no network device, only loopback.
-	 * `"allow"`: an `eth0` over the host's sockets (unkernel `direct` backend).
+	 * `"allow"`: an `eth0` whose TCP connections reach any external host.
 	 * `{ allowedHosts }`: an `eth0` whose TCP connections reach only those host
-	 * names; UDP and every other name are refused.
+	 * names. Both refuse UDP and every address of this host itself.
 	 */
 	network?: UnkernelNetworkPolicy;
 	/** Override the platform/arch reported in `support.target` (tests). */
@@ -1009,21 +1007,18 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		// are host-side plain-HTTP services, stay reachable.
 		const externalNetwork: UnkernelNetworkPolicy = distro ? bootNetwork : "deny";
 		const bootRoutes = options.internalRoutes?.() ?? [];
+		// Every networked boot goes through the relay, which refuses connects to
+		// this host's own addresses; unkernel's `direct` backend would dial
+		// whatever the guest asks for, host loopback included.
 		const relay =
-			bootRoutes.length > 0
+			bootRoutes.length > 0 || externalNetwork !== "deny"
 				? startHostAllowlistRelay({
 						allowedHosts: typeof externalNetwork === "object" ? externalNetwork.allowedHosts : [],
 						allowAll: externalNetwork === "allow",
 						internalRoutes: bootRoutes,
 					})
-				: typeof externalNetwork === "object"
-					? startHostAllowlistRelay({ allowedHosts: externalNetwork.allowedHosts })
-					: null;
-		const bootNet = relay
-			? allowlistNetSpec(relay)
-			: externalNetwork === "allow"
-				? UNKERNEL_DIRECT_NET
-				: undefined;
+				: null;
+		const bootNet = relay ? allowlistNetSpec(relay) : undefined;
 		bootCount++;
 		activeDistro = distro;
 		activeDataDisk = distro ? dataDisk : null;

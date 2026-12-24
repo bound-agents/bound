@@ -35,6 +35,64 @@ export function isBlockedAddress(address: string): boolean {
 	return false;
 }
 
+/**
+ * The 8 × 16-bit form of an address, with every IPv4 address (dotted, IPv4-mapped
+ * `::ffff:a.b.c.d`, or IPv4-compatible `::a.b.c.d`) folded to its IPv4-mapped form
+ * so equal hosts compare equal whatever notation names them. Null when invalid.
+ */
+function canonicalAddress(address: string): number[] | null {
+	const bare = address.replace(/^\[|\]$/g, "");
+	const ipv4 = parseIpv4(bare);
+	if (ipv4) return [0, 0, 0, 0, 0, 0xffff, (ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]];
+	const ipv6 = parseIpv6(bare);
+	if (!ipv6) return null;
+	const compatible =
+		ipv6.slice(0, 6).every((part) => part === 0) && !(ipv6[6] === 0 && ipv6[7] <= 1);
+	return compatible ? [0, 0, 0, 0, 0, 0xffff, ipv6[6], ipv6[7]] : ipv6;
+}
+
+/**
+ * Whether `address` names this host itself: loopback (`127.0.0.0/8`, `::1`),
+ * unspecified (`0.0.0.0/8`, `::`), either in IPv4-mapped or IPv4-compatible
+ * IPv6 form, or one of `interfaceAddresses` (the host's own NIC addresses, in
+ * any notation). Invalid addresses count as host-local: callers use this as a
+ * deny-by-default check after DNS resolution. Private LAN ranges are not
+ * host-local; {@link isBlockedAddress} is the stricter public-only check.
+ */
+export function isHostLocalAddress(
+	address: string,
+	interfaceAddresses: readonly string[] = [],
+): boolean {
+	const parts = canonicalAddress(address);
+	if (!parts) return true;
+	if (parts.every((part) => part === 0)) return true;
+	if (parts.slice(0, 7).every((part) => part === 0) && parts[7] === 1) return true;
+	if (parts.slice(0, 5).every((part) => part === 0) && parts[5] === 0xffff) {
+		const firstOctet = parts[6] >> 8;
+		if (firstOctet === 127 || firstOctet === 0) return true;
+	}
+	const key = parts.join(":");
+	return interfaceAddresses.some((own) => canonicalAddress(own)?.join(":") === key);
+}
+
+/**
+ * The one spelling of an IP literal that every dialer reads the same way:
+ * dotted decimal for IPv4 (so `012.0.0.5` becomes `12.0.0.5`, never octal
+ * `10.0.0.5`) and for IPv4-mapped IPv6, lower-case hex groups for other IPv6.
+ * Null when `address` is not an IP literal this module parses.
+ */
+export function canonicalIpAddress(address: string): string | null {
+	const bare = address.replace(/^\[|\]$/g, "");
+	const ipv4 = parseIpv4(bare);
+	if (ipv4) return ipv4.join(".");
+	const ipv6 = parseIpv6(bare);
+	if (!ipv6) return null;
+	if (ipv6.slice(0, 5).every((part) => part === 0) && ipv6[5] === 0xffff) {
+		return [ipv6[6] >> 8, ipv6[6] & 0xff, ipv6[7] >> 8, ipv6[7] & 0xff].join(".");
+	}
+	return ipv6.map((part) => part.toString(16)).join(":");
+}
+
 function parseIpv4(address: string): [number, number, number, number] | null {
 	const parts = address.split(".");
 	if (parts.length !== 4) return null;
