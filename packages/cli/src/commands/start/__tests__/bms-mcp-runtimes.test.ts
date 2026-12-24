@@ -123,4 +123,29 @@ describe("BMS MCP runtimes (#817)", () => {
 		expect(log).not.toContain("spawn");
 		await host.dispose();
 	});
+	it("does not spawn after disposal while runtime preparation is in flight", async () => {
+		const checking = Promise.withResolvers<void>();
+		const checked = Promise.withResolvers<void>();
+		const log: string[] = [];
+		const executor = runtimeExecutor(new Set(["bun"]), log);
+		const check = executor.exec.bind(executor);
+		executor.exec = async (script) => {
+			checking.resolve();
+			await checked.promise;
+			return check(script);
+		};
+		const host = createBmsMcpHost({
+			clusterFs: {} as never,
+			logger: { warn() {}, info() {}, debug() {} },
+			createExecutor: () => executor as never,
+		});
+		const spawn = host.spawnerFor({ name: "test", transport: "bms", command: "bun" });
+		const inFlight = spawn();
+		await checking.promise;
+		await host.dispose();
+		checked.resolve();
+		await expect(inFlight).rejects.toThrow("disposed");
+		await expect(spawn()).rejects.toThrow("disposed");
+		expect(log).not.toContain("spawn");
+	});
 });

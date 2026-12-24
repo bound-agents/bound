@@ -242,6 +242,7 @@ function withTimeout<T>(
 interface McpConnectTimeouts {
 	connectMs?: number;
 	disconnectMs?: number;
+	signal?: AbortSignal;
 }
 
 async function connectMcpServer(
@@ -262,15 +263,21 @@ async function connectMcpServer(
 		client = built;
 		const tools = await withTimeout(
 			(async () => {
-				await built.connect();
+				await built.connect(timeouts.signal);
+				timeouts.signal?.throwIfAborted();
 				return built.listTools();
 			})(),
 			timeouts.connectMs,
 			"connect",
 			serverCfg.name,
 		);
+		timeouts.signal?.throwIfAborted();
 		return { ok: true, serverCfg: effectiveCfg, client, tools };
 	} catch (error) {
+		if (timeouts.signal?.aborted) {
+			void client?.disconnect().catch(() => {});
+			return { ok: false, serverCfg, error };
+		}
 		// R-MO13: a connect-time 401/403 from an oauth-configured server makes the
 		// provider raise a challenge and throw AuthChallengeRaisedError. That is NOT
 		// a dead connect failure — the server is pending auth. Keep the client (its
@@ -478,6 +485,11 @@ export function diffMcpConfigs(oldConfig: McpConfig, newConfig: McpConfig): McpS
  * Configuration for MCP hot-reload.
  */
 export interface McpReloadConfig {
+	signal?: AbortSignal;
+	/** Retry publication of already-applied connection changes. */
+	refresh?: boolean;
+	/** Connection state is live before command and capability publication. */
+	onConnectionsApplied?: (failed: readonly string[]) => void;
 	appContext: AppContext;
 	/** The shared mutable client map — mutated in place. */
 	mcpClientsMap: Map<string, MCPClient>;
@@ -534,6 +546,7 @@ export interface McpReloadResult {
  * Config for an in-place reconnect of one server whose OAuth challenge resolved.
  */
 export interface McpReconnectConfig {
+	signal?: AbortSignal;
 	appContext: AppContext;
 	/** The shared mutable client map — read, not mutated (the server stays in it). */
 	mcpClientsMap: Map<string, MCPClient>;
@@ -587,7 +600,8 @@ export interface McpReconnectConfig {
 export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Promise<void> {
 	const { appContext, mcpClientsMap, mcpServerNames, confirmGates, sandbox, commandContext } =
 		config;
-	const { serverName } = config;
+	const { serverName, signal } = config;
+	signal?.throwIfAborted();
 	const connectMs = config.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
 	const disconnectMs = config.disconnectTimeoutMs ?? MCP_DISCONNECT_TIMEOUT_MS;
 	const logger = appContext.logger;
@@ -611,18 +625,21 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 			}
 		}
 		try {
-			await withTimeout(existing.connect(), connectMs, "connect", serverName);
+			signal?.throwIfAborted();
+			await withTimeout(existing.connect(signal), connectMs, "connect", serverName);
 		} finally {
 			// A fresh client joins the map even when its connect raises a new
 			// challenge, so the next resolution finds it parked (R-MO13b).
-			if (fresh) {
+			if (fresh && !signal?.aborted) {
 				mcpClientsMap.set(serverName, existing);
 				mcpServerNames.add(serverName);
 			}
 		}
 
+		signal?.throwIfAborted();
 		// Regenerate commands from the full client map and re-sync the guest.
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
+		signal?.throwIfAborted();
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
 			appContext.db,
 			appContext.siteId,
@@ -635,6 +652,7 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 			commandContext,
 			logger,
 		);
+		signal?.throwIfAborted();
 		const allDefinitions = [...mcpCommands, ...remoteMcpCommands];
 		appContext.commandRegistry = allDefinitions.map((d) => ({
 			name: d.name,
@@ -651,6 +669,10 @@ export async function reconnectResolvedMcpServer(config: McpReconnectConfig): Pr
 			toolCount,
 		});
 	} catch (error) {
+		if (signal?.aborted) {
+			if (fresh) void existing.disconnect().catch(() => {});
+			return;
+		}
 		logger.warn("[mcp-oauth] reconnect after resolved grant failed", {
 			server: serverName,
 			error: formatError(error),
@@ -683,6 +705,8 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		oldConfig,
 		newConfig,
 	} = config;
+	const { signal } = config;
+	signal?.throwIfAborted();
 	const logger = appContext.logger;
 	const connectMs = config.connectTimeoutMs ?? MCP_CONNECT_TIMEOUT_MS;
 	const disconnectMs = config.disconnectTimeoutMs ?? MCP_DISCONNECT_TIMEOUT_MS;
@@ -717,7 +741,9 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		if (!client) continue;
 		const roots = "roots" in serverCfg ? serverCfg.roots : undefined;
 		try {
+			signal?.throwIfAborted();
 			await client.setRoots(roots ?? []);
+			signal?.throwIfAborted();
 			logger.info(`[mcp-reload] Updated roots for ${serverCfg.name}`, {
 				roots,
 			});
@@ -732,12 +758,26 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 		diff.changed = diff.changed.filter((s) => !rootsOnly.includes(s));
 	}
 
-	if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) {
-		if (rootsOnly.length > 0) {
-			await updateHostMCPInfo(appContext.db, appContext.siteId, mcpClientsMap, appContext.logger);
-			return result;
-		}
+	signal?.throwIfAborted();
+	if (
+		!config.refresh &&
+		rootsOnly.length === 0 &&
+		diff.added.length === 0 &&
+		diff.removed.length === 0 &&
+		diff.changed.length === 0
+	) {
 		logger.info("[mcp-reload] No MCP server changes detected");
+		return result;
+	}
+	if (
+		!config.refresh &&
+		rootsOnly.length > 0 &&
+		!diff.added.length &&
+		!diff.removed.length &&
+		!diff.changed.length
+	) {
+		config.onConnectionsApplied?.(result.failed);
+		await updateHostMCPInfo(appContext.db, appContext.siteId, mcpClientsMap, appContext.logger);
 		return result;
 	}
 
@@ -749,6 +789,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 
 	// Phase 1: Disconnect removed and changed servers
 	for (const serverCfg of [...diff.removed, ...diff.changed]) {
+		signal?.throwIfAborted();
 		const client = mcpClientsMap.get(serverCfg.name);
 		if (client) {
 			try {
@@ -761,6 +802,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 					timedOut: error instanceof McpOperationTimeoutError,
 				});
 			}
+			signal?.throwIfAborted();
 			mcpClientsMap.delete(serverCfg.name);
 			mcpServerNames.delete(serverCfg.name);
 			confirmGates.delete(serverCfg.name);
@@ -779,6 +821,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	}
 
 	// Phase 2: Connect new and changed servers concurrently
+	signal?.throwIfAborted();
 	const serversToConnect = [...diff.added, ...diff.changed];
 	const addedNames = new Set(diff.added.map((serverCfg) => serverCfg.name));
 	const reloadCreateClient = config.createClient ?? defaultMcpClientFactory(appContext);
@@ -787,9 +830,16 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 			connectMcpServer(serverCfg, reloadCreateClient, logger, config.provideAuth, {
 				connectMs,
 				disconnectMs,
+				signal,
 			}),
 		),
 	);
+	if (signal?.aborted) {
+		for (const attempt of connectionAttempts) {
+			if (attempt.ok || attempt.pendingAuth) void attempt.client.disconnect().catch(() => {});
+		}
+		signal.throwIfAborted();
+	}
 	for (const attempt of connectionAttempts) {
 		if (attempt.ok) {
 			mcpClientsMap.set(attempt.serverCfg.name, attempt.client);
@@ -832,11 +882,12 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 			result.failed.push(attempt.serverCfg.name);
 		}
 	}
+	config.onConnectionsApplied?.(result.failed);
 
-	// Phase 3: Rebuild the command registry for new/changed servers
-	if (result.added.length > 0 || result.changed.length > 0) {
-		// Generate commands from the full client map (includes all servers)
+	// Phase 3: Rebuild the command registry for new/changed servers or retry publication.
+	if (config.refresh || result.added.length > 0 || result.changed.length > 0) {
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
+		signal?.throwIfAborted();
 
 		// Rebuild command registry — MCP commands only (no built-in commands)
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
@@ -855,6 +906,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	// too, not only the adds/changes Phase 3 records in the registry.
 	if (sandbox?.executor) {
 		const { commands: mcpCommands } = await generateMCPCommands(mcpClientsMap, confirmGates);
+		signal?.throwIfAborted();
 		const { commands: remoteMcpCommands } = generateRemoteMCPProxyCommands(
 			appContext.db,
 			appContext.siteId,
@@ -870,6 +922,7 @@ export async function reloadMcpServers(config: McpReloadConfig): Promise<McpRelo
 	}
 
 	// Phase 4: Update hosts table
+	signal?.throwIfAborted();
 	await updateHostMCPInfo(appContext.db, appContext.siteId, mcpClientsMap, appContext.logger);
 
 	logger.info("[mcp-reload] MCP reload complete", {

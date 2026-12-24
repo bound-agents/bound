@@ -38,7 +38,7 @@ import {
 import { HandshakeCloseCode } from "@bound/sync";
 import { BOUND_INTERNAL_HOST, BOUND_INTERNAL_PORT, startInternalResponsesServer } from "@bound/web";
 import { resolveDataDir } from "../../lib/db";
-import { registerSighupHandler } from "../../sighup.js";
+import { registerSighupHandler, waitForReloadShutdown } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
@@ -426,8 +426,13 @@ async function bootNode(
 		logger: appContext.logger,
 		mcpClients: mcpClientsMap,
 	};
-	reloadMcpForReconnect = async (serverName: string): Promise<void> => {
+	const mcpShutdown = new AbortController();
+	const mcpSignal = mcpShutdown.signal;
+	let mcpClosing = false;
+	const reconnects = new Set<Promise<void>>();
+	const reconnectMcp = async (serverName: string): Promise<void> => {
 		await reconnectResolvedMcpServer({
+			signal: mcpSignal,
 			appContext,
 			mcpClientsMap,
 			mcpServerNames,
@@ -442,7 +447,17 @@ async function bootNode(
 				null,
 			provideAuth: provideMcpAuth,
 		});
-		await syncMcpEventServers?.();
+		if (!mcpSignal.aborted) await syncMcpEventServers?.();
+	};
+	reloadMcpForReconnect = async (serverName: string): Promise<void> => {
+		if (mcpClosing) return;
+		const reconnect = reconnectMcp(serverName);
+		reconnects.add(reconnect);
+		try {
+			await reconnect;
+		} finally {
+			reconnects.delete(reconnect);
+		}
 	};
 
 	// #492: live reload of the effective MCP config. Every trigger (SIGHUP local
@@ -450,6 +465,7 @@ async function bootNode(
 	// credential service becoming available) recomputes the merge and applies
 	// the diff through one serialized queue, so overlapping triggers never race
 	// two reloads over the shared client map.
+	let mcpRefreshPending = false;
 	const applyEffectiveMcpConfig = async (): Promise<void> => {
 		// #557/#585: publish this host's mcp.json inventory and prune toggle rows
 		// no source declares. #609: retire this host's challenges for servers it
@@ -458,7 +474,7 @@ async function bootNode(
 		retireOrphanedLocalMcpAuthChallenges(appContext);
 		lastLocalMcpNames = localMcpServerNames(appContext);
 		const next = computeEffectiveMcpConfig();
-		if (JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {
+		if (mcpRefreshPending || JSON.stringify(next) !== JSON.stringify(currentMcpConfig)) {
 			await applyMcpConfigDiff(next);
 		} else {
 			// Failed servers are dropped from `currentMcpConfig`, so an empty diff
@@ -469,46 +485,63 @@ async function bootNode(
 		// `credentials` write that leaves the merged config unchanged, so the diff
 		// above is a no-op; reconnect any parked cluster OAuth client whose shared
 		// `mcp:<name>:oauth` bundle is now live so it advertises its tools.
+		mcpSignal.throwIfAborted();
 		for (const name of findParkedClusterOAuthServers(appContext, currentMcpConfig, mcpClientsMap)) {
+			if (mcpClosing) break;
 			await reloadMcpForReconnect?.(name);
 		}
 	};
 	const applyMcpConfigDiff = async (next: McpConfig): Promise<void> => {
-		const previous = currentMcpConfig;
-		currentMcpConfig = next;
+		const refresh = mcpRefreshPending;
 		const reloadResult = await reloadMcpServers({
+			signal: mcpSignal,
+			refresh,
+			onConnectionsApplied: (failed) => {
+				// Connection changes are already live. If publication fails, retry
+				// it without disconnecting servers whose connection succeeded.
+				const failedNames = new Set(failed);
+				currentMcpConfig = { servers: next.servers.filter((s) => !failedNames.has(s.name)) };
+				mcpRefreshPending = true;
+				recordConnectOutcome(failed);
+			},
 			appContext,
 			mcpClientsMap,
 			mcpServerNames,
 			confirmGates,
 			sandbox,
 			commandContext: mcpCommandContext,
-			oldConfig: previous,
+			oldConfig: currentMcpConfig,
 			newConfig: next,
 			// R-MO2/R-MO13: the SAME oauth provider wiring the startup path uses
 			// (shared store + raise debouncer, R-MO22).
 			provideAuth: provideMcpAuth,
 		});
-		// Drop servers that failed to connect from `currentMcpConfig` so the next
-		// reload retries them instead of treating them as already applied.
-		if (reloadResult.failed.length > 0) {
-			const failedNames = new Set(reloadResult.failed);
-			currentMcpConfig = {
-				servers: currentMcpConfig.servers.filter((s) => !failedNames.has(s.name)),
-			};
+		mcpSignal.throwIfAborted();
+		// No connection diff (e.g. a change to ordering only).
+		if (!mcpRefreshPending) {
+			currentMcpConfig = next;
+			recordConnectOutcome(reloadResult.failed);
 		}
-		// Nothing else re-triggers a reload after a transient connect failure
-		// (timeout, network error), so back off and retry until every server
-		// connects; a clean reload cancels the pending retry.
-		mcpConnectRetry.recordOutcome(reloadResult.failed);
 		await syncMcpEventServers?.();
+		mcpRefreshPending = false;
 	};
+	const recordConnectOutcome = (failed: readonly string[]) => mcpConnectRetry.recordOutcome(failed);
 	const mcpReloadQueue = createSerializedReloadQueue(applyEffectiveMcpConfig, (error) => {
 		appContext.logger.error("[mcp-reload] effective MCP config reload failed", {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	});
-	stack.defer(() => mcpReloadQueue.idle());
+	let stoppingMcpReloads: Promise<void> | undefined;
+	const stopMcpReloads = () => {
+		mcpClosing = true;
+		mcpReloadQueue.close();
+		stoppingMcpReloads ??= waitForReloadShutdown(
+			Promise.allSettled([mcpReloadQueue.idle(), ...reconnects]),
+			() => appContext.logger.warn("Timed out draining MCP reloads on shutdown"),
+		).finally(() => mcpShutdown.abort());
+		return stoppingMcpReloads;
+	};
+	stack.defer(stopMcpReloads);
 	const mcpConnectRetry = createMcpConnectRetry({
 		request: () => {
 			void mcpReloadQueue.request();
@@ -925,7 +958,7 @@ async function bootNode(
 		// #492: a local `mcp.json` change re-runs the merged effective config through
 		// the same serialized queue the cluster_config / credentials triggers use.
 		onMcpConfigChanged: async () => {
-			await mcpReloadQueue.request();
+			await mcpReloadQueue.requestChecked();
 		},
 		onModelBackendsChanged: async (_oldConfig, newConfig) => {
 			if (!modelRouter) {
@@ -955,8 +988,14 @@ async function bootNode(
 			}
 		},
 	});
-	// Unregistered before the MCP disconnect so a late reload cannot reconnect.
-	stack.defer(unregisterSighup);
+	const stopConfigReloads = async () => {
+		try {
+			await unregisterSighup();
+		} finally {
+			await stopMcpReloads();
+		}
+	};
+	stack.defer(stopConfigReloads);
 
 	// #590: a replicated cluster network policy write (local or synced) re-applies
 	// the merged guest network policy to the running executor without a restart.
@@ -1093,9 +1132,9 @@ async function bootNode(
 	// #577: pick up a rollover handoff a previous daemon left; the upgrade
 	// writes its outcome after its stability watch, so this usually polls.
 	rolloverNotice.start();
-	// Registered a second time (process.off is idempotent) so normal stop()
-	// detaches SIGHUP first before tearing down wsClient / router / MCP.
-	stack.defer(unregisterSighup);
+	// Both drains are idempotent. Run before tearing down wsClient / router / MCP
+	// on normal stop as well as during partial startup unwind.
+	stack.defer(stopConfigReloads);
 
 	const drainSources: DrainSources = {
 		pauseIntake: () => {

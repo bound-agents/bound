@@ -444,37 +444,65 @@ export function subscribeMcpConfigSources(
 	return () => eventBus.off("changelog:written", listener);
 }
 
-/**
- * Serialized reload queue: each `request()` runs `task` after the in-flight run
- * settles, coalescing bursts into at most one pending run.
- */
+/** Each request joins the next pass; fire-and-forget callers get a logged error. */
 export function createSerializedReloadQueue(
 	task: () => Promise<void>,
 	onError: (error: unknown) => void,
-): { request(): Promise<void>; idle(): Promise<void> } {
-	let running: Promise<void> | null = null;
-	let pending = false;
+) {
+	type Outcome = { ok: true } | { ok: false; error: unknown };
+	type Pass = ReturnType<typeof Promise.withResolvers<Outcome>>;
+	let running: Promise<void> | undefined;
+	let pending: Pass | undefined;
+	let closed = false;
 
-	const drain = async (): Promise<void> => {
-		while (pending) {
-			pending = false;
-			try {
-				await task();
-			} catch (error) {
-				onError(error);
+	const drain = async (first: Pass): Promise<void> => {
+		let pass: Pass | undefined = first;
+		try {
+			while (pass) {
+				try {
+					await task();
+					pass.resolve({ ok: true });
+				} catch (error) {
+					pass.resolve({ ok: false, error });
+					onError(error);
+				}
+				pass = pending;
+				pending = undefined;
 			}
+		} finally {
+			running = undefined;
 		}
-		running = null;
+	};
+
+	const enqueue = () => {
+		if (closed) return;
+		if (running) {
+			pending ??= Promise.withResolvers<Outcome>();
+			return { pass: pending.promise, drain: running };
+		}
+		const first = Promise.withResolvers<Outcome>();
+		// Latch before invoking task: task can synchronously enqueue via changelog.
+		running = Promise.resolve().then(() => {
+			if (!closed) return drain(first);
+			first.resolve({ ok: false, error: new Error("Reload queue is closed") });
+			running = undefined;
+		});
+		return { pass: first.promise, drain: running };
 	};
 
 	return {
-		request(): Promise<void> {
-			pending = true;
-			if (!running) running = drain();
-			return running;
+		request: () => enqueue()?.drain ?? Promise.resolve(),
+		async requestChecked(): Promise<void> {
+			const request = enqueue();
+			if (!request) throw new Error("Reload queue is closed");
+			const result = await request.pass;
+			if (!result.ok) throw result.error;
 		},
-		idle(): Promise<void> {
-			return running ?? Promise.resolve();
+		idle: () => running ?? Promise.resolve(),
+		close(): void {
+			closed = true;
+			pending?.resolve({ ok: false, error: new Error("Reload queue is closed") });
+			pending = undefined;
 		},
 	};
 }

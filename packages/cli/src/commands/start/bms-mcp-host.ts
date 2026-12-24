@@ -144,6 +144,10 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 	const executors = new Map<string, UnkernelExecutor>();
 	/** The last config each server spawned with; policy reloads re-resolve from it. */
 	const configs = new Map<string, MCPServerConfig>();
+	let disposed = false;
+	const assertOpen = () => {
+		if (disposed) throw new Error("BMS MCP host is disposed");
+	};
 	const networkFor = (config: MCPServerConfig): UnkernelNetworkPolicy =>
 		resolveBmsMcpNetworkPolicy(config.network ?? "deny", options.networkPolicy?.() ?? "allow");
 
@@ -195,6 +199,7 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 		if (runtimes.length === 0) return;
 		const limit = { timeoutMs: BMS_MCP_RUNTIME_INSTALL_TIMEOUT_MS };
 		const check = await executor.exec(bmsRuntimeScript(runtimes, false), limit);
+		assertOpen();
 		if (check.exitCode === 0) return;
 		if (check.exitCode !== 3) {
 			throw new Error(
@@ -209,6 +214,7 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 		});
 		await executor.setNetwork(installNetwork);
 		try {
+			assertOpen();
 			const install = await executor.exec(bmsRuntimeScript(runtimes, true), limit);
 			if (install.exitCode !== 0) {
 				throw new Error(
@@ -216,16 +222,19 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 				);
 			}
 		} finally {
-			await executor.setNetwork(serverNetwork);
+			if (!disposed) await executor.setNetwork(serverNetwork);
 		}
 	};
 
 	return {
 		spawnerFor(config) {
 			return async (): Promise<BmsSubprocess> => {
+				assertOpen();
 				if (!config.command) throw new Error(`BMS MCP server "${config.name}" has no command`);
 				const executor = await executorFor(config);
+				assertOpen();
 				await ensureRuntimes(config, executor);
+				assertOpen();
 				return executor.spawn(config.command, config.args ?? [], {
 					...(config.cwd && { cwd: config.cwd }),
 					...(config.env && { env: config.env }),
@@ -258,9 +267,11 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 			}
 		},
 		async dispose() {
+			disposed = true;
 			clearInterval(timer);
 			const all = [...executors.values()];
 			executors.clear();
+			configs.clear();
 			await Promise.allSettled(all.map((executor) => executor.dispose()));
 		},
 	};

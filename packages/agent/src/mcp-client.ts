@@ -901,7 +901,23 @@ export class MCPClient {
 		return this.getSkillsClient().read(skill, ref);
 	}
 
-	async connect(): Promise<void> {
+	async connect(signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		const sdk = this.client;
+		const close = () => {
+			void sdk.close().catch(() => {});
+		};
+		signal?.addEventListener("abort", close, { once: true });
+		try {
+			await this.connectSession(sdk, signal);
+			signal?.throwIfAborted();
+		} finally {
+			signal?.removeEventListener("abort", close);
+			if (signal?.aborted) void this.disconnect().catch(() => {});
+		}
+	}
+
+	private async connectSession(sdk: Client, signal?: AbortSignal): Promise<void> {
 		if (this.serverConfig.transport === "bms") {
 			const spawn = this.bmsSpawn;
 			if (!spawn) {
@@ -916,9 +932,9 @@ export class MCPClient {
 				serverName: this.serverConfig.name,
 				logger: this.log,
 			});
-			const sdk = this.client;
 			try {
-				await sdk.connect(transport);
+				await sdk.connect(transport, { signal });
+				signal?.throwIfAborted();
 			} catch (error) {
 				// A program that dies during initialize only closes stdout, so the SDK
 				// says "Connection closed"; name the exit and the last stderr line.
@@ -953,7 +969,8 @@ export class MCPClient {
 			const server = factory();
 			await server.connect(serverTransport);
 			this.inProcessInstance = server;
-			await this.client.connect(clientTransport);
+			signal?.throwIfAborted();
+			await sdk.connect(clientTransport, { signal });
 		} else if (this.serverConfig.transport === "stdio") {
 			if (!this.serverConfig.command) {
 				throw new Error(
@@ -965,7 +982,7 @@ export class MCPClient {
 				args: this.serverConfig.args,
 				env: this.serverConfig.env,
 			});
-			await this.client.connect(transport);
+			await sdk.connect(transport, { signal });
 		} else {
 			if (!this.serverConfig.url) {
 				throw new Error(`Server "${this.serverConfig.name}" requires a url for http transport`);
@@ -986,14 +1003,16 @@ export class MCPClient {
 						? this.serverConfig.authProvider.observeFetch(this.serverConfig.fetch)
 						: this.serverConfig.fetch,
 			});
-			await this.client.connect(transport);
+			await sdk.connect(transport, { signal });
 		}
+		signal?.throwIfAborted();
 		this.connected = true;
 		this.parked = false;
 		this.connectionGeneration++;
 		this.armIdleTimer();
 		await this.applyLogLevel();
-		this.taskRunner = await McpTaskRunner.open(this.client, {
+		signal?.throwIfAborted();
+		const runner = await McpTaskRunner.open(sdk, {
 			server: this.serverConfig.name,
 			endpoint: {
 				name: this.serverConfig.name,
@@ -1005,6 +1024,11 @@ export class MCPClient {
 			store: this.taskRefStore,
 			logger: this.log,
 		});
+		if (signal?.aborted) {
+			await runner?.close();
+			signal.throwIfAborted();
+		}
+		this.taskRunner = runner;
 	}
 
 	/**

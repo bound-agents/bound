@@ -26,7 +26,7 @@
  * process listener into later test files.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -217,6 +217,49 @@ describe("startNode — SIGHUP config hot-reload callbacks", () => {
 		const mcp = node.appContext.optionalConfig.mcp;
 		expect(mcp?.ok).toBe(true);
 	}, 20_000);
+
+	it("retries unexpected MCP publication failure without reconnecting an applied server", async () => {
+		const logger = node.appContext.logger;
+		const info = logger.info.bind(logger);
+		let attempts = 0;
+		const spy = spyOn(logger, "info").mockImplementation((message, details) => {
+			if (message === "[mcp-reload] MCP reload complete" && ++attempts === 1) {
+				throw new Error("unexpected apply failure");
+			}
+			info(message, details);
+		});
+		try {
+			writeFileSync(
+				join(configDir, "mcp.json"),
+				JSON.stringify({
+					servers: [
+						{
+							name: "retry-srv",
+							transport: "stdio",
+							command: process.execPath,
+							args: [
+								resolve(
+									import.meta.dir,
+									"../../../../../agent/src/__tests__/fixtures/ui-stdio-mcp-server.ts",
+								),
+							],
+						},
+					],
+				}),
+			);
+			const reload = bootSighupListener();
+			await reload();
+			const client = node.__test?.mcpClients.get("retry-srv");
+			await reload();
+			expect(attempts).toBe(2);
+			await reload();
+			expect(attempts).toBe(2);
+			expect(client).toBeDefined();
+			expect(node.__test?.mcpClients.get("retry-srv")).toBe(client);
+		} finally {
+			spy.mockRestore();
+		}
+	});
 
 	// Must be the LAST test in the block: it tears the node down. node.stop()
 	// removes the SIGHUP listener it registered (commit 4a8d8d9d), so after stop

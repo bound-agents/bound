@@ -9,10 +9,11 @@ import { encodeKeyringPublicKey, ensureKeypair, KeyManager } from "@bound/sync";
 
 async function captureSighup(
 	config: Parameters<typeof import("../sighup.js").registerSighupHandler>[0],
+	shutdownTimeoutMs?: number,
 ) {
 	const { registerSighupHandler } = await import("../sighup.js");
 	const before = new Set(process.listeners("SIGHUP"));
-	const unregister = registerSighupHandler(config);
+	const unregister = registerSighupHandler(config, shutdownTimeoutMs);
 	const signal = process.listeners("SIGHUP").find((listener) => !before.has(listener)) as
 		(() => Promise<void>) | undefined;
 	if (!signal) {
@@ -416,7 +417,186 @@ describe("SIGHUP handler", () => {
 		expect(reloadCalled).toBe(false);
 	});
 
-	it("reloads model_backends.js and updates appContext.config.modelBackends", async () => {
+	it("retries a rejected MCP apply on unchanged input, then skips it after success", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const oldConfig = { servers: [] };
+		const next = { servers: [{ name: "server", transport: "stdio", command: "echo" }] };
+		writeFileSync(join(tempDir, "mcp.json"), JSON.stringify(next));
+		const logger = testLogger as unknown as Logger;
+		const config = {
+			appContext: { optionalConfig: { mcp: { ok: true, value: oldConfig } }, logger } as never,
+			configDir: tempDir,
+			logger,
+			onMcpConfigChanged: async (old: unknown, candidate: unknown) => {
+				calls.push([old, candidate]);
+				if (calls.length === 1) throw new Error("apply failed");
+			},
+		};
+		const calls: unknown[][] = [];
+		await reloadConfigs(config);
+		await reloadConfigs(config);
+		await reloadConfigs(config);
+		expect(calls).toEqual([
+			[oldConfig, next],
+			[oldConfig, next],
+		]);
+	});
+
+	it("stops signals immediately but waits for the active pass to reach and finish MCP apply", async () => {
+		writeFileSync(join(tempDir, "config.json"), JSON.stringify({ mcp: { servers: [] } }));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const order: string[] = [];
+		const logger = testLogger as unknown as Logger;
+		const handler = await captureSighup({
+			appContext: { optionalConfig: {}, logger } as never,
+			configDir: tempDir,
+			logger,
+			onReloadStart: () => started.resolve(),
+			onMcpConfigChanged: async () => {
+				await release.promise;
+				order.push("apply");
+			},
+		});
+		const pass = handler.signal();
+		await started.promise;
+		handler.signal();
+		const stop = Promise.resolve(handler.unregister()).then(() => order.push("teardown"));
+		release.resolve();
+		await Promise.all([pass, stop]);
+		expect(order).toEqual(["apply", "teardown"]);
+		expect(
+			testLogger.getMessages("info").filter((m) => m === "Reloading optional configs..."),
+		).toHaveLength(1);
+	});
+
+	it("bounds shutdown and fences a stalled pass from later callbacks", async () => {
+		writeFileSync(
+			join(tempDir, "config.json"),
+			JSON.stringify({ mcp: { servers: [] }, sync: { ws: {} } }),
+		);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const logger = testLogger as unknown as Logger;
+		let syncApplies = 0;
+		const handler = await captureSighup(
+			{
+				appContext: { optionalConfig: {}, logger } as never,
+				configDir: tempDir,
+				logger,
+				onMcpConfigChanged: async () => {
+					entered.resolve();
+					await release.promise;
+				},
+				onWsConfigChanged: async () => {
+					syncApplies++;
+				},
+			},
+			0,
+		);
+		const pass = handler.signal();
+		try {
+			await entered.promise;
+			await handler.unregister();
+			expect(testLogger.getMessages("warn")).toContain(
+				"Timed out waiting for active SIGHUP config reload on shutdown",
+			);
+		} finally {
+			release.resolve();
+			await pass;
+			await handler.unregister();
+		}
+		expect(syncApplies).toBe(0);
+	});
+
+	it.each(["before apply", "after keyring swap"] as const)(
+		"keeps sync credentials and session closing consistent on shutdown abort %s",
+		async (abortAt) => {
+			const { reloadConfigs } = await import("../sighup.js");
+			const local = await ensureKeypair(join(tempDir, "local"));
+			const peer = await ensureKeypair(join(tempDir, "peer"));
+			const id = peer.siteId;
+			const oldKeyring = keyringSchema.parse({
+				hosts: {
+					[id]: {
+						public_keys: { "ml-dsa-87": encodeKeyringPublicKey(peer) },
+						url: "http://peer.invalid",
+					},
+				},
+			});
+			const oldPsk = new Uint8Array(32).fill(1);
+			const oldPskConfig = { peers: { [id]: Buffer.from(oldPsk).toString("base64") } };
+			const next = { keyring: { hosts: {} }, psk: { peers: {} } };
+			writeFileSync(join(tempDir, "config.json"), JSON.stringify(next));
+
+			const shutdown = new AbortController();
+			const keyManager = new KeyManager(local, local.siteId);
+			await keyManager.init(oldKeyring);
+			keyManager.setPsks(new Map([[id, oldPsk]]));
+			const oldFingerprint = keyManager.getFingerprint(id);
+			expect(oldFingerprint).not.toBeNull();
+			const reloadKeyring = keyManager.reloadKeyring.bind(keyManager);
+			keyManager.reloadKeyring = async (keyring) => {
+				const changed = await reloadKeyring(keyring);
+				if (abortAt === "after keyring swap") shutdown.abort();
+				return changed;
+			};
+
+			const logger = testLogger as unknown as Logger;
+			const appContext: TestAppContext = {
+				logger,
+				optionalConfig: {
+					keyring: { ok: true, value: oldKeyring },
+					psk: { ok: true, value: oldPskConfig },
+				},
+			};
+			const snapshot = () => ({
+				fingerprint: keyManager.getFingerprint(id),
+				psk: keyManager.getPsk(id),
+				keyringConfig: appContext.optionalConfig.keyring?.value,
+				pskConfig: appContext.optionalConfig.psk?.value,
+			});
+			const closed: unknown[] = [];
+			await reloadConfigs(
+				{
+					appContext: appContext as never,
+					configDir: tempDir,
+					logger,
+					keyManager,
+					loadPsks: () => {
+						if (abortAt === "before apply") shutdown.abort();
+						return new Map();
+					},
+					onPeerCredentialsChanged: (affected, changedPsks) => {
+						closed.push({ affected, changedPsks, ...snapshot() });
+					},
+				},
+				shutdown.signal,
+			);
+
+			expect(shutdown.signal.aborted).toBe(true);
+			if (abortAt === "before apply") {
+				expect(snapshot()).toEqual({
+					fingerprint: oldFingerprint,
+					psk: oldPsk,
+					keyringConfig: oldKeyring,
+					pskConfig: oldPskConfig,
+				});
+				expect(closed).toEqual([]);
+			} else {
+				const applied = {
+					fingerprint: null,
+					psk: null,
+					keyringConfig: next.keyring,
+					pskConfig: next.psk,
+				};
+				expect(snapshot()).toEqual(applied);
+				expect(closed).toEqual([{ affected: [id], changedPsks: [id], ...applied }]);
+			}
+		},
+	);
+
+	it("publishes model_backends.js to appContext even if shutdown aborts during the router rebuild", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 
 		const initialBackends: ModelBackendsConfig = {
@@ -462,19 +642,22 @@ describe("SIGHUP handler", () => {
 			`export default ${JSON.stringify(newBackends)};`,
 		);
 
-		let callbackInvoked = false;
+		const shutdown = new AbortController();
 		let receivedNew: ModelBackendsConfig | null = null;
-		await reloadConfigs({
-			appContext: mockAppContext,
-			configDir: tempDir,
-			logger: testLogger,
-			onModelBackendsChanged: async (_old, next) => {
-				callbackInvoked = true;
-				receivedNew = next;
+		await reloadConfigs(
+			{
+				appContext: mockAppContext,
+				configDir: tempDir,
+				logger: testLogger,
+				onModelBackendsChanged: async (_old, next) => {
+					receivedNew = next;
+					shutdown.abort();
+				},
 			},
-		});
+			shutdown.signal,
+		);
 
-		expect(callbackInvoked).toBe(true);
+		expect(shutdown.signal.aborted).toBe(true);
 		expect(receivedNew?.default).toBe("new");
 		expect(mockAppContext.config?.modelBackends?.default).toBe("new");
 		expect(mockAppContext.config?.modelBackends?.backends[0].id).toBe("new");
@@ -701,7 +884,9 @@ describe("SIGHUP handler", () => {
 					readFinished.resolve();
 					await release.promise;
 					order.push("callback settled");
-					if (outcome === "failure") throw new Error("MCP reload failed in test");
+					if (outcome === "failure" && order.filter((step) => step === "start").length === 1) {
+						throw new Error("MCP reload failed in test");
+					}
 				},
 				onPeerCredentialsChanged: (ids) => disconnected.push(ids),
 			});
@@ -733,7 +918,11 @@ describe("SIGHUP handler", () => {
 					expect(keyManager.getFingerprint(peer.siteId)).not.toBeNull();
 					expect(disconnected).toEqual([]);
 				} else {
-					expect(order).toEqual(["start", "callback settled", "start"]);
+					expect(order).toEqual(
+						outcome === "failure"
+							? ["start", "callback settled", "start", "callback settled"]
+							: ["start", "callback settled", "start"],
+					);
 					expect(keyManager.getFingerprint(peer.siteId)).toBeNull();
 					expect(appContext.optionalConfig.keyring?.value).toEqual({ hosts: {} });
 					expect(appContext.optionalConfig.memory?.value).toMatchObject({ pinned_count_cap: 5 });

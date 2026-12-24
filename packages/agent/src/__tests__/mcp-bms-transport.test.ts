@@ -269,6 +269,39 @@ describe("MCPClient over transport: bms (#467)", () => {
 		).rejects.toThrow("requires a command");
 	});
 
+	it("closes a guest that finishes spawning after connect is aborted", async () => {
+		const spawning = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const proc = fakeProc(miniServer);
+		const client = new MCPClient(
+			{ name: "late-guest", transport: "bms", command: "node" },
+			{
+				bmsSpawn: async () => {
+					spawning.resolve();
+					await release.promise;
+					return proc;
+				},
+			},
+		);
+		const shutdown = new AbortController();
+		const outcome = client.connect(shutdown.signal).then(
+			() => "connected",
+			() => "aborted",
+		);
+		try {
+			await spawning.promise;
+			shutdown.abort();
+			release.resolve();
+			expect(await outcome).toBe("aborted");
+			expect(proc.closed).toBe(true);
+			expect(proc.received).toEqual([]);
+		} finally {
+			release.resolve();
+			await outcome;
+			await client.disconnect();
+		}
+	});
+
 	it("connects, lists and calls tools, advertises /home/user as root", async () => {
 		const procs: FakeProc[] = [];
 		const client = new MCPClient(

@@ -75,13 +75,21 @@ interface SighupHandlerConfig {
 	onReloadStart?: () => void;
 }
 
+// optionalConfig.mcp is the desired config: merge and OAuth routing read it
+// during apply. A rejected callback leaves that desired state unapplied.
+const pendingMcpApplies = new WeakMap<AppContext, McpConfig>();
+const RELOAD_SHUTDOWN_TIMEOUT_MS = 5_000;
+
 /**
  * Run one full reload of optional configs and update appContext in place.
  * Bad config files are non-fatal — errors are logged and previous values kept,
  * except `network`, which stores the failed result so the guest fails closed.
  * KeyManager is reloaded only when keyring config actually changed.
  */
-export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> {
+export async function reloadConfigs(
+	config: SighupHandlerConfig,
+	signal?: AbortSignal,
+): Promise<void> {
 	const {
 		appContext,
 		configDir,
@@ -112,9 +120,9 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 		const newOptionalConfigs = await loadOptionalConfigs(configDir);
 		// Sections resolve per file: config.{js,json} first, legacy files as a
 		// deprecated fallback. Re-announce shadowed/deprecated files on reload.
-		for (const warning of await collectConfigWarnings(configDir)) {
-			logger.warn(warning);
-		}
+		const warnings = await collectConfigWarnings(configDir);
+		if (signal?.aborted) return;
+		for (const warning of warnings) logger.warn(warning);
 
 		// Capture old MCP and sync configs before they get overwritten
 		const oldMcpResult = appContext.optionalConfig.mcp;
@@ -175,13 +183,15 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			}
 		}
 
-		// Handle MCP config changes — reconnect servers
-		if (onMcpConfigChanged && changes.includes("mcp")) {
-			const mcpResult = appContext.optionalConfig.mcp;
-			if (mcpResult?.ok) {
-				const newConfig = mcpResult.value;
+		// Reconcile a changed candidate or one whose last apply was rejected.
+		if (onMcpConfigChanged && newOptionalConfigs.mcp?.ok) {
+			const priorApplied = pendingMcpApplies.get(appContext);
+			if (priorApplied || changes.includes("mcp")) {
+				const previous = priorApplied ?? oldMcpConfig ?? { servers: [] };
+				pendingMcpApplies.set(appContext, previous);
 				try {
-					await onMcpConfigChanged(oldMcpConfig ?? { servers: [] }, newConfig);
+					await onMcpConfigChanged(previous, newOptionalConfigs.mcp.value);
+					pendingMcpApplies.delete(appContext);
 				} catch (err) {
 					errors.push("mcp");
 					logger.error("MCP reload failed", {
@@ -190,6 +200,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				}
 			}
 		}
+		if (signal?.aborted) return;
 
 		// The JS loader evaluates, schema-validates, and sample-validates pricing
 		// before returning a candidate. Do not publish it to appContext until the
@@ -198,10 +209,12 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 			const oldModelBackends = appContext.config.modelBackends;
 			try {
 				const newModelBackends = await loadModelBackendsConfig(configDir);
+				if (signal?.aborted) return;
 				if (JSON.stringify(oldModelBackends) !== JSON.stringify(newModelBackends)) {
 					if (onModelBackendsChanged) {
 						await onModelBackendsChanged(oldModelBackends, newModelBackends);
 					}
+					// A successful rebuild must publish the same config even during shutdown.
 					(appContext.config as { modelBackends: ModelBackendsConfig }).modelBackends =
 						newModelBackends;
 					changes.push("model_backends");
@@ -213,6 +226,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				});
 			}
 		}
+		if (signal?.aborted) return;
 
 		// Handle network config changes — re-apply the sandbox network jail
 		if (onNetworkConfigChanged && changes.includes("network")) {
@@ -225,6 +239,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				});
 			}
 		}
+		if (signal?.aborted) return;
 
 		// Handle WS config changes — update client and server config
 		if (onWsConfigChanged && changes.includes("sync")) {
@@ -246,6 +261,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				}
 			}
 		}
+		if (signal?.aborted) return;
 
 		// Do not change the active trust set if any reload validation or apply step failed.
 		if (keyManager && errors.length === 0) {
@@ -265,6 +281,7 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 				});
 			}
 			let changedKeys: string[] = [];
+			if (signal?.aborted) return;
 			if (errors.length === 0 && keyringChanged) {
 				try {
 					changedKeys = await keyManager.reloadKeyring(newKeyring);
@@ -275,6 +292,8 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 					});
 				}
 			}
+			// Once the keyring has swapped, finish the credential update synchronously
+			// before closing sessions, even if shutdown aborted while we awaited it.
 			if (errors.length === 0) {
 				const changedPsks = psks ? keyManager.setPsks(psks) : [];
 				appContext.optionalConfig.keyring = keyringChanged ? keyring : previousKeyring;
@@ -311,14 +330,19 @@ export async function reloadConfigs(config: SighupHandlerConfig): Promise<void> 
 
 /**
  * Register a serial reload drain for this node. Requests during a pass share one
- * pending follow-up. Unregistering discards pending work without interrupting
- * the active pass.
+ * pending follow-up. Stopping discards pending work and gives the active pass
+ * a bounded grace period before fencing off its remaining steps.
  */
-export function registerSighupHandler(config: SighupHandlerConfig): () => void {
+export function registerSighupHandler(
+	config: SighupHandlerConfig,
+	shutdownTimeoutMs = RELOAD_SHUTDOWN_TIMEOUT_MS,
+): () => Promise<void> {
 	const { logger } = config;
 	let active: Promise<void> | undefined;
 	let pending = false;
 	let stopped = false;
+	const shutdown = new AbortController();
+	let stopping: Promise<void> | undefined;
 
 	const onSighup = () => {
 		if (stopped) return Promise.resolve();
@@ -328,7 +352,7 @@ export function registerSighupHandler(config: SighupHandlerConfig): () => void {
 			try {
 				while (pending && !stopped) {
 					pending = false;
-					await reloadConfigs(config);
+					await reloadConfigs(config, shutdown.signal);
 				}
 			} finally {
 				active = undefined;
@@ -340,9 +364,41 @@ export function registerSighupHandler(config: SighupHandlerConfig): () => void {
 
 	logger.info("SIGHUP handler registered for config reload");
 	return () => {
+		if (stopping) return stopping;
 		stopped = true;
 		if (active && pending) logger.info("Discarding pending SIGHUP config reload on shutdown");
 		pending = false;
 		process.off("SIGHUP", onSighup);
+		const inFlight = active;
+		stopping = inFlight
+			? waitForReloadShutdown(
+					inFlight,
+					() => {
+						shutdown.abort();
+						logger.warn("Timed out waiting for active SIGHUP config reload on shutdown");
+					},
+					shutdownTimeoutMs,
+				)
+			: Promise.resolve();
+		return stopping;
 	};
+}
+
+/** A timeout fences later steps; it cannot preempt an operation already awaiting I/O. */
+export async function waitForReloadShutdown(
+	inFlight: Promise<unknown>,
+	onTimeout: () => void,
+	timeoutMs = RELOAD_SHUTDOWN_TIMEOUT_MS,
+): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			inFlight,
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, timeoutMs);
+			}).then(onTimeout),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
