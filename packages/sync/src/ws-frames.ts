@@ -21,6 +21,7 @@ export enum WsMessageType {
 	RESEED_REQUEST = 0x14,
 	CONSISTENCY_REQUEST = 0x20,
 	CONSISTENCY_RESPONSE = 0x21,
+	SYNC_STREAM_CANCEL = 0x22,
 	ROW_PULL_REQUEST = 0x30,
 	ROW_PULL_RESPONSE = 0x31,
 	ROW_PULL_ACK = 0x32,
@@ -353,6 +354,7 @@ export type WsFrame =
 			type: WsMessageType.RESEED_REQUEST;
 			payload: ReseedRequestPayload;
 	  }
+	| { type: WsMessageType.SYNC_STREAM_CANCEL; payload: SyncStreamCancelPayload }
 	| {
 			type: WsMessageType.CONSISTENCY_REQUEST;
 			payload: ConsistencyRequestPayload;
@@ -389,6 +391,11 @@ export type WsFrame =
 			type: WsMessageType.VAULT_KEY_SYNC;
 			payload: VaultKeySyncPayload;
 	  };
+
+export type SyncStreamCancelPayload = {
+	stream: "consistency" | "row_pull";
+	request_id: string;
+};
 
 export type WsFrameError =
 	"frame_too_short" | "unknown_type" | "decryption_failed" | "invalid_payload";
@@ -516,6 +523,12 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 						Object.keys(p.trace_context).every(
 							(key) => key === "traceparent" || key === "tracestate",
 						)))
+			);
+		case WsMessageType.SYNC_STREAM_CANCEL:
+			return (
+				(p.stream === "consistency" || p.stream === "row_pull") &&
+				typeof p.request_id === "string" &&
+				p.request_id.length > 0
 			);
 		case WsMessageType.CONSISTENCY_RESPONSE:
 			return (

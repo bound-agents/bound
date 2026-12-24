@@ -91,6 +91,9 @@ describe("createWsHandlers — message() dispatch routing for every transport fr
 			handleSnapshotAck: () => calls.push("snapshot_ack"),
 			handleReseedRequest: () => calls.push("reseed_request"),
 			handleConsistencyRequest: () => calls.push("consistency_request"),
+			handleSyncStreamCancel: (siteId: string, payload: { stream: string; request_id: string }) =>
+				calls.push(`cancel:${siteId}:${payload.stream}:${payload.request_id}`),
+			resumeChangelogDrain: () => calls.push("resume_changelog"),
 			handleRowPullRequest: () => calls.push("row_pull_request"),
 			handleRowPullAck: () => calls.push("row_pull_ack"),
 			handleSpoolTransfer: () => calls.push("spool_transfer"),
@@ -172,5 +175,27 @@ describe("createWsHandlers — message() dispatch routing for every transport fr
 		);
 		expect(calls).toEqual([]);
 		expect(closed).toEqual([]);
+	});
+
+	it("ignores late cancel, drain, and close from a replaced socket", () => {
+		const calls: string[] = [];
+		const { websocket } = makeHandlers(calls);
+		const oldSocket = makeWs().ws;
+		const replacement = makeWs().ws;
+		websocket.open(oldSocket);
+		websocket.open(replacement);
+		const cancel = encodeFrame(
+			WsMessageType.SYNC_STREAM_CANCEL,
+			{
+				stream: "row_pull",
+				request_id: "pull",
+			},
+			symKey,
+		);
+		websocket.message(oldSocket, cancel);
+		websocket.drain(oldSocket);
+		websocket.close(oldSocket, 1008, "Duplicate connection");
+		websocket.message(replacement, cancel);
+		expect(calls).toEqual(["cancel:dispatch-peer:row_pull:pull"]);
 	});
 });

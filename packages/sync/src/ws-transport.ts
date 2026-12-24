@@ -104,6 +104,7 @@ import type {
 	SnapshotEndPayload,
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
+	SyncStreamCancelPayload,
 	VaultKeySyncPayload,
 } from "./ws-frames.js";
 import { encodeFrame, WsMessageType } from "./ws-frames.js";
@@ -583,6 +584,21 @@ function newConsistencyStreamProgress(): ConsistencyStreamProgress {
 	return { startedAt: performance.now(), pagesSent: 0, pauses: 0, pausedMs: 0 };
 }
 
+type ConsistencyStream = {
+	peer: PeerConnection;
+	serving: ConsistencyServingSpan;
+	servingCompleted?: boolean;
+};
+
+type RowPullStream = {
+	peer: PeerConnection;
+	requestId: string;
+	tables: RowPullRequestPayload["tables"];
+	timer?: Timer;
+	/** Retries the refused frame; absent while a continuation is scheduled. */
+	resume?: () => boolean;
+};
+
 /** A consistency stream parked on a refused send, waiting for the socket to drain. */
 type ParkedConsistencyStream = {
 	frame: Uint8Array;
@@ -592,7 +608,7 @@ type ParkedConsistencyStream = {
 	nextCursor?: string;
 	tables: SyncedTableName[];
 	requestId?: string;
-	serving: ConsistencyServingSpan;
+	stream: ConsistencyStream;
 	backpressureStartedAt?: number;
 	counts: Map<number, number>;
 	remoteDigests: Map<string, string>;
@@ -741,6 +757,8 @@ export class WsTransport {
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
 			this.abandonConsistencyRequests(replacedPeer);
+			this.clearSyncStreamCancelRetries(peerSiteId);
+			this.dropSyncStreams(peerSiteId);
 			this.resetCredentialsCatchUp(replacedPeer);
 		}
 		this.config.logger?.debug("WsTransport peer added", { peerSiteId, ownerId });
@@ -784,24 +802,11 @@ export class WsTransport {
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
 		this.clearChangelogContinuation(peerSiteId);
+		this.clearSyncStreamCancelRetries(peerSiteId);
 		this.spoolRefusals.delete(peerSiteId);
 		this.frameStats.delete(peerSiteId);
 
-		const parkedConsistency = this.pendingConsistencyStream.get(peerSiteId);
-		if (parkedConsistency) {
-			this.pendingConsistencyStream.delete(peerSiteId);
-			for (const state of parkedConsistency.values()) {
-				state.serving.fail(new Error("Consistency connection closed during backpressure"));
-				this.config.logger?.debug(
-					"[consistency] Parked response stream dropped: connection closed",
-					{
-						peerSiteId,
-						requestId: state.requestId,
-						pagesSent: state.progress.pagesSent,
-					},
-				);
-			}
-		}
+		this.dropSyncStreams(peerSiteId);
 
 		if (wasSeeding) {
 			// Remove the HLC_ZERO cursor so pruning can resume for other peers.
@@ -1139,6 +1144,9 @@ export class WsTransport {
 		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
 		for (const peerSiteId of [...this.changelogContinuations.keys()]) {
 			this.clearChangelogContinuation(peerSiteId);
+		}
+		for (const peerSiteId of this.syncStreamCancelRetries.keys()) {
+			this.clearSyncStreamCancelRetries(peerSiteId);
 		}
 		this.spoolRefusals.clear();
 		this.config.logger?.debug("WsTransport stopped");
@@ -3127,7 +3135,8 @@ export class WsTransport {
 			resume_bucket_scope?: unknown;
 		},
 	): void {
-		if (!this.config.isHub) return;
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!this.config.isHub || !peer) return;
 
 		const requestedNames = payload.tables.length > 0 ? payload.tables : [...CONSISTENCY_TABLES];
 		const tables = CONSISTENCY_TABLES.filter((t) => requestedNames.includes(t));
@@ -3162,6 +3171,14 @@ export class WsTransport {
 				offset: resumeOffset,
 			});
 		}
+		const requestId = payload.request_id;
+		let streams = this.consistencyStreams.get(peerSiteId);
+		if (!streams) {
+			streams = new Map();
+			this.consistencyStreams.set(peerSiteId, streams);
+		}
+		// A replay must not create a second continuation for the same request.
+		if (streams.has(requestId)) return;
 		const carrier = validateConsistencyTraceCarrier(payload.trace_context);
 		const collector = carrier ? createScopedTraceCollector(this.config.siteId) : undefined;
 		const serving = startConsistencyServing(
@@ -3178,6 +3195,8 @@ export class WsTransport {
 					}
 				: undefined,
 		);
+		const stream = { peer, serving };
+		streams.set(requestId, stream);
 		serving.requestReceived();
 		try {
 			this.streamConsistencyPages(
@@ -3186,15 +3205,15 @@ export class WsTransport {
 				resumeTable,
 				resumeOffset,
 				undefined,
-				payload.request_id,
-				serving,
+				requestId,
+				stream,
 				new Map(),
 				remoteDigests,
 				{ remote: remoteBucketDigests, scope: resumeBucketScope },
 				newConsistencyStreamProgress(),
 			);
 		} catch (error) {
-			this.failConsistencyServing(peerSiteId, payload.request_id, serving, error);
+			this.failConsistencyServing(peerSiteId, requestId, stream, error);
 			throw error;
 		}
 	}
@@ -3240,22 +3259,14 @@ export class WsTransport {
 	private failConsistencyServing(
 		peerSiteId: string,
 		requestId: string | undefined,
-		serving: ConsistencyServingSpan,
+		stream: ConsistencyStream,
 		error: unknown,
 	): void {
-		serving.fail(error);
-		if (this.consistencyErrorSent.has(serving)) return;
+		if (!this.isConsistencyStreamCurrent(peerSiteId, requestId, stream)) return;
+		this.removeConsistencyStream(peerSiteId, requestId);
+		const { peer, serving } = stream;
+		if (!stream.servingCompleted) serving.fail(error);
 		const message = error instanceof Error ? error.message : String(error);
-		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) {
-			this.config.logger?.warn("[consistency] Serving failed; peer gone, no error frame sent", {
-				peerSiteId,
-				requestId,
-				error: message,
-			});
-			return;
-		}
-		this.consistencyErrorSent.add(serving);
 		const sent = peer.sendFrame(
 			encodeFrame(
 				WsMessageType.ERROR,
@@ -3276,18 +3287,97 @@ export class WsTransport {
 		);
 	}
 
-	private consistencyErrorSent = new WeakSet<ConsistencyServingSpan>();
+	private consistencyStreams = new Map<string, Map<string | undefined, ConsistencyStream>>();
+
+	private isConsistencyStreamCurrent(
+		peerSiteId: string,
+		requestId: string | undefined,
+		stream: ConsistencyStream,
+	): boolean {
+		return (
+			this.peerConnections.get(peerSiteId) === stream.peer &&
+			this.consistencyStreams.get(peerSiteId)?.get(requestId) === stream
+		);
+	}
+
+	private removeConsistencyStream(peerSiteId: string, requestId: string | undefined): void {
+		const streams = this.consistencyStreams.get(peerSiteId);
+		streams?.delete(requestId);
+		if (streams?.size === 0) this.consistencyStreams.delete(peerSiteId);
+		const parked = this.pendingConsistencyStream.get(peerSiteId);
+		parked?.delete(requestId);
+		if (parked?.size === 0) this.pendingConsistencyStream.delete(peerSiteId);
+	}
+
+	private dropSyncStreams(peerSiteId: string): void {
+		for (const stream of this.consistencyStreams.get(peerSiteId)?.values() ?? []) {
+			if (!stream.servingCompleted) stream.serving.fail(new Error("Consistency connection closed"));
+		}
+		this.consistencyStreams.delete(peerSiteId);
+		this.pendingConsistencyStream.delete(peerSiteId);
+		for (const stream of this.pendingRowPullState.get(peerSiteId)?.values() ?? []) {
+			clearTimeout(stream.timer);
+		}
+		this.pendingRowPullState.delete(peerSiteId);
+	}
+
+	handleSyncStreamCancel(
+		peerSiteId: string,
+		{ stream, request_id }: SyncStreamCancelPayload,
+	): void {
+		if (!this.config.isHub) return;
+		if (stream === "row_pull") {
+			const pull = this.pendingRowPullState.get(peerSiteId)?.get(request_id);
+			if (pull) this.removeRowPullStream(pull);
+			return;
+		}
+		const active = this.consistencyStreams.get(peerSiteId)?.get(request_id);
+		if (!active) return;
+		this.removeConsistencyStream(peerSiteId, request_id);
+		if (!active.servingCompleted) {
+			active.serving.fail(new Error("Consistency requester deadline expired"));
+		}
+	}
+
+	private syncStreamCancelRetries = new Map<string, Set<ReturnType<typeof setTimeout>>>();
+
+	private clearSyncStreamCancelRetries(peerSiteId: string): void {
+		for (const timer of this.syncStreamCancelRetries.get(peerSiteId) ?? []) clearTimeout(timer);
+		this.syncStreamCancelRetries.delete(peerSiteId);
+	}
+
+	private sendSyncStreamCancel(peer: PeerConnection, payload: SyncStreamCancelPayload): void {
+		if (this.peerConnections.get(peer.peerSiteId) !== peer) return;
+		const frame = encodeFrame(WsMessageType.SYNC_STREAM_CANCEL, payload, peer.symmetricKey);
+		const send = () => {
+			if (this.peerConnections.get(peer.peerSiteId) !== peer) return;
+			// Older hubs ignore the unknown frame. A refused local send is not queued;
+			// retry only on this connection, whose closure also drops the stream.
+			if (this.sendTracked(peer, frame, "consistency")) return;
+			const retries = this.syncStreamCancelRetries.get(peer.peerSiteId) ?? new Set();
+			const timer = setTimeout(() => {
+				retries.delete(timer);
+				if (retries.size === 0) this.syncStreamCancelRetries.delete(peer.peerSiteId);
+				send();
+			}, 1000).unref();
+			retries.add(timer);
+			this.syncStreamCancelRetries.set(peer.peerSiteId, retries);
+		};
+		send();
+	}
 
 	/**
 	 * Streams parked on a refused send, per peer and then per request key
-	 * (`request_id`, or "" for a requester that sent none). One peer can have
-	 * several streams in flight: a backfill plus an operator consistency check,
-	 * or a stream still serving a request its requester already timed out on.
+	 * (`request_id`, or undefined for a legacy requester). One peer can have
+	 * several streams in flight, such as a backfill plus an operator check.
 	 * Keying per request keeps one parked stream from displacing (or, on
 	 * completion, clearing) another; a displaced stream is never resumed and its
 	 * requester waits out the full deadline.
 	 */
-	private pendingConsistencyStream = new Map<string, Map<string, ParkedConsistencyStream>>();
+	private pendingConsistencyStream = new Map<
+		string,
+		Map<string | undefined, ParkedConsistencyStream>
+	>();
 
 	/** Park a refused stream; returns how many streams are now parked for the peer. */
 	private parkConsistencyStream(peerSiteId: string, stream: ParkedConsistencyStream): number {
@@ -3296,19 +3386,7 @@ export class WsTransport {
 			parked = new Map();
 			this.pendingConsistencyStream.set(peerSiteId, parked);
 		}
-		const key = stream.requestId ?? "";
-		const displaced = parked.get(key);
-		if (displaced && displaced.serving !== stream.serving) {
-			displaced.serving.fail(
-				new Error("Consistency stream displaced by a request with the same id"),
-			);
-			this.config.logger?.warn("[consistency] Parked stream displaced by a same-id request", {
-				peerSiteId,
-				requestId: stream.requestId,
-			});
-		}
-		parked.delete(key);
-		parked.set(key, stream);
+		parked.set(stream.requestId, stream);
 		return parked.size;
 	}
 
@@ -3374,24 +3452,15 @@ export class WsTransport {
 		tableIndex: number,
 		offset: number,
 		cursor: string | undefined,
-		requestId?: string,
-		serving?: ConsistencyServingSpan,
+		requestId: string | undefined,
+		stream: ConsistencyStream,
 		counts: Map<number, number> = new Map(),
 		remoteDigests: Map<string, string> = new Map(),
 		bucketState: ConsistencyBucketStreamState = { remote: new Map() },
 		progress: ConsistencyStreamProgress = newConsistencyStreamProgress(),
 	): void {
-		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) {
-			serving?.fail(new Error("Consistency peer is not connected"));
-			this.config.logger?.warn("[consistency] Response stream stopped: peer not connected", {
-				peerSiteId,
-				requestId,
-				tableIndex,
-				pagesSent: progress.pagesSent,
-			});
-			return;
-		}
+		if (!this.isConsistencyStreamCurrent(peerSiteId, requestId, stream)) return;
+		const { peer, serving } = stream;
 
 		const table = tables[tableIndex];
 		const pkCol = getPkColumn(table);
@@ -3429,6 +3498,7 @@ export class WsTransport {
 				refreshRounds: refreshRounds + 1,
 			};
 			setTimeout(() => {
+				if (!this.isConsistencyStreamCurrent(peerSiteId, requestId, stream)) return;
 				try {
 					this.streamConsistencyPages(
 						peerSiteId,
@@ -3437,14 +3507,14 @@ export class WsTransport {
 						offset,
 						cursor,
 						requestId,
-						serving,
+						stream,
 						counts,
 						remoteDigests,
 						deferredState,
 						progress,
 					);
 				} catch (error) {
-					if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
+					this.failConsistencyServing(peerSiteId, requestId, stream, error);
 				}
 			}, 0);
 			return;
@@ -3592,6 +3662,9 @@ export class WsTransport {
 			tableIndex,
 		});
 		if (allDone) {
+			// Completing before encoding makes the span available in the terminal frame,
+			// even if the frame itself has to wait for a drain.
+			stream.servingCompleted = true;
 			serving?.complete("all_done");
 			frame = encodeFrame(
 				WsMessageType.CONSISTENCY_RESPONSE,
@@ -3614,7 +3687,7 @@ export class WsTransport {
 		}
 		const sent = this.sendTracked(peer, frame, "consistency");
 		if (!sent) {
-			serving?.backpressured();
+			if (!stream.servingCompleted) serving?.backpressured();
 			progress.pauses++;
 			const parkedStreams = this.parkConsistencyStream(peerSiteId, {
 				frame,
@@ -3624,7 +3697,7 @@ export class WsTransport {
 				nextCursor,
 				tables,
 				requestId,
-				serving: serving ?? startConsistencyServing(),
+				stream,
 				backpressureStartedAt: performance.now(),
 				counts,
 				remoteDigests,
@@ -3653,11 +3726,13 @@ export class WsTransport {
 		progress.pagesSent++;
 
 		if (allDone) {
+			this.removeConsistencyStream(peerSiteId, requestId);
 			this.logConsistencyStreamComplete(peerSiteId, requestId, progress);
 			return;
 		}
 
 		setTimeout(() => {
+			if (!this.isConsistencyStreamCurrent(peerSiteId, requestId, stream)) return;
 			try {
 				this.streamConsistencyPages(
 					peerSiteId,
@@ -3666,14 +3741,14 @@ export class WsTransport {
 					nextOffset,
 					nextCursor,
 					requestId,
-					serving,
+					stream,
 					counts,
 					remoteDigests,
 					nextBucketState,
 					progress,
 				);
 			} catch (error) {
-				if (serving) this.failConsistencyServing(peerSiteId, requestId, serving, error);
+				this.failConsistencyServing(peerSiteId, requestId, stream, error);
 			}
 		}, 0);
 	}
@@ -3687,22 +3762,15 @@ export class WsTransport {
 		const parked = this.pendingConsistencyStream.get(peerSiteId);
 		if (!parked) return;
 
-		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) {
-			this.pendingConsistencyStream.delete(peerSiteId);
-			for (const state of parked.values()) {
-				state.serving.fail(new Error("Consistency peer disconnected before drain resume"));
-				this.config.logger?.warn("[consistency] Parked response stream dropped: peer gone", {
-					peerSiteId,
-					requestId: state.requestId,
-					pagesSent: state.progress.pagesSent,
-				});
-			}
+		if (!this.peerConnections.has(peerSiteId)) {
+			this.dropSyncStreams(peerSiteId);
 			return;
 		}
 
-		for (const [key, state] of [...parked]) {
-			const sent = this.sendTracked(peer, state.frame, "consistency");
+		for (const [key, state] of parked) {
+			const { stream } = state;
+			if (!this.isConsistencyStreamCurrent(peerSiteId, key, stream)) continue;
+			const sent = this.sendTracked(stream.peer, state.frame, "consistency");
 			if (!sent) {
 				this.config.logger?.debug("[consistency] Resume refused; socket still pressured", {
 					peerSiteId,
@@ -3712,7 +3780,7 @@ export class WsTransport {
 				break;
 			}
 			const pausedMs = performance.now() - (state.backpressureStartedAt ?? performance.now());
-			state.serving.resumed(pausedMs);
+			if (!stream.servingCompleted) stream.serving.resumed(pausedMs);
 			state.progress.pausedMs += pausedMs;
 			state.progress.pagesSent++;
 			parked.delete(key);
@@ -3724,12 +3792,13 @@ export class WsTransport {
 			});
 
 			if (state.allDone) {
-				state.serving.complete("all_done");
+				this.removeConsistencyStream(peerSiteId, key);
 				this.logConsistencyStreamComplete(peerSiteId, state.requestId, state.progress);
 				continue;
 			}
 
 			setTimeout(() => {
+				if (!this.isConsistencyStreamCurrent(peerSiteId, key, stream)) return;
 				try {
 					this.streamConsistencyPages(
 						peerSiteId,
@@ -3737,15 +3806,15 @@ export class WsTransport {
 						state.nextTableIndex,
 						state.nextOffset,
 						state.nextCursor,
-						state.requestId,
-						state.serving,
+						key,
+						stream,
 						state.counts,
 						state.remoteDigests,
 						state.bucketState,
 						state.progress,
 					);
 				} catch (error) {
-					this.failConsistencyServing(peerSiteId, state.requestId, state.serving, error);
+					this.failConsistencyServing(peerSiteId, key, stream, error);
 				}
 			}, 0);
 		}
@@ -3969,6 +4038,8 @@ export class WsTransport {
 				}
 				this.pendingConsistencyRequests.delete(requestId);
 				reject(new ConsistencyTimeoutError(details));
+				if (req)
+					this.sendSyncStreamCancel(req.peer, { stream: "consistency", request_id: requestId });
 			}, 300_000);
 			this.pendingConsistencyRequests.set(requestId, {
 				resolve,
@@ -4619,54 +4690,65 @@ export class WsTransport {
 			breakdown: payload.tables.map((t) => `${t.table}:${t.pks.length}`).join(", "),
 		});
 
-		this.streamRowPullPages(peerSiteId, payload.request_id, payload.tables, 0, 0);
+		let streams = this.pendingRowPullState.get(peerSiteId);
+		if (!streams) {
+			streams = new Map();
+			this.pendingRowPullState.set(peerSiteId, streams);
+		}
+		if (streams.has(payload.request_id)) return;
+		const stream: RowPullStream = { peer, requestId: payload.request_id, tables: payload.tables };
+		streams.set(stream.requestId, stream);
+		try {
+			this.streamRowPullPages(stream, 0, 0);
+		} catch (error) {
+			this.removeRowPullStream(stream);
+			throw error;
+		}
 	}
 
-	private pendingRowPullState = new Map<
-		string,
-		{
-			requestId: string;
-			tables: Array<{ table: string; pks: string[] }>;
-			tableIndex: number;
-			pkOffset: number;
-			pendingRows: Array<Record<string, unknown>>;
-			pendingRowCursor: number;
-			pendingIsLast: boolean;
-			pendingTable: string;
-		}
-	>();
+	private pendingRowPullState = new Map<string, Map<string, RowPullStream>>();
 
-	private streamRowPullPages(
-		peerSiteId: string,
-		requestId: string,
-		tables: Array<{ table: string; pks: string[] }>,
-		tableIndex: number,
-		pkOffset: number,
-	): void {
-		const peer = this.peerConnections.get(peerSiteId);
-		if (!peer) return;
+	private removeRowPullStream(stream: RowPullStream): void {
+		const { peer, requestId } = stream;
+		const streams = this.pendingRowPullState.get(peer.peerSiteId);
+		if (streams?.get(requestId) !== stream) return;
+		clearTimeout(stream.timer);
+		streams.delete(requestId);
+		if (streams.size === 0) this.pendingRowPullState.delete(peer.peerSiteId);
+	}
 
-		if (tableIndex >= tables.length) {
-			const frame = encodeFrame(
-				WsMessageType.ROW_PULL_RESPONSE,
-				{ request_id: requestId, table_name: "", rows: [], last: true },
-				peer.symmetricKey,
-			);
-			peer.sendFrame(frame);
-			this.pendingRowPullState.delete(peerSiteId);
-			this.config.logger?.info("[row-pull] Stream complete", { peerSiteId, requestId });
+	private scheduleRowPull(stream: RowPullStream, next: () => void): void {
+		const { peer, requestId } = stream;
+		stream.timer = setTimeout(() => {
+			stream.timer = undefined;
+			if (
+				this.peerConnections.get(peer.peerSiteId) !== peer ||
+				this.pendingRowPullState.get(peer.peerSiteId)?.get(requestId) !== stream
+			)
+				return;
+			try {
+				next();
+			} catch (error) {
+				this.removeRowPullStream(stream);
+				throw error;
+			}
+		}, 0);
+	}
+
+	private streamRowPullPages(stream: RowPullStream, tableIndex: number, pkOffset: number): void {
+		const { tables } = stream;
+		const current = tables[tableIndex];
+		if (!current) {
+			this.sendRowPullSubChunk(stream, "", [], true, () => {});
 			return;
 		}
 
-		const { table, pks } = tables[tableIndex];
+		const { table, pks } = current;
 		const pkCol = getPkColumn(table);
 		const batchSize = WsTransport.ROW_PULL_BATCH_SIZE;
 		const batch = pks.slice(pkOffset, pkOffset + batchSize);
-
 		if (batch.length === 0) {
-			setTimeout(() => {
-				this.streamRowPullPages(peerSiteId, requestId, tables, tableIndex + 1, 0);
-			}, 0);
+			this.scheduleRowPull(stream, () => this.streamRowPullPages(stream, tableIndex + 1, 0));
 			return;
 		}
 
@@ -4677,106 +4759,66 @@ export class WsTransport {
 
 		const nextPkOffset = pkOffset + batchSize;
 		const hasMoreInTable = nextPkOffset < pks.length;
-		const isLastTable = tableIndex === tables.length - 1;
-		const isLast = !hasMoreInTable && isLastTable;
-
-		if (rows.length > 0) {
-			this.pendingRowPullState.set(peerSiteId, {
-				requestId,
-				tables,
-				tableIndex,
-				pkOffset: nextPkOffset,
-				pendingRows: rows,
-				pendingRowCursor: 0,
-				pendingIsLast: isLast,
-				pendingTable: table,
-			});
-			this.sendRowPullSubChunk(peerSiteId);
-			return;
-		}
-
-		if (isLast) {
-			const frame = encodeFrame(
-				WsMessageType.ROW_PULL_RESPONSE,
-				{ request_id: requestId, table_name: table, rows: [], last: true },
-				peer.symmetricKey,
+		const isLast = !hasMoreInTable && tableIndex === tables.length - 1;
+		const next = () =>
+			this.streamRowPullPages(
+				stream,
+				hasMoreInTable ? tableIndex : tableIndex + 1,
+				hasMoreInTable ? nextPkOffset : 0,
 			);
-			peer.sendFrame(frame);
-			this.pendingRowPullState.delete(peerSiteId);
-			return;
-		}
-
-		const nextTableIdx = hasMoreInTable ? tableIndex : tableIndex + 1;
-		const nextOffset = hasMoreInTable ? nextPkOffset : 0;
-		setTimeout(() => {
-			this.streamRowPullPages(peerSiteId, requestId, tables, nextTableIdx, nextOffset);
-		}, 0);
+		if (rows.length || isLast) this.sendRowPullSubChunk(stream, table, rows, isLast, next);
+		else this.scheduleRowPull(stream, next);
 	}
 
-	private sendRowPullSubChunk(peerSiteId: string): void {
-		const peer = this.peerConnections.get(peerSiteId);
-		const state = this.pendingRowPullState.get(peerSiteId);
-		if (!peer || !state) return;
-
-		const { pendingRows, pendingRowCursor, pendingIsLast, pendingTable, requestId } = state;
-		const remaining = pendingRows.slice(pendingRowCursor);
-
-		if (remaining.length === 0) {
-			if (pendingIsLast) {
-				this.pendingRowPullState.delete(peerSiteId);
-				return;
-			}
-			const hasMoreInTable = state.pkOffset < state.tables[state.tableIndex].pks.length;
-			const nextTableIdx = hasMoreInTable ? state.tableIndex : state.tableIndex + 1;
-			const nextOffset = hasMoreInTable ? state.pkOffset : 0;
-			this.pendingRowPullState.delete(peerSiteId);
-			setTimeout(() => {
-				this.streamRowPullPages(peerSiteId, requestId, state.tables, nextTableIdx, nextOffset);
-			}, 0);
-			return;
-		}
-
-		let sliceEnd = remaining.length;
-		let frame: Uint8Array | null = null;
-		const isLastFrame = pendingIsLast && sliceEnd === remaining.length;
-
-		while (sliceEnd > 0) {
-			const slice = remaining.slice(0, sliceEnd);
-			const candidate = encodeFrame(
+	private sendRowPullSubChunk(
+		stream: RowPullStream,
+		table: string,
+		remaining: Array<Record<string, unknown>>,
+		isLast: boolean,
+		nextPage: () => void,
+	): void {
+		const { peer, requestId } = stream;
+		let count = remaining.length;
+		let frame: Uint8Array;
+		for (;;) {
+			frame = encodeFrame(
 				WsMessageType.ROW_PULL_RESPONSE,
 				{
 					request_id: requestId,
-					table_name: pendingTable,
-					rows: slice,
-					last: isLastFrame && sliceEnd === remaining.length,
+					table_name: table,
+					rows: remaining.slice(0, count),
+					last: isLast && count === remaining.length,
 				},
 				peer.symmetricKey,
 			);
-			if (candidate.length <= MAX_CHANGELOG_FRAME_BYTES) {
-				frame = candidate;
-				break;
-			}
-			if (sliceEnd === 1) {
-				frame = candidate;
-				break;
-			}
-			sliceEnd = Math.max(1, Math.floor(sliceEnd / 2));
+			if (frame.length <= MAX_CHANGELOG_FRAME_BYTES || count <= 1) break;
+			count = Math.floor(count / 2);
 		}
 
-		if (!frame) return;
-
-		const sent = this.sendTracked(peer, frame, "consistency");
-		if (!sent) {
-			return;
-		}
-		state.pendingRowCursor += sliceEnd;
-
-		setTimeout(() => this.sendRowPullSubChunk(peerSiteId), 0);
+		const send = () => {
+			if (!this.sendTracked(peer, frame, "consistency")) return false;
+			stream.resume = undefined;
+			if (count < remaining.length) {
+				this.scheduleRowPull(stream, () =>
+					this.sendRowPullSubChunk(stream, table, remaining.slice(count), isLast, nextPage),
+				);
+			} else if (isLast) {
+				this.removeRowPullStream(stream);
+			} else {
+				this.scheduleRowPull(stream, nextPage);
+			}
+			return true;
+		};
+		if (!send()) stream.resume = send;
 	}
 
 	continueRowPull(peerSiteId: string): void {
-		if (this.pendingRowPullState.has(peerSiteId)) {
-			this.sendRowPullSubChunk(peerSiteId);
+		const streams = this.pendingRowPullState.get(peerSiteId);
+		if (!streams) return;
+		const peer = this.peerConnections.get(peerSiteId);
+		for (const stream of streams.values()) {
+			// Scheduled continuations already own their next send; drain only resumes refused ones.
+			if (stream.peer === peer && stream.resume && !stream.resume()) break;
 		}
 	}
 
@@ -4845,6 +4887,7 @@ export class WsTransport {
 			const timer = setTimeout(() => {
 				this.pendingRowPullRequests.delete(requestId);
 				reject(new Error(`Row pull request timed out (${Math.round(timeoutMs / 1000)}s)`));
+				this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
 			}, timeoutMs);
 			this.pendingRowPullRequests.set(requestId, {
 				resolve,

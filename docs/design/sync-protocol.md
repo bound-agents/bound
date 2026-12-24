@@ -221,6 +221,7 @@ Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 +
 | `0x14` | `RESEED_REQUEST` | spoke -> hub | `{ reason }` resets peer cursors on the hub and triggers snapshot seeding |
 | `0x20` | `CONSISTENCY_REQUEST` | spoke -> hub | `{ tables, request_id?, resume_*, trace_context?, table_digests?, table_bucket_digests? }` |
 | `0x21` | `CONSISTENCY_RESPONSE` | hub -> spoke | Paginated `{ table, pks, entries?, count, has_more, all_done, digest_match?, digest?, bucket_scope?, trace_data? }` |
+| `0x22` | `SYNC_STREAM_CANCEL` | spoke -> hub | `{ stream: "consistency" \| "row_pull", request_id }`; sent on requester timeout, scoped to the current connection and request. Older hubs ignore unknown frame types. |
 | `0x30` | `ROW_PULL_REQUEST` | spoke -> hub | `{ request_id, tables: [{ table, pks }] }` pull of missing/remote-newer rows |
 | `0x31` | `ROW_PULL_RESPONSE` | hub -> spoke | `{ request_id, table_name, rows, last, col_chunk_*? }` pulled row batch |
 | `0x32` | `ROW_PULL_ACK` | spoke -> hub | `{ request_id }` initial-connect pull completion; advances `last_received`/`last_sent` and drains changelog |

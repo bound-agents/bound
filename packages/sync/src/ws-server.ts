@@ -17,6 +17,7 @@ import type {
 	SnapshotAckPayload,
 	SpoolTransferAckPayload,
 	SpoolTransferPayload,
+	SyncStreamCancelPayload,
 	VaultKeySyncPayload,
 } from "./ws-frames.js";
 import { decodeFrame, isSpoolFrameByte, WsMessageType } from "./ws-frames.js";
@@ -132,6 +133,7 @@ export interface WsServerConfig {
 		handleReseedRequest: (peerSiteId: string, payload: unknown) => void;
 		handleConsistencyRequest: (peerSiteId: string, payload: ConsistencyRequestPayload) => void;
 		handleRowPullRequest: (peerSiteId: string, payload: RowPullRequestPayload) => void;
+		handleSyncStreamCancel?: (peerSiteId: string, payload: SyncStreamCancelPayload) => void;
 		handleRowPullAck: (peerSiteId: string, payload: RowPullAckPayload) => void;
 		continueRowPull: (peerSiteId: string) => void;
 		continueConsistencyStream: (peerSiteId: string) => void;
@@ -456,6 +458,8 @@ export function createWsHandlers(config: WsServerConfig): {
 				});
 				return;
 			}
+			// Only the current authenticated socket owns this peer's streams.
+			if (connectionManager.get(ws.data.siteId) !== ws) return;
 
 			// Validate binary frame (reject text messages with close code 1003)
 			if (typeof message === "string") {
@@ -545,6 +549,8 @@ export function createWsHandlers(config: WsServerConfig): {
 						config.wsTransport.handleReseedRequest(ws.data.siteId, decodedFrame.payload);
 					} else if (decodedFrame.type === WsMessageType.CONSISTENCY_REQUEST) {
 						config.wsTransport.handleConsistencyRequest(ws.data.siteId, decodedFrame.payload);
+					} else if (decodedFrame.type === WsMessageType.SYNC_STREAM_CANCEL) {
+						config.wsTransport.handleSyncStreamCancel?.(ws.data.siteId, decodedFrame.payload);
 					} else if (decodedFrame.type === WsMessageType.ROW_PULL_REQUEST) {
 						config.wsTransport.handleRowPullRequest(ws.data.siteId, decodedFrame.payload);
 					} else if (decodedFrame.type === WsMessageType.ROW_PULL_ACK) {
@@ -600,7 +606,7 @@ export function createWsHandlers(config: WsServerConfig): {
 			clearHandshakeTimer(ws);
 			clearSendRetry(ws);
 			// A socket that never authenticated was never registered.
-			if (!isAuthenticated(ws)) return;
+			if (!isAuthenticated(ws) || connectionManager.get(ws.data.siteId) !== ws) return;
 			if (code === HandshakeCloseCode.PSK_MISMATCH) {
 				logger?.warn("WS spoke rejected key confirmation (pre-shared key mismatch)", {
 					siteId: ws.data.siteId,
@@ -615,8 +621,7 @@ export function createWsHandlers(config: WsServerConfig): {
 		},
 
 		drain(ws) {
-			// Resume any paused stream on backpressure clear.
-			resumeWrites(ws);
+			if (connectionManager.get(ws.data.siteId) === ws) resumeWrites(ws);
 		},
 
 		idleTimeout,

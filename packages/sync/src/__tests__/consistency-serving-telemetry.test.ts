@@ -12,6 +12,7 @@ import {
 import { setSyncTelemetry, startConsistencyServing } from "../telemetry.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { waitFor } from "./wait-helpers.js";
 
 const key = new Uint8Array(32).fill(9);
 
@@ -158,12 +159,16 @@ describe("consistency serving telemetry", () => {
 			isHub: true,
 		});
 		let sends = 0;
+		let refused = false;
 		let forwardedTraceData: string | undefined;
 		try {
 			hub.addPeer(
 				"spoke",
 				(frame) => {
-					if (++sends === 2) return false;
+					if (++sends === 2) {
+						refused = true;
+						return false;
+					}
 					const decoded = decodeFrame(frame, key);
 					if (decoded.ok && decoded.value.type === WsMessageType.CONSISTENCY_RESPONSE)
 						forwardedTraceData = decoded.value.payload.trace_data;
@@ -175,19 +180,19 @@ describe("consistency serving telemetry", () => {
 				tables: ["semantic_memory"],
 				trace_context: { traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" },
 			});
-			await new Promise((resolve) => setTimeout(resolve, 5));
-			hub.addPeer(
-				"spoke",
-				(frame) => {
-					const decoded = decodeFrame(frame, key);
-					if (decoded.ok && decoded.value.type === WsMessageType.CONSISTENCY_RESPONSE)
-						forwardedTraceData = decoded.value.payload.trace_data;
-					return true;
-				},
-				key,
-			);
+			await waitFor({
+				description: "consistency page refused",
+				observe: () => refused,
+				isReady: Boolean,
+				timeoutMs: 1000,
+			});
 			hub.continueConsistencyStream("spoke");
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await waitFor({
+				description: "terminal consistency trace",
+				observe: () => forwardedTraceData,
+				isReady: Boolean,
+				timeoutMs: 1000,
+			});
 			const serving = exporter
 				.getFinishedSpans()
 				.find((span) => span.name === "sync.consistency.serve");
@@ -224,9 +229,10 @@ describe("consistency serving telemetry", () => {
 			isHub: true,
 		});
 		try {
-			hub.addPeer("spoke", () => false, key);
+			let refuse = true;
+			hub.addPeer("spoke", () => !refuse, key);
 			hub.handleConsistencyRequest("spoke", { tables: ["semantic_memory", "tasks"] });
-			hub.addPeer("spoke", () => true, key);
+			refuse = false;
 			hub.continueConsistencyStream("spoke");
 			await new Promise((resolve) => setTimeout(resolve, 10));
 

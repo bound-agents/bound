@@ -156,6 +156,7 @@ describe("createWsHandlers", async () => {
 			{ entries: [{ id: "w-1", token: "tok-1" }] },
 			symmetricKey,
 		);
+		manager.add(mockWs.data.siteId, mockWs);
 		handlers.websocket.message?.(mockWs, frame);
 
 		const recv = logs.find((e) => e.level === "info" && e.msg === "WsServer spool frame received");
@@ -221,6 +222,7 @@ describe("createWsHandlers", async () => {
 			{ entries: [{ id: "w-1", token: "tok-1" }] },
 			symmetricKey,
 		);
+		manager.add(mockWs.data.siteId, mockWs);
 		handlers.websocket.message?.(mockWs, frame);
 
 		// The frame reached its dispatch branch — the type IS frame[0], so a
@@ -289,6 +291,7 @@ describe("createWsHandlers", async () => {
 			],
 		};
 		const frame = encodeFrame(WsMessageType.SPOOL_TRANSFER, payload, symmetricKey);
+		manager.add(mockWs.data.siteId, mockWs);
 		handlers.websocket.message?.(mockWs, frame);
 
 		expect(captured).not.toBeNull();
@@ -329,6 +332,7 @@ describe("createWsHandlers", async () => {
 		// Undecryptable garbage with a SPOOL_TRANSFER type byte at offset 0.
 		const garbage = new Uint8Array(60).fill(0);
 		garbage[0] = WsMessageType.SPOOL_TRANSFER;
+		manager.add(mockWs.data.siteId, mockWs);
 		handlers.websocket.message?.(mockWs, garbage);
 
 		const warn = logs.find((e) => e.level === "warn" && e.msg === "WS frame decode failed");
@@ -417,6 +421,7 @@ describe("createWsHandlers", async () => {
 					} as any,
 				});
 				const ws = createMockWs();
+				manager.add(peerSiteId, ws as any);
 
 				expect(() =>
 					handlers.websocket.message?.(ws as any, encodeFrame(frameType, payload, symmetricKey)),

@@ -195,7 +195,7 @@ describe("consistency continuation failures", () => {
 		}
 	});
 
-	it("emits one terminal traced ERROR when synchronous and scheduled continuation failures overlap", async () => {
+	it("reports a synchronous failure once and does not run its scheduled continuation", async () => {
 		const db = createDb();
 		const hub = new WsTransport({
 			db,
@@ -228,9 +228,7 @@ describe("consistency continuation failures", () => {
 					originalStreamConsistencyPages(...args);
 					throw new Error("synchronous handler failure");
 				}
-				// The real setTimeout callback below invokes this second call and reaches
-				// streamConsistencyPages' asynchronous continuation catch.
-				throw new Error("scheduled continuation failure");
+				throw new Error("failed stream should not continue");
 			};
 
 			expect(() =>
@@ -244,7 +242,7 @@ describe("consistency continuation failures", () => {
 			).toThrow("synchronous handler failure");
 			await Bun.sleep(10);
 
-			expect(streamCalls).toBe(2);
+			expect(streamCalls).toBe(1);
 			expect(errors).toHaveLength(1);
 			expect(errors[0]?.request_id).toBe("request-1");
 			const spans = JSON.parse(errors[0]?.trace_data ?? "[]") as Array<{
