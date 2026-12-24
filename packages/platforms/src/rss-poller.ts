@@ -252,7 +252,7 @@ export class RssPoller {
 	/** Per-feed cadence + HTTP validator cache. In-memory by design: a fresh
 	 * leader simply re-fetches once and the seen_guids cursor absorbs it. */
 	private runtime = new Map<string, FeedRuntimeState>();
-	private tickInFlight = false;
+	private tickingGeneration: number | null = null;
 	private generation = 0;
 
 	constructor(private readonly deps: RssPollerDeps) {}
@@ -262,8 +262,8 @@ export class RssPoller {
 		if (this.timer) return;
 		this.deps.logger?.info("[rss-poller] Leadership gained — starting poll loop");
 		// First tick immediately so a fresh leader doesn't wait a full interval.
-		void this.tick();
 		this.timer = setInterval(() => void this.tick(), TICK_INTERVAL_MS);
+		void this.tick();
 	}
 
 	/** PlatformLeaderElection connector-shape adapter: called on leadership loss/shutdown. */
@@ -281,9 +281,9 @@ export class RssPoller {
 	async tick(): Promise<void> {
 		// Ticks are cheap but fetches aren't; if a slow feed pushes a tick past
 		// the interval, skip the overlap rather than stacking fetches.
-		if (this.tickInFlight) return;
-		this.tickInFlight = true;
 		const generation = this.generation;
+		if (this.tickingGeneration === generation) return;
+		this.tickingGeneration = generation;
 		try {
 			const nowMs = (this.deps.now ?? Date.now)();
 			const feeds = listActiveRssFeeds(this.deps.db);
@@ -302,7 +302,7 @@ export class RssPoller {
 				await this.pollFeed(feed, nowMs, intervalMs, generation);
 			}
 		} finally {
-			this.tickInFlight = false;
+			if (this.tickingGeneration === generation) this.tickingGeneration = null;
 		}
 	}
 
@@ -500,6 +500,7 @@ export class RssPoller {
 					);
 				}
 			});
+			if (generation !== this.generation) return;
 			persistTransaction();
 			state.etag = nextEtag;
 			state.lastModified = nextLastModified;
@@ -507,7 +508,9 @@ export class RssPoller {
 			// seen_guids cursor advance) has committed, it is safe to fire
 			// durable_work:written for the rows that became durable — the spool drain
 			// can transition/send them without racing an open transaction (invariant #6).
-			if (durableWritten.length > 0) emitDurableWorkWritten(durableWritten);
+			for (const row of durableWritten) {
+				emitDurableWorkWritten([row]);
+			}
 			if (delivered > 0) rssDeliveryCounter.add(delivered);
 
 			if (isFirstPoll) {

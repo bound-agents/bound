@@ -52,7 +52,7 @@ export interface CheckExecResult {
  */
 export type CheckExec = (
 	command: string,
-	options: { timeoutMs: number; threadId: string },
+	options: { timeoutMs: number; threadId: string; signal?: AbortSignal },
 ) => Promise<CheckExecResult>;
 
 /** Outcome of one check run, returned to manual test-run callers. */
@@ -153,9 +153,11 @@ export function evaluateCheckTrigger(
 
 export class CheckRunner {
 	private timer: ReturnType<typeof setInterval> | null = null;
-	private tickInFlight = false;
-	/** Check ids currently executing (tick or manual run) — never overlap one check. */
-	private running = new Set<string>();
+	// Each controller identifies one leadership generation. Manual runs don't
+	// belong to a leadership generation, but share the per-check overlap guard.
+	private connection = new AbortController();
+	private tickingSignal: AbortSignal | null = null;
+	private running = new Map<string, AbortSignal | undefined>();
 
 	constructor(private readonly deps: CheckRunnerDeps) {}
 
@@ -163,8 +165,8 @@ export class CheckRunner {
 	async connect(): Promise<void> {
 		if (this.timer) return;
 		this.deps.logger?.info("[check-runner] Leadership gained — starting check loop");
-		void this.tick();
 		this.timer = setInterval(() => void this.tick(), TICK_INTERVAL_MS);
+		void this.tick();
 	}
 
 	/** PlatformLeaderElection connector-shape adapter: called on leadership loss/shutdown. */
@@ -173,21 +175,26 @@ export class CheckRunner {
 			clearInterval(this.timer);
 			this.timer = null;
 		}
+		const previous = this.connection;
+		this.connection = new AbortController();
+		previous.abort();
 		this.deps.logger?.info("[check-runner] Stopped");
 	}
 
 	/** One scan over all live checks, running those past their cadence. */
 	async tick(): Promise<void> {
-		if (this.tickInFlight) return;
-		this.tickInFlight = true;
+		const { signal } = this.connection;
+		if (this.tickingSignal === signal) return;
+		this.tickingSignal = signal;
 		try {
 			const nowMs = (this.deps.now ?? Date.now)();
 			for (const check of listActiveChecks(this.deps.db)) {
+				if (signal.aborted) return;
 				// Paused checks (#491) stay defined but never run on cadence; a
 				// manual test run (runCheck) still works.
 				if (check.paused === 1 || !isCheckDue(check, nowMs)) continue;
 				try {
-					await this.runCheck(check);
+					await this.executeCheck(check, false, signal);
 				} catch (error) {
 					this.deps.logger?.warn("[check-runner] Check run threw", {
 						check: check.name,
@@ -196,7 +203,7 @@ export class CheckRunner {
 				}
 			}
 		} finally {
-			this.tickInFlight = false;
+			if (this.tickingSignal === signal) this.tickingSignal = null;
 		}
 	}
 
@@ -204,8 +211,15 @@ export class CheckRunner {
 	 * Run one check now. `dryRun` executes the command and evaluates the trigger
 	 * without touching the row or waking the task — the operator's test-run.
 	 */
-	async runCheck(check: Check, options: { dryRun?: boolean } = {}): Promise<CheckRunResult> {
-		const dryRun = options.dryRun === true;
+	runCheck(check: Check, options: { dryRun?: boolean } = {}): Promise<CheckRunResult> {
+		return this.executeCheck(check, options.dryRun === true);
+	}
+
+	private async executeCheck(
+		check: Check,
+		dryRun: boolean,
+		signal?: AbortSignal,
+	): Promise<CheckRunResult> {
 		const nowMs = (this.deps.now ?? Date.now)();
 		const ranAt = new Date(nowMs).toISOString();
 		const base: CheckRunResult = {
@@ -224,10 +238,12 @@ export class CheckRunner {
 			error: null,
 		};
 
-		if (this.running.has(check.id)) {
+		const cancelled = { ...base, error: "check leadership lost" };
+		if (signal?.aborted) return cancelled;
+		if (this.running.has(check.id) && !this.running.get(check.id)?.aborted) {
 			return { ...base, error: "check is already running" };
 		}
-		this.running.add(check.id);
+		this.running.set(check.id, signal);
 		const span = trace.getTracer("bound.platforms").startSpan("check.run");
 		const startedAt = performance.now();
 		let outcome = "error";
@@ -235,7 +251,7 @@ export class CheckRunner {
 			if (!this.deps.exec) {
 				outcome = "unavailable";
 				const result = { ...base, error: "sandbox execution not available on this host" };
-				if (!dryRun) this.recordInfraFailure(check, ranAt, result.error);
+				if (!dryRun && !signal?.aborted) this.recordInfraFailure(check, ranAt, result.error);
 				return result;
 			}
 
@@ -248,16 +264,25 @@ export class CheckRunner {
 				execResult = await this.deps.exec(check.command, {
 					timeoutMs: timeoutSeconds * 1000,
 					threadId: check.thread_id,
+					...(signal && { signal }),
 				});
 			} catch (error) {
+				if (signal?.aborted) {
+					outcome = "leadership_lost";
+					return cancelled;
+				}
 				outcome = "infra_error";
 				const message = error instanceof Error ? error.message : String(error);
 				this.deps.logger?.warn("[check-runner] Sandbox execution failed", {
 					check: check.name,
 					error: message,
 				});
-				if (!dryRun) this.recordInfraFailure(check, ranAt, message);
+				if (!dryRun && !signal?.aborted) this.recordInfraFailure(check, ranAt, message);
 				return { ...base, error: message };
+			}
+			if (signal?.aborted) {
+				outcome = "leadership_lost";
+				return cancelled;
 			}
 
 			const outputHash = hashCheckOutput(execResult.stdout);
@@ -283,7 +308,7 @@ export class CheckRunner {
 				return result;
 			}
 
-			result.delivered = this.persistRun(check, result, nowMs);
+			result.delivered = this.persistRun(check, result, nowMs, signal);
 			outcome = result.delivered ? "fired" : seed ? "seeded" : "quiet";
 			span.setStatus({ code: SpanStatusCode.OK });
 			if (seed) {
@@ -311,7 +336,7 @@ export class CheckRunner {
 			span.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
 			throw error;
 		} finally {
-			this.running.delete(check.id);
+			if (this.running.get(check.id) === signal) this.running.delete(check.id);
 			checkRunCounter.add(1, { outcome });
 			checkRunDuration.record(performance.now() - startedAt, { outcome });
 			span.end();
@@ -323,11 +348,17 @@ export class CheckRunner {
 	 * transaction; `durable_work:written` is flushed after COMMIT (invariant #6).
 	 * Returns whether an intake row was newly inserted.
 	 */
-	private persistRun(check: Check, result: CheckRunResult, nowMs: number): boolean {
+	private persistRun(
+		check: Check,
+		result: CheckRunResult,
+		nowMs: number,
+		signal?: AbortSignal,
+	): boolean {
 		const durableWritten: Array<{ id: string; target_site_id: string }> = [];
 		const persistDurable = this.deps.insertDurableWork ?? insertDurableWork;
 		const slot = Math.floor(nowMs / checkIntervalMs(check));
 		let delivered = false;
+		if (signal?.aborted) return false;
 		this.deps.db.transaction(() => {
 			if (result.fired) {
 				const id = randomUUID();

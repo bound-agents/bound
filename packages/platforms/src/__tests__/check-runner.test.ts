@@ -317,6 +317,52 @@ describe("CheckRunner", () => {
 		await first;
 	});
 
+	it.each([false, true])("discards a held check after handoff (rejects: %s)", async (rejects) => {
+		const check = makeCheck(h);
+		const execution = Promise.withResolvers<CheckExecResult>();
+		let signal: AbortSignal | undefined;
+		const eventBus = {
+			emit: (_event: string, payload: Record<string, unknown>) => h.events.push(payload),
+		} as unknown as TypedEventEmitter;
+		const old = new CheckRunner({
+			db: h.db,
+			siteId: SITE,
+			exec: (_command, options) => {
+				signal = options.signal;
+				return execution.promise;
+			},
+			eventBus,
+			now: () => T0,
+		});
+		const oldTick = old.tick();
+		await old.disconnect();
+		const successorResult = Promise.withResolvers<CheckExecResult>();
+		const successor = new CheckRunner({
+			db: h.db,
+			siteId: "site-b",
+			exec: () => successorResult.promise,
+			eventBus,
+			now: () => T0,
+		});
+		const successorTick = successor.tick();
+		if (rejects) execution.reject(new Error("cancelled by executor"));
+		else execution.resolve(result({ exitCode: 7 }));
+		await oldTick;
+		try {
+			expect(findCheckById(h.db, check.id)).toEqual(check);
+			expect(h.intake()).toEqual([]);
+			expect(h.events).toEqual([]);
+			expect(signal?.aborted).toBe(true);
+		} finally {
+			successorResult.resolve(result({ exitCode: 8 }));
+			await successorTick;
+		}
+		expect(h.intake()).toHaveLength(1);
+		expect(JSON.parse(h.intake()[0].payload).exit_code).toBe(8);
+		expect(findCheckById(h.db, check.id)?.last_exit_code).toBe(8);
+		expect(h.events).toHaveLength(1);
+	});
+
 	it("connect/disconnect manage the tick timer idempotently", async () => {
 		await h.runner.connect();
 		await h.runner.connect();

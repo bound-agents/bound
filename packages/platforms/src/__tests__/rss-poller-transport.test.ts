@@ -215,6 +215,80 @@ describe("RssPoller lifecycle + real-transport integration", () => {
 		await poller.disconnect();
 	});
 
+	it("a reconnect starts a new poll without waiting for an obsolete fetch", async () => {
+		const id = seedFeed("https://feed.example.com/feed.xml", { seen_guids: "[]" });
+		const oldFetch = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		let requested = false;
+		const poller = new RssPoller({
+			db,
+			siteId,
+			eventBus,
+			resolveHost: async () => ["93.184.216.34"],
+			fetchValidatedUrl: () => {
+				if (requested) return Promise.resolve(new Response(RSS_DOC));
+				requested = true;
+				started.resolve();
+				return oldFetch.promise;
+			},
+		});
+		const oldTick = poller.tick();
+		try {
+			await started.promise;
+			await poller.disconnect();
+			await poller.connect();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(emitted).toHaveLength(1);
+		} finally {
+			await poller.disconnect();
+			oldFetch.resolve(new Response(RSS_DOC));
+			await oldTick;
+		}
+		expect(emitted).toHaveLength(1);
+		expect(db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(id)).toEqual({
+			seen_guids: '["guid-only"]',
+		});
+	});
+
+	it("discards a poll that loses leadership after the response body was read", async () => {
+		const id = seedFeed("https://feed.example.com/feed.xml", { seen_guids: "[]" });
+		const deps = { db, siteId, eventBus, resolveHost: async () => ["93.184.216.34"] };
+		const successor = new RssPoller({
+			...deps,
+			siteId: "successor-site",
+			fetchValidatedUrl: async () => new Response(RSS_DOC),
+		});
+		let successorTick: Promise<void> | undefined;
+		const old = new RssPoller({
+			...deps,
+			fetchValidatedUrl: async () => {
+				const response = new Response(RSS_DOC);
+				const headers = response.headers;
+				const get = headers.get.bind(headers);
+				headers.get = (name) => {
+					// The etag read is after the existing post-body fence. Reenter
+					// synchronously: there is no await between that fence and commit.
+					if (name === "etag") {
+						void old.disconnect();
+						successorTick = successor.tick();
+					}
+					return get(name);
+				};
+				return response;
+			},
+		});
+		await old.tick();
+		await successorTick;
+		expect(successorTick).toBeDefined();
+		expect(
+			db.query("SELECT source_site FROM durable_work WHERE kind = 'rss_intake'").all(),
+		).toEqual([{ source_site: "successor-site" }]);
+		expect(emitted).toHaveLength(1);
+		expect(db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(id)).toEqual({
+			seen_guids: '["guid-only"]',
+		});
+	});
+
 	it("handles a 304 Not Modified via conditional headers without delivering", async () => {
 		let hits = 0;
 		server = Bun.serve({

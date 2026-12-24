@@ -2023,10 +2023,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
  * Adapts the unkernel executor to the check runner's exec contract. Runs inside
  * loopContextStorage so bridged MCP commands see the check's delivery thread.
  */
-function createCheckExec(executor: UnkernelExecutor): CheckExec {
-	return async (command, { timeoutMs, threadId }) => {
+export function createCheckExec(executor: Pick<UnkernelExecutor, "exec">): CheckExec {
+	return async (command, { timeoutMs, threadId, signal }) => {
 		const result = await loopContextStorage.run({ threadId }, () =>
-			executor.exec(command, { timeoutMs }),
+			executor.exec(command, { timeoutMs, signal }),
 		);
 		return {
 			stdout: result.stdout,
