@@ -7,12 +7,14 @@ import {
 	claimAndConsumeDurableWorkByIds,
 	claimDurableWorkByIds,
 	claimLocalDurableWork,
+	DEFERRED_ACK_KINDS,
 	deadLetterClaimedDurableWork,
 	deadLetterDurableWork,
 	deadLetterExpiredDurableWork,
 	deadLetterPendingDurableWork,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
+	listProcessingDurableWorkByKinds,
 	listUndeliveredPeerDurableWorkByKind,
 	pruneConsumedDurableWork,
 	pruneExpiredDeadLetters,
@@ -634,5 +636,97 @@ describe("durable_work purge — dead-letter age filtering under --all-unclaimed
 		expect(purged).toBe(1);
 		expect(rowState(db, "old-dead")).toBeNull();
 		expect(rowState(db, "young-dead")?.claim_state).toBe("dead_letter");
+	});
+
+	describe("deferred-ack inference rows", () => {
+		const inferenceRow = (id: string, kind = "inference", expires_at: string | null = null) => ({
+			...row(id, "local", expires_at),
+			kind,
+		});
+
+		it("retainIds verifies a pre-claimed row live and keeps it processing", () => {
+			insertDurableWork(db, inferenceRow("cur", "inference_part"));
+			insertDurableWork(db, inferenceRow("sib", "inference_part"));
+			const claim = claimLocalDurableWork(db, "local", "inference_part");
+			if (!claim?.claim_token) throw new Error("expected claim");
+			const sibling = claim.id === "cur" ? "sib" : "cur";
+			const ok = claimAndConsumeDurableWorkByIds(
+				db,
+				[claim.id, sibling],
+				"local",
+				new Map([[claim.id, claim.claim_token]]),
+				new Set([claim.id]),
+			);
+			expect(ok).toBe(true);
+			expect(rowState(db, claim.id)?.claim_state).toBe("processing");
+			expect(rowState(db, claim.id)?.claim_token).toBe(claim.claim_token);
+			expect(rowState(db, sibling)?.claim_state).toBe("consumed");
+		});
+
+		it("retainIds with a stale token rolls the whole set back", () => {
+			insertDurableWork(db, inferenceRow("cur", "inference_part"));
+			insertDurableWork(db, inferenceRow("sib", "inference_part"));
+			const claim = claimLocalDurableWork(db, "local", "inference_part");
+			if (!claim) throw new Error("expected claim");
+			const sibling = claim.id === "cur" ? "sib" : "cur";
+			const ok = claimAndConsumeDurableWorkByIds(
+				db,
+				[claim.id, sibling],
+				"local",
+				new Map([[claim.id, "stale"]]),
+				new Set([claim.id]),
+			);
+			expect(ok).toBe(false);
+			expect(rowState(db, claim.id)?.claim_state).toBe("processing");
+			expect(rowState(db, sibling)?.claim_state).toBe("pending");
+		});
+
+		it("resetProcessingDurableWork leaves excluded kinds claimed", () => {
+			insertDurableWork(db, inferenceRow("inf"));
+			insertDurableWork(db, row("tool"));
+			claimLocalDurableWork(db, "local", "inference");
+			claimLocalDurableWork(db, "local", "client_tool");
+			expect(resetProcessingDurableWork(db, "local", DEFERRED_ACK_KINDS)).toBe(1);
+			expect(rowState(db, "inf")?.claim_state).toBe("processing");
+			expect(rowState(db, "tool")?.claim_state).toBe("pending");
+		});
+
+		it("listProcessingDurableWorkByKinds returns only older claims of the named kinds and targets", () => {
+			insertDurableWork(db, inferenceRow("old"));
+			insertDurableWork(db, { ...inferenceRow("peer"), target_site_id: "elsewhere" });
+			insertDurableWork(db, row("tool"));
+			insertDurableWork(db, inferenceRow("pend"));
+			db.run(
+				"UPDATE durable_work SET claim_state = 'processing', claim_token = 't', claimed_at = '2026-01-01T00:00:00.000Z' WHERE id IN ('old', 'peer', 'tool')",
+			);
+			const before = "2026-01-02T00:00:00.000Z";
+			expect(
+				listProcessingDurableWorkByKinds(db, ["local"], DEFERRED_ACK_KINDS, before).map(
+					(r) => r.id,
+				),
+			).toEqual(["old"]);
+			expect(
+				listProcessingDurableWorkByKinds(
+					db,
+					["local"],
+					DEFERRED_ACK_KINDS,
+					"2025-12-31T00:00:00.000Z",
+				),
+			).toEqual([]);
+			expect(listProcessingDurableWorkByKinds(db, [], DEFERRED_ACK_KINDS, before)).toEqual([]);
+		});
+
+		it("expiry sweep spares a live inference claim but dead-letters a pending one", () => {
+			const past = "2026-01-01T00:00:00.000Z";
+			insertDurableWork(db, inferenceRow("running", "inference", past));
+			insertDurableWork(db, inferenceRow("waiting", "inference", past));
+			db.run(
+				"UPDATE durable_work SET claim_state = 'processing', claim_token = 't', claimed_at = ? WHERE id = 'running'",
+				[past],
+			);
+			expect(deadLetterExpiredDurableWork(db, "2026-01-02T00:00:00.000Z")).toBe(1);
+			expect(rowState(db, "running")?.claim_state).toBe("processing");
+			expect(rowState(db, "waiting")?.claim_state).toBe("dead_letter");
+		});
 	});
 });

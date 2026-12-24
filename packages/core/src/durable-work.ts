@@ -356,7 +356,14 @@ export function claimDurableWorkByIds(
  * `processing` token — a sibling was never claimable (claimed away by a peer or
  * boot recovery), or a pre-claimed token went stale — the transaction rolls
  * back: no sibling this call claimed survives, and no row is consumed. Returns
- * true only when EVERY id reached `consumed`.
+ * true only when EVERY id reached `consumed` (or, for `retainIds`, was verified live).
+ *
+ * `retainIds` names pre-claimed ids that must stay `processing` under their
+ * token instead of being consumed: the caller keeps ownership of that row and
+ * acknowledges it later (a launched inference keeps its request row claimed
+ * until its terminal response is written). The transaction still verifies each
+ * retained row is live under its token, so a stale retained claim rolls the set
+ * back like any other shortfall.
  *
  * Splitting claim and consume across two transactions (claim helper commits,
  * then a separate ack transaction) is unsafe: a shortfall rollback would undo
@@ -370,6 +377,7 @@ export function claimAndConsumeDurableWorkByIds(
 	allIds: readonly string[],
 	targetSiteId: string,
 	preClaimed: ReadonlyMap<string, string>,
+	retainIds: ReadonlySet<string> = new Set(),
 ): boolean {
 	if (allIds.length === 0) return false;
 	const ids = [...new Set(allIds)];
@@ -403,11 +411,16 @@ export function claimAndConsumeDurableWorkByIds(
 					allConsumed = false;
 					break;
 				}
-				const acked =
-					db.run(
-						"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
-						[consumedAt, id, token],
-					).changes === 1;
+				const acked = retainIds.has(id)
+					? db
+							.query(
+								"SELECT 1 AS live FROM durable_work WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
+							)
+							.get(id, token) !== null
+					: db.run(
+							"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
+							[consumedAt, id, token],
+						).changes === 1;
 				if (!acked) {
 					allConsumed = false;
 					break;
@@ -532,17 +545,61 @@ export function acknowledgeDurableWorkTransfer(
 	);
 }
 
-/** Boot recovery releases only abandoned local processing generations. */
-export function resetProcessingDurableWork(db: Database, targetSiteId: string): number {
+/**
+ * Request kinds whose consumer keeps the row `processing` while a detached
+ * execution runs and acknowledges it only after the terminal response is
+ * written. A process that dies mid-execution leaves the row `processing`;
+ * boot recovery must not return it to `pending` (re-running it could replay
+ * output the requester already received). The relay consumer answers such rows
+ * with a retriable error on startup instead, and the expiry sweep leaves live
+ * claims of these kinds alone so a long stream is not dead-lettered under its
+ * executor.
+ */
+export const DEFERRED_ACK_KINDS: readonly string[] = ["inference", "inference_part"];
+
+/**
+ * Boot recovery releases only abandoned local processing generations.
+ * `excludeKinds` keeps rows of those kinds `processing` for their own recovery.
+ */
+export function resetProcessingDurableWork(
+	db: Database,
+	targetSiteId: string,
+	excludeKinds: readonly string[] = [],
+): number {
+	const placeholders = excludeKinds.map(() => "?").join(", ");
 	return instrument(
 		"restart-recovery",
 		"any",
 		() =>
 			db.run(
-				"UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL WHERE target_site_id = ? AND claim_state = 'processing'",
-				[targetSiteId],
+				`UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL WHERE target_site_id = ? AND claim_state = 'processing'${
+					excludeKinds.length > 0 ? ` AND kind NOT IN (${placeholders})` : ""
+				}`,
+				[targetSiteId, ...excludeKinds],
 			).changes,
 	);
+}
+
+/**
+ * Rows of `kinds` addressed to any of `targetSiteIds` that are still
+ * `processing` under a claim taken strictly before `claimedBefore` (ISO). A
+ * consumer started at `claimedBefore` uses this to find claims a previous
+ * process abandoned, without touching claims it took itself. Oldest first.
+ */
+export function listProcessingDurableWorkByKinds(
+	db: Database,
+	targetSiteIds: readonly string[],
+	kinds: readonly string[],
+	claimedBefore: string,
+): DurableWorkRow[] {
+	if (targetSiteIds.length === 0 || kinds.length === 0) return [];
+	const targets = targetSiteIds.map(() => "?").join(", ");
+	const kindList = kinds.map(() => "?").join(", ");
+	return db
+		.query(
+			`SELECT * FROM durable_work WHERE claim_state = 'processing' AND target_site_id IN (${targets}) AND kind IN (${kindList}) AND claimed_at IS NOT NULL AND claimed_at < ? ORDER BY claimed_at`,
+		)
+		.all(...targetSiteIds, ...kinds, claimedBefore) as DurableWorkRow[];
 }
 
 /**
@@ -685,9 +742,10 @@ export function deadLetterExpiredDurableWork(db: Database, now = new Date().toIS
 			db,
 			now,
 			null,
-			"claim_state NOT IN ('dead_letter', 'consumed') AND expires_at IS NOT NULL AND expires_at <= ?",
+			`claim_state NOT IN ('dead_letter', 'consumed') AND expires_at IS NOT NULL AND expires_at <= ? AND NOT (claim_state = 'processing' AND kind IN (${DEFERRED_ACK_KINDS.map(() => "?").join(", ")}))`,
 			true,
 			now,
+			...DEFERRED_ACK_KINDS,
 		),
 	);
 }

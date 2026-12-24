@@ -1209,8 +1209,9 @@ describe("RelayProcessor - executeInference", () => {
 		);
 
 		const handle = processor.start(10);
-		// Wait for the inference entry to be dispatched (fire-and-forget) before inserting cancel
-		await waitFor(() => getDurableWork(db, inboxEntry.id)?.claim_state === "consumed", {
+		// Wait for the inference stream to launch (the request row stays claimed
+		// until its terminal response) before inserting cancel.
+		await waitFor(() => processor.activeInferenceCount > 0, {
 			message: "AC3.4: inference entry not dispatched",
 		});
 
@@ -2139,9 +2140,9 @@ describe("RelayProcessor - executeInference", () => {
 		);
 
 		const handle = processor.start(10);
-		// Wait for the inference entry to be dispatched (fire-and-forget) so the
-		// stream is running and its AbortController is registered before the cancel.
-		await waitFor(() => getDurableWork(db, inboxEntry.id)?.claim_state === "consumed", {
+		// Wait for the stream to launch so its AbortController is registered before
+		// the cancel. The request row stays claimed until its terminal response.
+		await waitFor(() => processor.activeInferenceCount > 0, {
 			message: "4D-D: inference entry not dispatched",
 		});
 
@@ -2240,7 +2241,7 @@ describe("RelayProcessor - executeInference", () => {
 		});
 
 		const handle = processor.start(10);
-		await waitFor(() => getDurableWork(db, inferenceId)?.claim_state === "consumed", {
+		await waitFor(() => processor.activeInferenceCount > 0, {
 			message: "#510: inference entry not dispatched",
 		});
 		// Give the stream a moment to register its AbortController and park.
@@ -2296,7 +2297,7 @@ describe("RelayProcessor - executeInference", () => {
 			}),
 		});
 		const handle = processor.start(10);
-		await waitFor(() => getDurableWork(db, inferenceId)?.claim_state === "consumed", {
+		await waitFor(() => processor.activeInferenceCount > 0, {
 			message: "#510: inference entry not dispatched",
 		});
 		const now = new Date();

@@ -22,6 +22,7 @@ import {
 import type { AppContext } from "@bound/core";
 import {
 	createAppContext,
+	DEFERRED_ACK_KINDS,
 	dangerouslyExecuteRawWrite,
 	findHostRowForChangeLog,
 	findUserIdById,
@@ -481,7 +482,14 @@ export async function initBootstrap(
 			);
 		}
 
-		const durableDispatchReset = resetProcessingDurableWork(appContext.db, "local");
+		// Inference request rows stay claimed while their stream runs; the relay
+		// processor answers abandoned ones with a retriable error on start rather
+		// than re-running them (re-running could replay delivered output).
+		const durableDispatchReset = resetProcessingDurableWork(
+			appContext.db,
+			"local",
+			DEFERRED_ACK_KINDS,
+		);
 		if (durableDispatchReset > 0) {
 			appContext.logger.info(
 				`[recovery] Reset ${durableDispatchReset} in-flight durable dispatch(es) to pending`,
