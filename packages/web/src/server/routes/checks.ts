@@ -26,6 +26,17 @@ import { Hono } from "hono";
  */
 export type RunCheck = (id: string, options: { dryRun: boolean }) => Promise<object | null>;
 
+function parseObjectBody(text: string): Record<string, unknown> | null {
+	try {
+		const body: unknown = JSON.parse(text);
+		return body !== null && typeof body === "object" && !Array.isArray(body)
+			? (body as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
+	}
+}
+
 export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 	function shapeCheck(row: Record<string, unknown> | null): Record<string, unknown> | null {
 		if (!row) return null;
@@ -65,7 +76,8 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 
 		.post("/", async (c) => {
 			try {
-				const body = (await c.req.json()) as Record<string, unknown>;
+				const body = parseObjectBody(await c.req.text());
+				if (!body) return c.json({ error: "Invalid JSON body" }, 400);
 				const { checkId } = createCheckBinding(db, getSiteId(db), {
 					name: body.name,
 					command: body.command,
@@ -90,7 +102,8 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 		.patch("/:id", async (c) => {
 			try {
 				const id = c.req.param("id");
-				const body = (await c.req.json()) as Record<string, unknown>;
+				const body = parseObjectBody(await c.req.text());
+				if (!body) return c.json({ error: "Invalid JSON body" }, 400);
 				const found = updateCheckBinding(db, getSiteId(db), id, {
 					...(body.command !== undefined && { command: body.command }),
 					...(body.trigger_mode !== undefined && { trigger_mode: body.trigger_mode }),
@@ -127,18 +140,15 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 		// POST /:id/run — manual test run on this host. Body `{ "fire": true }`
 		// runs for real (advances the cursor and may wake the task).
 		.post("/:id/run", async (c) => {
-			if (!runCheck) return c.json({ error: "Check runner not available on this host" }, 503);
 			try {
-				let fire = false;
 				const text = await c.req.text();
-				if (text.length > 0) {
-					const body = JSON.parse(text) as Record<string, unknown>;
-					if (body.fire !== undefined && typeof body.fire !== "boolean") {
-						return c.json({ error: "fire must be a boolean" }, 400);
-					}
-					fire = body.fire === true;
+				const body = text.length === 0 ? {} : parseObjectBody(text);
+				if (!body) return c.json({ error: "Invalid JSON body" }, 400);
+				if (body.fire !== undefined && typeof body.fire !== "boolean") {
+					return c.json({ error: "fire must be a boolean" }, 400);
 				}
-				const result = await runCheck(c.req.param("id"), { dryRun: !fire });
+				if (!runCheck) return c.json({ error: "Check runner not available on this host" }, 503);
+				const result = await runCheck(c.req.param("id"), { dryRun: body.fire !== true });
 				if (!result) return c.json({ error: "Check not found" }, 404);
 				return c.json(result);
 			} catch (error) {

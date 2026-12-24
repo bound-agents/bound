@@ -23,6 +23,23 @@ function post(app: ReturnType<typeof createChecksRoutes>, body: Record<string, u
 }
 
 describe("checks routes", () => {
+	it.each([
+		["POST", "/"],
+		["PATCH", "/check-id"],
+		["POST", "/check-id/run"],
+	])("%s %s rejects non-object JSON before performing the operation", async (method, path) => {
+		let runs = 0;
+		const app = createChecksRoutes(db, async () => {
+			runs++;
+			return {};
+		});
+		for (const body of ["{", "null", "42", "true", '"text"', "[]"]) {
+			const res = await app.request(path, { method, body });
+			expect(res.status).toBe(400);
+			expect(await res.json()).toEqual({ error: "Invalid JSON body" });
+		}
+		expect(runs).toBe(0);
+	});
 	it("POST creates the consist; GET lists and fetches it", async () => {
 		const app = createChecksRoutes(db);
 		const created = await post(app, {
