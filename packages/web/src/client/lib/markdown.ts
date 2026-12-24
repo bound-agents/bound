@@ -1,4 +1,4 @@
-import { heredocTransformer } from "@bound/shared/syntax";
+import { heredocTransformer, truncationMarkerTransformer } from "@bound/shared/syntax";
 import DOMPurify from "dompurify";
 import { Marked, type Tokens } from "marked";
 import { markedHighlight } from "marked-highlight";
@@ -41,7 +41,7 @@ export async function highlightCode(
 	const html = highlighter.codeToHtml(code, {
 		lang: normalizeLang(lang),
 		theme: SYNTAX_THEME,
-		transformers: [heredocTransformer()],
+		transformers: [heredocTransformer(), truncationMarkerTransformer()],
 	});
 	// Sanitize with DOMPurify for safe {@html} injection.
 	// Preserves Shiki inline color attributes on code tokens.

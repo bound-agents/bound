@@ -120,7 +120,9 @@ export class YardSnapshotCollector {
 
 function clampText(text: string, max: number): string {
 	if (text.length <= max) return text;
-	const marker = `… truncated ${text.length - max} chars`;
+	// Own line, same shape as the Yard tool's middle cut, so highlighters
+	// style it as a marker instead of continuing the cut construct (#716).
+	const marker = `\n… truncated ${text.length - max} chars …`;
 	return `${text.slice(0, Math.max(0, max - marker.length))}${marker}`;
 }
 

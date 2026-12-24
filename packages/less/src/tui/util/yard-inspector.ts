@@ -5,7 +5,7 @@ import {
 	type YardExecutionSnapshot,
 } from "@bound/shared/yard-execution-snapshot";
 import { formatYardValue, parseLeadingJsonValue } from "@bound/shared/yard-format";
-import { highlightLineToRows, wrapTokenRow } from "../components/HighlightedCode";
+import { highlightCodeLines, wrapTokenRow } from "../components/HighlightedCode";
 import type { AuxRun } from "../hooks/useAuxRuns";
 import type {
 	PersistedYardUsage,
@@ -767,9 +767,16 @@ function plainRows(text: string, width: number, color?: string): InspectorRow[] 
 }
 
 function codeRows(text: string, lang: string | undefined, width: number): InspectorRow[] {
-	return stripTerminalControlSequences(text)
-		.split("\n")
-		.flatMap((line) => highlightLineToRows(expandTabs(line), lang, width));
+	// Tokenize the whole block once (#716): a middle-cut preview's tail must
+	// resume the grammar state its head left, and the cut marker gets its own
+	// style. Per-line highlighting restarted the grammar on every line.
+	return highlightCodeLines(
+		stripTerminalControlSequences(text)
+			.split("\n")
+			.map((line) => expandTabs(line))
+			.join("\n"),
+		lang,
+	).flatMap((row) => wrapTokenRow(row, width));
 }
 
 function heading(title: string, width: number): InspectorRow[] {

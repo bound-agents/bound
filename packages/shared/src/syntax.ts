@@ -24,6 +24,7 @@ import {
 	type BundledLanguage,
 	type BundledTheme,
 	createHighlighter,
+	type GrammarState,
 	type Highlighter,
 	type ShikiTransformer,
 	type ThemedToken,
@@ -168,7 +169,7 @@ export async function highlightToHtml(
 	return h.codeToHtml(code, {
 		lang: normalizeLang(lang),
 		theme: SYNTAX_THEME,
-		transformers: [heredocTransformer()],
+		transformers: [heredocTransformer(), truncationMarkerTransformer()],
 	});
 }
 
@@ -200,6 +201,23 @@ export function highlightToTokens(code: string, lang: string | null | undefined)
 			SYNTAX_THEME,
 		);
 	}
+	if (normalized !== PLAINTEXT) {
+		const cut = highlightAcrossCuts(
+			code,
+			(source, grammarState) =>
+				h.codeToTokens(source, {
+					lang: normalized,
+					theme: SYNTAX_THEME,
+					...(grammarState ? { grammarState } : {}),
+				}),
+			() =>
+				truncationMarkerStyle(
+					(c) => h.codeToTokens(c, { lang: "javascript", theme: SYNTAX_THEME }).tokens,
+					SYNTAX_THEME,
+				),
+		);
+		if (cut) return cut;
+	}
 	const result = h.codeToTokens(code, {
 		lang: normalized,
 		theme: SYNTAX_THEME,
@@ -223,6 +241,113 @@ export function heredocTransformer(): ShikiTransformer {
 				this.source,
 				(source) => this.codeToTokens(source, { lang: "bash", theme }).tokens,
 				theme,
+			);
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Middle-cut previews (#716)
+//
+// Two producers cut the middle out of a long value and leave a marker line
+// between head and tail: Yard previews (`… truncated N chars …`) and the
+// universal tool-result cap (`... [truncated N bytes from middle; …] ...`,
+// `capToolResultContent` in strings.ts). Tokenizing the cut text as one block
+// colors the marker as whatever construct the head was inside (a JSON string,
+// usually) and leaves the tail in that wrong state. Instead the head is
+// tokenized, the marker gets the theme's comment style, and the tail resumes
+// from the head's grammar state, so it carries the color the cut interrupted.
+// ---------------------------------------------------------------------------
+
+/** A whole line that marks a middle cut (Yard preview or tool-result cap). */
+export const TRUNCATION_MARKER_LINE =
+	/^(?:… truncated \d+ chars …|\.\.\. \[truncated \d+ bytes from middle; [^\n]*\] \.\.\.)$/;
+
+type SegmentTokenizer = (
+	source: string,
+	grammarState: GrammarState | undefined,
+) => { tokens: ThemedToken[][]; grammarState?: GrammarState };
+
+const truncationMarkerStyleCache = new Map<string, TokenStyle>();
+
+/** The theme's comment style, read off a JavaScript block comment. */
+function truncationMarkerStyle(
+	tokenizeJs: (code: string) => ThemedToken[][],
+	themeKey: string,
+): TokenStyle {
+	const cached = truncationMarkerStyleCache.get(themeKey);
+	if (cached) return cached;
+	const style = styleOf(tokenizeJs("/* x */")[0]?.[0]);
+	truncationMarkerStyleCache.set(themeKey, style);
+	return style;
+}
+
+/** Tokenize around truncation marker lines; null when the code has none. */
+function highlightAcrossCuts(
+	code: string,
+	tokenize: SegmentTokenizer,
+	markerStyle: () => TokenStyle,
+): ThemedToken[][] | null {
+	const lines = code.split("\n");
+	if (!lines.some((line) => TRUNCATION_MARKER_LINE.test(line))) return null;
+	const style = markerStyle();
+	const result: ThemedToken[][] = [];
+	let state: GrammarState | undefined;
+	let segment: string[] = [];
+	let offset = 0;
+	const push = (row: readonly ThemedToken[], text: string) => {
+		let col = 0;
+		result.push(
+			row.map((token) => {
+				const out = { ...token, offset: offset + col };
+				col += token.content.length;
+				return out;
+			}),
+		);
+		offset += text.length + 1;
+	};
+	const flush = () => {
+		if (segment.length === 0) return;
+		const { tokens, grammarState } = tokenize(segment.join("\n"), state);
+		state = grammarState ?? state;
+		segment.forEach((text, k) => {
+			push(tokens[k] ?? [], text);
+		});
+		segment = [];
+	};
+	for (const line of lines) {
+		if (TRUNCATION_MARKER_LINE.test(line)) {
+			flush();
+			push([{ ...style, content: line, offset: 0 }], line);
+		} else segment.push(line);
+	}
+	flush();
+	return result;
+}
+
+/** Shiki transformer applying the middle-cut handling to HTML output. */
+export function truncationMarkerTransformer(): ShikiTransformer {
+	return {
+		name: "bound:truncation-marker",
+		tokens() {
+			const { lang, theme } = this.options as { lang?: unknown; theme?: unknown };
+			if (typeof lang !== "string" || lang === PLAINTEXT || typeof theme !== "string") return;
+			const language = lang as BundledLanguage;
+			return (
+				highlightAcrossCuts(
+					this.source,
+					(source, grammarState) =>
+						this.codeToTokens(source, {
+							lang: language,
+							theme,
+							...(grammarState ? { grammarState } : {}),
+						}),
+					() =>
+						truncationMarkerStyle(
+							(c) => this.codeToTokens(c, { lang: "javascript", theme }).tokens,
+							theme,
+						),
+				) ?? undefined
 			);
 		},
 	};
