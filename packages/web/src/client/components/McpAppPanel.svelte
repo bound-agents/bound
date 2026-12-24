@@ -1,13 +1,7 @@
-<script module lang="ts">
-	let nextFrameId = 0;
-</script>
-
 <script lang="ts">
 	// Renders one UI-bearing MCP tool call as an inline app. On mount it reads the
 	// app's `ui://` resource, builds an AppBridge wired to the in-page MCP SDK
 	// client, and mounts it in an opaque-origin iframe with its own CSP.
-	// All DOM/iframe wiring is exercised by typecheck + manual smoke — bun:test has
-	// no DOM env in the web package.
 
 	import { BUILTIN_VISUALIZER_SERVER_NAME } from "@bound/shared/builtin-mcp";
 	import {
@@ -81,8 +75,13 @@
 		}
 	}
 
-	// Name the browsing context when it is created, before form submission can target it.
-	const frameName = `bound-mcp-app-${++nextFrameId}`;
+	// Set the form target before the iframe is inserted and keep it for this mount.
+	// The random name is defense in depth, not authentication. getRandomValues
+	// also works when the web UI is served over plain HTTP.
+	const frameName = `bound-mcp-app-${Array.from(
+		crypto.getRandomValues(new Uint8Array(16)),
+		(byte) => byte.toString(16).padStart(2, "0"),
+	).join("")}`;
 	let panelEl = $state<HTMLDivElement | null>(null);
 	let iframeEl = $state<HTMLIFrameElement | null>(null);
 	let status = $state<"loading" | "ready" | "error">("loading");
