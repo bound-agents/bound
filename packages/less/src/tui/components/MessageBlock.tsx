@@ -34,6 +34,7 @@ import {
 	summarizeProcessList,
 } from "../util/process-list";
 import { stripTerminalControlSequences } from "../util/terminal-control";
+import { segmentThinking } from "../util/thinking";
 import {
 	classifyTool,
 	displayToolName,
@@ -85,6 +86,7 @@ import {
 import { expandTabs, wrapLinesAtWidth } from "../util/wrap";
 import { HighlightedWrappedLine, highlightCodeLines, langFromPath } from "./HighlightedCode";
 import { Markdown } from "./Markdown";
+import { ThinkingCard } from "./ThinkingCard";
 
 // Body budgets (TOOL_RESULT_MAX_LINES and its 16+16 head/tail split) live in
 // tool-result-inspect.ts so the inspector (#625) and this renderer agree on
@@ -928,6 +930,75 @@ export function MessageBlock({
 		);
 		return visible.length === 0 ? null : renderContent(visible);
 	};
+	// Committed groups have no block IDs. Use the content plus its occurrence
+	// among identical groups so repeated prose or reasoning still gets unique keys.
+	const contentKeys = () => {
+		const occurrences = new Map<string, number>();
+		return (kind: string, content: string) => {
+			const fingerprint = `${kind}-${Bun.hash(content)}`;
+			const occurrence = (occurrences.get(fingerprint) ?? 0) + 1;
+			occurrences.set(fingerprint, occurrence);
+			return `${fingerprint}-${occurrence}`;
+		};
+	};
+	const renderThinkingCards = (runs: string[], spaceAfter: boolean): React.ReactNode => {
+		const keyFor = contentKeys();
+		return runs.map((run, i) => (
+			<Box
+				key={keyFor("thinking", run)}
+				flexDirection="column"
+				marginBottom={spaceAfter || i < runs.length - 1 ? 1 : 0}
+			>
+				<ThinkingCard text={run} width={contentWidth} inspectable={!untruncated} />
+			</Box>
+		));
+	};
+	// Keep prose between contiguous reasoning runs in block order.
+	const renderAssistantSegments = (content: string | ContentBlock[]): React.ReactNode => {
+		const shown = inlineMediaForMessage(message);
+		if (typeof content === "string") return renderAssistantBody(content, shown);
+		const segments = segmentThinking(content);
+		if (!segments.some((s) => s.kind === "thinking")) return renderAssistantBody(content, shown);
+		const out: React.ReactNode[] = [];
+		let run: ContentBlock[] = [];
+		const groups: Array<
+			{ kind: "thinking"; text: string } | { kind: "blocks"; blocks: ContentBlock[] }
+		> = [];
+		for (const s of segments) {
+			if (s.kind === "block") {
+				run.push(s.block);
+				continue;
+			}
+			if (run.length > 0) groups.push({ kind: "blocks", blocks: run });
+			run = [];
+			groups.push({ kind: "thinking", text: s.text });
+		}
+		if (run.length > 0) groups.push({ kind: "blocks", blocks: run });
+		const keyFor = contentKeys();
+		groups.forEach((g, i) => {
+			const last = i === groups.length - 1;
+			if (g.kind === "thinking") {
+				out.push(
+					<Box key={keyFor(g.kind, g.text)} flexDirection="column" marginBottom={last ? 0 : 1}>
+						<ThinkingCard text={g.text} width={contentWidth} inspectable={!untruncated} />
+					</Box>,
+				);
+				return;
+			}
+			const body = renderAssistantBody(g.blocks, shown);
+			if (body)
+				out.push(
+					<Box
+						key={keyFor(g.kind, JSON.stringify(g.blocks))}
+						flexDirection="column"
+						marginBottom={last ? 0 : 1}
+					>
+						{body}
+					</Box>,
+				);
+		});
+		return out;
+	};
 
 	const parsedContent =
 		message.role === "assistant" || message.role === "user"
@@ -993,7 +1064,7 @@ export function MessageBlock({
 						↻ {provenanceText}
 					</Text>
 				) : null}
-				{renderAssistantBody(parsedContent, inlineMediaForMessage(message))}
+				{renderAssistantSegments(parsedContent)}
 				{renderShownMedia()}
 			</StripeBox>
 		);
@@ -1005,7 +1076,7 @@ export function MessageBlock({
 		// lockstep). Two kinds of use don't get ⏵ rows here: compact read/search
 		// (one line on the result carries the invocation) and parallel groups
 		// (each request row renders atop its own result so pairs read adjacently).
-		const { toolUses, inlineText, suppressed } = analyzeToolCallContent(message.content);
+		const { toolUses, inlineText, thinking, suppressed } = analyzeToolCallContent(message.content);
 		if (suppressed) {
 			// Nothing to commit: all-compact or parallel with no inline text. The
 			// dynamic in-flight card covers the running state; the result rows
@@ -1024,6 +1095,7 @@ export function MessageBlock({
 		if (toolUses.length > 0) {
 			return (
 				<StripeBox color={tokens.agentStripe} width={stripeWidth}>
+					{renderThinkingCards(thinking, inlineText !== "" || toolUseBlocks.length > 0)}
 					{inlineText && (
 						<Box flexDirection="column" marginBottom={toolUseBlocks.length > 0 ? 1 : 0}>
 							<Text bold color={tokens.agentStripe}>

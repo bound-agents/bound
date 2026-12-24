@@ -10,9 +10,13 @@ import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { splitToolDurationText } from "@bound/shared/shell-output";
 import { parseMessageContent } from "./message-text";
+import { thinkingCardView, thinkingIsClipped, thinkingRuns } from "./thinking";
 import { parseQueryTable } from "./tool-result-format";
 import { textContentLines, withoutBoundlessProvenance } from "./transcript";
 import { expandTabs, wrapLinesAtWidth } from "./wrap";
+
+/** Columns a thinking card body loses to its indent (mirrors ThinkingCard). */
+const THINKING_CARD_INDENT = 2;
 
 /** Visual body rows a committed tool_result shows before it clips to head + tail. */
 export const TOOL_RESULT_MAX_LINES = 32;
@@ -48,7 +52,35 @@ export function toolResultText(message: Pick<Message, "content">): string {
 }
 
 export type ToolResultInspectTarget =
-	{ kind: "offloaded"; path: string; chars: string } | { kind: "truncated"; text: string };
+	| { kind: "offloaded"; path: string; chars: string }
+	| { kind: "truncated"; text: string }
+	| { kind: "thinking"; text: string };
+
+/**
+ * The full reasoning of an assistant or tool_call row whose condensed thinking
+ * card (#653) clips, or null when every card already shows all of it. All
+ * runs of the row join into one pane, separated by a blank line.
+ */
+export function thinkingInspectTarget(
+	message: Pick<Message, "role" | "content">,
+	columns: number,
+): ToolResultInspectTarget | null {
+	if (message.role !== "assistant" && message.role !== "tool_call") return null;
+	const runs = thinkingRuns(message.content);
+	if (runs.length === 0) return null;
+	// Same card body width as MessageBlock: stripe content width minus the indent.
+	const width = Math.max(1, Math.max(10, Math.max(20, columns - 1) - 2) - THINKING_CARD_INDENT);
+	const clipped = runs.some((run) => thinkingIsClipped(thinkingCardView(run, width), run));
+	return clipped ? { kind: "thinking", text: runs.join("\n\n") } : null;
+}
+
+/** Plain wrapped rows of the full reasoning for the inspector pane. */
+export function thinkingInspectLines(text: string, columns: number): string[] {
+	return wrapLinesAtWidth(
+		text.split("\n").map((l) => expandTabs(l)),
+		Math.max(1, columns),
+	);
+}
 
 /**
  * What the inspector can show for a tool_result, or null when the inline

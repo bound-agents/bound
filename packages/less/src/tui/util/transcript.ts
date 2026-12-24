@@ -5,6 +5,7 @@ import { SUBTREE_CONTEXT_PREFIX } from "../../tools/subtree-context";
 import { parseMessageContent } from "./message-text";
 import { tildifyPath } from "./path";
 import { stripTerminalControlSequences } from "./terminal-control";
+import { segmentThinking } from "./thinking";
 import { classifyTool, isCompactToolName, toolTargetPath } from "./tool-names";
 import { expandTabs } from "./wrap";
 
@@ -65,10 +66,13 @@ export function textContentLines(content: MessageContent): string[] {
 export function analyzeToolCallContent(content: string): {
 	toolUses: ToolUseBlockLite[];
 	inlineText: string;
+	/** Visible reasoning runs persisted on the call row (#653), in block order. */
+	thinking: string[];
 	suppressed: boolean;
 } {
 	let toolUses: ToolUseBlockLite[] = [];
 	let inlineText = "";
+	let thinking: string[] = [];
 	const blocks = parseMessageContent<{ type?: string; text?: string }>(content);
 	if (typeof blocks !== "string") {
 		toolUses = blocks.filter((b) => b.type === "tool_use") as unknown as ToolUseBlockLite[];
@@ -77,10 +81,14 @@ export function analyzeToolCallContent(content: string): {
 			.map((b) => stripTerminalControlSequences(b.text as string))
 			.filter(Boolean)
 			.join("\n\n");
+		thinking = segmentThinking(blocks).flatMap((s) => (s.kind === "thinking" ? [s.text] : []));
 	}
+	// Reasoning before a tool call keeps the row visible: its card sits above
+	// the call, and never moves onto a parallel group's result rows.
 	const suppressed =
 		toolUses.length > 0 &&
 		inlineText === "" &&
+		thinking.length === 0 &&
 		(toolUses.length > 1 ||
 			// A lone yard invocation renders as the Yard execution card (live
 			// while running, committed at the result row) which now carries the
@@ -93,7 +101,7 @@ export function analyzeToolCallContent(content: string): {
 					classifyTool(b.name) === "yard" ||
 					classifyTool(b.name) === "shell",
 			));
-	return { toolUses, inlineText, suppressed };
+	return { toolUses, inlineText, thinking, suppressed };
 }
 
 /**

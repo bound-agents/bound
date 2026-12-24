@@ -116,6 +116,7 @@ import { detectGraphicsProtocol } from "../util/terminal-graphics";
 import {
 	loadOffloadedResult,
 	readLocalOffload,
+	thinkingInspectTarget,
 	toolResultInspectTarget,
 } from "../util/tool-result-inspect";
 import {
@@ -1050,7 +1051,10 @@ export function ChatView({
 		const msg = committedRef.current.find((m) => m.id === messageId);
 		if (!msg) return false;
 		const toolName = toolResultMetaRef.current.get(msg.id)?.toolName;
-		if (!toolResultInspectTarget(msg, transcriptColumnsRef.current, toolName)) return false;
+		const target =
+			toolResultInspectTarget(msg, transcriptColumnsRef.current, toolName) ??
+			thinkingInspectTarget(msg, transcriptColumnsRef.current);
+		if (!target) return false;
 		setResultInspectId(messageId);
 		setFocusStack((stack) => pushFocus(stack, RESULT_INSPECTOR_LAYER));
 		return true;
@@ -1058,7 +1062,9 @@ export function ChatView({
 	const openNewestResultInspector = useCallback((): boolean => {
 		const list = committedRef.current;
 		for (let i = list.length - 1; i >= 0; i--) {
-			if (list[i].role === "tool_result" && openResultInspector(list[i].id)) return true;
+			const role = list[i].role;
+			const candidate = role === "tool_result" || role === "assistant" || role === "tool_call";
+			if (candidate && openResultInspector(list[i].id)) return true;
 		}
 		return false;
 	}, [openResultInspector]);
@@ -1679,7 +1685,9 @@ export function ChatView({
 		const msg = resultInspectId ? committed.find((m) => m.id === resultInspectId) : undefined;
 		if (!msg) return null;
 		const meta = toolResultMeta.get(msg.id);
-		const target = toolResultInspectTarget(msg, transcriptColumns, meta?.toolName);
+		const target =
+			toolResultInspectTarget(msg, transcriptColumns, meta?.toolName) ??
+			thinkingInspectTarget(msg, transcriptColumns);
 		if (!target) return null;
 		return (
 			<ToolResultInspectorOverlay

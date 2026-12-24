@@ -2,9 +2,10 @@ import type { Message } from "@bound/shared";
 import { Box, Text } from "ink";
 import type React from "react";
 import type { StreamingOutput } from "../hooks/useStreamingOutput";
-import { tokens } from "../theme";
 import { stripTerminalControlSequences } from "../util/terminal-control";
+import { THINKING_TAIL_ROWS, thinkingCardRows, thinkingCardView } from "../util/thinking";
 import { MessageBlock } from "./MessageBlock";
+import { THINKING_CARD_INDENT, ThinkingCard } from "./ThinkingCard";
 
 /**
  * Keep the tail of `text` that fits in `maxRows` visual rows at `width`
@@ -41,13 +42,10 @@ export interface StreamingOutputBlockProps {
 	maxRows?: number;
 }
 
-/** Rows the reasoning gets when the block is bounded. */
-const REASONING_ROW_SHARE = 4;
-
 /**
- * Live streaming reasoning (dim, tail-clamped) and assistant text (markdown,
- * under the agent header) for the turn in progress (#409). Cleared by
- * {@link useStreamingOutput} once the persisted assistant row lands.
+ * Live streaming reasoning (a condensed `∴ thinking` card, #653) and assistant
+ * text (markdown, under the agent header) for the turn in progress (#409).
+ * Cleared by {@link useStreamingOutput} once the persisted assistant row lands.
  */
 export function StreamingOutputBlock({
 	output,
@@ -59,30 +57,24 @@ export function StreamingOutputBlock({
 	maxRows,
 }: StreamingOutputBlockProps): React.ReactElement | null {
 	const hasText = output.text.trim().length > 0;
-	const hasReasoning = output.reasoning.trim().length > 0;
+	const reasoningText = stripTerminalControlSequences(output.reasoning).trim();
+	const hasReasoning = reasoningText.length > 0;
 	if (!hasText && !hasReasoning) return null;
 	const bounded = maxRows !== undefined;
 	const budget = bounded ? Math.max(3, maxRows) : Number.POSITIVE_INFINITY;
-	// Text gets the budget; reasoning shrinks to a few rows once text arrives.
-	const reasoningBudget = hasText ? Math.min(REASONING_ROW_SHARE, budget) : budget - 1;
+	// The card body matches the committed card's (MessageBlock content width).
+	const cardWidth = Math.max(10, Math.max(20, terminalColumns - 1) - 2);
 	const contentWidth = Math.max(10, terminalColumns - 3);
-	const reasoning = hasReasoning
-		? clampStreamingTail(
-				stripTerminalControlSequences(output.reasoning).trim(),
-				contentWidth,
-				reasoningBudget,
+	// The reasoning card never outgrows its tail, and shrinks further on a
+	// short live region so it can't push the dynamic area past the terminal.
+	const reasoningBudget = Math.max(1, Math.min(THINKING_TAIL_ROWS, budget - 1));
+	const reasoningRows = hasReasoning
+		? thinkingCardRows(
+				thinkingCardView(reasoningText, cardWidth - THINKING_CARD_INDENT, reasoningBudget),
 			)
-		: null;
-	const reasoningRows = reasoning
-		? Math.min(
-				reasoningBudget,
-				reasoning.text
-					.split("\n")
-					.reduce((n, line) => n + Math.max(1, Math.ceil([...line].length / contentWidth)), 0),
-			) + 1
 		: 0;
 	// Header row + markdown slack come out of the text's share.
-	const textBudget = budget - reasoningRows - (reasoning && hasText ? 1 : 0) - 2;
+	const textBudget = budget - reasoningRows - (hasReasoning && hasText ? 1 : 0) - 2;
 	const text = hasText ? clampStreamingTail(output.text, contentWidth, textBudget) : null;
 	const message: Message | null = text
 		? {
@@ -102,16 +94,9 @@ export function StreamingOutputBlock({
 		: null;
 	return (
 		<Box flexDirection="column">
-			{reasoning && (
+			{hasReasoning && (
 				<Box flexDirection="column" marginBottom={message ? 1 : 0}>
-					<Text color={tokens.scrollIndicator} dimColor italic>
-						{`∴ thinking${reasoning.hiddenLines > 0 ? ` · ${reasoning.hiddenLines} earlier line${reasoning.hiddenLines === 1 ? "" : "s"}` : ""}`}
-					</Text>
-					<Box paddingLeft={2}>
-						<Text dimColor italic>
-							{reasoning.text}
-						</Text>
-					</Box>
+					<ThinkingCard text={reasoningText} width={cardWidth} maxRows={reasoningBudget} />
 				</Box>
 			)}
 			{message && text && (

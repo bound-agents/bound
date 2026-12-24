@@ -66,7 +66,9 @@ Pressing Ctrl-C twice within two seconds exits.
 | Copy the last agent message | `Alt+y` |
 | Search the transcript | `Ctrl+F` |
 | Inspect Yard runs and aux agents | `Ctrl+O`, or click a Yard card |
-| Open a shortened tool result or a `query` result in full | Click it, or `Alt+i` for the newest one |
+| Open full reasoning, a shortened tool result, or a `query` result | Click its card, or press `Alt+i` for the newest inspectable card |
+
+When the model returns visible reasoning, the `∴ thinking` card shows its line count and up to four rows from the end. Once the message appears in the transcript, click a thinking card marked `inspect` to read the full reasoning. The pane is not available while the card is streaming.
 
 The query inspector shows stored BLOBs as a byte count and full hexadecimal value. It does not rerun the query.
 

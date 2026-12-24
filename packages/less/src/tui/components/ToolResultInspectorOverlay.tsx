@@ -11,6 +11,7 @@ import { displayToolName } from "../util/tool-names";
 import {
 	type OffloadLoad,
 	type ToolResultInspectTarget,
+	thinkingInspectLines,
 	withToolResultText,
 } from "../util/tool-result-inspect";
 import { stripGraphicsEscapes } from "../util/transcript-lines";
@@ -141,11 +142,17 @@ export function ToolResultInspectorOverlay({
 		() =>
 			target.kind === "truncated"
 				? message
-				: offload?.status === "ready"
+				: target.kind === "offloaded" && offload?.status === "ready"
 					? withToolResultText(message, offload.text)
 					: null,
 		[target.kind, message, offload],
 	);
+	// Reasoning (#653) is plain prose: wrapped rows, no MessageBlock pass.
+	const thinkingText = target.kind === "thinking" ? target.text : null;
+	useEffect(() => {
+		if (thinkingText === null) return;
+		setLines(thinkingInspectLines(thinkingText, bodyWidth));
+	}, [thinkingText, bodyWidth]);
 	useEffect(() => {
 		if (!body) return;
 		const timer = setTimeout(() => {
@@ -214,9 +221,11 @@ export function ToolResultInspectorOverlay({
 
 	const name = toolName ? displayToolName(toolName) : "tool result";
 	const title =
-		target.kind === "offloaded"
-			? `${name} · offloaded output · ${target.chars} chars`
-			: `${name} · full output`;
+		target.kind === "thinking"
+			? "thinking · full reasoning"
+			: target.kind === "offloaded"
+				? `${name} · offloaded output · ${target.chars} chars`
+				: `${name} · full output`;
 	let content: React.ReactNode;
 	if (target.kind === "offloaded" && offload?.status === "loading") {
 		content = <Text dimColor>Loading offloaded output from {target.path}…</Text>;
