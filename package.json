@@ -18,7 +18,7 @@
 		"postinstall": "bun run scripts/build-mxc-runtime.ts && bun run scripts/build-lowbox-helper.ts --optional && bun run scripts/build-service-helper.ts --optional && bun run scripts/build-tree-sitter-kotlin.ts"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.9",
+		"@biomejs/biome": "^2.6.11",
 		"@playwright/test": "^1.66.1",
 		"@types/bun": "latest",
 		"abbrev": "5.0.0",
