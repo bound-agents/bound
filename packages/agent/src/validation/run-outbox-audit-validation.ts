@@ -16,10 +16,18 @@
  * `(table_name, row_id)` outbox entry. It does not verify the logged image:
  * a direct update to a row with an older surviving entry can still go unnoticed.
  *
- * Tables without a tombstone-inclusive time index rotate through bounded
- * slices. A row changed behind the cursor may not be seen before evidence is
- * pruned, even if it was eligible when written. This includes late arrivals,
- * backdated writes, and tombstones; physical deletes leave no row to inspect.
+ * The hourly pass also seeks one recent page for messages, turns, and live
+ * files. It starts at the previous completed seek pass's stability cutoff or
+ * the evidence horizon, whichever is later. This closes gaps in the time
+ * range, not in row coverage: the 32-row cap applies before residual filters,
+ * so even filtered-out rows can crowd out eligible rows. The created_at seeks
+ * miss old messages and turns, including rows whose modified_at was still too
+ * new when their creation time was in range. The partial files index excludes
+ * tombstones. Late-arriving or backdated writes can fall behind the seek, and
+ * writes that leave modified_at unchanged may fall outside the evidence window
+ * or retain a snapshot exemption. Rotation can still find eligible missed rows,
+ * but evidence can expire before the cursor reaches them. Physical deletes
+ * leave no row to inspect.
  *
  * Documented narrow exceptions:
  *
@@ -59,18 +67,25 @@
  *
  * Findings are returned on the report's `violations` array and logged by
  * heartbeat maintenance; they are NOT persisted to `semantic_memory`. Only the
- * `_validation:outbox-audit-last-run` cadence marker is written after a full pass.
+ * `_validation:outbox-audit-last-run` cadence marker is written after a pass
+ * (including an empty-log skip). Only a locally completed pass that ran all
+ * recent seeks supplies the next seek's lower bound.
  */
 
 import type { Database } from "bun:sqlite";
 import {
+	findMemoryValueByKey,
 	getChangeLogHorizon,
 	prepareOutboxAuditEvidence,
 	prepareOutboxAuditPages,
 	readOutboxAuditCursors,
+	readOutboxAuditRecentPass,
+	readRecentOutboxAuditPage,
 	SYNCED_TABLE_NAMES,
 	saveOutboxAuditCursors,
+	saveOutboxAuditRecentPass,
 } from "@bound/core";
+import type { SyncedTableName } from "@bound/shared";
 import { drainValidation } from "./validation-batches";
 import { isValidationDue, recordValidationRun } from "./validation-entries";
 
@@ -88,6 +103,8 @@ const STABILITY_THRESHOLD_MS = 30 * 60 * 1000;
 
 export interface OutboxAuditReport {
 	rowsExamined: number;
+	/** Source rows read by candidate pages, including filtered and overlapping visits. */
+	rowsVisited: number;
 	violationsFound: number;
 	tablesScanned: number;
 	/**
@@ -112,6 +129,23 @@ export interface OutboxAuditReport {
  */
 function getEvidenceHorizon(db: Database): string | null {
 	return getChangeLogHorizon(db);
+}
+
+function getSeekLower(db: Database, evidenceHorizon: string, nowMs: number): string {
+	const marker = findMemoryValueByKey(db, OUTBOX_AUDIT_LAST_RUN_KEY)?.value;
+	// Older versions, empty-log skips, and remote passes can write the cadence
+	// marker without running the local seeks. Don't treat those as coverage.
+	if (!marker || marker !== readOutboxAuditRecentPass(db)) return evidenceHorizon;
+	const previousRunMs = Date.parse(marker);
+	if (
+		!Number.isFinite(previousRunMs) ||
+		previousRunMs > nowMs ||
+		new Date(previousRunMs).toISOString() !== marker
+	) {
+		return evidenceHorizon;
+	}
+	const previousCutoff = new Date(previousRunMs - STABILITY_THRESHOLD_MS).toISOString();
+	return previousCutoff > evidenceHorizon ? previousCutoff : evidenceHorizon;
 }
 
 export function runOutboxAuditValidation(
@@ -140,6 +174,7 @@ export function* outboxAuditSteps(
 		updateLastRun(db, siteId, nowMs);
 		return {
 			rowsExamined: 0,
+			rowsVisited: 0,
 			violationsFound: 0,
 			tablesScanned: 0,
 			evidenceHorizon: null,
@@ -147,9 +182,13 @@ export function* outboxAuditSteps(
 		};
 	}
 
-	const stabilityCutoff = new Date(nowMs - STABILITY_THRESHOLD_MS).toISOString();
+	const stableMs = nowMs - STABILITY_THRESHOLD_MS;
+	const stabilityCutoff = new Date(stableMs).toISOString();
+	const seekLower = getSeekLower(db, evidenceHorizon, nowMs);
+	const pendingSeeks = new Set<SyncedTableName>(["messages", "turns", "files"]);
 
 	let rowsExamined = 0;
+	let rowsVisited = 0;
 	const violations: OutboxAuditReport["violations"] = [];
 	let tablesScanned = 0;
 
@@ -168,6 +207,31 @@ export function* outboxAuditSteps(
 		);
 		if (!pages) continue;
 		tablesScanned++;
+		const reported = new Set<string>();
+		const examine = (
+			{ rows, visited }: NonNullable<ReturnType<typeof readRecentOutboxAuditPage>>,
+			remaining: number,
+		): number => {
+			rowsVisited += visited;
+			// Between batches pruning may have removed evidence. Never call a
+			// missing entry a violation against a stale lower bound.
+			const horizon = rows.length > 0 ? getEvidenceHorizon(db) : null;
+			for (const row of rows) {
+				if (row.snapshot) continue;
+				rowsExamined++;
+				if (
+					horizon !== null &&
+					row.modified_at >= horizon &&
+					!reported.has(row.row_id) &&
+					hasEntry(table, row.row_id) === null
+				) {
+					reported.add(row.row_id);
+					violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
+				}
+				if (--remaining === 0) break;
+			}
+			return remaining;
+		};
 		let remaining = 1000;
 		let fallbackPages = 0;
 		for (;;) {
@@ -180,22 +244,8 @@ export function* outboxAuditSteps(
 				}
 				break;
 			}
-			const { rows, next } = page.value;
-			// Between batches pruning may have removed evidence. Never call a
-			// missing entry a violation against a stale lower bound.
-			const horizon = rows.length > 0 ? getEvidenceHorizon(db) : null;
-			for (const row of rows) {
-				if (row.snapshot) continue;
-				rowsExamined++;
-				if (
-					horizon !== null &&
-					row.modified_at >= horizon &&
-					hasEntry(table, row.row_id) === null
-				) {
-					violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
-				}
-				if (--remaining === 0) break;
-			}
+			const { next } = page.value;
+			remaining = examine(page.value, remaining);
 			logStep?.(`outbox-audit-batch:${table}`, startedAt);
 			if (next) {
 				cursors[table] = next;
@@ -205,12 +255,32 @@ export function* outboxAuditSteps(
 			if (remaining === 0 || fallbackPages === FALLBACK_PAGE_BUDGET) break;
 			yield;
 		}
+		yield;
+		startedAt = performance.now();
+		const recent = readRecentOutboxAuditPage(
+			db,
+			table,
+			seekLower,
+			evidenceHorizon,
+			stabilityCutoff,
+		);
+		if (recent) {
+			examine(recent, recent.visited);
+			logStep?.(`outbox-audit-recent:${table}`, startedAt);
+			pendingSeeks.delete(table);
+		}
 	}
 
 	if (progressChanged) saveOutboxAuditCursors(db, cursors);
+	if (pendingSeeks.size === 0) {
+		// Publish proof only after every seek. If writing the cadence marker fails,
+		// the mismatch falls back to the horizon on the next pass.
+		saveOutboxAuditRecentPass(db, new Date(nowMs).toISOString());
+	}
 	updateLastRun(db, siteId, nowMs);
 	return {
 		rowsExamined,
+		rowsVisited,
 		violationsFound: violations.length,
 		tablesScanned,
 		evidenceHorizon,

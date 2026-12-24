@@ -1,11 +1,12 @@
 import Database from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, insertRow } from "@bound/core";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { applyMetricsSchema, applySchema, insertRow, saveOutboxAuditCursors } from "@bound/core";
 import {
 	outboxAuditSteps,
 	runOutboxAuditValidation,
 	shouldRunOutboxAuditValidation,
 } from "../run-outbox-audit-validation";
+import { drainValidation } from "../validation-batches";
 
 const SITE_ID = "test-site";
 
@@ -284,7 +285,7 @@ describe("runOutboxAuditValidation (integration)", () => {
 					db.run(
 						`${sequence} INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, deleted)
 						SELECT ${id}, printf('/fixture/%s/%d', ?, i), hex(zeroblob(CASE WHEN i % 8 = 0 THEN 32768 ELSE 1 END)),
-							CASE WHEN i % 8 = 0 THEN 65536 ELSE 2 END, ?, ?, i % 2 FROM n`,
+							CASE WHEN i % 8 = 0 THEN 65536 ELSE 2 END, ?, ?, 1 FROM n`,
 						[count, prefix, prefix, old, modified],
 					);
 				}
@@ -328,6 +329,204 @@ describe("runOutboxAuditValidation (integration)", () => {
 			expect(resumed.findings.every(({ row_id }) => row_id.startsWith("a-changed-"))).toBe(true);
 		});
 	}
+
+	it("resumes rotation to find an old live file outside the recent seek window", () => {
+		applyMetricsSchema(db);
+		seedHorizonAnchor(db);
+		expect(runOutboxAuditValidation(db, SITE_ID, FIXED_NOW).violations).toEqual([]);
+
+		// All live files are older than the completed seek's cutoff. Only the
+		// backdated candidate is inside the evidence window, behind a full slice.
+		const old = new Date(FIXED_NOW - 24 * 60 * 60 * 1000).toISOString();
+		db.run(
+			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 512),
+			fixture(id, modified) AS (
+				SELECT printf('z-history-%08d-same', i), ? FROM n
+				UNION ALL VALUES ('a-backdated-same', ?)
+			)
+			INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, deleted)
+			SELECT id, id, 'v', 1, ?, modified, 0 FROM fixture`,
+			[old, STABLE_PAST, old],
+		);
+
+		const hour = 60 * 60 * 1000;
+		expect(runOutboxAuditValidation(db, SITE_ID, FIXED_NOW + hour).violations).toEqual([]);
+		expect(runOutboxAuditValidation(db, SITE_ID, FIXED_NOW + 2 * hour).violations).toEqual([
+			{ table: "files", row_id: "a-backdated-same", modified_at: STABLE_PAST },
+		]);
+	});
+
+	for (const [table, index, timeColumn, columns, values] of [
+		[
+			"messages",
+			"idx_messages_created_host",
+			"created_at",
+			"thread_id, role, content, host_origin",
+			"'thread', 'user', 'test', 'test-site'",
+		],
+		[
+			"turns",
+			"idx_turns_created_at",
+			"created_at",
+			"model_id, tokens_in, tokens_out",
+			"'test-model', 1, 1",
+		],
+		["files", "idx_files_modified", "modified_at", "path, size_bytes", "id, 1"],
+	] as const) {
+		it(`seeks stable ${table} outside rotation and bounds visits as old history grows`, () => {
+			if (table === "turns") applyMetricsSchema(db);
+			seedHorizonAnchor(db);
+			const old = new Date(FIXED_NOW - 24 * 60 * 60 * 1000).toISOString();
+			const missed = "a-missed-same";
+			const duplicate = "zz-overlap-same";
+			const snapshot = "a-snapshot-same";
+			const tooNew = new Date(FIXED_NOW - 5 * 60 * 1000).toISOString();
+			// The recent range overflows the seek budget. The newest stable rows
+			// include a finding, an overlap with rotation, and a snapshot exemption.
+			// For created_at seeks, old modified_at rows still consume the limit.
+			db.run(
+				`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 64),
+				fixture(id, created, modified) AS (
+					SELECT printf('a-residual-%08d-same', i), ?, ? FROM n
+					UNION ALL VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), ('a-unstable-same', ?, ?)
+				)
+				INSERT INTO ${table} (id, created_at, modified_at, ${columns})
+				SELECT id, created, modified, ${values} FROM fixture`,
+				[
+					HORIZON_ANCHOR_PAST,
+					timeColumn === "modified_at" ? HORIZON_ANCHOR_PAST : old,
+					missed,
+					STABLE_PAST,
+					STABLE_PAST,
+					duplicate,
+					STABLE_PAST,
+					STABLE_PAST,
+					snapshot,
+					STABLE_PAST,
+					STABLE_PAST,
+					tooNew,
+					tooNew,
+				],
+			);
+			db.run(
+				`INSERT INTO snapshot_applied_rows (table_name, row_id, modified_at)
+				SELECT ?, id, modified_at FROM ${table} WHERE id = ? OR id LIKE 'a-residual-%'`,
+				[table, snapshot],
+			);
+
+			const measure = (count: number, prefix: string) => {
+				db.run(
+					`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?),
+					fixture(id) AS (SELECT printf('%s-%08d-same', ?, i) FROM n)
+					INSERT INTO ${table} (id, created_at, modified_at, ${columns})
+					SELECT id, ?, ?, ${values} FROM fixture`,
+					[count, prefix, old, old],
+				);
+				saveOutboxAuditCursors(db, {});
+				db.run("DELETE FROM semantic_memory WHERE key = '_validation:outbox-audit-last-run'");
+				return runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+			};
+			const statements = spyOn(db, "query");
+			try {
+				const first = measure(2_048, "z-old");
+				const grown = measure(20_000, "z-more-old");
+				const findings = [missed, duplicate].sort();
+				expect(first.violations.map(({ row_id }) => row_id).sort()).toEqual(findings);
+				expect(grown.violations.map(({ row_id }) => row_id).sort()).toEqual(findings);
+				expect(grown.rowsVisited).toBe(first.rowsVisited);
+				// 512 rotation visits + 32 seek visits + the semantic-memory anchor.
+				expect(first.rowsVisited).toBe(545);
+				const seek = statements.mock.calls
+					.map(([sql]) => sql)
+					.find((sql) => sql.startsWith("WITH page AS MATERIALIZED") && sql.includes(index));
+				if (!seek) throw new Error(`Missing audit seek for ${table}`);
+				const plan = db
+					.prepare<{ detail: string }, null[]>(`EXPLAIN QUERY PLAN ${seek}`)
+					.all(...Array<null>(seek.match(/\?/g)?.length ?? 0).fill(null))
+					.map(({ detail }) => detail);
+				expect(plan).toContain(
+					`SEARCH ${table} USING INDEX ${index} (${timeColumn}>? AND ${timeColumn}<?)`,
+				);
+				expect(plan.some((detail) => detail.includes("TEMP B-TREE"))).toBe(false);
+			} finally {
+				statements.mockRestore();
+			}
+		});
+	}
+
+	it.each(["delayed", "failed", "skipped seek", "missing marker", "malformed marker"] as const)(
+		"seeks a row that became stable during a %s interval",
+		(mode) => {
+			applyMetricsSchema(db);
+			seedHorizonAnchor(db);
+			const minute = 60_000;
+			const coveredAt = new Date(FIXED_NOW - 45 * minute).toISOString();
+			const gapAt = new Date(FIXED_NOW - 15 * minute).toISOString();
+			const old = new Date(FIXED_NOW - 24 * 60 * minute).toISOString();
+			db.run(
+				`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 2048)
+				INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin)
+				SELECT printf('z-history-%08d-same', i), 'thread', 'user', 'test', ?, ?, 'test-site' FROM n`,
+				[old, old],
+			);
+			db.run(
+				`INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin)
+				VALUES ('a-covered-same', 'thread', 'user', 'test', ?, ?, 'test-site'),
+				       ('a-gap-same', 'thread', 'user', 'test', ?, ?, 'test-site')`,
+				[coveredAt, coveredAt, gapAt, gapAt],
+			);
+			const first = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+			expect(first.violations.map(({ row_id }) => row_id)).toEqual(["a-covered-same"]);
+
+			const nextHour = FIXED_NOW + 60 * minute;
+			switch (mode) {
+				case "failed": {
+					const steps = outboxAuditSteps(db, SITE_ID, nextHour, (step) => {
+						if (step === "outbox-audit-batch:messages") throw new Error("interrupted audit");
+					});
+					expect(() => drainValidation(steps)).toThrow("interrupted audit");
+					expect(shouldRunOutboxAuditValidation(db, nextHour)).toBe(true);
+					break;
+				}
+				case "skipped seek": {
+					db.run("DROP INDEX idx_messages_created_host");
+					const skipped = runOutboxAuditValidation(db, SITE_ID, nextHour);
+					expect(skipped.violations).toEqual([]);
+					db.run("CREATE INDEX idx_messages_created_host ON messages(created_at, host_origin)");
+					break;
+				}
+				case "missing marker":
+					db.run("DELETE FROM semantic_memory WHERE key = '_validation:outbox-audit-last-run'");
+					break;
+				case "malformed marker":
+					db.run(
+						"UPDATE semantic_memory SET value = 'invalid' WHERE key = '_validation:outbox-audit-last-run'",
+					);
+					break;
+			}
+
+			const elapsed = mode === "delayed" ? 90 : 120;
+			const report = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW + elapsed * minute);
+			const findings = report.violations.map(({ row_id }) => row_id);
+			expect(findings).toContain("a-gap-same");
+			if (mode === "delayed" || mode === "failed") expect(findings).not.toContain("a-covered-same");
+		},
+	);
+
+	it("keeps rotating without the deferred messages index", () => {
+		db.run("DROP INDEX idx_messages_created_host");
+		seedHorizonAnchor(db);
+		db.run(
+			`INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin)
+			VALUES ('rotated-message', 'thread', 'user', 'test', ?, ?, 'test-site')`,
+			[STABLE_PAST, STABLE_PAST],
+		);
+		const report = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+		expect(report.violations).toEqual([
+			{ table: "messages", row_id: "rotated-message", modified_at: STABLE_PAST },
+		]);
+		expect(report.rowsVisited).toBe(2); // The message and the semantic-memory anchor.
+	});
 
 	it("cadence gate fires once per hour", () => {
 		expect(shouldRunOutboxAuditValidation(db, FIXED_NOW)).toBe(true);
