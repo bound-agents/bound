@@ -7,7 +7,7 @@ import type { Database } from "bun:sqlite";
 import { getMcpDisabledTools, updateRow } from "@bound/core";
 import type { CommandContext, CommandDefinition, CommandResult } from "@bound/sandbox";
 import { loopContextStorage } from "@bound/sandbox";
-import { createLogger, formatError } from "@bound/shared";
+import { createLogger, formatError, mcpApprovalUnavailable } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { coerceArgsFromSchema, mergeRepeatedFlags } from "./mcp-arg-coercion";
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider";
@@ -503,7 +503,7 @@ export function isModelVisibleTool(tool: Tool): boolean {
 export function buildMCPDispatchRegistry(
 	tools: Tool[],
 	config: { allow_tools?: string[]; confirm?: string[] },
-	confirmGates: string[] = config.confirm ?? [],
+	confirmGates: string[] = [],
 ): Map<string, MCPDispatchEntry> {
 	const dispatchTable = new Map<string, MCPDispatchEntry>();
 	for (const tool of tools) {
@@ -511,7 +511,8 @@ export function buildMCPDispatchRegistry(
 		if (!isModelVisibleTool(tool)) continue;
 		dispatchTable.set(tool.name, {
 			tool,
-			isConfirmed: confirmGates.includes(tool.name),
+			isConfirmed:
+				confirmGates.includes(tool.name) || (config.confirm?.includes(tool.name) ?? false),
 		});
 	}
 	return dispatchTable;
@@ -656,11 +657,11 @@ export async function generateMCPCommands(
 					};
 				}
 
-				// confirmGates check
-				if (entry.isConfirmed && ctx.taskId && !ctx.taskId.startsWith("interactive-")) {
+				// The daemon has no approval path. A thread or task ID cannot grant approval.
+				if (entry.isConfirmed || currentClient.getConfig().confirm?.includes(subcommand)) {
 					return {
 						stdout: "",
-						stderr: `Subcommand ${subcommand} requires confirmation and cannot be used in autonomous mode\n`,
+						stderr: `${mcpApprovalUnavailable(serverName, subcommand)}\n`,
 						exitCode: 1,
 					};
 				}

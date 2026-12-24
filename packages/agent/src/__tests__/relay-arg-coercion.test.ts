@@ -175,7 +175,6 @@ describe("RelayProcessor arg coercion", () => {
 	it("rejects a confirmation-gated relay subcommand", async () => {
 		const client = new RecordingMCPClient([triageTool], { confirm: ["triage_issue"] });
 		const processor = makeProcessor(new Map([["github", client as unknown as MCPClient]]));
-		processor.setMcpConfirmationGates(new Map([["github", ["triage_issue"]]]));
 
 		await expect(
 			callExecute(processor, {
@@ -183,7 +182,7 @@ describe("RelayProcessor arg coercion", () => {
 				args: { subcommand: "triage_issue", owner: "o", repo: "r", issue_number: "7" },
 				timeout_ms: 30_000,
 			} as ToolCallPayload),
-		).rejects.toThrow("requires confirmation");
+		).rejects.toThrow('listed in "confirm", but approval is not available');
 		expect(client.lastCallName).toBeNull();
 	});
 
@@ -198,12 +197,12 @@ describe("RelayProcessor arg coercion", () => {
 				args: { subcommand: "triage_issue" },
 				timeout_ms: 30_000,
 			} as unknown as ToolCallPayload),
-		).rejects.toThrow("requires confirmation");
+		).rejects.toThrow('listed in "confirm", but approval is not available');
 		expect(client.lastCallName).toBeNull();
 	});
 
 	it("allows an advertised relay subcommand that is not confirmation-gated", async () => {
-		const client = new RecordingMCPClient([triageTool], { confirm: ["triage_issue"] });
+		const client = new RecordingMCPClient([triageTool], { confirm: ["other_tool"] });
 		const processor = makeProcessor(new Map([["github", client as unknown as MCPClient]]));
 
 		await callExecute(processor, {

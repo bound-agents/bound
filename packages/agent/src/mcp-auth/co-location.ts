@@ -1,4 +1,4 @@
-import { err, ok, type Result } from "@bound/shared";
+import { checkMcpAppRequestConfirmation, err, ok, type Result } from "@bound/shared";
 import {
 	type AuthorizationServerMetadata,
 	assertSecureTokenEndpoint,
@@ -44,6 +44,8 @@ import {
 export interface CoLocationServerConfig {
 	name: string;
 	url: string;
+	confirm?: string[];
+	allow_tools?: string[];
 	scopes?: string[];
 	clientId?: string;
 	/** Confidential-client secret; owner-host config only, NEVER handed off (R-MO30). */
@@ -193,10 +195,26 @@ export async function handleOwnerMcpAppProxy(
 		body_base64: string;
 	},
 	fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+	getDisabledTools?: (serverName: string) => ReadonlySet<string>,
 ): Promise<{ status: number; headers: Record<string, string>; body_base64: string }> {
 	const config = resolveConfig(payload.server_name);
 	if (!config) {
 		return { status: 502, headers: {}, body_base64: "" };
+	}
+	const method = payload.method.toUpperCase();
+	const hasBody = method !== "GET" && method !== "HEAD" && payload.body_base64.length > 0;
+	const request = checkMcpAppRequestConfirmation(
+		payload.server_name,
+		config.confirm,
+		hasBody ? Buffer.from(payload.body_base64, "base64") : undefined,
+		{ allowTools: config.allow_tools, disabledTools: getDisabledTools?.(payload.server_name) },
+	);
+	if ("error" in request) {
+		return {
+			status: request.status,
+			headers: { "content-type": "application/json" },
+			body_base64: Buffer.from(JSON.stringify({ error: request.error })).toString("base64"),
+		};
 	}
 	const tokenResult = await getCoLocationAccessToken(
 		store,
@@ -215,12 +233,10 @@ export async function handleOwnerMcpAppProxy(
 		// challenge. Do NOT direct-fetch unauthenticated (it would 401-loop upstream).
 		return { status: 401, headers: { "content-type": "application/json" }, body_base64: "" };
 	}
-	const method = payload.method.toUpperCase();
-	const hasBody = method !== "GET" && method !== "HEAD" && payload.body_base64.length > 0;
 	const upstream = await fetchImpl(config.url, {
 		method,
 		headers,
-		body: hasBody ? Buffer.from(payload.body_base64, "base64") : undefined,
+		body: request.body,
 		redirect: "follow",
 	});
 	const outHeaders: Record<string, string> = {};

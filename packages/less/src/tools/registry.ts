@@ -1,6 +1,6 @@
 import type { Implementation } from "@agentclientprotocol/sdk";
 import type { ToolDefinition } from "@bound/client";
-import { SATELLITE_TARGET_ARG, SHELL_INFO_TOOL_NAME } from "@bound/shared";
+import { mcpApprovalUnavailable, SATELLITE_TARGET_ARG, SHELL_INFO_TOOL_NAME } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { DEFAULT_BOUND_URL, type McpServerConfig } from "../config";
 import type { McpServerManager } from "../mcp/manager";
@@ -607,20 +607,21 @@ export function buildToolSet({
 					});
 				};
 
-				if (requiresConfirmation && confirmFn) {
+				if (requiresConfirmation) {
 					const handler: ToolHandler = async (
 						args: Record<string, unknown>,
 						signal: AbortSignal,
 						cwd: string,
 						context?: ToolCallContext,
 					): Promise<ToolResult> => {
-						const confirmed = await confirmFn(mcpToolName);
-						if (!confirmed) {
+						if (!confirmFn || !(await confirmFn(mcpToolName))) {
 							return {
 								content: [
 									{
 										type: "text",
-										text: "Tool call declined by user",
+										text: confirmFn
+											? "Tool call declined by user"
+											: mcpApprovalUnavailable(serverName, tool.name),
 									},
 								],
 								isError: true,

@@ -25,6 +25,7 @@ export * from "./inline-media.js";
 export * from "./interface-tags.js";
 export * from "./log-search.js";
 export * from "./logger.js";
+export * from "./mcp-confirmation.js";
 export * from "./mcp-elicitation.js";
 export * from "./mcp-sdk.js";
 export * from "./model-hint-match.js";

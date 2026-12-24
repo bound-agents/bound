@@ -732,7 +732,7 @@ Options for `add` and `update`:
 | --- | --- |
 | `--server-url URL` | Remote MCP endpoint URL (`http` transport; required for `add`) |
 | `--allow-tools TOOLS` | Comma-separated tools to expose |
-| `--confirm TOOLS` | Comma-separated tools that require confirmation |
+| `--confirm TOOLS` | Comma-separated tools to block. Bound does not prompt for approval yet. |
 | `--headers-stdin` | Read a JSON object of static headers from standard input and seal it |
 | `--oauth` | Authorize with OAuth 2.1 |
 | `--scopes SCOPES` | Comma- or space-separated OAuth scopes |

@@ -20,6 +20,7 @@
  * listing and to every call: a tool outside policy is neither listed nor
  * callable.
  */
+import { mcpApprovalUnavailable } from "@bound/shared";
 import {
 	LATEST_PROTOCOL_VERSION,
 	type Resource,
@@ -45,6 +46,7 @@ interface StdioMcpAppClient {
 interface StdioMcpAppServerConfig {
 	transport: "stdio" | "http" | "bms" | "builtin";
 	allow_tools?: string[];
+	confirm?: string[];
 }
 
 /** A browser request to a stdio MCP App, method + raw body bytes. */
@@ -116,7 +118,7 @@ function bridgedCapabilities(
 
 async function dispatch(
 	client: StdioMcpAppClient,
-	isToolAllowed: (name: string) => boolean,
+	policy: AppToolPolicy,
 	request: JsonRpcRequest,
 ): Promise<Record<string, unknown>> {
 	const { id } = request;
@@ -144,7 +146,7 @@ async function dispatch(
 		case "ping":
 			return rpcResult(id, {});
 		case "tools/list": {
-			const tools = (await client.listTools()).filter((tool) => isToolAllowed(tool.name));
+			const tools = (await client.listTools()).filter((tool) => policy.isAllowed(tool.name));
 			return rpcResult(id, { tools });
 		}
 		case "tools/call": {
@@ -152,9 +154,11 @@ async function dispatch(
 			if (typeof name !== "string") {
 				return rpcError(id, INVALID_PARAMS, "tools/call requires a string `name`");
 			}
-			if (!isToolAllowed(name)) {
+			if (!policy.isAllowed(name)) {
 				return rpcError(id, INVALID_PARAMS, `Tool not available: ${name}`);
 			}
+			const refusal = policy.approvalRefusal(name);
+			if (refusal) return rpcError(id, -32000, refusal);
 			return rpcResult(id, await client.callToolRaw(name, asRecord(params.arguments)));
 		}
 		case "resources/list":
@@ -179,7 +183,7 @@ async function dispatch(
 
 async function handleMessage(
 	client: StdioMcpAppClient,
-	isToolAllowed: (name: string) => boolean,
+	policy: AppToolPolicy,
 	message: unknown,
 ): Promise<Record<string, unknown> | null> {
 	const request = asRecord(message) as JsonRpcRequest;
@@ -192,7 +196,7 @@ async function handleMessage(
 	// is already initialized, and a browser cancel/initialized has no stdio effect.
 	if (request.id === undefined || request.id === null) return null;
 	try {
-		return await dispatch(client, isToolAllowed, request);
+		return await dispatch(client, policy, request);
 	} catch (err) {
 		return rpcError(request.id, INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
 	}
@@ -207,7 +211,7 @@ async function handleMessage(
  */
 async function serveStdioMcpAppRequest(
 	client: StdioMcpAppClient,
-	isToolAllowed: (name: string) => boolean,
+	policy: AppToolPolicy,
 	request: StdioMcpAppRequest,
 ): Promise<StdioMcpAppResponse> {
 	if (request.method.toUpperCase() !== "POST") {
@@ -226,7 +230,7 @@ async function serveStdioMcpAppRequest(
 	const batch = Array.isArray(parsed);
 	const messages = batch ? (parsed as unknown[]) : [parsed];
 	const responses = (
-		await Promise.all(messages.map((m) => handleMessage(client, isToolAllowed, m)))
+		await Promise.all(messages.map((m) => handleMessage(client, policy, m)))
 	).filter((r): r is Record<string, unknown> => r !== null);
 	if (responses.length === 0) {
 		return { status: 202, headers: {}, body: "" };
@@ -236,6 +240,11 @@ async function serveStdioMcpAppRequest(
 		headers: { ...JSON_HEADERS },
 		body: JSON.stringify(batch ? responses : responses[0]),
 	};
+}
+
+interface AppToolPolicy {
+	isAllowed(name: string): boolean;
+	approvalRefusal(name: string): string | undefined;
 }
 
 /**
@@ -269,8 +278,15 @@ export function createStdioMcpAppProxy(deps: {
 			};
 		}
 		const disabled = deps.getDisabledTools?.(serverName) ?? new Set<string>();
-		const isToolAllowed = (name: string): boolean =>
-			(!config.allow_tools || config.allow_tools.includes(name)) && !disabled.has(name);
-		return serveStdioMcpAppRequest(client, isToolAllowed, request);
+		return serveStdioMcpAppRequest(
+			client,
+			{
+				isAllowed: (name) =>
+					(!config.allow_tools || config.allow_tools.includes(name)) && !disabled.has(name),
+				approvalRefusal: (name) =>
+					config.confirm?.includes(name) ? mcpApprovalUnavailable(serverName, name) : undefined,
+			},
+			request,
+		);
 	};
 }

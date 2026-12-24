@@ -549,8 +549,9 @@ precedence.
 | `servers` | array&lt;server&gt; | Discriminated on `transport`. |
 
 **Common to every server:** `name` (non-empty string), `allow_tools` (optional
-array&lt;string&gt; allowlist), `confirm` (optional array&lt;string&gt; of tools that require
-confirmation), `log_level` (optional; one of `debug`, `info`, `notice`, `warning`, `error`,
+array&lt;string&gt; allowlist), `confirm` (optional array&lt;string&gt; of tool names; Bound
+refuses calls to those tools because no approval prompt is available), `log_level` (optional;
+one of `debug`, `info`, `notice`, `warning`, `error`,
 `critical`, `alert`, `emergency`). When `log_level` is set and the server advertises logging
 support, Bound sends it as `logging/setLevel` after every connect and reload. Unset leaves the
 server's default. Server log messages are written to Bound's log, tagged with the server name,

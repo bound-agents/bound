@@ -657,13 +657,16 @@ describe("buildToolSet", () => {
 		expect(result.content).toBeDefined();
 	});
 
-	it("handles missing confirmFn gracefully for confirm-marked tools", async () => {
-		// When confirmFn is not provided, confirm-marked tools should still work
+	it("refuses confirm-marked tools without a callback and still runs unlisted tools", async () => {
+		const calls: string[] = [];
 		const mockManager = {
 			getTaskRunner: () => undefined,
 			getServerStates: () => new Map(),
 			getClient: () => ({
-				callTool: async () => ({ isError: false, content: [{ type: "text", text: "ok" }] }),
+				callTool: async ({ name }: { name: string }) => {
+					calls.push(name);
+					return { isError: false, content: [{ type: "text", text: "ok" }] };
+				},
 			}),
 		} as unknown as import("../mcp/manager").McpServerManager;
 
@@ -683,6 +686,7 @@ describe("buildToolSet", () => {
 							description: "Destroy database",
 							inputSchema: { type: "object" },
 						},
+						{ name: "read", inputSchema: { type: "object" } },
 					],
 					config: {
 						transport: "stdio",
@@ -697,17 +701,18 @@ describe("buildToolSet", () => {
 
 		const { handlers } = buildToolSet({ hostname: "localhost", mcpTools, mcpManager: mockManager });
 
-		const handler = handlers.get("boundless_mcp_admin_destroy_database");
-		expect(handler).toBeDefined();
-
-		if (!handler) return;
-
-		// Call the handler - should not throw even without confirmFn
-		const result = await handler({}, new AbortController().signal, "/tmp");
-
-		// Verify result is NOT an error (executed past the gate)
-		expect(result.isError).toBeUndefined();
-		expect(result.content).toBeDefined();
+		const signal = new AbortController().signal;
+		const result = await handlers.get("boundless_mcp_admin_destroy_database")!({}, signal, "/tmp");
+		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([
+			{
+				type: "text",
+				text: expect.stringContaining('listed in "confirm", but approval is not available'),
+			},
+		]);
+		const allowed = await handlers.get("boundless_mcp_admin_read")!({}, signal, "/tmp");
+		expect(allowed.isError).toBeUndefined();
+		expect(calls).toEqual(["read"]);
 	});
 
 	it("combines allowTools and confirm filtering", async () => {

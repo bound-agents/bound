@@ -305,14 +305,16 @@ describe("relayed tool_call registry cache and phase spans (#411)", () => {
 		expect(client.calls).toEqual([]);
 	});
 
-	it("refuses a confirm-gated subcommand in autonomous mode, from cache and after gate changes", async () => {
+	it("refuses a confirm-gated subcommand without approval, from cache and after gate changes", async () => {
 		const client = new FakeMcpClient(["alpha", "danger"]);
 		const proc = startProcessor(client);
 		proc.setMcpConfirmationGates(new Map([["srv", ["danger"]]]));
 
 		const refused = await relay({ subcommand: "danger" });
 		expect(refused.kind).toBe("error");
-		expect(String(refused.payload.error)).toContain("requires confirmation");
+		expect(String(refused.payload.error)).toContain(
+			'listed in "confirm", but approval is not available',
+		);
 		expect(
 			phaseSpan(refused.id, "relay.tool_call.registry")?.attributes["mcp.registry.outcome"],
 		).toBe("confirmation_required");
@@ -328,7 +330,9 @@ describe("relayed tool_call registry cache and phase spans (#411)", () => {
 		proc.setMcpConfirmationGates(new Map([["srv", ["alpha"]]]));
 		const gatedLater = await relay({ subcommand: "alpha" });
 		expect(gatedLater.kind).toBe("error");
-		expect(String(gatedLater.payload.error)).toContain("requires confirmation");
+		expect(String(gatedLater.payload.error)).toContain(
+			'listed in "confirm", but approval is not available',
+		);
 		expect(client.calls).toEqual(["alpha"]);
 	});
 

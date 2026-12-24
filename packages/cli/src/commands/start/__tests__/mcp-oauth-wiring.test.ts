@@ -13,6 +13,7 @@ import {
 	type McpAuthChallenge,
 	mintVaultKey,
 	raiseChallenge,
+	setMcpToolEnabled,
 	upsertClusterRemoteMcpServer,
 	VaultKeyRingManager,
 } from "@bound/core";
@@ -412,6 +413,84 @@ describe("createMcpOAuthWiring — provider, co-location, and forwardOutcome", (
 		});
 		expect(res.status).toBe(401);
 	});
+
+	it("passes the owner's live confirm policy to the relayed MCP App handler", async () => {
+		let confirm: string[] = [];
+		const wiring = createMcpOAuthWiring(
+			appContextWith([oauthServer("sentry")]),
+			"config",
+			() => {},
+			3001,
+			makeFetchStub(),
+			() => ({ servers: [{ ...oauthServer("sentry"), confirm }] }) as never,
+		);
+		const payload = {
+			server_name: "sentry",
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body_base64: Buffer.from(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "write" },
+				}),
+			).toString("base64"),
+		};
+		expect((await wiring.handleMcpAppProxy(payload)).status).toBe(401);
+		confirm = ["write"];
+		const denied = await wiring.handleMcpAppProxy(payload);
+		expect(denied.status).toBe(403);
+		expect(Buffer.from(denied.body_base64, "base64").toString()).toContain(
+			"approval is not available",
+		);
+	});
+
+	it.each(["allow list", "disable toggle"])(
+		"enforces the owner's live %s on a relayed HTTP MCP App call",
+		async (restriction) => {
+			const context = appContextWith([oauthServer("sentry")]);
+			const wiring = createMcpOAuthWiring(
+				context,
+				"config",
+				() => {},
+				3001,
+				makeFetchStub(),
+				() =>
+					({
+						servers: [
+							{
+								...oauthServer("sentry"),
+								allow_tools: restriction === "allow list" ? ["read"] : undefined,
+							},
+						],
+					}) as never,
+			);
+			if (restriction === "disable toggle")
+				setMcpToolEnabled(context.db, "sentry", "write", false, SITE);
+			const call = (name: string) =>
+				wiring.handleMcpAppProxy({
+					server_name: "sentry",
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body_base64: Buffer.from(
+						JSON.stringify({
+							jsonrpc: "2.0",
+							id: 1,
+							method: "tools/call",
+							params: { name },
+						}),
+					).toString("base64"),
+				});
+			const denied = await call("write");
+			expect(denied.status).toBe(403);
+			expect(Buffer.from(denied.body_base64, "base64").toString()).toContain(
+				restriction === "allow list" ? "allow_tools" : "disabled",
+			);
+			// Permitted calls reach the token check; this fixture has no live grant.
+			expect((await call("read")).status).toBe(401);
+		},
+	);
 
 	it("forwardOutcome writes a handoff and discards the resolver attempt", async () => {
 		const seeded = seedChallenge("sentry", SITE);

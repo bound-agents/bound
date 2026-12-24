@@ -1,7 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { Database as BunDatabase } from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, type ChallengeDemand, insertRow, raiseChallenge } from "@bound/core";
+import { beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	applySchema,
+	type ChallengeDemand,
+	insertRow,
+	raiseChallenge,
+	setMcpToolEnabled,
+	upsertClusterRemoteMcpServer,
+} from "@bound/core";
 import type { McpConfig } from "@bound/shared";
 import {
 	createMcpAppsRoutes,
@@ -236,6 +243,76 @@ describe("ALL /proxy/:site/:name — LEG A (local owner)", () => {
 		expect(fetched).toBe(false);
 		const body = (await res.json()) as { error: string };
 		expect(body.error).toContain("no token accessor is wired");
+	});
+});
+
+function appToolCall(name: string) {
+	return {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } }),
+	};
+}
+
+describe("HTTP MCP App tool restrictions", () => {
+	it.each(["origin config", "cluster registration"])(
+		"checks confirm from %s before a peer relay",
+		async (source) => {
+			seedHost(db, PEER_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+			const policy = {
+				name: "gh",
+				transport: "http" as const,
+				url: "https://gh.example/mcp",
+				confirm: ["write"],
+			};
+			if (source === "cluster registration") upsertClusterRemoteMcpServer(db, policy, LOCAL_SITE);
+			const config = { servers: source === "origin config" ? [policy] : [] };
+			const relay = mock(async () => ({ status: 200, headers: {}, body_base64: "" }));
+			const app = createMcpAppsRoutes(db, config, LOCAL_SITE, undefined, undefined, relay);
+			const denied = await app.request(`/proxy/${PEER_SITE}/gh`, appToolCall("write"));
+			expect(denied.status).toBe(403);
+			expect(await denied.text()).toContain("approval is not available");
+			expect(relay).not.toHaveBeenCalled();
+			expect((await app.request(`/proxy/${PEER_SITE}/gh`, appToolCall("get_me"))).status).toBe(200);
+			expect(relay).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each([
+		[LOCAL_SITE, "allow list"],
+		[LOCAL_SITE, "disable toggle"],
+		[PEER_SITE, "allow list"],
+		[PEER_SITE, "disable toggle"],
+	])("blocks an HTTP call at %s under the %s", async (site, restriction) => {
+		seedHost(db, site, { servers: ["gh"], capabilities: APP_BINDING });
+		const server = {
+			name: "gh",
+			transport: "http" as const,
+			url: "https://gh.example/mcp",
+			// An empty allow list denies every tool; absence means unrestricted.
+			allow_tools: restriction === "allow list" ? [] : undefined,
+		};
+		if (site === PEER_SITE && restriction === "allow list") {
+			upsertClusterRemoteMcpServer(db, server, LOCAL_SITE);
+		}
+		const upstream = mock(async () => new Response("ok"));
+		const relay = mock(async () => ({ status: 200, headers: {}, body_base64: "" }));
+		const config = { servers: site === LOCAL_SITE ? [server] : [] };
+		const app = createMcpAppsRoutes(db, config, LOCAL_SITE, upstream, undefined, relay);
+		if (restriction === "disable toggle") setMcpToolEnabled(db, "gh", "get_me", false, LOCAL_SITE);
+		const request = () => app.request(`/proxy/${site}/gh`, appToolCall("get_me"));
+		const denied = await request();
+		expect(denied.status).toBe(403);
+		expect(await denied.text()).toContain(
+			restriction === "allow list" ? "allow_tools" : "disabled",
+		);
+		expect(upstream).not.toHaveBeenCalled();
+		expect(relay).not.toHaveBeenCalled();
+		if (restriction === "disable toggle") {
+			setMcpToolEnabled(db, "gh", "get_me", true, LOCAL_SITE);
+			expect((await request()).status).toBe(200);
+			expect(site === PEER_SITE ? relay : upstream).toHaveBeenCalledTimes(1);
+		}
 	});
 });
 

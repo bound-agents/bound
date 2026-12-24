@@ -382,6 +382,31 @@ describe("handleOwnerMcpAppProxy", () => {
 		expect(result.body_base64).toBe("");
 	});
 
+	it("refuses a confirm-listed HTTP app call on the executing owner before fetching", async () => {
+		await seedLiveBundle("srv");
+		let upstreamCalls = 0;
+		const result = await handleOwnerMcpAppProxy(
+			store,
+			() => ({ ...ownerConfig(), confirm: ["write"] }),
+			proxyPayload({
+				body_base64: Buffer.from(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "write" },
+					}),
+				).toString("base64"),
+			}),
+			makeFetchStub({ onProxyRequest: () => upstreamCalls++ }),
+		);
+		expect(result.status).toBe(403);
+		expect(Buffer.from(result.body_base64, "base64").toString()).toContain(
+			"approval is not available",
+		);
+		expect(upstreamCalls).toBe(0);
+	});
+
 	it("401s when there is no live grant (no_bundle), without direct-fetching", async () => {
 		let upstreamCalls = 0;
 		const result = await handleOwnerMcpAppProxy(

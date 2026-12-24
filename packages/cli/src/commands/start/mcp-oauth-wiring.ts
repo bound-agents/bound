@@ -45,6 +45,7 @@ import {
 	findChallengeById,
 	findChallengesByServerName,
 	getClusterRemoteMcpServer,
+	getMcpDisabledTools,
 	listClusterRemoteMcpServers,
 } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
@@ -54,6 +55,8 @@ import type { OauthMcpResolverBridge } from "@bound/web";
 interface OauthServerEntry {
 	name: string;
 	url: string;
+	confirm?: string[];
+	allow_tools?: string[];
 	scopes?: string[];
 	clientId?: string;
 	clientSecret?: string;
@@ -155,12 +158,14 @@ function oauthServers(
 			out.set(s.name, {
 				name: s.name,
 				url: s.url,
+				confirm: s.confirm,
+				allow_tools: s.allow_tools,
 				scopes: s.auth.scopes,
 				clientId: s.auth.client_id,
 				clientSecret: s.auth.client_secret,
 			});
 		} else if (!s.auth && !s.headers && isClusterServer(s.name)) {
-			out.set(s.name, { name: s.name, url: s.url });
+			out.set(s.name, { name: s.name, url: s.url, confirm: s.confirm, allow_tools: s.allow_tools });
 		}
 	}
 	for (const { server } of listClusterRemoteMcpServers(db)) {
@@ -171,6 +176,8 @@ function oauthServers(
 		out.set(server.name, {
 			name: server.name,
 			url: server.url,
+			confirm: server.confirm,
+			allow_tools: server.allow_tools,
 			scopes: server.auth?.scopes,
 			clientId: server.auth?.client_id,
 		});
@@ -265,12 +272,16 @@ export function createMcpOAuthWiring(
 
 	// The owner reads its own live config (url + client credentials it holds, R-MO4)
 	// to perform the code-for-token exchange (R-MO20).
-	const resolveOwnerConfig = (serverName: string): OwnerServerConfig | null => {
+	const resolveOwnerConfig = (
+		serverName: string,
+	): (OwnerServerConfig & CoLocationServerConfig) | null => {
 		const s = liveOauthServers().get(serverName);
 		if (!s) return null;
 		return {
 			name: s.name,
 			url: s.url,
+			confirm: s.confirm,
+			allow_tools: s.allow_tools,
 			scopes: s.scopes,
 			clientId: s.clientId,
 			clientSecret: s.clientSecret,
@@ -320,11 +331,7 @@ export function createMcpOAuthWiring(
 	const getAccessTokenForServer = (
 		serverName: string,
 	): ReturnType<typeof getCoLocationAccessToken> =>
-		getCoLocationAccessToken(
-			store,
-			serverName,
-			resolveOwnerConfig as (name: string) => CoLocationServerConfig | null,
-		);
+		getCoLocationAccessToken(store, serverName, resolveOwnerConfig);
 
 	const handleMcpAppProxy = (
 		payload: {
@@ -335,11 +342,8 @@ export function createMcpOAuthWiring(
 		},
 		fetchImpl?: typeof globalThis.fetch,
 	): Promise<{ status: number; headers: Record<string, string>; body_base64: string }> =>
-		handleOwnerMcpAppProxy(
-			store,
-			resolveOwnerConfig as (name: string) => CoLocationServerConfig | null,
-			payload,
-			fetchImpl,
+		handleOwnerMcpAppProxy(store, resolveOwnerConfig, payload, fetchImpl, (name) =>
+			getMcpDisabledTools(db, name),
 		);
 
 	// Map a login target (`--challenge <id>` or `--mcp <server>`) to the one

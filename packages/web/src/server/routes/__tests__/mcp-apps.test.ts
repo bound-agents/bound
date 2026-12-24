@@ -254,6 +254,48 @@ describe("createMcpAppsRoutes ALL /proxy/:site/:name (local owner, LEG A)", () =
 		expect(res.headers.get("mcp-session-id")).toBe("sess-1");
 	});
 
+	it("refuses listed HTTP app calls before fetch and forwards unlisted calls", async () => {
+		let upstreamCalls = 0;
+		const app = createMcpAppsRoutes(
+			db,
+			{
+				servers: [
+					{
+						name: "github",
+						transport: "http",
+						url: "https://example.test/mcp",
+						confirm: ["write"],
+					},
+				],
+			},
+			LOCAL_SITE,
+			async () => {
+				upstreamCalls++;
+				return new Response("ok");
+			},
+		);
+		const request = (body: unknown) =>
+			app.request(`/proxy/${LOCAL_SITE}/github`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const call = (name: string) => ({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name },
+		});
+		const denied = await request(call("write"));
+		expect(denied.status).toBe(403);
+		expect(await denied.text()).toContain("approval is not available");
+		const batch = await request([call("read"), call("write")]);
+		expect(batch.status).toBe(403);
+		expect(upstreamCalls).toBe(0);
+		expect((await request(call("read"))).status).toBe(200);
+		expect(upstreamCalls).toBe(1);
+	});
+
 	it("strips upstream CORS and hop-by-hop response headers", async () => {
 		const app = createMcpAppsRoutes(db, mcpConfig, LOCAL_SITE, async () => {
 			return new Response("ok", {

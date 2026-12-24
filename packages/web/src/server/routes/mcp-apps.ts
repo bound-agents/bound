@@ -20,8 +20,14 @@
 // and an allow-listed header subset cross the relay, never a browser credential.
 import type { Database } from "bun:sqlite";
 import type { StdioMcpAppProxy } from "@bound/agent";
-import { findChallengeByServer, listHostMcpInfo } from "@bound/core";
-import type { McpConfig } from "@bound/shared";
+import {
+	findChallengeByServer,
+	getClusterBmsMcpServer,
+	getClusterRemoteMcpServer,
+	getMcpDisabledTools,
+	listHostMcpInfo,
+} from "@bound/core";
+import { checkMcpAppRequestConfirmation, type McpConfig } from "@bound/shared";
 import { Hono } from "hono";
 
 /** Request/response header names dropped when forwarding through the proxy. */
@@ -342,6 +348,16 @@ export function createMcpAppsRoutes(
 					return c.json({ error: `Unknown MCP App server: ${site}/${name}` }, 404);
 				}
 
+				const method = c.req.method;
+				const hasBody = method !== "GET" && method !== "HEAD";
+				const request = checkMcpAppRequestConfirmation(
+					name,
+					server.confirm,
+					hasBody ? new Uint8Array(await c.req.raw.arrayBuffer()) : undefined,
+					{ allowTools: server.allow_tools, disabledTools: getMcpDisabledTools(db, name) },
+				);
+				if ("error" in request) return c.json({ error: request.error }, request.status);
+
 				const forwardHeaders = new Headers();
 				for (const [key, value] of c.req.raw.headers) {
 					if (!HOP_BY_HOP_REQUEST_HEADERS.has(key.toLowerCase())) {
@@ -407,14 +423,12 @@ export function createMcpAppsRoutes(
 					}
 				}
 
-				const method = c.req.method;
-				const hasBody = method !== "GET" && method !== "HEAD";
 				let upstream: Response;
 				try {
 					upstream = await fetchImpl(server.url, {
 						method,
 						headers: forwardHeaders,
-						body: hasBody ? await c.req.raw.arrayBuffer() : undefined,
+						body: request.body,
 						redirect: "follow",
 					});
 				} catch (err) {
@@ -473,7 +487,30 @@ export function createMcpAppsRoutes(
 			}
 			const method = c.req.method;
 			const hasBody = method !== "GET" && method !== "HEAD";
-			const bodyBuf = hasBody ? Buffer.from(await c.req.raw.arrayBuffer()) : Buffer.alloc(0);
+			const body = hasBody ? new Uint8Array(await c.req.raw.arrayBuffer()) : undefined;
+			// Apply restrictions this origin knows about even if the owner still runs
+			// an older build. Policy from another host's private mcp.json is not
+			// replicated; a peer-only server without a known list relies on the owner.
+			const origin = localServers().find((server) => server.name === name);
+			const clusterHttp = getClusterRemoteMcpServer(db, name)?.server;
+			const clusterBms = getClusterBmsMcpServer(db, name)?.server;
+			const confirm = [
+				...(origin?.confirm ?? []),
+				...(clusterHttp?.confirm ?? []),
+				...(clusterBms?.confirm ?? []),
+			];
+			// Neither policy can widen the other. The owner rechecks its own config.
+			const originAllow = origin?.allow_tools;
+			const clusterAllow = clusterHttp?.allow_tools;
+			const allowTools =
+				originAllow && clusterAllow
+					? originAllow.filter((tool) => clusterAllow.includes(tool))
+					: (originAllow ?? clusterAllow);
+			const request = checkMcpAppRequestConfirmation(name, confirm, body, {
+				allowTools,
+				disabledTools: getMcpDisabledTools(db, name),
+			});
+			if ("error" in request) return c.json({ error: request.error }, request.status);
 
 			let relayed: { status: number; headers: Record<string, string>; body_base64: string };
 			try {
@@ -481,7 +518,7 @@ export function createMcpAppsRoutes(
 					server_name: name,
 					method,
 					headers: relayHeaders,
-					body_base64: bodyBuf.toString("base64"),
+					body_base64: request.body ? Buffer.from(request.body).toString("base64") : "",
 				});
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);

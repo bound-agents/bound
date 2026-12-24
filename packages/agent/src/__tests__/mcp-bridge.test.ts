@@ -163,8 +163,7 @@ describe("MCP Bridge", () => {
 		);
 
 		const clients = new Map([["confirm-server", client]]);
-		const confirmGates = new Map([["confirm-server", ["dangerous"]]]);
-		const { commands } = await generateMCPCommands(clients, confirmGates);
+		const { commands } = await generateMCPCommands(clients);
 
 		const serverCmd = commands.find((c) => c.name === "confirm-server");
 		expect(serverCmd).toBeDefined();
@@ -173,7 +172,7 @@ describe("MCP Bridge", () => {
 			const mockCtx = createMockCommandContext({ taskId: "some-task-id" });
 			const result = await serverCmd.handler({ subcommand: "dangerous" }, mockCtx);
 			expect(result.exitCode).toBe(1);
-			expect(result.stderr).toContain("confirmation");
+			expect(result.stderr).toContain('listed in "confirm", but approval is not available');
 		}
 	});
 
@@ -743,32 +742,37 @@ describe("MCP Bridge", () => {
 			const mockCtx = createMockCommandContext({ taskId: "task-abc" });
 			const result = await serverCmd.handler({ subcommand: "dangerous" }, mockCtx);
 			expect(result.exitCode).toBe(1);
-			expect(result.stderr).toContain("confirmation");
+			expect(result.stderr).toContain('listed in "confirm", but approval is not available');
 		}
 	});
 
-	// AC3.3: gated subcommand allowed in interactive mode
-	it("gated subcommand allowed in interactive mode", async () => {
-		const client = makeMockClient(
-			{ name: "gate-server", transport: "stdio", command: "test" },
-			[{ name: "dangerous", description: "Dangerous operation", inputSchema: {} }],
-			[],
-			[],
-		);
-
-		const clients = new Map([["gate-server", client]]);
-		const confirmGates = new Map([["gate-server", ["dangerous"]]]);
-		const { commands } = await generateMCPCommands(clients, confirmGates);
-
-		const serverCmd = commands.find((c) => c.name === "gate-server");
-		expect(serverCmd).toBeDefined();
-
-		if (serverCmd) {
-			const mockCtx = createMockCommandContext({ taskId: "interactive-session-1" });
-			const result = await serverCmd.handler({ subcommand: "dangerous" }, mockCtx);
-			expect(result.exitCode).toBe(0);
-		}
-	});
+	it.each([{}, { taskId: "interactive-session-1" }, { taskId: "background-task" }])(
+		"refuses configured tools without approval (%j) and still calls unlisted tools",
+		async (context) => {
+			const client = makeMockClient(
+				{ name: "gate-server", transport: "stdio", command: "test", confirm: ["dangerous"] },
+				[
+					{ name: "dangerous", inputSchema: { type: "object" } },
+					{ name: "safe", inputSchema: { type: "object" } },
+				],
+				[],
+				[],
+			);
+			const calls: string[] = [];
+			client.callTool = async (name) => {
+				calls.push(name);
+				return { content: "ok", isError: false };
+			};
+			const { commands } = await generateMCPCommands(new Map([["gate-server", client]]));
+			const serverCmd = commands.find((c) => c.name === "gate-server")!;
+			const ctx = createMockCommandContext(context);
+			const refused = await serverCmd.handler({ subcommand: "dangerous" }, ctx);
+			expect(refused.exitCode).toBe(1);
+			expect(refused.stderr).toContain('listed in "confirm", but approval is not available');
+			expect((await serverCmd.handler({ subcommand: "safe" }, ctx)).exitCode).toBe(0);
+			expect(calls).toEqual(["safe"]);
+		},
+	);
 
 	// AC5.1 & AC5.2: updateHostMCPInfo stores server names not tool names
 	it("updateHostMCPInfo stores server names not tool names", async () => {

@@ -13,8 +13,8 @@ confinement, and transport encryption separately.
   sync handshake.
 - **Authorization** decides what an authenticated identity may do, such as user allowlists and
   connector restrictions.
-- **Confirmation** asks for operator approval before running a selected operation, such as an
-  MCP confirmation rule.
+- **Confirmation** asks for operator approval before running a selected operation. MCP's
+  `confirm` list blocks calls to listed tools because no approval prompt is available.
 - **Confinement** restricts where code can write or which network destinations it can reach.
 - **Transport encryption** protects data in transit between endpoints.
 
@@ -33,7 +33,7 @@ to reach it. One person or machine can fill more than one role.
 | Webhook | An HTTP endpoint receives an external request and wakes linked work after validation. | Signature validation; accepting unsigned requests requires an explicit setting for the cluster. |
 | `boundless` terminal client | Bound runs the agent loop while a live client provides file and shell tools. Rules for reads and writes are separate. | Client connection, working directory, operating-system restrictions, and tool permissions. |
 | Agent Client Protocol (ACP) editor | Bound supplies the agent and model access while the editor supplies workspace tools. | Editor permissions and the live client session. |
-| Configured MCP server | The server supplies tools and receives their arguments through the host connected to it. | Server settings, the allowed-tool list, and confirmation for selected tools. |
+| Configured MCP server | The server supplies tools and receives their arguments through the host connected to it. | Server settings, the allowed-tool list, and refusal of calls to tools listed in `confirm`. |
 | Relayed inference | The host running the loop sends model context to the selected inference host. | Trust between cluster hosts, provider credentials, signed host identities, and encrypted sync traffic. |
 | Responses API | The Responses API client supplies complete stateless model input. Bound does not load agent memory, skills, or thread history. | Network access or an operator-provided authenticated proxy. The endpoint has no bearer-token authentication; any supplied bearer token is ignored. |
 
@@ -154,8 +154,9 @@ Setting `sandbox.profile` to `"strict"` adds read and write denial for common ho
 Each control protects one layer. Loopback binding restricts network reachability as a
 deployment boundary. Application-level authentication for the web server belongs to an
 external proxy, because the Responses API ignores bearer tokens. Transport encryption
-protects traffic in transit. Keys and allowlists govern party authorization. Tool
-confirmation gates operator approval for a call. The host OS provides process isolation.
+protects traffic in transit. Keys and allowlists govern party authorization. MCP's `confirm`
+setting governs calls through Bound, not direct access to the upstream server. The host OS
+provides process isolation.
 Write confinement restricts where host writes can land, and the `strict` sandbox profile hides listed host credential stores from client commands and file tools. Other readable files and outbound tools follow their own permissions.
 
 ## Related documentation
@@ -164,7 +165,7 @@ Write confinement restricts where host writes can land, and the `strict` sandbox
 - [State, consistency, and multi-host operation](/bound/concepts/sync/) for replication and
   cluster transport.
 - [Create a webhook](/bound/integrations/webhooks/) for webhook setup and signature options.
-- [Connect MCP servers](/bound/integrations/mcp-servers/) for tool allowlists and confirmation.
+- [Connect MCP servers](/bound/integrations/mcp-servers/) for tool allowlists and the `confirm` setting.
 - [Use the `boundless` terminal client](/bound/interfaces/boundless/) to connect a working
   directory and use its file and shell tools.
 - [Agent tools](/bound/reference/agent-tools/) lists the available file and shell operations.

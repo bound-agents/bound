@@ -74,6 +74,7 @@ import {
 	intakePayloadSchema,
 	logSearchRequestPayloadSchema,
 	mcpAppProxyPayloadSchema,
+	mcpApprovalUnavailable,
 	mcpAuthHandoffPayloadSchema,
 	notifyWakeupPayloadSchema,
 	type OAuthCallbackDeliverPayload,
@@ -2630,12 +2631,9 @@ export class RelayProcessor {
 					span.setAttribute("mcp.registry.outcome", "unknown_subcommand");
 					throw new Error(`Unknown subcommand: ${subcommand}`);
 				}
-				// Relay calls are autonomous: there is no human at this host to confirm one.
-				if (found.isConfirmed) {
+				if (found.isConfirmed || this.mcpConfirmGates.get(serverName)?.includes(subcommand)) {
 					span.setAttribute("mcp.registry.outcome", "confirmation_required");
-					throw new Error(
-						`Subcommand ${subcommand} requires confirmation and cannot be used in autonomous mode`,
-					);
+					throw new Error(mcpApprovalUnavailable(serverName, subcommand));
 				}
 				span.setAttribute("mcp.registry.outcome", "admitted");
 				const { subcommand: _, ...toolArgs } = payload.args;

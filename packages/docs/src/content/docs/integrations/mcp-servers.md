@@ -44,7 +44,8 @@ Add a `stdio` server to start a process on the Bound host:
 ```
 
 Replace the example token with the credential required by your server. `allow_tools` exposes
-only the named tools. `confirm` requires approval for the selected exposed tools.
+only the named tools. Bound refuses calls to tools listed in `confirm`, including in
+conversations and MCP Apps. It does not show an approval prompt.
 
 ### Remote HTTP
 
@@ -75,8 +76,10 @@ inside Bound's sandbox guest instead of on the host, see
 
 :::caution[Tool access]
 An MCP tool runs with the access granted to its server process or remote endpoint. Expose
-only the tools the agent needs with `allow_tools`, and use `confirm` to require operator
-approval for sensitive actions.
+only the tools the agent needs with `allow_tools`. List tools in `confirm` to block calls
+through Bound while per-call approval is unavailable. A host serving a peer's MCP App
+cannot see that peer's private configuration. Upgrade the owner before relying on its
+host-local tool restrictions for relayed App calls.
 :::
 
 ## 2. Reload

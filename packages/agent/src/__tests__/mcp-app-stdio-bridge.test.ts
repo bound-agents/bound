@@ -151,6 +151,17 @@ describe("createStdioMcpAppProxy over a real stdio server", () => {
 		});
 	});
 
+	it("refuses tools listed in confirm through the app bridge", async () => {
+		const { json } = await post(
+			proxyFor({ confirm: ["show_widget"] }),
+			rpc(10, "tools/call", { name: "show_widget", arguments: { label: "blocked" } }),
+		);
+		expect(json.error).toMatchObject({
+			message: expect.stringContaining('listed in "confirm", but approval is not available'),
+		});
+		expect(json.result).toBeUndefined();
+	});
+
 	it("enforces allow_tools and operator disable toggles on list and call", async () => {
 		const allowOnly = proxyFor({ allow_tools: ["show_widget"] });
 		const listed = await post(allowOnly, rpc(5, "tools/list"));

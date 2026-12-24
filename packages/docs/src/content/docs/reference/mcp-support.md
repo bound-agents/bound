@@ -41,7 +41,8 @@ Status values in the tables below:
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
 | List and call tools (`tools/list`, `tools/call`) | Supported | Supported | Bound exposes each server as a sandbox command (`<server> <subcommand>`); `boundless` exposes tools directly to the session. |
-| Tool allowlists and confirmation gates | Supported | Supported | Controlled per server with `allow_tools` (`allowTools` in `boundless`) and `confirm`. |
+| Tool allowlists | Supported | Supported | Set per server with `allow_tools` (`allowTools` in `boundless`). |
+| Per-call approval for `confirm` | Not supported | Not supported | Bound and `boundless` refuse calls to listed tools. Neither the terminal client nor ACP supplies an approval prompt for this setting. |
 | Tool list change notifications (`notifications/tools/list_changed`) | Supported | Supported | Refreshes cached tool definitions when a connected server notifies of changes. |
 | Tool annotations | Supported | Supported | Captures `readOnlyHint`, `idempotentHint`, `destructiveHint`, `openWorldHint`, and `title`. Bound replicates hints in cluster capabilities; `boundless` surfaces them in `/mcp` and tool metadata. |
 | Pagination (`tools/list` `nextCursor`) | Supported | Supported | Follows `nextCursor` across pages up to safety limits. |
