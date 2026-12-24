@@ -174,14 +174,13 @@ describe("rescheduleHeartbeat", () => {
 		expect([0, 30]).toContain(minutes);
 	});
 
-	// AC1.2: Self-reschedule after completion
-	it("resets status to pending after completion (AC1.2)", () => {
+	it("reschedules a legacy completed heartbeat during recovery", () => {
 		const { taskId } = insertHeartbeatTask(30 * 60 * 1000, "completed");
 		const ctx = makeCtx();
 		const lastInteraction = new Date();
 
 		const task = getTask(taskId);
-		rescheduleHeartbeat(db, task, ctx.logger, "completion", siteId, lastInteraction);
+		rescheduleHeartbeat(db, task, ctx.logger, "stuck-row healer", siteId, lastInteraction);
 
 		const row = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as any;
 		expect(row.status).toBe("pending");
@@ -644,8 +643,7 @@ describe("rescheduleHeartbeat outbox routing (R-LR11)", () => {
 			.all() as any[];
 	}
 
-	// AC11.1: Post-completion reschedule routes through outbox
-	it("AC11.1.1: Post-completion context routes through outbox", () => {
+	it("re-arms a legacy heartbeat through the outbox without replacing its error", () => {
 		const taskId = insertRunningHeartbeatTask("task failed previously");
 		const ctx = makeCtx();
 		const lastInteraction = new Date();
@@ -654,7 +652,7 @@ describe("rescheduleHeartbeat outbox routing (R-LR11)", () => {
 		db.run("DELETE FROM change_log");
 
 		const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as any;
-		rescheduleHeartbeat(db, task, ctx.logger, "completion", siteId, lastInteraction);
+		rescheduleHeartbeat(db, task, ctx.logger, "stuck-row healer", siteId, lastInteraction);
 
 		// Verify row state
 		const row = db
@@ -662,7 +660,7 @@ describe("rescheduleHeartbeat outbox routing (R-LR11)", () => {
 			.get(taskId) as any;
 		expect(row.status).toBe("pending");
 		expect(row.next_run_at).toBeDefined();
-		expect(row.error).toBe(""); // Cleared on completion
+		expect(row.error).toBe("task failed previously");
 
 		// Verify change_log entry
 		const entries = getChangeLogEntries();
@@ -673,7 +671,7 @@ describe("rescheduleHeartbeat outbox routing (R-LR11)", () => {
 		const rowData = JSON.parse(entry.row_data as string);
 		expect(rowData.status).toBe("pending");
 		expect(rowData.next_run_at).toBeDefined();
-		expect(rowData.error).toBe("");
+		expect(rowData.error).toBe("task failed previously");
 	});
 
 	// AC11.1: Eviction recovery reschedule routes through outbox

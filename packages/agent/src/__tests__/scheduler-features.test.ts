@@ -8,7 +8,16 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	setSystemTime,
+} from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,14 +28,16 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	createDatabase,
+	findTaskById,
 	getDurableWork,
 	insertDurableWork,
 	recordTurn,
 	resetProcessingDurableWork,
 } from "@bound/core";
-import type { Task } from "@bound/shared";
+import type { ChangeLogEntry, Task } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { applyLWWReducer } from "@bound/sync";
 import { rescheduleCronTask, rescheduleHeartbeat, Scheduler } from "../scheduler";
 import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
@@ -129,6 +140,142 @@ describe("Scheduler features", () => {
 			},
 		});
 	}
+
+	const recurringSchedules = [
+		["heartbeat", { interval_ms: 1_800_000 }, "2026-01-01T00:30:00.000Z"],
+		["consolidation", { interval_ms: 14_400_000 }, "2026-01-01T04:00:00.000Z"],
+		["cron", { type: "cron", expression: "*/15 * * * *" }, "2026-01-01T00:15:00.000Z"],
+	] as const;
+	it.each([
+		...recurringSchedules.flatMap(([type, spec, nextRunAt]) =>
+			(["success", "soft error", "hard error"] as const).map(
+				(outcome) => [type, outcome, spec, nextRunAt] as const,
+			),
+		),
+		["deferred", "soft error", {}, "2026-01-01T00:01:11.000Z"] as const,
+		["deferred", "hard error", {}, "2026-01-01T00:01:11.000Z"] as const,
+	])(
+		"replicates the %s %s outcome and next schedule under a fixed clock",
+		async (type, outcome, spec, nextRunAt) => {
+			const taskId = randomUUID();
+			const startedAt = "2026-01-01T00:01:00.000Z";
+			const finishedAt = "2026-01-01T00:01:01.000Z";
+			const error = outcome === "success" ? "" : "test firing failed";
+			const previousFailures = type === "deferred" ? 1 : 2;
+			const result = {
+				messagesCreated: 1,
+				toolCallsMade: 0,
+				filesChanged: 0,
+				...(outcome === "soft error" ? { error } : {}),
+			};
+			using replica = createDatabase(":memory:");
+			applySchema(replica);
+			setSystemTime(new Date(startedAt));
+			try {
+				db.run(
+					`INSERT INTO tasks (id, type, status, trigger_spec, payload, next_run_at, created_at,
+					created_by, modified_at, consecutive_failures, error)
+				 VALUES (?, ?, 'pending', ?, 'Test scheduled task', ?, ?, 'system', ?, ?, 'stale error')`,
+					[taskId, type, JSON.stringify(spec), startedAt, startedAt, startedAt, previousFailures],
+				);
+				let taskAtIdle: Task | null = null;
+				eventBus.on("status:forward", ({ status }) => {
+					if (status === "idle") taskAtIdle = findTaskById(db, taskId);
+				});
+				const scheduler = new Scheduler(makeCtx(), () => ({
+					run: async () => {
+						// Seed the peer with the running row, then freeze time across all finish writes.
+						const running = findTaskById(db, taskId);
+						if (!running) throw new Error("Running task missing");
+						const columns = Object.keys(running);
+						replica.run(
+							`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+							Object.values(running),
+						);
+						setSystemTime(new Date(finishedAt));
+						if (outcome === "hard error") throw new Error(error);
+						return result;
+					},
+				}));
+				const { stop } = scheduler.start(10);
+				try {
+					await waitFor(() => taskAtIdle !== null);
+				} finally {
+					stop();
+				}
+
+				const changes = db
+					.query<ChangeLogEntry, [string, string]>(
+						`SELECT * FROM change_log WHERE table_name = 'tasks' AND row_id = ?
+				 AND json_extract(row_data, '$.modified_at') = ? ORDER BY hlc`,
+					)
+					.all(taskId, finishedAt);
+				for (const change of changes) applyLWWReducer(replica, change);
+
+				const scheduled = {
+					status: "pending",
+					next_run_at: nextRunAt,
+					last_run_at: outcome === "hard error" ? null : finishedAt,
+					run_count: outcome === "hard error" ? 0 : 1,
+					result: outcome === "hard error" ? null : JSON.stringify(result),
+					error,
+					consecutive_failures: outcome === "success" ? 0 : previousFailures + 1,
+					claimed_by: null,
+					claimed_at: null,
+					lease_id: null,
+				};
+				expect(findTaskById(replica, taskId)).toMatchObject(scheduled);
+				expect(findTaskById(db, taskId)).toMatchObject(scheduled);
+				expect(taskAtIdle).toMatchObject(scheduled);
+				expect(changes).toHaveLength(1);
+			} finally {
+				setSystemTime();
+			}
+		},
+	);
+
+	it.each(["soft error", "hard error"] as const)(
+		"does not persist or re-arm a heartbeat after losing its lease (%s)",
+		async (outcome) => {
+			const taskId = randomUUID();
+			const dueAt = new Date(Date.now() - 1_000).toISOString();
+			const peerNextRun = new Date(Date.now() + 60_000).toISOString();
+			db.run(
+				`INSERT INTO tasks (id, type, status, trigger_spec, payload, next_run_at, created_at,
+				 created_by, modified_at, consecutive_failures, error)
+				 VALUES (?, 'heartbeat', 'pending', '{"interval_ms":1800000}', 'Test', ?, ?, 'system', ?, 2, 'previous error')`,
+				[taskId, dueAt, dueAt, dueAt],
+			);
+			let idle = false;
+			eventBus.on("status:forward", ({ status }) => {
+				if (status === "idle") idle = true;
+			});
+			const { stop } = new Scheduler(makeCtx(), () => ({
+				run: async () => {
+					db.run(
+						`UPDATE tasks SET status = 'pending', next_run_at = ?, claimed_at = NULL,
+						 claimed_by = NULL, lease_id = NULL WHERE id = ?`,
+						[peerNextRun, taskId],
+					);
+					if (outcome === "hard error") throw new Error("stale failure");
+					return { messagesCreated: 0, toolCallsMade: 0, filesChanged: 0, error: "stale failure" };
+				},
+			})).start(10);
+			try {
+				await waitFor(() => idle);
+			} finally {
+				stop();
+			}
+			expect(findTaskById(db, taskId)).toMatchObject({
+				status: "pending",
+				next_run_at: peerNextRun,
+				lease_id: null,
+				consecutive_failures: 2,
+				run_count: 0,
+				error: "previous error",
+			});
+		},
+	);
 
 	// -----------------------------------------------------------------------
 	// Quiescence multiplier
@@ -856,28 +1003,13 @@ describe("Scheduler features", () => {
 			);
 		}
 
-		it("clears error field when context is 'completion'", () => {
+		it("preserves the previous error when healing a heartbeat", () => {
 			const taskId = randomUUID();
 			insertHeartbeatTask(taskId, "Unknown source site: abc123");
 
 			const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
 			const ctx = makeCtx();
-			rescheduleHeartbeat(ctx.db, task, ctx.logger, "completion", ctx.siteId, new Date());
-
-			const after = db.query("SELECT error FROM tasks WHERE id = ?").get(taskId) as {
-				error: string | null;
-			} | null;
-			expect(after?.error ?? "").toBe("");
-			db.run("DELETE FROM tasks WHERE id = ?", [taskId]);
-		});
-
-		it("preserves error field for non-completion contexts", () => {
-			const taskId = randomUUID();
-			insertHeartbeatTask(taskId, "Unknown source site: abc123");
-
-			const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
-			const ctx = makeCtx();
-			rescheduleHeartbeat(ctx.db, task, ctx.logger, "soft error", ctx.siteId, new Date());
+			rescheduleHeartbeat(ctx.db, task, ctx.logger, "stuck-row healer", ctx.siteId, new Date());
 
 			const after = db.query("SELECT error FROM tasks WHERE id = ?").get(taskId) as {
 				error: string | null;
@@ -1865,7 +1997,7 @@ describe("Scheduler features", () => {
 			} | null;
 		}
 
-		it("reschedules a cron task on completion when the lease is still held (CAS hits)", () => {
+		it("advances a duplicate cron firing when the lease is still held (CAS hits)", () => {
 			const pastTime = new Date(Date.now() - 60_000).toISOString();
 			const taskId = insertCronTask({
 				status: "running",
@@ -1877,15 +2009,14 @@ describe("Scheduler features", () => {
 			const ctx = makeCtx();
 			const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
 
-			rescheduleCronTask(db, task, ctx.logger, "completion", siteId, "lease-A");
+			rescheduleCronTask(db, task, ctx.logger, "already dispatched", siteId, "lease-A");
 
 			const row = readTask(taskId);
 			expect(row?.status).toBe("pending");
 			expect(row?.claimed_by).toBeNull();
 			expect(row?.claimed_at).toBeNull();
 			expect(row?.lease_id).toBeNull();
-			// completion clears the stale error so it doesn't persist into the next run
-			expect(row?.error).toBe("");
+			expect(row?.error).toBe("stale error from a prior run");
 			expect(new Date(row?.next_run_at ?? "").getTime()).toBeGreaterThan(Date.now());
 
 			db.run("DELETE FROM tasks WHERE id = ?", [taskId]);
@@ -1911,7 +2042,7 @@ describe("Scheduler features", () => {
 			);
 
 			// Our stale-lease reschedule must NOT clobber the peer's claim.
-			rescheduleCronTask(db, task, ctx.logger, "completion", siteId, "lease-A");
+			rescheduleCronTask(db, task, ctx.logger, "already dispatched", siteId, "lease-A");
 
 			const row = readTask(taskId);
 			expect(row?.lease_id).toBe("lease-B");
@@ -1935,7 +2066,7 @@ describe("Scheduler features", () => {
 			const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
 
 			// We still believe we hold lease-A; the CAS must miss against a null lease.
-			rescheduleCronTask(db, task, ctx.logger, "completion", siteId, "lease-A");
+			rescheduleCronTask(db, task, ctx.logger, "already dispatched", siteId, "lease-A");
 
 			const row = readTask(taskId);
 			expect(row?.lease_id).toBeNull();

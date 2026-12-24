@@ -16,16 +16,27 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	setSystemTime,
+} from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, findTaskById } from "@bound/core";
+import type { ChangeLogEntry } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { applyLWWReducer } from "@bound/sync";
 import { Scheduler } from "../scheduler";
 import {
 	computeFiringKey,
@@ -306,46 +317,73 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 	// firing and its wakeup triplet + quiescence note replicated to the spoke;
 	// the spoke then claimed the same pending row (same next_run_at) and its
 	// second insert of the deterministic ids threw UNIQUE constraint failed.
-	it("releases a heartbeat firing whose peer triplet and quiescence note already replicated", async () => {
+	it("replicates the next schedule when releasing an already-dispatched heartbeat", async () => {
 		const taskId = randomUUID();
 		const threadId = randomUUID();
-		const nextRunAt = new Date(Date.now() - 60_000).toISOString();
-		insertThread(threadId);
-		insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt });
-		seedWakeupTriplet(taskId, nextRunAt, threadId);
-		insertMessage(
-			deriveFiringArtifactId(computeFiringKey(taskId, nextRunAt) as string, "quiescence"),
-			threadId,
-			"developer",
-			"peer quiescence note",
-		);
-
-		const configs: AgentLoopConfig[] = [];
-		const scheduler = new Scheduler(makeCtx(), recordingFactory(configs));
-		const { stop } = scheduler.start(10);
-		(scheduler as unknown as { lastUserInteractionAt: Date }).lastUserInteractionAt = new Date(
-			Date.now() - 2 * 3_600_000,
-		);
+		const startedAt = "2026-01-01T00:01:00.000Z";
+		const releasedAt = "2026-01-01T00:01:01.000Z";
+		const expectedNextRunAt = "2026-01-01T00:30:00.000Z";
+		using replica = createDatabase(":memory:");
+		applySchema(replica);
+		setSystemTime(new Date(startedAt));
 		try {
-			await waitFor(
-				() => {
-					const t = taskRow(taskId);
-					return t.status === "pending" && t.next_run_at !== nextRunAt;
-				},
-				{ timeoutMs: 5000, message: "heartbeat firing was not released and advanced" },
+			insertThread(threadId);
+			insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt: startedAt });
+			seedWakeupTriplet(taskId, startedAt, threadId);
+			insertMessage(
+				deriveFiringArtifactId(computeFiringKey(taskId, startedAt) as string, "quiescence"),
+				threadId,
+				"developer",
+				"peer quiescence note",
 			);
-			await sleep(100);
-		} finally {
-			stop();
-		}
 
-		const task = taskRow(taskId);
-		expect(task.consecutive_failures).toBe(0);
-		expect(task.error ?? "").not.toContain("UNIQUE");
-		expect(task.lease_id).toBeNull();
-		expect(configs).toHaveLength(0);
-		expect(count("SELECT COUNT(*) AS c FROM messages WHERE role = 'alert'")).toBe(0);
-		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(4);
+			const configs: AgentLoopConfig[] = [];
+			const ctx = makeCtx();
+			ctx.logger.info = (message) => {
+				if (!message.includes("Firing already dispatched elsewhere")) return;
+				const running = findTaskById(db, taskId);
+				if (!running) throw new Error("Running task missing");
+				const columns = Object.keys(running);
+				replica.run(
+					`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+					Object.values(running),
+				);
+				setSystemTime(new Date(releasedAt));
+			};
+			const { stop } = new Scheduler(ctx, recordingFactory(configs)).start(10);
+			try {
+				await waitFor(
+					() => taskRow(taskId).status === "pending" && findTaskById(replica, taskId) !== null,
+				);
+			} finally {
+				stop();
+			}
+
+			const changes = db
+				.query<ChangeLogEntry, [string, string]>(
+					`SELECT * FROM change_log WHERE table_name = 'tasks' AND row_id = ?
+				 AND json_extract(row_data, '$.modified_at') = ? ORDER BY hlc`,
+				)
+				.all(taskId, releasedAt);
+			for (const change of changes) applyLWWReducer(replica, change);
+			const scheduled = {
+				status: "pending",
+				next_run_at: expectedNextRunAt,
+				claimed_by: null,
+				lease_id: null,
+				consecutive_failures: 0,
+				run_count: 0,
+				error: null,
+			};
+			expect(findTaskById(replica, taskId)).toMatchObject(scheduled);
+			expect(taskRow(taskId)).toMatchObject(scheduled);
+			expect(changes).toHaveLength(1);
+			expect(configs).toHaveLength(0);
+			expect(count("SELECT COUNT(*) AS c FROM messages WHERE role = 'alert'")).toBe(0);
+			expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(4);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	// A firing whose tool_call / tool_result rows exist without the wakeup row
