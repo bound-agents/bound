@@ -51,13 +51,40 @@ and one `SHA256SUMS` file. Binaries are named `<binary>-<target>`:
 
 There is no Intel macOS or Windows arm64 build.
 
-Verify downloads against `SHA256SUMS` from the directory that holds them;
+### Verify a download
+
+Before running a downloaded binary, verify its GitHub artifact attestation. Install the
+[GitHub CLI](https://cli.github.com/) and authenticate with `gh auth login`. From the download
+directory, run the following commands. Replace `bound-linux-amd64` with the filename of each
+binary downloaded, including any Windows helpers:
+
+```bash
+gh attestation verify bound-linux-amd64 --repo bound-agents/bound --signer-workflow bound-agents/bound/.github/workflows/release.yml --deny-self-hosted-runners
+gh attestation verify SHA256SUMS --repo bound-agents/bound --signer-workflow bound-agents/bound/.github/workflows/release.yml --deny-self-hosted-runners
+```
+
+To verify the exact release commit as well, add `--source-digest` with the full commit SHA for
+the release tag from a trusted source. Use the commit SHA rather than the tag ref: a release
+can be built from a branch before its tag exists. Stop if verification fails. A release
+published without attestations cannot be authenticated this way.
+
+Passing attestation verification does not prove that the build passed the CI gate or came
+from `main`.
+
+Verify the downloads against the authenticated `SHA256SUMS` from the same directory;
 `--ignore-missing` skips assets that were not downloaded:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing         # Linux
 shasum -a 256 -c SHA256SUMS --ignore-missing     # macOS
 ```
+
+On Windows, run `Get-FileHash -Algorithm SHA256 .\bound-windows-x64.exe` and compare its hash
+with the entry for that filename in `SHA256SUMS`. Repeat for each downloaded binary.
+
+The install scripts and `bound service upgrade` check `SHA256SUMS` for official downloads.
+They do not verify GitHub attestations. To require publisher verification, verify downloads
+before a manual install or an [upgrade from a local build](/bound/operations/run-as-service/#upgrade-from-a-local-build).
 
 The macOS binaries are ad-hoc signed but not notarized. Remove the download quarantine
 attribute before the first run, for example `xattr -d com.apple.quarantine bound-darwin-arm64`.

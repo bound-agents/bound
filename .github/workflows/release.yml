@@ -28,10 +28,7 @@ concurrency:
   group: release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  packages: write
-  actions: read
+permissions: {}
 
 jobs:
   # Resolve tag/version/sha once so every later job agrees on them. Under
@@ -40,12 +37,15 @@ jobs:
   prepare:
     name: Prepare release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve release version
         id: resolve
@@ -122,6 +122,9 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     defaults:
       run:
         shell: bash
@@ -148,15 +151,15 @@ jobs:
             runner: windows-2022
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('bun.lock') }}
@@ -305,12 +308,12 @@ jobs:
           cp dist/tree-sitter-native-probe binaries/${{ matrix.arch }}/
 
       # Build and push per-platform Docker image (native, no QEMU)
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         if: runner.os == 'Linux'
 
       - name: Log in to GHCR
         if: runner.os == 'Linux'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -319,13 +322,13 @@ jobs:
       - name: Docker metadata
         if: runner.os == 'Linux'
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
 
       - name: Build and push platform image
         if: runner.os == 'Linux'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -358,7 +361,7 @@ jobs:
           fi
 
       - name: Upload release binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-${{ matrix.target }}
           path: dist/*-${{ matrix.target }}*
@@ -369,9 +372,12 @@ jobs:
     name: Docker Manifest
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # docker/metadata-action reads the commit date on dispatch.
+      packages: write
     steps:
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -379,7 +385,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -387,7 +393,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
             type=raw,value=latest
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Create and push multi-arch manifests
         run: |
@@ -403,15 +409,19 @@ jobs:
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
 
-  # Checksum every binary, then create the release (and, on dispatch, the tag).
+  # Checksum and attest every release asset, then create the release (and, on dispatch, the tag).
   # Wait for docker-manifest so the GHCR multi-arch tag exists before auto-rollout
   # sees the published GitHub release.
   release:
     name: Release
     needs: [prepare, build, docker-manifest]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: binaries-*
           merge-multiple: true
@@ -441,8 +451,14 @@ jobs:
           sha256sum -- * > SHA256SUMS
           sha256sum -c SHA256SUMS
 
+      # Match the publish glob so SHA256SUMS is itself an attestation subject.
+      - name: Attest release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.sha }}

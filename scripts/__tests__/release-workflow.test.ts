@@ -16,6 +16,7 @@ interface Job {
 	needs?: string | string[];
 	"runs-on"?: string;
 	outputs?: Record<string, string>;
+	permissions?: Record<string, string>;
 	strategy?: { "fail-fast"?: boolean; matrix?: { include?: Array<Record<string, string>> } };
 	steps: Step[];
 }
@@ -71,9 +72,19 @@ describe("release workflow contract", () => {
 		expect(force?.required).toBe(false);
 	});
 
-	test("grants actions: read so prepare can query CI runs", () => {
-		expect(workflow.permissions?.actions).toBe("read");
-		expect(workflow.permissions?.contents).toBe("write");
+	test("limits each release job to its own token permissions", () => {
+		expect(workflow.permissions).toEqual({});
+		expect(prepare.permissions).toEqual({ contents: "read", actions: "read" });
+		expect(build.permissions).toEqual({ contents: "read", packages: "write" });
+		expect(workflow.jobs["docker-manifest"].permissions).toEqual({
+			contents: "read",
+			packages: "write",
+		});
+		expect(release.permissions).toEqual({
+			contents: "write",
+			"id-token": "write",
+			attestations: "write",
+		});
 	});
 
 	test("prepare requires a successful CI run on the release SHA before any build", () => {
@@ -227,10 +238,27 @@ describe("release workflow contract", () => {
 			/-ne 14[\s\S]*sha256sum -- \* > SHA256SUMS[\s\S]*sha256sum -c SHA256SUMS/,
 		);
 		const gh = step(release, "Create GitHub release");
-		expect(gh.uses).toBe("softprops/action-gh-release@v2");
+		expect(gh.uses).toMatch(/^softprops\/action-gh-release@[a-f0-9]{40}$/);
 		expect(gh.with?.tag_name).toBe("${{ needs.prepare.outputs.tag }}");
 		expect(gh.with?.target_commitish).toBe("${{ needs.prepare.outputs.sha }}");
 		expect(gh.with?.files).toBe("dist/*");
+	});
+
+	test("attests the exact release file set after checksums and before publishing", () => {
+		const attest = step(release, "Attest release assets");
+		const publish = step(release, "Create GitHub release");
+		expect(attest.uses).toMatch(/^actions\/attest@[a-f0-9]{40}$/);
+		expect(attest.with?.["subject-path"]).toBe("dist/*");
+		expect(attest.with?.["subject-path"]).toBe(publish.with?.files);
+		const names = release.steps.map((s) => s.name);
+		expect(names.indexOf(attest.name)).toBeGreaterThan(
+			names.indexOf("Verify artifacts and write SHA256SUMS"),
+		);
+		expect(names.indexOf(attest.name)).toBeLessThan(names.indexOf(publish.name));
+		expect(attest.if).toBeUndefined();
+		expect(publish.if).toBeUndefined();
+		expect(attest).not.toHaveProperty("continue-on-error");
+		expect(publish).not.toHaveProperty("continue-on-error");
 	});
 });
 
