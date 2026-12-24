@@ -2,6 +2,7 @@ import { hasTruncationMarker, syntaxTransformer } from "@bound/shared/syntax";
 import DOMPurify from "dompurify";
 import { Marked, type Tokens } from "marked";
 import { markedHighlight } from "marked-highlight";
+import { prepareMarkdownImages } from "./remote-image";
 import { getHighlighter, normalizeLang, SYNTAX_THEME } from "./syntax-highlighter";
 
 type Sanitizer = (html: string) => string;
@@ -13,6 +14,20 @@ const DOMPURIFY_CONFIG = {
 	ADD_ATTR: ["style"],
 	ADD_TAGS: ["details", "summary"],
 };
+
+const MARKDOWN_CONFIG = {
+	...DOMPURIFY_CONFIG,
+	FORBID_TAGS: ["noscript", "style", "form", "button", "select", "textarea"],
+	ADD_FORBID_CONTENTS: ["noscript", "style"],
+	FORBID_ATTR: ["data-bound-remote-image", "form", "formaction"],
+};
+
+const MARKDOWN_FRAGMENT_CONFIG = { ...MARKDOWN_CONFIG, RETURN_DOM_FRAGMENT: true } as const;
+
+type MarkdownSanitizer = (
+	html: string,
+	config: typeof MARKDOWN_FRAGMENT_CONFIG,
+) => string | DocumentFragment;
 
 // Default sanitizer uses DOMPurify directly — works in the browser where
 // window/document are available. Tests can inject a custom sanitizer.
@@ -122,23 +137,37 @@ export function splitOnThinkingBlocks(content: string): Segment[] {
 	return segments;
 }
 
-/**
- * Make every link in sanitized message HTML open in a new tab (#591), same-origin
- * and external alike, so following a link never navigates the chat away.
- * DOMPurify strips `target`, so this runs on its output. Parsing into an inert
- * `<template>` executes nothing. Without a DOM (unit tests with a passthrough
- * sanitizer) the HTML is returned unchanged.
- */
-export function openLinksInNewTab(
-	html: string,
-	doc: Document | undefined = globalThis.document,
-): string {
-	if (!doc || !html.includes("<a")) return html;
+function sanitizeMarkdown(html: string, sanitize?: MarkdownSanitizer, doc?: Document): string {
+	const sanitized = sanitize
+		? sanitize(html, MARKDOWN_FRAGMENT_CONFIG)
+		: DOMPurify.sanitize(html, MARKDOWN_FRAGMENT_CONFIG);
+	if (!doc) {
+		if (typeof sanitized === "string") return sanitized;
+		doc = sanitized.ownerDocument;
+	}
 	const template = doc.createElement("template");
-	template.innerHTML = html;
-	const anchors = template.content.querySelectorAll("a[href]");
-	if (anchors.length === 0) return html;
-	for (const anchor of anchors) {
+	// Move the inert fragment intact for image preparation. Only test overrides
+	// can return a string; Svelte receives the serialization after preparation.
+	if (typeof sanitized === "string") template.innerHTML = sanitized;
+	else template.content.append(sanitized);
+	for (const input of template.content.querySelectorAll("input")) {
+		if (
+			input.parentElement?.localName !== "li" ||
+			input.getAttribute("type")?.toLowerCase() !== "checkbox" ||
+			!input.hasAttribute("disabled")
+		) {
+			input.remove();
+			continue;
+		}
+		// Rebuild the inert checkbox; never retain attributes from raw HTML.
+		const checkbox = doc.createElement("input");
+		checkbox.type = "checkbox";
+		checkbox.disabled = true;
+		checkbox.toggleAttribute("checked", input.hasAttribute("checked"));
+		input.replaceWith(checkbox);
+	}
+	prepareMarkdownImages(template.content, doc);
+	for (const anchor of template.content.querySelectorAll("a[href]")) {
 		anchor.setAttribute("target", "_blank");
 		anchor.setAttribute("rel", "noopener noreferrer");
 	}
@@ -156,14 +185,12 @@ export function openLinksInNewTab(
  * - Every link opens in a new tab (`target="_blank" rel="noopener noreferrer"`).
  *
  * @param content  Raw message string (may contain markdown and thinking blocks).
- * @param sanitize Optional sanitizer override. Defaults to DOMPurify (browser).
- *   Pass a custom sanitizer when calling from test environments where DOMPurify
- *   requires an explicit DOM window.
- * @param doc Document used to rewrite links. Defaults to the global document.
+ * @param sanitize Optional test sanitizer. Browser rendering uses a DOMPurify fragment.
+ * @param doc Document used to prepare image and link nodes. Defaults to the global document.
  */
 export async function renderMarkdown(
 	content: string,
-	sanitize: Sanitizer = browserSanitize,
+	sanitize?: MarkdownSanitizer,
 	doc: Document | undefined = globalThis.document,
 ): Promise<string> {
 	const segments = splitOnThinkingBlocks(content);
@@ -181,5 +208,5 @@ export async function renderMarkdown(
 		}),
 	);
 
-	return openLinksInNewTab(sanitize(htmlParts.join("")), doc);
+	return sanitizeMarkdown(htmlParts.join(""), sanitize, doc);
 }

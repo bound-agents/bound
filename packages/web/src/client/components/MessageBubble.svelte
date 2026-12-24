@@ -276,7 +276,9 @@
 		</div>
 		{#if notification.body}
 			{#if notificationHtml}
-				<div class="content notification-body md-content">{@html notificationHtml}</div>
+				<div class="content notification-body md-content" use:enhanceMarkdown={notificationHtml}>
+					{@html notificationHtml}
+				</div>
 			{:else}
 				<div class="content notification-body">{notification.body}</div>
 			{/if}

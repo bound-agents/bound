@@ -1,8 +1,7 @@
 <script lang="ts">
 	// Renders one UI-bearing MCP tool call as an inline app. On mount it reads the
 	// app's `ui://` resource, builds an AppBridge wired to the in-page MCP SDK
-	// client, and mounts the app into a single opaque-origin srcdoc iframe (the
-	// single-origin sandbox model documented in mcp-app-frame.ts).
+	// client, and mounts it in an opaque-origin iframe with its own CSP.
 	// All DOM/iframe wiring is exercised by typecheck + manual smoke — bun:test has
 	// no DOM env in the web package.
 
@@ -335,14 +334,13 @@
 		</div>
 	{/if}
 
-	<!-- Opaque-origin sandbox: no allow-same-origin. srcdoc + sandbox/allow attrs
-	     are set imperatively in mountApp so they apply before the app loads. -->
+	<!-- mountApp applies sandbox/allow before navigating this opaque-origin iframe. -->
 	<iframe
 		bind:this={iframeEl}
 		class="app-frame"
 		class:hidden={status === "error"}
 		title={`MCP App: ${instance.boundName}`}
-		sandbox="allow-scripts allow-forms"
+		sandbox="allow-scripts"
 	></iframe>
 </div>
 

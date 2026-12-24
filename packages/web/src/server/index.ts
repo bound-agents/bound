@@ -10,8 +10,10 @@ import type {
 } from "@bound/sync";
 import { serveStatic } from "@hono/bun";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { decodeAssetContent } from "./embedded-assets-codec";
 import { apiTracingMiddleware, trackApiRouteHandlers } from "./lib/api-tracing";
+import { MERMAID_CSP, mcpAppCsp, SPA_CSP } from "./lib/browser-security";
 import { hasAllowedHostHeader } from "./lib/loopback";
 import { CROSS_ORIGIN_REJECTED, checkBrowserOrigin } from "./lib/origin-guard";
 import { type ModelsConfig, mountRoutes, type RoutesConfig, registerRoutes } from "./routes/index";
@@ -41,6 +43,8 @@ export type { ModelsConfig };
 export type WebAppConfig = RoutesConfig & {
 	/** Runs before every route, including routes registered here. */
 	onRequest?: (method: string, path: string) => void;
+	/** Serve a filesystem build from this root instead of the default SPA assets. */
+	staticRoot?: string;
 };
 
 export interface SyncAppConfig {
@@ -144,7 +148,40 @@ export async function createWebApp(
 	// factory built in registerRoutes 404s in the browser unless mounted there.
 	app.route("/", mountRoutes(routes));
 
-	const assets = await loadEmbeddedAssets();
+	// A navigated document does not inherit the SPA's CSP (unlike srcdoc/blob).
+	// The browser posts already-read MCP resource HTML; this route does not fetch
+	// or persist anything. The response sandbox also applies on direct navigation.
+	app.post("/mcp-app-frame", bodyLimit({ maxSize: 16 * 1024 * 1024 }), async (c) => {
+		if (!c.req.header("content-type")?.startsWith("application/x-www-form-urlencoded")) {
+			return c.text("Expected an App frame form", 415);
+		}
+		const form = await c.req.parseBody();
+		if (typeof form.html !== "string") return c.text("Missing App HTML", 400);
+		let csp: unknown;
+		try {
+			if (typeof form.csp === "string") csp = JSON.parse(form.csp);
+		} catch {
+			return c.text("Invalid App CSP metadata", 400);
+		}
+		return c.html(form.html, 200, {
+			"Content-Security-Policy": mcpAppCsp(csp),
+			"X-Frame-Options": "SAMEORIGIN",
+			"X-Content-Type-Options": "nosniff",
+			"Cache-Control": "no-store",
+			"Referrer-Policy": "no-referrer",
+		});
+	});
+
+	// Limit the SPA policy to HTML delivered by either static asset backend.
+	app.use("/*", async (c, next) => {
+		await next();
+		if (c.res.headers.get("content-type")?.split(";", 1)[0] !== "text/html") return;
+		const renderer = c.req.path === "/mermaid-renderer.html";
+		c.header("Content-Security-Policy", renderer ? MERMAID_CSP : SPA_CSP);
+		c.header("X-Frame-Options", renderer ? "SAMEORIGIN" : "DENY");
+	});
+
+	const assets = config.staticRoot === undefined ? await loadEmbeddedAssets() : new Map();
 	if (assets.size > 0) {
 		for (const [path, asset] of assets) {
 			app.get(path, () => {
@@ -161,7 +198,7 @@ export async function createWebApp(
 			});
 		});
 	} else {
-		app.use("/*", serveStatic({ root: "./dist/client" }));
+		app.use("/*", serveStatic({ root: config.staticRoot ?? "./dist/client" }));
 	}
 
 	return app;

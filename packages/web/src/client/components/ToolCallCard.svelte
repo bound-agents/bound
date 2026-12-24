@@ -16,6 +16,7 @@
 	import { renderMarkdown } from "../lib/markdown";
 	import { enhanceMarkdown } from "../lib/md-enhance";
 	import { groupMedia, type VisualMediaItem } from "../lib/media-gallery";
+	import { remoteImageUrl } from "../lib/remote-image";
 	import { extractScheduledTaskRefs } from "../lib/scheduled-task-cards";
 	import { parseToolCallContent } from "../lib/tool-call-content";
 	import { previewToolInput } from "../lib/tool-input-format";
@@ -482,7 +483,12 @@
 														<!-- svelte-ignore a11y_media_has_caption -->
 														<video src={item.src} preload="metadata" muted></video>
 													{:else}
-														<img src={item.src} alt={item.alt} loading="lazy" />
+														{@const remote = remoteImageUrl(item.src, document)}
+														{#if remote}
+															<span>Image from {remote.hostname}</span>
+														{:else}
+															<img src={item.src} alt={item.alt} loading="lazy" />
+														{/if}
 													{/if}
 												{/each}
 											</span>

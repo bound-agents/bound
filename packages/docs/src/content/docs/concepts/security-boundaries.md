@@ -43,6 +43,14 @@ The web server defaults to loopback. Exposing it beyond the local machine also e
 surfaces that were designed around that trust boundary. Put an access-controlled proxy or
 an equivalent network boundary in front of a remotely reachable deployment.
 
+Other sites cannot embed the web UI. Messages and diagrams show the host name in place of a remote
+image. Select **Load image from** to request it from your browser without sending the page URL as a
+referrer. Local message attachments still display automatically.
+
+MCP Apps run in isolated frames. Packaged app code can run without network access. An app that
+needs external assets, connections, or nested frames must declare their origins. Bound does not
+allow apps to submit forms or run plugins.
+
 Webhook traffic enters through an HTTP listener. Signed formats validate the sender using
 the configured secret. The unsigned format performs no signature validation and is disabled
 unless an operator explicitly allows unauthenticated webhooks across the cluster. Keep such

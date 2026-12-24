@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { beforeEach, describe, expect, it } from "bun:test";
 import { JSDOM } from "jsdom";
+import type { MermaidLoader } from "../mermaid";
 
 // mermaid.ts turns `<pre class="mermaid">` carriers into rendered SVG via a
 // dynamically-imported mermaid module. We stub that module so the action's
@@ -20,18 +21,16 @@ const renderState: {
 	initializeThrows: false,
 };
 
-mock.module("mermaid", () => ({
-	default: {
-		initialize(config: unknown) {
-			if (renderState.initializeThrows) throw new Error("init boom");
-			renderState.initializeCalls.push(config);
-		},
-		async render(id: string, source: string) {
-			renderState.renderCalls.push({ id, source });
-			return renderState.render(id, source);
-		},
+const load: MermaidLoader = async () => ({
+	initialize(config: unknown) {
+		if (renderState.initializeThrows) throw new Error("init boom");
+		renderState.initializeCalls.push(config);
 	},
-}));
+	async render(id: string, source: string) {
+		renderState.renderCalls.push({ id, source });
+		return renderState.render(id, source);
+	},
+});
 
 // A single local JSDOM document, never installed on globalThis — mutating the
 // global window/document here would leak into later Svelte component tests in
@@ -63,9 +62,7 @@ describe("renderDiagrams", () => {
 	it("renders a carrier to SVG and marks it processed and rendered", async () => {
 		const { renderDiagrams } = await import("../mermaid");
 		const node = container("graph TD; A-->B");
-		void renderDiagrams(node);
-		// Let the async renderDiagrams microtask chain settle.
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
 		expect(block.getAttribute("data-processed")).toBe("true");
@@ -78,21 +75,18 @@ describe("renderDiagrams", () => {
 	it("does not re-render an already-processed block on update", async () => {
 		const { renderDiagrams } = await import("../mermaid");
 		const node = container("graph TD; A-->B");
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 		expect(renderState.renderCalls).toHaveLength(1);
 
 		// A second update with the same (now-processed) carrier renders nothing new.
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 		expect(renderState.renderCalls).toHaveLength(1);
 	});
 
 	it("skips carriers whose source is blank but still marks them processed", async () => {
 		const { renderDiagrams } = await import("../mermaid");
 		const node = container("   ");
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
 		expect(block.getAttribute("data-processed")).toBe("true");
@@ -105,8 +99,7 @@ describe("renderDiagrams", () => {
 		};
 		const { renderDiagrams } = await import("../mermaid");
 		const node = container("not a diagram");
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 
 		const block = node.querySelector("pre.mermaid") as HTMLElement;
 		expect(block.classList.contains("mermaid-error")).toBe(true);
@@ -128,8 +121,7 @@ describe("renderDiagrams", () => {
 		});
 		const { renderDiagrams } = await import("../mermaid");
 		const node = container("graph TD; A-->B");
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 
 		const diagram = node.querySelector(".mermaid-diagram") as HTMLElement;
 		const html = diagram.innerHTML;
@@ -143,11 +135,50 @@ describe("renderDiagrams", () => {
 		expect(html).toContain("html label");
 	});
 
+	it("filters SVG and HTML-label resources without losing theme styles or fragment references", async () => {
+		const { window } = new JSDOM("<!doctype html><pre class='mermaid'>diagram</pre>", {
+			url: "https://bound.test/",
+			runScripts: "dangerously",
+		});
+		try {
+			const { renderDiagrams } = await import("../mermaid");
+			const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+				<style>@import "https://images.test/theme.css"; .node { fill: red; marker-end: url(#arrow); background: url(https://images.test/bg.png); }</style>
+				<defs><marker id="arrow"/><filter id="filter"><feImage href="https://images.test/filter.png"/></filter></defs>
+				<path marker-end="url(#arrow)" fill="url(https://images.test/paint.svg#color)" style="stroke: blue; filter: url(#filter); background: url(https://images.test/style.png)"/>
+				<image href="https://images.test/node.png"/><image xlink:href="https://images.test/other.png"/>
+				<foreignObject><div>Label<img src="https://images.test/label.png"/><form><button>Control</button></form></div></foreignObject>
+			</svg>`;
+			await renderDiagrams(window.document.body, async () => ({
+				initialize() {},
+				async render() {
+					return { svg };
+				},
+			}));
+			const diagram = window.document.querySelector(".mermaid-diagram");
+			const rendered = diagram?.querySelector("svg");
+			if (!diagram || !rendered) throw new Error("Missing rendered SVG");
+			expect(rendered.outerHTML).not.toContain("images.test");
+			expect(rendered.querySelector("form, button, image, feImage, img")).toBeNull();
+			const buttons = diagram.querySelectorAll("button");
+			expect(buttons).toHaveLength(3);
+			expect(buttons[0].textContent).toBe("Load image from images.test");
+			buttons[0].click();
+			expect(diagram.querySelector("img")?.src).toBe("https://images.test/node.png");
+			expect(diagram.querySelector("foreignObject")?.textContent).toContain("Label");
+			expect(diagram.querySelector("style")?.textContent).toContain("fill: red");
+			expect(diagram.querySelector("style")?.textContent).toMatch(/url\("?#arrow"?\)/);
+			expect(diagram.querySelector("path")?.getAttribute("marker-end")).toBe("url(#arrow)");
+			expect(diagram.querySelector("path")?.getAttribute("style")).toMatch(/url\("?#filter"?\)/);
+		} finally {
+			window.close();
+		}
+	});
+
 	it("is a no-op when there are no unprocessed carriers", async () => {
 		const { renderDiagrams } = await import("../mermaid");
 		const node = localDoc.createElement("div") as unknown as HTMLElement;
-		void renderDiagrams(node);
-		await new Promise((r) => setTimeout(r, 0));
+		await renderDiagrams(node, load);
 		expect(renderState.renderCalls).toHaveLength(0);
 	});
 });

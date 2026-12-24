@@ -11,9 +11,8 @@
  *   streams into the frame while the model writes it; the tool result carries
  *   no HTML back to the model.
  *
- * The widget resource declares a CSP that admits exactly the four CDN origins
- * in {@link VISUALIZER_CDN_ORIGINS}; the web UI's frame builder turns that into
- * the frame's `<meta http-equiv="Content-Security-Policy">`.
+ * The widget resource declares the four CDN origins in {@link VISUALIZER_CDN_ORIGINS}.
+ * Bound's web server uses that metadata to build the frame's CSP response header.
  */
 
 import {

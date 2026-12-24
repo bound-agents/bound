@@ -1,8 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
 import type { Hono } from "hono";
 import { createWebApp } from "../index";
 
@@ -21,6 +25,109 @@ describe("API Security", () => {
 		applyMetricsSchema(db);
 		eventBus = new TypedEventEmitter();
 		app = await createWebApp(db, eventBus, { operatorUserId: "test-operator" });
+	});
+
+	afterEach(() => db.close());
+
+	it("serves GET / with an enforced CSP and anti-framing header", async () => {
+		const root = await mkdtemp(join(tmpdir(), "bound-web-security-"));
+		try {
+			const html = '<!doctype html><div id="app"></div>';
+			await Bun.write(join(root, "index.html"), html);
+			const web = await createWebApp(db, eventBus, {
+				operatorUserId: "test-operator",
+				staticRoot: root,
+			});
+			const res = await web.request("http://localhost/");
+			expect(res.status).toBe(200);
+			expect(await res.text()).toBe(html);
+			expect(res.headers.get("x-frame-options")).toBe("DENY");
+			const directives = res.headers.get("content-security-policy")?.split("; ");
+			expect(directives).toContain("default-src 'none'");
+			expect(directives).toContain("frame-ancestors 'none'");
+			expect(directives).toContain("script-src 'self' 'wasm-unsafe-eval'");
+		} finally {
+			await cleanupTmpDir(root);
+		}
+	});
+
+	it("gives the Mermaid measurement document a separate no-network policy", async () => {
+		const root = await mkdtemp(join(tmpdir(), "bound-web-mermaid-"));
+		try {
+			await Bun.write(join(root, "mermaid-renderer.html"), "<!doctype html>");
+			const web = await createWebApp(db, eventBus, {
+				operatorUserId: "test-operator",
+				staticRoot: root,
+			});
+			const res = await web.request("http://localhost/mermaid-renderer.html");
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+			expect(res.headers.get("content-security-policy")?.split("; ")).toEqual([
+				"default-src 'none'",
+				"script-src 'self'",
+				"style-src 'unsafe-inline'",
+				"img-src data:",
+				"frame-ancestors 'self'",
+				"base-uri 'none'",
+				"form-action 'none'",
+			]);
+		} finally {
+			await cleanupTmpDir(root);
+		}
+	});
+
+	it("serves MCP App documents with a separate, sandboxed default policy", async () => {
+		const res = await app.request("http://localhost/mcp-app-frame", {
+			method: "POST",
+			body: new URLSearchParams({ html: "<script>/* app */</script>" }),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toContain("text/html");
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+		expect(res.headers.get("content-security-policy")).toContain("sandbox allow-scripts;");
+		expect(res.headers.get("content-security-policy")).toContain("connect-src 'none'");
+		expect(await res.text()).toContain("/* app */");
+	});
+
+	it("maps only validated App origins to their corresponding directives", async () => {
+		const res = await app.request("http://localhost/mcp-app-frame", {
+			method: "POST",
+			body: new URLSearchParams({
+				html: "<p>app</p>",
+				csp: JSON.stringify({
+					connectDomains: [
+						"wss://api.test",
+						"https:",
+						"*",
+						"https://api.test; script-src *",
+						"https://api.test,https://other.test",
+						"https://api.test/path",
+						"https://api.test\t*",
+					],
+					resourceDomains: ["https://*.cdn.test", "https://cdn.test:8443", "wss://no.test"],
+					frameDomains: "https://not-an-array.test",
+					baseUriDomains: ["https://base.test/"],
+				}),
+			}),
+		});
+		const directives = res.headers.get("content-security-policy")?.split("; ");
+		expect(directives).toContain("connect-src wss://api.test");
+		expect(directives).toContain(
+			"script-src 'unsafe-inline' https://*.cdn.test https://cdn.test:8443",
+		);
+		expect(directives).toContain("frame-src 'none'");
+		expect(directives).toContain("base-uri https://base.test");
+		expect(directives).toContain("frame-ancestors 'self'");
+	});
+
+	it("does not accept cross-origin App frame submissions", async () => {
+		const res = await app.request("http://localhost/mcp-app-frame", {
+			method: "POST",
+			headers: { Origin: "https://other.test" },
+			body: new URLSearchParams({ html: "<p>app</p>" }),
+		});
+		expect(res.status).toBe(403);
 	});
 
 	async function createThread(): Promise<string> {

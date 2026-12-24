@@ -7,10 +7,10 @@ test.describe.configure({ mode: skipE2E ? "skip" : "default" });
 
 /**
  * Browser test for the built-in document viewer MCP App (#553). The page plays
- * the MCP Apps host: it mounts the viewer HTML in the same opaque-origin
- * sandboxed srcdoc iframe the web UI uses, answers `ui/initialize`, delivers
- * `ui/notifications/tool-input` + `tool-result`, and serves the viewer's
- * `tools/call read_document_page` requests from a 1200-line fixture.
+ * the MCP Apps host in isolation: it mounts the viewer in an opaque-origin
+ * sandboxed srcdoc iframe, handles `ui/initialize` and tool notifications, and
+ * serves page requests from a 1200-line fixture. The SPA integration test below
+ * exercises the production frame navigation and response policy.
  */
 
 const LINE_COUNT = 1200;
@@ -347,7 +347,13 @@ test.describe("Document viewer in the web UI (#586)", () => {
 	test("a later show_document for the same path retargets the open viewer in place", async ({
 		page,
 	}) => {
+		const violations: string[] = [];
+		page.on("console", (msg) => {
+			if (/violates the following Content Security Policy/i.test(msg.text()))
+				violations.push(msg.text());
+		});
 		const log = await routeDocumentsServer(page);
+		const frameResponse = page.waitForResponse((r) => r.url().endsWith("/mcp-app-frame"));
 		await page.goto("/");
 		const threadId = await page.evaluate(async () => {
 			const r = await fetch("/api/threads", {
@@ -404,5 +410,8 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		// Retargeted in place: the viewer HTML was read once and the app re-paged.
 		expect(log.resourceReads).toBe(1);
 		expect(log.toolCalls).toEqual(["read_document_page", "read_document_page"]);
+		const frameHeaders = (await frameResponse).headers();
+		expect(frameHeaders["content-security-policy"]).toContain("connect-src 'none'");
+		expect(violations).toEqual([]);
 	});
 });

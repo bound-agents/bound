@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { AppBridge, PostMessageTransport } from "@modelcontextprotocol/ext-apps/app-bridge";
 import { FakeResizeObserver, installDom } from "../../__tests__/harness/dom";
 import {
@@ -594,8 +594,18 @@ describe("mountApp", () => {
 		});
 	}
 
-	it("runs the handshake: sandboxes the frame, navigates via srcdoc, sends tool input then result", async () => {
+	it("runs the handshake: sandboxes the frame, posts the document, sends tool input then result", async () => {
 		const iframe = makeIframe();
+		let navigation: { path: string; target: string; html: string } | undefined;
+		const submit = spyOn(dom.window.HTMLFormElement.prototype, "submit").mockImplementation(
+			function (this: HTMLFormElement) {
+				navigation = {
+					path: new URL(this.action).pathname,
+					target: this.target,
+					html: this.querySelector<HTMLInputElement>('input[name="html"]')?.value ?? "",
+				};
+			},
+		);
 		const { bridge, sent } = bridgeWithSentNotifications(fakeBridgeClient(), iframe);
 		let resolveResult!: (r: unknown) => void;
 		const resultPromise = new Promise<unknown>((r) => {
@@ -613,11 +623,16 @@ describe("mountApp", () => {
 		});
 		await new Promise((r) => setTimeout(r, 0));
 		// Sandbox + allow attributes applied before navigation.
-		expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+		submit.mockRestore();
+		expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
 		expect(iframe.getAttribute("allow")).toContain("camera");
+		expect(navigation).toEqual({
+			path: "/mcp-app-frame",
+			target: iframe.name,
+			html: expect.stringContaining("mounted-app"),
+		});
 		sendInitialized(bridge);
 		await mountP;
-		expect(iframe.srcdoc).toContain("mounted-app");
 		expect(sent.some((n) => n.method === "ui/notifications/tool-input")).toBe(true);
 		resolveResult({ content: [{ type: "text", text: "ok" }] });
 		await new Promise((r) => setTimeout(r, 0));
@@ -674,9 +689,9 @@ describe("mountApp", () => {
 		bridge.onclose?.();
 	});
 
-	it("is a no-op when the iframe is already mounted (srcdoc set)", async () => {
+	it("is a no-op when the iframe is already mounting or mounted", async () => {
 		const iframe = makeIframe();
-		iframe.srcdoc = "<p>already here</p>";
+		iframe.name = "bound-mcp-app-mounted";
 		const { bridge, sent } = bridgeWithSentNotifications(fakeBridgeClient(), iframe);
 		await mountApp(iframe, bridge, {
 			resource: { html: "<p>new</p>" },
@@ -685,7 +700,7 @@ describe("mountApp", () => {
 				import("@modelcontextprotocol/client").CallToolResult
 			>,
 		});
-		expect(iframe.srcdoc).toBe("<p>already here</p>");
+		expect(iframe.name).toBe("bound-mcp-app-mounted");
 		expect(sent.length).toBe(0);
 		expect(iframe.getAttribute("sandbox")).toBeNull();
 		bridge.onclose?.();
