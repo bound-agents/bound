@@ -259,8 +259,8 @@ function getCronNextRunAt(
 
 /**
  * Reschedules a cron task to its next run time and resets status to 'pending'.
- * Used for duplicate firings, model validation failures, and stuck-row recovery.
- * Agent-loop outcomes persist their next schedule with the result.
+ * Used for duplicate firings and stuck-row recovery. Firing outcomes persist
+ * their next schedule with the result.
  *
  * Lease-CAS guard (cron-resurrection fix). `expectedLease` is the claim token
  * the caller acquired for this run. When it is a string, the write is gated via
@@ -327,24 +327,6 @@ export function rescheduleCronTask(
 	}
 }
 
-/**
- * Poison-pill parking (cron-resurrection fix). Parks a task whose model_hint is
- * PERMANENTLY unresolvable cluster-wide (a decommissioned model). A parked task is
- * left in terminal `failed` status with `next_run_at` and ALL claim metadata
- * (`claimed_by` / `claimed_at` / `lease_id`) cleared, so:
- *   - the phase-1 pending sweep skips it (status is `failed`, not `pending`), and
- *   - `healStuckTasks` skips it (it selects only rows with `claimed_by IS NOT NULL`).
- *
- * The write is lease-CAS guarded via `updateRowIf`: if a peer re-claimed the row
- * after eviction, the CAS misses and we do NOT clobber the peer's claim. Heartbeats
- * are never parked — callers gate on `task.type !== "heartbeat"`.
- *
- * Scope note: parking stops THIS node from re-arming a dead-model task on every
- * tick. It propagates via the change log, but does not by itself defeat a stale
- * peer that re-pends the row with a fresher `modified_at` — that requires
- * soft-delete tombstones to take LWW precedence over a plain field update,
- * which is separate, not-yet-done work.
- */
 /**
  * Whether a task `model_hint` targets a cluster role or alias rather than a
  * literal model ID (2026-11-21-model-routing.md §6.3). An empty hint, a reserved
@@ -414,6 +396,7 @@ function validateTaskModelWithFallback(
 	};
 }
 
+// Park a firing that cannot proceed because its thread or ownership is invalid.
 function parkTask(
 	db: AppContext["db"],
 	task: Task,
@@ -421,7 +404,7 @@ function parkTask(
 	errorMsg: string,
 	siteId: string,
 	expectedLease: string | null,
-	reason = MODEL_UNRESOLVABLE_PARK_REASON,
+	reason: string,
 ): void {
 	if (expectedLease === null) {
 		// No lease to guard against; refuse to park rather than risk clobbering an
@@ -610,37 +593,8 @@ function retryDeferredTask(
 	}
 }
 
-/**
- * Resets a failed/completed event task back to 'pending' so it can be triggered
- * again on the next event emission. Event tasks are persistent listeners that
- * should always return to pending after execution.
- *
- * Success path: leaves `next_run_at = NULL`. Event tasks must only be woken by
- * real `connector:event` emissions (the `onEvent` path in this scheduler), not
- * by `phase1Schedule`; a periodic fallback re-fires completed event tasks with
- * no new event payload.
- *
- * Failure path: 60s retry if and only if the durable intake spool still holds
- * pending foldable rows for this task's thread. Capped at
- * MAX_EVENT_TASK_FAILURE_BACKOFFS to avoid permanent self-spin on a broken
- * handler. After the cap (or with no pending rows), the task waits in pending
- * for a real event.
- *
- * The pending-intake precondition is load-bearing: runTask acknowledges the
- * folded intake claims before the agent loop runs (after the wakeup developer/
- * tool_call/tool_result triple is durably persisted), so by the time we reach
- * resetEventTask the common-case spool is already drained. An unconditional
- * retry would re-fire the agent loop on an empty buildEventWakeupContent
- * payload (the "Execute scheduled task." fallback), giving the agent
- * context-free phantom wakeups. The retry serves the case where persistence
- * failed before the acknowledgement, so the intake is genuinely unconsumed and
- * the retry replays the actual event payload.
- *
- * Re-reads current DB state before resetting to avoid resurrecting tasks that
- * were cancelled or soft-deleted externally during execution, and to read the
- * post-failure consecutive_failures count (incremented by the soft/hard-error
- * UPDATE that runs before this function).
- */
+// Retry only while durable intake remains, and stop backing off at this cap
+// so a broken listener waits for a real event rather than spinning forever.
 const MAX_EVENT_TASK_FAILURE_BACKOFFS = 5;
 
 function getEventNextRunAt(
@@ -658,6 +612,7 @@ function getEventNextRunAt(
 		: null;
 }
 
+// Repair a listener left with a stale claim by an interrupted firing or older peer.
 function resetEventTask(
 	db: AppContext["db"],
 	task: Task,
@@ -667,8 +622,7 @@ function resetEventTask(
 ): void {
 	if (task.type !== "event") return;
 
-	// Re-read current state — task may have been cancelled/deleted during
-	// execution; consecutive_failures may have been bumped by the failure path.
+	// A cancelled or deleted listener must not be resurrected by recovery.
 	const current = db
 		.query("SELECT status, deleted, consecutive_failures FROM tasks WHERE id = ?")
 		.get(task.id) as {
@@ -684,8 +638,7 @@ function resetEventTask(
 		return;
 	}
 
-	const isCompletion = context === "completion" || context === "template completion";
-	const nextRunAt = getEventNextRunAt(db, task, isCompletion, current.consecutive_failures ?? 0);
+	const nextRunAt = getEventNextRunAt(db, task, false, current.consecutive_failures ?? 0);
 
 	updateRow(
 		db,
@@ -778,8 +731,8 @@ export function rescheduleHeartbeat(
  * Generalized stuck-row healer (R-LR4). Recovers rows with claim metadata left
  * in a failed/cancelled state across all task types (cron, heartbeat, event, deferred).
  *
- * Recovers orphaned claims left by older nodes or by paths that still finish and
- * re-arm separately. Called from phase0 every tick.
+ * Recovers orphaned claims left by older nodes or interrupted firings.
+ * Called from phase0 every tick.
  * See docs/design/specs/2026-05-26-task-lifecycle-resilience.md §3.1 R-LR4.
  *
  * lastUserInteractionAt is forwarded to rescheduleHeartbeat only; other dispatch
@@ -984,8 +937,8 @@ interface SchedulerConfig {
 	 * When absent, model hints are not validated at run time (existing behaviour).
 	 *
 	 * `permanent: true` signals that the model is unresolvable cluster-wide (not merely
-	 * transiently unavailable). The scheduler parks such tasks instead of rescheduling them
-	 * forever — see `parkTask`.
+	 * transiently unavailable). Permanently unresolvable literal hints park the
+	 * task instead of rescheduling forever, except for heartbeat and consolidation.
 	 */
 	modelValidator?: (
 		modelId: string,
@@ -1796,7 +1749,10 @@ export class Scheduler {
 		task: Task,
 		leaseId: string,
 		error: string,
-		outcome: { result: string; completedAt: string } | null,
+		outcome:
+			| { kind: "soft error"; result: string; completedAt: string }
+			| { kind: "hard error" }
+			| { kind: "model validation failure"; park: boolean },
 	): number | null {
 		const { db, logger, siteId } = this.ctx;
 		const persisted = withTx(db, () => {
@@ -1810,12 +1766,19 @@ export class Scheduler {
 				return null;
 			}
 			const consecutiveFailures = (current.consecutive_failures ?? 0) + 1;
-			const retry = getDeferredRetry(task, consecutiveFailures, this.config.retryBackoffMs);
-			const nextRunAt =
-				getCronNextRunAt(task, logger, outcome ? "soft error" : "hard error") ??
-				getHeartbeatNextRunAt(task, this.lastUserInteractionAt, logger) ??
-				retry?.nextRunAt ??
-				null;
+			const park = outcome.kind === "model validation failure" && outcome.park;
+			const retry = park
+				? null
+				: getDeferredRetry(current, consecutiveFailures, this.config.retryBackoffMs);
+			const nextRunAt = park
+				? null
+				: current.type === "event"
+					? getEventNextRunAt(db, current, false, consecutiveFailures)
+					: (getCronNextRunAt(current, logger, outcome.kind) ??
+						getHeartbeatNextRunAt(current, this.lastUserInteractionAt, logger) ??
+						retry?.nextRunAt ??
+						null);
+			const rearm = !park && (current.type === "event" || nextRunAt !== null);
 			// LWW drops separate writes carrying the same modified_at. Replicate the
 			// failure, counters, and re-arm together while this firing owns the row.
 			const wrote = updateRowIf(
@@ -1824,15 +1787,15 @@ export class Scheduler {
 				task.id,
 				{ status: "running", lease_id: leaseId, deleted: 0 },
 				{
-					status: nextRunAt === null ? "failed" : "pending",
-					error,
+					status: rearm ? "pending" : "failed",
+					error: park ? `parked (${MODEL_UNRESOLVABLE_PARK_REASON}): ${error}` : error,
 					consecutive_failures: consecutiveFailures,
-					...(outcome && {
+					...(outcome.kind === "soft error" && {
 						result: outcome.result,
 						run_count: (current.run_count ?? 0) + 1,
 						last_run_at: outcome.completedAt,
 					}),
-					...(nextRunAt !== null && {
+					...((rearm || park) && {
 						next_run_at: nextRunAt,
 						claimed_by: null,
 						claimed_at: null,
@@ -1841,9 +1804,18 @@ export class Scheduler {
 				},
 				siteId,
 			);
-			return wrote ? { consecutiveFailures, retry } : null;
+			return wrote ? { consecutiveFailures, retry, park } : null;
 		});
 		if (!persisted) return null;
+		if (persisted.park) {
+			logger.warn(`[scheduler] parked task: ${MODEL_UNRESOLVABLE_PARK_REASON}`, {
+				taskId: task.id,
+				type: task.type,
+				modelHint: task.model_hint,
+				threadId: task.thread_id,
+				error,
+			});
+		}
 		if (persisted.retry) {
 			logDeferredRetry(logger, task.id, persisted.consecutiveFailures, persisted.retry.backoffMs);
 		}
@@ -2144,7 +2116,21 @@ export class Scheduler {
 								threadId: task.thread_id,
 							},
 						);
-						resetEventTask(this.ctx.db, task, this.ctx.logger, "empty re-arm", this.ctx.siteId);
+						const released = updateRowIf(
+							this.ctx.db,
+							"tasks",
+							task.id,
+							{ status: "running", lease_id: leaseId, deleted: 0 },
+							{
+								status: "pending",
+								next_run_at: null,
+								claimed_by: null,
+								claimed_at: null,
+								lease_id: null,
+							},
+							this.ctx.siteId,
+						);
+						if (!released) schedulerOutcome = "lease_lost";
 						this.runningTasks.delete(task.id);
 						return;
 					}
@@ -2299,111 +2285,21 @@ export class Scheduler {
 							modelHint: task.model_hint,
 							error: validation.error,
 						});
-						const errorMsg = validation.error;
-						const currentTask = this.ctx.db
-							.query("SELECT * FROM tasks WHERE id = ?")
-							.get(task.id) as (Task & { lease_id: string | null }) | undefined;
-						if (currentTask?.lease_id === leaseId) {
-							// Use raw SQL to handle concurrent updates to consecutive_failures properly
-							const txFn = this.ctx.db.transaction(() => {
-								const result = this.ctx.db
-									.query(
-										"UPDATE tasks SET status = 'failed', error = ?, consecutive_failures = consecutive_failures + 1, modified_at = ? WHERE id = ? AND lease_id = ?", // outbox-routed: explicit createChangeLogEntry follows the UPDATE in this transaction (running → failed, model-validation path)
-									)
-									.run(errorMsg, new Date().toISOString(), task.id, leaseId);
-
-								if (result.changes === 0) {
-									// Lease CAS rejected — peer eviction landed first; the row is now in `pending` with
-									// claim cleared. Don't emit a misleading change_log entry. Log and bail; the
-									// healer / phase1 reclaim will drive next steps.
-									this.ctx.logger.warn(
-										"[scheduler] running→failed UPDATE rejected by lease CAS guard",
-										{ taskId: task.id, expectedLease: leaseId, path: "model-validation" },
-									);
-									return -1; // Sentinel: lease CAS rejected
-								}
-
-								// Get the updated row to check new failure count
-								const updatedTask = this.ctx.db
-									.query("SELECT * FROM tasks WHERE id = ?")
-									.get(task.id) as Task | null;
-								if (!updatedTask) {
-									throw new Error(`Task ${task.id} disappeared after model validation failure`);
-								}
-
-								// Generate changelog entry with full row snapshot
-								createChangeLogEntry(
-									this.ctx.db,
-									"tasks",
-									task.id,
-									this.ctx.siteId,
-									updatedTask as unknown as Record<string, unknown>,
-								);
-
-								return updatedTask.consecutive_failures ?? 0;
-							});
-
-							const newConsecutiveFailures = txFn();
-							if (newConsecutiveFailures === -1) {
-								// Lease CAS guard rejected the update; bail without advisory
-								return;
-							}
-							if (newConsecutiveFailures === task.alert_threshold) {
-								this.triggerFailureAdvisory(task, errorMsg, newConsecutiveFailures);
-							}
-							// Poison-pill parking (cron-resurrection fix): a PERMANENT validation
-							// failure means the model_hint is registered nowhere in the cluster
-							// (decommissioned). Rescheduling re-arms the task forever — the
-							// fire→reschedule loop that resurrects cancelled crons cluster-wide.
-							// Park it instead (terminal `failed`, next_run_at + claim cleared) so
-							// neither the pending sweep nor healStuckTasks revives it. Heartbeats
-							// are NEVER parked (they must always re-arm), so the type guard routes
-							// them to rescheduleHeartbeat below regardless of permanence. A hint
-							// naming a cluster role or alias is never parked either (§6.3): a
-							// missing role target is fixed by reassigning the role, and the
-							// task must resume on its own once the mapping is repaired.
-							if (
-								validation.permanent &&
-								task.type !== "heartbeat" &&
-								task.type !== "consolidation" &&
-								!isRoleTargetedHint(this.ctx.db, task.model_hint)
-							) {
-								parkTask(this.ctx.db, task, this.ctx.logger, errorMsg, this.ctx.siteId, leaseId);
-							} else {
-								// Retryable (transient model unavailability) or heartbeat: reschedule
-								// on the normal cadence so the task retries when the model returns.
-								rescheduleCronTask(
-									this.ctx.db,
-									task,
-									this.ctx.logger,
-									"model validation failure",
-									this.ctx.siteId,
-									leaseId,
-								);
-								rescheduleHeartbeat(
-									this.ctx.db,
-									task,
-									this.ctx.logger,
-									"model validation failure",
-									this.ctx.siteId,
-									this.lastUserInteractionAt,
-								);
-								retryDeferredTask(
-									this.ctx.db,
-									task,
-									newConsecutiveFailures,
-									this.ctx.logger,
-									this.ctx.siteId,
-									this.config.retryBackoffMs,
-								);
-								resetEventTask(
-									this.ctx.db,
-									task,
-									this.ctx.logger,
-									"model validation failure",
-									this.ctx.siteId,
-								);
-							}
+						// Only permanently unavailable literal models are parked; cadence tasks
+						// and role/alias hints must retry so they can recover on their own.
+						const park =
+							Boolean(validation.permanent) &&
+							task.type !== "heartbeat" &&
+							task.type !== "consolidation" &&
+							!isRoleTargetedHint(this.ctx.db, task.model_hint);
+						const failures = this.persistTaskFailure(task, leaseId, validation.error, {
+							kind: "model validation failure",
+							park,
+						});
+						if (failures === null) {
+							schedulerOutcome = "lease_lost";
+						} else if (failures === task.alert_threshold) {
+							this.triggerFailureAdvisory(task, validation.error, failures);
 						}
 						return; // exit runTask — agent loop is not created
 					}
@@ -2558,6 +2454,7 @@ export class Scheduler {
 						});
 
 						const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, result.error, {
+							kind: "soft error",
 							result: resultStr,
 							completedAt,
 						});
@@ -2571,12 +2468,14 @@ export class Scheduler {
 						if (newConsecutiveFailures === task.alert_threshold) {
 							this.triggerFailureAdvisory(task, result.error, newConsecutiveFailures);
 						}
-
-						resetEventTask(this.ctx.db, task, this.ctx.logger, "soft error", this.ctx.siteId);
 					} else {
 						const nextRunAt =
-							getCronNextRunAt(task, this.ctx.logger, "completion") ??
-							getHeartbeatNextRunAt(task, this.lastUserInteractionAt, this.ctx.logger);
+							task.type === "event"
+								? getEventNextRunAt(this.ctx.db, { ...task, thread_id: threadId }, true, 0)
+								: (getCronNextRunAt(task, this.ctx.logger, "completion") ??
+									getHeartbeatNextRunAt(task, this.lastUserInteractionAt, this.ctx.logger));
+						// An event listener with no pending intake is still re-armed, but without a timer.
+						const rearm = task.type === "event" || nextRunAt !== null;
 						// A recurring result and its re-arm must share one outbox entry:
 						// a peer's LWW reducer drops a second write with the same modified_at.
 						// Check status as well as lease so a heartbeat-timeout eviction stays sticky.
@@ -2586,15 +2485,18 @@ export class Scheduler {
 							task.id,
 							{ status: "running", lease_id: leaseId, deleted: 0 },
 							{
-								status: nextRunAt === null ? "completed" : "pending",
+								status: rearm ? "pending" : "completed",
 								result: resultStr,
 								error: "",
 								run_count: (task.run_count ?? 0) + 1,
 								last_run_at: completedAt,
 								consecutive_failures: 0,
-								...(nextRunAt === null
-									? {}
-									: { next_run_at: nextRunAt, claimed_by: null, claimed_at: null, lease_id: null }),
+								...(rearm && {
+									next_run_at: nextRunAt,
+									claimed_by: null,
+									claimed_at: null,
+									lease_id: null,
+								}),
 							},
 							this.ctx.siteId,
 						);
@@ -2619,7 +2521,6 @@ export class Scheduler {
 								toolCallsMade: result.toolCallsMade,
 								filesChanged: result.filesChanged,
 							});
-							resetEventTask(this.ctx.db, task, this.ctx.logger, "completion", this.ctx.siteId);
 						}
 					}
 				} else {
@@ -2648,7 +2549,9 @@ export class Scheduler {
 					error: errorMsg,
 				});
 
-				const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, errorMsg, null);
+				const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, errorMsg, {
+					kind: "hard error",
+				});
 				if (newConsecutiveFailures !== null) {
 					if (newConsecutiveFailures === task.alert_threshold) {
 						this.triggerFailureAdvisory(task, errorMsg, newConsecutiveFailures);
@@ -2707,8 +2610,6 @@ export class Scheduler {
 							logger: this.ctx.logger,
 						});
 					}
-
-					resetEventTask(this.ctx.db, task, this.ctx.logger, "hard error", this.ctx.siteId);
 				} else {
 					schedulerOutcome = "lease_lost";
 				}

@@ -146,6 +146,25 @@ describe("Scheduler features", () => {
 		["consolidation", { interval_ms: 14_400_000 }, "2026-01-01T04:00:00.000Z"],
 		["cron", { type: "cron", expression: "*/15 * * * *" }, "2026-01-01T00:15:00.000Z"],
 	] as const;
+	function seedRunningReplica(replica: Database, taskId: string): void {
+		const running = findTaskById(db, taskId);
+		if (!running) throw new Error("Running task missing");
+		const columns = Object.keys(running);
+		replica.run(
+			`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+			Object.values(running),
+		);
+	}
+
+	function taskChangesAt(taskId: string, at: string): ChangeLogEntry[] {
+		return db
+			.query<ChangeLogEntry, [string, string]>(
+				`SELECT * FROM change_log WHERE table_name = 'tasks' AND row_id = ?
+				 AND json_extract(row_data, '$.modified_at') = ? ORDER BY hlc`,
+			)
+			.all(taskId, at);
+	}
+
 	it.each([
 		...recurringSchedules.flatMap(([type, spec, nextRunAt]) =>
 			(["success", "soft error", "hard error"] as const).map(
@@ -154,6 +173,9 @@ describe("Scheduler features", () => {
 		),
 		["deferred", "soft error", {}, "2026-01-01T00:01:11.000Z"] as const,
 		["deferred", "hard error", {}, "2026-01-01T00:01:11.000Z"] as const,
+		["event", "success", "test:event", null] as const,
+		["event", "soft error", "test:event", null] as const,
+		["event", "hard error", "test:event", null] as const,
 	])(
 		"replicates the %s %s outcome and next schedule under a fixed clock",
 		async (type, outcome, spec, nextRunAt) => {
@@ -176,7 +198,15 @@ describe("Scheduler features", () => {
 					`INSERT INTO tasks (id, type, status, trigger_spec, payload, next_run_at, created_at,
 					created_by, modified_at, consecutive_failures, error)
 				 VALUES (?, ?, 'pending', ?, 'Test scheduled task', ?, ?, 'system', ?, ?, 'stale error')`,
-					[taskId, type, JSON.stringify(spec), startedAt, startedAt, startedAt, previousFailures],
+					[
+						taskId,
+						type,
+						typeof spec === "string" ? spec : JSON.stringify(spec),
+						startedAt,
+						startedAt,
+						startedAt,
+						previousFailures,
+					],
 				);
 				let taskAtIdle: Task | null = null;
 				eventBus.on("status:forward", ({ status }) => {
@@ -185,13 +215,7 @@ describe("Scheduler features", () => {
 				const scheduler = new Scheduler(makeCtx(), () => ({
 					run: async () => {
 						// Seed the peer with the running row, then freeze time across all finish writes.
-						const running = findTaskById(db, taskId);
-						if (!running) throw new Error("Running task missing");
-						const columns = Object.keys(running);
-						replica.run(
-							`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
-							Object.values(running),
-						);
+						seedRunningReplica(replica, taskId);
 						setSystemTime(new Date(finishedAt));
 						if (outcome === "hard error") throw new Error(error);
 						return result;
@@ -204,12 +228,7 @@ describe("Scheduler features", () => {
 					stop();
 				}
 
-				const changes = db
-					.query<ChangeLogEntry, [string, string]>(
-						`SELECT * FROM change_log WHERE table_name = 'tasks' AND row_id = ?
-				 AND json_extract(row_data, '$.modified_at') = ? ORDER BY hlc`,
-					)
-					.all(taskId, finishedAt);
+				const changes = taskChangesAt(taskId, finishedAt);
 				for (const change of changes) applyLWWReducer(replica, change);
 
 				const scheduled = {
@@ -234,17 +253,102 @@ describe("Scheduler features", () => {
 		},
 	);
 
-	it.each(["soft error", "hard error"] as const)(
-		"does not persist or re-arm a heartbeat after losing its lease (%s)",
-		async (outcome) => {
+	it.each([
+		["cron", false, "pending", "2026-01-01T00:15:00.000Z"],
+		["cron", true, "failed", null],
+		["deferred", false, "pending", "2026-01-01T00:01:11.000Z"],
+	] as const)(
+		"replicates pre-run %s validation failure (permanent=%s)",
+		async (type, permanent, status, nextRunAt) => {
+			const taskId = randomUUID();
+			const startedAt = "2026-01-01T00:01:00.000Z";
+			const finishedAt = "2026-01-01T00:01:01.000Z";
+			const error = "model unavailable";
+			using replica = createDatabase(":memory:");
+			applySchema(replica);
+			setSystemTime(new Date(startedAt));
+			try {
+				db.run(
+					`INSERT INTO tasks (id, type, status, trigger_spec, payload, model_hint, next_run_at,
+				 created_at, created_by, modified_at, consecutive_failures)
+				 VALUES (?, ?, 'pending', ?, 'Test', 'test-model', ?, ?, 'system', ?, 1)`,
+					[
+						taskId,
+						type,
+						JSON.stringify({ type: "cron", expression: "*/15 * * * *" }),
+						startedAt,
+						startedAt,
+						startedAt,
+					],
+				);
+				let loopsCreated = 0;
+				const { stop } = new Scheduler(
+					makeCtx(),
+					(config) => {
+						loopsCreated++;
+						return makeAgentLoopFactory()(config);
+					},
+					{
+						modelValidator: () => {
+							seedRunningReplica(replica, taskId);
+							setSystemTime(new Date(finishedAt));
+							return { ok: false, permanent, error };
+						},
+					},
+				).start(10);
+				try {
+					await waitFor(() => taskChangesAt(taskId, finishedAt).length > 0);
+				} finally {
+					stop();
+				}
+				const changes = taskChangesAt(taskId, finishedAt);
+				for (const change of changes) applyLWWReducer(replica, change);
+				const expected = {
+					status,
+					next_run_at: nextRunAt,
+					error: permanent ? `parked (model unresolvable cluster-wide): ${error}` : error,
+					consecutive_failures: 2,
+					run_count: 0,
+					last_run_at: null,
+					result: null,
+					claimed_by: null,
+					claimed_at: null,
+					lease_id: null,
+				};
+				expect(findTaskById(replica, taskId)).toMatchObject(expected);
+				expect(findTaskById(db, taskId)).toMatchObject(expected);
+				expect(changes).toHaveLength(1);
+				expect(loopsCreated).toBe(0);
+			} finally {
+				setSystemTime();
+			}
+		},
+	);
+
+	it.each([
+		["heartbeat", "soft error"],
+		["heartbeat", "hard error"],
+		["event", "success"],
+		["event", "soft error"],
+		["event", "hard error"],
+	] as const)(
+		"does not persist or re-arm a %s after losing its lease (%s)",
+		async (type, outcome) => {
 			const taskId = randomUUID();
 			const dueAt = new Date(Date.now() - 1_000).toISOString();
 			const peerNextRun = new Date(Date.now() + 60_000).toISOString();
 			db.run(
 				`INSERT INTO tasks (id, type, status, trigger_spec, payload, next_run_at, created_at,
 				 created_by, modified_at, consecutive_failures, error)
-				 VALUES (?, 'heartbeat', 'pending', '{"interval_ms":1800000}', 'Test', ?, ?, 'system', ?, 2, 'previous error')`,
-				[taskId, dueAt, dueAt, dueAt],
+				 VALUES (?, ?, 'pending', ?, 'Test', ?, ?, 'system', ?, 2, 'previous error')`,
+				[
+					taskId,
+					type,
+					type === "event" ? "test:event" : '{"interval_ms":1800000}',
+					dueAt,
+					dueAt,
+					dueAt,
+				],
 			);
 			let idle = false;
 			eventBus.on("status:forward", ({ status }) => {
@@ -258,7 +362,12 @@ describe("Scheduler features", () => {
 						[peerNextRun, taskId],
 					);
 					if (outcome === "hard error") throw new Error("stale failure");
-					return { messagesCreated: 0, toolCallsMade: 0, filesChanged: 0, error: "stale failure" };
+					return {
+						messagesCreated: 0,
+						toolCallsMade: 0,
+						filesChanged: 0,
+						...(outcome === "soft error" ? { error: "stale failure" } : {}),
+					};
 				},
 			})).start(10);
 			try {
@@ -2552,7 +2661,7 @@ describe("Scheduler features", () => {
 						status: string;
 						consecutive_failures: number;
 					} | null;
-					// It should cycle: pending -> claimed -> running -> failed -> pending (via resetEventTask)
+					// The listener returns to pending with the failure recorded.
 					return task?.status === "pending" && task.consecutive_failures > 0;
 				},
 				{ timeoutMs: 5000, message: "event task did not reset to pending after soft failure" },
