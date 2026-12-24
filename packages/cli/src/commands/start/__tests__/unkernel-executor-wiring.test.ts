@@ -26,6 +26,8 @@ import {
 	addClusterGuestInstalls,
 	applyMetricsSchema,
 	applySchema,
+	getDurableWork,
+	insertDurableWork,
 	loadOptionalConfigs,
 	setClusterNetworkPolicy,
 } from "@bound/core";
@@ -150,6 +152,39 @@ describe("initSandbox executor (#431)", () => {
 		expect(result.stdout).toContain("probe-server ran");
 		expect(result.stdout).toContain("mcp-mounted");
 		expect(result.stdout).toContain("mcp-readonly");
+	}, 120_000);
+
+	it("bridges only payload-free workspool status, not operator actions", async () => {
+		const db = makeDb();
+		insertDurableWork(db, {
+			id: "private-row",
+			kind: "client_tool",
+			target_site_id: "local",
+			idempotency_key: "private-key",
+			payload: JSON.stringify({ data: "private-payload" }),
+		});
+		db.run("UPDATE durable_work SET claim_state = 'dead_letter', last_error = 'private-error'");
+		const before = getDurableWork(db, "private-row");
+		const { sandbox } = await initSandbox(makeAppContext(db), new Map(), [], new Set());
+		if (!sandbox) throw new Error("initSandbox returned no sandbox");
+		const { executor } = sandbox;
+		executors.push(executor);
+		const status = await executor.exec("workspool status");
+		expect(status.exitCode).toBe(0);
+		expect(JSON.parse(status.stdout)).toEqual([
+			{
+				kind: "client_tool",
+				claim_state: "dead_letter",
+				count: 1,
+				oldest_age_ms: expect.any(Number),
+			},
+		]);
+		for (const action of ["list", "redrive --id private-row", "purge --all-unclaimed --force"]) {
+			const denied = await executor.exec(`/run/kw/bin/workspool ${action}`);
+			expect(denied.exitCode).not.toBe(0);
+			expect(denied.stdout + denied.stderr).not.toContain("private-payload");
+		}
+		expect(getDurableWork(db, "private-row")).toEqual(before);
 	}, 120_000);
 
 	const alpineImage = process.env.BOUND_TEST_ALPINE_IMAGE;

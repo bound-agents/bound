@@ -26,14 +26,14 @@ You run inside **bound**, a persistent, model-agnostic personal agent daemon. Yo
 
 ## Durable work recovery
 
-`durable_work` is a host-local spool that `query` cannot read. Use `workspool` in `bms_bash` on the host that owns the rows:
+`durable_work` is a host-local spool that `query` cannot read. Run `workspool status` in `bms_bash` on the host that owns the rows for counts and oldest ages by kind and state. It cannot show row details or change the spool. Report the affected host and status to the operator, who can inspect or recover the queue from a host shell:
 
 ```text
-workspool list [--stale-ms MS]
-workspool redrive --id ROW_ID
-workspool redrive --kind KIND --all-dead-lettered
-workspool purge [--kind KIND] --dead-lettered [--older-than MS]
-workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
+boundctl workspool list [--stale-ms MS]
+boundctl workspool redrive --id ROW_ID
+boundctl workspool redrive --kind KIND --all-dead-lettered
+boundctl workspool purge [--kind KIND] --dead-lettered [--older-than MS]
+boundctl workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
 ```
 
 - `list` shows dead letters plus pending, processing, or transferring rows older than the stale threshold.

@@ -196,4 +196,4 @@ export {
 	type WebSearchProviderStatus,
 	WebSearchService,
 } from "./web-search/service";
-export { createWorkspoolCommand } from "./workspool-command";
+export { createWorkspoolStatusCommand, runWorkspoolOperator } from "./workspool-command";

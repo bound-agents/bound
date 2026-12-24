@@ -93,4 +93,4 @@ On executed tool results, `exit_code = 0` is success and `exit_code != 0` is fai
 
 ## Scope boundary
 
-Database tables trace at turn and persisted-message granularity: they do not record sub-turn tool wall-clock duration or intra-batch execution order, and host-local `durable_work` rows are inspected via `workspool` in `bms_bash` rather than `query`. Per-span timings across loops and relays live in OpenTelemetry traces when OTLP export is configured.
+Database tables trace at turn and persisted-message granularity: they do not record sub-turn tool wall-clock duration or intra-batch execution order, and guest `workspool status` shows only aggregate spool metadata; row inspection requires operator `boundctl workspool list`. Per-span timings across loops and relays live in OpenTelemetry traces when OTLP export is configured.

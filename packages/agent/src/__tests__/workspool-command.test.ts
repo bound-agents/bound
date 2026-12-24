@@ -7,14 +7,10 @@ import {
 	insertDurableWork,
 	listPendingIntakeDurableWorkForRef,
 } from "@bound/core";
-import type { Logger, TypedEventEmitter } from "@bound/shared";
-import { createWorkspoolCommand } from "../workspool-command";
-
-const logger = { info() {}, warn() {}, error() {}, debug() {} } as Logger;
-const eventBus = { on() {}, off() {}, emit() {} } as unknown as TypedEventEmitter;
+import { runWorkspoolOperator } from "../workspool-command";
 
 function context(db: Database) {
-	return { db, siteId: "local", logger, eventBus };
+	return { db };
 }
 
 function insert(
@@ -39,11 +35,11 @@ function insert(
 }
 
 describe("workspool command", () => {
-	it("lists dead letters without mutating them and bounds payload previews", async () => {
+	it("lists dead letters without mutating them and bounds payload previews", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "dead");
-		const result = await createWorkspoolCommand().handler({ action: "list" }, context(db));
+		const result = runWorkspoolOperator({ action: "list" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("dead");
 		expect(result.stdout).toContain("payload_preview");
@@ -53,15 +49,12 @@ describe("workspool command", () => {
 		});
 	});
 
-	it("redrives a selected dead letter with a fresh registry TTL and preserves attempts", async () => {
+	it("redrives a selected dead letter with a fresh registry TTL and preserves attempts", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "dead");
 		db.run("UPDATE durable_work SET attempt_count = 3 WHERE id = 'dead'");
-		const result = await createWorkspoolCommand().handler(
-			{ action: "redrive", id: "dead" },
-			context(db),
-		);
+		const result = runWorkspoolOperator({ action: "redrive", id: "dead" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("redriven");
 		const row = db
@@ -76,22 +69,19 @@ describe("workspool command", () => {
 		expect(Date.parse(row.expires_at)).toBeGreaterThan(Date.now());
 	});
 
-	it("makes an already consumed redrive a no-op rather than delivering it twice", async () => {
+	it("makes an already consumed redrive a no-op rather than delivering it twice", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "consumed", "pending");
 		const claim = claimLocalDurableWork(db, "local");
 		if (!claim?.claim_token) throw new Error("expected claim");
 		expect(acknowledgeDurableWork(db, claim.id, claim.claim_token)).toBe(true);
-		const result = await createWorkspoolCommand().handler(
-			{ action: "redrive", id: "consumed" },
-			context(db),
-		);
+		const result = runWorkspoolOperator({ action: "redrive", id: "consumed" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("not found or already consumed");
 		expect(claimLocalDurableWork(db, "local")).toBeNull();
 	});
-	it("redrives durable intake into the scheduler's pending fold order", async () => {
+	it("redrives durable intake into the scheduler's pending fold order", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insertDurableWork(db, {
@@ -119,10 +109,7 @@ describe("workspool command", () => {
 			["2026-01-04T00:00:00.000Z"],
 		);
 
-		const result = await createWorkspoolCommand().handler(
-			{ action: "redrive", id: "intake-dead" },
-			context(db),
-		);
+		const result = runWorkspoolOperator({ action: "redrive", id: "intake-dead" }, context(db));
 
 		expect(result.exitCode).toBe(0);
 		expect(listPendingIntakeDurableWorkForRef(db, "thread-intake").map((row) => row.id)).toEqual([
@@ -131,7 +118,7 @@ describe("workspool command", () => {
 		]);
 	});
 
-	it("lists a stale transferring row so the operator sees a wedged spool transfer", async () => {
+	it("lists a stale transferring row so the operator sees a wedged spool transfer", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// A peer-targeted row that has been transferring past the stale threshold
@@ -148,7 +135,7 @@ describe("workspool command", () => {
 			"UPDATE durable_work SET claim_state = 'transferring', claim_token = 'tok', claimed_at = '2020-01-01T00:00:00.000Z' WHERE id = 'wedged'",
 		);
 
-		const result = await createWorkspoolCommand().handler({ action: "list" }, context(db));
+		const result = runWorkspoolOperator({ action: "list" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("wedged");
 		expect(result.stdout).toContain("transferring");
@@ -158,7 +145,7 @@ describe("workspool command", () => {
 		});
 	});
 
-	it("redrives a stale transferring row back to pending, charging an attempt", async () => {
+	it("redrives a stale transferring row back to pending, charging an attempt", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insertDurableWork(db, {
@@ -173,10 +160,7 @@ describe("workspool command", () => {
 			"UPDATE durable_work SET claim_state = 'transferring', claim_token = 'tok', claimed_at = '2020-01-01T00:00:00.000Z' WHERE id = 'wedged'",
 		);
 
-		const result = await createWorkspoolCommand().handler(
-			{ action: "redrive", id: "wedged" },
-			context(db),
-		);
+		const result = runWorkspoolOperator({ action: "redrive", id: "wedged" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain("redriven");
 		const row = db
@@ -187,7 +171,7 @@ describe("workspool command", () => {
 		expect(row.attempt_count).toBe(1);
 	});
 
-	it("purges dead-letter rows of a kind", async () => {
+	it("purges dead-letter rows of a kind", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "dl-1");
@@ -196,7 +180,7 @@ describe("workspool command", () => {
 		// It must be purged too; the sentinel target restriction (OBJECTION 1) is gone.
 		insert(db, "dl-peer", "dead_letter", "peer");
 		insert(db, "live", "pending");
-		const result = await createWorkspoolCommand().handler(
+		const result = runWorkspoolOperator(
 			{ action: "purge", kind: "client_tool", "dead-lettered": "true" },
 			context(db),
 		);
@@ -210,13 +194,13 @@ describe("workspool command", () => {
 		).toEqual(["live"]);
 	});
 
-	it("refuses to purge pending rows younger than the 1h floor without --force", async () => {
+	it("refuses to purge pending rows younger than the 1h floor without --force", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "fresh", "pending");
 		// A peer-targeted fresh pending row (spool-transfer queue) is protected by the same floor.
 		insert(db, "fresh-peer", "pending", "peer");
-		const result = await createWorkspoolCommand().handler(
+		const result = runWorkspoolOperator(
 			{ action: "purge", kind: "client_tool", "all-unclaimed": "true" },
 			context(db),
 		);
@@ -226,12 +210,12 @@ describe("workspool command", () => {
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 2 });
 	});
 
-	it("purges a peer-targeted dead letter under --all-unclaimed (target sentinel is not a boundary)", async () => {
+	it("purges a peer-targeted dead letter under --all-unclaimed (target sentinel is not a boundary)", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// The real 7.2k backlog is peer-targeted dead letters (result/inference/platform_request).
 		insert(db, "dl-peer", "dead_letter", "peer");
-		const result = await createWorkspoolCommand().handler(
+		const result = runWorkspoolOperator(
 			{ action: "purge", kind: "client_tool", "all-unclaimed": "true" },
 			context(db),
 		);
@@ -240,7 +224,7 @@ describe("workspool command", () => {
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 0 });
 	});
 
-	it("treats the pending floor as a hard gate: --older-than cannot narrow below it without --force", async () => {
+	it("treats the pending floor as a hard gate: --older-than cannot narrow below it without --force", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// A pending row aged 30min — inside the 1h floor.
@@ -255,7 +239,7 @@ describe("workspool command", () => {
 			new Date(Date.now() - 30 * 60 * 1000).toISOString(),
 		]);
 		// --older-than 0 must NOT drop the floor: without --force the row survives.
-		const survived = await createWorkspoolCommand().handler(
+		const survived = runWorkspoolOperator(
 			{ action: "purge", "all-unclaimed": "true", "older-than": "0" },
 			context(db),
 		);
@@ -263,7 +247,7 @@ describe("workspool command", () => {
 		expect(survived.stdout).toContain("0");
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 2 });
 		// With --force, --older-than 0 applies as given and the row is deleted.
-		const forced = await createWorkspoolCommand().handler(
+		const forced = runWorkspoolOperator(
 			{ action: "purge", "all-unclaimed": "true", "older-than": "0", force: "true" },
 			context(db),
 		);
@@ -272,7 +256,7 @@ describe("workspool command", () => {
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 0 });
 	});
 
-	it("purges unclaimed rows older than the floor and never touches claimed or transferring rows", async () => {
+	it("purges unclaimed rows older than the floor and never touches claimed or transferring rows", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// An old pending row (past the default 1h floor).
@@ -299,10 +283,7 @@ describe("workspool command", () => {
 			[new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()],
 		);
 
-		const result = await createWorkspoolCommand().handler(
-			{ action: "purge", "all-unclaimed": "true" },
-			context(db),
-		);
+		const result = runWorkspoolOperator({ action: "purge", "all-unclaimed": "true" }, context(db));
 		expect(result.exitCode).toBe(0);
 		expect(
 			(db.query("SELECT id FROM durable_work ORDER BY id").all() as Array<{ id: string }>).map(
@@ -311,13 +292,13 @@ describe("workspool command", () => {
 		).toEqual(["claimed", "transferring"]);
 	});
 
-	it("purges fresh pending rows when --force is set", async () => {
+	it("purges fresh pending rows when --force is set", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		insert(db, "fresh", "pending");
 		// A peer-targeted fresh pending row: --force makes it eligible too (OBJECTION 1).
 		insert(db, "fresh-peer", "pending", "peer");
-		const result = await createWorkspoolCommand().handler(
+		const result = runWorkspoolOperator(
 			{ action: "purge", "all-unclaimed": "true", force: "true" },
 			context(db),
 		);
@@ -326,7 +307,7 @@ describe("workspool command", () => {
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 0 });
 	});
 
-	it("excludes peer-targeted pending rows from --all-unclaimed without --force, includes them with --force (OBJECTION 1)", async () => {
+	it("excludes peer-targeted pending rows from --all-unclaimed without --force, includes them with --force (OBJECTION 1)", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// An hour-and-a-half-old peer-targeted pending row: past the 1h floor, but it is the
@@ -341,7 +322,7 @@ describe("workspool command", () => {
 		db.run("UPDATE durable_work SET created_at = ? WHERE id = 'local-pending'", [
 			new Date(Date.now() - 90 * 60 * 1000).toISOString(),
 		]);
-		const survived = await createWorkspoolCommand().handler(
+		const survived = runWorkspoolOperator(
 			{ action: "purge", "all-unclaimed": "true" },
 			context(db),
 		);
@@ -354,7 +335,7 @@ describe("workspool command", () => {
 			),
 		).toEqual(["peer-pending"]);
 		// With --force, the peer pending row becomes eligible too.
-		const forced = await createWorkspoolCommand().handler(
+		const forced = runWorkspoolOperator(
 			{ action: "purge", "all-unclaimed": "true", force: "true" },
 			context(db),
 		);
@@ -363,7 +344,7 @@ describe("workspool command", () => {
 		expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 0 });
 	});
 
-	it("never purges processing/transferring/consumed rows of either target under either selector, even with --force", async () => {
+	it("never purges processing/transferring/consumed rows of either target under either selector, even with --force", () => {
 		for (const selector of [
 			{ "dead-lettered": "true" },
 			{ "all-unclaimed": "true" },
@@ -388,17 +369,14 @@ describe("workspool command", () => {
 					[state, old, id],
 				);
 			}
-			const result = await createWorkspoolCommand().handler(
-				{ action: "purge", ...selector },
-				context(db),
-			);
+			const result = runWorkspoolOperator({ action: "purge", ...selector }, context(db));
 			expect(result.exitCode).toBe(0);
 			expect(result.stdout).toContain("0");
 			expect(db.query("SELECT COUNT(*) AS c FROM durable_work").get()).toEqual({ c: 6 });
 		}
 	});
 
-	it("applies --older-than to dead letters of every target without floor interference", async () => {
+	it("applies --older-than to dead letters of every target without floor interference", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
 		// Old and young dead letters, both peer-targeted; --older-than sits between their ages.
@@ -412,7 +390,7 @@ describe("workspool command", () => {
 		]);
 		// --dead-lettered --older-than 1h: dead letters carry no floor, so the age filter
 		// applies cleanly to both targets and only the old one is purged.
-		const result = await createWorkspoolCommand().handler(
+		const result = runWorkspoolOperator(
 			{ action: "purge", "dead-lettered": "true", "older-than": String(60 * 60 * 1000) },
 			context(db),
 		);
@@ -425,10 +403,10 @@ describe("workspool command", () => {
 		).toEqual(["young-dl"]);
 	});
 
-	it("requires a purge selector", async () => {
+	it("requires a purge selector", () => {
 		const db = new Database(":memory:");
 		applySchema(db);
-		const result = await createWorkspoolCommand().handler({ action: "purge" }, context(db));
+		const result = runWorkspoolOperator({ action: "purge" }, context(db));
 		expect(result.exitCode).toBe(1);
 		expect(result.stdout).toContain("--dead-lettered");
 	});

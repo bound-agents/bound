@@ -7,6 +7,7 @@ import {
 	getDurableWork,
 	listDeadLetterDurableWork,
 	listDurableWorkForInspection,
+	summarizeDurableWork,
 } from "../durable-work";
 
 let db: Database;
@@ -52,6 +53,23 @@ function seed(opts: {
 		],
 	);
 }
+
+it("summarizes by known kind and state without exposing unregistered kind strings", () => {
+	seed({ id: "a", kind: "unknown-private-a" });
+	seed({ id: "b", kind: "unknown-private-b" });
+	seed({ id: "c", claimState: "pending" });
+	seed({ id: "d", claimState: "dead_letter" });
+	expect(summarizeDurableWork(db, ["webhook_intake"])).toEqual([
+		{ kind: "unknown", claim_state: "pending", count: 2, oldest_age_ms: expect.any(Number) },
+		{
+			kind: "webhook_intake",
+			claim_state: "dead_letter",
+			count: 1,
+			oldest_age_ms: expect.any(Number),
+		},
+		{ kind: "webhook_intake", claim_state: "pending", count: 1, oldest_age_ms: expect.any(Number) },
+	]);
+});
 
 describe("getDurableWork", () => {
 	it("returns the row by id", () => {

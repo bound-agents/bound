@@ -3,7 +3,9 @@
 // point. Arguments are parsed by Stricli: one route per command, nested route
 // maps for the `config`/`skill`/`webhook`/`task`/`db` families.
 
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
+import { join } from "node:path";
+import { runWorkspoolOperator } from "@bound/agent";
 import { getSiteId } from "@bound/core";
 import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
@@ -98,6 +100,7 @@ COMMANDS:
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
   effort show|set|clear      Show or change runtime reasoning effort (no restart)
   drain <new-hub>            Graceful hub decommissioning
+  workspool list|redrive|purge  Inspect or recover durable work on this host
   keygen --alg <alg>         Stage a host identity keypair (ml-dsa-87)
   pubkey --alg <alg>         Print a staged host public key for keyring.json
   skill list                 List all skills with usage telemetry
@@ -328,6 +331,7 @@ const FAMILY_USAGE = {
 	db: "Usage: boundctl db vacuum",
 	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
 	rollout: "Usage: boundctl rollout {status|set <version>|clear|resume}",
+	workspool: "Usage: boundctl workspool {list|redrive|purge} [--data-dir DIR]",
 } as const;
 
 /**
@@ -1625,6 +1629,103 @@ const mcpRoutes = buildRouteMap({
 	},
 });
 
+async function runLocalWorkspool(ctx: CliContext, dataDir: string, args: Record<string, string>) {
+	let code = 0;
+	const failed = await guarded(ctx.io, `workspool ${args.action}`, () => {
+		using db = new Database(join(dataDir, "bound.db"), {
+			create: false,
+			readonly: args.action === "list",
+		});
+		db.run("PRAGMA busy_timeout = 5000");
+		const result = runWorkspoolOperator(args, { db });
+		code = result.exitCode;
+		if (code === 0) ctx.io.log(result.stdout.trimEnd());
+		else ctx.io.error(result.stdout.trimEnd());
+	});
+	exitWith(ctx, failed || code);
+}
+
+const workspoolRoutes = buildRouteMap({
+	docs: { brief: "Inspect and recover this host's durable work queue" },
+	routes: {
+		list: buildCommand({
+			docs: { brief: "List dead letters and stale work with payload previews" },
+			parameters: {
+				flags: {
+					dataDir: dataDirFlag,
+					staleMs: stringFlag("Staleness threshold in milliseconds", "ms"),
+				},
+			},
+			async func(this: CliContext, { dataDir, staleMs }: DataDirFlags & { staleMs?: string }) {
+				await runLocalWorkspool(this, dataDir, {
+					action: "list",
+					...(staleMs !== undefined && { "stale-ms": staleMs }),
+				});
+			},
+		}),
+		redrive: buildCommand({
+			docs: { brief: "Retry a row by ID, or all dead letters of one kind" },
+			parameters: {
+				flags: {
+					dataDir: dataDirFlag,
+					id: stringFlag("Row ID", "id"),
+					kind: stringFlag("Work kind", "kind"),
+					allDeadLettered: booleanFlag("Retry all dead letters of the selected kind"),
+				},
+			},
+			async func(
+				this: CliContext,
+				{
+					dataDir,
+					id,
+					kind,
+					allDeadLettered,
+				}: DataDirFlags & { id?: string; kind?: string; allDeadLettered: boolean },
+			) {
+				await runLocalWorkspool(this, dataDir, {
+					action: "redrive",
+					id: id ?? "",
+					kind: kind ?? "",
+					"all-dead-lettered": String(allDeadLettered),
+				});
+			},
+		}),
+		purge: buildCommand({
+			docs: { brief: "Permanently remove eligible rows" },
+			parameters: {
+				flags: {
+					dataDir: dataDirFlag,
+					kind: stringFlag("Restrict to this work kind", "kind"),
+					olderThan: stringFlag("Minimum age in milliseconds", "ms"),
+					deadLettered: booleanFlag("Remove dead letters only"),
+					allUnclaimed: booleanFlag("Also remove eligible pending rows"),
+					force: booleanFlag("Allow fresh and peer-targeted pending rows"),
+				},
+			},
+			async func(
+				this: CliContext,
+				flags: DataDirFlags & {
+					kind?: string;
+					olderThan?: string;
+					deadLettered: boolean;
+					allUnclaimed: boolean;
+					force: boolean;
+				},
+			) {
+				await runLocalWorkspool(this, flags.dataDir, {
+					action: "purge",
+					...(flags.kind !== undefined && { kind: flags.kind }),
+					...(flags.olderThan !== undefined && { "older-than": flags.olderThan }),
+					"dead-lettered": String(flags.deadLettered),
+					"all-unclaimed": String(flags.allUnclaimed),
+					force: String(flags.force),
+				});
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({}, (io) => io.error(FAMILY_USAGE.workspool)),
+	},
+});
+
 const app = buildApplication<CliContext>(
 	buildRouteMap({
 		docs: { brief: "Bound orchestrator management CLI" },
@@ -1653,6 +1754,7 @@ const app = buildApplication<CliContext>(
 			task: taskRoutes,
 			db: dbRoutes,
 			rollout: rolloutRoutes,
+			workspool: workspoolRoutes,
 		},
 	}),
 	{

@@ -10,7 +10,7 @@ import {
 	createClusterConfigMcpTaskRefStore,
 	createDocumentsMcpServer,
 	createVisualizerMcpServer,
-	createWorkspoolCommand,
+	createWorkspoolStatusCommand,
 	type DocumentSource,
 	generateMCPCommands,
 	generateRemoteMCPProxyCommands,
@@ -52,7 +52,7 @@ async function syncLinuxExecutorCommands(
 	try {
 		await executor.syncCommands(
 			[
-				createWorkspoolCommand(),
+				createWorkspoolStatusCommand(),
 				createBmsMcpCommand(),
 				createBmsInstallCommand(),
 				...mcpCommands,

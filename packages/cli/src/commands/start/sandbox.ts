@@ -8,7 +8,7 @@ import {
 	createBmsInstallCommand,
 	createBmsMcpCommand,
 	createRelayResourceReader,
-	createWorkspoolCommand,
+	createWorkspoolStatusCommand,
 	generateRemoteMCPProxyCommands,
 	MCP_RESOURCE_MOUNT,
 	McpResourceFs,
@@ -111,9 +111,9 @@ export async function initSandbox(
 			);
 		}
 
-		// Only MCP commands (local + remote) go through the bash dispatch path now
+		// Bridge guest-safe built-ins and local/remote MCP commands.
 		const allDefinitions = [
-			createWorkspoolCommand(),
+			createWorkspoolStatusCommand(),
 			createBmsMcpCommand(),
 			createBmsInstallCommand(),
 			...mcpCommands,

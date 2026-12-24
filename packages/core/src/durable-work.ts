@@ -837,7 +837,7 @@ export function deadLetterPendingDurableWork(
 }
 
 /**
- * Operator/agent manual recovery for one wedged transfer: reclaim a specific
+ * Operator manual recovery for one wedged transfer: reclaim a specific
  * `transferring` row. The by-id sibling of {@link sweepStaleTransferringDurableWork}
  * for the `workspool redrive` path, with no transfer-timeout guard — an operator
  * naming a row has already judged it stuck. It DOES respect the attempt cap: a
@@ -1050,7 +1050,7 @@ export type PurgeSelector =
 export const PURGE_UNCLAIMED_FLOOR_MS = 60 * 60 * 1000;
 
 /**
- * Operator/agent on-demand purge of local durable-work residue (the `workspool
+ * Operator on-demand purge of local durable-work residue (the `boundctl workspool
  * purge` surface). Physical DELETE is correct here: `durable_work` is local-only
  * and never synced (invariant #3), so there is no tombstone contract to honor.
  *

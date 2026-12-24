@@ -477,6 +477,24 @@ boundctl resume
 `stop` sets the cluster-wide emergency flag. Hosts stop autonomous task execution after
 receiving the synced change; the web UI and manual commands remain available.
 
+### `boundctl workspool`
+
+Run these commands from an operator shell on the host that owns the queue. Pass `--data-dir DIR` after the subcommand if the host uses a data directory other than `data/`. The commands open the existing database and work even when the daemon is stopped.
+
+```text
+boundctl workspool list [--stale-ms MS]
+boundctl workspool redrive --id ROW_ID
+boundctl workspool redrive --kind KIND --all-dead-lettered
+boundctl workspool purge [--kind KIND] --dead-lettered [--older-than MS]
+boundctl workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
+```
+
+- `list` shows dead letters and stale rows with payload excerpts. Treat the output as sensitive.
+- `redrive` puts an eligible row back in the queue after you fix the cause of failure. It does not wake an idle thread. Inspect the row before replaying work that could repeat an external action.
+- `purge` permanently deletes matching rows. `--all-unclaimed` also includes eligible old local pending work. `--force` removes the pending age floor and includes work queued for offline peers.
+
+The sandbox command `workspool status` reports counts and ages only. It cannot show payloads, retry work, or delete rows.
+
 ### `boundctl restore`
 
 Preview a point-in-time restore:

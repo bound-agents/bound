@@ -25,7 +25,7 @@ Read [`design/architecture.md`](design/architecture.md) first for the 13-package
 - [`design/architecture.md`](design/architecture.md) — monorepo package graph, request/sync/relay data flow, and database overview
 - [`design/core-infrastructure.md`](design/core-infrastructure.md) — `@bound/shared` and `@bound/core`: domain types, `Result<T, E>`, events, Zod config schemas/loader, SQLite schema, Kysely read repositories, transactional outbox
 - [`design/sync-protocol.md`](design/sync-protocol.md) — `@bound/sync`: `mlkem1024-mldsa87` handshake, XChaCha20-Poly1305 framing, HLC cursors, reducers, consistency digests, change-log pruning, relay transport
-- [`design/durable-work-spool.md`](design/durable-work-spool.md) — host-local `durable_work` spool, `workspool` sandbox command, local intake reconciliation, and transfer/socket recovery
+- [`design/durable-work-spool.md`](design/durable-work-spool.md) — host-local `durable_work` spool, `workspool` guest status and `boundctl workspool` recovery, local intake reconciliation, and transfer/socket recovery
 - [`design/agent-system.md`](design/agent-system.md) — `@bound/agent` and `@bound/loop`: loop state machine, context assembly telescope, warm/cold prompt caching, native tools, scheduler, MCP bridge, single-path delegation
 - [`design/sandbox.md`](design/sandbox.md) — `@bound/sandbox` VFS, OCC persistence, unkernel shell, and `boundless` OS write-confinement sandboxes (seatbelt, bubblewrap, Windows AppContainer lowbox)
 - [`design/inference-backends.md`](design/inference-backends.md) — `@bound/llm`: provider drivers, AI SDK bridge, dynamic model catalog, `ModelRouter`, route health

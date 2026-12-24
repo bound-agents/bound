@@ -243,7 +243,7 @@ At boot, `drainFreelistOnStartup(db)` runs `PRAGMA incremental_vacuum(freePages)
    - *`"multi-host"` (`sync_state` has >= 1 row):* Deletes `change_log WHERE hlc <= getMinConfirmedHlc(db)`. When `minHlc === HLC_ZERO` (any registered peer has never acknowledged), nothing is deleted; an offline spoke holds `MIN(last_confirmed)` fixed until it catches up.
 2. **`pruneRelayCycles(db, 30)`:** Deletes local `relay_cycles` telemetry older than 30 days.
 3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour.
-4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `workspool purge`.
+4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `boundctl workspool purge`.
 5. **`runIncrementalVacuum(db)`:** Runs `PRAGMA incremental_vacuum(8192)` (`32 MiB` reclaimed per tick at `4 KiB` pages).
 
 ---

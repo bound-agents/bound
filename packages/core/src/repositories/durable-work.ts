@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { PASSIVE_INTAKE_KINDS, RELAY_RESPONSE_KINDS } from "@bound/shared";
-import { type NotNull, sql } from "kysely";
+import { expressionBuilder, type NotNull, sql } from "kysely";
+import type { BoundDatabase } from "../db-types";
 import {
 	type DurableWorkClaimState,
 	type DurableWorkInspectionRow,
@@ -15,6 +16,30 @@ const fullDurableWorkRows = () =>
 		.selectFrom("durable_work")
 		.selectAll()
 		.$narrowType<{ claim_state: DurableWorkClaimState }>();
+
+/** Guest diagnostics: project only aggregate metadata and never echo unknown kind text. */
+export function summarizeDurableWork(db: Database, knownKinds: readonly string[]) {
+	const eb = expressionBuilder<BoundDatabase, "durable_work">();
+	const kind = eb.case().when("kind", "in", knownKinds).then(eb.ref("kind")).else("unknown").end();
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("durable_work")
+			.select((eb) => [
+				kind.as("kind"),
+				"claim_state",
+				eb.fn.countAll<number>().as("count"),
+				sql<
+					number | null
+				>`CAST((julianday('now') - julianday(MIN(created_at))) * 86400000 AS INTEGER)`.as(
+					"oldest_age_ms",
+				),
+			])
+			.groupBy(["claim_state", kind])
+			.orderBy("kind")
+			.orderBy("claim_state"),
+	);
+}
 
 export function listDurableWorkForInspection(
 	db: Database,

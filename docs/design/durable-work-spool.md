@@ -33,7 +33,7 @@ An incomplete inference part is acknowledged, but its bytes stay available until
 Kind-specific ownership rules:
 
 - **Active relay failure dispositions:** `sync` request rows missing `source_site` (where responses cannot be addressed) and requests throwing `RelayResponseRoutingError` dead-letter immediately under their claim token. Inbound `SPOOL_TRANSFER` on a hub backfills a missing `source_site` only when `senderIsOriginator` is true (direct spoke-to-hub hop). Transient handler infrastructure throws leave the row `processing` for crash recovery until `attempt_count >= DURABLE_WORK_MAX_ATTEMPTS` (3), then dead-letter it.
-- **Dispatch and `client_tool_call` rows (`packages/core/src/dispatch.ts`):** `claimPending` and `hasPending` claim only `user_message`, `notification`, and `tool_result` rows. When a nested aux loop resolves a client tool inline without yielding, `consumePendingDispatchByIdempotencyKey` retires the un-claimed `tool_result` wakeup directly (`pending -> consumed`). `client_tool_call` rows store their bound WebSocket session in `payload.connection_id`; acknowledged calls retire to `consumed` (`last_error = NULL`), while timed-out, disconnected, or cancelled calls retire to `consumed` with `last_error = 'client_tool_call expired'` so late client results are ignored (`hasExpiredClientToolCall`) and `workspool redrive` cannot resend them.
+- **Dispatch and `client_tool_call` rows (`packages/core/src/dispatch.ts`):** `claimPending` and `hasPending` claim only `user_message`, `notification`, and `tool_result` rows. When a nested aux loop resolves a client tool inline without yielding, `consumePendingDispatchByIdempotencyKey` retires the un-claimed `tool_result` wakeup directly (`pending -> consumed`). `client_tool_call` rows store their bound WebSocket session in `payload.connection_id`; acknowledged calls retire to `consumed` (`last_error = NULL`), while timed-out, disconnected, or cancelled calls retire to `consumed` with `last_error = 'client_tool_call expired'` so late client results are ignored (`hasExpiredClientToolCall`) and `boundctl workspool redrive` cannot resend them.
 - **Scheduled `task_fire` dispositions (`packages/agent/src/scheduler.ts`):** The rendezvous winner enqueues a `task_fire` row keyed by `task-fire:<task_id>:<scheduled_at>`. On claim, `processPendingTaskFire` re-reads the live `tasks` row: malformed payloads dead-letter immediately; deleted, paused, moved-on, or peer-claimed bindings acknowledge as stale no-ops; a binding still `claimed` or `running` under *this* host (crash window before task eviction) releases back to `pending` attempt-neutrally to retry after eviction; live due bindings execute `pending -> claimed` CAS and `runTask` before acknowledging.
 
 ## Recovery mechanics
@@ -74,14 +74,16 @@ A peer-targeted row can stall in `transferring` if `SPOOL_TRANSFER` leaves the h
 
 ## `workspool` command
 
-Use `workspool` in the `bms_bash` sandbox shell (`packages/agent/src/workspool-command.ts`) to inspect this host's `durable_work` table, redrive recoverable failures, or purge local residue. It operates only on the host executing the command.
+The `bms_bash` bridge exposes only `workspool status`: counts and oldest creation ages in milliseconds grouped by kind and claim state. Unregistered kinds are grouped under `unknown`. The bridge does not read row identifiers, payloads, idempotency keys, or error text, and cannot change the queue. Agent calls and guest programs have the same access.
+
+For row inspection or manual recovery, run `boundctl workspool` from an operator shell on the host that owns the spool. It opens the existing local database directly; `--data-dir DIR` selects a data directory other than `data/`. It works with the daemon stopped. Redrive changes the row to `pending`; it does not send an in-process wakeup or guarantee delivery. The normal consumer must pick up the row, and an idle thread may need its next dispatch trigger.
 
 ```text
-workspool list [--stale-ms MS]
-workspool redrive --id ROW_ID
-workspool redrive --kind KIND --all-dead-lettered
-workspool purge [--kind KIND] --dead-lettered [--older-than MS]
-workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
+boundctl workspool list [--stale-ms MS]
+boundctl workspool redrive --id ROW_ID
+boundctl workspool redrive --kind KIND --all-dead-lettered
+boundctl workspool purge [--kind KIND] --dead-lettered [--older-than MS]
+boundctl workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--force]
 ```
 
 - **`list`** (read-only) returns JSON rows (`id`, `kind`, `age_ms`, `idempotency_key`, `claim_state`, `attempt_count`, `last_error`, and a 512-char `payload_preview`) for all `dead_letter` rows, `pending` or `processing` rows with `created_at` older than `--stale-ms` (default `3600000` / 1 hour), and `transferring` rows with `claimed_at` older than `--stale-ms`.
