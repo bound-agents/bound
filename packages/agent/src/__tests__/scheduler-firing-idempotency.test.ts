@@ -314,6 +314,40 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		expect(count("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?", threadId)).toBe(2);
 	});
 
+	it("starts the heartbeat loop before scanning the outbox audit", async () => {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		insertThread(threadId);
+		insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt: new Date().toISOString() });
+		const mark = () =>
+			count(
+				"SELECT COUNT(*) AS c FROM semantic_memory WHERE key = '_validation:outbox-audit-last-run'",
+			);
+		db.run("DELETE FROM semantic_memory WHERE key LIKE '_validation:%-last-run'");
+		using queries = spyOn(db, "query");
+		using prepares = spyOn(db, "prepare");
+		const startedAudit = () =>
+			[...queries.mock.calls, ...prepares.mock.calls].some(([sql]) =>
+				/MIN\("?timestamp"?\).*FROM "?change_log"?/i.test(sql),
+			);
+		let auditAtLoopStart: boolean | undefined;
+		const { stop } = new Scheduler(makeCtx(), () => ({
+			run: async () => {
+				auditAtLoopStart = startedAudit();
+				return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
+			},
+		})).start(10);
+		try {
+			await waitFor(() => taskRow(taskId).run_count === 1);
+			expect(auditAtLoopStart).toBe(false);
+			expect(startedAudit()).toBe(true);
+			expect(mark()).toBe(1);
+		} finally {
+			stop();
+			db.run("DELETE FROM semantic_memory WHERE key LIKE '_validation:%-last-run'");
+		}
+	});
+
 	it("excludes the lease settle wait from scheduler preflight timing", async () => {
 		const taskId = randomUUID();
 		const threadId = randomUUID();

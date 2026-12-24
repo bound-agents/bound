@@ -12,11 +12,14 @@
  *     yet ban.
  *   - Local-only test setup that snuck into production paths.
  *
- * The audit query: for every synced-table row in the auditable
- * window (see "evidence horizon" below), check that `change_log`
- * contains at least one entry with matching `(table_name, row_id)`.
- * If not, the row was inserted/updated without going through the
- * outbox helpers — sync would not propagate it to other hosts.
+ * The audit checks visited rows in the evidence window for any retained
+ * `(table_name, row_id)` outbox entry. It does not verify the logged image:
+ * a direct update to a row with an older surviving entry can still go unnoticed.
+ *
+ * Tables without a tombstone-inclusive time index rotate through bounded
+ * slices. A row changed behind the cursor may not be seen before evidence is
+ * pruned, even if it was eligible when written. This includes late arrivals,
+ * backdated writes, and tombstones; physical deletes leave no row to inspect.
  *
  * Documented narrow exceptions:
  *
@@ -55,10 +58,8 @@
  *     lifetime of a deployed system, not at the moment of pruning.
  *
  * Findings are returned on the report's `violations` array and logged by
- * the heartbeat; they are NOT persisted to `semantic_memory`. Only the
- * `_validation:outbox-audit-last-run` cadence marker is written.
- *
- * Cadence: hourly from `heartbeat-context.ts`.
+ * heartbeat maintenance; they are NOT persisted to `semantic_memory`. Only the
+ * `_validation:outbox-audit-last-run` cadence marker is written after a full pass.
  */
 
 import type { Database } from "bun:sqlite";
@@ -66,13 +67,16 @@ import {
 	getChangeLogHorizon,
 	prepareOutboxAuditEvidence,
 	prepareOutboxAuditPages,
+	readOutboxAuditCursors,
 	SYNCED_TABLE_NAMES,
+	saveOutboxAuditCursors,
 } from "@bound/core";
 import { drainValidation } from "./validation-batches";
 import { isValidationDue, recordValidationRun } from "./validation-entries";
 
 const VALIDATION_INTERVAL_MS = 60 * 60 * 1000;
 const OUTBOX_AUDIT_LAST_RUN_KEY = "_validation:outbox-audit-last-run";
+const FALLBACK_PAGE_BUDGET = 16;
 
 /**
  * Stability threshold — rows whose `modified_at` is within this
@@ -103,9 +107,8 @@ export interface OutboxAuditReport {
  * lower bound for audit eligibility — older rows have ambiguous
  * provenance (entry pruned vs entry never written) and are skipped.
  *
- * Computed BEFORE `updateLastRun` so the validator's own
- * bookkeeping write doesn't accidentally tighten its own horizon
- * when this is the very first run on a fresh node.
+ * Sample the horizon before recording the cadence marker so the validator's
+ * own bookkeeping cannot anchor an otherwise empty log.
  */
 function getEvidenceHorizon(db: Database): string | null {
 	return getChangeLogHorizon(db);
@@ -128,13 +131,13 @@ export function* outboxAuditSteps(
 	let startedAt = performance.now();
 	const evidenceHorizon = getEvidenceHorizon(db);
 
-	updateLastRun(db, siteId, nowMs);
 	logStep?.("outbox-audit-setup", startedAt);
 
 	// No surviving change_log entries → the audit has no anchor
 	// and cannot distinguish bypass from pruned-but-legitimate. Skip
 	// cleanly rather than flag every row in the database.
 	if (evidenceHorizon === null) {
+		updateLastRun(db, siteId, nowMs);
 		return {
 			rowsExamined: 0,
 			violationsFound: 0,
@@ -151,26 +154,39 @@ export function* outboxAuditSteps(
 	let tablesScanned = 0;
 
 	const hasEntry = prepareOutboxAuditEvidence(db);
+	const cursors = readOutboxAuditCursors(db);
+	let progressChanged = false;
 	for (const table of SYNCED_TABLE_NAMES) {
-		const queries = prepareOutboxAuditPages(db, table);
-		if (!queries) continue;
+		// Yield before every table and page so the scheduler can recheck its lease.
+		yield;
+		const pages = prepareOutboxAuditPages(
+			db,
+			table,
+			evidenceHorizon,
+			stabilityCutoff,
+			cursors[table],
+		);
+		if (!pages) continue;
 		tablesScanned++;
-		const { end, page, candidates } = queries;
-		if (end == null) continue;
-		let cursor = Number.MIN_SAFE_INTEGER;
 		let remaining = 1000;
-		while (cursor < end && remaining > 0) {
+		let fallbackPages = 0;
+		for (;;) {
 			startedAt = performance.now();
-			const next = page(cursor, end)?.n;
-			if (next == null) break;
-			const rows = candidates(cursor, next, evidenceHorizon, stabilityCutoff, remaining);
-			cursor = next;
-			remaining -= rows.length;
-			rowsExamined += rows.length;
+			const page = pages.next();
+			if (page.done) {
+				if (cursors[table] !== undefined) {
+					delete cursors[table];
+					progressChanged = true;
+				}
+				break;
+			}
+			const { rows, next } = page.value;
 			// Between batches pruning may have removed evidence. Never call a
 			// missing entry a violation against a stale lower bound.
-			const horizon = getEvidenceHorizon(db);
+			const horizon = rows.length > 0 ? getEvidenceHorizon(db) : null;
 			for (const row of rows) {
+				if (row.snapshot) continue;
+				rowsExamined++;
 				if (
 					horizon !== null &&
 					row.modified_at >= horizon &&
@@ -178,12 +194,21 @@ export function* outboxAuditSteps(
 				) {
 					violations.push({ table, row_id: row.row_id, modified_at: row.modified_at });
 				}
+				if (--remaining === 0) break;
 			}
 			logStep?.(`outbox-audit-batch:${table}`, startedAt);
+			if (next) {
+				cursors[table] = next;
+				progressChanged = true;
+				fallbackPages++;
+			}
+			if (remaining === 0 || fallbackPages === FALLBACK_PAGE_BUDGET) break;
 			yield;
 		}
 	}
 
+	if (progressChanged) saveOutboxAuditCursors(db, cursors);
+	updateLastRun(db, siteId, nowMs);
 	return {
 		rowsExamined,
 		violationsFound: violations.length,

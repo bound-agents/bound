@@ -56,11 +56,13 @@ describe("buildHeartbeatContext maintenance + validation branches", () => {
 
 	it("runs all siteId-gated maintenance and validation sweeps without error", async () => {
 		// Import lazily so the module-load cost isn't on the shared describe path.
-		const { buildHeartbeatContext } = await import("../heartbeat-context");
+		const { buildHeartbeatContext, runHeartbeatValidations } = await import("../heartbeat-context");
 		const logs: CapturedLog[] = [];
 		// Fresh DB: no last-run markers, so all three validation gates fire.
-		const out = await buildHeartbeatContext(db, null, { siteId: SITE, logger: makeLogger(logs) });
+		const options = { siteId: SITE, logger: makeLogger(logs) };
+		const out = buildHeartbeatContext(db, null, options);
 		expect(out).toContain("scheduled heartbeat check");
+		await runHeartbeatValidations(db, options, () => true);
 		// The validation sweeps wrote their last-run markers.
 		const markers = db
 			.prepare(
@@ -226,7 +228,7 @@ describe("buildHeartbeatContext outbox-audit reporting (#370)", () => {
 	}
 
 	it("logs capped structured violations, persists none, and drains legacy finding rows", async () => {
-		const { buildHeartbeatContext } = await import("../heartbeat-context");
+		const { buildHeartbeatContext, runHeartbeatValidations } = await import("../heartbeat-context");
 		const db = createDatabase(":memory:");
 		applySchema(db);
 		applyMetricsSchema(db);
@@ -259,7 +261,9 @@ describe("buildHeartbeatContext outbox-audit reporting (#370)", () => {
 		);
 
 		const logs: CapturedRecord[] = [];
-		await buildHeartbeatContext(db, null, { siteId: SITE, logger: recordingLogger(logs) });
+		const options = { siteId: SITE, logger: recordingLogger(logs) };
+		buildHeartbeatContext(db, null, options);
+		await runHeartbeatValidations(db, options, () => true);
 
 		const violationLogs = logs.filter((l) => l.msg === "[heartbeat] Outbox audit violation");
 		expect(violationLogs).toHaveLength(10);

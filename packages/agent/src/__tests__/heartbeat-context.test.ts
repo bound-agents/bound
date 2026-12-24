@@ -21,7 +21,7 @@ import {
 } from "@bound/core";
 import type { Logger } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { buildHeartbeatContext } from "../heartbeat-context";
+import { buildHeartbeatContext, runHeartbeatValidations } from "../heartbeat-context";
 
 describe("buildHeartbeatContext", () => {
 	let tmpDir: string;
@@ -478,6 +478,18 @@ describe("buildHeartbeatContext", () => {
 		expect(context).toContain("First heartbeat run - no previous check to compare against.");
 	});
 
+	it("does not stamp cadence when the firing stops during validation", async () => {
+		let checks = 0;
+		await runHeartbeatValidations(db, { siteId }, () => ++checks === 1);
+		expect(checks).toBeGreaterThan(1);
+		const count = db
+			.query<{ n: number }, []>(
+				"SELECT COUNT(*) AS n FROM semantic_memory WHERE key IN ('_validation:outbox-audit-last-run', '_validation:stable-prefix-drift-last-run')",
+			)
+			.get()?.n;
+		expect(count).toBe(0);
+	});
+
 	for (const index of DEFERRED_INDEXES.filter(({ table }) => table === "change_log")) {
 		it(`defers both change_log validations while ${index.name} is missing, including after a build failure`, async () => {
 			const path = join(tmpDir, `${index.name}.db`);
@@ -504,12 +516,13 @@ describe("buildHeartbeatContext", () => {
 					)
 					.get()?.n;
 
-			await buildHeartbeatContext(validationDb, null, opts);
+			await runHeartbeatValidations(validationDb, opts, () => true);
 			const failed = buildDeferredIndexesOffThread(path, {
 				indexes: [{ name: index.name, sql: "CREATE INDEX broken_index ON missing_table (id)" }],
 			});
 			await expect(failed.done).rejects.toThrow(/no such table/);
-			const context = await buildHeartbeatContext(validationDb, null, opts);
+			const context = buildHeartbeatContext(validationDb, null, opts);
+			await runHeartbeatValidations(validationDb, opts, () => true);
 			expect(context).toContain("## Anomaly Detection");
 			expect(statements().some((sql) => auditQuery.test(sql) || driftQuery.test(sql))).toBe(false);
 			expect(markerCount()).toBe(0);
@@ -525,7 +538,7 @@ describe("buildHeartbeatContext", () => {
 			]);
 
 			await buildDeferredIndexesOffThread(path, { indexes: [index] }).done;
-			await buildHeartbeatContext(validationDb, null, opts);
+			await runHeartbeatValidations(validationDb, opts, () => true);
 			expect(statements().some((sql) => auditQuery.test(sql))).toBe(true);
 			expect(statements().some((sql) => driftQuery.test(sql))).toBe(true);
 			expect(markerCount()).toBe(2);

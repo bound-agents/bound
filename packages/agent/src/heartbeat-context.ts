@@ -23,6 +23,8 @@ import { drainValidationInBatches } from "./validation/validation-batches";
 const DEFAULT_INSTRUCTIONS =
 	"Review system state. If advisories need attention, address them. If tasks have failed, investigate. Otherwise, note what you observed.";
 
+type HeartbeatOptions = { siteId?: string; logger?: Logger; taskId?: string };
+
 /** Per-row outbox-audit violations logged per run; the rest are summarized. */
 const OUTBOX_AUDIT_LOG_SAMPLE_CAP = 10;
 const CHANGE_LOG_VALIDATION_INDEXES = new Set(
@@ -33,17 +35,7 @@ export function buildHeartbeatContext(
 	db: Database,
 	lastRunAt: string | null,
 	options?: HeartbeatOptions,
-): Promise<string> {
-	return drainValidationInBatches(heartbeatSteps(db, lastRunAt, options));
-}
-
-type HeartbeatOptions = { siteId?: string; logger?: Logger; taskId?: string };
-
-function* heartbeatSteps(
-	db: Database,
-	lastRunAt: string | null,
-	options?: HeartbeatOptions,
-): Generator<void, string> {
+): string {
 	const log = (step: string, startedAt: number) =>
 		logSlowStep(options?.logger, "[heartbeat] Slow setup step", step, startedAt, {
 			taskId: options?.taskId,
@@ -111,114 +103,6 @@ function* heartbeatSteps(
 		}
 	}
 
-	const nowMs = Date.now();
-	const auditDue =
-		siteId && timed("outbox-audit-due", () => shouldRunOutboxAuditValidation(db, nowMs));
-	const driftDue =
-		siteId &&
-		timed("stable-prefix-drift-due", () => shouldRunStablePrefixDriftValidation(db, nowMs));
-	// Check the schema, not the worker's lifecycle: a failed build can leave
-	// individual indexes missing until the next boot. Keep both cadence markers
-	// untouched so the next eligible heartbeat can run the checks.
-	const missingIndexes =
-		auditDue || driftDue
-			? listMissingDeferredIndexes(db).filter((name) => CHANGE_LOG_VALIDATION_INDEXES.has(name))
-			: [];
-	if (missingIndexes.length > 0) {
-		options?.logger?.info("[heartbeat] change_log validations skipped: required indexes missing", {
-			indexes: missingIndexes,
-		});
-	}
-
-	// Run outbox audit hourly. Surfaces synced-table rows whose
-	// modified_at has no matching change_log entry — a runtime
-	// detector for direct writes that bypass the
-	// insertRow/updateRow/softDelete helpers. The static check at
-	// `scripts/validate-outbox-invariant.ts` catches the common
-	// raw-SQL-string case at commit time; this catches dynamic
-	// constructions and library-introduced bypasses at runtime.
-	if (siteId && auditDue && missingIndexes.length === 0) {
-		const startedAt = performance.now();
-		try {
-			const report = yield* outboxAuditSteps(db, siteId, nowMs, log);
-			if (report.evidenceHorizon === null) {
-				options.logger?.info(
-					"[heartbeat] Outbox audit: no surviving change_log entries — audit skipped (evidence horizon empty)",
-				);
-			} else if (report.violationsFound > 0) {
-				options.logger?.info(
-					`[heartbeat] Outbox audit: ${report.violationsFound} violations across ${report.tablesScanned} tables (${report.rowsExamined} rows examined, horizon ${report.evidenceHorizon})`,
-				);
-				// Logs are the durable home for findings (kept out of
-				// semantic_memory, #370). Cap the per-row records so a broad
-				// bypass cannot flood the log either.
-				const samples = report.violations.slice(0, OUTBOX_AUDIT_LOG_SAMPLE_CAP);
-				for (const violation of samples) {
-					options.logger?.warn("[heartbeat] Outbox audit violation", { ...violation });
-				}
-				if (report.violations.length > samples.length) {
-					options.logger?.warn("[heartbeat] Outbox audit violations truncated", {
-						logged: samples.length,
-						total: report.violations.length,
-					});
-				}
-			}
-		} catch (validationError) {
-			options.logger?.warn("[heartbeat] Outbox audit validation error (advisory, non-blocking)", {
-				error: String(validationError),
-			});
-		} finally {
-			log("outbox-audit-total", startedAt);
-		}
-	}
-
-	// Run stable-prefix drift validation hourly. Surfaces leaks where
-	// two consecutive cold rebuilds within the same cache TTL window
-	// produced different `stableSubsectionHash` values — i.e. the bytes
-	// the provider's prefix cache locks on shifted without anything
-	// the renderer declares as relevant having changed. See
-	// `validation/run-stable-prefix-drift-validation.ts` for the
-	// full diagnosis story (compose vs collect).
-	if (siteId && driftDue && missingIndexes.length === 0) {
-		const startedAt = performance.now();
-		try {
-			const report = yield* stablePrefixDriftSteps(db, siteId, nowMs, log);
-			if (report.composeDriftCount > 0 || report.collectDriftCount > 0 || report.unknownCount > 0) {
-				// Unknown pairs (cross-host producers, pruned change_log history)
-				// are counted, not warned: they carry no leak evidence (#304).
-				options.logger?.info(
-					`[heartbeat] Stable-prefix drift: ${report.composeDriftCount} compose, ${report.collectDriftCount} collect leaks detected over ${report.pairsExamined} pairs (${report.unknownCount} unclassifiable)`,
-				);
-				// One structured record per leak. Logs are the durable home for
-				// drift findings: rare bug-signals queried when they fire, kept
-				// out of semantic_memory so that namespace stays bounded.
-				for (const leak of report.leaks) {
-					options.logger?.warn("[heartbeat] Stable-prefix drift leak", {
-						flavor: leak.flavor,
-						thread_id: leak.thread_id,
-						prev_turn_id: leak.prev_turn_id,
-						curr_turn_id: leak.curr_turn_id,
-						prev_created_at: leak.prev_created_at,
-						curr_created_at: leak.curr_created_at,
-						prev_hash: leak.prev_hash,
-						curr_hash: leak.curr_hash,
-						prev_input_fp: leak.prev_input_fp,
-						curr_input_fp: leak.curr_input_fp,
-					});
-				}
-			}
-		} catch (validationError) {
-			options.logger?.warn(
-				"[heartbeat] Stable-prefix drift validation error (advisory, non-blocking)",
-				{
-					error: String(validationError),
-				},
-			);
-		} finally {
-			log("stable-prefix-drift-total", startedAt);
-		}
-	}
-
 	const instructions = timed("standing-instructions", () => loadStandingInstructions(db));
 	const advisorySection = timed("advisory-section", () => buildAdvisorySection(db, lastRunAt));
 	const taskSection = timed("task-section", () => buildTaskSection(db, lastRunAt));
@@ -246,6 +130,100 @@ ${threadSection}
 
 Review the above and take action on anything that needs attention.
 If nothing needs attention, respond briefly with what you observed.`;
+}
+
+/** Advisory checks run alongside the loop, under its firing lease. */
+export async function runHeartbeatValidations(
+	db: Database,
+	options: HeartbeatOptions & { siteId: string },
+	keepGoing: () => boolean,
+): Promise<void> {
+	const { siteId, logger } = options;
+	let nowMs: number;
+	let auditDue: boolean;
+	let driftDue: boolean;
+	const log = (name: string, startedAt: number) =>
+		logSlowStep(logger, "[heartbeat] Slow validation step", name, startedAt, {
+			taskId: options.taskId,
+		});
+	try {
+		if (!keepGoing()) return;
+		nowMs = Date.now();
+		auditDue = shouldRunOutboxAuditValidation(db, nowMs);
+		driftDue = shouldRunStablePrefixDriftValidation(db, nowMs);
+		if (!auditDue && !driftDue) return;
+		// Check schema, not worker lifecycle: a failed build can leave indexes
+		// missing. Leave both cadence markers untouched in that case.
+		const missingIndexes = listMissingDeferredIndexes(db).filter((name) =>
+			CHANGE_LOG_VALIDATION_INDEXES.has(name),
+		);
+		if (missingIndexes.length > 0) {
+			logger?.info("[heartbeat] change_log validations skipped: required indexes missing", {
+				indexes: missingIndexes,
+			});
+			return;
+		}
+	} catch (error) {
+		logger?.warn("[heartbeat] Validation setup error (advisory, non-blocking)", {
+			error: String(error),
+		});
+		return;
+	}
+	// Drift scans its recent lookback first; the outbox pass has a bounded
+	// per-table fallback slice even when the retained corpus is much larger.
+	try {
+		if (driftDue) {
+			const started = performance.now();
+			const report = await drainValidationInBatches(
+				stablePrefixDriftSteps(db, siteId, nowMs, log),
+				keepGoing,
+			);
+			log("stable-prefix-drift-total", started);
+			if (report && (report.composeDriftCount || report.collectDriftCount || report.unknownCount)) {
+				logger?.info(
+					`[heartbeat] Stable-prefix drift: ${report.composeDriftCount} compose, ${report.collectDriftCount} collect leaks detected over ${report.pairsExamined} pairs (${report.unknownCount} unclassifiable)`,
+				);
+				for (const leak of report.leaks)
+					logger?.warn("[heartbeat] Stable-prefix drift leak", { ...leak });
+			}
+		}
+	} catch (error) {
+		logger?.warn("[heartbeat] Stable-prefix drift validation error (advisory, non-blocking)", {
+			error: String(error),
+		});
+	}
+	try {
+		if (!auditDue || !keepGoing()) return;
+		const started = performance.now();
+		const report = await drainValidationInBatches(
+			outboxAuditSteps(db, siteId, nowMs, log),
+			keepGoing,
+		);
+		log("outbox-audit-total", started);
+		if (!report) return;
+		if (report.evidenceHorizon === null) {
+			logger?.info(
+				"[heartbeat] Outbox audit: no surviving change_log entries — audit skipped (evidence horizon empty)",
+			);
+		} else if (report.violationsFound > 0) {
+			logger?.info(
+				`[heartbeat] Outbox audit: ${report.violationsFound} violations across ${report.tablesScanned} tables (${report.rowsExamined} rows examined, horizon ${report.evidenceHorizon})`,
+			);
+			const samples = report.violations.slice(0, OUTBOX_AUDIT_LOG_SAMPLE_CAP);
+			for (const violation of samples)
+				logger?.warn("[heartbeat] Outbox audit violation", { ...violation });
+			if (report.violations.length > samples.length) {
+				logger?.warn("[heartbeat] Outbox audit violations truncated", {
+					logged: samples.length,
+					total: report.violations.length,
+				});
+			}
+		}
+	} catch (error) {
+		logger?.warn("[heartbeat] Outbox audit validation error (advisory, non-blocking)", {
+			error: String(error),
+		});
+	}
 }
 
 function loadStandingInstructions(db: Database): string {

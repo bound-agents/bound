@@ -159,8 +159,6 @@ export function* stablePrefixDriftSteps(
 	logStep?: (step: string, startedAt: number) => void,
 ): Generator<void, StablePrefixDriftReport> {
 	let startedAt = performance.now();
-	// Record the run BEFORE scanning so an empty window still records a pass.
-	recordValidationRun(db, siteId, DRIFT_LAST_RUN_KEY, "validation:stable-prefix-drift", nowMs);
 
 	const cutoff = new Date(nowMs - LOOKBACK_HOURS * 60 * 60 * 1000).toISOString();
 	const endRowid =
@@ -290,6 +288,9 @@ export function* stablePrefixDriftSteps(
 		logStep?.("stable-prefix-drift-batch", startedAt);
 		yield;
 	}
+
+	// Do not suppress the retry after shutdown or lease loss mid-sweep.
+	recordValidationRun(db, siteId, DRIFT_LAST_RUN_KEY, "validation:stable-prefix-drift", nowMs);
 
 	return {
 		pairsExamined,

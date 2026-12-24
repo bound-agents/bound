@@ -1,5 +1,5 @@
 import Database from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
 import {
 	outboxAuditSteps,
@@ -81,6 +81,8 @@ describe("runOutboxAuditValidation (integration)", () => {
 		db = new Database(":memory:");
 		applySchema(db);
 	});
+
+	afterEach(() => db.close());
 
 	it("returns zero violations on empty corpus", () => {
 		// Empty change_log → no evidence horizon → audit cleanly skips.
@@ -224,21 +226,108 @@ describe("runOutboxAuditValidation (integration)", () => {
 		expect(horizon !== null && horizon > ANCIENT).toBe(true);
 	});
 
-	it("yields across pages even when none of the visited rows qualify", () => {
+	it("caps qualifying rows, not visited rows or snapshot-exempt rows", () => {
+		seedHorizonAnchor(db);
+		db.run(
+			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+			INSERT INTO semantic_memory (id, key, value, created_at, modified_at)
+			SELECT 'candidate-' || i, 'candidate-' || i, 'v', ?, ? FROM n`,
+			[STABLE_PAST, STABLE_PAST],
+		);
+		db.run(`INSERT INTO snapshot_applied_rows (table_name, row_id, modified_at)
+			SELECT 'semantic_memory', id, modified_at FROM semantic_memory WHERE id LIKE 'candidate-%' AND rowid < 201`);
+		const report = runOutboxAuditValidation(db, SITE_ID, FIXED_NOW);
+		expect(report.rowsExamined).toBe(1000);
+		expect(report.violationsFound).toBe(999);
+	});
+
+	it("does not page through old rows when a modified_at index is available", () => {
 		seedHorizonAnchor(db);
 		const old = new Date(FIXED_NOW - 24 * 60 * 60 * 1000).toISOString();
+		const batches = () => {
+			let count = 0;
+			const steps = outboxAuditSteps(db, SITE_ID, FIXED_NOW, (step) => {
+				if (step === "outbox-audit-batch:semantic_memory") count++;
+			});
+			let result = steps.next();
+			while (!result.done) result = steps.next();
+			return { count, examined: result.value.rowsExamined };
+		};
+		const baseline = batches();
 		db.run(
 			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 768)
 			INSERT INTO semantic_memory (id, key, value, created_at, modified_at)
 			SELECT 'old-' || i, 'old-' || i, 'v', ?, ? FROM n`,
 			[old, old],
 		);
-		const steps = outboxAuditSteps(db, SITE_ID, FIXED_NOW);
-		for (let batch = 0; batch < 4; batch++) expect(steps.next().done).toBe(false);
-		const end = steps.next();
-		expect(end.done).toBe(true);
-		if (end.done) expect(end.value.violations).toEqual([]);
+		db.run("DELETE FROM semantic_memory WHERE key = '_validation:outbox-audit-last-run'");
+		expect(batches()).toEqual(baseline);
+		expect(baseline.examined).toBe(1);
 	});
+
+	for (const table of ["messages", "files"] as const) {
+		it(`bounds ${table} pages over old history and resumes the saved position`, () => {
+			seedHorizonAnchor(db);
+			const old = new Date(FIXED_NOW - 24 * 60 * 60 * 1000).toISOString();
+			const insert = (count: number, prefix: string, modified: string) => {
+				// One digest bucket, deterministic order. Give both the old and the
+				// changed rows old creation dates; include soft-deleted candidates.
+				const sequence = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?)`;
+				const id = `printf('%s-%08d-same', ?, i)`;
+				if (table === "messages") {
+					db.run(
+						`${sequence} INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted)
+						SELECT ${id}, 'test-thread', 'user', 'test', ?, ?, 'test-site', i % 2 FROM n`,
+						[count, prefix, old, modified],
+					);
+				} else {
+					db.run(
+						`${sequence} INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, deleted)
+						SELECT ${id}, printf('/fixture/%s/%d', ?, i), hex(zeroblob(CASE WHEN i % 8 = 0 THEN 32768 ELSE 1 END)),
+							CASE WHEN i % 8 = 0 THEN 65536 ELSE 2 END, ?, ?, i % 2 FROM n`,
+						[count, prefix, prefix, old, modified],
+					);
+				}
+			};
+			const run = () => {
+				let pages = 0;
+				const steps = outboxAuditSteps(db, SITE_ID, FIXED_NOW, (step) => {
+					if (step === `outbox-audit-batch:${table}`) pages++;
+				});
+				let step = steps.next();
+				while (!step.done) step = steps.next();
+				return { pages, findings: step.value.violations.filter((row) => row.table === table) };
+			};
+
+			insert(2, "z-changed", STABLE_PAST);
+			expect(run().findings).toHaveLength(2);
+			insert(100, "a-changed", STABLE_PAST);
+			insert(4352, "b-old", old);
+			const first = run();
+			expect(first.pages).toBeLessThanOrEqual(16);
+			// The old population exceeds even origin/main's 256-row page budget.
+			// Descending makes the first slice start at z; later runs must resume
+			// through the old rows to reach a rather than restarting at z.
+			expect(first.findings).toHaveLength(2);
+			// Remove the actual cursor row. Restart must use its ordering key, not
+			// look the row up. A completed rotation can subsequently wrap to z.
+			db.run(
+				table === "messages"
+					? "DELETE FROM messages WHERE id = ?"
+					: "DELETE FROM files WHERE id = ?",
+				["b-old-00003843-same"],
+			);
+			for (let pass = 0; pass < 7; pass++) {
+				const next = run();
+				expect(next.pages).toBeLessThanOrEqual(16);
+				expect(next.findings).toHaveLength(0);
+			}
+			const resumed = run();
+			expect(resumed.pages).toBeLessThanOrEqual(16);
+			expect(resumed.findings).toHaveLength(100);
+			expect(resumed.findings.every(({ row_id }) => row_id.startsWith("a-changed-"))).toBe(true);
+		});
+	}
 
 	it("cadence gate fires once per hour", () => {
 		expect(shouldRunOutboxAuditValidation(db, FIXED_NOW)).toBe(true);

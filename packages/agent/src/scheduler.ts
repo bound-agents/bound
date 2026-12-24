@@ -43,7 +43,7 @@ import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
 import { foldEventWakeup } from "./event-payload";
 import { reportFriction } from "./friction";
-import { buildHeartbeatContext } from "./heartbeat-context";
+import { buildHeartbeatContext, runHeartbeatValidations } from "./heartbeat-context";
 import {
 	recordAgentOperationalMetric,
 	recordSchedulerClaimDelay,
@@ -988,6 +988,7 @@ export class Scheduler {
 	private eventDepth = 0;
 	private runningTasks = new Map<string, { leaseId: string; startedAt: Date }>();
 	private intakePaused = false;
+	private heartbeatValidationActive = false;
 	private operatorUserId: string;
 
 	constructor(
@@ -2066,7 +2067,7 @@ export class Scheduler {
 						preflightStartedAt,
 						{ taskId: task.id },
 					);
-					heartbeatContent = await buildHeartbeatContext(this.ctx.db, task.last_run_at, {
+					heartbeatContent = buildHeartbeatContext(this.ctx.db, task.last_run_at, {
 						siteId: this.ctx.siteId,
 						logger: this.ctx.logger,
 						taskId: task.id,
@@ -2464,9 +2465,40 @@ export class Scheduler {
 					detail: null,
 				});
 				try {
-					result = await context.with(trace.setSpan(context.active(), rootSpan), () =>
+					const loop = context.with(trace.setSpan(context.active(), rootSpan), () =>
 						agentLoop.run(),
 					);
+					let validations: Promise<void> | undefined;
+					let loopFailed = false;
+					let validationDeadline = Infinity;
+					if (task.type === "heartbeat" && !this.heartbeatValidationActive) {
+						this.heartbeatValidationActive = true;
+						validations = runHeartbeatValidations(
+							this.ctx.db,
+							{ siteId: this.ctx.siteId, logger: this.ctx.logger, taskId: task.id },
+							() =>
+								!loopFailed &&
+								performance.now() < validationDeadline &&
+								this.running &&
+								!this.intakePaused &&
+								verifyLeaseStillHeld(this.ctx.db, task.id, this.ctx.siteId, leaseId).held,
+						).finally(() => {
+							this.heartbeatValidationActive = false;
+						});
+					}
+					try {
+						result = await loop;
+					} catch (error) {
+						loopFailed = true;
+						throw error;
+					} finally {
+						// Keep the lease through cleanup, but do not keep a finished
+						// heartbeat busy while advisory work drains a large backlog.
+						// The cooperative deadline is checked between pages; an
+						// unfinished check keeps its previous cadence/progress.
+						validationDeadline = performance.now() + 250;
+						await validations;
+					}
 				} catch (err) {
 					rootSpan.recordException(err instanceof Error ? err : new Error(String(err)));
 					rootSpan.addEvent("bound.scheduler.outcome", {
