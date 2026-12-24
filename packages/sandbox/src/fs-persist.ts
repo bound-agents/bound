@@ -15,7 +15,7 @@ import type { IFileSystem } from "./vfs";
 export interface PersistResult {
 	changes: number;
 	conflicts: number;
-	/** Every hash mismatch, whether or not the local operation was applied. */
+	/** Paths whose active state differs from both the baseline and the requested state. */
 	conflictPaths: string[];
 	/** Paths whose operations were committed, including deletes. */
 	changedPaths: string[];
@@ -100,6 +100,9 @@ export async function persistWorkspaceChanges(
 							.update(Buffer.from(active.content ?? "", active.is_binary === 1 ? "base64" : "utf8"))
 							.digest("hex")
 					: undefined;
+				// The requested state is already committed. Absence matches a delete, but
+				// a tombstone's old bytes cannot satisfy a create or update.
+				if (currentHash === postSnapshot.get(change.path)) continue;
 				if (currentHash !== preSnapshotHash) {
 					conflictPaths.push(change.path);
 					conflictCount++;

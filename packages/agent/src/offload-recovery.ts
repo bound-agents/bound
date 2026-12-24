@@ -3,11 +3,11 @@
  *
  * A tool result above TOOL_RESULT_OFFLOAD_THRESHOLD is persisted as a short
  * pointer (`buildOffloadMessage`) naming a VFS path under
- * `/home/user/.tool-results/`; the payload itself lives in the synced `files`
- * table once the loop's FS_PERSIST stage commits it. The pointer's own `bash
- * cat` hint only works while the file is hydrated into the sandbox, and the
- * row can be deleted (workspace cleanup, `rm`) or never persisted (a crash
- * between the tool result and FS_PERSIST).
+ * `/home/user/.tool-results/`. The daemon commits the offload to `files`
+ * before publishing the result pointer. The pointer's own `bash cat` hint
+ * only works while the file is hydrated into the sandbox. Older pointers
+ * may predate persistence, and any offload can be deleted by workspace
+ * cleanup or `rm`.
  *
  * At assembly time each pointer is resolved against `files`:
  *   - live row   → the pointer gains an exact, paged SQL recovery route over

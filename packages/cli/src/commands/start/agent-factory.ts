@@ -25,7 +25,7 @@ import {
 	WebSearchService,
 } from "@bound/agent";
 import type { AppContext, VaultKeyResolver } from "@bound/core";
-import { listClientSessionSiteIdsByThreadId } from "@bound/core";
+import { findFileByPathActive, listClientSessionSiteIdsByThreadId } from "@bound/core";
 import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
@@ -35,6 +35,7 @@ import {
 	type McpAppBinding,
 	type McpCallRecord,
 	persistWorkspaceChanges,
+	snapshotWorkspace,
 } from "@bound/sandbox";
 import {
 	BOUND_NAMESPACE,
@@ -367,7 +368,28 @@ export function createAgentLoopFactory(
 			rehydrateFs,
 			writeFile: clusterFsObj
 				? async (path: string, content: string): Promise<void> => {
-						await clusterFsObj.fs.writeFile(path, content);
+						const fs = clusterFsObj.fs;
+						await fs.writeFile(path, content);
+						// This adapter writes tool offloads, whose pointers are published before
+						// FS_PERSIST. Commit just this file; ordinary workspace edits stay staged.
+						const previousHash = preSnapshot?.get(path);
+						const before = previousHash ? new Map([[path, previousHash]]) : new Map();
+						const after = await snapshotWorkspace(fs, { paths: [path] });
+						const persisted = await persistWorkspaceChanges(
+							appContext.db,
+							appContext.siteId,
+							before,
+							after,
+							appContext.eventBus,
+							undefined,
+							fs,
+						);
+						if (!persisted.ok) throw persisted.error;
+						const hash = after.get(path);
+						if (!hash || findFileByPathActive(appContext.db, path)?.content !== content) {
+							throw new Error("Tool offload did not reach the file store");
+						}
+						preSnapshot?.set(path, hash);
 					}
 				: undefined,
 			capturePreSnapshot: async (): Promise<void> => {

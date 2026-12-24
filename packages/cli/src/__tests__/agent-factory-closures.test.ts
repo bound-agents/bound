@@ -25,6 +25,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	findFileByPathActive,
+	findMemoryValueByKey,
 	insertRow,
 	listMessagesByThread,
 } from "@bound/core";
@@ -52,6 +53,8 @@ class ToolThenTextBackend implements LLMBackend {
 	constructor(
 		private readonly command: string,
 		private readonly finalText: string,
+		private readonly background = false,
+		private readonly beforeReply?: () => Promise<void>,
 	) {}
 
 	async *chat(): AsyncGenerator<StreamChunk> {
@@ -61,7 +64,7 @@ class ToolThenTextBackend implements LLMBackend {
 			yield {
 				type: "tool_use_args" as const,
 				id: "call_1",
-				partial_json: JSON.stringify({ command: this.command }),
+				partial_json: JSON.stringify({ command: this.command, background: this.background }),
 			};
 			yield { type: "tool_use_end" as const, id: "call_1" };
 			yield {
@@ -76,6 +79,7 @@ class ToolThenTextBackend implements LLMBackend {
 			};
 			return;
 		}
+		await this.beforeReply?.();
 		yield { type: "text" as const, content: this.finalText };
 		yield {
 			type: "done" as const,
@@ -584,6 +588,112 @@ describe("createAgentLoopFactory — platform tool projection", () => {
 			expect(tools.some((t) => t.function?.name === "discord_send")).toBe(true);
 		}
 	});
+});
+
+describe("createAgentLoopFactory — overlapping workspace persistence", () => {
+	it("does not flush a completed background offload again in a later turn of the same thread", async () => {
+		const db = makeDb();
+		const appContext = makeAppContext(db);
+		const clusterFs = createClusterFs({ db, siteId: appContext.siteId });
+		const userId = seedUser(db);
+		const threadId = seedWebThread(db, userId);
+		const release = Promise.withResolvers<void>();
+		const output = "x".repeat(60_000);
+		const fileChanges: string[] = [];
+		appContext.eventBus.on("file:changed", ({ path }) => fileChanges.push(path));
+		const sandbox = makeSandbox(async () => {
+			await release.promise;
+			return { stdout: output, stderr: "", exitCode: 0 };
+		});
+		let replies = 0;
+		let changesBeforeLaterFlush = 0;
+		const backend = new ToolThenTextBackend("slow-command", "done", true, async () => {
+			if (++replies !== 2) return;
+			// The later turn has captured its baseline before reaching inference.
+			release.resolve();
+			await factory.backgroundTools.whenIdle();
+			changesBeforeLaterFlush = fileChanges.length;
+		});
+		const factory = createAgentLoopFactory(appContext, makeRouter(backend), sandbox, clusterFs);
+		try {
+			await factory({ threadId, userId }).run();
+			expect(factory.backgroundTools.list(threadId)).toHaveLength(1);
+			await factory({ threadId, userId }).run();
+			expect(changesBeforeLaterFlush).toBe(1);
+			expect(fileChanges).toHaveLength(1);
+			const path = fileChanges[0];
+			expect(findFileByPathActive(db, path)?.content).toBe(output);
+			expect(db.query("SELECT * FROM change_log WHERE table_name = 'files'").all()).toHaveLength(1);
+			expect(
+				listMessagesByThread(db, threadId).some((m) =>
+					m.content.includes("[Workspace file changes]"),
+				),
+			).toBe(false);
+			expect(findMemoryValueByKey(db, `_internal.file_thread.${path}`)).toBeNull();
+		} finally {
+			release.resolve();
+			await factory.backgroundTools.whenIdle();
+			factory.backgroundTools.shutdown();
+		}
+	});
+
+	it.each(["aux", "main"])(
+		"keeps file attribution with the %s loop that committed identical bytes first",
+		async (firstWriter) => {
+			const db = makeDb();
+			const appContext = makeAppContext(db);
+			const clusterFs = createClusterFs({ db, siteId: appContext.siteId });
+			const userId = seedUser(db);
+			const mainThread = seedWebThread(db, userId);
+			const aux = seedAuxThread(db, userId);
+			const path = "/workspace/shared.txt";
+			const laterStarted = Promise.withResolvers<void>();
+			const firstFinished = Promise.withResolvers<void>();
+			const events: string[] = [];
+			appContext.eventBus.on("file:changed", ({ path }) => events.push(path));
+			const start = (kind: string, first: boolean) => {
+				const sandbox = makeSandbox(async () => {
+					if (first) await laterStarted.promise;
+					else {
+						laterStarted.resolve();
+						await firstFinished.promise;
+					}
+					await clusterFs.fs.writeFile(path, "same bytes");
+					return { stdout: "written", stderr: "", exitCode: 0 };
+				});
+				const router = makeRouter(new ToolThenTextBackend("write", "done"));
+				const factory = createAgentLoopFactory(appContext, router, sandbox, clusterFs);
+				return kind === "main"
+					? factory({ threadId: mainThread, userId }).run()
+					: factory.createAuxLoopRunner({ platform: "web" })({
+							...aux,
+							persona: "a focused aux",
+							modelHint: "mock-model",
+							allowlistedTools: null,
+							instructions: "write the file",
+							userId,
+							parentThreadId: mainThread,
+						});
+			};
+			const first = start(firstWriter, true).finally(firstFinished.resolve);
+			const later = start(firstWriter === "aux" ? "main" : "aux", false).finally(
+				laterStarted.resolve,
+			);
+			await Promise.all([first, later]);
+			expect(events).toEqual([path]);
+			expect(findFileByPathActive(db, path)?.content).toBe("same bytes");
+			expect(findMemoryValueByKey(db, `_internal.file_thread.${path}`)?.value).toBe(
+				firstWriter === "aux" ? aux.threadId : mainThread,
+			);
+			for (const threadId of [mainThread, aux.threadId]) {
+				expect(
+					listMessagesByThread(db, threadId).some((m) =>
+						m.content.includes("[Workspace file changes]"),
+					),
+				).toBe(false);
+			}
+		},
+	);
 });
 
 describe("createAgentLoopFactory — aux runner sandbox + persist", () => {

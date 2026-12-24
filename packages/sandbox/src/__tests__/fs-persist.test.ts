@@ -1,7 +1,7 @@
 import Database from "bun:sqlite";
 import { beforeEach, describe, expect, test } from "bun:test";
 
-import { applySchema, findFileByPathActive, insertRow } from "@bound/core";
+import { applySchema, findFileByPathActive, insertRow, softDelete } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 
 import { createClusterFs, hydrateWorkspace, snapshotWorkspace } from "../cluster-fs";
@@ -287,17 +287,49 @@ describe("Filesystem Persistence with OCC", () => {
 			"test-site",
 		);
 		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
-		await fs.writeFile(path, "y");
-		await persistWorkspaceChanges(
+		// Matching bytes on a tombstone must not suppress recreation.
+		await fs.writeFile(path, "x");
+		expect(
+			await persistWorkspaceChanges(
+				db,
+				"test-site",
+				new Map(),
+				await snapshotWorkspace(fs),
+				eventBus,
+				undefined,
+				fs,
+			),
+		).toEqual({
+			ok: true,
+			value: { changes: 1, conflicts: 0, conflictPaths: [], changedPaths: [path] },
+		});
+		expect(findFileByPathActive(db, path)).toMatchObject({ id: path, content: "x", deleted: 0 });
+	});
+
+	test("does not write or report a conflict when another writer already deleted the file", async () => {
+		const path = "/workspace/removed.txt";
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		await fs.writeFile(path, "original");
+		const before = await snapshotWorkspace(fs, { paths: [path] });
+		const now = new Date().toISOString();
+		insertRow(
 			db,
+			"files",
+			{ id: path, path, content: "original", size_bytes: 8, created_at: now, modified_at: now },
 			"test-site",
-			new Map(),
-			await snapshotWorkspace(fs),
-			eventBus,
-			undefined,
-			fs,
 		);
-		expect(findFileByPathActive(db, path)?.content).toBe("y");
+		softDelete(db, "files", path, "other-site");
+		const fileLog = db.query("SELECT * FROM change_log WHERE table_name = 'files'");
+		const originalLog = fileLog.all();
+		const events: string[] = [];
+		eventBus.on("file:changed", ({ path }) => events.push(path));
+		expect(await persistWorkspaceChanges(db, "test-site", before, new Map(), eventBus)).toEqual({
+			ok: true,
+			value: { changes: 0, conflicts: 0, conflictPaths: [], changedPaths: [] },
+		});
+		expect(findFileByPathActive(db, path)).toBeNull();
+		expect(fileLog.all()).toEqual(originalLog);
+		expect(events).toEqual([]);
 	});
 
 	test("a concurrently created path with a newer timestamp wins", async () => {

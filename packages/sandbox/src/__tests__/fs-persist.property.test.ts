@@ -109,16 +109,15 @@ test("persistence refines byte-level LWW and emits only committed row changes", 
 					site,
 				);
 				if (local !== undefined) await fs.writeFile(path, Uint8Array.from(local));
-				const localChanged = local === undefined || !Buffer.from(local).equals(Buffer.from(before));
-				const conflict =
-					localChanged &&
-					(remote === undefined || !Buffer.from(remote).equals(Buffer.from(before)));
+				const equal = (a: number[] | undefined, b: number[] | undefined) =>
+					a === undefined || b === undefined ? a === b : Buffer.from(a).equals(Buffer.from(b));
+				const needsWrite = !equal(local, before) && !equal(local, remote);
+				const conflict = needsWrite && !equal(remote, before);
 				if (conflict) conflicts.push(path);
-				const applied = localChanged && !(conflict && remoteWins);
+				const applied = needsWrite && !(conflict && remoteWins);
 				const value = applied ? local : remote;
 				if (value !== undefined) expected.set(path, value);
-				if (applied && (local !== undefined || remote !== undefined))
-					changed.set(path, local === undefined ? "deleted" : "modified");
+				if (applied) changed.set(path, local === undefined ? "deleted" : "modified");
 			}
 			const observed = new Map<string, string>();
 			events.on("file:changed", ({ path, operation }) => {
@@ -139,6 +138,7 @@ test("persistence refines byte-level LWW and emits only committed row changes", 
 			if (!result.ok) throw result.error;
 			expect(result.value.changes).toBe(changed.size);
 			expect(result.value.conflicts).toBe(conflicts.length);
+			expect(result.value.changedPaths.sort()).toEqual([...changed.keys()].sort());
 			expect(result.value.conflictPaths.sort()).toEqual(conflicts.sort());
 			expect(observed).toEqual(changed);
 			const reloaded = createClusterFs(config);
