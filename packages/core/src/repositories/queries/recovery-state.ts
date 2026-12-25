@@ -35,7 +35,7 @@ export function prepareRecoveryTable(db: Database, table: SyncedTableName) {
 	return { pk, columns };
 }
 
-/** A page is bounded by row count and projected bytes; a large row travels alone. */
+/** Local merge can read an oversized singleton; bounded transfer must not materialize it. */
 export function readRecoveryRowPage(
 	db: Database,
 	table: SyncedTableName,
@@ -43,29 +43,31 @@ export function readRecoveryRowPage(
 	after: string | undefined,
 	limit: number,
 	byteBudget = RECOVERY_PAGE_BYTES,
+	transferPhase?: "deleted" | "live",
 ): { rows: Array<Record<string, unknown>>; complete: boolean; oversized: boolean } {
 	validateRecoveryPageLimit(limit);
 	if (!Number.isSafeInteger(byteBudget) || byteBudget < 1 || byteBudget > RECOVERY_PAGE_BYTES) {
 		throw new Error("Invalid recovery transfer page byte budget");
 	}
 	return db.transaction(() => {
-		const { key, pk, source, range, candidateCount, take } = recoveryPagePrefix(
-			db,
-			table,
-			columns,
-			after,
-			limit,
-			byteBudget,
-		);
+		const prefix = recoveryPagePrefix(db, table, columns, after, limit, byteBudget, transferPhase);
+		const { key, pk, source, range, candidateCount, take } = prefix;
 		const oversized = take === 0 && candidateCount > 0;
+		if (oversized && transferPhase !== undefined) {
+			return { rows: [], complete: false, oversized };
+		}
 		const count = oversized ? 1 : take;
 		const complete = count === candidateCount && count < limit;
 		if (!count) return { rows: [], complete, oversized };
+		if (transferPhase) {
+			return {
+				rows: recoveryRowsWithRawText(db, columns, prefix, count, transferPhase),
+				complete,
+				oversized,
+			};
+		}
 		const projection = sql.join(
-			columns.map((column) => {
-				const ref = sql.ref(column);
-				return sql`${recoveryField(table, column, key)} AS ${ref}`;
-			}),
+			columns.map((column) => sql`${recoveryField(table, column, key)} AS ${sql.ref(column)}`),
 		);
 		const page = sql<Record<string, unknown>>`SELECT ${projection} FROM ${source}${range}
 			ORDER BY ${pk} ASC LIMIT ${count}`;
@@ -92,14 +94,8 @@ export function readRecoveryVerificationPage(
 ): { rows: Array<Record<string, unknown>>; complete: boolean; oversizedKey?: string } {
 	validateRecoveryPageLimit(limit);
 	if (!db.inTransaction) throw new Error("Recovery verification requires a read transaction");
-	const { key, pk, source, range, candidateCount, take } = recoveryPagePrefix(
-		db,
-		table,
-		columns,
-		after,
-		limit,
-		byteBudget,
-	);
+	const prefix = recoveryPagePrefix(db, table, columns, after, limit, byteBudget);
+	const { pk, source, range, candidateCount, take } = prefix;
 	const complete = take === candidateCount && take < limit;
 	if (take === 0) {
 		if (!candidateCount) return { rows: [], complete: true };
@@ -115,12 +111,21 @@ export function readRecoveryVerificationPage(
 		);
 		return { rows: [], oversizedKey, complete: candidateCount === 1 && candidateCount < limit };
 	}
-	// Recovery column names cannot contain digits. Keep projection aliases separate
-	// from base names so SQLite never sorts the CASE/CAST result instead of the PK.
+	return { rows: recoveryRowsWithRawText(db, columns, prefix, take), complete };
+}
+
+function recoveryRowsWithRawText(
+	db: Database,
+	columns: readonly string[],
+	{ table, key, pk, source, range }: ReturnType<typeof recoveryPagePrefix>,
+	take: number,
+	phase?: "deleted" | "live",
+) {
+	// Keep projection aliases distinct from physical column names so the seek stays indexed.
 	const aliases = columns.map((_, index) => `v${index}`);
 	const projection = sql.join(
 		columns.map((column, index) => {
-			const value = recoveryField(table, column, key);
+			const value = recoveryField(table, column, key, phase);
 			// Pass TEXT through as raw UTF-8; tag unsupported BLOB rather than
 			// confusing it with TEXT or materializing its body.
 			return sql`CASE typeof(${value}) WHEN 'text' THEN CAST(${value} AS BLOB)
@@ -130,10 +135,9 @@ export function readRecoveryVerificationPage(
 	const page = sql<Record<string, unknown>>`SELECT ${projection}
 		FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${take}`;
 	const values = getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) });
-	const rows = values.map((row) =>
+	return values.map((row) =>
 		Object.fromEntries(columns.map((column, index) => [column, row[aliases[index]]])),
 	);
-	return { rows, complete };
 }
 
 export function readRecoveryVerificationCell(
@@ -184,12 +188,28 @@ export function readRecoveryVerificationRange(
 	return row.bytes;
 }
 
-function recoveryField(table: SyncedTableName, column: string, key: string) {
+function recoveryField(
+	table: SyncedTableName,
+	column: string,
+	key: string,
+	phase?: "deleted" | "live",
+) {
 	validateColumnName(column);
 	const ref = sql.ref(column);
-	return table === "messages" && column !== "role" && column !== key
+	if (column === key) return ref;
+	if (phase) {
+		// Keep PK and phase markers for bounded windows; never project a skipped body.
+		if (column === "deleted" || (table === "messages" && column === "role")) return ref;
+		return sql`CASE WHEN ${recoveryPageEligibility(table, phase)} THEN ${ref} END`;
+	}
+	return table === "messages" && column !== "role"
 		? sql`CASE WHEN role = 'system' THEN NULL ELSE ${ref} END`
 		: ref;
+}
+
+function recoveryPageEligibility(table: SyncedTableName, phase: "deleted" | "live") {
+	const matchesPhase = phase === "deleted" ? sql`deleted IS 1` : sql`deleted IS NOT 1`;
+	return table === "messages" ? sql`role != 'system' AND ${matchesPhase}` : matchesPhase;
 }
 
 function recoveryPagePrefix(
@@ -199,6 +219,7 @@ function recoveryPagePrefix(
 	after: string | undefined,
 	limit: number,
 	byteBudget: number,
+	phase?: "deleted" | "live",
 ) {
 	const key = recoveryPrimaryKey(table);
 	const pk = sql.ref(`${table}.${key}`);
@@ -211,10 +232,14 @@ function recoveryPagePrefix(
 		}),
 		sql` + `,
 	);
-	// Legacy system rows consume a keyset position, but their body is never read.
-	const bytes =
-		table === "messages"
-			? sql`CASE WHEN role = 'system' THEN coalesce(octet_length(${pk}), 0) + octet_length(role) ELSE ${size} END`
+	// Apply the phase predicate to the bounded key window, not the index seek:
+	// SELECT ... WHERE deleted=1 LIMIT 32 could scan the whole table for rare tombstones.
+	const keySize = sql`coalesce(octet_length(${pk}), 0)`;
+	const markerSize = table === "messages" ? sql`${keySize} + octet_length(role)` : keySize;
+	const bytes = phase
+		? sql`CASE WHEN ${recoveryPageEligibility(table, phase)} THEN ${size} ELSE ${markerSize} END`
+		: table === "messages"
+			? sql`CASE WHEN role = 'system' THEN ${markerSize} ELSE ${size} END`
 			: size;
 	const sizes = sql<{ bytes: number }>`SELECT ${bytes} AS bytes
 		FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
@@ -226,7 +251,7 @@ function recoveryPagePrefix(
 		used += candidate.bytes;
 		take++;
 	}
-	return { key, pk, source, range, candidateCount: candidates.length, take };
+	return { table, key, pk, source, range, candidateCount: candidates.length, take };
 }
 
 function recoveryRange(pk: ReturnType<typeof sql.ref>, after: string | undefined) {

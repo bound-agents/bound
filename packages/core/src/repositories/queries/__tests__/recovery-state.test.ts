@@ -83,7 +83,7 @@ function seedRecoveryPage(db: Database, table: SyncedTableName, pk: string) {
 
 for (const table of CONSISTENCY_TABLES) {
 	describe(`recovery page plans: ${table}`, () => {
-		it.each(["verify", "oversized key", "transfer"] as const)(
+		it.each(["verify", "oversized key", "transfer", "live", "deleted"] as const)(
 			"uses the primary key for %s pages",
 			(mode) => {
 				applyMetricsSchema(db);
@@ -91,8 +91,17 @@ for (const table of CONSISTENCY_TABLES) {
 				seedRecoveryPage(db, table, pk);
 				const details = [undefined, "a"].map((after) =>
 					recoveryPagePlans(() => {
-						if (mode === "transfer") readRecoveryRowPage(db, table, columns, after, 1);
-						else
+						if (mode === "transfer" || mode === "live" || mode === "deleted") {
+							readRecoveryRowPage(
+								db,
+								table,
+								columns,
+								after,
+								1,
+								undefined,
+								mode === "transfer" ? undefined : mode,
+							);
+						} else
 							db.transaction(() => {
 								readRecoveryVerificationPage(
 									db,

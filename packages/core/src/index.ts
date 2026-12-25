@@ -72,6 +72,7 @@ export * from "./credentials/store";
 export * from "./credentials/vault-key-ring";
 export * from "./credentials/webhook-secrets";
 export { createDatabase, getSiteId } from "./database";
+export { BOUND_TABLE_COLUMNS } from "./db-types";
 export {
 	buildDeferredIndexesOffThread,
 	type DeferredIndexBuild,
