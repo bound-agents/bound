@@ -279,6 +279,8 @@ export type ConsistencyResponsePayload = {
 export type RowPullRequestPayload = {
 	request_id: string;
 	tables: Array<{ table: string; pks: string[] }>;
+	/** Opt in to outcome ACKs; absent on legacy spokes. */
+	apply_report?: true;
 };
 
 export type RowPullResponsePayload = {
@@ -286,6 +288,8 @@ export type RowPullResponsePayload = {
 	table_name: string;
 	rows: Array<Record<string, unknown>>;
 	last: boolean;
+	/** A hub that consumes outcome ACKs echoes the request's opt-in. */
+	apply_report?: true;
 	col_chunk_row_id?: string;
 	col_chunk_column?: string;
 	col_chunk_index?: number;
@@ -293,9 +297,14 @@ export type RowPullResponsePayload = {
 	col_chunk_data?: string;
 };
 
-export type RowPullAckPayload = {
-	request_id: string;
+export type RowPullResult = {
+	applied: number;
+	skipped: number;
+	failed: number;
+	by_table: Record<string, { applied: number; skipped: number; failed: number }>;
 };
+
+export type RowPullAckPayload = { request_id: string } & Partial<RowPullResult>;
 
 export type ErrorPayload = {
 	code: string;

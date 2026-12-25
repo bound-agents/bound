@@ -193,9 +193,9 @@ describe("parked consistency streams on one peer", () => {
 			});
 			peer.sendFrame = send;
 			hub.wsTransport.continueRowPull(spoke.siteId);
-			await expect(second).resolves.toBe(1);
+			await expect(second).resolves.toMatchObject({ applied: 1, failed: 0 });
 			expect(await settlesWithin(first, 500)).toBe("settled");
-			await expect(first).resolves.toBe(1);
+			await expect(first).resolves.toMatchObject({ applied: 1, failed: 0 });
 		} finally {
 			for (const request of internals(spoke.wsTransport).pendingRowPullRequests.values())
 				clearTimeout(request.timer);

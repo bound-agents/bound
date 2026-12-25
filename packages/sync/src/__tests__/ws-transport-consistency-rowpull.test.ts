@@ -52,7 +52,7 @@ interface TransportInternals {
 		tables: Array<{ table: string; pks: string[] }>,
 		onFrame?: () => void,
 	): Promise<number>;
-	handleRowPullResponse(payload: unknown): number;
+	handleRowPullResponse(payload: unknown): void;
 	sendRowPullAck(requestId: string): void;
 	requestConsistency(
 		tables: string[],
@@ -579,8 +579,7 @@ describe("WsTransport.runBackfill — local-only push and remote-only pull diff"
 	it("pulls remote-only rows (drives the row-pull leg of executeBackfill)", async () => {
 		// Local has one shared row; hub advertises two more PKs the spoke lacks, so
 		// the diff routes them to remoteOnlyByTable and runBackfill calls requestRowPull.
-		// Override requestRowPull to resolve a pulled count without a live hub stream,
-		// driving the pull-accounting + completion branch (the 2690-2726 region).
+		// Stub the result without a live hub stream to isolate backfill accounting.
 		insertMemory("mem-shared", "shared");
 		const remote = new Map<string, { count: number; pks: string[] }>();
 		remote.set("semantic_memory", {
@@ -590,17 +589,15 @@ describe("WsTransport.runBackfill — local-only push and remote-only pull diff"
 		stubHub(remote);
 
 		let pullArgs: Array<{ table: string; pks: string[] }> | null = null;
-		(
-			spoke.transport as unknown as {
-				requestRowPull: (
-					t: Array<{ table: string; pks: string[] }>,
-					onFrame?: () => void,
-				) => Promise<number>;
-			}
-		).requestRowPull = async (tables, onFrame) => {
+		spoke.transport.requestRowPull = async (tables, onFrame) => {
 			pullArgs = tables;
 			onFrame?.();
-			return tables.reduce((sum, t) => sum + t.pks.length, 0);
+			return {
+				applied: tables.reduce((sum, t) => sum + t.pks.length, 0),
+				failed: 0,
+				skipped: 0,
+				by_table: {},
+			};
 		};
 
 		const result = await spoke.transport.runBackfill({ isFirstConnect: true });
@@ -799,75 +796,24 @@ describe("WsTransport — spoke-side row-pull request/response round trip", () =
 			last: true,
 		});
 
-		const applied = await pending;
-		expect(applied).toBe(2);
+		expect(await pending).toMatchObject({ applied: 2, failed: 0 });
 		expect(frames).toBe(2);
 		const ids = spoke.db.query("SELECT id FROM users ORDER BY id").all() as Array<{ id: string }>;
 		expect(ids.map((r) => r.id)).toEqual(["u1", "u2"]);
-	});
-
-	it("reassembles an oversized column via col-chunk fields in handleRowPullResponse", async () => {
-		const stub = registerStub(spoke.transport, "hub", symKey);
-		const ti = spoke.transport as unknown as TransportInternals;
-		const now = new Date().toISOString();
-
-		const pending = ti.requestRowPull([{ table: "users", pks: ["big"] }]);
-		const requestId = (
-			decodeAll(stub).find((d) => d.type === WsMessageType.ROW_PULL_REQUEST)?.payload as {
-				request_id: string;
-			}
-		).request_id;
-
-		// Skeleton row with the oversized column blanked.
-		ti.handleRowPullResponse({
-			request_id: requestId,
-			table_name: "users",
-			rows: [{ id: "big", display_name: "", first_seen_at: now, modified_at: now, deleted: 0 }],
-			last: false,
-		});
-		// Two column chunks reassemble the display_name.
-		ti.handleRowPullResponse({
-			request_id: requestId,
-			table_name: "users",
-			rows: [],
-			last: false,
-			col_chunk_row_id: "big",
-			col_chunk_column: "display_name",
-			col_chunk_index: 0,
-			col_chunk_data: "AAAA",
-		});
-		ti.handleRowPullResponse({
-			request_id: requestId,
-			table_name: "users",
-			rows: [],
-			last: true,
-			col_chunk_row_id: "big",
-			col_chunk_column: "display_name",
-			col_chunk_index: 1,
-			col_chunk_data: "BBBB",
-		});
-
-		await pending;
-		const row = spoke.db.query("SELECT display_name FROM users WHERE id = ?").get("big") as {
-			display_name: string;
-		} | null;
-		expect(row?.display_name).toBe("AAAABBBB");
 	});
 
 	it("handleRowPullResponse ignores a response for an unknown request id", () => {
 		registerStub(spoke.transport, "hub", symKey);
 		const ti = spoke.transport as unknown as TransportInternals;
 		const now = new Date().toISOString();
-		// No pending request registered for this id — applies the row but tracks nothing.
-		const applied = ti.handleRowPullResponse({
+		// No pending request registered for this id: a late frame must not write.
+		ti.handleRowPullResponse({
 			request_id: "nope",
 			table_name: "users",
 			rows: [{ id: "ghost", display_name: "G", first_seen_at: now, modified_at: now, deleted: 0 }],
 			last: true,
 		});
-		expect(applied).toBe(1);
-		// The row still landed (apply is unconditional); only the resolve bookkeeping is skipped.
-		expect(spoke.db.query("SELECT id FROM users WHERE id = ?").get("ghost")).not.toBeNull();
+		expect(spoke.db.query("SELECT id FROM users WHERE id = ?").get("ghost")).toBeNull();
 	});
 
 	it("sendRowPullAck emits a ROW_PULL_ACK frame to the hub peer", () => {

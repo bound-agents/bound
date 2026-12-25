@@ -1109,8 +1109,12 @@ export class WsSyncClient {
 	 * Remote drift means the pass had rows to pull from the hub, which includes
 	 * `hosts` heartbeat-only drift now that `hosts.modified_at` is hashed (#376).
 	 */
-	private observePartialWedge(result: { requested: number; skipped?: string }): void {
-		if (result.skipped) return;
+	private observePartialWedge(result: {
+		requested: number;
+		skipped?: string;
+		incomplete?: true;
+	}): void {
+		if (result.skipped || result.incomplete) return;
 		this.observeWedgeSignal(result.requested > 0, "remote drift");
 	}
 

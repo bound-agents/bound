@@ -73,7 +73,9 @@ import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./pee
 import {
 	applyColumnChunk as applyColumnChunkFn,
 	applySnapshotRows,
+	applySnapshotRowsWithCounts,
 	getPkColumn,
+	type RowApplyCounts,
 	replayEvents,
 	rollbackKeepingOriginalError,
 	validateTableName,
@@ -96,8 +98,10 @@ import type {
 	RelayAckPayload,
 	RelayDeliverPayload,
 	RelaySendPayload,
+	RowPullAckPayload,
 	RowPullRequestPayload,
 	RowPullResponsePayload,
+	RowPullResult,
 	SnapshotAckPayload,
 	SnapshotChunkPayload,
 	SnapshotEndPayload,
@@ -599,9 +603,31 @@ type RowPullStream = {
 	peer: PeerConnection;
 	requestId: string;
 	tables: RowPullRequestPayload["tables"];
+	applyReport: boolean;
 	timer?: Timer;
 	/** Retries the refused frame; absent while a continuation is scheduled. */
 	resume?: () => boolean;
+};
+
+// These tables have a partial UNIQUE index over live names. A local live
+// predecessor must be tombstoned before its replacement can take the name.
+const ROW_PULL_UNIQUE_NAME_TABLES = new Set(["webhooks", "rss_feeds", "checks"]);
+
+type IncomingRowPullTable = {
+	remaining: Set<string>;
+	counts: RowApplyCounts;
+	livePages: Array<Array<Record<string, unknown>>>;
+};
+
+type IncomingRowPull = {
+	peer: PeerConnection;
+	tables: Map<string, IncomingRowPullTable>;
+	resolve: (result: RowPullResult) => void;
+	reject: (error: Error) => void;
+	timer: Timer;
+	onFrame?: () => void;
+	finished: boolean;
+	applyReport: boolean;
 };
 
 /** A consistency stream parked on a refused send, waiting for the socket to drain. */
@@ -762,6 +788,8 @@ export class WsTransport {
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
 			this.abandonConsistencyRequests(replacedPeer);
+			this.abandonRowPullRequests(replacedPeer);
+			this.clearIncompleteBackfillRetry(replacedPeer);
 			this.clearSyncStreamCancelRetries(peerSiteId);
 			this.dropSyncStreams(peerSiteId);
 			this.resetCredentialsCatchUp(replacedPeer);
@@ -790,7 +818,11 @@ export class WsTransport {
 		if (peer) this.resetCredentialsCatchUp(peer);
 		// Settle consistency requests sent on this connection now, not at their
 		// five-minute deadline, so reconnect backfill is not blocked (#306).
-		if (peer) this.abandonConsistencyRequests(peer);
+		if (peer) {
+			this.abandonConsistencyRequests(peer);
+			this.abandonRowPullRequests(peer);
+			this.clearIncompleteBackfillRetry(peer);
+		}
 
 		const state = this.snapshotStates.get(peerSiteId);
 		const wasSeeding = !!state;
@@ -1025,8 +1057,9 @@ export class WsTransport {
 		}
 		this.backfillRunning = true;
 		try {
-			const result = await this.executeBackfill(false, undefined, ["credentials"]);
+			const result = await this.executeBackfill(undefined, ["credentials"]);
 			if (this.peerConnections.get(peerSiteId) !== peer) return false;
+			if (result.incomplete) this.requestIncompleteBackfillRetry(peer);
 			if (!result.coveredTables.has("credentials")) return false;
 			peer.credentials.dataCaughtUp = true;
 			this.evaluateCredentialsCatchUp(peer);
@@ -1126,6 +1159,8 @@ export class WsTransport {
 		}, 30_000);
 		// Node/Bun: don't hold the event loop open for the sweep timer alone.
 		(this.staleDurableWorkSweepTimer as { unref?: () => void }).unref?.();
+		const retryPeer = this.incompleteBackfillRetryPeer;
+		if (retryPeer) this.scheduleIncompleteBackfill(retryPeer);
 		this.config.logger?.debug("WsTransport started");
 	}
 
@@ -1154,6 +1189,8 @@ export class WsTransport {
 			this.clearSyncStreamCancelRetries(peerSiteId);
 		}
 		this.spoolRefusals.clear();
+		this.disarmIncompleteBackfillRetry();
+		for (const peer of this.peerConnections.values()) this.abandonRowPullRequests(peer);
 		this.config.logger?.debug("WsTransport stopped");
 	}
 
@@ -4334,11 +4371,58 @@ export class WsTransport {
 	private static readonly BACKFILL_COOLDOWN_MS = 5 * 60 * 1000;
 	private backfillRunning = false;
 	private lastBackfillAt = 0;
+	// Keep the retry intent for a retained peer across stop/start, but never keep
+	// a live timer while stopped. A disconnected or replaced peer loses its intent.
+	private incompleteBackfillRetryPeer?: PeerConnection;
+	private incompleteBackfillRetryTimer?: Timer;
+
+	private disarmIncompleteBackfillRetry(): void {
+		clearTimeout(this.incompleteBackfillRetryTimer);
+		this.incompleteBackfillRetryTimer = undefined;
+	}
+
+	private clearIncompleteBackfillRetry(peer: PeerConnection): void {
+		if (this.incompleteBackfillRetryPeer !== peer) return;
+		this.incompleteBackfillRetryPeer = undefined;
+		this.disarmIncompleteBackfillRetry();
+	}
+
+	private requestIncompleteBackfillRetry(peer: PeerConnection): void {
+		if (this.peerConnections.get(peer.peerSiteId) !== peer) return;
+		this.incompleteBackfillRetryPeer = peer;
+		this.scheduleIncompleteBackfill(peer);
+	}
+
+	private scheduleIncompleteBackfill(peer: PeerConnection): void {
+		if (
+			!this.running ||
+			this.incompleteBackfillRetryTimer ||
+			this.incompleteBackfillRetryPeer !== peer
+		)
+			return;
+		const timer = setTimeout(() => {
+			if (!this.running || this.incompleteBackfillRetryTimer !== timer) return;
+			this.incompleteBackfillRetryTimer = undefined;
+			if (this.peerConnections.get(peer.peerSiteId) !== peer) return;
+			void this.runBackfill({ trigger: "periodic" })
+				.then((result) => {
+					if (result.skipped) this.scheduleIncompleteBackfill(peer);
+				})
+				.catch(() => {
+					this.config.logger?.warn("[backfill] Retry of incomplete backfill failed");
+					this.scheduleIncompleteBackfill(peer);
+				});
+		}, WsTransport.BACKFILL_COOLDOWN_MS);
+		timer.unref();
+		this.incompleteBackfillRetryTimer = timer;
+	}
 	async runBackfill(opts?: { isFirstConnect?: boolean; trigger?: BackfillTrigger }): Promise<{
 		backfilled: number;
 		tables: number;
 		requested: number;
 		pulled: number;
+		incomplete?: true;
+		rowPull?: RowPullResult;
 		/** Set when no consistency pass ran, so the zero counts are not an observation. */
 		skipped?: "running" | "cooldown";
 	}> {
@@ -4365,10 +4449,16 @@ export class WsTransport {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		try {
 			const { coveredTables, ...result } = await operation.run(() =>
-				this.executeBackfill(opts?.isFirstConnect, operation),
+				this.executeBackfill(operation),
 			);
 			if (coveredTables.has("credentials")) this.markCredentialsCaughtUpByBackfill(hubPeer);
 			this.lastBackfillAt = Date.now();
+			if (result.incomplete) {
+				operation.incomplete();
+				if (hubPeer) this.requestIncompleteBackfillRetry(hubPeer);
+				return result;
+			}
+			if (hubPeer) this.clearIncompleteBackfillRetry(hubPeer);
 			operation.complete({
 				localPushCount: result.backfilled,
 				remotePullRequestedCount: result.requested,
@@ -4385,7 +4475,6 @@ export class WsTransport {
 	}
 
 	private async executeBackfill(
-		isFirstConnect?: boolean,
 		operation?: BackfillSpan,
 		onlyTables?: string[],
 	): Promise<{
@@ -4393,6 +4482,8 @@ export class WsTransport {
 		tables: number;
 		pulled: number;
 		requested: number;
+		incomplete?: true;
+		rowPull?: RowPullResult;
 		/** Tables the responder advertised (diffed or digest-matched). */
 		coveredTables: Set<string>;
 	}> {
@@ -4629,6 +4720,7 @@ export class WsTransport {
 			}
 		}
 
+		let pullResult: RowPullResult | undefined;
 		let pulled = 0;
 		let requested = 0;
 		if (remoteOnlyByTable.length > 0) {
@@ -4641,12 +4733,17 @@ export class WsTransport {
 			const rowPull = operation?.rowPull();
 			let frameCount = 0;
 			try {
-				pulled = await this.requestRowPull(remoteOnlyByTable, () => frameCount++);
-				rowPull?.complete({
+				pullResult = await this.requestRowPull(remoteOnlyByTable, () => frameCount++);
+				pulled = pullResult.applied;
+				const counts = {
 					"row_pull.requested_count": requested,
 					"row_pull.response_frame_count": frameCount,
 					"row_pull.applied_count": pulled,
-				});
+					"row_pull.skipped_count": pullResult.skipped,
+					"row_pull.failed_count": pullResult.failed,
+				};
+				if (pullResult.failed > 0) rowPull?.fail(new Error("Incomplete row pull"), counts);
+				else rowPull?.complete(counts);
 			} catch (error) {
 				rowPull?.fail(error, {
 					"row_pull.requested_count": requested,
@@ -4656,8 +4753,20 @@ export class WsTransport {
 			}
 		}
 
-		if (isFirstConnect) {
-			this.sendRowPullAck(`rp_ack_${Date.now()}`);
+		if (pullResult && pullResult.failed > 0) {
+			for (const [table, counts] of Object.entries(pullResult.by_table)) {
+				if (counts.failed > 0) coveredTables.delete(table);
+			}
+			this.config.logger?.warn("[backfill] Incomplete row pull", { byTable: pullResult.by_table });
+			return {
+				backfilled,
+				tables: tablesWithDrift,
+				pulled,
+				requested,
+				coveredTables,
+				incomplete: true,
+				rowPull: pullResult,
+			};
 		}
 
 		if (backfilled > 0 || pulled > 0) {
@@ -4668,7 +4777,14 @@ export class WsTransport {
 			});
 		}
 
-		return { backfilled, tables: tablesWithDrift, pulled, requested, coveredTables };
+		return {
+			backfilled,
+			tables: tablesWithDrift,
+			pulled,
+			requested,
+			coveredTables,
+			...(pullResult && { rowPull: pullResult }),
+		};
 	}
 
 	// ── Hub-side: row pull ───────────────────────────────────────────────
@@ -4716,7 +4832,12 @@ export class WsTransport {
 			this.pendingRowPullState.set(peerSiteId, streams);
 		}
 		if (streams.has(payload.request_id)) return;
-		const stream: RowPullStream = { peer, requestId: payload.request_id, tables: payload.tables };
+		const stream: RowPullStream = {
+			peer,
+			requestId: payload.request_id,
+			tables: payload.tables,
+			applyReport: payload.apply_report === true,
+		};
 		streams.set(stream.requestId, stream);
 		try {
 			this.streamRowPullPages(stream, 0, 0);
@@ -4808,6 +4929,7 @@ export class WsTransport {
 					table_name: table,
 					rows: remaining.slice(0, count),
 					last: isLast && count === remaining.length,
+					...(stream.applyReport && { apply_report: true }),
 				},
 				peer.symmetricKey,
 			);
@@ -4842,127 +4964,189 @@ export class WsTransport {
 		}
 	}
 
-	handleRowPullAck(peerSiteId: string, _payload: { request_id: string }): void {
+	handleRowPullAck(peerSiteId: string, payload: RowPullAckPayload): void {
 		if (!this.config.isHub) return;
 
 		// Row pull merges materialized state; it proves neither that the inbound
 		// outbox drained nor that the spoke applied an outbound HLC prefix.
-
+		if (Number.isSafeInteger(payload.failed) && (payload.failed ?? 0) > 0) {
+			this.config.logger?.warn("[row-pull] Peer reported incomplete apply", {
+				peerSiteId,
+				failed: payload.failed,
+			});
+		}
 		this.drainChangelog(peerSiteId);
 	}
 
 	// ── Spoke-side: row pull request + response ──────────────────────────
 
-	private pendingRowPullRequests = new Map<
-		string,
-		{
-			resolve: (rowsApplied: number) => void;
-			reject: (err: Error) => void;
-			timer: Timer;
-			rowsApplied: number;
-			frames: number;
-			onFrame?: () => void;
+	private pendingRowPullRequests = new Map<string, IncomingRowPull>();
+
+	private abandonRowPullRequests(peer: PeerConnection): void {
+		for (const [id, request] of this.pendingRowPullRequests) {
+			if (request.peer !== peer) continue;
+			clearTimeout(request.timer);
+			this.pendingRowPullRequests.delete(id);
+			request.reject(new Error("Row pull connection closed"));
 		}
-	>();
+	}
 
 	requestRowPull(
 		tables: Array<{ table: string; pks: string[] }>,
 		onFrame?: () => void,
-	): Promise<number> {
+	): Promise<RowPullResult> {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
-		if (!hubPeer) {
-			return Promise.reject(new Error("Not connected to hub"));
-		}
+		if (!hubPeer) return Promise.reject(new Error("Not connected to hub"));
 
 		const requestId = `rp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 		const frame = encodeFrame(
 			WsMessageType.ROW_PULL_REQUEST,
-			{ request_id: requestId, tables },
+			{ request_id: requestId, tables, apply_report: true },
 			hubPeer.symmetricKey,
 		);
-		if (!this.sendTracked(hubPeer, frame, "consistency")) {
-			return Promise.reject(new Error("Failed to send row pull request"));
+		const tableStates = new Map<string, IncomingRowPullTable>();
+		for (const { table, pks } of tables) {
+			if (!validateTableName(table)) return Promise.reject(new Error("Invalid row pull table"));
+			const state = tableStates.get(table) ?? {
+				remaining: new Set<string>(),
+				counts: { applied: 0, skipped: 0, failed: 0 },
+				livePages: [],
+			};
+			for (const pk of pks) state.remaining.add(pk);
+			tableStates.set(table, state);
 		}
-
 		const totalPks = tables.reduce((sum, t) => sum + t.pks.length, 0);
 		const timeoutMs = Math.max(300_000, Math.ceil(totalPks / 100) * 500);
-		this.config.logger?.debug("[row-pull] Request sent", {
-			requestId,
-			tables: tables.length,
-			totalPks,
-			timeoutMs,
-		});
-
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pendingRowPullRequests.delete(requestId);
 				reject(new Error(`Row pull request timed out (${Math.round(timeoutMs / 1000)}s)`));
 				this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
+				this.finishRowPullRequests();
 			}, timeoutMs);
 			this.pendingRowPullRequests.set(requestId, {
+				peer: hubPeer,
 				resolve,
 				reject,
 				timer,
-				rowsApplied: 0,
-				frames: 0,
+				tables: tableStates,
 				onFrame,
+				finished: false,
+				applyReport: false,
 			});
+			if (!this.sendTracked(hubPeer, frame, "consistency")) {
+				clearTimeout(timer);
+				this.pendingRowPullRequests.delete(requestId);
+				reject(new Error("Failed to send row pull request"));
+			}
 		});
 	}
 
-	handleRowPullResponse(payload: RowPullResponsePayload): number {
-		const req = payload.request_id
-			? this.pendingRowPullRequests.get(payload.request_id)
-			: undefined;
-		if (req) {
-			req.frames++;
-			req.onFrame?.();
-		}
-		let applied = 0;
-		if (payload.rows.length > 0) {
-			applied = applySnapshotRows(
-				this.config.db,
-				payload.table_name,
-				payload.rows,
-				this.config.logger,
-			);
-			if (req) req.rowsApplied += applied;
-		}
-
-		if (payload.col_chunk_row_id && payload.col_chunk_column && payload.col_chunk_data != null) {
-			applyColumnChunkFn(
-				this.config.db,
-				payload.table_name,
-				payload.col_chunk_row_id,
-				payload.col_chunk_column,
-				payload.col_chunk_index ?? 0,
-				payload.col_chunk_data,
-				this.config.logger,
-			);
-		}
-
-		if (payload.last && req && payload.request_id) {
-			this.config.logger?.info("[row-pull] All responses received", {
-				frames: req.frames,
-				rowsApplied: req.rowsApplied,
+	private applyPulledRows(
+		table: string,
+		state: IncomingRowPullTable,
+		rows: Array<Record<string, unknown>>,
+	): number {
+		if (rows.length === 0) return 0;
+		try {
+			const counts = applySnapshotRowsWithCounts(this.config.db, table, rows, this.config.logger);
+			state.counts.applied += counts.applied;
+			state.counts.skipped += counts.skipped;
+			state.counts.failed += counts.failed;
+			return counts.applied;
+		} catch {
+			state.counts.failed += rows.length;
+			this.config.logger?.warn("[row-pull] Could not apply row batch", {
+				table,
+				failed: rows.length,
 			});
-			clearTimeout(req.timer);
-			this.pendingRowPullRequests.delete(payload.request_id);
-			req.resolve(req.rowsApplied);
+			return 0;
+		}
+	}
+
+	handleRowPullResponse(payload: RowPullResponsePayload): number {
+		const req = this.pendingRowPullRequests.get(payload.request_id);
+		if (!req || req.finished) return 0;
+		req.onFrame?.();
+		const table = payload.table_name;
+		const state = req.tables.get(table);
+		let applied = 0;
+		if (state) {
+			const pkColumn = getPkColumn(table);
+			const requestedRows = payload.rows.filter((row) => {
+				if (!isRecord(row)) return false;
+				const pk = row[pkColumn];
+				return typeof pk === "string" && state.remaining.delete(pk);
+			});
+			if (ROW_PULL_UNIQUE_NAME_TABLES.has(table)) {
+				const tombstones = requestedRows.filter((row) => row.deleted === 1);
+				const live = requestedRows.filter((row) => row.deleted !== 1);
+				applied = this.applyPulledRows(table, state, tombstones);
+				if (live.length > 0) state.livePages.push(live);
+			} else {
+				applied = this.applyPulledRows(table, state, requestedRows);
+			}
+			// Neither current nor v0.0.333 hubs emit column chunks for row pulls.
+			// Never treat a partial row image as a successful pull.
+			if (payload.col_chunk_row_id !== undefined || payload.col_chunk_data !== undefined) {
+				state.counts.failed++;
+			}
+		}
+		if (payload.last) {
+			req.finished = true;
+			req.applyReport = payload.apply_report === true;
+			this.finishRowPullRequests();
 		}
 		return applied;
 	}
 
-	sendRowPullAck(requestId: string): void {
+	private finishRowPullRequests(): void {
+		const openTables = new Set<string>();
+		for (const req of this.pendingRowPullRequests.values()) {
+			if (!req.finished) {
+				for (const table of req.tables.keys()) openTables.add(table);
+			}
+		}
+		for (const [id, req] of this.pendingRowPullRequests) {
+			if (!req.finished) continue;
+			for (const [table, state] of req.tables) {
+				if (openTables.has(table)) continue;
+				for (const rows of state.livePages) this.applyPulledRows(table, state, rows);
+				state.livePages = [];
+			}
+			if ([...req.tables.values()].some((state) => state.livePages.length > 0)) continue;
+			clearTimeout(req.timer);
+			this.pendingRowPullRequests.delete(id);
+			const result: RowPullResult = { applied: 0, skipped: 0, failed: 0, by_table: {} };
+			for (const [table, state] of req.tables) {
+				state.counts.failed += state.remaining.size;
+				result.by_table[table] = state.counts;
+				result.applied += state.counts.applied;
+				result.skipped += state.counts.skipped;
+				result.failed += state.counts.failed;
+			}
+			if (result.failed > 0) {
+				this.config.logger?.warn("[row-pull] Incomplete apply", {
+					requestId: id,
+					byTable: result.by_table,
+				});
+			}
+			// A v0.0.333 hub treats every ACK as permission to advance cursors to
+			// wall-clock time. Its normal socket-open drain already runs without one.
+			if (req.applyReport) this.sendRowPullAck(id, result);
+			req.resolve(result);
+		}
+	}
+
+	sendRowPullAck(requestId: string, result?: RowPullResult): void {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		if (!hubPeer) return;
 
 		const frame = encodeFrame(
 			WsMessageType.ROW_PULL_ACK,
-			{ request_id: requestId },
+			{ request_id: requestId, ...result },
 			hubPeer.symmetricKey,
 		);
 		hubPeer.sendFrame(frame);
-		this.config.logger?.debug("[row-pull] ACK sent", { requestId });
 	}
 }

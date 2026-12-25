@@ -269,6 +269,7 @@ export interface BackfillSpan {
 		remotePullAppliedCount: number;
 		driftTableCount: number;
 	}): void;
+	incomplete(): void;
 	fail(error: unknown): void;
 }
 
@@ -329,7 +330,7 @@ export function startBackfill(trigger: BackfillTrigger): BackfillSpan {
 		};
 	};
 	const finish = (
-		outcome: "completed" | "failed",
+		outcome: "completed" | "incomplete" | "failed",
 		counts?: {
 			localPushCount: number;
 			remotePullRequestedCount: number;
@@ -355,7 +356,7 @@ export function startBackfill(trigger: BackfillTrigger): BackfillSpan {
 			attributes,
 		);
 		span.setStatus({
-			code: error === undefined ? SpanStatusCode.OK : SpanStatusCode.ERROR,
+			code: outcome === "completed" ? SpanStatusCode.OK : SpanStatusCode.ERROR,
 			...(error === undefined ? {} : { message: errorValue(error).message }),
 		});
 		span.end();
@@ -375,6 +376,7 @@ export function startBackfill(trigger: BackfillTrigger): BackfillSpan {
 			});
 		},
 		complete: (counts) => finish("completed", counts),
+		incomplete: () => finish("incomplete"),
 		fail: (error) => finish("failed", undefined, error),
 	};
 }

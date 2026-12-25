@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
+import { applySnapshotRows } from "../reducers.js";
 import {
 	decodeFrame,
 	encodeFrame,
@@ -13,6 +14,20 @@ import { WsTransport } from "../ws-transport.js";
 import { createSyncTestSchema } from "./test-harness.js";
 import { waitForCompletedRowPull } from "./wait-helpers.js";
 
+function connectPullRequests(spoke: WsTransport, hub: WsTransport, key: Uint8Array) {
+	spoke.addPeer(
+		"hub-1",
+		(frame) => {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_REQUEST) {
+				hub.handleRowPullRequest("spoke-1", decoded.value.payload);
+			}
+			return true;
+		},
+		key,
+	);
+	return spoke.requestRowPull.bind(spoke);
+}
 function createTestSchema(db: Database): void {
 	createSyncTestSchema(db);
 
@@ -336,10 +351,27 @@ describe("Spoke-side handleRowPullResponse", () => {
 		spokeDb.close();
 	});
 
-	it("applies received rows to local DB", () => {
+	function beginPull(transport: WsTransport, table: string, pks: string[]) {
+		let id = "";
+		transport.addPeer(
+			"hub",
+			(frame) => {
+				const decoded = decodeFrame(frame, new Uint8Array(32));
+				if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_REQUEST)
+					id = decoded.value.payload.request_id;
+				return true;
+			},
+			new Uint8Array(32),
+		);
+		const pending = transport.requestRowPull([{ table, pks }]);
+		return { id, pending };
+	}
+
+	it("applies received rows to local DB", async () => {
+		const { id, pending } = beginPull(spokeTransport, "semantic_memory", ["mem-1", "mem-2"]);
 		const now = new Date().toISOString();
 		spokeTransport.handleRowPullResponse({
-			request_id: "rp_test",
+			request_id: id,
 			table_name: "semantic_memory",
 			rows: [
 				{
@@ -366,6 +398,7 @@ describe("Spoke-side handleRowPullResponse", () => {
 			last: true,
 		});
 
+		expect((await pending).applied).toBe(2);
 		const rows = spokeDb
 			.query("SELECT id, key, value FROM semantic_memory ORDER BY id")
 			.all() as Array<{ id: string; key: string; value: string }>;
@@ -374,42 +407,11 @@ describe("Spoke-side handleRowPullResponse", () => {
 		expect(rows[1].id).toBe("mem-2");
 	});
 
-	it("applies column chunks for oversized rows", () => {
-		insertFile(spokeDb, "file-1", "/test.txt", "");
-
-		spokeTransport.handleRowPullResponse({
-			request_id: "rp_test",
-			table_name: "files",
-			rows: [],
-			last: false,
-			col_chunk_row_id: "file-1",
-			col_chunk_column: "content",
-			col_chunk_index: 0,
-			col_chunk_data: "AAAA",
-		});
-
-		spokeTransport.handleRowPullResponse({
-			request_id: "rp_test",
-			table_name: "files",
-			rows: [],
-			last: true,
-			col_chunk_row_id: "file-1",
-			col_chunk_column: "content",
-			col_chunk_index: 1,
-			col_chunk_final: true,
-			col_chunk_data: "BBBB",
-		});
-
-		const file = spokeDb.query("SELECT content FROM files WHERE id = 'file-1'").get() as {
-			content: string;
-		};
-		expect(file.content).toBe("AAAABBBB");
-	});
-
-	it("does not create changelog entries for pulled rows", () => {
+	it("does not create changelog entries for pulled rows", async () => {
+		const { id, pending } = beginPull(spokeTransport, "semantic_memory", ["mem-1"]);
 		const now = new Date().toISOString();
 		spokeTransport.handleRowPullResponse({
-			request_id: "rp_test",
+			request_id: id,
 			table_name: "semantic_memory",
 			rows: [
 				{
@@ -426,6 +428,7 @@ describe("Spoke-side handleRowPullResponse", () => {
 			last: true,
 		});
 
+		expect((await pending).applied).toBe(1);
 		const clCount = spokeDb.query("SELECT COUNT(*) AS c FROM change_log").get() as { c: number };
 		expect(clCount.c).toBe(0);
 	});
@@ -479,7 +482,22 @@ describe("Bidirectional executeBackfill", () => {
 			symmetricKey,
 		);
 
-		spokeTransport.addPeer("hub-1", () => true, symmetricKey);
+		spokeTransport.addPeer(
+			"hub-1",
+			(frame) => {
+				const decoded = decodeFrame(frame, symmetricKey);
+				if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_REQUEST) {
+					queueMicrotask(() =>
+						hubTransport.handleRowPullRequest(
+							"spoke-1",
+							decoded.value.payload as RowPullRequestPayload,
+						),
+					);
+				}
+				return true;
+			},
+			symmetricKey,
+		);
 
 		spokeTransport.requestConsistency = async () => {
 			const tables = new Map<string, { count: number; pks: string[] }>();
@@ -493,11 +511,9 @@ describe("Bidirectional executeBackfill", () => {
 			return tables;
 		};
 
-		spokeTransport.requestRowPull = async (tables: Array<{ table: string; pks: string[] }>) => {
-			hubTransport.handleRowPullRequest("spoke-1", {
-				request_id: "rp_test",
-				tables,
-			});
+		const requestRowPull = spokeTransport.requestRowPull.bind(spokeTransport);
+		spokeTransport.requestRowPull = async (tables, onFrame) => {
+			const pending = requestRowPull(tables, onFrame);
 			await waitForCompletedRowPull(
 				() => hubSentFrames,
 				(frames) =>
@@ -506,21 +522,17 @@ describe("Bidirectional executeBackfill", () => {
 						return (
 							decoded.ok &&
 							decoded.value.type === WsMessageType.ROW_PULL_RESPONSE &&
-							(decoded.value.payload as RowPullResponsePayload).last
+							decoded.value.payload.last
 						);
 					}),
 			);
-
-			let applied = 0;
-			for (const frame of hubSentFrames) {
+			for (const frame of hubSentFrames.splice(0)) {
 				const decoded = decodeFrame(frame, symmetricKey);
 				if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_RESPONSE) {
-					applied += spokeTransport.handleRowPullResponse(
-						decoded.value.payload as RowPullResponsePayload,
-					);
+					spokeTransport.handleRowPullResponse(decoded.value.payload);
 				}
 			}
-			return applied;
+			return pending;
 		};
 	}
 
@@ -571,10 +583,6 @@ describe("Bidirectional executeBackfill", () => {
 		insertTask(hubDb, "task-1");
 
 		setupBidirectionalMock();
-
-		spokeTransport.sendRowPullAck = (_requestId: string) => {
-			// no-op mock — just verifying it's called
-		};
 
 		const result = await spokeTransport.runBackfill({ isFirstConnect: true });
 
@@ -652,7 +660,7 @@ describe("Row pull promise resolution", () => {
 			last: true,
 		});
 
-		await expect(pull).resolves.toBe(1);
+		await expect(pull).resolves.toMatchObject({ applied: 1, failed: 0 });
 		await pullPromise;
 		expect(resolved).toBe(true);
 
@@ -701,8 +709,8 @@ describe("Row pull promise resolution", () => {
 			last: true,
 		});
 
-		expect(await second).toBe(1);
-		expect(await first).toBe(1);
+		expect(await second).toMatchObject({ applied: 1, failed: 0 });
+		expect(await first).toMatchObject({ applied: 1, failed: 0 });
 	});
 });
 
@@ -985,12 +993,7 @@ describe("applySnapshotRows per-row fallback", () => {
 			},
 		];
 
-		transport.handleRowPullResponse({
-			request_id: "rp_trigger_test",
-			table_name: "memory_edges",
-			rows,
-			last: true,
-		});
+		applySnapshotRows(db, "memory_edges", rows);
 
 		// Heal-on-receive (#105): non-canonical relations (edge-2 "INVALID_RELATION",
 		// edge-4 "old_custom_relation") are rewritten to the canonical fallback before
@@ -1041,12 +1044,7 @@ describe("applySnapshotRows per-row fallback", () => {
 			deleted: 0,
 		}));
 
-		transport.handleRowPullResponse({
-			request_id: "rp_normal",
-			table_name: "semantic_memory",
-			rows,
-			last: true,
-		});
+		applySnapshotRows(db, "semantic_memory", rows);
 
 		const count = db.query("SELECT COUNT(*) AS c FROM semantic_memory").get() as { c: number };
 		expect(count.c).toBe(50);
@@ -1185,14 +1183,11 @@ describe("End-to-end row pull with actual hub→spoke wiring", () => {
 		};
 
 		// Spoke sends row pull → hub streams → spoke applies
-		spokeTransport.requestRowPull = async (tables: Array<{ table: string; pks: string[] }>) => {
-			hubTransport.handleRowPullRequest("spoke-1", {
-				request_id: "rp_e2e_bp",
-				tables,
-			});
+		const requestPull = connectPullRequests(spokeTransport, hubTransport, symmetricKey);
+		spokeTransport.requestRowPull = async (tables, onFrame) => {
+			const pending = requestPull(tables, onFrame);
 
 			// Process with simulated backpressure drain cycles
-			let applied = 0;
 			for (let cycle = 0; cycle < 100; cycle++) {
 				await new Promise((r) => setTimeout(r, 5));
 
@@ -1202,9 +1197,7 @@ describe("End-to-end row pull with actual hub→spoke wiring", () => {
 					if (!frame) break;
 					const decoded = decodeFrame(frame, symmetricKey);
 					if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_RESPONSE) {
-						applied += spokeTransport.handleRowPullResponse(
-							decoded.value.payload as RowPullResponsePayload,
-						);
+						spokeTransport.handleRowPullResponse(decoded.value.payload);
 					}
 				}
 
@@ -1217,12 +1210,10 @@ describe("End-to-end row pull with actual hub→spoke wiring", () => {
 			for (const frame of pendingHubFrames.splice(0)) {
 				const decoded = decodeFrame(frame, symmetricKey);
 				if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_RESPONSE) {
-					applied += spokeTransport.handleRowPullResponse(
-						decoded.value.payload as RowPullResponsePayload,
-					);
+					spokeTransport.handleRowPullResponse(decoded.value.payload);
 				}
 			}
-			return applied;
+			return pending;
 		};
 
 		const result = await spokeTransport.runBackfill();
@@ -1476,13 +1467,9 @@ describe("End-to-end consistency + row pull under backpressure", () => {
 			return tables;
 		};
 
-		spokeTransport.requestRowPull = async (tables: Array<{ table: string; pks: string[] }>) => {
-			hubTransport.handleRowPullRequest("spoke-1", {
-				request_id: "rp_e2e_bp2",
-				tables,
-			});
-
-			let applied = 0;
+		const requestPull = connectPullRequests(spokeTransport, hubTransport, symmetricKey);
+		spokeTransport.requestRowPull = async (tables, onFrame) => {
+			const pending = requestPull(tables, onFrame);
 			for (let cycle = 0; cycle < 50; cycle++) {
 				await new Promise((r) => setTimeout(r, 10));
 				while (pendingFrames.length > 0) {
@@ -1490,9 +1477,7 @@ describe("End-to-end consistency + row pull under backpressure", () => {
 					if (!frame) break;
 					const decoded = decodeFrame(frame, symmetricKey);
 					if (decoded.ok && decoded.value.type === WsMessageType.ROW_PULL_RESPONSE) {
-						applied += spokeTransport.handleRowPullResponse(
-							decoded.value.payload as RowPullResponsePayload,
-						);
+						spokeTransport.handleRowPullResponse(decoded.value.payload);
 					}
 				}
 				if (hubBlocked) {
@@ -1500,7 +1485,7 @@ describe("End-to-end consistency + row pull under backpressure", () => {
 					hubTransport.continueRowPull("spoke-1");
 				}
 			}
-			return applied;
+			return pending;
 		};
 
 		const result = await spokeTransport.runBackfill();

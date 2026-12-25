@@ -363,37 +363,16 @@ describe("WsSyncClient — receive-side relay/spool/consistency/row-pull dispatc
 		).peerConnections.get(spokeSiteId)?.symmetricKey;
 	}
 
-	it("dispatches a hub-pushed ROW_PULL_RESPONSE into the spoke DB", async () => {
+	it("dispatches a solicited ROW_PULL_RESPONSE into the spoke DB over the live socket", async () => {
 		const spoke = cluster.spokes[0];
-		const peerKey = peerKeyFor(spoke.siteId);
-		const conn = cluster.hub.connectionManager.get(spoke.siteId);
-		if (!peerKey || !conn) return;
-
 		const now = new Date().toISOString();
-		const payload = {
-			request_id: "rp-x",
-			table_name: "users",
-			rows: [
-				{
-					id: "rpr-user",
-					display_name: "Row Pulled",
-					first_seen_at: now,
-					modified_at: now,
-					deleted: 0,
-				},
-			],
-			last: true,
-		};
-		conn.send(encodeFrame(WsMessageType.ROW_PULL_RESPONSE, payload, peerKey), true);
-
-		const applied = async (): Promise<boolean> =>
-			spoke.db.query("SELECT id FROM users WHERE id = ?").get("rpr-user") !== null;
-		let ok = false;
-		for (let i = 0; i < 40 && !ok; i++) {
-			ok = await applied();
-			if (!ok) await new Promise((r) => setTimeout(r, 25));
-		}
-		expect(ok).toBe(true);
+		cluster.hub.db.run(
+			"INSERT INTO users (id, display_name, first_seen_at, modified_at) VALUES (?, ?, ?, ?)",
+			["rpr-user", "Row Pulled", now, now],
+		);
+		const result = await spoke.wsTransport.requestRowPull([{ table: "users", pks: ["rpr-user"] }]);
+		expect(result).toMatchObject({ applied: 1, failed: 0 });
+		expect(spoke.db.query("SELECT id FROM users WHERE id = ?").get("rpr-user")).not.toBeNull();
 		expect(spoke.wsClient.connected).toBe(true);
 	});
 

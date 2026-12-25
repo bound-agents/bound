@@ -549,12 +549,24 @@ export function applySnapshotRows(
 	rows: Array<Record<string, unknown>>,
 	logger?: Logger,
 ): number {
-	if (!validateTableName(tableName)) {
-		logger?.warn("[snapshot] Invalid table name in snapshot chunk", { tableName });
-		return 0;
-	}
+	return applySnapshotRowsWithCounts(db, tableName, rows, logger).applied;
+}
 
-	if (rows.length === 0) return 0;
+export type RowApplyCounts = { applied: number; skipped: number; failed: number };
+
+export function applySnapshotRowsWithCounts(
+	db: Database,
+	tableName: string,
+	rows: Array<Record<string, unknown>>,
+	logger?: Logger,
+): RowApplyCounts {
+	const counts = { applied: 0, skipped: 0, failed: 0 };
+	if (rows.length === 0) return counts;
+	const failAll = () => ({ applied: 0, skipped: 0, failed: rows.length });
+	if (!validateTableName(tableName)) {
+		logger?.warn("[snapshot] Invalid table name in snapshot chunk");
+		return failAll();
+	}
 
 	// Invariant #19: role='system' is forbidden in the `messages` table. The
 	// changelog-replay path drops these via `violatesMessageRoleInvariant`, but
@@ -567,13 +579,14 @@ export function applySnapshotRows(
 	if (tableName === "messages") {
 		applicableRows = rows.filter((row) => row.role !== "system");
 		const dropped = rows.length - applicableRows.length;
+		counts.failed += dropped;
 		if (dropped > 0) {
 			logger?.warn(
 				"[snapshot] Dropping incoming messages rows with role='system' (invariant #19)",
 				{ tableName, dropped },
 			);
 		}
-		if (applicableRows.length === 0) return 0;
+		if (applicableRows.length === 0) return counts;
 	}
 
 	// Heal-on-receive (issue #105): rewrite non-canonical memory_edges relations
@@ -602,12 +615,11 @@ export function applySnapshotRows(
 	// Validate all column names
 	for (const col of columns) {
 		if (!validateColumnName(col)) {
-			logger?.warn("[snapshot] Invalid column name in snapshot row", { tableName, column: col });
-			return 0;
+			logger?.warn("[snapshot] Invalid column name in snapshot row", { tableName });
+			return failAll();
 		}
 	}
 
-	let applied = 0;
 	const placeholders = columns.map(() => "?").join(", ");
 	// Column-preserving upsert. INSERT OR REPLACE rebuilds the whole row, so any
 	// column NOT present in the incoming row_data reverts to its DEFAULT — which
@@ -640,7 +652,7 @@ export function applySnapshotRows(
 		!["generation", "modified_at", "updated_by"].every((col) => columns.includes(col))
 	) {
 		logger?.warn("[snapshot] credentials rows missing ordering columns", { tableName });
-		return 0;
+		return failAll();
 	}
 	const lwwWhere = isCredentialGeneration
 		? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
@@ -683,8 +695,10 @@ export function applySnapshotRows(
 			// reports zero changes and must not inflate `applied`.
 			const { changes } = stmt.run(...coerceRowValues(columns, row));
 			if (changes > 0) {
-				applied++;
+				counts.applied++;
 				provenanceStmt?.run(...provenanceParams(row));
+			} else {
+				counts.skipped++;
 			}
 		}
 		stmt.finalize();
@@ -697,8 +711,9 @@ export function applySnapshotRows(
 			rowCount: applicableRows.length,
 			reason: classifySqliteError(err),
 		});
-		applied = 0;
-		let skipped = 0;
+		counts.applied = 0;
+		counts.skipped = 0;
+		let failed = 0;
 		let skipReason: "constraint" | "database" = "database";
 		for (const row of applicableRows) {
 			try {
@@ -707,20 +722,26 @@ export function applySnapshotRows(
 					if (changes > 0 && recordProvenance) db.run(provenanceSql, provenanceParams(row));
 					return changes > 0;
 				})();
-				if (wrote) applied++;
+				if (wrote) counts.applied++;
+				else counts.skipped++;
 			} catch (error) {
-				skipped++;
+				failed++;
 				skipReason = classifySqliteError(error);
 			}
 		}
-		if (skipped > 0) {
-			logger?.warn("[snapshot] Skipped snapshot rows", { tableName, reason: skipReason, skipped });
+		counts.failed += failed;
+		if (failed > 0) {
+			logger?.warn("[snapshot] Skipped snapshot rows", {
+				tableName,
+				reason: skipReason,
+				skipped: failed,
+			});
 		}
-		return applied;
+		return counts;
 	}
 
-	logger?.debug("[snapshot] Applied snapshot chunk", { tableName, applied });
-	return applied;
+	logger?.debug("[snapshot] Applied snapshot chunk", { tableName, ...counts });
+	return counts;
 }
 
 export function applyColumnChunk(

@@ -263,7 +263,7 @@ describe("WsTransport.runBackfill", () => {
 		});
 		try {
 			mockHubPks(new Map([["semantic_memory", { count: 1, pks: ["remote-1"] }]]));
-			transport.requestRowPull = async () => 1;
+			transport.requestRowPull = async () => ({ applied: 1, skipped: 0, failed: 0, by_table: {} });
 			await transport.runBackfill({ trigger: "initial" });
 			const spans = exporter.getFinishedSpans();
 			const backfill = spans.find((span) => span.name === "sync.backfill");
@@ -356,7 +356,7 @@ describe("WsTransport.runBackfill", () => {
 				observer?.complete?.("all_done", performance.now() + 2_004);
 				return new Map([["semantic_memory", { count: 1, pks: ["remote-1"] }]]);
 			};
-			transport.requestRowPull = async () => 0;
+			transport.requestRowPull = async () => ({ applied: 0, skipped: 0, failed: 0, by_table: {} });
 			await transport.runBackfill();
 			const consistency = exporter
 				.getFinishedSpans()
@@ -516,7 +516,7 @@ describe("WsTransport.runBackfill", () => {
 			},
 		});
 		mockHubPks(new Map([["semantic_memory", { count: 1, pks: ["remote-1"] }]]));
-		transport.requestRowPull = async () => 0;
+		transport.requestRowPull = async () => ({ applied: 0, skipped: 0, failed: 0, by_table: {} });
 		await transport.runBackfill({ trigger: "initial" });
 		expect(spans).toHaveLength(3);
 		expect(spans[0].attributes).toMatchObject({
