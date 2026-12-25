@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { cleanupTmpDir } from "../../packages/shared/src/test-utils";
 import {
 	buildTestExecutionPlan,
 	buildWorkspaceGraph,
@@ -219,6 +222,73 @@ describe("test-affected: hasTestFiles", () => {
 
 	it("returns false for a package without test files", () => {
 		expect(hasTestFiles("packages/docs", root)).toBe(false);
+	});
+
+	function fixture() {
+		const root = mkdtempSync(join(tmpdir(), "bound-test-affected-"));
+		const pkg = "packages/demo";
+		const env = sanitizedTestEnv();
+		mkdirSync(join(root, pkg, "src"), { recursive: true });
+		const git = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], { cwd: root, env });
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		};
+		git("init", "--quiet");
+		return { root, pkg, env, git };
+	}
+
+	it("keeps scanning while a generated sibling directory is deleted and recreated", async () => {
+		const { root, pkg, env } = fixture();
+		const src = join(root, pkg, "src");
+		writeFileSync(join(root, ".gitignore"), `/${pkg}/src/_generated*/\n`);
+		const churn = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+				import { join } from "node:path";
+				const dirs = Array.from({ length: 32 }, (_, i) => join(process.cwd(), "_generated" + i));
+				for (const dir of dirs) mkdirSync(dir);
+				writeFileSync("ready", "");
+				while (true) for (const dir of dirs) {
+					rmSync(dir, { recursive: true });
+					mkdirSync(dir);
+				}`,
+			],
+			{ cwd: src, env },
+		);
+		try {
+			const ready = Bun.file(join(src, "ready"));
+			for (let i = 0; i < 400 && !(await ready.exists()); i++) await Bun.sleep(5);
+			expect(await ready.exists()).toBe(true);
+			for (let i = 0; i < 24; i++) expect(hasTestFiles(pkg, root)).toBe(false);
+			writeFileSync(join(src, "untracked.spec.ts"), "");
+			expect(hasTestFiles(pkg, root)).toBe(true);
+		} finally {
+			churn.kill();
+			await churn.exited;
+			await cleanupTmpDir(root);
+		}
+	});
+
+	it("ignores generated tests and a deleted index entry, but sees untracked tests", async () => {
+		const { root, pkg, git } = fixture();
+		try {
+			const src = join(root, pkg, "src");
+			writeFileSync(join(src, ".gitignore"), "_mxc/\n");
+			mkdirSync(join(src, "_mxc"));
+			writeFileSync(join(src, "_mxc", "generated.test.ts"), "");
+			const tracked = `${pkg}/src/tracked.test.ts`;
+			writeFileSync(join(root, tracked), "");
+			git("add", "--", tracked);
+			expect(hasTestFiles(pkg, root)).toBe(true);
+			unlinkSync(join(root, tracked));
+			expect(hasTestFiles(pkg, root)).toBe(false);
+			writeFileSync(join(src, "untracked.spec.tsx"), "");
+			expect(hasTestFiles(pkg, root)).toBe(true);
+		} finally {
+			await cleanupTmpDir(root);
+		}
 	});
 });
 

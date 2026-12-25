@@ -284,6 +284,15 @@ async function compileBinary(
 	}
 }
 
+/** Compile boundless using the assets staged by install or the release build. */
+export async function compileBoundless(outfile: string): Promise<void> {
+	await compileBinary("packages/less/src/boundless.tsx", outfile, {
+		stubNodePty: true,
+		stubReactDevtools: true,
+		patchKoffiLoader: true,
+	});
+}
+
 async function build() {
 	console.log("Building Bound...\n");
 
@@ -457,11 +466,7 @@ async function build() {
 	// Step 5: Compile boundless (terminal client)
 	console.log("\n5. Compiling boundless binary...");
 	try {
-		await compileBinary("packages/less/src/boundless.tsx", "dist/boundless", {
-			stubNodePty: true,
-			stubReactDevtools: true,
-			patchKoffiLoader: true,
-		});
+		await compileBoundless("dist/boundless");
 		assertProductionReactBundle(
 			process.platform === "win32" ? "dist/boundless.exe" : "dist/boundless",
 		);
@@ -493,7 +498,9 @@ async function build() {
 	}
 }
 
-build().catch((error) => {
-	console.error("Build failed:", error);
-	process.exit(1);
-});
+if (import.meta.main) {
+	build().catch((error) => {
+		console.error("Build failed:", error);
+		process.exit(1);
+	});
+}

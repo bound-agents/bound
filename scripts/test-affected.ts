@@ -35,7 +35,7 @@
  * Wired into:    .githooks/pre-commit
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { Glob } from "bun";
 
@@ -283,14 +283,27 @@ export function buildTestExecutionPlan(
 }
 
 /**
- * True if a package directory contains any test files (files with `.test`,
- * `_test_`, `.spec`, or `_spec_` in the name). Package dirs without test files
- * (e.g. `packages/docs`) are skipped so `bun test` doesn't exit non-zero
- * on "did not match any test files".
+ * Detect tests in the working tree, including untracked tests but not ignored
+ * build artifacts. Git prunes ignored directories before descending into them.
  */
 export function hasTestFiles(dir: string, root: string): boolean {
-	const glob = new Glob("**/*.{test,spec}.{ts,tsx,js,jsx}");
-	for (const _ of glob.scanSync({ cwd: resolve(root, dir) })) return true;
+	const proc = Bun.spawnSync(
+		["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `${dir}/`],
+		{ cwd: root },
+	);
+	// Git can warn about an unreadable directory without a nonzero exit code.
+	if (proc.exitCode !== 0 || proc.stderr.length > 0) {
+		throw new Error(`git ls-files failed: ${proc.stderr.toString()}`);
+	}
+	for (const file of proc.stdout.toString().split("\0")) {
+		if (!/\.(test|spec)\.(ts|tsx|js|jsx)$/.test(file)) continue;
+		try {
+			if (statSync(resolve(root, file)).isFile()) return true;
+		} catch (error) {
+			// A tracked deletion or a file removed after Git listed it is not a test.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
 	return false;
 }
 
