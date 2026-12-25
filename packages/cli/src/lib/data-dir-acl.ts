@@ -160,9 +160,12 @@ export interface SecurityDescriptor {
 	dacl: Ace[];
 }
 
-function parseSid(token: string): string {
+/** Domain-relative aliases (LA, DA, ...) Windows itself resolved for this host. */
+type AliasMap = Readonly<Record<string, string>>;
+
+function parseSid(token: string, aliases: AliasMap): string {
 	if (/^S-1(-\d+)+$/.test(token)) return token;
-	const sid = SID_ALIASES[token];
+	const sid = SID_ALIASES[token] ?? (Object.hasOwn(aliases, token) ? aliases[token] : undefined);
 	if (!sid) throw new Error(`unrecognized SID ${JSON.stringify(token)} in SDDL`);
 	return sid;
 }
@@ -183,7 +186,7 @@ function parseMask(rights: string): number {
 	return mask >>> 0;
 }
 
-function parseAce(body: string): Ace {
+function parseAce(body: string, aliases: AliasMap): Ace {
 	const fields = body.split(";");
 	const [type = "", flags = "", rights = "", objectGuid, inheritGuid, sid = ""] = fields;
 	if (fields.length !== 6 || !ACE_TYPES.has(type) || objectGuid || inheritGuid) {
@@ -192,14 +195,17 @@ function parseAce(body: string): Ace {
 	for (let i = 0; i < flags.length; i += 2) {
 		if (!ACE_FLAGS.has(flags.slice(i, i + 2))) throw new Error(`unsupported ACE (${body}) in SDDL`);
 	}
-	return { type, flags, mask: parseMask(rights), sid: parseSid(sid) };
+	return { type, flags, mask: parseMask(rights), sid: parseSid(sid, aliases) };
 }
 
 /**
  * Owner and DACL of an SDDL security descriptor. Throws on anything it does
  * not fully parse, so a caller can never mistake unread text for "private".
+ * `aliases` adds domain-relative aliases such as `LA` (the local
+ * Administrator account), as Windows resolved them on the host that printed
+ * the SDDL; an alias neither table holds still throws.
  */
-export function parseSddl(sddl: string): SecurityDescriptor {
+export function parseSddl(sddl: string, aliases: AliasMap = {}): SecurityDescriptor {
 	let rest = sddl.trim();
 	let owner: string | null = null;
 	let dacl: Ace[] | null = null;
@@ -211,7 +217,7 @@ export function parseSddl(sddl: string): SecurityDescriptor {
 		if (kind === "O" || kind === "G") {
 			const token = /^(S-1(?:-\d+)+|[A-Z]{2})/.exec(rest)?.[1];
 			if (!token) throw new Error(`unparsed SDDL ${kind}: field`);
-			const sid = parseSid(token);
+			const sid = parseSid(token, aliases);
 			if (kind === "O") owner = sid;
 			rest = rest.slice(token.length);
 			continue;
@@ -221,7 +227,7 @@ export function parseSddl(sddl: string): SecurityDescriptor {
 		const aces: Ace[] = [];
 		for (let ace = /^\(([^()]*)\)/.exec(rest); ace; ace = /^\(([^()]*)\)/.exec(rest)) {
 			// The SACL is only scanned: its entries never grant access.
-			if (kind === "D") aces.push(parseAce(ace[1] ?? ""));
+			if (kind === "D") aces.push(parseAce(ace[1] ?? "", aliases));
 			rest = rest.slice(ace[0].length);
 		}
 		if (kind === "D") {
@@ -381,12 +387,46 @@ async function currentUserSid(r: Resolved): Promise<string> {
 	return sid;
 }
 
+/**
+ * Domain-relative SDDL aliases. Get-Acl prints, for example, `LA` for the
+ * local Administrator account (the elevated account on a CI runner); Windows
+ * resolves each one here, and an alias it cannot resolve is left out.
+ */
+const DOMAIN_ALIASES = [
+	"LA",
+	"LG",
+	"DA",
+	"DD",
+	"DU",
+	"DC",
+	"DG",
+	"CA",
+	"SA",
+	"EA",
+	"PA",
+	"RS",
+	"RO",
+	"CN",
+	"AP",
+];
+
 /** Reads the directory's and its parent's SDDL; both paths travel in the environment. */
 const READ_SDDL_SCRIPT = [
 	"$ErrorActionPreference = 'Stop'",
 	"'DIR:' + (Get-Acl -LiteralPath $env:BOUND_ACL_DIR).Sddl",
 	"if ($env:BOUND_ACL_PARENT) { 'PARENT:' + (Get-Acl -LiteralPath $env:BOUND_ACL_PARENT).Sddl }",
+	`foreach ($a in ${DOMAIN_ALIASES.map((a) => `'${a}'`).join(",")}) { try { 'ALIAS:' + $a + '=' + (New-Object System.Security.Principal.SecurityIdentifier $a).Value } catch {} }`,
 ].join("; ");
+
+/** `ALIAS:LA=S-1-5-21-...-500` lines; anything malformed is dropped, leaving the alias unparsed. */
+function aliasesFrom(lines: string[]): Record<string, string> {
+	const aliases: Record<string, string> = {};
+	for (const line of lines) {
+		const m = /^ALIAS:([A-Z]{2})=(S-1(?:-\d+)+)$/.exec(line.trim());
+		if (m?.[1] && m[2] && DOMAIN_ALIASES.includes(m[1])) aliases[m[1]] = m[2];
+	}
+	return aliases;
+}
 
 function parentOf(dir: string): string | null {
 	const parent = win32.dirname(dir);
@@ -412,9 +452,10 @@ async function assess(dir: string, r: Resolved, userSid: string): Promise<DataDi
 	if (parent && parentSddl === undefined) {
 		throw new Error("Get-Acl printed no security descriptor for the parent directory");
 	}
+	const aliases = aliasesFrom(lines);
 	const findings = assessSecurity(
-		parseSddl(dirSddl),
-		parentSddl === undefined ? null : parseSddl(parentSddl),
+		parseSddl(dirSddl, aliases),
+		parentSddl === undefined ? null : parseSddl(parentSddl, aliases),
 		{ userSid, serviceSid: serviceAccountSid(SERVICE_NAME) },
 	);
 	return findings.length === 0 ? { status: "private" } : { status: "exposed", userSid, findings };
@@ -434,21 +475,26 @@ export async function checkDataDirAccess(
 	}
 }
 
-function grantsFor(userSid: string): string[] {
+/**
+ * The protected DACL a new data directory gets. Applied as SDDL, not through
+ * icacls: icacls looks every `*SID` up and refuses the `NT SERVICE\Bound` SID
+ * ("No mapping between account names and security IDs was done") until the
+ * service is installed. Modify (0x1301bf) is what icacls `M` grants.
+ */
+export function restrictedDacl(userSid: string): string {
 	const serviceSid = serviceAccountSid(SERVICE_NAME);
-	const grants = [
-		`*${userSid}:(OI)(CI)F`,
-		`*${SYSTEM_SID}:(OI)(CI)F`,
-		`*${ADMINISTRATORS_SID}:(OI)(CI)F`,
-	];
-	// The service may recreate files after an operator's restart; Modify is enough.
-	if (userSid !== serviceSid) grants.push(`*${serviceSid}:(OI)(CI)M`);
-	return grants;
+	const aces = [userSid, SYSTEM_SID, ADMINISTRATORS_SID].map((sid) => `(A;OICI;FA;;;${sid})`);
+	if (userSid !== serviceSid) aces.push(`(A;OICI;0x1301bf;;;${serviceSid})`);
+	return `D:PAI${aces.join("")}`;
 }
 
-function restrictArgs(dir: string, userSid: string): string[] {
-	return [dir, "/inheritance:r", ...grantsFor(userSid).flatMap((g) => ["/grant:r", g])];
-}
+/** Replaces only the DACL (owner untouched), protected from inheritance; inputs travel in the environment. */
+const RESTRICT_SCRIPT = [
+	"$ErrorActionPreference = 'Stop'",
+	"$s = New-Object System.Security.AccessControl.DirectorySecurity",
+	"$s.SetSecurityDescriptorSddlForm($env:BOUND_ACL_RESTRICT_SDDL, 'Access')",
+	"[IO.Directory]::SetAccessControl($env:BOUND_ACL_RESTRICT_DIR, $s)",
+].join("; ");
 
 /** A path icacls reads the same in both shells: no trailing backslash, `D:\.` for a root. */
 function pastePath(dir: string): string {
@@ -456,15 +502,39 @@ function pastePath(dir: string): string {
 	return /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}\\.` : trimmed || dir;
 }
 
+/**
+ * PowerShell single-quoted string. PowerShell ends one at ' and at U+2018-U+201B
+ * alike; doubling escapes each. Typographic double quotes are plain text inside.
+ */
+function psQuote(s: string): string {
+	return `'${s.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
+}
+
+/** Paths Command Prompt would expand or end a quoted argument on. */
+function cmdSafePath(path: string): boolean {
+	return !/[%$`"]/.test(path);
+}
+
 /** Command Prompt and PowerShell forms of one command; cmd is null when unsafe there. */
 function shellForms(dir: string, build: (quote: (s: string) => string) => string) {
 	const path = pastePath(dir);
-	const cmdSafe = !/[%$`"]/.test(path);
-	// PowerShell ends a single-quoted string at ' and at U+2018-U+201B alike; doubling
-	// escapes each. Typographic double quotes are plain text inside single quotes.
-	const ps = build((s) => `'${s.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`);
-	const cmd = cmdSafe ? build((s) => `"${s}"`) : null;
+	const ps = build(psQuote);
+	const cmd = cmdSafePath(path) ? build((s) => `"${s}"`) : null;
 	return { cmd, ps, path };
+}
+
+/**
+ * The printed fix: restrictedDacl() applied as SDDL, the way a new directory
+ * is restricted. Not icacls `/grant`: icacls refuses the `NT SERVICE\Bound`
+ * SID until the service is installed and then changes nothing, and leaving
+ * the service grant to a second command would let a skipped step lock an
+ * installed service out. Set-Acl, not `[IO.Directory]::SetAccessControl`,
+ * which PowerShell 7 lacks. Only the DACL is replaced; Windows propagates it
+ * to what inherits from the directory, while explicit entries on files inside
+ * stay as they are.
+ */
+function restrictCommand(path: string, userSid: string): string {
+	return `$s = New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('${restrictedDacl(userSid)}', 'Access'); Set-Acl -LiteralPath ${psQuote(path)} -AclObject $s`;
 }
 
 function pasteHint(cmd: string | null, ps: string): string {
@@ -491,17 +561,12 @@ export function formatDataDirWarning(dir: string, report: DataDirAccessReport): 
 	const path = pastePath(dir);
 	const parent = win32.dirname(path);
 	const ownerFixNeeded = report.findings.some((f) => f.via === "owner");
-	const build = (q: (s: string) => string, join: string) => {
-		const commands = [
-			`icacls ${q(path)} /inheritance:r ${grantsFor(report.userSid)
-				.map((g) => `/grant:r ${q(g)}`)
-				.join(" ")}`,
-		];
-		if (ownerFixNeeded) commands.unshift(`icacls ${q(path)} /setowner ${q(`*${report.userSid}`)}`);
-		return commands.join(join);
-	};
-	const cmd = shellForms(dir, (q) => build(q, " && ")).cmd;
-	const ps = shellForms(dir, (q) => build(q, "; ")).ps;
+	// The user's own SID always resolves, so icacls can set it as owner.
+	const owner = shellForms(dir, (q) => `icacls ${q(path)} /setowner ${q(`*${report.userSid}`)}`);
+	const fix = restrictCommand(path, report.userSid);
+	const ps = ownerFixNeeded ? `${owner.ps}; ${fix}` : fix;
+	const cmdFix = `powershell.exe -NoProfile -Command "${fix}"`;
+	const cmd = owner.cmd === null ? null : ownerFixNeeded ? `${owner.cmd} && ${cmdFix}` : cmdFix;
 	const parentNote = report.findings.some((f) => f.via === "parent")
 		? ` Accounts that can delete or rename it through ${parent} can replace it; limit write access to ${parent} as well.`
 		: "";
@@ -608,11 +673,15 @@ function commandCanName(path: string): boolean {
  *   on a directory link deletes the files behind it.
  * - A file: `[IO.File]::Delete`, which refuses a directory. No cmd form: `del`
  *   on a path swapped for a junction deletes the files behind it.
- * - A directory: `[IO.Directory]::Delete(path, $true)` (.NET Framework removes
- *   a reparse point without entering it, the top-level one included) or
- *   cmd's `rmdir /s /q`, which does the same. The PowerShell form never runs
- *   cmd, so `%` reaches no cmd parser; the cmd form is offered only when the
- *   path holds no `%`, `!`, `$`, backtick or `"`.
+ * - A directory: cmd's `rmdir /s /q`, which removes a reparse point without
+ *   entering it, or a PowerShell walk that lists a directory only if it is
+ *   not a reparse point and removes each reparse point with a non-recursive
+ *   `[IO.Directory]::Delete`, the top-level one included. Not .NET
+ *   Framework's `Directory.Delete(path, $true)`: it calls
+ *   DeleteVolumeMountPoint on a nested junction and fails with "The parameter
+ *   is incorrect". The PowerShell form never runs cmd, so `%` reaches no cmd
+ *   parser; the cmd form is offered only when the path holds no `%`, `!`,
+ *   `$`, backtick or `"`.
  * Anything else, or a path no command names exactly, gets no command.
  */
 function removalHint(path: string): string {
@@ -627,10 +696,17 @@ function removalHint(path: string): string {
 	if (kind === "file") {
 		return `remove it in PowerShell: ${forms((q) => `[IO.File]::Delete(${q(path)})`).ps}`;
 	}
-	const { ps } = forms((q) => `[IO.Directory]::Delete(${q(path)}, $true)`);
+	const { ps } = forms((q) => `${REMOVE_TREE_PS} ${q(path)}`);
 	const cmd = /[!]/.test(path) ? null : forms((q) => `rmdir /s /q ${q(path)}`).cmd;
 	return `remove it ${pasteHint(cmd, ps)}`;
 }
+
+/**
+ * Removes a directory tree; a reparse point (junction, link) is removed itself, never entered.
+ * The function name avoids `r`, a built-in alias (Invoke-History) that outranks functions.
+ */
+const REMOVE_TREE_PS =
+	"& { param($p) function Remove-StagingTree($d) { if (-not ([IO.File]::GetAttributes($d) -band 1024)) { foreach ($e in [IO.Directory]::GetFileSystemEntries($d)) { if ([IO.File]::GetAttributes($e) -band 16) { Remove-StagingTree $e } else { [IO.File]::Delete($e) } } }; [IO.Directory]::Delete($d) }; Remove-StagingTree $p }";
 
 /** Entry names of a real directory; nothing behind a link is listed. */
 function namesIn(dir: string): string[] {
@@ -742,9 +818,10 @@ async function createRestricted(
 		userSid = await currentUserSid(r);
 		const restricted = await step(
 			r,
-			windowsSystem32Binary("icacls.exe"),
-			restrictArgs(staging, userSid),
-			"icacls",
+			windowsSystem32Binary("WindowsPowerShell", "v1.0", "powershell.exe"),
+			["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", RESTRICT_SCRIPT],
+			"restricting the new data directory",
+			{ BOUND_ACL_RESTRICT_DIR: staging, BOUND_ACL_RESTRICT_SDDL: restrictedDacl(userSid) },
 		);
 		if (restricted.status !== 0) throw new Error(outputText(restricted));
 	} catch (error) {

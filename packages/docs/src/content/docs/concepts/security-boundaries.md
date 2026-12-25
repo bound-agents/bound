@@ -87,8 +87,9 @@ snapshots, and diagnostic output.
   temporary directory exists; find out who created its contents, remove it with the command the
   error shows, and start again. Bound never looks behind a link or junction there, and the command
   it prints never recurses through one: for a link or junction it removes only the link, for a
-  file only the file, and for a directory it uses `rmdir /s /q` or `[IO.Directory]::Delete`,
-  never `Remove-Item -Recurse`. When the path can't be named safely in a one-line command, the
+  file only the file, and for a directory it uses `rmdir /s /q` or a PowerShell command that
+  removes each link or junction inside without entering it, never `Remove-Item -Recurse`. When
+  the path can't be named safely in a one-line command, the
   error names the entry and asks you to inspect and remove it by hand. A start that finds another
   start still building the directory waits for it, then stops with the same error. Startup waits
   at most 30 seconds for these steps.
@@ -96,7 +97,9 @@ snapshots, and diagnostic output.
   data directory, including one reached through a link or junction, because that could lock out
   a service account or another operator. Instead, it logs a warning when another account owns the
   directory, can read or write it, or can delete or rename it through its parent folder. The
-  warning includes `icacls` commands for Command Prompt and PowerShell that limit the directory.
+  warning includes one command, for Command Prompt and for PowerShell, that limits the directory to
+  you, SYSTEM, Administrators and the Bound service. It works whether or not the service is
+  installed, and adds an `icacls /setowner` step first when another account owns the directory.
   When Bound can't read the permissions, the warning says their state is unknown. A daemon that
   runs as any account other than you or the Bound service needs its own grant, for example
   `icacls "<data dir>" /grant "<account>:(OI)(CI)M"`.
