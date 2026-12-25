@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { getSyncRecoveryVerificationFailure } from "@bound/core";
+import {
+	finishSyncRecoveryReceipt,
+	getSyncRecoveryVerificationFailure,
+	recordSyncRecoveryRetry,
+	reserveSyncRecoveryReceipt,
+	SYNC_RECOVERY_RECEIPT_TTL_MS,
+	setSyncRecoveryVerificationFailure,
+} from "@bound/core";
 import {
 	type Acceptance,
 	createRecoveryAcceptance,
@@ -8,80 +15,174 @@ import {
 } from "./recovery-acceptance.js";
 import { getRecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
 import { DIGEST_VERSION } from "./recovery-state.js";
-import type { verifyRecoveryState } from "./recovery-verification.js";
+import { RecoveryVerificationError, type verifyRecoveryState } from "./recovery-verification.js";
 
 export type RecoveryProofRequest =
 	(RecoveryClaim & { kind: "verify" }) | (RecoveryReceipt & { kind: "accept" });
-type RecoveryStatus = Acceptance | "wrong-peer" | "verification-failed" | "verification-blocked";
+type RecoveryStatus =
+	Acceptance | "wrong-peer" | "verification-failed" | "verification-blocked" | "verification-busy";
 export type RecoveryProofReply =
-	{ kind: "receipt"; attemptId: string } | { kind: "result"; status: RecoveryStatus };
+	| { kind: "receipt"; attemptId: string }
+	| { kind: "result"; status: RecoveryStatus }
+	| { kind: "result"; status: "verification-backoff"; retryAfterMs: number };
 
-/** Constructed only on a verified gap request, not on ordinary connections. */
+/** Constructed only on an admitted gap request, not on ordinary connections. */
 export function createRecoverySession(options: {
 	db: Database;
 	peerSiteId: string;
 	verify: typeof verifyRecoveryState;
 	isCurrent: () => boolean;
-	onCredentialsChanged?: (abort: () => void) => () => void;
+	credentialsCurrent: () => boolean;
+	onCredentialsChanged: (abort: () => void) => () => void;
+	now: () => number;
+	monotonicNow?: () => number;
+	onAccountingError: () => void;
 	send: (reply: RecoveryProofReply) => boolean;
 	resume: () => void;
 }) {
-	const { db, peerSiteId, verify, isCurrent, send, resume } = options;
+	const { db, peerSiteId, verify, isCurrent, credentialsCurrent, now, send, resume } = options;
 	const controller = new AbortController();
-	const acceptance = createRecoveryAcceptance(db, peerSiteId);
-	const current = () => !controller.signal.aborted && isCurrent();
+	const acceptance = createRecoveryAcceptance(db, peerSiteId, options.monotonicNow);
+	const current = () => !controller.signal.aborted && isCurrent() && credentialsCurrent();
 	const reply = (status: RecoveryStatus) => send({ kind: "result", status });
-	const unsubscribe = options.onCredentialsChanged?.(() => controller.abort());
-	let verification: Promise<void> | undefined;
-	let issued = false;
+	let receipt: { claim: RecoveryClaim; startedAt: number } | undefined;
+	const finishReceipt = (outcome: "abandoned" | "expired" | "shutdown" | "accepted") => {
+		const outstanding = receipt;
+		if (!outstanding) return;
+		receipt = undefined;
+		unsubscribe();
+		// On acceptance SQLite already removed this row with the obligation.
+		// On shutdown leave the reservation for admission to settle, just like a crash.
+		if (outcome === "accepted" || outcome === "shutdown") return;
+		const failedAt = !credentialsCurrent()
+			? null
+			: outcome === "expired"
+				? Math.min(now(), outstanding.startedAt + SYNC_RECOVERY_RECEIPT_TTL_MS)
+				: now();
+		try {
+			finishSyncRecoveryReceipt(db, peerSiteId, outstanding.claim, failedAt);
+		} catch {
+			// Leave the durable reservation for the next admission. A storage
+			// failure must not interrupt peer removal, reload, or shutdown.
+			options.onAccountingError();
+		}
+	};
+	const unwatch = options.onCredentialsChanged(() => {
+		controller.abort("credentials");
+		finishReceipt("abandoned");
+	});
+	let watching = true;
+	const unsubscribe = () => {
+		if (!watching) return;
+		watching = false;
+		unwatch();
+	};
 	return {
-		abort() {
-			controller.abort();
-			unsubscribe?.();
+		abort(reason: "disconnect" | "shutdown") {
+			controller.abort(reason);
+			finishReceipt(
+				reason === "shutdown" ? "shutdown" : acceptance.expired() ? "expired" : "abandoned",
+			);
+			unsubscribe();
 		},
-		verify(request: RecoveryClaim): Promise<void> {
-			// One verification per authenticated gap session. A reconnect does not
-			// override a persisted deadline block.
-			verification ??= (async () => {
+		expireReceipt(): boolean {
+			if (!receipt || !acceptance.expired()) return false;
+			finishReceipt("expired");
+			return true;
+		},
+		async verify(request: RecoveryClaim): Promise<boolean> {
+			const hasGap = () => sameRecoveryGap(getRecoveryObligation(db, peerSiteId), request);
+			const disconnected = () => controller.signal.reason === "disconnect" && credentialsCurrent();
+			try {
+				let proof: Awaited<ReturnType<typeof verifyRecoveryState>>;
 				try {
-					const proof = await verify(db.filename, {
+					proof = await verify(db.filename, {
 						peerSiteId,
 						digestVersion: request.digestVersion,
 						signal: controller.signal,
-						isPeerCurrent: current,
 					});
-					if (!current()) return;
-					const gap = proof.history.gap;
-					if (
-						gap?.peerSiteId !== peerSiteId ||
-						!sameRecoveryGap(gap, request) ||
-						!sameRecoveryGap(getRecoveryObligation(db, peerSiteId), request)
-					) {
-						reply("gap-mismatch");
-						return;
+				} catch (error) {
+					const code = error instanceof RecoveryVerificationError ? error.code : "read-failed";
+					if (code === "busy") {
+						if (current()) reply("verification-busy");
+						return false;
 					}
-					if (request.digestVersion !== DIGEST_VERSION || request.digest !== proof.digest) {
-						reply("digest-mismatch");
-						return;
+					if (code === "deadline-exceeded") {
+						db.transaction(() => {
+							if (credentialsCurrent() && hasGap() && (current() || disconnected())) {
+								setSyncRecoveryVerificationFailure(db, peerSiteId, code);
+							}
+						}).immediate();
+					} else if (current() || disconnected()) {
+						recordSyncRecoveryRetry(
+							db,
+							peerSiteId,
+							request,
+							disconnected() ? "cancelled" : "read-failed",
+							now(),
+						);
 					}
-					const attemptId = acceptance.issue(proof, { signal: controller.signal });
-					issued = send({ kind: "receipt", attemptId });
-				} catch {
 					if (current()) reply("verification-failed");
-				} finally {
-					if (!issued) unsubscribe?.();
+					return false;
 				}
-			})();
-			return verification;
-		},
-		accept(receipt: RecoveryReceipt): void {
-			if (!current()) return;
-			const status = issued ? acceptance.accept(receipt) : "stale-attempt";
-			reply(status);
-			if (status === "accepted") {
-				unsubscribe?.();
-				resume();
+				if (disconnected()) {
+					recordSyncRecoveryRetry(db, peerSiteId, request, "cancelled", now());
+					return false;
+				}
+				if (!current()) return false;
+				const gap = proof.history.gap;
+				if (!hasGap()) {
+					reply("gap-mismatch");
+					return false;
+				}
+				if (gap?.peerSiteId !== peerSiteId || !sameRecoveryGap(gap, request)) {
+					// No usable snapshot for the still-current request. The retry
+					// write independently checks the exact gap again.
+					recordSyncRecoveryRetry(db, peerSiteId, request, "read-failed", now());
+					reply("gap-mismatch");
+					return false;
+				}
+				if (request.digestVersion !== DIGEST_VERSION || request.digest !== proof.digest) {
+					recordSyncRecoveryRetry(db, peerSiteId, request, "digest-mismatch", now());
+					reply("digest-mismatch");
+					return false;
+				}
+				const attemptId = acceptance.issue(proof, { signal: controller.signal });
+				const startedAt = now();
+				if (!reserveSyncRecoveryReceipt(db, peerSiteId, request, startedAt)) {
+					reply(hasGap() ? "verification-failed" : "gap-mismatch");
+					return false;
+				}
+				receipt = { claim: request, startedAt };
+				let sent = false;
+				try {
+					sent = send({ kind: "receipt", attemptId });
+					return sent;
+				} finally {
+					if (!sent) finishReceipt("abandoned");
+				}
+			} finally {
+				if (!receipt) unsubscribe();
 			}
+		},
+		accept(ack: RecoveryReceipt): boolean {
+			if (!current()) return false;
+			if (!receipt) {
+				// A premature accept does not displace a running worker.
+				reply(ack.peerSiteId === peerSiteId ? "stale-attempt" : "wrong-peer");
+				return true;
+			}
+			let status: RecoveryStatus = "stale-attempt";
+			const expired = acceptance.expired();
+			try {
+				if (ack.peerSiteId !== peerSiteId) status = "wrong-peer";
+				else if (!expired) status = acceptance.accept(ack);
+			} finally {
+				finishReceipt(status === "accepted" ? "accepted" : expired ? "expired" : "abandoned");
+			}
+			reply(status);
+			if (status === "accepted") resume();
+			return false;
 		},
 	};
 }

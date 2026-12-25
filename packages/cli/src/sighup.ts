@@ -1,6 +1,7 @@
 import { loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
 import {
+	clearSyncRecoveryRetry,
 	collectConfigWarnings,
 	loadOptionalConfigs,
 	setSyncRecoveryVerificationFailure,
@@ -313,7 +314,12 @@ export async function reloadConfigs(
 					for (const siteId of changedKeys) {
 						if (Object.hasOwn(newKeyring.hosts, siteId)) continue;
 						try {
-							setSyncRecoveryVerificationFailure(appContext.db, siteId, null);
+							appContext.db
+								.transaction(() => {
+									setSyncRecoveryVerificationFailure(appContext.db, siteId, null);
+									clearSyncRecoveryRetry(appContext.db, siteId);
+								})
+								.immediate();
 						} catch {
 							logger.warn("Could not clear removed peer's recovery verification diagnostic", {
 								siteId,

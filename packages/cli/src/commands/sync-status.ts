@@ -3,6 +3,7 @@ import {
 	listHostSyncCryptoAdvertisements,
 	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
+	listSyncRecoveryRetryLines,
 	listSyncRecoveryVerificationFailures,
 	listSyncState,
 	parseSyncCryptoStatus,
@@ -170,7 +171,13 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 		const gapsByPeer = new Map(gaps.map((gap) => [gap.peer_site_id, gap]));
 		const conflicts = listSyncRecoveryConflictLines(db);
 		const verificationFailures = listSyncRecoveryVerificationFailures(db);
-		if (gaps.length > 0 || conflicts.size > 0 || verificationFailures.length > 0) {
+		const retries = listSyncRecoveryRetryLines(db);
+		if (
+			gaps.length > 0 ||
+			conflicts.size > 0 ||
+			verificationFailures.length > 0 ||
+			retries.size > 0
+		) {
 			const peerLabel = (id: string) => {
 				const name = hosts.find((host) => host.site_id === id)?.host_name;
 				return name ? `${name} (${id})` : id;
@@ -191,6 +198,7 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 			for (const { peer_site_id: id, reason } of verificationFailures) {
 				console.log(`  ${peerLabel(id)}: recovery verification blocked: ${reason}`);
 			}
+			for (const [id, line] of retries) console.log(`  ${peerLabel(id)}: ${line}`);
 			console.log();
 		}
 

@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import { insertRow, listSyncRecoveryVerificationFailures } from "@bound/core";
+import {
+	insertRow,
+	listSyncRecoveryRetryLines,
+	listSyncRecoveryVerificationFailures,
+} from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { completeHandshake, createHandshakeInit } from "../handshake.js";
 import { KeyManager } from "../key-manager.js";
@@ -28,7 +32,11 @@ const spoke = "spoke";
 const poll = <T>(description: string, observe: () => T, isReady: (value: T) => boolean) =>
 	waitFor({ description, observe, isReady, timeoutMs: 5000, intervalMs: 5 });
 
-async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecoveryState) {
+async function setup(
+	verifyRecovery: typeof verifyRecoveryState = verifyRecoveryState,
+	recoveryNow = Date.now,
+	recoveryMonotonicNow?: () => number,
+) {
 	const wal = recoveryWalFixture();
 	const db = wal.open("hub");
 	const peerDb = wal.open("spoke");
@@ -68,6 +76,8 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 			isHub: true,
 			eventBus: new TypedEventEmitter(),
 			verifyRecovery,
+			recoveryNow,
+			recoveryMonotonicNow,
 		});
 		transport.start();
 		const connectionManager = new WsConnectionManager();
@@ -94,15 +104,20 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 		get transport() {
 			return hub.transport;
 		},
-		reloadSpokeCredential() {
-			return managers.hub.reloadKeyring({
-				hosts: { ...keyring.hosts, [spoke]: keyring.hosts[other] },
-			});
+		reloadSpokeCredential(restore = false) {
+			return managers.hub.reloadKeyring(
+				restore
+					? keyring
+					: {
+							hosts: { ...keyring.hosts, [spoke]: keyring.hosts[other] },
+						},
+			);
 		},
 		closeFromHub() {
 			hub.connectionManager.get(spoke)?.close(1000);
 		},
 		async connect(peer: "spoke" | "other" = spoke, capable = true) {
+			const replaced = hub.connectionManager.get(peer);
 			const url = new URL("/sync/ws", hub.server.url);
 			url.protocol = "ws:";
 			if (capable) url.searchParams.set(RECOVERY_UPGRADE_PARAM, RECOVERY_CAPABILITY);
@@ -114,7 +129,12 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 			const closed = Promise.withResolvers<CloseEvent>();
 			socket.onclose = (event) => closed.resolve(event);
 			const received: Uint8Array[] = [];
-			socket.onmessage = (event) => received.push(new Uint8Array(event.data));
+			const frameListeners = new Set<(frame: Uint8Array) => void>();
+			socket.onmessage = (event) => {
+				const frame = new Uint8Array(event.data);
+				received.push(frame);
+				for (const listener of frameListeners) listener(frame);
+			};
 			await new Promise<void>((resolve, reject) => {
 				socket.onopen = () => resolve();
 				socket.onerror = () => reject(new Error("socket failed"));
@@ -131,11 +151,27 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 				socket.send(encodeFrame(type, payload, key));
 			expect(accepted.value.recoveryOffered).toBe(capable);
 			if (capable) send(WsMessageType.HANDSHAKE_FINISH, { capability: RECOVERY_CAPABILITY });
-			await poll("hub activation", () => hub.transport.hasPeer(peer), Boolean);
+			await poll(
+				"hub activation",
+				() => hub.connectionManager.get(peer),
+				(active) => active !== undefined && active !== replaced && hub.transport.hasPeer(peer),
+			);
 			return {
 				send,
 				closed: closed.promise,
 				sendRecovery: (payload: unknown) => send(recoveryFrame, payload),
+				nextRecovery(payload: unknown) {
+					const next = Promise.withResolvers<Reply>();
+					const onFrame = (frame: Uint8Array) => {
+						const decoded = decodeFrame(frame, key);
+						if (!decoded.ok || decoded.value.type !== recoveryFrame) return;
+						frameListeners.delete(onFrame);
+						next.resolve(decoded.value.payload as Reply);
+					};
+					frameListeners.add(onFrame);
+					send(recoveryFrame, payload);
+					return next.promise;
+				},
 				frames: () =>
 					received.slice(1).flatMap((frame) => {
 						const decoded = decodeFrame(frame, key);
@@ -190,8 +226,8 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 			);
 		},
 		async restart() {
-			hub.server.stop(true);
 			hub.transport.stop();
+			hub.server.stop(true);
 			await hub.transport.waitForRecoveryIdle?.();
 			hubDb.close();
 			hubDb = wal.open("hub");
@@ -211,7 +247,7 @@ async function setup(verifyRecovery: typeof verifyRecoveryState = verifyRecovery
 }
 
 type Client = Awaited<ReturnType<Awaited<ReturnType<typeof setup>>["connect"]>>;
-type Reply = { kind: string; attemptId?: string; status?: string };
+type Reply = { kind: string; attemptId?: string; status?: string; retryAfterMs?: number };
 async function reply(client: Client, matches: (payload: Reply) => boolean) {
 	let result: Reply | undefined;
 	try {
@@ -318,29 +354,38 @@ test("hub restart between verification and acceptance discards the receipt", asy
 
 test("disconnect mid-verification cancels the worker and preserves the gap", async () => {
 	const started = Promise.withResolvers<AbortSignal>();
-	await using f = await setup((path, options) => {
-		const worker = verifyRecoveryState(path, options, {
-			cmd: [
-				process.execPath,
-				fileURLToPath(new URL("./fixtures/recovery-worker.ts", import.meta.url)),
-				"stall",
-			],
-			env: process.env,
-		});
-		if (options?.signal) started.resolve(options.signal);
-		return worker;
-	});
+	await using f = await setup(
+		(path, options) => {
+			const worker = verifyRecoveryState(path, options, {
+				cmd: [
+					process.execPath,
+					fileURLToPath(new URL("./fixtures/recovery-worker.ts", import.meta.url)),
+					"stall",
+				],
+				env: process.env,
+			});
+			if (options?.signal) started.resolve(options.signal);
+			return worker;
+		},
+		() => 10_000,
+	);
 	const request = await f.recoverableGap();
 	const client = await f.connect();
 	client.sendRecovery(request);
-	const signal = await Promise.race([started.promise, Bun.sleep(1000).then(() => undefined)]);
+	const signal = await started.promise;
 	await client.close();
 	expect(signal?.aborted).toBe(true);
 	await f.transport.waitForRecoveryIdle?.();
 	expect(f.db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
 	expect(getRecoveryObligation(f.db, spoke)).not.toBeNull();
-	expect(listSyncRecoveryVerificationFailures(f.db)).toEqual([]);
-});
+	const replacement = await f.connect();
+	replacement.sendRecovery(request);
+	expect(await reply(replacement, (p) => p.kind === "result")).toEqual({
+		kind: "result",
+		status: "verification-backoff",
+		retryAfterMs: 1000,
+	});
+}, 15000);
 
 test("a legacy socket remains fenced and a negotiated replacement can recover", async () => {
 	let attempts = 0;
@@ -537,9 +582,318 @@ test.each(["replacement", "credential reload"] as const)(
 			expect(recoveryReplies(client)).toEqual([]);
 			expect(recoveryState(f)).toEqual(before);
 			expect(listSyncRecoveryVerificationFailures(f.db)).toEqual([]);
+			if (invalidate === "credential reload") expect(listSyncRecoveryRetryLines(f.db).size).toBe(0);
 		} finally {
 			proceed.resolve();
 		}
 	},
 	15000,
 );
+
+function wrongDigest<T extends { digest: string }>(request: T): T {
+	return {
+		...request,
+		digest: `${request.digest.slice(0, -1)}${request.digest.endsWith("0") ? "1" : "0"}`,
+	};
+}
+
+test.each(["same socket", "restart", "backwards clock"] as const)(
+	"a wrong digest enforces backoff after $0",
+	async (scenario) => {
+		let now = 10_000;
+		let calls = 0;
+		await using f = await setup(
+			(path, options) => {
+				calls++;
+				return verifyRecoveryState(path, options);
+			},
+			() => now,
+		);
+		const request = await f.recoverableGap();
+		let client = await f.connect();
+		client.sendRecovery(wrongDigest(request));
+		expect(await reply(client, (p) => p.status === "digest-mismatch")).toBeDefined();
+		if (scenario === "restart") {
+			await f.restart();
+			client = await f.connect();
+		} else if (scenario === "backwards clock") {
+			now -= 5000;
+		}
+		client.sendRecovery(request);
+		expect(await reply(client, (p) => p.status === "verification-backoff")).toEqual({
+			kind: "result",
+			status: "verification-backoff",
+			retryAfterMs: 1000,
+		});
+		expect(calls).toBe(1);
+		now += 1000;
+		client.sendRecovery(wrongDigest(request));
+		await poll(
+			"second failure",
+			() =>
+				recoveryReplies(client).filter((p) => p.kind === "result" && p.status === "digest-mismatch")
+					.length,
+			(count) => count === (scenario === "restart" ? 1 : 2),
+		);
+		client.sendRecovery(request);
+		expect(await reply(client, (p) => p.retryAfterMs === 2000)).toBeDefined();
+		now += 2000;
+		const receipt = await client.nextRecovery(request);
+		expect(receipt.kind).toBe("receipt");
+		expect(calls).toBe(3);
+		expect(listSyncRecoveryRetryLines(f.db, now).get(spoke)).toContain("2 consecutive failures");
+		expect(
+			await client.nextRecovery({ ...request, kind: "accept", attemptId: receipt.attemptId }),
+		).toEqual({
+			kind: "result",
+			status: "accepted",
+		});
+		await client.close();
+		expect(f.db.query("SELECT * FROM sync_recovery_retry").all()).toEqual([]);
+	},
+	15000,
+);
+
+test.each(["read failure", "worker crash"] as const)(
+	"a %s imposes backoff before the next invocation",
+	async (scenario) => {
+		let calls = 0;
+		await using f = await setup(
+			(path, options) => {
+				calls++;
+				return scenario === "read failure"
+					? verifyRecoveryState(`${path}.absent`, options)
+					: verifyRecoveryState(path, options, {
+							cmd: [process.execPath, "-e", "process.exit(1)"],
+							env: process.env,
+						});
+			},
+			() => 10000,
+		);
+		const request = await f.recoverableGap();
+		const client = await f.connect();
+		client.sendRecovery(request);
+		expect(await reply(client, (p) => p.status === "verification-failed")).toBeDefined();
+		client.sendRecovery(request);
+		expect(await reply(client, (p) => p.status === "verification-backoff")).toEqual({
+			kind: "result",
+			status: "verification-backoff",
+			retryAfterMs: 1000,
+		});
+		expect(calls).toBe(1);
+	},
+	15000,
+);
+
+test("a busy peer waits without penalty and gets the next slot ahead of the prior reader", async () => {
+	const started = Promise.withResolvers<void>();
+	const proceed = Promise.withResolvers<void>();
+	let calls = 0;
+	await using f = await setup(
+		async (path, options) => {
+			if (++calls === 1) {
+				started.resolve();
+				await proceed.promise;
+			}
+			return verifyRecoveryState(path, options);
+		},
+		() => 10000,
+	);
+	try {
+		const request = await f.recoverableGap();
+		const otherRequest = { ...request, peerSiteId: other };
+		f.db.run("INSERT INTO sync_recovery_obligations VALUES (?, ?, ?)", [
+			other,
+			request.first_missed_hlc,
+			request.pruned_through_hlc,
+		]);
+		const first = await f.connect();
+		const second = await f.connect(other);
+		first.sendRecovery(request);
+		await started.promise;
+		second.sendRecovery(otherRequest);
+		expect(await reply(second, (p) => p.kind === "result")).toEqual({
+			kind: "result",
+			status: "verification-busy",
+		});
+		expect(calls).toBe(1);
+		proceed.resolve();
+		expect(await reply(first, (p) => p.kind === "receipt")).toBeDefined();
+		await first.close();
+		const replacement = await f.connect();
+		expect(await replacement.nextRecovery(request)).toEqual({
+			kind: "result",
+			status: "verification-backoff",
+			retryAfterMs: 1000,
+		});
+		second.sendRecovery(otherRequest);
+		expect(await reply(second, (p) => p.kind === "receipt")).toBeDefined();
+		expect(calls).toBe(2);
+	} finally {
+		proceed.resolve();
+	}
+}, 15000);
+
+test("widening the gap retires the old backoff, even across a restart", async () => {
+	await using f = await setup(verifyRecoveryState, () => 10000);
+	const request = await f.recoverableGap();
+	const client = await f.connect();
+	client.sendRecovery(wrongDigest(request));
+	expect(await reply(client, (p) => p.status === "digest-mismatch")).toBeDefined();
+	const prunedThrough = f.write("widen-gap");
+	expect(pruneWithRecoveryForTest(f.db, prunedThrough, () => true).deleted).toBeGreaterThan(0);
+	await f.restart();
+	const replacement = await f.connect();
+	replacement.sendRecovery(wrongDigest({ ...request, pruned_through_hlc: prunedThrough }));
+	expect(await reply(replacement, (p) => p.status === "digest-mismatch")).toBeDefined();
+	replacement.sendRecovery({ ...request, pruned_through_hlc: prunedThrough });
+	expect(await reply(replacement, (p) => p.status === "verification-backoff")).toEqual({
+		kind: "result",
+		status: "verification-backoff",
+		retryAfterMs: 1000,
+	});
+}, 15000);
+
+test.each(["wrong accept", "disconnect", "replacement", "expiry", "late accept"] as const)(
+	"an unaccepted receipt ends in backoff after %s",
+	async (exit) => {
+		let now = 10_000;
+		let monotonic = 0;
+		let calls = 0;
+		await using f = await setup(
+			(path, options) => {
+				calls++;
+				return verifyRecoveryState(path, options);
+			},
+			() => now,
+			() => monotonic,
+		);
+		const request = await f.recoverableGap();
+		const first = await f.connect();
+		const receipt = await first.nextRecovery(request);
+		expect(receipt.kind).toBe("receipt");
+		let next = first;
+		if (exit === "disconnect") {
+			await first.close();
+			next = await f.connect();
+		} else if (exit === "replacement") {
+			next = await f.connect();
+			expect((await first.closed).code).toBe(1008);
+		} else if (exit === "expiry" || exit === "late accept") {
+			// With no accept, admission itself must settle expiry.
+			now += 30_000;
+			monotonic += 30_000;
+			if (exit === "late accept") {
+				expect(
+					await first.nextRecovery({ ...request, kind: "accept", attemptId: receipt.attemptId }),
+				).toEqual({
+					kind: "result",
+					status: "stale-attempt",
+				});
+			}
+		} else {
+			expect(
+				await first.nextRecovery({ ...request, kind: "accept", attemptId: crypto.randomUUID() }),
+			).toEqual({
+				kind: "result",
+				status: "stale-attempt",
+			});
+			// Closing the failed session must not increment a second time.
+			await first.close();
+			next = await f.connect();
+		}
+		expect(await next.nextRecovery(request)).toEqual({
+			kind: "result",
+			status: "verification-backoff",
+			retryAfterMs: 1000,
+		});
+		expect(listSyncRecoveryRetryLines(f.db, now).get(spoke)).toContain("1 consecutive failure;");
+		expect(calls).toBe(1);
+	},
+	15000,
+);
+
+test.each(["quick restart", "long restart", "rotation", "widening"] as const)(
+	"an outstanding receipt is fenced across %s",
+	async (exit) => {
+		let now = 10_000;
+		await using f = await setup(verifyRecoveryState, () => now);
+		const request = await f.recoverableGap();
+		const first = await f.connect();
+		const receipt = await first.nextRecovery(request);
+		expect(receipt.kind).toBe("receipt");
+		let retry: typeof request = request;
+		if (exit === "rotation") {
+			expect(await f.reloadSpokeCredential()).toEqual([spoke]);
+			await first.close();
+			expect(await f.reloadSpokeCredential(true)).toEqual([spoke]);
+		} else if (exit === "widening") {
+			const through = f.write("widen-after-receipt");
+			expect(pruneWithRecoveryForTest(f.db, through, () => true).deleted).toBeGreaterThan(0);
+			expect(
+				await first.nextRecovery({ ...request, kind: "accept", attemptId: receipt.attemptId }),
+			).toEqual({
+				kind: "result",
+				status: "gap-mismatch",
+			});
+			await first.close();
+			await mergeRecoveryState(f.db, f.peerDb, { role: "hub", siteId: "hub" });
+			retry = {
+				...request,
+				pruned_through_hlc: through,
+				digest: (await verifyRecoveryState(f.peerDb.filename)).digest,
+			};
+		} else {
+			if (exit === "long restart") now += 31_000;
+			await f.restart();
+		}
+		const next = await f.connect();
+		const outcome = await next.nextRecovery(retry);
+		if (exit === "quick restart") {
+			expect(outcome).toEqual({
+				kind: "result",
+				status: "verification-backoff",
+				retryAfterMs: 1000,
+			});
+			expect(await next.nextRecovery(retry)).toEqual(outcome);
+		} else {
+			expect(outcome.kind).toBe("receipt");
+		}
+		const line = listSyncRecoveryRetryLines(f.db, now).get(spoke);
+		if (exit === "rotation" || exit === "widening") expect(line).toBeUndefined();
+		else expect(line).toContain("1 consecutive failure;");
+	},
+	15000,
+);
+
+test("a refused receipt send leaves a single retry failure", async () => {
+	const now = 10_000;
+	await using f = await setup(verifyRecoveryState, () => now);
+	const request = await f.recoverableGap();
+	const frames: Reply[] = [];
+	const key = new Uint8Array(32);
+	f.transport.addPeer(
+		spoke,
+		(frame) => {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === recoveryFrame) {
+				const reply = decoded.value.payload as Reply;
+				frames.push(reply);
+				return reply.kind !== "receipt";
+			}
+			return true;
+		},
+		key,
+	);
+	f.transport.recordRecoveryCapability(spoke, () => true);
+	const unwatch = () => () => {};
+	f.transport.handleRecoveryProof(spoke, request, unwatch);
+	await f.transport.waitForRecoveryIdle();
+	f.transport.handleRecoveryProof(spoke, request, unwatch);
+	expect(frames).toEqual([
+		{ kind: "receipt", attemptId: expect.any(String) },
+		{ kind: "result", status: "verification-backoff", retryAfterMs: 1000 },
+	]);
+	f.transport.removePeer(spoke);
+	expect(listSyncRecoveryRetryLines(f.db, now).get(spoke)).toContain("1 consecutive failure;");
+}, 15000);

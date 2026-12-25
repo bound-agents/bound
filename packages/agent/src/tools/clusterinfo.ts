@@ -2,6 +2,7 @@ import {
 	getSyncCryptoStatus,
 	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
+	listSyncRecoveryRetryLines,
 	listSyncRecoveryVerificationFailures,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
@@ -109,6 +110,9 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 				}
 				for (const { peer_site_id: id, reason } of listSyncRecoveryVerificationFailures(ctx.db)) {
 					recoveryLines.push(`  ${peerLabel(id)}: recovery verification blocked: ${reason}`);
+				}
+				for (const [id, line] of listSyncRecoveryRetryLines(ctx.db)) {
+					recoveryLines.push(`  ${peerLabel(id)}: ${line}`);
 				}
 				if (recoveryLines.length > 0) {
 					recoveryLines.unshift("Pending sync recovery (local to this host):");

@@ -1340,6 +1340,31 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// Local retry budget bound to both endpoints of the current gap. Keep legacy
+	// timeout diagnostics separate: they have no retry schedule.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_retry (
+			peer_site_id TEXT PRIMARY KEY,
+			first_missed_hlc TEXT NOT NULL,
+			pruned_through_hlc TEXT NOT NULL,
+			reason TEXT NOT NULL CHECK (reason IN ('digest-mismatch', 'read-failed', 'cancelled')),
+			failure_count INTEGER NOT NULL CHECK (failure_count BETWEEN 0 AND 7),
+			failed_at_ms INTEGER NOT NULL,
+			receipt_started_at_ms INTEGER
+		) STRICT
+	`);
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS clear_recovery_retry_on_gap_update
+		AFTER UPDATE OF first_missed_hlc, pruned_through_hlc ON sync_recovery_obligations
+		WHEN OLD.first_missed_hlc <> NEW.first_missed_hlc OR OLD.pruned_through_hlc <> NEW.pruned_through_hlc
+		BEGIN DELETE FROM sync_recovery_retry WHERE peer_site_id = OLD.peer_site_id; END
+	`);
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS clear_recovery_retry_on_gap_delete
+		AFTER DELETE ON sync_recovery_obligations
+		BEGIN DELETE FROM sync_recovery_retry WHERE peer_site_id = OLD.peer_site_id; END
+	`);
+
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):
 	// last_confirmed is the peer-acknowledged watermark, advanced ONLY on

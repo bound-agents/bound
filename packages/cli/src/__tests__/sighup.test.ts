@@ -270,7 +270,16 @@ describe("SIGHUP handler", () => {
 		setSyncRecoveryVerificationFailure(db, "peer_a", "deadline-exceeded");
 		setSyncRecoveryVerificationFailure(db, "peer_b", "deadline-exceeded");
 		const gap = "2026-01-01T00:00:00.000Z_0000_hub";
-		db.run("INSERT INTO sync_recovery_obligations VALUES ('peer_b', ?, ?)", [gap, gap]);
+		db.run("INSERT INTO sync_recovery_obligations VALUES ('peer_a', ?, ?), ('peer_b', ?, ?)", [
+			gap,
+			gap,
+			gap,
+			gap,
+		]);
+		db.run(
+			"INSERT INTO sync_recovery_retry (peer_site_id, first_missed_hlc, pruned_through_hlc, reason, failure_count, failed_at_ms) VALUES ('peer_a', ?, ?, 'digest-mismatch', 1, 1000), ('peer_b', ?, ?, 'cancelled', 2, 1000)",
+			[gap, gap, gap, gap],
+		);
 
 		// Initial state has peers A and B
 		const keyringWithBoth = {
@@ -316,7 +325,16 @@ describe("SIGHUP handler", () => {
 		expect(listSyncRecoveryVerificationFailures(db)).toEqual([
 			{ peer_site_id: "peer_a", reason: "deadline-exceeded" },
 		]);
-		expect(db.query("SELECT pruned_through_hlc FROM sync_recovery_obligations").get()).toEqual({
+		expect(db.query("SELECT peer_site_id FROM sync_recovery_retry").all()).toEqual([
+			{ peer_site_id: "peer_a" },
+		]);
+		expect(
+			db
+				.query(
+					"SELECT pruned_through_hlc FROM sync_recovery_obligations WHERE peer_site_id = 'peer_b'",
+				)
+				.get(),
+		).toEqual({
 			pruned_through_hlc: gap,
 		});
 	});

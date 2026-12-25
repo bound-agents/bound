@@ -1,5 +1,6 @@
 // WebSocket frame codec for sync protocol with XChaCha20-Poly1305 encryption
 
+import { MAX_SYNC_RECOVERY_RETRY_MS } from "@bound/core";
 import type { Result } from "@bound/shared";
 import { decryptBody, encryptBody } from "./encryption.js";
 import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
@@ -506,7 +507,16 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 		case WsMessageType.RECOVERY_PROOF: {
 			const validAttemptId = typeof p.attemptId === "string" && /^[0-9a-f-]{36}$/.test(p.attemptId);
 			if (p.kind === "receipt") return validAttemptId;
-			if (p.kind === "result") return typeof p.status === "string" && p.status.length <= 40;
+			if (p.kind === "result") {
+				if (typeof p.status !== "string" || p.status.length > 40) return false;
+				if (p.status !== "verification-backoff") return p.retryAfterMs === undefined;
+				return (
+					typeof p.retryAfterMs === "number" &&
+					Number.isInteger(p.retryAfterMs) &&
+					p.retryAfterMs > 0 &&
+					p.retryAfterMs <= MAX_SYNC_RECOVERY_RETRY_MS
+				);
+			}
 			return (
 				(p.kind === "verify" || (p.kind === "accept" && validAttemptId)) &&
 				typeof p.peerSiteId === "string" &&

@@ -25,6 +25,7 @@ import {
 	getBucketScopePage,
 	getCachedRowStateHashes,
 	getPkColumn as getPkColumnTyped,
+	getSyncRecoveryRetryDelay,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
 	isBucketDigestSummary,
@@ -193,6 +194,10 @@ export interface WsTransportConfig {
 	isHub?: boolean;
 	/** Injected by the daemon launcher, which has the subprocess entry point. */
 	verifyRecovery?: typeof verifyRecoveryState;
+	/** Wall clock used for durable recovery retry delays. */
+	recoveryNow?: () => number;
+	/** Monotonic clock for the socket-local receipt lifetime. */
+	recoveryMonotonicNow?: () => number;
 	/** First backoff delay after a refused spool send (#456). Default 200ms. */
 	spoolBackoffInitialMs?: number;
 	/** Cap on the doubling spool backoff delay (#456). Default 5s. */
@@ -778,11 +783,15 @@ export class WsTransport {
 	// Capability is learned from an authenticated handshake, never a replicated host row.
 	// Keep it across an ordinary disconnect, but fail closed on process restart.
 	private recoveryPeers = new Map<string, () => boolean>();
-	private recoveryWork = new Set<Promise<void>>();
+	private recoveryWork?: Promise<void>;
+	private recoveryReader?: string;
+	// Contenders retry explicitly. Each gets a bounded turn at the front of
+	// the queue; no work or timers are created by a busy request.
+	private recoveryWaiters?: Map<string, number | null>;
 
 	/** Call after stop() to reap verification children before releasing the database. */
 	async waitForRecoveryIdle(): Promise<void> {
-		await Promise.all(this.recoveryWork);
+		await this.recoveryWork;
 	}
 
 	handleRecoveryProof(
@@ -796,38 +805,110 @@ export class WsTransport {
 		if (!this.running || !this.config.isHub || !verify || !peer || !credentials?.()) return;
 		const send = (reply: RecoveryProofReply) =>
 			peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_PROOF, reply, peer.symmetricKey));
+		if (request.kind === "accept" && peer.recoverySession) {
+			if (!peer.recoverySession.accept(request)) peer.recoverySession = undefined;
+			return;
+		}
 		if (request.peerSiteId !== peerSiteId) {
 			send({ kind: "result", status: "wrong-peer" });
 			return;
 		}
 		if (request.kind === "accept") {
-			if (peer.recoverySession) peer.recoverySession.accept(request);
-			else send({ kind: "result", status: "stale-attempt" });
+			send({ kind: "result", status: "stale-attempt" });
 			return;
 		}
-		// Duplicates on this connection cannot replace a worker or an issued receipt.
-		if (peer.recoverySession) return;
+		// Duplicates cannot replace a running worker or a live receipt. Settle
+		// an idle expired receipt before looking up durable backoff.
+		if (peer.recoverySession) {
+			if (!peer.recoverySession.expireReceipt()) return;
+			peer.recoverySession = undefined;
+		}
 		const status = validateRecoveryClaim(this.config.db, request);
 		if (status) {
+			this.removeRecoveryWaiter(peerSiteId);
 			send({ kind: "result", status });
 			return;
 		}
-		peer.recoverySession = createRecoverySession({
+		const now = this.config.recoveryNow ?? Date.now;
+		const retryAfterMs = getSyncRecoveryRetryDelay(this.config.db, peerSiteId, now());
+		if (retryAfterMs > 0) {
+			this.removeRecoveryWaiter(peerSiteId);
+			send({ kind: "result", status: "verification-backoff", retryAfterMs });
+			return;
+		}
+		const head = this.recoveryQueueHead();
+		if (this.recoveryWork || (head !== undefined && head !== peerSiteId)) {
+			if (this.recoveryReader !== peerSiteId) {
+				this.recoveryWaiters ??= new Map();
+				if (!this.recoveryWaiters.has(peerSiteId)) this.recoveryWaiters.set(peerSiteId, null);
+			}
+			send({ kind: "result", status: "verification-busy" });
+			return;
+		}
+		this.removeRecoveryWaiter(peerSiteId);
+		const session = createRecoverySession({
 			db: this.config.db,
 			peerSiteId,
 			verify,
+			now,
+			monotonicNow: this.config.recoveryMonotonicNow,
 			send,
-			isCurrent: () =>
-				this.running && this.peerConnections.get(peerSiteId) === peer && credentials(),
+			isCurrent: () => this.running && this.peerConnections.get(peerSiteId) === peer,
+			credentialsCurrent: credentials,
 			onCredentialsChanged: watchCredentials,
+			onAccountingError: () => {
+				this.config.logger?.warn("Could not settle sync recovery receipt", { peerSiteId });
+			},
 			resume: () => {
 				this.changelogResendNeeded.add(peerSiteId);
 				this.drainChangelog(peerSiteId);
 			},
 		});
-		const pending = peer.recoverySession.verify(request);
-		this.recoveryWork.add(pending);
-		void pending.finally(() => this.recoveryWork.delete(pending));
+		peer.recoverySession = session;
+		this.recoveryReader = peerSiteId;
+		this.recoveryWork = session
+			.verify(request)
+			.then(
+				(issued) => {
+					if (!issued) peer.recoverySession = undefined;
+				},
+				() => {
+					// Fail closed for this socket if durable accounting cannot be updated.
+					this.config.logger?.warn("Could not persist sync recovery verification outcome", {
+						peerSiteId,
+					});
+					if (this.running && this.peerConnections.get(peerSiteId) === peer && credentials()) {
+						send({ kind: "result", status: "verification-failed" });
+					}
+				},
+			)
+			.finally(() => {
+				this.recoveryWork = undefined;
+				this.recoveryReader = undefined;
+				this.recoveryQueueHead();
+			});
+	}
+
+	private recoveryQueueHead(): string | undefined {
+		const waiters = this.recoveryWaiters;
+		if (this.recoveryWork || !waiters) return;
+		const now = performance.now();
+		for (const [id, expires] of waiters) {
+			if (
+				!this.peerConnections.has(id) ||
+				!this.recoveryPeers.get(id)?.() ||
+				(expires !== null && expires <= now)
+			) {
+				waiters.delete(id);
+				continue;
+			}
+			if (expires === null) waiters.set(id, now + 5000);
+			return id;
+		}
+	}
+
+	private removeRecoveryWaiter(peerSiteId: string): void {
+		this.recoveryWaiters?.delete(peerSiteId);
 	}
 
 	recordRecoveryCapability(peerSiteId: string, credentialsStillCurrent: () => boolean): void {
@@ -871,7 +952,8 @@ export class WsTransport {
 		if (!replacesExistingPeer) recordActiveConnection("server", 1);
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
-			replacedPeer.recoverySession?.abort();
+			replacedPeer.recoverySession?.abort("disconnect");
+			this.removeRecoveryWaiter(peerSiteId);
 			this.abandonConsistencyRequests(replacedPeer);
 			this.abandonRowPullRequests(replacedPeer);
 			this.clearIncompleteBackfillRetry(replacedPeer);
@@ -897,7 +979,8 @@ export class WsTransport {
 	 */
 	removePeer(peerSiteId: string): void {
 		const peer = this.peerConnections.get(peerSiteId);
-		peer?.recoverySession?.abort();
+		peer?.recoverySession?.abort(this.running ? "disconnect" : "shutdown");
+		this.removeRecoveryWaiter(peerSiteId);
 		const removedPeer = this.peerConnections.delete(peerSiteId);
 		if (removedPeer) recordActiveConnection("server", -1);
 		// R-CS9: a disconnect resets credentials catch-up for this link.
@@ -1282,8 +1365,10 @@ export class WsTransport {
 		}
 		this.spoolRefusals.clear();
 		this.disarmIncompleteBackfillRetry();
+		this.recoveryWaiters?.clear();
 		for (const peer of this.peerConnections.values()) {
-			peer.recoverySession?.abort();
+			peer.recoverySession?.abort("shutdown");
+			peer.recoverySession = undefined;
 			this.abandonRowPullRequests(peer);
 			this.abandonConsistencyRequests(peer);
 		}

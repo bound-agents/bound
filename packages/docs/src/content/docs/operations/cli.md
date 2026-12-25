@@ -629,8 +629,10 @@ that pair's handshake until both sides hold the same key.
 Run `boundctl sync-status` on the hub to see any pending sync recovery. The report names
 each affected peer, gives the time of its first missed write, and marks outbound replay
 as paused. `boundctl sync-status` and `clusterinfo` also show the peer and reason if a local
-verification attempt failed. These diagnostics do not include row contents. A successful check
-removes its diagnostic without resuming outbound replay.
+verification attempt failed. For retryable failures, they show the consecutive failure count and
+when a retry is available. Reopening the connection does not reset the wait. These diagnostics do
+not include row contents. A verification receipt does not clear the retry record or resume
+outbound replay. Both happen only after the hub accepts the receipt for the current gap.
 
 `deadline-exceeded` means the verifier ran out of time and produced no proof. Leave recovery
 paused and report the peer, reason, Bound versions and approximate database size. Reconnecting

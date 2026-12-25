@@ -370,6 +370,15 @@ export const BOUND_TABLE_COLUMNS = {
 		first_missed_hlc: "text",
 		pruned_through_hlc: "text",
 	},
+	sync_recovery_retry: {
+		peer_site_id: "text",
+		first_missed_hlc: "text",
+		pruned_through_hlc: "text",
+		reason: "text",
+		failure_count: "integer",
+		failed_at_ms: "integer",
+		receipt_started_at_ms: "integer?",
+	},
 	sync_recovery_verification_failures: {
 		peer_site_id: "text",
 		reason: "text",

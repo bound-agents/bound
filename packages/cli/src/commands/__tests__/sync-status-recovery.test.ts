@@ -33,9 +33,17 @@ test.each([
 				db.run("DROP TABLE sync_recovery_conflicts");
 				db.run("DROP TABLE sync_recovery_obligations");
 				db.run("DROP TABLE sync_recovery_verification_failures");
+				db.run("DROP TABLE sync_recovery_retry");
 				db.run("INSERT INTO sync_state (peer_site_id, last_sent) VALUES ('spoke-site', ?)", [hlc]);
 			} else {
-				db.run("INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?)", [hlc, hlc]);
+				db.run(
+					"INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?), ('retry-peer', ?, ?)",
+					[hlc, hlc, hlc, hlc],
+				);
+				db.run(
+					"INSERT INTO sync_recovery_retry (peer_site_id, first_missed_hlc, pruned_through_hlc, reason, failure_count, failed_at_ms) VALUES ('retry-peer', ?, ?, 'digest-mismatch', 2, ?)",
+					[hlc, hlc, Date.now() + 60_000],
+				);
 				db.run(
 					"INSERT INTO sync_recovery_verification_failures VALUES ('spoke-site', 'deadline-exceeded'), ('other-peer', 'read-failed')",
 				);
@@ -70,6 +78,9 @@ test.each([
 				"spoke (spoke-site): recovery verification blocked: deadline-exceeded",
 			);
 			expect(output).toContain("other-peer: recovery verification blocked: read-failed");
+			expect(output).toContain(
+				"retry-peer: recovery verification failed: digest-mismatch (2 consecutive failures; retry in 2000 ms)",
+			);
 			expect(output).toContain(
 				`files key "file-id": secondary-unique-conflict (first seen: ${SINCE})`,
 			);

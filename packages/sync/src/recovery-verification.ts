@@ -26,7 +26,7 @@ type StoredFailure = NonNullable<Parameters<typeof setSyncRecoveryVerificationFa
 type FailureCode =
 	StoredFailure | "busy" | "invalid-options" | "worker-crashed" | "malformed-reply" | "shutdown";
 
-class RecoveryVerificationError extends Error {
+export class RecoveryVerificationError extends Error {
 	constructor(
 		readonly code: FailureCode,
 		message: string,

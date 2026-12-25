@@ -217,6 +217,160 @@ export function listSyncRecoveryVerificationFailures(db: Database) {
 	);
 }
 
+export const MAX_SYNC_RECOVERY_RETRY_MS = 60_000;
+export const SYNC_RECOVERY_RECEIPT_TTL_MS = 30_000;
+const MAX_RECOVERY_FAILURE_COUNT = 7;
+
+type RecoveryRetryReason = "digest-mismatch" | "read-failed" | "cancelled";
+interface RecoveryRetryGap {
+	first_missed_hlc: string;
+	pruned_through_hlc: string;
+}
+
+function recoveryRetryRows() {
+	return queryBuilder
+		.selectFrom("sync_recovery_retry as retry")
+		.innerJoin("sync_recovery_obligations as gap", (join) =>
+			join
+				.onRef("gap.peer_site_id", "=", "retry.peer_site_id")
+				.onRef("gap.first_missed_hlc", "=", "retry.first_missed_hlc")
+				.onRef("gap.pruned_through_hlc", "=", "retry.pruned_through_hlc"),
+		)
+		.selectAll("retry");
+}
+
+function remainingRecoveryDelay(row: { failure_count: number; failed_at_ms: number }, now: number) {
+	if (row.failure_count === 0) return 0;
+	const delay = Math.min(MAX_SYNC_RECOVERY_RETRY_MS, 1000 * 2 ** (row.failure_count - 1));
+	return Math.max(0, delay - Math.max(0, now - row.failed_at_ms));
+}
+
+/** Call only after the socket has released any live receipt for this peer. */
+export function getSyncRecoveryRetryDelay(db: Database, peer: string, now: number): number {
+	const query = recoveryRetryRows().where("retry.peer_site_id", "=", peer);
+	let retry = getOne(db, query);
+	if (retry?.receipt_started_at_ms != null) {
+		// The last process lost its receipt. Settle it once, at reconnect or
+		// when the receipt would have expired, whichever happened first.
+		finishSyncRecoveryReceipt(
+			db,
+			peer,
+			retry,
+			Math.min(now, retry.receipt_started_at_ms + SYNC_RECOVERY_RECEIPT_TTL_MS),
+		);
+		retry = getOne(db, query);
+	}
+	if (!retry || retry.failure_count === 0) return 0;
+	if (now < retry.failed_at_ms) {
+		// A backwards step reanchors one full delay without resetting the count.
+		// Persist it so reconnects and restarts do not keep reapplying the delay.
+		db.run(
+			"UPDATE sync_recovery_retry SET failed_at_ms = ? WHERE peer_site_id = ? AND failed_at_ms = ?",
+			[now, peer, retry.failed_at_ms],
+		);
+	}
+	return remainingRecoveryDelay(retry, now);
+}
+
+/** Persist before sending the first receipt byte; this does not count a failure yet. */
+export function reserveSyncRecoveryReceipt(
+	db: Database,
+	peer: string,
+	gap: RecoveryRetryGap,
+	now: number,
+): boolean {
+	return (
+		db.run(
+			`INSERT INTO sync_recovery_retry
+		SELECT peer_site_id, first_missed_hlc, pruned_through_hlc, 'cancelled', 0, ?4, ?4
+		FROM sync_recovery_obligations
+		WHERE peer_site_id = ?1 AND first_missed_hlc = ?2 AND pruned_through_hlc = ?3
+		ON CONFLICT (peer_site_id) DO UPDATE SET receipt_started_at_ms = excluded.receipt_started_at_ms
+		WHERE first_missed_hlc = excluded.first_missed_hlc
+			AND pruned_through_hlc = excluded.pruned_through_hlc AND receipt_started_at_ms IS NULL`,
+			[peer, gap.first_missed_hlc, gap.pruned_through_hlc, now],
+		).changes === 1
+	);
+}
+
+/** Consume the reservation once. Null releases it without charging superseded credentials. */
+export function finishSyncRecoveryReceipt(
+	db: Database,
+	peer: string,
+	gap: RecoveryRetryGap,
+	failedAt: number | null,
+): void {
+	db.run(
+		`UPDATE sync_recovery_retry SET receipt_started_at_ms = NULL,
+			failure_count = CASE WHEN ?4 IS NULL THEN failure_count ELSE min(?5, failure_count + 1) END,
+			reason = CASE WHEN ?4 IS NULL THEN reason ELSE 'cancelled' END,
+			failed_at_ms = coalesce(?4, failed_at_ms)
+		WHERE peer_site_id = ?1 AND first_missed_hlc = ?2 AND pruned_through_hlc = ?3
+			AND receipt_started_at_ms IS NOT NULL
+			AND EXISTS (SELECT 1 FROM sync_recovery_obligations
+				WHERE peer_site_id = ?1 AND first_missed_hlc = ?2 AND pruned_through_hlc = ?3)`,
+		[peer, gap.first_missed_hlc, gap.pruned_through_hlc, failedAt, MAX_RECOVERY_FAILURE_COUNT],
+	);
+}
+
+export function recordSyncRecoveryRetry(
+	db: Database,
+	peer: string,
+	gap: RecoveryRetryGap,
+	reason: RecoveryRetryReason,
+	now: number,
+): void {
+	// Only the current gap may acquire a record. The single statement covers
+	// the check and update, even if another connection widened the gap.
+	db.run(
+		`INSERT INTO sync_recovery_retry
+		SELECT peer_site_id, first_missed_hlc, pruned_through_hlc, ?4, 1, ?5, NULL
+		FROM sync_recovery_obligations
+		WHERE peer_site_id = ?1 AND first_missed_hlc = ?2 AND pruned_through_hlc = ?3
+		ON CONFLICT (peer_site_id) DO UPDATE SET
+			failure_count = CASE WHEN first_missed_hlc = excluded.first_missed_hlc
+				AND pruned_through_hlc = excluded.pruned_through_hlc THEN min(?6, failure_count + 1) ELSE 1 END,
+			first_missed_hlc = excluded.first_missed_hlc,
+			pruned_through_hlc = excluded.pruned_through_hlc,
+			reason = excluded.reason, failed_at_ms = excluded.failed_at_ms`,
+		[peer, gap.first_missed_hlc, gap.pruned_through_hlc, reason, now, MAX_RECOVERY_FAILURE_COUNT],
+	);
+}
+
+export function clearSyncRecoveryRetry(db: Database, peer: string, gap?: RecoveryRetryGap): void {
+	if (gap) {
+		db.run(
+			"DELETE FROM sync_recovery_retry WHERE peer_site_id = ? AND first_missed_hlc = ? AND pruned_through_hlc = ?",
+			[peer, gap.first_missed_hlc, gap.pruned_through_hlc],
+		);
+	} else {
+		db.run("DELETE FROM sync_recovery_retry WHERE peer_site_id = ?", [peer]);
+	}
+}
+
+/** Shared by sync-status and clusterinfo; reading status never extends a delay. */
+export function listSyncRecoveryRetryLines(db: Database, now = Date.now()): Map<string, string> {
+	if (!hasLocalTable(db, "sync_recovery_retry") || !hasLocalTable(db, "sync_recovery_obligations"))
+		return new Map();
+	return new Map(
+		getAll(
+			db,
+			recoveryRetryRows().where("retry.failure_count", ">", 0).orderBy("retry.peer_site_id"),
+		).map((row) => {
+			const delay = remainingRecoveryDelay(row, now);
+			const count =
+				row.failure_count >= MAX_RECOVERY_FAILURE_COUNT
+					? `${MAX_RECOVERY_FAILURE_COUNT}+`
+					: row.failure_count;
+			const failures = row.failure_count === 1 ? "failure" : "failures";
+			return [
+				row.peer_site_id,
+				`recovery verification failed: ${row.reason} (${count} consecutive ${failures}; ${delay ? `retry in ${delay} ms` : "retry available"})`,
+			];
+		}),
+	);
+}
+
 export function listSyncRecoveryConflictLines(db: Database): Map<string, string[]> {
 	if (!hasLocalTable(db, "sync_recovery_conflicts")) return new Map();
 	const rows = getAll(

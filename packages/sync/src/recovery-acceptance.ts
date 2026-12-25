@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { getChangeLogHlcFloor, setSyncRecoveryVerificationFailure } from "@bound/core";
+import {
+	getChangeLogHlcFloor,
+	SYNC_RECOVERY_RECEIPT_TTL_MS,
+	setSyncRecoveryVerificationFailure,
+} from "@bound/core";
 import { getPeerCursor } from "./peer-cursor.js";
 import { getRecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
 import { DIGEST_VERSION, type RecoveryVerification } from "./recovery-state.js";
@@ -17,12 +21,14 @@ export type Acceptance =
 	| "unfenced-history"
 	| "cursor-ahead";
 
-const RECEIPT_TTL_MS = 30_000;
-
 const supportedDigest = new RegExp(`^${DIGEST_VERSION}:[0-9a-f]{64}$`);
 
 /** One acceptor per authenticated peer session. Issue only from the local verifier. */
-export function createRecoveryAcceptance(db: Database, authenticatedPeer: string) {
+export function createRecoveryAcceptance(
+	db: Database,
+	authenticatedPeer: string,
+	now = () => performance.now(),
+) {
 	let pending:
 		| {
 				receipt: RecoveryReceipt;
@@ -33,21 +39,24 @@ export function createRecoveryAcceptance(db: Database, authenticatedPeer: string
 		| undefined;
 
 	return {
+		expired(): boolean {
+			return pending !== undefined && now() >= pending.deadline;
+		},
 		issue(proof: RecoveryVerification, options?: { ttlMs?: number; signal?: AbortSignal }): string {
 			pending = undefined;
 			const { gap } = proof.history;
-			const ttl = options?.ttlMs ?? RECEIPT_TTL_MS;
+			const ttl = options?.ttlMs ?? SYNC_RECOVERY_RECEIPT_TTL_MS;
 			if (gap?.peerSiteId !== authenticatedPeer)
 				throw new Error("Recovery proof does not name the authenticated peer");
 			if (!supportedDigest.test(proof.digest))
 				throw new Error("Recovery receipt requires a local gap proof with a supported digest");
-			if (!Number.isSafeInteger(ttl) || ttl <= 0 || ttl > RECEIPT_TTL_MS)
+			if (!Number.isSafeInteger(ttl) || ttl <= 0 || ttl > SYNC_RECOVERY_RECEIPT_TTL_MS)
 				throw new Error("Invalid recovery receipt lifetime");
 			const attemptId = randomUUID();
 			pending = {
 				receipt: { ...gap, attemptId, digestVersion: DIGEST_VERSION, digest: proof.digest },
 				snapshotFloor: proof.history.hlcFloor,
-				deadline: performance.now() + ttl,
+				deadline: now() + ttl,
 				signal: options?.signal,
 			};
 			return attemptId;
@@ -70,8 +79,7 @@ export function createRecoveryAcceptance(db: Database, authenticatedPeer: string
 				throw new Error("Recovery acceptance requires its own write transaction");
 			return db
 				.transaction((): Acceptance => {
-					if (attempt.signal?.aborted || performance.now() >= attempt.deadline)
-						return "stale-attempt";
+					if (attempt.signal?.aborted || now() >= attempt.deadline) return "stale-attempt";
 					const peer = expected.peerSiteId;
 					const gap = getRecoveryObligation(db, peer);
 					if (!gap) return "missing-obligation";
