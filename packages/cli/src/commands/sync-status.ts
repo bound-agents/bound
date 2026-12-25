@@ -1,10 +1,12 @@
 import {
 	getSyncCryptoStatus,
 	listHostSyncCryptoAdvertisements,
+	listSyncRecoveryObligations,
 	listSyncState,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
 } from "@bound/core";
+import { parseHlc } from "@bound/shared";
 import { openBoundDBWithSite, resolveDataDir } from "../lib/db";
 
 export interface SyncStatusArgs {
@@ -155,6 +157,28 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 			console.log("No hosts registered.\n");
 		}
 
+		// This CLI can open a database before an upgraded daemon has applied its schema.
+		const gaps = db
+			.query(
+				"SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_recovery_obligations'",
+			)
+			.get()
+			? listSyncRecoveryObligations(db)
+			: [];
+		const gapsByPeer = new Map(gaps.map((gap) => [gap.peer_site_id, gap]));
+		if (gaps.length > 0) {
+			console.log("Pending sync recovery (local to this host):");
+			for (const gap of gaps) {
+				const id = gap.peer_site_id;
+				const name = hosts.find((host) => host.site_id === id)?.host_name;
+				const peer = name ? `${name} (${id})` : id;
+				console.log(
+					`  ${peer}: outbound replay paused (first missed write: ${parseHlc(gap.first_missed_hlc)[0]})`,
+				);
+			}
+			console.log();
+		}
+
 		// Query sync_state
 		const syncStates = db
 			.query(
@@ -177,7 +201,9 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 					: "never";
 				// With HLC cursors, count pending events by querying change_log
 				let pending: string | number = "?";
-				if (state.last_sent !== null) {
+				if (gapsByPeer.has(state.peer_site_id)) {
+					pending = "paused";
+				} else if (state.last_sent !== null) {
 					const pendingRow = db
 						.query("SELECT COUNT(*) as count FROM change_log WHERE hlc > ?")
 						.get(state.last_sent) as { count: number } | undefined;

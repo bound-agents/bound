@@ -5,6 +5,7 @@ import {
 	findTaskClaimById,
 	findTaskIdAndStatusById,
 	findTaskIdById,
+	hasSyncRecoveryObligation,
 	insertRow,
 	listHostsWithLiveness,
 	listSyncState,
@@ -158,9 +159,10 @@ const FIRING_OUTBOUND_ACK_GRACE_MS = 2 * 60 * 1000; // 2 minutes
  *
  * The peer watermark is the winner's own `sync_state.last_confirmed` when the
  * winner is a direct peer (hub view of a spoke); otherwise the minimum across
- * all direct peers (a spoke reaches another spoke only through its hub). A row
- * whose latest local writes were confirmed, or that has no local authorship in
- * the unacked tail at all (peer-authored, or already pruned), is replicated.
+ * all direct peers (a spoke reaches another spoke only through its hub). Any
+ * pending gap on that path makes the result unreplicated even without a retained
+ * task entry: deletion can erase the evidence needed to apply the grace window.
+ * Without a gap, no local authorship in the unacked tail means replicated.
  */
 export function hasUnreplicatedLocalTaskChange(
 	db: Database,
@@ -171,8 +173,9 @@ export function hasUnreplicatedLocalTaskChange(
 	now: number = Date.now(),
 ): boolean {
 	const peers = listSyncState(db);
-	if (peers.length === 0) return false;
 	const direct = peers.find((p) => p.peer_site_id === winnerSiteId);
+	if (hasSyncRecoveryObligation(db, direct?.peer_site_id)) return true;
+	if (peers.length === 0) return false;
 	// HLCs are lexically ordered strings, so the minimum is a string compare.
 	let watermark = direct ? direct.last_confirmed : peers[0].last_confirmed;
 	if (!direct) {

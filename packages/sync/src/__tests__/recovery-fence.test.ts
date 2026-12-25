@@ -7,10 +7,11 @@ import { applySchema } from "@bound/core";
 import { HLC_ZERO, type Logger, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { getConfirmedSyncWatermark, getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
-import { pruneChangeLog, pruneWithRecoveryForTest } from "../pruning.js";
+import { pruneChangeLog } from "../pruning.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 
 const PEER = "spoke";
 const OLD = "2026-01-01T00:00:00.000Z_0000_hub";

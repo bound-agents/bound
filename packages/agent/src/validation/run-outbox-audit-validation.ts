@@ -59,11 +59,10 @@
  *     skipped. When `change_log` is empty the audit has no claim
  *     space at all and skips this run entirely.
  *
- *     Tradeoff: a row written at the exact wall-clock instant of
- *     the horizon entry whose own changelog entry has been pruned
- *     could escape detection. Acceptable; the static check covers
- *     compile-time bypasses and this validator's value is over the
- *     lifetime of a deployed system, not at the moment of pruning.
+ *     A pending recovery gap means prefix deletion can have removed evidence
+ *     at or above the timestamp horizon (HLC order is not timestamp order).
+ *     Skip the pass without moving its scan positions or publishing recent-seek
+ *     coverage. Recheck after yielding, in case a gap appeared mid-pass.
  *
  * Findings are returned on the report's `violations` array and logged by
  * heartbeat maintenance; they are NOT persisted to `semantic_memory`. Only the
@@ -76,6 +75,7 @@ import type { Database } from "bun:sqlite";
 import {
 	findMemoryValueByKey,
 	getChangeLogHorizon,
+	hasSyncRecoveryObligation,
 	prepareOutboxAuditEvidence,
 	prepareOutboxAuditPages,
 	readOutboxAuditCursors,
@@ -101,6 +101,19 @@ const FALLBACK_PAGE_BUDGET = 16;
  */
 const STABILITY_THRESHOLD_MS = 30 * 60 * 1000;
 
+function skippedForRecoveryGap(db: Database, siteId: string, nowMs: number): OutboxAuditReport {
+	updateLastRun(db, siteId, nowMs);
+	return {
+		rowsExamined: 0,
+		rowsVisited: 0,
+		violationsFound: 0,
+		tablesScanned: 0,
+		evidenceHorizon: null,
+		skipReason: "recovery-gap",
+		violations: [],
+	};
+}
+
 export interface OutboxAuditReport {
 	rowsExamined: number;
 	/** Source rows read by candidate pages, including filtered and overlapping visits. */
@@ -108,12 +121,12 @@ export interface OutboxAuditReport {
 	violationsFound: number;
 	tablesScanned: number;
 	/**
-	 * `null` when the audit had no evidence horizon to anchor against
-	 * (empty `change_log`) and skipped all tables. Otherwise the
-	 * earliest `change_log.timestamp` seen at run start — rows older
-	 * than this fall outside the audit's claim space and were skipped.
+	 * `null` when the audit skipped for an empty log or a pending recovery gap.
+	 * Otherwise the earliest retained `change_log.timestamp` at run start;
+	 * rows older than that fall outside the audit's claim space.
 	 */
 	evidenceHorizon: string | null;
+	skipReason?: "recovery-gap";
 	/** Every flagged row, in scan order. Logged by the caller, never persisted. */
 	violations: Array<{ table: string; row_id: string; modified_at: string }>;
 }
@@ -162,6 +175,7 @@ export function* outboxAuditSteps(
 	nowMs: number,
 	logStep?: (step: string, startedAt: number) => void,
 ): Generator<void, OutboxAuditReport> {
+	if (hasSyncRecoveryObligation(db)) return skippedForRecoveryGap(db, siteId, nowMs);
 	let startedAt = performance.now();
 	const evidenceHorizon = getEvidenceHorizon(db);
 
@@ -198,6 +212,7 @@ export function* outboxAuditSteps(
 	for (const table of SYNCED_TABLE_NAMES) {
 		// Yield before every table and page so the scheduler can recheck its lease.
 		yield;
+		if (hasSyncRecoveryObligation(db)) return skippedForRecoveryGap(db, siteId, nowMs);
 		const pages = prepareOutboxAuditPages(
 			db,
 			table,
@@ -254,8 +269,10 @@ export function* outboxAuditSteps(
 			}
 			if (remaining === 0 || fallbackPages === FALLBACK_PAGE_BUDGET) break;
 			yield;
+			if (hasSyncRecoveryObligation(db)) return skippedForRecoveryGap(db, siteId, nowMs);
 		}
 		yield;
+		if (hasSyncRecoveryObligation(db)) return skippedForRecoveryGap(db, siteId, nowMs);
 		startedAt = performance.now();
 		const recent = readRecentOutboxAuditPage(
 			db,

@@ -30,6 +30,27 @@ export function listSyncState(db: Database): SyncState[] {
 	);
 }
 
+/** Durable and host-local, independent of the lifetime of a sync_state row. */
+export function hasSyncRecoveryObligation(db: Database, peerSiteId?: string): boolean {
+	const gaps = queryBuilder.selectFrom("sync_recovery_obligations").select("peer_site_id");
+	return (
+		getOne(
+			db,
+			(peerSiteId === undefined ? gaps : gaps.where("peer_site_id", "=", peerSiteId)).limit(1),
+		) !== null
+	);
+}
+
+export function listSyncRecoveryObligations(db: Database) {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("sync_recovery_obligations")
+			.select(["peer_site_id", "first_missed_hlc"])
+			.orderBy("peer_site_id"),
+	);
+}
+
 export function countSyncStatePeers(db: Database): number {
 	const row = getOne(
 		db,

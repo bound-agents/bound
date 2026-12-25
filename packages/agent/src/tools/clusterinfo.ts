@@ -1,4 +1,9 @@
-import { getSyncCryptoStatus, parseSyncCryptoStatus, type SyncCryptoStatus } from "@bound/core";
+import {
+	getSyncCryptoStatus,
+	listSyncRecoveryObligations,
+	parseSyncCryptoStatus,
+	type SyncCryptoStatus,
+} from "@bound/core";
 import { formatError, HLC_ZERO, parseHlc } from "@bound/shared";
 import { z } from "zod";
 import { getClientSessions } from "../delegation.js";
@@ -83,8 +88,18 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 					.prepare("SELECT * FROM hosts WHERE deleted = 0 ORDER BY host_name ASC")
 					.all() as HostRow[];
 
+				const gaps = listSyncRecoveryObligations(ctx.db);
+				const recoveryLines = gaps.map(({ peer_site_id: id, first_missed_hlc: hlc }) => {
+					const name = hosts.find((host) => host.site_id === id)?.host_name;
+					const peer = name ? `${name} (${id})` : id;
+					return `  ${peer}: outbound replay paused (first missed write: ${parseHlc(hlc)[0]})`;
+				});
+				if (recoveryLines.length > 0) {
+					recoveryLines.unshift("Pending sync recovery (local to this host):");
+					recoveryLines.push("");
+				}
 				if (hosts.length === 0) {
-					return "No hosts registered.";
+					return [...recoveryLines, "No hosts registered."].join("\n");
 				}
 
 				// Local site_id for marking local node
@@ -220,7 +235,7 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 					lines.push(`Hub: ${hubName ? `${hubName} (${hubSiteId})` : hubSiteId}`);
 				}
 				lines.push(`Sync crypto: ${crypto?.suite ?? "unknown"}`);
-				lines.push("");
+				lines.push("", ...recoveryLines);
 
 				// A PSK is mixed into both ends' key schedule, so a pair where only
 				// one side holds a key for the other cannot complete a handshake.

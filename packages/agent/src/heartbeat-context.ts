@@ -201,7 +201,9 @@ export async function runHeartbeatValidations(
 		);
 		log("outbox-audit-total", started);
 		if (!report) return;
-		if (report.evidenceHorizon === null) {
+		if (report.skipReason === "recovery-gap") {
+			logger?.info("[heartbeat] Outbox audit skipped: local changelog recovery pending");
+		} else if (report.evidenceHorizon === null) {
 			logger?.info(
 				"[heartbeat] Outbox audit: no surviving change_log entries — audit skipped (evidence horizon empty)",
 			);

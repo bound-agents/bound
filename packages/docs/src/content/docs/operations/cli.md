@@ -601,6 +601,10 @@ status disagrees with this host, a **Sync crypto mismatches** block names the pe
 pre-shared key held on only one side of a pair, or a different booted suite. A one-sided key blocks
 that pair's handshake until both sides hold the same key.
 
+Run `boundctl sync-status` on the hub to see any pending sync recovery. The report names
+each affected peer, gives the time of its first missed write, and marks outbound replay
+as paused. This status is local to the host that holds the recovery record.
+
 Compare synchronized row sets with a hub:
 
 ```text

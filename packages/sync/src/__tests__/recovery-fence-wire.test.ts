@@ -5,12 +5,12 @@ import { TypedEventEmitter } from "@bound/shared";
 import { completeHandshake, createHandshakeInit } from "../handshake.js";
 import { KeyManager } from "../key-manager.js";
 import { getConfirmedSyncWatermark, getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
-import { pruneWithRecoveryForTest } from "../pruning.js";
 import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "../recovery-capability.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
+import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 import { waitFor } from "./wait-helpers.js";
 
 const suite = getCryptoSuite("mlkem1024-mldsa87");

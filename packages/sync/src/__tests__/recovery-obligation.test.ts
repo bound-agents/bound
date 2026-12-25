@@ -7,9 +7,10 @@ import { applySchema, getSyncedTableSchemas } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
-import { pruneChangeLog, pruneWithRecoveryForTest } from "../pruning.js";
+import { pruneChangeLog } from "../pruning.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { WsTransport } from "../ws-transport.js";
+import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 
 const PEER = "spoke";
 const OLD = "2026-01-01T00:00:00.000Z_0000_hub";
@@ -93,7 +94,7 @@ test.skipIf(process.platform === "win32")(
 					"-e",
 					`
 			import { Database } from "bun:sqlite";
-			import { pruneWithRecoveryForTest } from ${JSON.stringify(new URL("../pruning.ts", import.meta.url).href)};
+			import { pruneWithRecoveryForTest } from ${JSON.stringify(new URL("./prune-with-recovery.ts", import.meta.url).href)};
 			const db = new Database(process.argv[1]);
 			pruneWithRecoveryForTest(db, ${JSON.stringify(GAP)}, () => true);
 			process.kill(process.pid, "SIGKILL");

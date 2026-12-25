@@ -112,11 +112,21 @@ export function getConfirmedSyncWatermark(db: Database, peerSiteId: string): str
 	return row?.last_confirmed ?? HLC_ZERO;
 }
 
-/** The earliest outbound acknowledgement across registered peers, for pruning. */
+/** Minimum safe outbound acknowledgement across tracked peers and durable gaps, for pruning. */
 export function getMinConfirmedHlc(db: Database): string {
-	// Raw read justification: sync_state is a local-only transport checkpoint table.
-	const row = db.query("SELECT MIN(last_confirmed) AS min_hlc FROM sync_state").get() as {
-		min_hlc: string | null;
-	} | null;
+	const row = db
+		.query<{ min_hlc: string | null }, [string]>(
+			`
+		SELECT MIN(safe_hlc) AS min_hlc FROM (
+			SELECT CASE WHEN cursor.last_confirmed >= gap.first_missed_hlc THEN ?1
+				ELSE cursor.last_confirmed END AS safe_hlc
+			FROM sync_state AS cursor LEFT JOIN sync_recovery_obligations AS gap USING (peer_site_id)
+			UNION ALL
+			SELECT ?1 FROM sync_recovery_obligations AS gap
+			WHERE NOT EXISTS (SELECT 1 FROM sync_state WHERE peer_site_id = gap.peer_site_id)
+		)
+	`,
+		)
+		.get(HLC_ZERO);
 	return row?.min_hlc ?? HLC_ZERO;
 }

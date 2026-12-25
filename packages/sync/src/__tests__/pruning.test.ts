@@ -12,6 +12,7 @@ import {
 	runIncrementalVacuum,
 	startPruningLoop,
 } from "../pruning.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 describe("pruning", () => {
 	let db: Database;
@@ -41,6 +42,7 @@ describe("pruning", () => {
 				sync_errors INTEGER NOT NULL DEFAULT 0
 			)
 		`);
+		addRecoveryFixtureSchema(db);
 
 		applyDurableWorkSchema(db);
 		db.exec(`

@@ -10,13 +10,13 @@ import {
 } from "../handshake.js";
 import { KeyManager } from "../key-manager.js";
 import { updatePeerCursor } from "../peer-cursor.js";
-import { pruneWithRecoveryForTest } from "../pruning.js";
 import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "../recovery-capability.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { WsSyncClient } from "../ws-client.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
+import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 
 const suite = getCryptoSuite("mlkem1024-mldsa87");
 const entry = "2026-01-01T00:00:00.000Z_0000_hub";

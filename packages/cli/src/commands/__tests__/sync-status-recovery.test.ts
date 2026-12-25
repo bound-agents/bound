@@ -1,0 +1,55 @@
+import { Database } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { applySchema } from "@bound/core";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { runSyncStatus } from "../sync-status.js";
+
+const SINCE = "2026-01-01T00:00:00.000Z";
+
+test.each([
+	{ scenario: "shows pending recovery for a peer without a sync cursor", legacy: false },
+	{ scenario: "shows normal peer status without the recovery obligations table", legacy: true },
+])("sync-status $scenario", async ({ legacy }) => {
+	// The CLI opens an independent connection to the configured data directory.
+	const root = mkdtempSync(join(tmpdir(), "bound-sync-status-recovery-"));
+	const dataDir = join(root, "data");
+	const lines: string[] = [];
+	const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
+	try {
+		mkdirSync(dataDir);
+		{
+			using db = new Database(join(dataDir, "bound.db"));
+			applySchema(db);
+			db.run("INSERT INTO host_meta (key, value) VALUES ('site_id', 'hub')");
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, modified_at) VALUES ('spoke-site', 'spoke', ?)",
+				[SINCE],
+			);
+			const hlc = `${SINCE}_0000_hub`;
+			if (legacy) {
+				db.run("DROP TABLE sync_recovery_obligations");
+				db.run("INSERT INTO sync_state (peer_site_id, last_sent) VALUES ('spoke-site', ?)", [hlc]);
+			} else {
+				db.run("INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?)", [hlc, hlc]);
+			}
+		}
+		await runSyncStatus({ configDir: join(root, "config") });
+		const output = lines.join("\n");
+		if (legacy) {
+			expect(output).toContain("Peer sync status:");
+			expect(output).toMatch(/│ spoke-si\.\.\s+│ never\s+│ 0\s+│/);
+			expect(output).not.toContain("Pending sync recovery");
+		} else {
+			expect(output).toContain("Pending sync recovery (local to this host):");
+			expect(output).toContain(
+				`spoke (spoke-site): outbound replay paused (first missed write: ${SINCE})`,
+			);
+		}
+	} finally {
+		log.mockRestore();
+		await cleanupTmpDir(root);
+	}
+});

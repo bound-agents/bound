@@ -314,7 +314,7 @@ interface PeerConnection {
 	ownerId?: string;
 	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
 	credentials: CredentialsCatchUpState;
-	reportedLegacyRecoveryGap?: boolean;
+	reportedRecoveryGap?: boolean;
 }
 
 interface CredentialsCatchUpState {
@@ -1640,9 +1640,12 @@ export class WsTransport {
 				// or claim that incremental catch-up finished.
 				this.changelogResendNeeded.delete(peerSiteId);
 				this.clearChangelogContinuation(peerSiteId);
-				if (!this.recoveryPeers.has(peerSiteId) && !peer.reportedLegacyRecoveryGap) {
-					peer.reportedLegacyRecoveryGap = true;
-					this.config.logger?.warn("[sync] Peer cannot recover its changelog gap; cursor pinned", {
+				if (!peer.reportedRecoveryGap) {
+					peer.reportedRecoveryGap = true;
+					const message = this.recoveryPeers.has(peerSiteId)
+						? "[sync] Peer has a pending changelog gap; outbound replay paused"
+						: "[sync] Peer cannot recover its changelog gap; cursor pinned";
+					this.config.logger?.warn(message, {
 						peerSiteId,
 						firstMissedHlc: gap.first_missed_hlc,
 						prunedThroughHlc: gap.pruned_through_hlc,
