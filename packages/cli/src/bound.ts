@@ -7,8 +7,14 @@
 // only the read-only SQL path.
 
 import { isQueryWorkerProcess, startQueryWorker } from "@bound/agent/src/tools/query-worker";
+import {
+	isRecoveryVerificationWorker,
+	startRecoveryVerificationWorker,
+} from "@bound/sync/src/recovery-verification-worker";
 
-if (isQueryWorkerProcess()) {
+if (isRecoveryVerificationWorker()) {
+	startRecoveryVerificationWorker();
+} else if (isQueryWorkerProcess()) {
 	startQueryWorker();
 } else {
 	const { main } = await import("./bound-main.js");

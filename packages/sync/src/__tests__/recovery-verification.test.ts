@@ -1,8 +1,13 @@
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { insertRow, updateRow } from "@bound/core";
 import { updatePeerCursor } from "../peer-cursor.js";
-import { readRecoveryState, verifyRecoveryState } from "../recovery-state.js";
+import { readRecoveryState, verifyRecoverySnapshot } from "../recovery-state.js";
+import { verifyRecoveryState } from "../recovery-verification.js";
+import { verifyParentDeath } from "./fixtures/recovery-parent-death.js";
 import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 import { recoveryWalFixture } from "./recovery-wal-fixture.js";
 
@@ -33,22 +38,216 @@ function checkpoint(db: Database) {
 	return db.query("PRAGMA wal_checkpoint(TRUNCATE)").get();
 }
 
+const fixtureWorker = fileURLToPath(new URL("./fixtures/recovery-worker.ts", import.meta.url));
+function command(mode: string, ready?: string) {
+	return {
+		cmd: [process.execPath, fixtureWorker, mode, ...(ready ? [ready] : [])],
+		env: process.env,
+	};
+}
+
+async function waitUntilReady(ready: string, pending: Promise<unknown>) {
+	// Race startup against the attempt, not a sleep that guesses when SQLite began.
+	const deadline = performance.now() + 12_000;
+	const polling = async () => {
+		while (performance.now() < deadline) {
+			if (existsSync(ready)) return;
+			await Bun.sleep(5);
+		}
+		throw new Error("fixture worker never held the WAL snapshot");
+	};
+	await Promise.race([
+		polling(),
+		pending.then(() => {
+			throw new Error("worker returned a proof");
+		}),
+	]);
+}
+
+for (const mode of ["deadline-exceeded", "cancelled", "shutdown"] as const) {
+	test(`${mode} reaps a worker inside SQLite before returning and permits WAL truncate`, async () => {
+		await withDatabase(async (db, path) => {
+			putUser(db, "first");
+			const ready = `${path}.ready`;
+			const caller = new AbortController();
+			const shutdown = new AbortController();
+			const pending = verifyRecoveryState(
+				path,
+				{
+					signal: caller.signal,
+					shutdownSignal: shutdown.signal,
+					timeoutMs: 15_000,
+				},
+				command("block", ready),
+			);
+			const outcome = pending.catch((error: unknown) => error);
+			try {
+				await waitUntilReady(ready, pending);
+				putUser(db, "second");
+				expect(checkpoint(db)).toMatchObject({ busy: 1 });
+				await expect(verifyRecoveryState(path)).rejects.toMatchObject({ code: "busy" });
+				if (mode === "cancelled") caller.abort();
+				if (mode === "shutdown") shutdown.abort();
+				const started = performance.now();
+				expect(await outcome).toMatchObject({ code: mode });
+				expect(performance.now() - started).toBeLessThan(
+					mode === "deadline-exceeded" ? 17_000 : 2_000,
+				);
+				expect(checkpoint(db)).toEqual(WAL_RELEASED);
+			} finally {
+				shutdown.abort();
+				await outcome;
+			}
+		});
+	}, 24_000);
+}
+
+test.each([
+	["crash", "worker-crashed"],
+	["malformed", "malformed-reply"],
+	["oversized", "malformed-reply"],
+	["duplicate-ready", "malformed-reply"],
+	["invalid-json", "malformed-reply"],
+	["invalid-budget", "malformed-reply"],
+	["encoding", "read-failed"],
+	["invalid-row", "invalid-row-image"],
+	["read-failed", "read-failed"],
+])(
+	"%s produces no proof, reaps the child and permits a new attempt",
+	async (mode, code) => {
+		await withDatabase(async (db, path) => {
+			putUser(db, "first");
+			await expect(
+				verifyRecoveryState(path, { peerSiteId: "spoke" }, command(mode)),
+			).rejects.toMatchObject({ code });
+			expect(checkpoint(db)).toEqual(WAL_RELEASED);
+			expect(db.query("SELECT reason FROM sync_recovery_verification_failures").get()).toEqual({
+				reason: code === "invalid-row-image" ? code : "read-failed",
+			});
+			const started = performance.now();
+			expect(await verifyRecoveryState(path, { peerSiteId: "spoke" })).toEqual(
+				verifyRecoverySnapshot(path, {}),
+			);
+			expect(performance.now() - started).toBeGreaterThanOrEqual(240);
+		});
+	},
+	15_000,
+);
+
 const WAL_RELEASED = { busy: 0, log: 0, checkpointed: 0 };
 
-function nextTurn() {
-	return new Promise<void>((resolve) => setImmediate(resolve));
+async function expectWorkerFailureAndRetry(db: Database, path: string, pending: Promise<unknown>) {
+	await expect(pending).rejects.toMatchObject({
+		name: "RecoveryVerificationError",
+		code: "worker-crashed",
+	});
+	expect(checkpoint(db)).toEqual(WAL_RELEASED);
+	const reasons = db.query("SELECT reason FROM sync_recovery_verification_failures");
+	expect(reasons.get()).toEqual({ reason: "read-failed" });
+	expect(await verifyRecoveryState(path, { peerSiteId: "spoke" })).toEqual(
+		verifyRecoverySnapshot(path, {}),
+	);
+	expect(reasons.get()).toBeNull();
 }
+
+test("an executable that cannot start gives a typed failure and frees the database slot", async () => {
+	await withDatabase(async (db, path) => {
+		const pending = verifyRecoveryState(
+			path,
+			{ peerSiteId: "spoke" },
+			{
+				cmd: [`${path}.missing-executable`],
+				env: process.env,
+			},
+		);
+		await expect(pending).rejects.toMatchObject({
+			message: "Could not start recovery verification worker",
+		});
+		await expectWorkerFailureAndRetry(db, path, pending);
+	});
+});
+
+test("a send that throws after ready gives a typed failure, reaps the worker and frees the slot", async () => {
+	await withDatabase(async (db, path) => {
+		const originalSpawn = Bun.spawn;
+		let child: ReturnType<typeof Bun.spawn> | undefined;
+		let failSend: ReturnType<typeof spyOn> | undefined;
+		const spawn = spyOn(Bun, "spawn").mockImplementation(
+			(options: Parameters<typeof Bun.spawn>[0]) => {
+				const proc = originalSpawn(options);
+				child = proc;
+				failSend = spyOn(proc, "send").mockImplementation(() => {
+					throw new Error("fixture send failed");
+				});
+				return proc;
+			},
+		);
+		const pending = verifyRecoveryState(path, { peerSiteId: "spoke" }, command("block"));
+		spawn.mockRestore();
+		try {
+			await expect(pending).rejects.toMatchObject({ code: "worker-crashed" });
+			expect(failSend).toHaveBeenCalledTimes(1);
+			expect(child && (child.exitCode !== null || child.signalCode !== null)).toBe(true);
+			await expectWorkerFailureAndRetry(db, path, pending);
+		} finally {
+			failSend?.mockRestore();
+			if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			await child?.exited;
+		}
+	});
+});
+
+test("a missing database path gives a typed failure and can be retried once it exists", async () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open("state");
+	const missing = join(dirname(db.filename), "retry.sqlite");
+	await expect(verifyRecoveryState(missing)).rejects.toMatchObject({
+		name: "RecoveryVerificationError",
+		code: "read-failed",
+		message: "Could not open recovery verification database",
+	});
+	using retry = wal.open("retry");
+	expect(retry.filename).toBe(missing);
+	putUser(retry, "first");
+	expect(await verifyRecoveryState(missing)).toEqual(verifyRecoverySnapshot(missing, {}));
+});
+
+test("SIGKILL of the verifier's parent stops the native step and releases the WAL", async () => {
+	await withDatabase(async (db) => {
+		const { released, elapsedMs } = await verifyParentDeath(db);
+		console.log(`Verifier parent death: released=${released} after ${elapsedMs.toFixed(1)} ms`);
+		expect(released).toBe(true);
+		expect(checkpoint(db)).toEqual(WAL_RELEASED);
+	});
+}, 25_000);
+
+test.each([
+	["deadline", "the watchdog stops the native step at its deadline while the parent stays alive"],
+	["startup", "the verifier exits when its parent dies before watchdog startup"],
+] as const)(
+	"%s: %s",
+	async (mode) => {
+		await withDatabase(async (db) => {
+			const { released, elapsedMs } = await verifyParentDeath(db, undefined, mode);
+			console.log(
+				`Verifier watchdog ${mode}: released=${released} after ${elapsedMs.toFixed(1)} ms`,
+			);
+			expect(released).toBe(true);
+			expect(checkpoint(db)).toEqual(WAL_RELEASED);
+		});
+	},
+	26_000,
+);
 
 test("unrelated commits do not invalidate the pinned snapshot; checkpoint advances after release", async () => {
 	await withDatabase(async (db, path) => {
 		const through = putUser(db, "a");
 		const before = await verifyRecoveryState(path);
-		await Bun.sleep(270); // Let the previous read view's checkpoint window elapse.
-		const pending = verifyRecoveryState(path, { pageSize: 1 });
-		await nextTurn();
-		db.run("INSERT INTO host_meta (key, value) VALUES ('local-test', 'unrelated')");
-		expect(checkpoint(db)).toMatchObject({ busy: 1 });
-		expect(await pending).toEqual(before);
+		const pending = verifyRecoverySnapshot(path, { pageSize: 1 }, () => {
+			db.run("INSERT INTO host_meta (key, value) VALUES ('local-test', 'unrelated')");
+			expect(checkpoint(db)).toMatchObject({ busy: 1 });
+		});
+		expect(pending).toEqual(before);
 		expect(before.history.latestRetainedHlc).toBe(through);
 		expect(checkpoint(db)).toEqual(WAL_RELEASED);
 	});
@@ -59,13 +258,12 @@ test("commits in a scanned table, on both sides of the keyset, are excluded from
 		putUser(db, "b");
 		const through = putUser(db, "d");
 		const before = await verifyRecoveryState(path);
-		await Bun.sleep(270);
-		const pending = verifyRecoveryState(path, { pageSize: 1 });
-		await nextTurn();
-		updateRow(db, "users", "b", { display_name: "new" }, "hub", { modifiedAt: NEW });
-		putUser(db, "a");
-		const newer = putUser(db, "e");
-		const snapshot = await pending;
+		let newer: string | undefined;
+		const snapshot = verifyRecoverySnapshot(path, { pageSize: 1 }, () => {
+			updateRow(db, "users", "b", { display_name: "new" }, "hub", { modifiedAt: NEW });
+			putUser(db, "a");
+			newer = putUser(db, "e");
+		});
 		expect(snapshot).toEqual(before);
 		expect(snapshot.history.latestRetainedHlc).toBe(through);
 		const fresh = await verifyRecoveryState(path);
@@ -92,33 +290,14 @@ test("an empty retained log does not erase the gap or invent a replay cursor", a
 	});
 });
 
-test("deadline rejects instead of returning a proof and releases the read transaction", async () => {
-	await withDatabase(async (db, path) => {
-		putUser(db, "a");
-		const pending = verifyRecoveryState(path, { timeoutMs: 20, pageSize: 1 });
-		const rejected = expect(pending).rejects.toThrow("Recovery verification timed out");
-		// Run between pages, holding the clock past the monotonic deadline without
-		// assuming a particular timeout/immediate ordering on this platform.
-		await nextTurn();
-		putUser(db, "b");
-		Bun.sleepSync(25);
-		await rejected;
-		expect(checkpoint(db)).toEqual(WAL_RELEASED);
-	});
-});
-
-test("abort between pages releases the read transaction and preserves the reason", async () => {
+test("caller cancellation is typed and preserves the local cause", async () => {
 	await withDatabase(async (db, path) => {
 		putUser(db, "a");
 		const controller = new AbortController();
 		const pending = verifyRecoveryState(path, { signal: controller.signal, pageSize: 1 });
 		const reason = new Error("cancelled recovery");
-		const rejected = expect(pending).rejects.toBe(reason);
-		await nextTurn();
-		putUser(db, "b");
-		expect(checkpoint(db)).toMatchObject({ busy: 1 });
 		controller.abort(reason);
-		await rejected;
+		await expect(pending).rejects.toMatchObject({ code: "cancelled", cause: reason });
 		expect(checkpoint(db)).toEqual(WAL_RELEASED);
 	});
 });
@@ -128,7 +307,8 @@ test("multi-byte values hash identically as rows or ranges, including NUL and qu
 		putUser(db, "a", "é".repeat(256));
 		putUser(db, "b", '😀\u0000"\\'.repeat(128));
 		putUser(db, "c", "é".repeat(400));
-		const baseline = await verifyRecoveryState(path);
+		const baseline = verifyRecoverySnapshot(path, {});
+		expect(await verifyRecoveryState(path)).toEqual(baseline);
 		expect(baseline.digest).toMatch(/^recovery-v2:[0-9a-f]{64}$/);
 		expect(await verifyRecoveryState(path, { pageBytes: 800 })).toEqual(baseline);
 		expect(await verifyRecoveryState(path, { pageBytes: 137, rangeBytes: 7, pageSize: 1 })).toEqual(
@@ -199,7 +379,7 @@ test("verification records a safe reason for the affected peer and clears only t
 		controller.abort(new Error("private diagnostic input"));
 		await expect(
 			verifyRecoveryState(path, { peerSiteId: "other", signal: controller.signal }),
-		).rejects.toThrow("private diagnostic input");
+		).rejects.toMatchObject({ code: "cancelled" });
 		await expect(
 			verifyRecoveryState(path, { peerSiteId: "old-peer", digestVersion: "recovery-v1" }),
 		).rejects.toThrow("Unsupported recovery digest version");
@@ -261,10 +441,10 @@ test("a widened gap written mid-scan is not represented by the old snapshot", as
 		const through = putUser(db, "b");
 		const newer = putUser(db, "c");
 		pruneWithRecoveryForTest(db, through, () => true);
-		const pending = verifyRecoveryState(path, { peerSiteId: "spoke", pageSize: 1 });
-		await nextTurn();
-		expect(pruneWithRecoveryForTest(db, newer, () => true).deleted).toBe(1);
-		expect((await pending).history).toEqual({
+		const snapshot = verifyRecoverySnapshot(path, { peerSiteId: "spoke", pageSize: 1 }, () => {
+			expect(pruneWithRecoveryForTest(db, newer, () => true).deleted).toBe(1);
+		});
+		expect(snapshot.history).toEqual({
 			latestRetainedHlc: newer,
 			gap: { peerSiteId: "spoke", first_missed_hlc: through, pruned_through_hlc: through },
 		});
@@ -272,5 +452,38 @@ test("a widened gap written mid-scan is not represented by the old snapshot", as
 			latestRetainedHlc: null,
 			gap: { peerSiteId: "spoke", first_missed_hlc: through, pruned_through_hlc: newer },
 		});
+	});
+});
+
+test("an expired Worker attempt produces a typed failure, releases the slot and never clears the gap", async () => {
+	await withDatabase(async (db, path) => {
+		const hlc = putUser(db, "first");
+		updatePeerCursor(db, "spoke", { last_confirmed: hlc });
+		const through = putUser(db, "missed");
+		pruneWithRecoveryForTest(db, through, () => true);
+		await expect(
+			verifyRecoveryState(path, { peerSiteId: "spoke", timeoutMs: 1 }),
+		).rejects.toMatchObject({ code: "deadline-exceeded" });
+		expect(checkpoint(db)).toEqual(WAL_RELEASED);
+		expect(db.query("SELECT reason FROM sync_recovery_verification_failures").get()).toEqual({
+			reason: "deadline-exceeded",
+		});
+		const proof = await verifyRecoveryState(path, { peerSiteId: "spoke" });
+		expect(proof.history.gap?.pruned_through_hlc).toBe(through);
+		expect(db.query("SELECT last_confirmed FROM sync_state").get()).toEqual({
+			last_confirmed: hlc,
+		});
+	});
+});
+
+test("shutdown interrupts a pending verification and leaves no read view", async () => {
+	await withDatabase(async (db, path) => {
+		putUser(db, "first");
+		await verifyRecoveryState(path);
+		const shutdown = new AbortController();
+		const pending = verifyRecoveryState(path, { shutdownSignal: shutdown.signal });
+		shutdown.abort(new Error("private shutdown input"));
+		await expect(pending).rejects.toMatchObject({ code: "shutdown" });
+		expect(checkpoint(db)).toEqual(WAL_RELEASED);
 	});
 });

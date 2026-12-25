@@ -11,6 +11,7 @@
  *    replaced, and the next statement runs on the fresh worker;
  * 5. a statement killed inside one native step releases its WAL read
  *    snapshot within seconds, so the writer can truncate the WAL again.
+ * 6. the recovery verifier's bundled watchdog releases the WAL on parent death.
  *
  * Exit 0 = worker path works; non-zero = a load, enforcement, latency, or
  * replacement failure. This file is NOT a test and NOT imported by the product.
@@ -21,6 +22,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { QueryWorkerPool, queryWorkerCommand } from "../packages/agent/src/tools/query-pool";
 import { isQueryWorkerProcess, startQueryWorker } from "../packages/agent/src/tools/query-worker";
+import { applyMetricsSchema, applySchema } from "../packages/core/src/index";
+import {
+	PARENT_DEATH_PROBE,
+	runRecoveryParentDeathFixture,
+	verifyParentDeath,
+} from "../packages/sync/src/__tests__/fixtures/recovery-parent-death";
+import { verifyRecoverySnapshot } from "../packages/sync/src/recovery-state";
+import { verifyRecoveryState } from "../packages/sync/src/recovery-verification";
+import {
+	isRecoveryVerificationWorker,
+	startRecoveryVerificationWorker,
+} from "../packages/sync/src/recovery-verification-worker";
 
 function assert(condition: unknown, message: string): asserts condition {
 	if (!condition) throw new Error(message);
@@ -43,6 +56,34 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean
 		await Bun.sleep(50);
 	}
 	return check();
+}
+
+const parentDeathCommand = [process.execPath, PARENT_DEATH_PROBE];
+
+async function probeRecoveryWorker(dir: string) {
+	const path = join(dir, "recovery.db");
+	using db = new Database(path);
+	db.exec("PRAGMA journal_mode = WAL");
+	applySchema(db);
+	applyMetricsSchema(db);
+	const expected = verifyRecoverySnapshot(path, {});
+	const result = await verifyRecoveryState(path);
+	assert(
+		result.digest === expected.digest,
+		"compiled recovery worker did not produce the snapshot digest",
+	);
+	assert(
+		result.history.latestRetainedHlc === null && result.history.gap === null,
+		"unexpected recovery history",
+	);
+	const checkpoint = db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
+	assert(checkpoint?.busy === 0, "recovery worker held the WAL after returning a proof");
+	console.log("compiled recovery worker digest and WAL release: OK");
+	const { released, elapsedMs } = await verifyParentDeath(db, parentDeathCommand);
+	assert(released, "compiled recovery reader survived the death of its parent");
+	console.log(
+		`compiled recovery watchdog released WAL ${elapsedMs.toFixed(1)} ms after parent kill`,
+	);
 }
 
 async function main(): Promise<void> {
@@ -130,6 +171,7 @@ async function main(): Promise<void> {
 		);
 		console.log(`snapshot released ${Math.round(performance.now() - cancelled)}ms after the kill`);
 		console.log("native-step cancellation: OK");
+		await probeRecoveryWorker(dir);
 	} finally {
 		const drainDeadline = performance.now() + 10_000;
 		while (pool.stats().draining > 0 && performance.now() < drainDeadline) await Bun.sleep(50);
@@ -145,7 +187,11 @@ async function main(): Promise<void> {
 	console.log("query worker ran from the compiled binary (self re-exec as a worker process)");
 }
 
-if (isQueryWorkerProcess()) {
+if (process.argv[2] === PARENT_DEATH_PROBE) {
+	runRecoveryParentDeathFixture(process.argv.slice(3), parentDeathCommand);
+} else if (isRecoveryVerificationWorker()) {
+	startRecoveryVerificationWorker();
+} else if (isQueryWorkerProcess()) {
 	startQueryWorker();
 } else {
 	main().then(

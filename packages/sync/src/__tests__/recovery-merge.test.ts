@@ -16,7 +16,7 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { updatePeerCursor } from "../peer-cursor.js";
 import { mergeRecoveryPage, mergeRecoveryState } from "../recovery-merge.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
-import { readRecoveryState, verifyRecoveryState } from "../recovery-state.js";
+import { readRecoveryState, verifyRecoverySnapshot } from "../recovery-state.js";
 import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 import { recoveryWalFixture } from "./recovery-wal-fixture.js";
 
@@ -54,7 +54,7 @@ function putFile(db: Database, id: string, site: string, path: string, modifiedA
 }
 
 async function digest(db: Database) {
-	return (await verifyRecoveryState(db.filename)).digest;
+	return verifyRecoverySnapshot(db.filename, {}).digest;
 }
 
 function lastHlc(db: Database) {

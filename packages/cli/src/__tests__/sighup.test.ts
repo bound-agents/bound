@@ -1,7 +1,13 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	applySchema,
+	listSyncRecoveryVerificationFailures,
+	setSyncRecoveryVerificationFailure,
+} from "@bound/core";
 import type { KeyringConfig, Logger, ModelBackendsConfig } from "@bound/shared";
 import { keyringSchema } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -259,6 +265,12 @@ describe("SIGHUP handler", () => {
 				return ["peer_b"];
 			},
 		};
+		using db = new Database(join(tempDir, "bound.db"));
+		applySchema(db);
+		setSyncRecoveryVerificationFailure(db, "peer_a", "deadline-exceeded");
+		setSyncRecoveryVerificationFailure(db, "peer_b", "deadline-exceeded");
+		const gap = "2026-01-01T00:00:00.000Z_0000_hub";
+		db.run("INSERT INTO sync_recovery_obligations VALUES ('peer_b', ?, ?)", [gap, gap]);
 
 		// Initial state has peers A and B
 		const keyringWithBoth = {
@@ -268,7 +280,8 @@ describe("SIGHUP handler", () => {
 			},
 		};
 
-		const mockAppContext: TestAppContext = {
+		const mockAppContext = {
+			db,
 			logger: testLogger,
 			optionalConfig: {
 				keyring: {
@@ -300,6 +313,12 @@ describe("SIGHUP handler", () => {
 		expect(receivedKeyring?.hosts.peer_b).toBeUndefined();
 		// Verify appContext was updated to the reduced keyring
 		expect(mockAppContext.optionalConfig.keyring.value.hosts.peer_b).toBeUndefined();
+		expect(listSyncRecoveryVerificationFailures(db)).toEqual([
+			{ peer_site_id: "peer_a", reason: "deadline-exceeded" },
+		]);
+		expect(db.query("SELECT pruned_through_hlc FROM sync_recovery_obligations").get()).toEqual({
+			pruned_through_hlc: gap,
+		});
 	});
 
 	it("AC12.5: bad config file is non-fatal, keeps previous value", async () => {

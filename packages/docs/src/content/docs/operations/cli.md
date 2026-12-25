@@ -632,6 +632,11 @@ as paused. `boundctl sync-status` and `clusterinfo` also show the peer and reaso
 verification attempt failed. These diagnostics do not include row contents. A successful check
 removes its diagnostic without resuming outbound replay.
 
+`deadline-exceeded` means the verifier ran out of time and produced no proof. Leave recovery
+paused and report the peer, reason, Bound versions and approximate database size. Reconnecting
+does not retry verification. There is no supported command to override this result or resume
+replay without proof.
+
 #### Resolve a blocked recovery merge
 
 The daemon does not run recovery merges yet. `boundctl sync-reconnect` reopens the connection but

@@ -51,6 +51,14 @@ const config: KnipConfig = {
 			entry: ["scripts/**/*.ts", "src/tools/query-worker.ts"],
 			project: ["src/**/*.ts", "scripts/**/*.ts"],
 		},
+		"packages/sync": {
+			// Spawned by path from source; the compiled CLI imports this directly.
+			entry: [
+				"src/recovery-verification-worker.ts",
+				"src/**/__tests__/fixtures/recovery-worker.ts",
+			],
+			project: ["src/**/*.ts"],
+		},
 		"packages/shared": {
 			entry: ["scripts/**/*.ts"],
 			project: ["src/**/*.ts", "scripts/**/*.ts"],

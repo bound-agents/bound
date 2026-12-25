@@ -1,16 +1,13 @@
 import { Database } from "bun:sqlite";
-import { realpathSync } from "node:fs";
 import {
 	CONSISTENCY_TABLES,
 	prepareRecoveryTable,
 	RECOVERY_PAGE_BYTES,
 	RECOVERY_PAGE_LIMIT,
-	RecoverySchemaMismatch,
 	readRecoveryRowPage,
 	readRecoveryVerificationCell,
 	readRecoveryVerificationPage,
 	readRecoveryVerificationRange,
-	setSyncRecoveryVerificationFailure,
 } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
 import { CryptoHasher } from "bun";
@@ -137,25 +134,20 @@ async function* scanRecoveryState(db: Database, options: TransferOptions) {
 	}
 }
 
-const MAX_VERIFICATION_MS = 120_000;
-const BASE_VERIFICATION_MS = 10_000;
-// Budget for the typed digest walk, not just sequential disk throughput.
+export const MAX_VERIFICATION_MS = 120_000;
+export const DIGEST_VERSION = "recovery-v2";
+export const BASE_VERIFICATION_MS = 10_000;
 const VERIFICATION_BYTES_PER_MS = (8 * 1024 * 1024) / 1000;
-const VERIFICATION_RETRY_PAUSE_MS = 250;
-const activeVerifications = new Set<string>();
-const verificationReleasedAt = new Map<string, number>();
-const DIGEST_VERSION = "recovery-v2";
 const keyDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-interface VerificationOptions extends ScanOptions {
+export interface SnapshotOptions {
+	pageSize?: number;
+	pageBytes?: number;
 	rangeBytes?: number;
-	timeoutMs?: number;
 	peerSiteId?: string;
-	/** The digest version selected by both peers, once an exchange exists. */
-	digestVersion?: string;
 }
 
-interface RecoveryVerification {
+export interface RecoveryVerification {
 	digest: string;
 	history: {
 		latestRetainedHlc: string | null;
@@ -163,129 +155,53 @@ interface RecoveryVerification {
 	};
 }
 
-class VerificationDeadlineExceeded extends Error {}
-class UnsupportedVerificationVersion extends Error {}
-
-function updateVerificationStatus(
+/** Only the worker (or an in-process test oracle) may call this synchronous SQLite walk. */
+export function verifyRecoverySnapshot(
 	path: string,
-	peerSiteId: string | undefined,
-	reason: Parameters<typeof setSyncRecoveryVerificationFailure>[2],
-) {
-	if (peerSiteId === undefined) return;
-	try {
-		// The private snapshot connection is already closed. Don't wait on another writer.
-		using db = new Database(path, { readwrite: true });
-		db.exec("PRAGMA busy_timeout = 0");
-		setSyncRecoveryVerificationFailure(db, peerSiteId, reason);
-	} catch {
-		// Missing/locked/unwritable diagnostic storage must not replace the result.
-	}
-}
-
-/** Proves the state of one WAL read view, not delivery or authority to acknowledge an HLC. */
-export async function verifyRecoveryState(
-	path: string,
-	options: VerificationOptions = {},
-): Promise<RecoveryVerification> {
-	const filename = realpathSync(path);
-	if (activeVerifications.has(filename)) throw new Error("Recovery verification already running");
-	activeVerifications.add(filename);
-	try {
-		const remaining = (verificationReleasedAt.get(filename) ?? 0) - performance.now();
-		if (remaining > 0) await Bun.sleep(remaining);
-		options.signal?.throwIfAborted();
-		if (options.digestVersion !== undefined && options.digestVersion !== DIGEST_VERSION) {
-			throw new UnsupportedVerificationVersion("Unsupported recovery digest version");
-		}
-		const proof = await verifyRecoverySnapshot(filename, options);
-		updateVerificationStatus(filename, options.peerSiteId, null);
-		return proof;
-	} catch (error) {
-		const reason =
-			error instanceof VerificationDeadlineExceeded
-				? "deadline-exceeded"
-				: options.signal?.aborted
-					? "cancelled"
-					: error instanceof RecoverySchemaMismatch
-						? "schema-mismatch"
-						: error instanceof InvalidRecoveryScanRow
-							? "invalid-row-image"
-							: error instanceof UnsupportedVerificationVersion
-								? "unsupported-digest-version"
-								: "read-failed";
-		updateVerificationStatus(filename, options.peerSiteId, reason);
-		throw error;
-	} finally {
-		const ready = performance.now() + VERIFICATION_RETRY_PAUSE_MS;
-		verificationReleasedAt.set(filename, ready);
-		setTimeout(() => {
-			if (verificationReleasedAt.get(filename) === ready) verificationReleasedAt.delete(filename);
-		}, VERIFICATION_RETRY_PAUSE_MS).unref();
-		activeVerifications.delete(filename);
-	}
-}
-
-async function verifyRecoverySnapshot(path: string, options: VerificationOptions) {
+	options: SnapshotOptions,
+	onBudget?: (ms: number) => void,
+): RecoveryVerification {
 	const limit = options.pageSize ?? RECOVERY_PAGE_LIMIT;
 	const bytes = options.pageBytes ?? RECOVERY_PAGE_BYTES;
 	const rangeBytes = options.rangeBytes ?? RECOVERY_PAGE_BYTES;
-	const timeoutMs = options.timeoutMs;
 	if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > RECOVERY_PAGE_BYTES) {
 		throw new Error("Invalid recovery verification page byte budget");
 	}
 	if (!Number.isSafeInteger(rangeBytes) || rangeBytes < 1 || rangeBytes > RECOVERY_PAGE_BYTES) {
 		throw new Error("Invalid recovery verification range byte budget");
 	}
-	if (
-		timeoutMs !== undefined &&
-		(!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_VERIFICATION_MS)
-	) {
-		throw new Error("Invalid recovery verification timeout");
-	}
-	const started = performance.now();
-	let deadline = started + (timeoutMs ?? MAX_VERIFICATION_MS);
-	const check = () => {
-		options.signal?.throwIfAborted();
-		if (performance.now() >= deadline)
-			throw new VerificationDeadlineExceeded("Recovery verification timed out");
-	};
-	check();
 	using db = new Database(path, { readonly: true });
 	db.exec("PRAGMA busy_timeout = 0");
+	if (db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+		throw new InvalidVerificationDatabase("wal");
+	}
+	if (db.query<{ encoding: string }, []>("PRAGMA encoding").get()?.encoding !== "UTF-8") {
+		throw new InvalidVerificationDatabase("encoding");
+	}
 	db.exec("BEGIN");
-	// The first SELECT pins the snapshot. Its retained tip and the optional gap
-	// must be read from that same view, never from the writer before/after it.
+	// Read page metadata first so the parent can arm the size-aware budget before
+	// running any potentially long query. The tip, gap and digest share this view.
+	const pages = db.query<{ page_count: number }, []>("PRAGMA page_count").get()?.page_count ?? 0;
+	const size = db.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size ?? 0;
+	onBudget?.(
+		Math.min(
+			MAX_VERIFICATION_MS,
+			BASE_VERIFICATION_MS + (pages * size) / VERIFICATION_BYTES_PER_MS,
+		),
+	);
 	const latestRetainedHlc =
 		db.query<{ hlc: string }, []>("SELECT hlc FROM change_log ORDER BY hlc DESC LIMIT 1").get()
 			?.hlc ?? null;
-	if (db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
-		throw new Error("Recovery verification requires a file-backed WAL database");
-	}
-	if (db.query<{ encoding: string }, []>("PRAGMA encoding").get()?.encoding !== "UTF-8") {
-		throw new Error("Recovery verification requires a UTF-8 database");
-	}
-	if (timeoutMs === undefined) {
-		const pages = db.query<{ page_count: number }, []>("PRAGMA page_count").get()?.page_count ?? 0;
-		const size = db.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size ?? 0;
-		deadline =
-			started +
-			Math.min(
-				MAX_VERIFICATION_MS,
-				BASE_VERIFICATION_MS + (pages * size) / VERIFICATION_BYTES_PER_MS,
-			);
-	}
 	const peerSiteId = options.peerSiteId;
 	const obligation = peerSiteId === undefined ? null : getRecoveryObligation(db, peerSiteId);
 	const gap = obligation && peerSiteId !== undefined ? { peerSiteId, ...obligation } : null;
 	const hasher = new CryptoHasher("sha256");
 	hasher.update(`${DIGEST_VERSION}\n`);
 	for (const table of CONSISTENCY_TABLES) {
-		check();
 		const { pk, columns } = prepareRecoveryTable(db, table);
 		hasher.update(`${JSON.stringify(["table", table, columns])}\n`);
 		let after: string | undefined;
 		for (;;) {
-			check();
 			const { rows, complete, oversizedKey } = readRecoveryVerificationPage(
 				db,
 				table,
@@ -295,11 +211,10 @@ async function verifyRecoverySnapshot(path: string, options: VerificationOptions
 				bytes,
 			);
 			if (oversizedKey !== undefined) {
-				await hashOversizedRow(db, table, pk, columns, oversizedKey, rangeBytes, hasher, check);
+				hashOversizedRow(db, table, pk, columns, oversizedKey, rangeBytes, hasher);
 				after = oversizedKey;
 			}
 			for (const row of rows) {
-				check();
 				const key = row[pk];
 				if (!(key instanceof Uint8Array)) throw new InvalidRecoveryScanRow(table, null);
 				after = keyDecoder.decode(key);
@@ -312,7 +227,6 @@ async function verifyRecoverySnapshot(path: string, options: VerificationOptions
 				hasher.update("r");
 				for (const column of columns) hashVerificationValue(hasher, table, row[column]);
 			}
-			await yieldVerification(check);
 			if (complete) break;
 		}
 	}
@@ -323,9 +237,10 @@ async function verifyRecoverySnapshot(path: string, options: VerificationOptions
 	};
 }
 
-async function yieldVerification(check: () => void) {
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	check();
+export class InvalidVerificationDatabase extends Error {
+	constructor(readonly kind: "wal" | "encoding") {
+		super(`Invalid recovery verification database: ${kind}`);
+	}
 }
 
 function hashVerificationValue(hasher: CryptoHasher, table: SyncedTableName, value: unknown) {
@@ -345,7 +260,7 @@ function hashVerificationValue(hasher: CryptoHasher, table: SyncedTableName, val
 	hasher.update(`n${JSON.stringify(scalar)};`);
 }
 
-async function hashOversizedRow(
+function hashOversizedRow(
 	db: Database,
 	table: SyncedTableName,
 	pk: string,
@@ -353,7 +268,6 @@ async function hashOversizedRow(
 	key: string,
 	rangeBytes: number,
 	hasher: CryptoHasher,
-	check: () => void,
 ) {
 	if (table === "messages") {
 		const role = readRecoveryVerificationCell(db, table, key, "role");
@@ -366,7 +280,6 @@ async function hashOversizedRow(
 	}
 	hasher.update("r");
 	for (const column of columns) {
-		check();
 		const cell = readRecoveryVerificationCell(db, table, key, column);
 		if ((column === pk && cell.type !== "text") || cell.type === "blob")
 			throw new InvalidRecoveryScanRow(table, null);
@@ -377,7 +290,6 @@ async function hashOversizedRow(
 		const length = Number(cell.value);
 		hasher.update(`s${length}:`);
 		for (let offset = 0; offset < length; offset += rangeBytes) {
-			check();
 			hasher.update(
 				readRecoveryVerificationRange(
 					db,
@@ -388,7 +300,6 @@ async function hashOversizedRow(
 					Math.min(rangeBytes, length - offset),
 				),
 			);
-			await yieldVerification(check);
 		}
 	}
 }

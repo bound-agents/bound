@@ -8,7 +8,7 @@ export const RECOVERY_PAGE_LIMIT = 32;
 export const RECOVERY_PAGE_BYTES = 4 * 1024 * 1024;
 
 export class RecoverySchemaMismatch extends Error {
-	constructor(table: SyncedTableName) {
+	constructor(readonly table: SyncedTableName) {
 		super(`Missing or incomplete recovery table: ${table}`);
 	}
 }

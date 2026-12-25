@@ -1,6 +1,10 @@
 import { loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
-import { collectConfigWarnings, loadOptionalConfigs } from "@bound/core";
+import {
+	collectConfigWarnings,
+	loadOptionalConfigs,
+	setSyncRecoveryVerificationFailure,
+} from "@bound/core";
 import {
 	DEFAULT_CRYPTO_SUITE,
 	type KeyringConfig,
@@ -302,7 +306,21 @@ export async function reloadConfigs(
 				if (changedPsks.length > 0) changes.push("psk");
 				const affected = [...new Set([...changedKeys, ...changedPsks])];
 				if (affected.length > 0) onPeerCredentialsChanged?.(affected, changedPsks);
-				if (keyringChanged) onKeyringChanged?.(newKeyring);
+				if (keyringChanged) {
+					onKeyringChanged?.(newKeyring);
+					// Only removal from the installed trust set clears the diagnostic.
+					// Rotation, a socket close and cursor cleanup do not retire it.
+					for (const siteId of changedKeys) {
+						if (Object.hasOwn(newKeyring.hosts, siteId)) continue;
+						try {
+							setSyncRecoveryVerificationFailure(appContext.db, siteId, null);
+						} catch {
+							logger.warn("Could not clear removed peer's recovery verification diagnostic", {
+								siteId,
+							});
+						}
+					}
+				}
 			}
 		}
 
