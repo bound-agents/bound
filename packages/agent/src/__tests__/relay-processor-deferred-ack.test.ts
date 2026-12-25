@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applySchema, DEFERRED_ACK_KINDS, resetProcessingDurableWork } from "@bound/core";
+import {
+	applySchema,
+	claimLocalDurableWork,
+	DEFERRED_ACK_KINDS,
+	resetProcessingDurableWork,
+	setDurableWorkEventBus,
+} from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger } from "@bound/shared";
@@ -269,6 +275,203 @@ describe("RelayProcessor - deferred inference acknowledgement", () => {
 		} finally {
 			restarted.stop();
 			crashed.stop();
+		}
+	});
+
+	function insertParts(requestId: string, streamId: string): number {
+		const serialized = JSON.stringify({
+			threadId: "thread-1",
+			model: "test-model",
+			segments: [{ kind: "inline", message: { role: "user", content: "x".repeat(3000) } }],
+			nowMs: 0,
+		});
+		const parts = splitInferenceRequest(serialized, requestId, 512);
+		const expiresAt = new Date(Date.now() + 60_000).toISOString();
+		for (const part of parts) {
+			const now = new Date().toISOString();
+			db.run(
+				`INSERT INTO durable_work (id, target_site_id, kind, ref_id, idempotency_key, stream_id, payload, expires_at, source_site, received_at, claim_state, attempt_count, created_at)
+				 VALUES (?, ?, 'inference_part', ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
+				[
+					randomUUID(),
+					SITE,
+					requestId,
+					`inference-part:${requestId}:${part.index}`,
+					streamId,
+					JSON.stringify(part),
+					expiresAt,
+					SITE,
+					now,
+					now,
+				],
+			);
+		}
+		return parts.length;
+	}
+
+	const partStates = (streamId: string) =>
+		(
+			db
+				.query(
+					"SELECT claim_state FROM durable_work WHERE stream_id = ? AND kind = 'inference_part'",
+				)
+				.all(streamId) as Array<{ claim_state: string }>
+		).map((r) => r.claim_state);
+
+	it("multipart: answers a claim with unknown launch state after a restart instead of reassembling", async () => {
+		const requestId = randomUUID();
+		const streamId = randomUUID();
+		const partCount = insertParts(requestId, streamId);
+		expect(partCount).toBeGreaterThan(1);
+		// A build that recorded neither the dispatch nor the retained generation
+		// claimed this fragment, then the host upgraded: launch state is unknown.
+		const claimed = claimLocalDurableWork(db, SITE, "inference_part");
+		if (!claimed) throw new Error("expected claim");
+		db.run(
+			"UPDATE durable_work SET dispatch_claim_token = NULL, retained_claim_token = NULL WHERE id = ?",
+			[claimed.id],
+		);
+		ageClaimedInference(streamId);
+		resetProcessingDurableWork(db, SITE, DEFERRED_ACK_KINDS);
+
+		const backend = new GatedBackend();
+		const restarted = processorFor(backend).start(10);
+		try {
+			const errors = db
+				.query("SELECT payload FROM durable_work WHERE kind = 'error' AND ref_id = ?")
+				.all(requestId) as Array<{ payload: string }>;
+			expect(errors).toHaveLength(1);
+			const payload = JSON.parse(errors[0].payload) as { error: string; retriable: boolean };
+			expect(payload.retriable).toBe(true);
+			expect(payload.error).toContain("executor restarted");
+			expect(claimState(claimed.id)).toBe("consumed");
+			await new Promise((r) => setTimeout(r, 80));
+			expect(backend.calls).toBe(0);
+		} finally {
+			restarted.stop();
+		}
+	});
+
+	it("multipart: rolls back the restart error and acknowledgement if sibling retirement is interrupted", () => {
+		const requestId = randomUUID();
+		const streamId = randomUUID();
+		const partCount = insertParts(requestId, streamId);
+		const claimed = claimLocalDurableWork(db, SITE, "inference_part");
+		if (!claimed) throw new Error("expected claim");
+		db.run("UPDATE durable_work SET retained_claim_token = claim_token WHERE id = ?", [claimed.id]);
+		ageClaimedInference(streamId);
+		db.exec(`CREATE TEMP TRIGGER interrupt_sibling_retirement
+			BEFORE UPDATE OF claim_state ON durable_work
+			WHEN OLD.kind = 'inference_part' AND OLD.claim_state = 'pending'
+			BEGIN SELECT RAISE(ABORT, 'interrupted sibling retirement'); END`);
+
+		const bus = new TypedEventEmitter();
+		const observations: Array<{ inTransaction: boolean; states: string[] }> = [];
+		bus.on("durable_work:written", () => {
+			observations.push({ inTransaction: db.inTransaction, states: partStates(streamId) });
+		});
+		setDurableWorkEventBus(bus);
+		try {
+			const backend = new GatedBackend();
+			processorFor(backend).start(10).stop();
+			expect(responses(streamId, "error")).toHaveLength(0);
+			expect(claimState(claimed.id)).toBe("processing");
+			expect(partStates(streamId).filter((state) => state === "pending")).toHaveLength(
+				partCount - 1,
+			);
+			expect(observations).toHaveLength(0);
+
+			db.exec("DROP TRIGGER interrupt_sibling_retirement");
+			processorFor(backend).start(10).stop();
+			expect(responses(streamId, "error")).toHaveLength(1);
+			expect(observations).toEqual([
+				{ inTransaction: false, states: Array(partCount).fill("consumed") },
+			]);
+			processorFor(backend).start(10).stop();
+			expect(responses(streamId, "error")).toHaveLength(1);
+			expect(observations).toHaveLength(1);
+			expect(backend.calls).toBe(0);
+		} finally {
+			setDurableWorkEventBus(null);
+		}
+	});
+
+	it("multipart: a cancel acknowledged before a crash still suppresses the launch after restart", async () => {
+		const requestId = randomUUID();
+		const streamId = randomUUID();
+		const now = new Date().toISOString();
+		const cancelId = randomUUID();
+		db.run(
+			`INSERT INTO durable_work (id, target_site_id, kind, ref_id, idempotency_key, payload, expires_at, source_site, received_at, claim_state, attempt_count, created_at)
+			 VALUES (?, ?, 'cancel', ?, ?, '{}', ?, ?, ?, 'pending', 0, ?)`,
+			[
+				cancelId,
+				SITE,
+				requestId,
+				`cancel:${cancelId}`,
+				new Date(Date.now() + 60_000).toISOString(),
+				SITE,
+				now,
+				now,
+			],
+		);
+		// The first process acknowledges the cancel, holding it only in memory, then dies.
+		const crashedBackend = new GatedBackend();
+		const crashed = processorFor(crashedBackend).start(10);
+		await waitFor(() => claimState(cancelId) === "consumed", { message: "cancel not consumed" });
+		crashed.stop();
+
+		// The parts land; one was claimed for dispatch before the crash and is
+		// released for reassembly on restart.
+		insertParts(requestId, streamId);
+		const abandoned = claimLocalDurableWork(db, SITE, "inference_part");
+		if (!abandoned) throw new Error("expected dispatch claim");
+		ageClaimedInference(streamId);
+		resetProcessingDurableWork(db, SITE, DEFERRED_ACK_KINDS);
+
+		const backend = new GatedBackend();
+		const restarted = processorFor(backend).start(10);
+		try {
+			await waitFor(() => partStates(streamId).every((s) => s === "consumed"), {
+				message: "cancelled parts not retired",
+			});
+			await new Promise((r) => setTimeout(r, 80));
+			expect(backend.calls).toBe(0);
+			expect(responses(streamId, "stream_end")).toHaveLength(0);
+		} finally {
+			restarted.stop();
+		}
+	});
+
+	it("single-row: a cancel acknowledged before a crash still suppresses the launch after restart", async () => {
+		const id = randomUUID();
+		const streamId = randomUUID();
+		const now = new Date().toISOString();
+		const cancelId = randomUUID();
+		db.run(
+			`INSERT INTO durable_work (id, target_site_id, kind, ref_id, idempotency_key, payload, expires_at, source_site, received_at, claim_state, attempt_count, created_at, consumed_at)
+			 VALUES (?, ?, 'cancel', ?, ?, '{}', ?, ?, ?, 'consumed', 1, ?, ?)`,
+			[
+				cancelId,
+				SITE,
+				id,
+				`cancel:${cancelId}`,
+				new Date(Date.now() + 60_000).toISOString(),
+				SITE,
+				now,
+				now,
+				now,
+			],
+		);
+		insertInference(id, streamId);
+		const backend = new GatedBackend();
+		const restarted = processorFor(backend).start(10);
+		try {
+			await waitFor(() => claimState(id) === "consumed", { message: "request not retired" });
+			await new Promise((r) => setTimeout(r, 60));
+			expect(backend.calls).toBe(0);
+		} finally {
+			restarted.stop();
 		}
 	});
 });

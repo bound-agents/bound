@@ -10,8 +10,10 @@ import {
 	claimPending,
 	DEFERRED_ACK_KINDS,
 	DURABLE_WORK_MAX_ATTEMPTS,
+	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
 	type ExecutorRunPolicy,
+	emitDurableWorkWritten,
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
@@ -19,6 +21,7 @@ import {
 	findHostNameAndVersionById,
 	getClientToolCallStatus,
 	getMcpDisabledTools,
+	hasDurableCancelForRequest,
 	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
 	listProcessingDurableWorkByKinds,
@@ -1149,7 +1152,10 @@ export class RelayProcessor {
 			}
 
 			// Step 3: Check cancel (AC7.3)
-			if (this.pendingCancels.has(entry.id)) {
+			if (
+				this.pendingCancels.has(entry.id) ||
+				(entry.kind === "inference" && hasDurableCancelForRequest(this.db, entry.id, this.siteId))
+			) {
 				// Skip execution; the durable lane acks the consumed row.
 				this.pendingCancels.delete(entry.id);
 				if (entry.kind === "inference" || entry.kind === "inference_part") {
@@ -1379,9 +1385,10 @@ export class RelayProcessor {
 
 	/**
 	 * Recover inference claims left by a previous process. A multipart row
-	 * claimed for dispatch alone has not crossed the launch fence; release it
-	 * so assembly can finish. Once the sibling transaction retains a claim for
-	 * execution, answer with a retriable error instead of replaying inference.
+	 * whose recorded dispatch claim is still the live generation has not crossed
+	 * the launch fence; release it so assembly can finish. Every other claim
+	 * (retained for execution, single-row, or claimed by a build that did not
+	 * record launch state) is answered with a retriable error, never replayed.
 	 */
 	private recoverInterruptedInference(): void {
 		let rows: ReturnType<typeof listProcessingDurableWorkByKinds>;
@@ -1404,7 +1411,12 @@ export class RelayProcessor {
 			const token = row.claim_token ?? "";
 			const requestId = row.kind === "inference_part" ? (row.ref_id ?? row.id) : row.id;
 			try {
-				if (row.kind === "inference_part" && row.retained_claim_token !== token) {
+				if (
+					row.kind === "inference_part" &&
+					row.claim_token !== null &&
+					row.dispatch_claim_token === row.claim_token &&
+					row.retained_claim_token !== row.claim_token
+				) {
 					releaseDurableWorkClaim(this.db, row.id, token);
 					continue;
 				}
@@ -1418,29 +1430,40 @@ export class RelayProcessor {
 					continue;
 				}
 				const errorResponse: ErrorPayload = { error: EXECUTOR_RESTARTED_ERROR, retriable: true };
-				try {
-					this.writeResponse(
-						{
-							id: requestId,
-							source_site_id: row.source_site,
-							kind: row.kind as RelayInboxEntry["kind"],
-							ref_id: row.ref_id,
-							stream_id: row.stream_id,
-							idempotency_key: row.idempotency_key,
-							payload: row.payload,
-							expires_at: row.expires_at ?? row.created_at,
-							received_at: row.received_at ?? row.created_at,
-							processed: 0,
-							trace_context: row.trace_context,
-						},
-						"error",
-						JSON.stringify(errorResponse),
+				const sourceSite = row.source_site;
+				const response = this.db
+					.transaction(() => {
+						const written = this.writeResponse(
+							{
+								id: requestId,
+								source_site_id: sourceSite,
+								kind: row.kind as RelayInboxEntry["kind"],
+								ref_id: row.ref_id,
+								stream_id: row.stream_id,
+								idempotency_key: row.idempotency_key,
+								payload: row.payload,
+								expires_at: row.expires_at ?? row.created_at,
+								received_at: row.received_at ?? row.created_at,
+								processed: 0,
+								trace_context: row.trace_context,
+							},
+							"error",
+							JSON.stringify(errorResponse),
+						);
+						if (!acknowledgeDurableWork(this.db, row.id, token)) {
+							throw new Error("Interrupted inference claim is no longer live");
+						}
+						if (row.kind === "inference_part") this.retireAnsweredInferenceParts(row, requestId);
+						return written;
+					})
+					.immediate();
+				if (row.kind === "inference_part") {
+					this.completedInferenceParts.add(
+						requestId,
+						this.dedupeExpiryMs(row.expires_at ?? row.created_at),
 					);
-				} catch (error) {
-					deadLetterClaimedDurableWork(this.db, row.id, token, String(error));
-					continue;
 				}
-				acknowledgeDurableWork(this.db, row.id, token);
+				if (response) emitDurableWorkWritten([response]);
 				this.logger.warn("[relay] Answered inference interrupted by executor restart", {
 					durableWorkId: row.id,
 					requestId,
@@ -1448,10 +1471,40 @@ export class RelayProcessor {
 					sourceSiteId: row.source_site,
 				});
 			} catch (error) {
+				if (error instanceof RelayResponseRoutingError) {
+					deadLetterClaimedDurableWork(this.db, row.id, token, String(error));
+					continue;
+				}
 				this.logger.error("Interrupted inference recovery failed", {
 					durableWorkId: row.id,
 					error,
 				});
+			}
+		}
+	}
+
+	/**
+	 * Retire pending siblings in the same transaction as the recovery error and
+	 * acknowledgement. A sibling another owner holds is left alone; after commit
+	 * the in-memory completion fence covers this process.
+	 */
+	private retireAnsweredInferenceParts(row: DurableWorkRow, requestId: string): void {
+		if (!row.stream_id) return;
+		const byTarget = new Map<string, string[]>();
+		for (const sibling of readDurablePartsByStreamId(
+			this.db,
+			row.stream_id,
+			this.siteId,
+			"inference_part",
+		)) {
+			if (sibling.claim_state !== "pending" || sibling.ref_id !== requestId) continue;
+			const ids = byTarget.get(sibling.target_site_id) ?? [];
+			ids.push(sibling.id);
+			byTarget.set(sibling.target_site_id, ids);
+		}
+		for (const [target, ids] of byTarget) {
+			if (!claimAndConsumeDurableWorkByIds(this.db, ids, target, new Map())) {
+				throw new Error("Could not retire interrupted inference siblings");
 			}
 		}
 	}
@@ -1556,7 +1609,13 @@ export class RelayProcessor {
 				return this.rejectInferenceRequest(request, "Invalid multipart inference assembly");
 			}
 		}
-		if (serialized === null || this.pendingCancels.has(part.request_id)) return null;
+		// A cancel acknowledged before a restart survives only as its durable row.
+		if (
+			serialized === null ||
+			this.pendingCancels.has(part.request_id) ||
+			hasDurableCancelForRequest(this.db, part.request_id, this.siteId)
+		)
+			return null;
 		this.requireInferenceResponseRoute(entry.source_site_id);
 
 		// Consume the remaining live fragments atomically before launch, keeping the
@@ -2875,7 +2934,7 @@ export class RelayProcessor {
 		requestEntry: RelayInboxEntry | RelayOutboxEntry,
 		kind: "result" | "error",
 		payload: string,
-	): void {
+	): { id: string; target_site_id: string } | null {
 		const targetSiteId = requestEntry.source_site_id;
 		if (!targetSiteId) {
 			throw new Error("Request entry has no source_site_id");
@@ -2899,6 +2958,13 @@ export class RelayProcessor {
 		if (routed.path === "error") {
 			throw new RelayResponseRoutingError(routed.targetSiteId, routed.reason);
 		}
+		// Standalone writes emit inline; transactional callers emit this receipt after commit.
+		return routed.inserted
+			? {
+					id: routed.id,
+					target_site_id: routed.path === "local" ? LOCAL_WORK_TARGET : targetSiteId,
+				}
+			: null;
 	}
 
 	private writeStreamChunk(

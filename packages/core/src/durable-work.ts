@@ -39,6 +39,12 @@ export interface DurableWorkRow {
 	claimed_at: string | null;
 	/** Token of the generation retained for execution, not just claimed for dispatch. */
 	retained_claim_token: string | null;
+	/**
+	 * Token of an `inference_part` generation claimed for dispatch. Restart
+	 * recovery may release only this generation for reassembly; NULL (a claim
+	 * from a build that did not record it) means launch state is unknown.
+	 */
+	dispatch_claim_token: string | null;
 	attempt_count: number;
 	last_error: string | null;
 	created_at: string;
@@ -214,8 +220,10 @@ export function claimLocalDurableWork(
 			const token = randomUUID();
 			const now = new Date().toISOString();
 			db.run(
-				`UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'`,
-				[token, now, row.id],
+				`UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1,
+				 dispatch_claim_token = CASE WHEN kind = 'inference_part' THEN ? ELSE dispatch_claim_token END
+				 WHERE id = ? AND claim_state = 'pending'`,
+				[token, now, token, row.id],
 			);
 			db.exec("COMMIT");
 			return {
@@ -224,6 +232,7 @@ export function claimLocalDurableWork(
 				claim_token: token,
 				claimed_at: now,
 				attempt_count: row.attempt_count + 1,
+				dispatch_claim_token: row.kind === "inference_part" ? token : row.dispatch_claim_token,
 			};
 		} catch (error) {
 			try {
@@ -382,8 +391,9 @@ export function claimAndConsumeDurableWorkByIds(
 	if (allIds.length === 0) return false;
 	const ids = [...new Set(allIds)];
 	return instrument("claim-and-consume-by-ids", "any", () => {
-		db.exec("BEGIN IMMEDIATE");
-		try {
+		// Bun uses a savepoint when the caller is already in a transaction.
+		const shortfall = new Error("durable work claim or acknowledgement lost");
+		const consume = db.transaction(() => {
 			const tokenById = new Map<string, string>(preClaimed);
 			const pendingIds = ids.filter((id) => !tokenById.has(id));
 			if (pendingIds.length > 0) {
@@ -404,13 +414,9 @@ export function claimAndConsumeDurableWorkByIds(
 				}
 			}
 			const consumedAt = new Date().toISOString();
-			let allConsumed = true;
 			for (const id of ids) {
 				const token = tokenById.get(id);
-				if (!token) {
-					allConsumed = false;
-					break;
-				}
+				if (!token) throw shortfall;
 				const acked = retainIds.has(id)
 					? db.run(
 							"UPDATE durable_work SET retained_claim_token = claim_token WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
@@ -420,23 +426,14 @@ export function claimAndConsumeDurableWorkByIds(
 							"UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
 							[consumedAt, id, token],
 						).changes === 1;
-				if (!acked) {
-					allConsumed = false;
-					break;
-				}
+				if (!acked) throw shortfall;
 			}
-			if (!allConsumed) {
-				db.exec("ROLLBACK");
-				return false;
-			}
-			db.exec("COMMIT");
+		});
+		try {
+			consume.immediate();
 			return true;
 		} catch (error) {
-			try {
-				db.exec("ROLLBACK");
-			} catch {
-				/* original error wins */
-			}
+			if (error === shortfall) return false;
 			throw error;
 		}
 	});

@@ -9,6 +9,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { applyDurableWorkSchema } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { clearColumnCache } from "../reducers.js";
 import type { SnapshotChunkPayload } from "../ws-frames.js";
@@ -121,22 +122,7 @@ function createMinimalSchema(db: Database): void {
 			deleted INTEGER NOT NULL DEFAULT 0
 		) STRICT
 	`);
-	db.run(`
-		CREATE TABLE durable_work (
-			id TEXT PRIMARY KEY, target_site_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-			idempotency_key TEXT NOT NULL,
-			claim_state TEXT NOT NULL DEFAULT 'pending' CHECK (claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')),
-			claim_token TEXT, claimed_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-			created_at TEXT NOT NULL, expires_at TEXT, dead_lettered_at TEXT, consumed_at TEXT,
-			ref_id TEXT, source_site TEXT, received_at TEXT, stream_id TEXT, trace_context TEXT, reclassify_count INTEGER NOT NULL DEFAULT 0
-		) STRICT
-	`);
-	db.run(
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_work_kind_key ON durable_work(kind, idempotency_key)",
-	);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_durable_work_claimable ON durable_work(target_site_id, claim_state, created_at) WHERE claim_state = 'pending'`,
-	);
+	applyDurableWorkSchema(db);
 	db.run(`
 		CREATE TABLE hosts (
 			site_id TEXT PRIMARY KEY,

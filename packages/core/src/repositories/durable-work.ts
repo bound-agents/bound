@@ -155,6 +155,31 @@ export function readDurablePartsByStreamId(
 	);
 }
 
+/**
+ * Whether a requester's `cancel` for `requestId` reached this host, in any
+ * claim state. The executor acknowledges a cancel as soon as it lands, so the
+ * consumed row is the durable record that still suppresses a launch after a
+ * restart drops the in-memory cancel set.
+ */
+export function hasDurableCancelForRequest(
+	db: Database,
+	requestId: string,
+	ownSiteId: string,
+): boolean {
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("durable_work")
+				.select("id")
+				.where("kind", "=", "cancel")
+				.where("ref_id", "=", requestId)
+				.where("target_site_id", "in", [ownSiteId, LOCAL_WORK_TARGET])
+				.limit(1),
+		) !== null
+	);
+}
+
 export interface StalePendingIntakeDurableWorkGroup {
 	ref_id: string;
 	kind: string;

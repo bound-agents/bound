@@ -698,6 +698,19 @@ describe("durable_work purge — dead-letter age filtering under --all-unclaimed
 			applySchema(db);
 			expect(rowState(db, fresh.id)?.retained_claim_token).toBeNull();
 		});
+		it("records the dispatch generation for multipart claims only, and adds the column idempotently", () => {
+			db.run("ALTER TABLE durable_work DROP COLUMN dispatch_claim_token");
+			applySchema(db);
+			applySchema(db);
+			insertDurableWork(db, inferenceRow("part", "inference_part"));
+			insertDurableWork(db, inferenceRow("single", "inference"));
+			const part = claimLocalDurableWork(db, "local", "inference_part");
+			const single = claimLocalDurableWork(db, "local", "inference");
+			if (!part?.claim_token || !single) throw new Error("expected claims");
+			expect(part.dispatch_claim_token).toBe(part.claim_token);
+			expect(rowState(db, "part")?.dispatch_claim_token).toBe(part.claim_token);
+			expect(rowState(db, "single")?.dispatch_claim_token).toBeNull();
+		});
 		it("retainIds with a stale token rolls the whole set back", () => {
 			insertDurableWork(db, inferenceRow("cur", "inference_part"));
 			insertDurableWork(db, inferenceRow("sib", "inference_part"));

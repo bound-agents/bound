@@ -4,7 +4,12 @@
 // copy. See R-DW10/R-DW11 and docs/design/specs/2026-08-31-durable-work-consolidation.md.
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type DurableWorkRow, insertDurableWork, setDurableWorkEventBus } from "@bound/core";
+import {
+	applyDurableWorkSchema,
+	type DurableWorkRow,
+	insertDurableWork,
+	setDurableWorkEventBus,
+} from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import type { SpoolTransferAckPayload, SpoolTransferPayload } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
@@ -16,15 +21,8 @@ const KEY = new Uint8Array(32).fill(7);
 function createDb(): Database {
 	const db = new Database(":memory:");
 	db.run("PRAGMA journal_mode = WAL");
+	applyDurableWorkSchema(db);
 	db.exec(`
-		CREATE TABLE durable_work (
-			id TEXT PRIMARY KEY, target_site_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-			idempotency_key TEXT NOT NULL,
-			claim_state TEXT NOT NULL DEFAULT 'pending' CHECK (claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')),
-			claim_token TEXT, claimed_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-			created_at TEXT NOT NULL, expires_at TEXT, dead_lettered_at TEXT, consumed_at TEXT,
-			ref_id TEXT, source_site TEXT, received_at TEXT, stream_id TEXT, trace_context TEXT, reclassify_count INTEGER NOT NULL DEFAULT 0
-		) STRICT;
 		CREATE TABLE hosts (
 			site_id TEXT PRIMARY KEY, host_name TEXT NOT NULL, version TEXT NOT NULL,
 			online_at TEXT NOT NULL, modified_at TEXT NOT NULL,

@@ -618,6 +618,63 @@ export function ensureDeferredIndexes(db: Database): string[] {
 	return built;
 }
 
+/** Install or migrate the host-local spool independently of the replicated tables. */
+export function applyDurableWorkSchema(db: Database): void {
+	migrateDurableWorkForConsumedState(db);
+
+	// durable_work is host-local and intentionally has no change-log integration (R-DW19).
+	db.run(`
+		CREATE TABLE IF NOT EXISTS durable_work (
+			id TEXT PRIMARY KEY,
+			target_site_id TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			idempotency_key TEXT NOT NULL,
+			claim_state TEXT NOT NULL DEFAULT 'pending' CHECK (claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')),
+			claim_token TEXT,
+			claimed_at TEXT,
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT,
+			created_at TEXT NOT NULL,
+			expires_at TEXT,
+			dead_lettered_at TEXT,
+			consumed_at TEXT,
+			ref_id TEXT,
+			source_site TEXT,
+			received_at TEXT,
+			stream_id TEXT,
+			trace_context TEXT
+		) STRICT
+	`);
+	ensureColumn(db, "durable_work", "ref_id");
+	ensureColumn(db, "durable_work", "source_site");
+	ensureColumn(db, "durable_work", "received_at");
+	ensureColumn(db, "durable_work", "stream_id");
+	ensureColumn(db, "durable_work", "trace_context");
+	// Older executors did not distinguish dispatch claims from retained launch claims.
+	// Preserve their no-replay recovery behavior for in-flight multipart rows on upgrade.
+	db.transaction(() => {
+		const columns = db.query<{ name: string }, []>("PRAGMA table_info(durable_work)").all();
+		if (columns.some((column) => column.name === "retained_claim_token")) return;
+		db.run("ALTER TABLE durable_work ADD COLUMN retained_claim_token TEXT");
+		db.run(
+			"UPDATE durable_work SET retained_claim_token = claim_token WHERE kind = 'inference_part' AND claim_state = 'processing'",
+		);
+	})();
+	// NULL marks a claim from a build that did not record its dispatch generation.
+	ensureColumn(db, "durable_work", "dispatch_claim_token");
+	// #253 reconnect auto-redrive budget, persistent across reconnects.
+	ensureColumn(db, "durable_work", "reclassify_count", "INTEGER NOT NULL DEFAULT 0");
+
+	db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_work_kind_key
+		ON durable_work(kind, idempotency_key)`);
+	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_claimable
+		ON durable_work(target_site_id, claim_state, created_at)
+		WHERE claim_state = 'pending'`);
+	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
+		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
+}
+
 /**
  * Creates every table, index and migration. Returns the deferred index names
  * left for {@link ensureDeferredIndexes} (empty unless `deferLargeIndexes`).
@@ -1404,62 +1461,7 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// guards a host that reached this binary with populated legacy tables.
 	// relay_cycles (retained telemetry) is created unconditionally below.
 
-	migrateDurableWorkForConsumedState(db);
-
-	// durable_work (non-replicated, local-only): the additive per-host spool.
-	// It intentionally has no change-log integration; see R-DW19.
-	db.run(`
-		CREATE TABLE IF NOT EXISTS durable_work (
-			id TEXT PRIMARY KEY,
-			target_site_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			payload TEXT NOT NULL,
-			idempotency_key TEXT NOT NULL,
-			claim_state TEXT NOT NULL DEFAULT 'pending' CHECK (claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')),
-			claim_token TEXT,
-			claimed_at TEXT,
-			attempt_count INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT,
-			created_at TEXT NOT NULL,
-			expires_at TEXT,
-			dead_lettered_at TEXT,
-			consumed_at TEXT,
-			ref_id TEXT,
-			source_site TEXT,
-			received_at TEXT,
-			stream_id TEXT,
-			trace_context TEXT
-		) STRICT
-	`);
-	ensureColumn(db, "durable_work", "ref_id");
-	ensureColumn(db, "durable_work", "source_site");
-	ensureColumn(db, "durable_work", "received_at");
-	ensureColumn(db, "durable_work", "stream_id");
-	ensureColumn(db, "durable_work", "trace_context");
-	// Older executors did not distinguish dispatch claims from retained launch claims.
-	// Preserve their no-replay recovery behavior for in-flight multipart rows on upgrade.
-	db.transaction(() => {
-		const columns = db.query<{ name: string }, []>("PRAGMA table_info(durable_work)").all();
-		if (columns.some((column) => column.name === "retained_claim_token")) return;
-		db.run("ALTER TABLE durable_work ADD COLUMN retained_claim_token TEXT");
-		db.run(
-			"UPDATE durable_work SET retained_claim_token = claim_token WHERE kind = 'inference_part' AND claim_state = 'processing'",
-		);
-	})();
-	// #253 reconnect auto-redrive budget: a persistent per-row cap on how many times
-	// a transfer-exhausted dead letter may be reclassified back to pending, so the
-	// reconnect leg cannot resurrect the same row forever. Local-only, added via
-	// ensureColumn like the durable_work columns above.
-	ensureColumn(db, "durable_work", "reclassify_count", "INTEGER NOT NULL DEFAULT 0");
-
-	db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_work_kind_key
-		ON durable_work(kind, idempotency_key)`);
-	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_claimable
-		ON durable_work(target_site_id, claim_state, created_at)
-		WHERE claim_state = 'pending'`);
-	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
-		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
-
+	applyDurableWorkSchema(db);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS relay_cycles (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,

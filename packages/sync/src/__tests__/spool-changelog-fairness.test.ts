@@ -5,7 +5,7 @@
 // drain pass cannot monopolize the writable window.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { insertDurableWork, setDurableWorkEventBus } from "@bound/core";
+import { applyDurableWorkSchema, insertDurableWork, setDurableWorkEventBus } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { getPeerCursor } from "../peer-cursor.js";
 import type { ChangelogPushPayload, SpoolTransferPayload } from "../ws-frames.js";
@@ -19,6 +19,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createDb(): Database {
 	const db = new Database(":memory:");
+	applyDurableWorkSchema(db);
 	db.exec(`
 		CREATE TABLE change_log (
 			hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL,
@@ -32,14 +33,6 @@ function createDb(): Database {
 			sync_errors INTEGER DEFAULT 0,
 			last_sync_at TEXT
 		);
-		CREATE TABLE durable_work (
-			id TEXT PRIMARY KEY, target_site_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-			idempotency_key TEXT NOT NULL,
-			claim_state TEXT NOT NULL DEFAULT 'pending' CHECK (claim_state IN ('pending', 'processing', 'transferring', 'consumed', 'dead_letter')),
-			claim_token TEXT, claimed_at TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-			created_at TEXT NOT NULL, expires_at TEXT, dead_lettered_at TEXT, consumed_at TEXT,
-			ref_id TEXT, source_site TEXT, received_at TEXT, stream_id TEXT, trace_context TEXT, reclassify_count INTEGER NOT NULL DEFAULT 0
-		) STRICT;
 		CREATE TABLE hosts (
 			site_id TEXT PRIMARY KEY, host_name TEXT NOT NULL, version TEXT NOT NULL,
 			online_at TEXT NOT NULL, modified_at TEXT NOT NULL,

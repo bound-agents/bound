@@ -228,6 +228,7 @@ export {
 export * from "./safe-fetch";
 export {
 	type ApplySchemaOptions,
+	applyDurableWorkSchema,
 	applySchema,
 	DEFERRED_INDEXES,
 	ensureDeferredIndexes,
