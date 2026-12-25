@@ -9,6 +9,8 @@ export interface ConnectorHandleCreateParams {
 	deliveryMode: "push" | "poll";
 	taskId: string | null;
 	cursor?: string | null;
+	/** Subscription owner; a non-system owner gets an owner-specific handle id. */
+	ownerUserId?: string;
 }
 
 export interface ConnectorHandleRecord {
@@ -33,10 +35,15 @@ export function createConnectorHandle(
 	siteId: string,
 	params: ConnectorHandleCreateParams,
 ): string {
-	const id = connectorHandleId(params.serverName, params.eventName, params.eventArgs);
+	const id = connectorHandleId(
+		params.serverName,
+		params.eventName,
+		params.eventArgs,
+		params.ownerUserId,
+	);
 	const now = new Date().toISOString();
 
-	// The ID is deterministic over (server, event, args), so a soft-deleted
+	// The ID is deterministic over (server, event, args[, owner]), so a soft-deleted
 	// tombstone from a prior detach occupies the same primary key. A raw
 	// insert would hit the UNIQUE constraint; resurrect the row instead.
 	const tombstone = findConnectorHandleIncludingDeleted(db, id);

@@ -11,7 +11,9 @@ All four write passive intake rows into `durable_work`, emit `connector:event`, 
 
 Registered as a `kind: "platform"` tool on threads when platform tooling is wired; its live schema lists the `list`, `channels`, `attach`, and `detach` actions. `detach` soft-deletes the handle and its backing task but preserves the conversation thread.
 
-Handle IDs are derived deterministically from `(server_name, event_name, event_args)`, so re-attaching an existing live triple returns `"subscription already exists"` rather than duplicating it. Inspect live subscriptions directly with `query`:
+Each thread's `connector` tool acts as that thread's owner, under the same rule `notify` and `task` use. A subscription attached from an operator or system thread is system-owned. One attached from any other user's thread is owned by that user: its delivery thread and event task carry that user's id, so its deliveries get that user's `query` scope. `attach` and `detach` are refused when the calling thread has no live owner. Non-operator threads see only their own bindings in `channels`, and can detach only their own subscriptions; `detach` of a handle they cannot reach returns the same `not found` text as a missing handle. Operator and system threads see and detach all of them.
+
+System-owned handle IDs are derived deterministically from `(server_name, event_name, event_args)`. A user-owned handle ID also folds in the owner, so several users can subscribe to the same event and arguments side by side, each with their own handle, task, and delivery thread, and no attach result names another user's handle. Re-attaching a subscription the caller already holds returns `"subscription already exists"` with the caller's own handle rather than duplicating it. Inspect live subscriptions directly with `query` (a non-operator sees only handles whose event task they own; a handle with no task or no recorded task owner counts as system-owned):
 
 ```sql
 SELECT id, server_name, event_name, event_args, delivery_mode, cursor, task_id
@@ -22,8 +24,8 @@ FROM connector_handles WHERE deleted = 0;
 
 A successful `attach` performs four steps:
 
-1. Inserts a **`threads`** row (`interface = "platform"`, `title = "<server>:<event>"`, history enabled).
-2. Inserts a **`tasks`** row (`type = "event"`, `trigger_spec = "connector:event:<handleId>"`, `no_history = 0`) bound to that thread.
+1. Inserts a **`threads`** row (`interface = "platform"`, `title = "<server>:<event>"`, history enabled), owned by the subscription owner.
+2. Inserts a **`tasks`** row (`type = "event"`, `trigger_spec = "connector:event:<handleId>"`, `no_history = 0`, `owner_user_id` = the subscription owner) bound to that thread.
 3. Inserts the **`connector_handles`** row linking `(server_name, event_name, event_args, delivery_mode)` to `task_id`.
 4. **Activates** the subscription on the server's leader host. When the attaching host holds a local client for `server_name`, activation runs immediately and a permanent rejection (`InvalidParams`, `NotFound`, `Forbidden`, `Unsupported`) soft-deletes the new handle, task, and thread before returning an error. When attached from a non-leader host, the row replicates via `change_log` and `connector:handle_synced` activates it on the leader (rolling back handle and task there if rejected).
 

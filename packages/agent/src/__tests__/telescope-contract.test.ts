@@ -204,7 +204,7 @@ describe("#482 a discovery hundreds of messages back is recoverable from the pro
 
 /** Run SQL through the real `query` tool handler and return its TSV text. */
 async function runQueryTool(sql: string): Promise<string> {
-	const tool = createQueryTool({ db } as unknown as ToolContext);
+	const tool = createQueryTool({ db } as unknown as ToolContext, { authorization: "operator" });
 	const out = await tool.execute({ sql });
 	const text = typeof out === "string" ? out : String((out as { content?: unknown }).content);
 	if (text.startsWith("Error:")) throw new Error(text);

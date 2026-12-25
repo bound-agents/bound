@@ -31,6 +31,8 @@ Three task classes refuse `cancel` and are skipped by `payload_match` sweeps: `h
 
 Runs on a read-only connection. It refuses `change_log`, `durable_work`, raw page virtual tables (`sqlite_dbpage`, `dbstat`), and secret columns (`credentials.ciphertext`, `credentials.nonce`, `webhooks.secret`), so name non-secret columns explicitly when inspecting `credentials` or `webhooks`. See `references/trace-queries.md` for join recipes.
 
+Conversation reads follow the calling thread's owner. The system/operator principal (heartbeat, system-owned tasks, webhook/check/RSS/connector delivery threads, the host operator's threads, and aux agents dispatched from them) reads every conversation. Any other user's `threads`, `messages`, `turns`, `tasks`, `advisories`, and `connector_handles` show only that user's rows, through any join, subquery, CTE, or view; `main.<table>` for those tables is refused. A `connector_handles` row is scoped through its event task; a handle with no task or no recorded task owner counts as system-owned. Semantic memory stays shared. A call with no calling thread owned by a known user is refused.
+
 ### `notify`
 
 Sends a message to another live thread owned by the same user and triggers inference there, routed to the host holding that thread's live client session. By default it waits for the correlated reply (up to `timeout`) and returns early if the target turn errors or aborts; a timeout leaves the message queued. `background: true` returns once the message is queued; use it for nudges and reminders.

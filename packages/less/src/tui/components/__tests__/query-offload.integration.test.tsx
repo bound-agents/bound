@@ -100,7 +100,7 @@ async function runOffloadedQuery(size = 60_000) {
 	const pool = new QueryWorkerPool({ size: 1 });
 	cleanup.push(() => pool.close());
 	const executed = spyOn(pool, "run");
-	const query = createQueryTool(ctx as unknown as ToolContext, { pool });
+	const query = createQueryTool(ctx as unknown as ToolContext, { pool, authorization: "operator" });
 	const sql = `SELECT 7 AS n, '7' AS s, NULL AS nil, '' AS empty, x'00ff' AS bytes,
 		'first' || char(9) || 'field' || char(10) || replace(hex(zeroblob(${size / 2})), '0', 'x') || char(10) || 'last line' AS body,
 		'tail-value' AS tail`;

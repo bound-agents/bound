@@ -25,6 +25,7 @@ import {
 	getConnectorHandlesByServer,
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
+import { connectorHandleId } from "./connector-handle-id.js";
 import { compareCursors } from "./cursor-order.js";
 import {
 	ACTIVITY_NOTIFICATION,
@@ -444,6 +445,26 @@ interface PendingActivation {
 
 function streamRouteKey(serverName: string, streamId: string | number): string {
 	return `${serverName}\u0000${typeof streamId}:${String(streamId)}`;
+}
+
+/**
+ * Idempotency key for a spoke-led intake row. durable_work admits one row per
+ * (kind, key), so two owner-specific handles on one event need distinct keys.
+ * A handle whose id is the owner-less id (every subscription created before
+ * owner-specific ids, and every system-owned one) keeps the legacy
+ * `intake:<server>:<eventId>` key and sends no `handle_id`, so an upgrade,
+ * replay, or mixed-version hub sees exactly the key it saw before.
+ */
+function spokeIntakeKey(
+	sub: Pick<ActiveSubscription, "handleId" | "serverName" | "eventName" | "params">,
+	eventId: string,
+): { idempotencyKey: string; handleId: string | null } {
+	const legacy = connectorHandleId(sub.serverName, sub.eventName, sub.params) === sub.handleId;
+	if (legacy) return { idempotencyKey: `intake:${sub.serverName}:${eventId}`, handleId: null };
+	return {
+		idempotencyKey: `intake:${sub.serverName}:${sub.handleId}:${eventId}`,
+		handleId: sub.handleId,
+	};
 }
 
 /**
@@ -1350,7 +1371,7 @@ export class PlatformMcpRegistry {
 			// event is dropped here before it can duplicate the message.
 			for (const event of newEvents) {
 				const messageId = randomUUID();
-				const idempotencyKey = `intake:${subscription.serverName}:${event.eventId}`;
+				const { idempotencyKey, handleId } = spokeIntakeKey(subscription, event.eventId);
 				// #506: inline-base64 images go to `files` (synced, so the hub can
 				// hydrate the file_ref) before the developer message is written.
 				const eventData = persistEventImageAttachments(
@@ -1362,6 +1383,9 @@ export class PlatformMcpRegistry {
 				const payload = JSON.stringify({
 					platform: subscription.serverName,
 					platform_event_id: event.eventId,
+					// Present only with the handle-scoped key, so the hub derives the
+					// same key the spoke fenced on (see spokeIntakeKey).
+					...(handleId ? { handle_id: handleId } : {}),
 					thread_id: subscription.threadId,
 					message_id: messageId,
 					content: JSON.stringify([eventData]),

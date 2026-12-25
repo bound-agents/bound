@@ -427,6 +427,12 @@ export const inferenceRequestPayloadSchema = z.object({
 export const intakePayloadSchema = z.object({
 	platform: z.string().min(1),
 	platform_event_id: z.string(),
+	/**
+	 * Owner-specific connector handle the event was delivered for. Absent for
+	 * owner-less (legacy/system) handles and from older spokes; the hub then
+	 * keys on (platform, event) alone.
+	 */
+	handle_id: z.string().min(1).optional(),
 	thread_id: z.string().min(1),
 	message_id: z.string().min(1),
 	content: z.string(),

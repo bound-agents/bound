@@ -17,9 +17,14 @@ import {
 	type PlatformRegisteredTool,
 	registerConnectorEventDelivery,
 } from "@bound/platforms";
-import { formatError } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, formatError } from "@bound/shared";
 import type { AgentLoopFactory } from "./agent-factory.js";
-import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
+import {
+	type ConnectorToolSource,
+	createPlatformConnectorTool,
+	createThreadConnectorTools,
+	resolvePlatformToolsForThread,
+} from "./platform-tools.js";
 import { createRemotePlatformRequest, resolveThreadClientTools } from "./server.js";
 
 export interface SchedulerResult {
@@ -82,16 +87,25 @@ export function initScheduler(
 	appContext.logger.info("Starting scheduler...");
 	let schedulerHandle: SchedulerResult["schedulerHandle"] = null;
 	let connectorTool: PlatformRegisteredTool | null = null;
+	let threadConnectorTools: ConnectorToolSource = null;
 	let resolvers: SchedulerResult["resolvers"] = null;
 	try {
 		if (platformMcpRegistry) {
-			connectorTool = createPlatformConnectorTool({
+			const connectorCtx = {
 				registry: platformMcpRegistry,
 				db: appContext.db,
 				siteId: appContext.siteId,
 				remotePlatformRequest: createRemotePlatformRequest(appContext),
 				logger: appContext.logger,
-			});
+			};
+			// Trusted in-process handle (tests, diagnostics); agent loops get a
+			// per-thread tool that acts as the thread's owner.
+			connectorTool = createPlatformConnectorTool(connectorCtx);
+			const defaultUser = appContext.config?.allowlist?.default_web_user;
+			threadConnectorTools = createThreadConnectorTools(
+				connectorCtx,
+				defaultUser ? deterministicUUID(BOUND_NAMESPACE, defaultUser) : undefined,
+			);
 		}
 
 		resolvers = {
@@ -129,7 +143,7 @@ export function initScheduler(
 					: undefined,
 			platformToolResolver: platformMcpRegistry
 				? (threadId: string) =>
-						resolvePlatformToolsForThread(platformMcpRegistry, threadId, connectorTool)
+						resolvePlatformToolsForThread(platformMcpRegistry, threadId, threadConnectorTools)
 				: undefined,
 			platformInstructionsResolver: platformMcpRegistry
 				? (threadId: string) => platformMcpRegistry.getInstructionsForThread(threadId)

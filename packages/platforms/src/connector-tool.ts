@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { insertRow, listFreshRemoteMcpEventServers, softDelete } from "@bound/core";
+import { findTaskById, insertRow, listFreshRemoteMcpEventServers, softDelete } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import { type Logger, SYSTEM_TASK_OWNER } from "@bound/shared";
 import { z } from "zod";
@@ -39,6 +39,22 @@ export interface ConnectorToolDef {
 /**
  * Context for the connector tool.
  */
+/**
+ * The identity a connector call acts as. `userId` owns any subscription the
+ * call creates; `identities` are the owners whose subscriptions it may see or
+ * detach. A caller whose identities include `SYSTEM_TASK_OWNER` (operator or
+ * system work) creates system-owned subscriptions, as before.
+ */
+interface ConnectorActing {
+	userId: string;
+	identities: ReadonlySet<string>;
+}
+
+/** Resolves the calling thread's acting identity; null when it cannot be established. */
+export interface ConnectorCaller {
+	resolveActing(): ConnectorActing | null;
+}
+
 export interface ConnectorToolContext {
 	registry: PlatformMcpRegistry;
 	db: Database;
@@ -46,6 +62,38 @@ export interface ConnectorToolContext {
 	/** Proxies an MCP protocol request to a remote platform host via relay. */
 	remotePlatformRequest?: RemotePlatformRequest;
 	logger?: Logger;
+	/**
+	 * The agent thread making the call. Absent only for trusted in-process
+	 * callers (startup wiring, tests), which act as the system. Agent-facing
+	 * registrations always bind one (see `bindConnectorCaller`).
+	 */
+	caller?: ConnectorCaller;
+}
+
+const SYSTEM_ACTING: ConnectorActing = {
+	userId: SYSTEM_TASK_OWNER,
+	identities: new Set([SYSTEM_TASK_OWNER]),
+};
+
+function resolveActing(ctx: ConnectorToolContext): ConnectorActing | null {
+	return ctx.caller ? ctx.caller.resolveActing() : SYSTEM_ACTING;
+}
+
+/** Owner of the subscription behind a handle; legacy or orphaned handles count as system-owned. */
+function handleOwner(ctx: ConnectorToolContext, taskId: string | null): string {
+	if (!taskId) return SYSTEM_TASK_OWNER;
+	return findTaskById(ctx.db, taskId)?.owner_user_id ?? SYSTEM_TASK_OWNER;
+}
+
+/** Operator/system callers reach every subscription; anyone else only their own. */
+function mayAccessHandle(
+	ctx: ConnectorToolContext,
+	acting: ConnectorActing,
+	taskId: string | null,
+): boolean {
+	return (
+		acting.identities.has(SYSTEM_TASK_OWNER) || acting.identities.has(handleOwner(ctx, taskId))
+	);
 }
 
 /**
@@ -202,7 +250,12 @@ async function handleChannels(
 	// where the event itself is meaningless without channel_id, and where
 	// multiple bindings can coexist on the same event with different args.
 	// (connector_handles is synced, so this works on any host.)
-	const existingHandles = getConnectorHandlesByServer(ctx.db, serverName);
+	const acting = resolveActing(ctx);
+	const existingHandles = acting
+		? getConnectorHandlesByServer(ctx.db, serverName).filter((h) =>
+				mayAccessHandle(ctx, acting, h.task_id),
+			)
+		: [];
 	const handlesByEvent = new Map<
 		string,
 		Array<{
@@ -259,11 +312,22 @@ async function handleAttach(
 		return "Error: event_args is required for the 'attach' action";
 	}
 
+	const acting = resolveActing(ctx);
+	if (!acting) {
+		return "Error: attach refused: the calling thread's owner could not be established";
+	}
+	// Operator and system callers keep system-owned subscriptions; anyone else
+	// owns their own, so its deliveries run with that user's scope.
+	const ownerUserId = acting.identities.has(SYSTEM_TASK_OWNER) ? SYSTEM_TASK_OWNER : acting.userId;
+
 	const serverName = input.server_name;
 	const eventName = input.event_name;
 	const eventArgs = input.event_args;
 
-	const handleId = connectorHandleId(serverName, eventName, eventArgs);
+	// A non-operator's handle id folds in the owner, so two users can hold the
+	// same subscription side by side; a hit here is always the caller's own
+	// (or, for operator/system callers, the system-owned one).
+	const handleId = connectorHandleId(serverName, eventName, eventArgs, ownerUserId);
 	const existing = getConnectorHandle(ctx.db, handleId);
 	if (existing) {
 		return `Error: subscription already exists for (${serverName}, ${eventName}, ${JSON.stringify(eventArgs)}). Handle ID: ${handleId}`;
@@ -294,7 +358,7 @@ async function handleAttach(
 		"threads",
 		{
 			id: threadId,
-			user_id: "system",
+			user_id: ownerUserId,
 			interface: "platform",
 			host_origin: ctx.siteId,
 			color: 0,
@@ -325,10 +389,10 @@ async function handleAttach(
 			trigger_spec: `connector:event:${handleId}`,
 			payload: JSON.stringify({ handle_id: handleId, server_name: serverName }),
 			created_at: now,
-			created_by: "system",
+			created_by: ownerUserId === SYSTEM_TASK_OWNER ? "system" : ctx.siteId,
 			thread_id: threadId,
 			origin_thread_id: null,
-			owner_user_id: SYSTEM_TASK_OWNER,
+			owner_user_id: ownerUserId,
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,
@@ -364,6 +428,7 @@ async function handleAttach(
 		eventArgs,
 		deliveryMode,
 		taskId,
+		ownerUserId,
 	});
 
 	// 4. Activate the subscription on the platform leader.
@@ -408,8 +473,14 @@ async function handleDetach(
 
 	const handleId = input.handle_id;
 
+	const acting = resolveActing(ctx);
+	if (!acting) {
+		return "Error: detach refused: the calling thread's owner could not be established";
+	}
+	// A handle the caller may not reach reads exactly like a missing one, so
+	// detach never confirms that another user's subscription exists.
 	const handle = getConnectorHandle(ctx.db, handleId);
-	if (!handle) {
+	if (!handle || !mayAccessHandle(ctx, acting, handle.task_id)) {
 		return `Error: handle '${handleId}' not found`;
 	}
 

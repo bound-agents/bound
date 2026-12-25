@@ -1,9 +1,44 @@
+import { callerActingIdentities } from "@bound/agent";
+import { findLiveThreadById } from "@bound/core";
 import {
 	type ConnectorToolContext,
 	createConnectorTool,
 	type PlatformMcpRegistry,
 	type PlatformRegisteredTool,
 } from "@bound/platforms";
+
+/** A shared connector tool, or a factory that binds one to the calling thread. */
+export type ConnectorToolSource =
+	PlatformRegisteredTool | ((threadId: string) => PlatformRegisteredTool) | null;
+
+/**
+ * Per-thread connector tools for agent loops. Each tool acts as the calling
+ * thread's owner, resolved with the same `callerActingIdentities` policy as
+ * `notify` and `task`: operator and system threads keep system scope, any other
+ * user acts only as themselves, and a thread with no live owner is refused.
+ */
+export function createThreadConnectorTools(
+	ctx: Omit<ConnectorToolContext, "caller">,
+	operatorUserId: string | undefined,
+): (threadId: string) => PlatformRegisteredTool {
+	return (threadId) =>
+		createPlatformConnectorTool({
+			...ctx,
+			caller: {
+				resolveActing: () => {
+					const thread = findLiveThreadById(ctx.db, threadId);
+					if (!thread?.user_id) return null;
+					return {
+						userId: thread.user_id,
+						identities: callerActingIdentities(ctx.db, {
+							threadUserId: thread.user_id,
+							operatorUserId,
+						}),
+					};
+				},
+			},
+		});
+}
 
 /** Build the unified connector tool as a `kind: "platform"` registry entry. */
 export function createPlatformConnectorTool(ctx: ConnectorToolContext): PlatformRegisteredTool {
@@ -28,8 +63,10 @@ export function createPlatformConnectorTool(ctx: ConnectorToolContext): Platform
 export function resolvePlatformToolsForThread(
 	registry: PlatformMcpRegistry,
 	threadId: string,
-	connectorTool: PlatformRegisteredTool | null,
+	connectorSource: ConnectorToolSource,
 ): PlatformRegisteredTool[] {
+	const connectorTool =
+		typeof connectorSource === "function" ? connectorSource(threadId) : connectorSource;
 	const scopedTools = registry.getToolsForThread(threadId);
 	if (scopedTools.size > 0) {
 		const tools = Array.from(scopedTools.values());

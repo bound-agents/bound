@@ -232,7 +232,7 @@ describe("built-in tool dispatch in MainAgentLoop", () => {
 	it("emits tool:started before executing a daemon-side registry tool", async () => {
 		const eventBus = new TypedEventEmitter();
 		const ctx = { ...makeCtx(), eventBus };
-		const query = createQueryTool(ctx);
+		const query = createQueryTool(ctx, { authorization: "operator" });
 		const calls: unknown[] = [];
 		eventBus.on("tool:started", (event) => calls.push(event));
 		const args = { sql: "SELECT 1" };
@@ -319,7 +319,7 @@ describe("built-in tool dispatch in MainAgentLoop", () => {
 
 	it("reports monotonic wall time for a slow query even when Date.now does not advance", async () => {
 		const ctx = makeCtx();
-		const query = createQueryTool(ctx);
+		const query = createQueryTool(ctx, { authorization: "operator" });
 		let executionMs = 0;
 		const toolRegistry = new Map([
 			[

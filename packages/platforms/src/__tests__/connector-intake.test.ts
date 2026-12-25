@@ -355,8 +355,16 @@ describe("connector intake producer flip (deliverBatch, spoke leader)", () => {
 		sub.deduplicationSet.clear();
 		deliver.deliverBatch(sub, [event]);
 		expect(db.query("SELECT idempotency_key FROM durable_work").all()).toEqual([
+			// Owner-less handle: the legacy key and payload shape are unchanged.
 			{ idempotency_key: "intake:discord:event-1" },
 		]);
+		expect(
+			(
+				JSON.parse(
+					(db.query("SELECT payload FROM durable_work").get() as { payload: string }).payload,
+				) as Record<string, unknown>
+			).handle_id,
+		).toBeUndefined();
 		expect(db.query("SELECT COUNT(*) AS count FROM messages").get()).toEqual({ count: 1 });
 	});
 });

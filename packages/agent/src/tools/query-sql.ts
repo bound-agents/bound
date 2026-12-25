@@ -145,6 +145,102 @@ const FORBIDDEN_VIRTUAL_TABLES = /\b(?:sqlite_dbpage|dbstat)\b/i;
 const RAW_PAGE_DENIED =
 	"permission denied: raw page virtual tables (sqlite_dbpage, dbstat) are not readable";
 
+// ── #843 conversation scope ─────────────────────────────────────────────────
+
+/**
+ * Rows a user-scoped caller may read from each table that carries
+ * conversation text, as a predicate over `<schema>.<table>`. `owned` is the
+ * caller's live and deleted thread ids. Every other table stays readable:
+ * semantic memory (and its FTS5 index and shadow tables) is shared by design,
+ * `change_log` and `durable_work` are refused for everyone, and the remaining
+ * tables hold configuration, metrics, or identifiers rather than message text.
+ */
+const CONVERSATION_TABLE_SCOPES: ReadonlyArray<
+	readonly [string, (owned: string, users: string, schema: string) => string]
+> = [
+	["threads", (_owned, users) => `user_id IN (${users})`],
+	["messages", (owned) => `thread_id IN (${owned})`],
+	["turns", (owned) => `thread_id IN (${owned})`],
+	["tasks", (owned, users) => `owner_user_id IN (${users}) OR thread_id IN (${owned})`],
+	["advisories", (owned) => `thread_id IN (${owned})`],
+	// A handle is visible through its owning task, scoped like `tasks`. A handle
+	// with no task, or whose task records no owner, counts as system-owned.
+	[
+		"connector_handles",
+		(owned, users, schema) =>
+			`task_id IN (SELECT id FROM ${schema}.tasks WHERE owner_user_id IN (${users}) OR (owner_user_id IS NOT NULL AND thread_id IN (${owned})))`,
+	],
+];
+
+const CONVERSATION_TABLES: ReadonlySet<string> = new Set(
+	CONVERSATION_TABLE_SCOPES.map(([table]) => table),
+);
+
+/**
+ * The identities a user-scoped `query` caller acts for (#843). Absent on a job:
+ * the caller is operator-authorized and reads the whole database.
+ */
+export interface ConversationScope {
+	userIds: readonly string[];
+}
+
+function sqlString(value: string): string {
+	return `'${value.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Shadow each conversation table with a connection-local TEMP view over a
+ * second attachment of the same file, filtered to the caller's threads.
+ * Unqualified names resolve to `temp` first, so the caller's SQL reads the
+ * views; `validateSecretReads` refuses any read of the `main` copies. The
+ * attachment's name is random per statement, so the caller's SQL (fixed
+ * before the name exists) cannot address the unfiltered attachment directly.
+ */
+function installConversationScope(
+	roDb: Database,
+	filename: string,
+	scope: ConversationScope,
+	schema: string,
+): void {
+	const present = new Set(
+		(
+			roDb.query("SELECT name FROM main.sqlite_schema WHERE type = 'table'").all() as Array<{
+				name: string;
+			}>
+		).map((row) => row.name),
+	);
+	const users = scope.userIds.map(sqlString).join(", ") || "NULL";
+	const owned = `SELECT id FROM ${schema}.threads WHERE user_id IN (${users})`;
+	roDb.exec("PRAGMA query_only = OFF");
+	try {
+		roDb.run(`ATTACH DATABASE ? AS ${schema}`, [filename]);
+		// Without `threads` no row can be attributed to the caller: define no
+		// views, so any conversation table that exists stays refused in `main`.
+		if (present.has("threads")) {
+			for (const [table, where] of CONVERSATION_TABLE_SCOPES) {
+				if (!present.has(table)) continue;
+				roDb.exec(
+					`CREATE TEMP VIEW ${table} AS SELECT * FROM ${schema}.${table} WHERE ${where(owned, users, schema)}`,
+				);
+			}
+		}
+	} finally {
+		roDb.exec("PRAGMA query_only = ON");
+	}
+}
+
+/** Drop the scope views and attachment. Throws when the connection cannot be restored. */
+function removeConversationScope(roDb: Database, schema: string): void {
+	roDb.exec("PRAGMA query_only = OFF");
+	try {
+		for (const table of CONVERSATION_TABLES) roDb.exec(`DROP VIEW IF EXISTS temp.${table}`);
+		const attached = roDb.query("SELECT 1 FROM pragma_database_list WHERE name = ?").get(schema);
+		if (attached) roDb.exec(`DETACH DATABASE ${schema}`);
+	} finally {
+		roDb.exec("PRAGMA query_only = ON");
+	}
+}
+
 interface RootPageObject {
 	/** The table the b-tree belongs to (an index maps to its table). */
 	table: string;
@@ -190,7 +286,12 @@ function loadRootPageMap(roDb: Database): Map<number, RootPageObject> {
  * `SELECT *`, views, CTEs, and subqueries are all covered: every row read is an
  * `OpenRead` on a b-tree root page plus `Column` on that cursor.
  */
-function validateSecretReads(roDb: Database, sql: string, compiled: string): Validation {
+function validateSecretReads(
+	roDb: Database,
+	sql: string,
+	compiled: string,
+	scoped = false,
+): Validation {
 	if (FORBIDDEN_VIRTUAL_TABLES.test(sql)) return { ok: false, message: RAW_PAGE_DENIED };
 	// PRAGMAs and the caller's own EXPLAIN never read row data.
 	if (/^(?:PRAGMA|EXPLAIN)\b/i.test(compiled)) return { ok: true };
@@ -213,6 +314,14 @@ function validateSecretReads(roDb: Database, sql: string, compiled: string): Val
 		if (!object) continue;
 		if (FORBIDDEN_TABLES.has(object.table)) {
 			return { ok: false, message: `permission denied: table ${object.table} is not readable` };
+		}
+		// A scoped caller reaches conversation rows only through the TEMP views,
+		// which read the per-statement attachment (p3 != 0), never `main`.
+		if (scoped && CONVERSATION_TABLES.has(object.table)) {
+			return {
+				ok: false,
+				message: `permission denied: main.${object.table} is not readable; ${object.table} is limited to your own conversations, so name it without a schema prefix`,
+			};
 		}
 		if (SECRET_COLUMNS.has(object.table)) cursors.set(Number(op.p1), object);
 	}
@@ -256,6 +365,8 @@ export interface QueryJobMessage {
 	id: number;
 	source: QuerySource;
 	sql: string;
+	/** Present for a user-scoped caller (#843); absent means operator-authorized. */
+	scope?: ConversationScope;
 }
 
 /** A query worker's reply to one `QueryJobMessage`. */
@@ -314,15 +425,41 @@ function formatTsv(results: Array<Record<string, unknown>>, rowCapped: boolean):
 
 /**
  * Validate and run one prechecked statement on a read-only handle, stopping at
- * `MAX_ROWS` rows without rewriting the SQL. Never throws.
+ * `MAX_ROWS` rows without rewriting the SQL. With a `scope`, conversation
+ * tables read only the caller's rows (#843); that needs a file-backed handle.
+ * Statement errors come back as `Error: ...` text. Throws only when a scope
+ * cannot be torn down, so the caller must discard the handle.
  */
-export function runReadOnlyQuery(roDb: Database, sql: string): QueryOutcome {
+export function runReadOnlyQuery(
+	roDb: Database,
+	sql: string,
+	scope?: ConversationScope,
+): QueryOutcome {
+	if (!scope) return executeReadOnly(roDb, sql, false);
+	const filename = roDb.filename;
+	if (!filename || filename === ":memory:") {
+		return {
+			content: "Error: a query limited to your own conversations needs a file-backed database",
+		};
+	}
+	const schema = `conversation_scope_${crypto.randomUUID().replaceAll("-", "")}`;
+	try {
+		installConversationScope(roDb, filename, scope, schema);
+		return executeReadOnly(roDb, sql, true);
+	} catch (error) {
+		return { content: `Error: Query error: ${errorText(error)}` };
+	} finally {
+		removeConversationScope(roDb, schema);
+	}
+}
+
+function executeReadOnly(roDb: Database, sql: string, scoped: boolean): QueryOutcome {
 	let stmt: Statement | undefined;
 	try {
 		stmt = roDb.prepare(sql);
 		const statementCheck = validateStatement(stmt, sql);
 		if (!statementCheck.ok) return { content: `Error: ${statementCheck.message}` };
-		const secretCheck = validateSecretReads(roDb, sql, stmt.toString());
+		const secretCheck = validateSecretReads(roDb, sql, stmt.toString(), scoped);
 		if (!secretCheck.ok) return { content: `Error: ${secretCheck.message}` };
 
 		const results: Array<Record<string, unknown>> = [];

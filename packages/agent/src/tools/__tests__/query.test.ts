@@ -33,7 +33,7 @@ function makeCtx(db: Database): ToolContext {
 
 /** The query tool with its result unwrapped to the TSV text the model reads. */
 function queryTool(db: Database) {
-	const tool = createQueryTool(makeCtx(db));
+	const tool = createQueryTool(makeCtx(db), { authorization: "operator" });
 	return {
 		execute: async (input: Record<string, unknown>) => {
 			const out = await tool.execute?.(input);
@@ -199,10 +199,13 @@ describe("Query Tool", () => {
 			duringSerialize = Atomics.load(label, 0);
 			return serialize(...args);
 		};
-		const tool = createQueryTool({
-			...makeCtx(db),
-			threadId: "abcdef01-0000-4000-8000-000000000000",
-		});
+		const tool = createQueryTool(
+			{
+				...makeCtx(db),
+				threadId: "abcdef01-0000-4000-8000-000000000000",
+			},
+			{ authorization: "operator" },
+		);
 		const detach = attachEventLoopLabel(label);
 		const pending = (() => {
 			try {
@@ -219,7 +222,7 @@ describe("Query Tool", () => {
 	});
 
 	it("stores a typed sidecar that frames NULL, numbers, and multiline text (#666)", async () => {
-		const out = await createQueryTool(makeCtx(memDb)).execute?.({
+		const out = await createQueryTool(makeCtx(memDb), { authorization: "operator" }).execute?.({
 			sql: "SELECT 7 AS n, '7' AS s, NULL AS z, 'a' || char(10) || 'b' || char(9) || 'c' AS body",
 		});
 		expect(isToolResultWithMetadata(out)).toBe(true);
@@ -234,7 +237,7 @@ describe("Query Tool", () => {
 	});
 
 	it("marks a result the 1000-row limit stopped (#666)", async () => {
-		const out = await createQueryTool(makeCtx(memDb)).execute?.({
+		const out = await createQueryTool(makeCtx(memDb), { authorization: "operator" }).execute?.({
 			sql: "WITH RECURSIVE inf(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM inf) SELECT x FROM inf",
 		});
 		const meta = readQueryResultMetadata(

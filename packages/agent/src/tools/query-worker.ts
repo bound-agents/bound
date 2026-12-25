@@ -36,22 +36,34 @@ let cached: { filename: string; db: Database } | undefined;
 
 function fileHandle(filename: string): Database {
 	if (cached?.filename === filename) return cached.db;
-	cached?.db.close();
-	cached = undefined;
+	dropFileHandle();
 	const db = openReadOnlySource({ kind: "file", filename });
 	cached = { filename, db };
 	return db;
 }
 
+function dropFileHandle(): void {
+	cached?.db.close();
+	cached = undefined;
+}
+
 /** Run one job. Never throws. */
 export function handleQueryJob(job: QueryJobMessage): QueryReplyMessage {
-	const { id, source, sql } = job;
+	const { id, source, sql, scope } = job;
 	try {
-		if (source.kind === "file")
-			return { id, ...runReadOnlyQuery(fileHandle(source.filename), sql) };
+		if (source.kind === "file") {
+			const db = fileHandle(source.filename);
+			try {
+				return { id, ...runReadOnlyQuery(db, sql, scope) };
+			} catch (error) {
+				// A scope that could not be torn down leaves the handle unusable.
+				dropFileHandle();
+				throw error;
+			}
+		}
 		const db = openReadOnlySource(source);
 		try {
-			return { id, ...runReadOnlyQuery(db, sql) };
+			return { id, ...runReadOnlyQuery(db, sql, scope) };
 		} finally {
 			db.close();
 		}

@@ -55,7 +55,9 @@ function seedOffloadedCycle(callId: string, payload: string): { path: string; po
 }
 
 async function runQuery(sql: string): Promise<string> {
-	const out = await createQueryTool({ db } as unknown as ToolContext).execute?.({ sql });
+	const out = await createQueryTool({ db } as unknown as ToolContext, {
+		authorization: "operator",
+	}).execute?.({ sql });
 	return typeof out === "string" ? out : String((out as { content?: unknown }).content);
 }
 

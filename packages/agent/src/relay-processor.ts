@@ -1690,7 +1690,11 @@ export class RelayProcessor {
 			messageId: payload.message_id,
 			source: entry.source_site_id,
 		});
-		const idempotencyKey = `intake:${payload.platform}:${payload.platform_event_id}`;
+		// Same key the leading spoke fenced on: handle-scoped when the payload names
+		// an owner-specific handle, so two subscribers to one event both pass.
+		const idempotencyKey = payload.handle_id
+			? `intake:${payload.platform}:${payload.handle_id}:${payload.platform_event_id}`
+			: `intake:${payload.platform}:${payload.platform_event_id}`;
 
 		// Dedup: check idempotency cache
 		const cached = this.idempotencyCache.get(idempotencyKey);

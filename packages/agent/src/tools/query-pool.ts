@@ -18,7 +18,13 @@
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { Subprocess } from "bun";
-import type { QueryJobMessage, QueryOutcome, QueryReplyMessage, QuerySource } from "./query-sql";
+import type {
+	ConversationScope,
+	QueryJobMessage,
+	QueryOutcome,
+	QueryReplyMessage,
+	QuerySource,
+} from "./query-sql";
 import { QUERY_WORKER_ENV } from "./query-worker";
 
 /** Default wall-clock budget per statement. */
@@ -74,6 +80,7 @@ export interface QueryWorkerPoolOptions {
 interface Job {
 	source: QuerySource;
 	sql: string;
+	scope?: ConversationScope;
 	resolve: (outcome: QueryOutcome) => void;
 }
 
@@ -128,8 +135,11 @@ export class QueryWorkerPool {
 		};
 	}
 
-	/** Run one prechecked statement; resolves with TSV or an `Error: ...` line, never rejects. */
-	run(source: QuerySource, sql: string): Promise<QueryOutcome> {
+	/**
+	 * Run one prechecked statement; resolves with TSV or an `Error: ...` line,
+	 * never rejects. A `scope` limits conversation tables to those users (#843).
+	 */
+	run(source: QuerySource, sql: string, scope?: ConversationScope): Promise<QueryOutcome> {
 		if (this.closed) return Promise.resolve({ content: SHUT_DOWN });
 		if (this.draining >= this.maxDraining) {
 			return Promise.resolve({
@@ -137,7 +147,7 @@ export class QueryWorkerPool {
 			});
 		}
 		return new Promise((resolve) => {
-			this.queue.push({ source, sql, resolve });
+			this.queue.push({ source, sql, ...(scope && { scope }), resolve });
 			this.pump();
 		});
 	}
@@ -212,7 +222,12 @@ export class QueryWorkerPool {
 			);
 		}, this.budgetMs);
 		slot.job = { id, job, timer };
-		const message: QueryJobMessage = { id, source: job.source, sql: job.sql };
+		const message: QueryJobMessage = {
+			id,
+			source: job.source,
+			sql: job.sql,
+			...(job.scope && { scope: job.scope }),
+		};
 		slot.proc.send(message);
 	}
 

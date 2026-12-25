@@ -221,7 +221,10 @@ describe("QueryWorkerPool (#713, #826)", () => {
 	it("runs the query tool through the pool, with the budget in its description", async () => {
 		const pool = new QueryWorkerPool({ size: 1, budgetMs: 30_000 });
 		try {
-			const tool = createQueryTool({ db } as unknown as ToolContext, { pool });
+			const tool = createQueryTool({ db } as unknown as ToolContext, {
+				pool,
+				authorization: "operator",
+			});
 			expect(tool.toolDefinition.function.description).toContain("30s wall-clock budget");
 			const out = await tool.execute?.({ sql: "SELECT a FROM t ORDER BY a LIMIT 2" });
 			expect(out).toMatchObject({ content: "a\n1\n2\n" });

@@ -106,7 +106,11 @@ import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
 import type { AgentLoopFactory } from "./agent-factory.js";
 import { McpEventServerSync } from "./mcp-events.js";
-import { createPlatformConnectorTool, resolvePlatformToolsForThread } from "./platform-tools.js";
+import {
+	type ConnectorToolSource,
+	createThreadConnectorTools,
+	resolvePlatformToolsForThread,
+} from "./platform-tools.js";
 import { createTerminalSessions } from "./terminal.js";
 import {
 	createWsTransportHolderStubs,
@@ -633,7 +637,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	let platformMcpRegistry: PlatformMcpRegistry | null = null;
 	// Connector tool — created after platform registry setup, used by message handler
 	// for user-facing threads that need connector access.
-	let connectorTool: PlatformRegisteredTool | null = null;
+	let connectorTool: ConnectorToolSource = null;
 	let mcpEventSync: McpEventServerSync | null = null;
 
 	try {
@@ -1868,7 +1872,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			remotePlatformRequest: createRemotePlatformRequest(appContext),
 			logger: appContext.logger,
 		};
-		connectorTool = createPlatformConnectorTool(connectorCtx);
+		// Each loop's connector tool acts as its thread's owner, so a
+		// non-operator can never attach a system-owned subscription.
+		connectorTool = createThreadConnectorTools(
+			connectorCtx,
+			deterministicUUID(BOUND_NAMESPACE, appContext.config.allowlist.default_web_user),
+		);
 		appContext.logger.info("[platforms-mcp] Connector tool created");
 
 		// #517: external MCP servers advertising io.modelcontextprotocol/events

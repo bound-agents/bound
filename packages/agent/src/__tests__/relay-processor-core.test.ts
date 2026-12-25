@@ -1519,6 +1519,46 @@ describe("durable active relay lane", () => {
 		expect(row?.last_error ?? "").toContain("does not advertise work_spool_capable");
 	});
 
+	// #843: two owner-specific handles on one channel each receive the same
+	// platform event. The hub must dedupe per handle, not per event, while an
+	// owner-less payload (older spoke or legacy handle) keeps the legacy key.
+	it("dedupes intake per handle so two subscribers to one event both run", async () => {
+		const processor = new RelayProcessor(
+			db,
+			"hub-site",
+			new Map(),
+			createMockModelRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const runs: string[] = [];
+		const p = processor as any;
+		p.selectIntakeHost = () => "hub-site";
+		p.runLocalThreadLoop = async (req: { threadId: string }) => {
+			runs.push(req.threadId);
+		};
+		const intake = (id: string, threadId: string, handleId?: string) =>
+			p.handleIntake({
+				id,
+				kind: "intake",
+				source_site_id: "spoke-site",
+				payload: JSON.stringify({
+					platform: "discord",
+					platform_event_id: "evt-1",
+					...(handleId ? { handle_id: handleId } : {}),
+					thread_id: threadId,
+					message_id: `m-${id}`,
+					content: "[]",
+				}),
+			});
+		await intake("a1", "t-alice", "h-alice");
+		await intake("b1", "t-bob", "h-bob");
+		await intake("a2", "t-alice", "h-alice"); // retry of alice's delivery
+		await intake("l1", "t-legacy");
+		await intake("l2", "t-legacy"); // retry of a legacy delivery
+		expect(runs).toEqual(["t-alice", "t-bob", "t-legacy"]);
+	});
+
 	// Objection 5(c): a stale claimant's dead-letter is token-fenced — after a
 	// boot-reset + reclaim mints a new generation, the old token cannot terminate
 	// the row, and the new generation is unaffected.
