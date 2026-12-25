@@ -146,6 +146,54 @@ export interface BootstrapOptions {
 	installSignalHandlers?: boolean;
 }
 
+async function unlinkReseedFile(path: string): Promise<void> {
+	// Windows sharing violations can surface as any of these filesystem errors.
+	// Limit the wait to three short retries per file; other failures are terminal.
+	for (let attempt = 0; ; attempt++) {
+		try {
+			unlinkSync(path);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+			if (code === "ENOENT") return;
+			if (attempt < 3 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
+				await Bun.sleep(50);
+				continue;
+			}
+			throw new Error(
+				`--reseed: could not remove ${path} (${code ?? "unknown error"}): ${formatError(error)}. Startup stopped; the replica may be partially wiped. Stop any process using the file or correct its permissions, then retry with --reseed.`,
+				{ cause: error },
+			);
+		}
+	}
+}
+
+async function reseedDatabase(dbPath: string): Promise<void> {
+	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const backupPath = `${dbPath}.backup.${timestamp}`;
+
+	if (existsSync(dbPath)) {
+		if (existsSync(`${dbPath}.backup`)) {
+			bootstrapLogger.warn(
+				"--reseed: an older bound.db.backup already exists; previous backup may be overwritten if you run --reseed again with the old code",
+			);
+		}
+		try {
+			copyFileSync(dbPath, backupPath);
+			bootstrapLogger.info(`--reseed: backed up local database to ${backupPath}`);
+		} catch (err) {
+			bootstrapLogger.warn("--reseed: failed to back up database, proceeding with wipe", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
+
+	for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+		await unlinkReseedFile(path);
+	}
+	bootstrapLogger.info("--reseed: wiped local database, will request full hub snapshot");
+}
+
 export async function loadStartupModelBackends(configDir: string) {
 	return loadModelBackendsConfig(configDir);
 }
@@ -163,48 +211,7 @@ export async function initBootstrap(
 		buildTime: BUILD_TIME,
 	});
 
-	// 0. If --reseed is set, back up the local database before wiping it.
-	// The keypair (host.ml-dsa-87.key / .pub) is preserved — only bound.db goes.
-	if (args.reseed) {
-		const dbPath = join(dataDir, "bound.db");
-		const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-		const backupPath = `${dbPath}.backup.${timestamp}`;
-
-		// Back up the existing DB if present.
-		if (existsSync(dbPath)) {
-			// Warn if a previous .backup file already exists (old flat name) so
-			// operators know they may have already lost an earlier backup.
-			const oldFlatBackup = `${dbPath}.backup`;
-			if (existsSync(oldFlatBackup)) {
-				bootstrapLogger.warn(
-					"--reseed: an older bound.db.backup already exists; previous backup may be overwritten if you run --reseed again with the old code",
-				);
-			}
-
-			try {
-				copyFileSync(dbPath, backupPath);
-				bootstrapLogger.info(`--reseed: backed up local database to ${backupPath}`);
-			} catch (err) {
-				bootstrapLogger.warn("--reseed: failed to back up database, proceeding with wipe", {
-					error: err instanceof Error ? err.message : String(err),
-				});
-			}
-		}
-
-		const walPath = `${dbPath}-wal`;
-		const shmPath = `${dbPath}-shm`;
-		for (const p of [dbPath, walPath, shmPath]) {
-			try {
-				unlinkSync(p);
-			} catch {
-				// File doesn't exist — not an error.
-			}
-		}
-		bootstrapLogger.info("--reseed: wiped local database, will request full hub snapshot");
-	}
-
-	// 1. Load and validate all config files
-	bootstrapLogger.info("Loading configuration");
+	// Check PID ownership before touching the database files.
 	mkdirSync(dataDir, { recursive: true });
 
 	// PID lockfile: prevent multiple bound processes from sharing the same data dir.
@@ -242,18 +249,25 @@ export async function initBootstrap(
 			// Best-effort cleanup
 		}
 	};
-	// The exit handler that removes the lockfile is the production `runStart`
-	// path only. Under startNode it is omitted so a test can boot and tear down
-	// repeatedly without accumulating process-level listeners;
-	// NodeHandle.stop() calls removePidFile directly instead. SIGINT/SIGTERM are
-	// NOT handled here: runStart owns them, runs the graceful teardown, and
-	// returns the exit code. A `process.exit` here would run first (listeners
-	// fire in registration order) and cut that teardown short.
+
+	const dbPath = join(dataDir, "bound.db");
+	if (args.reseed) {
+		try {
+			await reseedDatabase(dbPath);
+		} catch (error) {
+			removePidFile();
+			throw error;
+		}
+	}
+
+	// The production `runStart` path removes the lockfile on process exit.
+	// `startNode` leaves no process-level listeners; NodeHandle.stop() calls
+	// removePidFile directly. runStart owns SIGINT/SIGTERM and graceful teardown.
 	if (installSignalHandlers) {
 		process.on("exit", removePidFile);
 	}
 
-	const dbPath = join(dataDir, "bound.db");
+	bootstrapLogger.info("Loading configuration");
 
 	let appContext: AppContext;
 	try {

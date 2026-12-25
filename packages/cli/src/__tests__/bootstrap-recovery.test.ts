@@ -36,7 +36,7 @@ import { initBootstrap } from "../commands/start/bootstrap.js";
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
-	for (const fn of cleanups.splice(0)) {
+	for (const fn of cleanups.splice(0).reverse()) {
 		try {
 			fn();
 		} catch {
@@ -59,13 +59,20 @@ function dataDirFor(configDir: string): string {
 	return join(dirname(resolve(configDir)), "data");
 }
 
+type BootResult = Awaited<ReturnType<typeof initBootstrap>>;
+
+function closeBoot(result: BootResult): void {
+	// Match NodeHandle.stop(): cached Bun statements can retain the underlying
+	// SQLite handle and its WAL/SHM mappings even after Database.close().
+	result.appContext.db.close(false);
+	Bun.gc(true);
+	result.removePidFile();
+}
+
 /** Boot once, register cleanup of the DB + PID file, return the result. */
 async function boot(configDir: string, args: { reseed?: boolean } = {}) {
 	const result = await initBootstrap({ configDir, ...args }, {});
-	cleanups.push(() => {
-		result.removePidFile();
-		result.appContext.db.close();
-	});
+	cleanups.push(() => closeBoot(result));
 	return result;
 }
 
@@ -121,32 +128,38 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 		const first = await boot(configDir);
 		const dataDir = dataDirFor(configDir);
 		const dbPath = join(dataDir, "bound.db");
-		first.removePidFile();
-		first.appContext.db.close();
+		first.appContext.db.run("PRAGMA user_version = 1234");
+		closeBoot(first);
 		expect(existsSync(dbPath)).toBe(true);
-		// Also drop stale -wal/-shm sidecars so the unlink loop over [db, wal, shm]
-		// runs its successful branch for more than just the main file.
+		const original = readFileSync(dbPath);
 		writeFileSync(`${dbPath}-wal`, "stale wal");
 		writeFileSync(`${dbPath}-shm`, "stale shm");
-		const staleWalContent = readFileSync(`${dbPath}-wal`, "utf-8");
-		expect(staleWalContent).toBe("stale wal");
+		expect(readFileSync(`${dbPath}-wal`, "utf-8")).toBe("stale wal");
 
-		// Second boot with --reseed: must back up the existing DB, then wipe it.
-		const second = await boot(configDir, { reseed: true });
-		// A .backup.<timestamp> copy was created from the pre-wipe DB.
-		const dirEntries = (await Array.fromAsync(
-			new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
-		)) as string[];
-		expect(dirEntries.length).toBeGreaterThan(0);
-		// The wipe removed the stale sidecars (the fresh boot opens a NEW db whose
-		// own -wal/-shm may exist, but our stale sentinel content is gone): assert
-		// the backup carried the original bytes, which proves the pre-wipe copy ran.
-		const backupName = dirEntries[0];
-		if (backupName) {
-			expect(existsSync(join(dataDir, backupName))).toBe(true);
+		// Inspect the files before SQLite can create replacement sidecars.
+		const realCreateAppContext = core.createAppContext;
+		const createAppContext = spyOn(core, "createAppContext").mockImplementation((...args) => {
+			for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+				expect(existsSync(path)).toBe(false);
+			}
+			return realCreateAppContext(...args);
+		});
+		try {
+			const second = await boot(configDir, { reseed: true });
+			expect(createAppContext).toHaveBeenCalledTimes(1);
+			const backups = await Array.fromAsync(
+				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
+			);
+			expect(backups).toHaveLength(1);
+			expect(readFileSync(join(dataDir, backups[0]!)).equals(original)).toBe(true);
+			expect(second.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
+			expect(second.appContext.db.query("PRAGMA user_version").get()).toEqual({ user_version: 0 });
+			const keyFile = "host.ml-dsa-87.pub";
+			expect(second.keypair.siteId).toBe(first.keypair.siteId);
+			expect(existsSync(join(dataDir, keyFile))).toBe(true);
+		} finally {
+			createAppContext.mockRestore();
 		}
-		// The boot still produced a working AppContext on a fresh DB.
-		expect(second.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
 	});
 
 	it("warns and proceeds when an older flat bound.db.backup already exists", async () => {
@@ -154,8 +167,7 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 		const first = await boot(configDir);
 		const dataDir = dataDirFor(configDir);
 		const dbPath = join(dataDir, "bound.db");
-		first.removePidFile();
-		first.appContext.db.close();
+		closeBoot(first);
 		// Pre-create the old flat backup name so the "already exists" warn branch runs.
 		copyFileSync(dbPath, `${dbPath}.backup`);
 
@@ -177,20 +189,85 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 		expect(backups.length).toBe(0);
 	});
 
+	for (const [code, attempts] of [
+		["EBUSY", 4],
+		["EPERM", 4],
+		["EACCES", 4],
+		["EISDIR", 1],
+	] as const) {
+		it(`stops startup when unlinking the WAL fails with ${code}`, async () => {
+			const configDir = await makeConfigDir("reseed-unlinkfail");
+			const first = await boot(configDir);
+			closeBoot(first);
+			const dataDir = dataDirFor(configDir);
+			const dbPath = join(dataDir, "bound.db");
+			const original = readFileSync(dbPath);
+			const realUnlink = fs.unlinkSync;
+			const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+				if (path === `${dbPath}-wal`) {
+					throw Object.assign(new Error("simulated unlink failure"), { code });
+				}
+				realUnlink(path);
+			});
+			try {
+				await expect(boot(configDir, { reseed: true })).rejects.toThrow(
+					new RegExp(`--reseed:.*bound\\.db-wal.*${code}`),
+				);
+				expect(unlink.mock.calls.filter(([path]) => path === `${dbPath}-wal`)).toHaveLength(
+					attempts,
+				);
+			} finally {
+				unlink.mockRestore();
+			}
+			expect(existsSync(dbPath)).toBe(false); // No replacement database was opened.
+			expect(existsSync(join(dataDir, "bound.pid"))).toBe(false);
+			const backups = await Array.fromAsync(
+				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
+			);
+			expect(backups).toHaveLength(1);
+			expect(readFileSync(join(dataDir, backups[0]!)).equals(original)).toBe(true);
+		});
+	}
+
+	it("retries a temporarily locked sidecar before opening the replacement DB", async () => {
+		const configDir = await makeConfigDir("reseed-unlinkretry");
+		const dataDir = dataDirFor(configDir);
+		const walPath = join(dataDir, "bound.db-wal");
+		fs.mkdirSync(dataDir, { recursive: true });
+		writeFileSync(walPath, "stale wal");
+		const realUnlink = fs.unlinkSync;
+		let attempts = 0;
+		const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+			if (path === walPath && ++attempts === 1) {
+				throw Object.assign(new Error("simulated sharing violation"), { code: "EBUSY" });
+			}
+			realUnlink(path);
+		});
+		// Verify the retry actually removed the file before SQLite opens the DB.
+		const realCreateAppContext = core.createAppContext;
+		const createAppContext = spyOn(core, "createAppContext").mockImplementation((...args) => {
+			expect(existsSync(walPath)).toBe(false);
+			return realCreateAppContext(...args);
+		});
+		try {
+			const result = await boot(configDir, { reseed: true });
+			expect(attempts).toBe(2);
+			expect(createAppContext).toHaveBeenCalledTimes(1);
+			expect(result.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
+		} finally {
+			createAppContext.mockRestore();
+			unlink.mockRestore();
+		}
+	});
+
 	it("warns and proceeds when the pre-wipe backup copy fails", async () => {
 		const configDir = await makeConfigDir("reseed-copyfail");
 		// First boot lays down a real data/bound.db so the backup branch's
 		// existsSync(dbPath) guard is true and the copy is attempted.
 		const first = await boot(configDir);
-		first.removePidFile();
-		first.appContext.db.close();
+		closeBoot(first);
 
-		// Make copyFileSync throw so the backup fails. The catch at bootstrap.ts
-		// 172-174 ("failed to back up database, proceeding with wipe") runs, then the
-		// unlink loop wipes the real DB and boot proceeds on a fresh one. The spy
-		// targets the node:fs namespace object bootstrap's named `copyFileSync` import
-		// resolves against; restored before the test returns so the whole-suite
-		// process keeps the real implementation.
+		// A failed backup copy still allows the wipe and boot to proceed.
 		const spy = spyOn(fs, "copyFileSync").mockImplementation(() => {
 			throw new Error("simulated backup copy failure");
 		});

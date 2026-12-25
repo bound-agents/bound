@@ -167,6 +167,10 @@ bound start [--config-dir DIR] [--reseed]
 
 `--reseed` removes the local replica, requests a full snapshot from the hub, and catches up
 through the change log. Use it to repair a spoke whose replica should be replaced.
+Stop Bound before reseeding. If a database file stays locked or can't be removed,
+startup stops and names the file. Release the lock or fix the file permissions, then
+run `bound start --reseed` again to finish removing the old replica. The wipe does not
+remove database backups or host keys.
 
 The process handles `SIGINT` and `SIGTERM` with graceful shutdown. To keep it running across
 reboots, install it as a service with [`bound service install`](#bound-service).
