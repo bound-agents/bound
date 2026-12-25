@@ -162,15 +162,36 @@ bound init --hub --name hub-node
 Start the server:
 
 ```text
-bound start [--config-dir DIR] [--reseed]
+bound start [--config-dir DIR] [--reseed [--reseed-without-backup]]
 ```
 
-`--reseed` removes the local replica, requests a full snapshot from the hub, and catches up
-through the change log. Use it to repair a spoke whose replica should be replaced.
-Stop Bound before reseeding. If a database file stays locked or can't be removed,
-startup stops and names the file. Release the lock or fix the file permissions, then
-run `bound start --reseed` again to finish removing the old replica. The wipe does not
-remove database backups or host keys.
+Use `--reseed` to repair a spoke by replacing its local replica with a full snapshot from
+the hub. Stop Bound before reseeding. Bound saves a copy at `data/bound.db.backup.*`
+that includes committed changes still in the SQLite write-ahead log (WAL). SQLite checks
+the backup copy, not the original database. Bound keeps existing backups and host keys.
+
+If the backup fails, Bound stops before wiping the replica. Free disk space or fix the
+backup error and retry. If corruption prevents a backup, preserve the database and its
+sidecar files on another volume first if you need them for recovery. To discard the
+replica even if Bound cannot back it up, run:
+
+```bash
+bound start --reseed --reseed-without-backup
+```
+
+Anything not synced to the hub may be lost. If a wipe is interrupted or a database file
+cannot be removed, ordinary startup stops. Release any locks or fix file permissions,
+then retry `bound start --reseed` to finish the wipe.
+
+To restore the original replica by hand, choose the backup made before the wipe, not
+one made on retry:
+
+1. Stop Bound.
+2. In the data directory, move aside `bound.db` if it exists.
+3. Remove `bound.db-wal`, `bound.db-shm`, `bound.db-journal`, and
+   `bound.db.reseed-in-progress` if present.
+4. Copy the chosen backup to `bound.db`. Keep the backup file.
+5. Start Bound normally, without `--reseed`.
 
 The process handles `SIGINT` and `SIGTERM` with graceful shutdown. To keep it running across
 reboots, install it as a service with [`bound service install`](#bound-service).

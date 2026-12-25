@@ -76,7 +76,9 @@ OPTIONS:
                                    Sign in a declared OAuth backend on any cluster host (needs a running local daemon)
 
   bound start                       Start the orchestrator
-  bound start --reseed              Wipe local DB, request full hub snapshot, then catch up via changelog
+  bound start --reseed              Back up and replace the local DB from a full hub snapshot
+  bound start --reseed --reseed-without-backup
+                                     Allow a reseed even if its backup fails
 
   bound supervise                   Run bound start as a child; respawn it when it asks to restart
   bound service install             Install and start the per-user service (launchd / systemd --user / Windows SCM)
@@ -234,10 +236,14 @@ const startCommand = buildCommand({
 	parameters: {
 		flags: {
 			configDir: configDirFlag,
-			reseed: booleanFlag("Wipe local DB, request full hub snapshot, then catch up via changelog"),
+			reseed: booleanFlag("Back up and replace the local DB from a full hub snapshot"),
+			reseedWithoutBackup: booleanFlag("With --reseed: continue even if its backup fails"),
 		},
 	},
-	async func(this: CliContext, flags: { configDir: string; reseed: boolean }) {
+	async func(
+		this: CliContext,
+		flags: { configDir: string; reseed: boolean; reseedWithoutBackup: boolean },
+	) {
 		// Lazy import: keeps `bound init` off the start-subtree load path, which
 		// avoids materializing the pino logger (sonic-boom) before we need it.
 		const [{ runStart }, { createLogger }] = await Promise.all([

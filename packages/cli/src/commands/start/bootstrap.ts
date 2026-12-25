@@ -2,17 +2,25 @@
  * Bootstrap phase: config loading, PID lockfile, AppContext creation,
  * ML-DSA-87 host keypair, user seeding, host registration, and crash recovery.
  */
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-	copyFileSync,
+	chmodSync,
+	closeSync,
 	existsSync,
+	fsyncSync,
+	linkSync,
+	lstatSync,
 	mkdirSync,
+	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	loadModelBackendsConfig,
 	recoverRelayOwnedClientToolCalls,
@@ -118,6 +126,8 @@ export interface StartArgs {
 	configDir?: string;
 	/** If true, wipes the local DB and requests a full reseed from the hub. */
 	reseed?: boolean;
+	/** With reseed, allow a wipe even if no verified backup can be made. */
+	reseedWithoutBackup?: boolean;
 }
 
 export interface BootstrapResult {
@@ -168,29 +178,124 @@ async function unlinkReseedFile(path: string): Promise<void> {
 	}
 }
 
-async function reseedDatabase(dbPath: string): Promise<void> {
-	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-	const backupPath = `${dbPath}.backup.${timestamp}`;
+function pathExists(path: string): boolean {
+	// Unlike existsSync, this propagates errors such as EACCES instead of
+	// treating an inaccessible database or sidecar as absent.
+	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
 
-	if (existsSync(dbPath)) {
-		if (existsSync(`${dbPath}.backup`)) {
-			bootstrapLogger.warn(
-				"--reseed: an older bound.db.backup already exists; previous backup may be overwritten if you run --reseed again with the old code",
-			);
+function syncPath(path: string, flags: "r" | "r+"): void {
+	const fd = openSync(path, flags);
+	try {
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function syncReseedDirectory(dbPath: string): void {
+	// Node cannot open a directory for fsync on Windows. File flushes and the
+	// sidecar-first removal order still apply there.
+	if (process.platform !== "win32") syncPath(dirname(dbPath), "r");
+}
+
+function backupReseedDatabase(dbPath: string): string {
+	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const backupPath = `${dbPath}.backup.${timestamp}.${randomUUID()}`;
+	const stagingDir = mkdtempSync(`${dbPath}.reseed-staging.`);
+	try {
+		const stagedDb = join(stagingDir, "snapshot.db");
+		{
+			// SQLite's normal read-only open may require WAL/SHM files even when no
+			// WAL exists (for example, after a partial wipe). With Bound stopped and
+			// no journal to recover, immutable mode can read the main file alone.
+			const sourcePath = pathToFileURL(dbPath);
+			if (!pathExists(`${dbPath}-wal`) && !pathExists(`${dbPath}-journal`)) {
+				sourcePath.searchParams.set("immutable", "1");
+			}
+			using source = new Database(sourcePath.href, { readonly: true });
+			// SQLite reads the database and committed WAL frames as one snapshot.
+			const vacuum = source.prepare("VACUUM INTO ?");
+			try {
+				vacuum.run(stagedDb);
+			} finally {
+				vacuum.finalize();
+			}
 		}
+		chmodSync(stagedDb, 0o600);
+		{
+			using backup = new Database(stagedDb, { readonly: true });
+			const quickCheck = backup.prepare<{ quick_check: string }, []>("PRAGMA quick_check");
+			try {
+				const check = quickCheck.all();
+				if (check.length !== 1 || check[0]?.quick_check !== "ok") {
+					throw new Error(
+						`SQLite backup failed quick_check: ${check[0]?.quick_check ?? "no result"}`,
+					);
+				}
+			} finally {
+				quickCheck.finalize();
+			}
+		}
+		// VACUUM INTO need not flush its output. Publish only after validation and
+		// fsync; link fails on an existing destination instead of replacing it.
+		syncPath(stagedDb, "r+");
+		linkSync(stagedDb, backupPath);
+		syncReseedDirectory(dbPath);
+		return backupPath;
+	} finally {
 		try {
-			copyFileSync(dbPath, backupPath);
-			bootstrapLogger.info(`--reseed: backed up local database to ${backupPath}`);
-		} catch (err) {
-			bootstrapLogger.warn("--reseed: failed to back up database, proceeding with wipe", {
-				error: err instanceof Error ? err.message : String(err),
+			rmSync(stagingDir, { recursive: true, force: true });
+		} catch (error) {
+			bootstrapLogger.warn("--reseed: could not remove backup staging directory", {
+				stagingDir,
+				error: formatError(error),
 			});
 		}
 	}
+}
 
-	for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-		await unlinkReseedFile(path);
+async function prepareReseed(dbPath: string, args: StartArgs): Promise<void> {
+	const marker = `${dbPath}.reseed-in-progress`;
+	const sidecars = [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`];
+	const dbExists = pathExists(dbPath);
+	const interrupted = pathExists(marker);
+	const orphaned = !dbExists && sidecars.some(pathExists);
+	if (!args.reseed) {
+		if (interrupted || orphaned) {
+			const reason = interrupted ? "Interrupted reseed" : "Found SQLite sidecars without bound.db";
+			throw new Error(
+				`${reason}. Startup stopped; retry with --reseed before opening a new database.`,
+			);
+		}
+		return;
 	}
+
+	try {
+		if (orphaned) throw new Error("Found SQLite sidecars without bound.db; cannot back them up");
+		if (dbExists) {
+			const backupPath = backupReseedDatabase(dbPath);
+			bootstrapLogger.info(`--reseed: backed up local database to ${backupPath}`);
+		}
+	} catch (error) {
+		const reason = `--reseed: could not verify a backup: ${formatError(error)}`;
+		if (!args.reseedWithoutBackup) {
+			throw new Error(
+				`${reason}. No database files were removed. Free disk space or fix the backup error and retry, or pass --reseed --reseed-without-backup to accept local data loss.`,
+				{ cause: error },
+			);
+		}
+		bootstrapLogger.warn(`${reason}. Proceeding because --reseed-without-backup was supplied.`);
+	}
+
+	// Write the intent before removing anything. A retry must be explicit even
+	// if the main DB survives, because the wipe may already have removed sidecars.
+	if (!interrupted) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+	syncPath(marker, "r+");
+	syncReseedDirectory(dbPath);
+	for (const path of [...sidecars, dbPath]) await unlinkReseedFile(path);
+	syncReseedDirectory(dbPath);
+	await unlinkReseedFile(marker);
 	bootstrapLogger.info("--reseed: wiped local database, will request full hub snapshot");
 }
 
@@ -202,6 +307,9 @@ export async function initBootstrap(
 	args: StartArgs,
 	options: BootstrapOptions = {},
 ): Promise<BootstrapResult> {
+	if (args.reseedWithoutBackup && !args.reseed) {
+		throw new Error("--reseed-without-backup requires --reseed");
+	}
 	const installSignalHandlers = options.installSignalHandlers ?? false;
 	const configDir = args.configDir || "config";
 	const dataDir = resolveDataDir(configDir);
@@ -251,13 +359,11 @@ export async function initBootstrap(
 	};
 
 	const dbPath = join(dataDir, "bound.db");
-	if (args.reseed) {
-		try {
-			await reseedDatabase(dbPath);
-		} catch (error) {
-			removePidFile();
-			throw error;
-		}
+	try {
+		await prepareReseed(dbPath, args);
+	} catch (error) {
+		removePidFile();
+		throw error;
 	}
 
 	// The production `runStart` path removes the lockfile on process exit.

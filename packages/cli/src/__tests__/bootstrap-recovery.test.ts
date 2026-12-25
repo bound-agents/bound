@@ -4,8 +4,8 @@
  * `runInit`-created config dir (fast — no servers, no scheduler, no MCP), then
  * asserting observable side-effects on the returned AppContext's own DB:
  *
- *   - `--reseed`: backs up an existing bound.db, warns on a pre-existing flat
- *     backup, then wipes db/-wal/-shm;
+ *   - `--reseed`: backs up committed WAL data, preserves earlier backups and
+ *     host keys, and refuses startup after an interrupted wipe;
  *   - PID lockfile: a live foreign PID throws (installSignalHandlers: false
  *     path), a stale PID is cleaned up and boot proceeds;
  *   - crash recovery: stale own-claimed running task → pending, processing
@@ -19,6 +19,7 @@
  * its DB; the PID lockfile is removed via the returned `removePidFile`.
  */
 
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -70,7 +71,10 @@ function closeBoot(result: BootResult): void {
 }
 
 /** Boot once, register cleanup of the DB + PID file, return the result. */
-async function boot(configDir: string, args: { reseed?: boolean } = {}) {
+async function boot(
+	configDir: string,
+	args: { reseed?: boolean; reseedWithoutBackup?: boolean } = {},
+) {
 	const result = await initBootstrap({ configDir, ...args }, {});
 	cleanups.push(() => closeBoot(result));
 	return result;
@@ -121,20 +125,32 @@ function seedRunningTask(ctx: AppContext, claimedBy: string): string {
 	return taskId;
 }
 
+/** Copy a quiescent writer's main file and WAL before closing it, as after a crash. */
+function writeWalFixture(dbPath: string): void {
+	const writerPath = `${dbPath}.writer`;
+	using writer = new Database(writerPath);
+	writer.run("PRAGMA journal_mode = WAL");
+	writer.run("PRAGMA wal_autocheckpoint = 0");
+	writer.run("CREATE TABLE reseed_probe (value TEXT NOT NULL)");
+	writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	writer.run("INSERT INTO reseed_probe VALUES ('committed in WAL')");
+	copyFileSync(writerPath, dbPath);
+	copyFileSync(`${writerPath}-wal`, `${dbPath}-wal`);
+	// Reading a separate copy without its WAL proves the fixture needs the WAL.
+	copyFileSync(dbPath, `${dbPath}.main-only`);
+	using checkpoint = new Database(`${dbPath}.main-only`, { create: false });
+	expect(checkpoint.query("SELECT value FROM reseed_probe").all()).toEqual([]);
+}
+
 describe("initBootstrap — --reseed database backup and wipe", () => {
-	it("backs up an existing bound.db and wipes db/wal/shm before reboot", async () => {
+	it("backs up a committed WAL row and wipes db/wal/shm before reboot", async () => {
 		const configDir = await makeConfigDir("reseed");
-		// First boot lays down data/bound.db.
 		const first = await boot(configDir);
 		const dataDir = dataDirFor(configDir);
 		const dbPath = join(dataDir, "bound.db");
-		first.appContext.db.run("PRAGMA user_version = 1234");
 		closeBoot(first);
-		expect(existsSync(dbPath)).toBe(true);
-		const original = readFileSync(dbPath);
-		writeFileSync(`${dbPath}-wal`, "stale wal");
-		writeFileSync(`${dbPath}-shm`, "stale shm");
-		expect(readFileSync(`${dbPath}-wal`, "utf-8")).toBe("stale wal");
+		writeWalFixture(dbPath);
+		expect(existsSync(`${dbPath}-wal`)).toBe(true);
 
 		// Inspect the files before SQLite can create replacement sidecars.
 		const realCreateAppContext = core.createAppContext;
@@ -151,9 +167,16 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
 			);
 			expect(backups).toHaveLength(1);
-			expect(readFileSync(join(dataDir, backups[0]!)).equals(original)).toBe(true);
+			using backup = new Database(join(dataDir, backups[0]!), { readonly: true });
+			expect(backup.query("SELECT value FROM reseed_probe").all()).toEqual([
+				{ value: "committed in WAL" },
+			]);
 			expect(second.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
-			expect(second.appContext.db.query("PRAGMA user_version").get()).toEqual({ user_version: 0 });
+			expect(
+				second.appContext.db
+					.query("SELECT name FROM sqlite_schema WHERE name = 'reseed_probe'")
+					.get(),
+			).toBeNull();
 			const keyFile = "host.ml-dsa-87.pub";
 			expect(second.keypair.siteId).toBe(first.keypair.siteId);
 			expect(existsSync(join(dataDir, keyFile))).toBe(true);
@@ -162,24 +185,21 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 		}
 	});
 
-	it("warns and proceeds when an older flat bound.db.backup already exists", async () => {
+	it("preserves both legacy and timestamped backups", async () => {
 		const configDir = await makeConfigDir("reseed-flat");
 		const first = await boot(configDir);
-		const dataDir = dataDirFor(configDir);
-		const dbPath = join(dataDir, "bound.db");
+		const dbPath = join(dataDirFor(configDir), "bound.db");
 		closeBoot(first);
-		// Pre-create the old flat backup name so the "already exists" warn branch runs.
-		copyFileSync(dbPath, `${dbPath}.backup`);
+		writeFileSync(`${dbPath}.backup`, "legacy backup");
+		writeFileSync(`${dbPath}.backup.previous`, "previous backup");
 
-		const second = await boot(configDir, { reseed: true });
-		// Boot still completes on a fresh DB despite the pre-existing flat backup.
-		expect(second.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
+		await boot(configDir, { reseed: true });
+		expect(readFileSync(`${dbPath}.backup`, "utf8")).toBe("legacy backup");
+		expect(readFileSync(`${dbPath}.backup.previous`, "utf8")).toBe("previous backup");
 	});
 
-	it("reseed with no pre-existing DB skips the backup copy and still boots", async () => {
+	it("reseed with no pre-existing DB skips the backup and still boots", async () => {
 		const configDir = await makeConfigDir("reseed-fresh");
-		// First ever boot is --reseed: the existsSync(dbPath) guard is false, so
-		// the copy branch is skipped and the unlink loop hits only not-found files.
 		const result = await boot(configDir, { reseed: true });
 		expect(result.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
 		const dataDir = dataDirFor(configDir);
@@ -201,7 +221,7 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			closeBoot(first);
 			const dataDir = dataDirFor(configDir);
 			const dbPath = join(dataDir, "bound.db");
-			const original = readFileSync(dbPath);
+			writeWalFixture(dbPath);
 			const realUnlink = fs.unlinkSync;
 			const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
 				if (path === `${dbPath}-wal`) {
@@ -219,15 +239,59 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			} finally {
 				unlink.mockRestore();
 			}
-			expect(existsSync(dbPath)).toBe(false); // No replacement database was opened.
+			expect(existsSync(`${dbPath}-wal`)).toBe(true);
+			expect(existsSync(dbPath)).toBe(true); // Never remove the main file first.
+			expect(existsSync(join(dataDir, "bound.pid"))).toBe(false);
+			await expect(boot(configDir)).rejects.toThrow(/interrupted reseed/i);
 			expect(existsSync(join(dataDir, "bound.pid"))).toBe(false);
 			const backups = await Array.fromAsync(
 				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
 			);
 			expect(backups).toHaveLength(1);
-			expect(readFileSync(join(dataDir, backups[0]!)).equals(original)).toBe(true);
+			{
+				using backup = new Database(join(dataDir, backups[0]!), { readonly: true });
+				const probe = backup.prepare("SELECT value FROM reseed_probe");
+				try {
+					expect(probe.get()).toEqual({ value: "committed in WAL" });
+				} finally {
+					probe.finalize();
+				}
+			}
+			const second = await boot(configDir, { reseed: true });
+			expect(
+				second.appContext.db
+					.query("SELECT name FROM sqlite_schema WHERE name = 'reseed_probe'")
+					.get(),
+			).toBeNull();
+			closeBoot(second);
+			await boot(configDir);
 		});
 	}
+
+	it("blocks ordinary startup after sidecars were removed but unlinking the main database failed", async () => {
+		const configDir = await makeConfigDir("reseed-main-unlinkfail");
+		const dataDir = dataDirFor(configDir);
+		const dbPath = join(dataDir, "bound.db");
+		fs.mkdirSync(dataDir, { recursive: true });
+		writeWalFixture(dbPath);
+		const realUnlink = fs.unlinkSync;
+		const unlink = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+			if (path === dbPath)
+				throw Object.assign(new Error("simulated main unlink failure"), { code: "EBUSY" });
+			realUnlink(path);
+		});
+		try {
+			await expect(boot(configDir, { reseed: true })).rejects.toThrow(
+				/simulated main unlink failure/,
+			);
+		} finally {
+			unlink.mockRestore();
+		}
+		expect(existsSync(dbPath)).toBe(true);
+		expect(existsSync(`${dbPath}-wal`)).toBe(false);
+		await expect(boot(configDir)).rejects.toThrow(/interrupted reseed/i);
+		await boot(configDir, { reseed: true });
+	});
 
 	it("retries a temporarily locked sidecar before opening the replacement DB", async () => {
 		const configDir = await makeConfigDir("reseed-unlinkretry");
@@ -250,7 +314,7 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			return realCreateAppContext(...args);
 		});
 		try {
-			const result = await boot(configDir, { reseed: true });
+			const result = await boot(configDir, { reseed: true, reseedWithoutBackup: true });
 			expect(attempts).toBe(2);
 			expect(createAppContext).toHaveBeenCalledTimes(1);
 			expect(result.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
@@ -260,29 +324,83 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 		}
 	});
 
-	it("warns and proceeds when the pre-wipe backup copy fails", async () => {
-		const configDir = await makeConfigDir("reseed-copyfail");
-		// First boot lays down a real data/bound.db so the backup branch's
-		// existsSync(dbPath) guard is true and the copy is attempted.
-		const first = await boot(configDir);
-		closeBoot(first);
+	it("refuses an ordinary start with a WAL but no main DB, even after an older interrupted wipe", async () => {
+		const configDir = await makeConfigDir("reseed-orphan");
+		const dbPath = join(dataDirFor(configDir), "bound.db");
+		fs.mkdirSync(dataDirFor(configDir), { recursive: true });
+		writeWalFixture(dbPath);
+		fs.unlinkSync(dbPath);
+		await expect(boot(configDir)).rejects.toThrow(/without.*bound\.db/i);
+		await expect(boot(configDir, { reseed: true })).rejects.toThrow(/--reseed-without-backup/);
+		expect(existsSync(dbPath)).toBe(false);
+		expect(existsSync(`${dbPath}-wal`)).toBe(true);
+		const second = await boot(configDir, { reseed: true, reseedWithoutBackup: true });
+		expect(
+			second.appContext.db
+				.query("SELECT name FROM sqlite_schema WHERE name = 'reseed_probe'")
+				.get(),
+		).toBeNull();
+	});
 
-		// A failed backup copy still allows the wipe and boot to proceed.
-		const spy = spyOn(fs, "copyFileSync").mockImplementation(() => {
-			throw new Error("simulated backup copy failure");
-		});
-		try {
-			const second = await boot(configDir, { reseed: true });
-			expect(second.appContext.db.query("SELECT 1 as one").get()).toEqual({ one: 1 });
-			// No .backup.<timestamp> was written (the copy threw before producing one).
+	for (const failure of ["disk full", "unreadable output"] as const) {
+		it(`leaves the source and no published backup after ${failure}`, async () => {
+			const configDir = await makeConfigDir("reseed-backupfail");
 			const dataDir = dataDirFor(configDir);
-			const backups = (await Array.fromAsync(
-				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
-			)) as string[];
-			expect(backups.length).toBe(0);
-		} finally {
-			spy.mockRestore();
-		}
+			const dbPath = join(dataDir, "bound.db");
+			fs.mkdirSync(dataDir, { recursive: true });
+			writeWalFixture(dbPath);
+			const original = readFileSync(dbPath);
+			const wal = readFileSync(`${dbPath}-wal`);
+			const prepare = Database.prototype.prepare;
+			const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+				this: Database,
+				sql,
+				...params
+			) {
+				const statement = prepare.call(this, sql, ...params);
+				if (sql === "VACUUM INTO ?") {
+					spyOn(statement, "run").mockImplementation((output) => {
+						writeFileSync(String(output), "incomplete backup");
+						if (failure === "disk full") {
+							throw Object.assign(new Error("simulated disk full"), { code: "ENOSPC" });
+						}
+						return { changes: 0, lastInsertRowid: 0 };
+					});
+				}
+				return statement;
+			});
+			try {
+				const error = failure === "disk full" ? /simulated disk full/ : /not a database/;
+				await expect(boot(configDir, { reseed: true })).rejects.toThrow(error);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(readFileSync(dbPath)).toEqual(original);
+			expect(readFileSync(`${dbPath}-wal`)).toEqual(wal);
+			expect(
+				fs.readdirSync(dataDir).filter((name) => /^bound\.db\.(backup|reseed)/.test(name)),
+			).toEqual([]);
+			expect(existsSync(join(dataDir, "bound.pid"))).toBe(false);
+		});
+	}
+
+	it("requires explicit consent to discard a corrupt database", async () => {
+		const configDir = await makeConfigDir("reseed-corrupt");
+		const dataDir = dataDirFor(configDir);
+		const dbPath = join(dataDir, "bound.db");
+		fs.mkdirSync(dataDir, { recursive: true });
+		writeFileSync(dbPath, "not a SQLite database");
+
+		await expect(boot(configDir, { reseedWithoutBackup: true })).rejects.toThrow(
+			/requires --reseed/,
+		);
+		await expect(boot(configDir, { reseed: true })).rejects.toThrow(/--reseed-without-backup/);
+		expect(readFileSync(dbPath, "utf8")).toBe("not a SQLite database");
+		const second = await boot(configDir, { reseed: true, reseedWithoutBackup: true });
+		expect(second.appContext.db.query("SELECT 1 AS one").get()).toEqual({ one: 1 });
+		expect(await Array.fromAsync(new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }))).toEqual(
+			[],
+		);
 	});
 });
 
