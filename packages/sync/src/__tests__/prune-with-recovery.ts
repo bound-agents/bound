@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { raiseChangeLogHlcFloor } from "@bound/core";
 import { HLC_ZERO } from "@bound/shared";
 
 const PRUNE_BATCH_SIZE = 1_000;
@@ -11,6 +12,7 @@ function recordRecoveryObligation(
 	prunedThroughHlc: string,
 ): void {
 	if (!db.inTransaction) throw new Error("Recording a recovery obligation requires a transaction");
+	raiseChangeLogHlcFloor(db, prunedThroughHlc);
 	db.run(
 		`INSERT INTO sync_recovery_obligations (peer_site_id, first_missed_hlc, pruned_through_hlc)
 		 VALUES (?, ?, ?)

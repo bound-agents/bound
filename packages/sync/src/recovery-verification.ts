@@ -8,6 +8,7 @@ import {
 	setSyncRecoveryVerificationFailure,
 } from "@bound/core";
 import type { Subprocess } from "bun";
+import { getRecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
 import {
 	BASE_VERIFICATION_MS,
 	DIGEST_VERSION,
@@ -42,6 +43,8 @@ interface VerificationOptions extends SnapshotOptions {
 	signal?: AbortSignal;
 	/** The owning daemon must abort and await the attempt before closing its DB. */
 	shutdownSignal?: AbortSignal;
+	/** Synchronous check of the original session/trust generation; required to write diagnostics. */
+	isPeerCurrent?: () => boolean;
 }
 
 type WorkerCommand = { cmd: string[]; env: Record<string, string | undefined> };
@@ -110,14 +113,28 @@ function waitForCheckpointWindow(ms: number, options: VerificationOptions): Prom
 	});
 }
 
-function updateStatus(path: string, peerSiteId: string | undefined, reason: StoredFailure | null) {
-	if (peerSiteId === undefined) return;
+function diagnosticWriter(path: string, options: VerificationOptions) {
+	const { peerSiteId, isPeerCurrent } = options;
+	if (peerSiteId === undefined || !isPeerCurrent?.()) return;
 	try {
-		using db = new Database(path, { readwrite: true });
-		db.exec("PRAGMA busy_timeout = 0");
-		setSyncRecoveryVerificationFailure(db, peerSiteId, reason);
+		using reader = new Database(path, { readonly: true });
+		const expected = getRecoveryObligation(reader, peerSiteId);
+		if (!expected) return;
+		return (reason: StoredFailure | null) => {
+			try {
+				using db = new Database(path, { readwrite: true });
+				db.exec("PRAGMA busy_timeout = 0");
+				db.transaction(() => {
+					if (isPeerCurrent() && sameRecoveryGap(getRecoveryObligation(db, peerSiteId), expected)) {
+						setSyncRecoveryVerificationFailure(db, peerSiteId, reason);
+					}
+				}).immediate();
+			} catch {
+				// An unavailable diagnostic store must not replace the result.
+			}
+		};
 	} catch {
-		// An unavailable diagnostic store must not replace the result.
+		// Diagnosing the attempt is best effort, including its initial gap read.
 	}
 }
 
@@ -153,7 +170,9 @@ export async function verifyRecoveryState(
 		throw new RecoveryVerificationError("busy", "Recovery verification already running");
 	active.add(key);
 	let ranWorker = false;
+	let updateStatus: ReturnType<typeof diagnosticWriter>;
 	try {
+		updateStatus = diagnosticWriter(filename, options);
 		const aborted = cancellation(options);
 		if (aborted) throw aborted;
 		const remaining = (released.get(key) ?? 0) - performance.now();
@@ -172,7 +191,7 @@ export async function verifyRecoveryState(
 		checkBudget(options.rangeBytes, RECOVERY_PAGE_BYTES, "range byte budget");
 		ranWorker = true;
 		const proof = await runWorker(filename, options, command ?? workerCommand());
-		updateStatus(filename, options.peerSiteId, null);
+		updateStatus?.(null);
 		return proof;
 	} catch (err) {
 		if (
@@ -182,9 +201,7 @@ export async function verifyRecoveryState(
 			err.code !== "busy"
 		) {
 			const code = err.code;
-			updateStatus(
-				filename,
-				options.peerSiteId,
+			updateStatus?.(
 				code === "worker-crashed" || code === "malformed-reply" ? "read-failed" : code,
 			);
 		}
@@ -213,8 +230,9 @@ function isProof(data: unknown, peer: string | undefined): data is RecoveryVerif
 		!record(data.history)
 	)
 		return false;
-	const { latestRetainedHlc, gap } = data.history;
+	const { latestRetainedHlc, hlcFloor, gap } = data.history;
 	if (latestRetainedHlc !== null && typeof latestRetainedHlc !== "string") return false;
+	if (hlcFloor !== null && typeof hlcFloor !== "string") return false;
 	return (
 		gap === null ||
 		(peer !== undefined &&

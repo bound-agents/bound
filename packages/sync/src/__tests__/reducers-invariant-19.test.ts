@@ -15,6 +15,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { ChangeLogEntry, Logger } from "@bound/shared";
 import { applyAppendOnlyReducer, applySnapshotRows, replayEvents } from "../reducers.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 interface CapturedWarning {
 	msg: string;
@@ -68,6 +69,7 @@ describe("reducers — invariant #19 (role='system' forbidden in messages)", () 
 
 	beforeEach(() => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		// Minimal schema — just enough for the reducers to run. No semantic_memory,
 		// hosts, memory_edges etc. so setup is tiny and fast.
 		db.run(`

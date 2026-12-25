@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type ChangeLogEntry, TypedEventEmitter } from "@bound/shared";
 import { applyAppendOnlyReducer, applyEvent, applyLWWReducer, replayEvents } from "../reducers.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 describe("reducers", () => {
 	let db: Database;
@@ -11,6 +12,7 @@ describe("reducers", () => {
 		testDbPath = ":memory:";
 
 		db = new Database(testDbPath);
+		addRecoveryFixtureSchema(db);
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
 
@@ -1179,6 +1181,7 @@ describe("reducer skipped-apply diagnostics", () => {
 	beforeEach(() => {
 		warnings.length = 0;
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`CREATE TABLE semantic_memory (
 			id TEXT PRIMARY KEY, key TEXT NOT NULL, value TEXT NOT NULL, source TEXT NOT NULL,
 			created_at TEXT NOT NULL, modified_at TEXT NOT NULL, last_accessed_at TEXT NOT NULL,

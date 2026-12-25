@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	generateHlc,
+	HLC_ZERO,
 	mergeHlc,
 	type SyncedTableName,
 	type SyncedTableRowMap,
@@ -97,6 +98,28 @@ export function validateColumnName(name: string): void {
 	}
 }
 
+// A host-local key, never a row in the outbox or a snapshot. Do not cache its
+// value: another connection can advance it while this connection stays open.
+const RECOVERY_HLC_FLOOR = "recovery_hlc_floor";
+
+export function getChangeLogHlcFloor(db: Database): string | null {
+	return (
+		db
+			.query<{ value: string }, [string]>("SELECT value FROM host_meta WHERE key = ?")
+			.get(RECOVERY_HLC_FLOOR)?.value ?? null
+	);
+}
+
+/** Call in the same transaction that creates or widens a pruned gap. Never lower it. */
+export function raiseChangeLogHlcFloor(db: Database, through: string): void {
+	if (!db.inTransaction) throw new Error("Recovery HLC floor requires a write transaction");
+	db.run(
+		`INSERT INTO host_meta (key, value) VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = max(host_meta.value, excluded.value)`,
+		[RECOVERY_HLC_FLOOR, through],
+	);
+}
+
 export function createChangeLogEntry(
 	db: Database,
 	tableName: SyncedTableName,
@@ -107,27 +130,26 @@ export function createChangeLogEntry(
 ): string {
 	const now = new Date().toISOString();
 	const rowDataJson = JSON.stringify(rowData);
-
-	// Get last HLC for monotonicity
-	const lastRow = db.query("SELECT hlc FROM change_log ORDER BY hlc DESC LIMIT 1").get() as {
-		hlc: string;
-	} | null;
-
-	let hlc: string;
-	if (remoteHlc) {
-		hlc = mergeHlc(lastRow?.hlc ?? "0000-00-00T00:00:00.000Z_0000_0000", remoteHlc, siteId);
-	} else {
-		hlc = generateHlc(now, lastRow?.hlc ?? null, siteId);
-	}
-
-	db.run(
-		`INSERT INTO change_log (hlc, table_name, row_id, site_id, timestamp, row_data)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		[hlc, tableName, rowId, siteId, now, rowDataJson],
-	);
-
-	// Return HLC for caller to emit event after transaction commits
-	return hlc;
+	const append = () => {
+		const tip = db
+			.query<{ hlc: string }, []>("SELECT hlc FROM change_log ORDER BY hlc DESC LIMIT 1")
+			.get()?.hlc;
+		// Both reads and the insert must share the writer's transaction. A stale
+		// SQLite read view cannot be upgraded after another writer raises the floor.
+		const floor = getChangeLogHlcFloor(db);
+		const lastHlc = tip && (!floor || tip > floor) ? tip : floor;
+		const hlc = remoteHlc
+			? mergeHlc(lastHlc ?? HLC_ZERO, remoteHlc, siteId)
+			: generateHlc(now, lastHlc, siteId);
+		if (floor && hlc <= floor) throw new Error("Changelog HLC did not advance past recovery floor");
+		db.run(
+			`INSERT INTO change_log (hlc, table_name, row_id, site_id, timestamp, row_data)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			[hlc, tableName, rowId, siteId, now, rowDataJson],
+		);
+		return hlc;
+	};
+	return db.inTransaction ? append() : db.transaction(append).immediate();
 }
 
 export function withChangeLog<T>(

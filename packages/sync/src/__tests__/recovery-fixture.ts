@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 
-/** Add the local recovery table to fixtures that create a subset of the schema. */
+/** Add local recovery metadata to fixtures that create a subset of the schema. */
 export function addRecoveryFixtureSchema(db: Database): void {
+	db.run("CREATE TABLE IF NOT EXISTS host_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT");
 	db.run(`CREATE TABLE IF NOT EXISTS sync_recovery_obligations (
 		peer_site_id TEXT PRIMARY KEY,
 		first_missed_hlc TEXT NOT NULL,

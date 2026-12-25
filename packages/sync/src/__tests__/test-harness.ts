@@ -289,11 +289,6 @@ const FULL_SCHEMA = `
 		deleted INTEGER NOT NULL DEFAULT 0
 	);
 
-	CREATE TABLE host_meta (
-		key TEXT PRIMARY KEY,
-		value TEXT NOT NULL
-	);
-
 	CREATE TABLE advisories (
 		id TEXT PRIMARY KEY,
 		type TEXT NOT NULL,

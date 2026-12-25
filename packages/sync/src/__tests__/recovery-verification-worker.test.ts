@@ -15,7 +15,7 @@ test("worker reports the pinned snapshot budget and returns the proof after clos
 		kind: "proof",
 		proof: {
 			digest: expect.stringMatching(/^recovery-v2:[0-9a-f]{64}$/),
-			history: { latestRetainedHlc: null, gap: null },
+			history: { latestRetainedHlc: null, hlcFloor: null, gap: null },
 		},
 	});
 	expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toEqual({
@@ -47,7 +47,7 @@ test("worker replaces oversized UTF-8 history with a fixed failure before sendin
 			kind: "proof",
 			proof: {
 				digest: `recovery-v2:${"0".repeat(64)}`,
-				history: { latestRetainedHlc: "界".repeat(1500), gap: null },
+				history: { latestRetainedHlc: "界".repeat(1500), hlcFloor: null, gap: null },
 			},
 		}),
 	).toBe('{"kind":"read-failed"}');

@@ -12,3 +12,13 @@ export function getRecoveryObligation(db: Database, peerSiteId: string): Recover
 		)
 		.get(peerSiteId);
 }
+
+export function sameRecoveryGap(
+	left: RecoveryObligation | null,
+	right: RecoveryObligation,
+): boolean {
+	return (
+		left?.first_missed_hlc === right.first_missed_hlc &&
+		left.pruned_through_hlc === right.pruned_through_hlc
+	);
+}

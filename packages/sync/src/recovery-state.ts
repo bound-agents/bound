@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import {
 	CONSISTENCY_TABLES,
+	getChangeLogHlcFloor,
 	prepareRecoveryTable,
 	RECOVERY_PAGE_BYTES,
 	RECOVERY_PAGE_LIMIT,
@@ -151,6 +152,7 @@ export interface RecoveryVerification {
 	digest: string;
 	history: {
 		latestRetainedHlc: string | null;
+		hlcFloor: string | null;
 		gap: ({ peerSiteId: string } & NonNullable<ReturnType<typeof getRecoveryObligation>>) | null;
 	};
 }
@@ -195,6 +197,7 @@ export function verifyRecoverySnapshot(
 	const peerSiteId = options.peerSiteId;
 	const obligation = peerSiteId === undefined ? null : getRecoveryObligation(db, peerSiteId);
 	const gap = obligation && peerSiteId !== undefined ? { peerSiteId, ...obligation } : null;
+	const hlcFloor = getChangeLogHlcFloor(db);
 	const hasher = new CryptoHasher("sha256");
 	hasher.update(`${DIGEST_VERSION}\n`);
 	for (const table of CONSISTENCY_TABLES) {
@@ -233,7 +236,7 @@ export function verifyRecoverySnapshot(
 	// Disposing the private connection releases the read transaction on every exit.
 	return {
 		digest: `${DIGEST_VERSION}:${hasher.digest("hex")}`,
-		history: { latestRetainedHlc, gap },
+		history: { latestRetainedHlc, hlcFloor, gap },
 	};
 }
 
