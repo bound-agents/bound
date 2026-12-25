@@ -1,9 +1,7 @@
 import { expect, type Page, test } from "@playwright/test";
 import { DOCUMENT_VIEWER_HTML } from "../packages/agent/src/builtin-mcp/document-viewer-html";
 
-// Skip E2E tests if SKIP_E2E env var is set (consistent with other e2e tests)
-const skipE2E = process.env.SKIP_E2E === "1";
-test.describe.configure({ mode: skipE2E ? "skip" : "default" });
+test.skip(process.env.SKIP_E2E === "1", "SKIP_E2E is set");
 
 /**
  * Browser test for the built-in document viewer MCP App (#553). The page plays
@@ -390,8 +388,11 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		const panels = page.locator(".mcp-app");
 		await expect(panels).toHaveCount(1, { timeout: 15_000 });
 		await expect(panels.first().locator(".kicker")).toHaveText("App · bound-documents");
-		const app = page.frameLocator("iframe.app-frame");
-		const frame = await page.locator("iframe.app-frame").elementHandle();
+		const iframe = panels.locator("iframe.app-frame");
+		const frameName = await iframe.evaluate((element: HTMLIFrameElement) => element.name);
+		expect(frameName).toMatch(/^bound-mcp-app-[0-9a-f]{32}$/);
+		const app = iframe.contentFrame();
+		const frame = await iframe.elementHandle();
 		const child = await frame?.contentFrame();
 		const frameUrl = new URL("/mcp-app-frame", page.url()).href;
 		await expect.poll(() => child?.url(), { timeout: 15_000 }).toBe(frameUrl);
@@ -418,11 +419,12 @@ test.describe("Document viewer in the web UI (#586)", () => {
 		await expect(app.locator("#L700")).toHaveCount(0);
 		await expect(app.locator("#meta")).toContainText("focus 100–100");
 		await expect(panels).toHaveCount(1);
-		await expect(page.locator("iframe.app-frame")).toHaveCount(1);
+		await expect(iframe).toHaveCount(1);
+		await expect(iframe).toHaveAttribute("name", frameName);
 		// Retargeted in place: the viewer HTML was read once and the app re-paged.
 		expect(log.resourceReads).toBe(1);
 		expect(log.toolCalls).toEqual(["read_document_page", "read_document_page"]);
-		const currentFrame = await page.locator("iframe.app-frame").elementHandle();
+		const currentFrame = await iframe.elementHandle();
 		expect(await currentFrame?.contentFrame()).toBe(child);
 		expect(child?.url()).toBe(frameUrl);
 		expect(popups).toEqual([]);

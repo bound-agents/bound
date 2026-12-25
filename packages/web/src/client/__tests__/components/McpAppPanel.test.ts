@@ -127,6 +127,22 @@ afterEach(() => {
 });
 
 describe("McpAppPanel", () => {
+	it("gives each frame a fresh name even for the same tool call", async () => {
+		const instance = makeInstance();
+		const first = await mountPanel(instance);
+		const second = await mountPanel(instance);
+		try {
+			const firstName = first.target.querySelector("iframe")?.name;
+			const secondName = second.target.querySelector("iframe")?.name;
+			expect(firstName).toMatch(/^bound-mcp-app-[0-9a-f]{32}$/);
+			expect(secondName).toMatch(/^bound-mcp-app-[0-9a-f]{32}$/);
+			expect(secondName).not.toBe(firstName);
+		} finally {
+			second.unmount();
+			first.unmount();
+		}
+	});
+
 	it("renders the server kicker and reaches ready after a successful mount", async () => {
 		const { target, unmount } = await mountPanel(makeInstance());
 		await dom.settle();
@@ -262,6 +278,9 @@ describe("McpAppPanel", () => {
 			// Still offscreen: no resource read yet.
 			expect(reads).toBe(0);
 			expect(target.textContent).toContain("Loading…");
+			const frame = target.querySelector("iframe");
+			const frameName = frame?.name;
+			expect(frameName).toMatch(/^bound-mcp-app-[0-9a-f]{32}$/);
 
 			const observer = FakeIntersectionObserver.instances[startCount];
 			expect(observer).toBeDefined();
@@ -270,6 +289,8 @@ describe("McpAppPanel", () => {
 			expect(reads).toBe(1);
 			expect(observer?.disconnected).toBe(true);
 			expect(target.textContent).not.toContain("Loading…");
+			expect(target.querySelector("iframe")).toBe(frame);
+			expect(frame?.name).toBe(frameName);
 			unmount();
 		} finally {
 			FakeIntersectionObserver.autoIntersect = true;
