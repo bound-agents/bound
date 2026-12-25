@@ -170,6 +170,10 @@ Install local builds with `just install`, which runs `bun run build` and atomica
 
 `createLogger()` (`packages/shared/src/logger.ts`) synchronously creates `logs/bound.log` under `process.cwd()` on first call unless `LOG_LEVEL=silent`. Never call `createLogger()` at module top level in a library package (`@bound/llm`, `@bound/core`, `@bound/shared`, …), or any consumer importing that package (such as `boundless`, which uses `~/.bound/less/logs/`) will drop an empty `logs/bound.log` into the user's working directory. Use a lazy `getLogger()` getter instead (`packages/llm/src/__tests__/import-side-effect.test.ts` guards `@bound/llm`).
 
+### Legacy `turns` digest setup follows the metrics migration
+
+Startup runs `applySchema` before `applyMetricsSchema`. A legacy `turns` table may lack `modified_at`, so its digest indexes and triggers are installed only after `applyMetricsSchema` adds that column.
+
 ### SQLite datetime vs ISO 8601
 
 SQLite `datetime('now', ...)` formats timestamps with a space (`2026-03-28 22:23:33`), whereas JavaScript `toISOString()` uses `T` (`2026-03-28T22:23:33.091Z`). Because ASCII `'T'` sorts greater than `' '`, lexicographical SQL comparisons between the two formats misorder timestamps. Always compute ISO 8601 cutoffs in JavaScript (`new Date(Date.now() - ms).toISOString()`) and bind them as query parameters.

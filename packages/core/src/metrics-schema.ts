@@ -172,8 +172,6 @@ export function applyMetricsSchema(db: Database): void {
 		ON turns(id, modified_at)
 	`);
 
-	installRowHashInvalidationTriggers(db);
-
 	// #615: usage and cost of Responses-API calls (`POST /v1/responses`, over
 	// HTTP or from inside BMS at http://bound). Kept apart from `turns` so API
 	// traffic never feeds thread cost, daily budgets, or context-debug panels.
@@ -203,8 +201,6 @@ export function applyMetricsSchema(db: Database): void {
 	db.run("CREATE INDEX IF NOT EXISTS idx_api_usage_created_at ON api_usage(created_at)");
 	db.run("CREATE INDEX IF NOT EXISTS idx_api_usage_consistency ON api_usage(id, modified_at)");
 
-	installRowHashInvalidationTriggers(db);
-
 	// Performance index for turns by created_at. The scheduler's daily-budget
 	// check (shouldSkipDueToBudget) sums cost_usd over a single calendar day and
 	// runs per autonomous task on scheduler ticks. idx_turns_thread leads with
@@ -215,6 +211,9 @@ export function applyMetricsSchema(db: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_turns_created_at
 		ON turns(created_at)
 	`);
+
+	// Install once, after both metrics tables have their final columns.
+	installRowHashInvalidationTriggers(db);
 }
 
 function migrateTurnsIntToText(

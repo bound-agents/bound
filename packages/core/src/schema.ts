@@ -420,7 +420,11 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 		validateColumnName(table);
 		const pk = getPkColumn(table);
 		validateColumnName(pk);
-		discardCachesOnColumnSetChange(db, table);
+		const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+		// A legacy turns table can predate modified_at (#871). Leave its digest
+		// objects to applyMetricsSchema, which migrates the table and reruns this installer.
+		if (table === "turns" && !columns.some((column) => column.name === "modified_at")) continue;
+		discardCachesOnColumnSetChange(db, table, columns);
 		for (const [operation, references] of [
 			["insert", ["NEW"]],
 			["update", ["NEW", "OLD"]],
@@ -489,8 +493,12 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 	}
 }
 
-function discardCachesOnColumnSetChange(db: Database, table: string): void {
-	const columns = (db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
+function discardCachesOnColumnSetChange(
+	db: Database,
+	table: string,
+	tableInfo: Array<{ name: string }>,
+): void {
+	const columns = tableInfo
 		.map((column) => column.name)
 		.sort()
 		.join(",");
