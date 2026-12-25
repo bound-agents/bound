@@ -460,6 +460,73 @@ describe("approval card on small terminals (#839)", () => {
 	}, 20_000);
 });
 
+describe("approval fallback on very small terminals (#868)", () => {
+	for (const [rows, columns, resizeMessage, refuseKey] of [
+		[6, 14, "Enlarge", "n"],
+		[6, 12, "Enlarge", "\u001B"],
+		[6, 20, "Enlarge the terminal", "\u001B"],
+	] as const) {
+		it(`keeps the resize message and refusal hint visible at ${rows}x${columns}`, async () => {
+			const approvals = new ApprovalQueue();
+			const t = mountApp(rows, columns, { approvals });
+			const answer = ask(approvals, "write_file", { a: 1 }, "fsserver");
+			const s = await waitForScreen(
+				t.screen,
+				(x) => x.includes(resizeMessage) && x.includes("refuse"),
+			);
+			expect(s).toContain(resizeMessage);
+			expect(s).toMatch(/n\s*\/\s*Esc:\s*refuse/);
+			expect(s).not.toContain("Ctrl+Y");
+			await tick(700);
+			t.stdin.write(CTRL_Y);
+			await tick(100);
+			expect(approvals.current()).not.toBeNull();
+			t.stdin.write(refuseKey);
+			expect(await answer).toBe(false);
+		}, 10_000);
+	}
+
+	it("blocks same-tick approval when shrinking to 6x14 and waits again at 24x80", async () => {
+		const approvals = new ApprovalQueue();
+		const t = mountApp(24, 80, { approvals });
+		await waitForScreen(t.screen, (s) => s.includes("/help"));
+		const answer = ask(approvals);
+		const armed = await waitForScreen(t.screen, (s) => s.includes(ARMED));
+		expect(armed).toContain(ARMED);
+
+		t.resize(6, 14);
+		t.stdin.write(CTRL_Y);
+		const fallback = await waitForScreen(t.screen, (s) => s.includes("Enlarge"));
+		expect(fallback).toContain("Enlarge");
+		expect(fallback).not.toContain("Ctrl+Y");
+		expect(approvals.current()).not.toBeNull();
+
+		t.resize(24, 80);
+		const waiting = await waitForScreen(t.screen, (s) => s.includes("Wait for typing to stop"));
+		expect(waiting).toContain("Wait for typing to stop");
+		expect(waiting).not.toContain(ARMED);
+		t.stdin.write(CTRL_Y);
+		await tick(20);
+		expect(approvals.current()).not.toBeNull();
+
+		const rearmed = await waitForScreen(t.screen, (s) => s.includes(ARMED));
+		expect(rearmed).toContain(ARMED);
+		t.stdin.write(CTRL_Y);
+		expect(await answer).toBe(true);
+	}, 20_000);
+
+	it("prioritizes the refusal hint when only one prompt row fits at 4x14", async () => {
+		const approvals = new ApprovalQueue();
+		const t = mountApp(4, 14, { approvals });
+		const answer = ask(approvals);
+		const s = await waitForScreen(t.screen, (x) => x.includes("refuse"));
+		expect(s).toMatch(/n\s*\/\s*Esc:\s*refuse/);
+		expect(s).not.toContain("Enlarge");
+		t.stdin.write("n");
+		expect(await answer).toBe(false);
+	}, 10_000);
+});
+
 describe("elicitation card on the visible screen", () => {
 	it("shows the prompt and its controls at 24 rows", async () => {
 		const elicitations = new ElicitationQueue();

@@ -31,9 +31,10 @@ const APPROVAL_MIN_WIDTH = 8;
  * has arrived for {@link APPROVAL_ARM_QUIET_MS}. Any other key, or a burst
  * (paste), disarms it and restarts the wait, so held keys, key repeat and
  * typing that was in progress when the card appeared never answer it. Each
- * queued card mounts fresh and waits again. `n` / Esc refuse, under the same
- * arming rule. Arrow and page keys scroll the arguments at any time. While
- * `isActive` is false (another view is open) the card takes no keys.
+ * queued card mounts fresh and waits again. `n` / Esc refuse under the same
+ * arming rule, except in the too-small fallback, where they refuse immediately.
+ * Arrow and page keys scroll the arguments at any time. While `isActive` is
+ * false (another view is open) the card takes no keys.
  */
 export function ApprovalPrompt({
 	queue,
@@ -152,6 +153,46 @@ function cutHeaderLines(serverName: string, toolName: string, width: number): st
 const padTo = (lines: string[], rows: number) =>
 	lines.length >= rows ? lines : [...lines, ...Array<string>(rows - lines.length).fill("")];
 
+const ENLARGE_TERMINAL = "Enlarge the terminal";
+const REFUSE_HINT = "n / Esc: refuse";
+const RETURN_TO_CHAT = "Return to the chat view to answer this approval.";
+
+/** Fit the fallback itself inside the row budget, giving refusal keys priority. */
+function approvalFallback(columns: number, limit: number, isActive: boolean) {
+	const message = isActive ? `${ENLARGE_TERMINAL} to approve` : RETURN_TO_CHAT;
+	const innerWidth = columns - 4;
+	if (innerWidth >= Bun.stringWidth(REFUSE_HINT)) {
+		const lines = wrapApprovalLines(isActive ? `${message}\n${REFUSE_HINT}` : message, innerWidth);
+		if (lines.length + 2 <= limit) return { bordered: true, lines };
+	}
+
+	if (!isActive) {
+		return { bordered: false, lines: wrapApprovalLines(message, columns).slice(0, limit) };
+	}
+
+	const fits = (lines: string[]) =>
+		lines.length <= limit && lines.every((line) => Bun.stringWidth(line) <= columns);
+	const hints = [
+		[REFUSE_HINT],
+		["n/Esc: refuse"],
+		["n / Esc:", "refuse"],
+		["n/Esc", "refuse"],
+		["n/Esc"],
+		["Esc"],
+		["n"],
+	];
+	const hint = hints.find(fits) ?? [];
+	const lines = [
+		[message, ...hint],
+		[ENLARGE_TERMINAL, ...hint],
+		["Enlarge", "terminal", ...hint],
+		["Enlarge", ...hint],
+	];
+	// With one row, keep both messages only if they fit side by side.
+	if (hint.length === 1) lines.push([`Enlarge · ${hint[0]}`]);
+	return { bordered: false, lines: lines.find(fits) ?? hint };
+}
+
 function ApprovalCard({
 	queue,
 	approval,
@@ -266,27 +307,14 @@ function ApprovalCard({
 	const noticeLines = truncated
 		? padTo(wrapApprovalLines(notice(top + 1, top + shown.length, lines.length), width), noticeRows)
 		: [];
-	const smallLines = wrapApprovalLines(
-		isActive
-			? "Enlarge the terminal to approve\nn / Esc: refuse"
-			: "Return to the chat view to answer this approval.",
-		width,
-	);
-	const expectedHeight = tooSmall
-		? 2 + smallLines.length
-		: 2 +
-			header.length +
-			requester.length +
-			shown.length +
-			noticeLines.length +
-			controlLines.length;
-	// Drawn at its measured size: Ink has laid the card out at the height this
+	const expectedHeight = fixedRows + shown.length + noticeLines.length;
+	// Drawn at its final size: Ink has laid the card out at the height this
 	// render computed, and the layout around it has made room for all of it.
 	const ready =
 		!tooSmall &&
 		metrics.hasMeasured &&
 		metrics.height === expectedHeight &&
-		(drawnRows === undefined || drawnRows >= metrics.height);
+		(drawnRows === undefined || drawnRows >= expectedHeight);
 	readyRef.current = ready;
 
 	const disarm = useCallback(() => {
@@ -307,17 +335,15 @@ function ApprovalCard({
 		}, armDelayMs);
 	}, [disarm, armDelayMs, liveSize]);
 
-	// Effects run after the card commits. The wait restarts whenever the card's
-	// width, height limit or measured height changes, and starts only once the
-	// card is drawn at its measured size. Re-renders that change none of these
-	// (spinner ticks, streaming chat output) leave a running wait alone.
-	const measuredHeight = metrics.height;
-	// biome-ignore lint/correctness/useExhaustiveDependencies: width, limit and measuredHeight are restart triggers, not values read here
+	// Track the intended geometry. If the measured height changes while ready
+	// stays true, it must match a new expectedHeight; otherwise ready changes.
+	// Unrelated re-renders (spinner ticks, streaming chat) leave the wait alone.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: width, limit and expectedHeight are geometry restart triggers
 	useEffect(() => {
 		if (isActive && ready) restartWait();
 		else disarm();
 		return disarm;
-	}, [isActive, ready, width, limit, measuredHeight, restartWait, disarm]);
+	}, [isActive, ready, width, limit, expectedHeight, restartWait, disarm]);
 
 	useInput(
 		(input, key) => {
@@ -342,7 +368,7 @@ function ApprovalCard({
 			const single = Array.from(input).length <= 1;
 			// A resize that has not been redrawn yet leaves the card at a size the
 			// operator has not seen: the live terminal size must still match.
-			const live = armedRef.current !== null && armedRef.current === liveSize();
+			const live = readyRef.current && armedRef.current !== null && armedRef.current === liveSize();
 			if (!live || !single) {
 				restartWait();
 				return;
@@ -361,18 +387,18 @@ function ApprovalCard({
 	);
 
 	if (tooSmall) {
+		const { bordered, lines: smallLines } = approvalFallback(columns ?? 80, limit, isActive);
 		return (
 			<Box
-				ref={cardRef}
 				flexDirection="column"
-				borderStyle="round"
-				borderColor={tokens.modalBorder}
-				paddingX={1}
+				borderStyle={bordered ? "round" : undefined}
+				borderColor={bordered ? tokens.modalBorder : undefined}
+				paddingX={bordered ? 1 : 0}
 				flexShrink={0}
 			>
 				{smallLines.map((line, i) => (
 					// biome-ignore lint/suspicious/noArrayIndexKey: lines are positional
-					<Text key={`s${i}`} color={tokens.warningNotice} wrap="truncate-end">
+					<Text key={i} color={tokens.warningNotice} wrap="truncate-end">
 						{line}
 					</Text>
 				))}
