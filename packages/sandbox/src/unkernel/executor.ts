@@ -90,6 +90,11 @@ import {
 	validateUnkernelDistroSpec,
 } from "./distro";
 import {
+	GUEST_LAYER_STAGING_MOUNT,
+	type GuestLayerSync,
+	type GuestLayerVm,
+} from "./guest-layer/sync";
+import {
 	type HostAllowlistRelay,
 	type HostRelayBlockReason,
 	type HostRelayInternalRoute,
@@ -110,6 +115,13 @@ import {
 	type TreeManifest,
 	writeGuestTreeBack,
 } from "./workspace-bridge";
+
+/** Longest a stopping VM waits for its guest layer capture (#817); a cut-short capture reruns at the next stop. */
+const GUEST_LAYER_CAPTURE_WAIT_MS = 120_000;
+/** First bound on applying a layer before a command (debian's 23 MB layer took 37 s). */
+const GUEST_LAYER_APPLY_WAIT_MS = 120_000;
+/** The bound grows fourfold after each expiry, up to this. */
+const GUEST_LAYER_APPLY_WAIT_MAX_MS = 30 * 60_000;
 
 /** ClusterFs subtrees mounted into the guest and kept in sync with it. */
 const UNKERNEL_SYNCED_ROOTS = ["/home/user", "/tmp"] as const;
@@ -321,6 +333,19 @@ export interface UnkernelExecutorOptions {
 	guestSetup?: () => UnkernelGuestSetup | null;
 	/** Independent setup watchdog in milliseconds (default 600,000). */
 	guestSetupTimeoutMs?: number;
+	/**
+	 * Guest root layer replication (#817) for named-distro boots with a data
+	 * disk: the staging directory is mounted at `/run/bound/layer`, a layer the
+	 * cluster published is applied before a command, and the layer is captured
+	 * and published when the VM stops.
+	 */
+	guestLayer?: {
+		sync: GuestLayerSync;
+		stagingDir: string;
+		captureWaitMs?: number;
+		/** First bound on taking in a layer before a command; grows after each expiry. */
+		applyWaitMs?: number;
+	};
 	/**
 	 * Called for each guest connect the network relay refuses, with the name or
 	 * address the guest asked for, the port, and why. A refused cloud metadata
@@ -722,6 +747,8 @@ interface WarmVm {
 	stopping: boolean;
 	/** The guest setup key this VM last ran ({@link UnkernelExecutorOptions.guestSetup}). */
 	setupKey: string | null;
+	/** Guest layer handle of this VM, when replication applies to it (#817). */
+	layer: GuestLayerVm | null;
 }
 
 function stopQuietly(vm: KernelHandle): void {
@@ -775,6 +802,8 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	/** The agent-loop store of the exec() running now, handed to bridged commands. */
 	let activeLoopStore: ReturnType<typeof loopContextStorage.getStore>;
 	const bridgeOptions = { ...commandLimits, loopContext: () => activeLoopStore };
+	const applyWaitBaseMs = options.guestLayer?.applyWaitMs ?? GUEST_LAYER_APPLY_WAIT_MS;
+	let layerApplyWaitMs = applyWaitBaseMs;
 
 	/** Every registered host command; each boot links this set, warm VMs get deltas. */
 	const registered = new Map<string, HostCommand>();
@@ -930,31 +959,47 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		clearIdleTimer();
 		w.stopping = true;
 		if (!w.dead) {
+			// Capture the guest root layer before the stop, within a bound: a capture
+			// cut short leaves the disk stamp alone, so the next stop captures again.
+			const layer = options.guestLayer;
+			if (layer && w.layer) {
+				const wait = delay(layer.captureWaitMs ?? GUEST_LAYER_CAPTURE_WAIT_MS, null);
+				await Promise.race([
+					layer.sync.onStop(w.layer).catch(() => null),
+					w.died.then(() => null),
+					wait.promise,
+				]);
+				wait.cancel();
+			}
 			// Flush the guest's page cache to the data disk before the worker is
 			// killed; a guest that cannot sync in time is stopped anyway.
-			if (w.dataDisk) {
-				const sync = (w.vm as unknown as { sync?: () => Promise<unknown> }).sync;
-				if (typeof sync === "function") {
-					const wait = delay(DATA_DISK_SYNC_WAIT_MS, null);
-					await Promise.race([
-						Promise.resolve()
-							.then(() => sync.call(w.vm))
-							.catch(() => null),
-						wait.promise,
-					]);
-					wait.cancel();
-				}
-			}
+			await flushDataDisk(w);
 			// stop() terminates the kernel's worker thread, which reclaims a
 			// guest that never yields (pithings/unkernel#6).
 			stopQuietly(w.vm);
 			const settle = delay(TEARDOWN_WAIT_MS, null);
 			await Promise.race([w.vm.exited.catch(() => null), settle.promise]);
 			settle.cancel();
+			if (w.layer) options.guestLayer?.sync.afterStop(w.layer);
 		}
 		w.relay?.close();
 		for (const mount of w.mounts) mount.unsubscribe();
 		await flushGuestChanges(w);
+	}
+
+	/** Flush the guest's page cache to its data disk, bounded; a guest that cannot sync in time is stopped anyway. */
+	async function flushDataDisk(w: { vm: unknown; dataDisk?: unknown }): Promise<void> {
+		if (!w.dataDisk) return;
+		const sync = (w.vm as { sync?: () => Promise<unknown> }).sync;
+		if (typeof sync !== "function") return;
+		const wait = delay(DATA_DISK_SYNC_WAIT_MS, null);
+		await Promise.race([
+			Promise.resolve()
+				.then(() => sync.call(w.vm))
+				.catch(() => null),
+			wait.promise,
+		]);
+		wait.cancel();
 	}
 
 	async function stageMounts(uk: UnkernelModule): Promise<WarmMount[]> {
@@ -991,6 +1036,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			dead: false,
 			stopping: false,
 			setupKey: null,
+			layer: null,
 		};
 		w.died = new Promise<Outcome>((resolve) => {
 			const onExit = (reason: string): void => {
@@ -1044,6 +1090,16 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 					makeError: (code, message) => new uk.FsError(code, message),
 				}),
 				readOnly: true,
+			};
+		}
+		// #817: the guest layer staging directory, for named-distro boots with a disk.
+		const layerDistro =
+			options.guestLayer && distro?.kind === "named" && distro.name && dataDisk
+				? distro.name
+				: null;
+		if (layerDistro && options.guestLayer) {
+			mountOption[GUEST_LAYER_STAGING_MOUNT] = {
+				fs: (uk as unknown as typeof import("unkernel/node")).nodeFs(options.guestLayer.stagingDir),
 			};
 		}
 		const bootCommands = new Map(registered);
@@ -1118,6 +1174,33 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			return { kind: "aborted" };
 		}
 		warm = adopt(booted.handle, mounts, distro, bootDisk, bootNetwork, relay);
+		if (layerDistro && bootDisk) {
+			const vm = booted.handle;
+			warm.layer = {
+				distro: layerDistro,
+				dataDiskPath: bootDisk.path,
+				run: async (argv) => {
+					// A stopped VM ends the step, so a hung guest cannot hold the store lock.
+					const stopped = Promise.resolve(vm.exited).then(() => {
+						throw new Error("the VM stopped during the guest root layer step");
+					});
+					const r = await Promise.race([
+						vm.exec(argv[0] as string, argv.slice(1), {
+							cwd: "/",
+							env: { PATH: UNKERNEL_GUEST_PATH },
+							maxBuffer: maxOutputBytes,
+							user: "root",
+						}),
+						stopped,
+					]);
+					return {
+						exitCode: r.exitCode ?? 128,
+						stdout: String(r.stdout),
+						stderr: String(r.stderr),
+					};
+				},
+			};
+		}
 		// Commands added or removed while the VM booted.
 		await reconcileCommands(warm, bootCommands);
 		return { kind: "ready", vm: warm, hostChanged: false };
@@ -1224,6 +1307,52 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			if (prepared.kind !== "ready") return result(prepared, bootLimitMs);
 			const setup = await runGuestSetup(prepared.vm, signal);
 			setupWarning = setup.warning;
+			// #817: take in a layer the cluster published, if its objects are here
+			// (never waits on a download), and pick up earlier capture warnings.
+			// Bounded and cancellable: on expiry the VM is stopped (which ends the
+			// guest step and releases the store lock), a fresh VM runs the command,
+			// and the next attempt gets a longer bound so a large layer still lands.
+			if (prepared.vm.layer && options.guestLayer && !signal?.aborted) {
+				const layerVm = prepared.vm;
+				const step = options.guestLayer.sync
+					.beforeCommand(prepared.vm.layer)
+					.catch(
+						(error: unknown) => `bms_bash: guest root layer sync failed: ${errorMessage(error)}`,
+					);
+				const waitMs = layerApplyWaitMs;
+				const guard = guards(signal, waitMs);
+				const raced = await Promise.race([
+					step.then((note) => ({ kind: "note" as const, note })),
+					guard.watchdog,
+					guard.aborted,
+				]);
+				guard.dispose();
+				let note: string | null;
+				if (raced.kind === "note") {
+					note = raced.note;
+					layerApplyWaitMs = applyWaitBaseMs;
+				} else {
+					// Flush the guest's page cache first, so installs the user made in
+					// this VM reach the data disk; the disk stays unstamped, so the next
+					// stop captures them. Background processes end with the VM, as at
+					// any teardown.
+					await flushDataDisk(layerVm);
+					stopQuietly(layerVm.vm);
+					layerVm.dead = true;
+					const settle = delay(TEARDOWN_WAIT_MS, null);
+					await Promise.race([step, settle.promise]);
+					settle.cancel();
+					await teardown();
+					if (signal?.aborted) return abortedBeforeStart();
+					layerApplyWaitMs = Math.min(waitMs * 4, GUEST_LAYER_APPLY_WAIT_MAX_MS);
+					note = `bms_bash: taking in the replicated guest root layer did not finish within ${Math.round(waitMs / 1000)} s, so the guest was restarted without it (processes left running in it were stopped) and this command ran on its current files; the next command retries with ${Math.round(layerApplyWaitMs / 1000)} s`;
+					prepared = await prepareExecVm(signal, bootLimitMs, await reclaimAndResolve(signal));
+					if (prepared.kind !== "ready") return result(prepared, bootLimitMs);
+					const again = await runGuestSetup(prepared.vm, signal);
+					if (again.warning) note = `${note}\n${again.warning}`;
+				}
+				if (note) setupWarning = setupWarning ? `${setupWarning}\n${note}` : note;
+			}
 			if (setup.reboot && !signal?.aborted) {
 				const attemptedKey = prepared.vm.setupKey;
 				await teardown();

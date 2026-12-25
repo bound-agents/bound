@@ -1,11 +1,15 @@
 /**
- * `bms-install`: record deliberate guest installs from `bms_bash` (#817).
+ * `bms-install`: record guest installs by name (#817), the cross-distro convenience.
  *
- * What the guest installs lives on this host's data disk and does not follow
- * the workspace to another host. `bms-install add` records the names in the
- * replicated `cluster_config['sandbox.guest_installs']` row instead; every
- * host's `bms_bash` executor reinstalls from that record before its next
- * command, under that host's own network policy. The row holds names only.
+ * Files installed in the `bms_bash` guest root replicate on their own as the
+ * guest root layer (`cluster_config['sandbox.guest_layer.<distro>']`), whatever
+ * installed them. A host whose guest boots a different distro never applies
+ * that layer, so `bms-install add` also records names in the replicated
+ * `cluster_config['sandbox.guest_installs']` row; every host's `bms_bash`
+ * executor checks for each name before its next command and installs only what
+ * is missing, under that host's own network policy. On a host that received the
+ * layer the check finds everything present and installs nothing. The row holds
+ * names only, in the `{ packages, runtimes }` shape every earlier version reads.
  */
 import {
 	addClusterGuestInstalls,
@@ -27,12 +31,14 @@ const USAGE = `Usage:
   bms-install remove package|runtime <name>...
   bms-install list
 
-Records what this guest should have installed. The record replicates
-cluster-wide; on every host, the next bms_bash command installs whatever is
-missing into that host's persistent guest root, under that host's network
-policy, and later commands find it installed. Names only: nothing installed
-is copied between hosts. Removing a name stops reinstalls; it does not
-uninstall (use apk del or rm for that). At most ${MAX_GUEST_INSTALL_ENTRIES} names per kind.`;
+Files installed in the guest root replicate on their own to every host whose
+guest boots the same distro. This record is for a host whose guest boots a
+different distro: there the next bms_bash command installs each recorded name
+that is missing through that distro's package manager (or the kw installer),
+under that host's network policy. Where the layer already arrived the check
+finds everything installed and does nothing. Names only. Removing a name stops
+reinstalls; it does not uninstall (use apk del or rm for that). At most
+${MAX_GUEST_INSTALL_ENTRIES} names per kind.`;
 
 function ok(stdout: string): CommandResult {
 	return { stdout: stdout.endsWith("\n") ? stdout : `${stdout}\n`, stderr: "", exitCode: 0 };
@@ -124,14 +130,15 @@ function change(
 	const verb = action === "add" ? "recorded" : "removed";
 	const next =
 		action === "add"
-			? "The next bms_bash command on each host installs what is missing."
+			? "A host whose guest boots another distro installs these names before its next bms_bash command; a host that already has it does nothing."
 			: "Already-installed copies stay until removed with apk del or rm.";
 	return ok(`${verb} ${kind}: ${names.join(" ")}\n${describe(stored)}\n${next}`);
 }
 export function createBmsInstallCommand(): CommandDefinition {
 	return {
 		name: "bms-install",
-		description: "Record packages and runtimes every host's guest reinstalls",
+		description:
+			"Record packages and runtimes by name, so guests on other distros install them too",
 		helpText: USAGE,
 		// No declared args: the parser then hands every word over as arg0, arg1,
 		// ..., so a variable-length name list survives intact.

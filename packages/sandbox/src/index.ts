@@ -59,6 +59,26 @@ export {
 	type UnkernelSubprocessEnd,
 	UnkernelUnsupportedError,
 } from "./unkernel/executor";
+export { clearGuestLayerStaging } from "./unkernel/guest-layer/guest";
+export { GuestLayerStore } from "./unkernel/guest-layer/store";
+export {
+	GUEST_LAYER_STAGING_MOUNT,
+	type GuestLayerRow,
+	GuestLayerSync,
+	type GuestLayerSyncOptions,
+} from "./unkernel/guest-layer/sync";
+export {
+	fetchGuestLayer,
+	type GuestLayerFetchStatus,
+	GuestLayerPeerUnavailableError,
+	GuestLayerPeerUnsupportedError,
+	GuestLayerPrefetcher,
+	type GuestLayerRange,
+	type GuestLayerRangeReader,
+	GuestLayerReadRefusedError,
+	heldGuestLayerManifests,
+	readGuestLayerObject,
+} from "./unkernel/guest-layer/transfer";
 export type { HostRelayBlockReason } from "./unkernel/host-allowlist-relay";
 export {
 	bridgeCommandDefinition,

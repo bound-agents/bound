@@ -374,7 +374,7 @@ async function bootNode(
 		port: number;
 		target: { host: string; port: number };
 	} | null = null;
-	const { sandbox, clusterFsObj, commandContext } = await timePhase(
+	const { sandbox, clusterFsObj, commandContext, guestLayer } = await timePhase(
 		appContext.logger,
 		"sandbox",
 		() =>
@@ -572,6 +572,14 @@ async function bootNode(
 		() => initRelay(appContext, keypair, mcpClientsMap, modelRouter, clusterFsObj, confirmGates),
 	);
 	stack.defer(() => relayProcessorHandle?.stop());
+	// #817: answer peers' guest_layer_read from this host's layer object store.
+	if (guestLayer) {
+		relayProcessor.setGuestLayerStore(guestLayer.store);
+		stack.defer(() => {
+			guestLayer.stop();
+			relayProcessor.setGuestLayerStore(null);
+		});
+	}
 
 	// #403: optional pre-shared keys join the handshake key schedule. A PSK the
 	// operator configured that fails to load is fatal rather than silently dropped.

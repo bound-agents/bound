@@ -66,4 +66,33 @@ describe("bms-install command (#817)", () => {
 		const r = await run("--help");
 		expect(r.stdout).toContain("bms-install add package");
 	});
+
+	it("describes itself as the cross-distro convenience, not the replication path", async () => {
+		const help = (await run("--help")).stdout;
+		expect(help).toContain("replicate on their own");
+		expect(help).toContain("different distro");
+		expect(cmd.description).toContain("other distros");
+		const added = await run("add", "package", "jq");
+		expect(added.stdout).toContain("already has it");
+	});
+
+	it("keeps the stored record in the shape older hosts read", async () => {
+		await run("add", "package", "jq");
+		await run("add", "runtime", "bun");
+		const row = db
+			.query("SELECT value FROM cluster_config WHERE key = 'sandbox.guest_installs'")
+			.get() as { value: string };
+		expect(JSON.parse(row.value)).toEqual({ packages: ["jq"], runtimes: ["bun"] });
+	});
+
+	it("lists a record written before the demotion unchanged", async () => {
+		const now = new Date().toISOString();
+		db.run("INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES (?, ?, ?, 0)", [
+			"sandbox.guest_installs",
+			JSON.stringify({ packages: ["ripgrep", "git"], runtimes: ["node"] }),
+			now,
+		]);
+		const listed = await run("list");
+		expect(listed.stdout).toBe("packages: git ripgrep\nruntimes: node\n");
+	});
 });

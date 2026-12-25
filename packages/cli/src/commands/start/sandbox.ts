@@ -7,6 +7,7 @@ import type { MCPClient } from "@bound/agent";
 import {
 	createBmsInstallCommand,
 	createBmsMcpCommand,
+	createGuestLayerRelayReader,
 	createRelayResourceReader,
 	createWorkspoolStatusCommand,
 	generateRemoteMCPProxyCommands,
@@ -19,7 +20,9 @@ import type { AppContext } from "@bound/core";
 import {
 	type ClusterNetworkPolicyState,
 	getClusterGuestInstalls,
+	getClusterGuestLayer,
 	getClusterNetworkPolicy,
+	publishClusterGuestLayer,
 } from "@bound/core";
 import type {
 	CommandDefinition,
@@ -31,8 +34,12 @@ import type {
 import {
 	type ClusterFsResult,
 	checkUnkernelSupport,
+	clearGuestLayerStaging,
 	createClusterFs,
 	createSandbox,
+	GuestLayerPrefetcher,
+	GuestLayerStore,
+	GuestLayerSync,
 	hydrateWorkspace,
 	sameUnkernelNetworkPolicy,
 } from "@bound/sandbox";
@@ -58,6 +65,12 @@ export interface SandboxResult {
 		fs: ClusterFsResult["fs"];
 		topologyRole?: "hub" | "spoke";
 	} | null;
+	/**
+	 * Guest root layer replication (#817): the object store the relay serves
+	 * `guest_layer_read` from, and `stop` for shutdown. Null without a data disk
+	 * or a named distro.
+	 */
+	guestLayer: { store: GuestLayerStore; stop: () => void } | null;
 }
 
 export async function initSandbox(
@@ -78,6 +91,7 @@ export async function initSandbox(
 	let sandbox: Awaited<ReturnType<typeof createSandbox>> | null = null;
 	let clusterFsObj: ClusterFsResult | null = null;
 	let commandContext: SandboxResult["commandContext"] = null;
+	let guestLayer: SandboxResult["guestLayer"] = null;
 	try {
 		// When db and siteId are provided, createClusterFs returns ClusterFsResult (not MountableFs).
 		// TypeScript can't infer this from the overloaded signature, so we cast through unknown.
@@ -160,6 +174,11 @@ export async function initSandbox(
 			readClusterNetworkPolicy(appContext),
 		);
 		const distro = resolveSandboxDistro(appContext.optionalConfig.sandbox);
+		const layer =
+			dataDiskDir && distro.kind === "named"
+				? createGuestLayerWiring(appContext, dataDiskDir, distro.name, commandContext.topologyRole)
+				: null;
+		guestLayer = layer && { store: layer.store, stop: layer.stop };
 		if (appContext.optionalConfig.sandbox?.ok === false) {
 			appContext.logger.warn(
 				"[sandbox] sandbox config is invalid; the guest boots the embedded base system",
@@ -177,6 +196,7 @@ export async function initSandbox(
 				...(internalRoutes && { internalRoutes }),
 				...(dataDiskDir && { dataDisk: { path: join(dataDiskDir, BMS_BASH_DATA_DISK_FILE) } }),
 				guestSetup: () => readGuestInstallSetup(appContext),
+				...(layer && { guestLayer: { sync: layer.sync, stagingDir: layer.stagingDir } }),
 			},
 		});
 		appContext.logger.info(`[sandbox] ${mcpCommands.length} MCP commands registered`);
@@ -195,7 +215,85 @@ export async function initSandbox(
 		appContext.logger.warn("[sandbox] Failed to create sandbox", { error: formatError(error) });
 	}
 
-	return { sandbox, clusterFsObj, commandContext };
+	return { sandbox, clusterFsObj, commandContext, guestLayer };
+}
+
+/**
+ * Guest root layer replication (#817) for the `bms_bash` guest: the host-local
+ * object store under `<data_dir>/sandbox/guest-layer`, a staging directory
+ * beside it (never inside the store), the replicated row through the outbox,
+ * and a background prefetcher that starts on every `cluster_config` write.
+ * A fetch never blocks a command; the executor applies once objects are here.
+ */
+function createGuestLayerWiring(
+	appContext: AppContext,
+	dataDiskDir: string,
+	distro: string,
+	topologyRole: "hub" | "spoke" | undefined,
+) {
+	const store = new GuestLayerStore(join(dataDiskDir, "guest-layer"));
+	const stagingDir = join(dataDiskDir, "guest-layer-staging");
+	// Each capture/apply stages in its own subdirectory and removes it; one cut
+	// short by a crash is removed here, before any VM mounts the directory.
+	clearGuestLayerStaging(stagingDir);
+	const log = appContext.logger;
+	const prefetcher = new GuestLayerPrefetcher({
+		store,
+		readerFor: (origin) =>
+			createGuestLayerRelayReader(
+				{ db: appContext.db, siteId: appContext.siteId, topologyRole },
+				origin,
+			),
+		onStatus: (target, status) => {
+			if (status.state === "complete") {
+				log.info("[sandbox] guest root layer fetched", {
+					distro: target.distro,
+					bytes: status.bytes,
+				});
+			} else {
+				log.warn("[sandbox] guest root layer fetch did not finish; retrying later", {
+					distro: target.distro,
+					state: status.state,
+					error: status.error,
+				});
+			}
+		},
+	});
+	const sync = new GuestLayerSync({
+		store,
+		stagingDir,
+		siteId: appContext.siteId,
+		prefetcher,
+		readRow: (name) => {
+			const state = getClusterGuestLayer(appContext.db, name);
+			return state.status === "ok" ? state.layer : null;
+		},
+		publishRow: (name, row) => {
+			publishClusterGuestLayer(appContext.db, name, row, appContext.siteId);
+		},
+		onWarning: (message) => log.warn(`[sandbox] ${message}`),
+	});
+	const listener = (event: { tableName: string }): void => {
+		if (event.tableName !== "cluster_config") return;
+		try {
+			sync.refresh(distro);
+		} catch (error) {
+			log.warn("[sandbox] guest root layer prefetch request failed", { error: formatError(error) });
+		}
+	};
+	appContext.eventBus.on("changelog:written", listener);
+	// A row that arrived while this host was down.
+	sync.refresh(distro);
+	return {
+		store,
+		sync,
+		stagingDir,
+		stop: () => {
+			appContext.eventBus.off("changelog:written", listener);
+			prefetcher.stop();
+			store.close();
+		},
+	};
 }
 
 /**

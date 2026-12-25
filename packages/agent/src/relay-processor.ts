@@ -41,6 +41,11 @@ import type {
 import { isDecisionModality, LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { PlatformMcpRegistry } from "@bound/platforms";
+import {
+	type GuestLayerStore,
+	heldGuestLayerManifests,
+	readGuestLayerObject,
+} from "@bound/sandbox";
 import type {
 	ClientResultPayload,
 	ClientToolPayload,
@@ -69,6 +74,7 @@ import {
 	credentialRefreshPayloadSchema,
 	describeRetiredShellTool,
 	extractTraceContext,
+	guestLayerReadRequestPayloadSchema,
 	hostMcpToolsSchema,
 	hostModelsSchema,
 	inferenceRequestPartPayloadSchema,
@@ -559,6 +565,7 @@ export class RelayProcessor {
 		credential_refresh: (entry) => this.handleCredentialRefresh(entry),
 		credential_mutate: (entry) => this.handleCredentialMutate(entry),
 		satellite_transfer: (entry) => this.handleSatelliteTransfer(entry),
+		guest_layer_read: (entry) => this.handleGuestLayerRead(entry),
 	};
 
 	constructor(
@@ -1859,6 +1866,57 @@ export class RelayProcessor {
 
 	/** Directory `log_search` reads; defaults to the daemon's own `<cwd>/logs`. */
 	private logDir: string | null = null;
+
+	/** Guest root layer object store `guest_layer_read` serves from (#817); null = none. */
+	private guestLayerStore: GuestLayerStore | null = null;
+
+	setGuestLayerStore(store: GuestLayerStore | null): void {
+		this.guestLayerStore = store;
+	}
+
+	/**
+	 * Answer a peer's `guest_layer_read` (#817): one range of one object named by
+	 * a manifest this host published or holds, by hash only. The request reached
+	 * this host as a durable_work row over authenticated sync, so the peer is a
+	 * cluster member. Refusals are non-retriable errors.
+	 */
+	private async handleGuestLayerRead(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const payloadResult = parseJsonSafe(
+			guestLayerReadRequestPayloadSchema,
+			entry.payload,
+			entry.kind,
+		);
+		const refuse = (error: string) =>
+			this.writeResponse(entry, "error", JSON.stringify({ error, retriable: false }));
+		if (!payloadResult.ok) {
+			refuse(`Invalid payload: ${payloadResult.error}`);
+			throw new PayloadParseError();
+		}
+		const store = this.guestLayerStore;
+		if (!store) {
+			refuse(`host ${this.siteId} holds no guest layer store`);
+			return null;
+		}
+		let range: { size: number; data: Uint8Array };
+		try {
+			range = readGuestLayerObject(store, heldGuestLayerManifests(store), payloadResult.value);
+		} catch (error) {
+			refuse(error instanceof Error ? error.message : String(error));
+			return null;
+		}
+		const result: ResultPayload = {
+			stdout: JSON.stringify({
+				size: range.size,
+				data: Buffer.from(range.data).toString("base64"),
+			}),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
+	}
 
 	/** Point `log_search` at another log directory (tests, non-default layouts). */
 	setLogDir(dir: string): void {

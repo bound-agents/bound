@@ -1,0 +1,501 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { randomBytes } from "node:crypto";
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	truncateSync,
+	utimesSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { captureFromGuest, type GuestRunner } from "../unkernel/guest-layer/guest";
+import { parseManifest, serializeManifest } from "../unkernel/guest-layer/manifest";
+import { readGuestLayerState } from "../unkernel/guest-layer/state";
+import { GuestLayerStore } from "../unkernel/guest-layer/store";
+import {
+	GUEST_LAYER_STAGING_MOUNT,
+	type GuestLayerRow,
+	GuestLayerSync,
+	type GuestLayerSyncOptions,
+} from "../unkernel/guest-layer/sync";
+
+const dirs: string[] = [];
+function tmp(): string {
+	const d = mkdtempSync(join(tmpdir(), "guest-layer-intent-"));
+	dirs.push(d);
+	return d;
+}
+afterEach(() => {
+	for (const d of dirs.splice(0)) cleanupTmpDirSync(d);
+});
+
+const gstat = Bun.which("gstat");
+const shellUsable =
+	process.platform !== "win32" && (process.platform === "linux" || gstat !== null);
+const UPPER = "/data/distros/alpine/upper";
+const BIG = "opt/big";
+
+/**
+ * A fake guest: one host directory is both the upper layer and the merged
+ * root, and guest paths in the scripts' arguments are mapped onto it.
+ * `dieAfterHalf` apply runs extract, then leave the big file half written
+ * with a fresh mtime and fail, as an expiry midway through tar -x does.
+ */
+function fakeGuest(stagingDir: string, skewSeconds = 0) {
+	const root = tmp();
+	mkdirSync(join(root, "usr/lib"), { recursive: true });
+	writeFileSync(join(root, "usr/lib/kw-distro"), "alpine\n");
+	writeFileSync(join(root, "usr/lib/kw-image"), "1\n");
+	const shim = tmp();
+	if (gstat) symlinkSync(gstat, join(shim, "stat"));
+	// The guest's clock: the host's, shifted by skewSeconds.
+	writeFileSync(join(shim, "date"), `#!/bin/sh\nexpr $(/bin/date +%s) + ${skewSeconds}\n`, {
+		mode: 0o755,
+	});
+	const map = (a: string) =>
+		a === UPPER || a === "/"
+			? root
+			: a.startsWith(`${GUEST_LAYER_STAGING_MOUNT}/`)
+				? join(stagingDir, a.slice(GUEST_LAYER_STAGING_MOUNT.length + 1))
+				: a;
+	let dieAfterHalf = 0;
+	const run: GuestRunner = async (argv) => {
+		const proc = Bun.spawn([...argv.slice(0, 4), ...argv.slice(4).map(map)], {
+			cwd: shim,
+			env: { ...process.env, PATH: `${shim}:${process.env.PATH ?? ""}`, COPYFILE_DISABLE: "1" },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (argv[2]?.includes("apply.tar") && dieAfterHalf > 0) {
+			dieAfterHalf--;
+			const big = join(root, BIG);
+			truncateSync(big, Math.floor(readFileSync(big).length / 2));
+			const now = Date.now() / 1000 + skewSeconds;
+			utimesSync(big, now, now);
+			return { exitCode: 137, stdout: "", stderr: "guest stopped mid-extract" };
+		}
+		return { exitCode, stdout, stderr };
+	};
+	return { root, run, dies: (n: number) => (dieAfterHalf = n) };
+}
+
+/** Capture an origin guest holding `big` at opt/big and return its row. */
+async function originRow(store: GuestLayerStore, big: Uint8Array, generation: number) {
+	const staging = tmp();
+	const g = fakeGuest(staging);
+	mkdirSync(join(g.root, "opt"));
+	writeFileSync(join(g.root, BIG), big);
+	utimesSync(join(g.root, BIG), 1_700_000_000 + generation, 1_700_000_000 + generation);
+	const c = await captureFromGuest({
+		runner: g.run,
+		store,
+		paths: { upper: UPPER, merged: "/", staging: GUEST_LAYER_STAGING_MOUNT, stagingHost: staging },
+		volume: "v",
+	});
+	const row: GuestLayerRow = {
+		v: 1,
+		generation,
+		manifest: c.manifestHash,
+		origin: "peer",
+		files: c.files,
+		bytes: c.bytes,
+		arch: c.manifest.arch,
+		image: c.manifest.image,
+	};
+	return row;
+}
+
+function target(
+	store: GuestLayerStore,
+	row: () => GuestLayerRow | null,
+	retryMinMs = 0,
+	skewSeconds = 0,
+	extra: Partial<GuestLayerSyncOptions> = {},
+) {
+	const stagingDir = tmp();
+	const g = fakeGuest(stagingDir, skewSeconds);
+	const disk = join(tmp(), "disk");
+	writeFileSync(disk, "d");
+	const published: GuestLayerRow[] = [];
+	const make = (override: Partial<GuestLayerSyncOptions> = {}) =>
+		new GuestLayerSync({
+			store,
+			stagingDir,
+			siteId: "local",
+			readRow: () => row(),
+			publishRow: (_d, r) => {
+				published.push(r);
+			},
+			retryMinMs,
+			...extra,
+			...override,
+		});
+	const vm = { distro: "alpine", dataDiskPath: disk, run: g.run };
+	return { g, vm, published, make };
+}
+
+const MIB = 1024 * 1024;
+
+describe.skipIf(!shellUsable)("an apply cut short never publishes partial files (#817)", () => {
+	it("recovers across a restart and the large layer eventually applies", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const big = randomBytes(3 * MIB);
+		const row = await originRow(store, big, 1);
+		const t = target(store, () => row);
+		t.g.dies(2);
+		expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		expect(readFileSync(join(t.g.root, BIG)).length).toBe(1.5 * MIB);
+		// Restart: a fresh sync over the same store, interrupted again.
+		expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		expect(t.published).toEqual([]);
+		// And a stop's capture in between publishes nothing either.
+		const restarted = t.make();
+		await restarted.onStop(t.vm);
+		expect(t.published).toEqual([]);
+		expect(await restarted.beforeCommand(t.vm)).toBeNull();
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+		expect(t.published).toEqual([]);
+		const state = readGuestLayerState(store, "alpine");
+		expect(state.base).toBe(row.manifest);
+		expect(state.applying).toBeNull();
+	});
+
+	it("takes a newer row that arrived before recovery", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const first = await originRow(store, randomBytes(MIB), 1);
+		const newer = randomBytes(MIB);
+		const second = await originRow(store, newer, 2);
+		let current = first;
+		const t = target(store, () => current);
+		t.g.dies(1);
+		await t.make().beforeCommand(t.vm);
+		current = second;
+		expect(await t.make().beforeCommand(t.vm)).toBeNull();
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), newer)).toBe(0);
+		expect(t.published).toEqual([]);
+	});
+
+	it("keeps a genuine local edit made after the interruption", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		const t = target(store, () => row);
+		t.g.dies(1);
+		const sync = t.make();
+		await sync.beforeCommand(t.vm);
+		const later = Math.floor(Date.now() / 1000) + 5;
+		writeFileSync(join(t.g.root, BIG), "mine\n");
+		utimesSync(join(t.g.root, BIG), later, later);
+		expect(await sync.beforeCommand(t.vm)).toContain("newer copy was kept");
+		expect(readFileSync(join(t.g.root, BIG), "utf8")).toBe("mine\n");
+		expect(t.published).toHaveLength(1);
+		const m = JSON.parse(store.readText(t.published[0]?.manifest as string));
+		const e = m.entries.find((x: { path: string }) => x.path === BIG);
+		expect(e.size).toBe(5);
+	});
+
+	it("records no intent when the layer is refused before the guest script runs", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		// Same layer, another distro: refused before any guest write.
+		const m = parseManifest(store.readText(row.manifest));
+		const foreign = {
+			...row,
+			manifest: store.putBytes(serializeManifest({ ...m, distro: "debian" })),
+		};
+		const t = target(store, () => foreign);
+		expect(await t.make().beforeCommand(t.vm)).toContain("was not applied");
+		expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+	});
+
+	it("backs off after a failure, warns with the pending paths, and can be cleared", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const big = randomBytes(MIB);
+		const row = await originRow(store, big, 1);
+		const t = target(store, () => row, 60_000);
+		t.g.dies(2);
+		const sync = t.make();
+		expect(await sync.beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		const second = await sync.beforeCommand(t.vm);
+		// Backed off: no second extract ran, the warning names the paths and the remedy.
+		expect(second).not.toContain("guest stopped mid-extract");
+		expect(second).toContain("1 path(s)");
+		expect(second).toContain("clear-apply-alpine");
+		const before = readGuestLayerState(store, "alpine").applying;
+		expect(before?.paths).toEqual([BIG]);
+		// The window does not widen while backed off.
+		await sync.beforeCommand(t.vm);
+		expect(readGuestLayerState(store, "alpine").applying).toEqual(before);
+		writeFileSync(join(store.root, "clear-apply-alpine"), "");
+		t.g.dies(0);
+		expect(await sync.beforeCommand(t.vm)).toContain("cleared");
+		expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+	});
+
+	it("publishes nothing from an unusable state file until the row applies cleanly", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const big = randomBytes(MIB);
+		const row = await originRow(store, big, 1);
+		const t = target(store, () => row);
+		mkdirSync(join(t.g.root, "opt"));
+		writeFileSync(join(t.g.root, BIG), big.subarray(0, MIB / 2));
+		writeFileSync(join(store.root, "state-alpine.json"), '{"v":1,"distro":"alp');
+		const sync = t.make();
+		await sync.onStop(t.vm);
+		expect(t.published).toEqual([]);
+		expect(await sync.beforeCommand(t.vm)).toContain("state file");
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+		expect(t.published).toEqual([]);
+		const state = readGuestLayerState(store, "alpine");
+		expect(state.held).toBeFalsy();
+		expect(state.base).toBe(row.manifest);
+		// Afterwards a genuine local change publishes again.
+		writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+		writeFileSync(t.vm.dataDiskPath, "dd");
+		await t.make().onStop(t.vm);
+		expect(t.published).toHaveLength(1);
+	});
+
+	it("an unusable state file with no row is not held forever", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const t = target(store, () => null);
+		mkdirSync(join(t.g.root, "opt"));
+		writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+		writeFileSync(join(store.root, "state-alpine.json"), "garbage");
+		await t.make().onStop(t.vm);
+		expect(t.published).toHaveLength(1);
+	});
+
+	it("the clear file releases a held state whose row can never apply (#817 R1)", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		// Same layer, another distro: this alpine guest can never apply it.
+		const m = parseManifest(store.readText(row.manifest));
+		const foreign = {
+			...row,
+			manifest: store.putBytes(serializeManifest({ ...m, distro: "debian" })),
+		};
+		const t = target(store, () => foreign);
+		mkdirSync(join(t.g.root, "opt"));
+		writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+		writeFileSync(join(store.root, "state-alpine.json"), "garbage");
+		const sync = t.make();
+		const first = await sync.beforeCommand(t.vm);
+		expect(first).toContain("state file");
+		// The held warning names the file that releases it.
+		expect(first).toContain(join(store.root, "clear-apply-alpine"));
+		await sync.onStop(t.vm);
+		expect(t.published).toEqual([]);
+		writeFileSync(join(store.root, "clear-apply-alpine"), "");
+		const released = await sync.beforeCommand(t.vm);
+		expect(released).toContain("released");
+		expect(released).toContain("partly written");
+		expect(existsSync(join(store.root, "clear-apply-alpine"))).toBe(false);
+		expect(readGuestLayerState(store, "alpine").held).toBeFalsy();
+		writeFileSync(t.vm.dataDiskPath, "dd");
+		await sync.onStop(t.vm);
+		expect(t.published).toHaveLength(1);
+	});
+
+	it("does not start the guest script when the intent cannot be saved durably (#817 R2)", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		const eio = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+		const t = target(store, () => row, 0, 0, {
+			stateFileOps: {
+				platform: process.platform,
+				openSync: (p, f, mode) => openSync(p, f, mode),
+				writeSync: (fd, b, o, l) => writeSync(fd, b, o, l),
+				fsyncSync: () => {
+					throw eio;
+				},
+				closeSync: (fd) => closeSync(fd),
+				renameSync: (a, b) => renameSync(a, b),
+				rmSync: (p, o) => rmSync(p, o),
+			},
+		});
+		void fsyncSync;
+		const scripts: string[] = [];
+		const vm = {
+			...t.vm,
+			run: ((argv) => {
+				scripts.push(argv[2] ?? "");
+				return t.g.run(argv);
+			}) as GuestRunner,
+		};
+		const warn = await t.make().beforeCommand(vm);
+		expect(warn).toContain("EIO");
+		expect(scripts.some((s) => s.includes("apply.tar"))).toBe(false);
+		expect(existsSync(join(t.g.root, BIG))).toBe(false);
+		expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+	});
+
+	it("backs off a failing revert of a pending apply after the row is deleted", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		let current: GuestLayerRow | null = row;
+		const t = target(store, () => current);
+		t.g.dies(1);
+		expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		// A restart: the pending apply is on disk, no backoff carried over.
+		const sync = t.make({ retryMinMs: 60_000 });
+		current = null;
+		let applies = 0;
+		const vm = {
+			...t.vm,
+			run: (async (argv) => {
+				if (argv[2]?.includes("apply.tar")) {
+					applies++;
+					return { exitCode: 1, stdout: "", stderr: "revert broke" };
+				}
+				return t.g.run(argv);
+			}) as GuestRunner,
+		};
+		expect(await sync.beforeCommand(vm)).toContain("revert broke");
+		const second = await sync.beforeCommand(vm);
+		expect(applies).toBe(1);
+		expect(second).toContain("next try");
+		writeFileSync(join(store.root, "clear-apply-alpine"), "");
+		expect(await sync.beforeCommand(vm)).toContain("cleared");
+	});
+
+	for (const skew of [-3600, 3600]) {
+		it(`publishes nothing partial when the guest clock is ${skew} s off the host's`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const big = randomBytes(MIB);
+			const row = await originRow(store, big, 1);
+			const t = target(store, () => row, 0, skew);
+			t.g.dies(1);
+			expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+			await t.make().onStop(t.vm);
+			expect(t.published).toEqual([]);
+			expect(await t.make().beforeCommand(t.vm)).toBeNull();
+			expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+			expect(t.published).toEqual([]);
+		});
+	}
+
+	it("a row deleted while an apply is pending publishes no deletion of its paths, and the intent clears", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const oldBig = randomBytes(MIB);
+		const first = await originRow(store, oldBig, 1);
+		const firstEntry = parseManifest(store.readText(first.manifest)).entries.find(
+			(e) => e.path === BIG,
+		);
+		let current: GuestLayerRow | null = first;
+		const t = target(store, () => current);
+		const sync = t.make();
+		expect(await sync.beforeCommand(t.vm)).toBeNull();
+		// Created after the first apply, whose collection would drop unreferenced objects.
+		const second = await originRow(store, randomBytes(MIB), 2);
+		current = second;
+		t.g.dies(1);
+		expect(await sync.beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		current = null;
+		const bigOf = (hash: string) =>
+			parseManifest(store.readText(hash)).entries.find((e) => e.path === BIG);
+		writeFileSync(t.vm.dataDiskPath, "dd");
+		await sync.onStop(t.vm);
+		for (const r of t.published) expect(bigOf(r.manifest)).toEqual(firstEntry);
+		const warn = await sync.beforeCommand(t.vm);
+		expect(warn).toContain("removed from the cluster");
+		expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), oldBig)).toBe(0);
+		writeFileSync(t.vm.dataDiskPath, "ddd");
+		await t.make().onStop(t.vm);
+		expect(t.published.length).toBeGreaterThan(0);
+		for (const r of t.published) expect(bigOf(r.manifest)).toEqual(firstEntry);
+	});
+
+	// A revert of a pending apply writes into the guest too: cut partway through a
+	// file, its bytes must never pass as a local edit once a new row arrives.
+	for (const cut of ["time limit", "crash"] as const) {
+		it(`a revert cut by a ${cut} publishes nothing partial (#817)`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const bigOf = (hash: string) =>
+				JSON.stringify(parseManifest(store.readText(hash)).entries.find((e) => e.path === BIG));
+			const whole = new Set<string>();
+			const first = await originRow(store, randomBytes(MIB), 1);
+			whole.add(bigOf(first.manifest));
+			let current: GuestLayerRow | null = first;
+			const t = target(store, () => current);
+			const sync = t.make();
+			expect(await sync.beforeCommand(t.vm)).toBeNull();
+			const second = await originRow(store, randomBytes(MIB), 2);
+			whole.add(bigOf(second.manifest));
+			current = second;
+			t.g.dies(1);
+			expect(await sync.beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+			current = null;
+			// The revert's own writes land well after the interrupted apply's window.
+			await Bun.sleep(4500);
+			let cutDone: () => void = () => {};
+			const cutSeen = new Promise<void>((resolve) => {
+				cutDone = resolve;
+			});
+			const reverting = {
+				...t.vm,
+				run: (async (argv) => {
+					const r = await t.g.run(argv);
+					if (!argv[2]?.includes("apply.tar")) return r;
+					const big = join(t.g.root, BIG);
+					truncateSync(big, Math.floor(readFileSync(big).length / 2));
+					const now = Date.now() / 1000;
+					utimesSync(big, now, now);
+					cutDone();
+					if (cut === "crash") return new Promise<never>(() => {});
+					return { exitCode: 137, stdout: "", stderr: "guest stopped mid-revert" };
+				}) as GuestRunner,
+			};
+			const revert = sync.beforeCommand(reverting);
+			await cutSeen;
+			let after = sync;
+			if (cut === "crash") after = t.make();
+			else expect(await revert).toContain("guest stopped mid-revert");
+			const third = await originRow(store, randomBytes(MIB), 3);
+			whole.add(bigOf(third.manifest));
+			current = third;
+			writeFileSync(t.vm.dataDiskPath, "dd");
+			await after.onStop(t.vm);
+			for (const r of t.published) expect(whole.has(bigOf(r.manifest))).toBe(true);
+		}, 30_000);
+	}
+
+	it("keeps the clear file when the released state cannot be saved", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const eio = Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+		const t = target(store, () => null, 0, 0, {
+			stateFileOps: {
+				platform: process.platform,
+				openSync: (p, f, mode) => openSync(p, f, mode),
+				writeSync: (fd, b, o, l) => writeSync(fd, b, o, l),
+				fsyncSync: () => {
+					throw eio;
+				},
+				closeSync: (fd) => closeSync(fd),
+				renameSync: (a, b) => renameSync(a, b),
+				rmSync: (p, o) => rmSync(p, o),
+			},
+		});
+		writeFileSync(join(store.root, "state-alpine.json"), "garbage");
+		const clear = join(store.root, "clear-apply-alpine");
+		writeFileSync(clear, "");
+		expect(await t.make().beforeCommand(t.vm)).toContain("EIO");
+		expect(existsSync(clear)).toBe(true);
+	});
+});

@@ -1035,6 +1035,12 @@ export const RELAY_KIND_REGISTRY = {
 	// Private staging operations for cross-daemon boundless_copy (#637).
 	satellite_transfer: { dispatch: "sync" },
 
+	// `guest_layer_read` asks a guest root layer's origin for one byte range of
+	// one content-addressed object named by a manifest the owner published or
+	// holds (#817). Read-only and bounded; the base64 slice rides the
+	// `response:<requestId>` awaiter like log_search.
+	guest_layer_read: { dispatch: "async" },
+
 	// Passive kinds — durable mailbox rows owned by a non-relay-processor
 	// consumer. The relay-processor must NOT markProcessed these.
 	//

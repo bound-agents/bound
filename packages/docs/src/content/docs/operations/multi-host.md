@@ -222,6 +222,131 @@ changes, so other hosts' heartbeats stop arriving and they age into offline on t
 spoke redials on its own after a few stalled backfills. To recover at once, run
 `boundctl sync-reconnect` on the spoke; it cycles the hub connection without restarting the daemon.
 
+## Guest installs on other hosts
+
+What the agent installs in its `bms_bash` guest outside `/home/user` (`apk add`, `apt-get install`,
+`npm -g`, `pip`, a `curl | sh` installer, a file copied into `/usr/local/bin`) reaches the other
+hosts as files. Bound does not know which program put a file there; it copies the guest root's
+changes as they are, with modes, owners, symlinks, and deletions. `/home/user` follows the
+workspace through ordinary sync and is not part of this copy.
+
+### What never replicates
+
+These guest paths stay on the host that wrote them:
+
+- Credentials and keys: `/root/.ssh`, `/root/.gnupg`, `/root/.aws`, `/root/.azure`,
+  `/root/.config/gcloud`, `/root/.config/gh`, `/root/.docker`, `/root/.kube`, `/root/.netrc`,
+  `/root/.npmrc`, `/root/.pypirc`, `/root/.git-credentials`, `/root/.cargo/credentials*`,
+  `/root/.terraform.d/credentials.tfrc.json`, `/root/.vault-token`, `/root/.pgpass`, `/root/.my.cnf`,
+  `/root/.yarnrc.yml`, `/root/.bunfig.toml`, `/root/.config/rclone`, `/root/.s3cfg`, `/root/.boto`,
+  `/root/.m2/settings.xml`, `/root/.gem/credentials`, `/root/.huggingface`, `/etc/shadow`,
+  `/etc/gshadow`, and `/etc/ssh/ssh_host_*`.
+- Coding-agent CLI logins: `/root/.claude`, `/root/.claude.json`, `/root/.claude.json.backup`,
+  `/root/.codex`, `/root/.gemini`, `/root/.config/opencode`, `/root/.local/share/opencode`,
+  `/root/.config/github-copilot`, and `/root/.copilot`.
+- Shell and REPL histories, `/root/.lesshst`, `/root/.viminfo`, `/root/.wget-hsts`, `/root/.cache`,
+  `/root/.npm`, and the Bun install cache.
+- `/home`, `/tmp`, `/run`, `/var/tmp`, `/var/log`, `/var/cache`, `/var/lock`, `/var/run`, `/data`,
+  `/mcp`, `/media`, `/mnt`, `/lost+found`, `/proc`, `/sys`, `/dev`, and the guest's `/etc/hosts`,
+  `/etc/hostname`, `/etc/resolv.conf`, and `/etc/mtab`.
+- Device files, FIFOs, sockets, and names containing a newline.
+
+When a directory was deleted and recreated on the origin (for example `rm -rf /root && mkdir /root`),
+the copy on other hosts removes their own files in that directory too, except the paths above, which
+stay as they are.
+
+:::caution
+Any other secret left in the guest root does replicate. A token in `/root/.env`, a key under
+`/etc`, or a credentials file a tool writes to a directory not listed above reaches every host
+whose guest boots the same distro. Keep secrets out of the guest, or delete them before the
+guest goes idle.
+:::
+
+### When another host sees an install
+
+A host captures its guest's changes when the guest stops: five minutes after the last
+`bms_bash` command, or when the daemon shuts down. Commands in between pay nothing. The change
+then syncs to the other hosts, which download the files from the host that made them in the
+background at up to 8 MiB/s. A host applies the files before its next `bms_bash` command once
+the download is complete; a command never waits for a download. Expect at least the idle period
+plus the transfer time before an install shows up elsewhere.
+
+### Size limits
+
+The copy holds at most 2048 MiB of files, 1024 MiB per file, and 200,000 entries. A guest over a
+limit publishes nothing, and the next `bms_bash` command on that host prints the limit on stderr:
+
+```text
+bms_bash: the guest root layer was not replicated: guest root layer of alpine at
+/data/distros/alpine/upper on the bms_bash data disk holds at least 2148532224 bytes of files,
+over the layer limit of 2048 MiB; the layer was not published
+```
+
+Remove what is not needed (for example with `apk del`) and the next capture publishes again.
+
+### Distros, architectures, and versions
+
+- **Different distro.** A host whose guest boots another distro (or the embedded base system, or
+  a `sandbox.distro` file image) never applies the copy. Record what the agent needs with
+  `bms-install add package jq` or `bms-install add runtime bun`; each host installs a recorded
+  name that is missing through its own package manager, under its own network policy. On a host
+  that already received the files, `bms-install` finds them installed and does nothing.
+- **Architecture.** Every guest runs the same emulated CPU, so the host's CPU architecture does
+  not matter.
+- **Image version.** A copy made over an older or newer image of the same distro still applies.
+- **Offline host.** When the host that made the install is offline, others retry the download
+  with growing delays (30 seconds up to 30 minutes) and finish once it is back; partial downloads
+  resume. A host that was offline picks up the latest copy when it reconnects.
+- **Older versions.** A host on a release without this feature neither publishes, serves, nor
+  receives installs, and newer hosts never ask it for files. `bms-install` records keep working on it.
+
+### Conflicts
+
+When two hosts change the guest root before seeing each other's changes, each path changed on
+only one side keeps that change. A path both sides changed differently keeps the newer copy;
+on a tie the copy from the other host wins. The next `bms_bash` command lists the conflicting
+paths on stderr. A file from the distro image that another host modified and this host left
+alone cannot be put back to the image's copy here; it is kept and reported the same way.
+
+### Interrupted applies
+
+When an apply from another host is cut short (the guest is stopped, or the daemon exits), this
+host records which paths the apply was writing or removing. Until a later apply of the layer
+completes, those paths take the incoming layer's copy: their half-written contents are never
+published. A local edit or deletion of one of those paths made before the interruption was
+noticed cannot be told apart from the apply's own work, so it gives way to the incoming layer.
+An edit made afterwards is kept as a normal local change.
+
+The interruption window is timed on the guest's own clock, so a difference between the guest's
+and the host's clocks, or the host clock stepping back, does not matter. If the guest's clock
+jumps forward by more than 2 seconds while the apply runs, a half-written file can look like a
+later local edit; if the daemon exits mid-apply, every path the apply covered takes the incoming
+copy until a later apply completes. If the layer is removed from the cluster while an apply is
+pending, this host publishes nothing for those paths; the next command puts back this host's
+last applied copy of them and drops the pending apply.
+
+A failed apply is retried after 30 seconds, and the wait doubles after each further failure up
+to 30 minutes. While one is pending, each `bms_bash` command prints on stderr how many paths it
+covers, when the next try runs, and the file that clears it. To give up on the incoming copy of
+those paths and treat them as this host's own files again, create an empty file named
+`clear-apply-<distro>` (for example `clear-apply-alpine`) in `<data_dir>/sandbox/guest-layer/`.
+The next command removes the file, drops the pending apply, and retries at once.
+
+If this host's record of the layer can't be read, it publishes nothing and says so on stderr until
+the incoming layer has applied once; the incoming copy wins every path it names, and files it
+does not name are kept. With no layer published in the cluster yet, the next capture publishes
+as usual. If the incoming layer can never apply here (for example it was captured on another
+architecture), the stderr note names the `clear-apply-<distro>` file: creating it makes this host
+publish its guest's files again from the next stop. The unreadable record may have described an
+apply that was cut short, so a file that apply left half written can then be published as if it
+were a local change; check the guest before creating the file.
+
+### Which guests take part
+
+Only the agent's `bms_bash` guest on a named distro (`alpine` or `debian`). Web terminals and
+BMS-jailed MCP server VMs keep their own disks and do not send or receive installs; MCP servers
+declare their runtimes in `bms-mcp install --runtimes` instead.
+
 ## Related concepts
 
 - [System model](/bound/concepts/system-model/)

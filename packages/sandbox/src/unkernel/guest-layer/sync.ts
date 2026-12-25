@@ -1,0 +1,624 @@
+/**
+ * Live wiring of the guest root layer (#817): what the executor calls when a
+ * distro VM with a data disk runs a command or stops.
+ *
+ * - {@link GuestLayerSync.beforeCommand}: when the replicated row names a
+ *   manifest newer than `base` and every object is already here, capture the
+ *   guest, merge three ways (so newer local installs survive), apply the result
+ *   and publish it when it differs from the row. When objects are missing it
+ *   only asks the prefetcher and returns: a command never waits on a download.
+ *   With nothing to do it costs one row read and an in-memory state lookup.
+ * - {@link GuestLayerSync.onStop}: before the VM stops, capture when the data
+ *   disk changed since the last clean capture or apply, and publish.
+ * - {@link GuestLayerSync.afterStop}: stamp the disk only after a clean
+ *   capture, so a capture cut short by the executor's bound runs again at the
+ *   next stop.
+ *
+ * Every failure becomes a warning: the guest keeps running on what it holds,
+ * and the warning is appended to the next command's stderr.
+ */
+
+import { existsSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { applyToGuest, captureFromGuest, type GuestLayerPaths, type GuestRunner } from "./guest";
+import { type LayerEntry, type LayerManifest, normalizeManifest, planApply } from "./manifest";
+import type {
+	ApplyIntent,
+	GuestLayerRowRef,
+	GuestLayerState,
+	GuestLayerStateFileOps,
+} from "./state";
+import {
+	collectGuestLayerGarbage,
+	diskChanged,
+	loadManifest,
+	planPublish,
+	readGuestLayerState,
+	resolveApplyIntent,
+	writeGuestLayerState,
+} from "./state";
+import { type GuestLayerStore, GuestLayerStoreClosedError } from "./store";
+import type { GuestLayerPrefetcher } from "./transfer";
+import { GuestLayerLimitError, type GuestLayerLimits } from "./tree";
+
+/** Guest path of the staging mount (a host directory). */
+export const GUEST_LAYER_STAGING_MOUNT = "/run/bound/layer";
+
+/** The replicated row as this module reads and writes it. */
+export interface GuestLayerRow extends GuestLayerRowRef {
+	v: 1;
+	origin: string;
+	files: number;
+	bytes: number;
+	arch: string;
+	image: string;
+}
+
+export interface GuestLayerSyncOptions {
+	store: GuestLayerStore;
+	/** Host directory mounted at {@link GUEST_LAYER_STAGING_MOUNT}. */
+	stagingDir: string;
+	siteId: string;
+	readRow(distro: string): GuestLayerRow | null;
+	publishRow(distro: string, row: GuestLayerRow): void;
+	prefetcher?: GuestLayerPrefetcher | null;
+	limits?: Partial<GuestLayerLimits>;
+	onWarning?(message: string): void;
+	/** First wait before retrying a failed apply; doubles to {@link GUEST_LAYER_APPLY_RETRY_MAX_MS}. Default 30 s. */
+	retryMinMs?: number;
+	/** File calls of the state writer (tests inject failures). */
+	stateFileOps?: GuestLayerStateFileOps;
+}
+
+const GUEST_LAYER_APPLY_RETRY_MAX_MS = 30 * 60 * 1000;
+
+/**
+ * File an operator creates in the store root to drop a stuck apply intent of
+ * `distro`, or to release a held state (unusable state file) whose row never
+ * applies: `clear-apply-<distro>`. Intent paths then count as local files again.
+ */
+function guestLayerClearIntentFile(storeRoot: string, distro: string): string {
+	return join(storeRoot, `clear-apply-${distro}`);
+}
+
+/**
+ * Every entry of `row`, plus local entries the row does not name (and that do
+ * not lie beneath a row non-directory): what a host whose own state is
+ * unknown applies, so the row wins every path it names and nothing local is
+ * deleted.
+ */
+function rowOverLocal(local: LayerManifest, row: LayerManifest): LayerManifest {
+	const byPath = new Map<string, LayerEntry>(local.entries.map((e) => [e.path, e]));
+	for (const e of row.entries) byPath.set(e.path, e);
+	const rowPaths = new Set(row.entries.map((e) => e.path));
+	const entries = [...byPath.values()].filter((e) => {
+		if (rowPaths.has(e.path)) return true;
+		const parts = e.path.split("/");
+		for (let i = 1; i < parts.length; i++) {
+			const p = byPath.get(parts.slice(0, i).join("/"));
+			if (p && p.type !== "dir") return false;
+		}
+		return true;
+	});
+	return normalizeManifest({ ...row, entries });
+}
+
+/** What the executor hands over for one VM. */
+export interface GuestLayerVm {
+	/** Release image name (`alpine`, `debian`). */
+	distro: string;
+	dataDiskPath: string;
+	run: GuestRunner;
+}
+
+function volumeName(distro: string): string {
+	return `guest root layer of ${distro} at /data/distros/${distro}/upper on the bms_bash data disk`;
+}
+
+function diskStamp(path: string): { size: number; mtimeMs: number } | null {
+	try {
+		const st = statSync(path);
+		return { size: st.size, mtimeMs: st.mtimeMs };
+	} catch {
+		return null;
+	}
+}
+
+function message(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** The guest's own clock in whole seconds, or null when it cannot be read. */
+async function guestSeconds(run: GuestRunner): Promise<number | null> {
+	try {
+		const r = await run(["/bin/sh", "-c", "date +%s"]);
+		const n = Number(r.stdout.trim());
+		return r.exitCode === 0 && Number.isSafeInteger(n) ? n : null;
+	} catch {
+		return null;
+	}
+}
+
+function emptyLike(m: LayerManifest): LayerManifest {
+	return { ...m, entries: [] };
+}
+
+export class GuestLayerSync {
+	private readonly states = new Map<string, GuestLayerState>();
+	private readonly warnings: string[] = [];
+	/** Distro whose last onStop captured cleanly (or found nothing to capture). */
+	private readonly cleanStop = new Set<string>();
+	private lock: Promise<void> = Promise.resolve();
+	/** Per distro: no apply before `until` after a failure; `delay` doubles. */
+	private readonly retry = new Map<string, { until: number; delay: number }>();
+
+	constructor(private readonly options: GuestLayerSyncOptions) {}
+
+	/** Work collection deferred until the store lock is released. */
+	private pendingCollect: { state: GuestLayerState; extra: string | null } | null = null;
+
+	/**
+	 * Serialize every operation (a capture cut short must finish failing before
+	 * the next one starts) and hold the store lock shared while it runs, so
+	 * collection cannot race it. Collection runs after the lock is released.
+	 * A shut-down store makes the operation a no-op.
+	 */
+	private locked(task: () => Promise<void>): Promise<void> {
+		const run = this.lock
+			.then(() => this.options.store.shared(task))
+			.catch((error) => {
+				if (!(error instanceof GuestLayerStoreClosedError)) throw error;
+			})
+			.finally(() => this.runCollect());
+		this.lock = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
+	}
+
+	private state(distro: string): GuestLayerState {
+		let s = this.states.get(distro);
+		if (!s) {
+			s = readGuestLayerState(this.options.store, distro);
+			// An intent still open on disk belongs to an apply a crash cut short: its
+			// end is unknown, so every intent path counts as partial (endedAt null)
+			// until a clean apply or the operator's clear file.
+			if (s.held) {
+				this.warn(
+					`bms_bash: the guest layer state file of ${distro} could not be read; nothing is published from this host until the replicated layer applies cleanly once. If it never can, create the file ${guestLayerClearIntentFile(this.options.store.root, distro)} to publish again (a file partly written by an interrupted apply would then be published too)`,
+				);
+			}
+			this.states.set(distro, s);
+		}
+		return s;
+	}
+
+	/**
+	 * The capture with an interrupted apply's partial paths taken from the row
+	 * (see resolveApplyIntent). With the row gone they fall back to this host's
+	 * base, so a deleted row never turns partial paths into published deletions.
+	 */
+	private resolved(state: GuestLayerState, local: LayerManifest, row: GuestLayerRow | null) {
+		if (!state.applying) return local;
+		const incoming = loadManifest(this.options.store, row ? row.manifest : state.base);
+		return resolveApplyIntent(local, state.applying, incoming ?? emptyLike(local));
+	}
+
+	private save(state: GuestLayerState): void {
+		writeGuestLayerState(this.options.store, state, this.options.stateFileOps);
+		this.states.set(state.distro, state);
+	}
+
+	private warn(text: string): void {
+		this.warnings.push(text);
+		this.options.onWarning?.(text);
+	}
+
+	private paths(distro: string): GuestLayerPaths {
+		return {
+			upper: `/data/distros/${distro}/upper`,
+			merged: "/",
+			staging: GUEST_LAYER_STAGING_MOUNT,
+			stagingHost: this.options.stagingDir,
+		};
+	}
+
+	private readRow(distro: string): GuestLayerRow | null {
+		try {
+			return this.options.readRow(distro);
+		} catch (error) {
+			this.warn(
+				`bms_bash: reading the replicated guest root layer of ${distro} failed: ${message(error)}`,
+			);
+			return null;
+		}
+	}
+
+	/** A row this host has not taken in yet (a merge it published itself still has to be applied). */
+	private incoming(distro: string, row: GuestLayerRow | null): row is GuestLayerRow {
+		if (!row) return false;
+		return row.manifest !== this.state(distro).base;
+	}
+
+	/** Start (or keep) a background fetch of `distro`'s row; never waits. */
+	refresh(distro: string): void {
+		const row = this.readRow(distro);
+		if (!this.incoming(distro, row) || row.origin === this.options.siteId) return;
+		this.prefetch(distro, row);
+	}
+
+	/** The row's totals travel with the request, so a manifest that disagrees is refused before any object is fetched. */
+	private prefetch(distro: string, row: GuestLayerRow): void {
+		this.options.prefetcher?.request({
+			distro,
+			manifest: row.manifest,
+			origin: row.origin,
+			files: row.files,
+			bytes: row.bytes,
+		});
+	}
+
+	private objectsPresent(manifestHash: string): boolean {
+		const m = loadManifest(this.options.store, manifestHash);
+		if (!m) return false;
+		return m.entries.every((e) => e.type !== "file" || this.options.store.has(e.hash));
+	}
+
+	/** Warnings for the next command's stderr (taken once). */
+	private takeWarnings(): string | null {
+		if (this.warnings.length === 0) return null;
+		return this.warnings.splice(0).join("\n");
+	}
+
+	/**
+	 * Operator's clear file: drop the stuck intent and the backoff. The released
+	 * state is saved before the file is deleted, so a failed save keeps the
+	 * request for the next command.
+	 */
+	private checkClear(distro: string): void {
+		const file = guestLayerClearIntentFile(this.options.store.root, distro);
+		if (!existsSync(file)) return;
+		try {
+			const state = this.state(distro);
+			const wasHeld = state.held === true;
+			const n = state.applying ? state.applying.paths.length : null;
+			if (wasHeld || n !== null) this.save({ ...state, held: false, applying: null });
+			rmSync(file, { force: true });
+			this.retry.delete(distro);
+			if (wasHeld) {
+				this.warn(
+					`bms_bash: the held state of the ${volumeName(distro)} was released by the clear file; this host publishes its guest's files again from the next stop. The unreadable state file may have recorded an interrupted apply, so a file partly written by it can be published as if it were a local change`,
+				);
+			}
+			if (n !== null) {
+				this.warn(
+					`bms_bash: the interrupted apply of the ${volumeName(distro)} was cleared; its ${n} path(s) count as local files again`,
+				);
+			}
+		} catch (error) {
+			this.warn(
+				`bms_bash: clearing the guest layer apply intent of ${distro} failed: ${message(error)}`,
+			);
+		}
+	}
+
+	private pendingWarning(distro: string, retryInMs: number | null): void {
+		const intent = this.state(distro).applying;
+		if (!intent) return;
+		const when = retryInMs === null ? "" : ` The next try is in ${Math.ceil(retryInMs / 1000)} s.`;
+		this.warn(
+			`bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending for ${intent.paths.length} path(s); until it completes, local edits or deletions of those paths give way to the incoming layer.${when} To drop it, create the file ${guestLayerClearIntentFile(this.options.store.root, distro)}.`,
+		);
+	}
+
+	async beforeCommand(vm: GuestLayerVm): Promise<string | null> {
+		this.checkClear(vm.distro);
+		const row = this.readRow(vm.distro);
+		if (!row && this.state(vm.distro).applying) {
+			const wait = this.retry.get(vm.distro);
+			if (wait && Date.now() < wait.until) {
+				this.pendingWarning(vm.distro, wait.until - Date.now());
+				return this.takeWarnings();
+			}
+			await this.locked(() => this.revertIntent(vm));
+			return this.takeWarnings();
+		}
+		if (!this.incoming(vm.distro, row)) return this.takeWarnings();
+		if (!this.objectsPresent(row.manifest)) {
+			if (row.origin !== this.options.siteId) this.prefetch(vm.distro, row);
+			this.pendingWarning(vm.distro, null);
+			return this.takeWarnings();
+		}
+		const backoff = this.retry.get(vm.distro);
+		if (backoff && Date.now() < backoff.until) {
+			this.pendingWarning(vm.distro, backoff.until - Date.now());
+			return this.takeWarnings();
+		}
+		await this.locked(() => this.apply(vm, row));
+		return this.takeWarnings();
+	}
+
+	/**
+	 * The row was deleted while an apply was pending: put this host's base
+	 * entries back on the intent's paths (or remove the paths the base lacks),
+	 * publish nothing, and drop the intent.
+	 */
+	private async revertIntent(vm: GuestLayerVm): Promise<void> {
+		const { store } = this.options;
+		const state = { ...this.state(vm.distro) };
+		if (!state.applying) return;
+		try {
+			const captured = await captureFromGuest({
+				runner: vm.run,
+				store,
+				paths: this.paths(vm.distro),
+				volume: volumeName(vm.distro),
+				previous: loadManifest(store, state.published ?? state.base),
+				limits: this.options.limits,
+			});
+			const target = this.resolved(state, captured.manifest, null);
+			await this.applyWithIntent(vm, state, captured.manifest, target);
+			const n = state.applying.paths.length;
+			this.retry.delete(vm.distro);
+			this.save({ ...state, applying: null });
+			this.warn(
+				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; its ${n} path(s) were put back to this host's last applied copy`,
+			);
+		} catch (error) {
+			this.failed(vm.distro);
+			this.warn(
+				`bms_bash: undoing the interrupted apply of the ${volumeName(vm.distro)} failed: ${message(error)}`,
+			);
+			this.pendingWarning(vm.distro, this.retry.get(vm.distro)?.delay ?? null);
+		}
+	}
+
+	/**
+	 * Write `target` into the guest over `captured` (what it holds now) with the
+	 * intent saved durably first. Every write into the guest layer goes through
+	 * here: the intent (its paths merged with any earlier intent's, `endedAt`
+	 * null) is saved once every check passed and just before the guest script
+	 * starts; a failed save throws before the script runs. If the script fails,
+	 * the window's end is the guest start plus the host's monotonic elapsed time
+	 * plus 2 s (unknown when the guest clock was unreadable or an earlier end was
+	 * unknown). A crash leaves the saved `endedAt` null: every intent path counts
+	 * as partial. `state` is updated in place to what was saved.
+	 */
+	private async applyWithIntent(
+		vm: GuestLayerVm,
+		state: GuestLayerState,
+		captured: LayerManifest,
+		target: LayerManifest,
+	): Promise<Awaited<ReturnType<typeof applyToGuest>>> {
+		const steps = planApply(captured, target);
+		const intentPaths = new Set([
+			...(state.applying?.paths ?? []),
+			...steps.writes.filter((e) => e.type !== "dir").map((e) => e.path),
+			...steps.removals,
+		]);
+		// Guest clock, the one that stamps the files tar writes.
+		const guestStart = await guestSeconds(vm.run);
+		const intent: ApplyIntent = {
+			paths: [...intentPaths].sort(),
+			startedAt: Math.min(state.applying?.startedAt ?? Infinity, (guestStart ?? 0) - 1),
+			endedAt: null,
+		};
+		const prevIntent = state.applying;
+		let started = false;
+		let startedMs = 0;
+		try {
+			return await applyToGuest({
+				runner: vm.run,
+				store: this.options.store,
+				paths: this.paths(vm.distro),
+				manifest: target,
+				from: captured,
+				expect: { distro: captured.distro, arch: captured.arch },
+				beforeScript: () => {
+					this.save({ ...state, applying: intent });
+					state.applying = intent;
+					started = true;
+					startedMs = performance.now();
+				},
+			});
+		} catch (error) {
+			if (started) {
+				// No host wall clock enters the window. An earlier unknown end stays unknown.
+				const elapsed = Math.ceil((performance.now() - startedMs) / 1000);
+				const end = guestStart === null ? null : guestStart + elapsed + 2;
+				const prevEnd = prevIntent ? prevIntent.endedAt : undefined;
+				const known = end !== null && prevEnd !== null;
+				state.applying = { ...intent, endedAt: known ? Math.max(end, prevEnd ?? end) : null };
+				this.save(state);
+			}
+			throw error;
+		}
+	}
+
+	private failed(distro: string): void {
+		const min = this.options.retryMinMs ?? 30_000;
+		const prev = this.retry.get(distro);
+		const delay = prev ? Math.min(prev.delay * 2, GUEST_LAYER_APPLY_RETRY_MAX_MS) : min;
+		this.retry.set(distro, { until: Date.now() + delay, delay });
+	}
+
+	private async apply(vm: GuestLayerVm, row: GuestLayerRow): Promise<void> {
+		const { store } = this.options;
+		const state = { ...this.state(vm.distro) };
+		try {
+			const previous = loadManifest(store, state.published ?? state.base);
+			// Capture first: local changes since the last sync point are merged, never lost.
+			const captured = await captureFromGuest({
+				runner: vm.run,
+				store,
+				paths: this.paths(vm.distro),
+				volume: volumeName(vm.distro),
+				previous,
+				limits: this.options.limits,
+			});
+			const local = { ...captured, manifest: this.resolved(state, captured.manifest, row) };
+			const rowManifest = loadManifest(store, row.manifest) as LayerManifest;
+			// Unknown own state: the row wins every path it names, nothing is published.
+			const plan = state.held
+				? {
+						manifest: null,
+						manifestHash: null,
+						generation: row.generation,
+						conflicts: [],
+						merged: true,
+					}
+				: planPublish({ store, state, local: local.manifest, row });
+			const target = state.held
+				? rowOverLocal(local.manifest, rowManifest)
+				: (plan.manifest ?? rowManifest);
+			const targetHash = plan.manifestHash ?? row.manifest;
+			const applied = await this.applyWithIntent(vm, state, captured.manifest, target);
+			this.retry.delete(vm.distro);
+			const wasHeld = state.held === true;
+			state.held = false;
+			state.applying = null;
+			state.base = targetHash;
+			state.baseGeneration = plan.generation;
+			state.pending = state.pending.filter((h) => h !== row.manifest);
+			if (plan.manifestHash && plan.manifest) {
+				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
+				state.published = plan.manifestHash;
+			}
+			this.save(state);
+			this.cleanStop.delete(vm.distro);
+			if (plan.conflicts.length > 0) {
+				this.warn(
+					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes both changed ${plan.conflicts.length} path(s); the newer copy was kept: ${plan.conflicts.slice(0, 10).join(", ")}`,
+				);
+			}
+			if (applied.unrestorable.length > 0) {
+				this.warn(
+					`bms_bash: ${applied.unrestorable.length} image file(s) changed elsewhere cannot be reverted here and were kept: ${applied.unrestorable.slice(0, 10).join(", ")}`,
+				);
+			}
+			this.collect(state, row.manifest);
+			if (wasHeld) {
+				this.warn(
+					`bms_bash: the replicated ${volumeName(vm.distro)} was applied over this guest's files after an unreadable state file; nothing was published, and local changes publish again from the next stop`,
+				);
+			}
+		} catch (error) {
+			this.failed(vm.distro);
+			this.warn(
+				`bms_bash: applying the replicated ${volumeName(vm.distro)} failed; this guest keeps its current files: ${message(error)}`,
+			);
+			this.pendingWarning(vm.distro, this.retry.get(vm.distro)?.delay ?? null);
+		}
+	}
+
+	private publish(distro: string, hash: string, manifest: LayerManifest, generation: number): void {
+		let files = 0;
+		let bytes = 0;
+		for (const e of manifest.entries) {
+			if (e.type !== "file") continue;
+			files++;
+			bytes += e.size;
+		}
+		this.options.publishRow(distro, {
+			v: 1,
+			generation,
+			manifest: hash,
+			origin: this.options.siteId,
+			files,
+			bytes,
+			arch: manifest.arch,
+			image: manifest.image,
+		});
+	}
+
+	private collect(state: GuestLayerState, extra: string | null): void {
+		this.pendingCollect = { state, extra };
+	}
+
+	private runCollect(): void {
+		const job = this.pendingCollect;
+		this.pendingCollect = null;
+		if (!job) return;
+		try {
+			collectGuestLayerGarbage(this.options.store, [job.state], [job.extra]);
+		} catch (error) {
+			this.options.onWarning?.(`guest layer garbage collection failed: ${message(error)}`);
+		}
+	}
+
+	/** Capture and publish before the VM stops. The executor bounds how long it waits. */
+	onStop(vm: GuestLayerVm): Promise<void> {
+		this.cleanStop.delete(vm.distro);
+		return this.locked(() => this.capture(vm));
+	}
+
+	private async capture(vm: GuestLayerVm): Promise<void> {
+		const { store } = this.options;
+		const state = { ...this.state(vm.distro) };
+		const stamp = diskStamp(vm.dataDiskPath);
+		if (stamp && !diskChanged(state, stamp)) {
+			this.cleanStop.add(vm.distro);
+			return;
+		}
+		try {
+			const row = this.readRow(vm.distro);
+			if (row && row.manifest !== state.base && !store.has(row.manifest)) {
+				// Cannot merge without the row's manifest: keep the local changes on the
+				// disk and capture again at a later stop, once the prefetcher has it.
+				this.refresh(vm.distro);
+				return;
+			}
+			const captured = await captureFromGuest({
+				runner: vm.run,
+				store,
+				paths: this.paths(vm.distro),
+				volume: volumeName(vm.distro),
+				previous: loadManifest(store, state.published ?? state.base),
+				limits: this.options.limits,
+			});
+			const local = { manifest: this.resolved(state, captured.manifest, row) };
+			if ((state.held && row) || (!row && state.applying)) {
+				// Own state unknown, or the row vanished mid-apply (the next command
+				// undoes it): publish nothing yet.
+				this.cleanStop.add(vm.distro);
+				return;
+			}
+			state.held = false;
+			const plan = planPublish({ store, state, local: local.manifest, row });
+			if (plan.manifest && plan.manifestHash) {
+				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
+				state.published = plan.manifestHash;
+				// A merge holds remote changes the disk lacks: base stays, so the next
+				// command applies the merged layer.
+				if (!plan.merged) {
+					state.base = plan.manifestHash;
+					state.baseGeneration = plan.generation;
+				}
+			}
+			this.save(state);
+			this.cleanStop.add(vm.distro);
+			this.collect(state, row?.manifest ?? null);
+		} catch (error) {
+			if (error instanceof GuestLayerLimitError) {
+				this.warn(`bms_bash: the guest root layer was not replicated: ${error.message}`);
+			} else {
+				this.warn(
+					`bms_bash: capturing the ${volumeName(vm.distro)} failed; nothing was published and the guest's files are unchanged: ${message(error)}`,
+				);
+			}
+		}
+	}
+
+	/** After the VM exited: stamp the disk when this stop's capture was clean. */
+	afterStop(vm: Pick<GuestLayerVm, "distro" | "dataDiskPath">): void {
+		if (!this.cleanStop.delete(vm.distro)) return;
+		const stamp = diskStamp(vm.dataDiskPath);
+		if (!stamp) return;
+		try {
+			this.save({ ...this.state(vm.distro), disk: stamp });
+		} catch (error) {
+			this.options.onWarning?.(`guest layer state write failed: ${message(error)}`);
+		}
+	}
+}

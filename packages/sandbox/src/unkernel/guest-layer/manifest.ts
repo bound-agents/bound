@@ -1,0 +1,621 @@
+/**
+ * Guest root layer manifests (#817).
+ *
+ * A manifest describes the overlay upper layer of a distro guest's root: what
+ * the guest changed relative to its read-only image, whatever program made
+ * the change. Files are named by the SHA-256 of their bytes, which live in
+ * the host's object store (`./store`), never in the manifest. The canonical
+ * serialization (entries sorted by path, fixed key order) makes equal layers
+ * hash equally, and the manifest's own hash is what the replicated row names.
+ */
+
+import { posix } from "node:path";
+
+export const GUEST_LAYER_FORMAT_VERSION = 1;
+
+interface EntryBase {
+	/** Path relative to `/`, e.g. `usr/local/bin/bun`. */
+	path: string;
+}
+
+export interface LayerFileEntry extends EntryBase {
+	type: "file";
+	mode: number;
+	uid: number;
+	gid: number;
+	mtime: number;
+	size: number;
+	hash: string;
+}
+
+interface LayerDirEntry extends EntryBase {
+	type: "dir";
+	mode: number;
+	uid: number;
+	gid: number;
+	mtime: number;
+	/** The directory hides the image's copy: children not in the layer are removed. */
+	opaque?: boolean;
+}
+
+interface LayerSymlinkEntry extends EntryBase {
+	type: "symlink";
+	uid: number;
+	gid: number;
+	mtime: number;
+	target: string;
+}
+
+/** The guest deleted the image's copy of this path. */
+interface LayerWhiteoutEntry extends EntryBase {
+	type: "whiteout";
+}
+
+export type LayerEntry = LayerFileEntry | LayerDirEntry | LayerSymlinkEntry | LayerWhiteoutEntry;
+
+export interface LayerManifest {
+	v: typeof GUEST_LAYER_FORMAT_VERSION;
+	/** `/usr/lib/kw-distro` of the image (e.g. `alpine`). */
+	distro: string;
+	/** `uname -m` in the guest. */
+	arch: string;
+	/** `/usr/lib/kw-image` of the image the layer was captured over. */
+	image: string;
+	entries: LayerEntry[];
+}
+
+/**
+ * Paths never captured or applied: guest secrets, volatile state, and mount
+ * points the sandbox fills itself (the synced `/home/user` and `/tmp`, the
+ * data disk, MCP resources). `*` matches any run of characters, `/` included.
+ */
+export const GUEST_LAYER_EXCLUDES: readonly string[] = [
+	// Mount points and volatile state.
+	"data",
+	"dev",
+	"home",
+	"lost+found",
+	"mcp",
+	"media",
+	"mnt",
+	"proc",
+	"run",
+	"sys",
+	"tmp",
+	"var/cache",
+	"var/lock",
+	"var/log",
+	"var/run",
+	"var/tmp",
+	"etc/hostname",
+	"etc/hosts",
+	"etc/mtab",
+	"etc/resolv.conf",
+	// Credentials and host keys.
+	"etc/shadow",
+	"etc/shadow-",
+	"etc/gshadow",
+	"etc/gshadow-",
+	"etc/ssh/ssh_host_*",
+	"root/.aws",
+	"root/.azure",
+	"root/.config/gcloud",
+	"root/.config/gh",
+	"root/.docker",
+	"root/.git-credentials",
+	"root/.gnupg",
+	"root/.kube",
+	"root/.netrc",
+	"root/.npmrc",
+	"root/.pypirc",
+	"root/.ssh",
+	"root/.cargo/credentials*",
+	"root/.terraform.d/credentials.tfrc.json",
+	"root/.vault-token",
+	"root/.pgpass",
+	"root/.my.cnf",
+	"root/.yarnrc.yml",
+	"root/.bunfig.toml",
+	"root/.config/rclone",
+	"root/.s3cfg",
+	"root/.boto",
+	"root/.m2/settings.xml",
+	"root/.gem/credentials",
+	"root/.huggingface",
+	// Credentials of the shimmed coding tools (agent CLIs installed in the guest).
+	"root/.claude",
+	"root/.claude.json",
+	"root/.claude.json.backup",
+	"root/.codex",
+	"root/.gemini",
+	"root/.config/opencode",
+	"root/.local/share/opencode",
+	"root/.config/github-copilot",
+	"root/.copilot",
+	// Histories and caches.
+	"root/.*_history",
+	"root/.lesshst",
+	"root/.viminfo",
+	"root/.wget-hsts",
+	"root/.cache",
+	"root/.npm",
+	"root/.bun/install/cache",
+];
+
+function globToRegExp(pattern: string): RegExp {
+	const body = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+	return new RegExp(`^${body}(?:/.*)?$`);
+}
+
+const EXCLUDE_PATTERNS = GUEST_LAYER_EXCLUDES.map(globToRegExp);
+
+/** Whether `path` (relative, no leading `/`) falls under {@link GUEST_LAYER_EXCLUDES}. */
+export function isExcludedLayerPath(path: string): boolean {
+	return EXCLUDE_PATTERNS.some((re) => re.test(path));
+}
+
+/**
+ * Whether `path` is excluded or is a directory some excluded path could lie
+ * beneath, at any depth. A pattern's literal part before its first `*` decides:
+ * `path/` is a prefix of that literal, or (since `*` spans `/`) starts with it.
+ * So `root/.*_history` makes every `root/.<name>` directory a holder, as
+ * `root/.local/share/fish/fish_history` is excluded.
+ */
+export function holdsExcludedPath(path: string): boolean {
+	if (isExcludedLayerPath(path)) return true;
+	const dir = `${path}/`;
+	return GUEST_LAYER_EXCLUDES.some((x) => {
+		const star = x.indexOf("*");
+		const literal = star < 0 ? x : x.slice(0, star);
+		return literal.startsWith(dir) || (star >= 0 && dir.startsWith(literal));
+	});
+}
+
+/**
+ * Whether `path` is a relative path the layer can carry: non-empty, no `.`,
+ * `..` or empty components, no NUL or newline (guest scripts read path lists
+ * a line at a time).
+ */
+export function isValidLayerPath(path: string): boolean {
+	if (path === "" || path.startsWith("/") || /[\0\n\r]/.test(path)) return false;
+	return path.split("/").every((c) => c !== "" && c !== "." && c !== "..");
+}
+
+const HASH = /^[0-9a-f]{64}$/;
+
+export function isObjectHash(value: unknown): value is string {
+	return typeof value === "string" && HASH.test(value);
+}
+
+function canonicalEntry(e: LayerEntry): Record<string, unknown> {
+	switch (e.type) {
+		case "file":
+			return {
+				path: e.path,
+				type: e.type,
+				mode: e.mode,
+				uid: e.uid,
+				gid: e.gid,
+				mtime: e.mtime,
+				size: e.size,
+				hash: e.hash,
+			};
+		case "dir":
+			return {
+				path: e.path,
+				type: e.type,
+				mode: e.mode,
+				uid: e.uid,
+				gid: e.gid,
+				mtime: e.mtime,
+				...(e.opaque ? { opaque: true } : {}),
+			};
+		case "symlink":
+			return {
+				path: e.path,
+				type: e.type,
+				uid: e.uid,
+				gid: e.gid,
+				mtime: e.mtime,
+				target: e.target,
+			};
+		default:
+			return { path: e.path, type: e.type };
+	}
+}
+
+function byPath(a: { path: string }, b: { path: string }): number {
+	return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+/** Canonical JSON of `manifest` (entries sorted by path). */
+export function serializeManifest(manifest: LayerManifest): string {
+	const entries = [...manifest.entries].sort(byPath).map(canonicalEntry);
+	return JSON.stringify({
+		v: manifest.v,
+		distro: manifest.distro,
+		arch: manifest.arch,
+		image: manifest.image,
+		entries,
+	});
+}
+
+/** A manifest with entries sorted and duplicate paths dropped (last wins). */
+export function normalizeManifest(manifest: LayerManifest): LayerManifest {
+	const byKey = new Map<string, LayerEntry>();
+	for (const e of manifest.entries) byKey.set(e.path, e);
+	return { ...manifest, entries: [...byKey.values()].sort(byPath) };
+}
+
+function isInt(value: unknown, min = 0): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= min;
+}
+
+/**
+ * Parse and validate a manifest received from a peer. Throws on anything a
+ * well-behaved capture never produces, including excluded or unsafe paths.
+ */
+export function parseManifest(text: string): LayerManifest {
+	const raw = JSON.parse(text) as Record<string, unknown>;
+	if (raw?.v !== GUEST_LAYER_FORMAT_VERSION) throw new Error("unsupported layer manifest version");
+	const distro = raw.distro;
+	if (typeof distro !== "string" || !/^[a-z0-9]+$/.test(distro)) {
+		throw new Error("layer manifest has no valid distro");
+	}
+	if (typeof raw.arch !== "string" || typeof raw.image !== "string") {
+		throw new Error("layer manifest has no arch or image");
+	}
+	if (!Array.isArray(raw.entries)) throw new Error("layer manifest has no entries");
+	const entries: LayerEntry[] = [];
+	for (const item of raw.entries as Record<string, unknown>[]) {
+		const path = item?.path;
+		if (typeof path !== "string" || !isValidLayerPath(path) || isExcludedLayerPath(path)) {
+			throw new Error(`layer manifest entry has an invalid path ${JSON.stringify(path)}`);
+		}
+		const owned =
+			isInt(item.uid) && isInt(item.gid) && isInt(item.mtime)
+				? (item as unknown as LayerEntry)
+				: null;
+		switch (item.type) {
+			case "file":
+				if (!owned || !isInt(item.mode) || !isInt(item.size) || !isObjectHash(item.hash)) break;
+				entries.push({
+					path,
+					type: "file",
+					mode: (item.mode as number) & 0o7777,
+					uid: item.uid as number,
+					gid: item.gid as number,
+					mtime: item.mtime as number,
+					size: item.size as number,
+					hash: item.hash as string,
+				});
+				continue;
+			case "dir":
+				if (!owned || !isInt(item.mode)) break;
+				entries.push({
+					path,
+					type: "dir",
+					mode: (item.mode as number) & 0o7777,
+					uid: item.uid as number,
+					gid: item.gid as number,
+					mtime: item.mtime as number,
+					...(item.opaque === true ? { opaque: true } : {}),
+				});
+				continue;
+			case "symlink":
+				if (!owned || typeof item.target !== "string" || /[\0\n]/.test(item.target)) break;
+				entries.push({
+					path,
+					type: "symlink",
+					uid: item.uid as number,
+					gid: item.gid as number,
+					mtime: item.mtime as number,
+					target: item.target,
+				});
+				continue;
+			case "whiteout":
+				entries.push({ path, type: "whiteout" });
+				continue;
+		}
+		throw new Error(`layer manifest entry ${path} is malformed`);
+	}
+	const manifest = normalizeManifest({
+		v: GUEST_LAYER_FORMAT_VERSION,
+		distro,
+		arch: raw.arch,
+		image: raw.image,
+		entries,
+	});
+	const unsafe = manifestStructureError(manifest);
+	if (unsafe) throw new Error(`refusing layer manifest: ${unsafe}`);
+	return manifest;
+}
+
+function ancestorsOf(path: string): string[] {
+	const out: string[] = [];
+	for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+		out.push(path.slice(0, i));
+	}
+	return out;
+}
+
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Where symlink `path -> target` leads, as a root-relative path ("" is the
+ * root), following the links in `links` through every component. Null when
+ * the chain does not end within {@link MAX_LINK_HOPS} hops. `visit` sees every
+ * path the chain passes through.
+ */
+function resolveLinkChain(
+	path: string,
+	target: string,
+	links: ReadonlyMap<string, string>,
+	visit: (resolved: string) => void,
+): string | null {
+	const lexical = (from: string, to: string) =>
+		posix.normalize(posix.join("/", posix.dirname(from), to)).replace(/^\/+|\/+$/g, "");
+	let cur = target.startsWith("/")
+		? posix.normalize(target).replace(/^\/+|\/+$/g, "")
+		: lexical(path, target);
+	for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+		visit(cur);
+		const parts = cur === "" ? [] : cur.split("/");
+		let next: string | null = null;
+		for (let k = 1; k <= parts.length; k++) {
+			const prefix = parts.slice(0, k).join("/");
+			const t = links.get(prefix);
+			if (t === undefined) continue;
+			const head = t.startsWith("/")
+				? posix.normalize(t).replace(/^\/+|\/+$/g, "")
+				: lexical(prefix, t);
+			const rest = parts.slice(k).join("/");
+			next = [head, rest].filter((s) => s !== "").join("/");
+			break;
+		}
+		if (next === null) return cur;
+		cur = next;
+	}
+	return null;
+}
+
+/** Symlinks of `entries` whose chain (through `extraLinks` too) reaches an excluded path or loops. */
+function unsafeLayerLinks(
+	entries: readonly LayerEntry[],
+	extraLinks: ReadonlyMap<string, string> = new Map(),
+): Map<string, string> {
+	const links = new Map(extraLinks);
+	for (const e of entries) {
+		if (e.type === "symlink") links.set(e.path, e.target);
+		else links.delete(e.path);
+	}
+	const out = new Map<string, string>();
+	for (const e of entries) {
+		if (e.type !== "symlink") continue;
+		let excluded = "";
+		const end = resolveLinkChain(e.path, e.target, links, (p) => {
+			if (!excluded && p !== "" && isExcludedLayerPath(p)) excluded = p;
+		});
+		if (end === null) out.set(e.path, `symlink ${e.path} -> ${e.target} does not resolve`);
+		else if (excluded) {
+			out.set(e.path, `symlink ${e.path} -> ${e.target} leads to excluded /${excluded}`);
+		}
+	}
+	return out;
+}
+
+/**
+ * Why `manifest` cannot be applied without writing through a link or
+ * wedging halfway, or null. Refuses an entry with a non-directory ancestor in
+ * the manifest (or a symlink ancestor in `from`, the layer the target holds
+ * now), and symlinks that lead, directly or through a chain of links, to an
+ * excluded path.
+ */
+export function manifestStructureError(
+	manifest: LayerManifest,
+	from?: LayerManifest | null,
+): string | null {
+	const byPath = new Map(manifest.entries.map((e) => [e.path, e]));
+	// Every link the target holds counts, unless the new layer puts the identical
+	// link there: a link the new layer turns into a directory is removed first
+	// (planApply), anything else beneath one is refused here.
+	const held = new Map<string, string>();
+	for (const e of from?.entries ?? []) {
+		if (e.type !== "symlink") continue;
+		const next = byPath.get(e.path);
+		if (next?.type === "symlink" && next.target === e.target) continue;
+		held.set(e.path, e.target);
+	}
+	// A path whose type changes is removed before extraction; one that holds an
+	// excluded path cannot be removed, so the layer is refused instead.
+	for (const e of from?.entries ?? []) {
+		const next = byPath.get(e.path);
+		if (!next || e.type === "whiteout" || next.type === "whiteout" || next.type === e.type)
+			continue;
+		if (holdsExcludedPath(e.path)) {
+			return `${e.path} changes from a ${e.type} to a ${next.type} but holds excluded paths, so it cannot be removed first`;
+		}
+	}
+	for (const e of manifest.entries) {
+		for (const parent of ancestorsOf(e.path)) {
+			const p = byPath.get(parent);
+			if (p && p.type !== "dir") return `${e.path} lies beneath ${parent}, which is a ${p.type}`;
+			if (!p && held.has(parent)) return `${e.path} lies beneath symlink ${parent} on the target`;
+		}
+	}
+	const unsafe = unsafeLayerLinks(manifest.entries, held);
+	const first = unsafe.values().next();
+	return first.done ? null : first.value;
+}
+
+/** Entries of `entries` with a non-directory ancestor among them. */
+function entriesUnderNonDirs(entries: readonly LayerEntry[]): Set<string> {
+	const byPath = new Map(entries.map((e) => [e.path, e]));
+	const out = new Set<string>();
+	for (const e of entries) {
+		for (const parent of ancestorsOf(e.path)) {
+			const p = byPath.get(parent);
+			if (p && p.type !== "dir") {
+				out.add(e.path);
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+/**
+ * Whether two entries put the same thing at a path. Modification times are
+ * ignored: two hosts that install the same bytes at different times agree.
+ */
+function sameEntry(a: LayerEntry | undefined, b: LayerEntry | undefined): boolean {
+	if (!a || !b) return a === b;
+	if (a.type !== b.type || a.path !== b.path) return false;
+	switch (a.type) {
+		case "file": {
+			const o = b as LayerFileEntry;
+			return a.hash === o.hash && a.mode === o.mode && a.uid === o.uid && a.gid === o.gid;
+		}
+		case "dir": {
+			const o = b as LayerDirEntry;
+			return a.mode === o.mode && a.uid === o.uid && a.gid === o.gid && !!a.opaque === !!o.opaque;
+		}
+		case "symlink": {
+			const o = b as LayerSymlinkEntry;
+			return a.target === o.target && a.uid === o.uid && a.gid === o.gid;
+		}
+		default:
+			return true;
+	}
+}
+
+/** Whether two manifests describe the same layer (modification times aside). */
+export function sameLayer(a: LayerManifest, b: LayerManifest): boolean {
+	if (a.entries.length !== b.entries.length) return false;
+	const other = new Map(b.entries.map((e) => [e.path, e]));
+	return a.entries.every((e) => sameEntry(e, other.get(e.path)));
+}
+
+export interface MergeResult {
+	manifest: LayerManifest;
+	/** Paths both sides changed differently; the newer change won. */
+	conflicts: string[];
+}
+
+function entryTime(e: LayerEntry | undefined): number {
+	return e && e.type !== "whiteout" ? e.mtime : 0;
+}
+
+/**
+ * Three-way merge of two layers that diverged from `base`. A path one side
+ * changed takes that side's entry; a path both changed differently takes the
+ * newer entry (remote on a tie) and is reported.
+ */
+export function mergeManifests(
+	base: LayerManifest | null,
+	local: LayerManifest,
+	remote: LayerManifest,
+): MergeResult {
+	const b = new Map((base?.entries ?? []).map((e) => [e.path, e]));
+	const l = new Map(local.entries.map((e) => [e.path, e]));
+	const r = new Map(remote.entries.map((e) => [e.path, e]));
+	const paths = new Set([...b.keys(), ...l.keys(), ...r.keys()]);
+	const out: LayerEntry[] = [];
+	const conflicts: string[] = [];
+	for (const path of paths) {
+		const be = b.get(path);
+		const le = l.get(path);
+		const re = r.get(path);
+		let pick: LayerEntry | undefined;
+		if (sameEntry(le, re)) pick = re ?? le;
+		else if (sameEntry(be, le)) pick = re;
+		else if (sameEntry(be, re)) pick = le;
+		else {
+			pick = entryTime(le) > entryTime(re) ? le : re;
+			conflicts.push(path);
+		}
+		if (pick) out.push(pick);
+	}
+	// A path whose winning parent is not a directory follows that parent: dropped and reported.
+	const orphans = entriesUnderNonDirs(out);
+	for (const path of orphans) if (!conflicts.includes(path)) conflicts.push(path);
+	conflicts.sort();
+	return {
+		manifest: normalizeManifest({ ...remote, entries: out.filter((e) => !orphans.has(e.path)) }),
+		conflicts,
+	};
+}
+
+/** Steps that turn a guest whose layer is `from` into one whose layer is `to`. */
+export interface ApplyPlan {
+	/** Paths to delete through the merged root, deepest first. */
+	removals: string[];
+	/** Entries to write, parents first. */
+	writes: Exclude<LayerEntry, LayerWhiteoutEntry>[];
+	/** Directories whose children outside `to` are removed. */
+	opaqueDirs: string[];
+	/**
+	 * Paths `from` changed that `to` leaves to the image. The merged root
+	 * cannot restore an image file, so they are deleted instead.
+	 */
+	unrestorable: string[];
+}
+
+export function planApply(from: LayerManifest | null, to: LayerManifest): ApplyPlan {
+	const have = new Map((from?.entries ?? []).map((e) => [e.path, e]));
+	const want = new Map(to.entries.map((e) => [e.path, e]));
+	const removals: string[] = [];
+	const writes: ApplyPlan["writes"] = [];
+	const opaqueDirs: string[] = [];
+	const unrestorable: string[] = [];
+	for (const e of to.entries) {
+		const prev = have.get(e.path);
+		if (e.type === "whiteout") {
+			if (prev?.type !== "whiteout") removals.push(e.path);
+			continue;
+		}
+		// A path whose entry type changes is removed before extraction, so tar
+		// never writes through (or into) what the target holds there now.
+		if (prev && prev.type !== "whiteout" && prev.type !== e.type) removals.push(e.path);
+		if (e.type === "dir" && e.opaque && !sameEntry(prev, e)) opaqueDirs.push(e.path);
+		if (!sameEntry(prev, e)) writes.push(e);
+	}
+	for (const [path, prev] of have) {
+		if (want.has(path) || prev.type === "whiteout") continue;
+		removals.push(path);
+		unrestorable.push(path);
+	}
+	// Excluded paths (and paths holding one) are never the layer's to delete.
+	const safeRemovals = removals.filter((p) => !holdsExcludedPath(p));
+	safeRemovals.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+	// Links last, so nothing the plan writes can pass through one it just made.
+	const ordered = [
+		...writes.filter((e) => e.type !== "symlink"),
+		...writes.filter((e) => e.type === "symlink"),
+	];
+	return {
+		removals: safeRemovals,
+		writes: ordered,
+		opaqueDirs,
+		unrestorable: unrestorable.filter((p) => !isExcludedLayerPath(p)).sort(),
+	};
+}
+
+/** Every object hash `manifest` names. */
+export function manifestObjects(manifest: LayerManifest): Map<string, number> {
+	const out = new Map<string, number>();
+	for (const e of manifest.entries) if (e.type === "file") out.set(e.hash, e.size);
+	return out;
+}
+
+/** Totals for the replicated row and limit checks. */
+export function manifestTotals(manifest: LayerManifest): { files: number; bytes: number } {
+	let files = 0;
+	let bytes = 0;
+	for (const e of manifest.entries) {
+		if (e.type !== "file") continue;
+		files++;
+		bytes += e.size;
+	}
+	return { files, bytes };
+}
