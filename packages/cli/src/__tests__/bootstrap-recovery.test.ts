@@ -402,6 +402,57 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			[],
 		);
 	});
+
+	// Bun's bundled SQLite (Linux, Windows) does not enable URI filenames, so a
+	// `file:` source opens a literal relative path and fails SQLITE_CANTOPEN.
+	// macOS links Apple's SQLite, which accepts URIs, so assert the open target
+	// directly rather than relying on the platform to reject it.
+	for (const sidecars of ["with its WAL", "without sidecars"] as const) {
+		it(`opens the backup source by plain path ${sidecars}, including # % and spaces`, async () => {
+			const special = process.platform === "win32" ? "reseed path #%" : "reseed path #?%";
+			const configDir = await makeConfigDir(special);
+			const dataDir = dataDirFor(configDir);
+			const dbPath = join(dataDir, "bound.db");
+			fs.mkdirSync(dataDir, { recursive: true });
+			writeWalFixture(dbPath);
+			if (sidecars === "without sidecars") {
+				// A WAL-mode main file whose WAL was checkpointed and removed.
+				{
+					using writer = new Database(dbPath);
+					writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+				}
+				for (const path of [`${dbPath}-wal`, `${dbPath}-shm`]) fs.rmSync(path, { force: true });
+				expect(readFileSync(dbPath)[18]).toBe(2); // WAL read version in the header
+			}
+			const sources: string[] = [];
+			const prepare = Database.prototype.prepare;
+			const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+				this: Database,
+				sql,
+				...params
+			) {
+				if (sql === "VACUUM INTO ?") sources.push(this.filename);
+				return prepare.call(this, sql, ...params);
+			});
+			try {
+				await boot(configDir, { reseed: true });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(sources).toHaveLength(1);
+			expect(sources[0]).not.toMatch(/^file:/);
+			expect(sources[0]).not.toContain("immutable");
+			if (sidecars === "with its WAL") expect(sources[0]).toBe(dbPath);
+			const backups = await Array.fromAsync(
+				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
+			);
+			expect(backups).toHaveLength(1);
+			using backup = new Database(join(dataDir, backups[0]!), { readonly: true });
+			expect(backup.query("SELECT value FROM reseed_probe").all()).toEqual([
+				{ value: "committed in WAL" },
+			]);
+		});
+	}
 });
 
 describe("initBootstrap — PID lockfile handling", () => {

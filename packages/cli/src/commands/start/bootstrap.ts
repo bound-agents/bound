@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
+	constants,
+	copyFileSync,
 	existsSync,
 	fsyncSync,
 	linkSync,
@@ -20,7 +22,6 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
 	loadModelBackendsConfig,
 	recoverRelayOwnedClientToolCalls,
@@ -206,14 +207,20 @@ function backupReseedDatabase(dbPath: string): string {
 	try {
 		const stagedDb = join(stagingDir, "snapshot.db");
 		{
-			// SQLite's normal read-only open may require WAL/SHM files even when no
-			// WAL exists (for example, after a partial wipe). With Bound stopped and
-			// no journal to recover, immutable mode can read the main file alone.
-			const sourcePath = pathToFileURL(dbPath);
-			if (!pathExists(`${dbPath}-wal`) && !pathExists(`${dbPath}-journal`)) {
-				sourcePath.searchParams.set("immutable", "1");
+			// Open by plain path: Bun's bundled SQLite (Linux, Windows) does not enable
+			// URI filenames, so a `file:` URL fails there with SQLITE_CANTOPEN.
+			// A read-only open of a WAL-mode file needs its -wal, which it cannot
+			// create. With no WAL or journal there is nothing to recover and the main
+			// file holds every committed page, so read a private copy instead; the
+			// copy can grow its own sidecars without touching the source.
+			const hasJournal = pathExists(`${dbPath}-wal`) || pathExists(`${dbPath}-journal`);
+			let sourcePath = dbPath;
+			if (!hasJournal) {
+				sourcePath = join(stagingDir, "source.db");
+				copyFileSync(dbPath, sourcePath, constants.COPYFILE_EXCL);
+				chmodSync(sourcePath, 0o600);
 			}
-			using source = new Database(sourcePath.href, { readonly: true });
+			using source = new Database(sourcePath, { readonly: hasJournal, create: false });
 			// SQLite reads the database and committed WAL frames as one snapshot.
 			const vacuum = source.prepare("VACUUM INTO ?");
 			try {
