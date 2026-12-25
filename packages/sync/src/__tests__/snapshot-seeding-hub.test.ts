@@ -441,11 +441,9 @@ describe("clearSyncedTables", () => {
 	let db: Database;
 	let transport: WsTransport;
 
-	// A reseed wipes only the consistency tables; a missing one throws, so the
-	// happy path needs them all present. connector_handles stands in for every
-	// synced table outside that set, which must survive the clear.
-	const SYNCED_TABLES = [...CONSISTENCY_TABLES];
-	const NON_CONSISTENCY_TABLE = "connector_handles";
+	// Explicit reseed preserves appended tables a legacy hub cannot restore.
+	const SYNCED_TABLES = CONSISTENCY_TABLES.slice(0, CONSISTENCY_TABLES.indexOf("api_usage") + 1);
+	const PRESERVED_TABLE = "connector_handles";
 
 	beforeEach(() => {
 		db = new Database(":memory:");
@@ -455,7 +453,7 @@ describe("clearSyncedTables", () => {
 		for (const t of SYNCED_TABLES) {
 			db.exec(`CREATE TABLE ${t} (id TEXT PRIMARY KEY)`);
 		}
-		db.exec(`CREATE TABLE ${NON_CONSISTENCY_TABLE} (id TEXT PRIMARY KEY)`);
+		db.exec(`CREATE TABLE ${PRESERVED_TABLE} (id TEXT PRIMARY KEY)`);
 		transport = new WsTransport({
 			db,
 			siteId: "spoke-site",
@@ -469,11 +467,11 @@ describe("clearSyncedTables", () => {
 		db.close();
 	});
 
-	it("deletes rows from every consistency table and leaves other synced tables alone", () => {
+	it("clears the original consistency set and preserves appended tables", () => {
 		for (const t of SYNCED_TABLES) {
 			db.run(`INSERT INTO ${t} (id) VALUES ('row-1'), ('row-2')`);
 		}
-		db.run(`INSERT INTO ${NON_CONSISTENCY_TABLE} (id) VALUES ('alias-1')`);
+		db.run(`INSERT INTO ${PRESERVED_TABLE} (id) VALUES ('alias-1')`);
 		expect((db.query("SELECT COUNT(*) c FROM users").get() as { c: number }).c).toBe(2);
 		expect((db.query("SELECT COUNT(*) c FROM skills").get() as { c: number }).c).toBe(2);
 
@@ -482,9 +480,9 @@ describe("clearSyncedTables", () => {
 		for (const t of SYNCED_TABLES) {
 			expect((db.query(`SELECT COUNT(*) c FROM ${t}`).get() as { c: number }).c).toBe(0);
 		}
-		expect(
-			(db.query(`SELECT COUNT(*) c FROM ${NON_CONSISTENCY_TABLE}`).get() as { c: number }).c,
-		).toBe(1);
+		expect((db.query(`SELECT COUNT(*) c FROM ${PRESERVED_TABLE}`).get() as { c: number }).c).toBe(
+			1,
+		);
 	});
 
 	it("throws and rolls back the whole clear when a synced table is missing", () => {

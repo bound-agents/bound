@@ -425,17 +425,18 @@ describe("WsTransport — hub-side row pull streaming", () => {
 		expect(got.has("only")).toBe(true);
 	});
 
-	it("handleRowPullAck advances the peer cursor and triggers a changelog drain", () => {
+	it("row pull acknowledgement does not fabricate a changelog checkpoint", () => {
 		registerStub(hub.transport, peerSiteId, symKey);
-		// Seed a sync_state row so updatePeerCursor has a target.
-		hub.db.run("INSERT OR IGNORE INTO sync_state (peer_site_id) VALUES (?)", [peerSiteId]);
-		const ti = hub.transport as unknown as TransportInternals;
-		expect(() => ti.handleRowPullAck(peerSiteId, { request_id: "rpr-1" })).not.toThrow();
-		const row = hub.db
-			.query("SELECT last_received, last_sent FROM sync_state WHERE peer_site_id = ?")
-			.get(peerSiteId) as { last_received: string | null; last_sent: string | null } | null;
-		expect(row?.last_received).toBeTruthy();
-		expect(row?.last_sent).toBeTruthy();
+		const hlc = "2026-01-01T00:00:00.000Z_0001_spoke";
+		hub.db.run("INSERT INTO sync_state (peer_site_id, last_received) VALUES (?, ?)", [
+			peerSiteId,
+			hlc,
+		]);
+		const before = hub.db.query("SELECT * FROM sync_state WHERE peer_site_id = ?").get(peerSiteId);
+		hub.transport.handleRowPullAck(peerSiteId, { request_id: "rpr-1" });
+		expect(hub.db.query("SELECT * FROM sync_state WHERE peer_site_id = ?").get(peerSiteId)).toEqual(
+			before,
+		);
 	});
 
 	it("continueRowPull is a no-op when no row-pull state is parked", () => {

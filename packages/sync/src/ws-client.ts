@@ -639,7 +639,7 @@ export class WsSyncClient {
 				undefined,
 				this.instanceId,
 			);
-			this.config.wsTransport.drainChangelog(this.config.hubSiteId);
+			this.config.wsTransport.drainChangelog(this.config.hubSiteId, { reconnect: true });
 			// Resume in-flight spool transfers (retained token) and begin pending
 			// peer-targeted ones (R-DW10) — the push path only covers rows written
 			// while connected; reconnect must drain what accumulated while dark.

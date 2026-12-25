@@ -124,8 +124,8 @@ Per-peer checkpoints live in the local-only `sync_state` table (`peer_site_id` p
 
 | Column | Role | Advancement rule |
 |---|---|---|
-| `last_received` | Inbound HLC watermark | Highest `hlc` applied from this peer (`CHANGELOG_PUSH`, `SNAPSHOT_ACK`, `ROW_PULL_ACK`) |
-| `last_sent` | Optimistic outbound send cursor | Highest `hlc` written to the peer's socket; drives `drainChangelog` catch-up |
+| `last_received` | Inbound HLC watermark | Highest `hlc` applied from this peer (`CHANGELOG_PUSH`, legacy `SNAPSHOT_ACK`) |
+| `last_sent` | Optimistic outbound send cursor | Highest `hlc` written to the peer's current socket; a new socket replays from `last_confirmed` |
 | `last_confirmed` | Authoritative peer-ack watermark | Monotonic (`MAX(last_confirmed, excluded.last_confirmed)`); advanced **only** on `CHANGELOG_ACK` and `SNAPSHOT_ACK`, never on optimistic send |
 | `last_sync_at` | Wall-clock ISO 8601 timestamp | Updated on every `updatePeerCursor` upsert |
 | `sync_errors` | Consecutive failure counter | Incremented on handshake/transport errors (`incrementSyncErrors`); zeroed on handshake success (`resetSyncErrors`) |
@@ -153,7 +153,7 @@ Two read helpers govern safety-critical boundaries:
 
 `WsSyncClient` rewrites `sync.hub` (`http(s)://` -> `ws(s)://.../sync/ws`) and manages the spoke session:
 
-- **Open sequence (`handleOpen`):** Clears handshake errors (`resetSyncErrors`), registers the hub in `WsTransport` (which immediately starts `VAULT_KEY_SYNC` if configured), runs `drainChangelog(hubSiteId)` and `drainDurableWorkSpool(hubSiteId, "reconnect")`, clears `CONSISTENCY_TABLES` once when booted with `reseed: true`, and runs `runBackfill` immediately on first connect or after a `15s` settle timer (`reconnectBackfillDelayMs`) on reconnects.
+- **Open sequence (`handleOpen`):** Clears handshake errors (`resetSyncErrors`), registers the hub in `WsTransport` (which immediately starts `VAULT_KEY_SYNC` if configured), replays the changelog from `last_confirmed`, and drains the durable work spool. With `reseed: true` it clears the original reseed table set (the consistency list through `api_usage`) once. It runs `runBackfill` immediately on first connect or after a `15s` settle timer (`reconnectBackfillDelayMs`) on reconnects.
 - **Reconnect backoff:** After close or dial failure, `scheduleReconnect()` waits `reconnectInterval + 0–25% jitter` (starting at `1s`, doubling up to `sync.ws.reconnect_max_interval`, default **`10s`**). The interval resets to `1s` only after a post-handshake frame decodes (`markConnectionHealthy`). `forceReconnect(reason)` cycles the current socket and dials on the next tick (`0ms`) without altering the backoff interval.
 - **Four liveness watchdogs:**
   - *Handshake deadline (`sync.ws.handshake_timeout_ms`, default `20,000ms`):* Tears down half-open `CONNECTING` or unverified sockets that fire neither `open` nor `close` and schedules reconnect. A socket `error` before `open` ends the attempt immediately instead: `handleError()` records the reason on the `ws.handshake` span (`outcome: error`, phase `upgrade`) and `sync_state.sync_errors`, detaches the socket, and schedules reconnect without waiting for `close`; a late `close` from that socket is ignored.
@@ -181,6 +181,8 @@ Hubs always report `isCredentialsCatchUpComplete() === true`. On a spoke, creden
 ### Consistency Exchange, Seeding, and Bucketed Digests
 
 `seedNewPeer` on the hub initializes the spoke's `sync_state` row and delegates initial hydration to spoke-initiated `runBackfill` (`SNAPSHOT_*` and `RESEED_REQUEST` remain supported, splitting rows whose TEXT columns exceed `1 MiB` into a skeleton row plus binary-searched `<= 4 MiB` `col_chunk_*` frames; `removePeer` deletes `sync_state` if a peer disconnects mid-snapshot so `HLC_ZERO` cannot block pruning). `runBackfill` enforces a `5m` cooldown (`BACKFILL_COOLDOWN_MS`) and `5m` request timeout, saving partial pages and `(tableIndex, offset, bucketScope)` in `consistencyResumeState` if a stream times out or disconnects.
+
+Full backfills name every consistency table, including `agents`, `connector_handles`, `webhooks`, `rss_feeds`, `checks`, and `client_sessions`. An older spoke's empty table request still selects the original prefix ending at `api_usage`. Consistency compares tombstones as well as live rows. It does not prove a changelog prefix was delivered, so completion never advances sync checkpoints.
 
 - **Table list and row hashes (`packages/core/src/change-log.ts`, `consistency.ts`, `row-hash-cache.ts`):** `CONSISTENCY_TABLES` has append-only ordering because `table_index`, `next_table_index`, and `resume_table_index` index into it; peers running different lengths ignore unknown trailing tables rather than treating them as drift. Both sides filter rows via `syncableWhereClause` (`messages.role != 'system'`). Row hashes come from the trigger-invalidated `row_state_hashes` cache: SHA-256 over canonical column JSON excluding `modified_at` on every table **except `hosts`** (`MODIFIED_AT_STATE_TABLES`, cached with `"rsh2:"`), where heartbeat-only `modified_at` updates carry liveness state. `mergeDiffEntries` compares `consistencyOrderingSelect` (`modified_at`, or fixed-width `printf('%020d|%s|%s', generation, modified_at, updated_by)` on `credentials`), fabricating `change_log` entries in `1,000`-row batches for local-only and strictly-newer local rows and pulling remote-only, remote-newer, and tied rows via `ROW_PULL_REQUEST` (`100` PKs/batch).
 - **Whole-table (`v1:`) and 64-bucket (`b1:` / `bt1:`) digests (`packages/core/src/row-buckets.ts`):**
@@ -224,7 +226,7 @@ Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 +
 | `0x22` | `SYNC_STREAM_CANCEL` | spoke -> hub | `{ stream: "consistency" \| "row_pull", request_id }`; sent on requester timeout, scoped to the current connection and request. Older hubs ignore unknown frame types. |
 | `0x30` | `ROW_PULL_REQUEST` | spoke -> hub | `{ request_id, tables: [{ table, pks }] }` pull of missing/remote-newer rows |
 | `0x31` | `ROW_PULL_RESPONSE` | hub -> spoke | `{ request_id, table_name, rows, last, col_chunk_*? }` pulled row batch |
-| `0x32` | `ROW_PULL_ACK` | spoke -> hub | `{ request_id }` initial-connect pull completion; advances `last_received`/`last_sent` and drains changelog |
+| `0x32` | `ROW_PULL_ACK` | spoke -> hub | `{ request_id }` initial-connect pull completion; nudges normal changelog drain without advancing a cursor |
 | `0x40` | `SPOOL_TRANSFER` | sender -> peer | `{ entries }` immutable `durable_work` row identity plus sender generation `token` |
 | `0x41` | `SPOOL_TRANSFER_ACK` | peer -> sender | `{ entries: [{ id, token }] }` token-fenced durability confirmation |
 | `0x50` | `VAULT_KEY_SYNC` | both | `{ keys }` encrypted-session exchange of symmetric credential-vault key rings |
@@ -238,9 +240,9 @@ Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 +
 
 At boot, `drainFreelistOnStartup(db)` runs `PRAGMA incremental_vacuum(freePages)` immediately whenever `PRAGMA freelist_count >= 1000`. Each `startPruningLoop` tick then executes five local cleanup steps (pruning failures are non-fatal; `change_log` and `durable_work` are local tables, so physical `DELETE` is valid):
 
-1. **`pruneChangeLog(db, determinePruningMode(db))`:**
+1. **`pruneChangeLog(db, determinePruningMode(db))`:** Deletes at most `1,000` entries per statement, oldest HLC first. A saturated batch schedules another batch on the next event-loop turn. Each batch recalculates its deletion limit.
    - *`"single-host"` (`sync_state` has 0 rows):* Keeps the newest `100,000` `change_log` entries so history remains available if multi-host sync is enabled later, deleting older HLCs.
-   - *`"multi-host"` (`sync_state` has >= 1 row):* Deletes `change_log WHERE hlc <= getMinConfirmedHlc(db)`. When `minHlc === HLC_ZERO` (any registered peer has never acknowledged), nothing is deleted; an offline spoke holds `MIN(last_confirmed)` fixed until it catches up.
+   - *`"multi-host"` (`sync_state` has >= 1 row):* Deletes only through `MIN(last_confirmed)`, including disconnected peers. When any tracked peer has never acknowledged, nothing is deleted. There is no multi-host entry cap.
 2. **`pruneRelayCycles(db, 30)`:** Deletes local `relay_cycles` telemetry older than 30 days.
 3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour.
 4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `boundctl workspool purge`.

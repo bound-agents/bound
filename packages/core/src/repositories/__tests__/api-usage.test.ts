@@ -27,7 +27,7 @@ const base = {
 describe("api_usage (#615)", () => {
 	it("is registered as an append-only synced, consistency-checked table", () => {
 		expect(TABLE_REDUCER_MAP.api_usage).toBe("append-only");
-		expect(CONSISTENCY_TABLES.at(-1)).toBe("api_usage");
+		expect(CONSISTENCY_TABLES).toContain("api_usage");
 	});
 
 	it("records through the outbox and never touches turns or daily_summary", () => {

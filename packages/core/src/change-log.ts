@@ -36,9 +36,8 @@ export const SYNCED_TABLE_NAMES = Object.keys(TABLE_REDUCER_MAP) as SyncedTableN
 
 /**
  * Tables covered by cross-host consistency checks, table-state digests, and
- * auto-backfill. Narrower than SYNCED_TABLE_NAMES on purpose: the wire
- * protocol with live peers compares exactly this set in this order, so
- * widening it changes consistency/digest/backfill behaviour cluster-wide.
+ * auto-backfill. Covers all synced tables; the prefix ending at api_usage
+ * is the implicit list requested by older spokes.
  *
  * Order is append-only. A responder streams tables in this order and reports
  * `table_index` / `next_table_index` against it, and a requester echoes that
@@ -71,6 +70,12 @@ export const CONSISTENCY_TABLES: readonly SyncedTableName[] = [
 	"mcp_auth_challenges",
 	// #615: appended last for the same reason.
 	"api_usage",
+	"agents",
+	"connector_handles",
+	"webhooks",
+	"rss_feeds",
+	"checks",
+	"client_sessions",
 ];
 
 /** Primary key column per synced table. Defaults to "id" for all others. */

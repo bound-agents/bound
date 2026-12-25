@@ -2,6 +2,7 @@ import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { insertRow } from "../../change-log";
 import { applyMetricsSchema } from "../../metrics-schema";
+import { computePkBucket } from "../../row-buckets";
 import { applySchema } from "../../schema";
 import {
 	prepareOutboxAuditEvidence,
@@ -111,15 +112,18 @@ describe("outbox audit repository", () => {
 		expect(resumed.map(({ rows }) => rows)).toMatchObject([[auditRow("file-01-same")]]);
 	});
 
-	it("rotates non-digest tables by rowid, counting filtered visits", () => {
+	it("restarts client-session rotation when upgrading from a rowid cursor", () => {
+		const stable = "stable-same";
+		const fresh = "fresh-same";
+		const bucket = computePkBucket(stable);
 		db.run(
 			`INSERT INTO client_sessions (rowid, id, connection_id, thread_id, site_id, created_at, modified_at)
-			VALUES (1, 'stable', 'conn', 'thread', 'site', ?, ?), (2, 'fresh', 'conn', 'thread', 'site', ?, ?)`,
-			[OLD, LOWER, OLD, NEW],
+			VALUES (5, ?, 'conn', 'thread', 'site', ?, ?), (6, ?, 'conn', 'thread', 'site', ?, ?)`,
+			[stable, OLD, LOWER, fresh, OLD, NEW],
 		);
 		const pages = prepareOutboxAuditPages(db, "client_sessions", LOWER, UPPER, { rowid: 3 });
 		expect([...(pages ?? [])]).toEqual([
-			{ rows: [{ ...auditRow("stable"), cursor: 1 }], visited: 2, next: { rowid: 1 } },
+			{ rows: [{ ...auditRow(stable), bucket }], visited: 2, next: { bucket, pk: fresh } },
 		]);
 		expect([...(prepareOutboxAuditPages(db, "client_sessions", NEW, UPPER) ?? [])]).toEqual([]);
 		expect(prepareOutboxAuditPages(db, "turns", LOWER, UPPER)).toBeNull();

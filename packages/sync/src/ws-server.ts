@@ -108,7 +108,7 @@ export interface WsServerConfig {
 		removePeer: (peerSiteId: string) => void;
 		handleChangelogPush: (peerSiteId: string, payload: ChangelogPushPayload) => void;
 		handleChangelogAck: (peerSiteId: string, payload: ChangelogAckPayload) => void;
-		drainChangelog: (peerSiteId: string) => void;
+		drainChangelog: (peerSiteId: string, opts?: { reconnect?: boolean }) => void;
 		/** Re-drain a changelog range refused under backpressure (#305). */
 		resumeChangelogDrain?: (peerSiteId: string) => void;
 		handleRelaySend: (sourceSiteId: string, payload: RelaySendPayload) => void;
@@ -412,12 +412,11 @@ export function createWsHandlers(config: WsServerConfig): {
 				ws.data.siteId,
 			);
 
-			// Seed new peers with a full DB snapshot before the normal
-			// changelog drain (which only contains entries newer than
-			// what the pruning window already deleted).
+			// Register the cursor before replay. A new spoke pulls materialized
+			// rows separately to cover history that was already pruned.
 			config.wsTransport.seedNewPeer(ws.data.siteId);
 
-			config.wsTransport.drainChangelog(ws.data.siteId);
+			config.wsTransport.drainChangelog(ws.data.siteId, { reconnect: true });
 			config.wsTransport.drainDurableWorkSpool(ws.data.siteId, "reconnect");
 		}
 	};

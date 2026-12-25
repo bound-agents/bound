@@ -252,6 +252,37 @@ describe("routing tables in the consistency exchange (#437)", () => {
 		expect(result).toMatchObject({ backfilled: 0, requested: 0, pulled: 0, tables: 0 });
 	});
 
+	it("serves the v0.0.333 table prefix for an empty wire request", async () => {
+		const transport = cluster.spokes[0].wsTransport;
+		const tables = await transport.requestConsistency([]);
+		const legacyCount = CONSISTENCY_TABLES.indexOf("api_usage") + 1;
+		expect([...tables.keys()]).toEqual(CONSISTENCY_TABLES.slice(0, legacyCount));
+	});
+
+	it("merges an appended table in both directions without resurrecting a tombstone", async () => {
+		const insertAgent = (db: Db, id: string, deleted: number, modifiedAt: string) =>
+			db.run(
+				"INSERT INTO agents (id, name, persona, created_at, modified_at, deleted) VALUES (?, ?, 'fixture', ?, ?, ?)",
+				[id, id, BASE, modifiedAt, deleted],
+			);
+		insertAgent(hubDb, "deleted-on-hub", 1, "2026-02-01T00:00:00.000Z");
+		insertAgent(spokeDb, "deleted-on-hub", 0, BASE);
+		insertAgent(spokeDb, "offline-spoke-write", 0, BASE);
+
+		const { result } = await runBackfill();
+		expect(result).toMatchObject({ backfilled: 1, requested: 1 });
+		await until(
+			"spoke received tombstone",
+			() => value(spokeDb, "SELECT deleted AS v FROM agents WHERE id = ?", "deleted-on-hub") === 1,
+		);
+		await until(
+			"hub received spoke write",
+			() =>
+				value(hubDb, "SELECT deleted AS v FROM agents WHERE id = ?", "offline-spoke-write") === 0,
+		);
+		expect(value(hubDb, "SELECT deleted AS v FROM agents WHERE id = ?", "deleted-on-hub")).toBe(1);
+	});
+
 	it("backfill repairs a spoke stuck on a pending mcp_auth_challenges row the hub resolved", async () => {
 		const insertChallenge = (db: Db, status: string, modifiedAt: string) =>
 			db.run(

@@ -211,6 +211,34 @@ describe("pruning", () => {
 			expect(allHlcs).toContain("2026-03-22T11:00:00.000Z_0008_site-a");
 		});
 
+		it("deletes at most 1,000 confirmed entries per call", () => {
+			db.run(`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < 2601)
+				INSERT INTO change_log SELECT printf('2026-03-22T10:00:00.000Z_%04x_site-a', n),
+				'semantic_memory', 'row', 'site-a', '2026-03-22T10:00:00Z', '{}' FROM seq`);
+			db.run("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)", [
+				"peer-1",
+				"2026-03-22T10:00:00.000Z_ffff_site-a",
+			]);
+			expect(pruneChangeLog(db, "multi-host")).toEqual({ deleted: 1000 });
+			expect(pruneChangeLog(db, "multi-host")).toEqual({ deleted: 1000 });
+			expect(pruneChangeLog(db, "multi-host")).toEqual({ deleted: 601 });
+		});
+
+		it("keeps an offline legacy peer's unacknowledged writes past the single-host bound", () => {
+			db.run(`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < 100003)
+				INSERT INTO change_log SELECT printf('2026-03-22T10:00:00.000Z_%08x_hub', n),
+				'semantic_memory', 'row', 'hub', '2026-03-22T10:00:00Z', '{}' FROM seq`);
+			const first = "2026-03-22T10:00:00.000Z_00000001_hub";
+			db.run("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)", [
+				"offline-legacy-spoke",
+				first,
+			]);
+
+			expect(pruneChangeLog(db, determinePruningMode(db))).toEqual({ deleted: 1 });
+			expect(pruneChangeLog(db, determinePruningMode(db))).toEqual({ deleted: 0 });
+			expect(db.query("SELECT COUNT(*) FROM change_log").values()).toEqual([[100002]]);
+		});
+
 		it("incremental_vacuum reclaims freed pages after pruning", () => {
 			// Insert enough data to create free pages when deleted
 			for (let i = 1; i <= 1000; i++) {

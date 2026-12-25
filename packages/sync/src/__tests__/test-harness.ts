@@ -479,6 +479,17 @@ const FULL_SCHEMA = `
 		deleted                INTEGER NOT NULL DEFAULT 0,
 		modified_at            TEXT NOT NULL
 	) STRICT;
+
+	CREATE TABLE agents (
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, persona TEXT NOT NULL, tools TEXT,
+		model_hint TEXT, retired_at TEXT, created_by_thread TEXT, created_at TEXT NOT NULL,
+		modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
+	) STRICT;
+	CREATE TABLE connector_handles (id TEXT PRIMARY KEY, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT;
+	CREATE TABLE webhooks (id TEXT PRIMARY KEY, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT;
+	CREATE TABLE rss_feeds (id TEXT PRIMARY KEY, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT;
+	CREATE TABLE checks (id TEXT PRIMARY KEY, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT;
+	CREATE TABLE client_sessions (id TEXT PRIMARY KEY, modified_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0) STRICT;
 `;
 
 export interface WsTestCluster {

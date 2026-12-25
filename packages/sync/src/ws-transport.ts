@@ -62,7 +62,6 @@ import {
 	buildAdvisoryChangedEvent,
 	classifyAppliedAdvisory,
 	createScopedTraceCollector,
-	generateHlc,
 	getTraceExporter,
 	HLC_ZERO,
 	isAdvisoryReopen,
@@ -491,6 +490,12 @@ type CoversEverySyncedTable<T extends readonly SyncedTableName[]> = [
 	? T
 	: { missingSyncedTables: Exclude<SyncedTableName, T[number]> };
 
+// Default wire order of the pre-expanded consistency exchange.
+const LEGACY_CONSISTENCY_TABLES = CONSISTENCY_TABLES.slice(
+	0,
+	CONSISTENCY_TABLES.indexOf("api_usage") + 1,
+);
+
 const SNAPSHOT_TABLE_ORDER = [
 	"users",
 	"hosts",
@@ -797,7 +802,7 @@ export class WsTransport {
 			}
 		}
 		this.snapshotStates.delete(peerSiteId);
-		// A reconnect re-drains from last_sent, which never advanced past the gap.
+		// The next connection resets last_sent to the durable acknowledgement.
 		this.changelogResendNeeded.delete(peerSiteId);
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
@@ -1549,7 +1554,7 @@ export class WsTransport {
 	 * - Handles backpressure: if sendFrame returns false, stores pending callback
 	 * - Sends drain_complete frame when done
 	 */
-	drainChangelog(peerSiteId: string): void {
+	drainChangelog(peerSiteId: string, opts?: { reconnect?: boolean }): void {
 		let __replicationDrain: ReturnType<typeof startReplicationDrain> | undefined;
 		let __replicationTerminal: [
 			"completed" | "empty" | "backpressured" | "yielded" | "skipped",
@@ -1581,7 +1586,13 @@ export class WsTransport {
 			}
 
 			const cursor = getPeerCursor(this.config.db, peerSiteId);
-			let cursorHlc = cursor?.last_sent ?? HLC_ZERO;
+			// Socket acceptance is not delivery. A new connection starts at the
+			// durable ACK, while writable resumes on this socket use last_sent.
+			const cursorStart = opts?.reconnect ? cursor?.last_confirmed : cursor?.last_sent;
+			if (opts?.reconnect && cursor && cursor.last_sent !== cursor.last_confirmed) {
+				updatePeerCursor(this.config.db, peerSiteId, { last_sent: cursor.last_confirmed });
+			}
+			let cursorHlc = cursorStart ?? HLC_ZERO;
 
 			// Page through missed entries with echo suppression instead of materializing
 			// the entire change_log backlog into memory at once: when a peer is behind
@@ -3138,8 +3149,12 @@ export class WsTransport {
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!this.config.isHub || !peer) return;
 
-		const requestedNames = payload.tables.length > 0 ? payload.tables : [...CONSISTENCY_TABLES];
-		const tables = CONSISTENCY_TABLES.filter((t) => requestedNames.includes(t));
+		// An empty table list from v0.0.333 means its original default list.
+		// New full requests name the tables so mixed-version resumes retain order.
+		const tables =
+			payload.tables.length === 0
+				? LEGACY_CONSISTENCY_TABLES
+				: CONSISTENCY_TABLES.filter((table) => payload.tables.includes(table));
 
 		if (tables.length === 0) {
 			this.config.logger?.warn("[consistency] No valid tables in request", {
@@ -4266,7 +4281,10 @@ export class WsTransport {
 	): Promise<{
 		tables: Map<string, ConsistencyTableData>;
 	}> {
-		const tables = await this.requestConsistencyWithWarmup(onlyTables ?? [], observer);
+		const tables = await this.requestConsistencyWithWarmup(
+			onlyTables ?? [...CONSISTENCY_TABLES],
+			observer,
+		);
 		return { tables };
 	}
 
@@ -4290,7 +4308,9 @@ export class WsTransport {
 	clearSyncedTables(): void {
 		this.config.db.exec("BEGIN IMMEDIATE");
 		try {
-			for (const table of CONSISTENCY_TABLES) {
+			// A legacy hub cannot restore the appended tables. Keep explicit reseed
+			// at its original destructive scope; routine backfill merges all tables.
+			for (const table of LEGACY_CONSISTENCY_TABLES) {
 				this.config.db.exec(`DELETE FROM ${table}`);
 			}
 			this.config.db.exec("COMMIT");
@@ -4825,18 +4845,8 @@ export class WsTransport {
 	handleRowPullAck(peerSiteId: string, _payload: { request_id: string }): void {
 		if (!this.config.isHub) return;
 
-		const now = new Date().toISOString();
-		const pullHlc = generateHlc(now, null, this.config.siteId);
-
-		updatePeerCursor(this.config.db, peerSiteId, {
-			last_received: pullHlc,
-			last_sent: pullHlc,
-		});
-
-		this.config.logger?.info("[row-pull] ACK received, cursor advanced", {
-			peerSiteId,
-			pullHlc,
-		});
+		// Row pull merges materialized state; it proves neither that the inbound
+		// outbox drained nor that the spoke applied an outbound HLC prefix.
 
 		this.drainChangelog(peerSiteId);
 	}

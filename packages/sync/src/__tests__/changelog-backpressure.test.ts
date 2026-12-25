@@ -193,6 +193,21 @@ describe("changelog backpressure ordering (#305)", () => {
 		expect(getPeerCursor(db, PEER)?.last_sent).toBe(hlcs[3]);
 	});
 
+	it("a replacement connection replays the sent-but-unacknowledged suffix", () => {
+		const first = persist(1);
+		const unacknowledged = persist(2);
+		transport.drainChangelog(PEER);
+		transport.handleChangelogAck(PEER, { cursor: first });
+		expect(getPeerCursor(db, PEER)?.last_sent).toBe(unacknowledged);
+
+		transport.removePeer(PEER);
+		delivered = [];
+		transport.addPeer(PEER, sendFrame, key);
+		transport.drainChangelog(PEER, { reconnect: true });
+		expect(delivered).toEqual([unacknowledged]);
+		expect(getConfirmedSyncWatermark(db, PEER)).toBe(first);
+	});
+
 	it("a delayed ACK for an earlier frame never rewinds last_sent (#602)", () => {
 		const drained = Array.from({ length: 250 }, (_, i) => persist(i + 1));
 		accept = (i) => i < 2; // two 100-entry batches accepted, third refused

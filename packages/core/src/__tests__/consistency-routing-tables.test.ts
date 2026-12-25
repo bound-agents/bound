@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import type { SyncedTableName } from "@bound/shared";
-import { CONSISTENCY_TABLES, getPkColumn } from "../change-log";
+import { CONSISTENCY_TABLES, getPkColumn, SYNCED_TABLE_NAMES } from "../change-log";
 import {
 	computeTableBucketDigests,
 	computeTableStateDigest,
@@ -98,7 +98,17 @@ describe("routing tables in CONSISTENCY_TABLES (#437)", () => {
 			"credentials",
 			"mcp_auth_challenges",
 			"api_usage",
+			"agents",
+			"connector_handles",
+			"webhooks",
+			"rss_feeds",
+			"checks",
+			"client_sessions",
 		]);
+	});
+
+	it("covers every synced table exactly once", () => {
+		expect([...CONSISTENCY_TABLES].sort()).toEqual([...SYNCED_TABLE_NAMES].sort());
 	});
 
 	for (const spec of ROUTING_TABLES) {
@@ -218,9 +228,12 @@ describe("mcp_auth_challenges in CONSISTENCY_TABLES", () => {
 	}
 
 	it("is appended after credentials, ahead of api_usage (#615)", () => {
-		expect(CONSISTENCY_TABLES.at(-1)).toBe("api_usage");
-		expect(CONSISTENCY_TABLES.at(-2)).toBe("mcp_auth_challenges");
-		expect(CONSISTENCY_TABLES.at(-3)).toBe("credentials");
+		const index = CONSISTENCY_TABLES.indexOf("mcp_auth_challenges");
+		expect(CONSISTENCY_TABLES.slice(index - 1, index + 2)).toEqual([
+			"credentials",
+			"mcp_auth_challenges",
+			"api_usage",
+		]);
 	});
 
 	it("has a digest bucket index and bucket-digest invalidation triggers", () => {
