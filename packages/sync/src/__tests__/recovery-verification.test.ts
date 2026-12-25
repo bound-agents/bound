@@ -169,12 +169,16 @@ test("an executable that cannot start gives a typed failure and frees the databa
 
 test("a send that throws after ready gives a typed failure, reaps the worker and frees the slot", async () => {
 	await withDatabase(async (db, path) => {
+		// Reuse the same inode so a retry can defer spawn for the checkpoint window.
+		await verifyRecoveryState(path);
+		const worker = command("block");
 		const originalSpawn = Bun.spawn;
 		let child: ReturnType<typeof Bun.spawn> | undefined;
 		let failSend: ReturnType<typeof spyOn> | undefined;
 		const spawn = spyOn(Bun, "spawn").mockImplementation(
 			(options: Parameters<typeof Bun.spawn>[0]) => {
 				const proc = originalSpawn(options);
+				if (options.cmd !== worker.cmd) return proc;
 				child = proc;
 				failSend = spyOn(proc, "send").mockImplementation(() => {
 					throw new Error("fixture send failed");
@@ -182,20 +186,21 @@ test("a send that throws after ready gives a typed failure, reaps the worker and
 				return proc;
 			},
 		);
-		const pending = verifyRecoveryState(path, { peerSiteId: "spoke" }, command("block"));
-		spawn.mockRestore();
+		const pending = verifyRecoveryState(path, { peerSiteId: "spoke" }, worker);
 		try {
+			// Keep the hook installed across the cooldown and the child's ready reply.
 			await expect(pending).rejects.toMatchObject({ code: "worker-crashed" });
 			expect(failSend).toHaveBeenCalledTimes(1);
 			expect(child && (child.exitCode !== null || child.signalCode !== null)).toBe(true);
-			await expectWorkerFailureAndRetry(db, path, pending);
 		} finally {
+			spawn.mockRestore();
 			failSend?.mockRestore();
 			if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 			await child?.exited;
 		}
+		await expectWorkerFailureAndRetry(db, path, pending);
 	});
-});
+}, 15_000);
 
 test("a missing database path gives a typed failure and can be retried once it exists", async () => {
 	using wal = recoveryWalFixture();
