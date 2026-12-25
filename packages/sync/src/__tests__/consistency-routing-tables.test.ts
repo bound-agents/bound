@@ -82,6 +82,9 @@ describe("routing tables in the consistency exchange (#437)", () => {
 			spokeCount: 1,
 			basePort: 0,
 			testRunId: `routing-${randomBytes(4).toString("hex")}`,
+			// Keep real digest rebuilds and wire exchanges without disk commits for
+			// each cold bucket. These cases do not reopen a DB or test durability.
+			inMemoryDb: true,
 		});
 		hubDb = cluster.hub.db;
 		spokeDb = cluster.spokes[0].db;
