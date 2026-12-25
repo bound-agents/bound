@@ -164,10 +164,16 @@ describe("guest layer tree capture and restore", () => {
 		// What readlink returns on Windows for a link made as ../../../etc/passwd.
 		symlinkSync("..\\..\\..\\etc\\passwd", join(src, "leak"));
 		symlinkSync("bin\\tool", join(src, "ok"));
+		// Windows gives an absolute target the current drive: /usr/bin/tool reads back as this.
+		symlinkSync("D:\\usr\\bin\\tool", join(src, "abs"));
 		const cap = capture(src, new GuestLayerStore(tmp()), { platform: "win32" });
 		expect(cap.skipped).toEqual(["leak"]);
-		expect(cap.manifest.entries).toMatchObject([{ path: "ok", target: "bin/tool" }]);
+		expect(cap.manifest.entries).toMatchObject([
+			{ path: "abs", target: "/usr/bin/tool" },
+			{ path: "ok", target: "bin/tool" },
+		]);
 		expect(hostLinkTarget("a\\b", "linux")).toBe("a\\b");
+		expect(hostLinkTarget("D:/usr", "linux")).toBe("D:/usr");
 	});
 
 	it("refuses on Windows a link target holding `\\`, which Windows reads as a separator", () => {

@@ -114,10 +114,13 @@ export function symlinkEscapesRoot(path: string, target: string): boolean {
 /**
  * A link target as read from the host filesystem, in the guest's `/` form.
  * Windows stores and reads link targets with `\` separators, which the
- * escape check would otherwise take as one name.
+ * escape check would otherwise take as one name, and gives an absolute target
+ * the current drive (`/usr/x` reads back as `D:\usr\x`), which it would take
+ * as relative.
  */
 export function hostLinkTarget(target: string, platform: NodeJS.Platform): string {
-	return platform === "win32" ? target.replaceAll("\\", "/") : target;
+	if (platform !== "win32") return target;
+	return target.replaceAll("\\", "/").replace(/^[A-Za-z]:(?=\/)/, "");
 }
 
 export interface CaptureOptions {
