@@ -6,6 +6,7 @@ import type { ChangelogPushPayload } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 /**
  * #305: a refused (backpressured) changelog push must never be skipped by a
@@ -62,6 +63,7 @@ describe("changelog backpressure ordering (#305)", () => {
 
 	beforeEach(() => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`
 			CREATE TABLE change_log (
 				hlc TEXT PRIMARY KEY,
@@ -268,6 +270,7 @@ describe("changelog echo suppression by topology role (#603)", () => {
 
 	function setup(siteId: string, isHub: boolean): void {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`
 			CREATE TABLE change_log (
 				hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL,
@@ -397,6 +400,7 @@ describe("hub send throw recovery (#305)", () => {
 	beforeEach(() => {
 		jest.useFakeTimers();
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`
 			CREATE TABLE change_log (
 				hlc TEXT PRIMARY KEY,

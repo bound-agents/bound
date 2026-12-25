@@ -108,7 +108,7 @@ The host that receives a trigger (the **producer**) always runs the agent loop l
 
 ### 23. Relay history is one range-pointer over confirmed-synced rows
 
-A delegation `range` segment may cover a `messages` row only when that row's latest `change_log` HLC is `<= getConfirmedSyncWatermark(db, peer)` (`sync_state.last_confirmed`, exported from `@bound/sync`). `last_confirmed` advances solely when the peer acknowledges a changelog batch or snapshot, never on `last_sent` or `last_received`. Everything newer than the watermark — or the entire history when the watermark is `HLC_ZERO` on cold start — travels as `inline` segments, guaranteeing that every row referenced by a range is already present on the consumer.
+A delegation `range` segment may cover a `messages` row only when that row's latest `change_log` HLC is `<= getConfirmedSyncWatermark(db, peer)` (exported from `@bound/sync`). The watermark uses `sync_state.last_confirmed` only if it is strictly below the first missed HLC of any pending recovery gap for that peer. `last_confirmed` advances solely when the peer acknowledges a changelog batch or snapshot, never on `last_sent` or `last_received`. Everything newer than the watermark travels as `inline` segments. If there is no confirmation or the stored confirmation reaches a pending gap, the watermark is `HLC_ZERO` and the entire history travels inline. This guarantees that every row referenced by a range is already present on the consumer.
 
 ### 14. Hub response-kind routing
 

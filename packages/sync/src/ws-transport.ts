@@ -70,6 +70,7 @@ import {
 	type VaultKeyRing,
 } from "@bound/shared";
 import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
+import { getRecoveryObligation } from "./recovery-obligation.js";
 import {
 	applyColumnChunk as applyColumnChunkFn,
 	applySnapshotRows,
@@ -313,6 +314,7 @@ interface PeerConnection {
 	ownerId?: string;
 	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
 	credentials: CredentialsCatchUpState;
+	reportedLegacyRecoveryGap?: boolean;
 }
 
 interface CredentialsCatchUpState {
@@ -866,7 +868,7 @@ export class WsTransport {
 
 		this.dropSyncStreams(peerSiteId);
 
-		if (wasSeeding) {
+		if (wasSeeding && !getRecoveryObligation(this.config.db, peerSiteId)) {
 			// Remove the HLC_ZERO cursor so pruning can resume for other peers.
 			this.config.db.run("DELETE FROM sync_state WHERE peer_site_id = ?", [peerSiteId]);
 			this.config.logger?.info(
@@ -1317,6 +1319,7 @@ export class WsTransport {
 			if (entriesToSend.length === 0) {
 				continue;
 			}
+			if (this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId)) continue;
 
 			const wireEntries = toChangelogWireEntries(entriesToSend);
 
@@ -1628,6 +1631,23 @@ export class WsTransport {
 					peerSiteId,
 				});
 				__replicationTerminal = ["skipped", 0];
+				return;
+			}
+
+			const gap = this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId);
+			if (gap) {
+				// A durable gap is not socket backpressure. Do not schedule a retry
+				// or claim that incremental catch-up finished.
+				this.changelogResendNeeded.delete(peerSiteId);
+				this.clearChangelogContinuation(peerSiteId);
+				if (!this.recoveryPeers.has(peerSiteId) && !peer.reportedLegacyRecoveryGap) {
+					peer.reportedLegacyRecoveryGap = true;
+					this.config.logger?.warn("[sync] Peer cannot recover its changelog gap; cursor pinned", {
+						peerSiteId,
+						firstMissedHlc: gap.first_missed_hlc,
+						prunedThroughHlc: gap.pruned_through_hlc,
+					});
+				}
 				return;
 			}
 

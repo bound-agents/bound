@@ -21,6 +21,7 @@ import type {
 	SnapshotEndPayload,
 } from "../ws-frames.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
@@ -186,6 +187,7 @@ describe("WsSyncClient — config mutators and URL derivation (direct constructi
 
 	beforeEach(async () => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`
 			CREATE TABLE sync_state (
 				peer_site_id TEXT PRIMARY KEY,
@@ -664,6 +666,7 @@ describe("WsSyncClient — handshake sync-error recording (direct construction)"
 
 	beforeEach(async () => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(`
 			CREATE TABLE sync_state (
 				peer_site_id TEXT PRIMARY KEY,

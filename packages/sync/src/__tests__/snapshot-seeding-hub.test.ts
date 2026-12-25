@@ -15,11 +15,13 @@ import { WsSyncClient } from "../ws-client.js";
 import type { SnapshotAckPayload, SnapshotChunkPayload } from "../ws-frames.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 // Minimal schema with the first few SNAPSHOT_TABLE_ORDER tables plus the
 // sync_state / change_log bookkeeping the seeding code reads.
 function createSeedSchema(db: Database): void {
 	db.run("PRAGMA journal_mode = WAL");
+	addRecoveryFixtureSchema(db);
 	db.exec(`
 		CREATE TABLE users (
 			id TEXT PRIMARY KEY,

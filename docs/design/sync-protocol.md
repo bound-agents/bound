@@ -132,7 +132,7 @@ Per-peer checkpoints live in the local-only `sync_state` table (`peer_site_id` p
 
 Two read helpers govern safety-critical boundaries:
 
-- **`getConfirmedSyncWatermark(db, peerSiteId)`:** Returns `last_confirmed` (or `HLC_ZERO` when absent). Sole anchor authority for segmented delegation ([invariant #23](../invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows)): a delegation `range` segment may cover a message only when its latest `change_log` HLC is `<= last_confirmed` across candidate targets (`HLC_ZERO` forces all segments inline).
+- **`getConfirmedSyncWatermark(db, peerSiteId)`:** Returns `last_confirmed`, or `HLC_ZERO` if absent or at or beyond a pending recovery gap. Sole anchor authority for segmented delegation ([invariant #23](../invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows)): a delegation `range` segment may cover a message only when its latest `change_log` HLC is at or below the watermark across candidate targets (`HLC_ZERO` forces all segments inline).
 - **`getMinConfirmedHlc(db)`:** Returns `MIN(last_confirmed)` across all `sync_state` rows (or `HLC_ZERO` when empty), bounding multi-host `change_log` pruning.
 
 ---
@@ -261,7 +261,9 @@ Normal pruning does not consult capability advertisements and never deletes past
 
 The test-only deletion entry point accepts an explicit candidate cutoff, clamps it to the acknowledgements of peers that still pin retention, then selects at most 1,000 HLCs. In one immediate write transaction it records each affected peer's first unacknowledged deleted HLC and the last HLC actually deleted in `sync_recovery_obligations`. Later batches can widen but never shrink that gap. If deletion rolls back, so does the obligation write. The table is host-local and carries no foreign key to `sync_state`: deleting or recreating a cursor cannot erase the obligation. An obligation with no cursor pins the test deletion path.
 
-There is no clearance path in this slice. An interrupted or incomplete row pull, bare ACK, or zero-failure outcome ACK proves neither convergence nor delivery of the pruned prefix. Normal replay is unchanged; a distinct verified recovery ACK, replay and watermark fencing, and a retention cap are prerequisites for enabling beyond-ACK deletion. The production pruning loop has no caller or flag for the test entry point.
+Recording a gap also rewinds any optimistic send cursor that crossed it. Until recovery is verified, the hub pauses outbound live changelog pushes and reconnect drains for that spoke, without sending `DRAIN_COMPLETE` or treating the pause as backpressure. Normal changelog and snapshot acknowledgements and optimistic outbound writes cannot advance its checkpoints. The fence does not stop inbound spoke writes, consistency requests, or durable work. A connection that does not negotiate recovery logs one warning for the gap; it stays pinned after disconnect because the replacement handshake discarded the old capability evidence.
+
+An interrupted or incomplete row pull, bare ACK, or zero-failure outcome ACK proves neither convergence nor delivery of the pruned prefix. The production pruning loop has no caller or flag for the test entry point. Beyond-ACK pruning requires a distinct verified recovery ACK and a retention cap.
 
 ---
 

@@ -9,6 +9,7 @@ import {
 	resetSyncErrors,
 	updatePeerCursor,
 } from "../peer-cursor.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 describe("peer-cursor", () => {
 	let db: Database;
@@ -16,6 +17,7 @@ describe("peer-cursor", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		db.run("PRAGMA journal_mode = WAL");
+		addRecoveryFixtureSchema(db);
 
 		db.run(`
 			CREATE TABLE sync_state (

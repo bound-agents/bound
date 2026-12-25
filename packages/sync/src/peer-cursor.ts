@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { HLC_ZERO, type SyncState } from "@bound/shared";
 
+// Both outbound writers bind peer_site_id first. Check the durable fence in
+// the write itself, so an ordinary ACK can never race obligation creation.
+const NO_RECOVERY_GAP =
+	"NOT EXISTS (SELECT 1 FROM sync_recovery_obligations WHERE peer_site_id = ?1)";
+
 export function getPeerCursor(db: Database, peerSiteId: string): SyncState | null {
 	const result = db
 		.query(
@@ -32,9 +37,12 @@ export function updatePeerCursor(
 	}
 	if (updates.sync_errors !== undefined) setClauses.push("sync_errors = excluded.sync_errors");
 
+	// Snapshot ACKs supply both inbound and outbound fields. Ignore the whole
+	// ACK while fenced; independent inbound replay uses last_received alone.
+	const outbound = updates.last_sent !== undefined || updates.last_confirmed !== undefined;
 	db.run(
 		`INSERT INTO sync_state (peer_site_id, last_received, last_sent, last_confirmed, sync_errors, last_sync_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		SELECT ?, ?, ?, ?, ?, ? WHERE ${outbound ? NO_RECOVERY_GAP : "TRUE"}
 		ON CONFLICT(peer_site_id) DO UPDATE SET
 		${setClauses.join(", ")}`,
 		[
@@ -58,7 +66,7 @@ export function updatePeerCursor(
 export function advancePeerCursorFromAck(db: Database, peerSiteId: string, cursor: string): void {
 	db.run(
 		`INSERT INTO sync_state (peer_site_id, last_received, last_sent, last_confirmed, sync_errors, last_sync_at)
-		VALUES (?, ?, ?, ?, 0, ?)
+		SELECT ?, ?, ?, ?, 0, ? WHERE ${NO_RECOVERY_GAP}
 		ON CONFLICT(peer_site_id) DO UPDATE SET
 		last_sync_at = excluded.last_sync_at,
 		last_sent = MAX(sync_state.last_sent, excluded.last_sent),
@@ -89,12 +97,19 @@ export function incrementSyncErrors(db: Database, peerSiteId: string): void {
  * cover a row only if that row's latest change_log HLC <= this watermark, so
  * the consumer is guaranteed to already hold every row the range points at.
  *
- * Defaults to HLC_ZERO when the peer has never acked (cold start) — which
- * forces all segments inline, the safe degenerate case (R-UD6).
+ * Defaults to HLC_ZERO when no confirmation exists or the stored confirmation
+ * would cover a pending gap. This forces all segments inline (R-UD6).
  */
 export function getConfirmedSyncWatermark(db: Database, peerSiteId: string): string {
-	const cursor = getPeerCursor(db, peerSiteId);
-	return cursor?.last_confirmed ?? HLC_ZERO;
+	const row = db
+		.query<{ last_confirmed: string }, [string]>(
+			`SELECT cursor.last_confirmed FROM sync_state AS cursor
+			 LEFT JOIN sync_recovery_obligations AS gap USING (peer_site_id)
+			 WHERE cursor.peer_site_id = ?
+			 AND (gap.first_missed_hlc IS NULL OR cursor.last_confirmed < gap.first_missed_hlc)`,
+		)
+		.get(peerSiteId);
+	return row?.last_confirmed ?? HLC_ZERO;
 }
 
 /** The earliest outbound acknowledgement across registered peers, for pruning. */

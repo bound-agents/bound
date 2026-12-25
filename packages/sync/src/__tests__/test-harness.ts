@@ -10,6 +10,7 @@ import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 import { waitFor } from "./wait-helpers.js";
 
 interface TestInstance {
@@ -24,6 +25,7 @@ export function createSyncTestSchema(
 ): void {
 	db.run("PRAGMA journal_mode = WAL");
 	db.run("PRAGMA foreign_keys = ON");
+	addRecoveryFixtureSchema(db);
 
 	db.run(`
 		CREATE TABLE change_log (
@@ -589,6 +591,7 @@ export async function createWsTestCluster(config: {
 			db.exec(FULL_SCHEMA);
 			applyDurableWorkSchema(db);
 		}
+		addRecoveryFixtureSchema(db);
 		return db;
 	};
 

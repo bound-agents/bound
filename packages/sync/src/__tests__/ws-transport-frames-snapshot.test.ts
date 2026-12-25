@@ -15,6 +15,7 @@ import { clearColumnCache } from "../reducers.js";
 import type { SnapshotChunkPayload } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 // The snapshot chunk state machine has no public entrypoint now that connect is
 // consistency-pull-first, so seeding snapshotStates directly through a typed cast
@@ -91,6 +92,7 @@ function decodeChunks(stub: StubPeer, symKey: Uint8Array): SnapshotChunkPayload[
 
 function createMinimalSchema(db: Database): void {
 	db.run("PRAGMA journal_mode = WAL");
+	addRecoveryFixtureSchema(db);
 	db.run("PRAGMA foreign_keys = ON");
 	db.run(`
 		CREATE TABLE change_log (
@@ -472,6 +474,7 @@ describe("WsTransport.handleChangelogPush — onApplied broadcast fan-out", () =
 
 	beforeEach(() => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run("PRAGMA journal_mode = WAL");
 		db.run(
 			"CREATE TABLE change_log (hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL, site_id TEXT NOT NULL, timestamp TEXT NOT NULL, row_data TEXT NOT NULL)",
@@ -616,6 +619,7 @@ describe("WsTransport.handleChangelogPush — synced thread titles (#540)", () =
 
 	beforeEach(() => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run(
 			"CREATE TABLE change_log (hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL, site_id TEXT NOT NULL, timestamp TEXT NOT NULL, row_data TEXT NOT NULL)",
 		);

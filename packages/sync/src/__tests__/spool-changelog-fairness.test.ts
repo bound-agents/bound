@@ -12,6 +12,7 @@ import type { ChangelogPushPayload, SpoolTransferPayload } from "../ws-frames.js
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 const KEY = new Uint8Array(32).fill(9);
 const HUB = "hub";
@@ -20,6 +21,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function createDb(): Database {
 	const db = new Database(":memory:");
 	applyDurableWorkSchema(db);
+	addRecoveryFixtureSchema(db);
 	db.exec(`
 		CREATE TABLE change_log (
 			hlc TEXT PRIMARY KEY, table_name TEXT NOT NULL, row_id TEXT NOT NULL,

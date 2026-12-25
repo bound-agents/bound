@@ -13,6 +13,7 @@ import type {
 } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 describe("MicrotaskCoalescer", () => {
 	it("batches items within the same event loop tick", async () => {
@@ -75,6 +76,7 @@ describe("WsTransport", () => {
 
 	beforeEach(() => {
 		db = new Database(":memory:");
+		addRecoveryFixtureSchema(db);
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
 
@@ -381,6 +383,7 @@ describe("WsTransport", () => {
 		it("handleRelaySend warns and drops without inserting or acking", () => {
 			const warnings: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
 			const warnDb = new Database(":memory:");
+			addRecoveryFixtureSchema(warnDb);
 			const warnTransport = new WsTransport({
 				db: warnDb,
 				siteId: "hub",
@@ -433,6 +436,7 @@ describe("WsTransport", () => {
 		it("handleRelayDeliver warns and drops on a spoke without inserting or acking", () => {
 			const warnings: string[] = [];
 			const warnDb = new Database(":memory:");
+			addRecoveryFixtureSchema(warnDb);
 			const warnTransport = new WsTransport({
 				db: warnDb,
 				siteId: "spoke",
@@ -482,6 +486,7 @@ describe("WsTransport", () => {
 
 		it("handleRelayAck is a harmless no-op", () => {
 			const ackDb = new Database(":memory:");
+			addRecoveryFixtureSchema(ackDb);
 			const ackTransport = new WsTransport({
 				db: ackDb,
 				siteId: "hub",
