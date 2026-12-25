@@ -27,6 +27,7 @@ import {
 	GuestLayerLimitError,
 	GuestLayerMismatchError,
 	GuestLayerPathError,
+	hostLinkTarget,
 	restoreLayerTree,
 	symlinkEscapesRoot,
 } from "../unkernel/guest-layer/tree";
@@ -42,6 +43,7 @@ afterEach(() => {
 });
 
 const GUEST = { distro: "alpine", arch: "aarch64" };
+const WIN = process.platform === "win32";
 const VOLUME = "guest root layer of alpine at /data/distros/alpine/upper on the bms_bash data disk";
 
 function sampleTree(): string {
@@ -92,17 +94,23 @@ describe("guest layer tree capture and restore", () => {
 		await remoteCopy(a, b, cap.manifest);
 		const dest = tmp();
 		const res = restoreLayerTree({ store: b, manifest: cap.manifest, dest, expect: GUEST });
-		expect(res.ownershipSkipped).toEqual([]);
+		// NTFS has no POSIX owners, so restore there reports every entry instead.
+		if (!WIN) expect(res.ownershipSkipped).toEqual([]);
 
 		expect(readFileSync(join(dest, "usr/local/bin/tool"), "utf8")).toBe("#!/bin/sh\necho hi\n");
-		expect(lstatSync(join(dest, "usr/local/bin/tool")).mode & 0o7777).toBe(0o750);
-		expect(lstatSync(join(dest, "usr/local/lib.so")).mode & 0o7777).toBe(0o640);
-		expect(lstatSync(join(dest, "usr/local")).mode & 0o7777).toBe(0o711);
+		// NTFS keeps no permission bits (lstat reports 0o666 for every entry), so
+		// the modes set above never reach the source tree's manifest there.
+		if (!WIN) {
+			expect(lstatSync(join(dest, "usr/local/bin/tool")).mode & 0o7777).toBe(0o750);
+			expect(lstatSync(join(dest, "usr/local/lib.so")).mode & 0o7777).toBe(0o640);
+			expect(lstatSync(join(dest, "usr/local")).mode & 0o7777).toBe(0o711);
+		}
 		expect(Math.floor(lstatSync(join(dest, "usr/local/bin/tool")).mtimeMs / 1000)).toBe(
 			1_700_000_000,
 		);
-		expect(readlinkSync(join(dest, "usr/local/bin/alias"))).toBe("tool");
-		expect(readlinkSync(join(dest, "usr/local/bin/abs"))).toBe("/usr/local/bin/tool");
+		const link = (p: string) => hostLinkTarget(readlinkSync(join(dest, p)), process.platform);
+		expect(link("usr/local/bin/alias")).toBe("tool");
+		expect(link("usr/local/bin/abs")).toBe("/usr/local/bin/tool");
 		const st = lstatSync(join(dest, "usr/local/lib.so"));
 		const entry = cap.manifest.entries.find((e) => e.path === "usr/local/lib.so");
 		expect(entry && entry.type === "file" && [entry.uid, entry.gid]).toEqual([st.uid, st.gid]);
@@ -126,6 +134,56 @@ describe("guest layer tree capture and restore", () => {
 		};
 		const res = restoreLayerTree({ store, manifest, dest: tmp(), expect: GUEST });
 		expect(res.ownershipSkipped).toEqual(["etc/owned"]);
+	});
+
+	it("reports every owner as unset on Windows, where chown does nothing", () => {
+		const store = new GuestLayerStore(tmp());
+		const hash = store.putBytes("x");
+		const own = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0, mtime: 1 };
+		const manifest: LayerManifest = {
+			v: GUEST_LAYER_FORMAT_VERSION,
+			...GUEST,
+			image: "3.21",
+			entries: [
+				{ path: "etc", type: "dir", mode: 0o755, ...own },
+				{ path: "etc/owned", type: "file", mode: 0o600, ...own, size: 1, hash },
+			],
+		};
+		const res = restoreLayerTree({
+			store,
+			manifest,
+			dest: tmp(),
+			expect: GUEST,
+			platform: "win32",
+		});
+		expect(res.ownershipSkipped).toEqual(["etc", "etc/owned"]);
+	});
+
+	it("reads Windows link targets with `\\` separators before the escape check", () => {
+		const src = tmp();
+		// What readlink returns on Windows for a link made as ../../../etc/passwd.
+		symlinkSync("..\\..\\..\\etc\\passwd", join(src, "leak"));
+		symlinkSync("bin\\tool", join(src, "ok"));
+		const cap = capture(src, new GuestLayerStore(tmp()), { platform: "win32" });
+		expect(cap.skipped).toEqual(["leak"]);
+		expect(cap.manifest.entries).toMatchObject([{ path: "ok", target: "bin/tool" }]);
+		expect(hostLinkTarget("a\\b", "linux")).toBe("a\\b");
+	});
+
+	it("refuses on Windows a link target holding `\\`, which Windows reads as a separator", () => {
+		const store = new GuestLayerStore(tmp());
+		const own = { uid: 0, gid: 0, mtime: 1 };
+		const manifest: LayerManifest = {
+			v: GUEST_LAYER_FORMAT_VERSION,
+			...GUEST,
+			image: "3.21",
+			entries: [{ path: "usr/x", type: "symlink", ...own, target: "a\\..\\..\\..\\outside" }],
+		};
+		const dest = tmp();
+		expect(() =>
+			restoreLayerTree({ store, manifest, dest, expect: GUEST, platform: "win32" }),
+		).toThrow(GuestLayerPathError);
+		expect(existsSync(join(dest, "usr"))).toBe(false);
 	});
 
 	it("applies deletions, whiteouts and opaque directories as a difference", () => {

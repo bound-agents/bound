@@ -111,6 +111,15 @@ export function symlinkEscapesRoot(path: string, target: string): boolean {
 	return resolved === ".." || resolved.startsWith("../");
 }
 
+/**
+ * A link target as read from the host filesystem, in the guest's `/` form.
+ * Windows stores and reads link targets with `\` separators, which the
+ * escape check would otherwise take as one name.
+ */
+export function hostLinkTarget(target: string, platform: NodeJS.Platform): string {
+	return platform === "win32" ? target.replaceAll("\\", "/") : target;
+}
+
 export interface CaptureOptions {
 	store: GuestLayerStore;
 	/** Directory whose contents are the layer. */
@@ -127,6 +136,8 @@ export interface CaptureOptions {
 	exclude?: (path: string) => boolean;
 	/** Whether a directory hides the image's copy (see design: opaque dirs). */
 	isOpaque?: (path: string) => boolean;
+	/** Host platform; defaults to the running one. */
+	platform?: NodeJS.Platform;
 }
 
 export interface CaptureResult {
@@ -215,7 +226,7 @@ export function captureLayerTree(options: CaptureOptions): CaptureResult {
 				});
 				walk(abs, path);
 			} else if (st.isSymbolicLink()) {
-				const target = readlinkSync(abs);
+				const target = hostLinkTarget(readlinkSync(abs), options.platform ?? process.platform);
 				if (/[\0\n]/.test(target) || symlinkEscapesRoot(path, target)) skipped.push(path);
 				else entries.push({ path, type: "symlink", ...owner, target });
 			} else if (st.isFile()) {
@@ -271,6 +282,8 @@ export interface RestoreOptions {
 	expect: { distro: string; arch: string };
 	/** Called before each change; a throw stops the restore (tests use it to interrupt). */
 	onStep?: (path: string) => void;
+	/** Host platform; defaults to the running one. */
+	platform?: NodeJS.Platform;
 }
 
 export interface RestoreResult {
@@ -360,6 +373,16 @@ export function restoreLayerTree(options: RestoreOptions): RestoreResult {
 		);
 	}
 	validateForRestore(store, manifest, options.from ?? null);
+	if ((options.platform ?? process.platform) === "win32") {
+		// A Linux name may hold `\`, but Windows reads it in a link target as a
+		// separator, so `a\..\..\x` would climb out of the root there.
+		const bad = manifest.entries.find((e) => e.type === "symlink" && e.target.includes("\\"));
+		if (bad?.type === "symlink") {
+			throw new GuestLayerPathError(
+				`refusing guest layer: symlink ${bad.path} -> ${bad.target} cannot be written on Windows`,
+			);
+		}
+	}
 	const plan = planApply(options.from ?? null, manifest);
 	const result: RestoreResult = {
 		written: 0,
@@ -370,6 +393,12 @@ export function restoreLayerTree(options: RestoreOptions): RestoreResult {
 	};
 
 	const setOwner = (abs: string, e: { path: string; uid: number; gid: number }) => {
+		// NTFS has no POSIX owner: lstat reports 0 and chown does nothing, so
+		// no owner is ever set there.
+		if ((options.platform ?? process.platform) === "win32") {
+			result.ownershipSkipped.push(e.path);
+			return;
+		}
 		const st = lstatSync(abs);
 		if (st.uid === e.uid && st.gid === e.gid) return;
 		try {

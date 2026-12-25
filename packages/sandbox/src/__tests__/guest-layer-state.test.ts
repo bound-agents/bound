@@ -107,6 +107,10 @@ describe("guest layer host state", () => {
 					if (names.get(fd) === "dir" && fail.fsyncDirCode) {
 						throw Object.assign(new Error(fail.fsyncDirCode), { code: fail.fsyncDirCode });
 					}
+					// These fakes run the Linux order on any host; Windows opens a
+					// directory but refuses to flush it (EPERM), so the real call is
+					// left out there. The win32 branch has its own test below.
+					if (names.get(fd) === "dir" && process.platform === "win32") return;
 					fsyncSync(fd);
 				},
 				closeSync: (fd) => {

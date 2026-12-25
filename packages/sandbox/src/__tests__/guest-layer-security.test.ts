@@ -156,7 +156,9 @@ describe("#817 rework: each run stages in its own fresh directory", () => {
 			seen.push(guest);
 			const host = join(stagingHost, guest.slice("/run/bound/layer/".length));
 			expect(readFileSync(join(host, "remove"), "utf8")).toBe(seen.length === 1 ? "" : "./opt\n");
-			expect(lstatSync(host).mode & 0o777).toBe(0o700);
+			// NTFS keeps no permission bits (a directory reads back as 0o666), so the
+			// 0o700 is a POSIX-host protection only.
+			if (process.platform !== "win32") expect(lstatSync(host).mode & 0o777).toBe(0o700);
 			return { exitCode: fail ? 1 : 0, stdout: "", stderr: "boom" };
 		};
 		const first = manifest([dir("opt")]);
