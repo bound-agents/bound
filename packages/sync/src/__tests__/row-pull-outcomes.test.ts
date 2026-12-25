@@ -9,7 +9,9 @@ import {
 	WsMessageType,
 } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
+import { waitFor } from "./wait-helpers.js";
 
+const setTimer = globalThis.setTimeout;
 const KEY = new Uint8Array(32).fill(1);
 const OLD = "2026-01-01T00:00:00.000Z";
 const NEW = "2026-01-02T00:00:00.000Z";
@@ -36,12 +38,29 @@ describe("row-pull outcomes", () => {
 	let db: Database;
 	let spoke: WsTransport;
 	let sent: WsFrame[];
+	let inFlight: Promise<unknown>[];
+
+	function track<T>(work: Promise<T>): Promise<T> {
+		inFlight.push(work);
+		// A failed assertion can skip the intended await. Observe rejection now,
+		// but return the original promise so the test still sees the outcome.
+		void work.catch(() => {});
+		return work;
+	}
+
+	async function stopAndSettle() {
+		spoke.stop();
+		await Promise.allSettled(inFlight);
+	}
 
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
 		spoke = transport(db);
 		sent = [];
+		inFlight = [];
+		const requestRowPull = spoke.requestRowPull.bind(spoke);
+		spoke.requestRowPull = (...args) => track(requestRowPull(...args));
 		spoke.addPeer(
 			"hub",
 			(frame) => {
@@ -53,8 +72,8 @@ describe("row-pull outcomes", () => {
 		);
 	});
 
-	afterEach(() => {
-		spoke.stop();
+	afterEach(async () => {
+		await stopAndSettle();
 		db.close();
 	});
 
@@ -95,7 +114,7 @@ describe("row-pull outcomes", () => {
 			{ table: "semantic_memory", pks: ["good", "bad", "stale"] },
 			{ table: "users", pks: ["missing"] },
 		]);
-		const id = requests()[0].request_id;
+		const id = await waitForPull(0);
 		response(
 			id,
 			"semantic_memory",
@@ -121,36 +140,45 @@ describe("row-pull outcomes", () => {
 
 	it("accepts legacy replies and does not send an ACK that would move a v0.0.333 hub's cursors", async () => {
 		const pending = spoke.requestRowPull([{ table: "semantic_memory", pks: ["good"] }]);
-		response(requests()[0].request_id, "semantic_memory", [memory("good")], true, false);
+		response(await waitForPull(0), "semantic_memory", [memory("good")], true, false);
 		expect(await pending).toMatchObject({ applied: 1, failed: 0, skipped: 0 });
 		expect(acks()).toEqual([]);
 	});
 
+	type Backfill = ReturnType<WsTransport["runBackfill"]>;
+	type FireRetry = () => Backfill | undefined;
+
 	async function withRetryTimers(
-		test: (retries: Array<() => void>, advanceCooldown: () => void) => Promise<void>,
+		test: (retries: FireRetry[], advanceCooldown: () => void) => Promise<void>,
 	) {
 		let now = Date.parse(NEW);
 		const clock = spyOn(Date, "now").mockImplementation(() => now);
-		const setTimer = globalThis.setTimeout;
-		const retries: Array<() => void> = [];
-		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
-			callback: () => void,
-			ms?: number,
-		) => {
-			const handle = setTimer(callback, ms);
+		const retries: FireRetry[] = [];
+		const passes: Backfill[] = [];
+		const runBackfill = spoke.runBackfill.bind(spoke);
+		spoke.runBackfill = (...args) => {
+			const pass = track(runBackfill(...args));
+			passes.push(pass);
+			return pass;
+		};
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation((...args) => {
+			const [callback, ms] = args;
+			const handle = setTimer(...args);
 			// Request deadlines use the same duration; the retry alone calls unref.
 			if (ms === 300_000) {
 				const unref = handle.unref.bind(handle);
 				handle.unref = () => {
 					retries.push(() => {
 						clearTimeout(handle);
+						const index = passes.length;
 						callback();
+						return passes[index];
 					});
 					return unref();
 				};
 			}
 			return handle;
-		}) as typeof setTimeout);
+		});
 		try {
 			spoke.start();
 			spoke.requestConsistency = async () =>
@@ -159,25 +187,64 @@ describe("row-pull outcomes", () => {
 				now += 300_001;
 			});
 		} finally {
-			timer.mockRestore();
-			clock.mockRestore();
+			try {
+				await stopAndSettle();
+			} finally {
+				timer.mockRestore();
+				clock.mockRestore();
+			}
 		}
 	}
 
 	async function waitForPull(index: number) {
-		await Bun.sleep(0);
-		return requests()[index].request_id;
+		// Date.now is the fake cooldown clock in the retry tests.
+		const deadline = performance.now() + 2_000;
+		let request = requests()[index];
+		while (!request && performance.now() < deadline) {
+			await Bun.sleep(1);
+			request = requests()[index];
+		}
+		if (!request) throw new Error(`Timed out waiting for row pull ${index + 1}`);
+		return request.request_id;
 	}
 
 	function rejectRow(id: string) {
 		response(id, "semantic_memory", [{ ...memory("bad"), value: null }], true);
 	}
 
-	async function completeRetry(index: number) {
+	function fireRetry(fire: FireRetry): Backfill {
+		const pass = fire();
+		if (!pass) throw new Error("Retry timer did not start a backfill");
+		return pass;
+	}
+
+	async function completeRetry(index: number, pass: Backfill) {
 		response(await waitForPull(index), "semantic_memory", [memory("bad")], true);
-		await Bun.sleep(0);
+		await pass;
 		expect(acks().at(-1)).toMatchObject({ applied: 1, failed: 0 });
 	}
+
+	it("does not diff or send a row pull if stopped just after a consistency reply", async () => {
+		spoke.start();
+		const pass = track(spoke.runBackfill());
+		const frames = await waitFor({
+			description: "consistency request",
+			observe: () => sent.filter((frame) => frame.type === WsMessageType.CONSISTENCY_REQUEST),
+			isReady: (frames) => frames.length > 0,
+		});
+		spoke.handleConsistencyResponse({
+			request_id: frames[0].payload.request_id,
+			table: "semantic_memory",
+			pks: ["bad"],
+			count: 1,
+			has_more: false,
+			all_done: true,
+		});
+		spoke.stop();
+		db.close();
+		await expect(pass).rejects.toThrow("Backfill interrupted by transport stop");
+		expect(requests()).toHaveLength(0);
+	});
 
 	it("marks a permanently rejected row incomplete and rate-limits fresh passes", async () => {
 		await withRetryTimers(async (retries, advanceCooldown) => {
@@ -188,9 +255,9 @@ describe("row-pull outcomes", () => {
 			expect(requests()).toHaveLength(1);
 			expect(retries).toHaveLength(1);
 			advanceCooldown();
-			retries[0]();
+			const retry = fireRetry(retries[0]);
 			rejectRow(await waitForPull(1));
-			await Bun.sleep(0);
+			await retry;
 			expect(acks().map((ack) => ack.failed)).toEqual([1, 1]);
 			expect(await spoke.runBackfill()).toMatchObject({ skipped: "cooldown" });
 			expect(requests()).toHaveLength(2);
@@ -204,17 +271,16 @@ describe("row-pull outcomes", () => {
 			rejectRow(await waitForPull(0));
 			await backfill;
 			advanceCooldown();
-			retries[0]();
+			const retry = fireRetry(retries[0]);
 			await waitForPull(1);
 			spoke.stop();
-			await Bun.sleep(0);
+			await expect(retry).rejects.toThrow("Row pull connection closed");
 			expect(retries).toHaveLength(1);
 
 			spoke.start();
 			expect(retries).toHaveLength(2);
 			advanceCooldown();
-			retries[1]();
-			await completeRetry(2);
+			await completeRetry(2, fireRetry(retries[1]));
 			expect(retries).toHaveLength(2);
 		});
 	});
@@ -230,8 +296,7 @@ describe("row-pull outcomes", () => {
 			spoke.start();
 			expect(retries).toHaveLength(1);
 			advanceCooldown();
-			retries[0]();
-			await completeRetry(1);
+			await completeRetry(1, fireRetry(retries[0]));
 			expect(retries).toHaveLength(1);
 		});
 	});
@@ -243,17 +308,14 @@ describe("row-pull outcomes", () => {
 			await backfill;
 			spoke.stop();
 			advanceCooldown();
-			retries[0]();
-			await Bun.sleep(0);
+			expect(retries[0]()).toBeUndefined();
 			expect(requests()).toHaveLength(1);
 
 			spoke.start();
 			expect(retries).toHaveLength(2);
-			retries[0]();
-			await Bun.sleep(0);
+			expect(retries[0]()).toBeUndefined();
 			expect(requests()).toHaveLength(1);
-			retries[1]();
-			await completeRetry(1);
+			await completeRetry(1, fireRetry(retries[1]));
 			expect(retries).toHaveLength(2);
 		});
 	});
@@ -275,7 +337,7 @@ describe("row-pull outcomes", () => {
 		insert.run(...Object.values({ ...row, name: "new-name", modified_at: NEW }));
 		insert.run(...Object.values({ ...row, id: "replacement", modified_at: NEW }));
 		const pending = spoke.requestRowPull([{ table: "webhooks", pks: [row.id] }]);
-		response(requests()[0].request_id, "webhooks", [row], true);
+		response(await waitForPull(0), "webhooks", [row], true);
 		expect(await pending).toMatchObject({ applied: 0, failed: 0, skipped: 1 });
 	});
 
@@ -304,21 +366,16 @@ describe("row-pull outcomes", () => {
 			);
 			const replacement = spoke.requestRowPull([{ table, pks: ["replacement", "other"] }]);
 			const tombstone = spoke.requestRowPull([{ table, pks: ["old"] }]);
-			const [liveReq, deadReq] = requests();
+			const [liveId, deadId] = await Promise.all([waitForPull(0), waitForPull(1)]);
+			response(liveId, table, [{ ...row, id: "replacement", modified_at: NEW, deleted: 0 }], false);
 			response(
-				liveReq.request_id,
-				table,
-				[{ ...row, id: "replacement", modified_at: NEW, deleted: 0 }],
-				false,
-			);
-			response(
-				liveReq.request_id,
+				liveId,
 				table,
 				[{ ...row, id: "other", name: "other", modified_at: NEW, deleted: 0 }],
 				true,
 			);
 			expect(db.query(`SELECT id FROM ${table} WHERE deleted = 0`).all()).toEqual([{ id: "old" }]);
-			response(deadReq.request_id, table, [{ ...old, deleted: 1, modified_at: NEW }], true);
+			response(deadId, table, [{ ...old, deleted: 1, modified_at: NEW }], true);
 			expect(await replacement).toMatchObject({ failed: 0, applied: 2 });
 			expect(await tombstone).toMatchObject({ failed: 0, applied: 1 });
 			expect(

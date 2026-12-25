@@ -1079,9 +1079,14 @@ export class WsTransport {
 			return false;
 		}
 		this.backfillRunning = true;
+		const stopGeneration = this.backfillStopGeneration;
 		try {
 			const result = await this.executeBackfill(undefined, ["credentials"]);
-			if (this.peerConnections.get(peerSiteId) !== peer) return false;
+			if (
+				stopGeneration !== this.backfillStopGeneration ||
+				this.peerConnections.get(peerSiteId) !== peer
+			)
+				return false;
 			if (result.incomplete) this.requestIncompleteBackfillRetry(peer);
 			if (!result.coveredTables.has("credentials")) return false;
 			peer.credentials.dataCaughtUp = true;
@@ -1204,6 +1209,7 @@ export class WsTransport {
 			this.staleDurableWorkSweepTimer = null;
 		}
 		this.running = false;
+		this.backfillStopGeneration++;
 		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
 		for (const peerSiteId of [...this.changelogContinuations.keys()]) {
 			this.clearChangelogContinuation(peerSiteId);
@@ -1213,7 +1219,10 @@ export class WsTransport {
 		}
 		this.spoolRefusals.clear();
 		this.disarmIncompleteBackfillRetry();
-		for (const peer of this.peerConnections.values()) this.abandonRowPullRequests(peer);
+		for (const peer of this.peerConnections.values()) {
+			this.abandonRowPullRequests(peer);
+			this.abandonConsistencyRequests(peer);
+		}
 		this.config.logger?.debug("WsTransport stopped");
 	}
 
@@ -3205,10 +3214,14 @@ export class WsTransport {
 	 * request afterwards is a lock-free cached read instead of one long
 	 * synchronous rebuild that stalls the event loop.
 	 */
-	private async warmLocalBucketDigests(tables: readonly SyncedTableName[]): Promise<void> {
+	private async warmLocalBucketDigests(
+		tables: readonly SyncedTableName[],
+		stopGeneration: number,
+	): Promise<void> {
 		for (const table of tables) {
 			for (let round = 1; round < WsTransport.BUCKET_REFRESH_MAX_ROUNDS; round++) {
 				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				this.checkBackfillNotStopped(stopGeneration);
 				if (!this.refreshBucketDigestSlice(table)) break;
 			}
 		}
@@ -4356,30 +4369,19 @@ export class WsTransport {
 		req.resolve(req.data);
 	}
 
-	private async requestConsistencyWithTimeout(
-		observer?: ConsistencyObserver,
-		onlyTables?: string[],
-	): Promise<{
-		tables: Map<string, ConsistencyTableData>;
-	}> {
-		const tables = await this.requestConsistencyWithWarmup(
-			onlyTables ?? [...CONSISTENCY_TABLES],
-			observer,
-		);
-		return { tables };
-	}
-
 	private requestConsistencyWithWarmup(
 		tables: string[],
-		observer?: ConsistencyObserver,
+		observer: ConsistencyObserver,
+		stopGeneration: number,
 	): Promise<Map<string, ConsistencyTableData>> {
 		// A warm cache (the steady state) sends the request in the same turn; only
 		// a table with stale buckets left after one slice yields to the event loop.
 		const pending = this.refreshLocalBucketDigestSlices(tables);
 		if (pending.length === 0) return this.requestConsistency(tables, observer);
-		return this.warmLocalBucketDigests(pending).then(() =>
-			this.requestConsistency(tables, observer),
-		);
+		return this.warmLocalBucketDigests(pending, stopGeneration).then(() => {
+			this.checkBackfillNotStopped(stopGeneration);
+			return this.requestConsistency(tables, observer);
+		});
 	}
 
 	// ── Auto-backfill: push local-only rows as changelog entries ─────────
@@ -4414,6 +4416,14 @@ export class WsTransport {
 	private static readonly DEAD_SOCKET_REDRIVE_WINDOW_MS = 15 * 60 * 1000;
 	private static readonly BACKFILL_COOLDOWN_MS = 5 * 60 * 1000;
 	private backfillRunning = false;
+	// Detect stop across an await even if the transport has already restarted.
+	private backfillStopGeneration = 0;
+
+	private checkBackfillNotStopped(generation: number): void {
+		if (generation !== this.backfillStopGeneration) {
+			throw new Error("Backfill interrupted by transport stop");
+		}
+	}
 	private lastBackfillAt = 0;
 	// Keep the retry intent for a retained peer across stop/start, but never keep
 	// a live timer while stopped. A disconnected or replaced peer loses its intent.
@@ -4491,11 +4501,14 @@ export class WsTransport {
 		this.backfillRunning = true;
 		const operation = startBackfill(trigger);
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
+		const stopGeneration = this.backfillStopGeneration;
 		try {
 			const { coveredTables, ...result } = await operation.run(() =>
 				this.executeBackfill(operation),
 			);
-			if (coveredTables.has("credentials")) this.markCredentialsCaughtUpByBackfill(hubPeer);
+			if (stopGeneration === this.backfillStopGeneration && coveredTables.has("credentials")) {
+				this.markCredentialsCaughtUpByBackfill(hubPeer);
+			}
 			this.lastBackfillAt = Date.now();
 			if (result.incomplete) {
 				operation.incomplete();
@@ -4531,6 +4544,7 @@ export class WsTransport {
 		/** Tables the responder advertised (diffed or digest-matched). */
 		coveredTables: Set<string>;
 	}> {
+		const stopGeneration = this.backfillStopGeneration;
 		const consistency = operation?.consistency();
 		let frameCount = 0;
 		let tableCount = 0;
@@ -4628,14 +4642,19 @@ export class WsTransport {
 			"consistency.digest_match_count": digestMatchFrameCount,
 			"consistency.row_advertisement_count": rowAdvertisementCount,
 		});
-		let consistencyResult: Awaited<ReturnType<WsTransport["requestConsistencyWithTimeout"]>>;
+		let remoteTables: Map<string, ConsistencyTableData>;
+		const request = () =>
+			this.requestConsistencyWithWarmup(
+				onlyTables ?? [...CONSISTENCY_TABLES],
+				diagnostics,
+				stopGeneration,
+			);
 		try {
-			consistencyResult = await (consistency?.run(() =>
-				this.requestConsistencyWithTimeout(diagnostics, onlyTables),
-			) ?? this.requestConsistencyWithTimeout(diagnostics, onlyTables));
+			remoteTables = await (consistency?.run(request) ?? request());
+			this.checkBackfillNotStopped(stopGeneration);
 			consistency?.complete({
 				...attributes(),
-				"consistency.received_table_count": consistencyResult.tables.size,
+				"consistency.received_table_count": remoteTables.size,
 			});
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("timed out"))
@@ -4643,7 +4662,6 @@ export class WsTransport {
 			consistency?.fail(error, attributes());
 			throw error;
 		}
-		const remoteTables = consistencyResult.tables;
 		const coveredTables = new Set<string>();
 		for (const [table, data] of remoteTables) {
 			if (!data.digestRejected) coveredTables.add(table);
@@ -4761,6 +4779,7 @@ export class WsTransport {
 				backfilled += hlcs.length;
 
 				await new Promise((r) => setTimeout(r, 0));
+				this.checkBackfillNotStopped(stopGeneration);
 			}
 		}
 
