@@ -634,10 +634,20 @@ when a retry is available. Reopening the connection does not reset the wait. The
 not include row contents. A verification receipt does not clear the retry record or resume
 outbound replay. Both happen only after the hub accepts the receipt for the current gap.
 
-`deadline-exceeded` means the verifier ran out of time and produced no proof. Leave recovery
-paused and report the peer, reason, Bound versions and approximate database size. Reconnecting
-does not retry verification. There is no supported command to override this result or resume
-replay without proof.
+#### Retry after a verification timeout
+
+`deadline-exceeded` means the verifier ran out of time and produced no proof. Reconnecting does
+not clear the block. After addressing the cause, run this from an operator shell on the host
+that reports the timeout. Use the full site ID printed by `boundctl sync-status`:
+
+```text
+boundctl sync-recovery-reset <peer-site-id> --yes [--config-dir <dir>]
+```
+
+The daemon can stay running. The command clears only that peer's recorded timeout, without
+starting verification or reconnecting the peer. The next recovery request still observes any
+retry delay and must prove recovery before outbound replay resumes. A peer with no recorded
+timeout is not changed. If the block changed during the command, check `sync-status` again.
 
 #### Resolve a blocked recovery merge
 

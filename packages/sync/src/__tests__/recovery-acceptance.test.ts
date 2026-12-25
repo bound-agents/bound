@@ -5,6 +5,8 @@ import {
 	getChangeLogHlcFloor,
 	insertRow,
 	raiseChangeLogHlcFloor,
+	resetSyncRecoveryTimeout,
+	setSyncRecoveryVerificationFailure,
 } from "@bound/core";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { createRecoveryAcceptance } from "../recovery-acceptance.js";
@@ -130,6 +132,21 @@ test("an expired, cancelled or restarted attempt cannot clear the gap", async ()
 	using reopened = new Database(filename, { readwrite: true });
 	expect(createRecoveryAcceptance(reopened, PEER).accept(oldAck)).toBe("stale-attempt");
 	expectPending(reopened);
+});
+
+test("an operator reset invalidates an issued recovery receipt", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open("receipt-reset");
+	using operator = new Database(db.filename, { readwrite: true });
+	gap(db);
+	const { local, ack } = attempt(db);
+	setSyncRecoveryVerificationFailure(operator, PEER, "deadline-exceeded");
+	resetSyncRecoveryTimeout(operator, PEER, () => {});
+	const before = durableState(db);
+	const cursors = db.query("SELECT * FROM sync_state").all();
+	expect(local.accept(ack)).toBe("stale-attempt");
+	expect(durableState(db)).toEqual(before);
+	expect(db.query("SELECT * FROM sync_state").all()).toEqual(cursors);
 });
 
 test("a gap widened after the snapshot invalidates the receipt", () => {

@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
 	CONSISTENCY_TABLES,
+	getSyncRecoveryTimeoutEpoch,
 	RECOVERY_PAGE_BYTES,
 	RECOVERY_PAGE_LIMIT,
 	setSyncRecoveryVerificationFailure,
@@ -120,12 +121,17 @@ function diagnosticWriter(path: string, options: VerificationOptions) {
 		using reader = new Database(path, { readonly: true });
 		const expected = getRecoveryObligation(reader, peerSiteId);
 		if (!expected) return;
+		const epoch = getSyncRecoveryTimeoutEpoch(reader, peerSiteId);
 		return (reason: StoredFailure | null) => {
 			try {
 				using db = new Database(path, { readwrite: true });
 				db.exec("PRAGMA busy_timeout = 0");
 				db.transaction(() => {
-					if (isPeerCurrent() && sameRecoveryGap(getRecoveryObligation(db, peerSiteId), expected)) {
+					if (
+						isPeerCurrent() &&
+						getSyncRecoveryTimeoutEpoch(db, peerSiteId) === epoch &&
+						sameRecoveryGap(getRecoveryObligation(db, peerSiteId), expected)
+					) {
 						setSyncRecoveryVerificationFailure(db, peerSiteId, reason);
 					}
 				}).immediate();

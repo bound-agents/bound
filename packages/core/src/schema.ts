@@ -1340,6 +1340,33 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// Retain the timeout revision after deletion so a verifier on another
+	// connection can detect a reset even when the diagnostic is absent again.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_timeout_epochs (
+			peer_site_id TEXT PRIMARY KEY,
+			epoch INTEGER NOT NULL
+		) STRICT
+	`);
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS bump_recovery_timeout_epoch_on_delete
+		AFTER DELETE ON sync_recovery_verification_failures
+		WHEN OLD.reason = 'deadline-exceeded'
+		BEGIN
+			INSERT INTO sync_recovery_timeout_epochs VALUES (OLD.peer_site_id, 1)
+			ON CONFLICT (peer_site_id) DO UPDATE SET epoch = epoch + 1;
+		END
+	`);
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS bump_recovery_timeout_epoch_on_replace
+		AFTER UPDATE OF reason ON sync_recovery_verification_failures
+		WHEN OLD.reason = 'deadline-exceeded' AND NEW.reason <> OLD.reason
+		BEGIN
+			INSERT INTO sync_recovery_timeout_epochs VALUES (OLD.peer_site_id, 1)
+			ON CONFLICT (peer_site_id) DO UPDATE SET epoch = epoch + 1;
+		END
+	`);
+
 	// Local retry budget bound to both endpoints of the current gap. Keep legacy
 	// timeout diagnostics separate: they have no retry schedule.
 	db.run(`

@@ -82,7 +82,7 @@ describe("Phase 1 Integration", async () => {
 			)
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(47);
+		expect(tables.length).toBe(48);
 
 		const tableNames = tables.map((t) => t.name);
 		const expectedTables = [
@@ -107,6 +107,7 @@ describe("Phase 1 Integration", async () => {
 			"sync_recovery_conflicts",
 			"sync_recovery_obligations",
 			"sync_recovery_retry",
+			"sync_recovery_timeout_epochs",
 			"sync_recovery_verification_failures",
 			"sync_state",
 			"tasks",

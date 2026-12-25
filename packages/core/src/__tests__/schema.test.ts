@@ -76,9 +76,10 @@ describe("Database Schema", () => {
 		expect(tableNames).toContain("sync_recovery_conflict_overflow");
 		expect(tableNames).toContain("sync_recovery_verification_failures");
 		expect(tableNames).toContain("sync_recovery_retry");
-		expect(tables.length).toBe(44);
+		expect(tableNames).toContain("sync_recovery_timeout_epochs");
+		expect(tables.length).toBe(45);
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(39);
+		expect(baseTables.length).toBe(40);
 
 		db.close();
 	});
@@ -322,7 +323,7 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(44);
+		expect(tables.length).toBe(45);
 
 		db.close();
 	});

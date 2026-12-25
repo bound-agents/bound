@@ -77,6 +77,8 @@ test.each([
 			expect(output).toContain(
 				"spoke (spoke-site): recovery verification blocked: deadline-exceeded",
 			);
+			expect(output).toContain("boundctl sync-recovery-reset spoke-site --yes");
+			expect(output).not.toContain("sync-recovery-reset other-peer");
 			expect(output).toContain("other-peer: recovery verification blocked: read-failed");
 			expect(output).toContain(
 				"retry-peer: recovery verification failed: digest-mismatch (2 consecutive failures; retry in 2000 ms)",

@@ -379,6 +379,10 @@ export const BOUND_TABLE_COLUMNS = {
 		failed_at_ms: "integer",
 		receipt_started_at_ms: "integer?",
 	},
+	sync_recovery_timeout_epochs: {
+		peer_site_id: "text",
+		epoch: "integer",
+	},
 	sync_recovery_verification_failures: {
 		peer_site_id: "text",
 		reason: "text",

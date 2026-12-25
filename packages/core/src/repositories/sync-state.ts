@@ -217,6 +217,68 @@ export function listSyncRecoveryVerificationFailures(db: Database) {
 	);
 }
 
+/** A missing epoch is the initial revision, including for timeouts from older releases. */
+export function getSyncRecoveryTimeoutEpoch(db: Database, peer: string): number {
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("sync_recovery_timeout_epochs")
+				.select("epoch")
+				.where("peer_site_id", "=", peer),
+		)?.epoch ?? 0
+	);
+}
+
+function recoveryTimeoutTarget(db: Database, peer: string) {
+	const target = sql<{
+		reason: string | null;
+		epoch: number;
+		first_missed_hlc: string | null;
+		pruned_through_hlc: string | null;
+	}>`
+		SELECT failure.reason, coalesce(revision.epoch, 0) AS epoch,
+			gap.first_missed_hlc, gap.pruned_through_hlc
+		FROM (SELECT ${peer} AS peer) AS target
+		LEFT JOIN sync_recovery_verification_failures AS failure ON failure.peer_site_id = target.peer
+		LEFT JOIN sync_recovery_timeout_epochs AS revision ON revision.peer_site_id = target.peer
+		LEFT JOIN sync_recovery_obligations AS gap ON gap.peer_site_id = target.peer
+		WHERE failure.peer_site_id IS NOT NULL OR gap.peer_site_id IS NOT NULL
+			OR EXISTS (SELECT 1 FROM sync_state WHERE peer_site_id = target.peer)
+			OR EXISTS (SELECT 1 FROM hosts WHERE site_id = target.peer AND deleted = 0)
+	`;
+	return getOne(db, { compile: () => target.compile(queryBuilder) });
+}
+
+/** Operator-only; the preview runs outside the write lock. Recheck after it returns. */
+export function resetSyncRecoveryTimeout(db: Database, peer: string, preview: () => void): void {
+	if (!hasLocalTable(db, "sync_recovery_timeout_epochs")) {
+		throw new Error("Start the upgraded daemon before resetting a recovery verification timeout.");
+	}
+	const expected = recoveryTimeoutTarget(db, peer);
+	const name = JSON.stringify(peer);
+	if (!expected)
+		throw new Error(`Unknown peer site ID ${name}. Copy the full site ID from sync-status.`);
+	if (expected.reason !== "deadline-exceeded") {
+		throw new Error(`No recovery verification timeout is recorded for ${name}.`);
+	}
+	preview();
+	db.transaction(() => {
+		const actual = recoveryTimeoutTarget(db, peer);
+		if (
+			actual?.reason !== expected.reason ||
+			actual.epoch !== expected.epoch ||
+			actual.first_missed_hlc !== expected.first_missed_hlc ||
+			actual.pruned_through_hlc !== expected.pruned_through_hlc
+		) {
+			throw new Error(
+				`The recovery verification timeout for ${name} changed. Check sync-status and try again.`,
+			);
+		}
+		setSyncRecoveryVerificationFailure(db, peer, null);
+	}).immediate();
+}
+
 export const MAX_SYNC_RECOVERY_RETRY_MS = 60_000;
 export const SYNC_RECOVERY_RECEIPT_TTL_MS = 30_000;
 const MAX_RECOVERY_FAILURE_COUNT = 7;

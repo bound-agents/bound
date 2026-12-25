@@ -164,6 +164,7 @@ export function checkDbRead(filePath: string, cwd: string): string | null {
 const RAW_SQLITE_CLI_RE =
 	/(?:^|[\s;|&()`=\\/])(?:sqlite3?|litecli|sqlite-utils)(?:\.exe)?(?=$|[\s;|&()`])/i;
 const RAW_DB_FILE_RE = /(?:bound\.db|\.(?:db|sqlite3?))(?:-wal|-shm|-journal)?(?![\w.-])/i;
+const RECOVERY_RESET_COMMAND_RE = /(?:^|[\s;|&()<>=])sync-recovery-reset(?=$|[\s;|&()<>=])/i;
 
 /**
  * Quotes and escapes removed, so `bound."db"` and `b\ound.db` still match.
@@ -315,6 +316,15 @@ export function checkDbCommand(
 	const { toolName = "boundless_shell", cwd = process.cwd(), dialect = "bash" } = options;
 	const bash = dialect === "bash";
 	const normalized = unquote(command, bash);
+	// Unlike a raw SQLite command, this operator route can write to bound.db
+	// without naming the file. Keep it out of the shell tool on every platform.
+	if (RECOVERY_RESET_COMMAND_RE.test(normalized)) {
+		return formatToolGuard({
+			guard: "db-guard",
+			action: "blocked",
+			summary: `${toolName} refused the sync recovery reset: run from an operator shell.`,
+		});
+	}
 	if (!RAW_SQLITE_CLI_RE.test(normalized) && !RAW_DB_FILE_RE.test(normalized)) return null;
 
 	let hit: CommandHit | null;

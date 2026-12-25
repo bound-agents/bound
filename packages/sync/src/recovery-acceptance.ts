@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	getChangeLogHlcFloor,
+	getSyncRecoveryTimeoutEpoch,
 	SYNC_RECOVERY_RECEIPT_TTL_MS,
 	setSyncRecoveryVerificationFailure,
 } from "@bound/core";
@@ -34,6 +35,7 @@ export function createRecoveryAcceptance(
 				receipt: RecoveryReceipt;
 				snapshotFloor: string | null;
 				deadline: number;
+				timeoutEpoch: number;
 				signal?: AbortSignal;
 		  }
 		| undefined;
@@ -57,6 +59,7 @@ export function createRecoveryAcceptance(
 				receipt: { ...gap, attemptId, digestVersion: DIGEST_VERSION, digest: proof.digest },
 				snapshotFloor: proof.history.hlcFloor,
 				deadline: now() + ttl,
+				timeoutEpoch: getSyncRecoveryTimeoutEpoch(db, authenticatedPeer),
 				signal: options?.signal,
 			};
 			return attemptId;
@@ -81,6 +84,8 @@ export function createRecoveryAcceptance(
 				.transaction((): Acceptance => {
 					if (attempt.signal?.aborted || now() >= attempt.deadline) return "stale-attempt";
 					const peer = expected.peerSiteId;
+					if (getSyncRecoveryTimeoutEpoch(db, peer) !== attempt.timeoutEpoch)
+						return "stale-attempt";
 					const gap = getRecoveryObligation(db, peer);
 					if (!gap) return "missing-obligation";
 					if (!sameRecoveryGap(gap, expected)) return "gap-mismatch";

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	finishSyncRecoveryReceipt,
+	getSyncRecoveryTimeoutEpoch,
 	getSyncRecoveryVerificationFailure,
 	recordSyncRecoveryRetry,
 	reserveSyncRecoveryReceipt,
@@ -94,6 +95,12 @@ export function createRecoverySession(options: {
 			const hasGap = () => sameRecoveryGap(getRecoveryObligation(db, peerSiteId), request);
 			const disconnected = () => controller.signal.reason === "disconnect" && credentialsCurrent();
 			try {
+				const epoch = getSyncRecoveryTimeoutEpoch(db, peerSiteId);
+				const notReset = () => getSyncRecoveryTimeoutEpoch(db, peerSiteId) === epoch;
+				// A reset clears the timeout, not the cost of a failed read for the same gap.
+				const recordRetry = (reason: "cancelled" | "read-failed" | "digest-mismatch") => {
+					recordSyncRecoveryRetry(db, peerSiteId, request, reason, now());
+				};
 				let proof: Awaited<ReturnType<typeof verifyRecoveryState>>;
 				try {
 					proof = await verify(db.filename, {
@@ -109,24 +116,18 @@ export function createRecoverySession(options: {
 					}
 					if (code === "deadline-exceeded") {
 						db.transaction(() => {
-							if (credentialsCurrent() && hasGap() && (current() || disconnected())) {
+							if (notReset() && credentialsCurrent() && hasGap() && (current() || disconnected())) {
 								setSyncRecoveryVerificationFailure(db, peerSiteId, code);
 							}
 						}).immediate();
 					} else if (current() || disconnected()) {
-						recordSyncRecoveryRetry(
-							db,
-							peerSiteId,
-							request,
-							disconnected() ? "cancelled" : "read-failed",
-							now(),
-						);
+						recordRetry(disconnected() ? "cancelled" : "read-failed");
 					}
 					if (current()) reply("verification-failed");
 					return false;
 				}
 				if (disconnected()) {
-					recordSyncRecoveryRetry(db, peerSiteId, request, "cancelled", now());
+					recordRetry("cancelled");
 					return false;
 				}
 				if (!current()) return false;
@@ -138,18 +139,24 @@ export function createRecoverySession(options: {
 				if (gap?.peerSiteId !== peerSiteId || !sameRecoveryGap(gap, request)) {
 					// No usable snapshot for the still-current request. The retry
 					// write independently checks the exact gap again.
-					recordSyncRecoveryRetry(db, peerSiteId, request, "read-failed", now());
+					recordRetry("read-failed");
 					reply("gap-mismatch");
 					return false;
 				}
 				if (request.digestVersion !== DIGEST_VERSION || request.digest !== proof.digest) {
-					recordSyncRecoveryRetry(db, peerSiteId, request, "digest-mismatch", now());
+					recordRetry("digest-mismatch");
 					reply("digest-mismatch");
 					return false;
 				}
 				const attemptId = acceptance.issue(proof, { signal: controller.signal });
 				const startedAt = now();
-				if (!reserveSyncRecoveryReceipt(db, peerSiteId, request, startedAt)) {
+				const reserved = db
+					.transaction(() => {
+						// The epoch must still match under the same write lock as the reservation.
+						return notReset() && reserveSyncRecoveryReceipt(db, peerSiteId, request, startedAt);
+					})
+					.immediate();
+				if (!reserved) {
 					reply(hasGap() ? "verification-failed" : "gap-mismatch");
 					return false;
 				}

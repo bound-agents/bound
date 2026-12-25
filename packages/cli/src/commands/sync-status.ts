@@ -197,6 +197,12 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 			}
 			for (const { peer_site_id: id, reason } of verificationFailures) {
 				console.log(`  ${peerLabel(id)}: recovery verification blocked: ${reason}`);
+				if (reason === "deadline-exceeded") {
+					const site = /^[a-z0-9][a-z0-9_-]*$/i.test(id) ? id : "<peer-site-id>";
+					console.log(
+						`    After addressing the timeout, run on this host: boundctl sync-recovery-reset ${site} --yes`,
+					);
+				}
 			}
 			for (const [id, line] of retries) console.log(`  ${peerLabel(id)}: ${line}`);
 			console.log();

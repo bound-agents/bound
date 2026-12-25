@@ -48,6 +48,7 @@ import { runSetHub } from "./commands/set-hub.js";
 import { runSetPersona } from "./commands/set-persona.js";
 import { skillDelete, skillImport, skillList, skillView } from "./commands/skill.js";
 import { runResume, runStop } from "./commands/stop-resume.js";
+import { runSyncRecoveryReset } from "./commands/sync-recovery-reset.js";
 import { runSyncStatus } from "./commands/sync-status.js";
 import { type TaskUpdateOptions, taskUpdate } from "./commands/task.js";
 import {
@@ -95,6 +96,7 @@ COMMANDS:
   restore                    Point-in-time recovery
   config reload <target>     Hot-reload configuration
   sync-status                Show sync status for all peers
+  sync-recovery-reset        Clear one peer's recovery verification timeout
   consistency-check          Compare local DB against hub via sync protocol
   sync-reconnect             Cycle this spoke's hub connection without a restart
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
@@ -179,6 +181,9 @@ OPTIONS:
 
   boundctl sync-status
     Display write propagation status for all peers
+
+  boundctl sync-recovery-reset <peer-site-id> --yes [--config-dir <dir>]
+    Clear only the local timeout block. Retry backoff and the recovery obligation remain.
 
   boundctl consistency-check [--spoke-url <url>] [--tables <t1,t2,...>] [--verbose]
     Compare synced table row sets between local spoke and remote hub.
@@ -544,6 +549,25 @@ const syncStatusCommand = buildCommand({
 	parameters: { flags: { configDir: configDirFlag } },
 	async func(this: CliContext, flags: ConfigDirFlags) {
 		exitWith(this, await guarded(this.io, "sync-status", () => runSyncStatus(flags)));
+	},
+});
+
+const syncRecoveryResetCommand = buildCommand({
+	docs: { brief: "Clear one peer's local recovery verification timeout" },
+	parameters: {
+		flags: {
+			configDir: configDirFlag,
+			yes: booleanFlag("Confirm clearing only the timeout block"),
+		},
+		positional: optionalPositional("peer-site-id", "Exact peer site ID as shown by sync-status"),
+	},
+	async func(this: CliContext, flags: ConfigDirFlags & { yes: boolean }, peer?: string) {
+		exitWith(
+			this,
+			await guarded(this.io, "sync-recovery-reset", () =>
+				runSyncRecoveryReset(flags, peer, (line) => this.io.log(line)),
+			),
+		);
 	},
 });
 
@@ -1738,6 +1762,7 @@ const app = buildApplication<CliContext>(
 			restore: restoreCommand,
 			config: configRoutes,
 			"sync-status": syncStatusCommand,
+			"sync-recovery-reset": syncRecoveryResetCommand,
 			"consistency-check": consistencyCheckCommand,
 			"sync-reconnect": syncReconnectCommand,
 			"catalog-refresh": catalogRefreshCommand,

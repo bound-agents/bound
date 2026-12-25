@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -499,7 +499,7 @@ test("shutdown interrupts a pending verification and leaves no read view", async
 	});
 });
 
-for (const invalidation of ["cleared", "widened", "removed"] as const) {
+for (const invalidation of ["cleared", "widened", "removed", "timeout-reset"] as const) {
 	test(`a late worker failure does not record a diagnostic for a ${invalidation} attempt`, async () => {
 		await withDatabase(async (db, path) => {
 			const through = putUser(db, "missed");
@@ -526,6 +526,17 @@ for (const invalidation of ["cleared", "widened", "removed"] as const) {
 					pruneWithRecoveryForTest(db, newer, () => true);
 				}
 				if (invalidation === "removed") trusted = false;
+				if (invalidation === "timeout-reset") {
+					// A separate operator connection clears the timeout while this worker
+					// still owns a read view. The gap and trust remain current.
+					using operator = new Database(path, { readwrite: true });
+					operator.run(
+						"INSERT INTO sync_recovery_verification_failures VALUES ('spoke', 'deadline-exceeded')",
+					);
+					operator.run(
+						"DELETE FROM sync_recovery_verification_failures WHERE peer_site_id = 'spoke' AND reason = 'deadline-exceeded'",
+					);
+				}
 			} finally {
 				controller.abort();
 				await outcome;

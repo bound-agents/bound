@@ -73,6 +73,17 @@ describe("checkDbCommand (#207, fail-closed #580)", () => {
 		expect(checkDbCommand("env FOO=1 sqlite3 x.db")).toContain("SQLite CLI");
 	});
 
+	it.each([
+		["bash", "boundctl sync-recovery-reset peer-site --yes"],
+		["powershell", "boundctl.exe sync-recovery-reset peer-site --yes"],
+		["cmd", "boundctl.exe sync-recovery-reset peer-site --yes"],
+	] as const)(
+		"refuses a recovery reset from %s without needing an explicit DB path",
+		(dialect, command) => {
+			expect(checkDbCommand(command, { dialect })).toContain("run from an operator shell");
+		},
+	);
+
 	it("blocks commands that target bound.db even without the CLI", () => {
 		expect(checkDbCommand("cp ~/bound/bound.db /tmp/backup.db")).toContain("[guard:db-guard]");
 		expect(checkDbCommand("rm bound.db-wal")).toContain("[guard:db-guard]");

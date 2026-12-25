@@ -4,7 +4,12 @@ import { randomBytes } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, getSiteId } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	getSiteId,
+	getSyncRecoveryTimeoutEpoch,
+} from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { type CliIO, main } from "../boundctl-main";
 
@@ -140,6 +145,136 @@ describe("boundctl main() — success bodies against real DBs", () => {
 		const { io } = captureIO();
 		const code = await main(["sync-status", "--config-dir", h.configDir], io);
 		expect(code).toBe(0);
+	});
+
+	function seedRecoveryTimeout(db: Database) {
+		const hlc = "2026-01-01T00:00:00.000Z_0000_hub";
+		db.run("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES ('peer-site', ?)", [hlc]);
+		db.run("INSERT INTO host_meta VALUES ('recovery_hlc_floor', ?)", [hlc]);
+		db.run("INSERT INTO sync_recovery_obligations VALUES ('peer-site', ?, ?)", [hlc, hlc]);
+		db.run(
+			"INSERT INTO sync_recovery_verification_failures VALUES ('peer-site', 'deadline-exceeded'), ('other-peer', 'deadline-exceeded')",
+		);
+		db.run(
+			`INSERT INTO sync_recovery_retry VALUES ('peer-site', ?, ?, 'read-failed', 3, 123, 124)`,
+			[hlc, hlc],
+		);
+	}
+
+	it("sync-recovery-reset clears only the selected timeout from a separate WAL connection", async () => {
+		using db = new Database(h.dbPath);
+		db.run("PRAGMA journal_mode = WAL");
+		seedRecoveryTimeout(db);
+		const preserved = () => ({
+			gap: db.query("SELECT * FROM sync_recovery_obligations").all(),
+			cursors: db.query("SELECT * FROM sync_state").all(),
+			meta: db.query("SELECT * FROM host_meta").all(),
+			retry: db.query("SELECT * FROM sync_recovery_retry").all(),
+			log: db.query("SELECT * FROM change_log").all(),
+		});
+		const before = preserved();
+		const { io, logs, errors } = captureIO();
+		expect(
+			await main(["sync-recovery-reset", "peer-site", "--yes", "--config-dir", h.configDir], io),
+		).toBe(0);
+		expect(errors).toEqual([]);
+		expect(logs).toEqual([
+			'Clearing the recovery verification timeout for "peer-site" only. The recovery obligation, cursors, HLC floor, and retry backoff stay unchanged.',
+			'Cleared the recovery verification timeout for "peer-site". Outbound replay still requires verified recovery.',
+		]);
+		expect(db.query("SELECT * FROM sync_recovery_verification_failures").all()).toEqual([
+			{ peer_site_id: "other-peer", reason: "deadline-exceeded" },
+		]);
+		expect(preserved()).toEqual(before);
+	});
+
+	it.each([
+		["missing exact ID", [], "Specify one exact peer site ID"],
+		["missing confirmation", ["peer-site"], "Pass --yes to confirm"],
+		["partial site ID", ["peer", "--yes"], 'Unknown peer site ID "peer"'],
+		[
+			"non-timeout failure",
+			["peer-site", "--yes"],
+			'No recovery verification timeout is recorded for "peer-site"',
+		],
+	] as const)("sync-recovery-reset rejects %s", async (scenario, args, message) => {
+		using db = new Database(h.dbPath);
+		seedRecoveryTimeout(db);
+		if (scenario === "non-timeout failure") {
+			db.run(
+				"UPDATE sync_recovery_verification_failures SET reason = 'read-failed' WHERE peer_site_id = 'peer-site'",
+			);
+		}
+		const before = db.query("SELECT * FROM sync_recovery_verification_failures").all();
+		const { io, errors } = captureIO();
+		expect(await main(["sync-recovery-reset", ...args, "--config-dir", h.configDir], io)).toBe(1);
+		expect(errors.join("\n")).toContain(message);
+		expect(db.query("SELECT * FROM sync_recovery_verification_failures").all()).toEqual(before);
+	});
+
+	it("concurrent sync-recovery-reset commands clear one timeout exactly once", async () => {
+		using db = new Database(h.dbPath);
+		db.run("PRAGMA journal_mode = WAL");
+		seedRecoveryTimeout(db);
+		const args = ["sync-recovery-reset", "peer-site", "--yes", "--config-dir", h.configDir];
+		const first = captureIO();
+		let second: ReturnType<typeof Bun.spawnSync> | undefined;
+		const before = getSyncRecoveryTimeoutEpoch(db, "peer-site");
+		const code = await main(args, {
+			...first.io,
+			log: () => {
+				// Preview signals that the first invocation saw the timeout but has
+				// not taken the write lock. Run the competitor before it can commit.
+				second ??= Bun.spawnSync(
+					[process.execPath, "--no-env-file", join(import.meta.dir, "../boundctl.ts"), ...args],
+					{ stdout: "pipe", stderr: "pipe", timeout: 10_000 },
+				);
+			},
+		});
+		expect(second?.exitCode).toBe(0);
+		expect(second?.stdout.toString()).toContain(
+			'Cleared the recovery verification timeout for "peer-site"',
+		);
+		expect(code).toBe(1);
+		expect(first.errors).toEqual([
+			'sync-recovery-reset failed: The recovery verification timeout for "peer-site" changed. Check sync-status and try again.',
+		]);
+		expect(getSyncRecoveryTimeoutEpoch(db, "peer-site")).toBe(before + 1);
+		expect(db.query("SELECT * FROM sync_recovery_verification_failures").all()).toEqual([
+			{ peer_site_id: "other-peer", reason: "deadline-exceeded" },
+		]);
+	}, 15_000);
+
+	it("sync-recovery-reset refuses a replacement timeout even when the reason is unchanged", async () => {
+		using db = new Database(h.dbPath);
+		db.run("PRAGMA journal_mode = WAL");
+		seedRecoveryTimeout(db);
+		const { io, errors } = captureIO();
+		const code = await main(
+			["sync-recovery-reset", "peer-site", "--yes", "--config-dir", h.configDir],
+			{
+				...io,
+				log: () => {
+					db.run(
+						"DELETE FROM sync_recovery_verification_failures WHERE peer_site_id = 'peer-site'",
+					);
+					db.run(
+						"INSERT INTO sync_recovery_verification_failures VALUES ('peer-site', 'deadline-exceeded')",
+					);
+				},
+			},
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain(
+			'The recovery verification timeout for "peer-site" changed',
+		);
+		expect(
+			db
+				.query(
+					"SELECT reason FROM sync_recovery_verification_failures WHERE peer_site_id = 'peer-site'",
+				)
+				.get(),
+		).toEqual({ reason: "deadline-exceeded" });
 	});
 
 	it("set-persona --file writes the persona cluster_config row and returns 0", async () => {
