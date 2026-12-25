@@ -14,9 +14,12 @@ import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
 	RECOVERY_NOTICE_UPGRADE_PARAM,
+	RECOVERY_PAGE_CAPABILITY,
+	RECOVERY_PAGE_UPGRADE_PARAM,
 	RECOVERY_UPGRADE_PARAM,
 } from "./recovery-capability.js";
 import { type RecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
+import { type RecoveryTransferStatus, startRecoveryPageClient } from "./recovery-page-client.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
 	RelayAckPayload,
@@ -109,6 +112,7 @@ export interface WsClientConfig {
 	db?: Database;
 	/** If true, sends RESEED_REQUEST to the hub after connecting. */
 	reseed?: boolean;
+	recoveryPages?: boolean;
 }
 
 /**
@@ -121,6 +125,10 @@ export class WsSyncClient {
 	private symmetricKey: Uint8Array | null = null;
 	private recoveryNoticesNegotiated = false;
 	private recoveryGap: RecoveryObligation | null = null;
+	private recoveryPageCredentials?: () => boolean;
+	private unwatchRecoveryPageCredentials?: () => void;
+	private recoveryPageClient?: ReturnType<typeof startRecoveryPageClient>;
+	private recoveryPageStatus: RecoveryTransferStatus | null = null;
 	private sendState: "ready" | "pressured" = "ready";
 	private reconnectInterval = 1;
 	private reconnectTimer: Timer | null = null;
@@ -222,7 +230,7 @@ export class WsSyncClient {
 			this.clearPendingSnapshotAck();
 			this.symmetricKey = null;
 			this.recoveryNoticesNegotiated = false;
-			this.recoveryGap = null;
+			this.resetRecoveryPages();
 			this.handshakeBacklog = null;
 			const pending = await createHandshakeInit(
 				suite,
@@ -234,6 +242,10 @@ export class WsSyncClient {
 			const dialUrl = new URL(wsUrl);
 			dialUrl.searchParams.set(RECOVERY_UPGRADE_PARAM, RECOVERY_CAPABILITY);
 			dialUrl.searchParams.set(RECOVERY_NOTICE_UPGRADE_PARAM, RECOVERY_NOTICE_CAPABILITY);
+			dialUrl.searchParams.delete(RECOVERY_PAGE_UPGRADE_PARAM);
+			if (this.config.recoveryPages && this.config.db && !this.config.reseed) {
+				dialUrl.searchParams.set(RECOVERY_PAGE_UPGRADE_PARAM, RECOVERY_PAGE_CAPABILITY);
+			}
 			const ws = new WebSocket(dialUrl.toString());
 			this.ws = ws;
 			this.handshakeSpan?.phase("upgrade");
@@ -486,6 +498,7 @@ export class WsSyncClient {
 	 */
 	close(): void {
 		this.stopped = true;
+		this.resetRecoveryPages();
 		this.clearPendingSnapshotAck();
 		this.forceReconnectPending = false;
 		this.stopBackfillTimer();
@@ -584,6 +597,42 @@ export class WsSyncClient {
 	/** The current authenticated hub's notice, not an acknowledgement or proof. */
 	get pendingRecoveryGap(): Readonly<RecoveryObligation> | null {
 		return this.connected && this.recoveryGap ? { ...this.recoveryGap } : null;
+	}
+
+	get recoveryTransferStatus(): RecoveryTransferStatus | null {
+		return this.recoveryPageStatus;
+	}
+
+	private resetRecoveryPages(): void {
+		this.unwatchRecoveryPageCredentials?.();
+		this.unwatchRecoveryPageCredentials = undefined;
+		this.recoveryPageClient?.stop();
+		this.recoveryPageClient = undefined;
+		this.recoveryPageCredentials = undefined;
+		this.recoveryPageStatus = null;
+		this.recoveryGap = null;
+	}
+
+	private beginRecoveryPages(gap: RecoveryObligation): void {
+		const { db, hubSiteId, logger } = this.config;
+		const ws = this.ws;
+		const key = this.symmetricKey;
+		const credentials = this.recoveryPageCredentials;
+		if (!db || !ws || !key || !credentials?.()) return;
+		this.recoveryPageClient?.stop();
+		this.recoveryPageClient = startRecoveryPageClient({
+			db,
+			hub: hubSiteId,
+			gap,
+			current: () => this.ws === ws && this.connected && this.recoveryGap === gap && credentials(),
+			send: (request) => this.send(encodeFrame(WsMessageType.RECOVERY_PAGE_REQUEST, request, key)),
+			status: (status) => {
+				this.recoveryPageStatus = status;
+				if (status !== "transferring" && status !== "complete") {
+					logger?.warn("[sync] Recovery page transfer stopped", { peerSiteId: hubSiteId, status });
+				}
+			},
+		});
 	}
 
 	/**
@@ -774,7 +823,35 @@ export class WsSyncClient {
 					);
 					ws.send(new Uint8Array(finish));
 				}
-				this.recoveryNoticesNegotiated = capability === RECOVERY_NOTICE_CAPABILITY;
+				this.recoveryNoticesNegotiated =
+					capability === RECOVERY_NOTICE_CAPABILITY || capability === RECOVERY_PAGE_CAPABILITY;
+				if (
+					capability === RECOVERY_PAGE_CAPABILITY &&
+					this.config.recoveryPages &&
+					!this.config.reseed
+				) {
+					const { hubSpki, psk } = result.value;
+					this.recoveryPageCredentials = () =>
+						keyManager.getPeerSigningKey(hubSiteId) === hubSpki &&
+						keyManager.getPsk(hubSiteId) === psk;
+					this.unwatchRecoveryPageCredentials = keyManager.onPeerCredentialsChanged(
+						hubSiteId,
+						() => {
+							this.unwatchRecoveryPageCredentials?.();
+							this.unwatchRecoveryPageCredentials = undefined;
+							this.recoveryPageClient?.stop();
+							this.recoveryPageClient = undefined;
+							this.recoveryPageCredentials = undefined;
+							if (this.recoveryPageStatus === "transferring") {
+								this.recoveryPageStatus = "credentials-changed";
+								this.config.logger?.warn("[sync] Recovery page transfer stopped", {
+									peerSiteId: hubSiteId,
+									status: "credentials-changed",
+								});
+							}
+						},
+					);
+				}
 				const backlog = this.handshakeBacklog ?? [];
 				this.pendingHandshake = null;
 				this.handshakeBacklog = null;
@@ -801,6 +878,11 @@ export class WsSyncClient {
 
 		this.config.logger?.debug("WsSyncClient: received binary frame", { size: data.length });
 
+		if (
+			data[0] === WsMessageType.RECOVERY_PAGE_REQUEST ||
+			(data[0] === WsMessageType.RECOVERY_PAGE_REPLY && !this.recoveryPageClient?.isAwaiting())
+		)
+			return;
 		// Decode frame and dispatch to WsTransport handlers
 		if (this.symmetricKey) {
 			const decodeResult = decodeFrame(data, this.symmetricKey);
@@ -823,7 +905,10 @@ export class WsSyncClient {
 						firstMissedHlc: this.recoveryGap.first_missed_hlc,
 						prunedThroughHlc: this.recoveryGap.pruned_through_hlc,
 					});
+					this.beginRecoveryPages(decodedFrame.payload);
 				}
+			} else if (decodedFrame.type === WsMessageType.RECOVERY_PAGE_REPLY) {
+				this.recoveryPageClient?.receive(decodedFrame.payload);
 			}
 			this.markConnectionHealthy();
 
@@ -943,7 +1028,7 @@ export class WsSyncClient {
 		const handshakePhase = this.handshakeSpan?.currentPhase;
 		this.ws = null;
 		this.recoveryNoticesNegotiated = false;
-		this.recoveryGap = null;
+		this.resetRecoveryPages();
 		this.pendingHandshake = null;
 		this.handshakeBacklog = null;
 		this.stopBackfillTimer();

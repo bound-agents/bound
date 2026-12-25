@@ -34,6 +34,8 @@ function makeSpyTransport() {
 		removePeer: record("removePeer"),
 		recordRecoveryCapability: record("recordRecoveryCapability"),
 		handleRecoveryProof: record("handleRecoveryProof"),
+		supportsRecoveryPages: record("supportsRecoveryPages", true),
+		handleRecoveryPageRequest: record("handleRecoveryPageRequest"),
 		handleChangelogPush: record("handleChangelogPush"),
 		handleChangelogAck: record("handleChangelogAck"),
 		drainChangelog: record("drainChangelog"),
@@ -63,8 +65,9 @@ describe("wireWsTransportHolder", () => {
 	it("forwards every declared holder method to a real bound method (no method left stubbed)", () => {
 		const holder = createWsTransportHolderStubs();
 		const { transport, calls } = makeSpyTransport();
-
+		expect(holder.supportsRecoveryPages()).toBe(false);
 		wireWsTransportHolder(holder, transport);
+		expect(holder.supportsRecoveryPages()).toBe(true);
 
 		// Invoke every method key on the holder; each must land on the spy.
 		for (const key of Object.keys(holder) as Array<keyof typeof holder>) {

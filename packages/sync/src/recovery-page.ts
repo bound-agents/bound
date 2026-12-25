@@ -5,6 +5,7 @@ import {
 	getPkColumn,
 	prepareRecoveryTable,
 	RECOVERY_PAGE_LIMIT,
+	RecoverySchemaMismatch,
 	readRecoveryRowPage,
 } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
@@ -14,16 +15,17 @@ import {
 	type RecoveryObligation,
 	sameRecoveryGap,
 } from "./recovery-obligation.js";
+import { RECOVERY_TRANSFER_BODY_BYTES as PAGE_BYTES } from "./recovery-page-wire.js";
 import { type RecoveryPage, recoveryValue } from "./recovery-state.js";
 
-const PAGE_BYTES = 1024 * 1024;
 const KEY_BYTES = 4096;
 
 type Phase = "deleted" | "live";
 export interface RecoveryPagePosition {
 	phase: Phase;
 	table: SyncedTableName;
-	after: string | null;
+	/** A raw anchor is hub-local and may represent a filtered, non-wireable key. */
+	after: string | Uint8Array | null;
 }
 
 interface TransferPage extends Omit<RecoveryPage, "oversized"> {
@@ -34,7 +36,14 @@ interface TransferPage extends Omit<RecoveryPage, "oversized"> {
 
 type ReadResult =
 	| { status: "page"; page: TransferPage; next: RecoveryPagePosition | null }
-	| { status: "stale-gap" | "not-admitted" | "row-too-large" };
+	| {
+			status:
+				"stale-gap" | "not-admitted" | "row-too-large" | "invalid-row-image" | "schema-mismatch";
+	  };
+
+export function firstRecoveryPage(): RecoveryPagePosition {
+	return { phase: "deleted", table: CONSISTENCY_TABLES[0], after: null };
+}
 
 function nextTable({ phase, table }: RecoveryPagePosition): RecoveryPagePosition | null {
 	const next = CONSISTENCY_TABLES[CONSISTENCY_TABLES.indexOf(table) + 1];
@@ -42,8 +51,10 @@ function nextTable({ phase, table }: RecoveryPagePosition): RecoveryPagePosition
 	return phase === "deleted" ? { phase: "live", table: CONSISTENCY_TABLES[0], after: null } : null;
 }
 
+class InvalidTransferPage extends Error {}
+
 function invalid(): never {
-	throw new Error("Invalid recovery transfer page");
+	throw new InvalidTransferPage("Invalid recovery transfer page");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -73,7 +84,7 @@ function schema(db: Database, table: SyncedTableName) {
 		prepared.columns.length !== columns.length ||
 		!columns.every((c, i) => c === prepared.columns[i])
 	) {
-		throw new Error("Incompatible recovery transfer schema");
+		throw new RecoverySchemaMismatch(table);
 	}
 	return { pk: getPkColumn(table), columns, spec };
 }
@@ -108,6 +119,9 @@ function rowKey(
 }
 
 function pageValue(value: unknown): string | number | null {
+	// The SQL projection returns every TEXT value as raw bytes. A JS string
+	// here is the marker for an unsupported SQLite BLOB, not a row image.
+	if (typeof value === "string") invalid();
 	try {
 		return value instanceof Uint8Array ? utf8.decode(value) : recoveryValue(value);
 	} catch {
@@ -124,56 +138,77 @@ export function readRecoveryTransferPage(
 	admitsTable: (table: SyncedTableName) => boolean,
 ): ReadResult {
 	const { table, phase, after } = position;
-	let lastKey = checkPosition(position);
+	if (!CONSISTENCY_TABLES.includes(table) || (phase !== "deleted" && phase !== "live")) invalid();
+	const lastKey = typeof after === "string" ? keyBytes(after) : after;
 	if (db.inTransaction) throw new Error("Recovery transfer needs its own read view");
-	return db.transaction((): ReadResult => {
-		if (!sameRecoveryGap(getRecoveryObligation(db, peer), gap)) return { status: "stale-gap" };
-		if (!admitsTable(table)) return { status: "not-admitted" };
-		const shape = schema(db, table);
-		const { pk, columns } = shape;
-		const raw = readRecoveryRowPage(
-			db,
-			table,
-			columns,
-			after ?? undefined,
-			RECOVERY_PAGE_LIMIT,
-			PAGE_BYTES,
-			phase,
-		);
-		if (raw.oversized) return { status: "row-too-large" };
-		const page: TransferPage = { table, phase, columns, rows: [], complete: false };
-		// `false` is one byte longer than `true`; budget the larger envelope.
-		let bytes = Buffer.byteLength(JSON.stringify(page));
-		let scanned = after;
-		let fit = true;
-		for (const candidate of raw.rows) {
-			const key = keyBytes(pageValue(candidate[pk]));
-			if (lastKey && Buffer.compare(lastKey, key) >= 0) invalid();
-			if (!(table === "messages" && pageValue(candidate.role) === "system")) {
-				const deleted = pageValue(candidate.deleted);
-				if (deleted !== null && deleted !== 0 && deleted !== 1) invalid();
-				if ((deleted === 1) === (phase === "deleted")) {
-					const row = Object.fromEntries(columns.map((c) => [c, pageValue(candidate[c])]));
-					rowKey(row, table, phase, shape);
-					bytes += Buffer.byteLength(JSON.stringify(row)) + (page.rows.length ? 1 : 0);
-					if (bytes > PAGE_BYTES) {
-						if (!page.rows.length) return { status: "row-too-large" };
-						fit = false;
-						break;
-					}
-					page.rows.push(row);
+	try {
+		return db.transaction((): ReadResult => {
+			if (!sameRecoveryGap(getRecoveryObligation(db, peer), gap)) return { status: "stale-gap" };
+			if (!admitsTable(table)) return { status: "not-admitted" };
+			return scanPage(db, position, lastKey);
+		})();
+	} catch (error) {
+		if (error instanceof InvalidTransferPage) return { status: "invalid-row-image" };
+		if (error instanceof RecoverySchemaMismatch) return { status: "schema-mismatch" };
+		throw error;
+	}
+}
+
+function scanPage(
+	db: Database,
+	position: RecoveryPagePosition,
+	lastKey: Uint8Array | null,
+): ReadResult {
+	const { table, phase, after } = position;
+	const shape = schema(db, table);
+	const { pk, columns } = shape;
+	const raw = readRecoveryRowPage(
+		db,
+		table,
+		columns,
+		after ?? undefined,
+		RECOVERY_PAGE_LIMIT,
+		PAGE_BYTES,
+		phase,
+	);
+	if (raw.oversized) return { status: "row-too-large" };
+	const page: TransferPage = { table, phase, columns, rows: [], complete: false };
+	// `false` is one byte longer than `true`; budget the larger envelope.
+	let bytes = Buffer.byteLength(JSON.stringify(page));
+	let scanned = after;
+	let fit = true;
+	for (const candidate of raw.rows) {
+		const key = candidate[pk];
+		if (!(key instanceof Uint8Array) || (lastKey && Buffer.compare(lastKey, key) >= 0)) invalid();
+		if (!(
+			table === "messages" &&
+			candidate.role instanceof Uint8Array &&
+			Buffer.compare(candidate.role, SYSTEM_ROLE) === 0
+		)) {
+			if ((candidate.deleted === 1n) === (phase === "deleted")) {
+				const row = Object.fromEntries(columns.map((c) => [c, pageValue(candidate[c])]));
+				rowKey(row, table, phase, shape);
+				bytes += Buffer.byteLength(JSON.stringify(row)) + (page.rows.length ? 1 : 0);
+				if (bytes > PAGE_BYTES) {
+					if (!page.rows.length) return { status: "row-too-large" };
+					fit = false;
+					break;
 				}
+				page.rows.push(row);
 			}
-			scanned = key.toString();
-			lastKey = key;
 		}
-		page.complete = raw.complete && fit;
-		return {
-			status: "page",
-			page,
-			next: page.complete ? nextTable(position) : { table, phase, after: scanned },
-		};
-	})();
+		// The other phase may have an unservable key. Keep the lossless key only
+		// as a local seek anchor; the row is validated if its own phase visits it.
+		const text = Buffer.from(key).toString();
+		scanned = key.length <= KEY_BYTES && Buffer.compare(Buffer.from(text), key) === 0 ? text : key;
+		lastKey = key;
+	}
+	page.complete = raw.complete && fit;
+	return {
+		status: "page",
+		page,
+		next: page.complete ? nextTable(position) : { table, phase, after: scanned },
+	};
 }
 
 /** Caller supplies only a decoded, byte-capped reply matching its outstanding request. */
@@ -182,7 +217,8 @@ export function acceptRecoveryTransferPage(
 	hub: string,
 	position: RecoveryPagePosition,
 	page: unknown,
-): "applied" {
+	options?: { boundedResidentReads: boolean },
+): { next: RecoveryPagePosition | null } {
 	let last = checkPosition(position);
 	const { table, phase } = position;
 	if (
@@ -216,11 +252,21 @@ export function acceptRecoveryTransferPage(
 		rows.push(row);
 	}
 	// Sparse and empty pages carry no authority to retire diagnostics for unobserved keys.
-	mergeRecoveryPage(db, { table, columns: shape.columns, rows }, { role: "hub", siteId: hub });
-	return "applied";
+	if (rows.length) {
+		mergeRecoveryPage(
+			db,
+			{ table, columns: shape.columns, rows },
+			{ role: "hub", siteId: hub },
+			options?.boundedResidentReads ? PAGE_BYTES : undefined,
+		);
+	}
+	return {
+		next: page.complete ? nextTable(position) : { table, phase, after: last?.toString() ?? null },
+	};
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const SYSTEM_ROLE = Buffer.from("system");
 
 /** Expects the reply body, not a whole frame; the transport must separately cap its envelope. */
 export function applyRecoveryTransferReply(
@@ -236,5 +282,6 @@ export function applyRecoveryTransferReply(
 	} catch {
 		invalid();
 	}
-	return acceptRecoveryTransferPage(db, hub, position, image);
+	acceptRecoveryTransferPage(db, hub, position, image);
+	return "applied";
 }

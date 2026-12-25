@@ -619,7 +619,7 @@ test.each([
 		field: "key",
 		key: null,
 		sourceSchema:
-			"DROP TABLE cluster_config; CREATE TABLE cluster_config (key INTEGER PRIMARY KEY, value TEXT, modified_at TEXT, deleted INTEGER)",
+			"DROP TABLE cluster_config; CREATE TABLE cluster_config (key INT PRIMARY KEY, value TEXT, modified_at TEXT, deleted INTEGER)",
 		insert: "INSERT INTO cluster_config VALUES (42, 'private fixture', ?, 0)",
 	},
 	{

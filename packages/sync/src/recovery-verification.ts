@@ -50,7 +50,7 @@ interface VerificationOptions extends SnapshotOptions {
 
 type WorkerCommand = { cmd: string[]; env: Record<string, string | undefined> };
 
-function workerCommand(): WorkerCommand {
+export function recoveryWorkerCommand(): WorkerCommand {
 	// As with the query worker, compiled executables contain the worker entry
 	// point; there is no on-disk TypeScript file to spawn on any platform.
 	const compiled = Bun.main.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(Bun.main);
@@ -79,7 +79,7 @@ function workerCommand(): WorkerCommand {
 	};
 }
 
-const RETRY_PAUSE_MS = 250;
+export const RECOVERY_CHECKPOINT_PAUSE_MS = 250;
 const active = new Set<string>();
 const released = new Map<string, number>();
 
@@ -196,7 +196,7 @@ export async function verifyRecoveryState(
 		checkBudget(options.pageBytes, RECOVERY_PAGE_BYTES, "page byte budget");
 		checkBudget(options.rangeBytes, RECOVERY_PAGE_BYTES, "range byte budget");
 		ranWorker = true;
-		const proof = await runWorker(filename, options, command ?? workerCommand());
+		const proof = await runWorker(filename, options, command ?? recoveryWorkerCommand());
 		updateStatus?.(null);
 		return proof;
 	} catch (err) {
@@ -214,11 +214,11 @@ export async function verifyRecoveryState(
 		throw err;
 	} finally {
 		if (ranWorker) {
-			const ready = performance.now() + RETRY_PAUSE_MS;
+			const ready = performance.now() + RECOVERY_CHECKPOINT_PAUSE_MS;
 			released.set(key, ready);
 			setTimeout(() => {
 				if (released.get(key) === ready) released.delete(key);
-			}, RETRY_PAUSE_MS).unref();
+			}, RECOVERY_CHECKPOINT_PAUSE_MS).unref();
 		}
 		active.delete(key);
 	}

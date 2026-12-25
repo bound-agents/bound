@@ -5,6 +5,8 @@ import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { KeyManager } from "../key-manager.js";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
+import { readRecoveryTransferPage } from "../recovery-page.js";
+import type { readRecoveryPageOffThread } from "../recovery-page-reader.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { WsSyncClient } from "../ws-client.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
@@ -17,6 +19,8 @@ const gapNotice = WsMessageType.RECOVERY_GAP;
 const checkpoint = "2026-01-01T00:00:00.000Z_0000_hub";
 const validGap = { first_missed_hlc: checkpoint, pruned_through_hlc: checkpoint };
 const suite = getCryptoSuite("mlkem1024-mldsa87");
+const pageRequest = 0x53;
+const pageReply = 0x54;
 
 function write(db: Database, siteId: string, id: string) {
 	insertRow(
@@ -29,13 +33,17 @@ function write(db: Database, siteId: string, id: string) {
 		.hlc;
 }
 
-async function waitForBarrier(done: Promise<void>, describe: () => string): Promise<void> {
+async function waitForBarrier(
+	done: Promise<void>,
+	describe: () => string,
+	ms = 1500,
+): Promise<void> {
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	try {
 		await Promise.race([
 			done,
 			new Promise<never>((_resolve, reject) => {
-				deadline = setTimeout(() => reject(new Error(describe())), 1500);
+				deadline = setTimeout(() => reject(new Error(describe())), ms);
 			}),
 		]);
 	} finally {
@@ -46,10 +54,16 @@ async function fixture({
 	oldHub,
 	tellUnnegotiated = false,
 	refuseFirst = false,
+	pages = false,
+	onPageReply,
+	readRecoveryPage,
 }: {
-	oldHub?: "legacy" | "base-recovery";
+	oldHub?: "legacy" | "base-recovery" | "notice";
 	tellUnnegotiated?: boolean;
 	refuseFirst?: boolean;
+	pages?: boolean;
+	onPageReply?: (frame: Uint8Array, key: Uint8Array) => boolean;
+	readRecoveryPage?: typeof readRecoveryPageOffThread;
 } = {}) {
 	const [hubKeys, spokeKeys] = await Promise.all([
 		suite.signature.generateKeypair(),
@@ -81,7 +95,10 @@ async function fixture({
 		siteId: "hub",
 		isHub: true,
 		eventBus: new TypedEventEmitter(),
+		recoveryPages: pages,
+		readRecoveryPage,
 	});
+	if (pages) transport.start();
 	const initialAck = Promise.withResolvers<void>();
 	const handleAck = transport.handleChangelogAck.bind(transport);
 	transport.handleChangelogAck = (peer, payload) => {
@@ -101,14 +118,16 @@ async function fixture({
 		wsTransport: transport,
 	});
 	const { open, message } = handlers.websocket;
-	if (refuseFirst) {
+	const requests: number[] = [];
+	if (refuseFirst || onPageReply) {
 		const addPeer = transport.addPeer.bind(transport);
 		let refused = false;
 		transport.addPeer = (id, send, key, ping, owner) => {
 			addPeer(
 				id,
 				(frame) => {
-					if (frame[0] === gapNotice && !refused) {
+					if (frame[0] === pageReply && onPageReply && !onPageReply(frame, key)) return false;
+					if (refuseFirst && frame[0] === gapNotice && !refused) {
 						refused = true;
 						// Exercise the server's writable-resume hook after an explicit refusal.
 						queueMicrotask(() => {
@@ -133,11 +152,13 @@ async function fixture({
 			...handlers.websocket,
 			open(ws) {
 				if (oldHub === "legacy") ws.data.offerRecovery = false;
-				if (oldHub) ws.data.offerRecoveryNotice = false;
+				if (oldHub === "legacy" || oldHub === "base-recovery") ws.data.offerRecoveryNotice = false;
+				if (oldHub) ws.data.offerRecoveryPages = false;
 				open?.(ws);
 			},
 			message(ws, frame) {
 				message(ws, frame);
+				if (frame[0] === pageRequest) requests.push(frame[0]);
 				if (
 					tellUnnegotiated &&
 					ws.data.phase === "authenticated" &&
@@ -156,7 +177,14 @@ async function fixture({
 	return {
 		hubDb,
 		transport,
+		changeSpokeCredentials() {
+			spokeKeyManager.setPsks(new Map([["hub", new Uint8Array(32).fill(1)]]));
+		},
+		changeHubCredentials(restore = false) {
+			hubKeyManager.setPsks(restore ? new Map() : new Map([["spoke", new Uint8Array(32).fill(1)]]));
+		},
 		initialAck: initialAck.promise,
+		requests,
 		async connect(db: Database, barrier: WsMessageType) {
 			const spokeTransport = new WsTransport({
 				db,
@@ -171,6 +199,7 @@ async function fixture({
 			const client = new WsSyncClient({
 				db,
 				wsTransport: spokeTransport,
+				recoveryPages: pages,
 				hubUrl: server.url.toString(),
 				privateKey: spokeKeys.privateKey,
 				siteId: "spoke",
@@ -184,7 +213,10 @@ async function fixture({
 			const notices: (typeof client.pendingRecoveryGap)[] = [];
 			const done = Promise.withResolvers<void>();
 			let drainBarrier: (() => void) | undefined;
+			const terminal = Promise.withResolvers<void>();
 			client.onMessage = (frame) => {
+				const status = client.recoveryTransferStatus;
+				if (status && status !== "transferring") terminal.resolve();
 				seen.push(frame[0]);
 				if (frame[0] === gapNotice) notices.push(client.pendingRecoveryGap);
 				if (frame[0] === WsMessageType.DRAIN_COMPLETE) drainBarrier?.();
@@ -204,6 +236,15 @@ async function fixture({
 				client,
 				seen,
 				notices,
+				async finished() {
+					await waitForBarrier(
+						terminal.promise,
+						() =>
+							`Recovery not terminal; status ${client.recoveryTransferStatus}; requests ${requests.length}; replies ${seen.filter((type) => type === pageReply).length}`,
+						65_000,
+					);
+					return client.recoveryTransferStatus;
+				},
 				async drainAndWait() {
 					if (!socket || manager.get("spoke") !== socket) throw new Error("Spoke socket changed");
 					const drained = Promise.withResolvers<void>();
@@ -236,11 +277,12 @@ async function fixture({
 			peer.transport.stop();
 			peer = undefined;
 		},
-		[Symbol.dispose]() {
+		async [Symbol.asyncDispose]() {
 			peer?.client.close();
 			server.stop(true);
 			peer?.transport.stop();
 			transport.stop();
+			await transport.waitForRecoveryIdle();
 			hubDb.close();
 			wal[Symbol.dispose]();
 		},
@@ -250,7 +292,7 @@ async function fixture({
 test.each([false, true])(
 	"returning spoke learns its exact gap across restart (initial send refused=%s)",
 	async (refuseFirst) => {
-		using f = await fixture({ refuseFirst });
+		await using f = await fixture({ refuseFirst });
 		updatePeerCursor(f.hubDb, "spoke", { last_sent: checkpoint, last_confirmed: checkpoint });
 		let offlineWrite: string;
 		let missed: string;
@@ -313,7 +355,7 @@ test.each([false, true])(
 test.each(["legacy", "base-recovery"] as const)(
 	"an older hub (%s) still replays normally and cannot start unnegotiated discovery",
 	async (oldHub) => {
-		using f = await fixture({ oldHub, tellUnnegotiated: true });
+		await using f = await fixture({ oldHub, tellUnnegotiated: true });
 		using db = f.openSpoke();
 		write(f.hubDb, "hub", "ordinary-hub");
 		const outbound = write(db, "spoke", "ordinary-spoke");
@@ -325,6 +367,180 @@ test.each(["legacy", "base-recovery"] as const)(
 		});
 		expect(client.pendingRecoveryGap).toBeNull();
 		await f.disconnect();
+	},
+);
+
+function makeGap(f: Awaited<ReturnType<typeof fixture>>, id: string) {
+	updatePeerCursor(f.hubDb, "spoke", { last_sent: checkpoint, last_confirmed: checkpoint });
+	const through = write(f.hubDb, "hub", id);
+	expect(pruneWithRecoveryForTest(f.hubDb, through, () => true).deleted).toBeGreaterThan(0);
+	return getRecoveryObligation(f.hubDb, "spoke");
+}
+
+function users(db: Database) {
+	return db.query("SELECT id, display_name FROM users ORDER BY id").all();
+}
+
+test("an authenticated recovery pass merges both sides' offline writes without confirming the gap", async () => {
+	await using f = await fixture({ pages: true });
+	const gap = makeGap(f, "hub-offline");
+	using db = f.openSpoke();
+	const outbound = write(db, "spoke", "spoke-offline");
+	const { client, finished } = await f.connect(db, gapNotice);
+	expect(await finished()).toBe("complete");
+	expect(users(db)).toEqual(users(f.hubDb));
+	expect(users(db)).toHaveLength(2);
+	expect(db.query("SELECT hlc FROM change_log WHERE site_id = 'spoke'").all()).toEqual([
+		{ hlc: outbound },
+	]);
+	expect(getPeerCursor(db, "hub")?.last_received).toBe(HLC_ZERO);
+	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(client.pendingRecoveryGap).toEqual(gap);
+}, 75_000);
+
+test("disconnect discards a partial pass and a reopened spoke starts from the beginning", async () => {
+	const intercepted = Promise.withResolvers<void>();
+	let replies = 0;
+	let block = true;
+	await using f = await fixture({
+		pages: true,
+		onPageReply: () => {
+			if (!block || ++replies !== 2) return true;
+			intercepted.resolve();
+			return false;
+		},
+	});
+	makeGap(f, "first-hub");
+	{
+		using db = f.openSpoke();
+		write(db, "spoke", "spoke-offline");
+		await f.connect(db, gapNotice);
+		expect(
+			await waitForBarrier(intercepted.promise, () => "no partial pass").then(
+				() => true,
+				() => false,
+			),
+		).toBe(true);
+		await f.disconnect();
+	}
+	block = false;
+	using db = f.openSpoke();
+	const { finished } = await f.connect(db, gapNotice);
+	expect(await finished()).toBe("complete");
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
+test("a widened gap discards the in-flight continuation and starts a fresh pass", async () => {
+	const intercepted = Promise.withResolvers<void>();
+	let block = true;
+	await using f = await fixture({
+		pages: true,
+		onPageReply: () => {
+			if (!block) return true;
+			block = false;
+			intercepted.resolve();
+			return false;
+		},
+	});
+	makeGap(f, "first-hub");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	expect(
+		await waitForBarrier(intercepted.promise, () => "no in-flight reply").then(
+			() => true,
+			() => false,
+		),
+	).toBe(true);
+	const second = write(f.hubDb, "hub", "second-hub");
+	expect(pruneWithRecoveryForTest(f.hubDb, second, () => true).deleted).toBeGreaterThan(0);
+	await c.drainAndWait();
+	expect(await c.finished()).toBe("complete");
+	expect(c.client.pendingRecoveryGap?.pruned_through_hlc).toBe(second);
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
+test("a notice-only hub reports gaps but never gets a page request", async () => {
+	await using f = await fixture({ pages: true, oldHub: "notice" });
+	const gap = makeGap(f, "older-hub");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	await c.drainAndWait();
+	expect(c.client.pendingRecoveryGap).toEqual(gap);
+	expect(f.requests).toEqual([]);
+	expect(c.client.recoveryTransferStatus ?? null).toBeNull();
+	expect(users(db)).toEqual([]);
+});
+
+test("an unservable row ends the authenticated pass without clearing the gap", async () => {
+	await using f = await fixture({ pages: true });
+	const gap = makeGap(f, "bad-hub");
+	f.hubDb.run("UPDATE users SET display_name = CAST(x'ff' AS TEXT) WHERE id = 'bad-hub'");
+	using db = f.openSpoke();
+	const { finished } = await f.connect(db, gapNotice);
+	expect(await finished()).toBe("invalid-row-image");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(users(db)).toEqual([]);
+}, 75_000);
+
+test("a local credential change stops an outstanding recovery page immediately", async () => {
+	const intercepted = Promise.withResolvers<void>();
+	await using f = await fixture({
+		pages: true,
+		onPageReply: () => {
+			intercepted.resolve();
+			return false;
+		},
+	});
+	const gap = makeGap(f, "hub-offline");
+	using db = f.openSpoke();
+	const { client } = await f.connect(db, gapNotice);
+	await waitForBarrier(intercepted.promise, () => "no outstanding recovery page");
+	expect(client.recoveryTransferStatus).toBe("transferring");
+	f.changeSpokeCredentials();
+	expect(client.recoveryTransferStatus).toBe("credentials-changed");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(users(db)).toEqual([]);
+});
+
+test.each([false, true])(
+	"hub credential invalidation sends nothing after a held read (restored=%s)",
+	async (restore) => {
+		const entered = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		let replies = 0;
+		await using f = await fixture({
+			pages: true,
+			onPageReply: () => {
+				replies++;
+				return true;
+			},
+			readRecoveryPage: async ({ peer, gap, position }, signal) => {
+				const captured = readRecoveryTransferPage(f.hubDb, peer, gap, position, () => true);
+				entered.resolve(signal);
+				await release.promise;
+				return captured;
+			},
+		});
+		const gap = makeGap(f, "hub-offline");
+		using db = f.openSpoke();
+		try {
+			await f.connect(db, gapNotice);
+			await waitForBarrier(
+				entered.promise.then(() => {}),
+				() => "page reader was not called",
+			);
+			f.changeHubCredentials();
+			// Restoring the original settings must not revive an already invalidated read.
+			if (restore) f.changeHubCredentials(true);
+			release.resolve();
+			await f.transport.waitForRecoveryIdle();
+			expect(replies).toBe(0);
+			expect((await entered.promise).aborted).toBe(true);
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+		} finally {
+			release.resolve();
+		}
 	},
 );
 

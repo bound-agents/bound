@@ -651,11 +651,11 @@ timeout is not changed. If the block changed during the command, check `sync-sta
 
 #### Resolve a blocked recovery merge
 
-The daemon does not run recovery merges yet. `boundctl sync-reconnect` reopens the connection but
-neither retries a merge nor clears a recovery pause. If diagnostics are present, `boundctl sync-status`
-and `clusterinfo` on the receiver show the sending peer, affected table and key (when available),
-reason, and first-seen time. When details fill up, status names the tables and reasons with
-additional conflicts, without giving a count.
+When both hosts support recovery pages, a returning spoke can merge rows from the hub while outbound replay is paused. A completed pass does not prove convergence or clear the pause. If a pass stops, check the spoke and hub logs for the recovery page status. If the transfer ended with `busy`, run `boundctl sync-reconnect`. It starts a new pass from the beginning after the hub reports the gap again.
+
+`boundctl sync-status` and `clusterinfo` on the receiver show any merge conflicts by sending peer, affected table and key (when available), reason, and first-seen time. When details fill up, status names the tables and reasons with additional conflicts, without giving a count.
+
+- `row-too-large` or `invalid-row-image` in the hub log: Check that both hosts run the same supported build. Use the affected table's normal interface to repair the row if possible. Leave recovery paused if the row cannot be repaired; report the table and status without row contents.
 
 - `secondary-unique-conflict`: Find the two records using the table and key and decide which
   should keep the shared name or key. Rename or remove the other through its normal interface.

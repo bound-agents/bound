@@ -179,8 +179,13 @@ export async function mergeRecoveryState(
 }
 
 /** Apply one complete page or throw. A standalone page cannot certify coverage. */
-export function mergeRecoveryPage(db: Database, page: RecoveryPage, source: RecoverySource): void {
-	applyRecoveryPage(db, page, source);
+export function mergeRecoveryPage(
+	db: Database,
+	page: RecoveryPage,
+	source: RecoverySource,
+	residentBytes?: number,
+): void {
+	applyRecoveryPage(db, page, source, undefined, residentBytes);
 }
 
 function applyRecoveryPage(
@@ -188,6 +193,7 @@ function applyRecoveryPage(
 	page: RecoveryPage,
 	source: RecoverySource,
 	coverage?: { through: string | undefined; complete: boolean },
+	residentBytes?: number,
 ): void {
 	if (db.inTransaction) throw new Error("Recovery merge needs its own transaction");
 	const { table, rows } = page;
@@ -220,7 +226,14 @@ function applyRecoveryPage(
 					const version = modifiedAt(normalized, id);
 					const values = columns.map((column) => imageValue(normalized[column], id));
 					const row = Object.fromEntries(columns.map((column, i) => [column, values[i]]));
-					const local = readRecoveryRow(db, table, columns, id);
+					const charge =
+						residentBytes === undefined
+							? undefined
+							: (bytes: number) => {
+									residentBytes! -= bytes;
+									if (residentBytes! < 0) throw new RecoveryConflict("invalid-row-image", id);
+								};
+					const local = readRecoveryRow(db, table, columns, id, charge);
 					keys.push(id);
 					if (local && !shouldApply(table, id, row, local, columns, source)) continue;
 					try {

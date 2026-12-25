@@ -36,6 +36,8 @@ export interface WsTransportHolder {
 	removePeer: (siteId: string) => void;
 	recordRecoveryCapability: WsTransport["recordRecoveryCapability"];
 	handleRecoveryProof: WsTransport["handleRecoveryProof"];
+	supportsRecoveryPages: WsTransport["supportsRecoveryPages"];
+	handleRecoveryPageRequest: WsTransport["handleRecoveryPageRequest"];
 	handleChangelogPush: (siteId: string, payload: Record<string, unknown>) => void;
 	handleChangelogAck: (siteId: string, payload: Record<string, unknown>) => void;
 	drainChangelog: (siteId: string) => void;
@@ -79,6 +81,8 @@ const REQUIRED_HOLDER_METHODS: ReadonlyArray<keyof WsTransportHolder> = [
 	"removePeer",
 	"recordRecoveryCapability",
 	"handleRecoveryProof",
+	"supportsRecoveryPages",
+	"handleRecoveryPageRequest",
 	"handleChangelogPush",
 	"handleChangelogAck",
 	"drainChangelog",
@@ -202,7 +206,13 @@ export function createWsTransportHolderStubs(
 	const mode = options?.unwired ?? "throw";
 	const holder = {} as Record<keyof WsTransportHolder, unknown>;
 	for (const name of REQUIRED_HOLDER_METHODS) {
-		holder[name] = mode === "benign" ? makeBenignStub(name, logger) : makeUnwiredStub(name, logger);
+		// Capability checks can race holder initialization during upgrade.
+		if (name === "supportsRecoveryPages") {
+			holder[name] = Object.assign(() => false, { [UNWIRED_STUB_MARKER]: true });
+		} else {
+			holder[name] =
+				mode === "benign" ? makeBenignStub(name, logger) : makeUnwiredStub(name, logger);
+		}
 	}
 	return holder as unknown as WsTransportHolder;
 }

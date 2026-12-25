@@ -4,4 +4,8 @@ export const RECOVERY_UPGRADE_PARAM = "sync_capability";
 export const RECOVERY_NOTICE_CAPABILITY = "change-log-recovery-notice-v1";
 export const RECOVERY_NOTICE_UPGRADE_PARAM = "sync_recovery_notice";
 
-export type RecoveryCapability = typeof RECOVERY_CAPABILITY | typeof RECOVERY_NOTICE_CAPABILITY;
+export const RECOVERY_PAGE_CAPABILITY = "change-log-recovery-page-v1";
+export const RECOVERY_PAGE_UPGRADE_PARAM = "sync_recovery_page";
+
+export type RecoveryCapability =
+	typeof RECOVERY_CAPABILITY | typeof RECOVERY_NOTICE_CAPABILITY | typeof RECOVERY_PAGE_CAPABILITY;

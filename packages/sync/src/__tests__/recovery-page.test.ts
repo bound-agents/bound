@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { CONSISTENCY_TABLES, insertRow, prepareRecoveryTable, updateRow } from "@bound/core";
+import {
+	CONSISTENCY_TABLES,
+	insertRow,
+	prepareRecoveryTable,
+	RecoverySchemaMismatch,
+	updateRow,
+} from "@bound/core";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import {
@@ -104,7 +110,7 @@ test("keyset paging caps rows, explicitly completes empty windows, and does not 
 	});
 });
 
-test("hub rejects a primary-key scan that is not in SQLite BINARY order", () => {
+test("a NOCASE primary key is rejected before scanning even one row", () => {
 	using f = recoveryWalFixture();
 	using db = f.open(hub);
 	user(db, "missed", hub);
@@ -118,14 +124,8 @@ test("hub rejects a primary-key scan that is not in SQLite BINARY order", () => 
 			deleted INTEGER NOT NULL,
 			platform_ids TEXT
 		) STRICT`);
-	db.run("INSERT INTO users VALUES ('a', 'a', ?, ?, 0, NULL), ('B', 'B', ?, ?, 0, NULL)", [
-		old,
-		old,
-		old,
-		old,
-	]);
-	// NOCASE visits a before B, but BINARY puts B first.
-	expect(() => serve(db, gap)).toThrow("Invalid recovery transfer page");
+	expect(() => prepareRecoveryTable(db, "users")).toThrow(RecoverySchemaMismatch);
+	expect(serve(db, gap)).toEqual({ status: "schema-mismatch" });
 });
 
 test("byte budget counts JSON escaping and does not skip the first row that cannot fit", () => {
@@ -328,7 +328,74 @@ test("hub rejects malformed SQLite UTF-8 rather than returning a different curre
 	user(db, "a", hub);
 	const gap = owe(db);
 	db.run("UPDATE users SET display_name = CAST(x'ff' AS TEXT) WHERE id = 'a'");
-	expect(() => serve(db, gap)).toThrow("Invalid recovery transfer page");
+	expect(() => {
+		expect(serve(db, gap)).toEqual({ status: "invalid-row-image" });
+	}).not.toThrow();
+});
+
+test("hub rejects a BLOB in a text column rather than serving a placeholder image", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open(hub);
+	user(db, "a", hub);
+	const gap = owe(db);
+	db.exec(`DROP TABLE users;
+		CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT, first_seen_at TEXT,
+			modified_at TEXT, deleted INTEGER, platform_ids TEXT);`);
+	db.run("INSERT INTO users VALUES ('a', x'ff', ?, ?, 0, NULL)", [old, old]);
+	expect(serve(db, gap)).toEqual({ status: "invalid-row-image" });
+});
+
+test("transfer reports a schema mismatch without a continuation", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open(hub);
+	user(db, "a", hub);
+	const gap = owe(db);
+	db.exec("ALTER TABLE users ADD COLUMN unexpected TEXT");
+	expect(() => {
+		expect(serve(db, gap)).toEqual({ status: "schema-mismatch" });
+	}).not.toThrow();
+});
+
+test.each([
+	["key over 4 KiB", "UPDATE users SET id = replace(hex(zeroblob(2049)), '0', 'b') WHERE id = 'b'"],
+	["malformed key", "UPDATE users SET id = CAST(x'62ff' AS TEXT) WHERE id = 'b'"],
+	["unsafe integer", "UPDATE users SET deleted = 9007199254740993 WHERE id = 'b'"],
+] as const)(
+	"%s leaves the live position unchanged and permits the tombstone pass",
+	(_case, edit) => {
+		using wal = recoveryWalFixture();
+		using db = wal.open(hub);
+		user(db, "a", hub);
+		user(db, "b", hub);
+		user(db, "z", hub, "tombstone", 1);
+		const gap = owe(db);
+		db.exec(edit);
+		expect(() => {
+			expect(serve(db, gap, first)).toMatchObject({
+				status: "page",
+				page: { rows: [{ id: "z" }] },
+			});
+		}).not.toThrow();
+		expect(serve(db, gap)).toEqual({ status: "invalid-row-image" });
+		expect(serve(db, gap)).toEqual({ status: "invalid-row-image" });
+	},
+);
+
+test("a skipped malformed key at a page boundary remains a lossless seek anchor", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open(hub);
+	for (let i = 0; i < 31; i++) user(db, `a${i}`, hub);
+	user(db, "b", hub);
+	user(db, "z", hub, "tombstone", 1);
+	const gap = owe(db);
+	db.exec("UPDATE users SET id = CAST(x'62ff' AS TEXT) WHERE id = 'b'");
+	let next: RecoveryPagePosition | null = null;
+	expect(() => {
+		const firstPage = requirePage(serve(db, gap, first));
+		expect(firstPage.page.rows).toEqual([]);
+		next = firstPage.next;
+	}).not.toThrow();
+	expect(serve(db, gap, next!)).toMatchObject({ status: "page", page: { rows: [{ id: "z" }] } });
 });
 
 test("spoke rejects a lone UTF-16 surrogate instead of storing a replacement character", () => {

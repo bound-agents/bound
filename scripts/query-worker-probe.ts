@@ -11,7 +11,8 @@
  *    replaced, and the next statement runs on the fresh worker;
  * 5. a statement killed inside one native step releases its WAL read
  *    snapshot within seconds, so the writer can truncate the WAL again.
- * 6. the recovery verifier's bundled watchdog releases the WAL on parent death.
+ * 6. the recovery verifier's bundled watchdog releases the WAL on parent death;
+ * 7. a recovery page read returns the expected row and releases its WAL view.
  *
  * Exit 0 = worker path works; non-zero = a load, enforcement, latency, or
  * replacement failure. This file is NOT a test and NOT imported by the product.
@@ -28,6 +29,8 @@ import {
 	runRecoveryParentDeathFixture,
 	verifyParentDeath,
 } from "../packages/sync/src/__tests__/fixtures/recovery-parent-death";
+import { firstRecoveryPage } from "../packages/sync/src/recovery-page";
+import { readRecoveryPageOffThread } from "../packages/sync/src/recovery-page-reader";
 import { verifyRecoverySnapshot } from "../packages/sync/src/recovery-state";
 import { verifyRecoveryState } from "../packages/sync/src/recovery-verification";
 import {
@@ -84,6 +87,33 @@ async function probeRecoveryWorker(dir: string) {
 	console.log(
 		`compiled recovery watchdog released WAL ${elapsedMs.toFixed(1)} ms after parent kill`,
 	);
+
+	const peer = "probe-peer";
+	const hlc = "2026-01-01T00:00:00.000Z_0000_hub";
+	const gap = { first_missed_hlc: hlc, pruned_through_hlc: hlc };
+	db.run("INSERT INTO sync_recovery_obligations VALUES (?, ?, ?)", [peer, hlc, hlc]);
+	db.run(
+		"INSERT INTO users (id, display_name, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, 1)",
+		["probe-user", "Probe User", "2026-01-01", "2026-01-01"],
+	);
+	const position = firstRecoveryPage();
+	const page = await readRecoveryPageOffThread(
+		{ path, peer, gap, position },
+		new AbortController().signal,
+	);
+	assert(page.status === "page", `compiled recovery page worker returned ${page.status}`);
+	assert(
+		page.page.table === "users" &&
+			page.page.phase === "deleted" &&
+			page.page.rows.length === 1 &&
+			page.page.rows[0]?.id === "probe-user",
+		"compiled recovery page worker did not return the probe row",
+	);
+	assert(
+		db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy === 0,
+		"recovery page worker held the WAL after replying",
+	);
+	console.log("compiled recovery page read and WAL release: OK");
 }
 
 async function main(): Promise<void> {

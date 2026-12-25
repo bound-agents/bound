@@ -7,6 +7,7 @@ import type {
 	KeyManager,
 	RelayAckPayload,
 	RelaySendPayload,
+	WsTransport,
 } from "@bound/sync";
 import { serveStatic } from "@hono/bun";
 import { Hono } from "hono";
@@ -68,6 +69,9 @@ export interface SyncAppConfig {
 			symmetricKey: Uint8Array,
 		) => void;
 		removePeer: (siteId: string) => void;
+		supportsRecoveryPages?: WsTransport["supportsRecoveryPages"];
+		handleRecoveryPageRequest?: WsTransport["handleRecoveryPageRequest"];
+		recordRecoveryCapability?: WsTransport["recordRecoveryCapability"];
 		handleChangelogPush: (siteId: string, payload: ChangelogPushPayload) => void;
 		handleChangelogAck: (siteId: string, payload: ChangelogAckPayload) => void;
 		drainChangelog: (siteId: string) => void;

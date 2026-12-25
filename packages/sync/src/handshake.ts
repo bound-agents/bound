@@ -25,6 +25,7 @@ import type { KeyManager } from "./key-manager.js";
 import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
+	RECOVERY_PAGE_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import type { CryptoSuite } from "./suites/index.js";
@@ -262,6 +263,7 @@ export async function acceptHandshakeInit(
 		now?: number;
 		offerRecovery?: boolean;
 		offerRecoveryNotice?: boolean;
+		offerRecoveryPages?: boolean;
 	},
 ): Promise<Result<AcceptedHandshake, HandshakeError>> {
 	const suite = deps.keyManager.suite;
@@ -345,7 +347,9 @@ export async function acceptHandshakeInit(
 	const responseFields = [encoder.encode(deps.hubSiteId), serverNonce, encapsulated.ciphertext];
 	const recoveryCapability = deps.offerRecovery
 		? deps.offerRecoveryNotice
-			? RECOVERY_NOTICE_CAPABILITY
+			? deps.offerRecoveryPages
+				? RECOVERY_PAGE_CAPABILITY
+				: RECOVERY_NOTICE_CAPABILITY
 			: RECOVERY_CAPABILITY
 		: null;
 	if (recoveryCapability) responseFields.push(encoder.encode(recoveryCapability));
@@ -412,11 +416,12 @@ export async function completeHandshake(
 	if (!fields) return fail("malformed", "HANDSHAKE_RESPONSE framing is invalid");
 	const [hubSiteIdBytes, serverNonce, ciphertext] = fields;
 	const [signature, confirmation] = fields.slice(-2);
-	const recoveryCapability = extended ? text(extended[3]) : null;
+	const recoveryCapability = extended ? (text(extended[3]) ?? "") : null;
 	if (
 		recoveryCapability !== null &&
 		recoveryCapability !== RECOVERY_CAPABILITY &&
-		recoveryCapability !== RECOVERY_NOTICE_CAPABILITY
+		recoveryCapability !== RECOVERY_NOTICE_CAPABILITY &&
+		recoveryCapability !== RECOVERY_PAGE_CAPABILITY
 	) {
 		return fail("malformed", "HANDSHAKE_RESPONSE capability is unknown");
 	}

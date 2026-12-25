@@ -10,9 +10,12 @@ import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
 	RECOVERY_NOTICE_UPGRADE_PARAM,
+	RECOVERY_PAGE_CAPABILITY,
+	RECOVERY_PAGE_UPGRADE_PARAM,
 	RECOVERY_UPGRADE_PARAM,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
+import type { RecoveryPageRequest } from "./recovery-page-wire.js";
 import type { RecoveryProofRequest } from "./recovery-session.js";
 import type {
 	ChangelogAckPayload,
@@ -47,6 +50,7 @@ export interface WsConnectionData {
 	phase: "pending" | "handshaking" | "awaiting-finish" | "authenticated";
 	offerRecovery?: boolean;
 	offerRecoveryNotice?: boolean;
+	offerRecoveryPages?: boolean;
 }
 
 /**
@@ -124,6 +128,12 @@ export interface WsServerConfig {
 		handleRecoveryProof?: (
 			peerSiteId: string,
 			request: RecoveryProofRequest,
+			watchCredentials: (abort: () => void) => () => void,
+		) => void;
+		supportsRecoveryPages?: () => boolean;
+		handleRecoveryPageRequest?: (
+			peerSiteId: string,
+			request: RecoveryPageRequest,
 			watchCredentials: (abort: () => void) => () => void,
 		) => void;
 		handleChangelogPush: (peerSiteId: string, payload: ChangelogPushPayload) => void;
@@ -275,6 +285,9 @@ export function createWsHandlers(config: WsServerConfig): {
 			phase: "pending",
 			offerRecovery: params.get(RECOVERY_UPGRADE_PARAM) === RECOVERY_CAPABILITY,
 			offerRecoveryNotice: params.get(RECOVERY_NOTICE_UPGRADE_PARAM) === RECOVERY_NOTICE_CAPABILITY,
+			offerRecoveryPages:
+				params.get(RECOVERY_PAGE_UPGRADE_PARAM) === RECOVERY_PAGE_CAPABILITY &&
+				config.wsTransport?.supportsRecoveryPages?.(),
 		};
 		if (!server.upgrade(req, { data: pending })) {
 			logger?.warn("WS upgrade failed to upgrade connection");
@@ -328,6 +341,7 @@ export function createWsHandlers(config: WsServerConfig): {
 			replayCache,
 			offerRecovery: ws.data.offerRecovery,
 			offerRecoveryNotice: ws.data.offerRecoveryNotice,
+			offerRecoveryPages: ws.data.offerRecoveryPages,
 		});
 		if (closedSockets.has(ws)) return;
 		if (!result.ok) {
@@ -583,6 +597,8 @@ export function createWsHandlers(config: WsServerConfig): {
 				});
 			}
 
+			// Page replies are hub-to-spoke only; never decode a bulk frame here.
+			if (frame[0] === WsMessageType.RECOVERY_PAGE_REPLY) return;
 			// Decode frame
 			const decodeResult = decodeFrame(frame, ws.data.symmetricKey);
 
@@ -617,7 +633,12 @@ export function createWsHandlers(config: WsServerConfig): {
 			// malformed peer input. Close to stop further mutation on this connection.
 			if (config.wsTransport) {
 				try {
-					if (decodedFrame.type === WsMessageType.RECOVERY_PROOF) {
+					if (decodedFrame.type === WsMessageType.RECOVERY_PAGE_REQUEST) {
+						const peer = ws.data.siteId;
+						config.wsTransport.handleRecoveryPageRequest?.(peer, decodedFrame.payload, (abort) =>
+							keyManager.onPeerCredentialsChanged(peer, abort),
+						);
+					} else if (decodedFrame.type === WsMessageType.RECOVERY_PROOF) {
 						const { payload } = decodedFrame;
 						if (payload.kind === "verify" || payload.kind === "accept") {
 							const peer = ws.data.siteId;

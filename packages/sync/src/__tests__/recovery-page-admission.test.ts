@@ -1,0 +1,250 @@
+import { expect, test } from "bun:test";
+import { TypedEventEmitter } from "@bound/shared";
+import { RECOVERY_PAGE_CAPABILITY } from "../recovery-capability.js";
+import { readRecoveryTransferPage } from "../recovery-page.js";
+import { RECOVERY_PAGE_PACE_MS } from "../recovery-page-wire.js";
+import { DIGEST_VERSION, MAX_VERIFICATION_MS } from "../recovery-state.js";
+import type { TransferReadReply } from "../recovery-verification-worker.js";
+import { decodeFrame, WsMessageType } from "../ws-frames.js";
+import { WsTransport } from "../ws-transport.js";
+import { recoveryWalFixture } from "./recovery-wal-fixture.js";
+
+const first = "2026-01-01T00:00:00.000Z_0000_hub";
+const later = "2026-01-01T00:01:00.000Z_0000_hub";
+const gap = { first_missed_hlc: first, pruned_through_hlc: first };
+const digest = `${DIGEST_VERSION}:${"0".repeat(64)}`;
+
+function fixture() {
+	const wal = recoveryWalFixture();
+	const db = wal.open("hub");
+	let now = 0;
+	const reads: { peer: string; release: () => void }[] = [];
+	const proofReads: string[] = [];
+	const proofHeld = Promise.withResolvers<void>();
+	const transport = new WsTransport({
+		db,
+		siteId: "hub",
+		isHub: true,
+		eventBus: new TypedEventEmitter(),
+		recoveryPages: true,
+		recoveryMonotonicNow: () => now,
+		readRecoveryPage: ({ peer, gap, position }) => {
+			// Capture the worker's snapshot result before returning control to the test.
+			const result = readRecoveryTransferPage(db, peer, gap, position, () => true);
+			const held = Promise.withResolvers<TransferReadReply>();
+			reads.push({ peer, release: () => held.resolve(result) });
+			return held.promise;
+		},
+		async verifyRecovery(_path, options) {
+			const peer = options?.peerSiteId;
+			if (!peer) throw new Error("Proof reader must be scoped to a peer");
+			proofReads.push(peer);
+			await proofHeld.promise;
+			return {
+				digest,
+				history: { gap: { ...gap, peerSiteId: peer }, hlcFloor: first, latestRetainedHlc: null },
+			};
+		},
+	});
+	transport.start();
+
+	return {
+		db,
+		transport,
+		reads,
+		proofReads,
+		advance(ms: number) {
+			now += ms;
+		},
+		async finishPage() {
+			for (const read of reads) read.release();
+			await transport.waitForRecoveryIdle();
+		},
+		async finishProof() {
+			proofHeld.resolve();
+			await transport.waitForRecoveryIdle();
+		},
+		peer(id: string) {
+			const key = new Uint8Array(32);
+			const pages: string[] = [];
+			const proofs: string[] = [];
+			transport.addPeer(
+				id,
+				(frame) => {
+					const result = decodeFrame(frame, key);
+					if (!result.ok) throw new Error(`Invalid fixture frame: ${result.error}`);
+					const { type, payload } = result.value;
+					if (type === WsMessageType.RECOVERY_PAGE_REPLY) pages.push(payload.status);
+					if (type === WsMessageType.RECOVERY_PROOF)
+						proofs.push(payload.kind === "result" ? payload.status : payload.kind);
+					return true;
+				},
+				key,
+			);
+			transport.recordRecoveryCapability(id, () => true, RECOVERY_PAGE_CAPABILITY);
+			db.run("INSERT INTO sync_recovery_obligations VALUES (?, ?, ?)", [id, first, first]);
+			transport.drainChangelog(id);
+			const watch = () => () => {};
+			return {
+				pages,
+				proofs,
+				page(sequence = 0) {
+					transport.handleRecoveryPageRequest(
+						id,
+						{ ...gap, kind: "recovery-page-request", sequence },
+						watch,
+					);
+				},
+				proof() {
+					transport.handleRecoveryProof(
+						id,
+						{ ...gap, kind: "verify", peerSiteId: id, digestVersion: DIGEST_VERSION, digest },
+						watch,
+					);
+				},
+			};
+		},
+		async [Symbol.asyncDispose]() {
+			transport.stop();
+			proofHeld.resolve();
+			for (const read of reads) read.release();
+			await transport.waitForRecoveryIdle();
+			db.close();
+			wal[Symbol.dispose]();
+		},
+	};
+}
+
+test("shared slot refuses both kinds of work during a held page read", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	const b = f.peer("b");
+	const c = f.peer("c");
+	a.page();
+	b.page();
+	c.proof();
+	expect(f.reads.map((read) => read.peer)).toEqual(["a"]);
+	expect(f.proofReads).toEqual([]);
+	expect(b.pages).toEqual(["busy"]);
+	expect(c.proofs).toEqual(["verification-busy"]);
+});
+
+test("per-peer pacing drops a too-fast repeat even when no reader started", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	a.page(1);
+	expect(a.pages).toEqual(["invalid-sequence"]);
+	f.advance(RECOVERY_PAGE_PACE_MS - 1);
+	a.page();
+	expect(f.reads).toHaveLength(0);
+	expect(a.pages).toEqual(["invalid-sequence"]);
+	f.advance(1);
+	a.page();
+	expect(f.reads).toHaveLength(1);
+});
+
+test("cross-peer pacing holds after the reader exits even with no earlier waiter", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	const b = f.peer("b");
+	a.page();
+	await f.finishPage();
+	f.advance(RECOVERY_PAGE_PACE_MS - 1);
+	b.page();
+	expect(b.pages).toEqual(["busy"]);
+	expect(f.reads.map((read) => read.peer)).toEqual(["a"]);
+	f.advance(RECOVERY_PAGE_PACE_MS);
+	b.page();
+	expect(f.reads.map((read) => read.peer)).toEqual(["a", "b"]);
+});
+
+test("reservation serves the oldest peer across pages and proofs without giving a peer two turns", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	const b = f.peer("b");
+	const c = f.peer("c");
+	a.page();
+	b.page();
+	b.proof();
+	c.proof();
+	await f.finishPage();
+	f.advance(RECOVERY_PAGE_PACE_MS);
+	// Neither the prior reader nor a later proof can steal B's reserved turn.
+	a.page(1);
+	c.proof();
+	expect(a.pages).toEqual(["page", "busy"]);
+	expect(c.proofs).toEqual(["verification-busy", "verification-busy"]);
+	b.page();
+	expect(f.reads.map((read) => read.peer)).toEqual(["a", "b"]);
+	await f.finishPage();
+	f.advance(RECOVERY_PAGE_PACE_MS);
+	c.proof();
+	expect(f.proofReads).toEqual(["c"]);
+	// B queues again while C holds the reader longer than the front-of-queue lease.
+	b.page(1);
+	f.advance(MAX_VERIFICATION_MS);
+	await f.finishProof();
+	// A was already queued; disconnect removes it without waiting for expiry.
+	f.transport.removePeer("a");
+	f.advance(249);
+	b.page(1);
+	expect(b.pages).toEqual(["busy", "page", "busy", "busy"]);
+	f.advance(RECOVERY_PAGE_PACE_MS);
+	b.page(1);
+	expect(f.reads.map((read) => read.peer)).toEqual(["a", "b", "b"]);
+});
+
+test.each(["gap removed", "gap widened", "disconnected", "expired"] as const)(
+	"reservation stops blocking other peers when %s",
+	async (cause) => {
+		await using f = fixture();
+		const a = f.peer("a");
+		const b = f.peer("b");
+		const c = f.peer("c");
+		a.page();
+		b.page();
+		await f.finishPage();
+		f.advance(RECOVERY_PAGE_PACE_MS);
+		c.page();
+		expect(c.pages).toEqual(["busy"]);
+		if (cause === "gap removed")
+			f.db.run("DELETE FROM sync_recovery_obligations WHERE peer_site_id = 'b'");
+		if (cause === "gap widened")
+			f.db.run(
+				"UPDATE sync_recovery_obligations SET pruned_through_hlc = ? WHERE peer_site_id = 'b'",
+				[later],
+			);
+		if (cause === "disconnected") f.transport.removePeer("b");
+		f.advance(cause === "expired" ? 5_000 : RECOVERY_PAGE_PACE_MS);
+		c.page();
+		expect(f.reads.map((read) => read.peer)).toEqual(["a", "c"]);
+	},
+);
+
+test("silent waiters do not get fresh turns after an idle gap", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	const b = f.peer("b");
+	const c = f.peer("c");
+	const d = f.peer("d");
+	a.page();
+	b.page();
+	c.page();
+	await f.finishPage();
+	f.advance(RECOVERY_PAGE_PACE_MS + 10_000);
+	d.page();
+	expect(f.reads.map((read) => read.peer)).toEqual(["a", "d"]);
+});
+
+test("exact-gap recheck rejects a captured page after a direct hub database write", async () => {
+	await using f = fixture();
+	const a = f.peer("a");
+	a.page();
+	expect(f.reads).toHaveLength(1);
+	// No drain, gap notice, or disconnect can invalidate the captured continuation for us.
+	f.db.run("UPDATE sync_recovery_obligations SET pruned_through_hlc = ? WHERE peer_site_id = 'a'", [
+		later,
+	]);
+	await f.finishPage();
+	expect(a.pages).toEqual(["stale-gap"]);
+});

@@ -6,9 +6,16 @@ import { decryptBody, encryptBody } from "./encryption.js";
 import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
+	RECOVERY_PAGE_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import type { RecoveryObligation } from "./recovery-obligation.js";
+import {
+	RECOVERY_PAGE_FAILURES,
+	RECOVERY_TRANSFER_BODY_BYTES,
+	type RecoveryPageReply,
+	type RecoveryPageRequest,
+} from "./recovery-page-wire.js";
 import type { RecoveryProofReply, RecoveryProofRequest } from "./recovery-session.js";
 
 export enum WsMessageType {
@@ -40,6 +47,8 @@ export enum WsMessageType {
 	VAULT_KEY_SYNC = 0x50,
 	RECOVERY_PROOF = 0x51,
 	RECOVERY_GAP = 0x52,
+	RECOVERY_PAGE_REQUEST = 0x53,
+	RECOVERY_PAGE_REPLY = 0x54,
 	ERROR = 0xff,
 }
 
@@ -328,6 +337,8 @@ export type ErrorPayload = {
 export type WsFrame =
 	| { type: WsMessageType.HANDSHAKE_FINISH; payload: { capability: RecoveryCapability } }
 	| { type: WsMessageType.RECOVERY_GAP; payload: RecoveryObligation }
+	| { type: WsMessageType.RECOVERY_PAGE_REQUEST; payload: RecoveryPageRequest }
+	| { type: WsMessageType.RECOVERY_PAGE_REPLY; payload: RecoveryPageReply }
 	| { type: WsMessageType.RECOVERY_PROOF; payload: RecoveryProofRequest | RecoveryProofReply }
 	| {
 			type: WsMessageType.CHANGELOG_PUSH;
@@ -463,8 +474,12 @@ export function decodeFrame(
 
 	const typeByte = frame[0];
 	if (
-		(typeByte === WsMessageType.RECOVERY_PROOF || typeByte === WsMessageType.RECOVERY_GAP) &&
-		frame.length > 2048
+		((typeByte === WsMessageType.RECOVERY_PROOF ||
+			typeByte === WsMessageType.RECOVERY_GAP ||
+			typeByte === WsMessageType.RECOVERY_PAGE_REQUEST) &&
+			frame.length > 2048) ||
+		(typeByte === WsMessageType.RECOVERY_PAGE_REPLY &&
+			frame.length > RECOVERY_TRANSFER_BODY_BYTES + 2048)
 	)
 		return { ok: false, error: "invalid_payload" };
 
@@ -482,11 +497,12 @@ export function decodeFrame(
 		return { ok: false, error: "decryption_failed" };
 	}
 
-	const jsonStr = new TextDecoder().decode(plaintext);
-
 	let payload: unknown;
 	try {
-		payload = JSON.parse(jsonStr);
+		const pageFrame =
+			typeByte === WsMessageType.RECOVERY_PAGE_REPLY ||
+			typeByte === WsMessageType.RECOVERY_PAGE_REQUEST;
+		payload = JSON.parse(new TextDecoder("utf-8", { fatal: pageFrame }).decode(plaintext));
 	} catch {
 		return { ok: false, error: "invalid_payload" };
 	}
@@ -513,6 +529,18 @@ function validGapClock(value: unknown): value is string {
 	);
 }
 
+function validGap(p: Record<string, unknown>): boolean {
+	return (
+		validGapClock(p.first_missed_hlc) &&
+		validGapClock(p.pruned_through_hlc) &&
+		p.first_missed_hlc <= p.pruned_through_hlc
+	);
+}
+
+function validPageSequence(sequence: unknown): boolean {
+	return typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0;
+}
+
 /**
  * Validates that a parsed payload object has the expected fields for its message type.
  * Returns false if required fields are clearly missing or wrong types for core fields.
@@ -527,13 +555,29 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 
 	switch (type) {
 		case WsMessageType.HANDSHAKE_FINISH:
-			return p.capability === RECOVERY_CAPABILITY || p.capability === RECOVERY_NOTICE_CAPABILITY;
-		case WsMessageType.RECOVERY_GAP:
 			return (
-				Object.keys(p).length === 2 &&
-				validGapClock(p.first_missed_hlc) &&
-				validGapClock(p.pruned_through_hlc) &&
-				p.first_missed_hlc <= p.pruned_through_hlc
+				p.capability === RECOVERY_CAPABILITY ||
+				p.capability === RECOVERY_NOTICE_CAPABILITY ||
+				p.capability === RECOVERY_PAGE_CAPABILITY
+			);
+		case WsMessageType.RECOVERY_GAP:
+			return Object.keys(p).length === 2 && validGap(p);
+		case WsMessageType.RECOVERY_PAGE_REQUEST:
+			return (
+				Object.keys(p).length === 4 &&
+				p.kind === "recovery-page-request" &&
+				validGap(p) &&
+				validPageSequence(p.sequence)
+			);
+		case WsMessageType.RECOVERY_PAGE_REPLY:
+			return (
+				p.kind === "recovery-page-reply" &&
+				validGap(p) &&
+				validPageSequence(p.sequence) &&
+				(p.status === "page"
+					? Object.keys(p).length === 6 && Object.hasOwn(p, "page")
+					: Object.keys(p).length === 5 &&
+						RECOVERY_PAGE_FAILURES.some((status) => status === p.status))
 			);
 		case WsMessageType.RECOVERY_PROOF: {
 			const validAttemptId = typeof p.attemptId === "string" && /^[0-9a-f-]{36}$/.test(p.attemptId);

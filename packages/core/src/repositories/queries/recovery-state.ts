@@ -23,15 +23,22 @@ export function prepareRecoveryTable(db: Database, table: SyncedTableName) {
 		.filter((name) => table !== "semantic_memory" || name !== "last_accessed_at")
 		.sort();
 	const primary = fields.filter((field) => field.pk > 0);
+	const index = sql<{ name: string; coll: string }>`SELECT parts.name, parts.coll
+		FROM pragma_index_list(${table}) AS indexes, pragma_index_xinfo(indexes.name) AS parts
+		WHERE indexes.origin = 'pk' AND parts.key = 1`;
+	const indexed = getAll(db, { compile: () => index.compile(queryBuilder) });
 	if (
 		primary.length !== 1 ||
 		primary[0]?.name !== pk ||
+		indexed.length !== 1 ||
+		indexed[0].name !== pk ||
+		indexed[0].coll.toUpperCase() !== "BINARY" ||
 		!columns.includes("deleted") ||
-		!columns.includes("modified_at")
+		!columns.includes("modified_at") ||
+		columns.some((column) => !/^[a-z_]+$/.test(column))
 	) {
 		throw new RecoverySchemaMismatch(table);
 	}
-	for (const column of columns) validateColumnName(column);
 	return { pk, columns };
 }
 
@@ -40,7 +47,7 @@ export function readRecoveryRowPage(
 	db: Database,
 	table: SyncedTableName,
 	columns: readonly string[],
-	after: string | undefined,
+	after: string | Uint8Array | undefined,
 	limit: number,
 	byteBudget = RECOVERY_PAGE_BYTES,
 	transferPhase?: "deleted" | "live",
@@ -216,22 +223,16 @@ function recoveryPagePrefix(
 	db: Database,
 	table: SyncedTableName,
 	columns: readonly string[],
-	after: string | undefined,
+	after: string | Uint8Array | undefined,
 	limit: number,
 	byteBudget: number,
 	phase?: "deleted" | "live",
 ) {
 	const key = recoveryPrimaryKey(table);
-	const pk = sql.ref(`${table}.${key}`);
+	const pk = sql`${sql.ref(`${table}.${key}`)} COLLATE BINARY`;
 	const source = sql.table(table);
 	const range = recoveryRange(pk, after);
-	const size = sql.join(
-		columns.map((column) => {
-			validateColumnName(column);
-			return sql`coalesce(octet_length(${sql.ref(column)}), 0)`;
-		}),
-		sql` + `,
-	);
+	const size = recoveryRowBytes(columns);
 	// Apply the phase predicate to the bounded key window, not the index seek:
 	// SELECT ... WHERE deleted=1 LIMIT 32 could scan the whole table for rare tombstones.
 	const keySize = sql`coalesce(octet_length(${pk}), 0)`;
@@ -254,8 +255,22 @@ function recoveryPagePrefix(
 	return { table, key, pk, source, range, candidateCount: candidates.length, take };
 }
 
-function recoveryRange(pk: ReturnType<typeof sql.ref>, after: string | undefined) {
-	return after === undefined ? sql`` : sql` WHERE ${pk} > ${after}`;
+function recoveryRowBytes(columns: readonly string[]) {
+	return sql.join(
+		columns.map((column) => {
+			validateColumnName(column);
+			return sql`coalesce(octet_length(${sql.ref(column)}), 0)`;
+		}),
+		sql` + `,
+	);
+}
+
+function recoveryRange(pk: ReturnType<typeof sql>, after: string | Uint8Array | undefined) {
+	if (after === undefined) return sql``;
+	// Cast the bound bytes, not the indexed column: malformed UTF-8 must seek losslessly.
+	return after instanceof Uint8Array
+		? sql` WHERE ${pk} > CAST(${after} AS TEXT)`
+		: sql` WHERE ${pk} > ${after}`;
 }
 
 function validateRecoveryPageLimit(limit: number) {
@@ -287,8 +302,18 @@ export function readRecoveryRow(
 	table: SyncedTableName,
 	columns: readonly string[],
 	key: string,
+	/** Charge the resident image before materializing it, in the caller's write transaction. */
+	charge?: (bytes: number) => void,
 ): Record<string, unknown> | null {
 	const { pk, projection, source } = recoveryProjection(table, columns);
+	if (charge) {
+		const probe = sql<{
+			bytes: number;
+		}>`SELECT ${recoveryRowBytes(columns)} AS bytes FROM ${source} WHERE ${pk} = ${key}`;
+		const [size] = getAll(db, { compile: () => probe.compile(queryBuilder) });
+		if (!size) return null;
+		charge(size.bytes);
+	}
 	const row = sql<
 		Record<string, unknown>
 	>`SELECT ${projection} FROM ${source} WHERE ${pk} = ${key}`;

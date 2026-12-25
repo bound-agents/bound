@@ -1,5 +1,8 @@
-import { RecoverySchemaMismatch } from "@bound/core";
+import { Database } from "bun:sqlite";
+import { CONSISTENCY_TABLES, RecoverySchemaMismatch } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
+import type { RecoveryObligation } from "./recovery-obligation.js";
+import { type RecoveryPagePosition, readRecoveryTransferPage } from "./recovery-page.js";
 import {
 	InvalidRecoveryScanRow,
 	InvalidVerificationDatabase,
@@ -22,6 +25,35 @@ export type SnapshotJob = {
 	options: SnapshotOptions;
 	timeoutMs?: number;
 };
+
+export type TransferReadJob = {
+	kind: "page-read";
+	path: string;
+	peer: string;
+	gap: RecoveryObligation;
+	position: RecoveryPagePosition;
+	timeoutMs: number;
+};
+
+export type TransferReadReply =
+	ReturnType<typeof readRecoveryTransferPage> | { status: "read-failed" };
+
+function executeTransferRead(job: TransferReadJob): TransferReadReply {
+	try {
+		using db = new Database(job.path, { readonly: true });
+		db.exec("PRAGMA busy_timeout = 0");
+		if (
+			db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal" ||
+			db.query<{ encoding: string }, []>("PRAGMA encoding").get()?.encoding !== "UTF-8"
+		)
+			return { status: "read-failed" };
+		return readRecoveryTransferPage(db, job.peer, job.gap, job.position, (table) =>
+			CONSISTENCY_TABLES.includes(table),
+		);
+	} catch {
+		return { status: "read-failed" };
+	}
+}
 type SnapshotReply =
 	| { kind: "ready" }
 	| { kind: "budget"; ms: number }
@@ -65,7 +97,7 @@ export function startRecoveryVerificationWorker(verify = verifyRecoverySnapshot)
 		() => {
 			// The parent cannot submit a job before the watchdog is listening. If it
 			// dies before this point, no read view can open, even on Windows.
-			process.once("message", (job: SnapshotJob) => {
+			process.once("message", (job: SnapshotJob | TransferReadJob) => {
 				const { timeoutMs } = job;
 				// Use this process's performance clock. Starting no earlier than the
 				// parent's clock keeps the watchdog from shortening a healthy budget.
@@ -77,6 +109,10 @@ export function startRecoveryVerificationWorker(verify = verifyRecoverySnapshot)
 				// the hard cap until it knows the size-derived deadline so it cannot
 				// race a valid budget extension at the edge of startup.
 				arm(timeoutMs ?? MAX_VERIFICATION_MS);
+				if ("kind" in job) {
+					process.send?.(executeTransferRead(job));
+					return;
+				}
 				const reply = executeRecoveryJob(
 					job,
 					(ms) => {

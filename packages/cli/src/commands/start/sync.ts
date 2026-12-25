@@ -62,6 +62,7 @@ export async function initSync(
 					logger: appContext.logger,
 					isHub: !syncConfig.hub, // Hub if no hub URL configured, spoke if hub URL configured
 					verifyRecovery,
+					recoveryPages: credentials.enableRecoveryVerifier,
 					...(credentials.vaultKeyRing && { vaultKeyRing: credentials.vaultKeyRing }),
 					...(credentials.onVaultKeyConflict && {
 						onVaultKeyConflict: credentials.onVaultKeyConflict,
@@ -111,6 +112,7 @@ export async function initSync(
 							// and the web UI stop reporting a clean mesh over a dark link.
 							db: appContext.db,
 							reseed,
+							recoveryPages: credentials.enableRecoveryVerifier,
 						});
 
 						await wsClientInstance.connect();

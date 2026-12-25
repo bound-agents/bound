@@ -74,6 +74,7 @@ import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./pee
 import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
+	RECOVERY_PAGE_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import {
@@ -81,13 +82,20 @@ import {
 	type RecoveryObligation,
 	sameRecoveryGap,
 } from "./recovery-obligation.js";
+import { firstRecoveryPage, type RecoveryPagePosition } from "./recovery-page.js";
+import { readRecoveryPageOffThread } from "./recovery-page-reader.js";
+import {
+	RECOVERY_PAGE_PACE_MS,
+	type RecoveryPageReply,
+	type RecoveryPageRequest,
+} from "./recovery-page-wire.js";
 import {
 	createRecoverySession,
 	type RecoveryProofReply,
 	type RecoveryProofRequest,
 	validateRecoveryClaim,
 } from "./recovery-session.js";
-import type { verifyRecoveryState } from "./recovery-verification.js";
+import { RECOVERY_CHECKPOINT_PAUSE_MS, type verifyRecoveryState } from "./recovery-verification.js";
 import {
 	applyColumnChunk as applyColumnChunkFn,
 	applySnapshotRows,
@@ -203,9 +211,13 @@ export interface WsTransportConfig {
 	isHub?: boolean;
 	/** Injected by the daemon launcher, which has the subprocess entry point. */
 	verifyRecovery?: typeof verifyRecoveryState;
+	/** Enable only in a launcher that can dispatch the recovery subprocess. */
+	recoveryPages?: boolean;
+	/** Alternate reader for deterministic admission and lifecycle tests. */
+	readRecoveryPage?: typeof readRecoveryPageOffThread;
 	/** Wall clock used for durable recovery retry delays. */
 	recoveryNow?: () => number;
-	/** Monotonic clock for the socket-local receipt lifetime. */
+	/** Monotonic clock for reader admission and socket-local receipt lifetime. */
 	recoveryMonotonicNow?: () => number;
 	/** First backoff delay after a refused spool send (#456). Default 200ms. */
 	spoolBackoffInitialMs?: number;
@@ -338,7 +350,14 @@ interface PeerConnection {
 	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
 	credentials: CredentialsCatchUpState;
 	reportedRecoveryGap?: boolean;
-	recoveryNotice?: { sent?: RecoveryObligation };
+	recoveryNotice?: { sent?: RecoveryObligation; pages?: true };
+	recoveryTransfer?: {
+		gap: RecoveryObligation;
+		sequence: number;
+		next: RecoveryPagePosition | null;
+		lastRequestAt: number;
+		controller?: AbortController;
+	};
 	recoverySession?: ReturnType<typeof createRecoverySession>;
 }
 
@@ -795,13 +814,130 @@ export class WsTransport {
 	private recoveryPeers = new Map<string, () => boolean>();
 	private recoveryWork?: Promise<void>;
 	private recoveryReader?: string;
-	// Contenders retry explicitly. Each gets a bounded turn at the front of
-	// the queue; no work or timers are created by a busy request.
-	private recoveryWaiters?: Map<string, number | null>;
+	// A reservation holds no worker or request body. At most one per connected peer.
+	private recoveryWaiters?: Map<string, { gap: RecoveryObligation; expires?: number }>;
+	private static readonly RECOVERY_TURN_MS = 5_000;
 
-	/** Call after stop() to reap verification children before releasing the database. */
+	private recoveryPageWork?: Promise<void>;
+	private recoveryPageAvailableAt = 0;
+	private recoveryProofAvailableAt = 0;
+
+	private recoveryClock(): number {
+		return this.config.recoveryMonotonicNow?.() ?? performance.now();
+	}
+
+	/** Call after stop() to reap recovery children before releasing the database. */
 	async waitForRecoveryIdle(): Promise<void> {
-		await this.recoveryWork;
+		await Promise.all([this.recoveryWork, this.recoveryPageWork]);
+	}
+
+	supportsRecoveryPages(): boolean {
+		return this.running && this.config.isHub === true && this.config.recoveryPages === true;
+	}
+
+	handleRecoveryPageRequest(
+		peerSiteId: string,
+		request: RecoveryPageRequest,
+		watchCredentials: (abort: () => void) => () => void,
+	): void {
+		const peer = this.peerConnections.get(peerSiteId);
+		const credentials = this.recoveryPeers.get(peerSiteId);
+		if (!this.supportsRecoveryPages() || !peer?.recoveryNotice?.pages || !credentials?.()) return;
+		const current = () =>
+			this.running && this.peerConnections.get(peerSiteId) === peer && credentials();
+		const { kind: _, sequence, ...gap } = request;
+		const send = (result: Pick<RecoveryPageReply, "status"> | { status: "page"; page: unknown }) =>
+			peer.sendFrame(
+				encodeFrame(
+					WsMessageType.RECOVERY_PAGE_REPLY,
+					{
+						...gap,
+						kind: "recovery-page-reply",
+						sequence,
+						...result,
+					},
+					peer.symmetricKey,
+				),
+			);
+		// The hub never honors a seek or a gap that it has not advertised on this socket.
+		if (!sameRecoveryGap(peer.recoveryNotice.sent ?? null, gap)) return;
+		peer.recoveryTransfer ??= {
+			gap,
+			sequence: 0,
+			next: firstRecoveryPage(),
+			lastRequestAt: -Infinity,
+		};
+		const state = peer.recoveryTransfer;
+		if (!sameRecoveryGap(state.gap, gap) || state.controller) return;
+		const now = this.recoveryClock();
+		if (now - state.lastRequestAt < RECOVERY_PAGE_PACE_MS) return;
+		state.lastRequestAt = now;
+		if (!sameRecoveryGap(getRecoveryObligation(this.config.db, peerSiteId), gap)) {
+			this.removeRecoveryWaiter(peerSiteId, gap);
+			state.next = null;
+			send({ status: "stale-gap" });
+			return;
+		}
+		if (!state.next || sequence !== state.sequence) {
+			send({ status: "invalid-sequence" });
+			return;
+		}
+		if (!this.admitRecoveryReader(peerSiteId, gap, "page")) {
+			send({ status: "busy" });
+			return;
+		}
+		this.recoveryReader = peerSiteId;
+		const position = state.next;
+		const controller = new AbortController();
+		state.controller = controller;
+		const unwatch = watchCredentials(() => controller.abort());
+		const finish = (status: Exclude<RecoveryPageReply["status"], "page">) => {
+			state.next = null;
+			this.config.logger?.warn("[sync] Recovery page transfer stopped", {
+				peerSiteId,
+				table: position.table,
+				phase: position.phase,
+				status,
+			});
+			send({ status });
+		};
+		const read = this.config.readRecoveryPage ?? readRecoveryPageOffThread;
+		this.recoveryPageWork = read(
+			{ path: this.config.db.filename, peer: peerSiteId, gap, position },
+			controller.signal,
+		)
+			.then((reply) => {
+				if (controller.signal.aborted || !current() || peer.recoveryTransfer !== state) return;
+				if (!sameRecoveryGap(getRecoveryObligation(this.config.db, peerSiteId), gap))
+					return finish("stale-gap");
+				if (reply.status !== "page") return finish(reply.status);
+				if (!send({ status: "page", page: reply.page })) {
+					// A refused send cannot consume the continuation. No queued page or replay loop.
+					state.next = null;
+					return;
+				}
+				state.next = reply.next;
+				state.sequence++;
+			})
+			.catch(() => {
+				if (!controller.signal.aborted && current() && peer.recoveryTransfer === state)
+					finish("read-failed");
+			})
+			.finally(() => {
+				unwatch();
+				state.controller = undefined;
+				this.recoveryPageAvailableAt = this.recoveryClock() + RECOVERY_PAGE_PACE_MS;
+				this.recoveryProofAvailableAt = this.recoveryPageAvailableAt;
+				this.recoveryPageWork = undefined;
+				this.recoveryReader = undefined;
+				this.recoveryQueueHead();
+			});
+	}
+
+	private clearRecoveryTransfer(peer: PeerConnection | undefined): void {
+		if (!peer?.recoveryTransfer) return;
+		peer.recoveryTransfer.controller?.abort();
+		peer.recoveryTransfer = undefined;
 	}
 
 	handleRecoveryProof(
@@ -835,7 +971,7 @@ export class WsTransport {
 		}
 		const status = validateRecoveryClaim(this.config.db, request);
 		if (status) {
-			this.removeRecoveryWaiter(peerSiteId);
+			this.removeRecoveryWaiter(peerSiteId, request);
 			send({ kind: "result", status });
 			return;
 		}
@@ -846,16 +982,10 @@ export class WsTransport {
 			send({ kind: "result", status: "verification-backoff", retryAfterMs });
 			return;
 		}
-		const head = this.recoveryQueueHead();
-		if (this.recoveryWork || (head !== undefined && head !== peerSiteId)) {
-			if (this.recoveryReader !== peerSiteId) {
-				this.recoveryWaiters ??= new Map();
-				if (!this.recoveryWaiters.has(peerSiteId)) this.recoveryWaiters.set(peerSiteId, null);
-			}
+		if (!this.admitRecoveryReader(peerSiteId, request, "proof")) {
 			send({ kind: "result", status: "verification-busy" });
 			return;
 		}
-		this.removeRecoveryWaiter(peerSiteId);
 		const session = createRecoverySession({
 			db: this.config.db,
 			peerSiteId,
@@ -893,32 +1023,78 @@ export class WsTransport {
 				},
 			)
 			.finally(() => {
+				this.recoveryPageAvailableAt = this.recoveryClock() + RECOVERY_CHECKPOINT_PAUSE_MS;
 				this.recoveryWork = undefined;
 				this.recoveryReader = undefined;
 				this.recoveryQueueHead();
 			});
 	}
 
+	private admitRecoveryReader(peerSiteId: string, gap: RecoveryObligation, kind: "page" | "proof") {
+		const head = this.recoveryQueueHead();
+		const availableAt =
+			kind === "page" ? this.recoveryPageAvailableAt : this.recoveryProofAvailableAt;
+		if (
+			this.recoveryReader !== undefined ||
+			this.recoveryClock() < availableAt ||
+			(head !== undefined && head !== peerSiteId)
+		) {
+			if (this.recoveryReader !== peerSiteId) {
+				this.recoveryWaiters ??= new Map();
+				if (!this.recoveryWaiters.has(peerSiteId)) {
+					this.recoveryWaiters.set(peerSiteId, {
+						gap: {
+							first_missed_hlc: gap.first_missed_hlc,
+							pruned_through_hlc: gap.pruned_through_hlc,
+						},
+					});
+					this.recoveryQueueHead();
+				}
+			}
+			return false;
+		}
+		this.removeRecoveryWaiter(peerSiteId);
+		return true;
+	}
+
 	private recoveryQueueHead(): string | undefined {
 		const waiters = this.recoveryWaiters;
-		if (this.recoveryWork || !waiters) return;
-		const now = performance.now();
-		for (const [id, expires] of waiters) {
+		if (!waiters) return;
+		const now = this.recoveryClock();
+		let turnStarts = Math.max(now, this.recoveryPageAvailableAt);
+		for (const [id, waiter] of waiters) {
+			if (waiter.expires !== undefined && waiter.expires <= now) {
+				turnStarts = waiter.expires;
+				waiters.delete(id);
+				continue;
+			}
 			if (
 				!this.peerConnections.has(id) ||
 				!this.recoveryPeers.get(id)?.() ||
-				(expires !== null && expires <= now)
+				!sameRecoveryGap(getRecoveryObligation(this.config.db, id), waiter.gap)
 			) {
 				waiters.delete(id);
 				continue;
 			}
-			if (expires === null) waiters.set(id, now + 5000);
+			if (this.recoveryReader === undefined) {
+				// Account for elapsed idle turns without a timer or extending them
+				// when the next request finally arrives.
+				waiter.expires ??= turnStarts + WsTransport.RECOVERY_TURN_MS;
+				if (waiter.expires <= now) {
+					turnStarts = waiter.expires;
+					waiters.delete(id);
+					continue;
+				}
+			}
 			return id;
 		}
 	}
 
-	private removeRecoveryWaiter(peerSiteId: string): void {
-		this.recoveryWaiters?.delete(peerSiteId);
+	private removeRecoveryWaiter(peerSiteId: string, gap?: RecoveryObligation): void {
+		const waiter = this.recoveryWaiters?.get(peerSiteId);
+		if (waiter && (!gap || sameRecoveryGap(waiter.gap, gap))) {
+			this.recoveryWaiters?.delete(peerSiteId);
+		}
 	}
 
 	recordRecoveryCapability(
@@ -930,6 +1106,7 @@ export class WsTransport {
 		if (this.config.isHub && peer) {
 			this.recoveryPeers.set(peerSiteId, credentialsStillCurrent);
 			if (capability === RECOVERY_NOTICE_CAPABILITY) peer.recoveryNotice = {};
+			if (capability === RECOVERY_PAGE_CAPABILITY) peer.recoveryNotice = { pages: true };
 		}
 	}
 
@@ -968,6 +1145,7 @@ export class WsTransport {
 		if (!replacesExistingPeer) recordActiveConnection("server", 1);
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
+			this.clearRecoveryTransfer(replacedPeer);
 			replacedPeer.recoverySession?.abort("disconnect");
 			this.removeRecoveryWaiter(peerSiteId);
 			this.abandonConsistencyRequests(replacedPeer);
@@ -995,6 +1173,7 @@ export class WsTransport {
 	 */
 	removePeer(peerSiteId: string): void {
 		const peer = this.peerConnections.get(peerSiteId);
+		this.clearRecoveryTransfer(peer);
 		peer?.recoverySession?.abort(this.running ? "disconnect" : "shutdown");
 		this.removeRecoveryWaiter(peerSiteId);
 		const removedPeer = this.peerConnections.delete(peerSiteId);
@@ -1383,6 +1562,7 @@ export class WsTransport {
 		this.disarmIncompleteBackfillRetry();
 		this.recoveryWaiters?.clear();
 		for (const peer of this.peerConnections.values()) {
+			this.clearRecoveryTransfer(peer);
 			peer.recoverySession?.abort("shutdown");
 			peer.recoverySession = undefined;
 			this.abandonRowPullRequests(peer);
@@ -1820,6 +2000,7 @@ export class WsTransport {
 					!sameRecoveryGap(notice.sent ?? null, gap) &&
 					this.recoveryPeers.get(peerSiteId)?.()
 				) {
+					this.clearRecoveryTransfer(peer);
 					if (peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_GAP, gap, peer.symmetricKey))) {
 						notice.sent = gap;
 					} else {
@@ -1839,6 +2020,7 @@ export class WsTransport {
 				}
 				return;
 			}
+			this.clearRecoveryTransfer(peer);
 
 			// Skip changelog drain while snapshot seeding is in progress — the
 			// snapshot already covers all historical data, and the post-snapshot
