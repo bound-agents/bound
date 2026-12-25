@@ -171,6 +171,16 @@ describe("domain-relative SDDL aliases from a real runner", () => {
 		}
 	});
 
+	it("ends the security read with exit 0, after the reads that must be able to fail it", async () => {
+		// CI run 51807558657: the last alias failed to resolve inside try/catch, so
+		// `-Command` exited 1 and every report became unknown.
+		const { run, calls } = fakeRunner();
+		await checkDataDirAccess("C:\\d", { platform: "win32", run });
+		const script = calls.find((c) => c.options.env?.BOUND_ACL_DIR)?.args.at(-1) ?? "";
+		expect(script).toStartWith("$ErrorActionPreference = 'Stop'; 'DIR:' + (Get-Acl ");
+		expect(script).toEndWith("catch {} }; exit 0");
+	});
+
 	it("still reports another account the alias table does not make trusted", async () => {
 		const report = await checkDataDirAccess("C:\\d", {
 			platform: "win32",

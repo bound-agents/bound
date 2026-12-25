@@ -416,6 +416,9 @@ const READ_SDDL_SCRIPT = [
 	"'DIR:' + (Get-Acl -LiteralPath $env:BOUND_ACL_DIR).Sddl",
 	"if ($env:BOUND_ACL_PARENT) { 'PARENT:' + (Get-Acl -LiteralPath $env:BOUND_ACL_PARENT).Sddl }",
 	`foreach ($a in ${DOMAIN_ALIASES.map((a) => `'${a}'`).join(",")}) { try { 'ALIAS:' + $a + '=' + (New-Object System.Security.Principal.SecurityIdentifier $a).Value } catch {} }`,
+	// A caught lookup failure on the last alias still leaves $? false, and
+	// `-Command` then exits 1. A Get-Acl failure stops the script before this.
+	"exit 0",
 ].join("; ");
 
 /** `ALIAS:LA=S-1-5-21-...-500` lines; anything malformed is dropped, leaving the alias unparsed. */
