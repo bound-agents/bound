@@ -316,10 +316,17 @@ export interface PublishPlan {
 
 /**
  * Decide what to publish after a local capture. When the row still names
- * `base` (or there is no row), the capture is published as is. When the row
- * moved on, the capture is merged three ways with the row's manifest, which
- * must be in the store; the caller fetches it first. Publishing nothing is
- * the answer when the result equals the row.
+ * `base`, the capture is published as is. When the row moved on, the capture
+ * is merged three ways with the row's manifest, which must be in the store;
+ * the caller fetches it first. Publishing nothing is the answer when the
+ * result equals the row.
+ *
+ * No row: either nothing was ever published, or the row was deleted, which
+ * retires the layer (#869). A capture that still equals this host's base or
+ * its last publish (modification times aside) publishes nothing, so a deleted
+ * layer is not brought back by a host that merely holds it. Any other capture
+ * is a genuine local change and is published whole, above every generation
+ * this host has seen.
  */
 export function planPublish(options: {
 	store: GuestLayerStore;
@@ -329,6 +336,18 @@ export function planPublish(options: {
 }): PublishPlan {
 	const { store, state, local, row } = options;
 	const generation = Math.max(row?.generation ?? 0, state.baseGeneration) + 1;
+	if (!row) {
+		const held = [state.base, state.published].map((h) => loadManifest(store, h));
+		if (held.some((m) => m !== null && sameLayer(m, local))) {
+			return {
+				manifest: null,
+				manifestHash: null,
+				generation: state.baseGeneration,
+				conflicts: [],
+				merged: false,
+			};
+		}
+	}
 	if (!row || row.manifest === state.base) {
 		const base = loadManifest(store, state.base);
 		if (row && base && sameLayer(base, local)) {

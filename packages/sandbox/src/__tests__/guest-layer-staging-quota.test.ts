@@ -1,0 +1,234 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { closeSync, mkdtempSync, openSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { nodeFs } from "unkernel/node";
+import { STAGED_LIST_MAX_BYTES } from "../unkernel/guest-layer/guest";
+import { guestLayerStagingQuota, stagingQuotaFs } from "../unkernel/guest-layer/staging-quota";
+import { TarWriter } from "../unkernel/guest-layer/tar";
+import { DEFAULT_GUEST_LAYER_LIMITS } from "../unkernel/guest-layer/tree";
+
+const dirs: string[] = [];
+function tmp(): string {
+	const d = mkdtempSync(join(tmpdir(), "guest-layer-quota-"));
+	dirs.push(d);
+	return d;
+}
+afterEach(() => {
+	for (const d of dirs.splice(0)) cleanupTmpDirSync(d);
+});
+
+const makeError = (code: string, msg: string) => Object.assign(new Error(msg), { code });
+
+async function codeOf(p: Promise<unknown> | unknown): Promise<string | null> {
+	try {
+		await p;
+		return null;
+	} catch (e) {
+		return (e as { code?: string }).code ?? "none";
+	}
+}
+
+describe("guest layer staging mount quota (#869)", () => {
+	it("refuses guest writes past the byte quota with ENOSPC, and the host file stays under it", async () => {
+		const dir = tmp();
+		const fs = stagingQuotaFs(nodeFs(dir), dir, { maxBytes: 1000, maxEntries: 100, makeError });
+		const f = await fs.create?.("/a", 0o600);
+		expect(await f?.write?.(0, new Uint8Array(600))).toBe(600);
+		expect(await codeOf(f?.write?.(600, new Uint8Array(600)))).toBe("ENOSPC");
+		// A second file shares the same budget.
+		const g = await fs.create?.("/b", 0o600);
+		expect(await codeOf(g?.write?.(0, new Uint8Array(500)))).toBe("ENOSPC");
+		expect(await g?.write?.(0, new Uint8Array(400))).toBe(400);
+		await f?.close?.();
+		await g?.close?.();
+		expect(statSync(join(dir, "a")).size + statSync(join(dir, "b")).size).toBeLessThanOrEqual(1000);
+	});
+
+	it("counts a sparse write at a far offset and a truncate that grows a file", async () => {
+		const dir = tmp();
+		const fs = stagingQuotaFs(nodeFs(dir), dir, { maxBytes: 1000, maxEntries: 100, makeError });
+		const f = await fs.create?.("/a", 0o600);
+		expect(await codeOf(f?.write?.(10_000_000, new Uint8Array(1)))).toBe("ENOSPC");
+		expect(await codeOf(f?.setattr?.({ size: 10_000_000 }))).toBe("ENOSPC");
+		expect(await codeOf(fs.setattr?.("/a", { size: 10_000_000 }))).toBe("ENOSPC");
+		await f?.close?.();
+		expect(statSync(join(dir, "a")).size).toBe(0);
+	});
+
+	it("space freed by removals and by the host's wipe is usable again", async () => {
+		const dir = tmp();
+		const fs = stagingQuotaFs(nodeFs(dir), dir, { maxBytes: 1000, maxEntries: 100, makeError });
+		const f = await fs.create?.("/a", 0o600);
+		await f?.write?.(0, new Uint8Array(900));
+		await f?.close?.();
+		await fs.remove?.("/a", false);
+		const g = await fs.create?.("/b", 0o600);
+		expect(await g?.write?.(0, new Uint8Array(900))).toBe(900);
+		await g?.close?.();
+		// Host-written files (outside the mount) count toward what is on disk.
+		writeFileSync(join(dir, "b"), "");
+		const h = await fs.create?.("/c", 0o600);
+		expect(await h?.write?.(0, new Uint8Array(900))).toBe(900);
+		await h?.close?.();
+	});
+
+	it("refuses new names past the entry quota", async () => {
+		const dir = tmp();
+		const fs = stagingQuotaFs(nodeFs(dir), dir, { maxBytes: 1_000_000, maxEntries: 3, makeError });
+		await fs.mkdir?.("/d", 0o700);
+		const x = await fs.create?.("/d/x", 0o600);
+		await x?.close?.();
+		await fs.symlink?.("/l", "x");
+		expect(await codeOf(fs.create?.("/y", 0o600))).toBe("ENOSPC");
+		expect(await codeOf(fs.mkdir?.("/e", 0o700))).toBe("ENOSPC");
+		expect(await codeOf(fs.link?.("/d/x", "/h"))).toBe("ENOSPC");
+	});
+
+	it("fits the staging a capture of a layer at the maximum size and entry count needs", () => {
+		// Worst-case tar overhead per entry beyond its path bytes: a 4095-byte path
+		// (GNU long-name record) on a symlink with a 4095-byte target (long-link
+		// record), or on a 1-byte file (data padded to a block). Path bytes in
+		// total are bounded by the listing, which holds every path once.
+		const dir = tmp();
+		const longPath = Array(16).fill("a".repeat(255)).join("/").slice(0, 4095);
+		let n = 0;
+		const measureTar = (add: (t: TarWriter) => void) => {
+			const p = join(dir, `t${n++}`);
+			const fd = openSync(p, "w");
+			add(new TarWriter(fd));
+			closeSync(fd);
+			return statSync(p).size - (longPath.length + 1);
+		};
+		const base = { path: longPath, uid: 0, gid: 0, mtime: 0 };
+		const perEntry = Math.max(
+			measureTar((t) =>
+				t.add({ ...base, type: "symlink", mode: 0o777, linkname: "b".repeat(4095) }),
+			),
+			// File data itself is counted in maxBytes.
+			measureTar((t) =>
+				t.add({ ...base, type: "file", mode: 0o644, size: 1 }, (w) => w(new Uint8Array(1))),
+			) - 1,
+		);
+		const l = DEFAULT_GUEST_LAYER_LIMITS;
+		// Path bytes (<= one listing), plus list, opaque and want (each <= the
+		// listing limit) beside the archive, whose end is padded to a 10 KiB record.
+		const need = l.maxBytes + l.maxEntries * perEntry + 4 * STAGED_LIST_MAX_BYTES + 2 * 10240;
+		const q = guestLayerStagingQuota();
+		expect(q.maxBytes).toBeGreaterThanOrEqual(need);
+		// One run's names: the run dir plus probe, list, dirs, opaque, want, capture.tar.
+		expect(q.maxEntries).toBeGreaterThanOrEqual(16);
+	});
+
+	describe("files removed while open stay charged until their last handle closes", () => {
+		const quotaFs = (maxBytes = 1000) => {
+			const dir = tmp();
+			return {
+				dir,
+				fs: stagingQuotaFs(nodeFs(dir), dir, { maxBytes, maxEntries: 100, makeError }),
+			};
+		};
+		const fill = async (fs: ReturnType<typeof quotaFs>["fs"], p: string, n: number) => {
+			const f = await fs.create?.(p, 0o600);
+			const c = await codeOf(f?.write?.(0, new Uint8Array(n)));
+			await f?.close?.();
+			return c;
+		};
+
+		it("create, open, remove, then write past the quota is refused", async () => {
+			const { fs } = quotaFs();
+			const f = await fs.create?.("/a", 0o600);
+			expect(await f?.write?.(0, new Uint8Array(600))).toBe(600);
+			await fs.remove?.("/a", false);
+			expect(await codeOf(f?.write?.(600, new Uint8Array(600)))).toBe("ENOSPC");
+			// The unnamed file's bytes still use the budget other files share.
+			expect(await fill(fs, "/b", 600)).toBe("ENOSPC");
+			await f?.close?.();
+			expect(await fill(fs, "/c", 900)).toBeNull();
+		});
+
+		it("several handles on one file: charged once, until the last closes", async () => {
+			const { fs } = quotaFs();
+			const f = await fs.create?.("/a", 0o600);
+			const g = await fs.open("/a", { read: true, write: true, truncate: false, append: false });
+			const h = await fs.open("/a", { read: true, write: false, truncate: false, append: false });
+			await g.write?.(0, new Uint8Array(600));
+			await fs.remove?.("/a", false);
+			// Charged once: 600 + 300 fits, 600 + 500 does not.
+			expect(await fill(fs, "/b", 500)).toBe("ENOSPC");
+			await f?.close?.();
+			await g.close?.();
+			expect(await fill(fs, "/b2", 500)).toBe("ENOSPC");
+			await h.close?.();
+			// A second close of a handle changes nothing.
+			await h.close?.().catch(() => {});
+			expect(await fill(fs, "/c", 900)).toBeNull();
+		});
+
+		it("a hard link left after one name is removed counts by that name, not twice", async () => {
+			const { fs } = quotaFs(2000);
+			const f = await fs.create?.("/a", 0o600);
+			await f?.write?.(0, new Uint8Array(600));
+			await fs.link?.("/a", "/h");
+			await fs.remove?.("/a", false);
+			expect(await fill(fs, "/b", 1500)).toBe("ENOSPC");
+			expect(await fill(fs, "/c", 1300)).toBeNull();
+			await f?.close?.();
+		});
+
+		it("a rename over an open file keeps the replaced file charged", async () => {
+			const { fs } = quotaFs();
+			const f = await fs.create?.("/a", 0o600);
+			await f?.write?.(0, new Uint8Array(600));
+			expect(await fill(fs, "/b", 100)).toBeNull();
+			await fs.rename?.("/b", "/a");
+			expect(await fill(fs, "/c", 400)).toBe("ENOSPC");
+			await f?.close?.();
+			expect(await fill(fs, "/c2", 800)).toBeNull();
+		});
+
+		it("a truncate through the open handle of a removed file frees and grows against the quota", async () => {
+			const { fs } = quotaFs();
+			const f = await fs.create?.("/a", 0o600);
+			await f?.write?.(0, new Uint8Array(900));
+			await fs.remove?.("/a", false);
+			try {
+				await f?.setattr?.({ size: 100 });
+				expect(await fill(fs, "/b", 800)).toBeNull();
+				// 800 named bytes plus 200 bytes of growth fit only if the existing
+				// 100 unnamed bytes are not charged.
+				expect(await codeOf(f?.setattr?.({ size: 300 }))).toBe("ENOSPC");
+			} finally {
+				await f?.close?.();
+			}
+		});
+
+		it("many removed-but-open files add up", async () => {
+			const { fs } = quotaFs();
+			const open = [];
+			for (let i = 0; i < 10; i++) {
+				const f = await fs.create?.(`/f${i}`, 0o600);
+				await f?.write?.(0, new Uint8Array(90));
+				await fs.remove?.(`/f${i}`, false);
+				open.push(f);
+			}
+			expect(await fill(fs, "/b", 200)).toBe("ENOSPC");
+			for (const f of open) await f?.close?.();
+			expect(await fill(fs, "/b2", 900)).toBeNull();
+		});
+
+		it("handles that go away with the VM (unmount) leave no charge behind", async () => {
+			const { fs } = quotaFs();
+			const f = await fs.create?.("/a", 0o600);
+			await f?.write?.(0, new Uint8Array(900));
+			await fs.remove?.("/a", false);
+			// The VM exits: the 9p server drops its fids and the last mount closes the Fs.
+			await fs.close?.();
+			expect(await fill(fs, "/b", 900)).toBeNull();
+			// The file server's late close of the same handle is harmless.
+			await codeOf(f?.close?.());
+			expect(await fill(fs, "/c", 50)).toBeNull();
+		});
+	});
+});

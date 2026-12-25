@@ -209,6 +209,26 @@ describe("guest layer host state", () => {
 		expect(first).toMatchObject({ generation: 1, merged: false });
 	});
 
+	it("publishes nothing over a deleted row while the capture still equals base (#869)", () => {
+		const s = store();
+		const dir = { path: "opt", type: "dir", mode: 0o755, uid: 0, gid: 0, mtime: 100 } as LayerEntry;
+		const base = layer([dir, file(s, "opt/big", "big")]);
+		const baseHash = stored(s, base);
+		const state = { ...emptyGuestLayerState("alpine"), base: baseHash, baseGeneration: 3 };
+		// Only the directory's mtime differs (an undo rewrote it): not a change.
+		const touched = layer([{ ...dir, mtime: 900 } as LayerEntry, ...base.entries.slice(1)]);
+		expect(planPublish({ store: s, state, local: touched, row: null }).manifest).toBeNull();
+		// Equal to this host's last publish (base moved on to an unpublished merge): nothing either.
+		const mine = layer([...base.entries, file(s, "opt/mine", "mine")]);
+		const other = layer([file(s, "opt/other", "other")]);
+		const both = { ...state, base: stored(s, other), published: stored(s, mine) };
+		expect(planPublish({ store: s, state: both, local: mine, row: null }).manifest).toBeNull();
+		// A genuine change publishes the whole local layer, above the retired generation.
+		const plan = planPublish({ store: s, state, local: mine, row: null });
+		expect(plan.manifest).toEqual(mine);
+		expect(plan.generation).toBe(4);
+	});
+
 	it("merges concurrent changes from two hosts three ways and converges", () => {
 		const s = store();
 		const shared = file(s, "etc/app.conf", "v1", 100);

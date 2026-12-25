@@ -89,6 +89,7 @@ import {
 	type UnkernelDistroSpec,
 	validateUnkernelDistroSpec,
 } from "./distro";
+import { guestLayerStagingQuota, stagingQuotaFs } from "./guest-layer/staging-quota";
 import {
 	GUEST_LAYER_STAGING_MOUNT,
 	type GuestLayerSync,
@@ -1098,8 +1099,16 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				? distro.name
 				: null;
 		if (layerDistro && options.guestLayer) {
+			// #869: the guest's root can write here; bounded so it cannot fill the host's disk.
 			mountOption[GUEST_LAYER_STAGING_MOUNT] = {
-				fs: (uk as unknown as typeof import("unkernel/node")).nodeFs(options.guestLayer.stagingDir),
+				fs: stagingQuotaFs(
+					(uk as unknown as typeof import("unkernel/node")).nodeFs(options.guestLayer.stagingDir),
+					options.guestLayer.stagingDir,
+					{
+						...guestLayerStagingQuota(options.guestLayer.sync.limits),
+						makeError: (code, message) => new uk.FsError(code, message),
+					},
+				),
 			};
 		}
 		const bootCommands = new Map(registered);

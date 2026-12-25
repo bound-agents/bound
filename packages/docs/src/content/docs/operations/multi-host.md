@@ -325,6 +325,10 @@ copy until a later apply completes. If the layer is removed from the cluster whi
 pending, this host publishes nothing for those paths; the next command puts back this host's
 last applied copy of them and drops the pending apply.
 
+There is no supported way to remove the shared layer from the cluster yet. A host that holds the
+layer unchanged never publishes it again on its own, and no host deletes applied files from its
+guest root because of the layer.
+
 A failed apply is retried after 30 seconds, and the wait doubles after each further failure up
 to 30 minutes. While one is pending, each `bms_bash` command prints on stderr how many paths it
 covers, when the next try runs, and the file that clears it. To give up on the incoming copy of

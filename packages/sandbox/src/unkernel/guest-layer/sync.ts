@@ -154,6 +154,11 @@ export class GuestLayerSync {
 
 	constructor(private readonly options: GuestLayerSyncOptions) {}
 
+	/** Layer limit overrides this sync enforces (the staging quota derives from them). */
+	get limits(): Partial<GuestLayerLimits> | undefined {
+		return this.options.limits;
+	}
+
 	/** Work collection deferred until the store lock is released. */
 	private pendingCollect: { state: GuestLayerState; extra: string | null } | null = null;
 
@@ -272,13 +277,17 @@ export class GuestLayerSync {
 	}
 
 	/**
-	 * Operator's clear file: drop the stuck intent and the backoff. The released
+	 * Operator's clear file: drop the stuck intent and the backoff. Runs under
+	 * the layer lock, so an apply still in flight (one the executor gave up on)
+	 * has finished saving its intent before the clear is taken: the warning never
+	 * reports a clear that apply's failure handler could undo. The released
 	 * state is saved before the file is deleted, so a failed save keeps the
-	 * request for the next command.
+	 * request for the next command. Returns false when the save failed; the
+	 * caller then skips any apply in this command.
 	 */
-	private checkClear(distro: string): void {
+	private checkClear(distro: string): boolean {
 		const file = guestLayerClearIntentFile(this.options.store.root, distro);
-		if (!existsSync(file)) return;
+		if (!existsSync(file)) return true;
 		try {
 			const state = this.state(distro);
 			const wasHeld = state.held === true;
@@ -296,10 +305,12 @@ export class GuestLayerSync {
 					`bms_bash: the interrupted apply of the ${volumeName(distro)} was cleared; its ${n} path(s) count as local files again`,
 				);
 			}
+			return true;
 		} catch (error) {
 			this.warn(
-				`bms_bash: clearing the guest layer apply intent of ${distro} failed: ${message(error)}`,
+				`bms_bash: clearing the guest layer apply intent of ${distro} failed, so no layer is applied in this command: ${message(error)}`,
 			);
+			return false;
 		}
 	}
 
@@ -313,7 +324,15 @@ export class GuestLayerSync {
 	}
 
 	async beforeCommand(vm: GuestLayerVm): Promise<string | null> {
-		this.checkClear(vm.distro);
+		// Only a pending clear file takes the lock here; the executor bounds the
+		// wait behind a hung apply (it stops that VM, which ends the apply).
+		if (existsSync(guestLayerClearIntentFile(this.options.store.root, vm.distro))) {
+			let ok = true;
+			await this.locked(async () => {
+				ok = this.checkClear(vm.distro);
+			});
+			if (!ok) return this.takeWarnings();
+		}
 		const row = this.readRow(vm.distro);
 		if (!row && this.state(vm.distro).applying) {
 			const wait = this.retry.get(vm.distro);
