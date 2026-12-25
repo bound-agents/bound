@@ -26,7 +26,8 @@
  *   the guest has only `lo`; `"allow"` and `{ allowedHosts }` give it an
  *   `eth0` over the `wisp` backend, pointed at a per-VM relay on this thread
  *   (`host-allowlist-relay.ts`) that admits every name or only the listed
- *   ones, and refuses connects that resolve to this host's own addresses.
+ *   ones, and refuses connects that resolve to this host's own addresses or
+ *   to a cloud instance metadata endpoint (under every policy).
  * - A fixed guest memory size (`memoryMiB`, bounded), one CPU, no JIT, no
  *   disks, no display/sound/USB/serial devices.
  * - Host commands are only the ones the owner registers (`commands`,
@@ -68,6 +69,7 @@
  *   installed on the data disk.
  */
 
+import { cloudMetadataEndpoint, printableHost } from "@bound/shared";
 import type { HostCommand } from "unkernel";
 import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
 import type { IFileSystem } from "../vfs";
@@ -89,6 +91,7 @@ import {
 } from "./distro";
 import {
 	type HostAllowlistRelay,
+	type HostRelayBlockReason,
 	type HostRelayInternalRoute,
 	startHostAllowlistRelay,
 } from "./host-allowlist-relay";
@@ -318,6 +321,20 @@ export interface UnkernelExecutorOptions {
 	guestSetup?: () => UnkernelGuestSetup | null;
 	/** Independent setup watchdog in milliseconds (default 600,000). */
 	guestSetupTimeoutMs?: number;
+	/**
+	 * Called for each guest connect the network relay refuses, with the name or
+	 * address the guest asked for, the port, and why. A refused cloud metadata
+	 * address is also reported on the running command's stderr.
+	 */
+	onNetworkBlocked?: (host: string, port: number, reason: HostRelayBlockReason) => void;
+}
+
+/** Most distinct metadata endpoints one exec's stderr names; the rest are counted. */
+const METADATA_NOTICE_CAP = 4;
+
+/** The stderr line a command gets when the relay refused a cloud metadata connect. */
+export function metadataBlockedNotice(host: string, port: number): string {
+	return `unkernel: connection to ${printableHost(host)}:${port} blocked by policy: cloud instance metadata addresses are never reachable from the sandbox`;
 }
 
 export interface UnkernelExecOptions {
@@ -408,6 +425,8 @@ export interface UnkernelExecutor {
 	): Promise<UnkernelSubprocess>;
 	/** Spawned guest programs still running. */
 	readonly subprocessCount: number;
+	/** Cloud metadata refusals held for the running exec()'s stderr; 0 between execs. */
+	readonly pendingNetworkNotices: number;
 	/** Write the warm guest's changes back to the ClusterFs now. */
 	syncWorkspace(): Promise<void>;
 }
@@ -783,6 +802,32 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		: async () => ((await getUnkernel()) as unknown as typeof import("unkernel/node")).fetchDistro;
 
 	let warm: WarmVm | null = null;
+	/**
+	 * Cloud metadata refusals during the exec() in flight, one notice per
+	 * endpoint (canonical address), at most {@link METADATA_NOTICE_CAP}.
+	 * Nothing is recorded while no exec runs (a spawned MCP server's VM).
+	 */
+	const metadataBlocks = new Map<string, string>();
+	let metadataOverflow = 0;
+	let execInFlight = false;
+	const recordMetadataBlock = (host: string, port: number, address: string | undefined) => {
+		if (!execInFlight) return;
+		const key = cloudMetadataEndpoint(address ?? host) ?? address ?? host;
+		if (metadataBlocks.has(key) || metadataBlocks.size >= METADATA_NOTICE_CAP) {
+			metadataOverflow++;
+			return;
+		}
+		metadataBlocks.set(key, metadataBlockedNotice(host, port));
+	};
+	const takeMetadataNotices = (): string[] => {
+		const out = [...metadataBlocks.values()];
+		if (metadataOverflow > 0) {
+			out.push(`unkernel: ${metadataOverflow} more cloud metadata connects blocked by policy`);
+		}
+		metadataBlocks.clear();
+		metadataOverflow = 0;
+		return out;
+	};
 	let bootCount = 0;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	let queue: Promise<void> = Promise.resolve();
@@ -1018,6 +1063,10 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						allowedHosts: typeof externalNetwork === "object" ? externalNetwork.allowedHosts : [],
 						allowAll: externalNetwork === "allow",
 						internalRoutes: bootRoutes,
+						onBlocked: (host, port, reason, address) => {
+							if (reason === "metadata") recordMetadataBlock(host, port, address);
+							options.onNetworkBlocked?.(host, port, reason);
+						},
 					})
 				: null;
 		const bootNet = relay ? allowlistNetSpec(relay) : undefined;
@@ -1142,8 +1191,20 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	}
 
 	async function run(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
+		if (execOptions.signal?.aborted) return abortedBeforeStart();
+		// Relay refusals are held for this command's stderr only while it runs.
+		takeMetadataNotices();
+		execInFlight = true;
+		try {
+			return await runInFlight(command, execOptions, limitMs);
+		} finally {
+			execInFlight = false;
+			takeMetadataNotices();
+		}
+	}
+
+	async function runInFlight(command: string, execOptions: UnkernelExecOptions, limitMs: number) {
 		const signal = execOptions.signal;
-		if (signal?.aborted) return abortedBeforeStart();
 		clearIdleTimer();
 		const resolved = await reclaimAndResolve(signal);
 		const bootLimitMs = options.guestSetup ? timeoutMs : limitMs;
@@ -1189,10 +1250,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			armIdleTimer();
 		}
 		const final = withHint(result(outcome, outcomeLimitMs));
-		return setupWarning
+		// Bounded: at most METADATA_NOTICE_CAP short lines plus one count line.
+		const notices = [...takeMetadataNotices(), ...(setupWarning ? [setupWarning] : [])];
+		return notices.length > 0
 			? {
 					...final,
-					stderr: `${final.stderr}${final.stderr === "" || final.stderr.endsWith("\n") ? "" : "\n"}${setupWarning}\n`,
+					stderr: `${final.stderr}${final.stderr === "" || final.stderr.endsWith("\n") ? "" : "\n"}${notices.join("\n")}\n`,
 				}
 			: final;
 	}
@@ -1681,6 +1744,9 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		spawn,
 		get subprocessCount() {
 			return liveSubprocesses.size;
+		},
+		get pendingNetworkNotices() {
+			return metadataBlocks.size;
 		},
 		syncWorkspace,
 	};

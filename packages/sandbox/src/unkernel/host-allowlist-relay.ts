@@ -31,7 +31,12 @@
  * attempts and one deadline covering DNS and all attempts. There is no second
  * lookup, so rebinding cannot reach host services. Internal routes are the
  * one explicit path to those.
- * Private LAN and link-local addresses stay reachable.
+ *
+ * Cloud metadata guard: a raw connect or any answer naming a cloud instance
+ * metadata endpoint (`isCloudMetadataAddress`, e.g. `169.254.169.254`, in any
+ * spelling) is refused under every policy, including `allowAll` and an
+ * allowlist that names it, and independently of the `isRefusedAddress` seam.
+ * The rest of private LAN and link-local space stays reachable.
  *
  * The server binds 127.0.0.1 on an ephemeral port and accepts upgrades only on
  * a random per-relay path, so another local process cannot use it as a proxy
@@ -40,7 +45,7 @@
 
 import { lookup } from "node:dns/promises";
 import { networkInterfaces } from "node:os";
-import { canonicalIpAddress, isHostLocalAddress } from "@bound/shared";
+import { canonicalIpAddress, isCloudMetadataAddress, isHostLocalAddress } from "@bound/shared";
 import type { Server, ServerWebSocket, Socket } from "bun";
 
 const TYPE_CONNECT = 1;
@@ -145,9 +150,18 @@ export interface HostAllowlistRelayOptions {
 	connectDeadlineMs?: number;
 	/** Per-address connect timeout before fallback. Default 3 s. */
 	connectTimeoutMs?: number;
-	/** Called for each refused connect, with the requested name and port. */
-	onBlocked?: (host: string, port: number) => void;
+	/**
+	 * Called for each refused connect, with the requested name and port and why:
+	 * `"not-allowed"` (off the allowlist), `"metadata"` (a cloud metadata
+	 * address), or `"host-local"` (this host, or an answer that is not an IP).
+	 * For `"metadata"`, `address` is the canonical address that matched (the
+	 * literal, or the resolver's answer for a name). `host` is guest-supplied.
+	 */
+	onBlocked?: (host: string, port: number, reason: HostRelayBlockReason, address?: string) => void;
 }
+
+/** Why the relay refused a connect. */
+export type HostRelayBlockReason = "not-allowed" | "metadata" | "host-local";
 
 export interface HostAllowlistRelay {
 	/** The `ws://127.0.0.1:<port>/<token>` URL a wisp backend connects to. */
@@ -278,7 +292,16 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 			internal !== undefined ||
 			(!internalNames.has(host) && (allowAll || isHostAllowed(host, allowedHosts)));
 		if (!allowed) {
-			options.onBlocked?.(host, port);
+			options.onBlocked?.(host, port, "not-allowed");
+			sendClose(ws, id, CLOSE_BLOCKED);
+			return;
+		}
+		const literal = internal ? null : canonicalIpAddress(host);
+		// No policy reaches a metadata endpoint, not even an allowlist naming it.
+		// Spellings this parser rejects (`2852039166`, octal, hex) are not literals
+		// here; they go to the resolver, whose answer is checked below.
+		if (literal !== null && isCloudMetadataAddress(literal)) {
+			options.onBlocked?.(host, port, "metadata", literal);
 			sendClose(ws, id, CLOSE_BLOCKED);
 			return;
 		}
@@ -299,7 +322,6 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 		}
 		// The host resolver cannot be cancelled. Settle the wrapper on stream
 		// close so a stalled lookup cannot retain the guest session.
-		const literal = canonicalIpAddress(host);
 		const answers = literal !== null ? Promise.resolve([literal]) : resolve(host);
 		const resolved = Promise.withResolvers<readonly string[] | null>();
 		stream.cancelLookup = () => resolved.resolve(null);
@@ -314,8 +336,16 @@ export function startHostAllowlistRelay(options: HostAllowlistRelayOptions): Hos
 			const checked = new Set<string>();
 			for (const answer of answers) {
 				const canonical = canonicalIpAddress(answer);
-				if (canonical === null || isRefusedAddress(canonical)) {
-					options.onBlocked?.(host, port);
+				if (
+					canonical === null ||
+					isCloudMetadataAddress(canonical) ||
+					isRefusedAddress(canonical)
+				) {
+					if (canonical !== null && isCloudMetadataAddress(canonical)) {
+						options.onBlocked?.(host, port, "metadata", canonical);
+					} else {
+						options.onBlocked?.(host, port, "host-local");
+					}
 					dropStream(ws, id, CLOSE_BLOCKED);
 					return;
 				}

@@ -39,6 +39,7 @@ export {
 	checkUnkernelSupport,
 	clampPtySize,
 	createUnkernelExecutor,
+	metadataBlockedNotice,
 	sameUnkernelNetworkPolicy,
 	spawnGuestPty,
 	UNKERNEL_GUEST_PATH,
@@ -58,6 +59,7 @@ export {
 	type UnkernelSubprocessEnd,
 	UnkernelUnsupportedError,
 } from "./unkernel/executor";
+export type { HostRelayBlockReason } from "./unkernel/host-allowlist-relay";
 export {
 	bridgeCommandDefinition,
 	bridgeCommandDefinitions,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { networkInterfaces } from "node:os";
+import { canonicalIpAddress } from "@bound/shared";
 import type { Socket, TCPSocketListener } from "bun";
 import { wispBackend } from "unkernel";
 import {
@@ -8,6 +9,8 @@ import {
 	normalizeHostName,
 	startHostAllowlistRelay,
 } from "../unkernel/host-allowlist-relay";
+
+const canonical = (address: string) => canonicalIpAddress(address) as string;
 
 /** A documentation-range (TEST-NET-3) answer the fake resolver gives by default. */
 const PUBLIC = "203.0.113.9";
@@ -97,6 +100,7 @@ describe("host allowlist relay over unkernel's wisp client (#551)", () => {
 	) {
 		const dialed: string[] = [];
 		const blocked: string[] = [];
+		const reasons: string[] = [];
 		const lookups: string[] = [];
 		echo = Bun.listen<undefined>({
 			hostname: "127.0.0.1",
@@ -122,10 +126,13 @@ describe("host allowlist relay over unkernel's wisp client (#551)", () => {
 				dialed.push(`${host}:${port}@${address}`);
 				return { host: "127.0.0.1", port: echoPort };
 			},
-			onBlocked: (host, port) => blocked.push(`${host}:${port}`),
+			onBlocked: (host, port, reason) => {
+				blocked.push(`${host}:${port}`);
+				reasons.push(reason);
+			},
 		});
 		backend = wispBackend(relay.url);
-		return { dialed, blocked, lookups, backend };
+		return { dialed, blocked, reasons, lookups, backend };
 	}
 
 	test("an allowed name connects and dials the checked address; data flows both ways", async () => {
@@ -234,6 +241,147 @@ describe("host allowlist relay over unkernel's wisp client (#551)", () => {
 		await until(() => ev.data === "echo:z");
 		expect(dialed).toEqual(["nas.test:445@192.168.1.20"]);
 		conn.destroy();
+	});
+
+	const METADATA_LITERALS = [
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"::FFFF:A9FE:A9FE",
+		"0:0:0:0:0:ffff:a9fe:a9fe",
+		"::169.254.169.254",
+		"64:ff9b::a9fe:a9fe",
+		"fd00:ec2::254",
+		"169.254.170.2",
+		"169.254.170.23",
+		"fd00:ec2::23",
+		"fd20:ce::254",
+		"100.100.100.200",
+	];
+
+	test("raw cloud metadata connects are refused in every spelling, under allowAll and when allowlisted", async () => {
+		for (const policy of ["allowAll", "allowlist"] as const) {
+			const {
+				dialed,
+				lookups,
+				reasons,
+				backend: b,
+			} = setup(policy === "allowlist" ? METADATA_LITERALS.map((a) => a.toLowerCase()) : [], {
+				allowAll: policy === "allowAll",
+				isRefusedAddress: () => false,
+			});
+			for (const host of METADATA_LITERALS) {
+				expect(await refusal(b, host, 80)).toContain("blocked by the proxy");
+			}
+			expect(reasons).toEqual(METADATA_LITERALS.map(() => "metadata"));
+			expect(lookups).toEqual([]);
+			expect(dialed).toEqual([]);
+			b.close();
+			relay?.close();
+			echo?.stop(true);
+		}
+	});
+
+	test("a name resolving to a metadata address is refused, even allowlisted and with a permissive guard seam", async () => {
+		const answers = {
+			"imds.test": ["169.254.169.254"],
+			"mapped-imds.test": ["::ffff:a9fe:a9fe"],
+			"v6-imds.test": ["FD00:EC2:0::254"],
+			"ecs.test": ["169.254.170.2"],
+			// One metadata answer among public ones still refuses the name.
+			"mixed-imds.test": [PUBLIC, "169.254.169.254"],
+			// ...even past the dial cap.
+			"late-imds.test": [
+				...Array.from({ length: 8 }, (_, i) => `203.0.113.${i + 1}`),
+				"169.254.169.254",
+			],
+		};
+		const { dialed, blocked, reasons, lookups, backend } = setup(Object.keys(answers), {
+			answers,
+			isRefusedAddress: () => false,
+		});
+		for (const host of Object.keys(answers)) {
+			expect(await refusal(backend, host, 80)).toContain("blocked by the proxy");
+		}
+		expect(blocked).toEqual(Object.keys(answers).map((host) => `${host}:80`));
+		expect(reasons).toEqual(Object.keys(answers).map(() => "metadata"));
+		// Single resolution per connect.
+		expect(lookups).toEqual(Object.keys(answers));
+		expect(dialed).toEqual([]);
+	});
+
+	test("decimal, octal and hex spellings go to the resolver, and its metadata answer refuses them", async () => {
+		const answers = {
+			"2852039166": ["169.254.169.254"],
+			"0251.0376.0251.0376": ["169.254.169.254"],
+			"0xa9fea9fe": ["169.254.169.254"],
+			"0xa9.0xfe.0xa9.0xfe": ["169.254.169.254"],
+		};
+		const { dialed, blocked, reasons, lookups, backend } = setup([], {
+			allowAll: true,
+			answers,
+			isRefusedAddress: () => false,
+		});
+		for (const host of Object.keys(answers)) {
+			expect(await refusal(backend, host, 80)).toContain("blocked by the proxy");
+		}
+		// The parser does not read these as literals: each one is looked up once.
+		expect(lookups).toEqual(Object.keys(answers));
+		expect(blocked).toEqual(Object.keys(answers).map((host) => `${host}:80`));
+		expect(reasons).toEqual(Object.keys(answers).map(() => "metadata"));
+		expect(dialed).toEqual([]);
+	});
+
+	test("a metadata refusal reports the matched canonical address", async () => {
+		const seen: Array<[string, string | undefined]> = [];
+		relay = startHostAllowlistRelay({
+			allowedHosts: [],
+			allowAll: true,
+			isRefusedAddress: () => false,
+			resolve: async () => ["::ffff:a9fe:a9fe"],
+			onBlocked: (host, _port, reason, address) => {
+				if (reason === "metadata") seen.push([host, address]);
+			},
+		});
+		backend = wispBackend(relay.url);
+		expect(await refusal(backend, "2852039166", 80)).toContain("blocked by the proxy");
+		expect(await refusal(backend, "::FFFF:A9FE:A9FE", 80)).toContain("blocked by the proxy");
+		expect(seen).toEqual([
+			["2852039166", "169.254.169.254"],
+			["::ffff:a9fe:a9fe", "169.254.169.254"],
+		]);
+	});
+
+	test("other link-local and private LAN addresses stay reachable", async () => {
+		const neighbours = [
+			"169.254.1.1",
+			"169.254.169.253",
+			"10.0.0.5",
+			"172.16.0.9",
+			"192.168.1.20",
+			"fe80::1",
+			"fd00::254",
+		];
+		const answers = Object.fromEntries(neighbours.map((a, i) => [`lan${i}.test`, [a]]));
+		const { dialed, blocked, backend } = setup([], {
+			allowAll: true,
+			answers,
+			isRefusedAddress: () => false,
+		});
+		for (const [i, address] of neighbours.entries()) {
+			const { ev, handlers } = events();
+			const conn = backend.connect({ host: `lan${i}.test`, port: 80 }, handlers);
+			conn.write(new TextEncoder().encode(`n${i}`));
+			await until(() => ev.data === `echo:n${i}`);
+			conn.destroy();
+			expect(dialed.at(-1)).toBe(`lan${i}.test:80@${canonical(address)}`);
+		}
+		// A raw link-local literal that is not a metadata endpoint connects too.
+		const raw = events();
+		const rawConn = backend.connect({ host: "169.254.1.1", port: 80 }, raw.handlers);
+		rawConn.write(new TextEncoder().encode("r"));
+		await until(() => raw.ev.data === "echo:r");
+		rawConn.destroy();
+		expect(blocked).toEqual([]);
 	});
 
 	test("a name that does not resolve closes as unreachable", async () => {

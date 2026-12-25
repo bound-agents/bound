@@ -39,7 +39,13 @@ import {
 	type UnkernelExecutorOptions,
 	type UnkernelNetworkPolicy,
 } from "@bound/sandbox";
-import { BMS_MCP_RUNTIMES, type BmsMcpRuntime, formatError, type Logger } from "@bound/shared";
+import {
+	BMS_MCP_RUNTIMES,
+	type BmsMcpRuntime,
+	formatError,
+	type Logger,
+	printableHost,
+} from "@bound/shared";
 
 /** How often a running server's guest writes are synced back to the ClusterFs. */
 const BMS_MCP_WORKSPACE_SYNC_MS = 30_000;
@@ -139,6 +145,53 @@ export function resolveBmsMcpNetworkPolicy(
 	return serverNetwork === "allow" ? effective : "deny";
 }
 
+/** Window over which refused metadata connects are rate-limited in the log. */
+const BLOCKED_LOG_WINDOW_MS = 60_000;
+/** Warnings logged per server per window; the rest are counted and summarised. */
+const BLOCKED_LOG_PER_WINDOW = 3;
+
+/**
+ * The `onNetworkBlocked` callback for one server VM: logs a refused cloud
+ * metadata connect, at most {@link BLOCKED_LOG_PER_WINDOW} per window. The
+ * window's suppressed count is logged once when the next one opens. State is
+ * two counters and a timestamp, whatever the guest sends.
+ */
+export function createBlockedConnectLog(
+	logger: Pick<Logger, "warn">,
+	server: string,
+	now: () => number = Date.now,
+): NonNullable<UnkernelExecutorOptions["onNetworkBlocked"]> {
+	let windowStart = Number.NEGATIVE_INFINITY;
+	let logged = 0;
+	let suppressed = 0;
+	return (host, port, reason) => {
+		if (reason !== "metadata") return;
+		const t = now();
+		if (t - windowStart >= BLOCKED_LOG_WINDOW_MS) {
+			if (suppressed > 0) {
+				logger.warn("[mcp-bms] more guest connects blocked by policy", {
+					server,
+					suppressed,
+					reason: "cloud instance metadata address",
+				});
+			}
+			windowStart = t;
+			logged = 0;
+			suppressed = 0;
+		}
+		if (logged >= BLOCKED_LOG_PER_WINDOW) {
+			suppressed++;
+			return;
+		}
+		logged++;
+		logger.warn("[mcp-bms] guest connect blocked by policy", {
+			server,
+			target: `${printableHost(host)}:${port}`,
+			reason: "cloud instance metadata address",
+		});
+	};
+}
+
 export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 	const create = options.createExecutor ?? createUnkernelExecutor;
 	const executors = new Map<string, UnkernelExecutor>();
@@ -173,6 +226,7 @@ export function createBmsMcpHost(options: BmsMcpHostOptions): BmsMcpHost {
 				clusterFs: options.clusterFs,
 				network,
 				idleTimeoutMs: BMS_MCP_VM_IDLE_MS,
+				onNetworkBlocked: createBlockedConnectLog(options.logger, config.name),
 				...(options.distro && { distro: options.distro }),
 				...(options.dataDiskDir && {
 					dataDisk: { path: bmsMcpDataDiskPath(options.dataDiskDir, config.name) },

@@ -354,8 +354,21 @@ IPv6 forms of each. Bound checks every address a name resolves to and connects t
 checked, so a name that resolves to `127.0.0.1`, or changes its answer between lookups, cannot
 reach the web API or other local services. Listing such a name or address in `allowed_hosts` does
 not override this. The guest reaches Bound's own Responses API only at `http://bound` (see the
-[Responses API](/bound/reference/responses-api/)). Private network and link-local addresses, such
-as a NAS on `192.168.1.0/24`, stay reachable; use `allowed_hosts` or `jail` to restrict them.
+[Responses API](/bound/reference/responses-api/)).
+
+Cloud instance metadata services are refused the same way, under every policy and even when
+`allowed_hosts` lists them: `169.254.169.254` (AWS, Google Cloud, Azure, Oracle Cloud),
+`fd00:ec2::254` (AWS IPv6), `169.254.170.2` (Amazon ECS task metadata and credentials),
+`169.254.170.23` and `fd00:ec2::23` (EKS Pod Identity), `fd20:ce::254` (Google Cloud IPv6),
+`fd00:c1::a9fe:a9fe` (Oracle Cloud IPv6-only VNICs), and `100.100.100.200` (Alibaba Cloud). IPv6
+and IPv4-mapped spellings of these addresses are refused directly. Other spellings, such as
+`2852039166` or octal and hex forms, are looked up on the host and refused by their answer. A name
+with several answers is refused when any of them is one of these. The command that tried reports
+`blocked by policy` on stderr. Other private and link-local addresses, such as a NAS on
+`192.168.1.0/24`, stay reachable; use `allowed_hosts` or `jail` to restrict them.
+
+These rules cover connections the guest opens itself. Host commands bridged into the guest, such
+as MCP server commands, run on the host and use the host's network.
 
 An unjailed guest carries TCP only. UDP is refused under every policy, including the default, so
 guest tools that send UDP themselves (`dig`, `nslookup` against an outside server, NTP, QUIC) fail.

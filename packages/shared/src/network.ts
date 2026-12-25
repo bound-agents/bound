@@ -76,6 +76,86 @@ export function isHostLocalAddress(
 }
 
 /**
+ * Cloud instance metadata and credential endpoints, each named in its
+ * provider's documentation. A sandbox guest must never reach these under any
+ * network policy: they hand out the host's cloud credentials. Only these exact
+ * addresses are listed; the rest of link-local and private space is untouched.
+ */
+const CLOUD_METADATA_ADDRESSES = [
+	// AWS EC2 IMDS (IPv4), Google Compute Engine, Azure IMDS, Oracle Cloud (IPv4 and dual-stack).
+	"169.254.169.254",
+	// AWS EC2 IMDS (IPv6).
+	"fd00:ec2::254",
+	// Amazon ECS task metadata and task-role credentials.
+	"169.254.170.2",
+	// Amazon EKS Pod Identity Agent (IPv4 and IPv6).
+	"169.254.170.23",
+	"fd00:ec2::23",
+	// Google Compute Engine metadata server on IPv6-only VMs.
+	"fd20:ce::254",
+	// Oracle Cloud Infrastructure instance metadata on IPv6-only VNICs.
+	"fd00:c1::a9fe:a9fe",
+	// Alibaba Cloud ECS metadata.
+	"100.100.100.200",
+] as const;
+
+/** Canonical 8 × 16-bit key of each endpoint, to the endpoint as listed above. */
+const CLOUD_METADATA_KEYS = new Map(
+	CLOUD_METADATA_ADDRESSES.map((address) => [canonicalAddress(address)?.join(":"), address]),
+);
+
+/**
+ * Whether `address` is a cloud metadata endpoint in any notation: dotted,
+ * IPv4-mapped or IPv4-compatible IPv6, any IPv6 group spelling, or embedded
+ * in the NAT64 well-known prefix `64:ff9b::/96` (which a NAT64 gateway
+ * translates back to the IPv4 address). Invalid addresses are not metadata
+ * addresses; callers reject non-literals separately.
+ */
+export function isCloudMetadataAddress(address: string): boolean {
+	return cloudMetadataEndpoint(address) !== null;
+}
+
+/**
+ * The listed endpoint `address` names (`::ffff:a9fe:a9fe` and
+ * `64:ff9b::169.254.169.254` both give `169.254.169.254`), or null when it
+ * is not a cloud metadata address. One key per endpoint, whatever the spelling.
+ */
+export function cloudMetadataEndpoint(address: string): string | null {
+	const parts = canonicalAddress(address);
+	if (!parts) return null;
+	const direct = CLOUD_METADATA_KEYS.get(parts.join(":"));
+	if (direct) return direct;
+	const nat64 = parts[0] === 0x64 && parts[1] === 0xff9b && parts.slice(2, 6).every((p) => p === 0);
+	if (!nat64) return null;
+	return CLOUD_METADATA_KEYS.get([0, 0, 0, 0, 0, 0xffff, parts[6], parts[7]].join(":")) ?? null;
+}
+
+/** Longest guest-supplied host {@link printableHost} shows before truncating. */
+const PRINTABLE_HOST_MAX = 256;
+
+/**
+ * A guest-supplied host name made safe for a log line or a notice: C0/C1
+ * controls and DEL become `\xNN`, bidi and zero-width format characters
+ * become `\uNNNN` or `\u{NNNNN}`, backslashes are doubled, and the result is cut to
+ * {@link PRINTABLE_HOST_MAX} characters with a trailing ellipsis.
+ */
+export function printableHost(host: string): string {
+	const escaped = host.replace(
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: matching controls is the point.
+		/[\\\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu,
+		(c) => {
+			if (c === "\\") return "\\\\";
+			const code = c.codePointAt(0) ?? 0;
+			const hex = code.toString(16);
+			if (code <= 0x9f) return `\\x${hex.padStart(2, "0")}`;
+			if (code <= 0xffff) return `\\u${hex.padStart(4, "0")}`;
+			return `\\u{${hex}}`;
+		},
+	);
+	return escaped.length > PRINTABLE_HOST_MAX ? `${escaped.slice(0, PRINTABLE_HOST_MAX)}…` : escaped;
+}
+
+/**
  * The one spelling of an IP literal that every dialer reads the same way:
  * dotted decimal for IPv4 (so `012.0.0.5` becomes `12.0.0.5`, never octal
  * `10.0.0.5`) and for IPv4-mapped IPv6, lower-case hex groups for other IPv6.

@@ -17,6 +17,7 @@ import {
 import {
 	checkUnkernelSupport,
 	createUnkernelExecutor,
+	metadataBlockedNotice,
 	UNKERNEL_TIMEOUT_EXIT_CODE,
 	UnkernelUnsupportedError,
 } from "../unkernel/executor";
@@ -442,6 +443,193 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 			}),
 		).toThrow(TypeError);
 		await executor.dispose();
+	});
+
+	test("a cloud metadata connect is refused under allow and reported on that command's stderr only", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let relayUrl = "";
+		const reported: string[] = [];
+		const connectFromGuest = (host: string) =>
+			new Promise<string>((resolve) => {
+				const backend = wispBackend(relayUrl);
+				backend.connect(
+					{ host, port: 80 },
+					{
+						onConnect: () => {},
+						onData: () => {},
+						onEnd: () => {},
+						onDrain: () => {},
+						onClose: (e: Error | null) => {
+							backend.close();
+							resolve(e?.message ?? "");
+						},
+					},
+				);
+			});
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			distro: imageRoot,
+			network: "allow",
+			onNetworkBlocked: (host, port, reason) => reported.push(`${host}:${port}:${reason}`),
+			loadModule: fakeLoader(async (opts) => {
+				relayUrl = (opts as unknown as { net: { backend: { servers: string } } }).net.backend
+					.servers;
+				return fakeVm(async (_c, args) => {
+					if (String(args[3]).includes("imds")) {
+						const message = await connectFromGuest("::ffff:169.254.169.254");
+						return { stdout: "", stderr: `curl: ${message}\n`, exitCode: 7 };
+					}
+					return { stdout: "ok\n", stderr: "", exitCode: 0 };
+				}).vm;
+			}),
+		});
+		const blocked = await executor.exec("curl imds");
+		expect(blocked.exitCode).toBe(7);
+		expect(blocked.stderr).toContain("blocked by the proxy");
+		expect(blocked.stderr).toContain(metadataBlockedNotice("::ffff:169.254.169.254", 80));
+		expect(blocked.stderr).toContain("blocked by policy");
+		expect(reported).toEqual(["::ffff:169.254.169.254:80:metadata"]);
+		const next = await executor.exec("true");
+		expect(next.stderr).toBe("");
+		await executor.dispose();
+	});
+
+	/** Ask the relay at `backend` for `host:port`; resolves with the close message. */
+	const refusedFromGuest = (backend: ReturnType<typeof wispBackend>, host: string, port: number) =>
+		new Promise<string>((resolve) => {
+			backend.connect(
+				{ host, port },
+				{
+					onConnect: () => {},
+					onData: () => {},
+					onEnd: () => {},
+					onDrain: () => {},
+					onClose: (e: Error | null) => resolve(e?.message ?? ""),
+				},
+			);
+		});
+	/** Spellings of one endpoint, then five other endpoints: six distinct addresses. */
+	const FLOOD_HOSTS = [
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"::FFFF:A9FE:A9FE",
+		"0:0:0:0:0:ffff:a9fe:a9fe",
+		"64:ff9b::a9fe:a9fe",
+		"fd00:ec2::254",
+		"169.254.170.2",
+		"100.100.100.200",
+		"fd20:ce::254",
+		"169.254.170.23",
+	];
+	const FLOOD_PORTS = Array.from({ length: 8 }, (_, i) => 80 + i);
+	async function flood(url: string): Promise<number> {
+		const backend = wispBackend(url);
+		let refused = 0;
+		for (const host of FLOOD_HOSTS) {
+			for (const port of FLOOD_PORTS) {
+				if ((await refusedFromGuest(backend, host, port)).includes("blocked")) refused++;
+			}
+		}
+		backend.close();
+		return refused;
+	}
+	const relayUrlOf = (opts: unknown) =>
+		(opts as { net: { backend: { servers: string } } }).net.backend.servers;
+
+	test("metadata refusals from a spawned program with no exec in flight leave no notices behind", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let relayUrl = "";
+		const reasons: string[] = [];
+		const ends: Array<(e: { type: string; code?: number }) => void> = [];
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			distro: imageRoot,
+			network: "allow",
+			onNetworkBlocked: (_host, _port, reason) => reasons.push(reason),
+			loadModule: fakeLoader(async (opts) => {
+				relayUrl = relayUrlOf(opts);
+				return Object.assign(fakeVm(ok).vm, {
+					spawn: async () => {
+						let end!: (e: { type: string; code?: number }) => void;
+						const ended = new Promise<{ type: string; code?: number }>((r) => {
+							end = r;
+						});
+						ends.push(end);
+						return {
+							pid: 9,
+							stdin: new WritableStream(),
+							stdout: new ReadableStream(),
+							stderr: new ReadableStream(),
+							kill: () => end({ type: "signal" }),
+							close: async () => end({ type: "closed" }),
+							ended,
+						};
+					},
+				});
+			}),
+		});
+		const proc = await executor.spawn("server");
+		const refused = await flood(relayUrl);
+		expect(refused).toBe(FLOOD_HOSTS.length * FLOOD_PORTS.length);
+		// Every refusal still reaches the owner's callback...
+		expect(reasons).toEqual(Array.from({ length: refused }, () => "metadata"));
+		// ...but none is held for a command's stderr while no exec runs.
+		expect(executor.pendingNetworkNotices).toBe(0);
+		const next = await executor.exec("true");
+		expect(next.stderr).toBe("");
+		ends[0]?.({ type: "exit", code: 0 });
+		await proc.ended;
+		await executor.dispose();
+	});
+
+	test("metadata notices during an exec are one per address, capped, with a count of the rest", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let relayUrl = "";
+		let refused = 0;
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			distro: imageRoot,
+			network: "allow",
+			loadModule: fakeLoader(async (opts) => {
+				relayUrl = relayUrlOf(opts);
+				return fakeVm(async (_c, args) => {
+					if (String(args[3]).includes("flood")) {
+						refused = await flood(relayUrl);
+						return { stdout: "", stderr: "curl: refused", exitCode: 7 };
+					}
+					return { stdout: "", stderr: "", exitCode: 0 };
+				}).vm;
+			}),
+		});
+		const res = await executor.exec("flood");
+		expect(refused).toBe(FLOOD_HOSTS.length * FLOOD_PORTS.length);
+		const lines = res.stderr.split("\n");
+		expect(lines[0]).toBe("curl: refused");
+		const notices = lines.filter((l) => l.includes("cloud instance metadata addresses"));
+		// One line per distinct endpoint, in first-seen order, up to the cap.
+		expect(notices).toEqual([
+			metadataBlockedNotice("169.254.169.254", 80),
+			metadataBlockedNotice("fd00:ec2::254", 80),
+			metadataBlockedNotice("169.254.170.2", 80),
+			metadataBlockedNotice("100.100.100.200", 80),
+		]);
+		expect(res.stderr).toContain(
+			`unkernel: ${refused - notices.length} more cloud metadata connects blocked by policy`,
+		);
+		expect(res.stderr.length).toBeLessThan(2048);
+		expect(executor.pendingNetworkNotices).toBe(0);
+		expect((await executor.exec("true")).stderr).toBe("");
+		await executor.dispose();
+	});
+
+	test("a notice escapes control characters and bounds the host it shows", () => {
+		const notice = metadataBlockedNotice(`evil\n\u001b[31m\u202e${"a".repeat(4000)}`, 80);
+		expect([...notice].some((c) => /\p{Cc}/u.test(c) || c === "\u202e")).toBe(false);
+		expect(notice).toContain("evil\\x0a\\x1b[31m\\u202e");
+		expect(notice.length).toBeLessThan(400);
 	});
 
 	test("internalRoutes boot every policy over the relay and reach bound:80 even under deny (#615)", async () => {
