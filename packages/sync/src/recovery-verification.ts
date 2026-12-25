@@ -222,11 +222,13 @@ function record(data: unknown): data is Record<string, unknown> {
 	return typeof data === "object" && data !== null && !Array.isArray(data);
 }
 
+const supportedDigest = new RegExp(`^${DIGEST_VERSION}:[0-9a-f]{64}$`);
+
 function isProof(data: unknown, peer: string | undefined): data is RecoveryVerification {
 	if (
 		!record(data) ||
 		typeof data.digest !== "string" ||
-		!/^recovery-v2:[0-9a-f]{64}$/.test(data.digest) ||
+		!supportedDigest.test(data.digest) ||
 		!record(data.history)
 	)
 		return false;

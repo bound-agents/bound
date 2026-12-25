@@ -7,6 +7,7 @@ import {
 } from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
 import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "./recovery-capability.js";
+import type { RecoveryProofRequest } from "./recovery-session.js";
 import type {
 	ChangelogAckPayload,
 	ChangelogPushPayload,
@@ -109,6 +110,11 @@ export interface WsServerConfig {
 		) => void;
 		removePeer: (peerSiteId: string) => void;
 		recordRecoveryCapability?: (peerSiteId: string, credentialsStillCurrent: () => boolean) => void;
+		handleRecoveryProof?: (
+			peerSiteId: string,
+			request: RecoveryProofRequest,
+			watchCredentials: (abort: () => void) => () => void,
+		) => void;
 		handleChangelogPush: (peerSiteId: string, payload: ChangelogPushPayload) => void;
 		handleChangelogAck: (peerSiteId: string, payload: ChangelogAckPayload) => void;
 		drainChangelog: (peerSiteId: string, opts?: { reconnect?: boolean }) => void;
@@ -577,7 +583,15 @@ export function createWsHandlers(config: WsServerConfig): {
 			// malformed peer input. Close to stop further mutation on this connection.
 			if (config.wsTransport) {
 				try {
-					if (decodedFrame.type === WsMessageType.CHANGELOG_PUSH) {
+					if (decodedFrame.type === WsMessageType.RECOVERY_PROOF) {
+						const { payload } = decodedFrame;
+						if (payload.kind === "verify" || payload.kind === "accept") {
+							const peer = ws.data.siteId;
+							config.wsTransport.handleRecoveryProof?.(peer, payload, (abort) =>
+								keyManager.onPeerCredentialsChanged(peer, abort),
+							);
+						}
+					} else if (decodedFrame.type === WsMessageType.CHANGELOG_PUSH) {
 						config.wsTransport.handleChangelogPush(ws.data.siteId, decodedFrame.payload);
 					} else if (decodedFrame.type === WsMessageType.CHANGELOG_ACK) {
 						config.wsTransport.handleChangelogAck(ws.data.siteId, decodedFrame.payload);

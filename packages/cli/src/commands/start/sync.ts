@@ -26,6 +26,7 @@ export interface SyncCredentialOptions {
 	vaultKeyRing?: VaultKeyRingManager | null;
 	/** One call per newly observed conflicting `key_id` (R-CS10). */
 	onVaultKeyConflict?: (keyId: string, peerSiteId: string) => void;
+	enableRecoveryVerifier?: boolean;
 }
 
 export async function initSync(
@@ -50,12 +51,17 @@ export async function initSync(
 			// Initialize WsTransport if keyring has peers
 			const hasKeyringPeers = Object.keys(keyring.hosts).length > 0;
 			if (hasKeyringPeers && keyManager) {
+				const verifyRecovery =
+					!syncConfig.hub && credentials.enableRecoveryVerifier
+						? (await import("@bound/sync/src/recovery-verification")).verifyRecoveryState
+						: undefined;
 				wsTransport = new WT({
 					db: appContext.db,
 					siteId: appContext.siteId,
 					eventBus: appContext.eventBus,
 					logger: appContext.logger,
 					isHub: !syncConfig.hub, // Hub if no hub URL configured, spoke if hub URL configured
+					verifyRecovery,
 					...(credentials.vaultKeyRing && { vaultKeyRing: credentials.vaultKeyRing }),
 					...(credentials.onVaultKeyConflict && {
 						onVaultKeyConflict: credentials.onVaultKeyConflict,

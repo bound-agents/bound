@@ -23,7 +23,7 @@ if (isRecoveryVerificationWorker()) {
 	loadDotenvIfReadable(process.cwd(), cliArgs);
 
 	try {
-		process.exit(await main(cliArgs));
+		process.exit(await main(cliArgs, undefined, true));
 	} catch (error) {
 		console.error("Fatal error:", error);
 		process.exit(1);

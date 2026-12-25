@@ -194,6 +194,18 @@ export function setSyncRecoveryVerificationFailure(
 	}
 }
 
+export function getSyncRecoveryVerificationFailure(db: Database, peer: string): string | null {
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("sync_recovery_verification_failures")
+				.select("reason")
+				.where("peer_site_id", "=", peer),
+		)?.reason ?? null
+	);
+}
+
 export function listSyncRecoveryVerificationFailures(db: Database) {
 	if (!hasLocalTable(db, "sync_recovery_verification_failures")) return [];
 	return getAll(

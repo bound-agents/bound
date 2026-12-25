@@ -27,6 +27,27 @@ export class KeyManager {
 	private peers: Map<string, PeerCrypto> = new Map();
 	/** Per-peer pre-shared keys mixed into the handshake key schedule (#403). */
 	private psks: Map<string, Uint8Array> = new Map();
+	private credentialListeners = new Map<string, Set<() => void>>();
+
+	/** Recovery attempts subscribe only while they own a receipt or a worker. */
+	onPeerCredentialsChanged(siteId: string, listener: () => void): () => void {
+		let listeners = this.credentialListeners.get(siteId);
+		if (!listeners) {
+			listeners = new Set();
+			this.credentialListeners.set(siteId, listeners);
+		}
+		listeners.add(listener);
+		return () => {
+			listeners.delete(listener);
+			if (listeners.size === 0) this.credentialListeners.delete(siteId);
+		};
+	}
+
+	private notifyCredentialsChanged(changed: Iterable<string>): void {
+		for (const id of changed) {
+			for (const listener of this.credentialListeners.get(id) ?? []) listener();
+		}
+	}
 
 	constructor(
 		private readonly localKeypair: LocalKeypair,
@@ -117,6 +138,7 @@ export class KeyManager {
 			}
 		}
 		this.psks = next;
+		this.notifyCredentialsChanged(changed);
 		return [...changed];
 	}
 
@@ -128,7 +150,11 @@ export class KeyManager {
 		const previous = this.peers;
 		const next = await this.buildPeers(newKeyring, previous);
 		this.peers = next;
-		return [...previous.keys()].filter((siteId) => previous.get(siteId) !== next.get(siteId));
+		const changed = [...previous.keys()].filter(
+			(siteId) => previous.get(siteId) !== next.get(siteId),
+		);
+		this.notifyCredentialsChanged(changed);
+		return changed;
 	}
 
 	private async buildPeers(

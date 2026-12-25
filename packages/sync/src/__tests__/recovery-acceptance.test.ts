@@ -1,6 +1,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { createChangeLogEntry, getChangeLogHlcFloor, insertRow } from "@bound/core";
+import {
+	createChangeLogEntry,
+	getChangeLogHlcFloor,
+	insertRow,
+	raiseChangeLogHlcFloor,
+} from "@bound/core";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { createRecoveryAcceptance } from "../recovery-acceptance.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
@@ -29,7 +34,7 @@ function attempt(
 	snapshot = proof(db),
 	options?: { ttlMs?: number; signal?: AbortSignal },
 ) {
-	const local = createRecoveryAcceptance(db);
+	const local = createRecoveryAcceptance(db, PEER);
 	const attemptId = local.issue(snapshot, options);
 	const ack = {
 		...snapshot.history.gap!,
@@ -123,7 +128,7 @@ test("an expired, cancelled or restarted attempt cannot clear the gap", async ()
 		db.close();
 	}
 	using reopened = new Database(filename, { readwrite: true });
-	expect(createRecoveryAcceptance(reopened).accept(oldAck)).toBe("stale-attempt");
+	expect(createRecoveryAcceptance(reopened, PEER).accept(oldAck)).toBe("stale-attempt");
 	expectPending(reopened);
 });
 
@@ -255,4 +260,30 @@ test("the acceptance transaction cannot run under another writer's uncommitted o
 	}
 	expectPending(db);
 	expect(local.accept(ack)).toBe("stale-attempt");
+});
+
+test("a malformed HLC cannot become a durable recovery floor", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open("invalid-floor");
+	gap(db);
+	for (const invalid of [
+		"not-an-hlc",
+		"zzzz_0001_hub",
+		"2099-01-01T00:00:00.000Z_gggg_hub",
+		"2099-01-01T00:00:00.000Z_0001_",
+	]) {
+		expect(() => db.transaction(() => raiseChangeLogHlcFloor(db, invalid)).immediate()).toThrow(
+			"Invalid recovery HLC floor",
+		);
+		expect(getChangeLogHlcFloor(db)).toBe(THROUGH);
+	}
+});
+
+test("a locally constructed proof for a different peer cannot issue a receipt", () => {
+	using wal = recoveryWalFixture();
+	using db = wal.open("wrong-peer-proof");
+	gap(db);
+	const acceptor = createRecoveryAcceptance(db, "other");
+	expect(() => acceptor.issue(proof(db))).toThrow("authenticated peer");
+	expectPending(db);
 });

@@ -231,39 +231,40 @@ const loginCommand = buildLoginCommand(async (ctx, loginArgs) => {
 	}
 });
 
-const startCommand = buildCommand({
-	docs: { brief: "Start the Bound orchestrator" },
-	parameters: {
-		flags: {
-			configDir: configDirFlag,
-			reseed: booleanFlag("Back up and replace the local DB from a full hub snapshot"),
-			reseedWithoutBackup: booleanFlag("With --reseed: continue even if its backup fails"),
+const buildStartCommand = (enableRecoveryVerifier: boolean) =>
+	buildCommand({
+		docs: { brief: "Start the Bound orchestrator" },
+		parameters: {
+			flags: {
+				configDir: configDirFlag,
+				reseed: booleanFlag("Back up and replace the local DB from a full hub snapshot"),
+				reseedWithoutBackup: booleanFlag("With --reseed: continue even if its backup fails"),
+			},
 		},
-	},
-	async func(
-		this: CliContext,
-		flags: { configDir: string; reseed: boolean; reseedWithoutBackup: boolean },
-	) {
-		// Lazy import: keeps `bound init` off the start-subtree load path, which
-		// avoids materializing the pino logger (sonic-boom) before we need it.
-		const [{ runStart }, { createLogger }] = await Promise.all([
-			import("./commands/start/index.js"),
-			import("@bound/shared"),
-		]);
+		async func(
+			this: CliContext,
+			flags: { configDir: string; reseed: boolean; reseedWithoutBackup: boolean },
+		) {
+			// Lazy import: keeps `bound init` off the start-subtree load path, which
+			// avoids materializing the pino logger (sonic-boom) before we need it.
+			const [{ runStart }, { createLogger }] = await Promise.all([
+				import("./commands/start/index.js"),
+				import("@bound/shared"),
+			]);
 
-		try {
-			exitWith(this, await runStart(flags));
-		} catch (error) {
-			// createLogger is idempotent; bootstrap may or may not have already
-			// materialized the pino root, either way we reuse it here.
-			createLogger("@bound/cli", "bound").error("Start failed", {
-				error: errorMessage(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			exitWith(this, 1);
-		}
-	},
-});
+			try {
+				exitWith(this, await runStart(flags, undefined, enableRecoveryVerifier));
+			} catch (error) {
+				// createLogger is idempotent; bootstrap may or may not have already
+				// materialized the pino root, either way we reuse it here.
+				createLogger("@bound/cli", "bound").error("Start failed", {
+					error: errorMessage(error),
+					stack: error instanceof Error ? error.stack : undefined,
+				});
+				exitWith(this, 1);
+			}
+		},
+	});
 
 /** Parsed `bound supervise`: the config dir, resolved to an absolute path. */
 export interface SuperviseArgs {
@@ -593,20 +594,21 @@ const APP_CONFIG = {
 	localization: cliText("bound"),
 } as const;
 
-const app = buildApplication<CliContext>(
-	buildRouteMap({
-		routes: {
-			init: initCommand,
-			login: loginCommand,
-			start: startCommand,
-			supervise: superviseCommand,
-			service: serviceRoutes,
-			doctor: doctorCommand,
-		},
-		docs: { brief: "Bound agent system CLI" },
-	}),
-	APP_CONFIG,
-);
+const buildBoundApp = (enableRecoveryVerifier: boolean) =>
+	buildApplication<CliContext>(
+		buildRouteMap({
+			routes: {
+				init: initCommand,
+				login: loginCommand,
+				start: buildStartCommand(enableRecoveryVerifier),
+				supervise: superviseCommand,
+				service: serviceRoutes,
+				doctor: doctorCommand,
+			},
+			docs: { brief: "Bound agent system CLI" },
+		}),
+		APP_CONFIG,
+	);
 
 /**
  * Parses `bound login ...` argv (command word included) with the real login
@@ -747,7 +749,11 @@ export async function parseServiceArgs(args: string[]): Promise<ServiceCommandAr
  * `process.exit`. The bare / `--help` / `-h` overview is the curated text
  * above; `bound <command> --help` is generated from the command definition.
  */
-export async function main(args: string[], io: CliIO = defaultCliIO()): Promise<number> {
+export async function main(
+	args: string[],
+	io: CliIO = defaultCliIO(),
+	enableRecoveryVerifier = false,
+): Promise<number> {
 	const command = args[0];
 	if (command === "--version" || command === "-V") {
 		await loadBuildInfo();
@@ -758,5 +764,5 @@ export async function main(args: string[], io: CliIO = defaultCliIO()): Promise<
 		io.log(ROOT_HELP);
 		return 0;
 	}
-	return runCliApp(app, args, io);
+	return runCliApp(buildBoundApp(enableRecoveryVerifier), args, io);
 }

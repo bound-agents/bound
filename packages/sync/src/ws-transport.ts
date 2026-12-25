@@ -72,6 +72,13 @@ import {
 import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
 import { getRecoveryObligation } from "./recovery-obligation.js";
 import {
+	createRecoverySession,
+	type RecoveryProofReply,
+	type RecoveryProofRequest,
+	validateRecoveryClaim,
+} from "./recovery-session.js";
+import type { verifyRecoveryState } from "./recovery-verification.js";
+import {
 	applyColumnChunk as applyColumnChunkFn,
 	applySnapshotRows,
 	applySnapshotRowsWithCounts,
@@ -184,6 +191,8 @@ export interface WsTransportConfig {
 	eventBus: TypedEventEmitter;
 	logger?: Logger;
 	isHub?: boolean;
+	/** Injected by the daemon launcher, which has the subprocess entry point. */
+	verifyRecovery?: typeof verifyRecoveryState;
 	/** First backoff delay after a refused spool send (#456). Default 200ms. */
 	spoolBackoffInitialMs?: number;
 	/** Cap on the doubling spool backoff delay (#456). Default 5s. */
@@ -315,6 +324,7 @@ interface PeerConnection {
 	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
 	credentials: CredentialsCatchUpState;
 	reportedRecoveryGap?: boolean;
+	recoverySession?: ReturnType<typeof createRecoverySession>;
 }
 
 interface CredentialsCatchUpState {
@@ -768,6 +778,57 @@ export class WsTransport {
 	// Capability is learned from an authenticated handshake, never a replicated host row.
 	// Keep it across an ordinary disconnect, but fail closed on process restart.
 	private recoveryPeers = new Map<string, () => boolean>();
+	private recoveryWork = new Set<Promise<void>>();
+
+	/** Call after stop() to reap verification children before releasing the database. */
+	async waitForRecoveryIdle(): Promise<void> {
+		await Promise.all(this.recoveryWork);
+	}
+
+	handleRecoveryProof(
+		peerSiteId: string,
+		request: RecoveryProofRequest,
+		watchCredentials: (abort: () => void) => () => void,
+	): void {
+		const verify = this.config.verifyRecovery;
+		const peer = this.peerConnections.get(peerSiteId);
+		const credentials = this.recoveryPeers.get(peerSiteId);
+		if (!this.running || !this.config.isHub || !verify || !peer || !credentials?.()) return;
+		const send = (reply: RecoveryProofReply) =>
+			peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_PROOF, reply, peer.symmetricKey));
+		if (request.peerSiteId !== peerSiteId) {
+			send({ kind: "result", status: "wrong-peer" });
+			return;
+		}
+		if (request.kind === "accept") {
+			if (peer.recoverySession) peer.recoverySession.accept(request);
+			else send({ kind: "result", status: "stale-attempt" });
+			return;
+		}
+		// Duplicates on this connection cannot replace a worker or an issued receipt.
+		if (peer.recoverySession) return;
+		const status = validateRecoveryClaim(this.config.db, request);
+		if (status) {
+			send({ kind: "result", status });
+			return;
+		}
+		peer.recoverySession = createRecoverySession({
+			db: this.config.db,
+			peerSiteId,
+			verify,
+			send,
+			isCurrent: () =>
+				this.running && this.peerConnections.get(peerSiteId) === peer && credentials(),
+			onCredentialsChanged: watchCredentials,
+			resume: () => {
+				this.changelogResendNeeded.add(peerSiteId);
+				this.drainChangelog(peerSiteId);
+			},
+		});
+		const pending = peer.recoverySession.verify(request);
+		this.recoveryWork.add(pending);
+		void pending.finally(() => this.recoveryWork.delete(pending));
+	}
 
 	recordRecoveryCapability(peerSiteId: string, credentialsStillCurrent: () => boolean): void {
 		if (this.config.isHub && this.hasPeer(peerSiteId)) {
@@ -810,6 +871,7 @@ export class WsTransport {
 		if (!replacesExistingPeer) recordActiveConnection("server", 1);
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
+			replacedPeer.recoverySession?.abort();
 			this.abandonConsistencyRequests(replacedPeer);
 			this.abandonRowPullRequests(replacedPeer);
 			this.clearIncompleteBackfillRetry(replacedPeer);
@@ -835,6 +897,7 @@ export class WsTransport {
 	 */
 	removePeer(peerSiteId: string): void {
 		const peer = this.peerConnections.get(peerSiteId);
+		peer?.recoverySession?.abort();
 		const removedPeer = this.peerConnections.delete(peerSiteId);
 		if (removedPeer) recordActiveConnection("server", -1);
 		// R-CS9: a disconnect resets credentials catch-up for this link.
@@ -1220,6 +1283,7 @@ export class WsTransport {
 		this.spoolRefusals.clear();
 		this.disarmIncompleteBackfillRetry();
 		for (const peer of this.peerConnections.values()) {
+			peer.recoverySession?.abort();
 			this.abandonRowPullRequests(peer);
 			this.abandonConsistencyRequests(peer);
 		}

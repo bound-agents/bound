@@ -35,6 +35,7 @@ export interface WsTransportHolder {
 	) => void;
 	removePeer: (siteId: string) => void;
 	recordRecoveryCapability: WsTransport["recordRecoveryCapability"];
+	handleRecoveryProof: WsTransport["handleRecoveryProof"];
 	handleChangelogPush: (siteId: string, payload: Record<string, unknown>) => void;
 	handleChangelogAck: (siteId: string, payload: Record<string, unknown>) => void;
 	drainChangelog: (siteId: string) => void;
@@ -77,6 +78,7 @@ const REQUIRED_HOLDER_METHODS: ReadonlyArray<keyof WsTransportHolder> = [
 	"addPeer",
 	"removePeer",
 	"recordRecoveryCapability",
+	"handleRecoveryProof",
 	"handleChangelogPush",
 	"handleChangelogAck",
 	"drainChangelog",

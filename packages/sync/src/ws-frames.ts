@@ -3,6 +3,7 @@
 import type { Result } from "@bound/shared";
 import { decryptBody, encryptBody } from "./encryption.js";
 import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
+import type { RecoveryProofReply, RecoveryProofRequest } from "./recovery-session.js";
 
 export enum WsMessageType {
 	CHANGELOG_PUSH = 0x01,
@@ -31,6 +32,7 @@ export enum WsMessageType {
 	SPOOL_TRANSFER_ACK = 0x41,
 	/** Symmetric vault key ring exchange (R-CS9/R-CS10); post-handshake encrypted sessions only. */
 	VAULT_KEY_SYNC = 0x50,
+	RECOVERY_PROOF = 0x51,
 	ERROR = 0xff,
 }
 
@@ -318,6 +320,7 @@ export type ErrorPayload = {
 
 export type WsFrame =
 	| { type: WsMessageType.HANDSHAKE_FINISH; payload: { capability: typeof RECOVERY_CAPABILITY } }
+	| { type: WsMessageType.RECOVERY_PROOF; payload: RecoveryProofRequest | RecoveryProofReply }
 	| {
 			type: WsMessageType.CHANGELOG_PUSH;
 			payload: ChangelogPushPayload;
@@ -451,6 +454,8 @@ export function decodeFrame(
 	}
 
 	const typeByte = frame[0];
+	if (typeByte === WsMessageType.RECOVERY_PROOF && frame.length > 2048)
+		return { ok: false, error: "invalid_payload" };
 
 	if (!Object.values(WsMessageType).includes(typeByte)) {
 		return { ok: false, error: "unknown_type" };
@@ -498,6 +503,25 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 	switch (type) {
 		case WsMessageType.HANDSHAKE_FINISH:
 			return p.capability === RECOVERY_CAPABILITY;
+		case WsMessageType.RECOVERY_PROOF: {
+			const validAttemptId = typeof p.attemptId === "string" && /^[0-9a-f-]{36}$/.test(p.attemptId);
+			if (p.kind === "receipt") return validAttemptId;
+			if (p.kind === "result") return typeof p.status === "string" && p.status.length <= 40;
+			return (
+				(p.kind === "verify" || (p.kind === "accept" && validAttemptId)) &&
+				typeof p.peerSiteId === "string" &&
+				p.peerSiteId.length > 0 &&
+				p.peerSiteId.length <= 128 &&
+				typeof p.first_missed_hlc === "string" &&
+				p.first_missed_hlc.length <= 256 &&
+				typeof p.pruned_through_hlc === "string" &&
+				p.pruned_through_hlc.length <= 256 &&
+				typeof p.digestVersion === "string" &&
+				p.digestVersion.length <= 32 &&
+				typeof p.digest === "string" &&
+				p.digest.length <= 128
+			);
+		}
 		case WsMessageType.CHANGELOG_PUSH:
 			// Required: entries array
 			return Array.isArray(p.entries);

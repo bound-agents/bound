@@ -4,6 +4,7 @@ import {
 	generateHlc,
 	HLC_ZERO,
 	mergeHlc,
+	parseHlc,
 	type SyncedTableName,
 	type SyncedTableRowMap,
 	TABLE_REDUCER_MAP,
@@ -113,6 +114,17 @@ export function getChangeLogHlcFloor(db: Database): string | null {
 /** Call in the same transaction that creates or widens a pruned gap. Never lower it. */
 export function raiseChangeLogHlcFloor(db: Database, through: string): void {
 	if (!db.inTransaction) throw new Error("Recovery HLC floor requires a write transaction");
+	const [timestamp, counter, siteId] = parseHlc(through);
+	const millis = Date.parse(timestamp);
+	if (
+		!Number.isFinite(millis) ||
+		new Date(millis).toISOString() !== timestamp ||
+		!/^\d{4}-/.test(timestamp) ||
+		!/^[0-9a-f]{4,}$/.test(counter) ||
+		!siteId ||
+		`${timestamp}_${counter}_${siteId}` !== through
+	)
+		throw new Error("Invalid recovery HLC floor");
 	db.run(
 		`INSERT INTO host_meta (key, value) VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = max(host_meta.value, excluded.value)`,

@@ -130,6 +130,8 @@ export interface StartNodeOptions {
 	installSignalHandlers?: boolean;
 	/** BMS MCP executor factory override for in-process boot tests. */
 	createBmsMcpExecutor?: BmsMcpHostOptions["createExecutor"];
+	/** Enable only when the owning executable dispatches the recovery worker. */
+	enableRecoveryVerifier?: boolean;
 }
 
 /**
@@ -1032,6 +1034,7 @@ async function bootNode(
 		initSync(appContext, keypair, keyManager, args.reseed, {
 			vaultKeyRing,
 			onVaultKeyConflict: createVaultKeyConflictHandler(appContext),
+			enableRecoveryVerifier: options.enableRecoveryVerifier,
 		}),
 	);
 	wsClient = syncResult.wsClient;
@@ -1041,6 +1044,7 @@ async function bootNode(
 	if (wsTransport) {
 		stack.defer(async () => {
 			wsTransport.stop();
+			await wsTransport.waitForRecoveryIdle();
 			const { setChangelogEventBus, setDurableWorkEventBus } = await import("@bound/core");
 			setChangelogEventBus(null);
 			setDurableWorkEventBus(null);
@@ -1250,10 +1254,11 @@ Press Ctrl+C to stop.
 export async function runStart(
 	args: StartArgs,
 	signals: ShutdownSignals = installShutdownSignals(),
+	enableRecoveryVerifier = false,
 ): Promise<number> {
 	const stopWatchdog = startEventLoopWatchdog(createLogger("@bound/cli", "event-loop"));
 	try {
-		const handle = await startNode(args, { installSignalHandlers: true });
+		const handle = await startNode(args, { installSignalHandlers: true, enableRecoveryVerifier });
 		return await signals.attach(
 			() => handle.stop(),
 			(message) => handle.appContext.logger.info(message),

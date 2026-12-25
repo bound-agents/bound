@@ -33,6 +33,7 @@ function makeSpyTransport() {
 		addPeer: record("addPeer"),
 		removePeer: record("removePeer"),
 		recordRecoveryCapability: record("recordRecoveryCapability"),
+		handleRecoveryProof: record("handleRecoveryProof"),
 		handleChangelogPush: record("handleChangelogPush"),
 		handleChangelogAck: record("handleChangelogAck"),
 		drainChangelog: record("drainChangelog"),

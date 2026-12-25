@@ -6,8 +6,9 @@ import { getRecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js
 import { DIGEST_VERSION, type RecoveryVerification } from "./recovery-state.js";
 
 type VerifiedGap = NonNullable<RecoveryVerification["history"]["gap"]>;
-type RecoveryReceipt = VerifiedGap & { attemptId: string; digestVersion: string; digest: string };
-type Acceptance =
+export type RecoveryClaim = VerifiedGap & { digestVersion: string; digest: string };
+export type RecoveryReceipt = RecoveryClaim & { attemptId: string };
+export type Acceptance =
 	| "accepted"
 	| "stale-attempt"
 	| "missing-obligation"
@@ -18,13 +19,10 @@ type Acceptance =
 
 const RECEIPT_TTL_MS = 30_000;
 
-/**
- * Unwired: allocate one acceptor per authenticated session, and discard it or
- * abort its signal on replacement, removal, shutdown or any recovery failure.
- * Only issue from the local verifier, never from a peer-supplied proof. The peer
- * echoes the ID and exact gap with its independently verified matching digest.
- */
-export function createRecoveryAcceptance(db: Database) {
+const supportedDigest = new RegExp(`^${DIGEST_VERSION}:[0-9a-f]{64}$`);
+
+/** One acceptor per authenticated peer session. Issue only from the local verifier. */
+export function createRecoveryAcceptance(db: Database, authenticatedPeer: string) {
 	let pending:
 		| {
 				receipt: RecoveryReceipt;
@@ -39,7 +37,9 @@ export function createRecoveryAcceptance(db: Database) {
 			pending = undefined;
 			const { gap } = proof.history;
 			const ttl = options?.ttlMs ?? RECEIPT_TTL_MS;
-			if (!gap || !/^recovery-v2:[0-9a-f]{64}$/.test(proof.digest))
+			if (gap?.peerSiteId !== authenticatedPeer)
+				throw new Error("Recovery proof does not name the authenticated peer");
+			if (!supportedDigest.test(proof.digest))
 				throw new Error("Recovery receipt requires a local gap proof with a supported digest");
 			if (!Number.isSafeInteger(ttl) || ttl <= 0 || ttl > RECEIPT_TTL_MS)
 				throw new Error("Invalid recovery receipt lifetime");
@@ -57,7 +57,7 @@ export function createRecoveryAcceptance(db: Database) {
 			if (
 				!attempt ||
 				attempt.receipt.attemptId !== ack.attemptId ||
-				attempt.receipt.peerSiteId !== ack.peerSiteId
+				ack.peerSiteId !== authenticatedPeer
 			)
 				return "stale-attempt";
 			// Consume before touching SQLite, including on a mismatch or rollback.
