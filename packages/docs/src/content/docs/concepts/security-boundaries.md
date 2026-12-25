@@ -75,6 +75,31 @@ snapshots, and diagnostic output.
   secrets and unexpired access tokens locally. Any host can rotate the sealing key or prune
   retired keys with [`boundctl credential`](/bound/operations/cli/#manage-credentials); pruning
   removes retired key bytes across peers once no live credential references them.
+- **Data directory access on Windows.** NTFS ignores file modes, so when `bound init` or
+  `bound start` creates the data directory, it builds it under a temporary name next to it
+  (`<data dir>.bound-new-…`), limits access to you, SYSTEM, Administrators, and the
+  `NT SERVICE\Bound` service account, and only then moves it into place. If limiting access
+  fails or takes too long, Bound logs a warning and continues. Until the limit takes effect,
+  other local accounts can create, hard-link or move files into the new directory, so Bound
+  confirms it is still empty first. If it holds anything at all, or Bound can't list it,
+  `bound init` and `bound start` stop with an error that names the entries and the temporary
+  directory. Bound doesn't open, trust or delete them, and keeps refusing to start while the
+  temporary directory exists; find out who created its contents, remove it with the command the
+  error shows, and start again. Bound never looks behind a link or junction there, and the command
+  it prints never recurses through one: for a link or junction it removes only the link, for a
+  file only the file, and for a directory it uses `rmdir /s /q` or `[IO.Directory]::Delete`,
+  never `Remove-Item -Recurse`. When the path can't be named safely in a one-line command, the
+  error names the entry and asks you to inspect and remove it by hand. A start that finds another
+  start still building the directory waits for it, then stops with the same error. Startup waits
+  at most 30 seconds for these steps.
+  Bound never changes the permissions of an existing
+  data directory, including one reached through a link or junction, because that could lock out
+  a service account or another operator. Instead, it logs a warning when another account owns the
+  directory, can read or write it, or can delete or rename it through its parent folder. The
+  warning includes `icacls` commands for Command Prompt and PowerShell that limit the directory.
+  When Bound can't read the permissions, the warning says their state is unknown. A daemon that
+  runs as any account other than you or the Bound service needs its own grant, for example
+  `icacls "<data dir>" /grant "<account>:(OI)(CI)M"`.
 - **Webhook secrets.** Webhook HMAC secrets are stored as sealed credentials. A secret created or
   rotated with `boundctl webhook` is held in plaintext until the running daemon seals it, at
   startup and then once a minute.

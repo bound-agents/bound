@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { BOUND_NAMESPACE, DEFAULT_CRYPTO_SUITE, deterministicUUID } from "@bound/shared";
 import { generateLocalPsk, LOCAL_PSK_FILE } from "@bound/sync";
+import { initDataDirAccess } from "../lib/data-dir-acl";
 import { resolveDataDir } from "../lib/db";
 import { PSK_ENABLE_HINT } from "./sync-status";
 
@@ -61,6 +62,8 @@ export async function runInit(args: InitArgs): Promise<void> {
 
 	// Create config directory
 	mkdirSync(configDir, { recursive: true });
+	// Windows: create the data dir owner-only and warn if others can reach it (#872).
+	await initDataDirAccess(resolveDataDir(configDir));
 
 	const operatorName = args.name || process.env.USER || "operator";
 	// Default preset: Ollama, reached through the OpenAI-compatible driver. Ollama serves an

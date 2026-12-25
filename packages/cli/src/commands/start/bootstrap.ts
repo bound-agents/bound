@@ -13,7 +13,6 @@ import {
 	fsyncSync,
 	linkSync,
 	lstatSync,
-	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readFileSync,
@@ -57,6 +56,7 @@ import {
 	loadBuildInfo,
 } from "@bound/shared";
 import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
+import { prepareDataDir } from "../../lib/data-dir-acl";
 import { resolveDataDir } from "../../lib/db";
 import { isPidAlive } from "../../lib/pid.js";
 import { timeStep, timeStepAsync } from "./phase-timing.js";
@@ -155,6 +155,8 @@ export interface BootstrapOptions {
 	 * listeners across repeated boots.
 	 */
 	installSignalHandlers?: boolean;
+	/** Aborted when the node stops; ends the background data-dir access check (#872). */
+	signal?: AbortSignal;
 }
 
 async function unlinkReseedFile(path: string): Promise<void> {
@@ -326,8 +328,13 @@ export async function initBootstrap(
 		buildTime: BUILD_TIME,
 	});
 
-	// Check PID ownership before touching the database files.
-	mkdirSync(dataDir, { recursive: true });
+	// Check PID ownership before touching the database files. On Windows a new
+	// data dir is restricted before anything is written to it; the access check
+	// then runs in the background (#872).
+	await prepareDataDir(dataDir, {
+		warn: (message) => bootstrapLogger.warn(message),
+		...(options.signal && { signal: options.signal }),
+	});
 
 	// PID lockfile: prevent multiple bound processes from sharing the same data dir.
 	// Two processes on the same DB + Discord bot token causes duplicate messages.

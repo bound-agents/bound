@@ -222,12 +222,14 @@ async function bootNode(
 			: undefined;
 
 	// Phase 1: Bootstrap (config, DB, keypair, users, host, crash recovery)
+	const dataDirCheck = new AbortController();
 	let bootstrap: Awaited<ReturnType<typeof initBootstrap>>;
 	try {
 		bootstrap = await timePhase(createLogger("@bound/cli", "start"), "bootstrap", () =>
-			initBootstrap(args, { installSignalHandlers }),
+			initBootstrap(args, { installSignalHandlers, signal: dataDirCheck.signal }),
 		);
 	} catch (error) {
+		dataDirCheck.abort();
 		stopDelay?.();
 		await shutdownTelemetry();
 		throw error;
@@ -257,6 +259,8 @@ async function bootNode(
 	// the DB closes.
 	stack.defer(() => shutdownTelemetry());
 	if (stopDelay) stack.defer(stopDelay);
+	// Runs before telemetry and the DB close: a slow data-dir check stops and stays silent.
+	stack.defer(() => dataDirCheck.abort());
 
 	// Now that bootstrap has derived the site ID from the host keypair, stamp it
 	// onto every subsequently-traced span (issue #152). initTelemetry ran at Phase 0
