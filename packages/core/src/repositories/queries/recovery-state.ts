@@ -5,6 +5,7 @@ import { getPkColumn, validateColumnName } from "../../change-log";
 import { getAll, getAllExactIntegers, queryBuilder } from "../../query-builder";
 
 export const RECOVERY_PAGE_LIMIT = 32;
+export const RECOVERY_PAGE_BYTES = 4 * 1024 * 1024;
 
 export class RecoverySchemaMismatch extends Error {
 	constructor(table: SyncedTableName) {
@@ -34,21 +35,46 @@ export function prepareRecoveryTable(db: Database, table: SyncedTableName) {
 	return { pk, columns };
 }
 
-/** Bound visits as well as results; filter unsyncable rows after the indexed seek. */
+/** A page is bounded by row count and projected bytes; a large row travels alone. */
 export function readRecoveryRowPage(
 	db: Database,
 	table: SyncedTableName,
 	columns: readonly string[],
 	after: string | undefined,
 	limit: number,
-): Array<Record<string, unknown>> {
+	byteBudget = RECOVERY_PAGE_BYTES,
+): { rows: Array<Record<string, unknown>>; complete: boolean; oversized: boolean } {
 	validateRecoveryPageLimit(limit);
-	const { pk, projection, source } = recoveryProjection(table, columns);
-	const range = recoveryRange(pk, after);
-	const page = sql<
-		Record<string, unknown>
-	>`SELECT ${projection} FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
-	return getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) });
+	if (!Number.isSafeInteger(byteBudget) || byteBudget < 1 || byteBudget > RECOVERY_PAGE_BYTES) {
+		throw new Error("Invalid recovery transfer page byte budget");
+	}
+	return db.transaction(() => {
+		const { key, pk, source, range, candidateCount, take } = recoveryPagePrefix(
+			db,
+			table,
+			columns,
+			after,
+			limit,
+			byteBudget,
+		);
+		const oversized = take === 0 && candidateCount > 0;
+		const count = oversized ? 1 : take;
+		const complete = count === candidateCount && count < limit;
+		if (!count) return { rows: [], complete, oversized };
+		const projection = sql.join(
+			columns.map((column) => {
+				const ref = sql.ref(column);
+				return sql`${recoveryField(table, column, key)} AS ${ref}`;
+			}),
+		);
+		const page = sql<Record<string, unknown>>`SELECT ${projection} FROM ${source}${range}
+			ORDER BY ${pk} ASC LIMIT ${count}`;
+		return {
+			rows: getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) }),
+			complete,
+			oversized,
+		};
+	})();
 }
 
 /**
@@ -63,11 +89,119 @@ export function readRecoveryVerificationPage(
 	after: string | undefined,
 	limit: number,
 	byteBudget: number,
-): { rows: Array<Record<string, unknown>>; complete: boolean } {
+): { rows: Array<Record<string, unknown>>; complete: boolean; oversizedKey?: string } {
 	validateRecoveryPageLimit(limit);
 	if (!db.inTransaction) throw new Error("Recovery verification requires a read transaction");
+	const { key, pk, source, range, candidateCount, take } = recoveryPagePrefix(
+		db,
+		table,
+		columns,
+		after,
+		limit,
+		byteBudget,
+	);
+	const complete = take === candidateCount && take < limit;
+	if (take === 0) {
+		if (!candidateCount) return { rows: [], complete: true };
+		const seek = sql<{
+			v0: unknown;
+		}>`SELECT CASE WHEN typeof(${pk}) = 'text' THEN CAST(${pk} AS BLOB) END AS v0
+			FROM ${source}${range} ORDER BY ${pk} ASC LIMIT 1`;
+		const candidate = getAll(db, { compile: () => seek.compile(queryBuilder) })[0];
+		if (!(candidate?.v0 instanceof Uint8Array))
+			throw new Error("Invalid recovery verification key");
+		const oversizedKey = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+			candidate.v0,
+		);
+		return { rows: [], oversizedKey, complete: candidateCount === 1 && candidateCount < limit };
+	}
+	// Recovery column names cannot contain digits. Keep projection aliases separate
+	// from base names so SQLite never sorts the CASE/CAST result instead of the PK.
+	const aliases = columns.map((_, index) => `v${index}`);
+	const projection = sql.join(
+		columns.map((column, index) => {
+			const value = recoveryField(table, column, key);
+			// Pass TEXT through as raw UTF-8; tag unsupported BLOB rather than
+			// confusing it with TEXT or materializing its body.
+			return sql`CASE typeof(${value}) WHEN 'text' THEN CAST(${value} AS BLOB)
+			WHEN 'blob' THEN 'unsupported blob' ELSE ${value} END AS ${sql.id(aliases[index])}`;
+		}),
+	);
+	const page = sql<Record<string, unknown>>`SELECT ${projection}
+		FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${take}`;
+	const values = getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) });
+	const rows = values.map((row) =>
+		Object.fromEntries(columns.map((column, index) => [column, row[aliases[index]]])),
+	);
+	return { rows, complete };
+}
+
+export function readRecoveryVerificationCell(
+	db: Database,
+	table: SyncedTableName,
+	key: string,
+	column: string,
+): { type: string; value: unknown } {
+	if (!db.inTransaction) throw new Error("Recovery verification requires a read transaction");
+	validateColumnName(column);
+	const { pk, source } = recoveryProjection(table, [column]);
+	const ref = sql.ref(column);
+	const cell = sql<{ type: string; value: unknown }>`SELECT typeof(${ref}) AS type,
+		CASE typeof(${ref}) WHEN 'text' THEN octet_length(${ref}) WHEN 'blob' THEN NULL ELSE ${ref} END AS value
+		FROM ${source} WHERE ${pk} = ${key}`;
+	const row = getAllExactIntegers(db, { compile: () => cell.compile(queryBuilder) })[0];
+	if (!row) throw new Error("Recovery verification row not found");
+	return row;
+}
+
+export function readRecoveryVerificationRange(
+	db: Database,
+	table: SyncedTableName,
+	key: string,
+	column: string,
+	offset: number,
+	length: number,
+): Uint8Array {
+	if (!db.inTransaction) throw new Error("Recovery verification requires a read transaction");
+	validateColumnName(column);
+	if (
+		!Number.isSafeInteger(offset) ||
+		offset < 0 ||
+		!Number.isSafeInteger(length) ||
+		length < 1 ||
+		length > RECOVERY_PAGE_BYTES
+	) {
+		throw new Error("Invalid recovery verification range");
+	}
+	const { pk, source } = recoveryProjection(table, [column]);
+	const ref = sql.ref(column);
+	const chunk = sql<{
+		bytes: Uint8Array;
+	}>`SELECT substr(CAST(${ref} AS BLOB), ${offset + 1}, ${length}) AS bytes
+		FROM ${source} WHERE ${pk} = ${key}`;
+	const row = getAll(db, { compile: () => chunk.compile(queryBuilder) })[0];
+	if (row?.bytes.byteLength !== length) throw new Error("Incomplete recovery verification range");
+	return row.bytes;
+}
+
+function recoveryField(table: SyncedTableName, column: string, key: string) {
+	validateColumnName(column);
+	const ref = sql.ref(column);
+	return table === "messages" && column !== "role" && column !== key
+		? sql`CASE WHEN role = 'system' THEN NULL ELSE ${ref} END`
+		: ref;
+}
+
+function recoveryPagePrefix(
+	db: Database,
+	table: SyncedTableName,
+	columns: readonly string[],
+	after: string | undefined,
+	limit: number,
+	byteBudget: number,
+) {
 	const key = recoveryPrimaryKey(table);
-	const pk = sql.ref(key);
+	const pk = sql.ref(`${table}.${key}`);
 	const source = sql.table(table);
 	const range = recoveryRange(pk, after);
 	const size = sql.join(
@@ -77,42 +211,22 @@ export function readRecoveryVerificationPage(
 		}),
 		sql` + `,
 	);
-	// Legacy system rows still consume a keyset position, but their body is never read.
+	// Legacy system rows consume a keyset position, but their body is never read.
 	const bytes =
 		table === "messages"
 			? sql`CASE WHEN role = 'system' THEN coalesce(octet_length(${pk}), 0) + octet_length(role) ELSE ${size} END`
 			: size;
-	const sizes = sql<{
-		bytes: number;
-	}>`SELECT ${bytes} AS bytes FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
+	const sizes = sql<{ bytes: number }>`SELECT ${bytes} AS bytes
+		FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
 	const candidates = getAll(db, { compile: () => sizes.compile(queryBuilder) });
 	let take = 0;
 	let used = 0;
 	for (const candidate of candidates) {
-		if (used + candidate.bytes > byteBudget) {
-			if (take === 0)
-				throw new Error(`Recovery row exceeds verification page byte budget: ${table}`);
-			break;
-		}
+		if (used + candidate.bytes > byteBudget) break;
 		used += candidate.bytes;
 		take++;
 	}
-	if (take === 0) return { rows: [], complete: true };
-	const projection = sql.join(
-		columns.map((column) => {
-			const ref = sql.ref(column);
-			return table === "messages" && column !== "role" && column !== key
-				? sql`CASE WHEN role = 'system' THEN NULL ELSE ${ref} END AS ${ref}`
-				: ref;
-		}),
-	);
-	const page = sql<
-		Record<string, unknown>
-	>`SELECT ${projection} FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${take}`;
-	return {
-		rows: getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) }),
-		complete: take === candidates.length && take < limit,
-	};
+	return { key, pk, source, range, candidateCount: candidates.length, take };
 }
 
 function recoveryRange(pk: ReturnType<typeof sql.ref>, after: string | undefined) {

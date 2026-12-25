@@ -16,6 +16,12 @@ test("clusterinfo shows host-local outbound gaps even without registered hosts o
 		logger: { debug() {}, info() {}, warn() {}, error() {} },
 	});
 	expect(await tool.execute({})).toBe("No hosts registered.");
+	db.run(
+		"INSERT INTO sync_recovery_verification_failures VALUES ('unregistered', 'deadline-exceeded')",
+	);
+	expect(await tool.execute({})).toContain(
+		"unregistered: recovery verification blocked: deadline-exceeded",
+	);
 	const hlc = `${SINCE}_0000_hub`;
 	db.run("INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?)", [hlc, hlc]);
 	const result = await tool.execute({});

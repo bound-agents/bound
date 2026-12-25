@@ -1,5 +1,9 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { SyncedTableName } from "@bound/shared";
+import { CONSISTENCY_TABLES } from "../../../change-log";
+import { CANONICAL_RELATIONS } from "../../../memory-relations";
+import { applyMetricsSchema } from "../../../metrics-schema";
 import { applySchema } from "../../../schema";
 import {
 	clearSyncRecoveryPageConflicts,
@@ -23,6 +27,106 @@ beforeEach(() => {
 });
 afterEach(() => db.close());
 
+function recoveryPagePlans(run: () => void) {
+	const issued = new Set<string>();
+	const query = db.query.bind(db);
+	const prepare = db.prepare.bind(db);
+	db.query = ((statement: string) => {
+		issued.add(statement);
+		return query(statement);
+	}) as typeof db.query;
+	db.prepare = ((statement: string) => {
+		issued.add(statement);
+		return prepare(statement);
+	}) as typeof db.prepare;
+	try {
+		run();
+	} finally {
+		db.query = query;
+		db.prepare = prepare;
+	}
+	return [...issued].map((statement) => {
+		// The actual statements are bound and run above; values here represent
+		// their optional lower bound and LIMIT for EXPLAIN.
+		const params: SQLQueryBindings[] =
+			(statement.match(/\?/g) ?? []).length === 2 ? ["a", 1] : statement.includes("?") ? [1] : [];
+		using explain = prepare<{ detail: string }, SQLQueryBindings[]>(
+			`EXPLAIN QUERY PLAN ${statement}`,
+		);
+		return explain
+			.all(...params)
+			.map(({ detail }) => detail)
+			.join("; ");
+	});
+}
+
+function seedRecoveryPage(db: Database, table: SyncedTableName, pk: string) {
+	const required = db
+		.query<{ name: string; type: string }, [string]>(
+			`SELECT name, type FROM pragma_table_info(?) WHERE pk > 0 OR "notnull" = 1`,
+		)
+		.all(table);
+	const insert = db.prepare(
+		`INSERT INTO "${table}" (${required.map(({ name }) => `"${name}"`).join(", ")})
+		 VALUES (${required.map(() => "?").join(", ")})`,
+	);
+	for (const key of ["a", "b"]) {
+		insert.run(
+			...required.map(({ name, type }) => {
+				if (name === pk) return key;
+				if (name === "relation") return CANONICAL_RELATIONS[0];
+				return type === "TEXT" ? key : 1;
+			}),
+		);
+	}
+}
+
+for (const table of CONSISTENCY_TABLES) {
+	describe(`recovery page plans: ${table}`, () => {
+		it.each(["verify", "oversized key", "transfer"] as const)(
+			"uses the primary key for %s pages",
+			(mode) => {
+				applyMetricsSchema(db);
+				const { pk, columns } = prepareRecoveryTable(db, table);
+				seedRecoveryPage(db, table, pk);
+				const details = [undefined, "a"].map((after) =>
+					recoveryPagePlans(() => {
+						if (mode === "transfer") readRecoveryRowPage(db, table, columns, after, 1);
+						else
+							db.transaction(() => {
+								readRecoveryVerificationPage(
+									db,
+									table,
+									columns,
+									after,
+									1,
+									mode === "verify" ? 1024 : 1,
+								);
+							})();
+					}),
+				);
+				// Each reader must execute both its length probe and its payload/key read.
+				const index = db
+					.query<{ name: string }, [string]>(
+						`SELECT name FROM pragma_index_list(?) WHERE origin = 'pk'`,
+					)
+					.get(table)?.name;
+				expect(index).toBeDefined();
+				const first = expect.stringMatching(
+					new RegExp(`^SCAN ${table} USING (?:COVERING )?INDEX ${index}$`),
+				);
+				const next = expect.stringMatching(
+					new RegExp(`^SEARCH ${table} USING (?:COVERING )?INDEX ${index} \\(${pk}>\\?\\)$`),
+				);
+				expect(details).toEqual([
+					[first, first],
+					[next, next],
+				]);
+			},
+		);
+	});
+}
+
 describe("recovery state reads", () => {
 	it("uses the declared key, seeks strictly after it, and preserves exact integers", () => {
 		db.run("DROP TABLE cluster_config");
@@ -34,12 +138,12 @@ describe("recovery state reads", () => {
 		const { pk, columns } = prepareRecoveryTable(db, "cluster_config");
 		expect(pk).toBe("key");
 		expect(columns).toEqual(["deleted", "key", "modified_at", "value"]);
-		expect(readRecoveryRowPage(db, "cluster_config", columns, undefined, 1)).toEqual([
+		expect(readRecoveryRowPage(db, "cluster_config", columns, undefined, 1).rows).toEqual([
 			{ key: "a", value: 1n, modified_at: "v1", deleted: 0n },
 		]);
 		const tombstone = { key: "b", value: 9007199254740993n, modified_at: "v1", deleted: 1n };
-		expect(readRecoveryRowPage(db, "cluster_config", columns, "a", 1)).toEqual([tombstone]);
-		expect(readRecoveryRowPage(db, "cluster_config", columns, "b", 1)).toEqual([]);
+		expect(readRecoveryRowPage(db, "cluster_config", columns, "a", 1).rows).toEqual([tombstone]);
+		expect(readRecoveryRowPage(db, "cluster_config", columns, "b", 1).rows).toEqual([]);
 		expect(readRecoveryRow(db, "cluster_config", columns, "b")).toEqual(tombstone);
 		expect(readRecoveryRow(db, "cluster_config", columns, "missing")).toBeNull();
 	});
@@ -69,6 +173,24 @@ describe("recovery state reads", () => {
 		);
 	});
 
+	it("bounds transfer pages by projected bytes and carries an oversized row alone", () => {
+		db.run(`INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES
+			('a', '😀', 'v1', 0), ('b', 'éé', 'v1', 0),
+			('c', '12345678901234567890', 'v1', 1), ('d', 'z', 'v1', 0)`);
+		const { columns } = prepareRecoveryTable(db, "cluster_config");
+		const read = (after?: string) =>
+			readRecoveryRowPage(db, "cluster_config", columns, after, 32, 10);
+		expect(read()).toMatchObject({ rows: [{ key: "a" }], complete: false, oversized: false });
+		expect(read("a")).toMatchObject({ rows: [{ key: "b" }], complete: false, oversized: false });
+		expect(read("b")).toMatchObject({
+			rows: [{ key: "c", value: "12345678901234567890" }],
+			complete: false,
+			oversized: true,
+		});
+		expect(read("c")).toMatchObject({ rows: [{ key: "d" }], complete: true, oversized: false });
+		expect(db.inTransaction).toBe(false);
+	});
+
 	it("uses both byte and row limits before projecting payloads and resumes without skipping rows", () => {
 		db.exec(
 			"DROP TABLE cluster_config; CREATE TABLE cluster_config (key TEXT PRIMARY KEY, value TEXT, modified_at TEXT, deleted INTEGER)",
@@ -82,13 +204,23 @@ describe("recovery state reads", () => {
 		expect(() => read(undefined, 32, 10)).toThrow("requires a read transaction");
 		db.transaction(() => {
 			expect(read(undefined, 32, 10)).toEqual({
-				rows: [{ key: "", value: "😀", modified_at: "v1", deleted: 0n }],
+				rows: [
+					{
+						key: new Uint8Array(),
+						value: Buffer.from("😀"),
+						modified_at: Buffer.from("v1"),
+						deleted: 0n,
+					},
+				],
 				complete: false,
 			});
-			expect(read("", 1, 1024)).toMatchObject({ rows: [{ key: "b" }], complete: false });
-			expect(() => read("b", 32, 10)).toThrow("Recovery row exceeds verification page byte budget");
+			expect(read("", 1, 1024)).toMatchObject({
+				rows: [{ key: new Uint8Array([98]) }],
+				complete: false,
+			});
+			expect(read("b", 32, 10)).toEqual({ rows: [], oversizedKey: "c", complete: true });
 			expect(read("b", 32, 12)).toMatchObject({
-				rows: [{ key: "c", deleted: 1n }],
+				rows: [{ key: new Uint8Array([99]), deleted: 1n }],
 				complete: true,
 			});
 		})();
@@ -103,7 +235,13 @@ describe("recovery state reads", () => {
 				readRecoveryVerificationPage(db, "messages", columns, undefined, 32, 12),
 			)(),
 		).toMatchObject({
-			rows: [{ id: "key", role: "system", content: null }],
+			rows: [
+				{
+					id: new Uint8Array([107, 101, 121]),
+					role: new Uint8Array([115, 121, 115, 116, 101, 109]),
+					content: null,
+				},
+			],
 			complete: true,
 		});
 	});

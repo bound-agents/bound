@@ -628,7 +628,9 @@ that pair's handshake until both sides hold the same key.
 
 Run `boundctl sync-status` on the hub to see any pending sync recovery. The report names
 each affected peer, gives the time of its first missed write, and marks outbound replay
-as paused.
+as paused. `boundctl sync-status` and `clusterinfo` also show the peer and reason if a local
+verification attempt failed. These diagnostics do not include row contents. A successful check
+removes its diagnostic without resuming outbound replay.
 
 #### Resolve a blocked recovery merge
 

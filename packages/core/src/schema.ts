@@ -1329,6 +1329,17 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// One sanitized local verification failure per peer; never part of a recovery proof.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_verification_failures (
+			peer_site_id TEXT PRIMARY KEY,
+			reason TEXT NOT NULL CHECK (reason IN (
+				'deadline-exceeded', 'cancelled', 'schema-mismatch', 'invalid-row-image',
+				'unsupported-digest-version', 'read-failed'
+			))
+		) STRICT
+	`);
+
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):
 	// last_confirmed is the peer-acknowledged watermark, advanced ONLY on

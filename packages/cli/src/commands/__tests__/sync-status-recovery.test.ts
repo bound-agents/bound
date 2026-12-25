@@ -32,9 +32,13 @@ test.each([
 			if (legacy) {
 				db.run("DROP TABLE sync_recovery_conflicts");
 				db.run("DROP TABLE sync_recovery_obligations");
+				db.run("DROP TABLE sync_recovery_verification_failures");
 				db.run("INSERT INTO sync_state (peer_site_id, last_sent) VALUES ('spoke-site', ?)", [hlc]);
 			} else {
 				db.run("INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?)", [hlc, hlc]);
+				db.run(
+					"INSERT INTO sync_recovery_verification_failures VALUES ('spoke-site', 'deadline-exceeded'), ('other-peer', 'read-failed')",
+				);
 				db.run(
 					`INSERT INTO sync_recovery_conflicts VALUES
 					('spoke-site', 'files', 'file-id', 'secondary-unique-conflict', ?)`,
@@ -62,6 +66,10 @@ test.each([
 			expect(output).toContain(
 				`spoke (spoke-site): outbound replay paused (first missed write: ${SINCE})`,
 			);
+			expect(output).toContain(
+				"spoke (spoke-site): recovery verification blocked: deadline-exceeded",
+			);
+			expect(output).toContain("other-peer: recovery verification blocked: read-failed");
 			expect(output).toContain(
 				`files key "file-id": secondary-unique-conflict (first seen: ${SINCE})`,
 			);

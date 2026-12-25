@@ -169,6 +169,42 @@ function hasLocalTable(db: Database, name: string): boolean {
 	return getOne(db, { compile: () => table.compile(queryBuilder) }) !== null;
 }
 
+type RecoveryVerificationFailure =
+	| "deadline-exceeded"
+	| "cancelled"
+	| "schema-mismatch"
+	| "invalid-row-image"
+	| "unsupported-digest-version"
+	| "read-failed";
+
+/** Record only a fixed reason; no row keys, payloads or raw exceptions. */
+export function setSyncRecoveryVerificationFailure(
+	db: Database,
+	peer: string,
+	reason: RecoveryVerificationFailure | null,
+): void {
+	if (reason === null) {
+		db.run("DELETE FROM sync_recovery_verification_failures WHERE peer_site_id = ?", [peer]);
+	} else {
+		db.run(
+			`INSERT INTO sync_recovery_verification_failures (peer_site_id, reason) VALUES (?, ?)
+			ON CONFLICT (peer_site_id) DO UPDATE SET reason = excluded.reason WHERE reason <> excluded.reason`,
+			[peer, reason],
+		);
+	}
+}
+
+export function listSyncRecoveryVerificationFailures(db: Database) {
+	if (!hasLocalTable(db, "sync_recovery_verification_failures")) return [];
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("sync_recovery_verification_failures")
+			.selectAll()
+			.orderBy("peer_site_id"),
+	);
+}
+
 export function listSyncRecoveryConflictLines(db: Database): Map<string, string[]> {
 	if (!hasLocalTable(db, "sync_recovery_conflicts")) return new Map();
 	const rows = getAll(
