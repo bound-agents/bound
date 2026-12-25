@@ -18,6 +18,7 @@ import { mergeRecoveryPage, mergeRecoveryState } from "../recovery-merge.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { readRecoveryState, verifyRecoveryState } from "../recovery-state.js";
 import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
+import { recoveryWalFixture } from "./recovery-wal-fixture.js";
 
 const FROM_HUB = { role: "hub", siteId: "hub" } as const;
 const FROM_SPOKE = { role: "spoke", siteId: "spoke" } as const;
@@ -52,6 +53,10 @@ function putFile(db: Database, id: string, site: string, path: string, modifiedA
 	);
 }
 
+async function digest(db: Database) {
+	return (await verifyRecoveryState(db.filename)).digest;
+}
+
 function lastHlc(db: Database) {
 	const last = db
 		.query<{ hlc: string }, []>("SELECT hlc FROM change_log ORDER BY hlc DESC LIMIT 1")
@@ -69,8 +74,9 @@ async function pull(
 }
 
 test("two passes converge after pruning, preserve unsent writes, and honor tombstones before replacements", async () => {
-	using hub = database();
-	using peer = database();
+	using wal = recoveryWalFixture();
+	using hub = wal.open("hub");
+	using peer = wal.open("spoke");
 	for (const db of [hub, peer]) {
 		putFile(db, "z-old", "hub", "shared.txt");
 		putFile(db, "changed", "hub", "changed.txt");
@@ -89,7 +95,7 @@ test("two passes converge after pruning, preserve unsent writes, and honor tombs
 	const pending = lastHlc(peer);
 	await pull(hub, peer, FROM_HUB);
 	await pull(peer, hub, FROM_SPOKE);
-	expect(await verifyRecoveryState(hub)).toBe(await verifyRecoveryState(peer));
+	expect(await digest(hub)).toBe(await digest(peer));
 	expect(peer.query("SELECT deleted FROM files WHERE id = 'z-old'").get()).toEqual({ deleted: 1 });
 	expect(hub.query("SELECT content FROM files WHERE id = 'changed'").get()).toEqual({
 		content: "unsent modification",
@@ -110,8 +116,9 @@ test("two passes converge after pruning, preserve unsent writes, and honor tombs
 });
 
 test("a row that cannot apply rolls back its page, including provenance and outbox writes", async () => {
-	using source = database();
-	using receiver = database();
+	using wal = recoveryWalFixture();
+	using source = wal.open("source");
+	using receiver = wal.open("receiver");
 	putFile(source, "a", "spoke", "a.txt");
 	putFile(source, "b", "spoke", "b.txt");
 	receiver.exec(
@@ -133,18 +140,19 @@ test("a row that cannot apply rolls back its page, including provenance and outb
 			expect(receiver.query("SELECT row_id FROM snapshot_applied_rows").all()).toEqual([]);
 		}
 	}
-	expect(await verifyRecoveryState(receiver)).not.toBe(await verifyRecoveryState(source));
+	expect(await digest(receiver)).not.toBe(await digest(source));
 });
 
 test("equal-version tombstones win without fabricating new versions", async () => {
-	using hub = database();
-	using peer = database();
+	using wal = recoveryWalFixture();
+	using hub = wal.open("hub");
+	using peer = wal.open("spoke");
 	putFile(hub, "x", "hub", "x.txt");
 	putFile(peer, "x", "hub", "x.txt");
 	softDelete(peer, "files", "x", "spoke", { modifiedAt: OLD });
 	await pull(hub, peer, FROM_HUB);
 	await pull(peer, hub, FROM_SPOKE);
-	expect(await verifyRecoveryState(hub)).toBe(await verifyRecoveryState(peer));
+	expect(await digest(hub)).toBe(await digest(peer));
 	expect(hub.query("SELECT deleted, modified_at FROM files WHERE id = 'x'").get()).toEqual({
 		deleted: 1,
 		modified_at: OLD,
@@ -169,52 +177,46 @@ test("transfer streams all tombstones before any live row and fences both phases
 });
 
 test("partial transfer can be repeated after both databases reopen without moving the cursor", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "bound-recovery-merge-"));
-	const hubPath = join(dir, "hub.sqlite");
-	const peerPath = join(dir, "spoke.sqlite");
-	try {
-		let through: string;
-		let confirmed: string;
-		{
-			using hub = database(hubPath);
-			using peer = database(peerPath);
-			putFile(hub, "initial", "hub", "initial.txt");
-			confirmed = lastHlc(hub);
-			updatePeerCursor(hub, "spoke", { last_sent: confirmed, last_confirmed: confirmed });
-			putFile(hub, "a", "hub", "a.txt");
-			putFile(hub, "b", "hub", "b.txt");
-			through = lastHlc(hub);
-			expect(pruneWithRecoveryForTest(hub, through, () => true).deleted).toBe(3);
-			putFile(peer, "local", "spoke", "local.txt");
-			const controller = new AbortController();
-			const pages = readRecoveryState(hub, { pageSize: 1, signal: controller.signal });
-			for await (const page of pages) {
-				if (page.table !== "files") continue;
-				mergeRecoveryPage(peer, page, FROM_HUB);
-				controller.abort(new Error("disconnected"));
-				await expect(pages.next()).rejects.toThrow("disconnected");
-				break;
-			}
+	using wal = recoveryWalFixture();
+	let through: string;
+	let confirmed: string;
+	{
+		using hub = wal.open("hub");
+		using peer = wal.open("spoke");
+		putFile(hub, "initial", "hub", "initial.txt");
+		confirmed = lastHlc(hub);
+		updatePeerCursor(hub, "spoke", { last_sent: confirmed, last_confirmed: confirmed });
+		putFile(hub, "a", "hub", "a.txt");
+		putFile(hub, "b", "hub", "b.txt");
+		through = lastHlc(hub);
+		expect(pruneWithRecoveryForTest(hub, through, () => true).deleted).toBe(3);
+		putFile(peer, "local", "spoke", "local.txt");
+		const controller = new AbortController();
+		const pages = readRecoveryState(hub, { pageSize: 1, signal: controller.signal });
+		for await (const page of pages) {
+			if (page.table !== "files") continue;
+			mergeRecoveryPage(peer, page, FROM_HUB);
+			controller.abort(new Error("disconnected"));
+			await expect(pages.next()).rejects.toThrow("disconnected");
+			break;
 		}
-		{
-			using hub = database(hubPath);
-			using peer = database(peerPath);
-			expect(getRecoveryObligation(hub, "spoke")?.pruned_through_hlc).toBe(through);
-			expect(peer.query("SELECT id FROM files ORDER BY id").all()).toEqual([
-				{ id: "a" },
-				{ id: "local" },
-			]);
-			await pull(hub, peer, FROM_HUB);
-			await pull(peer, hub, FROM_SPOKE);
-			expect(await verifyRecoveryState(hub)).toBe(await verifyRecoveryState(peer));
-			expect(getRecoveryObligation(hub, "spoke")?.pruned_through_hlc).toBe(through);
-			expect(hub.query("SELECT last_sent, last_confirmed FROM sync_state").get()).toEqual({
-				last_sent: confirmed,
-				last_confirmed: confirmed,
-			});
-		}
-	} finally {
-		cleanupTmpDirSync(dir);
+	}
+	{
+		using hub = wal.open("hub");
+		using peer = wal.open("spoke");
+		expect(getRecoveryObligation(hub, "spoke")?.pruned_through_hlc).toBe(through);
+		expect(peer.query("SELECT id FROM files ORDER BY id").all()).toEqual([
+			{ id: "a" },
+			{ id: "local" },
+		]);
+		await pull(hub, peer, FROM_HUB);
+		await pull(peer, hub, FROM_SPOKE);
+		expect(await digest(hub)).toBe(await digest(peer));
+		expect(getRecoveryObligation(hub, "spoke")?.pruned_through_hlc).toBe(through);
+		expect(hub.query("SELECT last_sent, last_confirmed FROM sync_state").get()).toEqual({
+			last_sent: confirmed,
+			last_confirmed: confirmed,
+		});
 	}
 });
 
@@ -756,8 +758,9 @@ test("failure to persist a diagnostic does not replace the original merge error"
 test.each([FROM_HUB, FROM_SPOKE])(
 	"heals a legacy edge from the $role without changing its version",
 	async (origin) => {
-		using source = database();
-		using receiver = database();
+		using wal = recoveryWalFixture();
+		using source = wal.open("source");
+		using receiver = wal.open("receiver");
 		source.exec("DROP TRIGGER memory_edges_canonical_relation_insert");
 		source.run(
 			`INSERT INTO memory_edges (id, source_key, target_key, relation, context, created_at, modified_at)
@@ -792,7 +795,7 @@ test.each([FROM_HUB, FROM_SPOKE])(
 			context: "legacy phrase | extra context",
 			modified_at: NEW,
 		});
-		expect(await verifyRecoveryState(receiver)).toBe(await verifyRecoveryState(source));
+		expect(await digest(receiver)).toBe(await digest(source));
 	},
 );
 

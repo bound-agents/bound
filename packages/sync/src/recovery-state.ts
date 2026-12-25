@@ -1,12 +1,14 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import {
 	CONSISTENCY_TABLES,
 	prepareRecoveryTable,
 	RECOVERY_PAGE_LIMIT,
 	readRecoveryRowPage,
+	readRecoveryVerificationPage,
 } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
 import { CryptoHasher } from "bun";
+import { getRecoveryObligation } from "./recovery-obligation.js";
 
 interface ScanOptions {
 	pageSize?: number;
@@ -40,11 +42,8 @@ export function recoveryValue(value: unknown): string | number | null {
 	throw new Error("Unsupported recovery value");
 }
 
-/**
- * Verification must not accidentally describe a mixture of committed states.
- * total_changes covers this connection; data_version covers other connections.
- * Deliberately conservative: unrelated writes can also invalidate an attempt.
- */
+// The transfer/merge reader does not hold a snapshot across consumer work. Reject
+// intervening writes rather than trusting a mixed view for merge coverage.
 function recoveryReadFence(db: Database): () => void {
 	const version = db.query<{ data_version: number }, []>("PRAGMA data_version");
 	const changes = db.query<{ changes: number }, []>("SELECT total_changes() AS changes");
@@ -118,21 +117,92 @@ async function* scanRecoveryState(db: Database, options: TransferOptions) {
 	}
 }
 
-/** Compare whole schema and state, not a legacy digest or the number of successful applies. */
-export async function verifyRecoveryState(db: Database, options?: ScanOptions): Promise<string> {
+const MAX_VERIFICATION_MS = 10_000;
+const MAX_VERIFICATION_PAGE_BYTES = 4 * 1024 * 1024;
+
+interface VerificationOptions extends ScanOptions {
+	pageBytes?: number;
+	timeoutMs?: number;
+	peerSiteId?: string;
+}
+
+interface RecoveryVerification {
+	digest: string;
+	history: {
+		latestRetainedHlc: string | null;
+		gap: ({ peerSiteId: string } & NonNullable<ReturnType<typeof getRecoveryObligation>>) | null;
+	};
+}
+
+/** Proves the state of one WAL read view, not delivery or authority to acknowledge an HLC. */
+export async function verifyRecoveryState(
+	path: string,
+	options: VerificationOptions = {},
+): Promise<RecoveryVerification> {
+	const limit = options.pageSize ?? RECOVERY_PAGE_LIMIT;
+	const bytes = options.pageBytes ?? MAX_VERIFICATION_PAGE_BYTES;
+	const timeoutMs = options.timeoutMs ?? MAX_VERIFICATION_MS;
+	if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_VERIFICATION_PAGE_BYTES) {
+		throw new Error("Invalid recovery verification page byte budget");
+	}
+	if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_VERIFICATION_MS) {
+		throw new Error("Invalid recovery verification timeout");
+	}
+	const deadline = performance.now() + timeoutMs;
+	const check = () => {
+		options.signal?.throwIfAborted();
+		if (performance.now() >= deadline) throw new Error("Recovery verification timed out");
+	};
+	check();
+	using db = new Database(path, { readonly: true });
+	db.exec("PRAGMA busy_timeout = 0");
+	db.exec("BEGIN");
+	// The first SELECT pins the snapshot. Its retained tip and the optional gap
+	// must be read from that same view, never from the writer before/after it.
+	const latestRetainedHlc =
+		db.query<{ hlc: string }, []>("SELECT hlc FROM change_log ORDER BY hlc DESC LIMIT 1").get()
+			?.hlc ?? null;
+	if (db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+		throw new Error("Recovery verification requires a file-backed WAL database");
+	}
+	const peerSiteId = options.peerSiteId;
+	const obligation = peerSiteId === undefined ? null : getRecoveryObligation(db, peerSiteId);
+	const gap = obligation && peerSiteId !== undefined ? { peerSiteId, ...obligation } : null;
 	const hasher = new CryptoHasher("sha256");
-	let previousTable: SyncedTableName | undefined;
-	for await (const { table, columns, rows } of readRecoveryState(db, {
-		pageSize: options?.pageSize,
-		signal: options?.signal,
-	})) {
-		if (previousTable !== table) {
-			hasher.update(`${JSON.stringify(["table", table, columns])}\n`);
-			previousTable = table;
-		}
-		for (const row of rows) {
-			hasher.update(`${JSON.stringify(["row", columns.map((column) => row[column])])}\n`);
+	for (const table of CONSISTENCY_TABLES) {
+		check();
+		const { pk, columns } = prepareRecoveryTable(db, table);
+		hasher.update(`${JSON.stringify(["table", table, columns])}\n`);
+		let after: string | undefined;
+		for (;;) {
+			check();
+			const { rows, complete } = readRecoveryVerificationPage(
+				db,
+				table,
+				columns,
+				after,
+				limit,
+				bytes,
+			);
+			for (const row of rows) {
+				check();
+				const key = row[pk];
+				if (typeof key !== "string") throw new InvalidRecoveryScanRow(table, null);
+				after = key;
+				if (table === "messages" && row.role === "system") continue;
+				let values: Array<string | number | null>;
+				try {
+					values = columns.map((column) => recoveryValue(row[column]));
+				} catch {
+					throw new InvalidRecoveryScanRow(table, key);
+				}
+				hasher.update(`${JSON.stringify(["row", values])}\n`);
+			}
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			check();
+			if (complete) break;
 		}
 	}
-	return `recovery-v1:${hasher.digest("hex")}`;
+	// Disposing the private connection releases the read transaction on every exit.
+	return { digest: `recovery-v1:${hasher.digest("hex")}`, history: { latestRetainedHlc, gap } };
 }

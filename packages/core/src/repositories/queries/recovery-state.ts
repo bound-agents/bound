@@ -42,15 +42,87 @@ export function readRecoveryRowPage(
 	after: string | undefined,
 	limit: number,
 ): Array<Record<string, unknown>> {
-	if (!Number.isSafeInteger(limit) || limit < 1 || limit > RECOVERY_PAGE_LIMIT) {
-		throw new Error("Invalid recovery page request");
-	}
+	validateRecoveryPageLimit(limit);
 	const { pk, projection, source } = recoveryProjection(table, columns);
-	const range = after === undefined ? sql`` : sql` WHERE ${pk} > ${after}`;
+	const range = recoveryRange(pk, after);
 	const page = sql<
 		Record<string, unknown>
 	>`SELECT ${projection} FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
 	return getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) });
+}
+
+/**
+ * Bound the projected value bytes before loading row bodies into JS. The length
+ * probe and payload query must see the same read view. octet_length on TEXT or
+ * BLOB columns uses SQLite record metadata without loading overflow payloads.
+ */
+export function readRecoveryVerificationPage(
+	db: Database,
+	table: SyncedTableName,
+	columns: readonly string[],
+	after: string | undefined,
+	limit: number,
+	byteBudget: number,
+): { rows: Array<Record<string, unknown>>; complete: boolean } {
+	validateRecoveryPageLimit(limit);
+	if (!db.inTransaction) throw new Error("Recovery verification requires a read transaction");
+	const key = recoveryPrimaryKey(table);
+	const pk = sql.ref(key);
+	const source = sql.table(table);
+	const range = recoveryRange(pk, after);
+	const size = sql.join(
+		columns.map((column) => {
+			validateColumnName(column);
+			return sql`coalesce(octet_length(${sql.ref(column)}), 0)`;
+		}),
+		sql` + `,
+	);
+	// Legacy system rows still consume a keyset position, but their body is never read.
+	const bytes =
+		table === "messages"
+			? sql`CASE WHEN role = 'system' THEN coalesce(octet_length(${pk}), 0) + octet_length(role) ELSE ${size} END`
+			: size;
+	const sizes = sql<{
+		bytes: number;
+	}>`SELECT ${bytes} AS bytes FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${limit}`;
+	const candidates = getAll(db, { compile: () => sizes.compile(queryBuilder) });
+	let take = 0;
+	let used = 0;
+	for (const candidate of candidates) {
+		if (used + candidate.bytes > byteBudget) {
+			if (take === 0)
+				throw new Error(`Recovery row exceeds verification page byte budget: ${table}`);
+			break;
+		}
+		used += candidate.bytes;
+		take++;
+	}
+	if (take === 0) return { rows: [], complete: true };
+	const projection = sql.join(
+		columns.map((column) => {
+			const ref = sql.ref(column);
+			return table === "messages" && column !== "role" && column !== key
+				? sql`CASE WHEN role = 'system' THEN NULL ELSE ${ref} END AS ${ref}`
+				: ref;
+		}),
+	);
+	const page = sql<
+		Record<string, unknown>
+	>`SELECT ${projection} FROM ${source}${range} ORDER BY ${pk} ASC LIMIT ${take}`;
+	return {
+		rows: getAllExactIntegers(db, { compile: () => page.compile(queryBuilder) }),
+		complete: take === candidates.length && take < limit,
+	};
+}
+
+function recoveryRange(pk: ReturnType<typeof sql.ref>, after: string | undefined) {
+	return after === undefined ? sql`` : sql` WHERE ${pk} > ${after}`;
+}
+
+function validateRecoveryPageLimit(limit: number) {
+	if (!Number.isSafeInteger(limit) || limit < 1 || limit > RECOVERY_PAGE_LIMIT) {
+		throw new Error("Invalid recovery page request");
+	}
 }
 
 function recoveryPrimaryKey(table: SyncedTableName) {

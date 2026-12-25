@@ -12,6 +12,7 @@ import {
 	RecoverySchemaMismatch,
 	readRecoveryRow,
 	readRecoveryRowPage,
+	readRecoveryVerificationPage,
 } from "../recovery-state";
 
 let db: Database;
@@ -66,6 +67,45 @@ describe("recovery state reads", () => {
 		expect(() => readRecoveryRowPage(db, "cluster_config", ["key"], undefined, limit)).toThrow(
 			"Invalid recovery page request",
 		);
+	});
+
+	it("uses both byte and row limits before projecting payloads and resumes without skipping rows", () => {
+		db.exec(
+			"DROP TABLE cluster_config; CREATE TABLE cluster_config (key TEXT PRIMARY KEY, value TEXT, modified_at TEXT, deleted INTEGER)",
+		);
+		db.run(
+			"INSERT INTO cluster_config VALUES ('', '😀', 'v1', 0), ('b', 'éé', 'v1', 0), ('c', '12345678', 'v1', 1)",
+		);
+		const { columns } = prepareRecoveryTable(db, "cluster_config");
+		const read = (after: string | undefined, limit: number, bytes: number) =>
+			readRecoveryVerificationPage(db, "cluster_config", columns, after, limit, bytes);
+		expect(() => read(undefined, 32, 10)).toThrow("requires a read transaction");
+		db.transaction(() => {
+			expect(read(undefined, 32, 10)).toEqual({
+				rows: [{ key: "", value: "😀", modified_at: "v1", deleted: 0n }],
+				complete: false,
+			});
+			expect(read("", 1, 1024)).toMatchObject({ rows: [{ key: "b" }], complete: false });
+			expect(() => read("b", 32, 10)).toThrow("Recovery row exceeds verification page byte budget");
+			expect(read("b", 32, 12)).toMatchObject({
+				rows: [{ key: "c", deleted: 1n }],
+				complete: true,
+			});
+		})();
+	});
+
+	it("does not materialize legacy system message payloads", () => {
+		db.run(`INSERT INTO messages (id, thread_id, role, content, created_at, host_origin)
+			VALUES ('key', 'thread', 'system', hex(zeroblob(4096)), 'v1', 'hub')`);
+		const { columns } = prepareRecoveryTable(db, "messages");
+		expect(
+			db.transaction(() =>
+				readRecoveryVerificationPage(db, "messages", columns, undefined, 32, 12),
+			)(),
+		).toMatchObject({
+			rows: [{ id: "key", role: "system", content: null }],
+			complete: true,
+		});
 	});
 });
 

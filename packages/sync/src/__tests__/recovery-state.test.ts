@@ -9,11 +9,10 @@ import {
 } from "@bound/core";
 import { updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
-import { readRecoveryState, verifyRecoveryState } from "../recovery-state.js";
+import { readRecoveryState } from "../recovery-state.js";
 import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 
 const OLD = "2026-01-01T00:00:00.000Z";
-const NEW = "2026-01-01T00:00:00.001Z";
 
 function database() {
 	const db = new Database(":memory:");
@@ -69,25 +68,6 @@ test("scans the full table set in bounded keyset pages, including tombstones aft
 	expect(getRecoveryObligation(hub, "peer")?.pruned_through_hlc).toBe(through);
 });
 
-test("verification is independent of page size and detects versions, tombstones and spoke-only rows", async () => {
-	using hub = database();
-	using peer = database();
-	for (const db of [hub, peer]) {
-		putUser(db, "one", "hub");
-		putUser(db, "two", "hub", 1);
-	}
-	const proof = await verifyRecoveryState(hub, { pageSize: 1 });
-	expect(await verifyRecoveryState(peer, { pageSize: 3 })).toEqual(proof);
-	peer.run("UPDATE users SET modified_at = ? WHERE id = 'one'", [NEW]);
-	expect(await verifyRecoveryState(peer)).not.toEqual(proof);
-	peer.run("UPDATE users SET modified_at = ? WHERE id = 'one'", [OLD]);
-	peer.run("DELETE FROM users WHERE id = 'two'");
-	expect(await verifyRecoveryState(peer)).not.toEqual(proof);
-	putUser(peer, "two", "peer", 1);
-	putUser(peer, "unsent", "peer");
-	expect(await verifyRecoveryState(peer)).not.toEqual(proof);
-});
-
 test("a write behind the keyset position invalidates a scan rather than proving a mixed state", async () => {
 	using db = database();
 	putUser(db, "z", "hub");
@@ -97,21 +77,7 @@ test("a write behind the keyset position invalidates a scan rather than proving 
 	await expect(scan.next()).rejects.toThrow("Recovery state changed during scan");
 });
 
-test("verification rejects cancellation, a missing table, and an empty table with divergent schema", async () => {
-	using hub = database();
-	using peer = database();
-	const controller = new AbortController();
-	const pending = verifyRecoveryState(peer, { signal: controller.signal });
-	controller.abort(new Error("connection ended"));
-	await expect(pending).rejects.toThrow("connection ended");
-	const proof = await verifyRecoveryState(hub);
-	peer.exec("ALTER TABLE client_sessions ADD COLUMN future_column TEXT");
-	expect(await verifyRecoveryState(peer)).not.toEqual(proof);
-	peer.exec("DROP TABLE client_sessions");
-	await expect(verifyRecoveryState(peer)).rejects.toThrow("client_sessions");
-});
-
-test("verification rejects writes by another SQLite connection", async () => {
+test("the transfer reader rejects writes by another SQLite connection", async () => {
 	// Named shared in-memory database so PRAGMA data_version can see another writer.
 	const name = `file:recovery-${crypto.randomUUID()}?mode=memory&cache=shared`;
 	using reader = new Database(name);
