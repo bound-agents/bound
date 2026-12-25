@@ -1,5 +1,6 @@
 import {
 	getSyncCryptoStatus,
+	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
@@ -89,11 +90,22 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 					.all() as HostRow[];
 
 				const gaps = listSyncRecoveryObligations(ctx.db);
-				const recoveryLines = gaps.map(({ peer_site_id: id, first_missed_hlc: hlc }) => {
+				const conflicts = listSyncRecoveryConflictLines(ctx.db);
+				const peerLabel = (id: string) => {
 					const name = hosts.find((host) => host.site_id === id)?.host_name;
-					const peer = name ? `${name} (${id})` : id;
-					return `  ${peer}: outbound replay paused (first missed write: ${parseHlc(hlc)[0]})`;
-				});
+					return name ? `${name} (${id})` : id;
+				};
+				const recoveryLines: string[] = [];
+				for (const { peer_site_id: id, first_missed_hlc: hlc } of gaps) {
+					recoveryLines.push(
+						`  ${peerLabel(id)}: outbound replay paused (first missed write: ${parseHlc(hlc)[0]})`,
+						...(conflicts.get(id) ?? []),
+					);
+					conflicts.delete(id);
+				}
+				for (const [id, diagnostics] of conflicts) {
+					recoveryLines.push(`  ${peerLabel(id)}: recovery merge blocked`, ...diagnostics);
+				}
 				if (recoveryLines.length > 0) {
 					recoveryLines.unshift("Pending sync recovery (local to this host):");
 					recoveryLines.push("");

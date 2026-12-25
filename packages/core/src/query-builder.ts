@@ -91,6 +91,19 @@ export function getAllUncached<O>(db: Database, query: Compilable<O>): O[] {
 	});
 }
 
+/** Bounded recovery reads reject lossy integer conversion before encoding state. */
+export function getAllExactIntegers<O>(db: Database, query: Compilable<O>): O[] {
+	return withEventLoopLabel("query", () => {
+		const { sql, params } = compileForBun(query);
+		const statement = db.prepare<O, SQLQueryBindings[]>(sql).safeIntegers(true);
+		try {
+			return statement.all(...params);
+		} finally {
+			statement.finalize();
+		}
+	});
+}
+
 /**
  * Upper bound on keys bound into one `IN (...)` list. SQLite's default
  * SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds and each query binds a few

@@ -1286,6 +1286,41 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// Diagnostics are local and independent of cursors and obligations.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_conflicts (
+			peer_site_id  TEXT NOT NULL,
+			table_name    TEXT NOT NULL,
+			row_key       TEXT,
+			reason        TEXT NOT NULL CHECK (reason IN (
+				'schema-mismatch', 'secondary-unique-conflict', 'credential-version-conflict',
+				'append-only-conflict', 'row-constraint-conflict', 'invalid-row-image'
+			)),
+			first_seen_at TEXT NOT NULL,
+			UNIQUE (peer_site_id, table_name, row_key, reason)
+		) STRICT
+	`);
+	db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_recovery_conflicts_keyless
+		ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_conflict_overflow (
+			peer_site_id TEXT NOT NULL,
+			table_name TEXT NOT NULL,
+			reason TEXT NOT NULL CHECK (reason IN (
+				'schema-mismatch', 'secondary-unique-conflict', 'credential-version-conflict',
+				'append-only-conflict', 'row-constraint-conflict', 'invalid-row-image'
+			)),
+			lowest_key TEXT,
+			highest_key TEXT,
+			keyless INTEGER NOT NULL CHECK (keyless IN (0, 1)),
+			first_seen_at TEXT NOT NULL,
+			PRIMARY KEY (peer_site_id, table_name, reason),
+			CHECK ((lowest_key IS NULL) = (highest_key IS NULL)),
+			CHECK (lowest_key <= highest_key),
+			CHECK (highest_key IS NOT NULL OR keyless = 1)
+		) STRICT
+	`);
+
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):
 	// last_confirmed is the peer-acknowledged watermark, advanced ONLY on

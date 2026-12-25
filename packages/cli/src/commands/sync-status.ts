@@ -1,6 +1,7 @@
 import {
 	getSyncCryptoStatus,
 	listHostSyncCryptoAdvertisements,
+	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
 	listSyncState,
 	parseSyncCryptoStatus,
@@ -166,15 +167,24 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 			? listSyncRecoveryObligations(db)
 			: [];
 		const gapsByPeer = new Map(gaps.map((gap) => [gap.peer_site_id, gap]));
-		if (gaps.length > 0) {
+		const conflicts = listSyncRecoveryConflictLines(db);
+		if (gaps.length > 0 || conflicts.size > 0) {
+			const peerLabel = (id: string) => {
+				const name = hosts.find((host) => host.site_id === id)?.host_name;
+				return name ? `${name} (${id})` : id;
+			};
 			console.log("Pending sync recovery (local to this host):");
 			for (const gap of gaps) {
 				const id = gap.peer_site_id;
-				const name = hosts.find((host) => host.site_id === id)?.host_name;
-				const peer = name ? `${name} (${id})` : id;
 				console.log(
-					`  ${peer}: outbound replay paused (first missed write: ${parseHlc(gap.first_missed_hlc)[0]})`,
+					`  ${peerLabel(id)}: outbound replay paused (first missed write: ${parseHlc(gap.first_missed_hlc)[0]})`,
 				);
+				for (const line of conflicts.get(id) ?? []) console.log(line);
+				conflicts.delete(id);
+			}
+			for (const [id, diagnostics] of conflicts) {
+				console.log(`  ${peerLabel(id)}: recovery merge blocked`);
+				for (const line of diagnostics) console.log(line);
 			}
 			console.log();
 		}

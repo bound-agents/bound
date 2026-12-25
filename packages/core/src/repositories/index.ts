@@ -67,6 +67,7 @@ export * from "./queries/outbox-audit";
 export * from "./queries/prunable-empty-threads";
 export * from "./queries/recent-task-runs-with-host";
 export * from "./queries/recent-threads-with-messages";
+export * from "./queries/recovery-state";
 export * from "./queries/thread-cost";
 export * from "./queries/thread-user-display-name";
 export * from "./queries/threads-directory-listing";

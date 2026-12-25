@@ -72,9 +72,11 @@ describe("Database Schema", () => {
 
 		// Physical count includes the FTS5 table and five shadow tables.
 		expect(tableNames).toContain("sync_recovery_obligations");
-		expect(tables.length).toBe(40);
+		expect(tableNames).toContain("sync_recovery_conflicts");
+		expect(tableNames).toContain("sync_recovery_conflict_overflow");
+		expect(tables.length).toBe(42);
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(35);
+		expect(baseTables.length).toBe(37);
 
 		db.close();
 	});
@@ -318,7 +320,7 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(40);
+		expect(tables.length).toBe(42);
 
 		db.close();
 	});

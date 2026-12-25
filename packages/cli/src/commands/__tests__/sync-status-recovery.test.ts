@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema } from "@bound/core";
+import { applySchema, recordSyncRecoveryConflict } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runSyncStatus } from "../sync-status.js";
 
@@ -30,10 +30,25 @@ test.each([
 			);
 			const hlc = `${SINCE}_0000_hub`;
 			if (legacy) {
+				db.run("DROP TABLE sync_recovery_conflicts");
 				db.run("DROP TABLE sync_recovery_obligations");
 				db.run("INSERT INTO sync_state (peer_site_id, last_sent) VALUES ('spoke-site', ?)", [hlc]);
 			} else {
 				db.run("INSERT INTO sync_recovery_obligations VALUES ('spoke-site', ?, ?)", [hlc, hlc]);
+				db.run(
+					`INSERT INTO sync_recovery_conflicts VALUES
+					('spoke-site', 'files', 'file-id', 'secondary-unique-conflict', ?)`,
+					[SINCE],
+				);
+				for (let i = 0; i < 65; i++) {
+					recordSyncRecoveryConflict(
+						db,
+						"spoke-site",
+						"files",
+						`overflow-${i}`,
+						"secondary-unique-conflict",
+					);
+				}
 			}
 		}
 		await runSyncStatus({ configDir: join(root, "config") });
@@ -46,6 +61,12 @@ test.each([
 			expect(output).toContain("Pending sync recovery (local to this host):");
 			expect(output).toContain(
 				`spoke (spoke-site): outbound replay paused (first missed write: ${SINCE})`,
+			);
+			expect(output).toContain(
+				`files key "file-id": secondary-unique-conflict (first seen: ${SINCE})`,
+			);
+			expect(output).toContain(
+				"files: additional conflict details omitted: secondary-unique-conflict",
 			);
 		}
 	} finally {

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, recordSyncRecoveryConflict } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { createClusterinfoTool } from "../clusterinfo.js";
 
@@ -21,4 +21,38 @@ test("clusterinfo shows host-local outbound gaps even without registered hosts o
 	const result = await tool.execute({});
 	expect(result).toContain("Pending sync recovery (local to this host):");
 	expect(result).toContain(`spoke-site: outbound replay paused (first missed write: ${SINCE})`);
+});
+
+test("clusterinfo lists conflict diagnostics even on a spoke without a local obligation", async () => {
+	using db = new Database(":memory:");
+	applySchema(db);
+	db.run(
+		`INSERT INTO sync_recovery_conflicts VALUES
+		('hub', 'credentials', 'credential-id', 'credential-version-conflict', ?)`,
+		[SINCE],
+	);
+	for (let i = 0; i < 65; i++) {
+		recordSyncRecoveryConflict(
+			db,
+			"hub",
+			"credentials",
+			`overflow-${i}`,
+			"credential-version-conflict",
+		);
+	}
+	const tool = createClusterinfoTool({
+		db,
+		siteId: "spoke",
+		eventBus: new TypedEventEmitter(),
+		logger: { debug() {}, info() {}, warn() {}, error() {} },
+	});
+	const output = await tool.execute({});
+	expect(output).toContain("hub: recovery merge blocked");
+	expect(output).toContain(
+		`credentials key "credential-id": credential-version-conflict (first seen: ${SINCE})`,
+	);
+	expect(output).toContain(
+		"credentials: additional conflict details omitted: credential-version-conflict",
+	);
+	expect(output).not.toContain("outbound replay paused");
 });

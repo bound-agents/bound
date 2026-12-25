@@ -349,6 +349,22 @@ export const BOUND_TABLE_COLUMNS = {
 		modified_at: "text",
 		deleted: "integer?",
 	},
+	sync_recovery_conflict_overflow: {
+		peer_site_id: "text",
+		table_name: "text",
+		reason: "text",
+		lowest_key: "text?",
+		highest_key: "text?",
+		keyless: "integer",
+		first_seen_at: "text",
+	},
+	sync_recovery_conflicts: {
+		peer_site_id: "text",
+		table_name: "text",
+		row_key: "text?",
+		reason: "text",
+		first_seen_at: "text",
+	},
 	sync_recovery_obligations: {
 		peer_site_id: "text",
 		first_missed_hlc: "text",

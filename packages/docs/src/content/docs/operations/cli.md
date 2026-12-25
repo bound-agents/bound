@@ -603,7 +603,43 @@ that pair's handshake until both sides hold the same key.
 
 Run `boundctl sync-status` on the hub to see any pending sync recovery. The report names
 each affected peer, gives the time of its first missed write, and marks outbound replay
-as paused. This status is local to the host that holds the recovery record.
+as paused.
+
+#### Resolve a blocked recovery merge
+
+The daemon does not run recovery merges yet. `boundctl sync-reconnect` reopens the connection but
+neither retries a merge nor clears a recovery pause. If diagnostics are present, `boundctl sync-status`
+and `clusterinfo` on the receiver show the sending peer, affected table and key (when available),
+reason, and first-seen time. When details fill up, status names the tables and reasons with
+additional conflicts, without giving a count.
+
+- `secondary-unique-conflict`: Find the two records using the table and key and decide which
+  should keep the shared name or key. Rename or remove the other through its normal interface.
+  For example, retire a skill with `boundctl skill delete NAME`, a webhook with
+  `boundctl webhook delete NAME`, or a memory edge with `memory` (`action: disconnect`).
+  If the table has no supported way to resolve the collision, leave recovery paused.
+- `credential-version-conflict`: For a valid but conflicting credential, identify its refresh
+  owner with `boundctl credential list` and stop any conflicting refreshers. Reauthorize OAuth on
+  the owner, use `boundctl credential set` on the authoritative host for a manually supplied secret,
+  or use `boundctl credential delete` to retire it. The new generation must exceed both copies.
+  There is no supported command to repair an invalid stored version. Never copy sealed fields or
+  share secret values in a report.
+- `schema-mismatch`: Upgrade both hosts to the same supported build and start them to run startup
+  migrations. If the table still differs, leave recovery paused and report the affected table
+  and both versions.
+- `append-only-conflict`: If the record is a message and redaction is appropriate, use the
+  [message redaction endpoint](/bound/reference/http-api/#threads-and-messages) on one host to create a
+  versioned redaction. There is no supported repair for immutable records or for preserving one
+  of two divergent originals. Leave recovery paused in those cases.
+- `row-constraint-conflict`: Check that both hosts run the same supported build. Correct the
+  affected record through its normal edit or removal interface, if one exists. If no supported
+  action resolves the conflict, leave recovery paused and report the table, key, and versions.
+- `invalid-row-image`: Check that both hosts run the same supported build. If a key is shown,
+  use the record's normal edit or removal interface on the host with the malformed record,
+  if one exists. If no key is shown or there is no supported repair, leave recovery paused
+  and report the peer, table, reason, and both versions. Do not include row contents.
+
+Do not edit SQLite rows or advance checkpoints by hand.
 
 Compare synchronized row sets with a hub:
 
@@ -619,8 +655,8 @@ boundctl sync-reconnect [--url URL]
 
 Run it on the spoke. It closes the hub WebSocket and dials a new one at once, skipping reconnect
 backoff. `boundless` and web sessions on the daemon stay connected. The command exits 1 on the hub
-and on a host with no sync client. Confirm recovery with `boundctl sync-status`: the hub's
-`last_received` should advance.
+and on a host with no sync client. Check ordinary replication with `boundctl sync-status`: when
+new spoke writes reach the hub, its `last_received` should advance.
 
 ### Refresh the model catalog
 

@@ -12,7 +12,7 @@ All writes to synced tables must go through `insertRow()`, `updateRow()`, `updat
 
 `SyncedTableName` and `TABLE_REDUCER_MAP` in `packages/shared/src/types.ts` are the single source of truth for the synced table set; `SYNCED_TABLE_NAMES`, row-hash triggers, schema introspection, and `scripts/validate-outbox-invariant.ts` all derive from `TABLE_REDUCER_MAP`.
 
-**Reads** are centralized separately in `packages/core/src/repositories/` (exported from `@bound/core`). `scripts/validate-read-centralization.ts` ratchets inline `db.query(...)` and `db.prepare(...)` calls down against `scripts/read-centralization-baseline.json`. Non-synced tables (`change_log`, `sync_state`, `host_meta`, `durable_work`, `relay_cycles`, `sync_recovery_obligations`, `sqlite_master`, PRAGMAs, FTS5 virtual tables) and dynamic SQL (`query` tool, `restore`) stay raw and are excluded from that gate.
+**Reads** are centralized separately in `packages/core/src/repositories/` (exported from `@bound/core`). `scripts/validate-read-centralization.ts` ratchets inline `db.query(...)` and `db.prepare(...)` calls down against `scripts/read-centralization-baseline.json`. Non-synced tables (`change_log`, `sync_state`, `host_meta`, `durable_work`, `relay_cycles`, `sync_recovery_obligations`, `sync_recovery_conflicts`, `sync_recovery_conflict_overflow`, `sqlite_master`, PRAGMAs, FTS5 virtual tables) and dynamic SQL (`query` tool, `restore`) stay raw and are excluded from that gate.
 
 **Two sanctioned raw-SQL paths** are recognized by `scripts/validate-outbox-invariant.ts`:
 
@@ -25,7 +25,7 @@ Every synced table carries `deleted` (`0` live, `1` tombstoned; `SoftDeletable` 
 
 ### 3. Durable work and relay telemetry are local-only
 
-`durable_work` (transfer, claim, and dead-letter state) and `relay_cycles` are host-local tables managed through their dedicated helpers in `@bound/core`, never through the change-log outbox. `sync_recovery_obligations` is also host-local: the sync layer records which peers must recover before incremental replication can resume, without writing to the outbox. `change_log` and `sync_state` carry replicated entity state, whereas directed cross-host work moves over `SPOOL_TRANSFER`.
+`durable_work` (transfer, claim, and dead-letter state) and `relay_cycles` are host-local tables managed through their dedicated helpers in `@bound/core`, never through the change-log outbox. `sync_recovery_obligations` is also host-local: the sync layer records which peers must recover before incremental replication can resume, without writing to the outbox. `sync_recovery_conflicts` and `sync_recovery_conflict_overflow` are bounded per peer and host-local: never replicate either, store row images in them, or use them to retire an obligation or advance a cursor. `change_log` and `sync_state` carry replicated entity state, whereas directed cross-host work moves over `SPOOL_TRANSFER`.
 
 The legacy `relay_outbox` and `relay_inbox` tables are retired. During `applySchema()`, empty legacy tables and tables holding only consumed or validly expired residue are dropped; if any live or indeterminate row remains, startup refuses with inspection SQL so the operator can drain or clear the rows explicitly.
 
