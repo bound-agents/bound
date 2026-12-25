@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-interface RecoveryObligation {
+export interface RecoveryObligation {
 	first_missed_hlc: string;
 	pruned_through_hlc: string;
 }

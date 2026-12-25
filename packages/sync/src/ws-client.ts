@@ -10,7 +10,13 @@ import {
 import type { KeyManager } from "./key-manager.js";
 import { DEFAULT_PARTIAL_WEDGE_THRESHOLD, PartialWedgeDetector } from "./partial-wedge.js";
 import { getPeerCursor, incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
-import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "./recovery-capability.js";
+import {
+	RECOVERY_CAPABILITY,
+	RECOVERY_NOTICE_CAPABILITY,
+	RECOVERY_NOTICE_UPGRADE_PARAM,
+	RECOVERY_UPGRADE_PARAM,
+} from "./recovery-capability.js";
+import { type RecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
 	RelayAckPayload,
@@ -113,6 +119,8 @@ export interface WsClientConfig {
 export class WsSyncClient {
 	private ws: WebSocket | null = null;
 	private symmetricKey: Uint8Array | null = null;
+	private recoveryNoticesNegotiated = false;
+	private recoveryGap: RecoveryObligation | null = null;
 	private sendState: "ready" | "pressured" = "ready";
 	private reconnectInterval = 1;
 	private reconnectTimer: Timer | null = null;
@@ -213,6 +221,8 @@ export class WsSyncClient {
 			const suite = this.config.keyManager.suite;
 			this.clearPendingSnapshotAck();
 			this.symmetricKey = null;
+			this.recoveryNoticesNegotiated = false;
+			this.recoveryGap = null;
 			this.handshakeBacklog = null;
 			const pending = await createHandshakeInit(
 				suite,
@@ -223,6 +233,7 @@ export class WsSyncClient {
 			this.pendingHandshake = pending;
 			const dialUrl = new URL(wsUrl);
 			dialUrl.searchParams.set(RECOVERY_UPGRADE_PARAM, RECOVERY_CAPABILITY);
+			dialUrl.searchParams.set(RECOVERY_NOTICE_UPGRADE_PARAM, RECOVERY_NOTICE_CAPABILITY);
 			const ws = new WebSocket(dialUrl.toString());
 			this.ws = ws;
 			this.handshakeSpan?.phase("upgrade");
@@ -570,6 +581,11 @@ export class WsSyncClient {
 		return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
 	}
 
+	/** The current authenticated hub's notice, not an acknowledgement or proof. */
+	get pendingRecoveryGap(): Readonly<RecoveryObligation> | null {
+		return this.connected && this.recoveryGap ? { ...this.recoveryGap } : null;
+	}
+
 	/**
 	 * Update reconnect configuration. Takes effect on next reconnection.
 	 */
@@ -747,16 +763,18 @@ export class WsSyncClient {
 					this.reconnectAfterCredentialChange();
 					return;
 				}
-				if (result.value.recoveryOffered) {
+				const capability = result.value.recoveryCapability;
+				if (capability) {
 					// Only echo a capability from a verified response. Send before any
 					// regular traffic so the hub can safely activate the connection.
 					const finish = encodeFrame(
 						WsMessageType.HANDSHAKE_FINISH,
-						{ capability: RECOVERY_CAPABILITY },
+						{ capability },
 						result.value.sessionKey,
 					);
 					ws.send(new Uint8Array(finish));
 				}
+				this.recoveryNoticesNegotiated = capability === RECOVERY_NOTICE_CAPABILITY;
 				const backlog = this.handshakeBacklog ?? [];
 				this.pendingHandshake = null;
 				this.handshakeBacklog = null;
@@ -796,6 +814,17 @@ export class WsSyncClient {
 			}
 
 			const decodedFrame = decodeResult.value;
+			if (decodedFrame.type === WsMessageType.RECOVERY_GAP) {
+				if (!this.recoveryNoticesNegotiated || !this.connected) return;
+				if (!sameRecoveryGap(this.recoveryGap, decodedFrame.payload)) {
+					this.recoveryGap = decodedFrame.payload;
+					this.config.logger?.warn("[sync] Hub reports a pending changelog gap", {
+						peerSiteId: this.config.hubSiteId,
+						firstMissedHlc: this.recoveryGap.first_missed_hlc,
+						prunedThroughHlc: this.recoveryGap.pruned_through_hlc,
+					});
+				}
+			}
 			this.markConnectionHealthy();
 
 			// Dispatch to WsTransport handlers
@@ -913,6 +942,8 @@ export class WsSyncClient {
 		this.config.logger?.debug("WsSyncClient: connection closed");
 		const handshakePhase = this.handshakeSpan?.currentPhase;
 		this.ws = null;
+		this.recoveryNoticesNegotiated = false;
+		this.recoveryGap = null;
 		this.pendingHandshake = null;
 		this.handshakeBacklog = null;
 		this.stopBackfillTimer();

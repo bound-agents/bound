@@ -1,9 +1,14 @@
 // WebSocket frame codec for sync protocol with XChaCha20-Poly1305 encryption
 
 import { MAX_SYNC_RECOVERY_RETRY_MS } from "@bound/core";
-import type { Result } from "@bound/shared";
+import { parseHlc, type Result } from "@bound/shared";
 import { decryptBody, encryptBody } from "./encryption.js";
-import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
+import {
+	RECOVERY_CAPABILITY,
+	RECOVERY_NOTICE_CAPABILITY,
+	type RecoveryCapability,
+} from "./recovery-capability.js";
+import type { RecoveryObligation } from "./recovery-obligation.js";
 import type { RecoveryProofReply, RecoveryProofRequest } from "./recovery-session.js";
 
 export enum WsMessageType {
@@ -34,6 +39,7 @@ export enum WsMessageType {
 	/** Symmetric vault key ring exchange (R-CS9/R-CS10); post-handshake encrypted sessions only. */
 	VAULT_KEY_SYNC = 0x50,
 	RECOVERY_PROOF = 0x51,
+	RECOVERY_GAP = 0x52,
 	ERROR = 0xff,
 }
 
@@ -320,7 +326,8 @@ export type ErrorPayload = {
 };
 
 export type WsFrame =
-	| { type: WsMessageType.HANDSHAKE_FINISH; payload: { capability: typeof RECOVERY_CAPABILITY } }
+	| { type: WsMessageType.HANDSHAKE_FINISH; payload: { capability: RecoveryCapability } }
+	| { type: WsMessageType.RECOVERY_GAP; payload: RecoveryObligation }
 	| { type: WsMessageType.RECOVERY_PROOF; payload: RecoveryProofRequest | RecoveryProofReply }
 	| {
 			type: WsMessageType.CHANGELOG_PUSH;
@@ -455,7 +462,10 @@ export function decodeFrame(
 	}
 
 	const typeByte = frame[0];
-	if (typeByte === WsMessageType.RECOVERY_PROOF && frame.length > 2048)
+	if (
+		(typeByte === WsMessageType.RECOVERY_PROOF || typeByte === WsMessageType.RECOVERY_GAP) &&
+		frame.length > 2048
+	)
 		return { ok: false, error: "invalid_payload" };
 
 	if (!Object.values(WsMessageType).includes(typeByte)) {
@@ -489,6 +499,20 @@ export function decodeFrame(
 	return { ok: true, value: framePayload as WsFrame };
 }
 
+function validGapClock(value: unknown): value is string {
+	if (typeof value !== "string" || value.length > 256) return false;
+	const [timestamp, counter, siteId] = parseHlc(value);
+	const millis = Date.parse(timestamp);
+	return (
+		/^\d{4}-/.test(timestamp) &&
+		Number.isFinite(millis) &&
+		new Date(millis).toISOString() === timestamp &&
+		/^[0-9a-f]{4,}$/.test(counter) &&
+		/^[^\s\p{Cc}_]+$/u.test(siteId) &&
+		`${timestamp}_${counter}_${siteId}` === value
+	);
+}
+
 /**
  * Validates that a parsed payload object has the expected fields for its message type.
  * Returns false if required fields are clearly missing or wrong types for core fields.
@@ -503,7 +527,14 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 
 	switch (type) {
 		case WsMessageType.HANDSHAKE_FINISH:
-			return p.capability === RECOVERY_CAPABILITY;
+			return p.capability === RECOVERY_CAPABILITY || p.capability === RECOVERY_NOTICE_CAPABILITY;
+		case WsMessageType.RECOVERY_GAP:
+			return (
+				Object.keys(p).length === 2 &&
+				validGapClock(p.first_missed_hlc) &&
+				validGapClock(p.pruned_through_hlc) &&
+				p.first_missed_hlc <= p.pruned_through_hlc
+			);
 		case WsMessageType.RECOVERY_PROOF: {
 			const validAttemptId = typeof p.attemptId === "string" && /^[0-9a-f-]{36}$/.test(p.attemptId);
 			if (p.kind === "receipt") return validAttemptId;

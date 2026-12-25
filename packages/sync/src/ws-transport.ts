@@ -71,7 +71,16 @@ import {
 	type VaultKeyRing,
 } from "@bound/shared";
 import { advancePeerCursorFromAck, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
-import { getRecoveryObligation } from "./recovery-obligation.js";
+import {
+	RECOVERY_CAPABILITY,
+	RECOVERY_NOTICE_CAPABILITY,
+	type RecoveryCapability,
+} from "./recovery-capability.js";
+import {
+	getRecoveryObligation,
+	type RecoveryObligation,
+	sameRecoveryGap,
+} from "./recovery-obligation.js";
 import {
 	createRecoverySession,
 	type RecoveryProofReply,
@@ -329,6 +338,7 @@ interface PeerConnection {
 	/** Per-connection credentials catch-up state (R-CS9); reset with the connection. */
 	credentials: CredentialsCatchUpState;
 	reportedRecoveryGap?: boolean;
+	recoveryNotice?: { sent?: RecoveryObligation };
 	recoverySession?: ReturnType<typeof createRecoverySession>;
 }
 
@@ -911,9 +921,15 @@ export class WsTransport {
 		this.recoveryWaiters?.delete(peerSiteId);
 	}
 
-	recordRecoveryCapability(peerSiteId: string, credentialsStillCurrent: () => boolean): void {
-		if (this.config.isHub && this.hasPeer(peerSiteId)) {
+	recordRecoveryCapability(
+		peerSiteId: string,
+		credentialsStillCurrent: () => boolean,
+		capability: RecoveryCapability = RECOVERY_CAPABILITY,
+	): void {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (this.config.isHub && peer) {
 			this.recoveryPeers.set(peerSiteId, credentialsStillCurrent);
+			if (capability === RECOVERY_NOTICE_CAPABILITY) peer.recoveryNotice = {};
 		}
 	}
 
@@ -1794,10 +1810,22 @@ export class WsTransport {
 
 			const gap = this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId);
 			if (gap) {
-				// A durable gap is not socket backpressure. Do not schedule a retry
-				// or claim that incremental catch-up finished.
+				// A durable gap is not socket backpressure. Only a refused notice
+				// needs the writable retry; never claim that replay crossed the gap.
 				this.changelogResendNeeded.delete(peerSiteId);
 				this.clearChangelogContinuation(peerSiteId);
+				const notice = peer.recoveryNotice;
+				if (
+					notice &&
+					!sameRecoveryGap(notice.sent ?? null, gap) &&
+					this.recoveryPeers.get(peerSiteId)?.()
+				) {
+					if (peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_GAP, gap, peer.symmetricKey))) {
+						notice.sent = gap;
+					} else {
+						this.changelogResendNeeded.add(peerSiteId);
+					}
+				}
 				if (!peer.reportedRecoveryGap) {
 					peer.reportedRecoveryGap = true;
 					const message = this.recoveryPeers.has(peerSiteId)

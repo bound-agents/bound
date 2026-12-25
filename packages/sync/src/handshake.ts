@@ -22,7 +22,11 @@
 import type { Result } from "@bound/shared";
 import { err, ok } from "@bound/shared";
 import type { KeyManager } from "./key-manager.js";
-import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
+import {
+	RECOVERY_CAPABILITY,
+	RECOVERY_NOTICE_CAPABILITY,
+	type RecoveryCapability,
+} from "./recovery-capability.js";
 import type { CryptoSuite } from "./suites/index.js";
 import { WsMessageType } from "./ws-frames.js";
 
@@ -237,7 +241,7 @@ export interface AcceptedHandshake {
 	/** The HANDSHAKE_RESPONSE frame to send back. */
 	responseFrame: Uint8Array;
 	/** The hub must wait for the encrypted capability confirmation before activation. */
-	awaitRecoveryConfirmation: boolean;
+	recoveryCapability: RecoveryCapability | null;
 }
 
 /**
@@ -257,6 +261,7 @@ export async function acceptHandshakeInit(
 		replayCache: HandshakeReplayCache;
 		now?: number;
 		offerRecovery?: boolean;
+		offerRecoveryNotice?: boolean;
 	},
 ): Promise<Result<AcceptedHandshake, HandshakeError>> {
 	const suite = deps.keyManager.suite;
@@ -338,7 +343,12 @@ export async function acceptHandshakeInit(
 
 	const serverNonce = crypto.getRandomValues(new Uint8Array(NONCE_LENGTH));
 	const responseFields = [encoder.encode(deps.hubSiteId), serverNonce, encapsulated.ciphertext];
-	if (deps.offerRecovery) responseFields.push(encoder.encode(RECOVERY_CAPABILITY));
+	const recoveryCapability = deps.offerRecovery
+		? deps.offerRecoveryNotice
+			? RECOVERY_NOTICE_CAPABILITY
+			: RECOVERY_CAPABILITY
+		: null;
+	if (recoveryCapability) responseFields.push(encoder.encode(recoveryCapability));
 	const responseBody = encodeFields(responseFields);
 	const transcript = concat(
 		frame,
@@ -364,7 +374,7 @@ export async function acceptHandshakeInit(
 		responseFrame,
 		peerSpki,
 		psk,
-		awaitRecoveryConfirmation: deps.offerRecovery === true,
+		recoveryCapability,
 	});
 }
 
@@ -386,6 +396,7 @@ export async function completeHandshake(
 			hubSpki: Uint8Array;
 			psk: Uint8Array | null;
 			recoveryOffered: boolean;
+			recoveryCapability: RecoveryCapability | null;
 		},
 		HandshakeError
 	>
@@ -401,7 +412,12 @@ export async function completeHandshake(
 	if (!fields) return fail("malformed", "HANDSHAKE_RESPONSE framing is invalid");
 	const [hubSiteIdBytes, serverNonce, ciphertext] = fields;
 	const [signature, confirmation] = fields.slice(-2);
-	if (extended && text(extended[3]) !== RECOVERY_CAPABILITY) {
+	const recoveryCapability = extended ? text(extended[3]) : null;
+	if (
+		recoveryCapability !== null &&
+		recoveryCapability !== RECOVERY_CAPABILITY &&
+		recoveryCapability !== RECOVERY_NOTICE_CAPABILITY
+	) {
 		return fail("malformed", "HANDSHAKE_RESPONSE capability is unknown");
 	}
 
@@ -442,5 +458,11 @@ export async function completeHandshake(
 			"hub key confirmation failed: the pre-shared key differs or is configured on only one side",
 		);
 	}
-	return ok({ sessionKey, hubSpki, psk, recoveryOffered: extended !== null });
+	return ok({
+		sessionKey,
+		hubSpki,
+		psk,
+		recoveryOffered: recoveryCapability !== null,
+		recoveryCapability,
+	});
 }
