@@ -863,6 +863,8 @@ describe("ClientConnection type and WS message schemas", () => {
 				prepare: (_sql: string) => ({
 					run: () => {},
 				}),
+				// Synced writes append to the changelog inside their own transaction.
+				inTransaction: true,
 				transaction: (fn: () => unknown) => () => {
 					fn();
 					return "mock-hlc";
@@ -928,6 +930,8 @@ describe("ClientConnection type and WS message schemas", () => {
 					get: () => null,
 					run: () => {},
 				}),
+				// Synced writes append to the changelog inside their own transaction.
+				inTransaction: true,
 				transaction: (fn: () => unknown) => () => {
 					fn();
 					return "mock-hlc";
@@ -991,6 +995,8 @@ describe("ClientConnection type and WS message schemas", () => {
 				prepare: (_sql: string) => ({
 					run: () => {},
 				}),
+				// Synced writes append to the changelog inside their own transaction.
+				inTransaction: true,
 				transaction: (fn: () => unknown) => () => {
 					fn();
 					return "mock-hlc";
