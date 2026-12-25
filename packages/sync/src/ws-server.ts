@@ -6,6 +6,7 @@ import {
 	HandshakeReplayCache,
 } from "./handshake.js";
 import type { KeyManager } from "./key-manager.js";
+import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "./recovery-capability.js";
 import type {
 	ChangelogAckPayload,
 	ChangelogPushPayload,
@@ -36,7 +37,8 @@ export interface WsConnectionData {
 	 * while HANDSHAKE_INIT verifies. Until the socket reaches `authenticated` it
 	 * is never registered with the connection manager or the transport.
 	 */
-	phase: "pending" | "handshaking" | "authenticated";
+	phase: "pending" | "handshaking" | "awaiting-finish" | "authenticated";
+	offerRecovery?: boolean;
 }
 
 /**
@@ -106,6 +108,7 @@ export interface WsServerConfig {
 			ownerId?: string,
 		) => void;
 		removePeer: (peerSiteId: string) => void;
+		recordRecoveryCapability?: (peerSiteId: string, credentialsStillCurrent: () => boolean) => void;
 		handleChangelogPush: (peerSiteId: string, payload: ChangelogPushPayload) => void;
 		handleChangelogAck: (peerSiteId: string, payload: ChangelogAckPayload) => void;
 		drainChangelog: (peerSiteId: string, opts?: { reconnect?: boolean }) => void;
@@ -252,6 +255,8 @@ export function createWsHandlers(config: WsServerConfig): {
 			fingerprint: "",
 			sendState: "ready",
 			phase: "pending",
+			offerRecovery:
+				new URL(req.url).searchParams.get(RECOVERY_UPGRADE_PARAM) === RECOVERY_CAPABILITY,
 		};
 		if (!server.upgrade(req, { data: pending })) {
 			logger?.warn("WS upgrade failed to upgrade connection");
@@ -270,6 +275,7 @@ export function createWsHandlers(config: WsServerConfig): {
 		ReturnType<typeof setTimeout>
 	>();
 	const closedSockets = new WeakSet<ServerWebSocket<WsConnectionData>>();
+	const pendingRecovery = new WeakMap<ServerWebSocket<WsConnectionData>, () => boolean>();
 
 	const clearHandshakeTimer = (ws: ServerWebSocket<WsConnectionData>): void => {
 		const timer = handshakeTimers.get(ws);
@@ -296,6 +302,7 @@ export function createWsHandlers(config: WsServerConfig): {
 			keyManager,
 			hubSiteId: keyManager.getLocalSiteId(),
 			replayCache,
+			offerRecovery: ws.data.offerRecovery,
 		});
 		if (closedSockets.has(ws)) return;
 		if (!result.ok) {
@@ -307,28 +314,42 @@ export function createWsHandlers(config: WsServerConfig): {
 			ws.close(closeCodeFor(result.error), "Handshake rejected");
 			return;
 		}
-		clearHandshakeTimer(ws);
-		pendingSockets.delete(ws);
 		const { peerSiteId, fingerprint, sessionKey, responseFrame, peerSpki, psk } = result.value;
 		// Verification yields. Do not activate a handshake using superseded credentials.
-		if (
-			keyManager.getPeerSigningKey(peerSiteId) !== peerSpki ||
-			keyManager.getPsk(peerSiteId) !== psk
-		) {
+		const credentialsStillCurrent = () =>
+			keyManager.getPeerSigningKey(peerSiteId) === peerSpki &&
+			keyManager.getPsk(peerSiteId) === psk;
+		if (!credentialsStillCurrent()) {
 			ws.close(HandshakeCloseCode.UNAUTHORIZED, "Peer credentials changed");
 			return;
 		}
 		ws.data.siteId = peerSiteId;
 		ws.data.fingerprint = fingerprint;
 		ws.data.symmetricKey = sessionKey;
-		ws.data.phase = "authenticated";
+		if (result.value.awaitRecoveryConfirmation) {
+			pendingRecovery.set(ws, credentialsStillCurrent);
+			ws.data.phase = "awaiting-finish";
+			ws.send(responseFrame, true);
+			return;
+		}
 		// The response must precede every encrypted frame activatePeer() triggers.
 		ws.send(responseFrame, true);
-		logger?.debug("WS handshake authenticated", { siteId: peerSiteId, fingerprint });
-		activatePeer(ws);
+		finishHandshake(ws);
 	};
 
-	const activatePeer = (ws: ServerWebSocket<WsConnectionData>): void => {
+	const finishHandshake = (ws: ServerWebSocket<WsConnectionData>, recovery?: () => boolean) => {
+		clearHandshakeTimer(ws);
+		pendingSockets.delete(ws);
+		pendingRecovery.delete(ws);
+		ws.data.phase = "authenticated";
+		logger?.debug("WS handshake authenticated", {
+			siteId: ws.data.siteId,
+			fingerprint: ws.data.fingerprint,
+		});
+		activatePeer(ws, recovery);
+	};
+
+	const activatePeer = (ws: ServerWebSocket<WsConnectionData>, recovery?: () => boolean): void => {
 		connectionManager.add(ws.data.siteId, ws);
 
 		// Wire up WsTransport peer
@@ -411,6 +432,7 @@ export function createWsHandlers(config: WsServerConfig): {
 				ping,
 				ws.data.siteId,
 			);
+			if (recovery) config.wsTransport.recordRecoveryCapability?.(ws.data.siteId, recovery);
 
 			// Register the cursor before replay. A new spoke pulls materialized
 			// rows separately to cover history that was already pruned.
@@ -450,6 +472,29 @@ export function createWsHandlers(config: WsServerConfig): {
 
 		message(ws, message) {
 			if (!isAuthenticated(ws)) {
+				if (ws.data.phase === "awaiting-finish") {
+					if (closedSockets.has(ws) || (ws.readyState ?? 1) >= 2) return;
+					const recovery = pendingRecovery.get(ws);
+					const decoded =
+						typeof message !== "string" && message[0] === WsMessageType.HANDSHAKE_FINISH
+							? decodeFrame(message, ws.data.symmetricKey)
+							: null;
+					if (
+						!decoded?.ok ||
+						decoded.value.type !== WsMessageType.HANDSHAKE_FINISH ||
+						!recovery?.()
+					) {
+						ws.close(HandshakeCloseCode.UNAUTHORIZED, "Recovery capability confirmation required");
+						return;
+					}
+					try {
+						finishHandshake(ws, recovery);
+					} catch (error) {
+						logger?.error("WS handshake activation failed", { error });
+						ws.close(1011, "Internal server error");
+					}
+					return;
+				}
 				const first = typeof message === "string" ? undefined : (message as Uint8Array)[0];
 				if (ws.data.phase !== "pending" || first !== WsMessageType.HANDSHAKE_INIT) {
 					logger?.warn("WS frame before handshake completed, closing connection");

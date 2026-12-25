@@ -169,11 +169,12 @@ HANDSHAKE_INIT     = 0x08 || suite_id || site_id || hub_site_id || timestamp (IS
                           || client_nonce (32 B) || ML-KEM-1024 public key (1568 B)
                           || ML-DSA-87 signature (4627 B)
 HANDSHAKE_RESPONSE = 0x09 || hub_site_id || server_nonce (32 B)
-                          || ML-KEM-1024 ciphertext (1568 B) || ML-DSA-87 signature (4627 B)
+                          || ML-KEM-1024 ciphertext (1568 B) || [capability]
+                          || ML-DSA-87 signature (4627 B)
                           || key_confirmation (32 B)
 
 spoke signs  "bound-sync-v2 handshake-init"     || INIT fields 1-6
-transcript = full HANDSHAKE_INIT frame || 0x09 || RESPONSE fields 1-3
+transcript = full HANDSHAKE_INIT frame || 0x09 || RESPONSE fields before signature
 hub signs    "bound-sync-v2 handshake-response" || transcript
 ikm         = shared_secret              (no pre-shared key)
             | shared_secret || psk       (pre-shared key configured, R-SE31)
@@ -193,11 +194,13 @@ Hub verification order, cheapest first:
 5. `client_nonce` not in the replay cache (else 4003). Only fully verified INITs enter the cache, which holds them for twice the timestamp window.
 6. `site_id` has an `ml-dsa-87` key in the keyring (else 4003).
 7. ML-DSA-87 signature verifies against that key (else 4003).
-8. Encapsulate to the ephemeral ML-KEM-1024 key, derive the session key with the PSK configured for `site_id` (if any), compute `key_confirmation`, send `HANDSHAKE_RESPONSE`, then register the connection and start the transport (snapshot seeding, changelog drain, spool drain).
+8. Encapsulate to the ephemeral ML-KEM-1024 key, derive the session key with the PSK configured for `site_id` (if any), compute `key_confirmation`, and send `HANDSHAKE_RESPONSE`. If no capability is offered, register the connection and start the transport. Otherwise, wait for the encrypted finish described below.
 
 Before step 1, a socket opened while 64 other sockets are unauthenticated is closed with 1013 (R-SE28).
 
 The spoke checks that `hub_site_id` is the configured hub, verifies the hub's ML-DSA-87 signature over the transcript against the hub's keyring key, decapsulates, derives the session key with the PSK configured for the hub (if any), and recomputes `key_confirmation`. A mismatch after a valid signature means the pre-shared keys disagree; the spoke records `psk_mismatch`, closes with 4009, and backs off (R-SE32). Because the transcript contains the whole INIT, a response minted for any other INIT fails verification. Frames that arrive while the spoke is still verifying the response are queued and processed once the session key exists. A spoke that sees no valid response within `sync.ws.handshake_timeout_ms` tears the socket down and reconnects with a fresh ephemeral key.
+
+The upgrade query parameter `sync_capability=change-log-recovery-v1` selects the optional capability field in the response. The query is not authenticated and grants no capability. A supporting hub adds the UTF-8 token `change-log-recovery-v1` to the signed transcript and key confirmation. After verification the spoke echoes that token in `HANDSHAKE_FINISH` (`0x0a`, encrypted payload `{"capability":"change-log-recovery-v1"}`) before sending regular traffic. A hub that offered the capability activates only after it authenticates this frame under the negotiated session key and rechecks the peer credentials, within the original handshake deadline. A legacy response omits the field and requires no finish. The INIT is identical in both modes.
 
 ---
 

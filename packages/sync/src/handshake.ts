@@ -2,13 +2,14 @@
 //
 // HANDSHAKE_INIT     = 0x08 || fields(suiteId, siteId, hubSiteId, timestamp, clientNonce,
 //                                      kemPublicKey, signature)
-// HANDSHAKE_RESPONSE = 0x09 || fields(hubSiteId, serverNonce, kemCiphertext, signature,
-//                                      keyConfirmation)
+// HANDSHAKE_RESPONSE = 0x09 || fields(hubSiteId, serverNonce, kemCiphertext,
+//                                      [capability], signature, keyConfirmation)
 //
 // Each field is a 4-byte big-endian length followed by its bytes. The spoke
 // signs INIT_LABEL || fields(first six INIT fields), binding the INIT to the
 // one hub it is addressed to. The hub signs RESPONSE_LABEL || transcript, where
-// transcript = full INIT frame || 0x09 || fields(first three RESPONSE fields).
+// transcript = full INIT frame || 0x09 || fields(RESPONSE fields before signature).
+// An offered capability requires the spoke's encrypted confirmation before hub activation.
 // Both sides derive the session key as
 // HKDF-SHA512(sharedSecret [|| psk], salt = "bound", info = "sync-v2" || suiteId || SHA-512(transcript)),
 // appending the per-peer pre-shared key when one is configured. keyConfirmation
@@ -21,6 +22,7 @@
 import type { Result } from "@bound/shared";
 import { err, ok } from "@bound/shared";
 import type { KeyManager } from "./key-manager.js";
+import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
 import type { CryptoSuite } from "./suites/index.js";
 import { WsMessageType } from "./ws-frames.js";
 
@@ -234,6 +236,8 @@ export interface AcceptedHandshake {
 	psk: Uint8Array | null;
 	/** The HANDSHAKE_RESPONSE frame to send back. */
 	responseFrame: Uint8Array;
+	/** The hub must wait for the encrypted capability confirmation before activation. */
+	awaitRecoveryConfirmation: boolean;
 }
 
 /**
@@ -252,6 +256,7 @@ export async function acceptHandshakeInit(
 		hubSiteId: string;
 		replayCache: HandshakeReplayCache;
 		now?: number;
+		offerRecovery?: boolean;
 	},
 ): Promise<Result<AcceptedHandshake, HandshakeError>> {
 	const suite = deps.keyManager.suite;
@@ -332,11 +337,9 @@ export async function acceptHandshakeInit(
 	}
 
 	const serverNonce = crypto.getRandomValues(new Uint8Array(NONCE_LENGTH));
-	const responseBody = encodeFields([
-		encoder.encode(deps.hubSiteId),
-		serverNonce,
-		encapsulated.ciphertext,
-	]);
+	const responseFields = [encoder.encode(deps.hubSiteId), serverNonce, encapsulated.ciphertext];
+	if (deps.offerRecovery) responseFields.push(encoder.encode(RECOVERY_CAPABILITY));
+	const responseBody = encodeFields(responseFields);
 	const transcript = concat(
 		frame,
 		new Uint8Array([WsMessageType.HANDSHAKE_RESPONSE]),
@@ -352,15 +355,17 @@ export async function acceptHandshakeInit(
 	// Re-frame with the signature and key confirmation appended.
 	const responseFrame = concat(
 		new Uint8Array([WsMessageType.HANDSHAKE_RESPONSE]),
-		encodeFields([
-			encoder.encode(deps.hubSiteId),
-			serverNonce,
-			encapsulated.ciphertext,
-			hubSignature,
-			confirmation,
-		]),
+		encodeFields([...responseFields, hubSignature, confirmation]),
 	);
-	return ok({ peerSiteId: siteId, fingerprint, sessionKey, responseFrame, peerSpki, psk });
+	return ok({
+		peerSiteId: siteId,
+		fingerprint,
+		sessionKey,
+		responseFrame,
+		peerSpki,
+		psk,
+		awaitRecoveryConfirmation: deps.offerRecovery === true,
+	});
 }
 
 /**
@@ -375,7 +380,15 @@ export async function completeHandshake(
 	pending: PendingClientHandshake,
 	deps: { keyManager: KeyManager; hubSiteId: string },
 ): Promise<
-	Result<{ sessionKey: Uint8Array; hubSpki: Uint8Array; psk: Uint8Array | null }, HandshakeError>
+	Result<
+		{
+			sessionKey: Uint8Array;
+			hubSpki: Uint8Array;
+			psk: Uint8Array | null;
+			recoveryOffered: boolean;
+		},
+		HandshakeError
+	>
 > {
 	const suite = deps.keyManager.suite;
 	const kemScheme = suite.kem;
@@ -383,9 +396,14 @@ export async function completeHandshake(
 	if (responseFrame[0] !== WsMessageType.HANDSHAKE_RESPONSE) {
 		return fail("malformed", "expected HANDSHAKE_RESPONSE");
 	}
-	const fields = decodeFields(responseFrame.subarray(1), 5);
+	const extended = decodeFields(responseFrame.subarray(1), 6);
+	const fields = extended ?? decodeFields(responseFrame.subarray(1), 5);
 	if (!fields) return fail("malformed", "HANDSHAKE_RESPONSE framing is invalid");
-	const [hubSiteIdBytes, serverNonce, ciphertext, signature, confirmation] = fields;
+	const [hubSiteIdBytes, serverNonce, ciphertext] = fields;
+	const [signature, confirmation] = fields.slice(-2);
+	if (extended && text(extended[3]) !== RECOVERY_CAPABILITY) {
+		return fail("malformed", "HANDSHAKE_RESPONSE capability is unknown");
+	}
 
 	const hubSiteId = text(hubSiteIdBytes);
 	if (hubSiteId !== deps.hubSiteId) {
@@ -405,7 +423,7 @@ export async function completeHandshake(
 	const transcript = concat(
 		pending.frame,
 		new Uint8Array([WsMessageType.HANDSHAKE_RESPONSE]),
-		encodeFields(fields.slice(0, 3)),
+		encodeFields(fields.slice(0, -2)),
 	);
 	let valid = false;
 	try {
@@ -424,5 +442,5 @@ export async function completeHandshake(
 			"hub key confirmation failed: the pre-shared key differs or is configured on only one side",
 		);
 	}
-	return ok({ sessionKey, hubSpki, psk });
+	return ok({ sessionKey, hubSpki, psk, recoveryOffered: extended !== null });
 }

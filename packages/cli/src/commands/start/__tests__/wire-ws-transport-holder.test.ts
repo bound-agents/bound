@@ -32,6 +32,7 @@ function makeSpyTransport() {
 	const transport = Object.assign(marker, {
 		addPeer: record("addPeer"),
 		removePeer: record("removePeer"),
+		recordRecoveryCapability: record("recordRecoveryCapability"),
 		handleChangelogPush: record("handleChangelogPush"),
 		handleChangelogAck: record("handleChangelogAck"),
 		drainChangelog: record("drainChangelog"),

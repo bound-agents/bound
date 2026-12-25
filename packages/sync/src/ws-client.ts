@@ -10,6 +10,7 @@ import {
 import type { KeyManager } from "./key-manager.js";
 import { DEFAULT_PARTIAL_WEDGE_THRESHOLD, PartialWedgeDetector } from "./partial-wedge.js";
 import { getPeerCursor, incrementSyncErrors, resetSyncErrors } from "./peer-cursor.js";
+import { RECOVERY_CAPABILITY, RECOVERY_UPGRADE_PARAM } from "./recovery-capability.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
 	RelayAckPayload,
@@ -220,7 +221,9 @@ export class WsSyncClient {
 				this.config.privateKey,
 			);
 			this.pendingHandshake = pending;
-			const ws = new WebSocket(wsUrl);
+			const dialUrl = new URL(wsUrl);
+			dialUrl.searchParams.set(RECOVERY_UPGRADE_PARAM, RECOVERY_CAPABILITY);
+			const ws = new WebSocket(dialUrl.toString());
 			this.ws = ws;
 			this.handshakeSpan?.phase("upgrade");
 			ws.binaryType = "nodebuffer" as BinaryType;
@@ -743,6 +746,16 @@ export class WsSyncClient {
 				) {
 					this.reconnectAfterCredentialChange();
 					return;
+				}
+				if (result.value.recoveryOffered) {
+					// Only echo a capability from a verified response. Send before any
+					// regular traffic so the hub can safely activate the connection.
+					const finish = encodeFrame(
+						WsMessageType.HANDSHAKE_FINISH,
+						{ capability: RECOVERY_CAPABILITY },
+						result.value.sessionKey,
+					);
+					ws.send(new Uint8Array(finish));
 				}
 				const backlog = this.handshakeBacklog ?? [];
 				this.pendingHandshake = null;

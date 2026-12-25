@@ -763,6 +763,25 @@ export class WsTransport {
 		});
 	}
 
+	// Capability is learned from an authenticated handshake, never a replicated host row.
+	// Keep it across an ordinary disconnect, but fail closed on process restart.
+	private recoveryPeers = new Map<string, () => boolean>();
+
+	recordRecoveryCapability(peerSiteId: string, credentialsStillCurrent: () => boolean): void {
+		if (this.config.isHub && this.hasPeer(peerSiteId)) {
+			this.recoveryPeers.set(peerSiteId, credentialsStillCurrent);
+		}
+	}
+
+	/** An offline spoke can be excluded only while its authenticated credentials still match. */
+	canPrunePastAck(peerSiteId: string): boolean {
+		return (
+			this.config.isHub === true &&
+			!this.hasPeer(peerSiteId) &&
+			this.recoveryPeers.get(peerSiteId)?.() === true
+		);
+	}
+
 	/**
 	 * Register a peer connection (called when WS connects).
 	 * Also stores the symmetric key for frame encryption/decryption.
@@ -774,6 +793,8 @@ export class WsTransport {
 		ping?: () => void,
 		ownerId?: string,
 	): void {
+		// A new session must prove its own capability, including after a downgrade.
+		this.recoveryPeers.delete(peerSiteId);
 		const replacedPeer = this.peerConnections.get(peerSiteId);
 		const replacesExistingPeer = replacedPeer !== undefined;
 		this.peerConnections.set(peerSiteId, {
@@ -4968,7 +4989,8 @@ export class WsTransport {
 		if (!this.config.isHub) return;
 
 		// Row pull merges materialized state; it proves neither that the inbound
-		// outbox drained nor that the spoke applied an outbound HLC prefix.
+		// outbox drained nor that the spoke applied an outbound HLC prefix. No
+		// row-pull outcome (including zero failures) can retire a recovery obligation.
 		if (Number.isSafeInteger(payload.failed) && (payload.failed ?? 0) > 0) {
 			this.config.logger?.warn("[row-pull] Peer reported incomplete apply", {
 				peerSiteId,

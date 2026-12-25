@@ -1276,6 +1276,16 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// This local record outlives sockets and sync_state cursor resets. Only a
+	// verified recovery protocol may retire it; do not cascade cursor deletion.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_obligations (
+			peer_site_id       TEXT PRIMARY KEY,
+			first_missed_hlc   TEXT NOT NULL,
+			pruned_through_hlc TEXT NOT NULL CHECK (pruned_through_hlc >= first_missed_hlc)
+		) STRICT
+	`);
+
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):
 	// last_confirmed is the peer-acknowledged watermark, advanced ONLY on

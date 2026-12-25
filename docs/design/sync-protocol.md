@@ -145,9 +145,11 @@ Two read helpers govern safety-critical boundaries:
 
 `createWsHandlers({ connectionManager, keyManager, wsTransport, ... })` mounts at `/sync/ws`. `handleUpgrade` upgrades every request into `WsConnectionData` with `phase: "pending"` without registering the socket in `WsConnectionManager` or `WsTransport`, preventing unauthenticated dials from evicting a live spoke (`1008`).
 
-1. **Pending-socket caps:** `open(ws)` enforces `maxPendingHandshakes` (default `64`, closing excess sockets with `1013` before reading any frame) and arms `handshakeTimeoutMs` (default `20,000ms`, closing stalled sockets with `4008`). Any frame other than `HANDSHAKE_INIT` (`0x08`) while unauthenticated closes `4003`.
+1. **Pending-socket caps:** `open(ws)` enforces `maxPendingHandshakes` (default `64`, closing excess sockets with `1013` before reading any frame) and arms `handshakeTimeoutMs` (default `20,000ms`, closing stalled sockets with `4008`). A new socket accepts only `HANDSHAKE_INIT` (`0x08`; unexpected frames close `4003`). If the hub offers the recovery capability, the pending socket then requires a valid `HANDSHAKE_FINISH` before activation.
 2. **Cheapest-first verification (`acceptHandshakeInit`):** Framing -> `suiteId === suite.id` (mismatch closes `4001` before signature work) -> `addressedHub === hubSiteId` (closes `4004`, preventing cross-hub or drain-cutover replay) -> timestamp within `±5m` -> `HandshakeReplayCache` (10-minute client-nonce window) -> `keyring` `ml-dsa-87` SPKI lookup -> ML-DSA-87 signature verification (failures close `4003`).
-3. **Key agreement and peer activation:** The hub encapsulates to the spoke's ephemeral ML-KEM-1024 key, derives the 32-byte session key, sends `HANDSHAKE_RESPONSE` (`0x09`) signed over the full transcript plus the 32-byte `keyConfirmation` tag, and then calls `activatePeer` (`connectionManager.add` — closing any superseded connection for that `siteId` with `1008` — `wsTransport.addPeer`, `seedNewPeer`, `drainChangelog`, and `drainDurableWorkSpool(siteId, "reconnect")`). On the spoke, frames arriving while `completeHandshake` verifies are queued in `handshakeBacklog` and processed in order once `handleOpen` completes.
+3. **Key agreement:** The hub encapsulates to the spoke's ephemeral ML-KEM-1024 key and derives the 32-byte session key. `HANDSHAKE_RESPONSE` (`0x09`) carries the hub's transcript signature and 32-byte `keyConfirmation`. The spoke verifies both before sending regular traffic. The spoke queues frames arriving during verification and processes them in order after `handleOpen`.
+4. **Recovery capability:** Current spokes add `sync_capability=change-log-recovery-v1` to the upgrade URL. The hint selects response framing; it grants no capability by itself. The hub puts the versioned capability before the response signature so the signed transcript and key confirmation cover it. The spoke echoes it in an encrypted `HANDSHAKE_FINISH` (`0x0a`) before normal traffic. The hub verifies the finish under that socket's session key and checks that the accepted credentials are still current. Until then the socket remains pending under the handshake deadline and cannot replace an active session. Without the hint, the hub sends the original five fields and expects no finish. The INIT format stays unchanged in both cases. v0.0.333 hubs route by URL pathname and ignore the hint; current spokes send no finish to a hub that replies in the original format.
+5. **Peer activation:** The hub registers the authenticated socket in `WsConnectionManager` (closing any superseded connection for that `siteId` with `1008`), calls `wsTransport.addPeer`, records the negotiated capability if present, calls `seedNewPeer`, and drains changelog and durable work.
 
 ### `WsSyncClient` Lifecycle, Reconnection, and Watchdogs
 
@@ -219,7 +221,8 @@ Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 +
 | `0x03`–`0x06` | `RELAY_SEND`, `RELAY_DELIVER`, `RELAY_ACK`, `DRAIN_REQUEST` | legacy | Retained in codec only so stale peers do not flap; receivers warn/debug-log and drop without acking |
 | `0x07` | `DRAIN_COMPLETE` | sender -> peer | `{ success: boolean }` end-of-catch-up marker after `drainChangelog` finishes |
 | `0x08` | `HANDSHAKE_INIT` | spoke -> hub | Plaintext signed ML-DSA-87 + ephemeral ML-KEM-1024 init bound to `hubSiteId` |
-| `0x09` | `HANDSHAKE_RESPONSE` | hub -> spoke | Plaintext signed ML-KEM-1024 ciphertext + 32-byte HMAC key confirmation |
+| `0x09` | `HANDSHAKE_RESPONSE` | hub -> spoke | Plaintext signed ML-KEM-1024 ciphertext, optional recovery capability, and 32-byte HMAC key confirmation |
+| `0x0a` | `HANDSHAKE_FINISH` | spoke -> hub | Encrypted confirmation of the offered recovery capability, not an acknowledgement of replicated state |
 | `0x10` | `SNAPSHOT_BEGIN` | hub -> spoke | `{ snapshot_hlc, tables }` start of full-DB snapshot stream |
 | `0x11` | `SNAPSHOT_CHUNK` | hub -> spoke | `{ table_name, offset, rows, last, col_chunk_*? }` row batch or oversized-column chunk |
 | `0x12` | `SNAPSHOT_END` | hub -> spoke | `{ table_count, row_count }` end of snapshot stream |
@@ -251,6 +254,14 @@ At boot, `drainFreelistOnStartup(db)` runs `PRAGMA incremental_vacuum(freePages)
 3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour.
 4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `boundctl workspool purge`.
 5. **`runIncrementalVacuum(db)`:** Runs `PRAGMA incremental_vacuum(8192)` (`32 MiB` reclaimed per tick at `4 KiB` pages).
+
+### Durable recovery obligation
+
+Normal pruning does not consult capability advertisements and never deletes past a tracked peer's acknowledgement. A negotiated capability is local to the hub and remembered across socket disconnects only while the handshake's credentials still match the keyring and PSK. A replacement socket must negotiate again; after a hub restart there is no cached capability. Connected and non-capable peers pin the test deletion path as well.
+
+The test-only deletion entry point accepts an explicit candidate cutoff, clamps it to the acknowledgements of peers that still pin retention, then selects at most 1,000 HLCs. In one immediate write transaction it records each affected peer's first unacknowledged deleted HLC and the last HLC actually deleted in `sync_recovery_obligations`. Later batches can widen but never shrink that gap. If deletion rolls back, so does the obligation write. The table is host-local and carries no foreign key to `sync_state`: deleting or recreating a cursor cannot erase the obligation. An obligation with no cursor pins the test deletion path.
+
+There is no clearance path in this slice. An interrupted or incomplete row pull, bare ACK, or zero-failure outcome ACK proves neither convergence nor delivery of the pruned prefix. Normal replay is unchanged; a distinct verified recovery ACK, replay and watermark fencing, and a retention cap are prerequisites for enabling beyond-ACK deletion. The production pruning loop has no caller or flag for the test entry point.
 
 ---
 

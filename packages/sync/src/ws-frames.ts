@@ -2,6 +2,7 @@
 
 import type { Result } from "@bound/shared";
 import { decryptBody, encryptBody } from "./encryption.js";
+import { RECOVERY_CAPABILITY } from "./recovery-capability.js";
 
 export enum WsMessageType {
 	CHANGELOG_PUSH = 0x01,
@@ -14,6 +15,7 @@ export enum WsMessageType {
 	/** Plaintext in-band handshake (handshake suites only); never passes through encode/decodeFrame. */
 	HANDSHAKE_INIT = 0x08,
 	HANDSHAKE_RESPONSE = 0x09,
+	HANDSHAKE_FINISH = 0x0a,
 	SNAPSHOT_BEGIN = 0x10,
 	SNAPSHOT_CHUNK = 0x11,
 	SNAPSHOT_END = 0x12,
@@ -315,6 +317,7 @@ export type ErrorPayload = {
 };
 
 export type WsFrame =
+	| { type: WsMessageType.HANDSHAKE_FINISH; payload: { capability: typeof RECOVERY_CAPABILITY } }
 	| {
 			type: WsMessageType.CHANGELOG_PUSH;
 			payload: ChangelogPushPayload;
@@ -493,6 +496,8 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 	const p = payload as Record<string, unknown>;
 
 	switch (type) {
+		case WsMessageType.HANDSHAKE_FINISH:
+			return p.capability === RECOVERY_CAPABILITY;
 		case WsMessageType.CHANGELOG_PUSH:
 			// Required: entries array
 			return Array.isArray(p.entries);
