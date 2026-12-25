@@ -7,11 +7,12 @@ import type {
 import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
-import { Box } from "ink";
+import { Box, type DOMElement, useBoxMetrics } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { McpServerConfig } from "../config";
 import type { AppLogger } from "../logging";
+import type { ApprovalQueue } from "../mcp/approval";
 import type { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
 import { createInstalledBuildCheck, type InstalledBuildCheck } from "../session/installed-build";
@@ -33,6 +34,7 @@ import {
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import type { ResolvedShell } from "../tools/shell";
 import type { ToolHandler } from "../tools/types";
+import { ApprovalPrompt, useApprovalCurrent } from "./components/ApprovalPrompt";
 import { ElicitationPrompt, useElicitationCurrent } from "./components/ElicitationPrompt";
 import { useCancelHandler } from "./hooks/useCancelHandler";
 import { useConnectionState } from "./hooks/useConnectionState";
@@ -40,6 +42,7 @@ import { useFullscreenTerminal } from "./hooks/useFullscreenTerminal";
 import { useMcpServers } from "./hooks/useMcpServers";
 import { useMessages } from "./hooks/useMessages";
 import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
+import { useTerminalSize } from "./hooks/useTerminalSize";
 import { localAbortControllers, useToolCalls } from "./hooks/useToolCalls";
 import {
 	annotateMessagesWithProvenance,
@@ -59,6 +62,10 @@ import { McpView } from "./views/McpView";
 import { type PickerMode, PickerView } from "./views/PickerView";
 import { truncateLabel } from "./views/picker-label";
 
+/** Smallest approval card: borders, header, one argument line, notice, controls. */
+const APPROVAL_MIN_CARD_ROWS = 6;
+/** Chat rows (composer and footer) kept on screen below an open prompt. */
+const CHAT_MIN_ROWS_BELOW_PROMPT = 4;
 const NULL_TERMINAL_TITLE = new TerminalTitleController(
 	{ isTTY: false, write: () => undefined },
 	{ TERM: "dumb" },
@@ -133,6 +140,8 @@ export interface AppProps {
 	mcpManager: McpServerManager;
 	/** Queue of server-initiated MCP elicitations (#525) the TUI prompts for. */
 	elicitations?: ElicitationQueue;
+	/** Approval prompts for boundless-local MCP tools listed in `confirm` (#839). */
+	approvals?: ApprovalQueue;
 	mcpConfigs: McpServerConfig[];
 	logger: AppLogger;
 	initialMessages: Message[];
@@ -192,6 +201,7 @@ export function App({
 	hostname,
 	mcpManager,
 	elicitations,
+	approvals,
 	mcpConfigs,
 	logger,
 	initialMessages,
@@ -265,6 +275,7 @@ export function App({
 		useMemo(() => sandboxOverrides.resolverFor(viewThreadId), [sandboxOverrides, viewThreadId]),
 		state.threadId ?? undefined,
 		logger,
+		approvals?.approve,
 	);
 	const { runningCount: mcpServerCount } = useMcpServers(mcpManager);
 	const connectionState = useConnectionState(client);
@@ -1079,11 +1090,34 @@ export function App({
 	// An open elicitation prompt owns the keyboard: ChatView must not also
 	// receive the answer keystrokes (Enter would send a chat message).
 	const elicitationOpen = useElicitationCurrent(elicitations) !== null;
+	const approvalOpen = useApprovalCurrent(approvals) !== null;
+	// The prompts draw above ChatView, whose frame otherwise fills the terminal:
+	// ChatView gives up the prompts' measured height so the whole Ink output
+	// stays within the screen and nothing scrolls off the top.
+	const { rows: termRows } = useTerminalSize();
+	const promptRef = useRef<DOMElement>(null);
+	const promptMetrics = useBoxMetrics(promptRef);
+	const promptRows =
+		(elicitationOpen || approvalOpen) && promptMetrics.hasMeasured ? promptMetrics.height : 0;
+	const approvalMaxRows = Math.min(
+		Math.max(1, termRows - 3),
+		Math.max(APPROVAL_MIN_CARD_ROWS, termRows - 1 - CHAT_MIN_ROWS_BELOW_PROMPT),
+	);
 
 	// View routing
 	return (
 		<Box flexDirection="column">
-			{elicitations && <ElicitationPrompt queue={elicitations} />}
+			<Box ref={promptRef} flexDirection="column" flexShrink={0}>
+				{approvals && (
+					<ApprovalPrompt
+						queue={approvals}
+						isActive={state.view === "chat"}
+						maxRows={approvalMaxRows}
+						drawnRows={promptRows}
+					/>
+				)}
+				{elicitations && <ElicitationPrompt queue={elicitations} isActive={!approvalOpen} />}
+			</Box>
 			<ChatView
 				key={state.viewEpoch}
 				client={client}
@@ -1119,7 +1153,8 @@ export function App({
 				onBannerDismiss={handleDismissBanner}
 				onSendMessage={handleSendMessage}
 				active={state.view === "chat"}
-				inputCaptured={elicitationOpen}
+				inputCaptured={elicitationOpen || approvalOpen}
+				reservedRows={promptRows}
 				sandbox={sandbox}
 				sandboxOverrides={sandboxOverrides}
 				sandboxAvailable={sandboxAvailable}

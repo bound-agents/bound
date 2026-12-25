@@ -20,6 +20,24 @@ export interface ToolCallContext {
 	sandbox?: ResolvedSandboxConfig;
 	/** Live status updates from a long-running tool (MCP `notifications/progress`, #521). */
 	onProgress?: (status: string) => void;
+	/**
+	 * Ask the session's operator to approve one call to an MCP tool listed in
+	 * `confirm` (#839). Resolves true only for an explicit allow; the signal
+	 * aborts on timeout, cancellation, or disconnect. Absent → the surface
+	 * cannot prompt and the call is refused.
+	 */
+	approveMcpCall?: (request: McpCallApprovalRequest, signal: AbortSignal) => Promise<boolean>;
+}
+
+/** One MCP tool call awaiting approval: exactly the arguments it will run with. */
+export interface McpCallApprovalRequest {
+	serverName: string;
+	toolName: string;
+	/** Namespaced boundless tool name (`boundless_mcp_<server>_<tool>`). */
+	callName: string;
+	arguments: Record<string, unknown>;
+	/** Which thread (and aux agent) issued the call, shown on the prompt. */
+	requester?: { threadId?: string; agentName?: string };
 }
 
 export type ToolHandler = (

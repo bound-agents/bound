@@ -381,6 +381,12 @@ export interface ChatViewProps {
 	 */
 	inputCaptured?: boolean;
 	/**
+	 * Rows App draws above ChatView (an open approval or elicitation prompt).
+	 * The fullscreen frame shrinks by this much so the whole output fits the
+	 * terminal and the prompt is not scrolled off the top. Defaults to 0.
+	 */
+	reservedRows?: number;
+	/**
 	 * Base resolved filesystem sandbox config (from `config.sandbox`), before any
 	 * per-thread `/sandbox` override. The status readout and the effective-config
 	 * computation start from this.
@@ -472,6 +478,7 @@ export function ChatView({
 	onSendMessage,
 	active = true,
 	inputCaptured = false,
+	reservedRows = 0,
 	sandbox = DISABLED_SANDBOX,
 	sandboxOverrides: providedSandboxOverrides,
 	sandboxAvailable = null,
@@ -878,7 +885,7 @@ export function ChatView({
 	const [viewport, setViewport] = useState<ViewportState>(PINNED_VIEWPORT);
 	const chromeRef = useRef<DOMElement>(null);
 	const chromeMetrics = useBoxMetrics(chromeRef);
-	const frameRows = Math.max(2, termRows - FULLSCREEN_FRAME_SLACK_ROWS);
+	const frameRows = Math.max(2, termRows - FULLSCREEN_FRAME_SLACK_ROWS - Math.max(0, reservedRows));
 	const chromeRows = chromeMetrics.hasMeasured
 		? chromeMetrics.height
 		: FULLSCREEN_CHROME_ESTIMATE_ROWS;

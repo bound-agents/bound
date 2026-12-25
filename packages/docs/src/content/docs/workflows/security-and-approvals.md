@@ -113,7 +113,7 @@ See the [`allowlist` section reference](/bound/reference/configuration/#allowlis
 
 Combine approval gates, network egress rules, and user mapping with per-tool and per-workspace controls:
 
-- **MCP tool restrictions:** In the `mcp` section of `config/config.json` (or `config/config.js`), set `allow_tools` to expose only the tools the agent needs from each MCP server. Calls to tools listed in `confirm` are refused, not queued for approval. See [Connect MCP servers](/bound/integrations/mcp-servers/).
+- **MCP tool restrictions:** In the `mcp` section of `config/config.json` (or `config/config.js`), set `allow_tools` to expose only the tools the agent needs from each MCP server. Bound refuses calls to tools listed in `confirm`; `boundless` asks before each call to a listed tool on its own servers. See [Connect MCP servers](/bound/integrations/mcp-servers/).
 - **Per-thread terminal sandbox overrides:** In the `boundless` terminal client, shell commands and host file writes stay confined to the working directory and temporary directories by default. Operators can inspect or temporarily loosen confinement for one thread with `/sandbox`, `/sandbox allow <path>`, `/sandbox off`, and `/sandbox on`; the agent cannot change its own confinement. See [Override the sandbox for one thread](/bound/interfaces/boundless/#override-the-sandbox-for-one-thread).
 
 :::danger[Exposing Bound beyond loopback]

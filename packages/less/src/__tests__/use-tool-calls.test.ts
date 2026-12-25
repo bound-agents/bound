@@ -11,6 +11,18 @@ import { useToolCalls } from "../tui/hooks/useToolCalls";
 /** Let React effects flush. */
 const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
 
+/**
+ * Wait until `ready()` holds (or a generous deadline passes) so the following
+ * assertion sees the committed render, however long React takes to flush
+ * under a loaded full-suite run. The assertion itself stays exact.
+ */
+async function waitFor(ready: () => boolean, timeoutMs = 5000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!ready() && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
 type EventHandler = (...args: unknown[]) => void;
 
 interface MockClient extends BoundClient {
@@ -199,7 +211,7 @@ describe("useToolCalls", () => {
 		await tick();
 
 		const pending = client.fireToolCall(callRequest());
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size >= 1);
 		expect(h.result().inFlightTools.size).toBe(1);
 		const inflight = h.result().inFlightTools.get("c1");
 		expect(inflight?.toolName).toBe("read");
@@ -208,7 +220,7 @@ describe("useToolCalls", () => {
 
 		release();
 		await pending;
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size === 0);
 		expect(h.result().inFlightTools.size).toBe(0);
 	});
 
@@ -228,13 +240,13 @@ describe("useToolCalls", () => {
 		await tick();
 
 		const pending = client.fireToolCall(callRequest());
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size >= 1);
 		expect(h.result().inFlightTools.size).toBe(1);
 
 		client.emit("tool:cancel", { callId: "c1", threadId: "unrelated" });
 		expect(capturedSignal?.aborted).toBe(false);
 		client.emit("tool:cancel", { callId: "c1", threadId: "t1" });
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size === 0);
 		expect(capturedSignal?.aborted).toBe(true);
 		expect(h.result().inFlightTools.size).toBe(0);
 
@@ -263,14 +275,14 @@ describe("useToolCalls", () => {
 			// #324: additive payload field; the TUI ignores it.
 			call_id: "call-1",
 		});
-		await tick();
+		await waitFor(() => h.result().inFlightTools.has("aux:aux1"));
 		const card = h.result().inFlightTools.get("aux:aux1");
 		expect(card?.toolName).toBe("aux");
 		expect(card?.threadId).toBe("parent");
 		expect(card?.args).toMatchObject({ action: "invoke", name: "implementer", thread_id: "aux1" });
 
 		client.emit("aux:completed", { thread_id: "aux1", call_id: "call-1" });
-		await tick();
+		await waitFor(() => !h.result().inFlightTools.has("aux:aux1"));
 		expect(h.result().inFlightTools.get("aux:aux1")).toBeUndefined();
 	});
 
@@ -288,7 +300,7 @@ describe("useToolCalls", () => {
 					tool: "bms_bash",
 					args,
 				});
-				await tick();
+				await waitFor(() => h.result().inFlightTools.has("daemon-call"));
 				const card = h.result().inFlightTools.get("daemon-call");
 				expect(card).toMatchObject({
 					daemonOwned: true,
@@ -317,7 +329,7 @@ describe("useToolCalls", () => {
 						client.emit("connection:state", "connected");
 						break;
 				}
-				await tick();
+				await waitFor(() => !h.result().inFlightTools.has("daemon-call"));
 				expect(h.result().inFlightTools.has("daemon-call")).toBe(false);
 			} finally {
 				h.unmount();
@@ -342,11 +354,11 @@ describe("useToolCalls", () => {
 
 		const p1 = client.fireToolCall(callRequest({ call_id: "a" }));
 		const p2 = client.fireToolCall(callRequest({ call_id: "b" }));
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size >= 2);
 		expect(h.result().inFlightTools.size).toBe(2);
 
 		h.result().abortAll();
-		await tick();
+		await waitFor(() => h.result().inFlightTools.size === 0);
 		expect(h.result().inFlightTools.size).toBe(0);
 		expect(signals.every((s) => s.aborted)).toBe(true);
 
@@ -381,7 +393,7 @@ describe("useToolCalls", () => {
 		const pending = client.fireToolCall(
 			callRequest({ arguments: undefined as unknown as Record<string, unknown> }),
 		);
-		await tick();
+		await waitFor(() => h.result().inFlightTools.has("c1"));
 		expect(h.result().inFlightTools.get("c1")?.args).toEqual({});
 		release();
 		await pending;

@@ -38,7 +38,6 @@ export interface TransitionParams {
 	mcpConfigs: McpServerConfig[];
 	logger: AppLogger;
 	inFlightTools: Map<string, AbortController>;
-	confirmFn?: (toolName: string) => Promise<boolean>;
 	model?: string | null;
 	/** Resolved shell for the bash-family tool, threaded into re-attach. */
 	shell: ResolvedShell;
@@ -85,7 +84,6 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 		mcpConfigs,
 		logger,
 		inFlightTools,
-		confirmFn,
 		model,
 		shell,
 		sandbox,
@@ -187,7 +185,6 @@ export async function transitionThread(params: TransitionParams): Promise<Transi
 			cwd,
 			hostname,
 			logger,
-			confirmFn,
 			shell,
 			sandbox,
 			injectContextFiles,

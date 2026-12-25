@@ -40,6 +40,15 @@ export const PERMISSION_OPTIONS: PermissionOption[] = [
 ];
 
 /**
+ * Options for approving one MCP call listed in `confirm` (#839). No "always"
+ * variants: each approval covers exactly one call with its arguments.
+ */
+export const MCP_APPROVAL_OPTIONS: PermissionOption[] = [
+	{ optionId: "allow_once", name: "Run this call", kind: "allow_once" },
+	{ optionId: "reject_once", name: "Refuse", kind: "reject_once" },
+];
+
+/**
  * Maps a boundless client tool name (or a daemon-side native tool name) to the
  * ACP ToolKind hint, which clients use to pick icons and UI treatment. Unknown
  * names fall back to "other".

@@ -27,7 +27,16 @@ import {
 	getMcpDisabledTools,
 	listHostMcpInfo,
 } from "@bound/core";
-import { checkMcpAppRequestConfirmation, type McpConfig } from "@bound/shared";
+import {
+	checkMcpAppRequestConfirmation,
+	createMcpAppToolsListSseFilter,
+	filterMcpAppToolsListBody,
+	intersectAllowTools,
+	MCP_APP_LIST_FILTER_MAX_BYTES,
+	type McpAppToolControls,
+	type McpConfig,
+	readMcpAppBodyBounded,
+} from "@bound/shared";
 import { Hono } from "hono";
 
 /** Request/response header names dropped when forwarding through the proxy. */
@@ -350,11 +359,15 @@ export function createMcpAppsRoutes(
 
 				const method = c.req.method;
 				const hasBody = method !== "GET" && method !== "HEAD";
+				const controls: McpAppToolControls = {
+					allowTools: server.allow_tools,
+					disabledTools: getMcpDisabledTools(db, name),
+				};
 				const request = checkMcpAppRequestConfirmation(
 					name,
 					server.confirm,
 					hasBody ? new Uint8Array(await c.req.raw.arrayBuffer()) : undefined,
-					{ allowTools: server.allow_tools, disabledTools: getMcpDisabledTools(db, name) },
+					controls,
 				);
 				if ("error" in request) return c.json({ error: request.error }, request.status);
 
@@ -450,7 +463,35 @@ export function createMcpAppsRoutes(
 					}
 				}
 
-				// Stream the body through unbuffered so SSE / chunked responses work.
+				// With a tool control in force every response passes the tools/list filter:
+				// SSE per event (other responses keep streaming), anything else buffered
+				// within a size and time bound. A body over either bound is refused.
+				if (request.filterResponses) {
+					const contentType = upstream.headers.get("content-type");
+					if (contentType?.toLowerCase().includes("text/event-stream")) {
+						return new Response(
+							upstream.body?.pipeThrough(createMcpAppToolsListSseFilter(controls)) ?? null,
+							{
+								status: upstream.status,
+								statusText: upstream.statusText,
+								headers: responseHeaders,
+							},
+						);
+					}
+					const text = await readMcpAppBodyBounded(upstream.body);
+					if (text === null) {
+						return c.json(
+							{ error: `MCP App response from "${name}" is too large or too slow to filter.` },
+							502,
+						);
+					}
+					const filtered = filterMcpAppToolsListBody(text, contentType, controls);
+					return new Response(filtered.length > 0 ? filtered : null, {
+						status: upstream.status,
+						statusText: upstream.statusText,
+						headers: responseHeaders,
+					});
+				}
 				return new Response(upstream.body, {
 					status: upstream.status,
 					statusText: upstream.statusText,
@@ -499,17 +540,16 @@ export function createMcpAppsRoutes(
 				...(clusterHttp?.confirm ?? []),
 				...(clusterBms?.confirm ?? []),
 			];
-			// Neither policy can widen the other. The owner rechecks its own config.
-			const allowTools = [origin?.allow_tools, clusterHttp?.allow_tools, clusterBms?.allow_tools]
-				.filter((list): list is string[] => list !== undefined)
-				.reduce<string[] | undefined>(
-					(acc, list) => (acc ? acc.filter((tool) => list.includes(tool)) : list),
-					undefined,
-				);
-			const request = checkMcpAppRequestConfirmation(name, confirm, body, {
-				allowTools,
+			// No policy source can widen another; the owner rechecks its own config.
+			const controls: McpAppToolControls = {
+				allowTools: intersectAllowTools(
+					origin?.allow_tools,
+					clusterHttp?.allow_tools,
+					clusterBms?.allow_tools,
+				),
 				disabledTools: getMcpDisabledTools(db, name),
-			});
+			};
+			const request = checkMcpAppRequestConfirmation(name, confirm, body, controls);
 			if ("error" in request) return c.json({ error: request.error }, request.status);
 
 			let relayed: { status: number; headers: Record<string, string>; body_base64: string };
@@ -540,13 +580,34 @@ export function createMcpAppsRoutes(
 					responseHeaders.set(key, value);
 				}
 			}
-			return new Response(
-				relayed.body_base64.length > 0 ? Buffer.from(relayed.body_base64, "base64") : null,
-				{
-					status: relayed.status,
-					headers: responseHeaders,
-				},
-			);
+			// The relay delivers the owner's body whole, already bounded in time by the
+			// relay timeout (504 above). Bound its size before decoding it to filter.
+			if (
+				request.filterResponses &&
+				relayed.body_base64.length > Math.ceil(MCP_APP_LIST_FILTER_MAX_BYTES / 3) * 4
+			) {
+				return c.json(
+					{ error: `MCP App response from "${name}" is too large or too slow to filter.` },
+					502,
+				);
+			}
+			let responseBody: string | Uint8Array<ArrayBuffer> | null =
+				relayed.body_base64.length > 0
+					? new Uint8Array(Buffer.from(relayed.body_base64, "base64"))
+					: null;
+			// The owner filters tools/list too; filter again so an older owner, or one
+			// without the replicated policy, cannot list a tool this origin refuses.
+			if (responseBody && request.filterResponses) {
+				responseBody = filterMcpAppToolsListBody(
+					new TextDecoder().decode(responseBody),
+					responseHeaders.get("content-type"),
+					controls,
+				);
+			}
+			return new Response(responseBody, {
+				status: relayed.status,
+				headers: responseHeaders,
+			});
 		});
 
 	return app;

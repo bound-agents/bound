@@ -1,4 +1,10 @@
-import { checkMcpAppRequestConfirmation, err, ok, type Result } from "@bound/shared";
+import {
+	checkMcpAppRequestConfirmation,
+	err,
+	filterMcpAppToolsListBody,
+	ok,
+	type Result,
+} from "@bound/shared";
 import {
 	type AuthorizationServerMetadata,
 	assertSecureTokenEndpoint,
@@ -203,11 +209,15 @@ export async function handleOwnerMcpAppProxy(
 	}
 	const method = payload.method.toUpperCase();
 	const hasBody = method !== "GET" && method !== "HEAD" && payload.body_base64.length > 0;
+	const controls = {
+		allowTools: config.allow_tools,
+		disabledTools: getDisabledTools?.(payload.server_name),
+	};
 	const request = checkMcpAppRequestConfirmation(
 		payload.server_name,
 		config.confirm,
 		hasBody ? Buffer.from(payload.body_base64, "base64") : undefined,
-		{ allowTools: config.allow_tools, disabledTools: getDisabledTools?.(payload.server_name) },
+		controls,
 	);
 	if ("error" in request) {
 		return {
@@ -253,6 +263,15 @@ export async function handleOwnerMcpAppProxy(
 		}
 		outHeaders[k] = v;
 	}
-	const bodyBuf = Buffer.from(await upstream.arrayBuffer());
+	let bodyBuf = Buffer.from(await upstream.arrayBuffer());
+	if (request.filterResponses) {
+		bodyBuf = Buffer.from(
+			filterMcpAppToolsListBody(
+				bodyBuf.toString("utf-8"),
+				upstream.headers.get("content-type"),
+				controls,
+			),
+		);
+	}
 	return { status: upstream.status, headers: outHeaders, body_base64: bodyBuf.toString("base64") };
 }

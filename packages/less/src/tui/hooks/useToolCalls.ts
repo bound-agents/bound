@@ -10,7 +10,7 @@ import { type BashEventLogger, bashToolWithStreaming } from "../../tools/bash";
 import type { SandboxResolver } from "../../tools/sandbox-override";
 import type { ResolvedSandboxConfig } from "../../tools/sandbox-policy";
 import { isLiveShellToolName, type ResolvedShell } from "../../tools/shell";
-import type { ToolHandler } from "../../tools/types";
+import type { ToolCallContext, ToolHandler } from "../../tools/types";
 import { sharedFrameClock } from "../util/frame-clock";
 import { createLiveStdoutCoalescer, type LiveStdoutUpdate } from "../util/live-tail";
 
@@ -85,6 +85,11 @@ export function useToolCalls(
 	 * attach. Absent → events are dropped.
 	 */
 	logger?: BashEventLogger,
+	/**
+	 * Approval prompt for MCP tools listed in `confirm` (#839). Absent → those
+	 * calls are refused.
+	 */
+	approveMcpCall?: ToolCallContext["approveMcpCall"],
 ): UseToolCallsResult {
 	const [inFlightTools, setInFlightTools] = useState<Map<string, InFlightTool>>(new Map());
 	// Live controllers, aborted OUTSIDE setState updaters (updaters must be pure;
@@ -258,6 +263,13 @@ export function useToolCalls(
 						})
 					: await handler(args, executionSignal, cwd, {
 							sandbox: effectiveSandbox,
+							...(approveMcpCall && {
+								approveMcpCall: (request, approvalSignal) =>
+									approveMcpCall(
+										{ ...request, requester: { threadId: call.thread_id } },
+										approvalSignal,
+									),
+							}),
 							// MCP `notifications/progress` (#521): the latest status line
 							// replaces the in-flight card's live output.
 							onProgress: (status: string) => {
@@ -356,8 +368,7 @@ export function useToolCalls(
 			client.off("aux:started", handleAuxStarted);
 			client.off("aux:completed", handleAuxCompleted);
 		};
-	}, [client, handlers, hostname, cwd, shell, sandbox, sandboxResolver, logger]);
-
+	}, [client, handlers, hostname, cwd, shell, sandbox, sandboxResolver, logger, approveMcpCall]);
 	const abortAll = () => {
 		for (const controller of controllersRef.current.values()) controller.abort();
 		controllersRef.current.clear();

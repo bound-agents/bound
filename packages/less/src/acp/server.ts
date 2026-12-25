@@ -505,6 +505,7 @@ export class BoundAcpAgent {
 			modelId,
 			logger: this.opts.logger,
 			sandbox: this.opts.sandbox,
+			approvalRequired: toolSet.approvalRequired,
 		});
 		const entry: SessionEntry = {
 			session,
@@ -699,7 +700,8 @@ export interface RunAcpServerOptions {
 function clientConnFromContext(ctx: AgentContext): AcpClientConn {
 	return {
 		sessionUpdate: (params) => ctx.notify(methods.client.session.update, params),
-		requestPermission: (params) => ctx.request(methods.client.session.requestPermission, params),
+		requestPermission: (params, options) =>
+			ctx.request(methods.client.session.requestPermission, params, options),
 	};
 }
 

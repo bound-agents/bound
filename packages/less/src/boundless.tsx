@@ -31,6 +31,7 @@ import { rememberLocalSession } from "./acp/session-registry";
 import { loadConfig, loadMcpConfig } from "./config";
 import { acquireLock, releaseLock } from "./lockfile";
 import { AppLogger } from "./logging";
+import { ApprovalQueue } from "./mcp/approval";
 import { ElicitationQueue } from "./mcp/elicitation";
 import { McpServerManager } from "./mcp/manager";
 import { defaultLessMcpAuthPath } from "./mcp/oauth";
@@ -818,6 +819,8 @@ async function main(): Promise<void> {
 
 		// Server-initiated MCP elicitations (#525) prompt in the TUI.
 		const elicitations = new ElicitationQueue();
+		// Approval prompts for local MCP tools listed in `confirm` (#839).
+		const approvals = new ApprovalQueue();
 		const mcpManager = new McpServerManager(logger, {
 			elicitationHandler: elicitations.handle,
 			authStorePath: defaultLessMcpAuthPath(configDir),
@@ -915,6 +918,7 @@ async function main(): Promise<void> {
 				hostname={hostname}
 				mcpManager={mcpManager}
 				elicitations={elicitations}
+				approvals={approvals}
 				mcpConfigs={mcpConfig.servers}
 				logger={logger}
 				initialMessages={attachResult.messages}
@@ -952,6 +956,7 @@ async function main(): Promise<void> {
 		// SIGTERM handler for graceful shutdown
 		process.on("SIGTERM", async () => {
 			elicitations.cancelAll();
+			approvals.refuseAll();
 			await mcpManager.terminateAll();
 			releaseActiveLock();
 			client.disconnect();

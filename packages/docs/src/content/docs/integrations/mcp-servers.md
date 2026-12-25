@@ -44,8 +44,16 @@ Add a `stdio` server to start a process on the Bound host:
 ```
 
 Replace the example token with the credential required by your server. `allow_tools` exposes
-only the named tools. Bound refuses calls to tools listed in `confirm`, including in
-conversations and MCP Apps. It does not show an approval prompt.
+only the named tools, both to the agent and to an MCP App's tool list. Bound refuses calls to
+tools listed in `confirm`, including in conversations and MCP Apps; the web UI does not show an
+approval prompt yet. `boundless` asks before each call to a listed tool on its own servers.
+
+In the `boundless` terminal UI, the approval card shows the server, tool, requesting thread, and
+exact arguments. Press `Ctrl+Y` to run that one call, or `n` or `Esc` to refuse it. The card
+accepts an answer only after keys have stopped arriving for a moment, so typing or a paste in
+progress when it appears cannot answer it; any other key restarts the wait. Each queued call
+waits again. In an ACP editor, the editor's permission prompt offers allow once and reject once;
+no mode or remembered decision approves a listed tool.
 
 ### Remote HTTP
 
@@ -77,7 +85,7 @@ inside Bound's sandbox guest instead of on the host, see
 :::caution[Tool access]
 An MCP tool runs with the access granted to its server process or remote endpoint. Expose
 only the tools the agent needs with `allow_tools`. List tools in `confirm` to block calls
-through Bound while per-call approval is unavailable. A host serving a peer's MCP App
+through Bound, or to require approval of each call in `boundless`. A host serving a peer's MCP App
 cannot see that peer's private configuration. Upgrade the owner before relying on its
 host-local tool restrictions for relayed App calls.
 :::
@@ -351,6 +359,9 @@ including servers configured on another host in the cluster. No extra `mcp` conf
 required; if an OAuth-protected app server has no grant yet, run `bound login --mcp <server>` and
 reload the app. See the [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps)
 for server support.
+
+When a server sets `allow_tools` or `confirm`, Bound checks every response the app receives from
+that server and refuses any single response or stream event larger than 4 MiB.
 
 ### Built-in document viewer
 

@@ -407,6 +407,35 @@ describe("handleOwnerMcpAppProxy", () => {
 		expect(upstreamCalls).toBe(0);
 	});
 
+	it("filters a relayed tools/list by the owner's allow_tools and disables", async () => {
+		await seedLiveBundle("srv");
+		const result = await handleOwnerMcpAppProxy(
+			store,
+			() => ({ ...ownerConfig(), allow_tools: ["read", "write"] }),
+			proxyPayload({
+				body_base64: Buffer.from(
+					JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+				).toString("base64"),
+			}),
+			makeFetchStub({
+				proxyResponse: () =>
+					new Response(
+						JSON.stringify({
+							jsonrpc: "2.0",
+							id: 3,
+							result: { tools: [{ name: "read" }, { name: "write" }, { name: "delete" }] },
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					),
+			}),
+			() => new Set(["write"]),
+		);
+		const body = JSON.parse(Buffer.from(result.body_base64, "base64").toString()) as {
+			result: { tools: Array<{ name: string }> };
+		};
+		expect(body.result.tools.map((t) => t.name)).toEqual(["read"]);
+	});
+
 	it("401s when there is no live grant (no_bundle), without direct-fetching", async () => {
 		let upstreamCalls = 0;
 		const result = await handleOwnerMcpAppProxy(

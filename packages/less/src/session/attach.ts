@@ -34,7 +34,6 @@ export interface AttachParams {
 	cwd: string;
 	hostname: string;
 	logger: AppLogger;
-	confirmFn?: (toolName: string) => Promise<boolean>;
 	injectContextFiles?: string[];
 	/** Resolved shell for the bash-family tool (name + invocation). */
 	shell: ResolvedShell;
@@ -257,7 +256,6 @@ async function configureSessionToolsInner(
 		cwd,
 		hostname,
 		logger,
-		confirmFn,
 		shell,
 		sandbox,
 		injectContextFiles,
@@ -295,7 +293,6 @@ async function configureSessionToolsInner(
 	const toolSet = buildToolSet({
 		hostname,
 		mcpTools,
-		confirmFn,
 		boundUrl: client.getBaseUrl(),
 		shell,
 		mcpManager,
@@ -342,7 +339,6 @@ async function configureSessionToolsInner(
 				toolSet,
 				{
 					hostname,
-					confirmFn,
 					boundUrl: client.getBaseUrl(),
 					shell,
 					sandbox,

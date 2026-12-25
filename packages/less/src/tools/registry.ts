@@ -20,19 +20,29 @@ import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "./sandbox-policy";
 import { createSearchTool } from "./search";
 import { type ResolvedShell, resolveShell } from "./shell";
 import { createShellInfoProbe, createShellInfoTool } from "./shell-info";
-import { TOOL_NAMES, type ToolCallContext, type ToolHandler, type ToolResult } from "./types";
+import {
+	type McpCallApprovalRequest,
+	TOOL_NAMES,
+	type ToolCallContext,
+	type ToolHandler,
+	type ToolResult,
+} from "./types";
 import { createWriteTool } from "./write";
 
 export interface BuildToolSetResult {
 	tools: ToolDefinition[];
 	handlers: Map<string, ToolHandler>;
 	toolNameMapping: Map<string, ToolNameMapping>;
+	/** Tool names listed in an MCP server's `confirm`: each call needs its own approval (#839). */
+	approvalRequired: Set<string>;
 }
+
+/** How long an approval prompt waits before the call is refused. */
+const MCP_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 
 export interface BuildToolSetOptions {
 	hostname: string;
 	mcpTools?: Map<string, { tools: Tool[]; config: McpServerConfig }>;
-	confirmFn?: (toolName: string) => Promise<boolean>;
 	boundUrl?: string;
 	shell?: ResolvedShell;
 	mcpManager?: McpServerManager;
@@ -79,7 +89,6 @@ const MAX_RESULTS_PARAM = {
 export function buildToolSet({
 	hostname,
 	mcpTools,
-	confirmFn,
 	boundUrl,
 	shell,
 	mcpManager,
@@ -96,6 +105,7 @@ export function buildToolSet({
 	const toolDefinitions: ToolDefinition[] = [];
 	const handlers = new Map<string, ToolHandler>();
 	const toolNameMapping = new Map<string, ToolNameMapping>();
+	const approvalRequired = new Set<string>();
 
 	// Add core tools
 	const coreToolDefs: ToolDefinition[] = [
@@ -608,26 +618,43 @@ export function buildToolSet({
 				};
 
 				if (requiresConfirmation) {
+					approvalRequired.add(mcpToolName);
 					const handler: ToolHandler = async (
 						args: Record<string, unknown>,
 						signal: AbortSignal,
 						cwd: string,
 						context?: ToolCallContext,
 					): Promise<ToolResult> => {
-						if (!confirmFn || !(await confirmFn(mcpToolName))) {
+						// The approved arguments are a private copy: nothing that saw the
+						// prompt holds a reference to what runs.
+						const callArgs = structuredClone(args);
+						const approval = context?.approveMcpCall
+							? await awaitMcpApproval(
+									context.approveMcpCall,
+									{
+										serverName,
+										toolName: tool.name,
+										callName: mcpToolName,
+										arguments: structuredClone(callArgs),
+									},
+									signal,
+								)
+							: "unavailable";
+						if (approval !== "allowed") {
 							return {
 								content: [
 									{
 										type: "text",
-										text: confirmFn
-											? "Tool call declined by user"
-											: mcpApprovalUnavailable(serverName, tool.name),
+										text:
+											approval === "unavailable"
+												? mcpApprovalUnavailable(serverName, tool.name)
+												: `MCP tool "${serverName}/${tool.name}" was not approved; the call did not run.`,
 									},
 								],
 								isError: true,
 							};
 						}
-						return baseHandler(args, signal, cwd, context);
+						return baseHandler(callArgs, signal, cwd, context);
 					};
 					handlers.set(mcpToolName, handler);
 				} else {
@@ -654,6 +681,7 @@ export function buildToolSet({
 			]),
 		),
 		toolNameMapping,
+		approvalRequired,
 	};
 }
 
@@ -731,8 +759,45 @@ export function keepToolSetInSync(
 		for (const [name, handler] of next.handlers) toolSet.handlers.set(name, handler);
 		toolSet.toolNameMapping.clear();
 		for (const [name, mapping] of next.toolNameMapping) toolSet.toolNameMapping.set(name, mapping);
+		toolSet.approvalRequired.clear();
+		for (const name of next.approvalRequired) toolSet.approvalRequired.add(name);
 		onRebuilt?.(toolSet);
 	});
+}
+
+/**
+ * Run one approval prompt. Only an explicit allow that arrives before the
+ * call's signal aborts or {@link MCP_APPROVAL_TIMEOUT_MS} elapses counts;
+ * denial, timeout, cancellation, and an approver error all refuse. The
+ * approver's signal aborts on any of those, so its prompt is withdrawn.
+ */
+export async function awaitMcpApproval(
+	approve: NonNullable<ToolCallContext["approveMcpCall"]>,
+	request: McpCallApprovalRequest,
+	signal: AbortSignal,
+	timeoutMs: number = MCP_APPROVAL_TIMEOUT_MS,
+): Promise<"allowed" | "refused"> {
+	if (signal.aborted) return "refused";
+	const controller = new AbortController();
+	const stop = () => controller.abort();
+	signal.addEventListener("abort", stop, { once: true });
+	const timer = setTimeout(stop, timeoutMs);
+	const aborted = new Promise<false>((resolve) => {
+		controller.signal.addEventListener("abort", () => resolve(false), { once: true });
+	});
+	try {
+		const allowed = await Promise.race([
+			Promise.resolve()
+				.then(() => approve(request, controller.signal))
+				.catch(() => false),
+			aborted,
+		]);
+		return allowed === true && !controller.signal.aborted ? "allowed" : "refused";
+	} finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", stop);
+		controller.abort();
+	}
 }
 
 /**

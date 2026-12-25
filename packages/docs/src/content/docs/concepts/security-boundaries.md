@@ -14,7 +14,9 @@ confinement, and transport encryption separately.
 - **Authorization** decides what an authenticated identity may do, such as user allowlists and
   connector restrictions.
 - **Confirmation** asks for operator approval before running a selected operation. MCP's
-  `confirm` list blocks calls to listed tools because no approval prompt is available.
+  `confirm` list blocks calls to listed tools in Bound, which has no approval prompt yet.
+  `boundless` asks before each call to a listed tool on its own servers; one approval covers
+  one call with the arguments shown.
 - **Confinement** restricts where code can write or which network destinations it can reach.
 - **Transport encryption** protects data in transit between endpoints.
 

@@ -102,6 +102,9 @@ describe("useMessages thread scoping", () => {
 		await tick();
 		client.emit("message:created", msg("a", "aux-thread"));
 		client.emit("message:created", msg("b", "t-1"));
+		// Wait for the committed render rather than a fixed delay (loaded full-suite runs).
+		const deadline = Date.now() + 5000;
+		while (count === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
 		await tick();
 		expect(count).toBe(1);
 		r.unmount();

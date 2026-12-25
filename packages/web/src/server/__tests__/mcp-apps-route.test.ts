@@ -10,7 +10,7 @@ import {
 	upsertClusterBmsMcpServer,
 	upsertClusterRemoteMcpServer,
 } from "@bound/core";
-import type { McpConfig } from "@bound/shared";
+import { MCP_APP_LIST_FILTER_MAX_BYTES, type McpConfig } from "@bound/shared";
 import {
 	createMcpAppsRoutes,
 	type FetchImpl,
@@ -350,6 +350,123 @@ describe("HTTP MCP App tool restrictions", () => {
 			200,
 		);
 		expect(relay).toHaveBeenCalledTimes(1);
+	});
+
+	const toolsList = {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }),
+	};
+	const listBody = JSON.stringify({
+		jsonrpc: "2.0",
+		id: 7,
+		result: { tools: [{ name: "get_me" }, { name: "write" }, { name: "delete" }] },
+	});
+	const listedNames = async (res: Response) =>
+		((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map(
+			(t) => t.name,
+		);
+
+	it("filters a direct HTTP tools/list by allow_tools and disables", async () => {
+		seedHost(db, LOCAL_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		const server = {
+			name: "gh",
+			transport: "http" as const,
+			url: "https://gh.example/mcp",
+			allow_tools: ["get_me", "write"],
+		};
+		const upstream = mock(
+			async () => new Response(listBody, { headers: { "content-type": "application/json" } }),
+		);
+		const app = createMcpAppsRoutes(db, { servers: [server] }, LOCAL_SITE, upstream);
+		setMcpToolEnabled(db, "gh", "write", false, LOCAL_SITE);
+		const res = await app.request(`/proxy/${LOCAL_SITE}/gh`, toolsList);
+		expect(await listedNames(res)).toEqual(["get_me"]);
+	});
+
+	it("filters a relayed tools/list by replicated BMS allow_tools", async () => {
+		seedHost(db, PEER_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		upsertClusterBmsMcpServer(
+			db,
+			{ name: "gh", transport: "bms", command: "node", allow_tools: ["get_me", "delete"] },
+			LOCAL_SITE,
+		);
+		const relay = mock(async () => ({
+			status: 200,
+			headers: { "content-type": "application/json" },
+			body_base64: Buffer.from(listBody).toString("base64"),
+		}));
+		const app = createMcpAppsRoutes(db, { servers: [] }, LOCAL_SITE, undefined, undefined, relay);
+		const res = await app.request(`/proxy/${PEER_SITE}/gh`, toolsList);
+		expect(await listedNames(res)).toEqual(["get_me", "delete"]);
+		const denied = await app.request(`/proxy/${PEER_SITE}/gh`, appToolCall("write"));
+		expect(denied.status).toBe(403);
+		expect(relay).toHaveBeenCalledTimes(1);
+	});
+
+	const ghWithAllowList = {
+		name: "gh",
+		transport: "http" as const,
+		url: "https://gh.example/mcp",
+		allow_tools: ["get_me"],
+	};
+
+	it("streams a filtered SSE tools/list event before the upstream stream ends", async () => {
+		seedHost(db, LOCAL_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		const encoder = new TextEncoder();
+		let upstreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const upstreamBody = new ReadableStream<Uint8Array>({
+			start(controller) {
+				upstreamController = controller;
+				controller.enqueue(encoder.encode(`event: message\r\ndata: ${listBody}\r\n\r\n`));
+			},
+		});
+		const upstream = mock(
+			async () => new Response(upstreamBody, { headers: { "content-type": "text/event-stream" } }),
+		);
+		const app = createMcpAppsRoutes(db, { servers: [ghWithAllowList] }, LOCAL_SITE, upstream);
+		const res = await app.request(`/proxy/${LOCAL_SITE}/gh`, toolsList);
+		expect(res.status).toBe(200);
+		const reader = res.body?.getReader();
+		if (!reader) throw new Error("no body");
+		// The upstream is still open: the first event arrives on its own.
+		const first = await reader.read();
+		expect(first.done).toBe(false);
+		const event = new TextDecoder().decode(first.value);
+		expect(event.startsWith("event: message\n")).toBe(true);
+		const data = JSON.parse(event.split("data: ")[1] ?? "") as {
+			result: { tools: Array<{ name: string }> };
+		};
+		expect(data.result.tools.map((t) => t.name)).toEqual(["get_me"]);
+		upstreamController?.close();
+		expect((await reader.read()).done).toBe(true);
+	});
+
+	it("returns 502 when a filtered response body exceeds the size bound", async () => {
+		seedHost(db, LOCAL_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		const oversized = "x".repeat(MCP_APP_LIST_FILTER_MAX_BYTES + 1);
+		const upstream = mock(
+			async () => new Response(oversized, { headers: { "content-type": "application/json" } }),
+		);
+		const app = createMcpAppsRoutes(db, { servers: [ghWithAllowList] }, LOCAL_SITE, upstream);
+		const res = await app.request(`/proxy/${LOCAL_SITE}/gh`, toolsList);
+		expect(res.status).toBe(502);
+		expect(await res.text()).toContain("too large or too slow");
+	});
+
+	it("returns 502 when a relayed body to filter exceeds the size bound", async () => {
+		seedHost(db, PEER_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		upsertClusterRemoteMcpServer(db, ghWithAllowList, LOCAL_SITE);
+		const oversized = Buffer.from("x".repeat(MCP_APP_LIST_FILTER_MAX_BYTES + 3)).toString("base64");
+		const relay = mock(async () => ({
+			status: 200,
+			headers: { "content-type": "application/json" },
+			body_base64: oversized,
+		}));
+		const app = createMcpAppsRoutes(db, { servers: [] }, LOCAL_SITE, undefined, undefined, relay);
+		const res = await app.request(`/proxy/${PEER_SITE}/gh`, toolsList);
+		expect(res.status).toBe(502);
+		expect(await res.text()).toContain("too large or too slow");
 	});
 });
 

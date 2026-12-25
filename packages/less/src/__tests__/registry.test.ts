@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectContextFiles } from "../tools/context-files";
 import {
+	awaitMcpApproval,
 	buildSessionPrompt,
 	buildSystemPromptAddition,
 	buildToolSet,
@@ -539,14 +540,19 @@ describe("buildToolSet", () => {
 		).toBeUndefined();
 	});
 
-	it("applies confirm gating to marked tools (AC6.5)", async () => {
-		let confirmCalled = false;
-		const confirmFn = async (toolName: string): Promise<boolean> => {
-			confirmCalled = true;
-			expect(toolName).toBe("boundless_mcp_admin_destroy_database");
-			return false; // User declines
-		};
-
+	it("refuses a confirm-listed call the approver declines, showing the exact arguments", async () => {
+		const seen: unknown[] = [];
+		const calls: string[] = [];
+		const mockManager = {
+			getTaskRunner: () => undefined,
+			getServerStates: () => new Map(),
+			getClient: () => ({
+				callTool: async ({ name }: { name: string }) => {
+					calls.push(name);
+					return { isError: false, content: [{ type: "text", text: "ok" }] };
+				},
+			}),
+		} as unknown as import("../mcp/manager").McpServerManager;
 		const mcpTools = new Map<
 			string,
 			{
@@ -575,37 +581,48 @@ describe("buildToolSet", () => {
 			],
 		]);
 
-		const { handlers } = buildToolSet({ hostname: "localhost", mcpTools, confirmFn });
-
+		const { handlers, approvalRequired } = buildToolSet({
+			hostname: "localhost",
+			mcpTools,
+			mcpManager: mockManager,
+		});
+		expect([...approvalRequired]).toEqual(["boundless_mcp_admin_destroy_database"]);
 		const handler = handlers.get("boundless_mcp_admin_destroy_database");
-		expect(handler).toBeDefined();
+		if (!handler) throw new Error("handler missing");
 
-		if (!handler) return;
+		const result = await handler({ name: "prod" }, new AbortController().signal, "/tmp", {
+			approveMcpCall: async (request) => {
+				seen.push(request);
+				return false;
+			},
+		});
 
-		// Call the handler
-		const result = await handler({}, new AbortController().signal, "/tmp");
-
-		// Verify confirmFn was called
-		expect(confirmCalled).toBe(true);
-
-		// Verify result is an error
+		expect(seen).toEqual([
+			{
+				serverName: "admin",
+				toolName: "destroy_database",
+				callName: "boundless_mcp_admin_destroy_database",
+				arguments: { name: "prod" },
+			},
+		]);
 		expect(result.isError).toBe(true);
-		expect(result.content[0]?.type).toBe("text");
-		if (result.content[0]?.type === "text") {
-			expect(result.content[0].text).toContain("declined");
-		}
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: 'MCP tool "admin/destroy_database" was not approved; the call did not run.',
+		});
+		expect(calls).toEqual([]);
 	});
 
-	it("allows confirmed tool calls when user approves (AC6.5)", async () => {
-		const confirmFn = async (_toolName: string): Promise<boolean> => {
-			return true; // User approves
-		};
-
+	it("runs exactly the approved arguments once the approver allows", async () => {
+		const received: unknown[] = [];
 		const mockManager = {
 			getTaskRunner: () => undefined,
 			getServerStates: () => new Map(),
 			getClient: () => ({
-				callTool: async () => ({ isError: false, content: [{ type: "text", text: "ok" }] }),
+				callTool: async ({ arguments: args }: { arguments: unknown }) => {
+					received.push(args);
+					return { isError: false, content: [{ type: "text", text: "ok" }] };
+				},
 			}),
 		} as unknown as import("../mcp/manager").McpServerManager;
 
@@ -640,21 +657,61 @@ describe("buildToolSet", () => {
 		const { handlers } = buildToolSet({
 			hostname: "localhost",
 			mcpTools,
-			confirmFn,
 			mcpManager: mockManager,
 		});
-
 		const handler = handlers.get("boundless_mcp_admin_destroy_database");
-		expect(handler).toBeDefined();
+		if (!handler) throw new Error("handler missing");
 
-		if (!handler) return;
+		const args = { name: "staging" };
+		const result = await handler(args, new AbortController().signal, "/tmp", {
+			approveMcpCall: async (request) => {
+				// Mutating the prompt's copy (or the caller's object) after the
+				// prompt cannot change what runs.
+				request.arguments.name = "prod";
+				args.name = "prod";
+				return true;
+			},
+		});
 
-		// Call the handler
-		const result = await handler({}, new AbortController().signal, "/tmp");
-
-		// Verify result is NOT an error — the gate let the call through and it executed
 		expect(result.isError).toBeUndefined();
-		expect(result.content).toBeDefined();
+		expect(received).toEqual([{ name: "staging" }]);
+	});
+
+	it("refuses when the call is cancelled while the prompt is open", async () => {
+		const controller = new AbortController();
+		let promptSignal: AbortSignal | undefined;
+		const outcome = awaitMcpApproval(
+			async (_request, signal) => {
+				promptSignal = signal;
+				return new Promise<boolean>(() => {});
+			},
+			{ serverName: "s", toolName: "t", callName: "c", arguments: {} },
+			controller.signal,
+		);
+		controller.abort();
+		expect(await outcome).toBe("refused");
+		expect(promptSignal?.aborted).toBe(true);
+	});
+
+	it("refuses when the prompt times out, and when the approver throws", async () => {
+		const request = { serverName: "s", toolName: "t", callName: "c", arguments: {} };
+		const signal = new AbortController().signal;
+		expect(await awaitMcpApproval(() => new Promise<boolean>(() => {}), request, signal, 10)).toBe(
+			"refused",
+		);
+		expect(
+			await awaitMcpApproval(
+				async () => {
+					throw new Error("connection closed");
+				},
+				request,
+				signal,
+			),
+		).toBe("refused");
+		// Only a literal true allows.
+		expect(await awaitMcpApproval(async () => "yes" as unknown as boolean, request, signal)).toBe(
+			"refused",
+		);
 	});
 
 	it("refuses confirm-marked tools without a callback and still runs unlisted tools", async () => {
@@ -716,10 +773,6 @@ describe("buildToolSet", () => {
 	});
 
 	it("combines allowTools and confirm filtering", async () => {
-		const confirmFn = async (_toolName: string): Promise<boolean> => {
-			return false; // Always decline
-		};
-
 		const mcpTools = new Map<
 			string,
 			{
@@ -759,7 +812,7 @@ describe("buildToolSet", () => {
 			],
 		]);
 
-		const { tools, handlers } = buildToolSet({ hostname: "localhost", mcpTools, confirmFn });
+		const { tools, handlers } = buildToolSet({ hostname: "localhost", mcpTools });
 
 		// Should have 10 core + 2 MCP tools (delete excluded)
 		expect(tools).toHaveLength(13);
@@ -776,7 +829,9 @@ describe("buildToolSet", () => {
 		// Test that write handler has confirmation gate
 		const writeHandler = handlers.get("boundless_mcp_admin_write");
 		if (writeHandler) {
-			const result = await writeHandler({}, new AbortController().signal, "/tmp");
+			const result = await writeHandler({}, new AbortController().signal, "/tmp", {
+				approveMcpCall: async () => false,
+			});
 			expect(result.isError).toBe(true);
 		}
 	});

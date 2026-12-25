@@ -13,7 +13,6 @@
  * - Resolve a `session/prompt` request with a `StopReason` when the bound turn
  *   completes (`thread:status` active:false) or is cancelled.
  */
-
 import { randomUUID } from "node:crypto";
 import {
 	type PermissionOptionId,
@@ -29,15 +28,21 @@ import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client
 import type { ContentBlock } from "@bound/llm";
 import { legacyShellKind, type WsStreamChunk } from "@bound/shared";
 import type { AppLogger } from "../logging";
+import {
+	describeApprovalRequester,
+	escapeApprovalText,
+	formatApprovalArguments,
+} from "../mcp/approval";
 import { parseContentBlocks } from "../session/tool-call-pairing";
 import { withLessTelemetry } from "../telemetry";
 import { BASH_OUTPUT_PATTERN } from "../tools/bash";
 import { BOUNDLESS_PROVENANCE_PREFIX } from "../tools/provenance";
 import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "../tools/sandbox-policy";
 import { isShellToolName, type ResolvedShell } from "../tools/shell";
-import type { ToolCallContext, ToolHandler } from "../tools/types";
+import type { McpCallApprovalRequest, ToolCallContext, ToolHandler } from "../tools/types";
 import {
 	formatDaemonNotice,
+	MCP_APPROVAL_OPTIONS,
 	PERMISSION_OPTIONS,
 	streamChunkToSessionUpdate,
 	toolCallContent,
@@ -102,7 +107,10 @@ interface TurnState {
 /** The client-side ACP calls a session makes: `session/update` and `session/request_permission`. */
 export interface AcpClientConn {
 	sessionUpdate(params: SessionNotification): Promise<void>;
-	requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>;
+	requestPermission(
+		params: RequestPermissionRequest,
+		options?: { cancellationSignal?: AbortSignal; stopWaitingOnCancel?: boolean },
+	): Promise<RequestPermissionResponse>;
 }
 
 export interface AcpSessionDeps {
@@ -131,6 +139,12 @@ export interface AcpSessionDeps {
 	 * handlers keep the policy they were built with.
 	 */
 	sandbox?: ResolvedSandboxConfig;
+	/**
+	 * Live view of the tool names listed in an MCP server's `confirm` (#839).
+	 * Those calls skip the session-level permission flow (mode auto-approval and
+	 * remembered "always" decisions never apply) and ask once per call instead.
+	 */
+	approvalRequired?: ReadonlySet<string>;
 }
 
 function shellDisplayName(toolName: string, shell?: ResolvedShell): string {
@@ -270,9 +284,78 @@ export class AcpSession {
 	 * execution time, never captured, so switching into or out of
 	 * `bypassPermissions` changes the sandbox the very next tool call sees.
 	 */
-	toolCallContext(): ToolCallContext {
-		if (this.deps.sandbox) return { sandbox: modeSandbox(this.mode, this.deps.sandbox) };
-		return this.mode === "bypassPermissions" ? { sandbox: DISABLED_SANDBOX } : {};
+	toolCallContext(acpToolCallId?: string): ToolCallContext {
+		const approval = acpToolCallId
+			? {
+					approveMcpCall: (request: McpCallApprovalRequest, signal: AbortSignal) =>
+						this.approveMcpCall(acpToolCallId, request, signal),
+				}
+			: {};
+		if (this.deps.sandbox) {
+			return { sandbox: modeSandbox(this.mode, this.deps.sandbox), ...approval };
+		}
+		return this.mode === "bypassPermissions"
+			? { sandbox: DISABLED_SANDBOX, ...approval }
+			: approval;
+	}
+
+	/**
+	 * Ask the editor to approve one MCP call listed in `confirm` (#839), through
+	 * ACP's own `session/request_permission`. Only allow-once and reject-once are
+	 * offered: an approval covers this call and these arguments, so no mode or
+	 * remembered decision applies. Anything but an explicit allow-once refuses.
+	 * When `signal` aborts (timeout, cancellation) the request is withdrawn with
+	 * `$/cancel_request` and the call is refused without waiting for the editor.
+	 */
+	private async approveMcpCall(
+		acpToolCallId: string,
+		request: McpCallApprovalRequest,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const server = escapeApprovalText(request.serverName);
+		const tool = escapeApprovalText(request.toolName);
+		const requester = describeApprovalRequester({
+			threadId: request.requester?.threadId ?? this.deps.sessionId,
+			...(request.requester?.agentName && { agentName: request.requester.agentName }),
+		});
+		try {
+			const response = await this.deps.conn.requestPermission(
+				{
+					sessionId: this.deps.sessionId,
+					toolCall: {
+						toolCallId: acpToolCallId,
+						title: `Approve MCP tool ${server}/${tool}`,
+						kind: "other",
+						status: "pending",
+						rawInput: request.arguments,
+						content: [
+							{
+								type: "content",
+								content: {
+									type: "text",
+									text: `${server}/${tool}\nRequested by ${requester}\n${formatApprovalArguments(request.arguments)}`,
+								},
+							},
+						],
+					},
+					options: MCP_APPROVAL_OPTIONS,
+				},
+				signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined,
+			);
+			if (signal?.aborted) return false;
+			if (response.outcome.outcome === "cancelled") {
+				if (this.turn) this.turn.cancelled = true;
+				return false;
+			}
+			return response.outcome.optionId === "allow_once";
+		} catch (error) {
+			this.deps.logger.error("acp_mcp_approval_failed", {
+				sessionId: this.deps.sessionId,
+				tool: `${request.serverName}/${request.toolName}`,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
 	}
 
 	/** Marks the current turn cancelled and asks the daemon to abort it. */
@@ -505,16 +588,12 @@ export class AcpSession {
 			...(content.length > 0 ? { content } : {}),
 		});
 
-		const decision = await this.resolvePermission(
-			acpId,
-			toolName,
-			title,
-			kind,
-			args,
-			content,
-			locations,
-			meta,
-		);
+		// A tool listed in `confirm` asks for its own one-call approval inside the
+		// handler, with the arguments it will run with; the session-level flow
+		// would let a mode or a remembered "always" stand in for that approval.
+		const decision = this.deps.approvalRequired?.has(toolName)
+			? "allow"
+			: await this.resolvePermission(acpId, toolName, title, kind, args, content, locations, meta);
 		if (signal?.aborted) {
 			const text = "Tool call cancelled by the daemon";
 			await this.updateToolCall(acpId, "failed", text);
@@ -566,7 +645,12 @@ export class AcpSession {
 						? AbortSignal.any([signal, controller.signal])
 						: controller.signal;
 					executionSignal.throwIfAborted();
-					const value = await handler(args, executionSignal, this.deps.cwd, this.toolCallContext());
+					const value = await handler(
+						args,
+						executionSignal,
+						this.deps.cwd,
+						this.toolCallContext(acpId),
+					);
 					span.addEvent("boundless.tool.completed", { "tool.is_error": value.isError ?? false });
 					return value;
 				},
