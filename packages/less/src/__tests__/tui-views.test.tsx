@@ -1,12 +1,42 @@
-import { beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { BoundClient } from "@bound/client";
-import { render } from "ink-testing-library";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { ChatView } from "../tui/views/ChatView";
 import { PickerView } from "../tui/views/PickerView";
+import { stripAnsi } from "./ink-terminal-harness";
+
+async function waitForFrame(
+	lastFrame: () => string | undefined,
+	expected: string | RegExp,
+): Promise<string> {
+	let frame = "";
+	await expect
+		.poll(
+			() => {
+				frame = stripAnsi(lastFrame() ?? "");
+				return frame;
+			},
+			{ timeout: 3000 },
+		)
+		.toMatch(expected);
+	return frame;
+}
+
+const INPUT_PLACEHOLDER = "Enter message or /help";
+
+async function submitCommand(view: ReturnType<typeof render>, command: "/help" | "/clear") {
+	await waitForFrame(view.lastFrame, INPUT_PLACEHOLDER);
+	view.stdin.write(command);
+	// Wait for the command in the input box, not the /help hint in the footer.
+	await waitForFrame(view.lastFrame, new RegExp(`^│ ❯ +${command} +│$`, "m"));
+	view.stdin.write("\r");
+}
 
 describe("TUI Views", () => {
 	let mockClient: BoundClient;
+
+	afterEach(cleanup);
 
 	beforeEach(() => {
 		mockClient = {
@@ -67,9 +97,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// The viewport builds its lines on a macrotask after mount.
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, /Hello[\s\S]*Hi there/);
 			expect(output).toContain("you");
 			expect(output).toContain("Hello");
 			expect(output).toContain("agent");
@@ -131,9 +159,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// The viewport builds its lines on a macrotask after mount.
-			await new Promise((resolve) => setTimeout(resolve, 150));
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "$ echo hello");
 			// Check that tool card is rendered with stripped prefix
 			expect(output).toContain("bash");
 			expect(output).not.toContain("boundless_bash");
@@ -180,10 +206,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// Wait for async load
-			await new Promise((resolve) => setTimeout(resolve, 100));
-
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "Select Thread");
 			expect(output).toContain("Select Thread");
 		});
 
@@ -197,10 +220,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// Wait for async load
-			await new Promise((resolve) => setTimeout(resolve, 100));
-
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "Select Model");
 			expect(output).toContain("Select Model");
 		});
 
@@ -214,11 +234,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// Wait for state update
-			await new Promise((resolve) => setTimeout(resolve, 50));
-
-			const output = lastFrame();
-			// Should either show error message or be defined (graceful handling)
+			const output = await waitForFrame(lastFrame, "Client not connected");
 			expect(output).toBeDefined();
 		});
 
@@ -232,12 +248,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// Initially loading, wait for async load
-			await new Promise((resolve) => setTimeout(resolve, 150));
-
-			// After load, should have ThreadPicker title or thread items
-			const output = lastFrame();
-			// Either loading message or Select Thread title
+			const output = await waitForFrame(lastFrame, "Thread 1");
 			expect(output).toMatch(/Select Thread|Loading/);
 		});
 
@@ -251,10 +262,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			// Wait for async load
-			await new Promise((resolve) => setTimeout(resolve, 150));
-
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "gpt-4");
 			// Either loading message or Select Model title
 			expect(output).toMatch(/Select Model|Loading/);
 		});
@@ -270,9 +278,7 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			await new Promise((resolve) => setTimeout(resolve, 150));
-
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "claude-opus (active)");
 			expect(output).toContain("(active)");
 			// The active model name must still appear alongside the marker
 			expect(output).toContain("claude-opus");
@@ -288,19 +294,14 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			await new Promise((resolve) => setTimeout(resolve, 150));
-
-			const output = lastFrame();
+			const output = await waitForFrame(lastFrame, "claude-opus");
 			expect(output).not.toContain("(active)");
 		});
 	});
 
 	describe("TUI Commands", () => {
-		/** Let React effects flush */
-		const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
-
 		it("/help displays available slash commands", async () => {
-			const { lastFrame, stdin } = render(
+			const view = render(
 				React.createElement(ChatView, {
 					client: mockClient,
 					threadId: "thread-1",
@@ -321,13 +322,8 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			await tick();
-			stdin.write("/help");
-			await tick();
-			stdin.write("\r");
-			await tick();
-
-			const output = lastFrame();
+			await submitCommand(view, "/help");
+			const output = await waitForFrame(view.lastFrame, /Available commands:[\s\S]*\/clear/);
 			expect(output).toContain("/model");
 			expect(output).toContain("/attach");
 			expect(output).toContain("/mcp");
@@ -337,7 +333,7 @@ describe("TUI Views", () => {
 
 		it("/help does not send a message to the server", async () => {
 			const onSendMessage = vi.fn();
-			const { stdin } = render(
+			const view = render(
 				React.createElement(ChatView, {
 					client: mockClient,
 					threadId: "thread-1",
@@ -358,18 +354,15 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			await tick();
-			stdin.write("/help");
-			await tick();
-			stdin.write("\r");
-			await tick();
+			await submitCommand(view, "/help");
+			await waitForFrame(view.lastFrame, "Available commands:");
 
 			expect(onSendMessage).not.toHaveBeenCalled();
 		});
 
 		it("/clear calls onClear callback", async () => {
 			const onClear = vi.fn();
-			const { stdin } = render(
+			const view = render(
 				React.createElement(ChatView, {
 					client: mockClient,
 					threadId: "thread-1",
@@ -390,18 +383,16 @@ describe("TUI Views", () => {
 				}),
 			);
 
-			await tick();
-			stdin.write("/clear");
-			await tick();
-			stdin.write("\r");
-			await tick();
+			await submitCommand(view, "/clear");
+			await waitForFrame(view.lastFrame, INPUT_PLACEHOLDER);
 
 			expect(onClear).toHaveBeenCalledTimes(1);
 		});
 
 		it("/clear does not send a message to the server", async () => {
 			const onSendMessage = vi.fn();
-			const { stdin } = render(
+			const onClear = vi.fn();
+			const view = render(
 				React.createElement(ChatView, {
 					client: mockClient,
 					threadId: "thread-1",
@@ -416,17 +407,15 @@ describe("TUI Views", () => {
 					onModelChange: vi.fn(),
 					onAttachThread: vi.fn(),
 					onMcpView: vi.fn(),
-					onClear: vi.fn(),
+					onClear,
 					onBannerDismiss: vi.fn(),
 					onSendMessage,
 				}),
 			);
 
-			await tick();
-			stdin.write("/clear");
-			await tick();
-			stdin.write("\r");
-			await tick();
+			await submitCommand(view, "/clear");
+			await waitForFrame(view.lastFrame, INPUT_PLACEHOLDER);
+			expect(onClear).toHaveBeenCalledTimes(1);
 
 			expect(onSendMessage).not.toHaveBeenCalled();
 		});
