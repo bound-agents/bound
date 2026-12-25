@@ -272,9 +272,10 @@ export function updateRow<T extends SyncedTableName>(
 	id: string,
 	updates: Partial<SyncedTableRowMap[T]>,
 	siteId: string,
+	options?: { modifiedAt?: string },
 ): void {
 	const txFn = db.transaction(() => {
-		const now = new Date().toISOString();
+		const now = options?.modifiedAt ?? new Date().toISOString();
 		const updatesWithModified = { ...updates, modified_at: now };
 
 		const updateKeys = Object.keys(updatesWithModified);
@@ -406,9 +407,15 @@ export function withTx<T>(db: Database, fn: () => T): T {
 	}
 }
 
-export function softDelete(db: Database, table: SyncedTableName, id: string, siteId: string): void {
+export function softDelete(
+	db: Database,
+	table: SyncedTableName,
+	id: string,
+	siteId: string,
+	options?: { modifiedAt?: string },
+): void {
 	const txFn = db.transaction(() => {
-		const now = new Date().toISOString();
+		const now = options?.modifiedAt ?? new Date().toISOString();
 
 		const pkColumn = getPkColumn(table);
 		db.run(`UPDATE ${table} SET deleted = 1, modified_at = ? WHERE ${pkColumn} = ?`, [now, id]);

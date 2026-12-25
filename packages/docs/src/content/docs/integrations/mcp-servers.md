@@ -148,6 +148,20 @@ must already exist. Repeat `--args` and `--env` for multiple values, or pass a J
 `confirm`, and `log_level` work as in the `mcp` config section. `remove` deletes the registration and leaves
 the server's files in the workspace.
 
+For a cluster-registered BMS server, set the operator's tool policy with
+`PUT /api/mcp/bms/:name/policy`. The JSON body replaces that name's operator policy. For example,
+`{"allow_tools":["read","write"],"confirm":["write"]}` allows only those two tools and keeps `write`
+in the confirmation list. Omit `allow_tools` for no operator allowlist; `[]` allows no tools.
+Omit `confirm` to clear the operator's confirmation list. Send `{}` to clear both restrictions.
+
+The policy follows the name even when no server is registered. A guest can narrow the allowlist or
+add tools to the confirmation list, but it cannot remove the operator's restrictions. Bound treats
+lists on older registrations that did not record their source as operator policy until you replace
+that policy explicitly.
+
+Hosts running v0.0.333 or earlier do not apply this policy and cannot see servers registered by
+newer hosts. Upgrade every host that serves BMS MCP servers.
+
 ### Upload a server bundle
 
 In **Interchanges > MCP Servers**, **Upload BMS bundle** installs a server from a `.zip` archive or
@@ -380,8 +394,18 @@ Every server in the MCP servers view has an on/off switch at the top of its deta
 includes `mcp.json`, cluster-registered, BMS-jailed, and built-in servers. Switching a server off
 applies to the whole cluster: each host disconnects it, and its tools and apps become unavailable
 to the agent. The server stays listed with an **off** badge, so you can switch it back on. The
-switch does not change any config file. Removing a server from `mcp.json`, cluster registration,
-or `bms-mcp` also clears its switch, so a later server with the same name starts on.
+switch does not change any config file. Removing a cluster-registered BMS server keeps its switch
+and tool policy. If the same name is registered again, it stays off until you switch it back on.
+For other server sources, removing the registration still lets Bound clear the switch.
+
+While a host running v0.0.333 or earlier is in the cluster, switch BMS servers back on from an
+upgraded host. Upgraded hosts ignore a switch-on made on an older host, and an older host can stop
+honouring a BMS server's switch on that host alone. If an older host's clock runs ahead, a switch
+it made before yours can reach the cluster after yours and override it; check the switch once every
+host has synced, and flip it again from an upgraded host if it changed back. Start an upgraded host
+before an older host removes and reinstalls a server registered from an older host: until an
+upgraded host has loaded the original registration, that reinstall clears the server's switch and
+tool limits.
 
 ## Related documentation
 

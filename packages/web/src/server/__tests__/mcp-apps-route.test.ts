@@ -7,6 +7,7 @@ import {
 	insertRow,
 	raiseChallenge,
 	setMcpToolEnabled,
+	upsertClusterBmsMcpServer,
 	upsertClusterRemoteMcpServer,
 } from "@bound/core";
 import type { McpConfig } from "@bound/shared";
@@ -313,6 +314,42 @@ describe("HTTP MCP App tool restrictions", () => {
 			expect((await request()).status).toBe(200);
 			expect(site === PEER_SITE ? relay : upstream).toHaveBeenCalledTimes(1);
 		}
+	});
+
+	it("intersects the BMS allowlist with origin allowlists before a peer relay", async () => {
+		seedHost(db, PEER_SITE, { servers: ["gh"], capabilities: APP_BINDING });
+		upsertClusterBmsMcpServer(
+			db,
+			{ name: "gh", transport: "bms", command: "node", allow_tools: ["write"] },
+			LOCAL_SITE,
+		);
+		const origin = {
+			name: "gh",
+			transport: "http" as const,
+			url: "https://gh.example/mcp",
+			allow_tools: ["get_me", "write"],
+		};
+		const relay = mock(async () => ({ status: 200, headers: {}, body_base64: "" }));
+		const app = createMcpAppsRoutes(db, { servers: [] }, LOCAL_SITE, undefined, undefined, relay);
+		const denied = await app.request(`/proxy/${PEER_SITE}/gh`, appToolCall("get_me"));
+		expect(denied.status).toBe(403);
+		expect(await denied.text()).toContain("allow_tools");
+		expect(relay).not.toHaveBeenCalled();
+		const withOrigin = createMcpAppsRoutes(
+			db,
+			{ servers: [origin] },
+			LOCAL_SITE,
+			undefined,
+			undefined,
+			relay,
+		);
+		expect((await withOrigin.request(`/proxy/${PEER_SITE}/gh`, appToolCall("get_me"))).status).toBe(
+			403,
+		);
+		expect((await withOrigin.request(`/proxy/${PEER_SITE}/gh`, appToolCall("write"))).status).toBe(
+			200,
+		);
+		expect(relay).toHaveBeenCalledTimes(1);
 	});
 });
 

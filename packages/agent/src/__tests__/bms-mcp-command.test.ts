@@ -1,6 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema, getClusterBmsMcpServer, upsertClusterBmsMcpServer } from "@bound/core";
+import {
+	applySchema,
+	getClusterBmsMcpServer,
+	isMcpServerDisabled,
+	isMcpToolDisabled,
+	setMcpServerEnabled,
+	setMcpToolEnabled,
+	upsertClusterBmsMcpServer,
+} from "@bound/core";
 import type { CommandContext } from "@bound/sandbox";
 import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
@@ -135,6 +143,48 @@ describe("bms-mcp command (#467)", () => {
 		});
 		expect(noFs.exitCode).toBe(0);
 		expect(getClusterBmsMcpServer(db, "x")?.server.confirm).toEqual(["a"]);
+	});
+
+	it("cannot relax legacy tool restrictions or clear operator disables by replacing or removing", async () => {
+		db.run("INSERT INTO cluster_config VALUES (?, ?, ?, 0)", [
+			"mcp.bms:files",
+			JSON.stringify({
+				name: "files",
+				transport: "bms",
+				command: "old",
+				allow_tools: ["read", "edit"],
+				confirm: ["edit"],
+			}),
+			"2026-01-01T00:00:00.000Z",
+		]);
+		setMcpServerEnabled(db, "files", false, SITE);
+		setMcpToolEnabled(db, "files", "read", false, SITE);
+		const install = { action: "install", name: "files", command: "new" };
+		expect(
+			(await run({ ...install, allow_tools: '["read","other"]', confirm: '["read"]' })).exitCode,
+		).toBe(0);
+		expect(getClusterBmsMcpServer(db, "files")?.server).toMatchObject({
+			command: "new",
+			allow_tools: ["read"],
+			confirm: ["edit", "read"],
+		});
+		expect((await run({ action: "remove", name: "files" })).exitCode).toBe(0);
+		expect(getClusterBmsMcpServer(db, "files")).toBeNull();
+		expect((await run(install)).exitCode).toBe(0);
+		expect(getClusterBmsMcpServer(db, "files")?.server).toMatchObject({
+			allow_tools: ["read", "edit"],
+			confirm: ["edit"],
+		});
+		expect(isMcpServerDisabled(db, "files")).toBe(true);
+		expect(isMcpToolDisabled(db, "files", "read")).toBe(true);
+	});
+
+	it("lets later guest registrations replace guest-supplied restrictions", async () => {
+		const install = { action: "install", name: "files", command: "node" };
+		expect((await run({ ...install, allow_tools: "[]", confirm: "read" })).exitCode).toBe(0);
+		expect((await run(install)).exitCode).toBe(0);
+		expect(getClusterBmsMcpServer(db, "files")?.server.allow_tools).toBeUndefined();
+		expect(getClusterBmsMcpServer(db, "files")?.server.confirm).toBeUndefined();
 	});
 
 	it("lists, inspects, and removes", async () => {

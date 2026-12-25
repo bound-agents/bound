@@ -4,12 +4,11 @@
  * A BMS-jailed server is an MCP server program that runs inside the unkernel
  * BMS guest. Its files live under `/home/user/mcp-servers/<name>/` (synced
  * like any workspace file) and its registration lives in the replicated
- * `cluster_config['mcp.bms:<name>']` row, so `install` never touches host
+ * `cluster_config` table, so `install` never touches host
  * config. Writing the row emits `changelog:written`, which drives the MCP
  * reload queue: the server connects (or disconnects) without a restart.
  */
 import {
-	clearMcpServerToggle,
 	deleteClusterBmsMcpServer,
 	getClusterBmsMcpServer,
 	listClusterBmsMcpServers,
@@ -292,8 +291,6 @@ async function remove(args: Record<string, string>, ctx: CommandContext): Promis
 	if (!deleteClusterBmsMcpServer(ctx.db, args.name, ctx.siteId)) {
 		return fail(`no BMS MCP server named "${args.name}"`);
 	}
-	// The server is gone, so its on/off toggle is orphaned state (#557).
-	clearMcpServerToggle(ctx.db, args.name, ctx.siteId);
 	resetBmsMcpDiagnostics(args.name);
 	return ok(
 		`removed BMS MCP server "${args.name}"; the MCP reload disconnects it. Its files stay in ${defaultBmsMcpCwd(args.name)}.`,

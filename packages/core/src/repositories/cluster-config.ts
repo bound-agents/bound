@@ -71,16 +71,34 @@ export function findClusterConfigKeyByKeyIncludingDeleted(
 	return getOne(db, queryBuilder.selectFrom("cluster_config").select("key").where("key", "=", key));
 }
 
+/**
+ * A cluster_config row's `value`, `modified_at`, and `deleted` by key, tombstones
+ * included; null when the key was never written. For readers that order a
+ * deletion against other rows' LWW stamps.
+ */
+export function findClusterConfigRowByKeyIncludingDeleted(
+	db: Database,
+	key: string,
+): { value: string; modified_at: string; deleted: number | null } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("cluster_config")
+			.select(["value", "modified_at", "deleted"])
+			.where("key", "=", key),
+	);
+}
+
 /** Every LIVE cluster_config row whose key starts with `prefix`, ordered by key. */
 export function listClusterConfigEntriesByPrefix(
 	db: Database,
 	prefix: string,
-): Array<{ key: string; value: string }> {
+): Array<{ key: string; value: string; modified_at: string }> {
 	return getAll(
 		db,
 		queryBuilder
 			.selectFrom("cluster_config")
-			.select(["key", "value"])
+			.select(["key", "value", "modified_at"])
 			// No ESCAPE clause is emitted, so `%`/`_` in the prefix stay wildcards
 			// that can only over-match; the exact `startsWith` filter below trims it.
 			.where("key", "like", `${prefix}%`)

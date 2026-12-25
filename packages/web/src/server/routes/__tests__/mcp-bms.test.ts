@@ -5,7 +5,6 @@ import {
 	findFileByPathActive,
 	getClusterBmsMcpServer,
 	isMcpServerDisabled,
-	setMcpServerEnabled,
 	upsertClusterBmsMcpServer,
 } from "@bound/core";
 import { createClusterFs } from "@bound/sandbox";
@@ -102,12 +101,42 @@ describe("/api/mcp/bms (#467)", () => {
 		expect((await app.request("/api/mcp/bms/bad%20name", { method: "DELETE" })).status).toBe(400);
 	});
 
-	it("prunes the removed server's on/off toggle (#557)", async () => {
-		upsertClusterBmsMcpServer(db, { name: "files", transport: "bms", command: "node" }, SITE);
-		setMcpServerEnabled(db, "files", false, SITE);
-		const res = await mount().request("/api/mcp/bms/files", { method: "DELETE" });
-		expect(res.status).toBe(200);
+	it("keeps the operator's switch across removal and registration", async () => {
+		const server = { name: "files", transport: "bms" as const, command: "node" };
+		upsertClusterBmsMcpServer(db, server, SITE);
+		const app = mount();
+		const toggle = (enabled: boolean) =>
+			app.request("/api/mcp/servers/files/enabled", {
+				method: "PUT",
+				body: JSON.stringify({ enabled }),
+			});
+		expect((await toggle(false)).status).toBe(200);
+		expect((await app.request("/api/mcp/bms/files", { method: "DELETE" })).status).toBe(200);
+		upsertClusterBmsMcpServer(db, server, SITE);
+		expect(isMcpServerDisabled(db, "files")).toBe(true);
+		expect((await toggle(true)).status).toBe(200);
 		expect(isMcpServerDisabled(db, "files")).toBe(false);
+	});
+
+	it("sets and explicitly clears a policy even while a registration is absent", async () => {
+		const app = mount();
+		const put = (body: unknown) =>
+			app.request("/api/mcp/bms/files/policy", {
+				method: "PUT",
+				body: JSON.stringify(body),
+			});
+		expect((await put({ allow_tools: [1] })).status).toBe(400);
+		expect((await put({ allow_tools: [], confirm: ["write"] })).status).toBe(200);
+		const server = { name: "files", transport: "bms" as const, command: "node" };
+		upsertClusterBmsMcpServer(db, server, SITE);
+		expect(getClusterBmsMcpServer(db, "files")?.server).toMatchObject({
+			allow_tools: [],
+			confirm: ["write"],
+		});
+		expect((await app.request("/api/mcp/bms/files", { method: "DELETE" })).status).toBe(200);
+		expect((await put({})).status).toBe(200);
+		upsertClusterBmsMcpServer(db, server, SITE);
+		expect(getClusterBmsMcpServer(db, "files")?.server).toEqual(server);
 	});
 
 	it("tags BMS servers with source bms in /servers, before any host connects", async () => {

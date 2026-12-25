@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
-	clearMcpServerToggle,
 	deleteClusterBmsMcpServer,
 	getClusterBmsMcpServer,
 	listClusterBmsMcpServers,
 	listHostMcpInfo,
+	setClusterBmsMcpPolicy,
 	upsertClusterBmsMcpServer,
 } from "@bound/core";
 import {
@@ -12,6 +12,7 @@ import {
 	bmsMcpRuntimeInputSchema,
 	type ClusterBmsMcpServer,
 	type ClusterBmsMcpServerStatus,
+	clusterBmsMcpPolicySchema,
 	clusterBmsMcpServerSchema,
 	clusterMcpRegistrationNameSchema,
 	clusterRemoteMcpNameSchema,
@@ -271,7 +272,7 @@ export function createMcpBmsRoutes(db: Database, deps: McpBmsRoutesDeps) {
 					return c.json(
 						{
 							server: toClusterBmsMcpMetadata(
-								server,
+								entry?.server ?? server,
 								entry?.modified_at ?? new Date().toISOString(),
 							),
 							files: bundle.files.length,
@@ -315,6 +316,27 @@ export function createMcpBmsRoutes(db: Database, deps: McpBmsRoutesDeps) {
 				};
 				return c.json({ server });
 			})
+			.put("/:name/policy", async (c) => {
+				const name = c.req.param("name");
+				if (!clusterMcpRegistrationNameSchema.safeParse(name).success) {
+					return c.json({ error: "invalid_name" }, 400);
+				}
+				let body: unknown;
+				try {
+					body = await c.req.json();
+				} catch {
+					return c.json({ error: "invalid_request", details: "Expected a JSON policy" }, 400);
+				}
+				const policy = clusterBmsMcpPolicySchema.safeParse(body);
+				if (!policy.success) {
+					return c.json(
+						{ error: "invalid_request", details: policy.error.issues[0]?.message },
+						400,
+					);
+				}
+				setClusterBmsMcpPolicy(db, name, policy.data, deps.siteId);
+				return c.json({ name, policy: policy.data });
+			})
 			.delete("/:name", (c) => {
 				const name = c.req.param("name");
 				if (!clusterRemoteMcpNameSchema.safeParse(name).success) {
@@ -323,8 +345,6 @@ export function createMcpBmsRoutes(db: Database, deps: McpBmsRoutesDeps) {
 				if (!deleteClusterBmsMcpServer(db, name, deps.siteId)) {
 					return c.json({ error: "not_found" }, 404);
 				}
-				// A removed server's on/off toggle is orphaned state (#557).
-				clearMcpServerToggle(db, name, deps.siteId);
 				return c.json({ deleted: true as const, name });
 			})
 	);

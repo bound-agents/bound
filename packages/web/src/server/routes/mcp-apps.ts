@@ -500,12 +500,12 @@ export function createMcpAppsRoutes(
 				...(clusterBms?.confirm ?? []),
 			];
 			// Neither policy can widen the other. The owner rechecks its own config.
-			const originAllow = origin?.allow_tools;
-			const clusterAllow = clusterHttp?.allow_tools;
-			const allowTools =
-				originAllow && clusterAllow
-					? originAllow.filter((tool) => clusterAllow.includes(tool))
-					: (originAllow ?? clusterAllow);
+			const allowTools = [origin?.allow_tools, clusterHttp?.allow_tools, clusterBms?.allow_tools]
+				.filter((list): list is string[] => list !== undefined)
+				.reduce<string[] | undefined>(
+					(acc, list) => (acc ? acc.filter((tool) => list.includes(tool)) : list),
+					undefined,
+				);
 			const request = checkMcpAppRequestConfirmation(name, confirm, body, {
 				allowTools,
 				disabledTools: getMcpDisabledTools(db, name),

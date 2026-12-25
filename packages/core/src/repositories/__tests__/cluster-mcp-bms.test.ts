@@ -111,11 +111,11 @@ describe("BMS MCP repository (#467)", () => {
 		upsertClusterBmsMcpServer(db, { name: "a", transport: "bms", command: "a" }, SITE);
 		expect(listClusterBmsMcpServers(db).map((e) => e.server.name)).toEqual(["a", "b"]);
 		expect(getClusterBmsMcpServer(db, "a")?.server.command).toBe("a");
-		expect(changeLogCount("mcp.bms:a")).toBe(1);
+		expect(changeLogCount("mcp.bms.registration:a")).toBe(1);
 
 		upsertClusterBmsMcpServer(db, { name: "a", transport: "bms", command: "a2" }, SITE);
 		expect(getClusterBmsMcpServer(db, "a")?.server.command).toBe("a2");
-		expect(changeLogCount("mcp.bms:a")).toBe(2);
+		expect(changeLogCount("mcp.bms.registration:a")).toBe(2);
 
 		expect(deleteClusterBmsMcpServer(db, "a", SITE)).toBe(true);
 		expect(deleteClusterBmsMcpServer(db, "a", SITE)).toBe(false);

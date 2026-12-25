@@ -1018,7 +1018,8 @@ const mcpServerHttpSchema = mcpServerBaseSchema
 	.strict();
 
 // A BMS-jailed server (#467) runs its program inside the unkernel BMS guest;
-// registered cluster-wide as `cluster_config['mcp.bms:<name>']` or locally here.
+// registered cluster-wide through `bms-mcp` (`cluster_config['mcp.bms.registration:<name>']`,
+// with operator policy in `mcp.bms.policy:<name>`) or locally here.
 const mcpServerBmsSchema = mcpServerBaseSchema
 	.extend({
 		transport: z.literal("bms"),

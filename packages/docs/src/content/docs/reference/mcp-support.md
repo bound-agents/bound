@@ -16,7 +16,7 @@ Status values in the tables below:
 | Feature | Bound server | `boundless` client | Notes |
 | --- | --- | --- | --- |
 | stdio transport (`stdio`) | Supported | Supported | Configured with `command`, `args`, and optional `env` in host-local config. |
-| BMS-jailed stdio (`bms`) | Supported | Not supported | Runs a stdio server inside the unkernel BMS guest from `/home/user/mcp-servers/<name>/`. Installed with `bms-mcp` in `bms_bash` and replicated as `cluster_config['mcp.bms:<name>']`, or declared in host-local config. Starts on demand, parks after 10 idle minutes, restarts on next use, advertises `/home/user` as its root, and defaults to no guest network. |
+| BMS-jailed stdio (`bms`) | Supported | Not supported | Runs a stdio server inside the unkernel BMS guest from `/home/user/mcp-servers/<name>/`. Installed with `bms-mcp` in `bms_bash` and replicated as a cluster registration, or declared in host-local config. Starts on demand, parks after 10 idle minutes, restarts on next use, advertises `/home/user` as its root, and defaults to no guest network. |
 | Streamable HTTP transport (`http`) | Supported | Supported | Supports custom static `headers`. Available in host-local config and as cluster-registered remote servers on Bound. |
 | Legacy HTTP+SSE transport (`sse`) | Not supported | Not supported | Streamed SSE responses inside Streamable HTTP work; standalone `sse` is rejected in `mcp.json` and skipped with a warning when supplied by an ACP editor. |
 | Server info and instructions | Supported | Supported | Captures `name`, `title`, `version`, `description`, and `instructions` at `initialize` for command summaries, **Interchanges > MCP Servers** on Bound, and `/mcp` plus session context in `boundless`. |

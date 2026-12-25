@@ -11,6 +11,8 @@
 import type { Database } from "bun:sqlite";
 import {
 	type AppContext,
+	adoptLegacyBmsMcpDisables,
+	adoptLegacyBmsMcpPolicies,
 	clearMcpServerToggle,
 	findCredentialById,
 	listClusterBmsMcpServers,
@@ -316,6 +318,10 @@ export function reconcileMcpServerToggles(
 	let fullInventory: boolean;
 	let storedOwn: ReadonlySet<string>;
 	try {
+		// Copy legacy BMS tool lists and disables aside before an older host's
+		// remove/reinstall of `mcp.bms:<name>` or toggle prune can erase them.
+		adoptLegacyBmsMcpPolicies(db, siteId);
+		adoptLegacyBmsMcpDisables(db, siteId);
 		storedOwn = listMcpLocalServerInventories(db).get(siteId) ?? new Set();
 		publishMcpLocalServerInventory(db, siteId, current);
 		declared = clusterDeclaredMcpServerNames(db);
@@ -376,7 +382,7 @@ export function retireOrphanedLocalMcpAuthChallenges(
 	return retired;
 }
 
-/** The in-memory `bms` server entry for one stored `mcp.bms:<name>` row. */
+/** The in-memory `bms` server entry for one cluster BMS registration, with operator policy applied. */
 export function materializeClusterBmsMcpServer(server: ClusterBmsMcpServer): BmsMcpServerEntry {
 	return {
 		name: server.name,

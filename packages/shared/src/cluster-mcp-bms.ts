@@ -1,9 +1,9 @@
 /**
  * BMS-jailed local MCP servers (#467).
  *
- * Each server lives in synced `cluster_config` under `mcp.bms:<name>` as a JSON
- * value validated by {@link clusterBmsMcpServerSchema}. The server's program
- * runs inside the unkernel BMS guest (the same Linux userland `bms_bash` uses),
+ * Server declarations live in synced `cluster_config` as JSON validated by
+ * {@link clusterBmsMcpServerSchema}. The server's program runs inside the
+ * unkernel BMS guest (the same Linux userland `bms_bash` uses),
  * with `/home/user` staged from the ClusterFs, so its files under
  * `/home/user/mcp-servers/<name>/` replicate like any other workspace file.
  * The value carries no secrets: `env` is plain configuration.
@@ -17,7 +17,7 @@ export const CLUSTER_BMS_MCP_KEY_PREFIX = "mcp.bms:";
 /** Guest directory BMS-jailed MCP servers are installed under. */
 export const BMS_MCP_SERVERS_ROOT = "/home/user/mcp-servers";
 
-/** `cluster_config` key for a BMS-jailed MCP server. */
+/** Legacy `cluster_config` key for a BMS-jailed MCP server. */
 export function clusterBmsMcpKey(name: string): string {
 	return `${CLUSTER_BMS_MCP_KEY_PREFIX}${name}`;
 }
@@ -69,7 +69,7 @@ const guestPathSchema = z
 /** Environment variable names the guest accepts. */
 const envNameSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 
-/** The stored `cluster_config['mcp.bms:<name>']` value. */
+/** A stored BMS MCP server declaration, before operator policy is applied. */
 export const clusterBmsMcpServerSchema = z.strictObject({
 	name: clusterMcpRegistrationNameSchema,
 	transport: z.literal("bms"),
@@ -85,6 +85,14 @@ export const clusterBmsMcpServerSchema = z.strictObject({
 });
 
 export type ClusterBmsMcpServer = z.infer<typeof clusterBmsMcpServerSchema>;
+
+/** Full operator policy replacement; omitted fields clear the respective restriction. */
+export const clusterBmsMcpPolicySchema = clusterBmsMcpServerSchema.pick({
+	allow_tools: true,
+	confirm: true,
+});
+
+export type ClusterBmsMcpPolicy = z.infer<typeof clusterBmsMcpPolicySchema>;
 
 /** Metadata projection returned by the management surfaces. */
 export interface ClusterBmsMcpServerMetadata {
