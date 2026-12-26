@@ -426,6 +426,13 @@ publish its guest's files again from the next stop. The unreadable record may ha
 apply that was cut short, so a file that apply left half written can then be published as if it
 were a local change; check the guest before creating the file.
 
+While a `state-<distro>.json` record can't be read, Bound also stops deleting old layer files, for
+every distro, and its log names the record. Don't delete the record: on its own that can share
+wrong deletions. Run a `bms_bash` command on that distro and let the guest stop when idle, which
+rebuilds the record. If this host uses another distro now, set `sandbox.distro` to the named one and
+restart Bound first, then set it back afterwards. If the log still names the record, check the
+guest, create that distro's `clear-apply-<distro>` file, and run another command there.
+
 ### Repair a guest that lost image files
 
 In v0.0.342 to v0.0.346, applying an install from another host could delete files that belong to

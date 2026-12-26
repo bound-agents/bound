@@ -18,6 +18,7 @@ import {
 	fstatSync,
 	fsyncSync,
 	openSync,
+	readdirSync,
 	readSync,
 	renameSync,
 	rmSync,
@@ -226,9 +227,17 @@ function parseAncestors(value: unknown): GuestLayerAncestor[] {
  * applied cleanly once.
  */
 export function readGuestLayerState(store: GuestLayerStore, distro: string): GuestLayerState {
+	if (!existsSync(statePath(store, distro))) return emptyGuestLayerState(distro);
+	return readStateFile(store, distro).state;
+}
+
+/** The state in an existing file; `whole` is false when a manifest it names was dropped as malformed. */
+function readStateFile(
+	store: GuestLayerStore,
+	distro: string,
+): { state: GuestLayerState; whole: boolean } {
 	const path = statePath(store, distro);
-	if (!existsSync(path)) return emptyGuestLayerState(distro);
-	const unusable = { ...emptyGuestLayerState(distro), held: true };
+	const unusable = { state: { ...emptyGuestLayerState(distro), held: true }, whole: false };
 	try {
 		let text: string;
 		const fd = openSync(path, "r");
@@ -249,7 +258,7 @@ export function readGuestLayerState(store: GuestLayerStore, distro: string): Gue
 		const raw = JSON.parse(text) as Record<string, unknown>;
 		if (!raw || raw.v !== GUEST_LAYER_STATE_VERSION || raw.distro !== distro) return unusable;
 		const disk = raw.disk as Record<string, unknown> | null;
-		return {
+		const state: GuestLayerState = {
 			v: GUEST_LAYER_STATE_VERSION,
 			distro,
 			base: hashOrNull(raw.base),
@@ -268,6 +277,13 @@ export function readGuestLayerState(store: GuestLayerStore, distro: string): Gue
 			applying: parseIntent(raw.applying),
 			...(raw.held === true ? { held: true } : {}),
 		};
+		const count = (value: unknown) => (Array.isArray(value) ? value.length : value ? -1 : 0);
+		const whole =
+			(raw.base ?? null) === state.base &&
+			(raw.published ?? null) === state.published &&
+			count(raw.pending) === state.pending.length &&
+			count(raw.ancestors) === state.ancestors.length;
+		return { state, whole };
 	} catch {
 		return unusable;
 	}
@@ -877,12 +893,14 @@ export function planPublish(options: {
 }
 
 /**
- * Delete objects no recorded manifest needs. Kept: the manifests `base`,
- * `published` and every `pending` entry (and `extra`, e.g. the row's manifest
- * and one being captured), every object they name, partial downloads of those
- * objects, and of each ancestor not evicted the manifest alone. A pending
- * manifest not yet in the store keeps every partial
- * download, since its object list is unknown. Returns bytes freed. Runs only
+ * Delete objects no recorded manifest needs. The store is shared by every
+ * distro, so besides `states` every `state-<distro>.json` in it counts (#945).
+ * Kept: the manifests `base`, `published` and every `pending` entry (and
+ * `extra`, e.g. the row's manifest and one being captured), every object they
+ * name, partial downloads of those objects, and of each ancestor not evicted
+ * the manifest alone. A pending manifest not yet in the store keeps every partial
+ * download, since its object list is unknown. Returns bytes freed. Throws,
+ * deleting nothing, when a state file cannot be read in full. Runs only
  * when it can take the store exclusively (no capture, apply or fetch holds
  * it); otherwise it skips and returns 0, and the next collection catches up.
  */
@@ -893,9 +911,27 @@ export function collectGuestLayerGarbage(
 ): number {
 	let freed = 0;
 	store.tryExclusive(() => {
-		freed = collectUnlocked(store, states, extra);
+		freed = collectUnlocked(store, [...states, ...recordedStates(store)], extra);
 	});
 	return freed;
+}
+
+/** Every distro's state on disk; throws when one may name more than can be read. */
+function recordedStates(store: GuestLayerStore): GuestLayerState[] {
+	const out: GuestLayerState[] = [];
+	for (const name of readdirSync(store.root)) {
+		const distro = /^state-([a-z0-9]+)\.json$/.exec(name)?.[1];
+		if (!distro) continue;
+		const { state, whole } = readStateFile(store, distro);
+		// A held state replaced one that could not be read.
+		if (!whole || state.held) {
+			throw new Error(
+				`${name} cannot be read, so the files it needs are unknown; nothing was deleted. Do not delete ${name}. Run a bms_bash command on ${distro} and let its guest stop, which rebuilds the file (if this host uses another distro now, set sandbox.distro to ${distro} and restart Bound first, and set it back afterwards). If the message stays, check that guest's files, which can be half written, create the file ${join(store.root, `clear-apply-${distro}`)} and run another command there`,
+			);
+		}
+		out.push(state);
+	}
+	return out;
 }
 
 function collectUnlocked(

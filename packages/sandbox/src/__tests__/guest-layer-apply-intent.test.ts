@@ -23,6 +23,7 @@ import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { captureFromGuest, type GuestRunner } from "../unkernel/guest-layer/guest";
 import { parseManifest, serializeManifest } from "../unkernel/guest-layer/manifest";
 import {
+	collectGuestLayerGarbage,
 	emptyGuestLayerState,
 	readGuestLayerState,
 	writeGuestLayerState,
@@ -836,4 +837,50 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		await t.make().onStop(t.vm);
 		expect(t.published).toEqual([]);
 	});
+
+	for (const shared of [true, false])
+		it(`the remedy for an unreadable state file works (layer shared: ${shared}, #945)`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const row = await originRow(store, randomBytes(100), 1);
+			writeFileSync(join(store.root, "state-alpine.json"), "torn");
+			const collect = () => collectGuestLayerGarbage(store, [emptyGuestLayerState("debian")]);
+			expect(collect).toThrow("Do not delete state-alpine.json");
+			expect(collect).toThrow("set sandbox.distro to alpine");
+			expect(collect).toThrow(join(store.root, "clear-apply-alpine"));
+			const t = target(store, () => (shared ? row : null));
+			const sync = t.make();
+			await sync.beforeCommand(t.vm);
+			if (!shared) await sync.onStop(t.vm);
+			expect(collect).not.toThrow();
+		});
+
+	for (const at of ["command", "stop"])
+		it(`a ${at} of one distro keeps the other's base and files (#945)`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const row = await originRow(store, randomBytes(100), 1);
+			const file = store.putBytes("debian file");
+			const entry = {
+				path: "opt/deb",
+				type: "file" as const,
+				mode: 0o644,
+				uid: 0,
+				gid: 0,
+				mtime: 1,
+			};
+			const base = store.putBytes(
+				serializeManifest({
+					...parseManifest(store.readText(row.manifest)),
+					distro: "debian",
+					entries: [{ ...entry, size: 11, hash: file }],
+				}),
+			);
+			writeGuestLayerState(store, { ...emptyGuestLayerState("debian"), base, baseGeneration: 1 });
+			const dead = store.putBytes("dead");
+			const t = target(store, () => (at === "command" ? row : null));
+			const sync = t.make();
+			if (at === "command") expect(await sync.beforeCommand(t.vm)).toBeNull();
+			else await sync.onStop(t.vm);
+			expect(store.has(dead)).toBe(false);
+			expect([store.has(base), store.has(file)]).toEqual([true, true]);
+		});
 });

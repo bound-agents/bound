@@ -420,4 +420,68 @@ describe("guest layer host state", () => {
 		expect(existsSync(join(s.objectsDir, `${"f".repeat(64)}.part`))).toBe(true);
 		expect(s.has(liveHash)).toBe(true);
 	});
+
+	describe("with several distros in one store (#945)", () => {
+		/** A debian state on disk, and everything collection must keep for it. */
+		function debian(s: GuestLayerStore) {
+			const one = (name: string) => {
+				const entry = file(s, `opt/${name}`, name);
+				const manifest = stored(s, { ...layer([entry]), distro: "debian" });
+				return { manifest, object: entry.type === "file" ? entry.hash : "" };
+			};
+			const [base, published, pending, ancestor] = ["base", "published", "pending", "ancestor"].map(
+				one,
+			) as [
+				ReturnType<typeof one>,
+				ReturnType<typeof one>,
+				ReturnType<typeof one>,
+				ReturnType<typeof one>,
+			];
+			const state = {
+				...emptyGuestLayerState("debian"),
+				base: base.manifest,
+				published: published.manifest,
+				pending: [pending.manifest],
+				ancestors: [{ manifest: ancestor.manifest, generation: 1 }],
+			};
+			writeGuestLayerState(s, state);
+			const keep = [base, published, pending].flatMap((x) => [x.manifest, x.object]);
+			return { state, keep: [...keep, ancestor.manifest] };
+		}
+
+		it("keeps what the state file of a distro that did not run names", () => {
+			const s = store();
+			const { keep } = debian(s);
+			const dead = s.putBytes("dead");
+			collectGuestLayerGarbage(s, [emptyGuestLayerState("alpine")]);
+			expect(keep.map((h) => s.has(h))).toEqual(keep.map(() => true));
+			expect(s.has(dead)).toBe(false);
+		});
+
+		const hash = "a".repeat(64);
+		for (const [why, change] of [
+			["torn", () => '{"v":1,"distro":"deb'],
+			["from a newer version", (x: object) => JSON.stringify({ ...x, v: 2 })],
+			["naming a bad base", (x: object) => JSON.stringify({ ...x, base: "zz" })],
+			["naming a bad published", (x: object) => JSON.stringify({ ...x, published: 7 })],
+			["naming a bad pending", (x: object) => JSON.stringify({ ...x, pending: [hash, "zz"] })],
+			["naming a bad ancestor", (x: object) => JSON.stringify({ ...x, ancestors: [{}] })],
+			// What recording a transfer leaves of a torn file.
+			["held", () => JSON.stringify({ ...emptyGuestLayerState("debian"), held: true })],
+		] as const)
+			it(`collects nothing when another distro's state file is ${why}`, () => {
+				const s = store();
+				const { state, keep } = debian(s);
+				writeFileSync(join(s.root, "state-debian.json"), change(state));
+				const dead = s.putBytes("dead");
+				const collect = () => collectGuestLayerGarbage(s, [emptyGuestLayerState("alpine")]);
+				expect(collect).toThrow("state-debian.json");
+				expect([...keep, dead].every((h) => s.has(h))).toBe(true);
+				// Once the file is readable again, collection catches up.
+				writeGuestLayerState(s, state);
+				collect();
+				expect(s.has(dead)).toBe(false);
+				expect(keep.every((h) => s.has(h))).toBe(true);
+			});
+	});
 });
