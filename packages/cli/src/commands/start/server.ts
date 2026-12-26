@@ -53,7 +53,7 @@ import {
 	findThreadUserAndInterfaceById,
 	findUnresolvedBackgroundPlaceholder,
 	hasPendingClientToolCalls,
-	insertRow,
+	insertMessageRow,
 	listThreadsWithPendingDispatch,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
@@ -424,8 +424,10 @@ export function injectTurnNotifications(
 	let turnStartAt = new Date().toISOString();
 	const result = resolveDelegationMessageId(params);
 	for (const id of result.insertedMessageIds) {
-		const createdAt = findMessageById(params.db, id)?.created_at;
-		if (createdAt !== undefined && createdAt < turnStartAt) turnStartAt = createdAt;
+		const row = findMessageById(params.db, id);
+		// created_at can run ahead of the clock; modified_at is then the write time (#917).
+		for (const at of [row?.created_at, row?.modified_at])
+			if (at && at < turnStartAt) turnStartAt = at;
 	}
 	return { turnStartAt, ...result };
 }
@@ -1573,9 +1575,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Invariant #19 forbids role='system' in the messages table.
 						if (!needsWake) continue;
 						try {
-							insertRow(
+							insertMessageRow(
 								appContext.db,
-								"messages",
 								{
 									id: randomUUID(),
 									thread_id: threadId,

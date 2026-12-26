@@ -4,7 +4,7 @@ import {
 	type DispatchEntry,
 	findIntrospectRequestByCorrelationId,
 	findMessageById,
-	insertRow,
+	insertMessageRow,
 	writeMessageMetadata,
 } from "@bound/core";
 import type { EventMap, TypedEventEmitter } from "@bound/shared";
@@ -129,9 +129,8 @@ export function injectNotificationMessage(
 		if (prior) return prior.id;
 	}
 	const now = new Date().toISOString();
-	insertRow(
+	insertMessageRow(
 		db,
-		"messages",
 		{
 			id: messageId,
 			thread_id: threadId,

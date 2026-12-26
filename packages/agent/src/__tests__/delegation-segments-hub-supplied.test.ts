@@ -251,12 +251,12 @@ for (const [name, stubs] of Object.entries({
 	});
 }
 
-test("a fully confirmed timestamp group stays covered", () => {
+test("a fully confirmed timestamp group still travels inline", () => {
 	using db = database();
 	for (const id of ["a", "b"])
 		insertRow(db, "messages", message(id, id, "2026-01-01T00:00:01.000Z"), "peer");
 	insertRow(db, "messages", message("c", "c", "2026-01-01T00:00:02.000Z"), "peer");
 	confirmAll(db);
 	updateRow(db, "messages", "c", { content: "edited" }, "peer", { modifiedAt: T1 });
-	expect(delegate(db).covered).toBe(2);
+	expect(delegate(db).covered).toBe(0);
 });

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -996,6 +996,30 @@ describe("deriveCapabilityRequirements", () => {
 describe("insertThreadMessage", () => {
 	const threadId = "thread-msg-test";
 
+	it("stamps a call and its results in order when the clock does not advance", () => {
+		setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+		try {
+			const ids = (["tool_call", "tool_result", "tool_result"] as const).map((role) =>
+				insertThreadMessage(
+					db,
+					{ threadId: "one-millisecond", role, content: role, hostOrigin: hostName },
+					siteId,
+				),
+			);
+			const stamps = ids.map(
+				(id) =>
+					(db.query("SELECT created_at FROM messages WHERE id = ?").get(id) as any).created_at,
+			);
+			expect(stamps).toEqual([
+				"2026-01-01T00:00:00.000Z",
+				"2026-01-01T00:00:00.001Z",
+				"2026-01-01T00:00:00.002Z",
+			]);
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	it("inserts a message and returns its id", () => {
 		const id = insertThreadMessage(
 			db,
@@ -1038,7 +1062,7 @@ describe("insertThreadMessage", () => {
 		const id = insertThreadMessage(
 			db,
 			{
-				threadId,
+				threadId: "thread-metadata-test",
 				role: "tool_result",
 				content: "background placeholder",
 				hostOrigin: hostName,

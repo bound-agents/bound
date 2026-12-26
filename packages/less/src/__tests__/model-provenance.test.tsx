@@ -400,6 +400,31 @@ describe("turn provenance (#392)", () => {
 		expect(readMessageProvenance(annotated[1].metadata)?.servedModel).toBe("sonnet-backend");
 	});
 
+	it("pairs a message placed after a future-dated row by when it was written (#917)", () => {
+		const map = buildMessageProvenanceMap(
+			[
+				msg({
+					id: "shifted",
+					created_at: "2026-12-04T00:00:00.001Z",
+					modified_at: "2026-12-03T00:00:10.000Z",
+				}),
+				// An edit moves modified_at later; the message still belongs to its first turn.
+				msg({
+					id: "edited",
+					created_at: "2026-12-03T00:00:10.000Z",
+					modified_at: "2026-12-05T00:00:00.000Z",
+				}),
+			],
+			[
+				turn({ substituted_from: "x", model_id: "own", created_at: "2026-12-03T00:00:09.000Z" }),
+				turn({ substituted_from: "x", model_id: "later", created_at: "2026-12-03T00:00:20.000Z" }),
+			],
+			hosts,
+		);
+		expect(map.get("shifted")?.servedModel).toBe("own");
+		expect(map.get("edited")?.servedModel).toBe("own");
+	});
+
 	it("MessageBlock renders the provenance annotation on assistant rows", () => {
 		const metadata = JSON.stringify({
 			provenance: {

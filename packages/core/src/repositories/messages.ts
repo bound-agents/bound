@@ -24,21 +24,6 @@ export function listThreadIdsWithRedactions(db: Database): string[] {
 	).map((row) => row.thread_id);
 }
 
-/** When the oldest redacted message of a thread was created. */
-export function findFirstRedactedMessageCreatedAt(db: Database, threadId: string): string | null {
-	const row = getOne(
-		db,
-		queryBuilder
-			.selectFrom("messages")
-			.select("created_at")
-			.where("thread_id", "=", threadId)
-			.where(isRedacted)
-			.orderBy("created_at")
-			.limit(1),
-	);
-	return row?.created_at ?? null;
-}
-
 /**
  * `SELECT *` over `messages`, narrowed to the `Message` domain shape: `role` is
  * the `MessageRole` union and `deleted` is declared non-null on `Message`.
@@ -978,6 +963,11 @@ export function listLiveMessageProjectionRange(
 	})();
 }
 
+/**
+ * Live rows of a task run that started at `since` on this host. An earlier run's row can
+ * be dated past `since` when the thread holds a future-dated message (#917), but its
+ * `modified_at` keeps the time it was written. A row edited after `since` stays in.
+ */
 export function listLiveMessageProjectionByThreadSince(
 	db: Database,
 	threadId: string,
@@ -991,6 +981,7 @@ export function listLiveMessageProjectionByThreadSince(
 			.where("thread_id", "=", threadId)
 			.where("deleted", "=", 0)
 			.where("created_at", ">=", since)
+			.where((eb) => eb.or([eb("modified_at", "is", null), eb("modified_at", ">=", since)]))
 			.orderBy("created_at", "asc")
 			.orderBy(sql`rowid`, "asc")
 			.$castTo<Message>(),

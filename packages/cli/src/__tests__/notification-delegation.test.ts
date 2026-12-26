@@ -19,18 +19,21 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatNotification, runIntrospectResponseStamp } from "@bound/agent";
 import {
+	acknowledgeBatch,
 	applySchema,
 	claimPending,
 	createDatabase,
 	enqueueMessage,
 	enqueueNotification,
+	insertMessage,
+	readMessageMetadata,
 	resetProcessingDurableDispatchForThread,
 } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -334,6 +337,51 @@ describe("Notification delegation message_id invariant", () => {
 		expect(new Set(first).size).toBe(2);
 		expect(second).toEqual(first);
 		expect(developerRows(threadId)).toEqual([proactive("same text"), proactive("same text")]);
+	});
+
+	it("#917: a turn on a future-dated thread leaves earlier turns' requests alone", async () => {
+		const threadId = createThread();
+		const ahead = "2099-01-01T00:00:00.000Z";
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin) VALUES (?, ?, 'user', 'hi', ?, ?, 'peer')",
+			[randomUUID(), threadId, ahead, ahead],
+		);
+		let clock = Date.now();
+		/** One whole turn, a second after the last; returns the ids stamped on its reply. */
+		const turn = async (correlationId?: string, yieldFirst = false): Promise<unknown> => {
+			clock += 1000;
+			setSystemTime(clock);
+			if (correlationId)
+				enqueueNotification(db, threadId, {
+					type: "introspect",
+					correlation_id: correlationId,
+					source_thread: "caller",
+					content: "?",
+				});
+			if (yieldFirst) {
+				yieldedRun(threadId);
+				clock += 1000;
+				setSystemTime(clock);
+			}
+			const claimed = claimPending(db, threadId, siteId);
+			const { turnStartAt } = injectTurnNotifications({ db, siteId, hostName, threadId, claimed });
+			const reply = insertMessage(
+				db,
+				{ threadId, role: "assistant", content: "yes", hostOrigin: hostName },
+				siteId,
+			);
+			await runIntrospectResponseStamp({ db, siteId, threadId, turnStartAt });
+			acknowledgeBatch(db, claimed);
+			return readMessageMetadata(db, reply)?.introspect_response_id;
+		};
+		try {
+			expect(await turn("first")).toBe("first");
+			expect(await turn("second")).toBe("second");
+			expect(await turn("re-claimed", true)).toBe("re-claimed");
+			expect(await turn()).toBeUndefined();
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	it("#737: a re-batched introspect request is still stamped by the completing run", async () => {

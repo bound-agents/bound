@@ -16,6 +16,7 @@ import {
 	findThreadWorkspaceBinding,
 	HOST_HEARTBEAT_INTERVAL,
 	insertDurableWork,
+	insertMessageRow,
 	insertRow,
 	listEventTasksByTrigger,
 	releaseDurableWorkClaim,
@@ -2214,9 +2215,8 @@ export class Scheduler {
 
 					// One developer row per firing: <task-wakeup> run identity + payload,
 					// scheduler provenance in metadata.
-					insertRow(
+					insertMessageRow(
 						this.ctx.db,
-						"messages",
 						{
 							id: wakeupMessageId,
 							thread_id: threadId,
@@ -2282,9 +2282,8 @@ export class Scheduler {
 							? deriveFiringArtifactId(firingKey, "quiescence")
 							: randomUUID();
 						if (!firingKey || !findMessageById(this.ctx.db, quiescenceId)) {
-							insertRow(
+							insertMessageRow(
 								this.ctx.db,
-								"messages",
 								{
 									id: quiescenceId,
 									thread_id: threadId,
@@ -2651,9 +2650,8 @@ export class Scheduler {
 							// A peer that failed the same firing already wrote this alert
 							// (same deterministic id); skip instead of colliding (#445).
 							if (!firingKey || findMessageById(this.ctx.db, alertId) === null)
-								insertRow(
+								insertMessageRow(
 									this.ctx.db,
-									"messages",
 									{
 										// Firing-key convergence (#46): a split-brain double-dispatch
 										// that fails on both hosts derives the same alert id, so the

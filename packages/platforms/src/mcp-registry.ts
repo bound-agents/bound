@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
 	findThreadOwnerId,
 	insertDurableWork,
-	insertRow,
+	insertMessageRow,
 	listFreshRemotePlatforms,
 	softDelete,
 } from "@bound/core";
@@ -1432,9 +1432,8 @@ export class PlatformMcpRegistry {
 					});
 				}
 				if (!inserted) continue;
-				insertRow(
+				insertMessageRow(
 					this.deps.db,
-					"messages",
 					{
 						id: messageId,
 						thread_id: subscription.threadId,

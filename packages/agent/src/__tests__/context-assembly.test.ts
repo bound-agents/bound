@@ -4,9 +4,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMetricsSchema, applySchema, createDatabase } from "@bound/core";
+import { applyMetricsSchema, applySchema, createDatabase, insertMessageRow } from "@bound/core";
 import type { LLMMessage } from "@bound/llm";
-import type { CommandRegistryEntry, ContextSection } from "@bound/shared";
+import type { CommandRegistryEntry, ContextSection, Message } from "@bound/shared";
 import { countContentTokens, countTokens } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import fc from "fast-check";
@@ -9137,6 +9137,55 @@ describe("task wakeups in context assembly (#51, #619)", () => {
 		expect(text).toContain("working");
 		expect(text).not.toContain("PREVIOUS RUN");
 		expect(kept.messages.some((m) => m.role !== "developer")).toBe(true);
+	});
+
+	it("noHistory: leaves out an earlier run's rows that are dated past this run's start (#917)", () => {
+		const t = thread();
+		const write = (role: string, content: string, wanted: string) =>
+			insertMessageRow(
+				wdb,
+				{
+					id: randomUUID(),
+					thread_id: t,
+					role,
+					content,
+					model_id: null,
+					tool_name: null,
+					created_at: wanted,
+					modified_at: wanted,
+					host_origin: "local",
+					deleted: 0,
+					exit_code: null,
+					metadata: null,
+				} as Message,
+				"local",
+			);
+		// A peer's clock ran a day ahead, so every later row is placed after its message.
+		msg(t, "user", "PEER ROW", "2026-12-11T09:30:00.000Z");
+		const first = "2026-12-10T08:30:00.000Z";
+		write("developer", wake(1, first, "PREVIOUS RUN"), first);
+		write("assistant", "previous answer", "2026-12-10T08:30:05.000Z");
+		const runStart = "2026-12-10T09:30:00.000Z";
+		const load = () =>
+			wireText(
+				assembleContext({
+					db: wdb,
+					threadId: t,
+					userId: wUser,
+					noHistory: true,
+					taskId: "task-1",
+					runStartedAt: runStart,
+				}).messages,
+			);
+		// An event task assembles before its wakeup row exists.
+		expect(load()).not.toContain("previous answer");
+		write("developer", wake(2, runStart, "CURRENT RUN"), runStart);
+		write("assistant", "current answer", "2026-12-10T09:30:05.000Z");
+		const text = load();
+		expect(text).toContain("CURRENT RUN");
+		expect(text).toContain("current answer");
+		expect(text).not.toContain("previous answer");
+		expect(text).not.toContain("PREVIOUS RUN");
 	});
 
 	it("noHistory: falls back to tasks.claimed_at when runStartedAt is omitted", () => {

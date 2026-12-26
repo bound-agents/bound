@@ -240,6 +240,10 @@ function parseMetadata(raw: string): Record<string, unknown> | null {
  * `notify` request (wakeup payload type `introspect`) that arrived during the
  * turn. No-op when the turn carried none; a single assistant reply answers all
  * requests that shared the turn.
+ *
+ * A thread holding a future-dated message dates every later row past the clock, so
+ * `created_at` alone would also match earlier turns; `modified_at` keeps the time a
+ * row was written (#917).
  */
 export async function runIntrospectResponseStamp(params: {
 	db: BunDatabase;
@@ -249,7 +253,7 @@ export async function runIntrospectResponseStamp(params: {
 }): Promise<void> {
 	const devMessages = params.db
 		.query(
-			"SELECT id, metadata FROM messages WHERE thread_id = ? AND role = 'developer' AND created_at >= ? AND metadata IS NOT NULL AND deleted = 0",
+			"SELECT id, metadata FROM messages WHERE thread_id = ?1 AND role = 'developer' AND created_at >= ?2 AND COALESCE(modified_at, created_at) >= ?2 AND metadata IS NOT NULL AND deleted = 0",
 		)
 		.all(params.threadId, params.turnStartAt) as Array<{
 		id: string;
@@ -266,7 +270,7 @@ export async function runIntrospectResponseStamp(params: {
 
 	const lastAssistant = params.db
 		.query(
-			"SELECT id FROM messages WHERE thread_id = ? AND role = 'assistant' AND created_at >= ? AND deleted = 0 ORDER BY created_at DESC LIMIT 1",
+			"SELECT id FROM messages WHERE thread_id = ?1 AND role = 'assistant' AND created_at >= ?2 AND COALESCE(modified_at, created_at) >= ?2 AND deleted = 0 ORDER BY created_at DESC LIMIT 1",
 		)
 		.get(params.threadId, params.turnStartAt) as { id: string } | null;
 

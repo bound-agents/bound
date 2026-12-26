@@ -4,6 +4,7 @@ import {
 	findActiveAgentByName,
 	findAgentByNameIncludingRetired,
 	findThreadUserAndInterfaceById,
+	insertMessageRow,
 	insertRow,
 	listAgentsForToolView,
 	updateRow,
@@ -412,9 +413,8 @@ async function handleInvoke(
 	// now rather than from the resolved result, so it can link the live run (#479).
 	if (!input.background) notifyAuxThreadCreated(threadId);
 
-	insertRow(
+	insertMessageRow(
 		ctx.db,
-		"messages",
 		{
 			id: messageId,
 			thread_id: threadId,

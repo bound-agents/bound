@@ -170,6 +170,17 @@ export function formatMessageProvenance(
 }
 
 /**
+ * When a message was written, in ms. After a future-dated message `created_at` runs
+ * ahead of the clock and `modified_at` holds the write time (#917); an edit only moves
+ * `modified_at` later, so the earlier of the two is used.
+ */
+export function messageWrittenAt(message: Pick<Message, "created_at" | "modified_at">): number {
+	const created = Date.parse(message.created_at);
+	const modified = Date.parse(message.modified_at ?? "");
+	return modified < created ? modified : created;
+}
+
+/**
  * Pair each assistant message with the latest turn recorded at or before it
  * (the same rule attach uses for cache usage) and return the annotations.
  */
@@ -183,7 +194,7 @@ export function buildMessageProvenanceMap(
 	const ordered = [...turns].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
 	for (const message of messages) {
 		if (message.role !== "assistant") continue;
-		const t = Date.parse(message.created_at);
+		const t = messageWrittenAt(message);
 		let match: TurnProvenanceInfo | null = null;
 		for (const turn of ordered) {
 			if (Date.parse(turn.created_at) <= t) match = turn;

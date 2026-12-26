@@ -1231,10 +1231,10 @@ export interface ClientResultPayload {
  *     new tail (the triggering user message, the volatile developer tail, any
  *     unsynced or non-verbatim rows like truncation markers / purge stubs) ships
  *     this way.
- *   - `range` — a pointer to a contiguous, confirmed-synced PREFIX of the
- *     thread's message rows that the consumer rebuilds byte-for-byte by re-running
- *     the same Stage-1 projection finder + annotation the producer used. History
- *     is an append-only prefix, so there is always AT MOST ONE range (R-UD3), and
+ *   - `range` — a pointer to a contiguous, confirmed-synced leading run of the
+ *     thread's message rows that the consumer rebuilds by re-running the same
+ *     Stage-1 projection finder + annotation the producer used. There is AT MOST
+ *     ONE range (R-UD3). It may stop short of the confirmed prefix, and
  *     it never covers a row whose change_log HLC exceeds the consumer's confirmed
  *     watermark (R-UD6) — so the pointed rows are guaranteed present on the
  *     consumer (a missing row is a hard error that cannot happen by construction,

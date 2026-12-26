@@ -17,6 +17,7 @@ import {
 	annotateMessagesWithProvenance,
 	buildMessageProvenanceMap,
 	buildSiteHostIndex,
+	messageWrittenAt,
 } from "../tui/util/model-provenance";
 import { collectToolCallPairing } from "./tool-call-pairing";
 
@@ -116,7 +117,7 @@ async function performAttachInner(
 	if (turns.length > 0) {
 		messages = messages.map((message) => {
 			if (message.role !== "assistant") return message;
-			const messageTime = Date.parse(message.created_at);
+			const messageTime = messageWrittenAt(message);
 			const turn = [...turns]
 				.reverse()
 				.find((candidate) => Date.parse(candidate.created_at) <= messageTime);

@@ -1,15 +1,13 @@
 /**
  * `clearStaleSummary` and `readSummaryInput` as v0.0.349 shipped them, to test
  * what a host that has not upgraded makes of a row written by this build (#914).
- * Do not update this copy.
+ * Do not update this copy. Its two queries are inlined because core no longer has them (#917).
  */
 import type { Database } from "bun:sqlite";
 import {
 	findFirstMessageIdByThreadAndRole,
-	findFirstRedactedMessageCreatedAt,
 	findMessageById,
 	findThreadById,
-	listThreadFactsWrittenSince,
 	REDACTED_CONTENT,
 	readRedactionMark,
 	updateRow,
@@ -67,9 +65,23 @@ export function clearStaleSummaryV0349(db: Database, threadId: string, siteId: s
 			siteId,
 			SUPERSEDE,
 		);
-		const since = findFirstRedactedMessageCreatedAt(db, threadId);
-		if (since === null) return;
-		for (const memory of listThreadFactsWrittenSince(db, threadId, since)) {
+		const first = db
+			.query(
+				"SELECT created_at FROM messages WHERE thread_id = ? AND content = '[redacted]' ORDER BY created_at LIMIT 1",
+			)
+			.get(threadId) as { created_at: string } | null;
+		if (first === null) return;
+		const facts = db
+			.query(
+				"SELECT id, key, agent_id, deleted FROM semantic_memory WHERE key >= ? AND key < ? AND source = ? AND modified_at >= ? AND (deleted = 0 OR value != '[redacted]')",
+			)
+			.all(
+				`thread_${threadId}_fact_`,
+				`thread_${threadId}_fact\``,
+				threadId,
+				first.created_at,
+			) as Array<{ id: string; key: string; agent_id: string | null; deleted: number | null }>;
+		for (const memory of facts) {
 			updateRow(
 				db,
 				"semantic_memory",

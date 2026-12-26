@@ -99,13 +99,12 @@ export function findMemoryIdByKeyIncludingDeleted(
 }
 
 /**
- * Seed facts (`thread_<id>_fact_<n>`) of a thread written at or after `since`,
- * with forgotten ones, whose rows keep their text. Already erased rows are left out.
+ * Seed facts (`thread_<id>_fact_<n>`) of a thread, with forgotten ones, whose rows
+ * keep their text. Already erased rows are left out.
  */
-export function listThreadFactsWrittenSince(
+export function listThreadFacts(
 	db: Database,
 	threadId: string,
-	since: string,
 ): Array<{ id: string; key: string; agent_id: string | null; deleted: number | null }> {
 	return getAll(
 		db,
@@ -116,7 +115,6 @@ export function listThreadFactsWrittenSince(
 			// "`" is the character after "_", so this bounds the prefix.
 			.where("key", "<", `thread_${threadId}_fact\``)
 			.where("source", "=", threadId)
-			.where("modified_at", ">=", since)
 			.where((eb) => eb.or([eb("deleted", "=", 0), eb("value", "!=", REDACTED_CONTENT)])),
 	);
 }

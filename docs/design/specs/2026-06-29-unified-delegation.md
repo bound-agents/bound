@@ -50,7 +50,7 @@ This RFC does not establish direct spoke-to-spoke connections (cf. spoke-relay-t
 
 Collapse to **ONE delegation path**: the PRODUCER assembles the context and ships the assembled result; **NO consumer ever re-assembles.** Consumer-side re-assembly is removed structurally — the relay inference consumer has no access to an assembly authority and cannot import `assembleContext`.
 
-Context on the wire becomes a list of **segments**: inline segments (the new tail) plus exactly **ONE range-pointer** covering all prior, confirmed-synced history. Because history is an append-only prefix, there is always exactly one range. The range resolves on the consumer to byte-identical messages using the same Stage-1 projection finders and annotation the producer used.
+Context on the wire becomes a list of **segments**: inline segments plus at most **ONE range-pointer** covering a leading run of confirmed-synced history. The range ends early where the target could order rows differently (R-UD6); everything after it travels inline. The range resolves on the consumer to the same messages using the same Stage-1 projection finders and annotation the producer used.
 
 `assembleContext()` takes an explicit **`AssemblyContext`** (clock + target capabilities + host identity). Wall-clock and environment access become impossible-by-construction — assembly is a pure function of `(DB state, AssemblyContext)`, enforced by type, mirroring the R-VC25 stable-prefix purity invariant but extended to the *varying* Live State half.
 
@@ -61,7 +61,7 @@ Context on the wire becomes a list of **segments**: inline segments (the new tai
 | Target | Change |
 |---|---|
 | `process` relay kind | **Removed.** Whole-loop delegation no longer exists. Delegation is always producer-assembles + inference-relay. |
-| `messages_file_ref` payload field | **Removed.** The >2MB files-table offload race is deleted; a single range-pointer is kilobytes regardless of token count. |
+| `messages_file_ref` payload field | **Removed.** The >2MB files-table offload race is deleted; a range-pointer has a small fixed size regardless of the history it covers. |
 | Inference relay payload | Carries `segments: ContextSegment[]` instead of `messages`. |
 | `assembleContext()` | Takes an `AssemblyContext`; "now" enters only via `AssemblyClock`. Output is a pure function of declared inputs. |
 | `sync_state` | Adds `last_confirmed` cursor, advanced ONLY on changelog ack. It is the sole anchor authority for range-pointers. |
@@ -83,7 +83,7 @@ A client tool referenced by a loop running on a non-session host now relays to t
 
 **R-UD2.** The system shall make consumer-side context re-assembly unrepresentable: the relay inference consumer shall resolve `segments` via a resolver that has no access to an assembly authority and shall not import `assembleContext`.
 
-**R-UD3.** The system shall represent delegated context on the wire as a list of `ContextSegment` values: zero or more `inline` segments plus exactly one `range` segment covering the confirmed-synced history prefix (or zero range segments when nothing is confirmed-synced).
+**R-UD3.** The system shall represent delegated context on the wire as a list of `ContextSegment` values: zero or more `inline` segments plus at most one `range` segment covering a leading run of the confirmed-synced history. The range need not cover the whole confirmed prefix.
 
 **R-UD4.** The output of `assembleContext()` shall be a pure function of its declared inputs `(DB state, AssemblyContext)`. "Now" shall enter only via `AssemblyContext.clock` (`AssemblyClock`); no wall-clock or environment read shall influence byte output.
 
@@ -91,7 +91,7 @@ A client tool referenced by a loop running on a non-session host now relays to t
 
 ### 3.2 Event-Driven
 
-**R-UD6.** When the producer assembles context for delegation, it shall point the single range segment only at rows whose latest `change_log` HLC is ≤ the consumer's confirmed-sync watermark; every newer row (including edits to old rows) shall travel inline.
+**R-UD6.** When the producer assembles context for delegation, it shall point the single range segment only at rows whose latest `change_log` HLC is ≤ the consumer's confirmed-sync watermark; every newer row (including edits to old rows) shall travel inline. The range shall end before the first group of rows sharing a `created_at` whose order affects the conversation, because hosts order such rows by local insertion; that group and every later row shall travel inline.
 
 **R-UD7.** When a peer acknowledges a changelog push (`changelog_ack`), the system shall advance that peer's `last_confirmed` cursor to the acknowledged HLC, and shall not advance `last_confirmed` on the optimistic send-side write.
 
@@ -101,7 +101,7 @@ A client tool referenced by a loop running on a non-session host now relays to t
 
 ### 3.3 State-Driven
 
-**R-UD10.** While resolving a range segment, the consumer shall resolve it to byte-identical messages using the same Stage-1 projection finders and annotation the producer used. A row the range points at that is missing on the consumer shall be a hard error (which R-UD6 makes unreachable by construction).
+**R-UD10.** While resolving a range segment, the consumer shall resolve it to byte-identical messages using the same Stage-1 projection finders and annotation the producer used, except that results of one tool call row that share a `created_at` may appear in the consumer's insertion order. A row the range points at that is missing on the consumer shall be a hard error (which R-UD6 makes unreachable by construction).
 
 **R-UD11.** While deciding a range anchor, the system shall use `getConfirmedSyncWatermark(db, peer)` as the sole input; no other cursor (`last_sent`, `last_received`) shall decide a range anchor.
 

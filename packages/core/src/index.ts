@@ -6,6 +6,7 @@ export {
 	getChangeLogHlcFloor,
 	getPkColumn,
 	insertMessage,
+	insertMessageRow,
 	insertRow,
 	notifyChangeLogWritten,
 	raiseChangeLogHlcFloor,

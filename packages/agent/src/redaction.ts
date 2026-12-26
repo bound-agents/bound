@@ -2,12 +2,11 @@ import type { Database } from "bun:sqlite";
 import {
 	findFileIdContentDeletedByPath,
 	findFirstMessageIdByThreadAndRole,
-	findFirstRedactedMessageCreatedAt,
 	findMessageById,
 	findThreadById,
 	isStoredSummaryUsable,
 	listMissingDeferredIndexes,
-	listThreadFactsWrittenSince,
+	listThreadFacts,
 	listThreadIdsWithRedactions,
 	REDACTED_CONTENT,
 	readSummaryInput,
@@ -109,14 +108,14 @@ function clearThreadText(
 }
 
 /**
- * Erase the seed facts a message created at `since` may have fed. They have a
- * fixed key and are written only from the thread's summary, so one written
- * earlier cannot contain it. Other memories do not record which message they
- * came from and are left alone.
+ * Erase all of a thread's seed facts. A fact does not record which messages it came
+ * from, and its time cannot tell: it is stamped by the clock of the host that wrote
+ * it, while a message can be dated ahead of that clock (#917). Facts are written
+ * again with the next summary. Other memories may not come from the thread's
+ * messages at all and are left alone.
  */
-function eraseFactsSince(db: Database, threadId: string, since: string, siteId: string): void {
-	for (const fact of listThreadFactsWrittenSince(db, threadId, since))
-		eraseMemory(db, fact, siteId);
+function eraseThreadFacts(db: Database, threadId: string, siteId: string): void {
+	for (const fact of listThreadFacts(db, threadId)) eraseMemory(db, fact, siteId);
 }
 
 /** The messages `generateThreadTitle` reads. */
@@ -168,7 +167,7 @@ export function redactMessage(
 			},
 			siteId,
 		);
-		eraseFactsSince(db, threadId, message.created_at, siteId);
+		eraseThreadFacts(db, threadId, siteId);
 	});
 }
 
@@ -226,8 +225,7 @@ export function clearStaleSummary(db: Database, threadId: string, siteId: string
 				{ summary: true, title: thread.title !== null && titleFromRedacted },
 				siteId,
 			);
-			const since = findFirstRedactedMessageCreatedAt(db, threadId);
-			if (since !== null) eraseFactsSince(db, threadId, since, siteId);
+			eraseThreadFacts(db, threadId, siteId);
 		},
 		AFTER_COMMIT,
 	);

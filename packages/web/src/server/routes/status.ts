@@ -12,7 +12,7 @@ import {
 	getPeerSiteId,
 	getPendingClientToolCalls,
 	getSiteId,
-	insertRow,
+	insertMessageRow,
 	isHostFresh,
 	listDrainedRouteIds,
 	listHostSiteIdNameAndModels,
@@ -344,9 +344,8 @@ export function createStatusRoutes(
 					);
 
 					// Inject interruption notice if client tool calls were cancelled
-					insertRow(
+					insertMessageRow(
 						db,
-						"messages",
 						{
 							id: randomUUID(),
 							thread_id: threadId,
@@ -369,9 +368,8 @@ export function createStatusRoutes(
 				// Persist cancellation message per spec R-E14
 				const cancelMsgId = randomUUID();
 				const now = new Date().toISOString();
-				insertRow(
+				insertMessageRow(
 					db,
-					"messages",
 					{
 						id: cancelMsgId,
 						thread_id: threadId,

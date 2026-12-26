@@ -19,6 +19,7 @@ import {
 	findHostRowForChangeLog,
 	findUserIdById,
 	INTERRUPTED_TOOL_USE_SCAN_SQL,
+	insertMessageRow,
 	insertRow,
 	listInterruptedToolUseThreadIds,
 	listThreadsWithPendingClientToolCalls,
@@ -491,9 +492,8 @@ export async function initBootstrap(
 			const now = new Date().toISOString();
 			for (const { thread_id } of interruptedThreads) {
 				try {
-					insertRow(
+					insertMessageRow(
 						appContext.db,
-						"messages",
 						{
 							id: randomUUID(),
 							thread_id: thread_id,

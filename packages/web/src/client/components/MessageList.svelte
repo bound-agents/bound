@@ -42,6 +42,7 @@
 		tool_name?: string | null;
 		model_id?: string | null;
 		created_at?: string;
+		modified_at?: string | null;
 		id?: string;
 		exit_code?: number | null;
 		metadata?: string | Record<string, unknown> | null;
@@ -444,7 +445,9 @@
 	// as ok) produced no assistant message, and letting it claim one shifted every
 	// later footer off by one. A tool-call turn inside the same window loses to
 	// the later turn that actually answered. Messages without a created_at or with
-	// no eligible turn carry no footer.
+	// no eligible turn carry no footer. After a future-dated message, created_at runs
+	// ahead of the clock turns use and modified_at holds the write time (#917); an
+	// edit only moves modified_at later, so the earlier of the two is compared.
 	const provenanceByMessageId = $derived.by((): Map<string, TurnProvenanceInfo> => {
 		const out = new Map<string, TurnProvenanceInfo>();
 		if (turnProvenance.length === 0) return out;
@@ -454,7 +457,8 @@
 		const assistants = messages.filter((m) => m.role === "assistant" && m.id && m.created_at);
 		let ti = 0;
 		for (const msg of assistants) {
-			const at = msg.created_at ?? "";
+			const created = msg.created_at ?? "";
+			const at = msg.modified_at && msg.modified_at < created ? msg.modified_at : created;
 			// Turns at or before the previous assistant message were consumed by it,
 			// so the window here is (previous message, this message].
 			let match: TurnProvenanceInfo | null = null;

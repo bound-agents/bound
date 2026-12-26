@@ -545,6 +545,41 @@ export function dangerouslyExecuteRawWrite(
 	withEventLoopLabel("sqlite.write", () => db.run(opts.sql, opts.params ?? []));
 }
 
+/**
+ * Insert a message written on this host, dated after everything already in its
+ * thread. Rows sharing a `created_at` are ordered by each host's own insertion
+ * order, so a tie can put a tool result before its call on a peer (#917).
+ *
+ * `row.created_at` is kept when it is already the latest; otherwise the row goes
+ * one millisecond past the newest one, deleted rows included. When that row came
+ * from a host whose clock runs ahead, the thread therefore advances by 1 ms per
+ * row until this clock passes it. `modified_at` is left on this host's clock: a
+ * future value would make peers reject later edits to the row.
+ *
+ * Rows written concurrently on two hosts can still tie.
+ */
+export function insertMessageRow(
+	db: Database,
+	row: SyncedTableRowMap["messages"],
+	siteId: string,
+): void {
+	const newest = db
+		.query("SELECT created_at FROM messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1")
+		.get(row.thread_id) as { created_at: string } | null;
+	const created_at = newest ? createdAfter(newest.created_at, row.created_at) : row.created_at;
+	insertRow(db, "messages", { ...row, created_at }, siteId);
+}
+
+/** `wanted`, or the first millisecond after `newest` when `wanted` does not sort after it. */
+function createdAfter(newest: string, wanted: string): string {
+	if (wanted > newest) return wanted;
+	const newestMs = Date.parse(newest);
+	if (Number.isNaN(newestMs)) return wanted;
+	const next = new Date(newestMs + 1).toISOString();
+	// Past year 9999 the ISO form no longer sorts after its predecessor.
+	return next > newest ? next : wanted;
+}
+
 export function insertMessage(
 	db: Database,
 	params: {
@@ -559,9 +594,8 @@ export function insertMessage(
 ): string {
 	const id = randomUUID();
 	const now = new Date().toISOString();
-	insertRow(
+	insertMessageRow(
 		db,
-		"messages",
 		{
 			id,
 			thread_id: params.threadId,

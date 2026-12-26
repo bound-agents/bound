@@ -48,7 +48,8 @@ Redacting replaces the message text with `[redacted]` and also removes text Boun
 - The thread summary, if it covers the message. The next summary is written from the current messages.
 - The thread title, if the message is the first from the user or the agent. A title you set yourself is
   also cleared.
-- Facts Bound extracted automatically from the thread summary.
+- All facts Bound extracted automatically from the thread summary, even when you redact one message.
+  Bound extracts facts again with the next summary.
 - The saved file of a large tool result, when that result is redacted. A file that belongs to another
   user is kept.
 

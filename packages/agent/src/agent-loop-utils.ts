@@ -4,7 +4,7 @@ import {
 	DEFAULT_MODEL_HINT,
 	findFirstLiveUserMessageByThreadSince,
 	findLatestLiveAssistantMessageCreatedAtByThread,
-	insertRow,
+	insertMessageRow,
 	listRecentLiveMessageContentByThread,
 } from "@bound/core";
 import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/llm";
@@ -158,9 +158,8 @@ export function serializeAssistantText(text: string): string {
 export function insertThreadMessage(db: Database, opts: ThreadMessageOpts, siteId: string): string {
 	const id = randomUUID();
 	const now = new Date().toISOString();
-	insertRow(
+	insertMessageRow(
 		db,
-		"messages",
 		{
 			id,
 			thread_id: opts.threadId,

@@ -5,6 +5,7 @@ import {
 	claimDurableWorkByIds,
 	findFileIdContentDeletedByPath,
 	findThreadOwnerId,
+	insertMessageRow,
 	insertRow,
 	listPendingIntakeDurableWorkForRef,
 	updateRow,
@@ -506,9 +507,8 @@ export function foldEventWakeup(
 	const folded = buildEventWakeupContent(db, task, siteId, {
 		budgetTokens: params.budgetTokens - envelopeTokens,
 	});
-	insertRow(
+	insertMessageRow(
 		db,
-		"messages",
 		{
 			id: params.messageId,
 			thread_id: params.threadId,

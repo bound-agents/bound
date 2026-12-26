@@ -1158,6 +1158,27 @@ describe("MessageList provenance alignment + notice wiring (#390, #391)", () => 
 		unmount();
 	});
 
+	it("pairs a message placed after a future-dated row by when it was written (#917)", async () => {
+		const Comp = await load();
+		const answer = (id: string, created_at: string, modified_at: string) =>
+			msg({ id, role: "assistant", content: id, model_id: "m", created_at, modified_at });
+		const { target, unmount } = await dom.mount(Comp, {
+			messages: [
+				answer("a1", "2026-01-02T00:00:00.001Z", "2026-01-01T09:31:05.000Z"),
+				answer("a2", "2026-01-02T00:00:00.002Z", "2026-01-01T09:33:05.000Z"),
+			],
+			turnProvenance: [
+				turn("t1", "2026-01-01T09:31:00.000Z", { substituted_from: "first" }),
+				turn("t2", "2026-01-01T09:33:00.000Z", { substituted_from: "second" }),
+			],
+		});
+		await dom.settle();
+		const note = (id: string) =>
+			target.querySelector(`[data-message-id="${id}"] .model-note`)?.textContent;
+		expect([note("a1"), note("a2")]).toEqual(["· fallback from first", "· fallback from second"]);
+		unmount();
+	});
+
 	it("wires onRetrySubstitution to the notice's retry button with display names", async () => {
 		const Comp = await load();
 		let retried = 0;

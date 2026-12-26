@@ -26,6 +26,7 @@ import {
 	getPendingClientToolCalls,
 	hasExpiredClientToolCall,
 	hasInFlightClientToolCallsForConnection,
+	insertMessageRow,
 	insertRow,
 	listClientSessionIdsByConnectionId,
 	listLiveSatelliteClientToolsForUser,
@@ -1749,9 +1750,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			const messageMetadata =
 				Object.keys(metadataBag).length > 0 ? JSON.stringify(metadataBag) : null;
 
-			insertRow(
+			insertMessageRow(
 				db,
-				"messages",
 				{
 					id: messageId,
 					thread_id: msg.thread_id,
@@ -1862,9 +1862,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 			const messageId = randomUUID();
 			const now = new Date().toISOString();
-			insertRow(
+			insertMessageRow(
 				db,
-				"messages",
 				{
 					id: messageId,
 					thread_id: msg.thread_id,
@@ -2040,9 +2039,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				const current = findClientToolCallEntry(db, entryId);
 				if (current?.status !== "processing" || current.claimed_by !== conn.connectionId)
 					return false;
-				insertRow(
+				insertMessageRow(
 					db,
-					"messages",
 					{
 						id: messageId,
 						thread_id: msg.thread_id,
@@ -2548,9 +2546,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 								: "Error: Client tool call cancelled: client disconnected (session_reset)";
 
 					const errorMessageId = randomUUID();
-					insertRow(
+					insertMessageRow(
 						db,
-						"messages",
 						{
 							id: errorMessageId,
 							thread_id: threadId,

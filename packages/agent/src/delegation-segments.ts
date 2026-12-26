@@ -14,7 +14,9 @@
  *     annotation the producer used for the range, and trusting `inline` bytes.
  *
  * INVARIANT (tested): `resolveSegments(segmentAssembledMessages(p), db, nowMs)`
- * deep-equals `p.producerMessages` byte-for-byte when `p.senderMetadata` is set.
+ * deep-equals `p.producerMessages` byte-for-byte when `p.senderMetadata` is set,
+ * except that tied results of one call ({@link areInterchangeableResults}) come
+ * in the target's insertion order.
  * Otherwise it equals the same messages with sender metadata left out of every
  * row-backed `<user-message>` envelope, whichever release resolves it. Text that
  * quotes an envelope (folded history) ships inline as assembled.
@@ -49,6 +51,7 @@ import {
 import { getConfirmedSyncWatermark } from "@bound/sync";
 import { annotateMessages, omitSenderMetadata } from "./annotation/annotate";
 import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
+import { extractToolUseIds } from "./tool-pair-sanitize/helpers";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
 // Part of the legacy receiver's range semantics: it takes its newest 100,000
@@ -202,6 +205,23 @@ export function segmentAssembledMessages(params: SegmentAssembledMessagesParams)
 	return segmentMessages(params, () => params.isRangeCoverable);
 }
 
+/**
+ * Whether `rows[start, end)`, which share a timestamp, mean the same in any
+ * order: each is the only result, by ID, of a different call in the nearest
+ * preceding `tool_call` row, with nothing but that row's other results between.
+ * Annotation then pairs every result by its own ID wherever it lands.
+ */
+function areInterchangeableResults(rows: Message[], start: number, end: number): boolean {
+	let callIndex = start - 1;
+	while (callIndex >= 0 && rows[callIndex].role === "tool_result") callIndex--;
+	if (rows[callIndex]?.role !== "tool_call") return false;
+	const unanswered = new Set(extractToolUseIds(rows[callIndex].content));
+	for (const { role, tool_name } of rows.slice(callIndex + 1, end)) {
+		if (role !== "tool_result" || !tool_name || !unanswered.delete(tool_name)) return false;
+	}
+	return true;
+}
+
 function segmentMessages(
 	params: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
 	makeGate: (rows: Message[]) => (row: Message) => boolean,
@@ -255,17 +275,28 @@ function segmentMessages(
 	}
 
 	const isRangeCoverable = makeGate(rows.slice(0, matchedRows));
+	let coverable = 0;
+	while (coverable < matchedRows && isRangeCoverable(rows[coverable])) coverable++;
+
+	// Hosts order rows sharing a timestamp by local insertion, so on the target a
+	// tied result can precede its call and be lost at the model bridge. End the
+	// single range before the first tied group whose order matters; inline keeps
+	// the producer's order without changing the receiver or the wire.
 	let count = 0;
-	while (count < matchedRows && isRangeCoverable(rows[count])) count++;
+	let groupStart = 0;
+	while (count < coverable) {
+		let end = count + 1;
+		while (end < coverable && rows[end].created_at === rows[count].created_at) end++;
+		if (end - count > 1 && !areInterchangeableResults(rows, count, end)) break;
+		groupStart = count;
+		count = end;
+	}
 	if (count === 0) return inlineMessages(producerMessages);
 
-	// Hosts order rows sharing a timestamp by local insertion, so a range ending
-	// inside such a group can name different rows on the target. Ask the database:
-	// the next row may be compacted, and so absent from the candidates.
-	const anchor = rows[count - 1].created_at;
-	let groupStart = count;
-	while (groupStart > 0 && rows[groupStart - 1].created_at === anchor) groupStart--;
+	// The last group may continue past the coverable rows. Ask the database: the
+	// next row may be compacted, and so absent from the candidates.
 	const covered = count - groupStart;
+	const anchor = rows[groupStart].created_at;
 	if (countLiveMessageProjectionAt(db, threadId, anchor, covered + 1) > covered) count = groupStart;
 	if (count === 0) return inlineMessages(producerMessages);
 

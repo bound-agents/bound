@@ -8,6 +8,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	ensureDeferredIndexes,
+	insertMessageRow,
 	insertRow,
 	updateRow,
 	withoutOutdatedSummary,
@@ -16,7 +17,7 @@ import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { buildOffloadMessage, offloadToolResultPath } from "@bound/shared";
 import { applyLWWReducer } from "@bound/sync";
 import { assembleContext, frozenClock } from "../context-assembly";
-import { clearStaleSummaries, redactMessage, redactThread } from "../redaction";
+import { clearStaleSummaries, clearStaleSummary, redactMessage, redactThread } from "../redaction";
 import { arePromptSourcesCurrent, StableSubsectionCache } from "../stable-prefix/cache";
 import { extractSummaryAndMemories } from "../summary-extraction";
 import { generateThreadTitle } from "../title-generation";
@@ -640,7 +641,7 @@ describe("text a host stored before it saw the redaction", () => {
 	});
 
 	it("is removed when a later message is redacted before the cleanup ran (#914)", () => {
-		// Newer than the fact, so redacting it alone would leave the fact.
+		// Neither the title nor the summary comes from this message, so only the follow-up clears them.
 		addMessage(db, "t1", "late", "user", "another secret", 4_000_000_000);
 		receiveRedaction(db);
 		receiveOutdatedText(db, at(4_000_000_001));
@@ -658,16 +659,89 @@ describe("text a host stored before it saw the redaction", () => {
 	});
 });
 
+// Facts carry the clock of the host that extracted them. A message can be dated later than
+// that: a peer's clock ran ahead, or insertMessageRow placed the row after such a message (#917).
+describe("facts stamped earlier than the message they came from", () => {
+	beforeEach(() => {
+		addThread(db, "ahead");
+		addMessage(db, "ahead", "peer", "assistant", "hello", 3600);
+	});
+
+	const sources = {
+		"a local message placed after a future row": () =>
+			insertMessageRow(
+				db,
+				{
+					id: "secret",
+					thread_id: "ahead",
+					role: "user",
+					content: `the password is ${SECRET}`,
+					model_id: null,
+					tool_name: null,
+					created_at: at(0),
+					modified_at: at(0),
+					host_origin: "A",
+					deleted: 0,
+					exit_code: null,
+					metadata: null,
+				},
+				"A",
+			),
+		"a peer's own future row": () =>
+			addMessage(db, "ahead", "secret", "user", `the password is ${SECRET}`, 3601),
+	};
+	for (const [source, add] of Object.entries(sources)) {
+		/** Facts stored five minutes in. The real clock is long past the message by the redaction. */
+		const extract = async () => {
+			add();
+			await run(db, "ahead", parrot());
+			db.run("UPDATE semantic_memory SET modified_at = ? WHERE source = 'ahead'", [at(300)]);
+			expect(liveMemoryText(db)).toContain(SECRET);
+		};
+
+		it(`go when the message is redacted: ${source}`, async () => {
+			await extract();
+			expect(redactMessage(db, "secret", "A").ok).toBe(true);
+			expect(liveMemoryText(db)).not.toContain(SECRET);
+		});
+
+		it(`go with a stale summary: ${source}`, async () => {
+			await extract();
+			updateRow(db, "messages", "secret", { content: "[redacted]" }, "B");
+			expect(clearStaleSummary(db, "ahead", "A")).toBe(true);
+			expect(liveMemoryText(db)).not.toContain(SECRET);
+		});
+	}
+});
+
 describe("redaction boundaries", () => {
-	it("keeps the summary, facts and title when the redacted message fed none of them", async () => {
+	it("keeps the summary and title when the redacted message fed neither", async () => {
 		await generateThreadTitle(db, "t1", parrot(), "A");
 		await run(db, "t1", parrot());
 		const before = threadRow(db, "t1");
-		const facts = liveMemoryText(db);
 		addMessage(db, "t1", "late", "user", "newer secret", 4_000_000_000);
 		redactMessage(db, "late", "A");
 		expect(threadRow(db, "t1")).toEqual(before);
-		expect(liveMemoryText(db)).toBe(facts);
+	});
+
+	it("erases only this thread's facts, and the next summary writes them again", async () => {
+		const facts = (thread: string) =>
+			db.query("SELECT value FROM semantic_memory WHERE source = ? AND deleted = 0").all(thread);
+		addThread(db, "t2");
+		addMessage(db, "t2", "o1", "user", "hello", 1);
+		addMessage(db, "t2", "o2", "assistant", "hi", 2);
+		await run(db, "t1", parrot());
+		await run(db, "t2", parrot());
+		addMessage(db, "t1", "late", "user", "newer secret", 4_000_000_000);
+		redactMessage(db, "late", "A");
+		// A fact does not record which messages it came from, so none of them stays.
+		expect(facts("t1")).toEqual([]);
+		expect(facts("t2")).toEqual([{ value: "clean recap" }]);
+
+		redactMessage(db, "m1", "A");
+		addMessage(db, "t1", "next", "user", "carry on", 4_000_000_001);
+		await run(db, "t1", parrot());
+		expect(facts("t1")).toEqual([{ value: "clean recap" }]);
 	});
 
 	it("leaves memories it cannot tie to the message", async () => {

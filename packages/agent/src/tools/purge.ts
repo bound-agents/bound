@@ -1,4 +1,4 @@
-import { insertRow } from "@bound/core";
+import { insertMessageRow } from "@bound/core";
 import { randomUUID } from "@bound/shared";
 import { z } from "zod";
 import type { RegisteredTool, ToolContext } from "../types";
@@ -109,9 +109,8 @@ export function createPurgeTool(ctx: ToolContext): RegisteredTool {
 					summary,
 				});
 
-				insertRow(
+				insertMessageRow(
 					ctx.db,
-					"messages",
 					{
 						id: purgeMessageId,
 						thread_id: threadId,
