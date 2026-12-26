@@ -1,12 +1,34 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { render } from "ink-testing-library";
 import React from "react";
 import { ApprovalQueue, escapeApprovalText } from "../../../mcp/approval";
 import { ApprovalPrompt, wrapApprovalLines } from "../ApprovalPrompt";
 
 const ARM = 80;
+/** Quiet wait for tests whose keys must not be answered even if the runner stalls. */
+const LONG_ARM = 1000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const CTRL_Y = "\x19";
+const ARMED = "Ctrl+Y: run this call once";
+
+setDefaultTimeout(15_000);
+
+/** Retry `check` until it passes; past the deadline, its own failure is thrown. */
+async function eventually(check: () => void) {
+	const deadline = Date.now() + 5000;
+	for (;;) {
+		try {
+			check();
+			return;
+		} catch (error) {
+			if (Date.now() > deadline) throw error;
+			await sleep(5);
+		}
+	}
+}
+
+const waitForText = (lastFrame: () => string | undefined, text: string) =>
+	eventually(() => expect(lastFrame()).toContain(text));
 
 const request = (name: string, extra: Record<string, unknown> = {}) => ({
 	serverName: "admin",
@@ -21,9 +43,9 @@ afterEach(() => {
 	for (const view of mounted.splice(0)) view.unmount();
 });
 
-function setup(isActive = true) {
+function setup(isActive = true, armDelayMs = ARM) {
 	const queue = new ApprovalQueue();
-	const view = render(React.createElement(ApprovalPrompt, { queue, isActive, armDelayMs: ARM }));
+	const view = render(React.createElement(ApprovalPrompt, { queue, isActive, armDelayMs }));
 	mounted.push(view);
 	return { queue, ...view };
 }
@@ -62,7 +84,7 @@ describe("wrapApprovalLines (#839)", () => {
 		const { queue, lastFrame } = setup();
 		const long = `${"漢".repeat(60)}末尾`;
 		void queue.approve(request(long), new AbortController().signal);
-		await sleep(10);
+		await waitForText(lastFrame, "末尾");
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("末尾");
 		expect(frame.replace(/[^漢]/g, "").length).toBe(60);
@@ -72,36 +94,39 @@ describe("wrapApprovalLines (#839)", () => {
 
 describe("ApprovalPrompt keystrokes (#839)", () => {
 	it("approves only a deliberate Ctrl+Y after the card is drawn and input is quiet", async () => {
-		const { queue, stdin, lastFrame } = setup();
+		const { queue, stdin, lastFrame } = setup(true, LONG_ARM);
 		const pending = queue.approve(request("a"), new AbortController().signal);
-		await sleep(10);
+		await waitForText(lastFrame, ARMED);
 		expect(lastFrame()).toContain("Approve MCP tool call: admin/destroy");
 		expect(lastFrame()).toContain("Requested by thread t-1");
-		await sleep(ARM * 2);
 		stdin.write("y");
-		await sleep(10);
+		await eventually(() => expect(lastFrame()).not.toContain(ARMED));
 		expect(queue.current()).not.toBeNull();
-		await sleep(ARM * 2);
+		await waitForText(lastFrame, ARMED);
 		stdin.write(CTRL_Y);
 		expect(await pending).toBe(true);
 	});
 
 	it("ignores typing that was in progress when the card appeared", async () => {
-		const { queue, stdin } = setup();
+		const { queue, stdin, lastFrame } = setup(true, LONG_ARM);
 		const pending = queue.approve(request("a"), new AbortController().signal);
-		for (let i = 0; i < 6; i++) {
-			stdin.write(i % 2 ? "y" : CTRL_Y);
+		// Hold Ctrl+Y for longer than the quiet wait: if an unarmed key failed to
+		// restart it, the card would arm and the next one would approve.
+		const stop = Date.now() + LONG_ARM * 1.5;
+		while (Date.now() < stop && queue.current()) {
+			stdin.write(CTRL_Y);
 			await sleep(ARM / 3);
 		}
+		expect(lastFrame()).toContain("Approve MCP tool call");
 		expect(queue.current()).not.toBeNull();
 		queue.refuseAll();
 		expect(await pending).toBe(false);
 	});
 
 	it("ignores a paste that contains the approve key", async () => {
-		const { queue, stdin } = setup();
+		const { queue, stdin, lastFrame } = setup();
 		const pending = queue.approve(request("a"), new AbortController().signal);
-		await sleep(ARM * 2);
+		await waitForText(lastFrame, ARMED);
 		stdin.write(`yes please${CTRL_Y}y`);
 		await sleep(20);
 		expect(queue.current()).not.toBeNull();
@@ -110,17 +135,16 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 	});
 
 	it("key repeat approves at most one of two queued cards", async () => {
-		const { queue, stdin, lastFrame } = setup();
+		const { queue, stdin, lastFrame } = setup(true, LONG_ARM);
 		const first = queue.approve(request("a"), new AbortController().signal);
 		const second = queue.approve(request("b"), new AbortController().signal);
-		await sleep(ARM * 2);
+		await waitForText(lastFrame, ARMED);
 		for (let i = 0; i < 5; i++) {
 			stdin.write(CTRL_Y);
 			await sleep(15);
 		}
 		expect(await first).toBe(true);
-		await sleep(10);
-		expect(lastFrame()).toContain('"name": "b"');
+		await waitForText(lastFrame, '"name": "b"');
 		expect(queue.current()).not.toBeNull();
 		queue.refuseAll();
 		expect(await second).toBe(false);
@@ -129,6 +153,7 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 	it("takes no keys while another view is open", async () => {
 		const { queue, stdin, lastFrame } = setup(false);
 		const pending = queue.approve(request("a"), new AbortController().signal);
+		await waitForText(lastFrame, "Return to the chat view");
 		await sleep(ARM * 2);
 		stdin.write(CTRL_Y);
 		stdin.write("n");
@@ -140,9 +165,9 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 	});
 
 	it("refuses with n once armed", async () => {
-		const { queue, stdin } = setup();
+		const { queue, stdin, lastFrame } = setup();
 		const pending = queue.approve(request("a"), new AbortController().signal);
-		await sleep(ARM * 2);
+		await waitForText(lastFrame, ARMED);
 		stdin.write("n");
 		expect(await pending).toBe(false);
 	});
@@ -151,7 +176,7 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 		const { queue, stdin, lastFrame } = setup();
 		const many = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`k${i}`, i]));
 		void queue.approve(request("a", many), new AbortController().signal);
-		await sleep(10);
+		await waitForText(lastFrame, ARMED);
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("Approve MCP tool call: admin/destroy");
 		expect(frame).toContain("Arguments truncated");
@@ -161,7 +186,7 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 			stdin.write("\x1b[6~");
 			await sleep(10);
 		}
-		expect(lastFrame()).toContain('"k29"');
+		await waitForText(lastFrame, '"k29"');
 		queue.refuseAll();
 	});
 
@@ -175,7 +200,7 @@ describe("ApprovalPrompt keystrokes (#839)", () => {
 			},
 			new AbortController().signal,
 		);
-		await sleep(10);
+		await waitForText(lastFrame, "stroy");
 		const frame = lastFrame() ?? "";
 		expect(frame).toContain("ad\\u{2066}min/de\\u{200d}stroy");
 		expect(frame).toContain("\\u{202e}");

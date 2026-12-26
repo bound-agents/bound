@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { emitFullscreenMouse, parseSgrMouse } from "../tui/util/fullscreen";
@@ -7,6 +7,47 @@ import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
 import { messageFixture as msg, toolCall } from "./tui-message-fixtures";
 
 const tick = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+
+setDefaultTimeout(15_000);
+
+/** Retry `check` until it passes; past the deadline, its own failure is thrown. */
+async function eventually(check: () => void): Promise<void> {
+	const deadline = Date.now() + 5000;
+	for (;;) {
+		try {
+			check();
+			return;
+		} catch (error) {
+			if (Date.now() > deadline) throw error;
+			await tick(10);
+		}
+	}
+}
+
+/**
+ * The first frame that passes `check` and has stopped changing, for a baseline
+ * that later frames are compared against.
+ */
+async function settled(
+	lastFrame: () => string | undefined,
+	check: (frame: string) => void,
+): Promise<string> {
+	let previous: string | undefined;
+	await eventually(() => {
+		const frame = lastFrame() ?? "";
+		const unchanged = frame === previous;
+		previous = frame;
+		check(frame);
+		expect(unchanged).toBe(true);
+	});
+	return previous ?? "";
+}
+
+/** The transcript is measured and pinned to its last message. */
+const pinned = (lastFrame: () => string | undefined, last = 29) =>
+	settled(lastFrame, (f) => expect(f).toContain(`message number ${last}`));
+
+const MORE_BELOW = /more lines? · Ctrl\+G/;
 
 /**
  * Wait until the rendered frame satisfies `ready`. React commits the state
@@ -139,7 +180,7 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, stdin, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick();
+		await pinned(lastFrame);
 		// Wheel reports reach ChatView through the stdin proxy's emitter; a raw
 		// report on Ink's stdin must still never land in the draft.
 		for (let i = 0; i < 3; i++) {
@@ -148,16 +189,16 @@ describe("ChatView fullscreen", () => {
 			await tick(20);
 		}
 		stdin.write("hi");
-		await tick();
-		const frame = lastFrame() ?? "";
-		expect(frame).toMatch(/↓ \d+ more lines? · Ctrl\+G or End to follow/);
-		expect(frame).toContain("hi");
-		expect(frame).not.toContain("[<64");
-		expect(frame).not.toContain("5;5M");
+		await eventually(() => {
+			const frame = lastFrame() ?? "";
+			expect(frame).toMatch(/↓ \d+ more lines? · Ctrl\+G or End to follow/);
+			expect(frame).toContain("hi");
+			expect(frame).not.toContain("[<64");
+			expect(frame).not.toContain("5;5M");
+		});
 		// Ctrl+G re-follows the bottom.
 		stdin.write("\u0007");
-		await tick();
-		expect(lastFrame() ?? "").not.toMatch(/more lines? · Ctrl\+G/);
+		await eventually(() => expect(lastFrame() ?? "").not.toMatch(MORE_BELOW));
 		unmount();
 	});
 
@@ -165,14 +206,15 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, stdin, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick();
+		await pinned(lastFrame);
 		stdin.write("\u001B[5~");
-		await tick();
+		await eventually(() => expect(lastFrame() ?? "").toMatch(MORE_BELOW));
 		stdin.write("gG");
-		await tick();
-		const frame = lastFrame() ?? "";
-		expect(frame).toMatch(/more lines? · Ctrl\+G/);
-		expect(frame).toContain("gG");
+		await eventually(() => {
+			const frame = lastFrame() ?? "";
+			expect(frame).toMatch(MORE_BELOW);
+			expect(frame).toContain("gG");
+		});
 		unmount();
 	});
 
@@ -194,7 +236,9 @@ describe("ChatView fullscreen", () => {
 				makeProps({ client, messages: [call, later], isProcessing: true }),
 			),
 		);
-		await tick();
+		await eventually(() =>
+			expect(client?.on).toHaveBeenCalledWith("yard:execution", expect.any(Function)),
+		);
 		emit({
 			thread_id: "thread-123",
 			trace_id: "trace-1",
@@ -221,29 +265,27 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages, clipboard })),
 		);
-		await tick();
-		const rows = (lastFrame() ?? "").split("\n");
+		const rows = (await pinned(lastFrame, 3)).split("\n");
 		const y = rows.findIndex((row) => row.includes("message number 1")) + 1;
 		expect(y).toBeGreaterThan(0);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;1;${y}M`) ?? []);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<32;30;${y + 3}M`) ?? []);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;80;${y + 3}m`) ?? []);
-		await tick();
+		await eventually(() => expect(lastFrame() ?? "").toMatch(/Copied \d+ chars/));
 		expect(clipboard).toHaveBeenCalledTimes(1);
 		const copied = (clipboard.mock.calls[0] as unknown as [string])[0];
 		expect(copied).toContain("message number 1");
 		expect(copied).not.toContain("│");
 		expect(copied).not.toContain("\u001B");
-		expect(lastFrame() ?? "").toMatch(/Copied \d+ chars/);
 		unmount();
 	});
 
 	it("a plain click copies nothing", async () => {
 		const clipboard = vi.fn(async () => ({ osc52: true, native: null }));
-		const { unmount } = render(
+		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 4), clipboard })),
 		);
-		await tick();
+		await pinned(lastFrame, 3);
 		emitFullscreenMouse(parseSgrMouse("\u001B[<0;3;3M\u001B[<0;3;3m") ?? []);
 		await tick();
 		expect(clipboard).not.toHaveBeenCalled();
@@ -254,7 +296,7 @@ describe("ChatView fullscreen", () => {
 		const short = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 2) })),
 		);
-		await tick();
+		await pinned(short.lastFrame, 1);
 		expect(stripAnsi(short.lastFrame() ?? "")).not.toContain("┃");
 		short.unmount();
 
@@ -280,17 +322,18 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await waitForFrame(lastFrame, (f) => f.includes("message number 29"));
+		await pinned(lastFrame);
 		emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
-		await tick();
-		const rows = stripAnsi(lastFrame() ?? "").split("\n");
-		const y = rows.findIndex((row) => /more lines? · Ctrl\+G/.test(row)) + 1;
+		const scrolled = await settled(lastFrame, (f) => expect(f).toMatch(MORE_BELOW));
+		const rows = stripAnsi(scrolled).split("\n");
+		const y = rows.findIndex((row) => MORE_BELOW.test(row)) + 1;
 		expect(y).toBeGreaterThan(0);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;4;${y}M\u001B[<0;4;${y}m`) ?? []);
-		await tick();
-		const frame = lastFrame() ?? "";
-		expect(frame).not.toMatch(/more lines? · Ctrl\+G/);
-		expect(frame).toContain("message number 29");
+		await eventually(() => {
+			const frame = lastFrame() ?? "";
+			expect(frame).not.toMatch(MORE_BELOW);
+			expect(frame).toContain("message number 29");
+		});
 		unmount();
 	});
 
@@ -303,23 +346,25 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages, clipboard })),
 		);
-		await tick();
-		const rows = stripAnsi(lastFrame() ?? "").split("\n");
+		const drawn = await settled(lastFrame, (f) =>
+			expect(stripAnsi(f)).toContain("https://example.com/docs"),
+		);
+		const rows = stripAnsi(drawn).split("\n");
 		const y = rows.findIndex((row) => row.includes("https://example.com/docs")) + 1;
 		expect(y).toBeGreaterThan(0);
 		const x = rows[y - 1].indexOf("https") + 3;
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x};${y}M\u001B[<0;${x};${y}m`) ?? []);
-		await tick();
+		await eventually(() =>
+			expect(lastFrame() ?? "").toContain("Copied link https://example.com/docs"),
+		);
 		expect(clipboard).toHaveBeenCalledTimes(1);
 		expect((clipboard.mock.calls[0] as unknown as [string])[0]).toBe("https://example.com/docs");
-		expect(lastFrame() ?? "").toContain("Copied link https://example.com/docs");
 
 		// Press on the URL, drag away: the drag-select path owns it, not the click.
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x};${y}M`) ?? []);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<32;${x + 6};${y}M`) ?? []);
 		emitFullscreenMouse(parseSgrMouse(`\u001B[<0;${x + 6};${y}m`) ?? []);
-		await tick();
-		expect(clipboard).toHaveBeenCalledTimes(2);
+		await eventually(() => expect(clipboard).toHaveBeenCalledTimes(2));
 		expect((clipboard.mock.calls[1] as unknown as [string])[0]).not.toBe(
 			"https://example.com/docs",
 		);
@@ -331,67 +376,65 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, stdin, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages.slice(0, 4), clipboard })),
 		);
-		await tick();
+		await pinned(lastFrame, 3);
 		stdin.write("\u001By");
-		await tick();
+		await eventually(() => expect(lastFrame() ?? "").toContain("Copied 16 chars"));
 		expect(clipboard).toHaveBeenCalledTimes(1);
 		expect((clipboard.mock.calls[0] as unknown as [string])[0]).toBe("message number 3");
-		const frame = lastFrame() ?? "";
-		expect(frame).toContain("Copied 16 chars");
-		expect(frame).not.toMatch(/❯ y/);
+		expect(lastFrame() ?? "").not.toMatch(/❯ y/);
 		unmount();
 	});
 
 	it("flows an in-flight tool through the viewport while pinned, keeping the chrome fixed", async () => {
 		const props = makeProps({ messages: manyMessages, isProcessing: true });
 		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
-		await tick();
 		const promptRow = (frame: string) => frame.split("\n").findIndex((row) => row.includes("❯"));
-		const before = lastFrame() ?? "";
+		const before = await pinned(lastFrame);
 		const inFlightTools = new Map([
 			["call-1", { toolName: "bash", startTime: Date.now(), stdout: "LIVE-STDOUT-LINE" }],
 		]);
 		rerender(React.createElement(ChatView, { ...props, inFlightTools }));
-		await tick();
-		const after = lastFrame() ?? "";
-		const liveAt = after.indexOf("LIVE-STDOUT-LINE");
-		expect(liveAt).toBeGreaterThan(-1);
-		expect(liveAt).toBeLessThan(after.indexOf("❯"));
-		// Pinned: the newest transcript line is still on screen above the card.
-		expect(after.indexOf("message number 29")).toBeLessThan(liveAt);
-		expect(promptRow(after)).toBe(promptRow(before));
-		expect(after).not.toMatch(/more lines? · Ctrl\+G/);
+		await eventually(() => {
+			const after = lastFrame() ?? "";
+			const liveAt = after.indexOf("LIVE-STDOUT-LINE");
+			expect(liveAt).toBeGreaterThan(-1);
+			expect(liveAt).toBeLessThan(after.indexOf("❯"));
+			// Pinned: the newest transcript line is still on screen above the card.
+			expect(after.indexOf("message number 29")).toBeGreaterThan(-1);
+			expect(after.indexOf("message number 29")).toBeLessThan(liveAt);
+			expect(promptRow(after)).toBe(promptRow(before));
+			expect(after).not.toMatch(MORE_BELOW);
+		});
 		unmount();
 	});
 
 	it("keeps a detached reader's place while live output streams below", async () => {
 		const props = makeProps({ messages: manyMessages, isProcessing: true });
 		const { lastFrame, rerender, unmount } = render(React.createElement(ChatView, props));
-		await tick();
+		await pinned(lastFrame);
 		for (let i = 0; i < 4; i++) {
 			emitFullscreenMouse(parseSgrMouse("\u001B[<64;5;5M") ?? []);
 			await tick(20);
 		}
-		await tick();
 		const firstRow = (frame: string) => frame.split("\n")[0];
 		const linesBelow = (frame: string) => Number(/↓ (\d+) more line/.exec(frame)?.[1] ?? -1);
-		const before = lastFrame() ?? "";
-		expect(linesBelow(before)).toBeGreaterThan(0);
+		const before = await settled(lastFrame, (f) => expect(linesBelow(f)).toBeGreaterThan(0));
 		const tool = { toolName: "bash", startTime: Date.now(), stdout: "out-1" };
 		rerender(React.createElement(ChatView, { ...props, inFlightTools: new Map([["c1", tool]]) }));
-		await tick();
-		const mid = lastFrame() ?? "";
+		const mid = await settled(lastFrame, (f) =>
+			expect(linesBelow(f)).toBeGreaterThan(linesBelow(before)),
+		);
 		rerender(
 			React.createElement(ChatView, {
 				...props,
 				inFlightTools: new Map([["c1", { ...tool, stdout: "out-1\nout-2\nout-3" }]]),
 			}),
 		);
-		await tick();
-		const after = lastFrame() ?? "";
+		const after = await settled(lastFrame, (f) =>
+			expect(linesBelow(f)).toBeGreaterThan(linesBelow(mid)),
+		);
 		expect(firstRow(mid)).toBe(firstRow(before));
 		expect(firstRow(after)).toBe(firstRow(before));
-		expect(linesBelow(after)).toBeGreaterThan(linesBelow(before));
 		expect(after).not.toContain("out-3");
 		unmount();
 	});
@@ -400,27 +443,24 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, stdin, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick();
+		await pinned(lastFrame);
 		stdin.write("\u0006");
-		await tick();
-		expect(lastFrame() ?? "").toContain("Find:");
+		await eventually(() => expect(lastFrame() ?? "").toContain("Find:"));
 		stdin.write("NUMBER 3");
-		await tick();
-		let frame = lastFrame() ?? "";
-		expect(frame).toContain("1/1");
-		// The active match is highlighted in place, so compare the plain text.
-		expect(frame).toContain("\u001B[30m\u001B[105mnumber 3");
-		expect(stripAnsi(frame)).toContain("message number 3");
-		expect(frame).toMatch(/more lines? · Ctrl\+G/);
-		// The query never reached the chat input.
-		expect(frame).not.toMatch(/❯ NUMBER/);
+		await eventually(() => {
+			const frame = lastFrame() ?? "";
+			expect(frame).toContain("1/1");
+			// The active match is highlighted in place, so compare the plain text.
+			expect(frame).toContain("\u001B[30m\u001B[105mnumber 3");
+			expect(stripAnsi(frame)).toContain("message number 3");
+			expect(frame).toMatch(MORE_BELOW);
+			// The query never reached the chat input.
+			expect(frame).not.toMatch(/❯ NUMBER/);
+		});
 		stdin.write("\u001B");
-		await tick();
+		await eventually(() => expect(lastFrame() ?? "").not.toContain("Find:"));
 		stdin.write("hi");
-		await tick();
-		frame = lastFrame() ?? "";
-		expect(frame).not.toContain("Find:");
-		expect(frame).toContain("hi");
+		await eventually(() => expect(lastFrame() ?? "").toContain("hi"));
 		unmount();
 	});
 
@@ -428,16 +468,18 @@ describe("ChatView fullscreen", () => {
 		const { lastFrame, stdin, unmount } = render(
 			React.createElement(ChatView, makeProps({ messages: manyMessages })),
 		);
-		await tick();
+		await pinned(lastFrame);
 		stdin.write("\u0006");
-		await tick();
+		await eventually(() => expect(lastFrame() ?? "").toContain("Find:"));
 		stdin.write("number 2");
-		await tick();
-		const total = Number(/\d+\/(\d+)/.exec(lastFrame() ?? "")?.[1]);
-		expect(total).toBe(11);
+		const match = () => /(\d+)\/11\b/.exec(stripAnsi(lastFrame() ?? ""))?.[1];
+		await eventually(() => expect(match()).toBeDefined());
+		const first = match();
 		stdin.write("\r");
-		await tick();
-		expect(lastFrame() ?? "").toMatch(new RegExp(`\\d+/${total}`));
+		await eventually(() => {
+			expect(match()).toBeDefined();
+			expect(match()).not.toBe(first);
+		});
 		unmount();
 	});
 
@@ -459,10 +501,11 @@ describe("ChatView fullscreen", () => {
 				}),
 			),
 		);
-		await tick();
-		const frame = stripAnsi(lastFrame() ?? "");
-		expect(frame).toMatch(/4[2-5]s aux/);
-		expect(frame).not.toContain("0s aux");
+		await eventually(() => {
+			const frame = stripAnsi(lastFrame() ?? "");
+			expect(frame).toMatch(/4[2-9]s aux/);
+			expect(frame).not.toContain("0s aux");
+		});
 		unmount();
 	});
 });
