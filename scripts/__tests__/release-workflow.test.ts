@@ -70,6 +70,28 @@ function needsOf(job: Job): string[] {
 	return Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : [];
 }
 
+function assertReleaseCacheIsolation(jobs: Record<string, Job>): void {
+	for (const [name, job] of Object.entries(jobs)) {
+		for (const s of job.steps) {
+			expect(s.uses ?? "", `${name}: shared Actions cache`).not.toMatch(/^actions\/cache(?:\/|@)/);
+			for (const [key, value] of Object.entries(s.with ?? {})) {
+				expect(`${key}: ${String(value)}`, `${name}: shared Docker cache`).not.toMatch(
+					/\b(?:cache-from|cache-to)\s*:|\btype=gha\b/i,
+				);
+			}
+			expect(s.run ?? "", `${name}: shared cache in shell step`).not.toMatch(/\btype=gha\b/);
+		}
+	}
+}
+
+function assertReleaseCheckoutRef(jobs: Record<string, Job>): void {
+	for (const [name, job] of Object.entries(jobs)) {
+		for (const s of job.steps.filter((s) => s.uses?.startsWith("actions/checkout@"))) {
+			expect(s.with?.ref, `${name}: checkout must use the event SHA`).toBe("${{ github.sha }}");
+		}
+	}
+}
+
 describe("release workflow contract", () => {
 	test("triggers on version tags and a manual dispatch with a required version", () => {
 		expect(workflow.on.push?.tags).toContain("v*.*.*");
@@ -179,10 +201,56 @@ describe("release workflow contract", () => {
 			["windows-x64", "windows-2022"],
 		]);
 		const checkout = build.steps.find((s) => s.uses?.startsWith("actions/checkout"));
-		expect(checkout?.with?.ref).toBe("${{ needs.prepare.outputs.sha }}");
+		expect(checkout?.with?.ref).toBe("${{ github.sha }}");
 		expect(step(build, "Build").env?.BOUND_RELEASE_VERSION).toBe(
 			"${{ needs.prepare.outputs.version }}",
 		);
+	});
+
+	test("setup-bun disables its default shared executable cache", () => {
+		const setup = build.steps.find((s) => s.uses?.startsWith("oven-sh/setup-bun@"));
+		expect(setup?.with?.["no-cache"]).toBe(true);
+	});
+
+	test("every setup-buildx disables its default shared binary cache", () => {
+		for (const [name, job] of Object.entries(workflow.jobs)) {
+			for (const setup of job.steps.filter((s) =>
+				s.uses?.startsWith("docker/setup-buildx-action@"),
+			)) {
+				expect(setup.with?.["cache-binary"], name).toBe(false);
+			}
+		}
+		expect(
+			workflow.jobs["linux-image"].steps.some((s) =>
+				s.uses?.startsWith("docker/setup-buildx-action@"),
+			),
+		).toBe(true);
+		expect(
+			workflow.jobs["docker-manifest"].steps.some((s) =>
+				s.uses?.startsWith("docker/setup-buildx-action@"),
+			),
+		).toBe(true);
+	});
+
+	test("release jobs use the event commit directly and never share Actions or Docker caches", () => {
+		expect(step(prepare, "Resolve release version").env?.SHA).toBe("${{ github.sha }}");
+		expect(step(prepare, "Resolve release version").run).toContain('echo "sha=$SHA"');
+		assertReleaseCheckoutRef(workflow.jobs);
+		assertReleaseCacheIsolation(workflow.jobs);
+	});
+
+	test("a shared cache or indirect checkout ref violates the release contract", () => {
+		const cache = structuredClone(workflow.jobs);
+		cache.build.steps.push({ uses: "actions/cache@v4", with: { path: "~/.bun" } });
+		expect(() => assertReleaseCacheIsolation(cache)).toThrow();
+		const docker = structuredClone(workflow.jobs);
+		step(docker["linux-image"], "Build and push platform image").with!["cache-from"] =
+			"type=gha,scope=linux-amd64";
+		expect(() => assertReleaseCacheIsolation(docker)).toThrow();
+		const indirect = structuredClone(workflow.jobs);
+		indirect.build.steps.find((s) => s.uses?.startsWith("actions/checkout@"))!.with!.ref =
+			"${{ needs.prepare.outputs.sha }}";
+		expect(() => assertReleaseCheckoutRef(indirect)).toThrow();
 	});
 
 	test("Linux-specific native prerequisites stay guarded and Tree-sitter staging runs on every OS", () => {
