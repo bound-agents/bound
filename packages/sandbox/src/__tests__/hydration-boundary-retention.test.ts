@@ -29,7 +29,7 @@ function write(db: Database, path: string, content = "stored", modifiedAt = T0) 
 	);
 }
 
-describe("hydration boundary fingerprints", () => {
+describe("hydration of rows around a failure", () => {
 	let db: Database;
 	let fs: MountableFs;
 
@@ -59,7 +59,7 @@ describe("hydration boundary fingerprints", () => {
 		expect(await fs.readFile(link)).toBe("stored");
 	});
 
-	test("does not reload rows the cursor reaches or passes", async () => {
+	test("does not reload unchanged rows as time passes", async () => {
 		const later = "/home/user/later.txt";
 		write(db, FIRST);
 		write(db, later, "stored", FUTURE);
@@ -82,10 +82,10 @@ describe("hydration boundary fingerprints", () => {
 		const rehydrate = createVfsRehydrator(fs, db);
 		await rehydrate();
 		await fs.writeFile(FIRST, "live edit");
-		await fs.mkdir(BLOCKED);
+		await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 		write(db, BLOCKED);
 		write(db, second);
-		await expect(rehydrate()).rejects.toThrow("EISDIR");
+		await rehydrate();
 
 		await fs.rm(BLOCKED, { recursive: true });
 		await rehydrate();
@@ -110,22 +110,22 @@ describe("hydration boundary fingerprints", () => {
 			applySchema(other);
 			write(db, FIRST);
 			write(other, FIRST);
-			const cursor = await rehydrateWorkspaceIncremental(fs, db, T0);
+			await rehydrateWorkspaceIncremental(fs, db);
 			await fs.writeFile(FIRST, "live edit");
-			await rehydrateWorkspaceIncremental(fs, other, cursor);
+			await rehydrateWorkspaceIncremental(fs, other);
 			expect(await fs.readFile(FIRST)).toBe("stored");
 		} finally {
 			other.close();
 		}
 	});
 
-	describe("after a pass that failed part way", () => {
+	describe("while another row cannot be written", () => {
 		test("keeps a live edit to a row that pass loaded", async () => {
-			await fs.mkdir(BLOCKED);
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, FIRST);
 			write(db, BLOCKED);
 			const rehydrate = createVfsRehydrator(fs, db);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.readFile(FIRST)).toBe("stored");
 			await fs.writeFile(FIRST, "live edit");
 
@@ -136,15 +136,15 @@ describe("hydration boundary fingerprints", () => {
 		});
 
 		test("keeps the edit while the row fails repeatedly as time passes", async () => {
-			await fs.mkdir(BLOCKED);
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, FIRST);
 			write(db, BLOCKED);
 			const rehydrate = createVfsRehydrator(fs, db);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			await fs.writeFile(FIRST, "live edit");
 			for (const second of [1, 2, 3]) {
 				setSystemTime(new Date(Date.parse(T0) + second * 1000));
-				await expect(rehydrate()).rejects.toThrow("EISDIR");
+				await rehydrate();
 				expect(await fs.readFile(FIRST)).toBe("live edit");
 			}
 			await fs.rm(BLOCKED, { recursive: true });
@@ -154,33 +154,33 @@ describe("hydration boundary fingerprints", () => {
 		});
 
 		test("loads a version stored between failing passes, once", async () => {
-			await fs.mkdir(BLOCKED);
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, FIRST);
 			write(db, BLOCKED);
 			const rehydrate = createVfsRehydrator(fs, db);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			// Same timestamp, so only the content tells the versions apart.
 			db.run("UPDATE files SET content = 'newer' WHERE id = ?", [FIRST]);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.readFile(FIRST)).toBe("newer");
 
 			await fs.writeFile(FIRST, "live edit");
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.readFile(FIRST)).toBe("live edit");
 		});
 
 		test("retries a row a link kept out", async () => {
 			const link = "/home/user/latest";
 			await fs.symlink("/home/user/uploads/new.txt", link);
-			await fs.mkdir(BLOCKED);
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, link);
 			write(db, BLOCKED);
 			const rehydrate = createVfsRehydrator(fs, db);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.exists("/home/user/uploads/new.txt")).toBe(false);
 
 			await fs.rm(link);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.readFile(link)).toBe("stored");
 		});
 
@@ -188,12 +188,12 @@ describe("hydration boundary fingerprints", () => {
 			write(db, FIRST);
 			const rehydrate = createVfsRehydrator(fs, db);
 			await rehydrate();
-			await fs.mkdir(BLOCKED);
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, BLOCKED);
 			updateRow(db, "files", FIRST, { content: "newer" }, "test-site");
 			const { refetch } = unsavedEditsOf(fs);
 			refetch.add(FIRST).add(BLOCKED);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect([...refetch]).toEqual([BLOCKED]);
 			expect(await fs.readFile(FIRST)).toBe("newer");
 
@@ -203,24 +203,23 @@ describe("hydration boundary fingerprints", () => {
 			expect(await fs.readFile(FIRST)).toBe("live edit");
 		});
 
-		test("forgets rows that are no longer stored while another keeps failing", async () => {
-			await fs.mkdir(BLOCKED);
+		test("loads an identical version again after its row was deleted", async () => {
+			await fs.writeFile(`${BLOCKED}/mine.txt`, "mine");
 			write(db, FIRST);
 			write(db, BLOCKED);
 			const rehydrate = createVfsRehydrator(fs, db);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			db.run("UPDATE files SET deleted = 1 WHERE id = ?", [FIRST]);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 
-			// The identical version loads again only if its fingerprint is gone.
-			await fs.rm(FIRST);
+			expect(await fs.exists(FIRST)).toBe(false);
 			db.run("UPDATE files SET deleted = 0 WHERE id = ?", [FIRST]);
-			await expect(rehydrate()).rejects.toThrow("EISDIR");
+			await rehydrate();
 			expect(await fs.readFile(FIRST)).toBe("stored");
 		});
 	});
 
-	describe("overlapping passes of which one fails", () => {
+	describe("overlapping passes of which one hits a write error", () => {
 		/** Run `action` in place of the first write to `path`. */
 		function onFirstWrite(path: string, action: () => Promise<void>) {
 			const original = fs.writeFile.bind(fs);
@@ -243,7 +242,7 @@ describe("hydration boundary fingerprints", () => {
 			});
 			const rehydrate = createVfsRehydrator(fs, db);
 			const results = await Promise.allSettled([rehydrate(), rehydrate()]);
-			expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled"]);
+			expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
 			expect(await fs.readFile(BLOCKED)).toBe("stored");
 			expect(await fs.readFile(FIRST)).toBe("live edit");
 			await rehydrate();
@@ -263,7 +262,7 @@ describe("hydration boundary fingerprints", () => {
 			});
 			const rehydrate = createVfsRehydrator(fs, db);
 			const results = await Promise.allSettled([rehydrate(), rehydrate()]);
-			expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+			expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
 			await rehydrate();
 			expect(await fs.readFile(late)).toBe("stored");
 			expect(await fs.readFile(FIRST)).toBe("live edit");

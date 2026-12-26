@@ -253,6 +253,19 @@ export class InMemoryFs implements IFileSystem {
 		this.deleteTree(target);
 	}
 
+	/**
+	 * Remove the regular file at `path` if `matches` accepts its bytes. Check and
+	 * removal are one synchronous step, so no write can fall between them.
+	 */
+	removeFileIf(path: string, matches: (content: Uint8Array) => boolean): boolean {
+		assertValidPath(path, "rm");
+		const target = this.resolve(path, false, "rm");
+		const node = this.nodes.get(target);
+		if (node?.kind !== "file" || !matches(node.content)) return false;
+		this.deleteTree(target);
+		return true;
+	}
+
 	async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
 		assertValidPath(src, "cp");
 		assertValidPath(dest, "cp");

@@ -453,7 +453,7 @@ describe("LoopSandbox", () => {
 			const version = clusterFsResult.getMutationVersion();
 			// Simulates client-tool round-trips: HYDRATE_FS (nothing new), pre-snapshot,
 			// a host-side tool that never touches the VFS, FS_PERSIST.
-			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2001-01-01T00:00:00.000Z");
+			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db);
 			for (let turn = 0; turn < 5; turn++) {
 				await rehydrate();
 				await loopSandbox.capturePreSnapshot();
@@ -518,7 +518,7 @@ describe("LoopSandbox", () => {
 				db,
 				siteId,
 			});
-			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2000-01-01T00:00:00.000Z");
+			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db);
 			const loopSandbox = makeLoopSandbox(clusterFsResult, db, siteId, eventBus);
 			await rehydrate();
 			await loopSandbox.capturePreSnapshot();

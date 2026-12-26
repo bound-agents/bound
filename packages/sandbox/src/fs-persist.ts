@@ -13,7 +13,10 @@ import { err, ok, type Result } from "@bound/shared";
 import {
 	diffWorkspaceAsync,
 	type FileChange,
+	hashFileRow,
 	isCapturePath,
+	isStoredVersion,
+	recordStoredVersion,
 	removeRedactedFiles,
 	snapshotWorkspace,
 	writeFileRow,
@@ -93,6 +96,8 @@ interface Outcome {
 	refused: Set<string>;
 	/** Paths whose stored content was redacted: never stored again, and removed from memory (#909). */
 	redacted: Set<string>;
+	/** Hash each path's row now has, as far as this save stored or matched it; undefined when deleted. */
+	versions: Map<string, string | undefined>;
 }
 
 const emptyOutcome = (): Outcome => ({
@@ -104,6 +109,7 @@ const emptyOutcome = (): Outcome => ({
 	abandoned: new Set(),
 	refused: new Set(),
 	redacted: new Set(),
+	versions: new Map(),
 });
 
 interface SavePolicy {
@@ -113,6 +119,13 @@ interface SavePolicy {
 	createdBy: (path: string) => string | null | undefined;
 	/** Paths that must be stored or gone before the deletion of `path` is stored. */
 	waitsFor: (path: string, outcome: Outcome) => ReadonlySet<string>;
+	/** Whether hydration, not the writer, put the live file in the state being saved (#922). */
+	fromHydration?: (path: string) => boolean;
+}
+
+/** Hydration must not load this save's own rows again over a later live edit (#922). */
+function recordSaved(fs: IFileSystem, db: Database, { versions }: Outcome): void {
+	for (const [path, hash] of versions) recordStoredVersion(fs, db, path, hash);
 }
 
 /** Write the changes in one transaction. Synchronous, so no other save can interleave. */
@@ -169,6 +182,7 @@ function commitChanges(input: {
 						Math.max(Date.now(), (Date.parse(active.modified_at) || 0) + 1),
 					).toISOString(),
 				});
+				outcome.versions.set(change.path, undefined);
 				pendingEvents.push({ path: change.path, operation: change.operation });
 				continue;
 			}
@@ -191,10 +205,12 @@ function commitChanges(input: {
 			const postSnapshotHash = postSnapshot.get(change.path);
 			const stored = active ?? findFileByPath(db, change.path);
 			const deleting = change.operation === "deleted";
-			const markStored = () => {
+			// The file may have changed since the snapshot, so `hash` is of the bytes stored.
+			const markStored = (hash: string | undefined) => {
+				outcome.versions.set(change.path, hash);
 				if (deleting) return;
 				outcome.stored.add(change.path);
-				outcome.storedHashes.add(postSnapshotHash);
+				outcome.storedHashes.add(hash);
 			};
 			let conflict = false;
 			if (stored) {
@@ -213,11 +229,15 @@ function commitChanges(input: {
 					if (active && createdBy && owner === null && !policy.isRetry(change.path)) {
 						updateRow(db, "files", active.id, { created_by: createdBy }, siteId);
 					}
-					markStored();
+					markStored(currentHash);
 					continue;
 				}
 				conflict = currentHash !== preSnapshotHash;
 			}
+			// The stored version changed after hydration loaded the live one, so there is no
+			// edit to save. The stored version can equal the baseline, so this does not
+			// depend on `conflict`.
+			if (policy.fromHydration?.(change.path)) continue;
 
 			const sizeBytes = change.sizeBytes ?? 0;
 			const leaveOut = (reason: UnsavedFile["reason"], limitBytes?: number) => {
@@ -261,6 +281,7 @@ function commitChanges(input: {
 			if (deleting) {
 				if (!active) continue;
 				softDelete(db, "files", active.id, siteId);
+				markStored(undefined);
 			} else {
 				if (change.content === undefined) {
 					// Moved or removed since the snapshot; its bytes are not stored.
@@ -295,7 +316,7 @@ function commitChanges(input: {
 						siteId,
 					);
 				}
-				markStored();
+				markStored(hashFileRow(body));
 			}
 			// Collect events to emit after commit
 			pendingEvents.push({
@@ -389,7 +410,10 @@ export async function persistWorkspaceChanges(
 				storedHashes.has(preSnapshot.get(path)) ? new Set() : new Set([...leftOut, ...redacted]),
 		},
 	});
-	if (fs) await removeRedactedFiles(fs, db, eventBus, outcome.redacted);
+	if (fs) {
+		if (result.ok) recordSaved(fs, db, outcome);
+		await removeRedactedFiles(fs, db, { eventBus, paths: outcome.redacted });
+	}
 	return result;
 }
 
@@ -534,6 +558,9 @@ export async function saveWorkspaceEdits(input: {
 			createdBy: (path) =>
 				editedHere(path) ? input.createdBy : (edits.get(path) ?? retried.get(path))?.createdBy,
 			waitsFor,
+			// A caller that names an owner wrote the file itself.
+			fromHydration: (path) =>
+				input.createdBy === undefined && isStoredVersion(input.fs, input.db, path, after.get(path)),
 		},
 	});
 	// The live filesystem itself remembers a removed capture until it is stored, so
@@ -555,6 +582,7 @@ export async function saveWorkspaceEdits(input: {
 		...[...outcome.vanished].map((path) => ({ path, reason: VANISHED })),
 	];
 	const changedPaths = result.ok ? result.value.changedPaths : [];
+	if (result.ok) recordSaved(input.fs, input.db, outcome);
 	// A refused edit made here is the caller's to undo, which brings back the edit
 	// recorded before it. A refused retry is undone below.
 	const refusedHere = new Set([...outcome.refused].filter(editedHere));
@@ -664,7 +692,11 @@ export async function saveWorkspaceEdits(input: {
 	const later = [...(savedLater.get(writer) ?? [])];
 	const gaveWay = [...(abandoned.get(writer) ?? [])];
 
-	await removeRedactedFiles(input.fs, input.db, input.eventBus, outcome.redacted);
+	await removeRedactedFiles(input.fs, input.db, {
+		eventBus: input.eventBus,
+		warn: input.warn,
+		paths: outcome.redacted,
+	});
 
 	// Left in place, a refused edit could be stored by an ordinary save that
 	// overlaps this one. Skip a file changed again since the snapshot.
@@ -676,8 +708,9 @@ export async function saveWorkspaceEdits(input: {
 		const live = await snapshotWorkspace(input.fs, { paths: [path] });
 		if (live.get(path) !== after.get(path) || edits.has(path)) continue;
 		const row = findFileByPathActive(input.db, path);
-		if (row) await writeFileRow(input.fs, row);
-		else await input.fs.rm(path, { force: true });
+		if (!row) await input.fs.rm(path, { force: true });
+		else if (await writeFileRow(input.fs, row)) continue;
+		recordStoredVersion(input.fs, input.db, path, row ? hashFileRow(row) : undefined);
 	}
 
 	return {

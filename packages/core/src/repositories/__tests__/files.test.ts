@@ -2,7 +2,7 @@ import type Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentFile } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
-import { insertRow, softDelete } from "../../index";
+import { insertRow, softDelete, updateRow } from "../../index";
 import {
 	findFileById,
 	findFileByIdActive,
@@ -14,13 +14,14 @@ import {
 	findFileIdContentByPathActive,
 	findFileIdContentDeletedByPath,
 	findFileOwnerById,
+	lastFileArrival,
+	listFileArrivals,
 	listFileIdPathSizeByPrefixActive,
 	listFileOwnersByPathPrefix,
 	listFilePathContentByPrefixActive,
 	listFilesActiveByCreatedDesc,
 	listFileTombstonesWithPayloadByPrefix,
 	listWorkspaceFiles,
-	listWorkspaceFilesModifiedSince,
 } from "../files";
 
 const SITE = "site-test-0001";
@@ -289,49 +290,40 @@ describe("listWorkspaceFiles", () => {
 	});
 });
 
-// --- listWorkspaceFilesModifiedSince: inclusive millisecond boundary ----
+// --- file arrivals: local storage order (#922) --------------------------
 
-describe("listWorkspaceFilesModifiedSince", () => {
-	it("returns only active non-mount files with modified_at at or after the cursor", () => {
-		// modified_at is set at insert time and never touched (no updateRow), so it stays deterministic.
-		insertRow(
-			db,
-			"files",
-			makeFile({ id: "before", path: "/before.txt", modified_at: "2026-01-01T00:00:00.000Z" }),
-			SITE,
-		);
-		insertRow(
-			db,
-			"files",
-			makeFile({ id: "equal", path: "/equal.txt", modified_at: "2026-05-01T00:00:00.000Z" }),
-			SITE,
-		);
-		insertRow(
-			db,
-			"files",
-			makeFile({ id: "after", path: "/after.txt", modified_at: "2026-09-01T00:00:00.000Z" }),
-			SITE,
-		);
-		insertRow(
-			db,
-			"files",
-			makeFile({ id: "mnt", path: "/mnt/x.txt", modified_at: "2026-09-01T00:00:00.000Z" }),
-			SITE,
-		);
+describe("listFileArrivals", () => {
+	const paths = (since = 0) => listFileArrivals(db, since).map(({ path }) => path);
 
-		const rows = listWorkspaceFilesModifiedSince(db, "2026-05-01T00:00:00.000Z");
-		// Include the equal-millisecond arrival, but exclude old rows and /mnt paths.
-		expect(rows.map((r) => r.path).sort()).toEqual(["/after.txt", "/equal.txt"]);
+	it("lists each stored, changed or deleted path once, in storage order", () => {
+		expect(lastFileArrival(db)).toBe(0);
+		insertRow(db, "files", makeFile({ id: "a", path: "/a", modified_at: "2026-09-01" }), SITE);
+		insertRow(db, "files", makeFile({ id: "b", path: "/b", modified_at: "2001-01-01" }), SITE);
+		insertRow(db, "files", makeFile({ id: "m", path: "/mnt/x" }), SITE);
+		expect(paths()).toEqual(["/a", "/b"]);
+
+		const seen = lastFileArrival(db);
+		updateRow(db, "files", "a", { content: "new" }, SITE);
+		expect(paths(seen)).toEqual(["/a"]);
+		softDelete(db, "files", "b", SITE);
+		expect(paths(seen)).toEqual(["/a", "/b"]);
 	});
 
-	it("returns [] when nothing is newer than the cursor", () => {
-		insertRow(
-			db,
-			"files",
-			makeFile({ id: "f1", path: "/f1.txt", modified_at: "2026-01-01T00:00:00.000Z" }),
-			SITE,
-		);
-		expect(listWorkspaceFilesModifiedSince(db, "2027-01-01T00:00:00.000Z")).toEqual([]);
+	it("never reuses a sequence number, and lists both paths of a rename", () => {
+		insertRow(db, "files", makeFile({ id: "a", path: "/a" }), SITE);
+		const seen = lastFileArrival(db);
+		db.run("DELETE FROM file_arrivals");
+		db.run("UPDATE files SET path = '/b' WHERE id = 'a'");
+		expect(paths(seen)).toEqual(["/a", "/b"]);
+	});
+
+	it("seeks past the cursor instead of scanning", () => {
+		const plan = db
+			.query("EXPLAIN QUERY PLAN SELECT seq, path FROM file_arrivals WHERE seq > ? ORDER BY seq")
+			.all(1) as Array<{ detail: string }>;
+		expect(plan.map(({ detail }) => detail)).toEqual([
+			"SEARCH file_arrivals USING INTEGER PRIMARY KEY (rowid>?)",
+		]);
 	});
 });
 

@@ -1,4 +1,4 @@
-import type { IFileSystem } from "./vfs";
+import { type IFileSystem, MountableFs } from "./vfs";
 
 const DEFAULT_MEMORY_THRESHOLD_BYTES = 500 * 1024 * 1024;
 
@@ -115,6 +115,15 @@ export function wrapWithMemoryTracking(fs: IFileSystem, tracker: MemoryTracker):
 		}
 		await originalRm(path, rmOpts);
 	};
+
+	if (fs instanceof MountableFs) {
+		const originalRemoveFileIf = fs.removeFileIf.bind(fs);
+		fs.removeFileIf = async (path, matches) => {
+			const removed = await originalRemoveFileIf(path, matches);
+			if (removed) tracker.trackRemove(path);
+			return removed;
+		};
+	}
 
 	return fs;
 }

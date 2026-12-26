@@ -924,6 +924,31 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		WHERE deleted = 1 AND content = '[redacted]'
 	`);
 
+	// #922 (non-replicated, local-only): the order in which this host stored file
+	// changes, one entry per path. `modified_at` is the writer's time, so it cannot
+	// tell what arrived since the last hydration. Triggers cover every apply path.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS file_arrivals (
+			seq  INTEGER PRIMARY KEY AUTOINCREMENT,
+			path TEXT NOT NULL UNIQUE
+		) STRICT
+	`);
+	for (const [operation, event, rows] of [
+		["insert", "INSERT", ["NEW"]],
+		["update", "UPDATE OF path, content, is_binary, deleted", ["OLD", "NEW"]],
+		["delete", "DELETE", ["OLD"]],
+	] as const) {
+		const body = rows
+			.map(
+				(row) => `DELETE FROM file_arrivals WHERE path = ${row}.path;
+				INSERT INTO file_arrivals (path) VALUES (${row}.path);`,
+			)
+			.join("\n");
+		db.run(
+			`CREATE TRIGGER IF NOT EXISTS file_arrivals_${operation} AFTER ${event} ON files BEGIN ${body} END`,
+		);
+	}
+
 	db.run(`
 		CREATE TABLE IF NOT EXISTS hosts (
 			site_id      TEXT PRIMARY KEY,

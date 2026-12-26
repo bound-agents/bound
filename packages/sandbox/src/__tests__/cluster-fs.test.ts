@@ -358,7 +358,7 @@ describe("hydrateWorkspace", () => {
 		expect(await fs.readFile(UPLOAD)).toBe("alice's");
 		expect(await fs.readFile("/mcp-resource/ok#https:/h/a.txt")).toBe("loaded");
 
-		await rehydrateWorkspaceIncremental(fs, db, "2000-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(fs, db);
 		expect(await fs.readFile(UPLOAD)).toBe("alice's");
 	});
 
@@ -368,7 +368,7 @@ describe("hydrateWorkspace", () => {
 		const before = await snapshotWorkspace(fs);
 		// Another run hydrates the new row while this one is under way.
 		insertFile(db, ESCAPING, "bob's");
-		await rehydrateWorkspaceIncremental(fs, db, "2000-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(fs, db);
 		const after = await snapshotWorkspace(fs);
 		const bus = new TypedEventEmitter();
 		await persistWorkspaceChanges(db, "test-site", before, after, bus, undefined, fs);
@@ -396,7 +396,7 @@ describe("hydrateWorkspace", () => {
 			// The row syncs in and another run hydrates it while this one is under way.
 			insertFile(db, path, "bob's");
 			insertFile(db, "/home/user/zz-after.txt", "still loads");
-			await rehydrateWorkspaceIncremental(fs, db, "2001-01-01T00:00:00.000Z");
+			await rehydrateWorkspaceIncremental(fs, db);
 			const after = await snapshotWorkspace(fs);
 			const bus = new TypedEventEmitter();
 			await persistWorkspaceChanges(db, "test-site", before, after, bus, undefined, fs);
@@ -468,7 +468,6 @@ describe("rehydrateWorkspaceIncremental", () => {
 	}
 
 	test("restores a text file whose modified_at is past the cursor", async () => {
-		const cursor = "2026-06-14T00:00:00.000Z";
 		insertFileAt(
 			db,
 			"/home/user/uploads/notes.txt",
@@ -476,7 +475,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 			"2026-06-14T01:00:00.000Z",
 		);
 
-		await rehydrateWorkspaceIncremental(fs, db, cursor);
+		await rehydrateWorkspaceIncremental(fs, db);
 
 		expect(await fs.readFile("/home/user/uploads/notes.txt")).toBe("hello after boot");
 		expect((await fs.stat("/home/user/uploads/notes.txt")).mtime.toISOString()).toBe(
@@ -484,23 +483,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 		);
 	});
 
-	test("does NOT restore a file modified strictly before the cursor", async () => {
-		const cursor = "2026-06-14T02:00:00.000Z";
-		// Modified strictly before the cursor — already loaded by the prior hydration.
-		insertFileAt(db, "/home/user/uploads/old.txt", "stale", "2026-06-14T01:00:00.000Z");
-
-		await rehydrateWorkspaceIncremental(fs, db, cursor);
-
-		try {
-			await fs.readFile("/home/user/uploads/old.txt");
-			expect.unreachable("File below cursor should not be re-hydrated");
-		} catch (_error) {
-			// Expected: below the cursor, not pulled
-		}
-	});
-
 	test("decodes is_binary=1 content from base64 into exact VFS bytes", async () => {
-		const cursor = "2026-06-14T00:00:00.000Z";
 		// A PNG magic-byte header: bytes that are NOT valid UTF-8 text.
 		const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]);
 		const base64 = bytes.toString("base64");
@@ -508,7 +491,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 			isBinary: 1,
 		});
 
-		await rehydrateWorkspaceIncremental(fs, db, cursor);
+		await rehydrateWorkspaceIncremental(fs, db);
 
 		// The VFS holds the raw bytes as a latin1 binary string — round-tripping
 		// it back through Buffer must reproduce the original bytes, NOT the base64.
@@ -518,13 +501,12 @@ describe("rehydrateWorkspaceIncremental", () => {
 	});
 
 	test("excludes /mnt/ overlay paths and soft-deleted rows", async () => {
-		const cursor = "2026-06-14T00:00:00.000Z";
 		insertFileAt(db, "/mnt/peer/file.txt", "remote", "2026-06-14T01:00:00.000Z");
 		insertFileAt(db, "/home/user/uploads/gone.txt", "deleted", "2026-06-14T01:00:00.000Z", {
 			deleted: 1,
 		});
 
-		await rehydrateWorkspaceIncremental(fs, db, cursor);
+		await rehydrateWorkspaceIncremental(fs, db);
 
 		for (const path of ["/mnt/peer/file.txt", "/home/user/uploads/gone.txt"]) {
 			try {
@@ -536,18 +518,12 @@ describe("rehydrateWorkspaceIncremental", () => {
 		}
 	});
 
-	test("returns a cursor that suppresses re-pulling already-hydrated files", async () => {
+	test("does not pull an already-hydrated file again", async () => {
 		insertFileAt(db, "/home/user/uploads/once.txt", "first", "2026-06-14T01:00:00.000Z");
+		await rehydrateWorkspaceIncremental(fs, db);
 
-		const nextCursor = await rehydrateWorkspaceIncremental(fs, db, "");
-		expect(typeof nextCursor).toBe("string");
-		expect(nextCursor > "2026-06-14T01:00:00.000Z").toBe(true);
-
-		// Overwrite the VFS copy with a sentinel, then re-run with the returned
-		// cursor. The row's modified_at is below the advanced cursor, so it must
-		// NOT be re-pulled — the sentinel survives.
 		await fs.writeFile("/home/user/uploads/once.txt", "edited-in-vfs");
-		await rehydrateWorkspaceIncremental(fs, db, nextCursor);
+		await rehydrateWorkspaceIncremental(fs, db);
 
 		expect(await fs.readFile("/home/user/uploads/once.txt")).toBe("edited-in-vfs");
 	});
@@ -583,7 +559,7 @@ describe("createVfsRehydrator", () => {
 
 	test("pulls a row written after the seed cursor, then advances so it is not re-pulled", async () => {
 		// Seed cursor in the past so the post-boot upload is past it.
-		const rehydrate = createVfsRehydrator(fs, db, "2026-06-14T00:00:00.000Z");
+		const rehydrate = createVfsRehydrator(fs, db);
 		insertFileAt("/home/user/uploads/upload.txt", "post-boot content", "2026-06-14T01:00:00.000Z");
 
 		await rehydrate();
@@ -597,7 +573,7 @@ describe("createVfsRehydrator", () => {
 	});
 
 	test("pulls a row that arrives between calls", async () => {
-		const rehydrate = createVfsRehydrator(fs, db, "2026-06-14T00:00:00.000Z");
+		const rehydrate = createVfsRehydrator(fs, db);
 
 		// First pass: nothing newer than the seed.
 		await rehydrate();
@@ -688,6 +664,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"symlink",
 			"link",
 			"utimes",
+			"removeFileIf",
 		];
 		const methods = Object.getOwnPropertyNames(InMemoryFs.prototype).filter(
 			(n) => n !== "constructor",
@@ -863,7 +840,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		const result = makeResult();
 		await result.snapshot();
 		const v = result.getMutationVersion();
-		await rehydrateWorkspaceIncremental(result.fs, db, "2000-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(result.fs, db);
 		expect(result.getMutationVersion()).toBe(v);
 
 		insertRow(
@@ -881,7 +858,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			},
 			"test-site",
 		);
-		await rehydrateWorkspaceIncremental(result.fs, db, "2000-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(result.fs, db);
 		expect(result.getMutationVersion()).toBeGreaterThan(v);
 		const snap = await result.snapshot();
 		expect(snap.hashes.has("/home/user/upload.txt")).toBe(true);

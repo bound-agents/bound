@@ -28,7 +28,10 @@ export function createMessagesRoutes(
 	const clearWorkspace = async () => {
 		if (!workspace) return;
 		try {
-			await removeRedactedFiles(workspace.fs, db, workspace.eventBus);
+			await removeRedactedFiles(workspace.fs, db, {
+				eventBus: workspace.eventBus,
+				warn: (message, context) => logger.warn(message, context),
+			});
 		} catch (error) {
 			logger.warn("Could not remove a redacted file from the workspace", {
 				error: error instanceof Error ? error.message : String(error),

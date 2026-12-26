@@ -290,6 +290,12 @@ export class MountableFs implements IFileSystem {
 		return r.fs.rm(r.path, options);
 	}
 
+	/** See {@link InMemoryFs.removeFileIf}; false on a filesystem that cannot do it in one step. */
+	async removeFileIf(path: string, matches: (content: Uint8Array) => boolean): Promise<boolean> {
+		const r = await this.resolveRoute(path, false, "rm");
+		return r.fs instanceof InMemoryFs && r.fs.removeFileIf(r.path, matches);
+	}
+
 	async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
 		const s = await this.resolve(src, false, "cp");
 		const d = await this.resolve(dest, false, "cp");

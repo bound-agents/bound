@@ -318,7 +318,7 @@ describe("the live VFS", () => {
 		const later = `${ROOT}/peer/0000000000002-b.body`;
 		put(later, "later");
 		db.run("UPDATE files SET content = 'replaced' WHERE path = ?", [CAPTURE]);
-		await rehydrateWorkspaceIncremental(fs, db, "1999-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(fs, db);
 		expect(await fs.readFile(later)).toBe("later");
 		expect(await fs.readFile(CAPTURE)).toBe("replaced");
 	});
@@ -337,7 +337,7 @@ describe("the live VFS", () => {
 		await fs.symlink(ROOT, "/home/user/alias");
 		put("/home/user/alias/a.txt", "peer edit");
 		put("/home/user/zz.txt", "zz");
-		await rehydrateWorkspaceIncremental(fs, db, "1999-01-01T00:00:00.000Z");
+		await rehydrateWorkspaceIncremental(fs, db);
 		expect(await fs.readFile("/home/user/zz.txt")).toBe("zz");
 		expect(listWorkspaceFiles(db)).toHaveLength(6);
 	});

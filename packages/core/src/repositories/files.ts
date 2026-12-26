@@ -179,12 +179,33 @@ export function listWorkspaceFiles(
 	return getAll(db, workspaceFileRows());
 }
 
-/** Active, non-mount files at or after a cursor, including its millisecond boundary. */
-export function listWorkspaceFilesModifiedSince(
+/**
+ * Non-mount paths whose row was stored or deleted on this host after `since`, in
+ * that order, each once (#922). `file_arrivals` is kept by triggers on `files`.
+ */
+export function listFileArrivals(
 	db: Database,
-	sinceIso: string,
-): Array<Pick<AgentFile, "path" | "content" | "is_binary" | "modified_at">> {
-	return getAll(db, workspaceFileRows().where("modified_at", ">=", sinceIso));
+	since: number,
+): Array<{ seq: number; path: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("file_arrivals")
+			.select(["seq", "path"])
+			.where("seq", ">", since)
+			.where("path", "not like", "/mnt/%")
+			.orderBy("seq"),
+	);
+}
+
+/** Sequence number of the newest arrival, 0 when there is none. */
+export function lastFileArrival(db: Database): number {
+	const newest = queryBuilder
+		.selectFrom("file_arrivals")
+		.select("seq")
+		.orderBy("seq", "desc")
+		.limit(1);
+	return getOne(db, newest)?.seq ?? 0;
 }
 
 /** Path + content of every active file whose path matches `pathPattern` (a SQL LIKE pattern) — bulk read for a directory-prefix listing. */

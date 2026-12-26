@@ -296,13 +296,18 @@ export function createAgentLoopFactory(
 		logger: appContext.logger,
 	});
 	// Process-lifetime VFS re-hydration closure, shared by every agent loop this
-	// factory produces. The VFS (clusterFsObj.fs) is a per-host singleton, so the
-	// re-hydration cursor — "what has already been pulled from the files table" —
-	// is host-global, NOT per-invocation. Built once here, called from each loop's
-	// HYDRATE_FS stage. Without this, post-boot uploads (web Files tab, synced peer
-	// changes) never reach the live sandbox until a restart re-runs hydrateWorkspace.
+	// factory produces. The VFS (clusterFsObj.fs) is a per-host singleton, so what
+	// has already been pulled from the files table is host-global, NOT
+	// per-invocation. Called from each loop's HYDRATE_FS stage. Without this,
+	// post-boot uploads (web Files tab, synced peer changes) never reach the live
+	// sandbox until a restart re-runs hydrateWorkspace.
 	const rehydrateFs = clusterFsObj
-		? createVfsRehydrator(clusterFsObj.fs, appContext.db)
+		? createVfsRehydrator(
+				clusterFsObj.fs,
+				appContext.db,
+				(message, context) => appContext.logger.warn(`[workspace] ${message}`, context),
+				appContext.eventBus,
+			)
 		: undefined;
 	/**
 	 * The sandbox adapter one agent loop drives. Each call owns its

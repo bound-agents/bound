@@ -142,7 +142,9 @@ export async function initSandbox(
 		// creating the sandbox, so that hydrated files are not counted against
 		// the memory threshold (which only limits new agent-written content).
 		await timeStepAsync(appContext.logger, "VFS hydration", () =>
-			hydrateWorkspace(clusterFs, appContext.db),
+			hydrateWorkspace(clusterFs, appContext.db, (message, context) =>
+				appContext.logger.warn(`[workspace] ${message}`, context),
+			),
 		);
 
 		// MCP resources: a read-only filesystem at /mcp, mounted after hydration so
@@ -352,7 +354,10 @@ export function subscribeRedactedFileRemoval(
 		do {
 			again = false;
 			try {
-				await removeRedactedFiles(fs, db, eventBus);
+				await removeRedactedFiles(fs, db, {
+					eventBus,
+					warn: (message, context) => logger.warn(`[workspace] ${message}`, context),
+				});
 			} catch (error) {
 				logger.warn("[workspace] Could not remove a redacted file; the next run retries", {
 					error: formatError(error),

@@ -159,6 +159,10 @@ export const BOUND_TABLE_COLUMNS = {
 		created_by: "text?",
 		host_origin: "text?",
 	},
+	file_arrivals: {
+		seq: "integer",
+		path: "text",
+	},
 	host_meta: {
 		key: "text",
 		value: "text",

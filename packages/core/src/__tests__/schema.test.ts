@@ -79,9 +79,9 @@ describe("Database Schema", () => {
 		expect(tableNames).toContain("sync_recovery_retry");
 		expect(tableNames).toContain("sync_recovery_timeout_epochs");
 		expect(tableNames).toContain("sync_recovery_transfer");
-		expect(tables.length).toBe(47);
+		expect(tables.length).toBe(48);
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(42);
+		expect(baseTables.length).toBe(43);
 
 		db.close();
 	});
@@ -234,7 +234,7 @@ describe("Database Schema", () => {
 		db.close();
 	});
 
-	it("uses idx_files_modified for incremental workspace rehydration queries", () => {
+	it("uses idx_files_modified for active files by modification time", () => {
 		const db = createDatabase(":memory:");
 		applySchema(db);
 
@@ -325,7 +325,7 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(47);
+		expect(tables.length).toBe(48);
 
 		db.close();
 	});

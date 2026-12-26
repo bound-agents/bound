@@ -4,9 +4,10 @@ import {
 	findFileByPathActive,
 	findFileIdByPathActive,
 	isRedactedFilePath,
+	lastFileArrival,
+	listFileArrivals,
 	listRedactedFilePaths,
 	listWorkspaceFiles,
-	listWorkspaceFilesModifiedSince,
 } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { USER_OWNED_DIRECTORIES, workspaceLocation } from "@bound/shared/file-ownership";
@@ -80,6 +81,7 @@ const IN_MEMORY_FS_MUTATORS = [
 	"symlink",
 	"link",
 	"utimes",
+	"removeFileIf",
 ] as const;
 
 /** MountableFs methods that change which filesystem serves a path. */
@@ -339,37 +341,42 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * path the filesystem refuses (a symlink can lead into the capture directory);
  * throwing would stop every later row from loading.
  *
- * Returns whether the row was written.
+ * Returns why the row was skipped, or null once it is written.
  */
 export async function writeFileRow(
 	fs: IFileSystem,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
-): Promise<boolean> {
+): Promise<string | null> {
 	const location = workspaceLocation(row.path);
-	if (location === null) return false;
+	if (location === null) return UNLOADABLE;
 	const content = decodeFileContent(row.content, row.is_binary);
 	const parsed = new Date(row.modified_at);
 	const mtime = Number.isFinite(parsed.getTime()) ? parsed : undefined;
 	const captures = captureAccess.get(fs);
 	if (captures && isCapturePath(row.path)) {
 		const parts = row.path.slice(REFUSAL_CAPTURE_ROOT.length + 1).split("/");
-		if (parts.length !== 2 || !parts.every(isPlainName) || captures.removed.has(row.path)) {
-			return false;
-		}
+		if (parts.length !== 2 || !parts.every(isPlainName)) return "not the path of a refusal capture";
+		if (captures.removed.has(row.path)) return "removed here; the removal is not stored yet";
 		captures.seed(row.path, content, mtime);
-		return true;
+		return null;
 	}
 	try {
 		const target = await fs.resolveLinks(location);
-		if (target !== location && (isUserOwned(target) || isUserOwned(location))) return false;
+		if (target !== location && (isUserOwned(target) || isUserOwned(location))) {
+			return "a symlink leads into or out of a user-owned directory";
+		}
 		await fs.writeFile(target, content);
 		if (mtime) await fs.utimes(target, mtime, mtime);
-		return true;
+		return null;
 	} catch (err: unknown) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EROFS") throw err;
-		return false;
+		return errorText(err);
 	}
 }
+
+const UNLOADABLE = "its path does not lead to a place of its own in the workspace";
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const isPlainName = (name: string) => name !== "" && name !== "." && name !== "..";
 
@@ -384,172 +391,365 @@ function settleRemovedCaptures(fs: MountableFs, db: Database): void {
 	}
 }
 
-export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<void> {
+type Warn = (message: string, context: Record<string, unknown>) => void;
+
+/** What this host has applied from the `files` table to one live filesystem (#922). */
+interface HydrationState {
+	db: Database;
+	/** Last entry read from `file_arrivals`. */
+	cursor: number;
+	/** Paths whose stored state still has to be applied, including failed and skipped ones. */
+	pending: Set<string>;
+	/**
+	 * Hash of the stored version each path was last in step with, or null when the
+	 * file was removed with its row. A live file that differs has been edited here.
+	 */
+	versions: Map<string, string | null>;
+	/** The failure last logged for each path, or for removing its redacted copy. */
+	warned: Map<string, string>;
+	queue: Promise<void>;
+}
+const hydrationStates = new WeakMap<object, HydrationState>();
+
+function newHydrationState(fs: object, db: Database, cursor: number): HydrationState {
+	const state: HydrationState = {
+		db,
+		cursor,
+		pending: new Set(),
+		versions: new Map(),
+		warned: new Map(),
+		queue: Promise.resolve(),
+	};
+	hydrationStates.set(fs, state);
+	return state;
+}
+
+function hydrationStateOf(fs: object, db: Database): HydrationState {
+	const state = hydrationStates.get(fs);
+	return state?.db === db ? state : newHydrationState(fs, db, 0);
+}
+
+/** Record that the live file at `path` and its row agree on `hash`; undefined means both are gone. */
+export function recordStoredVersion(
+	fs: object,
+	db: Database,
+	path: string,
+	hash: string | undefined,
+): void {
+	hydrationStateOf(fs, db).versions.set(path, hash ?? null);
+}
+
+/** Whether `hash` is the version last stored or loaded here, so it holds no edit of its own. */
+export function isStoredVersion(
+	fs: object,
+	db: Database,
+	path: string,
+	hash: string | undefined,
+): boolean {
+	return hydrationStateOf(fs, db).versions.get(path) === (hash ?? null);
+}
+
+const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** Hash of a row's decoded content, comparable with a workspace snapshot's. */
+export const hashFileRow = (row: { content: string | null; is_binary: number }) =>
+	sha256(decodeFileContent(row.content, row.is_binary));
+
+/** Log a failure unless it is the one last logged under `key`. */
+function warnOnce(
+	state: HydrationState,
+	key: string,
+	warn: Warn | undefined,
+	message: string,
+	context: { path: string; error: string },
+): void {
+	if (!warn || state.warned.get(key) === context.error) return;
+	state.warned.set(key, context.error);
+	warn(message, context);
+}
+
+/**
+ * Run one row's work. It returns true when done, false to be tried again, or the
+ * reason the row was skipped. A failure or skip is logged when its reason changes
+ * and leaves the path pending.
+ */
+async function applyPath(
+	state: HydrationState,
+	path: string,
+	apply: () => Promise<boolean | string>,
+	warn?: Warn,
+): Promise<boolean> {
+	let result: boolean | string;
+	try {
+		result = await apply();
+	} catch (err: unknown) {
+		result = errorText(err);
+	}
+	if (result === UNLOADABLE) {
+		// The path itself is at fault, so there is nothing to retry.
+		state.pending.delete(path);
+		warnOnce(state, path, warn, "Stored file cannot be loaded", { path, error: result });
+		return true;
+	}
+	if (typeof result === "string") {
+		state.pending.add(path);
+		const message = "Stored file not applied to the workspace; it will be retried";
+		warnOnce(state, path, warn, message, { path, error: result });
+		return false;
+	}
+	state.warned.delete(path);
+	if (result) state.pending.delete(path);
+	else state.pending.add(path);
+	return result;
+}
+
+/**
+ * Load every active row, once at startup. Rows stored while this runs, or later
+ * with an older timestamp, are left to {@link rehydrateWorkspaceIncremental}: the
+ * arrival cursor is read before the rows.
+ */
+export async function hydrateWorkspace(fs: MountableFs, db: Database, warn?: Warn): Promise<void> {
+	const state = newHydrationState(fs, db, lastFileArrival(db));
 	settleRemovedCaptures(fs, db);
 	for (const row of listWorkspaceFiles(db)) {
-		await writeFileRow(fs, row);
+		await applyPath(state, row.path, () => loadRow(fs, state, row), warn);
 	}
+}
+
+/** Write a row and remember its version; see {@link applyPath} for the result. */
+async function loadRow(
+	fs: MountableFs,
+	state: HydrationState,
+	row: Parameters<typeof writeFileRow>[1],
+): Promise<boolean | string> {
+	// Expected until the removal is stored, so there is nothing to report.
+	if (captureAccess.get(fs)?.removed.has(row.path)) return false;
+	let skipped: string | null;
+	try {
+		skipped = await writeFileRow(fs, row);
+	} catch (err: unknown) {
+		if ((err as NodeJS.ErrnoException)?.code !== "EISDIR") throw err;
+		if (!(await removeEmptyDirectory(fs, row.path))) throw err;
+		skipped = await writeFileRow(fs, row);
+	}
+	if (skipped !== null) return skipped;
+	state.versions.set(row.path, hashFileRow(row));
+	return true;
+}
+
+/**
+ * Make room for a file where a directory was. Only empty directories go, one by
+ * one, so a file created meanwhile makes the removal fail instead of being lost.
+ */
+async function removeEmptyDirectory(fs: MountableFs, path: string): Promise<boolean> {
+	if (USER_OWNED_DIRECTORIES.some(({ mounted }) => mounted.startsWith(`${path}/`))) return false;
+	if (!(await fs.lstat(path)).isDirectory) return false;
+	const inside = fs.getAllPaths().filter((candidate) => candidate.startsWith(`${path}/`));
+	for (const candidate of inside) {
+		if (!(await fs.lstat(candidate)).isDirectory) return false;
+	}
+	for (const directory of [path, ...inside].sort((a, b) => b.length - a.length)) {
+		await fs.rm(directory);
+	}
+	return true;
 }
 
 /**
  * Remove the live copies of redacted tool results (#909). Hydration only loads
  * active rows, so without this a redacted file stays readable until a restart.
  * An unsaved edit of such a file goes too: it may hold the redacted text.
+ *
+ * A path that cannot be cleared, such as one that is now a directory with files
+ * in it, is logged once and stops neither the other paths nor the caller. Every
+ * later pass over all redacted paths tries it again.
  */
 export async function removeRedactedFiles(
 	fs: IFileSystem,
 	db: Database,
-	eventBus?: TypedEventEmitter,
-	paths: Iterable<string> = listRedactedFilePaths(db),
+	options: { eventBus?: TypedEventEmitter; warn?: Warn; paths?: Iterable<string> } = {},
 ): Promise<void> {
+	const { eventBus, warn, paths = listRedactedFilePaths(db) } = options;
+	const state = hydrationStateOf(fs, db);
 	for (const path of paths) {
-		if (!(await fs.exists(path)) || !isRedactedFilePath(db, path)) continue;
-		// Through a linked directory this path is some other file, perhaps another user's (#865).
-		const directory = path.slice(0, path.lastIndexOf("/"));
-		if ((await fs.realpath(directory)) !== directory) continue;
-		const { edits, refetch } = unsavedEditsOf(fs);
-		edits.delete(path);
-		refetch.delete(path);
-		await fs.rm(path, { force: true });
-		// Open terminals hold their own copy and drop it on this event.
-		eventBus?.emit("file:changed", { path, operation: "deleted" });
+		const key = `redacted:${path}`;
+		try {
+			if (await removeRedactedFile(fs, db, path)) {
+				// Open terminals hold their own copy and drop it on this event.
+				eventBus?.emit("file:changed", { path, operation: "deleted" });
+			}
+			state.warned.delete(key);
+		} catch (err: unknown) {
+			const message = "Redacted file not removed from the workspace; it will be retried";
+			warnOnce(state, key, warn, message, { path, error: errorText(err) });
+		}
 	}
 }
 
-// Fingerprints, not file contents, of loaded rows the next scan will return again.
-// An inclusive cursor must not reapply an unchanged row over a later live edit.
-const hydrationBoundaries = new WeakMap<
-	MountableFs,
-	{ db: Database; cursor: string; rows: Map<string, string> }
->();
+async function removeRedactedFile(fs: IFileSystem, db: Database, path: string): Promise<boolean> {
+	if (!(await fs.exists(path)) || !isRedactedFilePath(db, path)) return false;
+	// Through a linked directory this path is some other file, perhaps another user's (#865).
+	const directory = path.slice(0, path.lastIndexOf("/"));
+	if ((await fs.realpath(directory)) !== directory) return false;
+	const { edits, refetch } = unsavedEditsOf(fs);
+	edits.delete(path);
+	refetch.delete(path);
+	await fs.rm(path, { force: true });
+	return true;
+}
 
 /**
- * Incrementally re-hydrate the live VFS from `files` rows modified since a
- * cursor. `hydrateWorkspace` runs exactly once at startup, so files written to
- * the `files` table *after* boot (e.g. an upload through the web Files tab, or a
- * peer's change syncing in) never reach the live sandbox until this runs.
+ * Bring the live VFS up to date with `files` rows stored since the last pass,
+ * whoever stored them and whatever their `modified_at` says: a peer's row can
+ * arrive long after it was written (#922). `file_arrivals` lists the paths in
+ * the order this host stored them.
  *
  * Called from the agent loop's HYDRATE_FS stage, BEFORE `capturePreSnapshot`,
  * so the OCC baseline includes the re-hydrated content and FS_PERSIST does not
  * mistake a re-pull for an agent edit (Invariant #5).
  *
- * Binary rows are decoded via {@link decodeFileContent}.
+ * - A row whose content this host already loaded or saved is not applied again,
+ *   so a later live edit survives.
+ * - A row is not loaded over an edit the last save could not store: that edit
+ *   exists nowhere else. It is loaded once the edit is resolved without replacing
+ *   it. A postponed deletion holds no content, so a newer row ends it.
+ * - A deleted row removes the live file only while the file still holds the
+ *   version last stored. Otherwise the file is an unsaved edit and stays.
+ * - Deletions come first, so a file and a directory can take each other's place.
+ * - A row that fails or is skipped stays pending, is logged once with its reason,
+ *   and is tried on every pass. It stops neither later rows nor the caller.
  *
- * A row is not loaded over an edit the last save could not store: that edit
- * exists nowhere else. The row is loaded once the edit is resolved without
- * replacing it. A postponed deletion holds no content, so a newer row ends it
- * and is loaded at once.
- *
- * Returns the new cursor: the wall-clock time captured BEFORE the SELECT. Rows
- * at that millisecond are included on the next pass, since a write can happen
- * after the scan without advancing the clock. Already-loaded boundary versions
- * are skipped so this overlap does not overwrite later live edits.
- *
- * When a pass throws, the caller's cursor stays put and the retry scans the same
- * rows again, so the versions already loaded are remembered for that cursor.
- * Passes over one filesystem must not overlap; {@link createVfsRehydrator}
- * queues them.
+ * `eventBus` announces removed files, so that open terminals drop their copy.
+ * Passes over one filesystem run one after another.
  */
-export async function rehydrateWorkspaceIncremental(
+export function rehydrateWorkspaceIncremental(
 	fs: MountableFs,
 	db: Database,
-	sinceIso: string,
-): Promise<string> {
-	const cursor = new Date().toISOString();
-	const previous = hydrationBoundaries.get(fs);
-	const loaded = new Map(
-		previous?.db === db && previous.cursor === sinceIso ? previous.rows : undefined,
-	);
+	warn?: Warn,
+	eventBus?: TypedEventEmitter,
+): Promise<void> {
+	const state = hydrationStateOf(fs, db);
+	const pass = state.queue.then(() => rehydratePass(fs, state, warn, eventBus));
+	state.queue = pass.catch(() => {});
+	return pass;
+}
+
+async function rehydratePass(
+	fs: MountableFs,
+	state: HydrationState,
+	warn?: Warn,
+	eventBus?: TypedEventEmitter,
+): Promise<void> {
+	const { db, pending } = state;
 	settleRemovedCaptures(fs, db);
-	await removeRedactedFiles(fs, db);
-	const { edits, refetch, abandoned } = unsavedEditsOf(fs);
-	try {
-		for (const path of refetch) {
-			if (!edits.has(path)) {
-				loaded.delete(path);
-				const row = findFileByPathActive(db, path);
-				if (row && (await writeFileRow(fs, row))) loaded.set(path, rowFingerprint(row));
-			}
+	await removeRedactedFiles(fs, db, { warn, eventBus });
+	for (const { seq, path } of listFileArrivals(db, state.cursor)) {
+		pending.add(path);
+		state.cursor = seq;
+	}
+	const { edits, refetch } = unsavedEditsOf(fs);
+	for (const path of refetch) {
+		if (edits.has(path)) refetch.delete(path);
+		else pending.add(path);
+	}
+	if (pending.size === 0) return;
+
+	const stored: string[] = [];
+	for (const path of [...pending].sort()) {
+		if (findFileIdByPathActive(db, path)) stored.push(path);
+		else {
+			const remove = () => applyDeletion(fs, state, path, eventBus);
+			if (await applyPath(state, path, remove, warn)) refetch.delete(path);
+		}
+	}
+	for (const path of stored) {
+		if (await applyPath(state, path, () => applyStoredRow(fs, state, path), warn)) {
 			refetch.delete(path);
 		}
-		const rows = listWorkspaceFilesModifiedSince(db, sinceIso);
-		const listed = new Set(rows.map((row) => row.path));
-		for (const path of loaded.keys()) {
-			if (!listed.has(path)) loaded.delete(path);
-		}
-		for (const row of rows) {
-			const fingerprint = rowFingerprint(row);
-			if (loaded.get(row.path) === fingerprint) continue;
-			// A skipped row must stay eligible: what kept it out can be removed.
-			loaded.delete(row.path);
-			const edit = edits.get(row.path);
-			if (edit) {
-				const bytes = decodeFileContent(row.content, row.is_binary);
-				const hash = createHash("sha256").update(bytes).digest("hex");
-				if (hash === edit.savedHash) continue;
-				if (edit.hash !== undefined || (await fs.exists(row.path))) {
-					edit.peerChanged = true;
-					continue;
-				}
-				// A save may have settled the record during the await.
-				if (edits.get(row.path) === edit) {
-					edits.delete(row.path);
-					addNews(abandoned, edit, row.path);
-				}
-			}
-			if (await writeFileRow(fs, row)) loaded.set(row.path, fingerprint);
-		}
-		for (const row of rows) {
-			if (row.modified_at < cursor) loaded.delete(row.path);
-		}
-	} catch (err: unknown) {
-		hydrationBoundaries.set(fs, { db, cursor: sinceIso, rows: loaded });
-		throw err;
 	}
-
-	hydrationBoundaries.set(fs, { db, cursor, rows: loaded });
-	return cursor;
 }
 
-function rowFingerprint(row: {
-	content: string | null;
-	is_binary: number | null;
-	modified_at: string;
-}): string {
-	return createHash("sha256")
-		.update(JSON.stringify([row.content, row.is_binary, row.modified_at]))
-		.digest("hex");
+async function applyStoredRow(
+	fs: MountableFs,
+	state: HydrationState,
+	path: string,
+): Promise<boolean | string> {
+	const row = findFileByPathActive(state.db, path);
+	// Deleted since the pass began; the next one applies that.
+	if (!row) return false;
+	const { edits, refetch, abandoned } = unsavedEditsOf(fs);
+	const hash = hashFileRow(row);
+	if (state.versions.get(path) === hash && !refetch.has(path)) return true;
+	const edit = edits.get(path);
+	if (edit) {
+		if (hash === edit.savedHash) return true;
+		if (edit.hash !== undefined || (await fs.exists(path))) {
+			edit.peerChanged = true;
+			return true;
+		}
+		// A save may have settled the record during the await.
+		if (edits.get(path) === edit) {
+			edits.delete(path);
+			addNews(abandoned, edit, path);
+		}
+	}
+	return loadRow(fs, state, row);
 }
 
-/**
- * Build a cursor-managing re-hydration closure for the agent loop's HYDRATE_FS
- * stage. The returned function pulls `files` rows written since the previous
- * call into the live VFS and advances its own cursor, so each turn picks up
- * only what arrived since the last one.
- *
- * The cursor lives in this closure for the lifetime of the process, NOT per
- * agent-loop invocation: the VFS (`fs`) is a per-host singleton shared by every
- * thread, so "what has already been pulled" is host-global state. A per-loop
- * cursor would re-scan from scratch on every new conversation. It seeds to
- * `sinceIso` (defaulting to construction time, ~boot, just after the one-shot
- * `hydrateWorkspace`); the first turn then pulls anything written post-boot.
- *
- * Concurrent calls run one after another. Overlapping passes would each reload
- * rows the other had loaded, and the last to finish would replace the other's
- * record of them. A failed pass rejects only its own caller.
- */
+/** Remove the live file of a deleted row unless it holds an edit. False while an edit keeps it. */
+async function applyDeletion(
+	fs: MountableFs,
+	state: HydrationState,
+	path: string,
+	eventBus?: TypedEventEmitter,
+): Promise<boolean> {
+	const { versions } = state;
+	const location = workspaceLocation(path);
+	if (location === null) return true;
+	const version = versions.get(path);
+	const { edits } = unsavedEditsOf(fs);
+	const found = await fs.lstat(location).catch((err: unknown) => {
+		if (isExpectedFsError(err)) return null;
+		throw err;
+	});
+	if (!found || found.isDirectory) {
+		versions.set(path, null);
+		// A deletion postponed here is now stored. Kept, its record would delete the
+		// file again if a peer restored it.
+		const edit = edits.get(path);
+		if (edit && edit.hash === undefined) edits.delete(path);
+		return true;
+	}
+	// Never stored or loaded here: the file is not this row's.
+	if (!version) return true;
+	// Through a linked directory this path is some other file, perhaps another user's (#865).
+	const directory = location.slice(0, location.lastIndexOf("/")) || "/";
+	if ((await fs.realpath(directory)) !== directory) return true;
+	const edit = edits.get(path);
+	if (edit && edit.hash !== undefined) {
+		edit.peerChanged = true;
+		return true;
+	}
+	if (found.isSymbolicLink) {
+		// Only the link goes, so no content is lost.
+		const live = await snapshotWorkspace(fs, { paths: [location] });
+		if (live.get(location) !== version) return false;
+		await fs.rm(location, { force: true });
+	} else if (!(await fs.removeFileIf(location, (bytes) => sha256(bytes) === version))) {
+		return false;
+	}
+	// The row is gone already, so a capture's removal needs no saving.
+	if (!findFileIdByPathActive(state.db, path)) captureAccess.get(fs)?.removed.delete(path);
+	versions.set(path, null);
+	eventBus?.emit("file:changed", { path: location, operation: "deleted" });
+	return true;
+}
+
+/** The agent loop's HYDRATE_FS step for one filesystem; see {@link rehydrateWorkspaceIncremental}. */
 export function createVfsRehydrator(
 	fs: MountableFs,
 	db: Database,
-	sinceIso: string = new Date().toISOString(),
+	warn?: Warn,
+	eventBus?: TypedEventEmitter,
 ): () => Promise<void> {
-	let cursor = sinceIso;
-	let queue: Promise<void> = Promise.resolve();
-	return (): Promise<void> => {
-		const pass = queue.then(async () => {
-			cursor = await rehydrateWorkspaceIncremental(fs, db, cursor);
-		});
-		queue = pass.catch(() => {});
-		return pass;
-	};
+	return () => rehydrateWorkspaceIncremental(fs, db, warn, eventBus);
 }

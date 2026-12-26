@@ -14,7 +14,6 @@ import { unsavedEditsOf } from "../unsaved-edits";
 const LIMIT = 1024 * 1024;
 const big = (fill = "x") => fill.repeat(LIMIT + 1);
 const PAST = "2000-01-01T00:00:00.000Z";
-const FUTURE = "2099-01-01T00:00:00.000Z";
 const upload = "/home/user/upload.bin";
 const dest = "/home/user/dest.bin";
 const tmpDest = "/tmp/dest.bin";
@@ -530,7 +529,7 @@ describe("a stored version that changes while its deletion waits", () => {
 
 	test("hydration brings the newer file back and its owner is told once", async () => {
 		const t = await held();
-		await rehydrateWorkspaceIncremental(t.fs, t.db, PAST);
+		await rehydrateWorkspaceIncremental(t.fs, t.db);
 		expect(await t.fs.exists(upload)).toBe(true);
 		expect(await t.fs.readFile(upload)).toBe("peer");
 		expect(JSON.stringify(await t.run(bob))).not.toContain(upload);
@@ -545,8 +544,7 @@ describe("a stored version that changes while its deletion waits", () => {
 	test("a save that finds the newer version queues it for the next hydration", async () => {
 		const t = await held();
 		await t.run(bob);
-		// This cursor selects no row, so only the queue can load the file.
-		await rehydrateWorkspaceIncremental(t.fs, t.db, FUTURE);
+		await rehydrateWorkspaceIncremental(t.fs, t.db);
 		expect(await t.fs.exists(upload)).toBe(true);
 		expect(await t.fs.readFile(upload)).toBe("peer");
 		expect((await t.run(alice)).abandonedDeletions).toEqual([upload]);
@@ -555,7 +553,7 @@ describe("a stored version that changes while its deletion waits", () => {
 	test("hydration does not replace a file created again at the deleted path", async () => {
 		const t = await held();
 		await t.fs.writeFile(upload, "again");
-		await rehydrateWorkspaceIncremental(t.fs, t.db, PAST);
+		await rehydrateWorkspaceIncremental(t.fs, t.db);
 		expect(await t.fs.readFile(upload)).toBe("again");
 	});
 });
