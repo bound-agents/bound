@@ -334,6 +334,36 @@ curl -X POST -H 'x-bound-daemon-control: 1' -H 'content-type: application/json' 
   -d '{"set": ["BOUND_MEMORY_LOG_MS=30000"]}' http://localhost:3001/api/daemon/reinstall
 ```
 
+## Collect heap snapshots
+
+Set `BOUND_HEAP_SNAPSHOT_DIR` to an absolute directory to enable heap snapshots. Set
+`BOUND_HEAP_SNAPSHOT_RSS_MB` to a positive number of MiB to capture when the daemon's
+resident memory reaches that threshold. These variables are off by default. For a service,
+pass them through `bound service install --env` or ask the agent to update the operational
+service environment as described above.
+
+Bound keeps the newest three snapshots in that directory, pruning older captures at daemon
+startup and after each capture attempt. Later automatic captures can evict a manual capture.
+Copy snapshots elsewhere before they rotate out if they are needed for a longer investigation.
+Retention covers only regular files directly in the configured directory with Bound's snapshot
+names; links, subdirectories, and other files are left alone. The snapshot directory itself
+must not be a symbolic link.
+
+Automatic captures are spaced at least 30 minutes apart within a daemon run, including when
+memory stays above the threshold or repeatedly crosses it. Failed attempts and low-disk skips
+also wait before retrying. To request a capture manually, create an empty `snapshot.request`
+file in the snapshot directory. Bound consumes the request; manual requests bypass the
+automatic cooldown but still use retention and the disk-space check.
+
+Before generating a snapshot, Bound requires free space of twice its current resident memory
+plus a 1 GiB reserve on the snapshot filesystem. This is a conservative estimate, not a
+snapshot-size guarantee or a reservation against other writers. A low-disk capture is skipped
+with a warning. Directory, capture, and pruning failures also produce warnings without
+stopping the daemon.
+
+Heap snapshots briefly pause the daemon and can contain secrets from memory. Store them in
+a private directory. Open the `.heapsnapshot` files in Chrome DevTools to inspect them.
+
 ## Roll out a release across the cluster
 
 `boundctl rollout set v0.0.280` upgrades every release host in the cluster, one at a time: spokes first in
