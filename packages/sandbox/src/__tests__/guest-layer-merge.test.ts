@@ -113,7 +113,7 @@ describe("symlink merge safety (#910)", () => {
 		const row = { manifest: store.putBytes(serializeManifest(remote)), generation: 2 };
 		const before = readdirSync(store.objectsDir, { recursive: true }).length;
 		try {
-			return { plan: planPublish({ store, state, local, row }), error: null };
+			return { plan: planPublish({ siteId: "local", store, state, local, row }), error: null };
 		} catch (error) {
 			expect(readdirSync(store.objectsDir, { recursive: true })).toHaveLength(before);
 			return { plan: null, error: error as Error & { localLinks: string[] } };
@@ -251,7 +251,13 @@ describe("symlink merge safety (#910)", () => {
 				applying: applying ? { paths: ["a"], startedAt: 1, endedAt: null } : null,
 			};
 			expect(() =>
-				planPublish({ store, state, local: manifest([]), row: { manifest: hash, generation: 1 } }),
+				planPublish({
+					siteId: "local",
+					store,
+					state,
+					local: manifest([]),
+					row: { manifest: hash, generation: 1 },
+				}),
 			).toThrow("boundctl guest-layer remove alpine --yes");
 		});
 
@@ -267,17 +273,22 @@ describe("symlink merge safety (#910)", () => {
 		};
 		const row = { manifest: hash, generation: 4 };
 		// Still unsafe: refused, naming the link to change.
-		expect(() => planPublish({ store, state, local: bad, row })).toThrow("/etc/off");
+		expect(() => planPublish({ siteId: "local", store, state, local: bad, row })).toThrow(
+			"/etc/off",
+		);
 		const fixed = manifest([link("etc/off", "/opt/x"), file("opt/x")]);
-		const plan = planPublish({ store, state, local: fixed, row });
-		expect(plan).toMatchObject({ manifest: fixed, generation: 5, merged: false, conflicts: [] });
-		expect(parseManifest(store.readText(plan.manifestHash as string))).toEqual(fixed);
+		const plan = planPublish({ siteId: "local", store, state, local: fixed, row });
+		const published = { ...fixed, seen: expect.any(Object) };
+		expect(plan).toMatchObject({ generation: 5, merged: false, conflicts: [], unsure: [] });
+		expect(plan.manifest).toEqual(published);
+		expect(parseManifest(store.readText(plan.manifestHash as string))).toEqual(published);
 	});
 
 	it("validates even an unmerged capture before storing it for publication", () => {
 		const store = new GuestLayerStore(tmp());
 		expect(() =>
 			planPublish({
+				siteId: "local",
 				store,
 				state: emptyGuestLayerState("alpine"),
 				local: manifest([link("a", "/root/.ssh")]),
@@ -289,7 +300,13 @@ describe("symlink merge safety (#910)", () => {
 		const store = new GuestLayerStore(tmp());
 		const oversized = { ...manifest([]), image: "x".repeat(GUEST_LAYER_MANIFEST_MAX_BYTES) };
 		expect(() =>
-			planPublish({ store, state: emptyGuestLayerState("alpine"), local: oversized, row: null }),
+			planPublish({
+				siteId: "local",
+				store,
+				state: emptyGuestLayerState("alpine"),
+				local: oversized,
+				row: null,
+			}),
 		).toThrow("manifest byte limit");
 		expect(readdirSync(store.objectsDir)).toEqual([]);
 	});
@@ -358,7 +375,13 @@ describe("a deleted shared layer with whiteouts beneath an opaque directory (#90
 					baseGeneration: 4,
 				};
 				const plan = (entries: LayerEntry[]) =>
-					planPublish({ store, state, local: normalizeManifest(manifest(entries)), row: null });
+					planPublish({
+						siteId: "local",
+						store,
+						state,
+						local: normalizeManifest(manifest(entries)),
+						row: null,
+					});
 
 				expect(plan([...captured])).toMatchObject({ manifestHash: null, generation: 4 });
 

@@ -27,11 +27,15 @@ import { join } from "node:path";
 import {
 	GuestLayerLinkConflictError,
 	isObjectHash,
+	type LayerEntry,
 	type LayerManifest,
+	type LayerSeen,
+	MAX_SEEN_VALUE,
 	manifestObjects,
 	mergeManifests,
 	normalizeManifest,
 	parseManifest,
+	parseSeen,
 	refuseUnsafeLinks,
 	sameLayer,
 	serializeManifest,
@@ -49,6 +53,34 @@ export interface DiskStamp {
 	mtimeMs: number;
 }
 
+/** Earlier layers kept as possible merge bases. Only their manifests are kept, not their files. */
+const GUEST_LAYER_MAX_ANCESTORS = 8;
+
+/**
+ * `seen` keys kept for layers published without one, and for hosts; the highest
+ * values stay, and always this host's own. Together they stay below the parser's
+ * limit of 1024 keys. Dropping a key only makes a row claim less.
+ */
+const MAX_SEEN_MANIFESTS = 16;
+const MAX_SEEN_HOSTS = 1000;
+/** Keys kept for this host itself; more than one only after a peer used a key up. */
+const MAX_SEEN_OWN = 16;
+
+/**
+ * A layer that was `base` before, or that a merge took in or stands for.
+ */
+interface GuestLayerAncestor extends GuestLayerRowRef {
+	/** What this guest had taken in when this was its base, when the manifest records less. */
+	had?: LayerSeen;
+	/** Taken in by a merge published at stop that this guest has not applied yet. */
+	unapplied?: true;
+	/**
+	 * Set once the manifest is no longer kept: what a row must have seen to have
+	 * possibly been built on this layer or on a newer evicted one next to it.
+	 */
+	evicted?: LayerSeen;
+}
+
 export interface GuestLayerState {
 	v: typeof GUEST_LAYER_STATE_VERSION;
 	distro: string;
@@ -58,6 +90,14 @@ export interface GuestLayerState {
 	baseGeneration: number;
 	/** Manifest hash this host last published. */
 	published: string | null;
+	/**
+	 * Layers this host took in before `base`, newest first (#924). `base` may be a
+	 * publish of this host that lost to another host's row; the merge then starts
+	 * from the one both have in common. v0.0.350 ignores and drops it.
+	 */
+	ancestors: GuestLayerAncestor[];
+	/** Every publish this guest's content took in, beyond what `base` itself records. */
+	seen: LayerSeen;
 	disk: DiskStamp | null;
 	/**
 	 * Manifests whose objects are being fetched. Their objects and partial
@@ -141,6 +181,8 @@ export function emptyGuestLayerState(distro: string): GuestLayerState {
 		base: null,
 		baseGeneration: 0,
 		published: null,
+		ancestors: [],
+		seen: {},
 		disk: null,
 		pending: [],
 		applying: null,
@@ -154,6 +196,27 @@ function statePath(store: GuestLayerStore, distro: string): string {
 
 function hashOrNull(value: unknown): string | null {
 	return isObjectHash(value) ? value : null;
+}
+
+/** One bad entry empties the list: a merge must not skip a layer it cannot judge. */
+function parseAncestors(value: unknown): GuestLayerAncestor[] {
+	if (!Array.isArray(value)) return [];
+	const out: GuestLayerAncestor[] = [];
+	for (const a of value.slice(0, 2 * GUEST_LAYER_MAX_ANCESTORS)) {
+		const evicted = parseSeen(a?.evicted);
+		const had = parseSeen(a?.had);
+		if (!isObjectHash(a?.manifest) || !Number.isSafeInteger(a.generation) || a.generation < 0)
+			return [];
+		if (a.evicted !== undefined && !evicted) return [];
+		out.push({
+			manifest: a.manifest,
+			generation: a.generation,
+			...(evicted ? { evicted } : {}),
+			...(had ? { had } : {}),
+			...(a.unapplied === true ? { unapplied: true as const } : {}),
+		});
+	}
+	return out;
 }
 
 /**
@@ -195,6 +258,8 @@ export function readGuestLayerState(store: GuestLayerStore, distro: string): Gue
 					? Math.max(0, raw.baseGeneration)
 					: 0,
 			published: hashOrNull(raw.published),
+			ancestors: parseAncestors(raw.ancestors),
+			seen: parseSeen(raw.seen) ?? {},
 			disk:
 				disk && typeof disk.size === "number" && typeof disk.mtimeMs === "number"
 					? { size: disk.size, mtimeMs: disk.mtimeMs }
@@ -313,8 +378,16 @@ export interface PublishPlan {
 	generation: number;
 	/** Content conflicts, restored directory ancestors, and dropped descendants (see mergeManifests). */
 	conflicts: string[];
+	/** Files kept although the other side may have deleted them: the common layer is unknown. */
+	unsure: string[];
 	/** The row moved on since `base` and the result is a merge. */
 	merged: boolean;
+	/** What this guest has taken in once `manifest` (or, without one, the row) is its base. */
+	seen: LayerSeen;
+	/** Layers to keep as ancestors once this guest took the row in. */
+	taken: GuestLayerRowRef[];
+	/** With a merge to publish: the capture it was made from, stamped like it. */
+	capture?: LayerManifest;
 }
 
 /** Store only a manifest that every peer's bounded loader can read back. */
@@ -349,10 +422,323 @@ function mergeWithRow(base: LayerManifest | null, local: LayerManifest, row: Lay
 	}
 }
 
+function seenOf(layer: GuestLayerRowRef, manifest: LayerManifest | null): LayerSeen {
+	return manifest?.seen ?? { [layer.manifest]: layer.generation };
+}
+
+/** Whether `key` stamps publishes of `siteId` (see {@link stampKey}). */
+function isOwnKey(siteId: string, key: string): boolean {
+	return key.replace(/\++$/, "") === siteId;
+}
+
+/** This host's stamps in `seen`. */
+function ownStamps(siteId: string, seen: LayerSeen): LayerSeen {
+	return Object.fromEntries(Object.entries(seen).filter(([key]) => isOwnKey(siteId, key)));
+}
+
+/** The key of this host's next stamp: a new one once a peer's bad value used the last up. */
+function stampKey(siteId: string, seen: LayerSeen): string {
+	let key = siteId;
+	while ((seen[key] ?? 0) >= MAX_SEEN_VALUE) key += "+";
+	return key;
+}
+
+/** Every publish `all` took in, bounded; `own` is this host. */
+function joinSeen(own: string, ...all: readonly LayerSeen[]): Record<string, number> {
+	const out = new Map<string, number>();
+	for (const seen of all) {
+		for (const [key, n] of Object.entries(seen)) out.set(key, Math.max(n, out.get(key) ?? 0));
+	}
+	const newest = [...out].sort((a, b) => b[1] - a[1]).map(([key]) => key);
+	const manifests = newest.filter(isObjectHash).slice(MAX_SEEN_MANIFESTS);
+	// Used-up keys go first: a peer can send any number of them.
+	const usedUp = (key: string) => Number((out.get(key) ?? 0) >= MAX_SEEN_VALUE);
+	const mine = newest
+		.filter((key) => isOwnKey(own, key))
+		.sort((a, b) => usedUp(a) - usedUp(b) || a.length - b.length);
+	const extra = mine.splice(MAX_SEEN_OWN);
+	const hosts = newest
+		.filter((key) => !isObjectHash(key) && !isOwnKey(own, key))
+		.slice(MAX_SEEN_HOSTS - Math.max(1, mine.length));
+	for (const key of [...manifests, ...extra, ...hosts]) out.delete(key);
+	return Object.fromEntries(out);
+}
+
+/** Whether `outer` took in every publish `inner` did. */
+function includesSeen(outer: LayerSeen, inner: LayerSeen): boolean {
+	return Object.entries(inner).every(([key, n]) => (outer[key] ?? -1) >= n);
+}
+
+/**
+ * Whether `row` was built on `layer`, or null when that cannot be told: the row
+ * may have dropped the missing keys as too many, or the layer came from a
+ * version that records nothing.
+ *
+ * A row without `seen` counts as built on every layer of a lower generation,
+ * which simultaneous publishes never have. So does a row with `seen` on a base
+ * without it that another host published.
+ */
+function builtOn(
+	row: GuestLayerRowRef,
+	seen: LayerSeen | undefined,
+	layer: GuestLayerAncestor,
+	layerSeen: LayerSeen | undefined,
+	adopted: boolean,
+): boolean | null {
+	const newer = row.generation > layer.generation;
+	if (!seen) return newer;
+	if (!layerSeen) {
+		if ((seen[layer.manifest] ?? -1) >= layer.generation) return true;
+		return newer && (adopted || null);
+	}
+	const missing = Object.entries(layerSeen).filter(([key, n]) => !((seen[key] ?? -1) >= n));
+	if (missing.length === 0) return true;
+	const manifests = Object.keys(seen).filter(isObjectHash).length;
+	const hosts = Object.keys(seen).length - manifests;
+	const dropped = missing.every(
+		([key]) =>
+			seen[key] === undefined &&
+			(isObjectHash(key) ? manifests >= MAX_SEEN_MANIFESTS : hosts >= MAX_SEEN_HOSTS),
+	);
+	return dropped ? null : false;
+}
+
+interface MergeBase {
+	base: LayerManifest | null;
+	/** Why there is no base: the common layer is not known, or none of `known` is common. */
+	lost: boolean;
+	known: LayerManifest[];
+}
+
+/**
+ * The layer a merge with `row` starts from (#924): one both this guest and the
+ * row's publishers took in, that itself took in everything both did. A path it
+ * has and one side lacks was then deleted there. A layer that misses a publish
+ * both took in is never used: what that publish changed would read as a change
+ * of one side. Nor is any other when the common layer is evicted, unreadable or
+ * unknown. There is then no base, and both sides are kept whole.
+ *
+ * A row that took in a publish of this host its state does not hold has none
+ * either: the publish was a merge made with an apply pending, or the state was
+ * lost or not saved after it. What this guest held then is unknown, so any layer
+ * it does know would show the row's answer to that publish as this guest's change.
+ *
+ * A row without `seen` starts from the newest layer of a lower generation.
+ */
+function mergeBase(
+	siteId: string,
+	store: GuestLayerStore,
+	state: GuestLayerState,
+	row: GuestLayerRowRef,
+	remote: LayerManifest,
+	held: LayerSeen,
+): MergeBase {
+	const known: LayerManifest[] = [];
+	if (!includesSeen(held, ownStamps(siteId, remote.seen ?? {})))
+		return { base: null, lost: true, known };
+	if (!state.base) return { base: null, lost: false, known };
+	const rowTaken = includesSeen(held, seenOf(row, remote));
+	const both = commonSeen(held, remote.seen ?? {});
+	const base = { manifest: state.base, generation: state.baseGeneration, had: held };
+	let lost = false;
+	for (const layer of [base, ...state.ancestors] as GuestLayerAncestor[]) {
+		if (layer.unapplied) continue;
+		if (layer.manifest === row.manifest && rowTaken) return { base: remote, lost: false, known };
+		const manifest = layer.evicted ? null : loadManifest(store, layer.manifest);
+		if (manifest || layer.evicted) {
+			const adopted = layer === base && state.published !== state.base;
+			const built = builtOn(row, remote.seen, layer, layer.evicted ?? manifest?.seen, adopted);
+			if (built === false) {
+				if (manifest) known.push(manifest);
+				continue;
+			}
+			const has = layer.had ?? seenOf(layer, manifest);
+			if (built && manifest && includesSeen(has, both))
+				return { base: manifest, lost: false, known };
+			lost = true;
+			// `both` then lacks what the row dropped, so an older layer could pass wrongly.
+			if (built === null) break;
+		}
+		lost = true;
+		if (!remote.seen) break;
+	}
+	return { base: null, lost: lost || Object.keys(both).length > 0, known };
+}
+
+/**
+ * The merge of `base` and `row` without this guest's unpublished changes, when
+ * neither was built on the other: another host that took both in may have made
+ * it too, and a row built there has no other layer in common with this guest.
+ */
+function storeCommonMerge(
+	store: GuestLayerStore,
+	from: LayerManifest | null,
+	base: { layer: LayerManifest | null; seen: LayerSeen; generation: number },
+	row: { layer: LayerManifest; generation: number },
+	seen: LayerSeen,
+): GuestLayerRowRef[] {
+	if (!from || !base.layer || !row.layer.seen) return [];
+	if (includesSeen(row.layer.seen, base.seen) || includesSeen(base.seen, row.layer.seen)) return [];
+	try {
+		const { manifest } = mergeManifests(from, base.layer, row.layer);
+		return [
+			{
+				manifest: storePublishManifest(store, { ...manifest, seen }),
+				generation: Math.max(base.generation, row.generation),
+			},
+		];
+	} catch (error) {
+		// Only this guest's unpublished changes made the merge possible.
+		if (error instanceof GuestLayerLinkConflictError) return [];
+		throw error;
+	}
+}
+
+/**
+ * Files, links and empty directories a merge without a base kept that may have
+ * been deleted. With the common layer lost, that is any path only one side has.
+ * Otherwise the row was built on nothing this host held, so only a path missing
+ * here can be one.
+ */
+function unsurePaths(
+	from: MergeBase,
+	local: LayerManifest,
+	row: LayerManifest,
+	merged: LayerManifest,
+): string[] {
+	if (from.base) return [];
+	const paths = (m: LayerManifest) => new Set(m.entries.map((e) => e.path));
+	const [l, r] = [paths(local), paths(row)];
+	const held = new Set(from.known.flatMap((m) => m.entries.map((e) => e.path)));
+	const parents = new Set(
+		merged.entries
+			.filter((e) => e.type !== "whiteout")
+			.map((e) => e.path.slice(0, Math.max(0, e.path.lastIndexOf("/")))),
+	);
+	// An empty directory that is not opaque shows image files.
+	const counts = (e: LayerEntry) =>
+		e.type === "file" ||
+		e.type === "symlink" ||
+		(e.type === "dir" && e.opaque && !parents.has(e.path));
+	return merged.entries
+		.filter(counts)
+		.map((e) => e.path)
+		.filter((p) => (from.lost ? l.has(p) !== r.has(p) : !l.has(p) && held.has(p)));
+}
+
+/** What a row built on either of two neighbouring layers has seen at least. */
+function commonSeen(a: LayerSeen, b: LayerSeen): LayerSeen {
+	const other = new Map(Object.entries(b));
+	return Object.fromEntries(
+		Object.entries(a).flatMap(([key, n]) => {
+			const m = other.get(key);
+			return m === undefined ? [] : [[key, Math.min(n, m)]];
+		}),
+	);
+}
+
+/**
+ * Make `next` the base, keeping the old one and `next.taken` as ancestors. Past
+ * the limit the ancestor that leaves the smallest gap for its age is evicted, so
+ * recent ones are dense, old ones sparse, and the oldest stays. An evicted layer
+ * leaves what it had seen, so {@link mergeBase} notices a row that needs it.
+ * Neighbouring evicted layers share one such marker, so there are fewer markers
+ * than ancestors.
+ */
+export function advanceBase(
+	store: GuestLayerStore,
+	state: GuestLayerState,
+	next: {
+		manifest: string;
+		generation: number;
+		seen: LayerSeen;
+		taken: readonly GuestLayerRowRef[];
+	},
+): void {
+	if (state.base !== next.manifest) {
+		const all: GuestLayerAncestor[] = [...next.taken];
+		if (state.base) {
+			const layer = { manifest: state.base, generation: state.baseGeneration };
+			const recorded = seenOf(layer, loadManifest(store, state.base));
+			all.push({
+				...layer,
+				...(includesSeen(recorded, state.seen) ? {} : { had: state.seen }),
+			});
+		}
+		const fresh = new Set(all.map((a) => a.manifest));
+		for (const a of state.ancestors) {
+			if (!a.evicted && fresh.has(a.manifest)) continue;
+			const { unapplied, ...layer } = a;
+			const applied =
+				!unapplied || includesSeen(next.seen, seenOf(layer, loadManifest(store, a.manifest)));
+			all.push(applied ? layer : a);
+		}
+		const at = all.findIndex((a) => !a.evicted && a.manifest === next.manifest);
+		if (at >= 0) all.splice(at, 1);
+		const kept = all.filter((a) => !a.evicted);
+		while (kept.length > GUEST_LAYER_MAX_ANCESTORS) {
+			const at = (i: number) => kept[i]?.generation ?? 0;
+			let drop = 1;
+			let least = Infinity;
+			for (let i = 1; i < kept.length - 1; i++) {
+				const gap = (at(i - 1) - at(i + 1)) / Math.max(1, next.generation - at(i));
+				if (gap < least) [least, drop] = [gap, i];
+			}
+			for (const layer of kept.splice(drop, 1)) {
+				// Without a record any row may have been built on it.
+				const evicted = loadManifest(store, layer.manifest)?.seen ?? {};
+				all[all.indexOf(layer)] = {
+					manifest: layer.manifest,
+					generation: layer.generation,
+					evicted,
+				};
+			}
+		}
+		state.ancestors = [];
+		for (const layer of all) {
+			const last = state.ancestors.at(-1);
+			if (!last?.evicted || !layer.evicted) {
+				state.ancestors.push(layer);
+				continue;
+			}
+			state.ancestors[state.ancestors.length - 1] = {
+				manifest: layer.manifest,
+				generation: Math.min(last.generation, layer.generation),
+				evicted: commonSeen(last.evicted, layer.evicted),
+			};
+		}
+	}
+	state.base = next.manifest;
+	state.baseGeneration = next.generation;
+	state.seen = next.seen;
+}
+
+/**
+ * Record a merge this guest publishes but has not applied: the capture it was
+ * made from becomes the base, so a later change here counts as one, and what the
+ * merge took in waits among the ancestors until it is applied. With an apply
+ * pending the capture may hold partial files and `base` is what an undo restores,
+ * so nothing changes; {@link mergeBase} notices a row built on the merge.
+ */
+export function noteMergedPublish(
+	store: GuestLayerStore,
+	state: GuestLayerState,
+	plan: PublishPlan,
+): void {
+	if (!plan.capture || state.applying) return;
+	advanceBase(store, state, {
+		manifest: storePublishManifest(store, plan.capture),
+		generation: plan.generation,
+		seen: plan.capture.seen ?? {},
+		taken: plan.taken.map((layer) => ({ ...layer, unapplied: true })),
+	});
+}
+
 /**
  * Decide what to publish after a local capture. When the row still names
  * `base`, the capture is published as is. When the row moved on, the capture
- * is merged three ways with the row's manifest, which must be in the store;
+ * is merged three ways with the row's manifest (see {@link mergeBase} for the
+ * third), which must be in the store;
  * the caller fetches it first. Publishing nothing is the answer when the
  * result equals the row.
  *
@@ -372,16 +758,18 @@ function mergeWithRow(base: LayerManifest | null, local: LayerManifest, row: Lay
  */
 export function planPublish(options: {
 	store: GuestLayerStore;
+	/** This host; stamps what it publishes. */
+	siteId: string;
 	state: GuestLayerState;
 	local: LayerManifest;
 	row: GuestLayerRowRef | null;
 }): PublishPlan {
-	const { store, state, row } = options;
+	const { store, state, row, siteId } = options;
 	const remote = row ? loadManifest(store, row.manifest) : null;
 	// Capture/intent reconciliation is also a composition of layers. Fail
 	// closed before storing or publishing even on the no-merge fast path.
 	refuseUnsafeLinks(normalizeManifest(options.local), remote);
-	const local = parseManifest(serializeManifest(options.local));
+	const { seen: _, ...local } = parseManifest(serializeManifest(options.local));
 	if (row && !remote && (row.manifest !== state.base || state.applying)) {
 		if (store.has(row.manifest)) {
 			throw new Error(
@@ -391,6 +779,23 @@ export function planPublish(options: {
 		throw new Error(`guest layer manifest ${row.manifest} of the row is not in the store yet`);
 	}
 	const generation = Math.max(row?.generation ?? 0, state.baseGeneration) + 1;
+	const baseManifest = loadManifest(store, state.base);
+	const held = joinSeen(
+		siteId,
+		state.seen,
+		state.base
+			? seenOf({ manifest: state.base, generation: state.baseGeneration }, baseManifest)
+			: {},
+	);
+	const seen = joinSeen(siteId, held, row ? seenOf(row, remote) : {});
+	// Later than every publish of this host that it or the row knows of. A host
+	// restored from an older state or backup takes its stamp from the row, and so
+	// also claims its publishes in between, which it no longer has.
+	const last = ownStamps(siteId, loadManifest(store, state.published)?.seen ?? {});
+	const stamps = joinSeen(siteId, seen, last);
+	const key = stampKey(siteId, stamps);
+	const stamp = { [key]: Math.max(Date.now(), (stamps[key] ?? 0) + 1) };
+	const published = { ...seen, ...stamp };
 	if (!row) {
 		const held = [state.base, state.published].map((h) => loadManifest(store, h));
 		if (held.some((m) => m !== null && sameLayer(m, local))) {
@@ -399,53 +804,84 @@ export function planPublish(options: {
 				manifestHash: null,
 				generation: state.baseGeneration,
 				conflicts: [],
+				unsure: [],
 				merged: false,
+				seen,
+				taken: [],
 			};
 		}
 	}
 	if (!row || row.manifest === state.base) {
-		const base = loadManifest(store, state.base);
-		if (row && base && sameLayer(base, local)) {
+		if (row && baseManifest && sameLayer(baseManifest, local)) {
 			return {
 				manifest: null,
 				manifestHash: null,
 				generation: row.generation,
 				conflicts: [],
+				unsure: [],
 				merged: false,
+				seen,
+				taken: [],
 			};
 		}
+		const manifest = { ...local, seen: published };
 		return {
-			manifest: local,
-			manifestHash: storePublishManifest(store, local),
+			manifest,
+			manifestHash: storePublishManifest(store, manifest),
 			generation,
 			conflicts: [],
+			unsure: [],
 			merged: false,
+			seen: published,
+			taken: [],
 		};
 	}
-	const result = mergeWithRow(loadManifest(store, state.base), local, remote as LayerManifest);
-	if (sameLayer(result.manifest, remote as LayerManifest)) {
+	const shared = remote as LayerManifest;
+	const from = mergeBase(siteId, store, state, row, shared, held);
+	const result = mergeWithRow(from.base, local, shared);
+	const unsure = unsurePaths(from, local, shared, result.manifest);
+	const taken = [
+		{ manifest: row.manifest, generation: row.generation },
+		...storeCommonMerge(
+			store,
+			from.base,
+			{ layer: baseManifest, seen: held, generation: state.baseGeneration },
+			{ layer: shared, generation: row.generation },
+			seen,
+		),
+	];
+	if (sameLayer(result.manifest, shared)) {
 		return {
 			manifest: null,
 			manifestHash: null,
 			generation: row.generation,
 			conflicts: result.conflicts,
+			unsure,
 			merged: true,
+			seen,
+			taken,
 		};
 	}
+	const manifest = { ...result.manifest, seen: published };
 	return {
-		manifest: result.manifest,
-		manifestHash: storePublishManifest(store, result.manifest),
+		manifest,
+		manifestHash: storePublishManifest(store, manifest),
 		generation,
 		conflicts: result.conflicts,
+		unsure,
 		merged: true,
+		seen: published,
+		taken,
+		capture: { ...local, seen: { ...held, ...stamp } },
 	};
 }
 
 /**
  * Delete objects no recorded manifest needs. Kept: the manifests `base`,
  * `published` and every `pending` entry (and `extra`, e.g. the row's manifest
- * and one being captured), every object they name, and partial downloads of
- * those objects. A pending manifest not yet in the store keeps every partial
+ * and one being captured), every object they name, partial downloads of those
+ * objects, and of each ancestor not evicted the manifest alone. A pending
+ * manifest not yet in the store keeps every partial
  * download, since its object list is unknown. Returns bytes freed. Runs only
  * when it can take the store exclusively (no capture, apply or fetch holds
  * it); otherwise it skips and returns 0, and the next collection catches up.
@@ -467,7 +903,9 @@ function collectUnlocked(
 	states: readonly GuestLayerState[],
 	extra: readonly (string | null | undefined)[],
 ): number {
-	const keep = new Set<string>();
+	const keep = new Set(
+		states.flatMap((s) => s.ancestors.filter((a) => !a.evicted).map((a) => a.manifest)),
+	);
 	const parts = new Set<string>();
 	let keepAllParts = false;
 	const roots = [...states.flatMap((s) => [s.base, s.published, ...s.pending]), ...extra].filter(

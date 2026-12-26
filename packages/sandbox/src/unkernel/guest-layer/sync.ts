@@ -40,9 +40,11 @@ import type {
 	GuestLayerStateFileOps,
 } from "./state";
 import {
+	advanceBase,
 	collectGuestLayerGarbage,
 	diskChanged,
 	loadManifest,
+	noteMergedPublish,
 	planPublish,
 	readGuestLayerState,
 	resolveApplyIntent,
@@ -232,6 +234,13 @@ export class GuestLayerSync {
 	private warn(text: string): void {
 		this.warnings.push(text);
 		this.options.onWarning?.(text);
+	}
+
+	private warnUnsure(distro: string, paths: readonly string[]): void {
+		if (paths.length === 0) return;
+		this.warn(
+			`bms_bash: Bound could not tell whether ${paths.length} path(s) of the shared guest root layer of ${distro} were deleted on one host or added on another, so they were kept; delete again any that should be gone: ${describePaths(paths)}`,
+		);
 	}
 
 	private paths(distro: string): GuestLayerPaths {
@@ -490,7 +499,7 @@ export class GuestLayerSync {
 	}
 
 	private async apply(vm: GuestLayerVm, row: GuestLayerRow): Promise<void> {
-		const { store } = this.options;
+		const { store, siteId } = this.options;
 		const state = { ...this.state(vm.distro) };
 		try {
 			const previous = loadManifest(store, state.published ?? state.base);
@@ -512,9 +521,12 @@ export class GuestLayerSync {
 						manifestHash: null,
 						generation: row.generation,
 						conflicts: [],
+						unsure: [],
 						merged: true,
+						seen: {},
+						taken: [],
 					}
-				: planPublish({ store, state, local: local.manifest, row });
+				: planPublish({ store, siteId, state, local: local.manifest, row });
 			const target = state.held
 				? rowOverLocal(local.manifest, rowManifest)
 				: (plan.manifest ?? rowManifest);
@@ -522,11 +534,17 @@ export class GuestLayerSync {
 			const targetHash = plan.manifestHash ?? row.manifest;
 			const applied = await this.applyWithIntent(vm, state, captured.manifest, target);
 			this.retry.delete(vm.distro);
+			// Before the save, which can fail: the next merge no longer finds these.
+			this.warnUnsure(vm.distro, plan.unsure);
 			const wasHeld = state.held === true;
 			state.held = false;
 			state.applying = null;
-			state.base = targetHash;
-			state.baseGeneration = plan.generation;
+			advanceBase(store, state, {
+				manifest: targetHash,
+				generation: plan.generation,
+				seen: plan.seen,
+				taken: plan.taken,
+			});
 			state.pending = state.pending.filter((h) => h !== row.manifest);
 			if (plan.manifestHash && plan.manifest) {
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
@@ -613,7 +631,7 @@ export class GuestLayerSync {
 	}
 
 	private async capture(vm: GuestLayerVm): Promise<void> {
-		const { store } = this.options;
+		const { store, siteId } = this.options;
 		const state = { ...this.state(vm.distro) };
 		const stamp = diskStamp(vm.dataDiskPath);
 		if (stamp && !diskChanged(state, stamp)) {
@@ -644,17 +662,23 @@ export class GuestLayerSync {
 				return;
 			}
 			state.held = false;
-			const plan = planPublish({ store, state, local: local.manifest, row });
+			const plan = planPublish({ store, siteId, state, local: local.manifest, row });
 			if (plan.manifest && plan.manifestHash) {
+				// A merge holds remote changes the disk lacks, so it is not the base
+				// until the next command applies it.
+				if (plan.merged) noteMergedPublish(store, state, plan);
+				else {
+					advanceBase(store, state, {
+						manifest: plan.manifestHash,
+						generation: plan.generation,
+						seen: plan.seen,
+						taken: plan.taken,
+					});
+				}
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
 				state.published = plan.manifestHash;
-				// A merge holds remote changes the disk lacks: base stays, so the next
-				// command applies the merged layer.
-				if (!plan.merged) {
-					state.base = plan.manifestHash;
-					state.baseGeneration = plan.generation;
-				}
 			}
+			this.warnUnsure(vm.distro, plan.unsure);
 			if (plan.conflicts.length > 0) {
 				this.warn(
 					`bms_bash: guest layer merge conflicts at ${plan.conflicts.length} path(s) (content winners, restored directories or dropped descendants): ${describePaths(plan.conflicts)}`,

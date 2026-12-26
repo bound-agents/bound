@@ -14,8 +14,11 @@ import {
 	serializeManifest,
 } from "../unkernel/guest-layer/manifest";
 import {
+	advanceBase,
 	emptyGuestLayerState,
 	type GuestLayerRowRef,
+	type GuestLayerState,
+	noteMergedPublish,
 	planPublish,
 } from "../unkernel/guest-layer/state";
 import { GuestLayerStore } from "../unkernel/guest-layer/store";
@@ -185,11 +188,17 @@ const same347 = (a: LayerManifest, b: LayerManifest) =>
 class Cluster {
 	row: GuestLayerRowRef | null = null;
 	store = newStore();
-	hosts: { guest: Guest; base: string | null; generation: number; old: boolean }[];
+	hosts: { guest: Guest; state: GuestLayerState; old: boolean }[];
 	publishes = 0;
+	/** Paths a merge reported as possibly deleted. */
+	reported = new Set<string>();
 
 	constructor(old: boolean[]) {
-		this.hosts = old.map((o) => ({ guest: new Guest(), base: null, generation: 0, old: o }));
+		this.hosts = old.map((o) => ({
+			guest: new Guest(),
+			state: emptyGuestLayerState("alpine"),
+			old: o,
+		}));
 	}
 
 	load(hash: string | null): LayerManifest | null {
@@ -200,15 +209,11 @@ class Cluster {
 		const h = this.hosts[i] as Cluster["hosts"][number];
 		const local = h.guest.capture();
 		if (!h.old) {
-			const state = {
-				...emptyGuestLayerState("alpine"),
-				base: h.base,
-				baseGeneration: h.generation,
-			};
-			return { local, ...planPublish({ store: this.store, state, local, row: this.row }) };
+			const { store, row } = this;
+			return { local, ...planPublish({ siteId: `h${i}`, store, state: h.state, local, row }) };
 		}
-		const base = this.load(h.base);
-		const merged = !!this.row && this.row.manifest !== h.base;
+		const base = this.load(h.state.base);
+		const merged = !!this.row && this.row.manifest !== h.state.base;
 		const row = this.load(this.row?.manifest ?? null);
 		const manifest = merged && row ? merge347(base, local, row) : local;
 		const same = row ? same347(manifest, row) : false;
@@ -217,7 +222,10 @@ class Cluster {
 			merged,
 			manifest: same ? null : manifest,
 			manifestHash: same ? null : this.store.putBytes(serializeManifest(manifest)),
-			generation: Math.max(this.row?.generation ?? 0, h.generation) + (same ? 0 : 1),
+			generation: Math.max(this.row?.generation ?? 0, h.state.baseGeneration) + (same ? 0 : 1),
+			unsure: [],
+			taken: [],
+			seen: {},
 		};
 	}
 
@@ -233,22 +241,27 @@ class Cluster {
 	stop(i: number): void {
 		const h = this.hosts[i] as Cluster["hosts"][number];
 		const plan = this.plan(i);
+		for (const path of plan.unsure) this.reported.add(path);
 		this.publish(plan);
 		if (plan.manifestHash && !plan.merged) {
-			h.base = plan.manifestHash;
-			h.generation = plan.generation;
+			advanceBase(this.store, h.state, { ...plan, manifest: plan.manifestHash });
+			h.state.published = plan.manifestHash;
+		} else if (plan.manifestHash && !h.old) {
+			noteMergedPublish(this.store, h.state, plan);
+			h.state.published = plan.manifestHash;
 		}
 	}
 
 	/** GuestLayerSync.beforeCommand. */
 	start(i: number): void {
 		const h = this.hosts[i] as Cluster["hosts"][number];
-		if (!this.row || this.row.manifest === h.base) return;
+		if (!this.row || this.row.manifest === h.state.base) return;
 		const row = this.row;
 		const plan = this.plan(i);
+		for (const path of plan.unsure) this.reported.add(path);
 		h.guest.apply(plan.local, plan.manifest ?? (this.load(row.manifest) as LayerManifest), h.old);
-		h.base = plan.manifestHash ?? row.manifest;
-		h.generation = plan.generation;
+		advanceBase(this.store, h.state, { ...plan, manifest: plan.manifestHash ?? row.manifest });
+		h.state.published = plan.manifestHash ?? h.state.published;
 		this.publish(plan);
 	}
 
@@ -333,6 +346,182 @@ for (const [name, old] of [
 				}
 		});
 	});
+
+/**
+ * Hosts that each see their own row until another host's reaches them, under
+ * last-writer-wins, so publishes really lose (#924). `known` follows which
+ * writes and deletions each guest and each published layer has taken in.
+ */
+class Race extends Cluster {
+	views: ({ row: GuestLayerRowRef; at: number } | null)[];
+	known: Set<number>[];
+	layers = new Map<string, Set<number>>();
+	events: { path: string; removal: boolean; known: Set<number> }[] = [];
+	lost = 0;
+	private clock = 0;
+
+	constructor(n: number) {
+		super(Array(n).fill(false));
+		this.views = Array(n).fill(null);
+		this.known = Array.from({ length: n }, () => new Set<number>());
+	}
+
+	private view(i: number, step: () => void, applies: boolean): void {
+		const seen = this.layers.get(this.views[i]?.row.manifest ?? "") ?? [];
+		this.row = this.views[i]?.row ?? null;
+		const before = this.publishes;
+		step();
+		const after = new Set([...(this.known[i] ?? []), ...seen]);
+		if (applies) this.known[i] = after;
+		if (this.publishes === before || !this.row) return;
+		this.views[i] = { row: this.row, at: ++this.clock };
+		this.layers.set(this.row.manifest, after);
+	}
+	override stop(i: number): void {
+		this.view(i, () => super.stop(i), false);
+	}
+	override start(i: number): void {
+		this.view(i, () => super.start(i), true);
+	}
+
+	private note(i: number, path: string, removal: boolean): void {
+		this.known[i]?.add(this.events.length);
+		this.events.push({ path, removal, known: new Set(this.known[i]) });
+	}
+	write(i: number, path: string, hash: string): void {
+		this.guest(i).write(path, hash, ++this.clock);
+		this.note(i, path, false);
+	}
+	remove(i: number, path: string): void {
+		if (this.guest(i).typeAt(path) === null) return;
+		this.guest(i).remove(path);
+		this.note(i, path, true);
+	}
+	/** `j`'s row reaches `i`, but not the other way round. */
+	hear(i: number, j: number): void {
+		const own = this.views[j] ?? null;
+		this.meet(i, j);
+		this.views[j] = own;
+	}
+	/** The later of two rows reaches both hosts; the other is lost if it was not built on. */
+	meet(i: number, j: number): void {
+		const [a, b] = [this.views[i] ?? null, this.views[j] ?? null];
+		if (a === b) return;
+		const [won, gone] = (a?.at ?? 0) > (b?.at ?? 0) ? [a, b] : [b, a];
+		if (won && gone) {
+			const [w, g] = [won, gone].map((v) => this.load(v.row.manifest)?.seen ?? {});
+			if (Object.entries(g ?? {}).some(([key, n]) => (w?.[key] ?? -1) < n)) this.lost++;
+		}
+		this.views[i] = this.views[j] = won;
+	}
+	/** A stop that publishes but keeps the state from before it. */
+	unsaved(i: number): void {
+		const host = this.hosts[i] as Cluster["hosts"][number];
+		const state = structuredClone(host.state);
+		this.stop(i);
+		host.state = state;
+	}
+	/** Paths some guest wrote, or (`removal`) deleted, knowing every opposite change of them. */
+	settled(removal: boolean): string[] {
+		return this.events
+			.filter(
+				(e) =>
+					e.removal === removal &&
+					this.events.every(
+						(o, id) => o.path !== e.path || o.removal === removal || e.known.has(id),
+					),
+			)
+			.map((e) => e.path);
+	}
+	finish(): void {
+		const n = this.hosts.length;
+		for (let round = 0; round < 12; round++) {
+			const before = this.publishes;
+			for (let i = 0; i < n; i++) {
+				this.start(i);
+				this.stop(i);
+				for (let j = 0; j < n; j++) this.meet(i, j);
+			}
+			const rows = new Set(this.views.map((v) => v?.row.manifest ?? null));
+			const applied = this.hosts.every((h) => rows.has(h.state.base));
+			if (this.publishes === before && rows.size === 1 && applied) return;
+		}
+		throw new Error("the hosts keep publishing");
+	}
+}
+
+describe("publishes that lose to another host's (#924)", () => {
+	for (const n of [2, 3])
+		it(`${n} hosts settle alike, and no change made knowingly is silently undone`, () => {
+			let lost = 0;
+			let evicted = 0;
+			let undoable = 0;
+			const op = fc.record({
+				host: fc.nat(n - 1),
+				other: fc.nat(n - 1),
+				kind: fc.oneof(
+					{ weight: 2, arbitrary: fc.constant("write") },
+					{ weight: 2, arbitrary: fc.constant("remove") },
+					{ weight: 2, arbitrary: fc.constant("stop") },
+					{ weight: 1, arbitrary: fc.constant("start") },
+					{ weight: 1, arbitrary: fc.constant("meet") },
+					{ weight: 1, arbitrary: fc.constant("hear") },
+					// Take in the other host's publish while holding a change not yet shared.
+					{ weight: 2, arbitrary: fc.constant("merge") },
+					{ weight: 1, arbitrary: fc.constant("burst") },
+					// The publish goes out, then the host crashes or fails to save its state.
+					{ weight: 1, arbitrary: fc.constant("unsaved") },
+				),
+				path: fc.constantFrom("p/a", "p/b", "p/c", "q"),
+				hash: fc.constantFrom("c".repeat(64), "d".repeat(64)),
+			});
+			fc.assert(
+				fc.property(fc.array(op, { minLength: 6, maxLength: 30 }), (ops) => {
+					const c = new Race(n);
+					let unique = 0;
+					for (const path of ["p/a", "p/b"]) c.write(0, path, "c".repeat(64));
+					c.stop(0);
+					for (let i = 1; i < n; i++) {
+						c.hear(i, 0);
+						c.start(i);
+					}
+					for (const { host, other, kind, path, hash } of ops) {
+						if (kind === "write") c.write(host, path, hash);
+						else if (kind === "remove") c.remove(host, path);
+						else if (kind === "stop") c.stop(host);
+						else if (kind === "start") c.start(host);
+						else if (kind === "meet") c.meet(host, other);
+						else if (kind === "hear") c.hear(host, other);
+						else if (kind === "unsaved") c.unsaved(host);
+						else if (kind === "merge") {
+							c.stop(other);
+							c.write(host, `u/${unique++}`, hash);
+							c.hear(host, other);
+							c.start(host);
+						} else
+							for (let i = 0; i < 9; i++) {
+								c.write(host, `u/${unique++}`, hash);
+								c.stop(host);
+							}
+					}
+					for (let i = 0; i < n; i++) c.stop(i);
+					c.finish();
+					lost += c.lost;
+					if (c.hosts.some((h) => h.state.ancestors.some((a) => a.evicted))) evicted++;
+					const views = c.hosts.map((h) => h.guest.list());
+					for (const view of views) expect(view).toEqual(views[0] as string[]);
+					expect(views[0]).toEqual(expect.arrayContaining(c.settled(false)));
+					const gone = c.settled(true).filter((path) => !c.reported.has(path));
+					undoable += gone.length;
+					expect(gone.filter((path) => views[0]?.includes(path))).toEqual([]);
+				}),
+				{ numRuns: 300, seed: 924, includeErrorInReport: true },
+			);
+			expect(lost).toBeGreaterThan(150);
+			expect(evicted).toBeGreaterThan(30);
+			expect(undoable).toBeGreaterThan(150);
+		}, 60_000);
+});
 
 describe("repeated capture, merge and apply with generated changes", () => {
 	it("settles on one view with nothing left to publish, on two or three current hosts", () => {
@@ -421,5 +610,5 @@ describe("repeated capture, merge and apply with generated changes", () => {
 			}),
 			{ numRuns: 300, seed: 910, includeErrorInReport: true },
 		);
-	});
+	}, 30_000);
 });

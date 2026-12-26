@@ -18,6 +18,7 @@ import {
 	GUEST_LAYER_FORMAT_VERSION,
 	type LayerEntry,
 	type LayerManifest,
+	parseManifest,
 	serializeManifest,
 } from "../unkernel/guest-layer/manifest";
 import {
@@ -184,15 +185,17 @@ describe("guest layer host state", () => {
 		const state = { ...emptyGuestLayerState("alpine"), base: baseHash, baseGeneration: 3 };
 		const local = layer([...base.entries, file(s, "usr/bin/b", "b")]);
 		const plan = planPublish({
+			siteId: "local",
 			store: s,
 			state,
 			local,
 			row: { manifest: baseHash, generation: 3 },
 		});
 		expect(plan).toMatchObject({ merged: false, generation: 4, conflicts: [] });
-		expect(plan.manifest).toEqual(local);
+		expect(plan.manifest).toEqual({ ...local, seen: expect.any(Object) });
 		// Nothing changed since base: nothing to publish.
 		const none = planPublish({
+			siteId: "local",
 			store: s,
 			state,
 			local: base,
@@ -201,6 +204,7 @@ describe("guest layer host state", () => {
 		expect(none.manifest).toBeNull();
 		// No row yet: the first publish.
 		const first = planPublish({
+			siteId: "local",
 			store: s,
 			state: emptyGuestLayerState("alpine"),
 			local,
@@ -217,16 +221,55 @@ describe("guest layer host state", () => {
 		const state = { ...emptyGuestLayerState("alpine"), base: baseHash, baseGeneration: 3 };
 		// Only the directory's mtime differs (an undo rewrote it): not a change.
 		const touched = layer([{ ...dir, mtime: 900 } as LayerEntry, ...base.entries.slice(1)]);
-		expect(planPublish({ store: s, state, local: touched, row: null }).manifest).toBeNull();
+		expect(
+			planPublish({ siteId: "local", store: s, state, local: touched, row: null }).manifest,
+		).toBeNull();
 		// Equal to this host's last publish (base moved on to an unpublished merge): nothing either.
 		const mine = layer([...base.entries, file(s, "opt/mine", "mine")]);
 		const other = layer([file(s, "opt/other", "other")]);
 		const both = { ...state, base: stored(s, other), published: stored(s, mine) };
-		expect(planPublish({ store: s, state: both, local: mine, row: null }).manifest).toBeNull();
+		expect(
+			planPublish({ siteId: "local", store: s, state: both, local: mine, row: null }).manifest,
+		).toBeNull();
 		// A genuine change publishes the whole local layer, above the retired generation.
-		const plan = planPublish({ store: s, state, local: mine, row: null });
-		expect(plan.manifest).toEqual(mine);
+		const plan = planPublish({ siteId: "local", store: s, state, local: mine, row: null });
+		expect(plan.manifest).toEqual({ ...mine, seen: expect.any(Object) });
 		expect(plan.generation).toBe(4);
+	});
+
+	it("bounds what a layer has seen without losing this host's own stamp (#924)", () => {
+		const s = store();
+		const max = 2 ** 52;
+		const local = layer([file(s, "usr/bin/a", "a")]);
+		const publish = (seen: Record<string, number>, rowSeen: Record<string, number>) => {
+			const remote = { ...layer([file(s, "usr/bin/b", "b")]), seen: rowSeen };
+			const state = { ...emptyGuestLayerState("alpine"), seen };
+			const row = { manifest: stored(s, remote), generation: 1 };
+			const plan = planPublish({ siteId: "me", store: s, state, local, row });
+			return parseManifest(s.readText(plan.manifestHash as string)).seen;
+		};
+		// A stamp at or past the limit voids nothing, and later publishes stay distinct.
+		const first = publish({}, { me: max - 1, other: 5 });
+		expect(first).toEqual({ me: max, other: 5 });
+		const second = publish(first ?? {}, { me: max + 8, other: 6 });
+		expect(second).toEqual({ me: max, "me+": expect.any(Number), other: 6 });
+		const third = publish(second ?? {}, { other: 7 });
+		expect(third?.["me+"]).toBeGreaterThan(second?.["me+"] as number);
+		// Two full sets of hosts still make a readable one.
+		const hosts = (p: string) =>
+			Object.fromEntries(Array.from({ length: 900 }, (_, i) => [`${p}${i}`, max - i]));
+		const joined = publish({ ...hosts("x"), me: 3 }, hosts("y"));
+		expect(Object.keys(joined ?? {})).toHaveLength(1000);
+		expect(joined?.me).toBeGreaterThan(3);
+		// A peer that used up every key this host could take next voids nothing either.
+		const used = Object.fromEntries(
+			Array.from({ length: 127 }, (_, i) => [`me${"+".repeat(i)}`, max]),
+		);
+		const after = publish({ other: 5 }, used);
+		expect(after?.other).toBe(5);
+		const next = publish(after ?? {}, used);
+		expect(next?.other).toBe(5);
+		expect(next).not.toEqual(after);
 	});
 
 	it("merges concurrent changes from two hosts three ways and converges", () => {
@@ -245,6 +288,7 @@ describe("guest layer host state", () => {
 		const remote = layer([file(s, "etc/app.conf", "from-b", 200), file(s, "usr/bin/b", "b")]);
 		const remoteHash = stored(s, remote);
 		const plan = planPublish({
+			siteId: "local",
 			store: s,
 			state,
 			local,
@@ -263,6 +307,7 @@ describe("guest layer host state", () => {
 		const mergedHash = stored(s, merged);
 		const stateB = { ...emptyGuestLayerState("alpine"), base: remoteHash, baseGeneration: 6 };
 		const again = planPublish({
+			siteId: "local",
 			store: s,
 			state: stateB,
 			local: remote,
@@ -273,7 +318,13 @@ describe("guest layer host state", () => {
 
 		// The row's manifest must be fetched before a merge.
 		expect(() =>
-			planPublish({ store: s, state, local, row: { manifest: "c".repeat(64), generation: 9 } }),
+			planPublish({
+				siteId: "local",
+				store: s,
+				state,
+				local,
+				row: { manifest: "c".repeat(64), generation: 9 },
+			}),
 		).toThrow("not in the store");
 	});
 
@@ -293,6 +344,7 @@ describe("guest layer host state", () => {
 		// The new disk has an empty upper layer for every distro.
 		const afterReset = (distro: string) =>
 			planPublish({
+				siteId: "local",
 				store: s,
 				state: readGuestLayerState(s, distro),
 				local: { ...layer([]), distro },

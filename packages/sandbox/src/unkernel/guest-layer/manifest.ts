@@ -57,6 +57,12 @@ interface LayerWhiteoutEntry extends EntryBase {
 
 export type LayerEntry = LayerFileEntry | LayerDirEntry | LayerSymlinkEntry | LayerWhiteoutEntry;
 
+/**
+ * Which publishes a layer took in (#924): per host its latest publish stamp,
+ * and `<manifest sha256>: generation` for a layer whose manifest has no `seen`.
+ */
+export type LayerSeen = Readonly<Record<string, number>>;
+
 export interface LayerManifest {
 	v: typeof GUEST_LAYER_FORMAT_VERSION;
 	/** `/usr/lib/kw-distro` of the image (e.g. `alpine`). */
@@ -66,6 +72,11 @@ export interface LayerManifest {
 	/** `/usr/lib/kw-image` of the image the layer was captured over. */
 	image: string;
 	entries: LayerEntry[];
+	/**
+	 * Absent in captures and in layers published by v0.0.350 or earlier, whose
+	 * parser ignores it. The replicated row cannot carry it: its schema is strict.
+	 */
+	seen?: LayerSeen;
 }
 
 /**
@@ -241,7 +252,30 @@ export function serializeManifest(manifest: LayerManifest): string {
 		arch: manifest.arch,
 		image: manifest.image,
 		entries,
+		...(manifest.seen ? { seen: sortedSeen(manifest.seen) } : {}),
 	});
+}
+
+function sortedSeen(seen: LayerSeen): LayerSeen {
+	return Object.fromEntries(Object.entries(seen).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+const MAX_SEEN_KEYS = 1024;
+/** Highest stamp; far above any clock in milliseconds. */
+export const MAX_SEEN_VALUE = 2 ** 52;
+
+/**
+ * A valid {@link LayerSeen}, or undefined: a malformed one counts as absent. A
+ * larger stamp is lowered to the limit, so one host's cannot void all others.
+ */
+export function parseSeen(value: unknown): LayerSeen | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const entries = Object.entries(value);
+	if (entries.length > MAX_SEEN_KEYS) return undefined;
+	for (const [key, n] of entries) {
+		if (key === "" || key.length > 128 || !isInt(n)) return undefined;
+	}
+	return Object.fromEntries(entries.map(([key, n]) => [key, Math.min(n, MAX_SEEN_VALUE)]));
 }
 
 /**
@@ -358,12 +392,14 @@ export function parseManifest(text: string): LayerManifest {
 		}
 		throw new Error(`layer manifest entry ${path} is malformed`);
 	}
+	const seen = parseSeen(raw.seen);
 	const manifest = normalizeManifest({
 		v: GUEST_LAYER_FORMAT_VERSION,
 		distro,
 		arch: raw.arch,
 		image: raw.image,
 		entries,
+		...(seen ? { seen } : {}),
 	});
 	const unsafe = manifestStructureError(manifest);
 	if (unsafe) throw new Error(`refusing layer manifest: ${unsafe}`);
@@ -761,7 +797,9 @@ export function mergeManifests(
 	}
 	// Image is descriptive, not a version ordering. Choose a stable header too.
 	const header = local.image > remote.image ? local : remote;
-	const merged = normalizeManifest({ ...header, entries: [...out.values()] });
+	// The caller records what a published merge has seen.
+	const { seen: _, ...layer } = header;
+	const merged = normalizeManifest({ ...layer, entries: [...out.values()] });
 	const whiteouts = exposedWhiteouts(merged, l, r);
 	for (const e of whiteouts) conflicts.delete(e.path);
 	const safe = normalizeManifest({ ...merged, entries: [...merged.entries, ...whiteouts] });

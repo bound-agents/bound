@@ -307,6 +307,15 @@ only one side keeps that change. A path both sides changed differently keeps the
 a content-based ordering breaks equal-time ties the same way on every host. The next `bms_bash`
 command lists the conflicting paths on stderr.
 
+When two hosts share changes at the same moment, one copy replaces the other. The host whose copy
+was replaced keeps its own installs and deletions, and shares both sets after its next `bms_bash`
+command. If Bound cannot tell whether an added file was deleted on one host or is new on the other,
+it keeps the file and lists it on stderr, so a file deleted on one host can come back. This can also
+happen after an update of the guest was interrupted, or when Bound stopped just after sharing. Delete
+the file again if it should be gone. Deleting a file that came with the distro image still carries
+over. This protection needs every host on a version later than v0.0.350, and does not fully cover a
+host restored from a backup.
+
 Adding or changing a file while another host deletes a directory above it keeps the file and
 restores its directory, for directories of the distro image and added ones alike. The command
 reports the restored directory. Unchanged added files deleted with that directory stay deleted. If
