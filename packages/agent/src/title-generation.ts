@@ -139,6 +139,14 @@ ${firstAssistantMessage ? `Assistant: ${firstAssistantMessage.content}` : ""}`;
 			title = fallbackTitleFromContent(firstUserMessage.content);
 		}
 
+		// Drop a title whose input was redacted while it was being written (#909)
+		const unchanged = (role: string, input: { content: string } | null) =>
+			input === null ||
+			findFirstMessageContentByThreadAndRole(db, threadId, role)?.content === input.content;
+		if (!unchanged("user", firstUserMessage) || !unchanged("assistant", firstAssistantMessage)) {
+			return { ok: false, error: new Error("Title input changed while the title was generated") };
+		}
+
 		// Store the generated title
 		storeTitle(title);
 

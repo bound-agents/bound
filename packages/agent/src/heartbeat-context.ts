@@ -8,6 +8,7 @@ import {
 	cleanupStaleFiles,
 } from "./cleanup-stale-files";
 import { buildDetectorSection } from "./heartbeat-detectors";
+import { clearStaleSummaries } from "./redaction";
 import { logSlowStep } from "./slow-step";
 import { describeListedThreadAgent, threadReader, toOneLine } from "./thread-identity";
 import {
@@ -87,6 +88,13 @@ export function buildHeartbeatContext(
 		);
 		if (threadsPruned > 0) {
 			options.logger?.info(`[heartbeat] Pruned ${threadsPruned} stale empty threads`);
+		}
+
+		// Cleanup: clear summaries a host that had not seen a redaction wrote
+		// back (#909). Readers already ignore them; this removes the stored text.
+		const { cleared } = timed("clear-stale-summaries", () => clearStaleSummaries(db, siteId));
+		if (cleared > 0) {
+			options.logger?.info(`[heartbeat] Cleared ${cleared} summaries of redacted messages`);
 		}
 	}
 

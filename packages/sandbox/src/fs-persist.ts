@@ -4,6 +4,7 @@ import {
 	findFileByPath,
 	findFileByPathActive,
 	insertRow,
+	isRedactedFilePath,
 	softDelete,
 	updateRow,
 } from "@bound/core";
@@ -13,6 +14,7 @@ import {
 	diffWorkspaceAsync,
 	type FileChange,
 	isCapturePath,
+	removeRedactedFiles,
 	snapshotWorkspace,
 	writeFileRow,
 } from "./cluster-fs";
@@ -89,6 +91,8 @@ interface Outcome {
 	abandoned: Set<string>;
 	/** Paths left alone because another user owns the stored row (#865). */
 	refused: Set<string>;
+	/** Paths whose stored content was redacted: never stored again, and removed from memory (#909). */
+	redacted: Set<string>;
 }
 
 const emptyOutcome = (): Outcome => ({
@@ -99,6 +103,7 @@ const emptyOutcome = (): Outcome => ({
 	vanished: new Set(),
 	abandoned: new Set(),
 	refused: new Set(),
+	redacted: new Set(),
 });
 
 interface SavePolicy {
@@ -165,6 +170,10 @@ function commitChanges(input: {
 					).toISOString(),
 				});
 				pendingEvents.push({ path: change.path, operation: change.operation });
+				continue;
+			}
+			if (!active && change.operation !== "deleted" && isRedactedFilePath(db, change.path)) {
+				outcome.redacted.add(change.path);
 				continue;
 			}
 			// Uploads use opaque row IDs. A deterministic workspace ID may already
@@ -365,7 +374,7 @@ export async function persistWorkspaceChanges(
 	fs?: IFileSystem,
 ): Promise<Result<PersistResult, PersistError>> {
 	const changes = await diffWorkspaceAsync(preSnapshot, postSnapshot, fs);
-	return commitChanges({
+	const { result, outcome } = commitChanges({
 		db,
 		siteId,
 		preSnapshot,
@@ -376,10 +385,12 @@ export async function persistWorkspaceChanges(
 		policy: {
 			isRetry: () => false,
 			createdBy: () => options?.createdBy,
-			waitsFor: (path, { storedHashes, leftOut }) =>
-				storedHashes.has(preSnapshot.get(path)) ? new Set() : leftOut,
+			waitsFor: (path, { storedHashes, leftOut, redacted }) =>
+				storedHashes.has(preSnapshot.get(path)) ? new Set() : new Set([...leftOut, ...redacted]),
 		},
-	}).result;
+	});
+	if (fs) await removeRedactedFiles(fs, db, eventBus, outcome.redacted);
+	return result;
 }
 
 function describeUnsaved(file: UnsavedFile): string {
@@ -495,9 +506,9 @@ export async function saveWorkspaceEdits(input: {
 		}
 		if (mayHaveMoved) {
 			for (const candidate of outcome.leftOut) if (differs(candidate)) waits.add(candidate);
-			// That content is about to be replaced in memory and will never be stored,
-			// so the deletion waits until this path itself is changed again.
-			if (outcome.outdated.size > 0) waits.add(path);
+			// That content is about to be replaced or removed in memory and will never be
+			// stored, so the deletion waits until this path itself is changed again.
+			if (outcome.outdated.size > 0 || outcome.redacted.size > 0) waits.add(path);
 		}
 		if (differs(path)) {
 			// An unsaved copy made earlier, perhaps where this save cannot see it.
@@ -652,6 +663,8 @@ export async function saveWorkspaceEdits(input: {
 	);
 	const later = [...(savedLater.get(writer) ?? [])];
 	const gaveWay = [...(abandoned.get(writer) ?? [])];
+
+	await removeRedactedFiles(input.fs, input.db, input.eventBus, outcome.redacted);
 
 	// Left in place, a refused edit could be stored by an ordinary save that
 	// overlaps this one. Skip a file changed again since the snapshot.

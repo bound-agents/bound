@@ -56,6 +56,7 @@ test("stable-prefix cache keeps render time, fingerprint and bytes together acro
 				const fresh = {
 					lines: composeStableVolatileSubsection(inputs),
 					inputFingerprint: hashStableVolatileInputs(inputs),
+					sources: { summaries: [], memories: [] },
 					renderedAtMs: nowMs,
 				};
 				const expected = hit?.snapshot ?? fresh;

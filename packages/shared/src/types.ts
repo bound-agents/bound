@@ -1482,6 +1482,8 @@ export interface ContextDebugInfo {
 	 * - `"model-change"` — the resolved model or its vision support changed.
 	 * - `"history-changed"` — a message the cached state already covers was
 	 *   edited, redacted or removed, or an older one arrived late.
+	 * - `"source-redacted"` — a memory or another thread's summary that the
+	 *   cached prompt repeats was redacted.
 	 *
 	 * Warm-side reasons:
 	 * - `"warm-eligible"` — warm path ran to completion within budget.
@@ -1496,6 +1498,7 @@ export interface ContextDebugInfo {
 		| "persona-change"
 		| "model-change"
 		| "history-changed"
+		| "source-redacted"
 		| "orphaned-tool-call"
 		| "purge-message"
 		| "budget-exceeded"

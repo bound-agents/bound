@@ -60,6 +60,8 @@ import type { Vc15Tunables } from "../summary-extraction";
  * the varying side (delta markers, stale-child references) are NOT here.
  */
 export interface MemoryEntryView {
+	/** Row id. Not rendered and not fingerprinted; lets a cache notice an erasure (#909). */
+	id?: string;
 	key: string;
 	value: string;
 	/**

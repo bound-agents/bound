@@ -3,6 +3,7 @@ import type { LLMMessage, ToolDefinition } from "@bound/llm";
 import type { ContextDebugInfo, ContextReductionReport, ContextSection } from "@bound/shared";
 import { compareBytewise } from "@bound/shared";
 import type { AnnotationState } from "./annotation/annotate";
+import type { PromptSources } from "./stable-prefix";
 
 /**
  * Inputs baked into a cached prompt and its message projection, other than the
@@ -39,20 +40,22 @@ const KEY_CHANGE_REASONS: Record<keyof WarmStateKey, ColdReason> = {
 };
 
 /**
- * The one rule for reusing warm state: the key is equal and no message row the
- * state was built from has changed. Returns why it is stale, or undefined when
- * it is still valid.
+ * The one rule for reusing warm state: the key is equal, no message row the
+ * state was built from has changed, and nothing its prompt repeats from elsewhere
+ * has been redacted. Returns why it is stale, or undefined when it is still valid.
  */
 export function warmStateStaleReason(
 	cached: CachedTurnState | undefined,
 	current: WarmStateKey,
 	historyUnchanged: (mark: ThreadHistoryMark) => boolean,
+	sourcesCurrent: (sources: PromptSources) => boolean,
 ): ColdReason | undefined {
 	if (!cached) return "no-stored-state";
 	for (const field of Object.keys(KEY_CHANGE_REASONS) as Array<keyof WarmStateKey>) {
 		if (cached.key[field] !== current[field]) return KEY_CHANGE_REASONS[field];
 	}
-	return historyUnchanged(cached.history) ? undefined : "history-changed";
+	if (!historyUnchanged(cached.history)) return "history-changed";
+	return sourcesCurrent(cached.promptSources) ? undefined : "source-redacted";
 }
 
 export interface CachedTurnState {
@@ -68,6 +71,12 @@ export interface CachedTurnState {
 	history: ThreadHistoryMark;
 	/** Every other input it was built from. */
 	key: WarmStateKey;
+	/**
+	 * Other threads' summaries and memories `systemPrompt` repeats (#909). Not part
+	 * of the key: they are checked for redaction, not compared with current ones. The
+	 * tail is rebuilt every turn, so its sources are not kept.
+	 */
+	promptSources: PromptSources;
 	/**
 	 * The AssemblyClock instant (epoch ms) the stored messages were annotated
 	 * with. Reused on warm hits so a delegated warm turn ships the SAME nowMs the

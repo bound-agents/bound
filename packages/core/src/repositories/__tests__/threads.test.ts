@@ -1,8 +1,9 @@
 import type Database from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { Thread } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
+import { listCrossThreadSummaries } from "../queries/cross-thread-summaries";
 import {
 	findLatestThreadColorForInterfaces,
 	findLiveThreadById,
@@ -18,6 +19,7 @@ import {
 	findThreadTitleById,
 	findThreadUserAndInterfaceById,
 	listChildThreadsByParentId,
+	readRedactionMark,
 } from "../threads";
 
 const SITE_ID = "site-test";
@@ -176,6 +178,97 @@ describe("threads repository", () => {
 
 		it("returns null for an absent id", () => {
 			expect(findThreadSummaryStateById(db, "nope")).toBeNull();
+		});
+	});
+
+	describe("summaries of messages redacted since (#909)", () => {
+		const THROUGH = "2026-01-05T00:00:00.000Z";
+		const seedMessage = (id: string, content: string, created_at = THROUGH) =>
+			db.run(
+				"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted) VALUES (?, 't', 'user', ?, ?, ?, 'h', 0)",
+				[id, content, created_at, created_at],
+			);
+		const siblings = () => listCrossThreadSummaries(db, "user-1", "reader", THROUGH);
+
+		it("hides one with no record of the redaction, and one with an unreadable record", () => {
+			seedThread(db, { id: "t", summary: "recap", summary_through: THROUGH });
+			seedMessage("m", "secret");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: "recap" });
+			expect(siblings()).toHaveLength(1);
+
+			db.run("UPDATE messages SET content = '[redacted]'");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: null });
+			expect(siblings()).toEqual([]);
+			expect(findThreadSummaryStateById(db, "t")).toMatchObject({
+				summary: null,
+				summary_through: null,
+				summary_coverage: null,
+			});
+			db.run("UPDATE threads SET summary_coverage = 'not json'");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: null });
+		});
+
+		it("keeps one written after the redaction, until another covered message is redacted", () => {
+			seedMessage("m", "[redacted]");
+			seedMessage("n", "secret");
+			seedMessage("later", "[redacted]", "2026-01-06T00:00:00.000Z");
+			seedThread(db, {
+				id: "t",
+				summary: "recap",
+				summary_through: THROUGH,
+				summary_coverage: JSON.stringify({
+					throughCreatedAt: THROUGH,
+					redactions: readRedactionMark(db, "t", THROUGH),
+				}),
+			});
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: "recap" });
+			expect(siblings()).toHaveLength(1);
+			db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'n'");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: null });
+			expect(siblings()).toEqual([]);
+		});
+
+		it("keeps one that reflects more redactions than have arrived here", () => {
+			seedMessage("m", "[redacted]");
+			seedMessage("n", "[redacted]");
+			const both = readRedactionMark(db, "t", THROUGH);
+			seedThread(db, {
+				id: "t",
+				summary: "recap",
+				summary_through: THROUGH,
+				summary_coverage: JSON.stringify({ throughCreatedAt: THROUGH, redactions: both }),
+			});
+			db.run("UPDATE messages SET content = 'not arrived' WHERE id = 'n'");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: "recap" });
+			// A summary extending that one keeps what it reflected.
+			expect(readRedactionMark(db, "t", THROUGH, both)).toBe(both);
+		});
+
+		it("records a very long list as one digest, which must match exactly", () => {
+			for (let i = 0; i < 257; i++) seedMessage(`m${i}`, "[redacted]");
+			seedMessage("n", "secret");
+			const mark = readRedactionMark(db, "t", THROUGH);
+			expect(mark?.length).toBe(33);
+			seedThread(db, {
+				id: "t",
+				summary: "recap",
+				summary_through: THROUGH,
+				summary_coverage: JSON.stringify({ throughCreatedAt: THROUGH, redactions: mark }),
+			});
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: "recap" });
+			db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'n'");
+			expect(findThreadSummaryById(db, "t")).toEqual({ summary: null });
+		});
+
+		it("checks through the partial index, not the thread's messages", () => {
+			const query = spyOn(db, "query");
+			readRedactionMark(db, "t", THROUGH);
+			const sql = String(query.mock.calls[0]?.[0]);
+			query.mockRestore();
+			const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("t", THROUGH) as Array<{
+				detail: string;
+			}>;
+			expect(plan.map((step) => step.detail).join("\n")).toContain("idx_messages_redacted");
 		});
 	});
 

@@ -20,6 +20,7 @@
 		"persona-change": "persona or agent name changed",
 		"model-change": "model changed",
 		"history-changed": "earlier message edited or added",
+		"source-redacted": "quoted memory or summary redacted",
 		"orphaned-tool-call": "unanswered tool call",
 		"purge-message": "history purged",
 		"budget-exceeded": "exceeded budget after compaction",

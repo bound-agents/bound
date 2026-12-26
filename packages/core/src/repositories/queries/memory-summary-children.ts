@@ -35,6 +35,7 @@ export interface SummaryChildRow {
 	parent: string;
 	/** edge.target_key — the child entry key. */
 	child_key: string;
+	child_id: string;
 	child_value: string;
 	child_modified_at: string;
 	/** semantic_memory.tier of the child. */
@@ -62,6 +63,7 @@ export function listSummaryChildrenForStaleness(
 					.select([
 						"e.source_key as parent",
 						"e.target_key as child_key",
+						"m.id as child_id",
 						"m.value as child_value",
 						"m.modified_at as child_modified_at",
 						"m.tier as tier",

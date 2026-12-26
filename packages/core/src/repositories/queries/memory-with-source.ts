@@ -11,6 +11,7 @@ import { chunkKeys, getAll, getAllUncached, queryBuilder } from "../../query-bui
 
 /** A `semantic_memory` row with its source resolved against tasks/threads. */
 export interface MemoryWithSourceRow {
+	id: string;
 	key: string;
 	value: string;
 	source: string | null;
@@ -61,7 +62,15 @@ export function listPinnedMemoryWithSource(db: Database): MemoryWithSourceRow[] 
 	return getAll(
 		db,
 		memoryWithSourceJoins()
-			.select(["m.key", "m.value", "m.source", "m.modified_at", "m.tier", ...MEMORY_SOURCE_COLUMNS])
+			.select([
+				"m.id",
+				"m.key",
+				"m.value",
+				"m.source",
+				"m.modified_at",
+				"m.tier",
+				...MEMORY_SOURCE_COLUMNS,
+			])
 			.where("m.deleted", "=", 0)
 			.where("m.tier", "=", "pinned")
 			.orderBy("m.key", "asc")
@@ -77,7 +86,15 @@ export function listSummaryMemoryWithSource(db: Database): MemoryWithSourceRow[]
 	return getAll(
 		db,
 		memoryWithSourceJoins()
-			.select(["m.key", "m.value", "m.source", "m.modified_at", "m.tier", ...MEMORY_SOURCE_COLUMNS])
+			.select([
+				"m.id",
+				"m.key",
+				"m.value",
+				"m.source",
+				"m.modified_at",
+				"m.tier",
+				...MEMORY_SOURCE_COLUMNS,
+			])
 			.where("m.tier", "=", "summary")
 			.where("m.deleted", "=", 0)
 			.orderBy("m.modified_at", "desc")
@@ -111,7 +128,15 @@ export function listSummaryChildrenWithSource(
 			.leftJoin("threads as th_src", (join) =>
 				join.onRef("m.source", "=", "th_src.id").on("th_src.deleted", "=", 0),
 			)
-			.select(["m.key", "m.value", "m.source", "m.modified_at", "m.tier", ...MEMORY_SOURCE_COLUMNS])
+			.select([
+				"m.id",
+				"m.key",
+				"m.value",
+				"m.source",
+				"m.modified_at",
+				"m.tier",
+				...MEMORY_SOURCE_COLUMNS,
+			])
 			.where("e.source_key", "=", summaryKey)
 			.where("e.relation", "=", "summarizes")
 			.where("e.deleted", "=", 0)
@@ -184,6 +209,7 @@ export function listSummaryChildrenByParentsWithSource(
 			)
 			.select([
 				"edges.parent_key",
+				"m.id",
 				"m.key",
 				"m.value",
 				"m.source",
@@ -233,6 +259,7 @@ export function listRecencyMemoryWithSource(
 		db,
 		memoryWithSourceJoins()
 			.select([
+				"m.id",
 				"m.key",
 				"m.value",
 				"m.source",

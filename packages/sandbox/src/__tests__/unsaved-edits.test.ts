@@ -7,7 +7,7 @@ import Database from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { applySchema, findFileByPathActive, insertRow, softDelete, updateRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { createClusterFs, rehydrateWorkspaceIncremental } from "../cluster-fs";
+import { createClusterFs, rehydrateWorkspaceIncremental, snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges, saveWorkspaceEdits } from "../fs-persist";
 import { unsavedEditsOf } from "../unsaved-edits";
 
@@ -427,6 +427,53 @@ describe("deletions that could remove the only stored copy", () => {
 		await t.run(alice, () => t.fs.mv("/home/user/a.txt", dest));
 		expect(t.stored(dest)).toBe("peer");
 		expect(t.stored("/home/user/a.txt")).toBe("a");
+	});
+
+	describe("a file moved onto a redacted path (#909)", () => {
+		const source = "/home/user/a.txt";
+		const redacted = "/home/user/.tool-results/thread-a/call-1.txt";
+		const seed = async () => {
+			const t = setup();
+			await t.run(alice, () => t.fs.writeFile(source, "a"));
+			insertRow(
+				t.db,
+				"files",
+				{
+					id: redacted,
+					path: redacted,
+					content: "[redacted]",
+					size_bytes: 10,
+					created_at: PAST,
+					modified_at: PAST,
+					deleted: 1,
+				},
+				"other",
+			);
+			await t.fs.mkdir("/home/user/.tool-results/thread-a", { recursive: true });
+			return t;
+		};
+
+		test("keeps its stored source until that path is changed again", async () => {
+			const t = await seed();
+			const saved = await t.run(alice, () => t.fs.mv(source, redacted));
+			expect(t.stored(redacted)).toBeUndefined();
+			expect(t.stored(source)).toBe("a");
+			expect(saved.heldDeletions?.paths).toEqual([source]);
+			await t.run(alice);
+			expect(t.stored(source)).toBe("a");
+			await t.run(alice, () => t.fs.writeFile(source, "b"));
+			await t.run(alice, () => t.fs.rm(source));
+			expect(t.stored(source)).toBeUndefined();
+		});
+
+		test("keeps its stored source in a one-off save", async () => {
+			const t = await seed();
+			const before = await snapshotWorkspace(t.fs);
+			await t.fs.mv(source, redacted);
+			const after = await snapshotWorkspace(t.fs);
+			await persistWorkspaceChanges(t.db, "site", before, after, t.eventBus, undefined, t.fs);
+			expect(t.stored(source)).toBe("a");
+		});
 	});
 
 	test("a file that vanishes before it is read does not hold a deletion forever", async () => {

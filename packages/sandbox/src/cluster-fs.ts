@@ -3,9 +3,12 @@ import { createHash } from "node:crypto";
 import {
 	findFileByPathActive,
 	findFileIdByPathActive,
+	isRedactedFilePath,
+	listRedactedFilePaths,
 	listWorkspaceFiles,
 	listWorkspaceFilesModifiedSince,
 } from "@bound/core";
+import type { TypedEventEmitter } from "@bound/shared";
 import { USER_OWNED_DIRECTORIES, workspaceLocation } from "@bound/shared/file-ownership";
 import { addNews, unsavedEditsOf } from "./unsaved-edits";
 import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
@@ -384,6 +387,31 @@ export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<v
 }
 
 /**
+ * Remove the live copies of redacted tool results (#909). Hydration only loads
+ * active rows, so without this a redacted file stays readable until a restart.
+ * An unsaved edit of such a file goes too: it may hold the redacted text.
+ */
+export async function removeRedactedFiles(
+	fs: IFileSystem,
+	db: Database,
+	eventBus?: TypedEventEmitter,
+	paths: Iterable<string> = listRedactedFilePaths(db),
+): Promise<void> {
+	for (const path of paths) {
+		if (!(await fs.exists(path)) || !isRedactedFilePath(db, path)) continue;
+		// Through a linked directory this path is some other file, perhaps another user's (#865).
+		const directory = path.slice(0, path.lastIndexOf("/"));
+		if ((await fs.realpath(directory)) !== directory) continue;
+		const { edits, refetch } = unsavedEditsOf(fs);
+		edits.delete(path);
+		refetch.delete(path);
+		await fs.rm(path, { force: true });
+		// Open terminals hold their own copy and drop it on this event.
+		eventBus?.emit("file:changed", { path, operation: "deleted" });
+	}
+}
+
+/**
  * Incrementally re-hydrate the live VFS from `files` rows modified since a
  * cursor. `hydrateWorkspace` runs exactly once at startup, so files written to
  * the `files` table *after* boot (e.g. an upload through the web Files tab, or a
@@ -412,6 +440,7 @@ export async function rehydrateWorkspaceIncremental(
 ): Promise<string> {
 	const cursor = new Date().toISOString();
 	settleRemovedCaptures(fs, db);
+	await removeRedactedFiles(fs, db);
 	const { edits, refetch, abandoned } = unsavedEditsOf(fs);
 	for (const path of refetch) {
 		if (!edits.has(path)) {

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { NotNull } from "kysely";
-import { getAll, queryBuilder } from "../../query-builder";
+import { queryBuilder, withRows } from "../../query-builder";
+import { isStoredSummaryUsable } from "../threads";
 
 /**
  * Cross-table read: sibling thread summaries for cross-thread injection (#178).
@@ -27,7 +28,8 @@ export interface CrossThreadSummaryRow {
  * `recencyCutoff` (an ISO-8601 timestamp). Ordered `last_message_at DESC LIMIT 5`.
  *
  * Threads with zero messages are excluded even if they carry a summary (same
- * gate as `listRecentThreadsWithMessages`).
+ * gate as `listRecentThreadsWithMessages`), and so are summaries that may
+ * repeat text redacted since they were written (#909).
  *
  * @param recencyCutoff ISO-8601 timestamp; only threads whose
  *   `summary_through >= recencyCutoff` are returned. Callers compute this
@@ -39,11 +41,19 @@ export function listCrossThreadSummaries(
 	excludeThreadId: string,
 	recencyCutoff: string,
 ): CrossThreadSummaryRow[] {
-	return getAll(
+	return withRows(
 		db,
 		queryBuilder
 			.selectFrom("threads")
-			.select(["id", "title", "summary", "summary_through", "last_message_at", "agent_id"])
+			.select([
+				"id",
+				"title",
+				"summary",
+				"summary_through",
+				"last_message_at",
+				"agent_id",
+				"summary_coverage",
+			])
 			.where("user_id", "=", userId)
 			.where("id", "!=", excludeThreadId)
 			.where("deleted", "=", 0)
@@ -58,7 +68,15 @@ export function listCrossThreadSummaries(
 				),
 			)
 			.orderBy("last_message_at", "desc")
-			.limit(5)
 			.$narrowType<{ summary: NotNull; summary_through: NotNull }>(),
+		(rows) => {
+			const usable: CrossThreadSummaryRow[] = [];
+			for (const { summary_coverage, ...row } of rows) {
+				if (!isStoredSummaryUsable(db, { ...row, summary_coverage })) continue;
+				usable.push(row);
+				if (usable.length === 5) break;
+			}
+			return usable;
+		},
 	);
 }

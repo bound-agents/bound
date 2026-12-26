@@ -6,6 +6,7 @@ export {
 	diffWorkspace,
 	hydrateWorkspace,
 	REFUSAL_CAPTURE_ROOT,
+	removeRedactedFiles,
 	snapshotWorkspace,
 } from "./cluster-fs";
 

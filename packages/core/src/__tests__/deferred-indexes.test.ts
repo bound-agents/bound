@@ -42,6 +42,7 @@ describe("deferred schema indexes (#620)", () => {
 			"idx_messages_live_user_thread",
 			"idx_messages_mcp_tool_calls",
 			"idx_messages_mcp_shell_calls",
+			"idx_messages_redacted",
 			"idx_change_log_entity_hlc",
 			"idx_change_log_timestamp",
 			"idx_change_log_table_timestamp",

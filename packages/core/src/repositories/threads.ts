@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import type { Thread } from "@bound/shared";
 import { getAll, getOne, queryBuilder } from "../query-builder";
+import { isRedacted } from "./messages";
 
 /**
  * `SELECT *` over `threads`, narrowed to the `Thread` domain shape: the DDL
@@ -59,10 +61,85 @@ export function findThreadOwnerId(db: Database, id: string | null | undefined): 
 	return id ? (findThreadUserAndInterfaceById(db, id)?.user_id ?? null) : null;
 }
 
-export function findThreadSummaryById(db: Database, id: string): { summary: string | null } | null {
-	return getOne(db, queryBuilder.selectFrom("threads").select("summary").where("id", "=", id));
+/** Above this many redactions a mark is one digest, so it cannot bloat the thread row. */
+const MAX_LISTED_REDACTIONS = 256;
+const digest = (text: string, length: number) =>
+	createHash("sha256").update(text).digest("hex").slice(0, length);
+
+/**
+ * Identifies which messages up to `through` are redacted (#909); null for none.
+ * A summary records this for its input, so any host can tell that a message it
+ * was built from has been redacted since, whichever write arrived last.
+ *
+ * The mark lists a short digest per message, so a host that has not yet received
+ * every redaction can see that the summary already reflects the ones it has.
+ * `inherited` is the mark of a summary the new one extends: its redactions still
+ * hold even if their rows have not arrived here.
+ */
+export function readRedactionMark(
+	db: Database,
+	threadId: string,
+	through: string | null,
+	inherited: string | null = null,
+): string | null {
+	if (through === null) return null;
+	const ids = getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select("id")
+			.where("thread_id", "=", threadId)
+			.where("created_at", "<=", through)
+			.where(isRedacted),
+	).map((row) => digest(row.id, 12));
+	// A single-digest mark cannot be extended. Dropping it can only cause a rebuild.
+	if (inherited && !inherited.startsWith("#")) ids.push(...inherited.split(","));
+	if (ids.length === 0) return null;
+	const listed = [...new Set(ids)].sort();
+	const mark = listed.join(",");
+	return listed.length > MAX_LISTED_REDACTIONS ? `#${digest(mark, 32)}` : mark;
 }
 
+/** Whether `recorded` includes every redaction in `current`. */
+function coversRedactions(recorded: string | null, current: string | null): boolean {
+	if (current === null || recorded === current) return true;
+	if (recorded === null || recorded.startsWith("#") || current.startsWith("#")) return false;
+	const known = new Set(recorded.split(","));
+	return current.split(",").every((id) => known.has(id));
+}
+
+type StoredSummary = Pick<Thread, "id" | "summary_through"> & { summary_coverage?: string | null };
+
+/** Where a stored summary's input ends, and the redactions that input already reflected. */
+export function readSummaryInput(thread: Omit<StoredSummary, "id">): {
+	through: string | null;
+	redactions: string | null;
+} {
+	let coverage: { throughCreatedAt?: string | null; redactions?: string | null } | null = null;
+	try {
+		coverage = thread.summary_coverage ? JSON.parse(thread.summary_coverage) : null;
+	} catch {
+		// Unreadable coverage records no redactions, so any redaction rejects the summary.
+	}
+	return {
+		through: coverage?.throughCreatedAt ?? thread.summary_through,
+		redactions: coverage?.redactions ?? null,
+	};
+}
+
+/** False when a message the stored summary covers was redacted after the summary read it. */
+export function isStoredSummaryUsable(db: Database, thread: StoredSummary): boolean {
+	const { through, redactions } = readSummaryInput(thread);
+	return coversRedactions(redactions, readRedactionMark(db, thread.id, through));
+}
+
+/** The thread's summary; null when it may repeat redacted text. */
+export function findThreadSummaryById(db: Database, id: string): { summary: string | null } | null {
+	const thread = findThreadSummaryStateById(db, id);
+	return thread && { summary: thread.summary };
+}
+
+/** Summary, cursor and coverage; all null when the summary may repeat redacted text. */
 export function findThreadSummaryStateById(
 	db: Database,
 	id: string,
@@ -72,13 +149,15 @@ export function findThreadSummaryStateById(
 	summary_coverage: string | null;
 	last_message_at: string | null;
 } | null {
-	return getOne(
+	const thread = getOne(
 		db,
 		queryBuilder
 			.selectFrom("threads")
 			.select(["summary", "summary_through", "summary_coverage", "last_message_at"])
 			.where("id", "=", id),
 	);
+	if (!thread || isStoredSummaryUsable(db, { id, ...thread })) return thread;
+	return { ...thread, summary: null, summary_through: null, summary_coverage: null };
 }
 
 export function findThreadTitleById(db: Database, id: string): Pick<Thread, "title"> | null {

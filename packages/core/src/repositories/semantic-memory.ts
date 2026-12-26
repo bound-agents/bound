@@ -1,5 +1,60 @@
 import type { Database } from "bun:sqlite";
-import { getAll, getOne, queryBuilder } from "../query-builder";
+import { type SqlBool, sql } from "kysely";
+import { chunkKeys, getAll, getAllUncached, getOne, queryBuilder } from "../query-builder";
+import { listMissingDeferredIndexes } from "../schema";
+import { REDACTED_CONTENT } from "./messages";
+
+/** A memory whose text was read, and the version read. */
+export interface MemoryVersion {
+	id: string;
+	modifiedAt: string;
+}
+
+/**
+ * Whether redaction erased any of these memories after they were read (#909).
+ * Ordinary edits and deletions do not count. An erased key can be written again,
+ * so a changed row is also looked up in the change log.
+ */
+export function wasAnyMemoryErased(db: Database, read: ReadonlyArray<MemoryVersion>): boolean {
+	const versions = new Map(read.map((memory) => [memory.id, memory.modifiedAt]));
+	for (const ids of chunkKeys([...versions.keys()])) {
+		const rows = getAllUncached(
+			db,
+			queryBuilder
+				.selectFrom("semantic_memory")
+				.select([
+					"id",
+					"modified_at",
+					sql<number>`(deleted = 1 AND value = ${REDACTED_CONTENT})`.as("erased"),
+				])
+				.where("id", "in", ids),
+		);
+		for (const row of rows) {
+			const readAt = versions.get(row.id) ?? "";
+			if (row.modified_at === readAt) continue;
+			if (row.erased || wasErasedSince(db, row.id, readAt)) return true;
+		}
+	}
+	return false;
+}
+
+function wasErasedSince(db: Database, id: string, readAt: string): boolean {
+	// Without the index this scans the whole log; assume the worst until it is built.
+	if (listMissingDeferredIndexes(db).includes("idx_change_log_entity_hlc")) return true;
+	const entry = getOne(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select("hlc")
+			.where("table_name", "=", "semantic_memory")
+			.where("row_id", "=", id)
+			.where(sql<SqlBool>`json_extract(row_data, '$.deleted') = 1`)
+			.where(sql<SqlBool>`json_extract(row_data, '$.value') = ${REDACTED_CONTENT}`)
+			.where(sql<SqlBool>`json_extract(row_data, '$.modified_at') > ${readAt}`)
+			.limit(1),
+	);
+	return entry !== null;
+}
 
 /** All active entry values (used for token-frequency analysis). */
 export function listMemoryValues(db: Database): Array<{ value: string }> {
@@ -41,6 +96,29 @@ export function findMemoryIdByKeyIncludingDeleted(
 	key: string,
 ): { id: string } | null {
 	return getOne(db, queryBuilder.selectFrom("semantic_memory").select("id").where("key", "=", key));
+}
+
+/**
+ * Seed facts (`thread_<id>_fact_<n>`) of a thread written at or after `since`,
+ * with forgotten ones, whose rows keep their text. Already erased rows are left out.
+ */
+export function listThreadFactsWrittenSince(
+	db: Database,
+	threadId: string,
+	since: string,
+): Array<{ id: string; key: string; agent_id: string | null; deleted: number | null }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("semantic_memory")
+			.select(["id", "key", "agent_id", "deleted"])
+			.where("key", ">=", `thread_${threadId}_fact_`)
+			// "`" is the character after "_", so this bounds the prefix.
+			.where("key", "<", `thread_${threadId}_fact\``)
+			.where("source", "=", threadId)
+			.where("modified_at", ">=", since)
+			.where((eb) => eb.or([eb("deleted", "=", 0), eb("value", "!=", REDACTED_CONTENT)])),
+	);
 }
 
 /** Active detail-tier entries ordered by most recently accessed. */

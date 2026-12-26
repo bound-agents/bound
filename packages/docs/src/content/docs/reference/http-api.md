@@ -41,6 +41,36 @@ For stateless OpenAI-compatible inference at `POST /v1/responses`, see the
 `GET /api/threads/:id/children` returns `{ children: [{ id, title, agent_id, agent_name, created_at, last_message_at }] }`,
 or `404` when the thread does not exist.
 
+### What redaction removes
+
+Redacting replaces the message text with `[redacted]` and also removes text Bound generated from it:
+
+- The thread summary, if it covers the message. The next summary is written from the current messages.
+- The thread title, if the message is the first from the user or the agent. A title you set yourself is
+  also cleared.
+- Facts Bound extracted automatically from the thread summary.
+- The saved file of a large tool result, when that result is redacted. A file that belongs to another
+  user is kept.
+
+Redacting a whole thread also deletes memories the agent saved from that thread, except those saved
+with a source tag or during a scheduled task. Memories that were already forgotten are erased too. If
+any step fails, the request returns `500` and nothing changes.
+
+Redaction does not remove every copy. Check these yourself if the text was sensitive:
+
+- Memories saved with a source tag or during a scheduled task. When you redact a single message, only
+  the automatically extracted facts are removed, so check the agent's other memories too.
+- Files the agent wrote or fetched from the web, attachments, and large tool results saved by older
+  versions directly in `.tool-results/`.
+- Messages in other threads that repeat the text.
+- Sync history and queued work on each host, database backups, and logs.
+- Hosts that are offline, until they reconnect and sync.
+- Anything already sent to a model provider or chat platform.
+
+A host that has not received the redaction yet can bring the original message, file, memory or thread
+title back if it changes that same item later. Once all hosts have synced, check the thread and its
+memories, and redact again if needed.
+
 ## Webhooks
 
 | Method and path | Purpose |

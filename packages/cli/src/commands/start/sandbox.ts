@@ -41,6 +41,7 @@ import {
 	GuestLayerStore,
 	GuestLayerSync,
 	hydrateWorkspace,
+	removeRedactedFiles,
 	sameUnkernelNetworkPolicy,
 } from "@bound/sandbox";
 import {
@@ -331,6 +332,47 @@ export function subscribeClusterNetworkPolicy(
 	};
 	eventBus.on("changelog:written", listener);
 	return () => eventBus.off("changelog:written", listener);
+}
+
+/**
+ * Drop the live copy of a redacted tool result as soon as the redaction is
+ * stored here, whether it was made on this host or arrived by sync (#909).
+ * `idle` waits for a removal in progress.
+ */
+export function subscribeRedactedFileRemoval(
+	appContext: Pick<AppContext, "db" | "eventBus" | "logger">,
+	fs: ClusterFsResult["fs"],
+): { stop: () => void; idle: () => Promise<void> } {
+	const { db, eventBus, logger } = appContext;
+	let running: Promise<void> | null = null;
+	let again = false;
+	const sweep = async (): Promise<void> => {
+		// Let a burst of synced rows finish, so it costs one pass.
+		await Promise.resolve();
+		do {
+			again = false;
+			try {
+				await removeRedactedFiles(fs, db, eventBus);
+			} catch (error) {
+				logger.warn("[workspace] Could not remove a redacted file; the next run retries", {
+					error: formatError(error),
+				});
+			}
+		} while (again);
+		running = null;
+	};
+	const listener = (event: { tableName: string }): void => {
+		if (event.tableName !== "files") return;
+		if (running) again = true;
+		else running = sweep();
+	};
+	eventBus.on("changelog:written", listener);
+	return {
+		stop: () => eventBus.off("changelog:written", listener),
+		idle: async () => {
+			await running;
+		},
+	};
 }
 
 /**

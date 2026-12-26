@@ -40,7 +40,10 @@
  * summaries that regenerate mid-window do not re-render the prefix. The entry
  * records whether it was seeded, and a call whose seed presence differs is a
  * miss — the Scenario A → B transition (first compaction) drops the seed
- * instead of duplicating it beside Scenario B's varying delta.
+ * instead of duplicating it beside Scenario B's varying delta. Redaction is also
+ * a miss (#909): frozen bytes must not keep serving a sibling summary whose
+ * messages were redacted, or a memory that was erased. Ordinary memory edits and
+ * deletions are not; they wait for the window to end.
  *
  * The cache is per-process / per-host. It does NOT need cross-host sync
  * because `last_accessed_at` is a per-host hint by design. Cache TTL aligns
@@ -49,12 +52,72 @@
  */
 
 import type { Database } from "bun:sqlite";
+import {
+	findThreadTitleById,
+	type MemoryVersion,
+	readRedactionMark,
+	wasAnyMemoryErased,
+} from "@bound/core";
+import { capWorkingKnowledgeSummaries } from "../summary-extraction";
 import { collectStableVolatileInputs } from "./collect";
 import { composeStableVolatileSubsection, type StableSubsectionSeed } from "./compose";
 import { fingerprintWithStableSeed, hashStableVolatileInputs } from "./hash";
 
 /** TTL window matching the Bedrock 1h prompt cache TTL. */
 export const STABLE_SUBSECTION_TTL_MS = 60 * 60 * 1000;
+
+/** A sibling summary quoted in a prompt, and the redactions it reflected when quoted. */
+export interface QuotedSummary {
+	threadId: string;
+	through: string;
+	redactions: string | null;
+}
+
+export function quoteSummaries(
+	db: Database,
+	rows: ReadonlyArray<{ id: string; summary_through: string }>,
+): QuotedSummary[] {
+	return rows.map(({ id, summary_through }) => ({
+		threadId: id,
+		through: summary_through,
+		redactions: readRedactionMark(db, id, summary_through),
+	}));
+}
+
+/** Stored text a prompt repeats, and the version it repeats (#909). */
+export interface PromptSources {
+	summaries: ReadonlyArray<QuotedSummary>;
+	memories: ReadonlyArray<MemoryVersion>;
+	/**
+	 * Other threads' titles shown without a summary, which only the tail does. A
+	 * title beside a quoted summary goes stale with it.
+	 */
+	titles?: ReadonlyArray<{ threadId: string; title: string }>;
+}
+
+/** The memories whose text Working Knowledge shows; the rest appear by key only. */
+export function renderedMemories(input: {
+	pinned: ReadonlyArray<{ id?: string; key: string; modifiedAt: string }>;
+	summaries: ReadonlyArray<{ id?: string; key: string; modifiedAt: string }>;
+}): MemoryVersion[] {
+	return [...input.pinned, ...capWorkingKnowledgeSummaries(input.summaries).kept].flatMap(
+		({ id, modifiedAt }) => (id === undefined ? [] : [{ id, modifiedAt }]),
+	);
+}
+
+/**
+ * False once redaction has reached anything the prompt repeats. Rows do not record
+ * why a title changed, so any change to a listed one counts.
+ */
+export function arePromptSourcesCurrent(db: Database, sources: PromptSources): boolean {
+	return (
+		sources.summaries.every((q) => readRedactionMark(db, q.threadId, q.through) === q.redactions) &&
+		!wasAnyMemoryErased(db, sources.memories) &&
+		(sources.titles ?? []).every(
+			({ threadId, title }) => findThreadTitleById(db, threadId)?.title === title,
+		)
+	);
+}
 
 interface CachedEntry {
 	lines: string[];
@@ -64,6 +127,8 @@ interface CachedEntry {
 	budgetPressure: boolean;
 	/** Whether `lines` carry a Scenario A cross-thread seed. */
 	seeded: boolean;
+	/** Stored text `lines` repeat. */
+	sources: PromptSources;
 }
 
 /**
@@ -75,6 +140,8 @@ interface CachedEntry {
 export interface StableSubsectionSnapshot {
 	lines: string[];
 	inputFingerprint: string;
+	/** Stored text `lines` repeat. */
+	sources: PromptSources;
 	/**
 	 * Epoch ms at which `lines` were rendered (the collect instant of
 	 * `inputFingerprint`). On a hit this is the original render time, not the
@@ -101,6 +168,8 @@ export interface GetStableSubsectionParams {
 	 * participates in the hit test.
 	 */
 	seed?: StableSubsectionSeed;
+	/** Sibling summaries `seed` quotes. */
+	quotes?: ReadonlyArray<QuotedSummary>;
 	/** TTL override for tests. Defaults to STABLE_SUBSECTION_TTL_MS. */
 	ttlMs?: number;
 	/** Wall-clock override for tests. Defaults to Date.now(). */
@@ -122,7 +191,7 @@ export class StableSubsectionCache {
 	 * Get the rendered stable volatile subsection for `threadId`.
 	 *
 	 * On cache hit (entry exists, matches the requested budget mode, and is
-	 * within TTL), returns the cached lines without touching the DB.
+	 * within TTL, and repeats nothing redacted since), returns the cached lines.
 	 *
 	 * On cache miss, collects fresh inputs, renders, stores in cache, and returns.
 	 */
@@ -148,11 +217,13 @@ export class StableSubsectionCache {
 			cached &&
 			cached.budgetPressure === params.budgetPressure &&
 			cached.seeded === seeded &&
-			nowMs - cached.createdAtMs < ttlMs
+			nowMs - cached.createdAtMs < ttlMs &&
+			arePromptSourcesCurrent(params.db, cached.sources)
 		) {
 			return {
 				lines: cached.lines,
 				inputFingerprint: cached.inputFingerprint,
+				sources: cached.sources,
 				renderedAtMs: cached.createdAtMs,
 			};
 		}
@@ -160,14 +231,16 @@ export class StableSubsectionCache {
 		const inputs = collectStableVolatileInputs(params.db, params.budgetPressure, params.siteId);
 		const lines = composeStableVolatileSubsection(inputs, seed);
 		const inputFingerprint = fingerprintWithStableSeed(hashStableVolatileInputs(inputs), seed);
+		const sources = { summaries: params.quotes ?? [], memories: renderedMemories(inputs) };
 		this.entries.set(params.threadId, {
 			lines,
 			inputFingerprint,
 			createdAtMs: nowMs,
 			budgetPressure: params.budgetPressure,
 			seeded,
+			sources,
 		});
-		return { lines, inputFingerprint, renderedAtMs: nowMs };
+		return { lines, inputFingerprint, sources, renderedAtMs: nowMs };
 	}
 
 	/**

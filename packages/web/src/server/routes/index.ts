@@ -237,7 +237,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			activeLoops,
 			eventBus,
 		),
-		messages: createMessagesRoutes(db),
+		messages: createMessagesRoutes(db, clusterFs ? { fs: clusterFs, eventBus } : undefined),
 		oauthMcp: createOauthMcpRoutes(config.oauthMcpBridge ?? null),
 		mcpChallenges: createMcpChallengesRoutes(db, webBindHost, config.oauthMcpBridge ?? null),
 		mcpElicitations: createMcpElicitationsRoutes(config.mcpElicitations ?? null),

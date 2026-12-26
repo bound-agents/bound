@@ -50,7 +50,7 @@ import {
 } from "./context-assembly";
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { getMessageSourceId } from "./source-locator";
-import { sharedStableSubsectionCache } from "./stable-prefix";
+import { arePromptSourcesCurrent, sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
 import { hostOperatorUserId } from "./task-ownership";
 import { isTaskWakeupLLMMessage } from "./task-wakeup";
@@ -103,9 +103,6 @@ function getTracer() {
 export class MainAgentLoop extends BoundAgentLoop {
 	protected _visionAdvisoryEmitted?: Set<string>;
 
-	/** The varying-tail object in the accepted frame's messages; refreshes replace it by identity. */
-	private currentTail: LLMMessage | undefined;
-
 	/** Every tail input that holds for the run; cold, warm and refresh builds all spread it. */
 	private readonly tailInput: VaryingTailInput = {
 		db: this.ctx.db,
@@ -122,9 +119,6 @@ export class MainAgentLoop extends BoundAgentLoop {
 
 	/** Source of "now" for every frame and tail this loop builds (invariant #24). */
 	protected assemblyClock: AssemblyClock = realTimeClock();
-
-	/** Fixed cache marker index in the accepted frame; no-history frames store no warm state to ask. */
-	private currentFixedCacheIdx = -1;
 
 	/**
 	 * Accessor for this thread's cached turn state. Lives in ctx.turnStateStore
@@ -208,6 +202,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			tailDevIdx = llmMessages.push(freshTail) - 1;
 		}
 		this.currentTail = freshTail;
+		this.frameSources = { ...this.frameSources, tail: freshVol.varyingSources };
 
 		if (!this.lastContextDebug) return;
 
@@ -423,8 +418,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 		};
 		const staleReason = this.config.noHistory
 			? "no-history"
-			: warmStateStaleReason(cachedForWarm, warmKey, (history) =>
-					isThreadHistoryUnchanged(this.ctx.db, this.config.threadId, history),
+			: warmStateStaleReason(
+					cachedForWarm,
+					warmKey,
+					(history) => isThreadHistoryUnchanged(this.ctx.db, this.config.threadId, history),
+					(sources) => arePromptSourcesCurrent(this.ctx.db, sources),
 				);
 
 		if (staleReason === undefined && cachedForWarm) {
@@ -638,6 +636,10 @@ export class MainAgentLoop extends BoundAgentLoop {
 						this.currentTail = warmTail;
 						this.currentFixedCacheIdx = fixedIdx;
 						this.frameEditSeq = history.editSeq;
+						this.frameSources = {
+							prompt: cached.promptSources,
+							tail: volatileContext.varyingSources,
+						};
 						this.ctx.logger.info("[agent-loop] Cache path selected", {
 							path: "warm",
 							reason: "warm-eligible",
@@ -779,6 +781,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 				fixedCacheIdx,
 				history,
 				key: warmKey,
+				promptSources: result.promptSources,
 				debugSections: contextDebug.sections,
 				reduction: contextDebug.reduction,
 				assemblyNowMs,
@@ -789,6 +792,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 		this.currentTail = result.tailMessage;
 		this.currentFixedCacheIdx = fixedCacheIdx;
 		this.frameEditSeq = history.editSeq;
+		this.frameSources = { prompt: result.promptSources, tail: result.tailSources };
 		this.ctx.logger.info("[agent-loop] Cache path selected", {
 			path: "cold",
 			reason: cachePathReason,
@@ -866,7 +870,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 					rebuild = true;
 				}
 			}
-			if (await this.rebuildEditedFrame(frame, rebuild)) return;
+			const rebuilt = await this.rebuildEditedFrame(frame, rebuild);
+			// A frame that kept its messages still needs its estimates and marker refreshed.
+			if (rebuilt && this.canRereadFrame()) return;
 			this.refreshVolatileTailForNextTurn(
 				frame.messages,
 				frame.relayInfo,

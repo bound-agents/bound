@@ -180,7 +180,7 @@ SQLite `datetime('now', ...)` formats timestamps with a space (`2026-03-28 22:23
 
 ### Partial indexes need literal predicates
 
-SQLite uses a partial index only when it can prove the index's `WHERE` clause from the query's terms at prepare time. Kysely binds `.where("m.role", "=", "user")` as `role = ?`, which proves nothing, so the planner falls back to a wider index or a full scan. Queries that target a partial index (`idx_messages_live_user_thread`, `idx_messages_mcp_tool_calls`, `idx_messages_mcp_shell_calls` in `DEFERRED_INDEXES`) spell the indexed predicate as literal SQL (`` sql`m.deleted = 0 AND m.role = 'user'` ``). Pin the plan with an `EXPLAIN QUERY PLAN` test over the compiled statement.
+SQLite uses a partial index only when it can prove the index's `WHERE` clause from the query's terms at prepare time. Kysely binds `.where("m.role", "=", "user")` as `role = ?`, which proves nothing, so the planner falls back to a wider index or a full scan. Queries that target a partial index (`idx_messages_live_user_thread`, `idx_messages_mcp_tool_calls`, `idx_messages_mcp_shell_calls`, `idx_messages_redacted` in `DEFERRED_INDEXES`) spell the indexed predicate as literal SQL (`` sql`m.deleted = 0 AND m.role = 'user'` ``). Pin the plan with an `EXPLAIN QUERY PLAN` test over the compiled statement.
 
 `json_each` over a JSON array yields a non-object element's `value` as plain SQL text, and SQLite does not evaluate `WHERE` terms in written order, so `json_type(c.value) = 'object' AND json_extract(c.value, '$.x') ...` can still raise `malformed JSON` on a string element. Guard each extraction with `CASE WHEN c.type = 'object' THEN json_extract(...) END` (see `countShellCalls` in `mcp-tool-call-counts.ts`).
 

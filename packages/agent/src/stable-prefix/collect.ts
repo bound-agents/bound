@@ -114,8 +114,14 @@ export interface LoadedStableInputs {
  */
 export function projectStableVolatileInputs(loaded: LoadedStableInputs): StableVolatileInputs {
 	return {
-		pinned: loaded.pinned.map((e) => ({ key: e.key, value: e.value, modifiedAt: e.modifiedAt })),
+		pinned: loaded.pinned.map((e) => ({
+			id: e.id,
+			key: e.key,
+			value: e.value,
+			modifiedAt: e.modifiedAt,
+		})),
 		summaries: loaded.summaries.map((e) => ({
+			id: e.id,
 			key: e.key,
 			value: e.value,
 			modifiedAt: e.modifiedAt,

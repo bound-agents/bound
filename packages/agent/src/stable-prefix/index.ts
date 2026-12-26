@@ -5,7 +5,14 @@
  * influence the byte output.
  */
 
-export { StableSubsectionCache, sharedStableSubsectionCache } from "./cache";
+export {
+	arePromptSourcesCurrent,
+	type PromptSources,
+	quoteSummaries,
+	renderedMemories,
+	StableSubsectionCache,
+	sharedStableSubsectionCache,
+} from "./cache";
 export { loadClusterModels, projectStableVolatileInputs } from "./collect";
 export { composeStableVolatileSubsection } from "./compose";
 export {

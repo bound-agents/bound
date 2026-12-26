@@ -5,6 +5,7 @@ import {
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
 	countMemoryByKeyPrefix,
+	countSummaryDeltaByRole,
 	countSummaryDeltaByThread,
 	dangerouslyExecuteRawWrite,
 	findAgentById,
@@ -31,8 +32,10 @@ import {
 	listSummaryChildrenForStaleness,
 	listSummaryDeltaByThread,
 	listSummaryMemoryWithSource,
+	readRedactionMark,
 	type SummaryChildRow,
 	updateRow,
+	withTx,
 } from "@bound/core";
 import type { ContentBlock, LLMBackend } from "@bound/llm";
 import type {
@@ -45,6 +48,7 @@ import { escapeXmlAttr, safeSlice } from "@bound/shared";
 import { getClientSessions } from "./delegation";
 import { normalizeFilePathForKey } from "./file-thread-tracker";
 import { graphSeededRetrieval, MAX_GRAPH_KEYWORDS } from "./graph-queries";
+import { clearStaleSummary } from "./redaction";
 import {
 	describeListedThreadAgent,
 	describeThreadAgent,
@@ -175,6 +179,12 @@ export interface SummaryCoverage {
 	filteredRows: number;
 	/** Rows dropped by the DELTA_MESSAGE_CAP front-truncation. */
 	cappedRows: number;
+	/**
+	 * Which covered messages were already redacted when the input was read
+	 * (`readRedactionMark`, #909). A different value now means the summary may
+	 * repeat text redacted since.
+	 */
+	redactions?: string | null;
 	/** Tool results reduced to a TOOL_RESULT_TRUNCATE-char preview. */
 	toolPreviewRows: number;
 	/** Consecutive failed attempts since the last success. */
@@ -231,14 +241,16 @@ interface FormattedDelta {
  * to give the summarization LLM a concise view of what happened. Reports what
  * filtering and the length cap removed so coverage can record partial input.
  * `mainSenderIds` names the `user` rows the main agent wrote (aux errands), so
- * the summary does not credit them to the user (#724).
+ * the summary does not credit them to the user (#724). `unread` counts older
+ * rows the caller did not load because the cap was already reached.
  */
 export function formatDeltaMessages(
 	messages: Array<{ id?: string; role: string; content: string }>,
 	mainSenderIds: ReadonlySet<string> = new Set(),
+	unread: { capped: number; filtered: number } = { capped: 0, filtered: 0 },
 ): FormattedDelta {
 	const blocks: string[] = [];
-	let filteredRows = 0;
+	let filteredRows = unread.filtered;
 	let toolPreviewRows = 0;
 
 	for (const msg of messages) {
@@ -293,7 +305,7 @@ export function formatDeltaMessages(
 		total += cost;
 		keepFrom = i;
 	}
-	const cappedRows = keepFrom;
+	const cappedRows = keepFrom + unread.capped;
 	let kept = blocks.slice(keepFrom);
 	// A single newest block longer than the cap keeps its most recent tail.
 	if (kept.length === 1 && kept[0].length > DELTA_MESSAGE_CAP) {
@@ -302,6 +314,31 @@ export function formatDeltaMessages(
 	let text = kept.join("\n");
 	if (cappedRows > 0) text = `[${cappedRows} earlier messages omitted]\n${text}`;
 	return { text, includedRows: kept.length, filteredRows, cappedRows, toolPreviewRows };
+}
+
+/** Roles whose content reaches the summarization prompt. */
+const SUMMARIZED_ROLES = ["user", "assistant", "tool_call", "tool_result"];
+
+/** The unsummarized rows that fit the prompt, plus counts for the whole window. */
+function readSummaryDelta(db: Database, threadId: string, cursor: SummaryCursor | null) {
+	let length = 0;
+	const rows = listSummaryDeltaByThread(db, threadId, cursor, (row) => {
+		length += formatDeltaMessages([row]).text.length;
+		return length > DELTA_MESSAGE_CAP;
+	});
+	const byRole = countSummaryDeltaByRole(db, threadId, cursor);
+	const total = [...byRole.values()].reduce((sum, count) => sum + count, 0);
+	const summarized = SUMMARIZED_ROLES.reduce((sum, role) => sum + (byRole.get(role) ?? 0), 0);
+	const read = rows.filter((row) => SUMMARIZED_ROLES.includes(row.role)).length;
+	return {
+		rows,
+		total,
+		countOf: (role: string) => byRole.get(role) ?? 0,
+		unread: {
+			capped: summarized - read,
+			filtered: total - summarized - (rows.length - read),
+		},
+	};
 }
 
 /** Coverage state of a thread's summary as seen by assembly consumers (#480). */
@@ -358,7 +395,6 @@ function recordSummaryFailure(
 	db: Database,
 	threadId: string,
 	siteId: string,
-	prior: SummaryCoverage | null,
 	startCursor: SummaryCursor | null,
 	error: string,
 ): void {
@@ -368,12 +404,16 @@ function recordSummaryFailure(
 	const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
 	if (compareCursor(cursorOf(freshCoverage, fresh?.summary_through ?? null), startCursor) > 0)
 		return;
-	const base = freshCoverage ?? prior;
+	// Build on what is stored now, not on what this run started from: a
+	// redaction may have cleared the cursor meanwhile (#909).
+	const base = freshCoverage;
+	const cursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
 	const failed: SummaryCoverage = {
 		v: 1,
 		status: "failed",
-		throughCreatedAt: base?.throughCreatedAt ?? startCursor?.createdAt ?? null,
-		throughId: base?.throughId ?? (startCursor?.id || null),
+		throughCreatedAt: cursor?.createdAt ?? null,
+		throughId: cursor?.id || null,
+		redactions: base?.redactions ?? null,
 		inputRows: base?.inputRows ?? 0,
 		includedRows: base?.includedRows ?? 0,
 		filteredRows: base?.filteredRows ?? 0,
@@ -391,8 +431,9 @@ export async function extractSummaryAndMemories(
 	llmBackend: LLMBackend,
 	siteId: string,
 ): Promise<Result<ExtractionResult, Error>> {
-	let failureContext: { prior: SummaryCoverage | null; cursor: SummaryCursor | null } | null = null;
+	let failureContext: { cursor: SummaryCursor | null } | null = null;
 	try {
+		clearStaleSummary(db, threadId, siteId);
 		// Get thread state — read existing summary for rolling synthesis
 		const thread = findThreadSummaryStateById(db, threadId);
 
@@ -407,7 +448,7 @@ export async function extractSummaryAndMemories(
 		const startCursor = cursorOf(priorCoverage, thread.summary_through);
 
 		// Live rows after the composite (created_at, id) cursor.
-		const messages = listSummaryDeltaByThread(db, threadId, startCursor);
+		const { rows: messages, total, countOf, unread } = readSummaryDelta(db, threadId, startCursor);
 
 		if (messages.length === 0) {
 			return {
@@ -427,7 +468,7 @@ export async function extractSummaryAndMemories(
 		const retrying =
 			priorCoverage?.status === "failed" && priorCoverage.failures < MAX_SUMMARY_RETRIES;
 		if (previousSummary && !retrying) {
-			const hasNewInputBoundary = messages.some((m) => m.role === "user" || m.role === "developer");
+			const hasNewInputBoundary = countOf("user") > 0 || countOf("developer") > 0;
 			if (!hasNewInputBoundary) {
 				return {
 					ok: true,
@@ -436,9 +477,15 @@ export async function extractSummaryAndMemories(
 			}
 		}
 
-		failureContext = { prior: priorCoverage, cursor: startCursor };
+		failureContext = { cursor: startCursor };
 		const last = messages[messages.length - 1];
 		const endCursor: SummaryCursor = { createdAt: last.created_at, id: last.id };
+		// Taken with the input. Everything this run derives is dropped if a covered
+		// message has been redacted by the time it is stored (#909).
+		const inherited = previousSummary ? (priorCoverage?.redactions ?? null) : null;
+		const readMark = () => readRedactionMark(db, threadId, endCursor.createdAt, inherited);
+		const redactions = readMark();
+		const inputRedacted = () => readMark() !== redactions;
 
 		// Format delta messages for the summarization prompt.
 		// User and assistant messages carry semantic intent and are included in full.
@@ -451,9 +498,9 @@ export async function extractSummaryAndMemories(
 				? []
 				: listLiveMainSenderUserMessageIdsByThread(db, threadId, startCursor).map((row) => row.id),
 		);
-		const userSpoke = messages.some((m) => m.role === "user" && !mainSenderIds.has(m.id));
+		const userSpoke = countOf("user") > mainSenderIds.size;
 		const requester = agentId !== null && !userSpoke ? "the main agent" : "the user";
-		const delta = formatDeltaMessages(messages, mainSenderIds);
+		const delta = formatDeltaMessages(messages, mainSenderIds, unread);
 		const deltaText = delta.text;
 
 		// Resolve the user's display name so the summary references them by name
@@ -480,7 +527,7 @@ export async function extractSummaryAndMemories(
 		// bare tool results (the same Class D / F2a failure the fact-seed
 		// guard below prevents), so the tool-only variant asks for a factual
 		// third-person record of requests and tool outcomes instead.
-		const sliceHasAssistantTurn = messages.some((m) => m.role === "assistant");
+		const sliceHasAssistantTurn = countOf("assistant") > 0;
 		const summarizationSystem = buildSummarizationSystemPrompt(sliceHasAssistantTurn, userClause);
 
 		let prompt: string;
@@ -535,24 +582,8 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 		if (!summary) {
 			// An empty response must not advance the cursor or erase the prior
 			// summary. Record it as a retryable failure and surface it.
-			recordSummaryFailure(
-				db,
-				threadId,
-				siteId,
-				priorCoverage,
-				startCursor,
-				"empty summary response",
-			);
+			recordSummaryFailure(db, threadId, siteId, startCursor, "empty summary response");
 			return { ok: false, error: new Error("Summary extraction returned an empty response") };
-		}
-
-		// Concurrent-result ordering: an extraction that started from an older
-		// cursor must not overwrite coverage a newer extraction already wrote.
-		const fresh = findThreadSummaryStateById(db, threadId);
-		const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
-		const freshCursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
-		if (freshCoverage?.status === "ok" && compareCursor(freshCursor, endCursor) >= 0) {
-			return { ok: true, value: { summaryGenerated: false, memoriesExtracted: 0 } };
 		}
 
 		const coverage: SummaryCoverage = {
@@ -560,28 +591,41 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 			status: "ok",
 			throughCreatedAt: endCursor.createdAt,
 			throughId: endCursor.id,
-			inputRows: messages.length,
+			redactions,
+			inputRows: total,
 			includedRows: delta.includedRows,
 			filteredRows: delta.filteredRows,
 			cappedRows: delta.cappedRows,
 			toolPreviewRows: delta.toolPreviewRows,
 			failures: 0,
 		};
-		// Update thread with summary (via outbox for sync). `summary_through` is
-		// the input-derived cursor timestamp, never the wall clock.
-		updateRow(
-			db,
-			"threads",
-			threadId,
-			{
-				summary,
-				summary_through: endCursor.createdAt,
-				summary_model_id: "default",
-				summary_coverage: JSON.stringify(coverage),
-			},
-			siteId,
-		);
+		const stored = withTx(db, () => {
+			if (inputRedacted()) return false;
+			// Concurrent-result ordering: an extraction that started from an older
+			// cursor must not overwrite coverage a newer extraction already wrote.
+			const fresh = findThreadSummaryStateById(db, threadId);
+			const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
+			const freshCursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
+			if (freshCoverage?.status === "ok" && compareCursor(freshCursor, endCursor) >= 0)
+				return false;
+			// Update thread with summary (via outbox for sync). `summary_through` is
+			// the input-derived cursor timestamp, never the wall clock.
+			updateRow(
+				db,
+				"threads",
+				threadId,
+				{
+					summary,
+					summary_through: endCursor.createdAt,
+					summary_model_id: "default",
+					summary_coverage: JSON.stringify(coverage),
+				},
+				siteId,
+			);
+			return true;
+		});
 		failureContext = null;
+		if (!stored) return { ok: true, value: { summaryGenerated: false, memoriesExtracted: 0 } };
 
 		// Extract key facts as memories by asking the LLM for a bullet-point list.
 		// Skip if seed facts already exist — regenerating them wastes LLM calls and
@@ -641,55 +685,52 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 			.filter((l) => l.length > 0)
 			.slice(0, 3);
 
-		for (let i = 0; i < factLines.length; i++) {
-			const memId = randomUUID();
-			const key = `thread_${threadId}_fact_${i}`;
-			// Check for existing entry (including soft-deleted) to avoid UNIQUE violations
-			const existing = findMemoryIdByKeyIncludingDeleted(db, key);
-			if (existing) {
-				updateRow(
-					db,
-					"semantic_memory",
-					existing.id,
-					{ value: factLines[i], source: threadId, deleted: 0 },
-					siteId,
-				);
-			} else {
-				insertRow(
-					db,
-					"semantic_memory",
-					{
-						id: memId,
-						key,
-						value: factLines[i],
-						source: threadId,
-						created_at: now,
-						modified_at: now,
-						last_accessed_at: now,
-						tier: "default",
-						deleted: 0,
-					},
-					siteId,
-				);
+		const factsStored = withTx(db, () => {
+			if (inputRedacted()) return 0;
+			for (let i = 0; i < factLines.length; i++) {
+				const memId = randomUUID();
+				const key = `thread_${threadId}_fact_${i}`;
+				// Check for existing entry (including soft-deleted) to avoid UNIQUE violations
+				const existing = findMemoryIdByKeyIncludingDeleted(db, key);
+				if (existing) {
+					updateRow(
+						db,
+						"semantic_memory",
+						existing.id,
+						{ value: factLines[i], source: threadId, deleted: 0 },
+						siteId,
+					);
+				} else {
+					insertRow(
+						db,
+						"semantic_memory",
+						{
+							id: memId,
+							key,
+							value: factLines[i],
+							source: threadId,
+							created_at: now,
+							modified_at: now,
+							last_accessed_at: now,
+							tier: "default",
+							deleted: 0,
+						},
+						siteId,
+					);
+				}
 			}
-		}
+			return factLines.length;
+		});
 
 		return {
 			ok: true,
-			value: { summaryGenerated: summary.length > 0, memoriesExtracted: factLines.length },
+			value: { summaryGenerated: summary.length > 0, memoriesExtracted: factsStored },
 		};
 	} catch (error) {
 		const err = error instanceof Error ? error : new Error("Unknown error");
 		if (failureContext) {
 			try {
-				recordSummaryFailure(
-					db,
-					threadId,
-					siteId,
-					failureContext.prior,
-					failureContext.cursor,
-					err.message,
-				);
+				recordSummaryFailure(db, threadId, siteId, failureContext.cursor, err.message);
 			} catch {
 				// Recording is best-effort; the returned error still surfaces.
 			}
@@ -724,6 +765,9 @@ export interface CrossThreadDigestResult {
 	entries: CrossThreadDigestEntry[];
 }
 
+/** Shown for a thread without a title. */
+export const UNTITLED_THREAD = "(untitled)";
+
 export function buildCrossThreadDigest(
 	db: Database,
 	userId: string,
@@ -756,7 +800,7 @@ export function buildCrossThreadDigest(
 		}
 
 		for (const thread of threads) {
-			const title = thread.title || "(untitled)";
+			const title = thread.title || UNTITLED_THREAD;
 			const messageCount = countLiveMessagesByThread(db, thread.id);
 
 			lines.push(`- ${title}: ${messageCount} messages (last updated ${thread.last_message_at})`);
@@ -840,7 +884,7 @@ export function renderCrossThreadSummaries(rows: LabeledThreadSummary[]): Render
 	const lines: string[] = [CROSS_THREAD_SUMMARIES_HEADER, "", CROSS_THREAD_SUMMARIES_NOTE, ""];
 
 	for (const row of rows) {
-		const title = toOneLine(row.title || "(untitled)");
+		const title = toOneLine(row.title || UNTITLED_THREAD);
 		// Summaries and titles are untrusted text: escaped, they can neither close
 		// the element nor open one that claims another agent.
 		lines.push(
@@ -988,6 +1032,8 @@ export interface VolatileEnrichment {
 }
 
 export interface StageEntry {
+	/** Row id, set where the entry's text can reach a prompt (#909). */
+	id?: string;
 	key: string;
 	value: string;
 	source: string | null;
@@ -1024,6 +1070,7 @@ function staleChildrenMapFromRows(
 		if (r.child_modified_at <= parentModifiedAt) continue;
 		const bucket = result.get(r.parent) ?? [];
 		bucket.push({
+			id: r.child_id,
 			key: r.child_key,
 			value: r.child_value,
 			source: null,
@@ -1509,6 +1556,7 @@ export function loadPinnedEntries(db: Database): StageResult {
 	const rows = listPinnedMemoryWithSource(db);
 
 	const entries: StageEntry[] = rows.map((r) => ({
+		id: r.id,
 		key: r.key,
 		value: r.value,
 		source: r.source,
@@ -1554,6 +1602,7 @@ export function loadSummaryEntries(db: Database, excludeKeys: Set<string>): Stag
 
 	for (const summary of summaries) {
 		entries.push({
+			id: summary.id,
 			key: summary.key,
 			value: summary.value,
 			source: summary.source,
@@ -1571,6 +1620,7 @@ export function loadSummaryEntries(db: Database, excludeKeys: Set<string>): Stag
 			newExclusion.add(child.key);
 			if (child.modified_at > summary.modified_at) {
 				entries.push({
+					id: child.id,
 					key: child.key,
 					value: child.value,
 					source: child.source,
@@ -1626,6 +1676,7 @@ function toStalenessRows(rows: SummaryChildWithSourceRow[]): SummaryChildRow[] {
 	return rows.map((r) => ({
 		parent: r.parent_key,
 		child_key: r.key,
+		child_id: r.id,
 		child_value: r.value,
 		child_modified_at: r.modified_at,
 		tier: r.tier,
@@ -2108,6 +2159,7 @@ export function loadFileModificationsForLiveState(
 				// Normalize the displayed path so legacy mangled keys (/C:\…) render
 				// canonically even though the stored key isn't rewritten.
 				path: normalizeFilePathForKey(rawPath),
+				threadId: r.thread_id,
 				threadTitle: r.thread_title || r.thread_id,
 				...(agent ? { agent } : {}),
 				host: r.host_name ?? r.host_origin ?? null,
@@ -2139,6 +2191,7 @@ export interface LiveStateTaskEntry {
  */
 export interface LiveStateFileEntry {
 	path: string;
+	threadId: string;
 	threadTitle: string;
 	/** Which agent ran that thread, from the reader's side; absent when unknown. */
 	agent?: string;

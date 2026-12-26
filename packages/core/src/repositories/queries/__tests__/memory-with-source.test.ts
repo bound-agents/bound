@@ -171,6 +171,7 @@ describe("listPinnedMemoryWithSource", () => {
 		// exact projection shape — every declared column present
 		expect(Object.keys(rows[0]).sort()).toEqual(
 			[
+				"id",
 				"key",
 				"modified_at",
 				"source",

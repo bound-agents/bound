@@ -93,6 +93,7 @@ import {
 	resolveSandboxDistro,
 	sandboxDataDiskDir,
 	subscribeClusterNetworkPolicy,
+	subscribeRedactedFileRemoval,
 	terminalDataDiskPath,
 } from "./sandbox.js";
 import { initScheduler } from "./scheduler.js";
@@ -1033,6 +1034,13 @@ async function bootNode(
 		unsubscribeNetworkPolicy();
 		await networkPolicyQueue.idle();
 	});
+	if (clusterFsObj) {
+		const redactedFiles = subscribeRedactedFileRemoval(appContext, clusterFsObj.fs);
+		stack.defer(async () => {
+			redactedFiles.stop();
+			await redactedFiles.idle();
+		});
+	}
 
 	// Phase 8: Sync loop, pruning
 	const syncResult = await timePhase(appContext.logger, "sync", () =>

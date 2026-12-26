@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AgentFile } from "@bound/shared";
-import type { NotNull } from "kysely";
+import { type NotNull, type SqlBool, sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
@@ -51,6 +51,32 @@ export function findFileIdContentDeletedByPath(
 			.select(["id", "content", "deleted", "created_by"])
 			.where("path", "=", path)
 			.$narrowType<{ deleted: NotNull }>(),
+	);
+}
+
+/**
+ * Tombstones redaction left for offloaded tool results (#909). Limited to that
+ * directory: elsewhere a deleted file may just have held this text. The predicate
+ * is literal so the planner can use `idx_files_redacted`.
+ */
+const redactedFiles = () =>
+	queryBuilder
+		.selectFrom("files")
+		.select("path")
+		.where(sql<SqlBool>`deleted = 1 AND content = '[redacted]'`)
+		.where("path", ">=", "/home/user/.tool-results/")
+		// "0" is the character after "/", so this bounds the prefix.
+		.where("path", "<", "/home/user/.tool-results0");
+
+export function listRedactedFilePaths(db: Database): string[] {
+	return getAll(db, redactedFiles()).map((row) => row.path);
+}
+
+/** Whether the result stored at `path` was redacted and not stored again since. */
+export function isRedactedFilePath(db: Database, path: string): boolean {
+	return (
+		getOne(db, redactedFiles().where("path", "=", path)) !== null &&
+		findFileIdByPathActive(db, path) === null
 	);
 }
 

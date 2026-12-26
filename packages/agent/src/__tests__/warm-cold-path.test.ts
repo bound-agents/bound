@@ -1130,6 +1130,7 @@ describe("warm-cold-path", () => {
 				messages,
 				systemPrompt: "You are an assistant.",
 				fixedCacheIdx: -1,
+				promptSources: { summaries: [], memories: [] },
 				cacheMessagePositions: [],
 				history: { lastMessageCreatedAt: at, liveCount: 0, editSeq: 0 },
 				assemblyNowMs: nowMs,
@@ -1708,6 +1709,7 @@ describe("warm-cold-path", () => {
 				systemPrompt: "You are an assistant.",
 				cacheMessagePositions: [seededMessages.length - 1],
 				fixedCacheIdx: seededMessages.length - 1,
+				promptSources: { summaries: [], memories: [] },
 				history: {
 					lastMessageCreatedAt: new Date(Date.now() - 5_000).toISOString(),
 					liveCount: 1,

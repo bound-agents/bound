@@ -165,6 +165,7 @@ import {
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
 import { logSlowStep } from "./slow-step";
+import { arePromptSourcesCurrent, type PromptSources } from "./stable-prefix";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
 const RELAY_WAIT_CANCELLED: RelayWaitResult = {
@@ -561,6 +562,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	/** Newest message edit the accepted frame already reflects. */
 	protected frameEditSeq = 0;
+
+	/**
+	 * Summaries and memories the accepted frame repeats (#909), as returned with the
+	 * rendered text. Reading them again later could miss a redaction in between.
+	 */
+	protected frameSources: { prompt: PromptSources; tail: PromptSources } = {
+		prompt: { summaries: [], memories: [] },
+		tail: { summaries: [], memories: [] },
+	};
+
+	/** The varying-tail object in the accepted frame's messages; it is replaced by identity. */
+	protected currentTail: import("@bound/llm").LLMMessage | undefined;
+
+	/** Fixed cache marker index in the accepted frame; no-history frames store no warm state to ask. */
+	protected currentFixedCacheIdx = -1;
 	private loopStartTime = 0;
 	private prevCacheReadTokens = 0;
 	// Loop-guard state (consecutive*/last*Signature), length-retry, and
@@ -701,26 +717,50 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	/**
 	 * Rebuild the frame in place if a message was edited since it was assembled (a
 	 * redaction, a background result), if a relayed result's row arrived with other
-	 * content, or when `force` is set. Every attempt calls this last, so a retry
-	 * never resends the old text. Returns whether it rebuilt. Stops on abort, so the
-	 * caller must not send the frame of an aborted run.
+	 * content, if a summary or memory it repeats was redacted (#909), or when `force`
+	 * is set. Every attempt calls this last, so a retry never resends the old text.
+	 * Returns whether it rebuilt. Stops on abort, so the caller must not send the
+	 * frame of an aborted run.
 	 */
 	protected async rebuildEditedFrame(frame: BoundPreparedFrame, force = false): Promise<boolean> {
-		// A no-history frame can only be re-read from the run's captured start.
-		if (this.config.noHistory && !(this.config.taskId && this.config.runStartedAt)) return false;
+		const canReread = this.canRereadFrame();
 		let rebuilt = false;
 		while (!this.aborted) {
-			const relayedRowDiffers = this.settleArrivedRelayedResults();
+			const rowsChanged =
+				canReread &&
+				(this.settleArrivedRelayedResults() ||
+					(force && !rebuilt) ||
+					hasMessageEditSince(this.ctx.db, this.config.threadId, this.frameEditSeq));
 			if (
-				!(force && !rebuilt) &&
-				!relayedRowDiffers &&
-				!hasMessageEditSince(this.ctx.db, this.config.threadId, this.frameEditSeq)
+				!rowsChanged &&
+				arePromptSourcesCurrent(this.ctx.db, this.frameSources.prompt) &&
+				arePromptSourcesCurrent(this.ctx.db, this.frameSources.tail)
 			)
 				break;
-			Object.assign(frame, await this.reassembleFrame(frame));
+			if (canReread) Object.assign(frame, await this.reassembleFrame(frame));
+			else await this.replacePromptAndTail(frame);
 			rebuilt = true;
 		}
 		return rebuilt;
+	}
+
+	/** A no-history frame can only be re-read from the run's captured start. */
+	protected canRereadFrame(): boolean {
+		return !this.config.noHistory || !!(this.config.taskId && this.config.runStartedAt);
+	}
+
+	/** For a frame whose messages cannot be re-read: keep them, and replace the text around them. */
+	private async replacePromptAndTail(frame: BoundPreparedFrame): Promise<void> {
+		const { messages } = frame;
+		const tailAt = this.currentTail ? messages.indexOf(this.currentTail) : -1;
+		const fixedCacheIdx = this.currentFixedCacheIdx;
+		const fresh = await this.reassembleFrame(frame);
+		this.currentFixedCacheIdx = fixedCacheIdx;
+		if (this.currentTail) {
+			if (tailAt >= 0) messages[tailAt] = this.currentTail;
+			else messages.push(this.currentTail);
+		}
+		Object.assign(frame, fresh, { messages, assembled: { ...fresh.assembled, messages } });
 	}
 
 	/**

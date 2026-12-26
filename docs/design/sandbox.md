@@ -97,6 +97,12 @@ Re-hydration does not load a stored row over an unsaved edit, which exists nowhe
 
 A file that disappears between the snapshot and the read of its content is recorded without a notice. It is saved if it comes back.
 
+#### Redacted files
+
+Redacting an offloaded tool result leaves a tombstone under `.tool-results/` whose content is `[redacted]` (#909). A save never stores such a path again: a run whose snapshot predates the file would otherwise write its bytes back. The change is dropped without a conflict or an unsaved-edit record, and the live file is removed. If another file may have been moved onto the path, that file's deletion is postponed until its own path changes again, so its stored copy survives. Re-storing the path is refused for good, so a later result with the same thread and call id stays inline.
+
+`removeRedactedFiles` deletes the live copy, along with any unsaved edit of it, and emits `file:changed` so that open terminals drop theirs. It runs when a `files` change is stored, whether local or synced (`subscribeRedactedFileRemoval`), after a redact request, and before each run's snapshot. `idx_files_redacted` keeps the lookup small.
+
 #### Postponed deletions
 
 A large stored file, such as an upload, can be moved or copied and then edited, so its row may be the only stored copy of content that now lives at another path. No record says where the content went, and hashes stop matching after an edit. A deletion therefore waits for every file that the same run changed and could not store, and for any recorded unsaved file that still has the deleted bytes. The record holds those paths in `waitsFor`, so a save that cannot see them (a terminal flush covers only `/home/user`) still honours it.

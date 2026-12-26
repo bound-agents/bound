@@ -9,11 +9,33 @@ import {
 	listMessagesByThread,
 	listTurnsByThread,
 } from "@bound/core";
-import type { Message } from "@bound/shared";
+import { type MountableFs, removeRedactedFiles } from "@bound/sandbox";
+import { createLogger, type Message, type TypedEventEmitter } from "@bound/shared";
 import { Hono } from "hono";
 import { traceApiStep } from "../lib/api-tracing";
 
-export function createMessagesRoutes(db: Database) {
+const logger = createLogger("@bound/web", "messages");
+
+export function createMessagesRoutes(
+	db: Database,
+	workspace?: { fs: MountableFs; eventBus: TypedEventEmitter },
+) {
+	/**
+	 * Drop live copies of redacted files (#909). A host without sync has no change
+	 * listener to do it. The redaction is stored, so a failure here is not the
+	 * request's: the next run removes the file.
+	 */
+	const clearWorkspace = async () => {
+		if (!workspace) return;
+		try {
+			await removeRedactedFiles(workspace.fs, db, workspace.eventBus);
+		} catch (error) {
+			logger.warn("Could not remove a redacted file from the workspace", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
+
 	const app = new Hono()
 
 		.get("/:threadId/messages", (c) => {
@@ -69,7 +91,7 @@ export function createMessagesRoutes(db: Database) {
 			);
 		})
 
-		.post("/:threadId/messages/:messageId/redact", (c) => {
+		.post("/:threadId/messages/:messageId/redact", async (c) => {
 			try {
 				const { threadId, messageId } = c.req.param();
 
@@ -92,6 +114,7 @@ export function createMessagesRoutes(db: Database) {
 					return c.json({ error: "Failed to redact message", details: result.error.message }, 500);
 				}
 
+				await clearWorkspace();
 				return c.json({ redacted: true, messageId });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
@@ -99,7 +122,7 @@ export function createMessagesRoutes(db: Database) {
 			}
 		})
 
-		.post("/:threadId/redact", (c) => {
+		.post("/:threadId/redact", async (c) => {
 			try {
 				const { threadId } = c.req.param();
 
@@ -116,6 +139,7 @@ export function createMessagesRoutes(db: Database) {
 					return c.json({ error: "Failed to redact thread", details: result.error.message }, 500);
 				}
 
+				await clearWorkspace();
 				return c.json({
 					redacted: true,
 					threadId,

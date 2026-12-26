@@ -265,6 +265,8 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			stableSubsectionCache: sharedStableSubsectionCache,
 			clock: assemblyClock,
 		});
+		this.currentTail = result.tailMessage;
+		this.frameSources = { prompt: result.promptSources, tail: result.tailSources };
 		const timing = buildAssemblyTiming(phaseTimings, performance.now() - assemblyStartedAt);
 
 		const fixedPlacement = this.prepareAuxCacheMarker(result.messages, cacheMarkerCaps);

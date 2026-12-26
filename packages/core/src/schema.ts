@@ -564,6 +564,14 @@ export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql:
 		sql: `CREATE INDEX IF NOT EXISTS idx_messages_mcp_shell_calls ON messages(created_at) WHERE role = 'tool_result' AND deleted = 0 AND instr(metadata, '"mcp_calls"') > 0`,
 	},
 	{
+		// #909: every read of a stored summary checks which messages it covers
+		// have since been redacted. Redacted rows are rare, so this stays tiny;
+		// without it the check reads the content of the thread's whole history.
+		name: "idx_messages_redacted",
+		table: "messages",
+		sql: "CREATE INDEX IF NOT EXISTS idx_messages_redacted ON messages(thread_id, created_at, id) WHERE content = '[redacted]'",
+	},
+	{
 		// Outbox audit, relay confirmation and drift predecessor probes must not
 		// scan the retained log once per message or candidate row.
 		name: "idx_change_log_entity_hlc",
@@ -908,6 +916,12 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	db.run(`
 		CREATE INDEX IF NOT EXISTS idx_files_modified ON files(modified_at, path)
 		WHERE deleted = 0
+	`);
+
+	// #909: every workspace save and hydration asks which files were redacted.
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_files_redacted ON files(path)
+		WHERE deleted = 1 AND content = '[redacted]'
 	`);
 
 	db.run(`

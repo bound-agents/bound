@@ -3,6 +3,35 @@ import { type Message, type MessageRole, YARD_CLIENT_CALL_ID_PREFIX } from "@bou
 import { type SqlBool, sql } from "kysely";
 import { chunkKeys, getAll, getOne, queryBuilder, withRows } from "../query-builder";
 
+/** What redaction leaves in `messages.content`. */
+export const REDACTED_CONTENT = "[redacted]";
+
+/** Spelled as a literal so the planner can use the partial `idx_messages_redacted`. */
+export const isRedacted = sql<SqlBool>`content = '[redacted]'`;
+
+/** Threads holding a redacted message. Scans `messages` unless `idx_messages_redacted` exists. */
+export function listThreadIdsWithRedactions(db: Database): string[] {
+	return getAll(
+		db,
+		queryBuilder.selectFrom("messages").select("thread_id").distinct().where(isRedacted),
+	).map((row) => row.thread_id);
+}
+
+/** When the oldest redacted message of a thread was created. */
+export function findFirstRedactedMessageCreatedAt(db: Database, threadId: string): string | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select("created_at")
+			.where("thread_id", "=", threadId)
+			.where(isRedacted)
+			.orderBy("created_at")
+			.limit(1),
+	);
+	return row?.created_at ?? null;
+}
+
 /**
  * `SELECT *` over `messages`, narrowed to the `Message` domain shape: `role` is
  * the `MessageRole` union and `deleted` is declared non-null on `Message`.
@@ -220,21 +249,60 @@ export function findFirstMessageContentByThreadAndRole(
 	);
 }
 
+/** Id of the message {@link findFirstMessageContentByThreadAndRole} reads. */
+export function findFirstMessageIdByThreadAndRole(
+	db: Database,
+	threadId: string,
+	role: string,
+): string | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select("id")
+			.where("thread_id", "=", threadId)
+			.where("role", "=", role)
+			.orderBy("created_at")
+			.limit(1),
+	);
+	return row?.id ?? null;
+}
+
+interface SummaryDeltaRow {
+	id: string;
+	role: string;
+	content: string;
+	created_at: string;
+}
+
 /**
  * #480: summary-extraction delta. Live rows strictly after the composite
  * `(created_at, id)` cursor, in that deterministic order. The `id` tiebreak
  * keeps equal-timestamp rows distinguishable: a row sharing the cursor's
  * timestamp but sorting after its id is still delivered. A null cursor reads
  * the whole live thread. Deleted rows never enter summary input.
+ *
+ * Rows are read newest first until `enough` returns true, so rebuilding the
+ * summary of a long thread reads only what fits its prompt (#909). Content is
+ * cut to what that prompt can show: nothing for other roles, and the start of a
+ * tool result.
  */
 export function listSummaryDeltaByThread(
 	db: Database,
 	threadId: string,
 	cursor: { createdAt: string; id: string } | null,
-): Array<{ id: string; role: string; content: string; created_at: string }> {
+	enough: (row: SummaryDeltaRow) => boolean = () => false,
+): SummaryDeltaRow[] {
 	let q = queryBuilder
 		.selectFrom("messages")
-		.select(["id", "role", "content", "created_at"])
+		.select([
+			"id",
+			"role",
+			sql<string>`CASE WHEN role IN ('user', 'assistant', 'tool_call') THEN content WHEN role = 'tool_result' THEN substr(content, 1, 1000) ELSE '' END`.as(
+				"content",
+			),
+			"created_at",
+		])
 		.where("thread_id", "=", threadId)
 		.where("deleted", "=", 0);
 	if (cursor) {
@@ -246,7 +314,43 @@ export function listSummaryDeltaByThread(
 			]),
 		);
 	}
-	return getAll(db, q.orderBy("created_at", "asc").orderBy("id", "asc"), threadId);
+	return withRows(
+		db,
+		q.orderBy("created_at", "desc").orderBy("id", "desc"),
+		(rows) => {
+			const read: SummaryDeltaRow[] = [];
+			for (const row of rows) {
+				read.push(row);
+				if (enough(row)) break;
+			}
+			return read.reverse();
+		},
+		threadId,
+	);
+}
+
+/** Live rows per role in the same window, without their content. */
+export function countSummaryDeltaByRole(
+	db: Database,
+	threadId: string,
+	cursor: { createdAt: string; id: string } | null,
+): Map<string, number> {
+	let q = queryBuilder
+		.selectFrom("messages")
+		.select((eb) => ["role", eb.fn.countAll<number>().as("count")])
+		.where("thread_id", "=", threadId)
+		.where("deleted", "=", 0)
+		.groupBy("role");
+	if (cursor) {
+		const { createdAt, id } = cursor;
+		q = q.where((eb) =>
+			eb.or([
+				eb("created_at", ">", createdAt),
+				eb.and([eb("created_at", "=", createdAt), eb("id", ">", id)]),
+			]),
+		);
+	}
+	return new Map(getAll(db, q, threadId).map((row) => [row.role, row.count]));
 }
 
 /** #480: count of live rows after the summary cursor (same predicate as {@link listSummaryDeltaByThread}). */

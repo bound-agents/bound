@@ -192,6 +192,7 @@ describe("TurnStateStore isolation from caller mutation", () => {
 			systemPrompt: "sys",
 			cacheMessagePositions: [],
 			fixedCacheIdx: -1,
+			promptSources: { summaries: [], memories: [] },
 			history: { lastMessageCreatedAt: "2026-04-23T10:00:00Z", liveCount: 2, editSeq: 0 },
 			key: {
 				toolFingerprint: "fp",

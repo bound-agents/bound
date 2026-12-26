@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, insertRow } from "@bound/core";
+import { createClusterFs } from "@bound/sandbox";
+import { buildOffloadMessage, offloadToolResultPath, TypedEventEmitter } from "@bound/shared";
 import { createMessagesRoutes } from "../messages";
 
 // createMessagesRoutes serves the per-thread message list and the redaction
@@ -138,6 +140,31 @@ describe("messages routes", () => {
 	});
 
 	describe("POST /:threadId/messages/:messageId/redact", () => {
+		for (const target of ["/t1/messages/r1/redact", "/t1/redact"]) {
+			it(`removes the saved tool result from the live workspace (${target})`, async () => {
+				const { fs } = createClusterFs({ db, siteId: SITE, hostName: "h", syncEnabled: false });
+				const path = offloadToolResultPath("t1", "call-1");
+				const now = "2026-07-04T00:00:01.000Z";
+				seedThread(db, "t1");
+				seedMessage(db, "r1", "t1", buildOffloadMessage(path, 60_000, "read"), now);
+				db.run("UPDATE messages SET role = 'tool_result', tool_name = 'call-1'");
+				insertRow(
+					db,
+					"files",
+					{ id: path, path, content: "secret", size_bytes: 6, created_at: now, modified_at: now },
+					SITE,
+				);
+				await fs.writeFile(path, "secret");
+				const eventBus = new TypedEventEmitter();
+				const changed: string[] = [];
+				eventBus.on("file:changed", (event) => changed.push(`${event.operation}:${event.path}`));
+				const res = await post(createMessagesRoutes(db, { fs, eventBus }), target);
+				expect(res.status).toBe(200);
+				expect(await fs.exists(path)).toBe(false);
+				expect(changed).toEqual([`deleted:${path}`]);
+			});
+		}
+
 		it("redacts a single message", async () => {
 			seedThread(db, "t1");
 			seedMessage(db, "m1", "t1", "secret", "2026-07-04T00:00:01.000Z");

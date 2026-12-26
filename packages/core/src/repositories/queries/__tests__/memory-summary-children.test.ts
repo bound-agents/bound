@@ -81,6 +81,7 @@ describe("listSummaryChildrenForStaleness", () => {
 			{
 				parent: "parent-1",
 				child_key: "child-1",
+				child_id: "m-child",
 				child_value: "child body",
 				child_modified_at: "2026-03-03T00:00:00.000Z",
 				tier: "detail",

@@ -15,7 +15,7 @@ import { LLMError, ModelRouter } from "@bound/llm";
 import { relaySchema } from "@bound/shared";
 import { MainAgentLoop } from "../agent-loop";
 import { AuxAgentLoop } from "../aux-agent-loop";
-import { redactMessage } from "../redaction";
+import { redactMessage, redactThread } from "../redaction";
 import type { AgentLoopConfig } from "../types";
 
 const SITE = "test-site-id";
@@ -37,7 +37,7 @@ class CapturingBackend implements LLMBackend {
 	readonly calls: ChatParams[] = [];
 	readonly script: Array<(params: ChatParams) => StreamChunk[] | Promise<StreamChunk[]>> = [];
 	refreshAuth?: () => Promise<boolean>;
-	countTokens?: () => Promise<number | null>;
+	countTokens?: (params: ChatParams) => Promise<number | null>;
 	constructor(
 		private readonly vision = false,
 		private readonly maxContext = 200_000,
@@ -379,6 +379,45 @@ describe("warm state validity (#884)", () => {
 		expect(JSON.parse(debug.context_debug).contextWindow).toBe(100_000);
 	});
 
+	/** Relay one run to two silent hosts, calling `between` once the first was asked. Returns both payloads. */
+	const relayToTwoHosts = async (between: () => void): Promise<string[]> => {
+		for (const site of ["peer-1", "peer-2"]) {
+			db.run(
+				"INSERT INTO hosts (site_id,host_name,models,work_spool_capable,online_at,modified_at,deleted) VALUES (?,?,?,1,?,?,0)",
+				[
+					site,
+					site,
+					JSON.stringify([
+						{
+							id: "m1",
+							logical_model: "m1",
+							route_id: `${site}:p:m1`,
+							capabilities: backend.capabilities(),
+						},
+					]),
+					now(),
+					now(),
+				],
+			);
+		}
+		let done = false;
+		onLog = (message) => {
+			if (done || message !== "RELAY_STREAM: request enqueued") return;
+			done = true;
+			between();
+		};
+		await run({ modelId: "m1" });
+		return (
+			db
+				.query(
+					"SELECT payload FROM durable_work WHERE kind = 'inference' ORDER BY created_at, rowid",
+				)
+				.all() as Array<{ payload: string }>
+		)
+			.map((row) => row.payload)
+			.filter((payload) => !payload.includes("You are maintaining a running summary"));
+	};
+
 	describe("an edit between attempts of one model call", () => {
 		let secretId: string;
 		const redact = () => {
@@ -523,41 +562,7 @@ describe("warm state validity (#884)", () => {
 		});
 
 		it("is honored by the next relay host", async () => {
-			for (const site of ["peer-1", "peer-2"]) {
-				db.run(
-					"INSERT INTO hosts (site_id,host_name,models,work_spool_capable,online_at,modified_at,deleted) VALUES (?,?,?,1,?,?,0)",
-					[
-						site,
-						site,
-						JSON.stringify([
-							{
-								id: "m1",
-								logical_model: "m1",
-								route_id: `${site}:p:m1`,
-								capabilities: backend.capabilities(),
-							},
-						]),
-						now(),
-						now(),
-					],
-				);
-			}
-			let done = false;
-			onLog = (message) => {
-				if (done || message !== "RELAY_STREAM: request enqueued") return;
-				done = true;
-				redact();
-			};
-			await run({ modelId: "m1" });
-			const payloads = (
-				db
-					.query(
-						"SELECT payload FROM durable_work WHERE kind = 'inference' ORDER BY created_at, rowid",
-					)
-					.all() as Array<{ payload: string }>
-			)
-				.map((row) => row.payload)
-				.filter((payload) => !payload.includes("You are maintaining a running summary"));
+			const payloads = await relayToTwoHosts(redact);
 			expect(payloads.map((payload) => JSON.parse(payload).route_id)).toEqual([
 				"peer-1:p:m1",
 				"peer-2:p:m1",
@@ -565,6 +570,166 @@ describe("warm state validity (#884)", () => {
 			expect(payloads[0]).toContain(SECRET);
 			expect(payloads[1]).toContain("[redacted]");
 			expect(payloads[1]).not.toContain(SECRET);
+		});
+	});
+
+	/** Text the prompt repeats from elsewhere (#909): erasing it edits no row of this thread. */
+	describe("redacting text quoted from another thread", () => {
+		const addSibling = () => {
+			const when = now();
+			db.run(
+				"INSERT INTO threads (id,user_id,interface,host_origin,created_at,last_message_at,modified_at,summary,summary_through) VALUES ('sib','u','web','h',?,?,?,?,?)",
+				[when, when, when, `recap: ${SECRET}`, when],
+			);
+			db.run(
+				"INSERT INTO messages (id,thread_id,role,content,host_origin,created_at,modified_at,deleted) VALUES ('sib-m','sib','user',?,'h',?,?,0)",
+				[SECRET, when, when],
+			);
+		};
+		const addPinnedMemory = () =>
+			db.run(
+				"INSERT INTO semantic_memory (id,key,value,source,tier,created_at,modified_at,deleted) VALUES ('mem','note',?,'sib','pinned',?,?,0)",
+				[SECRET, at(1), at(1)],
+			);
+		const redactSibling = () => expect(redactMessage(db, "sib-m", SITE).ok).toBe(true);
+		const places = {
+			"a sibling summary in the prompt": { put: addSibling, erase: redactSibling, part: "system" },
+			"a sibling summary in the tail": {
+				put: () => {
+					addSibling();
+					// Summarized before and idle since, so sibling news goes to the tail.
+					db.run("UPDATE threads SET summary = 'own', summary_through = ? WHERE id = ?", [
+						at(0),
+						threadId,
+					]);
+				},
+				erase: redactSibling,
+				part: "messages",
+			},
+			"a sibling title in the tail": {
+				put: () => {
+					addSibling();
+					db.run(
+						"UPDATE threads SET title = ?, summary = NULL, summary_through = NULL WHERE id = 'sib'",
+						[`About ${SECRET}`],
+					);
+				},
+				erase: redactSibling,
+				part: "messages",
+			},
+			"a pinned memory": {
+				put: addPinnedMemory,
+				erase: () => expect(redactThread(db, "sib", SITE).ok).toBe(true),
+				part: "system",
+			},
+		} as const;
+		const part = (call: number, name: "system" | "messages") =>
+			JSON.stringify(backend.calls[call]?.[name]);
+		const whole = (call: number) =>
+			JSON.stringify([backend.calls[call]?.system, backend.calls[call]?.messages]);
+
+		for (const [name, place] of Object.entries(places)) {
+			describe(name, () => {
+				const runs = {
+					"a main run": () => run(probeTools()),
+					"an auxiliary run": () => run(probeTools(), AuxAgentLoop as never),
+					"a no-history task run": () =>
+						run({ ...probeTools(), noHistory: true, taskId: "task", runStartedAt: at(0) }),
+					"a no-history run that cannot re-read its rows": () =>
+						run({ ...probeTools(), noHistory: true }),
+				};
+				beforeEach(() => {
+					place.put();
+					add("user", "the question", at(1));
+				});
+
+				for (const [kind, start] of Object.entries(runs)) {
+					it(`is not resent by a retry of ${kind}`, async () => {
+						backend.script.push(() => {
+							place.erase();
+							throw new LLMError("server error", "p", 503);
+						});
+						await start();
+						expect(backend.calls).toHaveLength(2);
+						expect(part(0, place.part)).toContain(SECRET);
+						expect(whole(1)).not.toContain(SECRET);
+					});
+
+					it(`is not resent after a tool call in ${kind}, which keeps its result`, async () => {
+						backend.script.push(() => toolCall("call-1"));
+						onProbe = place.erase;
+						await start();
+						expect(backend.calls).toHaveLength(2);
+						expect(part(0, place.part)).toContain(SECRET);
+						expect(whole(1)).not.toContain(SECRET);
+						expect(whole(1)).toContain("probed");
+					});
+				}
+
+				it("is not sent by the next turn of a warm thread", async () => {
+					await run();
+					expect(part(0, place.part)).toContain(SECRET);
+					place.erase();
+					add("user", "second", now());
+					await run();
+					expect(whole(1)).not.toContain(SECRET);
+					// The tail is rebuilt every turn, so only quoted prompt text costs a rebuild.
+					expect(paths[1]).toEqual(
+						place.part === "system"
+							? { path: "cold", reason: "source-redacted" }
+							: { path: "warm", reason: "warm-eligible" },
+					);
+					add("user", "third", now());
+					await run();
+					expect(paths[2]).toEqual({ path: "warm", reason: "warm-eligible" });
+				});
+
+				it("is not sent to the next relay host", async () => {
+					const payloads = await relayToTwoHosts(place.erase);
+					expect(payloads).toHaveLength(2);
+					expect(payloads[0]).toContain(SECRET);
+					expect(payloads[1]).not.toContain(SECRET);
+				});
+			});
+		}
+
+		it("checks the refreshed tail, not the first one", async () => {
+			add("user", "the question", at(1));
+			db.run("UPDATE threads SET summary = 'own', summary_through = ? WHERE id = ?", [
+				at(0),
+				threadId,
+			]);
+			backend.script.push(() => toolCall("call-1"));
+			onProbe = () => {
+				addSibling();
+				// The run's own rows end the idle period that puts sibling news in the tail.
+				db.run("UPDATE threads SET last_message_at = ? WHERE id = ?", [at(0), threadId]);
+			};
+			// Counting starts after the refresh, so only the refreshed tail can hold the summary.
+			const counted: string[] = [];
+			backend.countTokens = async (params) => {
+				counted.push(JSON.stringify(params.messages));
+				if (counted.length === 2) redactSibling();
+				return 10;
+			};
+			await run(probeTools());
+			expect(backend.calls).toHaveLength(2);
+			expect(counted[0]).not.toContain(SECRET);
+			expect(counted[1]).toContain(SECRET);
+			expect(whole(1)).not.toContain(SECRET);
+		});
+
+		it("keeps a thread warm across an ordinary memory edit", async () => {
+			addPinnedMemory();
+			add("user", "first", at(1));
+			await run();
+			db.run("UPDATE semantic_memory SET value = 'edited', modified_at = ? WHERE id = 'mem'", [
+				now(),
+			]);
+			add("user", "second", now());
+			await run();
+			expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+			expect(backend.calls[1].system).toBe(backend.calls[0].system);
 		});
 	});
 });

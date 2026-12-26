@@ -300,16 +300,33 @@ export function insertRow<T extends SyncedTableName>(
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
 }
 
+/** `now`, or one millisecond past `stored` when that is later, so last-writer-wins peers accept the write. */
+function timestampAfter(stored: unknown): string {
+	const now = Date.now();
+	const previous = typeof stored === "string" ? Date.parse(stored) : Number.NaN;
+	return new Date(previous >= now ? previous + 1 : now).toISOString();
+}
+
 export function updateRow<T extends SyncedTableName>(
 	db: Database,
 	table: T,
 	id: string,
 	updates: Partial<SyncedTableRowMap[T]>,
 	siteId: string,
-	options?: { modifiedAt?: string },
+	options?: {
+		modifiedAt?: string;
+		/** Outrank the stored version even if its clock ran ahead of this host's. */
+		supersede?: boolean;
+	},
 ): void {
 	const txFn = db.transaction(() => {
-		const now = options?.modifiedAt ?? new Date().toISOString();
+		let now = options?.modifiedAt ?? new Date().toISOString();
+		if (options?.supersede) {
+			const stored = db
+				.query(`SELECT modified_at FROM ${table} WHERE ${getPkColumn(table)} = ?`)
+				.get(id) as { modified_at: string | null } | null;
+			now = timestampAfter(stored?.modified_at);
+		}
 		const updatesWithModified = { ...updates, modified_at: now };
 
 		const updateKeys = Object.keys(updatesWithModified);
@@ -412,8 +429,15 @@ export function updateRowIf<T extends SyncedTableName>(
  * Run `fn` inside a SQLite transaction. Returns whatever `fn` returns. The transaction
  * commits if `fn` returns normally and rolls back if it throws. Nested transactions use
  * savepoints, and changelog notifications are delayed until the outer commit.
+ *
+ * A listener that throws makes this throw although the data is committed, unless
+ * `onListenerError` is given.
  */
-export function withTx<T>(db: Database, fn: () => T): T {
+export function withTx<T>(
+	db: Database,
+	fn: () => T,
+	options?: { onListenerError?: (error: unknown) => void },
+): T {
 	const scopes = pendingChangeLogEvents.get(db) ?? [];
 	const scope: ChangeLogDispatchScope = { events: [], draining: false };
 	scopes.push(scope);
@@ -429,6 +453,9 @@ export function withTx<T>(db: Database, fn: () => T): T {
 			// reentrant committed writes join the tail of this FIFO.
 			try {
 				drainChangeLogEvents(scope);
+			} catch (error) {
+				if (!options?.onListenerError) throw error;
+				options.onListenerError(error);
 			} finally {
 				pendingChangeLogEvents.delete(db);
 			}

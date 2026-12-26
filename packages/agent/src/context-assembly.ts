@@ -67,7 +67,10 @@ import {
 	hashStableVolatileInputs,
 	hashSystemPromptString,
 	loadClusterModels,
+	type PromptSources,
 	projectStableVolatileInputs,
+	quoteSummaries,
+	renderedMemories,
 	STABLE_PREFIX_DRIFT_VERSION,
 	type StableSubsectionCache,
 } from "./stable-prefix";
@@ -107,6 +110,7 @@ import {
 	shouldInjectCrossThreadSummaries,
 	type TieredEnrichment,
 	toRelevantMemoryDebug,
+	UNTITLED_THREAD,
 	wrapVolatileContext,
 } from "./summary-extraction.js";
 import { buildStaticSystemParts } from "./system-parts";
@@ -572,6 +576,13 @@ export interface ContextAssemblyResult {
 	 * identity.
 	 */
 	tailMessage: LLMMessage;
+	/**
+	 * Stored text `systemPrompt` repeats (#909). A caller that keeps the prompt
+	 * for later calls must drop it once `arePromptSourcesCurrent` fails.
+	 */
+	promptSources: PromptSources;
+	/** The same for `tailMessage`, for a caller that sends this frame again. */
+	tailSources: PromptSources;
 	/** Volatile context token estimate for warm-path reuse */
 	volatileTokenEstimate?: number;
 }
@@ -599,6 +610,10 @@ export interface VolatileContext {
 	 * of the stable subsection for the TTL window.
 	 */
 	stableCrossThreadSeedLines: string[] | undefined;
+	/** Stored text `stableContent` repeats (#909). */
+	stableSources: PromptSources;
+	/** Stored text `varyingContent` repeats. */
+	varyingSources: PromptSources;
 	/**
 	 * Varying lines: per-thread / per-turn content. Working Knowledge update
 	 * markers, Live State (cross-thread digest, task digest, file
@@ -1406,6 +1421,23 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			stableCrossThreadSummaries.length > 0
 				? renderCrossThreadSummaries(stableCrossThreadSummaries).lines
 				: undefined,
+		stableSources: {
+			summaries: quoteSummaries(params.db, stableCrossThreadSummaries),
+			memories: renderedMemories({ pinned: pinned.entries, summaries: summaries.entries }),
+		},
+		varyingSources: {
+			summaries: quoteSummaries(params.db, varyingCrossThreadSummaries),
+			// Only heartbeats show stale children's text in the tail.
+			memories: renderedMemories({
+				pinned: params.taskType === "heartbeat" ? [...staleChildrenMap.values()].flat() : [],
+				summaries: [],
+			}),
+			// An untitled thread shows a placeholder or its id, which repeats no text.
+			titles: [
+				...digest.entries.map(({ threadId, title }) => ({ threadId, title })),
+				...fileEntries.map(({ threadId, threadTitle }) => ({ threadId, title: threadTitle })),
+			].filter(({ threadId, title }) => title !== UNTITLED_THREAD && title !== threadId),
+		},
 		varyingContent,
 		tokenEstimate,
 		stableTokenEstimate,
@@ -2014,6 +2046,7 @@ function assembleContextInner(
 	// fingerprint) were collected. A cache hit carries the original render
 	// time; the drift detector opens its change_log window there (#303).
 	let stableRenderedAtMs: number | undefined;
+	let promptSources: PromptSources = { summaries: [], memories: [] };
 
 	const tailParams: BuildVolatileContextParams = {
 		db,
@@ -2032,6 +2065,7 @@ function assembleContextInner(
 		nowMs: assemblyNowMs,
 	};
 	const volatileCtx = buildVolatileContext(tailParams);
+	let tailSources = volatileCtx.varyingSources;
 	// R-VC27 selection surfaced into ContextDebugInfo.relevantMemory (#179).
 	const relevantMemoryDebug: RelevantMemoryDebugEntry[] = volatileCtx.relevantMemory;
 
@@ -2067,6 +2101,7 @@ function assembleContextInner(
 				volatileCtx.stableCrossThreadSeedLines !== undefined
 					? { crossThreadLines: volatileCtx.stableCrossThreadSeedLines }
 					: {},
+			quotes: volatileCtx.stableSources.summaries,
 			// The assembly clock, not the wall clock, decides cache
 			// freshness and stamps the render time (R-UD4 purity).
 			nowMs: assemblyNowMs,
@@ -2096,6 +2131,7 @@ function assembleContextInner(
 			cachedStable?.inputFingerprint ?? volatileCtx.stablePrefixInputFingerprint;
 		stableSubsectionHash = hashSystemPromptString(stableContentForWire);
 		stableRenderedAtMs = cachedStable?.renderedAtMs ?? assemblyNowMs;
+		promptSources = cachedStable?.sources ?? volatileCtx.stableSources;
 
 		suffixContent = volatileCtx.varyingContent;
 		crossThreadSources = volatileCtx.crossThreadSources;
@@ -2122,6 +2158,7 @@ function assembleContextInner(
 		stablePrefixInputFingerprint = volatileCtx.stablePrefixInputFingerprint;
 		stableSubsectionHash = hashSystemPromptString(volatileCtx.stableContent);
 		stableRenderedAtMs = assemblyNowMs;
+		promptSources = volatileCtx.stableSources;
 		if (volatileCtx.stableContent.length > 0) systemParts.push(volatileCtx.stableContent);
 		// Stable and varying enrichment combined, for debug parity.
 		sections.push({ name: "volatile-enrichment", tokens: countEnrichmentTokens(volatileCtx) });
@@ -2197,6 +2234,7 @@ function assembleContextInner(
 		const reducedTail: LLMMessage = { role: "developer", content: reduced.varyingContent };
 		assembled[assembled.indexOf(tailMessage)] = reducedTail;
 		tailMessage = reducedTail;
+		tailSources = reduced.varyingSources;
 		const enrichmentSection = sections.find((s) => s.name === "volatile-enrichment");
 		if (enrichmentSection) enrichmentSection.tokens = countEnrichmentTokens(reduced);
 	}
@@ -2554,6 +2592,8 @@ function assembleContextInner(
 				annotationState,
 				systemPrompt,
 				tailMessage,
+				promptSources,
+				tailSources,
 				...(suffixContent !== undefined
 					? { volatileTokenEstimate: countTokens(suffixContent) }
 					: {}),
@@ -2620,6 +2660,8 @@ function assembleContextInner(
 		annotationState,
 		systemPrompt,
 		tailMessage,
+		promptSources,
+		tailSources,
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),
 		debug: {
 			contextWindow: contextWindow,
