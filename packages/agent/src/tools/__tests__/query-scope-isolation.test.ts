@@ -139,7 +139,62 @@ const SHAPES: Record<string, (t: string, x: (c: string) => string, c: string) =>
 		`SELECT id FROM (SELECT id, ${c} FROM ${t} UNION ALL SELECT id, ${c} FROM ${t}) WHERE ${x(c)} IS NULL`,
 };
 
+/** Every way to spell a call to the table-valued function `name`. */
+const callForms = (name: string): string[] => [
+	`SELECT * FROM ${name}('SELECT 1')`,
+	`SELECT * FROM ${name.toUpperCase()} ('SELECT 1')`,
+	`SELECT * FROM "${name}"('SELECT 1')`,
+	`SELECT * FROM [${name}]('SELECT 1')`,
+	`SELECT * FROM \`${name}\`('SELECT 1')`,
+	`SELECT * FROM '${name}'('SELECT 1')`,
+	`SELECT * FROM main.${name}('SELECT 1')`,
+	`SELECT * FROM "main"."${name}"('SELECT 1')`,
+	`SELECT * FROM main./* c */${name}/* c */('SELECT 1') AS x`,
+	`WITH q AS (SELECT * FROM ${name}('SELECT 1')) SELECT count(*) FROM q`,
+	`SELECT (SELECT count(*) FROM ${name}('SELECT 1')) FROM messages`,
+	`SELECT * FROM '${name}' WHERE stmt = 'SELECT 1'`,
+	`SELECT count(*) FROM json_each('[1]'), ${name}('SELECT 1')`,
+];
+
+/**
+ * Whether this SQLite build has the table-valued function `name`, found by
+ * compiling a call to it. `bytecode` and `tables_used` need
+ * SQLITE_ENABLE_BYTECODE_VTAB, which macOS's SQLite sets and the one Bun
+ * bundles on Linux and Windows does not.
+ */
+function buildHasFunction(name: string): boolean {
+	const db = new Database(":memory:");
+	try {
+		db.prepare(`SELECT * FROM ${name}('SELECT 1')`).finalize();
+		return true;
+	} catch (error) {
+		if (error instanceof Error && error.message === `no such table: ${name}`) return false;
+		throw error;
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Make `db` behave like a build without the function `name`: SQLite compiles
+ * every mention of it, and every module lookup, under a name no build has.
+ */
+function withoutFunction(db: Database, name: string): Database {
+	const prepare = db.prepare.bind(db);
+	const renamed = ((text: string, ...rest: []) =>
+		prepare(
+			text
+				.replace(new RegExp(`\\b${name}\\b`, "gi"), "$&_absent")
+				.replace("pragma_module_list WHERE name = ?", "$& || '_absent'"),
+			...rest,
+		)) as typeof db.prepare;
+	db.prepare = renamed;
+	db.query = renamed as typeof db.query;
+	return db;
+}
+
 let dir: string;
+let filename: string;
 let ro: Database;
 
 function insert(db: Database, table: string, row: Record<string, unknown>): void {
@@ -152,7 +207,7 @@ function insert(db: Database, table: string, row: Record<string, unknown>): void
 
 beforeAll(() => {
 	dir = mkdtempSync(join(tmpdir(), "query-scope-isolation-"));
-	const filename = join(dir, "scope.db");
+	filename = join(dir, "scope.db");
 	const db = new Database(filename);
 	applySchema(db);
 	applyMetricsSchema(db);
@@ -271,23 +326,44 @@ describe("scoped query isolation (#843)", () => {
 	});
 
 	describe.each(["bytecode", "tables_used"])("%s()", (name) => {
-		it.each([
-			`SELECT * FROM ${name}('SELECT 1')`,
-			`SELECT * FROM ${name.toUpperCase()} ('SELECT 1')`,
-			`SELECT * FROM "${name}"('SELECT 1')`,
-			`SELECT * FROM [${name}]('SELECT 1')`,
-			`SELECT * FROM \`${name}\`('SELECT 1')`,
-			`SELECT * FROM '${name}'('SELECT 1')`,
-			`SELECT * FROM main.${name}('SELECT 1')`,
-			`SELECT * FROM "main"."${name}"('SELECT 1')`,
-			`SELECT * FROM main./* c */${name}/* c */('SELECT 1') AS x`,
-			`WITH q AS (SELECT * FROM ${name}('SELECT 1')) SELECT count(*) FROM q`,
-			`SELECT (SELECT count(*) FROM ${name}('SELECT 1')) FROM messages`,
-			`SELECT * FROM '${name}' WHERE stmt = 'SELECT 1'`,
-			`SELECT count(*) FROM json_each('[1]'), ${name}('SELECT 1')`,
-		])("is refused: %s", (sql) => {
-			expect(alice(sql)).toStartWith("Error: permission denied");
-			expect(runReadOnlyQuery(ro, sql).content).not.toStartWith("Error");
+		/** The whole reply is SQLite's error, so it carries no rows. */
+		const missing = new RegExp(
+			`^Error: Query error: no such table: (main\\.)?${name}(_absent)?$`,
+			"i",
+		);
+
+		if (buildHasFunction(name)) {
+			it.each(callForms(name))("is refused: %s", (sql) => {
+				expect(alice(sql)).toStartWith("Error: permission denied");
+				expect(runReadOnlyQuery(ro, sql).content).not.toStartWith("Error");
+			});
+		} else {
+			it.each(callForms(name))("does not exist in this SQLite build: %s", (sql) => {
+				expect(alice(sql)).toMatch(missing);
+				expect(runReadOnlyQuery(ro, sql).content).toMatch(missing);
+			});
+		}
+
+		describe("on a build without it (simulated)", () => {
+			let bare: Database;
+			const scoped = (sql: string) => runReadOnlyQuery(bare, sql, { userIds: ["alice"] }).content;
+			beforeAll(() => {
+				bare = withoutFunction(openReadOnlySource({ kind: "file", filename }), name);
+			});
+			afterAll(() => bare.close());
+
+			it.each(callForms(name))("returns an error and no rows: %s", (sql) => {
+				expect(scoped(sql)).toMatch(missing);
+				expect(runReadOnlyQuery(bare, sql).content).toMatch(missing);
+			});
+
+			it("leaves ordinary scoped queries working, virtual tables included", () => {
+				expect(bare.query("SELECT 1 FROM pragma_module_list WHERE name = ?").get(name)).toBeNull();
+				expect(scoped("SELECT id FROM messages")).toBe("id\nmessages-alice\n");
+				expect(scoped("SELECT m.id, j.value FROM messages m, json_each('[7]') j")).toBe(
+					"id\tvalue\nmessages-alice\t7\n",
+				);
+			});
 		});
 
 		it("stays usable as a search term", () => {
