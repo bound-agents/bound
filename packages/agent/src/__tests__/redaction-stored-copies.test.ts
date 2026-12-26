@@ -164,7 +164,10 @@ describe("an erased memory in a frozen prompt prefix", () => {
 		const view = reader();
 		expect(view()).toContain(SECRET);
 		redactThread(db, "t1", "A");
-		updateRow(db, "semantic_memory", "mem", { value: "clean", deleted: 0 }, "A");
+		// Only a host without the permanent-row rule (#914) still stores this.
+		db.run(
+			"UPDATE semantic_memory SET value = 'clean', deleted = 0, modified_at = '2099-01-01T00:00:00.000Z' WHERE id = 'mem'",
+		);
 		expect(view()).not.toContain(SECRET);
 	});
 

@@ -12,8 +12,9 @@ export interface MemoryVersion {
 
 /**
  * Whether redaction erased any of these memories after they were read (#909).
- * Ordinary edits and deletions do not count. An erased key can be written again,
- * so a changed row is also looked up in the change log.
+ * Ordinary edits and deletions do not count. A host without the permanent-row rule
+ * (#914) can write an erased row again, so a changed row is also looked up in the
+ * change log.
  */
 export function wasAnyMemoryErased(db: Database, read: ReadonlyArray<MemoryVersion>): boolean {
 	const versions = new Map(read.map((memory) => [memory.id, memory.modifiedAt]));
@@ -64,15 +65,14 @@ export function listMemoryValues(db: Database): Array<{ value: string }> {
 	);
 }
 
-export function findMemoryValueByKey(db: Database, key: string): { value: string } | null {
-	return getOne(
-		db,
-		queryBuilder
-			.selectFrom("semantic_memory")
-			.select("value")
-			.where("key", "=", key)
-			.where("deleted", "=", 0),
-	);
+/** Value of the live entry for a key in one namespace (null = main agent). */
+export function findMemoryValueByKey(
+	db: Database,
+	key: string,
+	agentId: string | null = null,
+): { value: string } | null {
+	const row = findActiveMemoryEntryByKey(db, key, agentId);
+	return row && { value: row.value };
 }
 
 export function countMemoryByKeyPrefix(db: Database, keyPattern: string): number {
@@ -88,14 +88,19 @@ export function countMemoryByKeyPrefix(db: Database, keyPattern: string): number
 }
 
 /**
- * Entry id for a key, including soft-deleted rows (used to avoid UNIQUE
- * violations before re-inserting). Intentionally omits the `deleted = 0` filter.
+ * Where a write to `key` goes: the row to update, or null to insert one. `redacted`
+ * means the key only has a redacted row, which never takes text again (#914). A
+ * person or agent must then get an error; an automatic writer skips the key.
+ * Update `row.id`, which need not be the ID derived from the key (#932).
  */
-export function findMemoryIdByKeyIncludingDeleted(
+export function findMemoryWriteTarget(
 	db: Database,
 	key: string,
-): { id: string } | null {
-	return getOne(db, queryBuilder.selectFrom("semantic_memory").select("id").where("key", "=", key));
+	agentId: string | null,
+): { redacted: true } | { redacted: false; row: MemoryEntryRow | null } {
+	const row = findMemoryEntryByKeyIncludingDeleted(db, key, agentId);
+	if (row?.deleted === 1 && row.value === REDACTED_CONTENT) return { redacted: true };
+	return { redacted: false, row };
 }
 
 /**
@@ -271,7 +276,10 @@ export function listMemoryEntries(
 	return { rows, total: count?.n ?? 0 };
 }
 
-/** Entry for a key in one namespace, including a soft-deleted tombstone. */
+/**
+ * Entry for a key in one namespace: a live row if there is one, else a forgotten
+ * row, else a redacted one. The newest wins among equals, then the lowest ID.
+ */
 export function findMemoryEntryByKeyIncludingDeleted(
 	db: Database,
 	key: string,
@@ -283,7 +291,12 @@ export function findMemoryEntryByKeyIncludingDeleted(
 			.selectFrom("semantic_memory")
 			.select([...memoryEntryColumns])
 			.where("key", "=", key)
-			.where("agent_id", agentId === null ? "is" : "=", agentId),
+			.where("agent_id", agentId === null ? "is" : "=", agentId)
+			.orderBy(sql`deleted = 0`, "desc")
+			.orderBy(sql`value = ${REDACTED_CONTENT}`)
+			.orderBy("modified_at", "desc")
+			.orderBy("id")
+			.limit(1),
 	) as MemoryEntryRow | null;
 }
 

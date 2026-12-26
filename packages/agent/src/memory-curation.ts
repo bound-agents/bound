@@ -14,7 +14,7 @@ import {
 	countPinnedMemoryInNamespace,
 	findActiveAgentByName,
 	findActiveMemoryEntryByKey,
-	findMemoryEntryByKeyIncludingDeleted,
+	findMemoryWriteTarget,
 	insertRow,
 	isCanonicalRelation,
 	listActiveAgentIdentities,
@@ -98,8 +98,13 @@ export function checkPinnedCaps(
 	return null;
 }
 
+/** Told to a person or agent whose write names a redacted key (#914). */
+export function redactedKeyMessage(key: string): string {
+	return `memory key "${key}" was redacted and cannot be used again. Nothing was saved. Use a different key.`;
+}
+
 /** Deterministic row id for a key in a namespace (null = main agent). */
-function memoryEntryId(key: string, agentId: string | null): string {
+export function memoryEntryId(key: string, agentId: string | null): string {
 	return deterministicUUID(BOUND_NAMESPACE, agentId === null ? key : `${key}\x00${agentId}`);
 }
 
@@ -263,11 +268,13 @@ export function setCuratedMemory(
 	const { agentId } = ns.value;
 	const key = input.key;
 
-	const existingAny = findMemoryEntryByKeyIncludingDeleted(db, key, agentId);
+	const target = findMemoryWriteTarget(db, key, agentId);
+	const existingAny = target.redacted ? null : target.row;
 	const existing = existingAny && existingAny.deleted === 0 ? existingAny : null;
 	if (!existing && input.value === undefined) {
 		return fail(404, `Memory not found: ${key}`);
 	}
+	if (target.redacted) return fail(409, redactedKeyMessage(key));
 	const previousTier: MemoryTier | null = existing
 		? isMemoryTier(existing.tier)
 			? existing.tier

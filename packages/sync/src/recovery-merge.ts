@@ -4,6 +4,7 @@ import {
 	compareCredentialVersion,
 	createChangeLogEntry,
 	getSiteId,
+	hasPermanentRedaction,
 	mergeRedaction,
 	normalizeRelationValue,
 	notifyChangeLogWritten,
@@ -260,7 +261,7 @@ function applyRecoveryPage(
 					keys.push(id);
 					// Exactly one side redacted (#914): store this host's own merged row.
 					let redaction =
-						local && (table === "messages" || table === "files")
+						local && hasPermanentRedaction(table)
 							? mergeRedaction(
 									table,
 									Object.fromEntries(columns.map((c) => [c, imageValue(local[c], id)])),

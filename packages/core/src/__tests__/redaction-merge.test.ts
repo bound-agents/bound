@@ -38,7 +38,28 @@ describe("mergeRedaction", () => {
 	it("leaves two redacted versions, two unredacted ones and other tables alone", () => {
 		expect(mergeRedaction("messages", redacted(T1), redacted(T2))).toBeUndefined();
 		expect(mergeRedaction("messages", text(T1), text(T2))).toBeUndefined();
-		expect(mergeRedaction("semantic_memory", redacted(T1), text(T2))).toBeUndefined();
+		const title = (modified_at: string, value: string) => ({ id: "x", title: value, modified_at });
+		expect(mergeRedaction("threads", title(T1, "[redacted]"), title(T2, "new"))).toBeUndefined();
+	});
+
+	it("owns a memory's value and deleted flag only when both say it was redacted", () => {
+		const memory = (value: string, deleted: number, modified_at: string, tier: string) => ({
+			id: "x",
+			value,
+			deleted,
+			tier,
+			modified_at,
+		});
+		const erased = memory("[redacted]", 1, T1, "default");
+		const reused = memory("secret", 0, T2, "pinned");
+		const merged = memory("[redacted]", 1, "2026-01-01T00:00:02.001Z", "pinned");
+		expect(mergeRedaction("semantic_memory", erased, reused)).toEqual(merged);
+		expect(mergeRedaction("semantic_memory", reused, erased)).toEqual(merged);
+		for (const ordinary of [
+			memory("[redacted]", 0, T1, "default"),
+			memory("text", 1, T1, "default"),
+		])
+			expect(mergeRedaction("semantic_memory", ordinary, reused)).toBeUndefined();
 	});
 
 	it.each([

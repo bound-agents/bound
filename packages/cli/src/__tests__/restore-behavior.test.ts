@@ -219,6 +219,45 @@ describe("restore command — restore and tombstone writes", () => {
 		},
 	);
 
+	it.each([false, true])("leaves a redacted memory redacted (preview: %p)", async (preview) => {
+		const db = setupDb();
+		const before = new Date(Date.now() - 120000).toISOString();
+		const after = new Date().toISOString();
+		const memory = { id: "m1", key: "k", value: "the secret", modified_at: before, deleted: 0 };
+		const redacted = { ...memory, value: "[redacted]", modified_at: after, deleted: 1 };
+		db.query(
+			"INSERT INTO semantic_memory (id, key, value, created_at, modified_at, deleted) VALUES ('m1', 'k', '[redacted]', ?, ?, 1)",
+		).run(before, after);
+		seedChangeLog(db, {
+			table: "semantic_memory",
+			rowId: "m1",
+			timestamp: before,
+			rowData: memory,
+		});
+		seedChangeLog(db, {
+			table: "semantic_memory",
+			rowId: "m1",
+			timestamp: after,
+			rowData: redacted,
+		});
+		db.close();
+
+		const cap = captureLog();
+		try {
+			await runRestore({ before, preview, configDir: tempDir });
+		} finally {
+			cap.restore();
+		}
+
+		const reopened = createDatabase(join(tempDir, "bound.db"));
+		const row = reopened
+			.query("SELECT id, key, value, modified_at, deleted FROM semantic_memory")
+			.get();
+		reopened.close();
+		expect(row).toEqual(redacted);
+		expect(cap.lines.join("\n")).toContain("SKIP semantic_memory.m1 (redacted)");
+	});
+
 	it("restores a thread without a summary that repeats text redacted since (#914)", async () => {
 		const db = setupDb();
 		const before = new Date(Date.now() - 120000).toISOString();

@@ -68,14 +68,17 @@ Redaction does not remove every copy. Check these yourself if the text was sensi
 - Hosts that are offline, until they reconnect and sync.
 - Anything already sent to a model provider or chat platform.
 
-A redacted message or saved tool result stays redacted, even if a host that has not received the
+A redacted message, memory or saved tool result stays redacted, even if a host that has not received the
 redaction yet changes it later. A thread summary written without knowledge of the redaction is removed
 when it syncs. Hosts running an older version do not apply this protection themselves. If you redact a
 background tool call before it finishes, its result is not saved in the thread.
 
-A memory or thread title can still come back that way. Running a thread on a host that
-missed the redaction is enough to restore its title. Once all hosts have synced, check the thread and
-its memories, and redact again if needed.
+The key of a redacted memory cannot be used again by the same agent. Saving to it returns an error, so
+choose a different key. A host that runs an older version, or has not received the redaction yet, still
+accepts the key, but the text saved there is lost when the hosts sync.
+
+A thread title can still come back. Running a thread on a host that missed the redaction is enough to
+restore its title. Once all hosts have synced, check the title and redact again if needed.
 
 ## Webhooks
 
@@ -213,7 +216,7 @@ Notes on memory endpoints:
 
 - `GET` and `DELETE` endpoints pass keys as query parameters (`key`, `source_key`, `target_key`) because memory keys commonly contain `:` and `/`.
 - Pass `agent` (as a query parameter or JSON field) to target an active auxiliary agent's namespace; omit it for the main agent. An unknown agent returns `404`.
-- `PUT /api/memory/entry` requires a non-empty `value` when creating an entry and accepts `tier` alone to promote or demote an existing entry. Writes that exceed the configured pinned count or size cap return `409 Conflict`; demoting a pinned entry is always allowed.
+- `PUT /api/memory/entry` requires a non-empty `value` when creating an entry and accepts `tier` alone to promote or demote an existing entry. Writes that exceed the configured pinned count or size cap return `409 Conflict`; demoting a pinned entry is always allowed. Writing to a [redacted key](#what-redaction-removes) also returns `409 Conflict`.
 - `POST /api/memory/edges` requires a canonical relation and a `weight` between `0` and `10` (default `1`). Connecting a `summarizes` edge moves a `default` target to `detail`; removing the last incoming `summarizes` edge or forgetting the summary returns a `detail` target to `default`.
 - `GET /api/memory/graph` returns `nodes` and `edges` alongside `totalNodes` and `totalEdges` for the live main-namespace graph. Returned edges connect only returned nodes; totals exclude deleted and dangling edges. Use `GET /api/memory/entries?q=…` to search beyond the overview.
 

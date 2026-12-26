@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SyncedTableName } from "@bound/shared";
 import { REDACTED_CONTENT } from "./repositories/messages";
-import { findRowForRedactionMerge } from "./repositories/redaction-merge";
+import { findRowForRedactionMerge, redactedTextColumn } from "./repositories/redaction-merge";
 import {
 	findThreadById,
 	isStoredSummaryUsable,
@@ -13,13 +13,17 @@ type Row = Record<string, unknown>;
 
 /**
  * Columns a redaction owns (#914). Only tables whose rows never take text again
- * once redacted are listed: a memory key or a thread title can be written anew,
- * and the row cannot say whether the writer had seen the redaction. A thread
- * summary can say it: see {@link withoutOutdatedSummary}.
+ * once redacted are listed. A thread title can be written anew, and the row cannot
+ * say whether the writer had seen the redaction. A thread summary can say it: see
+ * {@link withoutOutdatedSummary}.
+ *
+ * A memory's `last_accessed_at` changes on each host without syncing, but not once
+ * the row is deleted, so the redacted side's value is the one every host agrees on.
  */
 const REDACTION_COLUMNS: Partial<Record<SyncedTableName, readonly string[]>> = {
 	messages: ["content"],
 	files: ["path", "content", "is_binary", "size_bytes", "deleted"],
+	semantic_memory: ["value", "deleted", "last_accessed_at"],
 };
 
 export function hasPermanentRedaction(table: SyncedTableName): boolean {
@@ -27,8 +31,9 @@ export function hasPermanentRedaction(table: SyncedTableName): boolean {
 }
 
 export function isRedactedRow(table: SyncedTableName, row: Row): boolean {
-	if (row.content !== REDACTED_CONTENT) return false;
+	if (row[redactedTextColumn(table)] !== REDACTED_CONTENT) return false;
 	if (table === "messages") return true;
+	if (table === "semantic_memory") return Number(row.deleted) === 1;
 	// Elsewhere a deleted file may just have held this text (#909).
 	return (
 		table === "files" &&
@@ -82,7 +87,7 @@ export function mergeRedaction(
 	)
 		return localRedacted ? null : undefined;
 	const merged: Row = { ...local, ...(localRedacted && incoming), modified_at: justAfter(version) };
-	for (const column of owned) merged[column] = redacted[column];
+	for (const column of owned) if (column in redacted) merged[column] = redacted[column];
 	return merged;
 }
 

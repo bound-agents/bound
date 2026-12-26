@@ -9,8 +9,8 @@ import {
 	countPinnedMemoryInNamespace,
 	findActiveMemoryEntryByKey,
 	findMemoryEntryByKeyIncludingDeleted,
-	findMemoryIdByKeyIncludingDeleted,
 	findMemoryValueByKey,
+	findMemoryWriteTarget,
 	listActiveMemoryByKeyPrefixInNamespace,
 	listActiveMemoryIdsByKeyPrefix,
 	listDetailMemoryAccessOrder,
@@ -69,14 +69,38 @@ describe("semantic-memory repository finders", () => {
 		});
 	});
 
-	describe("findMemoryIdByKeyIncludingDeleted (deleted-filter OMISSION variant)", () => {
+	describe("findMemoryWriteTarget", () => {
+		it("prefers a live row, then a forgotten one, then reports the key redacted", () => {
+			const add = (id: string, value: string, deleted: number, agent_id: string | null = null) =>
+				insertRow(
+					db,
+					"semantic_memory",
+					makeMemory({ id, key: "k", value, deleted, agent_id }),
+					SITE_ID,
+				);
+			const found = () => {
+				const target = findMemoryWriteTarget(db, "k", null);
+				return target.redacted ? "redacted" : target.row?.id;
+			};
+			add("a", "theirs", 0, "aux-1");
+			expect(found()).toBeUndefined();
+			add("b", "[redacted]", 1);
+			expect(found()).toBe("redacted");
+			add("c", "forgotten", 1);
+			expect(found()).toBe("c");
+			add("d", "live", 0);
+			expect(found()).toBe("d");
+			expect(findMemoryValueByKey(db, "k")).toEqual({ value: "live" });
+			expect(findMemoryValueByKey(db, "k", "aux-1")).toEqual({ value: "theirs" });
+		});
+
 		it("returns the id for a live key", () => {
 			insertRow(db, "semantic_memory", makeMemory({ id: "m1", key: "live", value: "v" }), SITE_ID);
-			expect(findMemoryIdByKeyIncludingDeleted(db, "live")).toEqual({ id: "m1" });
+			expect(findMemoryWriteTarget(db, "live", null)).toMatchObject({ row: { id: "m1" } });
 		});
 
 		it("returns null for an absent key", () => {
-			expect(findMemoryIdByKeyIncludingDeleted(db, "nope")).toBeNull();
+			expect(findMemoryWriteTarget(db, "nope", null)).toEqual({ redacted: false, row: null });
 		});
 	});
 

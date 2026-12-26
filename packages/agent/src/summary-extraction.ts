@@ -10,7 +10,7 @@ import {
 	dangerouslyExecuteRawWrite,
 	findAgentById,
 	findLatestLiveUserMessageByThread,
-	findMemoryIdByKeyIncludingDeleted,
+	findMemoryWriteTarget,
 	findTaskRunTimestampsById,
 	findThreadCreatedAtById,
 	findThreadSummaryStateById,
@@ -706,17 +706,22 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 
 		const factsStored = withTx(db, () => {
 			if (inputRedacted()) return 0;
-			for (let i = 0; i < factLines.length; i++) {
-				const memId = randomUUID();
-				const key = `thread_${threadId}_fact_${i}`;
-				// Check for existing entry (including soft-deleted) to avoid UNIQUE violations
-				const existing = findMemoryIdByKeyIncludingDeleted(db, key);
-				if (existing) {
+			let number = 0;
+			for (const value of factLines) {
+				// A redaction erases all of a thread's facts for good (#914, #917), so
+				// later ones take the next numbers that are not redacted.
+				let key = `thread_${threadId}_fact_${number++}`;
+				let target = findMemoryWriteTarget(db, key, null);
+				while (target.redacted) {
+					key = `thread_${threadId}_fact_${number++}`;
+					target = findMemoryWriteTarget(db, key, null);
+				}
+				if (target.row) {
 					updateRow(
 						db,
 						"semantic_memory",
-						existing.id,
-						{ value: factLines[i], source: threadId, deleted: 0 },
+						target.row.id,
+						{ value, source: threadId, deleted: 0 },
 						siteId,
 					);
 				} else {
@@ -724,9 +729,9 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 						db,
 						"semantic_memory",
 						{
-							id: memId,
+							id: randomUUID(),
 							key,
-							value: factLines[i],
+							value,
 							source: threadId,
 							created_at: now,
 							modified_at: now,

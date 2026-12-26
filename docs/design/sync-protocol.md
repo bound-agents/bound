@@ -93,7 +93,7 @@ Used by `"append-only"` tables (`messages` and `turns`):
 
 ### Redacted Rows
 
-Redaction is permanent for `messages` (`content = '[redacted]'`) and for offloaded tool results in `files` (deleted, `content = '[redacted]'`, under `.tool-results/`). `mergeRedaction` (`packages/core/src/redaction-merge.ts`, #914) runs before the table's reducer, and in snapshot, row-pull and recovery-page apply, when exactly one of the stored and incoming rows is redacted:
+Redaction is permanent for `messages` (`content = '[redacted]'`), for offloaded tool results in `files` (deleted, `content = '[redacted]'`, under `.tool-results/`), and for `semantic_memory` (deleted, `value = '[redacted]'`). `mergeRedaction` (`packages/core/src/redaction-merge.ts`, #914) runs before the table's reducer, and in snapshot, row-pull and recovery-page apply, when exactly one of the stored and incoming rows is redacted:
 
 - **Text older than the redaction:** the redacted row stands unchanged. Text without a `modified_at` counts as older. Backfill always pulls such a copy and never pushes over it, so snapshot and row-pull apply also log the stored redaction for sending.
 - **Text as new or newer:** the result takes the redaction's text columns and every other column from the newer version, with `modified_at` one millisecond after it. The host logs the result under its own `site_id`, so it also returns to the host that sent the text. Hosts that merge the same pair store identical rows, so digests converge and nothing is sent again.
@@ -103,6 +103,14 @@ Two redacted rows follow the table's ordinary rules. If they carry the same `mod
 Local `updateRow` and `updateRowIf` calls keep a redacted row's text columns too. A background tool result that arrives after its placeholder was redacted is therefore dropped; its exit code and metadata are still stored. `boundctl restore` skips redacted rows. A host on a build without this rule can restore the text locally, but any host with the rule that holds the redaction sends back a version that wins there.
 
 The rule follows the row ID. A file saved at the same path under a different ID is a separate row and is not covered.
+
+#### Memories
+
+A redaction owns a memory's `value`, `deleted` and `last_accessed_at`; its tier, source and other columns still merge. `last_accessed_at` is included because hosts change it without syncing, so taking it from the newer version could leave two hosts with different rows. A memory that was only forgotten keeps its text and is not permanent, unless that text was exactly `[redacted]`.
+
+Writers find their row with `findMemoryWriteTarget`, within one agent namespace: a live row first, then a forgotten one. If the key has only a redacted row, the `memory` tool and operator curation return an error, and the file tracker and validators skip the write. Seed facts take the next `thread_<id>_fact_<n>` whose key is not redacted, because a redaction erases all of a thread's facts (#917). There is no replacement row for a redacted key yet, so the key stays unusable in that namespace.
+
+A host on a build without this rule can still write to a redacted key. The first host with the rule that receives the write restores the redaction and sends it back, once per write. **The older host's new text is lost**; its other columns are kept. The same happens to a write from a current host that has not received the redaction yet. The text cannot be kept, because the row does not say whether it is new or the redacted original.
 
 #### Thread summaries
 
@@ -118,7 +126,7 @@ Above 256 redactions the record is a single digest, so a host whose redactions d
 
 `boundctl restore` applies the same check. A host on a build without this rule can restore a summary locally, but a host with the rule that holds the redaction sends back a version that wins there.
 
-Memories and thread titles are not covered. Their rows can also take new text, and nothing in them says whether the writer had seen the redaction.
+Thread titles are not covered. A title can be written again, and nothing in the row says whether the writer had seen the redaction.
 
 ### Generation-Monotonic `credentials` Reducer
 

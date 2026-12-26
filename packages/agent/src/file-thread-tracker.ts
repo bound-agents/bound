@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { findMemoryIdByKeyIncludingDeleted, insertRow, updateRow } from "@bound/core";
+import { findMemoryWriteTarget, insertRow, updateRow } from "@bound/core";
 
 const MEMORY_KEY_PREFIX = "_internal.file_thread.";
 
@@ -42,14 +42,15 @@ export function trackFilePath(
 	const key = MEMORY_KEY_PREFIX + normalizeFilePathForKey(filePath);
 	const now = new Date().toISOString();
 
-	// Include soft-deleted rows to avoid UNIQUE violations on the key.
-	const existing = findMemoryIdByKeyIncludingDeleted(db, key);
+	// Includes soft-deleted rows to avoid UNIQUE violations on the key.
+	const target = findMemoryWriteTarget(db, key, null);
+	if (target.redacted) return;
 
-	if (existing) {
+	if (target.row) {
 		updateRow(
 			db,
 			"semantic_memory",
-			existing.id,
+			target.row.id,
 			{ value: threadId, source: filePath, deleted: 0 },
 			siteId,
 		);

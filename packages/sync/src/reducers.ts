@@ -12,6 +12,7 @@ import {
 	mergeStoredRedaction,
 	normalizeRelationValue,
 	notifyChangeLogWritten,
+	redactedTextColumn,
 } from "@bound/core";
 import type { ChangeLogEntry, Logger, SyncedTableName, TypedEventEmitter } from "@bound/shared";
 import { parseJsonUntyped, TABLE_REDUCER_MAP } from "@bound/shared";
@@ -896,7 +897,8 @@ export function applyColumnChunk(
 	}
 	const pkColumn = getPkColumn(tableName);
 	// The skeleton row was already merged; its text must not follow (#914).
-	if (columnName === "content" && isStoredRowRedacted(db, tableName, pkValue)) return;
+	if (columnName === redactedTextColumn(tableName) && isStoredRowRedacted(db, tableName, pkValue))
+		return;
 	if (
 		tableName === "threads" &&
 		columnName.startsWith("summary") &&

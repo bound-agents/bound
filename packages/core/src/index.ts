@@ -222,6 +222,7 @@ export {
 	recordTurnRelayMetrics,
 } from "./relay-metrics";
 export * from "./repositories";
+export { redactedTextColumn } from "./repositories/redaction-merge";
 export {
 	clearCompletedRolloutTarget,
 	clearRolloutHalt,

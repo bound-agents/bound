@@ -1,5 +1,11 @@
-import { findActiveAgentByName, insertRow, softDelete, updateRow } from "@bound/core";
-import { BOUND_NAMESPACE, deterministicUUID, type MemoryTier } from "@bound/shared";
+import {
+	findActiveAgentByName,
+	findMemoryWriteTarget,
+	insertRow,
+	softDelete,
+	updateRow,
+} from "@bound/core";
+import type { MemoryTier } from "@bound/shared";
 import { z } from "zod";
 import {
 	cascadeDeleteEdges,
@@ -8,7 +14,12 @@ import {
 	traverseGraph,
 	upsertEdge,
 } from "../graph-queries";
-import { checkPinnedCaps } from "../memory-curation";
+import {
+	checkPinnedCaps,
+	isMemoryTier,
+	memoryEntryId,
+	redactedKeyMessage,
+} from "../memory-curation";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
 
@@ -102,33 +113,22 @@ function handleStore(args: MemoryInput, ctx: ToolContext): string {
 	const ns = resolveNamespace(ctx, args.agent_name);
 	if (ns.error) return ns.error;
 	const agentId = ns.agentId;
-	// #201: null agentId preserves the original seed (backward compat for
-	// all existing main-agent memories). Non-null appends \x00 + agentId.
-	const memoryId = deterministicUUID(
-		BOUND_NAMESPACE,
-		agentId === null ? key : `${key}\x00${agentId}`,
-	);
 	const now = new Date().toISOString();
 
 	const resolvedTier: MemoryTier = args.tier ?? "default";
 
-	// bun:sqlite .get() returns null (not undefined) when no row found
-	const nsClause = agentId === null ? "AND agent_id IS NULL" : "AND agent_id = ?";
-	const nsParams = agentId === null ? [] : [agentId];
-	const existing = ctx.db
-		.prepare(`SELECT id, deleted, tier FROM semantic_memory WHERE key = ? ${nsClause}`)
-		.get(key, ...nsParams) as { id: string; deleted: number; tier: MemoryTier } | null;
+	const target = findMemoryWriteTarget(ctx.db, key, agentId);
+	if (target.redacted) return `Error: ${redactedKeyMessage(key)}`;
+	const existing = target.row;
+	const existingTier: MemoryTier = isMemoryTier(existing?.tier) ? existing.tier : "default";
 
 	// Pinned-memory caps (issue #101), shared with operator curation (#469).
-	const finalTier: MemoryTier = existing
-		? args.tier
-			? resolvedTier
-			: existing.tier
-		: resolvedTier;
+	// Updating an existing entry preserves its tier unless explicitly overridden.
+	const finalTier: MemoryTier = existing && !args.tier ? existingTier : resolvedTier;
 	const capError = checkPinnedCaps(ctx.db, {
 		key,
 		value,
-		previousTier: existing && existing.deleted === 0 ? existing.tier : null,
+		previousTier: existing?.deleted === 0 ? existingTier : null,
 		finalTier,
 		agentId,
 		limits: ctx.memoryLimits,
@@ -136,13 +136,11 @@ function handleStore(args: MemoryInput, ctx: ToolContext): string {
 	if (capError) return capError;
 
 	if (existing) {
-		// Updating existing entry: preserve tier unless explicitly overridden.
-		const tierForUpdate = args.tier ? resolvedTier : existing.tier;
 		updateRow(
 			ctx.db,
 			"semantic_memory",
-			memoryId,
-			{ value, source, last_accessed_at: now, deleted: 0, tier: tierForUpdate },
+			existing.id,
+			{ value, source, last_accessed_at: now, deleted: 0, tier: finalTier },
 			ctx.siteId,
 		);
 	} else {
@@ -150,7 +148,7 @@ function handleStore(args: MemoryInput, ctx: ToolContext): string {
 			ctx.db,
 			"semantic_memory",
 			{
-				id: memoryId,
+				id: memoryEntryId(key, agentId),
 				key,
 				value,
 				source,

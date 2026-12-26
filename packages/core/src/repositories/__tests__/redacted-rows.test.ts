@@ -70,7 +70,8 @@ describe("erased memories", () => {
 		erase();
 		expect(wasAnyMemoryErased(db, read)).toBe(true);
 		const later = "2099-01-01T00:00:00.000Z";
-		updateRow(db, "semantic_memory", "m", { value: "new", deleted: 0 }, "s", { modifiedAt: later });
+		// Only a host without the permanent-row rule (#914) still stores this.
+		db.run("UPDATE semantic_memory SET value = 'new', deleted = 0, modified_at = ?", [later]);
 		expect(wasAnyMemoryErased(db, read)).toBe(true);
 		expect(wasAnyMemoryErased(db, [{ id: "m", modifiedAt: later }])).toBe(false);
 	});

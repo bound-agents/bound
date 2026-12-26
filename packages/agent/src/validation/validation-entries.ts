@@ -1,10 +1,5 @@
 import type { Database } from "bun:sqlite";
-import {
-	findMemoryIdByKeyIncludingDeleted,
-	findMemoryValueByKey,
-	insertRow,
-	updateRow,
-} from "@bound/core";
+import { findMemoryValueByKey, findMemoryWriteTarget, insertRow, updateRow } from "@bound/core";
 import { BOUND_NAMESPACE, createLogger, deterministicUUID } from "@bound/shared";
 
 const logger = createLogger("@bound/agent", "validation");
@@ -42,7 +37,8 @@ export function recordValidationRun(
 /**
  * Upsert a `tier: "default"` validation entry. An existing row — including a
  * soft-deleted one, which the key's UNIQUE index still covers — is updated
- * and revived; otherwise a row is inserted under the key's deterministic id.
+ * and revived; otherwise a row is inserted under the key's deterministic id. A
+ * redacted key is skipped (#914).
  * Validators are advisory, so a failed write is logged, never thrown.
  */
 export function writeValidationEntry(
@@ -52,12 +48,13 @@ export function writeValidationEntry(
 ): void {
 	const now = new Date(entry.nowMs).toISOString();
 	try {
-		const existing = findMemoryIdByKeyIncludingDeleted(db, entry.key);
-		if (existing) {
+		const target = findMemoryWriteTarget(db, entry.key, null);
+		if (target.redacted) return;
+		if (target.row) {
 			updateRow(
 				db,
 				"semantic_memory",
-				existing.id,
+				target.row.id,
 				{ value: entry.value, modified_at: now, last_accessed_at: now, deleted: 0 },
 				siteId,
 			);

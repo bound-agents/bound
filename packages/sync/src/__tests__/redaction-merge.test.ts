@@ -1,6 +1,6 @@
 /** #914: a write from a host that has not seen a redaction must not restore the text. */
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -17,6 +17,7 @@ import {
 	applyColumnChunk,
 	applyLWWReducer,
 	applySnapshotRows,
+	clearColumnCache,
 	replayEvents,
 } from "../reducers.js";
 import { recoveryWalFixture } from "./recovery-wal-fixture.js";
@@ -65,6 +66,23 @@ const TABLES = {
 		},
 		redaction: { content: "[redacted]", size_bytes: 10, deleted: 1 },
 		other: { created_by: "someone" },
+	},
+	semantic_memory: {
+		text: "value",
+		row: {
+			id: "x",
+			key: "k",
+			value: SECRET,
+			source: "t",
+			created_at: at(0),
+			modified_at: at(0),
+			last_accessed_at: at(0),
+			deleted: 0,
+			tier: "default",
+			agent_id: "aux",
+		},
+		redaction: { value: "[redacted]", deleted: 1 },
+		other: { tier: "summary" },
 	},
 } as const;
 
@@ -147,14 +165,17 @@ function syncAll(hub: Database, spokes: Database[]): number {
 
 let cluster: WsTestCluster | undefined;
 
+// Other files in the same process build older tables, and the cache is process-wide.
+beforeEach(() => clearColumnCache());
+
 afterEach(async () => {
 	await cluster?.cleanup();
 	cluster = undefined;
 	for (const db of open.splice(0)) db.close();
 });
 
-for (const table of ["messages", "files"] as const) {
-	const { redaction, other } = TABLES[table];
+for (const table of ["messages", "files", "semantic_memory"] as const) {
+	const { redaction, other, text } = TABLES[table];
 	const expectMerged = (db: Database) =>
 		expect(read(db, table)).toMatchObject({ ...redaction, ...other });
 
@@ -225,9 +246,9 @@ for (const table of ["messages", "files"] as const) {
 
 		it("ignores a large value that a snapshot sends in pieces", () => {
 			const { a } = diverged(table);
-			applyColumnChunk(a, table, "x", "content", 0, SECRET);
-			applyColumnChunk(a, table, "x", "content", 1, SECRET);
-			expect(read(a, table).content).toBe("[redacted]");
+			applyColumnChunk(a, table, "x", text, 0, SECRET);
+			applyColumnChunk(a, table, "x", text, 1, SECRET);
+			expect(read(a, table)[text]).toBe("[redacted]");
 		});
 
 		it("survives recovery pages from the hub and from a spoke", async () => {
@@ -254,11 +275,90 @@ for (const table of ["messages", "files"] as const) {
 
 		it("does not take text again from a local write", () => {
 			const { a } = diverged(table);
-			updateRow(a, table, "x", { content: "new text", ...other } as never, getSiteId(a));
+			const refill = { [text]: "new text", deleted: 0, ...other };
+			updateRow(a, table, "x", refill as never, getSiteId(a));
 			expectMerged(a);
 		});
 	});
 }
+
+describe("a redacted memory", () => {
+	/** Another writer's whole-row version, as an older build stores it. */
+	const refill = (db: Database, seconds: number, columns: Row) => {
+		db.run(
+			"UPDATE semantic_memory SET value = 'reused', deleted = 0, modified_at = ? WHERE id = 'x'",
+			[at(seconds)],
+		);
+		updateRow(db, "semantic_memory", "x", columns as never, getSiteId(db), {
+			modifiedAt: at(seconds),
+		});
+	};
+
+	it("converges a redaction, a reuse and an edit on three hosts in every order", () => {
+		const results = new Set<string>();
+		for (const order of permutations([0, 1, 2])) {
+			const hosts = [database(), database(), database()];
+			const [a, b, c] = hosts as [Database, Database, Database];
+			for (const db of hosts) put(db, "semantic_memory");
+			redact(a, "semantic_memory");
+			refill(b, 3, { source: "b" });
+			touch(c, "semantic_memory", 2);
+			const hub = database();
+			expect(
+				syncAll(
+					hub,
+					order.map((i) => hosts[i] as Database),
+				),
+			).toBeLessThan(7);
+			for (const db of [hub, ...hosts]) results.add(JSON.stringify(read(db, "semantic_memory")));
+		}
+		expect(results.size).toBe(1);
+		expect(JSON.parse([...results][0] ?? "{}")).toMatchObject({
+			value: "[redacted]",
+			deleted: 1,
+			source: "b",
+		});
+	});
+
+	it("answers an older host's reuse once and keeps its other columns", () => {
+		const { a, b: older } = diverged("semantic_memory");
+		for (const seconds of [3, 4]) {
+			refill(older, seconds, { tier: "detail", source: `reuse ${seconds}` });
+			const before = log(a).length;
+			replayEvents(a, [log(older).at(-1) as ChangeLogEntry]);
+			expect(log(a).length).toBe(before + 1);
+			const reply = log(a).at(-1) as ChangeLogEntry;
+			expect(applyLWWReducer(older, reply).applied).toBe(true);
+			expect(read(older, "semantic_memory")).toMatchObject({
+				value: "[redacted]",
+				deleted: 1,
+				tier: "detail",
+				source: `reuse ${seconds}`,
+			});
+			// An older host relays what it applied; that says nothing new.
+			expect(replayEvents(a, [reply]).applied).toBe(0);
+		}
+	});
+
+	it("merges alike although each host tracks reads of its own copy", () => {
+		const { a, b } = diverged("semantic_memory");
+		b.run("UPDATE semantic_memory SET last_accessed_at = ?", [at(50)]);
+		const toB = log(a);
+		replayEvents(a, log(b));
+		replayEvents(b, toB);
+		expect(read(b, "semantic_memory")).toEqual(read(a, "semantic_memory"));
+	});
+
+	it("does not make a forgotten one permanent", () => {
+		const db = database();
+		put(db, "semantic_memory");
+		updateRow(db, "semantic_memory", "x", { deleted: 1 }, getSiteId(db), { modifiedAt: at(1) });
+		applySnapshotRows(db, "semantic_memory", [
+			{ ...TABLES.semantic_memory.row, value: "again", modified_at: at(2) },
+		]);
+		expect(read(db, "semantic_memory")).toMatchObject({ value: "again", deleted: 0 });
+	});
+});
 
 it("keeps a file redacted when an event names the row only by row_id", () => {
 	const { a, b } = diverged("files");
