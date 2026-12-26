@@ -1,5 +1,6 @@
 import { findTaskInfraBinding, type TaskInfraBinding, updateRow } from "@bound/core";
 import { z } from "zod";
+import { taskMutationAuthorizer } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
 
@@ -62,11 +63,14 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				if (payloadMatch) {
 					// Find all pending/claimed tasks whose payload contains the match string.
 					// Heartbeat and consolidation tasks are excluded — they are uncancellable by design.
-					const tasks = ctx.db
-						.prepare(
-							"SELECT id FROM tasks WHERE payload LIKE ? AND type NOT IN ('heartbeat', 'consolidation') AND status IN ('pending', 'claimed') AND deleted = 0",
-						)
-						.all(`%${payloadMatch}%`) as Array<{ id: string }>;
+					const mayChange = taskMutationAuthorizer(ctx);
+					const tasks = (
+						ctx.db
+							.prepare(
+								"SELECT id, owner_user_id FROM tasks WHERE payload LIKE ? AND type NOT IN ('heartbeat', 'consolidation') AND status IN ('pending', 'claimed') AND deleted = 0",
+							)
+							.all(`%${payloadMatch}%`) as Array<{ id: string; owner_user_id: string | null }>
+					).filter(mayChange);
 
 					if (tasks.length === 0) {
 						return `No tasks found matching payload: ${payloadMatch}`;
@@ -94,12 +98,13 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 					return "Error: must specify task_id, payload_match, or background_id";
 				}
 
-				// Check if task exists and fetch type for the heartbeat guard below.
+				// Missing and unauthorized ids answer alike, so ids cannot be probed.
+				// Ownership comes before the guards below, which would name the task.
 				const existing = ctx.db
-					.prepare("SELECT id, type FROM tasks WHERE id = ? AND deleted = 0")
-					.get(taskId) as { id: string; type: string } | null;
+					.prepare("SELECT id, type, owner_user_id FROM tasks WHERE id = ? AND deleted = 0")
+					.get(taskId) as { id: string; type: string; owner_user_id: string | null } | null;
 
-				if (!existing) {
+				if (!existing || !taskMutationAuthorizer(ctx)(existing)) {
 					return `Error: Task not found: ${taskId}`;
 				}
 

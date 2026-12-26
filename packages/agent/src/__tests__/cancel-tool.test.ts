@@ -25,6 +25,12 @@ describe("cancel tool — heartbeat guard", () => {
 		applyMetricsSchema(db);
 		siteId = randomUUID();
 		eventBus = new EventEmitter();
+		// The calling thread is autonomous (system-owned), as for a heartbeat.
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('caller', 'system', 'web', 'test', 0, ?, ?, ?, 0)",
+			[now, now, now],
+		);
 	});
 
 	afterEach(() => {
@@ -39,6 +45,7 @@ describe("cancel tool — heartbeat guard", () => {
 	function makeCtx(): ToolContext {
 		return {
 			db,
+			threadId: "caller",
 			siteId,
 			eventBus,
 			logger: {

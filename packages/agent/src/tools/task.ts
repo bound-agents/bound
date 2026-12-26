@@ -1,6 +1,6 @@
 import {
 	findLiveThreadById,
-	findTaskExistenceById,
+	findTaskById,
 	insertRow,
 	listWorkspaceSessionsServingRef,
 	parseWorkspaceRef,
@@ -11,7 +11,7 @@ import type { ModelRouter } from "@bound/llm";
 import { randomUUID } from "@bound/shared";
 import { z } from "zod";
 import { resolveModel } from "../model-resolution";
-import { callerActingIdentities } from "../task-ownership.js";
+import { callerActingIdentities, taskMutationAuthorizer } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
 
@@ -346,9 +346,9 @@ function handleUpdate(input: TaskInput, ctx: ToolContext): string {
 		return "Error: a task cannot modify itself via the task tool";
 	}
 
-	// bun:sqlite .get() returns null (not undefined) when no row found
-	const existing = findTaskExistenceById(ctx.db, taskId);
-	if (!existing || existing.deleted === 1) {
+	// Missing and unauthorized ids answer alike, so ids cannot be probed.
+	const existing = findTaskById(ctx.db, taskId);
+	if (!existing || existing.deleted === 1 || !taskMutationAuthorizer(ctx)(existing)) {
 		return `Error: task '${taskId}' not found`;
 	}
 

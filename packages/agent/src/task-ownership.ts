@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
+	findLiveThreadById,
 	findLiveUserIdById,
 	findSystemProducerBindingForTask,
 	findTaskById,
@@ -80,7 +81,7 @@ export function resolveTaskExecutionOwnership(
 		if (!ownerUserId) {
 			return {
 				ok: false,
-				error: `task ${task.id} predates task ownership and has no system-producer provenance; its legacy execution thread records the host it ran on, not the user who scheduled it, so it will not run under a guessed identity. Cancel it and schedule a replacement from the owning user's thread.`,
+				error: `task ${task.id} predates task ownership and has no system-producer provenance; its legacy execution thread records the host it ran on, not the user who scheduled it, so it will not run under a guessed identity. Have the operator cancel it, then schedule a replacement from the owning user's thread.`,
 			};
 		}
 		backfill = true;
@@ -112,7 +113,7 @@ export function resolveTaskExecutionOwnership(
 
 /**
  * Identities a tool caller may act for when it addresses another thread
- * (`notify`, `task(schedule, thread_id)`).
+ * (`notify`, `task(schedule, thread_id)`) or changes a task.
  *
  * A caller always acts for the owner of its calling thread. A SYSTEM-ACTING
  * caller additionally acts for both `SYSTEM_TASK_OWNER` and the executing
@@ -145,4 +146,26 @@ export function callerActingIdentities(
 		if (operator) identities.add(operator);
 	}
 	return identities;
+}
+
+/**
+ * Which tasks a tool caller may change (`task(update)`, `cancel`): those owned
+ * by an identity it acts for. An ownerless legacy row has no provable human
+ * owner, so it belongs to the system/operator principal. A caller with no live
+ * thread may change nothing.
+ */
+export function taskMutationAuthorizer(caller: {
+	db: Database;
+	threadId?: string | null;
+	taskId?: string | null;
+	operatorUserId?: string | null;
+}): (task: { owner_user_id: string | null }) => boolean {
+	const thread = caller.threadId ? findLiveThreadById(caller.db, caller.threadId) : null;
+	if (!thread?.user_id) return () => false;
+	const identities = callerActingIdentities(caller.db, {
+		threadUserId: thread.user_id,
+		taskId: caller.taskId,
+		operatorUserId: caller.operatorUserId,
+	});
+	return (task) => identities.has(task.owner_user_id ?? SYSTEM_TASK_OWNER);
 }

@@ -16,7 +16,7 @@ For lifecycle, scheduling, and connector context, see [Agent system](/bound/conc
 | `memory` | Stores, retrieves, searches, and removes durable knowledge; it can also maintain relationships between memory entries. |
 | `skill` | Lists, reads, activates, and deactivates reusable instruction sets for the current thread. |
 | `task` | Creates and manages deferred, recurring, and event-driven scheduled work. `workspace` (`name` or `name@host`) binds the task's thread to a headless `boundless --workspace` session; see [Serve unattended threads from a workspace](/bound/interfaces/boundless/#serve-unattended-threads-from-a-workspace). |
-| `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. |
+| `cancel` | Cancels scheduled work, or an in-flight background tool execution by its `background_id`. On a multi-user install, `cancel` and `task` updates reach only the calling user's tasks; the operator's own threads and system tasks also reach system tasks, but not other users' tasks. To stop another user's task, the operator cancels it from [Timetable](/bound/interfaces/web-ui/#timetable) or with `POST /api/tasks/:id/cancel`. |
 | `model_hint` | Changes the model selection for the current task. |
 | `query` | Runs read-only SQL (`SELECT`, `WITH ... SELECT`, read-only `PRAGMA`s) against Bound's database, capped at 1,000 rows. Each statement runs off the daemon's main thread and is cancelled after 30 seconds. On a multi-user install, a conversation started by another allowlisted user reads only that user's threads, messages, turns, tasks, and advisories; the operator's own threads and system tasks read everything. Memory stays shared. |
 | `purge` | Marks distracting or unnecessary messages for context substitution. |

@@ -19,10 +19,17 @@ describe("Native Cancel Tool", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
+		// The calling thread is autonomous (system-owned), as for a heartbeat.
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('caller', 'system', 'web', 'test-site', 0, ?, ?, ?, 0)",
+			[now, now, now],
+		);
 
 		toolContext = {
 			db,
 			siteId,
+			threadId: "caller",
 			eventBus: {
 				on: () => {},
 				off: () => {},

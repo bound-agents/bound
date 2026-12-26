@@ -101,7 +101,7 @@ When the agent schedules a task from a conversation, the task inherits the calli
 - **System tasks:** Heartbeats, memory consolidation, and event tasks for webhooks, scheduled pre-checks, RSS feeds, or platform connectors keep system ownership. When the scheduler creates a new execution thread for a system task, it assigns the executing host's default user; pre-existing system delivery threads keep their system identity.
 
 :::caution[Upgrades and pre-existing user tasks]
-In a multi-host cluster, stop every old daemon across all hosts, upgrade all nodes, and then restart the upgraded nodes, because daemon startup publishes the updated task schema to peers. System tasks and intact webhook, pre-check, RSS, or connector bindings continue running after the upgrade. Earlier user-scheduled tasks without recorded ownership park; cancel them in **Timetable** and schedule replacements from the owning user's thread. See the [task-ownership migration plan](https://github.com/bound-agents/bound/issues/546) for the full rollout procedure.
+In a multi-host cluster, stop every old daemon across all hosts, upgrade all nodes, and then restart the upgraded nodes, because daemon startup publishes the updated task schema to peers. System tasks and intact webhook, pre-check, RSS, or connector bindings continue running after the upgrade. Earlier user-scheduled tasks without recorded ownership park as `failed`, which **Timetable** cannot cancel. Ask the agent from an operator thread to cancel each one by task ID, then schedule replacements from the owning user's thread. See the [task-ownership migration plan](https://github.com/bound-agents/bound/issues/546) for the full rollout procedure.
 :::
 
 ## Bind unattended coding tasks to a workspace
@@ -146,7 +146,7 @@ Replace `<task-id>` with the task's ID from **Timetable**. To return a task to t
 
 ### Cancel a task
 
-Ask the agent to cancel a task by name or ID, or cancel it from **Timetable**:
+Ask the agent to cancel a task by name or ID, or cancel it from **Timetable**. The agent can cancel only tasks within the calling thread's reach (see [`cancel`](/bound/reference/agent-tools/#native-tools-at-a-glance)). To stop another user's task, the operator uses **Timetable** or `POST /api/tasks/:id/cancel`:
 
 ```text
 Cancel the morning pull request summary task.
