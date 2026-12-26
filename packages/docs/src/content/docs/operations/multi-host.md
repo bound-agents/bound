@@ -364,7 +364,10 @@ copy, and warns that the shared manifest is invalid. To remove it:
    [Conflicts](#conflicts).
 3. Run `boundctl guest-layer remove DISTRO --yes` from an operator shell, replacing `DISTRO` with
    the affected distro name, such as `alpine`.
-4. Install or change something in one guest. Its next capture shares that guest's installs again.
+4. Choose one guest that has every install you want to keep. If none does, install what is missing
+   in one of them first. Install or change something there, and let its next capture share its
+   installs before changing any other guest. **Other hosts delete previously shared files that this
+   guest lacks**, and a distro image file that one of those files had replaced does not come back.
 5. Only if a host still cannot share or receive installs,
    [reset its guest and layer records](#repair-a-guest-that-lost-image-files) together. This
    discards unshared guest installs and guest credentials. Keep Bound stopped until both the disk
