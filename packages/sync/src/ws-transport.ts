@@ -18,6 +18,7 @@ import {
 	findChangeLogEntryByHlc,
 	findConnectorHandleForSyncNotification,
 	findHostWorkSpoolCapabilityById,
+	findLatestChangeForRowAfterHlc,
 	findMessageForSyncBroadcast,
 	findTaskById,
 	findThreadTitleById,
@@ -103,7 +104,6 @@ import {
 import { RECOVERY_CHECKPOINT_PAUSE_MS, type verifyRecoveryState } from "./recovery-verification.js";
 import {
 	applyColumnChunk as applyColumnChunkFn,
-	applySnapshotRows,
 	applySnapshotRowsWithCounts,
 	getPkColumn,
 	type RowApplyCounts,
@@ -111,6 +111,7 @@ import {
 	rollbackKeepingOriginalError,
 	validateTableName,
 } from "./reducers.js";
+import { retireSatisfiedReplayHoles } from "./replay-holes.js";
 import {
 	type BackfillSpan,
 	type BackfillTrigger,
@@ -807,6 +808,9 @@ export class WsTransport {
 	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
 	private static readonly SPOOL_REFUSAL_SUMMARY_MS = 30_000;
 	private static readonly CHANGELOG_DRAIN_SLICE_BYTES = 1_048_576;
+	private static readonly CHANGELOG_RETRY_MIN_MS = 5 * 60_000;
+	private static readonly CHANGELOG_RETRY_MAX_MS = 60 * 60_000;
+	private static readonly HELD_CHANGE_WARN_INTERVAL_MS = 60 * 60_000;
 
 	constructor(private config: WsTransportConfig) {
 		this.changelogCoalescer = new MicrotaskCoalescer((entries) => {
@@ -1259,6 +1263,8 @@ export class WsTransport {
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
 		this.clearChangelogContinuation(peerSiteId);
+		this.changelogRetries.delete(peerSiteId);
+		this.snapshotRowsRejected = false;
 		this.clearSyncStreamCancelRetries(peerSiteId);
 		this.spoolRefusals.delete(peerSiteId);
 		this.frameStats.delete(peerSiteId);
@@ -1506,13 +1512,27 @@ export class WsTransport {
 		this.evaluateCredentialsCatchUp(peer);
 	}
 
+	private snapshotRowsRejected = false;
+
+	/** Whether any row since the last call was rejected, so the snapshot must not be acknowledged. */
+	takeSnapshotRowsRejected(): boolean {
+		const rejected = this.snapshotRowsRejected;
+		this.snapshotRowsRejected = false;
+		return rejected;
+	}
+
 	/**
 	 * Apply a snapshot chunk to the local DB (spoke-side).
 	 * Delegates to the reducers layer; rows are upserted without changelog entries.
 	 * @returns Number of rows applied.
 	 */
 	applySnapshotChunk(tableName: string, rows: Array<Record<string, unknown>>): number {
-		return applySnapshotRows(this.config.db, tableName, rows, this.config.logger);
+		const counts = applySnapshotRowsWithCounts(this.config.db, tableName, rows, this.config.logger);
+		// Forbidden system messages (invariant #19) are dropped by design, not missing.
+		const forbidden =
+			tableName === "messages" ? rows.filter((row) => row.role === "system").length : 0;
+		if (counts.failed > forbidden) this.snapshotRowsRejected = true;
+		return counts.applied;
 	}
 
 	applyColumnChunk(
@@ -1578,6 +1598,13 @@ export class WsTransport {
 				this.sweepAndRedriveStaleDurableWork();
 			} catch (error) {
 				this.config.logger?.warn("WsTransport stale durable-work sweep failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			try {
+				this.retryUnacknowledgedChangelog();
+			} catch (error) {
+				this.config.logger?.warn("WsTransport changelog retry failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -1758,12 +1785,32 @@ export class WsTransport {
 		}
 	}
 
+	/** Batch endpoint of the last push stored from each peer, even while its ACK is held. */
+	private inboundChangelogHeads = new Map<string, string>();
+	private heldChangeWarnings = new Map<string, number>();
+
+	/** Shows that pushes still arrive while a held change (#933) pins `last_received`. */
+	getInboundChangelogHead(peerSiteId: string): string | null {
+		return this.inboundChangelogHeads.get(peerSiteId) ?? null;
+	}
+
+	private warnHeldChanges(peerSiteId: string, tables: string[], recorded: number): void {
+		const now = performance.now();
+		const last = this.heldChangeWarnings.get(peerSiteId);
+		if (last !== undefined && now - last < WsTransport.HELD_CHANGE_WARN_INTERVAL_MS) return;
+		this.heldChangeWarnings.set(peerSiteId, now);
+		this.config.logger?.warn(
+			"[sync] Incoming changes held: another row owns a unique value; see sync-status",
+			{ peerSiteId, tables, recorded },
+		);
+	}
+
 	/**
 	 * Handle incoming changelog_push frame from a peer.
 	 *
 	 * - Replay entries via replayEvents reducer (LWW/append-only logic)
-	 * - Update last_received cursor to highest HLC
-	 * - Send changelog_ack back to peer
+	 * - Advance last_received in the same transaction, never past a held change (#933)
+	 * - Send changelog_ack for the part of this batch before the first held change
 	 */
 	handleChangelogPush(peerSiteId: string, payload: ChangelogPushPayload): void {
 		if (!payload.entries || payload.entries.length === 0) {
@@ -1789,7 +1836,8 @@ export class WsTransport {
 		// emitted if the row had been produced locally. Without this hook the
 		// TUI / web clients don't see messages synced in from remote-model
 		// sessions running on another node until they manually refresh.
-		const { applied, skipped } = replayEvents(this.config.db, entries, {
+		const { applied, skipped, inbound } = replayEvents(this.config.db, entries, {
+			peerSiteId,
 			logger: this.config.logger,
 			eventBus: this.config.eventBus,
 			onApplied: (info) => {
@@ -1882,13 +1930,14 @@ export class WsTransport {
 			skipped,
 		});
 
-		const highestHlc = entries[entries.length - 1].hlc;
-		updatePeerCursor(this.config.db, peerSiteId, {
-			last_received: highestHlc,
-		});
+		this.inboundChangelogHeads.set(peerSiteId, entries[entries.length - 1].hlc);
+		if (!inbound) return;
+		if (inbound.heldTables.length > 0) {
+			this.warnHeldChanges(peerSiteId, inbound.heldTables, inbound.newHoles);
+		}
 
 		// Send changelog_ack back to peer
-		this.sendChangelogAck(peerSiteId, highestHlc);
+		if (inbound.ackHlc !== null) this.sendChangelogAck(peerSiteId, inbound.ackHlc);
 	}
 
 	/**
@@ -1969,6 +2018,41 @@ export class WsTransport {
 			peerSiteId,
 			cursor,
 		});
+	}
+
+	private changelogRetries = new Map<
+		string,
+		{ confirmed: string; delayMs: number; dueAt: number }
+	>();
+
+	/**
+	 * Re-send what a connected peer has not acknowledged (#933). A receiver holding a
+	 * conflicting change stores no contents, so only the sender can offer it again
+	 * once the name is free. Delays double from 5 minutes to an hour while the
+	 * acknowledgement stands still; the socket stays open.
+	 */
+	retryUnacknowledgedChangelog(now = performance.now()): void {
+		for (const peerSiteId of [...this.peerConnections.keys()]) {
+			const cursor = getPeerCursor(this.config.db, peerSiteId);
+			if (!cursor || cursor.last_sent <= cursor.last_confirmed) {
+				this.changelogRetries.delete(peerSiteId);
+				continue;
+			}
+			if (this.snapshotStates.has(peerSiteId) || this.changelogResendNeeded.has(peerSiteId))
+				continue;
+			if (this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId)) continue;
+			const confirmed = cursor.last_confirmed;
+			const retry = this.changelogRetries.get(peerSiteId);
+			if (retry?.confirmed !== confirmed) {
+				const delayMs = WsTransport.CHANGELOG_RETRY_MIN_MS;
+				this.changelogRetries.set(peerSiteId, { confirmed, delayMs, dueAt: now + delayMs });
+				continue;
+			}
+			if (now < retry.dueAt) continue;
+			const delayMs = Math.min(retry.delayMs * 2, WsTransport.CHANGELOG_RETRY_MAX_MS);
+			this.changelogRetries.set(peerSiteId, { confirmed, delayMs, dueAt: now + delayMs });
+			this.drainChangelog(peerSiteId, { reconnect: true });
+		}
 	}
 
 	/**
@@ -3125,8 +3209,9 @@ export class WsTransport {
 		// fresh snapshot, forcing all delegated history inline until the first
 		// post-snapshot changelog ack.
 		if (snapshotHlc) {
+			// This proves only what the peer received. Its own changes are certified
+			// by replay alone, so last_received stays put (#933).
 			updatePeerCursor(this.config.db, peerSiteId, {
-				last_received: snapshotHlc,
 				last_sent: snapshotHlc,
 				last_confirmed: snapshotHlc,
 			});
@@ -5194,7 +5279,7 @@ export class WsTransport {
 						const row = this.config.db
 							.query(`SELECT * FROM ${table} WHERE ${pkCol} = ?`)
 							.get(pk) as Record<string, unknown> | null;
-						if (!row) continue;
+						if (!row || this.isVersionAwaitingAck(table, pk, row)) continue;
 						const hlc = createChangeLogEntry(this.config.db, table, pk, this.config.siteId, row);
 						hlcs.push(hlc);
 					}
@@ -5284,6 +5369,30 @@ export class WsTransport {
 			coveredTables,
 			...(pullResult && { rowPull: pullResult }),
 		};
+	}
+
+	/**
+	 * Whether the hub has yet to acknowledge this same version of a row. While it
+	 * holds a conflict (#933), every backfill finds the row missing there; the logged
+	 * entry is already retried, and a copy would only grow the pinned log.
+	 */
+	private isVersionAwaitingAck(table: string, pk: string, row: Record<string, unknown>): boolean {
+		const hub = this.peerConnections.values().next().value?.peerSiteId;
+		if (hub === undefined) return false;
+		const confirmed = getPeerCursor(this.config.db, hub)?.last_confirmed ?? HLC_ZERO;
+		const logged = findLatestChangeForRowAfterHlc(this.config.db, table, pk, confirmed);
+		if (!logged || !isSpokeEntryOutbound(this.config.db, logged, this.config.siteId, hub)) {
+			return false;
+		}
+		if (row.modified_at == null) return logged.row_data === JSON.stringify(row);
+		const sent: unknown = JSON.parse(logged.row_data);
+		return (
+			isRecord(sent) &&
+			sent.modified_at === row.modified_at &&
+			// Credentials order on these too; other tables have neither.
+			sent.generation === row.generation &&
+			sent.updated_by === row.updated_by
+		);
 	}
 
 	// ── Hub-side: row pull ───────────────────────────────────────────────
@@ -5600,6 +5709,15 @@ export class WsTransport {
 		return applied;
 	}
 
+	private retireHolesAfterPull(table: string): void {
+		try {
+			retireSatisfiedReplayHoles(this.config.db, table);
+		} catch {
+			// The hole stays, so the acknowledgement stays held; replay retries it.
+			this.config.logger?.warn("[row-pull] Could not check held changes", { table });
+		}
+	}
+
 	private finishRowPullRequests(): void {
 		const openTables = new Set<string>();
 		for (const req of this.pendingRowPullRequests.values()) {
@@ -5620,6 +5738,7 @@ export class WsTransport {
 			const result: RowPullResult = { applied: 0, skipped: 0, failed: 0, by_table: {} };
 			for (const [table, state] of req.tables) {
 				state.counts.failed += state.remaining.size;
+				if (state.counts.failed === 0) this.retireHolesAfterPull(table);
 				result.by_table[table] = state.counts;
 				result.applied += state.counts.applied;
 				result.skipped += state.counts.skipped;

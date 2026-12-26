@@ -1377,6 +1377,24 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		) STRICT
 	`);
 
+	// Incoming changes this host could not store because a different row holds a
+	// unique value (#933). Unlike the diagnostics below, these rows are authority:
+	// no acknowledgement to the peer may reach the first one.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_replay_holes (
+			peer_site_id         TEXT NOT NULL,
+			incoming_hlc         TEXT NOT NULL,
+			table_name           TEXT NOT NULL,
+			row_id               TEXT NOT NULL,
+			incoming_modified_at TEXT,
+			first_seen_at        TEXT NOT NULL,
+			PRIMARY KEY (peer_site_id, incoming_hlc)
+		) STRICT
+	`);
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_sync_replay_holes_row ON sync_replay_holes (table_name, row_id)",
+	);
+
 	// Diagnostics are local and independent of cursors and obligations.
 	db.run(`
 		CREATE TABLE IF NOT EXISTS sync_recovery_conflicts (

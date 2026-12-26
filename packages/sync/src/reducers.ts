@@ -1,4 +1,4 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { type Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
 import {
 	compareCredentialVersion,
 	createChangeLogEntry,
@@ -16,6 +16,12 @@ import {
 } from "@bound/core";
 import type { ChangeLogEntry, Logger, SyncedTableName, TypedEventEmitter } from "@bound/shared";
 import { parseJsonUntyped, TABLE_REDUCER_MAP } from "@bound/shared";
+import {
+	isUniquenessConflict,
+	recordReplayHole,
+	type SettledChange,
+	settleReplayBatch,
+} from "./replay-holes.js";
 
 type RowData = Record<string, SQLQueryBindings>;
 
@@ -57,6 +63,17 @@ function violatesMessageRoleInvariant(
 		host_origin: rowData.host_origin ?? null,
 	});
 	return true;
+}
+
+/**
+ * The row image itself is unusable: a required column is missing or has the wrong
+ * type. Every other error (uniqueness, storage, trigger, bad SQL) must propagate.
+ */
+function isUnusableRowImage(error: unknown): boolean {
+	return (
+		error instanceof SQLiteError &&
+		(error.code === "SQLITE_CONSTRAINT_NOTNULL" || error.code === "SQLITE_CONSTRAINT_DATATYPE")
+	);
 }
 
 const columnCache: Record<string, string[]> = {};
@@ -254,6 +271,7 @@ export function applyLWWReducer(
 		const columnsToInsert = Object.keys(rowData).filter(
 			(col) => validateColumnName(col) && schemaColumns.includes(col),
 		);
+		if (columnsToInsert.length === 0) return { applied: false };
 		const valuesToInsert = columnsToInsert.map((col) => rowData[col]);
 		try {
 			db.run(
@@ -264,6 +282,7 @@ export function applyLWWReducer(
 			const changes = db.query("SELECT changes() as count").get() as Record<string, number>;
 			return { applied: changes.count > 0 };
 		} catch (error) {
+			if (!isUnusableRowImage(error)) throw error;
 			// Partial row_data missing NOT NULL columns — skip, a later event will have full data.
 			warnSkippedApply(
 				options?.logger,
@@ -363,6 +382,7 @@ function applyCredentialGenerationReducer(
 			columns.map((col) => rowData[col]),
 		);
 	} catch (error) {
+		if (!isUnusableRowImage(error)) throw error;
 		warnSkippedApply(
 			options?.logger,
 			options?.diagnosticSamples,
@@ -493,16 +513,40 @@ export interface AppliedEventInfo {
 	previousRowData?: Record<string, unknown>;
 }
 
+interface ReplayResult {
+	applied: number;
+	skipped: number;
+	/** Present when `peerSiteId` was given (#933). */
+	inbound?: {
+		/** Highest HLC of this batch that may be acknowledged; null for none. */
+		ackHlc: string | null;
+		/** Tables in this batch with a change that could not be stored. */
+		heldTables: string[];
+		newHoles: number;
+	};
+}
+
 export function replayEvents(
 	db: Database,
 	events: ChangeLogEntry[],
 	options?: {
+		/**
+		 * The peer that sent this batch. A change that loses a unique value to another
+		 * row is then set aside durably and the rest is stored; `last_received` moves in
+		 * the same transaction. Without it, such a conflict fails the whole batch.
+		 */
+		peerSiteId?: string;
 		onApplied?: (info: AppliedEventInfo) => void;
 		eventBus?: TypedEventEmitter;
 		/** Optional logger, forwarded to reducers to surface invariant violations. */
 		logger?: Logger;
 	},
-): { applied: number; skipped: number } {
+): ReplayResult {
+	const peerSiteId = options?.peerSiteId;
+	const settled: SettledChange[] = [];
+	const heldTables = new Set<string>();
+	let newHoles = 0;
+	let inbound: ReplayResult["inbound"];
 	let applied = 0;
 	let skipped = 0;
 	// Queue applied-event notifications and fire them AFTER COMMIT so that
@@ -512,8 +556,8 @@ export function replayEvents(
 	const diagnosticSamples = new Set<string>();
 	const changelogHlcs: Array<{ hlc: string; tableName: SyncedTableName; siteId: string }> = [];
 
-	// Wrap in transaction so partial failures don't leave the DB in an
-	// inconsistent state (all-or-nothing for each sync batch).
+	// One transaction per batch. Each event also gets a savepoint, so a uniqueness
+	// conflict undoes that event alone; any other error undoes the whole batch.
 	db.exec("BEGIN");
 	try {
 		for (const event of events) {
@@ -523,46 +567,77 @@ export function replayEvents(
 				continue; // Skip malformed events rather than crashing the batch
 			}
 
-			const result = applyEvent(db, event, { logger: options?.logger, diagnosticSamples });
-
-			if (result.applied) {
-				applied++;
-				// Create a change_log entry preserving the original site_id
-				// Pass remoteHlc so the local HLC advances past the remote event.
-				// A merged redaction is this host's own write, so it also returns
-				// to the peer that sent the text (#914).
-				const siteId = result.mergedRow ? getSiteId(db) : event.site_id;
-				const localHlc = createChangeLogEntry(
-					db,
-					event.table_name,
-					event.row_id,
-					siteId,
-					result.mergedRow ?? rowData,
-					event.hlc,
-				);
-				changelogHlcs.push({
-					hlc: localHlc,
-					tableName: event.table_name as SyncedTableName,
-					siteId,
-				});
-				const dropped =
-					event.table_name === "messages"
-						? dropOutdatedSummary(db, result.mergedRow ?? rowData, event.hlc)
-						: null;
-				if (dropped) changelogHlcs.push({ ...dropped, siteId: getSiteId(db) });
-				if (options?.onApplied) {
-					appliedInfos.push({
-						table_name: event.table_name,
-						row_id: event.row_id,
-						site_id: event.site_id,
-						hlc: event.hlc,
-						row_data: (result.mergedRow as RowData | undefined) ?? rowData,
-						previousRowData: result.previousRow,
+			const pk = rowData[getPkColumn(event.table_name)];
+			const rowId = typeof pk === "string" ? pk : event.row_id;
+			const queuedLogs = changelogHlcs.length;
+			const queuedInfos = appliedInfos.length;
+			let wrote: boolean;
+			db.exec("SAVEPOINT replay_event");
+			try {
+				const result = applyEvent(db, event, { logger: options?.logger, diagnosticSamples });
+				wrote = result.applied;
+				if (result.applied) {
+					// Create a change_log entry preserving the original site_id
+					// Pass remoteHlc so the local HLC advances past the remote event.
+					// A merged redaction is this host's own write, so it also returns
+					// to the peer that sent the text (#914).
+					const siteId = result.mergedRow ? getSiteId(db) : event.site_id;
+					const localHlc = createChangeLogEntry(
+						db,
+						event.table_name,
+						event.row_id,
+						siteId,
+						result.mergedRow ?? rowData,
+						event.hlc,
+					);
+					changelogHlcs.push({
+						hlc: localHlc,
+						tableName: event.table_name as SyncedTableName,
+						siteId,
 					});
+					const dropped =
+						event.table_name === "messages"
+							? dropOutdatedSummary(db, result.mergedRow ?? rowData, event.hlc)
+							: null;
+					if (dropped) changelogHlcs.push({ ...dropped, siteId: getSiteId(db) });
+					if (options?.onApplied) {
+						appliedInfos.push({
+							table_name: event.table_name,
+							row_id: event.row_id,
+							site_id: event.site_id,
+							hlc: event.hlc,
+							row_data: (result.mergedRow as RowData | undefined) ?? rowData,
+							previousRowData: result.previousRow,
+						});
+					}
 				}
-			} else {
+				db.exec("RELEASE replay_event");
+			} catch (error) {
+				if (peerSiteId === undefined || !isUniquenessConflict(error)) throw error;
+				db.exec("ROLLBACK TO replay_event");
+				db.exec("RELEASE replay_event");
+				changelogHlcs.length = queuedLogs;
+				appliedInfos.length = queuedInfos;
+				const isNew = recordReplayHole(db, {
+					peer_site_id: peerSiteId,
+					incoming_hlc: event.hlc,
+					table_name: event.table_name,
+					row_id: rowId,
+					incoming_modified_at:
+						typeof rowData.modified_at === "string" ? rowData.modified_at : null,
+				});
+				if (isNew) newHoles++;
+				heldTables.add(event.table_name);
 				skipped++;
+				continue;
 			}
+			if (wrote) applied++;
+			else skipped++;
+			settled.push({ hlc: event.hlc, table: event.table_name, rowId });
+		}
+		if (peerSiteId !== undefined && events.length > 0) {
+			const ackHlc = settleReplayBatch(db, peerSiteId, events, settled);
+			inbound = { ackHlc, heldTables: [...heldTables], newHoles };
 		}
 		db.exec("COMMIT");
 	} catch (error) {
@@ -596,7 +671,7 @@ export function replayEvents(
 		}
 	}
 
-	return { applied, skipped };
+	return inbound ? { applied, skipped, inbound } : { applied, skipped };
 }
 
 /**

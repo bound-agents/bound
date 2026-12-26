@@ -61,6 +61,8 @@ const DEAD_SOCKET_CHECK_INTERVAL_MS = 30_000;
 
 // Client WebSockets have no drain event. Poll only while a snapshot ACK is pending.
 const SNAPSHOT_ACK_RETRY_MS = 250;
+/** A frame failure this soon after opening continues the previous one's backoff. */
+const FRAME_FAILURE_WINDOW_MS = 60_000;
 
 export interface WsClientConfig {
 	hubUrl: string; // e.g., "https://polaris.karashiiro.moe"
@@ -92,7 +94,11 @@ export interface WsClientConfig {
 		Partial<
 			Pick<
 				WsTransport,
-				"handleVaultKeySync" | "markCredentialsSnapshotStarted" | "markCredentialsSnapshotAcked"
+				| "handleVaultKeySync"
+				| "markCredentialsSnapshotStarted"
+				| "markCredentialsSnapshotAcked"
+				| "takeSnapshotRowsRejected"
+				| "getInboundChangelogHead"
 			>
 		>;
 	logger?: Logger;
@@ -157,6 +163,9 @@ export class WsSyncClient {
 	private reconnectBackfillTimer: Timer | null = null;
 	private hasOpenedOnce = false;
 	private connectionHealthy = false;
+	/** Backoff kept across sockets that each die on a frame this host cannot store (#933). */
+	private frameFailureInterval = 1;
+	private openedAt = 0;
 	private stopped = false;
 	/** Set by forceReconnect() while the current socket closes: the next
 	 *  scheduleReconnect() dials immediately instead of waiting out backoff. */
@@ -280,7 +289,7 @@ export class WsSyncClient {
 				ws.send(pending.frame);
 			};
 			ws.onmessage = (event) => {
-				if (this.ws === ws) this.handleMessage(event);
+				this.receive(ws, () => this.handleMessage(event));
 			};
 			ws.onclose = (event) => this.handleClose(event, ws);
 			ws.onerror = (event) => this.handleError(event, ws);
@@ -794,6 +803,7 @@ export class WsSyncClient {
 
 	private handleOpen(): void {
 		this.socketGeneration += 1;
+		this.openedAt = performance.now();
 		this.config.logger?.info("WsSyncClient socket open", {
 			instanceId: this.instanceId,
 			socketGeneration: this.socketGeneration,
@@ -857,6 +867,38 @@ export class WsSyncClient {
 		this.startLivenessTimer();
 		this.startDeadSocketTimer();
 		this.onConnected?.();
+	}
+
+	/**
+	 * Process one inbound frame of `ws`. A failure is a local storage or invariant
+	 * problem, and a later frame could acknowledge past what this one failed to store
+	 * (#933). So detach the socket before the next queued frame, then redial with
+	 * backoff; the hub replays from the last acknowledgement.
+	 */
+	private receive(ws: WebSocket, handle: () => void): void {
+		if (this.ws !== ws) return;
+		try {
+			handle();
+		} catch (error) {
+			this.config.logger?.error("WsSyncClient: frame processing failed, reconnecting", {
+				peerSiteId: this.config.hubSiteId,
+				error_class: error instanceof Error ? error.constructor.name : "NonError",
+			});
+			if (this.ws !== ws) return;
+			// Any frame resets the ordinary backoff, so a failure soon after each open
+			// would redial every second without this.
+			if (performance.now() - this.openedAt < FRAME_FAILURE_WINDOW_MS) {
+				this.reconnectInterval = Math.max(this.reconnectInterval, this.frameFailureInterval);
+			}
+			this.abandonedSockets.add(ws);
+			try {
+				ws.close();
+			} catch {
+				// best effort: the socket is detached either way
+			}
+			this.handleClose();
+			this.frameFailureInterval = this.reconnectInterval;
+		}
 	}
 
 	private handleMessage(event: MessageEvent): void {
@@ -973,7 +1015,7 @@ export class WsSyncClient {
 				this.symmetricKey = result.value.sessionKey;
 				this.lastReceivedAt = Date.now();
 				this.handleOpen();
-				for (const frame of backlog) this.processFrame(frame);
+				for (const frame of backlog) this.receive(ws, () => this.processFrame(frame));
 			})
 			.catch((error) => {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1314,6 +1356,11 @@ export class WsSyncClient {
 		this.snapshotHlc = null;
 		this.snapshotRowCount = 0;
 		if (!snapshotHlc || !this.symmetricKey) return;
+		if (this.config.wsTransport?.takeSnapshotRowsRejected?.()) {
+			// An acknowledgement would certify rows this host does not have (#933).
+			this.config.logger?.warn("[snapshot] Some rows were rejected; snapshot not acknowledged");
+			return;
+		}
 
 		const ackPayload: SnapshotAckPayload = { snapshot_hlc: snapshotHlc };
 		this.pendingSnapshotAck = encodeFrame(
@@ -1382,15 +1429,21 @@ export class WsSyncClient {
 			return;
 		}
 		try {
-			this.wedgeDetector.reset(
-				getPeerCursor(this.config.db, this.config.hubSiteId)?.last_received ?? null,
-			);
+			this.wedgeDetector.reset(this.readInboundProgress());
 		} catch (error) {
 			this.wedgeDetector.reset();
 			this.config.logger?.debug("WsSyncClient: partial-wedge baseline read failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+	}
+
+	/** A held change (#933) pins `last_received` while pushes still arrive; that is not a wedge. */
+	private readInboundProgress(): string | null {
+		const hub = this.config.hubSiteId;
+		const head = this.config.wsTransport?.getInboundChangelogHead?.(hub);
+		if (head) return head;
+		return this.config.db ? (getPeerCursor(this.config.db, hub)?.last_received ?? null) : null;
 	}
 
 	/**
@@ -1425,7 +1478,7 @@ export class WsSyncClient {
 		if (this.stopped || !this.connected) return;
 		let changelogCursor: string | null;
 		try {
-			changelogCursor = getPeerCursor(this.config.db, this.config.hubSiteId)?.last_received ?? null;
+			changelogCursor = this.readInboundProgress();
 		} catch (error) {
 			this.config.logger?.debug("WsSyncClient: partial-wedge cursor read failed", {
 				error: error instanceof Error ? error.message : String(error),

@@ -403,6 +403,14 @@ export const BOUND_TABLE_COLUMNS = {
 		peer_site_id: "text",
 		reason: "text",
 	},
+	sync_replay_holes: {
+		peer_site_id: "text",
+		incoming_hlc: "text",
+		table_name: "text",
+		row_id: "text",
+		incoming_modified_at: "text?",
+		first_seen_at: "text",
+	},
 	sync_state: {
 		peer_site_id: "text",
 		last_received: "text",

@@ -98,7 +98,8 @@ export function reconcileSyncRecoveryLocalState(
 				)
 				.union(queryBuilder.selectFrom("sync_recovery_retry").select("peer_site_id"))
 				.union(queryBuilder.selectFrom("sync_recovery_conflicts").select("peer_site_id"))
-				.union(queryBuilder.selectFrom("sync_recovery_conflict_overflow").select("peer_site_id")),
+				.union(queryBuilder.selectFrom("sync_recovery_conflict_overflow").select("peer_site_id"))
+				.union(queryBuilder.selectFrom("sync_replay_holes").select("peer_site_id")),
 		);
 		for (const { peer_site_id } of formerPeers) {
 			if (!peerIds.has(peer_site_id)) clearSyncRecoveryPeer(db, peer_site_id);

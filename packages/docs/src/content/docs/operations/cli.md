@@ -774,6 +774,55 @@ requires the reset procedure above: `proof-local-deadline` names a timeout on th
   if one exists. If no key is shown or there is no supported repair, leave recovery paused
   and report the peer, table, reason, and both versions. Do not include row contents.
 
+`incoming-unique-conflict` under `incoming changes held` means the peer sent a change that needs a
+name, path or key another record on this host already has. Other changes keep syncing.
+
+The `key` in this status line is the record's row ID, not its name, path or memory key. To find
+those, ask the agent on the sending host to look the ID up with its `query` tool. The receiving
+host may not have that row, or may have an older version of it. For a memory:
+
+```sql
+SELECT m.key, a.name AS agent_name
+FROM semantic_memory m LEFT JOIN agents a ON a.id = m.agent_id
+WHERE m.id = 'ROW_ID';
+```
+
+For a memory edge:
+
+```sql
+SELECT e.source_key, e.target_key, e.relation, a.name AS agent_name
+FROM memory_edges e LEFT JOIN agents a ON a.id = e.agent_id
+WHERE e.id = 'ROW_ID';
+```
+
+For other records, select `path` from `files`, or `name` from `skills`, `webhooks`, `rss_feeds` or
+`checks`. Decide which record should keep the value, then change the other one on the host that
+has it:
+
+- File: rename or delete one of the two files at that path.
+- Memory: only auxiliary agents' memories can conflict this way. Ask the main agent to use `memory`
+  with `action: forget`, the `key`, and `agent_name` set to the name from the query. Without
+  `agent_name`, it deletes the main agent's own memory under that key, if there is one. Forgetting a
+  memory also removes its edges on that host. To keep both texts, first `store` one of them under a
+  new key with the same `agent_name`.
+- Memory edge: only auxiliary agents' edges can conflict this way. Ask the main agent to use
+  `memory` with `action: disconnect`, `source_key`, `target_key`, `relation` and `agent_name` from
+  the query. Always pass `relation`: without it, every relation from the first key to the second is
+  removed. If the agent reports that no edge was found, try the other host. Do not retry without
+  `relation`.
+- Skill, webhook or check: remove one with `boundctl skill delete NAME`,
+  `boundctl webhook delete NAME` or `boundctl check delete NAME`.
+- RSS feed: delete one in **Timetable > RSS feeds**.
+
+The agent commands accept only an active auxiliary agent's name, not a retired one's. RSS feeds and
+checks cannot be renamed, and deleting one cancels its task. To keep both, create the deleted one
+again under another name.
+
+The change is then applied within about an hour, or at once after `boundctl sync-reconnect` on the
+spoke. Do not leave a conflict unresolved for long. Until it is resolved, the sending host keeps its
+change history from that point on and resends all of it at each retry. A conflict held on the hub
+also delays recovery of a changelog gap for that spoke.
+
 Do not edit SQLite rows or advance checkpoints by hand.
 
 Compare synchronized row sets with a hub:

@@ -161,11 +161,30 @@ Per-peer checkpoints live in the local-only `sync_state` table (`peer_site_id` p
 
 | Column | Role | Advancement rule |
 |---|---|---|
-| `last_received` | Inbound HLC watermark | Highest `hlc` applied from this peer (`CHANGELOG_PUSH`, legacy `SNAPSHOT_ACK`) |
+| `last_received` | Inbound HLC watermark | Highest `hlc` stored from this peer by `CHANGELOG_PUSH` that is below its first [held change](#held-incoming-changes); written in the replay transaction |
 | `last_sent` | Optimistic outbound send cursor | Highest `hlc` written to the peer's current socket; a new socket replays from `last_confirmed` |
 | `last_confirmed` | Authoritative peer-ack watermark | Monotonic (`MAX(last_confirmed, excluded.last_confirmed)`); advanced **only** on `CHANGELOG_ACK` and `SNAPSHOT_ACK`, never on optimistic send |
 | `last_sync_at` | Wall-clock ISO 8601 timestamp | Updated on every `updatePeerCursor` upsert |
 | `sync_errors` | Consecutive failure counter | Incremented on handshake/transport errors (`incrementSyncErrors`); zeroed on handshake success (`resetSyncErrors`) |
+
+### Held Incoming Changes
+
+**Source:** `packages/sync/src/replay-holes.ts`
+
+An incoming change can need a unique value, such as a file path, that a different row holds here. `replayEvents` with a `peerSiteId` runs each event in a savepoint covering reducer writes, derived redaction writes, `change_log` entries and queued notifications. A `SQLiteError` with code `SQLITE_CONSTRAINT_UNIQUE` undoes that event alone and records it in the host-local `sync_replay_holes` table: peer, incoming HLC, table, row ID, incoming `modified_at` and first-seen time, never contents. Any other error, including a failed journal or cursor write, undoes the batch, and no acknowledgement is sent.
+
+- **Acknowledgement:** `CHANGELOG_ACK` carries the highest HLC of the current batch below the peer's first hole. If there is none, no ACK is sent. Later batches still apply. The sender therefore keeps the held change and everything after it in `change_log`, and its delegation watermark stays below the hole. A hole on the hub also delays that spoke's gap recovery, which waits for the hub to acknowledge the spoke's own changes.
+- **One hole per version:** A change with the same peer, table, row and `modified_at` as an earlier hole adds none, because the earlier hole already fences it. Credentials and changes without a version always get their own. A spoke backfill does not log a row again while the hub has yet to acknowledge that same version, so an unresolved conflict does not grow the log. A newer version is logged and held separately.
+- **Row IDs:** An ID over 1,024 bytes is journaled as a SHA-256 digest. Only an event for that row can retire such a hole; a row pull or recovery page cannot.
+- **Retirement:** A hole goes when its own event replays without a conflict and the row exists, or when the stored row's `modified_at` is at least the held one, whether that came from a newer event, a row pull or a recovery page. A row pull checks this only for tables with no failed row. A held credential needs its own replay, because the journal does not store its generation. A redacted file or memory is deleted, so the live-row indexes never hold it, and a change that a stored redaction merges or discards counts as replayed.
+- **Retry:** The sender replays its unacknowledged suffix on reconnect. On an open socket, `retryUnacknowledgedChangelog` replays it after 5 minutes without ACK progress, doubling to at most one hour. Each retry resends the whole suffix, not only the held change, so its cost grows with the time a conflict stays unresolved.
+- **Failed batches:** When a frame fails, both sides ignore frames already queued on that socket and close it, so a later batch cannot acknowledge past the failed one. The spoke redials with backoff, which carries over when the next socket fails within a minute of opening.
+- **Limit:** At 10,000 holes for one peer, a batch with another new conflict fails as a whole without an ACK. Holes are never evicted. Only keyring removal of the peer deletes them unresolved.
+- **Diagnostics:** `sync-status` and `clusterinfo` list up to 64 holes per peer and count the rest. The log warns at most once per hour per peer.
+- **Snapshots:** `SNAPSHOT_ACK` does not move `last_received`, and a spoke that rejected a snapshot row does not send it.
+- **Partial-wedge detector:** It watches the endpoint of the last stored push, since a hole pins `last_received` while pushes still arrive.
+
+Recovery pages stay atomic: a conflict there rejects the page and grants no receipt.
 
 Two read helpers govern safety-critical boundaries:
 
@@ -280,7 +299,7 @@ Plaintext is UTF-8 JSON; minimum encrypted frame length is `41` bytes (`1 + 24 +
 | `0x10` | `SNAPSHOT_BEGIN` | hub -> spoke | `{ snapshot_hlc, tables }` start of full-DB snapshot stream |
 | `0x11` | `SNAPSHOT_CHUNK` | hub -> spoke | `{ table_name, offset, rows, last, col_chunk_*? }` row batch or oversized-column chunk |
 | `0x12` | `SNAPSHOT_END` | hub -> spoke | `{ table_count, row_count }` end of snapshot stream |
-| `0x13` | `SNAPSHOT_ACK` | spoke -> hub | `{ snapshot_hlc }` confirms apply; advances `last_received`, `last_sent`, and `last_confirmed` |
+| `0x13` | `SNAPSHOT_ACK` | spoke -> hub | `{ snapshot_hlc }` confirms every row applied; advances `last_sent` and `last_confirmed` |
 | `0x14` | `RESEED_REQUEST` | spoke -> hub | `{ reason }` resets peer cursors on the hub and triggers snapshot seeding |
 | `0x20` | `CONSISTENCY_REQUEST` | spoke -> hub | `{ tables, request_id?, resume_*, trace_context?, table_digests?, table_bucket_digests? }` |
 | `0x21` | `CONSISTENCY_RESPONSE` | hub -> spoke | Paginated `{ table, pks, entries?, count, has_more, all_done, digest_match?, digest?, bucket_scope?, trace_data? }` |

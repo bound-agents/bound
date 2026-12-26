@@ -113,6 +113,26 @@ export function findOldestUnackedLocalChangeForRow(
 	);
 }
 
+/** The newest `change_log` entry for one row past `afterHlc`, from any author. */
+export function findLatestChangeForRowAfterHlc(
+	db: Database,
+	tableName: string,
+	rowId: string,
+	afterHlc: string,
+): { hlc: string; site_id: string; row_data: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select(["hlc", "site_id", "row_data"])
+			.where("table_name", "=", tableName)
+			.where("row_id", "=", rowId)
+			.where("hlc", ">", afterHlc)
+			.orderBy("hlc", "desc")
+			.limit(1),
+	);
+}
+
 /**
  * Page through missed `change_log` entries after `afterHlc` with echo
  * suppression (`site_id != excludeSiteId`), ordered by HLC ascending.

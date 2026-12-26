@@ -330,7 +330,7 @@ describe("hub snapshot seeding — reseed and ack handlers", () => {
 		expect(row).toBeNull();
 	});
 
-	it("handleSnapshotAck advances all three cursor watermarks to the snapshot HLC", () => {
+	it("handleSnapshotAck advances the outbound cursors only (#933)", () => {
 		const snapshotHlc = "2025-06-01T00:00:00.000Z_0000_dddd";
 		startSeed(transport, peer, snapshotHlc);
 
@@ -342,7 +342,7 @@ describe("hub snapshot seeding — reseed and ack handlers", () => {
 				"SELECT last_received, last_sent, last_confirmed FROM sync_state WHERE peer_site_id = ?",
 			)
 			.get(peer) as { last_received: string; last_sent: string; last_confirmed: string };
-		expect(row.last_received).toBe(snapshotHlc);
+		expect(row.last_received).toBe(HLC_ZERO);
 		expect(row.last_sent).toBe(snapshotHlc);
 		expect(row.last_confirmed).toBe(snapshotHlc);
 

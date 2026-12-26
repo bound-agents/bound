@@ -197,8 +197,12 @@ export function clearSyncRecoveryPageConflicts(
 	);
 }
 
+const HELD_CHANGE = ": incoming-unique-conflict (";
+const HELD_CHANGE_LINES_PER_PEER = 64;
+
 /** A source size diagnosis alone blocks no merge; name it for what it is. */
 export function syncRecoveryConflictHeading(diagnostics: readonly string[]): string {
+	if (diagnostics.every((line) => line.includes(HELD_CHANGE))) return "incoming changes held";
 	const sourceSizeOnly = diagnostics.every((line) =>
 		/^ {4}\S+(?: \(key unavailable\)|: additional conflict details omitted): source-row-too-large \(/.test(
 			line,
@@ -288,6 +292,7 @@ export function clearSyncRecoveryPeer(db: Database, peer: string): void {
 		db.run("DELETE FROM sync_recovery_timeout_epochs WHERE peer_site_id = ?", [peer]);
 		db.run("DELETE FROM sync_recovery_conflicts WHERE peer_site_id = ?", [peer]);
 		db.run("DELETE FROM sync_recovery_conflict_overflow WHERE peer_site_id = ?", [peer]);
+		db.run("DELETE FROM sync_replay_holes WHERE peer_site_id = ?", [peer]);
 	}).immediate();
 }
 
@@ -510,8 +515,59 @@ export function listSyncRecoveryRetryLines(db: Database, now = Date.now()): Map<
 	);
 }
 
+/** The stored version of one synced row, for settling a held incoming change (#933). */
+export function findSyncedRowVersion(
+	db: Database,
+	table: SyncedTableName,
+	pkColumn: string,
+	id: string,
+): { modified_at: string | null } | null {
+	const query = sql<{
+		modified_at: string | null;
+	}>`SELECT modified_at FROM ${sql.table(table)} WHERE ${sql.ref(pkColumn)} = ${id}`;
+	return getOne(db, { compile: () => query.compile(queryBuilder) });
+}
+
+/** Changes held back by a unique value another row owns (#933), by table and row only. */
+function addHeldChangeLines(db: Database, byPeer: Map<string, string[]>): void {
+	if (!hasLocalTable(db, "sync_replay_holes")) return;
+	const peers = getAll(
+		db,
+		queryBuilder
+			.selectFrom("sync_replay_holes")
+			.select((eb) => ["peer_site_id", eb.fn.countAll<number>().as("n")])
+			.groupBy("peer_site_id"),
+	);
+	for (const { peer_site_id, n } of peers) {
+		const lines = byPeer.get(peer_site_id) ?? [];
+		const held = getAll(
+			db,
+			queryBuilder
+				.selectFrom("sync_replay_holes")
+				.select(["table_name", "row_id", "first_seen_at"])
+				.where("peer_site_id", "=", peer_site_id)
+				.orderBy("incoming_hlc")
+				.limit(HELD_CHANGE_LINES_PER_PEER),
+		);
+		for (const row of held) {
+			lines.push(
+				`    ${row.table_name} key ${JSON.stringify(row.row_id)}${HELD_CHANGE}first seen: ${row.first_seen_at})`,
+			);
+		}
+		if (n > held.length) lines.push(`    all tables${HELD_CHANGE}${n - held.length} more)`);
+		byPeer.set(peer_site_id, lines);
+	}
+}
+
 export function listSyncRecoveryConflictLines(db: Database): Map<string, string[]> {
-	if (!hasLocalTable(db, "sync_recovery_conflicts")) return new Map();
+	const byPeer = new Map<string, string[]>();
+	addRecoveryConflictLines(db, byPeer);
+	addHeldChangeLines(db, byPeer);
+	return byPeer;
+}
+
+function addRecoveryConflictLines(db: Database, byPeer: Map<string, string[]>): void {
+	if (!hasLocalTable(db, "sync_recovery_conflicts")) return;
 	const rows = getAll(
 		db,
 		queryBuilder
@@ -522,7 +578,6 @@ export function listSyncRecoveryConflictLines(db: Database): Map<string, string[
 			.orderBy("row_key")
 			.orderBy("reason"),
 	);
-	const byPeer = new Map<string, string[]>();
 	for (const row of rows) {
 		const key =
 			row.reason === "schema-mismatch"
@@ -552,7 +607,6 @@ export function listSyncRecoveryConflictLines(db: Database): Map<string, string[
 			byPeer.set(row.peer_site_id, lines);
 		}
 	}
-	return byPeer;
 }
 
 export function countSyncStatePeers(db: Database): number {
