@@ -278,6 +278,7 @@ describe("query conversation scope (#843)", () => {
 			["f-bob-res", "mcp-resource/x", BOB],
 			["f-bob-up", "/home/user/uploads/b.pdf", BOB],
 			["f-bob-wake", "/home/user/.wakeup-payloads/b.txt", BOB],
+			["f-capture", "/home/user/.refusal-captures/site/0000000000001-a.body", null],
 			["f-old", "/home/user/.tool-results/old.txt", null],
 			["f-shared", "/home/user/notes.md", null],
 			["f-shared-bob", "/home/user/uploads-notes.md", BOB],
@@ -286,8 +287,8 @@ describe("query conversation scope (#843)", () => {
 		beforeAll(() => {
 			for (const [id, path, owner] of all) {
 				db.run(
-					"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by) VALUES (?, ?, 'BOB-SECRET', 1, ?, ?, ?)",
-					[id, path, NOW, NOW, owner],
+					"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by) VALUES (?, ?, ?, 1, ?, ?, ?)",
+					[id, path, `BOB-SECRET ${id}`, NOW, NOW, owner],
 				);
 			}
 		});
@@ -299,6 +300,23 @@ describe("query conversation scope (#843)", () => {
 			expect(await run(ctxFor("t-bob"), sql)).toBe(
 				"id\nf-bob\nf-bob-att\nf-bob-media\nf-bob-res\nf-bob-up\nf-bob-wake\nf-shared\nf-shared-bob\n",
 			);
+		});
+
+		it("keeps refusal captures from every user but the operator, by path, content and count (#802)", async () => {
+			const path = "/home/user/.refusal-captures/site/0000000000001-a.body";
+			const byPath = `SELECT id FROM files WHERE path = '${path}'`;
+			const byContent = "SELECT content FROM files WHERE content LIKE '%f-capture%'";
+			const count = "SELECT count(*) AS n FROM files WHERE path LIKE '%refusal-captures%'";
+			for (const thread of ["t-alice", "t-bob"]) {
+				const read = (statement: string) => run(ctxFor(thread), statement);
+				expect(await read(byPath)).not.toContain("f-capture");
+				expect(await read(byContent)).not.toContain("BOB-SECRET");
+				expect(await read(count)).toBe("n\n0\n");
+			}
+			const operator = (statement: string) => run(ctxFor("t-op"), statement);
+			expect(await operator(byPath)).toBe("id\nf-capture\n");
+			expect(await operator(byContent)).toBe("content\nBOB-SECRET f-capture\n");
+			expect(await operator(count)).toBe("n\n1\n");
 		});
 
 		it("refuses main.files for a user", async () => {

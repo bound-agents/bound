@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { listWorkspaceFiles, listWorkspaceFilesModifiedSince } from "@bound/core";
+import {
+	findFileIdByPathActive,
+	listWorkspaceFiles,
+	listWorkspaceFilesModifiedSince,
+} from "@bound/core";
 import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
 
 /** Whether `err` is an expected filesystem error (ENOENT or EISDIR). */
@@ -56,6 +60,7 @@ interface WorkspaceSnapshot {
 const IN_MEMORY_FS_MUTATORS = [
 	"writeFile",
 	"writeFileSync",
+	"seedFileSync",
 	"appendFile",
 	"mkdir",
 	"mkdirSync",
@@ -102,6 +107,29 @@ function instrumentMutators(target: object, names: readonly string[], bump: () =
 	}
 }
 
+/** Refused request bodies (#802). Guests and file tools can read, copy out and delete them only. */
+export const REFUSAL_CAPTURE_ROOT = "/home/user/.refusal-captures";
+
+const HOME = "/home/user";
+
+const isCapturePath = (path: string) =>
+	path === REFUSAL_CAPTURE_ROOT || path.startsWith(`${REFUSAL_CAPTURE_ROOT}/`);
+
+/** Host-side access to a ClusterFs's capture directory, which its public API cannot write. */
+interface CaptureAccess {
+	seed: (path: string, content: string | Uint8Array, mtime?: Date) => void;
+	/**
+	 * Captures removed from the live filesystem whose stored row may still be
+	 * active. A run whose baseline predates the capture cannot see the removal by
+	 * comparing snapshots, and hydration must not bring the capture back.
+	 */
+	removed: Set<string>;
+}
+const captureAccess = new WeakMap<IFileSystem, CaptureAccess>();
+
+/** Snapshots of a whole workspace, as opposed to selected paths. */
+const wholeSnapshots = new WeakSet<Map<string, string>>();
+
 export interface FileChange {
 	path: string;
 	operation: "created" | "modified" | "deleted";
@@ -119,8 +147,19 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 	const baseFs = new InMemoryFs();
 	const fs = new MountableFs({ base: baseFs });
 
-	const homeUserFs = new InMemoryFs();
-	fs.mount("/home/user", homeUserFs);
+	const removed = new Set<string>();
+	const homeUserFs = new InMemoryFs({
+		deleteOnly: {
+			root: REFUSAL_CAPTURE_ROOT.slice(HOME.length),
+			onRemove: (path) => removed.add(`${HOME}${path}`),
+		},
+	});
+	fs.mount(HOME, homeUserFs);
+	captureAccess.set(fs, {
+		seed: (path, content, mtime) =>
+			homeUserFs.seedFileSync(path.slice(HOME.length), content, mtime),
+		removed,
+	});
 
 	if (config.db && config.siteId) {
 		let mutationVersion = 0;
@@ -144,17 +183,24 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 			return paths;
 		};
 
+		const copyOf = (version: number, hashes: Map<string, string>): WorkspaceSnapshot => {
+			const copy = new Map(hashes);
+			wholeSnapshots.add(copy);
+			// A removed capture may still be stored although nothing changes from here
+			// on. A version that never matches makes the caller compare and save it.
+			return { version: removed.size > 0 ? -1 : version, hashes: copy };
+		};
 		let cached: WorkspaceSnapshot | null = null;
 		const snapshot = async (): Promise<WorkspaceSnapshot> => {
 			const version = mutationVersion;
 			if (cached && cached.version === version) {
-				return { version, hashes: new Map(cached.hashes) };
+				return copyOf(version, cached.hashes);
 			}
 			const hashes = await snapshotWorkspace(fs, { paths: getInMemoryPaths() });
 			if (mutationVersion === version) {
-				cached = { version, hashes: new Map(hashes) };
+				cached = { version, hashes };
 			}
-			return { version, hashes };
+			return copyOf(version, hashes);
 		};
 
 		return {
@@ -188,6 +234,7 @@ export async function snapshotWorkspace(
 		}
 	}
 
+	if (options?.paths === undefined) wholeSnapshots.add(snapshot);
 	return snapshot;
 }
 
@@ -199,6 +246,9 @@ export function diffWorkspace(
 	for (const path of new Set([...before.keys(), ...after.keys()])) {
 		const beforeHash = before.get(path);
 		const afterHash = after.get(path);
+		// The capture's producer stored it. Another loop can hydrate it after this
+		// loop's baseline; saving it again could resurrect a deleted capture.
+		if (isCapturePath(path) && afterHash) continue;
 		if (!beforeHash && afterHash) {
 			changes.push({ path, operation: "created" });
 		} else if (beforeHash && !afterHash) {
@@ -210,7 +260,10 @@ export function diffWorkspace(
 	return changes;
 }
 
-/** Like {@link diffWorkspace}, but also reads content for created/modified paths when `fs` is given. */
+/**
+ * Like {@link diffWorkspace}, but also reads content for created/modified paths
+ * when `fs` is given, and lists captures removed from `fs` that `before` never held.
+ */
 export async function diffWorkspaceAsync(
 	before: Map<string, string>,
 	after: Map<string, string>,
@@ -218,6 +271,11 @@ export async function diffWorkspaceAsync(
 ): Promise<FileChange[]> {
 	const changes = diffWorkspace(before, after);
 	if (!fs) return changes;
+	if (wholeSnapshots.has(after)) {
+		for (const path of captureAccess.get(fs)?.removed ?? []) {
+			if (!before.has(path) && !after.has(path)) changes.push({ path, operation: "deleted" });
+		}
+	}
 	for (const change of changes) {
 		if (change.operation === "deleted") continue;
 		try {
@@ -260,17 +318,47 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * `modified_at`, so `ls -l` in a terminal (and anything else reading `stat`)
  * shows when the file last changed rather than when this host hydrated it.
  * A `modified_at` that does not parse keeps the write time.
+ *
+ * Captures go through the host-only seed. A row in the capture directory that is
+ * not `<root>/<host>/<file>` is not a capture and is skipped, as is a row whose
+ * path the filesystem refuses (a symlink can lead into the capture directory);
+ * throwing would stop every later row from loading.
  */
 async function writeFileRow(
 	fs: MountableFs,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
 ): Promise<void> {
-	await fs.writeFile(row.path, decodeFileContent(row.content, row.is_binary));
-	const mtime = new Date(row.modified_at);
-	if (Number.isFinite(mtime.getTime())) await fs.utimes(row.path, mtime, mtime);
+	const content = decodeFileContent(row.content, row.is_binary);
+	const parsed = new Date(row.modified_at);
+	const mtime = Number.isFinite(parsed.getTime()) ? parsed : undefined;
+	const captures = captureAccess.get(fs);
+	if (captures && isCapturePath(row.path)) {
+		const parts = row.path.slice(REFUSAL_CAPTURE_ROOT.length + 1).split("/");
+		if (parts.length === 2 && parts.every(isPlainName) && !captures.removed.has(row.path)) {
+			captures.seed(row.path, content, mtime);
+		}
+		return;
+	}
+	try {
+		await fs.writeFile(row.path, content);
+		if (mtime) await fs.utimes(row.path, mtime, mtime);
+	} catch (err: unknown) {
+		if ((err as NodeJS.ErrnoException)?.code !== "EROFS") throw err;
+	}
+}
+
+const isPlainName = (name: string) => name !== "" && name !== "." && name !== "..";
+
+/** Forget removed captures whose deletion has been stored. */
+function settleRemovedCaptures(fs: MountableFs, db: Database): void {
+	const removed = captureAccess.get(fs)?.removed;
+	for (const path of removed ?? []) {
+		if (!findFileIdByPathActive(db, path)) removed?.delete(path);
+	}
 }
 
 export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<void> {
+	settleRemovedCaptures(fs, db);
 	for (const row of listWorkspaceFiles(db)) {
 		await writeFileRow(fs, row);
 	}
@@ -299,6 +387,7 @@ export async function rehydrateWorkspaceIncremental(
 	sinceIso: string,
 ): Promise<string> {
 	const cursor = new Date().toISOString();
+	settleRemovedCaptures(fs, db);
 	for (const row of listWorkspaceFilesModifiedSince(db, sinceIso)) {
 		await writeFileRow(fs, row);
 	}

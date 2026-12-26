@@ -37,7 +37,7 @@ The first half of this document covers [`@bound/sandbox`](#boundsandbox); [Sandb
 | Mount path | Backend | Role |
 |---|---|---|
 | `/` (base) | `InMemoryFs` | Catch-all for paths outside explicit mounts (including `/tmp`) |
-| `/home/user` | `InMemoryFs` | Default agent working directory |
+| `/home/user` | `InMemoryFs` | Default agent working directory; `.refusal-captures` beneath it is delete-only ([Refusal request captures](refusal-captures.md)) |
 | `/mcp` | `McpResourceFs` (`@bound/agent`) | Read-only live/relayed MCP resources, mounted by `initSandbox` *after* hydration so `files` rows never land in it |
 
 When called with `{ db, siteId }` (the daemon path), `createClusterFs` returns a `ClusterFsResult` (`{ fs, getInMemoryPaths, getMutationVersion, snapshot }`). Every mutating method on `baseFs`, `homeUserFs`, and `MountableFs` (`mount`/`unmount`) is wrapped to increment a monotonic `mutationVersion` both on entry and on settlement, so any snapshot racing an in-flight write sees the generation advance.
@@ -45,8 +45,8 @@ When called with `{ db, siteId }` (the daemon path), `createClusterFs` returns a
 #### Snapshotting and diffing
 
 - **`snapshotWorkspace(fs, { paths? })`** hashes each readable regular file with SHA-256 (`Map<path, hex>`). `ClusterFsResult.snapshot()` scopes `paths` to `getInMemoryPaths()` (skipping `/mcp`) and memoizes the hash map per `mutationVersion`, turning no-write turns (such as client-tool round-trips) into an O(1) map copy.
-- **`diffWorkspace(before, after)`** computes `{ path, operation: "created" | "modified" | "deleted" }[]` purely over two hash maps.
-- **`diffWorkspaceAsync(before, after, fs?)`** additionally reads created/modified files from `fs`, populating `sizeBytes` and either UTF-8 `content` or base64 `content` with `isBinary: true` when raw bytes do not round-trip as UTF-8.
+- **`diffWorkspace(before, after)`** computes `{ path, operation: "created" | "modified" | "deleted" }[]` purely over two hash maps, leaving out created and modified refusal captures, which their producer has already stored.
+- **`diffWorkspaceAsync(before, after, fs?)`** additionally reads created/modified files from `fs`, populating `sizeBytes` and either UTF-8 `content` or base64 `content` with `isBinary: true` when raw bytes do not round-trip as UTF-8. For whole-workspace snapshots it also lists captures removed from `fs` that `before` never held.
 
 #### Hydration
 

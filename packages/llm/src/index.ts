@@ -68,7 +68,11 @@ export {
 	makeRouteId,
 	type RouteId,
 } from "./model-router";
-export { RefusalCaptureRecorder, withRefusalCapture } from "./refusal-capture";
+export {
+	RefusalCaptureRecorder,
+	type RefusalCaptureStore,
+	withRefusalCapture,
+} from "./refusal-capture";
 export { type OAuthTokenStoreProvider, resolveTokenStorePath } from "./token-store-path";
 export type {
 	BackendCapabilities,

@@ -246,19 +246,63 @@ request-time inputs such as volatile context.
 | `retention_ms` | duration | `7d` | Captures older than this are deleted. |
 | `max_files` | int ≥ 1 | `50` | Newest captures kept; older ones are deleted. |
 
-Captures go to `refusal-captures/` in the host's data directory (next to
-`bound.db`). Each refusal writes `<time>-<attempt-id>.body`, the request body byte for
-byte, and `<time>-<attempt-id>.json`, with the timestamp, provider, model, backend,
-route, attempt ID, and refusal reason. Captures stay on the host that made the
-request: they are never synced, logged, or added to the agent's context. HTTP
-headers and credentials are not saved. Files are readable only by the user running
-Bound.
+Captures appear at `/home/user/.refusal-captures/<host-id>/` in the virtual
+filesystem (VFS). Each refusal writes `<time>-<attempt-id>.body`, the request body
+byte for byte, and `<time>-<attempt-id>.json`, with the timestamp, provider, model,
+backend, route, attempt ID, and refusal reason. Use the web UI's file browser or
+ask the agent to read a capture on demand. HTTP headers and transport credentials
+are not captured. Capture creation never adds the body to context, logs, or
+transcripts. Reads and searches can put it in the conversation: unscoped
+`bms_search` includes this directory. Scope searches to another directory when
+captures should stay out of the results.
 
-The body itself is sensitive: it holds the full prompt, including memory, tool
-results, and file contents. Delete captures by removing the files from
-`refusal-captures/`, or disable the setting and remove the directory. A capture that
-fails to write is logged as a warning and never changes how the refusal is
-handled.
+Bodies larger than 1 MiB (1,048,576 bytes) are skipped, with a content-free warning.
+Captures are never truncated. This limit leaves room for encoding when files
+replicate between hosts. A capture is also skipped if its separate metadata
+exceeds 64 KiB.
+
+:::danger[Request bodies become readable by agents]
+Enabling capture stores unredacted request bodies in the shared virtual filesystem.
+The `query` tool shows them only to the operator, but any permitted user who can direct
+an agent can still read every capture, including those from other users' conversations,
+through the sandbox file tools, `show`, `bms_bash`, web terminals, and the web API.
+These files replicate to other hosts in the cluster. Bodies can contain prompts,
+memory, tool results, file contents, and secrets included in those inputs.
+:::
+
+The capture directory is read-only except for deletion. Agents, `bms_bash`, and web
+terminals can read captures, copy them elsewhere, and delete them. Creating, editing,
+moving, or renaming anything in the directory fails with a read-only file system error,
+and so does putting a file or link in its place. To move a capture out, copy it and then
+delete the original. A copy follows ordinary file retention, so the limits above don't
+remove it.
+
+To delete a capture, ask the agent to remove its exact `.body` and `.json` paths
+using `rm` in `bms_bash` (the virtual filesystem shell). The deletion is stored when
+the run ends. If Bound restarts before then, the capture comes back; delete it again.
+To verify a deletion, check in a later run that both paths are absent. Copies
+made earlier are separate files; delete those too. The web UI's file browser can read
+captures but has no delete action. `DELETE /api/sandbox/file` reports success before
+the deletion is stored; the next agent run on that host stores it.
+
+Disabling capture stops new writes; retention cleanup continues for
+existing captures while Bound runs, including when the configuration block is
+removed. The age and count limits apply per originating host.
+
+Stored deletion removes the active files. Cleanup also clears their retained payloads
+on running hosts; offline hosts receive deletions when they reconnect. Historical
+replication records can still contain the request bodies, with no fixed expiry:
+a disconnected peer or a quiet single-host deployment can retain them indefinitely.
+Database pages and backups can retain copies too. Deletion is not secure erasure;
+apply the deployment's backup retention policy to those copies.
+
+Older host-local captures in the data directory's `refusal-captures/` folder remain
+private and are not copied into the VFS. Bound restricts that folder and its capture
+files to the current OS user (with verified owner-only ACLs on Windows) and continues
+pruning them while capture is disabled. The retention limits apply separately to
+this legacy folder. Delete that folder from the host filesystem
+to remove those older captures immediately. New captures have only the VFS home.
+A capture failure produces a content-free warning and leaves refusal handling unchanged.
 
 **Defaults block** (`defaults`) — top-level operator-preference defaults applied to
 every backend that does not set the same field itself. A per-backend value always wins.
@@ -342,11 +386,13 @@ are unaffected.
 }
 ```
 
+<!-- vale Llmisms.CorrectiveTail = NO -->
 `allowed_hosts` matches the host name the guest connects to, and Bound resolves that same name
 itself, so a guest cannot reach an unlisted server by spoofing a name. A connection to a bare IP
 address is allowed only when that address is listed. Entries must be host names: a value with a
 scheme, port, or path, such as `https://api.github.com`, fails validation. A refused connection
 reaches the guest as a reset connection, not a DNS failure.
+<!-- vale Llmisms.CorrectiveTail = YES -->
 
 Under every policy, Bound refuses guest connections to the host itself: loopback (`127.0.0.0/8`,
 `::1`), unspecified (`0.0.0.0`, `::`), the host's own interface addresses, and the IPv4-mapped
@@ -372,8 +418,8 @@ as MCP server commands, run on the host and use the host's network.
 
 An unjailed guest carries TCP only. UDP is refused under every policy, including the default, so
 guest tools that send UDP themselves (`dig`, `nslookup` against an outside server, NTP, QUIC) fail.
-DNS inside the guest answers every name with a placeholder address from `198.18.0.0/15`, not the
-real one; Bound resolves the real address on the host when the guest connects. Commands that print
+DNS inside the guest answers every name with a placeholder address from `198.18.0.0/15`.
+Bound resolves the real address on the host when the guest connects. Commands that print
 or compare resolved addresses therefore show the placeholder.
 
 Bound does not filter guest traffic by URL, HTTP method, or header, so it rejects
@@ -728,7 +774,7 @@ Two replicated, cluster-wide rows attach reusable system prompt text to logical 
 from **Settings › Models › Prompt additions** in the web UI.
 
 - **Model groups** name a set of logical models. Bound seeds one group per `models.dev` family
-  (`claude-opus`, `gpt`, …) plus one per family root (`claude` spans every Claude family), from the
+  (such as `claude-opus` and `gpt`) plus one per family root (`claude` spans every Claude family), from the
   families the cluster's hosts advertise. `routing.model_groups` stores operator edits: models added
   to or removed from a seeded group, and custom groups with their own members.
 - **Prompt additions** in `routing.prompt_additions` each have a name, text, and the groups and

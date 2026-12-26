@@ -560,7 +560,12 @@ async function bootNode(
 	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
 		appContext.logger,
 		"inference",
-		() => initInference(appContext, commandContext, { configDir }),
+		() =>
+			initInference(appContext, commandContext, {
+				configDir,
+				fs: clusterFsObj?.fs,
+				registerCleanup: (stop) => stack.defer(stop),
+			}),
 	);
 	// Cancel catalog backoff before stopping the cache: its result hook may
 	// be awaiting that pass. Drain both before closing SQLite.

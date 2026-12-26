@@ -22,17 +22,18 @@ import {
 	createModelRouter,
 	ModelsDevCache,
 	makeRouteId,
-	RefusalCaptureRecorder,
 	resolveCatalog,
 	resolveTokenStorePath,
 	supportsModelDiscovery,
 } from "@bound/llm";
+import type { IFileSystem } from "@bound/sandbox";
 import type {
 	HostModelEntry,
 	ModelBackendsConfig as SharedModelBackendsConfig,
 } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { createRefusalCaptureService } from "./refusal-captures";
 
 type SharedBackendRow = SharedModelBackendsConfig["backends"][number];
 
@@ -103,7 +104,7 @@ interface ModelsDevRefreshOutcome {
 	catalogPass: { ok: true } | { ok: false; error: string };
 }
 
-/** Optional seams for `initInference` — injected only by tests. */
+/** Startup lifecycle dependencies and injectable catalog fetch. */
 export interface InitInferenceOptions {
 	/**
 	 * Injectable fetch for the `models.dev` cache (R-MC5/R-MC6). Defaults to
@@ -116,6 +117,8 @@ export interface InitInferenceOptions {
 	 * resolve against it (default `"config"`, matching `bound login`).
 	 */
 	configDir?: string;
+	fs?: IFileSystem;
+	registerCleanup?: (stop: () => Promise<void>) => void;
 }
 
 /**
@@ -1070,24 +1073,23 @@ export async function initInference(
 	let modelsDevCache: ModelsDevCache | null = null;
 	let refreshModelsDev: InferenceResult["refreshModelsDev"];
 	let modelRouter: ReturnType<typeof createModelRouter> | null = null;
+	// Retention is independent of the capture toggle and router availability.
+	const dbFile = appContext.db.filename;
+	const captureService = createRefusalCaptureService({
+		db: appContext.db,
+		siteId: appContext.siteId,
+		fs: options?.fs,
+		config: rawBackends.refusal_capture,
+		logger: appContext.logger,
+		eventBus: appContext.eventBus,
+		legacyDir:
+			dbFile !== ":memory:" && dbFile !== ""
+				? join(dirname(dbFile), "refusal-captures")
+				: undefined,
+	});
+	options?.registerCleanup?.(() => captureService.stop());
+	const refusalCapture = captureService.recorder;
 	try {
-		// #802: opt-in, host-local capture of refused request bodies. Never synced:
-		// the directory sits beside the node's database, outside every synced table.
-		const captureCfg = rawBackends.refusal_capture;
-		const dbFile = appContext.db.filename;
-		const refusalCapture =
-			captureCfg?.enabled && dbFile !== ":memory:" && dbFile !== ""
-				? new RefusalCaptureRecorder({
-						dir: join(dirname(dbFile), "refusal-captures"),
-						retentionMs: captureCfg.retention_ms,
-						maxFiles: captureCfg.max_files,
-						logger: appContext.logger,
-					})
-				: undefined;
-		if (refusalCapture) {
-			appContext.logger.info(`[llm] Refusal request-body capture enabled (${refusalCapture.dir})`);
-			void refusalCapture.prune().catch(() => {});
-		}
 		modelRouter = createModelRouter(routerConfig, {
 			logger: aiSdkFetchLogger,
 			siteId: appContext.siteId,

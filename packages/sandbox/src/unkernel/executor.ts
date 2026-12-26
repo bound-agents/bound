@@ -74,6 +74,7 @@ import type { HostCommand } from "unkernel";
 import { type CommandContext, type CommandDefinition, loopContextStorage } from "../commands";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
+import { protectGuestCaptures } from "./capture-mount";
 import {
 	createUnkernelDataDiskFromTemplate,
 	ensureUnkernelDataDisk,
@@ -1080,7 +1081,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		const mountOption: Record<string, { fs: unknown; readOnly?: boolean }> = {};
 		for (const mount of mounts) {
 			mountOption[guestMountPoint(mount.root as (typeof UNKERNEL_SYNCED_ROOTS)[number])] = {
-				fs: mount.guest,
+				fs: protectGuestCaptures(mount.guest, mount.root),
 			};
 		}
 		// Read-only mounts are served live from their source and never

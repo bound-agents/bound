@@ -16,6 +16,7 @@ import {
 	listFileIdPathSizeByPrefixActive,
 	listFilePathContentByPrefixActive,
 	listFilesActiveByCreatedDesc,
+	listFileTombstonesWithPayloadByPrefix,
 	listWorkspaceFiles,
 	listWorkspaceFilesModifiedSince,
 } from "../files";
@@ -350,4 +351,20 @@ describe("listFileIdPathSizeByPrefixActive", () => {
 			{ id: "b", path: "/p/b.txt", size_bytes: 20 },
 		]);
 	});
+});
+
+it("lists only matching tombstones needing payload cleanup without loading payloads", () => {
+	for (const row of [
+		makeFile({ id: "payload", path: "/captures/a.body", deleted: 1 }),
+		makeFile({ id: "empty", path: "/captures/b.body", deleted: 1, content: "", size_bytes: 0 }),
+		makeFile({ id: "size", path: "/captures/c.body", deleted: 1, content: null, size_bytes: 1 }),
+		makeFile({ id: "clean", path: "/captures/d.body", deleted: 1, content: null, size_bytes: 0 }),
+		makeFile({ id: "active", path: "/captures/e.body" }),
+		makeFile({ id: "other", path: "/other/f.body", deleted: 1 }),
+	])
+		insertRow(db, "files", row, SITE);
+	const rows = listFileTombstonesWithPayloadByPrefix(db, "/captures/%");
+	expect(rows.map((row) => row.id).sort()).toEqual(["empty", "payload", "size"]);
+	for (const row of rows) expect(Object.keys(row).sort()).toEqual(["id", "modified_at", "path"]);
+	expect(listFileTombstonesWithPayloadByPrefix(db, "/absent/%")).toEqual([]);
 });

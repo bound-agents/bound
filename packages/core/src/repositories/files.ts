@@ -184,3 +184,19 @@ export function listFileIdPathSizeByPrefixActive(
 			.where("deleted", "=", 0),
 	);
 }
+
+/** Tombstones that still retain bytes, without loading their content into memory. */
+export function listFileTombstonesWithPayloadByPrefix(
+	db: Database,
+	pathPattern: string,
+): Array<Pick<AgentFile, "id" | "path" | "modified_at">> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("files")
+			.select(["id", "path", "modified_at"])
+			.where("path", "like", pathPattern)
+			.where("deleted", "=", 1)
+			.where((eb) => eb.or([eb("content", "is not", null), eb("size_bytes", "!=", 0)])),
+	);
+}

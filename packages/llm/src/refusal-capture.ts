@@ -15,7 +15,7 @@
  *   its own scope (one `AsyncLocalStorage` store per attempt, so concurrent
  *   calls never mix bodies). When the stream ends in a refusal (`done.declined`,
  *   `finish_reason: "content-filter"`, or a thrown `LLMRefusalError`), the held
- *   body is written byte-for-byte to the recorder's directory. A router
+ *   body is written byte-for-byte through the recorder's store. A router
  *   fallback to another backend runs in that backend's own scope, so its body
  *   is never written for the refused attempt.
  *
@@ -25,8 +25,6 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { Logger } from "@bound/shared";
 import { LLMRefusalError } from "./model-declined";
 import type { ChatParams, LLMBackend, StreamChunk } from "./types";
@@ -58,21 +56,25 @@ function bodyBytes(body: unknown): Uint8Array | null {
 export function noteRequestBody(input: unknown, init?: RequestInit): void {
 	const scope = scopeStorage.getStore();
 	if (!scope) return;
-	if (init?.body !== undefined) {
-		scope.body = Promise.resolve(bodyBytes(init.body));
-		return;
-	}
-	if (input instanceof Request && input.body !== null) {
-		scope.body = input
-			.clone()
-			.arrayBuffer()
-			.then(
-				(buffer) => new Uint8Array(buffer),
-				() => null,
-			);
-		return;
-	}
+	// Clear before attempting the clone: a failure must not retain an earlier body.
 	scope.body = null;
+	try {
+		if (init?.body !== undefined) {
+			scope.body = Promise.resolve(bodyBytes(init.body));
+			return;
+		}
+		if (input instanceof Request && input.body !== null) {
+			scope.body = input
+				.clone()
+				.arrayBuffer()
+				.then(
+					(buffer) => new Uint8Array(buffer),
+					() => null,
+				);
+		}
+	} catch {
+		// Capturing is observational; fetch still receives the original request.
+	}
 }
 
 /** Wrap `base` so requests made inside a capture scope record their body. */
@@ -95,68 +97,90 @@ export interface RefusalCaptureMetadata {
 	body_bytes: number;
 }
 
+export interface RefusalCaptureStore {
+	/** Atomically create the body and metadata; never overwrite an existing capture. */
+	write(stem: string, body: Uint8Array, metadata: string): Promise<void>;
+	/** Basenames only; listing must not load request bodies. */
+	list(): Promise<string[]>;
+	remove(names: string[]): Promise<void>;
+}
+
 export interface RefusalCaptureOptions {
-	/** Host-local directory for captures. Created owner-only (0700). */
-	dir: string;
-	/** Captures older than this are deleted on the next write or prune. */
+	store: RefusalCaptureStore;
 	retentionMs: number;
-	/** Newest captures kept; older ones are deleted. */
 	maxFiles: number;
 	logger?: Pick<Logger, "warn">;
 	clock?: () => number;
 }
 
 const STEM = /^(\d{13})-([A-Za-z0-9-]+)\.(body|json)$/;
+// A 1 MiB UTF-8 body expands at most 6x through frame JSON escaping.
+// Binary bodies use files-row base64 (4/3 expansion). Both leave ample
+// headroom for row/encryption overhead below Bun's 16 MiB frame cap.
+const MAX_CAPTURE_BODY_BYTES = 1024 * 1024;
+const MAX_CAPTURE_METADATA_BYTES = 64 * 1024;
 
-/** Writes refusal captures to a host-local directory with bounded retention. */
+/** Captures through an injected store, with bounded retention. */
 export class RefusalCaptureRecorder {
 	private readonly clock: () => number;
+	private pending: Promise<unknown> = Promise.resolve();
 
 	constructor(private readonly options: RefusalCaptureOptions) {
 		this.clock = options.clock ?? Date.now;
 	}
 
-	get dir(): string {
-		return this.options.dir;
+	private serialize<T>(operation: () => Promise<T>): Promise<T> {
+		const next = this.pending.then(operation, operation);
+		this.pending = next.catch(() => {});
+		return next;
 	}
 
 	/**
 	 * Write `body` and its metadata. Returns the file stem
 	 * (`<epoch-ms>-<attempt-id>`); the body is `<stem>.body`, the metadata
-	 * `<stem>.json`. Files are created owner-only (0600) and never overwritten.
+	 * `<stem>.json`. The store owns access control and durable publication.
 	 */
 	async capture(
 		body: Uint8Array,
 		meta: Omit<RefusalCaptureMetadata, "captured_at" | "body_bytes">,
-	): Promise<string> {
-		const now = this.clock();
-		const dir = this.options.dir;
-		await mkdir(dir, { recursive: true, mode: 0o700 });
-		await chmod(dir, 0o700);
-		const stem = `${String(now).padStart(13, "0")}-${meta.attempt_id}`;
-		await writeFile(join(dir, `${stem}.body`), body, { mode: 0o600, flag: "wx" });
-		const metadata: RefusalCaptureMetadata = {
-			captured_at: new Date(now).toISOString(),
-			...meta,
-			body_bytes: body.byteLength,
-		};
-		await writeFile(join(dir, `${stem}.json`), `${JSON.stringify(metadata, null, 2)}\n`, {
-			mode: 0o600,
-			flag: "wx",
+	): Promise<string | undefined> {
+		return this.serialize(async () => {
+			if (body.byteLength > MAX_CAPTURE_BODY_BYTES) {
+				this.warn("[llm] refusal capture skipped: body exceeds byte limit", {
+					bytes: body.byteLength,
+					limit: MAX_CAPTURE_BODY_BYTES,
+				});
+				return undefined;
+			}
+			const now = this.clock();
+			if (!/^[A-Za-z0-9-]{1,128}$/.test(meta.attempt_id))
+				throw new Error("Invalid capture attempt ID");
+			const stem = `${String(now).padStart(13, "0")}-${meta.attempt_id}`;
+			const metadata: RefusalCaptureMetadata = {
+				captured_at: new Date(now).toISOString(),
+				...meta,
+				body_bytes: body.byteLength,
+			};
+			const serializedMetadata = `${JSON.stringify(metadata, null, 2)}\n`;
+			if (Buffer.byteLength(serializedMetadata) > MAX_CAPTURE_METADATA_BYTES) {
+				this.warn("[llm] refusal capture skipped: metadata exceeds byte limit", {
+					limit: MAX_CAPTURE_METADATA_BYTES,
+				});
+				return undefined;
+			}
+			await this.options.store.write(stem, body, serializedMetadata);
+			await this.pruneStored();
+			return stem;
 		});
-		await this.prune();
-		return stem;
 	}
 
 	/** Delete captures past retention and beyond the newest `maxFiles`. */
-	async prune(): Promise<void> {
-		let names: string[];
-		try {
-			names = await readdir(this.options.dir);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-			throw error;
-		}
+	prune(): Promise<void> {
+		return this.serialize(() => this.pruneStored());
+	}
+
+	private async pruneStored(): Promise<void> {
+		const names = await this.options.store.list();
 		const stems = new Map<string, { at: number; files: string[] }>();
 		for (const name of names) {
 			const match = STEM.exec(name);
@@ -167,19 +191,28 @@ export class RefusalCaptureRecorder {
 			stems.set(stem, entry);
 		}
 		const now = this.clock();
+		// Future-dated entries are invalid locally, not the newest captures. Remove
+		// them before counting retained captures so clock skew cannot evict real ones.
+		for (const [stem, entry] of stems) {
+			if (entry.at <= now) continue;
+			await this.options.store.remove(entry.files);
+			stems.delete(stem);
+		}
 		const ordered = [...stems.entries()].sort(
 			(a, b) => b[1].at - a[1].at || (a[0] < b[0] ? 1 : -1),
 		);
 		for (const [index, [, entry]] of ordered.entries()) {
 			if (index < this.options.maxFiles && now - entry.at <= this.options.retentionMs) continue;
-			for (const file of entry.files) {
-				await rm(join(this.options.dir, file), { force: true });
-			}
+			await this.options.store.remove(entry.files);
 		}
 	}
 
 	warn(message: string, fields: Record<string, unknown>): void {
-		this.options.logger?.warn(message, fields);
+		try {
+			this.options.logger?.warn(message, fields);
+		} catch {
+			// Diagnostics must never replace a provider outcome.
+		}
 	}
 }
 
@@ -228,11 +261,10 @@ export function withRefusalCapture(
 						route_id: route.routeId,
 						reason,
 					});
-				} catch (error) {
+				} catch {
 					recorder.warn("[llm] refusal capture failed", {
 						backend: route.backendId,
 						attemptId,
-						error: error instanceof Error ? error.message : String(error),
 					});
 				}
 			};

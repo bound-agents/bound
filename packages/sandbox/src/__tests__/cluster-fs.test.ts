@@ -568,6 +568,8 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"realpath",
 			"getAllPaths",
 			"resolvePath",
+			"assertChangeable", // private delete-only check
+			"assertTreeFits", // private delete-only check
 			"resolve", // private symlink resolution
 			"existing", // private lookup
 			"fileNode", // private lookup
@@ -576,6 +578,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"subtree", // private traversal
 			// Private helpers below write the node map, but are only reached
 			// through the wrapped mutators.
+			"putFile",
 			"ensureParentDirs",
 			"setNode",
 			"unlinkNode",
@@ -586,6 +589,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 		const mutators = [
 			"writeFile",
 			"writeFileSync",
+			"seedFileSync",
 			"appendFile",
 			"mkdir",
 			"mkdirSync",

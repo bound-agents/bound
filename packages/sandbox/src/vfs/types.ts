@@ -61,6 +61,8 @@ export interface CpOptions {
 }
 
 export interface IFileSystem {
+	/** Directory whose entries can only be read, copied out or deleted; other changes throw EROFS. */
+	readonly deleteOnlyRoot?: string;
 	/** Read and decode a file (default UTF-8). Throws ENOENT / EISDIR. */
 	readFile(path: string, options?: ReadFileOptions | BufferEncoding): Promise<string>;
 	/** Read raw bytes as a {@link ByteString}. */

@@ -5,6 +5,7 @@ export {
 	createVfsRehydrator,
 	diffWorkspace,
 	hydrateWorkspace,
+	REFUSAL_CAPTURE_ROOT,
 	snapshotWorkspace,
 } from "./cluster-fs";
 

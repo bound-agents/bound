@@ -1,5 +1,6 @@
 import {
 	assertValidPath,
+	deleteOnlyError,
 	dirname,
 	encodingOf,
 	fromBytes,
@@ -8,6 +9,7 @@ import {
 	joinPath,
 	normalizePath,
 	resolvePath,
+	sourceLandingOn,
 	toBytes,
 } from "./internal";
 import type {
@@ -35,6 +37,19 @@ type Node =
 	| { kind: "directory"; mode: number; mtime: Date; ino: number }
 	| { kind: "symlink"; target: string; mode: number; mtime: Date; ino: number };
 
+export interface InMemoryFsOptions {
+	/**
+	 * Reserve `root`: its entries can be read, copied out and removed, and any
+	 * other change to it or beneath it throws EROFS. The check uses the
+	 * symlink-resolved path. Only {@link InMemoryFs.seedFileSync} writes there.
+	 */
+	deleteOnly?: {
+		root: string;
+		/** Called with each file removed from beneath `root`. */
+		onRemove?: (path: string) => void;
+	};
+}
+
 /**
  * An in-memory {@link IFileSystem}. Content is stored as bytes: strings are
  * encoded with the write's encoding (UTF-8 by default) and decoded with the
@@ -45,8 +60,14 @@ export class InMemoryFs implements IFileSystem {
 	private readonly nodes = new Map<string, Node>();
 	private readonly children = new Map<string, Set<string>>();
 	private nextIno = 1;
+	readonly deleteOnlyRoot?: string;
+	private readonly onReservedRemove?: (path: string) => void;
 
-	constructor() {
+	constructor(options: InMemoryFsOptions = {}) {
+		if (options.deleteOnly) {
+			this.deleteOnlyRoot = normalizePath(options.deleteOnly.root);
+			this.onReservedRemove = options.deleteOnly.onRemove;
+		}
 		this.nodes.set("/", { kind: "directory", mode: DEFAULT_DIR_MODE, mtime: new Date(), ino: 0 });
 		this.children.set("/", new Set());
 	}
@@ -122,7 +143,22 @@ export class InMemoryFs implements IFileSystem {
 	): void {
 		assertValidPath(path, "open");
 		const target = this.resolve(path, true, "open");
-		const bytes = toBytes(content, encodingOf(options));
+		this.assertChangeable(target, "open", path);
+		this.putFile(target, toBytes(content, encodingOf(options)), path);
+	}
+
+	/**
+	 * Host-only write that may target the delete-only directory. The path is used
+	 * as given, without following symlinks.
+	 */
+	seedFileSync(path: string, content: FileContent, mtime?: Date): void {
+		assertValidPath(path, "open");
+		const target = normalizePath(path);
+		this.putFile(target, toBytes(content, "utf8"), path);
+		if (mtime) (this.nodes.get(target) as Node).mtime = mtime;
+	}
+
+	private putFile(target: string, bytes: Uint8Array, path: string): void {
 		const existing = this.nodes.get(target);
 		if (existing?.kind === "directory") {
 			throw fsError("EISDIR", "illegal operation on a directory", "open", path);
@@ -156,7 +192,9 @@ export class InMemoryFs implements IFileSystem {
 		options?: WriteFileOptions | BufferEncoding,
 	): Promise<void> {
 		assertValidPath(path, "open");
-		const existing = this.nodes.get(this.resolve(path, true, "open"));
+		const target = this.resolve(path, true, "open");
+		this.assertChangeable(target, "open", path);
+		const existing = this.nodes.get(target);
 		if (existing?.kind !== "file") {
 			this.writeFileSync(path, content, options);
 			return;
@@ -177,6 +215,7 @@ export class InMemoryFs implements IFileSystem {
 			if (existing.kind === "directory" && options?.recursive) return;
 			throw fsError("EEXIST", "file already exists", "mkdir", path);
 		}
+		this.assertChangeable(target, "mkdir", path);
 		if (options?.recursive) {
 			this.ensureParentDirs(target, path, "mkdir");
 		} else {
@@ -216,6 +255,7 @@ export class InMemoryFs implements IFileSystem {
 		const node = this.nodes.get(from);
 		if (!node) throw fsError("ENOENT", "no such file or directory", "cp", src);
 		const to = this.resolve(dest, false, "cp");
+		this.assertTreeFits(from, to, "cp", dest);
 		if (node.kind === "directory") {
 			if (!options?.recursive) throw fsError("EISDIR", "is a directory", "cp", src);
 			if (isSameOrDescendant(from, to)) {
@@ -233,6 +273,14 @@ export class InMemoryFs implements IFileSystem {
 		const node = this.nodes.get(from);
 		if (!node) throw fsError("ENOENT", "no such file or directory", "rename", src);
 		if (from === to) return;
+		this.assertChangeable(from, "rename", src);
+		this.assertTreeFits(from, to, "rename", dest);
+		if (this.deleteOnlyRoot && this.nodes.has(this.deleteOnlyRoot)) {
+			// Moving a parent would carry the directory away with it.
+			if (from !== "/" && isSameOrDescendant(from, this.deleteOnlyRoot)) {
+				throw deleteOnlyError("rename", src);
+			}
+		}
 		if (from === "/") throw fsError("EBUSY", "resource busy", "rename", src);
 		if (isSameOrDescendant(from, to)) {
 			if (node.kind !== "directory") {
@@ -250,12 +298,14 @@ export class InMemoryFs implements IFileSystem {
 	}
 
 	async chmod(path: string, mode: number): Promise<void> {
+		this.assertChangeable(this.resolve(path, true, "chmod"), "chmod", path);
 		this.existing(path, true, "chmod").mode = mode & 0o7777;
 	}
 
 	async symlink(target: string, linkPath: string): Promise<void> {
 		assertValidPath(linkPath, "symlink");
 		const at = this.resolve(linkPath, false, "symlink");
+		this.assertChangeable(at, "symlink", linkPath);
 		if (this.nodes.has(at)) throw fsError("EEXIST", "file already exists", "symlink", linkPath);
 		this.ensureParentDirs(at, linkPath, "symlink");
 		this.setNode(at, {
@@ -273,16 +323,35 @@ export class InMemoryFs implements IFileSystem {
 			throw fsError("EPERM", "operation not permitted", "link", existingPath);
 		assertValidPath(newPath, "link");
 		const at = this.resolve(newPath, false, "link");
+		// A second name would share the bytes, so writing through it would change both.
+		this.assertChangeable(this.resolve(existingPath, false, "link"), "link", existingPath);
+		this.assertChangeable(at, "link", newPath);
 		if (this.nodes.has(at)) throw fsError("EEXIST", "file already exists", "link", newPath);
 		this.ensureParentDirs(at, newPath, "link");
 		this.setNode(at, node);
 	}
 
 	async utimes(path: string, _atime: Date, mtime: Date): Promise<void> {
+		this.assertChangeable(this.resolve(path, true, "utimes"), "utimes", path);
 		this.existing(path, true, "utimes").mtime = mtime;
 	}
 
 	// ─── Internals ───────────────────────────────────────────────────
+
+	/** Throw EROFS when the resolved path `target` is in the delete-only directory. */
+	private assertChangeable(target: string, syscall: string, path: string): void {
+		if (this.deleteOnlyRoot && isSameOrDescendant(this.deleteOnlyRoot, target)) {
+			throw deleteOnlyError(syscall, path);
+		}
+	}
+
+	/** Throw EROFS when putting the tree at `from` at `to` would add to the delete-only directory. */
+	private assertTreeFits(from: string, to: string, syscall: string, dest: string): void {
+		this.assertChangeable(to, syscall, dest);
+		if (!this.deleteOnlyRoot) return;
+		const landing = sourceLandingOn(from, to, this.deleteOnlyRoot);
+		if (landing !== null && this.nodes.has(landing)) throw deleteOnlyError(syscall, dest);
+	}
 
 	/**
 	 * Resolve symlinks in every component of `path` (and the last one too when
@@ -364,6 +433,15 @@ export class InMemoryFs implements IFileSystem {
 	}
 
 	private unlinkNode(path: string): void {
+		const node = this.nodes.get(path);
+		if (
+			this.onReservedRemove &&
+			this.deleteOnlyRoot &&
+			node?.kind === "file" &&
+			isSameOrDescendant(this.deleteOnlyRoot, path)
+		) {
+			this.onReservedRemove(path);
+		}
 		this.nodes.delete(path);
 		this.children.delete(path);
 		this.children.get(dirname(path))?.delete(path.slice(path.lastIndexOf("/") + 1));

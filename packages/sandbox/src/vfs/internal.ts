@@ -56,6 +56,26 @@ export function isSameOrDescendant(parent: string, candidate: string): boolean {
 	return p === c || c.startsWith(p === "/" ? "/" : `${p}/`);
 }
 
+/**
+ * The path in the tree at `from` that would land on `target` if the tree were
+ * put at `to`, or `null` when `target` is not at or beneath `to`.
+ */
+export function sourceLandingOn(from: string, to: string, target: string): string | null {
+	if (!isSameOrDescendant(to, target)) return null;
+	const suffix = target.slice(to === "/" ? 0 : to.length);
+	return from === "/" ? suffix || "/" : `${from}${suffix}`;
+}
+
+/** The error for a change that a delete-only directory refuses. */
+export function deleteOnlyError(syscall: string, path: string): NodeJS.ErrnoException {
+	return fsError(
+		"EROFS",
+		"read-only file system (entries here can only be read, copied out or deleted)",
+		syscall,
+		path,
+	);
+}
+
 export function assertValidPath(path: string, syscall: string): void {
 	if (path.includes("\0")) throw fsError("EINVAL", "path contains a null byte", syscall, path);
 }

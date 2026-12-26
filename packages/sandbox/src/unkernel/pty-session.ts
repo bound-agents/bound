@@ -28,6 +28,7 @@ import { snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges } from "../fs-persist";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
+import { protectGuestCaptures } from "./capture-mount";
 import {
 	claimUnkernelDataDisk,
 	createUnkernelDataDiskFromTemplate,
@@ -391,7 +392,7 @@ export async function createUnkernelPtySession(
 			cpus: 1,
 			jit: false,
 			worker: options.worker ?? true,
-			mounts: { [root]: { fs: guest } },
+			mounts: { [root]: { fs: protectGuestCaptures(guest, root) } },
 			log: () => {},
 		});
 	} catch (error) {

@@ -408,9 +408,9 @@ export const modelBackendsSchema = z
 		// economics derive from per-backend `cache_ttl` + cache pricing above.
 		cache_warming: cacheWarmingConfigSchema.optional(),
 		// Opt-in capture of the raw provider request body on a content refusal
-		// (#802). Off by default. Captures are host-local files under the data
-		// directory (owner-only permissions), never synced, never logged, and pruned
-		// by age and count. Read once at startup; a change needs a restart.
+		// (#802). Off by default. Captures use normal replicated VFS access rules,
+		// never automatic context injection. Retention also runs while disabled.
+		// Read once at startup; a change needs a restart.
 		refusal_capture: z
 			.object({
 				enabled: z.boolean().default(false),

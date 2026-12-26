@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Logger } from "@bound/shared";
@@ -9,7 +17,45 @@ import { createSigV4Fetch } from "../drivers/sigv4-fetch";
 import { createLoggingFetch } from "../fetch-logger";
 import { LLMRefusalError } from "../model-declined";
 import { createModelRouter } from "../model-router";
-import { RefusalCaptureRecorder, tapRequestBodies, withRefusalCapture } from "../refusal-capture";
+import {
+	RefusalCaptureRecorder as StoreRecorder,
+	tapRequestBodies,
+	withRefusalCapture,
+} from "../refusal-capture";
+
+// Disk is a test fixture only. Production captures use the normal VFS file store.
+class RefusalCaptureRecorder extends StoreRecorder {
+	constructor(options: {
+		dir: string;
+		retentionMs: number;
+		maxFiles: number;
+		clock?: () => number;
+		logger?: Pick<Logger, "warn">;
+	}) {
+		super({
+			...options,
+			store: {
+				async write(stem, body, metadata) {
+					mkdirSync(options.dir, { recursive: true, mode: 0o700 });
+					writeFileSync(join(options.dir, `${stem}.body`), body, { mode: 0o600, flag: "wx" });
+					writeFileSync(join(options.dir, `${stem}.json`), metadata, { mode: 0o600, flag: "wx" });
+				},
+				async list() {
+					try {
+						return readdirSync(options.dir);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+						throw error;
+					}
+				},
+				async remove(names) {
+					for (const name of names) rmSync(join(options.dir, name), { force: true });
+				},
+			},
+		});
+	}
+}
+
 import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "../types";
 
 const caps: BackendCapabilities = {

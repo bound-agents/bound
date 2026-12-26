@@ -99,7 +99,7 @@ Gaps:
 - `query` does not scope memory or ordinary workspace files, which all users share.
 - File ownership is enforced only in `query`
   ([#865](https://github.com/bound-agents/bound/issues/865)). Another user's saved tool results,
-  event bodies, stored media, and uploads stay reachable through:
+  event bodies, stored media, and uploads, and every saved refusal request, stay reachable through:
   - the `bms_*` file tools and the `show` tool;
   - the `bms_bash` guest, which mounts the whole workspace;
   - `file_ref` blocks, which load any stored file by its ID;
@@ -208,10 +208,10 @@ Current defenses:
 
 Gaps and residual risk:
 
-- The default profile reads everything the user can read on macOS and Linux, including `bound.db`,
-  `vault.key`, and saved refusal requests on a daemon host.
+- The default profile reads everything the user can read on macOS and Linux, including `bound.db`
+  (which holds saved refusal requests) and `vault.key` on a daemon host.
 - `strict` hides key files only in the conventional data directories and does not hide refusal
-  captures. Add other paths to `denyRead`.
+  captures left by older versions. Add other paths to `denyRead`.
 - Neither profile denies reads of `bound.db`. On macOS and Linux, a sandboxed shell can therefore read
   durable work payloads that the guest `workspool` command withholds, unless `denyRead` covers the
   data directory. Changing the queue, as `boundctl workspool redrive` and `purge` do, needs a data
@@ -374,25 +374,39 @@ Gaps:
 
 ### Saved refusal requests
 
-With `refusal_capture` enabled, a host saves the request body of each refused model call. Capture is
-off by default.
+With `refusal_capture` enabled, a host saves the request body of each refused model call as a file
+under `/home/user/.refusal-captures` in the virtual filesystem. Capture is off by default. See
+[Refusal request captures](design/refusal-captures.md).
 
 Current defenses:
 
-- Captures stay on the host that made the request. They are not synced, logged, or added to context,
-  and HTTP headers are not saved.
-- On macOS and Linux, the directory and files are readable only by the owner.
-- Retention is bounded by age and count.
+- Bound does not log captures or add them to context itself, and HTTP headers are not saved.
+- Agents, guest code, web terminals, and the sandbox file API can read, copy, and delete captures, but
+  cannot create, change, move, or replace them.
+- `query` shows captures only to the operator and system-owned work. They have no recorded owner, so
+  even the user whose request was refused cannot read them that way.
+- Retention is bounded by age and count per originating host, and continues after capture is disabled.
+  Bodies over 1 MiB are not saved.
+- Captures that older versions left in the data directory stay on that host and are pruned the same
+  way. Bound restricts them to the current user, with an owner-only access list on Windows, and warns
+  if it cannot.
 
 Gaps:
 
 - A capture holds the full prompt in plain text, including memory, tool results, and file contents.
-- Any process running as the same user can read it, including a default-profile `boundless` shell.
-- On Windows, file modes do not restrict access, so captures rely on the data directory's permissions
-  (see [Local data directory](#local-data-directory)). Bound sets no separate access list on captures
-  ([#802](https://github.com/bound-agents/bound/issues/802)).
-- Pruning runs only while capture is enabled. Disabling it leaves existing files in place
-  ([#802](https://github.com/bound-agents/bound/issues/802)).
+- Captures replicate to every host in the cluster, in the `files` table and the change log.
+- Any user who can direct an agent can still read every capture, including those from other users'
+  conversations, through the `bms_*` file tools, `show`, `bms_bash`, web terminals, and
+  `/api/sandbox/file` ([#865](https://github.com/bound-agents/bound/issues/865)). Unscoped file
+  searches include them, and guest code can send them out if the network policy allows it.
+- The same callers can delete captures, so a capture is not a tamper-proof record.
+- A deletion is stored when the run ends. If the daemon restarts first, the capture comes back.
+  `DELETE /api/sandbox/file` reports success before the deletion is stored.
+- Deletion and retention clear the current rows. Change-log history, database pages, and backups can
+  keep the bodies, with no fixed limit while a peer is offline.
+- Copies made elsewhere are ordinary files that capture retention does not remove.
+- Any process running as the same user can read captures through `bound.db`, including a
+  default-profile `boundless` shell.
 
 ### Webhook and platform ingress
 

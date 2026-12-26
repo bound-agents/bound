@@ -1,11 +1,13 @@
 import { InMemoryFs } from "./in-memory-fs";
 import {
+	deleteOnlyError,
 	dirname,
 	fsError,
 	isSameOrDescendant,
 	joinPath,
 	normalizePath,
 	resolvePath,
+	sourceLandingOn,
 } from "./internal";
 import type {
 	BufferEncoding,
@@ -290,6 +292,7 @@ export class MountableFs implements IFileSystem {
 		const from = this.route(s);
 		const to = this.route(d);
 		if (from.fs === to.fs) return from.fs.cp(from.path, to.path, options);
+		await this.assertCrossCopyFits(s, d, "cp", dest);
 		if ((await this.lstat(s)).isDirectory && isSameOrDescendant(s, d)) {
 			throw fsError("EINVAL", `cannot copy into itself, '${dest}'`, "cp", src);
 		}
@@ -304,6 +307,11 @@ export class MountableFs implements IFileSystem {
 		const from = this.route(p);
 		const to = this.route(d);
 		if (from.fs === to.fs) return from.fs.mv(from.path, to.path);
+		// Checked before the copy, which would otherwise remove or copy entries first.
+		for (const root of this.deleteOnlyRoots()) {
+			if (isSameOrDescendant(root, p)) throw deleteOnlyError("rename", src);
+		}
+		await this.assertCrossCopyFits(p, d, "rename", dest);
 		const source = await this.lstat(p);
 		const destination = await this.lstat(d).catch((error) => {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -347,6 +355,32 @@ export class MountableFs implements IFileSystem {
 	}
 
 	// ─── Internals ───────────────────────────────────────────────────
+
+	/** Global paths of the delete-only directories the served filesystems declare. */
+	private deleteOnlyRoots(): string[] {
+		const roots = [...this.mounts].flatMap(([point, fs]) =>
+			fs.deleteOnlyRoot ? [`${point}${fs.deleteOnlyRoot}`] : [],
+		);
+		return this.base.deleteOnlyRoot ? [...roots, this.base.deleteOnlyRoot] : roots;
+	}
+
+	/** Throw EROFS when copying the tree at `src` to `dest` would add to a delete-only directory. */
+	private async assertCrossCopyFits(
+		src: string,
+		dest: string,
+		syscall: string,
+		path: string,
+	): Promise<void> {
+		for (const root of this.deleteOnlyRoots()) {
+			const landing = sourceLandingOn(src, dest, root);
+			if (
+				isSameOrDescendant(root, dest) ||
+				(landing !== null && (await this.lstat(landing).catch(() => null)))
+			) {
+				throw deleteOnlyError(syscall, path);
+			}
+		}
+	}
 
 	/**
 	 * Resolve symlinks across the whole mount namespace: each component is
