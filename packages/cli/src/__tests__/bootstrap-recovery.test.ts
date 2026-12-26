@@ -239,7 +239,8 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			} finally {
 				unlink.mockRestore();
 			}
-			expect(existsSync(`${dbPath}-wal`)).toBe(true);
+			// SQLite folds the WAL into the main file before the wipe, so only the
+			// main file has to survive a failed removal.
 			expect(existsSync(dbPath)).toBe(true); // Never remove the main file first.
 			expect(existsSync(join(dataDir, "bound.pid"))).toBe(false);
 			await expect(boot(configDir)).rejects.toThrow(/interrupted reseed/i);
@@ -451,6 +452,369 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			expect(backup.query("SELECT value FROM reseed_probe").all()).toEqual([
 				{ value: "committed in WAL" },
 			]);
+		});
+	}
+
+	/** A quiescent database with one committed row and no sidecars. */
+	function writeFlatFixture(dbPath: string, journalMode: "WAL" | "DELETE"): void {
+		fs.mkdirSync(dirname(dbPath), { recursive: true });
+		{
+			using writer = new Database(dbPath);
+			writer.run(`PRAGMA journal_mode = ${journalMode}`);
+			writer.run("CREATE TABLE reseed_probe (value TEXT NOT NULL)");
+			writer.run("INSERT INTO reseed_probe VALUES ('before')");
+			if (journalMode === "WAL") writer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+		}
+		for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${dbPath}${suffix}`, { force: true });
+	}
+
+	/** Commit a row the way boundctl or sqlite3 would; false when SQLite refuses. */
+	function tryDirectWrite(dbPath: string): boolean {
+		try {
+			using writer = new Database(dbPath, { readwrite: true, create: false });
+			writer.run("PRAGMA busy_timeout = 0");
+			writer.run("INSERT INTO reseed_probe VALUES ('direct write')");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	function backedUpValues(dataDir: string): string[] {
+		return fs
+			.readdirSync(dataDir)
+			.filter((name) => name.startsWith("bound.db.backup."))
+			.flatMap((name) => {
+				using backup = new Database(join(dataDir, name), { readonly: true });
+				const rows = backup.prepare<{ value: string }, []>("SELECT value FROM reseed_probe");
+				try {
+					return rows.all().map((row) => row.value);
+				} finally {
+					rows.finalize();
+				}
+			});
+	}
+
+	for (const source of ["WAL", "DELETE", "WAL with frames"] as const) {
+		it(`never loses a direct write that arrives during the backup (${source})`, async () => {
+			const configDir = await makeConfigDir("reseed-race-backup");
+			const dataDir = dataDirFor(configDir);
+			const dbPath = join(dataDir, "bound.db");
+			if (source === "WAL with frames") {
+				fs.mkdirSync(dataDir, { recursive: true });
+				writeWalFixture(dbPath);
+			} else writeFlatFixture(dbPath, source);
+			const prepare = Database.prototype.prepare;
+			let committed: boolean | undefined;
+			const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (
+				this: Database,
+				sql,
+				...params
+			) {
+				const statement = prepare.call(this, sql, ...params);
+				if (sql === "VACUUM INTO ?") {
+					const run = statement.run.bind(statement);
+					spyOn(statement, "run").mockImplementation((...args) => {
+						const result = run(...args);
+						committed = tryDirectWrite(dbPath);
+						return result;
+					});
+				}
+				return statement;
+			});
+			try {
+				await boot(configDir, { reseed: true });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(committed).toBeDefined();
+			expect(backedUpValues(dataDir).includes("direct write")).toBe(committed === true);
+		});
+	}
+
+	for (const mode of ["WAL", "DELETE"] as const) {
+		it(`stops if a write commits while the backup changes locks (${mode})`, async () => {
+			const configDir = await makeConfigDir("reseed-race-handover");
+			const dbPath = join(dataDirFor(configDir), "bound.db");
+			writeFlatFixture(dbPath, mode);
+			const run = Database.prototype.run;
+			let committed: boolean | undefined;
+			const spy = spyOn(Database.prototype, "run").mockImplementation(function (
+				this: Database,
+				sql,
+				...params
+			) {
+				const result = run.call(this, sql, ...params);
+				if (sql === "COMMIT" && this.filename === dbPath && committed === undefined) {
+					committed = tryDirectWrite(dbPath);
+				}
+				return result;
+			});
+			try {
+				await expect(boot(configDir, { reseed: true })).rejects.toThrow(
+					/changed the database during the backup/,
+				);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(committed).toBe(true);
+			expect(backedUpValues(dataDirFor(configDir))).toEqual([]);
+			await boot(configDir, { reseed: true });
+			expect(backedUpValues(dataDirFor(configDir))).toEqual(["before", "direct write"]);
+		});
+
+		it(`refuses writes between releasing the lock and deleting the files (${mode})`, async () => {
+			const configDir = await makeConfigDir("reseed-race-wipe");
+			const dbPath = join(dataDirFor(configDir), "bound.db");
+			writeFlatFixture(dbPath, mode);
+			const unlink = fs.unlinkSync;
+			let committed: boolean | undefined;
+			const spy = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+				if (path === `${dbPath}-wal`) committed = tryDirectWrite(dbPath);
+				unlink(path);
+			});
+			try {
+				await boot(configDir, { reseed: true });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(committed).toBe(false);
+		});
+
+		it(`refuses writes between publishing the backup and sealing the source (${mode})`, async () => {
+			const configDir = await makeConfigDir("reseed-race-seal");
+			const dbPath = join(dataDirFor(configDir), "bound.db");
+			writeFlatFixture(dbPath, mode);
+			const write = fs.writeFileSync;
+			let committed: boolean | undefined;
+			// The in-progress marker is written after publishing and before sealing.
+			const spy = spyOn(fs, "writeFileSync").mockImplementation((path, ...rest) => {
+				if (path === `${dbPath}.reseed-in-progress`) committed = tryDirectWrite(dbPath);
+				write(path, ...rest);
+			});
+			try {
+				await boot(configDir, { reseed: true });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(committed).toBe(false);
+			expect(backedUpValues(dataDirFor(configDir))).toEqual(["before"]);
+		});
+	}
+
+	it("backs up the committed state when a crash left a hot rollback journal", async () => {
+		const configDir = await makeConfigDir("reseed-hot-journal");
+		const dataDir = dataDirFor(configDir);
+		const dbPath = join(dataDir, "bound.db");
+		fs.mkdirSync(dataDir, { recursive: true });
+		const writerPath = `${dbPath}.writer`;
+		const committed = Array<string>(2000).fill("c".repeat(500));
+		{
+			using writer = new Database(writerPath);
+			writer.run("PRAGMA journal_mode = DELETE");
+			writer.run("CREATE TABLE reseed_probe (value TEXT NOT NULL)");
+			for (const value of committed) writer.run("INSERT INTO reseed_probe VALUES (?)", [value]);
+		}
+		{
+			// A new connection starts with an empty page cache, so a tiny one spills
+			// uncommitted changes over committed pages in the main file.
+			using writer = new Database(writerPath);
+			writer.run("PRAGMA cache_size = 1");
+			writer.run("PRAGMA cache_spill = 1");
+			writer.run("BEGIN");
+			writer.run("UPDATE reseed_probe SET value = ?", ["u".repeat(500)]);
+			copyFileSync(writerPath, dbPath);
+			copyFileSync(`${writerPath}-journal`, `${dbPath}-journal`);
+			writer.run("ROLLBACK");
+		}
+		// Without its journal the main file holds uncommitted rows.
+		copyFileSync(dbPath, `${dbPath}.main-only`);
+		expect(readFileSync(`${dbPath}.main-only`).includes("u".repeat(100))).toBe(true);
+
+		await boot(configDir, { reseed: true });
+		expect(backedUpValues(dataDir)).toEqual(committed);
+	});
+
+	// Creating a file symlink needs extra privileges on Windows.
+	for (const reseedWithoutBackup of [false, true]) {
+		it.skipIf(process.platform === "win32")(
+			`refuses a symlinked database without touching it${reseedWithoutBackup ? " (without backup)" : ""}`,
+			async () => {
+				const configDir = await makeConfigDir("reseed-symlink");
+				const dataDir = dataDirFor(configDir);
+				const dbPath = join(dataDir, "bound.db");
+				const target = join(dirname(dataDir), "elsewhere", "real.db");
+				writeFlatFixture(target, "WAL");
+				fs.mkdirSync(dataDir, { recursive: true });
+				fs.symlinkSync(target, dbPath);
+				const before = readFileSync(target);
+				const mode = fs.statSync(target).mode;
+
+				await expect(boot(configDir, { reseed: true, reseedWithoutBackup })).rejects.toThrow(
+					/symbolic link/,
+				);
+				expect(fs.lstatSync(dbPath).isSymbolicLink()).toBe(true);
+				expect(readFileSync(target).equals(before)).toBe(true);
+				expect(fs.statSync(target).mode).toBe(mode);
+				expect(fs.readdirSync(dirname(target))).toEqual(["real.db"]);
+				// The startup lock file stays behind; no backup, marker or staging appears.
+				expect(fs.readdirSync(dataDir).sort()).toEqual(["bound.db", "bound.pid.lock"]);
+			},
+		);
+	}
+
+	it("refuses a late write from a connection that had already read the database", async () => {
+		const configDir = await makeConfigDir("reseed-race-idle");
+		const dbPath = join(dataDirFor(configDir), "bound.db");
+		writeFlatFixture(dbPath, "DELETE");
+		const unlink = fs.unlinkSync;
+		let lateWrite: unknown = "not attempted";
+		{
+			using idle = new Database(dbPath, { readwrite: true, create: false });
+			idle.run("INSERT INTO reseed_probe VALUES ('early')");
+			const spy = spyOn(fs, "unlinkSync").mockImplementation((path) => {
+				if (path === `${dbPath}-wal`) {
+					try {
+						idle.run("INSERT INTO reseed_probe VALUES ('late')");
+						lateWrite = "committed";
+					} catch (error) {
+						lateWrite = (error as { code?: string }).code;
+					}
+					idle.close(); // Windows cannot delete the file while it is open.
+				}
+				unlink(path);
+			});
+			try {
+				await boot(configDir, { reseed: true });
+			} finally {
+				spy.mockRestore();
+			}
+		}
+		expect(String(lateWrite)).toStartWith("SQLITE_READONLY");
+		expect(backedUpValues(dataDirFor(configDir))).toEqual(["before", "early"]);
+	});
+
+	it("does not claim a backup exists when the wipe cannot start without one", async () => {
+		const configDir = await makeConfigDir("reseed-nobackup-marker");
+		const dataDir = dataDirFor(configDir);
+		const dbPath = join(dataDir, "bound.db");
+		fs.mkdirSync(dataDir, { recursive: true });
+		writeFileSync(dbPath, "not a SQLite database");
+		const write = fs.writeFileSync;
+		const spy = spyOn(fs, "writeFileSync").mockImplementation((path, ...rest) => {
+			if (path === `${dbPath}.reseed-in-progress`) throw new Error("simulated marker failure");
+			write(path, ...rest);
+		});
+		let message = "";
+		try {
+			await boot(configDir, { reseed: true, reseedWithoutBackup: true });
+		} catch (error) {
+			message = (error as Error).message;
+		} finally {
+			spy.mockRestore();
+		}
+		expect(message).toContain("simulated marker failure");
+		expect(message).not.toContain("backup is complete");
+		expect(readFileSync(dbPath, "utf8")).toBe("not a SQLite database");
+	});
+
+	it("refuses to wipe while another connection has the database open", async () => {
+		const configDir = await makeConfigDir("reseed-in-use");
+		const dbPath = join(dataDirFor(configDir), "bound.db");
+		writeFlatFixture(dbPath, "WAL");
+		{
+			using other = new Database(dbPath);
+			other.run("INSERT INTO reseed_probe VALUES ('still open')");
+			await expect(boot(configDir, { reseed: true })).rejects.toThrow(/in use|has .*open/i);
+		}
+		using source = new Database(dbPath, { readwrite: true, create: false });
+		const rows = source.prepare("SELECT value FROM reseed_probe");
+		try {
+			expect(rows.all()).toEqual([{ value: "before" }, { value: "still open" }]);
+		} finally {
+			rows.finalize();
+		}
+	});
+
+	// Windows refuses to move an open file, so reseed stops there instead.
+	it.skipIf(process.platform === "win32")(
+		"makes a connection opened before the wipe fail instead of committing to the deleted file",
+		async () => {
+			const configDir = await makeConfigDir("reseed-early-open");
+			const dbPath = join(dataDirFor(configDir), "bound.db");
+			writeFlatFixture(dbPath, "WAL");
+			using early = new Database(dbPath, { readwrite: true, create: false });
+			await boot(configDir, { reseed: true });
+			expect(() => early.run("INSERT INTO reseed_probe VALUES ('too late')")).toThrow();
+		},
+	);
+
+	it("removes stale staging directories without following links or touching backups", async () => {
+		const configDir = await makeConfigDir("reseed-stale-staging");
+		const dataDir = dataDirFor(configDir);
+		const dbPath = join(dataDir, "bound.db");
+		writeFlatFixture(dbPath, "WAL");
+		const outside = join(dirname(dataDir), "outside");
+		fs.mkdirSync(outside);
+		writeFileSync(join(outside, "keep.txt"), "keep");
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+
+		const stale = `${dbPath}.reseed-staging.AbC123`;
+		fs.mkdirSync(stale);
+		writeFileSync(join(stale, "snapshot.db"), "private data");
+		fs.symlinkSync(outside, join(stale, "link"), linkType);
+		// Killed after publishing: the backup shares its inode with the staged file.
+		fs.linkSync(join(stale, "snapshot.db"), `${dbPath}.backup.published`);
+		const linkedStaging = `${dbPath}.reseed-staging.Link01`;
+		fs.symlinkSync(outside, linkedStaging, linkType);
+		const file = `${dbPath}.reseed-staging.File01`;
+		writeFileSync(file, "not a staging directory");
+
+		await boot(configDir, { reseed: true });
+		expect(existsSync(stale)).toBe(false);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
+		expect(readFileSync(`${dbPath}.backup.published`, "utf8")).toBe("private data");
+		expect(fs.lstatSync(linkedStaging).isSymbolicLink()).toBe(true);
+		expect(existsSync(file)).toBe(true);
+	});
+
+	for (const withWal of [false, true]) {
+		it(`stops on source damage the copy would hide${withWal ? ", leaving the WAL as it was" : ""}`, async () => {
+			const configDir = await makeConfigDir("reseed-damaged");
+			const dataDir = dataDirFor(configDir);
+			const dbPath = join(dataDir, "bound.db");
+			fs.mkdirSync(dataDir, { recursive: true });
+			if (withWal) writeWalFixture(dbPath);
+			else writeFlatFixture(dbPath, "DELETE");
+			// Claim one more page than the b-trees reach. The database opens and
+			// VACUUM INTO silently drops the page, so only the source check sees it.
+			if (withWal) {
+				using writer = new Database(`${dbPath}.writer`);
+				writer.run("PRAGMA journal_mode = DELETE");
+				writer.run("PRAGMA journal_mode = WAL");
+			}
+			const target = withWal ? `${dbPath}.writer` : dbPath;
+			const bytes = readFileSync(target);
+			const pageSize = bytes.readUInt16BE(16);
+			bytes.writeUInt32BE(bytes.length / pageSize + 1, 28);
+			writeFileSync(target, Buffer.concat([bytes, Buffer.alloc(pageSize, 0x5a)]));
+			if (withWal) {
+				using writer = new Database(target);
+				writer.run("PRAGMA wal_autocheckpoint = 0");
+				writer.run("INSERT INTO reseed_probe VALUES ('in WAL')");
+				copyFileSync(target, dbPath);
+				copyFileSync(`${target}-wal`, `${dbPath}-wal`);
+			}
+			const before = readFileSync(dbPath);
+			const walBefore = withWal ? readFileSync(`${dbPath}-wal`) : undefined;
+
+			await expect(boot(configDir, { reseed: true })).rejects.toThrow(
+				/damaged[\s\S]*copy[\s\S]*--reseed-without-backup/i,
+			);
+			expect(readFileSync(dbPath).equals(before)).toBe(true);
+			if (walBefore) expect(readFileSync(`${dbPath}-wal`).equals(walBefore)).toBe(true);
+			expect(backedUpValues(dataDir)).toEqual([]);
+			await boot(configDir, { reseed: true, reseedWithoutBackup: true });
 		});
 	}
 });

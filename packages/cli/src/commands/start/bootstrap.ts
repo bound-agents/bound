@@ -2,25 +2,9 @@
  * Bootstrap phase: config loading, PID lockfile, AppContext creation,
  * ML-DSA-87 host keypair, user seeding, host registration, and crash recovery.
  */
-import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import {
-	chmodSync,
-	closeSync,
-	constants,
-	copyFileSync,
-	existsSync,
-	fsyncSync,
-	linkSync,
-	lstatSync,
-	mkdtempSync,
-	openSync,
-	readFileSync,
-	rmSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
 	loadModelBackendsConfig,
 	recoverRelayOwnedClientToolCalls,
@@ -58,8 +42,9 @@ import {
 import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
 import { prepareDataDir } from "../../lib/data-dir-acl";
 import { resolveDataDir } from "../../lib/db";
-import { isPidAlive } from "../../lib/pid.js";
+import { claimPidFile } from "../../lib/pid-claim.js";
 import { timeStep, timeStepAsync } from "./phase-timing.js";
+import { prepareReseed } from "./reseed.js";
 
 // Build metadata (generated at compile time, gitignored). The shared loader
 // idempotently dynamically-imports the generated file with a "dev"/"unknown"
@@ -159,155 +144,6 @@ export interface BootstrapOptions {
 	signal?: AbortSignal;
 }
 
-async function unlinkReseedFile(path: string): Promise<void> {
-	// Windows sharing violations can surface as any of these filesystem errors.
-	// Limit the wait to three short retries per file; other failures are terminal.
-	for (let attempt = 0; ; attempt++) {
-		try {
-			unlinkSync(path);
-			return;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
-			if (code === "ENOENT") return;
-			if (attempt < 3 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
-				await Bun.sleep(50);
-				continue;
-			}
-			throw new Error(
-				`--reseed: could not remove ${path} (${code ?? "unknown error"}): ${formatError(error)}. Startup stopped; the replica may be partially wiped. Stop any process using the file or correct its permissions, then retry with --reseed.`,
-				{ cause: error },
-			);
-		}
-	}
-}
-
-function pathExists(path: string): boolean {
-	// Unlike existsSync, this propagates errors such as EACCES instead of
-	// treating an inaccessible database or sidecar as absent.
-	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-}
-
-function syncPath(path: string, flags: "r" | "r+"): void {
-	const fd = openSync(path, flags);
-	try {
-		fsyncSync(fd);
-	} finally {
-		closeSync(fd);
-	}
-}
-
-function syncReseedDirectory(dbPath: string): void {
-	// Node cannot open a directory for fsync on Windows. File flushes and the
-	// sidecar-first removal order still apply there.
-	if (process.platform !== "win32") syncPath(dirname(dbPath), "r");
-}
-
-function backupReseedDatabase(dbPath: string): string {
-	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-	const backupPath = `${dbPath}.backup.${timestamp}.${randomUUID()}`;
-	const stagingDir = mkdtempSync(`${dbPath}.reseed-staging.`);
-	try {
-		const stagedDb = join(stagingDir, "snapshot.db");
-		{
-			// Open by plain path: Bun's bundled SQLite (Linux, Windows) does not enable
-			// URI filenames, so a `file:` URL fails there with SQLITE_CANTOPEN.
-			// A read-only open of a WAL-mode file needs its -wal, which it cannot
-			// create. With no WAL or journal there is nothing to recover and the main
-			// file holds every committed page, so read a private copy instead; the
-			// copy can grow its own sidecars without touching the source.
-			const hasJournal = pathExists(`${dbPath}-wal`) || pathExists(`${dbPath}-journal`);
-			let sourcePath = dbPath;
-			if (!hasJournal) {
-				sourcePath = join(stagingDir, "source.db");
-				copyFileSync(dbPath, sourcePath, constants.COPYFILE_EXCL);
-				chmodSync(sourcePath, 0o600);
-			}
-			using source = new Database(sourcePath, { readonly: hasJournal, create: false });
-			// SQLite reads the database and committed WAL frames as one snapshot.
-			const vacuum = source.prepare("VACUUM INTO ?");
-			try {
-				vacuum.run(stagedDb);
-			} finally {
-				vacuum.finalize();
-			}
-		}
-		chmodSync(stagedDb, 0o600);
-		{
-			using backup = new Database(stagedDb, { readonly: true });
-			const quickCheck = backup.prepare<{ quick_check: string }, []>("PRAGMA quick_check");
-			try {
-				const check = quickCheck.all();
-				if (check.length !== 1 || check[0]?.quick_check !== "ok") {
-					throw new Error(
-						`SQLite backup failed quick_check: ${check[0]?.quick_check ?? "no result"}`,
-					);
-				}
-			} finally {
-				quickCheck.finalize();
-			}
-		}
-		// VACUUM INTO need not flush its output. Publish only after validation and
-		// fsync; link fails on an existing destination instead of replacing it.
-		syncPath(stagedDb, "r+");
-		linkSync(stagedDb, backupPath);
-		syncReseedDirectory(dbPath);
-		return backupPath;
-	} finally {
-		try {
-			rmSync(stagingDir, { recursive: true, force: true });
-		} catch (error) {
-			bootstrapLogger.warn("--reseed: could not remove backup staging directory", {
-				stagingDir,
-				error: formatError(error),
-			});
-		}
-	}
-}
-
-async function prepareReseed(dbPath: string, args: StartArgs): Promise<void> {
-	const marker = `${dbPath}.reseed-in-progress`;
-	const sidecars = [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`];
-	const dbExists = pathExists(dbPath);
-	const interrupted = pathExists(marker);
-	const orphaned = !dbExists && sidecars.some(pathExists);
-	if (!args.reseed) {
-		if (interrupted || orphaned) {
-			const reason = interrupted ? "Interrupted reseed" : "Found SQLite sidecars without bound.db";
-			throw new Error(
-				`${reason}. Startup stopped; retry with --reseed before opening a new database.`,
-			);
-		}
-		return;
-	}
-
-	try {
-		if (orphaned) throw new Error("Found SQLite sidecars without bound.db; cannot back them up");
-		if (dbExists) {
-			const backupPath = backupReseedDatabase(dbPath);
-			bootstrapLogger.info(`--reseed: backed up local database to ${backupPath}`);
-		}
-	} catch (error) {
-		const reason = `--reseed: could not verify a backup: ${formatError(error)}`;
-		if (!args.reseedWithoutBackup) {
-			throw new Error(
-				`${reason}. No database files were removed. Free disk space or fix the backup error and retry, or pass --reseed --reseed-without-backup to accept local data loss.`,
-				{ cause: error },
-			);
-		}
-		bootstrapLogger.warn(`${reason}. Proceeding because --reseed-without-backup was supplied.`);
-	}
-
-	// Write the intent before removing anything. A retry must be explicit even
-	// if the main DB survives, because the wipe may already have removed sidecars.
-	if (!interrupted) writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
-	syncPath(marker, "r+");
-	syncReseedDirectory(dbPath);
-	for (const path of [...sidecars, dbPath]) await unlinkReseedFile(path);
-	syncReseedDirectory(dbPath);
-	await unlinkReseedFile(marker);
-	bootstrapLogger.info("--reseed: wiped local database, will request full hub snapshot");
-}
-
 export async function loadStartupModelBackends(configDir: string) {
 	return loadModelBackendsConfig(configDir);
 }
@@ -339,26 +175,20 @@ export async function initBootstrap(
 	// PID lockfile: prevent multiple bound processes from sharing the same data dir.
 	// Two processes on the same DB + Discord bot token causes duplicate messages.
 	const pidFile = join(dataDir, "bound.pid");
-	if (existsSync(pidFile)) {
-		const existingPid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
-		if (!Number.isNaN(existingPid) && existingPid !== process.pid) {
-			if (isPidAlive(existingPid)) {
-				bootstrapLogger.error("Another bound process is already running", {
-					existingPid,
-					pidFile,
-					hint: `If this is stale, remove ${pidFile} and try again.`,
-				});
-				// Throw instead of process.exit so startNode (and the in-process boot
-				// tests) can surface a conflicting-PID failure as a catchable error
-				// rather than killing the host process. runStart's catch path exits 1.
-				throw new Error(
-					`Another bound process (pid ${existingPid}) is already using ${pidFile}. If this is stale, remove it and try again.`,
-				);
-			}
-			bootstrapLogger.warn("Cleaning up stale PID lockfile", { existingPid });
-		}
+	// Throws instead of process.exit so startNode (and the in-process boot tests)
+	// can catch a conflict. runStart's catch path exits 1.
+	try {
+		claimPidFile(pidFile, {
+			onStale: (existingPid) =>
+				bootstrapLogger.warn("Cleaning up stale PID lockfile", { existingPid }),
+		});
+	} catch (error) {
+		bootstrapLogger.error("Could not claim the PID lockfile", {
+			pidFile,
+			error: formatError(error),
+		});
+		throw error;
 	}
-	writeFileSync(pidFile, String(process.pid), "utf-8");
 
 	// Remove lockfile on clean shutdown
 	const removePidFile = () => {

@@ -166,22 +166,35 @@ bound start [--config-dir DIR] [--reseed [--reseed-without-backup]]
 ```
 
 Use `--reseed` to repair a spoke by replacing its local replica with a full snapshot from
-the hub. Stop Bound before reseeding. Bound saves a copy at `data/bound.db.backup.*`
-that includes committed changes still in the SQLite write-ahead log (WAL). SQLite checks
-the backup copy, not the original database. Bound keeps existing backups and host keys.
+the hub. Stop Bound and close `boundctl`, `sqlite3`, and other database tools first. Bound
+saves a copy at `data/bound.db.backup.*` that includes every committed change, and checks
+both the original database and the copy before deleting anything. If another process is
+using or changing the database, Bound stops. Existing backups and host keys are kept.
+
+Reseed requires `data/bound.db` to be a regular file. If it is a symbolic link, Bound stops
+without changing anything. Move the real database, with any `-wal`, `-shm`, and `-journal`
+files beside it, to that path and retry.
+
+Before reseeding, make sure the data volume has free space for one more full copy of the
+database, plus twice the size of `bound.db-wal` if that file exists. The new replica reuses
+the space freed by the old one, but needs more if the hub holds more data than this host.
+The backup stays until you delete it. If an earlier reseed was killed partway through its
+backup, the next `--reseed` removes the leftover `bound.db.reseed-staging.*` directory.
 
 If the backup fails, Bound stops before wiping the replica. Free disk space or fix the
-backup error and retry. If corruption prevents a backup, preserve the database and its
-sidecar files on another volume first if you need them for recovery. To discard the
-replica even if Bound cannot back it up, run:
+backup error and retry.
+
+If Bound reports that the database is damaged, retrying does not help. To keep the chance
+of recovering local data, copy `bound.db` and any `bound.db-wal`, `bound.db-shm`, and
+`bound.db-journal` files to another volume. Then discard the replica without a backup:
 
 ```bash
 bound start --reseed --reseed-without-backup
 ```
 
 Anything not synced to the hub may be lost. If a wipe is interrupted or a database file
-cannot be removed, ordinary startup stops. Release any locks or fix file permissions,
-then retry `bound start --reseed` to finish the wipe.
+cannot be removed, ordinary startup stops and `bound.db` may be left read-only. Release any
+locks or fix file permissions, then retry `bound start --reseed` to finish the wipe.
 
 To restore the original replica by hand, choose the backup made before the wipe, not
 one made on retry:
