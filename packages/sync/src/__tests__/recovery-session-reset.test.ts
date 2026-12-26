@@ -24,6 +24,9 @@ const cases = [
 	["deadline-exceeded", "verification-failed", false],
 	["matching proof", "verification-failed", false],
 	["read-failed", "verification-failed", true],
+	["parent-stalled", "verification-failed", true],
+	["clock-expired", "verification-failed", true],
+	["startup-timeout", "verification-failed", true],
 	["digest-mismatch", "digest-mismatch", true],
 ] as const;
 
@@ -37,6 +40,7 @@ for (const [outcome, status, chargeRetry] of cases) {
 		const started = Promise.withResolvers<void>();
 		const reader = Promise.withResolvers<RecoveryVerification>();
 		const replies: RecoveryProofReply[] = [];
+		const failures: string[] = [];
 		const session = createRecoverySession({
 			db,
 			peerSiteId: peer,
@@ -51,6 +55,7 @@ for (const [outcome, status, chargeRetry] of cases) {
 			onAccountingError: () => {
 				throw new Error("unexpected accounting error");
 			},
+			onVerificationFailed: (code) => failures.push(code),
 			send: (reply) => (replies.push(reply), true),
 			resume: () => {
 				throw new Error("unexpected resume");
@@ -60,7 +65,8 @@ for (const [outcome, status, chargeRetry] of cases) {
 		await started.promise;
 		setSyncRecoveryVerificationFailure(operator, peer, "deadline-exceeded");
 		resetSyncRecoveryTimeout(operator, peer, () => {});
-		if (outcome === "deadline-exceeded" || outcome === "read-failed") {
+		const thrown = outcome !== "matching proof" && outcome !== "digest-mismatch";
+		if (thrown) {
 			reader.reject(new RecoveryVerificationError(outcome, "test"));
 		} else if (outcome === "digest-mismatch") {
 			reader.resolve({ ...proof, digest: `${DIGEST_VERSION}:${"b".repeat(64)}` });
@@ -68,12 +74,13 @@ for (const [outcome, status, chargeRetry] of cases) {
 			reader.resolve(proof);
 		}
 		await pending;
+		expect(failures).toEqual(thrown ? [outcome] : []);
 		expect(db.query("SELECT * FROM sync_recovery_retry").all()).toEqual([
 			{
 				peer_site_id: peer,
 				first_missed_hlc: through,
 				pruned_through_hlc: through,
-				reason: chargeRetry ? outcome : "cancelled",
+				reason: !chargeRetry ? "cancelled" : thrown ? "read-failed" : outcome,
 				failure_count: chargeRetry ? 2 : 1,
 				failed_at_ms: chargeRetry ? 1_000 : 100,
 				receipt_started_at_ms: null,
@@ -102,6 +109,7 @@ for (const outcome of ["matching proof", "deadline-exceeded"] as const) {
 			onAccountingError: () => {
 				throw new Error("unexpected accounting error");
 			},
+			onVerificationFailed: () => {},
 			send: (reply) => (replies.push(reply), true),
 			resume: () => {
 				throw new Error("unexpected resume");

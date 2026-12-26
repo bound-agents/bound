@@ -999,6 +999,9 @@ export class WsTransport {
 			onAccountingError: () => {
 				this.config.logger?.warn("Could not settle sync recovery receipt", { peerSiteId });
 			},
+			onVerificationFailed: (reason) => {
+				this.config.logger?.warn("[sync] Recovery verification failed", { peerSiteId, reason });
+			},
 			resume: () => {
 				this.changelogResendNeeded.add(peerSiteId);
 				this.drainChangelog(peerSiteId);

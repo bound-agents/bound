@@ -25,7 +25,15 @@ import {
 
 type StoredFailure = NonNullable<Parameters<typeof setSyncRecoveryVerificationFailure>[2]>;
 type FailureCode =
-	StoredFailure | "busy" | "invalid-options" | "worker-crashed" | "malformed-reply" | "shutdown";
+	| StoredFailure
+	| "busy"
+	| "invalid-options"
+	| "worker-crashed"
+	| "malformed-reply"
+	| "shutdown"
+	| "startup-timeout"
+	| "clock-expired"
+	| "parent-stalled";
 
 export class RecoveryVerificationError extends Error {
 	constructor(
@@ -80,6 +88,10 @@ export function recoveryWorkerCommand(): WorkerCommand {
 }
 
 export const RECOVERY_CHECKPOINT_PAUSE_MS = 250;
+/** Bounds process startup, before any job is sent or read view is open. */
+const WORKER_STARTUP_MS = 15_000;
+/** Time for the watchdog to report and exit before the parent stops the process. */
+const WATCHDOG_REPORT_MS = 5_000;
 const active = new Set<string>();
 const released = new Map<string, number>();
 
@@ -204,11 +216,15 @@ export async function verifyRecoveryState(
 			err instanceof RecoveryVerificationError &&
 			err.code !== "shutdown" &&
 			err.code !== "invalid-options" &&
-			err.code !== "busy"
+			err.code !== "busy" &&
+			err.code !== "parent-stalled" &&
+			err.code !== "clock-expired"
 		) {
 			const code = err.code;
 			updateStatus?.(
-				code === "worker-crashed" || code === "malformed-reply" ? "read-failed" : code,
+				code === "worker-crashed" || code === "malformed-reply" || code === "startup-timeout"
+					? "read-failed"
+					: code,
 			);
 		}
 		throw err;
@@ -259,13 +275,12 @@ function runWorker(
 ): Promise<RecoveryVerification> {
 	const { pageSize, pageBytes, rangeBytes, peerSiteId } = options;
 	return new Promise((resolve, reject) => {
-		const started = performance.now();
+		let jobSentAt = 0;
 		const job: SnapshotJob = {
 			path,
 			options: { pageSize, pageBytes, rangeBytes, peerSiteId },
 			timeoutMs: options.timeoutMs,
 		};
-		let deadline = started + (options.timeoutMs ?? BASE_VERIFICATION_MS);
 		let timer: ReturnType<typeof setTimeout>;
 		let proc: Subprocess;
 		let finished = false;
@@ -273,11 +288,25 @@ function runWorker(
 		let budgetReceived = false;
 		const fail = (code: FailureCode, message: string) =>
 			finish(new RecoveryVerificationError(code, message));
-		const expire = () => fail("deadline-exceeded", "Recovery verification timed out");
-		const crash = () => {
-			if (performance.now() >= deadline) expire();
-			else fail("worker-crashed", "Recovery verification worker exited unexpectedly");
+		let parentStopped = false;
+		const expire = () => {
+			// A parent timer is only a process-lifetime backstop, never evidence
+			// of verifier cost. Drain the final pipe after reaping before deciding.
+			parentStopped = true;
+			if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
 		};
+		const expireStartup = () =>
+			fail("startup-timeout", "Recovery verification worker did not start in time");
+		const armBackstop = (ms: number) => {
+			clearTimeout(timer);
+			const remaining = Math.max(0, jobSentAt + ms - performance.now());
+			timer = setTimeout(expire, Math.ceil(remaining + WATCHDOG_REPORT_MS));
+		};
+		const crash = () =>
+			fail(
+				parentStopped ? "parent-stalled" : "worker-crashed",
+				"Recovery verification worker exited without a final result",
+			);
 		const malformed = () => fail("malformed-reply", "Malformed recovery verification worker reply");
 		const abort = () => {
 			const error = cancellation(options);
@@ -297,9 +326,8 @@ function runWorker(
 				else resolve(outcome);
 			}, reject);
 		}
-		function onReply(reply: unknown) {
+		function onReply(reply: unknown, final = false) {
 			if (finished) return;
-			if (performance.now() >= deadline) return expire();
 			if (typeof reply !== "string" || Buffer.byteLength(reply) > MAX_RECOVERY_REPLY_BYTES)
 				return malformed();
 			let data: unknown;
@@ -312,6 +340,8 @@ function runWorker(
 			if (data.kind === "ready") {
 				if (ready) return malformed();
 				ready = true;
+				jobSentAt = performance.now();
+				armBackstop(options.timeoutMs ?? BASE_VERIFICATION_MS);
 				try {
 					proc.send(job);
 				} catch {
@@ -331,15 +361,18 @@ function runWorker(
 					)
 						return malformed();
 					budgetReceived = true;
-					if (options.timeoutMs === undefined) {
-						deadline = started + data.ms;
-						clearTimeout(timer);
-						timer = setTimeout(expire, Math.ceil(deadline - performance.now()));
-					}
+					if (options.timeoutMs === undefined) armBackstop(data.ms);
 					return;
 				}
+				case "deadline-exceeded":
+					return fail("deadline-exceeded", "Recovery verification timed out");
+				case "clock-expired":
+					return fail(
+						"clock-expired",
+						"Recovery verification stopped after a clock change or suspension",
+					);
 				case "proof":
-					return budgetReceived && isProof(data.proof, peerSiteId)
+					return (final || budgetReceived) && isProof(data.proof, peerSiteId)
 						? finish(data.proof)
 						: malformed();
 				case "schema-mismatch":
@@ -369,9 +402,9 @@ function runWorker(
 				// A dedicated pipe carries no data. Its writer lives as long as this
 				// parent; closing it on process death wakes the child's watchdog.
 				stdin: "pipe",
-				stdout: "ignore",
+				stdout: "pipe",
 				stderr: "ignore",
-				ipc: onReply,
+				ipc: (reply) => onReply(reply),
 			});
 		} catch {
 			reject(
@@ -382,9 +415,34 @@ function runWorker(
 			);
 			return;
 		}
-		timer = setTimeout(expire, Math.ceil(Math.max(0, deadline - performance.now())));
+		timer = setTimeout(expireStartup, WORKER_STARTUP_MS);
 		options.signal?.addEventListener("abort", abort);
 		options.shutdownSignal?.addEventListener("abort", abort);
-		void proc.exited.then(crash, crash);
+		void proc.exited.then(async () => {
+			// Read at most one bounded final reply, even for a faulty executable.
+			const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+			const chunks: Uint8Array[] = [];
+			let bytes = 0;
+			try {
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					bytes += value.byteLength;
+					if (bytes > MAX_RECOVERY_REPLY_BYTES) {
+						malformed();
+						return;
+					}
+					chunks.push(value);
+				}
+				if (bytes) onReply(Buffer.concat(chunks).toString("utf8"), true);
+				if (!finished) crash();
+			} catch {
+				crash();
+			} finally {
+				// An errored stream rejects cancel as well; the outcome is already settled.
+				await reader.cancel().catch(() => {});
+				reader.releaseLock();
+			}
+		}, crash);
 	});
 }

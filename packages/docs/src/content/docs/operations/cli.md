@@ -684,6 +684,17 @@ when a retry is available. Reopening the connection does not reset the wait. The
 not include row contents. A verification receipt does not clear the retry record or resume
 outbound replay. Both happen only after the hub accepts the receipt for the current gap.
 
+Several retryable failures appear as `read-failed` in the status. To tell them apart, look for
+`[sync] Recovery verification failed` in the hub log. A `reason` of `parent-stalled` means the
+hub stopped the verifier without receiving a result, and `startup-timeout` means the verifier
+process did not start in time. `clock-expired` means the clock changed, the host slept, or the
+verifier process went more than a second without running, which an overloaded host can cause.
+Repeated `clock-expired` entries may hide a verifier that is too slow, so check the host's load
+as well as its clock.
+
+Page reads during recovery have the same wall-clock limit. A large forward clock step during a
+page read gives the spoke `read-failed` until it reconnects.
+
 #### Retry after a verification timeout
 
 `deadline-exceeded` means the verifier ran out of time and produced no proof. Reconnecting does

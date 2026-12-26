@@ -12,7 +12,8 @@
  * 5. a statement killed inside one native step releases its WAL read
  *    snapshot within seconds, so the writer can truncate the WAL again.
  * 6. the recovery verifier's bundled watchdog releases the WAL on parent death;
- * 7. a recovery page read returns the expected row and releases its WAL view.
+ * 7. that watchdog itself reports deadline-exceeded for a verifier stuck in SQLite;
+ * 8. a recovery page read returns the expected row and releases its WAL view.
  *
  * Exit 0 = worker path works; non-zero = a load, enforcement, latency, or
  * replacement failure. This file is NOT a test and NOT imported by the product.
@@ -32,7 +33,10 @@ import {
 import { firstRecoveryPage } from "../packages/sync/src/recovery-page";
 import { readRecoveryPageOffThread } from "../packages/sync/src/recovery-page-reader";
 import { verifyRecoverySnapshot } from "../packages/sync/src/recovery-state";
-import { verifyRecoveryState } from "../packages/sync/src/recovery-verification";
+import {
+	RecoveryVerificationError,
+	verifyRecoveryState,
+} from "../packages/sync/src/recovery-verification";
 import {
 	isRecoveryVerificationWorker,
 	startRecoveryVerificationWorker,
@@ -86,6 +90,26 @@ async function probeRecoveryWorker(dir: string) {
 	assert(released, "compiled recovery reader survived the death of its parent");
 	console.log(
 		`compiled recovery watchdog released WAL ${elapsedMs.toFixed(1)} ms after parent kill`,
+	);
+
+	// The reader never returns from its native step or reports page metadata, so
+	// only the watchdog thread can write this result.
+	const stuckAt = performance.now();
+	const stuck = await verifyRecoveryState(
+		path,
+		{ timeoutMs: 2_000 },
+		{ cmd: [...parentDeathCommand, "reader", path, "deadline"], env: process.env },
+	).then(
+		() => "proof",
+		(error) => (error instanceof RecoveryVerificationError ? error.code : String(error)),
+	);
+	assert(stuck === "deadline-exceeded", `compiled stuck verifier reported ${stuck}`);
+	assert(
+		db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy === 0,
+		"stuck recovery verifier held the WAL after its deadline",
+	);
+	console.log(
+		`compiled recovery watchdog reported its deadline after ${Math.round(performance.now() - stuckAt)} ms`,
 	);
 
 	const peer = "probe-peer";

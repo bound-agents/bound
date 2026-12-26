@@ -1,20 +1,31 @@
 import { Database } from "bun:sqlite";
+import { writeSync } from "node:fs";
 import { CONSISTENCY_TABLES, RecoverySchemaMismatch } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
 import type { RecoveryObligation } from "./recovery-obligation.js";
 import { type RecoveryPagePosition, readRecoveryTransferPage } from "./recovery-page.js";
 import {
+	BASE_VERIFICATION_MS,
 	InvalidRecoveryScanRow,
 	InvalidVerificationDatabase,
-	MAX_VERIFICATION_MS,
 	type RecoveryVerification,
 	type SnapshotOptions,
 	verifyRecoverySnapshot,
 } from "./recovery-state.js";
-import { startRecoveryWatchdog } from "./recovery-verification-watchdog.js";
+import {
+	DEADLINE,
+	DEADLINE_SLOTS,
+	LAST_TICK,
+	MAX_TICK_GAP_MS,
+	SUSPENDED,
+	startRecoveryWatchdog,
+	WALL_DEADLINE,
+} from "./recovery-verification-watchdog.js";
 
 export const RECOVERY_WORKER_ENV = "BOUND_RECOVERY_VERIFICATION_WORKER";
 export const MAX_RECOVERY_REPLY_BYTES = 4_096;
+/** Keeps clock slew and rounding from expiring the wall clock before a real overrun. */
+const WALL_SLACK_MS = 1_000;
 
 export function isRecoveryVerificationWorker(): boolean {
 	return process.env[RECOVERY_WORKER_ENV] === "1";
@@ -60,7 +71,7 @@ type SnapshotReply =
 	| { kind: "proof"; proof: RecoveryVerification }
 	| { kind: "schema-mismatch"; table: SyncedTableName }
 	| { kind: "invalid-database"; database: "wal" | "encoding" }
-	| { kind: "invalid-row-image" | "read-failed" };
+	| { kind: "invalid-row-image" | "read-failed" | "deadline-exceeded" | "clock-expired" };
 
 export function encodeRecoveryReply(message: SnapshotReply): string {
 	const reply = JSON.stringify(message);
@@ -83,6 +94,40 @@ export function executeRecoveryJob(
 	}
 }
 
+const monotonicNow = () => performance.timeOrigin + performance.now();
+
+/** Extends a live deadline. False means the watchdog has already claimed expiry. */
+export function extendRecoveryDeadline(
+	deadline: BigInt64Array,
+	until: number,
+	wallUntil: number,
+): boolean {
+	const current = Atomics.load(deadline, DEADLINE);
+	if (current <= 0n) return false;
+	Atomics.store(deadline, WALL_DEADLINE, BigInt(Math.ceil(wallUntil)));
+	return Atomics.compareExchange(deadline, DEADLINE, current, BigInt(Math.ceil(until))) === current;
+}
+
+/** A claimed watchdog expiry cannot be replaced by a returning SQLite call. */
+export function completeRecoveryJob(
+	deadline: BigInt64Array,
+	reply: SnapshotReply,
+	now = () => ({ monotonic: monotonicNow(), wall: Date.now() }),
+): SnapshotReply | undefined {
+	const until = Atomics.load(deadline, DEADLINE);
+	if (until <= 0n) return;
+	const clock = now();
+	const overrun = clock.monotonic >= Number(until);
+	const expired = overrun || clock.wall >= Number(Atomics.load(deadline, WALL_DEADLINE));
+	const suspended =
+		Atomics.load(deadline, SUSPENDED) !== 0n ||
+		clock.monotonic - Number(Atomics.load(deadline, LAST_TICK)) > MAX_TICK_GAP_MS;
+	if (Atomics.compareExchange(deadline, DEADLINE, until, 0n) !== until) return;
+	if (!expired) return reply;
+	// Only time this process spent running shows that the verifier was too slow.
+	return { kind: overrun && !suspended ? "deadline-exceeded" : "clock-expired" };
+}
+
 let started = false;
 
 /** One job per process. This entry point never starts the daemon or opens its writer. */
@@ -91,7 +136,9 @@ export function startRecoveryVerificationWorker(verify = verifyRecoverySnapshot)
 	started = true;
 	const send = (message: SnapshotReply) => process.send?.(encodeRecoveryReply(message));
 	process.once("disconnect", () => process.exit(0));
-	const deadline = new BigInt64Array(new SharedArrayBuffer(8));
+	const deadline = new BigInt64Array(
+		new SharedArrayBuffer(DEADLINE_SLOTS * BigInt64Array.BYTES_PER_ELEMENT),
+	);
 	const watchdog = startRecoveryWatchdog(deadline);
 	void watchdog.then(
 		() => {
@@ -99,16 +146,15 @@ export function startRecoveryVerificationWorker(verify = verifyRecoverySnapshot)
 			// dies before this point, no read view can open, even on Windows.
 			process.once("message", (job: SnapshotJob | TransferReadJob) => {
 				const { timeoutMs } = job;
-				// Use this process's performance clock. Starting no earlier than the
-				// parent's clock keeps the watchdog from shortening a healthy budget.
-				const startedAt = performance.timeOrigin + performance.now();
-				const arm = (ms: number) => {
-					Atomics.store(deadline, 0, BigInt(Math.ceil(startedAt + ms)));
-				};
-				// The parent enforces the provisional base deadline. Give the watchdog
-				// the hard cap until it knows the size-derived deadline so it cannot
-				// race a valid budget extension at the edge of startup.
-				arm(timeoutMs ?? MAX_VERIFICATION_MS);
+				// The wall clock also ends a view across system sleep on platforms
+				// whose monotonic clock stops, but never as verifier cost.
+				const startedAt = monotonicNow();
+				const wallStartedAt = Date.now() + WALL_SLACK_MS;
+				const initialMs = timeoutMs ?? BASE_VERIFICATION_MS;
+				Atomics.store(deadline, LAST_TICK, BigInt(Math.floor(startedAt)));
+				Atomics.store(deadline, WALL_DEADLINE, BigInt(Math.ceil(wallStartedAt + initialMs)));
+				// The watchdog ignores the other slots until this one is armed.
+				Atomics.store(deadline, DEADLINE, BigInt(Math.ceil(startedAt + initialMs)));
 				if ("kind" in job) {
 					process.send?.(executeTransferRead(job));
 					return;
@@ -116,13 +162,21 @@ export function startRecoveryVerificationWorker(verify = verifyRecoverySnapshot)
 				const reply = executeRecoveryJob(
 					job,
 					(ms) => {
-						arm(timeoutMs ?? ms);
+						const budget = timeoutMs ?? ms;
+						// After a lost claim the watchdog is killing this process.
+						if (!extendRecoveryDeadline(deadline, startedAt + budget, wallStartedAt + budget))
+							throw new Error("Recovery verification deadline already expired");
 						send({ kind: "budget", ms });
 					},
 					verify,
 				);
-				// The snapshot connection has closed before this reply is sent.
-				send(reply);
+				// Claim completion against the independent watchdog before publishing.
+				// stdout is a bounded, synchronous final-result pipe, so an in-time
+				// proof survives parent timer/IPC ordering and a subsequent OS kill.
+				const result = completeRecoveryJob(deadline, reply);
+				if (!result) return;
+				writeSync(1, encodeRecoveryReply(result));
+				process.exit(0);
 			});
 			send({ kind: "ready" });
 		},

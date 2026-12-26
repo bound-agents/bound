@@ -38,6 +38,8 @@ export function createRecoverySession(options: {
 	now: () => number;
 	monotonicNow?: () => number;
 	onAccountingError: () => void;
+	/** Receives only a fixed code. Distinct codes share one stored retry reason. */
+	onVerificationFailed: (code: RecoveryVerificationError["code"]) => void;
 	send: (reply: RecoveryProofReply) => boolean;
 	resume: () => void;
 }) {
@@ -114,6 +116,7 @@ export function createRecoverySession(options: {
 						if (current()) reply("verification-busy");
 						return false;
 					}
+					if (code !== "cancelled" && code !== "shutdown") options.onVerificationFailed(code);
 					if (code === "deadline-exceeded") {
 						db.transaction(() => {
 							if (notReset() && credentialsCurrent() && hasGap() && (current() || disconnected())) {

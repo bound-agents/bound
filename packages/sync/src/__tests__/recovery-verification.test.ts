@@ -86,7 +86,17 @@ for (const mode of ["deadline-exceeded", "cancelled", "shutdown"] as const) {
 					shutdownSignal: shutdown.signal,
 					timeoutMs: 15_000,
 				},
-				command("block", ready),
+				mode === "deadline-exceeded"
+					? {
+							cmd: [
+								process.execPath,
+								fileURLToPath(new URL("./fixtures/recovery-deadline-worker.ts", import.meta.url)),
+								"sqlite",
+								ready,
+							],
+							env: process.env,
+						}
+					: command("block", ready),
 			);
 			const outcome = pending.catch((error: unknown) => error);
 			try {

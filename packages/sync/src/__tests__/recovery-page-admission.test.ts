@@ -7,6 +7,7 @@ import { readRecoveryTransferPage } from "../recovery-page.js";
 import { startRecoveryPageClient } from "../recovery-page-client.js";
 import { RECOVERY_PAGE_PACE_MS, type RecoveryPageReply } from "../recovery-page-wire.js";
 import { DIGEST_VERSION, MAX_VERIFICATION_MS } from "../recovery-state.js";
+import { RecoveryVerificationError } from "../recovery-verification.js";
 import type { TransferReadReply } from "../recovery-verification-worker.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
@@ -17,7 +18,9 @@ const later = "2026-01-01T00:01:00.000Z_0000_hub";
 const gap = { first_missed_hlc: first, pruned_through_hlc: first };
 const digest = `${DIGEST_VERSION}:${"0".repeat(64)}`;
 
-function fixture() {
+function fixture(proofFailure?: Error) {
+	const warnings: unknown[][] = [];
+	const ignore = () => {};
 	const wal = recoveryWalFixture();
 	const db = wal.open("hub");
 	let now = 0;
@@ -30,6 +33,12 @@ function fixture() {
 		isHub: true,
 		eventBus: new TypedEventEmitter(),
 		recoveryPages: true,
+		logger: {
+			debug: ignore,
+			info: ignore,
+			warn: (...args) => void warnings.push(args),
+			error: ignore,
+		},
 		recoveryMonotonicNow: () => now,
 		readRecoveryPage: ({ peer, gap, position }) => {
 			// Capture the worker's snapshot result before returning control to the test.
@@ -43,6 +52,7 @@ function fixture() {
 			if (!peer) throw new Error("Proof reader must be scoped to a peer");
 			proofReads.push(peer);
 			await proofHeld.promise;
+			if (proofFailure) throw proofFailure;
 			return {
 				digest,
 				history: { gap: { ...gap, peerSiteId: peer }, hlcFloor: first, latestRetainedHlc: null },
@@ -54,6 +64,7 @@ function fixture() {
 	return {
 		db,
 		transport,
+		warnings,
 		reads,
 		proofReads,
 		clock: () => now,
@@ -122,6 +133,23 @@ function fixture() {
 		},
 	};
 }
+
+test.each(["parent-stalled", "clock-expired", "read-failed"] as const)(
+	"the hub log names %s without error details",
+	async (code) => {
+		await using f = fixture(new RecoveryVerificationError(code, "private database path"));
+		const a = f.peer("a");
+		a.proof();
+		await f.finishProof();
+		expect(a.proofs).toEqual(["verification-failed"]);
+		expect(f.warnings.filter(([message]) => /verification/i.test(String(message)))).toEqual([
+			["[sync] Recovery verification failed", { peerSiteId: "a", reason: code }],
+		]);
+		expect(f.db.query("SELECT reason, failure_count FROM sync_recovery_retry").all()).toEqual([
+			{ reason: "read-failed", failure_count: 1 },
+		]);
+	},
+);
 
 test("shared slot refuses both kinds of work during a held page read", async () => {
 	await using f = fixture();
