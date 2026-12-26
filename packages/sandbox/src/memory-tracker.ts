@@ -117,6 +117,12 @@ export function wrapWithMemoryTracking(fs: IFileSystem, tracker: MemoryTracker):
 	};
 
 	if (fs instanceof MountableFs) {
+		const originalWriteFileIf = fs.writeFileIf.bind(fs);
+		fs.writeFileIf = async (path, content, guard) => {
+			const written = await originalWriteFileIf(path, content, guard);
+			if (written) tracker.trackWrite(path, content);
+			return written;
+		};
 		const originalRemoveFileIf = fs.removeFileIf.bind(fs);
 		fs.removeFileIf = async (path, matches) => {
 			const removed = await originalRemoveFileIf(path, matches);

@@ -92,6 +92,37 @@ export function forgetWriter(fs: object, writer: string): void {
 	abandoned.delete(writer);
 }
 
+interface Baseline {
+	hashes: ReadonlyMap<string, string>;
+	covers: (path: string) => boolean;
+}
+const baselines = new WeakMap<object, Set<Baseline>>();
+
+/**
+ * Announce a run or terminal flush that will save every difference from `hashes`.
+ * Until the returned function is called, hydration keeps those differences instead
+ * of loading a stored version over them (#929). Call it however the run ends.
+ */
+export function openBaseline(
+	fs: object,
+	hashes: ReadonlyMap<string, string>,
+	covers: (path: string) => boolean = () => true,
+): () => void {
+	const open = baselines.get(fs) ?? new Set();
+	baselines.set(fs, open);
+	const baseline = { hashes, covers };
+	open.add(baseline);
+	return () => void open.delete(baseline);
+}
+
+/** Whether an open run or flush would save the live content `hash` of `path`; undefined is no file. */
+export function willBeSaved(fs: object, path: string, hash: string | undefined): boolean {
+	for (const { hashes, covers } of baselines.get(fs) ?? []) {
+		if (covers(path) && hashes.get(path) !== hash) return true;
+	}
+	return false;
+}
+
 /** Whether the next save by `writer` has something to do even if nothing changed. */
 export function hasUnsavedWork(fs: object, writer: string): boolean {
 	const { edits, savedLater, abandoned } = unsavedEditsOf(fs);

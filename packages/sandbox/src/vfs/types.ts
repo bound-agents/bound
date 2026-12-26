@@ -15,6 +15,13 @@ export type BufferEncoding = "utf8" | "utf-8" | "ascii" | "binary" | "base64" | 
 
 export type FileContent = string | Uint8Array;
 
+/** Conditions and follow-up of a guarded write; see `InMemoryFs.writeFileIf`. */
+export interface WriteGuard {
+	accepts: (current: Uint8Array | undefined) => boolean;
+	written: () => void;
+	mtime?: Date;
+}
+
 /** Raw file bytes as a latin1 string (one char per byte). Never treat it as decoded text. */
 export type ByteString = string & { readonly __byteString: true };
 

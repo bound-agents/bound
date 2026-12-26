@@ -12,4 +12,5 @@ export type {
 	ReadFileOptions,
 	RmOptions,
 	WriteFileOptions,
+	WriteGuard,
 } from "./types";

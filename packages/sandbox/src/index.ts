@@ -1,5 +1,6 @@
 export type { McpAppBinding, McpCallRecord } from "@bound/shared";
 export {
+	advanceBaseline,
 	type ClusterFsResult,
 	createClusterFs,
 	createVfsRehydrator,
@@ -101,7 +102,7 @@ export {
 	type ReadOnlyFsMountOptions,
 	ReadOnlyMountError,
 } from "./unkernel/readonly-fs-mount";
-export { hasUnsavedWork } from "./unsaved-edits";
+export { hasUnsavedWork, openBaseline } from "./unsaved-edits";
 export {
 	type BufferEncoding,
 	type ByteString,

@@ -36,12 +36,14 @@ import {
 import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
+	advanceBaseline,
 	type ClusterFsResult,
 	createVfsRehydrator,
 	hasUnsavedWork,
 	loopContextStorage,
 	type McpAppBinding,
 	type McpCallRecord,
+	openBaseline,
 	saveWorkspaceEdits,
 	snapshotWorkspace,
 } from "@bound/sandbox";
@@ -321,6 +323,9 @@ export function createAgentLoopFactory(
 	}) => {
 		let preSnapshot: Map<string, string> | null = null;
 		let preVersion = -1;
+		// Ends hydration's protection of this run's live edits (#929). Set from the
+		// run's first pre-snapshot until its save.
+		let closeBaseline: (() => void) | null = null;
 		const saveTarget = (fs: ClusterFsResult["fs"]) => ({
 			db: appContext.db,
 			siteId: appContext.siteId,
@@ -461,8 +466,15 @@ export function createAgentLoopFactory(
 				// last snapshot (the common client-tool round-trip), this is a map copy,
 				// not a read + SHA-256 pass over every file.
 				const snap = await clusterFsObj.snapshot();
+				if (closeBaseline && preSnapshot) {
+					// The run hydrated again, e.g. because its model changed. Starting over
+					// would take its edits so far for saved ones. The open baseline is this map.
+					advanceBaseline(clusterFsObj.fs, appContext.db, preSnapshot, snap.hashes);
+					return;
+				}
 				preSnapshot = snap.hashes;
 				preVersion = snap.version;
+				closeBaseline = openBaseline(clusterFsObj.fs, preSnapshot);
 			},
 			persistFs: async () => {
 				if (!clusterFsObj || !preSnapshot) {
@@ -471,22 +483,27 @@ export function createAgentLoopFactory(
 				// No mutation started or settled since the pre-snapshot, so the
 				// post-snapshot would equal it and the diff would be empty. An edit an
 				// earlier save could not store is already in both, and still needs a retry.
-				if (
-					preVersion === clusterFsObj.getMutationVersion() &&
-					!hasUnsavedWork(clusterFsObj.fs, store.threadId)
-				) {
-					return { changes: 0, changedPaths: [] };
+				try {
+					if (
+						preVersion === clusterFsObj.getMutationVersion() &&
+						!hasUnsavedWork(clusterFsObj.fs, store.threadId)
+					) {
+						return { changes: 0, changedPaths: [] };
+					}
+					const post = await clusterFsObj.snapshot();
+					const saved = await saveWorkspaceEdits({
+						...saveTarget(clusterFsObj.fs),
+						before: preSnapshot,
+						after: post.hashes,
+					});
+					// Unsaved edits keep their own baseline, so this one can advance.
+					preSnapshot = post.hashes;
+					preVersion = post.version;
+					return saved;
+				} finally {
+					closeBaseline?.();
+					closeBaseline = null;
 				}
-				const post = await clusterFsObj.snapshot();
-				const saved = await saveWorkspaceEdits({
-					...saveTarget(clusterFsObj.fs),
-					before: preSnapshot,
-					after: post.hashes,
-				});
-				// Unsaved edits keep their own baseline, so this one can advance.
-				preSnapshot = post.hashes;
-				preVersion = post.version;
-				return saved;
 			},
 			fs,
 			builtInTools,

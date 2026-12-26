@@ -664,6 +664,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"symlink",
 			"link",
 			"utimes",
+			"writeFileIf",
 			"removeFileIf",
 		];
 		const methods = Object.getOwnPropertyNames(InMemoryFs.prototype).filter(

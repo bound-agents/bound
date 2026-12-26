@@ -11,8 +11,8 @@ import {
 } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { USER_OWNED_DIRECTORIES, workspaceLocation } from "@bound/shared/file-ownership";
-import { addNews, unsavedEditsOf } from "./unsaved-edits";
-import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
+import { addNews, unsavedEditsOf, willBeSaved } from "./unsaved-edits";
+import { type IFileSystem, InMemoryFs, MountableFs, type WriteGuard } from "./vfs";
 
 /**
  * Whether `err` means the path holds no file content: missing, a directory, or a
@@ -81,6 +81,7 @@ const IN_MEMORY_FS_MUTATORS = [
 	"symlink",
 	"link",
 	"utimes",
+	"writeFileIf",
 	"removeFileIf",
 ] as const;
 
@@ -194,9 +195,14 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 			return paths;
 		};
 
-		const copyOf = (version: number, hashes: Map<string, string>): WorkspaceSnapshot => {
+		const copyOf = (
+			version: number,
+			hashes: Map<string, string>,
+			stored: StoredVersions | undefined,
+		): WorkspaceSnapshot => {
 			const copy = new Map(hashes);
 			wholeSnapshots.add(copy);
+			if (stored) snapshotVersions.set(copy, stored);
 			// A removed capture may still be stored although nothing changes from here
 			// on. A version that never matches makes the caller compare and save it.
 			return { version: removed.size > 0 ? -1 : version, hashes: copy };
@@ -205,13 +211,14 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 		const snapshot = async (): Promise<WorkspaceSnapshot> => {
 			const version = mutationVersion;
 			if (cached && cached.version === version) {
-				return copyOf(version, cached.hashes);
+				// A save can have stored these same bytes since, which changes no file.
+				return copyOf(version, cached.hashes, currentVersions(fs));
 			}
 			const hashes = await snapshotWorkspace(fs, { paths: getInMemoryPaths() });
 			if (mutationVersion === version) {
 				cached = { version, hashes };
 			}
-			return copyOf(version, hashes);
+			return copyOf(version, hashes, snapshotVersions.get(hashes));
 		};
 
 		return {
@@ -235,7 +242,28 @@ export async function snapshotWorkspace(
 			? options.paths
 			: [...fs.getAllPaths()].filter((p) => p.startsWith("/home/user/"));
 
-	for (const path of toSnapshot) {
+	const state = hydrationStates.get(fs);
+	const stored = currentVersions(fs);
+	if (state && stored) {
+		state.snapshotting.add(stored);
+		snapshotVersions.set(snapshot, stored);
+	}
+	try {
+		await hashPaths(fs, toSnapshot, snapshot);
+	} finally {
+		if (stored) state?.snapshotting.delete(stored);
+	}
+
+	if (options?.paths === undefined) wholeSnapshots.add(snapshot);
+	return snapshot;
+}
+
+async function hashPaths(
+	fs: IFileSystem,
+	paths: Iterable<string>,
+	snapshot: Map<string, string>,
+): Promise<void> {
+	for (const path of paths) {
 		try {
 			const content = await fs.readFileBuffer(path);
 			const hash = createHash("sha256").update(content).digest("hex");
@@ -244,9 +272,6 @@ export async function snapshotWorkspace(
 			if (!isExpectedFsError(err)) throw err;
 		}
 	}
-
-	if (options?.paths === undefined) wholeSnapshots.add(snapshot);
-	return snapshot;
 }
 
 export function diffWorkspace(
@@ -341,11 +366,14 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * path the filesystem refuses (a symlink can lead into the capture directory);
  * throwing would stop every later row from loading.
  *
- * Returns why the row was skipped, or null once it is written.
+ * With `guard`, the file is written only if the guard accepts what is there.
+ *
+ * Returns why the row was skipped, or null once it is written or refused by `guard`.
  */
 export async function writeFileRow(
 	fs: IFileSystem,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
+	guard?: WriteGuard,
 ): Promise<string | null> {
 	const location = workspaceLocation(row.path);
 	if (location === null) return UNLOADABLE;
@@ -364,6 +392,10 @@ export async function writeFileRow(
 		const target = await fs.resolveLinks(location);
 		if (target !== location && (isUserOwned(target) || isUserOwned(location))) {
 			return "a symlink leads into or out of a user-owned directory";
+		}
+		if (guard && fs instanceof MountableFs) {
+			await fs.writeFileIf(target, content, { ...guard, mtime });
+			return null;
 		}
 		await fs.writeFile(target, content);
 		if (mtime) await fs.utimes(target, mtime, mtime);
@@ -405,11 +437,34 @@ interface HydrationState {
 	 * file was removed with its row. A live file that differs has been edited here.
 	 */
 	versions: Map<string, string | null>;
+	/** Snapshots being taken; each collects the versions remembered meanwhile. */
+	snapshotting: Set<StoredVersions>;
 	/** The failure last logged for each path, or for removing its redacted copy. */
 	warned: Map<string, string>;
 	queue: Promise<void>;
 }
 const hydrationStates = new WeakMap<object, HydrationState>();
+
+/** The versions remembered at any moment while a snapshot was taken. */
+interface StoredVersions {
+	atStart: ReadonlyMap<string, string | null>;
+	during: Array<[path: string, hash: string | null]>;
+}
+/**
+ * Kept with each snapshot, so that a save compares the files it saw with what was
+ * stored or loaded then, not with what hydration has loaded since (#929).
+ */
+const snapshotVersions = new WeakMap<object, StoredVersions>();
+
+function currentVersions(fs: object): StoredVersions | undefined {
+	const state = hydrationStates.get(fs);
+	return state && { atStart: new Map(state.versions), during: [] };
+}
+
+function setVersion(state: HydrationState, path: string, hash: string | null): void {
+	state.versions.set(path, hash);
+	for (const { during } of state.snapshotting) during.push([path, hash]);
+}
 
 function newHydrationState(fs: object, db: Database, cursor: number): HydrationState {
 	const state: HydrationState = {
@@ -417,6 +472,7 @@ function newHydrationState(fs: object, db: Database, cursor: number): HydrationS
 		cursor,
 		pending: new Set(),
 		versions: new Map(),
+		snapshotting: new Set(),
 		warned: new Map(),
 		queue: Promise.resolve(),
 	};
@@ -429,24 +485,64 @@ function hydrationStateOf(fs: object, db: Database): HydrationState {
 	return state?.db === db ? state : newHydrationState(fs, db, 0);
 }
 
-/** Record that the live file at `path` and its row agree on `hash`; undefined means both are gone. */
+/**
+ * Record that the live file at `path` and its row agree on `hash`; undefined means both are gone.
+ * `snapshot` is what the save read. A version loaded after it began is still in the live file when
+ * the save deletes the row, so it stays remembered and the next pass removes the file (#929).
+ */
 export function recordStoredVersion(
 	fs: object,
 	db: Database,
 	path: string,
 	hash: string | undefined,
+	snapshot?: Map<string, string>,
 ): void {
-	hydrationStateOf(fs, db).versions.set(path, hash ?? null);
+	const state = hydrationStateOf(fs, db);
+	const read = snapshot && snapshotVersions.get(snapshot);
+	if (hash === undefined && read) {
+		const current = state.versions.get(path);
+		if (current && current !== read.atStart.get(path)) return;
+	}
+	setVersion(state, path, hash ?? null);
 }
 
-/** Whether `hash` is the version last stored or loaded here, so it holds no edit of its own. */
+/**
+ * Whether `snapshot` holds `path` as it was last stored or loaded here when the
+ * snapshot was taken, so it shows no edit of its own.
+ */
 export function isStoredVersion(
 	fs: object,
 	db: Database,
 	path: string,
-	hash: string | undefined,
+	snapshot: Map<string, string>,
 ): boolean {
-	return hydrationStateOf(fs, db).versions.get(path) === (hash ?? null);
+	const hash = snapshot.get(path) ?? null;
+	const { atStart, during } = snapshotVersions.get(snapshot) ?? {
+		atStart: hydrationStateOf(fs, db).versions,
+		during: [],
+	};
+	return (
+		atStart.get(path) === hash || during.some(([changed, to]) => changed === path && to === hash)
+	);
+}
+
+/**
+ * Bring an open run's `baseline` up to date with `snapshot`, taken later in the same run.
+ * Only paths that hold the version last loaded or saved here move on; any other
+ * difference is an edit that the run still has to save (#929).
+ */
+export function advanceBaseline(
+	fs: object,
+	db: Database,
+	baseline: Map<string, string>,
+	snapshot: Map<string, string>,
+): void {
+	for (const path of new Set([...baseline.keys(), ...snapshot.keys()])) {
+		const hash = snapshot.get(path);
+		if (baseline.get(path) === hash || !isStoredVersion(fs, db, path, snapshot)) continue;
+		if (hash === undefined) baseline.delete(path);
+		else baseline.set(path, hash);
+	}
 }
 
 const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -512,28 +608,49 @@ export async function hydrateWorkspace(fs: MountableFs, db: Database, warn?: War
 	const state = newHydrationState(fs, db, lastFileArrival(db));
 	settleRemovedCaptures(fs, db);
 	for (const row of listWorkspaceFiles(db)) {
-		await applyPath(state, row.path, () => loadRow(fs, state, row), warn);
+		// Nothing here has been edited yet, so nothing is kept or reported.
+		await applyPath(state, row.path, () => loadRow(fs, state, row, () => "load"), warn);
 	}
 }
 
-/** Write a row and remember its version; see {@link applyPath} for the result. */
+/**
+ * Write a row and remember its version; see {@link applyPath} for the result.
+ * `decide` sees the hash of the live file (undefined when there is none) in the
+ * same synchronous step as the write. A kept file leaves the row to be tried again.
+ */
 async function loadRow(
 	fs: MountableFs,
 	state: HydrationState,
 	row: Parameters<typeof writeFileRow>[1],
+	decide: (live: string | undefined) => "load" | "keep",
 ): Promise<boolean | string> {
 	// Expected until the removal is stored, so there is nothing to report.
 	if (captureAccess.get(fs)?.removed.has(row.path)) return false;
+	let kept = false;
+	let remembered = false;
+	const remember = () => {
+		setVersion(state, row.path, hashFileRow(row));
+		remembered = true;
+	};
+	const guard: WriteGuard = {
+		accepts: (bytes) => {
+			kept = decide(bytes && sha256(bytes)) === "keep";
+			return !kept;
+		},
+		written: remember,
+	};
 	let skipped: string | null;
 	try {
-		skipped = await writeFileRow(fs, row);
+		skipped = await writeFileRow(fs, row, guard);
 	} catch (err: unknown) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EISDIR") throw err;
 		if (!(await removeEmptyDirectory(fs, row.path))) throw err;
-		skipped = await writeFileRow(fs, row);
+		skipped = await writeFileRow(fs, row, guard);
 	}
 	if (skipped !== null) return skipped;
-	state.versions.set(row.path, hashFileRow(row));
+	if (kept) return false;
+	// A capture is seeded without the guard.
+	if (!remembered) remember();
 	return true;
 }
 
@@ -609,6 +726,9 @@ async function removeRedactedFile(fs: IFileSystem, db: Database, path: string): 
  *
  * - A row whose content this host already loaded or saved is not applied again,
  *   so a later live edit survives.
+ * - A row is not loaded over a live edit that an open run or terminal flush will
+ *   save (#929). That save then meets the row as a conflict. Once nobody is left
+ *   to save the edit, or it is undone, the row is loaded.
  * - A row is not loaded over an edit the last save could not store: that edit
  *   exists nowhere else. It is loaded once the edit is resolved without replacing
  *   it. A postponed deletion holds no content, so a newer row ends it.
@@ -661,17 +781,28 @@ async function rehydratePass(
 			if (await applyPath(state, path, remove, warn)) refetch.delete(path);
 		}
 	}
+	const replaced: string[] = [];
 	for (const path of stored) {
-		if (await applyPath(state, path, () => applyStoredRow(fs, state, path), warn)) {
+		if (await applyPath(state, path, () => applyStoredRow(fs, state, path, replaced), warn)) {
 			refetch.delete(path);
 		}
 	}
+	if (replaced.length > 0) {
+		warn?.("Stored versions replaced live edits that no open run or terminal was going to save", {
+			count: replaced.length,
+			paths: replaced.slice(0, MAX_LOGGED_PATHS),
+		});
+	}
 }
 
+const MAX_LOGGED_PATHS = 10;
+
+/** Load the row at `path` unless a live edit keeps it out; an edit nobody will save goes to `replaced`. */
 async function applyStoredRow(
 	fs: MountableFs,
 	state: HydrationState,
 	path: string,
+	replaced: string[],
 ): Promise<boolean | string> {
 	const row = findFileByPathActive(state.db, path);
 	// Deleted since the pass began; the next one applies that.
@@ -692,7 +823,15 @@ async function applyStoredRow(
 			addNews(abandoned, edit, path);
 		}
 	}
-	return loadRow(fs, state, row);
+	let discarded = false;
+	const result = await loadRow(fs, state, row, (live) => {
+		// A live deletion holds no content, so it gives way like a postponed one.
+		discarded = live !== undefined && live !== hash && live !== state.versions.get(path);
+		if (!discarded) return "load";
+		return willBeSaved(fs, workspaceLocation(path) ?? path, live) ? "keep" : "load";
+	});
+	if (discarded && result === true) replaced.push(path);
+	return result;
 }
 
 /** Remove the live file of a deleted row unless it holds an edit. False while an edit keeps it. */
@@ -712,7 +851,7 @@ async function applyDeletion(
 		throw err;
 	});
 	if (!found || found.isDirectory) {
-		versions.set(path, null);
+		setVersion(state, path, null);
 		// A deletion postponed here is now stored. Kept, its record would delete the
 		// file again if a peer restored it.
 		const edit = edits.get(path);
@@ -734,12 +873,18 @@ async function applyDeletion(
 		const live = await snapshotWorkspace(fs, { paths: [location] });
 		if (live.get(location) !== version) return false;
 		await fs.rm(location, { force: true });
-	} else if (!(await fs.removeFileIf(location, (bytes) => sha256(bytes) === version))) {
-		return false;
+		setVersion(state, path, null);
+	} else {
+		const removed = await fs.removeFileIf(location, (bytes) => {
+			if (sha256(bytes) !== version) return false;
+			// In the same step as the removal, for a snapshot taken meanwhile.
+			setVersion(state, path, null);
+			return true;
+		});
+		if (!removed) return false;
 	}
 	// The row is gone already, so a capture's removal needs no saving.
 	if (!findFileIdByPathActive(state.db, path)) captureAccess.get(fs)?.removed.delete(path);
-	versions.set(path, null);
 	eventBus?.emit("file:changed", { path: location, operation: "deleted" });
 	return true;
 }

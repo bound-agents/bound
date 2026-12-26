@@ -16,11 +16,11 @@ import {
 	listMessagesByThread,
 	updateRow,
 } from "@bound/core";
-import { type LLMBackend, ModelRouter } from "@bound/llm";
+import { type LLMBackend, ModelRouter, type StreamChunk } from "@bound/llm";
 import { createClusterFs, REFUSAL_CAPTURE_ROOT } from "@bound/sandbox";
 import { type ChangeLogEntry, TypedEventEmitter } from "@bound/shared";
 import { applyLWWReducer } from "@bound/sync";
-import { unsavedEditsOf } from "../../../sandbox/src/unsaved-edits";
+import { unsavedEditsOf, willBeSaved } from "../../../sandbox/src/unsaved-edits";
 import { createAgentLoopFactory } from "../commands/start/agent-factory";
 
 const LIMIT = 1024 * 1024;
@@ -49,7 +49,8 @@ afterEach(() => {
 	for (const db of open.splice(0)) db.close();
 });
 
-function setup(onChat: () => Promise<void> = async () => {}) {
+/** `onChat` runs at each model call; chunks it returns replace the final answer. */
+function setup(onChat: () => Promise<StreamChunk[] | void> = async () => {}) {
 	const db = new Database(":memory:");
 	open.push(db);
 	applySchema(db);
@@ -74,7 +75,11 @@ function setup(onChat: () => Promise<void> = async () => {}) {
 	const cluster = createClusterFs({ db, siteId: SITE, hostName: "test", syncEnabled: false });
 	const backend = {
 		async *chat() {
-			await onChat();
+			const scripted = await onChat();
+			if (scripted) {
+				yield* scripted;
+				return;
+			}
 			yield { type: "text", content: "done" };
 			yield {
 				type: "done",
@@ -98,7 +103,13 @@ function setup(onChat: () => Promise<void> = async () => {}) {
 	} as unknown as LLMBackend;
 	const factory = createAgentLoopFactory(
 		ctx,
-		new ModelRouter(new Map([["mock", backend]]), "mock"),
+		new ModelRouter(
+			new Map([
+				["mock", backend],
+				["mock-2", backend],
+			]),
+			"mock",
+		),
 		undefined,
 		cluster,
 	);
@@ -264,6 +275,192 @@ describe("workspace edits that cannot be saved (#893)", () => {
 		await t.turn();
 		expect(t.stored(large)).toBe("peer");
 		expect(await t.fs.readFile(large)).toBe("peer");
+	});
+
+	test("a peer's version waits for the run that edited the file, and only for that run (#929)", async () => {
+		const t = setup();
+		await t.turn(() => t.fs.writeFile(small, "v1"));
+		const peer = (content: string) =>
+			updateRow(t.db, "files", small, { content, size_bytes: content.length }, "other-site");
+		const a = t.adapter("thread-a");
+		await a.rehydrateFs();
+		await a.capturePreSnapshot();
+		await t.fs.writeFile(small, "edit");
+		peer("peer");
+		expect((await t.turn(undefined, "thread-b")).changes).toBe(0);
+		expect(await t.fs.readFile(small)).toBe("edit");
+		expect(t.stored(small)).toBe("peer");
+		expect(t.logs).toEqual([]);
+		expect((await a.persistFs()).conflictPaths).toEqual([small]);
+		expect(t.stored(small)).toBe("edit");
+
+		// Edited after the run ended, so nobody is going to save it.
+		await t.fs.writeFile(small, "stray");
+		peer("peer 2");
+		await t.turn(undefined, "thread-b");
+		expect(await t.fs.readFile(small)).toBe("peer 2");
+		expect(t.logs).toHaveLength(1);
+	});
+
+	describe("a run that takes its pre-snapshot again, as a model change makes it (#929)", () => {
+		const other = "/home/user/other.txt";
+		const begin = async (t: ReturnType<typeof setup>, threadId?: string) => {
+			const sandbox = t.adapter(threadId);
+			const capture = async () => {
+				await sandbox.rehydrateFs();
+				await sandbox.capturePreSnapshot();
+			};
+			await capture();
+			return { capture, save: () => sandbox.persistFs() };
+		};
+		const peerWrites = (t: ReturnType<typeof setup>, path: string, content: string) =>
+			updateRow(t.db, "files", path, { content, size_bytes: content.length }, "other-site");
+
+		test("keeps an edit made before it when a peer's version arrives", async () => {
+			const t = setup();
+			await t.turn(() => t.fs.writeFile(small, "v1"));
+			const run = await begin(t);
+			await t.fs.writeFile(small, "edit");
+			await run.capture();
+			peerWrites(t, small, "peer");
+			await run.capture();
+			expect(await t.fs.readFile(small)).toBe("edit");
+			expect((await run.save()).conflictPaths).toEqual([small]);
+			expect(t.stored(small)).toBe("edit");
+			expect(t.logs).toEqual([]);
+		});
+
+		test("saves an edit and a deletion made before it", async () => {
+			const t = setup();
+			await t.turn(() => t.fs.writeFile(other, "v1"));
+			const run = await begin(t);
+			await t.fs.writeFile(small, "edit");
+			await t.fs.rm(other);
+			await run.capture();
+			expect((await run.save()).changedPaths?.sort()).toEqual([other, small]);
+			expect(t.stored(small)).toBe("edit");
+			expect(t.stored(other)).toBeUndefined();
+		});
+
+		test("does not save a file loaded in between as the run's edit", async () => {
+			const t = setup();
+			await t.turn(async () => {
+				await t.fs.writeFile(small, "v1");
+				await t.fs.writeFile(other, "v1");
+			});
+			const run = await begin(t);
+			peerWrites(t, small, "v2");
+			peerWrites(t, other, "v2");
+			await run.capture();
+			expect(await t.fs.readFile(small)).toBe("v2");
+			// The live copy is now neither the baseline nor the stored version.
+			peerWrites(t, other, "v3");
+			const saved = await run.save();
+			expect([saved.changedPaths, saved.conflictPaths ?? []]).toEqual([[], []]);
+			expect([t.stored(small), t.stored(other)]).toEqual(["v2", "v3"]);
+		});
+
+		test("an edit of the version it loaded is no conflict", async () => {
+			const t = setup();
+			await t.turn(() => t.fs.writeFile(small, "v1"));
+			const run = await begin(t);
+			peerWrites(t, small, "v2");
+			await run.capture();
+			// Back to the first baseline's bytes, which must still count as an edit.
+			await t.fs.writeFile(small, "v1");
+			expect(await run.save()).toMatchObject({ changedPaths: [small], conflictPaths: [] });
+			expect(t.stored(small)).toBe("v1");
+		});
+
+		test("leaves an overlapping run's baseline alone, and the next run gets a fresh one", async () => {
+			const t = setup();
+			await t.turn(() => t.fs.writeFile(small, "v1"));
+			const parent = await begin(t, "thread-a");
+			await t.fs.writeFile(small, "edit");
+			const nested = await begin(t, "thread-b");
+			await nested.capture();
+			expect((await nested.save()).changes).toBe(0);
+			peerWrites(t, small, "peer");
+			await parent.capture();
+			expect(await t.fs.readFile(small)).toBe("edit");
+			expect((await parent.save()).changedPaths).toEqual([small]);
+			expect(willBeSaved(t.fs, small, "anything")).toBe(false);
+
+			await t.fs.writeFile(small, "between runs");
+			await parent.capture();
+			expect((await parent.save()).changes).toBe(0);
+		});
+
+		test.each(["completed", "aborted", "error"] as const)(
+			"the loop saves the edit when its model changes between turns (%s)",
+			async (ending) => {
+				const abort = new AbortController();
+				let calls = 0;
+				let live = "";
+				const t = setup(async () => {
+					calls++;
+					if (calls === 2) live = await t.fs.readFile(small);
+					if (calls === 2 && ending === "error") throw new Error("model trouble");
+					if (calls === 2 && ending === "aborted") abort.abort();
+					if (calls === 1) {
+						await t.fs.writeFile(small, "edit");
+						peerWrites(t, small, "peer");
+						t.db.run("UPDATE threads SET model_hint = 'mock-2' WHERE id = 'thread-a'");
+						return [
+							{ type: "tool_use_start", id: "call-1", name: "bms_read" },
+							{
+								type: "tool_use_args",
+								id: "call-1",
+								partial_json: JSON.stringify({ path: small }),
+							},
+							{ type: "tool_use_end", id: "call-1" },
+							{
+								type: "done",
+								usage: {
+									input_tokens: 1,
+									output_tokens: 1,
+									cache_write_tokens: null,
+									cache_read_tokens: null,
+									estimated: false,
+								},
+							},
+						] as StreamChunk[];
+					}
+				});
+				await t.turn(() => t.fs.writeFile(small, "v1"));
+				const now = new Date().toISOString();
+				insertRow(
+					t.db,
+					"threads",
+					{
+						id: "thread-a",
+						user_id: "user",
+						interface: "web",
+						host_origin: SITE,
+						model_hint: "mock",
+						created_at: now,
+						last_message_at: now,
+						modified_at: now,
+					},
+					SITE,
+				);
+				const loop = t.factory({
+					threadId: "thread-a",
+					userId: "user",
+					modelId: "mock",
+					abortSignal: abort.signal,
+				});
+				const result = await loop.run();
+				if (ending === "error") expect(result.error).toContain("model trouble");
+				else expect(result.error).toBeUndefined();
+				expect(abort.signal.aborted).toBe(ending === "aborted");
+				expect(live).toBe("edit");
+				expect(t.stored(small)).toBe("edit");
+				const models = t.db.query("SELECT model_id FROM turns ORDER BY created_at, rowid").values();
+				expect(models.flat().slice(0, 2)).toEqual(["mock", "mock-2"]);
+				expect(willBeSaved(t.fs, small, "anything")).toBe(false);
+			},
+		);
 	});
 
 	test("a failed transaction is reported and every edit in it is saved by the next run", async () => {

@@ -124,8 +124,13 @@ interface SavePolicy {
 }
 
 /** Hydration must not load this save's own rows again over a later live edit (#922). */
-function recordSaved(fs: IFileSystem, db: Database, { versions }: Outcome): void {
-	for (const [path, hash] of versions) recordStoredVersion(fs, db, path, hash);
+function recordSaved(
+	fs: IFileSystem,
+	db: Database,
+	{ versions }: Outcome,
+	after: Map<string, string>,
+): void {
+	for (const [path, hash] of versions) recordStoredVersion(fs, db, path, hash, after);
 }
 
 /** Write the changes in one transaction. Synchronous, so no other save can interleave. */
@@ -411,7 +416,7 @@ export async function persistWorkspaceChanges(
 		},
 	});
 	if (fs) {
-		if (result.ok) recordSaved(fs, db, outcome);
+		if (result.ok) recordSaved(fs, db, outcome, postSnapshot);
 		await removeRedactedFiles(fs, db, { eventBus, paths: outcome.redacted });
 	}
 	return result;
@@ -560,7 +565,7 @@ export async function saveWorkspaceEdits(input: {
 			waitsFor,
 			// A caller that names an owner wrote the file itself.
 			fromHydration: (path) =>
-				input.createdBy === undefined && isStoredVersion(input.fs, input.db, path, after.get(path)),
+				input.createdBy === undefined && isStoredVersion(input.fs, input.db, path, after),
 		},
 	});
 	// The live filesystem itself remembers a removed capture until it is stored, so
@@ -582,7 +587,7 @@ export async function saveWorkspaceEdits(input: {
 		...[...outcome.vanished].map((path) => ({ path, reason: VANISHED })),
 	];
 	const changedPaths = result.ok ? result.value.changedPaths : [];
-	if (result.ok) recordSaved(input.fs, input.db, outcome);
+	if (result.ok) recordSaved(input.fs, input.db, outcome, after);
 	// A refused edit made here is the caller's to undo, which brings back the edit
 	// recorded before it. A refused retry is undone below.
 	const refusedHere = new Set([...outcome.refused].filter(editedHere));

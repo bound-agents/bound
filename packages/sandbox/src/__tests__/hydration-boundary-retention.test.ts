@@ -220,16 +220,23 @@ describe("hydration of rows around a failure", () => {
 	});
 
 	describe("overlapping passes of which one hits a write error", () => {
-		/** Run `action` in place of the first write to `path`. */
+		/** Run `action` in place of the first write to `path`, whether plain or guarded. */
 		function onFirstWrite(path: string, action: () => Promise<void>) {
-			const original = fs.writeFile.bind(fs);
+			const write = fs.writeFile.bind(fs);
+			const writeIf = fs.writeFileIf.bind(fs);
 			let pending = true;
+			const intercept = async (target: string) => {
+				if (target !== path || !pending) return;
+				pending = false;
+				await action();
+			};
 			fs.writeFile = async (target, ...rest) => {
-				if (target === path && pending) {
-					pending = false;
-					await action();
-				}
-				return original(target, ...rest);
+				await intercept(target);
+				return write(target, ...rest);
+			};
+			fs.writeFileIf = async (target, ...rest) => {
+				await intercept(target);
+				return writeIf(target, ...rest);
 			};
 		}
 

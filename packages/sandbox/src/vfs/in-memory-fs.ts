@@ -24,6 +24,7 @@ import type {
 	ReadFileOptions,
 	RmOptions,
 	WriteFileOptions,
+	WriteGuard,
 } from "./types";
 
 const MAX_SYMLINK_DEPTH = 40;
@@ -161,6 +162,23 @@ export class InMemoryFs implements IFileSystem {
 		const target = normalizePath(path);
 		this.putFile(target, toBytes(content, "utf8"), path);
 		if (mtime) (this.nodes.get(target) as Node).mtime = mtime;
+	}
+
+	/**
+	 * Write `path`, following symlinks, if `guard` accepts the bytes there now
+	 * (undefined when there is no file). Check, write and `guard.written` are one
+	 * synchronous step, so no other write can fall between them.
+	 */
+	writeFileIf(path: string, content: FileContent, guard: WriteGuard): boolean {
+		assertValidPath(path, "open");
+		const target = this.resolve(path, true, "open");
+		this.assertChangeable(target, "open", path);
+		const existing = this.nodes.get(target);
+		if (!guard.accepts(existing?.kind === "file" ? existing.content : undefined)) return false;
+		this.putFile(target, toBytes(content, "utf8"), path);
+		if (guard.mtime) (this.nodes.get(target) as Node).mtime = guard.mtime;
+		guard.written();
+		return true;
 	}
 
 	private putFile(target: string, bytes: Uint8Array, path: string): void {

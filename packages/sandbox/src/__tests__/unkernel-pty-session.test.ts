@@ -7,7 +7,7 @@ import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { MemoryFs } from "unkernel";
-import { createClusterFs, snapshotWorkspace } from "../cluster-fs";
+import { createClusterFs, createVfsRehydrator, snapshotWorkspace } from "../cluster-fs";
 import { saveWorkspaceEdits } from "../fs-persist";
 import { clampPtySize, spawnGuestPty, UNKERNEL_PTY_TERM } from "../unkernel/executor";
 import { createUnkernelPtySession, type PtyKernelModule } from "../unkernel/pty-session";
@@ -446,6 +446,43 @@ describe("createUnkernelPtySession (#613)", () => {
 			"/home/user/other.txt",
 			"/home/user/small.txt",
 		]);
+		await session.close();
+		db.close();
+	});
+
+	test("a peer's version that arrives during a flush does not replace the shell's edit (#929)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const path = "/home/user/doc.txt";
+		const now = "2001-01-01T00:00:00.000Z";
+		db.query(
+			"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, 'v1', 0, 2, ?, ?, 0)",
+		).run(path, path, now, now);
+		const rehydrate = createVfsRehydrator(fs, db);
+		await rehydrate();
+		const conflicts: string[] = [];
+		const h = harness();
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus: new TypedEventEmitter(),
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+			onConflict: (paths) => conflicts.push(...paths),
+		});
+		const write = fs.writeFile.bind(fs);
+		fs.writeFile = async (...args) => {
+			fs.writeFile = write;
+			await write(...args);
+			db.run("UPDATE files SET content = 'peer' WHERE id = ?", [path]);
+			await rehydrate();
+		};
+		h.state.guest!.guestWrite("/doc.txt", "shell");
+		await session.flush();
+		expect(await fs.readFile(path)).toBe("shell");
+		expect(db.query("SELECT content FROM files").all()).toEqual([{ content: "shell" }]);
+		expect(conflicts).toEqual([path]);
 		await session.close();
 		db.close();
 	});

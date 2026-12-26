@@ -21,6 +21,7 @@ import type {
 	ReadFileOptions,
 	RmOptions,
 	WriteFileOptions,
+	WriteGuard,
 } from "./types";
 
 export interface MountableFsOptions {
@@ -223,6 +224,19 @@ export class MountableFs implements IFileSystem {
 	): Promise<void> {
 		const r = await this.resolveRoute(path, true, "open");
 		return r.fs.writeFile(r.path, content, options);
+	}
+
+	/**
+	 * See {@link InMemoryFs.writeFileIf}. Any other mounted filesystem keeps no
+	 * workspace edits, so the write there is unconditional.
+	 */
+	async writeFileIf(path: string, content: FileContent, guard: WriteGuard): Promise<boolean> {
+		const r = await this.resolveRoute(path, true, "open");
+		if (r.fs instanceof InMemoryFs) return r.fs.writeFileIf(r.path, content, guard);
+		await r.fs.writeFile(r.path, content);
+		if (guard.mtime) await r.fs.utimes(r.path, guard.mtime, guard.mtime);
+		guard.written();
+		return true;
 	}
 
 	/**

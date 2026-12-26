@@ -26,7 +26,7 @@ import type { Database } from "bun:sqlite";
 import type { TypedEventEmitter } from "@bound/shared";
 import { isCapturePath, snapshotWorkspace } from "../cluster-fs";
 import { saveWorkspaceEdits, type WorkspaceSave } from "../fs-persist";
-import { forgetWriter } from "../unsaved-edits";
+import { forgetWriter, openBaseline } from "../unsaved-edits";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
 import { protectGuestCaptures } from "./capture-mount";
@@ -283,6 +283,18 @@ export async function createUnkernelPtySession(
 		if (dirty.size === 0) return;
 		dirty.clear();
 		const pre = options.persistence ? await snapshotWorkspace(fs) : null;
+		// Hydration must not load a peer's version between the write-back and the save.
+		const closeBaseline = pre ? openBaseline(fs, pre, coversPath) : undefined;
+		try {
+			await writeBackAndSave(pre);
+		} finally {
+			closeBaseline?.();
+		}
+	}
+
+	const coversPath = (path: string) => path.startsWith(`${root}/`);
+
+	async function writeBackAndSave(pre: Map<string, string> | null): Promise<void> {
 		// Read before the write-back: a deletion leaves nothing to follow.
 		const behindBefore = new Map<string, string[]>();
 		for (const path of pre?.keys() ?? []) {
@@ -322,7 +334,7 @@ export async function createUnkernelPtySession(
 			after: post,
 			eventBus: options.eventBus,
 			writer,
-			covers: (path) => path.startsWith(`${root}/`),
+			covers: coversPath,
 			warn: options.warn,
 			onStoredForOwner: options.onStoredForOwner,
 		});
