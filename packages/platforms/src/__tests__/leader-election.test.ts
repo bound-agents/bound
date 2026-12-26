@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { applySchema, setChangelogEventBus } from "@bound/core";
 import { type Logger, type PlatformConnectorConfig, TypedEventEmitter } from "@bound/shared";
 import { PlatformLeaderElection } from "../leader-election.js";
@@ -64,7 +64,14 @@ beforeEach(() => {
 	]);
 });
 
+/** Runs due election timers on fake time, then lets their async callbacks settle. */
+async function advance(ms: number) {
+	jest.advanceTimersByTime(ms);
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
 afterEach(() => {
+	jest.useRealTimers();
 	try {
 		db.close();
 	} catch {
@@ -189,6 +196,7 @@ describe("PlatformLeaderElection", () => {
 
 	describe("AC5.3: Standby promotes when leader's modified_at is stale", () => {
 		it("should promote to leader when leader is stale", async () => {
+			jest.useFakeTimers();
 			const otherSiteId = "stale-leader";
 			const selfSiteId = "site-1";
 			const config: PlatformConnectorConfig = {
@@ -235,7 +243,7 @@ describe("PlatformLeaderElection", () => {
 			expect(mockConnector.connectCallCount).toBe(0);
 
 			// Wait for failover check to run (failover_threshold_ms + buffer)
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			await advance(200);
 
 			// Should have promoted to leader
 			expect(election.isLeader()).toBe(true);
@@ -247,6 +255,7 @@ describe("PlatformLeaderElection", () => {
 
 	describe("Leader demotion when the seat is taken", () => {
 		it("should demote, disconnect, and later re-promote through standby", async () => {
+			jest.useFakeTimers();
 			const selfSiteId = "site-1";
 			const usurperSiteId = "usurper-site";
 			const config: PlatformConnectorConfig = {
@@ -292,7 +301,7 @@ describe("PlatformLeaderElection", () => {
 			]);
 
 			// Ownership watch (threshold/3 ≈ 16ms) should notice and step down.
-			await new Promise((resolve) => setTimeout(resolve, 100));
+			await advance(100);
 			expect(election.isLeader()).toBe(false);
 			expect(mockConnector.disconnectCallCount).toBe(1);
 			// Usurper's host record is fresh — must stay in standby, not reclaim.
@@ -303,7 +312,7 @@ describe("PlatformLeaderElection", () => {
 			const staleTime = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 			db.run("UPDATE hosts SET modified_at = ? WHERE site_id = ?", [staleTime, usurperSiteId]);
 
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			await advance(200);
 			expect(election.isLeader()).toBe(true);
 			expect(mockConnector.connectCallCount).toBe(2);
 

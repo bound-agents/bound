@@ -28,6 +28,15 @@ export function platformMetricName(platform: string): string {
  */
 export const MIN_FAILOVER_HEARTBEAT_MULTIPLE = 2.5;
 
+/**
+ * A standby poll later than this multiple of its interval means this host was
+ * suspended or its event loop blocked, so heartbeats sent meanwhile may still
+ * be waiting to be applied. At the floor, a healthy leader's row is at most one
+ * heartbeat old at the previous poll (0.4 of the threshold), so any gap up to
+ * 1.5 intervals (0.5 of the threshold) cannot by itself make it look stale.
+ */
+const LATE_POLL_MULTIPLE = 1.5;
+
 export function effectiveFailoverThresholdMs(
 	configuredMs: number,
 	hostHeartbeatIntervalMs: number = HOST_HEARTBEAT_INTERVAL,
@@ -56,8 +65,20 @@ export interface PlatformLeaderElectionOptions {
  *
  * Failover: standby promotes if leader's hosts.modified_at is older than the
  * effective failover threshold (failover_threshold_ms, floored at
- * MIN_FAILOVER_HEARTBEAT_MULTIPLE × the host heartbeat interval).
+ * MIN_FAILOVER_HEARTBEAT_MULTIPLE × the host heartbeat interval). A poll that
+ * itself ran late never judges staleness; the next on-time poll does.
  * (Host heartbeat is handled separately by startHostHeartbeat in @bound/core.)
+ *
+ * Accepted limits, with check intervals at the default threshold:
+ * - A standby whose checks are always more than 150s apart never replaces a
+ *   dead leader.
+ * - A failover after a stall waits for the next on-time check, which is not
+ *   always just one interval away.
+ * - A standby whose sync is still down at that check can still promote over a
+ *   live leader.
+ * - Both hosts sleeping together can still cause an overlap.
+ * - A leader that wakes after being replaced steps down at its next ownership
+ *   check, up to about 100s after waking if the claim has synced.
  */
 export class PlatformLeaderElection {
 	private isLeaderFlag = false;
@@ -281,9 +302,13 @@ export class PlatformLeaderElection {
 	private startStalenessCheck(leaderKey: string, run: object): void {
 		this.isLeaderFlag = false;
 		const checkInterval = Math.floor(this.thresholdMs / 3);
+		let lastPollAt = Date.now();
 
 		this.stalenessTimer = setInterval(async () => {
 			if (this.run !== run || this.stalenessTimer === null) return;
+			const now = Date.now();
+			const sincePollMs = now - lastPollAt;
+			lastPollAt = now;
 			// After a transient promotion failure, this seat already names us;
 			// our own live heartbeat must not prevent a retry.
 			const row = this.db
@@ -291,12 +316,18 @@ export class PlatformLeaderElection {
 					"SELECT cc.value, h.modified_at FROM cluster_config cc JOIN hosts h ON h.site_id = cc.value WHERE cc.key = ? AND cc.deleted = 0 AND h.deleted = 0 LIMIT 1",
 				)
 				.get(leaderKey);
-			if (
-				row &&
-				row.value !== this.siteId &&
-				!(Date.now() - Date.parse(row.modified_at) > this.thresholdMs)
-			)
-				return;
+			if (row && row.value !== this.siteId) {
+				if (!(now - Date.parse(row.modified_at) > this.thresholdMs)) return;
+				if (sincePollMs > checkInterval * LATE_POLL_MULTIPLE) {
+					this.logger?.info("Platform failover deferred after a late standby check", {
+						platform: this.connector.platform,
+						site_id: this.siteId,
+						leader_site_id: row.value,
+						since_last_check_ms: sincePollMs,
+					});
+					return;
+				}
+			}
 			if (this.stalenessTimer !== null) clearInterval(this.stalenessTimer);
 			this.stalenessTimer = null;
 			try {
