@@ -9,6 +9,7 @@ import {
 	listSyncState,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
+	syncRecoveryConflictHeading,
 } from "@bound/core";
 import { parseHlc } from "@bound/shared";
 import { openBoundDBWithSite, resolveDataDir } from "../lib/db";
@@ -195,7 +196,7 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 				conflicts.delete(id);
 			}
 			for (const [id, diagnostics] of conflicts) {
-				console.log(`  ${peerLabel(id)}: recovery merge blocked`);
+				console.log(`  ${peerLabel(id)}: ${syncRecoveryConflictHeading(diagnostics)}`);
 				for (const line of diagnostics) console.log(line);
 			}
 			for (const { peer_site_id: id, reason } of verificationFailures) {

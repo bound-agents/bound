@@ -108,6 +108,21 @@ describe("runSyncStatus crypto visibility (#427)", () => {
 			`${PEER_A}: recovery transfer waiting; retries automatically`,
 		);
 	});
+	it("shows durable source size failures after reopening the hub database", async () => {
+		setupDb(undefined);
+		{
+			using db = createDatabase(join(dataDir, "bound.db"));
+			db.run(
+				"INSERT INTO sync_recovery_conflicts VALUES (?, 'users', NULL, 'source-row-too-large', 'first')",
+				[PEER_A],
+			);
+		}
+		const out = await capture();
+		expect(out).toContain("users");
+		expect(out).toContain("source-row-too-large");
+		expect(out).toContain(`${PEER_A}: recovery source row too large`);
+		expect(out).not.toContain("merge blocked");
+	});
 });
 
 describe("runSyncStatus PSK policy and diagnostics (#427)", () => {

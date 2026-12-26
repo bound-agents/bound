@@ -1379,12 +1379,15 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 					"SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
 				)
 				.get(table)!;
-			if (schema.sql.includes("'resident-row-too-large'")) continue;
+			if (schema.sql.includes("'source-row-too-large'")) continue;
 			db.run(`ALTER TABLE ${table} RENAME TO ${table}_old`);
 			db.run(
 				schema.sql.replace(
 					"'invalid-row-image'",
-					"'invalid-row-image', 'resident-row-too-large', 'resident-read-budget'",
+					"'invalid-row-image', 'source-row-too-large'" +
+						(schema.sql.includes("'resident-row-too-large'")
+							? ""
+							: ", 'resident-row-too-large', 'resident-read-budget'"),
 				),
 			);
 			db.run(`INSERT INTO ${table} SELECT * FROM ${table}_old`);

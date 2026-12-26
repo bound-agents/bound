@@ -9,7 +9,10 @@ import {
 } from "../repositories/sync-recovery-transfer";
 import {
 	clearSyncRecoveryPeer,
+	clearSyncRecoverySourceSizeFailure,
 	getSyncRecoveryAttemptRevision,
+	listSyncRecoveryConflictLines,
+	recordSyncRecoveryConflict,
 	resetSyncRecoveryTimeout,
 	setSyncRecoveryVerificationFailure,
 } from "../repositories/sync-state";
@@ -116,11 +119,23 @@ test("removal deletes epochs and the membership fence remains one row across man
 	expect(getSyncRecoveryAttemptRevision(db, "kept")).not.toBe(initial);
 });
 
-for (const table of ["sync_recovery_verification_failures", "sync_recovery_retry"] as const) {
+for (const table of [
+	"sync_recovery_verification_failures",
+	"sync_recovery_retry",
+	"sync_recovery_conflicts",
+	"sync_recovery_conflict_overflow",
+] as const) {
 	test(`startup removes former peers known only through ${table}`, () => {
 		using db = fixture();
 		if (table === "sync_recovery_verification_failures") {
 			setSyncRecoveryVerificationFailure(db, "gone", "deadline-exceeded");
+		} else if (table === "sync_recovery_conflicts") {
+			recordSyncRecoveryConflict(db, "gone", "users", null, "source-row-too-large");
+			recordSyncRecoveryConflict(db, "kept", "users", null, "source-row-too-large");
+		} else if (table === "sync_recovery_conflict_overflow") {
+			db.run(
+				"INSERT INTO sync_recovery_conflict_overflow VALUES ('gone', 'users', 'invalid-row-image', 'a', 'z', 0, 'first')",
+			);
 		} else {
 			db.run(
 				"INSERT INTO sync_recovery_retry VALUES ('gone', 'first', 'last', 'cancelled', 1, 100, NULL)",
@@ -128,7 +143,9 @@ for (const table of ["sync_recovery_verification_failures", "sync_recovery_retry
 		}
 		expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([]);
 		reconcileSyncRecoveryLocalState(db, new Set(["kept"]));
-		expect(db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+		expect(db.query(`SELECT * FROM ${table} WHERE peer_site_id = 'gone'`).all()).toEqual([]);
+		if (table === "sync_recovery_conflicts")
+			expect([...listSyncRecoveryConflictLines(db).keys()]).toEqual(["kept"]);
 	});
 }
 
@@ -165,59 +182,72 @@ test("only replay beyond the exact observed gap clears the matching peer's hint"
 	expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
 });
 
-test("diagnostic reason migration preserves keyed, keyless and overflow records on repeated startup", () => {
-	using db = fixture();
-	db.run(
-		"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'key', 'invalid-row-image', 'first'), ('hub', 'users', NULL, 'schema-mismatch', 'first')",
-	);
-	db.run(
-		"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'invalid-row-image', 'a', 'z', 0, 'first')",
-	);
-	// Rebuild a legacy constraint around the retained records to exercise upgrade,
-	// including the named unique index belonging to the old table.
-	for (const table of ["sync_recovery_conflicts", "sync_recovery_conflict_overflow"]) {
-		const { sql } = db
-			.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_schema WHERE name = ?")
-			.get(table)!;
-		db.run(`ALTER TABLE ${table} RENAME TO ${table}_legacy`);
-		db.run(sql.replace(", 'resident-row-too-large', 'resident-read-budget'", ""));
-		db.run(`INSERT INTO ${table} SELECT * FROM ${table}_legacy`);
-		db.run(`DROP TABLE ${table}_legacy`);
-	}
-	db.run(
-		"CREATE UNIQUE INDEX idx_sync_recovery_conflicts_keyless ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL",
-	);
-	db.run(
-		"CREATE TRIGGER clear_recovery_transfer_on_gap_update AFTER UPDATE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
-	);
-	db.run(
-		"CREATE TRIGGER clear_recovery_transfer_on_gap_delete AFTER DELETE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
-	);
-	const details = db.query("SELECT * FROM sync_recovery_conflicts").all();
-	const overflow = db.query("SELECT * FROM sync_recovery_conflict_overflow").all();
-	applySchema(db);
-	applySchema(db);
-	expect(db.query("SELECT * FROM sync_recovery_conflicts").all()).toEqual(details);
-	expect(db.query("SELECT * FROM sync_recovery_conflict_overflow").all()).toEqual(overflow);
-	db.run(
-		"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'resident', 'resident-row-too-large', 'first')",
-	);
-	db.run(
-		"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'resident-read-budget', 'r', 's', 0, 'first')",
-	);
-	expect(() =>
+test.each([false, true])(
+	"diagnostic reason migration preserves records (resident reasons installed=%s)",
+	(resident) => {
+		using db = fixture();
 		db.run(
-			"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', NULL, 'schema-mismatch', 'first')",
-		),
-	).toThrow();
-	expect(
-		db
-			.query(
-				"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'clear_recovery_transfer_on_gap_%'",
-			)
-			.all(),
-	).toEqual([]);
-});
+			"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'key', 'invalid-row-image', 'first'), ('hub', 'users', NULL, 'schema-mismatch', 'first')",
+		);
+		db.run(
+			"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'invalid-row-image', 'a', 'z', 0, 'first')",
+		);
+		// Rebuild a legacy constraint around the retained records to exercise upgrade,
+		// including the named unique index belonging to the old table.
+		for (const table of ["sync_recovery_conflicts", "sync_recovery_conflict_overflow"]) {
+			const { sql } = db
+				.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_schema WHERE name = ?")
+				.get(table)!;
+			db.run(`ALTER TABLE ${table} RENAME TO ${table}_legacy`);
+			const legacy = sql.replace(", 'source-row-too-large'", "");
+			db.run(
+				resident
+					? legacy
+					: legacy.replace(", 'resident-row-too-large', 'resident-read-budget'", ""),
+			);
+			db.run(`INSERT INTO ${table} SELECT * FROM ${table}_legacy`);
+			db.run(`DROP TABLE ${table}_legacy`);
+		}
+		db.run(
+			"CREATE UNIQUE INDEX idx_sync_recovery_conflicts_keyless ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL",
+		);
+		db.run(
+			"CREATE TRIGGER clear_recovery_transfer_on_gap_update AFTER UPDATE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
+		);
+		db.run(
+			"CREATE TRIGGER clear_recovery_transfer_on_gap_delete AFTER DELETE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
+		);
+		const details = db.query("SELECT * FROM sync_recovery_conflicts").all();
+		const overflow = db.query("SELECT * FROM sync_recovery_conflict_overflow").all();
+		applySchema(db);
+		applySchema(db);
+		expect(db.query("SELECT * FROM sync_recovery_conflicts").all()).toEqual(details);
+		expect(db.query("SELECT * FROM sync_recovery_conflict_overflow").all()).toEqual(overflow);
+		recordSyncRecoveryConflict(db, "hub", "users", null, "source-row-too-large");
+		applySchema(db);
+		expect(listSyncRecoveryConflictLines(db).get("hub")?.join("\n")).toContain(
+			"source-row-too-large",
+		);
+		db.run(
+			"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'resident', 'resident-row-too-large', 'first')",
+		);
+		db.run(
+			"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'resident-read-budget', 'r', 's', 0, 'first')",
+		);
+		expect(() =>
+			db.run(
+				"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', NULL, 'schema-mismatch', 'first')",
+			),
+		).toThrow();
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'clear_recovery_transfer_on_gap_%'",
+				)
+				.all(),
+		).toEqual([]);
+	},
+);
 
 test("startup retains transfer observations only for the configured hub", () => {
 	using db = fixture();
@@ -228,4 +258,30 @@ test("startup retains transfer observations only for the configured hub", () => 
 	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("interrupted");
 	reconcileSyncRecoveryLocalState(db, new Set(["hub", "other"]), null);
 	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});
+
+test("source size diagnostics deduplicate, overflow, and clear without touching other reasons or peers", () => {
+	using db = fixture();
+	const outbox = db.query("SELECT * FROM change_log").all();
+	recordSyncRecoveryConflict(db, "spoke", "users", null, "source-row-too-large");
+	const changes = db.query("SELECT total_changes() AS n").get();
+	for (let i = 0; i < 10; i++)
+		recordSyncRecoveryConflict(db, "spoke", "users", null, "source-row-too-large");
+	expect(db.query("SELECT total_changes() AS n").get()).toEqual(changes);
+	recordSyncRecoveryConflict(db, "spoke", "users", "kept", "invalid-row-image");
+	recordSyncRecoveryConflict(db, "other", "users", null, "source-row-too-large");
+	for (let i = 0; i < 64; i++)
+		recordSyncRecoveryConflict(db, "full", "users", `key-${i}`, "invalid-row-image");
+	recordSyncRecoveryConflict(db, "full", "users", null, "source-row-too-large");
+	expect(listSyncRecoveryConflictLines(db).get("full")?.join("\n")).toContain(
+		"additional conflict details omitted: source-row-too-large",
+	);
+	clearSyncRecoverySourceSizeFailure(db, "spoke", "users");
+	clearSyncRecoverySourceSizeFailure(db, "full", "users");
+	expect(listSyncRecoveryConflictLines(db).get("spoke")?.join("\n")).toContain("invalid-row-image");
+	expect(listSyncRecoveryConflictLines(db).get("other")?.join("\n")).toContain(
+		"source-row-too-large",
+	);
+	expect(db.query("SELECT * FROM sync_recovery_conflict_overflow").all()).toEqual([]);
+	expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
 });

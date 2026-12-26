@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { applyMetricsSchema, applySchema } from "@bound/core";
+import { applyMetricsSchema, applySchema, recordSyncRecoveryConflict } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { RECOVERY_PAGE_CAPABILITY } from "../recovery-capability.js";
-import { readRecoveryTransferPage } from "../recovery-page.js";
+import { type RecoveryPagePosition, readRecoveryTransferPage } from "../recovery-page.js";
 import { startRecoveryPageClient } from "../recovery-page-client.js";
 import { RECOVERY_PAGE_PACE_MS, type RecoveryPageReply } from "../recovery-page-wire.js";
 import { DIGEST_VERSION, MAX_VERIFICATION_MS } from "../recovery-state.js";
@@ -18,7 +18,10 @@ const later = "2026-01-01T00:01:00.000Z_0000_hub";
 const gap = { first_missed_hlc: first, pruned_through_hlc: first };
 const digest = `${DIGEST_VERSION}:${"0".repeat(64)}`;
 
-function fixture(proofFailure?: Error) {
+function fixture(
+	proofFailure?: Error,
+	script?: (position: RecoveryPagePosition) => TransferReadReply,
+) {
 	const warnings: unknown[][] = [];
 	const ignore = () => {};
 	const wal = recoveryWalFixture();
@@ -42,7 +45,9 @@ function fixture(proofFailure?: Error) {
 		recoveryMonotonicNow: () => now,
 		readRecoveryPage: ({ peer, gap, position }) => {
 			// Capture the worker's snapshot result before returning control to the test.
-			const result = readRecoveryTransferPage(db, peer, gap, position, () => true);
+			const result = script
+				? script(position)
+				: readRecoveryTransferPage(db, peer, gap, position, () => true);
 			const held = Promise.withResolvers<TransferReadReply>();
 			reads.push({ peer, release: () => held.resolve(result) });
 			return held.promise;
@@ -270,6 +275,76 @@ test("silent waiters do not get fresh turns after an idle gap", async () => {
 	f.advance(RECOVERY_PAGE_PACE_MS + 10_000);
 	d.page();
 	expect(f.reads.map((read) => read.peer)).toEqual(["a", "d"]);
+});
+
+/** Pages for `users`, the first table: tombstones, a partial live page, then complete live pages. */
+function sourceSizeScript(position: RecoveryPagePosition): TransferReadReply {
+	const { table, phase } = position;
+	const page = (complete: boolean, next: RecoveryPagePosition): TransferReadReply => ({
+		status: "page",
+		page: { table, phase, columns: [], rows: [], complete },
+		next,
+	});
+	if (phase === "deleted") return page(true, { phase: "live", table, after: null });
+	return page(position.after !== null, { phase: "live", table, after: "partial" });
+}
+
+async function pageTurn(
+	f: ReturnType<typeof fixture>,
+	peer: { page(sequence?: number): void },
+	sequence: number,
+) {
+	peer.page(sequence);
+	await f.finishPage();
+	f.advance(RECOVERY_PAGE_PACE_MS);
+}
+
+const sizeDiagnoses = (db: Database) =>
+	db.query("SELECT table_name, reason FROM sync_recovery_conflicts").all();
+const sizeDiagnosis = { table_name: "users", reason: "source-row-too-large" };
+
+test("only a complete live page retires a source size diagnosis", async () => {
+	await using f = fixture(undefined, sourceSizeScript);
+	const a = f.peer("a");
+	recordSyncRecoveryConflict(f.db, "a", "users", null, "source-row-too-large");
+	await pageTurn(f, a, 0); // complete tombstone page
+	expect(sizeDiagnoses(f.db)).toEqual([sizeDiagnosis]);
+	await pageTurn(f, a, 1); // partial live page
+	expect(sizeDiagnoses(f.db)).toEqual([sizeDiagnosis]);
+	await pageTurn(f, a, 2); // complete live page
+	expect(sizeDiagnoses(f.db)).toEqual([]);
+	expect(a.pages).toEqual(["page", "page", "page"]);
+});
+
+test("completed live tables without a diagnosis do not write", async () => {
+	await using f = fixture(undefined, sourceSizeScript);
+	const a = f.peer("a");
+	for (let sequence = 0; sequence < 2; sequence++) await pageTurn(f, a, sequence);
+	const writes: string[] = [];
+	const run = f.db.run.bind(f.db);
+	f.db.run = ((sql: string, ...args: unknown[]) => {
+		writes.push(sql);
+		return run(sql, ...(args as never[]));
+	}) as typeof f.db.run;
+	await pageTurn(f, a, 2);
+	expect(writes.filter((sql) => sql.includes("sync_recovery_conflict"))).toEqual([]);
+	expect(a.pages).toEqual(["page", "page", "page"]);
+});
+
+test("a failed diagnosis cleanup does not stop a healthy transfer", async () => {
+	await using f = fixture(undefined, sourceSizeScript);
+	const a = f.peer("a");
+	recordSyncRecoveryConflict(f.db, "a", "users", null, "source-row-too-large");
+	const run = f.db.run.bind(f.db);
+	f.db.run = ((sql: string, ...args: unknown[]) => {
+		if (sql.includes("DELETE FROM sync_recovery_conflict"))
+			throw new Error("private fixture detail");
+		return run(sql, ...(args as never[]));
+	}) as typeof f.db.run;
+	for (let sequence = 0; sequence < 4; sequence++) await pageTurn(f, a, sequence);
+	expect(a.pages).toEqual(["page", "page", "page", "page"]);
+	expect(sizeDiagnoses(f.db)).toEqual([sizeDiagnosis]);
+	expect(JSON.stringify(f.warnings)).not.toContain("private fixture detail");
 });
 
 test("exact-gap recheck rejects a captured page after a direct hub database write", async () => {

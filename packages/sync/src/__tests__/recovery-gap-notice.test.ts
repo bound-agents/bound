@@ -6,7 +6,7 @@ import { KeyManager } from "../key-manager.js";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { readRecoveryTransferPage } from "../recovery-page.js";
-import type { readRecoveryPageOffThread } from "../recovery-page-reader.js";
+import { readRecoveryPageOffThread } from "../recovery-page-reader.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { WsSyncClient } from "../ws-client.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
@@ -497,6 +497,86 @@ test("an unservable row ends the authenticated pass without clearing the gap", a
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(users(db)).toEqual([]);
 }, 75_000);
+
+test.each([
+	["projected bytes", "PRIVATE".repeat(160_000)],
+	["JSON escaping", "\u0001".repeat(180_000)],
+] as const)(
+	"oversized source (%s) leaves a durable hub diagnosis without accepting the gap",
+	async (_label, value) => {
+		let hubDb: Database | undefined;
+		// Each off-thread read starts a process, and a pass has dozens of empty pages.
+		// Keep the real reader for the table under test and read the rest in-process.
+		await using f = await fixture({
+			pages: true,
+			readRecoveryPage: async (input, signal) =>
+				input.position.table === "users" && input.position.phase === "live"
+					? readRecoveryPageOffThread(input, signal)
+					: readRecoveryTransferPage(hubDb!, input.peer, input.gap, input.position, () => true),
+		});
+		hubDb = f.hubDb;
+		const gap = makeGap(f, "large-hub");
+		f.hubDb.run("UPDATE users SET display_name = ? WHERE id = 'large-hub'", [value]);
+		{
+			using db = f.openSpoke();
+			write(db, "spoke", "pending-spoke");
+			const { finished } = await f.connect(db, gapNotice);
+			expect(await finished()).toBe("row-too-large");
+			expect(
+				f.hubDb
+					.query("SELECT peer_site_id, table_name, row_key, reason FROM sync_recovery_conflicts")
+					.all(),
+			).toEqual([
+				{
+					peer_site_id: "spoke",
+					table_name: "users",
+					row_key: null,
+					reason: "source-row-too-large",
+				},
+			]);
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+			expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+			expect(db.query("SELECT id FROM users WHERE id = 'large-hub'").get()).toBeNull();
+			expect(
+				db.query("SELECT count(*) AS n FROM change_log WHERE site_id = 'spoke'").get(),
+			).toEqual({ n: 1 });
+			await f.disconnect();
+		}
+		using reopened = f.openSpoke();
+		expect(listSyncRecoveryTransferLines(reopened).get("hub")).toContain("row-too-large");
+		// Repair via the normal source row interface, then request a new pass.
+		f.hubDb.run("UPDATE users SET display_name = 'repaired' WHERE id = 'large-hub'");
+		const { finished } = await f.connect(reopened, gapNotice);
+		expect(await finished()).toBe("complete");
+		expect(
+			f.hubDb
+				.query("SELECT * FROM sync_recovery_conflicts WHERE reason = 'source-row-too-large'")
+				.all(),
+		).toEqual([]);
+		expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	},
+	75_000,
+);
+
+test("source size diagnosis storage failure preserves the terminal reason on the spoke", async () => {
+	await using f = await fixture({
+		pages: true,
+		readRecoveryPage: async () => ({ status: "row-too-large" }),
+	});
+	const gap = makeGap(f, "large-hub");
+	const run = f.hubDb.run.bind(f.hubDb);
+	f.hubDb.run = ((sql: string, ...args: unknown[]) => {
+		if (sql.includes("INSERT INTO sync_recovery_conflicts"))
+			throw new Error("fixture diagnostic store unavailable");
+		return run(sql, ...(args as never[]));
+	}) as typeof f.hubDb.run;
+	using db = f.openSpoke();
+	const { finished } = await f.connect(db, gapNotice);
+	expect(await finished()).toBe("row-too-large");
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("row-too-large");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	await f.disconnect();
+});
 
 test("an oversized resident spoke row stops with its own status", async () => {
 	await using f = await fixture({ pages: true });

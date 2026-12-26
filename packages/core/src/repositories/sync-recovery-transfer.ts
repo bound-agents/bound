@@ -11,7 +11,7 @@ const transferLabels = {
 	"stale-gap": `stopped (stale-gap); check the current gap on the hub${reconnect}`,
 	"invalid-sequence": `stopped (invalid-sequence); check both hosts' sync logs${reconnect}`,
 	"not-admitted": `stopped (not-admitted); check the hub's recovery configuration and logs${reconnect}`,
-	"row-too-large": `stopped (row-too-large); inspect the affected table in the hub logs${reconnect}`,
+	"row-too-large": `stopped (row-too-large); inspect source-row-too-large in sync-status on the hub; keep recovery paused if the row cannot be repaired${reconnect}`,
 	"invalid-row-image": `stopped (invalid-row-image); check the hub logs for the affected table${reconnect}`,
 	"schema-mismatch": `stopped (schema-mismatch); check that both hosts run the same supported build${reconnect}`,
 	"read-failed": `stopped (read-failed); check the hub's recovery logs${reconnect}`,
@@ -88,7 +88,9 @@ export function reconcileSyncRecoveryLocalState(
 				.union(
 					queryBuilder.selectFrom("sync_recovery_verification_failures").select("peer_site_id"),
 				)
-				.union(queryBuilder.selectFrom("sync_recovery_retry").select("peer_site_id")),
+				.union(queryBuilder.selectFrom("sync_recovery_retry").select("peer_site_id"))
+				.union(queryBuilder.selectFrom("sync_recovery_conflicts").select("peer_site_id"))
+				.union(queryBuilder.selectFrom("sync_recovery_conflict_overflow").select("peer_site_id")),
 		);
 		for (const { peer_site_id } of formerPeers) {
 			if (!peerIds.has(peer_site_id)) clearSyncRecoveryPeer(db, peer_site_id);

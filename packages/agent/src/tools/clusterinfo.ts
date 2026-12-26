@@ -7,6 +7,7 @@ import {
 	listSyncRecoveryVerificationFailures,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
+	syncRecoveryConflictHeading,
 } from "@bound/core";
 import { formatError, HLC_ZERO, parseHlc } from "@bound/shared";
 import { z } from "zod";
@@ -107,7 +108,10 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 					conflicts.delete(id);
 				}
 				for (const [id, diagnostics] of conflicts) {
-					recoveryLines.push(`  ${peerLabel(id)}: recovery merge blocked`, ...diagnostics);
+					recoveryLines.push(
+						`  ${peerLabel(id)}: ${syncRecoveryConflictHeading(diagnostics)}`,
+						...diagnostics,
+					);
 				}
 				for (const { peer_site_id: id, reason } of listSyncRecoveryVerificationFailures(ctx.db)) {
 					recoveryLines.push(`  ${peerLabel(id)}: recovery verification blocked: ${reason}`);

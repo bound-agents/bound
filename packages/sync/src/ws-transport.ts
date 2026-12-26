@@ -5,6 +5,7 @@ import {
 	beginDurableWorkTransfer,
 	CONSISTENCY_TABLES,
 	type ConsistencyEntry,
+	clearSyncRecoverySourceSizeFailure,
 	computeTableBucketDigests,
 	computeTableStateDigest,
 	consistencyOrderingSelect,
@@ -41,6 +42,7 @@ import {
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
+	recordSyncRecoveryConflict,
 	refreshTableBucketDigests,
 	rollbackUnsentDurableWorkTransfer,
 	summarizeBucketDigests,
@@ -910,7 +912,40 @@ export class WsTransport {
 				if (controller.signal.aborted || !current() || peer.recoveryTransfer !== state) return;
 				if (!sameRecoveryGap(getRecoveryObligation(this.config.db, peerSiteId), gap))
 					return finish("stale-gap");
-				if (reply.status !== "page") return finish(reply.status);
+				if (reply.status !== "page") {
+					if (reply.status === "row-too-large") {
+						// The isolated reader never loads an over-budget body or key for diagnostics.
+						// Keep the affected source table durable locally; the wire stays unchanged.
+						try {
+							recordSyncRecoveryConflict(
+								this.config.db,
+								peerSiteId,
+								position.table,
+								null,
+								"source-row-too-large",
+							);
+						} catch {
+							// Diagnostic storage failure must not hide the source stop reason.
+							this.config.logger?.warn("[sync] Recovery source diagnosis unavailable", {
+								peerSiteId,
+								table: position.table,
+								status: "row-too-large",
+							});
+						}
+					}
+					return finish(reply.status);
+				}
+				if (position.phase === "live" && reply.page.complete) {
+					try {
+						clearSyncRecoverySourceSizeFailure(this.config.db, peerSiteId, position.table);
+					} catch {
+						// A stale diagnosis is cosmetic; the page read is healthy.
+						this.config.logger?.warn("[sync] Recovery source diagnosis cleanup failed", {
+							peerSiteId,
+							table: position.table,
+						});
+					}
+				}
 				if (!send({ status: "page", page: reply.page })) {
 					// A refused send cannot consume the continuation. No queued page or replay loop.
 					state.next = null;

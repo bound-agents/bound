@@ -29,6 +29,21 @@ test("clusterinfo shows host-local outbound gaps even without registered hosts o
 	expect(result).toContain(`spoke-site: outbound replay paused (first missed write: ${SINCE})`);
 });
 
+test("clusterinfo does not call a source size diagnosis without a gap a blocked merge", async () => {
+	using db = new Database(":memory:");
+	applySchema(db);
+	recordSyncRecoveryConflict(db, "spoke", "users", null, "source-row-too-large");
+	const tool = createClusterinfoTool({
+		db,
+		siteId: "hub",
+		eventBus: new TypedEventEmitter(),
+		logger: { debug() {}, info() {}, warn() {}, error() {} },
+	});
+	const output = await tool.execute({});
+	expect(output).toContain("spoke: recovery source row too large");
+	expect(output).not.toContain("merge blocked");
+});
+
 test("clusterinfo lists conflict diagnostics even on a spoke without a local obligation", async () => {
 	using db = new Database(":memory:");
 	applySchema(db);

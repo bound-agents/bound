@@ -61,6 +61,7 @@ type RecoveryConflictReason =
 	| "append-only-conflict"
 	| "row-constraint-conflict"
 	| "invalid-row-image"
+	| "source-row-too-large"
 	| "resident-row-too-large"
 	| "resident-read-budget";
 
@@ -133,6 +134,36 @@ export function recordSyncRecoveryConflict(
 	}).immediate();
 }
 
+/** A full live source-table pass can retire only its own keyless size diagnosis. */
+export function clearSyncRecoverySourceSizeFailure(
+	db: Database,
+	peer: string,
+	table: SyncedTableName,
+): void {
+	// Every completed live table lands here, so read before asking for the write lock.
+	const recorded = (from: "sync_recovery_conflicts" | "sync_recovery_conflict_overflow") =>
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom(from)
+				.select("reason")
+				.where("peer_site_id", "=", peer)
+				.where("table_name", "=", table)
+				.where("reason", "=", "source-row-too-large"),
+		) !== null;
+	if (!recorded("sync_recovery_conflicts") && !recorded("sync_recovery_conflict_overflow")) return;
+	db.transaction(() => {
+		db.run(
+			"DELETE FROM sync_recovery_conflicts WHERE peer_site_id = ? AND table_name = ? AND reason = 'source-row-too-large'",
+			[peer, table],
+		);
+		db.run(
+			"DELETE FROM sync_recovery_conflict_overflow WHERE peer_site_id = ? AND table_name = ? AND reason = 'source-row-too-large'",
+			[peer, table],
+		);
+	}).immediate();
+}
+
 /** Run only inside the page transaction: a failing page must not clear diagnostics. */
 export function clearSyncRecoveryPageConflicts(
 	db: Database,
@@ -164,6 +195,16 @@ export function clearSyncRecoveryPageConflicts(
 		AND (reason = 'schema-mismatch' OR (keyless = 0 AND (highest_key <= ?${singletonMatch})))`,
 		[peer, table, coverage?.through ?? null, ...keys],
 	);
+}
+
+/** A source size diagnosis alone blocks no merge; name it for what it is. */
+export function syncRecoveryConflictHeading(diagnostics: readonly string[]): string {
+	const sourceSizeOnly = diagnostics.every((line) =>
+		/^ {4}\S+(?: \(key unavailable\)|: additional conflict details omitted): source-row-too-large \(/.test(
+			line,
+		),
+	);
+	return sourceSizeOnly ? "recovery source row too large" : "recovery merge blocked";
 }
 
 function hasLocalTable(db: Database, name: string): boolean {
@@ -245,6 +286,8 @@ export function clearSyncRecoveryPeer(db: Database, peer: string): void {
 		setSyncRecoveryVerificationFailure(db, peer, null);
 		clearSyncRecoveryRetry(db, peer);
 		db.run("DELETE FROM sync_recovery_timeout_epochs WHERE peer_site_id = ?", [peer]);
+		db.run("DELETE FROM sync_recovery_conflicts WHERE peer_site_id = ?", [peer]);
+		db.run("DELETE FROM sync_recovery_conflict_overflow WHERE peer_site_id = ?", [peer]);
 	}).immediate();
 }
 
