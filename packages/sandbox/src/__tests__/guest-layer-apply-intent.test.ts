@@ -59,10 +59,16 @@ function fakeGuest(stagingDir: string, skewSeconds = 0) {
 	writeFileSync(join(root, "usr/lib/kw-image"), "1\n");
 	const shim = tmp();
 	if (gstat) symlinkSync(gstat, join(shim, "stat"));
-	// The guest's clock: the host's, shifted by skewSeconds.
-	writeFileSync(join(shim, "date"), `#!/bin/sh\nexpr $(/bin/date +%s) + ${skewSeconds}\n`, {
-		mode: 0o755,
-	});
+	// The guest's clocks: wall (the host's, shifted) and monotonic uptime.
+	const uptime = join(shim, "uptime");
+	let skew = 0;
+	const setSkew = (seconds: number) => {
+		skew = seconds;
+		writeFileSync(join(shim, "date"), `#!/bin/sh\nexpr $(/bin/date +%s) + ${skew}\n`, {
+			mode: 0o755,
+		});
+	};
+	setSkew(skewSeconds);
 	const map = (a: string) =>
 		a === UPPER || a === "/"
 			? root
@@ -70,8 +76,21 @@ function fakeGuest(stagingDir: string, skewSeconds = 0) {
 				? join(stagingDir, a.slice(GUEST_LAYER_STAGING_MOUNT.length + 1))
 				: a;
 	let dieAfterHalf = 0;
+	/** Seconds the wall clock jumps forward just before the dying write. */
+	let jump = 0;
+	/** Seconds the wall clock steps after the partial file is stamped. */
+	let step = 0;
+	/** The VM is gone once an apply dies: later calls fail. */
+	let vmGone = false;
+	let gone = false;
 	const run: GuestRunner = async (argv) => {
-		const proc = Bun.spawn([...argv.slice(0, 4), ...argv.slice(4).map(map)], {
+		if (gone) throw new Error("the VM stopped during the guest root layer step");
+		const args = argv.slice(0, 4);
+		if (args[2]?.includes("/proc/uptime")) {
+			writeFileSync(uptime, `${(performance.now() / 1000).toFixed(2)} 0.00\n`);
+			args[2] = args[2].replace("/proc/uptime", uptime);
+		}
+		const proc = Bun.spawn([...args, ...argv.slice(4).map(map)], {
 			cwd: shim,
 			env: { ...process.env, PATH: `${shim}:${process.env.PATH ?? ""}`, COPYFILE_DISABLE: "1" },
 			stdout: "pipe",
@@ -84,15 +103,30 @@ function fakeGuest(stagingDir: string, skewSeconds = 0) {
 		]);
 		if (argv[2]?.includes("apply.tar") && dieAfterHalf > 0) {
 			dieAfterHalf--;
+			setSkew(skew + jump);
 			const big = join(root, BIG);
 			truncateSync(big, Math.floor(readFileSync(big).length / 2));
-			const now = Date.now() / 1000 + skewSeconds;
+			const now = Date.now() / 1000 + skew;
 			utimesSync(big, now, now);
+			if (step !== 0) setSkew(skew + step);
+			gone = vmGone;
 			return { exitCode: 137, stdout: "", stderr: "guest stopped mid-extract" };
 		}
 		return { exitCode, stdout, stderr };
 	};
-	return { root, run, dies: (n: number) => (dieAfterHalf = n) };
+	return {
+		root,
+		run,
+		dies: (n: number, opts: { jump?: number; step?: number; vmGone?: boolean } = {}) => {
+			dieAfterHalf = n;
+			jump = opts.jump ?? 0;
+			step = opts.step ?? 0;
+			vmGone = opts.vmGone ?? false;
+		},
+		reboot: () => {
+			gone = false;
+		},
+	};
 }
 
 /** Capture an origin guest holding `big` at opt/big and return its row. */
@@ -653,5 +687,50 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		expect(await sync.beforeCommand(vm)).toContain("cleared");
 		expect(existsSync(clear)).toBe(false);
 		expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+	});
+
+	// The window's end is measured on the guest's monotonic clock (#869).
+	it("publishes nothing partial when the guest clock jumps forward mid-apply", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const big = randomBytes(MIB);
+		const row = await originRow(store, big, 1);
+		const t = target(store, () => row);
+		t.g.dies(1, { jump: 3600 });
+		const sync = t.make();
+		expect(await sync.beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		await sync.onStop(t.vm);
+		expect(t.published).toEqual([]);
+		expect(await sync.beforeCommand(t.vm)).toBeNull();
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+		expect(t.published).toEqual([]);
+	});
+
+	it("publishes nothing partial when the guest clock steps back after the partial write", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const big = randomBytes(MIB);
+		const row = await originRow(store, big, 1);
+		const t = target(store, () => row);
+		// The partial file is stamped first, then the clock goes back an hour: the
+		// window must still reach its mtime, which only the uptime term does.
+		t.g.dies(1, { step: -3600 });
+		const sync = t.make();
+		expect(await sync.beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		await sync.onStop(t.vm);
+		expect(t.published).toEqual([]);
+		expect(await sync.beforeCommand(t.vm)).toBeNull();
+		expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+		expect(t.published).toEqual([]);
+	});
+
+	it("leaves the window open when the guest cannot be read after a failed apply", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(MIB), 1);
+		const t = target(store, () => row);
+		t.g.dies(1, { jump: 3600, vmGone: true });
+		expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+		expect(readGuestLayerState(store, "alpine").applying?.endedAt).toBeNull();
+		t.g.reboot();
+		await t.make().onStop(t.vm);
+		expect(t.published).toEqual([]);
 	});
 });

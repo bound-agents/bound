@@ -128,12 +128,15 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The guest's own clock in whole seconds, or null when it cannot be read. */
-async function guestSeconds(run: GuestRunner): Promise<number | null> {
+/** The guest's wall clock (whole seconds) and monotonic uptime, or null when either cannot be read. */
+async function guestClock(run: GuestRunner): Promise<{ wall: number; uptime: number } | null> {
 	try {
-		const r = await run(["/bin/sh", "-c", "date +%s"]);
-		const n = Number(r.stdout.trim());
-		return r.exitCode === 0 && Number.isSafeInteger(n) ? n : null;
+		const r = await run(["/bin/sh", "-c", "date +%s && cat /proc/uptime"]);
+		const [first = "", second = ""] = r.stdout.split("\n");
+		const wall = Number(first.trim());
+		const uptime = Number.parseFloat(second);
+		if (r.exitCode !== 0 || !Number.isSafeInteger(wall) || !Number.isFinite(uptime)) return null;
+		return { wall, uptime };
 	} catch {
 		return null;
 	}
@@ -399,8 +402,8 @@ export class GuestLayerSync {
 	 * here: the intent (its paths merged with any earlier intent's, `endedAt`
 	 * null) is saved once every check passed and just before the guest script
 	 * starts; a failed save throws before the script runs. If the script fails,
-	 * the window's end is the guest start plus the host's monotonic elapsed time
-	 * plus 2 s (unknown when the guest clock was unreadable or an earlier end was
+	 * the window's end comes from the guest's clocks (see {@link ApplyIntent};
+	 * unknown when the guest could not be read or an earlier end was
 	 * unknown). A crash leaves the saved `endedAt` null: every intent path counts
 	 * as partial. `state` is updated in place to what was saved.
 	 */
@@ -416,16 +419,15 @@ export class GuestLayerSync {
 			...steps.writes.filter((e) => e.type !== "dir").map((e) => e.path),
 			...steps.removals,
 		]);
-		// Guest clock, the one that stamps the files tar writes.
-		const guestStart = await guestSeconds(vm.run);
+		// Guest clocks: the wall one stamps the files tar writes.
+		const start = await guestClock(vm.run);
 		const intent: ApplyIntent = {
 			paths: [...intentPaths].sort(),
-			startedAt: Math.min(state.applying?.startedAt ?? Infinity, (guestStart ?? 0) - 1),
+			startedAt: Math.min(state.applying?.startedAt ?? Infinity, (start?.wall ?? 0) - 1),
 			endedAt: null,
 		};
 		const prevIntent = state.applying;
 		let started = false;
-		let startedMs = 0;
 		try {
 			return await applyToGuest({
 				runner: vm.run,
@@ -438,14 +440,16 @@ export class GuestLayerSync {
 					this.save({ ...state, applying: intent });
 					state.applying = intent;
 					started = true;
-					startedMs = performance.now();
 				},
 			});
 		} catch (error) {
 			if (started) {
-				// No host wall clock enters the window. An earlier unknown end stays unknown.
-				const elapsed = Math.ceil((performance.now() - startedMs) / 1000);
-				const end = guestStart === null ? null : guestStart + elapsed + 2;
+				// No host clock enters the window. An earlier unknown end stays unknown.
+				const now = start && (await guestClock(vm.run));
+				const end =
+					start && now
+						? Math.ceil(Math.max(start.wall + now.uptime - start.uptime, now.wall)) + 2
+						: null;
 				const prevEnd = prevIntent ? prevIntent.endedAt : undefined;
 				const known = end !== null && prevEnd !== null;
 				state.applying = { ...intent, endedAt: known ? Math.max(end, prevEnd ?? end) : null };

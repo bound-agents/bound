@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { closeSync, existsSync, mkdtempSync, openSync, statSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	mkdtempSync,
+	openSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
@@ -333,6 +341,361 @@ describe("guest layer staging mount quota (#869)", () => {
 				expect(await fill(fs, "/c", 50)).toBeNull();
 			} finally {
 				await closeQuietly(f);
+			}
+		});
+	});
+
+	// #876
+	describe("open handles", () => {
+		const RW = { read: true, write: true, truncate: false, append: false };
+
+		it("caps the open handles of a mount with EMFILE, freeing a slot on close", async () => {
+			const dir = tmp();
+			const fs = stagingQuotaFs(nodeFs(dir), dir, {
+				maxBytes: 1000,
+				maxEntries: 100,
+				maxOpenFiles: 2,
+				makeError,
+			});
+			const held: (FsFile | undefined)[] = [];
+			try {
+				held.push(await fs.create?.("/a", 0o600));
+				// An open that fails takes no slot.
+				expect(await codeOf(fs.open("/missing", RW))).not.toBeNull();
+				held.push(await fs.open("/a", RW));
+				expect(await codeOf(fs.open("/a", RW).then((f) => held.push(f)))).toBe("EMFILE");
+				expect(await codeOf(fs.create?.("/b", 0o600))).toBe("EMFILE");
+				expect(existsSync(join(dir, "b"))).toBe(false);
+				await held[0]?.close?.();
+				held.push(await fs.open("/a", RW));
+				// The VM exits: its handles go with it.
+				await fs.close?.();
+				held.push(await fs.open("/a", RW), await fs.open("/a", RW));
+			} finally {
+				await closeQuietly(...held);
+			}
+		});
+
+		it("caps open handles by default", async () => {
+			const dir = tmp();
+			const fs = stagingQuotaFs(nodeFs(dir), dir, { maxBytes: 1000, maxEntries: 100, makeError });
+			const held: (FsFile | undefined)[] = [await fs.create?.("/a", 0o600)];
+			try {
+				for (let i = 1; i < 64; i++) held.push(await fs.open("/a", RW));
+				expect(await codeOf(fs.open("/a", RW).then((f) => held.push(f)))).toBe("EMFILE");
+			} finally {
+				await closeQuietly(...held);
+			}
+		});
+
+		it("treats inode 0 as unknown: each unnamed handle is charged, a named one once", async () => {
+			const dir = tmp();
+			const inner = nodeFs(dir);
+			const zeroIno = (f: FsFile): FsFile => ({
+				...f,
+				read: (o, l) => f.read(o, l),
+				write: (o, d) => f.write?.(o, d) as Promise<number>,
+				getattr: async () => ({ ...(await f.getattr?.()), ino: 0 }) as never,
+				close: async () => f.close?.(),
+			});
+			const fs = stagingQuotaFs(
+				{
+					...inner,
+					open: async (p, flags) => zeroIno(await inner.open(p, flags)),
+					create: async (p, mode) => zeroIno((await inner.create?.(p, mode)) as FsFile),
+				},
+				dir,
+				{ maxBytes: 1000, maxEntries: 100, makeError },
+			);
+			const held: (FsFile | undefined)[] = [];
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				held.push(a);
+				await a?.write?.(0, new Uint8Array(400));
+				// Named: 400 charged once, so 500 more fit.
+				const b = await fs.create?.("/b", 0o600);
+				held.push(b);
+				expect(await b?.write?.(0, new Uint8Array(500))).toBe(500);
+				await fs.remove?.("/a", false);
+				await fs.remove?.("/b", false);
+				// Both unnamed files stay charged: 900 held.
+				const c = await fs.create?.("/c", 0o600);
+				held.push(c);
+				expect(await codeOf(c?.write?.(0, new Uint8Array(200)))).toBe("ENOSPC");
+				expect(await c?.write?.(0, new Uint8Array(100))).toBe(100);
+			} finally {
+				await closeQuietly(...held);
+			}
+		});
+
+		it("keeps a handle charged until its close succeeds", async () => {
+			const dir = tmp();
+			const inner = nodeFs(dir);
+			let failClose = true;
+			const fs = stagingQuotaFs(
+				{
+					...inner,
+					create: async (p, mode) => {
+						const f = (await inner.create?.(p, mode)) as FsFile;
+						if (p !== "/a") return f;
+						return {
+							...f,
+							read: (o, l) => f.read(o, l),
+							write: (o, d) => f.write?.(o, d) as Promise<number>,
+							getattr: async () => (await f.getattr?.()) as never,
+							close: async () => {
+								if (failClose) throw makeError("EIO", "close failed");
+								await f.close?.();
+							},
+						};
+					},
+				},
+				dir,
+				{ maxBytes: 1000, maxEntries: 100, maxOpenFiles: 2, makeError },
+			);
+			const held: (FsFile | undefined)[] = [];
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				held.push(a);
+				await a?.write?.(0, new Uint8Array(600));
+				await fs.remove?.("/a", false);
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				const b = await fs.create?.("/b", 0o600);
+				held.push(b);
+				expect(await codeOf(b?.write?.(0, new Uint8Array(600)))).toBe("ENOSPC");
+				// It still holds its slot too.
+				expect(await codeOf(fs.create?.("/c", 0o600))).toBe("EMFILE");
+				failClose = false;
+				await a?.close?.();
+				expect(await b?.write?.(0, new Uint8Array(600))).toBe(600);
+			} finally {
+				failClose = false;
+				await closeQuietly(...held);
+			}
+		});
+
+		it("charges the length last seen when a failed close leaves the handle unreadable", async () => {
+			const dir = tmp();
+			const inner = nodeFs(dir);
+			let closed = false;
+			let raw: FsFile | undefined;
+			const fs = stagingQuotaFs(
+				{
+					...inner,
+					create: async (p, mode) => {
+						const f = (await inner.create?.(p, mode)) as FsFile;
+						if (p !== "/a") return f;
+						raw = f;
+						return {
+							...f,
+							read: (o, l) => f.read(o, l),
+							write: (o, d) => f.write?.(o, d) as Promise<number>,
+							// As a real handle after a failed close: nothing works on it.
+							getattr: async () => {
+								if (closed) throw makeError("EBADF", "bad file descriptor");
+								return (await f.getattr?.()) as never;
+							},
+							close: async () => {
+								closed = true;
+								throw makeError("EIO", "close failed");
+							},
+						};
+					},
+				},
+				dir,
+				{ maxBytes: 1000, maxEntries: 100, makeError },
+			);
+			const held: (FsFile | undefined)[] = [];
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(600));
+				await fs.remove?.("/a", false);
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				const b = await fs.create?.("/b", 0o600);
+				held.push(b);
+				// The 600 stay charged, and no more than that.
+				expect(await codeOf(b?.write?.(0, new Uint8Array(401)))).toBe("ENOSPC");
+				expect(await b?.write?.(0, new Uint8Array(400))).toBe(400);
+			} finally {
+				await closeQuietly(raw, ...held);
+			}
+		});
+		it("charges a path truncate made after a failed close, once the name is gone", async () => {
+			const dir = tmp();
+			const inner = nodeFs(dir);
+			let closed = false;
+			let raw: FsFile | undefined;
+			const fs = stagingQuotaFs(
+				{
+					...inner,
+					create: async (p, mode) => {
+						const f = (await inner.create?.(p, mode)) as FsFile;
+						if (p !== "/a") return f;
+						raw = f;
+						return {
+							...f,
+							read: (o, l) => f.read(o, l),
+							write: (o, d) => f.write?.(o, d) as Promise<number>,
+							getattr: async () => {
+								if (closed) throw makeError("EBADF", "bad file descriptor");
+								return (await f.getattr?.()) as never;
+							},
+							close: async () => {
+								closed = true;
+								throw makeError("EIO", "close failed");
+							},
+						};
+					},
+				},
+				dir,
+				{ maxBytes: 1000, maxEntries: 100, makeError },
+			);
+			const held: (FsFile | undefined)[] = [];
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(100));
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				await fs.setattr?.("/a", { size: 600 });
+				await fs.remove?.("/a", false);
+				const b = await fs.create?.("/b", 0o600);
+				held.push(b);
+				expect(await codeOf(b?.write?.(0, new Uint8Array(401)))).toBe("ENOSPC");
+				expect(await b?.write?.(0, new Uint8Array(400))).toBe(400);
+			} finally {
+				await closeQuietly(raw, ...held);
+			}
+		});
+
+		/** `/a` fails its close and is unreadable from then on (or once `unreadable`). */
+		function failingClose(dir: string) {
+			const inner = nodeFs(dir);
+			const ctl = {
+				unreadable: false,
+				raw: undefined as FsFile | undefined,
+				beforeWrite: async () => {},
+				afterSetattr: () => {},
+			};
+			const fs = stagingQuotaFs(
+				{
+					...inner,
+					remove: async (p) => unlinkSync(join(dir, p)),
+					setattr: async (p, attr) => {
+						await inner.setattr?.(p, attr);
+						ctl.afterSetattr();
+					},
+					create: async (p, mode) => {
+						const f = (await inner.create?.(p, mode)) as FsFile;
+						if (p !== "/a") return f;
+						ctl.raw = f;
+						return {
+							...f,
+							read: (o, l) => f.read(o, l),
+							write: async (o, d) => {
+								await ctl.beforeWrite();
+								return (await f.write?.(o, d)) as number;
+							},
+							getattr: async () => {
+								if (ctl.unreadable) throw makeError("EBADF", "bad file descriptor");
+								return (await f.getattr?.()) as never;
+							},
+							close: async () => {
+								ctl.unreadable = true;
+								throw makeError("EIO", "close failed");
+							},
+						};
+					},
+				},
+				dir,
+				{ maxBytes: 1000, maxEntries: 100, makeError },
+			);
+			return { fs, ctl };
+		}
+
+		/** `/a` is unlinked at 600 bytes: exactly 400 more must fit. */
+		async function expect600Held(fs: Fs) {
+			const b = await fs.create?.("/b", 0o600);
+			try {
+				expect(await codeOf(b?.write?.(0, new Uint8Array(401)))).toBe("ENOSPC");
+				expect(await b?.write?.(0, new Uint8Array(400))).toBe(400);
+			} finally {
+				await closeQuietly(b);
+			}
+		}
+
+		it("charges a write still in flight when a close that fails begins", async () => {
+			const { fs, ctl } = failingClose(tmp());
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(100));
+				const entered = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				ctl.beforeWrite = () => {
+					entered.resolve();
+					return gate.promise;
+				};
+				const write = a?.write?.(100, new Uint8Array(500));
+				await entered.promise;
+				const close = codeOf(a?.close?.());
+				// Reads through the same handle finish after the close's own length read.
+				await ctl.raw?.getattr?.();
+				gate.resolve();
+				expect(await write).toBe(500);
+				expect(await close).toBe("EIO");
+				await fs.remove?.("/a", false);
+				await expect600Held(fs);
+			} finally {
+				await closeQuietly(ctl.raw);
+			}
+		});
+
+		it("charges a path truncate that grew the file and then failed", async () => {
+			const { fs, ctl } = failingClose(tmp());
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(100));
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				ctl.afterSetattr = () => {
+					throw makeError("EPERM", "chmod failed");
+				};
+				expect(await codeOf(fs.setattr?.("/a", { size: 600, mode: 0o644 }))).toBe("EPERM");
+				await fs.remove?.("/a", false);
+				await expect600Held(fs);
+			} finally {
+				await closeQuietly(ctl.raw);
+			}
+		});
+
+		it("charges a path truncate whose name is removed as it finishes", async () => {
+			const { fs, ctl } = failingClose(tmp());
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(100));
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				let removal: Promise<void> | undefined;
+				ctl.afterSetattr = () => {
+					removal = fs.remove?.("/a", false);
+				};
+				await fs.setattr?.("/a", { size: 600 });
+				await removal;
+				await expect600Held(fs);
+			} finally {
+				await closeQuietly(ctl.raw);
+			}
+		});
+
+		it("charges writes made after the last length read when the close cannot read one", async () => {
+			const { fs, ctl } = failingClose(tmp());
+			try {
+				const a = await fs.create?.("/a", 0o600);
+				await a?.write?.(0, new Uint8Array(100));
+				await fs.remove?.("/a", false);
+				await fs.statfs?.();
+				await a?.write?.(100, new Uint8Array(500));
+				ctl.unreadable = true;
+				expect(await codeOf(a?.close?.())).toBe("EIO");
+				await expect600Held(fs);
+			} finally {
+				await closeQuietly(ctl.raw);
 			}
 		});
 	});

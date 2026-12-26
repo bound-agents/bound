@@ -317,11 +317,13 @@ published. A local edit or deletion of one of those paths made before the interr
 noticed cannot be told apart from the apply's own work, so it gives way to the incoming layer.
 An edit made afterwards is kept as a normal local change.
 
-The interruption window is timed on the guest's own clock, so a difference between the guest's
-and the host's clocks, or the host clock stepping back, does not matter. If the guest's clock
-jumps forward by more than 2 seconds while the apply runs, a half-written file can look like a
-later local edit; if the daemon exits mid-apply, every path the apply covered takes the incoming
-copy until a later apply completes. If the layer is removed from the cluster while an apply is
+The interruption window is timed on the guest's own clocks, so neither a difference between the
+guest's and the host's clocks nor the guest's clock being set during the apply moves it. The
+exception is a guest clock set forward and back again before the apply ends: a half-written file
+stamped in between can then look like a later local edit. If the daemon exits mid-apply, or the
+guest can't be read once the apply has failed (for example because it was stopped), the window has
+no end: every path the apply covered takes the incoming copy, including edits made after the
+interruption, until a later apply completes. If the layer is removed from the cluster while an apply is
 pending, this host publishes nothing for those paths; the next command puts back this host's
 last applied copy of them and drops the pending apply.
 

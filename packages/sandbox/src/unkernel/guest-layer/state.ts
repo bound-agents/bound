@@ -73,14 +73,15 @@ export interface GuestLayerState {
 }
 
 /**
- * Paths an apply was writing or removing. Times are the GUEST's own clock
+ * Paths an apply was writing or removing. Times are the GUEST's own wall clock
  * (the clock that stamps the partial files), never the host's: `startedAt` is
- * the guest time read just before the script; `endedAt` is that time plus the
- * host's monotonic elapsed time of the apply plus 2 s. A host wall-clock step
- * never enters the window; a guest clock stepping FORWARD by more than 2 s
- * during the apply itself can still make a partial file look like a later
- * edit. `endedAt` null means the end is unknown (a crash, or no guest time):
- * every intent path then counts as partial until a clean apply.
+ * the guest time read just before the script; `endedAt` is 2 s past the later
+ * of (that time plus the guest's monotonic uptime elapsed) and the guest wall
+ * time read after the failure, so a clock stepped forward or back during the
+ * apply stays inside the window (a step forward that is undone before the apply
+ * ends does not). `endedAt` null means the end is unknown (a crash, or a guest
+ * that cannot be read): every intent path then counts as partial until a clean
+ * apply.
  */
 export interface ApplyIntent {
 	paths: string[];

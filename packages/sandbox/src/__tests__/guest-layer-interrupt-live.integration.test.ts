@@ -59,6 +59,87 @@ async function stop(vm: Vm) {
 	await vm.exited;
 }
 
+// The guest clock read behind the intent window, against a real guest that
+// stays up: the apply script runs, then reports failure.
+for (const distro of ["alpine", "debian"] as const) {
+	test(
+		`a failed ${distro} apply closes its window from the guest's clocks (#869)`,
+		{ skip: !live || !support.supported, timeout: 600_000 },
+		async () => {
+			const uk = (await import("unkernel/node")) as unknown as Uk;
+			const dir = mkdtempSync(join(tmpdir(), `guest-layer-clock-${distro}-`));
+			const kernel = loadUnkernelKernel();
+			const image = await uk.fetchDistro(distro);
+			const store = new GuestLayerStore(join(dir, "store"));
+			try {
+				const disk = join(dir, "a.kwdata");
+				await createUnkernelDataDiskFromTemplate(uk, kernel, disk);
+				const stagingHost = join(dir, "staging");
+				mkdirSync(stagingHost);
+				const vm = await uk.createKernel({
+					kernel,
+					distro: image,
+					disks: [{ kind: "file", path: disk }],
+					memoryMiB: 512,
+					cpus: 1,
+					jit: false,
+					worker: true,
+					mounts: { [GUEST_LAYER_STAGING_MOUNT]: uk.nodeFs(stagingHost) },
+					log: () => {},
+				});
+				await sh(vm, "mkdir -p /opt && echo data > /opt/file");
+				const c = await captureFromGuest({
+					runner: runnerFor(vm),
+					store,
+					paths: {
+						upper: `/data/distros/${distro}/upper`,
+						merged: "/",
+						staging: GUEST_LAYER_STAGING_MOUNT,
+						stagingHost,
+					},
+					volume: "v",
+				});
+				await sh(vm, "rm /opt/file");
+				const row: GuestLayerRow = {
+					v: 1,
+					generation: 1,
+					manifest: c.manifestHash,
+					origin: "peer",
+					files: c.files,
+					bytes: c.bytes,
+					arch: c.manifest.arch,
+					image: c.manifest.image,
+				};
+				const sync = new GuestLayerSync({
+					store,
+					stagingDir: stagingHost,
+					siteId: "local",
+					readRow: () => row,
+					publishRow: () => {},
+				});
+				const base = runnerFor(vm);
+				const failing: GuestRunner = async (argv) => {
+					const r = await base(argv);
+					if (!argv[2]?.includes("apply.tar")) return r;
+					return { exitCode: 1, stdout: "", stderr: "apply reported as failed" };
+				};
+				const warn = await sync.beforeCommand({ distro, dataDiskPath: disk, run: failing });
+				expect(warn).toContain("apply reported as failed");
+				const intent = readGuestLayerState(store, distro).applying;
+				expect(intent?.paths).toContain("opt/file");
+				// An unreadable clock leaves this null.
+				expect(Number.isFinite(intent?.endedAt)).toBe(true);
+				const guestNow = Number((await sh(vm, "date +%s")).trim());
+				expect(intent?.endedAt as number).toBeGreaterThan(intent?.startedAt as number);
+				expect(intent?.endedAt as number).toBeLessThan(guestNow + 5);
+				await stop(vm);
+			} finally {
+				cleanupTmpDirSync(dir);
+			}
+		},
+	);
+}
+
 for (const distro of ["alpine", "debian"] as const) {
 	test(
 		`a ${distro} apply killed mid-extract publishes nothing partial and completes later (#817)`,

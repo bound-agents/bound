@@ -14,8 +14,12 @@
  * A file the guest still holds open after its last name is gone (removed, or
  * renamed over) keeps its host bytes, so it is charged by its open handle's
  * length, and as one entry, until its last handle closes or the file system
- * closes with the VM. Growing operations are serialized, so two concurrent
- * writes cannot both pass a check one of them alone fits.
+ * closes with the VM. A file system that reports inode 0 gives no identity, so
+ * each open handle there with link count 0 is charged on its own. A handle
+ * stays charged until its close succeeds, and at most `maxOpenFiles` are open
+ * at once (EMFILE past that), bounding host descriptors. Operations that change
+ * or measure usage are serialized, so two concurrent writes cannot both pass a
+ * check one of them alone fits, and no length is read around a change.
  */
 
 import { type BigIntStats, lstatSync, readdirSync } from "node:fs";
@@ -52,9 +56,14 @@ export function guestLayerStagingQuota(limits?: Partial<GuestLayerLimits>): {
 	};
 }
 
+/** Open handles one mount allows by default; a capture or apply holds a few at a time. */
+const STAGING_MAX_OPEN_FILES = 64;
+
 export interface StagingQuota {
 	maxBytes: number;
 	maxEntries: number;
+	/** Default {@link STAGING_MAX_OPEN_FILES}. */
+	maxOpenFiles?: number;
 	/** Error the guest sees (default: a Node-style error with `code`). */
 	makeError?(code: string, message: string): Error;
 }
@@ -97,14 +106,40 @@ function measureNames(dir: string): Usage & { named: Set<string> } {
 /** An inode the guest holds open: its open handles (any one gives its length). */
 interface OpenInode {
 	files: Set<FsFile>;
+	/** No inode number: one handle per entry, charged only once its link count is 0. */
+	unknown: boolean;
+	/**
+	 * For when no handle can be read (after a failed close): the length last read,
+	 * raised before each operation that can grow the file, so never too low.
+	 */
+	length?: number;
 }
 
 export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota): Fs {
-	const fail = (what: string) =>
-		(quota.makeError ?? ((code, msg) => Object.assign(new Error(msg), { code })))(
-			"ENOSPC",
-			`ENOSPC: guest layer staging quota reached (${what})`,
+	const error = (code: string, message: string) =>
+		(quota.makeError ?? ((c, msg) => Object.assign(new Error(msg), { code: c })))(
+			code,
+			`${code}: ${message}`,
 		);
+	const fail = (what: string) => error("ENOSPC", `guest layer staging quota reached (${what})`);
+	const maxOpenFiles = quota.maxOpenFiles ?? STAGING_MAX_OPEN_FILES;
+	/** One token per handle open or being opened. */
+	const slots = new Set<symbol>();
+	let unknownCount = 0;
+	/** Takes a slot before the host opens anything; gives it back if the open fails. */
+	const opening = async (path: string, task: () => FsFile | Promise<FsFile>): Promise<FsFile> => {
+		if (slots.size >= maxOpenFiles) {
+			throw error("EMFILE", `guest layer staging has ${maxOpenFiles} files open`);
+		}
+		const slot = Symbol();
+		slots.add(slot);
+		try {
+			return await wrap(await task(), path, slot);
+		} catch (e) {
+			slots.delete(slot);
+			throw e;
+		}
+	};
 	let chain: Promise<unknown> = Promise.resolve();
 	const serial = <T>(task: () => Promise<T>): Promise<T> => {
 		const run = chain.then(task);
@@ -116,16 +151,31 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 		for (const file of o.files) {
 			try {
 				const a = await file.getattr?.();
-				if (a?.size !== undefined) return a.size;
+				if (a?.size !== undefined) {
+					o.length = a.size;
+					return a.size;
+				}
 			} catch {}
 		}
-		// No length from any handle: assume it holds what the quota allows.
-		return quota.maxBytes;
+		// No handle readable: the length last seen, else what the quota allows. An
+		// unknown inode cannot follow path truncates, so it is never trusted.
+		return (o.unknown ? undefined : o.length) ?? quota.maxBytes;
+	};
+	/** Runs an operation that may leave `o` up to `size` long, even if it fails. */
+	const growing = async <T>(
+		o: OpenInode | undefined,
+		size: number | undefined,
+		task: () => T | Promise<T>,
+	): Promise<T> => {
+		if (o?.length !== undefined && size !== undefined) o.length = Math.max(o.length, size);
+		return await task();
 	};
 	const measure = async (): Promise<Usage> => {
 		const u = measureNames(hostDir);
 		for (const [key, o] of open) {
-			if (u.named.has(key)) continue;
+			if (o.unknown) {
+				if (!(await unlinked(o))) continue;
+			} else if (u.named.has(key)) continue;
 			u.entries++;
 			u.bytes += await lengthOf(o);
 		}
@@ -139,32 +189,47 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 		const u = await measure();
 		if (u.entries + 1 > quota.maxEntries) throw fail(`${quota.maxEntries} entries`);
 	};
-	/** Registers an open handle by inode; the returned function releases it once. */
-	const hold = async (file: FsFile, path: string): Promise<() => void> => {
-		let key: string | null = null;
+	/** Whether an unknown inode's handle has no name left (unreadable counts as none). */
+	const unlinked = async (o: OpenInode): Promise<boolean> => {
+		for (const file of o.files) {
+			try {
+				const a = await file.getattr?.();
+				if (a?.nlink !== undefined) return a.nlink === 0;
+			} catch {}
+		}
+		return true;
+	};
+	/** Registers an open handle by inode; `release` drops it once. */
+	const hold = async (
+		file: FsFile,
+		path: string,
+	): Promise<{ entry: OpenInode; release: () => void }> => {
+		let id: { dev: unknown; ino: number | bigint } | null = null;
 		try {
 			const a = await file.getattr?.();
-			if (a?.ino !== undefined) key = keyOf(a.dev, a.ino);
+			if (a?.ino !== undefined) id = { dev: a.dev, ino: a.ino };
 		} catch {}
-		if (key === null) {
+		if (id === null) {
 			try {
-				const st = lstatSync(join(hostDir, path), { bigint: true });
-				key = keyOf(st.dev, st.ino);
-			} catch {
-				key = `unknown:${path}:${Math.random()}`;
-			}
+				id = lstatSync(join(hostDir, path), { bigint: true });
+			} catch {}
 		}
+		// Inode 0 means the file system has none to give.
+		const unknown = id === null || Number(id.ino) === 0;
+		const key = id === null || unknown ? `unknown:${unknownCount++}` : keyOf(id.dev, id.ino);
 		let o = open.get(key);
 		if (!o) {
-			o = { files: new Set() };
+			o = { files: new Set(), unknown };
 			open.set(key, o);
 		}
 		o.files.add(file);
 		const entry = o;
-		const k = key;
-		return () => {
-			entry.files.delete(file);
-			if (entry.files.size === 0 && open.get(k) === entry) open.delete(k);
+		return {
+			entry,
+			release: () => {
+				entry.files.delete(file);
+				if (entry.files.size === 0 && open.get(key) === entry) open.delete(key);
+			},
 		};
 	};
 	const sizeOf = async (file: FsFile, fallback: () => number): Promise<number> => {
@@ -184,8 +249,8 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 	const growTo = async (current: number, size: number | undefined) => {
 		if (size !== undefined && size > current) await charge(size - current);
 	};
-	const wrap = async (file: FsFile, path: string): Promise<FsFile> => {
-		const release = await hold(file, path);
+	const wrap = async (file: FsFile, path: string, slot: symbol): Promise<FsFile> => {
+		const { entry, release } = await hold(file, path);
 		const w: FsFile = { ...file, read: (o, l) => file.read(o, l) };
 		if (file.write) {
 			const write = file.write.bind(file);
@@ -193,7 +258,7 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 				serial(async () => {
 					const cur = await sizeOf(file, () => hostSize(path));
 					await growTo(cur, offset + data.length);
-					return write(offset, data);
+					return growing(entry, offset + data.length, () => write(offset, data));
 				});
 		}
 		if (file.setattr) {
@@ -201,30 +266,37 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 			w.setattr = (attr: FsSetAttr) =>
 				serial(async () => {
 					await growTo(await sizeOf(file, () => hostSize(path)), attr.size);
-					return setattr(attr);
+					return growing(entry, attr.size, () => setattr(attr));
 				});
 		}
 		if (file.getattr) w.getattr = file.getattr.bind(file);
 		if (file.fsync) w.fsync = file.fsync.bind(file);
 		const close = file.close?.bind(file);
-		w.close = async () => {
-			release();
-			await close?.();
-		};
+		w.close = () =>
+			serial(async () => {
+				// A failed close can leave the host file open: keep it charged, at the
+				// length read now (the handle may not be readable afterwards).
+				await lengthOf(entry);
+				await close?.();
+				release();
+				slots.delete(slot);
+			});
 		return w;
 	};
 	const fs: Fs = {
 		getattr: (p) => inner.getattr(p),
 		readdir: (p) => inner.readdir(p),
-		open: async (p, flags) => wrap(await inner.open(p, flags), p),
+		open: (p, flags) => serial(() => opening(p, () => inner.open(p, flags))),
 	};
 	if (inner.create) {
 		const create = inner.create.bind(inner);
 		fs.create = (p, mode) =>
-			serial(async () => {
-				await newName();
-				return wrap(await create(p, mode), p);
-			});
+			serial(() =>
+				opening(p, async () => {
+					await newName();
+					return create(p, mode);
+				}),
+			);
 	}
 	if (inner.mkdir) {
 		const mkdir = inner.mkdir.bind(inner);
@@ -258,19 +330,34 @@ export function stagingQuotaFs(inner: Fs, hostDir: string, quota: StagingQuota):
 		fs.setattr = (p, attr) =>
 			serial(async () => {
 				await growTo(hostSize(p), attr.size);
-				return setattr(p, attr);
+				// A held inode may have no readable handle left to learn the length from.
+				let held: OpenInode | undefined;
+				try {
+					const st = lstatSync(join(hostDir, p), { bigint: true });
+					held = open.get(keyOf(st.dev, st.ino));
+				} catch {}
+				const result = await growing(held, attr.size, () => setattr(p, attr));
+				if (held && attr.size !== undefined) held.length = attr.size;
+				return result;
 			});
 	}
 	if (inner.readlink) fs.readlink = inner.readlink.bind(inner);
-	if (inner.remove) fs.remove = inner.remove.bind(inner);
-	if (inner.rename) fs.rename = inner.rename.bind(inner);
+	if (inner.remove) {
+		const remove = inner.remove.bind(inner);
+		fs.remove = (p, isDir) => serial(async () => remove(p, isDir));
+	}
+	if (inner.rename) {
+		const rename = inner.rename.bind(inner);
+		fs.rename = (from, to) => serial(async () => rename(from, to));
+	}
 	// The last mount is gone (unmounted, or the VM exited): its handles with it.
 	fs.close = async () => {
 		open.clear();
+		slots.clear();
 		await inner.close?.();
 	};
 	fs.statfs = async () => {
-		const u = await measure();
+		const u = await serial(measure);
 		const blocks = Math.floor(quota.maxBytes / 4096);
 		const used = Math.ceil(u.bytes / 4096);
 		const free = Math.max(0, blocks - used);
