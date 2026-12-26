@@ -277,6 +277,36 @@ describe("guest layer host state", () => {
 		).toThrow("not in the store");
 	});
 
+	it("publishes an uninstall after a disk reset unless every distro's state file is removed (#901)", () => {
+		const s = store();
+		const rows = new Map(
+			["alpine", "debian"].map((distro) => {
+				const manifest = stored(s, { ...layer([file(s, "usr/bin/tool", distro)]), distro });
+				writeGuestLayerState(s, {
+					...emptyGuestLayerState(distro),
+					base: manifest,
+					baseGeneration: 3,
+				});
+				return [distro, { manifest, generation: 3 }] as const;
+			}),
+		);
+		// The new disk has an empty upper layer for every distro.
+		const afterReset = (distro: string) =>
+			planPublish({
+				store: s,
+				state: readGuestLayerState(s, distro),
+				local: { ...layer([]), distro },
+				row: rows.get(distro) ?? null,
+			});
+
+		rmSync(join(s.root, "state-alpine.json"));
+		expect(afterReset("alpine").manifest).toBeNull();
+		expect(afterReset("debian")).toMatchObject({ generation: 4, manifest: { entries: [] } });
+
+		rmSync(join(s.root, "state-debian.json"));
+		expect(afterReset("debian").manifest).toBeNull();
+	});
+
 	it("collects only objects no recorded manifest or transfer needs", () => {
 		const s = store();
 		const live = layer([file(s, "usr/bin/live", "live")]);

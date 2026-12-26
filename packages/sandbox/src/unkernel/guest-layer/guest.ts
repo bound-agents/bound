@@ -44,8 +44,14 @@ import {
 	normalizeManifest,
 	planApply,
 	serializeManifest,
+	wronglyPrunedDirs,
 } from "./manifest";
-import { GuestLayerIntegrityError, type GuestLayerStore } from "./store";
+import { readGuestLayerState } from "./state";
+import {
+	GUEST_LAYER_MANIFEST_MAX_BYTES,
+	GuestLayerIntegrityError,
+	type GuestLayerStore,
+} from "./store";
 import { openRegularFileNoFollow, readTar, TarWriter } from "./tar";
 import {
 	type CaptureResult,
@@ -92,7 +98,8 @@ const STAT_FORMAT = "%f %u %g %Y %s %t %T %n";
  * Lists the upper layer and probes the guest. `$1` upper, `$2` staging,
  * `$3` merged root. Writes `probe` (distro, image, arch), `list` (one
  * `stat` line per path) and `opaque` (upper directories whose merged listing
- * is a subset of their upper listing).
+ * is a subset of their upper listing). That check covers direct children only;
+ * {@link normalizeManifest} clears it above a directory that fails it.
  */
 export const GUEST_LIST_SCRIPT = `set -eu
 U=$1 S=$2 M=\${3%/}
@@ -180,9 +187,11 @@ const HOLDS_PREFIX_CASE = [
  * paths in `remove` (skipping one whose parent on the target is a link or not
  * a directory, so a removal never follows a link), extracts `apply.tar`, then
  * removes every child of a directory in `opaque` that `keep` does not list.
- * The prune never deletes an excluded path, and descends into (never removes)
- * a directory that holds one, so an opaque `/root` or `/etc` keeps the
- * target's secrets and volatile files while dropping its other files.
+ * A directory `keep` lists is never entered from its parent: it is pruned only
+ * when it is in `opaque` itself (#901). The prune never deletes an excluded
+ * path, and descends into (never removes) an unlisted directory that holds one,
+ * so an opaque `/root` or `/etc` keeps the target's secrets and volatile files
+ * while dropping its other files.
  * Lists hold `./`-prefixed paths relative to the root. The archive names no
  * owners, so ids restore numerically on either tar.
  */
@@ -210,12 +219,8 @@ prune() (
 		[ -e "$n" ] || [ -L "$n" ] || continue
 		r=$2/\${n##*/}
 		if excluded "\${r#./}"; then continue; fi
-		if grep -Fxq -e "$r" -- "$S/keep" || holds "\${r#./}"; then
-			if [ -d "$n" ] && ! [ -L "$n" ]; then prune "$n" "$r";
-			elif ! grep -Fxq -e "$r" -- "$S/keep"; then rm -f -- "$n"; fi
-		else
-			rm -rf -- "$n"
-		fi
+		if grep -Fxq -e "$r" -- "$S/keep"; then continue; fi
+		if holds "\${r#./}" && [ -d "$n" ] && ! [ -L "$n" ]; then prune "$n" "$r"; else rm -rf -- "$n"; fi
 	done
 )
 while IFS= read -r d; do
@@ -405,6 +410,47 @@ export interface GuestCaptureResult extends CaptureResult {
 	requested: number;
 }
 
+function isWhiteout(meta: ListedPath): boolean {
+	return (meta.mode & S_IFMT) === S_IFCHR && meta.rdev[0] === 0 && meta.rdev[1] === 0;
+}
+
+/**
+ * Refuse to capture a guest whose image files an apply by v0.0.342 to v0.0.346
+ * removed (#901): its deletions are not the user's and must not be published.
+ * The sign is a directory such an apply emptied (see {@link wronglyPrunedDirs},
+ * over every manifest this host's state names) that shows no image file any
+ * more and holds deletions the manifest does not. Deleting every image file of
+ * such a directory by hand looks the same and is refused too.
+ */
+function refuseDamagedGuest(
+	store: GuestLayerStore,
+	distro: string,
+	listed: ReadonlyMap<string, ListedPath>,
+	opaque: ReadonlySet<string>,
+): void {
+	const deleted = new Map<string, string[]>();
+	for (const [path, meta] of listed) {
+		if (!isWhiteout(meta)) continue;
+		const dir = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+		const inDir = deleted.get(dir);
+		if (inDir) inDir.push(path);
+		else deleted.set(dir, [path]);
+	}
+	if (deleted.size === 0) return;
+	const state = readGuestLayerState(store, distro);
+	for (const hash of new Set([state.base, state.published, ...state.pending])) {
+		if (!hash || !store.has(hash) || store.size(hash) > GUEST_LAYER_MANIFEST_MAX_BYTES) continue;
+		const { dirs, paths } = wronglyPrunedDirs(store.readText(hash));
+		for (const dir of dirs) {
+			const gone = (deleted.get(dir) ?? []).filter((p) => !paths.has(p));
+			if (!opaque.has(dir) || gone.length === 0) continue;
+			throw new Error(
+				`an earlier version of Bound deleted image files from this guest while applying a replicated layer (every image file in /${dir}, such as /${gone[0]}). Reset the guest: see "Repair a guest that lost image files" in the multi-host guide`,
+			);
+		}
+	}
+}
+
 /** Capture the guest's upper layer into the store and return its manifest. */
 export async function captureFromGuest(options: GuestCaptureOptions): Promise<GuestCaptureResult> {
 	const { runner, store, paths, volume } = options;
@@ -422,7 +468,7 @@ export async function captureFromGuest(options: GuestCaptureOptions): Promise<Gu
 			.map((s) => s.trim());
 		if (!/^[a-z0-9]+$/.test(distro)) {
 			throw new GuestLayerMismatchError(
-				`guest reports no valid distro (${JSON.stringify(distro)})`,
+				`guest reports no valid distro (${JSON.stringify(distro)}) in /usr/lib/kw-distro; if that file is gone, see "Repair a guest that lost image files" in the multi-host guide`,
 			);
 		}
 		checkStagingRun(run);
@@ -433,6 +479,7 @@ export async function captureFromGuest(options: GuestCaptureOptions): Promise<Gu
 				.filter((l) => l.startsWith("./"))
 				.map((l) => l.slice(2)),
 		);
+		refuseDamagedGuest(store, distro, listed, opaque);
 		const previous = new Map((options.previous?.entries ?? []).map((e) => [e.path, e]));
 
 		const entries: LayerEntry[] = [];
@@ -447,7 +494,7 @@ export async function captureFromGuest(options: GuestCaptureOptions): Promise<Gu
 			}
 			if (isExcludedLayerPath(path)) continue;
 			const kind = meta.mode & S_IFMT;
-			if (kind === S_IFCHR && meta.rdev[0] === 0 && meta.rdev[1] === 0) {
+			if (isWhiteout(meta)) {
 				// Overlayfs whiteout: the guest deleted the image's copy.
 				entries.push({ path, type: "whiteout" });
 				continue;

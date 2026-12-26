@@ -34,7 +34,11 @@ interface LayerDirEntry extends EntryBase {
 	uid: number;
 	gid: number;
 	mtime: number;
-	/** The directory hides the image's copy: children not in the layer are removed. */
+	/**
+	 * Everything the guest shows beneath this directory is in the layer: on apply,
+	 * children the layer lacks are removed. Never set above a listed directory
+	 * that lacks it (see {@link normalizeManifest}).
+	 */
 	opaque?: boolean;
 }
 
@@ -240,11 +244,46 @@ export function serializeManifest(manifest: LayerManifest): string {
 	});
 }
 
-/** A manifest with entries sorted and duplicate paths dropped (last wins). */
+/**
+ * A manifest with entries sorted, duplicate paths dropped (last wins), and
+ * `opaque` cleared on every directory above a listed one that is not opaque:
+ * that descendant still shows image files, so the ancestor does not hide the
+ * image. v0.0.342 to v0.0.346 checked direct children only and published such
+ * flags, and their apply removes the descendant's image files (#901). A
+ * directory really deleted and recreated has only opaque directories beneath it.
+ */
 export function normalizeManifest(manifest: LayerManifest): LayerManifest {
 	const byKey = new Map<string, LayerEntry>();
 	for (const e of manifest.entries) byKey.set(e.path, e);
+	for (const e of [...byKey.values()]) {
+		if (e.type !== "dir" || e.opaque) continue;
+		for (const path of ancestorsOf(e.path)) {
+			const parent = byKey.get(path);
+			if (parent?.type !== "dir" || !parent.opaque) continue;
+			const { opaque: _, ...rest } = parent;
+			byKey.set(path, rest);
+		}
+	}
 	return { ...manifest, entries: [...byKey.values()].sort(byPath) };
+}
+
+/**
+ * Directories of a stored manifest, as written, that an apply by v0.0.342 to
+ * v0.0.346 emptied of image files: not opaque, beneath one flagged opaque. Maps
+ * each to the layer's paths, so later deletions can be told apart.
+ */
+export function wronglyPrunedDirs(text: string): { dirs: string[]; paths: Set<string> } {
+	const raw = JSON.parse(text) as { entries?: { path: string; type: string; opaque?: boolean }[] };
+	const entries = Array.isArray(raw?.entries) ? raw.entries : [];
+	const opaque = new Set(entries.filter((e) => e.type === "dir" && e.opaque).map((e) => e.path));
+	return {
+		dirs: entries
+			.filter(
+				(e) => e.type === "dir" && !e.opaque && ancestorsOf(e.path).some((p) => opaque.has(p)),
+			)
+			.map((e) => e.path),
+		paths: new Set(entries.map((e) => e.path)),
+	};
 }
 
 function isInt(value: unknown, min = 0): value is number {

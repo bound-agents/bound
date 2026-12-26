@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,10 @@ import {
 	type GuestLayerPaths,
 	type GuestRunner,
 } from "../unkernel/guest-layer/guest";
+import { sameLayer, serializeManifest } from "../unkernel/guest-layer/manifest";
+import { emptyGuestLayerState, writeGuestLayerState } from "../unkernel/guest-layer/state";
 import { GuestLayerStore } from "../unkernel/guest-layer/store";
+import { type GuestLayerRow, GuestLayerSync } from "../unkernel/guest-layer/sync";
 
 // #817 guest root layer, in real guests: install with the package manager and
 // by copying files, delete an image file, replace an image directory, capture
@@ -98,41 +101,175 @@ async function stop(vm: Vm) {
 	await vm.stop();
 	await vm.exited;
 }
+
+async function openLive(distro: string) {
+	const uk = (await import("unkernel/node")) as unknown as Uk;
+	const dir = mkdtempSync(join(tmpdir(), `guest-layer-live-${distro}-`));
+	const kernel = loadUnkernelKernel();
+	const image = await uk.fetchDistro(distro);
+	const store = new GuestLayerStore(join(dir, "store"));
+	const boot = async (name: string, net: boolean) => {
+		const disk = join(dir, `${name}.kwdata`);
+		await createUnkernelDataDiskFromTemplate(uk, kernel, disk);
+		const stagingHost = join(dir, `staging-${name}`);
+		mkdirSync(stagingHost);
+		const vm = await uk.createKernel({
+			kernel,
+			distro: image,
+			disks: [{ kind: "file", path: disk }],
+			memoryMiB: 512,
+			cpus: 1,
+			jit: false,
+			worker: true,
+			...(net ? { net: { kind: "net", backend: { kind: "direct" } } } : {}),
+			mounts: { [STAGING]: uk.nodeFs(stagingHost) },
+			log: () => {},
+		});
+		const paths: GuestLayerPaths = {
+			upper: `/data/distros/${distro}/upper`,
+			merged: "/",
+			staging: STAGING,
+			stagingHost,
+		};
+		return { vm, paths };
+	};
+	return { dir, store, boot };
+}
+
+// Every image file and link, listed before the guest changes; read back with
+// shell builtins only, since a broken apply removes tools such as find.
+const LIST_IMAGE = `find / -xdev \\( -path /data -o -path /home -o -path /proc -o -path /run -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache \\) -prune -o \\( -type f -o -type l \\) -print > /tmp/image-files; grep -c . /tmp/image-files`;
+const MISSING_IMAGE = `while IFS= read -r f; do [ -e "$f" ] || [ -L "$f" ] || echo "$f"; done < /tmp/image-files`;
+
+test(
+	"nodejs installed on one alpine guest runs on a fresh one without deleting image files (#901)",
+	{ skip: !live || !support.supported, timeout: 1_200_000 },
+	async () => {
+		const { dir, store, boot } = await openLive("alpine");
+		try {
+			const a = await boot("a", true);
+			await sh(a.vm, LIST_IMAGE);
+			await sh(a.vm, "apk add --no-cache nodejs");
+			const goneOnA = await sh(a.vm, MISSING_IMAGE);
+			const captured = await captureFromGuest({
+				runner: runnerFor(a.vm),
+				store,
+				paths: a.paths,
+				volume: "guest root layer of alpine",
+			});
+			await stop(a.vm);
+
+			const b = await boot("b", false);
+			const total = Number(await sh(b.vm, LIST_IMAGE));
+			expect(total).toBeGreaterThan(50);
+			await applyToGuest({
+				runner: runnerFor(b.vm),
+				store,
+				paths: b.paths,
+				manifest: captured.manifest,
+				expect: { distro: "alpine", arch: "aarch64" },
+			});
+			const goneOnB = await sh(b.vm, MISSING_IMAGE);
+			const flagged = captured.manifest.entries.flatMap((e) =>
+				e.type === "dir" ? [`${e.path}${e.opaque ? " opaque" : ""}`] : [],
+			);
+			console.info(`image files ${total}; layer directories: ${flagged.join(", ")}`);
+			expect(goneOnB).toBe(goneOnA);
+			expect(await sh(b.vm, "node -p '6*7'")).toBe("42\n");
+			// The receiver can capture again and publishes no deletion of its own.
+			const again = await captureFromGuest({
+				runner: runnerFor(b.vm),
+				store,
+				paths: b.paths,
+				volume: "guest root layer of alpine",
+				previous: captured.manifest,
+			});
+			await stop(b.vm);
+			expect(sameLayer(again.manifest, captured.manifest)).toBe(true);
+
+			// The same layer as v0.0.342 to v0.0.346 published it: usr flagged opaque.
+			const old = {
+				...captured.manifest,
+				entries: captured.manifest.entries.map((e) =>
+					e.type === "dir" && e.path === "usr" ? { ...e, opaque: true } : e,
+				),
+			};
+			const oldHash = store.putBytes(serializeManifest(old));
+			const c = await boot("c", false);
+			await sh(c.vm, LIST_IMAGE);
+			await applyToGuest({
+				runner: runnerFor(c.vm),
+				store,
+				paths: c.paths,
+				manifest: old,
+				expect: { distro: "alpine", arch: "aarch64" },
+			});
+			expect(await sh(c.vm, MISSING_IMAGE)).toBe(goneOnA);
+
+			// What an old apply left of usr/sbin: real whiteouts, and nothing publishable.
+			writeGuestLayerState(store, {
+				...emptyGuestLayerState("alpine"),
+				base: oldHash,
+				baseGeneration: 1,
+			});
+			const captureC = () =>
+				captureFromGuest({ runner: runnerFor(c.vm), store, paths: c.paths, volume: "v" });
+			expect(sameLayer((await captureC()).manifest, captured.manifest)).toBe(true);
+			await sh(
+				c.vm,
+				`cd /usr/sbin; for f in * .[!.]*; do [ -e "${c.paths.upper}/usr/sbin/$f" ] || rm -rf -- "$f"; done`,
+			);
+			await expect(captureC()).rejects.toThrow("every image file in /usr/sbin");
+			await stop(c.vm);
+
+			// The documented repair: a new disk and no state file. The layer comes back,
+			// and the reset guest publishes nothing.
+			rmSync(join(store.root, "state-alpine.json"));
+			const d = await boot("d", false);
+			await sh(d.vm, LIST_IMAGE);
+			const published: GuestLayerRow[] = [];
+			const sync = new GuestLayerSync({
+				store,
+				stagingDir: d.paths.stagingHost,
+				siteId: "local",
+				readRow: () => ({
+					v: 1,
+					generation: 1,
+					manifest: oldHash,
+					origin: "peer",
+					files: captured.files,
+					bytes: captured.bytes,
+					arch: old.arch,
+					image: old.image,
+				}),
+				publishRow: (_distro, row) => {
+					published.push(row);
+				},
+			});
+			const vm = {
+				distro: "alpine",
+				dataDiskPath: join(dir, "d.kwdata"),
+				run: runnerFor(d.vm),
+			};
+			expect(await sync.beforeCommand(vm)).toBeNull();
+			expect(await sh(d.vm, MISSING_IMAGE)).toBe(goneOnA);
+			expect(await sh(d.vm, "node -p '6*7'")).toBe("42\n");
+			await sync.onStop(vm);
+			expect(await sync.beforeCommand(vm)).toBeNull();
+			expect(published).toEqual([]);
+			await stop(d.vm);
+		} finally {
+			cleanupTmpDirSync(dir);
+		}
+	},
+);
+
 for (const distro of ["alpine", "debian"] as const) {
 	test(
 		`a ${distro} guest layer captured on one disk runs from another, offline (#817)`,
 		{ skip: !live || !support.supported, timeout: 1_200_000 },
 		async () => {
-			const uk = (await import("unkernel/node")) as unknown as Uk;
-			const dir = mkdtempSync(join(tmpdir(), `guest-layer-live-${distro}-`));
-			const kernel = loadUnkernelKernel();
-			const image = await uk.fetchDistro(distro);
-			const store = new GuestLayerStore(join(dir, "store"));
-			const boot = async (name: string, net: boolean) => {
-				const disk = join(dir, `${name}.kwdata`);
-				await createUnkernelDataDiskFromTemplate(uk, kernel, disk);
-				const stagingHost = join(dir, `staging-${name}`);
-				mkdirSync(stagingHost);
-				const vm = await uk.createKernel({
-					kernel,
-					distro: image,
-					disks: [{ kind: "file", path: disk }],
-					memoryMiB: 512,
-					cpus: 1,
-					jit: false,
-					worker: true,
-					...(net ? { net: { kind: "net", backend: { kind: "direct" } } } : {}),
-					mounts: { [STAGING]: uk.nodeFs(stagingHost) },
-					log: () => {},
-				});
-				const paths: GuestLayerPaths = {
-					upper: `/data/distros/${distro}/upper`,
-					merged: "/",
-					staging: STAGING,
-					stagingHost,
-				};
-				return { vm, paths };
-			};
+			const { dir, store, boot } = await openLive(distro);
 			try {
 				const a = await boot("a", true);
 				await sh(a.vm, INSTALL[distro] as string);
@@ -161,8 +298,11 @@ for (const distro of ["alpine", "debian"] as const) {
 					target: "../../../opt/tool/hi",
 				});
 				expect(byPath.get("usr/bin/jq")?.type).toBe("file");
+				const dirs = captured.manifest.entries.flatMap((e) =>
+					e.type === "dir" ? [`${e.path}${e.opaque ? " opaque" : ""}`] : [],
+				);
 				console.info(
-					`${distro}: ${captured.files} files, ${captured.bytes} bytes, ${captured.manifest.entries.length} entries, skipped ${captured.skipped.length}`,
+					`${distro}: ${captured.files} files, ${captured.bytes} bytes, ${captured.manifest.entries.length} entries, skipped ${captured.skipped.length}; directories: ${dirs.join(", ")}`,
 				);
 
 				const b = await boot("b", false);

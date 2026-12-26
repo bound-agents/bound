@@ -346,6 +346,55 @@ publish its guest's files again from the next stop. The unreadable record may ha
 apply that was cut short, so a file that apply left half written can then be published as if it
 were a local change; check the guest before creating the file.
 
+### Repair a guest that lost image files
+
+In v0.0.342 to v0.0.346, applying an install from another host could delete files that belong to
+this host's distro image, such as `/usr/bin/find` or `/usr/lib/libz.so.1`. Upgrade every host.
+An install captured by one of those versions stays shared after its publisher upgrades: upgraded
+hosts apply it safely, but a host still on v0.0.342 to v0.0.346 can be damaged by it. For the same
+reason, don't roll a host back to one of those versions. Upgrading prevents new damage but does
+not bring deleted files back.
+
+Signs of a damaged guest are basic commands that are missing in `bms_bash`, or one of these on
+stderr:
+
+- `an earlier version of Bound deleted image files from this guest`
+- `guest reports no valid distro`
+- `guest layer listing failed` with `find: not found` or `stat: not found`
+
+A host that prints one of these shares nothing until the guest is reset. The first message can also
+appear on a healthy guest, when every image file in one of the affected directories was deleted or
+replaced and at least one was deleted. Deleting them by hand does this, and so can a package
+upgrade. The guest still has to be reset before it shares installs again.
+
+The data disk holds the guest root of every distro this host has used, so a reset covers all of
+them. It discards everything that isn't in a shared install: local changes not shared yet, for
+every distro, and [paths that never replicate](#what-never-replicates) such as `/root/.ssh`.
+`/home/user` is not affected. To reset the guest on a damaged host:
+
+1. Stop Bound.
+2. Rename `<data_dir>/sandbox/bms-bash.kwdata`, for example to `bms-bash.kwdata.old`.
+3. Delete every `state-*.json` file in `<data_dir>/sandbox/guest-layer/`, including those of
+   distros not in use now. Leave the rest of that directory in place.
+4. Start Bound. The next `bms_bash` command starts from a clean image and applies the shared
+   install, once its files are downloaded.
+5. When the guest works, delete the renamed file.
+
+:::caution
+Do steps 2 and 3 together, while Bound is stopped.
+
+- If any state file is left in place, the empty guest of that distro looks like one where everything
+  was uninstalled, and that is shared with the other hosts. This can happen much later, when the
+  host next uses that distro.
+- If only the state files are deleted, Bound can no longer tell that the guest is damaged, and can
+  share the deletions.
+
+:::
+
+If files are still missing after a reset, the shared install itself contains the deletions. Remove
+it with [`boundctl guest-layer remove`](/bound/operations/cli/#boundctl-guest-layer), reset the
+guest on every host the same way, and install the packages again on one of them.
+
 ### Which guests take part
 
 Only the agent's `bms_bash` guest on a named distro (`alpine` or `debian`). Web terminals and

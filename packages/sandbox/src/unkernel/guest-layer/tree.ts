@@ -469,22 +469,19 @@ export function restoreLayerTree(options: RestoreOptions): RestoreResult {
 		result.written++;
 	}
 
-	// Opaque directories hide the image's whole subtree: drop what the layer lacks.
-	// Excluded paths are never the layer's to remove, and a directory that holds
-	// one is descended into, never removed (an opaque root/ keeps root/.ssh).
+	// Opaque directories hide the image's copy: drop what the layer lacks. A
+	// directory the layer lists is never entered from its parent; it is pruned only
+	// when it is opaque itself (#901). Excluded paths are never the layer's to
+	// remove, and an unlisted directory that holds one is descended into, never
+	// removed (an opaque root/ keeps root/.ssh).
 	const keep = new Set(manifest.entries.filter((e) => e.type !== "whiteout").map((e) => e.path));
 	const prune = (abs: string, rel: string) => {
 		for (const name of readdirSync(abs)) {
 			const childRel = `${rel}/${name}`;
 			const child = join(abs, name);
-			if (isExcludedLayerPath(childRel)) continue;
-			const isDir = lstatSync(child).isDirectory();
-			if (keep.has(childRel) || holdsExcludedPath(childRel)) {
-				if (isDir) prune(child, childRel);
-				else if (!keep.has(childRel)) {
-					removeAll(child);
-					result.removed++;
-				}
+			if (isExcludedLayerPath(childRel) || keep.has(childRel)) continue;
+			if (holdsExcludedPath(childRel) && lstatSync(child).isDirectory()) {
+				prune(child, childRel);
 			} else {
 				removeAll(child);
 				result.removed++;
