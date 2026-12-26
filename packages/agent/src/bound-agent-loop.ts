@@ -1220,10 +1220,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// producer emits at most one range-pointer over the confirmed-synced
 			// history prefix plus inline segments for the tail; a range-pointer is
 			// kilobytes regardless of token count, so the >2MB offload race is gone
-			// (R-UD14). A row is range-coverable only if its latest change_log HLC
-			// is <= the confirmed watermark for EVERY candidate target host — the
-			// conservative gate guarantees the consumer holds the row whichever host
-			// the relay stream lands on (R-UD6).
+			// (R-UD14). A row is range-coverable only if its current version, not
+			// just some logged one, is at or below the confirmed watermark of EVERY
+			// candidate target host, whichever one the relay stream lands on (R-UD6).
+			// See segmentConfirmedMessages for deletions and shared timestamps.
 			const log = (step: string, startedAt: number) =>
 				logSlowStep(this.ctx.logger, "RELAY_STREAM: slow enqueue step", step, startedAt, {
 					threadId: this.config.threadId,

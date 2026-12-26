@@ -7,6 +7,7 @@ import {
 	countAssistantMessages,
 	countBackgroundToolCallsByThread,
 	countLiveAssistantMessagesByThread,
+	countLiveMessageProjectionAt,
 	countLiveMessagesByThread,
 	countSummaryDeltaByThread,
 	countToolResultRows,
@@ -23,6 +24,8 @@ import {
 	findUnresolvedBackgroundPlaceholder,
 	getLatestChangeLogHlcForRows,
 	isThreadHistoryUnchanged,
+	listConfirmedMessageIds,
+	listDeletedMessagesThrough,
 	listLiveMainSenderUserMessageIdsByThread,
 	listLiveMainSenderUserMessagesByThread,
 	listLiveMessageDeltaByThreadSince,
@@ -166,6 +169,85 @@ describe("messages repository finders", () => {
 			expect((oldHlc as string) <= watermark).toBe(true);
 			expect((newerHlc as string) <= watermark).toBe(false);
 		});
+	});
+
+	describe("listConfirmedMessageIds (#911)", () => {
+		const mark = (id: string, modifiedAt: string | null) =>
+			db.run("INSERT OR REPLACE INTO snapshot_applied_rows VALUES ('messages', ?, ?)", [
+				id,
+				modifiedAt,
+			]);
+		const confirmed = (id: string) => listConfirmedMessageIds(db, [id], "~").has(id);
+
+		it("a supplied version counts only while the logged image matches it", () => {
+			seed(db, { id: "m1", metadata: '{"a":1}' });
+			expect(confirmed("m1")).toBe(true);
+			mark("m1", null);
+			expect(confirmed("m1")).toBe(true);
+			for (const change of ["content = 'x'", "deleted = 1", "metadata = NULL"]) {
+				db.run("SAVEPOINT edit");
+				db.run(`UPDATE messages SET ${change}`);
+				expect(confirmed("m1")).toBe(false);
+				db.run("ROLLBACK TO edit");
+			}
+		});
+
+		it("requires a log entry at or below the watermark", () => {
+			seed(db, { id: "m1" });
+			const hlc = getLatestChangeLogHlcForRows(db, ["m1"]).get("m1") as string;
+			expect([...listConfirmedMessageIds(db, ["m1", "ghost"], hlc)]).toEqual(["m1"]);
+			expect(listConfirmedMessageIds(db, ["m1"], "0").size).toBe(0);
+		});
+	});
+
+	describe("listDeletedMessagesThrough (#911)", () => {
+		it("lists only this thread's deleted rows up to the bound, from the indexes", () => {
+			const at = (n: number) => `2026-01-0${n}T00:00:00.000Z`;
+			seed(db, { id: "live", created_at: at(1) });
+			for (const [id, n] of [
+				["late", 4],
+				["second", 3],
+				["first", 2],
+			] as const) {
+				seed(db, { id, created_at: at(n), deleted: 1 });
+			}
+			seed(db, { id: "other", thread_id: OTHER_THREAD, created_at: at(2), deleted: 1 });
+			let statement = "";
+			const query = db.query.bind(db);
+			db.query = ((text: string) => {
+				statement = text;
+				return query(text);
+			}) as typeof db.query;
+			const rows = listDeletedMessagesThrough(db, THREAD, at(3));
+			db.query = query;
+			expect(rows).toEqual([
+				{ id: "first", created_at: at(2) },
+				{ id: "second", created_at: at(3) },
+			]);
+			const plan = (
+				db.query(`EXPLAIN QUERY PLAN ${statement}`).all(THREAD, at(3), THREAD, at(3)) as Array<{
+					detail: string;
+				}>
+			).map(({ detail }) => detail);
+			expect(plan).toContainEqual(
+				expect.stringContaining("USING COVERING INDEX idx_messages_thread (thread_id=?"),
+			);
+			expect(plan).toContainEqual(
+				expect.stringContaining("USING COVERING INDEX idx_messages_live_thread_created"),
+			);
+		});
+	});
+
+	it("countLiveMessageProjectionAt counts live non-Yard rows at one instant, up to the limit (#911)", () => {
+		const at = "2026-01-02T00:00:00.000Z";
+		seed(db, { id: "a", created_at: at });
+		seed(db, { id: "tool", created_at: at, role: "tool_result", tool_name: "call-1" });
+		seed(db, { id: "yard", created_at: at, role: "tool_result", tool_name: "yard-client-1" });
+		seed(db, { id: "gone", created_at: at, deleted: 1 });
+		seed(db, { id: "other", created_at: at, thread_id: OTHER_THREAD });
+		seed(db, { id: "later", created_at: "2026-01-03T00:00:00.000Z" });
+		expect(countLiveMessageProjectionAt(db, THREAD, at, 9)).toBe(2);
+		expect(countLiveMessageProjectionAt(db, THREAD, at, 1)).toBe(1);
 	});
 
 	describe("findLiveMessageByIdAndThread (deleted=0)", () => {

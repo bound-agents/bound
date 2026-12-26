@@ -21,6 +21,8 @@ for (const { rows, bytes } of [
 		db.run(`CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT,
 			model_id TEXT, tool_name TEXT, created_at TEXT, modified_at TEXT, host_origin TEXT, deleted INTEGER, metadata TEXT);
 			CREATE INDEX idx_messages_live_thread_created ON messages(thread_id, created_at) WHERE deleted = 0;
+			CREATE INDEX idx_messages_thread ON messages(thread_id, created_at);
+			CREATE TABLE snapshot_applied_rows (table_name TEXT, row_id TEXT, modified_at TEXT);
 			CREATE TABLE change_log (table_name TEXT, row_id TEXT, hlc TEXT);
 			CREATE INDEX idx_change_log_entity_hlc ON change_log(table_name, row_id, hlc);`);
 		const threadId = `bounded-${rows}`;
@@ -87,13 +89,14 @@ test("range stops at a compacted row and reproduces the tied, filtered prefix", 
 	using db = new Database(":memory:");
 	db.run(`CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, content TEXT,
 		model_id TEXT, tool_name TEXT, created_at TEXT, modified_at TEXT, host_origin TEXT, deleted INTEGER, metadata TEXT);
+		CREATE TABLE snapshot_applied_rows (table_name TEXT, row_id TEXT, modified_at TEXT);
 		CREATE TABLE change_log (table_name TEXT, row_id TEXT, hlc TEXT);
 		INSERT INTO messages VALUES
 			('z-first', 'mixed', 'assistant', 'first', 'a', NULL, 't', '', 'peer', 0, NULL),
 			('deleted', 'mixed', 'assistant', 'deleted', 'c', NULL, 't', '', 'peer', 1, NULL),
 			('yard', 'mixed', 'tool_result', 'bookkeeping', NULL, 'yard-client-id', 't', '', 'peer', 0, NULL),
 			('a-second', 'mixed', 'assistant', 'second', 'b', NULL, 't', '', 'peer', 0, NULL),
-			('compacted', 'mixed', 'assistant', 'a long original', 'b', NULL, 't', '', 'peer', 0, NULL);
+			('compacted', 'mixed', 'assistant', 'a long original', 'b', NULL, 'u', '', 'peer', 0, NULL);
 		INSERT INTO change_log SELECT 'messages', id, '1' FROM messages;`);
 	const producerMessages: LLMMessage[] = [
 		{ role: "assistant", content: "first", model_id: "a", host_origin: "peer" },

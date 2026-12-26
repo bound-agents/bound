@@ -29,9 +29,11 @@
 
 import type { Database } from "bun:sqlite";
 import {
+	countLiveMessageProjectionAt,
 	exceedsLiveMessageProjectionLimit,
 	findHostNameAndVersionById,
-	getLatestChangeLogHlcForRows,
+	listConfirmedMessageIds,
+	listDeletedMessagesThrough,
 	listLiveMessageProjectionPrefix,
 	listLiveMessageProjectionRange,
 	listUserMessageEnvelopeInputs,
@@ -156,21 +158,38 @@ function annotateRange(rows: Message[], nowMs: number, senderMetadata: boolean):
 	});
 }
 
-/** Production gate: look up HLCs only for the bounded range candidates. */
+/**
+ * Production gate: look up HLCs only for the bounded range candidates. A row is
+ * coverable only if its current version is confirmed, and only if it precedes
+ * every deletion that is not: the target still counts such a row as live, so a
+ * range across it would resolve to that row's text and drop another.
+ */
 export function segmentConfirmedMessages(
 	params: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
 	minConfirmedWatermark: string,
 ): ContextSegment[] {
 	if (minConfirmedWatermark === HLC_ZERO) return inlineMessages(wireMessages(params));
 	return segmentMessages(params, (rows) => {
-		const hlcs = getLatestChangeLogHlcForRows(
-			params.db,
+		const { db, threadId } = params;
+		const confirmed = listConfirmedMessageIds(
+			db,
 			rows.map((row) => row.id),
+			minConfirmedWatermark,
 		);
-		return (row) => {
-			const hlc = hlcs.get(row.id);
-			return hlc !== undefined && hlc <= minConfirmedWatermark;
-		};
+		const firstUnconfirmed = rows.findIndex((row) => !confirmed.has(row.id));
+		const last = rows.at(firstUnconfirmed === -1 ? -1 : firstUnconfirmed - 1);
+		if (firstUnconfirmed === 0 || !last) return () => false;
+
+		const deleted = listDeletedMessagesThrough(db, threadId, last.created_at);
+		const confirmedDeletes = listConfirmedMessageIds(
+			db,
+			deleted.map((row) => row.id),
+			minConfirmedWatermark,
+			{ prunedIsConfirmed: true },
+		);
+		// Rows sharing a timestamp can be ordered differently on the target.
+		const end = deleted.find((row) => !confirmedDeletes.has(row.id))?.created_at;
+		return (row) => confirmed.has(row.id) && (end === undefined || row.created_at < end);
 	});
 }
 
@@ -238,6 +257,16 @@ function segmentMessages(
 	const isRangeCoverable = makeGate(rows.slice(0, matchedRows));
 	let count = 0;
 	while (count < matchedRows && isRangeCoverable(rows[count])) count++;
+	if (count === 0) return inlineMessages(producerMessages);
+
+	// Hosts order rows sharing a timestamp by local insertion, so a range ending
+	// inside such a group can name different rows on the target. Ask the database:
+	// the next row may be compacted, and so absent from the candidates.
+	const anchor = rows[count - 1].created_at;
+	let groupStart = count;
+	while (groupStart > 0 && rows[groupStart - 1].created_at === anchor) groupStart--;
+	const covered = count - groupStart;
+	if (countLiveMessageProjectionAt(db, threadId, anchor, covered + 1) > covered) count = groupStart;
 	if (count === 0) return inlineMessages(producerMessages);
 
 	// The receiver only annotates the exact range. In particular, a model-switch

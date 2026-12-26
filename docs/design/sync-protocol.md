@@ -132,7 +132,7 @@ Per-peer checkpoints live in the local-only `sync_state` table (`peer_site_id` p
 
 Two read helpers govern safety-critical boundaries:
 
-- **`getConfirmedSyncWatermark(db, peerSiteId)`:** Returns `last_confirmed`, or `HLC_ZERO` if absent or at or beyond a pending recovery gap. Sole anchor authority for segmented delegation ([invariant #23](../invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows)): a delegation `range` segment may cover a message only when its latest `change_log` HLC is at or below the watermark across candidate targets (`HLC_ZERO` forces all segments inline).
+- **`getConfirmedSyncWatermark(db, peerSiteId)`:** Returns `last_confirmed`, or `HLC_ZERO` if absent or at or beyond a pending recovery gap. Sole anchor authority for segmented delegation ([invariant #23](../invariants.md#23-relay-history-is-one-range-pointer-over-confirmed-synced-rows)): a delegation `range` segment may cover a message only when its latest `change_log` HLC is at or below the watermark across candidate targets (`HLC_ZERO` forces all segments inline). That entry must also describe the stored row, not a version since replaced through `applySnapshotRows` or recovery.
 - **`getMinConfirmedHlc(db)`:** Takes the minimum safe outbound acknowledgement across tracked peers. A cursor at or beyond a pending gap, or an obligation without a cursor, contributes `HLC_ZERO`. A cursor strictly below its gap still counts.
 
 ---

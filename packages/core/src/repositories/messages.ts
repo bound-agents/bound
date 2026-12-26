@@ -1,7 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { type Message, type MessageRole, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import { type SqlBool, sql } from "kysely";
-import { chunkKeys, getAll, getOne, queryBuilder, withRows } from "../query-builder";
+import {
+	chunkKeys,
+	getAll,
+	getAllUncached,
+	getOne,
+	queryBuilder,
+	withRows,
+} from "../query-builder";
 
 /** What redaction leaves in `messages.content`. */
 export const REDACTED_CONTENT = "[redacted]";
@@ -106,6 +113,115 @@ export function getLatestChangeLogHlcForRows(
 		for (const r of rows) out.set(r.row_id, r.hlc);
 	}
 	return out;
+}
+
+/** Columns whose value decides what a range renders, or whether it counts the row. */
+const RANGE_IMAGE_COLUMNS = [
+	"thread_id",
+	"role",
+	"content",
+	"model_id",
+	"tool_name",
+	"created_at",
+	"modified_at",
+	"host_origin",
+	"metadata",
+] as const;
+
+/**
+ * The rows whose CURRENT version a peer at `watermark` has confirmed (R-UD6).
+ *
+ * The latest `change_log` HLC alone does not say this: recovery and row pulls
+ * replace a row from the hub without logging it, so the HLC still names the
+ * older version. Both leave a `snapshot_applied_rows` marker (never pruned)
+ * holding the version they wrote. While the marker matches the row, the row
+ * counts only if its latest logged image is the same one, as after a reseed of
+ * identical rows or a local edit that landed on the same timestamp.
+ *
+ * With `prunedIsConfirmed`, a row with neither a log entry nor a matching marker
+ * counts too: pruning drops an entry only once every tracked peer confirmed it.
+ */
+export function listConfirmedMessageIds(
+	db: Database,
+	rowIds: readonly string[],
+	watermark: string,
+	options?: { prunedIsConfirmed?: boolean },
+): Set<string> {
+	const hlcs = getLatestChangeLogHlcForRows(db, rowIds);
+	const confirmed = new Set(
+		rowIds.filter((id) => {
+			const hlc = hlcs.get(id);
+			return hlc === undefined ? options?.prunedIsConfirmed === true : hlc <= watermark;
+		}),
+	);
+	const supplied = chunkKeys([...confirmed]).flatMap((chunk) =>
+		getAllUncached(
+			db,
+			queryBuilder
+				.selectFrom("snapshot_applied_rows as s")
+				.innerJoin("messages as m", "m.id", "s.row_id")
+				.select("m.id")
+				.where("s.table_name", "=", "messages")
+				.where("s.row_id", "in", chunk)
+				.where(sql<SqlBool>`s.modified_at IS m.modified_at`),
+		),
+	);
+	if (supplied.length === 0) return confirmed;
+
+	const sameImage = sql<SqlBool>`${sql.join(
+		RANGE_IMAGE_COLUMNS.map(
+			(column) =>
+				sql`json_extract(c.row_data, ${sql.lit(`$.${column}`)}) IS ${sql.ref(`m.${column}`)}`,
+		),
+		sql` AND `,
+	)}`;
+	const logged = new Set(
+		chunkKeys(supplied.flatMap(({ id }) => hlcs.get(id) ?? [])).flatMap((chunk) =>
+			getAllUncached(
+				db,
+				queryBuilder
+					.selectFrom("change_log as c")
+					.innerJoin("messages as m", "m.id", "c.row_id")
+					.select("m.id")
+					.where("c.hlc", "in", chunk)
+					.where(sameImage)
+					.where(
+						sql<SqlBool>`coalesce(json_extract(c.row_data, '$.deleted'), 0) = coalesce(m.deleted, 0)`,
+					),
+			).map(({ id }) => id),
+		),
+	);
+	for (const { id } of supplied) if (!logged.has(id)) confirmed.delete(id);
+	return confirmed;
+}
+
+/**
+ * Deleted rows of a thread created at or before `createdAt`, oldest first.
+ *
+ * `deleted` and `created_at` are stored after `content`, so reading them from the
+ * table would walk overflow pages. Subtracting the live index from the full one
+ * is index-only; the table is read for the ids of deleted rows alone.
+ */
+export function listDeletedMessagesThrough(
+	db: Database,
+	threadId: string,
+	createdAt: string,
+): Array<{ id: string; created_at: string }> {
+	const rowId = sql<number>`rowid`;
+	const through = queryBuilder
+		.selectFrom("messages")
+		.select(["created_at", rowId.as("rid")])
+		.where("thread_id", "=", threadId)
+		.where("created_at", "<=", createdAt);
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom(through.except(through.where("deleted", "=", sql<number>`0`)).as("d"))
+			.innerJoin("messages as m", (join) => join.on(sql<SqlBool>`m.rowid = d.rid`))
+			.select(["m.id", "d.created_at"])
+			.orderBy("d.created_at", "asc"),
+		threadId,
+	);
 }
 
 /** The columns a user row's `<user-message>` envelope renders from, for rows that carry metadata. */
@@ -721,6 +837,44 @@ export function listLiveMessageProjectionPrefix(
 				.orderBy(rowId, "asc")
 				.$castTo<Message>(),
 		),
+	);
+}
+
+/**
+ * Live, non-Yard rows of a thread created exactly at `createdAt`, counted up to
+ * `limit`. Only a tool result needs a read past `content`, for its Yard marker.
+ */
+export function countLiveMessageProjectionAt(
+	db: Database,
+	threadId: string,
+	createdAt: string,
+	limit: number,
+): number {
+	const rowId = sql<number>`rowid`;
+	return withRows(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select([rowId.as("rid"), "role"])
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", sql<number>`0`)
+			.where("created_at", "=", createdAt),
+		(rows) => {
+			let count = 0;
+			for (const { rid, role } of rows) {
+				if (role === "tool_result") {
+					const row = getOne(
+						db,
+						queryBuilder.selectFrom("messages").select("tool_name").where(rowId, "=", rid),
+						threadId,
+					);
+					if (row?.tool_name?.startsWith(YARD_CLIENT_CALL_ID_PREFIX)) continue;
+				}
+				if (++count >= limit) break;
+			}
+			return count;
+		},
+		threadId,
 	);
 }
 
