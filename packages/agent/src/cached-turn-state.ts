@@ -1,6 +1,7 @@
 import type { LLMMessage, ToolDefinition } from "@bound/llm";
 import type { ContextReductionReport, ContextSection } from "@bound/shared";
 import { compareBytewise } from "@bound/shared";
+import type { AnnotationState } from "./annotation/annotate";
 
 export interface CachedTurnState {
 	/** The stored messages array from the previous turn */
@@ -21,6 +22,8 @@ export interface CachedTurnState {
 	 * cached-state fixtures.
 	 */
 	assemblyNowMs?: number;
+	/** Cold row-converter state, continued only by appended rows. */
+	annotationState?: AnnotationState;
 	/**
 	 * Session-frozen prompt bytes baked into `systemPrompt` (boundless
 	 * git-context + context-files). Any change, including appearing or being

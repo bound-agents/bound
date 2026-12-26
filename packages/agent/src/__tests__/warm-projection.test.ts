@@ -1,0 +1,209 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { applySchema } from "@bound/core";
+import type { Message } from "@bound/shared";
+import { toModelMessages } from "../../../llm/src/bridge/messages";
+import { convertDeltaMessages, deltaRequiresColdReassembly } from "../agent-loop-utils";
+import { annotateMessages, createAnnotationState } from "../annotation/annotate";
+import { buildOffloadMessage } from "../tool-result-offload";
+
+const nowMs = Date.parse("2026-12-31T23:59:59Z");
+function row(
+	id: string,
+	role: Message["role"],
+	content: string,
+	tool_name: string | null = null,
+): Message {
+	return {
+		id,
+		role,
+		content,
+		tool_name,
+		thread_id: "t",
+		model_id: "model-a",
+		host_origin: "h",
+		created_at: "2026-01-01T00:00:00Z",
+		modified_at: null,
+		deleted: 0,
+		metadata: null,
+		exit_code: null,
+	};
+}
+const call = row(
+	"call",
+	"tool_call",
+	JSON.stringify([{ type: "tool_use", id: "c", name: "read", input: {} }]),
+);
+
+test("B2 thinking is structured, not literal JSON", () => {
+	const rows = [
+		row(
+			"a",
+			"assistant",
+			JSON.stringify([
+				{ type: "thinking", thinking: "reason", signature: "sig" },
+				{ type: "text", text: "answer" },
+			]),
+		),
+	];
+	expect(JSON.stringify(convertDeltaMessages(rows, { nowMs }))).toBe(
+		JSON.stringify(annotateMessages({ messages: rows, nowMs })),
+	);
+});
+test("B2 user envelope uses the cached assembly year", () => {
+	const rows = [row("u", "user", "hello")];
+	expect(JSON.stringify(convertDeltaMessages(rows, { nowMs }))).toBe(
+		JSON.stringify(annotateMessages({ messages: rows, nowMs })),
+	);
+});
+test("B2 tool-result serialization has cold key order", () => {
+	const rows = [call, row("r", "tool_result", "ok", "c")];
+	expect(JSON.stringify(convertDeltaMessages(rows, { nowMs }))).toBe(
+		JSON.stringify(annotateMessages({ messages: rows, nowMs })),
+	);
+});
+test("B2 oversized warm results have an exact recovery route", () => {
+	const db = new Database(":memory:");
+	applySchema(db);
+	try {
+		const out = convertDeltaMessages([call, row("big", "tool_result", "x".repeat(50_001), "c")], {
+			db,
+			nowMs,
+		});
+		expect(String(out[1].content)).toContain("Tool result truncated");
+		expect(String(out[1].content)).toContain("WHERE id = 'big'");
+	} finally {
+		db.close();
+	}
+});
+test("B2 missing offloads become explicit unavailable results", () => {
+	const db = new Database(":memory:");
+	applySchema(db);
+	try {
+		const pointer = buildOffloadMessage("/home/user/.tool-results/missing.txt", 60_000, "read");
+		const out = convertDeltaMessages([call, row("r", "tool_result", pointer, "c")], { db, nowMs });
+		expect(String(out[1].content)).toContain("cannot be recovered");
+	} finally {
+		db.close();
+	}
+});
+test("B3 a late result forces cold even when the prefix has a synthetic result", () => {
+	const prefix = annotateMessages({
+		messages: [call, row("synthetic", "tool_result", "Tool execution completed", "c")],
+		nowMs,
+	});
+	expect(
+		deltaRequiresColdReassembly([row("late", "tool_result", "real result", "c")], prefix),
+	).toBe(true);
+});
+
+test("B2 annotation continues tool identity and the capped model-switch history", () => {
+	const state = createAnnotationState();
+	const prefixRows = [
+		row("a", "assistant", "a"),
+		{ ...row("b", "assistant", "b"), model_id: "model-b" },
+		{ ...row("c", "assistant", "c"), model_id: "model-c" },
+		{ ...row("d", "assistant", "d"), model_id: "model-d" },
+		call,
+	];
+	const prefix = annotateMessages({ messages: prefixRows, nowMs, state });
+	const snapshot = JSON.stringify(prefix);
+	const deltaRows = [row("r", "tool_result", "legacy result", null), row("e", "assistant", "e")];
+	const delta = convertDeltaMessages(deltaRows, { nowMs, state: structuredClone(state) });
+	expect(delta[0].tool_use_id).toBe("c");
+	expect(delta.some((m) => m.role === "developer")).toBe(false);
+	expect(JSON.stringify([...prefix, ...delta])).toBe(
+		JSON.stringify(annotateMessages({ messages: [...prefixRows, ...deltaRows], nowMs })),
+	);
+	expect(JSON.stringify(prefix)).toBe(snapshot);
+});
+
+test("warm reasoning follows the same signature and encrypted-origin replay policy as cold", () => {
+	const rows = [
+		row(
+			"reasoning",
+			"assistant",
+			JSON.stringify([
+				{ type: "thinking", thinking: "signed", signature: "signature-fixture" },
+				{ type: "thinking", thinking: "unsigned" },
+				{
+					type: "thinking",
+					thinking: "encrypted-a",
+					reasoning_encrypted_content: "blob-a",
+					reasoning_origin: "origin-a",
+				},
+				{
+					type: "thinking",
+					thinking: "encrypted-b",
+					reasoning_encrypted_content: "blob-b",
+					reasoning_origin: "origin-b",
+				},
+				{ type: "text", text: "visible" },
+			]),
+		),
+	];
+	const warm = convertDeltaMessages(rows, { nowMs });
+	const cold = annotateMessages({ messages: rows, nowMs });
+	const scenarios = [
+		{ reasoningProviderOptions: "anthropic" as const },
+		{ reasoningProviderOptions: "bedrock" as const },
+		{ reasoningProviderOptions: null },
+		{ reasoningProviderOptions: "openai" as const, reasoningOrigin: "origin-a" },
+		{ reasoningProviderOptions: "openai" as const, reasoningOrigin: "origin-b" },
+		{
+			reasoningProviderOptions: "openai" as const,
+			reasoningOrigin: "origin-a",
+			stripEncryptedReasoning: true,
+		},
+		{ reasoningProviderOptions: "anthropic" as const, stripThinking: true },
+	];
+	for (const options of scenarios) {
+		expect(JSON.stringify(toModelMessages(warm, options))).toBe(
+			JSON.stringify(toModelMessages(cold, options)),
+		);
+	}
+	const anthropic = JSON.stringify(toModelMessages(warm, scenarios[0]));
+	expect(anthropic).toContain("signature-fixture");
+	expect(anthropic).not.toContain("unsigned");
+	const openai = JSON.stringify(toModelMessages(warm, scenarios[3]));
+	expect(openai).toContain("blob-a");
+	expect(openai).not.toContain("blob-b");
+	expect(openai).not.toContain("signature-fixture");
+	const stripped = JSON.stringify(toModelMessages(warm, scenarios[5]));
+	expect(stripped).not.toContain("blob-a");
+	expect(stripped).toContain("visible");
+});
+
+test("reused call IDs stay warm over consecutive deltas, but a result before redeclaration is late", () => {
+	const state = createAnnotationState();
+	const rows = [call, row("initial-result", "tool_result", "initial", "c")];
+	const carried = annotateMessages({ messages: rows, nowMs, state });
+	for (let turn = 0; turn < 4; turn++) {
+		const delta = [
+			{ ...call, id: `call-${turn}` },
+			row(`result-${turn}`, "tool_result", `turn ${turn}`, "c"),
+		];
+		expect(deltaRequiresColdReassembly(delta, carried, state)).toBe(false);
+		carried.push(...convertDeltaMessages(delta, { nowMs, state }));
+	}
+	expect(
+		deltaRequiresColdReassembly([row("late", "tool_result", "late", "c"), call], carried, state),
+	).toBe(true);
+});
+
+test("a folded-away call still forces a rebuild for a late result inside a newer call window", () => {
+	const state = createAnnotationState();
+	annotateMessages({ messages: [call], nowMs, state });
+	const delta = [
+		row(
+			"new",
+			"tool_call",
+			JSON.stringify([{ type: "tool_use", id: "new", name: "read", input: {} }]),
+		),
+		row("late", "tool_result", "late", "c"),
+		row("new-result", "tool_result", "new", "new"),
+	];
+	expect(deltaRequiresColdReassembly(delta, [], state)).toBe(true);
+	const redeclared = [{ ...call, id: "redeclared" }, row("r", "tool_result", "current", "c")];
+	expect(deltaRequiresColdReassembly(redeclared, [], state)).toBe(false);
+});

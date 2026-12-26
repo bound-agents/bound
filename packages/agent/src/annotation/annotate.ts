@@ -5,7 +5,7 @@
 import type { ContentBlock, LLMMessage } from "@bound/llm";
 import type { Message } from "@bound/shared";
 import { countContentTokens, countContentTokensById } from "@bound/shared";
-import { formatInstant } from "../context-assembly";
+import { formatInstant } from "./format-instant";
 
 /** Hard cap on the number of injected `Model switched` developer messages. */
 export const MODEL_SWITCH_CAP = 3;
@@ -144,7 +144,27 @@ const LLM_COMPATIBLE_ROLES = new Set([
 	"tool_result",
 ]);
 
+export interface AnnotationState {
+	toolCallIdToToolUseId: Map<string, string>;
+	knownToolUseIds: Set<string>;
+	lastAssistantModel: string | null;
+	lastToolCallMsgId: string | null;
+	modelSwitchCount: number;
+}
+
+export function createAnnotationState(): AnnotationState {
+	return {
+		toolCallIdToToolUseId: new Map(),
+		knownToolUseIds: new Set(),
+		lastAssistantModel: null,
+		lastToolCallMsgId: null,
+		modelSwitchCount: 0,
+	};
+}
+
 export interface AnnotateMessagesParams {
+	/** Continuation state. Only delta annotation mutates a cloned cold state. */
+	state?: AnnotationState;
 	/** Post-Stage-3 sanitized messages. */
 	messages: ReadonlyArray<Message>;
 	/**
@@ -197,8 +217,8 @@ export function annotateMessagesWithTokens(
 
 	// Build a map from tool_call message ID to its first tool_use_id,
 	// plus a set of all known tool_use_ids for tool_result resolution.
-	const toolCallIdToToolUseId = new Map<string, string>();
-	const knownToolUseIds = new Set<string>();
+	const state = params.state ?? createAnnotationState();
+	const { toolCallIdToToolUseId, knownToolUseIds } = state;
 	for (const m of messages) {
 		if (m.role !== "tool_call") continue;
 		try {
@@ -217,9 +237,7 @@ export function annotateMessagesWithTokens(
 	}
 
 	const annotated: LLMMessage[] = [];
-	let lastAssistantModel: string | null = null;
-	let lastToolCallMsgId: string | null = null;
-	let modelSwitchCount = 0;
+	let { lastAssistantModel, lastToolCallMsgId, modelSwitchCount } = state;
 
 	for (const m of messages) {
 		// Skip non-LLM roles defense-in-depth — Stage 2.5 should have
@@ -334,5 +352,6 @@ export function annotateMessagesWithTokens(
 		sourceIds.push(m.id);
 	}
 
+	Object.assign(state, { lastAssistantModel, lastToolCallMsgId, modelSwitchCount });
 	return { messages: annotated, perMessageTokens, sourceIds };
 }

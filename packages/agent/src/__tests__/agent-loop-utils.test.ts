@@ -1420,16 +1420,17 @@ describe("convertDeltaMessages", () => {
 			}),
 		);
 	});
-	it("still drops a tool_result that has no preceding tool_call anywhere in the delta", () => {
+	it("preserves an orphan result so the caller's cold-reassembly guard sees it", () => {
 		const rows = [
 			mkRow({ role: "user", content: "hi" }),
 			mkRow({ role: "tool_result", content: "orphan", tool_name: "tu_X" }),
 		];
 
 		const out = convertDeltaMessages(rows);
-		// The tool_result has no tool_call ancestor — it's a genuine orphan.
-		expect(out).toHaveLength(1);
+		expect(out).toHaveLength(2);
 		expect(out[0].role).toBe("user");
+		expect(out[1].role).toBe("tool_result");
+		expect(hasOrphanedToolCall(out)).toBe(true);
 	});
 
 	// Regression: alert-role rows (inference failures persisted via emitAlert)

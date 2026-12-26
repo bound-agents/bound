@@ -431,13 +431,29 @@ export class MainAgentLoop extends BoundAgentLoop {
 					this.config.threadId,
 					cached.lastMessageCreatedAt,
 				);
-				const deltaRequiresCold = deltaRequiresColdReassembly(deltaRows);
+				const deltaRequiresCold = deltaRequiresColdReassembly(
+					deltaRows,
+					cached.messages,
+					cached.annotationState,
+				);
+				const annotationState = cached.annotationState
+					? {
+							...cached.annotationState,
+							toolCallIdToToolUseId: new Map(cached.annotationState.toolCallIdToToolUseId),
+							knownToolUseIds: new Set(cached.annotationState.knownToolUseIds),
+						}
+					: undefined;
+				const warmAssemblyNowMs = cached.assemblyNowMs ?? Date.now();
 				// #484: warm deltas get the same capability policy cold Stage 5b
 				// applies (image→text without vision, file_ref hydration, the
 				// per-image and request-wide image caps). Only the DELTA is
 				// substituted — carried messages were already projected on an
 				// earlier turn and are never re-substituted.
-				const rawDelta = convertDeltaMessages(deltaRows);
+				const rawDelta = convertDeltaMessages(deltaRows, {
+					db: this.ctx.db,
+					nowMs: warmAssemblyNowMs,
+					state: annotationState,
+				});
 				const { messages: deltaMessages, substituted: deltaSubstituted } = substituteWarmDelta({
 					delta: rawDelta,
 					carried: cachedForWarm.messages,
@@ -456,7 +472,10 @@ export class MainAgentLoop extends BoundAgentLoop {
 				storedMessages.push(...deltaMessages);
 
 				if (deltaRequiresCold) {
-					cachePathReason = "purge-message";
+					// Both missing and late results require full-history tool-pair repair.
+					cachePathReason = deltaRows.some((row) => row.role === "purge")
+						? "purge-message"
+						: "orphaned-tool-call";
 					assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
 					this.clearCachedTurnState();
 					endWarmSpan();
@@ -544,6 +563,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 						this.setCachedTurnState({
 							...cached,
 							messages: [...storedMessages],
+							annotationState,
 							cacheMessagePositions: newCachePositions,
 							lastMessageCreatedAt: newLastRow?.created_at ?? new Date().toISOString(),
 						});
@@ -623,7 +643,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 								// Reuse the cold-path assembly instant so a delegated warm turn
 								// ships the same nowMs the stored history was annotated under,
 								// keeping the consumer's range re-annotation byte-identical (R-UD4).
-								assemblyNowMs: cached.assemblyNowMs ?? Date.now(),
+								assemblyNowMs: warmAssemblyNowMs,
 							},
 							messages: storedMessages,
 							toolDefinitions: mergedTools ?? [],
@@ -760,6 +780,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			debugSections: contextDebug.sections,
 			reduction: contextDebug.reduction,
 			assemblyNowMs,
+			annotationState: result.annotationState,
 		});
 		this.lastContextDebug = contextDebug;
 		this.currentTail = result.tailMessage;

@@ -13,6 +13,7 @@ import {
 } from "@bound/core";
 import type { ChatParams, LLMBackend, LLMMessage, StreamChunk, ToolDefinition } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
+import type { Message } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
@@ -22,7 +23,9 @@ import {
 	TracerProvider,
 } from "@opentelemetry/sdk-trace";
 import { MainAgentLoop } from "../agent-loop";
-import { computeToolFingerprint } from "../cached-turn-state";
+import { convertDeltaMessages, hasOrphanedToolCall } from "../agent-loop-utils";
+import { annotateMessages, createAnnotationState } from "../annotation/annotate";
+import { type CachedTurnState, computeToolFingerprint } from "../cached-turn-state";
 
 // FTS5 schema setup adds overhead on CI runners; bump default timeout
 setDefaultTimeout(10000);
@@ -1073,6 +1076,302 @@ describe("warm-cold-path", () => {
 			});
 			expect(annotatedEarlierContent[3]?.type).toBe("image");
 		});
+
+		it("B3 MainAgentLoop carries annotation state and frozen clock across consecutive reused-ID warm turns", async () => {
+			const at = new Date().toISOString();
+			globalDb.run(
+				"INSERT INTO threads (id,user_id,interface,host_origin,created_at,last_message_at,modified_at) VALUES (?,?,'web','h',?,?,?)",
+				[globalThreadId, globalUserId, at, at, at],
+			);
+			const state = createAnnotationState();
+			const callId = "functions.read:0";
+			const callBody = JSON.stringify([{ type: "tool_use", id: callId, name: "read", input: {} }]);
+			const make = (
+				id: string,
+				role: Message["role"],
+				content: string,
+				model: string,
+				created: string,
+				toolName: string | null = null,
+			): Message => ({
+				id,
+				thread_id: globalThreadId,
+				role,
+				content,
+				model_id: model,
+				created_at: created,
+				modified_at: created,
+				host_origin: "h",
+				deleted: 0,
+				tool_name: toolName,
+				metadata: null,
+				exit_code: null,
+			});
+			const seed = [
+				make("seed-call", "tool_call", callBody, "model-a", at),
+				make("seed-result", "tool_result", "seed", "model-a", at, callId),
+				make("seed-answer", "assistant", "seed", "model-a", at),
+			];
+			const nowMs = Date.UTC(2040, 11, 31);
+			const messages = annotateMessages({ messages: seed, state, nowMs });
+			const store = new InMemoryTurnStateStore<CachedTurnState>();
+			store.set(globalThreadId, {
+				messages,
+				systemPrompt: "You are an assistant.",
+				fixedCacheIdx: -1,
+				cacheMessagePositions: [],
+				lastMessageCreatedAt: at,
+				assemblyNowMs: nowMs,
+				annotationState: state,
+				toolFingerprint: computeToolFingerprint(undefined),
+				agentName: null,
+			});
+			for (let turn = 0; turn < 3; turn++) {
+				const backend = new MockLLMBackend();
+				const cached = store.get(globalThreadId);
+				if (!cached) throw new Error("warm state missing");
+				const priorState = structuredClone(cached.annotationState);
+				const model = `model-${turn}`;
+				const stamp = (offset: number) =>
+					new Date(Date.UTC(2040, 0, 1, 0, turn, offset)).toISOString();
+				const delta = [
+					make(`call-${turn}`, "tool_call", callBody, model, stamp(0)),
+					make(`result-${turn}`, "tool_result", "payload", model, stamp(1), callId),
+					make(`answer-${turn}`, "assistant", "answer", model, stamp(2)),
+					make(`user-${turn}`, "user", `follow-up-${turn}`, model, stamp(3)),
+				];
+				for (const m of delta)
+					globalDb.run(
+						"INSERT INTO messages (id,thread_id,role,content,model_id,tool_name,host_origin,created_at,modified_at) VALUES (?,?,?,?,?,?,?,?,?)",
+						[
+							m.id + globalThreadId,
+							m.thread_id,
+							m.role,
+							m.content,
+							m.model_id,
+							m.tool_name,
+							m.host_origin,
+							m.created_at,
+							m.modified_at,
+						],
+					);
+				backend.pushResponse(async function* () {
+					yield { type: "text", content: "done" };
+					yield {
+						type: "done",
+						usage: {
+							input_tokens: 10,
+							output_tokens: 2,
+							cache_write_tokens: 0,
+							cache_read_tokens: 100,
+							estimated: false,
+						},
+					};
+				});
+				const logs: CachePathLog[] = [];
+				await new MainAgentLoop(
+					makeCtx(logs, store),
+					createMockSandbox(),
+					createMockRouter(backend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				).run();
+				expect(logs[0]?.path).toBe("warm");
+				const captured = backend.getCapturedParams()[0].messages;
+				const user = captured.find(
+					(m) => m.role === "user" && String(m.content).includes(`follow-up-${turn}`),
+				);
+				expect(user?.content).toBe(
+					`<user-message sent="Jan 1, 00:0${turn} UTC">\nfollow-up-${turn}\n</user-message>`,
+				);
+				expect(
+					captured.some(
+						(m) =>
+							m.role === "developer" &&
+							m.content === `Model switched from ${priorState?.lastAssistantModel} to ${model}`,
+					),
+				).toBe(true);
+				const advanced = store.get(globalThreadId)?.annotationState;
+				if (!advanced) throw new Error("advanced annotation state missing");
+				expect(advanced.lastAssistantModel).toBe(model);
+				expect(advanced.lastToolCallMsgId).toBe(`call-${turn}${globalThreadId}`);
+				expect(advanced.knownToolUseIds.has(callId)).toBe(true);
+				expect(cached.annotationState).toEqual(priorState);
+			}
+		});
+
+		it.each([false, true])(
+			"B3 rebuilds a late result inside a newer call window (folded=%s)",
+			async (folded) => {
+				const at = "2026-12-25T00:00:00.000Z";
+				globalDb.run(
+					"INSERT INTO threads (id,user_id,interface,host_origin,created_at,last_message_at,modified_at) VALUES (?,?,'web','h',?,?,?)",
+					[globalThreadId, globalUserId, at, at, at],
+				);
+				const add = (
+					id: string,
+					role: string,
+					content: string,
+					created: string,
+					toolName: string | null = null,
+				) =>
+					globalDb.run(
+						"INSERT INTO messages (id,thread_id,role,content,tool_name,host_origin,created_at,modified_at) VALUES (?,?,?,?,?,'h',?,?)",
+						[id, globalThreadId, role, content, toolName, created, created],
+					);
+				add(randomUUID(), "user", "run read", at);
+				add(
+					randomUUID(),
+					"tool_call",
+					JSON.stringify([{ type: "tool_use", id: "late-call", name: "read", input: {} }]),
+					"2026-12-25T00:00:01.000Z",
+				);
+				const backend = new MockLLMBackend();
+				backend.setTextResponse("waiting");
+				const store = new InMemoryTurnStateStore();
+				const firstLogs: CachePathLog[] = [];
+				await new MainAgentLoop(
+					makeCtx(firstLogs, store),
+					createMockSandbox(),
+					createMockRouter(backend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				).run();
+				expect(firstLogs[0]?.path).toBe("cold");
+				expect(
+					backend
+						.getCapturedParams()[0]
+						.messages.some(
+							(m) =>
+								m.role === "tool_result" &&
+								m.tool_use_id === "late-call" &&
+								String(m.content).includes("Tool execution"),
+						),
+				).toBe(true);
+				const cached = store.get(globalThreadId) as CachedTurnState;
+				if (folded) {
+					// History reduction removes the projected cycle, not its annotation state.
+					cached.messages = cached.messages.filter(
+						(m) => m.role !== "tool_call" && m.role !== "tool_result",
+					);
+				}
+				const newerCall = JSON.stringify([
+					{ type: "tool_use", id: "newer-call", name: "read", input: {} },
+				]);
+				add(randomUUID(), "tool_call", newerCall, "2026-12-26T23:59:59.000Z");
+				add(
+					randomUUID(),
+					"tool_result",
+					"the actual late payload",
+					"2026-12-27T00:00:00.000Z",
+					"late-call",
+				);
+				add(randomUUID(), "tool_result", "newer payload", "2026-12-27T00:00:01.000Z", "newer-call");
+				add(randomUUID(), "user", "use the result", "2026-12-28T00:00:00.000Z");
+				// This shape cannot be rescued by the existing orphan guard: the newer
+				// call is still pending when the old result arrives and then completes.
+				const projectedWindow = convertDeltaMessages(
+					[
+						{
+							id: "newer",
+							thread_id: globalThreadId,
+							role: "tool_call",
+							content: newerCall,
+							tool_name: null,
+							model_id: null,
+							host_origin: "h",
+							created_at: at,
+							modified_at: at,
+							deleted: 0,
+						},
+						{
+							id: "late",
+							thread_id: globalThreadId,
+							role: "tool_result",
+							content: "the actual late payload",
+							tool_name: "late-call",
+							model_id: null,
+							host_origin: "h",
+							created_at: at,
+							modified_at: at,
+							deleted: 0,
+						},
+						{
+							id: "newer-result",
+							thread_id: globalThreadId,
+							role: "tool_result",
+							content: "newer payload",
+							tool_name: "newer-call",
+							model_id: null,
+							host_origin: "h",
+							created_at: at,
+							modified_at: at,
+							deleted: 0,
+						},
+					],
+					{ state: structuredClone(cached.annotationState) },
+				);
+				expect(hasOrphanedToolCall([...cached.messages, ...projectedWindow])).toBe(false);
+				const logs: CachePathLog[] = [];
+				const nextCapture = backend.getCapturedParams().length;
+				backend.pushResponse(async function* () {
+					yield { type: "text", content: "done" };
+					yield {
+						type: "done",
+						usage: {
+							input_tokens: 10,
+							output_tokens: 2,
+							cache_write_tokens: null,
+							cache_read_tokens: null,
+							estimated: false,
+						},
+					};
+				});
+				await new MainAgentLoop(
+					makeCtx(logs, store),
+					createMockSandbox(),
+					createMockRouter(backend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				).run();
+				expect(logs[0]).toEqual({ path: "cold", reason: "orphaned-tool-call" });
+				const results = backend
+					.getCapturedParams()
+					[nextCapture].messages.filter(
+						(m) => m.role === "tool_result" && m.tool_use_id === "late-call",
+					);
+				expect(results).toHaveLength(1);
+				expect(results[0].content).toBe("the actual late payload");
+
+				// The rebuild absorbs the late result, so the turn after it is warm again.
+				const rebuilt = store.get(globalThreadId) as CachedTurnState;
+				const nextAt = Math.max(Date.now(), Date.parse(rebuilt.lastMessageCreatedAt)) + 1000;
+				add(randomUUID(), "user", "turn after rebuild", new Date(nextAt).toISOString());
+				const nextBackend = new MockLLMBackend();
+				nextBackend.setTextResponse("still warm");
+				const nextLogs: CachePathLog[] = [];
+				await new MainAgentLoop(
+					makeCtx(nextLogs, store),
+					createMockSandbox(),
+					createMockRouter(nextBackend),
+					{ threadId: globalThreadId, userId: globalUserId },
+				).run();
+				expect(nextLogs[0]).toEqual({ path: "warm", reason: "warm-eligible" });
+				const nextMessages = nextBackend.getCapturedParams()[0].messages;
+				expect(
+					nextMessages
+						.filter((m) => m.role === "tool_result" && m.tool_use_id === "late-call")
+						.map((m) => m.content),
+				).toEqual(["the actual late payload"]);
+				expect(
+					nextMessages.some(
+						(m) => m.role === "user" && String(m.content).includes("turn after rebuild"),
+					),
+				).toBe(true);
+				expect(
+					nextMessages.filter(
+						(m) => m.role === "developer" && String(m.content).includes("<live-state"),
+					),
+				).toHaveLength(1);
+			},
+		);
 
 		it("falls back to cold reassembly when warm-path delta would leave an orphaned tool_call", async () => {
 			// Regression, observed live. Setup: the prior

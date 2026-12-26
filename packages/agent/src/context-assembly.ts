@@ -44,20 +44,21 @@ import {
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
+import { type AnnotationState, createAnnotationState } from "./annotation/annotate";
+import { formatInstant } from "./annotation/format-instant";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
 import { listThreadSatellites } from "./delegation";
 import { buildErrandPin, loadCurrentErrand } from "./errand-pin";
 import { listAgentSkillIndex } from "./mcp-skills";
 import { loadNotificationInputs, renderNotifications } from "./notifications";
-import { resolveOffloadPointer } from "./offload-recovery";
 import {
 	ANCIENT_RATIO,
 	MIDDLE_RATIO,
 	RECENT_RATIO,
 	tieredHistoryTruncation,
 } from "./progressive-fidelity";
-import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
 import { substitutePurgedMessages } from "./purge-substitution";
+import { projectToolResultRows } from "./row-projection";
 import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
 import {
 	type ClusterModelView,
@@ -107,7 +108,6 @@ import {
 import { buildStaticSystemParts } from "./system-parts";
 import { collapseTaskWakeups, isTaskWakeupLLMMessage } from "./task-wakeup";
 import { sanitizeToolPairs } from "./tool-pair-sanitize";
-import { TOOL_RESULT_OFFLOAD_THRESHOLD } from "./tool-result-offload";
 import { collectThreadPinnedSkills } from "./tools/skill-utils";
 import { buildVaryingPrefix } from "./varying-prefix";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
@@ -556,6 +556,8 @@ export function buildAssemblyTiming(
 
 export interface ContextAssemblyResult {
 	messages: LLMMessage[];
+	/** Row-projection continuation, captured before history reduction. */
+	annotationState?: AnnotationState;
 	/** Stable system prompt (persona + orientation + skill body). Passed as the `system` param to drivers. */
 	systemPrompt: string;
 	debug: ContextDebugInfo;
@@ -1517,19 +1519,8 @@ function loadPersona(db: Database): string | null {
 	return row?.value ?? null;
 }
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/**
- * Renders a standard UTC offset (east-of-UTC positive, in minutes) as
- * `UTC±HH:MM`. E.g. -240 → "UTC-04:00", +540 → "UTC+09:00", +330 → "UTC+05:30".
- */
-function formatUtcOffset(offsetMinutes: number): string {
-	const sign = offsetMinutes < 0 ? "-" : "+";
-	const abs = Math.abs(offsetMinutes);
-	const hh = String(Math.floor(abs / 60)).padStart(2, "0");
-	const mm = String(abs % 60).padStart(2, "0");
-	return `UTC${sign}${hh}:${mm}`;
-}
+// Kept as an export for existing consumers; the annotator must not import this pipeline.
+export { formatInstant } from "./annotation/format-instant";
 
 /**
  * Formats a timestamp as an absolute short date for context annotations.
@@ -1551,57 +1542,6 @@ export function formatTimestamp(
 	nowMsRef?: number,
 ): string {
 	return `[${formatInstant(isoTimestamp, offsetMinutes, nowMsRef)}]`;
-}
-
-/**
- * The bracket-free instant string used by {@link formatTimestamp} and by the
- * Stage 5 user-message envelope's `sent` attribute (see annotation/annotate.ts).
- * Same determinism guarantee: output is a pure function of (isoTimestamp,
- * offsetMinutes), so it never varies between turns and preserves the
- * byte-stable annotation rule.
- *
- * Without an offset, components are read in UTC: same-year "Apr 4, 14:30 UTC",
- * different year "Jan 15 '25, 09:45 UTC". With `offsetMinutes` the instant is
- * shifted into the sender's local wall-clock and a `UTC±HH:MM` suffix appended.
- *
- * The "same year?" comparison is the function's ONLY wall-clock dependency. Pass
- * `nowMsRef` (the AssemblyClock instant) to make it deterministic across hosts —
- * two hosts in different calendar years rendering the same `created_at` would
- * otherwise disagree (`Dec 31, 23:59 UTC` vs `Dec 31 '25, 23:59 UTC`), breaking
- * the cross-host byte-equivalence the single-delegation path needs (R-UD4 /
- * AC.3). When omitted, falls back to `Date.now()` (legacy callers, e.g. CLI
- * formatting) — the value never crosses a relay so that residual impurity is
- * harmless there.
- */
-export function formatInstant(
-	isoTimestamp: string,
-	offsetMinutes?: number,
-	nowMsRef?: number,
-): string {
-	const utc = new Date(isoTimestamp);
-	const hasOffset = typeof offsetMinutes === "number" && Number.isFinite(offsetMinutes);
-	// Shift to the sender's local wall-clock, then read UTC components off the
-	// shifted instant so the calendar fields reflect local time.
-	const d = hasOffset ? new Date(utc.getTime() + (offsetMinutes as number) * 60_000) : utc;
-	const month = MONTHS[d.getUTCMonth()];
-	const day = d.getUTCDate();
-	const hours = String(d.getUTCHours()).padStart(2, "0");
-	const minutes = String(d.getUTCMinutes()).padStart(2, "0");
-	// Every materialized timestamp carries its zone explicitly — never bare.
-	// With a captured offset: the sender's "UTC±HH:MM". Without one: a literal
-	// "UTC" marker (components are read in UTC), which states the stored zone
-	// honestly without fabricating a sender offset of +00:00. Bare timestamps
-	// are unreconcilable across hosts whose work mixes UTC, host-local, and
-	// sender-local time.
-	const suffix = hasOffset ? ` ${formatUtcOffset(offsetMinutes as number)}` : " UTC";
-
-	const currentYear = new Date(nowMsRef ?? Date.now()).getUTCFullYear();
-	if (d.getUTCFullYear() !== currentYear) {
-		const yearShort = String(d.getUTCFullYear()).slice(-2);
-		return `${month} ${day} '${yearShort}, ${hours}:${minutes}${suffix}`;
-	}
-
-	return `${month} ${day}, ${hours}:${minutes}${suffix}`;
 }
 
 /**
@@ -1773,7 +1713,7 @@ function assembleContextInner(
 	eventOwner.stage = stage1;
 	const MESSAGE_LOAD_HARD_CEILING = 100_000;
 	const historyLoadCap = Math.max(1, params.historyLoadCap ?? MESSAGE_LOAD_HARD_CEILING);
-	const messages: Message[] = [];
+	let messages: Message[] = [];
 	// #483: rows beyond the load cap never reach tier accounting. Count them so
 	// the omission is visible in the prompt and debug instead of silent.
 	let retrievalCapOmitted = 0;
@@ -1819,17 +1759,7 @@ function assembleContextInner(
 		"context.stage-1.5-retroactive-result-truncation",
 	);
 	eventOwner.stage = stage1_5;
-	for (const msg of messages) {
-		if (msg.role !== "tool_result") continue;
-		if (msg.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
-			const originalLength = msg.content.length;
-			msg.content = `[Tool result truncated: ${originalLength} characters exceeded the ${TOOL_RESULT_OFFLOAD_THRESHOLD} char limit]
-Original output was too large for the context window. If you need the full content, use: query "SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE id = '${msg.id}'" (${EXACT_BODY_NOTE})`;
-			continue;
-		}
-		const resolved = resolveOffloadPointer(db, msg.content);
-		if (resolved) msg.content = resolved.content;
-	}
+	messages = projectToolResultRows(messages, db);
 	stage1_5.finish();
 	eventOwner.stage = undefined;
 
@@ -1919,6 +1849,7 @@ Original output was too large for the context window. If you need the full conte
 	// keyed by each row's stable identity) so Stage 6/7 reuse it instead of
 	// re-tokenizing the full history 2-3x per cold rebuild — the fix for the
 	// ~100s cold-assembly CPU peg on large threads.
+	const annotationState = createAnnotationState();
 	const {
 		messages: annotated,
 		perMessageTokens: annotatedTokens,
@@ -1929,6 +1860,7 @@ Original output was too large for the context window. If you need the full conte
 			annotateMessagesWithTokens({
 				messages: sanitized,
 				nowMs: assemblyNowMs,
+				state: annotationState,
 			}),
 		{ message_count: sanitized.length },
 	);
@@ -3034,6 +2966,7 @@ Original output was too large for the context window. If you need the full conte
 
 			return {
 				messages: truncatedMessages,
+				annotationState,
 				systemPrompt,
 				tailMessage,
 				...(suffixContent !== undefined
@@ -3099,6 +3032,7 @@ Original output was too large for the context window. If you need the full conte
 
 	return {
 		messages: outMessages,
+		annotationState,
 		systemPrompt,
 		tailMessage,
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),

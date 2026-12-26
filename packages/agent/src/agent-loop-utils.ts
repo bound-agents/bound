@@ -9,9 +9,14 @@ import {
 	listRecentLiveMessageContentByThread,
 } from "@bound/core";
 import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/llm";
+import type { Message } from "@bound/shared";
 import { parseDiagnosticJson } from "@bound/shared";
+import { type AnnotationState, annotateMessagesWithTokens } from "./annotation/annotate";
 import type { ModelResolution } from "./model-resolution";
+import { projectToolResultRows } from "./row-projection";
 import { recordMessageSourceId } from "./source-locator";
+import { extractToolUseIds } from "./tool-pair-sanitize/helpers";
+import { reorderPass } from "./tool-pair-sanitize/sanitize";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import type { RegisteredTool } from "./types";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
@@ -309,7 +314,7 @@ export function deriveCapabilityRequirements(
 	return Object.keys(req).length > 0 ? req : undefined;
 }
 
-interface DbMessageRow {
+export interface DbMessageRow {
 	id: string;
 	thread_id: string;
 	role: string;
@@ -320,123 +325,73 @@ interface DbMessageRow {
 	modified_at: string | null;
 	host_origin: string;
 	deleted: number;
+	metadata?: string | null;
+	exit_code?: number | null;
 }
 
-/**
- * Convert a DB message row to an LLMMessage with minimal sanitization.
- *
- * Handles tool pair validation: a `tool_result` is valid when it follows
- * either a `tool_call` (single or first of a parallel batch) OR another
- * `tool_result` that is itself part of the ongoing parallel-tool-call
- * response. Only a `tool_result` with no `tool_call` anywhere upstream in
- * the conversion is considered orphaned and dropped.
- *
- * The caller (`convertDeltaMessages`) tracks whether a `tool_call` has
- * been seen via the `toolCallSeen` flag so the predicate is accurate even
- * when the delta contains many consecutive `tool_result` rows.
- */
-export function deltaRequiresColdReassembly(rows: DbMessageRow[]): boolean {
-	// A purge row is an instruction over the entire history, not an LLM turn.
-	// The warm path only appends new rows to an already-materialized prefix, so
-	// it cannot remove the targeted cached messages or place the replacement
-	// summary correctly. Force the full purge-substitution stage to run.
-	return rows.some((row) => row.role === "purge");
-}
-
-function convertDbRowToLLMMessage(
-	row: DbMessageRow,
-	previousRole?: string,
-	toolCallSeen?: boolean,
-): LLMMessage | null {
-	const { role, content, tool_name, model_id, host_origin } = row;
-
-	// These roles only have meaning in the DB context pipeline. `purge` is
-	// consumed by purge substitution, and persisted `system` rows are forbidden
-	// legacy/corrupt input. Neither is legal in the AI SDK ModelMessage schema.
-	if (role === "purge" || role === "system") return null;
-
-	// Validate tool pairs. `tool_result` must follow `tool_call` directly OR
-	// be part of a run of `tool_result` messages responding to that call
-	// (parallel tool calls emit N consecutive `tool_result` DB rows).
-	if (role === "tool_result") {
-		const followsToolCall = previousRole === "tool_call";
-		const followsToolResultAfterCall = previousRole === "tool_result" && toolCallSeen === true;
-		if (!followsToolCall && !followsToolResultAfterCall) {
-			return null; // Drop orphaned tool_result
-		}
+/** Purges and results referring back into the immutable prefix need a cold rebuild. */
+export function deltaRequiresColdReassembly(
+	rows: DbMessageRow[],
+	carried: ReadonlyArray<LLMMessage> = [],
+	state?: Pick<AnnotationState, "knownToolUseIds">,
+): boolean {
+	const cachedCallIds = new Set<string>(state?.knownToolUseIds);
+	for (const msg of carried) {
+		if (msg.role !== "tool_call") continue;
+		for (const id of extractToolUseIds(
+			typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+		))
+			cachedCallIds.add(id);
 	}
-
-	// Alert rows (inference failures persisted via emitAlert) must be
-	// converted to developer-role messages here, matching the cold path's
-	// Stage 2.5 conversion in context-assembly.ts. Without this, the warm
-	// path emits role:"alert" which fails the AI SDK's ModelMessage[] schema
-	// validation (InvalidPromptError), permanently poisoning the thread.
-	// See Invariant #9 (alert is not a wire role) and #19 (developer is the
-	// role for injected system context).
-	const isAlert = role === "alert";
-	const msg: LLMMessage = {
-		role: (isAlert ? "developer" : role) as LLMMessage["role"],
-		// Readback seam: any role whose row holds a serialized ContentBlock[]
-		// (a user prompt with an attached image, a tool_result with a binary
-		// blob) is parsed back to blocks here. Without this, the driver
-		// receives the literal JSON text and the image/document never reaches
-		// the model. The live tool-result branch in agent-loop.ts handles the
-		// just-executed case; this covers every DB-readback path.
-		content: parseContentBlocks(
-			isAlert && typeof content === "string" ? `[system alert] ${content}` : content,
-			row.thread_id,
-		),
-	};
-
-	if (tool_name) {
-		msg.tool_use_id = tool_name;
-	}
-	if (model_id) {
-		msg.model_id = model_id;
-	}
-	if (host_origin) {
-		msg.host_origin = host_origin;
-	}
-
-	return msg;
-}
-
-/**
- * Convert delta DB rows to LLMMessages, filtering orphaned tool_results.
- * Returns array of valid messages with tool pairs intact.
- *
- * Tracks `toolCallSeen` so consecutive `tool_result` rows following a
- * parallel `tool_call` are preserved rather than dropped after the first.
- * The flag resets whenever a non-tool message breaks the run.
- */
-export function convertDeltaMessages(rows: DbMessageRow[]): LLMMessage[] {
-	const messages: LLMMessage[] = [];
-	let lastRole: string | undefined;
-	let toolCallSeen = false;
-
+	// Providers may reuse IDs in every response. Only a result whose call has
+	// not yet appeared in this delta can answer a call in the immutable prefix.
+	const declaredInDelta = new Set<string>();
 	for (const row of rows) {
-		// Yard client-dispatch bookkeeping rows have no declaring tool_call and
-		// their content already rides inside the aggregate yard tool_result.
-		// Skipping BEFORE conversion leaves lastRole/toolCallSeen untouched, so a
-		// parallel batch interleaved with bookkeeping rows stays intact. Mirrors
-		// cold Stage 1 and the delegation codec — see yard-client-rows.ts.
-		if (isYardClientBookkeepingRow(row)) continue;
-		const msg = convertDbRowToLLMMessage(row, lastRole, toolCallSeen);
-		if (msg) {
-			// #482: keep the exact source row id for warm stubs/locators.
-			recordMessageSourceId(msg, row.id);
-			messages.push(msg);
-			lastRole = msg.role;
-			if (msg.role === "tool_call") {
-				toolCallSeen = true;
-			} else if (msg.role !== "tool_result") {
-				// Any non-tool message ends the parallel-tool-call run.
-				toolCallSeen = false;
+		if (row.role === "purge") return true;
+		if (row.role === "tool_call") {
+			for (const id of extractToolUseIds(row.content)) declaredInDelta.add(id);
+		} else if (row.role === "tool_result" && !isYardClientBookkeepingRow(row)) {
+			if (row.tool_name === null) {
+				if (declaredInDelta.size === 0 && cachedCallIds.size > 0) return true;
+			} else if (!declaredInDelta.has(row.tool_name) && cachedCallIds.has(row.tool_name)) {
+				return true;
 			}
 		}
 	}
+	return false;
+}
 
-	return messages;
+/** Warm rows use cold annotation, including model markers and canonical key order. */
+export function convertDeltaMessages(
+	rows: DbMessageRow[],
+	options: { db?: Database; nowMs?: number; state?: AnnotationState } = {},
+): LLMMessage[] {
+	const messages = projectToolResultRows(
+		rows
+			.filter(
+				(row) => !isYardClientBookkeepingRow(row) && row.role !== "purge" && row.role !== "system",
+			)
+			.map((row): Message => ({
+				...row,
+				role: (row.role === "alert" ? "developer" : row.role) as Message["role"],
+				content: row.role === "alert" ? `[system alert] ${row.content}` : row.content,
+				metadata: row.metadata ?? null,
+				exit_code: row.exit_code ?? null,
+			})),
+		options.db,
+	);
+	// Reorder complete delta pairs just like cold. Do not manufacture repair stubs
+	// here: hasOrphanedToolCall must send incomplete windows through full cold repair.
+	const reordered = reorderPass(messages);
+	const projected = annotateMessagesWithTokens({
+		messages: reordered,
+		nowMs: options.nowMs,
+		state: options.state,
+	});
+	projected.messages.forEach((msg, i) => {
+		recordMessageSourceId(msg, projected.sourceIds[i]);
+	});
+	return projected.messages;
 }
 
 /**
