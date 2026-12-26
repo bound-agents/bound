@@ -17,6 +17,27 @@ import { parseRateLimitParkSpec } from "./rate-limit-park";
 
 const TASK_WAKEUP_TAG = "task-wakeup";
 
+/** `tasks.error` values for a run that started and was cut off before it finished. */
+export const RESTART_ERROR = "interrupted by a host restart";
+export const EVICTION_ERROR = "evicted due to heartbeat timeout";
+const INTERRUPTION_ERRORS = [RESTART_ERROR, EVICTION_ERROR];
+
+const INTERRUPTED_NOTE =
+	"[An earlier run of this task was interrupted before it finished. It may already have had side effects, even if no record of them appears here. Check what was already done before repeating any action.]";
+
+function findInterruption(error: string | null | undefined): string | undefined {
+	return INTERRUPTION_ERRORS.find((reason) => error?.endsWith(reason));
+}
+
+/**
+ * The error to store when a run fails: keeps an unresolved interruption as a
+ * suffix, so later retries are still warned (#941). A successful run clears it.
+ */
+export function carryInterruption(error: string, previousError: string | null): string {
+	const reason = findInterruption(previousError);
+	return reason ? `${error}; an earlier run was ${reason}` : error;
+}
+
 /** Metadata the scheduler stamps on a wakeup row. */
 export interface TaskWakeupMetadata {
 	source: "scheduler";
@@ -32,7 +53,7 @@ export interface TaskWakeupAttributes {
 	run: number;
 	fired: string;
 	previousRun: string | null;
-	previousStatus: "none" | "succeeded" | "failed";
+	previousStatus: "none" | "succeeded" | "failed" | "interrupted";
 	/**
 	 * `tasks.origin_thread_id` of a task the agent scheduled itself (#724), else
 	 * null. Only the main agent's `task` tool records one, apart from automatic
@@ -69,6 +90,7 @@ export function taskWakeupAttributes(
 		| "run_count"
 		| "last_run_at"
 		| "consecutive_failures"
+		| "error"
 		| "trigger_spec"
 		| "origin_thread_id"
 	>,
@@ -81,8 +103,13 @@ export function taskWakeupAttributes(
 		run: (task.run_count ?? 0) + 1,
 		fired: firedAt,
 		previousRun,
-		previousStatus:
-			previousRun === null ? "none" : (task.consecutive_failures ?? 0) > 0 ? "failed" : "succeeded",
+		previousStatus: findInterruption(task.error)
+			? "interrupted"
+			: previousRun === null
+				? "none"
+				: (task.consecutive_failures ?? 0) > 0
+					? "failed"
+					: "succeeded",
 		originThread: parseRateLimitParkSpec(task.trigger_spec)
 			? null
 			: (task.origin_thread_id ?? null),
@@ -103,7 +130,8 @@ function openTag(attrs: TaskWakeupAttributes): string {
 
 /** The `<task-wakeup>` element text for a firing. */
 function buildTaskWakeupText(attrs: TaskWakeupAttributes, payload: string): string {
-	return `${openTag(attrs)}\n${payload}\n</${TASK_WAKEUP_TAG}>`;
+	const note = attrs.previousStatus === "interrupted" ? `${INTERRUPTED_NOTE}\n\n` : "";
+	return `${openTag(attrs)}\n${note}${payload}\n</${TASK_WAKEUP_TAG}>`;
 }
 
 /**

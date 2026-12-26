@@ -65,6 +65,8 @@ import {
 import {
 	buildTaskWakeupContent,
 	buildTaskWakeupMetadata,
+	carryInterruption,
+	EVICTION_ERROR,
 	taskWakeupAttributes,
 } from "./task-wakeup";
 import type { AgentLoopConfig } from "./types";
@@ -1310,7 +1312,7 @@ export class Scheduler {
 							{ status: "running" },
 							{
 								status: "pending",
-								error: "evicted due to heartbeat timeout",
+								error: EVICTION_ERROR,
 								consecutive_failures: newConsecutiveFailures,
 								next_run_at: nextRunAtIso,
 								claimed_by: null,
@@ -1324,11 +1326,7 @@ export class Scheduler {
 					if (committed) {
 						// Failure-advisory trigger AFTER commit (invariant #6: events after commit).
 						if (newConsecutiveFailures === task.alert_threshold) {
-							this.triggerFailureAdvisory(
-								task,
-								"evicted due to heartbeat timeout",
-								newConsecutiveFailures,
-							);
+							this.triggerFailureAdvisory(task, EVICTION_ERROR, newConsecutiveFailures);
 						}
 					} else {
 						// CAS lost: the agent loop's completion path already won the race
@@ -1794,6 +1792,7 @@ export class Scheduler {
 			const rearm = !park && (current.type === "event" || nextRunAt !== null);
 			// LWW drops separate writes carrying the same modified_at. Replicate the
 			// failure, counters, and re-arm together while this firing owns the row.
+			const storedError = carryInterruption(error, current.error);
 			const wrote = updateRowIf(
 				db,
 				"tasks",
@@ -1801,7 +1800,7 @@ export class Scheduler {
 				{ status: "running", lease_id: leaseId, deleted: 0 },
 				{
 					status: rearm ? "pending" : "failed",
-					error: park ? `parked (${MODEL_UNRESOLVABLE_PARK_REASON}): ${error}` : error,
+					error: park ? `parked (${MODEL_UNRESOLVABLE_PARK_REASON}): ${storedError}` : storedError,
 					consecutive_failures: consecutiveFailures,
 					...(outcome.kind === "soft error" && {
 						result: outcome.result,

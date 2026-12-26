@@ -23,12 +23,12 @@ import {
 	taskFireIdempotencyKey,
 } from "./scheduler";
 import { computeFiringKey, deriveFiringWakeupIds } from "./task-resolution";
+import { RESTART_ERROR } from "./task-wakeup";
 
 /** Time for sync to deliver a peer's takeover before this host retries. */
 const RESTART_RETRY_DELAY_MS = 60_000;
 /** Covers the gap between a claim's logged `modified_at` and the columns stored here. */
 const CLAIM_VERSION_MARGIN_MS = 1000;
-const RESTART_ERROR = "interrupted by a host restart";
 
 /**
  * Version for a recovery write: just after this host's last claim or heartbeat,

@@ -276,6 +276,63 @@ describe("a restart while a task's run is in progress", () => {
 	}
 });
 
+// #941: tool rows are saved only after a whole batch, so the wakeup itself must
+// carry the warning. These interruptions leave no tool row behind.
+describe("what a retry is told after a restart", () => {
+	const NOTE = "An earlier run of this task was interrupted";
+
+	function wakeups(ctx: AppContext): string[] {
+		return (
+			ctx.db
+				.query(
+					"SELECT content FROM messages WHERE content LIKE '%<task-wakeup%' ORDER BY created_at, rowid",
+				)
+				.all() as { content: string }[]
+		).map((row) => row.content);
+	}
+
+	for (const type of ["deferred", "cron", "event"] as const) {
+		for (const no_history of [0, 1]) {
+			it(`${type}, no_history=${no_history}: warns the retry, then stops warning`, async () => {
+				const configDir = await makeConfigDir();
+				const taskId = await interruptAt(configDir, type, "wakeup", { no_history });
+				const second = await boot(configDir);
+				expect(
+					second.ctx.db
+						.query("SELECT COUNT(*) AS n FROM messages WHERE role IN ('tool_call','tool_result')")
+						.get(),
+				).toEqual({ n: 0 });
+
+				await runFor(second, 11);
+				const [first, retry, ...later] = wakeups(second.ctx);
+				expect(first).not.toContain(NOTE);
+				expect(retry).toContain('previous_status="interrupted"');
+				expect(retry).toContain(NOTE);
+				expect(later.length).toBe(type === "cron" ? 1 : 0);
+				for (const text of later) expect(text).not.toContain(NOTE);
+				expect(readTask(second.ctx, taskId).error).toBe("");
+			});
+		}
+	}
+
+	it("still warns after a retry fails for another reason", async () => {
+		const configDir = await makeConfigDir();
+		const taskId = await interruptAt(configDir, "deferred", "wakeup");
+		const second = await boot(configDir);
+		const failing = second.schedule(async () => {
+			throw new Error("model unavailable");
+		});
+		setSystemTime(new Date(Date.now() + 2 * MINUTE));
+		failing.internals.tick();
+		await settle(failing.scheduler);
+		failing.internals.running = false;
+		expect(readTask(second.ctx, taskId).error).toContain("model unavailable");
+
+		expect(await runFor(second, 2)).toBe(1);
+		expect(wakeups(second.ctx).at(-1)).toContain(NOTE);
+	});
+});
+
 describe("a restart before a task's run starts", () => {
 	for (const type of ["deferred", "cron", "heartbeat"] as const) {
 		it(`${type}: fires after a restart between enqueue and claim`, async () => {
