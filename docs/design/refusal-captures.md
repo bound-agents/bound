@@ -20,7 +20,7 @@ and tombstone resurrection independently of hydration timing. Deletes remain in 
 diff and are stored at end of run. The producer alone persists capture upserts.
 New captures have one durable home, the replicated files store, with no host-local
 mirror. Capture creation never writes a transcript message or adds a context pointer.
-Explicit reads and unscoped `bms_search` can expose contents in tool transcripts.
+Explicit reads and the operator's unscoped `bms_search` can expose contents in tool transcripts.
 
 The capture root is delete-only in the live filesystem. `createClusterFs` reserves it
 in the `/home/user` `InMemoryFs`, which checks the symlink-resolved path in every
@@ -28,8 +28,8 @@ mutator and throws `EROFS` for a create, write, attribute change, link, copy in,
 move in, within or out, and for anything that would replace the root. Moves out are
 refused because copy then `rm` does the same job without a rename. Hard links to a
 capture are refused because they would share its bytes. `MountableFs` makes the same
-check before a cross-mount copy or move starts. File tools and the sandbox file API
-use this filesystem directly.
+check before a cross-mount copy or move starts. The sandbox file API uses this
+filesystem directly; agent file tools use it through a per-caller view (see Ownership).
 
 A guest works on an in-memory copy that is written back later, so refusing only at
 write-back would report success to the program and could drop a moved file's source.
@@ -95,12 +95,12 @@ No new legacy files are written.
 ## Ownership
 
 Captures are stored with `created_by = null`, and their directory is listed in
-`USER_OWNED_FILE_PREFIXES` (#865). A scoped `query` therefore hides them from every
-user, including the one whose request was refused; the operator and system-owned work
-can read them. The executing host, model identity, and service account are not the
+`USER_OWNED_FILE_PREFIXES` (#865). A scoped `query`, the `bms_*` file tools, and `show`
+therefore hide them from every user, including the one whose request was refused; the
+operator and system-owned work can read them. The executing host, model identity, and service account are not the
 request's owner, so none is recorded as one. Showing a capture to the user who made
 the request would require carrying that user's identity across the inference relay.
 
-Only `query` enforces this. Any permitted user who can direct an agent can still reach
-every capture through the `bms_*` file tools, `show`, `bms_bash`, web terminals, and
+Any permitted user who can direct an agent can still reach every capture through
+`bms_bash`, `bms` MCP servers, the document viewer, `boundless_copy`, web terminals, `/api/files`, and
 `/api/sandbox/file`. For those paths the directory is not a permission boundary.

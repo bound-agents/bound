@@ -23,6 +23,16 @@ import { insertRow } from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
 
 /**
+ * A caller-chosen URI as the tail of a stored path. Encoding its dot segments keeps
+ * the path at the row's own place in the workspace, which refuses one that leaves it.
+ */
+const pathSuffix = (uri: string) =>
+	uri
+		.slice(0, 200)
+		.replaceAll("\0", "%00")
+		.replace(/(?<=^|\/)\.{1,2}(?=\/|$)/g, (dots) => dots.replaceAll(".", "%2E"));
+
+/**
  * Persist binary (base64) resource bytes to the `files` table via the
  * change-log outbox, returning the new file id for a `file_ref` source.
  *
@@ -42,7 +52,7 @@ export function persistBinaryResource(
 	// Path is informational — we use a stable mcp-resource/ prefix plus the
 	// id so the row is easy to identify in the files table without colliding
 	// with user paths. URI hint goes in a comment-style suffix when present.
-	const path = uri ? `mcp-resource/${id}#${uri.slice(0, 200)}` : `mcp-resource/${id}`;
+	const path = uri ? `mcp-resource/${id}#${pathSuffix(uri)}` : `mcp-resource/${id}`;
 	insertRow(
 		db,
 		"files",

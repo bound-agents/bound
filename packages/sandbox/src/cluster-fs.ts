@@ -6,6 +6,7 @@ import {
 	listWorkspaceFiles,
 	listWorkspaceFilesModifiedSince,
 } from "@bound/core";
+import { USER_OWNED_DIRECTORIES, workspaceLocation } from "@bound/shared/file-ownership";
 import { addNews, unsavedEditsOf } from "./unsaved-edits";
 import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
 
@@ -324,6 +325,12 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * shows when the file last changed rather than when this host hydrated it.
  * A `modified_at` that does not parse keeps the write time.
  *
+ * A row is skipped when its stored path normalizes onto another row's file, or
+ * when a symlink leads it into or out of a user-owned directory (#865): the live
+ * file would hold another row's bytes, and an overlapping save would store them.
+ * Links between shared paths are followed. This covers loading only; a guest
+ * that writes to another user's file directly is not stopped here.
+ *
  * Captures go through the host-only seed. A row in the capture directory that is
  * not `<root>/<host>/<file>` is not a capture and is skipped, as is a row whose
  * path the filesystem refuses (a symlink can lead into the capture directory);
@@ -333,6 +340,8 @@ export async function writeFileRow(
 	fs: IFileSystem,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
 ): Promise<void> {
+	const location = workspaceLocation(row.path);
+	if (location === null) return;
 	const content = decodeFileContent(row.content, row.is_binary);
 	const parsed = new Date(row.modified_at);
 	const mtime = Number.isFinite(parsed.getTime()) ? parsed : undefined;
@@ -345,14 +354,19 @@ export async function writeFileRow(
 		return;
 	}
 	try {
-		await fs.writeFile(row.path, content);
-		if (mtime) await fs.utimes(row.path, mtime, mtime);
+		const target = await fs.resolveLinks(location);
+		if (target !== location && (isUserOwned(target) || isUserOwned(location))) return;
+		await fs.writeFile(target, content);
+		if (mtime) await fs.utimes(target, mtime, mtime);
 	} catch (err: unknown) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EROFS") throw err;
 	}
 }
 
 const isPlainName = (name: string) => name !== "" && name !== "." && name !== "..";
+
+const isUserOwned = (path: string) =>
+	USER_OWNED_DIRECTORIES.some(({ mounted }) => `${path}/`.startsWith(mounted));
 
 /** Forget removed captures whose deletion has been stored. */
 function settleRemovedCaptures(fs: MountableFs, db: Database): void {

@@ -106,6 +106,8 @@ export interface IFileSystem {
 	readlink(path: string): Promise<string>;
 	/** Canonical path with every symlink resolved. Throws ENOENT. */
 	realpath(path: string): Promise<string>;
+	/** Like {@link realpath}, but keeps missing components: where a read or write of `path` lands. */
+	resolveLinks(path: string): Promise<string>;
 	/** Set the modification time; `atime` is accepted and ignored. */
 	utimes(path: string, atime: Date, mtime: Date): Promise<void>;
 }

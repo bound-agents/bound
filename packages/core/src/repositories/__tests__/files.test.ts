@@ -6,14 +6,16 @@ import { insertRow, softDelete } from "../../index";
 import {
 	findFileById,
 	findFileByIdActive,
+	findFileByIdForAccess,
 	findFileByPath,
 	findFileByPathActive,
-	findFileContentByIdActive,
 	findFileContentByPathActive,
 	findFileIdByPathActive,
 	findFileIdContentByPathActive,
 	findFileIdContentDeletedByPath,
+	findFileOwnerById,
 	listFileIdPathSizeByPrefixActive,
+	listFileOwnersByPathPrefix,
 	listFilePathContentByPrefixActive,
 	listFilesActiveByCreatedDesc,
 	listFileTombstonesWithPayloadByPrefix,
@@ -197,13 +199,34 @@ describe("active path/id projection finders", () => {
 		expect(findFileIdByPathActive(db, "/p.txt")).toEqual({ id: "f1", created_by: SITE });
 	});
 
-	it("findFileContentByIdActive returns {content}", () => {
-		expect(findFileContentByIdActive(db, "f1")).toEqual({ content: "body" });
+	it("findFileByIdForAccess returns path, content and owner of a live row", () => {
+		expect(findFileByIdForAccess(db, "f1")).toEqual({
+			path: "/p.txt",
+			content: "body",
+			created_by: SITE,
+		});
+	});
+
+	it("findFileOwnerById also reads a deleted row", () => {
+		softDelete(db, "files", "f1", SITE);
+		expect(findFileOwnerById(db, "f1")).toEqual({ created_by: SITE });
+		expect(findFileByIdForAccess(db, "f1")).toBeNull();
+		expect(findFileOwnerById(db, "x")).toBeNull();
+	});
+
+	it("listFileOwnersByPathPrefix matches the literal, case-sensitive prefix", () => {
+		for (const path of ["/a_b/1", "/a_b/\u{1F600}", "/axb/2", "/A_B/3", "/a_b", "/a_b/gone"]) {
+			insertRow(db, "files", makeFile({ id: path, path }), SITE);
+		}
+		softDelete(db, "files", "/a_b/gone", SITE);
+		const rows = listFileOwnersByPathPrefix(db, "/a_b/");
+		expect(rows.map((r) => r.path).sort()).toEqual(["/a_b/1", "/a_b/\u{1F600}"]);
+		expect(rows[0].created_by).toBe(SITE);
 	});
 
 	it("all active projections return null for an absent key", () => {
 		expect(findFileIdContentByPathActive(db, "/x")).toBeNull();
-		expect(findFileContentByIdActive(db, "x")).toBeNull();
+		expect(findFileByIdForAccess(db, "x")).toBeNull();
 	});
 });
 

@@ -109,6 +109,27 @@ The `allowlist` section of `config/config.json` (or `config/config.js`) defines 
 
 See the [`allowlist` section reference](/bound/reference/configuration/#allowlistjs--allowlistjson) for schema details.
 
+### Check for files overwritten by earlier versions
+
+In version 0.0.347 and earlier, a crafted media URL could overwrite another user's stored file on a multi-user install. Later versions block this, but Bound does not detect or repair files that were already overwritten.
+
+To look for damage, inspect the database without changing it:
+
+1. In the data directory, list stored media whose path contains a `..` segment:
+
+   ```bash
+   sqlite3 -readonly bound.db "SELECT id, path, created_by FROM files
+     WHERE (path LIKE 'mcp-resource/%' OR path LIKE 'shown-media/%'
+       OR path LIKE 'connector-attachment/%')
+     AND '/' || path || '/' LIKE '%/../%';"
+   ```
+
+2. Normalize each path from `/`: collapse repeated slashes, drop `.` segments, and let each `..` remove the segment before it.
+3. Find the row in `files` stored at the normalized path. For a result under `/mcp-resource/`, `/shown-media/`, or `/connector-attachment/`, also look without the leading slash.
+4. Compare the `content` of the two rows. Decode it from Base64 first where `is_binary` is `1`. If the content matches, the file may have been overwritten; confirm with its owner and restore it from a backup.
+
+No match does not prove that a file is intact. The check misses any case where either row changed later.
+
 ## Tighten tool and filesystem boundaries
 
 Combine approval gates, network egress rules, and user mapping with per-tool and per-workspace controls:

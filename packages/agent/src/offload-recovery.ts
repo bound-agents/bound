@@ -24,9 +24,9 @@
 import type { Database } from "bun:sqlite";
 import { findFileIdContentDeletedByPath } from "@bound/core";
 import { OFFLOAD_UNAVAILABLE_PREFIX, parseOffloadPointer } from "@bound/shared";
-import { canUserReadFile } from "@bound/shared/file-ownership";
+import { callerCanReadFile } from "./file-access";
 import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
-import { type ReadCaller, resolveReadScope } from "./task-ownership";
+import type { ReadCaller } from "./task-ownership";
 
 type OffloadStatus = "available" | "deleted" | "missing";
 
@@ -52,10 +52,11 @@ export function resolveOffloadPointer(
 	const pointer = parseOffloadPointer(content);
 	if (!pointer) return null;
 	let row = findFileIdContentDeletedByPath(db, pointer.filePath);
-	if (row) {
-		const scope = resolveReadScope(db, caller);
-		const file = { path: pointer.filePath, created_by: row.created_by };
-		if (!scope || (scope !== "all" && !canUserReadFile(file, scope))) row = null;
+	if (
+		row &&
+		!callerCanReadFile(db, caller, { path: pointer.filePath, created_by: row.created_by })
+	) {
+		row = null;
 	}
 	if (row && row.deleted === 0) {
 		return {

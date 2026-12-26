@@ -97,16 +97,38 @@ export function findFileIdByPathActive(
 	);
 }
 
-export function findFileContentByIdActive(
+/** Active row by id with the columns an ownership check needs (#865). */
+export function findFileByIdForAccess(
 	db: Database,
 	id: string,
-): Pick<AgentFile, "content"> | null {
+): Pick<AgentFile, "path" | "content" | "created_by"> | null {
 	return getOne(
 		db,
 		queryBuilder
 			.selectFrom("files")
-			.select("content")
+			.select(["path", "content", "created_by"])
 			.where("id", "=", id)
+			.where("deleted", "=", 0),
+	);
+}
+
+/** Owner of a row by id, deleted or not. */
+export function findFileOwnerById(db: Database, id: string): Pick<AgentFile, "created_by"> | null {
+	return getOne(db, queryBuilder.selectFrom("files").select("created_by").where("id", "=", id));
+}
+
+/** Path and owner of every active file whose path starts with `prefix`, case-sensitively. */
+export function listFileOwnersByPathPrefix(
+	db: Database,
+	prefix: string,
+): Array<Pick<AgentFile, "path" | "created_by">> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("files")
+			.select(["path", "created_by"])
+			.where("path", ">=", prefix)
+			.where("path", "<", `${prefix}\u{10FFFF}`)
 			.where("deleted", "=", 0),
 	);
 }

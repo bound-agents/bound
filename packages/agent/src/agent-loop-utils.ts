@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	DEFAULT_MODEL_HINT,
-	findFileContentByIdActive,
 	findFirstLiveUserMessageByThreadSince,
 	findLatestLiveAssistantMessageCreatedAtByThread,
 	insertRow,
@@ -12,9 +11,11 @@ import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/ll
 import type { Message } from "@bound/shared";
 import { parseDiagnosticJson } from "@bound/shared";
 import { type AnnotationState, annotateMessagesWithTokens } from "./annotation/annotate";
+import { readFileRef } from "./file-access";
 import type { ModelResolution } from "./model-resolution";
 import { projectToolResultRows } from "./row-projection";
 import { recordMessageSourceId } from "./source-locator";
+import type { ReadCaller } from "./task-ownership";
 import { extractToolUseIds } from "./tool-pair-sanitize/helpers";
 import { reorderPass } from "./tool-pair-sanitize/sanitize";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
@@ -551,11 +552,12 @@ export function resolveToolAnnotations(
  * images and documents survive even when context-assembly's pre-resolution
  * was bypassed (test paths, future code paths). When the file row is missing
  * or has empty content, returns null and the LLM bridge emits a clear
- * `[Image unavailable: …]` placeholder rather than silently dropping.
+ * `[Image unavailable: …]` placeholder rather than silently dropping. A file
+ * the caller may not read resolves as missing (#865).
  */
-export function createFileRefResolver(db: Database): (fileId: string) => string | null {
-	return (fileId: string) => {
-		const row = findFileContentByIdActive(db, fileId);
-		return row?.content ?? null;
-	};
+export function createFileRefResolver(
+	db: Database,
+	caller: ReadCaller,
+): (fileId: string) => string | null {
+	return (fileId) => readFileRef(db, fileId, caller);
 }

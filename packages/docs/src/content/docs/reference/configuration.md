@@ -252,9 +252,9 @@ byte for byte, and `<time>-<attempt-id>.json`, with the timestamp, provider, mod
 backend, route, attempt ID, and refusal reason. Use the web UI's file browser or
 ask the agent to read a capture on demand. HTTP headers and transport credentials
 are not captured. Capture creation never adds the body to context, logs, or
-transcripts. Reads and searches can put it in the conversation: unscoped
-`bms_search` includes this directory. Scope searches to another directory when
-captures should stay out of the results.
+transcripts. Reads and searches can put it in the conversation: in the operator's
+conversations, unscoped `bms_search` includes this directory. Scope searches to another
+directory when captures should stay out of the results.
 
 Bodies larger than 1 MiB (1,048,576 bytes) are skipped, with a content-free warning.
 Captures are never truncated. This limit leaves room for encoding when files
@@ -263,9 +263,10 @@ exceeds 64 KiB.
 
 :::danger[Request bodies become readable by agents]
 Enabling capture stores unredacted request bodies in the shared virtual filesystem.
-The `query` tool shows them only to the operator, but any permitted user who can direct
-an agent can still read every capture, including those from other users' conversations,
-through the sandbox file tools, `show`, `bms_bash`, web terminals, and the web API.
+The `query` tool, the sandbox file tools, and `show` expose them only to the operator, but
+any permitted user who can direct an agent can still read every capture, including those
+from other users' conversations, through `bms_bash`, `bms` MCP servers, the built-in
+document viewer, `boundless_copy`, web terminals, and the web API.
 These files replicate to other hosts in the cluster. Bodies can contain prompts,
 memory, tool results, file contents, and secrets included in those inputs.
 :::

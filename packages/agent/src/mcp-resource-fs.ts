@@ -772,6 +772,11 @@ export class McpResourceFs implements IFileSystem {
 		return p;
 	}
 
+	/** This filesystem has no links. */
+	async resolveLinks(path: string): Promise<string> {
+		return this.normalize(path);
+	}
+
 	async readlink(path: string): Promise<string> {
 		throw fsError("EINVAL", `invalid argument, readlink '${this.display(this.normalize(path))}'`);
 	}

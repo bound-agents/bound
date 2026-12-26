@@ -89,6 +89,10 @@ With `createdBy` set, a save never changes a row another user owns, including a 
 
 A refused change is reported as a conflict and never recorded as unsaved, because every retry would be refused too. The offload writer restores what the file held before. If a retry is refused, `saveWorkspaceEdits` drops the record, puts the stored version back in the live filesystem (or removes the file when there is none) and logs a warning; only the edit's maker sees the path. A deletion that was waiting for the discarded file then waits until its own path is changed again.
 
+The live filesystem itself has no owners. Agent file tools reach it through a per-caller view (`createCallerFs` in `@bound/agent`, see [agent-system.md](agent-system.md)) that hides other users' files. `bms_bash`, `bms` MCP server guests, the document viewer, web terminals and `/api/sandbox/file` use the filesystem directly, so ownership is not enforced there (#865).
+
+Hydration skips a row whose stored path would leave its own place once normalized (`workspaceLocation`, #865). Otherwise a media row with `..` in its URL would replace another user's file in the live filesystem, and a flush that overlapped the hydration could save those bytes to that user's row. For the same reason, `writeFileRow` resolves symlinks first and skips a row that a link would carry into or out of a user-owned directory. The row stays stored, and links between shared paths are still followed.
+
 Re-hydration does not load a stored row over an unsaved edit, which exists nowhere else. If the edit goes away without replacing a newer stored version, the next hydration loads that version. A postponed deletion holds no content, so it gives way instead (see below).
 
 A file that disappears between the snapshot and the read of its content is recorded without a notice. It is saved if it comes back.

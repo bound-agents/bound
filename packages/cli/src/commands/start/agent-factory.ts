@@ -16,6 +16,7 @@ import {
 	ConcurrentCap,
 	createAgentTools,
 	createBuiltInTools,
+	createCallerFs,
 	dispatchAwaitableClientTool,
 	extractAssistantText,
 	hostOperatorUserId,
@@ -326,9 +327,17 @@ export function createAgentLoopFactory(
 			warn: (message: string, context: Record<string, unknown>) =>
 				appContext.logger.warn(`[workspace] ${message}`, context),
 		});
-		// Built from the same VFS handle the memory tracker wraps, so writes
+		// The agent's own view of the workspace (#865), used by every host-side file
+		// tool. Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
-		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
+		const fs = clusterFsObj
+			? createCallerFs(clusterFsObj.fs, appContext.db, {
+					threadId: store.threadId,
+					taskId: store.taskId,
+					operatorUserId: webToolCtx.operatorUserId,
+				})
+			: undefined;
+		const builtInTools = fs ? createBuiltInTools(fs) : undefined;
 		// bms_bash runs in the unkernel Linux guest, inside the loop store.
 		const executor = sandbox?.executor ?? null;
 		const runCommand = (
@@ -474,6 +483,7 @@ export function createAgentLoopFactory(
 				preVersion = post.version;
 				return saved;
 			},
+			fs,
 			builtInTools,
 		};
 	};
@@ -481,7 +491,6 @@ export function createAgentLoopFactory(
 	const createAuxLoopRunner = (
 		parent: AuxLoopParentContext,
 	): NonNullable<ToolContext["auxLoopRunner"]> => {
-		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
 		const memoryLimits = resolveMemoryLimits(appContext);
 		const topologyRole = resolveTopologyRole(appContext.optionalConfig) ?? "hub";
 		// #201: an aux loop shares the VFS and sandbox but keeps its own
@@ -493,6 +502,7 @@ export function createAgentLoopFactory(
 				threadId: params.threadId,
 				parentThreadId: params.parentThreadId,
 			});
+			const { builtInTools } = auxSandbox;
 			// #558: the nested loop observes BOTH brake lines — the dispatching
 			// loop's own signal and a Yard caller's tree signal (deadline, parent
 			// abort, run teardown).
@@ -514,7 +524,7 @@ export function createAgentLoopFactory(
 				logger: appContext.logger,
 				threadId: params.threadId,
 				modelRouter,
-				fs: clusterFsObj?.fs,
+				fs: auxSandbox.fs,
 				mcpClients,
 				daemonControl,
 				rolloutHubSiteId,
@@ -754,7 +764,7 @@ export function createAgentLoopFactory(
 			threadId: config.threadId,
 			taskId: config.taskId,
 			modelRouter,
-			fs: clusterFsObj?.fs,
+			fs: loopSandbox.fs,
 			mcpClients,
 			daemonControl,
 			rolloutHubSiteId,

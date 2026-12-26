@@ -80,7 +80,8 @@ export interface ToolContext {
 	 */
 	operatorUserId?: string;
 	modelRouter?: import("@bound/llm").ModelRouter;
-	fs?: import("@bound/sandbox").IFileSystem;
+	/** The workspace as this caller may see it (#865); see `createCallerFs`. */
+	fs?: import("./file-access").ToolFileSystem;
 	/**
 	 * Live local MCP clients (#514): lets `skill read` / `activate` fetch an
 	 * MCP-served skill from a server connected on this host. Servers owned by a

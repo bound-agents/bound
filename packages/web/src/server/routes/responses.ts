@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-	createFileRefResolver,
 	createRelayInferenceStream,
 	getRelayAttemptInfo,
 	priceTurn,
@@ -219,7 +218,8 @@ export function createResponsesRoutes(
 					thinking,
 					effort: localEffort,
 					cache_ttl: active.cacheTtl,
-					resolveFileRef: createFileRefResolver(db),
+					// No resolveFileRef: input items are never file_refs, and this stateless
+					// route has no thread whose user could own one (#865).
 					signal: c.req.raw.signal,
 				});
 				// A claimed half-open trial (#361, R-RT12) settles on the stream: clean

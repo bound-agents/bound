@@ -478,6 +478,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 					carried: cachedForWarm.messages,
 					targetCapabilities: resolvedCaps ?? undefined,
 					db: this.ctx.db,
+					caller: {
+						threadId: this.config.threadId,
+						taskId: this.config.taskId,
+						operatorUserId: hostOperatorUserId(this.ctx.config),
+					},
 				});
 				const storedMessages: import("@bound/llm").LLMMessage[] = [];
 				for (let i = 0; i < cached.messages.length; i++) {

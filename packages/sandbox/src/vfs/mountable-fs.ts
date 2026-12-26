@@ -193,6 +193,10 @@ export class MountableFs implements IFileSystem {
 		return real === "/" ? r.mountPoint : `${r.mountPoint}${real}`;
 	}
 
+	async resolveLinks(path: string): Promise<string> {
+		return this.resolve(path, true, "open");
+	}
+
 	getAllPaths(): string[] {
 		const paths = new Set(this.base.getAllPaths());
 		for (const [point, fs] of this.mounts) {

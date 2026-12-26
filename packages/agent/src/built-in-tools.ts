@@ -1,6 +1,5 @@
 import { posix } from "node:path";
 import type { ContentBlock, ToolDefinition } from "@bound/llm";
-import type { IFileSystem } from "@bound/sandbox";
 import {
 	applyHashlineEdits,
 	computeLineHash,
@@ -15,6 +14,7 @@ import {
 	shouldSearchPath,
 } from "@bound/shared";
 import { z } from "zod";
+import type { ToolFileSystem } from "./file-access";
 import { parseToolInput, zodToToolParams } from "./tools/tool-schema";
 
 type BuiltInToolResult = string | ContentBlock[];
@@ -272,7 +272,7 @@ function detectImageMagicBytes(raw: string): string | undefined {
  * one-char-per-byte decoded form carries the image bytes instead.
  */
 async function readVfsImage(
-	fs: IFileSystem,
+	fs: ToolFileSystem,
 	path: string,
 	raw: string,
 ): Promise<{ imageType: string; base64Data: string } | undefined> {
@@ -347,7 +347,7 @@ function isReadOnlyFs(filesystem: unknown): boolean {
  * InMemoryFs (unit tests) has no mount table and keeps the defaults. Read-only
  * mounts (`readOnly === true`) are never writable roots.
  */
-function writableRoots(fs: IFileSystem): string[] {
+function writableRoots(fs: ToolFileSystem): string[] {
 	const roots = new Set<string>(["/home/user", "/tmp"]);
 	const mounts = (fs as MountPointLister).getMounts?.();
 	if (mounts) {
@@ -362,7 +362,7 @@ function writableRoots(fs: IFileSystem): string[] {
  * Reject a path that lands inside a read-only mount, before any read or write
  * is attempted. Normalizes dot-dot segments first.
  */
-function readOnlyPathError(fs: IFileSystem, path: string): string | null {
+function readOnlyPathError(fs: ToolFileSystem, path: string): string | null {
 	const normalized = posix.normalize(path.startsWith("/") ? path : `/${path}`);
 	const mounts = (fs as MountPointLister).getMounts?.() ?? [];
 	for (const mount of mounts) {
@@ -379,7 +379,7 @@ function readOnlyPathError(fs: IFileSystem, path: string): string | null {
  * a writable-root allowlist. Normalizes dot-dot segments first so traversal
  * can't escape a root after the prefix check.
  */
-function writePathError(fs: IFileSystem, path: string): string | null {
+function writePathError(fs: ToolFileSystem, path: string): string | null {
 	const shapeError = hostShapedPathError(path);
 	if (shapeError) return shapeError;
 	const readOnlyError = readOnlyPathError(fs, path);
@@ -403,7 +403,7 @@ function writePathError(fs: IFileSystem, path: string): string | null {
  * returns this value verbatim.
  */
 async function readVfsFile(
-	fs: IFileSystem,
+	fs: ToolFileSystem,
 	path: string,
 	offset: number,
 	limit: number,
@@ -481,7 +481,7 @@ function isErrorResult(result: BuiltInToolResult): boolean {
 	return typeof result === "string" && result.startsWith("Error:");
 }
 
-function createReadTool(fs: IFileSystem): BuiltInTool {
+function createReadTool(fs: ToolFileSystem): BuiltInTool {
 	const jsonSchema = zodToToolParams(readSchema);
 
 	const toolDefinition: ToolDefinition = {
@@ -564,7 +564,7 @@ function createReadTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-function createReadStructureTool(fs: IFileSystem): BuiltInTool {
+function createReadStructureTool(fs: ToolFileSystem): BuiltInTool {
 	return {
 		toolDefinition: {
 			type: "function",
@@ -593,7 +593,7 @@ function createReadStructureTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-function createWriteTool(fs: IFileSystem): BuiltInTool {
+function createWriteTool(fs: ToolFileSystem): BuiltInTool {
 	const jsonSchema = zodToToolParams(writeSchema);
 
 	const toolDefinition: ToolDefinition = {
@@ -638,7 +638,7 @@ function createWriteTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-function createEditTool(fs: IFileSystem): BuiltInTool {
+function createEditTool(fs: ToolFileSystem): BuiltInTool {
 	const jsonSchema = zodToToolParams(editSchema);
 
 	const toolDefinition: ToolDefinition = {
@@ -740,7 +740,7 @@ function createEditTool(fs: IFileSystem): BuiltInTool {
 
 // ─── Public API ─────────────────────────────────────────────────────
 
-function createSearchTool(fs: IFileSystem): BuiltInTool {
+function createSearchTool(fs: ToolFileSystem): BuiltInTool {
 	const jsonSchema = zodToToolParams(searchSchema);
 
 	const toolDefinition: ToolDefinition = {
@@ -785,7 +785,7 @@ function createSearchTool(fs: IFileSystem): BuiltInTool {
  * rules cannot drift.
  */
 async function collectVfsFiles(
-	fs: IFileSystem,
+	fs: ToolFileSystem,
 	scope: { path?: string; paths?: string[]; cwd?: string },
 ): Promise<
 	{ ok: true; files: SearchFileInput[]; oversized: string[] } | { ok: false; error: string }
@@ -806,7 +806,8 @@ async function collectVfsFiles(
 	// Enumerate candidate paths (cheap), then read content for the ones that
 	// pass the path/exclude filters. The VFS is in-memory and size-bounded,
 	// so eager reads are acceptable here.
-	const candidates = fs
+	const view = fs.forOneOperation?.() ?? fs;
+	const candidates = view
 		.getAllPaths()
 		.filter((p) =>
 			prefixes.length > 0 ? prefixes.some((prefix) => p === prefix || p.startsWith(prefix)) : true,
@@ -818,7 +819,7 @@ async function collectVfsFiles(
 	for (const path of candidates) {
 		let content: string;
 		try {
-			content = await fs.readFile(path);
+			content = await view.readFile(path);
 		} catch {
 			continue; // unreadable / directory / vanished — skip
 		}
@@ -849,7 +850,7 @@ function withOversizedNote(output: string, oversized: readonly string[]): string
 	return `${output}\n[skipped ${oversized.length} file(s) > ${limitMiB} MiB: ${listed}${more}]`;
 }
 
-function createFindSymbolTool(fs: IFileSystem): BuiltInTool {
+function createFindSymbolTool(fs: ToolFileSystem): BuiltInTool {
 	return {
 		toolDefinition: {
 			type: "function",
@@ -886,7 +887,7 @@ function createFindSymbolTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-function createAstQueryTool(fs: IFileSystem): BuiltInTool {
+function createAstQueryTool(fs: ToolFileSystem): BuiltInTool {
 	return {
 		toolDefinition: {
 			type: "function",
@@ -921,7 +922,7 @@ function createAstQueryTool(fs: IFileSystem): BuiltInTool {
 	};
 }
 
-export function createBuiltInTools(fs: IFileSystem): Map<string, BuiltInTool> {
+export function createBuiltInTools(fs: ToolFileSystem): Map<string, BuiltInTool> {
 	const map = new Map<string, BuiltInTool>();
 	const readOnly = (tool: BuiltInTool): BuiltInTool => ({
 		...tool,

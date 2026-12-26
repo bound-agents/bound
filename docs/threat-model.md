@@ -79,6 +79,11 @@ Current defenses:
   connector bindings to that user. It also scopes saved tool results, event bodies, stored media, and
   uploads in the `files` table; files of these kinds with no recorded owner are readable by the
   operator only. This scoping is not yet a complete isolation boundary.
+- The `bms_*` file tools and searches, `show`, skill imports, and `file_ref` blocks apply the same
+  ownership rule. Another user's file looks like a missing one, also through a link. In the
+  directories that hold these files, a non-operator's agent can change only files that user already
+  owns. When a stored file is loaded into the workspace, a path that contains `..` or passes through a
+  link cannot make it replace another user's file.
 - Tasks record an owner. Through the agent's `task` and `cancel` tools, a user's thread can update or
   cancel only that user's scheduled tasks. Operator threads, system-owned threads, and system-owned
   tasks can change the operator's tasks and system tasks, including tasks with no recorded owner, but
@@ -97,14 +102,17 @@ Gaps:
   `query`. System-owned threads include webhook, RSS, and check deliveries and connector bindings the
   operator attached, so untrusted text in one can request those reads.
 - `query` does not scope memory or ordinary workspace files, which all users share.
-- File ownership is enforced only in `query`
+- File ownership is not enforced everywhere
   ([#865](https://github.com/bound-agents/bound/issues/865)). Another user's saved tool results,
   event bodies, stored media, and uploads, and every saved refusal request, stay reachable through:
-  - the `bms_*` file tools and the `show` tool;
   - the `bms_bash` guest, which mounts the whole workspace;
-  - `file_ref` blocks, which load any stored file by its ID;
-  - `/api/sandbox/file`, which reads and writes any workspace path without authentication;
+  - `bms` MCP servers, whose guests mount the same workspace;
+  - the built-in document viewer, which opens any workspace path;
+  - `/api/files`, which lists and reads every user's stored files as the operator, without sign-in;
+  - `/api/sandbox/file`, which reads and writes any workspace path without authentication, and
+    `boundless_copy`, which uses it with a path the agent chooses;
   - web terminals, which mount the same workspace.
+- A copy made through one of those routes into the shared workspace is an ordinary shared file.
 - The web UI has no approval prompt, so a `confirm` list blocks its tools outright on daemon-run
   servers ([#839](https://github.com/bound-agents/bound/issues/839)).
 
@@ -417,8 +425,9 @@ Current defenses:
 - Bound does not log captures or add them to context itself, and HTTP headers are not saved.
 - Agents, guest code, web terminals, and the sandbox file API can read, copy, and delete captures, but
   cannot create, change, move, or replace them.
-- `query` shows captures only to the operator and system-owned work. They have no recorded owner, so
-  even the user whose request was refused cannot read them that way.
+- `query`, the `bms_*` file tools, and `show` expose captures only to the operator and system-owned
+  work. They have no recorded owner, so even the user whose request was refused cannot read them that
+  way.
 - Retention is bounded by age and count per originating host, and continues after capture is disabled.
   Bodies over 1 MiB are not saved.
 - Captures that older versions left in the data directory stay on that host and are pruned the same
@@ -430,8 +439,9 @@ Gaps:
 - A capture holds the full prompt in plain text, including memory, tool results, and file contents.
 - Captures replicate to every host in the cluster, in the `files` table and the change log.
 - Any user who can direct an agent can still read every capture, including those from other users'
-  conversations, through the `bms_*` file tools, `show`, `bms_bash`, web terminals, and
-  `/api/sandbox/file` ([#865](https://github.com/bound-agents/bound/issues/865)). Unscoped file
+  conversations, through `bms_bash`, `bms` MCP servers, the document viewer, `boundless_copy`, web
+  terminals, `/api/files`, and `/api/sandbox/file`
+  ([#865](https://github.com/bound-agents/bound/issues/865)). The operator's own unscoped file
   searches include them, and guest code can send them out if the network policy allows it.
 - The same callers can delete captures, so a capture is not a tamper-proof record.
 - A deletion is stored when the run ends. If the daemon restarts first, the capture comes back.

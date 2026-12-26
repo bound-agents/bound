@@ -279,6 +279,8 @@ describe("query conversation scope (#843)", () => {
 			["f-bob-up", "/home/user/uploads/b.pdf", BOB],
 			["f-bob-wake", "/home/user/.wakeup-payloads/b.txt", BOB],
 			["f-capture", "/home/user/.refusal-captures/site/0000000000001-a.body", null],
+			// What a workspace save stores when it takes a loaded media file for a new one.
+			["f-flushed", "/shown-media/x/b.png", null],
 			["f-old", "/home/user/.tool-results/old.txt", null],
 			["f-shared", "/home/user/notes.md", null],
 			["f-shared-bob", "/home/user/uploads-notes.md", BOB],

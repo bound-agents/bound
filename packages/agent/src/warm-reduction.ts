@@ -17,6 +17,7 @@ import {
 	substituteUnsupportedBlocks,
 } from "./content-substitution";
 import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
+import type { ReadCaller } from "./task-ownership";
 
 /**
  * Charge images already inline in the carried (cached) prefix against the
@@ -49,8 +50,9 @@ export function substituteWarmDelta(params: {
 	carried: ReadonlyArray<LLMMessage>;
 	targetCapabilities: BackendCapabilities | undefined;
 	db: Database;
+	caller: ReadCaller;
 }): { messages: LLMMessage[]; substituted: number } {
-	const { delta, carried, targetCapabilities, db } = params;
+	const { delta, carried, targetCapabilities, db, caller } = params;
 	if (!targetCapabilities || delta.length === 0) return { messages: delta, substituted: 0 };
 	// Only a request without any carried images can use cold's single-image
 	// exception. A warm turn cannot admit that exception a second time.
@@ -60,7 +62,7 @@ export function substituteWarmDelta(params: {
 	let substituted = 0;
 	for (let i = delta.length - 1; i >= 0; i--) {
 		const msg = delta[i];
-		const next = substituteUnsupportedBlocks({ msg, targetCapabilities, db, imageBudget });
+		const next = substituteUnsupportedBlocks({ msg, targetCapabilities, db, caller, imageBudget });
 		if (next !== msg) {
 			substituted++;
 			recordMessageSourceId(next, getMessageSourceId(msg));

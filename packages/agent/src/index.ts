@@ -51,6 +51,7 @@ export type { AssemblyClock, AssemblyContext, ContextParams } from "./context-as
 export { assembleContext, frozenClock, realTimeClock } from "./context-assembly";
 export * from "./credentials/index.js";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
+export { createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
 export { createGuestLayerRelayReader } from "./guest-layer-relay";
 export { extractInboundTurnContext, HandleMessageTracker } from "./handle-message-tracker";

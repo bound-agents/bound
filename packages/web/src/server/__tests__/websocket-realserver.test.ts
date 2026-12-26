@@ -824,6 +824,83 @@ describe("websocket real-server protocol", () => {
 		]);
 	});
 
+	it("#865: media the operator sends into another user's thread belongs to that user", async () => {
+		seedFile("op-png", "/home/user/uploads/op.png", PNG_1X1, 1, 68);
+		seedFile("op-txt", "/home/user/uploads/op.txt", "hello", 0, 5);
+		seedFile("plain", "/home/user/plain.txt", "shared", 0, 6);
+		seedThread(srv.db, "thread-bob");
+		srv.db.run("UPDATE threads SET user_id = 'bob' WHERE id = 'thread-bob'");
+		const c = await connect();
+		await c.subscribe("thread-bob");
+		c.send({
+			type: "message:send",
+			thread_id: "thread-bob",
+			content: [
+				{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } },
+			],
+			file_ids: ["op-png", "op-txt", "plain"],
+		});
+		await c.waitFor((f) => f.type === "message:created", "echoed message:created");
+		const row = srv.db
+			.query("SELECT content FROM messages WHERE thread_id = 'thread-bob' AND role = 'user'")
+			.get() as { content: string };
+		const blocks = JSON.parse(row.content) as Array<Record<string, unknown>>;
+		const owned = srv.db
+			.query("SELECT id, path, content FROM files WHERE created_by = 'bob' ORDER BY path")
+			.all() as Array<{ id: string; path: string; content: string }>;
+		expect(owned.map((f) => f.content).sort()).toEqual([PNG_1X1, PNG_1X1, "hello"].sort());
+		for (const block of blocks.slice(0, 2)) {
+			const id = (block.source as { file_id: string }).file_id;
+			expect(owned.map((f) => f.id)).toContain(id);
+		}
+		expect(owned.some((f) => String(blocks[2].text).includes(f.path))).toBe(true);
+		expect(blocks[3].text).toContain("/home/user/plain.txt");
+		// The operator's originals are untouched.
+		expect(srv.db.query("SELECT created_by FROM files WHERE id = 'op-png'").get()).toEqual({
+			created_by: USER_ID,
+		});
+	});
+
+	it("#865: a rejected message leaves no copy of its attachments", async () => {
+		seedFile("op-txt", "/home/user/uploads/op.txt", "hello", 0, 5);
+		seedThread(srv.db, "thread-bob");
+		srv.db.run("UPDATE threads SET user_id = 'bob' WHERE id = 'thread-bob'");
+		const c = await connect();
+		await c.subscribe("thread-bob");
+		c.send({
+			type: "message:send",
+			thread_id: "thread-bob",
+			content: [
+				{
+					type: "document",
+					source: { type: "base64", media_type: "video/x-matroska", data: "QUFB" },
+					text_representation: "clip",
+				},
+			],
+			file_ids: ["op-txt"],
+		});
+		const err = await c.waitFor((f) => f.type === "error", "error frame");
+		expect(err.code).toBe("unsupported_media_type");
+		expect(srv.db.query("SELECT id FROM files").all()).toEqual([{ id: "op-txt" }]);
+	});
+
+	it("#865: an attachment without stored content is not copied as an empty file", async () => {
+		seedFile("op-gone", "/home/user/uploads/gone.txt", "", 0, 5);
+		srv.db.run("UPDATE files SET content = NULL WHERE id = 'op-gone'");
+		seedThread(srv.db, "thread-bob");
+		srv.db.run("UPDATE threads SET user_id = 'bob' WHERE id = 'thread-bob'");
+		const c = await connect();
+		await c.subscribe("thread-bob");
+		c.send({
+			type: "message:send",
+			thread_id: "thread-bob",
+			content: "see attached",
+			file_ids: ["op-gone"],
+		});
+		await c.waitFor((f) => f.type === "message:created", "echoed message:created");
+		expect(srv.db.query("SELECT id FROM files").all()).toEqual([{ id: "op-gone" }]);
+	});
+
 	it("#382: keeps file_ids order for mixed image and text attachments", async () => {
 		seedFile("mix-txt", "/home/user/uploads/notes.txt", "hello", 0, 5);
 		seedFile("mix-png", "/home/user/uploads/pic.png", PNG_1X1, 1, 68);

@@ -1798,6 +1798,7 @@ function assembleContextInner(
 	let finalAnnotated = annotated;
 	if (targetCapabilities) {
 		const imageBudget = createInlineImageBudget();
+		const caller = { threadId, taskId: params.taskId, operatorUserId: params.operatorUserId };
 		finalAnnotated = annotated.slice();
 		for (let i = annotated.length - 1; i >= 0; i--) {
 			const msg = annotated[i];
@@ -1805,6 +1806,7 @@ function assembleContextInner(
 				msg,
 				targetCapabilities,
 				db,
+				caller,
 				imageBudget,
 			});
 			if (substituted !== msg) finalTokens[i] = countContentTokens(substituted.content);

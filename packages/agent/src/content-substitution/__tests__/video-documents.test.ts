@@ -12,7 +12,7 @@ describe("substituteUnsupportedBlocks — video/audio documents (#486)", () => {
 
 	function run(blocks: unknown[]): unknown[] {
 		const msg: LLMMessage = { role: "user", content: JSON.stringify(blocks) };
-		return substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db })
+		return substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db, caller: {} })
 			.content as unknown[];
 	}
 

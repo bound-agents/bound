@@ -126,6 +126,11 @@ export class InMemoryFs implements IFileSystem {
 		return resolved;
 	}
 
+	async resolveLinks(path: string): Promise<string> {
+		assertValidPath(path, "open");
+		return this.resolve(path, true, "open");
+	}
+
 	getAllPaths(): string[] {
 		return [...this.nodes.keys()];
 	}

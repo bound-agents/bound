@@ -53,6 +53,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 						msg,
 						targetCapabilities: NO_VISION,
 						db,
+						caller: {},
 					});
 					db.close();
 					return out === msg; // strict identity — passthrough returns the same object
@@ -73,6 +74,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
+			caller: {},
 		});
 		expect(out).toBe(msg);
 		db.close();
@@ -104,6 +106,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 						msg,
 						targetCapabilities: NO_VISION,
 						db,
+						caller: {},
 					});
 					db.close();
 					if (!Array.isArray(out.content)) return false;
@@ -132,6 +135,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
+			caller: {},
 		});
 		const outBlock = (out.content as Array<{ type: string }>)[0];
 		expect(outBlock).toBe(block);
@@ -154,6 +158,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
+			caller: {},
 		});
 		const outBlock = (out.content as Array<{ type: string; text?: string }>)[0];
 		expect(outBlock.type).toBe("text");
@@ -175,6 +180,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
+			caller: {},
 		});
 		const outBlock = (out.content as Array<{ type: string; text?: string }>)[0];
 		expect(outBlock.type).toBe("text");
@@ -193,10 +199,10 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			content: blocks as unknown as LLMMessage["content"],
 		};
 		const a = JSON.stringify(
-			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db }),
+			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db, caller: {} }),
 		);
 		const b = JSON.stringify(
-			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db }),
+			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db, caller: {} }),
 		);
 		expect(a).toBe(b);
 		db.close();
@@ -213,6 +219,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
+			caller: {},
 		});
 		const outBlock = (out.content as Array<{ type: string }>)[0];
 		expect(outBlock).toBe(block);
@@ -234,6 +241,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: VISION,
 			db,
+			caller: {},
 		});
 		// With vision support and base64 source, the block should pass
 		// through without alteration.

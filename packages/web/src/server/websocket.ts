@@ -75,6 +75,7 @@ import {
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
 	SESSION_WELCOME_FRAME,
+	SYSTEM_TASK_OWNER,
 } from "@bound/shared";
 import {
 	isSupportedVideoMediaType,
@@ -84,6 +85,7 @@ import {
 	normalizeMediaType,
 	sniffVideoMediaType,
 } from "@bound/shared/attachment-media";
+import { canUserReadFile } from "@bound/shared/file-ownership";
 import {
 	plainShellOutput,
 	SESSION_CAPABILITY_TOOL_OUTPUT,
@@ -197,6 +199,41 @@ export function resolveFileAttachmentBlocks(
 		}
 	}
 	return blocks;
+}
+
+/**
+ * File ids to attach to a message in a thread of `threadUserId`. A user-owned
+ * file that user may not read (the operator's own upload, sent into their
+ * thread) is copied for them, or their agent could not open it (#865). One whose
+ * content is not stored here has nothing to copy and stays a plain reference.
+ */
+async function shareAttachments(
+	db: Database,
+	siteId: string,
+	fileIds: readonly string[],
+	threadUserId: string,
+	hostOrigin: string,
+): Promise<string[]> {
+	const reader = new Set([threadUserId]);
+	const shared: string[] = [];
+	for (const fileId of fileIds) {
+		const file = findFileByIdActive(db, fileId);
+		if (!file || file.content === null || canUserReadFile(file, reader)) {
+			shared.push(fileId);
+			continue;
+		}
+		const binary = file.is_binary === 1;
+		shared.push(
+			await storeFile(db, siteId, {
+				name: file.path.split("/").pop() ?? "attachment",
+				mimeType: binary ? "application/octet-stream" : "text/plain",
+				data: new Uint8Array(Buffer.from(file.content, binary ? "base64" : "utf8")).buffer,
+				createdBy: threadUserId,
+				hostOrigin,
+			}),
+		);
+	}
+	return shared;
 }
 
 /**
@@ -1587,6 +1624,17 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				return;
 			}
 
+			// System threads act for the operator, who can already read every file.
+			const mediaOwner = thread.user_id === SYSTEM_TASK_OWNER ? defaultUserId : thread.user_id;
+			// Called once nothing can reject the message, so no copy is left behind.
+			const blocksForReader = async () =>
+				mediaOwner === defaultUserId
+					? attachmentBlocks
+					: resolveFileAttachmentBlocks(
+							db,
+							await shareAttachments(db, siteId, fileIds, mediaOwner, hostOrigin),
+						);
+
 			let persistedContent: string;
 			if (typeof msg.content === "string") {
 				// Text prompt: file_ids follow the text in order. Image files ride
@@ -1594,7 +1642,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				// files stay formatted text attachment lines.
 				const blocks: Array<Record<string, unknown>> = [];
 				if (msg.content.trim()) blocks.push({ type: "text", text: msg.content });
-				blocks.push(...attachmentBlocks);
+				blocks.push(...(await blocksForReader()));
 				persistedContent = serializePromptBlocks(blocks);
 			} else {
 				// Block prompt (image/document attachments). Rewrite any inline
@@ -1643,7 +1691,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 								bytes.byteOffset,
 								bytes.byteOffset + bytes.byteLength,
 							) as ArrayBuffer,
-							createdBy: defaultUserId,
+							createdBy: mediaOwner,
 							hostOrigin,
 						});
 						if (isVideo && block.type === "image") {
@@ -1669,7 +1717,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				}
 				// file_ids follow the prompt blocks in order: image files as
 				// file_ref image blocks, other files as text attachment lines.
-				blocks.push(...attachmentBlocks);
+				blocks.push(...(await blocksForReader()));
 				persistedContent = serializePromptBlocks(blocks);
 			}
 

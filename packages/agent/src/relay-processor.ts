@@ -209,6 +209,7 @@ import { RecentKeys } from "./recent-keys.js";
 import { fromEventBus } from "./rx-utils.js";
 import { clientToolTargetRef } from "./satellite-routing.js";
 import { SatelliteTransferStore } from "./satellite-transfer.js";
+import { hostOperatorUserId } from "./task-ownership.js";
 import type { AgentLoopConfig } from "./types.js";
 import { deliverNotificationWakeup } from "./wakeup-routing.js";
 import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
@@ -3604,7 +3605,10 @@ export class RelayProcessor {
 				// the driver compares against its own endpoint, not a backend model.
 				fallback_policy: payload.fallback_policy,
 				fallback_models: payload.fallback_models,
-				resolveFileRef: createFileRefResolver(this.db),
+				resolveFileRef: createFileRefResolver(this.db, {
+					threadId: payload.threadId,
+					operatorUserId: hostOperatorUserId(this.appCtx?.config),
+				}),
 				signal: abortController.signal,
 			});
 

@@ -1798,12 +1798,12 @@ describe("createFileRefResolver", () => {
 			},
 			siteId,
 		);
-		const resolve = createFileRefResolver(db);
+		const resolve = createFileRefResolver(db, {});
 		expect(resolve(fileId)).toBe("ZmFrZS1iYXNlNjQ=");
 	});
 
 	it("returns null for a missing file id", () => {
-		const resolve = createFileRefResolver(db);
+		const resolve = createFileRefResolver(db, {});
 		expect(resolve("does-not-exist")).toBeNull();
 	});
 
@@ -1825,7 +1825,7 @@ describe("createFileRefResolver", () => {
 			},
 			siteId,
 		);
-		const resolve = createFileRefResolver(db);
+		const resolve = createFileRefResolver(db, {});
 		expect(resolve(fileId)).toBeNull();
 	});
 
@@ -1846,7 +1846,7 @@ describe("createFileRefResolver", () => {
 			},
 			siteId,
 		);
-		const resolve = createFileRefResolver(db);
+		const resolve = createFileRefResolver(db, {});
 		expect(resolve(fileId)).toBeNull();
 	});
 });

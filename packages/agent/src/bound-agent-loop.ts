@@ -184,6 +184,7 @@ import { formatRouteFailureChain, type RouteFailureStep } from "./route-failure-
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
+import { hostOperatorUserId } from "./task-ownership";
 import {
 	resolveThinkToolChoice,
 	THINK_FORCE_SCAN_LIMIT,
@@ -1210,7 +1211,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// driver's inline credit redemption sees the policy + ordered candidate
 			// list. For a remote turn the relay carrier copies these through.
 			...this.resolveFallbackFields(resolution),
-			resolveFileRef: createFileRefResolver(this.ctx.db),
+			resolveFileRef: createFileRefResolver(this.ctx.db, {
+				threadId: this.config.threadId,
+				taskId: this.config.taskId,
+				operatorUserId: hostOperatorUserId(this.ctx.config),
+			}),
 			signal: silenceAbortController.signal,
 		};
 		// Pre-call budget measurement (#383): prefer the provider's exact count

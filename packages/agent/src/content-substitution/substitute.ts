@@ -9,6 +9,8 @@ import {
 	PROVIDER_IMAGE_BASE64_MAX_BYTES,
 	PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES,
 } from "@bound/llm";
+import { readFileRef } from "../file-access";
+import type { ReadCaller } from "../task-ownership";
 
 /**
  * Aggregate inline-image budget shared across every message of ONE request.
@@ -60,6 +62,8 @@ export interface SubstituteUnsupportedBlocksParams {
 	targetCapabilities: BackendCapabilities;
 	/** DB handle for resolving `file_ref` source blocks. */
 	db: Database;
+	/** Who the request is for: a `file_ref` they may not read resolves as missing (#865). */
+	caller: ReadCaller;
 	/**
 	 * Request-wide inline-image budget. Omitted → only the per-image cap
 	 * applies. Images within a message are charged last-to-first, matching the
@@ -69,7 +73,7 @@ export interface SubstituteUnsupportedBlocksParams {
 }
 
 export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksParams): LLMMessage {
-	const { msg, targetCapabilities, db, imageBudget } = params;
+	const { msg, targetCapabilities, db, caller, imageBudget } = params;
 
 	// Try to parse content as ContentBlock[] (may be a JSON string or already an array).
 	let blocks: Array<{ type: string; [key: string]: unknown }> | null = null;
@@ -123,17 +127,14 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 
 			// file_ref documents: resolve from files table.
 			if (source?.type === "file_ref" && source.file_id) {
-				const fileRow = db
-					.query("SELECT content, is_binary FROM files WHERE id = ? AND deleted = 0")
-					.get(source.file_id) as { content: string | null; is_binary: number } | null;
-
-				if (fileRow?.content) {
+				const content = readFileRef(db, source.file_id, caller);
+				if (content) {
 					return {
 						type: "document" as const,
 						source: {
 							type: "base64" as const,
 							media_type: source.media_type ?? "application/octet-stream",
-							data: fileRow.content,
+							data: content,
 						},
 						text_representation:
 							typeof block.text_representation === "string"
@@ -179,11 +180,8 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 				return block;
 			}
 			if (source?.type === "file_ref" && source.file_id) {
-				const fileRow = db
-					.query("SELECT content, is_binary FROM files WHERE id = ? AND deleted = 0")
-					.get(source.file_id) as { content: string | null; is_binary: number } | null;
-
-				if (!fileRow?.content) {
+				const content = readFileRef(db, source.file_id, caller);
+				if (!content) {
 					return {
 						type: "text" as const,
 						text: `[Image file unavailable: ${source.file_id}]`,
@@ -196,16 +194,16 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 				// into history would otherwise wedge its thread permanently: every
 				// subsequent turn re-hydrates the same block and dies at the same
 				// validation. Degrade to a labeled placeholder instead.
-				if (fileRow.content.length > PROVIDER_IMAGE_BASE64_MAX_BYTES) {
+				if (content.length > PROVIDER_IMAGE_BASE64_MAX_BYTES) {
 					const description = typeof block.description === "string" ? block.description : "image";
 					return {
 						type: "text" as const,
-						text: `[Image omitted: ${description} — ${fileRow.content.length} bytes base64 exceeds the provider 5 MB image limit]`,
+						text: `[Image omitted: ${description} — ${content.length} bytes base64 exceeds the provider 5 MB image limit]`,
 					};
 				}
-				if (!admitImage(imageBudget, fileRow.content.length)) {
+				if (!admitImage(imageBudget, content.length)) {
 					const description = typeof block.description === "string" ? block.description : "image";
-					return budgetPlaceholder(description, fileRow.content.length);
+					return budgetPlaceholder(description, content.length);
 				}
 				const mediaType = (source.media_type ?? "image/jpeg") as
 					"image/jpeg" | "image/png" | "image/gif" | "image/webp";
@@ -214,7 +212,7 @@ export function substituteUnsupportedBlocks(params: SubstituteUnsupportedBlocksP
 					source: {
 						type: "base64" as const,
 						media_type: mediaType,
-						data: fileRow.content,
+						data: content,
 					},
 					description: block.description,
 				};

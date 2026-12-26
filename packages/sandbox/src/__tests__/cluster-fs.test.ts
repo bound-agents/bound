@@ -343,6 +343,94 @@ describe("hydrateWorkspace", () => {
 		await hydrateWorkspace(fs, db);
 		expect((await fs.stat("/home/user/old.txt")).mtime.toISOString()).toBe(modifiedAt);
 	});
+
+	// #865: a media row's path contains a URL its creator chose.
+	const UPLOAD = "/home/user/uploads/alice.txt";
+	const ESCAPING = `mcp-resource/bob#https://h/?q=/../../../../..${UPLOAD}`;
+
+	test("#865: skips a row whose stored path leaves its own place", async () => {
+		insertFile(db, UPLOAD, "alice's");
+		insertFile(db, ESCAPING, "bob's");
+		// This one would land on a directory and stop every later row from loading.
+		insertFile(db, "shown-media/bob/../../home/user/uploads", "bob's");
+		insertFile(db, "mcp-resource/ok#https://h/a.txt", "loaded");
+		await hydrateWorkspace(fs, db);
+		expect(await fs.readFile(UPLOAD)).toBe("alice's");
+		expect(await fs.readFile("/mcp-resource/ok#https:/h/a.txt")).toBe("loaded");
+
+		await rehydrateWorkspaceIncremental(fs, db, "2000-01-01T00:00:00.000Z");
+		expect(await fs.readFile(UPLOAD)).toBe("alice's");
+	});
+
+	test("#865: an escaping row is not saved over the file it points at by an overlapping run", async () => {
+		insertFile(db, UPLOAD, "alice's");
+		await hydrateWorkspace(fs, db);
+		const before = await snapshotWorkspace(fs);
+		// Another run hydrates the new row while this one is under way.
+		insertFile(db, ESCAPING, "bob's");
+		await rehydrateWorkspaceIncremental(fs, db, "2000-01-01T00:00:00.000Z");
+		const after = await snapshotWorkspace(fs);
+		const bus = new TypedEventEmitter();
+		await persistWorkspaceChanges(db, "test-site", before, after, bus, undefined, fs);
+		expect(db.query("SELECT content FROM files WHERE path = ?").get(UPLOAD)).toEqual({
+			content: "alice's",
+		});
+	});
+
+	// #865: each link leads from a shared path to Alice's upload, or to a place an upload could go.
+	const LINKED: Array<[string, string, string, string]> = [
+		["a linked file", UPLOAD, "/home/user/latest", "/home/user/latest"],
+		["a linked directory", "/home/user/uploads", "/home/user/dir", "/home/user/dir/alice.txt"],
+		["a link from one upload to another", UPLOAD, "/home/user/uploads/b", "/home/user/uploads/b"],
+		["a link to the directory itself", "/home/user/uploads", "/home/user/dir", "/home/user/dir"],
+	];
+	test.each(LINKED)(
+		"#865: a newer row is not saved over an upload through %s",
+		async (_name, target, link, path) => {
+			insertFile(db, UPLOAD, "alice's");
+			// Older than the cursor below, so her row is not loaded again after the newer one.
+			db.run("UPDATE files SET modified_at = '2000-01-01T00:00:00.000Z'");
+			await hydrateWorkspace(fs, db);
+			await fs.symlink(target, link);
+			const before = await snapshotWorkspace(fs);
+			// The row syncs in and another run hydrates it while this one is under way.
+			insertFile(db, path, "bob's");
+			insertFile(db, "/home/user/zz-after.txt", "still loads");
+			await rehydrateWorkspaceIncremental(fs, db, "2001-01-01T00:00:00.000Z");
+			const after = await snapshotWorkspace(fs);
+			const bus = new TypedEventEmitter();
+			await persistWorkspaceChanges(db, "test-site", before, after, bus, undefined, fs);
+			const stored = db.query("SELECT content FROM files WHERE path = ?");
+			expect(stored.get(UPLOAD)).toEqual({ content: "alice's" });
+			expect(stored.get(path)).toEqual({ content: "bob's" });
+			expect(await fs.readFile(UPLOAD)).toBe("alice's");
+			expect(await fs.readFile("/home/user/zz-after.txt")).toBe("still loads");
+		},
+	);
+
+	test("#865: a row does not create a file through a dangling link into uploads", async () => {
+		await fs.symlink("/home/user/uploads/new.txt", "/home/user/latest");
+		insertFile(db, "/home/user/latest", "bob's");
+		await hydrateWorkspace(fs, db);
+		expect(await fs.exists("/home/user/uploads/new.txt")).toBe(false);
+	});
+
+	test("#865: an upload is not written into a shared file its path links to", async () => {
+		await fs.writeFile("/home/user/shared.txt", "shared");
+		await fs.symlink("/home/user/shared.txt", UPLOAD);
+		insertFile(db, UPLOAD, "alice's");
+		await hydrateWorkspace(fs, db);
+		expect(await fs.readFile("/home/user/shared.txt")).toBe("shared");
+	});
+
+	test("a row still loads through a link to a shared file", async () => {
+		await fs.writeFile("/home/user/v1.txt", "old");
+		await fs.symlink("v1.txt", "/home/user/current");
+		insertFile(db, "/home/user/current", "new");
+		await hydrateWorkspace(fs, db);
+		expect(await fs.readFile("/home/user/v1.txt")).toBe("new");
+		expect((await fs.lstat("/home/user/current")).isSymbolicLink).toBe(true);
+	});
 });
 
 describe("rehydrateWorkspaceIncremental", () => {
@@ -566,6 +654,7 @@ describe("ClusterFsResult mutation version + memoized snapshot", () => {
 			"readdirWithFileTypes",
 			"readlink",
 			"realpath",
+			"resolveLinks",
 			"getAllPaths",
 			"resolvePath",
 			"assertChangeable", // private delete-only check

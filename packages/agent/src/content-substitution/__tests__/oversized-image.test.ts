@@ -59,7 +59,7 @@ describe("oversized-image provider cap guard", () => {
 				},
 			] as unknown as LLMMessage["content"],
 		};
-		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db });
+		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db, caller: {} });
 		const blocks = out.content as Array<{ type: string; text?: string }>;
 		expect(blocks[0]).toEqual({ type: "text", text: "look at this" });
 		expect(blocks[1].type).toBe("text");
@@ -83,7 +83,7 @@ describe("oversized-image provider cap guard", () => {
 				},
 			] as unknown as LLMMessage["content"],
 		};
-		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db });
+		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db, caller: {} });
 		const blocks = out.content as Array<{
 			type: string;
 			source?: { type: string; data?: string };
@@ -106,7 +106,7 @@ describe("oversized-image provider cap guard", () => {
 				},
 			] as unknown as LLMMessage["content"],
 		};
-		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db });
+		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db, caller: {} });
 		const blocks = out.content as Array<{ type: string; text?: string }>;
 		expect(blocks[0].type).toBe("text");
 		expect(blocks[0].text).toContain("[Image omitted:");
@@ -125,7 +125,7 @@ describe("oversized-image provider cap guard", () => {
 				},
 			] as unknown as LLMMessage["content"],
 		};
-		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db });
+		const out = substituteUnsupportedBlocks({ msg, targetCapabilities: VISION, db, caller: {} });
 		const blocks = out.content as Array<{
 			type: string;
 			source?: { type: string; data?: string };
@@ -166,6 +166,7 @@ describe("request-wide inline image budget", () => {
 				msg: msgs[i],
 				targetCapabilities: VISION,
 				db,
+				caller: {},
 				imageBudget: budget,
 			});
 		}
@@ -218,6 +219,7 @@ describe("request-wide inline image budget", () => {
 			msg,
 			targetCapabilities: VISION,
 			db,
+			caller: {},
 			imageBudget: createInlineImageBudget(IMG_B64 + 10),
 		});
 		expect(kinds(out)).toEqual(["text", "image"]);
