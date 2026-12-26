@@ -383,8 +383,8 @@ copy, and warns that the shared manifest is invalid. To remove it:
    and all layer records have been reset.
 
 Hosts holding an unchanged valid copy do not republish it after removal. An interrupted apply
-still restores this host's last applied copy on its pending paths; removing the shared copy
-does not release those paths as local edits.
+is still undone on its pending paths; removing the shared copy does not release those paths as
+local edits. See [Interrupted applies](#interrupted-applies).
 
 ### Interrupted applies
 
@@ -400,15 +400,26 @@ guest's and the host's clocks nor the guest's clock being set during the apply m
 exception is a guest clock set forward and back again before the apply ends: a half-written file
 stamped in between can then look like a later local edit. If the daemon exits mid-apply, or the
 guest can't be read once the apply has failed (for example because it was stopped), the window has
-no end: every path the apply covered takes the incoming copy, including edits made after the
-interruption, until a later apply completes. If the layer is removed from the cluster while an apply is
-pending, this host publishes nothing for those paths; the next command puts back this host's
-last applied copy of them and drops the pending apply.
+no end: every path in the incoming layer takes the incoming copy, including edits made after the
+interruption, until a later apply completes.
+
+If the layer is removed from the cluster while an apply is pending, the next command undoes the
+apply. Files it wrote, whole or in part, are replaced by what this guest had there before, or
+removed if there was nothing. Files it had not reached stay as they are. A distro image file that
+the apply replaced or deleted does not come back; reinstall the package that provides it. A pending
+path that a newer layer no longer includes is undone the same way.
+
+If Bound can't tell whether a file is this guest's own or was left by the apply, it keeps the file,
+lists it on stderr, and publishes nothing from this host. This happens when the file was edited
+after an interruption with no known end, or when the apply was interrupted under v0.0.350 or
+earlier. If this host's last applied copy can't be loaded, Bound keeps every affected file in the
+same way. Check the listed files, because they can be half written. Then create the
+`clear-apply-<distro>` file described below to keep them as this host's own files.
 
 Use [`boundctl guest-layer`](/bound/operations/cli/#boundctl-guest-layer) from an operator shell
 to list or remove a shared layer. A host that holds the layer unchanged never publishes it again
 on its own. No host deletes applied files from its guest root because of removal, except that
-an interrupted apply restores or deletes the paths it covered.
+an interrupted apply is undone on the paths it covered.
 
 A failed apply is retried after 30 seconds, and the wait doubles after each further failure up
 to 30 minutes. While one is pending, each `bms_bash` command prints on stderr how many paths it

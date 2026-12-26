@@ -826,6 +826,239 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		expect(t.published).toEqual([]);
 	});
 
+	describe("undoing an apply without a loadable base (#925)", () => {
+		/** Rows 1 and 2 applied, row 3 cut short: `base` is row 2, row 1 an ancestor. */
+		async function interrupted() {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const box: { current: GuestLayerRow | null } = { current: null };
+			const t = target(store, () => box.current);
+			const rows: GuestLayerRow[] = [];
+			for (const n of [1, 2, 3]) {
+				box.current = await originRow(store, randomBytes(1000), n);
+				rows.push(box.current);
+				if (n === 3) t.g.dies(1);
+				await t.make().beforeCommand(t.vm);
+			}
+			const state = readGuestLayerState(store, "alpine");
+			expect(state.applying?.paths).toEqual([BIG]);
+			expect(state.base).toBe(rows[1]?.manifest as string);
+			expect(state.ancestors.map((a) => a.manifest)).toContain(rows[0]?.manifest as string);
+			return {
+				store,
+				box,
+				t,
+				base: rows[1] as GuestLayerRow,
+				file: join(store.root, "state-alpine.json"),
+			};
+		}
+
+		for (const lost of ["missing", "invalid", "malformed in the state file", "unknown (held)"])
+			it(`refuses and keeps every file when the base is ${lost}`, async () => {
+				const { store, box, t, base, file } = await interrupted();
+				if (lost === "missing") rmSync(store.objectPath(base.manifest));
+				else if (lost === "invalid") writeFileSync(store.objectPath(base.manifest), "{}");
+				else {
+					const change = lost.startsWith("malformed") ? { base: "zz" } : { base: null, held: true };
+					writeFileSync(
+						file,
+						JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...change }),
+					);
+				}
+				box.current = null;
+				const [state, big] = [readFileSync(file, "utf8"), readFileSync(join(t.g.root, BIG))];
+				const sync = t.make();
+				for (let i = 0; i < 2; i++) {
+					const warning = await sync.beforeCommand(t.vm);
+					expect(warning).toContain("last applied copy cannot be loaded");
+					expect(warning).toContain(join(store.root, "clear-apply-alpine"));
+					expect(existsSync(join(t.g.root, BIG))).toBe(true);
+					expect(Buffer.compare(readFileSync(join(t.g.root, BIG)), big)).toBe(0);
+					expect(readFileSync(file, "utf8")).toBe(state);
+					await sync.onStop(t.vm);
+					expect(t.published).toEqual([]);
+					expect(readFileSync(file, "utf8")).toBe(state);
+				}
+				// The way out: the clear file makes the paths this host's own files.
+				writeFileSync(join(store.root, "clear-apply-alpine"), "");
+				expect(await sync.beforeCommand(t.vm)).toContain("count as local files again");
+				await sync.onStop(t.vm);
+				expect(t.published).toHaveLength(1);
+				const shared = parseManifest(store.readText(t.published[0]?.manifest as string));
+				expect(shared.entries.find((e) => e.path === BIG)).toMatchObject({ size: 500 });
+			});
+
+		it("a host that never had a base removes only what the apply added", async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			let current: GuestLayerRow | null = await originRow(store, randomBytes(1000), 1);
+			const t = target(store, () => current);
+			mkdirSync(join(t.g.root, "opt"));
+			writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+			t.g.dies(1);
+			expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+			current = null;
+			expect(await t.make().beforeCommand(t.vm)).toContain("removed from the cluster");
+			expect(existsSync(join(t.g.root, BIG))).toBe(false);
+			expect(readFileSync(join(t.g.root, "opt/mine"), "utf8")).toBe("mine\n");
+			expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+		});
+
+		type Cut = "untouched" | "partly written" | "fully written";
+		const cuts: Cut[] = ["untouched", "partly written", "fully written"];
+		/** `t.vm` whose guest goes away at the apply, with the shared file in the state `cut`. */
+		const cutVm = (t: ReturnType<typeof target>, cut: Cut) => {
+			let gone = false;
+			const run: GuestRunner = async (argv) => {
+				if (gone) throw new Error("the VM stopped");
+				if (!argv[2]?.includes("apply.tar")) return t.g.run(argv);
+				if (cut === "partly written") t.g.dies(1);
+				if (cut !== "untouched") await t.g.run(argv);
+				gone = true;
+				throw new Error("the VM stopped");
+			};
+			return { ...t.vm, run };
+		};
+		const withoutBig = (store: GuestLayerStore, row: GuestLayerRow, generation: number) => {
+			const m = parseManifest(store.readText(row.manifest));
+			const entries = m.entries.filter((e) => e.path !== BIG);
+			const manifest = store.putBytes(serializeManifest({ ...m, entries }));
+			return { ...row, generation, manifest };
+		};
+		/** This guest has its own opt/big; the apply of a newer shared one was cut short with an unknown end. */
+		async function conflict(cut: Cut, base: boolean, own = true) {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const box: { current: GuestLayerRow | null } = { current: null };
+			const t = target(store, () => box.current);
+			if (base) {
+				box.current = withoutBig(store, await originRow(store, randomBytes(9), 1), 1);
+				await t.make().beforeCommand(t.vm);
+				expect(readGuestLayerState(store, "alpine").base).toBe(box.current.manifest);
+			}
+			mkdirSync(join(t.g.root, "opt"), { recursive: true });
+			const big = join(t.g.root, BIG);
+			if (own) {
+				writeFileSync(big, "mine\n");
+				utimesSync(big, 1_600_000_000, 1_600_000_000);
+			}
+			const shared = await originRow(store, randomBytes(1000), 2);
+			const later = withoutBig(store, shared, 3);
+			box.current = shared;
+			await t.make().beforeCommand(cutVm(t, cut));
+			const { applying } = readGuestLayerState(store, "alpine");
+			expect(applying).toMatchObject({ paths: [BIG], endedAt: null });
+			if (cut !== "untouched")
+				expect(readFileSync(big).length).toBe(cut === "partly written" ? 500 : 1000);
+			collectGuestLayerGarbage(store, [], [later.manifest]);
+			return { store, box, t, big, later, file: join(store.root, "state-alpine.json") };
+		}
+
+		for (const base of [false, true])
+			for (const cut of cuts)
+				it(`puts this guest's own file back when it was ${cut} (${base ? "base lacks it" : "no base"})`, async () => {
+					const { store, box, t, big } = await conflict(cut, base);
+					box.current = null;
+					expect(await t.make().beforeCommand(t.vm)).toContain("removed from the cluster");
+					expect(existsSync(big)).toBe(true);
+					expect(readFileSync(big, "utf8")).toBe("mine\n");
+					expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+				});
+
+		it("restores the first copy after a second apply was cut short too", async () => {
+			const { box, t, big } = await conflict("partly written", false);
+			await t.make().beforeCommand(cutVm(t, "untouched"));
+			box.current = null;
+			expect(await t.make().beforeCommand(t.vm)).toContain("removed from the cluster");
+			expect(readFileSync(big, "utf8")).toBe("mine\n");
+		});
+
+		for (const own of [true, false])
+			it(`keeps a file edited after a window without an end (guest held one before: ${own})`, async () => {
+				const { store, box, t, big, file } = await conflict("partly written", false, own);
+				writeFileSync(big, "edited\n");
+				box.current = null;
+				const sync = t.make();
+				for (let i = 0; i < 2; i++) {
+					const warning = await sync.beforeCommand(t.vm);
+					expect(existsSync(big)).toBe(true);
+					expect(readFileSync(big, "utf8")).toBe("edited\n");
+					expect(warning).toContain(`could not tell`);
+					expect(warning).toContain(`/${BIG}`);
+					expect(warning).toContain(join(store.root, "clear-apply-alpine"));
+					await sync.onStop(t.vm);
+					expect(t.published).toEqual([]);
+				}
+				expect(JSON.parse(readFileSync(file, "utf8")).applying.paths).toEqual([BIG]);
+				writeFileSync(join(store.root, "clear-apply-alpine"), "");
+				expect(await sync.beforeCommand(t.vm)).toContain("count as local files again");
+				await sync.onStop(t.vm);
+				expect(t.published).toHaveLength(1);
+			});
+
+		for (const base of [false, true])
+			for (const cut of cuts)
+				it(`keeps a file ${cut} when a v0.0.350 intent does not say what was there (${base ? "base lacks it" : "no base"})`, async () => {
+					const { box, t, big, file } = await conflict(cut, base);
+					const state = JSON.parse(readFileSync(file, "utf8"));
+					const { paths, startedAt, endedAt } = state.applying;
+					state.applying = { paths, startedAt, endedAt };
+					writeFileSync(file, JSON.stringify(state));
+					const before = readFileSync(big);
+					box.current = null;
+					const sync = t.make();
+					const warning = await sync.beforeCommand(t.vm);
+					expect(existsSync(big)).toBe(true);
+					expect(Buffer.compare(readFileSync(big), before)).toBe(0);
+					expect(warning).toContain(`could not tell`);
+					await sync.onStop(t.vm);
+					expect(t.published).toEqual([]);
+				});
+
+		for (const cut of cuts)
+			it(`a later layer without the path puts this guest's own file back when it was ${cut}`, async () => {
+				const { store, box, t, big, later } = await conflict(cut, false);
+				box.current = later;
+				await t.make().beforeCommand(t.vm);
+				expect(existsSync(big)).toBe(true);
+				expect(readFileSync(big, "utf8")).toBe("mine\n");
+				expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+			});
+
+		it("a later layer without the path is refused while an edited file there cannot be told apart", async () => {
+			const { box, t, big, later } = await conflict("partly written", false);
+			writeFileSync(big, "edited\n");
+			box.current = later;
+			const warning = await t.make().beforeCommand(t.vm);
+			expect(existsSync(big)).toBe(true);
+			expect(readFileSync(big, "utf8")).toBe("edited\n");
+			expect(warning).toContain("could not tell");
+			expect(warning).toContain("clear-apply-alpine");
+			expect(t.published).toEqual([]);
+		});
+
+		it("warns of the pending apply when the row is invalid and equals base", async () => {
+			const { store, box, t, base } = await interrupted();
+			writeFileSync(store.objectPath(base.manifest), "{}");
+			box.current = base;
+			const warning = await t.make().beforeCommand(t.vm);
+			expect(warning).toContain("an interrupted apply");
+			expect(warning).toContain(join(store.root, "clear-apply-alpine"));
+			expect(existsSync(join(t.g.root, BIG))).toBe(true);
+		});
+
+		it("a publish while an apply is pending leaves base as it was, and the apply still completes", async () => {
+			const { store, box, t, base } = await interrupted();
+			box.current = base;
+			writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+			await t.make().onStop(t.vm);
+			expect(t.published).toHaveLength(1);
+			expect(readGuestLayerState(store, "alpine").base).toBe(base.manifest);
+			box.current = t.published[0] as GuestLayerRow;
+			expect(await t.make().beforeCommand(t.vm)).toBeNull();
+			expect(readFileSync(join(t.g.root, BIG)).length).toBe(1000);
+			expect(existsSync(join(t.g.root, "opt/mine"))).toBe(true);
+			expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+		});
+	});
+
 	it("leaves the window open when the guest cannot be read after a failed apply", async () => {
 		const store = new GuestLayerStore(join(tmp(), "store"));
 		const row = await originRow(store, randomBytes(MIB), 1);

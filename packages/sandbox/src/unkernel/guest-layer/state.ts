@@ -11,7 +11,7 @@
  * needs, so a crash between any two writes loses at most work that is redone.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -130,38 +130,150 @@ export interface ApplyIntent {
 	paths: string[];
 	startedAt: number;
 	endedAt: number | null;
+	/**
+	 * Stored manifest of what the guest held at `paths` before the first apply
+	 * touched them (#925); a path it lacks was not in the guest layer. Absent in
+	 * an intent of v0.0.350, and in one that extends such an intent.
+	 */
+	before?: string;
+	/** Stored manifests of what the applies wrote at `paths`, to recognise their files. */
+	wrote?: string[];
+}
+
+interface IntentRecord {
+	before: LayerManifest;
+	wrote: { hash: string; entries: Map<string, LayerEntry> }[];
+}
+
+function intentRecord(store: GuestLayerStore, intent: ApplyIntent): IntentRecord | null {
+	const before = loadManifest(store, intent.before ?? null);
+	if (!before) return null;
+	const wrote = (intent.wrote ?? []).flatMap((hash) => {
+		const m = loadManifest(store, hash);
+		return m ? [{ hash, entries: new Map(m.entries.map((e) => [e.path, e])) }] : [];
+	});
+	return { before, wrote };
+}
+
+/** Whether two entries hold the same content; owners, modes and times aside. */
+function sameContent(a: LayerEntry, b: LayerEntry): boolean {
+	if (a.type === "file") return b.type === "file" && a.hash === b.hash;
+	if (a.type === "symlink") return b.type === "symlink" && a.target === b.target;
+	return a.type === b.type;
+}
+
+/** Whether `found` is `written`, whole or cut short: its bytes are then the start of the file. */
+function isWritten(
+	store: GuestLayerStore,
+	found: LayerEntry,
+	written: LayerEntry | undefined,
+): boolean {
+	if (!written) return false;
+	if (sameContent(found, written)) return true;
+	if (found.type !== "file" || written.type !== "file") return false;
+	if (found.size >= written.size || !store.has(written.hash)) return false;
+	const h = createHash("sha256");
+	for (let at = 0; at < found.size;) {
+		const chunk = store.readSlice(written.hash, at, Math.min(1024 * 1024, found.size - at));
+		if (chunk.length === 0) return false;
+		h.update(chunk);
+		at += chunk.length;
+	}
+	return h.digest("hex") === found.hash;
+}
+
+/** A local change stamped after the interrupted apply ended. */
+function editedAfter(e: LayerEntry | undefined, intent: ApplyIntent): boolean {
+	return !!e && e.type !== "whiteout" && intent.endedAt !== null && e.mtime > intent.endedAt;
 }
 
 /**
- * A capture taken while an interrupted apply is recorded: every intent path
- * whose local entry is missing, a deletion, or has a guest mtime no later than
- * the apply's end is taken from `row` (the incoming manifest, or the host's
- * base when the row is gone), or dropped when it lacks the path, so partial
- * contents are never merged or published. There is no lower bound: a guest
- * clock stepping back mid-apply cannot make a partial file look like an
- * edit, and an older untouched file is one the apply was replacing anyway. A
- * change stamped after the end is a genuine local edit and is kept. A local
- * edit made before the end, and a local deletion of one of those paths, cannot
- * be told apart from the apply's own work and yield to the row.
+ * What an intent for `paths` records beside them (see {@link ApplyIntent}),
+ * given the guest's content `captured` and the entries about to be written. An
+ * earlier intent's record of a path stands, unless the path was edited after
+ * that apply ended. Of the earlier writes, only those still found are kept, so
+ * retries do not pile up objects.
+ */
+export function recordIntent(
+	store: GuestLayerStore,
+	earlier: ApplyIntent | null,
+	captured: LayerManifest,
+	writes: readonly LayerEntry[],
+	paths: ReadonlySet<string>,
+): Pick<ApplyIntent, "before" | "wrote"> {
+	const record = earlier && intentRecord(store, earlier);
+	if (earlier && !record) return {};
+	const known = new Set(earlier?.paths ?? []);
+	const now = captured.entries.filter((e) => paths.has(e.path));
+	const before = new Map((record?.before.entries ?? []).map((e) => [e.path, e]));
+	for (const e of now) {
+		if (!known.has(e.path) || (earlier && editedAfter(e, earlier))) before.set(e.path, e);
+	}
+	const put = (entries: LayerEntry[]) => {
+		const { seen: _, ...rest } = captured;
+		return store.putBytes(serializeManifest({ ...rest, entries }));
+	};
+	const found = (record?.wrote ?? []).filter((w) =>
+		now.some((e) => isWritten(store, e, w.entries.get(e.path))),
+	);
+	const wrote = put(writes.filter((e) => paths.has(e.path)));
+	return {
+		before: put([...before.values()]),
+		wrote: [...new Set([...found.map((w) => w.hash), wrote])],
+	};
+}
+
+/**
+ * A capture taken while an interrupted apply is recorded, without that apply's
+ * work. A change stamped after the apply's end is a genuine local edit and is
+ * kept. There is no lower bound: a guest clock stepping back mid-apply cannot
+ * make a partial file look like an edit.
+ *
+ * Any other intent path that `row` (null when the row is gone) lists is taken
+ * from it, so partial contents are never merged or published. A local edit or
+ * deletion made before the end cannot be told apart there and yields to it.
+ *
+ * A path no row lists must not lose this guest's own file (#925). A file that
+ * is what the guest held before stays; one that is what an apply wrote, or the
+ * start of it, and a missing one become what the guest held before. Anything
+ * else is an edit or damage: it stays and is returned in `unsure`, and the
+ * caller must not publish or delete it. An intent without a record takes `base`
+ * for what the guest held, and cannot recognise what the apply wrote.
  */
 export function resolveApplyIntent(
+	store: GuestLayerStore,
 	local: LayerManifest,
-	intent: ApplyIntent | null,
-	row: LayerManifest,
-): LayerManifest {
-	if (!intent) return local;
-	const l = new Map(local.entries.map((e) => [e.path, e]));
-	const r = new Map(row.entries.map((e) => [e.path, e]));
+	intent: ApplyIntent,
+	row: LayerManifest | null,
+	base: LayerManifest | null,
+): { manifest: LayerManifest; unsure: string[] } {
+	const record = intentRecord(store, intent);
+	const byPath = (m: LayerManifest | null | undefined) =>
+		new Map((m?.entries ?? []).map((e) => [e.path, e]));
+	const l = byPath(local);
+	const r = byPath(row);
+	const before = byPath(record ? record.before : base);
+	const unsure: string[] = [];
 	for (const path of intent.paths) {
-		const le = l.get(path);
-		const partial =
-			!le || le.type === "whiteout" || intent.endedAt === null || le.mtime <= intent.endedAt;
-		if (!partial) continue;
-		const re = r.get(path);
-		if (re) l.set(path, re);
+		const found = l.get(path);
+		if (editedAfter(found, intent)) continue;
+		const shared = r.get(path);
+		if (shared) {
+			l.set(path, shared);
+			continue;
+		}
+		const was = before.get(path);
+		if (found && found.type !== "whiteout") {
+			const ours = record?.wrote.some((w) => isWritten(store, found, w.entries.get(path)));
+			if (!ours) {
+				if (!was || !sameContent(found, was)) unsure.push(path);
+				continue;
+			}
+		}
+		if (was) l.set(path, was);
 		else l.delete(path);
 	}
-	return normalizeManifest({ ...local, entries: [...l.values()] });
+	return { manifest: normalizeManifest({ ...local, entries: [...l.values()] }), unsure };
 }
 
 function parseIntent(value: unknown): ApplyIntent | null {
@@ -172,6 +284,9 @@ function parseIntent(value: unknown): ApplyIntent | null {
 		paths: v.paths.filter((p): p is string => typeof p === "string"),
 		startedAt: v.startedAt,
 		endedAt: typeof v.endedAt === "number" ? v.endedAt : null,
+		...(isObjectHash(v.before) && Array.isArray(v.wrote)
+			? { before: v.before, wrote: v.wrote.filter(isObjectHash) }
+			: {}),
 	};
 }
 
@@ -275,10 +390,16 @@ function readStateFile(
 					: null,
 			pending: Array.isArray(raw.pending) ? raw.pending.filter(isObjectHash) : [],
 			applying: parseIntent(raw.applying),
-			...(raw.held === true ? { held: true } : {}),
+			// A base that was there but cannot be told is not "no base" (#925).
+			...(raw.held === true || (raw.base !== null && !isObjectHash(raw.base))
+				? { held: true }
+				: {}),
 		};
 		const count = (value: unknown) => (Array.isArray(value) ? value.length : value ? -1 : 0);
+		const intent = raw.applying as Record<string, unknown> | null | undefined;
 		const whole =
+			(intent?.before ?? null) === (state.applying?.before ?? null) &&
+			count(intent?.wrote) === (state.applying?.wrote?.length ?? 0) &&
 			(raw.base ?? null) === state.base &&
 			(raw.published ?? null) === state.published &&
 			count(raw.pending) === state.pending.length &&
@@ -895,7 +1016,8 @@ export function planPublish(options: {
 /**
  * Delete objects no recorded manifest needs. The store is shared by every
  * distro, so besides `states` every `state-<distro>.json` in it counts (#945).
- * Kept: the manifests `base`, `published` and every `pending` entry (and
+ * Kept: the manifests `base`, `published`, every `pending` entry and those a
+ * pending apply's intent records (and
  * `extra`, e.g. the row's manifest and one being captured), every object they
  * name, partial downloads of those objects, and of each ancestor not evicted
  * the manifest alone. A pending manifest not yet in the store keeps every partial
@@ -944,9 +1066,14 @@ function collectUnlocked(
 	);
 	const parts = new Set<string>();
 	let keepAllParts = false;
-	const roots = [...states.flatMap((s) => [s.base, s.published, ...s.pending]), ...extra].filter(
-		isObjectHash,
-	);
+	const named = states.flatMap((s) => [
+		s.base,
+		s.published,
+		...s.pending,
+		s.applying?.before,
+		...(s.applying?.wrote ?? []),
+	]);
+	const roots = [...named, ...extra].filter(isObjectHash);
 	const pending = new Set(states.flatMap((s) => s.pending));
 	for (const hash of roots) {
 		keep.add(hash);

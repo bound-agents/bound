@@ -47,6 +47,7 @@ import {
 	noteMergedPublish,
 	planPublish,
 	readGuestLayerState,
+	recordIntent,
 	resolveApplyIntent,
 	writeGuestLayerState,
 } from "./state";
@@ -155,10 +156,6 @@ async function guestClock(run: GuestRunner): Promise<{ wall: number; uptime: num
 	}
 }
 
-function emptyLike(m: LayerManifest): LayerManifest {
-	return { ...m, entries: [] };
-}
-
 export class GuestLayerSync {
 	private readonly states = new Map<string, GuestLayerState>();
 	private readonly warnings: string[] = [];
@@ -216,14 +213,26 @@ export class GuestLayerSync {
 	}
 
 	/**
-	 * The capture with an interrupted apply's partial paths taken from the row
-	 * (see resolveApplyIntent). With the row gone they fall back to this host's
-	 * base, so a deleted row never turns partial paths into published deletions.
+	 * The capture without an interrupted apply's work (see resolveApplyIntent).
+	 * Without a row only {@link revertIntent} may decide what those paths
+	 * become, so the capture is returned as it is; an unloadable row is refused
+	 * by planPublish.
 	 */
-	private resolved(state: GuestLayerState, local: LayerManifest, row: GuestLayerRow | null) {
-		if (!state.applying) return local;
-		const incoming = loadManifest(this.options.store, row ? row.manifest : state.base);
-		return resolveApplyIntent(local, state.applying, incoming ?? emptyLike(local));
+	private resolved(
+		state: GuestLayerState,
+		local: LayerManifest,
+		row: GuestLayerRow | null,
+	): { manifest: LayerManifest; unsure: string[] } {
+		const { store } = this.options;
+		const incoming = state.applying && row && loadManifest(store, row.manifest);
+		if (!state.applying || !incoming) return { manifest: local, unsure: [] };
+		const base = loadManifest(store, state.base);
+		return resolveApplyIntent(store, local, state.applying, incoming, base);
+	}
+
+	/** Why files an interrupted apply may have written are left alone, and what to do. */
+	private keptText(distro: string, paths: readonly string[]): string {
+		return `Bound could not tell whether ${paths.length} path(s) hold this guest's own files or what an interrupted apply left there, so they were kept and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(this.options.store.root, distro)} to keep them as local files: ${describePaths(paths)}`;
 	}
 
 	private save(state: GuestLayerState): void {
@@ -337,12 +346,15 @@ export class GuestLayerSync {
 		}
 	}
 
-	private pendingWarning(distro: string, retryInMs: number | null): void {
+	private pendingWarning(distro: string, retryInMs: number | null, undo = false): void {
 		const intent = this.state(distro).applying;
 		if (!intent) return;
 		const when = retryInMs === null ? "" : ` The next try is in ${Math.ceil(retryInMs / 1000)} s.`;
+		const clear = guestLayerClearIntentFile(this.options.store.root, distro);
 		this.warn(
-			`bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending for ${intent.paths.length} path(s); until it completes, local edits or deletions of those paths give way to the incoming layer.${when} To drop it, create the file ${guestLayerClearIntentFile(this.options.store.root, distro)}.`,
+			undo
+				? `bms_bash: undoing an interrupted apply of the replicated ${volumeName(distro)}, since removed from the cluster, is pending for ${intent.paths.length} path(s); until it completes, this host publishes nothing.${when} To keep those paths as local files instead, create the file ${clear}.`
+				: `bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending for ${intent.paths.length} path(s); until it completes, local edits or deletions of those paths give way to the incoming layer.${when} To drop it, create the file ${clear}.`,
 		);
 	}
 
@@ -360,13 +372,16 @@ export class GuestLayerSync {
 		if (!row && this.state(vm.distro).applying) {
 			const wait = this.retry.get(vm.distro);
 			if (wait && Date.now() < wait.until) {
-				this.pendingWarning(vm.distro, wait.until - Date.now());
+				this.pendingWarning(vm.distro, wait.until - Date.now(), true);
 				return this.takeWarnings();
 			}
 			await this.locked(() => this.revertIntent(vm));
 			return this.takeWarnings();
 		}
-		if (!this.incoming(vm.distro, row)) return this.takeWarnings();
+		if (!this.incoming(vm.distro, row)) {
+			if (row) this.pendingWarning(vm.distro, null);
+			return this.takeWarnings();
+		}
 		if (!this.objectsPresent(row.manifest)) {
 			if (this.options.store.has(row.manifest) && !loadManifest(this.options.store, row.manifest)) {
 				this.warn(
@@ -388,14 +403,25 @@ export class GuestLayerSync {
 	}
 
 	/**
-	 * The row was deleted while an apply was pending: put this host's base
-	 * entries back on the intent's paths (or remove the paths the base lacks),
-	 * publish nothing, and drop the intent.
+	 * The row was deleted while an apply was pending: put back what the guest
+	 * held on the intent's paths before it (removing what the apply added),
+	 * publish nothing, and drop the intent. Paths that may hold a local edit are
+	 * kept and stay in the intent until the operator's clear file (see
+	 * {@link resolveApplyIntent}). When this host had a base and it cannot be
+	 * loaded, the undo is refused and nothing changes (#925). An ancestor is no
+	 * substitute: it lacks what later layers added.
 	 */
 	private async revertIntent(vm: GuestLayerVm): Promise<void> {
 		const { store } = this.options;
 		const state = { ...this.state(vm.distro) };
 		if (!state.applying) return;
+		const base = loadManifest(store, state.base);
+		if (!base && (state.base !== null || state.held)) {
+			this.warn(
+				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending, and this host's last applied copy cannot be loaded, so the apply is not undone: its ${state.applying.paths.length} path(s) stay as they are and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(store.root, vm.distro)} to keep them as local files: ${describePaths(state.applying.paths)}`,
+			);
+			return;
+		}
 		try {
 			const captured = await captureFromGuest({
 				runner: vm.run,
@@ -405,20 +431,41 @@ export class GuestLayerSync {
 				previous: loadManifest(store, state.published ?? state.base),
 				limits: this.options.limits,
 			});
-			const target = this.resolved(state, captured.manifest, null);
-			await this.applyWithIntent(vm, state, captured.manifest, target);
-			const n = state.applying.paths.length;
-			this.retry.delete(vm.distro);
-			this.save({ ...state, applying: null });
-			this.warn(
-				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; its ${n} path(s) were put back to this host's last applied copy`,
+			const { manifest: target, unsure } = resolveApplyIntent(
+				store,
+				captured.manifest,
+				state.applying,
+				null,
+				base,
 			);
+			const n = state.applying.paths.length - unsure.length;
+			const steps = planApply(captured.manifest, target);
+			if (steps.writes.length + steps.removals.length > 0) {
+				await this.applyWithIntent(vm, state, captured.manifest, target);
+			}
+			this.save({
+				...state,
+				applying: unsure.length > 0 ? { ...state.applying, paths: unsure } : null,
+			});
+			this.retry.delete(vm.distro);
+			if (n > 0) {
+				this.warn(
+					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; ${n} path(s) hold again what this guest had there before that apply, or a later local edit (a distro image file the apply replaced or deleted is not restored)`,
+				);
+			}
+			if (unsure.length > 0) {
+				// Looking again costs a capture, so wait as after a failure.
+				this.failed(vm.distro);
+				this.warn(
+					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending. ${this.keptText(vm.distro, unsure)}`,
+				);
+			}
 		} catch (error) {
 			this.failed(vm.distro, error);
 			this.warn(
 				`bms_bash: undoing the interrupted apply of the ${volumeName(vm.distro)} failed: ${message(error)}`,
 			);
-			this.pendingWarning(vm.distro, this.retry.get(vm.distro)?.delay ?? null);
+			this.pendingWarning(vm.distro, this.retry.get(vm.distro)?.delay ?? null, true);
 		}
 	}
 
@@ -451,6 +498,7 @@ export class GuestLayerSync {
 			paths: [...intentPaths].sort(),
 			startedAt: Math.min(state.applying?.startedAt ?? Infinity, (start?.wall ?? 0) - 1),
 			endedAt: null,
+			...recordIntent(this.options.store, state.applying, captured, steps.writes, intentPaths),
 		};
 		const prevIntent = state.applying;
 		let started = false;
@@ -512,7 +560,8 @@ export class GuestLayerSync {
 				previous,
 				limits: this.options.limits,
 			});
-			const local = { ...captured, manifest: this.resolved(state, captured.manifest, row) };
+			const local = this.resolved(state, captured.manifest, row);
+			if (local.unsure.length > 0) throw new Error(this.keptText(vm.distro, local.unsure));
 			const rowManifest = loadManifest(store, row.manifest) as LayerManifest;
 			// Unknown own state: the row wins every path it names, nothing is published.
 			const plan = state.held
@@ -654,10 +703,11 @@ export class GuestLayerSync {
 				previous: loadManifest(store, state.published ?? state.base),
 				limits: this.options.limits,
 			});
-			const local = { manifest: this.resolved(state, captured.manifest, row) };
-			if ((state.held && row) || (!row && state.applying)) {
-				// Own state unknown, or the row vanished mid-apply (the next command
-				// undoes it): publish nothing yet.
+			const local = this.resolved(state, captured.manifest, row);
+			if ((state.held && row) || (!row && state.applying) || local.unsure.length > 0) {
+				// Own state unknown, a pending apply's files not told apart from local
+				// ones, or the row vanished mid-apply (the next command undoes it):
+				// publish nothing yet.
 				this.cleanStop.add(vm.distro);
 				return;
 			}
@@ -667,7 +717,8 @@ export class GuestLayerSync {
 				// A merge holds remote changes the disk lacks, so it is not the base
 				// until the next command applies it.
 				if (plan.merged) noteMergedPublish(store, state, plan);
-				else {
+				// With an apply pending `base` stays what an undo restores.
+				else if (!state.applying) {
 					advanceBase(store, state, {
 						manifest: plan.manifestHash,
 						generation: plan.generation,
