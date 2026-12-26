@@ -1,5 +1,13 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import {
+	applyMetricsSchema,
+	applySchema,
+	BOUND_TABLE_COLUMNS,
+	CONSISTENCY_TABLES,
+} from "@bound/core";
+import { startRecoveryEpisode } from "../recovery-episode.js";
+import { acceptRecoveryTransferPage, firstRecoveryPage } from "../recovery-page.js";
 import { type RecoveryTransferStatus, startRecoveryPageClient } from "../recovery-page-client.js";
 import type { RecoveryPageRequest } from "../recovery-page-wire.js";
 import { MAX_VERIFICATION_MS } from "../recovery-state.js";
@@ -13,6 +21,7 @@ test("busy backoff stays capped until a terminal reply; that reply cancels retry
 	const requests: RecoveryPageRequest[] = [];
 	const statuses: RecoveryTransferStatus[] = [];
 	const timers = new Set<{ at: number; run: () => void }>();
+	const admission: (boolean | "request")[] = [];
 	const client = startRecoveryPageClient({
 		db,
 		hub: "hub",
@@ -23,6 +32,8 @@ test("busy backoff stays capped until a terminal reply; that reply cancels retry
 			return true;
 		},
 		status: (status) => statuses.push(status),
+		admissionRequest: () => admission.push("request"),
+		admissionWaiting: (waiting) => admission.push(waiting),
 		schedule(run, delay) {
 			const timer = { at: now + delay, run };
 			timers.add(timer);
@@ -36,6 +47,7 @@ test("busy backoff stays capped until a terminal reply; that reply cancels retry
 	while (now < 3 * MAX_VERIFICATION_MS && client.isAwaiting()) {
 		client.receive({ ...gap, kind: "recovery-page-reply", sequence: 0, status: "busy" });
 		expect(timers.size).toBe(1);
+		expect(admission.slice(-3)).toEqual([false, "request", true]);
 		const [timer] = timers;
 		if (!timer) throw new Error("Expected a pending retry");
 		timers.delete(timer);
@@ -177,3 +189,143 @@ test("transient send refusal shares capped busy backoff and preserves the sequen
 	client.stop();
 	expect(timers.size).toBe(0);
 });
+
+test("only successfully applied pages refresh progress, including the final page", async () => {
+	using db = new Database(":memory:");
+	applySchema(db);
+	applyMetricsSchema(db);
+	let progress = 0;
+	const statuses: RecoveryTransferStatus[] = [];
+	const timers = new Set<() => void>();
+	const client = startRecoveryPageClient({
+		db,
+		hub: "hub",
+		gap,
+		current: () => true,
+		send: () => true,
+		status: (status) => statuses.push(status),
+		progress: () => progress++,
+		schedule(run) {
+			timers.add(run);
+			return () => {
+				timers.delete(run);
+			};
+		},
+	});
+	await Promise.resolve();
+	client.receive({ ...gap, kind: "recovery-page-reply", sequence: 0, status: "busy" });
+	expect(progress).toBe(0);
+	const retry = [...timers][0]!;
+	timers.delete(retry);
+	retry();
+	let sequence = 0;
+	for (const phase of ["deleted", "live"] as const) {
+		for (const table of CONSISTENCY_TABLES) {
+			client.receive({
+				...gap,
+				kind: "recovery-page-reply",
+				sequence,
+				status: "page",
+				page: {
+					table,
+					phase,
+					columns: Object.keys(BOUND_TABLE_COLUMNS[table])
+						.filter((c) => table !== "semantic_memory" || c !== "last_accessed_at")
+						.sort(),
+					rows: [],
+					complete: true,
+				},
+			});
+			expect(progress).toBe(++sequence);
+			if (statuses.at(-1) !== "complete") {
+				const next = [...timers][0]!;
+				timers.delete(next);
+				next();
+			}
+		}
+	}
+	expect(statuses.at(-1)).toBe("complete");
+	expect(timers.size).toBe(0);
+});
+
+for (const mode of ["endless-empty", "endless-row", "honest-empty"] as const) {
+	test(`injected clock: ${mode} pages keep inactivity alive but not cumulative work`, async () => {
+		using db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		let now = 0;
+		const statuses: string[] = [];
+		const timers = new Set<{ at: number; run: () => void }>();
+		const episode = startRecoveryEpisode({
+			current: () => true,
+			runPass: () => {},
+			finish: (status) => statuses.push(status),
+			now: () => now,
+			schedule(run, ms) {
+				const timer = { at: now + ms, run };
+				timers.add(timer);
+				return () => {
+					timers.delete(timer);
+				};
+			},
+		});
+		await Promise.resolve();
+		let position = firstRecoveryPage();
+		const columns = Object.keys(BOUND_TABLE_COLUMNS[position.table]).sort();
+		const count = mode === "honest-empty" ? 1_000 : 1_009;
+		for (let page = 0; page < count && !statuses.length; page++) {
+			now += 10 * 60_000;
+			for (const timer of [...timers]) {
+				if (timer.at <= now) {
+					timers.delete(timer);
+					timer.run();
+				}
+			}
+			if (statuses.length) break;
+			const row = Object.fromEntries(
+				Object.entries(BOUND_TABLE_COLUMNS[position.table]).map(([key, kind]) => [
+					key,
+					key === "id"
+						? String(page).padStart(8, "0")
+						: key === "deleted"
+							? 1
+							: kind.endsWith("?")
+								? null
+								: kind.startsWith("text")
+									? "test"
+									: 0,
+				]),
+			);
+			position = acceptRecoveryTransferPage(db, "hub", position, {
+				table: position.table,
+				phase: position.phase,
+				columns,
+				rows: mode === "endless-row" ? [row] : [],
+				complete: false,
+			}).next!;
+			episode.progress();
+		}
+		if (mode === "honest-empty") {
+			expect(statuses).toEqual([]);
+			// Finish the remaining real empty pages, not just the clock model.
+			for (;;) {
+				const next = acceptRecoveryTransferPage(db, "hub", position, {
+					table: position.table,
+					phase: position.phase,
+					columns: Object.keys(BOUND_TABLE_COLUMNS[position.table])
+						.filter((c) => position.table !== "semantic_memory" || c !== "last_accessed_at")
+						.sort(),
+					rows: [],
+					complete: true,
+				}).next;
+				episode.progress();
+				if (!next) break;
+				position = next;
+			}
+			episode.proving();
+			episode.result("accepted");
+			expect(statuses).toEqual(["accepted"]);
+		} else expect(statuses).toEqual(["timeout"]);
+		episode.stop();
+	});
+}

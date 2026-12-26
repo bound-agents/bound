@@ -170,7 +170,15 @@ for (const table of [
 	});
 }
 
-test("restartable terminal labels name sync-reconnect, waiting does not", () => {
+test("waiting is finite and proof-timeout names queue wait rather than hub availability", () => {
+	expect(transferLabels.waiting).toContain("waiting eventually stops");
+	expect(transferLabels.waiting).toContain("reconnect");
+	expect(transferLabels["proof-timeout"]).toContain("queue wait");
+	expect(transferLabels["proof-timeout"]).not.toContain("hub availability");
+	expect(transferLabels.timeout).toContain("work budget");
+});
+
+test("restartable terminal labels name sync-reconnect, waiting does not require it yet", () => {
 	using db = fixture();
 	for (const status of [
 		"timeout",
@@ -185,7 +193,7 @@ test("restartable terminal labels name sync-reconnect, waiting does not", () => 
 		expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("boundctl sync-reconnect");
 	}
 	recordSyncRecoveryTransfer(db, "hub", gap, "waiting");
-	expect(listSyncRecoveryTransferLines(db).get("hub")).not.toContain("sync-reconnect");
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("retries automatically");
 });
 
 test("only replay beyond the exact observed gap clears the matching peer's hint", () => {

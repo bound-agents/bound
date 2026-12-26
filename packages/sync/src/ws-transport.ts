@@ -991,8 +991,18 @@ export class WsTransport {
 		const peer = this.peerConnections.get(peerSiteId);
 		const credentials = this.recoveryPeers.get(peerSiteId);
 		if (!this.running || !this.config.isHub || !verify || !peer || !credentials?.()) return;
-		const send = (reply: RecoveryProofReply) =>
-			peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_PROOF, reply, peer.symmetricKey));
+		const send = (reply: RecoveryProofReply) => {
+			// A failed comparison has no receipt. Permit a new full page pass
+			// on this authenticated socket, never a caller-selected seek. Old
+			// clients still stop on the same result; page-only peers never enter.
+			if (
+				reply.kind === "result" &&
+				reply.status === "digest-mismatch" &&
+				peer.recoveryTransfer?.next === null
+			)
+				this.clearRecoveryTransfer(peer);
+			return peer.sendFrame(encodeFrame(WsMessageType.RECOVERY_PROOF, reply, peer.symmetricKey));
+		};
 		if (request.kind === "accept" && peer.recoverySession) {
 			if (!peer.recoverySession.accept(request)) peer.recoverySession = undefined;
 			return;

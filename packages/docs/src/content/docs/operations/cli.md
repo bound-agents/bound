@@ -717,18 +717,28 @@ When both hosts support recovery pages, a returning spoke can merge hub state wh
 incremental replay to that spoke is paused. The spoke can still send its pending writes to
 the hub. Run `boundctl sync-status` or `clusterinfo` on the spoke to see the latest transfer
 state and what to do if it stopped. In `waiting`, the spoke retries on its own; keep it
-connected. Hosts that both support automatic recovery attempt to verify the completed transfer
-and resume hub replay only if the proofs match. An `accepted` status confirms that the hub accepted recovery. A `complete`
+connected. Waiting eventually stops if its budget runs out; after addressing the cause, run
+`boundctl sync-reconnect` on the spoke to try again. Hosts that both support automatic recovery
+attempt to verify the completed transfer and resume hub replay only if the proofs match.
+An `accepted` status confirms that the hub accepted recovery. A `complete`
 status on an older connection describes only the page pass; upgrade both hosts for automatic
 verification. The transfer observation clears when the spoke receives resumed hub replay.
 
 For a stopped pass, resolve the reported cause, then run `boundctl sync-reconnect` on the spoke.
-A proof timeout can mean pending spoke writes have not reached the hub; check connection health
-and preserve those writes. For `proof-digest-mismatch`, inspect merge diagnostics and reconnect
-after writes settle. A mismatch is final until the spoke reconnects; there are no repeated
-catch-up passes on that connection. Proof is unlikely to succeed while the hub keeps writing,
-so allow a quiet interval before reconnecting. A verifier timeout requires the reset procedure
-above: `proof-local-deadline` names a timeout on the spoke, while `proof-blocked` names one on the hub.
+A `proof-timeout` can mean a queue wait for another peer's reader, not an unavailable hub.
+It can also mean pending spoke writes have not reached the hub or a reply did not arrive;
+check both hosts' status and preserve pending writes. A changed comparison triggers another
+catch-up and verification attempt automatically while the spoke stays connected. Persistent
+changes or divergence can still exhaust recovery's retry or time budget. Applied pages keep
+the inactivity deadline alive, including empty pages, but cannot extend the cumulative work
+budget forever. A stopped transfer needs a reconnect; it never acknowledges the gap.
+For a stopped `proof-digest-mismatch`, inspect merge diagnostics and reconnect after writes settle.
+Repeated attempts do not guarantee recovery while the hub keeps changing. An older hub that
+supports proof but refuses another pass leaves the preceding `proof-digest-mismatch` visible;
+upgrade both hosts to the same supported build, then reconnect the spoke. The gap remains
+unacknowledged. A verifier timeout
+requires the reset procedure above: `proof-local-deadline` names a timeout on the spoke, while
+`proof-blocked` names one on the hub.
 
 `boundctl sync-status` and `clusterinfo` on the receiver show any merge conflicts by sending peer, affected table and key (when available), reason, and first-seen time. When details fill up, status names the tables and reasons with additional conflicts, without giving a count.
 

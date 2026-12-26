@@ -5,7 +5,8 @@ import { clearSyncRecoveryPeer } from "./sync-state";
 
 const reconnect = "; after resolving the cause, run boundctl sync-reconnect on the spoke";
 export const transferLabels = {
-	waiting: "waiting; retries automatically while connected",
+	waiting:
+		"waiting; retries automatically while connected; waiting eventually stops and then needs a spoke reconnect",
 	transferring: "transferring; keep the spoke connected",
 	complete: "complete; page pass finished, not proof of convergence",
 	accepted: "accepted; hub verified and accepted the exact gap",
@@ -14,7 +15,7 @@ export const transferLabels = {
 	"proof-blocked": `stopped (proof-blocked); resolve the hub's verification timeout and run boundctl sync-recovery-reset for this spoke on the hub${reconnect}`,
 	"proof-digest-mismatch": `stopped (proof-digest-mismatch); state changed or diverged; inspect merge diagnostics${reconnect}`,
 	"proof-refused": `stopped (proof-refused); inspect the hub's verification and retry diagnostics${reconnect}`,
-	"proof-timeout": `stopped (proof-timeout); outbound writes, admission or a reply did not finish; inspect both hosts${reconnect}`,
+	"proof-timeout": `stopped (proof-timeout); queue wait, outbound writes or a reply exhausted a time budget; inspect both hosts${reconnect}`,
 	"stale-gap": `stopped (stale-gap); check the current gap on the hub${reconnect}`,
 	"invalid-sequence": `stopped (invalid-sequence); check both hosts' sync logs${reconnect}`,
 	"not-admitted": `stopped (not-admitted); check the hub's recovery configuration and logs${reconnect}`,
@@ -25,7 +26,7 @@ export const transferLabels = {
 	"apply-failed": `stopped (apply-failed); check local merge diagnostics${reconnect}`,
 	"resident-row-too-large": `stopped (resident-row-too-large); inspect the named row on this spoke via its normal interface; do not discard pending writes${reconnect}`,
 	"resident-read-budget": `stopped (resident-read-budget); inspect the named row in local merge diagnostics; do not discard pending writes${reconnect}`,
-	timeout: `stopped (timeout); check hub availability and logs${reconnect}`,
+	timeout: `stopped (timeout); transfer inactivity or cumulative work budget exhausted; inspect progress and both hosts' logs${reconnect}`,
 	"send-refused": `stopped (send-refused); check connection health${reconnect}`,
 	"credentials-changed": `stopped (credentials-changed); check the installed keyring and PSK configuration${reconnect}`,
 	disconnected:

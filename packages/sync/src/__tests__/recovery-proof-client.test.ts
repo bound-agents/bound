@@ -24,6 +24,7 @@ function fixture() {
 	const sent: RecoveryProofRequest[] = [];
 	const statuses: string[] = [];
 	const timers = new Set<{ run: () => void; ms: number }>();
+	const admission: (boolean | "request")[] = [];
 	let verify: () => Promise<RecoveryVerification> = async () => proof;
 	const client = startRecoveryProofClient({
 		db,
@@ -41,6 +42,8 @@ function fixture() {
 			return acceptsSends;
 		},
 		status: (status) => statuses.push(status),
+		admissionRequest: () => admission.push("request"),
+		admissionWaiting: (waiting) => admission.push(waiting),
 		schedule(run, ms) {
 			const timer = { run, ms };
 			timers.add(timer);
@@ -55,6 +58,7 @@ function fixture() {
 		sent,
 		statuses,
 		timers,
+		admission,
 		get verifies() {
 			return verifies;
 		},
@@ -125,20 +129,40 @@ for (const [status, expected] of [
 	});
 }
 
-test("busy and durable hub backoff reuse one claim, with a finite episode deadline", async () => {
+test("busy admission can outlast several reader budgets without consuming the proof deadline", async () => {
 	using f = fixture();
 	await flush();
-	f.client.receive({ kind: "result", status: "verification-busy" });
-	f.tick();
+	for (let i = 0; i < 200; i++) {
+		f.client.receive({ kind: "result", status: "verification-busy" });
+		// Only the capped retry is armed while another peer owns the reader.
+		expect(f.timers.size).toBe(1);
+		expect([...f.timers][0]!.ms).toBeLessThanOrEqual(2_000);
+		expect(f.admission.slice(-3)).toEqual([false, "request", true]);
+		f.tick();
+		await flush();
+	}
+	expect(f.verifies).toBe(1);
+	f.client.receive({ kind: "receipt", attemptId: "after-queue" });
+	f.client.receive({ kind: "result", status: "accepted" });
+	await f.client.work;
+	expect(f.statuses.at(-1)).toBe("accepted");
+	expect(f.timers.size).toBe(0);
+});
+
+test("durable backoff is admission wait, not a running verifier", async () => {
+	using f = fixture();
 	await flush();
 	f.client.receive({ kind: "result", status: "verification-backoff", retryAfterMs: 60_000 });
-	expect([...f.timers].some((t) => t.ms === 60_000)).toBe(true);
-	const episode = [...f.timers].sort((a, b) => b.ms - a.ms)[0]!;
-	f.timers.delete(episode);
-	episode.run();
-	expect(f.statuses.at(-1)).toBe("proof-timeout");
-	await f.client.work;
+	expect([...f.timers].map((t) => t.ms)).toEqual([60_000]);
+	f.tick();
+	await flush();
 	expect(f.verifies).toBe(1);
+	// An unanswered request still has a finite reply deadline.
+	const deadline = [...f.timers][0]!;
+	f.timers.delete(deadline);
+	deadline.run();
+	await f.client.work;
+	expect(f.statuses.at(-1)).toBe("proof-timeout");
 	expect(f.timers.size).toBe(0);
 });
 

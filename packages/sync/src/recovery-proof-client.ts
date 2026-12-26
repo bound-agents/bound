@@ -11,9 +11,10 @@ import type { RecoveryProofReply, RecoveryProofRequest } from "./recovery-sessio
 import { DIGEST_VERSION, MAX_VERIFICATION_MS } from "./recovery-state.js";
 import { RecoveryVerificationError, type verifyRecoveryState } from "./recovery-verification.js";
 
-// One snapshot and one verification per episode. Admission/refused sends may
-// wait, but cannot keep a socket in an unbounded proof retry loop.
+// Bound local draining/snapshot work separately from admission. A busy hub can
+// have arbitrarily many earlier readers, each with its own watchdog budget.
 const EPISODE_MS = 2 * (MAX_VERIFICATION_MS + 20_000) + 30_000;
+const REPLY_MS = MAX_VERIFICATION_MS + 20_000;
 
 export function startRecoveryProofClient(options: {
 	db: Database;
@@ -25,6 +26,8 @@ export function startRecoveryProofClient(options: {
 	verify: typeof verifyRecoveryState;
 	send: (request: RecoveryProofRequest) => boolean;
 	status: (status: RecoveryTransferStatus) => void;
+	admissionWaiting?: (waiting: boolean) => void;
+	admissionRequest?: () => void;
 	schedule?: (callback: () => void, delay: number) => () => void;
 }) {
 	const controller = new AbortController();
@@ -61,8 +64,12 @@ export function startRecoveryProofClient(options: {
 	}
 	function request() {
 		if (!current() || !claim) return stop();
+		options.admissionWaiting?.(false);
+		options.admissionRequest?.();
 		if (!options.send({ ...claim, kind: "verify" })) return retry(request);
 		awaiting = "receipt";
+		cancelEpisode?.();
+		cancelEpisode = schedule(() => finish("proof-timeout"), REPLY_MS);
 	}
 	async function begin() {
 		if (!current()) return stop();
@@ -114,6 +121,8 @@ export function startRecoveryProofClient(options: {
 			if (reply.kind === "receipt") {
 				if (awaiting !== "receipt") return;
 				awaiting = "result";
+				cancelEpisode?.();
+				cancelEpisode = schedule(() => finish("proof-timeout"), 30_000);
 				// Receipt is single-use. Never resend acceptance or manufacture a receipt.
 				if (!options.send({ ...claim, kind: "accept", attemptId: reply.attemptId }))
 					finish("send-refused");
@@ -124,6 +133,8 @@ export function startRecoveryProofClient(options: {
 				(reply.status === "verification-busy" || reply.status === "verification-backoff")
 			) {
 				awaiting = undefined;
+				cancelEpisode?.();
+				options.admissionWaiting?.(true);
 				retry(request, reply.status === "verification-backoff" ? reply.retryAfterMs : backoff);
 				return;
 			}

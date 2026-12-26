@@ -60,6 +60,8 @@ async function fixture({
 	onPageReply,
 	readRecoveryPage,
 	allowOutbound,
+	fastReads = false,
+	oldRepeatHub = false,
 }: {
 	oldHub?: "legacy" | "base-recovery" | "notice" | "page";
 	tellUnnegotiated?: boolean;
@@ -69,6 +71,8 @@ async function fixture({
 	onPageReply?: (frame: Uint8Array, key: Uint8Array) => boolean;
 	readRecoveryPage?: typeof readRecoveryPageOffThread;
 	allowOutbound?: () => boolean;
+	fastReads?: boolean;
+	oldRepeatHub?: boolean;
 } = {}) {
 	const warnings: unknown[] = [];
 	const logger = {
@@ -101,7 +105,13 @@ async function fixture({
 			},
 		},
 	};
-	await Promise.all([hubKeyManager.init(keyring), spokeKeyManager.init(keyring)]);
+	Object.assign(keyring.hosts, { spoke2: keyring.hosts.spoke });
+	const secondKeyManager = new KeyManager(spokeKeys, "spoke2");
+	await Promise.all([
+		hubKeyManager.init(keyring),
+		spokeKeyManager.init(keyring),
+		secondKeyManager.init(keyring),
+	]);
 	const wal = recoveryWalFixture();
 	let hubDb = wal.open("hub");
 	let removed = Promise.withResolvers<void>();
@@ -113,7 +123,12 @@ async function fixture({
 			isHub: true,
 			eventBus: new TypedEventEmitter(),
 			recoveryPages: pages,
-			readRecoveryPage,
+			readRecoveryPage: fastReads
+				? async ({ peer, gap, position }) =>
+						readRecoveryTransferPage(hubDb, peer, gap, position, () => true)
+				: readRecoveryPage,
+			// Fixture clock skips durable verification cooldown, not client retry timers.
+			recoveryNow: fastReads ? () => Date.now() + requests.length * 60_000 : undefined,
 			verifyRecovery: proof ? verifyRecoveryState : undefined,
 		});
 		if (pages) transport.start();
@@ -175,8 +190,25 @@ async function fixture({
 					open?.(ws);
 				},
 				message(ws, frame) {
+					if (frame[0] === pageRequest) {
+						const decoded = decodeFrame(frame, ws.data.symmetricKey!);
+						if (decoded.ok && decoded.value.type === WsMessageType.RECOVERY_PAGE_REQUEST) {
+							const request = decoded.value.payload;
+							if (oldRepeatHub && request.sequence === 0 && requests.length) {
+								ws.send(
+									encodeFrame(
+										pageReply,
+										{ ...request, kind: "recovery-page-reply", status: "invalid-sequence" },
+										ws.data.symmetricKey!,
+									),
+								);
+								requests.push(frame[0]);
+								return;
+							}
+						}
+						requests.push(frame[0]);
+					}
 					message(ws, frame);
-					if (frame[0] === pageRequest) requests.push(frame[0]);
 					if (
 						tellUnnegotiated &&
 						ws.data.phase === "authenticated" &&
@@ -194,7 +226,7 @@ async function fixture({
 		return { transport, server, manager, initialAck };
 	}
 	let { transport, server, manager, initialAck } = makeHub();
-	let peer: { transport: WsTransport; client: WsSyncClient } | undefined;
+	const peers = new Map<string, { transport: WsTransport; client: WsSyncClient }>();
 	return {
 		get hubDb() {
 			return hubDb;
@@ -203,7 +235,7 @@ async function fixture({
 			return transport;
 		},
 		async restartHub() {
-			if (peer) throw new Error("Disconnect the fixture spoke before restarting its hub");
+			if (peers.size) throw new Error("Disconnect the fixture spokes before restarting the hub");
 			server.stop(true);
 			transport.stop();
 			await transport.waitForRecoveryIdle();
@@ -221,10 +253,10 @@ async function fixture({
 		requests,
 		/** Statuses the spoke warned about as stopped transfers. */
 		warnings,
-		async connect(db: Database, barrier: WsMessageType) {
+		async connect(db: Database, barrier: WsMessageType, siteId = "spoke") {
 			const spokeTransport = new WsTransport({
 				db,
-				siteId: "spoke",
+				siteId,
 				eventBus: new TypedEventEmitter(),
 			});
 			// Ordinary repair is orthogonal to the gap notice and would obscure
@@ -244,21 +276,25 @@ async function fixture({
 				verifyRecovery: proof ? verifyRecoveryState : undefined,
 				hubUrl: server.url.toString(),
 				privateKey: spokeKeys.privateKey,
-				siteId: "spoke",
-				keyManager: spokeKeyManager,
+				siteId,
+				keyManager: siteId === "spoke" ? spokeKeyManager : secondKeyManager,
 				hubSiteId: "hub",
 				backfillIntervalSeconds: 0,
 				receiveTimeoutMs: 0,
 			});
-			peer = { transport: spokeTransport, client };
+			peers.set(siteId, { transport: spokeTransport, client });
 			const seen: number[] = [];
 			const notices: (typeof client.pendingRecoveryGap)[] = [];
 			const done = Promise.withResolvers<void>();
 			let drainBarrier: (() => void) | undefined;
 			const terminal = Promise.withResolvers<void>();
+			let terminalStatus: typeof client.recoveryTransferStatus;
 			client.onMessage = (frame) => {
 				const status = client.recoveryTransferStatus;
-				if (status && status !== "transferring" && status !== "waiting") terminal.resolve();
+				if (status && status !== "transferring" && status !== "waiting") {
+					terminalStatus = status;
+					terminal.resolve();
+				}
 				seen.push(frame[0]);
 				if (frame[0] === gapNotice) notices.push(client.pendingRecoveryGap);
 				if (frame[0] === WsMessageType.DRAIN_COMPLETE) drainBarrier?.();
@@ -273,7 +309,7 @@ async function fixture({
 				done.promise,
 				() => `No barrier ${barrier}; frames ${seen}; failure ${client.lastHandshakeError}`,
 			);
-			const socket = manager.get("spoke");
+			const socket = manager.get(siteId);
 			return {
 				client,
 				seen,
@@ -283,16 +319,16 @@ async function fixture({
 						terminal.promise,
 						() =>
 							`Recovery not terminal; status ${client.recoveryTransferStatus}; requests ${requests.length}; replies ${seen.filter((type) => type === pageReply).length}`,
-						65_000,
+						110_000,
 					);
-					return client.recoveryTransferStatus;
+					return terminalStatus;
 				},
 				async drainAndWait() {
-					if (!socket || manager.get("spoke") !== socket) throw new Error("Spoke socket changed");
+					if (!socket || manager.get(siteId) !== socket) throw new Error("Spoke socket changed");
 					const drained = Promise.withResolvers<void>();
 					drainBarrier = drained.resolve;
 					try {
-						transport.drainChangelog("spoke");
+						transport.drainChangelog(siteId);
 						// A fenced drain emits no completion. Follow it with a fixture
 						// frame on the same socket to observe all the drain's frames.
 						socket.send(
@@ -309,24 +345,25 @@ async function fixture({
 				},
 			};
 		},
-		openSpoke: () => wal.open("spoke"),
+		openSpoke: (siteId = "spoke") => wal.open(siteId),
 		async disconnect() {
-			if (!peer) return;
-			const close = removed.promise;
-			peer.client.close();
-			await close;
-			await peer.client.waitForRecoveryIdle();
-			removed = Promise.withResolvers<void>();
-			peer.transport.stop();
-			peer = undefined;
+			for (const peer of peers.values()) {
+				const close = removed.promise;
+				peer.client.close();
+				await close;
+				await peer.client.waitForRecoveryIdle();
+				removed = Promise.withResolvers<void>();
+				peer.transport.stop();
+			}
+			peers.clear();
 		},
 		async [Symbol.asyncDispose]() {
-			peer?.client.close();
+			for (const peer of peers.values()) peer.client.close();
 			server.stop(true);
-			peer?.transport.stop();
+			for (const peer of peers.values()) peer.transport.stop();
 			transport.stop();
 			await transport.waitForRecoveryIdle();
-			await peer?.client.waitForRecoveryIdle();
+			await Promise.all([...peers.values()].map((peer) => peer.client.waitForRecoveryIdle()));
 			hubDb.close();
 			wal[Symbol.dispose]();
 		},
@@ -768,6 +805,7 @@ test("resumed replay cancels an active pass without discarding the socket's cred
 	let replies = 0;
 	await using f = await fixture({
 		pages: true,
+		proof: true,
 		onPageReply: () => {
 			if (++replies === 1) first.resolve();
 			else second.resolve();
@@ -778,12 +816,26 @@ test("resumed replay cancels an active pass without discarding the socket's cred
 	using db = f.openSpoke();
 	const c = await f.connect(db, gapNotice);
 	await waitForBarrier(first.promise, () => "first page not requested");
+	// Observe cancellation directly rather than sleeping through the idle deadline.
+	const internals = c.client as unknown as {
+		recoveryEpisode?: { stop: () => void };
+	};
+	expect(internals.recoveryEpisode).toBeDefined();
+	const episode = internals.recoveryEpisode!;
+	const originalStop = episode.stop;
+	let stopped = false;
+	episode.stop = () => {
+		stopped = true;
+		originalStop();
+	};
 	f.hubDb.run("DELETE FROM sync_recovery_obligations WHERE peer_site_id = 'spoke'");
 	write(f.hubDb, "hub", "resumed");
 	await c.drainAndWait();
 	expect(c.client.pendingRecoveryGap).toBeNull();
 	expect(c.client.recoveryTransferStatus ?? null).toBeNull();
 	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+	expect(stopped).toBe(true);
+	expect(internals.recoveryEpisode).toBeUndefined();
 	// Test-only later gap on the same authenticated socket. The credential witness
 	// must survive status cleanup, so this notice can start another pass.
 	makeGap(f, "second");
@@ -817,8 +869,8 @@ test("automatic proof accepts a page-complete gap with offline spoke writes", as
 	expect(f.warnings).toEqual([]);
 }, 75_000);
 
-test("a digest mismatch is saved and leaves the gap unacknowledged", async () => {
-	await using f = await fixture({ pages: true, proof: true });
+test("three digest mismatches are saved and leave the gap unacknowledged", async () => {
+	await using f = await fixture({ pages: true, proof: true, fastReads: true });
 	const gap = makeGap(f, "proof-hub-offline");
 	using db = f.openSpoke();
 	// Fixture-only divergence: a spoke row with no outbox entry never reaches the hub.
@@ -833,7 +885,7 @@ test("a digest mismatch is saved and leaves the gap unacknowledged", async () =>
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
 	expect(f.warnings).toEqual(["proof-digest-mismatch"]);
-}, 75_000);
+}, 120_000);
 
 for (const interruption of ["disconnect", "hub-restart", "spoke-restart"] as const) {
 	test(`automatic proof recovers after ${interruption} mid-transfer`, async () => {
@@ -946,6 +998,39 @@ test("automatic proof waits for another hub's entries this hub has not received"
 	expect(users(db)).toEqual(users(f.hubDb));
 }, 75_000);
 
+test("a write behind a copied table is caught by another page and proof pass", async () => {
+	let changed = false;
+	await using f = await fixture({
+		pages: true,
+		proof: true,
+		fastReads: true,
+		onPageReply(frame, key) {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === WsMessageType.RECOVERY_PAGE_REPLY) {
+				const reply = decoded.value.payload;
+				if (
+					!changed &&
+					reply.status === "page" &&
+					reply.page.table === "users" &&
+					reply.page.phase === "live" &&
+					reply.page.complete
+				) {
+					changed = true;
+					write(f.hubDb, "hub", "behind-users-continuation");
+				}
+			}
+			return true;
+		},
+	});
+	makeGap(f, "hub-offline-repeat");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	expect(await c.finished()).toBe("accepted");
+	expect(changed).toBe(true);
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
 test("a proof-capable spoke leaves a page-only hub's gap unacknowledged", async () => {
 	await using f = await fixture({ pages: true, proof: true, oldHub: "page" });
 	const gap = makeGap(f, "page-only-hub");
@@ -954,4 +1039,179 @@ test("a proof-capable spoke leaves a page-only hub's gap unacknowledged", async 
 	expect(await c.finished()).toBe("complete");
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(c.seen).not.toContain(WsMessageType.RECOVERY_PROOF);
+}, 75_000);
+
+// Churn is tied to real page replies, not elapsed-time sleeps. Hub writes
+// behind every users-table continuation deterministically outrun the next proof.
+for (const mode of ["hub", "spoke", "both"] as const) {
+	test(`repeated-pass matrix: continuous ${mode} writes`, async () => {
+		let db: Database;
+		let passes = 0;
+		let writes = 0;
+		await using f = await fixture({
+			pages: true,
+			proof: true,
+			fastReads: true,
+			onPageReply(frame, key) {
+				const decoded = decodeFrame(frame, key);
+				if (decoded.ok && decoded.value.type === WsMessageType.RECOVERY_PAGE_REPLY) {
+					const reply = decoded.value.payload;
+					if (
+						reply.status === "page" &&
+						reply.page.table === "users" &&
+						reply.page.phase === "live" &&
+						reply.page.complete
+					) {
+						passes++;
+					}
+					if (reply.status === "page") {
+						writes++;
+						if (mode !== "spoke") write(f.hubDb, "hub", `hub-churn-${writes}`);
+						if (mode !== "hub") write(db, "spoke", `spoke-churn-${writes}`);
+					}
+				}
+				return true;
+			},
+		});
+		const gap = makeGap(f, `churn-${mode}`);
+		using spokeDb = f.openSpoke();
+		db = spokeDb;
+		const c = await f.connect(db, gapNotice);
+		expect(await c.finished()).toBe(mode === "spoke" ? "accepted" : "proof-digest-mismatch");
+		expect(writes).toBeGreaterThan(passes);
+		if (mode === "spoke") {
+			expect(passes).toBe(1);
+			expect(users(db)).toEqual(users(f.hubDb));
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+		} else {
+			expect(passes).toBe(3);
+			expect(c.client.pendingRecoveryGap).toEqual(gap);
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+			expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+			expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("proof-digest-mismatch");
+			expect(f.warnings).toEqual(["proof-digest-mismatch"]);
+		}
+	}, 75_000);
+}
+
+test("repeated-pass matrix: older proof hub refuses restart once, durably", async () => {
+	let changed = false;
+	await using f = await fixture({
+		pages: true,
+		proof: true,
+		fastReads: true,
+		oldRepeatHub: true,
+		onPageReply(frame, key) {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === WsMessageType.RECOVERY_PAGE_REPLY) {
+				const reply = decoded.value.payload;
+				if (
+					!changed &&
+					reply.status === "page" &&
+					reply.page.table === "users" &&
+					reply.page.phase === "live"
+				) {
+					changed = true;
+					write(f.hubDb, "hub", "force-old-hub-repeat");
+				}
+			}
+			return true;
+		},
+	});
+	const gap = makeGap(f, "old-proof-hub");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	expect(await c.finished()).toBe("proof-digest-mismatch");
+	const requests = f.requests.length;
+	await c.drainAndWait();
+	expect(f.requests.length).toBe(requests);
+	expect(f.warnings).toEqual(["proof-digest-mismatch"]);
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("proof-digest-mismatch");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+	await f.disconnect();
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("proof-digest-mismatch");
+}, 75_000);
+
+test("repeated-pass matrix: disconnect during between-pass backoff restarts cleanly", async () => {
+	let changed = false;
+	await using f = await fixture({
+		pages: true,
+		proof: true,
+		fastReads: true,
+		onPageReply(frame, key) {
+			const decoded = decodeFrame(frame, key);
+			if (decoded.ok && decoded.value.type === WsMessageType.RECOVERY_PAGE_REPLY) {
+				const reply = decoded.value.payload;
+				if (
+					!changed &&
+					reply.status === "page" &&
+					reply.page.table === "users" &&
+					reply.page.phase === "live"
+				) {
+					changed = true;
+					write(f.hubDb, "hub", "force-disconnect-repeat");
+				}
+			}
+			return true;
+		},
+	});
+	const gap = makeGap(f, "between-pass");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	const mismatch = Promise.withResolvers<void>();
+	const onMessage = c.client.onMessage;
+	c.client.onMessage = (frame) => {
+		onMessage?.(frame);
+		if (frame[0] === WsMessageType.RECOVERY_PROOF && c.client.recoveryTransferStatus === "waiting")
+			mismatch.resolve();
+	};
+	await waitForBarrier(mismatch.promise, () => "no between-pass mismatch", 65_000);
+	await f.disconnect();
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("disconnected");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	const reconnected = await f.connect(db, gapNotice);
+	expect(await reconnected.finished()).toBe("accepted");
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
+test("repeated-pass matrix: two returning spokes share one hub reader", async () => {
+	let active = 0;
+	let peak = 0;
+	const readBy = new Set<string>();
+	await using f = await fixture({
+		pages: true,
+		proof: true,
+		readRecoveryPage: async ({ peer, gap, position }) => {
+			active++;
+			peak = Math.max(peak, active);
+			readBy.add(peer);
+			try {
+				await Promise.resolve();
+				return readRecoveryTransferPage(f.hubDb, peer, gap, position, () => true);
+			} finally {
+				active--;
+			}
+		},
+	});
+	updatePeerCursor(f.hubDb, "spoke2", { last_sent: checkpoint, last_confirmed: checkpoint });
+	makeGap(f, "two-spokes");
+	using db = f.openSpoke();
+	using second = f.openSpoke("spoke2");
+	write(db, "spoke", "first-offline");
+	write(second, "spoke2", "second-offline");
+	const [a, b] = await Promise.all([
+		f.connect(db, gapNotice),
+		f.connect(second, gapNotice, "spoke2"),
+	]);
+	expect(await a.finished()).toBe("accepted");
+	expect(await b.finished()).toBe("accepted");
+	await a.drainAndWait();
+	await b.drainAndWait();
+	expect(readBy).toEqual(new Set(["spoke", "spoke2"]));
+	expect(peak).toBe(1);
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+	expect(getRecoveryObligation(f.hubDb, "spoke2")).toBeNull();
+	expect(users(db)).toEqual(users(f.hubDb));
+	expect(users(second)).toEqual(users(f.hubDb));
 }, 75_000);

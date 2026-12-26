@@ -21,6 +21,9 @@ export function startRecoveryPageClient(options: {
 	current: () => boolean;
 	send: (request: RecoveryPageRequest) => boolean;
 	status: (status: RecoveryTransferStatus) => void;
+	admissionWaiting?: (waiting: boolean) => void;
+	admissionRequest?: () => void;
+	progress?: () => void;
 	schedule?: (callback: () => void, delay: number) => () => void;
 }) {
 	let next = firstRecoveryPage();
@@ -60,6 +63,8 @@ export function startRecoveryPageClient(options: {
 	function request() {
 		cancelRetry = undefined;
 		if (stopped || !options.current()) return stop();
+		options.admissionWaiting?.(false);
+		options.admissionRequest?.();
 		if (!options.send({ ...options.gap, kind: "recovery-page-request", sequence })) {
 			return retry();
 		}
@@ -76,13 +81,17 @@ export function startRecoveryPageClient(options: {
 		awaiting = false;
 		cancelDeadline?.();
 		cancelDeadline = undefined;
-		if (reply.status === "busy") return retry();
+		if (reply.status === "busy") {
+			options.admissionWaiting?.(true);
+			return retry();
+		}
 		if (reply.status !== "page") return finish(reply.status);
 		busyBackoff = RECOVERY_PAGE_PACE_MS * 2;
 		try {
 			const applied = acceptRecoveryTransferPage(options.db, options.hub, next, reply.page, {
 				boundedResidentReads: true,
 			});
+			options.progress?.();
 			if (!applied.next) return finish("complete");
 			next = applied.next;
 		} catch (error) {

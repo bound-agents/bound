@@ -27,6 +27,7 @@ import {
 	RECOVERY_PROOF_UPGRADE_PARAM,
 	RECOVERY_UPGRADE_PARAM,
 } from "./recovery-capability.js";
+import { startRecoveryEpisode } from "./recovery-episode.js";
 import { type RecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
 import { startRecoveryPageClient } from "./recovery-page-client.js";
 import { startRecoveryProofClient } from "./recovery-proof-client.js";
@@ -145,6 +146,7 @@ export class WsSyncClient {
 	private recoveryProofNegotiated = false;
 	private recoveryProofClient?: ReturnType<typeof startRecoveryProofClient>;
 	private recoveryProofWork = new Set<Promise<void>>();
+	private recoveryEpisode?: ReturnType<typeof startRecoveryEpisode>;
 	private sendState: "ready" | "pressured" = "ready";
 	private failedSendSocket: WebSocket | null = null;
 	private reconnectInterval = 1;
@@ -642,6 +644,8 @@ export class WsSyncClient {
 	}
 
 	private stopRecoveryPages(reason: "credentials-changed" | "disconnected"): void {
+		this.recoveryEpisode?.stop();
+		this.recoveryEpisode = undefined;
 		this.recoveryProofClient?.stop();
 		this.recoveryProofClient = undefined;
 		this.recoveryPageClient?.stop();
@@ -673,6 +677,29 @@ export class WsSyncClient {
 	}
 
 	private beginRecoveryPages(gap: RecoveryObligation): void {
+		this.recoveryEpisode?.stop();
+		this.recoveryEpisode = undefined;
+		if (!this.recoveryProofNegotiated || !this.config.verifyRecovery) {
+			this.startRecoveryPass(gap);
+			return;
+		}
+		const ws = this.ws;
+		this.recoveryEpisode = startRecoveryEpisode({
+			current: () =>
+				this.ws === ws &&
+				this.connected &&
+				this.recoveryGap === gap &&
+				!!this.recoveryPageCredentials?.(),
+			runPass: () => this.startRecoveryPass(gap),
+			finish: (status) => {
+				this.recoveryProofClient?.stop();
+				this.recoveryPageClient?.stop();
+				this.reportRecoveryTransfer(gap, status);
+			},
+		});
+	}
+
+	private startRecoveryPass(gap: RecoveryObligation): void {
 		const { db, hubSiteId } = this.config;
 		const ws = this.ws;
 		const key = this.symmetricKey;
@@ -687,8 +714,12 @@ export class WsSyncClient {
 			gap,
 			current: () => this.ws === ws && this.connected && this.recoveryGap === gap && credentials(),
 			send: (request) => this.send(encodeFrame(WsMessageType.RECOVERY_PAGE_REQUEST, request, key)),
+			admissionWaiting: (waiting) => this.recoveryEpisode?.admissionWaiting(waiting),
+			admissionRequest: () => this.recoveryEpisode?.requesting(),
+			progress: () => this.recoveryEpisode?.progress(),
 			status: (status) => {
 				if (status === "complete" && this.recoveryProofNegotiated && this.config.verifyRecovery) {
+					this.recoveryEpisode?.proving();
 					const proof = startRecoveryProofClient({
 						db,
 						hub: hubSiteId,
@@ -706,12 +737,20 @@ export class WsSyncClient {
 						},
 						verify: this.config.verifyRecovery,
 						send: (request) => this.send(encodeFrame(WsMessageType.RECOVERY_PROOF, request, key)),
-						status: (value) => this.reportRecoveryTransfer(gap, value),
+						admissionWaiting: (waiting) => this.recoveryEpisode?.admissionWaiting(waiting),
+						admissionRequest: () => this.recoveryEpisode?.requesting(),
+						status: (value) => {
+							if (value === "waiting") this.reportRecoveryTransfer(gap, value);
+							else this.recoveryEpisode?.result(value);
+						},
 					});
 					this.recoveryProofClient = proof;
 					this.recoveryProofWork.add(proof.work);
 					void proof.work.finally(() => this.recoveryProofWork.delete(proof.work));
-				} else this.reportRecoveryTransfer(gap, status);
+				} else if (status === "transferring" || status === "waiting")
+					this.reportRecoveryTransfer(gap, status);
+				else if (this.recoveryEpisode) this.recoveryEpisode.result(status);
+				else this.reportRecoveryTransfer(gap, status);
 			},
 		});
 	}
@@ -1022,6 +1061,8 @@ export class WsSyncClient {
 					const replayHlc = decodedFrame.payload.entries.at(-1)?.hlc;
 					if (replayHlc) {
 						if (this.recoveryGap && replayHlc > this.recoveryGap.pruned_through_hlc) {
+							this.recoveryEpisode?.stop();
+							this.recoveryEpisode = undefined;
 							this.recoveryProofClient?.stop();
 							this.recoveryProofClient = undefined;
 							this.recoveryPageClient?.stop();
