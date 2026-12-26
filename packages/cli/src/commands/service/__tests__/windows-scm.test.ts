@@ -1,4 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { checkDataDirAccess } from "../../../lib/data-dir-acl";
 import { resolveServicePaths } from "../paths";
 import {
 	aclCommands,
@@ -21,7 +26,11 @@ const SERVICE_EXEC = `${SERVICE_BIN}\\bound.exe`;
 
 function manager(
 	runner = mockRunner(),
-	opts: { exists?: (p: string) => boolean; copyFails?: boolean } = {},
+	opts: {
+		exists?: (p: string) => boolean;
+		copyFails?: boolean;
+		prepare?: (dir: string) => Promise<string[]>;
+	} = {},
 ) {
 	const dirs: string[] = [];
 	const copied: { from: string; to: string }[][] = [];
@@ -33,6 +42,7 @@ function manager(
 		helperPath: () => HELPER,
 		mkdir: (p) => dirs.push(p),
 		exists: opts.exists ?? (() => true),
+		prepareDataDir: opts.prepare,
 		installBinaries: (copies) => {
 			if (opts.copyFails) throw new Error("EACCES: copy");
 			copied.push([...copies]);
@@ -97,6 +107,54 @@ describe("windows-scm", () => {
 		expect(joined).toContain(`icacls C:\\Users\\me\\bound /grant ${SERVICE_ACCOUNT}:(RX)`);
 	});
 
+	it("protects the missing data directory before copying binaries or starting SCM", async () => {
+		const events: string[] = [];
+		const present = new Set([HELPER]);
+		const { mgr, runner, copied } = manager(mockRunner(), {
+			exists: (path) => present.has(path),
+			prepare: async (dir) => {
+				expect(dir).toBe(paths.dataDir);
+				expect(copied).toEqual([]);
+				expect(runner.calls.some((c) => c.join(" ") === "sc.exe start Bound")).toBe(false);
+				events.push("protected");
+				present.add(dir);
+				return [];
+			},
+		});
+		const bin = mgr.render(paths, { home: "", path: "" });
+		expect((await mgr.install(bin, { linger: true, replace: false })).ok).toBe(true);
+		expect(events).toEqual(["protected"]);
+	});
+
+	it("materializes a previewed helper only after the data directory is protected", async () => {
+		const events: string[] = [];
+		const present = new Set<string>();
+		const runner = mockRunner();
+		const mgr = createWindowsScmManager({
+			runner,
+			uid: 0,
+			home: "C:\\Users\\me",
+			user: "me",
+			helperPath: () => HELPER,
+			materializeHelper: () => {
+				events.push("helper");
+				present.add(HELPER);
+				return HELPER;
+			},
+			prepareDataDir: async () => {
+				events.push("protected");
+				present.add(paths.dataDir);
+				return [];
+			},
+			exists: (p) => present.has(p),
+			mkdir: () => {},
+			installBinaries: () => {},
+		});
+		const bin = mgr.render(paths, { home: "", path: "" });
+		expect(events).toEqual([]);
+		expect((await mgr.install(bin, { linger: true, replace: false })).ok).toBe(true);
+		expect(events).toEqual(["protected", "helper"]);
+	});
 	it("install copies bound.exe and present siblings into the service bin dir before starting (#665)", async () => {
 		const present = new Set([
 			"C:\\Program Files\\Bound\\boundless.exe",
@@ -236,3 +294,49 @@ describe("windows-scm", () => {
 		expect(cmds.some((c) => c.includes("Program Files"))).toBe(false);
 	});
 });
+
+describe.skipIf(process.platform !== "win32")(
+	"service install data directory on real Windows",
+	() => {
+		let root: string;
+		beforeEach(() => {
+			root = realpathSync.native(mkdtempSync(join(tmpdir(), "bound-scm-acl-")));
+		});
+		afterEach(() => cleanupTmpDirSync(root));
+		it("creates the protected directory as the installing operator before the service first starts", async () => {
+			const configDir = join(root, "config");
+			mkdirSync(configDir);
+			const p = resolveServicePaths(
+				configDir,
+				join(root, "bound.exe"),
+				join(root, "bound.js"),
+				"win32",
+			);
+			const helper = join(root, "helper.exe");
+			writeFileSync(helper, "helper");
+			const runner = mockRunner();
+			const mgr = createWindowsScmManager({
+				runner,
+				uid: 0,
+				home: root,
+				user: "operator",
+				helperPath: () => helper,
+				installBinaries: () => {},
+			});
+			const bin = mgr.render(p, { home: "", path: "" });
+			expect(existsSync(p.dataDir)).toBe(false);
+			const installed = await mgr.install(bin, { linger: true, replace: false });
+			expect(installed.ok, JSON.stringify(installed)).toBe(true);
+			expect(existsSync(p.dataDir)).toBe(true);
+			const report = await checkDataDirAccess(p.dataDir, { configDir });
+			expect(report.status, JSON.stringify(report)).not.toBe("unknown");
+			// A separately exposed config directory or ancestor does not invalidate
+			// the data directory's final DACL.
+			if (report.status === "exposed")
+				expect(report.findings.filter((f) => f.via === "directory" || f.via === "owner")).toEqual(
+					[],
+				);
+			writeFileSync(join(p.dataDir, "operator-can-write"), "test");
+		});
+	},
+);

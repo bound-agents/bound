@@ -24,6 +24,8 @@ export interface ResolveServiceHelperOptions {
 	/** Test seam: the embedded helper descriptor (null = none bundled). */
 	embeddedHelper?: { path: string } | null;
 	embeddedHash?: string;
+	/** During render, return the future helper path without touching the data directory. */
+	materialize?: boolean;
 }
 
 /** Rename seam for {@link materializeServiceHelper}; tests inject an EPERM for an in-use target. */
@@ -120,6 +122,7 @@ export function resolveServiceHelperPath(options: ResolveServiceHelperOptions): 
 	const embedded =
 		options.embeddedHelper === undefined ? SERVICE_EMBEDDED_HELPER : options.embeddedHelper;
 	if (embedded && existsSync(embedded.path)) {
+		if (options.materialize === false) return join(options.dataDir, "bound-service.exe");
 		return materializeServiceHelper(
 			options.embeddedHash ?? SERVICE_HELPER_HASH,
 			embedded.path,

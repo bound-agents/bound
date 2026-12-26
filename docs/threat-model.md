@@ -354,21 +354,41 @@ Gaps and residual risk:
 
 Current defenses:
 
-- On Windows, Bound limits a data directory it creates at startup or `bound init` to the current
-  user, SYSTEM, Administrators, and the Bound service. It refuses to start if anything appeared in the
-  directory before the limit took effect.
+- On Windows, `bound init`, `bound start`, and `bound service install` create a missing data directory
+  with its final access list in the creation call: the current account, SYSTEM, Administrators, and
+  the Bound service. If that fails, the command stops and writes nothing there. Service install does
+  this before it writes `service.env`, which it creates with its access already limited.
+- Bound creates the directory under a temporary name and refuses to use it if anything appeared in it.
+  A leftover temporary directory that holds an entry or is a link stops later starts. Bound removes
+  only an empty one whose name matches Bound's format, after its creator exits or ten minutes pass.
+- On Windows, Bound checks an existing data directory and warns when another account can read, change,
+  or replace it. The check covers the directory, every folder above it, the files inside, and the
+  config directory itself. An incomplete check is reported as incomplete, with the findings made so
+  far.
+- `bound service install` records the installing account's SID in the service's registry key, which
+  by default only administrators and SYSTEM can write. The service uses it to keep that account's
+  access in the repair command it prints, and prints no command without it.
 - On macOS and Linux, key files are written owner-only.
 
 Gaps:
 
-- Bound only warns about an existing Windows directory that other accounts can reach. The check
-  covers the data directory and its immediate parent, not the files inside or the config directory
-  ([#877](https://github.com/bound-agents/bound/issues/877)).
-- If limiting a new Windows directory fails, Bound warns and continues.
-- A new Windows directory has inherited permissions until Bound limits it, so another account may be
-  able to open it first.
-- `bound service install` creates the Windows data directory with inherited permissions if
-  `bound init` or an earlier start has not created it. Later starts do not tighten them.
+- Bound only warns about an existing Windows directory that other accounts can reach. An account that
+  can create folders in the parent can create the data directory first, and Bound then treats it as
+  existing.
+- An account that can create entries in the parent can block the first start by planting a temporary
+  entry.
+- The check runs at startup, `bound init`, and service install. It does not notice later changes. It
+  does not follow links or junctions, stops after a time limit, and names only a sample of the files
+  that share the same permissions.
+- The check does not cover files inside the config directory.
+- The recorded operator is the account that ran the elevated install. If a standard user elevated with
+  another account's credentials, the service may report that user's access, and the printed repair
+  removes it.
+- A service installed under a user profile probably cannot read the permissions of the folders above
+  it, so its check is incomplete at every start.
+- The check does not report grants to AppContainer SIDs and does not evaluate deny entries.
+- The printed repair changes the data directory only. Access granted directly on files inside, on
+  folders above, or on the config directory remains until the operator removes it.
 - On macOS and Linux, Bound sets no mode on the data directory or `bound.db`. Access depends on the
   umask and parent directories.
 

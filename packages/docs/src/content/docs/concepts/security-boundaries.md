@@ -75,33 +75,39 @@ snapshots, and diagnostic output.
   secrets and unexpired access tokens locally. Any host can rotate the sealing key or prune
   retired keys with [`boundctl credential`](/bound/operations/cli/#manage-credentials); pruning
   removes retired key bytes across peers once no live credential references them.
-- **Data directory access on Windows.** NTFS ignores file modes, so when `bound init` or
-  `bound start` creates the data directory, it builds it under a temporary name next to it
-  (`<data dir>.bound-new-…`), limits access to you, SYSTEM, Administrators, and the
-  `NT SERVICE\Bound` service account, and only then moves it into place. If limiting access
-  fails or takes too long, Bound logs a warning and continues. Until the limit takes effect,
-  other local accounts can create, hard-link or move files into the new directory, so Bound
-  confirms it is still empty first. If it holds anything at all, or Bound can't list it,
-  `bound init` and `bound start` stop with an error that names the entries and the temporary
-  directory. Bound doesn't open, trust or delete them, and keeps refusing to start while the
-  temporary directory exists; find out who created its contents, remove it with the command the
-  error shows, and start again. Bound never looks behind a link or junction there, and the command
-  it prints never recurses through one: for a link or junction it removes only the link, for a
-  file only the file, and for a directory it uses `rmdir /s /q` or a PowerShell command that
-  removes each link or junction inside without entering it, never `Remove-Item -Recurse`. When
-  the path can't be named safely in a one-line command, the
-  error names the entry and asks you to inspect and remove it by hand. A start that finds another
-  start still building the directory waits for it, then stops with the same error. Startup waits
-  at most 30 seconds for these steps.
-  Bound never changes the permissions of an existing
-  data directory, including one reached through a link or junction, because that could lock out
-  a service account or another operator. Instead, it logs a warning when another account owns the
-  directory, can read or write it, or can delete or rename it through its parent folder. The
-  warning includes one command, for Command Prompt and for PowerShell, that limits the directory to
-  you, SYSTEM, Administrators and the Bound service. It works whether or not the service is
-  installed, and adds an `icacls /setowner` step first when another account owns the directory.
-  When Bound can't read the permissions, the warning says their state is unknown. A daemon that
-  runs as any account other than you or the Bound service needs its own grant, for example
+- **Data directory access on Windows.** NTFS ignores file modes. `bound init`, `bound start`,
+  and `bound service install` create a missing data directory with its final access list already
+  set: the account running the command, SYSTEM, Administrators, and the Bound service. If that
+  fails, the command stops and writes nothing there.
+
+  Bound prepares the directory under a temporary name (`<data dir>.bound-new-…`) and checks that
+  it is empty before moving it into place. After an interrupted attempt, the next start removes
+  an empty leftover once the process that made it is gone. Bound does not start while a leftover
+  holds anything or is a link. It names the entries and does not delete them. Stop other writers
+  and inspect the contents before removing it; **do not run a recursive removal command while
+  another account can replace it with a junction**.
+
+  Bound checks an existing data directory but does not change its permissions. It warns when
+  other accounts can read, change, or replace the directory, a file inside it, a folder above it,
+  or the config directory. `bound service install` prints the same warnings. Bound does not follow
+  links inside the directory. If a link, an unreadable file, or the time limit leaves the check
+  incomplete, the warning gives what was found and what was not checked. A service installed under a
+  user profile will probably report an incomplete check at every start, because the service account
+  cannot read the permissions of some folders above it. The check does not cover files inside the
+  config directory.
+
+  The warning ends with a repair command for the data directory itself. Run it from an elevated
+  terminal. It does not remove access granted directly on files inside, and it does not repair the
+  config directory or folders above; protect each path the warning names separately.
+
+  `bound service install` records the account that runs it, so that the service keeps that account's
+  access in the command it prints. If you are a standard user and elevate with another account's
+  credentials, the other account is recorded: the service may report your access, and the printed
+  command removes it. Before running that command, check that it keeps every account you need.
+
+  A service installed by an earlier version has no such record. It then lists
+  your account with the others and prints no repair command; run `bound service install` again to
+  record it. A daemon that runs under another account needs its own grant, for example
   `icacls "<data dir>" /grant "<account>:(OI)(CI)M"`.
 - **Webhook secrets.** Webhook HMAC secrets are stored as sealed credentials. A secret created or
   rotated with `boundctl webhook` is held in plaintext until the running daemon seals it, at

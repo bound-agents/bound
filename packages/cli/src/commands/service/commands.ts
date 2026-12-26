@@ -2,10 +2,12 @@
 // `bound supervise`. The unit carries only HOME and PATH; everything else the
 // daemon needs (API keys, tokens) goes to `<data_dir>/service.env` at 0600.
 
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
 import { getBuildInfo, loadBuildInfo } from "@bound/shared";
 import { type CliIO, defaultCliIO } from "../../lib/cli-app.js";
+import type { AsyncAclRunner } from "../../lib/data-dir-acl.js";
 import { isPidAlive } from "../../lib/pid.js";
 import {
 	parseEnvAssignment,
@@ -69,6 +71,8 @@ export interface ServiceCommandDeps {
 	serviceMkdir?: (path: string) => void;
 	/** Windows: copies binaries into the service-owned bin dir (#665); tests inject it like serviceMkdir. */
 	serviceInstallBinaries?: (copies: readonly { from: string; to: string }[]) => void;
+	/** Windows: runs the data directory permission commands; tests inject a fake. */
+	serviceAclRunner?: AsyncAclRunner;
 	/**
 	 * Version of the binary at `binary` (`binary --version`), or null when it is
 	 * missing or prints no bound version line (#776).
@@ -134,6 +138,7 @@ function manager(deps: ServiceCommandDeps): ServiceManager | null {
 		helperPath: deps.serviceHelperPath,
 		mkdir: deps.serviceMkdir,
 		installBinaries: deps.serviceInstallBinaries,
+		aclRunner: deps.serviceAclRunner,
 	});
 	if (!selected.ok) {
 		deps.io.error(selected.error);
@@ -264,8 +269,30 @@ export async function runServiceInstall(
 		deps.io.error(merged.error);
 		return 1;
 	}
+
+	const unit = mgr.render(paths, {
+		home: homeOf(deps),
+		path: deps.processEnv.PATH ?? DEFAULT_PATH,
+	});
+	// #877: service.env holds secrets, so its directory is protected before the first write.
+	if (mgr.prepareDataDir) {
+		const prepared = await mgr.prepareDataDir();
+		if (!prepared.ok) {
+			deps.io.error(`${mgr.kind} install failed: ${prepared.error}`);
+			return 1;
+		}
+		for (const warning of prepared.value) deps.io.error(`warning: ${warning}`);
+	}
 	try {
-		writeServiceEnvFile(paths.envFile, merged.env);
+		let restrictedTmp: string | undefined;
+		if (mgr.createPrivateFile) {
+			// An existing data directory may be open to others, so the file gets its own access list
+			// before the secrets go in. An account with Full Control or delete-child rights on the
+			// directory could still swap the file before the write.
+			restrictedTmp = `${paths.envFile}.${randomBytes(4).toString("hex")}.tmp`;
+			await mgr.createPrivateFile(restrictedTmp);
+		}
+		writeServiceEnvFile(paths.envFile, merged.env, restrictedTmp);
 	} catch (error) {
 		deps.io.error(
 			`failed to write ${paths.envFile}: ${error instanceof Error ? error.message : error}`,
@@ -273,10 +300,6 @@ export async function runServiceInstall(
 		return 1;
 	}
 
-	const unit = mgr.render(paths, {
-		home: homeOf(deps),
-		path: deps.processEnv.PATH ?? DEFAULT_PATH,
-	});
 	const installed = await mgr.install(unit, { linger: args.linger, replace });
 	if (!installed.ok) {
 		deps.io.error(`${mgr.kind} install failed: ${installed.error}`);

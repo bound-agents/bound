@@ -19,6 +19,21 @@ beforeEach(() => {
 afterEach(() => cleanupTmpDirSync(dir));
 
 describe("windows-service-runtime", () => {
+	it("previews the embedded helper without creating the data directory", () => {
+		const src = join(dir, "embedded.bin");
+		writeFileSync(src, "helper");
+		const dataDir = join(dir, "data");
+		expect(
+			resolveServiceHelperPath({
+				dataDir,
+				execPath: join(dir, "bound.exe"),
+				env: {},
+				embeddedHelper: { path: src },
+				materialize: false,
+			}),
+		).toBe(join(dataDir, "bound-service.exe"));
+		expect(existsSync(dataDir)).toBe(false);
+	});
 	it("materializes the embedded helper and rewrites it when the hash changes", () => {
 		const src = join(dir, "embedded.bin");
 		writeFileSync(src, "v1");

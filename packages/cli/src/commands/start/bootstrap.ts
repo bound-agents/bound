@@ -168,6 +168,7 @@ export async function initBootstrap(
 	// data dir is restricted before anything is written to it; the access check
 	// then runs in the background (#872).
 	await prepareDataDir(dataDir, {
+		configDir,
 		warn: (message) => bootstrapLogger.warn(message),
 		...(options.signal && { signal: options.signal }),
 	});

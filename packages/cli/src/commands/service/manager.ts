@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir, userInfo } from "node:os";
 import { dirname } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
+import { type AsyncAclRunner, recordDataDirOperator } from "../../lib/data-dir-acl.js";
 import { createLaunchdManager } from "./launchd.js";
 import type { ServicePaths } from "./paths.js";
 import { createSystemdManager } from "./systemd.js";
@@ -67,6 +68,14 @@ export interface ServiceManager {
 	 * out and {@link readInstalledUnit} reads `unitPath`.
 	 */
 	readInstalled?(): Promise<InstalledUnit | "foreign" | null>;
+	/**
+	 * Windows: creates a missing data directory protected, or checks an existing
+	 * one, before anything is written to it (#877). Needs a prior `render`.
+	 * Resolves with access warnings.
+	 */
+	prepareDataDir?(): Promise<Result<string[], string>>;
+	/** Windows: creates an empty file with its access already limited (#877). Rejects if it exists. */
+	createPrivateFile?(path: string): Promise<void>;
 	/**
 	 * Writes the unit and starts it. `replace` means a unit was already there,
 	 * so a running instance must pick up the new text. Resolves with warnings.
@@ -149,6 +158,8 @@ export function selectServiceManager(
 		mkdir?: (path: string) => void;
 		/** Windows: copies binaries into the service bin dir (#665); defaults to an atomic copy. */
 		installBinaries?: (copies: readonly { from: string; to: string }[]) => void;
+		/** Windows: runs the data directory permission commands; defaults to real processes. */
+		aclRunner?: AsyncAclRunner;
 	} = {},
 ): Result<ServiceManager, string> {
 	const ctx = (): ManagerContext => ({
@@ -170,11 +181,22 @@ export function selectServiceManager(
 					...base,
 					...(opts.mkdir ? { mkdir: opts.mkdir } : {}),
 					...(opts.installBinaries ? { installBinaries: opts.installBinaries } : {}),
-					// Null when no helper exists; install() then refuses before touching SCM (#616).
+					...(opts.aclRunner ? { aclRunner: opts.aclRunner } : {}),
+					recordOperator: (dataDir) =>
+						recordDataDirOperator(dataDir, { platform: "win32", run: opts.aclRunner }),
+					// Rendering a binPath must not create an unprotected data directory.
 					helperPath:
 						opts.helperPath ??
 						((paths) =>
-							resolveServiceHelperPath({ dataDir: paths.dataDir, execPath: paths.execPath })),
+							resolveServiceHelperPath({
+								dataDir: paths.dataDir,
+								execPath: paths.execPath,
+								materialize: false,
+							})),
+					...(!opts.helperPath && {
+						materializeHelper: (paths: ServicePaths) =>
+							resolveServiceHelperPath({ dataDir: paths.dataDir, execPath: paths.execPath }),
+					}),
 				}),
 			);
 		}

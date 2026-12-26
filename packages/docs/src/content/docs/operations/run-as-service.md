@@ -66,6 +66,15 @@ using the embedded helper, and sets Windows ACLs with `icacls`:
 - `bound.exe`, `bound-service.exe`, their directories, and the working directory (parent of
   `config/`): grants Read & Execute to `NT SERVICE\Bound`.
 
+Install creates a missing data directory with access limited to you, `SYSTEM`, `Administrators`, and
+the service before it writes `service.env`. If the directory exists, install warns when other
+accounts can access it. `service.env` is limited to the same accounts from the moment it is created.
+
+Run install as the account that will operate Bound. Install records the account that runs it, even
+if you elevated with another account's credentials. A service installed under a user profile will
+probably log an incomplete access check at every start. For both, see
+[Security, sandboxes, and filesystems](/bound/concepts/security-boundaries/).
+
 Install prints the unit path, the service binary's version, commit, and build time, those of
 the service binary it replaces, the environment file, and both log paths.
 

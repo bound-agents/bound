@@ -13,6 +13,7 @@
 import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { win32 } from "node:path";
 import { err, ok, type Result } from "@bound/shared";
+import { type AsyncAclRunner, createPrivateFile, prepareDataDir } from "../../lib/data-dir-acl.js";
 import {
 	type CommandResult,
 	commandFailure,
@@ -60,8 +61,19 @@ const SERVICE_BINARIES = ["bound", "boundctl", "boundless"] as const;
 export interface WindowsScmContext extends ManagerContext {
 	/** Resolves the bound-service.exe path that `render` puts in binPath; null when none exists. */
 	helperPath: (paths: ServicePaths) => string | null;
+	/** Complete any deferred embedded-helper copy after data directory protection. */
+	materializeHelper?: (paths: ServicePaths) => string | null;
 	mkdir?: (path: string) => void;
 	exists?: (path: string) => boolean;
+	/**
+	 * Creates a missing data directory with its final DACL, or checks an existing
+	 * one. Resolves with access warnings.
+	 */
+	prepareDataDir?: (path: string, configDir: string) => Promise<string[]>;
+	/** Runs the permission commands of the default `prepareDataDir` and of `createPrivateFile`. */
+	aclRunner?: AsyncAclRunner;
+	/** Records the installing operator in the service's registry key; resolves with a warning or null. */
+	recordOperator?: (dataDir: string) => Promise<string | null>;
 	/** Copies binaries into the service bin dir; defaults to {@link installBinariesAtomically}. */
 	installBinaries?: (copies: readonly BinaryCopy[]) => void;
 }
@@ -211,6 +223,29 @@ export function createWindowsScmManager(
 	const run = ctx.runner.run.bind(ctx.runner);
 	const mkdir = ctx.mkdir ?? ((path: string) => mkdirSync(path, { recursive: true }));
 	const exists = ctx.exists ?? existsSync;
+	const prepare =
+		ctx.prepareDataDir ??
+		(async (path: string, configDir: string) => {
+			const warnings: string[] = [];
+			const result = await prepareDataDir(path, {
+				platform: "win32",
+				configDir,
+				run: ctx.aclRunner,
+				warn: (message) => warnings.push(message),
+			});
+			await result.report;
+			return warnings;
+		});
+	/** The rendered targets, or why no helper can run the service. */
+	const usableTargets = (): Result<ScmAclTargets, string> => {
+		const targets = manager.aclTargets;
+		// A deferred helper has a preview path but is materialized only after protection.
+		if (targets !== null && (ctx.materializeHelper || exists(targets.helperPath)))
+			return ok(targets);
+		return err(
+			`bound-service.exe was not found${targets ? ` at ${targets.helperPath}` : ""}; set BOUND_SERVICE_HELPER or install a bound build that bundles it`,
+		);
+	};
 	const installBinaries = ctx.installBinaries ?? installBinariesAtomically;
 	const accessHint = (failure: string) =>
 		`${failure}\nInstalling, removing, or stopping the Windows service needs an elevated (Administrator) terminal.`;
@@ -327,6 +362,7 @@ export function createWindowsScmManager(
 		return err(`${primary}; deleted the newly created service`);
 	};
 
+	let renderedPaths: ServicePaths | null = null;
 	const manager = {
 		kind: "scm" as const,
 		unitPath: `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${SERVICE_NAME}`,
@@ -339,6 +375,7 @@ export function createWindowsScmManager(
 		},
 
 		render(paths: ServicePaths): string {
+			renderedPaths = paths;
 			const helper = ctx.helperPath(paths);
 			if (helper === null) {
 				// install() refuses before touching SCM; nothing runs this text.
@@ -377,17 +414,27 @@ export function createWindowsScmManager(
 			return manager.parseInstalled(result.stdout) ?? "foreign";
 		},
 
+		async prepareDataDir(): Promise<Result<string[], string>> {
+			const usable = usableTargets();
+			if (!usable.ok) return usable;
+			try {
+				return ok(await prepare(usable.value.dataDir, usable.value.configDir));
+			} catch (error) {
+				return err(errorText(error));
+			}
+		},
+
+		async createPrivateFile(path: string): Promise<void> {
+			await createPrivateFile(path, { run: ctx.aclRunner });
+		},
+
 		async install(
 			unitText: string,
 			opts: { linger: boolean; replace: boolean },
 		): Promise<Result<string[], string>> {
-			const targets = manager.aclTargets;
-			// No unchecked fallback (#616): SCM must never point at a helper that is not there.
-			if (targets === null || unitText === "" || !exists(targets.helperPath)) {
-				return err(
-					`bound-service.exe was not found${targets ? ` at ${targets.helperPath}` : ""}; set BOUND_SERVICE_HELPER or install a bound build that bundles it`,
-				);
-			}
+			const usable = usableTargets();
+			if (!usable.ok) return usable;
+			const targets = usable.value;
 			const warnings: string[] = [];
 			const config = configArgs(unitText, "auto", SERVICE_ACCOUNT, SERVICE_DISPLAY_NAME);
 			let prior: ScmConfigSnapshot | null = null;
@@ -427,10 +474,27 @@ export function createWindowsScmManager(
 			// ACLs go after sc.exe create/config + sidtype: a non-elevated run fails on
 			// sc.exe before touching any ACL, and NT SERVICE\Bound exists to be granted.
 			try {
-				for (const dir of [targets.dataDir, targets.logsDir, targets.binDir])
-					if (!exists(dir)) mkdir(dir);
+				if (!exists(targets.dataDir))
+					warnings.push(...(await prepare(targets.dataDir, targets.configDir)));
+				for (const dir of [targets.logsDir, targets.binDir]) if (!exists(dir)) mkdir(dir);
 			} catch (error) {
 				return undo(`creating the service directories failed: ${errorText(error)}`);
+			}
+			try {
+				if (
+					ctx.materializeHelper &&
+					ctx.materializeHelper(
+						renderedPaths ??
+							(() => {
+								throw new Error("service paths unavailable");
+							})(),
+					) !== targets.helperPath
+				)
+					throw new Error("the service helper changed path during installation");
+				if (!exists(targets.helperPath))
+					throw new Error(`bound-service.exe was not found at ${targets.helperPath}`);
+			} catch (error) {
+				return undo(`materializing the service helper failed: ${errorText(error)}`);
 			}
 			// The service is stopped (or not yet started), so its copies are not mapped.
 			// Re-running install from the service copy itself copies nothing onto itself.
@@ -450,6 +514,9 @@ export function createWindowsScmManager(
 					warnings.push(failure);
 				}
 			}
+			// Before the first start, so the service's own access check knows the operator (#877).
+			const unrecorded = await ctx.recordOperator?.(targets.dataDir);
+			if (unrecorded) warnings.push(unrecorded);
 			const started = await startWithRetry();
 			if (!started.ok) return undo(started.error);
 			return ok(warnings);

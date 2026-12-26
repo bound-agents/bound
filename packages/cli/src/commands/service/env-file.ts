@@ -8,6 +8,7 @@ import {
 	mkdirSync,
 	readFileSync,
 	renameSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -88,14 +89,27 @@ export function parseEnvAssignment(
 	return ok([key, value]);
 }
 
-/** Atomically writes `env` to `path` with mode 0600 (tmp file + rename in the same directory). */
-export function writeServiceEnvFile(path: string, env: ServiceEnv): void {
+/**
+ * Atomically writes `env` to `path` with mode 0600 (tmp file + rename in the same
+ * directory). On Windows, where the mode restricts nothing, `restrictedTmp` names
+ * an existing empty file whose access list is already limited; it becomes `path`.
+ */
+export function writeServiceEnvFile(path: string, env: ServiceEnv, restrictedTmp?: string): void {
 	mkdirSync(dirname(path), { recursive: true });
-	const tmp = `${path}.tmp`;
-	writeFileSync(tmp, serializeServiceEnv(env), { mode: 0o600 });
-	// The umask can strip bits from the create mode; set it explicitly.
-	chmodSync(tmp, 0o600);
-	renameSync(tmp, path);
+	const tmp = restrictedTmp ?? `${path}.tmp`;
+	try {
+		// r+ never creates: a missing restricted file fails instead of getting inherited access.
+		writeFileSync(tmp, serializeServiceEnv(env), {
+			mode: 0o600,
+			flag: restrictedTmp ? "r+" : "w",
+		});
+		// The umask can strip bits from the create mode; set it explicitly.
+		chmodSync(tmp, 0o600);
+		renameSync(tmp, path);
+	} catch (error) {
+		if (restrictedTmp) rmSync(restrictedTmp, { force: true });
+		throw error;
+	}
 }
 
 /**

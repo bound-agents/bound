@@ -1,17 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
+import {
+	type AsyncAclRunner,
+	checkDataDirAccess,
+	createAclRunner,
+	serviceAccountSid,
+} from "../../../lib/data-dir-acl";
 import {
 	runServiceCommand,
 	runServiceInstall,
@@ -29,7 +37,7 @@ import { readServiceEnvFile, writeServiceEnvFile } from "../env-file";
 import { type BinaryVersion, binaryDowngrade, parseBinaryVersion } from "../paths";
 import { writeSupervisorState } from "../supervisor-state";
 import { quoteSystemdWord } from "../systemd";
-import { mockRunner } from "./mock-runner";
+import { fakeAclRunner, mockRunner, OPERATOR_SID } from "./mock-runner";
 
 const COMPILED = "/$bunfs/root/bound";
 const EXEC = "/usr/local/bin/bound";
@@ -518,6 +526,7 @@ describe("Windows SCM", () => {
 			serviceHelperPath: () => helper,
 			serviceMkdir: () => {},
 			serviceInstallBinaries: (copies) => void copiedBinaries.push(...copies),
+			serviceAclRunner: fakeAclRunner().run,
 			...o,
 		});
 	};
@@ -546,6 +555,158 @@ describe("Windows SCM", () => {
 		expect(binPath).not.toContain(`--exec "${WIN_EXEC}"`);
 		expect(logs.join("\n")).toContain("Service binaries: copied to");
 	});
+
+	it("creates the data directory protected before service.env or anything else is written (#877)", async () => {
+		const seen: { dataDir: boolean; staging: boolean }[] = [];
+		const acl = fakeAclRunner({
+			onCreate: (staging) =>
+				seen.push({ dataDir: existsSync(dataDir), staging: existsSync(staging) }),
+		});
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc"] }),
+			win(mockRunner({ "sc.exe qc": absent }), { serviceAclRunner: acl.run }),
+		);
+		expect(seen).toEqual([{ dataDir: false, staging: false }]);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(readFileSync(join(dataDir, "service.env"), "utf-8")).toBe("API_KEY=abc\n");
+	});
+
+	it("writes no secrets and installs nothing when the directory cannot be protected (#877)", async () => {
+		const runner = mockRunner({ "sc.exe qc": absent });
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc"] }),
+			win(runner, { serviceAclRunner: fakeAclRunner({ failCreate: true }).run }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("CreateDirectoryW failed: 5");
+		expect(existsSync(dataDir)).toBe(false);
+		expect(runner.calls.every((c) => c[1] === "qc")).toBe(true);
+	});
+
+	it("shows who else can access an existing data directory during install (#877)", async () => {
+		mkdirSync(dataDir);
+		const acl = fakeAclRunner({ dirSd: `O:${OPERATOR_SID}D:PAI(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)` });
+		const code = await runServiceInstall(
+			installArgs(),
+			win(mockRunner({ "sc.exe qc": absent }), { serviceAclRunner: acl.run }),
+		);
+		expect(errors.join("\n")).toContain("warning: Other local accounts can access");
+		expect(errors.join("\n")).toContain("S-1-5-32-545 (read)");
+		expect(code).toBe(0);
+	});
+
+	it("creates service.env's replacement empty and restricted before writing secrets to it (#877)", async () => {
+		mkdirSync(dataDir);
+		const envPath = join(dataDir, "service.env");
+		writeFileSync(envPath, "OLD=1\n", { mode: 0o600 });
+		// Planted under the name the unrestricted writer used: never written through.
+		writeFileSync(`${envPath}.tmp`, "planted");
+		const seen: { sddl: string; content: string; current: string }[] = [];
+		const acl = fakeAclRunner({
+			onPrivateFile: (path, sddl) =>
+				seen.push({
+					sddl,
+					content: readFileSync(path, "utf-8"),
+					current: readFileSync(envPath, "utf-8"),
+				}),
+		});
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc"] }),
+			win(mockRunner({ "sc.exe qc": absent }), { serviceAclRunner: acl.run }),
+		);
+		expect(seen).toEqual([
+			{
+				sddl: `D:P(A;;FA;;;${OPERATOR_SID})(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FR;;;${serviceAccountSid("Bound")})`,
+				content: "",
+				current: "OLD=1\n",
+			},
+		]);
+		expect(code).toBe(0);
+		expect(readFileSync(envPath, "utf-8")).toBe("API_KEY=abc\nOLD=1\n");
+		expect(readFileSync(`${envPath}.tmp`, "utf-8")).toBe("planted");
+		expect(readdirSync(dataDir).sort()).toEqual(["service.env", "service.env.tmp"]);
+	});
+
+	it("keeps the old service.env and installs nothing when the restricted file cannot be created (#877)", async () => {
+		mkdirSync(dataDir);
+		const envPath = join(dataDir, "service.env");
+		writeFileSync(envPath, "OLD=1\n", { mode: 0o600 });
+		const runner = mockRunner({ "sc.exe qc": absent });
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc"] }),
+			win(runner, { serviceAclRunner: fakeAclRunner({ failPrivateFile: true }).run }),
+		);
+		expect(code).toBe(1);
+		expect(errors.join("\n")).toContain("Access is denied.");
+		expect(readFileSync(envPath, "utf-8")).toBe("OLD=1\n");
+		expect(readdirSync(dataDir)).toEqual(["service.env"]);
+		expect(runner.calls.every((c) => c[1] === "qc")).toBe(true);
+	});
+
+	it("records the installing operator's SID under the service's own registry key (#877)", async () => {
+		const acl = fakeAclRunner();
+		const runner = mockRunner({ "sc.exe qc": absent });
+		expect(await runServiceInstall(installArgs(), win(runner, { serviceAclRunner: acl.run }))).toBe(
+			0,
+		);
+		const add = acl.calls.find((c) => c.args[0] === "add");
+		expect(add?.command).toMatch(/System32\\reg\.exe$/);
+		expect(add?.args[1]).toBe("HKLM\\SYSTEM\\CurrentControlSet\\Services\\Bound\\Parameters");
+		expect(add?.args.join(" ")).toContain(OPERATOR_SID);
+	});
+
+	it.skipIf(POSIX)("install creates a private data directory on real Windows (#877)", async () => {
+		// sc.exe is mocked, and the registry write is intercepted: no service exists here.
+		const real = createAclRunner(5_000);
+		const run: AsyncAclRunner = async (command, args, options) =>
+			/reg\.exe$/i.test(command)
+				? { status: args[0] === "add" ? 0 : 1, stdout: "", stderr: "" }
+				: real(command, args, options);
+		const code = await runServiceInstall(
+			installArgs({ env: ["API_KEY=abc"] }),
+			win(mockRunner({ "sc.exe qc": absent }), { serviceAclRunner: run }),
+		);
+		expect(code, errors.join("\n")).toBe(0);
+		expect(readFileSync(join(dataDir, "service.env"), "utf-8")).toBe("API_KEY=abc\n");
+		const report = await checkDataDirAccess(dataDir, { run });
+		expect(report, JSON.stringify(report)).toEqual({ status: "private" });
+	});
+
+	it.skipIf(POSIX)(
+		"restricts service.env from creation in an exposed directory on real Windows (#877)",
+		async () => {
+			// icacls is mocked during install, so the file's access list comes from its creation alone.
+			mkdirSync(dataDir);
+			const system32 = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+			const granted = spawnSync(
+				win32.join(system32, "icacls.exe"),
+				[dataDir, "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"],
+				{ encoding: "utf8", windowsHide: true },
+			);
+			expect(granted.status, granted.stdout + granted.stderr).toBe(0);
+			const real = createAclRunner(30_000);
+			const run: AsyncAclRunner = async (command, args, options) =>
+				/reg\.exe$/i.test(command)
+					? { status: args[0] === "add" ? 0 : 1, stdout: "", stderr: "" }
+					: real(command, args, options);
+			const code = await runServiceInstall(
+				installArgs({ env: ["API_KEY=abc"] }),
+				win(mockRunner({ "sc.exe qc": absent }), { serviceAclRunner: run }),
+			);
+			expect(code, errors.join("\n")).toBe(0);
+			const envPath = join(dataDir, "service.env");
+			expect(readFileSync(envPath, "utf-8")).toBe("API_KEY=abc\n");
+			const acl = await real(
+				win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"),
+				["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:P).Sddl"],
+				{ env: { P: envPath } },
+			);
+			expect(acl.stdout, acl.stderr).toMatch(/D:P(AI)?\(/);
+			expect(acl.stdout).not.toContain(";;;BU)");
+			expect(acl.stdout).toContain(`;FR;;;${serviceAccountSid("Bound")})`);
+		},
+	);
 
 	it("re-running install migrates a legacy in-place service to the service-owned copy (#665)", async () => {
 		const runner = mockRunner({ "sc.exe qc": qc(WIN_EXEC) });

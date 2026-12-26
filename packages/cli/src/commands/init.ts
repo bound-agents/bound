@@ -63,7 +63,7 @@ export async function runInit(args: InitArgs): Promise<void> {
 	// Create config directory
 	mkdirSync(configDir, { recursive: true });
 	// Windows: create the data dir owner-only and warn if others can reach it (#872).
-	await initDataDirAccess(resolveDataDir(configDir));
+	await initDataDirAccess(resolveDataDir(configDir), { configDir });
 
 	const operatorName = args.name || process.env.USER || "operator";
 	// Default preset: Ollama, reached through the OpenAI-compatible driver. Ollama serves an

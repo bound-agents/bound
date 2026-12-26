@@ -6,9 +6,11 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	realpathSync,
 	renameSync,
 	rmdirSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +26,7 @@ import {
 	initDataDirAccess,
 	parseSddl,
 	prepareDataDir,
+	recordDataDirOperator,
 	restrictedDacl,
 	serviceAccountSid,
 } from "../data-dir-acl";
@@ -72,8 +75,15 @@ interface FakeOptions {
 	listPrefix?: string;
 	/** Replaces the fake listing's result. */
 	list?: { status: number; stdout?: string; stderr: string };
-	/** Lines the fake security read prints after the SDDL, e.g. `ALIAS:LA=...`. */
+	/** Lines the fake security read prints after the SDDL. */
 	aliasLines?: string[];
+	/** Lines the fake deep scan prints before its end marker. */
+	extraLines?: string[];
+	/** Replaces the fake deep scan's result. */
+	scan?: { status: number; stdout: string; stderr: string };
+	hangScan?: boolean;
+	/** What `reg.exe query` prints for the operator record; absent means no record. */
+	operatorRecord?: string;
 }
 
 /** The restriction step: PowerShell applying SDDL to the staging directory. */
@@ -92,6 +102,17 @@ function fakeRunner(opts: FakeOptions = {}) {
 			const w = opts.whoami ?? { status: 0, stdout: `"DESKTOP\\user","${USER}"\r\n` };
 			return { status: w.status, stdout: w.stdout ?? "", stderr: w.stderr ?? "" };
 		}
+		if (/reg\.exe$/i.test(command)) {
+			if (!opts.operatorRecord) return { status: 1, stdout: "", stderr: "not found" };
+			const line = `    DataDirOperator    REG_SZ    ${opts.operatorRecord}`;
+			return { status: 0, stdout: `\r\nHKEY_LOCAL_MACHINE\\...\r\n${line}\r\n\r\n`, stderr: "" };
+		}
+		if (options.env?.BOUND_ACL_SCAN_DIR) {
+			if (opts.hangScan) return never();
+			if (opts.scan) return opts.scan;
+			const lines = [...(opts.extraLines ?? []), "SCAN-END"];
+			return { status: 0, stdout: `${lines.join("\r\n")}\r\n`, stderr: "" };
+		}
 		const restrictTarget = options.env?.BOUND_ACL_RESTRICT_DIR;
 		if (/powershell\.exe$/i.test(command) && restrictTarget === undefined) {
 			const listDir = options.env?.BOUND_ACL_LIST_DIR;
@@ -108,7 +129,9 @@ function fakeRunner(opts: FakeOptions = {}) {
 			lines.push(...(opts.aliasLines ?? []));
 			return { status: 0, stdout: `${lines.join("\r\n")}\r\n`, stderr: "" };
 		}
-		opts.onRestrict?.(restrictTarget ?? args[0] ?? "");
+		const target = restrictTarget ?? args[0] ?? "";
+		if (restrictTarget !== undefined && !existsSync(target)) mkdirSync(target);
+		opts.onRestrict?.(target);
 		if (opts.hangRestrict) return never();
 		if (opts.restrictDelayMs) await Bun.sleep(opts.restrictDelayMs);
 		done.push("restrict");
@@ -171,14 +194,19 @@ describe("domain-relative SDDL aliases from a real runner", () => {
 		}
 	});
 
-	it("ends the security read with exit 0, after the reads that must be able to fail it", async () => {
-		// CI run 51807558657: the last alias failed to resolve inside try/catch, so
-		// `-Command` exited 1 and every report became unknown.
+	it("ends both security reads with exit 0, after the reads that must be able to fail them", async () => {
 		const { run, calls } = fakeRunner();
 		await checkDataDirAccess("C:\\d", { platform: "win32", run });
 		const script = calls.find((c) => c.options.env?.BOUND_ACL_DIR)?.args.at(-1) ?? "";
 		expect(script).toStartWith("$ErrorActionPreference = 'Stop'; 'DIR:' + (Get-Acl ");
 		expect(script).toEndWith("catch {} }; exit 0");
+		const scan = calls.find((c) => c.options.env?.BOUND_ACL_SCAN_DIR)?.args.at(-1) ?? "";
+		expect(scan).toEndWith("'SCAN-END'; exit 0");
+	});
+	it("clears an inherited parent variable at the drive root", async () => {
+		const { run, calls } = fakeRunner();
+		await checkDataDirAccess("C:\\", { platform: "win32", run });
+		expect(calls.find((c) => c.options.env?.BOUND_ACL_DIR)?.options.env?.BOUND_ACL_PARENT).toBe("");
 	});
 
 	it("still reports another account the alias table does not make trusted", async () => {
@@ -321,6 +349,15 @@ describe("assessSecurity", () => {
 			{ sid: OTHER_USER, via: "parent", read: false, write: true },
 		]);
 	});
+	it("reports an account that can rename the parent itself", () => {
+		const sd = parseSddl(PRIVATE_SD);
+		for (const rights of ["SD", "0x1301bf"]) {
+			const loose = parseSddl(`${PARENT_SD}(A;;${rights};;;BU)`);
+			expect(assessSecurity(sd, loose, allowed), rights).toEqual([
+				{ sid: "S-1-5-32-545", via: "parent", read: false, write: true },
+			]);
+		}
+	});
 	it("accepts a drive root parent owned by TrustedInstaller", () => {
 		const sd = parseSddl(PRIVATE_SD);
 		expect(assessSecurity(sd, parseSddl(DRIVE_ROOT_SD), allowed)).toEqual([]);
@@ -345,18 +382,53 @@ describe("checkDataDirAccess", () => {
 		const { run, calls } = fakeRunner();
 		const report = await checkDataDirAccess("C:\\bound\\data", { platform: "win32", run });
 		expect(report).toEqual({ status: "private" });
-		expect(calls.map((c) => c.command)).toEqual([
-			expect.stringMatching(/System32\\whoami\.exe$/),
-			expect.stringMatching(/System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/),
+		expect(calls.map((c) => c.command.split("\\").at(-1))).toEqual([
+			"whoami.exe",
+			"reg.exe",
+			"powershell.exe",
+			"powershell.exe",
 		]);
 		// The path travels in the environment, never inside the script text.
-		expect(calls[1]?.options.env).toEqual({
+		expect(calls[2]?.options.env).toEqual({
 			BOUND_ACL_DIR: "C:\\bound\\data",
 			BOUND_ACL_PARENT: "C:\\bound",
 		});
-		expect(calls[1]?.args.join(" ")).not.toContain("C:\\bound");
+		expect(calls[3]?.options.env).toMatchObject({
+			BOUND_ACL_SCAN_DIR: "C:\\bound\\data",
+			BOUND_ACL_SCAN_PARENT: "C:\\bound",
+			BOUND_ACL_SCAN_CONFIG: "",
+		});
+		for (const c of calls) expect(c.args.join(" ")).not.toContain("C:\\bound");
 	});
 
+	it("reports an explicitly readable file, a replaceable ancestor and an exposed config directory", async () => {
+		const { run, calls } = fakeRunner({
+			extraLines: [
+				`FILE:${Buffer.from("C:\\bound\\data\\vault.key").toString("base64")}:O:${USER}D:PAI(A;;FR;;;BU)`,
+				`ANCESTOR:${Buffer.from("C:\\").toString("base64")}:O:${USER}D:PAI(A;;DT;;;BU)`,
+				`CONFIG:${Buffer.from("C:\\bound\\config").toString("base64")}:O:${USER}D:PAI(A;;FR;;;BU)`,
+			],
+		});
+		const report = await checkDataDirAccess("C:\\bound\\data", {
+			platform: "win32",
+			run,
+			configDir: "C:\\bound\\config",
+		});
+		const scan = calls.find((c) => c.options.env?.BOUND_ACL_SCAN_DIR);
+		expect(scan?.options.env?.BOUND_ACL_SCAN_CONFIG).toBe("C:\\bound\\config");
+		expect(report.status).toBe("exposed");
+		if (report.status === "exposed") {
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "file", path: "C:\\bound\\data\\vault.key" }),
+			);
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "ancestor", path: "C:\\" }),
+			);
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "config", path: "C:\\bound\\config" }),
+			);
+		}
+	});
 	it("identifies accounts by SID on a non-English system", async () => {
 		// German Windows: localized account names never reach the parser.
 		const { run } = fakeRunner({
@@ -429,6 +501,164 @@ describe("checkDataDirAccess", () => {
 	});
 });
 
+const b64 = (text: string) => Buffer.from(text).toString("base64");
+
+describe("deep scan failures", () => {
+	const DIR = "C:\\bound\\data";
+	const check = (opts: FakeOptions, timeoutMs = 50) =>
+		checkDataDirAccess(DIR, { platform: "win32", run: fakeRunner(opts).run, timeoutMs });
+	const exposedDir = `${PRIVATE_SD}(A;OICI;0x1200a9;;;BU)`;
+	const usersRead = { sid: "S-1-5-32-545", via: "directory", read: true, write: false };
+	const link = `LINK:${b64(`${DIR}\\cache`)}`;
+	const fileLine = (name: string) =>
+		`FILE:${b64(`${DIR}\\${name}`)}:O:${USER}D:PAI(A;;FR;;;${OTHER_USER})`;
+
+	it("keeps the directory finding and the repair when the scan meets a link, fails or hangs", async () => {
+		const cases: FakeOptions[] = [
+			{ extraLines: [link] },
+			{ scan: { status: 1, stdout: "", stderr: "maxBuffer length exceeded" } },
+			{ hangScan: true },
+			{ extraLines: [`FAIL:${b64(`${DIR}\\x`)}:${b64("Access is denied")}`] },
+			{ extraLines: ["STOP:time"] },
+			{ extraLines: [`FILE:${b64(`${DIR}\\x`)}:O:${USER}D:(A;;ZZ;;;WD)`] },
+		];
+		for (const opts of cases) {
+			const report = await check({ ...opts, dirSd: exposedDir });
+			const seen = JSON.stringify([opts, report]);
+			expect(report.status, seen).toBe("exposed");
+			if (report.status !== "exposed") continue;
+			expect(report.findings, seen).toEqual([usersRead] as typeof report.findings);
+			expect(report.incomplete?.length, seen).toBe(1);
+			const message = formatDataDirWarning(DIR, report) ?? "";
+			expect(message).toContain("Set-Acl -LiteralPath 'C:\\bound\\data'");
+			expect(message).toContain("not complete");
+		}
+	});
+
+	it("reports findings made before the scan stopped, and drops a line cut off mid-record", async () => {
+		const cut = fileLine("second.db").slice(0, -4);
+		const report = await check({
+			scan: { status: 1, stdout: `${fileLine("vault.key")}\r\n${cut}`, stderr: "timed out" },
+		});
+		expect(report.status, JSON.stringify(report)).toBe("exposed");
+		if (report.status !== "exposed") return;
+		expect(report.findings).toEqual([
+			{ sid: OTHER_USER, via: "file", path: `${DIR}\\vault.key`, read: true, write: false },
+		]);
+		expect(report.incomplete?.join()).toContain("timed out");
+	});
+
+	it("calls a private directory partly checked, never private, when the scan is incomplete", async () => {
+		const report = await check({ extraLines: [link] });
+		expect(report.status).toBe("partial");
+		const message = formatDataDirWarning(DIR, report) ?? "";
+		expect(message).toContain(`${DIR}\\cache`);
+		expect(message).toContain("itself is limited");
+	});
+
+	it("keeps the directory finding when only the parent is unreadable", async () => {
+		const report = await check({ dirSd: exposedDir, parentSd: "D:P" });
+		expect(report.status, JSON.stringify(report)).toBe("exposed");
+	});
+
+	it("names a bounded number of files and says there are more", async () => {
+		const lines = Array.from({ length: 60 }, (_, i) => fileLine(`f${i}`));
+		const sddl = `O:${USER}D:PAI(A;;FR;;;${OTHER_USER})`;
+		const report = await check({ extraLines: [...lines, `MORE:${sddl}`] });
+		const message = formatDataDirWarning(DIR, report) ?? "";
+		expect(message.match(/on file /g)?.length).toBe(10);
+		expect(message).toContain("50 more");
+		expect(message).toContain("Other files have the same permissions");
+	});
+
+	it("does not count DELETE on a drive root, which nobody can rename", async () => {
+		const parentSd = `${PARENT_SD}(A;OICI;0x1301bf;;;AU)`;
+		const root = fakeRunner({ parentSd });
+		expect(await checkDataDirAccess("D:\\data", { platform: "win32", run: root.run })).toEqual({
+			status: "private",
+		});
+		expect((await check({ parentSd })).status).toBe("exposed");
+	});
+});
+
+describe("checks made by the service account", () => {
+	const whoami = { status: 0, stdout: `"NT SERVICE\\Bound","${BOUND_SERVICE}"\r\n` };
+	const asService = (opts: FakeOptions) =>
+		checkDataDirAccess("C:\\bound\\data", {
+			platform: "win32",
+			run: fakeRunner({ whoami, ...opts }).run,
+		});
+	const record = `${USER};${"0".repeat(64)}`;
+
+	it("does not report the recorded operator's own grant", async () => {
+		expect(await asService({ operatorRecord: record })).toEqual({ status: "private" });
+	});
+
+	it("keeps the operator's access in the printed repair", async () => {
+		const report = await asService({
+			operatorRecord: record,
+			dirSd: `${PRIVATE_SD}(A;OICI;FR;;;BU)`,
+		});
+		expect(report.status === "exposed" && report.findings.map((f) => f.sid)).toEqual([
+			"S-1-5-32-545",
+		]);
+		const message = formatDataDirWarning("C:\\bound\\data", report) ?? "";
+		expect(message).toContain("Set-Acl");
+		expect(message).toContain(`(A;OICI;FA;;;${USER})`);
+	});
+
+	it("prints no repair when the operator is unknown, and says how to record it", async () => {
+		for (const operatorRecord of [undefined, "S-1-1-0;x", "garbage"]) {
+			const report = await asService({ operatorRecord });
+			expect(report.status).toBe("exposed");
+			const message = formatDataDirWarning("C:\\bound\\data", report) ?? "";
+			expect(message).toContain(USER);
+			expect(message).not.toContain("Set-Acl");
+			expect(message).toContain("bound service install");
+		}
+	});
+
+	it("ignores the record when another user checks an unrelated directory", async () => {
+		const run = fakeRunner({
+			operatorRecord: `${OTHER_USER};${"0".repeat(64)}`,
+			dirSd: `${PRIVATE_SD}(A;OICI;FR;;;${OTHER_USER})`,
+		}).run;
+		const report = await checkDataDirAccess("C:\\mine\\data", { platform: "win32", run });
+		expect(report.status).toBe("exposed");
+	});
+
+	it("round-trips the record written at install, for that data directory only", async () => {
+		let value = "";
+		const write: AsyncAclRunner = async (command, args, options) => {
+			if (args[0] === "add") {
+				value = String(args[args.indexOf("/d") + 1]);
+				return { status: 0, stdout: "", stderr: "" };
+			}
+			return fakeRunner().run(command, args, options);
+		};
+		await recordDataDirOperator("C:\\Bound\\data", { platform: "win32", run: write });
+		expect(value).toStartWith(`${USER};`);
+		const asOther = (dir: string) =>
+			checkDataDirAccess(dir, {
+				platform: "win32",
+				run: fakeRunner({
+					whoami: { status: 0, stdout: `"H\\b","${OTHER_USER}"\r\n` },
+					operatorRecord: value,
+					parentSd: "O:SYD:PAI(A;OICI;FA;;;SY)",
+				}).run,
+			});
+		expect((await asOther("c:\\bound\\DATA\\")).status).toBe("private");
+		expect((await asOther("C:\\elsewhere")).status).toBe("exposed");
+	});
+});
+
+/** The PowerShell repair is the last thing in the message, so it can be copied to the end. */
+const psFixCommand = (message: string) => {
+	const start = message.lastIndexOf("in PowerShell: ");
+	expect(start, message).toBeGreaterThanOrEqual(0);
+	return message.slice(start + "in PowerShell: ".length);
+};
+
 describe("formatDataDirWarning", () => {
 	const exposed = {
 		status: "exposed" as const,
@@ -437,33 +667,50 @@ describe("formatDataDirWarning", () => {
 	};
 	/** The printed PowerShell fix for a PowerShell-quoted path. */
 	const psFix = (psPath: string) =>
-		`$s = New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('${restrictedDacl(USER)}', 'Access'); Set-Acl -LiteralPath ${psPath} -AclObject $s`;
+		`$i = Get-Item -LiteralPath ${psPath} -Force; if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a link or junction' }; $s = Get-Acl -LiteralPath ${psPath} -Audit; $s.SetSecurityDescriptorSddlForm('${restrictedDacl(USER)}', 'Access'); Set-Acl -LiteralPath ${psPath} -AclObject $s`;
 
+	it("preserves the existing audit rules and refuses junctions before changing the DACL", () => {
+		const message = formatDataDirWarning("C:\\Bound Data", exposed) ?? "";
+		expect(message).toContain("ReparsePoint");
+		expect(message).toContain("Get-Acl -LiteralPath 'C:\\Bound Data' -Audit");
+		expect(message).not.toContain("New-Object System.Security.AccessControl.DirectorySecurity");
+	});
 	it("prints one SDDL fix that grants the service SID without an icacls name lookup, in both shells", () => {
 		const message = formatDataDirWarning("C:\\Bound Data", exposed) ?? "";
 		const ps = psFix("'C:\\Bound Data'");
 		expect(message).toContain(
-			`run from an elevated prompt in Command Prompt: powershell.exe -NoProfile -Command "${ps}"  or in PowerShell: ${ps}.`,
+			`run from an elevated prompt in Command Prompt: powershell.exe -NoProfile -Command "${ps}"  or in PowerShell: ${ps}`,
 		);
 		expect(message).toContain(`;0x1301bf;;;${BOUND_SERVICE})`);
 		// icacls looks every *SID up and changes nothing when the service is not installed.
 		expect(message).not.toContain("/grant");
 		expect(message).not.toContain("icacls");
 	});
+	it("ends with the command, with every note before it", () => {
+		for (const via of ["directory", "parent", "file", "ancestor", "config"] as const) {
+			const message =
+				formatDataDirWarning("C:\\d", {
+					...exposed,
+					findings: [{ sid: "S-1-5-32-545", via, path: "C:\\p", read: true, write: true }],
+					incomplete: ["a link"],
+				}) ?? "";
+			expect(psFixCommand(message), via).toBe(psFix("'C:\\d'"));
+		}
+	});
 	it("doubles single quotes for PowerShell and drops a trailing backslash", () => {
 		const message = formatDataDirWarning("C:\\Kara's data\\", exposed) ?? "";
 		expect(message).toContain(`-Command "${psFix("'C:\\Kara''s data'")}"`);
-		expect(message).toContain(`or in PowerShell: ${psFix("'C:\\Kara''s data'")}.`);
+		expect(psFixCommand(message)).toBe(psFix("'C:\\Kara''s data'"));
 		expect(message).not.toContain("data\\'");
 		const root = formatDataDirWarning("D:\\", exposed) ?? "";
-		expect(root).toContain(`Set-Acl -LiteralPath 'D:\\.' -AclObject $s.`);
+		expect(root).toEndWith(`Set-Acl -LiteralPath 'D:\\.' -AclObject $s`);
 	});
 	it("doubles every quote PowerShell reads as a single quote", () => {
 		for (const c of ["'", "\u2018", "\u2019", "\u201A", "\u201B"]) {
 			const dir = `C:\\Kara${c}s data`;
 			const exposedMsg = formatDataDirWarning(dir, exposed) ?? "";
 			expect(exposedMsg, c).toContain(`-Command "${psFix(`'C:\\Kara${c}${c}s data'`)}"`);
-			expect(exposedMsg, c).toContain(`or in PowerShell: ${psFix(`'C:\\Kara${c}${c}s data'`)}.`);
+			expect(psFixCommand(exposedMsg), c).toBe(psFix(`'C:\\Kara${c}${c}s data'`));
 			const unknownMsg = formatDataDirWarning(dir, { status: "unknown", reason: "x" }) ?? "";
 			expect(unknownMsg, c).toContain(`Get-Acl -LiteralPath 'C:\\Kara${c}${c}s data' |`);
 		}
@@ -473,14 +720,14 @@ describe("formatDataDirWarning", () => {
 		for (const c of ["\u201C", "\u201D", "\u201E"]) {
 			const message = formatDataDirWarning(`C:\\a${c}b`, exposed) ?? "";
 			expect(message, c).toContain(`-Command "${psFix(`'C:\\a${c}b'`)}"`);
-			expect(message, c).toContain(`or in PowerShell: ${psFix(`'C:\\a${c}b'`)}.`);
+			expect(psFixCommand(message), c).toBe(psFix(`'C:\\a${c}b'`));
 		}
 	});
-	it("prints only the PowerShell form when the path holds %, $ or a backtick", () => {
-		for (const dir of ["C:\\100%data", "C:\\$data", "C:\\a`b"]) {
+	it("prints only the PowerShell form when the path holds %, !, $ or a backtick", () => {
+		for (const dir of ["C:\\100%data", "C:\\bang!data", "C:\\$data", "C:\\a`b"]) {
 			const message = formatDataDirWarning(dir, exposed) ?? "";
 			expect(message, dir).not.toContain("Command Prompt");
-			expect(message, dir).toContain(`in PowerShell: ${psFix(`'${dir}'`)}.`);
+			expect(psFixCommand(message), dir).toBe(psFix(`'${dir}'`));
 		}
 	});
 	it("tells an untrusted owner and a loose parent apart", () => {
@@ -494,9 +741,9 @@ describe("formatDataDirWarning", () => {
 				],
 			}) ?? "";
 		expect(message).toContain(`${OTHER_USER} owns it`);
-		expect(message).toContain(
-			`in Command Prompt: icacls "C:\\d" /setowner "*${USER}" && powershell.exe -NoProfile -Command "${psFix("'C:\\d'")}"  or in PowerShell: icacls 'C:\\d' /setowner '*${USER}'; ${psFix("'C:\\d'")}.`,
-		);
+		expect(message).toContain("$LASTEXITCODE -ne 0");
+		expect(message).toContain("throw 'Changing the owner failed'");
+		expect(message).toContain(`icacls 'C:\\d' /setowner '*${USER}'`);
 		expect(message).toContain("S-1-5-32-545 can delete or rename it");
 	});
 	it("gives quoted inspection commands for the unknown state", () => {
@@ -527,6 +774,46 @@ describe("createAclRunner", () => {
 		expect(result.status).not.toBe(0);
 		expect(performance.now() - started).toBeLessThan(10_000);
 	});
+	it("returns what a timed-out command printed, without echoing its script", async () => {
+		const script = "process.stdout.write('FIRST\\n'); setTimeout(() => {}, 30000)";
+		const result = await createAclRunner(30_000)(process.execPath, ["-e", script], {
+			timeoutMs: 1_500,
+		});
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).toBe("FIRST\n");
+		expect(result.stderr).toContain("timed out");
+		expect(result.stderr).not.toContain("setTimeout");
+	});
+	it("accepts output over 1 MiB and cuts off runaway output", async () => {
+		const run = createAclRunner(30_000);
+		const print = (mib: number) =>
+			run(process.execPath, ["-e", `process.stdout.write('x'.repeat(${mib} * 1048576))`], {});
+		const fits = await print(2);
+		expect(fits.status).toBe(0);
+		expect(fits.stdout.length).toBe(2 * 1048576);
+		const runaway = await print(12);
+		expect(runaway.status).not.toBe(0);
+		expect(runaway.stdout.length).toBeLessThan(12 * 1048576);
+	});
+	it("drops PSModulePath in any case, so PowerShell 7's modules never reach Windows PowerShell (#877)", async () => {
+		const names = ["PSModulePath", "psmodulepath"];
+		const saved = names.map((name) => [name, process.env[name]] as const);
+		const script =
+			"process.stdout.write(JSON.stringify([Object.keys(process.env).filter((k) => k.toLowerCase() === 'psmodulepath'), process.env.BOUND_ACL_T ?? null, !!process.env.PATH]))";
+		try {
+			for (const name of names) process.env[name] = "from-powershell-7";
+			const run = createAclRunner(30_000);
+			const bare = await run(process.execPath, ["-e", script], {});
+			expect(JSON.parse(bare.stdout)).toEqual([[], null, true]);
+			const withEnv = await run(process.execPath, ["-e", script], { env: { BOUND_ACL_T: "x" } });
+			expect(JSON.parse(withEnv.stdout)).toEqual([[], "x", true]);
+		} finally {
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
+	});
 });
 
 describe("prepareDataDir", () => {
@@ -536,46 +823,61 @@ describe("prepareDataDir", () => {
 	});
 	afterEach(() => cleanupTmpDirSync(root));
 
-	it("finishes restricting a directory it creates before returning, then checks it", async () => {
+	it("creates staging with its final ACL in one command, never exposing an inherited directory", async () => {
 		const dir = join(root, "nested", "data");
-		const { run, calls, done } = fakeRunner({ restrictDelayMs: 30 });
-		const warnings: string[] = [];
-		const prep = await prepareDataDir(dir, {
-			platform: "win32",
-			run,
-			warn: (m) => warnings.push(m),
-		});
-		expect(done).toEqual(["restrict"]);
+		const { run, calls } = fakeRunner();
+		let absentAtCall = false;
+		const guarded: AsyncAclRunner = (command, args, options) => {
+			if (options.env?.BOUND_ACL_RESTRICT_DIR) {
+				absentAtCall = !existsSync(options.env.BOUND_ACL_RESTRICT_DIR);
+				expect(args.at(-1)).toContain("CreateDirectoryW");
+				expect(args.at(-1)).toContain("GetLastWin32Error");
+				expect(args.at(-1)).not.toContain("SetAccessControl");
+			}
+			return run(command, args, options);
+		};
+		const prep = await prepareDataDir(dir, { platform: "win32", run: guarded, warn: () => {} });
 		expect(prep.created).toBe(true);
-		expect(existsSync(dir)).toBe(true);
+		expect(absentAtCall).toBe(true);
 		expect(await prep.report).toEqual({ status: "private" });
-		const restrict = calls.find(isRestrict);
-		// The restriction runs on the staging directory, renamed into place afterwards.
-		expect(restrict?.options.env?.BOUND_ACL_RESTRICT_DIR?.startsWith(`${dir}.bound-new-`)).toBe(
-			true,
-		);
-		expect(restrict?.command).toMatch(/powershell\.exe$/i);
-		expect(restrict?.options.env?.BOUND_ACL_RESTRICT_SDDL).toBe(
-			`D:PAI(A;OICI;FA;;;${USER})(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;0x1301bf;;;${BOUND_SERVICE})`,
-		);
-		// No path or SID in the script text, and icacls (which looks SIDs up) never runs.
-		expect(restrict?.args.join(" ")).not.toContain(dir);
-		expect(calls.some((c) => /icacls\.exe$/i.test(c.command))).toBe(false);
-		expect(warnings).toEqual([]);
+		expect(calls.find(isRestrict)?.options.env?.BOUND_ACL_RESTRICT_SDDL).toBe(restrictedDacl(USER));
 	});
 
-	it("keeps full control when the Bound service itself creates the directory", async () => {
+	it("never asks PowerShell to pick a Marshal.SizeOf overload, and gives Add-Type time to compile", async () => {
+		const { run, calls } = fakeRunner();
+		await (
+			await prepareDataDir(join(root, "data"), { platform: "win32", run, warn: () => {} })
+		).report;
+		const create = calls.find(isRestrict);
+		// KB 2909958: Windows PowerShell binds SizeOf([T]) to SizeOf<T>(T) and fails on RuntimeType.
+		expect(create?.args.at(-1)).not.toContain("::SizeOf(");
+		expect(create?.args.at(-1)).toContain("Marshal.SizeOf(typeof(BoundSecurityAttributes))");
+		expect(create?.options.timeoutMs).toBeGreaterThanOrEqual(30_000);
+	});
+
+	it("keeps the recorded operator's access when the service account creates the directory", async () => {
+		const { run, calls } = fakeRunner({
+			whoami: { status: 0, stdout: `"NT SERVICE\\Bound","${BOUND_SERVICE}"\r\n` },
+			operatorRecord: `${USER};${"0".repeat(64)}`,
+		});
+		await (
+			await prepareDataDir(join(root, "data"), { platform: "win32", run, warn: () => {} })
+		).report;
+		const sddl = calls.find(isRestrict)?.options.env?.BOUND_ACL_RESTRICT_SDDL;
+		expect(sddl).toContain(`(A;OICI;FA;;;${USER})`);
+		expect(sddl).toContain(`(A;OICI;FA;;;${BOUND_SERVICE})`);
+	});
+
+	it("retains the service identity when the service creates the directory", async () => {
 		const dir = join(root, "data");
 		const { run, calls } = fakeRunner({
 			whoami: { status: 0, stdout: `"NT SERVICE\\Bound","${BOUND_SERVICE}"\r\n` },
 			dirSd: `O:${BOUND_SERVICE}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${BOUND_SERVICE})`,
-			// A service data dir sits under ProgramData, owned by SYSTEM.
 			parentSd: "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
 		});
 		const prep = await prepareDataDir(dir, { platform: "win32", run, warn: () => {} });
-		const restrict = calls.find(isRestrict);
-		expect(restrict?.options.env?.BOUND_ACL_RESTRICT_SDDL).toBe(
-			`D:PAI(A;OICI;FA;;;${BOUND_SERVICE})(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)`,
+		expect(calls.find(isRestrict)?.options.env?.BOUND_ACL_RESTRICT_SDDL).toBe(
+			restrictedDacl(BOUND_SERVICE),
 		);
 		expect(await prep.report).toEqual({ status: "private" });
 	});
@@ -611,28 +913,22 @@ describe("prepareDataDir", () => {
 		},
 	);
 
-	it("warns and continues when restricting a new directory fails or times out", async () => {
+	it("stops instead of publishing an unprotected directory when atomic creation fails or times out", async () => {
 		const failed = fakeRunner({ restrict: { status: 5, stderr: "Access is denied." } });
-		const warnings: string[] = [];
-		const prep = await prepareDataDir(join(root, "a"), {
-			platform: "win32",
-			run: failed.run,
-			warn: (m) => warnings.push(m),
-		});
-		expect(warnings.join("\n")).toMatch(/could not restrict.*Access is denied.*continues/);
-		expect(await prep.report).toEqual({ status: "private" });
-
+		const dir = join(root, "a");
+		await expect(
+			prepareDataDir(dir, { platform: "win32", run: failed.run, warn: () => {} }),
+		).rejects.toThrow("Access is denied");
+		expect(existsSync(dir)).toBe(false);
 		const slow = fakeRunner({ hangRestrict: true });
-		const slowWarnings: string[] = [];
-		const started = performance.now();
-		await prepareDataDir(join(root, "b"), {
-			platform: "win32",
-			run: slow.run,
-			timeoutMs: 50,
-			warn: (m) => slowWarnings.push(m),
-		});
-		expect(performance.now() - started).toBeLessThan(1_000);
-		expect(slowWarnings.join("\n")).toMatch(/could not restrict.*timed out/);
+		await expect(
+			prepareDataDir(join(root, "b"), {
+				platform: "win32",
+				run: slow.run,
+				timeoutMs: 50,
+				warn: () => {},
+			}),
+		).rejects.toThrow("timed out");
 	});
 
 	it("returns before a slow check finishes", async () => {
@@ -685,10 +981,7 @@ describe("prepareDataDir", () => {
 		const onRejection = (reason: unknown) => rejections.push(reason);
 		process.on("unhandledRejection", onRejection);
 		try {
-			const { run } = fakeRunner({
-				restrict: { status: 5, stderr: "denied" },
-				dirSd: `${PRIVATE_SD}(A;;FA;;;WD)`,
-			});
+			const { run } = fakeRunner({ dirSd: `${PRIVATE_SD}(A;;FA;;;WD)` });
 			const prep = await prepareDataDir(join(root, "data"), {
 				platform: "win32",
 				run,
@@ -704,19 +997,17 @@ describe("prepareDataDir", () => {
 		}
 	});
 
-	it("drops a warning raised after the signal aborts", async () => {
+	it("stays silent after an aborted permission check", async () => {
 		const controller = new AbortController();
-		const { run } = fakeRunner({
-			onRestrict: () => controller.abort(),
-			restrict: { status: 5, stderr: "Access is denied." },
-		});
 		const warnings: string[] = [];
+		const { run } = fakeRunner({ hangRead: true });
 		const prep = await prepareDataDir(join(root, "data"), {
 			platform: "win32",
 			run,
 			signal: controller.signal,
 			warn: (m) => warnings.push(m),
 		});
+		controller.abort();
 		expect((await prep.report).status).toBe("unknown");
 		expect(warnings).toEqual([]);
 	});
@@ -799,7 +1090,7 @@ describe("prepareDataDir", () => {
 			}),
 		);
 		expect(failError?.message).toContain("Access is denied.");
-		expect(failError?.message).toContain("bound.db");
+		expect(existsSync(join(root, "a", "data"))).toBe(false);
 
 		const slow = fakeRunner({ onRestrict: plant, hangRestrict: true });
 		const slowError = await rejection(
@@ -811,7 +1102,7 @@ describe("prepareDataDir", () => {
 			}),
 		);
 		expect(slowError?.message).toContain("timed out");
-		expect(slowError?.message).toContain("keys");
+		expect(existsSync(join(root, "b", "data"))).toBe(false);
 	});
 
 	it("stops on entries owned by a trusted account too", async () => {
@@ -917,11 +1208,11 @@ describe("prepareDataDir planted entries and retries", () => {
 		).not.toBeNull();
 		const quick = { platform: "win32" as const, timeoutMs: 50, warn: () => {} };
 		const retry = await rejection(prepareDataDir(dir, { ...quick, run: fakeRunner().run }));
-		expect(retry?.message).toContain("[IO.Directory]::Delete(");
+		expect(retry?.message).toContain("remove it manually");
 		expect(retry?.message).toContain('"bound.db"');
 		expect(existsSync(join(dir, "bound.db"))).toBe(false);
 		const init = await rejection(initDataDirAccess(dir, { ...quick, run: fakeRunner().run }));
-		expect(init?.message).toContain("[IO.Directory]::Delete(");
+		expect(init?.message).toContain("remove it manually");
 	});
 
 	it("refuses after a start was killed between creating the directory and checking it", async () => {
@@ -948,7 +1239,7 @@ describe("prepareDataDir planted entries and retries", () => {
 					warn: () => {},
 				}),
 			);
-			expect(retry?.message).toContain("[IO.Directory]::Delete(");
+			expect(retry?.message).toContain("remove it manually");
 		} finally {
 			controller.abort();
 			await interrupted;
@@ -987,11 +1278,13 @@ describe("prepareDataDir planted entries and retries", () => {
 
 	it("lets a second start through once the first finishes within the wait", async () => {
 		const dir = join(root, "data");
+		const started = Promise.withResolvers<void>();
 		const first = prepareDataDir(dir, {
 			platform: "win32",
-			run: fakeRunner({ restrictDelayMs: 40 }).run,
+			run: fakeRunner({ restrictDelayMs: 40, onRestrict: () => started.resolve() }).run,
 			warn: () => {},
 		});
+		await started.promise;
 		const second = prepareDataDir(dir, {
 			platform: "win32",
 			run: fakeRunner().run,
@@ -1014,6 +1307,51 @@ describe("prepareDataDir planted entries and retries", () => {
 		expect(prep.created).toBe(false);
 		expect((await prep.report).status).toBe("exposed");
 		expect(warnings).toHaveLength(1);
+	});
+
+	it("recovers from a creation killed after it made the directory", async () => {
+		const dir = join(root, "data");
+		const quick = { platform: "win32" as const, timeoutMs: 50, warn: () => {} };
+		const error = await rejection(
+			prepareDataDir(dir, { ...quick, run: fakeRunner({ hangRestrict: true }).run }),
+		);
+		expect(error?.message).toContain("timed out");
+		expect((await prepareDataDir(dir, { ...quick, run: fakeRunner().run })).created).toBe(true);
+	});
+
+	it("clears an empty staging directory whose creator is gone or long overdue, and nothing else", async () => {
+		const quick = { platform: "win32" as const, timeoutMs: 50, warn: () => {} };
+		const start = (dir: string) => prepareDataDir(dir, { ...quick, run: fakeRunner().run });
+		const DEAD = 999_999_999;
+
+		const dead = join(root, "dead");
+		mkdirSync(`${dead}.bound-new-${DEAD}-deadbeef`);
+		expect((await start(dead)).created).toBe(true);
+
+		const overdue = join(root, "overdue");
+		const old = `${overdue}.bound-new-${process.pid}-deadbeef`;
+		mkdirSync(old);
+		utimesSync(old, new Date(0), new Date(0));
+		expect((await start(overdue)).created).toBe(true);
+
+		const busy = join(root, "busy");
+		mkdirSync(`${busy}.bound-new-${process.pid}-deadbeef`);
+		const busyError = await rejection(start(busy));
+		expect(busyError?.message).toContain("still being created");
+		// A later start does remove an empty one, so the message must not deny it (#877).
+		expect(busyError?.message).not.toContain("will not delete it");
+		expect(busyError?.message).toContain("A later start may remove it if it is an empty directory");
+
+		const planted = join(root, "planted");
+		mkdirSync(`${planted}.bound-new-${DEAD}-deadbeef`);
+		writeFileSync(join(`${planted}.bound-new-${DEAD}-deadbeef`, "bound.db"), "");
+		expect((await rejection(start(planted)))?.message).toContain('"bound.db"');
+
+		const linked = join(root, "linked");
+		mkdirSync(join(root, "target"));
+		symlinkSync(join(root, "target"), `${linked}.bound-new-${DEAD}-deadbeef`, "junction");
+		expect((await rejection(start(linked)))?.message).toContain("remove the link itself");
+		expect(existsSync(join(root, "target"))).toBe(true);
 	});
 
 	it("strips a byte order mark from PowerShell output", async () => {
@@ -1083,14 +1421,9 @@ describe("prepareDataDir removal commands never follow a link", () => {
 		mkdirSync(staging);
 		symlinkSync(target, join(staging, "bound.db"), "junction");
 		const message = await refusal(dir);
-		expect(message).toContain(`in Command Prompt: rmdir /s /q "${staging}"  or in PowerShell: & {`);
-		// The whole PowerShell body: dropping its reparse-point check must fail here.
-		expect(message).toContain(
-			`or in PowerShell: & { param($p) function Remove-StagingTree($d) { if (-not ([IO.File]::GetAttributes($d) -band 1024)) { foreach ($e in [IO.Directory]::GetFileSystemEntries($d)) { if ([IO.File]::GetAttributes($e) -band 16) { Remove-StagingTree $e } else { [IO.File]::Delete($e) } } }; [IO.Directory]::Delete($d) }; Remove-StagingTree $p } '${staging}', and start Bound again.`,
-		);
-		expect(message).toContain(` '${staging}', and start Bound again.`);
-		// .NET Framework's recursive Directory.Delete fails on a nested junction.
-		expect(message).not.toContain("$true)");
+		expect(message).toContain("inspect");
+		expect(message).not.toContain("rmdir /s");
+		expect(message).not.toContain("Remove-StagingTree");
 		expect(message).toContain('"bound.db"');
 		expect(message).not.toContain("-Recurse");
 		expect(message).not.toContain("precious.txt");
@@ -1139,18 +1472,17 @@ describe("prepareDataDir removal commands never follow a link", () => {
 		const staging = `${dir}.bound-new-1-aa`;
 		mkdirSync(staging);
 		const message = await refusal(dir);
-		const escaped = staging.replace("’", "’’");
-		expect(message).toContain("remove it in PowerShell: & {");
-		expect(message).toContain(` '${escaped}', and start Bound again.`);
+		expect(message).toContain(`inspect ${JSON.stringify(staging)}`);
 		expect(message).not.toContain("Command Prompt");
-		expect(message).not.toContain("cmd");
+		expect(message).not.toContain("rmdir /s");
 	});
 });
 
 describe.skipIf(process.platform !== "win32")("data directory ACL on real Windows", () => {
 	let root: string;
 	beforeEach(() => {
-		root = mkdtempSync(join(tmpdir(), "data-dir-acl-win-"));
+		// The runner's tmpdir is an 8.3 short path; the scan reports ancestors by their long names.
+		root = realpathSync.native(mkdtempSync(join(tmpdir(), "data-dir-acl-win-")));
 	});
 	afterEach(() => cleanupTmpDirSync(root));
 
@@ -1161,22 +1493,70 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 			{ encoding: "utf8", windowsHide: true, env: { ...process.env, P: path } },
 		).stdout.trim();
 
-	it("restricts a new directory before returning, granting the Bound service SID", async () => {
+	it("creates the directory with the final DACL in one Windows call", async () => {
 		const dir = join(root, "data");
 		const warnings: string[] = [];
 		const prep = await prepareDataDir(dir, { warn: (m) => warnings.push(m) });
 		expect(prep.created).toBe(true);
-		// Restriction has finished by now: the DACL is protected and holds the
-		// service SID although no Bound service is installed on the runner.
 		const sddl = sddlOf(dir);
 		const seen = `${sddl}\n${JSON.stringify(warnings)}`;
 		expect(sddl, seen).toMatch(/D:P(AI)?\(/);
 		expect(sddl, seen).toContain(`;0x1301bf;;;${BOUND_SERVICE})`);
-		const report = await prep.report;
-		expect(report, `${JSON.stringify(report)}\n${seen}`).toEqual({ status: "private" });
+		expect(await prep.report, seen).toEqual({ status: "private" });
 		expect(warnings, seen).toEqual([]);
 	});
+	it("refuses a preexisting staging entry rather than adopting its ACL", async () => {
+		const dir = join(root, "data");
+		const real = createAclRunner(5_000);
+		const run: AsyncAclRunner = (command, args, options) => {
+			const staging = options.env?.BOUND_ACL_RESTRICT_DIR;
+			if (staging) mkdirSync(staging);
+			return real(command, args, options);
+		};
+		await expect(prepareDataDir(dir, { run, warn: () => {} })).rejects.toThrow(
+			"creating the protected data directory failed",
+		);
+		expect(existsSync(dir)).toBe(false);
+	});
+	it("reports a missing directory as unknown with a Get-Acl failure", async () => {
+		const report = await checkDataDirAccess(join(root, "missing"));
+		expect(report.status).toBe("unknown");
+		if (report.status === "unknown") expect(report.reason).toContain("Get-Acl failed");
+	});
 
+	it("scans explicit file grants, replaceable ancestors and the supplied config directory", async () => {
+		const ancestor = join(root, "ancestor");
+		const parent = join(ancestor, "parent");
+		const data = join(parent, "data");
+		const config = join(root, "config");
+		mkdirSync(parent, { recursive: true });
+		mkdirSync(config);
+		const prep = await prepareDataDir(data, { configDir: config, warn: () => {} });
+		await prep.report;
+		const file = join(data, "vault.key");
+		writeFileSync(file, "test");
+		for (const [path, grant] of [
+			[file, "*S-1-5-32-545:(R)"],
+			[ancestor, "*S-1-5-32-545:(D)"],
+			[config, "*S-1-5-32-545:(R)"],
+		] as const) {
+			const r = spawnSync(ICACLS, [path, "/grant", grant], { encoding: "utf8", windowsHide: true });
+			expect(r.status, r.stdout + r.stderr).toBe(0);
+		}
+		const report = await checkDataDirAccess(data, { configDir: config });
+		expect(report.status, JSON.stringify(report)).toBe("exposed");
+		if (report.status === "exposed") {
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "file", path: file, sid: "S-1-5-32-545" }),
+			);
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "ancestor", path: ancestor, sid: "S-1-5-32-545" }),
+			);
+			expect(report.findings).toContainEqual(
+				expect.objectContaining({ via: "config", path: config, sid: "S-1-5-32-545" }),
+			);
+		}
+	});
 	it("reports a directory owned by another account", async () => {
 		const dir = join(root, "data");
 		await (
@@ -1224,13 +1604,14 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 		expect(dirname(dir)).toBe(root);
 	});
 
-	/** Runs `plant(stagingDir)` when the real restriction starts, so it races it. */
+	/** Plants after the atomic creation succeeds but before the empty-directory check. */
 	const racing = (plant: (target: string) => void): AsyncAclRunner => {
 		const real = createAclRunner(5_000);
-		return (command, args, options) => {
+		return async (command, args, options) => {
 			const target = options.env?.BOUND_ACL_RESTRICT_DIR;
-			if (/powershell\.exe$/i.test(command) && target) plant(target);
-			return real(command, args, options);
+			const result = await real(command, args, options);
+			if (result.status === 0 && target) plant(target);
+			return result;
 		};
 	};
 	const setOwner = (path: string, sid: string) => {
@@ -1246,7 +1627,7 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 			(e: Error) => e,
 		);
 
-	it("stops on a file another account planted before the restriction finished", async () => {
+	it("stops on a file planted after atomic creation but before the empty check", async () => {
 		const dir = join(root, "data");
 		const run = racing((target) => {
 			const planted = join(target, "bound.db");
@@ -1280,7 +1661,7 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 		const first = await stopped(prepareDataDir(dir, { run, warn: () => {} }));
 		expect(first?.message).toContain('"vault.key"');
 		const retry = await stopped(prepareDataDir(dir, { timeoutMs: 500, warn: () => {} }));
-		expect(retry?.message).toContain("[IO.Directory]::Delete(");
+		expect(retry?.message).toContain("remove it manually");
 		expect(existsSync(dir)).toBe(false);
 		const staging = readdirSync(root).find((n) => n.startsWith("data.bound-new-"));
 		cleanupTmpDirSync(join(root, staging ?? ""));
@@ -1336,22 +1717,30 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 		expect(existsSync(join(target, "precious.txt"))).toBe(true);
 	});
 
-	for (const shell of ["PowerShell", "Command Prompt"] as const) {
-		it(`removes a staging directory holding a junction in ${shell} without touching its target`, async () => {
-			const target = victim();
-			const dir = join(root, "data");
-			const staging = `${dir}.bound-new-1-aa`;
-			mkdirSync(staging);
-			symlinkSync(target, join(staging, "bound.db"), "junction");
-			const message = await refusal(dir);
-			expect(message).not.toContain("precious.txt");
-			const result =
-				shell === "PowerShell" ? runPs(psCommand(message)) : runCmd(cmdCommand(message));
-			expect(result.status, `${message}\n${result.stdout}${result.stderr}`).toBe(0);
-			expect(existsSync(staging)).toBe(false);
-			expect(existsSync(join(target, "precious.txt"))).toBe(true);
-		});
-	}
+	it("handles a staging directory that becomes a junction after the warning by its new type", async () => {
+		const target = victim();
+		const dir = join(root, "data");
+		const staging = `${dir}.bound-new-1-aa`;
+		mkdirSync(staging);
+		writeFileSync(join(staging, "untrusted.txt"), "");
+		const first = await refusal(dir);
+		expect(first).toContain("remove it manually");
+		expect(first).not.toMatch(/rmdir|Remove-|Delete\(/);
+		cleanupTmpDirSync(staging);
+		symlinkSync(target, staging, "junction");
+		// The next start sees a junction, does not list its target, and prints a link-only removal.
+		const second = await refusal(dir);
+		expect(second).not.toContain("precious.txt");
+		const result = runPs(psCommand(second));
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(existsSync(staging)).toBe(false);
+		expect(existsSync(join(target, "precious.txt"))).toBe(true);
+		// With the junction gone, a start creates the directory without touching the target.
+		const prep = await prepareDataDir(dir, { warn: () => {} });
+		expect(prep.created).toBe(true);
+		await prep.report;
+		expect(readdirSync(target)).toEqual(["precious.txt"]);
+	});
 
 	it("removes a plain file planted as the staging entry", async () => {
 		const dir = join(root, "data");
@@ -1362,12 +1751,6 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 		expect(existsSync(staging)).toBe(false);
 	});
 
-	const psFixCommand = (message: string) => {
-		const start = message.indexOf("in PowerShell: ");
-		expect(start, message).toBeGreaterThanOrEqual(0);
-		// The fix ends the message unless a parent note follows, which these fixtures avoid.
-		return message.slice(start + "in PowerShell: ".length).replace(/\.$/, "");
-	};
 	const exposeToUsers = (dir: string) => {
 		mkdirSync(dir);
 		writeFileSync(join(dir, "bound.db"), "");
@@ -1407,5 +1790,99 @@ describe.skipIf(process.platform !== "win32")("data directory ACL on real Window
 		const result = runPs(psFixCommand(message));
 		expect(result.status, `${message}\n${result.stdout}${result.stderr}`).toBe(0);
 		expect(await checkDataDirAccess(dir), sddlOf(dir)).toEqual({ status: "private" });
+	});
+	it("does not apply a DACL when changing the owner fails", () => {
+		const dir = join(root, "data");
+		mkdirSync(dir);
+		const before = sddlOf(dir);
+		const message =
+			formatDataDirWarning(dir, {
+				status: "exposed",
+				userSid: "S-1-5-21-987654321-123456789-444444444-999999",
+				findings: [{ sid: "S-1-5-32-545", via: "owner", read: true, write: true }],
+			}) ?? "";
+		const result = runPs(psFixCommand(message));
+		expect(result.status, result.stdout + result.stderr).not.toBe(0);
+		expect(sddlOf(dir)).toBe(before);
+	});
+
+	it("refuses a junction before changing its target's ACL", () => {
+		const target = victim();
+		const junction = join(root, "data");
+		symlinkSync(target, junction, "junction");
+		const before = sddlOf(target);
+		const message =
+			formatDataDirWarning(junction, {
+				status: "exposed",
+				userSid: USER,
+				findings: [{ sid: "S-1-5-32-545", via: "directory", read: true, write: false }],
+			}) ?? "";
+		const result = runPs(psFixCommand(message));
+		expect(result.status, result.stdout + result.stderr).not.toBe(0);
+		expect(sddlOf(target)).toBe(before);
+		expect(existsSync(join(target, "precious.txt"))).toBe(true);
+	});
+
+	it("retains explicit file grants after the printed repair", async () => {
+		const dir = join(root, "data");
+		exposeToUsers(dir);
+		const file = join(dir, "bound.db");
+		const grant = spawnSync(ICACLS, [file, "/grant", "*S-1-5-32-545:(R)"], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		expect(grant.status, grant.stdout + grant.stderr).toBe(0);
+		const report = await checkDataDirAccess(dir);
+		const result = runPs(psFixCommand(formatDataDirWarning(dir, report) ?? ""));
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(sddlOf(file)).toContain(";;;BU)");
+		const after = await checkDataDirAccess(dir);
+		expect(after.status, JSON.stringify(after)).toBe("exposed");
+		if (after.status === "exposed")
+			expect(after.findings).toContainEqual(expect.objectContaining({ via: "file", path: file }));
+	});
+
+	it("runs the printed repair in PowerShell 7", async () => {
+		const pwsh = Bun.which("pwsh.exe");
+		expect(pwsh, "windows-2022 needs pwsh for this test").not.toBeNull();
+		const dir = join(root, "data");
+		exposeToUsers(dir);
+		const report = await checkDataDirAccess(dir);
+		const result = spawnSync(
+			pwsh ?? "pwsh.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				psFixCommand(formatDataDirWarning(dir, report) ?? ""),
+			],
+			{ encoding: "utf8", windowsHide: true },
+		);
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect((await checkDataDirAccess(dir)).status).toBe("private");
+	});
+	it("preserves an existing audit rule when applying the printed fix", async () => {
+		const dir = join(root, "data");
+		exposeToUsers(dir);
+		const setAudit = runPs(
+			"$a = Get-Acl -LiteralPath $env:P -Audit; $r = New-Object System.Security.AccessControl.FileSystemAuditRule('Everyone', [System.Security.AccessControl.FileSystemRights]::ReadData, [System.Security.AccessControl.AuditFlags]::Success); $a.AddAuditRule($r); Set-Acl -LiteralPath $env:P -AclObject $a".replaceAll(
+				"$env:P",
+				`'${dir.replaceAll("'", "''")}'`,
+			),
+		);
+		expect(setAudit.status, setAudit.stdout + setAudit.stderr).toBe(0);
+		const auditBefore = runPs(
+			`(Get-Acl -LiteralPath '${dir.replaceAll("'", "''")}' -Audit).Sddl`,
+		).stdout;
+		expect(auditBefore).toContain("S:");
+		const report = await checkDataDirAccess(dir);
+		const repaired = runPs(psFixCommand(formatDataDirWarning(dir, report) ?? ""));
+		expect(repaired.status, repaired.stdout + repaired.stderr).toBe(0);
+		const auditAfter = runPs(
+			`(Get-Acl -LiteralPath '${dir.replaceAll("'", "''")}' -Audit).Sddl`,
+		).stdout;
+		expect(auditAfter.slice(auditAfter.indexOf("S:"))).toBe(
+			auditBefore.slice(auditBefore.indexOf("S:")),
+		);
 	});
 });
