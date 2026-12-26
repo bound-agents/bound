@@ -4,6 +4,7 @@ import {
 	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
 	listSyncRecoveryRetryLines,
+	listSyncRecoveryTransferLines,
 	listSyncRecoveryVerificationFailures,
 	listSyncState,
 	parseSyncCryptoStatus,
@@ -172,11 +173,13 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 		const conflicts = listSyncRecoveryConflictLines(db);
 		const verificationFailures = listSyncRecoveryVerificationFailures(db);
 		const retries = listSyncRecoveryRetryLines(db);
+		const transfers = listSyncRecoveryTransferLines(db);
 		if (
 			gaps.length > 0 ||
 			conflicts.size > 0 ||
 			verificationFailures.length > 0 ||
-			retries.size > 0
+			retries.size > 0 ||
+			transfers.size > 0
 		) {
 			const peerLabel = (id: string) => {
 				const name = hosts.find((host) => host.site_id === id)?.host_name;
@@ -205,6 +208,7 @@ export async function runSyncStatus(args: SyncStatusArgs): Promise<void> {
 				}
 			}
 			for (const [id, line] of retries) console.log(`  ${peerLabel(id)}: ${line}`);
+			for (const [id, line] of transfers) console.log(`  ${peerLabel(id)}: ${line}`);
 			console.log();
 		}
 

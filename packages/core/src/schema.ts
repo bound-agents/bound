@@ -1308,8 +1308,6 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			UNIQUE (peer_site_id, table_name, row_key, reason)
 		) STRICT
 	`);
-	db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_recovery_conflicts_keyless
-		ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL`);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS sync_recovery_conflict_overflow (
 			peer_site_id TEXT NOT NULL,
@@ -1328,6 +1326,29 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			CHECK (highest_key IS NOT NULL OR keyless = 1)
 		) STRICT
 	`);
+	// Widen only the local diagnostic reason constraint; preserve existing details
+	// and overflow intervals across upgrades. These tables never enter the outbox.
+	db.transaction(() => {
+		for (const table of ["sync_recovery_conflicts", "sync_recovery_conflict_overflow"] as const) {
+			const schema = db
+				.query<{ sql: string }, [string]>(
+					"SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+				)
+				.get(table)!;
+			if (schema.sql.includes("'resident-row-too-large'")) continue;
+			db.run(`ALTER TABLE ${table} RENAME TO ${table}_old`);
+			db.run(
+				schema.sql.replace(
+					"'invalid-row-image'",
+					"'invalid-row-image', 'resident-row-too-large', 'resident-read-budget'",
+				),
+			);
+			db.run(`INSERT INTO ${table} SELECT * FROM ${table}_old`);
+			db.run(`DROP TABLE ${table}_old`);
+		}
+	}).immediate();
+	db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_recovery_conflicts_keyless
+		ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL`);
 
 	// One sanitized local verification failure per peer; never part of a recovery proof.
 	db.run(`
@@ -1391,6 +1412,25 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		AFTER DELETE ON sync_recovery_obligations
 		BEGIN DELETE FROM sync_recovery_retry WHERE peer_site_id = OLD.peer_site_id; END
 	`);
+
+	// The receiving spoke's last page-transfer observation. Never a cursor or proof.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS sync_recovery_transfer (
+			peer_site_id TEXT PRIMARY KEY,
+			first_missed_hlc TEXT NOT NULL,
+			pruned_through_hlc TEXT NOT NULL,
+			status TEXT NOT NULL CHECK (status IN (
+				'waiting', 'transferring', 'complete', 'stale-gap', 'invalid-sequence',
+				'not-admitted', 'row-too-large', 'invalid-row-image', 'schema-mismatch',
+				'read-failed', 'apply-failed', 'resident-row-too-large', 'resident-read-budget',
+				'timeout', 'send-refused', 'credentials-changed', 'disconnected', 'interrupted'
+			))
+		) STRICT
+	`);
+	// Obligations are hub-local; transfer observations are spoke-local. Neither
+	// trigger could observe the remote obligation being retired.
+	db.run("DROP TRIGGER IF EXISTS clear_recovery_transfer_on_gap_update");
+	db.run("DROP TRIGGER IF EXISTS clear_recovery_transfer_on_gap_delete");
 
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):

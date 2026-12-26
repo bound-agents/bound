@@ -19,7 +19,7 @@ export const RECOVERY_PAGE_FAILURES = [
 	"schema-mismatch",
 	"read-failed",
 ] as const;
-export type RecoveryPageFailure = (typeof RECOVERY_PAGE_FAILURES)[number];
+type RecoveryPageFailure = (typeof RECOVERY_PAGE_FAILURES)[number];
 
 export type RecoveryPageReply = RecoveryObligation & {
 	kind: "recovery-page-reply";

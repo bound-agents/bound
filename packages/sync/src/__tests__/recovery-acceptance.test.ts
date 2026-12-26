@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
+	clearSyncRecoveryPeer,
 	createChangeLogEntry,
 	getChangeLogHlcFloor,
 	insertRow,
@@ -148,6 +149,24 @@ test("an operator reset invalidates an issued recovery receipt", () => {
 	expect(durableState(db)).toEqual(before);
 	expect(db.query("SELECT * FROM sync_state").all()).toEqual(cursors);
 });
+
+for (const epoch of [0, 3]) {
+	test(`removal and re-add cannot revive a receipt from epoch ${epoch}`, () => {
+		using wal = recoveryWalFixture();
+		using db = wal.open("receipt-readd");
+		gap(db);
+		if (epoch) db.run("INSERT INTO sync_recovery_timeout_epochs VALUES (?, ?)", [PEER, epoch]);
+		const { local, ack } = attempt(db);
+		clearSyncRecoveryPeer(db, PEER);
+		// Re-add the same identity and exact gap, with no timeout yet: the epoch is absent again.
+		const before = durableState(db);
+		expect(local.accept(ack)).toBe("stale-attempt");
+		expect(durableState(db)).toEqual(before);
+		expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([]);
+		const fresh = attempt(db);
+		expect(fresh.local.accept(fresh.ack)).toBe("accepted");
+	});
+}
 
 test("a gap widened after the snapshot invalidates the receipt", () => {
 	using wal = recoveryWalFixture();

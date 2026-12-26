@@ -8,6 +8,7 @@ import {
 	updateRow,
 } from "@bound/core";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
+import { mergeRecoveryPage } from "../recovery-merge.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import {
 	acceptRecoveryTransferPage,
@@ -421,3 +422,25 @@ test("a reply body is rejected by encoded size before JSON parse", () => {
 	applyRecoveryTransferReply(db, hub, live, bytes);
 	expect(db.query("SELECT id FROM users").all()).toEqual([{ id: "x" }]);
 });
+
+for (const [size, reason] of [
+	[1024 * 1024 + 1, "resident-row-too-large"],
+	[600, "resident-read-budget"],
+] as const) {
+	test(`resident limit ${reason} records the table and key without contents`, () => {
+		using wal = recoveryWalFixture();
+		using db = wal.open(peer);
+		user(db, "affected", peer, "PRIVATE".repeat(Math.ceil(size / 7)));
+		const outbox = db.query("SELECT * FROM change_log").all();
+		expect(() =>
+			mergeRecoveryPage(db, image(db, "affected") as never, { role: "hub", siteId: hub }, 100),
+		).toThrow();
+		expect(
+			db.query("SELECT table_name, row_key, reason FROM sync_recovery_conflicts").all(),
+		).toEqual([{ table_name: "users", row_key: "affected", reason }]);
+		expect(JSON.stringify(db.query("SELECT * FROM sync_recovery_conflicts").all())).not.toContain(
+			"PRIVATE",
+		);
+		expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
+	});
+}

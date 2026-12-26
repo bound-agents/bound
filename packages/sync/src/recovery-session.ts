@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	finishSyncRecoveryReceipt,
-	getSyncRecoveryTimeoutEpoch,
+	getSyncRecoveryAttemptRevision,
 	getSyncRecoveryVerificationFailure,
 	recordSyncRecoveryRetry,
 	reserveSyncRecoveryReceipt,
@@ -95,8 +95,8 @@ export function createRecoverySession(options: {
 			const hasGap = () => sameRecoveryGap(getRecoveryObligation(db, peerSiteId), request);
 			const disconnected = () => controller.signal.reason === "disconnect" && credentialsCurrent();
 			try {
-				const epoch = getSyncRecoveryTimeoutEpoch(db, peerSiteId);
-				const notReset = () => getSyncRecoveryTimeoutEpoch(db, peerSiteId) === epoch;
+				const epoch = getSyncRecoveryAttemptRevision(db, peerSiteId);
+				const notReset = () => getSyncRecoveryAttemptRevision(db, peerSiteId) === epoch;
 				// A reset clears the timeout, not the cost of a failed read for the same gap.
 				const recordRetry = (reason: "cancelled" | "read-failed" | "digest-mismatch") => {
 					recordSyncRecoveryRetry(db, peerSiteId, request, reason, now());

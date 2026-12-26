@@ -32,6 +32,23 @@ describe("clusterinfo tool", () => {
 		expect(result).toContain("No hosts registered");
 	});
 
+	it("shows the local transfer stop reason without a local obligation", async () => {
+		db.run(
+			"INSERT INTO sync_recovery_transfer (peer_site_id, status, first_missed_hlc, pruned_through_hlc) VALUES ('hub', 'resident-row-too-large', 'first', 'last')",
+		);
+		const tool = createClusterinfoTool({
+			db,
+			siteId,
+			eventBus: { emit: () => {} } as any,
+			logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+		});
+		const result = await tool.execute({});
+		expect(result).toContain(
+			"hub: recovery transfer stopped (resident-row-too-large); inspect the named row on this spoke",
+		);
+		expect(result).toContain("boundctl sync-reconnect");
+	});
+
 	it("includes host names in report when hosts are registered", async () => {
 		// Insert a host
 		db.prepare(

@@ -4,7 +4,11 @@
  */
 
 import type { AppContext, VaultKeyRingManager } from "@bound/core";
-import { setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
+import {
+	reconcileSyncRecoveryLocalState,
+	setChangelogEventBus,
+	setDurableWorkEventBus,
+} from "@bound/core";
 import { formatError, wsSchema } from "@bound/shared";
 import type {
 	KeyManager,
@@ -40,6 +44,28 @@ export async function initSync(
 	let wsClient: WsSyncClientType | null = null;
 
 	appContext.logger.info("Initializing sync...");
+	try {
+		const keyring = appContext.optionalConfig.keyring;
+		const sync = appContext.optionalConfig.sync;
+		// Invalid configuration is not evidence that the operator removed a peer or hub.
+		const hubSiteId =
+			(keyring && !keyring.ok) || (sync && !sync.ok)
+				? undefined
+				: keyring?.ok && sync?.ok && sync.value.hub
+					? (findKeyringHubSiteId(keyring.value, new URL(sync.value.hub).toString()) ?? null)
+					: null;
+		reconcileSyncRecoveryLocalState(
+			appContext.db,
+			keyring?.ok
+				? new Set(Object.keys(keyring.value.hosts))
+				: keyring === undefined
+					? new Set()
+					: undefined,
+			hubSiteId,
+		);
+	} catch {
+		appContext.logger.warn("[sync] Could not reconcile host-local recovery state");
+	}
 	const syncResult = appContext.optionalConfig.sync;
 	if (syncResult?.ok) {
 		const syncConfig = syncResult.value;

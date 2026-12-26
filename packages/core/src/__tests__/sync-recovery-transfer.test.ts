@@ -1,0 +1,231 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import {
+	clearSyncRecoveryTransfer,
+	clearSyncRecoveryTransferOnReplay,
+	listSyncRecoveryTransferLines,
+	reconcileSyncRecoveryLocalState,
+	recordSyncRecoveryTransfer,
+} from "../repositories/sync-recovery-transfer";
+import {
+	clearSyncRecoveryPeer,
+	getSyncRecoveryAttemptRevision,
+	resetSyncRecoveryTimeout,
+	setSyncRecoveryVerificationFailure,
+} from "../repositories/sync-state";
+import { applySchema } from "../schema";
+
+const gap = { first_missed_hlc: "first", pruned_through_hlc: "last" };
+function fixture() {
+	const db = new Database(":memory:");
+	applySchema(db);
+	return db;
+}
+
+test("transfer status is local, bounded per peer, sanitized, and unchanged retries do not write", () => {
+	using db = fixture();
+	const outbox = db.query("SELECT * FROM change_log").all();
+	recordSyncRecoveryTransfer(db, "hub", gap, "waiting");
+	const changes = db.query("SELECT total_changes() AS n").get();
+	for (let i = 0; i < 10; i++) recordSyncRecoveryTransfer(db, "hub", gap, "waiting");
+	expect(db.query("SELECT total_changes() AS n").get()).toEqual(changes);
+	recordSyncRecoveryTransfer(db, "hub", { ...gap, pruned_through_hlc: "new" }, "complete");
+	expect(db.query("SELECT * FROM sync_recovery_transfer").all()).toEqual([
+		{
+			peer_site_id: "hub",
+			first_missed_hlc: "first",
+			pruned_through_hlc: "new",
+			status: "complete",
+		},
+	]);
+	expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("not proof of convergence");
+	clearSyncRecoveryTransfer(db, "hub");
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});
+
+test("startup interrupts active passes, preserves terminal reasons, and removes absent peers", () => {
+	using db = fixture();
+	recordSyncRecoveryTransfer(db, "active", gap, "waiting");
+	recordSyncRecoveryTransfer(db, "done", gap, "complete");
+	recordSyncRecoveryTransfer(db, "gone", gap, "apply-failed");
+	db.run("INSERT INTO sync_recovery_timeout_epochs VALUES ('gone', 3), ('done', 2)");
+	reconcileSyncRecoveryLocalState(db, new Set(["active", "done"]));
+	expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([
+		{ peer_site_id: "done", epoch: 2 },
+	]);
+	expect([...listSyncRecoveryTransferLines(db).keys()]).toEqual(["active", "done"]);
+	expect(listSyncRecoveryTransferLines(db).get("active")).toContain("interrupted");
+	expect(listSyncRecoveryTransferLines(db).get("done")).toContain("complete");
+});
+
+test("obligations live on the hub, not alongside the spoke's transfer observations", () => {
+	using hub = fixture();
+	using spoke = fixture();
+	hub.run("INSERT INTO sync_recovery_obligations VALUES ('spoke', 'first', 'last')");
+	recordSyncRecoveryTransfer(spoke, "hub", gap, "complete");
+	hub.run("DELETE FROM sync_recovery_obligations WHERE peer_site_id = 'spoke'");
+	expect(listSyncRecoveryTransferLines(spoke).get("hub")).toContain("complete");
+});
+
+test("an advertised gap clears only transfer observations for an obsolete gap", () => {
+	using db = fixture();
+	recordSyncRecoveryTransfer(db, "hub", gap, "complete");
+	clearSyncRecoveryTransfer(db, "hub", gap);
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("complete");
+	clearSyncRecoveryTransfer(db, "hub", { ...gap, pruned_through_hlc: "new" });
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});
+
+test("status reads tolerate an unmigrated database", () => {
+	using db = new Database(":memory:");
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});
+
+test("a timeout reset preview cannot clear a removed and re-added identity's new timeout", () => {
+	using db = fixture();
+	setSyncRecoveryVerificationFailure(db, "peer", "deadline-exceeded");
+	expect(() =>
+		resetSyncRecoveryTimeout(db, "peer", () => {
+			clearSyncRecoveryPeer(db, "peer");
+			setSyncRecoveryVerificationFailure(db, "peer", "deadline-exceeded");
+		}),
+	).toThrow("changed");
+	expect(db.query("SELECT reason FROM sync_recovery_verification_failures").get()).toEqual({
+		reason: "deadline-exceeded",
+	});
+});
+
+test("removal deletes epochs and the membership fence remains one row across many former peers", () => {
+	using db = fixture();
+	const initial = getSyncRecoveryAttemptRevision(db, "kept");
+	db.run("INSERT INTO sync_recovery_timeout_epochs VALUES ('kept', 5)");
+	for (let i = 0; i < 20; i++) {
+		const peer = `gone-${i}`;
+		db.run("INSERT INTO sync_recovery_timeout_epochs VALUES (?, 2)", [peer]);
+		clearSyncRecoveryPeer(db, peer);
+	}
+	expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([
+		{ peer_site_id: "kept", epoch: 5 },
+	]);
+	expect(
+		db
+			.query("SELECT count(*) AS n FROM host_meta WHERE key = 'recovery_membership_revision'")
+			.get(),
+	).toEqual({ n: 1 });
+	expect(getSyncRecoveryAttemptRevision(db, "kept")).not.toBe(initial);
+});
+
+for (const table of ["sync_recovery_verification_failures", "sync_recovery_retry"] as const) {
+	test(`startup removes former peers known only through ${table}`, () => {
+		using db = fixture();
+		if (table === "sync_recovery_verification_failures") {
+			setSyncRecoveryVerificationFailure(db, "gone", "deadline-exceeded");
+		} else {
+			db.run(
+				"INSERT INTO sync_recovery_retry VALUES ('gone', 'first', 'last', 'cancelled', 1, 100, NULL)",
+			);
+		}
+		expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([]);
+		reconcileSyncRecoveryLocalState(db, new Set(["kept"]));
+		expect(db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+	});
+}
+
+test("restartable terminal labels name sync-reconnect, waiting does not", () => {
+	using db = fixture();
+	for (const status of [
+		"timeout",
+		"apply-failed",
+		"read-failed",
+		"invalid-sequence",
+		"interrupted",
+		"resident-row-too-large",
+		"resident-read-budget",
+	] as const) {
+		recordSyncRecoveryTransfer(db, "hub", gap, status);
+		expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("boundctl sync-reconnect");
+	}
+	recordSyncRecoveryTransfer(db, "hub", gap, "waiting");
+	expect(listSyncRecoveryTransferLines(db).get("hub")).not.toContain("sync-reconnect");
+});
+
+test("only replay beyond the exact observed gap clears the matching peer's hint", () => {
+	using db = fixture();
+	recordSyncRecoveryTransfer(db, "hub", gap, "complete");
+	recordSyncRecoveryTransfer(db, "other", gap, "timeout");
+	const outbox = db.query("SELECT * FROM change_log").all();
+	clearSyncRecoveryTransferOnReplay(db, "hub", "first");
+	clearSyncRecoveryTransferOnReplay(db, "hub", "last");
+	expect(listSyncRecoveryTransferLines(db).size).toBe(2);
+	clearSyncRecoveryTransferOnReplay(db, "hub", "new");
+	expect([...listSyncRecoveryTransferLines(db).keys()]).toEqual(["other"]);
+	expect(db.query("SELECT * FROM sync_state").all()).toEqual([]);
+	expect(db.query("SELECT * FROM sync_recovery_obligations").all()).toEqual([]);
+	expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
+});
+
+test("diagnostic reason migration preserves keyed, keyless and overflow records on repeated startup", () => {
+	using db = fixture();
+	db.run(
+		"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'key', 'invalid-row-image', 'first'), ('hub', 'users', NULL, 'schema-mismatch', 'first')",
+	);
+	db.run(
+		"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'invalid-row-image', 'a', 'z', 0, 'first')",
+	);
+	// Rebuild a legacy constraint around the retained records to exercise upgrade,
+	// including the named unique index belonging to the old table.
+	for (const table of ["sync_recovery_conflicts", "sync_recovery_conflict_overflow"]) {
+		const { sql } = db
+			.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_schema WHERE name = ?")
+			.get(table)!;
+		db.run(`ALTER TABLE ${table} RENAME TO ${table}_legacy`);
+		db.run(sql.replace(", 'resident-row-too-large', 'resident-read-budget'", ""));
+		db.run(`INSERT INTO ${table} SELECT * FROM ${table}_legacy`);
+		db.run(`DROP TABLE ${table}_legacy`);
+	}
+	db.run(
+		"CREATE UNIQUE INDEX idx_sync_recovery_conflicts_keyless ON sync_recovery_conflicts (peer_site_id, table_name, reason) WHERE row_key IS NULL",
+	);
+	db.run(
+		"CREATE TRIGGER clear_recovery_transfer_on_gap_update AFTER UPDATE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
+	);
+	db.run(
+		"CREATE TRIGGER clear_recovery_transfer_on_gap_delete AFTER DELETE ON sync_recovery_obligations BEGIN DELETE FROM sync_recovery_transfer WHERE peer_site_id = OLD.peer_site_id; END",
+	);
+	const details = db.query("SELECT * FROM sync_recovery_conflicts").all();
+	const overflow = db.query("SELECT * FROM sync_recovery_conflict_overflow").all();
+	applySchema(db);
+	applySchema(db);
+	expect(db.query("SELECT * FROM sync_recovery_conflicts").all()).toEqual(details);
+	expect(db.query("SELECT * FROM sync_recovery_conflict_overflow").all()).toEqual(overflow);
+	db.run(
+		"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', 'resident', 'resident-row-too-large', 'first')",
+	);
+	db.run(
+		"INSERT INTO sync_recovery_conflict_overflow VALUES ('hub', 'users', 'resident-read-budget', 'r', 's', 0, 'first')",
+	);
+	expect(() =>
+		db.run(
+			"INSERT INTO sync_recovery_conflicts VALUES ('hub', 'users', NULL, 'schema-mismatch', 'first')",
+		),
+	).toThrow();
+	expect(
+		db
+			.query(
+				"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'clear_recovery_transfer_on_gap_%'",
+			)
+			.all(),
+	).toEqual([]);
+});
+
+test("startup retains transfer observations only for the configured hub", () => {
+	using db = fixture();
+	recordSyncRecoveryTransfer(db, "hub", gap, "waiting");
+	recordSyncRecoveryTransfer(db, "other", gap, "complete");
+	reconcileSyncRecoveryLocalState(db, new Set(["hub", "other"]), "hub");
+	expect([...listSyncRecoveryTransferLines(db).keys()]).toEqual(["hub"]);
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("interrupted");
+	reconcileSyncRecoveryLocalState(db, new Set(["hub", "other"]), null);
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});

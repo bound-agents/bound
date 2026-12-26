@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import {
+	clearSyncRecoveryTransfer,
+	clearSyncRecoveryTransferOnReplay,
+	type RecoveryTransferStatus,
+	recordSyncRecoveryTransfer,
+} from "@bound/core";
 import type { Logger } from "@bound/shared";
 import {
 	completeHandshake,
@@ -19,7 +25,7 @@ import {
 	RECOVERY_UPGRADE_PARAM,
 } from "./recovery-capability.js";
 import { type RecoveryObligation, sameRecoveryGap } from "./recovery-obligation.js";
-import { type RecoveryTransferStatus, startRecoveryPageClient } from "./recovery-page-client.js";
+import { startRecoveryPageClient } from "./recovery-page-client.js";
 import { type HandshakeSpan, startWsHandshake } from "./telemetry.js";
 import type {
 	RelayAckPayload,
@@ -130,6 +136,7 @@ export class WsSyncClient {
 	private recoveryPageClient?: ReturnType<typeof startRecoveryPageClient>;
 	private recoveryPageStatus: RecoveryTransferStatus | null = null;
 	private sendState: "ready" | "pressured" = "ready";
+	private failedSendSocket: WebSocket | null = null;
 	private reconnectInterval = 1;
 	private reconnectTimer: Timer | null = null;
 	private backfillTimer: Timer | null = null;
@@ -345,6 +352,7 @@ export class WsSyncClient {
 			const isSpool = isSpoolFrameByte(frame[0]);
 			const bufferedBefore = isSpool ? this.ws.bufferedAmount : 0;
 			this.ws.send(buffer);
+			this.failedSendSocket = null;
 			if (isSpool) {
 				this.config.logger?.debug("WsSyncClient spool frame write", {
 					instanceId: this.instanceId,
@@ -359,9 +367,12 @@ export class WsSyncClient {
 			}
 			return true;
 		} catch (error) {
-			this.config.logger?.error("WsSyncClient: send() failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
+			if (this.failedSendSocket !== this.ws) {
+				this.failedSendSocket = this.ws;
+				this.config.logger?.error("WsSyncClient: send() failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 			return false;
 		}
 	}
@@ -606,15 +617,43 @@ export class WsSyncClient {
 	private resetRecoveryPages(): void {
 		this.unwatchRecoveryPageCredentials?.();
 		this.unwatchRecoveryPageCredentials = undefined;
-		this.recoveryPageClient?.stop();
-		this.recoveryPageClient = undefined;
+		this.stopRecoveryPages("disconnected");
 		this.recoveryPageCredentials = undefined;
 		this.recoveryPageStatus = null;
 		this.recoveryGap = null;
 	}
 
-	private beginRecoveryPages(gap: RecoveryObligation): void {
+	private stopRecoveryPages(reason: "credentials-changed" | "disconnected"): void {
+		this.recoveryPageClient?.stop();
+		this.recoveryPageClient = undefined;
+		if (
+			this.recoveryGap &&
+			(this.recoveryPageStatus === "transferring" || this.recoveryPageStatus === "waiting")
+		) {
+			this.reportRecoveryTransfer(this.recoveryGap, reason);
+		}
+	}
+
+	private reportRecoveryTransfer(gap: RecoveryObligation, status: RecoveryTransferStatus): void {
 		const { db, hubSiteId, logger } = this.config;
+		this.recoveryPageStatus = status;
+		if (db) {
+			try {
+				recordSyncRecoveryTransfer(db, hubSiteId, gap, status);
+			} catch {
+				logger?.warn("[sync] Could not persist recovery page status", {
+					peerSiteId: hubSiteId,
+					status,
+				});
+			}
+		}
+		if (status !== "transferring" && status !== "waiting" && status !== "complete") {
+			logger?.warn("[sync] Recovery page transfer stopped", { peerSiteId: hubSiteId, status });
+		}
+	}
+
+	private beginRecoveryPages(gap: RecoveryObligation): void {
+		const { db, hubSiteId } = this.config;
 		const ws = this.ws;
 		const key = this.symmetricKey;
 		const credentials = this.recoveryPageCredentials;
@@ -626,12 +665,7 @@ export class WsSyncClient {
 			gap,
 			current: () => this.ws === ws && this.connected && this.recoveryGap === gap && credentials(),
 			send: (request) => this.send(encodeFrame(WsMessageType.RECOVERY_PAGE_REQUEST, request, key)),
-			status: (status) => {
-				this.recoveryPageStatus = status;
-				if (status !== "transferring" && status !== "complete") {
-					logger?.warn("[sync] Recovery page transfer stopped", { peerSiteId: hubSiteId, status });
-				}
-			},
+			status: (status) => this.reportRecoveryTransfer(gap, status),
 		});
 	}
 
@@ -839,16 +873,8 @@ export class WsSyncClient {
 						() => {
 							this.unwatchRecoveryPageCredentials?.();
 							this.unwatchRecoveryPageCredentials = undefined;
-							this.recoveryPageClient?.stop();
-							this.recoveryPageClient = undefined;
+							this.stopRecoveryPages("credentials-changed");
 							this.recoveryPageCredentials = undefined;
-							if (this.recoveryPageStatus === "transferring") {
-								this.recoveryPageStatus = "credentials-changed";
-								this.config.logger?.warn("[sync] Recovery page transfer stopped", {
-									peerSiteId: hubSiteId,
-									status: "credentials-changed",
-								});
-							}
 						},
 					);
 				}
@@ -899,6 +925,20 @@ export class WsSyncClient {
 			if (decodedFrame.type === WsMessageType.RECOVERY_GAP) {
 				if (!this.recoveryNoticesNegotiated || !this.connected) return;
 				if (!sameRecoveryGap(this.recoveryGap, decodedFrame.payload)) {
+					this.recoveryPageClient?.stop();
+					this.recoveryPageClient = undefined;
+					this.recoveryPageStatus = null;
+					if (this.config.db) {
+						try {
+							clearSyncRecoveryTransfer(
+								this.config.db,
+								this.config.hubSiteId,
+								decodedFrame.payload,
+							);
+						} catch {
+							this.config.logger?.warn("[sync] Could not clear obsolete recovery page status");
+						}
+					}
 					this.recoveryGap = decodedFrame.payload;
 					this.config.logger?.warn("[sync] Hub reports a pending changelog gap", {
 						peerSiteId: this.config.hubSiteId,
@@ -916,6 +956,25 @@ export class WsSyncClient {
 			if (this.config.wsTransport) {
 				if (decodedFrame.type === WsMessageType.CHANGELOG_PUSH) {
 					this.config.wsTransport.handleChangelogPush(this.config.hubSiteId, decodedFrame.payload);
+					// The hub fences every outbound changelog push while it owes this spoke a
+					// gap. Nonempty authenticated replay beyond that gap is evidence that
+					// replay resumed, not a new proof or authority to change any cursor.
+					const replayHlc = decodedFrame.payload.entries.at(-1)?.hlc;
+					if (replayHlc) {
+						if (this.recoveryGap && replayHlc > this.recoveryGap.pruned_through_hlc) {
+							this.recoveryPageClient?.stop();
+							this.recoveryPageClient = undefined;
+							this.recoveryGap = null;
+							this.recoveryPageStatus = null;
+						}
+						if (this.config.db) {
+							try {
+								clearSyncRecoveryTransferOnReplay(this.config.db, this.config.hubSiteId, replayHlc);
+							} catch {
+								this.config.logger?.warn("[sync] Could not clear resumed recovery page status");
+							}
+						}
+					}
 				} else if (decodedFrame.type === WsMessageType.CHANGELOG_ACK) {
 					this.config.wsTransport.handleChangelogAck(this.config.hubSiteId, decodedFrame.payload);
 				} else if (decodedFrame.type === WsMessageType.RELAY_DELIVER) {

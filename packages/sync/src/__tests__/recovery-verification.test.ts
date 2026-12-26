@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { insertRow, updateRow } from "@bound/core";
+import { clearSyncRecoveryPeer, insertRow, updateRow } from "@bound/core";
 import { updatePeerCursor } from "../peer-cursor.js";
 import { readRecoveryState, verifyRecoverySnapshot } from "../recovery-state.js";
 import { verifyRecoveryState } from "../recovery-verification.js";
@@ -499,7 +499,13 @@ test("shutdown interrupts a pending verification and leaves no read view", async
 	});
 });
 
-for (const invalidation of ["cleared", "widened", "removed", "timeout-reset"] as const) {
+for (const invalidation of [
+	"cleared",
+	"widened",
+	"removed",
+	"timeout-reset",
+	"removed-and-readded",
+] as const) {
 	test(`a late worker failure does not record a diagnostic for a ${invalidation} attempt`, async () => {
 		await withDatabase(async (db, path) => {
 			const through = putUser(db, "missed");
@@ -526,6 +532,12 @@ for (const invalidation of ["cleared", "widened", "removed", "timeout-reset"] as
 					pruneWithRecoveryForTest(db, newer, () => true);
 				}
 				if (invalidation === "removed") trusted = false;
+				if (invalidation === "removed-and-readded") {
+					using operator = new Database(path, { readwrite: true });
+					clearSyncRecoveryPeer(operator, "spoke");
+					// The keyring may already trust the same site ID again; the old result remains fenced.
+					trusted = true;
+				}
 				if (invalidation === "timeout-reset") {
 					// A separate operator connection clears the timeout while this worker
 					// still owns a read view. The gap and trust remain current.

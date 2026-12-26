@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { HLC_ZERO, type SyncedTableName, type SyncState } from "@bound/shared";
 import { type NotNull, sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
@@ -59,7 +60,9 @@ type RecoveryConflictReason =
 	| "credential-version-conflict"
 	| "append-only-conflict"
 	| "row-constraint-conflict"
-	| "invalid-row-image";
+	| "invalid-row-image"
+	| "resident-row-too-large"
+	| "resident-read-budget";
 
 /** Call after the failed merge transaction has rolled back. No row images enter this store. */
 export function recordSyncRecoveryConflict(
@@ -217,6 +220,34 @@ export function listSyncRecoveryVerificationFailures(db: Database) {
 	);
 }
 
+/** A host-local membership nonce fences removed/re-added identities without per-peer tombstones.
+ * Removing any peer conservatively invalidates all outstanding local recovery attempts.
+ */
+export function getSyncRecoveryAttemptRevision(db: Database, peer: string): string {
+	const membership =
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("host_meta")
+				.select("value")
+				.where("key", "=", "recovery_membership_revision"),
+		)?.value ?? "initial";
+	return `${membership}:${getSyncRecoveryTimeoutEpoch(db, peer)}`;
+}
+
+/** Only installed keyring removal calls this; a disconnect does not retire timeout state. */
+export function clearSyncRecoveryPeer(db: Database, peer: string): void {
+	db.transaction(() => {
+		db.run(
+			"INSERT INTO host_meta (key, value) VALUES ('recovery_membership_revision', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			[randomUUID()],
+		);
+		setSyncRecoveryVerificationFailure(db, peer, null);
+		clearSyncRecoveryRetry(db, peer);
+		db.run("DELETE FROM sync_recovery_timeout_epochs WHERE peer_site_id = ?", [peer]);
+	}).immediate();
+}
+
 /** A missing epoch is the initial revision, including for timeouts from older releases. */
 export function getSyncRecoveryTimeoutEpoch(db: Database, peer: string): number {
 	return (
@@ -234,10 +265,12 @@ function recoveryTimeoutTarget(db: Database, peer: string) {
 	const target = sql<{
 		reason: string | null;
 		epoch: number;
+		membership_revision: string;
 		first_missed_hlc: string | null;
 		pruned_through_hlc: string | null;
 	}>`
 		SELECT failure.reason, coalesce(revision.epoch, 0) AS epoch,
+   coalesce((SELECT value FROM host_meta WHERE key = 'recovery_membership_revision'), 'initial') AS membership_revision,
 			gap.first_missed_hlc, gap.pruned_through_hlc
 		FROM (SELECT ${peer} AS peer) AS target
 		LEFT JOIN sync_recovery_verification_failures AS failure ON failure.peer_site_id = target.peer
@@ -268,6 +301,7 @@ export function resetSyncRecoveryTimeout(db: Database, peer: string, preview: ()
 		if (
 			actual?.reason !== expected.reason ||
 			actual.epoch !== expected.epoch ||
+			actual.membership_revision !== expected.membership_revision ||
 			actual.first_missed_hlc !== expected.first_missed_hlc ||
 			actual.pruned_through_hlc !== expected.pruned_through_hlc
 		) {

@@ -697,11 +697,19 @@ timeout is not changed. If the block changed during the command, check `sync-sta
 
 #### Resolve a blocked recovery merge
 
-When both hosts support recovery pages, a returning spoke can merge rows from the hub while outbound replay is paused. A completed pass does not prove convergence or clear the pause. If a pass stops, check the spoke and hub logs for the recovery page status. If the transfer ended with `busy`, run `boundctl sync-reconnect`. It starts a new pass from the beginning after the hub reports the gap again.
+When both hosts support recovery pages, a returning spoke can merge hub state while the hub's
+incremental replay to that spoke is paused. The spoke can still send its pending writes to
+the hub. Run `boundctl sync-status` or `clusterinfo` on the spoke to see the latest transfer
+state and what to do if it stopped. In `waiting`, the spoke retries on its own; keep it
+connected. For a stopped pass, resolve the reported cause, then run `boundctl sync-reconnect`
+on the spoke to start a fresh pass. A `complete` page pass still requires recovery verification
+before hub replay can resume. The transfer observation clears when the spoke receives resumed
+hub replay.
 
 `boundctl sync-status` and `clusterinfo` on the receiver show any merge conflicts by sending peer, affected table and key (when available), reason, and first-seen time. When details fill up, status names the tables and reasons with additional conflicts, without giving a count.
 
 - `row-too-large` or `invalid-row-image` in the hub log: Check that both hosts run the same supported build. Use the affected table's normal interface to repair the row if possible. Leave recovery paused if the row cannot be repaired; report the table and status without row contents.
+- `resident-row-too-large` or `resident-read-budget`: The spoke could not read its existing copy within the page budget. Check the table and key in the spoke's merge diagnostics. After repairing the row through its normal interface, run `boundctl sync-reconnect` on the spoke. If resolving it would discard pending writes, leave recovery paused and report the reason without row contents.
 
 - `secondary-unique-conflict`: Find the two records using the table and key and decide which
   should keep the shared name or key. Rename or remove the other through its normal interface.

@@ -1,10 +1,10 @@
 import { loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
 import {
-	clearSyncRecoveryRetry,
+	clearSyncRecoveryPeer,
+	clearSyncRecoveryTransfer,
 	collectConfigWarnings,
 	loadOptionalConfigs,
-	setSyncRecoveryVerificationFailure,
 } from "@bound/core";
 import {
 	DEFAULT_CRYPTO_SUITE,
@@ -316,8 +316,8 @@ export async function reloadConfigs(
 						try {
 							appContext.db
 								.transaction(() => {
-									setSyncRecoveryVerificationFailure(appContext.db, siteId, null);
-									clearSyncRecoveryRetry(appContext.db, siteId);
+									clearSyncRecoveryPeer(appContext.db, siteId);
+									clearSyncRecoveryTransfer(appContext.db, siteId);
 								})
 								.immediate();
 						} catch {

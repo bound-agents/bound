@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { insertRow } from "@bound/core";
+import { insertRow, listSyncRecoveryTransferLines } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { KeyManager } from "../key-manager.js";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
@@ -216,7 +216,7 @@ async function fixture({
 			const terminal = Promise.withResolvers<void>();
 			client.onMessage = (frame) => {
 				const status = client.recoveryTransferStatus;
-				if (status && status !== "transferring") terminal.resolve();
+				if (status && status !== "transferring" && status !== "waiting") terminal.resolve();
 				seen.push(frame[0]);
 				if (frame[0] === gapNotice) notices.push(client.pendingRecoveryGap);
 				if (frame[0] === WsMessageType.DRAIN_COMPLETE) drainBarrier?.();
@@ -397,6 +397,10 @@ test("an authenticated recovery pass merges both sides' offline writes without c
 	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(client.pendingRecoveryGap).toEqual(gap);
+	await f.disconnect();
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain(
+		"transfer complete; page pass finished, not proof",
+	);
 }, 75_000);
 
 test("disconnect discards a partial pass and a reopened spoke starts from the beginning", async () => {
@@ -423,6 +427,7 @@ test("disconnect discards a partial pass and a reopened spoke starts from the be
 			),
 		).toBe(true);
 		await f.disconnect();
+		expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("stopped (disconnected)");
 	}
 	block = false;
 	using db = f.openSpoke();
@@ -443,7 +448,7 @@ test("a widened gap discards the in-flight continuation and starts a fresh pass"
 			return false;
 		},
 	});
-	makeGap(f, "first-hub");
+	const gap = makeGap(f, "first-hub");
 	using db = f.openSpoke();
 	const c = await f.connect(db, gapNotice);
 	expect(
@@ -457,6 +462,14 @@ test("a widened gap discards the in-flight continuation and starts a fresh pass"
 	await c.drainAndWait();
 	expect(await c.finished()).toBe("complete");
 	expect(c.client.pendingRecoveryGap?.pruned_through_hlc).toBe(second);
+	expect(
+		db
+			.query("SELECT first_missed_hlc, pruned_through_hlc, status FROM sync_recovery_transfer")
+			.all(),
+	).toEqual([
+		{ first_missed_hlc: gap?.first_missed_hlc, pruned_through_hlc: second, status: "complete" },
+	]);
+	await f.disconnect();
 	expect(users(db)).toEqual(users(f.hubDb));
 }, 75_000);
 
@@ -464,11 +477,13 @@ test("a notice-only hub reports gaps but never gets a page request", async () =>
 	await using f = await fixture({ pages: true, oldHub: "notice" });
 	const gap = makeGap(f, "older-hub");
 	using db = f.openSpoke();
+	db.run("INSERT INTO sync_recovery_transfer VALUES ('hub', 'old-first', 'old-last', 'complete')");
 	const c = await f.connect(db, gapNotice);
 	await c.drainAndWait();
 	expect(c.client.pendingRecoveryGap).toEqual(gap);
 	expect(f.requests).toEqual([]);
 	expect(c.client.recoveryTransferStatus ?? null).toBeNull();
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
 	expect(users(db)).toEqual([]);
 });
 
@@ -481,6 +496,21 @@ test("an unservable row ends the authenticated pass without clearing the gap", a
 	expect(await finished()).toBe("invalid-row-image");
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(users(db)).toEqual([]);
+}, 75_000);
+
+test("an oversized resident spoke row stops with its own status", async () => {
+	await using f = await fixture({ pages: true });
+	const gap = makeGap(f, "same-row");
+	using db = f.openSpoke();
+	write(db, "spoke", "same-row");
+	db.run("UPDATE users SET display_name = ? WHERE id = 'same-row'", ["x".repeat(1024 * 1024 + 1)]);
+	const { finished } = await f.connect(db, gapNotice);
+	expect(await finished()).toBe("resident-row-too-large");
+	expect(db.query("SELECT length(display_name) AS bytes FROM users").get()).toEqual({
+		bytes: 1024 * 1024 + 1,
+	});
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	await f.disconnect();
 }, 75_000);
 
 test("a local credential change stops an outstanding recovery page immediately", async () => {
@@ -499,6 +529,8 @@ test("a local credential change stops an outstanding recovery page immediately",
 	expect(client.recoveryTransferStatus).toBe("transferring");
 	f.changeSpokeCredentials();
 	expect(client.recoveryTransferStatus).toBe("credentials-changed");
+	expect(listSyncRecoveryTransferLines(db).get("hub")).toContain("stopped (credentials-changed)");
+	await f.disconnect();
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
 	expect(users(db)).toEqual([]);
 });
@@ -564,4 +596,76 @@ test.each([
 ] as const)("gap notice codec: %s", (_label, payload, expected) => {
 	const key = crypto.getRandomValues(new Uint8Array(32));
 	expect(decodeFrame(encodeFrame(gapNotice, payload, key), key)).toEqual(expected);
+});
+
+for (const status of ["complete", "timeout"] as const) {
+	test(`hub replay clears persisted ${status} on a separate spoke database`, async () => {
+		await using f = await fixture();
+		const gap = makeGap(f, "missed");
+		if (!gap) throw new Error("missing fixture gap");
+		using db = f.openSpoke();
+		db.run("INSERT INTO sync_recovery_transfer VALUES ('hub', ?, ?, ?)", [
+			gap.first_missed_hlc,
+			gap.pruned_through_hlc,
+			status,
+		]);
+		const c = await f.connect(db, gapNotice);
+		await c.drainAndWait();
+		expect(c.client.pendingRecoveryGap).toEqual(gap);
+		expect(listSyncRecoveryTransferLines(db).size).toBe(1);
+		// Test-only simulation of independently accepted proof on the hub.
+		f.hubDb.run("DELETE FROM sync_recovery_obligations WHERE peer_site_id = 'spoke'");
+		const resumed = write(f.hubDb, "hub", "replayed");
+		await c.drainAndWait();
+		expect(db.query("SELECT id FROM users WHERE id = 'replayed'").get()).not.toBeNull();
+		expect(getPeerCursor(db, "hub")?.last_received).toBe(resumed);
+		expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+		expect(c.client.pendingRecoveryGap).toBeNull();
+		expect(c.client.recoveryTransferStatus ?? null).toBeNull();
+	});
+}
+
+test("replay after reconnect clears a persisted observation without a fresh gap notice", async () => {
+	await using f = await fixture();
+	using db = f.openSpoke();
+	db.run("INSERT INTO sync_recovery_transfer VALUES ('hub', ?, ?, 'complete')", [
+		checkpoint,
+		checkpoint,
+	]);
+	write(f.hubDb, "hub", "ordinary");
+	const c = await f.connect(db, WsMessageType.CHANGELOG_PUSH);
+	expect(c.client.pendingRecoveryGap).toBeNull();
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+});
+
+test("resumed replay cancels an active pass without discarding the socket's credential watch", async () => {
+	const first = Promise.withResolvers<void>();
+	const second = Promise.withResolvers<void>();
+	let replies = 0;
+	await using f = await fixture({
+		pages: true,
+		onPageReply: () => {
+			if (++replies === 1) first.resolve();
+			else second.resolve();
+			return false;
+		},
+	});
+	makeGap(f, "first");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	await waitForBarrier(first.promise, () => "first page not requested");
+	f.hubDb.run("DELETE FROM sync_recovery_obligations WHERE peer_site_id = 'spoke'");
+	write(f.hubDb, "hub", "resumed");
+	await c.drainAndWait();
+	expect(c.client.pendingRecoveryGap).toBeNull();
+	expect(c.client.recoveryTransferStatus ?? null).toBeNull();
+	expect(listSyncRecoveryTransferLines(db).size).toBe(0);
+	// Test-only later gap on the same authenticated socket. The credential witness
+	// must survive status cleanup, so this notice can start another pass.
+	makeGap(f, "second");
+	await c.drainAndWait();
+	await waitForBarrier(second.promise, () => "later gap lost its connection credential witness");
+	expect(c.client.recoveryTransferStatus).toBe("transferring");
+	f.changeSpokeCredentials();
+	expect(c.client.recoveryTransferStatus).toBe("credentials-changed");
 });

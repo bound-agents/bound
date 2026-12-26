@@ -3,6 +3,7 @@ import {
 	listSyncRecoveryConflictLines,
 	listSyncRecoveryObligations,
 	listSyncRecoveryRetryLines,
+	listSyncRecoveryTransferLines,
 	listSyncRecoveryVerificationFailures,
 	parseSyncCryptoStatus,
 	type SyncCryptoStatus,
@@ -112,6 +113,9 @@ export function createClusterinfoTool(ctx: ToolContext): RegisteredTool {
 					recoveryLines.push(`  ${peerLabel(id)}: recovery verification blocked: ${reason}`);
 				}
 				for (const [id, line] of listSyncRecoveryRetryLines(ctx.db)) {
+					recoveryLines.push(`  ${peerLabel(id)}: ${line}`);
+				}
+				for (const [id, line] of listSyncRecoveryTransferLines(ctx.db)) {
 					recoveryLines.push(`  ${peerLabel(id)}: ${line}`);
 				}
 				if (recoveryLines.length > 0) {

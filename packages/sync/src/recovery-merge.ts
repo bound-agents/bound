@@ -11,6 +11,7 @@ import {
 	recordSyncRecoveryConflict,
 } from "@bound/core";
 import { type SyncedTableName, TABLE_REDUCER_MAP, type TypedEventEmitter } from "@bound/shared";
+import { RECOVERY_TRANSFER_BODY_BYTES } from "./recovery-page-wire.js";
 import {
 	InvalidRecoveryScanRow,
 	type RecoveryPage,
@@ -23,6 +24,15 @@ type RecoverySource = { siteId: string } & (
 );
 
 type ConflictReason = Parameters<typeof recordSyncRecoveryConflict>[4];
+
+export class RecoveryResidentReadLimit extends Error {
+	constructor(
+		readonly reason: "resident-row-too-large" | "resident-read-budget",
+		readonly key: string,
+	) {
+		super(`Recovery merge blocked: ${reason}`);
+	}
+}
 
 class RecoveryConflict extends Error {
 	constructor(
@@ -230,8 +240,15 @@ function applyRecoveryPage(
 						residentBytes === undefined
 							? undefined
 							: (bytes: number) => {
+									if (bytes > residentBytes!) {
+										throw new RecoveryResidentReadLimit(
+											bytes > RECOVERY_TRANSFER_BODY_BYTES
+												? "resident-row-too-large"
+												: "resident-read-budget",
+											id,
+										);
+									}
 									residentBytes! -= bytes;
-									if (residentBytes! < 0) throw new RecoveryConflict("invalid-row-image", id);
 								};
 					const local = readRecoveryRow(db, table, columns, id, charge);
 					keys.push(id);
@@ -269,7 +286,7 @@ function applyRecoveryPage(
 			})
 			.immediate();
 	} catch (error) {
-		if (error instanceof RecoveryConflict) {
+		if (error instanceof RecoveryConflict || error instanceof RecoveryResidentReadLimit) {
 			recordConflict(db, source, table, error.key, error.reason);
 		}
 		throw error;

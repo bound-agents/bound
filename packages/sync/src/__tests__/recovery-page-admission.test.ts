@@ -1,8 +1,11 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { applyMetricsSchema, applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { RECOVERY_PAGE_CAPABILITY } from "../recovery-capability.js";
 import { readRecoveryTransferPage } from "../recovery-page.js";
-import { RECOVERY_PAGE_PACE_MS } from "../recovery-page-wire.js";
+import { startRecoveryPageClient } from "../recovery-page-client.js";
+import { RECOVERY_PAGE_PACE_MS, type RecoveryPageReply } from "../recovery-page-wire.js";
 import { DIGEST_VERSION, MAX_VERIFICATION_MS } from "../recovery-state.js";
 import type { TransferReadReply } from "../recovery-verification-worker.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
@@ -20,7 +23,7 @@ function fixture() {
 	let now = 0;
 	const reads: { peer: string; release: () => void }[] = [];
 	const proofReads: string[] = [];
-	const proofHeld = Promise.withResolvers<void>();
+	let proofHeld = Promise.withResolvers<void>();
 	const transport = new WsTransport({
 		db,
 		siteId: "hub",
@@ -53,6 +56,7 @@ function fixture() {
 		transport,
 		reads,
 		proofReads,
+		clock: () => now,
 		advance(ms: number) {
 			now += ms;
 		},
@@ -63,8 +67,9 @@ function fixture() {
 		async finishProof() {
 			proofHeld.resolve();
 			await transport.waitForRecoveryIdle();
+			proofHeld = Promise.withResolvers<void>();
 		},
-		peer(id: string) {
+		peer(id: string, reply?: (payload: RecoveryPageReply) => void) {
 			const key = new Uint8Array(32);
 			const pages: string[] = [];
 			const proofs: string[] = [];
@@ -74,7 +79,10 @@ function fixture() {
 					const result = decodeFrame(frame, key);
 					if (!result.ok) throw new Error(`Invalid fixture frame: ${result.error}`);
 					const { type, payload } = result.value;
-					if (type === WsMessageType.RECOVERY_PAGE_REPLY) pages.push(payload.status);
+					if (type === WsMessageType.RECOVERY_PAGE_REPLY) {
+						pages.push(payload.status);
+						queueMicrotask(() => reply?.(payload));
+					}
 					if (type === WsMessageType.RECOVERY_PROOF)
 						proofs.push(payload.kind === "result" ? payload.status : payload.kind);
 					return true;
@@ -247,4 +255,67 @@ test("exact-gap recheck rejects a captured page after a direct hub database writ
 	]);
 	await f.finishPage();
 	expect(a.pages).toEqual(["stale-gap"]);
+});
+
+test("spoke finishes on its original connection behind several maximum-length proof waiters", async () => {
+	await using f = fixture();
+	using db = new Database(":memory:");
+	applySchema(db);
+	applyMetricsSchema(db);
+	const blockers = ["first", "second", "third"].map((id) => f.peer(id));
+	let receive: (reply: RecoveryPageReply) => void;
+	const spoke = f.peer("spoke", (reply) => receive(reply));
+	for (const blocker of blockers) blocker.proof();
+	const timers = new Set<{ at: number; run: () => void }>();
+	const statuses: string[] = [];
+	const client = startRecoveryPageClient({
+		db,
+		hub: "hub",
+		gap,
+		current: () => true,
+		send: ({ sequence }) => {
+			spoke.page(sequence);
+			return true;
+		},
+		status: (status) => statuses.push(status),
+		schedule(run, delay) {
+			const timer = { at: f.clock() + delay, run };
+			timers.add(timer);
+			return () => {
+				timers.delete(timer);
+			};
+		},
+	});
+	receive = client.receive;
+	async function advanceTo(at: number) {
+		await Promise.resolve(); // initial request
+		await Promise.resolve(); // its reply
+		for (;;) {
+			const [timer] = timers;
+			if (!timer || timer.at > at) break;
+			f.advance(timer.at - f.clock());
+			timers.delete(timer);
+			const before = f.reads.length;
+			timer.run();
+			if (f.reads.length > before) await f.finishPage();
+			else await Promise.resolve();
+		}
+		f.advance(at - f.clock());
+	}
+	try {
+		for (const [i, blocker] of blockers.entries()) {
+			if (i > 0) {
+				await advanceTo(f.clock() + 250 + 4_999);
+				blocker.proof();
+			}
+			await advanceTo(f.clock() + MAX_VERIFICATION_MS);
+			await f.finishProof();
+		}
+		expect(f.proofReads).toEqual(["first", "second", "third"]);
+		await advanceTo(f.clock() + 30_000);
+		expect(statuses.at(-1)).toBe("complete");
+		expect(timers.size).toBe(0);
+	} finally {
+		client.stop();
+	}
 });

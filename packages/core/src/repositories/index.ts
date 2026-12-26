@@ -76,6 +76,7 @@ export * from "./rss-feeds";
 export * from "./semantic-memory";
 export * from "./skill-toggles";
 export * from "./skills";
+export * from "./sync-recovery-transfer";
 export * from "./sync-state";
 export * from "./tasks";
 export * from "./threads";

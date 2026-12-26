@@ -94,6 +94,20 @@ describe("runSyncStatus crypto visibility (#427)", () => {
 		expect(out).toContain("Sync crypto suite: unknown");
 		expect(pskCell(out, PEER_A)).toBe("?");
 	});
+
+	it("shows the local transfer status and the next step", async () => {
+		setupDb(undefined);
+		{
+			using db = createDatabase(join(dataDir, "bound.db"));
+			db.run(
+				"INSERT INTO sync_recovery_transfer (peer_site_id, status, first_missed_hlc, pruned_through_hlc) VALUES (?, 'waiting', 'first', 'last')",
+				[PEER_A],
+			);
+		}
+		expect(await capture()).toContain(
+			`${PEER_A}: recovery transfer waiting; retries automatically`,
+		);
+	});
 });
 
 describe("runSyncStatus PSK policy and diagnostics (#427)", () => {

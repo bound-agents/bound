@@ -383,6 +383,12 @@ export const BOUND_TABLE_COLUMNS = {
 		peer_site_id: "text",
 		epoch: "integer",
 	},
+	sync_recovery_transfer: {
+		peer_site_id: "text",
+		first_missed_hlc: "text",
+		pruned_through_hlc: "text",
+		status: "text",
+	},
 	sync_recovery_verification_failures: {
 		peer_site_id: "text",
 		reason: "text",

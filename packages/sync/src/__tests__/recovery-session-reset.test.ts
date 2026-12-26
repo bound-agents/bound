@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
+	clearSyncRecoveryPeer,
 	recordSyncRecoveryRetry,
 	resetSyncRecoveryTimeout,
 	setSyncRecoveryVerificationFailure,
@@ -80,5 +81,46 @@ for (const [outcome, status, chargeRetry] of cases) {
 		]);
 		expect(db.query("SELECT reason FROM sync_recovery_verification_failures").get()).toBeNull();
 		expect(replies).toEqual([{ kind: "result", status }]);
+	});
+}
+
+for (const outcome of ["matching proof", "deadline-exceeded"] as const) {
+	test(`membership nonce fences ${outcome} after removal and re-add with no timeout epoch`, async () => {
+		using wal = recoveryWalFixture();
+		using db = wal.open("hub");
+		db.run("INSERT INTO sync_recovery_obligations VALUES (?, ?, ?)", [peer, through, through]);
+		const reader = Promise.withResolvers<RecoveryVerification>();
+		const replies: RecoveryProofReply[] = [];
+		const session = createRecoverySession({
+			db,
+			peerSiteId: peer,
+			verify: () => reader.promise,
+			isCurrent: () => true,
+			credentialsCurrent: () => true,
+			onCredentialsChanged: () => () => {},
+			now: () => 1000,
+			onAccountingError: () => {
+				throw new Error("unexpected accounting error");
+			},
+			send: (reply) => (replies.push(reply), true),
+			resume: () => {
+				throw new Error("unexpected resume");
+			},
+		});
+		const pending = session.verify({ ...gap, digest, digestVersion: DIGEST_VERSION });
+		// Deliberately leave the same exact gap and report current trust after re-add:
+		// only the membership nonce, not the timeout epoch or socket predicate, fences this result.
+		clearSyncRecoveryPeer(db, peer);
+		expect(db.query("SELECT * FROM sync_recovery_timeout_epochs").all()).toEqual([]);
+		if (outcome === "matching proof") reader.resolve(proof);
+		else reader.reject(new RecoveryVerificationError("deadline-exceeded", "test"));
+		expect(await pending).toBe(false);
+		expect(replies).toEqual([{ kind: "result", status: "verification-failed" }]);
+		expect(db.query("SELECT * FROM sync_recovery_retry").all()).toEqual([]);
+		expect(db.query("SELECT * FROM sync_recovery_verification_failures").all()).toEqual([]);
+		expect(db.query("SELECT peer_site_id FROM sync_recovery_obligations").all()).toEqual([
+			{ peer_site_id: peer },
+		]);
+		session.abort("shutdown");
 	});
 }
