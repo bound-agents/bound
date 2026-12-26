@@ -230,6 +230,8 @@ describe("BackgroundToolManager", () => {
 		expect(manager.list(THREAD)).toHaveLength(0);
 		expect(manager.list("other-thread")).toHaveLength(1);
 		expect(readResult("a").content).toContain("thread cancelled");
+		// The user stopped the thread: the stored result must not restart it (#947).
+		expect(pendingWakes()).toBe(0);
 	});
 
 	it("reapOrphans resolves this host's placeholders with no live execution", () => {

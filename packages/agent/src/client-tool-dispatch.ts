@@ -284,8 +284,9 @@ async function dispatchCrossDaemonCopy(
  * Execute a client-kind tool as an awaitable operation.
  *
  * Local session: enqueue into the ordinary WS dispatch, await the result row
- * persisted by websocket.ts, then acknowledge its tool-result re-wake because
- * the caller owns continuation inline (Yard/foreground aux).
+ * persisted by websocket.ts. The call is `inline_owned`: this caller owns
+ * continuation (Yard, a background tool run), so its result queues no wake and
+ * its run never holds back the thread's own results (#947).
  *
  * Remote session: relay `client_tool` to the session host and await
  * `client_result`; the consumer uses the same WS dispatch. The consumer is
@@ -336,6 +337,7 @@ export async function dispatchAwaitableClientTool(
 			deps.threadId,
 			{ call_id: callId, tool_name: deps.toolName, arguments: deps.args },
 			connectionId,
+			{ inlineOwned: true },
 		);
 		deps.eventBus.emit("client_tool_call:created", {
 			threadId: deps.threadId,

@@ -19,6 +19,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	acknowledgeToolResultForCall,
 	findBackgroundPlaceholderDeliveryState,
 	listUnresolvedBackgroundToolPlaceholders,
 	resolveDeferredToolResult,
@@ -150,23 +151,33 @@ export class BackgroundToolManager {
 	/**
 	 * Abort an in-flight execution and deliver a cancellation error to its
 	 * thread immediately (a run that ignores its signal can't hold delivery).
-	 * Returns false when the id is unknown or already finished.
+	 * Returns false when the id is unknown or already finished. `wake: false`
+	 * stores the result without resuming the thread.
 	 */
-	cancel(executionId: string, reason = "cancelled"): boolean {
+	cancel(executionId: string, reason = "cancelled", wake = true): boolean {
 		const job = this.jobs.get(executionId);
 		if (!job || job.settled) return false;
 		job.settled = true;
 		this.jobs.delete(executionId);
 		job.controller.abort(new Error(reason));
-		this.deliver(job, `Error: background execution ${job.id} (${job.toolName}) ${reason}`, true);
+		this.deliver(
+			job,
+			`Error: background execution ${job.id} (${job.toolName}) ${reason}`,
+			true,
+			undefined,
+			wake,
+		);
 		return true;
 	}
 
-	/** Cancel every in-flight execution on a thread; returns how many. */
+	/**
+	 * Cancel every in-flight execution on a thread the user cancelled; returns
+	 * how many. The thread must stay stopped, so nothing wakes it (#947).
+	 */
 	cancelThread(threadId: string, reason = "thread cancelled"): number {
 		let count = 0;
 		for (const job of [...this.jobs.values()]) {
-			if (job.threadId === threadId && this.cancel(job.id, reason)) count++;
+			if (job.threadId === threadId && this.cancel(job.id, reason, false)) count++;
 		}
 		return count;
 	}
@@ -260,6 +271,7 @@ export class BackgroundToolManager {
 		content: string,
 		isError: boolean,
 		metadata?: Record<string, unknown>,
+		wake = true,
 	): void {
 		const state = findBackgroundPlaceholderDeliveryState(this.deps.db, job.threadId, job.callId);
 		if (state?.delivered) return;
@@ -274,6 +286,10 @@ export class BackgroundToolManager {
 				this.deps.eventBus,
 				metadata,
 			);
+			if (!wake) {
+				acknowledgeToolResultForCall(this.deps.db, job.threadId, job.callId);
+				return;
+			}
 			// resolveDeferredToolResult only enqueues the wake; re-drive an idle
 			// thread the same way background aux delivery does (#220).
 			this.deps.eventBus.emit("notify:enqueued", { thread_id: job.threadId });

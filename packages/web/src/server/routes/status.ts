@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { cancelRateLimitParkTasks } from "@bound/agent";
 import {
 	cancelClientToolCalls,
+	cancelToolResultWakes,
 	compareAllTables,
 	countRunningTasks,
 	countUnsyncableLocalOnly,
@@ -333,6 +334,9 @@ export function createStatusRoutes(
 				const pendingBefore = getPendingClientToolCalls(db, threadId);
 
 				const cancelledToolCalls = cancelClientToolCalls(db, threadId);
+				// #947: results stored before the cancel were waiting on those calls;
+				// without this they would restart the thread now that none remain.
+				cancelToolResultWakes(db, threadId);
 
 				if (emitToolCancel && pendingBefore.length > 0) {
 					emitToolCancel(pendingBefore, threadId, "thread_canceled");

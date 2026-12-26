@@ -88,6 +88,7 @@ export {
 	CLIENT_TOOL_CALL,
 	CLIENT_TOOL_CALL_EXPIRED,
 	cancelClientToolCalls,
+	cancelToolResultWakes,
 	claimPending,
 	claimPendingNotifications,
 	clientToolCallIdempotencyKey,

@@ -11,6 +11,7 @@ import {
 	assignQueuedClientToolCallConnection,
 	CLIENT_TOOL_CALL,
 	cancelClientToolCalls,
+	cancelToolResultWakes,
 	claimPending,
 	claimPendingNotifications,
 	countProcessingClientToolCallsForConnection,
@@ -205,6 +206,50 @@ describe("hasPending", () => {
 		expect(hasPending(db, threadId)).toBe(false);
 		enqueueMessage(db, randomUUID(), threadId);
 		expect(hasPending(db, threadId)).toBe(true);
+	});
+});
+
+describe("tool results held for an outstanding client call (#947)", () => {
+	it("are neither pending nor claimable until the last call settles", () => {
+		const threadId = randomUUID();
+		const call = enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		enqueueToolResult(db, threadId, "sibling");
+		expect(hasPending(db, threadId)).toBe(false);
+		expect(claimPending(db, threadId, "host-1")).toEqual([]);
+
+		acknowledgeClientToolCall(db, call);
+		expect(hasPending(db, threadId)).toBe(true);
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(1);
+	});
+
+	it("go with a user message, which never waits", () => {
+		const threadId = randomUUID();
+		enqueueClientToolCall(db, threadId, toolPayload, "conn");
+		enqueueToolResult(db, threadId, "sibling");
+		enqueueMessage(db, randomUUID(), threadId);
+		expect(hasPending(db, threadId)).toBe(true);
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(2);
+	});
+
+	for (const owner of ["inlineOwned", "relayOwned"] as const) {
+		it(`are not held by a call with its own awaiter (${owner})`, () => {
+			const threadId = randomUUID();
+			enqueueClientToolCall(db, threadId, toolPayload, "conn", { [owner]: true });
+			enqueueToolResult(db, threadId, "foreground");
+			expect(hasPendingClientToolCalls(db, threadId)).toBe(false);
+			expect(hasPending(db, threadId)).toBe(true);
+		});
+	}
+
+	it("cancelToolResultWakes retires only that thread's tool_result wakes", () => {
+		const threadId = randomUUID();
+		const other = randomUUID();
+		enqueueToolResult(db, threadId, "a");
+		enqueueToolResult(db, other, "a");
+		enqueueMessage(db, randomUUID(), threadId);
+		expect(cancelToolResultWakes(db, threadId)).toBe(1);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.event_type)).toEqual(["user_message"]);
+		expect(hasPending(db, other)).toBe(true);
 	});
 });
 
@@ -527,6 +572,28 @@ describe("expireClientToolCalls", () => {
 		expect(getClientToolCallStatus(db, childId)).toBe("processing");
 	});
 
+	it("a live session spares only bound calls; a restart restarts the clock (#947)", () => {
+		const threadId = randomUUID();
+		const cutOff = seedClientCall({ threadId, state: "processing", createdAt: hoursAgo(2) });
+		resetProcessingClientToolCalls(db);
+		const bound = seedClientCall({ threadId, state: "processing", createdAt: hoursAgo(2) });
+		const scan = (awaited: string[] = []) =>
+			expireClientToolCalls(db, 3600_000, undefined, [threadId], [threadId], awaited).map(
+				(e) => e.message_id,
+			);
+		// Sent two hours ago, but its satellite has only been gone since the restart.
+		expect(scan()).toEqual([]);
+
+		db.run("UPDATE durable_work SET payload = json_set(payload, '$.unbound_at', ?) WHERE id = ?", [
+			hoursAgo(2),
+			cutOff,
+		]);
+		// A running loop times its own calls.
+		expect(scan([threadId])).toEqual([]);
+		expect(scan()).toEqual([cutOff]);
+		expect(getClientToolCallStatus(db, bound)).toBe("processing");
+	});
+
 	it("expires only entries for the specified thread", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();
@@ -575,7 +642,7 @@ describe("expireClientToolCallsForConnection", () => {
 });
 
 describe("boot recovery for client tool calls", () => {
-	it("resets sent calls to pending and unbound before the generic reset", () => {
+	it("returns every in-flight call to pending and unbound before the generic reset", () => {
 		const threadId = randomUUID();
 		const userMsgId = randomUUID();
 		enqueueMessage(db, userMsgId, threadId);
@@ -584,12 +651,13 @@ describe("boot recovery for client tool calls", () => {
 		updateClaimedBy(db, sent, "ws-conn-old");
 		const queued = enqueueClientToolCall(db, threadId, { ...toolPayload, call_id: "q" }, "bound");
 
-		expect(resetProcessingClientToolCalls(db)).toBe(1);
+		expect(resetProcessingClientToolCalls(db)).toBe(2);
 		expect(findClientToolCallEntry(db, sent)).toMatchObject({
 			status: "pending",
 			claimed_by: null,
 		});
-		expect(findClientToolCallEntry(db, queued)?.claimed_by).toBe("bound");
+		// A queued call was bound to a connection that is just as dead.
+		expect(findClientToolCallEntry(db, queued)?.claimed_by).toBeNull();
 		// The executor claim is left for resetProcessingDurableWork.
 		expect(stateOf(userMsgId)).toBe("processing");
 		expect(resetProcessingDurableWork(db, "local")).toBe(1);
@@ -616,6 +684,22 @@ describe("boot recovery for client tool calls", () => {
 			inline_owned: true,
 		});
 		expect(getClientToolCallStatus(db, queued)).toBe("expired");
+	});
+
+	it("expires awaited calls v0.0.350 queued without the owner flag (#947)", () => {
+		const threadId = randomUUID();
+		const background = enqueueClientToolCall(
+			db,
+			threadId,
+			{ ...toolPayload, call_id: `yard-client-${randomUUID()}` },
+			"old",
+		);
+		updateClaimedBy(db, background, "old");
+		enqueueToolResult(db, threadId, "foreground");
+		expect(hasPending(db, threadId)).toBe(false);
+		expect(resetProcessingClientToolCalls(db)).toBe(0);
+		expect(getClientToolCallStatus(db, background)).toBe("expired");
+		expect(hasPending(db, threadId)).toBe(true);
 	});
 
 	it("listThreadsWithPendingDispatch covers every pending dispatch row", () => {

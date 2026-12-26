@@ -1446,8 +1446,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// results land, letting the model emit a next turn whose tool_calls
 			// get interleaved with straggler tool_results. That poisons context
 			// assembly and triggers Bedrock tool_use_id_mismatch on the next send.
-			// Only resume once every outstanding client tool call for the thread
-			// has been acknowledged.
+			// Only resume once every client tool call the turn waits for has been
+			// acknowledged. Background calls have their own awaiter and do not
+			// count (#947).
 			if (message.role === "user" || message.role === "tool_result") {
 				if (message.role === "tool_result" && hasPendingClientToolCalls(appContext.db, thread_id)) {
 					// Another client tool result is still outstanding for this
@@ -1544,6 +1545,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				// under its parent's live session, and the relay wait expires it at
 				// the call's own timeout, so children of live session threads are
 				// spared as well.
+				// A call a restart cut off from its satellite is spared by none of
+				// these sessions: it expires unless that satellite takes it back (#947).
 				const liveSessionThreadIds = getClientSessions(appContext.db)
 					.filter((s) => s.live)
 					.map((s) => s.threadId);
@@ -1551,8 +1554,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					appContext.db,
 					CLIENT_TOOL_CALL_TTL_MS,
 					undefined,
-					[...liveSessionThreadIds, ...listRunningAuxLoopThreadIds()],
 					liveSessionThreadIds,
+					liveSessionThreadIds,
+					listRunningAuxLoopThreadIds(),
 				);
 				if (expired.length > 0) {
 					// Group by thread_id

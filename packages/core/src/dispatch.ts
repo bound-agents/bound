@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { TypedEventEmitter } from "@bound/shared";
+import { type TypedEventEmitter, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import { readMessageMetadata, updateRow } from "./change-log";
 import {
 	acknowledgeDurableWork,
@@ -39,7 +39,7 @@ export interface DispatchEntry {
 	 * (#783). Its result belongs to the relay awaiter, never to a local wake.
 	 */
 	relay_owned?: boolean;
-	/** The local scheduler loop is awaiting this call; do not enqueue a resume. */
+	/** A caller on this host is awaiting this call inline; do not enqueue a resume. */
 	inline_owned?: boolean;
 	/** Relay request id a relayed call's verdict correlates by (#786). */
 	relay_request_id?: string;
@@ -55,9 +55,11 @@ export interface DispatchWorkPayload {
 	event_payload: string | null;
 	/** Connection a `client_tool_call` is bound to; null when unbound. */
 	connection_id?: string | null;
+	/** When a restart last cut a `client_tool_call` off from its connection (#947). */
+	unbound_at?: string;
 	/** Set on a `client_tool_call` whose loop runs on another host (#783). */
 	relay_owned?: boolean;
-	/** Set on a client call awaited by the local scheduler loop. */
+	/** Set on a client call a caller on this host awaits inline (scheduler, background tool, Yard). */
 	inline_owned?: boolean;
 	/** Relay request id a relayed call's verdict correlates by (#786). */
 	relay_request_id?: string;
@@ -427,13 +429,19 @@ export function acknowledgeClientToolCall(db: Database, entryId: string): void {
 }
 
 /**
- * Check if a thread has any unresolved client tool calls (pending or processing).
+ * Check if a thread's stopped turn still waits on a client tool call (pending
+ * or processing). Counts only calls whose result wakes the thread. A call with
+ * a live awaiter (`inline_owned`, `relay_owned`) returns there instead, so it
+ * must not hold back the turn: a background call can run for many minutes
+ * after the foreground results have landed (#947).
  */
 export function hasPendingClientToolCalls(db: Database, threadId: string): boolean {
 	const row = db
 		.query(
 			`SELECT COUNT(*) AS c FROM durable_work
-			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?`,
+			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.inline_owned') IS NOT 1
+			   AND json_extract(payload, '$.relay_owned') IS NOT 1`,
 		)
 		.get(threadId) as { c: number };
 	return row.c > 0;
@@ -538,7 +546,9 @@ export function assignQueuedClientToolCallConnection(
  *
  * A `processing` row ages from `claimed_at`, the moment `tool:call` was sent,
  * so time spent in the session host's admission queue (#315) never counts
- * against execution. A `pending` row (never sent) ages from `created_at`.
+ * against execution. A `pending` row (never sent) ages from `created_at`, or
+ * from the last restart that cut it off from its client (`unbound_at`), so a
+ * satellite gets the full TTL to return after a restart.
  *
  * `excludeThreadIds` skips entries whose thread is in the set. The TTL clock
  * does not reset after dispatch, so a call that legitimately holds for a
@@ -549,6 +559,13 @@ export function assignQueuedClientToolCallConnection(
  * the set and expires as before. Liveness is defined in `delegation.ts`
  * (`getClientSessions`), which lives above `core` in the dep graph, so the
  * caller resolves the set and hands it down rather than core reaching up for it.
+ *
+ * The live-session exemptions cover only calls bound to a connection. A call
+ * unbound by a restart may belong to a satellite that never returns, and no
+ * disconnect will ever reap it, so another live session on its thread must not
+ * keep it (and the results it holds back) waiting forever (#947).
+ * `awaitedThreadIds` exempts threads whose running loop times its own calls,
+ * bound or not.
  */
 export function expireClientToolCalls(
 	db: Database,
@@ -556,11 +573,13 @@ export function expireClientToolCalls(
 	threadId?: string,
 	excludeThreadIds?: readonly string[],
 	excludeChildrenOfThreadIds?: readonly string[],
+	awaitedThreadIds?: readonly string[],
 ): DispatchEntry[] {
 	const cutoff = new Date(Date.now() - ttlMs).toISOString();
 	const threadExpr = "json_extract(payload, '$.thread_id')";
+	const unbound = "json_extract(payload, '$.connection_id') IS NULL";
 	const conditions = [
-		"(CASE WHEN claim_state = 'processing' THEN COALESCE(claimed_at, created_at) ELSE created_at END) < ?",
+		"(CASE WHEN claim_state = 'processing' THEN COALESCE(claimed_at, created_at) ELSE COALESCE(json_extract(payload, '$.unbound_at'), created_at) END) < ?",
 	];
 	const params: string[] = [cutoff];
 	if (threadId) {
@@ -569,7 +588,7 @@ export function expireClientToolCalls(
 	}
 	const excluded = excludeThreadIds?.filter((t) => t.length > 0) ?? [];
 	if (excluded.length > 0) {
-		conditions.push(`${threadExpr} NOT IN (${excluded.map(() => "?").join(", ")})`);
+		conditions.push(`(${unbound} OR ${threadExpr} NOT IN (${excluded.map(() => "?").join(", ")}))`);
 		params.push(...excluded);
 	}
 	// A child (aux) thread's call relayed here from another host waits under
@@ -577,9 +596,14 @@ export function expireClientToolCalls(
 	const parents = excludeChildrenOfThreadIds?.filter((t) => t.length > 0) ?? [];
 	if (parents.length > 0) {
 		conditions.push(
-			`${threadExpr} NOT IN (SELECT id FROM threads WHERE parent_thread_id IN (${parents.map(() => "?").join(", ")}))`,
+			`(${unbound} OR ${threadExpr} NOT IN (SELECT id FROM threads WHERE parent_thread_id IN (${parents.map(() => "?").join(", ")})))`,
 		);
 		params.push(...parents);
+	}
+	const awaited = awaitedThreadIds?.filter((t) => t.length > 0) ?? [];
+	if (awaited.length > 0) {
+		conditions.push(`${threadExpr} NOT IN (${awaited.map(() => "?").join(", ")})`);
+		params.push(...awaited);
 	}
 	return expireAndReturnClientCalls(db, conditions.join(" AND "), params);
 }
@@ -630,20 +654,29 @@ export function updateClaimedBy(db: Database, entryId: string, connectionId: str
 }
 
 /**
- * Boot recovery for client tool calls: a `processing` call was sent to a
- * connection that died with the previous process. Reset it to `pending` and
- * unbind it so a reconnecting client is re-assigned on its next connection.
+ * Boot recovery for client tool calls: every in-flight call is bound to a
+ * connection that died with the previous process, whether or not it was sent.
+ * Return them all to `pending`, unbound, so a reconnecting client is
+ * re-assigned on its next connection, and start their expiry clock now.
  * Returns the number of entries reset.
  */
 export function resetProcessingClientToolCalls(db: Database): number {
-	// The scheduler awaiter did not survive the restart. Replaying its call
-	// could repeat a side effect and cannot resume the original firing.
-	expireClientCallsWhere(db, "json_extract(payload, '$.inline_owned') = 1", []);
+	// The inline awaiter did not survive the restart. Replaying its call
+	// could repeat a side effect and cannot resume the original caller.
+	// v0.0.350 and earlier set no flag on a background or Yard call, but only
+	// awaited calls carry this id prefix (#947).
+	expireClientCallsWhere(
+		db,
+		`(json_extract(payload, '$.inline_owned') = 1
+		  OR json_extract(json_extract(payload, '$.event_payload'), '$.call_id') GLOB ?)`,
+		[`${YARD_CLIENT_CALL_ID_PREFIX}*`],
+	);
 	return db.run(
 		`UPDATE durable_work
 		 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,
-		     payload = json_set(payload, '$.connection_id', NULL)
-		 WHERE ${CLIENT_CALL_SCOPE} AND claim_state = 'processing'`,
+		     payload = json_set(payload, '$.connection_id', NULL, '$.unbound_at', ?)
+		 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT}`,
+		[new Date().toISOString()],
 	).changes;
 }
 
@@ -707,6 +740,7 @@ function claimPendingWhere(
 	threadId: string,
 	claimedBy: string,
 	scope: string,
+	holdToolResults = false,
 ): DispatchEntry[] {
 	const now = new Date().toISOString();
 	db.exec("BEGIN IMMEDIATE");
@@ -718,7 +752,13 @@ function claimPendingWhere(
 				 ORDER BY created_at, rowid`,
 			)
 			.all(threadId) as DispatchRow[];
-		const entries = claimDispatchRows(db, rows, claimedBy, now);
+		const held =
+			holdToolResults &&
+			rows.every(
+				(row) => (JSON.parse(row.payload) as DispatchWorkPayload).event_type === TOOL_RESULT,
+			) &&
+			hasPendingClientToolCalls(db, threadId);
+		const entries = held ? [] : claimDispatchRows(db, rows, claimedBy, now);
 		db.exec("COMMIT");
 		return entries;
 	} catch (error) {
@@ -733,9 +773,10 @@ function claimPendingWhere(
  * Claim all pending messages for a thread. Returns the claimed entries and marks
  * them as 'processing' under a fresh claim token.
  * Skips client_tool_call entries — they wait for client execution.
+ * Claims nothing while {@link hasPending} is holding tool results back.
  */
 export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
-	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE);
+	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE, true);
 }
 
 /**
@@ -805,15 +846,22 @@ export function resetProcessingDurableDispatchForThread(db: Database, threadId: 
  * the drain loop to spin (claimPending skips them, but the loop re-enters
  * while hasPending still reports true). See hasPendingClientToolCalls for the
  * client side.
+ *
+ * `tool_result` rows alone do not count while the turn still waits on another
+ * client call (#947): resuming then would run inference with an unanswered
+ * tool call. A user message or notification still runs at once and takes the
+ * held results with it.
  */
 export function hasPending(db: Database, threadId: string): boolean {
 	const row = db
 		.query(
-			`SELECT COUNT(*) AS c FROM durable_work
+			`SELECT COUNT(*) AS c, SUM(json_extract(payload, '$.event_type') IS NOT '${TOOL_RESULT}') AS other
+			 FROM durable_work
 			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?`,
 		)
-		.get(threadId) as { c: number };
-	return row.c > 0;
+		.get(threadId) as { c: number; other: number | null };
+	if (row.c === 0) return false;
+	return (row.other ?? 0) > 0 || !hasPendingClientToolCalls(db, threadId);
 }
 
 /** Distinct threads holding any pending dispatch row (boot re-dispatch). */
@@ -842,4 +890,19 @@ export function listThreadsWithPendingDispatch(db: Database): string[] {
  */
 export function acknowledgeToolResultForCall(db: Database, threadId: string, callId: string): void {
 	consumePendingDispatchByIdempotencyKey(db, toolResultIdempotencyKey(threadId, callId));
+}
+
+/**
+ * Retire every pending `tool_result` re-wake for a thread the user cancelled
+ * (#947), so results already stored cannot restart it. The results stay in
+ * `messages` for the next turn. Returns the number retired.
+ */
+export function cancelToolResultWakes(db: Database, threadId: string): number {
+	return db.run(
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
+		 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'
+		   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+		   AND json_extract(payload, '$.thread_id') = ?`,
+		[new Date().toISOString(), threadId],
+	).changes;
 }
