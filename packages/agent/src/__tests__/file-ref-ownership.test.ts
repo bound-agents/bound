@@ -83,7 +83,7 @@ const driver = (user: string, id: string) =>
 	String(createFileRefResolver(db, { threadId: `t-${user}`, operatorUserId: "operator" })(id));
 
 /** What the executing host's backend can resolve for a relayed turn of this thread. */
-async function relayed(threadId: string, id: string): Promise<string> {
+async function relayed(threadId: string, id: string, taskId?: string): Promise<string> {
 	let params: ChatParams | undefined;
 	const backend = {
 		async *chat(p: ChatParams): AsyncGenerator<StreamChunk> {
@@ -119,6 +119,7 @@ async function relayed(threadId: string, id: string): Promise<string> {
 			entry,
 			JSON.stringify({
 				threadId,
+				taskId,
 				model: "m",
 				segments: [{ kind: "inline", message: { role: "user", content: "hi" } }],
 				nowMs: 0,
@@ -169,5 +170,14 @@ describe("file_ref on the relay consumer (#865)", () => {
 		expect(await relayed("t-alice", "owned")).toBe(BYTES);
 		expect(await relayed(`t-${SYSTEM_TASK_OWNER}`, "capture")).toBe(BYTES);
 		expect(await relayed("t-unknown", "owned")).toBe("null");
+	});
+
+	it("preserves the task caller as well as the thread caller (#912)", async () => {
+		db.run(
+			"INSERT INTO tasks (id,type,status,trigger_spec,thread_id,owner_user_id,created_at,modified_at) VALUES ('system-task','event','pending','{}','t-bob',?,?,?)",
+			[SYSTEM_TASK_OWNER, NOW, NOW],
+		);
+		expect(await relayed("t-bob", "owned", "system-task")).toBe(BYTES);
+		expect(await relayed("t-bob", "owned")).toBe("null");
 	});
 });

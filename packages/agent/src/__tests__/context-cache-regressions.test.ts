@@ -110,7 +110,7 @@ test("a full carried image budget does not grant another single-image exception"
 	});
 	const result = substituteWarmDelta({
 		db,
-		caller: {},
+		caller: { threadId: null },
 		carried: [image(PROVIDER_REQUEST_IMAGE_BASE64_MAX_BYTES)],
 		delta: [image(4)],
 		targetCapabilities: { vision: true } as NonNullable<

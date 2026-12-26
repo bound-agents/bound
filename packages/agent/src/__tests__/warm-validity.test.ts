@@ -12,10 +12,11 @@ import {
 } from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
-import { relaySchema } from "@bound/shared";
+import { relaySchema, SYSTEM_TASK_OWNER } from "@bound/shared";
 import { MainAgentLoop } from "../agent-loop";
 import { AuxAgentLoop } from "../aux-agent-loop";
 import { redactMessage, redactThread } from "../redaction";
+import { hostOperatorUserId, resolveTaskExecutionOwnership } from "../task-ownership";
 import type { AgentLoopConfig } from "../types";
 
 const SITE = "test-site-id";
@@ -86,6 +87,7 @@ describe("warm state validity (#884)", () => {
 	let paths: Array<{ path: string; reason: string }>;
 	let onProbe: () => void;
 	let onLog: (message: string) => void;
+	let operatorName: string | undefined;
 
 	beforeEach(() => {
 		db = createDatabase(":memory:");
@@ -102,6 +104,7 @@ describe("warm state validity (#884)", () => {
 		paths = [];
 		onProbe = () => {};
 		onLog = () => {};
+		operatorName = undefined;
 	});
 	afterEach(() => db.close());
 
@@ -136,6 +139,7 @@ describe("warm state validity (#884)", () => {
 			siteId: SITE,
 			hostName: "h",
 			turnStateStore: store,
+			config: { allowlist: { default_web_user: operatorName } },
 			eventBus: { on() {}, off() {}, emit() {} },
 			optionalConfig: {
 				sync: { ok: true, value: { relay: relaySchema.parse({ first_token_timeout_ms: 100 }) } },
@@ -177,6 +181,116 @@ describe("warm state validity (#884)", () => {
 				},
 			],
 		]),
+	});
+
+	const addPrivateRef = () => {
+		db.run(
+			"INSERT INTO files (id,path,content,is_binary,size_bytes,created_at,modified_at,created_by) VALUES ('private','mcp-resource/private',?,1,5,?,?,'other')",
+			["c2VjcmV0", at(0), at(0)],
+		);
+		add(
+			"user",
+			JSON.stringify([
+				{
+					type: "image",
+					source: { type: "file_ref", file_id: "private", media_type: "image/png" },
+				},
+			]),
+			at(1),
+		);
+		backend = new CapturingBackend(true);
+		router = new ModelRouter(new Map([["model-a", backend]]), "model-a");
+	};
+	const addSystemTask = (id = "system-task") => {
+		db.run(
+			"INSERT INTO tasks (id,type,status,trigger_spec,thread_id,owner_user_id,created_at,modified_at) VALUES (?,'event','pending','{}',?,?,?,?)",
+			[id, threadId, SYSTEM_TASK_OWNER, at(0), at(0)],
+		);
+	};
+
+	it("drops a system task's private file on the user's next turn (#912)", async () => {
+		addPrivateRef();
+		addSystemTask();
+		// The scheduler accepts an already-bound system task in a human thread.
+		expect(
+			resolveTaskExecutionOwnership(
+				db,
+				{ id: "system-task", type: "event", thread_id: threadId, owner_user_id: SYSTEM_TASK_OWNER },
+				"operator",
+			).ok,
+		).toBe(true);
+		await run({ taskId: "system-task" });
+		expect(backend.lastWire()).toContain("c2VjcmV0");
+		add("user", "next", now());
+		await run();
+		expect(backend.lastWire()).not.toContain("c2VjcmV0");
+		expect(paths[1]).toEqual({ path: "cold", reason: "read-scope-change" });
+		add("user", "same scope", now());
+		await run();
+		expect(paths[2]).toEqual({ path: "warm", reason: "warm-eligible" });
+	});
+
+	it("adds no cold turns when a single-user operator alternates task and human turns (#912)", async () => {
+		operatorName = "operator";
+		const userId = hostOperatorUserId({ allowlist: { default_web_user: operatorName } })!;
+		db.run("UPDATE threads SET user_id = ? WHERE id = ?", [userId, threadId]);
+		addPrivateRef();
+		addSystemTask();
+		await run({ taskId: "system-task", userId });
+		add("user", "operator turn", now());
+		await run({ userId });
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(backend.lastWire()).toContain("c2VjcmV0");
+	});
+
+	it("keeps equivalent system scopes warm even when the task changes (#912)", async () => {
+		addPrivateRef();
+		addSystemTask();
+		addSystemTask("another-task");
+		await run({ taskId: "system-task" });
+		add("user", "next", now());
+		await run({ taskId: "another-task" });
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(backend.lastWire()).toContain("c2VjcmV0");
+	});
+
+	it("passes the real restricted caller when rebuilding mid-run (#912)", async () => {
+		addPrivateRef();
+		const id = add("user", "edit me", at(2));
+		backend.script.push(() => toolCall("call-1"));
+		onProbe = () => redactMessage(db, id, SITE);
+		await run(probeTools());
+		expect(backend.calls).toHaveLength(2);
+		expect(JSON.stringify(backend.calls)).not.toContain("c2VjcmV0");
+	});
+
+	it("passes the real restricted caller to a relayed run (#912)", async () => {
+		addPrivateRef();
+		const payloads = await relayToTwoHosts(() => {});
+		expect(payloads).toHaveLength(2);
+		expect(payloads.join()).not.toContain("c2VjcmV0");
+	});
+
+	it("keeps the system caller's access through a mid-run rebuild (#912)", async () => {
+		addPrivateRef();
+		addSystemTask();
+		const id = add("user", "edit me", at(2));
+		backend.script.push(() => toolCall("call-1"));
+		onProbe = () => redactMessage(db, id, SITE);
+		await run({ ...probeTools(), taskId: "system-task" });
+		expect(backend.calls).toHaveLength(2);
+		for (const call of backend.calls) expect(JSON.stringify(call.messages)).toContain("c2VjcmV0");
+	});
+
+	it("passes the system task caller to a relayed run (#912)", async () => {
+		addPrivateRef();
+		addSystemTask();
+		const payloads = await relayToTwoHosts(() => {}, { taskId: "system-task" });
+		expect(payloads).toHaveLength(2);
+		for (const payload of payloads) {
+			expect(payload).toContain("c2VjcmV0");
+			expect(JSON.parse(payload).taskId).toBe("system-task");
+		}
 	});
 
 	it("does not send redacted text from a warm thread", async () => {
@@ -380,7 +494,10 @@ describe("warm state validity (#884)", () => {
 	});
 
 	/** Relay one run to two silent hosts, calling `between` once the first was asked. Returns both payloads. */
-	const relayToTwoHosts = async (between: () => void): Promise<string[]> => {
+	const relayToTwoHosts = async (
+		between: () => void,
+		config: Partial<AgentLoopConfig> = {},
+	): Promise<string[]> => {
 		for (const site of ["peer-1", "peer-2"]) {
 			db.run(
 				"INSERT INTO hosts (site_id,host_name,models,work_spool_capable,online_at,modified_at,deleted) VALUES (?,?,?,1,?,?,0)",
@@ -406,7 +523,7 @@ describe("warm state validity (#884)", () => {
 			done = true;
 			between();
 		};
-		await run({ modelId: "m1" });
+		await run({ modelId: "m1", ...config });
 		return (
 			db
 				.query(

@@ -1250,6 +1250,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 			const buildPayload = (): InferenceRequestPayload => ({
 				threadId: this.config.threadId,
+				taskId: this.config.taskId,
 				model: resolution.modelId,
 				segments: segmentFrame(),
 				nowMs: frame.assembled.assemblyNowMs,

@@ -21,6 +21,12 @@ import { type ReadCaller, resolveReadScope } from "./task-ownership";
 
 const NOBODY: ReadonlySet<string> = new Set();
 
+/** Stable cache identity for exactly the scope the file reader uses. */
+export function fileReadScopeKey(db: Database, caller: ReadCaller): string {
+	const scope = resolveReadScope(db, caller);
+	return JSON.stringify(scope === "all" || scope === null ? scope : [...scope].sort());
+}
+
 /** Whether the caller may read a stored file. A caller with no thread reads shared files only. */
 export function callerCanReadFile(
 	db: Database,

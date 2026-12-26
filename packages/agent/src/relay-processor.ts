@@ -3607,6 +3607,7 @@ export class RelayProcessor {
 				fallback_models: payload.fallback_models,
 				resolveFileRef: createFileRefResolver(this.db, {
 					threadId: payload.threadId,
+					taskId: payload.taskId,
 					operatorUserId: hostOperatorUserId(this.appCtx?.config),
 				}),
 				signal: abortController.signal,

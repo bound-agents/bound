@@ -157,7 +157,8 @@ export function hostOperatorUserId(
 }
 
 export interface ReadCaller {
-	threadId?: string | null;
+	/** Required even for shared-only callers: pass null/undefined deliberately, never an empty caller. */
+	threadId: string | null | undefined;
 	taskId?: string | null;
 	operatorUserId?: string | null;
 }

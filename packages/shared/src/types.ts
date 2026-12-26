@@ -1482,6 +1482,7 @@ export interface ContextDebugInfo {
 	 * - `"model-change"` — the resolved model or its vision support changed.
 	 * - `"history-changed"` — a message the cached state already covers was
 	 *   edited, redacted or removed, or an older one arrived late.
+	 * - `"read-scope-change"` — the caller's effective file read scope changed.
 	 * - `"source-redacted"` — a memory or another thread's summary that the
 	 *   cached prompt repeats was redacted.
 	 *
@@ -1498,6 +1499,7 @@ export interface ContextDebugInfo {
 		| "persona-change"
 		| "model-change"
 		| "history-changed"
+		| "read-scope-change"
 		| "source-redacted"
 		| "orphaned-tool-call"
 		| "purge-message"

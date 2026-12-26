@@ -26,6 +26,7 @@ import { MainAgentLoop } from "../agent-loop";
 import { convertDeltaMessages, hasOrphanedToolCall } from "../agent-loop-utils";
 import { annotateMessages, createAnnotationState } from "../annotation/annotate";
 import { type CachedTurnState, computeToolFingerprint } from "../cached-turn-state";
+import { fileReadScopeKey } from "../file-access";
 
 // FTS5 schema setup adds overhead on CI runners; bump default timeout
 setDefaultTimeout(10000);
@@ -230,6 +231,7 @@ describe("warm-cold-path", () => {
 			systemPromptSuffix: undefined,
 			modelId: "claude-opus",
 			vision: false,
+			readScope: fileReadScopeKey(globalDb, { threadId: globalThreadId }),
 		});
 
 		function createMockSandbox() {

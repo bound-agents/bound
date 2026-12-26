@@ -25,6 +25,8 @@ export interface WarmStateKey {
 	modelId: string | undefined;
 	/** Vision support used when image blocks were projected. */
 	vision: boolean | undefined;
+	/** Effective file read scope, canonicalized from resolveReadScope. */
+	readScope: string;
 }
 
 type ColdReason = NonNullable<ContextDebugInfo["cachePathReason"]>;
@@ -37,6 +39,7 @@ const KEY_CHANGE_REASONS: Record<keyof WarmStateKey, ColdReason> = {
 	systemPromptSuffix: "session-prompt-change",
 	modelId: "model-change",
 	vision: "model-change",
+	readScope: "read-scope-change",
 };
 
 /**

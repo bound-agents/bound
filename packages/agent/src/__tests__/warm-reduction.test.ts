@@ -70,7 +70,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 			carried: [],
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		expect(substituted).toBe(1);
 		const blocks = messages[0].content as Array<{ type: string; text?: string }>;
@@ -97,7 +97,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 			carried: [],
 			targetCapabilities: VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		const flat = messages.map((m) => JSON.stringify(m.content));
 		expect(flat[0]).toContain('"type":"base64"');
@@ -126,7 +126,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 			carried: [],
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		expect(JSON.stringify(messages[0].content)).toContain("UERG");
 		expect(JSON.stringify(messages[1].content)).toContain("doc text");
@@ -168,7 +168,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 			carried,
 			targetCapabilities: VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		expect(JSON.stringify(carried)).toBe(snapshot);
 		// The newest delta image fits exactly; the older one no longer fits.
@@ -186,7 +186,7 @@ describe("#484 warm delta receives cold-equivalent capability treatment", () => 
 			carried: [],
 			targetCapabilities: undefined,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		expect(out.messages).toBe(delta);
 		expect(out.substituted).toBe(0);

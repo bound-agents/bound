@@ -44,7 +44,11 @@ type ScopeResolution = { ok: true; scope?: ConversationScope } | { ok: false; er
 /** Which rows the caller may read (#843). A caller with no resolvable thread is refused. */
 function resolveQueryScope(ctx: ToolContext, options: QueryToolOptions): ScopeResolution {
 	if (options.authorization === "operator") return { ok: true };
-	const scope = resolveReadScope(ctx.db, ctx);
+	const scope = resolveReadScope(ctx.db, {
+		threadId: ctx.threadId,
+		taskId: ctx.taskId,
+		operatorUserId: ctx.operatorUserId,
+	});
 	if (!scope) {
 		return {
 			ok: false,

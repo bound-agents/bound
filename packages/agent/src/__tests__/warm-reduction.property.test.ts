@@ -54,7 +54,7 @@ test("warm deltas respect the bytes already spent by carried images across compl
 					carried,
 					targetCapabilities: { vision: true } as BackendCapabilities,
 					db,
-					caller: {},
+					caller: { threadId: null },
 				});
 				expect(result.messages[0]).toBe(delta[0]);
 				expect(result.messages.slice(1).map((m) => m.content[0])).toEqual(

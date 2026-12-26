@@ -53,7 +53,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 						msg,
 						targetCapabilities: NO_VISION,
 						db,
-						caller: {},
+						caller: { threadId: null },
 					});
 					db.close();
 					return out === msg; // strict identity — passthrough returns the same object
@@ -74,7 +74,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		expect(out).toBe(msg);
 		db.close();
@@ -106,7 +106,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 						msg,
 						targetCapabilities: NO_VISION,
 						db,
-						caller: {},
+						caller: { threadId: null },
 					});
 					db.close();
 					if (!Array.isArray(out.content)) return false;
@@ -135,7 +135,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		const outBlock = (out.content as Array<{ type: string }>)[0];
 		expect(outBlock).toBe(block);
@@ -158,7 +158,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		const outBlock = (out.content as Array<{ type: string; text?: string }>)[0];
 		expect(outBlock.type).toBe("text");
@@ -180,7 +180,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		const outBlock = (out.content as Array<{ type: string; text?: string }>)[0];
 		expect(outBlock.type).toBe("text");
@@ -199,10 +199,20 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			content: blocks as unknown as LLMMessage["content"],
 		};
 		const a = JSON.stringify(
-			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db, caller: {} }),
+			substituteUnsupportedBlocks({
+				msg,
+				targetCapabilities: NO_VISION,
+				db,
+				caller: { threadId: null },
+			}),
 		);
 		const b = JSON.stringify(
-			substituteUnsupportedBlocks({ msg, targetCapabilities: NO_VISION, db, caller: {} }),
+			substituteUnsupportedBlocks({
+				msg,
+				targetCapabilities: NO_VISION,
+				db,
+				caller: { threadId: null },
+			}),
 		);
 		expect(a).toBe(b);
 		db.close();
@@ -219,7 +229,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: NO_VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		const outBlock = (out.content as Array<{ type: string }>)[0];
 		expect(outBlock).toBe(block);
@@ -241,7 +251,7 @@ describe("substituteUnsupportedBlocks — property tests", () => {
 			msg,
 			targetCapabilities: VISION,
 			db,
-			caller: {},
+			caller: { threadId: null },
 		});
 		// With vision support and base64 source, the block should pass
 		// through without alteration.

@@ -48,6 +48,7 @@ import {
 	rebuildWarmSections,
 	type VaryingTailInput,
 } from "./context-assembly";
+import { fileReadScopeKey } from "./file-access";
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { getMessageSourceId } from "./source-locator";
 import { arePromptSourcesCurrent, sharedStableSubsectionCache } from "./stable-prefix";
@@ -415,6 +416,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 			systemPromptSuffix: systemPromptSuffix || undefined,
 			modelId: resolvedModelForDebug,
 			vision: resolvedCaps?.vision,
+			readScope: fileReadScopeKey(this.ctx.db, {
+				threadId: this.config.threadId,
+				taskId: this.config.taskId,
+				operatorUserId: hostOperatorUserId(this.ctx.config),
+			}),
 		};
 		const staleReason = this.config.noHistory
 			? "no-history"

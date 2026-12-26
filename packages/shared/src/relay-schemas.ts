@@ -352,6 +352,8 @@ export const inferenceRequestPartPayloadSchema = z.object({
 
 export const inferenceRequestPayloadSchema = z.object({
 	threadId: z.string().min(1).max(256).optional(),
+	/** Task identity used with the thread to resolve file read scope (#912). */
+	taskId: z.string().min(1).max(256).optional(),
 	model: z.string().min(1),
 	// Exact executor route selected for this attempt, not a provider model override.
 	// Absent for legacy peers and advertisements that have no route identity.

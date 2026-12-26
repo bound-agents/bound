@@ -202,6 +202,7 @@ describe("TurnStateStore isolation from caller mutation", () => {
 				systemPromptSuffix: undefined,
 				modelId: "m",
 				vision: false,
+				readScope: "null",
 			},
 		});
 
