@@ -19,8 +19,9 @@ import {
 	insertMessage,
 	insertRow,
 	recordTurn,
+	updateRow,
 } from "@bound/core";
-import type { ChangeLogEntry, Task } from "@bound/shared";
+import { BOUND_NAMESPACE, type ChangeLogEntry, deterministicUUID, type Task } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { applyLWWReducer } from "@bound/sync";
 import { runInit } from "../commands/init.js";
@@ -356,14 +357,19 @@ describe("a recovered task waits for this host to catch up", () => {
 		at?: (s: number) => void,
 	) {
 		let runs = 0;
-		const { scheduler, internals } = host.schedule(async (config) => {
-			runs++;
-			config.eventWakeup?.fold(100_000);
-			return OK;
-		}, hold);
+		let monotonicMs = 0;
+		const { scheduler, internals } = host.schedule(
+			async (config) => {
+				runs++;
+				config.eventWakeup?.fold(100_000);
+				return OK;
+			},
+			{ ...hold, monotonicNow: () => monotonicMs },
+		);
 		const start = Date.now();
 		const seen: number[] = [];
 		for (let s = 0; s <= seconds; s += 30) {
+			monotonicMs = s * 1000;
 			setSystemTime(new Date(start + s * 1000));
 			at?.(s);
 			internals.tick();
@@ -446,7 +452,6 @@ describe("a recovered task waits for this host to catch up", () => {
 			const taskId = seedTask(host.ctx, "event", {
 				error: interrupted ? "interrupted by a host restart" : null,
 			});
-			addIntake(host.ctx, taskId);
 			let caughtUp = false;
 			let runs = 0;
 			const { scheduler, internals } = host.schedule(
@@ -457,6 +462,7 @@ describe("a recovered task waits for this host to catch up", () => {
 				},
 				{ startupHold: { caughtUp: () => caughtUp, maxWaitMs: 2 * MINUTE } },
 			);
+			addIntake(host.ctx, taskId);
 			scheduler.onEvent(EVENT, {});
 			internals.tick();
 			await settle(scheduler);
@@ -467,6 +473,322 @@ describe("a recovered task waits for this host to catch up", () => {
 			expect(runs).toBe(1);
 		});
 	}
+
+	for (const step of [-3_600_000, 3_600_000]) {
+		it(`bounds the wait using elapsed time despite a ${step}ms wall-clock step (#948)`, async () => {
+			const host = await boot(await makeConfigDir());
+			seedTask(host.ctx, "deferred");
+			let monotonicMs = 10_000;
+			const { internals } = host.schedule(async () => OK, {
+				startupHold: { caughtUp: () => false, maxWaitMs: MINUTE },
+				monotonicNow: () => monotonicMs,
+			});
+			const held = () => (internals as unknown as { isStartupHeld(): boolean }).isStartupHeld();
+			setSystemTime(new Date(Date.now() + step));
+			monotonicMs += MINUTE - 1;
+			expect(held()).toBe(true);
+			monotonicMs++;
+			expect(held()).toBe(false);
+			setSystemTime(new Date(Date.now() - 2 * step));
+			expect(held()).toBe(false);
+		});
+	}
+
+	for (const caughtUp of [false, true]) {
+		it(`delivers pre-restart event claims once without a burst when the wait ends, caughtUp=${caughtUp} (#948)`, async () => {
+			const configDir = await makeConfigDir();
+			const first = await boot(configDir);
+			const ids = Array.from({ length: 4 }, () => {
+				const id = seedTask(first.ctx, "event", {
+					status: "claimed",
+					claimed_by: first.ctx.siteId,
+					claimed_at: new Date().toISOString(),
+					lease_id: randomUUID(),
+				});
+				addIntake(first.ctx, id);
+				return id;
+			});
+			first.crash();
+			setSystemTime(new Date(Date.now() + 1000));
+			const host = await boot(configDir);
+			let monotonicMs = 0;
+			let synced = false;
+			const delivered: string[] = [];
+			const { scheduler, internals } = host.schedule(
+				async (config) => {
+					delivered.push(config.threadId);
+					config.eventWakeup?.fold(100_000);
+					return OK;
+				},
+				{
+					startupHold: { caughtUp: () => synced, maxWaitMs: 5 * MINUTE },
+					monotonicNow: () => monotonicMs,
+				},
+			);
+			scheduler.onEvent(EVENT, {});
+			internals.tick();
+			await settle(scheduler);
+			expect(delivered).toHaveLength(0);
+			// Past lease expiry: eviction must not erase these deliveries.
+			setSystemTime(new Date(Date.now() + 6 * MINUTE));
+			monotonicMs = caughtUp ? MINUTE : 5 * MINUTE;
+			synced = caughtUp;
+			scheduler.onEvent(EVENT, {});
+			for (let tick = 1; tick <= 6; tick++) {
+				internals.tick();
+				await settle(scheduler);
+				expect(delivered).toHaveLength(Math.min(tick, ids.length));
+			}
+			expect(new Set(delivered).size).toBe(ids.length);
+			for (const id of ids) expect(readTask(host.ctx, id).run_count).toBe(1);
+		});
+	}
+
+	// Deliveries live only on the host that accepted them, so these cases replay
+	// real change logs between two hosts (#948).
+	function sync(from: Host, to: Host): void {
+		const rows = from.ctx.db
+			.query(
+				"SELECT * FROM change_log WHERE table_name IN ('hosts', 'threads', 'tasks') ORDER BY hlc",
+			)
+			.all() as ChangeLogEntry[];
+		for (const row of rows) applyLWWReducer(to.ctx.db, row);
+	}
+
+	const advance = (ms: number) => setSystemTime(new Date(Date.now() + ms));
+
+	/** A scheduler that counts runs and the deliveries they fold. */
+	function track(host: Host, options: ConstructorParameters<typeof Scheduler>[2] = {}) {
+		const seen = { runs: 0, delivered: 0 };
+		const { scheduler, internals } = host.schedule(async (config) => {
+			seen.runs++;
+			seen.delivered += config.eventWakeup?.fold(100_000).folded ?? 0;
+			return OK;
+		}, options);
+		const tick = async () => {
+			internals.tick();
+			await settle(scheduler);
+		};
+		return { seen, scheduler, tick };
+	}
+
+	const claimBy = (siteId: string): Partial<Task> => ({
+		status: "claimed",
+		claimed_by: siteId,
+		claimed_at: new Date().toISOString(),
+	});
+
+	for (const status of ["claimed", "running"] as const) {
+		for (const run_count of [0, 1]) {
+			it(`delivers on the host holding the delivery when a peer would win, ${status}, run_count=${run_count} (#948)`, async () => {
+				const peer = await boot(await makeConfigDir());
+				const configDir = await makeConfigDir();
+				const first = await boot(configDir);
+				const siteId = first.ctx.siteId;
+				const bootAt = Date.now() + 1000;
+				// An id for which the peer wins a retry scheduled 60s after boot.
+				const score = (id: string, site: string) =>
+					deterministicUUID(
+						BOUND_NAMESPACE,
+						`firing:${id}:${new Date(bootAt + MINUTE).toISOString()}:${site}`,
+					);
+				let id = randomUUID();
+				while (score(id, peer.ctx.siteId) <= score(id, siteId)) id = randomUUID();
+				seedTask(first.ctx, "event", { id, run_count, ...claimBy(siteId), status });
+				addIntake(first.ctx, id);
+				first.crash();
+
+				setSystemTime(new Date(bootAt));
+				const host = await boot(configDir);
+				let caughtUp = false;
+				const here = track(host, {
+					startupHold: { caughtUp: () => caughtUp, maxWaitMs: 5 * MINUTE },
+				});
+				const there = track(peer);
+				sync(host, peer);
+				sync(peer, host);
+				for (let s = 0; s <= 180; s += 30) {
+					caughtUp = s >= 60;
+					await there.tick();
+					sync(peer, host);
+					advance(1000);
+					await here.tick();
+					sync(host, peer);
+					advance(29_000);
+				}
+				expect({ here: here.seen, there: there.seen }).toEqual({
+					here: { runs: 1, delivered: 1 },
+					there: { runs: 0, delivered: 0 },
+				});
+				expect(readTask(host.ctx, id)).toMatchObject({
+					status: "pending",
+					run_count: run_count + 1,
+				});
+			});
+		}
+	}
+
+	for (const status of ["claimed", "running"] as const) {
+		for (const restarts of [0, 1]) {
+			it(`delivers once when a peer's eviction of a ${status} task arrives in catch-up, extra restarts=${restarts} (#948)`, async () => {
+				const peer = await boot(await makeConfigDir());
+				const configDir = await makeConfigDir();
+				const first = await boot(configDir);
+				const id = seedTask(first.ctx, "event", {
+					...claimBy(first.ctx.siteId),
+					status,
+					heartbeat_at: new Date().toISOString(),
+				});
+				addIntake(first.ctx, id);
+				sync(first, peer);
+				first.crash();
+
+				advance(25 * MINUTE);
+				const there = track(peer);
+				await there.tick();
+				expect(readTask(peer.ctx, id)).toMatchObject({ status: "pending", next_run_at: null });
+
+				let host = await boot(configDir);
+				let caughtUp = false;
+				const hold = { startupHold: { caughtUp: () => caughtUp, maxWaitMs: 5 * MINUTE } };
+				let here = track(host, hold);
+				await here.tick();
+				sync(peer, host);
+				await here.tick();
+				expect(here.seen.runs).toBe(0);
+				for (let i = 0; i < restarts; i++) {
+					host.crash();
+					advance(1000);
+					host = await boot(configDir);
+					here = track(host, hold);
+					await here.tick();
+					expect(here.seen.runs).toBe(0);
+				}
+				caughtUp = true;
+				for (let i = 0; i < 4; i++) {
+					advance(30_000);
+					await here.tick();
+					sync(host, peer);
+					await there.tick();
+					sync(peer, host);
+				}
+				expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+				expect(there.seen.runs).toBe(0);
+			});
+		}
+	}
+
+	it("waits for a live peer's claim, then delivers what only this host holds (#948)", async () => {
+		const configDir = await makeConfigDir();
+		const first = await boot(configDir);
+		const id = seedTask(first.ctx, "event", claimBy(first.ctx.siteId));
+		addIntake(first.ctx, id);
+		first.crash();
+		advance(1000);
+		const host = await boot(configDir);
+		const here = track(host);
+		updateRow(host.ctx.db, "tasks", id, { ...claimBy("peer") }, "peer");
+		await here.tick();
+		await here.tick();
+		expect(here.seen.runs).toBe(0);
+		expect(readTask(host.ctx, id).claimed_by).toBe("peer");
+		updateRow(
+			host.ctx.db,
+			"tasks",
+			id,
+			{ status: "pending", claimed_by: null, claimed_at: null, run_count: 1 },
+			"peer",
+		);
+		await here.tick();
+		await here.tick();
+		expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+	});
+
+	for (const ending of [{ status: "cancelled" as const }, { deleted: 1 }]) {
+		it(`does not revive a task a peer ended during the wait, ${JSON.stringify(ending)} (#948)`, async () => {
+			const configDir = await makeConfigDir();
+			const first = await boot(configDir);
+			const id = seedTask(first.ctx, "event", claimBy(first.ctx.siteId));
+			addIntake(first.ctx, id);
+			first.crash();
+			const host = await boot(configDir);
+			let caughtUp = false;
+			const here = track(host, {
+				startupHold: { caughtUp: () => caughtUp, maxWaitMs: 5 * MINUTE },
+			});
+			await here.tick();
+			updateRow(host.ctx.db, "tasks", id, { claimed_by: null, ...ending }, "peer");
+			caughtUp = true;
+			await here.tick();
+			await here.tick();
+			expect(here.seen.runs).toBe(0);
+			expect(readTask(host.ctx, id)).toMatchObject(ending);
+		});
+	}
+
+	it("runs a claimed event on the first tick of a host with no peers (#948)", async () => {
+		const configDir = await makeConfigDir();
+		const first = await boot(configDir);
+		const id = seedTask(first.ctx, "event", claimBy(first.ctx.siteId));
+		addIntake(first.ctx, id);
+		first.crash();
+		advance(10 * MINUTE);
+		const here = track(await boot(configDir));
+		await here.tick();
+		expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+	});
+
+	it("runs a new event without waiting out an earlier retry's backoff (#948)", async () => {
+		const host = await boot(await makeConfigDir());
+		const here = track(host);
+		await here.tick();
+		const id = seedTask(host.ctx, "event", {
+			consecutive_failures: 1,
+			error: "model unavailable",
+			next_run_at: new Date(Date.now() + MINUTE).toISOString(),
+		});
+		addIntake(host.ctx, id);
+		here.scheduler.onEvent(EVENT, {});
+		await here.tick();
+		expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+	});
+
+	it("leaves a listener at its failure limit until a new event arrives (#948)", async () => {
+		const host = await boot(await makeConfigDir());
+		const id = seedTask(host.ctx, "event", { consecutive_failures: 5, error: "model unavailable" });
+		addIntake(host.ctx, id);
+		const here = track(host);
+		await here.tick();
+		expect(here.seen.runs).toBe(0);
+		here.scheduler.onEvent(EVENT, {});
+		await here.tick();
+		expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+	});
+	it("delivers past a waiting task that is over the daily budget (#948)", async () => {
+		const host = await boot(await makeConfigDir());
+		(host.ctx.config.modelBackends as { daily_budget_usd?: number }).daily_budget_usd = 0;
+		const autonomous = seedTask(host.ctx, "event");
+		addIntake(host.ctx, autonomous);
+		advance(1000);
+		const interactive = seedTask(host.ctx, "event", { created_by: "user" });
+		addIntake(host.ctx, interactive);
+		const here = track(host);
+		await here.tick();
+		await here.tick();
+		expect(readTask(host.ctx, interactive).run_count).toBe(1);
+		expect(readTask(host.ctx, autonomous)).toMatchObject({ status: "pending", run_count: 0 });
+	});
+
+	it("runs a new event during the wait after the wall clock steps back (#948)", async () => {
+		const host = await boot(await makeConfigDir());
+		const here = track(host, { startupHold: { caughtUp: () => false, maxWaitMs: 5 * MINUTE } });
+		advance(-60 * MINUTE);
+		const id = seedTask(host.ctx, "event");
+		addIntake(host.ctx, id);
+		here.scheduler.onEvent(EVENT, {});
+		await here.tick();
+		expect(here.seen).toEqual({ runs: 1, delivered: 1 });
+	});
 
 	it("holds only hosts that have peers", () => {
 		let done = false;

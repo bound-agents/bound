@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import {
-	countPendingIntakeDurableWork,
 	discardUnfinishedTaskFires,
 	findFinishedTaskRunAt,
 	findMessageById,
@@ -51,16 +50,7 @@ function nextRecurringRun(task: Task, logger: Logger): string | null {
 	);
 }
 
-function finishedRunUpdates(
-	db: Database,
-	task: Task,
-	finishedAt: string,
-	logger: Logger,
-): Partial<Task> {
-	const hasIntake =
-		task.type === "event" &&
-		task.thread_id !== null &&
-		countPendingIntakeDurableWork(db, task.thread_id) > 0;
+function finishedRunUpdates(task: Task, finishedAt: string, logger: Logger): Partial<Task> {
 	return {
 		status: task.type === "deferred" ? "completed" : "pending",
 		result: "completed before a host restart; outcome recorded by restart recovery",
@@ -68,7 +58,7 @@ function finishedRunUpdates(
 		run_count: (task.run_count ?? 0) + 1,
 		last_run_at: finishedAt,
 		consecutive_failures: 0,
-		next_run_at: hasIntake ? new Date().toISOString() : nextRecurringRun(task, logger),
+		next_run_at: nextRecurringRun(task, logger),
 	};
 }
 
@@ -97,9 +87,7 @@ function interruptedRunUpdates(
 		if (retry && task.thread_id && startedAt) {
 			reopenConsumedIntakeDurableWork(db, siteId, task.thread_id, startedAt);
 		}
-		const hasIntake =
-			retry && task.thread_id && countPendingIntakeDurableWork(db, task.thread_id) > 0;
-		return { ...updates, next_run_at: hasIntake ? retryAt : null };
+		return { ...updates, next_run_at: null };
 	}
 	return { ...updates, next_run_at: nextRecurringRun(task, logger) };
 }
@@ -113,6 +101,10 @@ function interruptedRunUpdates(
  * `pending` at that instant therefore never runs it again: the consumed row
  * blocks the enqueue, and once that is pruned the existing wakeup closes the
  * task as already dispatched. An interrupted run gets a new instant instead.
+ *
+ * Event tasks get no instant. One would let the rendezvous pick a peer, which
+ * lacks this host's deliveries; the scheduler delivers those itself once its
+ * startup hold ends (#948).
  */
 export function recoverInterruptedTasks(db: Database, siteId: string, logger: Logger): number {
 	// The scheduler enqueues these again from the live task rows.
@@ -121,8 +113,6 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 
 	const candidates: Array<{ task: Task; startedAt: string | null }> = [];
 	for (const task of listTasksHeldBySite(db, siteId)) {
-		// An unscheduled event claim is still runnable: the scheduler picks it up.
-		if (task.status === "claimed" && task.next_run_at === null) continue;
 		candidates.push({ task, startedAt: task.claimed_at });
 	}
 	// Tasks an earlier build returned to `pending` at an instant already spent here.
@@ -145,7 +135,10 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 				if (task.status === "claimed") {
 					next = {
 						status: "pending",
-						next_run_at: new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString(),
+						next_run_at:
+							task.type === "event"
+								? null
+								: new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString(),
 					};
 				} else {
 					const finishedAt =
@@ -158,7 +151,7 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 								})
 							: null;
 					next = finishedAt
-						? finishedRunUpdates(db, task, finishedAt, logger)
+						? finishedRunUpdates(task, finishedAt, logger)
 						: interruptedRunUpdates(db, siteId, task, startedAt, logger);
 				}
 				updateRow(

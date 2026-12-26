@@ -18,6 +18,7 @@ import {
 	insertDurableWork,
 	insertMessageRow,
 	insertRow,
+	listEventTaskIdsWithPendingIntake,
 	listEventTasksByTrigger,
 	releaseDurableWorkClaim,
 	reopenExpiredDurableWork,
@@ -978,6 +979,8 @@ interface SchedulerConfig {
 	 * `maxWaitMs` has passed (#942). Absent on a host with no peers.
 	 */
 	startupHold?: { caughtUp: () => boolean; maxWaitMs: number };
+	/** Elapsed-time clock for the startup bound; defaults to performance.now. */
+	monotonicNow?: () => number;
 	/** Override base poll interval for getEffectivePollInterval (default 5000ms). Useful for tests. */
 	basePollIntervalMs?: number;
 }
@@ -999,10 +1002,18 @@ export class Scheduler {
 	private runningTasks = new Map<string, { leaseId: string; startedAt: Date }>();
 	private intakePaused = false;
 	private heartbeatValidationActive = false;
-	private readonly createdAt = Date.now();
+	private readonly startupWaitStartedAt: number;
 	private startupHoldOpen = false;
 	/** Events for interrupted tasks that arrived during the startup hold. */
 	private heldEvents = new Set<string>();
+	/** Event tasks this process claimed during the startup hold; only these run in it. */
+	private claimedDuringHold = new Set<string>();
+	/**
+	 * Event tasks whose deliveries were waiting here at startup or when the hold
+	 * ended, mapped to whether a declined claim was logged (#948).
+	 */
+	private startupDeliveries = new Map<string, boolean>();
+	private startupDeliveriesListed = false;
 	private operatorUserId: string;
 
 	constructor(
@@ -1013,6 +1024,8 @@ export class Scheduler {
 			exec?: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 		},
 	) {
+		this.startupWaitStartedAt = (config.monotonicNow ?? (() => performance.now()))();
+		if (config.startupHold) this.listStartupDeliveries();
 		// Resolve operator user ID so scheduler threads are visible in the operator's cross-thread digest.
 		// allowlist is a required config — startup fails without it, so default_web_user is always present.
 		this.operatorUserId = deterministicUUID(BOUND_NAMESPACE, ctx.config.allowlist.default_web_user);
@@ -1178,14 +1191,22 @@ export class Scheduler {
 			// #942: a peer may have taken a due task over while this host was down.
 			// Only events claimed by this process run until that can be known.
 			if (this.isStartupHeld()) {
-				this.phase3Run(new Date(this.createdAt).toISOString());
+				this.phase3Run([...this.claimedDuringHold]);
 				return;
+			}
+			this.claimedDuringHold.clear();
+			if (!this.startupDeliveriesListed) {
+				this.listStartupDeliveries();
+				this.startupDeliveriesListed = true;
 			}
 			for (const eventType of this.heldEvents) this.onEvent(eventType, {});
 			this.heldEvents.clear();
 
 			// Phase 0: Eviction
 			this.phase0Eviction();
+
+			// Before phase 1, so a due retry is delivered here and not put to the rendezvous.
+			this.claimStartupDelivery();
 
 			// Phase 1: Schedule
 			this.phase1Schedule();
@@ -1714,19 +1735,79 @@ export class Scheduler {
 		const hold = this.config.startupHold;
 		if (!hold || this.startupHoldOpen) return false;
 		const caughtUp = hold.caughtUp();
-		if (!caughtUp && Date.now() - this.createdAt < hold.maxWaitMs) return true;
+		const now = (this.config.monotonicNow ?? (() => performance.now()))();
+		if (!caughtUp && now - this.startupWaitStartedAt < hold.maxWaitMs) return true;
 		this.startupHoldOpen = true;
 		this.ctx.logger.info("[scheduler] Startup hold ended", { caughtUp });
 		return false;
 	}
 
-	private phase3Run(claimedSince = ""): void {
+	private listStartupDeliveries(): void {
+		for (const id of listEventTaskIdsWithPendingIntake(this.ctx.db)) {
+			if (!this.startupDeliveries.has(id)) this.startupDeliveries.set(id, false);
+		}
+	}
+
+	/**
+	 * Claim one event task whose deliveries were waiting on this host when the
+	 * startup hold ended (#948). Intake rows never sync, so the rendezvous could
+	 * name a peer with nothing to deliver, and a peer's eviction can leave the task
+	 * with no scheduled run. The same tick's phase 3 starts the claimed task.
+	 */
+	private claimStartupDelivery(): void {
+		const { db, siteId } = this.ctx;
+		for (const [id, declineLogged] of this.startupDeliveries) {
+			const task = findTaskById(db, id);
+			// Another run is in progress, here or on a peer. Look again once it ends.
+			if (task && !task.deleted && (task.status === "claimed" || task.status === "running")) {
+				continue;
+			}
+			if (
+				!task?.thread_id ||
+				task.deleted ||
+				task.status !== "pending" ||
+				// At the limit a listener waits for a new event, not another retry.
+				(task.consecutive_failures ?? 0) >= MAX_EVENT_TASK_FAILURE_BACKOFFS ||
+				countPendingIntakeDurableWork(db, task.thread_id) === 0
+			) {
+				this.startupDeliveries.delete(id);
+				continue;
+			}
+			if (task.next_run_at !== null && Date.parse(task.next_run_at) > Date.now()) continue;
+			// Phase 3 would release it again, and it would hold up the tasks behind it.
+			if (this.shouldSkipDueToBudget(task)) continue;
+			if (!this.canClaimEventTask(task, !declineLogged)) {
+				this.startupDeliveries.set(id, true);
+				continue;
+			}
+			// Without the scheduled instant, the wakeup cannot collide with one a peer
+			// wrote for the same firing.
+			const claimed = updateRowIf(
+				db,
+				"tasks",
+				id,
+				{ status: "pending", deleted: 0 },
+				{
+					status: "claimed",
+					claimed_by: siteId,
+					claimed_at: new Date().toISOString(),
+					next_run_at: null,
+				},
+				siteId,
+			);
+			if (claimed) return;
+		}
+	}
+
+	/** Run tasks this host has claimed; `only` limits the pass to those ids. */
+	private phase3Run(only?: string[]): void {
 		const claimedTasks = this.ctx.db
 			.query(
-				`SELECT * FROM tasks WHERE status = 'claimed' AND claimed_by = ? AND COALESCE(claimed_at, '') >= ?
+				`SELECT * FROM tasks WHERE status = 'claimed' AND claimed_by = ?1
+			 AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
 			 ORDER BY created_at ASC LIMIT 10`,
 			)
-			.all(this.ctx.siteId, claimedSince) as Task[];
+			.all(this.ctx.siteId, only ? JSON.stringify(only) : null) as Task[];
 
 		for (const task of claimedTasks) {
 			// Check daily budget for autonomous tasks (R-U35)
@@ -2748,6 +2829,51 @@ export class Scheduler {
 		});
 	}
 
+	/**
+	 * Whether this host may claim `task` for an event. Pending intake exists only
+	 * here, so a scheduled retry instant must not hand it to a rendezvous peer.
+	 */
+	private canClaimEventTask(task: Task, logDecline = true): boolean {
+		const holdsIntake =
+			task.thread_id !== null && countPendingIntakeDurableWork(this.ctx.db, task.thread_id) > 0;
+		const candidate = holdsIntake ? { ...task, next_run_at: null } : task;
+		if (!shouldDispatchHere(this.ctx.db, candidate, this.ctx.hostName, this.ctx.siteId)) {
+			return false;
+		}
+		// Capability-gated claim (chain BEGINNING fix): never claim an
+		// inference-bearing task this host cannot resolve a model for. The
+		// injected validator closes over the LOCAL ModelRouter, so this is a
+		// per-host self-check — a backend-less hub whose empty model_hint
+		// resolves to an unservable default declines the claim and leaves the
+		// task pending for a capable host (or the durable-intake drain) rather
+		// than claiming it and burning the failure budget. Validate the
+		// EFFECTIVE model: an empty/"default" hint resolves to the host's
+		// default inside the validator, so it is checked here too (unlike the
+		// run-time validator at phase3Run, which short-circuits on a falsy
+		// hint and so never caught this case). Event firings have no HRW
+		// rendezvous, so a self-decline cannot deadlock a sole capable host.
+		if (!this.config.modelValidator) return true;
+		// A task that opted into fallback claims when any candidate in its
+		// model's fallback chain resolves here; the run re-derives the choice.
+		const { validation } = validateTaskModelWithFallback(
+			this.ctx.db,
+			task,
+			this.config.modelValidator,
+		);
+		if (!validation.ok && logDecline) {
+			this.ctx.logger.info(
+				"[scheduler] Declining event-task claim: model unresolvable on this host",
+				{
+					taskId: task.id,
+					triggerSpec: task.trigger_spec,
+					modelHint: task.model_hint ?? "",
+					error: validation.error,
+				},
+			);
+		}
+		return validation.ok;
+	}
+
 	// Event handler to be called when an event is emitted
 	onEvent(eventType: string, _payload: unknown): void {
 		// Draining for a restart (#530): leave event tasks pending for the next process.
@@ -2766,46 +2892,22 @@ export class Scheduler {
 
 			for (const task of eventTasks) {
 				// Claiming now would beat a peer's takeover that has not synced yet (#942).
-				if (findInterruption(task.error) && this.isStartupHeld()) {
+				const waiting = this.startupDeliveries.has(task.id);
+				if ((waiting || findInterruption(task.error)) && this.isStartupHeld()) {
 					this.heldEvents.add(eventType);
 					continue;
 				}
-				if (!shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {
+				// The next ticks deliver these one at a time, along with this event.
+				if (
+					waiting &&
+					task.next_run_at === null &&
+					task.thread_id !== null &&
+					countPendingIntakeDurableWork(this.ctx.db, task.thread_id) > 0 &&
+					(task.consecutive_failures ?? 0) < MAX_EVENT_TASK_FAILURE_BACKOFFS
+				) {
 					continue;
 				}
-				// Capability-gated claim (chain BEGINNING fix): never claim an
-				// inference-bearing task this host cannot resolve a model for. The
-				// injected validator closes over the LOCAL ModelRouter, so this is a
-				// per-host self-check — a backend-less hub whose empty model_hint
-				// resolves to an unservable default declines the claim and leaves the
-				// task pending for a capable host (or the durable-intake drain) rather
-				// than claiming it and burning the failure budget. Validate the
-				// EFFECTIVE model: an empty/"default" hint resolves to the host's
-				// default inside the validator, so it is checked here too (unlike the
-				// run-time validator at phase3Run, which short-circuits on a falsy
-				// hint and so never caught this case). Event firings have no HRW
-				// rendezvous, so a self-decline cannot deadlock a sole capable host.
-				if (this.config.modelValidator) {
-					// A task that opted into fallback claims when any candidate in its
-					// model's fallback chain resolves here; the run re-derives the choice.
-					const { validation } = validateTaskModelWithFallback(
-						this.ctx.db,
-						task,
-						this.config.modelValidator,
-					);
-					if (!validation.ok) {
-						this.ctx.logger.info(
-							"[scheduler] Declining event-task claim: model unresolvable on this host",
-							{
-								taskId: task.id,
-								triggerSpec: task.trigger_spec,
-								modelHint: task.model_hint ?? "",
-								error: validation.error,
-							},
-						);
-						continue;
-					}
-				}
+				if (!this.canClaimEventTask(task)) continue;
 				{
 					const claimedAt = new Date().toISOString();
 					// CAS: only claim if still pending (prevents duplicate event execution)
@@ -2827,7 +2929,7 @@ export class Scheduler {
 						return null;
 					});
 
-					txFn(); // hlc return value not used here
+					if (txFn() && this.isStartupHeld()) this.claimedDuringHold.add(task.id);
 				}
 			}
 		} finally {

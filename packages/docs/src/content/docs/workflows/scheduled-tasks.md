@@ -94,7 +94,7 @@ Specify runtime behavior in plain language when scheduling or updating a task:
 
 If a restart or crash interrupts a run, Bound runs the task again and tells the agent that the earlier run may already have acted. A retry can still repeat an action, so ask for a check first when repeating it would cause harm.
 
-In a cluster, a restarted host waits to catch up with its peers before it starts due tasks, so it does not repeat one that another host took over. If it cannot reach its hub, it starts them after five minutes.
+In a cluster, a restarted host waits to catch up with its peers before it starts due tasks, so it does not repeat one that another host took over. A spoke waits up to five minutes for its hub; the hub waits 60 seconds for its spokes. A host with no peers starts due tasks without this wait.
 
 ## Preserve user ownership across scheduled runs
 

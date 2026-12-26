@@ -49,6 +49,7 @@ export * from "./model-routing";
 export * from "./queries/attached-session-hosts";
 export * from "./queries/connector-bindings-with-task";
 export * from "./queries/cross-thread-summaries";
+export * from "./queries/event-tasks-with-pending-intake";
 export * from "./queries/file-modification-notices";
 export * from "./queries/find-dark-connector-handles";
 export * from "./queries/find-system-producer-binding";
