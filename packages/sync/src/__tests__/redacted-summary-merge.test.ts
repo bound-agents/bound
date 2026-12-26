@@ -475,6 +475,16 @@ it("converges over a live connection and backfill with two spokes", async () => 
 		},
 	});
 	const [first, second] = cluster.spokes;
+	const backfillState = first.wsTransport as unknown as {
+		lastBackfillAt: number;
+		backfillRunning: boolean;
+	};
+	await waitFor({
+		description: "the backfill on connect to finish",
+		observe: () => backfillState,
+		isReady: (state) => state.lastBackfillAt > 0 && !state.backfillRunning,
+		timeoutMs: 10_000,
+	});
 	const nodes = [cluster.hub, first, second];
 	for (const node of nodes) {
 		nameSite(node.db, node.siteId);
@@ -485,7 +495,9 @@ it("converges over a live connection and backfill with two spokes", async () => 
 	// Without log entries, only backfill can find the difference.
 	for (const node of nodes) node.db.run("DELETE FROM change_log");
 	setChangelogEventBus(cluster.hub.eventBus);
-	await first.wsTransport.runBackfill();
+	// The backfill on connect started the cooldown, which would skip this one.
+	backfillState.lastBackfillAt = 0;
+	expect((await first.wsTransport.runBackfill()).skipped).toBeUndefined();
 	await waitFor({
 		description: "every host to hold the cleared row",
 		observe: () => nodes.map((node) => thread(node.db)),

@@ -443,6 +443,16 @@ it("converges over a live connection and backfill with two spokes", async () => 
 		},
 	});
 	const [first, second] = cluster.spokes;
+	const backfillState = first.wsTransport as unknown as {
+		lastBackfillAt: number;
+		backfillRunning: boolean;
+	};
+	await waitFor({
+		description: "the backfill on connect to finish",
+		observe: () => backfillState,
+		isReady: (state) => state.lastBackfillAt > 0 && !state.backfillRunning,
+		timeoutMs: 10_000,
+	});
 	const nodes = [cluster.hub, first, second];
 	for (const node of nodes) nameSite(node.db, node.siteId);
 	setChangelogEventBus(cluster.hub.eventBus);
@@ -458,7 +468,9 @@ it("converges over a live connection and backfill with two spokes", async () => 
 	insert(cluster.hub.db, { ...row, ...other, modified_at: at(2) });
 	insert(first.db, { ...row, ...redaction, modified_at: at(1) });
 	insert(second.db, row);
-	await first.wsTransport.runBackfill();
+	// The backfill on connect started the cooldown, which would skip this one.
+	backfillState.lastBackfillAt = 0;
+	expect((await first.wsTransport.runBackfill()).skipped).toBeUndefined();
 	await waitFor({
 		description: "every host to hold the merged row",
 		observe: () => nodes.map((node) => read(node.db, "messages")),
