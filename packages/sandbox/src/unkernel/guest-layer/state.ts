@@ -309,7 +309,7 @@ export interface PublishPlan {
 	manifest: LayerManifest | null;
 	manifestHash: string | null;
 	generation: number;
-	/** Paths both sides changed differently (newer won, remote on a tie). */
+	/** Content conflicts, restored directory ancestors, and dropped descendants (see mergeManifests). */
 	conflicts: string[];
 	/** The row moved on since `base` and the result is a merge. */
 	merged: boolean;

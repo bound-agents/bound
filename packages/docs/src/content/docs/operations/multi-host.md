@@ -127,7 +127,7 @@ connection before proceeding to the next host.
 ## Remove or rotate a peer's credentials
 
 To revoke a spoke's sync access, remove its entry from the hub's `keyring` and apply the
-configuration on the hub. The spoke cannot rejoin until you restore its entry. This does not
+configuration on the hub. The spoke cannot rejoin until its entry is restored. This does not
 remove data already synced to the spoke. Deleting the keyring file revokes every peer if no
 other keyring configuration remains.
 
@@ -304,9 +304,29 @@ Remove what is not needed (for example with `apk del`) and the next capture publ
 
 When two hosts change the guest root before seeing each other's changes, each path changed on
 only one side keeps that change. A path both sides changed differently keeps the newer copy;
-on a tie the copy from the other host wins. The next `bms_bash` command lists the conflicting
-paths on stderr. A file from the distro image that another host modified and this host left
-alone cannot be put back to the image's copy here; it is kept and reported the same way.
+a content-based ordering breaks equal-time ties the same way on every host. The next `bms_bash`
+command lists the conflicting paths on stderr.
+
+Adding or changing a file while another host deletes a directory above it keeps the file and
+restores its directory, for directories of the distro image and added ones alike. The command
+reports the restored directory. Unchanged added files deleted with that directory stay deleted. If
+nothing was added or changed beneath the directory, the deletion wins. Replacing a directory
+with a file or symlink drops and reports changes beneath it.
+
+The same holds when one host deletes and recreates a directory while another adds a file beneath
+it. Image files the other host had deleted one by one stay deleted. Image files removed only
+because their whole directory was deleted or recreated can reappear when the directory is
+restored; delete them again if they are not wanted.
+
+If a host has a symlink where an incoming file needs a directory that the shared copy does not
+list, that host refuses the whole copy, writes nothing, and reports the path on stderr. Remove the
+symlink there and the next try applies the copy.
+
+Upgrade every host before changing installs concurrently. Older hosts can still lose files
+while merging or applying changes. The upgrade does not recover files already lost.
+
+A file from the distro image that another host modified and this host left alone cannot be
+put back to the image's copy here; it is kept and reported the same way.
 
 ### Interrupted applies
 

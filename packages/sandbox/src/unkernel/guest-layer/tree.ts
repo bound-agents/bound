@@ -42,6 +42,7 @@ import {
 	isValidLayerPath,
 	type LayerEntry,
 	type LayerManifest,
+	layerKeepPaths,
 	manifestObjects,
 	manifestStructureError,
 	normalizeManifest,
@@ -474,7 +475,8 @@ export function restoreLayerTree(options: RestoreOptions): RestoreResult {
 	// when it is opaque itself (#901). Excluded paths are never the layer's to
 	// remove, and an unlisted directory that holds one is descended into, never
 	// removed (an opaque root/ keeps root/.ssh).
-	const keep = new Set(manifest.entries.filter((e) => e.type !== "whiteout").map((e) => e.path));
+	// An implicit image ancestor may also be absent after an old merge (#904).
+	const keep = layerKeepPaths(manifest);
 	const prune = (abs: string, rel: string) => {
 		for (const name of readdirSync(abs)) {
 			const childRel = `${rel}/${name}`;

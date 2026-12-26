@@ -512,7 +512,7 @@ export class GuestLayerSync {
 			this.cleanStop.delete(vm.distro);
 			if (plan.conflicts.length > 0) {
 				this.warn(
-					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes both changed ${plan.conflicts.length} path(s); the newer copy was kept: ${plan.conflicts.slice(0, 10).join(", ")}`,
+					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes conflicted at ${plan.conflicts.length} path(s); the newer copy was kept for content conflicts (canonical order on equal times), missing parents needed by retained entries were restored, and paths under non-directory replacements were dropped: ${plan.conflicts.slice(0, 10).join(", ")}`,
 				);
 			}
 			if (applied.unrestorable.length > 0) {

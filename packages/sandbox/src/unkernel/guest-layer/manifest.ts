@@ -528,16 +528,33 @@ function sameEntry(a: LayerEntry | undefined, b: LayerEntry | undefined): boolea
 	}
 }
 
-/** Whether two manifests describe the same layer (modification times aside). */
+/** Entries without the whiteouts beneath an opaque directory, which hides the image by itself. */
+function effectiveEntries(manifest: LayerManifest): LayerEntry[] {
+	const opaque = new Set(
+		manifest.entries.filter((e) => e.type === "dir" && e.opaque).map((e) => e.path),
+	);
+	return manifest.entries.filter(
+		(e) => e.type !== "whiteout" || !ancestorsOf(e.path).some((p) => opaque.has(p)),
+	);
+}
+
+/**
+ * Whether two manifests describe the same layer. Modification times are left
+ * out, and so are whiteouts beneath an opaque directory: applying one leaves
+ * them on the target but not on the host that recreated the directory, and
+ * counting them made the two hosts publish in turn without end (#904).
+ */
 export function sameLayer(a: LayerManifest, b: LayerManifest): boolean {
-	if (a.entries.length !== b.entries.length) return false;
-	const other = new Map(b.entries.map((e) => [e.path, e]));
-	return a.entries.every((e) => sameEntry(e, other.get(e.path)));
+	const left = effectiveEntries(a);
+	const right = effectiveEntries(b);
+	if (left.length !== right.length) return false;
+	const other = new Map(right.map((e) => [e.path, e]));
+	return left.every((e) => sameEntry(e, other.get(e.path)));
 }
 
 export interface MergeResult {
 	manifest: LayerManifest;
-	/** Paths both sides changed differently; the newer change won. */
+	/** Content conflicts, restored directory ancestors, and dropped descendants. */
 	conflicts: string[];
 }
 
@@ -545,10 +562,29 @@ function entryTime(e: LayerEntry | undefined): number {
 	return e && e.type !== "whiteout" ? e.mtime : 0;
 }
 
+/** A total order, including times even when content agrees: never depend on which host is local. */
+function preferEntry(a: LayerEntry | undefined, b: LayerEntry | undefined): LayerEntry | undefined {
+	if (entryTime(a) !== entryTime(b)) return entryTime(a) > entryTime(b) ? a : b;
+	const ak = a ? JSON.stringify(canonicalEntry(a)) : "";
+	const bk = b ? JSON.stringify(canonicalEntry(b)) : "";
+	return ak > bk ? a : b;
+}
+
+/** Whether one of two entries deletes the image directory the other only changes something in. */
+function deletionOfImageDir(a: LayerEntry | undefined, b: LayerEntry | undefined) {
+	const whiteout = a?.type === "whiteout" ? a : b?.type === "whiteout" ? b : undefined;
+	const dir = whiteout === a ? b : a;
+	return dir?.type === "dir" && !dir.opaque ? whiteout : undefined;
+}
+
 /**
- * Three-way merge of two layers that diverged from `base`. A path one side
- * changed takes that side's entry; a path both changed differently takes the
- * newer entry (remote on a tie) and is reported.
+ * Three-way merge: one-sided changes win, content conflicts use mtime then
+ * canonical entry order. A file, link or new directory one side added or
+ * changed outlives the other side's deletion of a directory above it, whether
+ * that deletion is a missing entry or a whiteout; the directory is restored.
+ * With nothing such beneath it, the deletion wins. A winning file or link
+ * drops what lies beneath it. Missing ancestors absent from all inputs are
+ * directories in the base image.
  */
 export function mergeManifests(
 	base: LayerManifest | null,
@@ -559,30 +595,129 @@ export function mergeManifests(
 	const l = new Map(local.entries.map((e) => [e.path, e]));
 	const r = new Map(remote.entries.map((e) => [e.path, e]));
 	const paths = new Set([...b.keys(), ...l.keys(), ...r.keys()]);
-	const out: LayerEntry[] = [];
-	const conflicts: string[] = [];
+	const out = new Map<string, LayerEntry>();
+	const conflicts = new Set<string>();
 	for (const path of paths) {
 		const be = b.get(path);
 		const le = l.get(path);
 		const re = r.get(path);
 		let pick: LayerEntry | undefined;
-		if (sameEntry(le, re)) pick = re ?? le;
+		if (sameEntry(le, re)) pick = preferEntry(le, re);
 		else if (sameEntry(be, le)) pick = re;
 		else if (sameEntry(be, re)) pick = le;
 		else {
-			pick = entryTime(le) > entryTime(re) ? le : re;
-			conflicts.push(path);
+			pick = deletionOfImageDir(le, re) ?? preferEntry(le, re);
+			conflicts.add(path);
 		}
-		if (pick) out.push(pick);
+		if (pick) out.set(path, pick);
 	}
-	// A path whose winning parent is not a directory follows that parent: dropped and reported.
-	const orphans = entriesUnderNonDirs(out);
-	for (const path of orphans) if (!conflicts.includes(path)) conflicts.push(path);
-	conflicts.sort();
+	// A deleted image directory gives way to what was added beneath it (and is
+	// restored below). A directory that is not opaque shows image files, so it is
+	// the image's own and adds nothing by itself.
+	for (const e of [...out.values()]) {
+		if (e.type === "whiteout" || (e.type === "dir" && !e.opaque)) continue;
+		for (const path of ancestorsOf(e.path)) {
+			if (out.get(path)?.type !== "whiteout") continue;
+			out.delete(path);
+			conflicts.add(path);
+		}
+	}
+	// Drop blocked descendants first, so they cannot resurrect directories above
+	// a winning non-directory. Whiteouts alone never resurrect a deleted subtree.
+	const orphans = entriesUnderNonDirs([...out.values()]);
+	for (const path of orphans) {
+		out.delete(path);
+		conflicts.add(path);
+	}
+	for (const e of [...out.values()]) {
+		if (e.type === "whiteout") continue;
+		for (const path of ancestorsOf(e.path)) {
+			if (out.has(path)) continue;
+			const candidates = [l.get(path), r.get(path)].filter(
+				(d): d is LayerDirEntry => d?.type === "dir",
+			);
+			const be = b.get(path);
+			const restored = candidates.length
+				? candidates.reduce<LayerEntry | undefined>(preferEntry, undefined)
+				: be?.type === "dir"
+					? be
+					: undefined;
+			if (restored) {
+				out.set(path, restored);
+				conflicts.add(path);
+			}
+		}
+	}
+	for (const e of [...out.values()]) {
+		if (e.type !== "whiteout") continue;
+		if (ancestorsOf(e.path).some((p) => !out.has(p) && b.has(p))) {
+			out.delete(e.path);
+			conflicts.add(e.path);
+		}
+	}
+	// Image is descriptive, not a version ordering. Choose a stable header too.
+	const header = local.image > remote.image ? local : remote;
+	const merged = normalizeManifest({ ...header, entries: [...out.values()] });
+	const whiteouts = exposedWhiteouts(merged, l, r);
+	for (const e of whiteouts) conflicts.delete(e.path);
 	return {
-		manifest: normalizeManifest({ ...remote, entries: out.filter((e) => !orphans.has(e.path)) }),
-		conflicts,
+		manifest: normalizeManifest({ ...merged, entries: [...merged.entries, ...whiteouts] }),
+		conflicts: [...conflicts].sort(),
 	};
+}
+
+/**
+ * Image deletions one side recorded and the other side only hid, by deleting
+ * or recreating a directory above them, where `merged` shows that directory
+ * again: restored, or no longer opaque at any level above a restored one. The
+ * other side's missing whiteout is then no wish to show the image's file. One
+ * that would lie above or beneath a surviving entry it cannot coexist with is
+ * left out.
+ */
+function exposedWhiteouts(
+	merged: LayerManifest,
+	l: ReadonlyMap<string, LayerEntry>,
+	r: ReadonlyMap<string, LayerEntry>,
+): LayerEntry[] {
+	const out = new Map(merged.entries.map((e) => [e.path, e]));
+	const holders = new Set(merged.entries.flatMap((e) => ancestorsOf(e.path)));
+	const found: LayerEntry[] = [];
+	for (const [source, other] of [
+		[l, r],
+		[r, l],
+	] as const) {
+		for (const e of source.values()) {
+			if (e.type !== "whiteout" || out.has(e.path) || holders.has(e.path)) continue;
+			const exposed = ancestorsOf(e.path).some((p) => {
+				const shown = out.get(p);
+				if (shown?.type !== "dir") return false;
+				const theirs = other.get(p);
+				if (theirs?.type === "dir") return !!theirs.opaque && !shown.opaque;
+				return !!theirs || source.get(p)?.type === "dir";
+			});
+			if (exposed) found.push(e);
+		}
+	}
+	// Parents first, so of two nested deletions the upper one is kept.
+	const kept: LayerEntry[] = [];
+	for (const e of found.sort(byPath)) {
+		if (ancestorsOf(e.path).some((p) => (out.get(p)?.type ?? "dir") !== "dir")) continue;
+		if (out.has(e.path)) continue;
+		out.set(e.path, e);
+		kept.push(e);
+	}
+	return kept;
+}
+
+/** Entries and implicit image-directory ancestors that an apply must not remove. */
+export function layerKeepPaths(manifest: LayerManifest): Set<string> {
+	const keep = new Set<string>();
+	for (const e of manifest.entries) {
+		if (e.type === "whiteout") continue;
+		keep.add(e.path);
+		for (const p of ancestorsOf(e.path)) keep.add(p);
+	}
+	return keep;
 }
 
 /** Steps that turn a guest whose layer is `from` into one whose layer is `to`. */
@@ -603,6 +738,7 @@ export interface ApplyPlan {
 export function planApply(from: LayerManifest | null, to: LayerManifest): ApplyPlan {
 	const have = new Map((from?.entries ?? []).map((e) => [e.path, e]));
 	const want = new Map(to.entries.map((e) => [e.path, e]));
+	const keep = layerKeepPaths(to);
 	const removals: string[] = [];
 	const writes: ApplyPlan["writes"] = [];
 	const opaqueDirs: string[] = [];
@@ -620,7 +756,8 @@ export function planApply(from: LayerManifest | null, to: LayerManifest): ApplyP
 		if (!sameEntry(prev, e)) writes.push(e);
 	}
 	for (const [path, prev] of have) {
-		if (want.has(path) || prev.type === "whiteout") continue;
+		if (want.has(path) || prev.type === "whiteout" || (prev.type === "dir" && keep.has(path)))
+			continue;
 		removals.push(path);
 		unrestorable.push(path);
 	}

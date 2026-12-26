@@ -41,6 +41,7 @@ import {
 	type LayerEntry,
 	type LayerFileEntry,
 	type LayerManifest,
+	layerKeepPaths,
 	normalizeManifest,
 	planApply,
 	serializeManifest,
@@ -721,11 +722,8 @@ export async function applyToGuest(options: GuestApplyOptions): Promise<GuestApp
 		} finally {
 			closeSync(fd);
 		}
-		const keep = manifest.entries
-			.filter(
-				(e) => e.type !== "whiteout" && plan.opaqueDirs.some((d) => e.path.startsWith(`${d}/`)),
-			)
-			.map((e) => `./${e.path}\n`);
+		// Include implicit image ancestors too: old merges could omit a parent (#904).
+		const keep = [...layerKeepPaths(manifest)].map((p) => `./${p}\n`);
 		writeStagedFile(staging, "remove", plan.removals.map((p) => `./${p}\n`).join(""));
 		writeStagedFile(staging, "keep", keep.join(""));
 		writeStagedFile(staging, "opaque", plan.opaqueDirs.map((p) => `./${p}\n`).join(""));
