@@ -23,7 +23,7 @@ import type { ContentBlock as LlmContentBlock } from "@bound/llm";
 import type { Message, WsStreamChunk } from "@bound/shared";
 import { applyHashlineEdits, type HashlineEdit, parseAnchor, resolveAnchor } from "@bound/shared";
 import { parseContentBlocks } from "../session/tool-call-pairing";
-import { isShellToolName } from "../tools/shell";
+import { isLiveShellToolName } from "../tools/shell";
 import { isImageMediaType, TOOL_NAMES } from "../tools/types";
 
 /**
@@ -53,9 +53,9 @@ export const MCP_APPROVAL_OPTIONS: PermissionOption[] = [
  * ACP ToolKind hint, which clients use to pick icons and UI treatment. Unknown
  * names fall back to "other".
  *
- * The shell tool is `boundless_shell`; persisted history may still carry the
- * retired `boundless_bash` / `boundless_pwsh` names, so `isShellToolName`
- * accepts both. MCP tools carry the `boundless_mcp_` prefix and are treated as
+ * The shell tools are `boundless_shell` and the daemon's `bms_bash`; persisted
+ * history may still carry the retired `boundless_bash` / `boundless_pwsh` names,
+ * all of which `isLiveShellToolName` accepts. MCP tools carry the `boundless_mcp_` prefix and are treated as
  * generic "other" since their behavior is opaque.
  */
 /**
@@ -96,12 +96,12 @@ export function toolNameToKind(toolName: string): ToolKind {
 		case TOOL_NAMES.copy:
 			return "move";
 	}
-	return isShellToolName(toolName) ? "execute" : "other";
+	return isLiveShellToolName(toolName) ? "execute" : "other";
 }
 
 export function toolCallTitle(toolName: string, args: Record<string, unknown>): string {
 	const command = typeof args.command === "string" ? args.command.trim() : "";
-	if (isShellToolName(toolName) && command) {
+	if (isLiveShellToolName(toolName) && command) {
 		return command;
 	}
 
@@ -241,7 +241,7 @@ export function toolCallContent(
 	toolCallId?: string,
 ): ToolCallContent[] {
 	const command = typeof args.command === "string" ? args.command.trim() : "";
-	if (isShellToolName(toolName) && command) {
+	if (isLiveShellToolName(toolName) && command) {
 		if (toolCallId) {
 			return [{ type: "terminal", terminalId: toolCallId }];
 		}
@@ -323,7 +323,7 @@ export function toolCallMeta(
 	const meta: Record<string, unknown> = {
 		tool_name: toolName,
 	};
-	if (isShellToolName(toolName)) {
+	if (isLiveShellToolName(toolName)) {
 		meta.terminal_info = {
 			terminal_id: toolCallId,
 			cwd,

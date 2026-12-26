@@ -53,11 +53,12 @@ import {
 	type InstalledBuildCheck,
 	toDaemonBuild,
 } from "../session/installed-build";
-import { collectToolCallPairing } from "../session/tool-call-pairing";
+import { collectToolCallPairing, parseContentBlocks } from "../session/tool-call-pairing";
 import { UpgradeReexecGate } from "../session/upgrade-reexec";
 import { buildToolSet, keepToolSetInSync } from "../tools/registry";
 import type { ResolvedSandboxConfig } from "../tools/sandbox-policy";
-import type { ResolvedShell } from "../tools/shell";
+import { isDaemonShellToolName, isLiveShellToolName, type ResolvedShell } from "../tools/shell";
+import { toolResultText } from "../tui/util/tool-result-inspect";
 import { messageToSessionUpdate, promptToContent } from "./mapping";
 import { acpMcpServersToConfigs, mergeMcpConfigs } from "./mcp-config";
 import {
@@ -70,6 +71,12 @@ import {
 import type { AcpResumeSession, AcpResumeState } from "./resume-state";
 import { type AcpClientConn, AcpSession } from "./session";
 import { listRememberedLocalSessions, rememberLocalSession } from "./session-registry";
+import {
+	OFFLOAD_READ_TIMEOUT_MS,
+	printedJsonArray,
+	resolveShellOutput,
+	resultWrittenAt,
+} from "./shell-output";
 import { type AcpStdio, AcpWire, processStdio } from "./wire";
 
 export interface BoundAcpAgentOptions {
@@ -84,6 +91,8 @@ export interface BoundAcpAgentOptions {
 	logger: AppLogger;
 	/** Model alias to send with prompts, or null for the cluster default. */
 	modelId: string | null;
+	/** Clock for the load-time read allowance. */
+	now?: () => number;
 	/** Context files to inject into the per-session system prompt. */
 	contextFiles?: string[];
 	/** Thread IDs this server has acquired locks for (released on close). */
@@ -104,6 +113,8 @@ interface SessionEntry {
 	stopToolSync?: () => void;
 }
 
+/** The most one session load waits, in total, on saved outputs that never arrive. */
+const LOAD_STALL_LIMIT_MS = 30_000;
 const MODEL_CONFIG_ID = "model";
 
 const DEFAULT_CLIENT_INFO: Implementation = {
@@ -204,8 +215,52 @@ export class BoundAcpAgent {
 		// tool_result row immediately follows its originating tool_call row), so the
 		// pairing survives. Anthropic ids are already unique; salting them is inert.
 		let toolRoundSalt = 0;
-		for (const message of messages) {
-			if (message.role === "tool_call") toolRoundSalt += 1;
+		// Call id -> tool name, to hydrate offloaded shell results.
+		const toolNames = new Map<string, string>();
+		// Saved outputs are read one at a time, so stalled reads share one allowance.
+		const now = this.opts.now ?? Date.now;
+		let stalledMs = 0;
+		// A round's rows are written after its tools ran, so the call began after the
+		// loop's previous row. User rows do not count: one can be queued mid-call.
+		let lastLoopRowAt = messages[0]?.role === "tool_call" ? undefined : messages[0]?.created_at;
+		let startedAfter: string | undefined;
+		for (let message of messages) {
+			if (message.role === "tool_call") startedAfter = lastLoopRowAt;
+			if (["assistant", "tool_call", "tool_result"].includes(message.role)) {
+				lastLoopRowAt = message.created_at;
+			}
+			if (message.role === "tool_call") {
+				toolRoundSalt += 1;
+				for (const block of parseContentBlocks(message.content) ?? []) {
+					if (block.type === "tool_use") toolNames.set(block.id, block.name);
+				}
+			}
+			const shellName = toolNames.get(message.tool_name ?? "");
+			if (message.role === "tool_result" && shellName && isLiveShellToolName(shellName)) {
+				const printed = printedJsonArray(message.content);
+				const text = printed ?? toolResultText(message);
+				const started = now();
+				const full = await resolveShellOutput(
+					text,
+					isDaemonShellToolName(shellName)
+						? {
+								kind: "daemon",
+								threadId,
+								callId: message.tool_name ?? "",
+								client: this.opts.client,
+								timeoutMs: Math.min(OFFLOAD_READ_TIMEOUT_MS, LOAD_STALL_LIMIT_MS - stalledMs),
+								resultAt: resultWrittenAt(message),
+								startedAfter,
+							}
+						: { kind: "local" },
+				);
+				// An unreadable output comes back as the pointer plus a note.
+				if (full !== text && full.startsWith(text)) stalledMs += now() - started;
+				if (printed !== null || full !== text) {
+					// A block of its own, so restored JSON output is not read as blocks.
+					message = { ...message, content: JSON.stringify([{ type: "text", text: full }]) };
+				}
+			}
 			for (const update of messageToSessionUpdate(
 				message,
 				resolvedByCall.get(message.id),
@@ -622,6 +677,21 @@ export class BoundAcpAgent {
 			if (entry) entry.session.handleThreadStatus(data.active);
 		});
 
+		// Daemon-run shell calls (#655). Aux threads have no session here.
+		this.opts.client.on("tool:started", (data) => {
+			this.sessions.get(data.thread_id)?.session.handleToolStarted(data);
+		});
+		this.opts.client.on("tool:output", (data) => {
+			this.sessions.get(data.thread_id)?.session.handleToolOutput(data);
+		});
+		this.opts.client.on("background:count", (data) => {
+			void this.sessions.get(data.thread_id)?.session.handleBackgroundCount();
+		});
+		this.opts.client.on("connection:state", (state) => {
+			if (state !== "connected") return;
+			for (const entry of this.sessions.values()) void entry.session.recoverShellCards();
+		});
+
 		// #695: the daemon dropped this connection's subscription because a newer
 		// boundless session with the same satellite ref attached. No idle status
 		// will reach us, so fail the in-flight prompt now instead of hanging.
@@ -640,6 +710,7 @@ export class BoundAcpAgent {
 		this.opts.client.on("message:created", (msg) => {
 			const entry = this.sessions.get(msg.thread_id);
 			if (!entry) return;
+			entry.session.noteMessage(msg.created_at);
 			if (msg.role === "alert") {
 				const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
 				entry.session.handleAlert(text);
@@ -654,7 +725,7 @@ export class BoundAcpAgent {
 			// inside `handleToolResultMessage`.
 			if (msg.role === "tool_result" && msg.tool_name) {
 				const content = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-				entry.session.handleToolResultMessage(msg.tool_name, content);
+				entry.session.handleToolResultMessage(msg.tool_name, content, msg.exit_code, msg);
 			}
 		});
 

@@ -100,13 +100,18 @@ export function isShellToolName(toolName: string): boolean {
 /** The daemon's sandbox shell (`bms_bash`), which runs server-side. */
 const DAEMON_SHELL_TOOL_NAME = "bms_bash";
 
+/** Whether a tool name is the daemon-run shell, which this host never executes. */
+export function isDaemonShellToolName(toolName: string): boolean {
+	return toolName === DAEMON_SHELL_TOOL_NAME;
+}
+
 /**
  * Whether a tool name gets a live shell card (#655): the boundless shell, or
  * the daemon's `bms_bash`. Display only — {@link isShellToolName} stays
  * anchored on `boundless_` because it also selects the local executor.
  */
 export function isLiveShellToolName(toolName: string): boolean {
-	return isShellToolName(toolName) || toolName === DAEMON_SHELL_TOOL_NAME;
+	return isShellToolName(toolName) || isDaemonShellToolName(toolName);
 }
 
 /**

@@ -34,6 +34,7 @@ export * from "./model-hint-match.js";
 export * from "./model-prompt-additions.js";
 export * from "./network.js";
 export * from "./offload.js";
+export * from "./offload-path.js";
 export * from "./parse-json.js";
 export * from "./read-structure.js";
 export * from "./reasoning-effort.js";

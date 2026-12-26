@@ -77,6 +77,13 @@ export interface MockBoundClient {
 	setMessages(messages: Message[]): void;
 	/** Set the threads returned by listThreads. */
 	setThreads(threads: Thread[]): void;
+	/** Drive the daemon-side tool start, output and socket events (#655). */
+	emitToolStarted(event: unknown): void;
+	emitToolOutput(event: unknown): void;
+	emitConnectionState(state: string): void;
+	emitBackgroundCount(threadId: string): void;
+	/** Set the daemon files returned by getFile. */
+	setFiles(files: Record<string, string>): void;
 }
 
 /** Builds a mock BoundClient capturing calls and exposing event injectors. */
@@ -85,6 +92,7 @@ export function mockBoundClient(): MockBoundClient {
 	let toolCallHandler: ((call: ToolCallRequest) => Promise<ToolCallResult>) | null = null;
 	let messages: Message[] = [];
 	let threads: Thread[] = [];
+	let files: Record<string, string> = {};
 
 	const calls: MockBoundClient["calls"] = {
 		createThread: 0,
@@ -133,6 +141,10 @@ export function mockBoundClient(): MockBoundClient {
 			return threads;
 		},
 		listMessages: async (): Promise<Message[]> => messages,
+		getFile: async (path: string) => {
+			if (files[path] === undefined) throw new Error("not found");
+			return { content: files[path] };
+		},
 		subscribe: (id: string) => {
 			calls.subscribe.push(id);
 		},
@@ -199,6 +211,21 @@ export function mockBoundClient(): MockBoundClient {
 		},
 		setThreads(next) {
 			threads = next;
+		},
+		emitToolStarted(event) {
+			listeners.get("tool:started")?.(event);
+		},
+		emitToolOutput(event) {
+			listeners.get("tool:output")?.(event);
+		},
+		emitConnectionState(state) {
+			listeners.get("connection:state")?.(state);
+		},
+		emitBackgroundCount(threadId) {
+			listeners.get("background:count")?.({ thread_id: threadId, count: 0 });
+		},
+		setFiles(next) {
+			files = next;
 		},
 	};
 }

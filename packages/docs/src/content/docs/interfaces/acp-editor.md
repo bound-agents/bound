@@ -36,6 +36,30 @@ Before connecting an editor, confirm the following are in place:
 
 3. Verify the division of responsibilities: Bound supplies inference, memory, and model routing, while the editor supplies workspace file and shell tools. The editor gates those tools with its own permission prompts.
 
+## Shell output
+
+Commands run by either shell appear as terminal cards: `boundless_shell`, which runs on the
+editor's host, and `bms_bash`, which runs in the daemon's sandbox. A card ends with the saved
+output, including output too large for the model's context, subject to the limits below. A
+`bms_bash` card also shows output as it arrives. The daemon keeps at most 256 KiB of a `bms_bash`
+result and cuts the middle of anything longer.
+
+- A `bms_bash` command run in the background shows no output while it runs. Its card stays
+  running until the result arrives. If the session is loaded again while the command is still
+  running, the card shows only the background notice until a later load. If the message holding
+  the result is deleted, or more than 10,000 newer messages follow it, the card ends as failed.
+- If the editor falls behind, live `bms_bash` output skips ahead to the newest part. The finished
+  card still shows the saved output.
+- A card shows at most 2 MiB of one saved output: the beginning and the end, with the path of the
+  saved file between them.
+- Output longer than about 10,000 terminal lines appears as a text block instead, because Zed's
+  terminal would drop its beginning.
+- If the saved copy of a large output has been removed or overwritten, the card says the output
+  is unavailable. Loading a session waits about 30 seconds in total for saved copies that don't
+  arrive, then marks the rest unavailable.
+- Canceling a `bms_bash` call asks the daemon to stop the turn. No permission prompt appears for
+  it, because it does not run on the editor's host.
+
 ## Session modes
 
 Each session exposes a **Mode** selector.

@@ -26,20 +26,23 @@ import {
 } from "@agentclientprotocol/sdk";
 import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
-import { legacyShellKind, type WsStreamChunk } from "@bound/shared";
+import { legacyShellKind, type Message, type WsStreamChunk } from "@bound/shared";
+import type { ToolOutputEvent } from "@bound/shared/shell-output";
 import type { AppLogger } from "../logging";
 import {
 	describeApprovalRequester,
 	escapeApprovalText,
 	formatApprovalArguments,
 } from "../mcp/approval";
+import { HISTORY_WINDOW_MESSAGES } from "../session/attach";
 import { parseContentBlocks } from "../session/tool-call-pairing";
 import { withLessTelemetry } from "../telemetry";
 import { BASH_OUTPUT_PATTERN } from "../tools/bash";
 import { BOUNDLESS_PROVENANCE_PREFIX } from "../tools/provenance";
 import { DISABLED_SANDBOX, type ResolvedSandboxConfig } from "../tools/sandbox-policy";
-import { isShellToolName, type ResolvedShell } from "../tools/shell";
+import { isDaemonShellToolName, isShellToolName, type ResolvedShell } from "../tools/shell";
 import type { McpCallApprovalRequest, ToolCallContext, ToolHandler } from "../tools/types";
+import { toolResultText } from "../tui/util/tool-result-inspect";
 import {
 	formatDaemonNotice,
 	MCP_APPROVAL_OPTIONS,
@@ -53,6 +56,27 @@ import {
 	toolResultToAcpContent,
 } from "./mapping";
 import { DEFAULT_MODE_ID, modePermissionDecision, modeSandbox, type SessionModeId } from "./modes";
+import {
+	printedJsonArray,
+	resolveShellOutput,
+	resultWrittenAt,
+	rowMetadata,
+	shellResultUpdate,
+} from "./shell-output";
+
+/** The most messages the daemon returns in one read; the fallback for finding an old row. */
+const RECOVERY_WINDOW_MESSAGES = 10_000;
+
+/** Preview text held per card while the editor is still taking the previous preview. */
+const MAX_HELD_PREVIEW = 64 * 1024;
+
+/** The newest preview text within the bound, not starting inside a surrogate pair. */
+function previewTail(text: string): string {
+	if (text.length <= MAX_HELD_PREVIEW) return text;
+	const tail = text.slice(-MAX_HELD_PREVIEW);
+	const first = tail.charCodeAt(0);
+	return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
+}
 
 /** Whether a remembered permission decision allows or rejects a tool. */
 type PermissionDecision = "allow" | "reject";
@@ -104,6 +128,23 @@ interface TurnState {
 	thoughtMessageId: string | null;
 }
 
+/**
+ * A daemon-run shell call (`bms_bash`, #655) as the editor sees it. It outlives
+ * the turn state and has no AbortController: only the daemon can stop it.
+ */
+interface ShellCard {
+	acpId: string;
+	status: "pending" | "in_progress" | "ended";
+	/** True once preview output is in the editor's terminal. */
+	streamed: boolean;
+	/** True while the editor has yet to take a preview. */
+	previewing: boolean;
+	/** Output that arrived meanwhile, at most {@link MAX_HELD_PREVIEW}. */
+	heldPreview: string;
+	/** Daemon timestamp of the newest row seen before the call. */
+	since: string;
+}
+
 /** The client-side ACP calls a session makes: `session/update` and `session/request_permission`. */
 export interface AcpClientConn {
 	sessionUpdate(params: SessionNotification): Promise<void>;
@@ -123,7 +164,7 @@ export interface AcpSessionDeps {
 	/** Connection used to push session/update and request permissions. */
 	conn: AcpClientConn;
 	/** Shared bound client (only the methods this session needs). */
-	client: Pick<BoundClient, "sendMessage" | "cancelThread">;
+	client: Pick<BoundClient, "sendMessage" | "cancelThread" | "getFile" | "listMessages">;
 	/** Tool handlers built for this session's cwd (from buildToolSet). */
 	toolHandlers: Map<string, ToolHandler>;
 	/** Names of tools that execute on the boundless host (client tools). */
@@ -145,6 +186,8 @@ export interface AcpSessionDeps {
 	 * remembered "always" decisions never apply) and ask once per call instead.
 	 */
 	approvalRequired?: ReadonlySet<string>;
+	/** How long to wait for a saved output from the daemon. */
+	offloadReadTimeoutMs?: number;
 }
 
 function shellDisplayName(toolName: string, shell?: ResolvedShell): string {
@@ -157,22 +200,13 @@ function shellDisplayName(toolName: string, shell?: ResolvedShell): string {
 function shellTerminalOutput(
 	toolName: string,
 	toolCallId: string,
-	content: ToolCallResult["content"],
+	text: string,
 	shell?: ResolvedShell,
-): {
-	meta: Record<string, unknown>;
-	rawOutput: Record<string, unknown>;
-} {
-	const textBlocks =
-		typeof content === "string"
-			? [content]
-			: content
-					.filter((block) => block.type === "text")
-					.map((block) => block.text)
-					.filter((text) => !text.startsWith(`${BOUNDLESS_PROVENANCE_PREFIX} `));
-	const text = textBlocks.join("\n");
+): ReturnType<typeof shellResultUpdate> {
 	const parsed = text.match(BASH_OUTPUT_PATTERN);
-	const exitCode = parsed ? Number(parsed[1]) : null;
+	// A very large saved output is cut in the middle, which can drop the stderr marker.
+	const code = parsed?.[1] ?? text.match(/^Exit code: (\d+)\nstdout:\n/)?.[1];
+	const exitCode = code !== undefined ? Number(code) : null;
 	const stdout = parsed?.[2] ?? text;
 	const stderr = parsed?.[3] ?? "";
 	let output = [stdout, stderr].filter((part) => part.length > 0).join("\n");
@@ -183,22 +217,17 @@ function shellTerminalOutput(
 				: `(${shellDisplayName(toolName, shell)} completed with no output)\n`;
 	}
 
-	return {
-		meta: {
-			terminal_output: {
-				terminal_id: toolCallId,
-				data: output,
-			},
-			terminal_exit: {
-				terminal_id: toolCallId,
-				...(exitCode !== null ? { exit_code: exitCode } : {}),
-			},
-		},
-		rawOutput: {
-			output: text,
-			...(exitCode !== null ? { exitCode } : {}),
-		},
-	};
+	return shellResultUpdate(toolCallId, output, text, exitCode);
+}
+
+/** A client tool result's text, without the provenance block. */
+function resultText(content: ToolCallResult["content"]): string {
+	if (typeof content === "string") return content;
+	return content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.filter((text) => !text.startsWith(`${BOUNDLESS_PROVENANCE_PREFIX} `))
+		.join("\n");
 }
 
 export class AcpSession {
@@ -225,6 +254,20 @@ export class AcpSession {
 	 * NOT be treated as turn completion (see `handleThreadStatus`).
 	 */
 	private readonly pendingClientToolCalls = new Set<string>();
+	/** Daemon shell cards awaiting their result, keyed by raw call id. */
+	private readonly shellCards = new Map<string, ShellCard>();
+	/**
+	 * Cards of background calls, keyed by placeholder row id so a reused call id
+	 * gets its own card. They outlive the turn.
+	 */
+	private readonly backgroundCards = new Map<string, { callId: string; card: ShellCard }>();
+	/** Daemon shell calls whose arguments are still streaming. */
+	private readonly streamingShellCalls = new Set<string>();
+	/** Final card updates still reading offloaded output. */
+	private readonly settling = new Set<Promise<void>>();
+	private lastMessageAt = "";
+	/** The last recovery could not read the history; the next status change retries. */
+	private recoveryFailed = false;
 
 	constructor(deps: AcpSessionDeps) {
 		this.deps = deps;
@@ -379,7 +422,249 @@ export class AcpSession {
 	/** Cancels work and resolves any active prompt before the session is discarded. */
 	async close(): Promise<void> {
 		await this.cancel();
+		this.endShellCards(true);
 		this.resolveTurn("cancelled");
+	}
+
+	/** `tool:started`: the daemon began executing a tool. */
+	handleToolStarted(event: {
+		thread_id: string;
+		call_id: string;
+		tool: string;
+		args: Record<string, unknown>;
+	}): void {
+		if (event.thread_id !== this.deps.sessionId) return;
+		if (!isDaemonShellToolName(event.tool)) {
+			this.forgetEndedShellCard(event.call_id);
+			return;
+		}
+		this.openShellCard(event.call_id, event.tool, event.args, "in_progress");
+	}
+
+	/**
+	 * Live preview of a daemon shell call (#633): lossy, replaced by the result.
+	 * The SDK queues every update behind a blocked write, so a card has one
+	 * preview in flight and keeps only the newest output that arrives meanwhile.
+	 */
+	handleToolOutput(event: ToolOutputEvent): void {
+		if (event.thread_id !== this.deps.sessionId) return;
+		const card = this.shellCards.get(event.call_id);
+		if (!card || card.status === "ended" || !event.chunk) return;
+		card.heldPreview = previewTail(card.heldPreview + event.chunk);
+		if (!card.previewing) void this.sendPreviews(card);
+	}
+
+	private async sendPreviews(card: ShellCard): Promise<void> {
+		card.previewing = true;
+		card.streamed = true;
+		while (card.heldPreview && card.status !== "ended") {
+			const data = card.heldPreview;
+			card.heldPreview = "";
+			await this.send({
+				sessionUpdate: "tool_call_update",
+				toolCallId: card.acpId,
+				_meta: { terminal_output: { terminal_id: card.acpId, data } },
+			});
+		}
+		card.previewing = false;
+	}
+
+	/** No preview may follow the card's last update. */
+	private endPreviews(card: ShellCard): void {
+		card.status = "ended";
+		card.heldPreview = "";
+	}
+
+	/** Remember the daemon's newest timestamp; recovery only accepts later rows. */
+	noteMessage(createdAt: string | undefined): void {
+		if (createdAt && createdAt > this.lastMessageAt) this.lastMessageAt = createdAt;
+	}
+
+	/** A background call started or finished; its result has no broadcast. */
+	async handleBackgroundCount(): Promise<void> {
+		if (this.backgroundCards.size > 0) await this.recoverShellCards();
+	}
+
+	/** Apply results this connection was not sent: after a reconnect, or in the background. */
+	async recoverShellCards(): Promise<void> {
+		if (this.shellCards.size === 0 && this.backgroundCards.size === 0) return;
+		// Taken before the read: a card opened during it has a row the read may lack.
+		const background = [...this.backgroundCards];
+		try {
+			const recent = await this.listNewest(HISTORY_WINDOW_MESSAGES);
+			this.recoverForegroundCards(recent);
+			const missing = this.recoverBackgroundCards(background, recent);
+			if (missing.length > 0) {
+				const all = await this.listNewest(RECOVERY_WINDOW_MESSAGES);
+				for (const [rowId, { card }] of this.recoverBackgroundCards(missing, all)) {
+					if (this.backgroundCards.delete(rowId)) this.failLostCard(card);
+				}
+			}
+			this.recoveryFailed = false;
+		} catch (error) {
+			this.recoveryFailed = true;
+			this.deps.logger.error("acp_shell_card_recovery_failed", {
+				sessionId: this.deps.sessionId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	private listNewest(limit: number): Promise<Message[]> {
+		return this.deps.client.listMessages(this.deps.sessionId, { limit });
+	}
+
+	private recoverForegroundCards(messages: Message[]): void {
+		const newestFirst = [...messages].reverse();
+		for (const [callId, card] of [...this.shellCards]) {
+			const row = newestFirst.find(
+				(message) =>
+					message.role === "tool_result" &&
+					message.tool_name === callId &&
+					(!card.since || message.created_at > card.since),
+			);
+			if (row) this.handleToolResultMessage(callId, row.content, row.exit_code, row);
+		}
+	}
+
+	/** Finish the delivered cards; returns those whose row is not in `messages`. */
+	private recoverBackgroundCards(
+		cards: Array<[string, { callId: string; card: ShellCard }]>,
+		messages: Message[],
+	): typeof cards {
+		const rows = new Map(messages.map((message) => [message.id, message]));
+		return cards.filter(([rowId, { callId, card }]) => {
+			const row = rows.get(rowId);
+			if (!row) return true;
+			if (rowMetadata(row).background_delivered && this.backgroundCards.delete(rowId)) {
+				this.finishShellCard(callId, card, row.content, row.exit_code, row);
+			}
+			return false;
+		});
+	}
+
+	/** The placeholder row was removed or is out of reach, so no result can be shown. */
+	private failLostCard(card: ShellCard): void {
+		if (card.status === "ended") return;
+		this.endPreviews(card);
+		const text =
+			"The result of this background command could not be found: its message was removed, or it is older than the newest 10,000 messages.";
+		void this.send({
+			sessionUpdate: "tool_call_update",
+			toolCallId: card.acpId,
+			status: "failed",
+			...shellResultUpdate(card.acpId, text, text, null, card.streamed),
+		});
+	}
+
+	private openShellCard(
+		callId: string,
+		toolName: string,
+		args: Record<string, unknown> | undefined,
+		status: "pending" | "in_progress",
+	): void {
+		const open = this.shellCards.get(callId);
+		if (open && open.status !== "ended") {
+			if (status === "in_progress" && open.status === "pending") {
+				open.status = status;
+				void this.send({ sessionUpdate: "tool_call_update", toolCallId: open.acpId, status });
+			}
+			return;
+		}
+		const acpId = this.acpClientToolCallId(callId);
+		this.shellCards.set(callId, {
+			acpId,
+			status,
+			streamed: false,
+			previewing: false,
+			heldPreview: "",
+			since: this.lastMessageAt,
+		});
+		const input = args ?? {};
+		// The command runs in the daemon's sandbox, not the editor's workspace.
+		const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : "/home/user";
+		void this.send({
+			sessionUpdate: "tool_call",
+			toolCallId: acpId,
+			_meta: toolCallMeta(toolName, cwd, acpId, input),
+			title: toolCallTitle(toolName, input),
+			kind: toolNameToKind(toolName),
+			status,
+			rawInput: input,
+			content: toolCallContent(toolName, input, cwd, acpId),
+		});
+	}
+
+	private finishShellCard(
+		callId: string,
+		card: ShellCard,
+		content: string,
+		exitCode: number | null,
+		row?: Partial<Message>,
+	): void {
+		this.endPreviews(card);
+		const status: ToolCallStatus = exitCode ? "failed" : "completed";
+		const work = (async () => {
+			const printed = printedJsonArray(content);
+			const blocks = printed === null ? parseContentBlocks(content) : null;
+			// An image printed by a command has no terminal form.
+			if (blocks?.some((block) => block.type !== "text")) {
+				await this.send({
+					sessionUpdate: "tool_call_update",
+					toolCallId: card.acpId,
+					status,
+					content: toolResultToAcpContent(blocks),
+				});
+				return;
+			}
+			// The file store only: the path names a daemon file, not one on this host.
+			const output = await resolveShellOutput(printed ?? toolResultText({ content }), {
+				kind: "daemon",
+				threadId: this.deps.sessionId,
+				callId,
+				client: this.deps.client,
+				timeoutMs: this.deps.offloadReadTimeoutMs,
+				resultAt: resultWrittenAt(row),
+				startedAfter: card.since,
+			});
+			await this.send({
+				sessionUpdate: "tool_call_update",
+				toolCallId: card.acpId,
+				status,
+				...shellResultUpdate(card.acpId, output, output, exitCode, card.streamed),
+			});
+		})().finally(() => this.settling.delete(work));
+		this.settling.add(work);
+	}
+
+	/** A reused call id (`call_1`) belongs to its new tool, not to a closed card. */
+	private forgetEndedShellCard(callId: string): void {
+		if (this.shellCards.get(callId)?.status === "ended") this.shellCards.delete(callId);
+	}
+
+	/** Stop showing unfinished cards as running. A late result still applies. */
+	private endShellCards(includeBackground = false): void {
+		this.streamingShellCalls.clear();
+		const cards = [...this.shellCards.values()];
+		if (includeBackground) {
+			cards.push(...[...this.backgroundCards.values()].map(({ card }) => card));
+		}
+		for (const card of cards) {
+			if (card.status === "ended") continue;
+			this.endPreviews(card);
+			void this.send({
+				sessionUpdate: "tool_call_update",
+				toolCallId: card.acpId,
+				status: "failed",
+				_meta: { terminal_exit: { terminal_id: card.acpId } },
+			});
+		}
+	}
+
+	/** Run `done` once every final card update has been sent. */
+	private afterSettled(done: () => void): void {
+		if (this.settling.size === 0) done();
+		else void Promise.allSettled([...this.settling]).then(done);
 	}
 
 	/**
@@ -401,7 +686,13 @@ export class AcpSession {
 				// Client tools arrive via the authoritative tool:call dispatch
 				// (handleToolCall); skip them here to avoid double-reporting.
 				if (this.deps.clientToolNames.has(chunk.name)) return;
+				this.forgetEndedShellCard(chunk.id);
 				this.daemonToolArgs.set(chunk.id, "");
+				// The daemon shell opens its card once the command is known.
+				if (isDaemonShellToolName(chunk.name)) {
+					this.streamingShellCalls.add(chunk.id);
+					return;
+				}
 				{
 					const acpId = this.acpToolCallId(chunk.id);
 					this.turn?.openDaemonToolCalls.add(acpId);
@@ -425,6 +716,10 @@ export class AcpSession {
 				if (!this.daemonToolArgs.has(chunk.id)) return;
 				const rawInput = this.parseDaemonArgs(chunk.id);
 				this.daemonToolArgs.delete(chunk.id);
+				if (this.streamingShellCalls.delete(chunk.id)) {
+					this.openShellCard(chunk.id, "bms_bash", rawInput, "pending");
+					return;
+				}
 				await this.send({
 					sessionUpdate: "tool_call_update",
 					toolCallId: this.acpToolCallId(chunk.id),
@@ -458,6 +753,9 @@ export class AcpSession {
 	 * before the turn started cannot resolve it prematurely.
 	 */
 	handleThreadStatus(active: boolean): void {
+		if (this.recoveryFailed) void this.recoverShellCards();
+		// Idle with no client tool outstanding: no daemon command is running.
+		if (!active && this.pendingClientToolCalls.size === 0) this.endShellCards();
 		const turn = this.turn;
 		if (!turn || turn.resolved) return;
 		if (active) {
@@ -526,7 +824,31 @@ export class AcpSession {
 	 * completion now and dropping the id keeps `resolveTurn` from later sending a
 	 * second, contentless completion for the same call.
 	 */
-	handleToolResultMessage(toolUseId: string, content: string): void {
+	handleToolResultMessage(
+		toolUseId: string,
+		content: string,
+		exitCode?: number | null,
+		row?: Partial<Message>,
+	): void {
+		const card = this.shellCards.get(toolUseId);
+		if (card) {
+			this.shellCards.delete(toolUseId);
+			if (row?.id && rowMetadata(row).background) {
+				// The placeholder of a background call: the command is still running.
+				if (card.status === "pending") {
+					void this.send({
+						sessionUpdate: "tool_call_update",
+						toolCallId: card.acpId,
+						status: "in_progress",
+					});
+				}
+				card.status = "in_progress";
+				this.backgroundCards.set(row.id, { callId: toolUseId, card });
+				return;
+			}
+			this.finishShellCard(toolUseId, card, content, exitCode ?? null, row);
+			return;
+		}
 		const turn = this.turn;
 		if (!turn || turn.resolved) return;
 		const acpId = turn.acpToolCallIds.get(toolUseId);
@@ -569,6 +891,7 @@ export class AcpSession {
 		// Zed-facing id: session-unique even when the model reuses a per-request id
 		// across turns (Responses API call_1). The daemon-facing call_id below
 		// stays raw so the daemon pairs the result to its dispatch.
+		this.forgetEndedShellCard(callId);
 		const acpId = this.acpClientToolCallId(callId);
 		const kind = toolNameToKind(toolName);
 		const title = toolCallTitle(toolName, args);
@@ -656,8 +979,14 @@ export class AcpSession {
 				},
 			);
 			const status: ToolCallStatus = result.isError ? "failed" : "completed";
+			// The editor gets the full output; the daemon still gets the pointer.
 			const shellOutput = isShellToolName(toolName)
-				? shellTerminalOutput(toolName, acpId, result.content, this.deps.shell)
+				? shellTerminalOutput(
+						toolName,
+						acpId,
+						await resolveShellOutput(resultText(result.content), { kind: "local" }),
+						this.deps.shell,
+					)
 				: null;
 			// A diff sent in the pending frame is the editor's rendered
 			// representation of the change. ACP tool_call_update content
@@ -673,7 +1002,7 @@ export class AcpSession {
 				toolCallId: acpId,
 				status,
 				...(shellOutput
-					? { _meta: shellOutput.meta, rawOutput: shellOutput.rawOutput }
+					? shellOutput
 					: preservesDiff
 						? {}
 						: { content: toolResultToAcpContent(result.content) }),
@@ -859,7 +1188,7 @@ export class AcpSession {
 			});
 		}
 		this.turn = null;
-		turn.resolve({ stopReason });
+		this.afterSettled(() => turn.resolve({ stopReason }));
 	}
 
 	/**
@@ -880,7 +1209,7 @@ export class AcpSession {
 			});
 		}
 		this.turn = null;
-		turn.reject(err);
+		this.afterSettled(() => turn.reject(err));
 	}
 
 	/**
@@ -897,6 +1226,7 @@ export class AcpSession {
 			content: { type: "text", text: `\n\n${formatDaemonNotice(message)}` },
 		});
 		this.pendingClientToolCalls.clear();
+		this.endShellCards(true);
 		this.rejectTurn(RequestError.internalError(undefined, message));
 	}
 
