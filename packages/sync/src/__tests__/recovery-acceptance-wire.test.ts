@@ -20,6 +20,7 @@ import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport } from "../ws-transport.js";
 import { pruneWithRecoveryForTest } from "./prune-with-recovery.js";
 import { recoveryWalFixture } from "./recovery-wal-fixture.js";
+import { timed } from "./stall-trace.js";
 import { waitFor } from "./wait-helpers.js";
 
 const suite = getCryptoSuite("mlkem1024-mldsa87");
@@ -30,7 +31,24 @@ const other = "other";
 const spoke = "spoke";
 
 const poll = <T>(description: string, observe: () => T, isReady: (value: T) => boolean) =>
-	waitFor({ description, observe, isReady, timeoutMs: 5000, intervalMs: 5 });
+	timed(`wait for ${description}`, () =>
+		waitFor({ description, observe, isReady, timeoutMs: 5000, intervalMs: 5 }),
+	);
+
+/** Separates the synchronous start (SQLite reads, process creation) from the worker's run. */
+function tracedVerify(
+	label: string,
+	verify: typeof verifyRecoveryState,
+): typeof verifyRecoveryState {
+	return (...args) =>
+		timed(`${label} verification`, () => {
+			let pending: ReturnType<typeof verifyRecoveryState> | undefined;
+			timed(`${label} verification start`, () => {
+				pending = verify(...args);
+			});
+			return pending as ReturnType<typeof verifyRecoveryState>;
+		});
+}
 
 async function setup(
 	verifyRecovery: typeof verifyRecoveryState = verifyRecoveryState,
@@ -75,7 +93,7 @@ async function setup(
 			siteId: "hub",
 			isHub: true,
 			eventBus: new TypedEventEmitter(),
-			verifyRecovery,
+			verifyRecovery: tracedVerify("hub", verifyRecovery),
 			recoveryNow,
 			recoveryMonotonicNow,
 		});
@@ -192,21 +210,23 @@ async function setup(
 			const before = await fixture.connect();
 			await before.close();
 			const through = fixture.write("pruned");
-			expect(
+			const pruned = timed("prune", () =>
 				pruneWithRecoveryForTest(hubDb, through, (id) => hub.transport.canPrunePastAck(id)),
-			).toEqual({ deleted: 1 });
+			);
+			expect(pruned).toEqual({ deleted: 1 });
 			fixture.write("retained");
 			// Transfer is a separate slice. Stage both sides with the existing local
 			// merge fixture and obtain the spoke's independent proof before requesting
 			// verification; the hub must never hand out its digest as the answer.
-			await mergeRecoveryState(hubDb, peerDb, { role: "hub", siteId: "hub" });
+			await timed("merge", () => mergeRecoveryState(hubDb, peerDb, { role: "hub", siteId: "hub" }));
+			const verifySpoke = tracedVerify("spoke", verifyRecoveryState);
 			return {
 				kind: "verify",
 				peerSiteId: spoke,
 				first_missed_hlc: through,
 				pruned_through_hlc: through,
 				digestVersion: DIGEST_VERSION,
-				digest: (await verifyRecoveryState(peerDb.filename)).digest,
+				digest: (await verifySpoke(peerDb.filename)).digest,
 			} as const;
 		},
 		write(id: string) {
@@ -237,9 +257,11 @@ async function setup(
 			for (const socket of sockets) socket.close();
 			hub.server.stop(true);
 			hub.transport.stop();
-			await hub.transport.waitForRecoveryIdle?.();
-			hubDb.close();
-			peerDb.close();
+			await timed("recovery idle at teardown", () => hub.transport.waitForRecoveryIdle());
+			timed("close databases", () => {
+				hubDb.close();
+				peerDb.close();
+			});
 			wal[Symbol.dispose]();
 		},
 	};
@@ -537,9 +559,9 @@ test("a wrong digest is rejected without issuing a receipt", async () => {
 		kind: "result",
 		status: "digest-mismatch",
 	});
-	await f.transport.waitForRecoveryIdle();
+	await timed("recovery idle after mismatch", () => f.transport.waitForRecoveryIdle());
 	f.closeFromHub();
-	await client.closed;
+	await timed("socket close after mismatch", () => client.closed);
 	expect(recoveryReplies(client)).toEqual([{ kind: "result", status: "digest-mismatch" }]);
 	expect(recoveryState(f)).toEqual(before);
 }, 10000);

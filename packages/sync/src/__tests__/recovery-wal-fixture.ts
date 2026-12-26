@@ -4,18 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMetricsSchema, applySchema } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { timed } from "./stall-trace.js";
 
 export function recoveryWalFixture() {
 	const dir = mkdtempSync(join(tmpdir(), "bound-recovery-wal-"));
 	const initialized = new Set<string>();
 	return {
 		open(name: string) {
-			const db = new Database(join(dir, `${name}.sqlite`));
+			const db = timed(`create ${name} database`, () => new Database(join(dir, `${name}.sqlite`)));
 			try {
 				db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
 				if (!initialized.has(name)) {
-					applySchema(db);
-					applyMetricsSchema(db);
+					timed(`apply ${name} schema`, () => {
+						applySchema(db);
+						applyMetricsSchema(db);
+					});
 					initialized.add(name);
 				}
 				return db;
@@ -25,7 +28,7 @@ export function recoveryWalFixture() {
 			}
 		},
 		[Symbol.dispose]() {
-			cleanupTmpDirSync(dir);
+			timed("remove fixture directory", () => cleanupTmpDirSync(dir));
 		},
 	};
 }
