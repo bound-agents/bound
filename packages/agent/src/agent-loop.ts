@@ -5,7 +5,7 @@ import {
 	resolveEffectiveModelHint,
 	resolveModelPromptAdditionText,
 } from "@bound/core";
-import type { ContentBlock } from "@bound/llm";
+import type { ContentBlock, LLMMessage } from "@bound/llm";
 import type { ContextDebugInfo, ContextSection } from "@bound/shared";
 import { composeModelSystemPromptSuffix, countContentTokens, formatError } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -91,6 +91,9 @@ function getTracer() {
 export class MainAgentLoop extends BoundAgentLoop {
 	protected _visionAdvisoryEmitted?: Set<string>;
 
+	/** The varying-tail object in the accepted frame's messages; refreshes replace it by identity. */
+	private currentTail: LLMMessage | undefined;
+
 	/**
 	 * Accessor for this thread's cached turn state. Lives in ctx.turnStateStore
 	 * so it survives MainAgentLoop instance teardown (e.g. across client-tool
@@ -134,7 +137,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 	 *
 	 * This helper rebuilds the varying volatile tail and refreshes
 	 * `lastContextDebug.{totalEstimated,sections}` to reflect the current
-	 * wire payload. The dev message is replaced in place; the bridge
+	 * wire payload. The tail object is replaced in place; the bridge
 	 * tail-emits dev regardless of array position so positional
 	 * invariance is fine. Stable prefix sections (system, skill-context,
 	 * volatile-prefix, tools) are preserved unchanged.
@@ -163,25 +166,19 @@ export class MainAgentLoop extends BoundAgentLoop {
 			assistantMessageText: extractAssistantSeedText(llmMessages),
 		});
 
-		// Replace the LAST developer-role message — that's the
-		// volatile-tail produced by Stage 5.5 of context-assembly. There
-		// may be additional developer messages earlier in `llmMessages`:
-		// in particular, Stage 7 ancient/middle markers or purge stubs at
-		// the head. Those head developers are byte-stable across inner-loop
-		// iterations and MUST NOT be touched here.
-		let tailDevIdx = -1;
-		for (let i = llmMessages.length - 1; i >= 0; i--) {
-			if (llmMessages[i].role === "developer") {
-				tailDevIdx = i;
-				break;
-			}
-		}
+		// Replace the tail by identity, never by role or position. Other developer
+		// messages must survive: telescope markers and purge stubs at the head are
+		// cached prefix bytes, and loop-guard warnings land after the tail.
+		const freshTail: LLMMessage = { role: "developer", content: freshVol.varyingContent };
+		let tailDevIdx = this.currentTail ? llmMessages.indexOf(this.currentTail) : -1;
 		if (tailDevIdx >= 0) {
-			llmMessages[tailDevIdx] = {
-				role: "developer",
-				content: freshVol.varyingContent,
-			};
+			llmMessages[tailDevIdx] = freshTail;
+		} else {
+			// The tail is gone from the list. Append a current one, after every
+			// cached byte, rather than guess which developer message to overwrite.
+			tailDevIdx = llmMessages.push(freshTail) - 1;
 		}
+		this.currentTail = freshTail;
 
 		if (!this.lastContextDebug) return;
 
@@ -495,7 +492,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 								assistantMessageText: extractAssistantSeedText(storedMessages),
 							}),
 					);
-					storedMessages.push({ role: "developer", content: volatileContext.varyingContent });
+					const warmTail: LLMMessage = {
+						role: "developer",
+						content: volatileContext.varyingContent,
+					};
+					storedMessages.push(warmTail);
 					const warmVolatileTailMs = performance.now() - warmVolatileStartedAt;
 					const warmBudgetStartedAt = performance.now();
 
@@ -595,6 +596,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 							}),
 						};
 						this.lastContextDebug = contextDebug;
+						this.currentTail = warmTail;
 						this.ctx.logger.info("[agent-loop] Cache path selected", {
 							path: "warm",
 							reason: "warm-eligible",
@@ -760,6 +762,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 			assemblyNowMs,
 		});
 		this.lastContextDebug = contextDebug;
+		this.currentTail = result.tailMessage;
 		this.ctx.logger.info("[agent-loop] Cache path selected", {
 			path: "cold",
 			reason: cachePathReason,

@@ -39,6 +39,7 @@ import { ModelRouter } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { MainAgentLoop } from "../agent-loop";
+import type { BoundPreparedFrame } from "../bound-agent-loop";
 
 let globalTmpDir: string;
 let globalDb: Database;
@@ -760,7 +761,7 @@ describe("inner-loop temporal-frame coherence", () => {
 		// leaving the actual TAIL volatile-tail stale.
 		//
 		// The contract: `refreshVolatileTailForNextTurn` MUST replace the
-		// LAST developer (the volatile-tail), not the first. The HEAD
+		// volatile-tail object itself, not the first developer. The HEAD
 		// telescope developer stays untouched so its byte-stable content
 		// keeps the provider's cache prefix matching turn-over-turn.
 		//
@@ -908,6 +909,177 @@ describe("inner-loop temporal-frame coherence", () => {
 		const call2Head = call2Devs.find((c) => c.includes(summaryMarker));
 		expect(call2Head).toBe(call1Head);
 	});
+
+	// #641 B1: a loop-guard warning is pushed after the tail, so it is the last
+	// developer message when the next call refreshes. The refresh must replace the
+	// tail object itself, leaving the warning for the model to read.
+	for (const guard of [
+		{ name: "duplicate-call", exitCode: 0, command: () => "echo same", marker: "You have issued" },
+		{
+			name: "identical-error",
+			exitCode: 1,
+			command: (i: number) => `false ${i}`,
+			marker: "has returned the same error",
+		},
+	]) {
+		it(`delivers the ${guard.name} loop-guard warning and refreshes the tail`, async () => {
+			seedThreadWithUserMessage(globalThreadId, "Keep trying");
+			const advisoryTitle = `guard-refresh-${randomUUID()}`;
+			const mockBackend = new MockLLMBackend();
+			const usage = {
+				input_tokens: 100,
+				output_tokens: 5,
+				cache_write_tokens: null,
+				cache_read_tokens: null,
+				estimated: false,
+			};
+			for (let i = 0; i < 8; i++) {
+				mockBackend.pushResponseWithPostHook(
+					async function* () {
+						yield { type: "tool_use_start" as const, id: `guard-${i}`, name: "bash" };
+						yield {
+							type: "tool_use_args" as const,
+							id: `guard-${i}`,
+							partial_json: JSON.stringify({ command: guard.command(i) }),
+						};
+						yield { type: "tool_use_end" as const, id: `guard-${i}` };
+						yield { type: "done" as const, usage };
+					},
+					() => {
+						const now = new Date().toISOString();
+						globalDb.run(
+							"INSERT INTO advisories (id, type, status, title, detail, proposed_at, resolved_at, created_by, modified_at, deleted) VALUES (?, 'general', 'applied', ?, 'd', ?, ?, 'other-site', ?, 0)",
+							[randomUUID(), `${advisoryTitle}-${i}-end`, now, now, now],
+						);
+					},
+				);
+			}
+			const sandbox = {
+				exec: async () => ({ stdout: "out", stderr: "same failure", exitCode: guard.exitCode }),
+			};
+			await new MainAgentLoop(makeCtx(), sandbox, createMockRouter(mockBackend), {
+				threadId: globalThreadId,
+				userId: globalUserId,
+			}).run();
+
+			const nudgeRow = globalDb
+				.query(
+					"SELECT count(*) AS n FROM messages WHERE thread_id = ? AND role = 'developer' AND content LIKE '[Loop guard]%'",
+				)
+				.get(globalThreadId) as { n: number };
+			expect(nudgeRow.n).toBe(1);
+
+			const devTexts = mockBackend
+				.getCapturedMessages()
+				.map((call) => call.filter((m) => m.role === "developer").map((m) => String(m.content)));
+			const warned = devTexts.findIndex((devs) => devs.some((d) => d.includes(guard.marker)));
+			expect(warned).toBeGreaterThan(0);
+			// Every inner call carries exactly one tail, and it is the current one.
+			for (let call = 1; call < devTexts.length && call < 8; call++) {
+				const tails = devTexts[call].filter((d) => d.includes("<live-state"));
+				if (tails.length === 0) continue; // after-run summary call
+				expect(tails).toHaveLength(1);
+				expect(tails[0]).toContain(`${advisoryTitle}-${call - 1}-end`);
+			}
+			// The warning stays in place on the call after it, too.
+			expect(devTexts[warned + 1]?.some((d) => d.includes(guard.marker))).toBe(true);
+		});
+	}
+
+	// #882 B1: the refresh tracks the tail object, on warm frames as well as cold,
+	// and restores a tail that something removed from the message list.
+	for (const scenario of [
+		{ name: "keeps a later developer message on a warm frame", removeTail: false },
+		{ name: "re-adds the tail when it is missing from a warm frame", removeTail: true },
+	]) {
+		it(scenario.name, async () => {
+			seedThreadWithUserMessage(globalThreadId, "First request");
+			const ctx = makeCtx();
+			const config = { threadId: globalThreadId, userId: globalUserId };
+			const usage = {
+				input_tokens: 100,
+				output_tokens: 5,
+				cache_write_tokens: null,
+				cache_read_tokens: null,
+				estimated: false,
+			};
+			async function* reply(): AsyncGenerator<StreamChunk> {
+				yield { type: "text", content: "Done." };
+				yield { type: "done", usage };
+			}
+			const coldBackend = new MockLLMBackend();
+			coldBackend.pushResponse(reply);
+			await new MainAgentLoop(
+				ctx,
+				createMockSandbox(),
+				createMockRouter(coldBackend),
+				config,
+			).run();
+
+			const now = new Date().toISOString();
+			globalDb.run(
+				"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted) VALUES (?, ?, 'user', 'Second request', ?, ?, 'local', 0)",
+				[randomUUID(), globalThreadId, now, now],
+			);
+
+			const advisoryTitle = `warm-refresh-${randomUUID()}`;
+			const warmBackend = new MockLLMBackend();
+			warmBackend.pushResponseWithPostHook(
+				async function* () {
+					yield { type: "tool_use_start" as const, id: "warm-1", name: "bash" };
+					yield {
+						type: "tool_use_args" as const,
+						id: "warm-1",
+						partial_json: JSON.stringify({ command: "echo warm" }),
+					};
+					yield { type: "tool_use_end" as const, id: "warm-1" };
+					yield { type: "done" as const, usage };
+				},
+				() => {
+					const at = new Date().toISOString();
+					globalDb.run(
+						"INSERT INTO advisories (id, type, status, title, detail, proposed_at, resolved_at, created_by, modified_at, deleted) VALUES (?, 'general', 'applied', ?, 'd', ?, ?, 'other-site', ?, 0)",
+						[randomUUID(), advisoryTitle, at, at, at],
+					);
+				},
+			);
+			warmBackend.pushResponse(reply);
+
+			const cachePaths: Array<string | undefined> = [];
+			class EditedFrameLoop extends MainAgentLoop {
+				protected override async prepareTurn(
+					turn: number,
+					frame: BoundPreparedFrame,
+				): Promise<void> {
+					cachePaths.push(frame.assembled.debug.cachePath);
+					if (turn === 2) {
+						if (scenario.removeTail) {
+							const tailIdx = frame.messages.findLastIndex((m) => m.role === "developer");
+							frame.messages.splice(tailIdx, 1);
+						}
+						frame.messages.push({ role: "developer", content: "LATER-DEVELOPER-MESSAGE" });
+					}
+					await super.prepareTurn(turn, frame);
+				}
+			}
+			await new EditedFrameLoop(
+				ctx,
+				createMockSandbox(),
+				createMockRouter(warmBackend),
+				config,
+			).run();
+
+			expect(cachePaths.slice(0, 2)).toEqual(["warm", "warm"]);
+			const devs = warmBackend
+				.getCapturedMessages()[1]
+				.filter((m) => m.role === "developer")
+				.map((m) => String(m.content));
+			expect(devs).toContain("LATER-DEVELOPER-MESSAGE");
+			const tails = devs.filter((d) => d.includes("<live-state"));
+			expect(tails).toHaveLength(1);
+			expect(tails[0]).toContain(advisoryTitle);
+		});
+	}
 
 	it("places a rolling cachePoint on each inner-loop iteration after the first", async () => {
 		// Live regression observed via the agent-harness on

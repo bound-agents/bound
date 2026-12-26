@@ -559,6 +559,11 @@ export interface ContextAssemblyResult {
 	/** Stable system prompt (persona + orientation + skill body). Passed as the `system` param to drivers. */
 	systemPrompt: string;
 	debug: ContextDebugInfo;
+	/**
+	 * The varying-tail object in `messages`, for callers that replace it by
+	 * identity. Undefined only when a no-history assembly had nothing to render.
+	 */
+	tailMessage?: LLMMessage;
 	/** Volatile context token estimate for warm-path reuse */
 	volatileTokenEstimate?: number;
 }
@@ -1734,6 +1739,8 @@ function assembleContextInner(
 	// Enrichment state — shared between Stage 6 volatile context and Stage 7 budget check
 	let enrichmentBaseline: string | undefined;
 	let enrichmentMessageIndex = -1;
+	// The varying tail as placed in `assembled`; reassigned if budget pressure rebuilds it.
+	let tailMessage: LLMMessage | undefined;
 	// Indices into the varying-only buffer (used by budget-pressure splice
 	// after the suffix-prefix split, because the developer tail message now
 	// holds varying content only).
@@ -2284,7 +2291,8 @@ Original output was too large for the context window. If you need the full conte
 		// volatile content (prefix + enrichment + Live State), leaving any
 		// trailing operator/platform instruction OUTSIDE the envelope as the
 		// last word (those are user intent, not internal state to downplay).
-		assembled.push({ role: "developer", content: volatileCtx.varyingContent });
+		tailMessage = { role: "developer", content: volatileCtx.varyingContent };
+		assembled.push(tailMessage);
 
 		suffixContent = volatileCtx.varyingContent;
 		enrichmentBaseline = volatileCtx.baseline;
@@ -2455,13 +2463,14 @@ Original output was too large for the context window. If you need the full conte
 			// internal lines, keep trailing operator/platform instructions
 			// outside. `allVaryingLines` stays the raw (unwrapped) array so the
 			// budget-pressure splice indices remain valid.
-			assembled.push({
+			tailMessage = {
 				role: "developer",
 				content: envelopeVaryingTail(varyingTailLines, {
 					platformInstructions: params.platformInstructions,
 					systemPromptAddition: params.systemPromptAddition,
 				}),
-			});
+			};
+			assembled.push(tailMessage);
 			allVaryingLines = varyingTailLines;
 		}
 	}
@@ -2604,13 +2613,14 @@ Original output was too large for the context window. If you need the full conte
 				// Re-apply the <volatile-context half="varying"> envelope
 				// to the rebuilt tail; trailing operator/platform instructions
 				// (still the last lines of rebuiltVarying) stay outside it.
-				assembled[devIdx] = {
+				tailMessage = {
 					role: "developer",
 					content: envelopeVaryingTail(rebuiltVarying, {
 						platformInstructions: params.platformInstructions,
 						systemPromptAddition: params.systemPromptAddition,
 					}),
 				};
+				assembled[devIdx] = tailMessage;
 			} else if (params.noHistory) {
 				// noHistory: developer tail is varying-only by construction.
 				// Replace with reduced varying lines + trailing connector
@@ -2625,13 +2635,14 @@ Original output was too large for the context window. If you need the full conte
 					noHistVaryingLines.push("");
 					noHistVaryingLines.push(params.systemPromptAddition);
 				}
-				assembled[devIdx] = {
+				tailMessage = {
 					role: "developer",
 					content: envelopeVaryingTail(noHistVaryingLines, {
 						platformInstructions: params.platformInstructions,
 						systemPromptAddition: params.systemPromptAddition,
 					}),
 				};
+				assembled[devIdx] = tailMessage;
 			}
 		}
 
@@ -3024,6 +3035,7 @@ Original output was too large for the context window. If you need the full conte
 			return {
 				messages: truncatedMessages,
 				systemPrompt,
+				tailMessage,
 				...(suffixContent !== undefined
 					? { volatileTokenEstimate: countTokens(suffixContent) }
 					: {}),
@@ -3088,6 +3100,7 @@ Original output was too large for the context window. If you need the full conte
 	return {
 		messages: outMessages,
 		systemPrompt,
+		tailMessage,
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),
 		debug: {
 			contextWindow: contextWindow,
