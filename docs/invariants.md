@@ -49,7 +49,7 @@ Connections enable `PRAGMA foreign_keys = ON`, and synced tables must never decl
 
 ### 5. OCC filesystem
 
-`persistWorkspaceChanges()` (`packages/sandbox/src/fs-persist.ts`) compares pre-snapshot and stored SHA-256 content hashes (hash-to-hash, never hash against raw text), writes updates inside `BEGIN IMMEDIATE`, and emits `file:changed` only after `COMMIT`.
+`persistWorkspaceChanges()` (`packages/sandbox/src/fs-persist.ts`) compares pre-snapshot and stored SHA-256 content hashes (hash-to-hash, never hash against raw text), writes updates inside `BEGIN IMMEDIATE`, and emits `file:changed` only after `COMMIT`. A change it could not store keeps its old baseline and is reported; live-workspace callers go through `saveWorkspaceEdits()`, which tracks that.
 
 ### 6. Events after commit
 

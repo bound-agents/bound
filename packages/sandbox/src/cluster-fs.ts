@@ -1,16 +1,21 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
+	findFileByPathActive,
 	findFileIdByPathActive,
 	listWorkspaceFiles,
 	listWorkspaceFilesModifiedSince,
 } from "@bound/core";
+import { addNews, unsavedEditsOf } from "./unsaved-edits";
 import { type IFileSystem, InMemoryFs, MountableFs } from "./vfs";
 
-/** Whether `err` is an expected filesystem error (ENOENT or EISDIR). */
+/**
+ * Whether `err` means the path holds no file content: missing, a directory, or a
+ * symlink that never resolves. One such link must not fail the whole snapshot.
+ */
 function isExpectedFsError(err: unknown): boolean {
 	const code = (err as NodeJS.ErrnoException)?.code;
-	return code === "ENOENT" || code === "EISDIR";
+	return code === "ENOENT" || code === "EISDIR" || code === "ELOOP" || code === "ENOTDIR";
 }
 
 export interface ClusterFsConfig {
@@ -112,7 +117,7 @@ export const REFUSAL_CAPTURE_ROOT = "/home/user/.refusal-captures";
 
 const HOME = "/home/user";
 
-const isCapturePath = (path: string) =>
+export const isCapturePath = (path: string) =>
 	path === REFUSAL_CAPTURE_ROOT || path.startsWith(`${REFUSAL_CAPTURE_ROOT}/`);
 
 /** Host-side access to a ClusterFs's capture directory, which its public API cannot write. */
@@ -324,8 +329,8 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * path the filesystem refuses (a symlink can lead into the capture directory);
  * throwing would stop every later row from loading.
  */
-async function writeFileRow(
-	fs: MountableFs,
+export async function writeFileRow(
+	fs: IFileSystem,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
 ): Promise<void> {
 	const content = decodeFileContent(row.content, row.is_binary);
@@ -376,6 +381,11 @@ export async function hydrateWorkspace(fs: MountableFs, db: Database): Promise<v
  *
  * Binary rows are decoded via {@link decodeFileContent}.
  *
+ * A row is not loaded over an edit the last save could not store: that edit
+ * exists nowhere else. The row is loaded once the edit is resolved without
+ * replacing it. A postponed deletion holds no content, so a newer row ends it
+ * and is loaded at once.
+ *
  * Returns the new cursor: the wall-clock time captured BEFORE the SELECT. Any
  * row written during the scan is therefore re-pulled on the next pass rather
  * than skipped — re-pulls are idempotent (same bytes, before the OCC snapshot),
@@ -388,7 +398,30 @@ export async function rehydrateWorkspaceIncremental(
 ): Promise<string> {
 	const cursor = new Date().toISOString();
 	settleRemovedCaptures(fs, db);
+	const { edits, refetch, abandoned } = unsavedEditsOf(fs);
+	for (const path of refetch) {
+		if (!edits.has(path)) {
+			const row = findFileByPathActive(db, path);
+			if (row) await writeFileRow(fs, row);
+		}
+		refetch.delete(path);
+	}
 	for (const row of listWorkspaceFilesModifiedSince(db, sinceIso)) {
+		const edit = edits.get(row.path);
+		if (edit) {
+			const bytes = decodeFileContent(row.content, row.is_binary);
+			const hash = createHash("sha256").update(bytes).digest("hex");
+			if (hash === edit.savedHash) continue;
+			if (edit.hash !== undefined || (await fs.exists(row.path))) {
+				edit.peerChanged = true;
+				continue;
+			}
+			// A save may have settled the record during the await.
+			if (edits.get(row.path) === edit) {
+				edits.delete(row.path);
+				addNews(abandoned, edit, row.path);
+			}
+		}
 		await writeFileRow(fs, row);
 	}
 

@@ -23,6 +23,7 @@ import {
 	MainAgentLoop,
 	resolveClientSessionHost,
 	resolveTopologyRole,
+	trackFilePath,
 	WebSearchService,
 } from "@bound/agent";
 import type { AppContext, VaultKeyResolver } from "@bound/core";
@@ -36,14 +37,33 @@ import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
 	type ClusterFsResult,
 	createVfsRehydrator,
+	hasUnsavedWork,
 	loopContextStorage,
 	type McpAppBinding,
 	type McpCallRecord,
-	persistWorkspaceChanges,
+	saveWorkspaceEdits,
 	snapshotWorkspace,
 } from "@bound/sandbox";
 import type { DaemonControl, NetworkPolicyLayer } from "@bound/shared";
 import type { SandboxResult } from "./sandbox.js";
+
+/** Keep the file-to-thread record with the thread that made an edit another writer's save stored. */
+export function creditFileOwner(
+	ctx: Pick<AppContext, "db" | "siteId"> & { logger: { warn: AppContext["logger"]["warn"] } },
+) {
+	return (path: string, owner: string): void => {
+		if (owner.startsWith("terminal:")) return;
+		try {
+			trackFilePath(ctx.db, path, owner, ctx.siteId);
+		} catch (error) {
+			ctx.logger.warn("Failed to track file path", {
+				filePath: path,
+				threadId: owner,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
+}
 
 /** The single bash tool definition shared by all agent loops. */
 export const sandboxTool: ToolDefinition = {
@@ -288,9 +308,24 @@ export function createAgentLoopFactory(
 	 * pre-snapshot, so concurrent loops (and an aux nested in a main loop) never
 	 * share FS-persist baselines.
 	 */
-	const createLoopSandbox = (store: { threadId: string; taskId?: string }) => {
+	const createLoopSandbox = (store: {
+		threadId: string;
+		taskId?: string;
+		parentThreadId?: string;
+	}) => {
 		let preSnapshot: Map<string, string> | null = null;
 		let preVersion = -1;
+		const saveTarget = (fs: ClusterFsResult["fs"]) => ({
+			db: appContext.db,
+			siteId: appContext.siteId,
+			eventBus: appContext.eventBus,
+			fs,
+			writer: store.threadId,
+			dispatchedBy: store.parentThreadId,
+			onStoredForOwner: creditFileOwner(appContext),
+			warn: (message: string, context: Record<string, unknown>) =>
+				appContext.logger.warn(`[workspace] ${message}`, context),
+		});
 		// Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
 		const builtInTools = clusterFsObj ? createBuiltInTools(clusterFsObj.fs) : undefined;
@@ -384,21 +419,20 @@ export function createAgentLoopFactory(
 							previousHash && previousHash !== after.get(path)
 								? new Map([[path, previousHash]])
 								: new Map<string, string>();
-						const persisted = await persistWorkspaceChanges(
-							appContext.db,
-							appContext.siteId,
+						const saved = await saveWorkspaceEdits({
+							...saveTarget(fs),
 							before,
 							after,
-							appContext.eventBus,
-							{ createdBy: findThreadOwnerId(appContext.db, store.threadId) },
-							fs,
-						);
-						if (!persisted.ok) throw persisted.error;
-						if (persisted.value.changes === 0 && persisted.value.conflicts > 0) {
+							covers: (candidate) => candidate === path,
+							// Only this caller wrote the file, so its user is known (#865).
+							createdBy: findThreadOwnerId(appContext.db, store.threadId),
+						});
+						if (saved.changes === 0 && saved.conflictPaths.length > 0) {
 							// The stored file was kept, e.g. because another user owns it (#865).
-							// Undo the write so the end-of-loop flush cannot store it there.
-							if (replaced) await fs.writeFile(path, replaced);
-							else await fs.rm(path, { force: true });
+							// Undo the write so the end-of-loop flush cannot store it there. If it
+							// repeated a refused edit, the save has undone it already.
+							if (!replaced) await fs.rm(path, { force: true });
+							else if (!Buffer.from(content).equals(replaced)) await fs.writeFile(path, replaced);
 						}
 						const hash = after.get(path);
 						if (!hash || findFileByPathActive(appContext.db, path)?.content !== content) {
@@ -421,27 +455,24 @@ export function createAgentLoopFactory(
 					return { changes: 0 };
 				}
 				// No mutation started or settled since the pre-snapshot, so the
-				// post-snapshot would equal it and the diff would be empty.
-				if (preVersion === clusterFsObj.getMutationVersion()) {
+				// post-snapshot would equal it and the diff would be empty. An edit an
+				// earlier save could not store is already in both, and still needs a retry.
+				if (
+					preVersion === clusterFsObj.getMutationVersion() &&
+					!hasUnsavedWork(clusterFsObj.fs, store.threadId)
+				) {
 					return { changes: 0, changedPaths: [] };
 				}
 				const post = await clusterFsObj.snapshot();
-				const postSnapshot = post.hashes;
-				const result = await persistWorkspaceChanges(
-					appContext.db,
-					appContext.siteId,
-					preSnapshot,
-					postSnapshot,
-					appContext.eventBus,
-					undefined,
-					clusterFsObj.fs,
-				);
-				preSnapshot = postSnapshot;
+				const saved = await saveWorkspaceEdits({
+					...saveTarget(clusterFsObj.fs),
+					before: preSnapshot,
+					after: post.hashes,
+				});
+				// Unsaved edits keep their own baseline, so this one can advance.
+				preSnapshot = post.hashes;
 				preVersion = post.version;
-				if (!result.ok) {
-					return { changes: 0 };
-				}
-				return result.value;
+				return saved;
 			},
 			builtInTools,
 		};
@@ -458,7 +489,10 @@ export function createAgentLoopFactory(
 		const auxCap = new ConcurrentCap(20);
 
 		const rawAuxLoopRunner: ToolContext["auxLoopRunner"] = async (params) => {
-			const auxSandbox = createLoopSandbox({ threadId: params.threadId });
+			const auxSandbox = createLoopSandbox({
+				threadId: params.threadId,
+				parentThreadId: params.parentThreadId,
+			});
 			// #558: the nested loop observes BOTH brake lines — the dispatching
 			// loop's own signal and a Yard caller's tree signal (deadline, parent
 			// abort, run teardown).

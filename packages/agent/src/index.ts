@@ -51,8 +51,10 @@ export type { AssemblyClock, AssemblyContext, ContextParams } from "./context-as
 export { assembleContext, frozenClock, realTimeClock } from "./context-assembly";
 export * from "./credentials/index.js";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
+export { trackFilePath } from "./file-thread-tracker";
 export { createGuestLayerRelayReader } from "./guest-layer-relay";
 export { extractInboundTurnContext, HandleMessageTracker } from "./handle-message-tracker";
+export { describeHeldDeletions } from "./held-deletions";
 export { createStdioMcpAppProxy, type StdioMcpAppProxy } from "./mcp-app-stdio-bridge";
 export {
 	ClusterAwareMcpTokenStore,

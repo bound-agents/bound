@@ -7,9 +7,11 @@ import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { MemoryFs } from "unkernel";
-import { createClusterFs } from "../cluster-fs";
+import { createClusterFs, snapshotWorkspace } from "../cluster-fs";
+import { saveWorkspaceEdits } from "../fs-persist";
 import { clampPtySize, spawnGuestPty, UNKERNEL_PTY_TERM } from "../unkernel/executor";
 import { createUnkernelPtySession, type PtyKernelModule } from "../unkernel/pty-session";
+import { unsavedEditsOf } from "../unsaved-edits";
 
 // Any existing file: the kernel module is faked, so only readFileSync must succeed.
 const FAKE_KERNEL_PATH = import.meta.path;
@@ -406,6 +408,317 @@ describe("createUnkernelPtySession (#613)", () => {
 		expect(db.query("SELECT content FROM files WHERE id = ?").get(path)).toEqual({
 			content: "other",
 		});
+		db.close();
+	});
+
+	test("records the files that fit, reports an oversized one once, and retries it (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const h = harness();
+		const reported: string[][] = [];
+		const logged: unknown[] = [];
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus: new TypedEventEmitter(),
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+			onUnsaved: (files) => reported.push(files.map(({ path }) => path)),
+			warn: (_message, context) => logged.push(context.path),
+		});
+		const stored = () =>
+			(db.query("SELECT path FROM files ORDER BY path").all() as Array<{ path: string }>).map(
+				({ path }) => path,
+			);
+		h.state.guest!.guestWrite("/big.txt", "x".repeat(1024 * 1024 + 1));
+		h.state.guest!.guestWrite("/small.txt", "s");
+		await session.flush();
+		expect(stored()).toEqual(["/home/user/small.txt"]);
+		h.state.guest!.guestWrite("/other.txt", "o");
+		await session.flush();
+		expect(reported).toEqual([["/home/user/big.txt"]]);
+		expect(logged).toEqual(["/home/user/big.txt"]);
+		h.state.guest!.guestWrite("/big.txt", "fits");
+		await session.flush();
+		expect(stored()).toEqual([
+			"/home/user/big.txt",
+			"/home/user/other.txt",
+			"/home/user/small.txt",
+		]);
+		await session.close();
+		db.close();
+	});
+
+	test("a flush does not store a move an agent makes while it runs (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const path = "/home/user/upload.bin";
+		await fs.writeFile(path, "only stored copy");
+		const now = new Date().toISOString();
+		db.query(
+			"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted) VALUES (?, ?, 'only stored copy', 0, 16, ?, ?, 0)",
+		).run(path, path, now, now);
+		const h = harness();
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus: new TypedEventEmitter(),
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+		});
+		const write = fs.writeFile.bind(fs);
+		fs.writeFile = async (...args) => {
+			fs.writeFile = write;
+			await fs.mv(path, "/tmp/upload.bin");
+			await write(...args);
+		};
+		h.state.guest!.guestWrite("/n.txt", "n");
+		await session.flush();
+		const rows = db.query("SELECT path FROM files WHERE deleted = 0 ORDER BY path").all();
+		expect(rows).toEqual([{ path: "/home/user/n.txt" }, { path }]);
+		await session.close();
+		db.close();
+	});
+
+	for (const [name, link, target] of [
+		["a link", "/home/user/config", "config.v1"],
+		["a link through a linked directory", "/home/user/config", "current/config.v1"],
+	] as const) {
+		test(`a flush saves an edit and a deletion seen through ${name} (#893)`, async () => {
+			const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+			const db = makeDb();
+			const eventBus = new TypedEventEmitter();
+			const nested = target.includes("/");
+			if (nested) await fs.symlink("releases", "/home/user/current");
+			const real = nested ? "/releases/config.v1" : "/config.v1";
+			await fs.writeFile(`/home/user${real}`, "one");
+			await fs.symlink(target, link);
+			await saveWorkspaceEdits({
+				db,
+				siteId: "s",
+				fs,
+				before: new Map(),
+				after: await snapshotWorkspace(fs),
+				eventBus,
+				writer: "thread-a",
+			});
+			const rows = () =>
+				db.query("SELECT path, content FROM files WHERE deleted = 0 ORDER BY path").all();
+			const h = harness();
+			const session = await createUnkernelPtySession({
+				clusterFs: fs,
+				eventBus,
+				persistence: { db, siteId: "s" },
+				loadModule: h.loadModule,
+				kernelPath: FAKE_KERNEL_PATH,
+				flushDebounceMs: 10_000,
+			});
+			h.state.guest!.guestWrite(real, "two");
+			await session.flush();
+			expect(rows()).toEqual([
+				{ path: link, content: "two" },
+				{ path: `/home/user${real}`, content: "two" },
+			]);
+			h.state.guest!.guestRemove(real);
+			await session.flush();
+			expect(rows()).toEqual([]);
+			await session.close();
+			db.close();
+		});
+	}
+
+	for (const change of ["an edit", "a deletion"] as const) {
+		test(`a flush saves ${change} seen through a path that crosses one link twice (#893)`, async () => {
+			const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+			const db = makeDb();
+			const eventBus = new TypedEventEmitter();
+			await fs.symlink("releases/v1", "/home/user/current");
+			await fs.writeFile("/home/user/releases/v1/shared", "one");
+			await fs.symlink("/home/user/current/shared", "/home/user/releases/v1/app");
+			await fs.symlink("current/app", "/home/user/cfg");
+			await saveWorkspaceEdits({
+				db,
+				siteId: "s",
+				fs,
+				before: new Map(),
+				after: await snapshotWorkspace(fs),
+				eventBus,
+				writer: "thread-a",
+			});
+			const rows = () =>
+				db.query("SELECT path, content FROM files WHERE deleted = 0 ORDER BY path").all();
+			const paths = ["cfg", "releases/v1/app", "releases/v1/shared"].map((p) => `/home/user/${p}`);
+			expect(rows()).toEqual(paths.map((path) => ({ path, content: "one" })));
+			const h = harness();
+			const session = await createUnkernelPtySession({
+				clusterFs: fs,
+				eventBus,
+				persistence: { db, siteId: "s" },
+				loadModule: h.loadModule,
+				kernelPath: FAKE_KERNEL_PATH,
+				flushDebounceMs: 10_000,
+			});
+			if (change === "an edit") h.state.guest!.guestWrite("/releases/v1/shared", "two");
+			else h.state.guest!.guestRemove("/releases/v1/shared");
+			await session.flush();
+			expect(rows()).toEqual(
+				change === "an edit" ? paths.map((path) => ({ path, content: "two" })) : [],
+			);
+			await session.close();
+			db.close();
+		});
+	}
+
+	test("a flush follows as many links as the filesystem does: 40, not 41 (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const eventBus = new TypedEventEmitter();
+		const link = (n: number) => `/home/user/link${String(n).padStart(2, "0")}`;
+		await fs.writeFile("/home/user/file", "one");
+		await fs.symlink("file", link(1));
+		for (let n = 2; n <= 41; n++) await fs.symlink(link(n - 1), link(n));
+		expect(await fs.readFile(link(40))).toBe("one");
+		await expect(fs.readFile(link(41))).rejects.toMatchObject({ code: "ELOOP" });
+		await saveWorkspaceEdits({
+			db,
+			siteId: "s",
+			fs,
+			before: new Map(),
+			after: await snapshotWorkspace(fs),
+			eventBus,
+			writer: "thread-a",
+		});
+		const rows = () =>
+			db.query("SELECT path, content FROM files WHERE deleted = 0 ORDER BY path").all();
+		const readable = ["/home/user/file", ...Array.from({ length: 40 }, (_, i) => link(i + 1))];
+		expect(rows()).toEqual(readable.map((path) => ({ path, content: "one" })));
+		const h = harness();
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus,
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+		});
+		h.state.guest!.guestWrite("/file", "two");
+		await session.flush();
+		expect(rows()).toEqual(readable.map((path) => ({ path, content: "two" })));
+		h.state.guest!.guestRemove("/file");
+		await session.flush();
+		expect(rows()).toEqual([]);
+		await session.close();
+		db.close();
+	});
+
+	test("a flush finishes when a file becomes a link loop while it runs (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const path = "/home/user/looping";
+		await fs.writeFile(path, "file");
+		const h = harness();
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus: new TypedEventEmitter(),
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+		});
+		const write = fs.writeFile.bind(fs);
+		let looped = false;
+		fs.writeFile = async (...args) => {
+			fs.writeFile = write;
+			await fs.rm(path);
+			await fs.symlink("back", path);
+			await fs.symlink("looping", "/home/user/back");
+			looped = true;
+			await write(...args);
+		};
+		h.state.guest!.guestWrite("/n.txt", "n");
+		await session.flush();
+		expect(looped).toBe(true);
+		expect(db.query("SELECT path FROM files WHERE deleted = 0").all()).toEqual([
+			{ path: "/home/user/n.txt" },
+		]);
+		await session.close();
+		db.close();
+	});
+
+	test("a closed terminal leaves nothing waiting to be told (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const eventBus = new TypedEventEmitter();
+		const h = harness();
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus,
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+		});
+		const agentSave = async (path: string) => {
+			const before = await snapshotWorkspace(fs);
+			await fs.writeFile(path, "fits");
+			await saveWorkspaceEdits({
+				db,
+				siteId: "s",
+				fs,
+				// The edit happened between runs, so this save is only a retry.
+				before: new Map([...before, [path, (await snapshotWorkspace(fs)).get(path) ?? ""]]),
+				after: await snapshotWorkspace(fs),
+				eventBus,
+				writer: "thread-a",
+			});
+		};
+		const big = "x".repeat(1024 * 1024 + 1);
+		h.state.guest!.guestWrite("/one.txt", big);
+		h.state.guest!.guestWrite("/two.txt", big);
+		await session.flush();
+		await agentSave("/home/user/one.txt");
+		const { savedLater } = unsavedEditsOf(fs);
+		expect(savedLater.size).toBe(1);
+		await session.close();
+		expect(savedLater.size).toBe(0);
+		await agentSave("/home/user/two.txt");
+		expect(savedLater.size).toBe(0);
+		db.close();
+	});
+
+	test("a flush that stores an agent's earlier edit reports its owner (#893)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const db = makeDb();
+		const eventBus = new TypedEventEmitter();
+		const path = "/home/user/agent.txt";
+		await fs.writeFile(path, "x".repeat(1024 * 1024 + 1));
+		await saveWorkspaceEdits({
+			db,
+			siteId: "s",
+			fs,
+			before: new Map(),
+			after: await snapshotWorkspace(fs),
+			eventBus,
+			writer: "thread-a",
+		});
+		await fs.writeFile(path, "fits");
+		const h = harness();
+		const credited: string[][] = [];
+		const session = await createUnkernelPtySession({
+			clusterFs: fs,
+			eventBus,
+			persistence: { db, siteId: "s" },
+			loadModule: h.loadModule,
+			kernelPath: FAKE_KERNEL_PATH,
+			flushDebounceMs: 10_000,
+			onStoredForOwner: (stored, owner) => credited.push([stored, owner]),
+		});
+		h.state.guest!.guestWrite("/n.txt", "n");
+		await session.flush();
+		expect(credited).toEqual([[path, "thread-a"]]);
+		await session.close();
 		db.close();
 	});
 

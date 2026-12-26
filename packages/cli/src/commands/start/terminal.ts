@@ -6,6 +6,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { describeHeldDeletions } from "@bound/agent";
 import {
 	checkUnkernelSupport,
 	createUnkernelPtySession,
@@ -15,6 +16,7 @@ import {
 } from "@bound/sandbox";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { type TerminalBackend, TerminalSessionManager } from "@bound/web";
+import { creditFileOwner } from "./agent-factory";
 
 export interface TerminalWiringDeps {
 	clusterFs: IFileSystem | null;
@@ -32,6 +34,15 @@ export interface TerminalWiringDeps {
 	/** Session factory override (tests). */
 	createSession?: typeof createUnkernelPtySession;
 	support?: () => { supported: boolean };
+}
+
+const quote = (path: string) => JSON.stringify(path.length > 120 ? `${path.slice(0, 120)}…` : path);
+
+/** Up to three items, then a count of the rest. */
+function list(items: string[]): string {
+	const shown = items.slice(0, 3);
+	if (items.length > shown.length) shown.push(`(+${items.length - shown.length} more)`);
+	return shown.join(", ");
 }
 
 /** The daemon's terminal manager, or null when this host cannot boot one. */
@@ -56,14 +67,23 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 					deps.logger.warn("terminal flush overwrote concurrent edits (last writer wins)", {
 						paths,
 					});
-					const shown = paths
-						.slice(0, 3)
-						.map((path) => JSON.stringify(path.length > 120 ? `${path.slice(0, 120)}…` : path));
-					if (paths.length > shown.length) shown.push(`(+${paths.length - shown.length} more)`);
-					reportNotice(`Terminal changes replaced concurrent edits: ${shown.join(", ")}`);
+					reportNotice(`Terminal changes replaced concurrent edits: ${list(paths.map(quote))}`);
 				},
 				onSkippedConflict: (paths) =>
 					deps.logger.warn("terminal flush skipped concurrent edits", { paths }),
+				onUnsaved: (files) =>
+					reportNotice(
+						`Not saved, and lost if Bound restarts: ${list(files.map(({ path, detail }) => `${quote(path)} (${detail})`))}`,
+					),
+				onSavedLater: (paths) => reportNotice(`Now saved: ${list(paths.map(quote))}`),
+				onHeldDeletions: (held) =>
+					reportNotice(describeHeldDeletions(held, (paths) => list(paths.map(quote)))),
+				onAbandonedDeletions: (paths) =>
+					reportNotice(
+						`Deletion abandoned, because the saved version changed while it waited; the newer file returns: ${list(paths.map(quote))}`,
+					),
+				onStoredForOwner: creditFileOwner(deps),
+				warn: (message, context) => deps.logger.warn(`[workspace] ${message}`, context),
 				onSyncError: (error) =>
 					deps.logger.warn("terminal workspace sync failed", {
 						error: error instanceof Error ? error.message : String(error),

@@ -117,6 +117,7 @@ import {
 } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
+import { describeHeldDeletions, type HeldDeletions } from "./held-deletions";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import {
@@ -290,7 +291,20 @@ export interface BashLike {
 		options?: Record<string, unknown>,
 	) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 	writeFile?: (path: string, content: string) => Promise<void>;
-	persistFs?: () => Promise<{ changes: number; changedPaths?: string[]; conflictPaths?: string[] }>;
+	persistFs?: () => Promise<{
+		changes: number;
+		changedPaths?: string[];
+		conflictPaths?: string[];
+		/** Edits that could not be stored and that this thread has not been told about. */
+		unsaved?: Array<{ path: string; detail: string }>;
+		/** This thread's postponed deletions that it has not been told about. */
+		heldDeletions?: HeldDeletions;
+		/** Postponed deletions this thread was told about that gave way to a newer version. */
+		abandonedDeletions?: string[];
+		/** Edits this thread was told are unsaved and that have been stored since. */
+		savedLater?: string[];
+		markUnsavedReported?: (paths: string[]) => void;
+	}>;
 	checkMemoryThreshold?: () => {
 		overThreshold: boolean;
 		usageBytes: number;
@@ -740,32 +754,61 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							paths: persistResult.changedPaths?.slice(0, 10) ?? [],
 						});
 					}
-					if (persistResult.conflictPaths?.length) {
+					const unsaved = persistResult.unsaved ?? [];
+					const savedLater = persistResult.savedLater ?? [];
+					const held = persistResult.heldDeletions;
+					const abandoned = persistResult.abandonedDeletions ?? [];
+					if (
+						persistResult.conflictPaths?.length ||
+						unsaved.length ||
+						savedLater.length ||
+						held ||
+						abandoned.length
+					) {
 						const changed = new Set(persistResult.changedPaths);
 						const replaced: string[] = [];
 						const skipped: string[] = [];
-						for (const path of persistResult.conflictPaths) {
+						for (const path of persistResult.conflictPaths ?? []) {
 							(changed.has(path) ? replaced : skipped).push(path);
 						}
+						const maxListed = 10;
+						const inert = (text: string) => text.replace(/<(\/?system-context)\b/gi, "&lt;$1");
+						const quote = (path: string) =>
+							inert(JSON.stringify(path.length > 200 ? `${path.slice(0, 200)}…` : path));
 						const summarize = (paths: string[]) => {
-							const shown = paths
-								.slice(0, 10)
-								.map((path) =>
-									JSON.stringify(path.length > 200 ? `${path.slice(0, 200)}…` : path).replace(
-										/<(\/?system-context)\b/gi,
-										"&lt;$1",
-									),
-								);
+							const shown = paths.slice(0, maxListed).map(quote);
 							if (paths.length > shown.length) shown.push(`(+${paths.length - shown.length} more)`);
 							return shown.join(", ");
 						};
+						const listed = unsaved.slice(0, maxListed);
 						this.emitDeveloperNotice(
 							[
 								"[Workspace file changes]",
 								...(replaced.length ? [`Replaced concurrent changes: ${summarize(replaced)}`] : []),
 								...(skipped.length ? [`Skipped: ${summarize(skipped)}`] : []),
+								...(savedLater.length
+									? [
+											`Now saved, after an earlier notice that they were not: ${summarize(savedLater)}`,
+										]
+									: []),
+								...(held ? [describeHeldDeletions(held, summarize)] : []),
+								...(abandoned.length
+									? [
+											`Deletion abandoned, because the saved version changed while it waited; the newer file returns: ${summarize(abandoned)}`,
+										]
+									: []),
+								...(listed.length
+									? [
+											"Not saved. These changes exist only in this host's memory and are lost if it restarts; any earlier saved version is kept. Each is retried after every run and saved once its cause is gone:",
+											...listed.map(({ path, detail }) => `- ${quote(path)}: ${inert(detail)}`),
+										]
+									: []),
+								...(unsaved.length > listed.length
+									? [`(+${unsaved.length - listed.length} more, listed after the next run)`]
+									: []),
 							].join("\n"),
 						);
+						persistResult.markUnsavedReported?.(listed.map(({ path }) => path));
 					}
 				}
 			}

@@ -15,7 +15,7 @@ upgrade, select **Reload page** to get the current web UI and reopen the same vi
 
 The **Terminal** ribbon at the bottom of every view opens a tabbed shell drawer. Each tab runs a shell in its own sandbox guest, separate from the one the agent's `bms_bash` commands use, so an open shell never waits on agent commands and an agent sandbox restart never ends it. The shell starts in `/home/user`: files you write there reach the agent's workspace and the rest of the cluster shortly after you stop typing, and the agent's edits appear in the shell unless you changed the same file first. When both sides change one file, the last write wins.
 
-When a shell write or deletion replaces a concurrent edit, the drawer names the affected files in a dismissible notice.
+When a shell write or deletion replaces a concurrent edit, the drawer names the affected files in a dismissible notice. It also names files that could not be saved; see [workspace file limits](/bound/concepts/security-boundaries/#workspace-file-limits).
 
 Shells keep running until you close their tab or the daemon stops. Reloading the page reattaches open tabs and replays their recent output. On phones the drawer fills the screen above the on-screen keyboard and adds **Ctrl**, **Esc**, **Tab**, arrow, **Copy**, and **Paste** keys.
 

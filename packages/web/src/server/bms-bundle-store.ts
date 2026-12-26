@@ -56,6 +56,7 @@ export function createBmsBundleWriter(
 				{
 					maxFileSizeBytes: DEFAULT_BMS_BUNDLE_LIMITS.maxFileBytes,
 					maxTotalSizeBytes: DEFAULT_BMS_BUNDLE_LIMITS.maxTotalBytes,
+					allOrNothing: true,
 				},
 				fs,
 			);

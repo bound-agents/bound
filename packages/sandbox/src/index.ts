@@ -16,8 +16,7 @@ export {
 	loopContextStorage,
 	runCommandDefinition,
 } from "./commands";
-export { persistWorkspaceChanges } from "./fs-persist";
-
+export { persistWorkspaceChanges, saveWorkspaceEdits } from "./fs-persist";
 export { createSandbox, type Sandbox, type SandboxConfig } from "./sandbox-factory";
 export {
 	claimUnkernelDataDisk,
@@ -101,6 +100,7 @@ export {
 	type ReadOnlyFsMountOptions,
 	ReadOnlyMountError,
 } from "./unkernel/readonly-fs-mount";
+export { hasUnsavedWork } from "./unsaved-edits";
 export {
 	type BufferEncoding,
 	type ByteString,

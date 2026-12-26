@@ -151,6 +151,13 @@ Current defenses:
   queue. For host shells, see [`boundless` host sandboxes](#boundless-host-sandboxes).
 - When a guest write replaces a concurrent workspace change, Bound reports the affected paths to the
   agent or the terminal. The agent is also told about skipped writes.
+- A workspace file that cannot be saved, for example because it is over a size limit, does not block
+  other files. Bound keeps the last saved version, tells the agent or terminal, and retries. A retry
+  never replaces a version stored since the edit. For a saved tool result, it also never replaces a
+  file another user owns; Bound discards that edit and logs the path.
+- A deletion is postponed while an unsaved file may hold the only other copy of the deleted content.
+  If the stored version changes meanwhile, Bound abandons the deletion and the newer file returns.
+  Removals of saved refusal requests are never postponed or abandoned.
 
 Gaps and residual risk:
 
@@ -179,6 +186,13 @@ Gaps and residual risk:
   then install any they are missing, as root in the guest.
 - Workspace files that the guest or a terminal writes persist to the synced `files` table and reach
   every host. Overwrite notices report a concurrent change; they do not preserve it.
+- An unsaved file exists only in one host's memory, and a restart loses it. Until a postponed
+  deletion is stored, other hosts still have the file and a restart restores it, so deleting a file
+  is not proof that its content is gone.
+- Agent runs that overlap on one host share a live workspace, and Bound infers who changed a file by
+  comparing snapshots. The first run to save can be credited with another run's edit. If that edit
+  cannot be saved, its path and size, but not its contents, go to the wrong conversation, which can
+  belong to another user.
 - A named image's size and SHA-256 come from an index in the same release, so the check detects a
   corrupted download, not a compromised publisher.
 

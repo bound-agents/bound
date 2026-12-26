@@ -1,5 +1,6 @@
 import Database from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { applySchema, findMemoryValueByKey } from "@bound/core";
 import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { createTerminalSessions } from "../commands/start/terminal";
@@ -19,6 +20,7 @@ describe("createTerminalSessions (#613)", () => {
 
 	test("spawns sessions with persistence, the agent's distro image, and sync notices", async () => {
 		const db = new Database(":memory:");
+		applySchema(db);
 		const eventBus = new TypedEventEmitter();
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		const seen: Record<string, unknown>[] = [];
@@ -85,6 +87,41 @@ describe("createTerminalSessions (#613)", () => {
 		attachment.detach();
 		expect(manager.attach(info.id, listener)?.replay).toBe("");
 		expect(notices).toHaveLength(1);
+		(seen[0]?.onUnsaved as (f: Array<{ path: string; detail: string }>) => void)([
+			{ path: "/home/user/big", detail: "9 bytes; the limit is 5 bytes per file" },
+		]);
+		expect(notices[1]).toBe(
+			'Not saved, and lost if Bound restarts: "/home/user/big" (9 bytes; the limit is 5 bytes per file)',
+		);
+		(seen[0]?.onSavedLater as (paths: string[]) => void)(["/home/user/big"]);
+		expect(notices[2]).toBe('Now saved: "/home/user/big"');
+		type Held = { paths: string[]; waitsFor: string[]; waitsForOthers: number };
+		const onHeld = seen[0]?.onHeldDeletions as ((held: Held) => void) | undefined;
+		onHeld?.({
+			paths: ["/a", "/b", "/c", "/d", "/e"],
+			waitsFor: ["/home/user/big"],
+			waitsForOthers: 0,
+		});
+		expect(notices[3]).toBe(
+			'5 deletions postponed ("/a", "/b", "/c", (+2 more)), waiting until this is saved or deleted: "/home/user/big". Other hosts still see the deleted files, and a restart of Bound restores them.',
+		);
+		(seen[0]?.onAbandonedDeletions as (paths: string[]) => void)(["/a"]);
+		expect(notices[4]).toBe(
+			'Deletion abandoned, because the saved version changed while it waited; the newer file returns: "/a"',
+		);
+		const credit = seen[0]?.onStoredForOwner as (path: string, owner: string) => void;
+		credit("/home/user/agent.txt", "thread-a");
+		credit("/home/user/shell.txt", "terminal:other");
+		const tracked = (path: string) =>
+			findMemoryValueByKey(db, `_internal.file_thread.${path}`)?.value;
+		expect(tracked("/home/user/agent.txt")).toBe("thread-a");
+		expect(tracked("/home/user/shell.txt")).toBeUndefined();
+		expect(notices).toHaveLength(5);
+		// Creating and deleting in one run leaves its snapshots equal, so nothing would be saved.
+		onHeld?.({ paths: ["/a"], waitsFor: [], waitsForOthers: 0 });
+		expect(notices[5]).toContain(
+			"create a deleted file again in one run and delete it in a later run",
+		);
 		expect(await manager.close(info.id)).toBe(true);
 		db.close();
 	});

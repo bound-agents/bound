@@ -8,7 +8,7 @@ Bound uses two separate sandboxing layers that guard different filesystems and e
 | **Filesystem** | Host-singleton in-memory `ClusterFs` (`MountableFs`), hydrated from and flushed to the synced SQLite `files` table via OCC snapshots | The operator's real checkout on disk (or a per-thread linked worktree under `boundless --workspace`) |
 | **Shell runtime** | Warm [unkernel](https://github.com/pithings/unkernel) Linux kernel compiled to WebAssembly (emulated `aarch64` userland on a worker thread) | Native OS shell confined by `@microsoft/mxc-sdk` (seatbelt on macOS, bubblewrap on Linux) or `bound-lowbox.exe` (one-shot AppContainer lowbox on Windows) |
 | **Read posture** | Isolated to VFS mounts (`/home/user`, `/tmp`, read-only `/mcp`); zero host disk visibility | `profile: "default"` reads broadly per OS permissions (selective user-profile grants on Windows); `profile: "strict"` and `denyRead` block credential stores and Bound key files at both OS and tool boundaries |
-| **Write posture** | Writes stay in memory until `persistWorkspaceChanges` commits them (1 MiB/file, 50 MiB/turn batch caps) | Confined to session `cwd`, temp directories, external worktree `gitdir`/`commondir`, and `writablePaths`; `.git` control surfaces and `bound.db` protected |
+| **Write posture** | Writes stay in memory until `persistWorkspaceChanges` commits them (1 MiB per file, 50 MiB per save; files over a limit are left out, reported and retried) | Confined to session `cwd`, temp directories, external worktree `gitdir`/`commondir`, and `writablePaths`; `.git` control surfaces and `bound.db` protected |
 | **Network** | Controlled by daemon `network` config (`jail: true` removes `eth0`, leaving loopback only; `false`/unset allows outbound TCP through the guarded Wisp relay, never to the host's own addresses) | Controlled by client `sandbox.network` (`"open"` default, `"blocked"` to drop network access) |
 
 The first half of this document covers [`@bound/sandbox`](#boundsandbox); [Sandboxing in boundless](#sandboxing-in-boundless) covers the host client layer.
@@ -60,7 +60,7 @@ Workspace state enters `ClusterFs` through two paths that share `decodeFileConte
 `createAgentLoopFactory` (`packages/cli/src/commands/start/agent-factory.ts`) creates a fresh `loopSandbox` closure per `MainAgentLoop` or `AuxAgentLoop` invocation. Each closure holds its own `preSnapshot` and `preVersion` over the shared `ClusterFsResult`:
 
 - **`capturePreSnapshot()`** records `clusterFsObj.snapshot()` at `HYDRATE_FS` (after `rehydrateFs()`).
-- **`persistFs()`** runs in `afterRun()`'s `finally` (`FS_PERSIST`). If `preVersion === clusterFsObj.getMutationVersion()`, it short-circuits immediately with `{ changes: 0 }`; otherwise it snapshots post-state and calls `persistWorkspaceChanges`.
+- **`persistFs()`** runs in `afterRun()`'s `finally` (`FS_PERSIST`). If `preVersion === clusterFsObj.getMutationVersion()` and the filesystem has no unsaved edits, it short-circuits with `{ changes: 0 }`; otherwise it snapshots post-state and calls `saveWorkspaceEdits`.
 
 Concurrent main loops and nested auxiliary loops share the live VFS without overwriting each other's OCC baselines.
 
@@ -72,10 +72,52 @@ Concurrent main loops and nested auxiliary loops share the live VFS without over
 
 `persistWorkspaceChanges(db, siteId, preSnapshot, postSnapshot, eventBus, options?, fs?)` flushes a loop's VFS diff to the synced `files` table under Optimistic Concurrency Control ([Invariant #5](../invariants.md#5-occ-filesystem) and [Invariant #6](../invariants.md#6-events-after-commit)):
 
-1. **Diff and batch size gates:** Calls `diffWorkspaceAsync`. Rejects the whole batch with `Err<PersistError>` (`failedPaths`) before touching SQLite if any changed file exceeds `maxFileSizeBytes` (default `1_048_576`, 1 MiB) or the sum of changed files exceeds `maxTotalSizeBytes` (default `52_428_800`, 50 MiB).
+1. **Diff and size limits:** Calls `diffWorkspaceAsync` and handles files smallest first, deletions last. A file over `maxFileSizeBytes` (default `1_048_576`, 1 MiB), or one that would take the save past `maxTotalSizeBytes` (default `52_428_800`, 50 MiB), is left out and listed in `unsaved` with its size and limit; the rest commit. A file whose stored bytes already match is never measured, so an upload over the limit is not a failure. A deletion is postponed while the same save leaves out any file, unless the deleted bytes were stored at another path (see [Postponed deletions](#postponed-deletions)). With `allOrNothing` (MCP server bundle uploads), any file over a limit rolls the whole save back.
 2. **Conflict check (`BEGIN IMMEDIATE`):** For each changed path, hashes the decoded bytes of the active DB row with SHA-256. If that hash matches `postSnapshot.get(path)`, or the requested deletion has no active row, the path needs no write, conflict report, or event. A tombstone's old bytes do not count as a match for a creation or update. Otherwise, a mismatch against `preSnapshot.get(path)` increments `conflicts` / `conflictPaths`; if the stored row's `modified_at` is newer than wall-clock `Date.now()`, LWW skips the write.
 3. **Outbox-routed write:** Deletions call `softDelete(db, "files", active.id, siteId)`. Creations and updates call `updateRow` when an active row or path-keyed tombstone already exists (`findFileById(db, change.path)`, preserving natural-key tombstones per [Invariant #2](../invariants.md#2-soft-deletes-only)) and `insertRow` otherwise.
-4. **Post-commit events:** Emits `file:changed` (`{ path, operation }`) on `eventBus` only after `COMMIT` succeeds.
+4. **Post-commit events:** Emits `file:changed` (`{ path, operation }`) on `eventBus` only after `COMMIT` succeeds. A failed transaction returns `Err<PersistError>` listing every change as `unsaved`. Only a transaction this call opened is rolled back.
+
+#### Unsaved edits
+
+`saveWorkspaceEdits` shares the transaction code of `persistWorkspaceChanges` and serves agent runs, tool-result offloads and terminal flushes. It records each change that could not be stored in `packages/sandbox/src/unsaved-edits.ts`, keyed by the live filesystem rather than by run, because the next run's pre-snapshot already contains the edit. Each record keeps the hash of the version the edit was made against and substitutes it into the baseline of every later save. The edit is therefore retried until it is stored, reverted or deleted. The run's own baseline can then advance.
+
+A retry never replaces a newer version. If the run did not touch the file and the stored version was changed or deleted since the edit was made, the edit stays unsaved and is reported as a conflict. Changing the file again is a decision to replace that version, and last-writer-wins applies as usual.
+
+#### File ownership
+
+With `createdBy` set, a save never changes a row another user owns, including a deleted one. This check comes before the identical-bytes and size checks. `createdBy` also claims a row that has no owner, even when its bytes already match, but only for an edit made in this run. Tool-result offloads set it from the thread's user (`findThreadOwnerId`); ordinary workspace and terminal saves leave it unset, because their snapshots can include other writers' edits.
+
+A refused change is reported as a conflict and never recorded as unsaved, because every retry would be refused too. The offload writer restores what the file held before. If a retry is refused, `saveWorkspaceEdits` drops the record, puts the stored version back in the live filesystem (or removes the file when there is none) and logs a warning; only the edit's maker sees the path. A deletion that was waiting for the discarded file then waits until its own path is changed again.
+
+Re-hydration does not load a stored row over an unsaved edit, which exists nowhere else. If the edit goes away without replacing a newer stored version, the next hydration loads that version. A postponed deletion holds no content, so it gives way instead (see below).
+
+A file that disappears between the snapshot and the read of its content is recorded without a notice. It is saved if it comes back.
+
+#### Postponed deletions
+
+A large stored file, such as an upload, can be moved or copied and then edited, so its row may be the only stored copy of content that now lives at another path. No record says where the content went, and hashes stop matching after an edit. A deletion therefore waits for every file that the same run changed and could not store, and for any recorded unsaved file that still has the deleted bytes. The record holds those paths in `waitsFor`, so a save that cannot see them (a terminal flush covers only `/home/user`) still honours it.
+
+Each path is released when it is stored, deleted or reverted. If a run changes such a path and leaves out other files, the deletion waits for those files instead, because the content may have moved again. Bytes stored at any path release the deletion at once. If a move's destination loses to a newer stored version, the deletion waits until the deleted path itself is changed again. A file that disappeared before it could be read is released by the next save that finds it still missing.
+
+If the stored version changes while its deletion waits, the deletion is abandoned. Hydration or the next save drops the record, the newer file is loaded into the live filesystem, and everyone who was told about the deletion is told that it was abandoned.
+
+The cost is that an unrelated deletion made in the same run as an oversized file is postponed too, and other hosts keep seeing that file until the oversized one is resolved. A daemon restart restores it.
+
+Capture removals are never postponed. A file under `/home/user/.refusal-captures/` can only be deleted, not moved or edited, so a removal is stored in the first save that commits, whatever else that save leaves out. It is never treated as a retry or a conflict, even if the stored row changed. If the transaction fails, the live filesystem's own list of removed captures makes the next save try again; nothing is added to the unsaved-edit records, and the operator log gets a warning with a count. See [Refusal request captures](refusal-captures.md).
+
+#### Who is told
+
+An edit belongs to the thread or terminal that made it, and changes hands only when another one edits the file. Its owner is told once per path and cause; the notice repeats only if the cause changes or the edit fails again after being saved. When an auxiliary agent made the edit, the thread that dispatched it is told as well, at the end of its own run. A developer notice lists up to ten files and leaves the rest for the next run's notice.
+
+Postponed deletions take one line with a count. It names the files they wait for, except files that belong to another thread or terminal, which are only counted.
+
+When another writer's save stores the edit, that writer gets no path, count or notice. The file-to-thread tracker records the owner, and everyone who was told the edit was unsaved is told at the end of their next run that it is now saved. The record also carries `createdBy`, so a retried row gets the user of the original edit rather than of the retry.
+
+The operator log gets one warning per path and cause (at most ten per save, then a count) with path, size, limit and owner, never contents. Postponed deletions share one warning per save. Unsaved edits live only in memory, so a daemon restart loses them and returns to the stored version.
+
+News that an edit was saved or a deletion abandoned is kept for the 100 writers that most recently received some, up to 1,000 paths each. A closed terminal's news is dropped.
+
+A terminal flush saves only paths the shell changed, including symlinks that lead to or through a changed path. An agent can edit the workspace while the flush runs, and its own save stores those edits.
 
 The result carries both the OCC conflict paths and the paths actually committed. At `FS_PERSIST` the agent loop writes one developer notice to the thread, listing conflicts it replaced (including by deleting the file) separately from conflicts it skipped. Each list shows up to ten paths and a count of any omitted paths. Only committed paths update the file-to-thread tracker.
 

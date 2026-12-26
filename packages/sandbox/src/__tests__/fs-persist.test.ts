@@ -81,56 +81,124 @@ describe("Filesystem Persistence with OCC", () => {
 		}
 	});
 
-	test("rejects files exceeding individual size limit", async () => {
+	test("leaves out a file over the individual limit and stores the rest", async () => {
 		const fs = createClusterFs({ hostName: "localhost", syncEnabled: true });
-		const largeContent = "x".repeat(2 * 1024 * 1024); // 2MB
-		await fs.writeFile("/home/user/large.txt", largeContent);
-		const before = new Map<string, string>(); // Start empty
-
-		const after = await snapshotWorkspace(fs); // Now we have the large file
-
+		await fs.writeFile("/home/user/large.txt", "12345");
+		await fs.writeFile("/home/user/fits.txt", "1234");
 		const result = await persistWorkspaceChanges(
 			db,
 			"test-site",
-			before,
-			after,
+			new Map(),
+			await snapshotWorkspace(fs),
 			eventBus,
-			{
-				maxFileSizeBytes: 1024 * 1024, // 1MB limit
-			},
+			{ maxFileSizeBytes: 4 },
 			fs,
 		);
-
-		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.error.failedPaths).toContain("/home/user/large.txt");
-		}
+		expect(result).toMatchObject({
+			ok: true,
+			value: {
+				changedPaths: ["/home/user/fits.txt"],
+				unsaved: [
+					{
+						path: "/home/user/large.txt",
+						reason: "file-too-large",
+						sizeBytes: 5,
+						limitBytes: 4,
+					},
+				],
+			},
+		});
+		expect(findFileByPathActive(db, "/home/user/fits.txt")?.content).toBe("1234");
+		expect(findFileByPathActive(db, "/home/user/large.txt")).toBeNull();
 	});
 
-	test("rejects when total size exceeds aggregate limit", async () => {
+	test("the total limit leaves out the largest files, and deletions wait for them", async () => {
 		const fs = createClusterFs({ hostName: "localhost", syncEnabled: true });
-		await fs.writeFile("/home/user/file1.txt", "x".repeat(60 * 1024 * 1024)); // 60MB, exceeds 50MB limit
-		const before = new Map<string, string>(); // Start empty
-
-		const after = await snapshotWorkspace(fs); // Now we have 60MB
-
+		const now = new Date().toISOString();
+		const gone = "/home/user/gone.txt";
+		insertRow(
+			db,
+			"files",
+			{ id: gone, path: gone, content: "old", size_bytes: 3, created_at: now, modified_at: now },
+			"test-site",
+		);
+		await fs.writeFile(gone, "old");
+		const before = await snapshotWorkspace(fs);
+		await fs.rm(gone);
+		await fs.writeFile("/home/user/a.txt", "aaaaa");
+		await fs.writeFile("/home/user/b.txt", "bb");
+		await fs.writeFile("/home/user/c.txt", "ccc");
 		const result = await persistWorkspaceChanges(
 			db,
 			"test-site",
 			before,
-			after,
+			await snapshotWorkspace(fs),
 			eventBus,
-			{
-				maxTotalSizeBytes: 50 * 1024 * 1024, // 50MB limit
-				maxFileSizeBytes: 100 * 1024 * 1024, // file size limit allows up to 100MB
-			},
+			{ maxTotalSizeBytes: 5 },
 			fs,
 		);
+		if (!result.ok) throw result.error;
+		expect(result.value.changedPaths).toEqual(["/home/user/b.txt", "/home/user/c.txt"]);
+		// a.txt may be gone.txt, moved and edited, so the stored copy stays.
+		expect(result.value.unsaved).toEqual([
+			{ path: "/home/user/a.txt", reason: "save-too-large", sizeBytes: 5, limitBytes: 5 },
+			{ path: gone, reason: "moved-file-unsaved" },
+		]);
+		expect(findFileByPathActive(db, gone)?.content).toBe("old");
+	});
 
+	test("allOrNothing stores nothing when one change is over a limit", async () => {
+		const fs = createClusterFs({ hostName: "localhost", syncEnabled: true });
+		const events: string[] = [];
+		eventBus.on("file:changed", ({ path }) => events.push(path));
+		await fs.writeFile("/home/user/large.txt", "12345");
+		await fs.writeFile("/home/user/fits.txt", "1234");
+		const result = await persistWorkspaceChanges(
+			db,
+			"test-site",
+			new Map(),
+			await snapshotWorkspace(fs),
+			eventBus,
+			{ maxFileSizeBytes: 4, allOrNothing: true },
+			fs,
+		);
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error.failedPaths).toEqual(["/home/user/large.txt"]);
+		expect(findFileByPathActive(db, "/home/user/fits.txt")).toBeNull();
+		expect(events).toEqual([]);
+		expect(db.inTransaction).toBe(false);
+	});
+
+	test("a failed transaction rolls back and returns every change as unsaved", async () => {
+		const fs = createClusterFs({ hostName: "localhost", syncEnabled: true });
+		db.run(
+			"CREATE TRIGGER refuse BEFORE INSERT ON files WHEN NEW.path LIKE '%/b.txt' BEGIN SELECT RAISE(ABORT, 'no'); END",
+		);
+		await fs.writeFile("/home/user/a.txt", "a");
+		await fs.writeFile("/home/user/b.txt", "b");
+		const result = await persistWorkspaceChanges(
+			db,
+			"test-site",
+			new Map(),
+			await snapshotWorkspace(fs),
+			eventBus,
+			undefined,
+			fs,
+		);
 		expect(result.ok).toBe(false);
 		if (!result.ok) {
-			expect(result.error.message).toContain("Total workspace size exceeds limit");
+			expect(result.error.failedPaths.sort()).toEqual(["/home/user/a.txt", "/home/user/b.txt"]);
 		}
+		expect(findFileByPathActive(db, "/home/user/a.txt")).toBeNull();
+		expect(db.query("SELECT * FROM change_log WHERE table_name = 'files'").all()).toEqual([]);
+		expect(db.inTransaction).toBe(false);
+	});
+
+	test("a symlink loop does not stop the rest of the workspace from being read", async () => {
+		const fs = createClusterFs({ hostName: "localhost", syncEnabled: true });
+		await fs.symlink("/home/user/loop", "/home/user/loop");
+		await fs.writeFile("/home/user/ok.txt", "ok");
+		expect([...(await snapshotWorkspace(fs)).keys()]).toEqual(["/home/user/ok.txt"]);
 	});
 
 	test("returns early with zero changes", async () => {

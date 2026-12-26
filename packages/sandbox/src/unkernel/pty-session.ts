@@ -24,8 +24,9 @@
 
 import type { Database } from "bun:sqlite";
 import type { TypedEventEmitter } from "@bound/shared";
-import { snapshotWorkspace } from "../cluster-fs";
-import { persistWorkspaceChanges } from "../fs-persist";
+import { isCapturePath, snapshotWorkspace } from "../cluster-fs";
+import { saveWorkspaceEdits, type WorkspaceSave } from "../fs-persist";
+import { forgetWriter } from "../unsaved-edits";
 import type { IFileSystem } from "../vfs";
 import { loadUnkernelKernel } from "./assets";
 import { protectGuestCaptures } from "./capture-mount";
@@ -61,6 +62,8 @@ const DEFAULT_MEMORY_MIB = 256;
 const STOP_WAIT_MS = 5_000;
 /** How long teardown waits for the guest to sync its data disk before stopping it. */
 const DATA_DISK_SYNC_WAIT_MS = 5_000;
+/** Links followed for one path before it counts as a loop; the ClusterFs resolver's limit. */
+const MAX_SYMLINK_DEPTH = 40;
 
 /** A guest `MemoryFs` change, as `onChange` reports it. */
 interface GuestChange {
@@ -128,6 +131,18 @@ export interface UnkernelPtySessionOptions {
 	onConflict?: (paths: string[]) => void;
 	/** Conflicting paths whose stored versions were kept. */
 	onSkippedConflict?: (paths: string[]) => void;
+	/** Changes a flush could not record; they stay in the ClusterFs and are retried. */
+	onUnsaved?: (files: Array<{ path: string; detail: string }>) => void;
+	/** Changes reported through `onUnsaved` that have been stored since. */
+	onSavedLater?: (paths: string[]) => void;
+	/** Deletions kept back until the unsaved files their content may have moved to are settled. */
+	onHeldDeletions?: (held: NonNullable<WorkspaceSave["heldDeletions"]>) => void;
+	/** Deletions reported through `onHeldDeletions` that gave way to a newer stored version. */
+	onAbandonedDeletions?: (paths: string[]) => void;
+	/** A flush stored an earlier edit that belongs to another writer. */
+	onStoredForOwner?: (path: string, owner: string) => void;
+	/** Log line for a change that could not be recorded; never carries file contents. */
+	warn?: (message: string, context: Record<string, unknown>) => void;
 	/** A background flush or inbound apply failed. */
 	onSyncError?: (error: unknown) => void;
 }
@@ -155,6 +170,42 @@ function normalizeGuestPath(path: string): string {
 
 async function defaultLoadModule(): Promise<PtyKernelModule> {
 	return (await import("unkernel")) as unknown as PtyKernelModule;
+}
+
+/**
+ * Every path that decides what the symlink `path` reads as: the links it goes
+ * through and the entry it ends at, whether or not that exists. Empty when
+ * `path` is not a symlink.
+ */
+async function pathsBehindLink(fs: IFileSystem, path: string): Promise<string[]> {
+	const linkTarget = async (at: string): Promise<string | null> => {
+		try {
+			return (await fs.lstat(at)).isSymbolicLink ? await fs.readlink(at) : null;
+		} catch {
+			return null;
+		}
+	};
+	const first = await linkTarget(path);
+	if (first === null) return [];
+	const behind = new Set<string>();
+	let hops = 1;
+	const segments = (at: string) => at.split("/").filter(Boolean);
+	let pending = segments(fs.resolvePath(path.slice(0, path.lastIndexOf("/")) || "/", first));
+	let resolved = "";
+	while (pending.length > 0) {
+		const candidate = `${resolved}/${pending.shift()}`;
+		const target = await linkTarget(candidate);
+		if (target === null) {
+			resolved = candidate;
+			continue;
+		}
+		// A path may cross one link twice, so a repeat alone is not a loop.
+		if (++hops > MAX_SYMLINK_DEPTH) break;
+		behind.add(candidate);
+		pending = [...segments(fs.resolvePath(resolved || "/", target)), ...pending];
+		resolved = "";
+	}
+	return [...behind, resolved];
 }
 
 /**
@@ -203,6 +254,7 @@ export async function createUnkernelPtySession(
 	let inboundTimer: ReturnType<typeof setTimeout> | undefined;
 	let queue: Promise<void> = Promise.resolve();
 	let finished = false;
+	const writer = `terminal:${crypto.randomUUID()}`;
 
 	function serialize(task: () => Promise<void>): Promise<void> {
 		const run = queue.then(task);
@@ -231,6 +283,12 @@ export async function createUnkernelPtySession(
 		if (dirty.size === 0) return;
 		dirty.clear();
 		const pre = options.persistence ? await snapshotWorkspace(fs) : null;
+		// Read before the write-back: a deletion leaves nothing to follow.
+		const behindBefore = new Map<string, string[]>();
+		for (const path of pre?.keys() ?? []) {
+			const behind = await pathsBehindLink(fs, path);
+			if (behind.length > 0) behindBefore.set(path, behind);
+		}
 		const beforeGuest = synced;
 		const afterGuest = readGuestTree(guest);
 		const summary = await writeGuestTreeBack(fs, root, beforeGuest, afterGuest);
@@ -238,21 +296,50 @@ export async function createUnkernelPtySession(
 		if (!pre || !options.persistence || !options.eventBus) return;
 		if (summary.written.length === 0 && summary.removed.length === 0) return;
 		const post = await snapshotWorkspace(fs);
-		const persisted = await persistWorkspaceChanges(
-			options.persistence.db,
-			options.persistence.siteId,
-			pre,
-			post,
-			options.eventBus,
-			undefined,
+		// An agent can edit the workspace while this runs. Its changes are its own to
+		// save: this flush sees only part of them, such as a move's missing source.
+		const written = new Set(summary.written);
+		const touched = (path: string) =>
+			written.has(path) ||
+			summary.removed.some((gone) => path === gone || path.startsWith(`${gone}/`));
+		const before = new Map(post);
+		for (const path of new Set([...pre.keys(), ...post.keys()])) {
+			if (pre.get(path) === post.get(path)) continue;
+			const shellChanged =
+				touched(path) ||
+				behindBefore.get(path)?.some(touched) ||
+				(await pathsBehindLink(fs, path)).some(touched);
+			if (!shellChanged) continue;
+			const hash = pre.get(path);
+			if (hash === undefined) before.delete(path);
+			else before.set(path, hash);
+		}
+		const saved = await saveWorkspaceEdits({
+			db: options.persistence.db,
+			siteId: options.persistence.siteId,
 			fs,
-		);
-		if (!persisted.ok) throw persisted.error;
-		const dbConflicts = new Set(persisted.value.conflictPaths);
+			before,
+			after: post,
+			eventBus: options.eventBus,
+			writer,
+			covers: (path) => path.startsWith(`${root}/`),
+			warn: options.warn,
+			onStoredForOwner: options.onStoredForOwner,
+		});
+		if (saved.unsaved.length > 0) options.onUnsaved?.(saved.unsaved);
+		if (saved.savedLater.length > 0) options.onSavedLater?.(saved.savedLater);
+		if (saved.heldDeletions) options.onHeldDeletions?.(saved.heldDeletions);
+		if (saved.abandonedDeletions.length > 0) {
+			options.onAbandonedDeletions?.(saved.abandonedDeletions);
+		}
+		saved.markUnsavedReported(saved.unsaved.map(({ path }) => path));
+		const dbConflicts = new Set(saved.conflictPaths);
 		const fileHash = (entry: ReturnType<TreeManifest["get"]>) =>
 			entry?.kind === "file" ? entry.hash : undefined;
-		const overwritten = persisted.value.changedPaths.filter((path) => {
+		const overwritten = saved.changedPaths.filter((path) => {
 			if (dbConflicts.has(path)) return true;
+			// A capture can only be removed, so its removal replaces nobody's edit.
+			if (isCapturePath(path)) return false;
 			const rel = path.slice(root.length);
 			const baseline = fileHash(beforeGuest.get(rel));
 			const final = fileHash(afterGuest.get(rel));
@@ -260,8 +347,8 @@ export async function createUnkernelPtySession(
 		});
 		if (overwritten.length > 0) options.onConflict?.(overwritten);
 		if (dbConflicts.size > 0) {
-			const changed = new Set(persisted.value.changedPaths);
-			const skipped = persisted.value.conflictPaths.filter((path) => !changed.has(path));
+			const changed = new Set(saved.changedPaths);
+			const skipped = saved.conflictPaths.filter((path) => !changed.has(path));
 			if (skipped.length > 0) options.onSkippedConflict?.(skipped);
 		}
 	}
@@ -458,6 +545,7 @@ export async function createUnkernelPtySession(
 			if (inboundTimer !== undefined) clearTimeout(inboundTimer);
 			inboundTimer = undefined;
 			await flush().catch(() => {});
+			forgetWriter(fs, writer);
 			unsubscribeGuest();
 			await stopVm();
 		})();

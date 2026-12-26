@@ -183,6 +183,23 @@ By default, the guest boots a small built-in base system that works offline with
 The executor can boot a full distribution image such as Alpine or Debian instead. The image is
 never modified, so every boot starts from the same state, and commands run as root.
 
+#### Workspace file limits
+
+Bound saves files the agent or a web terminal writes up to 1 MiB each, and up to 50 MiB in one
+save. A larger file stays usable on that host but is not saved: it does not reach other hosts and is
+lost when Bound restarts. Any earlier saved version is kept, and other files are saved as usual.
+The agent or terminal is told which file was not saved, and the host's log records its path and
+size. Shrink, split, or delete the file; Bound saves it after a later agent run or terminal change
+once it fits. If another host changes the saved version first, Bound keeps both until you edit the
+file again, which replaces the saved version. Files you upload have their own limits.
+
+Files deleted in the same run as an unsaved file stay saved until that file is saved or deleted,
+because the unsaved file may be a moved copy of one of them. Until then, other hosts still see the
+deleted files, and restarting Bound restores them. If another host changes one of them first, Bound
+abandons the deletion and the newer file returns. Deleting a saved
+[refusal capture](/bound/reference/configuration/#model_backendsjs--model_backendsjson) never waits,
+even when another file in the same run is not saved.
+
 ### Connected client filesystem
 
 The `boundless` terminal client connects a local working directory to Bound and provides file
