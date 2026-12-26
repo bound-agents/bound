@@ -110,7 +110,7 @@ This RFC scopes "cluster-wide singleton coordination" down to lifecycle CAS spec
 | Eviction recovery | Combined with CAS in single transaction; row goes `running → pending` directly with claim cleared and `consecutive_failures` bumped (R-LR3). |
 | Non-eviction `running → terminal` writes | SQL UPDATE WHERE clauses extended to include `lease_id = ?caller_lease` (R-LR3). |
 | Stuck-row healing | Generalized healer covers event and cron in addition to heartbeat (R-LR4). |
-| Bootstrap crash recovery | Stale-task reset SQL scoped to `claimed_by = ?siteId` (R-LR10). |
+| Bootstrap crash recovery | Recovery scoped to `claimed_by = ?siteId`, with a new scheduled instant for an interrupted run (R-LR10). |
 | `rescheduleHeartbeat` writes | Routed through the change-log outbox (was raw outbox-exempt SQL); reschedule helper signature gains a `siteId` parameter (R-LR11). |
 | Documented narrow-exception list | `tasks.heartbeat_at` removed from de facto exception (now synced); the list is the complete authoritative source (R-LR5, R-LR6). One-time exhaustive audit produces a documented disposition for every existing `outbox-exempt` annotation (R-LR12). |
 
@@ -209,16 +209,13 @@ The legacy `next_run_at < now`-only criterion in the heartbeat-only healer is su
 
 **R-LR6.** Any future column proposed as outbox-exempt shall be added to the documented narrow-exception list with (a) the rationale that no cross-host correctness invariant depends on it, and (b) explicit confirmation that no lifecycle CAS condition reads it. PR review shall block on a missing entry. The documented list is the authoritative source of truth; an `outbox-exempt` comment in code references it but does not establish exemption on its own.
 
-**R-LR10.** The bootstrap crash-recovery reset shall scope its UPDATE to rows owned by the booting host:
+**R-LR10.** Before its scheduler starts, a booting host shall recover the live tasks it holds (`claimed_by = ?siteId`, `status` `claimed` or `running`), whatever their `heartbeat_at`. It shall not change tasks held by peers, cancelled tasks, or deleted tasks.
 
-```sql
-UPDATE tasks SET status = 'pending', lease_id = NULL, claimed_by = NULL, claimed_at = NULL
-WHERE status = 'running'
-  AND claimed_by = ?siteId
-  AND (heartbeat_at IS NULL OR heartbeat_at < ?)
-```
+- A run that wrote its final reply shall be recorded as completed and shall not run again.
+- Any other started run counts as one failure and shall be retried at a new `next_run_at`, under the retry limits R-LR3 applies to an evicted run. The run may already have had side effects, so a retry is at-least-once. The original instant cannot be reused: its `task_fire` row is consumed and its wakeup message exists, so the firing would be treated as already dispatched.
+- The write shall go through the change-log outbox with a `modified_at` just after the host's last claim or heartbeat, so a peer's takeover during the downtime wins last-writer-wins.
 
-This change is required before R-LR1 ships (or in the same batch). Without it, once `heartbeat_at` becomes synced, a single host's bootstrap can reset healthy peer tasks if its sync is behind the lease-holder's recent refreshes. After R-LR10, the booting host only resets tasks it owns, and peer-claimed rows are out of scope regardless of `heartbeat_at` staleness.
+Scoping to the booting host matters because `heartbeat_at` is synced: a host whose sync is behind would otherwise reset healthy peer tasks.
 
 **R-LR11.** The `rescheduleHeartbeat` helper shall route writes through the change-log outbox. It currently issues raw outbox-exempt SQL (`UPDATE tasks SET next_run_at = ?, status = 'pending'` with optional error clause) from three call sites: post-completion, eviction recovery, and hard-error rescheduling. Each shall be replaced with `updateRow(db, "tasks", task.id, { next_run_at, status: "pending", ...errorClause }, siteId)` (or `updateRowIf` when called from the eviction recovery path that already gates on `status='running'`). The helper signature shall gain a `siteId` parameter; callers thread it through. Once R-LR11 lands, multi-host heartbeat scheduling is correctly synced — peer hosts learn about reschedule decisions via the change_log instead of inferring from local-only state.
 
@@ -270,7 +267,9 @@ Acceptance criteria use the prefix `task-lifecycle-resilience.AC` and map 1:1 to
 
 #### task-lifecycle-resilience.AC10: bootstrap scoped to local rows (R-LR10)
 
-- **AC10.1 Success.** Given two running rows with stale `heartbeat_at`, one owned by `?siteId` and one owned by a peer, when the bootstrap reset SQL runs with `?siteId` bound, then only the local row's `status` is reset to `pending`. The peer-owned row is unmodified.
+- **AC10.1 Success.** Given two running rows, one owned by `?siteId` and one owned by a peer, when the host boots, then only the local row is recovered. The peer-owned row is unmodified.
+- **AC10.2 Success.** Given a deferred task whose run started and did not finish before the restart, when the host boots, then the task runs again exactly once and completes.
+- **AC10.3 Success.** Given a task whose run wrote its final reply before the restart, when the host boots, then the run is recorded and not repeated.
 
 #### task-lifecycle-resilience.AC11: heartbeat reschedule sync (R-LR11)
 
@@ -302,7 +301,7 @@ Numerical order is not deployment order: R-LR4 ships before R-LR3 to recover exi
 - **R-LR4 cross-path**: assert healer recovers wedges produced by EACH of the four `failed`-write sites (eviction, model-validation, soft error, hard error) by injecting a process-kill hook before each helper call.
 - **R-LR3 deferred-task integration**: claim a deferred task with `consecutive_failures = 2`; simulate eviction; assert the recovery sets `next_run_at = now + DEFERRED_RETRY_BACKOFF_MS * 3` (linear backoff parity with `retryDeferredTask`) and `consecutive_failures = 3`.
 - **R-LR4 deferred coverage**: assert healer's dispatch table covers deferred tasks. Insert a wedged deferred row; healer recovers it with the same backoff calculation as R-LR3.
-- **R-LR10 unit**: insert two `running` rows with stale `heartbeat_at`, one owned by `siteId`, one owned by a peer; run the bootstrap reset SQL with `?siteId` bound; assert only the local row was reset.
+- **R-LR10 integration** (`packages/cli/src/__tests__/task-restart-recovery.test.ts`): stop a host at each point between enqueue and completion, boot it again on the same data directory, and assert the task runs, or is recorded, exactly once; assert peer-held, cancelled and deleted rows are unchanged.
 - **R-LR11 unit**: invoke `rescheduleHeartbeat` from each of its three call sites (post-completion, eviction recovery, hard-error reschedule) and assert each produces exactly one change_log entry containing the new `next_run_at` and `status='pending'`.
 - **R-LR12 audit deliverable**: a markdown disposition table in `CONTRIBUTING.md` (or a dedicated section) enumerates every existing `outbox-exempt` annotation with its category (justified / fixed / non-synced / known-deferred / comment-only). At RFC close, the table contains exactly one known-deferred entry: `relay-metrics.ts:48`.
 - **Regression**: existing heartbeat-eviction tests pass with the heartbeat-only healer replaced by `healStuckTasks`.

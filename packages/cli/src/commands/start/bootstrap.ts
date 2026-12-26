@@ -7,6 +7,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
 	loadModelBackendsConfig,
+	recoverInterruptedTasks,
 	recoverRelayOwnedClientToolCalls,
 	resolveTopologyRole,
 	seedBundledSkills,
@@ -15,7 +16,6 @@ import type { AppContext } from "@bound/core";
 import {
 	createAppContext,
 	DEFERRED_ACK_KINDS,
-	dangerouslyExecuteRawWrite,
 	findHostRowForChangeLog,
 	findUserIdById,
 	INTERRUPTED_TOOL_USE_SCAN_SQL,
@@ -54,20 +54,6 @@ await loadBuildInfo();
 const { commitHash: COMMIT_HASH, buildTime: BUILD_TIME, version: VERSION } = getBuildInfo();
 
 const bootstrapLogger = createLogger("@bound/cli", "start-bootstrap");
-
-/**
- * SQL run during crash recovery to release tasks the previous process left in
- * `status = 'running'` with a stale or missing heartbeat. Exported so tests can
- * prepare the exact same statement the bootstrap path uses — keeping production
- * and test in lockstep prevents the divergence that previously hid a syntax
- * error in this string.
- *
- * Executed via dangerouslyExecuteRawWrite (the sanctioned outbox-bypass seam),
- * so this constant no longer needs to keep the `UPDATE tasks` keyword on a
- * marked single line — the validator now only permits the chokepoint call.
- */
-export const STALE_TASK_RESET_SQL =
-	"UPDATE tasks SET status = 'pending', lease_id = NULL, claimed_by = NULL, claimed_at = NULL WHERE status = 'running' AND claimed_by = ?";
 
 /**
  * Crash-recovery scan for threads whose last meaningful message is a tool_call
@@ -392,35 +378,19 @@ export async function initBootstrap(
 	appContext.logger.info("Scanning for crash recovery...");
 	const recoveryStartedAt = performance.now();
 	{
-		// On boot, this host's scheduler is not yet running, so any row still marked
-		// status='running' AND claimed_by=self is necessarily a crashed prior
-		// incarnation — independent of how fresh its heartbeat looks. (A process that
-		// died shortly after its last heartbeat write leaves a fresh-looking heartbeat;
-		// a heartbeat-staleness filter here would refuse to reset it until the lease
-		// aged out, wedging the task — the bootstrap-path analogue of the d2ecf42d
-		// webhook wedge.) Peer-claimed stale rows are handled separately by the
-		// scheduler's host-liveness eviction (R-LR2) plus its orphan-heartbeat arm.
-		const staleRunning = appContext.db
-			.query(
-				`SELECT id FROM tasks
-				 WHERE status = 'running'
-				   AND claimed_by = ?`,
-			)
-			.all(appContext.siteId) as Array<{ id: string }>;
-
-		if (staleRunning.length > 0) {
-			dangerouslyExecuteRawWrite(appContext.db, {
-				sql: STALE_TASK_RESET_SQL,
-				params: [appContext.siteId],
-				reason:
-					"crash recovery scoped to the booting host (claimed_by = ?siteId); resets only this host's own stale claims, no cross-host invariant (R-LR10)",
-			});
-			appContext.logger.info(
-				`[recovery] Reset ${staleRunning.length} stale running task(s) to pending`,
-			);
-		} else {
-			appContext.logger.info("[recovery] No crashed tasks found");
-		}
+		// This host's scheduler has not started, so any task it still holds belongs
+		// to the previous process, however fresh its heartbeat looks. Tasks peers
+		// hold are left to the scheduler's host-liveness eviction (R-LR2).
+		const recoveredTasks = recoverInterruptedTasks(
+			appContext.db,
+			appContext.siteId,
+			appContext.logger,
+		);
+		appContext.logger.info(
+			recoveredTasks > 0
+				? `[recovery] Recovered ${recoveredTasks} interrupted task(s)`
+				: "[recovery] No crashed tasks found",
+		);
 
 		// Relay-owned calls lost their awaiter with the previous process: answer
 		// the producer and retire them so the reset below never redelivers them

@@ -54,6 +54,7 @@ export * from "./queries/find-dark-connector-handles";
 export * from "./queries/find-system-producer-binding";
 export * from "./queries/find-task-infra-binding";
 export * from "./queries/find-thread-archive-blocker";
+export * from "./queries/finished-task-run";
 export * from "./queries/get-check-with-task";
 export * from "./queries/get-rss-feed-with-task";
 export * from "./queries/get-webhook-with-task";

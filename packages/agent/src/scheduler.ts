@@ -20,6 +20,7 @@ import {
 	insertRow,
 	listEventTasksByTrigger,
 	releaseDurableWorkClaim,
+	reopenExpiredDurableWork,
 	resolveEffectiveModelHint,
 	setThreadWorkspaceBinding,
 	updateRow,
@@ -242,7 +243,7 @@ export function isConnectivityFailure(error: string): boolean {
 	return CONNECTIVITY_ERROR_SIGNATURES.some((sig) => lowered.includes(sig));
 }
 
-function getCronNextRunAt(
+export function getCronNextRunAt(
 	task: Task,
 	logger: AppContext["logger"],
 	context: string,
@@ -597,7 +598,7 @@ function retryDeferredTask(
 
 // Retry only while durable intake remains, and stop backing off at this cap
 // so a broken listener waits for a real event rather than spinning forever.
-const MAX_EVENT_TASK_FAILURE_BACKOFFS = 5;
+export const MAX_EVENT_TASK_FAILURE_BACKOFFS = 5;
 
 function getEventNextRunAt(
 	db: AppContext["db"],
@@ -674,7 +675,7 @@ function computeHeartbeatNextRunAt(task: Task, lastUserInteractionAt: Date): str
 	return getHeartbeatNextRunAt(task, lastUserInteractionAt) ?? new Date().toISOString();
 }
 
-function getHeartbeatNextRunAt(
+export function getHeartbeatNextRunAt(
 	task: Task,
 	lastUserInteractionAt: Date,
 	logger?: AppContext["logger"],
@@ -1392,14 +1393,21 @@ export class Scheduler {
 		const scheduledAt = task.next_run_at;
 		if (scheduledAt === null) return false;
 		const payload: TaskFirePayload = { task_id: task.id, scheduled_at: scheduledAt };
-		return insertDurableWork(this.ctx.db, {
+		const idempotencyKey = taskFireIdempotencyKey(payload);
+		const expiresAt = new Date(Date.now() + TASK_FIRE_TTL_MS).toISOString();
+		const inserted = insertDurableWork(this.ctx.db, {
 			id: randomUUID(),
 			target_site_id: this.ctx.siteId,
 			kind: "task_fire",
 			payload: JSON.stringify(payload),
-			idempotency_key: taskFireIdempotencyKey(payload),
-			expires_at: new Date(Date.now() + TASK_FIRE_TTL_MS).toISOString(),
+			idempotency_key: idempotencyKey,
+			expires_at: expiresAt,
 		});
+		// One firing starts per tick, so a long queue can outlive the TTL. The
+		// expired row would otherwise block this still-due task.
+		return (
+			inserted || reopenExpiredDurableWork(this.ctx.db, "task_fire", idempotencyKey, expiresAt)
+		);
 	}
 
 	/**

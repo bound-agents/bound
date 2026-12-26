@@ -34,10 +34,7 @@ import { calculateTurnCost } from "@bound/agent";
 import { insertRow } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runInit } from "../commands/init.js";
-import {
-	INTERRUPTED_TOOL_USE_SCAN_SQL,
-	STALE_TASK_RESET_SQL,
-} from "../commands/start/bootstrap.js";
+import { INTERRUPTED_TOOL_USE_SCAN_SQL } from "../commands/start/bootstrap.js";
 import { type NodeHandle, startNode } from "../commands/start/index.js";
 import { writeConfigSection } from "./helpers/unified-config.js";
 
@@ -149,10 +146,6 @@ describe("Startup Wiring — real boot", () => {
 	// Bootstrap SQL constants are valid SQLite (contract pin)
 	// -----------------------------------------------------------------------
 	describe("bootstrap SQL constants", () => {
-		it("STALE_TASK_RESET_SQL prepares cleanly against the live schema", () => {
-			expect(() => node.appContext.db.prepare(STALE_TASK_RESET_SQL).finalize()).not.toThrow();
-		});
-
 		it("INTERRUPTED_TOOL_USE_SCAN_SQL prepares cleanly against the live schema", () => {
 			expect(() =>
 				node.appContext.db.prepare(INTERRUPTED_TOOL_USE_SCAN_SQL).finalize(),

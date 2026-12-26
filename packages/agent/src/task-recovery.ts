@@ -1,0 +1,209 @@
+import type { Database } from "bun:sqlite";
+import {
+	countPendingIntakeDurableWork,
+	discardUnfinishedTaskFires,
+	findFinishedTaskRunAt,
+	findMessageById,
+	hasConsumedDurableWork,
+	listDuePendingTasks,
+	listTasksHeldBySite,
+	releaseProcessingIntakeDurableWork,
+	reopenConsumedIntakeDurableWork,
+	updateRow,
+	withTx,
+} from "@bound/core";
+import type { Logger, Task } from "@bound/shared";
+import { formatError } from "@bound/shared";
+import { createAdvisory } from "./advisories";
+import {
+	DEFERRED_MAX_RETRIES,
+	getCronNextRunAt,
+	getHeartbeatNextRunAt,
+	MAX_EVENT_TASK_FAILURE_BACKOFFS,
+	taskFireIdempotencyKey,
+} from "./scheduler";
+import { computeFiringKey, deriveFiringWakeupIds } from "./task-resolution";
+
+/** Time for sync to deliver a peer's takeover before this host retries. */
+const RESTART_RETRY_DELAY_MS = 60_000;
+/** Covers the gap between a claim's logged `modified_at` and the columns stored here. */
+const CLAIM_VERSION_MARGIN_MS = 1000;
+const RESTART_ERROR = "interrupted by a host restart";
+
+/**
+ * Version for a recovery write: just after this host's last claim or heartbeat,
+ * not the current time. A peer evicts only minutes after that, so its takeover
+ * during the downtime stays newer and wins last-writer-wins.
+ */
+function recoveryVersion(task: Task): string {
+	const last = Math.max(
+		...[task.modified_at, task.claimed_at, task.heartbeat_at].map((value) =>
+			value ? Date.parse(value) || 0 : 0,
+		),
+	);
+	return new Date(last + CLAIM_VERSION_MARGIN_MS).toISOString();
+}
+
+function nextRecurringRun(task: Task, logger: Logger): string | null {
+	return (
+		getCronNextRunAt(task, logger, "restart recovery") ??
+		getHeartbeatNextRunAt(task, new Date(), logger)
+	);
+}
+
+function finishedRunUpdates(
+	db: Database,
+	task: Task,
+	finishedAt: string,
+	logger: Logger,
+): Partial<Task> {
+	const hasIntake =
+		task.type === "event" &&
+		task.thread_id !== null &&
+		countPendingIntakeDurableWork(db, task.thread_id) > 0;
+	return {
+		status: task.type === "deferred" ? "completed" : "pending",
+		result: "completed before a host restart; outcome recorded by restart recovery",
+		error: "",
+		run_count: (task.run_count ?? 0) + 1,
+		last_run_at: finishedAt,
+		consecutive_failures: 0,
+		next_run_at: hasIntake ? new Date().toISOString() : nextRecurringRun(task, logger),
+	};
+}
+
+function interruptedRunUpdates(
+	db: Database,
+	siteId: string,
+	task: Task,
+	startedAt: string | null,
+	logger: Logger,
+): Partial<Task> {
+	const failures = (task.consecutive_failures ?? 0) + 1;
+	const retryAt = new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString();
+	const updates: Partial<Task> = {
+		status: "pending",
+		error: RESTART_ERROR,
+		consecutive_failures: failures,
+	};
+	if (task.type === "deferred") {
+		return failures > DEFERRED_MAX_RETRIES
+			? { ...updates, status: "failed", next_run_at: null }
+			: { ...updates, next_run_at: retryAt };
+	}
+	if (task.type === "event") {
+		const retry = failures < MAX_EVENT_TASK_FAILURE_BACKOFFS && task.thread_id !== null;
+		// The run already consumed its deliveries; without them a retry has no work.
+		if (retry && task.thread_id && startedAt) {
+			reopenConsumedIntakeDurableWork(db, siteId, task.thread_id, startedAt);
+		}
+		const hasIntake =
+			retry && task.thread_id && countPendingIntakeDurableWork(db, task.thread_id) > 0;
+		return { ...updates, next_run_at: hasIntake ? retryAt : null };
+	}
+	return { ...updates, next_run_at: nextRecurringRun(task, logger) };
+}
+
+/**
+ * Recover this host's tasks after its previous process ended (#940). Runs at
+ * boot, before the scheduler, so nothing here can still be running locally.
+ *
+ * A `task_fire` row is consumed as soon as its run starts, and the run's wakeup
+ * message id derives from the same scheduled instant. Returning a task to
+ * `pending` at that instant therefore never runs it again: the consumed row
+ * blocks the enqueue, and once that is pruned the existing wakeup closes the
+ * task as already dispatched. An interrupted run gets a new instant instead.
+ */
+export function recoverInterruptedTasks(db: Database, siteId: string, logger: Logger): number {
+	// The scheduler enqueues these again from the live task rows.
+	discardUnfinishedTaskFires(db, siteId);
+	releaseProcessingIntakeDurableWork(db, siteId);
+
+	const candidates: Array<{ task: Task; startedAt: string | null }> = [];
+	for (const task of listTasksHeldBySite(db, siteId)) {
+		// An unscheduled event claim is still runnable: the scheduler picks it up.
+		if (task.status === "claimed" && task.next_run_at === null) continue;
+		candidates.push({ task, startedAt: task.claimed_at });
+	}
+	// Tasks an earlier build returned to `pending` at an instant already spent here.
+	for (const task of listDuePendingTasks(db, new Date().toISOString())) {
+		const firingKey = computeFiringKey(task.id, task.next_run_at);
+		if (!firingKey || !task.next_run_at) continue;
+		const wakeup = findMessageById(db, deriveFiringWakeupIds(firingKey).wakeupMessageId);
+		const ranHere = wakeup?.host_origin === siteId;
+		const key = taskFireIdempotencyKey({ task_id: task.id, scheduled_at: task.next_run_at });
+		if (ranHere || hasConsumedDurableWork(db, siteId, "task_fire", key)) {
+			candidates.push({ task, startedAt: ranHere ? wakeup.created_at : null });
+		}
+	}
+
+	let recovered = 0;
+	for (const { task, startedAt } of candidates) {
+		try {
+			const updates = withTx(db, () => {
+				let next: Partial<Task>;
+				if (task.status === "claimed") {
+					next = {
+						status: "pending",
+						next_run_at: new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString(),
+					};
+				} else {
+					const finishedAt =
+						startedAt && task.thread_id
+							? findFinishedTaskRunAt(db, {
+									taskId: task.id,
+									threadId: task.thread_id,
+									siteId,
+									since: startedAt,
+								})
+							: null;
+					next = finishedAt
+						? finishedRunUpdates(db, task, finishedAt, logger)
+						: interruptedRunUpdates(db, siteId, task, startedAt, logger);
+				}
+				updateRow(
+					db,
+					"tasks",
+					task.id,
+					{ ...next, claimed_by: null, claimed_at: null, lease_id: null },
+					siteId,
+					{ modifiedAt: recoveryVersion(task) },
+				);
+				return next;
+			});
+			recovered++;
+			logger.info("[recovery] Recovered task after restart", {
+				taskId: task.id,
+				type: task.type,
+				status: updates.status,
+				nextRunAt: updates.next_run_at,
+			});
+			if (updates.status === "failed") {
+				createAdvisory(
+					db,
+					{
+						type: "general",
+						status: "proposed",
+						title: "Task stopped after repeated interruptions",
+						detail: `Deferred task ${task.id} was ${RESTART_ERROR} with no retries left. It will not run again.`,
+						action: "Check what the task already did, then schedule a replacement if it is needed.",
+						impact: "The task's remaining work is not being done.",
+						evidence: JSON.stringify({
+							taskId: task.id,
+							consecutiveFailures: updates.consecutive_failures,
+						}),
+					},
+					siteId,
+					task.thread_id ?? null,
+				);
+			}
+		} catch (error) {
+			// Boot must continue; the scheduler's eviction still covers a held row.
+			logger.error("[recovery] Failed to recover task after restart", {
+				taskId: task.id,
+				error: formatError(error),
+			});
+		}
+	}
+	return recovered;
+}

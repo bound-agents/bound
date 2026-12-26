@@ -168,6 +168,7 @@ export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
 export { callerActingIdentities, hostOperatorUserId } from "./task-ownership";
+export { recoverInterruptedTasks } from "./task-recovery";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";
 export { generateThreadTitle } from "./title-generation";
 export { persistImageBlocksAsFileRefs } from "./tool-result-images";

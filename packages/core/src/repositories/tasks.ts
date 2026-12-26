@@ -101,6 +101,29 @@ export function listActiveTasks(db: Database, status?: string): Task[] {
 	);
 }
 
+/** Live tasks `siteId` has claimed or is running, oldest claim first. */
+export function listTasksHeldBySite(db: Database, siteId: string): Task[] {
+	return getAll(
+		db,
+		selectTaskRows()
+			.where("status", "in", ["claimed", "running"])
+			.where("claimed_by", "=", siteId)
+			.where("deleted", "=", 0)
+			.orderBy("claimed_at", "asc"),
+	);
+}
+
+export function listDuePendingTasks(db: Database, now: string): Task[] {
+	return getAll(
+		db,
+		selectTaskRows()
+			.where("status", "=", "pending")
+			.where("deleted", "=", 0)
+			.where("next_run_at", "<=", now)
+			.orderBy("next_run_at", "asc"),
+	);
+}
+
 export function countRunningTasks(db: Database): { count: number } | null {
 	return getOne(
 		db,

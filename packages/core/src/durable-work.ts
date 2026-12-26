@@ -1,6 +1,6 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { TypedEventEmitter } from "@bound/shared";
+import { PASSIVE_INTAKE_KINDS, type TypedEventEmitter } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
 import { withCoreSpan } from "./telemetry";
 
@@ -569,6 +569,94 @@ export function resetProcessingDurableWork(
 				}`,
 				[targetSiteId, ...excludeKinds],
 			).changes,
+	);
+}
+
+/**
+ * Drop this host's scheduled firings that never reached a run: queued, claimed,
+ * or expired. The scheduler enqueues a fresh row for any task that is still due,
+ * whereas a kept row would block that insert through its idempotency key.
+ * Consumed rows and other dead letters stay.
+ */
+export function discardUnfinishedTaskFires(db: Database, siteId: string): number {
+	return instrument(
+		"restart-recovery",
+		"task_fire",
+		() =>
+			db.run(
+				`DELETE FROM durable_work WHERE target_site_id = ? AND kind = 'task_fire'
+				 AND (claim_state IN ('pending', 'processing') OR (claim_state = 'dead_letter' AND last_error = ?))`,
+				[siteId, EXPIRED_LAST_ERROR],
+			).changes,
+	);
+}
+
+/** Return intake this host's previous process claimed but never acknowledged to `pending`. */
+export function releaseProcessingIntakeDurableWork(db: Database, siteId: string): number {
+	return instrument(
+		"restart-recovery",
+		"any",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL
+				 WHERE target_site_id = ? AND claim_state = 'processing' AND kind IN (${PASSIVE_INTAKE_KINDS.map(() => "?").join(", ")})`,
+				[siteId, ...PASSIVE_INTAKE_KINDS],
+			).changes,
+	);
+}
+
+/** Reopen intake for `refId` that an interrupted run consumed at or after `since`. */
+export function reopenConsumedIntakeDurableWork(
+	db: Database,
+	siteId: string,
+	refId: string,
+	since: string,
+): number {
+	return instrument(
+		"restart-recovery",
+		"any",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'pending', consumed_at = NULL
+				 WHERE target_site_id = ? AND ref_id = ? AND claim_state = 'consumed' AND consumed_at >= ?
+				 AND kind IN (${PASSIVE_INTAKE_KINDS.map(() => "?").join(", ")})`,
+				[siteId, refId, since, ...PASSIVE_INTAKE_KINDS],
+			).changes,
+	);
+}
+
+/** Queue again a row that expired unexecuted. Rows that failed for another reason stay dead. */
+export function reopenExpiredDurableWork(
+	db: Database,
+	kind: string,
+	idempotencyKey: string,
+	expiresAt: string,
+): boolean {
+	return instrument(
+		"redrive",
+		kind,
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'pending', dead_lettered_at = NULL, last_error = NULL, expires_at = ?
+				 WHERE kind = ? AND idempotency_key = ? AND claim_state = 'dead_letter' AND last_error = ?`,
+				[expiresAt, kind, idempotencyKey, EXPIRED_LAST_ERROR],
+			).changes === 1,
+	);
+}
+
+/** Whether `siteId` already executed the `kind` row with this idempotency key. */
+export function hasConsumedDurableWork(
+	db: Database,
+	siteId: string,
+	kind: string,
+	idempotencyKey: string,
+): boolean {
+	return (
+		db
+			.query(
+				"SELECT 1 FROM durable_work WHERE kind = ? AND idempotency_key = ? AND target_site_id = ? AND claim_state = 'consumed'",
+			)
+			.get(kind, idempotencyKey, siteId) !== null
 	);
 }
 
