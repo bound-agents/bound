@@ -111,6 +111,7 @@ export {
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
 	hasPendingClientToolCalls,
+	isBackgroundToolWake,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,

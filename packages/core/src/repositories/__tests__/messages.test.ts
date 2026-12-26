@@ -837,6 +837,7 @@ describe("messages repository finders", () => {
 					seedMessageId: "seed",
 					parentThreadId: "parent-t",
 					parentCallId: "call-9",
+					seededAt: "2026-01-01T00:00:00.000Z",
 					instructions: "do the thing",
 					timeoutAttempts: 0,
 				});

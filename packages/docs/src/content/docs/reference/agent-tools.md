@@ -135,7 +135,8 @@ and the web UI. Any of these stops an execution and delivers a cancellation erro
 - `cancel` with `background_id` set to the execution id.
 - Cancelling the thread.
 - Shutting down the host. On the next start, the host resolves leftover placeholders from
-  executions it no longer runs with an interrupted error.
+  executions it no longer runs with an interrupted error. The error does not restart a background
+  `aux` that had already reported; invoke a new one if the command still matters.
 
 Inside a [Yard](/bound/concepts/auxiliary-agents/#work-orchestration-with-yards) program, `background: true` is rejected
 for every tool, because a deferred result has no resolution path in a Yard run. Yield several

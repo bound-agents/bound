@@ -19,7 +19,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-	acknowledgeToolResultForCall,
 	findBackgroundPlaceholderDeliveryState,
 	listUnresolvedBackgroundToolPlaceholders,
 	resolveDeferredToolResult,
@@ -154,7 +153,11 @@ export class BackgroundToolManager {
 	 * Returns false when the id is unknown or already finished. `wake: false`
 	 * stores the result without resuming the thread.
 	 */
-	cancel(executionId: string, reason = "cancelled", wake = true): boolean {
+	cancel(
+		executionId: string,
+		reason = "cancelled",
+		options: { wake?: boolean; interrupted?: boolean } = {},
+	): boolean {
 		const job = this.jobs.get(executionId);
 		if (!job || job.settled) return false;
 		job.settled = true;
@@ -165,7 +168,7 @@ export class BackgroundToolManager {
 			`Error: background execution ${job.id} (${job.toolName}) ${reason}`,
 			true,
 			undefined,
-			wake,
+			options,
 		);
 		return true;
 	}
@@ -177,15 +180,18 @@ export class BackgroundToolManager {
 	cancelThread(threadId: string, reason = "thread cancelled"): number {
 		let count = 0;
 		for (const job of [...this.jobs.values()]) {
-			if (job.threadId === threadId && this.cancel(job.id, reason, false)) count++;
+			if (job.threadId === threadId && this.cancel(job.id, reason, { wake: false })) count++;
 		}
 		return count;
 	}
 
-	/** Abort everything (daemon shutdown) and deliver cancellation errors. */
+	/**
+	 * Abort everything (daemon shutdown) and deliver cancellation errors. Like an
+	 * orphan's, such an error does not run an aux that already reported (#950).
+	 */
 	shutdown(reason = "interrupted: daemon shutting down"): void {
 		this.detachCancel?.();
-		for (const job of [...this.jobs.values()]) this.cancel(job.id, reason);
+		for (const job of [...this.jobs.values()]) this.cancel(job.id, reason, { interrupted: true });
 	}
 
 	/**
@@ -205,6 +211,8 @@ export class BackgroundToolManager {
 				true,
 				this.deps.siteId,
 				this.deps.eventBus,
+				undefined,
+				{ owner: { executionId: row.execution_id }, interrupted: true },
 			);
 			this.deps.eventBus.emit("notify:enqueued", { thread_id: row.thread_id });
 			reaped++;
@@ -254,7 +262,7 @@ export class BackgroundToolManager {
 	private async waitForPlaceholder(job: Job): Promise<void> {
 		const deadline = Date.now() + this.placeholderWaitMs;
 		while (!job.settled && Date.now() < deadline) {
-			if (findBackgroundPlaceholderDeliveryState(this.deps.db, job.threadId, job.callId)) return;
+			if (this.placeholder(job)) return;
 			await new Promise((resolve) => setTimeout(resolve, this.placeholderPollMs));
 		}
 		if (!job.settled) {
@@ -266,15 +274,20 @@ export class BackgroundToolManager {
 		}
 	}
 
+	private placeholder(job: Job): { id: string; delivered: boolean } | null {
+		return findBackgroundPlaceholderDeliveryState(this.deps.db, job.threadId, job.callId, {
+			executionId: job.id,
+		});
+	}
+
 	private deliver(
 		job: Job,
 		content: string,
 		isError: boolean,
 		metadata?: Record<string, unknown>,
-		wake = true,
+		options: { wake?: boolean; interrupted?: boolean } = {},
 	): void {
-		const state = findBackgroundPlaceholderDeliveryState(this.deps.db, job.threadId, job.callId);
-		if (state?.delivered) return;
+		if (this.placeholder(job)?.delivered) return;
 		try {
 			resolveDeferredToolResult(
 				this.deps.db,
@@ -285,11 +298,9 @@ export class BackgroundToolManager {
 				this.deps.siteId,
 				this.deps.eventBus,
 				metadata,
+				{ owner: { executionId: job.id }, ...options },
 			);
-			if (!wake) {
-				acknowledgeToolResultForCall(this.deps.db, job.threadId, job.callId);
-				return;
-			}
+			if (options.wake === false) return;
 			// resolveDeferredToolResult only enqueues the wake; re-drive an idle
 			// thread the same way background aux delivery does (#220).
 			this.deps.eventBus.emit("notify:enqueued", { thread_id: job.threadId });

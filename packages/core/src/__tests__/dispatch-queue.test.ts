@@ -3,6 +3,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TypedEventEmitter } from "@bound/shared";
+import { setChangelogEventBus } from "../change-log";
 import { createDatabase } from "../database";
 import {
 	acknowledgeBatch,
@@ -29,6 +31,7 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
 	hasPendingClientToolCalls,
+	isBackgroundToolWake,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,
@@ -929,6 +932,121 @@ describe("resolveDeferredToolResult", () => {
 
 	it("reports no delivery state when no placeholder row exists", () => {
 		expect(findBackgroundPlaceholderDeliveryState(db, randomUUID(), "call-none")).toBeNull();
+	});
+
+	// #950: a parent may reuse a call ID, so each result names the errand it belongs to.
+	describe("with an owner", () => {
+		const callId = "call_1";
+		const SEEDED = "2026-03-01T00:00:00.000Z";
+		const place = (threadId: string, createdAt: string, metadata: object | null) => {
+			const id = insertPlaceholder(threadId, callId, `[at ${createdAt}]`, { createdAt });
+			if (metadata)
+				db.run("UPDATE messages SET metadata = ? WHERE id = ?", [JSON.stringify(metadata), id]);
+			return id;
+		};
+		const resolveAux = (threadId: string, auxThread: string, content: string) =>
+			resolveDeferredToolResult(
+				db,
+				threadId,
+				callId,
+				content,
+				false,
+				siteId,
+				undefined,
+				undefined,
+				{
+					owner: { auxThread, since: SEEDED },
+				},
+			);
+
+		it("writes to its own placeholder, not a newer one with the same call ID", () => {
+			const threadId = randomUUID();
+			const first = place(threadId, "2026-03-01T00:00:01.000Z", {
+				background: true,
+				aux_thread: "a",
+			});
+			const second = place(threadId, "2026-03-01T00:00:02.000Z", {
+				background: true,
+				aux_thread: "b",
+			});
+			resolveAux(threadId, "a", "from a");
+			expect(contentOf(first).content).toBe("from a");
+			expect(contentOf(second).content).toStartWith("[at");
+			const state = (auxThread: string) =>
+				findBackgroundPlaceholderDeliveryState(db, threadId, callId, { auxThread, since: SEEDED });
+			expect(state("a")).toEqual({ id: first, delivered: true });
+			expect(state("b")).toEqual({ id: second, delivered: false });
+			expect(state("c")).toBeNull();
+		});
+
+		it("uses an unlabelled row only when it was stored after the errand began", () => {
+			const threadId = randomUUID();
+			const earlier = place(threadId, "2026-02-01T00:00:00.000Z", null);
+			resolveAux(threadId, "a", "must not land");
+			expect(contentOf(earlier).content).toStartWith("[at");
+			const own = place(threadId, "2026-03-01T00:00:01.000Z", { background: true });
+			const later = place(threadId, "2026-03-01T00:00:02.000Z", null);
+			resolveAux(threadId, "a", "from a");
+			expect(contentOf(own).content).toBe("from a");
+			expect(contentOf(later).content).toStartWith("[at");
+		});
+
+		it("wakes the thread again when the call ID's earlier wake was already used", () => {
+			const threadId = randomUUID();
+			place(threadId, "2026-03-01T00:00:01.000Z", { background: true, aux_thread: "a" });
+			resolveAux(threadId, "a", "from a");
+			acknowledgeBatch(db, claimPending(db, threadId, siteId));
+			place(threadId, "2026-03-01T00:00:02.000Z", { background: true, aux_thread: "b" });
+			resolveAux(threadId, "b", "from b");
+			expect(hasPending(db, threadId)).toBe(true);
+			acknowledgeBatch(db, claimPending(db, threadId, siteId));
+			// A repeat of a delivery already made adds nothing.
+			resolveAux(threadId, "b", "from b");
+			expect(hasPending(db, threadId)).toBe(false);
+		});
+
+		it("marks only a live background tool's wake as one a finished aux must act on", () => {
+			const wake = (interrupted: boolean) => {
+				const threadId = randomUUID();
+				place(threadId, SEEDED, { background: true, background_tool: { execution_id: "bg-1" } });
+				resolveDeferredToolResult(db, threadId, callId, "x", false, siteId, undefined, undefined, {
+					owner: { executionId: "bg-1" },
+					interrupted,
+				});
+				return claimPending(db, threadId, siteId).map(isBackgroundToolWake);
+			};
+			expect(wake(false)).toEqual([true]);
+			expect(wake(true)).toEqual([false]);
+		});
+	});
+
+	it("stores neither the result nor an event when the wake cannot be queued", () => {
+		const threadId = randomUUID();
+		const placeholderId = insertPlaceholder(threadId, "call-atomic");
+		const bus = new TypedEventEmitter();
+		let events = 0;
+		bus.on("changelog:written", () => events++);
+		bus.on("background:count", () => events++);
+		setChangelogEventBus(bus);
+		db.run(
+			"CREATE TRIGGER no_wake BEFORE INSERT ON durable_work BEGIN SELECT RAISE(ABORT, 'spool down'); END",
+		);
+		try {
+			expect(() =>
+				resolveDeferredToolResult(db, threadId, "call-atomic", "result", false, siteId, bus),
+			).toThrow("spool down");
+			expect(contentOf(placeholderId).content).toBe("[Background: running]");
+			expect(events).toBe(0);
+			db.run("DROP TRIGGER no_wake");
+			const wakeAtEvent: boolean[] = [];
+			bus.on("changelog:written", () =>
+				wakeAtEvent.push(!db.inTransaction && hasPending(db, threadId)),
+			);
+			resolveDeferredToolResult(db, threadId, "call-atomic", "result", false, siteId, bus);
+			expect(wakeAtEvent).toEqual([true]);
+		} finally {
+			setChangelogEventBus(null);
+		}
 	});
 });
 // #201 — a NESTED (aux) loop resolves client tools inline and keeps running, so

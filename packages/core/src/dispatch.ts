@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { type TypedEventEmitter, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
-import { readMessageMetadata, updateRow } from "./change-log";
+import { readMessageMetadata, updateRow, withTx } from "./change-log";
 import {
 	acknowledgeDurableWork,
 	consumePendingDispatchByIdempotencyKey,
@@ -9,7 +9,11 @@ import {
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
 } from "./durable-work";
-import { countBackgroundToolCallsByThread } from "./repositories/messages";
+import {
+	type BackgroundPlaceholderOwner,
+	countBackgroundToolCallsByThread,
+	findBackgroundPlaceholderDeliveryState,
+} from "./repositories/messages";
 
 /**
  * One dispatch event as consumers see it. Every dispatch row lives in
@@ -104,8 +108,8 @@ function enqueueDurableDispatch(
 	eventType: string,
 	eventPayload: string | null,
 	idempotencyKey: string,
-): void {
-	insertDurableWork(db, {
+): boolean {
+	return insertDurableWork(db, {
 		id: randomUUID(),
 		target_site_id: LOCAL_WORK_TARGET,
 		kind: "dispatch_message",
@@ -218,20 +222,29 @@ export function enqueueToolResult(db: Database, threadId: string, callId: string
 	return existing ? (JSON.parse(existing.payload) as { message_id: string }).message_id : messageId;
 }
 
+/** True for the wake of a background tool that finished while its host was up (#950). */
+export function isBackgroundToolWake(
+	entry: Pick<DispatchEntry, "event_type" | "event_payload">,
+): boolean {
+	if (entry.event_type !== TOOL_RESULT || !entry.event_payload) return false;
+	return (
+		(JSON.parse(entry.event_payload) as { background_tool?: boolean }).background_tool === true
+	);
+}
+
 /**
  * Resolve a deferred tool result by updating the placeholder tool_result message
- * with the real content and re-waking the loop via `enqueueToolResult`.
+ * with the real content and queueing the wake of its thread, in one transaction:
+ * a crash leaves both or neither. Events are emitted after the commit.
  *
  * The placeholder was written by the loop when the tool returned a
- * `DeferredToolResult`. This function finds it by `(thread_id, tool_name=callId,
- * role='tool_result')`, updates the content, clears the `background` marker so
- * the row stops counting as in-flight, and enqueues a dispatch entry to re-wake
- * the loop.
+ * `DeferredToolResult`. It is found by `(thread_id, tool_name=callId,
+ * role='tool_result')` and `options.owner`, which callers that know the errand
+ * must pass, because a parent may reuse a call ID (#950). The `background`
+ * marker is cleared so the row stops counting as in-flight.
  *
  * If the placeholder is not found (race: background work completed before the
- * loop persisted the placeholder), this is a no-op beyond the enqueue — the
- * loop will write the placeholder on its current iteration and the model will
- * see it then.
+ * loop persisted the placeholder), this only queues the wake.
  *
  * Pass `eventBus` to push the recomputed in-flight count to subscribers
  * (`background:count`). The count is always re-derived from `messages`, never
@@ -247,40 +260,51 @@ export function resolveDeferredToolResult(
 	eventBus?: TypedEventEmitter,
 	/** Metadata merged onto the row with the result (e.g. `mcp_calls`, #682). */
 	extraMetadata?: Record<string, unknown>,
+	options: {
+		owner?: BackgroundPlaceholderOwner;
+		/** The host stopped before the background tool finished. */
+		interrupted?: boolean;
+		/** False stores the result without waking the thread. */
+		wake?: boolean;
+	} = {},
 ): void {
-	const row = db
-		.prepare(
-			`SELECT id FROM messages
-			 WHERE thread_id = ? AND tool_name = ? AND role = 'tool_result' AND deleted = 0
-			 ORDER BY created_at DESC LIMIT 1`,
-		)
-		.get(threadId, callId) as { id: string } | null;
+	const { owner, interrupted = false, wake = true } = options;
+	withTx(db, () => {
+		const row = findBackgroundPlaceholderDeliveryState(db, threadId, callId, owner);
+		if (row) {
+			// Drop the `background` key rather than setting it false: the in-flight
+			// query counts rows that CARRY the marker, and writeMessageMetadata merges
+			// (so it could never remove a key). Stamp `background_delivered` in its
+			// place so delivery is durable on the row itself — the dispatcher's
+			// clobber guard keys on proof-of-delivery, not on the in-flight marker
+			// having been present (#220: a placeholder that missed its stamp must
+			// still be resolvable). Any sibling metadata is preserved.
+			const { background: _wasBackground, ...rest } = readMessageMetadata(db, row.id) ?? {};
+			updateRow(
+				db,
+				"messages",
+				row.id,
+				{
+					content,
+					exit_code: isError ? 1 : 0,
+					metadata: JSON.stringify({ ...rest, ...extraMetadata, background_delivered: true }),
+				},
+				siteId,
+			);
+		}
+		if (!wake) return;
 
-	if (row) {
-		// Drop the `background` key rather than setting it false: the in-flight
-		// query counts rows that CARRY the marker, and writeMessageMetadata merges
-		// (so it could never remove a key). Stamp `background_delivered` in its
-		// place so delivery is durable on the row itself — the dispatcher's
-		// clobber guard keys on proof-of-delivery, not on the in-flight marker
-		// having been present (#220: a placeholder that missed its stamp must
-		// still be resolvable). Any sibling metadata is preserved.
-		const { background: _wasBackground, ...rest } = readMessageMetadata(db, row.id) ?? {};
-		const remaining = JSON.stringify({ ...rest, ...extraMetadata, background_delivered: true });
-
-		updateRow(
-			db,
-			"messages",
-			row.id,
-			{
-				content,
-				exit_code: isError ? 1 : 0,
-				metadata: remaining,
-			},
-			siteId,
-		);
-	}
-
-	enqueueToolResult(db, threadId, callId);
+		const payload = JSON.stringify({
+			call_id: callId,
+			...(owner && "executionId" in owner && !interrupted ? { background_tool: true } : {}),
+		});
+		const enqueue = (key: string) =>
+			enqueueDurableDispatch(db, threadId, randomUUID(), TOOL_RESULT, payload, key);
+		const key = toolResultIdempotencyKey(threadId, callId);
+		// A wake row outlives its use, so a reused call ID finds the key taken by an
+		// earlier result. Queue this one under its own row. A repeat adds nothing.
+		if (!enqueue(key) && row && !row.delivered) enqueue(`${key}:${row.id}`);
+	});
 
 	if (eventBus) {
 		eventBus.emit("background:count", {

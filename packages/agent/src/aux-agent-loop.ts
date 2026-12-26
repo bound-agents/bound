@@ -452,11 +452,14 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				continue;
 			}
 
+			// This loop awaits the call, so it is `inline_owned`: a restart expires it
+			// instead of sending it again beside the rerun errand (#950).
 			const entryId = enqueueClientToolCall(
 				this.ctx.db,
 				this.config.threadId,
 				{ call_id: toolCall.id, tool_name: toolCall.name, arguments: toolCall.input },
 				connectionId,
+				{ inlineOwned: true },
 			);
 			// The session host's WS layer decides admission synchronously inside the
 			// created emit (#315): a call held behind the per-session cap fires
@@ -563,9 +566,9 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			});
 
 			// The result row is already persisted (by the WS handler on success, or
-			// by the branch above on failure) and the loop continues in-process, so
-			// nothing will ever claim the queued re-wake. Close it here or crash
-			// recovery re-dispatches a phantom wakeup on the next boot.
+			// by the branch above on failure) and the loop continues in-process. An
+			// `inline_owned` call queues no re-wake; retire one an older build's call
+			// with this id may have left, or crash recovery re-dispatches it.
 			acknowledgeToolResultForCall(this.ctx.db, this.config.threadId, toolCall.id);
 		}
 

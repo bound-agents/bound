@@ -54,11 +54,13 @@ import {
 	findUnresolvedBackgroundPlaceholder,
 	hasPendingClientToolCalls,
 	insertMessageRow,
+	isBackgroundToolWake,
 	listThreadsWithPendingDispatch,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
 	softDelete,
 	ThreadExecutor,
+	TOOL_RESULT,
 	UNWATCHED_RUN_DEADLINE_MS,
 	updateRow,
 	type VaultKeyRingManager,
@@ -839,17 +841,21 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				seedMessageId: string;
 				parentThreadId: string;
 				parentCallId: string;
+				seededAt: string;
 				instructions: string;
 				timeoutAttempts: number;
 				effort?: string;
 			},
 		): Promise<boolean> => {
 			let claimed: DispatchEntry[] = [];
+			// The parent may reuse a call ID, so its placeholder is matched to this aux (#950).
+			const owner = { auxThread: thread_id, since: seed.seededAt };
 			const finishParent = (content: string, isError: boolean): void => {
 				const placeholder = findBackgroundPlaceholderDeliveryState(
 					appContext.db,
 					seed.parentThreadId,
 					seed.parentCallId,
+					owner,
 				);
 				if (!placeholder?.delivered) {
 					if (
@@ -858,6 +864,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							appContext.db,
 							seed.parentThreadId,
 							seed.parentCallId,
+							owner,
 						)
 					) {
 						// The in-flight stamp is missing but the result is deliverable —
@@ -881,6 +888,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						isError,
 						appContext.siteId,
 						appContext.eventBus,
+						undefined,
+						{ owner },
 					);
 					appContext.eventBus.emit("aux:completed", {
 						thread_id,
@@ -918,6 +927,33 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					claimed = claimPending(appContext.db, thread_id, appContext.siteId);
 					if (claimed.length === 0) return {};
 					const claimedIds = claimed.map((e) => e.message_id);
+
+					// #950: once the parent has this aux's result the errand is finished. Its
+					// own seed (a crash before the ack below) or a client call settling late
+					// must not run it again. The result of a background tool the aux left
+					// running, a notification or a message is new input and still runs.
+					const onlyFinishedWork = claimed.every(
+						(e) =>
+							e.message_id === seed.seedMessageId ||
+							(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
+					);
+					if (
+						onlyFinishedWork &&
+						findBackgroundPlaceholderDeliveryState(
+							appContext.db,
+							seed.parentThreadId,
+							seed.parentCallId,
+							owner,
+						)?.delivered
+					) {
+						appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
+							threadId: thread_id,
+							parentThreadId: seed.parentThreadId,
+							parentCallId: seed.parentCallId,
+						});
+						acknowledgeBatch(appContext.db, claimed);
+						return { claimedIds };
+					}
 
 					try {
 						const agent = findAgentById(appContext.db, agentId);

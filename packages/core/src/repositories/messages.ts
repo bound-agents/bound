@@ -1065,6 +1065,8 @@ export function findBackgroundAuxSeed(
 	seedMessageId: string;
 	parentThreadId: string;
 	parentCallId: string;
+	/** When the errand was seeded; its placeholder is never older. */
+	seededAt: string;
 	instructions: string;
 	timeoutAttempts: number;
 	/** The invocation's reasoning effort, when the caller set one. */
@@ -1077,6 +1079,7 @@ export function findBackgroundAuxSeed(
 			.select([
 				"id",
 				"content",
+				"created_at",
 				sql<string>`json_extract(metadata, '$.background_parent.thread_id')`.as("parent_thread_id"),
 				sql<string>`json_extract(metadata, '$.background_parent.call_id')`.as("parent_call_id"),
 				sql<unknown>`json_extract(metadata, '$.background_timeout_attempts')`.as(
@@ -1097,6 +1100,7 @@ export function findBackgroundAuxSeed(
 		seedMessageId: row.id,
 		parentThreadId: row.parent_thread_id,
 		parentCallId: row.parent_call_id,
+		seededAt: row.created_at,
 		instructions: row.content,
 		timeoutAttempts:
 			typeof timeoutAttempts === "number" &&
@@ -1109,6 +1113,46 @@ export function findBackgroundAuxSeed(
 }
 
 /**
+ * Whose placeholder a deferred result belongs to (#950). A parent may reuse a
+ * call ID, so `(thread, call_id)` alone can name another errand's row.
+ */
+export type BackgroundPlaceholderOwner =
+	{ auxThread: string; /** When the errand was seeded. */ since: string } | { executionId: string };
+
+/**
+ * The live `tool_result` rows that can be `owner`'s placeholder, best first.
+ *
+ * An aux row that carries no owner at all (written before `aux_thread` was
+ * recorded, or one that lost its metadata, #220) is accepted only if it was
+ * stored after the errand began, oldest first. A row labelled for another
+ * errand never matches. Without an owner, the newest row wins.
+ */
+function selectBackgroundPlaceholder(
+	threadId: string,
+	callId: string,
+	owner?: BackgroundPlaceholderOwner,
+) {
+	if (!owner) return latestLiveToolResult(threadId, callId);
+	const rows = liveToolResults(threadId, callId).limit(1);
+	const executionId = sql<string | null>`json_extract(metadata, '$.background_tool.execution_id')`;
+	if ("executionId" in owner) return rows.where(executionId, "=", owner.executionId);
+	const auxThread = sql<string | null>`json_extract(metadata, '$.aux_thread')`;
+	return rows
+		.where((eb) =>
+			eb.or([
+				eb(auxThread, "=", owner.auxThread),
+				eb.and([
+					eb(auxThread, "is", null),
+					eb(executionId, "is", null),
+					eb("created_at", ">=", owner.since),
+				]),
+			]),
+		)
+		.orderBy(sql`json_extract(metadata, '$.aux_thread') IS NULL`, "asc")
+		.orderBy("created_at", "asc");
+}
+
+/**
  * #76: the placeholder row for (thread, call_id) IF it still carries the
  * `background` metadata marker — i.e. the deferred call is still unresolved.
  * `resolveDeferredToolResult` drops the marker on resolution, so this guards a
@@ -1118,17 +1162,19 @@ export function findUnresolvedBackgroundPlaceholder(
 	db: Database,
 	threadId: string,
 	callId: string,
+	owner?: BackgroundPlaceholderOwner,
 ): { id: string } | null {
 	return getOne(
 		db,
-		latestLiveToolResult(threadId, callId)
+		selectBackgroundPlaceholder(threadId, callId, owner)
 			.select("id")
 			.where(sql`json_extract(metadata, '$.background')`, "=", 1),
 	);
 }
 
 /**
- * #220: delivery state of the newest background placeholder for (thread, call_id).
+ * #220: delivery state of `owner`'s background placeholder for (thread, call_id),
+ * or of the newest one when no owner is given.
  *
  * `resolveDeferredToolResult` stamps `background_delivered` when it lands the
  * real result on the placeholder, so delivery is provable from the row itself.
@@ -1142,10 +1188,11 @@ export function findBackgroundPlaceholderDeliveryState(
 	db: Database,
 	threadId: string,
 	callId: string,
+	owner?: BackgroundPlaceholderOwner,
 ): { id: string; delivered: boolean } | null {
 	const row = getOne(
 		db,
-		latestLiveToolResult(threadId, callId).select([
+		selectBackgroundPlaceholder(threadId, callId, owner).select([
 			"id",
 			sql<number | null>`json_extract(metadata, '$.background_delivered')`.as("delivered"),
 		]),
@@ -1196,14 +1243,16 @@ export function findMessageForSyncBroadcast<T>(db: Database, id: string): T | nu
  * client tool's `call_id` in `tool_name`. Callers choose the columns.
  */
 function latestLiveToolResult(threadId: string, callId: string) {
+	return liveToolResults(threadId, callId).orderBy("created_at", "desc").limit(1);
+}
+
+function liveToolResults(threadId: string, callId: string) {
 	return queryBuilder
 		.selectFrom("messages")
 		.where("thread_id", "=", threadId)
 		.where("role", "=", "tool_result")
 		.where("tool_name", "=", callId)
-		.where("deleted", "=", 0)
-		.orderBy("created_at", "desc")
-		.limit(1);
+		.where("deleted", "=", 0);
 }
 
 /** Every `tool_result` row stored for a call id, deleted ones included (#884). */

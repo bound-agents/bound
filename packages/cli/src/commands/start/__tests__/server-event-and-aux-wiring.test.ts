@@ -905,8 +905,12 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		);
 		enqueueMessage(db, seedMsgId, auxThreadId);
 
+		let runnerCalls = 0;
 		const agentLoopFactory = {
-			createAuxLoopRunner: () => async () => ({ summary: "second result — must not land" }),
+			createAuxLoopRunner: () => async () => {
+				runnerCalls++;
+				return { summary: "second result — must not land" };
+			},
 		};
 
 		const appContext = makeAppContext(db, siteId);
@@ -915,6 +919,9 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
 		await new Promise((r) => setTimeout(r, 150));
 
+		// The finished errand does not run again (#950).
+		expect(runnerCalls).toBe(0);
+		expect(hasPending(db, auxThreadId)).toBe(false);
 		// The originally-delivered result is untouched by the re-wake.
 		const parentRow = db
 			.query(
