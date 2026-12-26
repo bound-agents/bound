@@ -6,7 +6,7 @@ import { clearSyncRecoveryPeer } from "./sync-state";
 const reconnect = "; after resolving the cause, run boundctl sync-reconnect on the spoke";
 export const transferLabels = {
 	waiting:
-		"waiting; retries automatically while connected; waiting eventually stops and then needs a spoke reconnect",
+		"waiting; retries automatically while connected; waiting eventually stops; a reconnect starts a fresh pass",
 	transferring: "transferring; keep the spoke connected",
 	complete: "complete; page pass finished, not proof of convergence",
 	accepted: "accepted; hub verified and accepted the exact gap",
@@ -26,7 +26,7 @@ export const transferLabels = {
 	"apply-failed": `stopped (apply-failed); check local merge diagnostics${reconnect}`,
 	"resident-row-too-large": `stopped (resident-row-too-large); inspect the named row on this spoke via its normal interface; do not discard pending writes${reconnect}`,
 	"resident-read-budget": `stopped (resident-read-budget); inspect the named row in local merge diagnostics; do not discard pending writes${reconnect}`,
-	timeout: `stopped (timeout); transfer inactivity or cumulative work budget exhausted; inspect progress and both hosts' logs${reconnect}`,
+	timeout: `stopped (timeout); page reply, transfer inactivity or cumulative work budget exhausted; inspect progress and both hosts' logs${reconnect}`,
 	"send-refused": `stopped (send-refused); check connection health${reconnect}`,
 	"credentials-changed": `stopped (credentials-changed); check the installed keyring and PSK configuration${reconnect}`,
 	disconnected:

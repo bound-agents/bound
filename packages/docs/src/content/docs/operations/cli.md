@@ -717,17 +717,19 @@ When both hosts support recovery pages, a returning spoke can merge hub state wh
 incremental replay to that spoke is paused. The spoke can still send its pending writes to
 the hub. Run `boundctl sync-status` or `clusterinfo` on the spoke to see the latest transfer
 state and what to do if it stopped. In `waiting`, the spoke retries on its own; keep it
-connected. Waiting eventually stops if its budget runs out; after addressing the cause, run
-`boundctl sync-reconnect` on the spoke to try again. Hosts that both support automatic recovery
-attempt to verify the completed transfer and resume hub replay only if the proofs match.
+connected. Waiting eventually stops if its budget runs out, including on page-only connections.
+After addressing the cause, run `boundctl sync-reconnect` on the spoke to try again. A network
+drop and automatic reconnect also starts a fresh transfer. Hosts that both support automatic
+recovery attempt to verify the completed transfer and resume hub replay only if the proofs match.
 An `accepted` status confirms that the hub accepted recovery. A `complete`
 status on an older connection describes only the page pass; upgrade both hosts for automatic
 verification. The transfer observation clears when the spoke receives resumed hub replay.
 
 For a stopped pass, resolve the reported cause, then run `boundctl sync-reconnect` on the spoke.
-A `proof-timeout` can mean a queue wait for another peer's reader, not an unavailable hub.
-It can also mean pending spoke writes have not reached the hub or a reply did not arrive;
-check both hosts' status and preserve pending writes. A changed comparison triggers another
+A `proof-timeout` can mean a queue wait for another peer's reader, even on a page-only
+connection, not an unavailable hub. It can also mean pending spoke writes have not reached
+the hub or a proof reply did not arrive. A `timeout` can mean a missing page reply or exhausted
+transfer time. Check both hosts' status and preserve pending writes. A changed comparison triggers another
 catch-up and verification attempt automatically while the spoke stays connected. Persistent
 changes or divergence can still exhaust recovery's retry or time budget. Applied pages keep
 the inactivity deadline alive, including empty pages, but cannot extend the cumulative work

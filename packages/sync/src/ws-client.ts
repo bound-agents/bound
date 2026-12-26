@@ -127,6 +127,8 @@ export interface WsClientConfig {
 	recoveryPages?: boolean;
 	/** Only launchers that dispatch the recovery subprocess may enable proof. */
 	verifyRecovery?: typeof verifyRecoveryState;
+	/** Internal clock injection shared by the recovery driver and page requests. */
+	recoveryClock?: Pick<Parameters<typeof startRecoveryEpisode>[0], "now" | "schedule">;
 }
 
 /**
@@ -678,13 +680,9 @@ export class WsSyncClient {
 
 	private beginRecoveryPages(gap: RecoveryObligation): void {
 		this.recoveryEpisode?.stop();
-		this.recoveryEpisode = undefined;
-		if (!this.recoveryProofNegotiated || !this.config.verifyRecovery) {
-			this.startRecoveryPass(gap);
-			return;
-		}
 		const ws = this.ws;
 		this.recoveryEpisode = startRecoveryEpisode({
+			...this.config.recoveryClock,
 			current: () =>
 				this.ws === ws &&
 				this.connected &&
@@ -709,6 +707,7 @@ export class WsSyncClient {
 		this.recoveryProofClient = undefined;
 		this.recoveryPageClient?.stop();
 		this.recoveryPageClient = startRecoveryPageClient({
+			schedule: this.config.recoveryClock?.schedule,
 			db,
 			hub: hubSiteId,
 			gap,
