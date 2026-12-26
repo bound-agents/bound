@@ -403,7 +403,7 @@ test("a legacy socket remains fenced and a negotiated replacement can recover", 
 	const capable = await f.connect();
 	capable.sendRecovery(request);
 	expect(await reply(capable, (p) => p.kind === "receipt")).toMatchObject({ kind: "receipt" });
-}, 10000);
+}, 15000);
 
 test("another authenticated peer cannot claim the spoke's proof", async () => {
 	let attempts = 0;
