@@ -4,7 +4,7 @@
  * `createAgentLoopFactory` builds.
  */
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { redactMessage } from "@bound/agent";
 import {
 	type AppContext,
@@ -39,6 +39,7 @@ interface Adapter {
 
 const open: Database[] = [];
 afterEach(() => {
+	setSystemTime();
 	setChangelogEventBus(null);
 	for (const db of open.splice(0)) db.close();
 });
@@ -156,20 +157,23 @@ describe("a redacted tool result file", () => {
 	});
 
 	test("leaves the live workspace of every host that stores the redaction, at once", async () => {
+		// Construction, persistence and replay can all happen in the same millisecond.
+		setSystemTime(new Date("2026-12-26T12:00:00.000Z"));
 		const here = setup();
 		const peer = setup();
 		const a = here.adapter("thread-a");
 		await a.capturePreSnapshot();
 		await a.writeFile(path, SECRET);
-		const replicate = () =>
-			replayEvents(
-				peer.db,
-				here.db
-					.query("SELECT * FROM change_log WHERE table_name = 'files' ORDER BY hlc")
-					.all() as ChangeLogEntry[],
-				{ eventBus: peer.ctx.eventBus },
-			);
-		replicate();
+		expect(here.rows()).toEqual([{ content: SECRET, deleted: 0 }]);
+		const replicate = () => {
+			const events = here.db
+				.query("SELECT * FROM change_log WHERE table_name = 'files' ORDER BY hlc")
+				.all() as ChangeLogEntry[];
+			expect(events.length).toBeGreaterThan(0);
+			return replayEvents(peer.db, events, { eventBus: peer.ctx.eventBus });
+		};
+		expect(replicate()).toEqual({ applied: 1, skipped: 0 });
+		expect(peer.rows()).toEqual([{ content: SECRET, deleted: 0 }]);
 		await peer.adapter("thread-b").rehydrateFs();
 		expect(await peer.fs.readFile(path)).toBe(SECRET);
 

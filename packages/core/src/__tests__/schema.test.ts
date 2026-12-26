@@ -249,7 +249,7 @@ describe("Database Schema", () => {
 
 		const plan = db
 			.prepare(
-				"EXPLAIN QUERY PLAN SELECT path, content, is_binary FROM files WHERE deleted = 0 AND path NOT LIKE '/mnt/%' AND modified_at > ?",
+				"EXPLAIN QUERY PLAN SELECT path, content, is_binary, modified_at FROM files WHERE deleted = 0 AND path NOT LIKE '/mnt/%' AND modified_at >= ?",
 			)
 			.all(now) as Array<{ detail: string }>;
 		const planText = plan.map((row) => row.detail).join(" ");

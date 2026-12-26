@@ -443,6 +443,8 @@ describe("LoopSandbox", () => {
 				await clusterFsResult.fs.writeFile(`/home/user/f${i}.txt`, `content ${i}`);
 			}
 			expect((await loopSandbox.persistFs()).changes).toBe(20);
+			// These rows predate every hydration below; no same-millisecond arrivals.
+			db.run("UPDATE files SET modified_at = '2000-01-01T00:00:00.000Z'");
 
 			const reads = countReads(clusterFsResult);
 			const changeLogBefore = (
@@ -451,7 +453,7 @@ describe("LoopSandbox", () => {
 			const version = clusterFsResult.getMutationVersion();
 			// Simulates client-tool round-trips: HYDRATE_FS (nothing new), pre-snapshot,
 			// a host-side tool that never touches the VFS, FS_PERSIST.
-			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2099-01-01T00:00:00.000Z");
+			const rehydrate = createVfsRehydrator(clusterFsResult.fs, db, "2001-01-01T00:00:00.000Z");
 			for (let turn = 0; turn < 5; turn++) {
 				await rehydrate();
 				await loopSandbox.capturePreSnapshot();

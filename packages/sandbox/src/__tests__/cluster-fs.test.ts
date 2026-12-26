@@ -484,7 +484,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 		);
 	});
 
-	test("does NOT restore a file modified at or before the cursor", async () => {
+	test("does NOT restore a file modified strictly before the cursor", async () => {
 		const cursor = "2026-06-14T02:00:00.000Z";
 		// Modified strictly before the cursor — already loaded by the prior hydration.
 		insertFileAt(db, "/home/user/uploads/old.txt", "stale", "2026-06-14T01:00:00.000Z");
@@ -493,7 +493,7 @@ describe("rehydrateWorkspaceIncremental", () => {
 
 		try {
 			await fs.readFile("/home/user/uploads/old.txt");
-			expect.unreachable("File at/below cursor should not be re-hydrated");
+			expect.unreachable("File below cursor should not be re-hydrated");
 		} catch (_error) {
 			// Expected: below the cursor, not pulled
 		}
@@ -603,9 +603,8 @@ describe("createVfsRehydrator", () => {
 		await rehydrate();
 
 		// A row arrives after the first pass advanced the cursor to wall-clock now.
-		// A far-future modified_at is unambiguously past that cursor under the
-		// strict-`>` semantics, so it must reach the VFS on the next pass without
-		// depending on sub-millisecond timing between the call and the insert.
+		// A far-future modified_at is unambiguously past that cursor, independently
+		// of sub-millisecond timing between the call and the insert.
 		insertFileAt("/home/user/uploads/late.txt", "arrived later", "2099-01-01T00:00:00.000Z");
 		await rehydrate();
 		expect(await fs.readFile("/home/user/uploads/late.txt")).toBe("arrived later");

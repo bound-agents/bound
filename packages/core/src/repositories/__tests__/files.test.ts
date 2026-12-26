@@ -289,10 +289,10 @@ describe("listWorkspaceFiles", () => {
 	});
 });
 
-// --- listWorkspaceFilesModifiedSince: cursor (strict >) -----------------
+// --- listWorkspaceFilesModifiedSince: inclusive millisecond boundary ----
 
 describe("listWorkspaceFilesModifiedSince", () => {
-	it("returns only active non-mount files with modified_at strictly greater than the cursor", () => {
+	it("returns only active non-mount files with modified_at at or after the cursor", () => {
 		// modified_at is set at insert time and never touched (no updateRow), so it stays deterministic.
 		insertRow(
 			db,
@@ -320,8 +320,8 @@ describe("listWorkspaceFilesModifiedSince", () => {
 		);
 
 		const rows = listWorkspaceFilesModifiedSince(db, "2026-05-01T00:00:00.000Z");
-		// Strict > excludes the equal cursor and the /mnt path; only "after" survives.
-		expect(rows.map((r) => r.path)).toEqual(["/after.txt"]);
+		// Include the equal-millisecond arrival, but exclude old rows and /mnt paths.
+		expect(rows.map((r) => r.path).sort()).toEqual(["/after.txt", "/equal.txt"]);
 	});
 
 	it("returns [] when nothing is newer than the cursor", () => {

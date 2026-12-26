@@ -338,31 +338,36 @@ function decodeFileContent(content: string | null, isBinary: number): string | U
  * not `<root>/<host>/<file>` is not a capture and is skipped, as is a row whose
  * path the filesystem refuses (a symlink can lead into the capture directory);
  * throwing would stop every later row from loading.
+ *
+ * Returns whether the row was written.
  */
 export async function writeFileRow(
 	fs: IFileSystem,
 	row: { path: string; content: string | null; is_binary: number; modified_at: string },
-): Promise<void> {
+): Promise<boolean> {
 	const location = workspaceLocation(row.path);
-	if (location === null) return;
+	if (location === null) return false;
 	const content = decodeFileContent(row.content, row.is_binary);
 	const parsed = new Date(row.modified_at);
 	const mtime = Number.isFinite(parsed.getTime()) ? parsed : undefined;
 	const captures = captureAccess.get(fs);
 	if (captures && isCapturePath(row.path)) {
 		const parts = row.path.slice(REFUSAL_CAPTURE_ROOT.length + 1).split("/");
-		if (parts.length === 2 && parts.every(isPlainName) && !captures.removed.has(row.path)) {
-			captures.seed(row.path, content, mtime);
+		if (parts.length !== 2 || !parts.every(isPlainName) || captures.removed.has(row.path)) {
+			return false;
 		}
-		return;
+		captures.seed(row.path, content, mtime);
+		return true;
 	}
 	try {
 		const target = await fs.resolveLinks(location);
-		if (target !== location && (isUserOwned(target) || isUserOwned(location))) return;
+		if (target !== location && (isUserOwned(target) || isUserOwned(location))) return false;
 		await fs.writeFile(target, content);
 		if (mtime) await fs.utimes(target, mtime, mtime);
+		return true;
 	} catch (err: unknown) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EROFS") throw err;
+		return false;
 	}
 }
 
@@ -411,6 +416,13 @@ export async function removeRedactedFiles(
 	}
 }
 
+// Fingerprints, not file contents, of loaded rows the next scan will return again.
+// An inclusive cursor must not reapply an unchanged row over a later live edit.
+const hydrationBoundaries = new WeakMap<
+	MountableFs,
+	{ db: Database; cursor: string; rows: Map<string, string> }
+>();
+
 /**
  * Incrementally re-hydrate the live VFS from `files` rows modified since a
  * cursor. `hydrateWorkspace` runs exactly once at startup, so files written to
@@ -428,10 +440,15 @@ export async function removeRedactedFiles(
  * replacing it. A postponed deletion holds no content, so a newer row ends it
  * and is loaded at once.
  *
- * Returns the new cursor: the wall-clock time captured BEFORE the SELECT. Any
- * row written during the scan is therefore re-pulled on the next pass rather
- * than skipped — re-pulls are idempotent (same bytes, before the OCC snapshot),
- * so the only cost of the overlap is a redundant write, never a lost update.
+ * Returns the new cursor: the wall-clock time captured BEFORE the SELECT. Rows
+ * at that millisecond are included on the next pass, since a write can happen
+ * after the scan without advancing the clock. Already-loaded boundary versions
+ * are skipped so this overlap does not overwrite later live edits.
+ *
+ * When a pass throws, the caller's cursor stays put and the retry scans the same
+ * rows again, so the versions already loaded are remembered for that cursor.
+ * Passes over one filesystem must not overlap; {@link createVfsRehydrator}
+ * queues them.
  */
 export async function rehydrateWorkspaceIncremental(
 	fs: MountableFs,
@@ -439,36 +456,69 @@ export async function rehydrateWorkspaceIncremental(
 	sinceIso: string,
 ): Promise<string> {
 	const cursor = new Date().toISOString();
+	const previous = hydrationBoundaries.get(fs);
+	const loaded = new Map(
+		previous?.db === db && previous.cursor === sinceIso ? previous.rows : undefined,
+	);
 	settleRemovedCaptures(fs, db);
 	await removeRedactedFiles(fs, db);
 	const { edits, refetch, abandoned } = unsavedEditsOf(fs);
-	for (const path of refetch) {
-		if (!edits.has(path)) {
-			const row = findFileByPathActive(db, path);
-			if (row) await writeFileRow(fs, row);
-		}
-		refetch.delete(path);
-	}
-	for (const row of listWorkspaceFilesModifiedSince(db, sinceIso)) {
-		const edit = edits.get(row.path);
-		if (edit) {
-			const bytes = decodeFileContent(row.content, row.is_binary);
-			const hash = createHash("sha256").update(bytes).digest("hex");
-			if (hash === edit.savedHash) continue;
-			if (edit.hash !== undefined || (await fs.exists(row.path))) {
-				edit.peerChanged = true;
-				continue;
+	try {
+		for (const path of refetch) {
+			if (!edits.has(path)) {
+				loaded.delete(path);
+				const row = findFileByPathActive(db, path);
+				if (row && (await writeFileRow(fs, row))) loaded.set(path, rowFingerprint(row));
 			}
-			// A save may have settled the record during the await.
-			if (edits.get(row.path) === edit) {
-				edits.delete(row.path);
-				addNews(abandoned, edit, row.path);
-			}
+			refetch.delete(path);
 		}
-		await writeFileRow(fs, row);
+		const rows = listWorkspaceFilesModifiedSince(db, sinceIso);
+		const listed = new Set(rows.map((row) => row.path));
+		for (const path of loaded.keys()) {
+			if (!listed.has(path)) loaded.delete(path);
+		}
+		for (const row of rows) {
+			const fingerprint = rowFingerprint(row);
+			if (loaded.get(row.path) === fingerprint) continue;
+			// A skipped row must stay eligible: what kept it out can be removed.
+			loaded.delete(row.path);
+			const edit = edits.get(row.path);
+			if (edit) {
+				const bytes = decodeFileContent(row.content, row.is_binary);
+				const hash = createHash("sha256").update(bytes).digest("hex");
+				if (hash === edit.savedHash) continue;
+				if (edit.hash !== undefined || (await fs.exists(row.path))) {
+					edit.peerChanged = true;
+					continue;
+				}
+				// A save may have settled the record during the await.
+				if (edits.get(row.path) === edit) {
+					edits.delete(row.path);
+					addNews(abandoned, edit, row.path);
+				}
+			}
+			if (await writeFileRow(fs, row)) loaded.set(row.path, fingerprint);
+		}
+		for (const row of rows) {
+			if (row.modified_at < cursor) loaded.delete(row.path);
+		}
+	} catch (err: unknown) {
+		hydrationBoundaries.set(fs, { db, cursor: sinceIso, rows: loaded });
+		throw err;
 	}
 
+	hydrationBoundaries.set(fs, { db, cursor, rows: loaded });
 	return cursor;
+}
+
+function rowFingerprint(row: {
+	content: string | null;
+	is_binary: number | null;
+	modified_at: string;
+}): string {
+	return createHash("sha256")
+		.update(JSON.stringify([row.content, row.is_binary, row.modified_at]))
+		.digest("hex");
 }
 
 /**
@@ -483,6 +533,10 @@ export async function rehydrateWorkspaceIncremental(
  * cursor would re-scan from scratch on every new conversation. It seeds to
  * `sinceIso` (defaulting to construction time, ~boot, just after the one-shot
  * `hydrateWorkspace`); the first turn then pulls anything written post-boot.
+ *
+ * Concurrent calls run one after another. Overlapping passes would each reload
+ * rows the other had loaded, and the last to finish would replace the other's
+ * record of them. A failed pass rejects only its own caller.
  */
 export function createVfsRehydrator(
 	fs: MountableFs,
@@ -490,7 +544,12 @@ export function createVfsRehydrator(
 	sinceIso: string = new Date().toISOString(),
 ): () => Promise<void> {
 	let cursor = sinceIso;
-	return async (): Promise<void> => {
-		cursor = await rehydrateWorkspaceIncremental(fs, db, cursor);
+	let queue: Promise<void> = Promise.resolve();
+	return (): Promise<void> => {
+		const pass = queue.then(async () => {
+			cursor = await rehydrateWorkspaceIncremental(fs, db, cursor);
+		});
+		queue = pass.catch(() => {});
+		return pass;
 	};
 }

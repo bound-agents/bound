@@ -179,12 +179,12 @@ export function listWorkspaceFiles(
 	return getAll(db, workspaceFileRows());
 }
 
-/** Active, non-mount files modified since a cursor, for incremental re-hydration. */
+/** Active, non-mount files at or after a cursor, including its millisecond boundary. */
 export function listWorkspaceFilesModifiedSince(
 	db: Database,
 	sinceIso: string,
 ): Array<Pick<AgentFile, "path" | "content" | "is_binary" | "modified_at">> {
-	return getAll(db, workspaceFileRows().where("modified_at", ">", sinceIso));
+	return getAll(db, workspaceFileRows().where("modified_at", ">=", sinceIso));
 }
 
 /** Path + content of every active file whose path matches `pathPattern` (a SQL LIKE pattern) — bulk read for a directory-prefix listing. */
