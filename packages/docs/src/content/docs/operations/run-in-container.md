@@ -19,6 +19,19 @@ Each release publishes multi-architecture images to GitHub Container Registry:
 - `ghcr.io/bound-agents/bound:<major>.<minor>`
 - `ghcr.io/bound-agents/bound:latest`
 
+### Verify an image by digest
+
+Install and authenticate the [GitHub CLI](https://cli.github.com/), then resolve the image tag to its immutable **multi-architecture index digest**. The attestation covers the index, not a selected platform's manifest inside it: a `linux/amd64` or `linux/arm64` digest extracted from inside the index will not verify against the index attestation. Set `VERSION` to an attested release version:
+
+```bash
+IMAGE=ghcr.io/bound-agents/bound
+VERSION=0.0.346
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+gh attestation verify "oci://$IMAGE@$DIGEST" --repo bound-agents/bound --bundle-from-oci --signer-workflow bound-agents/bound/.github/workflows/release.yml --deny-self-hosted-runners
+```
+
+Stop if verification fails. Pull `"$IMAGE@$DIGEST"` to keep the verified image fixed even if a moving tag changes. To verify the exact release commit, add `--source-digest` with a trusted full commit SHA. The per-architecture tags (`v<VERSION>-amd64` and `v<VERSION>-arm64`) carry separate attestations for their own platform image digests. Resolve either *tag* to its digest and verify it using the same command; do not use a platform digest extracted from inside the multi-architecture index.
+
 Runtime conventions built into the image:
 
 | Setting | Value | Notes |

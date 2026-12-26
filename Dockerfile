@@ -14,9 +14,10 @@ RUN apt-get update \
 RUN groupadd -r -g 1001 bound \
     && useradd -r -u 1001 -g bound -d /app -s /sbin/nologin bound
 
-COPY binaries/${TARGETARCH}/bound     /usr/local/bin/bound
-COPY binaries/${TARGETARCH}/boundctl  /usr/local/bin/boundctl
-COPY binaries/${TARGETARCH}/tree-sitter-native-probe /usr/local/bin/tree-sitter-native-probe
+# BuildKit's Dockerfile frontend restores executable mode lost by artifact upload/download.
+COPY --chmod=0755 binaries/${TARGETARCH}/bound     /usr/local/bin/bound
+COPY --chmod=0755 binaries/${TARGETARCH}/boundctl  /usr/local/bin/boundctl
+COPY --chmod=0755 binaries/${TARGETARCH}/tree-sitter-native-probe /usr/local/bin/tree-sitter-native-probe
 
 WORKDIR /app
 

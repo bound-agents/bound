@@ -24,8 +24,23 @@ describe("release Docker native ABI contract", () => {
 		);
 		expect(dockerfile).not.toContain("debian:bookworm");
 		expect(dockerfile).toContain(
-			"COPY binaries/${TARGETARCH}/tree-sitter-native-probe /usr/local/bin/tree-sitter-native-probe",
+			"COPY --chmod=0755 binaries/${TARGETARCH}/tree-sitter-native-probe /usr/local/bin/tree-sitter-native-probe",
 		);
+	});
+
+	test("restores executable permissions for every Docker binary after artifact transfer", () => {
+		// upload/download-artifact replaces file modes with 0644. The BuildKit
+		// frontend must set the mode in the final layer, not trust the context.
+		expect(dockerfile).toMatch(/^# syntax=docker\/dockerfile:1$/m);
+		expect(releaseWorkflow).toContain("docker/setup-buildx-action@");
+		for (const bin of ["bound", "boundctl", "tree-sitter-native-probe"]) {
+			expect(dockerfile).toMatch(
+				new RegExp(
+					`^COPY --chmod=0755 binaries/\\$\\{TARGETARCH\\}/${bin} +/usr/local/bin/${bin}$`,
+					"m",
+				),
+			);
+		}
 	});
 
 	test("builds each native architecture on Ubuntu 24.04 and directly probes every structure-reader grammar", () => {
@@ -51,7 +66,7 @@ describe("release Docker native ABI contract", () => {
 		expect(releaseWorkflow).toContain("- name: Smoke-test native ABI in runtime image");
 		expect(releaseWorkflow).toContain("bash scripts/docker-native-abi-smoke.sh");
 		expect(releaseWorkflow).toContain(
-			"IMAGE: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}",
+			"IMAGE: ghcr.io/${{ github.repository }}@${{ steps.image.outputs.digest }}",
 		);
 		expect(smokeScript).toContain(
 			'{"default_web_user":"smoke","users":{"smoke":{"display_name":"Smoke"}}}',

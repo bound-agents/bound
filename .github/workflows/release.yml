@@ -116,15 +116,14 @@ jobs:
           fi
           exit 1
 
-  # Build native binaries on each target. Linux targets also build and push a
-  # per-platform Docker image. No QEMU — each runner builds for its own platform.
+  # Build and smoke-test native binaries on each target. Linux builds hand
+  # the Docker worker only the binaries it needs, not its publishing token.
   build:
     name: Build (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      packages: write
     defaults:
       run:
         shell: bash
@@ -299,7 +298,6 @@ jobs:
             esac
           done
 
-      # Stage binaries for Docker context
       - name: Stage binaries for Docker
         if: runner.os == 'Linux'
         run: |
@@ -307,44 +305,14 @@ jobs:
           cp dist/bound dist/boundctl binaries/${{ matrix.arch }}/
           cp dist/tree-sitter-native-probe binaries/${{ matrix.arch }}/
 
-      # Build and push per-platform Docker image (native, no QEMU)
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Upload Docker binaries
         if: runner.os == 'Linux'
-
-      - name: Log in to GHCR
-        if: runner.os == 'Linux'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        if: runner.os == 'Linux'
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
-        with:
-          images: ghcr.io/${{ github.repository }}
-
-      - name: Build and push platform image
-        if: runner.os == 'Linux'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,scope=${{ matrix.target }},mode=max
-
-      - name: Smoke-test native ABI in runtime image
-        if: runner.os == 'Linux'
-        env:
-          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
-        run: |
-          docker pull "$IMAGE"
-          bash scripts/docker-native-abi-smoke.sh
+          name: docker-binaries-${{ matrix.target }}
+          path: binaries/
+          if-no-files-found: error
+          overwrite: true
 
       # Upload binaries for GitHub release
       - name: Rename binaries for release
@@ -366,16 +334,116 @@ jobs:
           name: binaries-${{ matrix.target }}
           path: dist/*-${{ matrix.target }}*
           if-no-files-found: error
+          overwrite: true
 
-  # Combine per-platform images into multi-arch manifest
+  # The two native Linux runners consume binary artifacts from build; failed-job
+  # reruns can download artifacts left by successful matrix children.
+  linux-image:
+    name: Linux Image (${{ matrix.target }})
+    needs: [prepare, build]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runner: ubuntu-24.04
+            arch: amd64
+            platform: linux/amd64
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Download Docker binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: docker-binaries-${{ matrix.target }}
+          path: binaries/
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - name: Build and push platform image
+        id: image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,scope=${{ matrix.target }},mode=max
+
+      - name: Smoke-test native ABI in runtime image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}@${{ steps.image.outputs.digest }}
+        run: |
+          docker pull "$IMAGE"
+          bash scripts/docker-native-abi-smoke.sh
+
+      - name: Attest platform image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Save platform digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          printf '%s\n' "$DIGEST" > image-digest-${{ matrix.target }}
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-digest-${{ matrix.target }}
+          path: image-digest-${{ matrix.target }}
+          if-no-files-found: error
+          overwrite: true
+
+  # Assemble and attest the digest before assigning any official image tag.
   docker-manifest:
     name: Docker Manifest
-    needs: [prepare, build]
+    needs: [prepare, linux-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read # docker/metadata-action reads the commit date on dispatch.
       packages: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: digests/
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -395,23 +463,88 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Create and push multi-arch manifests
+      - name: Create staging multi-arch manifest
+        id: manifest
+        shell: bash
+        env:
+          REPO: ghcr.io/${{ github.repository }}
+          STAGING: ghcr.io/${{ github.repository }}:attest-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          REPO="ghcr.io/${{ github.repository }}"
-          VERSION="${{ needs.prepare.outputs.tag }}"
-          AMD64="${REPO}:${VERSION}-amd64"
-          ARM64="${REPO}:${VERSION}-arm64"
+          set -euo pipefail
+          for target in linux-amd64 linux-arm64; do
+            digest="$(cat "digests/image-digest-${target}")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid $target digest"; exit 1; }
+          done
+          AMD64="$(cat digests/image-digest-linux-amd64)"
+          ARM64="$(cat digests/image-digest-linux-arm64)"
+          # Hash the manifest buildx will push. A valid digest from a stale
+          # staging tag must not become the subject of the attestation.
+          preview="$(docker buildx imagetools create --dry-run "$REPO@$AMD64" "$REPO@$ARM64")"
+          computed="$(printf '%s' "$preview" | sha256sum | cut -d ' ' -f 1)"
+          expected="sha256:$computed"
+          [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid staging preview digest"; exit 1; }
+          docker buildx imagetools create -t "$STAGING" "$REPO@$AMD64" "$REPO@$ARM64"
+          digest=""
+          for attempt in 1 2 3 4 5; do
+            digest="$(docker buildx imagetools inspect "$STAGING" --format '{{.Manifest.Digest}}' 2>/dev/null)" || digest=""
+            [ "$digest" = "$expected" ] && break
+            [ "$attempt" -eq 5 ] || sleep 2
+          done
+          [ "$digest" = "$expected" ] || { echo "::error::staging manifest digest mismatch: expected $expected, got $digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Attest multi-arch manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      # Preflight the bytes buildx would publish before changing *any* official
+      # tag. --dry-run prints the raw manifest; hash those exact bytes against
+      # the already attested digest. Post-write reads also retry GHCR staleness.
+      - name: Publish official image tags
+        shell: bash
+        env:
+          REPO: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.tag }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          verify_tag() {
+            local tag="$1" expected="$2" published
+            for attempt in 1 2 3 4 5; do
+              published="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2>/dev/null)" || published=""
+              [ "$published" = "$expected" ] && return 0
+              [ "$attempt" -eq 5 ] || sleep 2
+            done
+            echo "::error::$tag digest mismatch: expected $expected, got $published"
+            return 1
+          }
+          for arch in amd64 arm64; do
+            platform="$(cat "digests/image-digest-linux-${arch}")"
+            preview="$(docker buildx imagetools create --dry-run --prefer-index=false "$REPO@$platform")"
+            computed="$(printf '%s' "$preview" | sha256sum | cut -d ' ' -f 1)"
+            [ "sha256:$computed" = "$platform" ] || { echo "::error::$arch dry-run digest changed"; exit 1; }
+          done
+          preview="$(docker buildx imagetools create --dry-run "$REPO@${DIGEST}")"
+          computed="$(printf '%s' "$preview" | sha256sum | cut -d ' ' -f 1)"
+          [ "sha256:$computed" = "$DIGEST" ] || { echo "::error::multi-arch dry-run digest changed"; exit 1; }
+          for arch in amd64 arm64; do
+            platform="$(cat "digests/image-digest-linux-${arch}")"
+            docker buildx imagetools create --prefer-index=false -t "$REPO:$VERSION-$arch" "$REPO@$platform"
+            verify_tag "$REPO:$VERSION-$arch" "$platform"
+          done
           while IFS= read -r tag; do
             [ -z "$tag" ] && continue
-            docker buildx imagetools create -t "$tag" "$AMD64" "$ARM64"
+            docker buildx imagetools create -t "$tag" "$REPO@${DIGEST}"
+            verify_tag "$tag" "$DIGEST"
           done <<< "$TAGS"
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-
-  # Checksum and attest every release asset, then create the release (and, on dispatch, the tag).
-  # Wait for docker-manifest so the GHCR multi-arch tag exists before auto-rollout
-  # sees the published GitHub release.
+          verify_tag "$REPO:${VERSION#v}" "$DIGEST"
+  # Publish the GitHub release only after GHCR's version tag is verified:
+  # auto-rollout immediately pulls it when the release appears.
   release:
     name: Release
     needs: [prepare, build, docker-manifest]

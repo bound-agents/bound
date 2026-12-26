@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +8,7 @@ interface Step {
 	name?: string;
 	uses?: string;
 	if?: string;
+	"continue-on-error"?: boolean;
 	run?: string;
 	env?: Record<string, string>;
 	with?: Record<string, unknown>;
@@ -43,6 +45,27 @@ function step(job: Job, name: string): Step {
 	return found;
 }
 
+function assertImageAttestation(job: Job, name: string, digest: string): void {
+	const attest = step(job, name);
+	expect(attest.uses).toMatch(/^actions\/attest@[a-f0-9]{40}$/);
+	expect(attest.if).toBeUndefined();
+	expect(attest["continue-on-error"]).toBeUndefined();
+	expect(attest.with?.["subject-digest"]).toBe(digest);
+	expect(attest.with?.["push-to-registry"]).toBe(true);
+}
+
+function assertPublisher(job: Job): void {
+	const run = step(job, "Publish official image tags").run ?? "";
+	expect(run).toContain("--dry-run --prefer-index=false");
+	expect(run).toContain('"sha256:$computed" = "$platform"');
+	expect(run).toContain('"sha256:$computed" = "$DIGEST"');
+	expect(run.indexOf('"sha256:$computed" = "$DIGEST"')).toBeLessThan(
+		run.indexOf("create --prefer-index=false -t"),
+	);
+	expect(run).toContain('"$published" = "$expected"');
+	expect(run).toContain('"$attempt" -eq 5');
+}
+
 function needsOf(job: Job): string[] {
 	return Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : [];
 }
@@ -75,10 +98,18 @@ describe("release workflow contract", () => {
 	test("limits each release job to its own token permissions", () => {
 		expect(workflow.permissions).toEqual({});
 		expect(prepare.permissions).toEqual({ contents: "read", actions: "read" });
-		expect(build.permissions).toEqual({ contents: "read", packages: "write" });
+		expect(build.permissions).toEqual({ contents: "read" });
+		expect(workflow.jobs["linux-image"].permissions).toEqual({
+			contents: "read",
+			packages: "write",
+			"id-token": "write",
+			attestations: "write",
+		});
 		expect(workflow.jobs["docker-manifest"].permissions).toEqual({
 			contents: "read",
 			packages: "write",
+			"id-token": "write",
+			attestations: "write",
 		});
 		expect(release.permissions).toEqual({
 			contents: "write",
@@ -101,7 +132,12 @@ describe("release workflow contract", () => {
 		);
 		expect(run).toContain('.status == "completed" and .conclusion == "success"');
 		// Every build job waits on prepare, so the gate runs before any build.
-		for (const job of [build, release, workflow.jobs["docker-manifest"]]) {
+		for (const job of [
+			build,
+			release,
+			workflow.jobs["linux-image"],
+			workflow.jobs["docker-manifest"],
+		]) {
 			expect(needsOf(job)).toContain("prepare");
 		}
 	});
@@ -149,14 +185,16 @@ describe("release workflow contract", () => {
 		);
 	});
 
-	test("gates apt, bubblewrap, and every Docker step to Linux; stages Tree-sitter addons on every OS", () => {
-		const linuxOnly = build.steps.filter(
-			(s) => s.uses?.startsWith("docker/") || /apt-get|docker |binaries\//.test(s.run ?? ""),
-		);
-		expect(linuxOnly.length).toBeGreaterThanOrEqual(8);
-		for (const s of linuxOnly) {
-			expect(s.if ?? "", s.name ?? s.uses).toContain("runner.os == 'Linux'");
+	test("Linux-specific native prerequisites stay guarded and Tree-sitter staging runs on every OS", () => {
+		for (const name of [
+			"Install native addon build prerequisites",
+			"Prepare Linux bubblewrap sandbox",
+			"Stage binaries for Docker",
+			"Upload Docker binaries",
+		]) {
+			expect(step(build, name).if).toBe("runner.os == 'Linux'");
 		}
+		expect(build.steps.some((s) => s.uses?.startsWith("docker/"))).toBe(false);
 		// tree-sitter-kotlin has no prebuilds, so Windows and macOS stage the
 		// postinstall build too (#429).
 		expect(step(build, "Audit and stage Tree-sitter native addons").if).toBeUndefined();
@@ -167,11 +205,8 @@ describe("release workflow contract", () => {
 			if (name === "prepare") continue;
 			expect(JSON.stringify(job), name).not.toContain("github.ref_name");
 		}
-		expect(step(build, "Build and push platform image").with?.tags).toContain(
-			"needs.prepare.outputs.tag",
-		);
 		const manifest = workflow.jobs["docker-manifest"];
-		expect(needsOf(manifest)).toEqual(["prepare", "build"]);
+		expect(needsOf(manifest)).toEqual(["prepare", "linux-image"]);
 		expect(JSON.stringify(manifest)).toContain("value=${{ needs.prepare.outputs.tag }}");
 	});
 
@@ -227,6 +262,7 @@ describe("release workflow contract", () => {
 		const upload = step(build, "Upload release binaries");
 		expect(upload.with?.path).toBe("dist/*-${{ matrix.target }}*");
 		expect(upload.with?.["if-no-files-found"]).toBe("error");
+		expect(upload.with?.overwrite).toBe(true);
 	});
 
 	test("release verifies 14 files, checksums them, and tags the prepared commit", () => {
@@ -259,6 +295,137 @@ describe("release workflow contract", () => {
 		expect(publish.if).toBeUndefined();
 		expect(attest).not.toHaveProperty("continue-on-error");
 		expect(publish).not.toHaveProperty("continue-on-error");
+	});
+
+	test("platform images are attested without a bypass before exporting digests", () => {
+		const job = workflow.jobs["linux-image"];
+		const image = step(job, "Build and push platform image");
+		expect(image.with?.outputs).toContain("push-by-digest=true");
+		expect(image.with?.outputs).toContain("name-canonical=true");
+		expect(image.with).not.toHaveProperty("tags");
+		const smoke = step(job, "Smoke-test native ABI in runtime image");
+		expect(smoke.env?.IMAGE).toContain("steps.image.outputs.digest");
+		const attest = step(job, "Attest platform image");
+		assertImageAttestation(job, "Attest platform image", "${{ steps.image.outputs.digest }}");
+		const upload = step(job, "Upload platform digest");
+		expect(upload.with?.overwrite).toBe(true);
+		expect(step(job, "Save platform digest").run).toContain("sha256:");
+		const names = job.steps.map((s) => s.name);
+		expect(names.indexOf(smoke.name)).toBeLessThan(names.indexOf(attest.name));
+		expect(names.indexOf(attest.name)).toBeLessThan(names.indexOf(upload.name));
+	});
+
+	test("removing any platform or index attestation guard, digest check, or artifact overwrite is detected", () => {
+		for (const [jobName, name, digest] of [
+			["linux-image", "Attest platform image", "${{ steps.image.outputs.digest }}"],
+			["docker-manifest", "Attest multi-arch manifest", "${{ steps.manifest.outputs.digest }}"],
+		]) {
+			const original = workflow.jobs[jobName];
+			for (const change of [
+				(s: Step) => {
+					s.if = "always()";
+				},
+				(s: Step) => {
+					s["continue-on-error"] = true;
+				},
+				(s: Step) => {
+					delete s.with?.["subject-digest"];
+				},
+				(s: Step) => {
+					delete s.with?.["push-to-registry"];
+				},
+			]) {
+				const mutant = structuredClone(original);
+				change(step(mutant, name));
+				expect(
+					() => assertImageAttestation(mutant, name, digest),
+					`${jobName}: ${change.toString()}`,
+				).toThrow();
+			}
+		}
+		for (const name of ["Upload platform digest", "Upload release binaries"]) {
+			const mutant = structuredClone(
+				name === "Upload release binaries" ? build : workflow.jobs["linux-image"],
+			);
+			delete step(mutant, name).with?.overwrite;
+			expect(() => expect(step(mutant, name).with?.overwrite).toBe(true), name).toThrow();
+		}
+		for (const removed of [
+			'"sha256:$computed" = "$platform"',
+			'"sha256:$computed" = "$DIGEST"',
+			'"$published" = "$expected"',
+		]) {
+			const mutant = structuredClone(workflow.jobs["docker-manifest"]);
+			const publish = step(mutant, "Publish official image tags");
+			publish.run = publish.run?.replace(removed, "true");
+			expect(() => assertPublisher(mutant), removed).toThrow();
+		}
+	});
+
+	test("assembles and attests a staging manifest before moving any official tag", () => {
+		const manifest = workflow.jobs["docker-manifest"];
+		const create = step(manifest, "Create staging multi-arch manifest");
+		const attest = step(manifest, "Attest multi-arch manifest");
+		const publish = step(manifest, "Publish official image tags");
+		expect(create.run).toContain("linux-amd64");
+		expect(create.run).toContain("linux-arm64");
+		expect(JSON.stringify(manifest)).toContain("github.run_attempt");
+		assertImageAttestation(
+			manifest,
+			"Attest multi-arch manifest",
+			"${{ steps.manifest.outputs.digest }}",
+		);
+		expect(attest.with?.["push-to-registry"]).toBe(true);
+		expect(publish.run).toContain("@${DIGEST}");
+		expect(publish.run).toContain("--prefer-index=false");
+		expect(publish.run).toContain('verify_tag "$REPO:${VERSION#v}" "$DIGEST"');
+		assertPublisher(manifest);
+		expect(publish.run).toContain("$published");
+		const names = manifest.steps.map((s) => s.name);
+		expect(names.indexOf(create.name)).toBeLessThan(names.indexOf(attest.name));
+		expect(names.indexOf(attest.name)).toBeLessThan(names.indexOf(publish.name));
+		expect(publish.if).toBeUndefined();
+		expect(publish["continue-on-error"]).toBeUndefined();
+		expect(needsOf(release)).toContain("docker-manifest");
+	});
+
+	test.skipIf(process.platform === "win32" || Bun.which("bash") === null)(
+		"image publication shell steps parse as Bash after Actions interpolation",
+		() => {
+			for (const name of [
+				"Save platform digest",
+				"Create staging multi-arch manifest",
+				"Publish official image tags",
+			]) {
+				const job =
+					name === "Save platform digest"
+						? workflow.jobs["linux-image"]
+						: workflow.jobs["docker-manifest"];
+				const script = (step(job, name).run ?? "").replace(/\$\{\{[^}]*\}\}/g, "linux-amd64");
+				const result = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(script) });
+				expect(result.exitCode, `${name}: ${result.stderr.toString()}`).toBe(0);
+			}
+		},
+	);
+	test("only Linux image workers receive registry and image attestation grants", () => {
+		expect(build.permissions).toEqual({ contents: "read" });
+		const image = workflow.jobs["linux-image"];
+		expect(needsOf(image)).toEqual(["prepare", "build"]);
+		expect(image.permissions).toEqual({
+			contents: "read",
+			packages: "write",
+			"id-token": "write",
+			attestations: "write",
+		});
+		expect(image.strategy?.matrix?.include?.map((x) => x.target)).toEqual([
+			"linux-amd64",
+			"linux-arm64",
+		]);
+		expect(needsOf(workflow.jobs["docker-manifest"])).toEqual(["prepare", "linux-image"]);
+		expect(step(build, "Upload Docker binaries").with?.overwrite).toBe(true);
+		expect(step(image, "Download Docker binaries").with?.name).toBe(
+			"docker-binaries-${{ matrix.target }}",
+		);
 	});
 });
 
@@ -362,3 +529,179 @@ describe.skipIf(!canRunGate)("release CI gate script", () => {
 		expect(tagPush.calledGh).toBe(true);
 	});
 });
+
+// Exercise the staging digest read against a stale-but-valid registry response.
+describe.skipIf(process.platform === "win32" || Bun.which("bash") === null)(
+	"release staging manifest read",
+	() => {
+		const script =
+			step(workflow.jobs["docker-manifest"], "Create staging multi-arch manifest").run ?? "";
+		const body = '{"schemaVersion":2,"manifests":[]}';
+		const expected = `sha256:${createHash("sha256").update(body).digest("hex")}`;
+		const stale = `sha256:${"a".repeat(64)}`;
+		const platform = `sha256:${"b".repeat(64)}`;
+
+		function stage(mode: "recover" | "exhaust"): {
+			code: number;
+			calls: string;
+			output: string;
+			digest: string;
+		} {
+			const dir = mkdtempSync(join(tmpdir(), "image-staging-"));
+			try {
+				mkdirSync(join(dir, "digests"));
+				for (const arch of ["amd64", "arm64"]) {
+					writeFileSync(join(dir, "digests", `image-digest-linux-${arch}`), platform);
+				}
+				const docker = join(dir, "docker");
+				writeFileSync(
+					docker,
+					`#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CALLS"
+if [[ " $* " == *" --dry-run "* ]]; then printf '%s' '${body}'; exit 0; fi
+if [[ " $* " == *" inspect "* ]]; then
+  count=$(cat "$COUNT" 2>/dev/null || printf 0)
+  count=$((count + 1)); printf '%s' "$count" > "$COUNT"
+  if [[ "$MODE" == "exhaust" || "$count" -le 2 ]]; then printf '%s\\n' '${stale}'; else printf '%s\\n' '${expected}'; fi
+fi
+`,
+				);
+				chmodSync(docker, 0o755);
+				const sleep = join(dir, "sleep");
+				writeFileSync(sleep, "#!/bin/sh\nexit 0\n");
+				chmodSync(sleep, 0o755);
+				const calls = join(dir, "calls");
+				const output = join(dir, "output");
+				writeFileSync(output, "");
+				const proc = Bun.spawnSync(["bash", "-c", script], {
+					cwd: dir,
+					env: {
+						...process.env,
+						PATH: `${dir}:${process.env.PATH ?? ""}`,
+						CALLS: calls,
+						COUNT: join(dir, "count"),
+						MODE: mode,
+						REPO: "ghcr.io/o/r",
+						STAGING: "ghcr.io/o/r:attest-test",
+						GITHUB_OUTPUT: output,
+					},
+				});
+				return {
+					code: proc.exitCode ?? -1,
+					calls: readFileSync(calls, "utf8"),
+					output: `${proc.stdout.toString()}${proc.stderr.toString()}`,
+					digest: readFileSync(output, "utf8"),
+				};
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+
+		test("retries a valid stale staging digest and exports only the expected digest", () => {
+			const r = stage("recover");
+			expect(r.code, r.output).toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(3);
+			expect(r.digest).toBe(`digest=${expected}\n`);
+		});
+
+		test("exhausts five stale staging reads without exporting a digest or publishing a tag", () => {
+			const r = stage("exhaust");
+			expect(r.code).not.toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(5);
+			expect(r.calls.match(/ -t /g)?.length).toBe(1); // staging tag only
+			expect(r.digest).toBe("");
+		});
+	},
+);
+
+// Run the publishing step with a fake Docker CLI: the test observes actual
+// shell execution and whether a tag was moved, not merely the YAML text.
+describe.skipIf(process.platform === "win32" || Bun.which("bash") === null)(
+	"release image tag publication",
+	() => {
+		const script = step(workflow.jobs["docker-manifest"], "Publish official image tags").run ?? "";
+		const digest = (body: string) => `sha256:${createHash("sha256").update(body).digest("hex")}`;
+		const platformBody = '{"schemaVersion":2,"kind":"platform"}';
+		const indexBody = '{"schemaVersion":2,"kind":"index"}';
+		const platform = digest(platformBody);
+		const index = digest(indexBody);
+
+		function publish(mode: string): { code: number; calls: string; output: string } {
+			const dir = mkdtempSync(join(tmpdir(), "image-publish-"));
+			try {
+				const digests = join(dir, "digests");
+				mkdirSync(digests);
+				writeFileSync(join(digests, "image-digest-linux-amd64"), platform);
+				writeFileSync(join(digests, "image-digest-linux-arm64"), platform);
+				const docker = join(dir, "docker");
+				writeFileSync(
+					docker,
+					`#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CALLS"
+if [[ " $* " == *" --dry-run "* ]]; then
+  if [[ "$MODE" == "wrong-platform" && " $* " == *" --prefer-index=false "* ]]; then printf wrong; exit 0; fi
+  if [[ "$MODE" == "wrong-index" && " $* " != *" --prefer-index=false "* ]]; then printf wrong; exit 0; fi
+  if [[ " $* " == *" --prefer-index=false "* ]]; then printf '%s' '${platformBody}'; else printf '%s' '${indexBody}'; fi
+elif [[ " $* " == *" inspect "* ]]; then
+  count=$(cat "$COUNT" 2>/dev/null || printf 0)
+  count=$((count + 1)); printf '%s' "$count" > "$COUNT"
+  if [[ "$MODE" == "stale" && "$count" -le 2 ]] || [[ "$MODE" == "always-stale" ]]; then printf '%s\\n' 'sha256:stale';
+  elif [[ " $* " == *"-amd64"* || " $* " == *"-arm64"* ]]; then printf '%s\\n' '${platform}';
+  else printf '%s\\n' '${index}'; fi
+fi
+`,
+				);
+				chmodSync(docker, 0o755);
+				const sleep = join(dir, "sleep");
+				writeFileSync(sleep, "#!/bin/sh\nexit 0\n");
+				chmodSync(sleep, 0o755);
+				const calls = join(dir, "calls");
+				const proc = Bun.spawnSync(["bash", "-c", script], {
+					cwd: dir,
+					env: {
+						...process.env,
+						PATH: `${dir}:${process.env.PATH ?? ""}`,
+						CALLS: calls,
+						COUNT: join(dir, "count"),
+						MODE: mode,
+						REPO: "ghcr.io/o/r",
+						VERSION: "v0.0.346",
+						DIGEST: index,
+						TAGS: "ghcr.io/o/r:0.0.346\nghcr.io/o/r:latest",
+					},
+				});
+				return {
+					code: proc.exitCode ?? -1,
+					calls: readFileSync(calls, "utf8"),
+					output: `${proc.stdout.toString()}${proc.stderr.toString()}`,
+				};
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+
+		test("refuses a changed platform preview before creating any official tag", () => {
+			const r = publish("wrong-platform");
+			expect(r.code).not.toBe(0);
+			expect(r.calls).not.toContain(" -t ");
+		});
+		test("refuses a changed index preview before creating any official tag", () => {
+			const r = publish("wrong-index");
+			expect(r.code).not.toBe(0);
+			expect(r.calls).not.toContain(" -t ");
+		});
+		test("moves all tags and retries transiently stale reads", () => {
+			const r = publish("stale");
+			expect(r.code, r.output).toBe(0);
+			expect(r.calls).toContain(" -t ghcr.io/o/r:v0.0.346-amd64 ");
+			expect(r.calls).toContain(" -t ghcr.io/o/r:0.0.346 ");
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBeGreaterThan(5);
+		});
+		test("fails after five stale reads rather than publishing a release", () => {
+			const r = publish("always-stale");
+			expect(r.code).not.toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(5);
+			expect(r.calls).not.toContain(" -t ghcr.io/o/r:0.0.346 ");
+		});
+	},
+);
