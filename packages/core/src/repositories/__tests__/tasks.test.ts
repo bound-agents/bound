@@ -19,7 +19,9 @@ import {
 	findTaskRunTimestampsById,
 	listActiveTasks,
 	listActiveTasksWithPayload,
+	listDuePendingTasks,
 	listEventTasksByTrigger,
+	listTasksHeldBySite,
 } from "../tasks";
 
 const SITE_ID = "site-test";
@@ -255,6 +257,38 @@ describe("repositories/tasks", () => {
 
 		it("returns [] over an empty set", () => {
 			expect(listActiveTasks(db)).toEqual([]);
+		});
+	});
+
+	describe("listTasksHeldBySite", () => {
+		it("returns the site's claimed and running live tasks, oldest claim first", () => {
+			const held = { claimed_by: SITE_ID, status: "running" as const };
+			seed(db, { ...held, id: "late", claimed_at: "2026-01-03T00:00:00.000Z" });
+			seed(db, {
+				...held,
+				id: "early",
+				status: "claimed",
+				claimed_at: "2026-01-02T00:00:00.000Z",
+			});
+			seed(db, { ...held, id: "pending", status: "pending" });
+			seed(db, { ...held, id: "peer", claimed_by: "site-peer" });
+			seed(db, { ...held, id: "deleted" });
+			softDelete(db, "tasks", "deleted", SITE_ID);
+			expect(listTasksHeldBySite(db, SITE_ID).map((t) => t.id)).toEqual(["early", "late"]);
+		});
+	});
+
+	describe("listDuePendingTasks", () => {
+		it("returns live pending tasks due by now, earliest first", () => {
+			const now = "2026-01-03T00:00:00.000Z";
+			seed(db, { id: "due-now", next_run_at: now });
+			seed(db, { id: "overdue", next_run_at: "2026-01-02T00:00:00.000Z" });
+			seed(db, { id: "future", next_run_at: "2026-01-03T00:00:00.001Z" });
+			seed(db, { id: "unscheduled", next_run_at: null });
+			seed(db, { id: "running", next_run_at: now, status: "running" });
+			seed(db, { id: "deleted", next_run_at: now });
+			softDelete(db, "tasks", "deleted", SITE_ID);
+			expect(listDuePendingTasks(db, now).map((t) => t.id)).toEqual(["overdue", "due-now"]);
 		});
 	});
 

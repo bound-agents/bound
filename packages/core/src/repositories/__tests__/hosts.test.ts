@@ -4,8 +4,15 @@ import type { Host } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
+	findHostCredentialsCapabilityById,
+	findHostDoctorRowById,
+	findHostNameAndVersionById,
+	findHostRoutingRowById,
 	findHostSiteIdAndNameById,
 	findHostSiteIdById,
+	findHostSiteIdByName,
+	findHostSupervisorById,
+	findHostWorkSpoolCapabilityById,
 	listAllHostModels,
 	listHostMcpInfo,
 	listHostSiteIdAndName,
@@ -13,7 +20,9 @@ import {
 	listHostSyncTargets,
 	listHostsOrderedByName,
 	listHostsWithLiveness,
+	listRemoteHostMcpCapabilities,
 	listRemoteHostModelLiveness,
+	listWorkSpoolPeersWithLiveness,
 } from "../hosts";
 
 const SITE = "site-local";
@@ -160,6 +169,76 @@ describe("repositories/hosts finders", () => {
 			const rows = listRemoteHostModelLiveness(db, SITE);
 			expect(rows.map((r) => r.host_name)).toEqual(["remote1"]);
 			expect(rows[0]?.models).toBe('["opus"]');
+		});
+	});
+
+	// ---- capability and routing finders --------------------------------------
+
+	describe("capability and routing finders", () => {
+		beforeEach(() => {
+			const capable = {
+				work_spool_capable: 1,
+				credentials_capable: 1,
+				commit_hash: "abc",
+				supervisor: "launchd",
+				mcp_capabilities: "{}",
+			};
+			const add = (host: Parameters<typeof makeHost>[0], extra: object = capable) =>
+				insertRow(db, "hosts", { ...makeHost(host), ...extra }, SITE);
+			add({ site_id: SITE, host_name: "local" });
+			add({ site_id: "r1", host_name: "peer", modified_at: "2026-01-02T00:00:00.000Z" });
+			add({ site_id: "r2", host_name: "newer", modified_at: "2026-01-03T00:00:00.000Z" });
+			add({ site_id: "old", host_name: "legacy", version: null }, {});
+			add({ site_id: "a-dead", host_name: "peer" });
+			softDelete(db, "hosts", "a-dead", SITE);
+		});
+
+		it("reads the row relay routing and `bound doctor` need, never a removed host's", () => {
+			expect(findHostRoutingRowById(db, "r1")).toEqual({
+				site_id: "r1",
+				host_name: "peer",
+				sync_url: "https://example.test",
+				online_at: "2026-01-01T00:00:00.000Z",
+				modified_at: "2026-01-02T00:00:00.000Z",
+			});
+			expect(findHostDoctorRowById(db, "r1")).toEqual({
+				version: "1.0.0",
+				commit_hash: "abc",
+				online_at: "2026-01-01T00:00:00.000Z",
+				mcp_servers: null,
+			});
+			expect(findHostNameAndVersionById(db, "old")).toEqual({ host_name: "legacy", version: null });
+			for (const find of [
+				findHostRoutingRowById,
+				findHostDoctorRowById,
+				findHostNameAndVersionById,
+				findHostWorkSpoolCapabilityById,
+				findHostCredentialsCapabilityById,
+			]) {
+				expect(find(db, "a-dead")).toBeNull();
+			}
+		});
+
+		it("treats a host that never advertised a capability as not having it", () => {
+			expect(findHostWorkSpoolCapabilityById(db, "r1")).toEqual({ work_spool_capable: 1 });
+			expect(findHostWorkSpoolCapabilityById(db, "old")).toEqual({ work_spool_capable: 0 });
+			expect(findHostCredentialsCapabilityById(db, "r1")?.credentials_capable).toBe(1);
+			expect(findHostCredentialsCapabilityById(db, "old")?.credentials_capable).toBe(0);
+			expect(findHostSupervisorById(db, "r1")).toEqual({ supervisor: "launchd" });
+			expect(findHostSupervisorById(db, "old")).toEqual({ supervisor: null });
+			expect(findHostSupervisorById(db, "absent")).toBeNull();
+		});
+
+		it("lists only live, capable peers, newest MCP inventory first", () => {
+			const spool = listWorkSpoolPeersWithLiveness(db, SITE).map((row) => row.site_id);
+			expect(spool.sort()).toEqual(["r1", "r2"]);
+			const mcp = listRemoteHostMcpCapabilities(db, SITE).map((row) => row.site_id);
+			expect(mcp).toEqual(["r2", "r1"]);
+		});
+
+		it("finds a live host by name, not a removed one with the same name", () => {
+			expect(findHostSiteIdByName(db, "peer")).toEqual({ site_id: "r1" });
+			expect(findHostSiteIdByName(db, "absent")).toBeNull();
 		});
 	});
 
