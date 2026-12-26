@@ -398,23 +398,27 @@ Current defenses:
 - Bodies are capped at 1 MiB, and a rejected delivery does not reveal whether the webhook name
   exists.
 - Telegram rejects senders outside its allowlist and mapped identities; with neither, it rejects
-  everyone. A non-empty Discord `allowed_users` list limits direct messages and restricted built-in
-  commands.
+  everyone. A non-empty Discord `allowed_users` list limits direct messages, restricted built-in
+  commands, and event-routed slash commands and context-menu actions in both DMs and guilds.
+  Rejected event-routed interactions receive a private "not authorized" reply before any attachment
+  download, callback storage, or event emission. A failed rejection reply does not admit the interaction.
 
 Gaps:
 
 - A valid signature authenticates the sender service. The body remains untrusted input to the agent.
 - In an attached guild channel, any member can trigger the agent. If the operator attached the
   channel, those turns can read every user's conversations through `query`.
-- Discord `allowed_users` is not a complete filter on who can reach the agent.
+- Discord `allowed_users` does not filter guild channel messages; channel subscriptions determine
+  which guild conversations reach the agent.
 
 Accepted behavior:
 
 - The GitHub format has no replay window. Deduplication uses delivery ID headers that no signature
   covers, so a captured delivery can be deliberately replayed and run again. The other signed formats
   can be replayed the same way within their five-minute window.
-- An empty Discord `allowed_users` list admits any direct-message sender, who can then drive the
-  agent.
+- An empty Discord `allowed_users` list admits any direct-message sender and event-routed interaction
+  user. A stock install registers only the gated built-in `/model`; event-routed interactions require
+  another command registered on the Discord application and an `interaction.received` attachment.
 
 ### Supply chain and releases
 

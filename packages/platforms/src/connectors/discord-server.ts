@@ -1107,6 +1107,16 @@ function setupDiscordListeners(
 				}
 			}
 
+			// Event-routed interactions use the DM author gate even in guilds.
+			// Reject before deferring, storing a callback, or downloading a target.
+			if (config.allowed_users.length > 0 && !config.allowed_users.includes(interaction.user.id)) {
+				await interaction.reply({
+					content: "You are not authorized to use this command.",
+					ephemeral: true,
+				});
+				return;
+			}
+
 			// Defer with ephemeral flag
 			await interaction.deferReply({ ephemeral: true });
 

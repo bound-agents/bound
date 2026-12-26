@@ -648,6 +648,10 @@ it reconnects changed MCP servers, rebuilds the model router, reloads the keyrin
 keys, and applies `sync.ws` changes. A file that fails inside the daemon keeps its previous value
 and is logged. `sync.crypto_suite` stays at the booted suite until restart.
 
+Live platform connectors keep the `platforms` settings they started with, including
+`allowed_users`, even though the reload reports success. Restart Bound to apply a `platforms`
+change, such as removing a user's access.
+
 `allowlist` is read once at boot; the command rejects it and a restart applies the change. With no
 live daemon, the command reports that the configuration applies on the next start. Windows has no
 `SIGHUP`, so the command validates and then exits non-zero; restart Bound (`bound service restart`)

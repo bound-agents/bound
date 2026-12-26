@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
 import type { Logger, PlatformConnectorConfig } from "@bound/shared";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { ChannelType } from "discord.js";
@@ -25,6 +25,7 @@ interface MockInteraction {
 	channelId: string;
 	isChatInputCommand: () => boolean;
 	isContextMenuCommand: () => boolean;
+	reply?: (opts: { content: string; ephemeral: boolean }) => Promise<unknown>;
 	deferReply: (opts: { ephemeral: boolean }) => Promise<void>;
 	editReply: (opts: { content: string }) => Promise<unknown>;
 	commandName?: string;
@@ -86,6 +87,115 @@ describe("discord-server interaction.received emission", () => {
 		await server?.close();
 		server = null;
 		mcpClient = null;
+	});
+
+	it.each(["slash", "context-menu"])(
+		"rejects a non-allowlisted %s interaction before fetching or emitting",
+		async (kind) => {
+			const conn = await connect({ allowed_users: ["u1"] });
+			server = conn.server;
+			mcpClient = conn.mcpClient;
+			await openStream(mcpClient, { name: "interaction.received", arguments: {} });
+
+			const reply = mock(async (_opts: { content: string; ephemeral: boolean }) => ({}));
+			const deferReply = mock(async () => {});
+			const download = mock(async () => new Response("attachment"));
+			const originalFetch = global.fetch;
+			global.fetch = download as unknown as typeof fetch;
+			try {
+				const interaction: MockInteraction = {
+					id: "denied-1",
+					user: { id: "u2", username: "other", displayName: null },
+					channelId: "ch-1",
+					isChatInputCommand: () => kind === "slash",
+					isContextMenuCommand: () => kind === "context-menu",
+					reply,
+					deferReply,
+					editReply: async () => ({}),
+					commandName: "ask",
+					targetMessage: {
+						content: "target body",
+						author: { id: "a1", username: "author", displayName: null },
+						attachments: new Map([
+							["ta-1", { id: "ta-1", name: "note.txt", size: 10, url: "https://x/note.txt" }],
+						]),
+					},
+				};
+				await conn.mockClient._triggerInteractionCreate(interaction);
+				const denied = await mcpClient.request(
+					{
+						method: "events/poll",
+						params: { cursor: "0", name: "interaction.received", arguments: {} },
+					},
+					pollSchema,
+				);
+				expect({
+					events: denied.events,
+					downloads: download.mock.calls.length,
+					deferrals: deferReply.mock.calls.length,
+					replies: reply.mock.calls,
+				}).toEqual({
+					events: [],
+					downloads: 0,
+					deferrals: 0,
+					replies: [[{ content: "You are not authorized to use this command.", ephemeral: true }]],
+				});
+
+				await conn.mockClient._triggerInteractionCreate({
+					...interaction,
+					id: "allowed-1",
+					user: { id: "u1", username: "operator", displayName: null },
+				});
+				const allowed = await mcpClient.request(
+					{
+						method: "events/poll",
+						params: { cursor: "0", name: "interaction.received", arguments: {} },
+					},
+					pollSchema,
+				);
+				expect(allowed.events).toHaveLength(1);
+				const data = (allowed.events[0] as { data: { user: { id: string } } }).data;
+				expect(data.user.id).toBe("u1");
+				expect(deferReply).toHaveBeenCalledTimes(1);
+				expect(reply).toHaveBeenCalledTimes(1);
+			} finally {
+				global.fetch = originalFetch;
+			}
+		},
+	);
+
+	it("keeps an unauthorized interaction rejected when its private reply fails", async () => {
+		const conn = await connect({ allowed_users: ["u1"] });
+		server = conn.server;
+		mcpClient = conn.mcpClient;
+		await openStream(mcpClient, { name: "interaction.received", arguments: {} });
+		const reply = mock(async () => {
+			throw new Error("Discord reply unavailable");
+		});
+		const deferReply = mock(async () => {});
+		await conn.mockClient._triggerInteractionCreate({
+			id: "denied-reply-failure",
+			user: { id: "u2", username: "other", displayName: null },
+			channelId: "ch-1",
+			isChatInputCommand: () => true,
+			isContextMenuCommand: () => false,
+			commandName: "ask",
+			reply,
+			deferReply,
+			editReply: async () => ({}),
+		});
+		const poll = await mcpClient.request(
+			{
+				method: "events/poll",
+				params: { cursor: "0", name: "interaction.received", arguments: {} },
+			},
+			pollSchema,
+		);
+		expect({
+			events: poll.events,
+			replies: reply.mock.calls.length,
+			deferrals: deferReply.mock.calls.length,
+		}).toEqual({ events: [], replies: 1, deferrals: 0 });
 	});
 
 	it("emits a slash-command interaction with parsed options", async () => {
