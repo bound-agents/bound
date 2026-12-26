@@ -87,6 +87,8 @@ class Host {
 	breakApply = false;
 	/** State saves fail once the next publish is out. */
 	loseSave = false;
+	/** The next publish fails before the row goes out. */
+	refusePublish = false;
 	private saveFails = false;
 	private readonly run: GuestRunner = async (argv) =>
 		this.breakApply && argv[2]?.includes("tar -x")
@@ -111,6 +113,7 @@ class Host {
 			siteId: this.name,
 			readRow: () => this.row,
 			publishRow: (_d, row) => {
+				if (this.refusePublish) throw new Error("database is locked");
 				this.publishes++;
 				this.saveFails = this.loseSave;
 				this.row = row;
@@ -681,6 +684,62 @@ describe.skipIf(!shellUsable)("simultaneous guest layer publishes (#924)", () =>
 		for (const h of [a, b])
 			expect(h.has("opt/gone", "opt/x", "opt/b")).toEqual([true, false, false]);
 		expect(warnings).not.toContain("could not tell");
+	});
+
+	/** Host a after the documented guest reset: no state file, an empty guest, its old row. */
+	async function resetHost(): Promise<[Host, Host]> {
+		const [a, b] = await pair();
+		const fresh = new Host("a");
+		fresh.receive(b);
+		expect(fresh.row).toEqual(a.row);
+		return [fresh, b];
+	}
+
+	for (const at of ["command", "stop"])
+		it(`a reset host is not told to delete the shared files (${at}, #946)`, async () => {
+			const [a, b] = await resetHost();
+			if (at === "stop") await a.stop();
+			expect(await a.command()).toBeNull();
+			expect(a.has("opt/shared", "opt/gone")).toEqual([true, true]);
+			expect(a.publishes).toBe(0);
+			b.receive(a);
+			expect(await settle(a, b)).not.toContain("could not tell");
+		});
+
+	it("a reset host names only the files the shared layer lacks (#946)", async () => {
+		const [a] = await resetHost();
+		a.write("opt/own");
+		const warning = await a.command();
+		expect(warning).toContain("1 path(s)");
+		expect(warning).toContain("/opt/own");
+		expect(warning).not.toContain("/opt/shared");
+		expect(a.has("opt/own", "opt/shared", "opt/gone")).toEqual([true, true, true]);
+	});
+
+	it("a reset host whose first apply was cut short is not told to delete a newer shared file (#946)", async () => {
+		const [a, b] = await resetHost();
+		a.breakApply = true;
+		expect(await a.command()).toContain("interrupted apply");
+		b.write("opt/new");
+		await b.stop();
+		a.receive(b);
+		a.breakApply = false;
+		expect(await a.command()).toBeNull();
+		expect(a.has("opt/new", "opt/shared")).toEqual([true, true]);
+	});
+
+	it("says whether the layer was shared when a stop fails (#946)", async () => {
+		const [a] = await pair();
+		a.write("opt/a");
+		a.refusePublish = true;
+		await a.stop();
+		expect(await a.command()).toContain("nothing was published");
+		a.refusePublish = false;
+		await a.unsaved(() => a.stop());
+		const warning = await a.command();
+		expect(warning).toContain("was shared, but");
+		expect(warning).toContain("no space for the state");
+		expect(warning).not.toContain("nothing was published");
 	});
 
 	// Shape only: v0.0.350's row schema is strict, and its manifest parser ignores unknown

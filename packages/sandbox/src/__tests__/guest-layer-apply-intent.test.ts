@@ -1059,6 +1059,47 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		});
 	});
 
+	for (const merged of [false, true])
+		it(`says the layer was applied when only recording it failed (merge shared: ${merged}, #946)`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const row = await originRow(store, randomBytes(100), 1);
+			const t = target(store, () => row, 0, 0, {
+				stateFileOps: {
+					platform: process.platform,
+					openSync: (p, f, mode) => openSync(p, f, mode),
+					writeSync: (fd, b, o, l) => {
+						// The intent is saved; the state after the apply is not.
+						if (Buffer.from(b).includes('"applying":null')) throw new Error("ENOSPC");
+						return writeSync(fd, b, o, l);
+					},
+					fsyncSync: (fd) => fsyncSync(fd),
+					closeSync: (fd) => closeSync(fd),
+					renameSync: (a, b) => renameSync(a, b),
+					rmSync: (p, o) => rmSync(p, o),
+				},
+			});
+			if (merged) {
+				mkdirSync(join(t.g.root, "opt"));
+				writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+			}
+			const warning = await t.make().beforeCommand(t.vm);
+			expect(readFileSync(join(t.g.root, BIG)).length).toBe(100);
+			expect(t.published).toHaveLength(merged ? 1 : 0);
+			expect(warning).toContain("ENOSPC");
+			expect(warning).not.toContain("keeps its current files");
+			expect(warning).toContain(merged ? "was applied here and shared" : "was applied here, but");
+		});
+
+	it("says files can be half written when an apply was cut short (#946)", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const row = await originRow(store, randomBytes(100), 1);
+		const t = target(store, () => row);
+		t.g.dies(1);
+		const warning = await t.make().beforeCommand(t.vm);
+		expect(warning).not.toContain("keeps its current files");
+		expect(warning).toContain("half written");
+	});
+
 	it("leaves the window open when the guest cannot be read after a failed apply", async () => {
 		const store = new GuestLayerStore(join(tmp(), "store"));
 		const row = await originRow(store, randomBytes(MIB), 1);

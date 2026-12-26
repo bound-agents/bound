@@ -549,6 +549,8 @@ export class GuestLayerSync {
 	private async apply(vm: GuestLayerVm, row: GuestLayerRow): Promise<void> {
 		const { store, siteId } = this.options;
 		const state = { ...this.state(vm.distro) };
+		const earlierIntent = state.applying;
+		let done: "applied" | "shared" | null = null;
 		try {
 			const previous = loadManifest(store, state.published ?? state.base);
 			// Capture first: local changes since the last sync point are merged, never lost.
@@ -582,6 +584,7 @@ export class GuestLayerSync {
 			if (state.held) refuseUnsafeLinks(target, rowManifest);
 			const targetHash = plan.manifestHash ?? row.manifest;
 			const applied = await this.applyWithIntent(vm, state, captured.manifest, target);
+			done = "applied";
 			this.retry.delete(vm.distro);
 			// Before the save, which can fail: the next merge no longer finds these.
 			this.warnUnsure(vm.distro, plan.unsure);
@@ -597,6 +600,7 @@ export class GuestLayerSync {
 			state.pending = state.pending.filter((h) => h !== row.manifest);
 			if (plan.manifestHash && plan.manifest) {
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
+				done = "shared";
 				state.published = plan.manifestHash;
 			}
 			this.save(state);
@@ -626,9 +630,16 @@ export class GuestLayerSync {
 			}
 		} catch (error) {
 			this.failed(vm.distro, error);
-			this.warn(
-				`bms_bash: applying the replicated ${volumeName(vm.distro)} failed; this guest keeps its current files: ${message(error)}`,
-			);
+			const layer = `the replicated ${volumeName(vm.distro)}`;
+			let what = `applying ${layer} failed; this guest keeps its current files`;
+			if (done === "shared") {
+				what = `${layer} was applied here and shared with this guest's own changes, but this host could not record that, so it is applied again`;
+			} else if (done === "applied") {
+				what = `${layer} was applied here, but this host could not finish sharing or recording that, so it is applied again`;
+			} else if (state.applying !== earlierIntent) {
+				what = `applying ${layer} was cut short; files it was writing can be half written or missing`;
+			}
+			this.warn(`bms_bash: ${what}: ${message(error)}`);
 			this.pendingWarning(vm.distro, this.retry.get(vm.distro)?.delay ?? null);
 		}
 	}
@@ -683,6 +694,7 @@ export class GuestLayerSync {
 		const { store, siteId } = this.options;
 		const state = { ...this.state(vm.distro) };
 		const stamp = diskStamp(vm.dataDiskPath);
+		let shared = false;
 		if (stamp && !diskChanged(state, stamp)) {
 			this.cleanStop.add(vm.distro);
 			return;
@@ -727,6 +739,7 @@ export class GuestLayerSync {
 					});
 				}
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
+				shared = true;
 				state.published = plan.manifestHash;
 			}
 			this.warnUnsure(vm.distro, plan.unsure);
@@ -739,7 +752,11 @@ export class GuestLayerSync {
 			this.cleanStop.add(vm.distro);
 			this.collect(state, row?.manifest ?? null);
 		} catch (error) {
-			if (error instanceof GuestLayerLimitError) {
+			if (shared) {
+				this.warn(
+					`bms_bash: the ${volumeName(vm.distro)} was shared, but this host could not record that; the guest's files are unchanged: ${message(error)}`,
+				);
+			} else if (error instanceof GuestLayerLimitError) {
 				this.warn(`bms_bash: the guest root layer was not replicated: ${error.message}`);
 			} else if (error instanceof GuestLayerLinkConflictError) {
 				this.warn(`bms_bash: the ${volumeName(vm.distro)} was not shared: ${error.message}`);

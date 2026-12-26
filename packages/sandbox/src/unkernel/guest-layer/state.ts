@@ -644,6 +644,8 @@ interface MergeBase {
 	base: LayerManifest | null;
 	/** Why there is no base: the common layer is not known, or none of `known` is common. */
 	lost: boolean;
+	/** This host has no record of any layer, as after a guest reset. */
+	unrecorded?: boolean;
 	known: LayerManifest[];
 }
 
@@ -672,7 +674,7 @@ function mergeBase(
 ): MergeBase {
 	const known: LayerManifest[] = [];
 	if (!includesSeen(held, ownStamps(siteId, remote.seen ?? {})))
-		return { base: null, lost: true, known };
+		return { base: null, lost: true, known, unrecorded: !state.base && !state.published };
 	if (!state.base) return { base: null, lost: false, known };
 	const rowTaken = includesSeen(held, seenOf(row, remote));
 	const both = commonSeen(held, remote.seen ?? {});
@@ -735,7 +737,8 @@ function storeCommonMerge(
  * Files, links and empty directories a merge without a base kept that may have
  * been deleted. With the common layer lost, that is any path only one side has.
  * Otherwise the row was built on nothing this host held, so only a path missing
- * here can be one.
+ * here can be one. A host with no record of any layer lacks shared paths because
+ * it never held them, so only a path the row lacks can be one there (#946).
  */
 function unsurePaths(
 	from: MergeBase,
@@ -760,7 +763,10 @@ function unsurePaths(
 	return merged.entries
 		.filter(counts)
 		.map((e) => e.path)
-		.filter((p) => (from.lost ? l.has(p) !== r.has(p) : !l.has(p) && held.has(p)));
+		.filter((p) => {
+			if (from.unrecorded) return l.has(p) && !r.has(p);
+			return from.lost ? l.has(p) !== r.has(p) : !l.has(p) && held.has(p);
+		});
 }
 
 /** What a row built on either of two neighbouring layers has seen at least. */

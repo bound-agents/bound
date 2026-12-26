@@ -475,7 +475,8 @@ every distro, and [paths that never replicate](#what-never-replicates) such as `
 3. Delete every `state-*.json` file in `<data_dir>/sandbox/guest-layer/`, including those of
    distros not in use now. Leave the rest of that directory in place.
 4. Start Bound. The next `bms_bash` command starts from a clean image and applies the shared
-   install, once its files are downloaded.
+   install, once its files are downloaded. If stderr lists files that may have been deleted, they
+   are files only this guest has, never ones missing from it.
 5. When the guest works, delete the renamed file.
 
 :::caution
