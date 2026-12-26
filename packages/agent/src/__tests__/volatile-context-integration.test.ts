@@ -68,6 +68,7 @@ describe("volatile-context-integration", () => {
 			userId,
 			siteId,
 			currentModel: "test-model",
+			nowMs: Date.now(),
 		});
 
 		expect(result.content).toContain("<working-knowledge sources=");
@@ -90,6 +91,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		expect(result.content).not.toContain("Do not mention");
@@ -112,6 +114,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Should NOT contain standalone "Memory: " header
@@ -126,6 +129,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		expect(result.content).not.toContain("Recent Activity Digest:");
@@ -148,6 +152,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Should contain the changed-marker element for the summary
@@ -164,6 +169,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Each section should have its footer
@@ -209,6 +215,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Should have the three sections
@@ -246,6 +253,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Both pinned and summary should be present with full content
@@ -331,6 +339,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Assert Discoverable Archive section present
@@ -436,6 +445,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Assert Discoverable Archive section present
@@ -475,6 +485,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Should NOT contain "Summary: " in cross-thread digest
@@ -497,6 +508,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// Should contain skill index when active skills exist
@@ -530,6 +542,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		expect(result.content).not.toContain("[Advisory notification]");
@@ -563,6 +576,7 @@ describe("volatile-context-integration", () => {
 			userId,
 			siteId,
 			taskType: "heartbeat",
+			nowMs: Date.now(),
 		});
 
 		// Advisory feedback-loop should inject [Advisory notification] line
@@ -601,6 +615,7 @@ describe("volatile-context-integration", () => {
 			threadId,
 			userId,
 			siteId,
+			nowMs: Date.now(),
 		});
 
 		// The demoted sub-block must render on the STABLE channel (it is part of

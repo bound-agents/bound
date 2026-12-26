@@ -272,11 +272,23 @@ export function countSummaryDeltaByThread(
 	return getOne(db, q, threadId)?.count ?? 0;
 }
 
-export function findLatestLiveUserMessageCreatedAtByThread(
+/** The newest live user row, ties broken like the history projection. */
+export function findLatestLiveUserMessageByThread(
 	db: Database,
 	threadId: string,
-): { created_at: string } | null {
-	return getOne(db, latestLiveCreatedAt(threadId).where("role", "=", "user"));
+): { content: string; created_at: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(["content", "created_at"])
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0)
+			.where("role", "=", "user")
+			.orderBy("created_at", "desc")
+			.orderBy(sql`rowid`, "desc")
+			.limit(1),
+	);
 }
 
 export function listRecentLiveMessageContentByThread(

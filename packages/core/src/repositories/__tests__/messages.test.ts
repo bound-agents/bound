@@ -15,7 +15,7 @@ import {
 	findIntrospectRequestByCorrelationId,
 	findLatestLiveAssistantMessageCreatedAtByThread,
 	findLatestLiveMessageCreatedAtByThread,
-	findLatestLiveUserMessageCreatedAtByThread,
+	findLatestLiveUserMessageByThread,
 	findLiveMessageByIdAndThread,
 	findMessageById,
 	findToolResultByThreadAndCallId,
@@ -373,22 +373,25 @@ describe("messages repository finders", () => {
 		});
 	});
 
-	describe("findLatestLiveUserMessageCreatedAtByThread", () => {
-		it("returns latest live user timestamp, ignoring assistant + deleted", () => {
-			seed(db, { id: "u1", role: "user", created_at: "2026-01-01T00:00:01.000Z" });
-			seed(db, { id: "u2", role: "user", created_at: "2026-01-01T00:00:03.000Z" });
-			seed(db, { id: "u-dead", role: "user", created_at: "2026-01-01T00:00:05.000Z" });
-			softDelete(db, "messages", "u-dead", SITE);
+	describe("findLatestLiveUserMessageByThread", () => {
+		it("returns the newest live user row, the later insert winning a timestamp tie", () => {
+			const at = "2026-01-01T00:00:03.000Z";
+			seed(db, { id: "u-old", role: "user", created_at: "2026-01-01T00:00:01.000Z" });
+			seed(db, { id: "z-first", role: "user", content: "first", created_at: at });
+			seed(db, { id: "a-second", role: "user", content: "second", created_at: at });
+			seed(db, { id: "dead", role: "user", content: "x", created_at: "2026-01-01T00:00:05.000Z" });
+			softDelete(db, "messages", "dead", SITE);
 			seed(db, { id: "a1", role: "assistant", created_at: "2026-01-01T00:00:09.000Z" });
 
-			expect(findLatestLiveUserMessageCreatedAtByThread(db, THREAD)).toEqual({
-				created_at: "2026-01-01T00:00:03.000Z",
+			expect(findLatestLiveUserMessageByThread(db, THREAD)).toEqual({
+				content: "second",
+				created_at: at,
 			});
 		});
 
 		it("miss: null with no live user messages", () => {
 			seed(db, { id: "a1", role: "assistant" });
-			expect(findLatestLiveUserMessageCreatedAtByThread(db, THREAD)).toBeNull();
+			expect(findLatestLiveUserMessageByThread(db, THREAD)).toBeNull();
 		});
 	});
 

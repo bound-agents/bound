@@ -111,7 +111,8 @@ describe("L3 recency rendering visibility", () => {
 				id: randomUUID(),
 				thread_id: threadId,
 				role: "user",
-				content: "What's the latest on bound?",
+				// Shares no keyword with the memory below, so only recency (L3) can surface it.
+				content: "Good morning",
 				model_id: null,
 				tool_name: null,
 				created_at: userMessageAt,

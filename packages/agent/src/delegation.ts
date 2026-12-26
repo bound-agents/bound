@@ -73,6 +73,7 @@ export interface ClientSessionInfo {
 export function getClientSessions(
 	db: Database,
 	staleMs = CLIENT_SESSION_HOST_STALE_MS,
+	nowMs = Date.now(),
 ): ClientSessionInfo[] {
 	const rows = db
 		.query(
@@ -91,7 +92,7 @@ export function getClientSessions(
 		interface: string | null;
 	}>;
 
-	const cutoff = Date.now() - staleMs;
+	const cutoff = nowMs - staleMs;
 	const seen = new Set<string>();
 	const out: ClientSessionInfo[] = [];
 	for (const r of rows) {

@@ -225,10 +225,10 @@ describe("volatile-context snapshots", () => {
 		makeFileMod(ctx, "test/fixtures.ts", siblingThread0);
 		makeFileMod(ctx, "build/output.js", siblingThread1);
 
-		// Call assembleContext with tight contextWindow (1500) to fire applyReducedEnrichment.
+		// Call assembleContext with tight contextWindow (1500) to fire budget pressure.
 		// With memory state (5 pinned, 5 summary, 30 detail) plus multiple Live State entries,
 		// the volatile enrichment will exceed headroom, triggering budget-pressure rebuild
-		// with applyReducedEnrichment path (Live State subsystems capped to 3 each).
+		// with reduced caps (Live State subsystems capped to 3 each).
 		// After the suffix-prefix split, volatile content is split across the
 		// stable system prompt (Working Knowledge bodies + Discoverable Archive
 		// titles + skill index) and the developer tail (Working Knowledge update

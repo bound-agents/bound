@@ -29,6 +29,7 @@ import {
 import { CACHE_TTL } from "./cache-prediction";
 import { type CachedTurnState, computeToolFingerprint } from "./cached-turn-state";
 import {
+	type AssemblyClock,
 	assembleContext,
 	buildAssemblyTiming,
 	buildVolatileContext,
@@ -37,6 +38,7 @@ import {
 	computeVolatileTailSection,
 	realTimeClock,
 	rebuildWarmSections,
+	type VaryingTailInput,
 } from "./context-assembly";
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { sharedStableSubsectionCache } from "./stable-prefix";
@@ -95,6 +97,23 @@ export class MainAgentLoop extends BoundAgentLoop {
 	/** The varying-tail object in the accepted frame's messages; refreshes replace it by identity. */
 	private currentTail: LLMMessage | undefined;
 
+	/** Every tail input that holds for the run; cold, warm and refresh builds all spread it. */
+	private readonly tailInput: VaryingTailInput = {
+		db: this.ctx.db,
+		threadId: this.config.threadId,
+		taskId: this.config.taskId,
+		taskType: this.config.taskType,
+		userId: this.config.userId,
+		siteId: this.ctx.siteId,
+		hostName: this.ctx.hostName,
+		noHistory: this.config.noHistory,
+		platformInstructions: this.config.platformInstructions,
+		systemPromptAddition: this.config.systemPromptAddition,
+	};
+
+	/** Source of "now" for every frame and tail this loop builds (invariant #24). */
+	protected assemblyClock: AssemblyClock = realTimeClock();
+
 	/**
 	 * Accessor for this thread's cached turn state. Lives in ctx.turnStateStore
 	 * so it survives MainAgentLoop instance teardown (e.g. across client-tool
@@ -144,27 +163,24 @@ export class MainAgentLoop extends BoundAgentLoop {
 	 * volatile-prefix, tools) are preserved unchanged.
 	 *
 	 * Called from the top of each inner-loop iteration after the first
-	 * (turnCount > 1). The first iteration uses the cold/warm-path
-	 * snapshot directly.
+	 * (turnCount > 1), no-history runs included. The first iteration uses the
+	 * cold/warm-path snapshot directly. A frame assembled under budget pressure
+	 * keeps its reduced caps.
 	 */
 	private refreshVolatileTailForNextTurn(
 		llmMessages: import("@bound/llm").LLMMessage[],
 		relayInfo:
 			{ remoteHost: string; localHost: string; model: string; provider: string } | undefined,
 		resolvedModelForDebug: string | undefined,
+		budgetPressure: boolean,
 	): void {
 		const freshVol = buildVolatileContext({
-			db: this.ctx.db,
-			threadId: this.config.threadId,
-			taskId: this.config.taskId,
-			userId: this.config.userId,
-			siteId: this.ctx.siteId,
-			hostName: this.ctx.hostName,
+			...this.tailInput,
 			currentModel: resolvedModelForDebug,
 			relayInfo,
-			systemPromptAddition: this.config.systemPromptAddition,
-			platformInstructions: this.config.platformInstructions,
 			assistantMessageText: extractAssistantSeedText(llmMessages),
+			budgetPressure,
+			nowMs: this.assemblyClock.nowMs(),
 		});
 
 		// Replace the tail by identity, never by role or position. Other developer
@@ -501,17 +517,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 						trace.setSpan(context.active(), assembleContextSpan),
 						() =>
 							buildVolatileContext({
-								db: this.ctx.db,
-								threadId: this.config.threadId,
-								taskId: this.config.taskId,
-								userId: this.config.userId,
-								siteId: this.ctx.siteId,
-								hostName: this.ctx.hostName,
+								...this.tailInput,
 								currentModel: resolvedModelForDebug,
 								relayInfo,
-								systemPromptAddition: this.config.systemPromptAddition,
-								platformInstructions: this.config.platformInstructions,
 								assistantMessageText: extractAssistantSeedText(storedMessages),
+								nowMs: this.assemblyClock.nowMs(),
 							}),
 					);
 					const warmTail: LLMMessage = {
@@ -697,7 +707,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// One clock per assembly (R-UD4). The instant is captured so the producer
 		// can stamp it onto the inference relay payload — the consumer threads the
 		// SAME nowMs into resolveSegments so range bytes match the producer's.
-		const assemblyClock = realTimeClock();
+		const assemblyClock = this.assemblyClock;
 		const assemblyNowMs = assemblyClock.nowMs();
 		// #750: wall time is measured here, outside the pure assembly.
 		let phaseTimings: ContextAssemblyPhaseTimings | undefined;
@@ -709,23 +719,16 @@ export class MainAgentLoop extends BoundAgentLoop {
 				const syncConfig = syncResult?.ok ? syncResult.value : undefined;
 				const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
 				return assembleContext({
-					db: this.ctx.db,
-					threadId: this.config.threadId,
-					taskId: this.config.taskId,
+					...this.tailInput,
 					operatorUserId: hostOperatorUserId(this.ctx.config),
-					taskType: this.config.taskType,
-					userId: this.config.userId,
 					currentModel: resolvedModelForDebug,
 					contextWindow,
-					hostName: this.ctx.hostName,
-					siteId: this.ctx.siteId,
 					topologyRole,
 					relayInfo,
 					targetCapabilities: resolvedCaps ?? undefined,
 					toolTokenEstimate,
 					truncationTargetTokens,
 					recentHardCeilingDeflator,
-					noHistory: this.config.noHistory,
 					runStartedAt: this.config.runStartedAt,
 					systemPromptSuffix: composeModelSystemPromptSuffix(
 						this.lastModelResolution?.kind === "local"
@@ -733,9 +736,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 							: undefined,
 						currentModelPromptAdditions,
 					),
-					systemPromptAddition: this.config.systemPromptAddition,
 					frozenSessionPrompt: currentFrozenSessionPrompt,
-					platformInstructions: this.config.platformInstructions,
 					commandRegistry: this.ctx.commandRegistry,
 					stableSubsectionCache: sharedStableSubsectionCache,
 					clock: assemblyClock,
@@ -866,6 +867,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 				frame.messages,
 				frame.relayInfo,
 				frame.resolvedModelForDebug,
+				frame.assembled.debug.budgetPressure ?? false,
 			);
 			const fixedIdxForRolling = this.getCachedTurnState()?.fixedCacheIdx ?? -1;
 			refreshInnerLoopRollingMarker(

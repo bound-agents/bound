@@ -8,7 +8,7 @@ import {
 	countSummaryDeltaByThread,
 	dangerouslyExecuteRawWrite,
 	findAgentById,
-	findLatestLiveUserMessageCreatedAtByThread,
+	findLatestLiveUserMessageByThread,
 	findMemoryIdByKeyIncludingDeleted,
 	findTaskRunTimestampsById,
 	findThreadCreatedAtById,
@@ -728,6 +728,8 @@ export function buildCrossThreadDigest(
 	db: Database,
 	userId: string,
 	excludeThreadId?: string,
+	/** Judges session liveness; assembly passes its clock (invariant #24). */
+	nowMs?: number,
 ): CrossThreadDigestResult {
 	try {
 		// Get recent threads for user, including the summary field for continuity
@@ -747,7 +749,7 @@ export function buildCrossThreadDigest(
 		// entry can surface its executing host(s). One getClientSessions() call
 		// covers every thread; cheap relative to the per-thread message count below.
 		const sessionsByThread = new Map<string, Array<{ hostName: string; live: boolean }>>();
-		for (const cs of getClientSessions(db)) {
+		for (const cs of getClientSessions(db, undefined, nowMs)) {
 			const list = sessionsByThread.get(cs.threadId) ?? [];
 			list.push({ hostName: cs.hostName, live: cs.live });
 			sessionsByThread.set(cs.threadId, list);
@@ -945,6 +947,10 @@ export function computeBaseline(
 	taskId: string | undefined,
 	noHistory: boolean,
 	nowMs: number,
+	// Pass the row (or null) when the caller has already read it.
+	latestUser: { created_at: string } | null = noHistory
+		? null
+		: findLatestLiveUserMessageByThread(db, threadId),
 ): string {
 	const EPOCH = "1970-01-01T00:00:00.000Z";
 
@@ -963,8 +969,7 @@ export function computeBaseline(
 	// Anchor to the most-recent user-role message; fall back to
 	// thread.created_at when the thread has never had a user turn
 	// (autonomous webhook/scheduler threads).
-	const userRow = findLatestLiveUserMessageCreatedAtByThread(db, threadId);
-	const anchor = userRow?.created_at ?? threadRow.created_at;
+	const anchor = latestUser?.created_at ?? threadRow.created_at;
 
 	// MAX(anchor, floor): pick the LATER of the two so dormant threads
 	// don't surface stale entries (cap at 24h of recency) but
@@ -1192,10 +1197,7 @@ export function resolveVc27Cap(env: NodeJS.ProcessEnv = process.env): number {
 
 /**
  * Flatten a `TieredEnrichment` into the L2 + L3 tail used by
- * `composeVolatileSections` for the recency rendering block. Three
- * call sites (primary, no-history task, budget-pressure rebuild)
- * compose this same shape; centralized here so the spread pattern
- * doesn't drift across paths.
+ * `composeVolatileSections` for the recency rendering block.
  */
 export function flattenRecencyEntries(tiers: TieredEnrichment): StageEntry[] {
 	return [...tiers.L2, ...tiers.L3];
@@ -1212,8 +1214,8 @@ export function flattenRecencyEntries(tiers: TieredEnrichment): StageEntry[] {
  * summary-overflow titles: re-surfacing a relevance-ranked shortlist adjacent
  * to the conversation is the explicit value, and it is the only path by which
  * an R-VC15 Tier-3 collapsed long-tail entry becomes visible. Pure function —
- * the dedup set is computed from `pinned`/`summaries` here so the three call
- * sites stay one-liners and the varying renderer (and its byte-equivalent
+ * the dedup set is computed from `pinned`/`summaries` here so the call
+ * site stays a one-liner and the varying renderer (and its byte-equivalent
  * mirror) only ever has to title-only format the already-selected list.
  */
 export function selectRelevantMemory(

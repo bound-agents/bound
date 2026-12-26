@@ -6,6 +6,7 @@ import {
 	findActiveTaskPayloadById,
 	findClusterConfigValueByKey,
 	findFileContentByPathActive,
+	findLatestLiveUserMessageByThread,
 	findTaskClaimedAtById,
 	findThreadParentIdById,
 	findThreadSummaryById,
@@ -568,9 +569,9 @@ export interface ContextAssemblyResult {
 	debug: ContextDebugInfo;
 	/**
 	 * The varying-tail object in `messages`, for callers that replace it by
-	 * identity. Undefined only when a no-history assembly had nothing to render.
+	 * identity.
 	 */
-	tailMessage?: LLMMessage;
+	tailMessage: LLMMessage;
 	/** Volatile context token estimate for warm-path reuse */
 	volatileTokenEstimate?: number;
 }
@@ -615,19 +616,18 @@ export interface VolatileContext {
 	/** Token estimate for the varying portion only (driver suffix budgeting). */
 	varyingTokenEstimate: number;
 	/**
-	 * Enrichment section start index in `allVolatileLines` (combined buffer)
-	 * for budget-pressure rebuild splicing.
+	 * Enrichment section start index in `allVolatileLines` (combined buffer).
 	 */
 	enrichmentStartIdx: number;
 	/** Enrichment section end index in `allVolatileLines` (combined buffer). */
 	enrichmentEndIdx: number;
 	/**
 	 * Enrichment section start/end indices into the varying buffer alone.
-	 * Used by budget-pressure rebuild to splice ONLY the varying tail.
+	 * Used to split the tail's token accounting.
 	 */
 	varyingEnrichmentStartIdx: number;
 	varyingEnrichmentEndIdx: number;
-	/** Snapshot of combined volatile lines (stable then varying) for splicing */
+	/** Snapshot of combined volatile lines (stable then varying). */
 	allVolatileLines: string[];
 	/** Snapshot of varying-only volatile lines (mirror of `varyingContent`). */
 	allVaryingLines: string[];
@@ -639,8 +639,6 @@ export interface VolatileContext {
 	crossThreadSources?: CrossThreadSource[];
 	/** Total memory count for header reconstruction */
 	totalMemCount: number;
-	/** R-MV4 delta baseline this assembly computed; reused by budget-pressure rebuild. */
-	baseline: string;
 	/**
 	 * SHA-256/16-hex of the `StableVolatileInputs` snapshot that fed
 	 * the R-VC24 stable subsection rendering on this assembly. The
@@ -663,28 +661,6 @@ export interface VolatileContext {
 	 * directly by the agent loop's warm path. Empty array when no entry matched.
 	 */
 	relevantMemory: RelevantMemoryDebugEntry[];
-}
-
-interface VolatileSectionInputs {
-	pinned: ReturnType<typeof loadPinnedEntries>;
-	summaries: ReturnType<typeof loadSummaryEntries>;
-	detailEntries: ReturnType<typeof loadDetailEntries>;
-	staleChildrenMap: ReturnType<typeof buildStaleChildrenMap>;
-	parentSummaryMap: ReturnType<typeof buildParentSummaryMap>;
-	/** Scenario A: frozen sibling-summary seed placed on the stable channel. */
-	stableCrossThreadSummaries: LabeledThreadSummary[];
-	/** Scenario B: sibling-summary delta placed on the varying developer tail. */
-	varyingCrossThreadSummaries: LabeledThreadSummary[];
-	digest: ReturnType<typeof buildCrossThreadDigest>;
-	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
-	friction: ReturnType<typeof loadFrictionForLiveState>;
-	/** Live satellites on the thread (#547), rendered in the Live State tail. */
-	satellites?: LiveStateSatellite[];
-	taskDigestEntries: LiveStateTaskEntry[];
-	taskDigestLines: string[];
-	tiers: TieredEnrichment;
-	fileEntries: ReturnType<typeof loadFileModificationsForLiveState>;
-	deltaKeys: Set<string>;
 }
 
 /**
@@ -726,7 +702,10 @@ function splitCrossThreadSummaryPlacement(
 	threadState: ReturnType<typeof findThreadSummaryStateById>,
 	nowMs: number,
 	siblingSummaries: LabeledThreadSummary[],
-): Pick<VolatileSectionInputs, "stableCrossThreadSummaries" | "varyingCrossThreadSummaries"> {
+): Pick<
+	ComposeVolatileSectionsParams,
+	"stableCrossThreadSummaries" | "varyingCrossThreadSummaries"
+> {
 	if (
 		!threadState ||
 		!shouldInjectCrossThreadSummaries({
@@ -742,121 +721,6 @@ function splitCrossThreadSummaryPlacement(
 	return threadState.summary_through === null
 		? { stableCrossThreadSummaries: siblingSummaries, varyingCrossThreadSummaries: [] }
 		: { stableCrossThreadSummaries: [], varyingCrossThreadSummaries: siblingSummaries };
-}
-
-/**
- * Load every input `composeVolatileSections` needs in a single
- * pass. Pure-modulo-DB: no clock reads beyond what `buildVolatileEnrichment`
- * already does internally for digest cutoffs.
- *
- * Caps follow the existing two-call-site convention:
- *   - no-history task path: `(maxMemory: 10, maxTasks: 5, maxPinned: 10)`
- *   - budget-pressure rebuild: `(maxMemory: 3, maxTasks: 3)` (no pinned cap)
- *
- * Property-tested at
- * `__tests__/load-volatile-section-inputs.property.test.ts`.
- */
-function loadVolatileSectionInputs(args: {
-	db: Database;
-	threadId: string;
-	userId: string;
-	baseline: string;
-	nowMs: number;
-	maxMemory?: number;
-	maxTasks?: number;
-	maxPinned?: number;
-	siteId?: string;
-	hostName?: string;
-}): VolatileSectionInputs {
-	const {
-		db,
-		threadId,
-		userId,
-		baseline,
-		nowMs,
-		maxMemory,
-		maxTasks,
-		maxPinned,
-		siteId,
-		hostName,
-	} = args;
-
-	const { pinned, summaries, detailEntries, staleChildrenMap, parentSummaryMap } = withChildSpan(
-		"context.helper.load-memory-entries",
-		() => {
-			const p = loadPinnedEntries(db);
-			const s = loadSummaryEntries(db, p.exclusionSet);
-			const d = loadDetailEntries(db);
-			return {
-				pinned: p,
-				summaries: s,
-				detailEntries: d,
-				staleChildrenMap: s.staleChildrenBySummary ?? buildStaleChildrenMap(db, s.entries),
-				parentSummaryMap: buildParentSummaryMap(
-					db,
-					d.entries.map((e) => e.key),
-				),
-			};
-		},
-	);
-	const digest = withChildSpan("context.helper.build-cross-thread-digest", () =>
-		buildCrossThreadDigest(db, userId, threadId),
-	);
-
-	// #178: Scenario A seeds a new thread's stable prefix; Scenario B injects
-	// a freshness delta after inactivity on the varying developer tail.
-	const threadState = findThreadSummaryStateById(db, threadId);
-	const recencyCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
-	const allSiblingSummaries = labelThreadSummaries(
-		db,
-		listCrossThreadSummaries(db, userId, threadId, recencyCutoff),
-		threadId,
-	);
-	const { stableCrossThreadSummaries, varyingCrossThreadSummaries } =
-		splitCrossThreadSummaryPlacement(threadState, nowMs, allSiblingSummaries);
-	const advisories = loadAppliedAdvisoriesForLiveState(db, nowMs);
-	const friction = loadFrictionForLiveState(db);
-	const satellites = loadSatellitesForLiveState(db, threadId, siteId, nowMs);
-	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName, userId);
-
-	const { taskDigestEntries, taskDigestLines, tiers } = withChildSpan(
-		"context.helper.build-volatile-enrichment",
-		() =>
-			buildVolatileEnrichment(
-				db,
-				baseline,
-				nowMs,
-				maxMemory,
-				maxTasks,
-				undefined,
-				undefined,
-				undefined,
-				maxPinned,
-				{ pinned, summaries },
-			),
-	);
-
-	const allDeltaKeys = listMemoryDeltaKeysSince(db, baseline);
-	const deltaKeys = new Set(allDeltaKeys.map((r) => r.key));
-
-	return {
-		pinned,
-		summaries,
-		detailEntries,
-		staleChildrenMap,
-		parentSummaryMap,
-		stableCrossThreadSummaries,
-		varyingCrossThreadSummaries,
-		digest,
-		advisories,
-		friction,
-		satellites,
-		taskDigestEntries,
-		taskDigestLines,
-		tiers,
-		fileEntries,
-		deltaKeys,
-	};
 }
 
 /**
@@ -973,16 +837,14 @@ interface ComposeVolatileSectionsParams {
 	nowMs: number;
 	/**
 	 * Current host's `host_name`. Threaded into `renderLiveState` to resolve
-	 * the `local` attribute on thread/session/file pointers. Optional — absent
+	 * the `local` attribute on thread/session/file pointers. Undefined
 	 * resolves every `local` to false (conservative).
 	 */
-	currentHost?: string;
+	currentHost: string | undefined;
 }
 
 /**
- * Shared helper for three of the four `buildVolatileEnrichment` call sites:
- * primary cold path, no-history task path, and budget-pressure rebuild path.
- * `rebuildWarmSections` does not render and does not call this helper.
+ * Section composer behind {@link buildVolatileContext}.
  *
  * Composes the three volatile renderers (Working Knowledge, Discoverable
  * Archive, Live State) into stable and varying line buffers per the
@@ -1107,14 +969,13 @@ function composeVolatileSections(params: ComposeVolatileSectionsParams): {
  * `<volatile-context half="varying">` envelope, leaving any trailing
  * operator/platform instruction OUTSIDE the envelope as the final word.
  *
- * Every varying-tail construction path (cold `buildVolatileContext`, the
- * noHistory path, and the budget-pressure rebuild) appends
- * `platformInstructions` then `systemPromptAddition` LAST, each as a `["",
+ * {@link buildVolatileContext} appends `platformInstructions` then
+ * `systemPromptAddition` LAST, each as a `["",
  * content]` pair. Those are user intent, not internal state to downplay, so the
  * envelope must not swallow them — the note ("don't mention unless relevant,
  * confirm against canonical source") is wrong for an operator's task
  * instruction. Splitting by trailing line count keeps them after the closing
- * tag uniformly across all three paths.
+ * tag for every call type.
  */
 function envelopeVaryingTail(
 	rawLines: string[],
@@ -1141,10 +1002,13 @@ function envelopeVaryingTail(
 }
 
 /**
- * Warm-path entry: rebuild the volatile half without a full assembly. Helper
- * stages record as events on the caller's active span (the warm
- * `agent-loop.assemble-context` span) when no assembly already owns them, so
- * the warm rebuild is as observable as the cold one.
+ * The one builder of the varying `developer` tail (#882): cold, warm,
+ * inner-loop refresh, no-history and budget-pressure calls all use it, so the
+ * tail can differ between two calls of a run only through `noHistory`,
+ * `budgetPressure`, and state that really changed.
+ *
+ * When no assembly already owns them, helper stages record as events on the
+ * caller's active span (the warm `agent-loop.assemble-context` span).
  */
 export function buildVolatileContext(params: BuildVolatileContextParams): VolatileContext {
 	const active = context.active();
@@ -1155,47 +1019,84 @@ export function buildVolatileContext(params: BuildVolatileContextParams): Volati
 	);
 }
 
-type BuildVolatileContextParams = {
-	db: Database;
-	threadId: string;
-	taskId?: string;
-	userId: string;
-	siteId?: string;
-	hostName?: string;
-	currentModel?: string;
-	relayInfo?: ContextParams["relayInfo"];
-	systemPromptAddition?: string;
-	/** Connector-authored server instructions for connector-bound threads. */
-	platformInstructions?: string;
-	/** Last user message text for relevance-aware memory boosting */
-	userMessageText?: string;
-	/** Thread summary for keyword seeding */
-	threadSummary?: string;
-	/**
-	 * Recent assistant-side text + reasoning, for keyword seeding on
-	 * tool-loop / keyword-barren-user turns. See `extractAssistantSeedText`.
-	 */
-	assistantMessageText?: string;
-	/** Referenced inactive skill name, if any */
-	inactiveSkillRef?: string;
-	/**
-	 * Originating task type, when driven by a scheduled task. Gates the
-	 * resolved-advisory operator-ack notifications to the heartbeat surface
-	 * (#70); active-conversation assemblies leave this undefined and therefore
-	 * never surface those acks.
-	 */
-	taskType?: string;
-	/**
-	 * Wall-clock anchor for relative-time formatting (`Nd ago`, applied-advisory
-	 * recency cutoffs, etc.). Defaults to `Date.now()` for production callers;
-	 * tests inject a fixed timestamp so snapshot fixtures stay deterministic
-	 * across days. Without this, relative-time strings drift relative to when
-	 * the snapshot was last regenerated.
-	 */
-	nowMs?: number;
-};
+/**
+ * The tail inputs that hold for a whole run. A loop creates this once and
+ * passes it to every build, so no call can omit one. Anything read from the
+ * database (latest user message, thread summary, task skill) is looked up by the
+ * builder instead of being passed in.
+ */
+export type VaryingTailInput = Pick<
+	ContextParams,
+	| "db"
+	| "threadId"
+	| "taskId"
+	| "taskType"
+	| "userId"
+	| "siteId"
+	| "hostName"
+	| "noHistory"
+	| "platformInstructions"
+	| "systemPromptAddition"
+>;
+
+type BuildVolatileContextParams = VaryingTailInput &
+	Pick<ContextParams, "currentModel" | "relayInfo"> & {
+		/**
+		 * Recent assistant-side text + reasoning, for keyword seeding on
+		 * tool-loop / keyword-barren-user turns. See `extractAssistantSeedText`.
+		 */
+		assistantMessageText?: string;
+		/** Build the reduced tail: 3 memories, 3 tasks, 3 rows per Live State subsystem. */
+		budgetPressure?: boolean;
+		/** The assembly clock's instant; the only source of "now" here (invariant #24). */
+		nowMs: number;
+	};
+
+/** The skill a task's payload names, if any. */
+function findTaskSkillName(db: Database, taskId: string): string | undefined {
+	const payload = findActiveTaskPayloadById(db, taskId)?.payload;
+	if (!payload) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(payload);
+	} catch (error) {
+		logger.debug("Malformed task payload; ignoring its skill reference", {
+			taskId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null) return undefined;
+	const skill = (parsed as Record<string, unknown>).skill;
+	return typeof skill === "string" ? skill : undefined;
+}
+
+/** The task's referenced skill when it is not active, for the tail's note. */
+function findInactiveTaskSkill(db: Database, taskId: string | undefined): string | undefined {
+	if (!taskId) return undefined;
+	try {
+		const name = findTaskSkillName(db, taskId);
+		return name && !findActiveSkillIdAndRootByName(db, name) ? name : undefined;
+	} catch (error) {
+		logger.debug("Task skill lookup failed; skipping the inactive-skill note", {
+			taskId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+/** Memory and task caps per call type; undefined keeps the enrichment default. */
+function enrichmentCaps(
+	noHistory: boolean,
+	budgetPressure: boolean,
+): { maxMemory?: number; maxTasks?: number; maxPinned?: number } {
+	if (budgetPressure) return { maxMemory: 3, maxTasks: 3 };
+	return noHistory ? { maxMemory: 10, maxTasks: 5, maxPinned: 10 } : {};
+}
 
 function buildVolatileContextInner(params: BuildVolatileContextParams): VolatileContext {
+	const { nowMs, noHistory = false, budgetPressure = false } = params;
 	// Suffix-prefix split (RFC 2026-05-22-volatile-context):
 	//   varyingLines  — per-thread / per-turn content. Driver places these
 	//                   AFTER history; uncached. Includes the User/Thread ID
@@ -1212,30 +1113,38 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	//
 	// During this build we accumulate into both arrays plus a combined
 	// `suffixLines` array so existing single-message consumers (snapshot
-	// fixtures, debug accounting, budget-pressure splice) keep working.
+	// fixtures, debug accounting) keep working.
 	const stableLines: string[] = [];
 	const varyingLines: string[] = [];
 	const suffixLines: string[] = [];
 
 	// Varying: User/Thread ID, relay info, current model.
 	// Pure projection in `varying-prefix/build.ts`; pinned by V1-V8 props.
-	const prefixLines = buildVaryingPrefix({
-		userId: params.userId,
-		threadId: params.threadId,
-		relayInfo: params.relayInfo,
-		currentModel: params.currentModel,
-	});
+	// A no-history run gets none of these: its tail is state, not identity.
+	const prefixLines = noHistory
+		? []
+		: buildVaryingPrefix({
+				userId: params.userId,
+				threadId: params.threadId,
+				relayInfo: params.relayInfo,
+				currentModel: params.currentModel,
+			});
 	suffixLines.push(...prefixLines);
 	varyingLines.push(...prefixLines);
 
 	// Stage 5.5: VOLATILE ENRICHMENT
-	const nowMs = params.nowMs ?? Date.now();
+	// One read serves the baseline and the keyword seeds. No-history runs carry
+	// no conversation to seed from.
+	const latestUser = noHistory
+		? null
+		: findLatestLiveUserMessageByThread(params.db, params.threadId);
 	const enrichmentBaseline = computeBaseline(
 		params.db,
 		params.threadId,
 		params.taskId,
-		false,
+		noHistory,
 		nowMs,
+		latestUser,
 	);
 
 	// Compute delta-key set from R-MV1 baseline + delta query
@@ -1265,11 +1174,14 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	// one bump per entry per hour. Direct SQL write (not via the
 	// outbox) — see bumpRenderedDetailEntries for the documented
 	// exception to invariant #1.
-	withChildSpan(
-		"context.helper.bump-rendered-detail-entries",
-		() => bumpRenderedDetailEntries(params.db, detailEntries.entries, nowMs),
-		{ entry_count: detailEntries.entries.length },
-	);
+	// No-history runs never bump.
+	if (!noHistory) {
+		withChildSpan(
+			"context.helper.bump-rendered-detail-entries",
+			() => bumpRenderedDetailEntries(params.db, detailEntries.entries, nowMs),
+			{ entry_count: detailEntries.entries.length },
+		);
+	}
 
 	const { staleChildrenMap, parentSummaryMap } = withChildSpan(
 		"context.helper.build-summary-maps",
@@ -1283,7 +1195,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		}),
 	);
 	const digest = withChildSpan("context.helper.build-cross-thread-digest", () =>
-		buildCrossThreadDigest(params.db, params.userId, params.threadId),
+		buildCrossThreadDigest(params.db, params.userId, params.threadId, nowMs),
 	);
 
 	// #178: Scenario A gets a frozen stable seed; Scenario B gets a varying
@@ -1301,6 +1213,13 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	const friction = loadFrictionForLiveState(params.db);
 	const satellites = loadSatellitesForLiveState(params.db, params.threadId, params.siteId, nowMs);
 
+	// Keyword seeds, read per call so every call type ranks memory the same way.
+	const userMessageText = latestUser?.content;
+	const threadSummary = noHistory
+		? undefined
+		: (findThreadSummaryById(params.db, params.threadId)?.summary ?? undefined);
+	const caps = enrichmentCaps(noHistory, budgetPressure);
+
 	// Compute task and file entries
 	const {
 		taskDigestEntries,
@@ -1311,12 +1230,12 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			params.db,
 			enrichmentBaseline,
 			nowMs,
-			undefined,
-			undefined,
-			params.userMessageText,
-			params.threadSummary,
-			params.assistantMessageText,
-			undefined,
+			caps.maxMemory,
+			caps.maxTasks,
+			userMessageText,
+			threadSummary,
+			noHistory ? undefined : params.assistantMessageText,
+			caps.maxPinned,
 			{ pinned, summaries },
 		),
 	);
@@ -1341,16 +1260,18 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			flattenRecencyEntries(enrichmentTiers),
 			pinned.entries,
 			summaries.entries,
-			resolveVc27Cap(),
+			budgetPressure ? 3 : resolveVc27Cap(),
 		),
 	);
 	let activeSkills: Array<{ name: string; description: string }> = [];
-	try {
-		activeSkills = listAgentSkillIndex(params.db);
-	} catch (error) {
-		logger.debug("Active skill index query failed; rendering no skill index", {
-			error: error instanceof Error ? error.message : String(error),
-		});
+	if (!noHistory) {
+		try {
+			activeSkills = listAgentSkillIndex(params.db);
+		} catch (error) {
+			logger.debug("Active skill index query failed; rendering no skill index", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 	const clusterModels = loadClusterModels(params.db, params.siteId);
 	const { stableLines: enrichmentStableLines, varyingLines: enrichmentVaryingLines } =
@@ -1373,10 +1294,11 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 			friction,
 			satellites,
 			recencyEntries: relevantMemorySelection,
-			budgetPressure: false,
+			budgetPressure,
 			activeSkills,
-			clusterModels,
+			clusterModels: noHistory ? [] : clusterModels,
 			nowMs,
+			currentHost: params.hostName,
 		});
 	const enrichmentLines: string[] = [...enrichmentStableLines, ...enrichmentVaryingLines];
 	stableLines.push(...enrichmentStableLines);
@@ -1394,16 +1316,12 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	// recent operator actions on this site's skills so the agent learns when
 	// its skill proposals were acted on. See `notifications/`.
 	//
-	// Resolved-advisory operator-acks are deliberately NOT loaded here (#70):
-	// they are post-resolution maintenance signals with no attached decision,
-	// and surfacing them in this privileged-attention position primes a false
-	// "advisories are happening right now" framing that competes with the live
-	// `tasks.error` column. They are preserved only on the heartbeat surface
-	// (rendered in the no-history branch of `assembleContext`), where
-	// advisory-hygiene tracking is part of the role. `buildVolatileContext`
-	// only ever runs on the !noHistory active-conversation path, so the
-	// `taskType === "heartbeat"` gate evaluates false here in practice and is
-	// kept for defensive generality.
+	// Resolved-advisory operator-acks load only for heartbeat tasks (#70): they
+	// are post-resolution maintenance signals with no attached decision, and
+	// surfacing them in this privileged-attention position elsewhere primes a
+	// false "advisories are happening right now" framing that competes with the
+	// live `tasks.error` column. Advisory hygiene is part of the heartbeat role,
+	// so its acks survive budget pressure too.
 	const notifInputs = loadNotificationInputs({
 		db: params.db,
 		siteId: params.siteId,
@@ -1418,8 +1336,9 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		varyingLines.push(line);
 	}
 
-	if (params.inactiveSkillRef) {
-		const line = `Referenced skill '${params.inactiveSkillRef}' is not active.`;
+	const inactiveSkillRef = noHistory ? undefined : findInactiveTaskSkill(params.db, params.taskId);
+	if (inactiveSkillRef) {
+		const line = `Referenced skill '${inactiveSkillRef}' is not active.`;
 		suffixLines.push("");
 		suffixLines.push(line);
 		varyingLines.push("");
@@ -1474,14 +1393,13 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		detailEntries: detailEntries.entries,
 		parentSummaryMap,
 		staleChildrenMap,
-		budgetPressure: false,
+		budgetPressure,
 		activeSkills,
 		clusterModels,
 		stableCrossThreadSummaries,
 	});
 
 	return {
-		baseline: enrichmentBaseline,
 		content,
 		stableContent,
 		stableCrossThreadSeedLines:
@@ -1684,24 +1602,6 @@ function assembleContextInner(
 	let budgetPressure = false;
 	let truncatedCount = 0;
 	let summaryStateLabel: string | undefined;
-
-	// Enrichment state — shared between Stage 6 volatile context and Stage 7 budget check
-	let enrichmentBaseline: string | undefined;
-	let enrichmentMessageIndex = -1;
-	// The varying tail as placed in `assembled`; reassigned if budget pressure rebuilds it.
-	let tailMessage: LLMMessage | undefined;
-	// Indices into the varying-only buffer (used by budget-pressure splice
-	// after the suffix-prefix split, because the developer tail message now
-	// holds varying content only).
-	let varyingEnrichmentStartIdx = -1;
-	let varyingEnrichmentEndIdx = -1;
-	// biome-ignore lint/correctness/noUnusedVariables: Used in return statement
-	let enrichmentTiers: TieredEnrichment | undefined;
-	let allVaryingLines: string[] = []; // Varying-only volatile content for tail rebuild
-	// biome-ignore lint/correctness/noUnusedVariables: Used in return statement
-	let totalMemCount = 0;
-	// biome-ignore lint/correctness/noUnusedVariables: Used in return statement
-	let taskDigestLinesSnapshot: string[] = []; // Captured from initial enrichment
 
 	// Stage 1: MESSAGE_RETRIEVAL
 	// Load the entire thread. Stage 7's backward-fill truncation is the
@@ -1970,7 +1870,6 @@ function assembleContextInner(
 
 	const systemPartCountBeforeSkill = systemParts.length;
 
-	let inactiveSkillRef: string | undefined;
 	// The skill injected via the task payload (if any), excluded from the
 	// thread-pinned block below so it is not duplicated.
 	let taskReferencedSkillName: string | undefined;
@@ -1979,43 +1878,19 @@ function assembleContextInner(
 	// Must be outside the !noHistory guard so it works when noHistory = true
 	if (params.taskId) {
 		try {
-			const taskRow = findActiveTaskPayloadById(db, params.taskId);
+			// A referenced but inactive skill is noted in the varying tail instead.
+			const skillName = findTaskSkillName(db, params.taskId);
+			const skillRow =
+				skillName !== undefined ? findActiveSkillIdAndRootByName(db, skillName) : null;
+			if (skillRow) {
+				const skillMdPath = skillRow.skill_root
+					? `${skillRow.skill_root}/SKILL.md`
+					: `skills/${skillName}/SKILL.md`;
+				const skillMdRow = findFileContentByPathActive(db, skillMdPath);
 
-			if (taskRow?.payload) {
-				let taskPayload: unknown;
-				try {
-					taskPayload = JSON.parse(taskRow.payload);
-				} catch (error) {
-					logger.debug("Malformed task payload; skipping task skill injection", {
-						taskId: params.taskId,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-
-				if (
-					typeof taskPayload === "object" &&
-					taskPayload !== null &&
-					"skill" in taskPayload &&
-					typeof (taskPayload as Record<string, unknown>).skill === "string"
-				) {
-					const skillName = (taskPayload as Record<string, unknown>).skill as string;
-
-					const skillRow = findActiveSkillIdAndRootByName(db, skillName);
-
-					if (skillRow) {
-						const skillMdPath = skillRow.skill_root
-							? `${skillRow.skill_root}/SKILL.md`
-							: `skills/${skillName}/SKILL.md`;
-						const skillMdRow = findFileContentByPathActive(db, skillMdPath);
-
-						if (skillMdRow?.content) {
-							systemParts.push(skillMdRow.content);
-							taskReferencedSkillName = skillName;
-						}
-					} else {
-						// Skill referenced but not active — note will appear in volatile context
-						inactiveSkillRef = skillName;
-					}
+				if (skillMdRow?.content) {
+					systemParts.push(skillMdRow.content);
+					taskReferencedSkillName = skillName;
 				}
 			}
 		} catch (error) {
@@ -2129,14 +2004,7 @@ function assembleContextInner(
 	// accounting and warm-path token reuse.
 	let crossThreadSources: CrossThreadSource[] | undefined;
 	let suffixContent: string | undefined;
-	// R-VC27 selection surfaced into ContextDebugInfo.relevantMemory (#179).
-	// Set by whichever volatile path ran (primary via buildVolatileContext,
-	// no-history inline below); referenced at both debug return sites.
-	let relevantMemoryDebug: RelevantMemoryDebugEntry[] | undefined;
 	// Stable-prefix fingerprints for the drift detector.
-	// Populated by the primary cold path (via `buildVolatileContext`)
-	// and the no-history task path (inline below); left undefined on
-	// other paths where the stable subsection isn't built.
 	let stablePrefixInputFingerprint: string | undefined;
 	// Hash of the stable volatile subsection bytes the fingerprint describes.
 	let stableSubsectionHash: string | undefined;
@@ -2144,36 +2012,36 @@ function assembleContextInner(
 	// fingerprint) were collected. A cache hit carries the original render
 	// time; the drift detector opens its change_log window there (#303).
 	let stableRenderedAtMs: number | undefined;
+
+	const tailParams: BuildVolatileContextParams = {
+		db,
+		threadId,
+		taskId: params.taskId,
+		taskType: params.taskType,
+		userId,
+		siteId,
+		hostName,
+		noHistory,
+		currentModel,
+		relayInfo,
+		platformInstructions: params.platformInstructions,
+		systemPromptAddition: params.systemPromptAddition,
+		assistantMessageText: extractAssistantSeedText(messages),
+		nowMs: assemblyNowMs,
+	};
+	const volatileCtx = buildVolatileContext(tailParams);
+	// R-VC27 selection surfaced into ContextDebugInfo.relevantMemory (#179).
+	const relevantMemoryDebug: RelevantMemoryDebugEntry[] = volatileCtx.relevantMemory;
+
+	// VARYING TAIL: developer message after history. Bridge merges it into
+	// an adjacent user message wrapped in <system-context>; uncached. The
+	// `<volatile-context half="varying">` envelope is already applied, with any
+	// operator/platform instruction outside it as the last word. Budget pressure
+	// replaces this object by identity.
+	let tailMessage: LLMMessage = { role: "developer", content: volatileCtx.varyingContent };
+	assembled.push(tailMessage);
+
 	if (!noHistory) {
-		// Extract latest user message for relevance-aware memory boosting
-		const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-		const userMessageText = lastUserMsg?.content ?? undefined;
-		// Recent assistant-side text + reasoning, for keyword seeding on
-		// tool-loop / keyword-barren-user turns (R-VC30).
-		const assistantMessageText = extractAssistantSeedText(messages);
-		// Query thread summary for broader keyword seeding
-		const threadRow = findThreadSummaryById(db, threadId);
-		const threadSummary = threadRow?.summary ?? undefined;
-
-		const volatileCtx = buildVolatileContext({
-			db,
-			threadId,
-			taskId: params.taskId,
-			userId,
-			siteId,
-			hostName,
-			currentModel,
-			relayInfo,
-			systemPromptAddition: params.systemPromptAddition,
-			platformInstructions: params.platformInstructions,
-			userMessageText,
-			threadSummary,
-			assistantMessageText,
-			inactiveSkillRef,
-			taskType: params.taskType,
-			nowMs: assemblyNowMs,
-		});
-
 		// STABLE PREFIX: fold WK bodies + DA titles + skill index into systemParts.
 		// Sits behind the system-level cache breakpoint, so steady-state runs reuse
 		// the prefix across turns and across threads.
@@ -2226,28 +2094,9 @@ function assembleContextInner(
 			cachedStable?.inputFingerprint ?? volatileCtx.stablePrefixInputFingerprint;
 		stableSubsectionHash = hashSystemPromptString(stableContentForWire);
 		stableRenderedAtMs = cachedStable?.renderedAtMs ?? assemblyNowMs;
-		relevantMemoryDebug = volatileCtx.relevantMemory;
-
-		// VARYING TAIL: developer message after history. Bridge merges it into
-		// an adjacent user message wrapped in <system-context>; uncached. The
-		// `<volatile-context half="varying">` envelope is already
-		// applied inside buildVolatileContext — it wraps only the internal
-		// volatile content (prefix + enrichment + Live State), leaving any
-		// trailing operator/platform instruction OUTSIDE the envelope as the
-		// last word (those are user intent, not internal state to downplay).
-		tailMessage = { role: "developer", content: volatileCtx.varyingContent };
-		assembled.push(tailMessage);
 
 		suffixContent = volatileCtx.varyingContent;
-		enrichmentBaseline = volatileCtx.baseline;
-		enrichmentTiers = volatileCtx.tiers;
 		crossThreadSources = volatileCtx.crossThreadSources;
-		varyingEnrichmentStartIdx = volatileCtx.varyingEnrichmentStartIdx;
-		varyingEnrichmentEndIdx = volatileCtx.varyingEnrichmentEndIdx;
-		allVaryingLines = volatileCtx.allVaryingLines;
-		totalMemCount = volatileCtx.totalMemCount;
-		taskDigestLinesSnapshot = volatileCtx.taskDigestLines;
-
 		// Track volatile-tail tokens (the trailing developer message that
 		// follows history, uncached). See computeVolatileTailSection for
 		// the shape and accounting rules — shared with rebuildWarmSections
@@ -2265,158 +2114,15 @@ function assembleContextInner(
 	const stage5_5 = startContextStage(contextualizeSpan, "context.stage-5.5-volatile-enrichment");
 	eventOwner.stage = stage5_5;
 
-	// Stage 5.5 (noHistory path): Inject enrichment
+	// Stage 5.5 (noHistory path): fold the stable half into systemParts. These
+	// runs bypass the stable cache and send the bytes without an envelope.
 	if (noHistory) {
-		const nowMs = assemblyNowMs;
-		enrichmentBaseline = computeBaseline(db, threadId, params.taskId, true, nowMs);
-
-		const inputs = loadVolatileSectionInputs({
-			db,
-			threadId,
-			userId,
-			baseline: enrichmentBaseline,
-			nowMs,
-			maxMemory: 10,
-			maxTasks: 5,
-			maxPinned: 10,
-		});
-
-		enrichmentTiers = inputs.tiers;
-		taskDigestLinesSnapshot = inputs.taskDigestLines;
-
-		// R-VC27 selection for the no-history path (#179): hoisted so it can
-		// ride onto ContextDebugInfo.relevantMemory at the return sites below.
-		const nhRelevantMemory = withChildSpan("context.helper.select-relevant-memory", () =>
-			selectRelevantMemory(
-				flattenRecencyEntries(inputs.tiers),
-				inputs.pinned.entries,
-				inputs.summaries.entries,
-				resolveVc27Cap(),
-			),
-		);
-		relevantMemoryDebug = toRelevantMemoryDebug(nhRelevantMemory);
-
-		// Compose the three sections using the shared helper. The noHistory
-		// path mirrors the primary path's split: stable subsections fold into
-		// systemParts (cacheable cross-thread), varying tail rides as a
-		// developer message at the assembled tail.
-		const { stableLines: nhStable, varyingLines: nhVarying } = composeVolatileSections({
-			db,
-			pinned: inputs.pinned.entries,
-			summaries: inputs.summaries.entries,
-			detailEntries: inputs.detailEntries.entries,
-			staleChildrenMap: inputs.staleChildrenMap,
-			// #69: gate stale-child bullets to the heartbeat surface.
-			includeStaleChildren: params.taskType === "heartbeat",
-			parentSummaryMap: inputs.parentSummaryMap,
-			deltaKeys: inputs.deltaKeys,
-			stableCrossThreadSummaries: inputs.stableCrossThreadSummaries,
-			varyingCrossThreadSummaries: inputs.varyingCrossThreadSummaries,
-			digest: inputs.digest,
-			taskDigestEntries: inputs.taskDigestEntries,
-			fileEntries: inputs.fileEntries,
-			advisories: inputs.advisories,
-			friction: inputs.friction,
-			satellites: inputs.satellites,
-			recencyEntries: nhRelevantMemory,
-			budgetPressure: false,
-			activeSkills: [],
-			clusterModels: [],
-			nowMs,
-		});
-		const renderedEnrichmentLines: string[] = [...nhStable, ...nhVarying];
-
-		// Stable-prefix input fingerprint for the noHistory path.
-		// Mirrors the primary path's computation in
-		// `buildVolatileContext` so the drift detector sees a uniform
-		// fingerprint shape across path types. The noHistory path
-		// loads no skills (the skill index is stamped only on
-		// non-noHistory threads), so `skillIndex: []`.
-		stablePrefixInputFingerprint = computeStablePrefixInputFingerprint({
-			pinned: inputs.pinned.entries,
-			summaries: inputs.summaries.entries,
-			detailEntries: inputs.detailEntries.entries,
-			parentSummaryMap: inputs.parentSummaryMap,
-			staleChildrenMap: inputs.staleChildrenMap,
-			budgetPressure: false,
-			activeSkills: [],
-			clusterModels: loadClusterModels(db, siteId),
-			stableCrossThreadSummaries: inputs.stableCrossThreadSummaries,
-		});
-		stableSubsectionHash = hashSystemPromptString(nhStable.join("\n"));
+		stablePrefixInputFingerprint = volatileCtx.stablePrefixInputFingerprint;
+		stableSubsectionHash = hashSystemPromptString(volatileCtx.stableContent);
 		stableRenderedAtMs = assemblyNowMs;
-
-		const varyingTailLines: string[] = [];
-
-		if (renderedEnrichmentLines.length > 0) {
-			totalMemCount = countActiveMemory(db);
-
-			if (nhStable.length > 0) {
-				systemParts.push(nhStable.join("\n"));
-			}
-
-			varyingTailLines.push(...nhVarying);
-			// In noHistory the varying tail begins with nhVarying (no
-			// User/Thread ID prefix lines), so the enrichment section sits
-			// at indices [0, nhVarying.length).
-			varyingEnrichmentStartIdx = 0;
-			varyingEnrichmentEndIdx = nhVarying.length;
-
-			// Track noHistory volatile section tokens (combined for debug parity)
-			const noHistVolatileTokens = countTokens(renderedEnrichmentLines.join("\n"));
-			sections.push({ name: "volatile-enrichment", tokens: noHistVolatileTokens });
-		}
-
-		// Heartbeat-only resolved-advisory operator-acks (#70).
-		// The maintenance surface keeps advisory-hygiene tracking; active
-		// conversations strip these (see buildVolatileContext). Computed independent of
-		// enrichment presence so a heartbeat with no memory enrichment still
-		// surfaces its acks. These lines sit after the enrichment window
-		// [start, end), so they do not perturb any indices (and the
-		// budget-pressure splice is gated off for noHistory anyway).
-		if (params.taskType === "heartbeat") {
-			const advisoryNotifLines = renderNotifications({
-				...loadNotificationInputs({
-					db,
-					siteId,
-					includeResolvedAdvisories: true,
-					nowMs,
-				}),
-				nowMs,
-			});
-			for (const line of advisoryNotifLines) {
-				varyingTailLines.push("");
-				varyingTailLines.push(line);
-			}
-		}
-
-		// Append connector instructions then systemPromptAddition for the
-		// noHistory path, preserving the same order as the primary tail.
-		if (params.platformInstructions) {
-			varyingTailLines.push("");
-			varyingTailLines.push(params.platformInstructions);
-		}
-		if (params.systemPromptAddition) {
-			varyingTailLines.push("");
-			varyingTailLines.push(params.systemPromptAddition);
-		}
-
-		if (varyingTailLines.length > 0) {
-			enrichmentMessageIndex = assembled.length;
-			// `<volatile-context half="varying">` envelope: wrap the
-			// internal lines, keep trailing operator/platform instructions
-			// outside. `allVaryingLines` stays the raw (unwrapped) array so the
-			// budget-pressure splice indices remain valid.
-			tailMessage = {
-				role: "developer",
-				content: envelopeVaryingTail(varyingTailLines, {
-					platformInstructions: params.platformInstructions,
-					systemPromptAddition: params.systemPromptAddition,
-				}),
-			};
-			assembled.push(tailMessage);
-			allVaryingLines = varyingTailLines;
-		}
+		if (volatileCtx.stableContent.length > 0) systemParts.push(volatileCtx.stableContent);
+		// Stable and varying enrichment combined, for debug parity.
+		sections.push({ name: "volatile-enrichment", tokens: countEnrichmentTokens(volatileCtx) });
 	}
 	stage5_5.finish();
 	eventOwner.stage = undefined;
@@ -2473,152 +2179,24 @@ function assembleContextInner(
 	const stage7 = startContextStage(budgetSpan, "context.stage-7-budget-validation");
 	eventOwner.stage = stage7;
 
-	// Helper to apply reduced enrichment to the assembled context or developer message.
-	// Under budget pressure, re-compose the three sections with reduced (3,3) caps and budgetPressure:true.
-	// This ensures R-VC1 compliance: sections are never merged or conditionally rendered.
-	const applyReducedEnrichment = (): void => {
-		// At this point, enrichmentBaseline is guaranteed to be non-undefined (caller checks it).
-		// biome-ignore lint/style/noNonNullAssertion: Caller checked the condition above
-		const baseline = enrichmentBaseline!;
-		const nowMs = assemblyNowMs;
-
-		const inputs = loadVolatileSectionInputs({
-			db,
-			threadId,
-			userId,
-			baseline,
-			nowMs,
-			maxMemory: 3,
-			maxTasks: 3,
-		});
-
-		// Cap recency entries under budget pressure to mirror the
-		// per-subsystem-cap-3 convention applied inside renderLiveState.
-		// Even under pressure the agent needs to see fresh memory
-		// activity, so don't drop the section entirely — just trim.
-		// R-VC27: dedup against the full-body stable prefix first, then cap.
-		const recencyBP = withChildSpan("context.helper.select-relevant-memory", () =>
-			selectRelevantMemory(
-				flattenRecencyEntries(inputs.tiers),
-				inputs.pinned.entries,
-				inputs.summaries.entries,
-				3,
-			),
-		);
-		const { stableLines: bpStable, varyingLines: bpVarying } = composeVolatileSections({
-			db,
-			pinned: inputs.pinned.entries,
-			summaries: inputs.summaries.entries,
-			detailEntries: inputs.detailEntries.entries,
-			staleChildrenMap: inputs.staleChildrenMap,
-			// #69: gate stale-child bullets to the heartbeat surface.
-			includeStaleChildren: params.taskType === "heartbeat",
-			parentSummaryMap: inputs.parentSummaryMap,
-			deltaKeys: inputs.deltaKeys,
-			stableCrossThreadSummaries: inputs.stableCrossThreadSummaries,
-			varyingCrossThreadSummaries: inputs.varyingCrossThreadSummaries,
-			digest: inputs.digest,
-			taskDigestEntries: inputs.taskDigestEntries,
-			fileEntries: inputs.fileEntries,
-			advisories: inputs.advisories,
-			friction: inputs.friction,
-			satellites: inputs.satellites,
-			recencyEntries: recencyBP,
-			budgetPressure: true,
-			activeSkills: [],
-			clusterModels: [],
-			nowMs,
-		});
-		const reducedEnrichmentLines: string[] = [...bpStable, ...bpVarying];
-
-		// Find and update the developer message at the tail
-		let devIdx = -1;
-		for (let i = assembled.length - 1; i >= 0; i--) {
-			if (assembled[i].role === "developer") {
-				devIdx = i;
-				break;
-			}
-		}
-
-		if (devIdx >= 0) {
-			if (!params.noHistory && varyingEnrichmentStartIdx >= 0 && varyingEnrichmentEndIdx >= 0) {
-				// Splice the reduced VARYING enrichment into the developer
-				// tail message. The stable prefix (WK bodies + DA titles +
-				// skill index) is already folded into systemPrompt and is not
-				// edited under budget pressure — leaving it stable is acceptable.
-				// The shedding effect lives on the varying tail (Live State
-				// subsystem caps + the WK update markers), which is exactly
-				// what bpVarying re-renders.
-				const rebuiltVarying = [
-					...allVaryingLines.slice(0, varyingEnrichmentStartIdx),
-					...bpVarying,
-					...allVaryingLines.slice(varyingEnrichmentEndIdx),
-				];
-				// Re-apply the <volatile-context half="varying"> envelope
-				// to the rebuilt tail; trailing operator/platform instructions
-				// (still the last lines of rebuiltVarying) stay outside it.
-				tailMessage = {
-					role: "developer",
-					content: envelopeVaryingTail(rebuiltVarying, {
-						platformInstructions: params.platformInstructions,
-						systemPromptAddition: params.systemPromptAddition,
-					}),
-				};
-				assembled[devIdx] = tailMessage;
-			} else if (params.noHistory) {
-				// noHistory: developer tail is varying-only by construction.
-				// Replace with reduced varying lines + trailing connector
-				// instructions and systemPromptAddition (preserved verbatim
-				// from the unreduced path's tail, same order).
-				const noHistVaryingLines: string[] = [...bpVarying];
-				if (params.platformInstructions) {
-					noHistVaryingLines.push("");
-					noHistVaryingLines.push(params.platformInstructions);
-				}
-				if (params.systemPromptAddition) {
-					noHistVaryingLines.push("");
-					noHistVaryingLines.push(params.systemPromptAddition);
-				}
-				tailMessage = {
-					role: "developer",
-					content: envelopeVaryingTail(noHistVaryingLines, {
-						platformInstructions: params.platformInstructions,
-						systemPromptAddition: params.systemPromptAddition,
-					}),
-				};
-				assembled[devIdx] = tailMessage;
-			}
-		}
-
-		const reducedEnrichmentTokens = countTokens(reducedEnrichmentLines.join("\n"));
-
-		for (let i = 0; i < sections.length; i++) {
-			if (sections[i].name === "volatile-enrichment") {
-				sections[i] = { ...sections[i], tokens: reducedEnrichmentTokens };
-			}
-		}
-	};
-
-	if (
-		enrichmentBaseline !== undefined &&
-		(suffixContent !== undefined || enrichmentMessageIndex >= 0)
-	) {
-		const systemTokens = assembled
-			.filter((m) => m.role === "system")
-			.reduce((sum, m) => sum + tokensForMessage(m), 0);
-		const suffixTokens = suffixContent ? countTokens(suffixContent) : 0;
-		// The stable system prompt is not in `assembled`, so the session-frozen
-		// block (part of it) is added explicitly; it is counted exactly once here.
-		const nonHistoryTokens =
-			systemTokens + suffixTokens + toolTokens + frozenSessionTokens + wakeupTokens;
-		const headroom = contextWindow - nonHistoryTokens;
-
-		if (headroom < 2000) {
-			budgetPressure = true;
-			// Budget-pressure rebuild: re-compose three sections with reduced (3,3) caps and budgetPressure:true
-			// to comply with R-VC1 (sections shall not be merged or conditionally rendered)
-			applyReducedEnrichment();
-		}
+	const systemMessageTokens = assembled
+		.filter((m) => m.role === "system")
+		.reduce((sum, m) => sum + tokensForMessage(m), 0);
+	const suffixTokens = suffixContent ? countTokens(suffixContent) : 0;
+	// The stable system prompt is not in `assembled`, so the session-frozen
+	// block (part of it) is added explicitly; it is counted exactly once here.
+	const nonHistoryTokens =
+		systemMessageTokens + suffixTokens + toolTokens + frozenSessionTokens + wakeupTokens;
+	if (contextWindow - nonHistoryTokens < 2000) {
+		budgetPressure = true;
+		// Rebuild the tail with reduced caps (R-VC14). All three sections stay
+		// (R-VC1). The stable half is already in systemPrompt and is not edited.
+		const reduced = buildVolatileContext({ ...tailParams, budgetPressure: true });
+		const reducedTail: LLMMessage = { role: "developer", content: reduced.varyingContent };
+		assembled[assembled.indexOf(tailMessage)] = reducedTail;
+		tailMessage = reducedTail;
+		const enrichmentSection = sections.find((s) => s.name === "volatile-enrichment");
+		if (enrichmentSection) enrichmentSection.tokens = countEnrichmentTokens(reduced);
 	}
 
 	// Token count estimate via tiktoken cl100k_base encoding.
@@ -2630,8 +2208,8 @@ function assembleContextInner(
 	// schema size.
 	//
 	// The volatile varying tail is NOT added separately: it rides inside
-	// `assembled` as the trailing developer message (pushed in Stage 6 /
-	// Stage 5.5), so the reduce below already counts it. Adding
+	// `assembled` as the trailing developer message, so the reduce below
+	// already counts it. Adding
 	// `suffixContent` tokens on top double-counted the tail and fired
 	// truncation early by exactly the tail size.
 	const toolTokensForBudget = params.toolTokenEstimate ?? 0;
@@ -2697,23 +2275,16 @@ function assembleContextInner(
 		// (truncationTarget is hoisted above the gate so the condition can
 		// reference it; the clamp-to-effectiveBudget rationale lives there.)
 
-		// The volatile varying tail (trailing developer message pushed by
-		// Stage 6 / Stage 5.5) must SURVIVE truncation: it carries Live State,
+		// The volatile varying tail (trailing developer message) must SURVIVE
+		// truncation: it carries Live State,
 		// WK update markers, platform instructions, and systemPromptAddition
 		// for this turn. Detach it before tiering and re-append it after
-		// `remaining` — the same treatment system messages get. Identification
-		// is positional: both push sites append it last and nothing pushes
-		// after; `suffixContent` / `enrichmentMessageIndex` track which path
-		// produced it. Its tokens still count against the window (see
-		// volatileTailTokens below) — it is exempt from truncation, not from
-		// budget.
-		const hasVolatileTail =
-			(suffixContent !== undefined || enrichmentMessageIndex >= 0) &&
-			assembled.length > 0 &&
-			assembled[assembled.length - 1].role === "developer";
-		const volatileTail = hasVolatileTail ? assembled[assembled.length - 1] : undefined;
-		const volatileTailTokens = volatileTail ? countContentTokens(volatileTail.content) : 0;
-		const bodyMessages = hasVolatileTail ? assembled.slice(0, -1) : assembled;
+		// `remaining` — the same treatment system messages get. Its tokens still
+		// count against the window (see volatileTailTokens below) — it is exempt
+		// from truncation, not from budget.
+		const volatileTail = tailMessage;
+		const volatileTailTokens = countContentTokens(volatileTail.content);
+		const bodyMessages = assembled.filter((m) => m !== volatileTail);
 
 		const systemMessages = bodyMessages.filter((m) => m.role === "system");
 		const historyMessages = bodyMessages.filter((m) => m.role !== "system");
@@ -2866,7 +2437,7 @@ function assembleContextInner(
 				...systemMessages,
 				...truncationMarker,
 				...remaining,
-				...(volatileTail ? [volatileTail] : []),
+				volatileTail,
 			];
 
 			// Recalculate history section tokens from the KEPT messages, not the
@@ -3068,6 +2639,13 @@ function assembleContextInner(
 /** Prompt-visible note for rows beyond the Stage 1 load cap (#483). */
 function buildLoadCapNote(omitted: number, threadId: string): string {
 	return `[Context note: ${omitted} older messages in this conversation exceeded the history load cap and were not loaded. List them page by page with: query "SELECT id, role, created_at, length(content) AS chars FROM messages WHERE thread_id = '${threadId}' AND deleted = 0 ORDER BY created_at, id LIMIT 100 OFFSET 0"]`;
+}
+
+/** Tokens of the stable and varying enrichment together (no-history debug section). */
+function countEnrichmentTokens(ctx: VolatileContext): number {
+	return countTokens(
+		ctx.allVolatileLines.slice(ctx.enrichmentStartIdx, ctx.enrichmentEndIdx).join("\n"),
+	);
 }
 
 /** History-only token sum of the Stage 7 input (fixed costs = total − this). */
