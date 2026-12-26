@@ -2,7 +2,6 @@
  * Server subsystem: web server creation, message:created handler wiring,
  * and platform connector initialization.
  */
-import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type {
 	AgentLoopConfig,
@@ -17,8 +16,8 @@ import {
 	generateThreadTitle,
 	getClientSessions,
 	HandleMessageTracker,
-	injectNotificationMessage,
-	isWarmPokeNotificationPayload,
+	injectTurnNotifications,
+	isWarmPokeBatch,
 	listRunningAuxLoopThreadIds,
 	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
@@ -47,7 +46,6 @@ import {
 	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
-	findMessageById,
 	findThreadAgentIdById,
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
@@ -81,12 +79,10 @@ import {
 import { type ClusterFsResult, loopContextStorage, type UnkernelExecutor } from "@bound/sandbox";
 import type {
 	KeyringConfig,
-	Logger,
 	McpConfig,
 	RouteHealthSnapshot,
 	StatusForwardPayload,
 	SyncConfig,
-	TypedEventEmitter,
 } from "@bound/shared";
 import {
 	BOUND_NAMESPACE,
@@ -326,112 +322,6 @@ export function createRouteHealthRelay(
 		}
 		return parsed.data;
 	};
-}
-
-export interface ResolveDelegationMessageIdParams {
-	db: Database;
-	siteId: string;
-	hostName: string;
-	threadId: string;
-	claimed: DispatchEntry[];
-	logger?: Logger;
-	/** When given, each injected notification row is broadcast to live WS clients. */
-	eventBus?: TypedEventEmitter;
-}
-
-export interface ResolveDelegationMessageIdResult {
-	/**
-	 * A real `messages.id` representing the claimed batch — the last injected
-	 * notification's id, or a non-notification claim's id (which already equals
-	 * its `messages.id`), or empty string when there are no claims.
-	 *
-	 * Preference order (highest wins):
-	 * 1. A non-notification claim (user / tool_result — dispatch entry id
-	 *    already equals the messages.id).
-	 * 2. The id of the last notification this call injected into messages.
-	 * 3. Empty string (no claims).
-	 */
-	delegationMessageId: string;
-	/**
-	 * IDs of the batch's notification messages, in claim order. A re-claim
-	 * after a yield returns the rows the first claim persisted (#737).
-	 */
-	insertedMessageIds: string[];
-}
-
-/**
- * Inject any claimed notification entries into the `messages` table (as
- * `role: "developer"` rows so they survive Stage 2.5 of context assembly and
- * reach the agent), and return a real `messages.id` for the claimed batch.
- *
- * This is the notification-injection step of the local turn. Its load-bearing
- * job is the side effect: a notification claim's dispatch message id is a
- * synthetic UUID (from `enqueueNotification`), so the real developer-role
- * message must be written here before assembly so the agent sees it. The
- * returned id maps the batch to a real row (see the result type).
- */
-export function resolveDelegationMessageId(
-	params: ResolveDelegationMessageIdParams,
-): ResolveDelegationMessageIdResult {
-	const { db, siteId, hostName, threadId, claimed, logger, eventBus } = params;
-	const insertedMessageIds: string[] = [];
-	let firstRealMessageId: string | undefined;
-
-	for (const entry of claimed) {
-		if (entry.event_type === "notification" && entry.event_payload) {
-			try {
-				// Invariant #19: injected system-generated context uses role='developer'.
-				const messageId = injectNotificationMessage(
-					db,
-					siteId,
-					hostName,
-					threadId,
-					entry,
-					eventBus,
-				);
-				if (messageId) insertedMessageIds.push(messageId);
-			} catch (err) {
-				logger?.error("[notify] Failed to inject notification message", {
-					messageId: entry.message_id,
-					threadId,
-					error: formatError(err),
-				});
-			}
-		} else if (firstRealMessageId === undefined) {
-			// enqueueMessage / enqueueToolResult store the real messages.id
-			// in the dispatch payload's message_id, so it's safe to forward verbatim.
-			firstRealMessageId = entry.message_id;
-		}
-	}
-
-	const delegationMessageId =
-		firstRealMessageId ??
-		(insertedMessageIds.length > 0 ? insertedMessageIds[insertedMessageIds.length - 1] : "");
-
-	return { delegationMessageId, insertedMessageIds };
-}
-
-/**
- * Opens a local turn's boundary and injects its claimed notifications.
- * `turnStartAt` is captured BEFORE the injection (#610): the post-turn
- * `runIntrospectResponseStamp` looks for `introspect_id` on developer rows
- * created at or after `turnStartAt`, so a boundary taken after injection
- * misses every synchronous `notify` request and its caller times out. A
- * re-claimed notification keeps the row an earlier, yielded run wrote (#737),
- * so the boundary moves back to the oldest such row.
- */
-export function injectTurnNotifications(
-	params: ResolveDelegationMessageIdParams,
-): ResolveDelegationMessageIdResult & { turnStartAt: string } {
-	let turnStartAt = new Date().toISOString();
-	const result = resolveDelegationMessageId(params);
-	for (const id of result.insertedMessageIds) {
-		const row = findMessageById(params.db, id);
-		// created_at can run ahead of the clock; modified_at is then the write time (#917).
-		for (const at of [row?.created_at, row?.modified_at])
-			if (at && at < turnStartAt) turnStartAt = at;
-	}
-	return { turnStartAt, ...result };
 }
 
 export interface ServerResult {
@@ -954,6 +844,16 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}
 
 					try {
+						// A notification can be claimed with the errand; the ack would drop it (#957).
+						claimed = injectTurnNotifications({
+							db: appContext.db,
+							siteId: appContext.siteId,
+							hostName: appContext.hostName,
+							threadId: thread_id,
+							claimed,
+							logger: appContext.logger,
+							eventBus: appContext.eventBus,
+						}).acknowledgeable;
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
 							finishParent(
@@ -1182,12 +1082,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					// require EVERY claimed entry to be a warm poke: if a real user
 					// message or tool result was co-claimed, the turn must run normally
 					// with full tools.
-					const isCacheWarmPoke =
-						claimed.length > 0 &&
-						claimed.every(
-							(c) =>
-								c.event_type === "notification" && isWarmPokeNotificationPayload(c.event_payload),
-						);
+					const isCacheWarmPoke = isWarmPokeBatch(claimed);
+					let acknowledgeable = claimed;
 
 					try {
 						// Inject notification context as developer-role messages so the
@@ -1195,7 +1091,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// etc.). The rows must exist before local assembly.
 						// The turn boundary is captured inside, before injection, so the
 						// introspect stamp after the loop sees the injected rows (#610).
-						const { turnStartAt } = injectTurnNotifications({
+						const injected = injectTurnNotifications({
 							db: appContext.db,
 							siteId: appContext.siteId,
 							hostName: appContext.hostName,
@@ -1204,6 +1100,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							logger: appContext.logger,
 							eventBus: appContext.eventBus,
 						});
+						const { turnStartAt } = injected;
+						acknowledgeable = injected.acknowledgeable;
 
 						const taskBinding = findLatestTaskSettingsForThread(appContext.db, thread_id);
 						// Use the same task > thread > default precedence as scheduler
@@ -1391,7 +1289,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 						// Acknowledge the batch we just processed
 						if (abortSignal.aborted) return {};
-						acknowledgeBatch(appContext.db, claimed);
+						acknowledgeBatch(appContext.db, acknowledgeable);
 						handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
 						return { claimedIds };
 					} catch (error) {
@@ -1401,7 +1299,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						emitThreadIdle();
 						if (!abortSignal.aborted) {
 							try {
-								acknowledgeBatch(appContext.db, claimed);
+								acknowledgeBatch(appContext.db, acknowledgeable);
 							} catch (ackError) {
 								appContext.logger.error("Failed to acknowledge message batch", {
 									error: ackError instanceof Error ? ackError.message : String(ackError),

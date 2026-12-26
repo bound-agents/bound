@@ -40,7 +40,7 @@ export {
 export { isBuiltinSkillId } from "./builtin-skill-ids";
 export { predictCacheState } from "./cache-prediction";
 export {
-	isWarmPokeNotificationPayload,
+	isWarmPokeBatch,
 	selectWarmPokeTargets,
 	WARM_POKE_MARKER,
 	WARM_POKE_MAX_OUTPUT_TOKENS,
@@ -136,7 +136,11 @@ export {
 } from "./memory-curation";
 export { loadModelBackendsConfig } from "./model-backends-config";
 export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
-export { formatNotification, injectNotificationMessage } from "./notification-injection";
+export {
+	formatNotification,
+	injectTurnNotifications,
+	resolveDelegationMessageId,
+} from "./notification-injection";
 export { createModelCommandSpec } from "./platform-command-handlers";
 export {
 	cancelRateLimitParkTasks,

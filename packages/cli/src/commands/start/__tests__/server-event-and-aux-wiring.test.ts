@@ -41,6 +41,7 @@ import {
 	applySchema,
 	createDatabase,
 	enqueueMessage,
+	enqueueNotification,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
 	hasPending,
@@ -706,6 +707,47 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 			.query("SELECT id FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?")
 			.get(`tool-result:${parentThreadId}:${callId}`) as { id: string } | null;
 		expect(reDrive).not.toBeNull();
+	});
+
+	it("writes a notification claimed with the errand into the aux thread before its loop runs (#957)", async () => {
+		const parentThreadId = randomUUID();
+		const auxThreadId = randomUUID();
+		const agentId = randomUUID();
+		const callId = `call_${randomUUID().slice(0, 8)}`;
+		seedThread(db, siteId, parentThreadId, "web", "operator");
+		seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+		seedAgent(db, siteId, agentId);
+		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
+		const payload = { type: "proactive", content: "steer left" };
+		enqueueNotification(db, auxThreadId, payload);
+
+		const developerRows = () =>
+			(
+				db
+					.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'developer'")
+					.all(auxThreadId) as Array<{ content: string }>
+			).map((row) => row.content);
+		const seen: string[][] = [];
+		const agentLoopFactory = {
+			createAuxLoopRunner: () => async () => {
+				seen.push(developerRows());
+				return { summary: "done", error: undefined };
+			},
+		};
+		result = await initServer(
+			makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
+		);
+		for (
+			let i = 0;
+			i < 100 && (seen.length === 0 || result.threadExecutor.isActive(auxThreadId));
+			i++
+		) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+
+		expect(seen).toEqual([[formatNotification(payload)]]);
+		expect(developerRows()).toEqual([formatNotification(payload)]);
+		expect(hasPending(db, auxThreadId)).toBe(false);
 	});
 
 	it("marks the parent placeholder as an error when the aux runner returns an error", async () => {

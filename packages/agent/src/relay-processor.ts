@@ -123,6 +123,7 @@ import {
 import { MainAgentLoop } from "./agent-loop.js";
 import { clampMaxOutputTokens, createFileRefResolver } from "./agent-loop-utils.js";
 import { stripCacheMarkersIfUnsupported } from "./cache-marker.js";
+import { isWarmPokeBatch, WARM_POKE_MAX_OUTPUT_TOKENS } from "./cache-warm-poke.js";
 import { reconcileDarkConnectorHandles } from "./connector-handle-reconciler.js";
 import { resolveSegments } from "./delegation-segments.js";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry.js";
@@ -132,6 +133,7 @@ import {
 	InferenceRequestPartAssembler,
 } from "./inference-request-parts.js";
 import { coerceArgsFromSchema } from "./mcp-arg-coercion.js";
+import { injectTurnNotifications } from "./notification-injection.js";
 import { RELAY_CLIENT_INDETERMINATE_ERROR } from "./relay-client-reconcile.js";
 import {
 	resolveTopologyRole,
@@ -140,6 +142,7 @@ import {
 	serializeRelayTraceCarrier,
 	shouldRouteRelayDurable,
 } from "./relay-router.js";
+import { runIntrospectResponseStamp } from "./tools/notify.js";
 import { resolveTurnCost } from "./turn-pricing.js";
 
 /**
@@ -3857,25 +3860,56 @@ export class RelayProcessor {
 				async (shouldYield, abortSignal) => {
 					const claimed = claimPending(this.db, req.threadId, this.siteId);
 					if (claimed.length === 0) return {};
-					const claimedIds = claimed.map((e) => e.message_id);
+					let acknowledgeable = claimed;
 					try {
-						const result = await this.runLocalLoop(req, localCtx, shouldYield, abortSignal);
+						// The claim takes the thread's notifications too, and their text exists
+						// only in the claimed rows, so write it before the loop runs (#957).
+						const injected = injectTurnNotifications({
+							db: this.db,
+							siteId: this.siteId,
+							hostName: localCtx.hostName,
+							threadId: req.threadId,
+							claimed,
+							logger: this.logger,
+							eventBus: this.eventBus,
+						});
+						acknowledgeable = injected.acknowledgeable;
+						const result = await this.runLocalLoop(
+							req,
+							localCtx,
+							shouldYield,
+							abortSignal,
+							isWarmPokeBatch(claimed),
+						);
 						if (abortSignal.aborted) return {};
 						if (result.yielded) return { yielded: true };
-						acknowledgeBatch(this.db, claimed);
+						await runIntrospectResponseStamp({
+							db: this.db,
+							siteId: this.siteId,
+							threadId: req.threadId,
+							turnStartAt: injected.turnStartAt,
+						});
+						if (abortSignal.aborted) return {};
+						acknowledgeBatch(this.db, acknowledgeable);
 						return result;
 					} catch (error) {
-						if (!abortSignal.aborted) {
-							try {
-								acknowledgeBatch(this.db, claimed);
-							} catch (ackError) {
-								this.logger.warn("Failed to acknowledge batch after error", {
-									claimedIds: claimedIds.length,
-									error: ackError instanceof Error ? ackError.message : String(ackError),
-								});
-							}
+						if (abortSignal.aborted) throw error;
+						try {
+							acknowledgeBatch(this.db, acknowledgeable);
+						} catch (ackError) {
+							this.logger.warn("Failed to acknowledge batch after error", {
+								claimedIds: claimed.length,
+								error: ackError instanceof Error ? ackError.message : String(ackError),
+							});
+							throw error;
 						}
-						throw error;
+						// Rethrowing would reset a notification that could not be written and
+						// re-run the failed loop at once, without end while the write fails.
+						this.logger.error("Local intake loop failed", {
+							threadId: req.threadId,
+							error: error instanceof Error ? error.message : String(error),
+						});
+						return {};
 					}
 				},
 				async () => {},
@@ -3911,6 +3945,7 @@ export class RelayProcessor {
 		localCtx: AppContext,
 		shouldYield?: () => boolean,
 		abortSignal?: AbortSignal,
+		isCacheWarmPoke = false,
 	): Promise<Record<string, unknown>> {
 		const entryId = req.messageId;
 		// Resolve thread's preferred model from the authoritative threads.model_hint column.
@@ -3975,6 +4010,8 @@ export class RelayProcessor {
 			abortSignal: watchdog.signal,
 			onActivity: resetInactivity,
 			onStreamChunk: resetInactivity,
+			noTools: isCacheWarmPoke,
+			maxOutputTokens: isCacheWarmPoke ? WARM_POKE_MAX_OUTPUT_TOKENS : undefined,
 		};
 
 		if (req.platform) {

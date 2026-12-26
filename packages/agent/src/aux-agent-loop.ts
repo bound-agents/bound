@@ -34,7 +34,7 @@ import {
 	realTimeClock,
 } from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
-import { injectNotificationMessage } from "./notification-injection";
+import { resolveDelegationMessageId } from "./notification-injection";
 import { resolveTopologyRole } from "./relay-router";
 import { routeClientToolCall } from "./satellite-routing";
 import { sharedStableSubsectionCache } from "./stable-prefix";
@@ -118,8 +118,8 @@ export class AuxAgentLoop extends BoundAgentLoop {
 	}
 
 	/**
-	 * Inject this thread's pending notifications as `developer` rows and ack
-	 * them. Claims notification entries ONLY: tool_result re-wakes belong to the
+	 * Inject this thread's pending notifications as `developer` rows and ack those
+	 * written. Claims notification entries ONLY: tool_result re-wakes belong to the
 	 * inline client-tool resolver and must never be consumed here. Returns the
 	 * number delivered.
 	 */
@@ -127,30 +127,17 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		const threadId = this.config.threadId;
 		const claimed = claimPendingNotifications(this.ctx.db, threadId, this.ctx.siteId);
 		if (claimed.length === 0) return 0;
-		let delivered = 0;
-		for (const entry of claimed) {
-			try {
-				if (
-					injectNotificationMessage(
-						this.ctx.db,
-						this.ctx.siteId,
-						this.ctx.hostName,
-						threadId,
-						entry,
-						this.ctx.eventBus,
-					)
-				) {
-					delivered++;
-				}
-			} catch (error) {
-				this.ctx.logger.error("[aux-agent-loop] Failed to inject notification", {
-					threadId,
-					messageId: entry.message_id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-		acknowledgeBatch(this.ctx.db, claimed);
+		const { insertedMessageIds, acknowledgeable } = resolveDelegationMessageId({
+			db: this.ctx.db,
+			siteId: this.ctx.siteId,
+			hostName: this.ctx.hostName,
+			threadId,
+			claimed,
+			logger: this.ctx.logger,
+			eventBus: this.ctx.eventBus,
+		});
+		acknowledgeBatch(this.ctx.db, acknowledgeable);
+		const delivered = insertedMessageIds.length;
 		this.ctx.logger.info("[aux-agent-loop] Delivered notifications between turns", {
 			threadId,
 			count: delivered,

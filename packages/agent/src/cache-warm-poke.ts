@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { DispatchEntry } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import { z } from "zod";
 import { predictCacheState } from "./cache-prediction";
@@ -60,6 +61,20 @@ export function isWarmPokeNotificationPayload(eventPayload: string | null | unde
 		return false;
 	}
 	return warmPokePayloadSchema.safeParse(raw).success;
+}
+
+/**
+ * True when a claimed batch holds nothing but warm pokes, so its turn runs
+ * tool-less with clamped output. A co-claimed message, tool result or other
+ * notification makes it an ordinary turn.
+ */
+export function isWarmPokeBatch(claimed: DispatchEntry[]): boolean {
+	return (
+		claimed.length > 0 &&
+		claimed.every(
+			(c) => c.event_type === "notification" && isWarmPokeNotificationPayload(c.event_payload),
+		)
+	);
 }
 
 export interface WarmPokeSelectionOptions {

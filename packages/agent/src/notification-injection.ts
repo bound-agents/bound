@@ -8,7 +8,7 @@ import {
 	insertMessageRow,
 	writeMessageMetadata,
 } from "@bound/core";
-import type { EventMap, TypedEventEmitter } from "@bound/shared";
+import { type EventMap, formatError, type Logger, type TypedEventEmitter } from "@bound/shared";
 import {
 	buildIntrospectNotificationPrefix,
 	buildThreadNotePrefix,
@@ -168,4 +168,119 @@ export function injectNotificationMessage(
 		}
 	}
 	return messageId;
+}
+
+export interface ResolveDelegationMessageIdParams {
+	db: Database;
+	siteId: string;
+	hostName: string;
+	threadId: string;
+	claimed: DispatchEntry[];
+	logger?: Logger;
+	/** When given, each injected notification row is broadcast to live WS clients. */
+	eventBus?: TypedEventEmitter;
+}
+
+export interface ResolveDelegationMessageIdResult {
+	/**
+	 * A real `messages.id` representing the claimed batch — the last injected
+	 * notification's id, or a non-notification claim's id (which already equals
+	 * its `messages.id`), or empty string when there are no claims.
+	 *
+	 * Preference order (highest wins):
+	 * 1. A non-notification claim (user / tool_result — dispatch entry id
+	 *    already equals the messages.id).
+	 * 2. The id of the last notification this call injected into messages.
+	 * 3. Empty string (no claims).
+	 */
+	delegationMessageId: string;
+	/**
+	 * IDs of the batch's notification messages, in claim order. A re-claim
+	 * after a yield returns the rows the first claim persisted (#737).
+	 */
+	insertedMessageIds: string[];
+	/**
+	 * The claims to acknowledge once the turn ends. A notification whose row
+	 * could not be written is left out (#957): its claim stays `processing`, so
+	 * the thread's next reset or a restart delivers it, and it cannot spin the
+	 * drain loop. An unreadable payload can never be delivered, so it is kept in.
+	 */
+	acknowledgeable: DispatchEntry[];
+}
+
+/**
+ * Inject any claimed notification entries into the `messages` table (as
+ * `role: "developer"` rows so they survive Stage 2.5 of context assembly and
+ * reach the agent), and return a real `messages.id` for the claimed batch.
+ *
+ * Every caller that claims executor rows must do this before it acknowledges
+ * them (#957): a notification's text exists only in its dispatch payload, and
+ * its dispatch message id names no `messages` row.
+ */
+export function resolveDelegationMessageId(
+	params: ResolveDelegationMessageIdParams,
+): ResolveDelegationMessageIdResult {
+	const { db, siteId, hostName, threadId, claimed, logger, eventBus } = params;
+	const insertedMessageIds: string[] = [];
+	const acknowledgeable: DispatchEntry[] = [];
+	let firstRealMessageId: string | undefined;
+
+	for (const entry of claimed) {
+		let written = true;
+		if (entry.event_type === "notification" && entry.event_payload) {
+			try {
+				// Invariant #19: injected system-generated context uses role='developer'.
+				const messageId = injectNotificationMessage(
+					db,
+					siteId,
+					hostName,
+					threadId,
+					entry,
+					eventBus,
+				);
+				if (messageId) insertedMessageIds.push(messageId);
+			} catch (err) {
+				written = err instanceof SyntaxError;
+				logger?.error("[notify] Failed to inject notification message", {
+					messageId: entry.message_id,
+					threadId,
+					error: formatError(err),
+				});
+			}
+		} else if (firstRealMessageId === undefined) {
+			// enqueueMessage / enqueueToolResult store the real messages.id
+			// in the dispatch payload's message_id, so it's safe to forward verbatim.
+			firstRealMessageId = entry.message_id;
+		}
+		if (written) acknowledgeable.push(entry);
+	}
+
+	const delegationMessageId =
+		firstRealMessageId ??
+		(insertedMessageIds.length > 0 ? insertedMessageIds[insertedMessageIds.length - 1] : "");
+
+	return { delegationMessageId, insertedMessageIds, acknowledgeable };
+}
+
+/**
+ * Opens a local turn's boundary and injects its claimed notifications.
+ * `turnStartAt` is captured BEFORE the injection (#610): the post-turn
+ * `runIntrospectResponseStamp` looks for `introspect_id` on developer rows
+ * created at or after `turnStartAt`, so a boundary taken after injection
+ * misses every synchronous `notify` request and its caller times out. A
+ * re-claimed notification keeps the row an earlier, yielded run wrote (#737),
+ * so the boundary moves back to the oldest such row.
+ */
+export function injectTurnNotifications(
+	params: ResolveDelegationMessageIdParams,
+): ResolveDelegationMessageIdResult & { turnStartAt: string } {
+	let turnStartAt = new Date().toISOString();
+	const result = resolveDelegationMessageId(params);
+	for (const id of result.insertedMessageIds) {
+		const row = findMessageById(params.db, id);
+		// created_at can run ahead of the clock; modified_at is then the write time (#917).
+		for (const at of [row?.created_at, row?.modified_at])
+			if (at && at < turnStartAt) turnStartAt = at;
+	}
+	return { turnStartAt, ...result };
 }

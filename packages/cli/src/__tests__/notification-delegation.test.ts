@@ -24,7 +24,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatNotification, runIntrospectResponseStamp } from "@bound/agent";
+import {
+	formatNotification,
+	injectTurnNotifications,
+	resolveDelegationMessageId,
+	runIntrospectResponseStamp,
+} from "@bound/agent";
 import {
 	acknowledgeBatch,
 	applySchema,
@@ -37,7 +42,6 @@ import {
 	resetProcessingDurableDispatchForThread,
 } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { injectTurnNotifications, resolveDelegationMessageId } from "../commands/start/server";
 
 describe("Notification delegation message_id invariant", () => {
 	let tmpDir: string;

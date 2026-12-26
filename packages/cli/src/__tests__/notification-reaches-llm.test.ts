@@ -14,9 +14,8 @@
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { assembleContext } from "@bound/agent";
+import { assembleContext, resolveDelegationMessageId } from "@bound/agent";
 import { applySchema, claimPending, createDatabase, enqueueNotification } from "@bound/core";
-import { resolveDelegationMessageId } from "../commands/start/server";
 
 describe("Notification → LLM round-trip (Invariant #19)", () => {
 	let db: Database;
