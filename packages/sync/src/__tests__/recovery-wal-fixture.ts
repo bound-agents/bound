@@ -13,7 +13,13 @@ export function recoveryWalFixture() {
 		open(name: string) {
 			const db = timed(`create ${name} database`, () => new Database(join(dir, `${name}.sqlite`)));
 			try {
-				db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
+				// Production's setting (createDatabase). Where SQLite defaults to FULL, as Bun's
+				// bundled build does, each of a fresh schema's hundreds of commits flushes the
+				// disk and can block a slow runner for seconds (#906). No test here depends on
+				// surviving power loss; WAL contents, snapshots and locks are the same.
+				db.exec(
+					"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0",
+				);
 				if (!initialized.has(name)) {
 					timed(`apply ${name} schema`, () => {
 						applySchema(db);
