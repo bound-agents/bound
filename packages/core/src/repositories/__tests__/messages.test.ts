@@ -31,6 +31,7 @@ import {
 	listRecentLiveMessageContentByThread,
 	listSummaryDeltaByThread,
 	listUnresolvedBackgroundToolPlaceholders,
+	listUserMessageEnvelopeInputs,
 } from "../messages";
 
 const SITE = "site-A";
@@ -511,6 +512,27 @@ describe("messages repository finders", () => {
 			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, "2026-01-01T00:00:02.000Z");
 			// >= includes "at"
 			expect(rows.map((r) => r.id)).toEqual(["at", "after"]);
+		});
+	});
+
+	describe("metadata for the user-message envelope", () => {
+		it("reaches the projections and envelope reader for user rows only", () => {
+			const metadata = JSON.stringify({ user_name: "Alice" });
+			const since = "2025-01-01T00:00:00.000Z";
+			seed(db, { id: "stamped", metadata });
+			seed(db, { id: "plain" });
+			seed(db, { id: "reply", role: "assistant", metadata });
+			for (const rows of [
+				listLiveMessageDeltaByThreadSince(db, THREAD, since),
+				listLiveMessageProjectionByThreadSince(db, THREAD, since),
+				listLiveMessageProjectionByThreadNewestFirst(db, THREAD, 10).reverse(),
+			]) {
+				expect(rows.map((row) => row.metadata)).toEqual([metadata, null, null]);
+			}
+			expect(listUserMessageEnvelopeInputs(db, ["stamped", "plain", "reply", "absent"])).toEqual([
+				{ id: "stamped", created_at: "2026-01-01T00:00:00.000Z", metadata },
+			]);
+			expect(listUserMessageEnvelopeInputs(db, [])).toEqual([]);
 		});
 	});
 

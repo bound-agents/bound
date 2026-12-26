@@ -29,7 +29,7 @@ import { resolveSegments, segmentAssembledMessages } from "../delegation-segment
 // ---------- DB harness ----------
 
 const CREATE_MESSAGES =
-	"CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, model_id TEXT, tool_name TEXT, created_at TEXT NOT NULL, modified_at TEXT, host_origin TEXT NOT NULL, deleted INTEGER DEFAULT 0)";
+	"CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, model_id TEXT, tool_name TEXT, created_at TEXT NOT NULL, modified_at TEXT, host_origin TEXT NOT NULL, deleted INTEGER DEFAULT 0, metadata TEXT)";
 
 interface RowSeed {
 	role: "user" | "assistant";
@@ -39,7 +39,8 @@ interface RowSeed {
 /**
  * Builds a fresh in-memory DB seeded with `seeds` as a thread of monotonic
  * created_at rows, and returns the ASC `Message[]` projection the producer
- * would see (mirroring the Stage-1 finder's column set — no `metadata`).
+ * would see. These rows carry no `metadata`; delegation-sender-metadata.test.ts
+ * covers rows that do.
  */
 function seedThread(threadId: string, seeds: RowSeed[]): { db: Database; rows: Message[] } {
 	const db = new Database(":memory:");
@@ -64,8 +65,7 @@ function seedThread(threadId: string, seeds: RowSeed[]): { db: Database; rows: M
 			"hostA",
 		);
 	});
-	// Read back through the exact Stage-1 projection the production finder uses
-	// (no metadata column), then reverse to ASC — identical to loadRowsAsc.
+	// Read newest-first like the Stage-1 projection, then reverse to ASC.
 	const rows = db
 		.query(
 			"SELECT id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin FROM messages WHERE thread_id = ? AND deleted = 0 ORDER BY created_at DESC, rowid DESC LIMIT ?",

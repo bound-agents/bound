@@ -79,6 +79,24 @@ export function getLatestChangeLogHlcForRows(
 	return out;
 }
 
+/** The columns a user row's `<user-message>` envelope renders from, for rows that carry metadata. */
+export function listUserMessageEnvelopeInputs(
+	db: Database,
+	rowIds: readonly string[],
+): Array<{ id: string; created_at: string; metadata: string | null }> {
+	return chunkKeys([...rowIds]).flatMap((chunk) =>
+		getAll(
+			db,
+			queryBuilder
+				.selectFrom("messages")
+				.select(["id", "created_at", "metadata"])
+				.where("id", "in", chunk)
+				.where("role", "=", "user")
+				.where("metadata", "is not", null),
+		),
+	);
+}
+
 export function listMessagesByThread(db: Database, threadId: string): Message[] {
 	return getAll(
 		db,
@@ -375,9 +393,11 @@ function liveMainSenderUserMessages(threadId: string) {
 }
 
 /**
- * Columns the delta/projection readers select. They omit `exit_code` and
- * `metadata` (and the projections omit `deleted`) yet are typed `Message[]`, so
- * those three readers keep a `$castTo<Message>()`.
+ * Columns the delta/projection readers select. They omit `exit_code` (and the
+ * projections omit `deleted`) yet are typed `Message[]`, so those readers keep a
+ * `$castTo<Message>()`. `metadata` is read for user rows only: it feeds the
+ * `<user-message>` envelope, and other roles' bags (MCP app bindings, call
+ * lists) can be large and are never rendered.
  */
 const MESSAGE_PROJECTION_COLUMNS = [
 	"id",
@@ -389,6 +409,7 @@ const MESSAGE_PROJECTION_COLUMNS = [
 	"created_at",
 	"modified_at",
 	"host_origin",
+	sql<string | null>`CASE WHEN role = 'user' THEN metadata END`.as("metadata"),
 ] as const;
 
 export function listLiveMessageDeltaByThreadSince(

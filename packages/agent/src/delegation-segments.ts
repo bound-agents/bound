@@ -14,7 +14,10 @@
  *     annotation the producer used for the range, and trusting `inline` bytes.
  *
  * INVARIANT (tested): `resolveSegments(segmentAssembledMessages(p), db, nowMs)`
- * deep-equals `p.producerMessages` byte-for-byte.
+ * deep-equals `p.producerMessages` byte-for-byte when `p.senderMetadata` is set.
+ * Otherwise it equals the same messages with sender metadata left out of every
+ * row-backed `<user-message>` envelope, whichever release resolves it. Text that
+ * quotes an envelope (folded history) ships inline as assembled.
  *
  * The consumer deliberately does NOT depend on `assembleContext` /
  * AssemblyAuthority — it knows only segments, the projection finder, and the
@@ -27,15 +30,23 @@
 import type { Database } from "bun:sqlite";
 import {
 	exceedsLiveMessageProjectionLimit,
+	findHostNameAndVersionById,
 	getLatestChangeLogHlcForRows,
 	listLiveMessageProjectionPrefix,
 	listLiveMessageProjectionRange,
+	listUserMessageEnvelopeInputs,
 } from "@bound/core";
 import type { LLMMessage } from "@bound/llm";
-import { type ContextSegment, HLC_ZERO, type Message } from "@bound/shared";
+import {
+	type ContextSegment,
+	compareSemver,
+	HLC_ZERO,
+	type Message,
+	SENDER_METADATA_MIN_VERSION,
+} from "@bound/shared";
 import { getConfirmedSyncWatermark } from "@bound/sync";
-import { annotateMessages } from "./annotation/annotate";
-import { getMessageSourceId } from "./source-locator";
+import { annotateMessages, omitSenderMetadata } from "./annotation/annotate";
+import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
 
 // Part of the legacy receiver's range semantics: it takes its newest 100,000
@@ -64,6 +75,12 @@ export interface SegmentAssembledMessagesParams {
 	 */
 	nowMs: number;
 	/**
+	 * True only when every candidate host renders sender metadata
+	 * ({@link candidatesRenderSenderMetadata}). When false or absent, row-backed
+	 * user envelopes are shipped without it, in the range and inline alike.
+	 */
+	senderMetadata?: boolean;
+	/**
 	 * The caller's confirmed-synced gate. A row that is NOT confirmed-synced ends
 	 * the range run even if its annotated bytes match — the consumer might not
 	 * have that row yet (R-UD6). Returns true for rows safe to point at.
@@ -83,12 +100,68 @@ export function getCandidateConfirmedWatermark(
 		: HLC_ZERO;
 }
 
+/**
+ * Whether every candidate advertises a release that honours `sender_metadata`
+ * on a range. A missing, dev or unparseable version counts as too old.
+ */
+export function candidatesRenderSenderMetadata(
+	db: Database,
+	candidates: readonly { site_id: string }[],
+): boolean {
+	return (
+		candidates.length > 0 &&
+		candidates.every(({ site_id }) => {
+			const version = findHostNameAndVersionById(db, site_id)?.version;
+			const order = version ? compareSemver(version, SENDER_METADATA_MIN_VERSION) : null;
+			return order !== null && order >= 0;
+		})
+	);
+}
+
+/**
+ * The assembled messages as they go on the wire. Without `senderMetadata`, every
+ * user message with a source row loses its sender attributes, not only those in
+ * the range: otherwise a row's bytes would change when it moves from the inline
+ * tail into the range. Folded history has no single source row and never enters
+ * a range, so its quoted envelopes stay as assembled.
+ */
+function wireMessages({
+	db,
+	producerMessages,
+	nowMs,
+	senderMetadata,
+}: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">): LLMMessage[] {
+	if (senderMetadata) return producerMessages;
+	const ids = producerMessages.flatMap((message) => {
+		const id = message.role === "user" ? getMessageSourceId(message) : undefined;
+		return id === undefined ? [] : [id];
+	});
+	const rows = new Map(listUserMessageEnvelopeInputs(db, ids).map((row) => [row.id, row]));
+	if (rows.size === 0) return producerMessages;
+	return producerMessages.map((message) => {
+		const id = getMessageSourceId(message);
+		const row = id === undefined ? undefined : rows.get(id);
+		if (!row) return message;
+		const bare = omitSenderMetadata(message, row, nowMs);
+		if (bare !== message) recordMessageSourceId(bare, id);
+		return bare;
+	});
+}
+
+/** Annotate range rows the way both ends of an (un)flagged range must. */
+function annotateRange(rows: Message[], nowMs: number, senderMetadata: boolean): LLMMessage[] {
+	return annotateMessages({
+		messages: senderMetadata ? rows : rows.map((row) => ({ ...row, metadata: null })),
+		nowMs,
+	});
+}
+
 /** Production gate: look up HLCs only for the bounded range candidates. */
 export function segmentConfirmedMessages(
 	params: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
 	minConfirmedWatermark: string,
 ): ContextSegment[] {
-	if (minConfirmedWatermark === HLC_ZERO) return inlineMessages(params.producerMessages);
+	if (minConfirmedWatermark === HLC_ZERO) return inlineMessages(wireMessages(params));
 	return segmentMessages(params, (rows) => {
 		const hlcs = getLatestChangeLogHlcForRows(
 			params.db,
@@ -111,14 +184,11 @@ export function segmentAssembledMessages(params: SegmentAssembledMessagesParams)
 }
 
 function segmentMessages(
-	{
-		db,
-		threadId,
-		producerMessages,
-		nowMs,
-	}: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
+	params: Omit<SegmentAssembledMessagesParams, "isRangeCoverable">,
 	makeGate: (rows: Message[]) => (row: Message) => boolean,
 ): ContextSegment[] {
+	const { db, threadId, nowMs, senderMetadata = false } = params;
+	const producerMessages = wireMessages(params);
 	// An annotation-injected developer notice cannot open a range; it requires
 	// a preceding assistant row. Synthetic heads (no-history, folds, etc.)
 	// consequently need no DB work. Count only row-shaped messages in the bound.
@@ -149,7 +219,7 @@ function segmentMessages(
 
 	// Check only the leading reproducible bytes. Stop at a skipped role rather
 	// than accidentally applying the watermark check to the wrong backing row.
-	const annotated = annotateMessages({ messages: rows, nowMs });
+	const annotated = annotateRange(rows, nowMs, senderMetadata);
 	let matchedRows = 0;
 	let matchedMessages = 0;
 	let completeMessages = 0;
@@ -174,7 +244,7 @@ function segmentMessages(
 	// notice belongs to its following row, and tool-result ID resolution can
 	// depend on tool calls outside a shortened range. Compare again after a cut.
 	const prefix =
-		count === rows.length ? annotated : annotateMessages({ messages: rows.slice(0, count), nowMs });
+		count === rows.length ? annotated : annotateRange(rows.slice(0, count), nowMs, senderMetadata);
 	const runLen = prefix.length;
 	if (
 		runLen > completeMessages ||
@@ -183,7 +253,13 @@ function segmentMessages(
 		return inlineMessages(producerMessages);
 	}
 	return [
-		{ kind: "range", thread_id: threadId, anchor_created_at: rows[count - 1].created_at, count },
+		{
+			kind: "range",
+			thread_id: threadId,
+			anchor_created_at: rows[count - 1].created_at,
+			count,
+			...(senderMetadata && { sender_metadata: true }),
+		},
 		...inlineMessages(producerMessages.slice(runLen)),
 	];
 }
@@ -192,7 +268,8 @@ function segmentMessages(
  * CONSUMER. Rebuilds the `LLMMessage[]` the producer assembled, segment by
  * segment, using only the replicated DB + the same annotator. Throws if a range
  * points past the rows actually present (R-UD10: cannot happen by construction;
- * a missing row is a hard error, not a silent short context).
+ * a missing row is a hard error, not a silent short context). A range without
+ * `sender_metadata` renders none, even when the replicated rows carry it.
  */
 export function resolveSegments(
 	segments: ContextSegment[],
@@ -221,7 +298,7 @@ export function resolveSegments(
 				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${window.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
 			);
 		}
-		for (const m of annotateMessages({ messages: window, nowMs })) {
+		for (const m of annotateRange(window, nowMs, segment.sender_metadata === true)) {
 			out.push(m);
 		}
 	}

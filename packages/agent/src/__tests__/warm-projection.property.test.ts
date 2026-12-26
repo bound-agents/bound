@@ -25,7 +25,8 @@ function history(messages: LLMMessage[]): LLMMessage[] {
 	);
 }
 
-// This is the pre-slice receiver: no continuation-state or new wire fields.
+// This is the pre-slice receiver: no continuation-state or new wire fields, and
+// a projection that never selected `metadata`.
 function legacyResolve(segments: ContextSegment[], db: Database, nowMs: number): LLMMessage[] {
 	return segments.flatMap((segment) =>
 		segment.kind === "inline"
@@ -37,7 +38,7 @@ function legacyResolve(segments: ContextSegment[], db: Database, nowMs: number):
 						{ anchorCreatedAt: segment.anchor_created_at, count: segment.count },
 						100_000,
 						isYardClientBookkeepingRow,
-					),
+					).map((row) => ({ ...row, metadata: null })),
 					nowMs,
 				}),
 	);
@@ -53,6 +54,11 @@ const cycleSeed = fc.record({
 	alert: fc.boolean(),
 	image: fc.boolean(),
 	toolThinking: fc.boolean(),
+	metadata: fc.constantFrom(
+		null,
+		JSON.stringify({ user_name: "Alice", sender_role: "main", tz_offset: -420 }),
+		JSON.stringify({ user_name: "Bob" }),
+	),
 });
 
 test("cold history equals cached prefix plus warm delta, with byte-identical old/new delegation", () => {
@@ -91,6 +97,7 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 						content: string,
 						model: string,
 						toolName: string | null = null,
+						metadata: string | null = null,
 					) => {
 						const at = new Date(Date.parse(iso) + index * 1000).toISOString();
 						const m: Message = {
@@ -104,7 +111,7 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 							created_at: at,
 							modified_at: at,
 							deleted: 0,
-							metadata: null,
+							metadata,
 							exit_code: null,
 						};
 						rows.push(m);
@@ -124,6 +131,8 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 									])
 								: seed.text,
 							seed.model,
+							null,
+							seed.metadata,
 						);
 						if (seed.alert) make("alert", `alert ${seed.text}`, seed.model);
 						make(
@@ -195,7 +204,7 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 					});
 					const split = boundaries[1];
 					const insert = db.prepare(
-						"INSERT INTO messages (id,thread_id,role,content,model_id,tool_name,host_origin,created_at,modified_at) VALUES (?,?,?,?,?,?,?,?,?)",
+						"INSERT INTO messages (id,thread_id,role,content,model_id,tool_name,host_origin,created_at,modified_at,metadata) VALUES (?,?,?,?,?,?,?,?,?,?)",
 					);
 					const add = (m: Message) =>
 						insert.run(
@@ -208,6 +217,7 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 							m.host_origin,
 							m.created_at,
 							m.modified_at,
+							m.metadata,
 						);
 					rows.slice(0, split).forEach(add);
 					const params = {
@@ -217,6 +227,17 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 						clock: frozenClock(nowMs),
 						contextWindow: 1_000_000,
 						truncationTargetTokens: 900_000,
+					};
+					/** The same history had no row ever carried sender metadata. */
+					const coldWithoutMetadata = () => {
+						db.run("SAVEPOINT bare");
+						try {
+							db.run("UPDATE messages SET metadata = NULL");
+							return JSON.stringify(history(assembleContext(params).messages));
+						} finally {
+							db.run("ROLLBACK TO bare");
+							db.run("RELEASE bare");
+						}
 					};
 					let prefix = assembleContext(params);
 					let carried = history(prefix.messages);
@@ -250,17 +271,23 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 							warmTurns++;
 							consecutiveWarmTurns++;
 							longestWarmRun = Math.max(longestWarmRun, consecutiveWarmTurns);
-							const segments = segmentAssembledMessages({
-								db,
-								threadId: "t",
-								producerMessages: warm,
-								nowMs,
-								isRangeCoverable: () => true,
-							});
-							expect(JSON.stringify(resolveSegments(segments, db, nowMs))).toBe(
+							const segment = (senderMetadata: boolean) =>
+								segmentAssembledMessages({
+									db,
+									threadId: "t",
+									producerMessages: warm,
+									nowMs,
+									senderMetadata,
+									isRangeCoverable: () => true,
+								});
+							expect(JSON.stringify(resolveSegments(segment(true), db, nowMs))).toBe(
 								JSON.stringify(warm),
 							);
-							expect(JSON.stringify(legacyResolve(segments, db, nowMs))).toBe(JSON.stringify(warm));
+							// An old receiver is only ever sent the unflagged form.
+							const bare = coldWithoutMetadata();
+							const unflagged = segment(false);
+							expect(JSON.stringify(resolveSegments(unflagged, db, nowMs))).toBe(bare);
+							expect(JSON.stringify(legacyResolve(unflagged, db, nowMs))).toBe(bare);
 							expect(state).toEqual(cold.annotationState);
 						} else {
 							consecutiveWarmTurns = 0;

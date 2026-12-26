@@ -4,7 +4,7 @@
 
 import type { ContentBlock, LLMMessage } from "@bound/llm";
 import type { Message } from "@bound/shared";
-import { countContentTokens, countContentTokensById } from "@bound/shared";
+import { countContentTokens, countContentTokensById, MAX_AGENT_NAME_LENGTH } from "@bound/shared";
 import { formatInstant } from "./format-instant";
 
 /** Hard cap on the number of injected `Model switched` developer messages. */
@@ -13,6 +13,12 @@ export const MODEL_SWITCH_CAP = 3;
 /** Tag name for the per-user-message metadata envelope (kebab-case, matching
  * the R-VC31 volatile-context envelope convention). */
 const USER_MESSAGE_TAG = "user-message";
+
+/** Longest `from` value, in characters; matches the cap on configured agent names. */
+const MAX_SENDER_NAME_CHARS = MAX_AGENT_NAME_LENGTH;
+
+/** Widest UTC offset accepted, in minutes; matches the message intake schema. */
+const MAX_TZ_OFFSET_MINUTES = 840;
 
 /**
  * Builds the attribute string for a user message's `<user-message>` envelope
@@ -24,13 +30,56 @@ const USER_MESSAGE_TAG = "user-message";
  * Today that's the send time (`created_at` + the once-written `tz_offset`);
  * additional immutable fields slot in here as new attributes.
  */
-function formatUserMessageSentAt(m: Message, nowMsRef?: number): string | undefined {
+type EnvelopeRow = Pick<Message, "created_at" | "metadata">;
+
+function formatUserMessageSentAt(m: EnvelopeRow, nowMsRef?: number): string | undefined {
 	return m.created_at
 		? formatInstant(m.created_at, readTzOffsetMinutes(m.metadata), nowMsRef)
 		: undefined;
 }
 
-function buildUserMessageAttributes(m: Message, nowMsRef?: number): string {
+function userMessageOpenTag(m: EnvelopeRow, nowMsRef?: number): string {
+	return `<${USER_MESSAGE_TAG}${buildUserMessageAttributes(m, nowMsRef)}>`;
+}
+
+function imageCaption(sentAt: string): string {
+	return `[Image attachment sent ${sentAt}. It belongs to this historical user message, not the latest message.]`;
+}
+
+/**
+ * An annotated user message as it would read had its row carried no metadata:
+ * no `from` or `role`, and `sent` in UTC. `row` is the message's source row.
+ * Returns the same object when nothing changes, including when the content does
+ * not open with the envelope that row renders.
+ */
+export function omitSenderMetadata(
+	message: LLMMessage,
+	row: EnvelopeRow,
+	nowMs?: number,
+): LLMMessage {
+	const bareRow = { created_at: row.created_at, metadata: null };
+	const stamped = userMessageOpenTag(row, nowMs);
+	const bare = userMessageOpenTag(bareRow, nowMs);
+	const { content } = message;
+	if (stamped === bare) return message;
+	if (typeof content === "string") {
+		if (!content.startsWith(`${stamped}\n`)) return message;
+		return { ...message, content: bare + content.slice(stamped.length) };
+	}
+	if (content[0]?.type !== "text" || content[0].text !== stamped) return message;
+	const stampedCaption = imageCaption(formatUserMessageSentAt(row, nowMs) ?? "");
+	const bareCaption = imageCaption(formatUserMessageSentAt(bareRow, nowMs) ?? "");
+	return {
+		...message,
+		content: content.map((block, i) => {
+			if (block.type !== "text") return block;
+			if (i === 0) return { ...block, text: bare };
+			return block.text === stampedCaption ? { ...block, text: bareCaption } : block;
+		}),
+	};
+}
+
+function buildUserMessageAttributes(m: EnvelopeRow, nowMsRef?: number): string {
 	const attrs: string[] = [];
 	// `from` first so the envelope reads "<user-message from="Kara" sent="...">".
 	// Stamped once into metadata at insert (like tz_offset), so it stays an
@@ -64,13 +113,22 @@ function buildUserMessageAttributes(m: Message, nowMsRef?: number): string {
  * intake site stamped one at send time (`user_name`). Returns undefined when
  * absent or not a non-empty string. Like `tz_offset`, written once at insert
  * and never mutated, so the rendered attribute stays a pure function of the row.
+ * Names over {@link MAX_SENDER_NAME_CHARS} are cut: the envelope repeats on every
+ * message, and user display names have no length limit of their own.
  */
 function readUserName(metadata: string | null): string | undefined {
 	if (!metadata) return undefined;
 	try {
 		const parsed = JSON.parse(metadata) as Record<string, unknown>;
 		const v = parsed.user_name;
-		return typeof v === "string" && v.length > 0 ? v : undefined;
+		if (typeof v !== "string" || v.length === 0) return undefined;
+		if (v.length <= MAX_SENDER_NAME_CHARS) return v;
+		// Split by code point so a cut never leaves half a surrogate pair. A code
+		// point is at most two units, so this slice is enough to detect an overrun.
+		const chars = Array.from(v.slice(0, 2 * (MAX_SENDER_NAME_CHARS + 1)));
+		return chars.length > MAX_SENDER_NAME_CHARS
+			? `${chars.slice(0, MAX_SENDER_NAME_CHARS - 1).join("")}…`
+			: v;
 	} catch {
 		return undefined;
 	}
@@ -115,7 +173,8 @@ function escapeXmlAttr(s: string): string {
 /**
  * Reads the sender's UTC offset (minutes, east-of-UTC positive) from a user
  * message's metadata property bag, if the client stamped one at send time
- * (`tz_offset`). Returns undefined when absent or malformed — callers then
+ * (`tz_offset`). Returns undefined when absent, malformed, or not a whole number
+ * of minutes within {@link MAX_TZ_OFFSET_MINUTES} — callers then
  * fall back to plain UTC rendering.
  *
  * This is the single, deliberate read of `messages.metadata` from context
@@ -129,7 +188,9 @@ function readTzOffsetMinutes(metadata: string | null): number | undefined {
 	try {
 		const parsed = JSON.parse(metadata) as Record<string, unknown>;
 		const v = parsed.tz_offset;
-		return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+		return typeof v === "number" && Number.isInteger(v) && Math.abs(v) <= MAX_TZ_OFFSET_MINUTES
+			? v
+			: undefined;
 	} catch {
 		return undefined;
 	}
@@ -305,19 +366,19 @@ export function annotateMessagesWithTokens(
 		// blocks survive intact between the tags — which also gives vision
 		// messages a send time they previously lacked.
 		if (m.role === "user" && m.created_at) {
-			const attrs = buildUserMessageAttributes(m, nowMs);
+			const openTag = userMessageOpenTag(m, nowMs);
 			if (typeof annotatedContent === "string") {
-				annotatedContent = `<${USER_MESSAGE_TAG}${attrs}>\n${annotatedContent}\n</${USER_MESSAGE_TAG}>`;
+				annotatedContent = `${openTag}\n${annotatedContent}\n</${USER_MESSAGE_TAG}>`;
 			} else if (Array.isArray(annotatedContent)) {
 				const sentAt = formatUserMessageSentAt(m, nowMs);
 				annotatedContent = [
-					{ type: "text", text: `<${USER_MESSAGE_TAG}${attrs}>` },
+					{ type: "text", text: openTag },
 					...annotatedContent.flatMap((block) =>
 						block.type === "image" && sentAt
 							? [
 									{
 										type: "text" as const,
-										text: `[Image attachment sent ${sentAt}. It belongs to this historical user message, not the latest message.]`,
+										text: imageCaption(sentAt),
 									},
 									block,
 								]
@@ -348,7 +409,11 @@ export function annotateMessagesWithTokens(
 		// Identity-keyed count over the ANNOTATED content (what the wire/budget
 		// sees). Keyed by the source row's (id, modified_at) so it survives
 		// cross-thread content-cache churn and is computed once ever per message.
-		perMessageTokens.push(countContentTokensById(m.id, m.modified_at ?? "", annotatedContent));
+		// A user row that carries metadata is also annotated with it nulled, for
+		// delegation to older hosts, so the two versions need separate entries.
+		const revision = m.modified_at ?? "";
+		const variant = m.role === "user" && m.metadata ? `${revision} sender` : revision;
+		perMessageTokens.push(countContentTokensById(m.id, variant, annotatedContent));
 		sourceIds.push(m.id);
 	}
 

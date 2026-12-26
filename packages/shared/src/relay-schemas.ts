@@ -317,6 +317,13 @@ export const clientResultPayloadSchema = z.object({
 });
 
 /**
+ * First release that honours `sender_metadata` on a `range` segment. An older
+ * consumer ignores the flag and renders the range without sender metadata, so a
+ * producer sets it only when every candidate host is at least this release.
+ */
+export const SENDER_METADATA_MIN_VERSION = "0.0.346";
+
+/**
  * The single delegation wire representation (R-UD3). Mirrors the `ContextSegment`
  * type in types.ts. A delegated inference payload carries `segments` instead of
  * raw `messages`: zero or more `inline` segments plus AT MOST ONE `range` segment
@@ -331,6 +338,7 @@ export const contextSegmentSchema = z.union([
 		thread_id: z.string().min(1),
 		anchor_created_at: z.string().min(1),
 		count: z.number().int().nonnegative(),
+		sender_metadata: z.boolean().optional(),
 	}),
 ]);
 

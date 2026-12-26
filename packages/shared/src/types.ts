@@ -1268,6 +1268,11 @@ export type ContextSegment =
 			 * window so the consumer reproduces the same prefix length.
 			 */
 			count: number;
+			/**
+			 * The range's user envelopes include sender metadata (name, role,
+			 * timezone). Absent: the consumer renders them without it.
+			 */
+			sender_metadata?: boolean;
 	  };
 
 export interface ContextSection {

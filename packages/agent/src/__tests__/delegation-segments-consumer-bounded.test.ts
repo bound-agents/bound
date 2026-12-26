@@ -10,7 +10,7 @@ function createDb(): Database {
 	const db = new Database(":memory:");
 	db.run(`CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
 		content TEXT NOT NULL, model_id TEXT, tool_name TEXT, created_at TEXT NOT NULL, modified_at TEXT,
-		host_origin TEXT NOT NULL, deleted INTEGER DEFAULT 0) STRICT`);
+		host_origin TEXT NOT NULL, deleted INTEGER DEFAULT 0, metadata TEXT) STRICT`);
 	db.run(
 		"CREATE INDEX idx_messages_live_thread_created ON messages(thread_id, created_at) WHERE deleted = 0",
 	);

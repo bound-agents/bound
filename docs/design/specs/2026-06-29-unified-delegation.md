@@ -119,6 +119,8 @@ A client tool referenced by a loop running on a non-session host now relays to t
 
 **R-UD16.** When the serialized inference request exceeds `relay.max_payload_bytes`, the producer shall split it into independently relay-safe `inference_part` envelopes. The consumer shall invoke inference only after byte-identical reassembly of every part; part order and duplicate delivery shall not affect the result or cause duplicate invocation.
 
+**R-UD17.** The producer shall set `sender_metadata` on the range segment only when every candidate consumer advertises a release that supports it; a missing or non-release version shall count as unsupported. When the flag is not set, the producer shall omit sender metadata (name, role, timezone) from the envelope of every user message that has a source row, range and inline alike, and the consumer shall resolve the range without it. A range shall therefore resolve to the same bytes on every candidate, and a row's bytes shall not depend on whether it travels inline or in the range. Folded history is outside this requirement: it has no single source row, always travels inline, and may quote envelopes with sender metadata.
+
 ## 4. Data Model Changes
 
 ### 4.1 `ContextSegment` (new, `@bound/shared`)
@@ -126,7 +128,13 @@ A client tool referenced by a loop running on a non-session host now relays to t
 ```ts
 type ContextSegment =
   | { kind: "inline"; message: LLMMessage }
-  | { kind: "range"; thread_id: string; anchor_message_id: string; before: number | "all" };
+  | {
+      kind: "range";
+      thread_id: string;
+      anchor_created_at: string;
+      count: number;
+      sender_metadata?: boolean;
+    };
 ```
 
 The inference relay payload carries `segments: ContextSegment[]` in place of `messages`. The `messages_file_ref` field is removed from the payload type, so the offload code has nowhere to write its ref (a compile-time certainty).
@@ -158,6 +166,7 @@ The three-cursor model:
 - **Cold start (consumer never synced thread).** Confirmed watermark `HLC_ZERO` → all inline. Safe.
 - **Edited old message.** Latest `change_log` HLC > watermark → inline; the synced prefix ends before the hole.
 - **Prompt cache.** The single range resolves to a stable prefix turn-over-turn; the inline tail folds into next turn's range once confirmed-synced, without moving the cache breakpoint byte position.
+- **Candidates on mixed releases.** One candidate without sender-metadata support → every row-backed user message in the request omits it (R-UD17); range coverage is unaffected. A change in the candidate set that flips the flag changes the bytes of stamped user messages, costing one prompt-cache rebuild.
 - **Client tool, session migrates hosts mid-thread.** Each call re-resolves the session host from `client_sessions`.
 - **Session drops mid-call.** Caller sees `retriable` timeout; the result (if it landed) is idempotent on re-drive (R-UD9).
 
@@ -175,4 +184,5 @@ The EARS requirements map one-for-one onto the implementation gates (Tier 1 type
 - R-UD9 → re-drive idempotency unit + integration tests. (AC.7c)
 - R-UD14 → audit script asserting no relay payload path writes `files`. (AC.8)
 - R-UD16 → multipart codec properties (UTF-8 round-trip, frame ceiling, reorder/duplicate invariance, incomplete-set non-execution, conflicting-duplicate rejection) plus sender/receiver integration. (AC.9)
+- R-UD17 → byte equality across supporting and non-supporting producers and consumers, for any range/inline split. (AC.11)
 - Prompt-cache stability across segmentation. (AC.10)

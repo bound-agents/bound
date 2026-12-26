@@ -335,6 +335,31 @@ describe("annotateMessages — property tests", () => {
 		}
 	});
 
+	it("N10d: a long user_name is cut to 64 characters without splitting one", () => {
+		const render = (user_name: string) =>
+			annotateMessages({
+				messages: [msg("user", "u1", "hi", { metadata: JSON.stringify({ user_name }) })],
+				nowMs: NOW_MS,
+			})[0].content as string;
+		for (const char of ["x", "\u{1F43B}"]) {
+			expect(render(char.repeat(64))).toContain(`from="${char.repeat(64)}"`);
+			expect(render(char.repeat(5_000))).toContain(`from="${char.repeat(63)}\u2026"`);
+		}
+	});
+
+	it("N10e: a non-finite, fractional or out-of-range tz_offset renders UTC", () => {
+		const render = (tz: string) =>
+			annotateMessages({
+				messages: [msg("user", "u1", "hi", { metadata: `{"tz_offset":${tz}}` })],
+				nowMs: NOW_MS,
+			})[0].content;
+		for (const tz of ["1e999", "-1e999", "841", "-841", "1e300", "0.5"]) {
+			expect(render(tz)).toBe('<user-message sent="May 25, 11:00 UTC">\nhi\n</user-message>');
+		}
+		expect(render("840")).toContain('sent="May 26, 01:00 UTC+14:00"');
+		expect(render("-840")).toContain('sent="May 24, 21:00 UTC-14:00"');
+	});
+
 	it('N11: user message carries a role="..." attribute when metadata stamps a sender_role', () => {
 		const created = "2026-05-25T11:00:00.000Z";
 		const out = annotateMessages({
@@ -496,6 +521,25 @@ describe("annotateMessages — property tests", () => {
 			),
 			{ numRuns: 300 },
 		);
+	});
+
+	it("N9c: a row counted with and without sender metadata gets each version's own count", () => {
+		const metadata = JSON.stringify({ user_name: "Alice", sender_role: "main", tz_offset: -420 });
+		for (const order of [
+			[null, metadata],
+			[metadata, null],
+		]) {
+			const id = `n9c-${Math.random()}`;
+			const counts = order.map((value) => {
+				const { messages: out, perMessageTokens } = annotateMessagesWithTokens({
+					messages: [msg("user", id, "hello", { metadata: value })],
+					nowMs: NOW_MS,
+				});
+				expect(perMessageTokens).toEqual([countContentTokens(out[0].content)]);
+				return perMessageTokens[0];
+			});
+			expect(counts[0]).not.toBe(counts[1]);
+		}
 	});
 
 	it("N9b: sum of perMessageTokens equals the old full-array reduce", () => {

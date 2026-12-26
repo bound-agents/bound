@@ -109,7 +109,11 @@ import {
 } from "./agent-loop-utils";
 import { applyActualUsageToContextDebug } from "./context-assembly";
 import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
-import { getCandidateConfirmedWatermark, segmentConfirmedMessages } from "./delegation-segments";
+import {
+	candidatesRenderSenderMetadata,
+	getCandidateConfirmedWatermark,
+	segmentConfirmedMessages,
+} from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
@@ -1082,6 +1086,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					threadId: this.config.threadId,
 					producerMessages: frame.messages,
 					nowMs: frame.assembled.assemblyNowMs,
+					senderMetadata: candidatesRenderSenderMetadata(this.ctx.db, resolution.hosts),
 				},
 				minConfirmedWatermark,
 			);
