@@ -9,6 +9,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { type MainAgentLoop, Scheduler } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
 	applyMetricsSchema,
@@ -22,13 +23,14 @@ import {
 	insertRow,
 	resetProcessingClientToolCalls,
 	resetProcessingDurableWork,
+	resolveDeferredToolResult,
 } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
 import { createAgentLoopFactory } from "../agent-factory.js";
-import { initServer } from "../server.js";
+import { initServer, resolveThreadClientTools } from "../server.js";
 
 const MODEL = "test-model";
 const SITE = "laptop-site";
@@ -198,7 +200,7 @@ function makeDb(): Database {
 	return db;
 }
 
-async function startNode(db: Database, backend: LLMBackend) {
+async function startNode(db: Database, backend: LLMBackend, opts: { noAuxRunner?: boolean } = {}) {
 	const eventBus = new TypedEventEmitter();
 	const appContext = {
 		db,
@@ -233,6 +235,7 @@ async function startNode(db: Database, backend: LLMBackend) {
 		undefined,
 		createClusterFs({ db, siteId: SITE }),
 	);
+	if (opts.noAuxRunner) agentLoopFactory.createAuxLoopRunner = undefined as never;
 	const server = await initServer({
 		appContext,
 		modelRouter: router,
@@ -313,12 +316,36 @@ async function startNode(db: Database, backend: LLMBackend) {
 	return {
 		db,
 		eventBus,
+		router,
 		received,
 		connect,
 		answer,
 		quiet,
 		reports: () => reports,
 		backgroundTools: agentLoopFactory.backgroundTools,
+		parentLocked: () => server.threadExecutor.isActive(PARENT),
+		/** Fire one due task on the parent thread through the real scheduler. */
+		schedule: (factory: ConstructorParameters<typeof Scheduler>[1] = agentLoopFactory) => {
+			const past = new Date(Date.now() - 60_000).toISOString();
+			db.run(
+				`INSERT INTO tasks (id, type, status, trigger_spec, payload, thread_id, next_run_at, run_count,
+					no_history, inject_mode, require_success, alert_threshold, consecutive_failures, event_depth,
+					no_quiescence, created_at, created_by, modified_at, deleted, model_hint, owner_user_id)
+				 VALUES ('task', 'deferred', 'pending', '{"type":"deferred"}', 'GO', ?1, ?2, 0,
+					0, 'results', 0, 5, 0, 0, 0, ?2, 'system', ?2, 0, ?3, 'system')`,
+				[PARENT, past, MODEL],
+			);
+			const scheduler = new Scheduler(appContext, factory, {
+				clientToolResolver: (threadId) => resolveThreadClientTools(web.wsRegistry, threadId),
+			});
+			const handle = scheduler.start(10);
+			cleanups.push(async () => {
+				handle.stop();
+				await waitFor(() => handle.activeTaskCount === 0, "scheduler drained");
+			});
+		},
+		taskStatus: () =>
+			(db.query("SELECT status FROM tasks WHERE id = 'task'").get() as { status: string }).status,
 	};
 }
 
@@ -688,5 +715,407 @@ describe("a background command that outlives its aux's report (#950)", () => {
 		expect(commandResult(db)).toContain("interrupted");
 		expect(backend.auxTurns).toHaveLength(0);
 		expect(parentResult(db).content).toBe("report-2");
+	}, 20_000);
+});
+
+type Call = [id: string, name: string, args: Record<string, unknown>];
+const BG = "BG-ERRAND";
+const SLOW = "SLOW-ERRAND";
+const REPORT = "bg-report";
+const invoke = (instructions: string, background = false) => ({
+	action: "invoke",
+	name: "worker",
+	instructions,
+	...(background ? { background } : {}),
+});
+
+/** The parent makes `calls` in its first turn. Each errand waits for its gate. */
+class EarlyFinishBackend extends ScriptedBackend {
+	parentTurns: string[] = [];
+	bgRuns = 0;
+	slowStarted = false;
+	bgGate: () => Promise<void> = async () => {};
+	slowGate: () => Promise<void> = async () => {};
+	/** Awaited before the parent's reply to its own tool results. */
+	followUpGate: () => Promise<void> = async () => {};
+	constructor(private readonly calls: Call[]) {
+		super(false);
+	}
+	override async *chat(params?: {
+		messages?: unknown;
+		tools?: unknown;
+	}): AsyncGenerator<StreamChunk> {
+		const messages = JSON.stringify(params?.messages ?? null);
+		const tools = JSON.stringify(params?.tools ?? []);
+		if (tools.includes('"name":"aux"')) {
+			this.parentTurns.push(messages);
+			if (this.parentTurns.length === 1) {
+				for (const call of this.calls)
+					yield* toolCall(...call).filter((chunk) => chunk.type !== "done");
+				yield DONE;
+				return;
+			}
+			if (this.parentTurns.length === 2) await this.followUpGate();
+		} else if (tools !== "[]" && messages.includes(SLOW)) {
+			this.slowStarted = true;
+			await this.slowGate();
+			yield { type: "text", content: "slow done" };
+			yield DONE;
+			return;
+		} else if (tools !== "[]" && messages.includes(BG)) {
+			this.bgRuns++;
+			await this.bgGate();
+			yield { type: "text", content: REPORT };
+			yield DONE;
+			return;
+		}
+		yield { type: "text", content: "ok" };
+		yield DONE;
+	}
+}
+
+function say(node: Awaited<ReturnType<typeof startNode>>) {
+	const now = new Date().toISOString();
+	insertRow(
+		node.db,
+		"messages",
+		{
+			id: "go",
+			thread_id: PARENT,
+			role: "user",
+			content: "GO",
+			model_id: null,
+			tool_name: null,
+			created_at: now,
+			modified_at: now,
+			host_origin: "laptop",
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+		},
+		SITE,
+	);
+	enqueueMessage(node.db, "go", PARENT);
+	node.eventBus.emit("notify:enqueued", { thread_id: PARENT });
+}
+
+interface ParentRow {
+	role: string;
+	tool_name: string | null;
+	content: string;
+	metadata: string | null;
+}
+/** The parent's rows since `GO`, in thread order. */
+function parentRows(db: Database): ParentRow[] {
+	return db
+		.query(
+			"SELECT role, tool_name, content, metadata FROM messages WHERE thread_id = ? AND id NOT IN ('go', 'placeholder') ORDER BY created_at, rowid",
+		)
+		.all(PARENT) as ParentRow[];
+}
+
+/** Wakes the parent's loop claimed, apart from the user's own message. */
+function parentWakes(db: Database): string[] {
+	return (
+		db
+			.query(
+				"SELECT json_extract(payload, '$.event_type') AS t FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') IN ('tool_result', 'notification') AND attempt_count > 0",
+			)
+			.all(PARENT) as { t: string }[]
+	).map((row) => row.t);
+}
+
+const resultOf = (db: Database, callId: string) =>
+	parentRows(db).filter((r) => r.role === "tool_result" && r.tool_name === callId);
+
+function expectOneReport(db: Database, text: string) {
+	expect(parentRows(db).filter((r) => r.content.includes(text))).toHaveLength(1);
+	expect(parentWakes(db)).toHaveLength(1);
+}
+
+describe("background work that finishes before its placeholder is stored (#955)", () => {
+	it("delivers an aux report while a slow sibling call is still running", async () => {
+		const backend = new EarlyFinishBackend([
+			["bg", "aux", invoke(BG, true)],
+			["slow", "aux", invoke(SLOW)],
+		]);
+		const node = await startNode(makeDb(), backend);
+		backend.slowGate = () =>
+			waitFor(
+				() =>
+					node.db
+						.query(
+							"SELECT 1 FROM durable_work WHERE json_extract(payload, '$.thread_id') = ? AND claim_state = 'pending'",
+						)
+						.get(PARENT) !== null,
+				"background aux finished first",
+			);
+		say(node);
+		await waitFor(() => resultOf(node.db, "slow").length === 1, "turn stored");
+		await node.quiet();
+		const rows = parentRows(node.db);
+		expect(rows.slice(0, 3).map((r) => [r.role, r.tool_name])).toEqual([
+			["tool_call", null],
+			["tool_result", "bg"],
+			["tool_result", "slow"],
+		]);
+		expect(rows[1]?.content).toBe(REPORT);
+		expect(rows[2]?.content).toContain("slow done");
+		const metadata = JSON.parse(rows[1]?.metadata ?? '{"background":true}');
+		expect(metadata.background).toBeUndefined();
+		expect(metadata.background_delivered).toBe(true);
+		expectOneReport(node.db, REPORT);
+		expect(backend.bgRuns).toBe(1);
+		expect(node.reports()).toBe(2); // the slow foreground aux also completes
+		expect(backend.parentTurns.at(-1)).toContain(REPORT);
+	}, 20_000);
+
+	it("delivers the error of an aux that cannot start", async () => {
+		const backend = new EarlyFinishBackend([["bg", "aux", invoke(BG, true)]]);
+		const node = await startNode(makeDb(), backend, { noAuxRunner: true });
+		say(node);
+		await waitFor(() => node.reports() === 1 && resultOf(node.db, "bg").length === 1, "aux failed");
+		await node.quiet();
+		expect(resultOf(node.db, "bg")[0]?.content).toContain("cannot construct auxiliary loops");
+		expectOneReport(node.db, "cannot construct auxiliary loops");
+	}, 20_000);
+
+	it("after a crash, reports once and leaves a foreground call that reuses the ID alone", async () => {
+		const first = new EarlyFinishBackend([
+			["call_1", "aux", invoke(BG, true)],
+			["call_2", "aux", invoke(SLOW)],
+		]);
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		first.bgGate = first.slowGate = () => held;
+		const before = await startNode(makeDb(), first);
+		say(before);
+		await waitFor(() => first.bgRuns === 1 && first.slowStarted, "both errands running");
+		const db = Database.deserialize(before.db.serialize());
+		release();
+		await waitFor(() => resultOf(before.db, "call_2").length === 1, "first server settled");
+		await before.quiet();
+		expect(parentRows(db)).toEqual([]);
+
+		resetProcessingClientToolCalls(db);
+		resetProcessingDurableWork(db, "local");
+		const second = new EarlyFinishBackend([
+			["call_1", "memory", { action: "search", key: "zebra" }],
+		]);
+		second.bgGate = () => waitFor(() => resultOf(db, "call_1").length === 1, "foreground result");
+		const node = await startNode(db, second);
+		await waitFor(() => node.reports() === 1, "errand reported");
+		await node.quiet();
+		expect(second.bgRuns).toBe(1);
+		expect(resultOf(db, "call_1")).toHaveLength(1);
+		expect(resultOf(db, "call_1")[0]?.content).not.toContain(REPORT);
+		expectOneReport(db, REPORT);
+		expect(second.parentTurns.at(-1)).toContain(REPORT);
+
+		// The finished errand stays finished: a leftover wake neither reruns nor reports it.
+		const aux = auxThreadOf(db, BG) as string;
+		enqueueToolResult(db, aux, "leftover");
+		node.eventBus.emit("notify:enqueued", { thread_id: aux });
+		await waitFor(() => !hasPending(db, aux), "leftover claimed");
+		await node.quiet();
+		expect(second.bgRuns).toBe(1);
+		expect(node.reports()).toBe(1);
+		expectOneReport(db, REPORT);
+	}, 20_000);
+
+	it("delivers a background command that outlasts the placeholder wait", async () => {
+		const backend = new EarlyFinishBackend([
+			["cmd", "boundless_shell", { target: "bound@laptop", command: "tests", background: true }],
+			["slow", "aux", invoke(SLOW)],
+		]);
+		const node = await startNode(makeDb(), backend);
+		Object.assign(node.backgroundTools, { placeholderWaitMs: 20 });
+		const ws = await node.connect("bound");
+		backend.slowGate = async () => {
+			await waitFor(() => node.received.length === 1, "command sent");
+			ws.send(
+				JSON.stringify({
+					type: "tool:result",
+					call_id: node.received[0],
+					thread_id: PARENT,
+					content: "tests passed",
+				}),
+			);
+			await waitFor(() => node.backgroundTools.list().length === 0, "command delivered");
+		};
+		say(node);
+		await waitFor(() => resultOf(node.db, "slow").length === 1, "turn stored");
+		await node.quiet();
+		expect(resultOf(node.db, "cmd")[0]?.content).toContain("tests passed");
+		expect(parentWakes(node.db)).toEqual(["tool_result"]);
+	}, 20_000);
+
+	it("delivers several early results of one turn, each once", async () => {
+		const backend = new EarlyFinishBackend([
+			["bg_a", "aux", invoke(BG, true)],
+			["bg_b", "aux", invoke(BG, true)],
+			["slow", "aux", invoke(SLOW)],
+		]);
+		const node = await startNode(makeDb(), backend);
+		backend.slowGate = () => waitFor(() => node.reports() === 2, "both finished first");
+		say(node);
+		await waitFor(() => resultOf(node.db, "slow").length === 1, "turn stored");
+		await node.quiet();
+		expect(resultOf(node.db, "bg_a").map((r) => r.content)).toEqual([REPORT]);
+		expect(resultOf(node.db, "bg_b").map((r) => r.content)).toEqual([REPORT]);
+		expect(parentRows(node.db).filter((r) => r.content.includes(REPORT))).toHaveLength(2);
+		expect(parentWakes(node.db)).toEqual(["tool_result", "tool_result"]);
+		expect(backend.bgRuns).toBe(2);
+	}, 20_000);
+
+	it("delivers the error of an aux whose first model call fails", async () => {
+		const backend = new EarlyFinishBackend([
+			["bg", "aux", invoke(BG, true)],
+			["slow", "aux", invoke(SLOW)],
+		]);
+		backend.bgGate = async () => {
+			throw new Error("model exploded");
+		};
+		const node = await startNode(makeDb(), backend);
+		let backedOff: boolean | undefined;
+		// The failure backs off the only route, and the parent's next run would wait for it.
+		// The sibling's success afterwards clears the backoff.
+		backend.slowGate = async () => {
+			await waitFor(() => node.reports() === 1, "aux failed first");
+			backedOff = node.router.isRateLimited(MODEL);
+		};
+		say(node);
+		await waitFor(() => resultOf(node.db, "slow").length === 1, "turn stored");
+		await node.quiet();
+		expect(backedOff).toBe(true);
+		expect(resultOf(node.db, "bg")[0]?.content).toContain("model exploded");
+		expectOneReport(node.db, "model exploded");
+	}, 20_000);
+});
+
+describe("a scheduled parent whose background work finishes during its run (#955)", () => {
+	/** Each sample is true if the dispatcher has run, or is running, a loop on the parent's thread. */
+	function overlapProbe(node: Awaited<ReturnType<typeof startNode>>) {
+		const samples: boolean[] = [];
+		const sample = () => samples.push(node.parentLocked() || parentWakes(node.db).length > 0);
+		return { samples, sample };
+	}
+
+	async function finishRun(
+		node: Awaited<ReturnType<typeof startNode>>,
+		backend: EarlyFinishBackend,
+		samples: boolean[],
+	) {
+		await waitFor(() => node.taskStatus() === "completed", "task completed");
+		await waitFor(() => parentWakes(node.db).length > 0, "parent woken");
+		await node.quiet();
+		expect(samples).toEqual([false, false]);
+		expect(parentWakes(node.db)).toEqual(["tool_result"]);
+		expect(parentRows(node.db).filter((r) => r.content.includes("was cut off"))).toEqual([]);
+		// The calls, the reply to their results, and the wake.
+		expect(backend.parentTurns).toHaveLength(3);
+	}
+
+	it("delivers an aux report once, after the run", async () => {
+		const backend = new EarlyFinishBackend([
+			["bg", "aux", invoke(BG, true)],
+			["slow", "aux", invoke(SLOW)],
+		]);
+		const node = await startNode(makeDb(), backend);
+		const probe = overlapProbe(node);
+		backend.slowGate = async () => {
+			await waitFor(() => node.reports() === 1, "background aux finished first");
+			probe.sample();
+		};
+		backend.followUpGate = async () => {
+			probe.sample();
+		};
+		node.schedule();
+		await finishRun(node, backend, probe.samples);
+		expect(resultOf(node.db, "bg").map((r) => r.content)).toEqual([REPORT]);
+		expectOneReport(node.db, REPORT);
+		expect(backend.bgRuns).toBe(1);
+	}, 20_000);
+
+	for (const [when, placeholderWaitMs] of [
+		["before its placeholder is stored", 20],
+		["just after its placeholder is stored", 60_000],
+	] as const) {
+		it(`delivers a background command that is delivered ${when} once, after the run`, async () => {
+			const backend = new EarlyFinishBackend([
+				["cmd", "boundless_shell", { target: "bound@laptop", command: "tests", background: true }],
+				["slow", "aux", invoke(SLOW)],
+			]);
+			const node = await startNode(makeDb(), backend);
+			Object.assign(node.backgroundTools, { placeholderWaitMs });
+			const ws = await node.connect("bound");
+			const probe = overlapProbe(node);
+			const delivered = () =>
+				waitFor(() => node.backgroundTools.list().length === 0, "command delivered");
+			backend.slowGate = async () => {
+				await waitFor(() => node.received.length === 1, "command sent");
+				ws.send(
+					JSON.stringify({
+						type: "tool:result",
+						call_id: node.received[0],
+						thread_id: PARENT,
+						content: "tests passed",
+					}),
+				);
+				if (placeholderWaitMs === 20) await delivered();
+				probe.sample();
+			};
+			backend.followUpGate = async () => {
+				await delivered();
+				probe.sample();
+			};
+			node.schedule();
+			await finishRun(node, backend, probe.samples);
+			expect(resultOf(node.db, "cmd")).toHaveLength(1);
+			expect(resultOf(node.db, "cmd")[0]?.content).toContain("tests passed");
+			expect(backend.parentTurns.at(-1)).toContain("tests passed");
+		}, 20_000);
+	}
+
+	it("tells the parent once when the run dies before it stores the placeholder", async () => {
+		const backend = new EarlyFinishBackend([]);
+		backend.parentTurns.push("none"); // the scripted loop below replaces the first turn
+		const node = await startNode(makeDb(), backend);
+		let wakesMidRun: string[] | undefined;
+		const dying = {
+			run: async () => {
+				for (const owner of [
+					{ auxThread: "lost-aux", since: new Date().toISOString() },
+					{ executionId: "bg-lost" },
+				]) {
+					resolveDeferredToolResult(
+						node.db,
+						PARENT,
+						"lost",
+						REPORT,
+						false,
+						SITE,
+						undefined,
+						undefined,
+						{ owner },
+					);
+					node.eventBus.emit("notify:enqueued", { thread_id: PARENT });
+				}
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				wakesMidRun = parentWakes(node.db);
+				throw new Error("run died");
+			},
+		} as unknown as MainAgentLoop;
+		node.schedule(() => dying);
+		await waitFor(() => parentWakes(node.db).length === 2, "parent told");
+		await node.quiet();
+		expect(wakesMidRun).toEqual([]);
+		expect(parentWakes(node.db)).toEqual(["notification", "notification"]);
+		expect(parentRows(node.db).filter((r) => r.content.includes(REPORT))).toHaveLength(1);
+		const told = parentRows(node.db).filter((r) => r.content.includes("bg-lost"));
+		expect(told).toHaveLength(1);
+		expect(told[0]?.content).toContain("its output is not available");
 	}, 20_000);
 });

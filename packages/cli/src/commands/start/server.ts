@@ -850,14 +850,20 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			let claimed: DispatchEntry[] = [];
 			// The parent may reuse a call ID, so its placeholder is matched to this aux (#950).
 			const owner = { auxThread: thread_id, since: seed.seededAt };
-			const finishParent = (content: string, isError: boolean): void => {
-				const placeholder = findBackgroundPlaceholderDeliveryState(
+			const findPlaceholder = () =>
+				findBackgroundPlaceholderDeliveryState(
 					appContext.db,
 					seed.parentThreadId,
 					seed.parentCallId,
 					owner,
 				);
-				if (!placeholder?.delivered) {
+			// A report made before the placeholder was stored is recorded on the seed (#955).
+			const hasReported = (): boolean =>
+				findPlaceholder()?.delivered === true ||
+				findBackgroundAuxSeed(appContext.db, thread_id)?.reported === true;
+			const finishParent = (content: string, isError: boolean): void => {
+				const placeholder = findPlaceholder();
+				if (!hasReported()) {
 					if (
 						placeholder &&
 						!findUnresolvedBackgroundPlaceholder(
@@ -937,15 +943,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							e.message_id === seed.seedMessageId ||
 							(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
 					);
-					if (
-						onlyFinishedWork &&
-						findBackgroundPlaceholderDeliveryState(
-							appContext.db,
-							seed.parentThreadId,
-							seed.parentCallId,
-							owner,
-						)?.delivered
-					) {
+					if (onlyFinishedWork && hasReported()) {
 						appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
 							threadId: thread_id,
 							parentThreadId: seed.parentThreadId,

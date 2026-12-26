@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, auxPlaceholderText } from "@bound/core";
 import type { ToolContext } from "../../types";
 import { createAuxTool } from "../auxiliary";
 
@@ -657,6 +657,10 @@ describe("invoke with background: true", () => {
 		);
 
 		expect((out as any).deferred).toBe(true);
+		// Rows that lost their metadata are recognised by this text (#955).
+		expect((out as any).description).toBe(
+			auxPlaceholderText("tama", (out as any).metadata.aux_thread),
+		);
 		expect(runnerFinished).toBe(false);
 		released?.();
 	});

@@ -1071,6 +1071,8 @@ export function findBackgroundAuxSeed(
 	timeoutAttempts: number;
 	/** The invocation's reasoning effort, when the caller set one. */
 	effort?: string;
+	/** The parent has the report although no placeholder shows it (#955). */
+	reported?: boolean;
 } | null {
 	const row = getOne(
 		db,
@@ -1086,6 +1088,7 @@ export function findBackgroundAuxSeed(
 					"timeout_attempts",
 				),
 				sql<unknown>`json_extract(metadata, '$.effort')`.as("effort"),
+				sql<unknown>`json_extract(metadata, '$.background_reported')`.as("reported"),
 			])
 			.where("thread_id", "=", threadId)
 			.where("role", "=", "user")
@@ -1109,6 +1112,7 @@ export function findBackgroundAuxSeed(
 				? timeoutAttempts
 				: 0,
 		...(typeof row.effort === "string" && row.effort.length > 0 && { effort: row.effort }),
+		...(row.reported === 1 && { reported: true }),
 	};
 }
 
@@ -1120,12 +1124,23 @@ export type BackgroundPlaceholderOwner =
 	{ auxThread: string; /** When the errand was seeded. */ since: string } | { executionId: string };
 
 /**
+ * Text of a background aux's placeholder. {@link selectBackgroundPlaceholder}
+ * recognises stored rows by it, v0.0.351's included: if the wording changes,
+ * keep matching the old one there.
+ */
+export function auxPlaceholderText(agentName: string, auxThreadId: string): string {
+	return `Auxiliary agent '${agentName}' queued on thread ${auxThreadId} — running in background. Result will arrive when complete.`;
+}
+
+/**
  * The live `tool_result` rows that can be `owner`'s placeholder, best first.
  *
  * An aux row that carries no owner at all (written before `aux_thread` was
  * recorded, or one that lost its metadata, #220) is accepted only if it was
- * stored after the errand began, oldest first. A row labelled for another
- * errand never matches. Without an owner, the newest row wins.
+ * stored after the errand began, oldest first, and is a placeholder: it carries
+ * a background marker or its text announces this errand. A foreground call that
+ * reused the ID has neither (#955). A row labelled for another errand never
+ * matches. Without an owner, the newest row wins.
  */
 function selectBackgroundPlaceholder(
 	threadId: string,
@@ -1145,6 +1160,11 @@ function selectBackgroundPlaceholder(
 					eb(auxThread, "is", null),
 					eb(executionId, "is", null),
 					eb("created_at", ">=", owner.since),
+					eb.or([
+						eb(sql`json_extract(metadata, '$.background')`, "=", 1),
+						eb(sql`json_extract(metadata, '$.background_delivered')`, "=", 1),
+						eb("content", "like", auxPlaceholderText("%", owner.auxThread)),
+					]),
 				]),
 			]),
 		)

@@ -4,7 +4,7 @@ import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
-import { setChangelogEventBus } from "../change-log";
+import { setChangelogEventBus, withTx } from "../change-log";
 import { createDatabase } from "../database";
 import {
 	acknowledgeBatch,
@@ -31,6 +31,7 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
 	hasPendingClientToolCalls,
+	holdBackgroundWakes,
 	isBackgroundToolWake,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
@@ -39,6 +40,7 @@ import {
 	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
 	TOOL_RESULT,
+	takeEarlyBackgroundResult,
 	updateClaimedBy,
 } from "../dispatch";
 import { resetProcessingDurableWork } from "../durable-work";
@@ -1003,6 +1005,121 @@ describe("resolveDeferredToolResult", () => {
 			// A repeat of a delivery already made adds nothing.
 			resolveAux(threadId, "b", "from b");
 			expect(hasPending(db, threadId)).toBe(false);
+		});
+
+		it("never writes to an unlabelled row that is not this errand's placeholder (#955)", () => {
+			const threadId = randomUUID();
+			const foreground = place(threadId, "2026-03-01T00:00:01.000Z", null);
+			db.run("UPDATE messages SET content = 'threads: aux-a' WHERE id = ?", [foreground]);
+			resolveAux(threadId, "aux-a", "from a");
+			expect(contentOf(foreground).content).toBe("threads: aux-a");
+			const lostMetadata = place(threadId, "2026-03-01T00:00:02.000Z", null);
+			db.run("UPDATE messages SET content = ? WHERE id = ?", [
+				"Auxiliary agent 'w' queued on thread aux-b — running in background. Result will arrive when complete.",
+				lostMetadata,
+			]);
+			resolveAux(threadId, "aux-b", "from b");
+			expect(contentOf(lostMetadata).content).toBe("from b");
+			expect(
+				findBackgroundPlaceholderDeliveryState(db, threadId, callId, {
+					auxThread: "aux-b",
+					since: SEEDED,
+				})?.delivered,
+			).toBe(true);
+		});
+
+		describe("when the result is early (#955)", () => {
+			const take = (threadId: string) =>
+				takeEarlyBackgroundResult(db, threadId, callId, { aux_thread: threadId });
+
+			it("turns the held notification into one tool_result wake", () => {
+				const threadId = randomUUID();
+				expect(take(threadId)).toBeNull();
+				resolveAux(threadId, threadId, "early");
+				resolveAux(threadId, threadId, "early");
+				expect(take(threadId)?.content).toBe("early");
+				expect(claimPending(db, threadId, siteId).map((e) => e.event_type)).toEqual([TOOL_RESULT]);
+			});
+
+			it("does not repeat a result another loop already took", () => {
+				const threadId = randomUUID();
+				resolveAux(threadId, threadId, "early");
+				acknowledgeBatch(db, claimPending(db, threadId, siteId));
+				expect(take(threadId)?.content).toContain("already delivered");
+				expect(hasPending(db, threadId)).toBe(false);
+			});
+
+			it("stores the result without a wake once the thread is cancelled", () => {
+				const threadId = randomUUID();
+				resolveAux(threadId, threadId, "early");
+				expect(cancelToolResultWakes(db, threadId)).toBe(1);
+				expect(take(threadId)?.content).toBe("early");
+				expect(hasPending(db, threadId)).toBe(false);
+			});
+
+			it("keeps the held result when storing the placeholder rolls back", () => {
+				const threadId = randomUUID();
+				resolveAux(threadId, threadId, "early");
+				expect(() =>
+					withTx(db, () => {
+						expect(take(threadId)?.content).toBe("early");
+						throw new Error("insert failed");
+					}),
+				).toThrow("insert failed");
+				const claimed = claimPending(db, threadId, siteId);
+				expect(claimed.map((e) => e.event_type)).toEqual(["notification"]);
+				expect(claimed[0]?.event_payload).toContain("early");
+			});
+
+			it("keeps background results, and nothing else, unclaimable until every scheduled run ends", () => {
+				const threadId = randomUUID();
+				const releases = [holdBackgroundWakes(db, threadId), holdBackgroundWakes(db, threadId)];
+				resolveAux(threadId, threadId, "early");
+				expect(hasPending(db, threadId)).toBe(false);
+				expect(claimPending(db, threadId, siteId)).toEqual([]);
+
+				// A user message and a foreground call's result still run at once.
+				enqueueMessage(db, randomUUID(), threadId);
+				enqueueToolResult(db, threadId, "foreground");
+				expect(hasPending(db, threadId)).toBe(true);
+				expect(claimPending(db, threadId, siteId).map((e) => e.event_type)).toEqual([
+					"user_message",
+					TOOL_RESULT,
+				]);
+
+				// Taken by the run: its wake waits as well.
+				expect(take(threadId)?.content).toBe("early");
+				releases[0]?.();
+				releases[0]?.();
+				expect(hasPending(db, threadId)).toBe(false);
+				releases[1]?.();
+				expect(hasPending(db, threadId)).toBe(true);
+				expect(claimPending(db, threadId, siteId).map((e) => e.event_type)).toEqual([TOOL_RESULT]);
+			});
+
+			it("holds a cancelled background tool's error without a wake", () => {
+				const threadId = randomUUID();
+				resolveDeferredToolResult(
+					db,
+					threadId,
+					callId,
+					"stopped",
+					true,
+					siteId,
+					undefined,
+					undefined,
+					{
+						owner: { executionId: threadId },
+						wake: false,
+					},
+				);
+				expect(hasPending(db, threadId)).toBe(false);
+				const early = takeEarlyBackgroundResult(db, threadId, callId, {
+					background_tool: { execution_id: threadId },
+				});
+				expect(early).toMatchObject({ content: "stopped", exitCode: 1 });
+				expect(hasPending(db, threadId)).toBe(false);
+			});
 		});
 
 		it("marks only a live background tool's wake as one a finished aux must act on", () => {

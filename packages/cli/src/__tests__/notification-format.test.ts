@@ -51,6 +51,24 @@ describe("formatNotification", () => {
 		expect(result).toContain("What do you think?");
 	});
 
+	it("tells a parent whose turn died about background work that finished (#955)", () => {
+		const aux = formatNotification({
+			type: "background_result",
+			aux_thread: "aux-1",
+			content: "the report",
+		});
+		expect(aux).toContain("aux-1");
+		expect(aux).toContain("the report");
+		const tool = formatNotification({
+			type: "background_result",
+			execution_id: "bg-1",
+			content: "raw tool output",
+		});
+		expect(tool).toBe(
+			"[notification] Background execution bg-1 finished, but the turn that started it was cut off before its call was saved, so its output is not available. Run it again if the output is still needed.",
+		);
+	});
+
 	it("formats unknown notification types as JSON", () => {
 		const result = formatNotification({
 			type: "custom_thing",

@@ -15,6 +15,8 @@ import {
 	findThreadIdById,
 	findThreadWorkspaceBinding,
 	HOST_HEARTBEAT_INTERVAL,
+	hasPending,
+	holdBackgroundWakes,
 	insertDurableWork,
 	insertMessageRow,
 	insertRow,
@@ -2005,6 +2007,7 @@ export class Scheduler {
 			}
 			let schedulerOutcome = "hard_failed";
 			let activeThreadId: string | undefined;
+			let releaseWakes: (() => void) | undefined;
 			let rootSpan: import("@opentelemetry/api").Span | undefined;
 			// Cross-host lease verification: the phase1/phase3 CAS updates above
 			// (`pending → claimed → running`) are local-only on each replica's
@@ -2575,6 +2578,8 @@ export class Scheduler {
 				// UI shows the thread as idle for event wakeups, since the scheduler
 				// path never went through the web/relay status:forward emitters (#42).
 				activeThreadId = loopConfig.threadId;
+				// Released in the `finally` below, however the run ends (#955).
+				releaseWakes = holdBackgroundWakes(this.ctx.db, activeThreadId);
 				this.ctx.eventBus.emit("status:forward", {
 					thread_id: loopConfig.threadId,
 					status: "thinking",
@@ -2810,6 +2815,7 @@ export class Scheduler {
 					schedulerOutcome = "lease_lost";
 				}
 			} finally {
+				releaseWakes?.();
 				if (rootSpan) rootSpan.end();
 				const metricAttributes = { outcome: schedulerOutcome, type: task.type };
 				recordAgentOperationalMetric("scheduler", metricAttributes);
@@ -2824,6 +2830,9 @@ export class Scheduler {
 						tokens: 0,
 						detail: null,
 					});
+				}
+				if (activeThreadId !== undefined && hasPending(this.ctx.db, activeThreadId)) {
+					this.ctx.eventBus.emit("notify:enqueued", { thread_id: activeThreadId });
 				}
 			}
 		});

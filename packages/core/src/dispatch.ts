@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { type TypedEventEmitter, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
-import { readMessageMetadata, updateRow, withTx } from "./change-log";
+import { readMessageMetadata, updateRow, withTx, writeMessageMetadata } from "./change-log";
 import {
 	acknowledgeDurableWork,
 	consumePendingDispatchByIdempotencyKey,
@@ -12,6 +12,7 @@ import {
 import {
 	type BackgroundPlaceholderOwner,
 	countBackgroundToolCallsByThread,
+	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
 } from "./repositories/messages";
 
@@ -232,6 +233,162 @@ export function isBackgroundToolWake(
 	);
 }
 
+/** Notification type of a background result that had no placeholder to land on (#955). */
+export const BACKGROUND_RESULT_EVENT = "background_result";
+
+interface HeldBackgroundResult {
+	type: typeof BACKGROUND_RESULT_EVENT;
+	content: string;
+	is_error: boolean;
+	metadata?: Record<string, unknown>;
+	/** Set for an aux; a background tool has `execution_id` instead. */
+	aux_thread?: string;
+	execution_id?: string;
+	/** Store the result if its placeholder appears, but never wake the thread for it. */
+	silent?: boolean;
+}
+
+const HELD_RESULT_KEY_PREFIX = "background-result:";
+
+function heldResultKey(owner: { auxThread: string } | { executionId: string }): string {
+	return `${HELD_RESULT_KEY_PREFIX}${"auxThread" in owner ? owner.auxThread : owner.executionId}`;
+}
+
+/** Scheduled runs live in this process, per database and thread. */
+const scheduledRuns = new WeakMap<Database, Map<string, number>>();
+
+/**
+ * Keep background results from waking `threadId` while a scheduled run is live
+ * on it (#955). The scheduler does not take the ThreadExecutor lock, so a wake
+ * would start a second loop mid-turn, and that loop would take a held result
+ * from the turn about to store it. Everything else on the thread still runs at
+ * once. The hold is in memory, so a restart ends it. After calling the returned
+ * release, re-drive the thread if {@link hasPending} says so.
+ */
+export function holdBackgroundWakes(db: Database, threadId: string): () => void {
+	const runs = scheduledRuns.get(db) ?? new Map<string, number>();
+	scheduledRuns.set(db, runs);
+	runs.set(threadId, (runs.get(threadId) ?? 0) + 1);
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		const remaining = (runs.get(threadId) ?? 1) - 1;
+		if (remaining > 0) runs.set(threadId, remaining);
+		else runs.delete(threadId);
+	};
+}
+
+/** SQL condition that leaves out rows {@link holdBackgroundWakes} is holding. */
+function claimableNow(db: Database, threadId: string): string {
+	if (!scheduledRuns.get(db)?.has(threadId)) return "1";
+	return `NOT (idempotency_key GLOB '${HELD_RESULT_KEY_PREFIX}*'
+		OR (json_extract(payload, '$.event_type') IS '${TOOL_RESULT}'
+			AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS 1))`;
+}
+
+/**
+ * Keep a result whose placeholder is not stored (#955). It waits as a pending
+ * notification that no loop claims while the turn is live: the executor lock
+ * keeps others off the thread, or {@link holdBackgroundWakes} for a scheduled
+ * run. The turn takes it back when it stores the placeholder
+ * ({@link takeEarlyBackgroundResult}). If the turn ended without storing it, the
+ * notification itself tells the thread.
+ */
+function holdEarlyBackgroundResult(
+	db: Database,
+	threadId: string,
+	owner: BackgroundPlaceholderOwner,
+	result: Pick<HeldBackgroundResult, "content" | "is_error" | "metadata">,
+	silent: boolean,
+	siteId: string,
+): void {
+	const key = heldResultKey(owner);
+	enqueueNotification(
+		db,
+		threadId,
+		{
+			type: BACKGROUND_RESULT_EVENT,
+			...result,
+			...("auxThread" in owner
+				? { aux_thread: owner.auxThread }
+				: { execution_id: owner.executionId }),
+			...(silent ? { silent } : {}),
+		} satisfies HeldBackgroundResult,
+		key,
+	);
+	if (silent) consumePendingDispatchByIdempotencyKey(db, key);
+	if ("auxThread" in owner) {
+		// No placeholder can prove the delivery, so the errand's seed does.
+		const seed = findBackgroundAuxSeed(db, owner.auxThread);
+		if (seed) writeMessageMetadata(db, seed.seedMessageId, { background_reported: true }, siteId);
+	}
+}
+
+/**
+ * The result of background work that finished before this placeholder was stored
+ * (#955), or null. Call it in the transaction that inserts the row, and insert
+ * the returned content instead of the placeholder text: updating the row after
+ * its insert could share the insert's `modified_at` and be dropped by a peer.
+ * The held notification becomes one ordinary `tool_result` wake.
+ */
+export function takeEarlyBackgroundResult(
+	db: Database,
+	threadId: string,
+	callId: string,
+	placeholderMetadata: Record<string, unknown> | undefined,
+): { content: string; exitCode: number; metadata: Record<string, unknown> } | null {
+	const auxThread = placeholderMetadata?.aux_thread;
+	const executionId = (
+		placeholderMetadata?.background_tool as { execution_id?: unknown } | undefined
+	)?.execution_id;
+	const owner =
+		typeof auxThread === "string"
+			? { auxThread }
+			: typeof executionId === "string"
+				? { executionId }
+				: null;
+	if (!owner) return null;
+
+	const alreadyTold = {
+		content: "[Background work finished. Its result was already delivered to this thread.]",
+		exitCode: 0,
+		metadata: { background_delivered: true },
+	};
+	const key = heldResultKey(owner);
+	const row = db
+		.query(
+			"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+		)
+		.get(key) as { payload: string } | null;
+	if (!row) {
+		const reported =
+			typeof auxThread === "string" && findBackgroundAuxSeed(db, auxThread)?.reported === true;
+		return reported ? alreadyTold : null;
+	}
+	const held = JSON.parse(
+		(JSON.parse(row.payload) as DispatchWorkPayload).event_payload ?? "{}",
+	) as HeldBackgroundResult;
+	if (!held.silent) {
+		// Another loop on this thread took the notification: it has the result.
+		if (consumePendingDispatchByIdempotencyKey(db, key) === 0) return alreadyTold;
+		const payload = JSON.stringify({
+			call_id: callId,
+			background: true,
+			...("executionId" in owner ? { background_tool: true } : {}),
+		});
+		const wakeKey = toolResultIdempotencyKey(threadId, callId);
+		const enqueue = (k: string) =>
+			enqueueDurableDispatch(db, threadId, randomUUID(), TOOL_RESULT, payload, k);
+		if (!enqueue(wakeKey)) enqueue(`${wakeKey}:${key}`);
+	}
+	return {
+		content: held.content,
+		exitCode: held.is_error ? 1 : 0,
+		metadata: { ...held.metadata, background_delivered: true },
+	};
+}
+
 /**
  * Resolve a deferred tool result by updating the placeholder tool_result message
  * with the real content and queueing the wake of its thread, in one transaction:
@@ -243,8 +400,8 @@ export function isBackgroundToolWake(
  * must pass, because a parent may reuse a call ID (#950). The `background`
  * marker is cleared so the row stops counting as in-flight.
  *
- * If the placeholder is not found (race: background work completed before the
- * loop persisted the placeholder), this only queues the wake.
+ * If an owner's placeholder is not stored yet, the result is held until it is
+ * (#955). Without an owner, a missing placeholder only queues the wake.
  *
  * Pass `eventBus` to push the recomputed in-flight count to subscribers
  * (`background:count`). The count is always re-derived from `messages`, never
@@ -271,6 +428,17 @@ export function resolveDeferredToolResult(
 	const { owner, interrupted = false, wake = true } = options;
 	withTx(db, () => {
 		const row = findBackgroundPlaceholderDeliveryState(db, threadId, callId, owner);
+		if (!row && owner) {
+			holdEarlyBackgroundResult(
+				db,
+				threadId,
+				owner,
+				{ content, is_error: isError, ...(extraMetadata ? { metadata: extraMetadata } : {}) },
+				!wake || interrupted,
+				siteId,
+			);
+			return;
+		}
 		if (row) {
 			// Drop the `background` key rather than setting it false: the in-flight
 			// query counts rows that CARRY the marker, and writeMessageMetadata merges
@@ -287,7 +455,13 @@ export function resolveDeferredToolResult(
 				{
 					content,
 					exit_code: isError ? 1 : 0,
-					metadata: JSON.stringify({ ...rest, ...extraMetadata, background_delivered: true }),
+					metadata: JSON.stringify({
+						...rest,
+						...extraMetadata,
+						// An unlabelled row is recognised by its text, which is now replaced.
+						...(owner && "auxThread" in owner ? { aux_thread: owner.auxThread } : {}),
+						background_delivered: true,
+					}),
 				},
 				siteId,
 			);
@@ -296,6 +470,7 @@ export function resolveDeferredToolResult(
 
 		const payload = JSON.stringify({
 			call_id: callId,
+			...(owner ? { background: true } : {}),
 			...(owner && "executionId" in owner && !interrupted ? { background_tool: true } : {}),
 		});
 		const enqueue = (key: string) =>
@@ -773,6 +948,7 @@ function claimPendingWhere(
 			.query(
 				`SELECT id, payload, created_at FROM durable_work
 				 WHERE ${scope} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				   AND ${claimableNow(db, threadId)}
 				 ORDER BY created_at, rowid`,
 			)
 			.all(threadId) as DispatchRow[];
@@ -874,14 +1050,16 @@ export function resetProcessingDurableDispatchForThread(db: Database, threadId: 
  * `tool_result` rows alone do not count while the turn still waits on another
  * client call (#947): resuming then would run inference with an unanswered
  * tool call. A user message or notification still runs at once and takes the
- * held results with it.
+ * held results with it. Background results do not count while a scheduled run is
+ * live on the thread ({@link holdBackgroundWakes}).
  */
 export function hasPending(db: Database, threadId: string): boolean {
 	const row = db
 		.query(
 			`SELECT COUNT(*) AS c, SUM(json_extract(payload, '$.event_type') IS NOT '${TOOL_RESULT}') AS other
 			 FROM durable_work
-			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?`,
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+			   AND ${claimableNow(db, threadId)}`,
 		)
 		.get(threadId) as { c: number; other: number | null };
 	if (row.c === 0) return false;
@@ -919,14 +1097,27 @@ export function acknowledgeToolResultForCall(db: Database, threadId: string, cal
 /**
  * Retire every pending `tool_result` re-wake for a thread the user cancelled
  * (#947), so results already stored cannot restart it. The results stay in
- * `messages` for the next turn. Returns the number retired.
+ * `messages` for the next turn. A background result still held for its
+ * placeholder (#955) is stored with it, without a wake. Returns the number retired.
  */
 export function cancelToolResultWakes(db: Database, threadId: string): number {
-	return db.run(
+	const now = new Date().toISOString();
+	// `|| ''` keeps the nested payload a JSON string rather than an object.
+	const held = db.run(
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL,
+		   payload = json_set(payload, '$.event_payload',
+		     json_set(json_extract(payload, '$.event_payload'), '$.silent', json('true')) || '')
+		 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'
+		   AND idempotency_key GLOB '${HELD_RESULT_KEY_PREFIX}*'
+		   AND json_extract(payload, '$.thread_id') = ?`,
+		[now, threadId],
+	).changes;
+	const wakes = db.run(
 		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
 		 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'
 		   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
 		   AND json_extract(payload, '$.thread_id') = ?`,
-		[new Date().toISOString(), threadId],
+		[now, threadId],
 	).changes;
+	return held + wakes;
 }

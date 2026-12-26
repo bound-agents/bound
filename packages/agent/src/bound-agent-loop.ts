@@ -17,7 +17,9 @@ import {
 	recordTurn,
 	recordTurnRelayMetrics,
 	resolveRelayConfig,
+	takeEarlyBackgroundResult,
 	updateRow,
+	withTx,
 } from "@bound/core";
 import type {
 	ChatParams,
@@ -3719,26 +3721,43 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const metadata: Record<string, unknown> = { ...result.metadata };
 			if (result.mcpApp) metadata.mcp_app = result.mcpApp;
 			if (result.mcpCalls && result.mcpCalls.length > 0) metadata.mcp_calls = result.mcpCalls;
-			if (result.deferred) metadata.background = true;
-			const toolResultMsgId = insertThreadMessage(
-				this.ctx.db,
-				{
-					threadId: this.config.threadId,
-					role: "tool_result",
-					content: result.content,
-					hostOrigin: this.ctx.siteId,
-					modelId: frame.resolution.modelId,
-					toolName: toolCall.id,
-					exitCode: result.exitCode,
-					metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
-				},
-				this.ctx.siteId,
-			);
+			let { content, exitCode } = result;
+			const toolResultMsgId = withTx(this.ctx.db, () => {
+				if (result.deferred) {
+					// The work may have finished while a slower call of this turn ran (#955).
+					const early = takeEarlyBackgroundResult(
+						this.ctx.db,
+						this.config.threadId,
+						toolCall.id,
+						result.metadata,
+					);
+					if (early) {
+						({ content, exitCode } = early);
+						Object.assign(metadata, early.metadata);
+					} else {
+						metadata.background = true;
+					}
+				}
+				return insertThreadMessage(
+					this.ctx.db,
+					{
+						threadId: this.config.threadId,
+						role: "tool_result",
+						content,
+						hostOrigin: this.ctx.siteId,
+						modelId: frame.resolution.modelId,
+						toolName: toolCall.id,
+						exitCode,
+						metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+					},
+					this.ctx.siteId,
+				);
+			});
 			this.broadcastMessage(toolResultMsgId);
 			this.messagesCreated++;
 			frame.messages.push({
 				role: "tool_result",
-				content: parseContentBlocks(result.content),
+				content: parseContentBlocks(content),
 				tool_use_id: toolCall.id,
 			});
 		}

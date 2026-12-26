@@ -230,7 +230,7 @@ function seedBackgroundAux(
 			id: randomUUID(),
 			thread_id: opts.parentThreadId,
 			role: "tool_result",
-			content: "[running in background]",
+			content: `Auxiliary agent 'worker' queued on thread ${opts.auxThreadId} — running in background. Result will arrive when complete.`,
 			model_id: null,
 			tool_name: opts.callId,
 			created_at: now,

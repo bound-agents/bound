@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	BACKGROUND_RESULT_EVENT,
 	type DispatchEntry,
 	findIntrospectRequestByCorrelationId,
 	findMessageById,
@@ -57,6 +58,13 @@ export function formatNotification(payload: Record<string, unknown>): string {
 				payload,
 				buildIntrospectNotificationPrefix(String(payload.source_thread ?? "unknown")),
 			)} ${payload.content ?? ""}`.trim();
+		case BACKGROUND_RESULT_EVENT:
+			// The turn that started the work never stored its call (#955).
+			if (typeof payload.aux_thread === "string") {
+				return `${PROACTIVE_NOTIFICATION_PREFIX} A background auxiliary agent (thread ${payload.aux_thread}) finished. The turn that started it was cut off before its call was saved. Report:\n${payload.content ?? ""}`.trim();
+			}
+			// Raw tool output does not belong in a developer message.
+			return `${NOTIFICATION_TAG_PREFIX} Background execution ${payload.execution_id} finished, but the turn that started it was cut off before its call was saved, so its output is not available. Run it again if the output is still needed.`;
 		case MCP_AUTH_RESOLUTION_EVENT:
 			// `text` is `formatWakeText`'s output, already written for the model.
 			if (typeof payload.text === "string" && payload.text.trim().length > 0) {

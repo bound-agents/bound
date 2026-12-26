@@ -85,6 +85,7 @@ export {
 	acknowledgeClientToolCall,
 	acknowledgeToolResultForCall,
 	assignQueuedClientToolCallConnection,
+	BACKGROUND_RESULT_EVENT,
 	CLIENT_TOOL_CALL,
 	CLIENT_TOOL_CALL_EXPIRED,
 	cancelClientToolCalls,
@@ -111,6 +112,7 @@ export {
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
 	hasPendingClientToolCalls,
+	holdBackgroundWakes,
 	isBackgroundToolWake,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
@@ -119,6 +121,7 @@ export {
 	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
 	TOOL_RESULT,
+	takeEarlyBackgroundResult,
 	updateClaimedBy,
 } from "./dispatch";
 export {

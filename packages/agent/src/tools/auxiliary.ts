@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+	auxPlaceholderText,
 	enqueueMessage,
 	findActiveAgentByName,
 	findAgentByNameIncludingRetired,
@@ -449,7 +450,7 @@ async function handleInvoke(
 		// marker and preserves sibling keys.
 		return {
 			deferred: true,
-			description: `Auxiliary agent '${input.name}' queued on thread ${threadId} — running in background. Result will arrive when complete.`,
+			description: auxPlaceholderText(input.name, threadId),
 			metadata: { aux_thread: threadId },
 		};
 	}
