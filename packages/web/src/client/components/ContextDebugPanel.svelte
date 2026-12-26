@@ -21,6 +21,7 @@
 		"model-change": "model changed",
 		"history-changed": "earlier message edited or added",
 		"source-redacted": "quoted memory or summary redacted",
+		"read-scope-change": "file read access changed",
 		"orphaned-tool-call": "unanswered tool call",
 		"purge-message": "history purged",
 		"budget-exceeded": "exceeded budget after compaction",
