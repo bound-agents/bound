@@ -9,6 +9,7 @@ import {
 } from "./cleanup-stale-files";
 import { buildDetectorSection } from "./heartbeat-detectors";
 import { logSlowStep } from "./slow-step";
+import { describeListedThreadAgent, threadReader, toOneLine } from "./thread-identity";
 import {
 	outboxAuditSteps,
 	shouldRunOutboxAuditValidation,
@@ -23,7 +24,13 @@ import { drainValidationInBatches } from "./validation/validation-batches";
 const DEFAULT_INSTRUCTIONS =
 	"Review system state. If advisories need attention, address them. If tasks have failed, investigate. Otherwise, note what you observed.";
 
-type HeartbeatOptions = { siteId?: string; logger?: Logger; taskId?: string };
+type HeartbeatOptions = {
+	siteId?: string;
+	logger?: Logger;
+	taskId?: string;
+	/** The firing's execution thread; says whose threads the listing reads as its own. */
+	threadId?: string;
+};
 
 /** Per-row outbox-audit violations logged per run; the rest are summarized. */
 const OUTBOX_AUDIT_LOG_SAMPLE_CAP = 10;
@@ -106,7 +113,9 @@ export function buildHeartbeatContext(
 	const instructions = timed("standing-instructions", () => loadStandingInstructions(db));
 	const advisorySection = timed("advisory-section", () => buildAdvisorySection(db, lastRunAt));
 	const taskSection = timed("task-section", () => buildTaskSection(db, lastRunAt));
-	const threadSection = timed("thread-section", () => buildThreadSection(db, lastRunAt));
+	const threadSection = timed("thread-section", () =>
+		buildThreadSection(db, lastRunAt, options?.threadId),
+	);
 	const detectorSection = timed("detectors", () => buildDetectorSection(db));
 
 	return `You are running a scheduled heartbeat check.
@@ -317,15 +326,17 @@ function buildTaskSection(db: Database, lastRunAt: string | null): string {
 interface ThreadActivityRow {
 	id: string;
 	title: string | null;
+	agent_id: string | null;
+	user_id: string;
 	msg_count: number;
 }
 
-function buildThreadSection(db: Database, lastRunAt: string | null): string {
+function buildThreadSection(db: Database, lastRunAt: string | null, threadId?: string): string {
 	if (!lastRunAt) return "First heartbeat run - no previous check to compare against.";
 
 	const threads = db
 		.prepare(
-			`SELECT t.id, t.title,
+			`SELECT t.id, t.title, t.agent_id, t.user_id,
 			        (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id AND m.created_at > ?) as msg_count
 			 FROM threads t
 			 WHERE t.deleted = 0
@@ -337,7 +348,15 @@ function buildThreadSection(db: Database, lastRunAt: string | null): string {
 
 	if (threads.length === 0) return "No thread activity since last check.";
 
+	const reader = threadReader(db, threadId);
 	return threads
-		.map((t) => `- ${t.title ?? "(untitled)"}: ${t.msg_count} new message(s)`)
+		.map((t) => {
+			// The label leads in its own field and the title is quoted on one line, so
+			// a title can neither claim a label nor start a row.
+			const agent =
+				describeListedThreadAgent(db, t, reader) ?? (reader.userId ? "another user" : "unknown");
+			const title = JSON.stringify(toOneLine(t.title ?? "(untitled)"));
+			return `- [${agent}] ${title}: ${t.msg_count} new message(s)`;
+		})
 		.join("\n");
 }

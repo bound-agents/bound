@@ -9,7 +9,8 @@ allowed_tools: skill
 An auxiliary agent is a durable, persona-scoped identity with its own memory
 namespace. Its persona **replaces** the main agent's persona in the child
 thread — the identity speaks as itself. Definitions are cheap and durable;
-invocations are ephemeral errands.
+invocations are ephemeral errands. An aux agent is someone else, unlike your
+own other threads: report its work as its work, under its name.
 
 ## The dividing line: persona vs errand
 

@@ -21,6 +21,7 @@ import {
 	findToolResultByThreadAndCallId,
 	findUnresolvedBackgroundPlaceholder,
 	getLatestChangeLogHlcForRows,
+	listLiveMainSenderUserMessageIdsByThread,
 	listLiveMainSenderUserMessagesByThread,
 	listLiveMessageDeltaByThreadSince,
 	listLiveMessageProjectionByThreadNewestFirst,
@@ -212,6 +213,24 @@ describe("messages repository finders", () => {
 				"a",
 				"b",
 			]);
+		});
+	});
+
+	describe("listLiveMainSenderUserMessageIdsByThread", () => {
+		const metadata = JSON.stringify({ sender_role: "main" });
+
+		it("returns bare ids of the errands after the summary cursor", () => {
+			const at = "2026-01-01T00:00:02.000Z";
+			seed(db, { id: "before", created_at: "2026-01-01T00:00:01.000Z", metadata });
+			seed(db, { id: "a", created_at: at, metadata });
+			seed(db, { id: "b", created_at: at, metadata });
+			seed(db, { id: "later", created_at: "2026-01-01T00:00:03.000Z", metadata });
+			seed(db, { id: "operator", created_at: "2026-01-01T00:00:03.000Z" });
+
+			expect(
+				listLiveMainSenderUserMessageIdsByThread(db, THREAD, { createdAt: at, id: "a" }),
+			).toEqual([{ id: "b" }, { id: "later" }]);
+			expect(listLiveMainSenderUserMessageIdsByThread(db, THREAD, null)).toHaveLength(4);
 		});
 	});
 

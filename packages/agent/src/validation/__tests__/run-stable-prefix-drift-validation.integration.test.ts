@@ -185,6 +185,20 @@ describe("runStablePrefixDriftValidation (integration)", () => {
 		expect(report.collectDriftCount).toBe(0);
 	});
 
+	it("treats an agents row as covering: thread labels name the agent", () => {
+		const t0 = new Date(NOW - 30 * 60 * 1000).toISOString();
+		const tMid = new Date(NOW - 27 * 60 * 1000).toISOString();
+		const t1 = new Date(NOW - 25 * 60 * 1000).toISOString();
+		insertColdTurn(db, "turn-1", "thread-A", t0, "hash-old", "fp-old");
+		insertColdTurn(db, "turn-2", "thread-A", t1, "hash-new", "fp-new");
+		seedRetainedHistory(db, t0);
+		insertChangeLog(db, "agents", tMid);
+
+		const report = runStablePrefixDriftValidation(db, SITE_ID, NOW);
+		expect(report.pairsExamined).toBe(1);
+		expect(report.collectDriftCount).toBe(0);
+	});
+
 	it("does NOT pair turns across the cache TTL window", () => {
 		// Two cold rebuilds 90 minutes apart — past the 60-minute pair
 		// window. No pair, no drift, regardless of hash differences.

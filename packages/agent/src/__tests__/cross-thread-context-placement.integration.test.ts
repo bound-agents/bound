@@ -156,7 +156,7 @@ describe("cross-thread summary context placement", () => {
 		expect(result.systemPrompt).toContain(
 			"## Cross-thread context — recent activity from other threads",
 		);
-		expect(result.systemPrompt).toContain("### Sibling A");
+		expect(result.systemPrompt).toContain('<thread-summary agent="you" title="Sibling A">');
 		expect(result.systemPrompt).toContain(siblingSummary);
 		expect(developerTail(result)).not.toContain(siblingSummary);
 		// The sibling summary is stable, but its live boundless attachment remains
@@ -194,7 +194,7 @@ describe("cross-thread summary context placement", () => {
 		expect(developerTail(result)).toContain(
 			"## Cross-thread context — recent activity from other threads",
 		);
-		expect(developerTail(result)).toContain("### Sibling B");
+		expect(developerTail(result)).toContain('<thread-summary agent="you" title="Sibling B">');
 		expect(developerTail(result)).toContain(siblingSummary);
 	});
 });

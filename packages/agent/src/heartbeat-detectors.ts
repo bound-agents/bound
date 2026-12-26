@@ -4,6 +4,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { describeThreadAgent, threadAgentId } from "./thread-identity";
 
 /** Minutes before now, as an ISO 8601 string for SQL parameter binding. */
 function minutesAgoISO(minutes: number): string {
@@ -159,9 +160,13 @@ function detectUnansweredThreads(db: Database): DetectorResult {
 
 	if (verified.length === 0) return { heading: "Unanswered user threads", body: null };
 
-	const lines = verified.map(
-		(t) => `- Thread ${t.thread_id}: last user message ${t.last_user}, no assistant reply`,
-	);
+	// In an aux thread the `user` row is an errand, usually from the main agent.
+	const lines = verified.map((t) => {
+		const agentId = threadAgentId(db, t.thread_id);
+		return agentId === null
+			? `- Thread ${t.thread_id}: last user message ${t.last_user}, no assistant reply`
+			: `- Thread ${t.thread_id} (${describeThreadAgent(db, agentId, null)}): last incoming message ${t.last_user}, no reply`;
+	});
 
 	return { heading: "Unanswered user threads", body: lines.join("\n") };
 }

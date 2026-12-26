@@ -5,7 +5,7 @@ Your live tool declarations are the source of truth for which tools exist in thi
 ## Tool families
 
 1. **Native agent tools** — JSON-schema tools built into Bound (`packages/agent/src/tools/index.ts`). The main agent gets the whole set; an auxiliary agent gets the set minus the capability boundary below, further narrowed by the identity's optional `tools` allowlist.
-2. **Server VFS and sandbox tools (`bms_*`)** — act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest. A scheduled task firing arrives as a `<task-wakeup>` developer message carrying the run number and payload; earlier firings in the thread appear as one-line collapsed markers.
+2. **Server VFS and sandbox tools (`bms_*`)** — act on the synced database-backed VFS; `bms_bash` runs in the `unkernel` Linux guest. A scheduled task firing arrives as a `<task-wakeup>` developer message carrying the run number and payload; earlier firings in the thread appear as one-line collapsed markers. `scheduled_by="you"` means you scheduled it, and `origin_thread` is the thread the task was recorded against, which can differ from the thread that scheduled it; without these attributes, the system or an integration did.
 3. **Client workspace tools (`boundless_*`)** — present only while a `boundless` TUI, `--acp`, or `--workspace` session is attached, relayed automatically when the loop runs on another host. They act on the operator's host checkout, not the VFS. The shell tool is `boundless_shell` on every platform; each satellite runs it with its own shell, and `boundless_shell_info` reports which. It may be absent when an identity's allowlist withholds it.
 4. **Platform connector tools and MCP commands** — connectors register `connector` plus platform tools scoped by thread binding (`references/connectors.md`). Connected MCP servers expose CLI commands inside `bms_bash`, listed under `### Additional MCP Commands` in `## Orientation`.
 
@@ -38,6 +38,8 @@ Conversation reads follow the calling thread's owner. The system/operator princi
 ### `notify`
 
 Sends a message to another live thread owned by the same user and triggers inference there, routed to the host holding that thread's live client session. By default it waits for the correlated reply (up to `timeout`) and returns early if the target turn errors or aborts; a timeout leaves the message queued. `background: true` returns once the message is queued; use it for nudges and reminders.
+
+Delivery names the sender from the receiver's side: a note between your own threads arrives as `from your own thread <id>`, and an aux agent sees `from the main agent's thread <id>`. The user wrote neither. When passing on something the user said, say so in the message.
 
 It refuses self-targets, cross-user targets, and aux threads with no `AuxAgentLoop` running on this host. A running aux thread receives the message before its next model call and never replies, so delivery there is always background. A `boundless` target with no live session still queues, with a warning that client tools wait for reconnect.
 

@@ -26,7 +26,7 @@
  *     between renders).
  *
  *   - **Collect drift** (`collect:`): different input fingerprint,
- *     no `change_log` row covering `semantic_memory | skills | hosts`
+ *     no `change_log` row covering `semantic_memory | skills | hosts | agents`
  *     or a sibling thread's `threads.summary` change between the two
  *     fingerprints' collect instants (`stablePrefixRenderedAt`; a cache
  *     hit's fingerprint was collected at its original render, not at the
@@ -338,6 +338,8 @@ export function shouldRunStablePrefixDriftValidation(db: Database, nowMs: number
  *     but does not move the fingerprint, so it never triggers a
  *     finding.
  *
+ *   - `agents`: aux names label the threads in the cross-thread seed (#724).
+ *
  *   - `threads`: cross-thread summaries (`threads.summary`) seed the
  *     stable channel and are folded into the input fingerprint, so a
  *     sibling thread's summary update is a covering write. Only that
@@ -356,7 +358,7 @@ export function shouldRunStablePrefixDriftValidation(db: Database, nowMs: number
  *     this list — the JSDoc on `StableVolatileInputs` makes the
  *     boundary explicit.
  */
-const STABLE_SIDE_TABLES = ["semantic_memory", "skills", "hosts"] as const;
+const STABLE_SIDE_TABLES = ["semantic_memory", "skills", "hosts", "agents"] as const;
 
 /**
  * Coverage verdict for one drifted pair's window:

@@ -348,6 +348,33 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		}
 	});
 
+	it("reads the heartbeat thread list from the firing's execution thread", async () => {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		const siblingId = randomUUID();
+		insertThread(threadId);
+		insertThread(siblingId);
+		db.run("UPDATE threads SET title = 'Sibling work' WHERE id = ?", [siblingId]);
+		insertMessage(randomUUID(), siblingId, "assistant", "done");
+		insertTask({ id: taskId, type: "heartbeat", threadId, nextRunAt: new Date().toISOString() });
+		db.run("UPDATE tasks SET last_run_at = ? WHERE id = ?", [
+			new Date(Date.now() - 3_600_000).toISOString(),
+			taskId,
+		]);
+
+		const { stop } = new Scheduler(makeCtx(), recordingFactory([])).start(10);
+		try {
+			await waitFor(() => taskRow(taskId).run_count === 1);
+		} finally {
+			stop();
+		}
+
+		const delivered = db
+			.query("SELECT content FROM messages WHERE thread_id = ?")
+			.all(threadId) as Array<{ content: string }>;
+		expect(delivered.map((m) => m.content).join("\n")).toContain('- [you] "Sibling work": 1');
+	});
+
 	it("excludes the lease settle wait from scheduler preflight timing", async () => {
 		const taskId = randomUUID();
 		const threadId = randomUUID();

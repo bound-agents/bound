@@ -18,7 +18,11 @@ export interface FileModificationNoticeRow {
 	/** semantic_memory.value — the modifying thread id. */
 	thread_id: string;
 	thread_title: string | null;
-	/** threads.host_origin (a site_id, host_name, or "localhost:port"). */
+	/** The aux identity that ran the thread; null for the main agent or an unknown thread. */
+	agent_id: string | null;
+	/** threads.user_id; null only for an unknown thread. */
+	user_id: string | null;
+	/** threads.host_origin (a site_id, host_name, or "localhost:port"); null only for an unknown thread. */
 	host_origin: string | null;
 	/** hosts.host_name resolved from host_origin via the site_id JOIN. */
 	host_name: string | null;
@@ -62,6 +66,8 @@ export function listFileModificationNotices(
 				"sm.key as key",
 				"sm.value as thread_id",
 				"t.title as thread_title",
+				"t.agent_id as agent_id",
+				"t.user_id as user_id",
 				"t.host_origin as host_origin",
 				"h.host_name as host_name",
 			])

@@ -48,8 +48,10 @@ import type { StableVolatileInputs } from "./types";
  * Version 3: the per-thread cache and the cold path render through one
  * renderer (stripped `_summary:` cluster names, skill index from the live
  * skills table, no empty `<available_skills>` block).
+ *
+ * Version 4: Scenario A's summaries name the agent that ran each thread (#724).
  */
-export const STABLE_PREFIX_DRIFT_VERSION = 3;
+export const STABLE_PREFIX_DRIFT_VERSION = 4;
 
 /**
  * Length of the truncated hex digest stored on `context_debug`.

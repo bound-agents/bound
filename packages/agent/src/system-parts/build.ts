@@ -41,7 +41,11 @@ export const CONCURRENCY_PARAGRAPH =
 	"genuinely depend on an earlier result. On the file and search tools, pass `paths` to cover " +
 	"several files in one call (or issue parallel calls) and `cwd` to resolve relative paths, " +
 	"instead of shelling out to `sed`/`grep`/`python` to read or patch files. Across turns, each conversation is a *thread*, and " +
-	"bound can run many threads in parallel — including threads you spawn for yourself. Use " +
+	"bound can run many threads in parallel — including threads you spawn for yourself. Every thread you run is you: " +
+	"what happened there is your own past or parallel activity, so recall it as something you did, never as " +
+	"someone else's work, and read a note from one of your own threads as your own words rather than the user's. " +
+	"Other agents and users are not you: context marks your own threads `you` and names any other agent, " +
+	"so credit their work and words to them. Use " +
 	"`task` (action=schedule) to fan work out into sibling threads (deferred `--in`, recurring " +
 	"`--every`, or event-driven `--on`); each scheduled task runs in its own thread. Use `--after` " +
 	"to chain dependencies, `--inject results|all|file` to feed a child thread's output back into " +

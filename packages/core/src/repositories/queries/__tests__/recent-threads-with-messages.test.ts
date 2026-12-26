@@ -96,11 +96,12 @@ describe("recent-threads-with-messages finder", () => {
 				title: "Deploy chat",
 				color: 3,
 				last_message_at: "2026-02-02T00:00:00.000Z",
+				agent_id: null,
 				summary: "discussed the deploy",
 			} satisfies RecentThreadWithMessagesRow);
 			// Exact key set — guards against projection drift.
 			expect(Object.keys(rows[0]).sort()).toEqual(
-				["color", "id", "last_message_at", "summary", "title"].sort(),
+				["agent_id", "color", "id", "last_message_at", "summary", "title"].sort(),
 			);
 		});
 

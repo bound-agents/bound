@@ -5,6 +5,7 @@ import { z } from "zod";
 import { isAuxLoopRunning } from "../aux-agent-loop.js";
 import { clientSessionWakeupWarning } from "../delegation.js";
 import { callerActingIdentities } from "../task-ownership.js";
+import { describeThreadAgent } from "../thread-identity.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { routeNotificationWakeup } from "../wakeup-routing.js";
 import { defineToolSchema } from "./tool-schema";
@@ -49,7 +50,7 @@ function pollIntervalMs(): number {
 export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"notify",
-		"Send a message to another thread and trigger inference there. By default waits for that thread's reply and returns it (up to `timeout`); pass `background: true` to enqueue and return immediately. When composing messages, use 'we' and 'our' — you are both the sender and the receiver. Check that the target thread has the capabilities to act on the message before using this.",
+		"Send a message to another thread and trigger inference there. By default waits for that thread's reply and returns it (up to `timeout`); pass `background: true` to enqueue and return immediately. In your own threads you are both the sender and the receiver: write a note to yourself, and say so when you are passing on something the user said. An aux thread belongs to a different agent, which sees the message as coming from the main agent. Check that the target thread has the capabilities to act on the message before using this.",
 		notifySchema,
 	);
 
@@ -100,7 +101,10 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 				// for it (#294). Only a loop running here drains the queue between
 				// turns, so anything else would strand the row while this tool
 				// reported success.
-				const isAuxTarget = Boolean(findThreadAgentIdById(ctx.db, thread.id)?.agent_id);
+				const targetAgentId = findThreadAgentIdById(ctx.db, thread.id)?.agent_id ?? null;
+				const isAuxTarget = targetAgentId !== null;
+				// #724: who sent this, as the receiving agent knows them.
+				const sender = describeThreadAgent(ctx.db, ctx.agentId ?? null, targetAgentId);
 				if (isAuxTarget && !isAuxLoopRunning(thread.id)) {
 					return `Error: aux thread ${thread_id} has no loop running on this host, so nothing would deliver the notification. Not enqueued.`;
 				}
@@ -124,6 +128,7 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 						{
 							type: "proactive",
 							source_thread: ctx.threadId ?? null,
+							sender,
 							content: message.trim(),
 							notification_id: randomUUID(),
 						},
@@ -153,6 +158,7 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 						type: "introspect",
 						correlation_id: correlationId,
 						source_thread: ctx.threadId ?? null,
+						sender,
 						content: message,
 						notification_id: randomUUID(),
 					},

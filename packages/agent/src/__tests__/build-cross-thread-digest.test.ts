@@ -184,6 +184,7 @@ describe("buildCrossThreadDigest", () => {
 		expect(entry1).toEqual({
 			threadId: threadId2,
 			title: "Second Thread",
+			agent: "you",
 			messageCount: 3,
 			lastUpdatedAt: ts2New,
 		});
@@ -191,6 +192,7 @@ describe("buildCrossThreadDigest", () => {
 		expect(entry2).toEqual({
 			threadId: threadId1,
 			title: "First Thread",
+			agent: "you",
 			messageCount: 5,
 			lastUpdatedAt: ts1Old,
 		});

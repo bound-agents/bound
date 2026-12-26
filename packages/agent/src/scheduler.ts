@@ -2071,6 +2071,7 @@ export class Scheduler {
 						siteId: this.ctx.siteId,
 						logger: this.ctx.logger,
 						taskId: task.id,
+						threadId,
 					});
 					const lease = verifyLeaseStillHeld(this.ctx.db, task.id, this.ctx.siteId, leaseId);
 					if (!lease.held) {

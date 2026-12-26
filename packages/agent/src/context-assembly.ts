@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import {
-	type CrossThreadSummaryRow,
 	countActiveMemory,
 	countLiveMessagesByThread,
 	findActiveSkillIdAndRootByName,
@@ -71,7 +70,11 @@ import {
 	STABLE_PREFIX_DRIFT_VERSION,
 	type StableSubsectionCache,
 } from "./stable-prefix";
-import { describeSummaryState } from "./summary-extraction";
+import {
+	describeSummaryState,
+	type LabeledThreadSummary,
+	labelThreadSummaries,
+} from "./summary-extraction";
 import {
 	buildCrossThreadDigest,
 	buildParentSummaryMap,
@@ -667,9 +670,9 @@ interface VolatileSectionInputs {
 	staleChildrenMap: ReturnType<typeof buildStaleChildrenMap>;
 	parentSummaryMap: ReturnType<typeof buildParentSummaryMap>;
 	/** Scenario A: frozen sibling-summary seed placed on the stable channel. */
-	stableCrossThreadSummaries: CrossThreadSummaryRow[];
+	stableCrossThreadSummaries: LabeledThreadSummary[];
 	/** Scenario B: sibling-summary delta placed on the varying developer tail. */
-	varyingCrossThreadSummaries: CrossThreadSummaryRow[];
+	varyingCrossThreadSummaries: LabeledThreadSummary[];
 	digest: ReturnType<typeof buildCrossThreadDigest>;
 	advisories: ReturnType<typeof loadAppliedAdvisoriesForLiveState>;
 	friction: ReturnType<typeof loadFrictionForLiveState>;
@@ -720,7 +723,7 @@ function loadSatellitesForLiveState(
 function splitCrossThreadSummaryPlacement(
 	threadState: ReturnType<typeof findThreadSummaryStateById>,
 	nowMs: number,
-	siblingSummaries: CrossThreadSummaryRow[],
+	siblingSummaries: LabeledThreadSummary[],
 ): Pick<VolatileSectionInputs, "stableCrossThreadSummaries" | "varyingCrossThreadSummaries"> {
 	if (
 		!threadState ||
@@ -802,13 +805,17 @@ function loadVolatileSectionInputs(args: {
 	// a freshness delta after inactivity on the varying developer tail.
 	const threadState = findThreadSummaryStateById(db, threadId);
 	const recencyCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
-	const allSiblingSummaries = listCrossThreadSummaries(db, userId, threadId, recencyCutoff);
+	const allSiblingSummaries = labelThreadSummaries(
+		db,
+		listCrossThreadSummaries(db, userId, threadId, recencyCutoff),
+		threadId,
+	);
 	const { stableCrossThreadSummaries, varyingCrossThreadSummaries } =
 		splitCrossThreadSummaryPlacement(threadState, nowMs, allSiblingSummaries);
 	const advisories = loadAppliedAdvisoriesForLiveState(db, nowMs);
 	const friction = loadFrictionForLiveState(db);
 	const satellites = loadSatellitesForLiveState(db, threadId, siteId, nowMs);
-	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName);
+	const fileEntries = loadFileModificationsForLiveState(db, threadId, siteId, hostName, userId);
 
 	const { taskDigestEntries, taskDigestLines, tiers } = withChildSpan(
 		"context.helper.build-volatile-enrichment",
@@ -867,7 +874,7 @@ function computeStablePrefixInputFingerprint(args: {
 	budgetPressure: boolean;
 	activeSkills: ReadonlyArray<{ name: string; description: string }>;
 	clusterModels: ReadonlyArray<ClusterModelView>;
-	stableCrossThreadSummaries: CrossThreadSummaryRow[];
+	stableCrossThreadSummaries: LabeledThreadSummary[];
 }): string {
 	// Route every fingerprint computation through the same pure
 	// projector (`projectStableVolatileInputs` in `stable-prefix/`).
@@ -940,9 +947,9 @@ interface ComposeVolatileSectionsParams {
 	parentSummaryMap: ReturnType<typeof buildParentSummaryMap>;
 	deltaKeys: Set<string>;
 	/** Scenario A's frozen new-thread seed, rendered before history. */
-	stableCrossThreadSummaries: CrossThreadSummaryRow[];
+	stableCrossThreadSummaries: LabeledThreadSummary[];
 	/** Scenario B's idle-thread delta, rendered in the developer tail. */
-	varyingCrossThreadSummaries: CrossThreadSummaryRow[];
+	varyingCrossThreadSummaries: LabeledThreadSummary[];
 	digest: ReturnType<typeof buildCrossThreadDigest>;
 	taskDigestEntries: LiveStateTaskEntry[];
 	fileEntries: ReturnType<typeof loadFileModificationsForLiveState>;
@@ -1281,11 +1288,10 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	// freshness delta after inactivity.
 	const coldThreadState = findThreadSummaryStateById(params.db, params.threadId);
 	const coldRecencyCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
-	const coldAllSiblingSummaries = listCrossThreadSummaries(
+	const coldAllSiblingSummaries = labelThreadSummaries(
 		params.db,
-		params.userId,
+		listCrossThreadSummaries(params.db, params.userId, params.threadId, coldRecencyCutoff),
 		params.threadId,
-		coldRecencyCutoff,
 	);
 	const { stableCrossThreadSummaries, varyingCrossThreadSummaries } =
 		splitCrossThreadSummaryPlacement(coldThreadState, nowMs, coldAllSiblingSummaries);
@@ -1317,6 +1323,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 		params.threadId,
 		params.siteId,
 		params.hostName,
+		params.userId,
 	);
 
 	// Query total memory count for VolatileContext return

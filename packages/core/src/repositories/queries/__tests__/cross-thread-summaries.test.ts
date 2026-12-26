@@ -93,6 +93,7 @@ describe("listCrossThreadSummaries", () => {
 			summary: "Summary A content",
 			summary_through: "2026-07-02T00:00:00.000Z",
 			last_message_at: "2026-07-02T12:00:00.000Z",
+			agent_id: null,
 		});
 		// Ordered by last_message_at DESC — sibling-a is more recent
 		expect(rows[0].id).toBe("sibling-a");
@@ -247,7 +248,7 @@ describe("listCrossThreadSummaries", () => {
 
 		expect(rows).toHaveLength(1);
 		expect(Object.keys(rows[0]).sort()).toEqual(
-			["id", "last_message_at", "summary", "summary_through", "title"].sort(),
+			["agent_id", "id", "last_message_at", "summary", "summary_through", "title"].sort(),
 		);
 	});
 

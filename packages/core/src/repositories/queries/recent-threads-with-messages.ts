@@ -7,6 +7,8 @@ export interface RecentThreadWithMessagesRow {
 	color: number;
 	last_message_at: string;
 	summary: string | null;
+	/** The aux identity that ran the thread, or null for the main agent. */
+	agent_id: string | null;
 }
 
 /**
@@ -23,7 +25,7 @@ export function listRecentThreadsWithMessages(
 		db,
 		queryBuilder
 			.selectFrom("threads")
-			.select(["id", "title", "color", "last_message_at", "summary"])
+			.select(["id", "title", "color", "last_message_at", "summary", "agent_id"])
 			.where("user_id", "=", userId)
 			.$if(Boolean(excludeThreadId), (qb) => qb.where("id", "!=", excludeThreadId as string))
 			.where("deleted", "=", 0)

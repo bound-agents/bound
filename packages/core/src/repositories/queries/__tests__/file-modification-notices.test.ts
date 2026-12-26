@@ -127,6 +127,8 @@ describe("listFileModificationNotices", () => {
 			key: "_internal.file_thread./etc/config",
 			thread_id: "thread-1",
 			thread_title: "Edited config",
+			agent_id: null,
+			user_id: "u1",
 			host_origin: "site-A",
 			host_name: "alpha",
 		});
@@ -147,6 +149,8 @@ describe("listFileModificationNotices", () => {
 			key: "_internal.file_thread./orphan.txt",
 			thread_id: "thread-missing",
 			thread_title: null,
+			agent_id: null,
+			user_id: null,
 			host_origin: null,
 			host_name: null,
 		});
@@ -168,6 +172,8 @@ describe("listFileModificationNotices", () => {
 			key: "_internal.file_thread./lonely.txt",
 			thread_id: "thread-2",
 			thread_title: "Lonely thread",
+			agent_id: null,
+			user_id: "u1",
 			host_origin: "site-ghost",
 			host_name: null,
 		});
@@ -228,6 +234,8 @@ describe("listFileModificationNotices", () => {
 			key: "_internal.file_thread./beta.txt",
 			thread_id: "thread-3",
 			thread_title: "Beta edit",
+			agent_id: null,
+			user_id: "u1",
 			host_origin: "site-B",
 			host_name: null,
 		});
@@ -388,6 +396,8 @@ describe("listFileModificationNotices", () => {
 			key: "_internal.file_thread./tomb.txt",
 			thread_id: "t-tomb",
 			thread_title: "tombstoned thread",
+			agent_id: null,
+			user_id: "u1",
 			host_origin: "site-A",
 			host_name: "alpha",
 		});

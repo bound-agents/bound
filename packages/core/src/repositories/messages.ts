@@ -335,20 +335,43 @@ export function listLiveMainSenderUserMessagesByThread(
 ): Array<{ id: string; content: string; created_at: string }> {
 	return getAll(
 		db,
-		queryBuilder
-			.selectFrom("messages")
+		liveMainSenderUserMessages(threadId)
 			.select(["id", "content", "created_at"])
-			.where("thread_id", "=", threadId)
-			.where("deleted", "=", 0)
-			.where("role", "=", "user")
-			.where(
-				sql<number>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.sender_role') = 'main' ELSE 0 END`,
-				"=",
-				1,
-			)
 			.orderBy("created_at", "asc")
 			.orderBy("id", "asc"),
 	);
+}
+
+/** Ids of those rows within the {@link listSummaryDeltaByThread} window, without their content. */
+export function listLiveMainSenderUserMessageIdsByThread(
+	db: Database,
+	threadId: string,
+	cursor: { createdAt: string; id: string } | null,
+): Array<{ id: string }> {
+	let q = liveMainSenderUserMessages(threadId).select("id");
+	if (cursor) {
+		const { createdAt, id } = cursor;
+		q = q.where((eb) =>
+			eb.or([
+				eb("created_at", ">", createdAt),
+				eb.and([eb("created_at", "=", createdAt), eb("id", ">", id)]),
+			]),
+		);
+	}
+	return getAll(db, q.orderBy("created_at", "asc").orderBy("id", "asc"));
+}
+
+function liveMainSenderUserMessages(threadId: string) {
+	return queryBuilder
+		.selectFrom("messages")
+		.where("thread_id", "=", threadId)
+		.where("deleted", "=", 0)
+		.where("role", "=", "user")
+		.where(
+			sql<number>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.sender_role') = 'main' ELSE 0 END`,
+			"=",
+			1,
+		);
 }
 
 /**

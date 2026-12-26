@@ -17,6 +17,8 @@ export interface CrossThreadSummaryRow {
 	summary: string;
 	summary_through: string;
 	last_message_at: string;
+	/** The aux identity that ran the thread, or null for the main agent. */
+	agent_id: string | null;
 }
 
 /**
@@ -41,7 +43,7 @@ export function listCrossThreadSummaries(
 		db,
 		queryBuilder
 			.selectFrom("threads")
-			.select(["id", "title", "summary", "summary_through", "last_message_at"])
+			.select(["id", "title", "summary", "summary_through", "last_message_at", "agent_id"])
 			.where("user_id", "=", userId)
 			.where("id", "!=", excludeThreadId)
 			.where("deleted", "=", 0)

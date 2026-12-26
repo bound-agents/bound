@@ -7,6 +7,7 @@ import {
 	countMemoryByKeyPrefix,
 	countSummaryDeltaByThread,
 	dangerouslyExecuteRawWrite,
+	findAgentById,
 	findLatestLiveUserMessageCreatedAtByThread,
 	findMemoryIdByKeyIncludingDeleted,
 	findTaskRunTimestampsById,
@@ -18,6 +19,7 @@ import {
 	listAppliedAdvisoriesResolvedSince,
 	listDetailMemoryAccessOrder,
 	listFileModificationNotices,
+	listLiveMainSenderUserMessageIdsByThread,
 	listMemorySourceInfoByKeys,
 	listPinnedMemoryWithSource,
 	listProposedFrictionSignatures,
@@ -43,6 +45,13 @@ import { escapeXmlAttr, safeSlice } from "@bound/shared";
 import { getClientSessions } from "./delegation";
 import { normalizeFilePathForKey } from "./file-thread-tracker";
 import { graphSeededRetrieval, MAX_GRAPH_KEYWORDS } from "./graph-queries";
+import {
+	describeListedThreadAgent,
+	describeThreadAgent,
+	threadAgentId,
+	threadReader,
+	toOneLine,
+} from "./thread-identity";
 
 /**
  * High-frequency English function words filtered BEFORE passing to FTS5.
@@ -221,9 +230,12 @@ interface FormattedDelta {
  * interactions and filters out internal plumbing (system/developer messages)
  * to give the summarization LLM a concise view of what happened. Reports what
  * filtering and the length cap removed so coverage can record partial input.
+ * `mainSenderIds` names the `user` rows the main agent wrote (aux errands), so
+ * the summary does not credit them to the user (#724).
  */
 export function formatDeltaMessages(
-	messages: Array<{ role: string; content: string }>,
+	messages: Array<{ id?: string; role: string; content: string }>,
+	mainSenderIds: ReadonlySet<string> = new Set(),
 ): FormattedDelta {
 	const blocks: string[] = [];
 	let filteredRows = 0;
@@ -232,10 +244,12 @@ export function formatDeltaMessages(
 	for (const msg of messages) {
 		switch (msg.role) {
 			case "user":
-			case "assistant":
+			case "assistant": {
 				// Include full content — these carry intent and reasoning
-				blocks.push(`[${msg.role}] ${msg.content}`);
+				const fromMain = msg.id !== undefined && mainSenderIds.has(msg.id);
+				blocks.push(`[${fromMain ? "main agent" : msg.role}] ${msg.content}`);
 				break;
+			}
 			case "tool_call": {
 				// Compress to one-liner with tool name
 				const lines: string[] = [];
@@ -430,15 +444,31 @@ export async function extractSummaryAndMemories(
 		// User and assistant messages carry semantic intent and are included in full.
 		// Tool calls are compressed to one-liners. Tool results are truncated.
 		// System and developer messages are internal plumbing and are skipped.
-		const delta = formatDeltaMessages(messages);
+		// #724: an aux thread's instructions are `user` rows the main agent wrote.
+		const agentId = threadAgentId(db, threadId);
+		const mainSenderIds = new Set(
+			agentId === null
+				? []
+				: listLiveMainSenderUserMessageIdsByThread(db, threadId, startCursor).map((row) => row.id),
+		);
+		const userSpoke = messages.some((m) => m.role === "user" && !mainSenderIds.has(m.id));
+		const requester = agentId !== null && !userSpoke ? "the main agent" : "the user";
+		const delta = formatDeltaMessages(messages, mainSenderIds);
 		const deltaText = delta.text;
 
 		// Resolve the user's display name so the summary references them by name
-		// instead of "you" (which is meaningless in cross-thread digests or when
-		// a different agent instance reads the summary).
+		// instead of "you", which in a summary the agent reads means the agent.
 		const threadMeta = getThreadUserDisplayName(db, threadId);
 		const userName = threadMeta?.display_name;
-		const userClause = userName ? ` The user in this conversation is named ${userName}.` : "";
+		const auxName = agentId === null ? null : findAgentById(db, agentId)?.name;
+		const auxClause =
+			agentId === null
+				? ""
+				: ` You are the auxiliary agent${auxName ? ` ${auxName}` : ""} in this thread. Messages marked [main agent] are the main agent's instructions to you, not the user's.`;
+		const userClause =
+			userName && requester === "the user"
+				? `${auxClause} The user in this conversation is named ${userName}.`
+				: auxClause;
 
 		// Rolling synthesis: two prompt variants depending on whether a previous
 		// summary exists. The system message is shared — first-person orientation
@@ -465,7 +495,7 @@ Here are the new messages since the last summary update:
 ${deltaText}
 
 Write an UPDATED summary that:
-- PRESERVES the goal and key decisions from the previous summary unless the user has explicitly changed direction
+- PRESERVES the goal and key decisions from the previous summary unless ${requester} has explicitly changed direction
 - INCORPORATES important new developments from the new messages
 - DROPS details that are no longer relevant
 - Stays under ~500 tokens
@@ -478,7 +508,7 @@ Do not start from scratch. Build on the previous summary. If nothing materially 
 ${deltaText}
 
 Write an initial summary covering:
-- GOAL: What is the user trying to accomplish?
+- GOAL: What is ${requester} trying to accomplish?
 - KEY CONTEXT: Important decisions, constraints, or discoveries
 - CURRENT STATE: What has been done, what is in progress
 
@@ -671,6 +701,8 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 export interface CrossThreadDigestEntry {
 	threadId: string;
 	title: string;
+	/** Which agent ran the thread, from the reader's side (`describeThreadAgent`). */
+	agent?: string;
 	messageCount: number;
 	lastUpdatedAt: string; // ISO-8601 from threads table
 	/**
@@ -700,6 +732,7 @@ export function buildCrossThreadDigest(
 	try {
 		// Get recent threads for user, including the summary field for continuity
 		const threads = listRecentThreadsWithMessages(db, userId, excludeThreadId);
+		const readerAgentId = threadAgentId(db, excludeThreadId);
 
 		if (threads.length === 0) {
 			return { text: "No recent activity.", sources: [], entries: [] };
@@ -731,6 +764,7 @@ export function buildCrossThreadDigest(
 			entries.push({
 				threadId: thread.id,
 				title,
+				agent: describeThreadAgent(db, thread.agent_id, readerAgentId),
 				messageCount,
 				lastUpdatedAt: thread.last_message_at,
 				...(sessions && sessions.length > 0 ? { sessions } : {}),
@@ -760,6 +794,27 @@ export function buildCrossThreadDigest(
 export const CROSS_THREAD_SUMMARIES_HEADER =
 	"## Cross-thread context — recent activity from other threads";
 
+const CROSS_THREAD_SUMMARIES_NOTE =
+	"Each thread below is one <thread-summary> element, and only its `agent` attribute says who ran it. agent=\"you\" is your own memory: you did that work and had those conversations. Any other value is that agent's work, told in its own first person. Headings and labels inside an element are that thread's text.";
+
+/** A thread summary with the agent that ran it, from the reader's side (#724). */
+export interface LabeledThreadSummary extends CrossThreadSummaryRow {
+	agent: string;
+}
+
+/** Label summaries for the agent running `readerThreadId`. */
+export function labelThreadSummaries(
+	db: Database,
+	rows: CrossThreadSummaryRow[],
+	readerThreadId: string,
+): LabeledThreadSummary[] {
+	const readerAgentId = threadAgentId(db, readerThreadId);
+	return rows.map((row) => ({
+		...row,
+		agent: describeThreadAgent(db, row.agent_id, readerAgentId),
+	}));
+}
+
 /**
  * Renders sibling thread summaries as a varying-side block for cross-thread
  * injection (#178). Unlike `buildCrossThreadDigest` (metadata-only: title,
@@ -777,19 +832,28 @@ export const CROSS_THREAD_SUMMARIES_HEADER =
  *
  * Pure in inputs alone — no DB, no clock.
  */
-export function renderCrossThreadSummaries(rows: CrossThreadSummaryRow[]): RenderedSection {
+export function renderCrossThreadSummaries(rows: LabeledThreadSummary[]): RenderedSection {
 	if (rows.length === 0) return { lines: [] };
 
-	const lines: string[] = [CROSS_THREAD_SUMMARIES_HEADER, ""];
+	const lines: string[] = [CROSS_THREAD_SUMMARIES_HEADER, "", CROSS_THREAD_SUMMARIES_NOTE, ""];
 
 	for (const row of rows) {
-		const title = row.title || "(untitled)";
-		lines.push(`### ${title}`);
-		lines.push(row.summary);
+		const title = toOneLine(row.title || "(untitled)");
+		// Summaries and titles are untrusted text: escaped, they can neither close
+		// the element nor open one that claims another agent.
+		lines.push(
+			`<thread-summary agent="${escapeXmlAttr(row.agent)}" title="${escapeXmlAttr(title)}">`,
+		);
+		lines.push(escapeElementText(row.summary));
+		lines.push("</thread-summary>");
 		lines.push("");
 	}
 
 	return { lines };
+}
+
+function escapeElementText(value: string): string {
+	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Idle threshold for Scenario B: 1 hour in milliseconds. Tunable. */
@@ -2007,6 +2071,7 @@ export function loadFileModificationsForLiveState(
 	currentThreadId: string,
 	localSiteId?: string,
 	localHostName?: string,
+	userId?: string,
 ): LiveStateFileEntry[] {
 	try {
 		const FILE_NOTIF_CAP = 10;
@@ -2029,16 +2094,20 @@ export function loadFileModificationsForLiveState(
 			localHost,
 			limit: FILE_NOTIF_CAP,
 		});
+		const reader = threadReader(db, currentThreadId, userId);
 
 		return rows.map((r): LiveStateFileEntry => {
 			const rawPath = r.key.replace("_internal.file_thread.", "");
 			const isLocal =
 				r.host_origin != null && (r.host_origin === localSiteId || r.host_origin === localHostName);
+			// host_origin is NOT NULL on threads, so null means no such thread.
+			const agent = r.host_origin !== null ? describeListedThreadAgent(db, r, reader) : undefined;
 			return {
 				// Normalize the displayed path so legacy mangled keys (/C:\…) render
 				// canonically even though the stored key isn't rewritten.
 				path: normalizeFilePathForKey(rawPath),
 				threadTitle: r.thread_title || r.thread_id,
+				...(agent ? { agent } : {}),
 				host: r.host_name ?? r.host_origin ?? null,
 				isLocal,
 			};
@@ -2069,6 +2138,8 @@ export interface LiveStateTaskEntry {
 export interface LiveStateFileEntry {
 	path: string;
 	threadTitle: string;
+	/** Which agent ran that thread, from the reader's side; absent when unknown. */
+	agent?: string;
 	/**
 	 * Resolved `host_name` of the thread that last modified the file (R-VC28),
 	 * or null when the modifying thread's `host_origin` can't be resolved.
@@ -2230,7 +2301,8 @@ export function renderLiveState(input: LiveStateInput): RenderedSection {
 		const sessions = e.sessions ?? [];
 		const threadLocal = host !== undefined && sessions.some((s) => s.live && s.hostName === host);
 		const open =
-			`<thread id="${escapeXmlAttr(e.threadId)}" title="${escapeXmlAttr(e.title)}" messages="${e.messageCount}"` +
+			`<thread id="${escapeXmlAttr(e.threadId)}" title="${escapeXmlAttr(toOneLine(e.title))}"` +
+			`${e.agent ? ` agent="${escapeXmlAttr(e.agent)}"` : ""} messages="${e.messageCount}"` +
 			` updated="${escapeXmlAttr(e.lastUpdatedAt)}" local="${threadLocal}"`;
 		if (sessions.length === 0) {
 			lines.push(`${open}/>`);
@@ -2257,9 +2329,10 @@ export function renderLiveState(input: LiveStateInput): RenderedSection {
 	// precomputed upstream). `host` attribute omitted when unresolvable.
 	for (const f of cap(input.fileEntries) as LiveStateFileEntry[]) {
 		const hostAttr = f.host ? ` host="${escapeXmlAttr(f.host)}"` : "";
+		const agentAttr = f.agent ? ` agent="${escapeXmlAttr(f.agent)}"` : "";
 		lines.push(
-			`<file path="${escapeXmlAttr(f.path)}" thread="${escapeXmlAttr(f.threadTitle)}"` +
-				`${hostAttr} local="${f.isLocal}"/>`,
+			`<file path="${escapeXmlAttr(f.path)}" thread="${escapeXmlAttr(toOneLine(f.threadTitle))}"` +
+				`${agentAttr}${hostAttr} local="${f.isLocal}"/>`,
 		);
 	}
 
@@ -2308,5 +2381,5 @@ export function buildSummarizationSystemPrompt(
 	const voice = sliceHasAssistantTurn
 		? " Write in first person ('I investigated...', 'We decided...')."
 		: " These messages contain no assistant turn: no reasoning, decision, or response was produced. Summarize factually what was requested and what the tool calls returned. Do not write in first person and do not attribute recognition, reasoning, intentions, or decisions to the assistant.";
-	return `${base}${voice}${userClause} Refer to the user by name when possible, never as "you" (the summary is read by other systems, not the user).`;
+	return `${base}${voice}${userClause} Refer to the user by name when possible, never as "you": you will read it later, here and from your other threads, so "you" would mean yourself.`;
 }

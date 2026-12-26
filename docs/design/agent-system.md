@@ -163,6 +163,17 @@ Cold assembly runs eight stages in fixed order:
 
 **Assembly phase timing (#750):** Every assembled turn records `context_debug.timing = { historyMs, volatileTailMs, budgetMs, totalMs }` (milliseconds, rounded to µs). On cold and aux turns, `assembleContext` reports its three phase brackets (`context.history.prepare` = Stages 1–5b, `context.contextualize` = Stage 6 + 5.5, `context.budget` = Stage 7) through the `onPhaseTimings` callback, and the caller measures `totalMs` around the call. On warm turns `MainAgentLoop.prepareFrame` measures the same three phases itself: delta load and substitution, `buildVolatileContext`, and in-place compaction. Wall time never enters the returned `{ messages, systemPrompt, debug }`. The callback is a side channel and the caller attaches `timing`, so assembly stays pure over `(DB, AssemblyContext)` (invariant #24). Inner-loop turns (`turn > 1`) carry their frame's assembly timing. Read percentiles with `json_extract(context_debug, '$.timing.totalMs')`.
 
+### Thread Attribution
+
+A thread run by the reading agent's own identity is that agent's past or parallel activity; every other identity stays distinct. `describeThreadAgent` (`packages/agent/src/thread-identity.ts`) compares `threads.agent_id` of the described thread with that of the reading thread and returns `you`, `main agent`, or `aux agent <name>`. Cross-thread summaries, `<thread>` and `<file>` live-state rows, the heartbeat thread list, and `notify` delivery all use it. An unknown author gets no label. `<file>` rows and the heartbeat list span users, so they use `describeListedThreadAgent`: another user's thread is never `you` (system-owned threads are the agent's own).
+
+Titles and summaries are untrusted text, so none of them can carry a label. Each cross-thread summary is a `<thread-summary agent="…" title="…">` element with the attributes and body escaped. A heartbeat row is `- [label] "title": N new message(s)`, with the title quoted as a JSON string; `[another user]` stands where another user's thread would otherwise read `you`. Titles in all three listings are collapsed to one line.
+
+- **`notify`:** the tool stamps `sender` on the wakeup payload, so a relayed wakeup renders the same on any host. Payloads without it (daemon notices, older builds) keep the author-neutral tag. `parseNotificationMessage` accepts both forms.
+- **`<task-wakeup>`:** `scheduled_by="you"` and `origin_thread` appear only when `tasks.origin_thread_id` is set and the task is not an automatic usage-limit resume. Aux agents have no `task` tool, so an origin always means the main agent.
+- **Summaries:** in an aux thread, `user` rows with `sender_role = "main"` reach the summarizer as `[main agent]`.
+- **Prompt cache:** the rule itself is constant text in `CONCURRENCY_PARAGRAPH`. Labels in Scenario A's seed ride the frozen `StableSubsectionCache` entry and its fingerprint, and `agents` is a covering table for the drift detector.
+
 ### Rolling Summary Production and Coverage
 
 Ancient-tier orientation reads `threads.summary`, maintained asynchronously by `extractSummaryAndMemories` (`packages/agent/src/summary-extraction.ts`) from `MainAgentLoop.afterRun()` and `runStartupSummaryRecovery` (`selectThreadsNeedingSummary` in `packages/cli/src/commands/start/inference.ts`):

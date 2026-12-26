@@ -12,14 +12,43 @@
 /** Tag that opens `task_complete`, `advisory_created`, and generic notifications. */
 export const NOTIFICATION_TAG_PREFIX = "[notification]";
 
-/** Tag (with provenance disclaimer) that opens a `proactive` background-task notification. */
+/** How a thread run by the reading agent's own identity is labelled (#724). */
+export const OWN_THREAD_LABEL = "you";
+
+const THREAD_NOTE_SUFFIX = "unverified, check that thread before relying on it";
+
+/**
+ * Tag for a message one thread sent another through `notify` (#724). `sender`
+ * is the sending agent as the receiver knows it: `you`, `main agent`, or
+ * `aux agent <name>`. Every form says the user did not write the message.
+ */
+export function buildThreadNotePrefix(
+	kind: "notification" | "introspect request",
+	sender: string,
+	sourceThread: string,
+): string {
+	if (sender === OWN_THREAD_LABEL) {
+		return `[${kind} from your own thread ${sourceThread} — you wrote this there, the user did not; ${THREAD_NOTE_SUFFIX}]`;
+	}
+	const who =
+		sender === "main agent" ? "the main agent" : sender === "aux agent" ? "an aux agent" : sender;
+	return `[${kind} from ${who}'s thread ${sourceThread} — ${who} wrote this, the user did not; ${THREAD_NOTE_SUFFIX}]`;
+}
+
+const THREAD_NOTE_PATTERN =
+	/^\[(notification|introspect request) from (?:your own|the main agent's|an aux agent's|aux agent [a-z0-9-]+'s) thread (\S+) — [^\]\n]*; unverified, check that thread before relying on it\](?:\s*(.*))?$/s;
+
+/**
+ * Tag for a `proactive` notification with no known sending agent: daemon
+ * notices, and rows queued by builds that predate {@link buildThreadNotePrefix}.
+ */
 export const PROACTIVE_NOTIFICATION_PREFIX =
 	"[notification from background task — agent-authored summary, unverified; verify against source thread before relying]";
 
 const INTROSPECT_DISCLAIMER =
 	"agent-authored framing, unverified; verify against source thread before relying";
 
-/** Tag (with provenance disclaimer) that opens an `introspect` request from another thread. */
+/** Tag for an `introspect` request with no known sending agent (older queued rows). */
 export function buildIntrospectNotificationPrefix(sourceThread: string): string {
 	return `[introspect request from thread ${sourceThread} — ${INTROSPECT_DISCLAIMER}]`;
 }
@@ -126,7 +155,16 @@ export function parseNotificationMessage(content: string): ParsedNotification | 
 			body: content.slice(PROACTIVE_NOTIFICATION_PREFIX.length).trim(),
 		};
 	}
-	const introspect = INTROSPECT_PATTERN.exec(content);
+	const note = THREAD_NOTE_PATTERN.exec(content);
+	if (note?.[1] === "notification") {
+		return {
+			variant: "proactive",
+			title: "Notification",
+			subtitle: "background task",
+			body: (note[3] ?? "").trim(),
+		};
+	}
+	const introspect = note ? [note[0], note[2], note[3]] : INTROSPECT_PATTERN.exec(content);
 	if (introspect) {
 		const sourceThread = introspect[1] ?? "unknown";
 		return {

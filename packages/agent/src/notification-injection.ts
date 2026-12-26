@@ -10,6 +10,7 @@ import {
 import type { EventMap, TypedEventEmitter } from "@bound/shared";
 import {
 	buildIntrospectNotificationPrefix,
+	buildThreadNotePrefix,
 	MCP_AUTH_RESOLUTION_EVENT,
 	NOTIFICATION_TAG_PREFIX,
 	PROACTIVE_NOTIFICATION_PREFIX,
@@ -25,6 +26,22 @@ function notificationKind(payload: Record<string, unknown>): unknown {
 	return payload.type ?? payload.event_type;
 }
 
+/**
+ * Tag for a message sent from another thread. `sender` is stamped by the
+ * `notify` tool; without it (daemon notices, rows queued by older builds) the
+ * author is unknown, so the tag names none.
+ */
+function threadNotePrefix(
+	kind: "notification" | "introspect request",
+	payload: Record<string, unknown>,
+	fallback: string,
+): string {
+	const { sender, source_thread: source } = payload;
+	return typeof sender === "string" && typeof source === "string"
+		? buildThreadNotePrefix(kind, sender, source)
+		: fallback;
+}
+
 /** Render a notification payload as the developer-message text the agent reads. */
 export function formatNotification(payload: Record<string, unknown>): string {
 	switch (notificationKind(payload)) {
@@ -33,9 +50,13 @@ export function formatNotification(payload: Record<string, unknown>): string {
 		case "advisory_created":
 			return `${NOTIFICATION_TAG_PREFIX} New advisory: ${payload.title ?? "Untitled"}. ${payload.detail ?? ""}`.trim();
 		case "proactive":
-			return `${PROACTIVE_NOTIFICATION_PREFIX} ${payload.content ?? ""}`.trim();
+			return `${threadNotePrefix("notification", payload, PROACTIVE_NOTIFICATION_PREFIX)} ${payload.content ?? ""}`.trim();
 		case "introspect":
-			return `${buildIntrospectNotificationPrefix(String(payload.source_thread ?? "unknown"))} ${payload.content ?? ""}`.trim();
+			return `${threadNotePrefix(
+				"introspect request",
+				payload,
+				buildIntrospectNotificationPrefix(String(payload.source_thread ?? "unknown")),
+			)} ${payload.content ?? ""}`.trim();
 		case MCP_AUTH_RESOLUTION_EVENT:
 			// `text` is `formatWakeText`'s output, already written for the model.
 			if (typeof payload.text === "string" && payload.text.trim().length > 0) {

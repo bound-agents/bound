@@ -1,5 +1,6 @@
 import type { ContentBlock } from "@bound/llm";
 import type { Message, Task } from "@bound/shared";
+import { parseRateLimitParkSpec } from "./rate-limit-park";
 
 /**
  * Scheduled-task wakeup representation (#51).
@@ -32,6 +33,12 @@ export interface TaskWakeupAttributes {
 	fired: string;
 	previousRun: string | null;
 	previousStatus: "none" | "succeeded" | "failed";
+	/**
+	 * `tasks.origin_thread_id` of a task the agent scheduled itself (#724), else
+	 * null. Only the main agent's `task` tool records one, apart from automatic
+	 * usage-limit resumes, which nobody scheduled.
+	 */
+	originThread: string | null;
 }
 
 function escapeAttr(value: string): string {
@@ -55,7 +62,16 @@ function unescapeAttr(value: string): string {
  * claim time (before completion bumps `run_count` / `last_run_at`).
  */
 export function taskWakeupAttributes(
-	task: Pick<Task, "id" | "type" | "run_count" | "last_run_at" | "consecutive_failures">,
+	task: Pick<
+		Task,
+		| "id"
+		| "type"
+		| "run_count"
+		| "last_run_at"
+		| "consecutive_failures"
+		| "trigger_spec"
+		| "origin_thread_id"
+	>,
 	firedAt: string,
 ): TaskWakeupAttributes {
 	const previousRun = task.last_run_at ?? null;
@@ -67,15 +83,21 @@ export function taskWakeupAttributes(
 		previousRun,
 		previousStatus:
 			previousRun === null ? "none" : (task.consecutive_failures ?? 0) > 0 ? "failed" : "succeeded",
+		originThread: parseRateLimitParkSpec(task.trigger_spec)
+			? null
+			: (task.origin_thread_id ?? null),
 	};
 }
 
 function openTag(attrs: TaskWakeupAttributes): string {
+	const origin = attrs.originThread
+		? ` scheduled_by="you" origin_thread="${escapeAttr(attrs.originThread)}"`
+		: "";
 	return (
 		`<${TASK_WAKEUP_TAG} id="${escapeAttr(attrs.id)}" type="${escapeAttr(attrs.type)}" ` +
 		`run="${attrs.run}" fired="${escapeAttr(attrs.fired)}" ` +
 		`previous_run="${escapeAttr(attrs.previousRun ?? "none")}" ` +
-		`previous_status="${attrs.previousStatus}">`
+		`previous_status="${attrs.previousStatus}"${origin}>`
 	);
 }
 
