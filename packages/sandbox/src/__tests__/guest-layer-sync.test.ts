@@ -188,4 +188,32 @@ describe("GuestLayerSync", () => {
 		await fresh.onStop(h.vm);
 		expect(h.runs()).toBe(1);
 	});
+	it("reports a stored invalid legacy manifest before running any guest work (#910)", async () => {
+		const row: GuestLayerRow = {
+			v: 1,
+			generation: 1,
+			manifest: HASH,
+			origin: "peer",
+			files: 0,
+			bytes: 0,
+			arch: "aarch64",
+			image: "1",
+		};
+		const h = setup(row);
+		row.manifest = h.store.putBytes(
+			serializeManifest({
+				v: 1,
+				distro: "alpine",
+				arch: "aarch64",
+				image: "1",
+				entries: [
+					{ path: "a", type: "symlink", target: "b/.ssh", uid: 0, gid: 0, mtime: 1 },
+					{ path: "b", type: "symlink", target: "root", uid: 0, gid: 0, mtime: 1 },
+				],
+			}),
+		);
+		expect(await h.sync.beforeCommand(h.vm)).toContain("boundctl guest-layer remove alpine --yes");
+		expect(h.runs()).toBe(0);
+		expect(h.published).toEqual([]);
+	});
 });

@@ -21,7 +21,18 @@
 import { existsSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { applyToGuest, captureFromGuest, type GuestLayerPaths, type GuestRunner } from "./guest";
-import { type LayerEntry, type LayerManifest, normalizeManifest, planApply } from "./manifest";
+import {
+	describePaths,
+	GuestLayerLinkConflictError,
+	holdsExcludedPath,
+	type LayerEntry,
+	type LayerManifest,
+	normalizeManifest,
+	parseManifest,
+	planApply,
+	refuseUnsafeLinks,
+	serializeManifest,
+} from "./manifest";
 import type {
 	ApplyIntent,
 	GuestLayerRowRef,
@@ -39,7 +50,7 @@ import {
 } from "./state";
 import { type GuestLayerStore, GuestLayerStoreClosedError } from "./store";
 import type { GuestLayerPrefetcher } from "./transfer";
-import { GuestLayerLimitError, type GuestLayerLimits } from "./tree";
+import { GuestLayerLimitError, type GuestLayerLimits, GuestLayerPathError } from "./tree";
 
 /** Guest path of the staging mount (a host directory). */
 export const GUEST_LAYER_STAGING_MOUNT = "/run/bound/layer";
@@ -348,6 +359,12 @@ export class GuestLayerSync {
 		}
 		if (!this.incoming(vm.distro, row)) return this.takeWarnings();
 		if (!this.objectsPresent(row.manifest)) {
+			if (this.options.store.has(row.manifest) && !loadManifest(this.options.store, row.manifest)) {
+				this.warn(
+					`bms_bash: the shared guest layer manifest of ${vm.distro} is invalid; nothing is applied or published. Upgrade every host, then use boundctl guest-layer remove ${vm.distro} --yes from an operator shell`,
+				);
+				return this.takeWarnings();
+			}
 			if (row.origin !== this.options.siteId) this.prefetch(vm.distro, row);
 			this.pendingWarning(vm.distro, null);
 			return this.takeWarnings();
@@ -388,7 +405,7 @@ export class GuestLayerSync {
 				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; its ${n} path(s) were put back to this host's last applied copy`,
 			);
 		} catch (error) {
-			this.failed(vm.distro);
+			this.failed(vm.distro, error);
 			this.warn(
 				`bms_bash: undoing the interrupted apply of the ${volumeName(vm.distro)} failed: ${message(error)}`,
 			);
@@ -459,9 +476,15 @@ export class GuestLayerSync {
 		}
 	}
 
-	private failed(distro: string): void {
+	/**
+	 * Back off after a failed apply. A refusal the user ends by changing a link
+	 * keeps the shortest wait, so the change takes effect soon.
+	 */
+	private failed(distro: string, error?: unknown): void {
 		const min = this.options.retryMinMs ?? 30_000;
-		const prev = this.retry.get(distro);
+		const fixable =
+			error instanceof GuestLayerLinkConflictError || error instanceof GuestLayerPathError;
+		const prev = fixable ? undefined : this.retry.get(distro);
 		const delay = prev ? Math.min(prev.delay * 2, GUEST_LAYER_APPLY_RETRY_MAX_MS) : min;
 		this.retry.set(distro, { until: Date.now() + delay, delay });
 	}
@@ -495,6 +518,7 @@ export class GuestLayerSync {
 			const target = state.held
 				? rowOverLocal(local.manifest, rowManifest)
 				: (plan.manifest ?? rowManifest);
+			if (state.held) refuseUnsafeLinks(target, rowManifest);
 			const targetHash = plan.manifestHash ?? row.manifest;
 			const applied = await this.applyWithIntent(vm, state, captured.manifest, target);
 			this.retry.delete(vm.distro);
@@ -512,12 +536,19 @@ export class GuestLayerSync {
 			this.cleanStop.delete(vm.distro);
 			if (plan.conflicts.length > 0) {
 				this.warn(
-					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes conflicted at ${plan.conflicts.length} path(s); the newer copy was kept for content conflicts (canonical order on equal times), missing parents needed by retained entries were restored, and paths under non-directory replacements were dropped: ${plan.conflicts.slice(0, 10).join(", ")}`,
+					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes conflicted at ${plan.conflicts.length} path(s); the newer copy was kept for content conflicts (canonical order on equal times), missing parents needed by retained entries were restored, and paths under non-directory replacements were dropped: ${describePaths(plan.conflicts)}`,
 				);
 			}
-			if (applied.unrestorable.length > 0) {
+			const deleted = applied.unrestorable.filter((p) => !holdsExcludedPath(p));
+			if (deleted.length > 0) {
 				this.warn(
-					`bms_bash: ${applied.unrestorable.length} image file(s) changed elsewhere cannot be reverted here and were kept: ${applied.unrestorable.slice(0, 10).join(", ")}`,
+					`bms_bash: ${deleted.length} path(s) the replicated layer no longer lists were deleted here (a distro image file there is not restored): ${describePaths(deleted)}`,
+				);
+			}
+			const kept = applied.unrestorable.filter(holdsExcludedPath);
+			if (kept.length > 0) {
+				this.warn(
+					`bms_bash: ${kept.length} path(s) the replicated layer no longer lists were kept here, because files that are never shared can lie there, and are shared again from the next stop unless deleted by hand: ${describePaths(kept)}`,
 				);
 			}
 			this.collect(state, row.manifest);
@@ -527,7 +558,7 @@ export class GuestLayerSync {
 				);
 			}
 		} catch (error) {
-			this.failed(vm.distro);
+			this.failed(vm.distro, error);
 			this.warn(
 				`bms_bash: applying the replicated ${volumeName(vm.distro)} failed; this guest keeps its current files: ${message(error)}`,
 			);
@@ -536,6 +567,11 @@ export class GuestLayerSync {
 	}
 
 	private publish(distro: string, hash: string, manifest: LayerManifest, generation: number): void {
+		// Last boundary for every publisher, including future merge paths.
+		parseManifest(serializeManifest(manifest));
+		if (!loadManifest(this.options.store, hash)) {
+			throw new Error("guest layer publication manifest cannot be loaded; nothing was published");
+		}
 		let files = 0;
 		let bytes = 0;
 		for (const e of manifest.entries) {
@@ -619,12 +655,19 @@ export class GuestLayerSync {
 					state.baseGeneration = plan.generation;
 				}
 			}
+			if (plan.conflicts.length > 0) {
+				this.warn(
+					`bms_bash: guest layer merge conflicts at ${plan.conflicts.length} path(s) (content winners, restored directories or dropped descendants): ${describePaths(plan.conflicts)}`,
+				);
+			}
 			this.save(state);
 			this.cleanStop.add(vm.distro);
 			this.collect(state, row?.manifest ?? null);
 		} catch (error) {
 			if (error instanceof GuestLayerLimitError) {
 				this.warn(`bms_bash: the guest root layer was not replicated: ${error.message}`);
+			} else if (error instanceof GuestLayerLinkConflictError) {
+				this.warn(`bms_bash: the ${volumeName(vm.distro)} was not shared: ${error.message}`);
 			} else {
 				this.warn(
 					`bms_bash: capturing the ${volumeName(vm.distro)} failed; nothing was published and the guest's files are unchanged: ${message(error)}`,

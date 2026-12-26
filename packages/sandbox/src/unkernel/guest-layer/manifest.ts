@@ -391,6 +391,7 @@ function resolveLinkChain(
 	target: string,
 	links: ReadonlyMap<string, string>,
 	visit: (resolved: string) => void,
+	visitLink?: (path: string) => void,
 ): string | null {
 	const lexical = (from: string, to: string) =>
 		posix.normalize(posix.join("/", posix.dirname(from), to)).replace(/^\/+|\/+$/g, "");
@@ -405,6 +406,7 @@ function resolveLinkChain(
 			const prefix = parts.slice(0, k).join("/");
 			const t = links.get(prefix);
 			if (t === undefined) continue;
+			visitLink?.(prefix);
 			const head = t.startsWith("/")
 				? posix.normalize(t).replace(/^\/+|\/+$/g, "")
 				: lexical(prefix, t);
@@ -418,29 +420,113 @@ function resolveLinkChain(
 	return null;
 }
 
-/** Symlinks of `entries` whose chain (through `extraLinks` too) reaches an excluded path or loops. */
+/** Unsafe symlinks of one set of entries. */
+interface UnsafeLinks {
+	/** Why the first one (in entry order) is unsafe, and the links its chain passes through. */
+	reason: string;
+	chain: ReadonlySet<string>;
+	/** Links any unsafe chain passes through, sorted. */
+	all: string[];
+}
+
+/**
+ * Symlinks of `entries` whose chain (through `extraLinks` too) reaches an
+ * excluded path or loops, or null. One pass, at most {@link MAX_LINK_HOPS}
+ * hops per link.
+ */
 function unsafeLayerLinks(
 	entries: readonly LayerEntry[],
 	extraLinks: ReadonlyMap<string, string> = new Map(),
-): Map<string, string> {
+): UnsafeLinks | null {
 	const links = new Map(extraLinks);
 	for (const e of entries) {
 		if (e.type === "symlink") links.set(e.path, e.target);
 		else links.delete(e.path);
 	}
-	const out = new Map<string, string>();
+	let first: { reason: string; chain: Set<string> } | null = null;
+	const all = new Set<string>();
 	for (const e of entries) {
 		if (e.type !== "symlink") continue;
 		let excluded = "";
-		const end = resolveLinkChain(e.path, e.target, links, (p) => {
-			if (!excluded && p !== "" && isExcludedLayerPath(p)) excluded = p;
-		});
-		if (end === null) out.set(e.path, `symlink ${e.path} -> ${e.target} does not resolve`);
-		else if (excluded) {
-			out.set(e.path, `symlink ${e.path} -> ${e.target} leads to excluded /${excluded}`);
-		}
+		const chain = new Set([e.path]);
+		const end = resolveLinkChain(
+			e.path,
+			e.target,
+			links,
+			(p) => {
+				if (!excluded && p !== "" && isExcludedLayerPath(p)) excluded = p;
+			},
+			(p) => chain.add(p),
+		);
+		if (end !== null && !excluded) continue;
+		for (const path of chain) all.add(path);
+		first ??= {
+			reason: `symlink ${printable(e.path)} -> ${printable(e.target)} ${end === null ? "does not resolve" : `leads to excluded /${printable(excluded)}`}`,
+			chain,
+		};
 	}
-	return out;
+	return first && { ...first, all: [...all].sort() };
+}
+
+const MAX_LISTED_PATHS = 10;
+const MAX_PATH_CHARS = 200;
+
+function printable(path: string): string {
+	const text = path.replace(/\p{Cc}/gu, "?");
+	return text.length > MAX_PATH_CHARS ? `${text.slice(0, MAX_PATH_CHARS)}...` : text;
+}
+
+/** `paths` for a warning: absolute, at most {@link MAX_LISTED_PATHS}, long names cut. */
+export function describePaths(paths: readonly string[]): string {
+	const shown = paths.slice(0, MAX_LISTED_PATHS).map((p) => `/${printable(p)}`);
+	const more = paths.length - shown.length;
+	return shown.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+/**
+ * Symlinks that are safe on each host form a loop or reach an excluded path
+ * once combined. Nothing is applied or published until one of them changes.
+ */
+export class GuestLayerLinkConflictError extends Error {
+	constructor(
+		readonly reason: string,
+		/** Every link an unsafe chain passes through. */
+		readonly links: readonly string[],
+		/** Those the shared layer does not hold: this guest can change them. */
+		readonly localLinks: readonly string[] = [],
+	) {
+		super(
+			`symlinks cannot be shared safely: ${reason}. Nothing was applied or published. ${
+				localLinks.length > 0
+					? `In this guest, point these symlinks somewhere safe, or delete them if they did not replace a distro file: ${describePaths(localLinks)}`
+					: `Symlinks involved: ${describePaths(links)}`
+			}`,
+		);
+		this.name = "GuestLayerLinkConflictError";
+	}
+}
+
+/**
+ * Throw {@link GuestLayerLinkConflictError} when `manifest`, made of what this
+ * guest holds and `shared`, has an unsafe symlink. `shared` is safe by itself,
+ * so every unsafe chain has a link it lacks, and the error names those.
+ */
+export function refuseUnsafeLinks(manifest: LayerManifest, shared: LayerManifest | null): void {
+	const unsafe = unsafeLayerLinks(manifest.entries);
+	if (!unsafe) return;
+	const target = (m: LayerManifest | null) =>
+		new Map(
+			(m?.entries ?? []).flatMap((e): [string, string][] =>
+				e.type === "symlink" ? [[e.path, e.target]] : [],
+			),
+		);
+	const ours = target(manifest);
+	const theirs = target(shared);
+	throw new GuestLayerLinkConflictError(
+		unsafe.reason,
+		unsafe.all,
+		unsafe.all.filter((p) => ours.get(p) !== theirs.get(p)),
+	);
 }
 
 /**
@@ -482,9 +568,19 @@ export function manifestStructureError(
 			if (!p && held.has(parent)) return `${e.path} lies beneath symlink ${parent} on the target`;
 		}
 	}
-	const unsafe = unsafeLayerLinks(manifest.entries, held);
-	const first = unsafe.values().next();
-	return first.done ? null : first.value;
+	// Omitted links that planApply can safely remove no longer participate in
+	// surviving links' chains. Keep the stricter ancestor checks above: an
+	// unlisted symlink parent is still refused (#904). Protected holders are
+	// never removed, so their links must continue to count here.
+	const remainingLinks = new Map(
+		[...held].filter(([path]) => byPath.has(path) || holdsExcludedPath(path)),
+	);
+	const unsafe = unsafeLayerLinks(manifest.entries, remainingLinks);
+	if (!unsafe) return null;
+	// A protected link only the target holds: the layer cannot remove it.
+	const stuck = [...unsafe.chain].filter((path) => !byPath.has(path)).sort();
+	if (stuck.length === 0) return unsafe.reason;
+	return `${unsafe.reason}; the shared layer no longer has ${describePaths(stuck)} but cannot delete it, so delete ${describePaths(stuck)} in this guest`;
 }
 
 /** Entries of `entries` with a non-directory ancestor among them. */
@@ -585,6 +681,14 @@ function deletionOfImageDir(a: LayerEntry | undefined, b: LayerEntry | undefined
  * With nothing such beneath it, the deletion wins. A winning file or link
  * drops what lies beneath it. Missing ancestors absent from all inputs are
  * directories in the base image.
+ *
+ * Links are never dropped. When the combined links loop or reach an excluded
+ * path, the merge throws {@link GuestLayerLinkConflictError} and each host
+ * keeps what it has. Dropping one instead would make apply delete the path,
+ * which hides an image file there and spreads as a deletion.
+ *
+ * Swapping `local` and `remote` gives the same result. With three or more
+ * hosts, the order in which pairs merge can change it.
  */
 export function mergeManifests(
 	base: LayerManifest | null,
@@ -660,8 +764,13 @@ export function mergeManifests(
 	const merged = normalizeManifest({ ...header, entries: [...out.values()] });
 	const whiteouts = exposedWhiteouts(merged, l, r);
 	for (const e of whiteouts) conflicts.delete(e.path);
+	const safe = normalizeManifest({ ...merged, entries: [...merged.entries, ...whiteouts] });
+	const unsafe = unsafeLayerLinks(safe.entries);
+	if (unsafe) throw new GuestLayerLinkConflictError(unsafe.reason, unsafe.all);
 	return {
-		manifest: normalizeManifest({ ...merged, entries: [...merged.entries, ...whiteouts] }),
+		// The peer parser is the publication contract, not just the structural
+		// subset used above. Never return a layer no receiving host can load.
+		manifest: parseManifest(serializeManifest(safe)),
 		conflicts: [...conflicts].sort(),
 	};
 }
@@ -729,8 +838,8 @@ export interface ApplyPlan {
 	/** Directories whose children outside `to` are removed. */
 	opaqueDirs: string[];
 	/**
-	 * Paths `from` changed that `to` leaves to the image. The merged root
-	 * cannot restore an image file, so they are deleted instead.
+	 * Paths `from` listed that `to` does not. They are deleted (unless they
+	 * hold an excluded path), since the merged root cannot restore an image file.
 	 */
 	unrestorable: string[];
 }

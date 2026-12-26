@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readFileSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
 	symlinkSync,
@@ -21,7 +22,11 @@ import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { captureFromGuest, type GuestRunner } from "../unkernel/guest-layer/guest";
 import { parseManifest, serializeManifest } from "../unkernel/guest-layer/manifest";
-import { readGuestLayerState } from "../unkernel/guest-layer/state";
+import {
+	emptyGuestLayerState,
+	readGuestLayerState,
+	writeGuestLayerState,
+} from "../unkernel/guest-layer/state";
 import { GuestLayerStore } from "../unkernel/guest-layer/store";
 import {
 	GUEST_LAYER_STAGING_MOUNT,
@@ -241,6 +246,104 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		const m = JSON.parse(store.readText(t.published[0]?.manifest as string));
 		const e = m.entries.find((x: { path: string }) => x.path === BIG);
 		expect(e.size).toBe(5);
+	});
+
+	/** `row` with one more symlink in its manifest. */
+	const withLink = (store: GuestLayerStore, row: GuestLayerRow, path: string, target: string) => {
+		const m = parseManifest(store.readText(row.manifest));
+		// The fake guest cannot chown, and another owner would read as a local edit.
+		const own = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const entry = { path, target, type: "symlink" as const, ...own, mtime: 5 };
+		const entries = [...m.entries, entry];
+		return { ...row, manifest: store.putBytes(serializeManifest({ ...m, entries })) };
+	};
+
+	for (const held of [false, true])
+		it(`changes nothing when combined symlinks are unsafe, and recovers once one is changed (unreadable state: ${held}, #910)`, async () => {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const row = withLink(store, await originRow(store, randomBytes(100), 1), "bin/zsh", "sh");
+			const t = target(store, () => row, 1);
+			if (held) writeFileSync(join(store.root, "state-alpine.json"), "torn");
+			mkdirSync(join(t.g.root, "bin"));
+			const sh = join(t.g.root, "bin/sh");
+			symlinkSync("zsh", sh);
+			const sync = t.make();
+			for (let i = 0; i < 2; i++) {
+				const warning = await sync.beforeCommand(t.vm);
+				expect(warning).toContain("cannot be shared safely");
+				expect(warning).toContain("distro file: /bin/sh");
+				// The wait never grows, so a changed link takes effect soon.
+				const retry = (sync as unknown as { retry: Map<string, { delay: number }> }).retry;
+				expect(retry.get("alpine")?.delay).toBe(1);
+				await Bun.sleep(5);
+			}
+			if (!held) {
+				await sync.onStop(t.vm);
+				await Bun.sleep(5);
+				expect(await sync.beforeCommand(t.vm)).toContain("was not shared: symlinks");
+			}
+			expect(readlinkSync(sh)).toBe("zsh");
+			expect(existsSync(join(t.g.root, BIG))).toBe(false);
+			expect(t.published).toEqual([]);
+			expect(readGuestLayerState(store, "alpine").applying).toBeNull();
+
+			rmSync(sh);
+			symlinkSync("/usr/bin/safe", sh);
+			await Bun.sleep(5);
+			expect((await sync.beforeCommand(t.vm)) ?? "").not.toContain("cannot be shared");
+			expect(readlinkSync(sh)).toBe("/usr/bin/safe");
+			expect(readlinkSync(join(t.g.root, "bin/zsh"))).toBe("sh");
+			expect(existsSync(join(t.g.root, BIG))).toBe(true);
+		});
+
+	it("a host replaces the invalid layer it captured itself once the link is fixed (#910)", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const bare = await originRow(store, randomBytes(100), 1);
+		let row = { ...withLink(store, bare, "etc/off", "/dev/null"), origin: "local" };
+		const invalid = row.manifest;
+		// What v0.0.348 records after publishing its own capture.
+		writeGuestLayerState(store, {
+			...emptyGuestLayerState("alpine"),
+			base: invalid,
+			baseGeneration: 1,
+			published: invalid,
+		});
+		const t = target(store, () => row);
+		mkdirSync(join(t.g.root, "etc"));
+		const off = join(t.g.root, "etc/off");
+		symlinkSync("/dev/null", off);
+		const sync = t.make();
+		await sync.onStop(t.vm);
+		expect(await sync.beforeCommand(t.vm)).toContain("/etc/off");
+		expect(t.published).toEqual([]);
+
+		rmSync(off);
+		symlinkSync("/usr/bin/safe", off);
+		await sync.onStop(t.vm);
+		expect(t.published).toHaveLength(1);
+		row = t.published[0] as typeof row;
+		expect(row.generation).toBe(2);
+		const entries = parseManifest(store.readText(row.manifest)).entries;
+		expect(entries.find((e) => e.path === "etc/off")).toMatchObject({ target: "/usr/bin/safe" });
+		expect(readGuestLayerState(store, "alpine").base).toBe(row.manifest);
+		expect(await sync.beforeCommand(t.vm)).toBeNull();
+	});
+
+	it("says which unlisted paths were deleted and which were kept (#910)", async () => {
+		const store = new GuestLayerStore(join(tmp(), "store"));
+		const bare = await originRow(store, randomBytes(100), 1);
+		const bareText = store.readText(bare.manifest);
+		let row = withLink(store, withLink(store, bare, "root/.l", "/opt"), "bin/x", "/opt");
+		const t = target(store, () => row);
+		const sync = t.make();
+		expect(await sync.beforeCommand(t.vm)).toBeNull();
+		// Collection after the first apply removed the manifest no state names.
+		row = { ...bare, generation: 2, manifest: store.putBytes(bareText) };
+		const warning = await sync.beforeCommand(t.vm);
+		expect(warning).toMatch(/1 path\(s\)[^\n]* were deleted here[^\n]*: \/bin\/x(\n|$)/);
+		expect(warning).toMatch(/1 path\(s\)[^\n]* were kept here[^\n]*: \/root\/\.l(\n|$)/);
+		expect(readlinkSync(join(t.g.root, "root/.l"))).toBe("/opt");
+		expect(() => readlinkSync(join(t.g.root, "bin/x"))).toThrow();
 	});
 
 	it("records no intent when the layer is refused before the guest script runs", async () => {

@@ -25,12 +25,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import {
+	GuestLayerLinkConflictError,
 	isObjectHash,
 	type LayerManifest,
 	manifestObjects,
 	mergeManifests,
 	normalizeManifest,
 	parseManifest,
+	refuseUnsafeLinks,
 	sameLayer,
 	serializeManifest,
 } from "./manifest";
@@ -315,6 +317,38 @@ export interface PublishPlan {
 	merged: boolean;
 }
 
+/** Store only a manifest that every peer's bounded loader can read back. */
+function storePublishManifest(store: GuestLayerStore, manifest: LayerManifest): string {
+	const text = serializeManifest(manifest);
+	if (Buffer.byteLength(text) > GUEST_LAYER_MANIFEST_MAX_BYTES) {
+		throw new Error(
+			`guest layer exceeds the manifest byte limit of ${GUEST_LAYER_MANIFEST_MAX_BYTES}; nothing was published`,
+		);
+	}
+	return store.putBytes(text);
+}
+
+/** {@link mergeManifests}, naming the links this guest can change when it refuses. */
+function mergeWithRow(base: LayerManifest | null, local: LayerManifest, row: LayerManifest) {
+	try {
+		return mergeManifests(base, local, row);
+	} catch (error) {
+		if (!(error instanceof GuestLayerLinkConflictError)) throw error;
+		const shared = new Map(row.entries.map((e) => [e.path, e]));
+		const own = new Map(local.entries.map((e) => [e.path, e]));
+		throw new GuestLayerLinkConflictError(
+			error.reason,
+			error.links,
+			error.links.filter((path) => {
+				const mine = own.get(path);
+				if (mine?.type !== "symlink") return false;
+				const theirs = shared.get(path);
+				return theirs?.type !== "symlink" || theirs.target !== mine.target;
+			}),
+		);
+	}
+}
+
 /**
  * Decide what to publish after a local capture. When the row still names
  * `base`, the capture is published as is. When the row moved on, the capture
@@ -328,6 +362,13 @@ export interface PublishPlan {
  * layer is not brought back by a host that merely holds it. Any other capture
  * is a genuine local change and is published whole, above every generation
  * this host has seen.
+ *
+ * Throws {@link GuestLayerLinkConflictError}, publishing nothing, when this
+ * guest's symlinks are unsafe alone or combined with the row's. A row that
+ * cannot be loaded is refused too, unless it is `base`: this guest then held
+ * all of it, so its valid capture replaces the row and loses nothing. A merge
+ * published at stop never becomes `base` before it is applied. A pending apply
+ * keeps the refusal, since its paths resolve from the row.
  */
 export function planPublish(options: {
 	store: GuestLayerStore;
@@ -335,7 +376,20 @@ export function planPublish(options: {
 	local: LayerManifest;
 	row: GuestLayerRowRef | null;
 }): PublishPlan {
-	const { store, state, local, row } = options;
+	const { store, state, row } = options;
+	const remote = row ? loadManifest(store, row.manifest) : null;
+	// Capture/intent reconciliation is also a composition of layers. Fail
+	// closed before storing or publishing even on the no-merge fast path.
+	refuseUnsafeLinks(normalizeManifest(options.local), remote);
+	const local = parseManifest(serializeManifest(options.local));
+	if (row && !remote && (row.manifest !== state.base || state.applying)) {
+		if (store.has(row.manifest)) {
+			throw new Error(
+				`guest layer manifest ${row.manifest} is invalid; upgrade every host and use boundctl guest-layer remove ${local.distro} --yes from an operator shell`,
+			);
+		}
+		throw new Error(`guest layer manifest ${row.manifest} of the row is not in the store yet`);
+	}
 	const generation = Math.max(row?.generation ?? 0, state.baseGeneration) + 1;
 	if (!row) {
 		const held = [state.base, state.published].map((h) => loadManifest(store, h));
@@ -362,18 +416,14 @@ export function planPublish(options: {
 		}
 		return {
 			manifest: local,
-			manifestHash: store.putBytes(serializeManifest(local)),
+			manifestHash: storePublishManifest(store, local),
 			generation,
 			conflicts: [],
 			merged: false,
 		};
 	}
-	const remote = loadManifest(store, row.manifest);
-	if (!remote) {
-		throw new Error(`guest layer manifest ${row.manifest} of the row is not in the store yet`);
-	}
-	const result = mergeManifests(loadManifest(store, state.base), local, remote);
-	if (sameLayer(result.manifest, remote)) {
+	const result = mergeWithRow(loadManifest(store, state.base), local, remote as LayerManifest);
+	if (sameLayer(result.manifest, remote as LayerManifest)) {
 		return {
 			manifest: null,
 			manifestHash: null,
@@ -384,7 +434,7 @@ export function planPublish(options: {
 	}
 	return {
 		manifest: result.manifest,
-		manifestHash: store.putBytes(serializeManifest(result.manifest)),
+		manifestHash: storePublishManifest(store, result.manifest),
 		generation,
 		conflicts: result.conflicts,
 		merged: true,

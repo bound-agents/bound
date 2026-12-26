@@ -23,8 +23,9 @@ import { GuestLayerStore } from "../unkernel/guest-layer/store";
 // Repeated capture, merge and apply across hosts (#904). The guests are an
 // in-memory model of overlayfs over one image; planPublish, planApply and the
 // manifest code are the real ones. One host can run v0.0.347's merge and apply.
-// The model omits symlinks, excluded paths, interrupted applies, row deletion
-// and image differences, so these tests say nothing about them.
+// Symlink rounds exercise manifest resolution, not filesystem link traversal.
+// The model omits excluded files, interrupted applies, row deletion and image
+// differences; the live/security tests cover those apply boundaries.
 
 const roots: string[] = [];
 afterEach(() => {
@@ -269,6 +270,18 @@ class Cluster {
 	}
 }
 
+/** The first local link a refused merge names, or null when `step` was not refused. */
+function blocked(step: () => void): string | null {
+	try {
+		step();
+		return null;
+	} catch (error) {
+		const links = (error as { localLinks?: string[] }).localLinks;
+		if (!links?.[0]) throw error;
+		return links[0];
+	}
+}
+
 const N = "b".repeat(64);
 
 for (const [name, old] of [
@@ -351,6 +364,62 @@ describe("repeated capture, merge and apply with generated changes", () => {
 				for (let i = 1; i < n; i++) expect(c.guest(i).list()).toEqual(c.guest(0).list());
 			}),
 			{ numRuns: 300, seed: 904, includeErrorInReport: true },
+		);
+	});
+	it("generated symlink edits across three hosts settle without endless publication (#910)", () => {
+		const edit = fc.record({
+			host: fc.nat(2),
+			path: fc.constantFrom("a", "b", "c", "d/link"),
+			target: fc.constantFrom("a", "b", "c", "d/link", "b/.ssh", "/root", "../a", "safe"),
+			sync: fc.boolean(),
+		});
+		fc.assert(
+			fc.property(fc.array(edit, { maxLength: 12 }), (edits) => {
+				const c = new Cluster([false, false, false]);
+				for (const { host, path, target, sync } of edits) {
+					const g = c.guest(host);
+					const previous = new Map(g.upper);
+					g.put({ path, target, type: "symlink", uid: 0, gid: 0, mtime: 10 });
+					try {
+						parseManifest(serializeManifest(g.capture()));
+					} catch {
+						g.upper = previous;
+					}
+					if (sync) {
+						blocked(() => c.stop(host));
+						blocked(() => c.start(host));
+					}
+				}
+				// A refused merge publishes and applies nothing, so the cluster is quiet at
+				// once; changing one link the refusal names, on that host, always ends it.
+				const quiet = () => {
+					let refused: { host: number; path: string } | null = null;
+					for (let round = 0; round < 10; round++) {
+						const before = c.publishes;
+						refused = null;
+						for (let i = 0; i < 3; i++) {
+							const held = c.guest(i).capture();
+							const path = blocked(() => c.start(i)) ?? blocked(() => c.stop(i));
+							if (!path) continue;
+							refused ??= { host: i, path };
+							expect(c.guest(i).capture()).toEqual(held);
+						}
+						if (c.publishes === before) return refused;
+					}
+					throw new Error("endless publication");
+				};
+				for (let i = 0; i < 3; i++) blocked(() => c.stop(i));
+				let fixes = 0;
+				for (let at = quiet(); at; at = quiet()) {
+					expect(++fixes).toBeLessThan(13);
+					c.guest(at.host).remove(at.path);
+				}
+				const settled = c.publishes;
+				expect(c.settle()).toBe(1);
+				expect(c.publishes).toBe(settled);
+				for (let i = 1; i < 3; i++) expect(c.guest(i).capture()).toEqual(c.guest(0).capture());
+			}),
+			{ numRuns: 300, seed: 910, includeErrorInReport: true },
 		);
 	});
 });

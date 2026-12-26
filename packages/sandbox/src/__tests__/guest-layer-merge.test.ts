@@ -25,7 +25,7 @@ import {
 	serializeManifest,
 } from "../unkernel/guest-layer/manifest";
 import { emptyGuestLayerState, planPublish } from "../unkernel/guest-layer/state";
-import { GuestLayerStore } from "../unkernel/guest-layer/store";
+import { GUEST_LAYER_MANIFEST_MAX_BYTES, GuestLayerStore } from "../unkernel/guest-layer/store";
 import { restoreLayerTree } from "../unkernel/guest-layer/tree";
 
 const own = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0, mtime: 10 };
@@ -86,6 +86,259 @@ function scenario(depth: number, opaque: boolean, hash?: string) {
 	const added = manifest([...base.entries, file(`${parent}/n`, hash)]);
 	return { base, deleted, added, dirs, parent };
 }
+
+describe("symlink merge safety (#910)", () => {
+	const link = (path: string, target: string): LayerEntry => ({
+		path,
+		target,
+		type: "symlink",
+		...own,
+	});
+	const at = (e: LayerEntry, mtime: number) => ({ ...e, mtime }) as LayerEntry;
+	const refusal = (base: LayerManifest | null, l: LayerManifest, r: LayerManifest) => {
+		try {
+			mergeManifests(base, l, r);
+		} catch (error) {
+			return error as Error & { links: string[] };
+		}
+		return null;
+	};
+	/** What the host holding `local` does about the peer's row: the refusal, or null. */
+	const planned = (base: LayerManifest, local: LayerManifest, remote: LayerManifest) => {
+		const store = new GuestLayerStore(tmp());
+		const state = {
+			...emptyGuestLayerState("alpine"),
+			base: store.putBytes(serializeManifest(base)),
+		};
+		const row = { manifest: store.putBytes(serializeManifest(remote)), generation: 2 };
+		const before = readdirSync(store.objectsDir, { recursive: true }).length;
+		try {
+			return { plan: planPublish({ store, state, local, row }), error: null };
+		} catch (error) {
+			expect(readdirSync(store.objectsDir, { recursive: true })).toHaveLength(before);
+			return { plan: null, error: error as Error & { localLinks: string[] } };
+		}
+	};
+
+	// Each side alone is safe. `mine` is the link the first host has to change.
+	for (const [name, left, right, mine, theirs] of [
+		["excluded chain", [link("a", "b/.ssh")], [link("b", "root")], "a", "b"],
+		["cycle", [link("a", "b")], [link("b", "a")], "a", "b"],
+		[
+			"directory components",
+			[link("a", "d/b/.ssh"), dir("d", false)],
+			[dir("d", false), link("d/b", "/root")],
+			"a",
+			"d/b",
+		],
+		[
+			"distro image shell",
+			[link("bin/sh", "zsh")],
+			[link("bin/zsh", "sh"), file("opt/x")],
+			"bin/sh",
+			"bin/zsh",
+		],
+		[
+			"alternatives",
+			[link("etc/alternatives/editor", "/usr/bin/vi")],
+			[link("usr/bin/vi", "/etc/alternatives/editor")],
+			"etc/alternatives/editor",
+			"usr/bin/vi",
+		],
+		[
+			"file replaced by a winning link",
+			[file("opt/a"), link("opt/b", "a")],
+			[at(link("opt/a", "b"), 30)],
+			"opt/b",
+			"opt/a",
+		],
+		[
+			"protected holder, excluded",
+			[link("root/.l", "/z/.ssh")],
+			[link("z", "root")],
+			"root/.l",
+			"z",
+		],
+		[
+			"protected holder, cycle",
+			[link("root/.l", "/usr/x")],
+			[link("usr/x", "/root/.l")],
+			"root/.l",
+			"usr/x",
+		],
+	] as [string, LayerEntry[], LayerEntry[], string, string][])
+		it(`refuses an unsafe combination on both hosts and names the local link to change: ${name}`, () => {
+			const base = manifest([]);
+			const a = parseManifest(serializeManifest(manifest(left)));
+			const b = parseManifest(serializeManifest(manifest(right)));
+			const refused = refusal(base, a, b);
+			expect(refused?.message).toContain("cannot be shared safely");
+			expect(refused?.links).toEqual([mine, theirs].sort());
+			expect(refusal(base, b, a)?.message).toBe(refused?.message as string);
+			for (const [local, remote, path] of [
+				[a, b, mine],
+				[b, a, theirs],
+			] as const) {
+				const { error } = planned(base, local, remote);
+				expect(error?.localLinks).toEqual([path]);
+				expect(error?.message).toContain(`/${path}`);
+				// The documented way out: change that one link, and both layers combine
+				// without the host losing anything it holds.
+				const fixed = manifest(
+					local.entries.map((e) => (e.path === path ? at(link(path, "/usr/bin/safe"), 40) : e)),
+				);
+				const after = planned(base, fixed, remote);
+				expect(after.error).toBeNull();
+				const to = after.plan?.manifest as LayerManifest;
+				expect(manifestStructureError(to, fixed)).toBeNull();
+				expect(planApply(fixed, to).unrestorable).toEqual([]);
+			}
+		});
+
+	it("names only a bounded number of links, and only local ones", () => {
+		const many = manifest(Array.from({ length: 2000 }, (_, i) => link(`l/${i}`, "/b/.ssh")));
+		const { error } = planned(manifest([]), many, manifest([link("b", "root")]));
+		expect(error?.localLinks).toHaveLength(2000);
+		expect(error?.message).toContain("and 1990 more");
+		expect(error?.message.length).toBeLessThan(2500);
+	});
+
+	it("checks a large unsafe merge in one pass over the entries", () => {
+		// Counted, not timed: the old removal loop re-read every entry per candidate.
+		let reads = 0;
+		const counted = (path: string, target: string) => {
+			const e = link(path, target);
+			Object.defineProperty(e, "target", {
+				enumerable: true,
+				get: () => {
+					reads++;
+					return target;
+				},
+			});
+			return e;
+		};
+		const n = 60;
+		const a = manifest(Array.from({ length: n }, (_, i) => counted(`a${i}`, `b${i}`)));
+		const b = manifest(Array.from({ length: n }, (_, i) => counted(`b${i}`, `a${i}`)));
+		refusal(null, a, b);
+		expect(reads).toBeLessThan(2 * n * 20);
+	});
+
+	it("names a protected link the guest holds when the shared layer deleted it but needs it gone", () => {
+		const held = manifest([link("root/.l", "/usr/x")]);
+		const shared = manifest([link("usr/x", "/root/.l")]);
+		const error = manifestStructureError(shared, held);
+		expect(error).toContain("does not resolve");
+		expect(error).toContain("delete /root/.l in this guest");
+		expect(manifestStructureError(shared, manifest([]))).toBeNull();
+	});
+	// `base` is the row only when this guest held all of it; a merge published at
+	// stop leaves `base` behind, and the guest may lack the other host's entries.
+	for (const [name, own, applying] of [
+		["received from another host", { base: false, published: false }, false],
+		["merged and published here", { base: false, published: true }, false],
+		["captured here, with an apply pending", { base: true, published: true }, true],
+	] as const)
+		it(`refuses an invalid legacy row ${name}`, () => {
+			const store = new GuestLayerStore(tmp());
+			const hash = store.putBytes(
+				serializeManifest(manifest([link("a", "b/.ssh"), link("b", "root")])),
+			);
+			const state = {
+				...emptyGuestLayerState("alpine"),
+				base: own.base ? hash : store.putBytes(serializeManifest(manifest([]))),
+				published: own.published ? hash : null,
+				applying: applying ? { paths: ["a"], startedAt: 1, endedAt: null } : null,
+			};
+			expect(() =>
+				planPublish({ store, state, local: manifest([]), row: { manifest: hash, generation: 1 } }),
+			).toThrow("boundctl guest-layer remove alpine --yes");
+		});
+
+	it("lets the publisher of an invalid capture replace it once the link is fixed", () => {
+		const store = new GuestLayerStore(tmp());
+		const bad = manifest([link("etc/off", "/dev/null"), file("opt/x")]);
+		const hash = store.putBytes(serializeManifest(bad));
+		const state = {
+			...emptyGuestLayerState("alpine"),
+			base: hash,
+			baseGeneration: 3,
+			published: hash,
+		};
+		const row = { manifest: hash, generation: 4 };
+		// Still unsafe: refused, naming the link to change.
+		expect(() => planPublish({ store, state, local: bad, row })).toThrow("/etc/off");
+		const fixed = manifest([link("etc/off", "/opt/x"), file("opt/x")]);
+		const plan = planPublish({ store, state, local: fixed, row });
+		expect(plan).toMatchObject({ manifest: fixed, generation: 5, merged: false, conflicts: [] });
+		expect(parseManifest(store.readText(plan.manifestHash as string))).toEqual(fixed);
+	});
+
+	it("validates even an unmerged capture before storing it for publication", () => {
+		const store = new GuestLayerStore(tmp());
+		expect(() =>
+			planPublish({
+				store,
+				state: emptyGuestLayerState("alpine"),
+				local: manifest([link("a", "/root/.ssh")]),
+				row: null,
+			}),
+		).toThrow("excluded");
+	});
+	it("refuses a parser-valid manifest too large for any peer to load before storing it", () => {
+		const store = new GuestLayerStore(tmp());
+		const oversized = { ...manifest([]), image: "x".repeat(GUEST_LAYER_MANIFEST_MAX_BYTES) };
+		expect(() =>
+			planPublish({ store, state: emptyGuestLayerState("alpine"), local: oversized, row: null }),
+		).toThrow("manifest byte limit");
+		expect(readdirSync(store.objectsDir)).toEqual([]);
+	});
+	it("generated symlink graphs merge to a parseable fixed point or are refused, the same for both hosts", () => {
+		const graph = fc.uniqueArray(
+			fc.record({
+				path: fc.constantFrom("a", "b", "c", "d/link"),
+				target: fc.constantFrom("a", "b", "c", "d/link", "b/.ssh", "/root", "../a", "safe"),
+			}),
+			{ selector: (e) => e.path, maxLength: 4 },
+		);
+		fc.assert(
+			fc.property(graph, graph, (x, y) => {
+				const valid = (items: { path: string; target: string }[]) => {
+					const entries = items.map((e) => link(e.path, e.target));
+					try {
+						return parseManifest(serializeManifest(manifest(entries)));
+					} catch {
+						return manifest([]);
+					}
+				};
+				const a = valid(x),
+					b = valid(y),
+					base = manifest([]);
+				const refused = refusal(base, a, b);
+				if (refused) {
+					expect(refused.message).toContain("cannot be shared safely");
+					expect(refusal(base, b, a)?.message).toBe(refused.message);
+					// Each host always has a link of its own to change.
+					for (const [l, r] of bothOrders(a, b))
+						expect(planned(base, l, r).error?.localLinks.length).toBeGreaterThan(0);
+					return;
+				}
+				const result = mergeManifests(base, a, b);
+				// Nothing either host holds is dropped.
+				expect(result.manifest.entries.map((e) => e.path)).toEqual(
+					[...new Set([...a.entries, ...b.entries].map((e) => e.path))].sort(),
+				);
+				expect(parseManifest(serializeManifest(result.manifest))).toEqual(result.manifest);
+				expect(mergeManifests(base, b, a)).toEqual(result);
+				// A publisher's own source is its base, not the empty pre-publish
+				// state: receiving the resolved row acknowledges its deletions.
+				for (const source of [a, b])
+					expect(mergeManifests(source, source, result.manifest).manifest).toEqual(result.manifest);
+			}),
+			{ numRuns: 500, seed: 910 },
+		);
+	});
+});
 
 describe("a deleted shared layer with whiteouts beneath an opaque directory (#904)", () => {
 	const bare = [dir("o"), dir("o/d"), file("o/d/n")];

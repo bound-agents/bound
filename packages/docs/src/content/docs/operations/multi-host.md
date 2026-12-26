@@ -322,11 +322,57 @@ If a host has a symlink where an incoming file needs a directory that the shared
 list, that host refuses the whole copy, writes nothing, and reports the path on stderr. Remove the
 symlink there and the next try applies the copy.
 
-Upgrade every host before changing installs concurrently. Older hosts can still lose files
-while merging or applying changes. The upgrade does not recover files already lost.
+Symlinks that are safe on each host can form a loop, or lead to a
+[path that never replicates](#what-never-replicates), once combined. Bound then applies and shares
+nothing: every guest keeps its files, and stderr on each host that has to combine them says
+`symlinks cannot be shared safely` and lists up to ten symlinks to change. To resolve it on one of
+those hosts:
 
-A file from the distro image that another host modified and this host left alone cannot be
-put back to the image's copy here; it is kept and reported the same way.
+1. Point a listed symlink at a safe target, for example with `ln -sfn /bin/busybox /bin/sh`.
+   Delete it instead only if it did not replace a file of the distro image: deleting it would
+   delete that file on every host.
+2. Run another `bms_bash` command after 30 seconds. If more symlinks are listed, repeat.
+
+The same message appears when a single guest has a symlink to a path that never replicates, such as
+`/root/.ssh` or `/dev/null`. Until the symlink is changed or deleted, that guest shares nothing and
+receives nothing from other hosts. Some distro packages install such symlinks, including `sudo` on
+Debian and `nginx` on Alpine.
+
+When three or more hosts change the same paths at once, the order in which their changes meet can
+decide which copy is kept. All hosts still end up with the same copy.
+
+Upgrade every host before changing installs concurrently. Older hosts can still lose files
+while merging or applying changes, or share a copy that every host refuses to load. The upgrade
+does not recover files already lost.
+
+When another host stops sharing a file, it is deleted here too, and stderr lists it. If that file
+had replaced one from the distro image, the image's copy does not come back; reinstall the package
+that provides it. Paths that can hold files that never replicate, such as those directly under
+`/root` whose names start with a dot, are kept and listed instead. They are shared again unless you
+delete them.
+
+### Remove a shared install that cannot load
+
+A shared copy containing an unsafe symlink chain from an older host remains refused after an
+upgrade. If one host captured that copy from its own guest, change the symlink named on stderr
+there; the next capture replaces the shared copy. A copy that combined changes from several hosts
+cannot be repaired this way: Bound keeps each guest's current files, publishes nothing over that
+copy, and warns that the shared manifest is invalid. To remove it:
+
+1. Upgrade every host so another old publisher cannot recreate the invalid copy.
+2. On each host whose stderr lists symlinks to change, change them as described in
+   [Conflicts](#conflicts).
+3. Run `boundctl guest-layer remove DISTRO --yes` from an operator shell, replacing `DISTRO` with
+   the affected distro name, such as `alpine`.
+4. Install or change something in one guest. Its next capture shares that guest's installs again.
+5. Only if a host still cannot share or receive installs,
+   [reset its guest and layer records](#repair-a-guest-that-lost-image-files) together. This
+   discards unshared guest installs and guest credentials. Keep Bound stopped until both the disk
+   and all layer records have been reset.
+
+Hosts holding an unchanged valid copy do not republish it after removal. An interrupted apply
+still restores this host's last applied copy on its pending paths; removing the shared copy
+does not release those paths as local edits.
 
 ### Interrupted applies
 
