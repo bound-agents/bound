@@ -48,6 +48,8 @@ export interface AwaitableClientToolDeps {
 	threadId: string;
 	toolName: string;
 	args: Record<string, unknown>;
+	/** Id of the model's tool call this serves, so redacting that call finds the queued copy (#958). */
+	originCallId?: string;
 	/** Local WS connection, when this process holds the thread's session. */
 	connectionId?: string;
 	/**
@@ -337,7 +339,7 @@ export async function dispatchAwaitableClientTool(
 			deps.threadId,
 			{ call_id: callId, tool_name: deps.toolName, arguments: deps.args },
 			connectionId,
-			{ inlineOwned: true },
+			{ inlineOwned: true, originCallId: deps.originCallId },
 		);
 		deps.eventBus.emit("client_tool_call:created", {
 			threadId: deps.threadId,

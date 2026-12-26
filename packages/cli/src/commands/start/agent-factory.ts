@@ -560,7 +560,7 @@ export function createAgentLoopFactory(
 					if (!auxSandbox.exec) throw new Error("sandbox execution not available");
 					return auxSandbox.exec(command, { timeout, cwd });
 				},
-				executeClientTool: (name, args, timeoutMs, signal) =>
+				executeClientTool: (name, args, timeoutMs, signal, originCallId) =>
 					dispatchAwaitableClientTool({
 						db: appContext.db,
 						eventBus: appContext.eventBus,
@@ -568,6 +568,7 @@ export function createAgentLoopFactory(
 						threadId: params.threadId,
 						toolName: name,
 						args,
+						originCallId,
 						connectionId: parent.connectionId,
 						// No session of its own: relay through the parent's (#295).
 						sessionThreadId: params.parentThreadId,
@@ -801,7 +802,7 @@ export function createAgentLoopFactory(
 				if (!loopSandbox.exec) throw new Error("sandbox execution not available");
 				return loopSandbox.exec(command, { timeout, cwd });
 			},
-			executeClientTool: (name, args, timeoutMs, signal) =>
+			executeClientTool: (name, args, timeoutMs, signal, originCallId) =>
 				dispatchAwaitableClientTool({
 					db: appContext.db,
 					eventBus: appContext.eventBus,
@@ -809,6 +810,7 @@ export function createAgentLoopFactory(
 					threadId: config.threadId,
 					toolName: name,
 					args,
+					originCallId,
 					connectionId: config.connectionId,
 					timeoutMs,
 					signal,

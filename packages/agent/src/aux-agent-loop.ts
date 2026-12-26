@@ -368,6 +368,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 								sessionThreadId: parentThreadId ?? undefined,
 								toolName: toolCall.name,
 								args: toolCall.input,
+								originCallId: toolCall.id,
 								connectionId,
 								timeoutMs: clientToolWaitMs(toolCall.input),
 								signal: this.config.abortSignal,

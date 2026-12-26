@@ -52,6 +52,12 @@ Redacting replaces the message text with `[redacted]` and also removes text Boun
   Bound extracts facts again with the next summary.
 - The saved file of a large tool result, when that result is redacted. A file that belongs to another
   user is kept.
+- Queued notifications and tool calls on the host that handles the request. For a whole thread, this
+  covers notifications sent to or from it. For a single message, it covers the notification the
+  message came from, a queued copy of the background result or agent report the message holds, and
+  notifications and tool calls the message itself made. A queued notification
+  still wakes its thread, but shows `[redacted]`. A tool call that is still running keeps its
+  arguments until it ends.
 
 Redacting a whole thread also deletes memories the agent saved from that thread, except those saved
 with a source tag or during a scheduled task. Memories that were already forgotten are erased too. If
@@ -64,7 +70,10 @@ Redaction does not remove every copy. Check these yourself if the text was sensi
 - Files the agent wrote or fetched from the web, attachments, and large tool results saved by older
   versions directly in `.tool-results/`.
 - Messages in other threads that repeat the text.
-- Sync history and queued work on each host, database backups, and logs.
+- Notifications queued on other hosts. One that is still waiting there can bring the text back into the
+  thread, so check the thread again after it runs.
+- Queued notifications that quote or reword a single message you redacted.
+- Sync history and other queued work on each host, database backups, and logs.
 - Hosts that are offline, until they reconnect and sync.
 - Anything already sent to a model provider or chat platform.
 

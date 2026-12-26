@@ -668,6 +668,7 @@ function createYardHost(
 							args as Record<string, unknown>,
 							remaining,
 							scope.abort.signal,
+							scope.toolCallId,
 						);
 						if (!resolved) {
 							throw new Error(

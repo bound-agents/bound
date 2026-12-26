@@ -200,6 +200,8 @@ export interface ToolContext {
 		args: Record<string, unknown>,
 		timeoutMs: number,
 		signal?: AbortSignal,
+		/** Id of the model's tool call this serves (#958). */
+		originCallId?: string,
 	) => Promise<{ content: string; isError: boolean } | null>;
 	/**
 	 * This host's own `network` config section as one merge layer (#590):

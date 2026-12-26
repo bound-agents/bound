@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
+	BACKGROUND_RESULT_EVENT,
+	eraseQueuedText,
 	findFileIdContentDeletedByPath,
 	findFirstMessageIdByThreadAndRole,
 	findMessageById,
@@ -8,6 +10,7 @@ import {
 	listMissingDeferredIndexes,
 	listThreadFacts,
 	listThreadIdsWithRedactions,
+	type QueuedText,
 	REDACTED_CONTENT,
 	readSummaryInput,
 	updateRow,
@@ -16,6 +19,7 @@ import {
 import type { Message, Result, Thread } from "@bound/shared";
 import { createLogger, offloadToolResultPath, parseOffloadPointer } from "@bound/shared";
 import { cascadeDeleteEdges } from "./graph-queries";
+import { notificationMessageId } from "./notification-injection";
 
 const logger = createLogger("@bound/agent", "redaction");
 
@@ -142,6 +146,122 @@ function attempt<T>(db: Database, run: () => T): Result<T, Error> {
 	}
 }
 
+/** Text queued for this thread, sent from it, or reported by it to the thread that started it. */
+function isThreadsQueuedText(threadId: string): (queued: QueuedText) => boolean {
+	return ({ threadId: target, notification }) =>
+		target === threadId ||
+		notification?.source_thread === threadId ||
+		notification?.aux_thread === threadId;
+}
+
+type StoredBlock = {
+	type?: string;
+	text?: unknown;
+	id?: unknown;
+	name?: unknown;
+	input?: Record<string, unknown>;
+};
+
+function parseJson(json: string | null | undefined): unknown {
+	try {
+		return json ? JSON.parse(json) : null;
+	} catch {
+		return null;
+	}
+}
+
+const trimmed = (value: unknown): string | null =>
+	typeof value === "string" && value.trim() ? value.trim() : null;
+
+/**
+ * Queued text that provably repeats `message` (#958). A row matches when
+ * - the message was delivered from it, or from a copy with the same notification id;
+ * - the message is the stored result of the background work whose report it holds;
+ * - the message is that aux agent's own report, word for word;
+ * - the message called `notify` with that text for that thread, or made that client call.
+ *
+ * Anything else, such as a note that quotes or paraphrases the message, records no
+ * link to it and is kept.
+ */
+function isQueuedFrom(db: Database, message: Message): (queued: QueuedText) => boolean {
+	const metadata = (parseJson(message.metadata) ?? {}) as {
+		introspect_id?: unknown;
+		aux_thread?: unknown;
+		background_tool?: { execution_id?: unknown };
+	};
+	const content = parseJson(message.content);
+	const blocks = (Array.isArray(content) ? content : []) as StoredBlock[];
+	const calls =
+		message.role === "tool_call" ? blocks.filter((block) => block?.type === "tool_use") : [];
+	const reports =
+		message.role === "assistant"
+			? [
+					trimmed(message.content),
+					trimmed(blocks.map((b) => (b?.type === "text" ? b.text : "")).join("")),
+				]
+			: [];
+
+	const deliveredFrom = ({ workId, threadId, notification }: QueuedText): boolean =>
+		threadId === message.thread_id &&
+		notification !== undefined &&
+		(notificationMessageId(workId) === message.id ||
+			(typeof metadata.introspect_id === "string" &&
+				notification.correlation_id === metadata.introspect_id));
+	// A relayed notification is stored twice under one id: as it travelled, and as queued.
+	const deliveredIds = new Set<unknown>();
+	if (message.role === "developer")
+		eraseQueuedText(db, message.thread_id, (queued) => {
+			if (deliveredFrom(queued) && typeof queued.notification?.notification_id === "string")
+				deliveredIds.add(queued.notification.notification_id);
+			return false;
+		});
+
+	return (queued) => {
+		const { threadId, notification, clientCall } = queued;
+		if (clientCall) {
+			const { callId, toolName, originCallId } = clientCall;
+			return (
+				threadId === message.thread_id &&
+				calls.some(
+					(call) =>
+						(call.id === callId && call.name === toolName) ||
+						// Background, copy and Yard calls run under an id of their own.
+						(typeof originCallId === "string" &&
+							call.id === originCallId &&
+							(call.name === toolName || call.name === "yard")),
+				)
+			);
+		}
+		if (!notification) return false;
+		if (message.role === "developer")
+			return (
+				deliveredFrom(queued) ||
+				(threadId === message.thread_id && deliveredIds.has(notification.notification_id))
+			);
+		const text = trimmed(notification.content);
+		if (notification.type === BACKGROUND_RESULT_EVENT) {
+			const { aux_thread: aux, execution_id: execution } = notification;
+			if (message.role === "tool_result")
+				return (
+					threadId === message.thread_id &&
+					((typeof aux === "string" && aux === metadata.aux_thread) ||
+						(typeof execution === "string" && execution === metadata.background_tool?.execution_id))
+				);
+			return aux === message.thread_id && text !== null && reports.includes(text);
+		}
+		return (
+			notification.source_thread === message.thread_id &&
+			text !== null &&
+			calls.some(
+				(call) =>
+					call.name === "notify" &&
+					call.input?.thread_id === threadId &&
+					trimmed(call.input.message) === text,
+			)
+		);
+	};
+}
+
 /** Redact one message and the text Bound derived from it (#909), or change nothing. */
 export function redactMessage(
 	db: Database,
@@ -152,6 +272,7 @@ export function redactMessage(
 		const message = findMessageById(db, messageId);
 		if (!message) throw new Error("Message not found");
 		const threadId = message.thread_id;
+		eraseQueuedText(db, threadId, isQueuedFrom(db, message));
 		// Follow up on earlier redactions first: what is cleared below would hide them.
 		clearStaleSummary(db, threadId, siteId);
 		const thread = findThreadById(db, threadId);
@@ -184,6 +305,7 @@ export function redactThread(
 		const thread = findThreadById(db, threadId);
 		for (const message of messages)
 			eraseMessage(db, threadId, thread?.user_id ?? null, message, siteId);
+		eraseQueuedText(db, threadId, isThreadsQueuedText(threadId));
 
 		if (thread) clearThreadText(db, threadId, { summary: true, title: true }, siteId);
 

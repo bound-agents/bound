@@ -36,6 +36,10 @@ Kind-specific ownership rules:
 - **Dispatch and `client_tool_call` rows (`packages/core/src/dispatch.ts`):** `claimPending` and `hasPending` claim only `user_message`, `notification`, and `tool_result` rows. A nested aux loop awaits its client tools inline, so those calls are `inline_owned` and queue no `tool_result` wakeup; `consumePendingDispatchByIdempotencyKey` retires one that an older build left (`pending -> consumed`). `client_tool_call` rows store their bound WebSocket session in `payload.connection_id`; acknowledged calls retire to `consumed` (`last_error = NULL`), while timed-out, disconnected, or cancelled calls retire to `consumed` with `last_error = 'client_tool_call expired'` so late client results are ignored (`hasExpiredClientToolCall`) and `boundctl workspool redrive` cannot resend them.
 - **Scheduled `task_fire` dispositions (`packages/agent/src/scheduler.ts`):** The rendezvous winner enqueues a `task_fire` row keyed by `task-fire:<task_id>:<scheduled_at>`. On claim, `processPendingTaskFire` re-reads the live `tasks` row: malformed payloads dead-letter immediately; deleted, paused, moved-on, or peer-claimed bindings acknowledge as stale no-ops; a binding still `claimed` or `running` under *this* host (crash window before task eviction) releases back to `pending` attempt-neutrally to retry after eviction; live due bindings execute `pending -> claimed` CAS and `runTask` before acknowledging.
 
+### Redacted payloads
+
+A redaction erases text from `dispatch_message` and `notify_wakeup` payloads on the host that runs it, in every claim state (`eraseQueuedText` in `packages/core/src/dispatch.ts`, #958). It rewrites `payload` only. The id, idempotency key, claim and attempt count stay, so wakes, retries, acknowledgements and duplicate checks work as before. A client tool call still in flight needs its arguments, so it is marked `erase_when_settled` and loses them when it is acknowledged or expires. See [Message redaction](agent-system.md#message-redaction-titles-and-file-thread-tracking) for which rows match.
+
 ## Recovery mechanics
 
 ### Startup crash recovery

@@ -89,9 +89,9 @@ export function formatNotification(payload: Record<string, unknown>): string {
  * (#737). Entries without a durable row (hand-built test fixtures) get a
  * fresh id.
  */
-function notificationMessageId(entry: DispatchEntry): string {
-	if (!entry.durable_work_id) return randomUUID();
-	const hex = createHash("sha256").update(`notification:${entry.durable_work_id}`).digest("hex");
+export function notificationMessageId(durableWorkId: string | undefined): string {
+	if (!durableWorkId) return randomUUID();
+	const hex = createHash("sha256").update(`notification:${durableWorkId}`).digest("hex");
 	const variant = ((Number.parseInt(hex[16] ?? "0", 16) & 0x3) | 0x8).toString(16);
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
@@ -122,7 +122,7 @@ export function injectNotificationMessage(
 ): string | null {
 	if (entry.event_type !== "notification" || !entry.event_payload) return null;
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
-	const messageId = notificationMessageId(entry);
+	const messageId = notificationMessageId(entry.durable_work_id);
 	if (findMessageById(db, messageId)) return messageId;
 	// Before stable IDs, only introspect persisted a link back to the dispatch:
 	// correlation_id in the payload and introspect_id on the random-ID row.

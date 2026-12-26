@@ -107,6 +107,7 @@ describe("dispatchAwaitableClientTool", () => {
 			threadId,
 			toolName: "boundless_read",
 			args: { target: LOCAL_REF, file_path: "README.md" },
+			originCallId: "model-call-1",
 			connectionId: "conn-1",
 			timeoutMs: 1000,
 		});
@@ -122,6 +123,14 @@ describe("dispatchAwaitableClientTool", () => {
 		// Inline consumer owns continuation: close the WS handler's re-wake so
 		// another agent loop cannot consume the same result.
 		expect(dispatchRow.status).toBe("acknowledged");
+		// Redacting the model's call finds this row by it (#958).
+		expect(
+			db
+				.prepare(
+					"SELECT json_extract(payload, '$.origin_call_id') AS id FROM durable_work WHERE id = ?",
+				)
+				.get(events[0]?.entryId),
+		).toEqual({ id: "model-call-1" });
 	});
 
 	it("aborts while awaiting a local client result", async () => {

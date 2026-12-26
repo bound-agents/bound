@@ -14,6 +14,7 @@ import {
 	countBackgroundToolCallsByThread,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	REDACTED_CONTENT,
 } from "./repositories/messages";
 
 /**
@@ -66,10 +67,14 @@ export interface DispatchWorkPayload {
 	relay_owned?: boolean;
 	/** Set on a client call a caller on this host awaits inline (scheduler, background tool, Yard). */
 	inline_owned?: boolean;
+	/** Id of the model's tool call this one serves, when it runs under an id of its own (#958). */
+	origin_call_id?: string;
 	/** Relay request id a relayed call's verdict correlates by (#786). */
 	relay_request_id?: string;
 	/** Producer site that relayed the call (#786). */
 	relay_source_site?: string;
+	/** Redacted while the client still needed its arguments; erase them when it settles (#958). */
+	erase_when_settled?: boolean;
 }
 
 // Event type constants
@@ -169,6 +174,7 @@ export function enqueueClientToolCall(
 		relayOwned?: boolean;
 		relayRequestId?: string;
 		relaySourceSite?: string;
+		originCallId?: string;
 	} = {},
 ): string {
 	const messageId = randomUUID();
@@ -186,6 +192,7 @@ export function enqueueClientToolCall(
 			...(options.relayOwned ? { relay_owned: true } : {}),
 			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
 			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
+			...(options.originCallId ? { origin_call_id: options.originCallId } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -533,10 +540,17 @@ function selectClientCalls(db: Database, where: string, params: string[]): Dispa
 	).map(toClientEntry);
 }
 
+/** New `payload` of a client call that settles: drops arguments redacted while it ran (#958). */
+const SETTLED_CLIENT_PAYLOAD = `CASE WHEN json_extract(payload, '$.erase_when_settled') IS 1
+	THEN json_set(payload, '$.event_payload',
+		json_set(json_extract(payload, '$.event_payload'), '$.arguments', json('{}')) || '')
+	ELSE payload END`;
+
 /** Retire in-flight client tool call rows matching `where` as expired. */
 function expireClientCallsWhere(db: Database, where: string, params: string[]): number {
 	return db.run(
-		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = ?, claim_token = NULL, claimed_at = NULL
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = ?, claim_token = NULL, claimed_at = NULL,
+		   payload = ${SETTLED_CLIENT_PAYLOAD}
 		 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND ${where}`,
 		[new Date().toISOString(), CLIENT_TOOL_CALL_EXPIRED, ...params],
 	).changes;
@@ -621,7 +635,8 @@ export function expireClientToolCallIfInFlight(db: Database, entryId: string): b
 /** Mark a single in-flight client tool call entry as acknowledged. */
 export function acknowledgeClientToolCall(db: Database, entryId: string): void {
 	db.run(
-		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = NULL, claim_token = NULL, claimed_at = NULL
+		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, last_error = NULL, claim_token = NULL, claimed_at = NULL,
+		   payload = ${SETTLED_CLIENT_PAYLOAD}
 		 WHERE id = ? AND ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT}`,
 		[new Date().toISOString(), entryId],
 	);
@@ -1120,4 +1135,102 @@ export function cancelToolResultWakes(db: Database, threadId: string): number {
 		[now, threadId],
 	).changes;
 	return held + wakes;
+}
+
+/** Text waiting in `durable_work`, as {@link eraseQueuedText} offers it for matching. */
+export interface QueuedText {
+	workId: string;
+	/** The thread the row wakes. */
+	threadId: string;
+	/** Set for a notification, whether queued here or on its way to or from a peer. */
+	notification?: Record<string, unknown>;
+	/** Set for a client tool call. */
+	clientCall?: { callId: unknown; toolName: unknown; originCallId: unknown };
+}
+
+/**
+ * Notification fields that route, correlate or label it. Every other field may hold
+ * text, including fields added later, so it is erased.
+ */
+const KEPT_NOTIFICATION_FIELDS = new Set([
+	"type",
+	"event_type",
+	"notification_id",
+	"correlation_id",
+	"source_thread",
+	"sender",
+	"aux_thread",
+	"execution_id",
+	"is_error",
+	"silent",
+]);
+
+function eraseNotification(notification: Record<string, unknown>): Record<string, unknown> {
+	const erased: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(notification)) {
+		if (KEPT_NOTIFICATION_FIELDS.has(key)) erased[key] = value;
+		else if (typeof value === "string") erased[key] = REDACTED_CONTENT;
+	}
+	return erased;
+}
+
+function parseObject(json: unknown): Record<string, unknown> {
+	try {
+		const value: unknown = typeof json === "string" ? JSON.parse(json) : null;
+		return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Erase the text of queued rows that mention `threadId` and satisfy `matches`
+ * (#958). Only `payload` changes: the row keeps its id, key and claim, so a
+ * pending wake still runs, a claim still acknowledges and a repeat is still a
+ * duplicate. A client call still in flight needs its arguments, so those go when
+ * it settles. Call it in the redaction's transaction. Returns the rows matched.
+ *
+ * Covers this host's `dispatch_message` and `notify_wakeup` rows in every state.
+ */
+export function eraseQueuedText(
+	db: Database,
+	threadId: string,
+	matches: (queued: QueuedText) => boolean,
+): number {
+	const rows = db
+		.query(
+			`SELECT id, kind, payload, claim_state FROM durable_work
+			 WHERE kind IN ('dispatch_message', 'notify_wakeup') AND instr(payload, ?) > 0`,
+		)
+		.all(threadId) as Array<Pick<DurableWorkRow, "id" | "kind" | "payload" | "claim_state">>;
+	let erased = 0;
+	for (const row of rows) {
+		const payload = parseObject(row.payload);
+		const queued = { workId: row.id, threadId: String(payload.thread_id) };
+		let next: Record<string, unknown>;
+		if (row.kind === "notify_wakeup") {
+			const notification = (payload.payload ?? {}) as Record<string, unknown>;
+			if (!matches({ ...queued, notification })) continue;
+			next = { ...payload, payload: eraseNotification(notification) };
+		} else if (payload.event_type === "notification") {
+			const notification = parseObject(payload.event_payload);
+			if (!matches({ ...queued, notification })) continue;
+			next = { ...payload, event_payload: JSON.stringify(eraseNotification(notification)) };
+		} else if (payload.event_type === CLIENT_TOOL_CALL) {
+			const call = parseObject(payload.event_payload);
+			const clientCall = {
+				callId: call.call_id,
+				toolName: call.tool_name,
+				originCallId: payload.origin_call_id,
+			};
+			if (!matches({ ...queued, clientCall })) continue;
+			next =
+				row.claim_state === "pending" || row.claim_state === "processing"
+					? { ...payload, erase_when_settled: true }
+					: { ...payload, event_payload: JSON.stringify({ ...call, arguments: {} }) };
+		} else continue;
+		db.run("UPDATE durable_work SET payload = ? WHERE id = ?", [JSON.stringify(next), row.id]);
+		erased++;
+	}
+	return erased;
 }
