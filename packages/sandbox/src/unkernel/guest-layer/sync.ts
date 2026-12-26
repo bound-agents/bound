@@ -45,6 +45,7 @@ import {
 	diskChanged,
 	loadManifest,
 	noteMergedPublish,
+	ownStamps,
 	planPublish,
 	readGuestLayerState,
 	recordIntent,
@@ -599,6 +600,7 @@ export class GuestLayerSync {
 			});
 			state.pending = state.pending.filter((h) => h !== row.manifest);
 			if (plan.manifestHash && plan.manifest) {
+				state.stamped = ownStamps(siteId, plan.manifest.seen ?? {});
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
 				done = "shared";
 				state.published = plan.manifestHash;
@@ -657,6 +659,9 @@ export class GuestLayerSync {
 			files++;
 			bytes += e.size;
 		}
+		// The stamp is used up from here on, even if the state after the publish is never saved.
+		const stamped = ownStamps(this.options.siteId, manifest.seen ?? {});
+		this.save({ ...this.state(distro), stamped });
 		this.options.publishRow(distro, {
 			v: 1,
 			generation,
@@ -738,6 +743,7 @@ export class GuestLayerSync {
 						taken: plan.taken,
 					});
 				}
+				state.stamped = ownStamps(siteId, plan.manifest.seen ?? {});
 				this.publish(vm.distro, plan.manifestHash, plan.manifest, plan.generation);
 				shared = true;
 				state.published = plan.manifestHash;

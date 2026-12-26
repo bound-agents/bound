@@ -22,10 +22,12 @@ import {
 	serializeManifest,
 } from "../unkernel/guest-layer/manifest";
 import {
+	advanceBase,
 	collectGuestLayerGarbage,
 	diskChanged,
 	emptyGuestLayerState,
 	type GuestLayerStateFileOps,
+	noteMergedPublish,
 	planPublish,
 	readGuestLayerState,
 	writeGuestLayerState,
@@ -252,10 +254,11 @@ describe("guest layer host state", () => {
 		// A stamp at or past the limit voids nothing, and later publishes stay distinct.
 		const first = publish({}, { me: max - 1, other: 5 });
 		expect(first).toEqual({ me: max, other: 5 });
-		const second = publish(first ?? {}, { me: max + 8, other: 6 });
-		expect(second).toEqual({ me: max, "me+": expect.any(Number), other: 6 });
-		const third = publish(second ?? {}, { other: 7 });
-		expect(third?.["me+"]).toBeGreaterThan(second?.["me+"] as number);
+		const second = publish(first ?? {}, { me: max + 8, other: 6 }) ?? {};
+		const fresh = Object.keys(second).find((k) => k.startsWith("me+")) as string;
+		expect(second).toEqual({ me: max, [fresh]: expect.any(Number), other: 6 });
+		const third = publish(second, { other: 7 });
+		expect(third?.[fresh]).toBeGreaterThan(second[fresh] as number);
 		// Two full sets of hosts still make a readable one.
 		const hosts = (p: string) =>
 			Object.fromEntries(Array.from({ length: 900 }, (_, i) => [`${p}${i}`, max - i]));
@@ -266,15 +269,121 @@ describe("guest layer host state", () => {
 		const used = Object.fromEntries(
 			Array.from({ length: 127 }, (_, i) => [`me${"+".repeat(i)}`, max]),
 		);
-		const now = Date.now();
-		setSystemTime(now);
+		setSystemTime(Date.now());
 		const after = publish({ other: 5 }, used);
 		expect(after?.other).toBe(5);
-		// With every kept key used up, only the clock tells two of its publishes apart.
-		setSystemTime(now + 1);
 		const next = publish(after ?? {}, used);
 		expect(next?.other).toBe(5);
 		expect(next).not.toEqual(after);
+	});
+
+	for (const clock of ["frozen", "stepping back"])
+		it(`a later publish is never one an earlier layer or row took in, with a clock ${clock} (#953)`, () => {
+			const s = store();
+			const max = 2 ** 52;
+			let now = Date.now();
+			const own = (seen: Record<string, number>) =>
+				Object.keys(seen).filter((k) => k === "me" || k.startsWith("me+"));
+			const plus = (n: number, value: number) =>
+				Object.fromEntries(Array.from({ length: n }, (_, i) => [`me${"+".repeat(i)}`, value]));
+			const state = emptyGuestLayerState("alpine");
+			const before: Record<string, number>[] = [];
+			for (let i = 0; i < 60; i++) {
+				setSystemTime(now);
+				if (clock !== "frozen") now -= 3_600_000;
+				// The peer uses up, forgets or lowers any key this host ever used.
+				const every = [...new Set(before.flatMap(own))];
+				const rows: Record<string, number>[] = [
+					plus(127, max),
+					{ ...plus(20, max), ...Object.fromEntries(every.slice(-90).map((k) => [k, max])) },
+					Object.fromEntries(every.slice(-90).map((k, at) => [k, at % 2 ? 1 : max])),
+					{ other: i },
+					plus(127, 1),
+				];
+				const rowSeen = rows[i % rows.length] as Record<string, number>;
+				const remote = { ...layer([file(s, "usr/bin/b", `b${i}`)]), seen: rowSeen };
+				const local = layer([file(s, "usr/bin/a", `a${i}`)]);
+				const row = { manifest: stored(s, remote), generation: i + 1 };
+				const plan = planPublish({ siteId: "me", store: s, state, local, row });
+				const seen = parseManifest(s.readText(plan.manifestHash as string)).seen ?? {};
+				before.push(rowSeen);
+				for (const [at, old] of before.entries()) {
+					const newer = own(seen).some((k) => (seen[k] ?? 0) > (old[k] ?? -1));
+					expect(newer, `publish ${i} against ${at}`).toBe(true);
+				}
+				before.push(seen);
+				expect(own(seen).length).toBeLessThanOrEqual(16);
+				state.seen = plan.seen;
+				// Every other round the state remembers the publish only by its manifest.
+				if (i % 2) state.published = plan.manifestHash;
+			}
+		});
+
+	it("a full set of keys survives a restart, so this host's additions stay (#953)", () => {
+		const s = store();
+		const max = 2 ** 52;
+		const many = (n: number, key: (i: number) => string, value: number) =>
+			Object.fromEntries(Array.from({ length: n }, (_, i) => [key(i), value]));
+		const hash = (i: number) => i.toString(16).padStart(64, "0");
+		const full = { ...many(999, (i) => `x${i}`, 7), ...many(16, hash, 7), me: 7 };
+		const state = emptyGuestLayerState("alpine");
+		advanceBase(s, state, {
+			manifest: stored(s, { ...layer([file(s, "usr/bin/old", "old")]), seen: full }),
+			generation: 5,
+			seen: full,
+			taken: [],
+		});
+		const mine = file(s, "usr/bin/mine", "mine");
+		const local = layer([file(s, "usr/bin/old", "old"), mine]);
+		const first = {
+			...layer([file(s, "usr/bin/old", "old"), file(s, "usr/bin/b", "b")]),
+			seen: { ...many(20, (i) => `me+${i}`, max), me: 7, other: 8 },
+		};
+		const row = { manifest: stored(s, first), generation: 6 };
+		const plan = planPublish({ siteId: "me", store: s, state, local, row });
+		noteMergedPublish(s, state, plan);
+		state.published = plan.manifestHash;
+		writeGuestLayerState(s, state);
+
+		const back = readGuestLayerState(s, "alpine");
+		// A row of a higher generation that never took this host's publish in.
+		const rival = { ...first, seen: { other: 9 } };
+		const next = planPublish({
+			siteId: "me",
+			store: s,
+			state: back,
+			local,
+			row: { manifest: stored(s, rival), generation: 9 },
+		});
+		expect((next.manifest ?? rival).entries.map((e) => e.path)).toContain("usr/bin/mine");
+		expect(back.seen).toEqual(state.seen);
+		expect(parseManifest(s.readText(back.base as string)).seen).toEqual(state.seen);
+	});
+
+	it("used-up keys leave room for the live one, so the next merge has a base (#953)", () => {
+		const s = store();
+		const state = emptyGuestLayerState("alpine");
+		state.seen = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`me+${i}`, 2 ** 52]));
+		const [a, b] = [file(s, "usr/bin/a", "a"), file(s, "usr/bin/b", "b")];
+		const plan = planPublish({ siteId: "me", store: s, state, local: layer([a, b]), row: null });
+		advanceBase(s, state, {
+			manifest: plan.manifestHash as string,
+			generation: plan.generation,
+			seen: plan.seen,
+			taken: [],
+		});
+		state.published = plan.manifestHash;
+		// Another host took that publish in and deleted b.
+		const remote = { ...layer([a]), seen: { ...plan.seen, other: 1 } };
+		const next = planPublish({
+			siteId: "me",
+			store: s,
+			state,
+			local: layer([a, b, file(s, "usr/bin/c", "c")]),
+			row: { manifest: stored(s, remote), generation: 2 },
+		});
+		expect(next.unsure).toEqual([]);
+		expect(next.manifest?.entries.map((e) => e.path)).toEqual(["usr/bin/a", "usr/bin/c"]);
 	});
 
 	it("merges concurrent changes from two hosts three ways and converges", () => {

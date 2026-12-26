@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, setSystemTime } from "bun:test";
 import {
 	closeSync,
 	existsSync,
@@ -89,11 +89,16 @@ class Host {
 	loseSave = false;
 	/** The next publish fails before the row goes out. */
 	refusePublish = false;
+	/** State saves fail from the end of the next apply script on. */
+	private loseStamp = false;
 	private saveFails = false;
-	private readonly run: GuestRunner = async (argv) =>
-		this.breakApply && argv[2]?.includes("tar -x")
-			? { exitCode: 1, stdout: "", stderr: "interrupted" }
-			: this.shell(argv);
+	private readonly run: GuestRunner = async (argv) => {
+		const applies = argv[2]?.includes("tar -x");
+		if (this.breakApply && applies) return { exitCode: 1, stdout: "", stderr: "interrupted" };
+		const result = await this.shell(argv);
+		if (this.loseStamp && applies) this.saveFails = true;
+		return result;
+	};
 	row: GuestLayerRow | null = null;
 	publishes = 0;
 	sync: GuestLayerSync;
@@ -146,6 +151,16 @@ class Host {
 		this.loseSave = this.saveFails = false;
 		expect(this.publishes).toBe(before + 1);
 		expect(this.state.published).not.toBe(this.row?.manifest as string);
+	}
+	/** Run `step`, in which the save before the row goes out fails. */
+	async unstamped(at: "stop" | "apply", step: () => Promise<unknown>): Promise<void> {
+		const [before, row] = [this.publishes, this.row];
+		if (at === "stop") this.saveFails = true;
+		else this.loseStamp = true;
+		await step();
+		this.loseStamp = this.saveFails = false;
+		expect(this.publishes).toBe(before);
+		expect(this.row).toBe(row);
 	}
 	restart(): void {
 		this.sync = this.make();
@@ -740,6 +755,63 @@ describe.skipIf(!shellUsable)("simultaneous guest layer publishes (#924)", () =>
 		expect(warning).toContain("was shared, but");
 		expect(warning).toContain("no space for the state");
 		expect(warning).not.toContain("nothing was published");
+	});
+
+	for (const restart of [false, true])
+		it(`a publish that was never recorded does not lend its stamp to a later one (restart: ${restart}, #953)`, async () => {
+			const [a, b] = await pair();
+			const stamp = () =>
+				parseManifest(a.store.readText(a.row?.manifest as string)).seen?.a as number;
+			const now = Date.now();
+			try {
+				setSystemTime(now + 3_600_000);
+				a.write("opt/a");
+				await a.unsaved(() => a.stop());
+				const lost = stamp();
+				setSystemTime(now);
+				if (restart) a.restart();
+				// Another host's row replaces it, so only this host can know the stamp.
+				b.write("opt/b");
+				await b.stop();
+				a.receive(b);
+				await a.command();
+				expect(a.row?.origin).toBe("a");
+				expect(stamp()).toBeGreaterThan(lost);
+				expect(a.has("opt/a", "opt/b")).toEqual([true, true]);
+			} finally {
+				setSystemTime();
+			}
+		});
+
+	it("publishes nothing at a stop whose stamp cannot be saved, and publishes at the next (#953)", async () => {
+		const [a] = await pair();
+		a.write("opt/a");
+		await a.unstamped("stop", () => a.stop());
+		const warning = await a.command();
+		expect(warning).toContain("nothing was published");
+		expect(warning).toContain("no space for the state");
+		await a.stop();
+		expect(a.publishes).toBe(2);
+		expect(a.entries()).toContain("opt/a");
+	});
+
+	it("publishes nothing after an apply whose stamp cannot be saved, and publishes on the retry (#953)", async () => {
+		const [a, b] = await pair();
+		b.write("opt/b");
+		await b.stop();
+		a.receive(b);
+		a.write("opt/a");
+		let warning: string | null = null;
+		await a.unstamped("apply", async () => {
+			warning = await a.command();
+		});
+		expect(warning).toContain("could not finish sharing");
+		expect(warning).toContain("no space for the state");
+		await a.command();
+		expect(a.publishes).toBe(2);
+		expect(a.row?.origin).toBe("a");
+		expect(a.entries()).toEqual(expect.arrayContaining(["opt/a", "opt/b"]));
+		expect(a.state.applying).toBeNull();
 	});
 
 	// Shape only: v0.0.350's row schema is strict, and its manifest parser ignores unknown

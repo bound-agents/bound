@@ -11,7 +11,7 @@
  * needs, so a crash between any two writes loses at most work that is redone.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -100,6 +100,12 @@ export interface GuestLayerState {
 	/** Every publish this guest's content took in, beyond what `base` itself records. */
 	seen: LayerSeen;
 	disk: DiskStamp | null;
+	/**
+	 * The stamp of this host's latest publish, saved before its row goes out (#953).
+	 * Not part of `seen`: whether that publish happened, and with what, is unknown
+	 * until the state after it is saved. v0.0.351 and earlier ignore and drop it.
+	 */
+	stamped?: LayerSeen;
 	/**
 	 * Manifests whose objects are being fetched. Their objects and partial
 	 * downloads survive collection until the transfer is dropped.
@@ -384,6 +390,7 @@ function readStateFile(
 			published: hashOrNull(raw.published),
 			ancestors: parseAncestors(raw.ancestors),
 			seen: parseSeen(raw.seen) ?? {},
+			...(raw.stamped ? { stamped: parseSeen(raw.stamped) ?? {} } : {}),
 			disk:
 				disk && typeof disk.size === "number" && typeof disk.mtimeMs === "number"
 					? { size: disk.size, mtimeMs: disk.mtimeMs }
@@ -565,40 +572,65 @@ function seenOf(layer: GuestLayerRowRef, manifest: LayerManifest | null): LayerS
 
 /** Whether `key` stamps publishes of `siteId` (see {@link stampKey}). */
 function isOwnKey(siteId: string, key: string): boolean {
-	return key.replace(/\++$/, "") === siteId;
+	return key === siteId || key.startsWith(`${siteId}+`);
 }
 
 /** This host's stamps in `seen`. */
-function ownStamps(siteId: string, seen: LayerSeen): LayerSeen {
+export function ownStamps(siteId: string, seen: LayerSeen): LayerSeen {
 	return Object.fromEntries(Object.entries(seen).filter(([key]) => isOwnKey(siteId, key)));
 }
 
-/** The key of this host's next stamp: a new one once a peer's bad value used the last up. */
-function stampKey(siteId: string, seen: LayerSeen): string {
-	let key = siteId;
-	while ((seen[key] ?? 0) >= MAX_SEEN_VALUE) key += "+";
-	return key;
+/**
+ * The key of this host's next stamp and the highest value known for it (#953).
+ * The first of `sources` with a key of this host decides, so what this host
+ * recorded comes before what a row claims. A key a peer used up is replaced by
+ * a random one no layer can have named, so its stamp is above every earlier one
+ * whatever the clock says. The plain site id is only for a host with no key yet.
+ */
+function stampKey(siteId: string, sources: readonly LayerSeen[]): { key: string; last: number } {
+	const own = sources.map((seen) => ownStamps(siteId, seen));
+	const first = own.find((seen) => Object.keys(seen).length > 0);
+	if (!first) return { key: siteId, last: 0 };
+	const live = Object.keys(first)
+		.map((key) => ({ key, last: Math.max(...own.map((seen) => seen[key] ?? 0)) }))
+		.filter(({ last }) => last < MAX_SEEN_VALUE)
+		.sort((a, b) => b.last - a.last);
+	return live[0] ?? { key: `${siteId}+${randomBytes(8).toString("hex")}`, last: 0 };
 }
 
-/** Every publish `all` took in, bounded; `own` is this host. */
-function joinSeen(own: string, ...all: readonly LayerSeen[]): Record<string, number> {
+/**
+ * Every publish `all` took in, bounded. `own` is this host and `live` the key it
+ * stamps with, which always has a place, even before its first stamp; of its
+ * other keys those named first stay, so
+ * a row cannot push out what this host recorded.
+ */
+function joinSeen(own: string, live: string, ...all: readonly LayerSeen[]): Record<string, number> {
 	const out = new Map<string, number>();
 	for (const seen of all) {
 		for (const [key, n] of Object.entries(seen)) out.set(key, Math.max(n, out.get(key) ?? 0));
 	}
+	const mine = [...out.keys()]
+		.filter((key) => isOwnKey(own, key))
+		.sort((a, b) => Number(b === live) - Number(a === live));
 	const newest = [...out].sort((a, b) => b[1] - a[1]).map(([key]) => key);
 	const manifests = newest.filter(isObjectHash).slice(MAX_SEEN_MANIFESTS);
-	// Used-up keys go first: a peer can send any number of them.
-	const usedUp = (key: string) => Number((out.get(key) ?? 0) >= MAX_SEEN_VALUE);
-	const mine = newest
-		.filter((key) => isOwnKey(own, key))
-		.sort((a, b) => usedUp(a) - usedUp(b) || a.length - b.length);
-	const extra = mine.splice(MAX_SEEN_OWN);
+	const reserved = out.has(live) ? 0 : 1;
+	const extra = mine.splice(MAX_SEEN_OWN - reserved);
 	const hosts = newest
 		.filter((key) => !isObjectHash(key) && !isOwnKey(own, key))
-		.slice(MAX_SEEN_HOSTS - Math.max(1, mine.length));
+		.slice(MAX_SEEN_HOSTS - mine.length - reserved);
 	for (const key of [...manifests, ...extra, ...hosts]) out.delete(key);
 	return Object.fromEntries(out);
+}
+
+/** `seen` with every key of this host but `live` used up, so none of them is ever stamped again. */
+function retireKeys(own: string, live: string, seen: LayerSeen): Record<string, number> {
+	return Object.fromEntries(
+		Object.entries(seen).map(([key, n]) => [
+			key,
+			key !== live && isOwnKey(own, key) ? MAX_SEEN_VALUE : n,
+		]),
+	);
 }
 
 /** Whether `outer` took in every publish `inner` did. */
@@ -923,21 +955,21 @@ export function planPublish(options: {
 	}
 	const generation = Math.max(row?.generation ?? 0, state.baseGeneration) + 1;
 	const baseManifest = loadManifest(store, state.base);
-	const held = joinSeen(
-		siteId,
-		state.seen,
-		state.base
-			? seenOf({ manifest: state.base, generation: state.baseGeneration }, baseManifest)
-			: {},
-	);
-	const seen = joinSeen(siteId, held, row ? seenOf(row, remote) : {});
+	const baseSeen = state.base
+		? seenOf({ manifest: state.base, generation: state.baseGeneration }, baseManifest)
+		: {};
+	const rowSeen = row ? seenOf(row, remote) : {};
 	// Later than every publish of this host that it or the row knows of. A host
 	// restored from an older state or backup takes its stamp from the row, and so
 	// also claims its publishes in between, which it no longer has.
-	const last = ownStamps(siteId, loadManifest(store, state.published)?.seen ?? {});
-	const stamps = joinSeen(siteId, seen, last);
-	const key = stampKey(siteId, stamps);
-	const stamp = { [key]: Math.max(Date.now(), (stamps[key] ?? 0) + 1) };
+	const last = loadManifest(store, state.published)?.seen ?? {};
+	const next = stampKey(siteId, [state.stamped ?? {}, state.seen, last, baseSeen, rowSeen]);
+	const held = joinSeen(siteId, next.key, state.seen, baseSeen);
+	const seen = retireKeys(siteId, next.key, joinSeen(siteId, next.key, held, rowSeen));
+	const stamp = {
+		...ownStamps(siteId, seen),
+		[next.key]: Math.max(Date.now(), next.last + 1),
+	};
 	const published = { ...seen, ...stamp };
 	if (!row) {
 		const held = [state.base, state.published].map((h) => loadManifest(store, h));
@@ -1015,7 +1047,7 @@ export function planPublish(options: {
 		merged: true,
 		seen: published,
 		taken,
-		capture: { ...local, seen: { ...held, ...stamp } },
+		capture: { ...local, seen: joinSeen(siteId, next.key, held, stamp) },
 	};
 }
 
