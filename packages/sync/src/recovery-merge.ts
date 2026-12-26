@@ -12,6 +12,7 @@ import {
 	RecoverySchemaMismatch,
 	readRecoveryRow,
 	recordSyncRecoveryConflict,
+	withoutOutdatedSummary,
 } from "@bound/core";
 import { type SyncedTableName, TABLE_REDUCER_MAP, type TypedEventEmitter } from "@bound/shared";
 import { RECOVERY_TRANSFER_BODY_BYTES } from "./recovery-page-wire.js";
@@ -21,6 +22,7 @@ import {
 	recoveryValue,
 	scanRecoveryStateForMerge,
 } from "./recovery-state.js";
+import { dropOutdatedSummary } from "./reducers.js";
 
 type RecoverySource = { siteId: string } & (
 	{ role: "hub" } | { role: "spoke"; eventBus?: TypedEventEmitter }
@@ -212,7 +214,7 @@ function applyRecoveryPage(
 	const { table, rows } = page;
 	if (rows.length > RECOVERY_PAGE_LIMIT) throw new Error("Invalid recovery merge page size");
 	let applied: string[];
-	const merged: string[] = [];
+	const merged: Array<{ hlc: string; tableName: SyncedTableName }> = [];
 	try {
 		applied = db
 			.transaction(() => {
@@ -257,7 +259,7 @@ function applyRecoveryPage(
 					const local = readRecoveryRow(db, table, columns, id, charge);
 					keys.push(id);
 					// Exactly one side redacted (#914): store this host's own merged row.
-					const redaction =
+					let redaction =
 						local && (table === "messages" || table === "files")
 							? mergeRedaction(
 									table,
@@ -266,10 +268,13 @@ function applyRecoveryPage(
 								)
 							: undefined;
 					if (redaction === null) continue;
+					if (!redaction && local && !shouldApply(table, id, row, local, columns, source)) continue;
+					if (table === "threads") redaction = withoutOutdatedSummary(db, row) ?? undefined;
 					if (redaction) {
-						values = columns.map((column) => imageValue(redaction[column], id));
+						const replacement = redaction;
+						values = columns.map((column) => imageValue(replacement[column], id));
 						row = Object.fromEntries(columns.map((column, i) => [column, values[i]]));
-					} else if (local && !shouldApply(table, id, row, local, columns, source)) continue;
+					}
 					try {
 						const result = db.run(sql, values);
 						if (result.changes !== 1) throw new RecoveryConflict("row-constraint-conflict", id);
@@ -286,7 +291,8 @@ function applyRecoveryPage(
 					}
 					try {
 						if (redaction) {
-							merged.push(createChangeLogEntry(db, table, id, getSiteId(db), row));
+							const hlc = createChangeLogEntry(db, table, id, getSiteId(db), row);
+							merged.push({ hlc, tableName: table });
 						} else if (source.role === "spoke") {
 							hlcs.push(createChangeLogEntry(db, table, id, source.siteId, row));
 						} else {
@@ -299,6 +305,8 @@ function applyRecoveryPage(
 					} catch (error) {
 						rethrowRowWrite(error, id);
 					}
+					const dropped = table === "messages" ? dropOutdatedSummary(db, row) : null;
+					if (dropped) merged.push(dropped);
 				}
 				clearSyncRecoveryPageConflicts(db, source.siteId, table, keys, coverage);
 				return hlcs;
@@ -318,8 +326,8 @@ function applyRecoveryPage(
 			// The entry stays in change_log and is sent on the next drain.
 		}
 	};
-	for (const hlc of merged)
-		announce(() => notifyChangeLogWritten(db, { hlc, tableName: table, siteId: getSiteId(db) }));
+	for (const entry of merged)
+		announce(() => notifyChangeLogWritten(db, { ...entry, siteId: getSiteId(db) }));
 	if (source.role === "spoke") {
 		const { eventBus, siteId } = source;
 		for (const hlc of applied)

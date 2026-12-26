@@ -68,11 +68,11 @@ Redaction does not remove every copy. Check these yourself if the text was sensi
 - Anything already sent to a model provider or chat platform.
 
 A redacted message or saved tool result stays redacted, even if a host that has not received the
-redaction yet changes it later. Hosts running an older version do not apply this protection
-themselves. If you redact a background tool call before it finishes, its result is not saved in the
-thread.
+redaction yet changes it later. A thread summary written without knowledge of the redaction is removed
+when it syncs. Hosts running an older version do not apply this protection themselves. If you redact a
+background tool call before it finishes, its result is not saved in the thread.
 
-A memory, thread title or thread summary can still come back that way. Running a thread on a host that
+A memory or thread title can still come back that way. Running a thread on a host that
 missed the redaction is enough to restore its title. Once all hosts have synced, check the thread and
 its memories, and redact again if needed.
 

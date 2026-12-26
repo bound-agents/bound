@@ -6,6 +6,7 @@ import {
 	isStoredRowRedacted,
 	listChangeLogRowsAffectedAfter,
 	validateColumnName,
+	withoutOutdatedSummary,
 } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
 import { openBoundDB } from "../lib/db";
@@ -106,6 +107,8 @@ export async function runRestore(args: RestoreArgs): Promise<void> {
 						);
 						continue;
 					}
+					// Its summary may repeat text redacted since (#914).
+					if (table_name === "threads") rowData = withoutOutdatedSummary(db, rowData) ?? rowData;
 
 					// Validate all column names to prevent SQL injection
 					const columns = Object.keys(rowData);

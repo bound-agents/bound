@@ -2,10 +2,13 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import {
 	compareCredentialVersion,
 	createChangeLogEntry,
+	findOutdatedSummaryReplacement,
 	getPkColumn as getCorePkColumn,
 	getSiteId,
 	hasPermanentRedaction,
+	isRedactedRow,
 	isStoredRowRedacted,
+	isStoredSummaryAbsent,
 	mergeStoredRedaction,
 	normalizeRelationValue,
 	notifyChangeLogWritten,
@@ -396,6 +399,39 @@ function applyRedactionMerge(
 	return { row, stored: merged.stored };
 }
 
+/** Replace a stored thread row whose summary is outdated; null when it is not (#914). */
+function replaceOutdatedSummary(
+	db: Database,
+	threadId: unknown,
+	incoming?: Record<string, unknown>,
+): Record<string, unknown> | null {
+	const row = findOutdatedSummaryReplacement(db, threadId, incoming);
+	if (!row) return null;
+	const columns = Object.keys(row).filter((column) => column !== "id");
+	db.run(`UPDATE threads SET ${columns.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, [
+		...coerceRowValues(columns, row),
+		threadId as string,
+	]);
+	return row;
+}
+
+/**
+ * After `message` was stored: if it is redacted, drop its thread's summary when
+ * that was built from the text, as this host's own write (#914).
+ */
+export function dropOutdatedSummary(
+	db: Database,
+	message: Record<string, unknown>,
+	remoteHlc?: string,
+): { hlc: string; tableName: SyncedTableName } | null {
+	if (!isRedactedRow("messages", message)) return null;
+	const row = replaceOutdatedSummary(db, message.thread_id);
+	if (!row) return null;
+	const id = message.thread_id as string;
+	const hlc = createChangeLogEntry(db, "threads", id, getSiteId(db), row, remoteHlc);
+	return { hlc, tableName: "threads" };
+}
+
 export function applyEvent(
 	db: Database,
 	event: ChangeLogEntry,
@@ -429,7 +465,11 @@ export function applyEvent(
 		return applyCredentialGenerationReducer(db, event, options);
 	}
 
-	return applyLWWReducer(db, event, options);
+	const result = applyLWWReducer(db, event, options);
+	if (event.table_name !== "threads" || !result.applied) return result;
+	const rowData = parseReducerRowData(event);
+	const cleared = replaceOutdatedSummary(db, rowData?.id ?? event.row_id, rowData);
+	return cleared ? { ...result, mergedRow: cleared } : result;
 }
 
 /**
@@ -504,6 +544,11 @@ export function replayEvents(
 					tableName: event.table_name as SyncedTableName,
 					siteId,
 				});
+				const dropped =
+					event.table_name === "messages"
+						? dropOutdatedSummary(db, result.mergedRow ?? rowData, event.hlc)
+						: null;
+				if (dropped) changelogHlcs.push({ ...dropped, siteId: getSiteId(db) });
 				if (options?.onApplied) {
 					appliedInfos.push({
 						table_name: event.table_name,
@@ -560,8 +605,9 @@ export function replayEvents(
  * of the synced tables. These rows represent historical state that predates the
  * spoke's existence — they MUST NOT generate change_log entries (which would
  * cause the hub to echo them back and create an infinite replication loop).
- * The exception is a row merged with a redaction (#914): the peer does not have
- * it, so it is logged as this host's own write.
+ * The exception is a row merged with a redaction, or a thread whose outdated
+ * summary was dropped (#914): the peer does not have it, so it is logged as this
+ * host's own write.
  *
  * Each row is upserted via INSERT OR REPLACE so replayed chunks are idempotent
  * (safe on reconnect / resume after partial application).
@@ -737,27 +783,34 @@ export function applySnapshotRowsWithCounts(
 		typeof row.modified_at === "string" ? row.modified_at : null,
 	];
 
-	const mergedHlcs: string[] = [];
+	const own: Array<{ hlc: string; tableName: SyncedTableName }> = [];
+	const logOwn = (id: string, row: Record<string, unknown>) =>
+		own.push({ hlc: createChangeLogEntry(db, tableName, id, getSiteId(db), row), tableName });
 	const applyRow = (row: Record<string, unknown>, upsert: () => number): boolean => {
+		const id = String(row[pkColumn]);
 		const merged = applyRedactionMerge(db, tableName, row);
-		if (merged) {
-			const id = String(row[pkColumn]);
-			if (!merged.row) {
-				// Backfill always pulls a copy without a version and never pushes ours,
-				// so queue the redaction or that peer keeps the text.
-				if (typeof row.modified_at !== "string" && typeof merged.stored.modified_at === "string")
-					mergedHlcs.push(createChangeLogEntry(db, tableName, id, getSiteId(db), merged.stored));
-				return false;
-			}
-			mergedHlcs.push(createChangeLogEntry(db, tableName, id, getSiteId(db), merged.row));
-			return true;
+		if (merged && !merged.row) {
+			// Backfill always pulls a copy without a version and never pushes ours,
+			// so queue the redaction or that peer keeps the text.
+			if (typeof row.modified_at !== "string" && typeof merged.stored.modified_at === "string")
+				logOwn(id, merged.stored);
+			return false;
 		}
-		return upsert() > 0;
+		if (merged?.row) logOwn(id, merged.row);
+		else if (upsert() === 0) return false;
+		if (tableName === "threads") {
+			const cleared = replaceOutdatedSummary(db, id, row);
+			if (cleared) logOwn(id, cleared);
+		} else if (tableName === "messages") {
+			const dropped = dropOutdatedSummary(db, merged?.row ?? row);
+			if (dropped) own.push(dropped);
+		}
+		return true;
 	};
 	const announceMerged = () => {
-		for (const hlc of mergedHlcs) {
+		for (const entry of own) {
 			try {
-				notifyChangeLogWritten(db, { hlc, tableName, siteId: getSiteId(db) });
+				notifyChangeLogWritten(db, { ...entry, siteId: getSiteId(db) });
 			} catch {
 				logger?.warn("[snapshot] Changelog listener failed", { reason: "listener" });
 			}
@@ -788,7 +841,7 @@ export function applySnapshotRowsWithCounts(
 			rowCount: applicableRows.length,
 			reason: classifySqliteError(err),
 		});
-		mergedHlcs.length = 0;
+		own.length = 0;
 		counts.applied = 0;
 		counts.skipped = 0;
 		let failed = 0;
@@ -844,6 +897,12 @@ export function applyColumnChunk(
 	const pkColumn = getPkColumn(tableName);
 	// The skeleton row was already merged; its text must not follow (#914).
 	if (columnName === "content" && isStoredRowRedacted(db, tableName, pkValue)) return;
+	if (
+		tableName === "threads" &&
+		columnName.startsWith("summary") &&
+		isStoredSummaryAbsent(db, pkValue)
+	)
+		return;
 	if (chunkIndex === 0) {
 		db.run(`UPDATE ${tableName} SET ${columnName} = ? WHERE ${pkColumn} = ?`, [chunkData, pkValue]);
 	} else {

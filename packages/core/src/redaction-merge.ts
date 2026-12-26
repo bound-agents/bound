@@ -2,13 +2,20 @@ import type { Database } from "bun:sqlite";
 import type { SyncedTableName } from "@bound/shared";
 import { REDACTED_CONTENT } from "./repositories/messages";
 import { findRowForRedactionMerge } from "./repositories/redaction-merge";
+import {
+	findThreadById,
+	isStoredSummaryUsable,
+	outdatedSummaryMark,
+	readSummaryInput,
+} from "./repositories/threads";
 
 type Row = Record<string, unknown>;
 
 /**
  * Columns a redaction owns (#914). Only tables whose rows never take text again
  * once redacted are listed: a memory key or a thread title can be written anew,
- * and the row cannot say whether the writer had seen the redaction.
+ * and the row cannot say whether the writer had seen the redaction. A thread
+ * summary can say it: see {@link withoutOutdatedSummary}.
  */
 const REDACTION_COLUMNS: Partial<Record<SyncedTableName, readonly string[]>> = {
 	messages: ["content"],
@@ -19,7 +26,7 @@ export function hasPermanentRedaction(table: SyncedTableName): boolean {
 	return REDACTION_COLUMNS[table] !== undefined;
 }
 
-function isRedactedRow(table: SyncedTableName, row: Row): boolean {
+export function isRedactedRow(table: SyncedTableName, row: Row): boolean {
 	if (row.content !== REDACTED_CONTENT) return false;
 	if (table === "messages") return true;
 	// Elsewhere a deleted file may just have held this text (#909).
@@ -114,4 +121,55 @@ export function keepStoredRedaction<T extends Row>(
 	const stored = findRowForRedactionMerge(db, table, id, true);
 	if (!stored || !isRedactedRow(table, stored)) return updates;
 	return { ...updates, ...Object.fromEntries(owned.map((column) => [column, stored[column]])) };
+}
+
+/**
+ * A `threads` row without its summary, when that covers a message redacted here
+ * that its writer had not seen redacted (#914); null when the summary may stay.
+ *
+ * The result depends only on `row`, never on which redactions this host knows, so
+ * every host that drops the same summary stores the same row. As in
+ * {@link mergeRedaction}, it is stamped just after the version it replaces.
+ */
+export function withoutOutdatedSummary(db: Database, row: Row): Row | null {
+	const { id, summary, summary_through: through, summary_coverage: coverage, modified_at } = row;
+	if (typeof id !== "string" || typeof summary !== "string" || typeof modified_at !== "string")
+		return null;
+	const input = {
+		id,
+		summary_through: typeof through === "string" ? through : null,
+		summary_coverage: typeof coverage === "string" ? coverage : null,
+	};
+	if (isStoredSummaryUsable(db, input)) return null;
+	// An older peer can leave the coverage of an earlier summary beside its own, and some
+	// hosts receive that row without it. The cursor column is the same in both.
+	const end = input.summary_through ?? readSummaryInput(input).through;
+	return {
+		...row,
+		summary: null,
+		summary_through: null,
+		summary_model_id: null,
+		summary_coverage: outdatedSummaryMark(end),
+		modified_at: justAfter(modified_at),
+	};
+}
+
+/**
+ * {@link withoutOutdatedSummary} for the stored thread. `incoming` is the image just
+ * applied: if it has a summary but no coverage, the stored coverage belongs to an
+ * earlier summary and says nothing about this one.
+ */
+export function findOutdatedSummaryReplacement(
+	db: Database,
+	threadId: unknown,
+	incoming?: Row,
+): Row | null {
+	if (typeof threadId !== "string") return null;
+	const stored = findThreadById(db, threadId);
+	if (!stored) return null;
+	const unaccounted = incoming && "summary" in incoming && !("summary_coverage" in incoming);
+	return withoutOutdatedSummary(db, {
+		...stored,
+		...(unaccounted && { summary_coverage: null }),
+	});
 }

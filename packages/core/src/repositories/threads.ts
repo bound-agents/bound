@@ -108,6 +108,29 @@ function coversRedactions(recorded: string | null, current: string | null): bool
 	return current.split(",").every((id) => known.has(id));
 }
 
+/**
+ * `summary_coverage` of a thread whose outdated summary, ending at `through`, sync
+ * dropped (#914). The host that wrote it may also have stored a title and facts from
+ * the same text; `clearStaleSummary` checks those and removes the mark.
+ *
+ * It lists no redactions, so every build with {@link isStoredSummaryUsable} finds it
+ * outdated. It has no `v`, so none takes it for the coverage of a stored summary.
+ */
+export const outdatedSummaryMark = (through: string | null): string =>
+	JSON.stringify({ outdated: true, throughCreatedAt: through });
+
+/** Where the dropped summary ended if `coverage` is an {@link outdatedSummaryMark}, else null. */
+export function readOutdatedSummaryMark(coverage: string | null | undefined): string | null {
+	try {
+		const mark = coverage ? JSON.parse(coverage) : null;
+		return mark?.outdated === true && typeof mark.throughCreatedAt === "string"
+			? mark.throughCreatedAt
+			: null;
+	} catch {
+		return null;
+	}
+}
+
 type StoredSummary = Pick<Thread, "id" | "summary_through"> & { summary_coverage?: string | null };
 
 /** Where a stored summary's input ends, and the redactions that input already reflected. */
@@ -115,15 +138,17 @@ export function readSummaryInput(thread: Omit<StoredSummary, "id">): {
 	through: string | null;
 	redactions: string | null;
 } {
-	let coverage: { throughCreatedAt?: string | null; redactions?: string | null } | null = null;
+	let coverage: { throughCreatedAt?: unknown; redactions?: unknown } | null = null;
 	try {
 		coverage = thread.summary_coverage ? JSON.parse(thread.summary_coverage) : null;
 	} catch {
 		// Unreadable coverage records no redactions, so any redaction rejects the summary.
 	}
+	// Sync reads coverage written by other hosts, so a wrong type must not throw.
+	const { throughCreatedAt, redactions } = coverage ?? {};
 	return {
-		through: coverage?.throughCreatedAt ?? thread.summary_through,
-		redactions: coverage?.redactions ?? null,
+		through: typeof throughCreatedAt === "string" ? throughCreatedAt : thread.summary_through,
+		redactions: typeof redactions === "string" ? redactions : null,
 	};
 }
 
@@ -131,6 +156,15 @@ export function readSummaryInput(thread: Omit<StoredSummary, "id">): {
 export function isStoredSummaryUsable(db: Database, thread: StoredSummary): boolean {
 	const { through, redactions } = readSummaryInput(thread);
 	return coversRedactions(redactions, readRedactionMark(db, thread.id, through));
+}
+
+/** Whether the thread exists without a summary, so pieces of one must not be written to it (#914). */
+export function isStoredSummaryAbsent(db: Database, id: string): boolean {
+	const thread = getOne(
+		db,
+		queryBuilder.selectFrom("threads").select("summary").where("id", "=", id),
+	);
+	return thread !== null && thread.summary === null;
 }
 
 /** The thread's summary; null when it may repeat redacted text. */

@@ -153,6 +153,8 @@ export function redactMessage(
 		const message = findMessageById(db, messageId);
 		if (!message) throw new Error("Message not found");
 		const threadId = message.thread_id;
+		// Follow up on earlier redactions first: what is cleared below would hide them.
+		clearStaleSummary(db, threadId, siteId);
 		const thread = findThreadById(db, threadId);
 		eraseMessage(db, threadId, thread?.user_id ?? null, message, siteId);
 		if (!thread) return;
@@ -204,10 +206,10 @@ export function redactThread(
 }
 
 /**
- * Clear a stored summary that covers a message redacted after it was written.
- * That happens when a host that had not yet seen the redaction writes last, and
- * for redactions made before summaries were cleared. The same writer may have
- * stored facts and a title from the old text, so those go too.
+ * Clear a stored summary that covers a message redacted after it was written, or
+ * the mark sync leaves when it drops one (#914). The same writer may have stored
+ * facts and a title from the old text, so those go too. A mark can arrive before
+ * its redaction; it then stays until that does.
  */
 export function clearStaleSummary(db: Database, threadId: string, siteId: string): boolean {
 	const thread: Thread | null = findThreadById(db, threadId);

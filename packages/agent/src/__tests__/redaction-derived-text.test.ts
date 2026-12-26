@@ -10,6 +10,7 @@ import {
 	ensureDeferredIndexes,
 	insertRow,
 	updateRow,
+	withoutOutdatedSummary,
 } from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { buildOffloadMessage, offloadToolResultPath } from "@bound/shared";
@@ -19,6 +20,7 @@ import { clearStaleSummaries, redactMessage, redactThread } from "../redaction";
 import { arePromptSourcesCurrent, StableSubsectionCache } from "../stable-prefix/cache";
 import { extractSummaryAndMemories } from "../summary-extraction";
 import { generateThreadTitle } from "../title-generation";
+import { clearStaleSummaryV0349 } from "./v0349-stale-summary";
 
 const SECRET = "hunter2-swordfish";
 const T0 = Date.UTC(2026, 0, 1);
@@ -139,6 +141,65 @@ function liveMemoryText(db: Database): string {
 function sync(from: Database, to: Database): void {
 	for (const entry of from.query("SELECT * FROM change_log ORDER BY hlc").all())
 		applyLWWReducer(to, entry as never);
+}
+
+/** What sync stores when it drops the outdated summary of `t1` (#914). */
+function dropSummary(db: Database): void {
+	const stored = db.query("SELECT * FROM threads WHERE id = 't1'").get() as Record<string, unknown>;
+	const dropped = withoutOutdatedSummary(db, stored);
+	if (!dropped) throw new Error("The summary is not outdated");
+	const { id: _, modified_at, ...columns } = dropped;
+	updateRow(db, "threads", "t1", columns as never, "B", { modifiedAt: String(modified_at) });
+}
+
+/** Title, fact and summary from a host that had not seen `m1` redacted; sync then drops the summary. */
+function receiveOutdatedText(db: Database, through = at(2)): void {
+	const coverage = { v: 1, status: "ok", throughCreatedAt: through, throughId: "m2" };
+	updateRow(
+		db,
+		"threads",
+		"t1",
+		{
+			title: `About ${SECRET}`,
+			summary: `recap ${SECRET}`,
+			summary_through: through,
+			summary_coverage: JSON.stringify(coverage),
+		},
+		"B",
+		{ supersede: true },
+	);
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"semantic_memory",
+		{
+			id: "fact",
+			key: "thread_t1_fact_0",
+			value: `fact ${SECRET}`,
+			source: "t1",
+			created_at: now,
+			modified_at: now,
+			tier: "default",
+			deleted: 0,
+		} as never,
+		"B",
+	);
+	// Drop it as a host that knows the redaction does, even when this one does not.
+	const { content } = db.query("SELECT content FROM messages WHERE id = 'm1'").get() as {
+		content: string;
+	};
+	db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'm1'");
+	dropSummary(db);
+	db.run("UPDATE messages SET content = ? WHERE id = 'm1'", [content]);
+}
+
+/** The redaction alone, as sync delivers it. */
+const receiveRedaction = (db: Database, id = "m1") =>
+	updateRow(db, "messages", id, { content: "[redacted]" }, "B");
+
+function expectTextGone(db: Database): void {
+	expect(threadRow(db, "t1").title).toBeNull();
+	expect(liveMemoryText(db)).not.toContain(SECRET);
 }
 
 const run = (db: Database, thread: string, llm: LLMBackend, site = "A") =>
@@ -461,6 +522,130 @@ describe("text a host stored before it saw the redaction", () => {
 		expect(liveMemoryText(db)).not.toContain(SECRET);
 		expect(threadRow(db, "clean").summary).toBe("- clean recap");
 		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 0 });
+	});
+
+	it("is still followed up after sync has dropped the summary itself (#914)", async () => {
+		await generateThreadTitle(db, "t1", parrot(), "A");
+		await run(db, "t1", parrot());
+		updateRow(db, "messages", "m1", { content: "[redacted]" }, "B");
+		dropSummary(db);
+		expect(threadRow(db, "t1").summary).toBeNull();
+
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 1 });
+		expect(threadRow(db, "t1")).toMatchObject({ title: null, summary_coverage: null });
+		expect(liveMemoryText(db)).not.toContain(SECRET);
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 0 });
+	});
+
+	it("is still cleaned up by v0.0.349 after sync has dropped the summary (#914)", async () => {
+		receiveRedaction(db);
+		receiveOutdatedText(db);
+
+		expect(clearStaleSummaryV0349(db, "t1", "old")).toBe(true);
+		expectTextGone(db);
+
+		// Its next summary lists the redaction, so an upgraded host takes it.
+		await run(db, "t1", parrot(), "old");
+		const row = db.query("SELECT * FROM threads WHERE id = 't1'").get() as Record<string, unknown>;
+		expect(row.summary).toBe("- clean recap");
+		expect(withoutOutdatedSummary(db, row)).toBeNull();
+		expectTextGone(db);
+	});
+
+	for (const [outcome, reply] of [
+		["fails", () => Promise.reject(new Error("relay down"))],
+		["returns nothing", () => ""],
+		["succeeds", () => "- clean recap"],
+	] as const) {
+		it(`is removed when it arrives during a summary job that ${outcome} (#914)`, async () => {
+			redactMessage(db, "m1", "A");
+			const g = gate();
+			const pending = run(
+				db,
+				"t1",
+				new FakeLLM(async () => {
+					await g.opened;
+					return reply();
+				}),
+			);
+			receiveOutdatedText(db);
+			g.open();
+			await pending;
+
+			expectTextGone(db);
+			const row = threadRow(db, "t1");
+			expect(row.summary).toBe(outcome === "succeeds" ? "- clean recap" : null);
+			expect(JSON.parse(row.summary_coverage ?? "{}")).toMatchObject(
+				outcome === "succeeds" ? { status: "ok" } : { status: "failed", failures: 1 },
+			);
+			// Both writes of that transaction must win on a peer that compares timestamps.
+			const peer = makeDb();
+			sync(db, peer);
+			expect(threadRow(peer, "t1")).toEqual(row);
+			peer.close();
+		});
+	}
+
+	it("is remembered until its redaction arrives, even if a summary job fails (#914)", async () => {
+		receiveOutdatedText(db);
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 0 });
+		const failing = new FakeLLM(() => Promise.reject(new Error("relay down")));
+		expect((await run(db, "t1", failing)).ok).toBe(false);
+		// A redaction the dropped summary did not cover says nothing about it.
+		addMessage(db, "t1", "m9", "user", "unrelated", 9);
+		receiveRedaction(db, "m9");
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 0 });
+		expect(threadRow(db, "t1").title).toContain(SECRET);
+
+		receiveRedaction(db);
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 1 });
+		expectTextGone(db);
+	});
+
+	it("is remembered when it arrives, without its redaction, during a job that fails (#914)", async () => {
+		const g = gate();
+		const pending = run(
+			db,
+			"t1",
+			new FakeLLM(async () => {
+				await g.opened;
+				throw new Error("relay down");
+			}),
+		);
+		receiveOutdatedText(db);
+		const marked = threadRow(db, "t1");
+		g.open();
+		expect((await pending).ok).toBe(false);
+		expect(threadRow(db, "t1")).toEqual(marked);
+		receiveRedaction(db);
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 1 });
+		expectTextGone(db);
+	});
+
+	it("is not forgotten for a summary that covers less than the dropped one (#914)", async () => {
+		receiveOutdatedText(db, at(50));
+		const before = threadRow(db, "t1");
+		expect(await run(db, "t1", parrot())).toMatchObject({
+			ok: true,
+			value: { summaryGenerated: false },
+		});
+		expect(threadRow(db, "t1")).toEqual(before);
+		// One that covers as much is itself outdated once the redaction arrives.
+		addMessage(db, "t1", "m60", "user", "carry on", 60);
+		await run(db, "t1", parrot());
+		expect(threadRow(db, "t1").summary).toContain(SECRET);
+		receiveRedaction(db);
+		expect(clearStaleSummaries(db, "A")).toEqual({ cleared: 1 });
+		expectTextGone(db);
+	});
+
+	it("is removed when a later message is redacted before the cleanup ran (#914)", () => {
+		// Newer than the fact, so redacting it alone would leave the fact.
+		addMessage(db, "t1", "late", "user", "another secret", 4_000_000_000);
+		receiveRedaction(db);
+		receiveOutdatedText(db, at(4_000_000_001));
+		expect(redactMessage(db, "late", "A").ok).toBe(true);
+		expectTextGone(db);
 	});
 
 	it("waits for the index before scanning every thread", async () => {

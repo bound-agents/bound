@@ -32,6 +32,7 @@ import {
 	listSummaryChildrenForStaleness,
 	listSummaryDeltaByThread,
 	listSummaryMemoryWithSource,
+	readOutdatedSummaryMark,
 	readRedactionMark,
 	type SummaryChildRow,
 	updateRow,
@@ -398,31 +399,39 @@ function recordSummaryFailure(
 	startCursor: SummaryCursor | null,
 	error: string,
 ): void {
-	// An older failing run must not clobber a newer success: only record the
-	// failure while the stored cursor is still the one this run started from.
-	const fresh = findThreadSummaryStateById(db, threadId);
-	const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
-	if (compareCursor(cursorOf(freshCoverage, fresh?.summary_through ?? null), startCursor) > 0)
-		return;
-	// Build on what is stored now, not on what this run started from: a
-	// redaction may have cleared the cursor meanwhile (#909).
-	const base = freshCoverage;
-	const cursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
-	const failed: SummaryCoverage = {
-		v: 1,
-		status: "failed",
-		throughCreatedAt: cursor?.createdAt ?? null,
-		throughId: cursor?.id || null,
-		redactions: base?.redactions ?? null,
-		inputRows: base?.inputRows ?? 0,
-		includedRows: base?.includedRows ?? 0,
-		filteredRows: base?.filteredRows ?? 0,
-		cappedRows: base?.cappedRows ?? 0,
-		toolPreviewRows: base?.toolPreviewRows ?? 0,
-		failures: (base?.status === "failed" ? base.failures : 0) + 1,
-		lastError: error.slice(0, 500),
-	};
-	updateRow(db, "threads", threadId, { summary_coverage: JSON.stringify(failed) }, siteId);
+	withTx(db, () => {
+		// Sync may have dropped an outdated summary during the run (#914). Follow that
+		// up before its mark is overwritten; without the redaction yet, keep the mark.
+		clearStaleSummary(db, threadId, siteId);
+		const fresh = findThreadSummaryStateById(db, threadId);
+		if (readOutdatedSummaryMark(fresh?.summary_coverage) !== null) return;
+		// An older failing run must not clobber a newer success: only record the
+		// failure while the stored cursor is still the one this run started from.
+		const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
+		if (compareCursor(cursorOf(freshCoverage, fresh?.summary_through ?? null), startCursor) > 0)
+			return;
+		// Build on what is stored now, not on what this run started from: a
+		// redaction may have cleared the cursor meanwhile (#909).
+		const base = freshCoverage;
+		const cursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
+		const failed: SummaryCoverage = {
+			v: 1,
+			status: "failed",
+			throughCreatedAt: cursor?.createdAt ?? null,
+			throughId: cursor?.id || null,
+			redactions: base?.redactions ?? null,
+			inputRows: base?.inputRows ?? 0,
+			includedRows: base?.includedRows ?? 0,
+			filteredRows: base?.filteredRows ?? 0,
+			cappedRows: base?.cappedRows ?? 0,
+			toolPreviewRows: base?.toolPreviewRows ?? 0,
+			failures: (base?.status === "failed" ? base.failures : 0) + 1,
+			lastError: error.slice(0, 500),
+		};
+		updateRow(db, "threads", threadId, { summary_coverage: JSON.stringify(failed) }, siteId, {
+			supersede: true,
+		});
+	});
 }
 
 export async function extractSummaryAndMemories(
@@ -486,6 +495,12 @@ export async function extractSummaryAndMemories(
 		const readMark = () => readRedactionMark(db, threadId, endCursor.createdAt, inherited);
 		const redactions = readMark();
 		const inputRedacted = () => readMark() !== redactions;
+		// Sync dropped a summary that ended later than this one, for a redaction not yet
+		// here (#914). Storing this one could hide that redaction's title and facts.
+		const wouldHideMark = (raw: string | null | undefined) =>
+			(readOutdatedSummaryMark(raw) ?? "") > endCursor.createdAt;
+		if (wouldHideMark(thread.summary_coverage))
+			return { ok: true, value: { summaryGenerated: false, memoriesExtracted: 0 } };
 
 		// Format delta messages for the summarization prompt.
 		// User and assistant messages carry semantic intent and are included in full.
@@ -600,10 +615,13 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 			failures: 0,
 		};
 		const stored = withTx(db, () => {
+			// As in recordSummaryFailure: a mark may have arrived during the run.
+			clearStaleSummary(db, threadId, siteId);
 			if (inputRedacted()) return false;
 			// Concurrent-result ordering: an extraction that started from an older
 			// cursor must not overwrite coverage a newer extraction already wrote.
 			const fresh = findThreadSummaryStateById(db, threadId);
+			if (wouldHideMark(fresh?.summary_coverage)) return false;
 			const freshCoverage = parseSummaryCoverage(fresh?.summary_coverage);
 			const freshCursor = cursorOf(freshCoverage, fresh?.summary_through ?? null);
 			if (freshCoverage?.status === "ok" && compareCursor(freshCursor, endCursor) >= 0)
@@ -621,6 +639,7 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 					summary_coverage: JSON.stringify(coverage),
 				},
 				siteId,
+				{ supersede: true },
 			);
 			return true;
 		});

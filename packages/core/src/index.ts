@@ -200,10 +200,13 @@ export {
 } from "./platform-routing";
 export { setInterruptBudget } from "./quickjs-interrupt-budget";
 export {
+	findOutdatedSummaryReplacement,
 	hasPermanentRedaction,
+	isRedactedRow,
 	isStoredRowRedacted,
 	mergeRedaction,
 	mergeStoredRedaction,
+	withoutOutdatedSummary,
 } from "./redaction-merge";
 export { PayloadTooLargeError } from "./relay";
 export {

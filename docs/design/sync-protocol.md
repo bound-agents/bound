@@ -104,7 +104,21 @@ Local `updateRow` and `updateRowIf` calls keep a redacted row's text columns too
 
 The rule follows the row ID. A file saved at the same path under a different ID is a separate row and is not covered.
 
-Memories, thread titles and summaries are not covered. Their rows can legitimately take new text after a redaction, and nothing in the row says whether the writer had seen it.
+#### Thread summaries
+
+A thread can legitimately take a new summary after a redaction, so its row is not permanent. The summary records which redactions its input already reflected (`summary_coverage.redactions`). `withoutOutdatedSummary` drops a summary that covers a message this host knows to be redacted but does not list it:
+
+- It runs on each `threads` row that replay, snapshot, row pull or a recovery page stores, and on the thread of each redacted message they store, so arrival order does not matter.
+- The `summary*` columns are cleared and every other column is kept. `modified_at` becomes one millisecond later, and the host logs the row as its own write. The result depends only on the dropped row, so hosts that drop the same summary store identical rows.
+- `summary_coverage` becomes a mark, `{"outdated":true,"throughCreatedAt":<end of the dropped summary>}`. `clearStaleSummary` then checks the title and seed facts the same writer may have stored, and removes the mark. The mark lists no redactions, so v0.0.349, which does not know it, also finds the thread outdated and does the same.
+- A mark can arrive before its redaction. It then stays until the redaction does: a failed extraction does not overwrite it, and a new summary is stored only if it ends at least as late as the dropped one, because the redaction then makes that summary outdated too. v0.0.349 can overwrite a mark in this window.
+- A summary that lists every redaction this host knows is accepted, as is one that lists more. A row with a summary but no `summary_coverage` column counts as listing none.
+
+Above 256 redactions the record is a single digest, so a host whose redactions differ drops the summary even if the writer knew more. A host that is still joining can therefore clear a valid summary. The cleanup that follows also clears the title if a message it is generated from is redacted, even one typed later, and the seed facts written since the first redacted message. All of this replicates to every host.
+
+`boundctl restore` applies the same check. A host on a build without this rule can restore a summary locally, but a host with the rule that holds the redaction sends back a version that wins there.
+
+Memories and thread titles are not covered. Their rows can also take new text, and nothing in them says whether the writer had seen the redaction.
 
 ### Generation-Monotonic `credentials` Reducer
 

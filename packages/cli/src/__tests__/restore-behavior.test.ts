@@ -219,6 +219,44 @@ describe("restore command — restore and tombstone writes", () => {
 		},
 	);
 
+	it("restores a thread without a summary that repeats text redacted since (#914)", async () => {
+		const db = setupDb();
+		const before = new Date(Date.now() - 120000).toISOString();
+		const after = new Date().toISOString();
+		db.query(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, host_origin) VALUES ('m1', 't1', 'user', '[redacted]', ?, 'h')",
+		).run(before);
+		const thread = {
+			id: "t1",
+			user_id: "u",
+			interface: "web",
+			host_origin: "h",
+			color: 3,
+			summary: "the secret",
+			summary_through: before,
+			created_at: before,
+			last_message_at: before,
+			modified_at: before,
+			deleted: 0,
+		};
+		const cleared = { ...thread, color: 4, summary: null };
+		seedChangeLog(db, { table: "threads", rowId: "t1", timestamp: before, rowData: thread });
+		seedChangeLog(db, { table: "threads", rowId: "t1", timestamp: after, rowData: cleared });
+		db.close();
+
+		const cap = captureLog();
+		try {
+			await runRestore({ before, preview: false, configDir: tempDir });
+		} finally {
+			cap.restore();
+		}
+
+		const reopened = createDatabase(join(tempDir, "bound.db"));
+		const row = reopened.query("SELECT color, summary FROM threads WHERE id = 't1'").get();
+		reopened.close();
+		expect(row).toEqual({ color: 3, summary: null });
+	});
+
 	it("preview mode reports actions without mutating rows", async () => {
 		const db = setupDb();
 		const before = new Date(Date.now() - 120000).toISOString();
