@@ -1484,7 +1484,9 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 				'waiting', 'transferring', 'complete', 'stale-gap', 'invalid-sequence',
 				'not-admitted', 'row-too-large', 'invalid-row-image', 'schema-mismatch',
 				'read-failed', 'apply-failed', 'resident-row-too-large', 'resident-read-budget',
-				'timeout', 'send-refused', 'credentials-changed', 'disconnected', 'interrupted'
+				'timeout', 'send-refused', 'credentials-changed', 'disconnected', 'interrupted',
+				'accepted', 'proof-local-deadline', 'proof-read-failed', 'proof-blocked',
+				'proof-digest-mismatch', 'proof-refused', 'proof-timeout'
 			))
 		) STRICT
 	`);
@@ -1492,6 +1494,32 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// trigger could observe the remote obligation being retired.
 	db.run("DROP TRIGGER IF EXISTS clear_recovery_transfer_on_gap_update");
 	db.run("DROP TRIGGER IF EXISTS clear_recovery_transfer_on_gap_delete");
+	// Atomically widen the local CHECK, retaining observations and explicit indexes.
+	// A startup interruption rolls back the entire rebuild; the next startup retries.
+	db.transaction(() => {
+		const table = "sync_recovery_transfer";
+		const schema = db
+			.query<{ sql: string }, [string]>(
+				"SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+			)
+			.get(table)!;
+		if (schema.sql.includes("'proof-timeout'")) return;
+		const indexes = db
+			.query<{ sql: string }, [string]>(
+				"SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+			)
+			.all(table);
+		db.run(`ALTER TABLE ${table} RENAME TO ${table}_old`);
+		db.run(
+			schema.sql.replace(
+				"'interrupted'",
+				"'interrupted', 'accepted', 'proof-local-deadline', 'proof-read-failed', 'proof-blocked', 'proof-digest-mismatch', 'proof-refused', 'proof-timeout'",
+			),
+		);
+		db.run(`INSERT INTO ${table} SELECT * FROM ${table}_old`);
+		db.run(`DROP TABLE ${table}_old`);
+		for (const index of indexes) db.run(index.sql);
+	}).immediate();
 
 	// last_confirmed column migration (idempotent — ignore if column already
 	// exists). Distinct from last_sent (optimistic) and last_received (inbound):

@@ -37,6 +37,7 @@ export interface WsTransportHolder {
 	recordRecoveryCapability: WsTransport["recordRecoveryCapability"];
 	handleRecoveryProof: WsTransport["handleRecoveryProof"];
 	supportsRecoveryPages: WsTransport["supportsRecoveryPages"];
+	supportsRecoveryProof: WsTransport["supportsRecoveryProof"];
 	handleRecoveryPageRequest: WsTransport["handleRecoveryPageRequest"];
 	handleChangelogPush: (siteId: string, payload: Record<string, unknown>) => void;
 	handleChangelogAck: (siteId: string, payload: Record<string, unknown>) => void;
@@ -82,6 +83,7 @@ const REQUIRED_HOLDER_METHODS: ReadonlyArray<keyof WsTransportHolder> = [
 	"recordRecoveryCapability",
 	"handleRecoveryProof",
 	"supportsRecoveryPages",
+	"supportsRecoveryProof",
 	"handleRecoveryPageRequest",
 	"handleChangelogPush",
 	"handleChangelogAck",
@@ -207,7 +209,7 @@ export function createWsTransportHolderStubs(
 	const holder = {} as Record<keyof WsTransportHolder, unknown>;
 	for (const name of REQUIRED_HOLDER_METHODS) {
 		// Capability checks can race holder initialization during upgrade.
-		if (name === "supportsRecoveryPages") {
+		if (name === "supportsRecoveryPages" || name === "supportsRecoveryProof") {
 			holder[name] = Object.assign(() => false, { [UNWIRED_STUB_MARKER]: true });
 		} else {
 			holder[name] =

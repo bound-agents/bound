@@ -26,6 +26,7 @@ import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
 	RECOVERY_PAGE_CAPABILITY,
+	RECOVERY_PROOF_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import type { CryptoSuite } from "./suites/index.js";
@@ -264,6 +265,7 @@ export async function acceptHandshakeInit(
 		offerRecovery?: boolean;
 		offerRecoveryNotice?: boolean;
 		offerRecoveryPages?: boolean;
+		offerRecoveryProof?: boolean;
 	},
 ): Promise<Result<AcceptedHandshake, HandshakeError>> {
 	const suite = deps.keyManager.suite;
@@ -348,7 +350,9 @@ export async function acceptHandshakeInit(
 	const recoveryCapability = deps.offerRecovery
 		? deps.offerRecoveryNotice
 			? deps.offerRecoveryPages
-				? RECOVERY_PAGE_CAPABILITY
+				? deps.offerRecoveryProof
+					? RECOVERY_PROOF_CAPABILITY
+					: RECOVERY_PAGE_CAPABILITY
 				: RECOVERY_NOTICE_CAPABILITY
 			: RECOVERY_CAPABILITY
 		: null;
@@ -421,7 +425,8 @@ export async function completeHandshake(
 		recoveryCapability !== null &&
 		recoveryCapability !== RECOVERY_CAPABILITY &&
 		recoveryCapability !== RECOVERY_NOTICE_CAPABILITY &&
-		recoveryCapability !== RECOVERY_PAGE_CAPABILITY
+		recoveryCapability !== RECOVERY_PAGE_CAPABILITY &&
+		recoveryCapability !== RECOVERY_PROOF_CAPABILITY
 	) {
 		return fail("malformed", "HANDSHAKE_RESPONSE capability is unknown");
 	}

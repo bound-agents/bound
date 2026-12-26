@@ -6,6 +6,7 @@ import {
 	listSyncRecoveryTransferLines,
 	reconcileSyncRecoveryLocalState,
 	recordSyncRecoveryTransfer,
+	transferLabels,
 } from "../repositories/sync-recovery-transfer";
 import {
 	clearSyncRecoveryPeer,
@@ -284,4 +285,70 @@ test("source size diagnostics deduplicate, overflow, and clear without touching 
 	);
 	expect(db.query("SELECT * FROM sync_recovery_conflict_overflow").all()).toEqual([]);
 	expect(db.query("SELECT * FROM change_log").all()).toEqual(outbox);
+});
+
+for (const upgraded of [false, true]) {
+	test(`every transfer label persists (upgraded=${upgraded})`, () => {
+		using db = fixture();
+		if (upgraded) installLegacyTransfer(db);
+		applySchema(db);
+		applySchema(db);
+		for (const status of Object.keys(transferLabels) as (keyof typeof transferLabels)[]) {
+			recordSyncRecoveryTransfer(db, "hub", gap, status);
+			expect(
+				db.query("SELECT status FROM sync_recovery_transfer WHERE peer_site_id = 'hub'").get(),
+			).toEqual({ status });
+			expect(listSyncRecoveryTransferLines(db).get("hub")).toBe(
+				`recovery transfer ${transferLabels[status]}`,
+			);
+		}
+	});
+}
+
+function installLegacyTransfer(db: Database) {
+	db.run("DROP TABLE sync_recovery_transfer");
+	db.run(`CREATE TABLE sync_recovery_transfer (
+		peer_site_id TEXT PRIMARY KEY, first_missed_hlc TEXT NOT NULL,
+		pruned_through_hlc TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN (
+		'waiting', 'transferring', 'complete', 'stale-gap', 'invalid-sequence',
+		'not-admitted', 'row-too-large', 'invalid-row-image', 'schema-mismatch',
+		'read-failed', 'apply-failed', 'resident-row-too-large', 'resident-read-budget',
+		'timeout', 'send-refused', 'credentials-changed', 'disconnected', 'interrupted'
+		))) STRICT`);
+	recordSyncRecoveryTransfer(db, "kept", gap, "complete");
+	db.run("CREATE INDEX transfer_status_fixture ON sync_recovery_transfer(status)");
+}
+
+test("transfer migration rolls back interrupted rebuild, retains rows and indexes, and retries", () => {
+	using db = fixture();
+	installLegacyTransfer(db);
+	const rows = db.query("SELECT * FROM sync_recovery_transfer").all();
+	const originalRun = db.run;
+	db.run = ((sql: string, ...args: unknown[]) => {
+		if (sql === "DROP TABLE sync_recovery_transfer_old") throw new Error("interrupted rebuild");
+		return originalRun.call(db, sql, ...(args as never[]));
+	}) as typeof db.run;
+	try {
+		expect(() => applySchema(db)).toThrow("interrupted rebuild");
+	} finally {
+		db.run = originalRun;
+	}
+	expect(db.query("SELECT * FROM sync_recovery_transfer").all()).toEqual(rows);
+	expect(
+		db.query("SELECT name FROM sqlite_schema WHERE name = 'sync_recovery_transfer_old'").get(),
+	).toBeNull();
+	applySchema(db);
+	applySchema(db);
+	expect(db.query("SELECT * FROM sync_recovery_transfer").all()).toEqual(rows);
+	expect(
+		db
+			.query(
+				"SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'transfer_status_fixture'",
+			)
+			.get(),
+	).toEqual({ name: "transfer_status_fixture" });
+	recordSyncRecoveryTransfer(db, "kept", gap, "accepted");
+	expect(() =>
+		db.run("INSERT INTO sync_recovery_transfer VALUES ('kept', 'a', 'z', 'waiting')"),
+	).toThrow();
 });

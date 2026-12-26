@@ -7,6 +7,7 @@ import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
 	RECOVERY_PAGE_CAPABILITY,
+	RECOVERY_PROOF_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import type { RecoveryObligation } from "./recovery-obligation.js";
@@ -558,7 +559,8 @@ function isValidPayloadForType(type: WsMessageType, payload: unknown): boolean {
 			return (
 				p.capability === RECOVERY_CAPABILITY ||
 				p.capability === RECOVERY_NOTICE_CAPABILITY ||
-				p.capability === RECOVERY_PAGE_CAPABILITY
+				p.capability === RECOVERY_PAGE_CAPABILITY ||
+				p.capability === RECOVERY_PROOF_CAPABILITY
 			);
 		case WsMessageType.RECOVERY_GAP:
 			return Object.keys(p).length === 2 && validGap(p);

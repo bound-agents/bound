@@ -139,6 +139,9 @@ export async function initSync(
 							db: appContext.db,
 							reseed,
 							recoveryPages: credentials.enableRecoveryVerifier,
+							verifyRecovery: credentials.enableRecoveryVerifier
+								? (await import("@bound/sync/src/recovery-verification")).verifyRecoveryState
+								: undefined,
 						});
 
 						await wsClientInstance.connect();

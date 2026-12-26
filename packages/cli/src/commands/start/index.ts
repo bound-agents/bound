@@ -1063,7 +1063,10 @@ async function bootNode(
 			setDurableWorkEventBus(null);
 		});
 	}
-	stack.defer(() => wsClient?.close());
+	stack.defer(async () => {
+		wsClient?.close();
+		await wsClient?.waitForRecoveryIdle();
+	});
 
 	// Wire WsTransport into the sync server's deferred holder (for hub-side frame
 	// dispatch). `wireWsTransportHolder` copies the real instance's methods on and

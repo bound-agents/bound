@@ -7,6 +7,7 @@ import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { readRecoveryTransferPage } from "../recovery-page.js";
 import { readRecoveryPageOffThread } from "../recovery-page-reader.js";
+import { verifyRecoveryState } from "../recovery-verification.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { WsSyncClient } from "../ws-client.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
@@ -55,15 +56,19 @@ async function fixture({
 	tellUnnegotiated = false,
 	refuseFirst = false,
 	pages = false,
+	proof = false,
 	onPageReply,
 	readRecoveryPage,
+	allowOutbound,
 }: {
-	oldHub?: "legacy" | "base-recovery" | "notice";
+	oldHub?: "legacy" | "base-recovery" | "notice" | "page";
 	tellUnnegotiated?: boolean;
 	refuseFirst?: boolean;
 	pages?: boolean;
+	proof?: boolean;
 	onPageReply?: (frame: Uint8Array, key: Uint8Array) => boolean;
 	readRecoveryPage?: typeof readRecoveryPageOffThread;
+	allowOutbound?: () => boolean;
 } = {}) {
 	const [hubKeys, spokeKeys] = await Promise.all([
 		suite.signature.generateKeypair(),
@@ -89,94 +94,114 @@ async function fixture({
 	};
 	await Promise.all([hubKeyManager.init(keyring), spokeKeyManager.init(keyring)]);
 	const wal = recoveryWalFixture();
-	const hubDb = wal.open("hub");
-	const transport = new WsTransport({
-		db: hubDb,
-		siteId: "hub",
-		isHub: true,
-		eventBus: new TypedEventEmitter(),
-		recoveryPages: pages,
-		readRecoveryPage,
-	});
-	if (pages) transport.start();
-	const initialAck = Promise.withResolvers<void>();
-	const handleAck = transport.handleChangelogAck.bind(transport);
-	transport.handleChangelogAck = (peer, payload) => {
-		handleAck(peer, payload);
-		initialAck.resolve();
-	};
+	let hubDb = wal.open("hub");
 	let removed = Promise.withResolvers<void>();
-	const removePeer = transport.removePeer.bind(transport);
-	transport.removePeer = (peer) => {
-		removePeer(peer);
-		removed.resolve();
-	};
-	const manager = new WsConnectionManager();
-	const handlers = createWsHandlers({
-		connectionManager: manager,
-		keyManager: hubKeyManager,
-		wsTransport: transport,
-	});
-	const { open, message } = handlers.websocket;
 	const requests: number[] = [];
-	if (refuseFirst || onPageReply) {
-		const addPeer = transport.addPeer.bind(transport);
-		let refused = false;
-		transport.addPeer = (id, send, key, ping, owner) => {
-			addPeer(
-				id,
-				(frame) => {
-					if (frame[0] === pageReply && onPageReply && !onPageReply(frame, key)) return false;
-					if (refuseFirst && frame[0] === gapNotice && !refused) {
-						refused = true;
-						// Exercise the server's writable-resume hook after an explicit refusal.
-						queueMicrotask(() => {
-							const ws = manager.get(id);
-							if (ws) handlers.websocket.drain?.(ws);
-						});
-						return false;
-					}
-					return send(frame);
-				},
-				key,
-				ping,
-				owner,
-			);
+	function makeHub() {
+		const transport = new WsTransport({
+			db: hubDb,
+			siteId: "hub",
+			isHub: true,
+			eventBus: new TypedEventEmitter(),
+			recoveryPages: pages,
+			readRecoveryPage,
+			verifyRecovery: proof ? verifyRecoveryState : undefined,
+		});
+		if (pages) transport.start();
+		const initialAck = Promise.withResolvers<void>();
+		const handleAck = transport.handleChangelogAck.bind(transport);
+		transport.handleChangelogAck = (peer, payload) => {
+			handleAck(peer, payload);
+			initialAck.resolve();
 		};
+		const removePeer = transport.removePeer.bind(transport);
+		transport.removePeer = (peer) => {
+			removePeer(peer);
+			removed.resolve();
+		};
+		const manager = new WsConnectionManager();
+		const handlers = createWsHandlers({
+			connectionManager: manager,
+			keyManager: hubKeyManager,
+			wsTransport: transport,
+		});
+		const { open, message } = handlers.websocket;
+		if (refuseFirst || onPageReply) {
+			const addPeer = transport.addPeer.bind(transport);
+			let refused = false;
+			transport.addPeer = (id, send, key, ping, owner) => {
+				addPeer(
+					id,
+					(frame) => {
+						if (frame[0] === pageReply && onPageReply && !onPageReply(frame, key)) return false;
+						if (refuseFirst && frame[0] === gapNotice && !refused) {
+							refused = true;
+							// Exercise the server's writable-resume hook after an explicit refusal.
+							queueMicrotask(() => {
+								const ws = manager.get(id);
+								if (ws) handlers.websocket.drain?.(ws);
+							});
+							return false;
+						}
+						return send(frame);
+					},
+					key,
+					ping,
+					owner,
+				);
+			};
+		}
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: handlers.handleUpgrade,
+			websocket: {
+				...handlers.websocket,
+				open(ws) {
+					if (oldHub === "legacy") ws.data.offerRecovery = false;
+					if (oldHub === "legacy" || oldHub === "base-recovery")
+						ws.data.offerRecoveryNotice = false;
+					if (oldHub && oldHub !== "page") ws.data.offerRecoveryPages = false;
+					if (oldHub) ws.data.offerRecoveryProof = false;
+					open?.(ws);
+				},
+				message(ws, frame) {
+					message(ws, frame);
+					if (frame[0] === pageRequest) requests.push(frame[0]);
+					if (
+						tellUnnegotiated &&
+						ws.data.phase === "authenticated" &&
+						frame[0] === WsMessageType.CHANGELOG_PUSH
+					) {
+						// A session-authenticated notice is insufficient without negotiation.
+						ws.send(encodeFrame(gapNotice, validGap, ws.data.symmetricKey));
+						ws.send(
+							encodeFrame(WsMessageType.DRAIN_COMPLETE, { success: true }, ws.data.symmetricKey),
+						);
+					}
+				},
+			},
+		});
+		return { transport, server, manager, initialAck };
 	}
-	const server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch: handlers.handleUpgrade,
-		websocket: {
-			...handlers.websocket,
-			open(ws) {
-				if (oldHub === "legacy") ws.data.offerRecovery = false;
-				if (oldHub === "legacy" || oldHub === "base-recovery") ws.data.offerRecoveryNotice = false;
-				if (oldHub) ws.data.offerRecoveryPages = false;
-				open?.(ws);
-			},
-			message(ws, frame) {
-				message(ws, frame);
-				if (frame[0] === pageRequest) requests.push(frame[0]);
-				if (
-					tellUnnegotiated &&
-					ws.data.phase === "authenticated" &&
-					frame[0] === WsMessageType.CHANGELOG_PUSH
-				) {
-					// A session-authenticated notice is insufficient without negotiation.
-					ws.send(encodeFrame(gapNotice, validGap, ws.data.symmetricKey));
-					ws.send(
-						encodeFrame(WsMessageType.DRAIN_COMPLETE, { success: true }, ws.data.symmetricKey),
-					);
-				}
-			},
-		},
-	});
+	let { transport, server, manager, initialAck } = makeHub();
 	let peer: { transport: WsTransport; client: WsSyncClient } | undefined;
 	return {
-		hubDb,
-		transport,
+		get hubDb() {
+			return hubDb;
+		},
+		get transport() {
+			return transport;
+		},
+		async restartHub() {
+			if (peer) throw new Error("Disconnect the fixture spoke before restarting its hub");
+			server.stop(true);
+			transport.stop();
+			await transport.waitForRecoveryIdle();
+			hubDb.close();
+			hubDb = wal.open("hub");
+			({ transport, server, manager, initialAck } = makeHub());
+		},
 		changeSpokeCredentials() {
 			spokeKeyManager.setPsks(new Map([["hub", new Uint8Array(32).fill(1)]]));
 		},
@@ -196,10 +221,15 @@ async function fixture({
 			spokeTransport.runBackfill = async () => {
 				throw new Error("ordinary backfill disabled by fixture");
 			};
+			const drainOutbound = spokeTransport.drainChangelog.bind(spokeTransport);
+			spokeTransport.drainChangelog = (...args) => {
+				if (allowOutbound?.() !== false) drainOutbound(...args);
+			};
 			const client = new WsSyncClient({
 				db,
 				wsTransport: spokeTransport,
 				recoveryPages: pages,
+				verifyRecovery: proof ? verifyRecoveryState : undefined,
 				hubUrl: server.url.toString(),
 				privateKey: spokeKeys.privateKey,
 				siteId: "spoke",
@@ -273,6 +303,7 @@ async function fixture({
 			const close = removed.promise;
 			peer.client.close();
 			await close;
+			await peer.client.waitForRecoveryIdle();
 			removed = Promise.withResolvers<void>();
 			peer.transport.stop();
 			peer = undefined;
@@ -283,6 +314,7 @@ async function fixture({
 			peer?.transport.stop();
 			transport.stop();
 			await transport.waitForRecoveryIdle();
+			await peer?.client.waitForRecoveryIdle();
 			hubDb.close();
 			wal[Symbol.dispose]();
 		},
@@ -749,3 +781,107 @@ test("resumed replay cancels an active pass without discarding the socket's cred
 	f.changeSpokeCredentials();
 	expect(c.client.recoveryTransferStatus).toBe("credentials-changed");
 });
+
+test("automatic proof accepts a page-complete gap with offline spoke writes", async () => {
+	await using f = await fixture({ pages: true, proof: true });
+	using db = f.openSpoke();
+	write(db, "spoke", "proof-spoke-offline");
+	// Fixture-only old outbox HLC: the unsent write predates the hub's gap floor.
+	const outbound = "2026-01-01T00:00:00.000Z_0000_spoke";
+	db.run("UPDATE change_log SET hlc = ? WHERE row_id = 'proof-spoke-offline'", [outbound]);
+	const gap = makeGap(f, "proof-hub-offline");
+	const c = await f.connect(db, gapNotice);
+	await c.finished();
+	// Page completion alone currently leaves the obligation. A real driver must
+	// exchange proof and receipt, not let this test invoke either hub primitive.
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+	expect(
+		db.query("SELECT status FROM sync_recovery_transfer WHERE peer_site_id = 'hub'").get(),
+	).toEqual({ status: "accepted" });
+	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(gap?.pruned_through_hlc);
+	expect(getPeerCursor(db, "hub")?.last_confirmed).toBe(outbound);
+	expect(users(db)).toEqual(users(f.hubDb));
+	expect(c.seen).toContain(WsMessageType.RECOVERY_PROOF);
+}, 75_000);
+
+for (const interruption of ["disconnect", "hub-restart", "spoke-restart"] as const) {
+	test(`automatic proof recovers after ${interruption} mid-transfer`, async () => {
+		const intercepted = Promise.withResolvers<void>();
+		let block = true;
+		let replies = 0;
+		await using f = await fixture({
+			pages: true,
+			proof: true,
+			onPageReply: () => {
+				if (!block || ++replies !== 2) return true;
+				intercepted.resolve();
+				return false;
+			},
+		});
+		const gap = makeGap(f, `hub-${interruption}`);
+		let db = f.openSpoke();
+		try {
+			write(db, "spoke", "before-interruption");
+			await f.connect(db, gapNotice);
+			await waitForBarrier(intercepted.promise, () => "no interrupted transfer", 5_000);
+			await f.disconnect();
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+			expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+			const outbound = write(db, "spoke", "while-disconnected");
+			if (interruption === "hub-restart") await f.restartHub();
+			if (interruption === "spoke-restart") {
+				db.close();
+				db = f.openSpoke();
+			}
+			block = false;
+			const tail = write(f.hubDb, "hub", "retained-tail");
+			const c = await f.connect(db, gapNotice);
+			expect(await c.finished()).toBe("accepted");
+			await c.drainAndWait();
+			expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+			expect(getPeerCursor(db, "hub")?.last_confirmed).toBe(outbound);
+			expect(getPeerCursor(db, "hub")?.last_received).toBe(tail);
+			expect(users(db)).toEqual(users(f.hubDb));
+			expect(users(db)).toHaveLength(4);
+			expect(c.seen).toContain(WsMessageType.RECOVERY_PROOF);
+			await f.disconnect();
+		} finally {
+			db.close();
+		}
+	}, 75_000);
+}
+
+test("automatic proof waits for offline writes still unsent after the final page", async () => {
+	let outboundAllowed = false;
+	await using f = await fixture({ pages: true, proof: true, allowOutbound: () => outboundAllowed });
+	makeGap(f, "hub-offline-unsent");
+	using db = f.openSpoke();
+	const outbound = write(db, "spoke", "unsent-after-pages");
+	const c = await f.connect(db, gapNotice);
+	const pagesDone = Promise.withResolvers<void>();
+	const onMessage = c.client.onMessage;
+	c.client.onMessage = (frame) => {
+		onMessage?.(frame);
+		if (frame[0] === pageReply && c.client.recoveryTransferStatus === "waiting")
+			pagesDone.resolve();
+	};
+	await waitForBarrier(pagesDone.promise, () => "pages did not finish with pending writes", 65_000);
+	expect(c.seen).not.toContain(WsMessageType.RECOVERY_PROOF);
+	expect(getRecoveryObligation(f.hubDb, "spoke")).not.toBeNull();
+	expect(f.hubDb.query("SELECT id FROM users WHERE id = 'unsent-after-pages'").get()).toBeNull();
+	outboundAllowed = true;
+	expect(await c.finished()).toBe("accepted");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
+	expect(getPeerCursor(db, "hub")?.last_confirmed).toBe(outbound);
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
+test("a proof-capable spoke leaves a page-only hub's gap unacknowledged", async () => {
+	await using f = await fixture({ pages: true, proof: true, oldHub: "page" });
+	const gap = makeGap(f, "page-only-hub");
+	using db = f.openSpoke();
+	const c = await f.connect(db, gapNotice);
+	expect(await c.finished()).toBe("complete");
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(c.seen).not.toContain(WsMessageType.RECOVERY_PROOF);
+}, 75_000);

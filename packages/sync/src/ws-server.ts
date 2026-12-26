@@ -12,6 +12,8 @@ import {
 	RECOVERY_NOTICE_UPGRADE_PARAM,
 	RECOVERY_PAGE_CAPABILITY,
 	RECOVERY_PAGE_UPGRADE_PARAM,
+	RECOVERY_PROOF_CAPABILITY,
+	RECOVERY_PROOF_UPGRADE_PARAM,
 	RECOVERY_UPGRADE_PARAM,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
@@ -51,6 +53,7 @@ export interface WsConnectionData {
 	offerRecovery?: boolean;
 	offerRecoveryNotice?: boolean;
 	offerRecoveryPages?: boolean;
+	offerRecoveryProof?: boolean;
 }
 
 /**
@@ -131,6 +134,7 @@ export interface WsServerConfig {
 			watchCredentials: (abort: () => void) => () => void,
 		) => void;
 		supportsRecoveryPages?: () => boolean;
+		supportsRecoveryProof?: () => boolean;
 		handleRecoveryPageRequest?: (
 			peerSiteId: string,
 			request: RecoveryPageRequest,
@@ -288,6 +292,9 @@ export function createWsHandlers(config: WsServerConfig): {
 			offerRecoveryPages:
 				params.get(RECOVERY_PAGE_UPGRADE_PARAM) === RECOVERY_PAGE_CAPABILITY &&
 				config.wsTransport?.supportsRecoveryPages?.(),
+			offerRecoveryProof:
+				params.get(RECOVERY_PROOF_UPGRADE_PARAM) === RECOVERY_PROOF_CAPABILITY &&
+				config.wsTransport?.supportsRecoveryProof?.(),
 		};
 		if (!server.upgrade(req, { data: pending })) {
 			logger?.warn("WS upgrade failed to upgrade connection");
@@ -342,6 +349,7 @@ export function createWsHandlers(config: WsServerConfig): {
 			offerRecovery: ws.data.offerRecovery,
 			offerRecoveryNotice: ws.data.offerRecoveryNotice,
 			offerRecoveryPages: ws.data.offerRecoveryPages,
+			offerRecoveryProof: ws.data.offerRecoveryProof,
 		});
 		if (closedSockets.has(ws)) return;
 		if (!result.ok) {

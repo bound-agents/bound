@@ -716,10 +716,18 @@ When both hosts support recovery pages, a returning spoke can merge hub state wh
 incremental replay to that spoke is paused. The spoke can still send its pending writes to
 the hub. Run `boundctl sync-status` or `clusterinfo` on the spoke to see the latest transfer
 state and what to do if it stopped. In `waiting`, the spoke retries on its own; keep it
-connected. For a stopped pass, resolve the reported cause, then run `boundctl sync-reconnect`
-on the spoke to start a fresh pass. A `complete` page pass still requires recovery verification
-before hub replay can resume. The transfer observation clears when the spoke receives resumed
-hub replay.
+connected. Hosts that both support automatic recovery attempt to verify the completed transfer
+and resume hub replay only if the proofs match. An `accepted` status confirms that the hub accepted recovery. A `complete`
+status on an older connection describes only the page pass; upgrade both hosts for automatic
+verification. The transfer observation clears when the spoke receives resumed hub replay.
+
+For a stopped pass, resolve the reported cause, then run `boundctl sync-reconnect` on the spoke.
+A proof timeout can mean pending spoke writes have not reached the hub; check connection health
+and preserve those writes. For `proof-digest-mismatch`, inspect merge diagnostics and reconnect
+after writes settle. A mismatch is final until the spoke reconnects; there are no repeated
+catch-up passes on that connection. Proof is unlikely to succeed while the hub keeps writing,
+so allow a quiet interval before reconnecting. A verifier timeout requires the reset procedure
+above: `proof-local-deadline` names a timeout on the spoke, while `proof-blocked` names one on the hub.
 
 `boundctl sync-status` and `clusterinfo` on the receiver show any merge conflicts by sending peer, affected table and key (when available), reason, and first-seen time. When details fill up, status names the tables and reasons with additional conflicts, without giving a count.
 

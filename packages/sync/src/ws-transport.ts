@@ -77,6 +77,7 @@ import {
 	RECOVERY_CAPABILITY,
 	RECOVERY_NOTICE_CAPABILITY,
 	RECOVERY_PAGE_CAPABILITY,
+	RECOVERY_PROOF_CAPABILITY,
 	type RecoveryCapability,
 } from "./recovery-capability.js";
 import {
@@ -837,6 +838,10 @@ export class WsTransport {
 		return this.running && this.config.isHub === true && this.config.recoveryPages === true;
 	}
 
+	supportsRecoveryProof(): boolean {
+		return this.supportsRecoveryPages() && this.config.verifyRecovery !== undefined;
+	}
+
 	handleRecoveryPageRequest(
 		peerSiteId: string,
 		request: RecoveryPageRequest,
@@ -1144,7 +1149,8 @@ export class WsTransport {
 		if (this.config.isHub && peer) {
 			this.recoveryPeers.set(peerSiteId, credentialsStillCurrent);
 			if (capability === RECOVERY_NOTICE_CAPABILITY) peer.recoveryNotice = {};
-			if (capability === RECOVERY_PAGE_CAPABILITY) peer.recoveryNotice = { pages: true };
+			if (capability === RECOVERY_PAGE_CAPABILITY || capability === RECOVERY_PROOF_CAPABILITY)
+				peer.recoveryNotice = { pages: true };
 		}
 	}
 

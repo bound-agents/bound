@@ -35,6 +35,7 @@ function makeSpyTransport() {
 		recordRecoveryCapability: record("recordRecoveryCapability"),
 		handleRecoveryProof: record("handleRecoveryProof"),
 		supportsRecoveryPages: record("supportsRecoveryPages", true),
+		supportsRecoveryProof: record("supportsRecoveryProof", true),
 		handleRecoveryPageRequest: record("handleRecoveryPageRequest"),
 		handleChangelogPush: record("handleChangelogPush"),
 		handleChangelogAck: record("handleChangelogAck"),
