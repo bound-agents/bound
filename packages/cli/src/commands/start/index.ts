@@ -96,7 +96,7 @@ import {
 	subscribeRedactedFileRemoval,
 	terminalDataDiskPath,
 } from "./sandbox.js";
-import { initScheduler } from "./scheduler.js";
+import { initScheduler, resolveStartupHold } from "./scheduler.js";
 import { initServer } from "./server.js";
 import { publishHostSupervisor, supervisorAdvertisementFrom } from "./supervisor-advertisement.js";
 import { initSync } from "./sync.js";
@@ -1157,6 +1157,7 @@ async function bootNode(
 					modelRouter,
 					serverResult.platformMcpRegistry,
 					serverResult.webServer?.wsRegistry,
+					resolveStartupHold(wsTransport, topologyRole === "spoke"),
 				),
 			)
 		: { schedulerHandle: null };

@@ -4840,6 +4840,15 @@ export class WsTransport {
 	private static readonly DEAD_SOCKET_REDRIVE_WINDOW_MS = 15 * 60 * 1000;
 	private static readonly BACKFILL_COOLDOWN_MS = 5 * 60 * 1000;
 	private backfillRunning = false;
+	private tasksCaughtUp = false;
+
+	/**
+	 * True once a backfill in this process has covered `tasks`, so any takeover the
+	 * hub knew of is applied here (#942). Never true on a hub, which does not pull.
+	 */
+	hasCaughtUpTasks(): boolean {
+		return this.tasksCaughtUp;
+	}
 	// Detect stop across an await even if the transport has already restarted.
 	private backfillStopGeneration = 0;
 
@@ -4932,6 +4941,9 @@ export class WsTransport {
 			);
 			if (stopGeneration === this.backfillStopGeneration && coveredTables.has("credentials")) {
 				this.markCredentialsCaughtUpByBackfill(hubPeer);
+			}
+			if (stopGeneration === this.backfillStopGeneration && coveredTables.has("tasks")) {
+				this.tasksCaughtUp = true;
 			}
 			this.lastBackfillAt = Date.now();
 			if (result.incomplete) {

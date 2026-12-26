@@ -215,6 +215,7 @@ The legacy `next_run_at < now`-only criterion in the heartbeat-only healer is su
 - Any other started run counts as one failure and shall be retried at a new `next_run_at`, under the retry limits R-LR3 applies to an evicted run. The run may already have had side effects, so a retry is at-least-once. The original instant cannot be reused: its `task_fire` row is consumed and its wakeup message exists, so the firing would be treated as already dispatched.
 - Every wakeup after an interrupted or evicted run shall say that an earlier run was interrupted and may have had side effects, until a run succeeds. It shall not depend on saved tool rows or on thread history.
 - The write shall go through the change-log outbox with a `modified_at` just after the host's last claim or heartbeat, so a peer's takeover during the downtime wins last-writer-wins.
+- A host with peers shall not evict or fire due tasks after it starts until it has caught up with its peers' `tasks` rows or a bounded wait has passed. A host with no peers shall not wait.
 
 Scoping to the booting host matters because `heartbeat_at` is synced: a host whose sync is behind would otherwise reset healthy peer tasks.
 
@@ -272,6 +273,7 @@ Acceptance criteria use the prefix `task-lifecycle-resilience.AC` and map 1:1 to
 - **AC10.2 Success.** Given a deferred task whose run started and did not finish before the restart, when the host boots, then the task runs again exactly once and completes.
 - **AC10.3 Success.** Given a task whose run wrote its final reply before the restart, when the host boots, then the run is recorded and not repeated.
 - **AC10.4 Success.** Given a run interrupted before any tool row was saved, when the task is retried, then its wakeup carries the interruption warning, including for a `no_history` task. A first run and an ordinary recurring run carry none.
+- **AC10.5 Success.** Given a peer that took a task over and finished it during the downtime, when that takeover syncs after the retry delay but within the wait, then the original host does not run the task. Given no reachable peer, the task runs once the wait has passed.
 
 #### task-lifecycle-resilience.AC11: heartbeat reschedule sync (R-LR11)
 

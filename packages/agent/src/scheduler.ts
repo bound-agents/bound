@@ -67,6 +67,7 @@ import {
 	buildTaskWakeupMetadata,
 	carryInterruption,
 	EVICTION_ERROR,
+	findInterruption,
 	taskWakeupAttributes,
 } from "./task-wakeup";
 import type { AgentLoopConfig } from "./types";
@@ -972,6 +973,11 @@ interface SchedulerConfig {
 	retryBackoffMs?: number;
 	/** Override the sync settle delay before checking a firing's lease. */
 	leaseVerifySettleMs?: number;
+	/**
+	 * Holds due tasks at startup until this host has seen its peers' takeovers, or
+	 * `maxWaitMs` has passed (#942). Absent on a host with no peers.
+	 */
+	startupHold?: { caughtUp: () => boolean; maxWaitMs: number };
 	/** Override base poll interval for getEffectivePollInterval (default 5000ms). Useful for tests. */
 	basePollIntervalMs?: number;
 }
@@ -993,6 +999,10 @@ export class Scheduler {
 	private runningTasks = new Map<string, { leaseId: string; startedAt: Date }>();
 	private intakePaused = false;
 	private heartbeatValidationActive = false;
+	private readonly createdAt = Date.now();
+	private startupHoldOpen = false;
+	/** Events for interrupted tasks that arrived during the startup hold. */
+	private heldEvents = new Set<string>();
 	private operatorUserId: string;
 
 	constructor(
@@ -1164,6 +1174,15 @@ export class Scheduler {
 				this.ctx.logger.info("[scheduler] Emergency stop active, skipping tick");
 				return;
 			}
+
+			// #942: a peer may have taken a due task over while this host was down.
+			// Only events claimed by this process run until that can be known.
+			if (this.isStartupHeld()) {
+				this.phase3Run(new Date(this.createdAt).toISOString());
+				return;
+			}
+			for (const eventType of this.heldEvents) this.onEvent(eventType, {});
+			this.heldEvents.clear();
 
 			// Phase 0: Eviction
 			this.phase0Eviction();
@@ -1691,13 +1710,23 @@ export class Scheduler {
 		return null;
 	}
 
-	private phase3Run(): void {
+	private isStartupHeld(): boolean {
+		const hold = this.config.startupHold;
+		if (!hold || this.startupHoldOpen) return false;
+		const caughtUp = hold.caughtUp();
+		if (!caughtUp && Date.now() - this.createdAt < hold.maxWaitMs) return true;
+		this.startupHoldOpen = true;
+		this.ctx.logger.info("[scheduler] Startup hold ended", { caughtUp });
+		return false;
+	}
+
+	private phase3Run(claimedSince = ""): void {
 		const claimedTasks = this.ctx.db
 			.query(
-				`SELECT * FROM tasks WHERE status = 'claimed' AND claimed_by = ?
+				`SELECT * FROM tasks WHERE status = 'claimed' AND claimed_by = ? AND COALESCE(claimed_at, '') >= ?
 			 ORDER BY created_at ASC LIMIT 10`,
 			)
-			.all(this.ctx.siteId) as Task[];
+			.all(this.ctx.siteId, claimedSince) as Task[];
 
 		for (const task of claimedTasks) {
 			// Check daily budget for autonomous tasks (R-U35)
@@ -2736,6 +2765,11 @@ export class Scheduler {
 			const eventTasks = listEventTasksByTrigger(this.ctx.db, eventType, ["pending"]);
 
 			for (const task of eventTasks) {
+				// Claiming now would beat a peer's takeover that has not synced yet (#942).
+				if (findInterruption(task.error) && this.isStartupHeld()) {
+					this.heldEvents.add(eventType);
+					continue;
+				}
 				if (!shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {
 					continue;
 				}

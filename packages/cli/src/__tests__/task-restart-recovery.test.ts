@@ -20,10 +20,12 @@ import {
 	insertRow,
 	recordTurn,
 } from "@bound/core";
-import type { Task } from "@bound/shared";
+import type { ChangeLogEntry, Task } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { applyLWWReducer } from "@bound/sync";
 import { runInit } from "../commands/init.js";
 import { initBootstrap } from "../commands/start/bootstrap.js";
+import { resolveStartupHold } from "../commands/start/scheduler.js";
 
 type Boot = Awaited<ReturnType<typeof initBootstrap>>;
 type TaskType = "deferred" | "cron" | "heartbeat" | "event";
@@ -61,7 +63,6 @@ async function makeConfigDir(): Promise<string> {
 	await runInit({ ollama: true, name: "restart-op", configDir });
 	return configDir;
 }
-
 /** Boot; the returned `crash` closes the process's handles without any task write-back. */
 async function boot(configDir: string) {
 	const result: Boot = await initBootstrap({ configDir }, {});
@@ -76,11 +77,14 @@ async function boot(configDir: string) {
 		result.removePidFile();
 	};
 	cleanups.push(crash);
-	const schedule = (run: (config: AgentLoopConfig) => Promise<AgentLoopResult>) => {
+	const schedule = (
+		run: (config: AgentLoopConfig) => Promise<AgentLoopResult>,
+		options: ConstructorParameters<typeof Scheduler>[2] = {},
+	) => {
 		const scheduler = new Scheduler(
 			result.appContext,
 			((config: AgentLoopConfig) => ({ run: () => run(config) })) as never,
-			{ leaseVerifySettleMs: 0 },
+			{ leaseVerifySettleMs: 0, ...options },
 		);
 		const internals = scheduler as unknown as Internals;
 		internals.running = true;
@@ -330,6 +334,150 @@ describe("what a retry is told after a restart", () => {
 
 		expect(await runFor(second, 2)).toBe(1);
 		expect(wakeups(second.ctx).at(-1)).toContain(NOTE);
+	});
+});
+
+// #942: a peer can take a task over while this host is down, and that takeover
+// can sync long after boot. Firing first would beat it and run the task twice.
+describe("a recovered task waits for this host to catch up", () => {
+	type Host = Awaited<ReturnType<typeof boot>>;
+
+	function changes(host: Host): ChangeLogEntry[] {
+		return host.ctx.db
+			.query("SELECT * FROM change_log WHERE table_name IN ('threads', 'tasks') ORDER BY hlc")
+			.all() as ChangeLogEntry[];
+	}
+
+	/** Tick `host` every 30s for `seconds`; `at` runs before the tick at each offset. */
+	async function tickFor(
+		host: Host,
+		seconds: number,
+		hold: ConstructorParameters<typeof Scheduler>[2],
+		at?: (s: number) => void,
+	) {
+		let runs = 0;
+		const { scheduler, internals } = host.schedule(async (config) => {
+			runs++;
+			config.eventWakeup?.fold(100_000);
+			return OK;
+		}, hold);
+		const start = Date.now();
+		const seen: number[] = [];
+		for (let s = 0; s <= seconds; s += 30) {
+			setSystemTime(new Date(start + s * 1000));
+			at?.(s);
+			internals.tick();
+			await settle(scheduler);
+			seen.push(runs);
+		}
+		return { runs, seen };
+	}
+
+	it("runs once across two hosts when the takeover arrives late", async () => {
+		const configDir = await makeConfigDir();
+		const taskId = await interruptAt(configDir, "deferred", "wakeup");
+		setSystemTime(new Date(Date.now() + 30 * MINUTE));
+
+		const original = await boot(configDir);
+		const peer = await boot(await makeConfigDir());
+		// The peer saw the run start, not this boot's recovery write. The clock is
+		// frozen, so the claim ties with the insert and LWW would drop it: set it here.
+		for (const entry of changes(original).slice(0, 2)) applyLWWReducer(peer.ctx.db, entry);
+		const crashedAt = new Date(Date.now() - 30 * MINUTE).toISOString();
+		peer.ctx.db.run(
+			"UPDATE tasks SET status='running', claimed_by=?, claimed_at=?, heartbeat_at=?, lease_id='lease' WHERE id=?",
+			[original.ctx.siteId, crashedAt, crashedAt, taskId],
+		);
+		expect(readTask(peer.ctx, taskId)).toMatchObject({
+			status: "running",
+			claimed_by: original.ctx.siteId,
+		});
+		const bootedAt = Date.now();
+		const takeover = await tickFor(peer, 60, {});
+		expect(takeover.runs).toBe(1);
+
+		setSystemTime(new Date(bootedAt));
+		let caughtUp = false;
+		const late = await tickFor(
+			original,
+			300,
+			{ startupHold: { caughtUp: () => caughtUp, maxWaitMs: 2 * MINUTE } },
+			(s) => {
+				if (s !== 90) return;
+				const row = changes(peer).findLast((entry) => entry.row_id === taskId);
+				if (row) applyLWWReducer(original.ctx.db, row);
+				caughtUp = true;
+			},
+		);
+		expect(late.runs).toBe(0);
+		expect(readTask(original.ctx, taskId)).toMatchObject({ status: "completed", run_count: 1 });
+	});
+
+	it("fires after the bounded wait when no peer can be reached", async () => {
+		const configDir = await makeConfigDir();
+		const taskId = await interruptAt(configDir, "deferred", "wakeup");
+		const host = await boot(configDir);
+		const { runs, seen } = await tickFor(host, 180, {
+			startupHold: { caughtUp: () => false, maxWaitMs: 2 * MINUTE },
+		});
+		expect(seen.slice(0, 4)).toEqual([0, 0, 0, 0]);
+		expect(runs).toBe(1);
+		expect(readTask(host.ctx, taskId).status).toBe("completed");
+	});
+
+	it("holds an overdue task that never started", async () => {
+		const host = await boot(await makeConfigDir());
+		seedTask(host.ctx, "deferred");
+		let caughtUp = false;
+		const { seen } = await tickFor(
+			host,
+			60,
+			{ startupHold: { caughtUp: () => caughtUp, maxWaitMs: 2 * MINUTE } },
+			(s) => {
+				caughtUp = s >= 60;
+			},
+		);
+		expect(seen).toEqual([0, 0, 1]);
+	});
+
+	for (const interrupted of [true, false]) {
+		it(`${interrupted ? "holds" : "runs"} an event during the wait, interrupted=${interrupted}`, async () => {
+			const host = await boot(await makeConfigDir());
+			const taskId = seedTask(host.ctx, "event", {
+				error: interrupted ? "interrupted by a host restart" : null,
+			});
+			addIntake(host.ctx, taskId);
+			let caughtUp = false;
+			let runs = 0;
+			const { scheduler, internals } = host.schedule(
+				async (config) => {
+					runs++;
+					config.eventWakeup?.fold(100_000);
+					return OK;
+				},
+				{ startupHold: { caughtUp: () => caughtUp, maxWaitMs: 2 * MINUTE } },
+			);
+			scheduler.onEvent(EVENT, {});
+			internals.tick();
+			await settle(scheduler);
+			expect(runs).toBe(interrupted ? 0 : 1);
+			caughtUp = true;
+			internals.tick();
+			await settle(scheduler);
+			expect(runs).toBe(1);
+		});
+	}
+
+	it("holds only hosts that have peers", () => {
+		let done = false;
+		const transport = { hasCaughtUpTasks: () => done };
+		expect(resolveStartupHold(undefined, false)).toBeUndefined();
+		const spoke = resolveStartupHold(transport, true);
+		expect(spoke?.caughtUp()).toBe(false);
+		done = true;
+		expect(spoke?.caughtUp()).toBe(true);
+		expect(spoke?.maxWaitMs).toBe(5 * MINUTE);
+		expect(resolveStartupHold(transport, false)?.maxWaitMs).toBe(MINUTE);
 	});
 });
 

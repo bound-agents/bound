@@ -25,7 +25,8 @@ const INTERRUPTION_ERRORS = [RESTART_ERROR, EVICTION_ERROR];
 const INTERRUPTED_NOTE =
 	"[An earlier run of this task was interrupted before it finished. It may already have had side effects, even if no record of them appears here. Check what was already done before repeating any action.]";
 
-function findInterruption(error: string | null | undefined): string | undefined {
+/** The interruption a task's stored error records, if any. */
+export function findInterruption(error: string | null | undefined): string | undefined {
 	return INTERRUPTION_ERRORS.find((reason) => error?.endsWith(reason));
 }
 

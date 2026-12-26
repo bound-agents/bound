@@ -58,6 +58,28 @@ export interface SchedulerResult {
 	} | null;
 }
 
+/** What holds a scheduler back at startup; see {@link resolveStartupHold}. */
+type StartupHold = { caughtUp: () => boolean; maxWaitMs: number };
+
+const SPOKE_CATCH_UP_WAIT_MS = 5 * 60_000;
+const HUB_CATCH_UP_WAIT_MS = 60_000;
+
+/**
+ * How long due tasks wait after startup for peers' takeovers to sync (#942). A
+ * spoke waits for its first backfill. A hub has no such signal, because spokes
+ * push to it, so it only waits the bound. A host with no peers does not wait.
+ */
+export function resolveStartupHold(
+	transport: { hasCaughtUpTasks(): boolean } | undefined,
+	isSpoke: boolean,
+): StartupHold | undefined {
+	if (!transport) return undefined;
+	return {
+		caughtUp: () => transport.hasCaughtUpTasks(),
+		maxWaitMs: isSpoke ? SPOKE_CATCH_UP_WAIT_MS : HUB_CATCH_UP_WAIT_MS,
+	};
+}
+
 export function initScheduler(
 	appContext: AppContext,
 	agentLoopFactory: AgentLoopFactory,
@@ -65,6 +87,7 @@ export function initScheduler(
 	platformMcpRegistry?: PlatformMcpRegistry | null,
 	/** WS connection registry; workspace-bound task firings resolve session client tools through it (#697). */
 	wsRegistry?: ClientToolResolver | null,
+	startupHold?: StartupHold,
 ): SchedulerResult {
 	try {
 		seedHeartbeat(appContext.db, appContext.siteId);
@@ -159,6 +182,7 @@ export function initScheduler(
 			platformToolResolver: resolvers.platformToolResolver,
 			platformInstructionsResolver: resolvers.platformInstructionsResolver,
 			clientToolResolver: resolvers.clientToolResolver,
+			startupHold,
 		});
 		schedulerHandle = scheduler.start(30_000);
 		appContext.logger.info("[scheduler] Scheduler started (30s poll interval)");
