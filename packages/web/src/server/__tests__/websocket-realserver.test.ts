@@ -1554,4 +1554,57 @@ describe("websocket real-server protocol", () => {
 		expect(row.tool_name).toBe("claimed-1");
 		expect(row.content).toContain("dispatch_expired");
 	});
+
+	it("sends no cancel for an expired call without a connection, so a newer call with its ID keeps running (#896)", async () => {
+		const threadId = "thread-reused-id";
+		seedThread(srv.db, threadId);
+		const holder = await connect();
+		holder.send({
+			type: "session:configure",
+			tools: [
+				{
+					type: "function",
+					function: { name: "held_tool", description: "d", parameters: { type: "object" } },
+				},
+			],
+		});
+		await holder.subscribe(threadId);
+		const entryId = enqueueClientToolCall(
+			srv.db,
+			threadId,
+			{ call_id: "reused-1", tool_name: "held_tool", arguments: {} },
+			"placeholder",
+		);
+		srv.eventBus.emit("client_tool_call:created", {
+			threadId,
+			callId: "reused-1",
+			entryId,
+			toolName: "held_tool",
+			arguments: {},
+		});
+		await holder.waitFor((f) => f.type === "tool:call", "newer call delivery");
+
+		// The older call lost its connection in a restart, and now expires.
+		srv.handler.emitToolCancel(
+			[
+				{
+					event_payload: JSON.stringify({ call_id: "reused-1", tool_name: "held_tool" }),
+					claimed_by: null,
+					message_id: crypto.randomUUID(),
+				},
+			],
+			threadId,
+			"dispatch_expired",
+		);
+
+		// Frames arrive in order, so the reply to this marker proves none was sent before it.
+		holder.send({ type: "tool:result", call_id: "marker", thread_id: threadId, content: "" });
+		await holder.waitFor((f) => f.type === "error" && f.call_id === "marker", "marker reply");
+		expect(holder.frames.filter((f) => f.type === "tool:cancel")).toEqual([]);
+		// The expired call still gets its error result.
+		const row = srv.db
+			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.get(threadId) as { content: string } | null;
+		expect(row?.content).toContain("dispatch_expired");
+	});
 });

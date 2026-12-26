@@ -2498,13 +2498,16 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				const wasDispatched = dispatchedEntryIds.has(entry.message_id);
 				// Session loss has no fallback: only the exact live owner that was
 				// sent this call can stop it. A normal close has no live recipient.
+				// A call with no connection (a restart unbound it) runs nowhere this
+				// host knows of. A frame sent to another subscriber could only abort
+				// a newer call that reused the ID (#896).
 				const targetConnection = sessionLost
 					? wasDispatched && entry.claimed_by === liveReapedOwner?.connectionId
 						? liveReapedOwner
 						: undefined
 					: entry.claimed_by
 						? findConnectionById(entry.claimed_by)
-						: [...clients.values()].find((conn) => conn.subscriptions.has(threadId));
+						: undefined;
 
 				// A call still held in the admission queue (#315) never reached the
 				// client, so there is nothing for it to stop: no tool:cancel frame.
