@@ -627,6 +627,10 @@ describe("buildEventWakeupContent", () => {
 
 		test("persists legacy inline base64 images to files and strips base64 from the text", () => {
 			const task = connectorTask();
+			db.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at) VALUES (?, 'alice', 'mcp', 'h', 'n', 'n', 'n')",
+				[task.thread_id],
+			);
 			insertDurableIntake(
 				task.thread_id as string,
 				JSON.stringify([
@@ -658,8 +662,14 @@ describe("buildEventWakeupContent", () => {
 			expect(block.source.type).toBe("file_ref");
 			expect(block.source.media_type).toBe("image/png");
 			const row = db
-				.query("SELECT content, is_binary FROM files WHERE id = ?")
-				.get(block.source.file_id) as { content: string; is_binary: number } | null;
+				.query("SELECT content, is_binary, created_by FROM files WHERE id = ?")
+				.get(block.source.file_id) as {
+				content: string;
+				is_binary: number;
+				created_by: string | null;
+			} | null;
+			// #865: owned by the delivery thread's user.
+			expect(row?.created_by).toBe("alice");
 			expect(row?.content).toBe(PNG_B64);
 			expect(row?.is_binary).toBe(1);
 		});

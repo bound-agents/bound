@@ -622,7 +622,9 @@ describe("createAgentLoopFactory — overlapping workspace persistence", () => {
 			expect(changesBeforeLaterFlush).toBe(1);
 			expect(fileChanges).toHaveLength(1);
 			const path = fileChanges[0];
-			expect(findFileByPathActive(db, path)?.content).toBe(output);
+			// #865: a background offload names its thread and belongs to that thread's user.
+			expect(path).toBe(`/home/user/.tool-results/${threadId}/call_1.txt`);
+			expect(findFileByPathActive(db, path)).toMatchObject({ content: output, created_by: userId });
 			expect(db.query("SELECT * FROM change_log WHERE table_name = 'files'").all()).toHaveLength(1);
 			expect(
 				listMessagesByThread(db, threadId).some((m) =>
@@ -636,6 +638,99 @@ describe("createAgentLoopFactory — overlapping workspace persistence", () => {
 			factory.backgroundTools.shutdown();
 		}
 	});
+
+	it("keeps each caller's own offload when two users' tool calls share an id", async () => {
+		const db = makeDb();
+		const appContext = makeAppContext(db);
+		const clusterFs = createClusterFs({ db, siteId: appContext.siteId });
+		let output = "";
+		const sandbox = makeSandbox(async () => ({ stdout: output, stderr: "", exitCode: 0 }));
+		const saved: Array<{ path: string; content: string; created_by: string }> = [];
+		for (const kind of ["main", "aux"]) {
+			output = kind.repeat(20_000);
+			const userId = seedUser(db);
+			const aux = kind === "aux" ? seedAuxThread(db, userId) : null;
+			const threadId = aux?.threadId ?? seedWebThread(db, userId);
+			const router = makeRouter(new ToolThenTextBackend("big", "done"));
+			const factory = createAgentLoopFactory(appContext, router, sandbox, clusterFs);
+			if (!aux) {
+				await factory({ threadId, userId }).run();
+			} else {
+				await factory.createAuxLoopRunner({ platform: "web" })({
+					...aux,
+					persona: "a focused aux",
+					modelHint: "mock-model",
+					allowlistedTools: null,
+					instructions: "run it",
+					userId,
+					parentThreadId: randomUUID(),
+				});
+			}
+			saved.push({
+				path: `/home/user/.tool-results/${threadId}/call_1.txt`,
+				content: output,
+				created_by: userId,
+			});
+			// The earlier user's result and ownership survive the later one.
+			for (const file of saved) expect(findFileByPathActive(db, file.path)).toMatchObject(file);
+			// The owner is in the first committed row image, not a later fix-up.
+			const log = db
+				.query("SELECT row_data FROM change_log WHERE table_name = 'files' ORDER BY rowid")
+				.all() as Array<{ row_data: string }>;
+			expect(log).toHaveLength(kind === "main" ? 1 : 2);
+			expect(JSON.parse(log[log.length - 1].row_data).created_by).toBe(userId);
+		}
+	});
+
+	it("claims an offload path that already held the same bytes without an owner", async () => {
+		const db = makeDb();
+		const appContext = makeAppContext(db);
+		const clusterFs = createClusterFs({ db, siteId: appContext.siteId });
+		const userId = seedUser(db);
+		const threadId = seedWebThread(db, userId);
+		const path = `/home/user/.tool-results/${threadId}/call_1.txt`;
+		const output = "x".repeat(60_000);
+		await clusterFs.fs.writeFile(path, output);
+		const sandbox = makeSandbox(async () => ({ stdout: output, stderr: "", exitCode: 0 }));
+		const router = makeRouter(new ToolThenTextBackend("big", "done"));
+		await createAgentLoopFactory(
+			appContext,
+			router,
+			sandbox,
+			clusterFs,
+		)({ threadId, userId }).run();
+		expect(findFileByPathActive(db, path)?.created_by).toBe(userId);
+	});
+
+	it.each(["live", "deleted"])(
+		"keeps an offload inline when another user's %s file holds its path",
+		async (state) => {
+			const db = makeDb();
+			const appContext = makeAppContext(db);
+			const clusterFs = createClusterFs({ db, siteId: appContext.siteId });
+			const userId = seedUser(db);
+			const threadId = seedWebThread(db, userId);
+			const path = `/home/user/.tool-results/${threadId}/call_1.txt`;
+			db.run(
+				"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by, deleted) VALUES (?, ?, 'theirs', 6, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 'someone-else', ?)",
+				[path, path, state === "deleted" ? 1 : 0],
+			);
+			const stored = db.query("SELECT * FROM files WHERE path = ?").all(path);
+			const output = "x".repeat(60_000);
+			const sandbox = makeSandbox(async () => ({ stdout: output, stderr: "", exitCode: 0 }));
+			const router = makeRouter(new ToolThenTextBackend("big", "done"));
+			await createAgentLoopFactory(
+				appContext,
+				router,
+				sandbox,
+				clusterFs,
+			)({ threadId, userId }).run();
+			const result = listMessagesByThread(db, threadId).find((m) => m.role === "tool_result");
+			expect(result?.content).toContain(output);
+			// The end-of-loop flush must not carry the bytes into their row either.
+			expect(db.query("SELECT * FROM files WHERE path = ?").all(path)).toEqual(stored);
+		},
+	);
 
 	it.each(["aux", "main"])(
 		"keeps file attribution with the %s loop that committed identical bytes first",

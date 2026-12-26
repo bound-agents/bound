@@ -164,7 +164,7 @@ export { getRelayAttemptInfo, relayHostRouteKey } from "./relay-stream$";
 export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
-export { callerActingIdentities } from "./task-ownership";
+export { callerActingIdentities, hostOperatorUserId } from "./task-ownership";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";
 export { generateThreadTitle } from "./title-generation";
 export { persistImageBlocksAsFileRefs } from "./tool-result-images";

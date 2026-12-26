@@ -150,7 +150,12 @@ describe("findFileIdContentDeletedByPath (deleted-filter OMITTED, exposes delete
 		expect(omitted?.id).toBe("f1");
 		expect(omitted?.content).toBe("z");
 		expect(omitted?.deleted).toBe(1);
-		expect(Object.keys(omitted as object).sort()).toEqual(["content", "deleted", "id"]);
+		expect(Object.keys(omitted as object).sort()).toEqual([
+			"content",
+			"created_by",
+			"deleted",
+			"id",
+		]);
 
 		// deleted=0 sibling on the same path returns nothing.
 		expect(findFileIdContentByPathActive(db, "/t.txt")).toBeNull();
@@ -187,8 +192,8 @@ describe("active path/id projection finders", () => {
 		expect(findFileContentByPathActive(db, "/p.txt")).toEqual({ content: "body" });
 	});
 
-	it("findFileIdByPathActive returns {id}", () => {
-		expect(findFileIdByPathActive(db, "/p.txt")).toEqual({ id: "f1" });
+	it("findFileIdByPathActive returns {id, created_by}", () => {
+		expect(findFileIdByPathActive(db, "/p.txt")).toEqual({ id: "f1", created_by: SITE });
 	});
 
 	it("findFileContentByIdActive returns {content}", () => {

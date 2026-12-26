@@ -18,6 +18,7 @@ import {
 	createBuiltInTools,
 	dispatchAwaitableClientTool,
 	extractAssistantText,
+	hostOperatorUserId,
 	isRelayRequest,
 	MainAgentLoop,
 	resolveClientSessionHost,
@@ -25,7 +26,11 @@ import {
 	WebSearchService,
 } from "@bound/agent";
 import type { AppContext, VaultKeyResolver } from "@bound/core";
-import { findFileByPathActive, listClientSessionSiteIdsByThreadId } from "@bound/core";
+import {
+	findFileByPathActive,
+	findThreadOwnerId,
+	listClientSessionSiteIdsByThreadId,
+} from "@bound/core";
 import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
@@ -37,12 +42,7 @@ import {
 	persistWorkspaceChanges,
 	snapshotWorkspace,
 } from "@bound/sandbox";
-import {
-	BOUND_NAMESPACE,
-	type DaemonControl,
-	deterministicUUID,
-	type NetworkPolicyLayer,
-} from "@bound/shared";
+import type { DaemonControl, NetworkPolicyLayer } from "@bound/shared";
 import type { SandboxResult } from "./sandbox.js";
 
 /** The single bash tool definition shared by all agent loops. */
@@ -264,9 +264,7 @@ export function createAgentLoopFactory(
 		webSearch,
 		// #645: system-owned work acts for this host's operator too. Partial test
 		// contexts may omit config; the system half of the principal still holds.
-		operatorUserId: appContext.config?.allowlist?.default_web_user
-			? deterministicUUID(BOUND_NAMESPACE, appContext.config.allowlist.default_web_user)
-			: undefined,
+		operatorUserId: hostOperatorUserId(appContext.config),
 	} satisfies Partial<ToolContext>;
 	// #384: one dispatcher-owned background tool runner per process, shared by
 	// every loop this factory produces (main and aux).
@@ -374,22 +372,34 @@ export function createAgentLoopFactory(
 			writeFile: clusterFsObj
 				? async (path: string, content: string): Promise<void> => {
 						const fs = clusterFsObj.fs;
+						const replaced = (await fs.exists(path)) ? await fs.readFileBuffer(path) : null;
 						await fs.writeFile(path, content);
 						// This adapter writes tool offloads, whose pointers are published before
 						// FS_PERSIST. Commit just this file; ordinary workspace edits stay staged.
 						const previousHash = preSnapshot?.get(path);
-						const before = previousHash ? new Map([[path, previousHash]]) : new Map();
 						const after = await snapshotWorkspace(fs, { paths: [path] });
+						// Rewriting identical bytes must still reach the store: the row's owner
+						// may differ (#865).
+						const before =
+							previousHash && previousHash !== after.get(path)
+								? new Map([[path, previousHash]])
+								: new Map<string, string>();
 						const persisted = await persistWorkspaceChanges(
 							appContext.db,
 							appContext.siteId,
 							before,
 							after,
 							appContext.eventBus,
-							undefined,
+							{ createdBy: findThreadOwnerId(appContext.db, store.threadId) },
 							fs,
 						);
 						if (!persisted.ok) throw persisted.error;
+						if (persisted.value.changes === 0 && persisted.value.conflicts > 0) {
+							// The stored file was kept, e.g. because another user owns it (#865).
+							// Undo the write so the end-of-loop flush cannot store it there.
+							if (replaced) await fs.writeFile(path, replaced);
+							else await fs.rm(path, { force: true });
+						}
 						const hash = after.get(path);
 						if (!hash || findFileByPathActive(appContext.db, path)?.content !== content) {
 							throw new Error("Tool offload did not reach the file store");

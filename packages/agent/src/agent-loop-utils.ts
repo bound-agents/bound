@@ -192,11 +192,12 @@ export function liftMediaCommandOutput(
 	stderr: string | undefined,
 	db: Database,
 	siteId: string,
+	createdBy: string | null,
 ): string | null {
 	if (!stdout || (stderr && stderr.trim() !== "")) return null;
 	const parsed = parseContentBlocks(stdout.trim());
 	if (!Array.isArray(parsed)) return null;
-	return JSON.stringify(persistImageBlocksAsFileRefs(parsed, db, siteId));
+	return JSON.stringify(persistImageBlocksAsFileRefs(parsed, db, siteId, createdBy));
 }
 
 /** Build a human-readable result string from command stdout/stderr/exitCode. */
@@ -364,7 +365,13 @@ export function deltaRequiresColdReassembly(
 /** Warm rows use cold annotation, including model markers and canonical key order. */
 export function convertDeltaMessages(
 	rows: DbMessageRow[],
-	options: { db?: Database; nowMs?: number; state?: AnnotationState } = {},
+	options: {
+		db?: Database;
+		nowMs?: number;
+		state?: AnnotationState;
+		taskId?: string;
+		operatorUserId?: string;
+	} = {},
 ): LLMMessage[] {
 	const messages = projectToolResultRows(
 		rows
@@ -379,6 +386,7 @@ export function convertDeltaMessages(
 				exit_code: row.exit_code ?? null,
 			})),
 		options.db,
+		{ taskId: options.taskId, operatorUserId: options.operatorUserId },
 	);
 	// Reorder complete delta pairs just like cold. Do not manufacture repair stubs
 	// here: hasOrphanedToolCall must send incomplete windows through full cold repair.

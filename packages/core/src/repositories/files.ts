@@ -43,12 +43,12 @@ export function findFileByPath(
 export function findFileIdContentDeletedByPath(
 	db: Database,
 	path: string,
-): Pick<AgentFile, "id" | "content" | "deleted"> | null {
+): Pick<AgentFile, "id" | "content" | "deleted" | "created_by"> | null {
 	return getOne(
 		db,
 		queryBuilder
 			.selectFrom("files")
-			.select(["id", "content", "deleted"])
+			.select(["id", "content", "deleted", "created_by"])
 			.where("path", "=", path)
 			.$narrowType<{ deleted: NotNull }>(),
 	);
@@ -83,10 +83,17 @@ export function findFileContentByPathActive(
 	);
 }
 
-export function findFileIdByPathActive(db: Database, path: string): Pick<AgentFile, "id"> | null {
+export function findFileIdByPathActive(
+	db: Database,
+	path: string,
+): Pick<AgentFile, "id" | "created_by"> | null {
 	return getOne(
 		db,
-		queryBuilder.selectFrom("files").select("id").where("path", "=", path).where("deleted", "=", 0),
+		queryBuilder
+			.selectFrom("files")
+			.select(["id", "created_by"])
+			.where("path", "=", path)
+			.where("deleted", "=", 0),
 	);
 }
 

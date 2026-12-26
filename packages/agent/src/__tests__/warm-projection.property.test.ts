@@ -83,11 +83,11 @@ test("cold history equals cached prefix plus warm delta, with byte-identical old
 						[iso, iso, iso],
 					);
 					db.run(
-						"INSERT INTO files (id,path,content,size_bytes,created_at,modified_at,deleted) VALUES ('available','/home/user/.tool-results/available.txt','payload',7,?,?,0)",
+						"INSERT INTO files (id,path,content,size_bytes,created_at,modified_at,deleted,created_by) VALUES ('available','/home/user/.tool-results/available.txt','payload',7,?,?,0,'u')",
 						[iso, iso],
 					);
 					db.run(
-						"INSERT INTO files (id,path,content,size_bytes,created_at,modified_at,deleted) VALUES ('deleted','/home/user/.tool-results/deleted.txt','payload',7,?,?,1)",
+						"INSERT INTO files (id,path,content,size_bytes,created_at,modified_at,deleted,created_by) VALUES ('deleted','/home/user/.tool-results/deleted.txt','payload',7,?,?,1,'u')",
 						[iso, iso],
 					);
 					let index = 0;

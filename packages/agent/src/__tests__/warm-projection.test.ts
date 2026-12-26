@@ -87,6 +87,37 @@ test("B2 missing offloads become explicit unavailable results", () => {
 		db.close();
 	}
 });
+test.each([
+	["alice", undefined, true],
+	["bob", undefined, false],
+	[null, undefined, false],
+	[null, "alice", true],
+] as const)(
+	"#865 warm recovery follows the file owner %p (operator %p)",
+	(owner, operator, offered) => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		try {
+			db.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at) VALUES ('t', 'alice', 'web', 'h', 'n', 'n', 'n')",
+			);
+			const path = "/home/user/.tool-results/t/c.txt";
+			db.run(
+				"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by) VALUES ('f', ?, 'x', 1, 'n', 'n', ?)",
+				[path, owner],
+			);
+			const pointer = buildOffloadMessage(path, 60_000, "read");
+			const out = convertDeltaMessages([call, row("r", "tool_result", pointer, "c")], {
+				db,
+				nowMs,
+				operatorUserId: operator,
+			});
+			expect(String(out[1].content).includes("FROM files WHERE path")).toBe(offered);
+		} finally {
+			db.close();
+		}
+	},
+);
 test("B3 a late result forces cold even when the prefix has a synthetic result", () => {
 	const prefix = annotateMessages({
 		messages: [call, row("synthetic", "tool_result", "Tool execution completed", "c")],

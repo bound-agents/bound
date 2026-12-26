@@ -15,6 +15,8 @@
  *   - deleted or
  *     missing    → the pointer is replaced by an explicit "unavailable" note so
  *                  the model does not chase a dead path.
+ * A row the caller's own `query` could not read (#865) resolves as missing, in
+ * the same words, so the note does not confirm that the file exists.
  *
  * Pure over the DB: same rows → same bytes.
  */
@@ -22,7 +24,9 @@
 import type { Database } from "bun:sqlite";
 import { findFileIdContentDeletedByPath } from "@bound/core";
 import { OFFLOAD_UNAVAILABLE_PREFIX, parseOffloadPointer } from "@bound/shared";
+import { canUserReadFile } from "@bound/shared/file-ownership";
 import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
+import { type ReadCaller, resolveReadScope } from "./task-ownership";
 
 type OffloadStatus = "available" | "deleted" | "missing";
 
@@ -40,10 +44,19 @@ function offloadRecoveryQuery(filePath: string): string {
  * Resolve one tool_result body. Returns null when the body is not an offload
  * pointer (callers leave it untouched).
  */
-export function resolveOffloadPointer(db: Database, content: string): ResolvedOffload | null {
+export function resolveOffloadPointer(
+	db: Database,
+	content: string,
+	caller: ReadCaller,
+): ResolvedOffload | null {
 	const pointer = parseOffloadPointer(content);
 	if (!pointer) return null;
-	const row = findFileIdContentDeletedByPath(db, pointer.filePath);
+	let row = findFileIdContentDeletedByPath(db, pointer.filePath);
+	if (row) {
+		const scope = resolveReadScope(db, caller);
+		const file = { path: pointer.filePath, created_by: row.created_by };
+		if (!scope || (scope !== "all" && !canUserReadFile(file, scope))) row = null;
+	}
 	if (row && row.deleted === 0) {
 		return {
 			status: "available",
@@ -54,7 +67,7 @@ export function resolveOffloadPointer(db: Database, content: string): ResolvedOf
 	const why =
 		status === "deleted"
 			? "that file has since been deleted"
-			: "that file was never persisted (or was removed before a restart)";
+			: "that file was never persisted, was removed before a restart, or is not readable from this conversation";
 	return {
 		status,
 		content: `${OFFLOAD_UNAVAILABLE_PREFIX}${pointer.originalLength} characters from "${pointer.toolName}"]

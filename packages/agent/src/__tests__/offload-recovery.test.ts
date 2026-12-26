@@ -31,16 +31,16 @@ function insertMessage(id: string, role: string, content: string, i: number, too
 	);
 }
 
-function insertFile(id: string, path: string, content: string) {
+function insertFile(id: string, path: string, content: string, owner: string | null = "u1") {
 	db.run(
-		"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted, created_by, host_origin) VALUES (?, ?, ?, 0, ?, ?, ?, 0, 'agent', 'local')",
-		[id, path, content, content.length, ts(0), ts(0)],
+		"INSERT INTO files (id, path, content, is_binary, size_bytes, created_at, modified_at, deleted, created_by, host_origin) VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?, 'local')",
+		[id, path, content, content.length, ts(0), ts(0), owner],
 	);
 }
 
 /** A tool cycle whose result was offloaded; returns the pointer + payload. */
 function seedOffloadedCycle(callId: string, payload: string): { path: string; pointer: string } {
-	const path = offloadToolResultPath(callId);
+	const path = offloadToolResultPath(THREAD, callId);
 	const pointer = buildOffloadMessage(path, payload.length, "bash");
 	insertMessage("u1", "user", "dump the logs", 1);
 	insertMessage(
@@ -133,17 +133,46 @@ describe("#482 offload pointer recovery (cold Stage 1.5)", () => {
 	it("resolution is pure over the DB and ignores non-pointer bodies", () => {
 		const { path, pointer } = seedOffloadedCycle("call-pure", "p".repeat(51_000));
 		insertFile("f-pure", path, "p".repeat(51_000));
-		expect(resolveOffloadPointer(db, "ordinary output")).toBeNull();
-		const a = resolveOffloadPointer(db, pointer);
-		const b = resolveOffloadPointer(db, pointer);
+		const caller = { threadId: THREAD };
+		expect(resolveOffloadPointer(db, "ordinary output", caller)).toBeNull();
+		const a = resolveOffloadPointer(db, pointer, caller);
+		const b = resolveOffloadPointer(db, pointer, caller);
 		expect(a?.status).toBe("available");
 		expect(a?.content).toBe(b?.content as string);
 	});
+
+	it.each(["u2", null])(
+		"#865: a file owned by %p is not offered to a user whose query cannot read it",
+		(owner) => {
+			const { path, pointer } = seedOffloadedCycle("call-other", "s".repeat(51_000));
+			const missing = resolveOffloadPointer(db, pointer, { threadId: THREAD });
+			insertFile("f-other", path, "s".repeat(51_000), owner);
+			const assemble = (operatorUserId?: string) =>
+				toolResultText(
+					assembleContext({
+						db,
+						threadId: THREAD,
+						userId: "u1",
+						contextWindow: 200_000,
+						operatorUserId,
+					}).messages,
+				);
+			const text = assemble();
+			expect(text).toStartWith(OFFLOAD_UNAVAILABLE_PREFIX);
+			expect(text).not.toContain("SELECT");
+			// The same words as a missing file, live or deleted: the text confirms nothing.
+			expect(resolveOffloadPointer(db, pointer, { threadId: THREAD })).toEqual(missing);
+			// The operator's query reads every file, so the route is real there.
+			expect(assemble("u1")).toContain("json_quote(substr(content, 1, 4000))");
+			softDelete(db, "files", "f-other", SITE);
+			expect(resolveOffloadPointer(db, pointer, { threadId: THREAD })).toEqual(missing);
+		},
+	);
 });
 
 describe("#482 warm compaction never stubs offload pointers", () => {
 	it("pointer bodies (live or unavailable) are left as their own recovery path", () => {
-		const path = offloadToolResultPath("call-w");
+		const path = offloadToolResultPath(THREAD, "call-w");
 		const pointer = `${buildOffloadMessage(path, 90_000, "bash")}\n${"pad ".repeat(200)}`;
 		const unavailable = `${OFFLOAD_UNAVAILABLE_PREFIX}90000 characters from "bash"]\n${"pad ".repeat(200)}`;
 		const messages: LLMMessage[] = [

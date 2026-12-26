@@ -61,13 +61,14 @@ function deterministicFileId(scope: string, position: number): string {
  * reference when nothing needed rewriting.
  *
  * `scope` must be stable per event (the intake idempotency key) so replays map
- * onto the same file ids.
+ * onto the same file ids. `createdBy` is the delivery thread's owner (#865).
  */
 export function persistEventImageAttachments<T>(
 	db: Database,
 	siteId: string,
 	data: T,
 	scope: string,
+	createdBy: string | null,
 ): T {
 	let position = 0;
 	let changed = false;
@@ -102,7 +103,7 @@ export function persistEventImageAttachments<T>(
 						created_at: now,
 						modified_at: now,
 						deleted: 0,
-						created_by: null,
+						created_by: createdBy,
 						host_origin: siteId,
 					},
 					siteId,

@@ -5,6 +5,7 @@
  * writable connection.
  */
 import { Database, type Statement } from "bun:sqlite";
+import { USER_OWNED_FILE_PREFIXES } from "@bound/shared/file-ownership";
 import { formatQueryTsv, QUERY_RESULT_METADATA_KEY } from "@bound/shared/query-result";
 
 const MAX_ROWS = 1000;
@@ -166,11 +167,11 @@ const FORBIDDEN_VIRTUAL_TABLES = /\b(?:sqlite_dbpage|dbstat)\b/i;
 const RAW_PAGE_DENIED =
 	"permission denied: raw page virtual tables (sqlite_dbpage, dbstat) are not readable";
 
-// ── #843 conversation scope ─────────────────────────────────────────────────
+// ── #843 conversation scope, #865 file ownership ───────────────────────────
 
 /**
  * Rows a user-scoped caller may read from each table that carries
- * conversation text, as a predicate over `<schema>.<table>`. `owned` is the
+ * conversation text or user-owned files, as a predicate over `<schema>.<table>`. `owned` is the
  * caller's live and deleted thread ids. Every other table stays readable:
  * semantic memory (and its FTS5 index and shadow tables) is shared by design,
  * `change_log` and `durable_work` are refused for everyone, and the remaining
@@ -190,6 +191,12 @@ const CONVERSATION_TABLE_SCOPES: ReadonlyArray<
 		"connector_handles",
 		(owned, users, schema) =>
 			`task_id IN (SELECT id FROM ${schema}.tasks WHERE owner_user_id IN (${users}) OR (owner_user_id IS NOT NULL AND thread_id IN (${owned})))`,
+	],
+	// `created_by IN` is NULL for an unowned row, which hides it unless its path is shared.
+	[
+		"files",
+		(_owned, users) =>
+			`created_by IN (${users}) OR NOT (${USER_OWNED_FILE_PREFIXES.map((prefix) => `path GLOB ${sqlString(`${prefix}*`)}`).join(" OR ")})`,
 	],
 ];
 
@@ -456,7 +463,7 @@ function validateSecretReads(
 		if (scoped && CONVERSATION_TABLES.has(object.table)) {
 			return {
 				ok: false,
-				message: `permission denied: main.${object.table} is not readable; ${object.table} is limited to your own conversations, so name it without a schema prefix`,
+				message: `permission denied: main.${object.table} is not readable; ${object.table} is limited to ${object.table === "files" ? "your own files and the shared workspace" : "your own conversations"}, so name it without a schema prefix`,
 			};
 		}
 		if (SECRET_COLUMNS.has(object.table)) cursors.set(Number(op.p1), object);

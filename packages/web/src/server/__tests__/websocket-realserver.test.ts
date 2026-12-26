@@ -680,6 +680,7 @@ describe("websocket real-server protocol", () => {
 
 	it("persists a ContentBlock-array tool:result verbatim after lightening image blocks", async () => {
 		seedThread(srv.db, "thread-blockres");
+		srv.db.run("UPDATE threads SET user_id = 'bob' WHERE id = 'thread-blockres'");
 		const c = await connect();
 		await dispatchTool(c, "thread-blockres", "call-block");
 
@@ -709,6 +710,11 @@ describe("websocket real-server protocol", () => {
 		// The screenshot-sized base64 was lightened to a file_ref, not left inline.
 		expect(image?.source.type).toBe("file_ref");
 		expect(image?.source.data).toBeUndefined();
+		// #865: owned by the thread's user, not the connected operator.
+		const fileId = (image?.source as { file_id?: string }).file_id ?? "";
+		expect(srv.db.query("SELECT created_by FROM files WHERE id = ?").get(fileId)).toEqual({
+			created_by: "bob",
+		});
 	});
 
 	it("appends file_ids as a text attachment on a text message:send", async () => {

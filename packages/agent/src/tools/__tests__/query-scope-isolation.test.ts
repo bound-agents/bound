@@ -99,6 +99,18 @@ const FIXTURES: Record<
 			modified_at: NOW,
 		}),
 	},
+	files: {
+		column: "content",
+		row: (id, user, content) => ({
+			id,
+			path: `/home/user/.tool-results/${id}.txt`,
+			content,
+			size_bytes: 1,
+			created_at: NOW,
+			modified_at: NOW,
+			created_by: user,
+		}),
+	},
 };
 
 /** Query forms; `x` is the caller's expression over column `c` of table `t`. */
@@ -463,6 +475,7 @@ describe("scoped query parity (#843)", () => {
 		advisories: (u) => `thread_id IN (${owned(u)})`,
 		connector_handles: (u) =>
 			`task_id IN (SELECT id FROM tasks WHERE owner_user_id IS NOT NULL AND (owner_user_id IN (${u}) OR thread_id IN (${owned(u)})))`,
+		files: (u) => `created_by IN (${u}) OR path LIKE '/home/user/shared/%'`,
 	};
 
 	// `{table}` is the scoped name for the caller and a hand-filtered subquery for the operator.
@@ -501,6 +514,10 @@ describe("scoped query parity (#843)", () => {
 				if (i % 5 === 0) made.thread_id = null;
 			}
 			if (table === "connector_handles") made.task_id = i % 13 === 12 ? null : `tasks-${i}`;
+			if (table === "files") {
+				if (i % 4 === 0) made.created_by = null;
+				if (i % 5 === 0) made.path = `/home/user/shared/${i}.txt`;
+			}
 			if (table === "threads" || table === "advisories") {
 				if (i % 6 === 5) made[column] = table === "threads" ? null : "";
 			}

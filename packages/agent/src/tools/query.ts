@@ -1,7 +1,6 @@
-import { findThreadById } from "@bound/core";
-import { SYSTEM_TASK_OWNER, withEventLoopLabel } from "@bound/shared";
+import { withEventLoopLabel } from "@bound/shared";
 import { z } from "zod";
-import { callerActingIdentities } from "../task-ownership.js";
+import { resolveReadScope } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types.js";
 import { getSharedQueryWorkerPool, type QueryWorkerPool } from "./query-pool";
 import { type ConversationScope, precheckQuery, type QuerySource } from "./query-sql";
@@ -42,29 +41,17 @@ export interface QueryToolOptions {
 
 type ScopeResolution = { ok: true; scope?: ConversationScope } | { ok: false; error: string };
 
-/**
- * Which conversations the caller may read (#843). The system/operator principal
- * (heartbeat, system-owned tasks, webhook/check/RSS/connector delivery threads,
- * operator threads, and aux agents dispatched from them) reads every
- * conversation. Any other user reads only their own threads. A caller with no
- * resolvable thread is refused.
- */
+/** Which rows the caller may read (#843). A caller with no resolvable thread is refused. */
 function resolveQueryScope(ctx: ToolContext, options: QueryToolOptions): ScopeResolution {
 	if (options.authorization === "operator") return { ok: true };
-	const thread = ctx.threadId ? findThreadById(ctx.db, ctx.threadId) : null;
-	if (!thread?.user_id) {
+	const scope = resolveReadScope(ctx.db, ctx);
+	if (!scope) {
 		return {
 			ok: false,
 			error: "Error: permission denied: query needs a calling thread owned by a known user",
 		};
 	}
-	const identities = callerActingIdentities(ctx.db, {
-		threadUserId: thread.user_id,
-		taskId: ctx.taskId,
-		operatorUserId: ctx.operatorUserId,
-	});
-	if (identities.has(SYSTEM_TASK_OWNER)) return { ok: true };
-	return { ok: true, scope: { userIds: [...identities] } };
+	return scope === "all" ? { ok: true } : { ok: true, scope: { userIds: [...scope] } };
 }
 
 export function createQueryTool(ctx: ToolContext, options: QueryToolOptions = {}): RegisteredTool {

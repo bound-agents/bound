@@ -50,6 +50,71 @@ describe("storeFile — content-hash dedup (#159)", () => {
 		const row = db.query("SELECT path FROM files WHERE id = ?").get(id) as { path: string };
 		expect(row.path).toMatch(/\/home\/user\/uploads\/LICENSE\.[0-9a-f]+$/);
 	});
+
+	it("gives each user their own row for identical uploads (#865)", async () => {
+		const upload = (createdBy: string) =>
+			storeFile(db, siteId, { ...base, createdBy, name: "report.pdf", data: buf("hello") });
+		const alice = await upload("alice");
+		const bob = await upload("bob");
+		expect(bob).not.toBe(alice);
+		expect(await upload("alice")).toBe(alice);
+		expect(await upload("bob")).toBe(bob);
+		const owner = db.query("SELECT created_by FROM files WHERE id = ?");
+		expect(owner.get(alice)).toEqual({ created_by: "alice" });
+		expect(owner.get(bob)).toEqual({ created_by: "bob" });
+	});
+
+	it("keeps bytes and user id apart, so no other pair shares an upload path (#865)", async () => {
+		const upload = (createdBy: string, data: string) =>
+			storeFile(db, siteId, { ...base, createdBy, name: "report.pdf", data: buf(data) });
+		// Alice holds both plain paths, so the next two uploads also hash the user id.
+		await upload("alice", "hello");
+		await upload("alice", "hellox");
+		const first = await upload("xbob", "hello");
+		const second = await upload("bob", "hellox");
+		expect(second).not.toBe(first);
+		expect(db.query("SELECT content, created_by FROM files WHERE id = ?").get(second)).toEqual({
+			content: Buffer.from("hellox").toString("base64"),
+			created_by: "bob",
+		});
+	});
+
+	it("never returns another user's row from the user-specific path (#865)", async () => {
+		const upload = (createdBy: string) =>
+			storeFile(db, siteId, { ...base, createdBy, name: "report.pdf", data: buf("hello") });
+		await upload("alice");
+		const taken = await upload("bob");
+		db.run("UPDATE files SET created_by = 'carol' WHERE id = ?", [taken]);
+		const bob = await upload("bob");
+		expect(bob).not.toBe(taken);
+		const owner = db.query("SELECT created_by FROM files WHERE id = ?");
+		expect(owner.get(bob)).toEqual({ created_by: "bob" });
+		expect(owner.get(taken)).toEqual({ created_by: "carol" });
+	});
+});
+
+describe("files routes act as the host operator (#865)", () => {
+	it("reads every user's files and unowned ones, and owns what it uploads", async () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		db.prepare("INSERT INTO host_meta (key, value) VALUES ('site_id', 's')").run();
+		for (const owner of ["alice", "bob", null]) {
+			db.run(
+				"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by) VALUES (?, ?, 'x', 1, 'n', 'n', ?)",
+				[`f-${owner}`, `/home/user/.tool-results/${owner}.txt`, owner],
+			);
+		}
+		const app = createFilesRoutes(db, "alice");
+		expect(await (await app.request("/")).json()).toHaveLength(3);
+		for (const id of ["f-alice", "f-bob", "f-null"]) {
+			expect((await app.request(`/download?id=${id}`)).status).toBe(200);
+		}
+		const form = new FormData();
+		form.append("file", new File(["hi"], "a.txt", { type: "text/plain" }));
+		const res = await app.request("/upload", { method: "POST", body: form });
+		expect(((await res.json()) as { created_by: string }).created_by).toBe("alice");
+		db.close();
+	});
 });
 
 describe("files routes", () => {

@@ -28,11 +28,13 @@ import type { ContentBlock } from "@bound/llm";
  *
  * Shared by the MCP bridge (document/image results) and the agent-loop
  * dispatch return (any tool returning an inline-base64 image block).
+ * `createdBy` is the calling thread's owner (#865), null when unknown.
  */
 export function persistBinaryResource(
 	db: Database,
 	siteId: string,
 	base64Data: string,
+	createdBy: string | null,
 	uri?: string,
 ): string {
 	const id = randomUUID();
@@ -53,8 +55,7 @@ export function persistBinaryResource(
 			created_at: now,
 			modified_at: now,
 			deleted: 0,
-			// MCP tool output isn't user-authored, leave creator unset.
-			created_by: null,
+			created_by: createdBy,
 			host_origin: siteId,
 		},
 		siteId,
@@ -75,6 +76,7 @@ export function persistImageBlocksAsFileRefs(
 	blocks: ContentBlock[],
 	db: Database,
 	siteId: string,
+	createdBy: string | null,
 ): ContentBlock[] {
 	let changed = false;
 	const out = blocks.map((block) => {
@@ -82,7 +84,7 @@ export function persistImageBlocksAsFileRefs(
 		const source = block.source as
 			{ type?: string; data?: string; media_type?: string } | undefined;
 		if (source?.type !== "base64" || !source.data) return block;
-		const fileId = persistBinaryResource(db, siteId, source.data);
+		const fileId = persistBinaryResource(db, siteId, source.data, createdBy);
 		changed = true;
 		return {
 			...block,

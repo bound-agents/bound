@@ -6,6 +6,7 @@ import {
 	expireClientToolCallIfInFlight,
 	findMessageById,
 	findTaskById,
+	findThreadOwnerId,
 	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
 	listLiveMessageProjectionByThreadNewestFirst,
@@ -3445,7 +3446,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (this.sandbox.writeFile) {
 			for (const result of toolResults) {
 				if (result.result.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
-					const filePath = offloadToolResultPath(result.toolCall.id);
+					const filePath = offloadToolResultPath(this.config.threadId, result.toolCall.id);
 					try {
 						const originalLength = result.result.content.length;
 						await this.sandbox.writeFile(filePath, result.result.content);
@@ -4425,6 +4426,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return choice;
 	}
 
+	/** Owner recorded on files this loop's tools store (#865). */
+	private fileOwnerId(): string | null {
+		return findThreadOwnerId(this.ctx.db, this.config.threadId);
+	}
+
 	/**
 	 * A shell result's persisted content: an MCP command's media ContentBlock[]
 	 * stdout is lifted to light file_ref JSON so the image reaches the model;
@@ -4432,7 +4438,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 */
 	private commandResultContent(stdout: string, stderr: string, exitCode: number): string {
 		return (
-			liftMediaCommandOutput(stdout, stderr, this.ctx.db, this.ctx.siteId) ??
+			liftMediaCommandOutput(stdout, stderr, this.ctx.db, this.ctx.siteId, this.fileOwnerId()) ??
 			buildCommandOutput(stdout, stderr, exitCode)
 		);
 	}
@@ -4507,7 +4513,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const finalize = async (content: string, durationMs: number): Promise<string> => {
 			let out = content;
 			if (writeFile && out.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
-				const filePath = offloadToolResultPath(toolCall.id);
+				const filePath = offloadToolResultPath(threadId, toolCall.id);
 				const originalLength = out.length;
 				await writeFile(filePath, out);
 				out = buildOffloadMessage(filePath, originalLength, toolCall.name);
@@ -4735,7 +4741,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						);
 						// Rewrite inline-base64 image blocks to file_ref before persist so
 						// a screenshot-sized payload never hits the cap. See tool-result-images.ts.
-						const lightened = persistImageBlocksAsFileRefs(raw, this.ctx.db, this.ctx.siteId);
+						const lightened = persistImageBlocksAsFileRefs(
+							raw,
+							this.ctx.db,
+							this.ctx.siteId,
+							this.fileOwnerId(),
+						);
 						return { content: JSON.stringify(lightened), exitCode: hasError ? 1 : 0 };
 					}
 					return { content: raw, exitCode: raw.startsWith("Error:") ? 1 : 0 };
@@ -4952,7 +4963,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				);
 				// Rewrite inline-base64 image blocks to file_ref before persist so
 				// a screenshot-sized payload never hits the cap. See tool-result-images.ts.
-				const lightened = persistImageBlocksAsFileRefs(result, this.ctx.db, this.ctx.siteId);
+				const lightened = persistImageBlocksAsFileRefs(
+					result,
+					this.ctx.db,
+					this.ctx.siteId,
+					this.fileOwnerId(),
+				);
 				return {
 					content: capToolResultContent(JSON.stringify(lightened)),
 					exitCode: hasError ? 1 : 0,

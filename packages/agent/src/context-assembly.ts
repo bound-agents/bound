@@ -381,6 +381,8 @@ export interface ContextParams {
 	db: Database;
 	threadId: string;
 	taskId?: string;
+	/** This host's operator, so offload recovery offers only what the thread's `query` can read (#865). */
+	operatorUserId?: string;
 	userId: string;
 	currentModel?: string;
 	contextWindow?: number;
@@ -1766,7 +1768,10 @@ function assembleContextInner(
 		"context.stage-1.5-retroactive-result-truncation",
 	);
 	eventOwner.stage = stage1_5;
-	messages = projectToolResultRows(messages, db);
+	messages = projectToolResultRows(messages, db, {
+		taskId: params.taskId,
+		operatorUserId: params.operatorUserId,
+	});
 	stage1_5.finish();
 	eventOwner.stage = undefined;
 

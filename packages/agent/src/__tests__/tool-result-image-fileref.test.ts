@@ -148,6 +148,11 @@ describe("tool-result image blocks persisted as file_ref", () => {
 
 	beforeEach(() => {
 		threadId = randomUUID();
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted) VALUES (?, 'test-user', 'web', 'h', ?, ?, ?, 0)",
+			[threadId, now, now, now],
+		);
 	});
 
 	afterAll(async () => {
@@ -186,8 +191,13 @@ describe("tool-result image blocks persisted as file_ref", () => {
 
 		// The bytes live in the files table, base64, undamaged.
 		const fileRow = db
-			.query("SELECT content, is_binary FROM files WHERE id = ? AND deleted = 0")
-			.get(fileId as string) as { content: string; is_binary: number } | null;
+			.query("SELECT content, is_binary, created_by FROM files WHERE id = ? AND deleted = 0")
+			.get(fileId as string) as {
+			content: string;
+			is_binary: number;
+			created_by: string | null;
+		} | null;
+		expect(fileRow?.created_by).toBe("test-user");
 		expect(fileRow).not.toBeNull();
 		expect((fileRow as { is_binary: number }).is_binary).toBe(1);
 		expect((fileRow as { content: string }).content).toBe(PNG_BASE64);
@@ -246,19 +256,20 @@ describe("tool-result image blocks persisted as file_ref", () => {
 		expect(image?.source?.type).toBe("file_ref");
 		expect(image?.source?.media_type).toBe("image/jpeg");
 		const fileRow = db
-			.query("SELECT content FROM files WHERE id = ? AND deleted = 0")
-			.get(image?.source?.file_id as string) as { content: string };
+			.query("SELECT content, created_by FROM files WHERE id = ? AND deleted = 0")
+			.get(image?.source?.file_id as string) as { content: string; created_by: string | null };
+		expect(fileRow.created_by).toBe("test-user");
 		expect(fileRow.content).toBe(bigImage);
 	});
 
 	it("leaves ordinary JSON stdout and stderr-carrying output untouched", async () => {
 		const { liftMediaCommandOutput } = await import("../agent-loop-utils");
-		expect(liftMediaCommandOutput('[{"a":1}]', "", db, "s")).toBeNull();
-		expect(liftMediaCommandOutput("plain", "", db, "s")).toBeNull();
+		expect(liftMediaCommandOutput('[{"a":1}]', "", db, "s", null)).toBeNull();
+		expect(liftMediaCommandOutput("plain", "", db, "s", null)).toBeNull();
 		const media = JSON.stringify([
 			{ type: "image", source: { type: "base64", media_type: "image/png", data: "QQ==" } },
 		]);
-		expect(liftMediaCommandOutput(media, "warning\n", db, "s")).toBeNull();
-		expect(liftMediaCommandOutput(`${media}\n`, "", db, "s")).toContain("file_ref");
+		expect(liftMediaCommandOutput(media, "warning\n", db, "s", null)).toBeNull();
+		expect(liftMediaCommandOutput(`${media}\n`, "", db, "s", null)).toContain("file_ref");
 	});
 });

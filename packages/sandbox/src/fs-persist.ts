@@ -28,6 +28,14 @@ export interface PersistError extends Error {
 export interface PersistOptions {
 	maxFileSizeBytes?: number;
 	maxTotalSizeBytes?: number;
+	/**
+	 * Owner to record on every written row (#865); null records "unknown". It may
+	 * claim a row with no owner. A row another user owns is left untouched and its
+	 * path reported as a conflict. Omit it for a workspace-wide flush, whose diff
+	 * can hold other loops' writes: new rows then have no owner and existing rows
+	 * keep theirs.
+	 */
+	createdBy?: string | null;
 }
 
 export async function persistWorkspaceChanges(
@@ -39,6 +47,7 @@ export async function persistWorkspaceChanges(
 	options?: PersistOptions,
 	fs?: IFileSystem,
 ): Promise<Result<PersistResult, PersistError>> {
+	const createdBy = options?.createdBy;
 	const maxFileSize = options?.maxFileSizeBytes ?? 1024 * 1024; // 1MB default
 	const maxTotalSize = options?.maxTotalSizeBytes ?? 50 * 1024 * 1024; // 50MB default
 
@@ -91,6 +100,15 @@ export async function persistWorkspaceChanges(
 	try {
 		for (const change of changes) {
 			const active = findFileByPathActive(db, change.path);
+			// Uploads use opaque row IDs. A deterministic workspace ID may already
+			// exist as a tombstone; reactivate it rather than inserting it again.
+			const existing = active ?? findFileById(db, change.path);
+			const owner = existing?.created_by ?? null;
+			if (createdBy !== undefined && owner !== null && owner !== createdBy) {
+				conflictPaths.push(change.path);
+				conflictCount++;
+				continue;
+			}
 			const preSnapshotHash = preSnapshot.get(change.path);
 			const stored = active ?? findFileByPath(db, change.path);
 			if (stored) {
@@ -102,7 +120,13 @@ export async function persistWorkspaceChanges(
 					: undefined;
 				// The requested state is already committed. Absence matches a delete, but
 				// a tombstone's old bytes cannot satisfy a create or update.
-				if (currentHash === postSnapshot.get(change.path)) continue;
+				if (currentHash === postSnapshot.get(change.path)) {
+					// Another loop's flush may have committed these bytes without an owner.
+					if (active && createdBy && owner === null) {
+						updateRow(db, "files", active.id, { created_by: createdBy }, siteId);
+					}
+					continue;
+				}
 				if (currentHash !== preSnapshotHash) {
 					conflictPaths.push(change.path);
 					conflictCount++;
@@ -122,10 +146,8 @@ export async function persistWorkspaceChanges(
 					deleted: 0,
 					modified_at: now,
 					size_bytes: change.sizeBytes ?? 0,
+					...(createdBy !== undefined ? { created_by: createdBy } : {}),
 				};
-				// Uploads use opaque row IDs. A deterministic workspace ID may already
-				// exist as a tombstone; reactivate it rather than inserting it again.
-				const existing = active ?? findFileById(db, change.path);
 				if (existing) {
 					updateRow(db, "files", existing.id, body, siteId);
 				} else {
@@ -133,11 +155,11 @@ export async function persistWorkspaceChanges(
 						db,
 						"files",
 						{
+							created_by: null,
 							...body,
 							id: change.path,
 							path: change.path,
 							created_at: now,
-							created_by: null,
 							host_origin: null,
 						},
 						siteId,

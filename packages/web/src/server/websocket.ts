@@ -18,6 +18,7 @@ import {
 	findLiveThreadById,
 	findLiveThreadIdById,
 	findMessageById,
+	findThreadOwnerId,
 	findThreadParentIdById,
 	findThreadWorkspaceBinding,
 	findUserDisplayNameById,
@@ -1957,6 +1958,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 								msg.content as Parameters<typeof persistImageBlocksAsFileRefs>[0],
 								db,
 								siteId,
+								findThreadOwnerId(db, msg.thread_id),
 							)
 						: msg.content;
 				persistedContent = JSON.stringify(lightened);

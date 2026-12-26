@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { insertDurableWork, insertRow, listFreshRemotePlatforms, softDelete } from "@bound/core";
+import {
+	findThreadOwnerId,
+	insertDurableWork,
+	insertRow,
+	listFreshRemotePlatforms,
+	softDelete,
+} from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import {
 	counter,
@@ -1379,6 +1385,7 @@ export class PlatformMcpRegistry {
 					this.deps.siteId,
 					event.data,
 					idempotencyKey,
+					findThreadOwnerId(this.deps.db, subscription.threadId),
 				);
 				const payload = JSON.stringify({
 					platform: subscription.serverName,
@@ -1467,6 +1474,7 @@ export class PlatformMcpRegistry {
 					this.deps.siteId,
 					event.data,
 					idempotencyKey,
+					findThreadOwnerId(this.deps.db, subscription.threadId),
 				);
 				const payload = JSON.stringify([eventData]);
 				const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();

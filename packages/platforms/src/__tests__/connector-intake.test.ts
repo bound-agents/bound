@@ -237,8 +237,14 @@ describe("connector intake producer flip (deliverBatch, leader-local)", () => {
 			expect(att.source.type).toBe("file_ref");
 			expect(att.source.media_type).toBe("image/png");
 			const file = db
-				.query("SELECT content, is_binary FROM files WHERE id = ?")
-				.get(att.source.file_id) as { content: string; is_binary: number } | null;
+				.query("SELECT content, is_binary, created_by FROM files WHERE id = ?")
+				.get(att.source.file_id) as {
+				content: string;
+				is_binary: number;
+				created_by: string | null;
+			} | null;
+			// #865: owned by the delivery thread's user.
+			expect(file?.created_by).toBe("test-user");
 			expect(file?.content).toBe(b64);
 			expect(file?.is_binary).toBe(1);
 
@@ -366,6 +372,37 @@ describe("connector intake producer flip (deliverBatch, spoke leader)", () => {
 			).handle_id,
 		).toBeUndefined();
 		expect(db.query("SELECT COUNT(*) AS count FROM messages").get()).toEqual({ count: 1 });
+	});
+
+	it("a spoke's connector image belongs to the delivery thread's user (#865)", () => {
+		const { threadId, taskId, handleId, deliver } = setup(() => true);
+		const data = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+		deliver.deliverBatch(
+			{
+				handleId,
+				serverName: "discord",
+				eventName: "x",
+				params: {},
+				taskId,
+				threadId,
+				buffer: [],
+				flushTimer: null,
+				deduplicationSet: new Set(),
+			},
+			[
+				{
+					...makeSpokeEvent("event-img"),
+					data: {
+						attachments: [
+							{ type: "image", source: { type: "base64", media_type: "image/png", data } },
+						],
+					},
+				},
+			],
+		);
+		expect(db.query("SELECT content, created_by FROM files").all()).toEqual([
+			{ content: data, created_by: "u" },
+		]);
 	});
 });
 

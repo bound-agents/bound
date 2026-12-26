@@ -6,7 +6,7 @@ import {
 	findTaskById,
 	findThreadById,
 } from "@bound/core";
-import { SYSTEM_TASK_OWNER, type Task } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, SYSTEM_TASK_OWNER, type Task } from "@bound/shared";
 
 /** Task types the scheduler itself seeds; they are system-owned by construction. */
 const SYSTEM_SEEDED_TASK_TYPES: ReadonlySet<string> = new Set(["heartbeat", "consolidation"]);
@@ -146,6 +146,40 @@ export function callerActingIdentities(
 		if (operator) identities.add(operator);
 	}
 	return identities;
+}
+
+/** The executing host's operator (`users.id` of `allowlist.default_web_user`), when configured. */
+export function hostOperatorUserId(
+	config: { allowlist?: { default_web_user?: string } } | undefined,
+): string | undefined {
+	const name = config?.allowlist?.default_web_user;
+	return name ? deterministicUUID(BOUND_NAMESPACE, name) : undefined;
+}
+
+export interface ReadCaller {
+	threadId?: string | null;
+	taskId?: string | null;
+	operatorUserId?: string | null;
+}
+
+/**
+ * Whose rows a caller may read (#843, #865). The system/operator principal
+ * (heartbeat, system-owned tasks, webhook/check/RSS/connector delivery threads,
+ * operator threads, and aux agents dispatched from them) reads `"all"`. Any
+ * other caller reads for the returned user ids. Null: no thread with an owner.
+ */
+export function resolveReadScope(
+	db: Database,
+	caller: ReadCaller,
+): "all" | ReadonlySet<string> | null {
+	const thread = caller.threadId ? findThreadById(db, caller.threadId) : null;
+	if (!thread?.user_id) return null;
+	const identities = callerActingIdentities(db, {
+		threadUserId: thread.user_id,
+		taskId: caller.taskId,
+		operatorUserId: caller.operatorUserId,
+	});
+	return identities.has(SYSTEM_TASK_OWNER) ? "all" : identities;
 }
 
 /**

@@ -2,10 +2,18 @@ import type { Database } from "bun:sqlite";
 import type { Message } from "@bound/shared";
 import { resolveOffloadPointer } from "./offload-recovery";
 import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
+import type { ReadCaller } from "./task-ownership";
 import { TOOL_RESULT_OFFLOAD_THRESHOLD } from "./tool-result-offload";
 
-/** Shared cold/warm Stage 1.5 projection. Never changes a persisted row. */
-export function projectToolResultRows(rows: ReadonlyArray<Message>, db?: Database): Message[] {
+/**
+ * Shared cold/warm Stage 1.5 projection. Never changes a persisted row. `caller`
+ * carries the identity the thread's `query` tool runs with, beyond the thread.
+ */
+export function projectToolResultRows(
+	rows: ReadonlyArray<Message>,
+	db?: Database,
+	caller: Omit<ReadCaller, "threadId"> = {},
+): Message[] {
 	return rows.map((msg) => {
 		if (msg.role !== "tool_result") return msg;
 		if (msg.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
@@ -15,7 +23,9 @@ export function projectToolResultRows(rows: ReadonlyArray<Message>, db?: Databas
 Original output was too large for the context window. If you need the full content, use: query "SELECT json_quote(substr(content, 1, 4000)) AS body_json FROM messages WHERE id = '${msg.id}'" (${EXACT_BODY_NOTE})`,
 			};
 		}
-		const resolved = db ? resolveOffloadPointer(db, msg.content) : null;
+		const resolved = db
+			? resolveOffloadPointer(db, msg.content, { ...caller, threadId: msg.thread_id })
+			: null;
 		return resolved ? { ...msg, content: resolved.content } : msg;
 	});
 }

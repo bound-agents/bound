@@ -268,4 +268,57 @@ describe("query conversation scope (#843)", () => {
 			db.run("DELETE FROM tasks WHERE id = 'task-legacy'");
 		}
 	});
+
+	describe("files (#865)", () => {
+		const all = [
+			["f-alice", "/home/user/.tool-results/a.txt", ALICE],
+			["f-bob", "/home/user/.tool-results/b.txt", BOB],
+			["f-bob-att", "connector-attachment/x/b.png", BOB],
+			["f-bob-media", "shown-media/x/b.png", BOB],
+			["f-bob-res", "mcp-resource/x", BOB],
+			["f-bob-up", "/home/user/uploads/b.pdf", BOB],
+			["f-bob-wake", "/home/user/.wakeup-payloads/b.txt", BOB],
+			["f-old", "/home/user/.tool-results/old.txt", null],
+			["f-shared", "/home/user/notes.md", null],
+			["f-shared-bob", "/home/user/uploads-notes.md", BOB],
+		] as const;
+
+		beforeAll(() => {
+			for (const [id, path, owner] of all) {
+				db.run(
+					"INSERT INTO files (id, path, content, size_bytes, created_at, modified_at, created_by) VALUES (?, ?, 'BOB-SECRET', 1, ?, ?, ?)",
+					[id, path, NOW, NOW, owner],
+				);
+			}
+		});
+
+		const sql = "SELECT id FROM files ORDER BY id";
+
+		it("shows a user their own results and the shared workspace, not another user's or unowned ones", async () => {
+			expect(await alice(sql)).toBe("id\nf-alice\nf-shared\nf-shared-bob\n");
+			expect(await run(ctxFor("t-bob"), sql)).toBe(
+				"id\nf-bob\nf-bob-att\nf-bob-media\nf-bob-res\nf-bob-up\nf-bob-wake\nf-shared\nf-shared-bob\n",
+			);
+		});
+
+		it("refuses main.files for a user", async () => {
+			expect(await alice("SELECT content FROM main.files")).toStartWith(
+				"Error: permission denied: main.files",
+			);
+		});
+
+		it("shows the operator and system work every file, unowned ones included", async () => {
+			const expected = `id\n${all.map(([id]) => id).join("\n")}\n`;
+			expect(await run(ctxFor("t-op"), sql)).toBe(expected);
+			expect(await run(ctxFor("t-system"), sql)).toBe(expected);
+		});
+
+		it("still finds a path through its index", async () => {
+			expect(
+				await alice(
+					"EXPLAIN QUERY PLAN SELECT content FROM files WHERE path = '/home/user/notes.md' AND deleted = 0",
+				),
+			).toContain("idx_files_path");
+		});
+	});
 });

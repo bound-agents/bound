@@ -70,7 +70,7 @@ Every tool result passes through `capToolResultContent` (`@bound/shared/strings`
 
 ### Oversized bash output offloads to a file
 
-Before the 256 KiB cap, both shell surfaces offload outputs larger than `TOOL_RESULT_OFFLOAD_THRESHOLD` (`50_000` chars, `@bound/shared`) to disk and return a `[Tool result offloaded: …]` pointer (`buildOffloadMessage`) so full output remains inspectable without filling context. The sandbox shell writes to `/home/user/.tool-results/<toolCallId>.txt` in the VFS (`packages/agent/src/tool-result-offload.ts`), while `boundless_bash` writes to `os.tmpdir()/bound-tool-results/<uuid>.txt` (`packages/less/src/tools/bash.ts`), falling back to inline output (subject to the 256 KiB cap) if the temp write fails.
+Before the 256 KiB cap, both shell surfaces offload outputs larger than `TOOL_RESULT_OFFLOAD_THRESHOLD` (`50_000` chars, `@bound/shared`) to disk and return a `[Tool result offloaded: …]` pointer (`buildOffloadMessage`) so full output remains inspectable without filling context. The sandbox shell writes to `/home/user/.tool-results/<threadId>/<toolCallId>.txt` in the VFS (`packages/agent/src/tool-result-offload.ts`), while `boundless_bash` writes to `os.tmpdir()/bound-tool-results/<uuid>.txt` (`packages/less/src/tools/bash.ts`), falling back to inline output (subject to the 256 KiB cap) if the temp write fails.
 
 ### query accepts PRAGMAs
 

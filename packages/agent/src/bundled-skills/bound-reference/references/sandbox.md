@@ -42,7 +42,7 @@ Every `bms_bash` call runs `sh -c <command>` inside a warm **`unkernel`** Linux 
 
 Large outputs pass through two bounds:
 
-1. **Shell offload (`50,000` chars):** `bms_bash` and the `boundless` shell tool offload outputs exceeding `50,000` characters to `/home/user/.tool-results/<toolCallId>.txt` (VFS) or `<tmpdir>/bound-tool-results/<uuid>.txt` (host) and return a `[Tool result offloaded: …]` pointer so you can inspect slices with `bms_read` / `boundless_read` or `grep`.
+1. **Shell offload (`50,000` chars):** `bms_bash` and the `boundless` shell tool offload outputs exceeding `50,000` characters to `/home/user/.tool-results/<threadId>/<toolCallId>.txt` (VFS) or `<tmpdir>/bound-tool-results/<uuid>.txt` (host) and return a `[Tool result offloaded: …]` pointer so you can inspect slices with `bms_read` / `boundless_read` or `grep`.
 2. **Universal 256 KiB backstop (`262,144` bytes):** every tool result across all kinds passes through `capToolResultContent` after per-tool caps (`bms_read` lines/bytes, `query` 1,000 rows). Over-cap results are middle-cut with:
 
 ```text

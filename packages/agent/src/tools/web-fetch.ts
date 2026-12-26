@@ -11,7 +11,7 @@
  * `file_ref` image blocks.
  */
 import { randomUUID } from "node:crypto";
-import { insertRow, safeFetch } from "@bound/core";
+import { findThreadOwnerId, insertRow, safeFetch } from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
 import { formatError } from "@bound/shared";
 import { z } from "zod";
@@ -142,35 +142,35 @@ function isTextual(mediaType: string): boolean {
 
 /**
  * Save the complete converted text of a truncated fetch so its tail stays
- * reachable. Prefers the agent VFS (persisted with the turn's file changes);
- * without one, writes the synced `files` table directly. Returns the path, or
- * null when neither store accepted it.
+ * reachable. Writes the `files` row first so it carries the caller as owner
+ * (#865); the turn's workspace flush cannot tell whose file it is and skips
+ * bytes already stored. Then mirrors it into the agent VFS when one is wired.
+ * Returns the path, or null when saving failed.
  */
 async function saveFullContent(ctx: ToolContext, text: string): Promise<string | null> {
 	const path = `${FULL_CONTENT_DIR}/web_fetch-${randomUUID()}.txt`;
 	try {
+		const now = new Date().toISOString();
+		insertRow(
+			ctx.db,
+			"files",
+			{
+				id: randomUUID(),
+				path,
+				content: text,
+				is_binary: 0,
+				size_bytes: Buffer.byteLength(text, "utf8"),
+				created_at: now,
+				modified_at: now,
+				deleted: 0,
+				created_by: findThreadOwnerId(ctx.db, ctx.threadId),
+				host_origin: ctx.siteId,
+			},
+			ctx.siteId,
+		);
 		if (ctx.fs) {
 			await ctx.fs.mkdir(FULL_CONTENT_DIR, { recursive: true });
 			await ctx.fs.writeFile(path, text);
-		} else {
-			const now = new Date().toISOString();
-			insertRow(
-				ctx.db,
-				"files",
-				{
-					id: randomUUID(),
-					path,
-					content: text,
-					is_binary: 0,
-					size_bytes: Buffer.byteLength(text, "utf8"),
-					created_at: now,
-					modified_at: now,
-					deleted: 0,
-					created_by: null,
-					host_origin: ctx.siteId,
-				},
-				ctx.siteId,
-			);
 		}
 		return path;
 	} catch (error) {
@@ -268,6 +268,7 @@ export function createWebFetchTool(ctx: ToolContext): RegisteredTool {
 						ctx.db,
 						ctx.siteId,
 						Buffer.from(bytes).toString("base64"),
+						findThreadOwnerId(ctx.db, ctx.threadId),
 						finalUrl.href,
 					);
 					return [

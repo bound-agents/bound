@@ -54,6 +54,11 @@ export function findThreadUserAndInterfaceById(
 	);
 }
 
+/** The user a thread belongs to, or null without a known thread. Owns the files its tools store (#865). */
+export function findThreadOwnerId(db: Database, id: string | null | undefined): string | null {
+	return id ? (findThreadUserAndInterfaceById(db, id)?.user_id ?? null) : null;
+}
+
 export function findThreadSummaryById(db: Database, id: string): { summary: string | null } | null {
 	return getOne(db, queryBuilder.selectFrom("threads").select("summary").where("id", "=", id));
 }

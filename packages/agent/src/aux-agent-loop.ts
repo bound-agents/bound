@@ -37,6 +37,7 @@ import { injectNotificationMessage } from "./notification-injection";
 import { resolveTopologyRole } from "./relay-router";
 import { routeClientToolCall } from "./satellite-routing";
 import { sharedStableSubsectionCache } from "./stable-prefix";
+import { hostOperatorUserId } from "./task-ownership";
 import type { AgentLoopResult } from "./types";
 
 /** Poll cadence for the inline client-tool wait. */
@@ -235,6 +236,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			db: this.ctx.db,
 			threadId: this.config.threadId,
 			taskId: this.config.taskId,
+			operatorUserId: hostOperatorUserId(this.ctx.config),
 			userId: this.config.userId,
 			currentModel: resolvedModelForDebug,
 			contextWindow,

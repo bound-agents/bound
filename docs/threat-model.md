@@ -76,7 +76,9 @@ Current defenses:
 - MCP servers and tools can be disabled or require confirmation (see
   [MCP servers and MCP Apps](#mcp-servers-and-mcp-apps)).
 - `query` scopes a non-operator user's reads of threads, messages, turns, tasks, advisories, and
-  connector bindings to that user. This scoping is not yet a complete isolation boundary.
+  connector bindings to that user. It also scopes saved tool results, event bodies, stored media, and
+  uploads in the `files` table; files of these kinds with no recorded owner are readable by the
+  operator only. This scoping is not yet a complete isolation boundary.
 - Tasks record an owner. Through the agent's `task` and `cancel` tools, a user's thread can update or
   cancel only that user's scheduled tasks. Operator threads, system-owned threads, and system-owned
   tasks can change the operator's tasks and system tasks, including tasks with no recorded owner, but
@@ -94,9 +96,15 @@ Gaps:
 - Operator threads, system-owned threads, and system-owned tasks can read every conversation through
   `query`. System-owned threads include webhook, RSS, and check deliveries and connector bindings the
   operator attached, so untrusted text in one can request those reads.
-- `query` does not scope memory or the `files` table. Saved tool results in `files` can contain
-  another user's conversation content
-  ([#865](https://github.com/bound-agents/bound/issues/865)).
+- `query` does not scope memory or ordinary workspace files, which all users share.
+- File ownership is enforced only in `query`
+  ([#865](https://github.com/bound-agents/bound/issues/865)). Another user's saved tool results,
+  event bodies, stored media, and uploads stay reachable through:
+  - the `bms_*` file tools and the `show` tool;
+  - the `bms_bash` guest, which mounts the whole workspace;
+  - `file_ref` blocks, which load any stored file by its ID;
+  - `/api/sandbox/file`, which reads and writes any workspace path without authentication;
+  - web terminals, which mount the same workspace.
 - The web UI has no approval prompt, so a `confirm` list blocks its tools outright on daemon-run
   servers ([#839](https://github.com/bound-agents/bound/issues/839)).
 

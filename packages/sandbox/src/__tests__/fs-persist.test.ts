@@ -376,4 +376,59 @@ describe("Filesystem Persistence with OCC", () => {
 		);
 		expect(events).toBe(0);
 	});
+
+	test("records createdBy, claims an identical unowned row, and never drops an owner", async () => {
+		const path = "/home/user/.tool-results/a.txt";
+		const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+		const flush = async (before: Map<string, string>, createdBy?: string) =>
+			persistWorkspaceChanges(
+				db,
+				"test-site",
+				before,
+				await snapshotWorkspace(fs),
+				eventBus,
+				{ createdBy },
+				fs,
+			);
+		await fs.writeFile(path, "one");
+		// Another loop's ordinary flush can commit the bytes first, without an owner.
+		await flush(new Map());
+		expect(findFileByPathActive(db, path)?.created_by).toBeNull();
+		await flush(new Map(), "alice");
+		expect(findFileByPathActive(db, path)?.created_by).toBe("alice");
+
+		const before = await snapshotWorkspace(fs);
+		await fs.writeFile(path, "two");
+		await flush(before);
+		expect(findFileByPathActive(db, path)).toMatchObject({ content: "two", created_by: "alice" });
+	});
+
+	test.each(["same bytes", "new bytes", "a delete", "a deleted row"])(
+		"a named owner cannot take over another user's row: %s",
+		async (kind) => {
+			const path = "/home/user/.tool-results/a.txt";
+			const fs = createClusterFs({ hostName: "test", syncEnabled: true });
+			const flush = async (
+				before: Map<string, string>,
+				after: Map<string, string>,
+				createdBy?: string | null,
+			) => persistWorkspaceChanges(db, "test-site", before, after, eventBus, { createdBy }, fs);
+			await fs.writeFile(path, "one");
+			const first = await snapshotWorkspace(fs);
+			await flush(new Map(), first, "alice");
+			if (kind === "a deleted row") await flush(first, new Map(), "alice");
+			const stored = db.query("SELECT * FROM files WHERE path = ?").get(path);
+
+			if (kind !== "same bytes") await fs.writeFile(path, "two");
+			const after = kind === "a delete" ? new Map() : await snapshotWorkspace(fs);
+			const before = kind === "a delete" ? first : new Map();
+			for (const other of ["bob", null]) {
+				expect(await flush(before, after, other)).toEqual({
+					ok: true,
+					value: { changes: 0, conflicts: 1, conflictPaths: [path], changedPaths: [] },
+				});
+				expect(db.query("SELECT * FROM files WHERE path = ?").get(path)).toEqual(stored);
+			}
+		},
+	);
 });

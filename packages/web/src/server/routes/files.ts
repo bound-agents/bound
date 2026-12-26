@@ -140,14 +140,26 @@ export async function storeFile(
 	// Distinct content under the same name no longer collides, and re-uploading
 	// identical content resolves to the same path — so it can no-op to the
 	// existing row instead of failing (a path match means the bytes are equal).
-	const hash = createHash("sha256").update(Buffer.from(opts.data)).digest("hex").slice(0, 12);
+	const shortHash = (data: Buffer | string) =>
+		createHash("sha256").update(data).digest("hex").slice(0, 12);
+	const hash = shortHash(Buffer.from(opts.data));
 	const dotIdx = safeName.lastIndexOf(".");
 	const stem = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
 	const ext = dotIdx > 0 ? safeName.slice(dotIdx) : "";
-	const filePath = `/home/user/uploads/${stem}.${hash}${ext}`;
+	const uploadPath = (tag: string) => `/home/user/uploads/${stem}.${tag}${ext}`;
 
-	const existing = findFileIdByPathActive(db, filePath);
-	if (existing) return existing.id;
+	// #865: an upload belongs to one user. When another user holds the plain
+	// path, add a hash of this user's id, kept apart from the content hash. Reuse
+	// a row only for its own owner, whichever path it is at.
+	let filePath = uploadPath(`${hash}-${randomUUID()}`);
+	for (const tag of [hash, `${hash}-${shortHash(opts.createdBy)}`]) {
+		const existing = findFileIdByPathActive(db, uploadPath(tag));
+		if (existing?.created_by === opts.createdBy) return existing.id;
+		if (!existing) {
+			filePath = uploadPath(tag);
+			break;
+		}
+	}
 
 	const fileId = randomUUID();
 	const binary = !isTextMime(opts.mimeType);
@@ -177,6 +189,10 @@ export async function storeFile(
 	return fileId;
 }
 
+/**
+ * The web API has no per-user sign-in: every request acts as this host's
+ * operator, who may read any user's files and unowned ones (#865).
+ */
 export function createFilesRoutes(db: Database, operatorUserId = "default_web_user") {
 	const app = new Hono()
 

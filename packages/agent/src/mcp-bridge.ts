@@ -4,7 +4,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { getMcpDisabledTools, updateRow } from "@bound/core";
+import { findThreadOwnerId, getMcpDisabledTools, updateRow } from "@bound/core";
 import type { CommandContext, CommandDefinition, CommandResult } from "@bound/sandbox";
 import { loopContextStorage } from "@bound/sandbox";
 import { createLogger, formatError, mcpApprovalUnavailable } from "@bound/shared";
@@ -208,6 +208,7 @@ function buildToolResultContentBlocks(
 	},
 	db: Database,
 	siteId: string,
+	threadId: string | undefined,
 ): Array<Record<string, unknown>> {
 	const blocks: Array<Record<string, unknown>> = [];
 	const textChunks: string[] = [];
@@ -233,8 +234,9 @@ function buildToolResultContentBlocks(
 	}
 
 	if (parts.documents) {
+		const createdBy = findThreadOwnerId(db, threadId);
 		for (const doc of parts.documents) {
-			const fileId = persistBinaryResource(db, siteId, doc.data, doc.uri);
+			const fileId = persistBinaryResource(db, siteId, doc.data, createdBy, doc.uri);
 			blocks.push({
 				type: "document",
 				source: { type: "file_ref", file_id: fileId, media_type: doc.media_type },
@@ -723,6 +725,7 @@ export async function generateMCPCommands(
 							},
 							ctx.db,
 							ctx.siteId,
+							ctx.threadId,
 						);
 						stdout = JSON.stringify(blocks);
 					}
@@ -966,6 +969,7 @@ function createPromptCommand(clients: Map<string, MCPClient>): CommandDefinition
 						},
 						ctx.db,
 						ctx.siteId,
+						ctx.threadId,
 					);
 					return { stdout: JSON.stringify(blocks), stderr: "", exitCode: 0 };
 				}

@@ -1363,6 +1363,10 @@ describe("MCP Bridge — binary resources and resource_link passthrough", () => 
 		expect(serverCmd).toBeDefined();
 
 		const { ctx, db } = makeRealDbCtx();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at) VALUES ('t-alice', 'alice', 'web', 'h', 'n', 'n', 'n')",
+		);
+		ctx.threadId = "t-alice";
 		// biome-ignore lint/style/noNonNullAssertion: test assertion after expect(defined)
 		const result = await serverCmd!.handler({ subcommand: "fetch_pdf" }, ctx);
 		expect(result.exitCode).toBe(0);
@@ -1383,11 +1387,42 @@ describe("MCP Bridge — binary resources and resource_link passthrough", () => 
 		// File row should be present with the original base64 content.
 		const fileId = blocks[1].source.file_id;
 		const row = db
-			.query("SELECT content, is_binary, host_origin FROM files WHERE id = ?")
-			.get(fileId) as { content: string; is_binary: number; host_origin: string };
+			.query("SELECT content, is_binary, host_origin, created_by FROM files WHERE id = ?")
+			.get(fileId) as {
+			content: string;
+			is_binary: number;
+			host_origin: string;
+			created_by: string | null;
+		};
+		expect(row.created_by).toBe("alice");
 		expect(row.content).toBe(pdfBase64);
 		expect(row.is_binary).toBe(1);
 		expect(row.host_origin).toBe("test-site");
+	});
+
+	it("a document from an MCP prompt belongs to the calling thread's user (#865)", async () => {
+		const data = Buffer.from("%PDF-").toString("base64");
+		const client = buildClient("doc-server", {
+			listPrompts: async () => [{ name: "brief" }],
+			invokePrompt: async () => ({
+				messages: [{ role: "user", content: "Read this" }],
+				documents: [{ media_type: "application/pdf", data, uri: "doc://brief" }],
+			}),
+		} as unknown as Partial<MCPClient>);
+		const { commands } = await generateMCPCommands(new Map([["doc-server", client]]));
+		const { ctx, db } = makeRealDbCtx();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at) VALUES ('t-alice', 'alice', 'web', 'h', 'n', 'n', 'n')",
+		);
+		ctx.threadId = "t-alice";
+		const result = await commands
+			.find((c) => c.name === "prompt")
+			?.handler({ name: "doc-server/brief" }, ctx);
+		expect(result?.stderr).toBe("");
+		const blocks = JSON.parse(result?.stdout ?? "[]");
+		expect(
+			db.query("SELECT content, created_by FROM files WHERE id = ?").get(blocks[1].source.file_id),
+		).toEqual({ content: data, created_by: "alice" });
 	});
 
 	it("MCP tool returning a resource_link emits a text annotation naming its /mcp path", async () => {

@@ -11,7 +11,7 @@
  * never replays into context.
  */
 import { randomUUID } from "node:crypto";
-import { insertRow } from "@bound/core";
+import { findThreadOwnerId, insertRow } from "@bound/core";
 import {
 	type InlineMediaItem,
 	inlineMediaKind,
@@ -163,6 +163,7 @@ export function createShowTool(ctx: ToolContext): RegisteredTool {
 				});
 			}
 
+			const createdBy = findThreadOwnerId(ctx.db, threadId);
 			const staged: InlineMediaItem[] = [];
 			for (const entry of prepared) {
 				if (!entry.bytes) {
@@ -183,7 +184,7 @@ export function createShowTool(ctx: ToolContext): RegisteredTool {
 						created_at: now,
 						modified_at: now,
 						deleted: 0,
-						created_by: null,
+						created_by: createdBy,
 						host_origin: ctx.siteId,
 					},
 					ctx.siteId,

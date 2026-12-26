@@ -41,6 +41,7 @@ import {
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
+import { hostOperatorUserId } from "./task-ownership";
 import { isTaskWakeupLLMMessage } from "./task-wakeup";
 import { compactStoredMessagesInPlace, computeRecentWindow } from "./warm-compaction";
 import { buildWarmReductionReport, substituteWarmDelta } from "./warm-reduction";
@@ -452,6 +453,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 				const rawDelta = convertDeltaMessages(deltaRows, {
 					db: this.ctx.db,
 					nowMs: warmAssemblyNowMs,
+					taskId: this.config.taskId,
+					operatorUserId: hostOperatorUserId(this.ctx.config),
 					state: annotationState,
 				});
 				const { messages: deltaMessages, substituted: deltaSubstituted } = substituteWarmDelta({
@@ -709,6 +712,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 					db: this.ctx.db,
 					threadId: this.config.threadId,
 					taskId: this.config.taskId,
+					operatorUserId: hostOperatorUserId(this.ctx.config),
 					taskType: this.config.taskType,
 					userId: this.config.userId,
 					currentModel: resolvedModelForDebug,

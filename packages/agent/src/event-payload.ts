@@ -4,6 +4,7 @@ import {
 	acknowledgeDurableWork,
 	claimDurableWorkByIds,
 	findFileIdContentDeletedByPath,
+	findThreadOwnerId,
 	insertRow,
 	listPendingIntakeDurableWorkForRef,
 	updateRow,
@@ -80,28 +81,51 @@ export interface EventWakeupOptions {
 }
 
 /** VFS path holding the full body of an event truncated to fit a wakeup. */
-function wakeupPayloadPath(durableId: string): string {
-	return `/home/user/.wakeup-payloads/${durableId}.txt`;
+function wakeupPayloadPath(name: string): string {
+	return `/home/user/.wakeup-payloads/${name}.txt`;
 }
 
 /**
  * Persist an oversized event's raw payload to the synced `files` table so the
- * truncated wakeup can point at it. A re-fold of the same row (boot recovery
- * reset it to pending) reuses the stored copy.
+ * truncated wakeup can point at it, and return its path. A re-fold of the same
+ * row (boot recovery reset it to pending) reuses the stored copy, claiming it
+ * when it has no owner. A row another user owns is left alone (#865) and the
+ * payload goes to a fresh path instead.
  */
-function persistWakeupPayload(db: Database, siteId: string, path: string, payload: string): void {
+function persistWakeupPayload(
+	db: Database,
+	siteId: string,
+	durableId: string,
+	payload: string,
+	createdBy: string | null,
+): string {
+	let path = wakeupPayloadPath(durableId);
 	const existing = findFileIdContentDeletedByPath(db, path);
 	const now = new Date().toISOString();
-	if (existing) {
-		if (existing.deleted === 0 && existing.content === payload) return;
+	if (existing && existing.created_by !== null && existing.created_by !== createdBy) {
+		path = wakeupPayloadPath(`${durableId}-${randomUUID()}`);
+	} else if (existing) {
+		if (
+			existing.deleted === 0 &&
+			existing.content === payload &&
+			existing.created_by === createdBy
+		) {
+			return path;
+		}
 		updateRow(
 			db,
 			"files",
 			existing.id,
-			{ content: payload, size_bytes: payload.length, deleted: 0, modified_at: now },
+			{
+				content: payload,
+				size_bytes: payload.length,
+				deleted: 0,
+				modified_at: now,
+				created_by: createdBy,
+			},
 			siteId,
 		);
-		return;
+		return path;
 	}
 	insertRow(
 		db,
@@ -115,11 +139,12 @@ function persistWakeupPayload(db: Database, siteId: string, path: string, payloa
 			created_at: now,
 			modified_at: now,
 			deleted: 0,
-			created_by: null,
+			created_by: createdBy,
 			host_origin: siteId,
 		},
 		siteId,
 	);
+	return path;
 }
 
 function eventAttrs(entry: IntakeEntry, index: number): string {
@@ -248,6 +273,7 @@ function extractConnectorImages(
 	siteId: string,
 	rawPayload: string,
 	images: ContentBlock[],
+	createdBy: string | null,
 ): string {
 	let parsed: unknown;
 	try {
@@ -267,7 +293,7 @@ function extractConnectorImages(
 			if (source.type === "file_ref" && typeof source.file_id === "string") {
 				fileId = source.file_id;
 			} else if (source.type === "base64" && typeof source.data === "string" && source.data) {
-				fileId = persistBinaryResource(db, siteId, source.data);
+				fileId = persistBinaryResource(db, siteId, source.data, createdBy);
 			}
 			if (fileId) {
 				changed = true;
@@ -404,6 +430,7 @@ export function buildEventWakeupContent(
 	// directly, and escaping it would resurrect the double-escape noise #177
 	// removed. The body is a function of the row, so the wakeup stays stable.
 	const images: ContentBlock[] = [];
+	const createdBy = findThreadOwnerId(db, threadId);
 	const eventNodes = folded
 		.map((entry, i) => {
 			const attrs = eventAttrs(entry, i + 1);
@@ -411,12 +438,17 @@ export function buildEventWakeupContent(
 				entry.kind === "advisory_event"
 					? renderAdvisoryEventBody(entry.payload)
 					: entry.kind === "connector_intake"
-						? extractConnectorImages(db, targetSiteId, entry.payload, images)
+						? extractConnectorImages(db, targetSiteId, entry.payload, images, createdBy)
 						: inlineWebhookEnvelopeBody(entry.payload);
 			const bodyTokens = countTokens(body);
 			if (bodyTokens > budget) {
-				const path = wakeupPayloadPath(entry.durableId);
-				persistWakeupPayload(db, targetSiteId, path, entry.payload);
+				const path = persistWakeupPayload(
+					db,
+					targetSiteId,
+					entry.durableId,
+					entry.payload,
+					createdBy,
+				);
 				const preview = previewWithinTokens(body, Math.floor(budget / 2));
 				body = `[Event body truncated: ${bodyTokens} tokens exceeded the ${budget}-token wakeup budget. Full payload: query "SELECT length(content) AS chars, json_quote(substr(content, 1, 4000)) AS body_json FROM files WHERE path = '${path}' AND deleted = 0" (page with substr offsets)]\n${preview}`;
 			}
