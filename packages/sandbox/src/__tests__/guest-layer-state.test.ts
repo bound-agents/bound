@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import {
 	closeSync,
 	existsSync,
@@ -39,6 +39,7 @@ function store(): GuestLayerStore {
 	return new GuestLayerStore(d);
 }
 afterEach(() => {
+	setSystemTime();
 	for (const d of dirs.splice(0)) cleanupTmpDirSync(d);
 });
 
@@ -265,8 +266,12 @@ describe("guest layer host state", () => {
 		const used = Object.fromEntries(
 			Array.from({ length: 127 }, (_, i) => [`me${"+".repeat(i)}`, max]),
 		);
+		const now = Date.now();
+		setSystemTime(now);
 		const after = publish({ other: 5 }, used);
 		expect(after?.other).toBe(5);
+		// With every kept key used up, only the clock tells two of its publishes apart.
+		setSystemTime(now + 1);
 		const next = publish(after ?? {}, used);
 		expect(next?.other).toBe(5);
 		expect(next).not.toEqual(after);
