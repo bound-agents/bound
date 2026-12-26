@@ -63,6 +63,26 @@ test("startup interrupts active passes, preserves terminal reasons, and removes 
 	expect(listSyncRecoveryTransferLines(db).get("done")).toContain("complete");
 });
 
+test("startup turns only waiting and transferring into interrupted", () => {
+	using db = fixture();
+	const statuses = Object.keys(transferLabels) as (keyof typeof transferLabels)[];
+	for (const status of statuses) recordSyncRecoveryTransfer(db, status, gap, status);
+	reconcileSyncRecoveryLocalState(db, new Set(statuses));
+	const saved = db
+		.query<{ peer_site_id: string; status: string }, []>(
+			"SELECT peer_site_id, status FROM sync_recovery_transfer",
+		)
+		.all();
+	expect(Object.fromEntries(saved.map((row) => [row.peer_site_id, row.status]))).toEqual(
+		Object.fromEntries(
+			statuses.map((status) => [
+				status,
+				status === "waiting" || status === "transferring" ? "interrupted" : status,
+			]),
+		),
+	);
+});
+
 test("obligations live on the hub, not alongside the spoke's transfer observations", () => {
 	using hub = fixture();
 	using spoke = fixture();

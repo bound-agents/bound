@@ -667,7 +667,7 @@ export class WsSyncClient {
 				});
 			}
 		}
-		if (status !== "transferring" && status !== "waiting" && status !== "complete") {
+		if (!(["transferring", "waiting", "complete", "accepted"] as string[]).includes(status)) {
 			logger?.warn("[sync] Recovery page transfer stopped", { peerSiteId: hubSiteId, status });
 		}
 	}

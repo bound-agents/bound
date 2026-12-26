@@ -70,6 +70,15 @@ async function fixture({
 	readRecoveryPage?: typeof readRecoveryPageOffThread;
 	allowOutbound?: () => boolean;
 } = {}) {
+	const warnings: unknown[] = [];
+	const logger = {
+		debug() {},
+		info() {},
+		warn: (message: string, context?: { status?: string }) => {
+			if (message === "[sync] Recovery page transfer stopped") warnings.push(context?.status);
+		},
+		error() {},
+	};
 	const [hubKeys, spokeKeys] = await Promise.all([
 		suite.signature.generateKeypair(),
 		suite.signature.generateKeypair(),
@@ -210,6 +219,8 @@ async function fixture({
 		},
 		initialAck: initialAck.promise,
 		requests,
+		/** Statuses the spoke warned about as stopped transfers. */
+		warnings,
 		async connect(db: Database, barrier: WsMessageType) {
 			const spokeTransport = new WsTransport({
 				db,
@@ -228,6 +239,7 @@ async function fixture({
 			const client = new WsSyncClient({
 				db,
 				wsTransport: spokeTransport,
+				logger,
 				recoveryPages: pages,
 				verifyRecovery: proof ? verifyRecoveryState : undefined,
 				hubUrl: server.url.toString(),
@@ -802,6 +814,25 @@ test("automatic proof accepts a page-complete gap with offline spoke writes", as
 	expect(getPeerCursor(db, "hub")?.last_confirmed).toBe(outbound);
 	expect(users(db)).toEqual(users(f.hubDb));
 	expect(c.seen).toContain(WsMessageType.RECOVERY_PROOF);
+	expect(f.warnings).toEqual([]);
+}, 75_000);
+
+test("a digest mismatch is saved and leaves the gap unacknowledged", async () => {
+	await using f = await fixture({ pages: true, proof: true });
+	const gap = makeGap(f, "proof-hub-offline");
+	using db = f.openSpoke();
+	// Fixture-only divergence: a spoke row with no outbox entry never reaches the hub.
+	db.run(
+		"INSERT INTO users (id, display_name, first_seen_at, modified_at) VALUES ('spoke-only', 'spoke-only', '2026-01-01', '2026-01-01')",
+	);
+	const c = await f.connect(db, gapNotice);
+	expect(await c.finished()).toBe("proof-digest-mismatch");
+	expect(
+		db.query("SELECT status FROM sync_recovery_transfer WHERE peer_site_id = 'hub'").get(),
+	).toEqual({ status: "proof-digest-mismatch" });
+	expect(getRecoveryObligation(f.hubDb, "spoke")).toEqual(gap);
+	expect(getPeerCursor(f.hubDb, "spoke")?.last_confirmed).toBe(checkpoint);
+	expect(f.warnings).toEqual(["proof-digest-mismatch"]);
 }, 75_000);
 
 for (const interruption of ["disconnect", "hub-restart", "spoke-restart"] as const) {
