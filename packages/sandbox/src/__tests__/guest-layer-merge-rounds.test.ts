@@ -23,6 +23,8 @@ import { GuestLayerStore } from "../unkernel/guest-layer/store";
 // Repeated capture, merge and apply across hosts (#904). The guests are an
 // in-memory model of overlayfs over one image; planPublish, planApply and the
 // manifest code are the real ones. One host can run v0.0.347's merge and apply.
+// The model omits symlinks, excluded paths, interrupted applies, row deletion
+// and image differences, so these tests say nothing about them.
 
 const roots: string[] = [];
 afterEach(() => {

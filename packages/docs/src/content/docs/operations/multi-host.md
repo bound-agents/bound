@@ -127,7 +127,7 @@ connection before proceeding to the next host.
 ## Remove or rotate a peer's credentials
 
 To revoke a spoke's sync access, remove its entry from the hub's `keyring` and apply the
-configuration on the hub. The spoke cannot rejoin until its entry is restored. This does not
+configuration on the hub. The spoke cannot rejoin until you restore its entry. This does not
 remove data already synced to the spoke. Deleting the keyring file revokes every peer if no
 other keyring configuration remains.
 

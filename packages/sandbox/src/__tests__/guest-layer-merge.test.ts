@@ -24,6 +24,7 @@ import {
 	planApply,
 	serializeManifest,
 } from "../unkernel/guest-layer/manifest";
+import { emptyGuestLayerState, planPublish } from "../unkernel/guest-layer/state";
 import { GuestLayerStore } from "../unkernel/guest-layer/store";
 import { restoreLayerTree } from "../unkernel/guest-layer/tree";
 
@@ -85,6 +86,35 @@ function scenario(depth: number, opaque: boolean, hash?: string) {
 	const added = manifest([...base.entries, file(`${parent}/n`, hash)]);
 	return { base, deleted, added, dirs, parent };
 }
+
+describe("a deleted shared layer with whiteouts beneath an opaque directory (#904)", () => {
+	const bare = [dir("o"), dir("o/d"), file("o/d/n")];
+	const hidden = [...bare, wh("o/img"), wh("o/d/img")];
+
+	for (const record of ["base", "published"] as const)
+		for (const [name, recorded, captured] of [
+			["only the record has them", hidden, bare],
+			["only the capture has them", bare, hidden],
+		] as const)
+			it(`publishes only a real change (${record}; ${name})`, () => {
+				const store = new GuestLayerStore(tmp());
+				const held = normalizeManifest(manifest([...recorded]));
+				const state = {
+					...emptyGuestLayerState("alpine"),
+					[record]: store.putBytes(serializeManifest(held)),
+					baseGeneration: 4,
+				};
+				const plan = (entries: LayerEntry[]) =>
+					planPublish({ store, state, local: normalizeManifest(manifest(entries)), row: null });
+
+				expect(plan([...captured])).toMatchObject({ manifestHash: null, generation: 4 });
+
+				const changed = plan([...captured, file("o/d/new")]);
+				expect(changed.manifestHash).not.toBeNull();
+				expect(changed.generation).toBe(5);
+				expect(changed.manifest?.entries.map((e) => e.path)).toContain("o/d/new");
+			});
+});
 
 describe("directory deletion versus a concurrent addition (#904)", () => {
 	for (const opaque of [true, false])
