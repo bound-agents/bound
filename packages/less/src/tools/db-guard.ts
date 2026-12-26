@@ -165,6 +165,7 @@ const RAW_SQLITE_CLI_RE =
 	/(?:^|[\s;|&()`=\\/])(?:sqlite3?|litecli|sqlite-utils)(?:\.exe)?(?=$|[\s;|&()`])/i;
 const RAW_DB_FILE_RE = /(?:bound\.db|\.(?:db|sqlite3?))(?:-wal|-shm|-journal)?(?![\w.-])/i;
 const RECOVERY_RESET_COMMAND_RE = /(?:^|[\s;|&()<>=])sync-recovery-reset(?=$|[\s;|&()<>=])/i;
+const GUEST_LAYER_REMOVE_COMMAND_RE = /(?:^|[\s;|&()<>=])guest-layer\s+remove(?=$|[\s;|&()<>=])/i;
 
 /**
  * Quotes and escapes removed, so `bound."db"` and `b\ound.db` still match.
@@ -237,6 +238,45 @@ function isSearchInvocation(name: string, args: readonly SyntaxNode[]): boolean 
 	if (base !== "git") return false;
 	const sub = args.find((a) => !unquote(a.text).startsWith("-"));
 	return sub ? GIT_SEARCH_SUBCOMMANDS.has(unquote(sub.text)) : false;
+}
+
+// A workflow nudge, not an authorization boundary. Inspect each invocation so
+// search patterns, commit messages and plain output do not look like execution.
+function invokesGuestLayerRemove(command: string, stripBackslashes: boolean): boolean {
+	const matches = (text: string) =>
+		/(?:^|[\s/\\])boundctl(?:\.exe)?\s+/i.test(text) && GUEST_LAYER_REMOVE_COMMAND_RE.test(text);
+	if (!matches(unquote(command, stripBackslashes))) return false;
+	try {
+		bashParser ??= createTreeSitterParser("bash");
+		const root = bashParser.parse(command).rootNode;
+		if (!root.hasError) {
+			const pending = [root];
+			while (pending.length > 0) {
+				const node = pending.pop()!;
+				if (node.type === "command") {
+					const name = node.childForFieldName("name");
+					const args = node.namedChildren.filter(
+						(child) => child.id !== name?.id && ARGUMENT_NODE_TYPES.has(child.type),
+					);
+					const base = lastSegment(unquote(name?.text ?? "", stripBackslashes)).toLowerCase();
+					const sub = args.find((arg) => !unquote(arg.text).startsWith("-"));
+					const textOnly =
+						name &&
+						(isSearchInvocation(name.text, args) ||
+							base === "echo" ||
+							base === "printf" ||
+							(base === "git" && unquote(sub?.text ?? "") === "commit"));
+					if (!textOnly && matches(unquote(node.text, stripBackslashes))) return true;
+				}
+				// Still inspect substitutions inside exempt commands.
+				pending.push(...node.namedChildren);
+			}
+			return false;
+		}
+	} catch {
+		// Retain a conservative lexical nudge for unsupported shell syntax.
+	}
+	return command.split(/[;|&\n]+/).some((part) => matches(unquote(part, stripBackslashes)));
 }
 
 /**
@@ -323,6 +363,13 @@ export function checkDbCommand(
 			guard: "db-guard",
 			action: "blocked",
 			summary: `${toolName} refused the sync recovery reset: run from an operator shell.`,
+		});
+	}
+	if (invokesGuestLayerRemove(command, bash)) {
+		return formatToolGuard({
+			guard: "db-guard",
+			action: "blocked",
+			summary: `${toolName} refused guest-layer removal: run from an operator shell.`,
 		});
 	}
 	if (!RAW_SQLITE_CLI_RE.test(normalized) && !RAW_DB_FILE_RE.test(normalized)) return null;

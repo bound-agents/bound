@@ -32,6 +32,7 @@ import {
 } from "./commands/credential.js";
 import { runDrain } from "./commands/drain.js";
 import { runEffortClear, runEffortSet, runEffortShow } from "./commands/effort.js";
+import { runGuestLayerList, runGuestLayerRemove } from "./commands/guest-layer.js";
 import { runKeygen, runPubkey } from "./commands/keygen.js";
 import { mcpAdd, mcpList, mcpRemove, mcpSetEnabled, mcpUpdate } from "./commands/mcp.js";
 import {
@@ -97,6 +98,8 @@ COMMANDS:
   config reload <target>     Hot-reload configuration
   sync-status                Show sync status for all peers
   sync-recovery-reset        Clear one peer's recovery verification timeout
+  guest-layer list           List shared guest layers
+  guest-layer remove <distro|key> --yes  Remove a shared guest layer on this host
   consistency-check          Compare local DB against hub via sync protocol
   sync-reconnect             Cycle this spoke's hub connection without a restart
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
@@ -337,6 +340,7 @@ const FAMILY_USAGE = {
 	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
 	rollout: "Usage: boundctl rollout {status|set <version>|clear|resume}",
 	workspool: "Usage: boundctl workspool {list|redrive|purge} [--data-dir DIR]",
+	"guest-layer": "Usage: boundctl guest-layer {list|remove <distro|key> --yes} [--config-dir DIR]",
 } as const;
 
 /**
@@ -568,6 +572,49 @@ const syncRecoveryResetCommand = buildCommand({
 				runSyncRecoveryReset(flags, peer, (line) => this.io.log(line)),
 			),
 		);
+	},
+});
+
+const guestLayerRoutes = buildRouteMap({
+	docs: {
+		brief: "List or remove shared guest layers",
+		hideRoute: HIDE_UNKNOWN,
+	},
+	defaultCommand: UNKNOWN_ROUTE,
+	routes: {
+		list: buildCommand({
+			docs: { brief: "List shared guest layers as JSON lines" },
+			parameters: { flags: { configDir: configDirFlag } },
+			async func(this: CliContext, flags: ConfigDirFlags) {
+				exitWith(
+					this,
+					await guarded(this.io, "guest-layer list", () =>
+						runGuestLayerList(flags, (line) => this.io.log(line)),
+					),
+				);
+			},
+		}),
+		remove: buildCommand({
+			docs: { brief: "Remove a shared guest layer on this host; check list again later" },
+			parameters: {
+				flags: {
+					configDir: configDirFlag,
+					yes: booleanFlag("Confirm removal of the shared layer"),
+				},
+				positional: optionalPositional("distro", "Decoded remove field from guest-layer list"),
+			},
+			async func(this: CliContext, flags: ConfigDirFlags & { yes: boolean }, distro?: string) {
+				exitWith(
+					this,
+					await guarded(this.io, "guest-layer remove", () =>
+						runGuestLayerRemove(flags, distro, (line) => this.io.log(line)),
+					),
+				);
+			},
+		}),
+		[UNKNOWN_ROUTE]: unknownSubcommand({ configDir: configDirFlag }, (io) => {
+			io.error(FAMILY_USAGE["guest-layer"]);
+		}),
 	},
 });
 
@@ -1763,6 +1810,7 @@ const app = buildApplication<CliContext>(
 			config: configRoutes,
 			"sync-status": syncStatusCommand,
 			"sync-recovery-reset": syncRecoveryResetCommand,
+			"guest-layer": guestLayerRoutes,
 			"consistency-check": consistencyCheckCommand,
 			"sync-reconnect": syncReconnectCommand,
 			"catalog-refresh": catalogRefreshCommand,

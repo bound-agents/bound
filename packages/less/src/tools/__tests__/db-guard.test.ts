@@ -84,6 +84,42 @@ describe("checkDbCommand (#207, fail-closed #580)", () => {
 		},
 	);
 
+	it.each([
+		["bash", "boundctl guest-layer remove alpine --yes"],
+		["bash", "boundctl 'guest-layer' 'remove' sandbox.guest_layer.odd-suffix --yes"],
+		["powershell", "boundctl.exe guest-layer remove alpine --yes"],
+		["cmd", "boundctl.exe guest-layer remove alpine --yes"],
+	] as const)(
+		"refuses guest-layer removal from %s without an explicit DB path",
+		(dialect, command) => {
+			expect(checkDbCommand(command, { dialect })).toContain("run from an operator shell");
+			expect(checkDbCommand("boundctl guest-layer list", { dialect })).toBeNull();
+		},
+	);
+
+	it.each([
+		'grep -rn "guest-layer remove" docs',
+		'rg "boundctl guest-layer remove" docs',
+		'git commit -m "add guest-layer remove"',
+		'git commit -m "add boundctl guest-layer remove"',
+		"echo guest-layer remove",
+		"echo boundctl guest-layer remove",
+		"boundctl --help; echo guest-layer remove",
+	])("allows guest-layer mention: %s", (command) => {
+		expect(checkDbCommand(command)).toBeNull();
+	});
+
+	it.each([
+		"/usr/local/bin/boundctl guest-layer remove alpine --yes",
+		'"/opt/tools/boundctl" "guest-layer" "remove" alpine --yes',
+		"printf alpine | xargs boundctl guest-layer remove --yes",
+		'sh -c "boundctl guest-layer remove alpine --yes"',
+		"grep text docs; boundctl guest-layer remove alpine --yes",
+		'git commit -m "safe" && boundctl guest-layer remove alpine --yes',
+	])("blocks guest-layer invocation: %s", (command) => {
+		expect(checkDbCommand(command)).toContain("run from an operator shell");
+	});
+
 	it("blocks commands that target bound.db even without the CLI", () => {
 		expect(checkDbCommand("cp ~/bound/bound.db /tmp/backup.db")).toContain("[guard:db-guard]");
 		expect(checkDbCommand("rm bound.db-wal")).toContain("[guard:db-guard]");

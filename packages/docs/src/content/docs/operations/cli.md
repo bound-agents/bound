@@ -560,6 +560,39 @@ boundctl workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--forc
 
 The sandbox command `workspool status` reports counts and ages only. It cannot show payloads, retry work, or delete rows.
 
+### `boundctl guest-layer`
+
+List shared guest layers or remove one distro's shared layer from an operator shell on an initialized host:
+
+```text
+boundctl guest-layer list [--config-dir DIR]
+boundctl guest-layer remove DISTRO --yes [--config-dir DIR]
+```
+
+`list` prints one JSON object per live layer, ordered by distro, with its publishing host,
+architecture, image, generation, manifest digest, file and byte counts, and last update.
+Malformed values have `status: "invalid"`; odd names have `name_status: "invalid"`.
+Use the decoded `remove` field as `DISTRO`: it contains the distro or exact listed key.
+A null `remove` has a `removal_error` explanation. Raw stored values are never printed.
+An empty list prints `No shared guest layers.`
+
+Removal takes effect on this host. Other hosts receive it at a consistency check
+(`sync.ws.backfill_interval`, default 300 s), on reconnect, or at daemon start.
+The spoke's interval is the one that counts, not the hub's. Setting it to `0`
+disables only the periodic check.
+A host with changed files, or one publishing or applying now, can publish the layer again.
+Run `list` again later. Installed files stay, except that an interrupted apply restores or
+deletes the paths it covered.
+
+`--yes` is required; the command never prompts. Removal of an absent layer exits 0.
+Missing confirmation, invalid arguments, and database errors exit 1.
+
+These commands open the host's existing database and work with the daemon stopped.
+`--config-dir DIR` selects the config directory; data must be in its sibling `data/` directory.
+There is no `bms_bash` command or agent tool for this. The `boundless_shell` guard
+steers agents away from `boundctl guest-layer remove`, but is not a security boundary:
+an agent with host shell access can bypass it. Run removal from an operator shell.
+
 ### `boundctl restore`
 
 Preview a point-in-time restore:

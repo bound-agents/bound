@@ -325,9 +325,10 @@ copy until a later apply completes. If the layer is removed from the cluster whi
 pending, this host publishes nothing for those paths; the next command puts back this host's
 last applied copy of them and drops the pending apply.
 
-There is no supported way to remove the shared layer from the cluster yet. A host that holds the
-layer unchanged never publishes it again on its own, and no host deletes applied files from its
-guest root because of the layer.
+Use [`boundctl guest-layer`](/bound/operations/cli/#boundctl-guest-layer) from an operator shell
+to list or remove a shared layer. A host that holds the layer unchanged never publishes it again
+on its own. No host deletes applied files from its guest root because of removal, except that
+an interrupted apply restores or deletes the paths it covered.
 
 A failed apply is retried after 30 seconds, and the wait doubles after each further failure up
 to 30 minutes. While one is pending, each `bms_bash` command prints on stderr how many paths it
