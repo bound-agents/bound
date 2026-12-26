@@ -194,7 +194,8 @@ function readLocalEnds(path: string, flags: Partial<typeof constants>): string {
  * `startedAfter`, which refuses anything saved before the call. What remains is
  * a file that another thread's older daemon saved between that row and this
  * result, under the same id and with the same length. File rows name no thread,
- * so the two cannot be told apart; current daemons never write the flat path.
+ * so the two cannot be told apart. Daemons through v0.0.346 still write the flat
+ * path.
  */
 async function readDaemonOffload(
 	source: Extract<OffloadSource, { kind: "daemon" }>,

@@ -268,6 +268,8 @@ export class AcpSession {
 	private lastMessageAt = "";
 	/** The last recovery could not read the history; the next status change retries. */
 	private recoveryFailed = false;
+	/** Only the newest recovery may clear `recoveryFailed`: reads can overlap. */
+	private recoveryAttempt = 0;
 
 	constructor(deps: AcpSessionDeps) {
 		this.deps = deps;
@@ -490,6 +492,7 @@ export class AcpSession {
 		if (this.shellCards.size === 0 && this.backgroundCards.size === 0) return;
 		// Taken before the read: a card opened during it has a row the read may lack.
 		const background = [...this.backgroundCards];
+		const attempt = ++this.recoveryAttempt;
 		try {
 			const recent = await this.listNewest(HISTORY_WINDOW_MESSAGES);
 			this.recoverForegroundCards(recent);
@@ -500,7 +503,8 @@ export class AcpSession {
 					if (this.backgroundCards.delete(rowId)) this.failLostCard(card);
 				}
 			}
-			this.recoveryFailed = false;
+			// An older read that succeeds says nothing about a newer one that failed.
+			if (attempt === this.recoveryAttempt) this.recoveryFailed = false;
 		} catch (error) {
 			this.recoveryFailed = true;
 			this.deps.logger.error("acp_shell_card_recovery_failed", {
@@ -834,8 +838,9 @@ export class AcpSession {
 		if (card) {
 			this.shellCards.delete(toolUseId);
 			if (row?.id && rowMetadata(row).background) {
-				// The placeholder of a background call: the command is still running.
-				if (card.status === "pending") {
+				// Still running. The editor needs telling if the card is pending, or if
+				// an idle status ended it before this row arrived.
+				if (card.status !== "in_progress") {
 					void this.send({
 						sessionUpdate: "tool_call_update",
 						toolCallId: card.acpId,

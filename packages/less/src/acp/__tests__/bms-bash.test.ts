@@ -29,8 +29,8 @@ function setup(opts?: {
 	offloadReadTimeoutMs?: number;
 	/** Awaited by every `session/update`, as a stalled editor would hold it. */
 	write?: () => Promise<void>;
-	/** Runs after a history read took its rows and before it returns them. */
-	onList?: () => void;
+	/** Runs after a history read took its rows; the read returns once it does. */
+	onList?: () => void | Promise<void>;
 }) {
 	const reads: string[] = [];
 	const updates: Update[] = [];
@@ -65,7 +65,7 @@ function setup(opts?: {
 			},
 			listMessages: async (_threadId: string, options?: { limit?: number }) => {
 				const rows = history.slice(-(options?.limit ?? history.length));
-				opts?.onList?.();
+				await opts?.onList?.();
 				return rows;
 			},
 		},
@@ -824,6 +824,42 @@ describe("ACP bms_bash card: background calls", () => {
 		await flush();
 		expect(cards(updates)).toHaveLength(2);
 		expect(ended(updates)).toEqual([]);
+	});
+
+	it("tells the editor a card ended before its placeholder is still running", async () => {
+		const { session, updates } = setup();
+		await session.handleStreamChunk({ type: "tool_use_start", id: "c1", name: "bms_bash" });
+		await session.handleStreamChunk({ type: "tool_use_end", id: "c1" });
+		session.handleThreadStatus(false);
+		session.handleToolResultMessage("c1", placeholder().content, 0, placeholder());
+		await flush();
+		expect(last(updates)).toMatchObject({
+			toolCallId: cards(updates)[0]?.toolCallId,
+			status: "in_progress",
+		});
+	});
+
+	it("retries when a newer history read failed while an older one succeeded", async () => {
+		let next: (() => Promise<void>) | undefined;
+		const { session, updates, history } = await launch({ onList: () => next?.() });
+		history.push(placeholder());
+		let release = () => {};
+		next = () =>
+			new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		const older = session.handleBackgroundCount();
+		next = async () => {
+			throw new Error("daemon busy");
+		};
+		await session.handleBackgroundCount();
+		release();
+		await older;
+		next = undefined;
+		history.splice(0, history.length, delivered());
+		session.handleThreadStatus(true);
+		await flush();
+		expect(last(updates)).toMatchObject({ status: "completed" });
 	});
 
 	it("retries a failed history read when the thread's status next changes", async () => {
