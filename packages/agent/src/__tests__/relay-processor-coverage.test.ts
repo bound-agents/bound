@@ -1029,6 +1029,33 @@ describe("RelayProcessor - runLocalThreadLoop", () => {
 		expect(result).toBeUndefined();
 	});
 
+	it("captures the run start so a no-history frame can be rebuilt (#884)", async () => {
+		const claimedAt = "2026-01-01T00:00:00.000Z";
+		const seen: Array<string | undefined> = [];
+		const processor = makeProcessorWithFactory({
+			appCtx: { siteId: SITE, config: { modelBackends: { backends: [] } } },
+			factory: (config) => {
+				seen.push((config as { runStartedAt?: string }).runStartedAt);
+				return { run: async () => ({ yielded: false, messagesCreated: 0 }) };
+			},
+		});
+		for (const [threadId, claimed] of [
+			["thread-claimed", claimedAt],
+			["thread-unclaimed", null],
+		] as const) {
+			insertThread(db, threadId);
+			db.run(
+				"INSERT INTO tasks (id, type, status, trigger_spec, thread_id, claimed_at, created_at, modified_at, deleted, no_history) VALUES (?, 'cron', 'running', '0 * * * *', ?, ?, ?, ?, 0, 1)",
+				[`task-${threadId}`, threadId, claimed, claimedAt, claimedAt],
+			);
+			await (
+				processor as unknown as { runLocalThreadLoop: (r: unknown) => Promise<void> }
+			).runLocalThreadLoop({ threadId, messageId: randomUUID(), userId: "u", platform: null });
+		}
+		expect(seen[0]).toBe(claimedAt);
+		expect(Date.parse(seen[1] ?? "")).toBeGreaterThan(Date.parse(claimedAt));
+	});
+
 	it("retries claimed intake after an executor timeout without acknowledging the late result", async () => {
 		const threadId = "thread-timeout-retry";
 		insertThread(db, threadId);

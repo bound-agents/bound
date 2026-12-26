@@ -1,6 +1,7 @@
 import type { AppContext } from "@bound/core";
 import {
 	countBackgroundToolCallsByThread,
+	countToolResultRows,
 	enqueueClientToolCall,
 	enqueueToolResult,
 	expireClientToolCallIfInFlight,
@@ -9,6 +10,7 @@ import {
 	findThreadOwnerId,
 	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
+	hasMessageEditSince,
 	listLiveMessageProjectionByThreadNewestFirst,
 	listLiveMessagesByThreadNewestFirst,
 	recordContextDebug,
@@ -544,6 +546,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		).pipe(take(1));
 	}
 	protected lastContextDebug?: ContextDebugInfo;
+
+	/**
+	 * Results this run relayed whose rows another host wrote; they may not have
+	 * synced here yet. `rowsBefore` counts the rows already stored for the call id
+	 * when it was relayed, so a reused id's older rows are not taken for this one.
+	 * `content` is the result text as relayed, to compare with the row on arrival.
+	 */
+	protected remotelyPersistedResults: Array<{
+		message: import("@bound/llm").LLMMessage;
+		content: string;
+		rowsBefore: number;
+	}> = [];
+
+	/** Newest message edit the accepted frame already reflects. */
+	protected frameEditSeq = 0;
 	private loopStartTime = 0;
 	private prevCacheReadTokens = 0;
 	// Loop-guard state (consecutive*/last*Signature), length-retry, and
@@ -675,6 +692,55 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	/** Bound owns the reset/activity/phase boundary; subclasses only prepare policy state. */
 	protected async prepareTurn(_turn: number, _frame: BoundPreparedFrame): Promise<void> {}
+
+	/** Assemble the current frame again from message rows. */
+	protected abstract reassembleFrame(
+		frame: BoundPreparedFrame,
+	): Promise<Omit<BoundPreparedFrame, "resolution">>;
+
+	/**
+	 * Rebuild the frame in place if a message was edited since it was assembled (a
+	 * redaction, a background result), if a relayed result's row arrived with other
+	 * content, or when `force` is set. Every attempt calls this last, so a retry
+	 * never resends the old text. Returns whether it rebuilt. Stops on abort, so the
+	 * caller must not send the frame of an aborted run.
+	 */
+	protected async rebuildEditedFrame(frame: BoundPreparedFrame, force = false): Promise<boolean> {
+		// A no-history frame can only be re-read from the run's captured start.
+		if (this.config.noHistory && !(this.config.taskId && this.config.runStartedAt)) return false;
+		let rebuilt = false;
+		while (!this.aborted) {
+			const relayedRowDiffers = this.settleArrivedRelayedResults();
+			if (
+				!(force && !rebuilt) &&
+				!relayedRowDiffers &&
+				!hasMessageEditSince(this.ctx.db, this.config.threadId, this.frameEditSeq)
+			)
+				break;
+			Object.assign(frame, await this.reassembleFrame(frame));
+			rebuilt = true;
+		}
+		return rebuilt;
+	}
+
+	/**
+	 * Stop tracking relayed results whose rows have arrived; later edits to them are
+	 * recorded. Recovery and row pulls can insert a row already redacted or deleted,
+	 * which records no edit, so returns whether any row differs from its result.
+	 */
+	private settleArrivedRelayedResults(): boolean {
+		const { db } = this.ctx;
+		const { threadId } = this.config;
+		let differs = false;
+		this.remotelyPersistedResults = this.remotelyPersistedResults.filter((result) => {
+			const callId = result.message.tool_use_id ?? "";
+			if (countToolResultRows(db, threadId, callId) <= result.rowsBefore) return true;
+			const row = findToolResultByThreadAndCallId(db, threadId, callId);
+			if (!row || capToolResultContent(row.content) !== result.content) differs = true;
+			return false;
+		});
+		return differs;
+	}
 
 	protected override async beforeTurn(turn: number, frame: BoundPreparedFrame): Promise<void> {
 		this.currentTurnId = null;
@@ -1105,6 +1171,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (!resolution || resolution.kind === "error") {
 			throw new Error(resolution?.error ?? "Model resolution not available");
 		}
+		await this.rebuildEditedFrame(frame);
+		if (this.aborted) return this.unsentStream();
 		const forcedThinkChoice = this.resolveThinkForce(resolution);
 		if (resolution.kind === "remote") {
 			// Single delegation wire format (R-UD3): ship the assembled context as
@@ -1121,26 +1189,29 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					threadId: this.config.threadId,
 					taskId: this.config.taskId,
 				});
-			let startedAt = performance.now();
-			const minConfirmedWatermark = getCandidateConfirmedWatermark(this.ctx.db, resolution.hosts);
-			log("confirmed-watermarks", startedAt);
-			startedAt = performance.now();
-			const segments = segmentConfirmedMessages(
-				{
-					db: this.ctx.db,
-					threadId: this.config.threadId,
-					producerMessages: frame.messages,
-					nowMs: frame.assembled.assemblyNowMs,
-					senderMetadata: candidatesRenderSenderMetadata(this.ctx.db, resolution.hosts),
-				},
-				minConfirmedWatermark,
-			);
-			log("segment-context", startedAt);
+			const segmentFrame = () => {
+				let startedAt = performance.now();
+				const minConfirmedWatermark = getCandidateConfirmedWatermark(this.ctx.db, resolution.hosts);
+				log("confirmed-watermarks", startedAt);
+				startedAt = performance.now();
+				const segments = segmentConfirmedMessages(
+					{
+						db: this.ctx.db,
+						threadId: this.config.threadId,
+						producerMessages: frame.messages,
+						nowMs: frame.assembled.assemblyNowMs,
+						senderMetadata: candidatesRenderSenderMetadata(this.ctx.db, resolution.hosts),
+					},
+					minConfirmedWatermark,
+				);
+				log("segment-context", startedAt);
+				return segments;
+			};
 
-			const inferencePayload: InferenceRequestPayload = {
+			const buildPayload = (): InferenceRequestPayload => ({
 				threadId: this.config.threadId,
 				model: resolution.modelId,
-				segments,
+				segments: segmentFrame(),
 				nowMs: frame.assembled.assemblyNowMs,
 				tools: frame.mergedTools,
 				system: frame.assembled.systemPrompt || undefined,
@@ -1158,7 +1229,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// R-RT18: the executing host's driver needs the resolved chain to decide
 				// whether an inline credited retry is co-located.
 				...this.resolveFallbackFields(resolution),
-			};
+			});
+			let inferencePayload = buildPayload();
 
 			const previousState = this.enterPhaseOverlay("RELAY_STREAM");
 			const streamWait = startLoopWait("loop.relay_stream", this.inferenceTimeoutMs, {
@@ -1184,6 +1256,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					wakeupMessageId: this.config.wakeupMessageId,
 					perHostTimeoutMs: this.inferenceTimeoutMs,
 					firstTokenTimeoutMs: this.firstTokenTimeoutMs,
+					refreshPayload: async () => {
+						if (await this.rebuildEditedFrame(frame)) inferencePayload = buildPayload();
+						return inferencePayload;
+					},
 				},
 			);
 			return {
@@ -1222,9 +1298,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// (system + messages + tools) when the driver exposes one, bounded so a
 		// slow or failing count never delays the turn past the deadline; fall back
 		// to the local estimate otherwise.
-		const providerCount = await countTokensBounded(resolution.backend, chatParams, {
+		let providerCount = await countTokensBounded(resolution.backend, chatParams, {
 			...(this.config.abortSignal && { signal: this.config.abortSignal }),
 		});
+		// The count is a network call, so an edit can land during it. The count then
+		// describes the old frame; use the local estimate for the new one.
+		if (await this.rebuildEditedFrame(frame)) {
+			chatParams.messages = frame.messages;
+			chatParams.system = frame.assembled.systemPrompt || undefined;
+			chatParams.tools = frame.mergedTools;
+			providerCount = null;
+		}
+		if (this.aborted) return this.unsentStream();
 		if (this.lastContextDebug) {
 			this.lastContextDebug.providerTokenCountUsed = providerCount !== null;
 			if (providerCount !== null) {
@@ -1257,6 +1342,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			),
 			useSilenceTimeout: false,
 		};
+	}
+
+	/** An empty response for a run cancelled before its request was sent. */
+	private unsentStream(): LoopModelStream {
+		return { chunks: observableToAsyncIterable(EMPTY), useSilenceTimeout: false };
 	}
 
 	/**
@@ -3638,6 +3728,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// Results resolved below land after persistToolMessages ran; pair each
 			// into the live frame here so the next request carries it (#673).
 			const alreadyPersisted = batch.results.length;
+			const rowsBeforeRelay = new Map<ParsedToolCall, number>();
 			for (const pending of batch.deferred) {
 				const { toolCall } = pending;
 				let connectionId = this.config.connectionId;
@@ -3749,6 +3840,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// its expiry; without it both sides used the 300s inference budget, so a
 				// 15s probe on a stalled satellite hung for minutes and the producer's
 				// timeout raced the session host's verdict.
+				// An earlier result for a reused id may still be waiting for its own row.
+				const awaitingRow = this.remotelyPersistedResults.filter(
+					(result) => result.message.tool_use_id === toolCall.id,
+				).length;
+				rowsBeforeRelay.set(
+					toolCall,
+					countToolResultRows(this.ctx.db, this.config.threadId, toolCall.id) + awaitingRow,
+				);
 				const remoteResult = await this.relayDeferredClientTool(
 					toolCall,
 					sessionHost,
@@ -3763,10 +3862,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				if ((resolved.result as RelayedClientToolResult).sessionPersisted) {
 					// The WS handler already wrote this call's synced result row;
 					// another row here would duplicate it.
-					frame.messages.push({
+					const message: import("@bound/llm").LLMMessage = {
 						role: "tool_result",
 						content: parseContentBlocks(resolved.result.content),
 						tool_use_id: resolved.toolCall.id,
+					};
+					frame.messages.push(message);
+					this.remotelyPersistedResults.push({
+						message,
+						content: resolved.result.content,
+						rowsBefore: rowsBeforeRelay.get(resolved.toolCall) ?? 0,
 					});
 				} else {
 					// Producer-local outcomes (routing error, relay-write failure, no

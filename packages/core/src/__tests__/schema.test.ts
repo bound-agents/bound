@@ -50,6 +50,7 @@ describe("Database Schema", () => {
 		expect(tableNames).toContain("users");
 		expect(tableNames).toContain("threads");
 		expect(tableNames).toContain("messages");
+		expect(tableNames).toContain("message_edits");
 		expect(tableNames).toContain("semantic_memory");
 		expect(tableNames).toContain("tasks");
 		expect(tableNames).toContain("files");
@@ -78,9 +79,9 @@ describe("Database Schema", () => {
 		expect(tableNames).toContain("sync_recovery_retry");
 		expect(tableNames).toContain("sync_recovery_timeout_epochs");
 		expect(tableNames).toContain("sync_recovery_transfer");
-		expect(tables.length).toBe(46);
+		expect(tables.length).toBe(47);
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(41);
+		expect(baseTables.length).toBe(42);
 
 		db.close();
 	});
@@ -324,7 +325,7 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(46);
+		expect(tables.length).toBe(47);
 
 		db.close();
 	});

@@ -444,6 +444,88 @@ export function listLiveMessageDeltaByThreadSince(
 	);
 }
 
+/** The history a cached context was built from, as cheap facts to compare later (#884). */
+export interface ThreadHistoryMark {
+	/** `created_at` of the newest live row; `""` for an empty thread. */
+	lastMessageCreatedAt: string;
+	/** Live rows at or before that instant. */
+	liveCount: number;
+	/** Newest `message_edits.seq` recorded for the thread. */
+	editSeq: number;
+}
+
+export function readThreadHistoryMark(db: Database, threadId: string): ThreadHistoryMark {
+	const lastMessageCreatedAt =
+		findLatestLiveMessageCreatedAtByThread(db, threadId)?.created_at ?? "";
+	return {
+		lastMessageCreatedAt,
+		liveCount: countLiveMessagesThrough(db, threadId, lastMessageCreatedAt),
+		editSeq: findLatestMessageEditSeq(db, threadId),
+	};
+}
+
+/** Newest `message_edits.seq` recorded for the thread; 0 when no message was edited. */
+export function findLatestMessageEditSeq(db: Database, threadId: string): number {
+	const edit = getOne(
+		db,
+		queryBuilder
+			.selectFrom("message_edits")
+			.select("seq")
+			.where("thread_id", "=", threadId)
+			.orderBy("seq", "desc")
+			.limit(1),
+	);
+	return edit?.seq ?? 0;
+}
+
+/**
+ * True when every row at or before the mark is as it was: none was edited or
+ * removed (`message_edits`), and none arrived late or in the mark's own
+ * millisecond (a higher count). Changes to newer rows do not matter; the delta
+ * read picks those up.
+ */
+export function isThreadHistoryUnchanged(
+	db: Database,
+	threadId: string,
+	mark: ThreadHistoryMark,
+): boolean {
+	return (
+		!hasMessageEditSince(db, threadId, mark.editSeq, mark.lastMessageCreatedAt) &&
+		countLiveMessagesThrough(db, threadId, mark.lastMessageCreatedAt) === mark.liveCount
+	);
+}
+
+/** Whether a message was edited after `editSeq`, optionally only rows created by `through`. */
+export function hasMessageEditSince(
+	db: Database,
+	threadId: string,
+	editSeq: number,
+	through?: string,
+): boolean {
+	let q = queryBuilder
+		.selectFrom("message_edits")
+		.select("seq")
+		.where("thread_id", "=", threadId)
+		.where("seq", ">", editSeq)
+		.limit(1);
+	if (through !== undefined) q = q.where("created_at", "<=", through);
+	return getOne(db, q) !== null;
+}
+
+/** Reads only the partial live index, never message rows; `deleted = 0` must stay a literal. */
+function countLiveMessagesThrough(db: Database, threadId: string, through: string): number {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select((eb) => eb.fn.countAll<number>().as("count"))
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", sql<number>`0`)
+			.where("created_at", "<=", through),
+	);
+	return row?.count ?? 0;
+}
+
 export function listLiveMessageProjectionByThreadNewestFirst(
 	db: Database,
 	threadId: string,
@@ -873,4 +955,18 @@ function latestLiveToolResult(threadId: string, callId: string) {
 		.where("deleted", "=", 0)
 		.orderBy("created_at", "desc")
 		.limit(1);
+}
+
+/** Every `tool_result` row stored for a call id, deleted ones included (#884). */
+export function countToolResultRows(db: Database, threadId: string, callId: string): number {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select((eb) => eb.fn.countAll<number>().as("count"))
+			.where("thread_id", "=", threadId)
+			.where("role", "=", "tool_result")
+			.where("tool_name", "=", callId),
+	);
+	return row?.count ?? 0;
 }

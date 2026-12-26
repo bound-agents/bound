@@ -1,7 +1,9 @@
 import {
+	countToolResultRows,
 	DEFAULT_MODEL_HINT,
-	findLatestLiveMessageCreatedAtByThread,
+	isThreadHistoryUnchanged,
 	listLiveMessageDeltaByThreadSince,
+	readThreadHistoryMark,
 	resolveEffectiveModelHint,
 	resolveModelPromptAdditionText,
 } from "@bound/core";
@@ -27,7 +29,12 @@ import {
 	refreshInnerLoopRollingMarker,
 } from "./cache-marker";
 import { CACHE_TTL } from "./cache-prediction";
-import { type CachedTurnState, computeToolFingerprint } from "./cached-turn-state";
+import {
+	type CachedTurnState,
+	computeToolFingerprint,
+	type WarmStateKey,
+	warmStateStaleReason,
+} from "./cached-turn-state";
 import {
 	type AssemblyClock,
 	assembleContext,
@@ -36,11 +43,13 @@ import {
 	type ContextAssemblyPhaseTimings,
 	computeBaseTruncationTarget,
 	computeVolatileTailSection,
+	loadPersona,
 	realTimeClock,
 	rebuildWarmSections,
 	type VaryingTailInput,
 } from "./context-assembly";
 import { resolveAdaptiveTruncationTarget } from "./inflation-ratio";
+import { getMessageSourceId } from "./source-locator";
 import { sharedStableSubsectionCache } from "./stable-prefix";
 import { extractAssistantSeedText, extractSummaryAndMemories } from "./summary-extraction";
 import { hostOperatorUserId } from "./task-ownership";
@@ -113,6 +122,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 
 	/** Source of "now" for every frame and tail this loop builds (invariant #24). */
 	protected assemblyClock: AssemblyClock = realTimeClock();
+
+	/** Fixed cache marker index in the accepted frame; no-history frames store no warm state to ask. */
+	private currentFixedCacheIdx = -1;
 
 	/**
 	 * Accessor for this thread's cached turn state. Lives in ctx.turnStateStore
@@ -375,9 +387,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// changes go undetected while the warm/cold decision keys off a set that
 		// doesn't match what was sent.
 		const currentFingerprint = computeToolFingerprint(mergedTools);
-		let cachePathReason: ContextDebugInfo["cachePathReason"] = this.config.noHistory
-			? "no-history"
-			: "no-stored-state";
+		let cachePathReason: ContextDebugInfo["cachePathReason"];
 		// Warm-path eligibility does NOT consult predictCacheState. That heuristic
 		// guesses warm/cold from the prior turn's cache-token counts, which is
 		// noisy on an active thread: it flipped to "cold" on turns where the
@@ -390,40 +400,34 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// evicted, so getCachedTurnState returns undefined and the path falls to
 		// "no-stored-state" cold. predictCacheState remains for cache-warm-poke.
 		const cachedForWarm = this.getCachedTurnState();
-		// #349: the configured agent_name rides the static system prompt, which
-		// the warm path reuses verbatim from cache. A rename (locally or via sync
-		// replay) must force a cold rebuild or the old name would stick until the
-		// turn-state store evicts. MainAgentLoop never carries a personaOverride
-		// (aux loops override prepareFrame), so the main agent always reads it.
-		const currentAgentName = loadAgentName(this.ctx.db);
-		const currentVision = resolvedCaps?.vision;
-		// Session-frozen prompt bytes ride the cached systemPrompt; any change
-		// (including appearing or being cleared) must force a cold rebuild.
+		// Everything the cached prompt and message projection were built from,
+		// except the message rows, which `history` covers. Edits to synced inputs
+		// (persona, agent name, prompt additions) can land from any host.
+		// MainAgentLoop never carries a personaOverride (aux loops override
+		// prepareFrame), so the main persona and name always apply.
 		const currentFrozenSessionPrompt = this.config.frozenSessionPrompt || undefined;
-		// #568: reusable prompt additions attached to this logical model (directly or
-		// via a model group) ride the cached systemPrompt like the per-route
-		// suffix; an edit anywhere in the cluster must force a cold rebuild.
-		const currentModelPromptAdditions = resolveModelPromptAdditionText(
-			this.ctx.db,
-			this.logicalModelOf(resolution),
+		const systemPromptSuffix = composeModelSystemPromptSuffix(
+			this.lastModelResolution?.kind === "local"
+				? this.lastModelResolution.systemPromptSuffix
+				: undefined,
+			resolveModelPromptAdditionText(this.ctx.db, this.logicalModelOf(resolution)),
 		);
-		const frozenSessionPromptMatches =
-			cachedForWarm === undefined ||
-			((cachedForWarm.frozenSessionPrompt || undefined) === currentFrozenSessionPrompt &&
-				(cachedForWarm.modelPromptAdditions || undefined) === currentModelPromptAdditions);
-		const cacheProjectionMatches =
-			cachedForWarm !== undefined &&
-			(cachedForWarm.modelId === undefined || cachedForWarm.modelId === resolvedModelForDebug) &&
-			(cachedForWarm.vision === undefined || cachedForWarm.vision === currentVision);
-		const isWarmPathEligible =
-			!this.config.noHistory &&
-			cachedForWarm !== undefined &&
-			cachedForWarm.toolFingerprint === currentFingerprint &&
-			cachedForWarm.agentName === currentAgentName &&
-			frozenSessionPromptMatches &&
-			cacheProjectionMatches;
+		const warmKey: WarmStateKey = {
+			toolFingerprint: currentFingerprint,
+			persona: loadPersona(this.ctx.db),
+			agentName: loadAgentName(this.ctx.db),
+			frozenSessionPrompt: currentFrozenSessionPrompt,
+			systemPromptSuffix: systemPromptSuffix || undefined,
+			modelId: resolvedModelForDebug,
+			vision: resolvedCaps?.vision,
+		};
+		const staleReason = this.config.noHistory
+			? "no-history"
+			: warmStateStaleReason(cachedForWarm, warmKey, (history) =>
+					isThreadHistoryUnchanged(this.ctx.db, this.config.threadId, history),
+				);
 
-		if (isWarmPathEligible && cachedForWarm) {
+		if (staleReason === undefined && cachedForWarm) {
 			const assembleContextSpan = getTracer().startSpan("agent-loop.assemble-context", {
 				attributes: {
 					"context.cache_path": "warm",
@@ -443,10 +447,11 @@ export class MainAgentLoop extends BoundAgentLoop {
 				const cached = cachedForWarm;
 				// #750: warm-path phase timing, measured in the caller.
 				const warmStartedAt = performance.now();
+				const history = readThreadHistoryMark(this.ctx.db, this.config.threadId);
 				const deltaRows = listLiveMessageDeltaByThreadSince(
 					this.ctx.db,
 					this.config.threadId,
-					cached.lastMessageCreatedAt,
+					cached.history.lastMessageCreatedAt,
 				);
 				const deltaRequiresCold = deltaRequiresColdReassembly(
 					deltaRows,
@@ -565,10 +570,6 @@ export class MainAgentLoop extends BoundAgentLoop {
 
 					const warmBudgetMs = performance.now() - warmBudgetStartedAt;
 					if (estimatedTotal <= warmEffectiveBudget) {
-						const newLastRow = findLatestLiveMessageCreatedAtByThread(
-							this.ctx.db,
-							this.config.threadId,
-						);
 						const fixedIdx = cached.fixedCacheIdx;
 						const rollingIdx = storedMessages.length - 2;
 						const newCachePositions: number[] = [];
@@ -583,7 +584,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 							messages: [...storedMessages],
 							annotationState,
 							cacheMessagePositions: newCachePositions,
-							lastMessageCreatedAt: newLastRow?.created_at ?? new Date().toISOString(),
+							history,
 						});
 						const warmSections = cached.debugSections
 							? rebuildWarmSections({
@@ -635,6 +636,8 @@ export class MainAgentLoop extends BoundAgentLoop {
 						};
 						this.lastContextDebug = contextDebug;
 						this.currentTail = warmTail;
+						this.currentFixedCacheIdx = fixedIdx;
+						this.frameEditSeq = history.editSeq;
 						this.ctx.logger.info("[agent-loop] Cache path selected", {
 							path: "warm",
 							reason: "warm-eligible",
@@ -691,15 +694,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 				}
 				throw error;
 			}
-		} else if (this.config.noHistory) {
-			cachePathReason = "no-history";
-		} else if (
-			cachedForWarm !== undefined &&
-			cachedForWarm.toolFingerprint !== currentFingerprint
-		) {
-			cachePathReason = "tool-change";
-		} else if (!frozenSessionPromptMatches) {
-			cachePathReason = "session-prompt-change";
+		} else {
+			cachePathReason = staleReason;
+			if (!this.config.noHistory) this.clearCachedTurnState();
 		}
 
 		const assembleContextSpan = getTracer().startSpan("agent-loop.assemble-context", {
@@ -717,6 +714,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 		// #750: wall time is measured here, outside the pure assembly.
 		let phaseTimings: ContextAssemblyPhaseTimings | undefined;
 		const assemblyStartedAt = performance.now();
+		// Same synchronous block as the row read, so nothing in this process can
+		// change a message between the two.
+		const history = readThreadHistoryMark(this.ctx.db, this.config.threadId);
 		const result = await context.with(
 			trace.setSpan(context.active(), assembleContextSpan),
 			async () => {
@@ -735,12 +735,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 					truncationTargetTokens,
 					recentHardCeilingDeflator,
 					runStartedAt: this.config.runStartedAt,
-					systemPromptSuffix: composeModelSystemPromptSuffix(
-						this.lastModelResolution?.kind === "local"
-							? this.lastModelResolution.systemPromptSuffix
-							: undefined,
-						currentModelPromptAdditions,
-					),
+					systemPromptSuffix,
 					frozenSessionPrompt: currentFrozenSessionPrompt,
 					commandRegistry: this.ctx.commandRegistry,
 					stableSubsectionCache: sharedStableSubsectionCache,
@@ -774,32 +769,32 @@ export class MainAgentLoop extends BoundAgentLoop {
 			measuredInflation,
 			timing: assemblyTiming,
 		};
-		const lastRow = findLatestLiveMessageCreatedAtByThread(this.ctx.db, this.config.threadId);
-		this.setCachedTurnState({
-			messages: [...messages],
-			systemPrompt: result.systemPrompt,
-			cacheMessagePositions: fixedPlacement.placed ? [fixedCacheIdx] : [],
-			fixedCacheIdx,
-			lastMessageCreatedAt: lastRow?.created_at ?? new Date().toISOString(),
-			toolFingerprint: currentFingerprint,
-			frozenSessionPrompt: currentFrozenSessionPrompt,
-			modelPromptAdditions: currentModelPromptAdditions,
-			agentName: currentAgentName,
-			modelId: resolvedModelForDebug,
-			vision: currentVision,
-			debugSections: contextDebug.sections,
-			reduction: contextDebug.reduction,
-			assemblyNowMs,
-			annotationState: result.annotationState,
-		});
+		const cacheMessagePositions = fixedPlacement.placed ? [fixedCacheIdx] : [];
+		// A no-history frame holds only this run's rows; a normal turn must not start from it.
+		if (!this.config.noHistory) {
+			this.setCachedTurnState({
+				messages: [...messages],
+				systemPrompt: result.systemPrompt,
+				cacheMessagePositions,
+				fixedCacheIdx,
+				history,
+				key: warmKey,
+				debugSections: contextDebug.sections,
+				reduction: contextDebug.reduction,
+				assemblyNowMs,
+				annotationState: result.annotationState,
+			});
+		}
 		this.lastContextDebug = contextDebug;
 		this.currentTail = result.tailMessage;
+		this.currentFixedCacheIdx = fixedCacheIdx;
+		this.frameEditSeq = history.editSeq;
 		this.ctx.logger.info("[agent-loop] Cache path selected", {
 			path: "cold",
 			reason: cachePathReason,
-			storedMessageCount: this.getCachedTurnState()?.messages.length,
+			storedMessageCount: messages.length,
 			deltaMessageCount: 0,
-			cacheMessagePositions: this.getCachedTurnState()?.cacheMessagePositions,
+			cacheMessagePositions,
 		});
 
 		this.ctx.logger.info("[agent-loop] Context assembled", {
@@ -860,26 +855,60 @@ export class MainAgentLoop extends BoundAgentLoop {
 					),
 				() => this.clearCachedTurnState(),
 			);
+			let rebuild = false;
 			if (changed) {
 				this.clearActiveSubstitution();
 				const resolution = await this.resolveModel();
 				if (resolution.kind !== "error") {
 					frame.resolution = resolution;
 					frame.resolvedModelForDebug = resolution.modelId;
+					// Image handling, budget and tool estimates were projected for the old model.
+					rebuild = true;
 				}
 			}
+			if (await this.rebuildEditedFrame(frame, rebuild)) return;
 			this.refreshVolatileTailForNextTurn(
 				frame.messages,
 				frame.relayInfo,
 				frame.resolvedModelForDebug,
 				frame.assembled.debug.budgetPressure ?? false,
 			);
-			const fixedIdxForRolling = this.getCachedTurnState()?.fixedCacheIdx ?? -1;
+			const fixedIdxForRolling = this.currentFixedCacheIdx;
 			refreshInnerLoopRollingMarker(
 				frame.messages,
 				fixedIdxForRolling,
 				frame.cacheMarkerCaps ?? undefined,
 			);
+		}
+	}
+
+	protected override async reassembleFrame(
+		frame: BoundPreparedFrame,
+	): Promise<Omit<BoundPreparedFrame, "resolution">> {
+		const rebuilt = await this.assembleFrame({ resolution: frame.resolution });
+		this.restoreUnsyncedResults(rebuilt.messages);
+		return rebuilt;
+	}
+
+	/**
+	 * A rebuilt frame reads rows, so a relayed result whose row has not synced
+	 * yet comes back as a repair stub. Put the real result back, but only while no
+	 * new row exists for the call. A stub also appears when the row was deleted or
+	 * sorts before its call, and then the row's state must win.
+	 */
+	private restoreUnsyncedResults(messages: LLMMessage[]): void {
+		const pending = [...this.remotelyPersistedResults].reverse();
+		// Newest first: providers may reuse a call id in a later response.
+		for (let i = messages.length - 1; i >= 0 && pending.length > 0; i--) {
+			const message = messages[i];
+			const callId = message.tool_use_id;
+			if (message.role !== "tool_result" || !callId) continue;
+			const at = pending.findIndex((r) => r.message.tool_use_id === callId);
+			if (at < 0) continue;
+			const [result] = pending.splice(at, 1);
+			if (!getMessageSourceId(message)?.startsWith("synthetic-")) continue;
+			const rows = countToolResultRows(this.ctx.db, this.config.threadId, callId);
+			if (rows <= result.rowsBefore) messages[i] = result.message;
 		}
 	}
 

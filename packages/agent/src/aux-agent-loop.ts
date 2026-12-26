@@ -4,6 +4,7 @@ import {
 	claimPendingNotifications,
 	enqueueClientToolCall,
 	expireClientToolCallIfInFlight,
+	findLatestMessageEditSeq,
 	findThreadParentIdById,
 	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
@@ -229,6 +230,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		// #750: wall time is measured here, outside the pure assembly.
 		let phaseTimings: ContextAssemblyPhaseTimings | undefined;
 		const assemblyStartedAt = performance.now();
+		this.frameEditSeq = findLatestMessageEditSeq(this.ctx.db, this.config.threadId);
 		const result = assembleContext({
 			onPhaseTimings: (timings) => {
 				phaseTimings = timings;
@@ -309,6 +311,12 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			measuredInflation: null,
 			cacheTtl,
 		};
+	}
+
+	protected override reassembleFrame(
+		frame: BoundPreparedFrame,
+	): Promise<Omit<BoundPreparedFrame, "resolution">> {
+		return this.prepareFrame({ resolution: frame.resolution });
 	}
 
 	/**

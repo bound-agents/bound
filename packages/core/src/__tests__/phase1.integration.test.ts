@@ -82,7 +82,7 @@ describe("Phase 1 Integration", async () => {
 			)
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(49);
+		expect(tables.length).toBe(50);
 
 		const tableNames = tables.map((t) => t.name);
 		const expectedTables = [
@@ -95,6 +95,7 @@ describe("Phase 1 Integration", async () => {
 			"host_meta",
 			"hosts",
 			"memory_edges",
+			"message_edits",
 			"messages",
 			"model_aliases",
 			"model_routing_rules",

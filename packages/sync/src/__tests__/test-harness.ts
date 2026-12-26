@@ -162,6 +162,13 @@ const FULL_SCHEMA = `
 		deleted INTEGER NOT NULL DEFAULT 0
 	);
 
+	CREATE TABLE message_edits (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id TEXT NOT NULL UNIQUE,
+		thread_id TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+
 	CREATE TABLE semantic_memory (
 		id TEXT PRIMARY KEY,
 		key TEXT NOT NULL,

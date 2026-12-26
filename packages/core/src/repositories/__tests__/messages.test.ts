@@ -9,6 +9,7 @@ import {
 	countLiveAssistantMessagesByThread,
 	countLiveMessagesByThread,
 	countSummaryDeltaByThread,
+	countToolResultRows,
 	findBackgroundAuxSeed,
 	findFirstLiveUserMessageByThreadSince,
 	findFirstMessageContentByThreadAndRole,
@@ -21,6 +22,7 @@ import {
 	findToolResultByThreadAndCallId,
 	findUnresolvedBackgroundPlaceholder,
 	getLatestChangeLogHlcForRows,
+	isThreadHistoryUnchanged,
 	listLiveMainSenderUserMessageIdsByThread,
 	listLiveMainSenderUserMessagesByThread,
 	listLiveMessageDeltaByThreadSince,
@@ -32,6 +34,8 @@ import {
 	listSummaryDeltaByThread,
 	listUnresolvedBackgroundToolPlaceholders,
 	listUserMessageEnvelopeInputs,
+	readThreadHistoryMark,
+	type ThreadHistoryMark,
 } from "../messages";
 
 const SITE = "site-A";
@@ -537,6 +541,87 @@ describe("messages repository finders", () => {
 			]);
 			expect(listUserMessageEnvelopeInputs(db, [])).toEqual([]);
 		});
+	});
+
+	describe("thread history mark (#884)", () => {
+		const t = (s: number) => `2026-01-01T00:00:0${s}.000Z`;
+		const unchanged = (mark: ThreadHistoryMark) => isThreadHistoryUnchanged(db, THREAD, mark);
+
+		it("changes for edits, removals and late rows, but not for newer rows or metadata", () => {
+			seed(db, { id: "a", created_at: t(1) });
+			seed(db, { id: "b", created_at: t(5) });
+			const mark = readThreadHistoryMark(db, THREAD);
+			expect(mark).toEqual({ lastMessageCreatedAt: t(5), liveCount: 2, editSeq: 0 });
+
+			seed(db, { id: "newer", created_at: t(6) });
+			db.run("UPDATE messages SET content = 'edited' WHERE id = 'newer'");
+			db.run("UPDATE messages SET metadata = '{}', modified_at = ? WHERE id = 'a'", [t(9)]);
+			db.run("UPDATE messages SET content = content WHERE id = 'a'");
+			expect(unchanged(mark)).toBe(true);
+
+			db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'a'");
+			expect(unchanged(mark)).toBe(false);
+			const edited = readThreadHistoryMark(db, THREAD);
+			expect(unchanged(edited)).toBe(true);
+			// A second edit of the same row is a new change.
+			db.run("UPDATE messages SET content = 'again' WHERE id = 'a'");
+			expect(unchanged(edited)).toBe(false);
+
+			const beforeLate = readThreadHistoryMark(db, THREAD);
+			seed(db, { id: "late", created_at: t(2) });
+			expect(unchanged(beforeLate)).toBe(false);
+			const beforeTie = readThreadHistoryMark(db, THREAD);
+			seed(db, { id: "tie", created_at: t(6) });
+			expect(unchanged(beforeTie)).toBe(false);
+		});
+
+		it("sees a removal hidden by a late arrival, hard deletes and upserts", () => {
+			seed(db, { id: "a", created_at: t(1) });
+			seed(db, { id: "b", created_at: t(5) });
+			let mark = readThreadHistoryMark(db, THREAD);
+			softDelete(db, "messages", "a", SITE);
+			seed(db, { id: "late", created_at: t(2) });
+			expect(unchanged(mark)).toBe(false);
+
+			mark = readThreadHistoryMark(db, THREAD);
+			db.run("DELETE FROM messages WHERE id = 'late'");
+			seed(db, { id: "late-2", created_at: t(2) });
+			expect(unchanged(mark)).toBe(false);
+
+			mark = readThreadHistoryMark(db, THREAD);
+			db.run(
+				"INSERT INTO messages (id,thread_id,role,content,created_at,host_origin) VALUES ('b',?,'user','[redacted]',?,'h') ON CONFLICT(id) DO UPDATE SET content = excluded.content",
+				[THREAD, t(5)],
+			);
+			expect(unchanged(mark)).toBe(false);
+		});
+
+		it("answers from covering indexes, never message rows", () => {
+			const plan = (query: string) =>
+				(db.query(`EXPLAIN QUERY PLAN ${query}`).all() as Array<{ detail: string }>)
+					.map((row) => row.detail)
+					.join("\n");
+			expect(
+				plan(
+					"SELECT count(*) FROM messages WHERE thread_id = 'x' AND deleted = 0 AND created_at <= 'y'",
+				),
+			).toContain("USING COVERING INDEX idx_messages_live_thread_created");
+			expect(
+				plan(
+					"SELECT seq FROM message_edits WHERE thread_id = 'x' AND seq > 1 AND created_at <= 'y' LIMIT 1",
+				),
+			).toContain("USING COVERING INDEX idx_message_edits_thread");
+		});
+	});
+
+	it("countToolResultRows counts live and deleted results of one call only (#884)", () => {
+		seed(db, { id: "r1", role: "tool_result", tool_name: "call_1" });
+		seed(db, { id: "r2", role: "tool_result", tool_name: "call_1" });
+		seed(db, { id: "other", role: "tool_result", tool_name: "call_2" });
+		seed(db, { id: "not-a-result", role: "tool_call", tool_name: "call_1" });
+		softDelete(db, "messages", "r2", SITE);
+		expect(countToolResultRows(db, THREAD, "call_1")).toBe(2);
+		expect(countToolResultRows(db, "another-thread", "call_1")).toBe(0);
 	});
 
 	// #201 — the inline client-tool resolver an aux (nested) loop uses. The WS

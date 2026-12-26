@@ -370,6 +370,223 @@ describe("MainAgentLoop.relayDeferredClientTool (remote session host)", () => {
 		expect(wakes.n).toBe(0);
 	});
 
+	describe("a relayed result when the frame is rebuilt mid-run (#884)", () => {
+		const EARLY = "2020-01-01T00:00:00.000Z";
+
+		type InsertResult = (createdAt: string, content?: string, deleted?: number) => void;
+		let rebuilds = 0;
+
+		/** One relayed call; `duringRelay` runs before its result returns. Returns the second request. */
+		async function secondRequest(
+			duringRelay: (db: Database, insertResult: InsertResult) => void,
+			seed: (db: Database, threadId: string) => void = () => {},
+		): Promise<string> {
+			rebuilds = 0;
+			const db = makeDb();
+			const threadId = randomUUID();
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES ('remote-site', 'MSI', '[]', 1, ?, ?, 0)",
+				[now, now],
+			);
+			db.run(
+				"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, modified_at, deleted) VALUES ('s', 'conn-remote', ?, 'remote-site', ?, ?, 0)",
+				[threadId, now, now],
+			);
+			db.run(
+				"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted) VALUES ('u', ?, 'user', 'question', ?, ?, 'h', 0)",
+				[threadId, EARLY, EARLY],
+			);
+			seed(db, threadId);
+			const backend = new MockBackend();
+			backend.toolThenText("call-r", "client_read_file", { path: "/r" }, "done");
+			const loop = new (class extends MainAgentLoop {
+				protected override reassembleFrame(frame: Parameters<MainAgentLoop["reassembleFrame"]>[0]) {
+					rebuilds++;
+					return super.reassembleFrame(frame);
+				}
+				protected override async relayDeferredClientTool() {
+					duringRelay(db, (createdAt, content = "REMOTE-BYTES", deleted = 0) =>
+						db.run(
+							"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted) VALUES ('r', ?, 'tool_result', ?, 'call-r', ?, ?, 'MSI', ?)",
+							[threadId, content, createdAt, createdAt, deleted],
+						),
+					);
+					return { content: "REMOTE-BYTES", exitCode: 0, durationMs: 0, sessionPersisted: true };
+				}
+			})(
+				makeCtx(db, new TypedEventEmitter()),
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				makeRouter(backend),
+				{
+					threadId,
+					userId: "user-1",
+					// No modelId: one that differs from the thread's hint would force a rebuild every turn.
+					clientTools: new Map([["client_read_file", clientToolDef]]),
+				},
+			);
+			expect((await loop.run()).error).toBeUndefined();
+			expect(backend.callCount).toBe(2);
+			return backend.seen[1];
+		}
+
+		const nowIso = () => new Date().toISOString();
+		const redactResult = (db: Database) =>
+			db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'r'");
+		const deleteResult = (db: Database) => db.run("UPDATE messages SET deleted = 1 WHERE id = 'r'");
+		const editAnotherRow = (db: Database) =>
+			db.run("UPDATE messages SET content = 'edited question' WHERE id = 'u'");
+		/** An answered call that already used the same id. */
+		const earlierCall = (db: Database, threadId: string) => {
+			const use = [{ type: "tool_use", id: "call-r", name: "client_read_file", input: {} }];
+			for (const [id, role, content, toolName, at] of [
+				["old-c", "tool_call", JSON.stringify(use), null, "2020-01-01T00:00:01.000Z"],
+				["old-r", "tool_result", "OLD-BYTES", "call-r", "2020-01-01T00:00:02.000Z"],
+			] as const) {
+				db.run(
+					"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, 'h', 0)",
+					[id, threadId, role, content, toolName, at, at],
+				);
+			}
+		};
+
+		it("stays redacted once its row has synced", async () => {
+			const request = await secondRequest((db, insertResult) => {
+				insertResult(nowIso());
+				redactResult(db);
+			});
+			expect(request).toContain("[redacted]");
+			expect(request).not.toContain("REMOTE-BYTES");
+		});
+
+		it("stays redacted when clock skew sorts its row before the call", async () => {
+			const request = await secondRequest((db, insertResult) => {
+				insertResult(EARLY);
+				redactResult(db);
+			});
+			expect(request).not.toContain("REMOTE-BYTES");
+		});
+
+		it("stays removed when its row was deleted", async () => {
+			const request = await secondRequest((db, insertResult) => {
+				insertResult(nowIso());
+				deleteResult(db);
+			});
+			expect(request).not.toContain("REMOTE-BYTES");
+		});
+
+		it("stays removed when an earlier call used the same id", async () => {
+			const request = await secondRequest((db, insertResult) => {
+				insertResult(nowIso());
+				deleteResult(db);
+			}, earlierCall);
+			expect(request).toContain("OLD-BYTES");
+			expect(request).not.toContain("REMOTE-BYTES");
+		});
+
+		it("is kept while its row has not synced", async () => {
+			const request = await secondRequest(editAnotherRow);
+			expect(request).toContain("edited question");
+			expect(request).toContain("REMOTE-BYTES");
+		});
+
+		it("is kept while unsynced even when an earlier call used the same id", async () => {
+			const request = await secondRequest(editAnotherRow, earlierCall);
+			expect(request).toContain("OLD-BYTES");
+			expect(request).toContain("REMOTE-BYTES");
+		});
+
+		// Recovery and row pulls insert the row in its current state, so no edit is recorded.
+		it("stays redacted when its row arrives already redacted", async () => {
+			const request = await secondRequest((_db, insertResult) =>
+				insertResult(nowIso(), "[redacted]"),
+			);
+			expect(request).toContain("[redacted]");
+			expect(request).not.toContain("REMOTE-BYTES");
+			expect(rebuilds).toBe(1);
+		});
+
+		it("stays removed when its row arrives already deleted", async () => {
+			const request = await secondRequest((_db, insertResult) =>
+				insertResult(nowIso(), "REMOTE-BYTES", 1),
+			);
+			expect(request).not.toContain("REMOTE-BYTES");
+			expect(rebuilds).toBe(1);
+		});
+
+		it("stays redacted on arrival when an earlier call used the same id", async () => {
+			const request = await secondRequest(
+				(_db, insertResult) => insertResult(nowIso(), "[redacted]"),
+				earlierCall,
+			);
+			expect(request).toContain("OLD-BYTES");
+			expect(request).not.toContain("REMOTE-BYTES");
+		});
+
+		it("does not rebuild when its row arrives unchanged", async () => {
+			const request = await secondRequest((_db, insertResult) => insertResult(nowIso()));
+			expect(request).toContain("REMOTE-BYTES");
+			expect(rebuilds).toBe(0);
+		});
+
+		it("keeps a second unsynced result when the first row for a reused id arrives", async () => {
+			const db = makeDb();
+			const threadId = randomUUID();
+			const now = nowIso();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES ('remote-site', 'MSI', '[]', 1, ?, ?, 0)",
+				[now, now],
+			);
+			db.run(
+				"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, modified_at, deleted) VALUES ('s', 'conn-remote', ?, 'remote-site', ?, ?, 0)",
+				[threadId, now, now],
+			);
+			const backend = new MockBackend();
+			backend.toolThenText("call-r", "client_read_file", { path: "/1" }, "unused");
+			const second = new MockBackend();
+			second.toolThenText("call-r", "client_read_file", { path: "/2" }, "done");
+			let relayed = 0;
+			let firstRowAt = "";
+			const seen: string[] = [];
+			const chat = backend.chat.bind(backend);
+			backend.chat = async function* (params?: { messages?: unknown }) {
+				seen.push(JSON.stringify(params?.messages ?? null));
+				yield* seen.length === 1 ? chat(params) : second.chat(params);
+			};
+			const loop = new (class extends MainAgentLoop {
+				protected override async relayDeferredClientTool() {
+					relayed++;
+					if (relayed === 1) firstRowAt = nowIso();
+					else {
+						db.run(
+							"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted) VALUES ('r1', ?, 'tool_result', 'RESULT-1', 'call-r', ?, ?, 'MSI', 0)",
+							[threadId, firstRowAt, firstRowAt],
+						);
+					}
+					return {
+						content: `RESULT-${relayed}`,
+						exitCode: 0,
+						durationMs: 0,
+						sessionPersisted: true,
+					};
+				}
+			})(
+				makeCtx(db, new TypedEventEmitter()),
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				makeRouter(backend),
+				{
+					threadId,
+					userId: "user-1",
+					clientTools: new Map([["client_read_file", clientToolDef]]),
+				},
+			);
+			expect((await loop.run()).error).toBeUndefined();
+			expect(seen).toHaveLength(3);
+			expect(seen[2]).toContain("RESULT-1");
+			expect(seen[2]).toContain("RESULT-2");
+		});
+	});
+
 	for (const [input, expectedWaitMs] of [
 		[{ target: "bound@MSI", command: "Write-Output alive", timeout: 15_000 }, 45_000],
 		[{ target: "bound@MSI", command: "Write-Output alive" }, 300_000],

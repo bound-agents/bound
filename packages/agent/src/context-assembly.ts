@@ -1441,7 +1441,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
  * peer's edit lands via changelog replay with no local signal to invalidate a
  * configDir-keyed cache.
  */
-function loadPersona(db: Database): string | null {
+export function loadPersona(db: Database): string | null {
 	const row = findClusterConfigValueByKey(db, PERSONA_CLUSTER_CONFIG_KEY);
 	return row?.value ?? null;
 }

@@ -1,0 +1,570 @@
+import type { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { randomUUID } from "node:crypto";
+import type { AppContext } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	createDatabase,
+	InMemoryTurnStateStore,
+	resolveDeferredToolResult,
+	writeMessageMetadata,
+} from "@bound/core";
+import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
+import { LLMError, ModelRouter } from "@bound/llm";
+import { relaySchema } from "@bound/shared";
+import { MainAgentLoop } from "../agent-loop";
+import { AuxAgentLoop } from "../aux-agent-loop";
+import { redactMessage } from "../redaction";
+import type { AgentLoopConfig } from "../types";
+
+const SITE = "test-site-id";
+const SECRET = "the vault code is 4417";
+const T0 = Date.UTC(2026, 0, 1);
+
+/** Fixed instants well before the wall clock, so replies the loop writes always sort later. */
+const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
+
+const usage = {
+	input_tokens: 10,
+	output_tokens: 5,
+	cache_write_tokens: 0,
+	cache_read_tokens: 0,
+	estimated: false,
+};
+
+class CapturingBackend implements LLMBackend {
+	readonly calls: ChatParams[] = [];
+	readonly script: Array<(params: ChatParams) => StreamChunk[] | Promise<StreamChunk[]>> = [];
+	refreshAuth?: () => Promise<boolean>;
+	countTokens?: () => Promise<number | null>;
+	constructor(
+		private readonly vision = false,
+		private readonly maxContext = 200_000,
+	) {}
+	async *chat(params: ChatParams) {
+		// The post-run summarizer shares this backend; only conversation turns are under test.
+		if (params.system?.startsWith("You are maintaining a running summary")) {
+			yield { type: "text", content: "summary" } as StreamChunk;
+			yield { type: "done", usage } as StreamChunk;
+			return;
+		}
+		this.calls.push({ ...params, messages: [...params.messages] });
+		const next = this.script.shift();
+		yield* next ? await next(params) : ([{ type: "text", content: "ok" }] as StreamChunk[]);
+		yield { type: "done", usage } as StreamChunk;
+	}
+	capabilities() {
+		return {
+			streaming: true,
+			tool_use: true,
+			system_prompt: true,
+			prompt_caching: true,
+			vision: this.vision,
+			max_context: this.maxContext,
+		};
+	}
+	lastWire(): string {
+		const call = this.calls[this.calls.length - 1];
+		return JSON.stringify({ system: call?.system, messages: call?.messages });
+	}
+}
+
+const toolCall = (id: string): StreamChunk[] =>
+	[
+		{ type: "tool_use_start", id, name: "probe" },
+		{ type: "tool_use_args", id, partial_json: "{}" },
+		{ type: "tool_use_end", id },
+	] as StreamChunk[];
+
+describe("warm state validity (#884)", () => {
+	let db: Database;
+	let threadId: string;
+	let backend: CapturingBackend;
+	let router: ModelRouter;
+	let store: InMemoryTurnStateStore;
+	let paths: Array<{ path: string; reason: string }>;
+	let onProbe: () => void;
+	let onLog: (message: string) => void;
+
+	beforeEach(() => {
+		db = createDatabase(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		threadId = randomUUID();
+		db.run(
+			"INSERT INTO threads (id,user_id,interface,host_origin,created_at,last_message_at,modified_at) VALUES (?,'u','web','h',?,?,?)",
+			[threadId, at(0), at(0), at(0)],
+		);
+		backend = new CapturingBackend();
+		router = new ModelRouter(new Map<string, LLMBackend>([["model-a", backend]]), "model-a");
+		store = new InMemoryTurnStateStore();
+		paths = [];
+		onProbe = () => {};
+		onLog = () => {};
+	});
+	afterEach(() => db.close());
+
+	const add = (
+		role: string,
+		content: string,
+		createdAt: string,
+		extra: { id?: string; toolName?: string; metadata?: string } = {},
+	) => {
+		const id = extra.id ?? randomUUID();
+		db.run(
+			"INSERT INTO messages (id,thread_id,role,content,tool_name,metadata,host_origin,created_at,modified_at,deleted) VALUES (?,?,?,?,?,?,'h',?,?,0)",
+			[
+				id,
+				threadId,
+				role,
+				content,
+				extra.toolName ?? null,
+				extra.metadata ?? null,
+				createdAt,
+				createdAt,
+			],
+		);
+		return id;
+	};
+
+	const now = () => new Date().toISOString();
+
+	const run = async (config: Partial<AgentLoopConfig> = {}, Loop = MainAgentLoop) => {
+		const ctx = {
+			db,
+			siteId: SITE,
+			hostName: "h",
+			turnStateStore: store,
+			eventBus: { on() {}, off() {}, emit() {} },
+			optionalConfig: {
+				sync: { ok: true, value: { relay: relaySchema.parse({ first_token_timeout_ms: 100 }) } },
+			},
+			logger: {
+				debug() {},
+				warn() {},
+				error() {},
+				info(message: string, fields?: Record<string, unknown>) {
+					onLog(message);
+					if (message === "[agent-loop] Cache path selected")
+						paths.push({ path: String(fields?.path), reason: String(fields?.reason) });
+				},
+			},
+		} as unknown as AppContext;
+		const sandbox = { exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) };
+		const loop = new Loop(ctx, sandbox, router, {
+			threadId,
+			userId: "u",
+			...config,
+		} as AgentLoopConfig);
+		return loop.run();
+	};
+
+	const probeTools = () => ({
+		toolRegistry: new Map([
+			[
+				"probe",
+				{
+					kind: "builtin" as const,
+					toolDefinition: {
+						type: "function" as const,
+						function: { name: "probe", description: "p", parameters: { type: "object" } },
+					},
+					execute: async () => {
+						onProbe();
+						return "probed";
+					},
+				},
+			],
+		]),
+	});
+
+	it("does not send redacted text from a warm thread", async () => {
+		const secretId = add("user", SECRET, at(1));
+		await run();
+		expect(backend.lastWire()).toContain(SECRET);
+
+		add("user", "second", now());
+		await run();
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(backend.lastWire()).toContain(SECRET);
+
+		expect(redactMessage(db, secretId, SITE).ok).toBe(true);
+		add("user", "third", now());
+		await run();
+		expect(backend.lastWire()).not.toContain(SECRET);
+		expect(backend.lastWire()).toContain("[redacted]");
+		expect(paths[2]).toEqual({ path: "cold", reason: "history-changed" });
+
+		// One rebuild, then warm again.
+		add("user", "fourth", now());
+		await run();
+		expect(paths[3]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(backend.lastWire()).not.toContain(SECRET);
+	});
+
+	it("does not send text of a message deleted after it was cached", async () => {
+		const id = add("user", SECRET, at(1));
+		await run();
+		db.run("UPDATE messages SET deleted = 1, modified_at = ? WHERE id = ?", [now(), id]);
+		add("user", "next", now());
+		await run();
+		expect(backend.lastWire()).not.toContain(SECRET);
+	});
+
+	it("honors a redaction whose synced modified_at predates the cached assembly", async () => {
+		const id = add("user", SECRET, at(1));
+		await run();
+		db.run("UPDATE messages SET content = '[redacted]', modified_at = ? WHERE id = ?", [at(2), id]);
+		add("user", "next", now());
+		await run();
+		expect(backend.lastWire()).not.toContain(SECRET);
+	});
+
+	it("stops sending a message redacted while a run is between model calls", async () => {
+		const id = add("user", SECRET, at(1));
+		add("user", "use the probe", at(2));
+		backend.script.push(() => toolCall("call-1"));
+		onProbe = () => redactMessage(db, id, SITE);
+		await run(probeTools());
+		expect(backend.calls).toHaveLength(2);
+		expect(JSON.stringify(backend.calls[0].messages)).toContain(SECRET);
+		expect(backend.lastWire()).not.toContain(SECRET);
+		expect(backend.lastWire()).toContain("probed");
+	});
+
+	it("shows a background result whose placeholder another turn already cached", async () => {
+		add("user", "start it", at(1));
+		add(
+			"tool_call",
+			JSON.stringify([{ type: "tool_use", id: "bg", name: "probe", input: {} }]),
+			at(2),
+		);
+		add("tool_result", "placeholder: running", at(3), {
+			toolName: "bg",
+			metadata: '{"background":true}',
+		});
+		await run();
+		expect(backend.lastWire()).toContain("placeholder: running");
+
+		resolveDeferredToolResult(db, threadId, "bg", "the background answer", false, SITE);
+		await run();
+		expect(backend.lastWire()).toContain("the background answer");
+		expect(backend.lastWire()).not.toContain("placeholder: running");
+	});
+
+	it("stays warm when a background result lands on a row the delta still has to read", async () => {
+		add("user", "hello", at(1));
+		await run();
+		add(
+			"tool_call",
+			JSON.stringify([{ type: "tool_use", id: "bg", name: "probe", input: {} }]),
+			now(),
+		);
+		add("tool_result", "placeholder: running", now(), { toolName: "bg" });
+		resolveDeferredToolResult(db, threadId, "bg", "the background answer", false, SITE);
+		await run();
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(backend.lastWire()).toContain("the background answer");
+	});
+
+	it("shows an older row that synced in after the thread was cached", async () => {
+		add("user", "first", at(1));
+		add("user", "newest question", at(10));
+		await run();
+		add("user", "written earlier on another host", at(5));
+		await run();
+		const wire = backend.lastWire();
+		expect(wire).toContain("written earlier on another host");
+		expect(wire.indexOf("written earlier")).toBeLessThan(wire.indexOf("newest question"));
+		expect(paths[1]).toEqual({ path: "cold", reason: "history-changed" });
+	});
+
+	it("shows a row that shares the cursor's millisecond", async () => {
+		add("user", "first", "2999-01-01T00:00:00.000Z");
+		await run();
+		add("user", "same millisecond", "2999-01-01T00:00:00.000Z");
+		await run();
+		expect(backend.lastWire()).toContain("same millisecond");
+		expect(backend.lastWire().split("same millisecond")).toHaveLength(2);
+		expect(paths[1]).toEqual({ path: "cold", reason: "history-changed" });
+	});
+
+	it("keeps cached bytes for metadata stamps and for edits in other threads", async () => {
+		const id = add("user", "first", at(1));
+		await run();
+		const prefix = JSON.stringify(backend.calls[0].messages[0]);
+		const system = backend.calls[0].system;
+
+		writeMessageMetadata(db, id, { discord_delivery: "x" }, SITE);
+		db.run(
+			"INSERT INTO messages (id,thread_id,role,content,host_origin,created_at,modified_at,deleted) VALUES ('other','other-thread','user','x','h',?,?,0)",
+			[at(1), at(1)],
+		);
+		redactMessage(db, "other", SITE);
+		add("user", "second", now());
+		await run();
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(JSON.stringify(backend.calls[1].messages[0])).toBe(prefix);
+		expect(backend.calls[1].system).toBe(system);
+	});
+
+	it("applies a persona edit on the next turn of a warm thread", async () => {
+		const setPersona = (value: string) =>
+			db.run(
+				"INSERT OR REPLACE INTO cluster_config (key,value,modified_at) VALUES ('persona',?,?)",
+				[value, now()],
+			);
+		setPersona("PERSONA-ONE");
+		add("user", "first", at(1));
+		await run();
+		expect(backend.lastWire()).toContain("PERSONA-ONE");
+		setPersona("PERSONA-TWO");
+		add("user", "second", now());
+		await run();
+		expect(backend.lastWire()).toContain("PERSONA-TWO");
+		expect(backend.lastWire()).not.toContain("PERSONA-ONE");
+		expect(paths[1]).toEqual({ path: "cold", reason: "persona-change" });
+	});
+
+	it("does not start a normal turn from a no-history run's context", async () => {
+		add("user", "earlier conversation", at(1));
+		await run({ noHistory: true });
+		expect(backend.lastWire()).not.toContain("earlier conversation");
+		add("user", "normal turn", now());
+		await run();
+		expect(backend.lastWire()).toContain("earlier conversation");
+	});
+
+	it("does not let a no-history run replace a normal turn's warm state", async () => {
+		add("user", "earlier conversation", at(1));
+		await run();
+		const stored = store.get(threadId);
+		await run({ noHistory: true });
+		expect(store.get(threadId)).toBe(stored);
+	});
+
+	it("rebuilds the frame when the thread's model changes mid-run", async () => {
+		const second = new CapturingBackend(true, 100_000);
+		router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				["model-a", backend],
+				["model-b", second],
+			]),
+			"model-a",
+		);
+		add(
+			"user",
+			JSON.stringify([
+				{ type: "text", text: "look" },
+				{ type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } },
+			]),
+			at(1),
+		);
+		db.run("UPDATE threads SET model_hint = 'model-a' WHERE id = ?", [threadId]);
+		// Routing demands vision only for images in the five newest rows.
+		for (let i = 2; i < 8; i++) add("user", `text ${i}`, at(i));
+		backend.script.push(() => toolCall("call-1"));
+		onProbe = () => db.run("UPDATE threads SET model_hint = 'model-b' WHERE id = ?", [threadId]);
+		await run({ modelId: "model-a", ...probeTools() });
+
+		expect(backend.calls).toHaveLength(1);
+		expect(JSON.stringify(backend.calls[0].messages)).not.toContain("aGVsbG8=");
+		expect(second.calls).toHaveLength(1);
+		expect(second.lastWire()).toContain("aGVsbG8=");
+		expect(second.lastWire()).toContain("probed");
+		const debug = db.query("SELECT context_debug FROM turns WHERE model_id = 'model-b'").get() as {
+			context_debug: string;
+		};
+		expect(JSON.parse(debug.context_debug).contextWindow).toBe(100_000);
+	});
+
+	describe("an edit between attempts of one model call", () => {
+		let secretId: string;
+		const redact = () => {
+			expect(redactMessage(db, secretId, SITE).ok).toBe(true);
+		};
+		const wire = (call: number) => JSON.stringify(backend.calls[call]?.messages);
+		const expectRedactedRetry = () => {
+			expect(backend.calls).toHaveLength(2);
+			expect(wire(0)).toContain(SECRET);
+			expect(wire(1)).toContain("[redacted]");
+			expect(wire(1)).not.toContain(SECRET);
+		};
+		const failWith = (error: Error) => () => {
+			redact();
+			throw error;
+		};
+		beforeEach(() => {
+			secretId = add("user", SECRET, at(1));
+		});
+
+		it("is honored by the first attempt of the first call", async () => {
+			let done = false;
+			await run({
+				onActivity: () => {
+					if (!done) redact();
+					done = true;
+				},
+			});
+			expect(backend.calls).toHaveLength(1);
+			expect(wire(0)).toContain("[redacted]");
+			expect(wire(0)).not.toContain(SECRET);
+		});
+
+		it("is honored when it lands while the provider counts tokens", async () => {
+			backend.countTokens = async () => {
+				redact();
+				return 10;
+			};
+			await run();
+			expect(backend.calls).toHaveLength(1);
+			expect(wire(0)).not.toContain(SECRET);
+		});
+
+		/** Fires once the run has started, then calls `onRebuild` as each rebuild finishes. */
+		const redactThenOnRebuild = (onRebuild: (rebuilds: number) => void) => {
+			let rebuilds = 0;
+			let started = false;
+			onLog = (message) => {
+				if (started && message === "[agent-loop] Context assembled") onRebuild(++rebuilds);
+			};
+			return {
+				onActivity: () => {
+					if (!started) redact();
+					started = true;
+				},
+			};
+		};
+
+		it("causes one more rebuild when another edit lands during the first", async () => {
+			const otherId = add("user", "another secret", at(2));
+			let total = 0;
+			await run(
+				redactThenOnRebuild((rebuilds) => {
+					total = rebuilds;
+					if (rebuilds === 1) redactMessage(db, otherId, SITE);
+				}),
+			);
+			expect(total).toBe(2);
+			expect(backend.calls).toHaveLength(1);
+			expect(wire(0)).not.toContain(SECRET);
+			expect(wire(0)).not.toContain("another secret");
+		});
+
+		it("stops rebuilding and sends nothing once the run is cancelled", async () => {
+			const controller = new AbortController();
+			const busyId = add("user", "busy", at(2));
+			let total = 0;
+			await run({
+				abortSignal: controller.signal,
+				...redactThenOnRebuild((rebuilds) => {
+					total = rebuilds;
+					if (rebuilds === 2) controller.abort();
+					// Without the abort check the loop would never end; five is enough to show it.
+					if (rebuilds < 5)
+						db.run("UPDATE messages SET content = ? WHERE id = ?", [`edit ${rebuilds}`, busyId]);
+				}),
+			});
+			expect(total).toBe(2);
+			expect(backend.calls).toHaveLength(0);
+		});
+
+		it("is not sent when the run is cancelled while the provider counts tokens", async () => {
+			const controller = new AbortController();
+			backend.countTokens = async () => {
+				redact();
+				controller.abort();
+				return 10;
+			};
+			await run({ abortSignal: controller.signal });
+			expect(backend.calls).toHaveLength(0);
+		});
+
+		it("is honored by a transient-error retry", async () => {
+			backend.script.push(failWith(new LLMError("server error", "p", 503)));
+			await run();
+			expectRedactedRetry();
+		});
+
+		it("is honored by a 429 retry", async () => {
+			backend.script.push(failWith(new LLMError("slow down", "p", 429, undefined, 1)));
+			await run();
+			expectRedactedRetry();
+		});
+
+		it("is honored by an auth-refresh retry", async () => {
+			backend.script.push(() => {
+				throw new LLMError("unauthorized", "p", 401);
+			});
+			backend.refreshAuth = async () => {
+				redact();
+				return true;
+			};
+			await run();
+			expectRedactedRetry();
+		});
+
+		it("is honored by a silence-timeout retry", async () => {
+			backend.script.push((params) => {
+				redact();
+				return new Promise((_resolve, reject) =>
+					params.signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+				);
+			});
+			await run({ silenceTimeoutMs: 50 });
+			expectRedactedRetry();
+		});
+
+		it("is honored by an auxiliary loop's retry", async () => {
+			backend.script.push(failWith(new LLMError("slow down", "p", 429, undefined, 1)));
+			await run({}, AuxAgentLoop as never);
+			expectRedactedRetry();
+		});
+
+		it("is honored by the next relay host", async () => {
+			for (const site of ["peer-1", "peer-2"]) {
+				db.run(
+					"INSERT INTO hosts (site_id,host_name,models,work_spool_capable,online_at,modified_at,deleted) VALUES (?,?,?,1,?,?,0)",
+					[
+						site,
+						site,
+						JSON.stringify([
+							{
+								id: "m1",
+								logical_model: "m1",
+								route_id: `${site}:p:m1`,
+								capabilities: backend.capabilities(),
+							},
+						]),
+						now(),
+						now(),
+					],
+				);
+			}
+			let done = false;
+			onLog = (message) => {
+				if (done || message !== "RELAY_STREAM: request enqueued") return;
+				done = true;
+				redact();
+			};
+			await run({ modelId: "m1" });
+			const payloads = (
+				db
+					.query(
+						"SELECT payload FROM durable_work WHERE kind = 'inference' ORDER BY created_at, rowid",
+					)
+					.all() as Array<{ payload: string }>
+			)
+				.map((row) => row.payload)
+				.filter((payload) => !payload.includes("You are maintaining a running summary"));
+			expect(payloads.map((payload) => JSON.parse(payload).route_id)).toEqual([
+				"peer-1:p:m1",
+				"peer-2:p:m1",
+			]);
+			expect(payloads[0]).toContain(SECRET);
+			expect(payloads[1]).toContain("[redacted]");
+			expect(payloads[1]).not.toContain(SECRET);
+		});
+	});
+});

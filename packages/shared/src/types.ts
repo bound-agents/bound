@@ -1475,8 +1475,13 @@ export interface ContextDebugInfo {
 	 *   `truncationTargetTokens` even after in-place compaction fired (or
 	 *   none was applicable).
 	 * - `"no-history"` — `noHistory` task threads always cold-assemble.
-	 * - `"session-prompt-change"` — the session-frozen prompt bytes changed,
-	 *   appeared, or were cleared since the cached turn state was built.
+	 * - `"session-prompt-change"` — the session-frozen prompt bytes or the
+	 *   model's prompt suffix/additions changed, appeared, or were cleared since
+	 *   the cached turn state was built.
+	 * - `"persona-change"` — the persona or configured agent name changed.
+	 * - `"model-change"` — the resolved model or its vision support changed.
+	 * - `"history-changed"` — a message the cached state already covers was
+	 *   edited, redacted or removed, or an older one arrived late.
 	 *
 	 * Warm-side reasons:
 	 * - `"warm-eligible"` — warm path ran to completion within budget.
@@ -1488,6 +1493,9 @@ export interface ContextDebugInfo {
 		| "cache-expired"
 		| "tool-change"
 		| "session-prompt-change"
+		| "persona-change"
+		| "model-change"
+		| "history-changed"
 		| "orphaned-tool-call"
 		| "purge-message"
 		| "budget-exceeded"

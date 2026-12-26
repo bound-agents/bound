@@ -1,7 +1,59 @@
+import type { ThreadHistoryMark } from "@bound/core";
 import type { LLMMessage, ToolDefinition } from "@bound/llm";
-import type { ContextReductionReport, ContextSection } from "@bound/shared";
+import type { ContextDebugInfo, ContextReductionReport, ContextSection } from "@bound/shared";
 import { compareBytewise } from "@bound/shared";
 import type { AnnotationState } from "./annotation/annotate";
+
+/**
+ * Inputs baked into a cached prompt and its message projection, other than the
+ * message rows. Any difference, including appearing or being cleared, means the
+ * cached state must be rebuilt.
+ */
+export interface WarmStateKey {
+	/** Hash of the tool definitions the model receives. */
+	toolFingerprint: string;
+	/** `cluster_config['persona']`; `null` when unset. */
+	persona: string | null;
+	/** `cluster_config['agent_name']` (#349); `null` when unset. */
+	agentName: string | null;
+	/** Session-frozen prompt bytes (boundless git-context and context-files). */
+	frozenSessionPrompt: string | undefined;
+	/** Per-route suffix plus the model's prompt additions (#568). */
+	systemPromptSuffix: string | undefined;
+	/** Resolved model whose provider-facing projection produced the messages. */
+	modelId: string | undefined;
+	/** Vision support used when image blocks were projected. */
+	vision: boolean | undefined;
+}
+
+type ColdReason = NonNullable<ContextDebugInfo["cachePathReason"]>;
+
+const KEY_CHANGE_REASONS: Record<keyof WarmStateKey, ColdReason> = {
+	toolFingerprint: "tool-change",
+	persona: "persona-change",
+	agentName: "persona-change",
+	frozenSessionPrompt: "session-prompt-change",
+	systemPromptSuffix: "session-prompt-change",
+	modelId: "model-change",
+	vision: "model-change",
+};
+
+/**
+ * The one rule for reusing warm state: the key is equal and no message row the
+ * state was built from has changed. Returns why it is stale, or undefined when
+ * it is still valid.
+ */
+export function warmStateStaleReason(
+	cached: CachedTurnState | undefined,
+	current: WarmStateKey,
+	historyUnchanged: (mark: ThreadHistoryMark) => boolean,
+): ColdReason | undefined {
+	if (!cached) return "no-stored-state";
+	for (const field of Object.keys(KEY_CHANGE_REASONS) as Array<keyof WarmStateKey>) {
+		if (cached.key[field] !== current[field]) return KEY_CHANGE_REASONS[field];
+	}
+	return historyUnchanged(cached.history) ? undefined : "history-changed";
+}
 
 export interface CachedTurnState {
 	/** The stored messages array from the previous turn */
@@ -12,8 +64,10 @@ export interface CachedTurnState {
 	cacheMessagePositions: number[];
 	/** Index of the fixed cache message (set on cold path, never moves while warm) */
 	fixedCacheIdx: number;
-	/** created_at of the last message in the stored array (for DB delta query) */
-	lastMessageCreatedAt: string;
+	/** Message rows the stored array was built from; later rows are the warm delta. */
+	history: ThreadHistoryMark;
+	/** Every other input it was built from. */
+	key: WarmStateKey;
 	/**
 	 * The AssemblyClock instant (epoch ms) the stored messages were annotated
 	 * with. Reused on warm hits so a delegated warm turn ships the SAME nowMs the
@@ -24,29 +78,6 @@ export interface CachedTurnState {
 	assemblyNowMs?: number;
 	/** Cold row-converter state, continued only by appended rows. */
 	annotationState?: AnnotationState;
-	/**
-	 * Session-frozen prompt bytes baked into `systemPrompt` (boundless
-	 * git-context + context-files). Any change, including appearing or being
-	 * cleared, triggers the cold path. Undefined when the session sent none.
-	 */
-	frozenSessionPrompt?: string;
-	/**
-	 * Composed model prompt additions (#568) baked into `systemPrompt`. A change
-	 * (an edit, attach/detach, or group membership shift) triggers the cold path.
-	 */
-	modelPromptAdditions?: string;
-	/** Hash of tool definitions — change triggers cold path */
-	toolFingerprint: string;
-	/**
-	 * Configured main-agent display name (`cluster_config['agent_name']`, #349)
-	 * baked into the cached static system prompt; `null` when unset. A change
-	 * triggers the cold path so the warm path never reuses a stale name.
-	 */
-	agentName: string | null;
-	/** Resolved model id whose provider-facing projection produced this cache. */
-	modelId?: string;
-	/** Vision support used when image blocks were projected into cached messages. */
-	vision?: boolean;
 	/**
 	 * Section breakdown captured from the cold-path build. Reused on warm hits
 	 * so context_debug.sections stays populated across the warm-path lifecycle.

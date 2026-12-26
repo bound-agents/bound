@@ -3924,13 +3924,14 @@ export class RelayProcessor {
 		// Resolve task-level settings (type, no_history, system_prompt_addition) from the owning task, if any.
 		const owningTask = this.db
 			.query(
-				"SELECT id, type, no_history, system_prompt_addition FROM tasks WHERE thread_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 1",
+				"SELECT id, type, no_history, system_prompt_addition, claimed_at FROM tasks WHERE thread_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 1",
 			)
 			.get(req.threadId) as {
 			id: string;
 			type: string;
 			no_history: number;
 			system_prompt_addition: string | null;
+			claimed_at: string | null;
 		} | null;
 
 		// #560: same resettable inactivity watchdog as interactive turns
@@ -3966,6 +3967,8 @@ export class RelayProcessor {
 			taskType: owningTask?.type,
 			modelId: threadModelId,
 			noHistory: owningTask?.no_history === 1,
+			// Captured so a no-history frame can be re-read mid-run (#884).
+			runStartedAt: owningTask?.claimed_at ?? new Date().toISOString(),
 			systemPromptAddition: owningTask?.system_prompt_addition ?? undefined,
 			shouldYield,
 			abortSignal: watchdog.signal,

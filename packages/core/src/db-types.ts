@@ -220,6 +220,12 @@ export const BOUND_TABLE_COLUMNS = {
 		agent_id: "text?",
 		context: "text?",
 	},
+	message_edits: {
+		seq: "integer",
+		message_id: "text",
+		thread_id: "text",
+		created_at: "text",
+	},
 	messages: {
 		id: "text",
 		thread_id: "text",

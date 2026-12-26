@@ -766,6 +766,50 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 		WHERE deleted = 0
 	`);
 
+	// message_edits (non-replicated, local-only, #884): the latest in-place change
+	// to each message's rendered columns. An edit keeps `created_at`, so a cached
+	// context cannot see it from the message rows alone. Triggers cover every
+	// writer: local updates, sync replay and snapshot apply. Metadata is left out
+	// so delivery stamps do not count as edits. DELETE then INSERT, not REPLACE:
+	// the firing statement's conflict policy would override a trigger's REPLACE.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS message_edits (
+			seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id TEXT NOT NULL UNIQUE,
+			thread_id  TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		) STRICT
+	`);
+	db.run(`
+		CREATE INDEX IF NOT EXISTS idx_message_edits_thread
+		ON message_edits(thread_id, seq, created_at)
+	`);
+	const recordMessageEdit = `
+		DELETE FROM message_edits WHERE message_id = OLD.id;
+		INSERT INTO message_edits (message_id, thread_id, created_at)
+		VALUES (OLD.id, OLD.thread_id, OLD.created_at);
+	`;
+	const renderedColumns = [
+		"thread_id",
+		"role",
+		"content",
+		"model_id",
+		"tool_name",
+		"created_at",
+		"deleted",
+	];
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS message_edits_update
+		AFTER UPDATE OF ${renderedColumns.join(", ")} ON messages
+		WHEN ${renderedColumns.map((column) => `OLD.${column} IS NOT NEW.${column}`).join(" OR ")}
+		BEGIN ${recordMessageEdit} END
+	`);
+	db.run(`
+		CREATE TRIGGER IF NOT EXISTS message_edits_delete
+		AFTER DELETE ON messages
+		BEGIN ${recordMessageEdit} END
+	`);
+
 	db.run(`
 		CREATE TABLE IF NOT EXISTS semantic_memory (
 			id              TEXT PRIMARY KEY,

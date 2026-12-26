@@ -145,6 +145,7 @@ const SCOPED_FORBIDDEN_TABLES: ReadonlySet<string> = new Set([
 	"sqlite_stat4",
 	"daily_summary",
 	"snapshot_applied_rows",
+	"message_edits",
 ]);
 
 /**

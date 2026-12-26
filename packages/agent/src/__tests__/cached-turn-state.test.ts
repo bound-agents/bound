@@ -192,9 +192,16 @@ describe("TurnStateStore isolation from caller mutation", () => {
 			systemPrompt: "sys",
 			cacheMessagePositions: [],
 			fixedCacheIdx: -1,
-			lastMessageCreatedAt: "2026-04-23T10:00:00Z",
-			toolFingerprint: "fp",
-			agentName: null,
+			history: { lastMessageCreatedAt: "2026-04-23T10:00:00Z", liveCount: 2, editSeq: 0 },
+			key: {
+				toolFingerprint: "fp",
+				persona: null,
+				agentName: null,
+				frozenSessionPrompt: undefined,
+				systemPromptSuffix: undefined,
+				modelId: "m",
+				vision: false,
+			},
 		});
 
 		// Then inside the loop body: `llmMessages = storedMessages;

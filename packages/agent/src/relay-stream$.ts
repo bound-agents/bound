@@ -92,6 +92,11 @@ export interface RelayStreamOptions {
 	 * it never delays user-visible completion.
 	 */
 	lateTraceDrainMs?: number;
+	/**
+	 * Called before each host is contacted; returns the payload to send it. Lets
+	 * the caller drop message text that was edited while an earlier host ran.
+	 */
+	refreshPayload?: () => Promise<InferenceRequestPayload>;
 	scheduler?: SchedulerLike;
 }
 
@@ -625,6 +630,7 @@ export function createRelayStream$(
 	 * this host already emitted a model chunk downstream (no safe retry after).
 	 */
 	const attemptHost = (
+		payload: InferenceRequestPayload,
 		host: EligibleHost,
 		attempt: { delivered: boolean; receivedActivity: boolean },
 		streamId: string,
@@ -869,16 +875,17 @@ export function createRelayStream$(
 			exhaustionErrors.add(err);
 			return err;
 		});
+		const refreshPayload = options?.refreshPayload;
 		const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
-			(next$, host, hostIndex) =>
-				defer(() => {
+			(next$, host, hostIndex) => {
+				const attempt$ = (hostPayload: InferenceRequestPayload) => {
 					const streamId = randomUUID();
 					const routeKey = relayHostRouteKey(host);
 					const attempt = { delivered: false, receivedActivity: false };
 					attemptedRouteKeys.push(routeKey);
 					// defer(): a synchronous dispatch failure (typed routing error) is
 					// still this route's outcome.
-					return defer(() => attemptHost(host, attempt, streamId)).pipe(
+					return defer(() => attemptHost(hostPayload, host, attempt, streamId)).pipe(
 						catchError((err) => {
 							if (attempt.delivered) anyDelivered = true;
 							const nextHostAvailable = hostIndex + 1 < eligibleHosts.length;
@@ -934,7 +941,12 @@ export function createRelayStream$(
 							return next$;
 						}),
 					);
-				}),
+				};
+				// A failed refresh is a local fault, so it is never this route's outcome.
+				return defer(() =>
+					refreshPayload ? from(refreshPayload()).pipe(mergeMap(attempt$)) : attempt$(payload),
+				);
+			},
 			exhausted$,
 		);
 

@@ -331,6 +331,7 @@ describe("scoped query isolation (#843)", () => {
 		"table_bucket_digests",
 		"daily_summary",
 		"snapshot_applied_rows",
+		"message_edits",
 	])("refuses %s, which is derived from every user's rows", (table) => {
 		expect(alice(`SELECT * FROM ${table}`)).toStartWith("Error: permission denied");
 		expect(alice(`SELECT count(*) FROM main.${table}`)).toStartWith("Error: permission denied");

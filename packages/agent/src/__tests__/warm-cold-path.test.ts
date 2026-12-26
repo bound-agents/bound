@@ -221,6 +221,17 @@ describe("warm-cold-path", () => {
 			} as unknown as AppContext;
 		}
 
+		/** Key a turn with no tools, persona or prompt additions computes for the mock router. */
+		const seededKey = (): CachedTurnState["key"] => ({
+			toolFingerprint: computeToolFingerprint(undefined),
+			persona: null,
+			agentName: null,
+			frozenSessionPrompt: undefined,
+			systemPromptSuffix: undefined,
+			modelId: "claude-opus",
+			vision: false,
+		});
+
 		function createMockSandbox() {
 			return {
 				calls: [] as string[],
@@ -1078,7 +1089,7 @@ describe("warm-cold-path", () => {
 		});
 
 		it("B3 MainAgentLoop carries annotation state and frozen clock across consecutive reused-ID warm turns", async () => {
-			const at = new Date().toISOString();
+			const at = "2019-12-31T00:00:00.000Z";
 			globalDb.run(
 				"INSERT INTO threads (id,user_id,interface,host_origin,created_at,last_message_at,modified_at) VALUES (?,?,'web','h',?,?,?)",
 				[globalThreadId, globalUserId, at, at, at],
@@ -1112,7 +1123,7 @@ describe("warm-cold-path", () => {
 				make("seed-result", "tool_result", "seed", "model-a", at, callId),
 				make("seed-answer", "assistant", "seed", "model-a", at),
 			];
-			const nowMs = Date.UTC(2040, 11, 31);
+			const nowMs = Date.UTC(2020, 11, 31);
 			const messages = annotateMessages({ messages: seed, state, nowMs });
 			const store = new InMemoryTurnStateStore<CachedTurnState>();
 			store.set(globalThreadId, {
@@ -1120,11 +1131,10 @@ describe("warm-cold-path", () => {
 				systemPrompt: "You are an assistant.",
 				fixedCacheIdx: -1,
 				cacheMessagePositions: [],
-				lastMessageCreatedAt: at,
+				history: { lastMessageCreatedAt: at, liveCount: 0, editSeq: 0 },
 				assemblyNowMs: nowMs,
 				annotationState: state,
-				toolFingerprint: computeToolFingerprint(undefined),
-				agentName: null,
+				key: seededKey(),
 			});
 			for (let turn = 0; turn < 3; turn++) {
 				const backend = new MockLLMBackend();
@@ -1133,7 +1143,7 @@ describe("warm-cold-path", () => {
 				const priorState = structuredClone(cached.annotationState);
 				const model = `model-${turn}`;
 				const stamp = (offset: number) =>
-					new Date(Date.UTC(2040, 0, 1, 0, turn, offset)).toISOString();
+					new Date(Date.UTC(2020, 0, 1, 0, turn, offset)).toISOString();
 				const delta = [
 					make(`call-${turn}`, "tool_call", callBody, model, stamp(0)),
 					make(`result-${turn}`, "tool_result", "payload", model, stamp(1), callId),
@@ -1196,6 +1206,10 @@ describe("warm-cold-path", () => {
 				expect(advanced.lastToolCallMsgId).toBe(`call-${turn}${globalThreadId}`);
 				expect(advanced.knownToolUseIds.has(callId)).toBe(true);
 				expect(cached.annotationState).toEqual(priorState);
+				// Drop the loop's own wall-clock reply so the next fixed-date delta is still newest.
+				globalDb.run("DELETE FROM messages WHERE thread_id = ? AND created_at > '2021'", [
+					globalThreadId,
+				]);
 			}
 		});
 
@@ -1342,7 +1356,8 @@ describe("warm-cold-path", () => {
 
 				// The rebuild absorbs the late result, so the turn after it is warm again.
 				const rebuilt = store.get(globalThreadId) as CachedTurnState;
-				const nextAt = Math.max(Date.now(), Date.parse(rebuilt.lastMessageCreatedAt)) + 1000;
+				const nextAt =
+					Math.max(Date.now(), Date.parse(rebuilt.history.lastMessageCreatedAt)) + 1000;
 				add(randomUUID(), "user", "turn after rebuild", new Date(nextAt).toISOString());
 				const nextBackend = new MockLLMBackend();
 				nextBackend.setTextResponse("still warm");
@@ -1693,9 +1708,12 @@ describe("warm-cold-path", () => {
 				systemPrompt: "You are an assistant.",
 				cacheMessagePositions: [seededMessages.length - 1],
 				fixedCacheIdx: seededMessages.length - 1,
-				lastMessageCreatedAt: new Date(Date.now() - 5_000).toISOString(),
-				toolFingerprint: computeToolFingerprint(undefined),
-				agentName: null,
+				history: {
+					lastMessageCreatedAt: new Date(Date.now() - 5_000).toISOString(),
+					liveCount: 1,
+					editSeq: 0,
+				},
+				key: seededKey(),
 				debugSections: [],
 			});
 
