@@ -529,6 +529,87 @@ describe("MainAgentLoop.relayDeferredClientTool (remote session host)", () => {
 			expect(rebuilds).toBe(0);
 		});
 
+		for (const [deleted, forceRebuild] of [
+			[0, false],
+			[1, false],
+			[1, true],
+		] as const) {
+			it(`does not double-count an arrived but unsettled reused-id result (deleted=${deleted}, rebuild=${forceRebuild}) (#896)`, async () => {
+				const db = makeDb();
+				const threadId = randomUUID();
+				const now = nowIso();
+				db.run(
+					"INSERT INTO hosts (site_id, host_name, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES ('remote-site', 'MSI', '[]', 1, ?, ?, 0)",
+					[now, now],
+				);
+				db.run(
+					"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, modified_at, deleted) VALUES ('s', 'conn-remote', ?, 'remote-site', ?, ?, 0)",
+					[threadId, now, now],
+				);
+				db.run(
+					"INSERT INTO messages (id,thread_id,role,content,created_at,modified_at,host_origin) VALUES ('question',?,'user','question',?,?,'h')",
+					[threadId, EARLY, EARLY],
+				);
+				const backend = new MockBackend();
+				backend.toolThenText("call-r", "client_read_file", { path: "/1" }, "unused");
+				const second = new MockBackend();
+				second.toolThenText("call-r", "client_read_file", { path: "/2" }, "done");
+				let relayed = 0;
+				let firstRowAt = "";
+				const seen: string[] = [];
+				const chat = backend.chat.bind(backend);
+				backend.chat = async function* (params?: { messages?: unknown }) {
+					seen.push(JSON.stringify(params?.messages ?? null));
+					if (seen.length === 2) {
+						// After the pre-call settlement probe, BEFORE the next relay's baseline.
+						// The row and tracked result now describe the SAME completed call.
+						db.run(
+							"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin) VALUES ('r1', ?, 'tool_result', '[redacted]', 'call-r', ?, ?, 'MSI')",
+							[threadId, firstRowAt, firstRowAt],
+						);
+					}
+					yield* seen.length === 1 ? chat(params) : second.chat(params);
+				};
+				const loop = new (class extends MainAgentLoop {
+					protected override async relayDeferredClientTool() {
+						relayed++;
+						if (relayed === 1) firstRowAt = nowIso();
+						else {
+							const at = nowIso();
+							db.run(
+								"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted) VALUES ('r2', ?, 'tool_result', '[redacted]', 'call-r', ?, ?, 'MSI', ?)",
+								[threadId, at, at, deleted],
+							);
+							if (forceRebuild)
+								db.run("UPDATE messages SET content = 'edited question' WHERE id = 'question'");
+						}
+						// First result agrees with the arrived row: settling it alone must
+						// not force a rebuild that would hide the second result's bad baseline.
+						return {
+							content: relayed === 1 ? "[redacted]" : "RESULT-2",
+							exitCode: 0,
+							durationMs: 0,
+							sessionPersisted: true,
+						};
+					}
+				})(
+					makeCtx(db, new TypedEventEmitter()),
+					{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+					makeRouter(backend),
+					{
+						threadId,
+						userId: "user-1",
+						clientTools: new Map([["client_read_file", clientToolDef]]),
+					},
+				);
+				expect((await loop.run()).error).toBeUndefined();
+				expect(relayed).toBe(2);
+				expect(seen).toHaveLength(3);
+				expect(seen[2]).not.toContain("RESULT-2");
+				if (forceRebuild) expect(seen[2]).toContain("edited question");
+			});
+		}
+
 		it("keeps a second unsynced result when the first row for a reused id arrives", async () => {
 			const db = makeDb();
 			const threadId = randomUUID();

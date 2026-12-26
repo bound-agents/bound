@@ -3881,13 +3881,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// its expiry; without it both sides used the 300s inference budget, so a
 				// 15s probe on a stalled satellite hung for minutes and the producer's
 				// timeout raced the session host's verdict.
-				// An earlier result for a reused id may still be waiting for its own row.
-				const awaitingRow = this.remotelyPersistedResults.filter(
+				// Reserve each earlier result's ordinal, not a row plus a pending count:
+				// its row can already have arrived without being settled yet (#896).
+				const pendingForId = this.remotelyPersistedResults.filter(
 					(result) => result.message.tool_use_id === toolCall.id,
-				).length;
+				);
 				rowsBeforeRelay.set(
 					toolCall,
-					countToolResultRows(this.ctx.db, this.config.threadId, toolCall.id) + awaitingRow,
+					Math.max(
+						countToolResultRows(this.ctx.db, this.config.threadId, toolCall.id),
+						...pendingForId.map((result) => result.rowsBefore + 1),
+					),
 				);
 				const remoteResult = await this.relayDeferredClientTool(
 					toolCall,
