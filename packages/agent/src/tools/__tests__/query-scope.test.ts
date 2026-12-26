@@ -162,13 +162,30 @@ describe("query conversation scope (#843)", () => {
 		);
 	});
 
-	it("still uses the messages and threads indexes", async () => {
+	it("mirrors the indexes the statement can use and fetches other columns by rowid", async () => {
 		const plan = await alice(
 			"EXPLAIN QUERY PLAN SELECT content FROM messages WHERE thread_id = 't-alice' AND deleted = 0 ORDER BY created_at",
 		);
-		expect(plan).toMatch(/USING INDEX idx_messages_(live_thread_created|thread)/);
-		expect(plan).toMatch(/USING (COVERING )?INDEX idx_threads_user/);
-		expect(plan).not.toMatch(/SCAN \S*messages\b(?! USING)/);
+		expect(plan).toMatch(
+			/SEARCH store USING COVERING INDEX idx_messages_(live_thread_created|thread) \(thread_id=\?\)/,
+		);
+		expect(plan).toContain("SEARCH source USING INTEGER PRIMARY KEY (rowid=?)");
+		expect(plan).not.toMatch(/SCAN|TEMP B-TREE/);
+	});
+
+	it("cancels a scoped statement at the budget and serves the next one", async () => {
+		const short = new QueryWorkerPool({ size: 1, budgetMs: 1_000 });
+		try {
+			const tool = createQueryTool(ctxFor("t-alice"), { pool: short });
+			const out = await tool.execute?.({
+				sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT count(*) FROM r, messages",
+			});
+			expect(String(out)).toStartWith("Error: query cancelled after exceeding the 1s");
+			expect(short.stats().replaced).toBe(1);
+		} finally {
+			short.close();
+		}
+		expect(await alice("SELECT count(*) AS n FROM messages")).toBe("n\n2\n");
 	});
 
 	it("reads everything for the operator, system threads, and system-owned tasks", async () => {

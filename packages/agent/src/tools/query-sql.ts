@@ -131,6 +131,27 @@ function validateStatement(stmt: Statement, sql: string): Validation {
 /** Tables the agent may not read at all (R-CS4). */
 const FORBIDDEN_TABLES: ReadonlySet<string> = new Set(["change_log", "durable_work"]);
 
+/**
+ * Tables a user-scoped caller may not read because their contents derive from
+ * every user's rows: per-row and per-bucket content hashes, which confirm a
+ * guess, the index samples `ANALYZE` stores on a STAT3/STAT4 build, daily usage
+ * totals, and the ids and times of replicated rows.
+ */
+const SCOPED_FORBIDDEN_TABLES: ReadonlySet<string> = new Set([
+	"row_state_hashes",
+	"table_bucket_digests",
+	"sqlite_stat3",
+	"sqlite_stat4",
+	"daily_summary",
+	"snapshot_applied_rows",
+]);
+
+/**
+ * Table-valued functions a user-scoped caller may not call: they compile SQL
+ * text built at run time, which the checks on the caller's own SQL never see.
+ */
+const SCOPED_FORBIDDEN_FUNCTIONS = ["bytecode", "tables_used"] as const;
+
 /** Secret columns the agent may not read (R-CS4). Other columns stay readable. */
 const SECRET_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["credentials", new Set(["ciphertext", "nonce"])],
@@ -172,7 +193,7 @@ const CONVERSATION_TABLE_SCOPES: ReadonlyArray<
 	],
 ];
 
-const CONVERSATION_TABLES: ReadonlySet<string> = new Set(
+export const CONVERSATION_TABLES: ReadonlySet<string> = new Set(
 	CONVERSATION_TABLE_SCOPES.map(([table]) => table),
 );
 
@@ -188,19 +209,85 @@ function sqlString(value: string): string {
 	return `'${value.replaceAll("'", "''")}'`;
 }
 
+function sqlName(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** Whether `sql` could name `identifier`. String and comment matches count too. */
+function mentions(sql: string, identifier: string): boolean {
+	return new RegExp(`\\b${identifier}\\b`, "i").test(sql);
+}
+
+interface StoreIndex {
+	name: string;
+	columns: Array<{ name: string; desc: number }>;
+}
+
 /**
- * Shadow each conversation table with a connection-local TEMP view over a
- * second attachment of the same file, filtered to the caller's threads.
+ * The source table's indexes, each cut to its leading columns that `sql`
+ * mentions, without the ones another index already covers. Partial indexes are
+ * mirrored without their predicate, which only makes them usable more often.
+ */
+function mirroredIndexes(roDb: Database, table: string, sql: string): StoreIndex[] {
+	const found: StoreIndex[] = [];
+	const indexes = roDb
+		.query("SELECT name FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?")
+		.all(table) as Array<{ name: string }>;
+	for (const { name } of indexes) {
+		const keys = roDb
+			.query(
+				`SELECT name, "desc" FROM pragma_index_xinfo(?, 'main') WHERE "key" = 1 ORDER BY seqno`,
+			)
+			.all(name) as Array<{ name: string | null; desc: number }>;
+		const columns: StoreIndex["columns"] = [];
+		for (const key of keys) {
+			if (key.name === null || !mentions(sql, key.name)) break;
+			columns.push({ name: key.name, desc: key.desc });
+		}
+		// SQLite reserves the `sqlite_` prefix of an automatic index.
+		if (columns.length > 0) found.push({ name: name.replace(/^sqlite_/, ""), columns });
+	}
+	const covers = (a: StoreIndex, b: StoreIndex) =>
+		b.columns.every((c, i) => c.name === a.columns[i]?.name && c.desc === a.columns[i]?.desc);
+	return found.filter(
+		(index, i) =>
+			!found.some(
+				(other, j) =>
+					i !== j && covers(other, index) && (other.columns.length > index.columns.length || j < i),
+			),
+	);
+}
+
+/**
+ * Shadow each scoped table the caller's SQL names with a connection-local TEMP
+ * view that cannot reach another user's rows.
+ *
+ * A view that filters the real table is not enough. SQLite does not promise to
+ * apply a view's WHERE before the outer query's expressions: it may flatten the
+ * view or push outer terms into it, and `MATERIALIZED` is documented as a
+ * non-binding hint. An expression that runs on a hidden row can report its value
+ * in an error message.
+ *
+ * So the ownership filter runs first, as its own statement holding none of the
+ * caller's SQL. It stores the rowids of the caller's rows, plus the indexed
+ * columns the SQL mentions, in a TEMP table. The view selects from that table
+ * and fetches every other column with a scalar subquery on the stored rowid, so
+ * every row the caller's expressions see comes from the store. One transaction
+ * covers the fill and the caller's statement, so both read the same snapshot.
+ *
  * Unqualified names resolve to `temp` first, so the caller's SQL reads the
  * views; `validateSecretReads` refuses any read of the `main` copies. The
- * attachment's name is random per statement, so the caller's SQL (fixed
- * before the name exists) cannot address the unfiltered attachment directly.
+ * attachment's name is random per statement. A running statement can discover
+ * it (`pragma_database_list`), but table names are resolved when a statement is
+ * compiled, so the caller's SQL, fixed before the name exists, cannot use it.
+ * `bytecode()` and `tables_used()` compile SQL at run time and are refused.
  */
 function installConversationScope(
 	roDb: Database,
 	filename: string,
 	scope: ConversationScope,
 	schema: string,
+	sql: string,
 ): void {
 	const present = new Set(
 		(
@@ -209,36 +296,58 @@ function installConversationScope(
 			}>
 		).map((row) => row.name),
 	);
+	// A table left out here has no view, so naming it reaches `main` and is refused.
+	// Without `threads` no row can be attributed to the caller: define no views.
+	const named = present.has("threads")
+		? CONVERSATION_TABLE_SCOPES.filter(([table]) => present.has(table) && mentions(sql, table))
+		: [];
+	if (named.length === 0) return;
 	const users = scope.userIds.map(sqlString).join(", ") || "NULL";
 	const owned = `SELECT id FROM ${schema}.threads WHERE user_id IN (${users})`;
 	roDb.exec("PRAGMA query_only = OFF");
 	try {
 		roDb.run(`ATTACH DATABASE ? AS ${schema}`, [filename]);
-		// Without `threads` no row can be attributed to the caller: define no
-		// views, so any conversation table that exists stays refused in `main`.
-		if (present.has("threads")) {
-			for (const [table, where] of CONVERSATION_TABLE_SCOPES) {
-				if (!present.has(table)) continue;
-				roDb.exec(
-					`CREATE TEMP VIEW ${table} AS SELECT * FROM ${schema}.${table} WHERE ${where(owned, users, schema)}`,
-				);
+		roDb.exec("BEGIN");
+		for (const [table, where] of named) {
+			const store = `${schema}_${table}`;
+			const columns = roDb
+				.query("SELECT name, type FROM pragma_table_info(?, 'main') ORDER BY cid")
+				.all(table) as Array<{ name: string; type: string }>;
+			const indexes = mirroredIndexes(roDb, table, sql);
+			const indexed = new Set(indexes.flatMap((index) => index.columns.map((c) => c.name)));
+			const stored = columns.filter((column) => indexed.has(column.name));
+			const storeColumns = [
+				"source_rowid INTEGER PRIMARY KEY",
+				...stored.map((c) => `${sqlName(c.name)} ${c.type}`),
+			];
+			const sourceColumns = ["rowid", ...stored.map((c) => sqlName(c.name))];
+			const ownedRows = `SELECT ${sourceColumns.join(", ")} FROM ${schema}.${table} WHERE ${where(owned, users, schema)}`;
+			roDb.exec(`CREATE TEMP TABLE ${store} (${storeColumns.join(", ")})`);
+			roDb.exec(`INSERT INTO temp.${store} ${ownedRows}`);
+			for (const index of indexes) {
+				const keys = index.columns.map((c) => `${sqlName(c.name)}${c.desc ? " DESC" : ""}`);
+				roDb.exec(`CREATE INDEX temp.${sqlName(index.name)} ON ${store} (${keys.join(", ")})`);
 			}
+			const selected = columns.map(({ name }) => {
+				const column = sqlName(name);
+				return indexed.has(name)
+					? `store.${column}`
+					: `(SELECT source.${column} FROM ${schema}.${table} AS source WHERE source.rowid = store.source_rowid) AS ${column}`;
+			});
+			roDb.exec(
+				`CREATE TEMP VIEW ${table} AS SELECT ${selected.join(", ")} FROM temp.${store} AS store`,
+			);
 		}
 	} finally {
 		roDb.exec("PRAGMA query_only = ON");
 	}
 }
 
-/** Drop the scope views and attachment. Throws when the connection cannot be restored. */
+/** Roll back the views and stores, then detach. Throws when the connection cannot be restored. */
 function removeConversationScope(roDb: Database, schema: string): void {
-	roDb.exec("PRAGMA query_only = OFF");
-	try {
-		for (const table of CONVERSATION_TABLES) roDb.exec(`DROP VIEW IF EXISTS temp.${table}`);
-		const attached = roDb.query("SELECT 1 FROM pragma_database_list WHERE name = ?").get(schema);
-		if (attached) roDb.exec(`DETACH DATABASE ${schema}`);
-	} finally {
-		roDb.exec("PRAGMA query_only = ON");
-	}
+	if (roDb.inTransaction) roDb.exec("ROLLBACK");
+	const attached = roDb.query("SELECT 1 FROM pragma_database_list WHERE name = ?").get(schema);
+	if (attached) roDb.exec(`DETACH DATABASE ${schema}`);
 }
 
 interface RootPageObject {
@@ -253,6 +362,7 @@ interface ExplainRow {
 	p1: number;
 	p2: number;
 	p3: number;
+	p4: string | null;
 }
 
 /**
@@ -281,6 +391,24 @@ function loadRootPageMap(roDb: Database): Map<number, RootPageObject> {
 }
 
 /**
+ * The `SCOPED_FORBIDDEN_FUNCTIONS` entry `program` opens, if any. `VOpen` names
+ * its virtual table only by address, so compare it with the address each
+ * function compiles to on this connection. Quoting, schema prefixes, and the
+ * same word in a string therefore make no difference.
+ */
+function forbiddenFunction(roDb: Database, program: ExplainRow[]): string | undefined {
+	const opened = (rows: ExplainRow[]) =>
+		rows.filter((op) => op.opcode === "VOpen").map((op) => op.p4);
+	const used = new Set(opened(program));
+	if (used.size === 0) return undefined;
+	return SCOPED_FORBIDDEN_FUNCTIONS.find((name) => {
+		if (!roDb.query("SELECT 1 FROM pragma_module_list WHERE name = ?").get(name)) return false;
+		using probe = roDb.prepare(`EXPLAIN SELECT * FROM main.${name}('SELECT 1')`);
+		return opened(probe.all() as ExplainRow[]).some((table) => used.has(table));
+	});
+}
+
+/**
  * Reject a statement whose compiled program reads a forbidden table or a secret
  * column (R-CS4). Resolution runs on the VDBE program (`EXPLAIN`), so aliases,
  * `SELECT *`, views, CTEs, and subqueries are all covered: every row read is an
@@ -305,6 +433,11 @@ function validateSecretReads(
 		explain.finalize();
 	}
 
+	const refused = scoped ? forbiddenFunction(roDb, program) : undefined;
+	if (refused) {
+		return { ok: false, message: `permission denied: ${refused}() is not available` };
+	}
+
 	const cursors = new Map<number, RootPageObject>();
 	for (const op of program) {
 		if (op.opcode !== "OpenRead" && op.opcode !== "ReopenIdx") continue;
@@ -312,7 +445,10 @@ function validateSecretReads(
 		if (Number(op.p3) !== 0) continue;
 		const object = rootPages.get(Number(op.p2));
 		if (!object) continue;
-		if (FORBIDDEN_TABLES.has(object.table)) {
+		if (
+			FORBIDDEN_TABLES.has(object.table) ||
+			(scoped && SCOPED_FORBIDDEN_TABLES.has(object.table))
+		) {
 			return { ok: false, message: `permission denied: table ${object.table} is not readable` };
 		}
 		// A scoped caller reaches conversation rows only through the TEMP views,
@@ -444,7 +580,7 @@ export function runReadOnlyQuery(
 	}
 	const schema = `conversation_scope_${crypto.randomUUID().replaceAll("-", "")}`;
 	try {
-		installConversationScope(roDb, filename, scope, schema);
+		installConversationScope(roDb, filename, scope, schema, sql);
 		return executeReadOnly(roDb, sql, true);
 	} catch (error) {
 		return { content: `Error: Query error: ${errorText(error)}` };
