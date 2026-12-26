@@ -73,39 +73,43 @@ async function connected() {
 	return { cluster, hub: cluster.hub, spoke };
 }
 
-test("#933 repeated backfills against one conflict log and hold the version once; a newer one is still sent", async () => {
+test("#933 repeated backfills against one conflict log the version once; a newer one is sent and joins its hole", async () => {
 	const { cluster, hub, spoke } = await connected();
 	const received = spyOn(hub.wsTransport, "handleChangelogPush");
 	const backfill = async () => {
 		backfillState(spoke.wsTransport).lastBackfillAt = 0;
 		return spoke.wsTransport.runBackfill();
 	};
-	const held = (n: number) =>
+	const held = (...versions: string[]) =>
 		waitFor({
-			description: `${n} held change(s) on the hub`,
-			observe: () => count(hub.db, "sync_replay_holes"),
-			isReady: (holes) => holes === n,
+			description: `held versions [${versions}] on the hub`,
+			observe: () =>
+				hub.db
+					.query<{ v: string }, []>("SELECT incoming_modified_at AS v FROM sync_replay_holes")
+					.all()
+					.map((hole) => hole.v),
+			isReady: (found) => found.join() === versions.join(),
 			timeoutMs: 5_000,
 		});
 	try {
 		putFixture(hub.db, file("owner", "occupied.txt"));
 		putFixture(spoke.db, file("b", "occupied.txt"));
 		expect((await backfill()).backfilled).toBe(1);
-		await held(1);
+		await held(OLD);
 		for (let round = 0; round < 3; round++) await backfill();
 		expect(count(spoke.db, "change_log")).toBe(1);
 		expect(count(hub.db, "sync_replay_holes")).toBe(1);
 
 		spoke.db.run("UPDATE files SET content = 'newer', modified_at = ? WHERE id = 'b'", [NEW]);
 		expect((await backfill()).backfilled).toBe(1);
-		await held(2);
+		await held(NEW);
 		await backfill();
 		expect(count(spoke.db, "change_log")).toBe(2);
 
 		release(hub.db);
 		spoke.wsTransport.retryUnacknowledgedChangelog(0);
 		spoke.wsTransport.retryUnacknowledgedChangelog(300_000);
-		await held(0);
+		await held();
 		expect(hub.db.query("SELECT content FROM files WHERE id = 'b'").get()).toEqual({
 			content: "newer",
 		});

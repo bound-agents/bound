@@ -9,7 +9,13 @@ import {
 	reconcileSyncRecoveryLocalState,
 	syncRecoveryConflictHeading,
 } from "@bound/core";
-import { type ChangeLogEntry, type SyncedTableName, TypedEventEmitter } from "@bound/shared";
+import {
+	type ChangeLogEntry,
+	HLC_ZERO,
+	type SyncedTableName,
+	TypedEventEmitter,
+} from "@bound/shared";
+import fc from "fast-check";
 import { getPeerCursor } from "../peer-cursor.js";
 import { applySnapshotRowsWithCounts, clearColumnCache, replayEvents } from "../reducers.js";
 import { MAX_REPLAY_HOLES_PER_PEER, retireSatisfiedReplayHoles } from "../replay-holes.js";
@@ -120,11 +126,199 @@ test("an older version of the row does not retire its newer hole; a newer versio
 	using db = seeded();
 	push(db, event(2, "b", "taken.txt"), event(4, "b", "taken.txt"));
 	expect(push(db, event(5, "b", "between.txt", 3))).toBeNull();
-	expect(holes(db)).toEqual([hlc(4)]);
+	expect(journal(db)).toEqual([[hlc(2), at(4)]]);
 	expect(push(db, event(6, "b", "newest.txt"))).toBe(hlc(6));
 	expect(holes(db)).toEqual([]);
 	expect(received(db)).toBe(hlc(6));
 });
+
+const journal = (db: Database) =>
+	db
+		.query(
+			"SELECT incoming_hlc, incoming_modified_at FROM sync_replay_holes ORDER BY incoming_hlc, row_id",
+		)
+		.values();
+
+test("#949 more than 10,000 versions of one conflicting row hold one bounded record", () => {
+	using db = seeded();
+	const time = (n: number) => new Date(Date.parse(at(2)) + n).toISOString();
+	const version = (n: number): ChangeLogEntry => ({
+		...event(2, "b"),
+		hlc: `${time(n)}_0000_src0`,
+		row_data: JSON.stringify({ ...file("b", "taken.txt"), size_bytes: n, modified_at: time(n) }),
+	});
+	const last = MAX_REPLAY_HOLES_PER_PEER + 50;
+	expect(push(db, event(1, "a"), version(0))).toBe(hlc(1));
+	const versions = Array.from({ length: last + 1 }, (_, n) => version(n));
+	for (let i = 1; i <= last; i += 500) {
+		expect(push(db, ...versions.slice(i, i + 500))).toBeNull();
+	}
+	expect(journal(db)).toEqual([[hlc(2), time(last)]]);
+
+	expect(push(db, event(30, "c"))).toBeNull();
+	expect(pathOf(db, "c")).toBe("c-new.txt");
+	expect(received(db)).toBe(hlc(1));
+
+	release(db);
+	// The sender kept everything after its last acknowledgement and sends it again.
+	for (let i = 0; i <= last; i += 500) push(db, ...versions.slice(i, i + 500));
+	expect(db.query("SELECT path, size_bytes FROM files WHERE id = 'b'").get()).toEqual({
+		path: "taken.txt",
+		size_bytes: last,
+	});
+	expect(holes(db)).toEqual([]);
+	expect(push(db, event(30, "c"))).toBe(hlc(30));
+	expect(received(db)).toBe(hlc(30));
+});
+
+test("#949 storing the first held version does not release the acknowledgement before the newest", () => {
+	using db = seeded();
+	push(db, event(2, "b", "taken.txt"), event(4, "b", "taken.txt"));
+	release(db);
+	expect(push(db, event(2, "b", "taken.txt"))).toBeNull();
+	expect(pathOf(db, "b")).toBe("taken.txt");
+	expect(journal(db)).toEqual([[hlc(2), at(4)]]);
+	expect(push(db, event(4, "b", "taken.txt"))).toBe(hlc(4));
+	expect(holes(db)).toEqual([]);
+});
+
+test("#949 versions delivered out of order keep the first HLC and the newest version", () => {
+	using db = seeded();
+	push(db, event(3, "b", "taken.txt", 9), event(4, "b", "taken.txt", 5));
+	expect(journal(db)).toEqual([[hlc(3), at(9)]]);
+	push(db, event(2, "b", "taken.txt", 2));
+	expect(journal(db)).toEqual([[hlc(2), at(9)]]);
+	expect(push(db, event(5, "b", "free.txt", 8))).toBeNull();
+	expect(push(db, event(6, "b", "free.txt", 9))).toBe(hlc(6));
+});
+
+test("#949 a conflict after the held versions were settled starts a new hole at its own HLC", () => {
+	using db = seeded();
+	const batch = [event(2, "b", "taken.txt"), event(3, "b", "free.txt"), event(4, "b", "taken.txt")];
+	expect(push(db, ...batch)).toBe(hlc(3));
+	expect(journal(db)).toEqual([[hlc(4), at(4)]]);
+});
+
+test("#949 a version and a change without one are held separately for the same row", () => {
+	using db = seeded();
+	const unversioned = {
+		...event(3, "b"),
+		row_data: JSON.stringify({ id: "b", path: "taken.txt" }),
+	};
+	push(db, event(2, "b", "taken.txt"), unversioned, event(4, "b", "taken.txt"));
+	expect(journal(db)).toEqual([
+		[hlc(2), at(4)],
+		[hlc(3), null],
+	]);
+	release(db);
+	expect(push(db, event(2, "b", "taken.txt"), event(4, "b", "taken.txt"))).toBe(hlc(2));
+	expect(holes(db)).toEqual([hlc(3)]);
+	expect(push(db, unversioned)).toBe(hlc(3));
+	expect(holes(db)).toEqual([]);
+});
+
+test("#949 a full journal with several holes for one row is merged before a batch is refused", () => {
+	using db = seeded();
+	const insert = db.prepare("INSERT INTO sync_replay_holes VALUES (?, ?, 'files', ?, ?, ?)");
+	const old = (n: number) => `2025-01-01T00:00:00.000Z_${n.toString(16).padStart(4, "0")}_src0`;
+	db.transaction(() => {
+		for (let n = 0; n < MAX_REPLAY_HOLES_PER_PEER - 1; n++) {
+			insert.run(PEER, old(n), "b", `v${String(n).padStart(5, "0")}`, `seen${n}`);
+		}
+		insert.run(PEER, old(MAX_REPLAY_HOLES_PER_PEER), "b", null, "seen");
+		insert.run("other", old(0), "b", "v0", "seen");
+	})();
+	insert.finalize();
+	expect(push(db, event(1, "a"), event(2, "c", "taken.txt"))).toBeNull();
+	expect(pathOf(db, "a")).toBe("a-new.txt");
+	expect(
+		db
+			.query(
+				"SELECT incoming_hlc, row_id, incoming_modified_at FROM sync_replay_holes WHERE peer_site_id = ? ORDER BY incoming_hlc",
+			)
+			.values(PEER),
+	).toEqual([
+		[old(0), "b", "v09998"],
+		[old(MAX_REPLAY_HOLES_PER_PEER), "b", null],
+		[hlc(2), "c", at(2)],
+	]);
+	expect(
+		db
+			.query(
+				"SELECT first_seen_at FROM sync_replay_holes WHERE peer_site_id = ? AND incoming_hlc = ?",
+			)
+			.get(PEER, old(0)),
+	).toEqual({ first_seen_at: "seen0" });
+	expect(
+		db.query("SELECT * FROM sync_replay_holes WHERE peer_site_id = 'other'").all(),
+	).toHaveLength(1);
+});
+
+test("#949 no acknowledgement reaches an unsettled version, and a full resend settles everything", () => {
+	const change = fc.record({
+		id: fc.constantFrom("a", "b"),
+		taken: fc.boolean(),
+		version: fc.integer({ min: 1, max: 9 }),
+	});
+	const step = fc.oneof(
+		fc.record({ from: fc.nat(11), size: fc.integer({ min: 1, max: 4 }) }),
+		fc.constant("restart" as const),
+	);
+	fc.assert(
+		fc.property(
+			fc.array(change, { minLength: 1, maxLength: 12 }),
+			fc.array(step, { maxLength: 12 }),
+			(changes, steps) => {
+				clearColumnCache();
+				let db = seeded();
+				try {
+					// Each row has its own taken path, so the two never conflict with each other.
+					insertRow(db, "files", file("owner-a", "taken-a"), "local");
+					insertRow(db, "files", file("owner-b", "taken-b"), "local");
+					const log = changes.map(({ id, taken, version }, i) =>
+						event(i + 1, id, taken ? `taken-${id}` : `free-${id}`, version),
+					);
+					const stored = (id: string) =>
+						db
+							.query<{ modified_at: string }, [string]>(
+								"SELECT modified_at FROM files WHERE id = ?",
+							)
+							.get(id)?.modified_at ?? "";
+					const delivered = new Set<number>();
+					for (const next of steps) {
+						if (next === "restart") {
+							const copy = Database.deserialize(db.serialize());
+							db.close();
+							db = copy;
+							applySchema(db);
+							continue;
+						}
+						const batch = log.slice(next.from, next.from + next.size);
+						if (batch.length === 0) continue;
+						const ack = push(db, ...batch) ?? HLC_ZERO;
+						for (let i = 0; i < batch.length; i++) delivered.add(next.from + i);
+						for (const i of delivered) {
+							if (stored(log[i].row_id) >= at(changes[i].version)) continue;
+							expect(ack < log[i].hlc).toBe(true);
+							expect((received(db) ?? HLC_ZERO) < log[i].hlc).toBe(true);
+						}
+						const perRow = db
+							.query("SELECT count(*) FROM sync_replay_holes GROUP BY row_id HAVING count(*) > 1")
+							.all();
+						expect(perRow).toEqual([]);
+					}
+					db.run("UPDATE files SET path = 'freed-' || id WHERE id LIKE 'owner-%'");
+					push(db, ...log);
+					expect(holes(db)).toEqual([]);
+					expect(received(db)).toBe(log[log.length - 1].hlc);
+				} finally {
+					db.close();
+				}
+			},
+		),
+		{ numRuns: 60 },
+	);
+}, 30_000);
 
 test("a pulled row retires its hole only once it is really stored", () => {
 	using db = seeded();
@@ -341,21 +535,25 @@ test("status names the table and row without contents, and removing the peer cle
 	expect(holes(db)).toEqual([]);
 });
 
-test("changes without a version each get their own hole", () => {
-	using db = seeded();
-	const unversioned = (n: number) => ({
-		...event(n, "b"),
-		row_data: JSON.stringify({ id: "b", path: "taken.txt" }),
+for (const [name, version] of [
+	["without a version", {}],
+	["with an empty version", { modified_at: "" }],
+] as const)
+	test(`changes ${name} each get their own hole`, () => {
+		using db = seeded();
+		const unversioned = (n: number) => ({
+			...event(n, "b"),
+			row_data: JSON.stringify({ id: "b", path: "taken.txt", ...version }),
+		});
+		push(db, unversioned(2), unversioned(3));
+		expect(holes(db)).toEqual([hlc(2), hlc(3)]);
+		release(db);
+		// Storing one says nothing about the other, so each waits for its own replay.
+		expect(push(db, unversioned(2))).toBe(hlc(2));
+		expect(holes(db)).toEqual([hlc(3)]);
+		expect(push(db, unversioned(3))).toBe(hlc(3));
+		expect(holes(db)).toEqual([]);
 	});
-	push(db, unversioned(2), unversioned(3));
-	expect(holes(db)).toEqual([hlc(2), hlc(3)]);
-	release(db);
-	// Storing one says nothing about the other, so each waits for its own replay.
-	expect(push(db, unversioned(2))).toBe(hlc(2));
-	expect(holes(db)).toEqual([hlc(3)]);
-	expect(push(db, unversioned(3))).toBe(hlc(3));
-	expect(holes(db)).toEqual([]);
-});
 
 test("two credential generations with one modified_at are held and settled separately", () => {
 	using db = receiver();

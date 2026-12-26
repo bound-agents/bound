@@ -15,15 +15,29 @@ import { getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
  */
 export const MAX_REPLAY_HOLES_PER_PEER = 10_000;
 
-/** An incoming change that could not be stored (#933). Never carries row contents. */
+/**
+ * Incoming changes to one row that could not be stored (#933). Never carries row
+ * contents. Changes with an ordered version share one hole per peer and row (#949):
+ * once the newest is stored, replay would discard every earlier one. A credential,
+ * or a change without a version, has a hole of its own.
+ */
 interface ReplayHole {
 	peer_site_id: string;
+	/** The first change held. */
 	incoming_hlc: string;
 	table_name: SyncedTableName;
 	/** From `journalRowId`. */
 	row_id: string;
-	/** Null when the change carried no version. */
+	/** The newest version held. Null when the change carried none. */
 	incoming_modified_at: string | null;
+}
+
+/** `modified_at` alone does not order a credential's versions. */
+function hasOrderedVersion(hole: ReplayHole): boolean {
+	return (
+		hole.incoming_modified_at !== null &&
+		TABLE_REDUCER_MAP[hole.table_name] !== "credential-generation"
+	);
 }
 
 /**
@@ -47,39 +61,88 @@ function journalRowId(rowId: string): string {
 }
 
 /**
- * Call inside the replay transaction. Returns whether the hole is new. A copy of a
- * version already held under an earlier HLC adds none: that hole fences the copy,
- * and whatever stores the version settles both.
+ * Merge a peer's holes for one row, which an earlier build recorded per version,
+ * into the first. Returns that hole, or null when there is none.
  */
-export function recordReplayHole(db: Database, change: ReplayHole): boolean {
-	const hole = { ...change, row_id: journalRowId(change.row_id) };
-	const known = db
-		.query("SELECT 1 FROM sync_replay_holes WHERE peer_site_id = ? AND incoming_hlc = ?")
-		.get(hole.peer_site_id, hole.incoming_hlc);
-	if (known) return false;
-	// `modified_at` alone does not identify a credential's version.
-	if (TABLE_REDUCER_MAP[hole.table_name] !== "credential-generation") {
-		const sameVersion = db
-			.query(
-				`SELECT 1 FROM sync_replay_holes WHERE table_name = ? AND row_id = ?
-				AND peer_site_id = ? AND incoming_modified_at = ? AND incoming_hlc < ? LIMIT 1`,
-			)
-			.get(
-				hole.table_name,
-				hole.row_id,
-				hole.peer_site_id,
-				hole.incoming_modified_at,
-				hole.incoming_hlc,
-			);
-		if (sameVersion) return false;
+function mergeRowHoles(db: Database, row: ReplayHole): ReplayHole | null {
+	const key = [row.peer_site_id, row.table_name, row.row_id];
+	const where =
+		"peer_site_id = ? AND table_name = ? AND row_id = ? AND incoming_modified_at IS NOT NULL";
+	const [first, ...later] = db
+		.query<ReplayHole, string[]>(
+			`SELECT * FROM sync_replay_holes WHERE ${where} ORDER BY incoming_hlc`,
+		)
+		.all(...key);
+	if (!first || later.length === 0) return first ?? null;
+	db.run(`DELETE FROM sync_replay_holes WHERE ${where} AND incoming_hlc > ?`, [
+		...key,
+		first.incoming_hlc,
+	]);
+	return later.reduce((merged, hole) => extendHole(db, merged, hole), first);
+}
+
+/** Make `hole` cover `change` too: the earlier HLC and the newer version. */
+function extendHole(db: Database, hole: ReplayHole, change: ReplayHole): ReplayHole {
+	const incoming_hlc =
+		change.incoming_hlc < hole.incoming_hlc ? change.incoming_hlc : hole.incoming_hlc;
+	const incoming_modified_at =
+		(change.incoming_modified_at ?? "") > (hole.incoming_modified_at ?? "")
+			? change.incoming_modified_at
+			: hole.incoming_modified_at;
+	if (incoming_hlc !== hole.incoming_hlc || incoming_modified_at !== hole.incoming_modified_at) {
+		db.run(
+			`UPDATE sync_replay_holes SET incoming_hlc = ?, incoming_modified_at = ?
+			WHERE peer_site_id = ? AND incoming_hlc = ?`,
+			[incoming_hlc, incoming_modified_at, hole.peer_site_id, hole.incoming_hlc],
+		);
 	}
+	return { ...hole, incoming_hlc, incoming_modified_at };
+}
+
+function countHoles(db: Database, peerSiteId: string): number {
 	const count = db
 		.query<{ n: number }, [string]>(
 			"SELECT count(*) AS n FROM sync_replay_holes WHERE peer_site_id = ?",
 		)
-		.get(hole.peer_site_id);
-	if ((count?.n ?? 0) >= MAX_REPLAY_HOLES_PER_PEER) {
-		throw new Error("Too many unresolved incoming conflicts from this peer; batch refused");
+		.get(peerSiteId);
+	return count?.n ?? 0;
+}
+
+function mergePeerHoles(db: Database, peerSiteId: string): void {
+	const repeated = db
+		.query<ReplayHole, [string]>(
+			`SELECT * FROM sync_replay_holes
+			WHERE peer_site_id = ? AND incoming_modified_at IS NOT NULL
+			GROUP BY table_name, row_id HAVING count(*) > 1`,
+		)
+		.all(peerSiteId);
+	for (const row of repeated) if (hasOrderedVersion(row)) mergeRowHoles(db, row);
+}
+
+/**
+ * Call inside the replay transaction. Returns whether the hole is new, rather than
+ * one already held for this change or extended to cover it.
+ */
+export function recordReplayHole(db: Database, change: ReplayHole): boolean {
+	const hole = { ...change, row_id: journalRowId(change.row_id) };
+	if (hasOrderedVersion(hole)) {
+		const held = mergeRowHoles(db, hole);
+		if (held && !satisfies(storedVersion(db, change.table_name, change.row_id), held)) {
+			extendHole(db, held, hole);
+			return false;
+		}
+		// An earlier event in this batch settled it, so the fence can start here instead.
+		if (held) deleteHole(db, held);
+	}
+	const known = db
+		.query("SELECT 1 FROM sync_replay_holes WHERE peer_site_id = ? AND incoming_hlc = ?")
+		.get(hole.peer_site_id, hole.incoming_hlc);
+	if (known) return false;
+	if (countHoles(db, hole.peer_site_id) >= MAX_REPLAY_HOLES_PER_PEER) {
+		mergePeerHoles(db, hole.peer_site_id);
+		if (countHoles(db, hole.peer_site_id) >= MAX_REPLAY_HOLES_PER_PEER) {
+			throw new Error("Too many unresolved incoming conflicts from this peer; batch refused");
+		}
 	}
 	db.run(
 		`INSERT INTO sync_replay_holes
@@ -97,11 +160,13 @@ export function recordReplayHole(db: Database, change: ReplayHole): boolean {
 	return true;
 }
 
-function deleteHole(db: Database, peerSiteId: string, hlc: string): void {
-	db.run("DELETE FROM sync_replay_holes WHERE peer_site_id = ? AND incoming_hlc = ?", [
-		peerSiteId,
-		hlc,
-	]);
+/** Matches the version too, so a hole extended since it was read stays. */
+function deleteHole(db: Database, hole: ReplayHole): void {
+	db.run(
+		`DELETE FROM sync_replay_holes
+		WHERE peer_site_id = ? AND incoming_hlc = ? AND incoming_modified_at IS ?`,
+		[hole.peer_site_id, hole.incoming_hlc, hole.incoming_modified_at],
+	);
 }
 
 type StoredVersion = ReturnType<typeof findSyncedRowVersion>;
@@ -110,7 +175,7 @@ function storedVersion(db: Database, table: SyncedTableName, rowId: string): Sto
 	return findSyncedRowVersion(db, table, getPkColumn(table), rowId);
 }
 
-/** Whether replaying the held change now would find the stored row already as new. */
+/** Whether replaying every change the hole covers would find the stored row already as new. */
 function satisfies(row: StoredVersion, hole: ReplayHole): boolean {
 	const reducer = TABLE_REDUCER_MAP[hole.table_name];
 	// The journal does not hold a credential's full version, so wait for its replay.
@@ -141,7 +206,7 @@ export function retireSatisfiedReplayHoles(db: Database, table: string): void {
 		.all(table);
 	for (const hole of holes) {
 		db.transaction(() => {
-			if (isSatisfied(db, hole)) deleteHole(db, hole.peer_site_id, hole.incoming_hlc);
+			if (isSatisfied(db, hole)) deleteHole(db, hole);
 		}).immediate();
 	}
 }
@@ -166,6 +231,9 @@ export function settleReplayBatch(
 ): string | null {
 	// Raw read justification: host-local journal, read inside the replay transaction.
 	if (db.query("SELECT 1 FROM sync_replay_holes LIMIT 1").get()) {
+		const own = db.query<ReplayHole, [string, string]>(
+			"SELECT * FROM sync_replay_holes WHERE peer_site_id = ? AND incoming_hlc = ?",
+		);
 		const sameRow = db.query<ReplayHole, [string, string]>(
 			"SELECT * FROM sync_replay_holes WHERE table_name = ? AND row_id = ?",
 		);
@@ -177,19 +245,22 @@ export function settleReplayBatch(
 				stored: storedVersion(db, change.table, change.rowId),
 			};
 			rows.set(key, row);
-			if (row.stored) deleteHole(db, peerSiteId, change.hlc);
+			if (!row.stored) continue;
+			// A shared hole may cover newer versions than this one, so only its version settles it.
+			const hole = own.get(peerSiteId, change.hlc);
+			if (hole && !hasOrderedVersion(hole)) deleteHole(db, hole);
 		}
 		// A newer version from any peer settles every older hole for the row.
 		for (const { change, stored } of rows.values()) {
 			for (const hole of sameRow.all(change.table, journalRowId(change.rowId))) {
-				if (satisfies(stored, hole)) deleteHole(db, hole.peer_site_id, hole.incoming_hlc);
+				if (satisfies(stored, hole)) deleteHole(db, hole);
 			}
 		}
 	}
 	// A local edit, a recovery page or an older build may have stored the row meanwhile.
 	let hole = firstHole(db, peerSiteId);
 	while (hole && isSatisfied(db, hole)) {
-		deleteHole(db, peerSiteId, hole.incoming_hlc);
+		deleteHole(db, hole);
 		hole = firstHole(db, peerSiteId);
 	}
 

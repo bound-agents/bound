@@ -623,8 +623,11 @@ export function replayEvents(
 					incoming_hlc: event.hlc,
 					table_name: event.table_name,
 					row_id: rowId,
+					// The reducers treat an empty version as none.
 					incoming_modified_at:
-						typeof rowData.modified_at === "string" ? rowData.modified_at : null,
+						typeof rowData.modified_at === "string" && rowData.modified_at !== ""
+							? rowData.modified_at
+							: null,
 				});
 				if (isNew) newHoles++;
 				heldTables.add(event.table_name);
