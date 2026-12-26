@@ -20,6 +20,7 @@ export * from "./advisories";
 export * from "./agents";
 export * from "./api-usage";
 export * from "./change-log";
+export * from "./change-log-suppliers";
 export * from "./check-bindings";
 export * from "./checks";
 export * from "./client-sessions";

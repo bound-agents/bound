@@ -31,17 +31,19 @@ import {
 	insertDurableWork,
 	isBucketDigestSummary,
 	isBucketScope,
+	isSpokeEntryOutbound,
 	isTableBucketDigests,
 	isTableStateDigest,
 	LOCAL_WORK_TARGET,
 	listChangeLogEntriesAfterHlcForPeer,
-	listLocalChangeLogEntriesAfterHlc,
+	listSpokeChangeLogEntriesAfterHlc,
 	mergeDiffEntries,
 	mergeDiffPks,
 	mismatchedBuckets,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
+	recordChangeLogSupplier,
 	recordSyncRecoveryConflict,
 	refreshTableBucketDigests,
 	rollbackUnsentDurableWorkTransfer,
@@ -1683,12 +1685,16 @@ export class WsTransport {
 	/**
 	 * Outbound changelog entries for a peer. A hub forwards every entry not
 	 * authored by the receiving peer (spoke A -> spoke B fanout). A spoke ships
-	 * only its own writes: every remote-authored entry it holds arrived from the
-	 * hub, so sending it back is an echo (#603).
+	 * its own writes, plus remote entries another hub supplied: the peer's ACK is
+	 * cumulative, so it must have been sent those too (#916). Remote entries this
+	 * hub supplied would be an echo (#603).
 	 */
-	private isOutboundChangelogEntry(entry: { site_id: string }, peerSiteId: string): boolean {
+	private isOutboundChangelogEntry(
+		entry: { hlc: string; site_id: string },
+		peerSiteId: string,
+	): boolean {
 		if (this.config.isHub) return entry.site_id !== peerSiteId;
-		return entry.site_id === this.config.siteId;
+		return isSpokeEntryOutbound(this.config.db, entry, this.config.siteId, peerSiteId);
 	}
 
 	/**
@@ -1764,6 +1770,9 @@ export class WsTransport {
 			timestamp: entry.timestamp,
 			row_data: JSON.stringify(entry.row_data),
 		}));
+
+		// Before replay, so a crash cannot leave entries credited to another hub.
+		recordChangeLogSupplier(this.config.db, this.config.isHub ? null : peerSiteId);
 
 		// Replay entries through reducers. onApplied fires (post-commit) for
 		// every applied row so the local event bus mirrors what would have been
@@ -2007,7 +2016,7 @@ export class WsTransport {
 	 * Called on reconnection to catch up missed entries.
 	 * - Gets last_sent HLC for this peer
 	 * - Queries change_log WHERE hlc > last_sent with echo suppression (a hub skips
-	 *   the peer's own entries; a spoke sends only locally authored ones, #603)
+	 *   the peer's own entries; a spoke skips remote entries this hub supplied, #603)
 	 * - Batches entries in chunks of 100
 	 * - Sends each chunk as changelog_push frame
 	 * - Handles backpressure: if sendFrame returns false, stores pending callback
@@ -2086,6 +2095,7 @@ export class WsTransport {
 				updatePeerCursor(this.config.db, peerSiteId, { last_sent: cursor.last_confirmed });
 			}
 			let cursorHlc = cursorStart ?? HLC_ZERO;
+			if (!this.config.isHub) recordChangeLogSupplier(this.config.db, peerSiteId);
 
 			// Page through missed entries with echo suppression instead of materializing
 			// the entire change_log backlog into memory at once: when a peer is behind
@@ -2120,10 +2130,11 @@ export class WsTransport {
 							peerSiteId,
 							batchSize,
 						)
-					: listLocalChangeLogEntriesAfterHlc<DrainRow>(
+					: listSpokeChangeLogEntriesAfterHlc<DrainRow>(
 							this.config.db,
 							cursorHlc,
 							this.config.siteId,
+							peerSiteId,
 							batchSize,
 						);
 

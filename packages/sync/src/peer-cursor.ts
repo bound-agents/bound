@@ -95,7 +95,9 @@ export function incrementSyncErrors(db: Database, peerSiteId: string): void {
  * acknowledged receiving from us (`last_confirmed`). This is the ONLY input
  * allowed to decide a delegation range anchor (R-UD11). A range segment may
  * cover a row only if that row's latest change_log HLC <= this watermark, so
- * the consumer is guaranteed to already hold every row the range points at.
+ * the consumer already holds every row the range points at. That relies on the
+ * outbound selection: a peer is sent every retained entry it neither wrote nor
+ * supplied, so its cumulative ACK never covers one it was not sent (#916).
  *
  * Defaults to HLC_ZERO when no confirmation exists or the stored confirmation
  * would cover a pending gap. This forces all segments inline (R-UD6).

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import {
 	clearSyncRecoveryTransfer,
 	clearSyncRecoveryTransferOnReplay,
-	listLocalChangeLogEntriesAfterHlc,
+	listSpokeChangeLogEntriesAfterHlc,
 	type RecoveryTransferStatus,
 	recordSyncRecoveryTransfer,
 } from "@bound/core";
@@ -700,7 +700,8 @@ export class WsSyncClient {
 							this.config.wsTransport?.drainChangelog(hubSiteId);
 							const confirmed = getPeerCursor(db, hubSiteId)?.last_confirmed ?? "";
 							return (
-								listLocalChangeLogEntriesAfterHlc(db, confirmed, this.config.siteId, 1).length === 0
+								listSpokeChangeLogEntriesAfterHlc(db, confirmed, this.config.siteId, hubSiteId, 1)
+									.length === 0
 							);
 						},
 						verify: this.config.verifyRecovery,

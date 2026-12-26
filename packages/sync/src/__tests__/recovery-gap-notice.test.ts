@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { insertRow, listSyncRecoveryTransferLines } from "@bound/core";
+import { insertRow, listSyncRecoveryTransferLines, recordChangeLogSupplier } from "@bound/core";
 import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { KeyManager } from "../key-manager.js";
 import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
@@ -904,6 +904,45 @@ test("automatic proof waits for offline writes still unsent after the final page
 	expect(await c.finished()).toBe("accepted");
 	expect(getRecoveryObligation(f.hubDb, "spoke")).toBeNull();
 	expect(getPeerCursor(db, "hub")?.last_confirmed).toBe(outbound);
+	expect(users(db)).toEqual(users(f.hubDb));
+}, 75_000);
+
+test("automatic proof waits for another hub's entries this hub has not received", async () => {
+	let outboundAllowed = false;
+	let onDrain: (() => void) | undefined;
+	await using f = await fixture({
+		pages: true,
+		proof: true,
+		allowOutbound: () => {
+			onDrain?.();
+			return outboundAllowed;
+		},
+	});
+	makeGap(f, "hub-offline-supplied");
+	using db = f.openSpoke();
+	// The only unsent entry is a third host's write that a previous hub supplied.
+	recordChangeLogSupplier(db, "old-hub");
+	write(db, "other-host", "supplied-by-old-hub");
+	const c = await f.connect(db, gapNotice);
+	const pagesDone = Promise.withResolvers<void>();
+	const retried = Promise.withResolvers<void>();
+	const onMessage = c.client.onMessage;
+	c.client.onMessage = (frame) => {
+		onMessage?.(frame);
+		if (frame[0] === pageReply && c.client.recoveryTransferStatus === "waiting")
+			pagesDone.resolve();
+	};
+	await waitForBarrier(pagesDone.promise, () => "pages did not finish", 65_000);
+	let drains = 0;
+	onDrain = () => {
+		if (++drains === 2) retried.resolve();
+	};
+	// Either the proof keeps waiting and drains again, or it ends without the entry.
+	await Promise.race([retried.promise, c.finished()]);
+	expect(c.client.recoveryTransferStatus).toBe("waiting");
+	expect(c.seen).not.toContain(WsMessageType.RECOVERY_PROOF);
+	outboundAllowed = true;
+	expect(await c.finished()).toBe("accepted");
 	expect(users(db)).toEqual(users(f.hubDb));
 }, 75_000);
 
