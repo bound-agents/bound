@@ -11,6 +11,7 @@ import {
 	type TypedEventEmitter,
 	withEventLoopLabel,
 } from "@bound/shared";
+import { keepStoredRedaction } from "./redaction-merge";
 import {
 	recordChangeLogPostcommitEvent,
 	recordChangeLogTransaction,
@@ -223,6 +224,11 @@ type ChangeLogDispatchScope = { events: ChangeLogEvent[]; draining: boolean };
 // the same FIFO rather than leapfrogging already-buffered notifications.
 const pendingChangeLogEvents = new WeakMap<Database, ChangeLogDispatchScope[]>();
 
+/** Announce an entry written with {@link createChangeLogEntry}, once it is committed. */
+export function notifyChangeLogWritten(db: Database, event: ChangeLogEvent): void {
+	emitChangeLogEvent(db, event);
+}
+
 function emitChangeLogEvent(db: Database, event: ChangeLogEvent): void {
 	const scope = pendingChangeLogEvents.get(db)?.at(-1);
 	if (scope) {
@@ -327,7 +333,10 @@ export function updateRow<T extends SyncedTableName>(
 				.get(id) as { modified_at: string | null } | null;
 			now = timestampAfter(stored?.modified_at);
 		}
-		const updatesWithModified = { ...updates, modified_at: now };
+		const updatesWithModified = {
+			...keepStoredRedaction(db, table, id, updates),
+			modified_at: now,
+		};
 
 		const updateKeys = Object.keys(updatesWithModified);
 		// Validate all column names to prevent SQL injection
@@ -378,7 +387,10 @@ export function updateRowIf<T extends SyncedTableName>(
 ): boolean {
 	const txFn = db.transaction(() => {
 		const now = new Date().toISOString();
-		const updatesWithModified = { ...updates, modified_at: now };
+		const updatesWithModified = {
+			...keepStoredRedaction(db, table, id, updates),
+			modified_at: now,
+		};
 
 		const updateKeys = Object.keys(updatesWithModified);
 		const whereKeys = Object.keys(where);

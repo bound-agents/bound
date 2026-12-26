@@ -172,6 +172,53 @@ describe("restore command — restore and tombstone writes", () => {
 		expect(cap.lines.join("\n")).toContain("Restore completed: 0 restored, 1 tombstoned.");
 	});
 
+	it.each([false, true])(
+		"leaves a redacted tool result redacted (preview: %p)",
+		async (preview) => {
+			const db = setupDb();
+			const before = new Date(Date.now() - 120000).toISOString();
+			const after = new Date().toISOString();
+			const file = {
+				id: "f1",
+				path: "/home/user/.tool-results/t/call.txt",
+				content: "the secret",
+				is_binary: 0,
+				size_bytes: 10,
+				created_at: before,
+				modified_at: before,
+				deleted: 0,
+				created_by: null,
+				host_origin: "h",
+			};
+			const redacted = { ...file, content: "[redacted]", modified_at: after, deleted: 1 };
+			db.query(
+				`INSERT INTO files (${Object.keys(redacted).join(", ")}) VALUES (${Object.keys(redacted)
+					.map(() => "?")
+					.join(", ")})`,
+			).run(...Object.values(redacted));
+			seedChangeLog(db, { table: "files", rowId: "f1", timestamp: before, rowData: file });
+			seedChangeLog(db, { table: "files", rowId: "f1", timestamp: after, rowData: redacted });
+			db.close();
+
+			const cap = captureLog();
+			try {
+				await runRestore({ before, preview, configDir: tempDir });
+			} finally {
+				cap.restore();
+			}
+
+			const reopened = createDatabase(join(tempDir, "bound.db"));
+			const row = reopened.query("SELECT * FROM files WHERE id = 'f1'").get();
+			const entries = reopened.query("SELECT COUNT(*) AS n FROM change_log").get();
+			reopened.close();
+			expect(row).toEqual(redacted);
+			expect(entries).toEqual({ n: 2 });
+			const output = cap.lines.join("\n");
+			expect(output).toContain("SKIP files.f1 (redacted)");
+			expect(output).not.toContain("RESTORE files.f1");
+		},
+	);
+
 	it("preview mode reports actions without mutating rows", async () => {
 		const db = setupDb();
 		const before = new Date(Date.now() - 120000).toISOString();

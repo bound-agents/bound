@@ -3,6 +3,7 @@ import {
 	createChangeLogEntry,
 	findLatestChangeLogRowAtOrBefore,
 	getSiteId,
+	isStoredRowRedacted,
 	listChangeLogRowsAffectedAfter,
 	validateColumnName,
 } from "@bound/core";
@@ -79,6 +80,12 @@ export async function runRestore(args: RestoreArgs): Promise<void> {
 					throw new Error(
 						`Invalid table name in change_log: ${table_name}. ${error instanceof Error ? error.message : ""}`,
 					);
+				}
+
+				// The change log still holds the text from before a redaction (#914).
+				if (isStoredRowRedacted(db, table_name as SyncedTableName, row_id)) {
+					console.log(`  SKIP ${table_name}.${row_id} (redacted)`);
+					continue;
 				}
 
 				// Step 2a: Find the latest change_log entry at or before the safe timestamp

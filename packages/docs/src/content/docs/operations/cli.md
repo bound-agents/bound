@@ -609,8 +609,9 @@ boundctl restore --before TIMESTAMP
 ```
 
 Use `--tables TABLE...` to limit the operation; repeating `--tables` also works. Restore reverts synchronized rows using
-change-log history, skips append-only tables such as `messages`, and leaves local-only
-tables unchanged.
+change-log history, skips append-only tables such as `messages` and redacted tool results, and
+leaves local-only tables unchanged. It can bring back a redacted memory, thread title or thread
+summary, so check those in the preview.
 
 :::danger[Review before applying]
 A non-preview restore changes synchronized cluster state. Run `--preview` first and verify

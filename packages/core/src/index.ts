@@ -7,6 +7,7 @@ export {
 	getPkColumn,
 	insertMessage,
 	insertRow,
+	notifyChangeLogWritten,
 	raiseChangeLogHlcFloor,
 	readMessageMetadata,
 	SYNCED_TABLE_NAMES,
@@ -198,6 +199,12 @@ export {
 	PLATFORM_HOST_STALE_THRESHOLD_MS,
 } from "./platform-routing";
 export { setInterruptBudget } from "./quickjs-interrupt-budget";
+export {
+	hasPermanentRedaction,
+	isStoredRowRedacted,
+	mergeRedaction,
+	mergeStoredRedaction,
+} from "./redaction-merge";
 export { PayloadTooLargeError } from "./relay";
 export {
 	pruneRelayCycles,

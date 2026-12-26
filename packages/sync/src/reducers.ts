@@ -3,7 +3,12 @@ import {
 	compareCredentialVersion,
 	createChangeLogEntry,
 	getPkColumn as getCorePkColumn,
+	getSiteId,
+	hasPermanentRedaction,
+	isStoredRowRedacted,
+	mergeStoredRedaction,
 	normalizeRelationValue,
+	notifyChangeLogWritten,
 } from "@bound/core";
 import type { ChangeLogEntry, Logger, SyncedTableName, TypedEventEmitter } from "@bound/shared";
 import { parseJsonUntyped, TABLE_REDUCER_MAP } from "@bound/shared";
@@ -368,11 +373,52 @@ function applyCredentialGenerationReducer(
 		: { applied: changes.count > 0 };
 }
 
+/**
+ * Settle an incoming row where exactly one side is redacted (#914). Undefined
+ * leaves it to the table's own reducer; a null row means `incoming` was discarded.
+ */
+function applyRedactionMerge(
+	db: Database,
+	table: SyncedTableName,
+	incoming: Record<string, unknown>,
+): { row: Record<string, unknown> | null; stored: Record<string, unknown> } | undefined {
+	const merged = mergeStoredRedaction(db, table, incoming.id, incoming);
+	if (!merged?.row) return merged;
+	// A newer peer may send columns this host does not have yet.
+	const row = Object.fromEntries(
+		Object.entries(merged.row).filter(([column]) => Object.hasOwn(merged.stored, column)),
+	);
+	const columns = Object.keys(row).filter((column) => column !== "id");
+	db.run(`UPDATE ${table} SET ${columns.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, [
+		...coerceRowValues(columns, row),
+		incoming.id as string,
+	]);
+	return { row, stored: merged.stored };
+}
+
 export function applyEvent(
 	db: Database,
 	event: ChangeLogEntry,
 	options?: ReducerOptions,
-): { applied: boolean; previousRow?: Record<string, unknown> } {
+): {
+	applied: boolean;
+	previousRow?: Record<string, unknown>;
+	/** The row stored instead of the incoming one; the caller must send it as this host's own write. */
+	mergedRow?: Record<string, unknown>;
+} {
+	if (hasPermanentRedaction(event.table_name)) {
+		const rowData = parseReducerRowData(event);
+		if (rowData && !violatesMessageRoleInvariant(event, rowData, undefined)) {
+			// As in the reducers below, a null id falls back to the event's.
+			const merged = applyRedactionMerge(db, event.table_name, {
+				...rowData,
+				id: rowData.id ?? event.row_id,
+			});
+			if (merged?.row) return { applied: true, previousRow: merged.stored, mergedRow: merged.row };
+			if (merged) return { applied: false };
+		}
+	}
+
 	const reducerType = TABLE_REDUCER_MAP[event.table_name];
 
 	if (reducerType === "append-only") {
@@ -441,19 +487,22 @@ export function replayEvents(
 			if (result.applied) {
 				applied++;
 				// Create a change_log entry preserving the original site_id
-				// Pass remoteHlc so the local HLC advances past the remote event
+				// Pass remoteHlc so the local HLC advances past the remote event.
+				// A merged redaction is this host's own write, so it also returns
+				// to the peer that sent the text (#914).
+				const siteId = result.mergedRow ? getSiteId(db) : event.site_id;
 				const localHlc = createChangeLogEntry(
 					db,
 					event.table_name,
 					event.row_id,
-					event.site_id,
-					rowData,
+					siteId,
+					result.mergedRow ?? rowData,
 					event.hlc,
 				);
 				changelogHlcs.push({
 					hlc: localHlc,
 					tableName: event.table_name as SyncedTableName,
-					siteId: event.site_id,
+					siteId,
 				});
 				if (options?.onApplied) {
 					appliedInfos.push({
@@ -461,7 +510,7 @@ export function replayEvents(
 						row_id: event.row_id,
 						site_id: event.site_id,
 						hlc: event.hlc,
-						row_data: rowData,
+						row_data: (result.mergedRow as RowData | undefined) ?? rowData,
 						previousRowData: result.previousRow,
 					});
 				}
@@ -511,6 +560,8 @@ export function replayEvents(
  * of the synced tables. These rows represent historical state that predates the
  * spoke's existence — they MUST NOT generate change_log entries (which would
  * cause the hub to echo them back and create an infinite replication loop).
+ * The exception is a row merged with a redaction (#914): the peer does not have
+ * it, so it is logged as this host's own write.
  *
  * Each row is upserted via INSERT OR REPLACE so replayed chunks are idempotent
  * (safe on reconnect / resume after partial application).
@@ -686,6 +737,33 @@ export function applySnapshotRowsWithCounts(
 		typeof row.modified_at === "string" ? row.modified_at : null,
 	];
 
+	const mergedHlcs: string[] = [];
+	const applyRow = (row: Record<string, unknown>, upsert: () => number): boolean => {
+		const merged = applyRedactionMerge(db, tableName, row);
+		if (merged) {
+			const id = String(row[pkColumn]);
+			if (!merged.row) {
+				// Backfill always pulls a copy without a version and never pushes ours,
+				// so queue the redaction or that peer keeps the text.
+				if (typeof row.modified_at !== "string" && typeof merged.stored.modified_at === "string")
+					mergedHlcs.push(createChangeLogEntry(db, tableName, id, getSiteId(db), merged.stored));
+				return false;
+			}
+			mergedHlcs.push(createChangeLogEntry(db, tableName, id, getSiteId(db), merged.row));
+			return true;
+		}
+		return upsert() > 0;
+	};
+	const announceMerged = () => {
+		for (const hlc of mergedHlcs) {
+			try {
+				notifyChangeLogWritten(db, { hlc, tableName, siteId: getSiteId(db) });
+			} catch {
+				logger?.warn("[snapshot] Changelog listener failed", { reason: "listener" });
+			}
+		}
+	};
+
 	db.exec("BEGIN IMMEDIATE");
 	try {
 		const stmt = db.prepare(sql);
@@ -693,8 +771,7 @@ export function applySnapshotRowsWithCounts(
 		for (const row of applicableRows) {
 			// Count only rows the upsert actually wrote: an LWW-skipped conflict
 			// reports zero changes and must not inflate `applied`.
-			const { changes } = stmt.run(...coerceRowValues(columns, row));
-			if (changes > 0) {
+			if (applyRow(row, () => stmt.run(...coerceRowValues(columns, row)).changes)) {
 				counts.applied++;
 				provenanceStmt?.run(...provenanceParams(row));
 			} else {
@@ -711,6 +788,7 @@ export function applySnapshotRowsWithCounts(
 			rowCount: applicableRows.length,
 			reason: classifySqliteError(err),
 		});
+		mergedHlcs.length = 0;
 		counts.applied = 0;
 		counts.skipped = 0;
 		let failed = 0;
@@ -718,9 +796,9 @@ export function applySnapshotRowsWithCounts(
 		for (const row of applicableRows) {
 			try {
 				const wrote = db.transaction(() => {
-					const { changes } = db.run(sql, coerceRowValues(columns, row));
-					if (changes > 0 && recordProvenance) db.run(provenanceSql, provenanceParams(row));
-					return changes > 0;
+					const changed = applyRow(row, () => db.run(sql, coerceRowValues(columns, row)).changes);
+					if (changed && recordProvenance) db.run(provenanceSql, provenanceParams(row));
+					return changed;
 				})();
 				if (wrote) counts.applied++;
 				else counts.skipped++;
@@ -737,9 +815,11 @@ export function applySnapshotRowsWithCounts(
 				skipped: failed,
 			});
 		}
+		announceMerged();
 		return counts;
 	}
 
+	announceMerged();
 	logger?.debug("[snapshot] Applied snapshot chunk", { tableName, ...counts });
 	return counts;
 }
@@ -762,6 +842,8 @@ export function applyColumnChunk(
 		return;
 	}
 	const pkColumn = getPkColumn(tableName);
+	// The skeleton row was already merged; its text must not follow (#914).
+	if (columnName === "content" && isStoredRowRedacted(db, tableName, pkValue)) return;
 	if (chunkIndex === 0) {
 		db.run(`UPDATE ${tableName} SET ${columnName} = ? WHERE ${pkColumn} = ?`, [chunkData, pkValue]);
 	} else {
