@@ -1,8 +1,12 @@
 import type { Database } from "bun:sqlite";
 import type { Logger, TurnEnd, TypedEventEmitter } from "@bound/shared";
 import { formatError } from "@bound/shared";
-import { hasPending, resetProcessingDurableDispatchForThread } from "./dispatch";
-import { cancelTurn, endTurn, reportTurns } from "./turn-reports";
+import {
+	type CancelBoundary,
+	hasPending,
+	resetProcessingDurableDispatchForThread,
+} from "./dispatch";
+import { cancelEarlierMessages, cancelTurn, endTurn, reportTurns } from "./turn-reports";
 
 /**
  * Absolute per-run deadline for executor callers that have NO resettable
@@ -146,7 +150,7 @@ export class ThreadExecutor {
 	 * A run that registered `onCancel` settles its claims there, so neither a retry
 	 * nor a restart runs them again, and its signal is aborted. The lock is held
 	 * until it settles. An ordinary turn registers nothing: `agent:cancel` stops it,
-	 * and after a yield its claimed messages must still run (#978). False when this
+	 * and the cancel route then retires the messages it had claimed (#993). False when this
 	 * executor has no run on the thread: it is idle, or its run is scheduled,
 	 * nested in another turn, or on another host.
 	 */
@@ -159,6 +163,11 @@ export class ThreadExecutor {
 			run.controller.abort();
 		}
 		return true;
+	}
+
+	/** A later message has overtaken the cancel, so only the client's earlier messages end (#998). */
+	cancelEarlier(threadId: string, boundary: CancelBoundary): void {
+		cancelEarlierMessages(this.db, threadId, boundary, this.activeLocks.has(threadId));
 	}
 
 	/**

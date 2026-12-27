@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { NumberedMessage, TurnEnd, TypedEventEmitter } from "@bound/shared";
 import {
+	type CancelBoundary,
 	type DispatchEntry,
 	findNumberedMessageState,
+	findResumedMessages,
 	hasPendingClientToolCalls,
 	hasQueuedToolResult,
 	hasUnknownSenderQueued,
@@ -14,6 +16,8 @@ interface OpenTurn {
 	messages: NumberedMessage[];
 	/** It resumed from a tool result whose prompt this process never saw claimed (a restart). */
 	resumed: boolean;
+	/** What its client call says it took, if it resumed that way. Kept for its next call (#998). */
+	carried: NumberedMessage[];
 	/** It took a message whose sender is unknown: one queued by a daemon older than #993. */
 	tookUnknown: boolean;
 	/** A cancel stopped it. Whatever is claimed next is another turn. */
@@ -79,6 +83,14 @@ function resumesTurn(entry: DispatchEntry): boolean {
 	return payload.background !== true;
 }
 
+/** The messages the thread's open turn has taken, to store with a call it waits for (#998). */
+export function openTurnMessages(db: Database, threadId: string): NumberedMessage[] {
+	const turn = turnReports.get(db)?.open.get(threadId);
+	if (!turn) return [];
+	const carried = turn.carried.filter((c) => !turn.messages.some((m) => same(c, m)));
+	return [...turn.messages, ...carried];
+}
+
 function waitsForClientTool(db: Database, threadId: string): boolean {
 	return hasPendingClientToolCalls(db, threadId) || hasQueuedToolResult(db, threadId);
 }
@@ -101,12 +113,18 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 		emitEnd(reports, threadId, stopped, { outcome: "cancelled" });
 		turn = undefined;
 	}
-	turn ??= {
-		messages: [],
-		resumed: entries.some(resumesTurn),
-		tookUnknown: false,
-		cancelled: false,
-	};
+	if (!turn) {
+		const callIds = entries
+			.filter(resumesTurn)
+			.map((entry) => (JSON.parse(entry.event_payload ?? "{}") as { call_id: string }).call_id);
+		turn = {
+			messages: [],
+			resumed: callIds.length > 0,
+			carried: callIds.length > 0 ? findResumedMessages(db, threadId, callIds) : [],
+			tookUnknown: false,
+			cancelled: false,
+		};
+	}
 	turn.tookUnknown ||= tookUnknown;
 	for (const message of claimed) {
 		if (!turn.messages.some((m) => same(m, message))) turn.messages.push(message);
@@ -155,6 +173,33 @@ export function cancelTurn(db: Database, threadId: string, runIsLive: boolean): 
 }
 
 /**
+ * A cancel that a later message overtook (#998). The client's earlier messages end as
+ * cancelled; the turn goes on with the others. If only the cancelled work kept it open, it
+ * ends here, without a message that is still queued: it will run (#993).
+ */
+export function cancelEarlierMessages(
+	db: Database,
+	threadId: string,
+	boundary: CancelBoundary,
+	runIsLive: boolean,
+): void {
+	const reports = turnReports.get(db);
+	const turn = reports?.open.get(threadId);
+	if (!reports || !turn) return;
+	const isEarlier = (m: NumberedMessage) =>
+		m.client_id === boundary.client_id && m.client_seq <= boundary.last_seq;
+	emitEnd(reports, threadId, turn.messages.filter(isEarlier), { outcome: "cancelled" });
+	turn.messages = turn.messages.filter((m) => !isEarlier(m));
+	turn.carried = turn.carried.filter((m) => !isEarlier(m));
+	if (runIsLive || waitsForClientTool(db, threadId)) return;
+	reports.open.delete(threadId);
+	const finished = turn.messages.filter(
+		(m) => findNumberedMessageState(db, threadId, m) !== "queued",
+	);
+	emitEnd(reports, threadId, finished, { outcome: "completed" });
+}
+
+/**
  * What became of a message, for a client that reconnects. `unknown` means that this host
  * has no record of it.
  *
@@ -189,6 +234,7 @@ export function findTurnState(
 			const joined = turn ?? {
 				messages: [],
 				resumed: true,
+				carried: [],
 				tookUnknown: false,
 				cancelled: false,
 			};

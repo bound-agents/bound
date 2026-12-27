@@ -19,9 +19,10 @@ import {
 	countBackgroundToolCallsByThread,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	listRunningBackgroundExecutions,
 	REDACTED_CONTENT,
 } from "./repositories/messages";
-import { noteTurnClaim } from "./turn-reports";
+import { noteTurnClaim, openTurnMessages } from "./turn-reports";
 
 /**
  * One dispatch event as consumers see it. Every dispatch row lives in
@@ -92,8 +93,12 @@ export interface DispatchWorkPayload {
 	client_seq?: number;
 	/** A client that does not number its messages sent this one, so no cancel retires it (#993). */
 	unnumbered?: boolean;
-	/** A cancel retired this user message (#993). */
+	/** A cancel retired this user message, or stopped the turn that had taken it (#993, #998). */
 	cancelled?: boolean;
+	/** What the thread still had in flight when a turn first took this numbered message (#998). */
+	older?: OlderWork;
+	/** Set on a client call its turn waits for: the messages that turn had taken (#998). */
+	turn_messages?: NumberedMessage[];
 }
 
 /** The last message a client had sent when it cancelled (#993). */
@@ -254,6 +259,8 @@ export function enqueueClientToolCall(
 	} = {},
 ): string {
 	const messageId = randomUUID();
+	const turnMessages =
+		options.inlineOwned || options.relayOwned ? [] : openTurnMessages(db, threadId);
 	insertDurableWork(db, {
 		id: messageId,
 		target_site_id: LOCAL_WORK_TARGET,
@@ -269,6 +276,7 @@ export function enqueueClientToolCall(
 			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
 			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
 			...(options.originCallId ? { origin_call_id: options.originCallId } : {}),
+			...(turnMessages.length > 0 ? { turn_messages: turnMessages } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -449,20 +457,22 @@ export function takeEarlyBackgroundResult(
 			typeof auxThread === "string" && findBackgroundAuxSeed(db, auxThread)?.reported === true;
 		return reported ? alreadyTold : null;
 	}
-	const held = JSON.parse(
-		(JSON.parse(row.payload) as DispatchWorkPayload).event_payload ?? "{}",
-	) as HeldBackgroundResult;
+	const payload = JSON.parse(row.payload) as DispatchWorkPayload;
+	const held = JSON.parse(payload.event_payload ?? "{}") as HeldBackgroundResult;
 	if (!held.silent) {
 		// Another loop on this thread took the notification: it has the result.
 		if (consumePendingDispatchByIdempotencyKey(db, key) === 0) return alreadyTold;
-		const payload = JSON.stringify({
+	}
+	// After a cancel the result is stored, but starts no turn (#998).
+	if (!held.silent && !payload.after_cancel) {
+		const wake = JSON.stringify({
 			call_id: callId,
 			background: true,
-			...("executionId" in owner ? { background_tool: true } : {}),
+			...("executionId" in owner ? { background_tool: true, execution_id: owner.executionId } : {}),
 		});
 		const wakeKey = toolResultIdempotencyKey(threadId, callId);
 		const enqueue = (k: string) =>
-			enqueueDurableDispatch(db, threadId, randomUUID(), TOOL_RESULT, payload, k);
+			enqueueDurableDispatch(db, threadId, randomUUID(), TOOL_RESULT, wake, k);
 		if (!enqueue(wakeKey)) enqueue(`${wakeKey}:${key}`);
 	}
 	return {
@@ -554,7 +564,9 @@ export function resolveDeferredToolResult(
 		const payload = JSON.stringify({
 			call_id: callId,
 			...(owner ? { background: true } : {}),
-			...(owner && "executionId" in owner && !interrupted ? { background_tool: true } : {}),
+			...(owner && "executionId" in owner && !interrupted
+				? { background_tool: true, execution_id: owner.executionId }
+				: {}),
 		});
 		const enqueue = (key: string) =>
 			enqueueDurableDispatch(db, threadId, randomUUID(), TOOL_RESULT, payload, key);
@@ -998,14 +1010,47 @@ export function findClientToolCallByRelayRequest(
 
 type DispatchRow = { id: string; payload: string; created_at: string; position: number };
 
+/**
+ * The thread's client calls, tool results and background tools that are in flight now. A claim
+ * runs this under the write lock, so each part is found through a partial index (#966).
+ */
+function findOlderWork(db: Database, threadId: string): OlderWork {
+	const inState = (state: "pending" | "processing") =>
+		db
+			.query(
+				`SELECT id FROM durable_work
+				 WHERE ${DISPATCH_SCOPE} AND claim_state = '${state}' AND json_extract(payload, '$.thread_id') = ?
+				   AND json_extract(payload, '$.event_type') IN ('${CLIENT_TOOL_CALL}', '${TOOL_RESULT}')`,
+			)
+			.all(threadId) as Array<{ id: string }>;
+	return {
+		rows: [...inState("pending"), ...inState("processing")].map((row) => row.id),
+		background: listRunningBackgroundExecutions(db, threadId),
+	};
+}
+
 /** Claim the selected rows, pending or kept unwritten, under fresh claim tokens. */
 function claimDispatchRows(
 	db: Database,
+	threadId: string,
 	rows: DispatchRow[],
 	claimedBy: string,
 	now: string,
 ): DispatchEntry[] {
 	const entries: DispatchEntry[] = [];
+	const unrecorded = rows.filter((row) => {
+		const payload = parseObject(row.payload);
+		return payload.client_id !== undefined && payload.older === undefined;
+	});
+	if (unrecorded.length > 0) {
+		const older = JSON.stringify(findOlderWork(db, threadId));
+		for (const row of unrecorded) {
+			db.run(
+				"UPDATE durable_work SET payload = json_set(payload, '$.older', json(?)) WHERE id = ?",
+				[older, row.id],
+			);
+		}
+	}
 	for (const row of rows) {
 		const token = randomUUID();
 		db.prepare(
@@ -1136,7 +1181,7 @@ function claimPendingWhere(
 					? -1
 					: 1,
 		);
-		const entries = held ? [] : claimDispatchRows(db, rows, claimedBy, now);
+		const entries = held ? [] : claimDispatchRows(db, threadId, rows, claimedBy, now);
 		db.exec("COMMIT");
 		forgetUnwritten(db, threadId, entries);
 		return entries;
@@ -1281,6 +1326,47 @@ export function acknowledgeToolResultForCall(db: Database, threadId: string, cal
 	consumePendingDispatchByIdempotencyKey(db, toolResultIdempotencyKey(threadId, callId));
 }
 
+/** SQL for the user messages that a cancel retires, and its parameters. */
+function beforeCancel(boundary?: CancelBoundary): {
+	where: string;
+	params: Array<string | number>;
+} {
+	const numbered = "json_extract(payload, '$.unnumbered') IS NULL";
+	const clientId = "json_extract(payload, '$.client_id')";
+	if (!boundary) return { where: `${numbered} AND ${clientId} IS NULL`, params: [] };
+	return {
+		where: `${numbered} AND (${clientId} IS NOT ? OR json_extract(payload, '$.client_seq') <= ?)`,
+		params: [boundary.client_id, boundary.last_seq],
+	};
+}
+
+/** Retire user messages in `state` that match `where`, and collect the numbered ones. */
+function retireMessages(
+	db: Database,
+	threadId: string,
+	state: "pending" | "processing",
+	where: string,
+	params: Array<string | number>,
+	cancelled: NumberedMessage[],
+): number {
+	const rows = db
+		.query(
+			`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL,
+			   payload = json_set(payload, '$.cancelled', json('true'))
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state = ? AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.event_type') = 'user_message' AND ${where}
+			 RETURNING json_extract(payload, '$.client_id') AS client_id, json_extract(payload, '$.client_seq') AS client_seq`,
+		)
+		.all(new Date().toISOString(), state, threadId, ...params) as Array<{
+		client_id: string | null;
+		client_seq: number;
+	}>;
+	for (const { client_id, client_seq } of rows) {
+		if (client_id !== null) cancelled.push({ client_id, client_seq });
+	}
+	return rows.length;
+}
+
 /**
  * Keep everything queued on a thread from starting a turn after its user cancelled it
  * (#993), whether it is `pending` or claimed by a run: a yield, a retry or a restart
@@ -1288,9 +1374,9 @@ export function acknowledgeToolResultForCall(db: Database, threadId: string, cal
  *
  * User messages and `tool_result` wakes are retired; their text stays in `messages` for
  * the next turn. A notification's text exists only in its row and nobody may report it
- * again, so it stays queued and joins the next turn without starting one. Cache-warm
- * pokes are dropped. A background result still held for its placeholder (#955) is stored
- * with it, without a wake.
+ * again, so it stays queued and joins the next turn without starting one. So does a
+ * background result still held for its placeholder (#955), unless the placeholder is stored
+ * first (#998). Cache-warm pokes are dropped.
  *
  * The queue has no order between a message and a cancel, because they arrive on different
  * connections, so `boundary` supplies it: messages the cancelling client sent after it are
@@ -1299,8 +1385,8 @@ export function acknowledgeToolResultForCall(db: Database, threadId: string, cal
  * than the cancel. One from a client that does not number its messages is never retired: that
  * client would not understand that its message was dropped.
  *
- * With `ownMessagesOnly`, a later message has already started a turn: only the messages that
- * the client had queued before the cancel are retired.
+ * `waitingTurn` is what {@link findWaitingTurnMessages} found before the cancel. Those messages
+ * are marked, so a client that was disconnected learns of the cancel after a restart.
  *
  * Returns how many user messages were waiting in the queue, how many a run had claimed, and
  * the numbered ones among them.
@@ -1309,47 +1395,22 @@ export function cancelQueuedWork(
 	db: Database,
 	threadId: string,
 	boundary?: CancelBoundary,
-	ownMessagesOnly = false,
+	waitingTurn: NumberedMessage[] = [],
 ): { queued: number; claimed: number; cancelled: NumberedMessage[] } {
 	const now = new Date().toISOString();
 	const onThread = "json_extract(payload, '$.thread_id') = ?";
 	const eventType = "json_extract(payload, '$.event_type')";
-	const clientId = "json_extract(payload, '$.client_id')";
-	const beforeCancel = boundary
-		? `(${clientId} IS ${ownMessagesOnly ? "" : "NOT"} ? ${ownMessagesOnly ? "AND" : "OR"} json_extract(payload, '$.client_seq') <= ?)`
-		: `${clientId} IS NULL`;
+	const { where, params } = beforeCancel(boundary);
 	const cancelled: NumberedMessage[] = [];
-	const retireMessages = (state: "pending" | "processing"): number => {
-		const rows = db
-			.query(
-				`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL,
-				   payload = json_set(payload, '$.cancelled', json('true'))
-				 WHERE ${EXECUTOR_SCOPE} AND claim_state = ? AND ${onThread} AND ${eventType} = 'user_message'
-				   AND json_extract(payload, '$.unnumbered') IS NULL AND ${beforeCancel}
-				 RETURNING ${clientId} AS client_id, json_extract(payload, '$.client_seq') AS client_seq`,
-			)
-			.all(
-				now,
-				state,
-				threadId,
-				...(boundary ? [boundary.client_id, boundary.last_seq] : []),
-			) as Array<{ client_id: string | null; client_seq: number }>;
-		for (const { client_id, client_seq } of rows) {
-			if (client_id !== null) cancelled.push({ client_id, client_seq });
-		}
-		return rows.length;
-	};
 	return withTx(db, () => {
-		if (ownMessagesOnly) return { queued: retireMessages("pending"), claimed: 0, cancelled };
-		// `|| ''` keeps the nested payload a JSON string rather than an object.
-		db.run(
-			`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL,
-			   payload = json_set(payload, '$.event_payload',
-			     json_set(json_extract(payload, '$.event_payload'), '$.silent', json('true')) || '')
-			 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'
-			   AND idempotency_key GLOB '${HELD_RESULT_KEY_PREFIX}*' AND ${onThread}`,
-			[now, threadId],
-		);
+		for (const { client_id, client_seq } of waitingTurn) {
+			db.run(
+				`UPDATE durable_work SET payload = json_set(payload, '$.cancelled', json('true'))
+				 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'consumed' AND ${onThread}
+				   AND json_extract(payload, '$.client_id') = ? AND json_extract(payload, '$.client_seq') = ?`,
+				[threadId, client_id, client_seq],
+			);
+		}
 		db.run(
 			`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
 			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND ${onThread} AND ${eventType} IS NOT 'user_message'
@@ -1363,24 +1424,210 @@ export function cancelQueuedWork(
 			   AND ${eventType} = 'notification' AND ${WAKES_THREAD}`,
 			[threadId],
 		);
-		const queued = retireMessages("pending");
-		return { queued, claimed: retireMessages("processing"), cancelled };
+		const queued = retireMessages(db, threadId, "pending", where, params, cancelled);
+		const claimed = retireMessages(db, threadId, "processing", where, params, cancelled);
+		return { queued, claimed, cancelled };
 	});
 }
 
-/** Whether a turn has taken a message that the client sent after its cancel (#993). */
-export function hasLaterTurn(db: Database, threadId: string, boundary: CancelBoundary): boolean {
-	return (
-		db
-			.query(
-				`SELECT 1 FROM durable_work
-				 WHERE ${EXECUTOR_SCOPE} AND claim_state != 'pending'
-				   AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.client_id') = ?
-				   AND json_extract(payload, '$.client_seq') > ?
-				   AND json_extract(payload, '$.cancelled') IS NULL LIMIT 1`,
-			)
-			.get(threadId, boundary.client_id, boundary.last_seq) !== null
+/** Durable row id of the newest queued user message that a cancel would retire, or null (#998). */
+export function findNewestMessageToCancel(
+	db: Database,
+	threadId: string,
+	boundary?: CancelBoundary,
+): string | null {
+	const { where, params } = beforeCancel(boundary);
+	const row = db
+		.query(
+			`SELECT id FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.event_type') = 'user_message' AND ${where}
+			 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+		)
+		.get(threadId, ...params) as { id: string } | null;
+	return row?.id ?? null;
+}
+
+/** The messages stored on the thread's client calls that match `where` (#998). */
+function messagesOfCalls(
+	db: Database,
+	threadId: string,
+	where: string,
+	params: string[] = [],
+): NumberedMessage[] {
+	const rows = db
+		.query(
+			`SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.turn_messages') IS NOT NULL AND ${where}`,
+		)
+		.all(threadId, ...params) as Array<{ messages: string }>;
+	return rows.flatMap((row) => JSON.parse(row.messages) as NumberedMessage[]);
+}
+
+/**
+ * The messages of the turn that these tool results resume, also after a restart (#998). If a
+ * call ID was reused, the result belongs to the newest call.
+ */
+export function findResumedMessages(
+	db: Database,
+	threadId: string,
+	callIds: string[],
+): NumberedMessage[] {
+	return messagesOfCalls(
+		db,
+		threadId,
+		`id IN (SELECT id FROM (
+		   SELECT id, max(rowid) FROM durable_work
+		   WHERE ${CLIENT_CALL_SCOPE} AND json_extract(payload, '$.thread_id') = ?
+		     AND json_extract(payload, '$.inline_owned') IS NOT 1
+		     AND json_extract(payload, '$.relay_owned') IS NOT 1
+		     AND json_extract(json_extract(payload, '$.event_payload'), '$.call_id') IN (SELECT value FROM json_each(?))
+		   GROUP BY json_extract(json_extract(payload, '$.event_payload'), '$.call_id')))`,
+		[threadId, JSON.stringify(callIds)],
 	);
+}
+
+/**
+ * The numbered messages of a turn that waits for a client tool, or none (#998). A turn that a
+ * notification started has none. Read it before a cancel expires the calls.
+ */
+export function findWaitingTurnMessages(db: Database, threadId: string): NumberedMessage[] {
+	if (!hasPendingClientToolCalls(db, threadId) && !hasForegroundResult(db, threadId, IN_FLIGHT))
+		return [];
+	const results = db
+		.query(
+			`SELECT json_extract(json_extract(payload, '$.event_payload'), '$.call_id') AS id FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+			   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1`,
+		)
+		.all(threadId) as Array<{ id: string }>;
+	const answered = results.map((row) => row.id);
+	return [
+		...openTurnMessages(db, threadId),
+		...messagesOfCalls(db, threadId, IN_FLIGHT),
+		...(answered.length > 0 ? findResumedMessages(db, threadId, answered) : []),
+	];
+}
+
+/** Notifications that a cancel left waiting for the thread's next turn (#998). */
+export function countWaitingNotifications(db: Database, threadId: string): number {
+	const row = db
+		.query(
+			`SELECT COUNT(*) AS c FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND json_extract(payload, '$.thread_id') = ?1
+			   AND json_extract(payload, '$.after_cancel') IS NOT NULL
+			   AND (claim_state = 'pending'
+			     OR (claim_state = 'processing' AND id IN (SELECT value FROM json_each(?2))))`,
+		)
+		.get(threadId, unwrittenNotificationIds(db, threadId)) as { c: number };
+	return row.c;
+}
+
+/**
+ * What a thread had in flight when a turn began (#998). It is a list of random IDs, not a
+ * position or a time: a row ID can be reused once a peer has taken the newest row, and a
+ * clock can step back.
+ */
+export interface OlderWork {
+	/** `durable_work` ids of client calls and tool results. */
+	rows: string[];
+	/** Execution ids of background tools. */
+	background: string[];
+}
+
+/**
+ * What is older than the first turn that took a message the client sent after its cancel, or
+ * null when no turn has (#993). Empty for a message that an earlier version claimed.
+ */
+export function findLaterTurn(
+	db: Database,
+	threadId: string,
+	boundary: CancelBoundary,
+): OlderWork | null {
+	const row = db
+		.query(
+			`SELECT json_extract(payload, '$.older') AS older FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state != 'pending'
+			   AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.client_id') = ?
+			   AND json_extract(payload, '$.client_seq') > ?
+			   AND json_extract(payload, '$.cancelled') IS NULL
+			 ORDER BY json_extract(payload, '$.client_seq') LIMIT 1`,
+		)
+		.get(threadId, boundary.client_id, boundary.last_seq) as { older: string | null } | null;
+	if (!row) return null;
+	return row.older ? (JSON.parse(row.older) as OlderWork) : { rows: [], background: [] };
+}
+
+/**
+ * Settle a cancel that a later message overtook (#998): that message has already started a
+ * turn, which goes on. What the thread was doing before that turn cannot wake it any more:
+ * the client calls queued before it, the results of those calls and of background tools
+ * started before it, and the client's own earlier messages, also those the turn has claimed.
+ * Everything newer is left alone. Returns the calls to stop on their clients.
+ */
+export function cancelWorkBefore(
+	db: Database,
+	threadId: string,
+	boundary: CancelBoundary,
+	older: OlderWork,
+): {
+	calls: DispatchEntry[];
+	/** A turn was waiting for one of these calls, or for its result to be taken. */
+	waitingTurn: boolean;
+	queued: number;
+	cancelled: NumberedMessage[];
+} {
+	const onThread = "json_extract(payload, '$.thread_id') = ?";
+	const callId = "json_extract(json_extract(payload, '$.event_payload'), '$.call_id')";
+	const background = "json_extract(json_extract(payload, '$.event_payload'), '$.background')";
+	const own =
+		"json_extract(payload, '$.client_id') = ? AND json_extract(payload, '$.client_seq') <= ?";
+	const cancelled: NumberedMessage[] = [];
+	return withTx(db, () => {
+		const rows = JSON.stringify(older.rows);
+		const isOld = "id IN (SELECT value FROM json_each(?))";
+		const calls = selectClientCalls(db, `${IN_FLIGHT} AND ${isOld}`, [rows]);
+		expireClientCallsWhere(db, isOld, [rows]);
+		// The result of an old call can be queued after the turn began, so it goes by its call. If
+		// the call ID was reused, the newest call decides; both rows exist, so their order is known.
+		// A background wake can share the ID of a client call, so it goes by its row or execution.
+		const results = db
+			.query(
+				`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
+				 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND ${onThread}
+				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+				   AND (${isOld}
+				     OR (${background} IS NOT 1 AND ${callId} IN (
+				       SELECT call FROM (
+				         SELECT ${callId} AS call, id, max(rowid) FROM durable_work
+				         WHERE ${CLIENT_CALL_SCOPE} AND ${onThread} GROUP BY 1)
+				       WHERE ${isOld}))
+				     OR json_extract(json_extract(payload, '$.event_payload'), '$.execution_id')
+				       IN (SELECT value FROM json_each(?)))
+				 RETURNING ${background} AS background`,
+			)
+			.all(
+				new Date().toISOString(),
+				threadId,
+				rows,
+				threadId,
+				rows,
+				JSON.stringify(older.background),
+			) as Array<{ background: number | null }>;
+		const params = [boundary.client_id, boundary.last_seq];
+		const queued = retireMessages(db, threadId, "pending", own, params, cancelled);
+		retireMessages(db, threadId, "processing", own, params, cancelled);
+		return {
+			calls,
+			waitingTurn:
+				calls.some((call) => !call.inline_owned && !call.relay_owned) ||
+				results.some((result) => result.background !== 1),
+			queued,
+			cancelled,
+		};
+	});
 }
 
 /** Where a client's message is in this host's queue, until its row is pruned (#986). */
@@ -1417,11 +1664,15 @@ export function hasUnknownSenderQueued(db: Database, threadId: string, since: st
 
 /** Whether a client tool result waits to resume the thread's turn (#986). Background results do not. */
 export function hasQueuedToolResult(db: Database, threadId: string): boolean {
+	return hasForegroundResult(db, threadId, "claim_state = 'pending'");
+}
+
+function hasForegroundResult(db: Database, threadId: string, state: string): boolean {
 	return (
 		db
 			.query(
 				`SELECT 1 FROM durable_work
-				 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				 WHERE ${EXECUTOR_SCOPE} AND ${state} AND json_extract(payload, '$.thread_id') = ?
 				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
 				   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1 LIMIT 1`,
 			)

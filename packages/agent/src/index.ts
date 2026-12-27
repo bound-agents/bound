@@ -54,7 +54,7 @@ export * from "./credentials/index.js";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
 export { createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
-export { ownsBackgroundAux, settleForeignAuxClaims } from "./foreign-aux";
+export { alertForeignAux, ownsBackgroundAux, settleForeignAuxClaims } from "./foreign-aux";
 export { createGuestLayerRelayReader } from "./guest-layer-relay";
 export { extractInboundTurnContext, HandleMessageTracker } from "./handle-message-tracker";
 export { describeHeldDeletions } from "./held-deletions";

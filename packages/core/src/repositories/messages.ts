@@ -1254,6 +1254,24 @@ export function listUnresolvedBackgroundToolPlaceholders(
 	);
 }
 
+/**
+ * Execution ids of the background tools still running for a thread (#998). A claim calls this
+ * under the write lock. The literals match idx_messages_background_placeholders, which holds
+ * only unresolved placeholders, and `+` keeps SQLite from reading the whole thread instead.
+ */
+export function listRunningBackgroundExecutions(db: Database, threadId: string): string[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(sql<string>`json_extract(metadata, '$.background_tool.execution_id')`.as("id"))
+			.where(sql<boolean>`deleted = 0 AND role = 'tool_result'`)
+			.where(sql<boolean>`json_extract(metadata, '$.background') = 1`)
+			.where(sql<boolean>`json_extract(metadata, '$.background_tool.execution_id') IS NOT NULL`)
+			.where(sql<boolean>`+thread_id = ${threadId}`),
+	).map((row) => row.id);
+}
+
 /** Includes tombstones because sync notifications describe the row just applied. */
 export function findMessageForSyncBroadcast<T>(db: Database, id: string): T | null {
 	return getOne(

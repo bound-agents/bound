@@ -33,6 +33,54 @@ export function ownsBackgroundAux(
 }
 
 /**
+ * Say in the aux's thread that this host did not run what was queued under `workId`, once per
+ * `workId`. Returns the alert's text. A cancel gives the same alert for what it drops (#998).
+ */
+export function alertForeignAux(
+	params: {
+		db: Database;
+		siteId: string;
+		hostName: string;
+		threadId: string;
+		ownerSiteId: string;
+		eventBus: TypedEventEmitter;
+	},
+	workId: string,
+): string {
+	const { db, siteId, hostName, threadId, ownerSiteId, eventBus } = params;
+	const owner = findHostRoutingRowById(db, ownerSiteId)?.host_name ?? ownerSiteId;
+	const id = deterministicUUID(BOUND_NAMESPACE, `foreign-aux:${workId}`);
+	const alert = `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`;
+	if (findMessageById(db, id)) return alert;
+	const now = new Date().toISOString();
+	insertMessageRow(
+		db,
+		{
+			id,
+			thread_id: threadId,
+			role: "alert",
+			content: alert,
+			model_id: null,
+			tool_name: null,
+			created_at: now,
+			modified_at: now,
+			host_origin: hostName,
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+		},
+		siteId,
+	);
+	const message = findMessageById(db, id);
+	if (message)
+		eventBus.emit("message:broadcast", {
+			message: message as EventMap["message:broadcast"]["message"],
+			thread_id: threadId,
+		});
+	return alert;
+}
+
+/**
  * Settle what woke a background aux on a host that may not run it (#967).
  *
  * A notification is forwarded to the owner when that host is up. Otherwise it is
@@ -78,42 +126,9 @@ export function settleForeignAuxClaims(params: {
 		eventBus,
 	});
 	const unanswered = input.filter((entry) => entry.event_type !== TOOL_RESULT).at(-1);
-	let alert: string | undefined;
-	if (unanswered) {
-		const owner = findHostRoutingRowById(db, ownerSiteId)?.host_name ?? ownerSiteId;
-		const id = deterministicUUID(
-			BOUND_NAMESPACE,
-			`foreign-aux:${unanswered.durable_work_id ?? unanswered.message_id}`,
-		);
-		alert = `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`;
-		if (!findMessageById(db, id)) {
-			const now = new Date().toISOString();
-			insertMessageRow(
-				db,
-				{
-					id,
-					thread_id: threadId,
-					role: "alert",
-					content: alert,
-					model_id: null,
-					tool_name: null,
-					created_at: now,
-					modified_at: now,
-					host_origin: hostName,
-					deleted: 0,
-					exit_code: null,
-					metadata: null,
-				},
-				siteId,
-			);
-			const message = findMessageById(db, id);
-			if (message)
-				eventBus.emit("message:broadcast", {
-					message: message as EventMap["message:broadcast"]["message"],
-					thread_id: threadId,
-				});
-		}
-	}
+	const alert = unanswered
+		? alertForeignAux(params, unanswered.durable_work_id ?? unanswered.message_id)
+		: undefined;
 	// No turn runs here, so there is none to hold a stored tool result for (#966).
 	acknowledgeBatch(db, [...acknowledgeable, ...held]);
 	if (retry) throw retry;

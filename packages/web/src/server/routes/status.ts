@@ -4,16 +4,20 @@ import { cancelRateLimitParkTasks } from "@bound/agent";
 import {
 	cancelClientToolCalls,
 	cancelQueuedWork,
+	cancelWorkBefore,
 	compareAllTables,
 	countRunningTasks,
 	countUnsyncableLocalOnly,
+	countWaitingNotifications,
 	findHostSiteIdAndNameById,
+	findLaterTurn,
 	findLiveThreadById,
+	findWaitingTurnMessages,
 	getHostMetaHostName,
 	getPeerSiteId,
 	getPendingClientToolCalls,
 	getSiteId,
-	hasLaterTurn,
+	hasPending,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isHostFresh,
@@ -37,6 +41,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { traceApiStep } from "../lib/api-tracing";
 import type {
+	CancelBeforeTurn,
 	CancelLiveRun,
 	EmitToolCancel,
 	ForceSyncReconnect,
@@ -97,6 +102,7 @@ export function createStatusRoutes(
 	},
 	cancelLiveRun?: CancelLiveRun,
 	reportCancelledErrand?: ReportCancelledErrand,
+	cancelBeforeTurn?: CancelBeforeTurn,
 ) {
 	const log = logger ?? createLogger("@bound/web", "status");
 	const app = new Hono()
@@ -364,22 +370,40 @@ export function createStatusRoutes(
 
 				if (boundary) noteCancelBoundary(db, threadId, boundary);
 				// The daemon can handle a message sent after this cancel first. If that message has
-				// started a turn, what is live now is not what the user cancelled (#993).
-				if (boundary && attempt("queued_work", () => hasLaterTurn(db, threadId, boundary))) {
+				// started a turn, the turn goes on, and only what is older than it is stopped (#998).
+				const later =
+					boundary && attempt("queued_work", () => findLaterTurn(db, threadId, boundary));
+				if (boundary && later) {
 					const dropped = attempt("queued_work", () =>
-						cancelQueuedWork(db, threadId, boundary, true),
+						cancelWorkBefore(db, threadId, boundary, later),
 					);
+					const stoppedTool = attempt("abort", () =>
+						cancelBeforeTurn?.(threadId, boundary, later.background),
+					);
+					if (dropped?.calls.length) {
+						attempt("client_calls", () =>
+							emitToolCancel?.(dropped.calls, threadId, "thread_canceled"),
+						);
+					}
 					if (dropped?.cancelled.length) {
 						eventBus.emit("messages:cancelled", {
 							thread_id: threadId,
 							messages: dropped.cancelled,
 						});
 					}
+					// The later turn's own result may have been held back only by an older call.
+					if (attempt("queued_work", () => hasPending(db, threadId))) {
+						eventBus.emit("notify:enqueued", { thread_id: threadId });
+					}
 					return c.json({
 						cancelled: true,
 						thread_id: threadId,
-						run_stopped: false,
-						stopped: dropped?.queued ? ["queued_work"] : [],
+						run_stopped: dropped?.waitingTurn === true || stoppedTool === true,
+						stopped: [
+							...(dropped?.waitingTurn ? ["waiting_turn"] : []),
+							...(stoppedTool ? ["background_tool"] : []),
+							...(dropped?.queued ? ["queued_work"] : []),
+						],
 						...(failedSteps.length > 0 && { failed_steps: failedSteps }),
 					});
 				}
@@ -391,6 +415,7 @@ export function createStatusRoutes(
 					// A call that a live run awaits says nothing about a stopped turn here: that run can
 					// be on another host, scheduled or nested, and goes on (#987).
 					holdTurn: hasPendingClientToolCalls(db, threadId),
+					turnMessages: findWaitingTurnMessages(db, threadId),
 				}));
 
 				// Before every write: a full disk must not keep the run going (#993).
@@ -412,8 +437,8 @@ export function createStatusRoutes(
 				// Nothing queued before the cancel may start a turn (#947, #993). An errand whose
 				// parent could not be told stays queued.
 				const work = attempt("queued_work", () => {
-					reportCancelledErrand?.(threadId);
-					return cancelQueuedWork(db, threadId, boundary);
+					reportCancelledErrand?.(threadId, boundary);
+					return cancelQueuedWork(db, threadId, boundary, calls?.turnMessages);
 				});
 				if (work?.cancelled.length) {
 					eventBus.emit("messages:cancelled", { thread_id: threadId, messages: work.cancelled });
@@ -431,6 +456,11 @@ export function createStatusRoutes(
 					});
 				}
 
+				// A later message that is already queued starts the turn that takes them.
+				const waiting =
+					attempt("notice", () =>
+						hasPending(db, threadId) ? 0 : countWaitingNotifications(db, threadId),
+					) ?? 0;
 				attempt("notice", () => {
 					const localSiteId = getSiteId(db);
 					const hostNameValue = getHostMetaHostName(db) ?? "unknown";
@@ -462,7 +492,11 @@ export function createStatusRoutes(
 						);
 					}
 					// Persist cancellation message per spec R-E14
-					addNotice(`Agent cancelled by user on host ${hostNameValue}`, siteId);
+					const waits =
+						waiting === 0
+							? ""
+							: `. ${waiting} queued ${waiting === 1 ? "notification waits" : "notifications wait"} for the next turn.`;
+					addNotice(`Agent cancelled by user on host ${hostNameValue}${waits}`, siteId);
 				});
 
 				// A turn that waits for client calls or a usage limit holds no run, but it is
@@ -483,6 +517,7 @@ export function createStatusRoutes(
 							...(queuedWork ? ["queued_work"] : []),
 						],
 					}),
+					...(waiting > 0 && { waiting_notifications: waiting }),
 					...(failedSteps.length > 0 && { failed_steps: failedSteps }),
 				});
 			} catch (error) {

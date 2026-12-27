@@ -10,6 +10,7 @@ import type {
 	McpElicitationBroker,
 } from "@bound/agent";
 import {
+	alertForeignAux,
 	awaitPlatformRequestResponse,
 	claimsWithoutNotifications,
 	createLateResponseTracker,
@@ -51,6 +52,7 @@ import {
 	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
+	findNewestMessageToCancel,
 	findThreadAgentIdById,
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
@@ -658,10 +660,24 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				backgroundTool: (agentLoopFactory.backgroundTools?.list(threadId) ?? []).length > 0,
 				run: threadExecutor.cancel(threadId),
 			}),
-			reportCancelledErrand: (threadId) => {
+			cancelBeforeTurn: (threadId, boundary, executionIds) => {
+				threadExecutor.cancelEarlier(threadId, boundary);
+				const tools = agentLoopFactory.backgroundTools;
+				const stopped = executionIds.filter((id) =>
+					tools?.cancel(id, "thread cancelled", { wake: false }),
+				);
+				return stopped.length > 0;
+			},
+			reportCancelledErrand: (threadId, boundary) => {
 				if (!findThreadAgentIdById(appContext.db, threadId)?.agent_id) return;
 				const seed = findBackgroundAuxSeed(appContext.db, threadId);
-				if (!seed || !ownsBackgroundAux(appContext.db, appContext.siteId, seed)) return;
+				if (!seed) return;
+				if (!ownsBackgroundAux(appContext.db, appContext.siteId, seed)) {
+					const dropped = findNewestMessageToCancel(appContext.db, threadId, boundary);
+					if (dropped)
+						alertForeignAux({ ...appContext, threadId, ownerSiteId: seed.hostOrigin }, dropped);
+					return;
+				}
 				const { hasReported, finishParent } = backgroundAuxReport(threadId, seed);
 				if (!hasReported()) finishParent(AUX_CANCELLED_REPORT, true);
 			},

@@ -189,8 +189,15 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 			enqueueNotification(db, AUX, NOTE, `notify:${randomUUID()}`);
 			eventBus.emit("notify:enqueued", { thread_id: AUX });
 		},
+		/** Another client's cancel through the real route. */
+		cancel: () =>
+			fetch(`http://localhost:${web.port()}/api/status/cancel/${AUX}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_id: "canceller", last_seq: 0 }),
+			}),
 		/** A user message through the real `message:send` handler. */
-		say: async (content: string) => {
+		say: async (content: string, order: Record<string, unknown> = {}) => {
 			const before = rows("user").length;
 			const ws = new WebSocket(`ws://localhost:${web.port()}/ws`);
 			cleanups.push(() => ws.close());
@@ -198,7 +205,7 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 				ws.onopen = () => resolve();
 				ws.onerror = () => reject(new Error("socket failed to open"));
 			});
-			ws.send(JSON.stringify({ type: "message:send", thread_id: AUX, content }));
+			ws.send(JSON.stringify({ type: "message:send", thread_id: AUX, content, ...order }));
 			await until(() => rows("user").length > before, "message stored");
 		},
 	};
@@ -323,6 +330,21 @@ describe("a background aux on a host that did not dispatch it (#967)", () => {
 		expect(relayed(db)).toEqual([]);
 		expect(other.rows("developer")).toHaveLength(1);
 		expect(other.rows("alert")).toHaveLength(1);
+	});
+
+	it("a cancel that drops a message gives the same alert, once (#998)", async () => {
+		const db = replica(ownerDb());
+		const other = await startHost(db, OTHER);
+		db.run(
+			"CREATE TRIGGER no_claim BEFORE UPDATE ON durable_work WHEN NEW.claim_state = 'processing' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		await other.say("hello", { client_id: "c", client_seq: 1 });
+		await other.cancel();
+		await other.cancel();
+		db.run("DROP TRIGGER no_claim");
+		await other.idle();
+		expect(other.rows("alert")).toEqual([expect.stringContaining(`send it from ${OWNER}`)]);
+		expect(other.runs()).toBe(0);
 	});
 });
 

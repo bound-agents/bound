@@ -1,3 +1,5 @@
+import type { CancelBoundary } from "@bound/core";
+
 type ToolCancelReason = "thread_canceled" | "dispatch_expired" | "session_reset";
 
 export type EmitToolCancel = (
@@ -12,8 +14,21 @@ export type EmitToolCancel = (
  */
 export type CancelLiveRun = (threadId: string) => { run: boolean; backgroundTool: boolean };
 
-/** Tell the parent of a cancelled background aux, unless it has the result already (#993). */
-export type ReportCancelledErrand = (threadId: string) => void;
+/**
+ * Settle the turn that a later message has started before its client's cancel arrived (#998).
+ * The turn goes on, but the background tools in `executionIds` are stopped. Returns whether any were.
+ */
+export type CancelBeforeTurn = (
+	threadId: string,
+	boundary: CancelBoundary,
+	executionIds: string[],
+) => boolean;
+
+/**
+ * Before a cancel drops what is queued on a background aux: tell its parent, unless it has the
+ * result already (#993). On a host that does not run the aux, alert in the thread instead (#998).
+ */
+export type ReportCancelledErrand = (threadId: string, boundary?: CancelBoundary) => void;
 
 export type RequestConsistency = (
 	tables: string[],

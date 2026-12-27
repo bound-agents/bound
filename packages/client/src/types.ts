@@ -410,6 +410,8 @@ export interface CancelResult {
 	 * `background_tool`, or `queued_work` that will not start a turn. Absent from older daemons.
 	 */
 	stopped?: string[];
+	/** Notifications kept for the thread's next turn. Absent when none wait (#998). */
+	waiting_notifications?: number;
 	/** Steps that failed after the run was told to stop. Absent when none did. */
 	failed_steps?: string[];
 }

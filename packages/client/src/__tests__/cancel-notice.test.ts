@@ -16,4 +16,11 @@ describe("describeCancelResult (#993)", () => {
 		expect(describeCancelResult(failed)).toContain("Cancel again to retry.");
 		expect(describeCancelResult(failed, "Press X.")).toEndWith("may still run. Press X.");
 	});
+
+	it("says how many notifications wait for the next turn (#998)", () => {
+		const one = { ...result, stopped: ["run"], waiting_notifications: 1 };
+		expect(describeCancelResult(one)).toStartWith("1 queued notification waits");
+		const two = { ...one, waiting_notifications: 2 };
+		expect(describeCancelResult(two)).toStartWith("2 queued notifications wait ");
+	});
 });

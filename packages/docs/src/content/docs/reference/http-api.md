@@ -255,6 +255,21 @@ To read a virtual file, percent-encode each path segment and keep the `/` separa
 For example, read `reports/100%.txt` at `/api/files/reports/100%25.txt`.
 Malformed path escapes return `400`.
 
+When a client numbers its messages for `POST /api/status/cancel/:threadId`:
+
+- Use a random `client_id` of your own, and count `client_seq` up from 1. Keep both across reconnects.
+- Use a new `client_id` whenever the counter restarts. A message numbered at or below an earlier
+  cancel's `last_seq` is stored but starts no turn.
+- Never send another client's `client_id`. Bound does not check who an ID belongs to, so the cancel
+  would be applied to that client's messages.
+- If a run has already taken a message you sent after the cancel, that run continues. Only older work
+  is stopped, such as tool calls from an earlier turn. Messages from other clients and notifications
+  stay queued and can still start a turn.
+
+`waiting_notifications` in the response counts notifications kept for the next turn. It is absent
+when none wait, or when a message you sent after the cancel is already queued and will pick them up.
+Otherwise, send a message to start that turn.
+
 `POST /api/persona` accepts an optional `expected_modified_at` for optimistic concurrency and
 returns `409 Conflict` when it does not match the stored `modified_at`. `GET /api/status/network`
 includes each host's `crypto_suite` and `psk_peers` (peer site IDs protected by a pre-shared key,
