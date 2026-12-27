@@ -1,6 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import type { DecisionContent, DecisionQuestion, LLMBackend, ModelRouter } from "@bound/llm";
+import type {
+	DecisionContent,
+	DecisionQuestion,
+	LLMBackend,
+	ModelRouter,
+	RouteRequest,
+	StreamChunk,
+} from "@bound/llm";
+import { isRouteFailure } from "@bound/loop";
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
 import {
 	boundYardExecutionSnapshot,
@@ -21,6 +29,13 @@ import {
 	withRouteTrialSettlement,
 } from "../model-resolution";
 import { createRelayBackend } from "../relay-backend";
+import type { EligibleHost } from "../relay-router";
+import {
+	getRelayRouteOutcomes,
+	type RelayMetadataRef,
+	recordRemoteRouteOutcomes,
+	servedRelayRouteKey,
+} from "../relay-stream$";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types";
 import {
 	type JsonValue,
@@ -38,6 +53,42 @@ import {
 } from "./aux-dispatch-rejection";
 import { runWithAuxThreadHook } from "./aux-thread-hook";
 import { defineToolSchema } from "./tool-schema";
+
+/**
+ * Settle remote route health for one relayed infer() (#1003). A success counts as
+ * in the agent loop: for the route that served it, and against the routes that
+ * failed first. A failed request counts only against a trial it still holds, as
+ * for a local route, so a program's bad request never pauses a healthy route. The
+ * caller releases a trial that settled nothing.
+ */
+async function* withRelaySettlement(
+	stream: AsyncIterable<StreamChunk>,
+	request: RouteRequest,
+	route: { hosts: EligibleHost[]; trialRouteKey?: string },
+	ref: RelayMetadataRef,
+	signal: AbortSignal,
+): AsyncIterable<StreamChunk> {
+	let sawDone = false;
+	try {
+		for await (const chunk of stream) {
+			if (chunk.type === "done") sawDone = true;
+			yield chunk;
+		}
+	} catch (err) {
+		if (!signal.aborted && isRouteFailure(err) && request.holdsTrial()) {
+			const outcomes = getRelayRouteOutcomes(err, route.hosts);
+			recordRemoteRouteOutcomes(
+				request,
+				outcomes.filter((outcome) => outcome.routeKey === route.trialRouteKey),
+			);
+		}
+		throw err;
+	}
+	if (!sawDone || signal.aborted) return;
+	recordRemoteRouteOutcomes(request, ref.failedAttempts ?? []);
+	const served = servedRelayRouteKey(route.hosts, ref);
+	if (served !== null) request.recordRouteSuccess(served);
+}
 
 /**
  * Yard — actionless native tool that executes a bounded JavaScript generator
@@ -817,16 +868,11 @@ function createYardHost(
 					if (resolution.kind === "error") {
 						throw new Error(`model "${model}" failed to resolve: ${resolution.error}`);
 					}
-					// Local route-health settlement (#361, R-RT12): a claimed half-open trial is
-					// promoted/backed-off on the stream below and released in finally if neither.
-					const settlesRouteHealth =
-						resolution.kind === "local" && resolution.trialClaimed === true;
-					const localTrialModelId = resolution.kind === "local" ? resolution.modelId : null;
-					// True while this call owns an unsettled claim that no settlement wrapper has
-					// taken over yet. The finally below releases it on ANY exit before a stream
-					// runs (a throw building the prompt, a semaphore rejection, an abort).
-					let trialPending = settlesRouteHealth && localTrialModelId !== null;
+					// Route-health settlement (#361, #1003, R-RT12): a claimed half-open trial,
+					// local or remote, is settled on the stream below and released in finally
+					// if nothing settled it.
 					const routeRequest = openRouteRequest(modelRouter, resolution);
+					const relayRef: RelayMetadataRef = {};
 					let semaphoreHeld = false;
 					try {
 						// Local resolution chats in-process; remote wraps the inference
@@ -849,6 +895,7 @@ function createYardHost(
 										resolution.hosts,
 										resolution.modelId,
 										Math.max(1, scope.deadlineAt - Date.now()),
+										{ relayMetadataRef: relayRef },
 									);
 
 						const parts: string[] = [request.prompt];
@@ -883,16 +930,16 @@ function createYardHost(
 								...(inferEffort !== undefined && { effort: inferEffort }),
 								signal: scope.abort.signal,
 							});
-							// The first stream takes ownership of the claim; withRouteTrialSettlement
-							// then settles or releases it exactly once (success, failure, abort).
-							const ownsTrial = trialPending && localTrialModelId !== null;
-							if (ownsTrial) trialPending = false;
+							// The first local stream settles the trial; a schema retry no longer holds it.
+							const { signal } = scope.abort;
 							const stream =
-								ownsTrial && localTrialModelId
-									? withRouteTrialSettlement(rawStream, routeRequest, localTrialModelId, {
-											signal: scope.abort.signal,
-										})
-									: rawStream;
+								resolution.kind === "remote"
+									? withRelaySettlement(rawStream, routeRequest, resolution, relayRef, signal)
+									: routeRequest.holdsTrial()
+										? withRouteTrialSettlement(rawStream, routeRequest, resolution.modelId, {
+												signal,
+											})
+										: rawStream;
 							for await (const chunk of stream) {
 								if (chunk.type === "text") chunks.push(chunk.content);
 								if (chunk.type === "done") {
@@ -941,12 +988,9 @@ function createYardHost(
 							content = `${prompt}\n\nYour previous reply failed: ${outcome.error}.\nPrevious reply (excerpt):\n${excerpt}\n\nReply with ONLY a JSON value that conforms to the schema above — no prose, no code fence.`;
 						}
 					} finally {
-						// Backstop (#361): free a claimed half-open slot no stream took over. Once a
-						// settlement wrapper owns the claim it settles or releases it itself, so
-						// the backstop never releases a slot another caller has since claimed.
-						if (trialPending && localTrialModelId) {
-							routeRequest.releaseRouteTrial();
-						}
+						// Frees a trial that settled nothing, on any exit. It checks ownership, so a
+						// slot another caller has since claimed is left alone.
+						routeRequest.releaseRouteTrial();
 						if (semaphoreHeld) scope.semaphore.release();
 					}
 				},

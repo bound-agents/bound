@@ -9,6 +9,8 @@ import {
 	type InferenceRequestPayload,
 	isModelOutputChunk,
 	LLMError,
+	LLMRefusalError,
+	type RouteRequest,
 	type StreamChunk,
 	type StreamChunkPayload,
 } from "@bound/llm";
@@ -344,6 +346,37 @@ export function getRelayRouteOutcomes(
 			delivered: info?.delivered ?? false,
 		};
 	});
+}
+
+/**
+ * Record each failed relay attempt against this host's health for that remote
+ * route, with the attempt's own error class and provider reset (#684, #720).
+ * An attempt that delivered output and a request-scoped 413 are not route
+ * failures.
+ */
+export function recordRemoteRouteOutcomes(
+	request: Pick<RouteRequest, "recordRouteFailure">,
+	outcomes: ReadonlyArray<RelayRouteOutcome>,
+): void {
+	for (const outcome of outcomes) {
+		if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+		if (outcome.error instanceof LLMRefusalError) continue;
+		request.recordRouteFailure(outcome.routeKey, {
+			errorKind: outcome.errorKind,
+			...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
+		});
+	}
+}
+
+/** The route key whose attempt delivered a relay's output, or null when unknown. */
+export function servedRelayRouteKey(
+	hosts: ReadonlyArray<EligibleHost>,
+	ref: RelayMetadataRef,
+): string | null {
+	if (ref.routeKey !== undefined) return ref.routeKey;
+	if (ref.hostName === undefined) return null;
+	const served = hosts.find((host) => host.host_name === ref.hostName);
+	return served ? relayHostRouteKey(served) : null;
 }
 
 export { relayHostRouteKey } from "./relay-router";

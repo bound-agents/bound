@@ -195,6 +195,172 @@ describe("yard infer() over the relay", () => {
 		});
 		expect(JSON.parse(raw).result).toMatch(/caught:/);
 	});
+
+	describe("route health (#1003)", () => {
+		const A = "site:peer-a";
+		const B = "site:peer-b";
+		const program = `function* main() {
+			return yield infer("remote-model", { prompt: "p" });
+		}`;
+		const health = (key = A) => (ctx.modelRouter as ModelRouter).getRouteHealthState(key);
+		const BUSY = { status: "half_open", trial_in_flight: true };
+		const FREE = { status: "half_open", trial_in_flight: false };
+
+		/** Put peer A past its backoff, so the next request is its trial. */
+		function halfOpen() {
+			const router = ctx.modelRouter as ModelRouter;
+			router.recordRouteFailure(A, { errorKind: "rate_limit", retryAfterMs: 0 });
+			expect(health()).toMatchObject(FREE);
+		}
+
+		/** The stream id of the n-th relayed request. */
+		async function request(index = 0): Promise<string> {
+			const rows = () =>
+				db
+					.query<{ stream_id: string }, []>(
+						"SELECT stream_id FROM durable_work WHERE kind = 'inference' ORDER BY rowid",
+					)
+					.all();
+			expect(await waitFor(() => rows().length > index)).toBe(true);
+			return rows()[index].stream_id;
+		}
+
+		function send(streamId: string, peer: string, kind: string, payload: unknown) {
+			insertRelayInboxEntry(db, {
+				id: `${streamId}-${kind}`,
+				sourceSiteId: peer,
+				kind,
+				streamId,
+				payload: JSON.stringify(payload),
+			});
+			eventBus.emit("relay:inbox", { stream_id: streamId, kind: kind as "stream_chunk" });
+		}
+		function answer(streamId: string, peer = "peer-a", content = "ok") {
+			const usage = {
+				input_tokens: 5,
+				output_tokens: 3,
+				cache_write_tokens: null,
+				cache_read_tokens: null,
+				estimated: false,
+			};
+			const chunks = [
+				{ type: "text", content },
+				{ type: "done", usage },
+			];
+			send(streamId, peer, "stream_chunk", { seq: 0, chunks });
+			send(streamId, peer, "stream_end", { seq: 1, chunks: [] });
+		}
+		const fail = (streamId: string, status_code: number, peer = "peer-a") =>
+			send(streamId, peer, "error", {
+				error: "No",
+				retriable: false,
+				provider: "test",
+				status_code,
+			});
+
+		it("restores a remote route whose trial succeeds", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const run = invoke({ program });
+			const stream = await request();
+			expect(health()).toMatchObject(BUSY);
+			answer(stream);
+			expect(JSON.parse(await run).result).toBe("ok");
+			expect(health().status).toBe("healthy");
+		});
+
+		it("backs off a remote route whose trial fails", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const run = invoke({ program });
+			fail(await request(), 503);
+			expect(await run).toMatch(/Error:/);
+			expect(health()).toMatchObject({ status: "backoff", consecutive_failures: 2 });
+		});
+
+		it("does not pause a healthy remote route for a program's bad request", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			const run = invoke({ program });
+			fail(await request(), 400);
+			expect(await run).toMatch(/Error:/);
+			expect(health().status).toBe("healthy");
+		});
+
+		it("frees a remote trial whose request was too large", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const run = invoke({ program });
+			fail(await request(), 413);
+			expect(await run).toMatch(/Error:/);
+			expect(health()).toMatchObject(FREE);
+		});
+
+		it("frees a remote trial when the run is aborted", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const client = new AbortController();
+			ctx.abortSignal = client.signal;
+			const run = invoke({ program });
+			await request();
+			expect(health()).toMatchObject(BUSY);
+			client.abort();
+			expect(await run).toMatch(/Error:/);
+			expect(health()).toMatchObject(FREE);
+		});
+
+		it("does not settle another request's trial that began during the run", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const run = invoke({ program });
+			const stream = await request();
+			halfOpen();
+			const router = ctx.modelRouter as ModelRouter;
+			expect(router.canTrialRoute(A, { coldOrNewThread: true, claim: true })).toBe(true);
+			const trial = health();
+			answer(stream);
+			await run;
+			expect(health()).toBe(trial);
+		});
+
+		it("ends a remote route's pause when a request sent during it succeeds", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			(ctx.modelRouter as ModelRouter).recordRouteFailure(A, { errorKind: "server" });
+			const run = invoke({ program });
+			answer(await request());
+			await run;
+			expect(health().status).toBe("healthy");
+		});
+
+		it("settles the trial once when a schema miss sends the request again", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			halfOpen();
+			const run = invoke({
+				program: `function* main() {
+					return yield infer("remote-model", { prompt: "p", schema: { type: "object" } });
+				}`,
+			});
+			answer(await request(0), "peer-a", "not json");
+			fail(await request(1), 503);
+			expect(await run).toMatch(/Error:/);
+			expect(health().status).toBe("healthy");
+		});
+
+		it("backs off the trial's route when a later host serves the request", async () => {
+			insertRemoteHost(db, "peer-a", "remote-model");
+			insertRemoteHost(db, "peer-b", "remote-model");
+			halfOpen();
+			const run = invoke({ program });
+			// Without a provider or status the relay moves on to the next host.
+			send(await request(0), "peer-a", "error", {
+				error: "host is shutting down",
+				retriable: true,
+			});
+			answer(await request(1), "peer-b");
+			expect(JSON.parse(await run).result).toBe("ok");
+			expect(health().status).toBe("backoff");
+			expect(health(B).status).toBe("healthy");
+		});
+	});
 });
 
 describe("yard AbortSignal propagation", () => {

@@ -167,8 +167,9 @@ import {
 	getRelayAttemptInfo,
 	getRelayRouteOutcomes,
 	type RelayMetadataRef,
-	type RelayRouteOutcome,
+	recordRemoteRouteOutcomes,
 	relayHostRouteKey,
+	servedRelayRouteKey,
 } from "./relay-stream$";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
@@ -5335,35 +5336,4 @@ function noticeIdentity(content: string): string | null {
 	if (!content.startsWith(ROUTE_UNAVAILABLE_NOTICE_PREFIX)) return null;
 	const match = /^No route available right now for model "([^"]*)"/.exec(content);
 	return match ? match[1] : null;
-}
-
-/**
- * Record each failed relay attempt against this host's health for that remote
- * route, with the attempt's own error class and provider reset (#684, #720).
- * An attempt that delivered output and a request-scoped 413 are not route
- * failures.
- */
-function recordRemoteRouteOutcomes(
-	request: Pick<RouteRequest, "recordRouteFailure">,
-	outcomes: ReadonlyArray<RelayRouteOutcome>,
-): void {
-	for (const outcome of outcomes) {
-		if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
-		if (outcome.error instanceof LLMRefusalError) continue;
-		request.recordRouteFailure(outcome.routeKey, {
-			errorKind: outcome.errorKind,
-			...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
-		});
-	}
-}
-
-/** The route key whose attempt delivered a relay's output, or null when unknown. */
-function servedRelayRouteKey(
-	hosts: ReadonlyArray<EligibleHost>,
-	ref: RelayMetadataRef,
-): string | null {
-	if (ref.routeKey !== undefined) return ref.routeKey;
-	if (ref.hostName === undefined) return null;
-	const served = hosts.find((host) => host.host_name === ref.hostName);
-	return served ? relayHostRouteKey(served) : null;
 }
