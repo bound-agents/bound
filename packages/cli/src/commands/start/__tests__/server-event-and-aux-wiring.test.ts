@@ -1576,6 +1576,169 @@ describe("initServer — handleThread main dispatch (non-background turn)", () =
 	});
 });
 
+describe("initServer — a notification that could not be written (#960)", () => {
+	let tmpDir: string;
+	let db: Database;
+	let siteId: string;
+	let result: any;
+
+	beforeEach(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "server-unwritten-"));
+		db = createDatabase(join(tmpDir, "t.db"));
+		applySchema(db);
+		siteId = randomUUID();
+	});
+
+	afterEach(async () => {
+		result?.handleMessageTracker?.stopWatchdog?.();
+		result?.stopScanIntervals?.();
+		result?.stopLeaderElections?.();
+		await result?.webServer?.stop?.();
+		await result?.syncServer?.stop?.();
+		result = undefined;
+		db.close();
+		cleanupTmpDir(tmpDir);
+	});
+
+	for (const path of ["handleThread", "background aux"] as const) {
+		for (const fault of ["none", "loop throws", "boundary read throws"] as const) {
+			it(`${path} retries it once at the next turn (later fault: ${fault})`, async () => {
+				const threadId = randomUUID();
+				if (path === "background aux") {
+					const parentThreadId = randomUUID();
+					const agentId = randomUUID();
+					seedThread(db, siteId, parentThreadId, "web", "operator");
+					seedThread(db, siteId, threadId, "web", "operator", agentId);
+					seedAgent(db, siteId, agentId);
+					seedBackgroundAux(db, siteId, {
+						parentThreadId,
+						auxThreadId: threadId,
+						callId: "call-1",
+						agentId,
+					});
+				} else {
+					seedThread(db, siteId, threadId, "web", "operator");
+				}
+				const note = (content: string) => ({ type: "proactive", content });
+				for (const content of ["A", "B"]) enqueueNotification(db, threadId, note(content));
+				db.run(
+					"CREATE TRIGGER no_b BEFORE INSERT ON messages WHEN NEW.role = 'developer' AND NEW.content LIKE '%B' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+				);
+
+				const rows = () =>
+					(
+						db
+							.query(
+								"SELECT content FROM messages WHERE thread_id = ? AND role = 'developer' ORDER BY created_at",
+							)
+							.all(threadId) as Array<{ content: string }>
+					).map((row) => row.content);
+				const states = () =>
+					(
+						db
+							.query(
+								"SELECT claim_state FROM durable_work WHERE json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'notification' ORDER BY created_at, rowid",
+							)
+							.all(threadId) as Array<{ claim_state: string }>
+					).map((row) => row.claim_state);
+
+				let runs = 0;
+				const run = async () => {
+					runs++;
+					if (runs === 1 && fault === "loop throws") throw new Error("loop failed");
+					return { summary: "done", messagesCreated: 1, toolCallsMade: 0, yielded: false };
+				};
+				const agentLoopFactory: any = (config: { threadId: string }) => ({
+					run: async () =>
+						config.threadId === threadId ? run() : { messagesCreated: 0, toolCallsMade: 0 },
+				});
+				agentLoopFactory.createAuxLoopRunner = () => run;
+
+				const appContext = makeAppContext(db, siteId);
+				let armed = false;
+				let faults = 0;
+				if (fault === "boundary read throws") {
+					appContext.logger.error = ((message: string) => {
+						if (message.startsWith("[notify] Failed to inject")) armed = true;
+					}) as typeof appContext.logger.error;
+					const query = db.query.bind(db);
+					db.query = ((sql: string) => {
+						if (armed && sql.startsWith('select * from "messages" where "id" =')) {
+							armed = false;
+							faults++;
+							throw new Error("disk I/O error");
+						}
+						return query(sql);
+					}) as typeof db.query;
+				}
+				const settle = async (count: number) => {
+					for (
+						let i = 0;
+						i < 200 &&
+						(states().filter((s) => s === "consumed").length < count ||
+							result.threadExecutor.isActive(threadId));
+						i++
+					)
+						await new Promise((resolve) => setTimeout(resolve, 10));
+				};
+				// Boot recovery dispatches the pending rows.
+				result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+				await settle(1);
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				expect(states()).toEqual(["consumed", "processing"]);
+				expect(faults).toBe(fault === "boundary read throws" ? 1 : 0);
+				expect(runs).toBe(1);
+				// The kept claim is not unfinished work, so the turn's span is closed.
+				expect(result.handleMessageTracker.listOpenTurns()).not.toContain(threadId);
+
+				db.run("DROP TRIGGER no_b");
+				enqueueNotification(db, threadId, note("C"));
+				appContext.eventBus.emit("notify:enqueued", { thread_id: threadId });
+				await settle(3);
+				expect(states()).toEqual(["consumed", "consumed", "consumed"]);
+				expect(rows()).toEqual(["A", "B", "C"].map((c) => formatNotification(note(c))));
+				expect(runs).toBe(2);
+			});
+		}
+	}
+
+	it("does not repeat a finished background errand for a notification it still cannot write", async () => {
+		const [parentThreadId, auxThreadId, agentId] = [randomUUID(), randomUUID(), randomUUID()];
+		seedThread(db, siteId, parentThreadId, "web", "operator");
+		seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+		seedAgent(db, siteId, agentId);
+		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId: "call-1", agentId });
+		let runs = 0;
+		const agentLoopFactory: any = () => ({
+			run: async () => ({ messagesCreated: 0, toolCallsMade: 0 }),
+		});
+		agentLoopFactory.createAuxLoopRunner = () => async () => {
+			runs++;
+			return { summary: "done" };
+		};
+		const appContext = makeAppContext(db, siteId);
+		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+		const idle = async () => {
+			for (
+				let i = 0;
+				i < 200 && (hasPending(db, auxThreadId) || result.threadExecutor.isActive(auxThreadId));
+				i++
+			)
+				await new Promise((resolve) => setTimeout(resolve, 10));
+		};
+		await idle();
+		expect(runs).toBe(1);
+
+		db.run(
+			"CREATE TRIGGER no_developer BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		enqueueNotification(db, auxThreadId, { type: "proactive", content: "one more thing" });
+		appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
+		await idle();
+		expect(runs).toBe(1);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // Client-tool expiry scan (the EXPIRY_SCAN_INTERVAL_MS body)
 // ---------------------------------------------------------------------------

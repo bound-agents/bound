@@ -6,7 +6,7 @@ import {
 	findIntrospectRequestByCorrelationId,
 	findMessageById,
 	insertMessageRow,
-	writeMessageMetadata,
+	keepUnwrittenNotification,
 } from "@bound/core";
 import { type EventMap, formatError, type Logger, type TypedEventEmitter } from "@bound/shared";
 import {
@@ -110,7 +110,7 @@ export function notificationMessageId(durableWorkId: string | undefined): string
  * When `eventBus` is given, a newly persisted row is emitted as
  * `message:broadcast` so live WS clients render the notification card
  * immediately. Cache-warm pokes are skipped: they are not user-visible
- * notifications.
+ * notifications. A failed broadcast is only logged, because the row is stored.
  */
 export function injectNotificationMessage(
 	db: Database,
@@ -119,6 +119,7 @@ export function injectNotificationMessage(
 	threadId: string,
 	entry: DispatchEntry,
 	eventBus?: TypedEventEmitter,
+	logger?: Logger,
 ): string | null {
 	if (entry.event_type !== "notification" || !entry.event_payload) return null;
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
@@ -151,19 +152,28 @@ export function injectNotificationMessage(
 			host_origin: hostName,
 			deleted: 0,
 			exit_code: null,
-			metadata: null,
+			// Written with the row: a retry finds the row and would never add it (#960).
+			metadata:
+				payload.type === "introspect" && typeof payload.correlation_id === "string"
+					? JSON.stringify({ introspect_id: payload.correlation_id })
+					: null,
 		},
 		siteId,
 	);
-	if (payload.type === "introspect" && typeof payload.correlation_id === "string") {
-		writeMessageMetadata(db, messageId, { introspect_id: payload.correlation_id }, siteId);
-	}
 	if (eventBus && notificationKind(payload) !== "cache_warm_poke") {
-		const message = findMessageById(db, messageId);
-		if (message) {
-			eventBus.emit("message:broadcast", {
-				message: message as EventMap["message:broadcast"]["message"],
-				thread_id: threadId,
+		try {
+			const message = findMessageById(db, messageId);
+			if (message) {
+				eventBus.emit("message:broadcast", {
+					message: message as EventMap["message:broadcast"]["message"],
+					thread_id: threadId,
+				});
+			}
+		} catch (err) {
+			logger?.warn("[notify] Failed to broadcast notification message", {
+				messageId,
+				threadId,
+				error: formatError(err),
 			});
 		}
 	}
@@ -201,11 +211,19 @@ export interface ResolveDelegationMessageIdResult {
 	insertedMessageIds: string[];
 	/**
 	 * The claims to acknowledge once the turn ends. A notification whose row
-	 * could not be written is left out (#957): its claim stays `processing`, so
-	 * the thread's next reset or a restart delivers it, and it cannot spin the
-	 * drain loop. An unreadable payload can never be delivered, so it is kept in.
+	 * could not be written is left out (#957) and kept for the thread's next claim
+	 * ({@link keepUnwrittenNotification}, #960), so it cannot spin the drain
+	 * loop. An unreadable payload can never be delivered, so it is kept in.
 	 */
 	acknowledgeable: DispatchEntry[];
+}
+
+/**
+ * The claims that may be acknowledged before injection has returned: everything
+ * but notifications, whose text is not known to be stored yet (#960).
+ */
+export function claimsWithoutNotifications(claimed: DispatchEntry[]): DispatchEntry[] {
+	return claimed.filter((entry) => entry.event_type !== "notification");
 }
 
 /**
@@ -237,10 +255,12 @@ export function resolveDelegationMessageId(
 					threadId,
 					entry,
 					eventBus,
+					logger,
 				);
 				if (messageId) insertedMessageIds.push(messageId);
 			} catch (err) {
 				written = err instanceof SyntaxError;
+				if (!written) keepUnwrittenNotification(db, entry);
 				logger?.error("[notify] Failed to inject notification message", {
 					messageId: entry.message_id,
 					threadId,
@@ -269,7 +289,8 @@ export function resolveDelegationMessageId(
  * created at or after `turnStartAt`, so a boundary taken after injection
  * misses every synchronous `notify` request and its caller times out. A
  * re-claimed notification keeps the row an earlier, yielded run wrote (#737),
- * so the boundary moves back to the oldest such row.
+ * so the boundary moves back to the oldest such row. If a row cannot be read
+ * back, the turn still runs and only that adjustment is lost.
  */
 export function injectTurnNotifications(
 	params: ResolveDelegationMessageIdParams,
@@ -277,10 +298,18 @@ export function injectTurnNotifications(
 	let turnStartAt = new Date().toISOString();
 	const result = resolveDelegationMessageId(params);
 	for (const id of result.insertedMessageIds) {
-		const row = findMessageById(params.db, id);
-		// created_at can run ahead of the clock; modified_at is then the write time (#917).
-		for (const at of [row?.created_at, row?.modified_at])
-			if (at && at < turnStartAt) turnStartAt = at;
+		try {
+			const row = findMessageById(params.db, id);
+			// created_at can run ahead of the clock; modified_at is then the write time (#917).
+			for (const at of [row?.created_at, row?.modified_at])
+				if (at && at < turnStartAt) turnStartAt = at;
+		} catch (err) {
+			params.logger?.warn("[notify] Failed to read a notification's time", {
+				messageId: id,
+				threadId: params.threadId,
+				error: formatError(err),
+			});
+		}
 	}
 	return { turnStartAt, ...result };
 }

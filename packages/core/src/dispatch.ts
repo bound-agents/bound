@@ -919,7 +919,7 @@ export function findClientToolCallByRelayRequest(
 
 type DispatchRow = { id: string; payload: string; created_at: string };
 
-/** Claim the selected pending durable rows under fresh claim tokens. */
+/** Claim the selected rows, pending or kept unwritten, under fresh claim tokens. */
 function claimDispatchRows(
 	db: Database,
 	rows: DispatchRow[],
@@ -930,7 +930,7 @@ function claimDispatchRows(
 	for (const row of rows) {
 		const token = randomUUID();
 		db.prepare(
-			"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'",
+			"UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state IN ('pending', 'processing')",
 		).run(token, now, row.id);
 		const payload = JSON.parse(row.payload) as DispatchWorkPayload;
 		entries.push({
@@ -949,32 +949,71 @@ function claimDispatchRows(
 	return entries;
 }
 
+/** Claimed notifications whose message could not be written, per database and thread. */
+const unwrittenNotifications = new WeakMap<Database, Map<string, Set<string>>>();
+
+/**
+ * Keep a claimed notification whose message could not be written (#960). The row
+ * stays `processing`, so it neither wakes the thread nor spins the drain loop,
+ * and the thread's next claim takes it again. This is held in memory because the
+ * database has just refused a write. A restart returns the row to `pending`.
+ */
+export function keepUnwrittenNotification(db: Database, entry: DispatchEntry): void {
+	if (!entry.durable_work_id) return;
+	const threads = unwrittenNotifications.get(db) ?? new Map<string, Set<string>>();
+	unwrittenNotifications.set(db, threads);
+	const ids = threads.get(entry.thread_id) ?? new Set<string>();
+	threads.set(entry.thread_id, ids.add(entry.durable_work_id));
+}
+
+/** Durable row ids kept by {@link keepUnwrittenNotification} for a thread, as a JSON array. */
+export function unwrittenNotificationIds(db: Database, threadId: string): string {
+	return JSON.stringify([...(unwrittenNotifications.get(db)?.get(threadId) ?? [])]);
+}
+
+function forgetUnwritten(db: Database, threadId: string, entries: DispatchEntry[]): void {
+	const threads = unwrittenNotifications.get(db);
+	const ids = threads?.get(threadId);
+	if (!threads || !ids) return;
+	for (const entry of entries) if (entry.durable_work_id) ids.delete(entry.durable_work_id);
+	if (ids.size === 0) threads.delete(threadId);
+}
+
 function claimPendingWhere(
 	db: Database,
 	threadId: string,
 	claimedBy: string,
 	scope: string,
-	holdToolResults = false,
+	/** Claim for a dispatched turn: it needs a wake of its own, and held tool results are none. */
+	forTurn = false,
 ): DispatchEntry[] {
 	const now = new Date().toISOString();
 	db.exec("BEGIN IMMEDIATE");
 	try {
 		const rows = db
 			.query(
-				`SELECT id, payload, created_at FROM durable_work
-				 WHERE ${scope} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				`SELECT id, payload, created_at, claim_state FROM durable_work
+				 WHERE ${scope} AND json_extract(payload, '$.thread_id') = ?
+				   AND (claim_state = 'pending'
+				     OR (claim_state = 'processing' AND id IN (SELECT value FROM json_each(?))))
 				   AND ${claimableNow(db, threadId)}
 				 ORDER BY created_at, rowid`,
 			)
-			.all(threadId) as DispatchRow[];
+			.all(threadId, unwrittenNotificationIds(db, threadId)) as Array<
+			DispatchRow & { claim_state: string }
+		>;
+		// A notification kept from an earlier turn rides along but starts no turn (#960).
+		const wakes = rows.filter((row) => row.claim_state === "pending");
 		const held =
-			holdToolResults &&
-			rows.every(
-				(row) => (JSON.parse(row.payload) as DispatchWorkPayload).event_type === TOOL_RESULT,
-			) &&
-			hasPendingClientToolCalls(db, threadId);
+			forTurn &&
+			(wakes.length === 0 ||
+				(wakes.every(
+					(row) => (JSON.parse(row.payload) as DispatchWorkPayload).event_type === TOOL_RESULT,
+				) &&
+					hasPendingClientToolCalls(db, threadId)));
 		const entries = held ? [] : claimDispatchRows(db, rows, claimedBy, now);
 		db.exec("COMMIT");
+		forgetUnwritten(db, threadId, entries);
 		return entries;
 	} catch (error) {
 		try {
@@ -988,7 +1027,8 @@ function claimPendingWhere(
  * Claim all pending messages for a thread. Returns the claimed entries and marks
  * them as 'processing' under a fresh claim token.
  * Skips client_tool_call entries — they wait for client execution.
- * Claims nothing while {@link hasPending} is holding tool results back.
+ * Claims nothing while {@link hasPending} is holding tool results back. Also
+ * takes notifications an earlier turn could not write (#960).
  */
 export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
 	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE, true);
@@ -1041,7 +1081,9 @@ export function acknowledgeBatch(db: Database, entries: DispatchEntry[] | string
 /**
  * Release only this thread's abandoned executor dispatch claims after a
  * yielded or failed loop. Client tool calls keep their own lifecycle: a
- * `processing` call is still out on the client.
+ * `processing` call is still out on the client. A notification that could not be
+ * written stays kept: returning it to `pending` would wake the thread again at
+ * once for as long as the write fails (#960).
  */
 export function resetProcessingDurableDispatchForThread(db: Database, threadId: string): number {
 	return db.run(
@@ -1049,8 +1091,9 @@ export function resetProcessingDurableDispatchForThread(db: Database, threadId: 
 		 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL
 		 WHERE ${EXECUTOR_SCOPE}
 		   AND claim_state = 'processing'
-		   AND json_extract(payload, '$.thread_id') = ?`,
-		[threadId],
+		   AND json_extract(payload, '$.thread_id') = ?
+		   AND id NOT IN (SELECT value FROM json_each(?))`,
+		[threadId, unwrittenNotificationIds(db, threadId)],
 	).changes;
 }
 

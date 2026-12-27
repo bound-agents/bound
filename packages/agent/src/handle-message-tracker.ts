@@ -23,6 +23,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { unwrittenNotificationIds } from "@bound/core";
 import { extractTraceContext } from "@bound/shared";
 import type { Context, Span } from "@opentelemetry/api";
 import { context, ROOT_CONTEXT, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -311,6 +312,9 @@ export class HandleMessageTracker {
 	 * the resumed handler reaches this probe, so they don't keep the cycle
 	 * open spuriously after the resumed handler completes its terminal turn.
 	 *
+	 * A notification kept because it could not be written waits for another turn,
+	 * so it is not counted (#960).
+	 *
 	 * Returns true if the turn was closed, false otherwise.
 	 */
 	maybeCloseTurnIfIdle(
@@ -325,9 +329,10 @@ export class HandleMessageTracker {
 				 WHERE target_site_id = 'local'
 				   AND kind = 'dispatch_message'
 				   AND claim_state IN ('pending', 'processing')
-				   AND json_extract(payload, '$.thread_id') = ?`,
+				   AND json_extract(payload, '$.thread_id') = ?
+				   AND id NOT IN (SELECT value FROM json_each(?))`,
 			)
-			.get(threadId) as { pending: number } | null;
+			.get(threadId, unwrittenNotificationIds(db, threadId)) as { pending: number } | null;
 		if ((durable?.pending ?? 0) > 0) return false;
 		this.closeTurn(threadId, status, errorReason);
 		return true;

@@ -33,6 +33,7 @@ import {
 	hasPendingClientToolCalls,
 	holdBackgroundWakes,
 	isBackgroundToolWake,
+	keepUnwrittenNotification,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,
@@ -1235,5 +1236,48 @@ describe("claimPendingNotifications (#294)", () => {
 		}
 		acknowledgeBatch(db, claimed);
 		expect(claimPendingNotifications(db, threadId, "host-1")).toHaveLength(0);
+	});
+});
+
+describe("keepUnwrittenNotification (#960)", () => {
+	it("rides along with the next wake but never wakes, resets or outruns held tool results", () => {
+		const threadId = randomUUID();
+		const kept = enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
+		const [first] = claimPending(db, threadId, "host-1");
+		if (!first) throw new Error("nothing claimed");
+		keepUnwrittenNotification(db, first);
+
+		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(0);
+		expect(hasPending(db, threadId)).toBe(false);
+		expect(claimPending(db, threadId, "host-1")).toEqual([]);
+
+		// A tool result still held for another client call does not start a turn either (#947).
+		const call = enqueueClientToolCall(
+			db,
+			threadId,
+			{ call_id: "c2", tool_name: "t", arguments: {} },
+			"conn",
+		);
+		enqueueToolResult(db, threadId, "c1");
+		expect(claimPending(db, threadId, "host-1")).toEqual([]);
+		acknowledgeClientToolCall(db, call);
+
+		const claimed = claimPending(db, threadId, "host-1");
+		expect(claimed.map((e) => e.event_type)).toEqual(["notification", TOOL_RESULT]);
+		expect(claimed[0]?.message_id).toBe(kept);
+		// The new claim owns the row; the earlier token is dead.
+		acknowledgeBatch(db, [first]);
+		expect(rowsFor(threadId).find((r) => r.message_id === kept)?.claim_state).toBe("processing");
+		// Claimed again, it is an ordinary claim, so a yield returns it.
+		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(2);
+	});
+
+	it("is returned to pending by boot recovery", () => {
+		const threadId = randomUUID();
+		enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
+		for (const entry of claimPending(db, threadId, "host-1")) keepUnwrittenNotification(db, entry);
+		resetProcessingDurableWork(db, "local");
+		expect(listThreadsWithPendingDispatch(db)).toContain(threadId);
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(1);
 	});
 });

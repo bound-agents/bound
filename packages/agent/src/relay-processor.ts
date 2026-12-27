@@ -133,7 +133,7 @@ import {
 	InferenceRequestPartAssembler,
 } from "./inference-request-parts.js";
 import { coerceArgsFromSchema } from "./mcp-arg-coercion.js";
-import { injectTurnNotifications } from "./notification-injection.js";
+import { claimsWithoutNotifications, injectTurnNotifications } from "./notification-injection.js";
 import { RELAY_CLIENT_INDETERMINATE_ERROR } from "./relay-client-reconcile.js";
 import {
 	resolveTopologyRole,
@@ -3860,7 +3860,7 @@ export class RelayProcessor {
 				async (shouldYield, abortSignal) => {
 					const claimed = claimPending(this.db, req.threadId, this.siteId);
 					if (claimed.length === 0) return {};
-					let acknowledgeable = claimed;
+					let acknowledgeable = claimsWithoutNotifications(claimed);
 					try {
 						// The claim takes the thread's notifications too, and their text exists
 						// only in the claimed rows, so write it before the loop runs (#957).
@@ -3903,8 +3903,7 @@ export class RelayProcessor {
 							});
 							throw error;
 						}
-						// Rethrowing would reset a notification that could not be written and
-						// re-run the failed loop at once, without end while the write fails.
+						// The batch is settled, so the executor has nothing to reset or re-run.
 						this.logger.error("Local intake loop failed", {
 							threadId: req.threadId,
 							error: error instanceof Error ? error.message : String(error),

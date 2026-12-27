@@ -106,6 +106,24 @@ describe("aux loop notification delivery (#294)", () => {
 		]);
 	});
 
+	it("retries a notification it could not write before the next model call (#960)", async () => {
+		enqueueNotification(db, "aux-thread", { type: "proactive", content: "steer" });
+		db.run(
+			"CREATE TRIGGER no_developer BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		const loop = makeLoop();
+		// The frame build throws after its drain, as a failing turn does.
+		await expect(loop.buildFrame()).rejects.toBe(STOP);
+		expect(loop.drain()).toBe(0);
+		expect(workStates()).toEqual([{ event_type: "notification", claim_state: "processing" }]);
+
+		db.run("DROP TRIGGER no_developer");
+		expect(loop.drain()).toBe(1);
+		expect(loop.drain()).toBe(0);
+		expect(developerRows()).toHaveLength(1);
+		expect(workStates()).toEqual([{ event_type: "notification", claim_state: "consumed" }]);
+	});
+
 	describe("notify tool", () => {
 		function notifyCtx(): ToolContext {
 			return {

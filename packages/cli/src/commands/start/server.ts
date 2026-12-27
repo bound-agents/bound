@@ -11,6 +11,7 @@ import type {
 } from "@bound/agent";
 import {
 	awaitPlatformRequestResponse,
+	claimsWithoutNotifications,
 	createLateResponseTracker,
 	extractInboundTurnContext,
 	generateThreadTitle,
@@ -737,7 +738,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				effort?: string;
 			},
 		): Promise<boolean> => {
-			let claimed: DispatchEntry[] = [];
+			let acknowledgeable: DispatchEntry[] = [];
 			// The parent may reuse a call ID, so its placeholder is matched to this aux (#950).
 			const owner = { auxThread: thread_id, since: seed.seededAt };
 			const findPlaceholder = () =>
@@ -820,32 +821,14 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			return threadExecutor.execute(
 				thread_id,
 				async (_shouldYield, abortSignal) => {
-					claimed = claimPending(appContext.db, thread_id, appContext.siteId);
+					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
+					acknowledgeable = claimsWithoutNotifications(claimed);
 					if (claimed.length === 0) return {};
 					const claimedIds = claimed.map((e) => e.message_id);
 
-					// #950: once the parent has this aux's result the errand is finished. Its
-					// own seed (a crash before the ack below) or a client call settling late
-					// must not run it again. The result of a background tool the aux left
-					// running, a notification or a message is new input and still runs.
-					const onlyFinishedWork = claimed.every(
-						(e) =>
-							e.message_id === seed.seedMessageId ||
-							(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
-					);
-					if (onlyFinishedWork && hasReported()) {
-						appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
-							threadId: thread_id,
-							parentThreadId: seed.parentThreadId,
-							parentCallId: seed.parentCallId,
-						});
-						acknowledgeBatch(appContext.db, claimed);
-						return { claimedIds };
-					}
-
 					try {
 						// A notification can be claimed with the errand; the ack would drop it (#957).
-						claimed = injectTurnNotifications({
+						acknowledgeable = injectTurnNotifications({
 							db: appContext.db,
 							siteId: appContext.siteId,
 							hostName: appContext.hostName,
@@ -854,13 +837,33 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							logger: appContext.logger,
 							eventBus: appContext.eventBus,
 						}).acknowledgeable;
+
+						// #950: once the parent has this aux's result the errand is finished. Its
+						// own seed (a crash before the ack below) or a client call settling late
+						// must not run it again. The result of a background tool the aux left
+						// running, a notification or a message is new input and still runs. A
+						// notification that could not be written is not input yet (#960).
+						const onlyFinishedWork = acknowledgeable.every(
+							(e) =>
+								e.message_id === seed.seedMessageId ||
+								(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
+						);
+						if (onlyFinishedWork && hasReported()) {
+							appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
+								threadId: thread_id,
+								parentThreadId: seed.parentThreadId,
+								parentCallId: seed.parentCallId,
+							});
+							acknowledgeBatch(appContext.db, acknowledgeable);
+							return { claimedIds };
+						}
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
 							finishParent(
 								`Error: auxiliary agent identity ${agentId} not found for background invocation`,
 								true,
 							);
-							acknowledgeBatch(appContext.db, claimed);
+							acknowledgeBatch(appContext.db, acknowledgeable);
 							return { claimedIds };
 						}
 						const threadInfo = findThreadUserAndInterfaceById(appContext.db, thread_id);
@@ -902,7 +905,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								"Error: this host's agent loop factory cannot construct auxiliary loops",
 								true,
 							);
-							acknowledgeBatch(appContext.db, claimed);
+							acknowledgeBatch(appContext.db, acknowledgeable);
 							return { claimedIds };
 						}
 
@@ -933,7 +936,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							result.error ? `Auxiliary agent errand failed: ${result.error}` : result.summary,
 							!!result.error,
 						);
-						acknowledgeBatch(appContext.db, claimed);
+						acknowledgeBatch(appContext.db, acknowledgeable);
 						return { claimedIds };
 					} catch (error) {
 						if (!abortSignal.aborted) {
@@ -942,7 +945,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								true,
 							);
 							try {
-								acknowledgeBatch(appContext.db, claimed);
+								acknowledgeBatch(appContext.db, acknowledgeable);
 							} catch (ackError) {
 								// Claimed entries reset via the executor error path.
 								appContext.logger.debug("[agent] Background aux batch ack failed", {
@@ -983,7 +986,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							`Error: background auxiliary invocation timed out after ${timeoutAttempts} attempts`,
 							true,
 						);
-						acknowledgeBatch(appContext.db, claimed);
+						acknowledgeBatch(appContext.db, acknowledgeable);
 						return false;
 					}
 					return true;
@@ -1083,7 +1086,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					// message or tool result was co-claimed, the turn must run normally
 					// with full tools.
 					const isCacheWarmPoke = isWarmPokeBatch(claimed);
-					let acknowledgeable = claimed;
+					let acknowledgeable = claimsWithoutNotifications(claimed);
 
 					try {
 						// Inject notification context as developer-role messages so the

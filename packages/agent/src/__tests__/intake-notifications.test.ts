@@ -325,6 +325,100 @@ describe("platform intake delivers queued notifications (#957)", () => {
 		expect(states("notification")).toEqual(["consumed"]);
 	});
 
+	for (const [name, first] of [
+		["succeeds", async () => ({ yielded: false })],
+		[
+			"throws",
+			async () => {
+				throw new Error("loop failed");
+			},
+		],
+	] as Array<[string, Run]>) {
+		it(`retries an unwritten notification at the next turn when the loop ${name} (#960)`, async () => {
+			enqueueNotification(db, THREAD, proactive("not yet"));
+			db.run(
+				"CREATE TRIGGER no_developer BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+			onRun = first;
+			await intake();
+			await settled();
+			await Bun.sleep(20);
+			expect(seen).toEqual([[]]);
+			expect(states("user_message")).toEqual(["consumed"]);
+
+			db.run("DROP TRIGGER no_developer");
+			onRun = answer;
+			await intake();
+			await waitFor(() => seen.length === 2 && !executor.isActive(THREAD));
+			const text = formatNotification(proactive("not yet"));
+			expect(seen).toEqual([[], [text]]);
+			expect(broadcasts).toEqual([text]);
+			expect(states("notification")).toEqual(["consumed"]);
+		});
+	}
+
+	it("keeps an unwritten notification when the turn boundary read throws (#960)", async () => {
+		enqueueNotification(db, THREAD, proactive("A"));
+		enqueueNotification(db, THREAD, proactive("B"));
+		db.run(
+			"CREATE TRIGGER no_b BEFORE INSERT ON messages WHEN NEW.role = 'developer' AND NEW.content LIKE '%B' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		let armed = false;
+		let faults = 0;
+		const query = db.query.bind(db);
+		db.query = ((sql: string) => {
+			if (armed && sql.startsWith('select * from "messages" where "id" =')) {
+				armed = false;
+				faults++;
+				throw new Error("disk I/O error");
+			}
+			return query(sql);
+		}) as typeof db.query;
+		const error = logger.error;
+		logger.error = ((message: string) => {
+			if (message.startsWith("[notify] Failed to inject")) armed = true;
+		}) as typeof error;
+		try {
+			await intake();
+			await waitFor(() => faults === 1 && !executor.isActive(THREAD));
+		} finally {
+			logger.error = error;
+		}
+		expect(states("notification")).toEqual(["consumed", "processing"]);
+
+		db.run("DROP TRIGGER no_b");
+		await intake();
+		await waitFor(() => states("user_message").length === 2 && !executor.isActive(THREAD));
+		expect(developerRows()).toEqual(["A", "B"].map((c) => formatNotification(proactive(c))));
+		expect(states("notification")).toEqual(["consumed", "consumed"]);
+	});
+
+	it("answers a synchronous notify request whose metadata could not be updated (#960)", async () => {
+		enqueueNotification(db, THREAD, {
+			type: "introspect",
+			correlation_id: "corr-2",
+			source_thread: "caller",
+			content: "are you there?",
+		});
+		db.run(
+			"CREATE TRIGGER no_metadata BEFORE UPDATE ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		await intake();
+		await settled();
+		db.run("DROP TRIGGER no_metadata");
+		resetProcessingDurableDispatchForThread(db, THREAD);
+		await intake();
+		await waitFor(() => seen.length === 2 && !executor.isActive(THREAD));
+
+		const stamps = db
+			.query(
+				"SELECT json_extract(metadata, '$.introspect_response_id') AS id FROM messages WHERE role = 'assistant' AND metadata IS NOT NULL",
+			)
+			.all();
+		expect(stamps).toEqual([{ id: "corr-2" }]);
+		expect(developerRows()).toHaveLength(1);
+	});
+
 	it("stamps the reply to a synchronous notify request", async () => {
 		enqueueNotification(db, THREAD, {
 			type: "introspect",

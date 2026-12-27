@@ -115,6 +115,7 @@ export {
 	hasPendingClientToolCalls,
 	holdBackgroundWakes,
 	isBackgroundToolWake,
+	keepUnwrittenNotification,
 	listQueuedClientToolCallsForConnection,
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,
@@ -124,6 +125,7 @@ export {
 	resolveDeferredToolResult,
 	TOOL_RESULT,
 	takeEarlyBackgroundResult,
+	unwrittenNotificationIds,
 	updateClaimedBy,
 } from "./dispatch";
 export {
