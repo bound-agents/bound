@@ -157,31 +157,77 @@ export function listPendingRateLimitParkTasksForThread(
 	);
 }
 
+/** How many of a thread's newest usage-limit resumes a run looks at. */
+const RECENT_RESUMES = 3;
+
+/** Whether the thread holds the scheduler's wakeup for `taskId`, at or after `since`. */
+function hasTaskWakeup(db: Database, threadId: string, taskId: string, since: string): boolean {
+	const woken = sql<
+		string | null
+	>`CASE WHEN json_valid(metadata) AND json_extract(metadata, '$.source') = 'scheduler' THEN json_extract(metadata, '$.task_id') END`;
+	return (
+		getOne(
+			db,
+			queryBuilder
+				.selectFrom("messages")
+				.select("id")
+				.where("thread_id", "=", threadId)
+				.where("created_at", ">=", since)
+				.where("role", "=", "developer")
+				.where(woken, "=", taskId)
+				.limit(1),
+		) !== null
+	);
+}
+
 /**
- * The newest usage-limit resumes for `threadId`, in any state (#983). `woke` is 1
- * once the thread holds a wakeup for the resume, so its run has begun.
+ * The newest usage-limit resumes for `threadId`, in any state (#983). `status` is
+ * null for one known only from the message that its park left: a snapshot brings
+ * messages before tasks (#989). `woke` is true once the thread holds a wakeup for
+ * the resume, so its run has begun; it is not looked up for one that has ended.
+ *
+ * The resumes are picked before any wakeup is looked up, so the cost does not
+ * grow with the number of past parks.
  */
 export function listRecentRateLimitParkTasksForThread(
 	db: Database,
 	threadId: string,
-): Array<{ id: string; status: string; woke: number }> {
-	return getAll(
+): Array<{ id: string; status: string | null; woke: boolean }> {
+	const tasks = getAll(
 		db,
 		queryBuilder
 			.selectFrom("tasks")
-			.select([
-				"id",
-				"status",
-				sql<number>`EXISTS (SELECT 1 FROM messages AS m WHERE m.thread_id = tasks.thread_id AND m.created_at >= tasks.created_at AND m.role = 'developer' AND json_valid(m.metadata) AND json_extract(m.metadata, '$.source') = 'scheduler' AND json_extract(m.metadata, '$.task_id') = tasks.id)`.as(
-					"woke",
-				),
-			])
+			.select(["id", "status", "created_at"])
 			.where("thread_id", "=", threadId)
 			.where("type", "=", "deferred")
 			.where("trigger_spec", "like", '%"reason":"rate_limit_park"%')
 			.orderBy("created_at", "desc")
-			.limit(3),
+			.limit(RECENT_RESUMES),
 	);
+	const resumeId = sql<string>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.resume_task_id') END`;
+	const unsynced = getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select([resumeId.as("id"), "created_at"])
+			.where("thread_id", "=", threadId)
+			// Spelled as in idx_messages_parks, so the planner can use it.
+			.where(sql<boolean>`role = 'developer' AND instr(metadata, '"resume_task_id"') > 0`)
+			.where(resumeId, "is not", null)
+			.orderBy("created_at", "desc")
+			.limit(RECENT_RESUMES),
+	).filter(({ id }) => findTaskIdById(db, id) === null);
+	return [...tasks, ...unsynced.map((park) => ({ ...park, status: null }))]
+		.sort((x, y) => (x.created_at < y.created_at ? 1 : x.created_at > y.created_at ? -1 : 0))
+		.slice(0, RECENT_RESUMES)
+		.map(({ id, status, created_at }) => ({
+			id,
+			status,
+			woke:
+				status !== "completed" &&
+				status !== "cancelled" &&
+				hasTaskWakeup(db, threadId, id, created_at),
+		}));
 }
 
 /**

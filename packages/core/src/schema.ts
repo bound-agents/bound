@@ -572,6 +572,13 @@ export const DEFERRED_INDEXES: ReadonlyArray<{ name: string; table: string; sql:
 		sql: "CREATE INDEX IF NOT EXISTS idx_messages_redacted ON messages(thread_id, created_at, id) WHERE content = '[redacted]'",
 	},
 	{
+		// #989: each run looks up the newest usage-limit parks of its thread.
+		// Parks are rare; without this a thread that has none is read in full.
+		name: "idx_messages_parks",
+		table: "messages",
+		sql: `CREATE INDEX IF NOT EXISTS idx_messages_parks ON messages(thread_id, created_at) WHERE role = 'developer' AND instr(metadata, '"resume_task_id"') > 0`,
+	},
+	{
 		// Outbox audit, relay confirmation and drift predecessor probes must not
 		// scan the retained log once per message or candidate row.
 		name: "idx_change_log_entity_hlc",

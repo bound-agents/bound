@@ -305,7 +305,7 @@ A usage-limit resume whose thread row is missing never runs and never creates th
 
 The task row can sync long after the thread, because a snapshot sends threads, then messages, then tasks. Before a usage-limit resume runs on any host, `findResumeEnding` therefore reads the thread (#982), in `created_at` order, from the `[Usage limit]` message that the park left. That message names its resume in `metadata.resume_task_id`. Messages from v0.0.356 and earlier do not, so for those the newest one with the same resume time is used.
 
-Each reply, tool call and `[Usage limit]` message names the run that wrote it in `metadata.agent_run` (#983): `id`, `task_id` when the run fired for a task, and, on the run's first such message, `ended_resumes`. That lists how the thread's three newest resumes stood when the run began: those already completed or cancelled, including the pending one that the run itself cancelled, and as `cancelled` any other that had no wakeup yet. A run that is itself a resume lists only those already ended. Context assembly never reads the marker. A message that has one is judged by it alone:
+Each reply, tool call and `[Usage limit]` message names the run that wrote it in `metadata.agent_run` (#983): `id`, `task_id` when the run fired for a task, and, on the run's first such message, `ended_resumes`. That lists how the thread's three newest resumes stood when the run began: those already completed or cancelled, including the pending one that the run itself cancelled, and as `cancelled` any other that had no wakeup yet. A run that is itself a resume lists only those already ended. The three are picked from the task rows and from the `[Usage limit]` messages, so a run also replaces a resume whose task row has not synced to its host yet (#989). They are picked first, and a wakeup is looked up only for those that have not ended, so the cost does not grow with the number of past parks. The partial index `idx_messages_parks` finds the messages. Context assembly never reads the marker. A message that has one is judged by it alone:
 
 - **Ended:** `ended_resumes` names the resume.
 - **Completed:** the resume's own run wrote a reply or parked again.
@@ -324,7 +324,7 @@ A user message sent while the resume is running also counts. If that run is then
 
 A host that had the thread all along closes such a copy with that status instead of running it. A host that waited for the thread row remembers the answer while it holds the resume, so it does not read the thread again on every tick. If the answer relied on a task row that was missing, the host reads the thread again when that row arrives. A user message still cancels only `pending` copies directly, because a `claimed` or `running` one may be live on another host. A stale one is closed this way once eviction or healing makes it due again.
 
-The order depends partly on clocks. A host dates each new message after everything it already has in the thread, so a fast clock does not reorder messages that it had seen. Messages that two hosts write before they sync are ordered by their clocks: a user message sent before the park, on a host with a fast clock, can sort after it and cancel the resume.
+The order depends partly on clocks. A host dates each new message after everything it already has in the thread, so a fast clock does not reorder messages that it had seen. Messages that two hosts write before they sync are ordered by their clocks: a user message sent before the park, on a host with a fast clock, can sort after it and cancel the resume. A message does not record what its host had seen when it was written, so nothing stored can tell that message from one sent after the park.
 
 An old copy can still run when the thread does not show the end:
 
@@ -332,7 +332,7 @@ An old copy can still run when the thread does not show the end:
 - The task was cancelled without a thread cancel, for example with the `task` tool.
 - The new turn left no reply or tool call, and no later turn has left one.
 - The new turn began after the resume's wakeup, and the resume was then interrupted. It is retried, because the turn may only have overlapped it.
-- The host that ran the new turn did not have the resume's task row yet.
+- The host that ran the new turn had neither the resume's task row nor its `[Usage limit]` message when the turn began. The turn then proves nothing, because it may have begun before the park. A message from v0.0.356 or earlier names no resume, so it counts as missing here.
 - A build up to v0.0.356 ran the new turn, and no message starts it: a tool result woke the thread, or host recovery or an expired client call restarted it.
 
 In the other direction, messages from those builds can still end a resume wrongly: an event run that began before the park and wrote its wakeup after it, a wakeup whose model was then refused, or an older turn's reply after the resume's wakeup.

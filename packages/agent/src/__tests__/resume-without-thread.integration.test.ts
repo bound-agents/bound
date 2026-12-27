@@ -18,6 +18,7 @@ import { replayEvents } from "../../../sync/src/reducers";
 import { formatNotification } from "../notification-injection";
 import {
 	cancelRateLimitParkTasks,
+	createAgentRunMarker,
 	findResumeEnding,
 	scheduleRateLimitResume,
 } from "../rate-limit-park";
@@ -169,8 +170,8 @@ describe("a usage-limit resume on a host without its thread", () => {
 		);
 	}
 
-	/** Park on A and sync the task alone to B. */
-	function parkOnA(): string {
+	/** Park on A and, unless told not to, sync the task alone to B. */
+	function parkOnA(toB = true): string {
 		addThread(a);
 		const { taskId } = scheduleRateLimitResume(a.db, a.site, {
 			threadId: THREAD,
@@ -180,6 +181,7 @@ describe("a usage-limit resume on a host without its thread", () => {
 			resetsAt: Date.now() - 60_000,
 			attempt: 1,
 		});
+		if (!toB) return taskId;
 		sync(a, b);
 		expect(findTaskById(b.db, taskId)?.status).toBe("pending");
 		return taskId;
@@ -757,6 +759,72 @@ describe("a usage-limit resume on a host without its thread", () => {
 		);
 		expect({ runsBeforeRow, runs: b.runs }).toEqual({ runsBeforeRow: 0, runs: [THREAD] });
 	}, 30_000);
+
+	// #989: a snapshot brings the park message before the task row. A turn that
+	// starts on B in between cannot cancel a row it does not have.
+	describe("a new turn on a host without the resume's task row", () => {
+		const reply = (marker: unknown) => ({
+			role: "assistant",
+			content: "new turn",
+			metadata: { agent_run: marker },
+		});
+
+		/** Sync B's messages to A and let every host run what is due. */
+		async function finish(taskId: string) {
+			sync(b, a, ["messages"]);
+			await runPast(a);
+			sync(a, b, ["messages", "tasks"]);
+			await runPast(b);
+			return { runs: [...a.runs, ...b.runs], status: findTaskById(a.db, taskId)?.status };
+		}
+
+		it("replaces the resume when it had the park message", async () => {
+			const taskId = parkOnA(false);
+			addThread(b);
+			await sayParked(a, taskId);
+			sync(a, b, ["messages"]);
+			expect(findTaskById(b.db, taskId)).toBeNull();
+			await say(b, { role: "developer", content: "[notification] New advisory: x" });
+			await say(b, reply(createAgentRunMarker(b.db, THREAD, undefined)));
+			expect(await finish(taskId)).toEqual({ runs: [], status: "cancelled" });
+		}, 30_000);
+
+		it("leaves the resume due when it began before the park message arrived", async () => {
+			const taskId = parkOnA(false);
+			addThread(b);
+			const marker = createAgentRunMarker(b.db, THREAD, undefined);
+			await sayParked(a, taskId);
+			sync(a, b, ["messages"]);
+			await say(b, reply(marker));
+			expect(await finish(taskId)).toEqual({ runs: [THREAD], status: "completed" });
+		}, 30_000);
+
+		it("leaves the resume to be retried when its wakeup shows that it had begun", async () => {
+			const taskId = parkOnA(false);
+			addThread(b);
+			await sayParked(a, taskId);
+			await say(a, { role: "developer", task: taskId });
+			sync(a, b, ["messages"]);
+			await say(b, reply(createAgentRunMarker(b.db, THREAD, undefined)));
+			expect(await finish(taskId)).toEqual({ runs: [THREAD], status: "completed" });
+		}, 30_000);
+
+		it("does not replace the resume when the new run is itself a resume", async () => {
+			const taskId = parkOnA(false);
+			await sayParked(a, taskId);
+			sync(a, b, ["messages"]);
+			const { taskId: other } = scheduleRateLimitResume(b.db, b.site, {
+				threadId: THREAD,
+				model: "m",
+				modelHint: null,
+				routeId: null,
+				resetsAt: Date.now(),
+				attempt: 1,
+			});
+			expect(createAgentRunMarker(b.db, THREAD, other).ended_resumes).toBeUndefined();
+			expect(createAgentRunMarker(b.db, THREAD, undefined).ended_resumes).toHaveProperty(taskId);
+		});
+	});
 
 	it("stops waiting for a resume that was soft-deleted", async () => {
 		const taskId = parkOnA();

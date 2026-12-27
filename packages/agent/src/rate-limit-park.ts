@@ -133,9 +133,10 @@ export interface AgentRunMarker {
 
 /**
  * Build a run's marker. Call it once the run has cancelled the pending resumes it
- * replaces. It also replaces one that is claimed but has no wakeup yet; that copy
- * may be stale or on another host, so only the thread records it. A resume that
- * has begun is left alone: it may still be running, or be retried.
+ * replaces. It also replaces one that is claimed but has no wakeup yet, whose copy
+ * may be stale or on another host, and one whose park message is here before its
+ * task row (#989). Only the thread records those. A resume that has begun is left
+ * alone: it may still be running, or be retried.
  */
 export function createAgentRunMarker(
 	db: Database,
