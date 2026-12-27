@@ -5,6 +5,7 @@ import type React from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import {
+	type CellPoint,
 	isPlainClick,
 	type MapMouse,
 	onFullscreenMouse,
@@ -238,7 +239,7 @@ export function YardInspectorOverlay({
 	});
 	stateRef.current = { detailOpen, maxScroll, count: entries.length, rect, onClose, mapMouse };
 	useLayoutEffect(() => {
-		let press: { x: number; y: number } | null = null;
+		let press: CellPoint | null = null;
 		let moved = false;
 		let closed = false;
 		return onFullscreenMouse((reports) => {
@@ -247,7 +248,7 @@ export function YardInspectorOverlay({
 			for (const event of events) {
 				if (event.kind === "wheel" || event.button !== 0) continue;
 				if (event.kind === "button" && !event.release) {
-					press = { x: event.x, y: event.y };
+					press = event;
 					moved = false;
 				} else if (event.kind === "drag") {
 					if (press && (press.x !== event.x || press.y !== event.y)) moved = true;

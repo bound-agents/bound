@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { BoundClient } from "@bound/client";
 import { Box, type DOMElement, useBoxMetrics } from "ink";
-import React, { useRef } from "react";
+import type React from "react";
+import { useRef } from "react";
 import { ApprovalQueue } from "../mcp/approval";
 import { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
 import { App } from "../tui/App";
 import { ApprovalPrompt, useApprovalCurrent } from "../tui/components/ApprovalPrompt";
 import { ElicitationPrompt, useElicitationCurrent } from "../tui/components/ElicitationPrompt";
+import { useTerminalSize } from "../tui/hooks/useTerminalSize";
 import { emitFullscreenMouse, type SgrMouseEvent } from "../tui/util/fullscreen";
 import { createFullscreenStdout } from "../tui/util/fullscreen-stdout";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "../tui/util/ink-render-options";
@@ -110,7 +112,23 @@ function mountScreen(tree: React.ReactElement) {
 			if (index < 0) throw new Error(`not on screen: ${needle}\n${screen().join("\n")}`);
 			return index + 1;
 		},
+		/** Whether the row holding `needle` was last painted with a selection on it. */
+		highlighted: (needle: string) => {
+			const painted = t.stdout.writes.join("").split("\n");
+			return painted.findLast((l) => l.includes(needle))?.includes("\u001B[7m") ?? false;
+		},
+		resize: (rows: number) =>
+			flushEffects(() => {
+				screen();
+				vt.resize(rows, COLUMNS);
+				t.stdout.resize(rows);
+			}),
 		press: (key: string) => flushEffects(() => t.stdin.write(key)),
+		/** Run the effects a change caused and wait until Ink has written its last frame. */
+		settle: async () => {
+			await flushEffects(() => {});
+			await flushEffects(() => t.flushed());
+		},
 		waitFor: (expected: string | RegExp) =>
 			expect.poll(() => screen().join("\n"), { timeout: 3000 }).toMatch(expected),
 		waitGone: (needle: string) =>
@@ -179,8 +197,9 @@ function CardsAndChat({ queues, chat }: { queues: Queues; chat: ChatViewProps })
 	const metrics = useBoxMetrics(promptRef);
 	const open = elicitationOpen || approvalOpen;
 	const promptRows = open && metrics.hasMeasured ? metrics.height : 0;
+	const { rows } = useTerminalSize();
 	return (
-		<Box flexDirection="column" maxHeight={ROWS - 1}>
+		<Box flexDirection="column" maxHeight={promptRows + 2 < rows ? rows - 1 : undefined}>
 			<Box ref={promptRef} flexDirection="column" flexShrink={0}>
 				<ApprovalPrompt queue={queues.approvals} maxRows={20} drawnRows={promptRows} />
 				<ElicitationPrompt queue={queues.elicitations} isActive={!approvalOpen} />
@@ -413,3 +432,238 @@ async function startYard(t: ReturnType<typeof mountApp>) {
 	);
 	await t.waitFor("[Ctrl+O to inspect]");
 }
+
+/** A card with more rows than the terminal: the frame scrolls and its rows are unknown. */
+async function openTallCard(t: Screen & { queues: Queues }) {
+	await flushEffects(
+		() =>
+			void t.queues.elicitations.handle({
+				serverName: "tall",
+				params: {
+					mode: "form",
+					message: "Pick one",
+					requestedSchema: {
+						type: "object",
+						properties: {
+							pick: { type: "string", enum: Array.from({ length: 50 }, (_, i) => `option-${i}`) },
+						},
+					},
+				},
+			}),
+	);
+	await t.waitFor("Esc: cancel");
+	await t.waitGone("Input requested by tall");
+}
+/** Close every card without its keys: an approval takes none until it has armed. */
+function cancelCards({ approvals, elicitations }: Queues) {
+	approvals.refuseAll();
+	const open = elicitations.current();
+	if (open) elicitations.respond(open.id, "cancel");
+}
+async function closeTallCard(t: Screen & { queues: Queues }) {
+	await flushEffects(() => cancelCards(t.queues));
+	await t.waitGone("option-");
+}
+
+const pagesIn = (value: string) => [...value.matchAll(/page-(\d+)/g)].map((m) => Number(m[1]));
+const shownPages = (t: Screen) => pagesIn(t.screen().join("\n"));
+const range = (from: number, to: number) =>
+	Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+async function mountAt(position: string) {
+	const t = mountChat(links(0, 60));
+	await t.waitFor(url(59));
+	if (position === "scrolled up") {
+		for (let i = 0; i < 4; i++) await wheelUp();
+		await expect.poll(() => linesBelow(t)).toBe(13);
+	}
+	return t;
+}
+/** The link cell of a row in the lower half of the transcript, clear of every card. */
+function linkCell(t: Screen) {
+	const page = shownPages(t).at(-3) ?? Number.NaN;
+	const y = t.row(url(page));
+	return { page, x: column(t, y, "https") + 3, y };
+}
+
+describe("a card too tall for the terminal during a gesture (#1024)", () => {
+	it("a release ends the drag, copies what was highlighted and drops the highlight", async () => {
+		const t = await mountAt("following the bottom");
+		const { page, y } = linkCell(t);
+		const from = column(t, y, "see");
+		const to = from + text(page).length - 1;
+		await mouse(down(from, y), drag(to, y));
+		await expect.poll(() => t.highlighted(url(page))).toBe(true);
+		await openTallCard(t);
+		await mouse(up(to, y));
+		expect(t.copied).toEqual([text(page)]);
+		await closeTallCard(t);
+		await t.waitFor(url(page));
+		expect(t.highlighted(url(page))).toBe(false);
+		// The drag is over: motion and a release on their own do nothing.
+		await mouse(drag(to, y - 2), up(to, y - 2));
+		expect(t.copied).toEqual([text(page)]);
+	});
+
+	it("a press on the card forgets the drag before it", async () => {
+		const t = await mountAt("following the bottom");
+		const { x, y } = linkCell(t);
+		await mouse(down(x, y), drag(x + 4, y));
+		await openTallCard(t);
+		await mouse(down(x, y));
+		await closeTallCard(t);
+		await mouse(up(x, y - 4));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a click released on the card does nothing", async () => {
+		const t = await mountAt("scrolled up");
+		const { x, y } = linkCell(t);
+		await mouse(down(x, y));
+		await openTallCard(t);
+		await mouse(up(x, y));
+		await closeTallCard(t);
+		await mouse(drag(x, y - 4), up(x, y - 4));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a click pressed on the card and released on the transcript does nothing", async () => {
+		const t = await mountAt("following the bottom");
+		const { x, y } = linkCell(t);
+		await openTallCard(t);
+		await mouse(down(x, y));
+		await closeTallCard(t);
+		await mouse(up(x, y));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a drag that leaves and returns while the card is open is not a click", async () => {
+		const t = await mountAt("following the bottom");
+		const { x, y } = linkCell(t);
+		await mouse(down(x, y));
+		await openTallCard(t);
+		await mouse(drag(x, y - 3));
+		await closeTallCard(t);
+		await mouse(drag(x, y), up(x, y));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a press on the card is not paired with an older press outside an inspector", async () => {
+		const t = mountApp(withResult());
+		await t.waitFor(url(23));
+		await t.press("\u001Bi");
+		await t.waitFor("· full output");
+		const y = t.screen().findIndex((l) => l.includes("╭"));
+		expect(y).toBeGreaterThan(0);
+		await mouse(down(40, y));
+		await openTallCard(t);
+		await mouse(up(40, y), down(40, y));
+		await closeTallCard(t);
+		await t.waitFor("· full output");
+		await mouse(up(40, y));
+		expect(t.screen().join("\n")).toContain("· full output");
+		await click(40, y);
+		await t.waitGone("· full output");
+	});
+});
+
+describe.each(["following the bottom", "scrolled up"])(
+	"a layout change during a gesture, %s (#1024)",
+	(position) => {
+		const openCard = async (t: Screen & { queues: Queues }, card: (typeof CARDS)[number][1]) => {
+			await flushEffects(() => card.open(t.queues));
+			await t.waitFor(card.title);
+			await t.settle();
+		};
+		const closeCard = async (t: Screen & { queues: Queues }, card: (typeof CARDS)[number][1]) => {
+			await flushEffects(() => cancelCards(t.queues));
+			await t.waitGone(card.title);
+			await t.settle();
+		};
+		type Mounted = Awaited<ReturnType<typeof mountAt>>;
+		const CHANGES: Array<
+			[string, { before?: (t: Mounted) => Promise<void>; change: (t: Mounted) => Promise<void> }]
+		> = [
+			...CARDS.flatMap(([name, card]): typeof CHANGES => [
+				[`${name} opens`, { change: (t) => openCard(t, card) }],
+				[`${name} closes`, { before: (t) => openCard(t, card), change: (t) => closeCard(t, card) }],
+				[
+					`the terminal shrinks with ${name} open`,
+					{
+						before: (t) => openCard(t, card),
+						change: (t) => t.resize(ROWS - 4).then(t.settle),
+					},
+				],
+				[
+					`the terminal grows with ${name} open`,
+					{
+						before: (t) => openCard(t, card),
+						change: (t) => t.resize(ROWS + 4).then(t.settle),
+					},
+				],
+			]),
+			[
+				"an open card grows",
+				{
+					before: (t) => openCard(t, CARDS[1][1]),
+					change: async (t) => {
+						const bottom = cardBottom(t);
+						await t.press("\r");
+						await t.waitFor("Name is required");
+						expect(cardBottom(t)).toBe(bottom + 1);
+					},
+				},
+			],
+		];
+
+		describe.each(CHANGES)("%s", (_name, { before, change }) => {
+			async function start() {
+				const t = await mountAt(position);
+				await before?.(t);
+				return { t, ...linkCell(t) };
+			}
+
+			it("a click does nothing", async () => {
+				const { t, x, y } = await start();
+				await mouse(down(x, y));
+				await change(t);
+				await mouse(up(x, y));
+				expect(t.copied).toEqual([]);
+			});
+
+			it("a click with motion reports from the same cell does nothing", async () => {
+				const { t, x, y } = await start();
+				await mouse(down(x, y), drag(x, y));
+				await change(t);
+				await mouse(drag(x, y), up(x, y));
+				expect(t.copied).toEqual([]);
+			});
+
+			it("a drag copies from the pressed row to the row under the pointer", async () => {
+				const { t, page, y } = await start();
+				const end = column(t, y, "now") + 2;
+				await mouse(down(end, y), drag(end - 1, y));
+				await change(t);
+				await expect.poll(() => shownPages(t).some((p) => p < page)).toBe(true);
+				const target =
+					shownPages(t)
+						.filter((p) => p < page)
+						.at(-2) ?? Number.NaN;
+				const row = t.row(url(target));
+				await mouse(drag(1, row), up(1, row));
+				expect(t.copied).toHaveLength(1);
+				expect(pagesIn(t.copied[0])).toEqual(range(target, page));
+			});
+
+			it("the next click works", async () => {
+				const { t, x, y } = await start();
+				await mouse(down(x, y));
+				await change(t);
+				await mouse(up(x, y));
+				const next = linkCell(t);
+				await click(next.x, next.y);
+				expect(t.copied).toEqual([url(next.page)]);
+			});
+		});
+	},
+);

@@ -327,8 +327,16 @@ export function splitSgrMouseReports(chunk: string, carry = ""): SgrMouseSplit {
 	return { events, rest, carry: nextCarry };
 }
 
+/** A report whose `y` is a row of a view: NaN when the frame's rows are unknown. */
+export type MappedMouseEvent = SgrMouseEvent & {
+	/** The terminal row the report came with. */
+	screenY: number;
+	/** Names the card layout `y` was read from; it differs once a card moved the rows. */
+	layout: string;
+};
+
 /** Rewrites reports from terminal rows to the rows of a view. */
-export type MapMouse = (events: readonly SgrMouseEvent[]) => readonly SgrMouseEvent[];
+export type MapMouse = (events: readonly SgrMouseEvent[]) => readonly MappedMouseEvent[];
 
 type MouseListener = (events: readonly SgrMouseEvent[]) => void;
 const mouseListeners = new Set<MouseListener>();
@@ -397,15 +405,24 @@ export function renderScrollbar(totalLines: number, height: number, top: number)
 export interface CellPoint {
 	x: number;
 	y: number;
+	/** See {@link MappedMouseEvent}. */
+	layout?: string;
 }
 
 /**
  * A plain click: the left button went down and came back up on the same
- * cell with no drag motion to another cell in between. Anything else is a
- * drag-select gesture and stays with the selection path.
+ * cell with no drag motion to another cell in between, and no card moved the
+ * rows meanwhile (#1024). Anything else is a drag-select gesture and stays with
+ * the selection path.
  */
 export function isPlainClick(press: CellPoint | null, release: CellPoint, moved: boolean): boolean {
-	return press !== null && !moved && press.x === release.x && press.y === release.y;
+	return (
+		press !== null &&
+		!moved &&
+		press.x === release.x &&
+		press.y === release.y &&
+		press.layout === release.layout
+	);
 }
 
 /**

@@ -21,7 +21,10 @@ class FakeStdout extends EventEmitter {
 	) {
 		super();
 	}
-	write = (data: string) => {
+	write = (data: string, written?: () => void) => {
+		// Ink's flush wait writes nothing and waits for the callback.
+		if (written) queueMicrotask(written);
+		if (data === "" && written) return true;
 		// Ink 8 wraps interactive TTY renders in standalone DEC 2026 synchronized-output
 		// markers (BSU/ESU); skip bare sync markers so `writes` and `lastFrame()` reflect
 		// rendered frame payloads.
@@ -81,7 +84,14 @@ export function mountTerminal(
 		patchConsole: false,
 		...opts.inkOptions,
 	});
-	return { stdout, stdin, rerender: instance.rerender, unmount: () => instance.unmount() };
+	return {
+		stdout,
+		stdin,
+		rerender: instance.rerender,
+		unmount: () => instance.unmount(),
+		/** Resolves once Ink has written every pending frame. */
+		flushed: () => instance.waitUntilRenderFlush(),
+	};
 }
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching ANSI escapes

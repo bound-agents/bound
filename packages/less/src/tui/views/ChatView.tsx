@@ -60,7 +60,6 @@ import { tokens } from "../theme";
 import { readClipboardImage } from "../util/clipboard-image";
 import {
 	applyScrollAction,
-	type CellPoint,
 	classifyScrollKey,
 	isFollowRowClick,
 	isFullscreenReservedInput,
@@ -70,6 +69,7 @@ import {
 	isSearchKey,
 	isYankKey,
 	linkAtColumn,
+	type MappedMouseEvent,
 	onFullscreenMouse,
 	parseSgrMouse,
 	renderScrollbar,
@@ -474,25 +474,37 @@ function visibleBox(
  * #1020) is 0 or less, and the first chrome row is one past its height. The
  * boxes are read from the layout, so they are the ones on screen, also in a
  * frame that clips the transcript. A frame taller than the terminal has
- * scrolled and its rows are unknown: only the wheel, which needs no row, gets
- * through.
+ * scrolled and its rows are unknown (NaN), but the reports still get through: a
+ * release must end its drag wherever it lands (#1024). `layout` changes when a
+ * card opens, grows or closes, or the terminal is resized under one; without a
+ * card it stays the same.
  */
 function toTranscriptRows(
 	events: readonly SgrMouseEvent[],
 	clip: DOMElement | null,
 	body: DOMElement | null,
 	terminalRows: number | undefined,
-): readonly SgrMouseEvent[] {
-	if (events.every((event) => event.kind === "wheel")) return events;
+): readonly MappedMouseEvent[] {
+	if (events.every((event) => event.kind === "wheel")) {
+		return events.map((event) => ({ ...event, screenY: event.y, layout: "" }));
+	}
 	const box = clip && body ? visibleBox(clip, terminalRows) : null;
-	if (!body || !box) return events.filter((event) => event.kind === "wheel");
+	if (!body || !box) {
+		return events.map((event) => ({
+			...event,
+			y: Number.NaN,
+			screenY: event.y,
+			layout: "unknown",
+		}));
+	}
 	const { y: bodyTop, height } = measureElement(body);
 	const bottom = box.top + box.height;
+	const layout = box.top > 0 ? `${box.top}/${terminalRows}` : "";
 	return events.map((event) => {
-		if (event.kind === "wheel") return event;
-		if (event.y <= box.top) return { ...event, y: event.y - box.top };
-		if (event.y > bottom) return { ...event, y: height + event.y - bottom };
-		return { ...event, y: event.y - bodyTop };
+		let y = event.y - bodyTop;
+		if (event.y <= box.top) y = event.y - box.top;
+		else if (event.y > bottom) y = height + event.y - bottom;
+		return { ...event, y, screenY: event.y, layout };
 	});
 }
 
@@ -1230,7 +1242,7 @@ export function ChatView({
 		[stdout],
 	);
 	// Plain-click targets (#398): the press cell and whether a drag left it.
-	const pressRef = useRef<CellPoint | null>(null);
+	const pressRef = useRef<MappedMouseEvent | null>(null);
 	const pressMovedRef = useRef(false);
 	/** Handle a plain left-click at column x of transcript row y. True when consumed. */
 	const handleClick = useCallback(
@@ -1270,22 +1282,48 @@ export function ChatView({
 			for (const event of events) {
 				if (event.kind === "wheel" || event.button !== 0) continue;
 				if (event.kind === "button" && !event.release) {
-					pressRef.current = { x: event.x, y: event.y };
+					pressRef.current = event;
 					pressMovedRef.current = false;
-				} else if (event.kind === "drag") {
-					const press = pressRef.current;
-					if (press && (press.x !== event.x || press.y !== event.y)) pressMovedRef.current = true;
 				} else {
 					const press = pressRef.current;
-					pressRef.current = null;
+					const sameLayout = press?.layout === event.layout;
+					// Once a card moved the rows, only the terminal cell tells whether
+					// the pointer moved (#1024).
 					if (
-						isPlainClick(press, event, pressMovedRef.current) &&
-						handleClick(event.x, event.y, lines, height)
+						press &&
+						(press.x !== event.x ||
+							press.screenY !== event.screenY ||
+							(sameLayout && press.y !== event.y))
 					) {
-						draggingRef.current = false;
-						setSelection(null);
-						continue;
+						pressMovedRef.current = true;
 					}
+					const movedRows = press !== null && !sameLayout && !pressMovedRef.current;
+					if (event.kind === "drag") {
+						// Still on the pressed cell, or over rows nobody can name.
+						if (movedRows || Number.isNaN(event.y)) continue;
+					} else {
+						pressRef.current = null;
+						if (
+							movedRows ||
+							(isPlainClick(press, event, pressMovedRef.current) &&
+								handleClick(event.x, event.y, lines, height))
+						) {
+							draggingRef.current = false;
+							setSelection(null);
+							continue;
+						}
+					}
+				}
+				if (Number.isNaN(event.y)) {
+					// The row is unknown: a press starts nothing, and a release copies
+					// what the drag had highlighted. Both drop the highlight (#1024).
+					const held = draggingRef.current ? selectionRef.current : null;
+					draggingRef.current = false;
+					setSelection(null);
+					if (event.kind === "button" && event.release && held && !isSelectionEmpty(held)) {
+						copyText(extractSelectionText(lines, held, rawTextByItemRef.current));
+					}
+					continue;
 				}
 				const query = {
 					top: resolveViewportTop(viewportRef.current, lines, height),
