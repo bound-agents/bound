@@ -59,19 +59,30 @@ const DONE: StreamChunk = {
 	},
 };
 
+type Mode = "background" | "foreground" | "yard";
+
+/** Runs the aux in a settled `all()` and returns the entries. */
+const YARD_PROGRAM = `function* main() {
+	return yield all([aux("worker", "ERRAND")], { errors: "settled" });
+}`;
+
 /** The parent: starts the aux once, then answers. */
 class ParentModel implements LLMBackend {
-	constructor(private readonly background: boolean) {}
+	constructor(private readonly mode: Mode) {}
 	async *chat(params?: unknown): AsyncGenerator<StreamChunk> {
 		const request = JSON.stringify(params ?? null);
 		if (request.includes('"name":"aux"') && !request.includes("ERRAND")) {
-			const args = {
-				action: "invoke",
-				name: "worker",
-				instructions: "ERRAND",
-				background: this.background,
-			};
-			yield { type: "tool_use_start", id: "call_1", name: "aux" };
+			const name = this.mode === "yard" ? "yard" : "aux";
+			const args =
+				this.mode === "yard"
+					? { program: YARD_PROGRAM }
+					: {
+							action: "invoke",
+							name: "worker",
+							instructions: "ERRAND",
+							background: this.mode === "background",
+						};
+			yield { type: "tool_use_start", id: "call_1", name };
 			yield { type: "tool_use_args", id: "call_1", partial_json: JSON.stringify(args) };
 			yield { type: "tool_use_end", id: "call_1" };
 		} else yield { type: "text", content: "ok" };
@@ -276,10 +287,10 @@ const toldParent = (db: Database) =>
 	).map((row) => row.content.replace(/\s*\[duration: [^\]]*\]$/, ""));
 
 /** The parent starts the aux, whose only route is capped (or works, without `resetsAt`). */
-async function runErrand(background: boolean, resetsAt?: number) {
+async function runErrand(mode: Mode, resetsAt?: number) {
 	const db = makeDb();
 	const aux = new AuxModel(resetsAt);
-	const host = await startHost(db, OWNER, new ParentModel(background), aux);
+	const host = await startHost(db, OWNER, new ParentModel(mode), aux);
 	enqueueMessage(db, "go", PARENT);
 	host.eventBus.emit("notify:enqueued", { thread_id: PARENT });
 	await until(() => host.reports() === 1, "aux reported");
@@ -294,17 +305,50 @@ async function resumeOn(siteId: string, source: Database) {
 	if (siteId !== OWNER) db.run("DELETE FROM durable_work");
 	db.run("DELETE FROM hosts WHERE site_id != ?", [siteId]);
 	const aux = new AuxModel();
-	const host = await startHost(db, siteId, new ParentModel(false), aux);
+	const host = await startHost(db, siteId, new ParentModel("foreground"), aux);
 	await host.runDueTasks();
 	await host.quiet();
 	return { db, aux, host };
 }
 
+describe("a failed errand the parent waits for (#973)", () => {
+	const parentResult = (db: Database) =>
+		db
+			.query("SELECT exit_code FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.all(PARENT);
+
+	it("has a failing exit code in the foreground, and its text reaches the parent", async () => {
+		const { db } = await runErrand("foreground", Date.now() + HOUR);
+		expect(toldParent(db)[0]).toContain("Usage limit reached");
+		expect(parentResult(db)).toEqual([{ exit_code: 1 }]);
+	}, 20_000);
+
+	it("keeps exit code 0 for an errand that worked", async () => {
+		const { db } = await runErrand("foreground");
+		expect(toldParent(db)).toEqual(["resumed work"]);
+		expect(parentResult(db)).toEqual([{ exit_code: 0 }]);
+	}, 20_000);
+
+	it("is a rejected entry of a settled Yard all(), with its text", async () => {
+		const { db } = await runErrand("yard", Date.now() + HOUR);
+		const [entry] = JSON.parse(toldParent(db)[0]).result;
+		expect(entry.status).toBe("rejected");
+		expect(JSON.stringify(entry.reason)).toContain("Usage limit reached");
+	}, 20_000);
+
+	it("is a fulfilled entry of a settled Yard all() when it worked", async () => {
+		const { db } = await runErrand("yard");
+		expect(JSON.parse(toldParent(db)[0]).result).toEqual([
+			{ status: "fulfilled", value: "resumed work" },
+		]);
+	}, 20_000);
+});
+
 for (const mode of ["background", "foreground"] as const) {
 	describe(`a ${mode} aux whose only route is usage-limited (#969)`, () => {
 		it("fails to its parent once, with the reset time, and stores no resume", async () => {
 			const resetsAt = Date.now() + HOUR;
-			const { db, host } = await runErrand(mode === "background", resetsAt);
+			const { db, host } = await runErrand(mode, resetsAt);
 			const told = toldParent(db);
 			expect(told).toHaveLength(1);
 			expect(told[0]).toContain("Usage limit reached");
@@ -316,14 +360,14 @@ for (const mode of ["background", "foreground"] as const) {
 
 		for (const site of [OWNER, OTHER]) {
 			it(`never runs again as the main agent on ${site}`, async () => {
-				const { db } = await runErrand(mode === "background", Date.now() + HOUR);
+				const { db } = await runErrand(mode, Date.now() + HOUR);
 				const after = await resumeOn(site, db);
 				expect(after.aux.turns).toEqual([]);
 				expect(toldParent(after.db)).toEqual(toldParent(db));
 			}, 20_000);
 
 			it(`a resume an older build stored does nothing on ${site}`, async () => {
-				const { db } = await runErrand(mode === "background");
+				const { db } = await runErrand(mode);
 				const { taskId } = scheduleRateLimitResume(db, OWNER, {
 					threadId: auxThread(db),
 					model: "aux-model",

@@ -141,6 +141,8 @@ import {
 	decideRateLimitPark,
 	describeRateLimitTerminal,
 	parseRateLimitParkSpec,
+	readResetsAt,
+	readUsageLimitReset,
 	scheduleRateLimitResume,
 } from "./rate-limit-park";
 import {
@@ -185,7 +187,11 @@ function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { clientToolWaitMs } from "./client-tool-wait";
 import { resolveRequestFallback } from "./resolve-request-fallback";
-import { formatRouteFailureChain, type RouteFailureStep } from "./route-failure-chain";
+import {
+	describeChainReset,
+	formatRouteFailureChain,
+	type RouteFailureStep,
+} from "./route-failure-chain";
 import { parseModelHint } from "./routing-preferences";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
@@ -1546,12 +1552,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					routeId: outcome.routeId ?? outcome.routeKey,
 					error: formatError(outcome.error),
 					requestScoped: outcome.errorKind === "payload_too_large",
+					resetsAt: outcome.errorKind === "rate_limit" ? readResetsAt(outcome) : undefined,
 				});
 			}
 			if (outcomes.length === 0) {
 				this.routeFailureChain.push({
 					routeId: this.currentRouteLabel() ?? resolution.modelId,
 					error: formatError(error),
+					resetsAt: readUsageLimitReset(error),
 				});
 			}
 			// Remember each pre-output failure past this turn: route health is local
@@ -1576,6 +1584,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			this.routeFailureChain.push({
 				routeId: this.currentRouteLabel() ?? resolution.modelId,
 				error: formatError(error),
+				resetsAt: readUsageLimitReset(error),
 			});
 			const backendId = resolution.modelId;
 			const routeId = this.modelRouter.getRouteId(backendId);
@@ -2279,6 +2288,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				routeId: this.currentRouteLabel() ?? "unknown route",
 				error: formatError(error),
 				requestScoped: classifyRouteError(error) === "payload_too_large",
+				resetsAt: readUsageLimitReset(error),
 			});
 		}
 		const chainError = formatRouteFailureChain(
@@ -2286,6 +2296,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			failureChain,
 			failureChain.length > 0 ? this.describeUntriedRoutes(failureChain) : [],
 		);
+		const chainReset = describeChainReset(failureChain, Date.now());
 		const walk = this.refusalWalk;
 		const currentLogical = this.logicalModelOf(this.lastModelResolution);
 		// A recorded pre-output route failure reaches this point only after the
@@ -2315,7 +2326,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			}
 			walk.failures.push({
 				model: currentLogical,
-				reason: `routes exhausted: ${chainError}`,
+				reason: `routes exhausted: ${chainError}${chainReset ? ` ${chainReset}` : ""}`,
 				kind: "route-exhaustion",
 			});
 			if (frame && this.advanceRefusalWalk(frame, walk, `Routes exhausted for ${currentLogical}`)) {
@@ -2365,6 +2376,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (parked?.kind === "parked") return parked.decision;
 			if (parked?.kind === "terminal") rateLimitNote = parked.note;
 		}
+		// #973: a limit that did not park still reports the reset any failed route
+		// gave. An exhausted substitute's walk entry already carries its own.
+		if (!this.aborted && !exhaustedSubstitute) rateLimitNote ??= chainReset;
 		this.setPhase("ERROR_PERSIST");
 		this.ctx.logger.error("[agent-loop] LLM call failed (non-retryable)", {
 			error: errMsg,

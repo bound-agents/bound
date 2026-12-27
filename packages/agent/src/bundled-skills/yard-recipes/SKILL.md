@@ -121,13 +121,19 @@ function* main(input) {
   // SCATTER: a read-agent surveys each partition. No edits yet.
   const surveys = yield all(
     pkgs.map((pkg) => aux("scout", `Survey ${pkg} for: ${input.goal}. Make NO edits; report findings or say none.`)),
-    { concurrency: 4 },
+    { concurrency: 4, errors: "settled" },
   );
+  // A failed survey is unworked ground: report it, never count it as skipped.
+  const surveyed = pkgs.flatMap((pkg, i) =>
+    surveys[i].status === "fulfilled" ? [{ pkg, survey: surveys[i].value }] : []);
+  const unsurveyed = pkgs.flatMap((pkg, i) =>
+    surveys[i].status === "rejected" ? [{ pkg, reason: surveys[i].reason }] : []);
+  if (surveyed.length === 0) throw new Error("every survey failed");
 
   // GATHER: structure the free-text reports into per-partition work orders.
   const orders = yield infer(input.planner_model, {
     prompt: `Turn each survey into a concrete work order for: ${input.goal}. No real candidates => skip=true.`,
-    input: pkgs.map((pkg, i) => ({ pkg, survey: surveys[i] })),
+    input: surveyed,
     schema: { type: "array", items: {
       type: "object",
       properties: { pkg: { type: "string" }, skip: { type: "boolean" }, order: { type: "string" } },
@@ -137,21 +143,24 @@ function* main(input) {
 
   // RE-SCATTER: a write-agent implements each order.
   let active = orders.filter((o) => !o.skip);
-  yield all(
+  const built = yield all(
     active.map((o) => aux("implementer", `In ${o.pkg}, do exactly this, then report per-file outcomes: ${o.order}`)),
-    { concurrency: 4 },
+    { concurrency: 4, errors: "settled" },
   );
+  // The reviewer judges the diff even when the implementer failed partway.
+  const withError = (o, result) => ({ ...o, error: result.status === "rejected" ? result.reason : "none" });
+  active = active.map((o, i) => withError(o, built[i]));
 
   // REVIEW GATE: reviewers inspect real diffs; failures re-dispatch once.
   const outcomes = [];
   for (let round = 0; active.length > 0; round++) {
     const reviews = yield all(
-      active.map((o) => aux("reviewer", `Run git diff -- ${o.pkg} and judge whether the changes satisfy: ${o.order}. Name specific gaps.`)),
-      { concurrency: 4 },
+      active.map((o) => aux("reviewer", `Run git diff -- ${o.pkg} and judge whether the changes satisfy: ${o.order}. Implementer error: ${o.error}. Name specific gaps.`)),
+      { concurrency: 4, errors: "settled" },
     );
     const verdicts = yield infer(input.planner_model, {
       prompt: "For each review, decide pass/fail and extract the objections.",
-      input: active.map((o, i) => ({ pkg: o.pkg, review: reviews[i] })),
+      input: active.map((o, i) => ({ pkg: o.pkg, review: reviews[i].value ?? reviews[i].reason })),
       schema: { type: "array", items: {
         type: "object",
         properties: { pass: { type: "boolean" }, objections: { type: "string" } },
@@ -160,18 +169,21 @@ function* main(input) {
     });
     const failed = [];
     active.forEach((o, i) => {
-      if (!verdicts[i].pass && round === 0) failed.push({ ...o, objections: verdicts[i].objections });
-      else outcomes.push({ pkg: o.pkg, pass: verdicts[i].pass, objections: verdicts[i].objections });
+      // A review that failed never passes, and gives the implementer nothing to rework.
+      const reviewed = reviews[i].status === "fulfilled";
+      const pass = reviewed && verdicts[i].pass;
+      const objections = reviewed ? verdicts[i].objections : `review failed: ${reviews[i].reason}`;
+      if (reviewed && !pass && round === 0) failed.push({ ...o, objections });
+      else outcomes.push({ pkg: o.pkg, pass, objections });
     });
-    if (failed.length > 0) {
-      yield all(
-        failed.map((o) => aux("implementer", `Rework ${o.pkg} — the reviewer rejected it: ${o.objections}. Original order: ${o.order}`)),
-        { concurrency: 4 },
-      );
-    }
-    active = failed;
+    if (failed.length === 0) break;
+    const reworked = yield all(
+      failed.map((o) => aux("implementer", `Rework ${o.pkg} — the reviewer rejected it: ${o.objections}. Original order: ${o.order}`)),
+      { concurrency: 4, errors: "settled" },
+    );
+    active = failed.map((o, i) => withError(o, reworked[i]));
   }
-  return { partitions: pkgs.length, skipped: orders.filter((o) => o.skip).map((o) => o.pkg), outcomes };
+  return { partitions: pkgs.length, unsurveyed, skipped: orders.filter((o) => o.skip).map((o) => o.pkg), outcomes };
 }
 ```
 
@@ -207,7 +219,9 @@ function* main(input) {
 ```
 
 `errors: "settled"` returns input-ordered `{ status, value | reason }`
-entries so one failed specialist doesn't abort the panel.
+entries so one failed specialist doesn't abort the panel. An errand that
+ended with an error is a `rejected` entry with its text in `reason`. Without
+`settled`, the first failed errand throws out of `all()`.
 
 ## Recipe: decision gates, routing, and grading
 
@@ -479,9 +493,10 @@ burns ~70s per lane. A linked worktree shares the object store:
   reattach the session and re-run. An **aborted aux loop** (the parent turn
   was cancelled mid-errand) is fatal to the whole Yard tree the same way:
   siblings abort and no settled wave or catch dispatches the next round of
-  doomed errands. Every other aux failure (an errand that completes with an
-  error, a reviewer rejection, a tool error inside the errand, an unknown
-  identity) stays catchable, so retry and rework remain the program's call.
+  doomed errands. Every other aux failure (an errand that ends with an error,
+  an unknown identity) is thrown as a catchable Error, or is a `rejected`
+  entry under `errors: "settled"`, so retry and rework remain the program's
+  call. A reviewer's rejection is an ordinary report, not a failure.
 - **A missing dependency misclassified.** Classify from EVIDENCE, not
   disposition, in both directions: a missing library is usually an errand
   (add, lock, test), not a reason to narrow scope, and an install failure

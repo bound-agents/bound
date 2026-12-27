@@ -325,6 +325,55 @@ describe("single-route usage-limit parking (#387)", () => {
 		expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
 		expect(named("llm:rate_limit_parked")).toHaveLength(0);
 	}, 20_000);
+
+	describe("when every route fails (#973)", () => {
+		const MIN = 60_000;
+		const authError = () => new LLMError("key rejected", "p", 401);
+		const cases: Array<[string, (now: number) => Array<() => unknown>, number | null]> = [
+			[
+				"the only reset, from the first route",
+				(t) => [usageLimit(t + 30 * MIN), authError],
+				30 * MIN,
+			],
+			[
+				"the only reset, from the last route",
+				(t) => [authError, usageLimit(t + 30 * MIN)],
+				30 * MIN,
+			],
+			[
+				"the earliest of several resets",
+				(t) => [usageLimit(t + 50 * MIN), usageLimit(t + 20 * MIN), usageLimit(t + 40 * MIN)],
+				20 * MIN,
+			],
+			[
+				"a coming reset before a passed one",
+				(t) => [usageLimit(t - 5 * MIN), usageLimit(t + 20 * MIN)],
+				20 * MIN,
+			],
+			["no reset when no route gave one", () => [usageLimit(undefined), authError], null],
+			[
+				"the limit's reset, not an earlier one sent with another failure",
+				(t) => [
+					() => new LLMError("key rejected", "p", 401, undefined, undefined, t + 10 * MIN),
+					usageLimit(t + 30 * MIN),
+				],
+				30 * MIN,
+			],
+		];
+		for (const [label, errors, offset] of cases) {
+			it(`reports ${label}, and does not park`, async () => {
+				const now = Date.now();
+				const backends = errors(now).map((makeError) => new FailingBackend(makeError));
+				const result = await makeLoop(makeRouter(...backends)).run();
+
+				expect(backends.map((b) => b.calls)).toEqual(backends.map(() => 1));
+				const reported = result.error?.match(/\d{4}-\d\d-\d\dT[\d:.]+Z/g) ?? [];
+				expect(reported).toEqual(offset === null ? [] : [new Date(now + offset).toISOString()]);
+				expect(threadMessages("alert").some((a) => a.includes(result.error ?? "?"))).toBe(true);
+				expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
+			}, 20_000);
+		}
+	});
 });
 
 describe("decideRateLimitPark (#387)", () => {

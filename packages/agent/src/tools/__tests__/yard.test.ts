@@ -761,7 +761,7 @@ describe("createYardTool", () => {
 			expect(rejectingCalls).toBe(1);
 		});
 
-		it("keeps an ordinary Error: tool result catchable", async () => {
+		it("keeps a failed errand and an ordinary Error: tool result catchable (#973)", async () => {
 			registry.set("failing", {
 				kind: "builtin",
 				toolDefinition: {
@@ -769,7 +769,7 @@ describe("createYardTool", () => {
 					function: { name: "failing", description: "x", parameters: {} },
 				},
 				execute: async () => ({
-					content: "Auxiliary agent 'impl' completed with error: tests failed",
+					content: "Error: auxiliary agent 'impl' completed with error: tests failed",
 					metadata: { aux_thread: "t" },
 				}),
 			});
@@ -783,16 +783,19 @@ describe("createYardTool", () => {
 			});
 			const raw = await invoke({
 				program: `function* main() {
-					const report = yield tool("failing", {});
-					try { yield tool("erroring", {}); return "unreachable"; }
-					catch (e) { return [report, e.message]; }
+					const caught = [];
+					for (const name of ["failing", "erroring"]) {
+						try { yield tool(name, {}); return "unreachable"; }
+						catch (e) { caught.push(e.message); }
+					}
+					return caught;
 				}`,
 			});
 			// An aux_thread-bearing effect makes the root result carry
 			// metadata.aux_threads (#418); the LLM-visible content is unchanged.
 			const content = typeof raw === "string" ? raw : (raw as { content: string }).content;
 			expect(JSON.parse(content).result).toEqual([
-				"Auxiliary agent 'impl' completed with error: tests failed",
+				"Error: auxiliary agent 'impl' completed with error: tests failed",
 				"Error: file not found",
 			]);
 		});

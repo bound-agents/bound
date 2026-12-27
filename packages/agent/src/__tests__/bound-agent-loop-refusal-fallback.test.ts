@@ -823,6 +823,25 @@ describe("MainAgentLoop refusal-fallback walk (§7.3)", () => {
 		]);
 	});
 
+	it("reports each exhausted model's own usage-limit reset once (#973)", async () => {
+		seedDefaults(["m2", "m3"]);
+		const now = Date.now();
+		const capped = (minutes: number): LLMBackend => ({
+			// biome-ignore lint/correctness/useYield: throws before the first yield
+			async *chat() {
+				const resetsAt = now + minutes * 60_000;
+				throw new LLMError("capped", "p", 429, undefined, undefined, resetsAt);
+			},
+			capabilities: () => CAPS,
+		});
+		const a = new RefusingBackend(declined({ category: null }));
+		const router = makeRouter({ "route-a": a, "route-b": capped(20), "route-c": capped(40) });
+		const result = await makeLoop(router).run();
+		expect(result.error?.match(/\d{4}-\d\d-\d\dT[\d:.]+Z/g)).toEqual(
+			[20, 40].map((minutes) => new Date(now + minutes * 60_000).toISOString()),
+		);
+	});
+
 	it("does not advance past a non-substitutable refusal after route exhaustion", async () => {
 		seedDefaults(["m2", "m3", "m4"]);
 		const a = new RefusingBackend(declined({ category: null }));

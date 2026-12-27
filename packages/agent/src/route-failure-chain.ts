@@ -8,6 +8,30 @@ export interface RouteFailureStep {
 	 * quota or auth error in the headline (#748).
 	 */
 	requestScoped?: boolean;
+	/** When the provider said this route's usage limit resets (epoch ms). */
+	resetsAt?: number;
+}
+
+/**
+ * The reset time to report for a failed chain, or null when no route gave one
+ * (#973). The earliest reset still to come wins: it is the first moment any of
+ * these routes can serve the model again. If every reported reset has passed,
+ * the latest one is given and said to have passed.
+ */
+export function describeChainReset(
+	chain: ReadonlyArray<RouteFailureStep>,
+	nowMs: number,
+): string | null {
+	const resets = chain
+		.flatMap(({ routeId, resetsAt }) => (resetsAt === undefined ? [] : [{ routeId, resetsAt }]))
+		.sort((a, b) => a.resetsAt - b.resetsAt);
+	const coming = resets.find((step) => step.resetsAt > nowMs);
+	const step = coming ?? resets.at(-1);
+	if (!step) return null;
+	const at = new Date(step.resetsAt).toISOString();
+	return coming
+		? `The first usage limit to reset is on route ${step.routeId}, at ${at}. Retry after that, or switch models.`
+		: `The reported usage-limit reset on route ${step.routeId}, ${at}, has already passed. Retry, or switch models if the limit persists.`;
 }
 
 /**

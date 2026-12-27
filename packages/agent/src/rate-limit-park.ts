@@ -52,12 +52,22 @@ export type RateLimitParkDecision =
 			resetsAt?: number;
 	  };
 
-function readResetsAt(error: unknown): number | undefined {
+/** The valid provider-reported reset time an error or relay outcome carries. */
+export function readResetsAt(error: unknown): number | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const value = (error as { resetsAt?: unknown }).resetsAt;
 	return typeof value === "number" && Number.isFinite(new Date(value).getTime())
 		? value
 		: undefined;
+}
+
+/**
+ * The reset time of an error that is a usage/rate limit. Providers send
+ * rate-limit headers on other failures too, and those say nothing about when
+ * the route works again (#973).
+ */
+export function readUsageLimitReset(error: unknown): number | undefined {
+	return classifyRouteError(error) === "rate_limit" ? readResetsAt(error) : undefined;
 }
 
 /**

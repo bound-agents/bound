@@ -71,7 +71,7 @@ Child threads stay out of the main thread directory so internal errands do not c
 
 A background errand runs only on the host that started it. To message its agent, use that host's web UI. A message sent from another host is saved in the child thread but does not wake the agent, and an alert there names the right host.
 
-If the only route for an auxiliary agent's model reaches its usage limit, the errand fails instead of waiting for the reset. The main agent gets the error, with the reset time if the provider gave one. Ask for the errand again after the reset, or with another model.
+If the only route for an auxiliary agent's model reaches its usage limit, the errand fails instead of waiting for the reset. The main agent gets the error, with the reset time if the provider gave one. If several routes failed, it is the earliest reset still to come. Ask for the errand again after the reset, or with another model.
 
 ## Coordinate multi-stage work with Yards
 
@@ -87,7 +87,7 @@ Partition by package, have code-scout survey each package in parallel, summarize
 the findings, and report any packages with no issues.
 ```
 
-Inside a Yard, individual tools and auxiliary invocations run synchronously within parallel stages; `background: true` is rejected because the Yard manages concurrency directly. When a Yard completes, the main thread summarizes completed work, validation results, skipped scopes, blockers, and produced artifacts.
+Inside a Yard, individual tools and auxiliary invocations run synchronously within parallel stages; `background: true` is rejected because the Yard manages concurrency directly. An errand that ends with an error counts as a failed step, so the Yard can retry it, report it, or stop. When a Yard completes, the main thread summarizes completed work, validation results, skipped scopes, blockers, and produced artifacts.
 
 ### Gate and route with a decision model
 

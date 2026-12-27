@@ -345,6 +345,39 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 		expect(db.query("SELECT id FROM messages WHERE thread_id = ?").all(aux)).toEqual([]);
 	}, 20_000);
 
+	it("never runs a usage-limit resume whose thread row is missing (#973)", async () => {
+		const missing = randomUUID();
+		const { taskId } = scheduleRateLimitResume(db, siteId, {
+			threadId: missing,
+			model: "m",
+			modelHint: null,
+			routeId: null,
+			resetsAt: Date.now() - 60_000,
+			attempt: 1,
+		});
+		// The parking host knew the owner; only the thread row is absent here.
+		db.run("UPDATE tasks SET owner_user_id = ? WHERE id = ?", [KARA, taskId]);
+		const ordinary = randomUUID();
+		const minted = randomUUID();
+		insertRawTask(db, { id: ordinary, type: "deferred", owner_user_id: KARA, thread_id: minted });
+		const runs: string[] = [];
+		await runScheduler(
+			() =>
+				taskRow(db, ordinary)?.run_count === 1 &&
+				(taskRow(db, taskId)?.run_count === 1 || taskRow(db, taskId)?.status === "failed"),
+			async (config) => {
+				runs.push(config.threadId);
+			},
+		);
+		// Any other task still creates the thread it names.
+		expect(runs).toEqual([minted]);
+		expect(threadOwner(db, minted)).toBe(KARA);
+		expect(threadOwner(db, missing)).toBeNull();
+		expect(db.query("SELECT id FROM messages WHERE thread_id = ?").all(missing)).toEqual([]);
+		expect(taskRow(db, taskId)).toMatchObject({ status: "failed", run_count: 0 });
+		expect(taskRow(db, taskId)?.error).toMatch(/usage-limit resume without a thread/);
+	}, 20_000);
+
 	it("backfills a legacy webhook event task only from its producer binding", async () => {
 		const delivery = randomUUID();
 		insertThread(db, delivery, SYSTEM_TASK_OWNER, "webhook");

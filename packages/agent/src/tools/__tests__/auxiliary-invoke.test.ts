@@ -486,7 +486,8 @@ describe("Native Aux Tool (invoke slice)", () => {
 			});
 
 			const res = out as { content: string; metadata: Record<string, unknown> };
-			expect(res.content).toContain("completed with error");
+			// The loop and Yard both read a leading "Error:" as a failure (#973).
+			expect(res.content).toStartWith("Error: auxiliary agent 'tama' completed with error:");
 			expect(res.content).toContain("model timeout");
 			expect(res.metadata.aux_thread).toMatch(/^[0-9a-f-]{36}$/);
 		});

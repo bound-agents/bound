@@ -54,6 +54,7 @@ import {
 	recordSchedulerClaimDelay,
 	recordSchedulerExecutionDuration,
 } from "./operational-metrics";
+import { parseRateLimitParkSpec } from "./rate-limit-park";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { logSlowStep } from "./slow-step";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
@@ -2078,6 +2079,23 @@ export class Scheduler {
 							"auxiliary agent thread",
 						);
 						schedulerOutcome = "parked_aux_thread";
+						this.runningTasks.delete(task.id);
+						return;
+					}
+					// #973: a usage-limit resume continues a turn that is already on its
+					// thread. With no thread row there is nothing to continue, and nothing
+					// to show whether the thread was an aux's. Other tasks may create theirs.
+					if (!boundThread && parseRateLimitParkSpec(task.trigger_spec)) {
+						parkTask(
+							this.ctx.db,
+							task,
+							this.ctx.logger,
+							`task ${task.id} resumes a turn on thread ${task.thread_id}, which does not exist on this host, so there is no turn to resume. Send a message on the original thread to continue the work.`,
+							this.ctx.siteId,
+							leaseId,
+							"usage-limit resume without a thread",
+						);
+						schedulerOutcome = "parked_missing_thread";
 						this.runningTasks.delete(task.id);
 						return;
 					}
