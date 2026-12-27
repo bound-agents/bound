@@ -71,9 +71,9 @@ test(
 	{ skip: !live || !support.supported, timeout: 1_200_000 },
 	async () => {
 		const uk = (await import("unkernel/node")) as unknown as Uk;
-		const dir = mkdtempSync(join(tmpdir(), "guest-layer-undo-live-"));
 		const kernel = loadUnkernelKernel();
 		const image = await uk.fetchDistro(distro);
+		const dir = mkdtempSync(join(tmpdir(), "guest-layer-undo-live-"));
 		const store = new GuestLayerStore(join(dir, "store"));
 		let bootN = 0;
 		const boot = async (disk: string, fresh: boolean) => {

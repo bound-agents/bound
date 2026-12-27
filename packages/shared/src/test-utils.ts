@@ -13,9 +13,11 @@ const MAX_RETRIES = 5;
 /**
  * The path plus the files SQLite keeps beside a database. Closing a database
  * does not always remove its -wal and -shm files, so deleting only the .db
- * leaves them behind.
+ * leaves them behind. An empty path names nothing: its sidecars would be files
+ * called -wal, -shm and -journal in the working directory.
  */
 function withSqliteSidecars(path: string): string[] {
+	if (path === "") return [];
 	return [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
 }
 

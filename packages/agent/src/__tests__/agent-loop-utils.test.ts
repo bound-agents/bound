@@ -1,11 +1,21 @@
 import type { Database } from "bun:sqlite";
-import { beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	setSystemTime,
+} from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { isTransientLLMError, shouldRetryRelayCall } from "@bound/loop";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import fc from "fast-check";
 import {
 	buildCommandOutput,
@@ -35,6 +45,11 @@ beforeAll(() => {
 	tmpDir = mkdtempSync(join(tmpdir(), "helpers-test-"));
 	db = createDatabase(join(tmpDir, "test.db"));
 	applySchema(db);
+});
+
+afterAll(() => {
+	db.close();
+	cleanupTmpDirSync(tmpDir);
 });
 
 beforeEach(() => {
@@ -1799,8 +1814,15 @@ describe("createFileRefResolver", () => {
 	let db: Database;
 	const siteId = "test-site";
 
+	let dir: string;
+
+	afterEach(() => {
+		db.close();
+		cleanupTmpDirSync(dir);
+	});
+
 	beforeEach(() => {
-		const dir = mkdtempSync(join(tmpdir(), "fileref-"));
+		dir = mkdtempSync(join(tmpdir(), "fileref-"));
 		db = createDatabase(join(dir, "test.db"));
 		applySchema(db);
 	});

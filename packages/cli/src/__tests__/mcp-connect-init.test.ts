@@ -13,7 +13,20 @@ import type { AppContext } from "@bound/core";
 import { applySchema, createDatabase } from "@bound/core";
 import type { Logger, McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { connectConfiguredMcpServers, initMcp } from "../commands/start/mcp";
+
+const tokenDirs: string[] = [];
+
+function tokenStorePath(): string {
+	const dir = join(tmpdir(), `mcp-auth-${randomBytes(4).toString("hex")}`);
+	tokenDirs.push(dir);
+	return join(dir, "mcp-auth.json");
+}
+
+afterEach(() => {
+	for (const dir of tokenDirs.splice(0)) cleanupTmpDirSync(dir);
+});
 
 /**
  * Behavioral coverage for connectMcpServer's uncovered branches (reached via
@@ -374,9 +387,7 @@ describe("connectConfiguredMcpServers — terminal OAuth rejection (#299)", () =
 	function oauthSetup() {
 		const db = createDatabase(":memory:");
 		applySchema(db);
-		const store = new McpTokenStore(
-			join(tmpdir(), `mcp-auth-${randomBytes(4).toString("hex")}`, "mcp-auth.json"),
-		);
+		const store = new McpTokenStore(tokenStorePath());
 		const provider = new McpOAuthProvider(
 			db,
 			store,
@@ -482,9 +493,7 @@ describe("connectConfiguredMcpServers — OAuth failure log fields (#318)", () =
 	async function seeded(logger: Logger, fetchFn: typeof fetch) {
 		const db = createDatabase(":memory:");
 		applySchema(db);
-		const store = new McpTokenStore(
-			join(tmpdir(), `mcp-auth-${randomBytes(4).toString("hex")}`, "mcp-auth.json"),
-		);
+		const store = new McpTokenStore(tokenStorePath());
 		await store.saveBundle("sentry", {
 			accessToken: SEEDED_AT,
 			refreshToken: SEEDED_RT,

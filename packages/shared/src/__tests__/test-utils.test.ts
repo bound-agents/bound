@@ -38,4 +38,18 @@ describe.each([
 			await cleanup(dir);
 		}
 	});
+
+	it("ignores an empty path instead of deleting sidecar names in the working directory", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "bound-test-utils-"));
+		const cwd = process.cwd();
+		try {
+			writeFileSync(join(dir, "-wal"), "x");
+			process.chdir(dir);
+			await cleanup("");
+			expect(readdirSync(dir)).toEqual(["-wal"]);
+		} finally {
+			process.chdir(cwd);
+			await cleanup(dir);
+		}
+	});
 });

@@ -95,14 +95,14 @@ function freshDb(): Database {
 }
 
 describe("readOutcomeFile (#621)", () => {
-	let dir: string | null = null;
+	const dirs: string[] = [];
 	afterEach(() => {
-		if (dir) cleanupTmpDirSync(dir);
-		dir = null;
+		for (const dir of dirs.splice(0)) cleanupTmpDirSync(dir);
 	});
 
 	const write = (text: string): string => {
-		dir = mkdtempSync(join(tmpdir(), "bound-outcome-"));
+		const dir = mkdtempSync(join(tmpdir(), "bound-outcome-"));
+		dirs.push(dir);
 		const path = join(dir, "rollout-outcome.json");
 		writeFileSync(path, text);
 		return path;

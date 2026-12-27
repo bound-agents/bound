@@ -11,11 +11,11 @@ import type { Database } from "bun:sqlite";
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult, MainAgentLoop } from "@bound/agent";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { runLocalAgentLoop } from "../lib/message-handler";
 
 describe("runLocalAgentLoop — agent:cancel propagation", () => {
@@ -396,11 +396,7 @@ describe("resolveThreadModel", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	function makeThread(id: string, modelHint: string | null = null): string {

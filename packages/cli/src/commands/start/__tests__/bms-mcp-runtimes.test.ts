@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	bmsMcpDataDiskPath,
 	bmsMcpRuntimesFor,
@@ -53,6 +54,12 @@ function runtimeExecutor(installed: Set<string>, log: string[]) {
 }
 
 describe("BMS MCP runtimes (#817)", () => {
+	const dirs: string[] = [];
+
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) cleanupTmpDirSync(dir);
+	});
+
 	it("derives runtimes from the declaration and the command", () => {
 		expect(bmsMcpRuntimesFor({ command: "bun" })).toEqual(["bun"]);
 		expect(bmsMcpRuntimesFor({ command: "/usr/bin/npx" })).toEqual(["node"]);
@@ -66,6 +73,7 @@ describe("BMS MCP runtimes (#817)", () => {
 		const log: string[] = [];
 		const seen: unknown[] = [];
 		const dir = mkdtempSync(join(tmpdir(), "bms-rt-"));
+		dirs.push(dir);
 		const host = createBmsMcpHost({
 			clusterFs: {} as never,
 			logger: { warn() {}, info() {}, debug() {} },

@@ -1,9 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import type { MCPClient, MCPServerConfig, Tool } from "@bound/agent";
 import { AuthChallengeRaisedError } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import type { Logger, McpConfig } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	connectConfiguredMcpServers,
 	diffMcpConfigs,
@@ -831,6 +832,12 @@ describe("reconnectResolvedMcpServer (R-MO13b + §7 smoke 2026-10-10)", () => {
 });
 
 describe("reload and reconnect — OAuth failure log fields (#318)", () => {
+	const tokenDirs: string[] = [];
+
+	afterEach(() => {
+		for (const dir of tokenDirs.splice(0)) cleanupTmpDirSync(dir);
+	});
+
 	const AS = "https://as.example";
 	const TOKEN_URL = `${AS}/oauth/token`;
 	const MCP_URL = "https://mcp.sentry.dev/mcp";
@@ -851,9 +858,9 @@ describe("reload and reconnect — OAuth failure log fields (#318)", () => {
 		const logger = { debug: () => {}, info: mk("info"), warn: mk("warn"), error: mk("error") };
 		(appContext as { logger: unknown }).logger = logger;
 
-		const store = new McpTokenStore(
-			join(tmpdir(), `mcp-auth-${randomBytes(4).toString("hex")}`, "mcp-auth.json"),
-		);
+		const tokenDir = join(tmpdir(), `mcp-auth-${randomBytes(4).toString("hex")}`);
+		tokenDirs.push(tokenDir);
+		const store = new McpTokenStore(join(tokenDir, "mcp-auth.json"));
 		await store.saveBundle("sentry", {
 			accessToken: SEEDED_AT,
 			refreshToken: SEEDED_RT,

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { setChangelogEventBus, withTx } from "../change-log";
 import { createDatabase } from "../database";
 import {
@@ -60,11 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	db.close();
-	try {
-		unlinkSync(dbPath);
-	} catch {
-		/* ignore */
-	}
+	cleanupTmpDirSync(dbPath);
 });
 
 interface DispatchRow {

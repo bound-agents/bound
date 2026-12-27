@@ -3,10 +3,11 @@
  * advertisement + headless decline, driven against an in-process McpServer.
  */
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { type Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { McpServer } from "@modelcontextprotocol/server";
 import type { McpServerConfig } from "../config";
@@ -41,8 +42,20 @@ async function attach(manager: McpServerManager): Promise<McpServer> {
 	return server;
 }
 
+const loggers: Array<{ log: AppLogger; dir: string }> = [];
+
+afterEach(() => {
+	for (const { log, dir } of loggers.splice(0)) {
+		log.close();
+		cleanupTmpDirSync(dir);
+	}
+});
+
 function logger(): AppLogger {
-	return new AppLogger(join(tmpdir(), `boundless-elicit-${randomBytes(4).toString("hex")}`));
+	const dir = join(tmpdir(), `boundless-elicit-${randomBytes(4).toString("hex")}`);
+	const log = new AppLogger(dir);
+	loggers.push({ log, dir });
+	return log;
 }
 
 describe("ElicitationQueue", () => {
