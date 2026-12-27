@@ -18,6 +18,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { Logger } from "@bound/shared";
 import { streamText } from "ai";
 import { PERMISSIVE_ENVELOPE, toModelMessages, toToolSet } from "../bridge";
+import { withUsageLimitResets } from "../bridge/usage-limit-frames";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
 import { parseOpenAIModelsList } from "../catalog/discovery-fetch";
 import type { DriverFallbackSupport } from "../fallback-policy";
@@ -112,7 +113,7 @@ export class OpenAICompatibleDriver implements LLMBackend, SupportsModelDiscover
 			baseURL: config.baseUrl,
 			apiKey: config.apiKey,
 			...(config.additionalHeaders && { headers: config.additionalHeaders }),
-			...(customFetch && { fetch: customFetch }),
+			fetch: withUsageLimitResets(customFetch),
 		});
 		this.discoveryBaseUrl = config.baseUrl;
 		this.discoveryApiKey = config.apiKey;

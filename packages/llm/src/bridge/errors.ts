@@ -11,14 +11,24 @@ import {
 	findUsageLimitCode,
 	hasContextLengthCode,
 	isContextLengthText,
+	isLimitStatus,
 	isUsageCapText,
 	isUsageLimitText,
 	opensWithContextLength,
+	opensWithPayloadTooLarge,
 	readAcceptedError,
 	readErrorEnvelope,
 	readLimitOpening,
 	type UsageLimitCode,
 } from "../usage-limit";
+
+/**
+ * Set by `withUsageLimitResets` on a successful streaming response. An SDK error
+ * with this header came from a stream frame, not from an HTTP error body (#990).
+ */
+export const STREAM_MARKER_HEADER = "x-bound-stream";
+/** The header's value. A provider cannot know it, so it cannot send the marker itself. */
+export const STREAM_MARKER = crypto.randomUUID();
 
 /**
  * Wrap an unknown error from the AI SDK into an LLMError with a best-effort
@@ -57,21 +67,28 @@ export function mapError(err: unknown, provider: string): LLMError {
 	const envelope = readErrorEnvelope(e?.value);
 	const rejectedFrame = envelope ? e?.value : undefined;
 	const sdkStatus = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
+	// The Anthropic SDK passes the error of a first frame on only as the body.
+	const acceptedData = e?.data ?? parseJson(e?.responseBody);
+	// The OpenAI SDK replaces the message of an untyped first frame with its own.
+	const acceptedMessage = asRecord(acceptedData)?.message ?? e?.message;
 	const accepted =
-		!envelope && isAcceptedStreamError(e) ? readAcceptedError(e?.data, e?.message) : undefined;
+		!envelope && isAcceptedStreamError(e)
+			? readAcceptedError(acceptedData, acceptedMessage)
+			: undefined;
 	const frame = envelope ?? accepted;
 	// A frame's message may repeat model or user text, so without a limit code or
 	// status only its opening counts, for the class and for the reset (#980, #984).
 	const ownTexts = frame ? [frame.message ?? "", frame.detail ?? ""] : [];
 	const limitOpening = ownTexts.map(readLimitOpening).find((found) => found !== undefined);
 	const opensOversized = ownTexts.some(opensWithContextLength);
+	const opensTooLarge = limitOpening === undefined && ownTexts.some(opensWithPayloadTooLarge);
 	// The SDK gives a stream error it knows nothing about a 500. The provider's
 	// own opening says more than that guess.
 	const isGuess =
 		accepted !== undefined &&
 		sdkStatus === 500 &&
 		accepted.statusCode === undefined &&
-		(opensOversized || (limitOpening !== undefined && !accepted.rejectsRequest));
+		(opensOversized || opensTooLarge || (limitOpening !== undefined && !accepted.rejectsRequest));
 	const reportedStatus = isGuess ? undefined : (sdkStatus ?? envelope?.statusCode);
 	// A stream frame the SDK refused that is not an error is model output, and
 	// so is the copy of it in `responseBody` (#980).
@@ -84,18 +101,29 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// A rejected credential is not about the prompt, whatever code came with it.
 	const isOversized =
 		reportedStatus !== 401 && reportedStatus !== 403 && structured.some(hasContextLengthCode);
-	const limit = isOversized
+	const foundLimit = isOversized
 		? undefined
 		: structured
 				.map((value) => findUsageLimitCode(value, frame !== undefined))
 				.find((found) => found !== undefined);
+	// Where only the marker shows that this is a frame, the SDK's status for a named
+	// error type decides over a throttle code. A 500 names nothing. A numbered frame
+	// comes from the Responses SDK, and there the code decides (#990).
+	const typeDecides =
+		foundLimit?.kind === "throttle" &&
+		isMarkedStream(e) &&
+		asRecord(acceptedData)?.sequence_number === undefined &&
+		sdkStatus !== undefined &&
+		sdkStatus !== 500 &&
+		!isLimitStatus(sdkStatus);
+	const limit = typeDecides ? undefined : foundLimit;
 	const now = Date.now();
 	const hasLimitStatus = reportedStatus !== undefined && isLimitStatus(reportedStatus);
-	const frameData = envelope ? rejectedFrame : e?.data;
+	const frameData = envelope ? rejectedFrame : acceptedData;
 	const frameReset =
 		findResetField(frameData, now, 0, false) ??
 		(limit || hasLimitStatus
-			? findResetField(frameData, now, 0)
+			? (parseAddedReset(accepted?.message) ?? findResetField(frameData, now, 0))
 			: parseResetFromText(limitOpening ?? "", now));
 	const statesOversized = isOversized || opensOversized;
 	const statesLimit =
@@ -104,18 +132,24 @@ export function mapError(err: unknown, provider: string): LLMError {
 			(!frame?.rejectsRequest &&
 				(reportedStatus === undefined ? limitOpening !== undefined : hasLimitStatus)) ||
 			(accepted !== undefined && hasLimitStatus));
-	const envelopeMessage = statesOversized || statesLimit ? envelope?.message : undefined;
-	// The message of an accepted frame that is neither only repeats such wording.
-	const wordingIgnored = accepted !== undefined && !statesOversized && !statesLimit;
+	// A request body over the provider's size limit, by its opening (#990).
+	const statesTooLarge =
+		opensTooLarge && !statesOversized && !statesLimit && reportedStatus === undefined;
+	const isStated = statesOversized || statesLimit || statesTooLarge;
+	const envelopeMessage = isStated ? envelope?.message : undefined;
+	// The message of an accepted frame that is none of these only repeats such wording.
+	const wordingIgnored = accepted !== undefined && !isStated;
 	// A limit code in the frame decides over a status the frame states, so only the
 	// SDK's own status is weighed against it (#980).
 	const statusCode = isOversized
 		? oversizedStatus(reportedStatus)
-		: frame && statesLimit && reportedStatus === undefined
-			? 429
-			: accepted && limit && ![401, 403, 413].includes(sdkStatus ?? 0)
-				? limitStatus(hasLimitStatus ? reportedStatus : undefined, limit)
-				: limitStatus(limit ? sdkStatus : reportedStatus, limit);
+		: statesTooLarge
+			? 413
+			: frame && statesLimit && reportedStatus === undefined
+				? 429
+				: accepted && limit && ![401, 403, 413].includes(sdkStatus ?? 0)
+					? limitStatus(hasLimitStatus ? reportedStatus : undefined, limit)
+					: limitStatus(limit ? sdkStatus : reportedStatus, limit);
 	const retryAfterHeader =
 		e?.responseHeaders?.["retry-after"] ?? e?.responseHeaders?.["Retry-After"];
 	const explicitRetryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
@@ -211,14 +245,31 @@ export function mapError(err: unknown, provider: string): LLMError {
 
 /**
  * Whether an error came in a stream frame the SDK accepted (#984). The AI SDK
- * wraps most of them in a `StreamProviderError`. The OpenAI SDK raises one that
- * arrives before any output as an API error, with the numbered frame as `data`.
- * An HTTP error body has no sequence number.
+ * wraps most of them in a `StreamProviderError`. An SDK raises one that arrives
+ * before any output as an API error. It then has the numbered frame as `data`, or
+ * the header of a marked stream and the error object as its body (#990). An HTTP
+ * error body has none of these.
  */
-function isAcceptedStreamError(e: { name?: string; data?: unknown } | null | undefined): boolean {
-	return (
-		e?.name === "AI_StreamProviderError" || typeof asRecord(e?.data)?.sequence_number === "number"
-	);
+function isAcceptedStreamError(
+	e:
+		| {
+				name?: string;
+				data?: unknown;
+				responseBody?: unknown;
+				responseHeaders?: Record<string, string>;
+		  }
+		| null
+		| undefined,
+): boolean {
+	if (e?.name === "AI_StreamProviderError") return true;
+	if (typeof asRecord(e?.data)?.sequence_number === "number") return true;
+	return isMarkedStream(e) && typeof asRecord(parseJson(e?.responseBody))?.message === "string";
+}
+
+function isMarkedStream(
+	e: { responseHeaders?: Record<string, string> } | null | undefined,
+): boolean {
+	return e?.responseHeaders?.[STREAM_MARKER_HEADER] === STREAM_MARKER;
 }
 
 /**
@@ -244,11 +295,6 @@ function limitStatus(
 	if (statusCode === undefined) return 429;
 	if (limit.kind === "throttle" || statusCode === 413) return statusCode;
 	return isLimitStatus(statusCode) ? statusCode : 429;
-}
-
-/** The statuses `@bound/loop` classes as `rate_limit`. */
-function isLimitStatus(statusCode: number): boolean {
-	return statusCode === 402 || statusCode === 429 || statusCode === 529;
 }
 
 /**
@@ -489,6 +535,16 @@ function parseResetFromText(text: string, now: number): number | undefined {
 	}
 	const relativeMs = parseRelativeReset(text);
 	return relativeMs !== undefined ? now + relativeMs : undefined;
+}
+
+/**
+ * The reset `withUsageLimitResets` added at the end of a message. It comes from a
+ * structured field, so it decides over a reset the message repeats.
+ */
+function parseAddedReset(message: string | undefined): number | undefined {
+	const added = /\(resets at (\d{4}-\d{2}-\d{2}T[\d:.]+Z)\)$/.exec(message ?? "")?.[1];
+	const at = added === undefined ? Number.NaN : Date.parse(added);
+	return Number.isNaN(at) ? undefined : at;
 }
 
 const RELATIVE_UNIT = "(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])";

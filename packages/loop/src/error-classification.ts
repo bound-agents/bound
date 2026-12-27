@@ -274,12 +274,14 @@ const PAYLOAD_TOO_LARGE_PATTERN =
 /**
  * Whether an error is an HTTP 413 / oversized-request-body rejection. A status
  * code decides when present; the message decides only when no status is
- * attached (a gateway that surfaces 413 as plain text).
+ * attached (a gateway that surfaces 413 as plain text) and `mapError` has not
+ * marked it as repeated text (#990).
  */
 export function isPayloadTooLargeError(error: unknown): boolean {
 	const statusCode = getLlmStatusCode(error);
 	if (statusCode === 413) return true;
 	if (statusCode !== undefined) return false;
+	if (error instanceof LLMError && error.wordingIgnored) return false;
 	const { messages } = collectErrorSignals(error);
 	return messages.some((message) => PAYLOAD_TOO_LARGE_PATTERN.test(message));
 }

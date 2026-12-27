@@ -36,6 +36,7 @@ import {
 	toModelMessages,
 	toToolSet,
 } from "../../bridge";
+import { withUsageLimitResets } from "../../bridge/usage-limit-frames";
 import type { DiscoveredModel } from "../../catalog/discovery";
 import type { DriverFallbackSupport } from "../../fallback-policy";
 import type {
@@ -52,6 +53,7 @@ import type {
 	StreamChunk,
 } from "../../types";
 import { LLMError } from "../../types";
+import { isLimitStatus } from "../../usage-limit";
 import { buildAnthropicReasoningOptions } from "../anthropic";
 import {
 	type CacheFieldDecision,
@@ -1049,7 +1051,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 		const provider = createAnthropic({
 			apiKey: "copilot", // placeholder — the fetch wrapper strips x-api-key and sets the Bearer
 			baseURL: `${apiEndpoint}/v1`,
-			fetch: this.copilotFetch(),
+			fetch: withUsageLimitResets(this.copilotFetch()),
 			headers: { "anthropic-version": "2023-06-01" },
 		});
 		const messages = this.buildMessagesRouteMessages(params, cacheDecision);
@@ -1086,7 +1088,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 			name: PROVIDER_NAME,
 			apiKey: "copilot",
 			baseURL: apiEndpoint,
-			fetch: this.copilotFetch(),
+			fetch: withUsageLimitResets(this.copilotFetch()),
 		});
 		const messages = toModelMessages(params.messages, {
 			cacheProvider: null,
@@ -1183,7 +1185,7 @@ export class GitHubCopilotDriver implements LLMBackend {
 			name: PROVIDER_NAME,
 			apiKey: "copilot",
 			baseURL: apiEndpoint,
-			fetch: captureReasoningOpaque(this.copilotFetch(), collected),
+			fetch: captureReasoningOpaque(withUsageLimitResets(this.copilotFetch()), collected),
 		});
 		const messages = toModelMessages(params.messages, {
 			cacheProvider: null,
@@ -1211,16 +1213,22 @@ export class GitHubCopilotDriver implements LLMBackend {
 	/**
 	 * Map a Copilot API error into an actionable LLMError. `model_not_supported`
 	 * and `no_available_model_endpoints` mean the account/plan can't call this
-	 * model — surface a non-retryable, actionable message.
+	 * model — surface a non-retryable, actionable message. A limit may name them too,
+	 * so its reset and the `wordingIgnored` flag are kept (#990).
 	 */
 	private mapCopilotError(err: unknown, modelId: string): unknown {
 		if (!(err instanceof LLMError)) return err;
 		const msg = err.message.toLowerCase();
 		if (msg.includes("model_not_supported") || msg.includes("no_available_model_endpoints")) {
+			const isLimit = err.statusCode !== undefined && isLimitStatus(err.statusCode);
 			return new LLMError(
 				`Copilot model "${modelId}" is unavailable for this plan. Try \`auto\` or a zero-priced model (e.g. gpt-4.1, gpt-4o, gpt-5.4-nano). Underlying error: ${err.message}`,
 				PROVIDER_NAME,
 				err.statusCode,
+				undefined,
+				isLimit ? err.retryAfterMs : undefined,
+				isLimit ? err.resetsAt : undefined,
+				err.wordingIgnored,
 			);
 		}
 		return err;

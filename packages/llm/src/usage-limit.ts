@@ -168,10 +168,7 @@ function describeError(root: Record<string, unknown>): ErrorEnvelope {
 	const texts = [typeof root.error === "string" ? root.error : undefined, error?.message].filter(
 		(v): v is string => typeof v === "string",
 	);
-	const statusCode = [error, root]
-		.flatMap((r) => [r?.status, r?.status_code, r?.statusCode, r?.code])
-		.map(Number)
-		.find((n) => Number.isInteger(n) && n >= 400 && n <= 599);
+	const statusCode = readErrorStatus(root);
 	return {
 		...(texts.length > 0 && { message: texts.join(": ") }),
 		...(texts.length > 1 && { detail: texts[1] }),
@@ -182,6 +179,19 @@ function describeError(root: Record<string, unknown>): ErrorEnvelope {
 			rejectsRequest: true as const,
 		}),
 	};
+}
+
+/** The HTTP status a frame states itself, in its error object or beside it. */
+export function readErrorStatus(root: Record<string, unknown>): number | undefined {
+	return [errorObjectOf(root), root]
+		.flatMap((r) => [r?.status, r?.status_code, r?.statusCode, r?.code])
+		.map(Number)
+		.find((n) => Number.isInteger(n) && n >= 400 && n <= 599);
+}
+
+/** The statuses `@bound/loop` classes as `rate_limit`. */
+export function isLimitStatus(statusCode: number): boolean {
+	return statusCode === 402 || statusCode === 429 || statusCode === 529;
 }
 
 /**
@@ -219,6 +229,9 @@ const RESETTING_LIMIT_OPENING =
  */
 const CONTEXT_LENGTH_OPENING =
 	/^\s*(?:ValidationException: )?(?:The model returned the following errors: )?(?:(?:(?:(?:the|your|this) )?(?:request|input|prompt) exceed(?:s|ed)|you(?:['\u2019]ve| have)? exceeded) (?:(?:the|this|your|a) (?:model['\u2019]s )?)?context window(?! quota)|(?:this|the) (?:model|endpoint)['\u2019]s maximum context length|(?:this model has a|the) maximum context length|(?:(?:the|your) )?(?:prompt|input) is too long|requested token count exceeds the model['\u2019]s maximum context length|context window exceeded|context_length_exceeded)\b/i;
+/** How a gateway or provider opens its own message about an oversized request body (#990). */
+const PAYLOAD_TOO_LARGE_OPENING =
+	/^\s*(?:(?:(?:http )?413|PayloadTooLargeError):? )?(?:(?:the|your) )?(?:request entity|payload|(?:request )?body) (?:is )?too large\b/i;
 /**
  * Words and plain punctuation: nothing here can open a quotation. Modifier
  * letters are left out because some look like quotation marks.
@@ -237,6 +250,11 @@ export function readLimitOpening(text: string): string | undefined {
 		return start !== undefined && RESET_TEXT.test(start) ? start : undefined;
 	}
 	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
+}
+
+/** Whether a message opens with a provider's own words for an oversized request body. */
+export function opensWithPayloadTooLarge(text: string): boolean {
+	return PAYLOAD_TOO_LARGE_OPENING.test(text);
 }
 
 /** Whether a message opens with a provider's own context-length wording. */

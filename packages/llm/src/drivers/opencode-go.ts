@@ -10,6 +10,7 @@ import {
 	toModelMessages,
 	toToolSet,
 } from "../bridge";
+import { withUsageLimitResets } from "../bridge/usage-limit-frames";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
@@ -146,24 +147,25 @@ export class OpenCodeGoDriver implements LLMBackend, SupportsModelDiscovery {
 			headers.set("User-Agent", BOUND_USER_AGENT);
 			return (customFetch ?? globalThis.fetch)(input, { ...init, headers });
 		}) as typeof fetch;
+		const streamFetch = withUsageLimitResets(this.providerFetch);
 
 		this.openaiProvider = createOpenAICompatible({
 			name: PROVIDER_NAME,
 			baseURL: inferenceBaseUrl,
 			apiKey: config.apiKey,
-			fetch: this.providerFetch,
+			fetch: streamFetch,
 		});
 		this.anthropicProvider = createAnthropic({
 			name: PROVIDER_NAME,
 			baseURL: inferenceBaseUrl,
 			apiKey: config.apiKey,
-			fetch: this.providerFetch,
+			fetch: streamFetch,
 		});
 		this.responsesProvider = createOpenAI({
 			name: PROVIDER_NAME,
 			baseURL: inferenceBaseUrl,
 			apiKey: config.apiKey,
-			fetch: this.providerFetch,
+			fetch: streamFetch,
 		});
 
 		if (this.isNamespace) {
