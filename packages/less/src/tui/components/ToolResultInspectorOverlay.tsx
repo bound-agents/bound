@@ -3,7 +3,12 @@ import { Box, renderToString, Text, useInput } from "ink";
 import type React from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
-import { isPlainClick, onFullscreenMouse, wheelScrollDelta } from "../util/fullscreen";
+import {
+	isPlainClick,
+	type MapMouse,
+	onFullscreenMouse,
+	wheelScrollDelta,
+} from "../util/fullscreen";
 import { floatingPaneContainsCell, floatingPaneRect } from "../util/fullscreen-layout";
 import { formatQueryResultLines } from "../util/query-result-lines";
 import { buildQueryResultView, storedQueryText } from "../util/query-result-view";
@@ -31,6 +36,8 @@ export interface ToolResultInspectorOverlayProps {
 	width: number;
 	height: number;
 	onClose: () => void;
+	/** Turns terminal rows into rows of the viewport the pane floats in (#1020). */
+	mapMouse?: MapMouse;
 	/** Lazily reads an offloaded body when the pane opens (#535: never at transcript render). */
 	loadOffload: (path: string) => Promise<OffloadLoad>;
 	cwd?: string;
@@ -90,7 +97,8 @@ export function renderInspectedResultLines(
  * Floating inspector pane for clipped and offloaded tool results (#625),
  * built on ModalOverlay (border, Esc) and ScrollRegion (clipped window).
  * Keys: ↑/↓ j/k scroll, PgUp/PgDn page, g/G ends, Esc/q close. The wheel
- * scrolls; a plain click outside the pane closes it (#444).
+ * scrolls; a plain click outside the pane closes it (#444), except on a card
+ * above the viewport (#1020).
  */
 export function ToolResultInspectorOverlay({
 	message,
@@ -101,6 +109,7 @@ export function ToolResultInspectorOverlay({
 	width,
 	height,
 	onClose,
+	mapMouse,
 	loadOffload,
 	cwd,
 	localHostName,
@@ -174,14 +183,15 @@ export function ToolResultInspectorOverlay({
 	const maxScroll = Math.max(0, rows.length - bodyHeight);
 	const scrollTop = Math.min(scroll, maxScroll);
 
-	const stateRef = useRef({ maxScroll, rect, onClose });
-	stateRef.current = { maxScroll, rect, onClose };
+	const stateRef = useRef({ maxScroll, rect, onClose, mapMouse });
+	stateRef.current = { maxScroll, rect, onClose, mapMouse };
 	useLayoutEffect(() => {
 		let press: { x: number; y: number } | null = null;
 		let moved = false;
 		let closed = false;
-		return onFullscreenMouse((events) => {
+		return onFullscreenMouse((reports) => {
 			const s = stateRef.current;
+			const events = s.mapMouse?.(reports) ?? reports;
 			for (const event of events) {
 				if (event.kind === "wheel" || event.button !== 0) continue;
 				if (event.kind === "button" && !event.release) {
@@ -195,6 +205,7 @@ export function ToolResultInspectorOverlay({
 					if (
 						!closed &&
 						isPlainClick(start, event, moved) &&
+						event.y >= 1 &&
 						!floatingPaneContainsCell(s.rect, event.x, event.y)
 					) {
 						closed = true;

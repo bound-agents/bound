@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../theme";
 import {
 	isPlainClick,
+	type MapMouse,
 	onFullscreenMouse,
 	renderScrollbar,
 	wheelScrollDelta,
@@ -50,6 +51,8 @@ export interface YardInspectorOverlayProps {
 	/** Rows the overlay may occupy (the fullscreen viewport height). */
 	height: number;
 	onClose: () => void;
+	/** Turns terminal rows into rows of the viewport the pane floats in (#1020). */
+	mapMouse?: MapMouse;
 	/** Entry key to preselect (e.g. the Yard card that was clicked). */
 	initialKey?: string | null;
 	/** Wall clock for live durations; tests freeze it. */
@@ -97,6 +100,7 @@ export function YardInspectorOverlay({
 	width,
 	height,
 	onClose,
+	mapMouse,
 	initialKey = null,
 	now = Date.now,
 	baseLines = [],
@@ -222,15 +226,24 @@ export function YardInspectorOverlay({
 	// The pane owns the wheel while it is open: ChatView unsubscribes its own
 	// handler, and this one routes to whichever level holds focus. A plain
 	// left-click outside the pane closes it outright, whatever level is
-	// focused, mirroring the click that opened it (#444).
-	const stateRef = useRef({ detailOpen, maxScroll, count: entries.length, rect, onClose });
-	stateRef.current = { detailOpen, maxScroll, count: entries.length, rect, onClose };
+	// focused, mirroring the click that opened it (#444). A click above the
+	// viewport belongs to the card there, not to the pane (#1020).
+	const stateRef = useRef({
+		detailOpen,
+		maxScroll,
+		count: entries.length,
+		rect,
+		onClose,
+		mapMouse,
+	});
+	stateRef.current = { detailOpen, maxScroll, count: entries.length, rect, onClose, mapMouse };
 	useLayoutEffect(() => {
 		let press: { x: number; y: number } | null = null;
 		let moved = false;
 		let closed = false;
-		return onFullscreenMouse((events) => {
+		return onFullscreenMouse((reports) => {
 			const s = stateRef.current;
+			const events = s.mapMouse?.(reports) ?? reports;
 			for (const event of events) {
 				if (event.kind === "wheel" || event.button !== 0) continue;
 				if (event.kind === "button" && !event.release) {
@@ -244,6 +257,7 @@ export function YardInspectorOverlay({
 					if (
 						!closed &&
 						isPlainClick(start, event, moved) &&
+						event.y >= 1 &&
 						!floatingPaneContainsCell(s.rect, event.x, event.y)
 					) {
 						closed = true;

@@ -469,6 +469,34 @@ function visibleBox(
 }
 
 /**
+ * Mouse reports with their terminal rows turned into rows of the transcript:
+ * 1 is its first row, anything above it (an approval or elicitation card,
+ * #1020) is 0 or less, and the first chrome row is one past its height. The
+ * boxes are read from the layout, so they are the ones on screen, also in a
+ * frame that clips the transcript. A frame taller than the terminal has
+ * scrolled and its rows are unknown: only the wheel, which needs no row, gets
+ * through.
+ */
+function toTranscriptRows(
+	events: readonly SgrMouseEvent[],
+	clip: DOMElement | null,
+	body: DOMElement | null,
+	terminalRows: number | undefined,
+): readonly SgrMouseEvent[] {
+	if (events.every((event) => event.kind === "wheel")) return events;
+	const box = clip && body ? visibleBox(clip, terminalRows) : null;
+	if (!body || !box) return events.filter((event) => event.kind === "wheel");
+	const { y: bodyTop, height } = measureElement(body);
+	const bottom = box.top + box.height;
+	return events.map((event) => {
+		if (event.kind === "wheel") return event;
+		if (event.y <= box.top) return { ...event, y: event.y - box.top };
+		if (event.y > bottom) return { ...event, y: height + event.y - bottom };
+		return { ...event, y: event.y - bodyTop };
+	});
+}
+
+/**
  * ChatView: the conversation screen (#322). The transcript renders into an
  * app-owned viewport on the alternate screen, scrolled by the mouse wheel and
  * keybinds; banners, input, and status sit in the chrome below it.
@@ -1189,10 +1217,22 @@ export function ChatView({
 		);
 	}, [persistedRuns, yardExecutions, auxRuns, childThreads, inspectorTick]);
 
+	// The one place mouse rows are converted; everything below, and both
+	// inspector panes, works in transcript rows (#1020).
+	const mapMouse = useCallback(
+		(events: readonly SgrMouseEvent[]) =>
+			toTranscriptRows(
+				events,
+				transcriptClipRef.current,
+				transcriptBodyRef.current,
+				(stdout as { rows?: number } | undefined)?.rows,
+			),
+		[stdout],
+	);
 	// Plain-click targets (#398): the press cell and whether a drag left it.
 	const pressRef = useRef<CellPoint | null>(null);
 	const pressMovedRef = useRef(false);
-	/** Handle a plain left-click at terminal cell (x, y). True when consumed. */
+	/** Handle a plain left-click at column x of transcript row y. True when consumed. */
 	const handleClick = useCallback(
 		(x: number, y: number, lines: readonly TranscriptLine[], height: number): boolean => {
 			const win = viewportWindow(viewportRef.current, lines, height);
@@ -1221,7 +1261,8 @@ export function ChatView({
 		[copyText, openInspector, openResultInspector],
 	);
 	const handleMouseEvents = useCallback(
-		(events: readonly SgrMouseEvent[]) => {
+		(reports: readonly SgrMouseEvent[]) => {
+			const events = mapMouse(reports);
 			const lines = fullscreenLinesRef.current;
 			const height = viewportHeightRef.current;
 			const delta = wheelScrollDelta(events);
@@ -1278,7 +1319,7 @@ export function ChatView({
 				copyText(extractSelectionText(lines, next, rawTextByItemRef.current));
 			}
 		},
-		[copyText, handleClick, setSelection],
+		[copyText, handleClick, mapMouse, setSelection],
 	);
 
 	// Search-bar keys while search is open. Returns true when consumed; scroll
@@ -1756,6 +1797,7 @@ export function ChatView({
 				width={termColumns}
 				height={viewportHeight}
 				onClose={closeResultInspector}
+				mapMouse={mapMouse}
 				loadOffload={loadOffload}
 				cwd={cwd}
 				localHostName={localHostName}
@@ -1811,6 +1853,7 @@ export function ChatView({
 							height={viewportHeight}
 							initialKey={inspectorKey}
 							onClose={closeInspector}
+							mapMouse={mapMouse}
 							baseLines={win.visible.map((line) => line.text)}
 							cwd={cwd}
 							localHostName={localHostName}

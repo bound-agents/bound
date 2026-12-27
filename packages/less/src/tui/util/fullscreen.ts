@@ -327,6 +327,9 @@ export function splitSgrMouseReports(chunk: string, carry = ""): SgrMouseSplit {
 	return { events, rest, carry: nextCarry };
 }
 
+/** Rewrites reports from terminal rows to the rows of a view. */
+export type MapMouse = (events: readonly SgrMouseEvent[]) => readonly SgrMouseEvent[];
+
 type MouseListener = (events: readonly SgrMouseEvent[]) => void;
 const mouseListeners = new Set<MouseListener>();
 
@@ -406,7 +409,7 @@ export function isPlainClick(press: CellPoint | null, release: CellPoint, moved:
 }
 
 /**
- * Whether terminal row `y` (1-based) is the detached-scroll `↓ N more lines`
+ * Whether transcript row `y` (1-based) is the detached-scroll `↓ N more lines`
  * row. It is the first chrome row, directly under the `viewportHeight`-row
  * viewport, and only exists while the view is detached from the bottom.
  */
