@@ -99,23 +99,6 @@ function gateListTools(entry: PlatformServerEntry) {
 	return { state, gates, releaseAll };
 }
 
-/** Delay every `tools/list` on the entry by `ms`, counting calls (a fake slow server). */
-function delayListTools(entry: PlatformServerEntry, ms: number) {
-	const original = entry.client.listTools.bind(entry.client);
-	const state = { calls: 0 };
-	entry.client.listTools = (async (...args: Parameters<typeof original>) => {
-		state.calls++;
-		await new Promise((r) => setTimeout(r, ms));
-		return original(...args);
-	}) as typeof entry.client.listTools;
-	return state;
-}
-
-function percentile(values: number[], p: number): number {
-	const sorted = [...values].sort((a, b) => a - b);
-	return sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] ?? 0;
-}
-
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 type RefreshFn = (entry: PlatformServerEntry, reason: LocalToolRefreshReason) => Promise<void>;
@@ -204,32 +187,32 @@ describe("PlatformMcpRegistry local tool discovery (#574)", () => {
 		}
 	});
 
-	it("cuts discovery rounds without raising per-trigger latency under concurrent bursts", async () => {
-		const DELAY_MS = 100;
+	it("answers every trigger of a burst from the one pass it joined", async () => {
 		const N = 10;
 		const BURSTS = 3;
 		const registry = makeRegistry();
 		try {
 			const entry = await registry.registerServer("bench", toolServer("alpha"));
-			const server = delayListTools(entry, DELAY_MS);
+			const gate = gateListTools(entry);
 			const run = refresh(registry);
-			const latencies: number[] = [];
-			for (let burst = 0; burst < BURSTS; burst++) {
-				await Promise.all(
-					Array.from({ length: N }, async () => {
-						const startedAt = performance.now();
-						await run(entry, "list_changed");
-						latencies.push(performance.now() - startedAt);
-					}),
-				);
-			}
+			for (let burst = 1; burst <= BURSTS; burst++) {
+				// How many passes had been requested when each trigger was answered.
+				const answeredAfter: number[] = [];
+				const triggers = Array.from({ length: N }, async () => {
+					await run(entry, "list_changed");
+					answeredAfter.push(gate.state.calls);
+				});
+				await tick();
+				expect(gate.state.calls).toBe(burst);
+				expect(answeredAfter).toEqual([]);
 
+				await gate.releaseAll();
+				await Promise.all(triggers);
+				// A trigger that waited for a second pass would be answered after a later request.
+				expect(answeredAfter).toEqual(Array(N).fill(burst));
+			}
 			// One tools/list per burst instead of one per trigger (N * BURSTS).
-			expect(server.calls).toBe(BURSTS);
-			// Every trigger is answered by the single pass it joined: about one
-			// server delay, not two sequential passes.
-			expect(percentile(latencies, 50)).toBeLessThan(DELAY_MS * 1.5);
-			expect(percentile(latencies, 95)).toBeLessThan(DELAY_MS * 1.5);
+			expect(gate.state.calls).toBe(BURSTS);
 		} finally {
 			await registry.shutdown();
 		}
