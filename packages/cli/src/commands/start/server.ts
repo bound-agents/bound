@@ -21,6 +21,7 @@ import {
 	injectTurnNotifications,
 	isWarmPokeBatch,
 	listRunningAuxLoopThreadIds,
+	ownsBackgroundAux,
 	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
 	resolveTopologyRole,
@@ -29,6 +30,7 @@ import {
 	runIntrospectResponseStamp,
 	selectWarmPokeTargets,
 	serializeRelayTraceCarrier,
+	settleForeignAuxClaims,
 	WARM_POKE_MAX_OUTPUT_TOKENS,
 } from "@bound/agent";
 import {
@@ -1007,6 +1009,27 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 		};
 
+		// #967: this host has the errand's replicated seed but did not dispatch it.
+		const settleForeignAuxThread = (threadId: string, ownerSiteId: string): Promise<boolean> =>
+			threadExecutor.execute(threadId, async () => {
+				const entries = claimPending(appContext.db, threadId, appContext.siteId);
+				const claimed = dropWarmPokes(appContext.db, entries);
+				if (claimed.length > 0) {
+					settleForeignAuxClaims({
+						db: appContext.db,
+						siteId: appContext.siteId,
+						hostName: appContext.hostName,
+						threadId,
+						ownerSiteId,
+						claimed,
+						topologyRole: resolveTopologyRole(appContext.optionalConfig),
+						logger: appContext.logger,
+						eventBus: appContext.eventBus,
+					});
+				}
+				return {};
+			});
+
 		// The ThreadExecutor owns the thread-exclusive lock and drain loop.
 		const handleThread = async (thread_id: string, traceContext?: string) => {
 			if (!modelRouter) {
@@ -1034,7 +1057,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// resolves the parent's placeholder on completion. Restart durability is
 			// the ordinary dispatch machinery — bootstrap resets interrupted entries
 			// to pending, recovery re-dispatches the thread, and the errand re-runs
-			// from its durable seed.
+			// from its durable seed. Only the host that dispatched the errand may do
+			// this: the seed replicates, the dispatch does not (#967).
 			//
 			// Keyed on `agent_id IS NOT NULL`, never the `interface` tag — `interface`
 			// is descriptive only.
@@ -1048,7 +1072,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					);
 					return;
 				}
-				const needsRetrigger = await runBackgroundAuxThread(thread_id, auxOwner.agent_id, seed);
+				const needsRetrigger = ownsBackgroundAux(appContext.db, appContext.siteId, seed)
+					? await runBackgroundAuxThread(thread_id, auxOwner.agent_id, seed)
+					: await settleForeignAuxThread(thread_id, seed.hostOrigin);
 				if (needsRetrigger) {
 					appContext.logger.info(`[agent] Re-triggering dispatch for thread ${thread_id}`);
 					setTimeout(

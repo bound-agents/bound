@@ -134,6 +134,17 @@ export function enqueueMessage(db: Database, messageId: string, threadId: string
 	enqueueDurableDispatch(db, threadId, messageId, "user_message", null, messageId);
 }
 
+/** Whether this host queued `messageId` itself, in any claim state, until the row is pruned. */
+export function hasDispatchForMessage(db: Database, messageId: string): boolean {
+	return (
+		db
+			.query(
+				"SELECT 1 FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ? AND target_site_id = ?",
+			)
+			.get(messageId, LOCAL_WORK_TARGET) !== null
+	);
+}
+
 /** Enqueue a notification for dispatch. */
 export function enqueueNotification(
 	db: Database,

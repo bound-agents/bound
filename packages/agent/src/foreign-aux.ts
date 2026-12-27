@@ -1,0 +1,113 @@
+import type { Database } from "bun:sqlite";
+import {
+	acknowledgeBatch,
+	type DispatchEntry,
+	findHostRoutingRowById,
+	findMessageById,
+	hasDispatchForMessage,
+	insertMessageRow,
+	TOOL_RESULT,
+} from "@bound/core";
+import {
+	BOUND_NAMESPACE,
+	deterministicUUID,
+	type EventMap,
+	type Logger,
+	type TypedEventEmitter,
+} from "@bound/shared";
+import { injectTurnNotifications, notificationMessageId } from "./notification-injection";
+import type { TopologyRole } from "./topology";
+import { forwardNotificationToAuxOwner } from "./wakeup-routing";
+
+/**
+ * True on the one host that may run a background aux's errand (#967). The seed
+ * replicates to every host; the errand's dispatch row does not. A consumed row is
+ * pruned in time, so the site that wrote the seed counts as well.
+ */
+export function ownsBackgroundAux(
+	db: Database,
+	siteId: string,
+	seed: { seedMessageId: string; hostOrigin: string },
+): boolean {
+	return seed.hostOrigin === siteId || hasDispatchForMessage(db, seed.seedMessageId);
+}
+
+/**
+ * Settle what woke a background aux on a host that may not run it (#967).
+ *
+ * A notification is forwarded to the owner when that host is up. Otherwise it is
+ * stored in the thread. A user message is already stored there. For both, an alert
+ * says that nothing ran. A tool result is stored too, and the owner's loop is the
+ * one waiting for it, so it needs no alert.
+ */
+export function settleForeignAuxClaims(params: {
+	db: Database;
+	siteId: string;
+	hostName: string;
+	threadId: string;
+	ownerSiteId: string;
+	claimed: DispatchEntry[];
+	topologyRole?: TopologyRole;
+	logger: Logger;
+	eventBus: TypedEventEmitter;
+}): void {
+	const { db, siteId, hostName, threadId, ownerSiteId, topologyRole, logger, eventBus } = params;
+	const remaining = params.claimed.filter((entry) => {
+		if (entry.event_type !== "notification") return true;
+		// An attempt cut off before its ack may have stored it: it will replicate from here.
+		if (findMessageById(db, notificationMessageId(entry.durable_work_id))) return true;
+		return !forwardNotificationToAuxOwner(db, siteId, ownerSiteId, entry, topologyRole);
+	});
+	logger.info("[agent] Not running a background aux that another host owns", {
+		threadId,
+		ownerSiteId,
+		forwarded: params.claimed.length - remaining.length,
+	});
+	if (remaining.length === 0) return;
+
+	const { input, acknowledgeable } = injectTurnNotifications({
+		db,
+		siteId,
+		hostName,
+		threadId,
+		claimed: remaining,
+		logger,
+		eventBus,
+	});
+	const unanswered = input.filter((entry) => entry.event_type !== TOOL_RESULT).at(-1);
+	if (unanswered) {
+		const owner = findHostRoutingRowById(db, ownerSiteId)?.host_name ?? ownerSiteId;
+		const id = deterministicUUID(
+			BOUND_NAMESPACE,
+			`foreign-aux:${unanswered.durable_work_id ?? unanswered.message_id}`,
+		);
+		if (!findMessageById(db, id)) {
+			const now = new Date().toISOString();
+			insertMessageRow(
+				db,
+				{
+					id,
+					thread_id: threadId,
+					role: "alert",
+					content: `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`,
+					model_id: null,
+					tool_name: null,
+					created_at: now,
+					modified_at: now,
+					host_origin: hostName,
+					deleted: 0,
+					exit_code: null,
+					metadata: null,
+				},
+				siteId,
+			);
+			const message = findMessageById(db, id);
+			if (message)
+				eventBus.emit("message:broadcast", {
+					message: message as EventMap["message:broadcast"]["message"],
+					thread_id: threadId,
+				});
+		}
+	}
+	acknowledgeBatch(db, acknowledgeable);
+}

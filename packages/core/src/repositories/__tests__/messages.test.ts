@@ -827,6 +827,7 @@ describe("messages repository finders", () => {
 				seed(db, {
 					id: "seed",
 					role: "user",
+					host_origin: "owner-site",
 					content: "do the thing",
 					created_at: "2026-01-01T00:00:00.000Z",
 					metadata: JSON.stringify({
@@ -835,6 +836,7 @@ describe("messages repository finders", () => {
 				});
 				expect(findBackgroundAuxSeed(db, THREAD)).toEqual({
 					seedMessageId: "seed",
+					hostOrigin: "owner-site",
 					parentThreadId: "parent-t",
 					parentCallId: "call-9",
 					seededAt: "2026-01-01T00:00:00.000Z",

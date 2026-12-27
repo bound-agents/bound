@@ -1,12 +1,16 @@
 import type { Database } from "bun:sqlite";
 import {
+	acknowledgeBatch,
 	CLIENT_SESSION_HOST_STALE_MS,
+	type DispatchEntry,
+	emitDurableWorkWritten,
 	enqueueNotification,
 	findHostRoutingRowById,
 	findLatestTurnHostForThread,
 	listClientSessionSiteIdsByThreadId,
 	listUndeliveredPeerDurableWorkByKind,
 	takeUndeliveredDurableWork,
+	withTx,
 } from "@bound/core";
 import { RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { resolveClientSessionHost } from "./delegation";
@@ -114,6 +118,57 @@ export function routeNotificationWakeup(
 	enqueueNotification(db, threadId, payload);
 	eventBus.emit("notify:enqueued", { thread_id: threadId });
 	return { delivery: "local" };
+}
+
+/**
+ * Send a notification claimed for a background aux on to the host that owns the
+ * errand (#967), and acknowledge the claim in the same transaction: a crash between
+ * the two could deliver it twice. False when that host is not up or cannot be
+ * reached, or the payload is unreadable; the caller then keeps the notification here.
+ *
+ * The key is derived from the claimed entry, so repeating a forward adds nothing. It
+ * has its own prefix because the entry's key may already be taken on this host: by
+ * the relay row that brought the notification here, and by the local row being
+ * claimed, which would swallow it if {@link rerouteStrandedNotifyWakeups} returned it.
+ */
+export function forwardNotificationToAuxOwner(
+	db: Database,
+	localSiteId: string,
+	ownerSiteId: string,
+	entry: DispatchEntry,
+	topologyRole?: TopologyRole,
+): boolean {
+	if (!entry.event_payload || !liveHost(db, ownerSiteId, CLIENT_SESSION_HOST_STALE_MS))
+		return false;
+	let payload: Record<string, unknown>;
+	try {
+		payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
+	} catch {
+		return false;
+	}
+	const idempotencyKey = `aux-owner:${entry.message_id}`;
+	const wire: NotifyWakeupPayload = {
+		thread_id: entry.thread_id,
+		payload,
+		idempotency_key: idempotencyKey,
+	};
+	const routed = withTx(db, () => {
+		const result = routeRelayRequest(db, {
+			targetSiteId: ownerSiteId,
+			sourceSiteId: localSiteId,
+			kind: "notify_wakeup",
+			payload: JSON.stringify(wire),
+			timeoutMs: RPC_REQUEST_TTL_MS,
+			idempotencyKey,
+			topologyRole,
+		});
+		if (result.path !== "error") acknowledgeBatch(db, [entry]);
+		return result;
+	});
+	if (routed.path === "error") return false;
+	// An insert inside a transaction does not announce itself.
+	if (routed.inserted) emitDurableWorkWritten([{ id: routed.id, target_site_id: ownerSiteId }]);
+	return true;
 }
 
 /** The remote host a wakeup must go to, or null to enqueue locally. */

@@ -69,6 +69,8 @@ Child threads stay out of the main thread directory so internal errands do not c
 - **Web UI:** In **Line**, select **Open line** on the auxiliary invocation card to open the child thread while it runs or after it completes.
 - **`boundless` terminal client:** Press `Ctrl+O` to open the inspector and browse auxiliary invocations from the current thread.
 
+A background errand runs only on the host that started it. To message its agent, use that host's web UI. A message sent from another host is saved in the child thread but does not wake the agent, and an alert there names the right host.
+
 ## Coordinate multi-stage work with Yards
 
 Use a Yard when a request spans several independent scopes or benefits from distinct investigation, implementation, and review stages. Examples include auditing every package in a monorepo, applying a uniform refactor across independent directories, or comparing evidence from separate sources before deciding on edits.

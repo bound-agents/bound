@@ -1063,6 +1063,8 @@ export function findBackgroundAuxSeed(
 	threadId: string,
 ): {
 	seedMessageId: string;
+	/** Site that dispatched the errand (#967). */
+	hostOrigin: string;
 	parentThreadId: string;
 	parentCallId: string;
 	/** When the errand was seeded; its placeholder is never older. */
@@ -1082,6 +1084,7 @@ export function findBackgroundAuxSeed(
 				"id",
 				"content",
 				"created_at",
+				"host_origin",
 				sql<string>`json_extract(metadata, '$.background_parent.thread_id')`.as("parent_thread_id"),
 				sql<string>`json_extract(metadata, '$.background_parent.call_id')`.as("parent_call_id"),
 				sql<unknown>`json_extract(metadata, '$.background_timeout_attempts')`.as(
@@ -1101,6 +1104,7 @@ export function findBackgroundAuxSeed(
 	const timeoutAttempts = row.timeout_attempts;
 	return {
 		seedMessageId: row.id,
+		hostOrigin: row.host_origin,
 		parentThreadId: row.parent_thread_id,
 		parentCallId: row.parent_call_id,
 		seededAt: row.created_at,

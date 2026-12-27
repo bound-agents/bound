@@ -109,6 +109,7 @@ export {
 	findClientToolCallEntry,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,
+	hasDispatchForMessage,
 	hasExpiredClientToolCall,
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
