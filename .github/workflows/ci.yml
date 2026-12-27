@@ -125,8 +125,9 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
-    # Serial per-package measurement; the slowest package (agent) takes ~2 min.
-    timeout-minutes: 30
+    # Serial per-package measurement. Recent runs took 24 to 29 minutes, and one
+    # was cancelled at 30 just after passing. The slowest package (sync) takes ~11.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
