@@ -446,8 +446,16 @@ interface ActiveSubscription {
 	deliveryMode: DeliveryMode;
 	taskId: string;
 	threadId: string;
-	/** Push events not stored yet, in arrival order. Bounded by `EVENT_BUFFER_LIMIT`. */
+	/**
+	 * Events not stored yet, in arrival order. Push: bounded by `EVENT_BUFFER_LIMIT`. Poll:
+	 * those of the last page and those it no longer listed (#1023), see `delisted`.
+	 */
 	buffer: McpEvent[];
+	/**
+	 * Buffered poll events that the last page did not list. From `EVENT_BUFFER_LIMIT` on
+	 * nothing new is requested, so the buffer holds at most one page more than that.
+	 */
+	delisted?: number;
 	flushTimer: ReturnType<typeof setTimeout> | null;
 	/** Ids of events whose transaction committed, or that were given up on. */
 	deduplicationSet: Set<string>;
@@ -470,8 +478,6 @@ interface ActiveSubscription {
 	 * waiting one. `advanceTrail` bounds it. Empty while nothing waits.
 	 */
 	trail?: TrailEntry[];
-	/** A poll had too many waiting events for the trail, so nothing is added until none waits. */
-	trailFull?: boolean;
 	/** Cursor of the newest buffered push event, stored once the buffer is empty. */
 	newestCursor?: string | null;
 	/** The buffer filled up, so the stream is closed until there is room again. */
@@ -1427,6 +1433,9 @@ export class PlatformMcpRegistry {
 	 * Implements AC1.2, AC1.3, AC5.4, AC5.5, and AC6.4 (cursor-based filtering).
 	 * Returns the events that were not stored, in order, and the first error.
 	 *
+	 * A poll page need not list a waiting event again, so those are kept in `buffer` and
+	 * tried along with every page until they are stored or given up on (#1023).
+	 *
 	 * A refused event is due again only when its retry timer has run (#1009). A pass
 	 * before that is for newer events. If it has any, it first tries the waiting ones in
 	 * order, in case the fault has ended, but stops at the first refusal and does not count
@@ -1434,7 +1443,7 @@ export class PlatformMcpRegistry {
 	 *
 	 * `accepted` push events passed the cursor filter when they entered the buffer. It is
 	 * not applied again: the cursor may have moved past one that is still waiting.
-	 * `holdCursor` stores push events without moving the cursor.
+	 * `holdCursor` stores events without moving the cursor.
 	 */
 	private deliverEvents(
 		subscription: ActiveSubscription,
@@ -1460,7 +1469,15 @@ export class PlatformMcpRegistry {
 
 		// 1. Deduplicate: skip events whose eventId is in deduplicationSet (AC1.3)
 		const seen = subscription.deduplicationSet;
-		if (batchCursor !== undefined) this.checkPollOrder(subscription, events);
+		const poll = batchCursor !== undefined;
+		const listed = new Set(events.map((e) => e.eventId));
+		if (poll) {
+			// An empty page shows no order, so the remembered positions stay.
+			if (events.length > 0) this.checkPollOrder(subscription, events);
+			const offered = new Set(filteredEvents.map((e) => e.eventId));
+			const delisted = subscription.buffer.filter((e) => !offered.has(e.eventId));
+			filteredEvents = [...delisted, ...filteredEvents];
+		}
 		const ids = new Set<string>();
 		const newEvents = filteredEvents.filter((e) => {
 			if (seen.has(e.eventId) || ids.has(e.eventId)) return false;
@@ -1468,6 +1485,7 @@ export class PlatformMcpRegistry {
 			return true;
 		});
 		if (newEvents.length === 0) {
+			if (poll) this.keepUnstored(subscription, [], listed);
 			subscription.eventFailures?.clear();
 			this.armRetry(subscription, false);
 			if (!options.holdCursor) this.clearTrail(subscription);
@@ -1580,7 +1598,7 @@ export class PlatformMcpRegistry {
 			waiting.delete(event.eventId);
 			unstored = unstored.filter((e) => e !== event);
 		}
-		// A server may stop returning a waiting event, so nothing is kept for it.
+		if (poll) this.keepUnstored(subscription, unstored, listed);
 		if (unstored.length === 0) waiting.clear();
 		this.armRetry(subscription, faults.length > 0);
 		const settledCursor = this.advanceTrail(
@@ -1604,6 +1622,13 @@ export class PlatformMcpRegistry {
 					const covered =
 						batchCursor === undefined || settledCursor === normalizeCursor(batchCursor);
 					if (covered) this.pruneSeen(seen);
+				}
+				// Without a stored cursor the server starts from now at each poll. If it no longer
+				// lists what waits, holding the cursor would only lose the events between polls.
+				const noneListed = unstored.length > 0 && subscription.delisted === unstored.length;
+				if (poll && subscription.persistedCursor === null && noneListed) {
+					this.storeCursor(subscription, batchCursor);
+					this.clearTrail(subscription);
 				}
 			}
 		} catch (err) {
@@ -1669,9 +1694,7 @@ export class PlatformMcpRegistry {
 	 * A position kept from an earlier pass does not replace a higher one, if both are
 	 * numeric. The order of opaque cursors is not known.
 	 *
-	 * A poll server may stop listing waiting events, so their number is bounded here. Past
-	 * the limit nothing is added, and later events hold the cursor until nothing waits. The
-	 * next page then moves it, so the ids of this one must be kept until that is done.
+	 * Every waiting event is also in `buffer`, which bounds the trail.
 	 */
 	private advanceTrail(
 		sub: ActiveSubscription,
@@ -1682,16 +1705,11 @@ export class PlatformMcpRegistry {
 		const poll = batchCursor !== undefined;
 		const trail = sub.trail ?? [];
 		const known = new Set(trail.map((entry) => entry.waitingId));
-		let waitingCount = trail.filter((entry) => entry.waitingId !== null).length;
 		for (const { eventId, cursor } of events) {
 			if (known.has(eventId)) continue;
-			const settled = sub.deduplicationSet.has(eventId);
-			if (poll && !settled && waitingCount >= EVENT_BUFFER_LIMIT) sub.trailFull = true;
-			if (sub.trailFull) break;
 			trail.push({ waitingId: eventId, cursor: poll ? null : normalizeCursor(cursor) });
-			if (!settled) waitingCount++;
 		}
-		if (poll && !sub.trailFull) {
+		if (poll && pageEnd !== undefined) {
 			trail.push({ waitingId: null, cursor: normalizeCursor(batchCursor), pageEnd });
 		}
 
@@ -1762,9 +1780,13 @@ export class PlatformMcpRegistry {
 		});
 	}
 
+	private keepUnstored(sub: ActiveSubscription, unstored: McpEvent[], listed: Set<string>): void {
+		sub.buffer = unstored;
+		sub.delisted = unstored.filter((e) => !listed.has(e.eventId)).length;
+	}
+
 	private clearTrail(sub: ActiveSubscription): void {
 		sub.trail = [];
-		sub.trailFull = false;
 	}
 
 	private pruneSeen(seen: Set<string>): void {
@@ -1979,15 +2001,17 @@ export class PlatformMcpRegistry {
 
 	/**
 	 * Persists a cursor-only advance (stream confirmation, heartbeat, empty
-	 * poll) when it moved forward. Skipped while push events sit unflushed in
-	 * the buffer: a restart from a position past them would skip them. Writes
+	 * poll) when it moved forward. Skipped while events wait in the buffer: a restart
+	 * from a position past them would skip them. A poll without a stored cursor has no
+	 * position to restart from, so its first one is stored all the same. Writes
 	 * nothing on an unchanged cursor, because `connector_handles` is synced
 	 * and LWW and a write per heartbeat would flood the change-log.
 	 */
 	private persistCursorIfChanged(sub: ActiveSubscription, cursor: string | null | undefined): void {
 		const next = normalizeCursor(cursor);
 		if (next === null || next === sub.persistedCursor) return;
-		if (sub.buffer.length > 0 || sub.flushTimer) return;
+		const firstPoll = sub.deliveryMode === "poll" && sub.persistedCursor === null;
+		if (!firstPoll && (sub.buffer.length > 0 || sub.flushTimer)) return;
 		if (sub.persistedCursor !== null && compareCursors(next, sub.persistedCursor) <= 0) return;
 		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
 		updateConnectorHandleCursor(this.deps.db, this.deps.siteId, sub.handleId, next);
@@ -2542,17 +2566,21 @@ export class PlatformMcpRegistry {
 				const client = this.getClient(subscription.serverName);
 				if (!client) return; // server disconnected
 
-				const result = await client.request(
-					{
-						method: "events/poll",
-						params: {
-							name: subscription.eventName,
-							arguments: subscription.params,
-							cursor: handle.cursor ?? null,
-						},
-					},
-					eventsPollResultSchema,
-				);
+				// Too many waiting events are no longer listed: settle some before reading more.
+				const full = (subscription.delisted ?? 0) >= EVENT_BUFFER_LIMIT;
+				const result: z.infer<typeof eventsPollResultSchema> = full
+					? { events: [], cursor: null, hasMore: false, truncated: false }
+					: await client.request(
+							{
+								method: "events/poll",
+								params: {
+									name: subscription.eventName,
+									arguments: subscription.params,
+									cursor: handle.cursor ?? null,
+								},
+							},
+							eventsPollResultSchema,
+						);
 				if (this.activeSubscriptions.get(subscription.handleId) !== subscription) return;
 
 				let waiting = false;
@@ -2561,11 +2589,14 @@ export class PlatformMcpRegistry {
 						`Poll for handle ${subscription.handleId} resumed past its cursor; events may have been skipped`,
 					);
 				}
-				if (result.events.length > 0) {
+				const empty = result.events.length === 0;
+				if (!empty || subscription.buffer.length > 0) {
+					// An empty page covers no earlier one, so the ids are kept and it moves no cursor.
 					const { unstored, error, unavailable, counted, cursorFailed } = this.deliverEvents(
 						subscription,
 						result.events,
 						result.cursor ?? null,
+						{ holdCursor: empty },
 					);
 					// An event stored late or given up on leaves nothing to back off for.
 					if (unavailable || cursorFailed) throw error;
@@ -2575,11 +2606,11 @@ export class PlatformMcpRegistry {
 							`Poll for handle ${subscription.handleId} left ${unstored.length} events waiting: ${error}`,
 						);
 					}
-				} else {
-					// AC5.3: empty response = no deliverBatch, no task wake; the
-					// response cursor still advances the persisted position.
-					this.persistCursorIfChanged(subscription, result.cursor);
 				}
+				// AC5.3: an empty response wakes no task; its cursor still advances the persisted
+				// position, once nothing waits.
+				if (empty && !waiting) this.clearTrail(subscription);
+				if (empty) this.persistCursorIfChanged(subscription, result.cursor);
 
 				const interval = Math.max(result.nextPollMs ?? SERVER_NEXT_POLL_MS, CLIENT_POLL_FLOOR_MS);
 				let nextDelay = result.hasMore ? 0 : interval;
