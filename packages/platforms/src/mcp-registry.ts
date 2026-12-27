@@ -451,9 +451,18 @@ interface ActiveSubscription {
 	flushTimer: ReturnType<typeof setTimeout> | null;
 	/** Ids of events whose transaction committed, or that were given up on. */
 	deduplicationSet: Set<string>;
-	/** Failed attempts per event, for failures the event itself caused (#1007). */
+	/**
+	 * Events the database refused and that wait for a retry, with their counted
+	 * attempts (#1007). Events held back by a locked or full database are not here.
+	 */
 	eventFailures?: Map<string, number>;
-	/** Consecutive flushes that left events unstored; sets the retry delay. */
+	/** Runs until the refused events are due again. Null while none waits, or once due. */
+	retryTimer?: ReturnType<typeof setTimeout> | null;
+	/** When `retryTimer` runs, on the `performance.now()` clock. */
+	retryAt?: number;
+	/** Consecutive retries that left refused events waiting; sets the retry delay. */
+	retries?: number;
+	/** Consecutive flushes the database was unavailable for; sets the flush delay. */
 	failedFlushes?: number;
 	/** Cursor of the newest buffered push event, stored once the buffer is empty. */
 	newestCursor?: string | null;
@@ -484,12 +493,30 @@ function streamRouteKey(serverName: string, streamId: string | number): string {
 
 /** Delay before buffered push events are stored, and before the first retry. */
 const FLUSH_DELAY_MS = 2_000;
-/** Longest delay between two attempts to store buffered push events. */
+/** Longest delay between two attempts to store the same events. */
 const FLUSH_RETRY_CAP_MS = 30_000;
 /** Unstored push events held per subscription, and stored event ids remembered. */
 const EVENT_BUFFER_LIMIT = 500;
-/** Attempts before an event that fails while others are stored is given up on. */
+/** Refused attempts before an event is given up on, if a trial write then works. */
 const EVENT_MAX_ATTEMPTS = 10;
+/** Thrown to undo the trial write. */
+const ROLL_BACK = new Error("trial write rolled back");
+
+function retryDelay(failed: number): number {
+	return Math.min(FLUSH_DELAY_MS * 2 ** Math.min(failed, 10), FLUSH_RETRY_CAP_MS);
+}
+
+/** `error` is the first failure. It is unset when the events left were not due. */
+interface DeliveryResult {
+	unstored: McpEvent[];
+	error?: unknown;
+	/** The database could not be written at all, so the caller must back off. */
+	unavailable?: boolean;
+	/** An attempt was counted; other refusals repeat one already logged. */
+	counted?: boolean;
+	/** The events are settled, but the new position could not be written. */
+	cursorFailed?: boolean;
+}
 
 /** `id` is null when nothing new was written; `local` means this host runs the event. */
 interface StoredEvent {
@@ -506,6 +533,15 @@ function isEventFault(err: unknown): boolean {
 	const code = (err as { code?: unknown } | null)?.code;
 	if (typeof code !== "string" || !code.startsWith("SQLITE_")) return true;
 	return /^SQLITE_(CONSTRAINT|TOOBIG|MISMATCH)/.test(code);
+}
+
+/** True when storing the event also writes a `files` row. */
+function hasInlineImage(event: McpEvent): boolean {
+	try {
+		return JSON.stringify(event.data).includes('"type":"base64"');
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -1357,14 +1393,15 @@ export class PlatformMcpRegistry {
 	 * Delivers a batch of events to the event task thread and throws the first
 	 * failure once the rest of the batch was tried. The caller can pass the same
 	 * batch again: stored events are skipped.
-	 * @internal Used by poll mode and tests; not part of public API.
+	 * @internal Used by tests; not part of public API.
 	 */
 	deliverBatch(
 		subscription: ActiveSubscription,
 		events: McpEvent[],
 		batchCursor?: string | null,
 	): void {
-		const { error } = this.deliverEvents(subscription, events, batchCursor);
+		// A direct caller decides when to try again, so waiting events are always due.
+		const { error } = this.deliverEvents(subscription, events, batchCursor, { retryNow: true });
 		if (error !== undefined) throw error;
 	}
 
@@ -1373,15 +1410,22 @@ export class PlatformMcpRegistry {
 	 * commit (#1007). Both push and poll modes use this for consistent delivery.
 	 * Implements AC1.2, AC1.3, AC5.4, AC5.5, and AC6.4 (cursor-based filtering).
 	 * Returns the events that were not stored, in order, and the first error.
-	 * `accepted` events passed the cursor filter when they entered the buffer. It is
+	 *
+	 * A refused event is due again only when its retry timer has run (#1009). A pass
+	 * before that is for newer events. If it has any, it first tries the waiting ones in
+	 * order, in case the fault has ended, but stops at the first refusal and does not count
+	 * it. `retryNow` ignores the timer.
+	 *
+	 * `accepted` push events passed the cursor filter when they entered the buffer. It is
 	 * not applied again: the cursor may have moved past one that is still waiting.
+	 * `holdCursor` stores push events without moving the cursor.
 	 */
 	private deliverEvents(
 		subscription: ActiveSubscription,
 		events: McpEvent[],
 		batchCursor?: string | null,
-		accepted = false,
-	): { unstored: McpEvent[]; error?: unknown } {
+		options: { accepted?: boolean; holdCursor?: boolean; retryNow?: boolean } = {},
+	): DeliveryResult {
 		const startedAt = performance.now();
 		const platform = platformMetricName(subscription.serverName);
 		// AC6.4 - replay cursor filtering
@@ -1392,7 +1436,7 @@ export class PlatformMcpRegistry {
 		// Poll occurrences carry no per-event cursor (the server already filtered
 		// them against the request cursor), so they pass through.
 		let filteredEvents = events;
-		if (storedCursor && !accepted) {
+		if (storedCursor && !options.accepted) {
 			filteredEvents = events.filter(
 				(e) => e.cursor == null || compareCursors(e.cursor, storedCursor) > 0,
 			);
@@ -1407,6 +1451,9 @@ export class PlatformMcpRegistry {
 			return true;
 		});
 		if (newEvents.length === 0) {
+			subscription.eventFailures?.clear();
+			this.armRetry(subscription, false);
+			if (!options.holdCursor) this.pruneSeen(seen);
 			// A batch of replayed duplicates still advances the position.
 			if (batchCursor !== undefined) this.storeCursor(subscription, batchCursor);
 			mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "deduplicated" });
@@ -1425,39 +1472,28 @@ export class PlatformMcpRegistry {
 		// The rows of one event commit together, so a failure leaves none (#1005).
 		let unstored: McpEvent[] = [];
 		const faults: Array<{ event: McpEvent; err: unknown }> = [];
-		const replayed = filteredEvents.some((e) => seen.has(e.eventId));
+		subscription.eventFailures ??= new Map();
+		const waiting = subscription.eventFailures;
+		const due = options.retryNow || !subscription.retryTimer;
+		let waitingRefused = newEvents.every((e) => waiting.has(e.eventId));
+		let unavailable = false;
 		let error: unknown;
 		let storedCount = 0;
 		let localCount = 0;
 		let rewake = false;
-		let committed = false;
-		for (const [index, event] of newEvents.entries()) {
-			let stored: StoredEvent;
-			try {
-				stored = withTx(
-					this.deps.db,
-					() => this.storeEvent(subscription, event, now, serializedTraceContext),
-					{
-						immediate: true,
-						// The rows are committed by now, so the event counts as stored.
-						onListenerError: (listenerError) =>
-							this.deps.logger.warn(`[platforms-mcp] changelog listener failed: ${listenerError}`),
-					},
-				);
-			} catch (err) {
-				error ??= err;
-				if (!isEventFault(err)) {
-					// The database is unavailable; the other events would fail too.
-					unstored.push(...newEvents.slice(index));
-					break;
-				}
-				faults.push({ event, err });
-				unstored.push(event);
-				continue;
-			}
-			committed = true;
+		const store = (event: McpEvent): void => {
+			const stored = withTx(
+				this.deps.db,
+				() => this.storeEvent(subscription, event, now, serializedTraceContext),
+				{
+					immediate: true,
+					// The rows are committed by now, so the event counts as stored.
+					onListenerError: (listenerError) =>
+						this.deps.logger.warn(`[platforms-mcp] changelog listener failed: ${listenerError}`),
+				},
+			);
 			seen.add(event.eventId);
-			subscription.eventFailures?.delete(event.eventId);
+			waiting.delete(event.eventId);
 			if (stored.id !== null && stored.target !== null) {
 				storedCount++;
 				if (stored.local) localCount++;
@@ -1469,28 +1505,65 @@ export class PlatformMcpRegistry {
 			} else if (stored.local) {
 				rewake = true;
 			}
-		}
-		// An attempt counts against an event only when others are stored, so a fault that
-		// hits every event costs none of them. A replayed poll batch may have nothing new to
-		// store: there a duplicate that commits stands in for a stored event, and an event
-		// that failed beside one keeps counting once the duplicates are skipped.
-		const othersStored = storedCount > 0 || (batchCursor !== undefined && committed);
-		if (othersStored || replayed) {
-			subscription.eventFailures ??= new Map();
-			for (const { event, err } of faults) {
-				const earlier = subscription.eventFailures.get(event.eventId) ?? 0;
-				if (!othersStored && earlier === 0) continue;
-				const failures = earlier + 1;
-				subscription.eventFailures.set(event.eventId, failures);
-				if (failures < EVENT_MAX_ATTEMPTS) continue;
-				this.deps.logger.error(
-					`[platforms-mcp] giving up on event ${event.eventId} for handle ${subscription.handleId} after ${failures} attempts; it is lost: ${err}`,
-				);
-				seen.add(event.eventId);
-				subscription.eventFailures.delete(event.eventId);
-				unstored = unstored.filter((e) => e !== event);
+		};
+		for (const [index, event] of newEvents.entries()) {
+			const early = !due && waiting.has(event.eventId);
+			if (early && waitingRefused) {
+				unstored.push(event);
+				continue;
+			}
+			try {
+				store(event);
+			} catch (err) {
+				error ??= err;
+				if (!isEventFault(err)) {
+					// The database is unavailable; the other events would fail too.
+					unstored.push(...newEvents.slice(index));
+					unavailable = true;
+					break;
+				}
+				if (early) waitingRefused = true;
+				else faults.push({ event, err });
+				unstored.push(event);
 			}
 		}
+		// An event is given up on only when a small write of the same kind works right after
+		// its last attempt, and the event is then refused once more: the fault may have ended
+		// in between. If the small write is refused too, the fault is not the event's, and the
+		// count starts again (#1009).
+		const trials = new Map<boolean, boolean>();
+		for (const { event, err } of faults) {
+			const failures = (waiting.get(event.eventId) ?? 0) + 1;
+			waiting.set(event.eventId, failures);
+			if (failures < EVENT_MAX_ATTEMPTS) continue;
+			const image = hasInlineImage(event);
+			const writable = trials.get(image) ?? this.canStoreEvents(subscription, now, image);
+			trials.set(image, writable);
+			if (!writable) {
+				waiting.set(event.eventId, 0);
+				continue;
+			}
+			try {
+				store(event);
+				unstored = unstored.filter((e) => e !== event);
+				continue;
+			} catch (again) {
+				if (!isEventFault(again)) {
+					// The database became unavailable, which never costs an event.
+					unavailable = true;
+					break;
+				}
+			}
+			this.deps.logger.error(
+				`[platforms-mcp] giving up on event ${event.eventId} for handle ${subscription.handleId} after ${failures} attempts; it is lost: ${err}`,
+			);
+			seen.add(event.eventId);
+			waiting.delete(event.eventId);
+			unstored = unstored.filter((e) => e !== event);
+		}
+		// A server may stop returning a waiting event, so nothing is kept for it.
+		if (unstored.length === 0) waiting.clear();
+		this.armRetry(subscription, faults.length > 0);
 		const firstUnstored = unstored[0] ? newEvents.indexOf(unstored[0]) : newEvents.length;
 		// Cursors need not follow arrival order, so the position must also sort below every
 		// waiting event. With opaque cursors that may hold it back further than needed.
@@ -1504,18 +1577,19 @@ export class PlatformMcpRegistry {
 			.at(-1)?.cursor;
 		// Ids of stored events are kept while an earlier event waits: a replay from the
 		// held cursor would otherwise deliver them again.
-		if (unstored.length === 0 && seen.size > EVENT_BUFFER_LIMIT) {
-			for (const id of Array.from(seen).slice(0, -EVENT_BUFFER_LIMIT)) seen.delete(id);
-		}
+		if (unstored.length === 0 && !options.holdCursor) this.pruneSeen(seen);
 
 		// 4. Advance the handle's cursor (AC5.5), never past an unstored event. Poll
 		// persists the response-level cursor and push the newest event's. Failing here
 		// must not cost the stored events their wake below.
+		let cursorFailed = false;
 		try {
-			if (batchCursor === undefined) this.storeCursor(subscription, settledCursor);
-			else if (unstored.length === 0) this.storeCursor(subscription, batchCursor);
+			if (batchCursor === undefined) {
+				if (!options.holdCursor) this.storeCursor(subscription, settledCursor);
+			} else if (unstored.length === 0) this.storeCursor(subscription, batchCursor);
 		} catch (err) {
 			error ??= err;
+			cursorFailed = true;
 		}
 
 		// 5. Wake the SPECIFIC task (AFTER commit per invariant #6). Events relayed to a
@@ -1561,7 +1635,67 @@ export class PlatformMcpRegistry {
 			outcome: error === undefined ? "success" : "error",
 		});
 		mcpDeliveryDuration.record(performance.now() - startedAt, { platform, operation: "delivery" });
-		return { unstored, error };
+		return { unstored, error, unavailable, counted: faults.length > 0, cursorFailed };
+	}
+
+	private pruneSeen(seen: Set<string>): void {
+		if (seen.size <= EVENT_BUFFER_LIMIT) return;
+		for (const id of Array.from(seen).slice(0, -EVENT_BUFFER_LIMIT)) seen.delete(id);
+	}
+
+	/** Starts the shared delay of the refused events, or ends it when none is left. */
+	private armRetry(sub: ActiveSubscription, attempted: boolean): void {
+		if (!sub.eventFailures?.size) {
+			if (sub.retryTimer) clearTimeout(sub.retryTimer);
+			sub.retryTimer = null;
+			sub.retries = 0;
+			return;
+		}
+		if (sub.retryTimer || !attempted) return;
+		// A listener may have stopped the subscription during the pass.
+		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+		const retries = sub.retries ?? 0;
+		sub.retries = retries + 1;
+		const delay = retryDelay(retries);
+		sub.retryAt = performance.now() + delay;
+		sub.retryTimer = setTimeout(() => {
+			sub.retryTimer = null;
+			// Poll mode asks for them again at `retryAt` at the latest, and a push flush that
+			// waits for an unavailable database takes them along. If a flush is due anyway, the
+			// cursor waits for it as in a burst: later events may have lower cursors.
+			if (sub.deliveryMode === "push" && !sub.failedFlushes) {
+				this.flushBuffer(sub, sub.flushTimer !== null);
+			}
+		}, delay);
+	}
+
+	/**
+	 * True when a small event can be written for this subscription. Uses the same path as
+	 * a real one and is always rolled back, which also drops its change-log events.
+	 */
+	private canStoreEvents(sub: ActiveSubscription, now: string, image: boolean): boolean {
+		const event: McpEvent = {
+			eventId: `trial:${randomUUID()}`,
+			name: sub.eventName,
+			timestamp: now,
+			data: image ? { image: { type: "image", source: { type: "base64", data: "AA==" } } } : {},
+		};
+		try {
+			withTx(
+				this.deps.db,
+				() => {
+					this.storeEvent(sub, event, now, null);
+					throw ROLL_BACK;
+				},
+				{ immediate: true },
+			);
+		} catch (err) {
+			if (err === ROLL_BACK) return true;
+			this.deps.logger.warn(
+				`[platforms-mcp] keeping refused events for handle ${sub.handleId}; a trial write failed too: ${err}`,
+			);
+		}
+		return false;
 	}
 
 	/** Writes a delivered position. A null cursor (no replay) is never persisted. */
@@ -1814,8 +1948,10 @@ export class PlatformMcpRegistry {
 			sub.flushTimer = setTimeout(() => this.flushBuffer(sub), FLUSH_DELAY_MS);
 		}
 		if (sub.buffer.length < EVENT_BUFFER_LIMIT) return;
-		// A burst is stored at once; during a failure the retry delay stands.
-		if (!sub.failedFlushes) this.flushBuffer(sub);
+		// A burst is stored at once, but the cursor waits for the flush timer: an event of the
+		// same burst may still arrive with an equal or lower cursor (#1009). While the database
+		// is unavailable the flush delay stands.
+		if (!sub.failedFlushes) this.flushBuffer(sub, true);
 		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
 		if (sub.buffer.length < EVENT_BUFFER_LIMIT) return;
 		this.deps.logger.error(
@@ -2052,28 +2188,41 @@ export class PlatformMcpRegistry {
 
 	/**
 	 * Stores a push subscription's buffered events. Unstored ones stay in the
-	 * buffer, in order, and are tried again after a doubling, capped delay. Runs in
-	 * a bare timer, where a throw would end the daemon, so nothing escapes (#1007).
+	 * buffer, in order: refused ones until `retryTimer` has run, all of them for a
+	 * doubling, capped delay when the database is unavailable. Runs in a bare timer,
+	 * where a throw would end the daemon, so nothing escapes (#1007). `burst` leaves
+	 * the cursor and the running flush timer as they are, for that timer's own flush.
 	 */
-	private flushBuffer(sub: ActiveSubscription): void {
-		if (sub.flushTimer) clearTimeout(sub.flushTimer);
-		sub.flushTimer = null;
+	private flushBuffer(sub: ActiveSubscription, burst = false): void {
+		if (!burst) {
+			if (sub.flushTimer) clearTimeout(sub.flushTimer);
+			sub.flushTimer = null;
+		}
 		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+		let unavailable = false;
 		try {
 			if (!getConnectorHandle(this.deps.db, sub.handleId)) {
 				this.stopSubscription(sub.handleId);
 				return;
 			}
-			const { unstored, error } = this.deliverEvents(sub, sub.buffer, undefined, true);
+			const result = this.deliverEvents(sub, sub.buffer, undefined, {
+				accepted: true,
+				holdCursor: burst,
+			});
 			if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+			const { unstored, error } = result;
 			sub.buffer = unstored;
-			if (error !== undefined) this.logFlushFailure(sub, error);
+			unavailable = result.unavailable === true;
+			if (error !== undefined && (unavailable || result.counted || unstored.length === 0)) {
+				this.logFlushFailure(sub, error);
+			}
 			// The last event stored may be an older one that was retried.
-			if (unstored.length === 0) {
+			if (unstored.length === 0 && !burst) {
 				this.storeCursor(sub, sub.newestCursor);
 				sub.newestCursor = null;
 			}
 		} catch (error) {
+			unavailable = true;
 			this.logFlushFailure(sub, error);
 		}
 		// Reopen as soon as there is room. Waiting for an empty buffer would let one event
@@ -2082,11 +2231,11 @@ export class PlatformMcpRegistry {
 			sub.overflowed = false;
 			this.scheduleReconnect(sub);
 		}
-		if (sub.buffer.length > 0) {
+		if (unavailable && sub.buffer.length > 0) {
 			const failed = sub.failedFlushes ?? 0;
 			sub.failedFlushes = failed + 1;
-			const delay = Math.min(FLUSH_DELAY_MS * 2 ** Math.min(failed, 10), FLUSH_RETRY_CAP_MS);
-			sub.flushTimer = setTimeout(() => this.flushBuffer(sub), delay);
+			if (sub.flushTimer) clearTimeout(sub.flushTimer);
+			sub.flushTimer = setTimeout(() => this.flushBuffer(sub), retryDelay(failed));
 			return;
 		}
 		sub.failedFlushes = 0;
@@ -2109,6 +2258,10 @@ export class PlatformMcpRegistry {
 		if (subscription.flushTimer) {
 			clearTimeout(subscription.flushTimer);
 			subscription.flushTimer = null;
+		}
+		if (subscription.retryTimer) {
+			clearTimeout(subscription.retryTimer);
+			subscription.retryTimer = null;
 		}
 		// The stored cursor is still behind these, so the next leader replays them.
 		subscription.buffer = [];
@@ -2245,7 +2398,8 @@ export class PlatformMcpRegistry {
 	/**
 	 * Schedules the next `events/poll` for a subscription (poll mode). A
 	 * `hasMore` result drains immediately; otherwise the next poll waits
-	 * `nextPollMs`, floored at `CLIENT_POLL_FLOOR_MS`. Failures back off
+	 * `nextPollMs`, floored at `CLIENT_POLL_FLOOR_MS`. While a refused event waits,
+	 * the next poll comes no later than its retry (#1009). Failures back off
 	 * exponentially up to `POLL_BACKOFF_CAP_MS`.
 	 */
 	private startPollTimer(subscription: ActiveSubscription, delayMs: number): void {
@@ -2270,22 +2424,40 @@ export class PlatformMcpRegistry {
 				);
 				if (this.activeSubscriptions.get(subscription.handleId) !== subscription) return;
 
+				let waiting = false;
 				if (result.truncated) {
 					this.deps.logger.warn(
 						`Poll for handle ${subscription.handleId} resumed past its cursor; events may have been skipped`,
 					);
 				}
 				if (result.events.length > 0) {
-					this.deliverBatch(subscription, result.events, result.cursor ?? null);
+					const { unstored, error, unavailable, counted, cursorFailed } = this.deliverEvents(
+						subscription,
+						result.events,
+						result.cursor ?? null,
+					);
+					// An event stored late or given up on leaves nothing to back off for.
+					if (unavailable || cursorFailed) throw error;
+					waiting = unstored.length > 0;
+					if (counted && waiting) {
+						this.deps.logger.error(
+							`Poll for handle ${subscription.handleId} left ${unstored.length} events waiting: ${error}`,
+						);
+					}
 				} else {
 					// AC5.3: empty response = no deliverBatch, no task wake; the
 					// response cursor still advances the persisted position.
 					this.persistCursorIfChanged(subscription, result.cursor);
 				}
 
-				const nextDelay = result.hasMore
-					? 0
-					: Math.max(result.nextPollMs ?? SERVER_NEXT_POLL_MS, CLIENT_POLL_FLOOR_MS);
+				const interval = Math.max(result.nextPollMs ?? SERVER_NEXT_POLL_MS, CLIENT_POLL_FLOOR_MS);
+				let nextDelay = result.hasMore ? 0 : interval;
+				if (waiting) {
+					// The cursor is held, so the next page is this one again: `hasMore` must not
+					// fetch it at once, and a long server interval must not delay the retry.
+					const untilRetry = Math.ceil((subscription.retryAt ?? 0) - performance.now());
+					nextDelay = Math.min(interval, Math.max(untilRetry, CLIENT_POLL_FLOOR_MS));
+				}
 				this.startPollTimer(subscription, nextDelay);
 			} catch (err) {
 				this.deps.logger.error(`Poll failed for handle ${subscription.handleId}: ${err}`);

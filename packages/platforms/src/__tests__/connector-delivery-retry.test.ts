@@ -14,7 +14,15 @@ const siteId = "site-leader";
 
 interface Internals {
 	deliverBatch(sub: unknown, events: McpEvent[], cursor?: string | null): void;
-	activeSubscriptions: Map<string, { buffer: McpEvent[]; flushTimer: unknown; stream: unknown }>;
+	activeSubscriptions: Map<
+		string,
+		{
+			buffer: McpEvent[];
+			flushTimer: unknown;
+			stream: unknown;
+			deduplicationSet: Set<string>;
+		}
+	>;
 }
 
 function event(id: number, withCursor = true): McpEvent {
@@ -35,11 +43,19 @@ for (const relayed of [false, true]) {
 		let handleId: string;
 		let wakes: number;
 		let errors: string[];
+		let emitted: string[];
 		let notify: (method: string, params: unknown) => void;
 		/** Ids of the events the polled server holds. */
 		let polls: number[];
 		let requestedCursors: unknown[];
 		let streams: number;
+		/** Events per poll response; the rest is announced with `hasMore`. */
+		let pageSize: number;
+		/** Poll interval the server asks for; unset leaves it to the client. */
+		let nextPollMs: number | undefined;
+		/** Fake seconds from the subscription to each poll. */
+		let pollTimes: number[];
+		let startedAt: number;
 
 		beforeEach(() => {
 			jest.useFakeTimers();
@@ -48,9 +64,14 @@ for (const relayed of [false, true]) {
 			db.run("INSERT INTO host_meta (key, value) VALUES ('site_id', ?)", [siteId]);
 			wakes = 0;
 			errors = [];
+			emitted = [];
 			polls = [];
 			requestedCursors = [];
 			streams = 0;
+			pageSize = 1_000;
+			nextPollMs = undefined;
+			pollTimes = [];
+			startedAt = Date.now();
 			registry = new PlatformMcpRegistry({
 				db,
 				siteId,
@@ -59,6 +80,7 @@ for (const relayed of [false, true]) {
 					on: () => {},
 					off: () => {},
 					emit: (name: string) => {
+						emitted.push(name);
 						if (name === "connector:event") wakes++;
 					},
 				} as unknown as TypedEventEmitter,
@@ -130,12 +152,16 @@ for (const relayed of [false, true]) {
 				) => {
 					requestedCursors.push(request.params.cursor);
 					if (request.method === "events/poll") {
+						pollTimes.push(Math.round((Date.now() - startedAt) / 1_000));
 						// Replays everything after the requested cursor, as a server must.
 						const after = Number(request.params.cursor ?? 0);
-						const ids = polls.filter((id) => id > after);
+						const newer = polls.filter((id) => id > after);
+						const ids = newer.slice(0, pageSize);
 						return {
 							events: ids.map((id) => event(id, false)),
 							cursor: String(ids.at(-1) ?? after),
+							hasMore: newer.length > ids.length,
+							...(nextPollMs === undefined ? {} : { nextPollMs }),
 						};
 					}
 					const id = ++streams;
@@ -189,6 +215,23 @@ for (const relayed of [false, true]) {
 			);
 		}
 		const accept = () => db.run("DROP TRIGGER refuse");
+		/** Refuse every row that is not stored yet; a duplicate still commits. */
+		function refuseNew() {
+			if (relayed) return refuse();
+			db.run(
+				"CREATE TRIGGER refuse BEFORE INSERT ON durable_work WHEN NOT EXISTS (SELECT 1 FROM durable_work WHERE idempotency_key = NEW.idempotency_key) BEGIN SELECT RAISE(ABORT, 'refused'); END",
+			);
+		}
+		/** Make every transaction fail as a locked database does; returns the number of tries. */
+		function lock() {
+			let tries = 0;
+			db.transaction = (() => {
+				tries++;
+				throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+			}) as unknown as typeof db.transaction;
+			return () => tries;
+		}
+		const unlock = () => Reflect.deleteProperty(db, "transaction");
 
 		function stored(): string[] {
 			const sql = relayed
@@ -214,9 +257,9 @@ for (const relayed of [false, true]) {
 				_meta: { [SUBSCRIPTION_ID_META]: streams },
 			});
 		/** Fake time, in steps so that awaited requests settle between timers. */
-		async function advance(ms: number) {
-			for (let left = ms; left > 0; left -= 2_000) {
-				jest.advanceTimersByTime(Math.min(left, 2_000));
+		async function advance(ms: number, step = 2_000) {
+			for (let left = ms; left > 0; left -= step) {
+				jest.advanceTimersByTime(Math.min(left, step));
 				for (let i = 0; i < 20; i++) await Promise.resolve();
 			}
 		}
@@ -523,6 +566,347 @@ for (const relayed of [false, true]) {
 			expect(stored()).toEqual(["event-2"]);
 			expect(errors.join()).toContain("giving up on event e1");
 			expect(cursor()).toBe("2");
+		});
+
+		it("poll: gives up on a refused event that is alone in its page (#1009)", async () => {
+			pageSize = 1;
+			await subscribe("poll");
+			await advance(2_000);
+			refuse(1);
+			polls.push(1, 2);
+			await advance(900_000);
+			expect(errors.join()).toContain("giving up on event e1 ");
+			expect(stored()).toEqual(["event-2"]);
+			expect(cursor()).toBe("2");
+		});
+
+		it("poll: a full page with a waiting event is not requested in a tight loop (#1009)", async () => {
+			pageSize = 1;
+			await subscribe("poll");
+			await advance(2_000);
+			refuse(1);
+			polls.push(1, 2);
+			const before = requestedCursors.length;
+			await advance(60_000);
+			expect(requestedCursors.length - before).toBeLessThanOrEqual(31);
+		});
+
+		it("poll: a fault that refuses every new row costs no event, across a restart too (#1009)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse(1);
+			polls.push(1, 2);
+			await advance(4_000);
+			expect(stored()).toEqual(["event-2"]);
+			accept();
+			refuseNew();
+			await registry.setExternalEventLeadership("server", false);
+			await registry.setExternalEventLeadership("server", true);
+			polls.push(3);
+			await advance(3_600_000);
+			expect(errors.join()).not.toContain("giving up");
+			expect(stored()).toEqual(["event-2"]);
+			expect(cursor()).toBe("0");
+			accept();
+			await advance(60_000);
+			expect(stored()).toEqual(["event-2", "event-1", "event-3"]);
+			expect(cursor()).toBe("3");
+		});
+
+		it("poll: a new event does not wait for another event's retry (#1009)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse(1);
+			polls.push(1);
+			await advance(70_000);
+			polls.push(2);
+			await advance(4_000);
+			expect(stored()).toEqual(["event-2"]);
+			expect(cursor()).toBe("0");
+		});
+
+		for (const more of [false, true]) {
+			const name = `a server interval of an hour, ${more ? "with" : "without"} hasMore`;
+
+			it(`poll: a brief refusal costs seconds, not ${name} (#1009)`, async () => {
+				pageSize = more ? 1 : 1_000;
+				nextPollMs = 3_600_000;
+				polls.push(1, 2);
+				await subscribe("poll");
+				refuse(1);
+				await advance(2_000, 100);
+				accept();
+				await advance(120_000, 100);
+				// Then nothing waits, and the server's interval holds again.
+				expect(pollTimes).toEqual(more ? [1, 3, 3] : [1, 3]);
+				expect(stored()).toEqual(more ? ["event-1", "event-2"] : ["event-2", "event-1"]);
+				expect(cursor()).toBe("2");
+			});
+
+			it(`poll: a permanent refusal is retried on its own delay despite ${name} (#1009)`, async () => {
+				pageSize = more ? 1 : 1_000;
+				nextPollMs = 3_600_000;
+				polls.push(1, 2);
+				await subscribe("poll");
+				refuse(1);
+				await advance(1_800_000, 100);
+				const retries = [1, 3, 7, 15, 31, 61, 91, 121, 151, 181];
+				expect(pollTimes).toEqual(more ? [...retries, 181] : retries);
+				expect(errors.join()).toContain("giving up on event e1 ");
+				expect(stored()).toEqual(["event-2"]);
+				expect(cursor()).toBe("2");
+			});
+		}
+
+		it("poll: the server's interval stands while nothing waits (#1009)", async () => {
+			nextPollMs = 600_000;
+			polls.push(1);
+			await subscribe("poll");
+			await advance(1_300_000, 500);
+			expect(pollTimes).toEqual([1, 601, 1_201]);
+		});
+
+		it("poll: a waiting event does not make a locked database be tried more often (#1009)", async () => {
+			nextPollMs = 3_600_000;
+			polls.push(1, 2);
+			await subscribe("poll");
+			refuse(1);
+			await advance(2_000, 100);
+			const tries = lock();
+			await advance(600_000, 100);
+			expect(tries()).toBeGreaterThan(3);
+			expect(tries()).toBeLessThanOrEqual(15);
+			unlock();
+			accept();
+			await advance(60_000, 100);
+			expect(stored()).toEqual(["event-2", "event-1"]);
+		});
+
+		it("push: gives up on a refused event with no other traffic, and the check leaves nothing (#1009)", async () => {
+			const sub = await subscribe("push");
+			await advance(2_000);
+			refuse(1);
+			const count = (table: string) => db.query(`SELECT COUNT(*) AS n FROM ${table}`).get();
+			const tables = ["durable_work", "messages", "files"];
+			const before = tables.map(count);
+			push(1);
+			await advance(900_000);
+			expect(errors.filter((e) => e.includes("giving up on event e1 "))).toHaveLength(1);
+			expect(sub.buffer).toEqual([]);
+			expect(cursor()).toBe("1");
+			expect(tables.map(count)).toEqual(before);
+			expect(
+				db.query("SELECT 1 FROM change_log WHERE table_name IN ('files', 'messages')").all(),
+			).toEqual([]);
+			expect(emitted.filter((name) => name !== "connector:handle_synced")).toEqual([]);
+		});
+
+		describe("trial write with an image (#1009)", () => {
+			const pushImage = () =>
+				notify("notifications/events/event", {
+					...event(1),
+					data: {
+						text: "event-1",
+						image: {
+							type: "image",
+							source: { type: "base64", media_type: "image/png", data: "AA==" },
+						},
+					},
+					_meta: { [SUBSCRIPTION_ID_META]: streams },
+				});
+
+			it("leaves no row, file, emitted event or seen mark", async () => {
+				const sub = await subscribe("push");
+				await advance(2_000);
+				refuse(1);
+				const tables = ["durable_work", "messages", "files"];
+				const counts = () =>
+					tables.map((table) => db.query(`SELECT COUNT(*) AS n FROM ${table}`).get());
+				const before = counts();
+				pushImage();
+				await advance(900_000);
+				expect(errors.filter((e) => e.includes("giving up on event e1 "))).toHaveLength(1);
+				expect(counts()).toEqual(before);
+				expect(
+					db.query("SELECT 1 FROM change_log WHERE table_name IN ('files', 'messages')").all(),
+				).toEqual([]);
+				expect(emitted.filter((name) => name !== "connector:handle_synced")).toEqual([]);
+				expect([...sub.deduplicationSet]).toEqual(["e1"]);
+			});
+
+			it("writes a file, so a fault in `files` costs no event", async () => {
+				await subscribe("push");
+				db.run(
+					"CREATE TRIGGER refuse BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'refused'); END",
+				);
+				pushImage();
+				await advance(900_000);
+				expect(errors.join()).not.toContain("giving up");
+				accept();
+				await advance(30_000);
+				expect(stored()).toEqual(["event-1"]);
+				expect(db.query("SELECT COUNT(*) AS n FROM files").get()).toEqual({ n: 1 });
+			});
+		});
+
+		/** Runs `then` right after the first trial write was rolled back. */
+		function afterTrial(then: () => void) {
+			const target = registry as unknown as { canStoreEvents: (...args: unknown[]) => boolean };
+			const original = target.canStoreEvents.bind(registry);
+			target.canStoreEvents = (...args) => {
+				const writable = original(...args);
+				target.canStoreEvents = original;
+				then();
+				return writable;
+			};
+		}
+
+		for (const mode of ["push", "poll"] as const) {
+			it(`${mode}: a fault that ends just before the trial write costs no event (#1009)`, async () => {
+				await subscribe(mode);
+				await advance(2_000);
+				refuse(1);
+				afterTrial(accept);
+				if (mode === "push") push(1, 2);
+				else polls.push(1, 2);
+				await advance(900_000);
+				expect(errors.join()).not.toContain("giving up");
+				expect(stored()).toEqual(["event-2", "event-1"]);
+				expect(cursor()).toBe("2");
+				expect(wakes).toBe(relayed ? 0 : 2);
+			});
+
+			it(`${mode}: a database that locks after the trial write costs no event (#1009)`, async () => {
+				await subscribe(mode);
+				await advance(2_000);
+				refuse();
+				// Only the trial event can be written.
+				let tries = () => 0;
+				if (mode === "push") push(1, 2);
+				else polls.push(1, 2);
+				await advance(2_000);
+				accept();
+				refuse("_");
+				afterTrial(() => {
+					tries = lock();
+				});
+				await advance(240_000);
+				expect(errors.join()).not.toContain("giving up");
+				expect(tries()).toBeGreaterThan(1);
+				expect(tries()).toBeLessThanOrEqual(8);
+				unlock();
+				accept();
+				await advance(60_000);
+				expect(stored()).toEqual(["event-1", "event-2"]);
+				expect(cursor()).toBe("2");
+			});
+		}
+
+		it("push: a retry that falls due during a burst leaves the cursor to the timed flush (#1009)", async () => {
+			await subscribe("push");
+			refuse(1);
+			push(1);
+			await advance(3_000, 1_000);
+			push(...Array.from({ length: 499 }, (_, i) => i + 2));
+			expect(stored()).toHaveLength(499);
+			accept();
+			await advance(1_000);
+			expect(cursor()).toBe("0");
+			pushAt(600, "3");
+			await advance(1_000);
+			expect(stored().slice(-2)).toEqual(["event-1", "event-600"]);
+			push(601);
+			await advance(2_000);
+			expect(cursor()).toBe("601");
+		});
+
+		it("push: a new event does not wait for another event's retry (#1009)", async () => {
+			const sub = await subscribe("push");
+			refuse(1);
+			push(1);
+			await advance(64_000);
+			push(2);
+			await advance(2_000);
+			expect(stored()).toEqual(["event-2"]);
+			expect(cursor()).toBe("0");
+			// Traffic does not use up the waiting event's attempts.
+			for (let id = 3; id < 15; id++) {
+				push(id);
+				await advance(2_000);
+			}
+			expect(stored()).toHaveLength(13);
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e1"]);
+			accept();
+			await advance(30_000);
+			expect(stored().at(-1)).toBe("event-1");
+			expect(cursor()).toBe("14");
+		});
+
+		it("push: healthy traffic beside a waiting event does not close the stream (#1009)", async () => {
+			const sub = await subscribe("push");
+			refuse(1);
+			push(1);
+			await advance(64_000);
+			push(...Array.from({ length: 1_200 }, (_, i) => i + 2));
+			expect(sub.stream).not.toBeNull();
+			await advance(2_000);
+			expect(stored()).toHaveLength(1_200);
+			expect(streams).toBe(1);
+			expect(cursor()).toBe("0");
+		});
+
+		it("push: events held by a fault that has ended go before a newer one (#1009)", async () => {
+			await subscribe("push");
+			refuse();
+			push(1, 2);
+			await advance(64_000);
+			accept();
+			push(3);
+			await advance(2_000);
+			expect(stored()).toEqual(["event-1", "event-2", "event-3"]);
+			expect(cursor()).toBe("3");
+		});
+
+		it("push: new events do not make a locked database be tried more often (#1009)", async () => {
+			await subscribe("push");
+			refuse(1);
+			push(1);
+			await advance(2_000);
+			const tries = lock();
+			for (let id = 2; id < 62; id++) {
+				push(id);
+				await advance(2_000);
+			}
+			expect(tries()).toBeGreaterThan(3);
+			expect(tries()).toBeLessThanOrEqual(9);
+			unlock();
+			await advance(30_000);
+			expect(stored()).toEqual(Array.from({ length: 60 }, (_, i) => `event-${i + 2}`));
+		});
+
+		it("push: a short lock costs a new event 2 s, not a waiting event's delay (#1009)", async () => {
+			await subscribe("push");
+			refuse(1);
+			push(1);
+			await advance(64_000);
+			lock();
+			push(2);
+			await advance(2_000);
+			unlock();
+			await advance(2_000);
+			expect(stored()).toEqual(["event-2"]);
+		});
+
+		it("push: a burst over the buffer keeps events with equal or lower cursors (#1009)", async () => {
+			await subscribe("push");
+			push(...Array.from({ length: 500 }, (_, i) => i + 1));
+			pushAt(501, "3");
+			pushAt(502, "500");
+			expect(cursor()).toBe("0");
+			await advance(2_000);
+			expect(stored()).toEqual(Array.from({ length: 502 }, (_, i) => `event-${i + 1}`));
+			expect(cursor()).toBe("500");
+			expect(streams).toBe(1);
 		});
 
 		if (relayed) {
