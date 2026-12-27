@@ -46,6 +46,7 @@ import {
 	collectGuestLayerGarbage,
 	diskChanged,
 	heldOnly,
+	heldPaths,
 	loadManifest,
 	narrowIntent,
 	noteMergedPublish,
@@ -172,8 +173,8 @@ export class GuestLayerSync {
 	private lock: Promise<void> = Promise.resolve();
 	/** Per distro: no apply or undo before `until` (on {@link monotonicNow}) after a failure; `delay` doubles. */
 	private readonly retry = new Map<string, { until: number; delay: number }>();
-	/** Per distro: the held paths {@link warnHeld} last named. */
-	private readonly toldHeld = new Map<string, string>();
+	/** Per distro: what {@link warnHeld} last named. */
+	private readonly toldHeld = new Map<string, { paths: string; emptied: Set<string> }>();
 
 	constructor(private readonly options: GuestLayerSyncOptions) {}
 
@@ -272,12 +273,25 @@ export class GuestLayerSync {
 
 	/**
 	 * Name what earlier applies left behind once nothing is left to complete:
-	 * after a restart, and when it changed. Later commands stay quiet (#951).
+	 * after a restart, and when its paths or the directories that show no image
+	 * file changed. Later commands stay quiet (#951, #961). Only a finished apply
+	 * (`applied`) knows such directories above a held path, and only it changes any.
 	 */
-	private warnHeld(distro: string, paths: readonly string[], text: () => string): void {
-		const key = paths.join("\n");
-		if (this.toldHeld.get(distro) === key) return;
-		this.toldHeld.set(distro, key);
+	private warnHeld(
+		distro: string,
+		held: UndoLeftovers,
+		applied: boolean,
+		text: () => string,
+	): void {
+		const paths = held.paths.join("\n");
+		const told = this.toldHeld.get(distro);
+		if (
+			told?.paths === paths &&
+			held.emptied.every((d) => told.emptied.has(d)) &&
+			(!applied || held.emptied.length === told.emptied.size)
+		)
+			return;
+		this.toldHeld.set(distro, { paths, emptied: new Set(held.emptied) });
 		this.warn(text());
 	}
 
@@ -424,22 +438,39 @@ export class GuestLayerSync {
 	private pendingWarning(distro: string, retryInMs: number | null, undo = false): void {
 		const intent = this.state(distro).applying;
 		if (!intent) return;
-		const held = undo ? null : heldOnly(this.options.store, intent);
-		if (held) {
+		const only = undo ? null : heldOnly(this.options.store, intent);
+		const clear = guestLayerClearIntentFile(this.options.store.root, distro);
+		if (only) {
 			this.warnHeld(
 				distro,
-				intent.paths,
+				only,
+				false,
 				() =>
-					`bms_bash: ${intent.paths.length} path(s) still hold what an interrupted apply of the ${volumeName(distro)} left there, and that is not shared from this host. Nothing is left to apply, and changes made there are kept. To share what those paths hold, deletions included, create the file ${guestLayerClearIntentFile(this.options.store.root, distro)}: ${describePaths(intent.paths)}${this.emptiedText(held.emptied)}`,
+					`bms_bash: ${only.paths.length} path(s) still hold what an interrupted apply of the ${volumeName(distro)} left there, and that is not shared from this host. Nothing is left to apply, and changes made there are kept, except at or beneath a path a newer layer lists, where its copy can win. To share what those paths hold, deletions included, create the file ${clear}: ${describePaths(only.paths)}${this.emptiedText(only.emptied)}`,
 			);
 			return;
 		}
 		const when = retryInMs === null ? "" : ` The next try is in ${Math.ceil(retryInMs / 1000)} s.`;
-		const clear = guestLayerClearIntentFile(this.options.store.root, distro);
+		const held = heldPaths(this.options.store, intent);
+		const pending = intent.paths.length - held.paths.length;
+		const count = pending > 0 ? ` for ${pending} path(s)` : "";
+		// Such a path is told apart by its own record, but a pending one beneath it is not,
+		// and one the row lists can still take its copy.
+		const but = undo
+			? ", except at a pending path beneath them, which can become again what it was before that apply"
+			: `, except ${pending > 0 ? "at a pending path beneath them, and " : ""}at or beneath a path the incoming layer lists, where its copy can win`;
+		const kept =
+			held.paths.length > 0
+				? ` ${pending > 0 ? "Another " : ""}${held.paths.length} path(s) still hold what an earlier apply left there, and that is not shared from this host; changes made there are kept${but}: ${describePaths(held.paths)}.`
+				: "";
+		const shares =
+			held.paths.length > 0
+				? ` That also shares what the paths an earlier apply left hold, deletions included${this.emptiedText(held.emptied) || "."}`
+				: "";
 		this.warn(
 			undo
-				? `bms_bash: undoing an interrupted apply of the replicated ${volumeName(distro)}, since removed from the cluster, is pending for ${intent.paths.length} path(s); until it completes, this host publishes nothing.${when} To keep those paths as local files instead, create the file ${clear}.`
-				: `bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending for ${intent.paths.length} path(s); until it completes, local edits or deletions of those paths give way to the incoming layer.${when} To drop it, create the file ${clear}.`,
+				? `bms_bash: undoing an interrupted apply of the replicated ${volumeName(distro)}, since removed from the cluster, is pending${count}; until it completes, this host publishes nothing.${when}${kept} To keep those paths as local files instead, create the file ${clear}.${shares}`
+				: `bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending${count}; until it completes, local edits or deletions of ${kept ? "the pending" : "those"} paths can give way to the incoming layer.${when}${kept} To drop it, create the file ${clear}.${shares}`,
 		);
 	}
 
@@ -769,7 +800,8 @@ export class GuestLayerSync {
 			if (earlierIntent && left.length > 0)
 				this.warnHeld(
 					vm.distro,
-					left,
+					rest,
+					true,
 					() => `bms_bash: ${this.leftText(vm.distro, rest, earlierIntent, true)}`,
 				);
 			else this.toldHeld.delete(vm.distro);

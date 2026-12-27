@@ -160,7 +160,8 @@ export interface ApplyIntent {
 	 * Stored manifest of what the guest held at the paths a later apply that ran
 	 * to its end, or an undo, could not take back (#951). No apply writes there any
 	 * more, so whatever its times, a difference from it is a local edit. Only a
-	 * directory the layer lists but that hides its image files is opaque in it.
+	 * directory the layer lists but that hides its image files is opaque in it. A
+	 * directory made over a deletion in it hides them too, and is held on (#961).
 	 */
 	left?: string;
 }
@@ -241,20 +242,48 @@ function leftEntries(store: GuestLayerStore, intent: ApplyIntent | null): Map<st
 }
 
 /**
- * The directories of `intent` that show no image file, when all it covers was
- * left by applies or undos that ran to their end; null when one is still open.
+ * The paths of `intent` left by applies or undos that ran to their end, and the
+ * directories among them that show no image file. Nothing is written there any more.
  */
-export function heldOnly(
-	store: GuestLayerStore,
-	intent: ApplyIntent | null,
-): { emptied: string[] } | null {
-	if (!intent?.left || intent.pruned || intent.prunedLost) return null;
-	const left = leftEntries(store, intent);
-	if (!intent.paths.every((p) => left.has(p))) return null;
-	return { emptied: [...left.values()].filter(isOpaque).map((e) => e.path) };
+export function heldPaths(store: GuestLayerStore, intent: ApplyIntent | null): UndoLeftovers {
+	const left = [...leftEntries(store, intent).values()];
+	return { paths: left.map((e) => e.path), emptied: left.filter(isOpaque).map((e) => e.path) };
 }
 
-/** Held paths, emptied directories aside, that the guest changed since: local files again. */
+/** {@link heldPaths} when that is all `intent` covers; null when an apply is still open. */
+export function heldOnly(store: GuestLayerStore, intent: ApplyIntent | null): UndoLeftovers | null {
+	if (!intent?.left || intent.pruned || intent.prunedLost) return null;
+	const held = heldPaths(store, intent);
+	const paths = new Set(held.paths);
+	return intent.paths.every((p) => paths.has(p)) ? held : null;
+}
+
+/**
+ * Held paths where the image files stay hidden whatever this guest makes there:
+ * an emptied directory, and a deletion that is a directory by now (#961).
+ */
+function hiddenLeft(
+	left: ReadonlyMap<string, LayerEntry>,
+	now: ReadonlyMap<string, LayerEntry>,
+): Set<string> {
+	const hidden = [...left.values()].filter(
+		(e) => isOpaque(e) || (e.type === "whiteout" && now.get(e.path)?.type === "dir"),
+	);
+	return new Set(hidden.map((e) => e.path));
+}
+
+/**
+ * Held paths where the guest shows no directory. No apply has written there since
+ * they were held, so this guest left it so, and what was beneath went with it.
+ */
+function goneLeft(
+	left: ReadonlyMap<string, LayerEntry>,
+	now: ReadonlyMap<string, LayerEntry>,
+): Set<string> {
+	return new Set([...left.keys()].filter((p) => now.get(p)?.type !== "dir"));
+}
+
+/** Held paths, those of {@link hiddenLeft} aside, that the guest changed since: local files again. */
 export function changedLeftovers(
 	store: GuestLayerStore,
 	intent: ApplyIntent | null,
@@ -263,8 +292,9 @@ export function changedLeftovers(
 	const left = leftEntries(store, intent);
 	if (left.size === 0) return new Set();
 	const now = new Map(captured.entries.map((e) => [e.path, e]));
+	const hidden = hiddenLeft(left, now);
 	const changed = [...left.values()].filter((e) => {
-		if (isOpaque(e)) return false;
+		if (hidden.has(e.path)) return false;
 		const found = now.get(e.path);
 		return e.type === "dir" ? found?.type !== "dir" : !sameEntry(found, e);
 	});
@@ -413,7 +443,12 @@ export function narrowIntent(
  * back: the earlier record of the parent stands, unless the parent is the edit.
  *
  * What an apply that ended left behind ({@link ApplyIntent.left}) stays known as
- * such unless this one removes or replaces it (`removals`, `writes`).
+ * such unless this one removes or replaces it (`removals`, `writes`). A write at
+ * or beneath a path where the guest holds no directory replaces it by one. Over a
+ * deletion that directory hides the image files, so it is recorded as pruned (#961).
+ * A directory this guest made over a deletion that stays in `left` is not recorded
+ * in `before`: once deleted, it is that deletion again, with nothing to put back.
+ * Nor is anything beneath a held path where the guest shows no directory now.
  */
 export function recordIntent(
 	store: GuestLayerStore,
@@ -426,13 +461,23 @@ export function recordIntent(
 ): Pick<ApplyIntent, "before" | "wrote" | "pruned" | "prunedLost" | "left"> {
 	const record = earlier && intentRecord(store, earlier);
 	const earlierPruned = new Set(earlier?.pruned ?? []);
-	const allPruned = new Set([...earlierPruned, ...pruned]);
 	const wasLost = !!earlier?.prunedLost;
 	const left = leftEntries(store, earlier);
 	const changed = changedLeftovers(store, earlier, captured);
+	const holds = new Map(captured.entries.map((e) => [e.path, e]));
+	const hidden = hiddenLeft(left, holds);
+	const madeDirs = writes
+		.flatMap((e) => (e.type === "dir" ? [e.path, ...ancestorsOf(e.path)] : ancestorsOf(e.path)))
+		.filter((p) => left.has(p) && holds.get(p)?.type !== "dir");
 	const touched = new Set([
 		...removals,
 		...writes.filter((e) => e.type !== "dir").map((e) => e.path),
+		...madeDirs,
+	]);
+	const allPruned = new Set([
+		...earlierPruned,
+		...pruned,
+		...madeDirs.filter((p) => left.get(p)?.type === "whiteout"),
 	]);
 	const stillLeft = [...left.values()].filter(
 		(e) => paths.has(e.path) && !touched.has(e.path) && !changed.has(e.path),
@@ -453,11 +498,14 @@ export function recordIntent(
 	const now = captured.entries.filter((e) => paths.has(e.path));
 	const before = new Map((record?.before.entries ?? []).map((e) => [e.path, e]));
 	const isEdit = (e: LayerEntry) =>
-		changed.has(e.path) ||
-		isOpaque(left.get(e.path)) ||
-		(!!earlier && editedAfter(e, earlier, record));
-	const present = new Set(captured.entries.map((e) => e.path));
-	for (const path of left.keys()) if (!present.has(path) || !paths.has(path)) before.delete(path);
+		changed.has(e.path) || hidden.has(e.path) || (!!earlier && editedAfter(e, earlier, record));
+	for (const path of left.keys()) if (!holds.has(path) || !paths.has(path)) before.delete(path);
+	const madeOver = new Set(
+		stillLeft.filter((e) => e.type === "whiteout" && hidden.has(e.path)).map((e) => e.path),
+	);
+	for (const path of madeOver) before.delete(path);
+	const gone = goneLeft(left, holds);
+	for (const path of [...before.keys()]) if (isBeneath(path, gone)) before.delete(path);
 	const replaced = new Set<string>();
 	for (const e of now) if (e.type !== "dir" && known.has(e.path) && isEdit(e)) replaced.add(e.path);
 	if (replaced.size > 0)
@@ -467,7 +515,7 @@ export function recordIntent(
 	const doubtful = (path: string) =>
 		wasLost || earlierPruned.has(path) || isBeneath(path, earlierPruned);
 	for (const e of now) {
-		if (!fits(e.path)) continue;
+		if (madeOver.has(e.path) || !fits(e.path)) continue;
 		if (known.has(e.path)) {
 			if (isEdit(e)) before.set(e.path, isOpaque(before.get(e.path)) ? e : notOpaque(e));
 		} else if (!doubtful(e.path)) before.set(e.path, e);
@@ -510,9 +558,12 @@ export function recordIntent(
  * deletion made before the end cannot be told apart there and yields to it.
  *
  * What an apply that ended left behind (`left`) is no longer being written. An
- * emptied directory there, and any made beneath it since, is this guest's own but
+ * emptied directory there, one that took the place of a deletion (#961), and any
+ * made beneath either since, is this guest's own but
  * for its opaque flag, whatever the times: the merge sees it replaced, deleted or
  * with another mode as that edit. Anything else there is an edit once it differs.
+ * Where a held path shows no directory, nothing the row does not list is put
+ * back beneath it: it was deleted with the directory, whatever is held there.
  *
  * A path no row lists must not lose this guest's own file (#925). A file that
  * is what the guest held before stays; one that is what an apply wrote, or the
@@ -555,7 +606,8 @@ export function resolveApplyIntent(
 	const prunedLost = !!intent.prunedLost;
 	const paths = new Set(intent.paths);
 	const left = leftEntries(store, intent);
-	const leftDirs = new Set([...left.values()].filter(isOpaque).map((e) => e.path));
+	const leftDirs = hiddenLeft(left, l);
+	const gone = goneLeft(left, l);
 	const changed = changedLeftovers(store, intent, local);
 	const edits = new Set<string>();
 	const unsure = new Set<string>();
@@ -589,6 +641,10 @@ export function resolveApplyIntent(
 			if (!found) continue;
 			edits.add(path);
 			if (isOpaque(found) && !isOpaque(shared) && !inOpaque(path)) l.set(path, notOpaque(found));
+			continue;
+		}
+		if (!shared && isBeneath(path, gone)) {
+			l.delete(path);
 			continue;
 		}
 		const edited = changed.has(path) || editedAfter(found, intent, record);

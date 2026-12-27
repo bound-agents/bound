@@ -403,12 +403,22 @@ guest can't be read once the apply has failed (for example because it was stoppe
 no end: every path in the incoming layer takes the incoming copy, including edits made after the
 interruption, until a later apply completes.
 
-Once a later apply completes, nothing on those paths gives way any more. If a directory it lists
+Once a later apply completes, nothing on those paths gives way to it any more. If a directory it lists
 still hides this host's distro image files, Bound keeps that fact from other hosts, and shares
 everything else you do there: replacing the directory with a file or link, deleting it, changing its
 mode, or adding files. A directory you make beneath it shares its files too, but not that it hides
 the image files of that name; the next command that applies a layer lists it. Bound names these
-directories when the apply completes, and again on the first command after a restart.
+directories when the apply completes, on the first command after a restart, and when the list changes.
+The same goes for a directory made where Bound holds back a deletion, including one you make
+yourself. Such a directory is listed as showing no distro image file only when a layer next applies.
+
+If another apply is then cut short, its message lists these held paths apart from the pending ones.
+In both cases your changes to held paths are kept, with two exceptions. At or beneath a path a newer
+layer lists, its copy can win. For example, if you delete a directory of your own that this host has already
+shared, and a newer layer lists it, the directory and its files can come back. Delete it again once
+the layer has applied. A pending path beneath a held directory follows the rules for pending paths, so
+undoing the apply can put back what was there before. If you delete the held directory itself, nothing
+is put back beneath it.
 
 If the layer is removed from the cluster while an apply is pending, the next command undoes the
 apply. Files it wrote, whole or in part, are replaced by what this guest had there before, or
@@ -461,7 +471,10 @@ to 30 minutes. While one is pending, each `bms_bash` command prints on stderr ho
 covers, when the next try runs, and the file that clears it. To give up on the incoming copy of
 those paths and treat them as this host's own files again, create an empty file named
 `clear-apply-<distro>` (for example `clear-apply-alpine`) in `<data_dir>/sandbox/guest-layer/`.
-The next command removes the file, drops the pending apply, and retries at once.
+The next command removes the file, drops the pending apply, and retries at once. If the message also
+lists held paths, the file shares what they hold too, including deletions. For a held directory that
+shows no distro image file, that removes the image files the layer does not list there on every other
+host.
 
 If this host's record of the layer can't be read, it publishes nothing and says so on stderr until
 the incoming layer has applied once; the incoming copy wins every path it names, and files it

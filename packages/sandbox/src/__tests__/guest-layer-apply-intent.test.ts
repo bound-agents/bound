@@ -1888,6 +1888,574 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 					if (!shared) throw new Error("nothing was shared");
 					expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
 				});
+			describe("a held deletion that becomes a directory (#961)", () => {
+				/** P's deletion is held: the apply that made it was cut, and a newer row without P completed. */
+				async function heldDeletion() {
+					const c = await putBack(false);
+					const bare = c.listed.filter((e) => e.path !== P && !e.path.startsWith(`${P}/`));
+					const sync = c.t.make();
+					c.box.current = c.rowOf(3, bare);
+					expect(await sync.beforeCommand(c.vm)).toContain("could not undo 1 path(s)");
+					expect(c.intent()?.paths).toEqual([P]);
+					let stops = 0;
+					const stop = async (conflicts: boolean | "any" = false) => {
+						// Another size each time: a capture reuses a file of the same size and second.
+						writeFileSync(c.at("etc/own"), `own ${"x".repeat(stops)}\n`);
+						writeFileSync(c.t.vm.dataDiskPath, "d".repeat(++stops + 1));
+						const warnings: string[] = [];
+						await c.t.make({ onWarning: (w) => warnings.push(w) }).onStop(c.vm);
+						if (conflicts === true) expect(warnings.join()).toContain("merge conflicts at");
+						else if (!conflicts) expect(warnings).toEqual([]);
+						const row = c.t.published.pop();
+						if (row) c.box.current = row;
+						return row && parseManifest(c.store.readText(row.manifest));
+					};
+					/** The next apply is cut once `ran`, or at its end; without `known` the guest is gone then. */
+					const cut = async (known: boolean, ran?: () => void) => {
+						let gone = false;
+						const run: GuestRunner = async (argv) => {
+							if (gone) throw new Error("the VM stopped");
+							if (!argv[2]?.includes("apply.tar")) return c.vm.run(argv);
+							if (ran) ran();
+							else await c.vm.run(argv);
+							gone = !known;
+							return { exitCode: 137, stdout: "", stderr: "cut" };
+						};
+						return (await sync.beforeCommand({ ...c.vm, run })) ?? "";
+					};
+					const neverOpaque = (shared: ReturnType<typeof parseManifest> | undefined) => {
+						if (!shared) throw new Error("nothing was shared");
+						const peer = parseManifest(serializeManifest({ ...shared, entries: bare }));
+						expect(planApply(peer, shared).opaqueDirs).toEqual([]);
+						expect(planApply(peer, shared).removals).toEqual([]);
+					};
+					/** A row that lists P; collection has dropped its file since. */
+					const listing = (generation: number, more: LayerEntry[] = []) => {
+						fileAt(c.store, `${P}/listed`);
+						return c.rowOf(generation, [...c.listed, ...more]);
+					};
+					return { ...c, sync, bare, stop, cut, neverOpaque, listing };
+				}
+
+				for (const then of ["the row is removed", "a newer row omits it"] as const)
+					for (const lists of ["it", "it and one beneath", "only a file in it"] as const)
+						for (const cutAt of ["its directories", "the end"] as const)
+							for (const known of [true, false])
+								for (const mine of [false, true]) {
+									const name = `a row lists ${lists}, cut after ${cutAt}, known end: ${known}, own file: ${mine}`;
+									it(`is named and never shared as emptied when ${then} (${name})`, async () => {
+										const c = await heldDeletion();
+										const made = lists === "it and one beneath" ? [P, S] : [P];
+										c.box.current = c.rowOf(4, [
+											...c.bare,
+											...(lists === "only a file in it" ? [] : made.map((d) => dirAt(d))),
+											fileAt(c.store, `${P}/listed`),
+										]);
+										const mkdirs = () => {
+											for (const d of made) mkdirSync(c.at(d));
+										};
+										await c.cut(known, cutAt === "the end" ? undefined : mkdirs);
+										const end = c.intent()?.endedAt ?? null;
+										expect(end !== null).toBe(known);
+										if (mine)
+											for (const d of made) {
+												writeFileSync(c.at(`${d}/mine`), "mine\n");
+												const when = (end ?? c.end) + 60;
+												for (const p of [`${d}/mine`, d]) utimesSync(c.at(p), when, when);
+											}
+										const newer = c.rowOf(5, [...c.bare, fileAt(c.store, "etc/other")]);
+										c.box.current = then === "the row is removed" ? null : newer;
+										if (c.box.current) c.neverOpaque(await c.stop());
+										const warning = await c.t.make().beforeCommand(c.vm);
+										expect(warning).toMatch(/could not undo[^\n]*: \/etc\/p(,|\.|\n|$)/);
+										expect(c.intent()?.paths).toContain(P);
+										if (mine) expect(warning).toMatch(/on every other host[^:]*: \/etc\/p(,|$)/m);
+										if (!c.box.current) {
+											expect(await c.stop()).toBeUndefined();
+											c.box.current = newer;
+											await c.t.make().beforeCommand(c.vm);
+										}
+										for (let i = 0; i < 2; i++) {
+											// Adding a file moves the directory's own time.
+											if (mine) utimesSync(c.at(P), c.end + 600, c.end + 600);
+											const shared = await c.stop();
+											c.neverOpaque(shared);
+											const below = shared?.entries
+												.map((e) => e.path)
+												.filter((p) => p.startsWith(P));
+											expect(below).not.toContain(`${P}/listed`);
+											if (mine) for (const d of made) expect(below).toContain(`${d}/mine`);
+											// At most the bare directory the cut apply made is left there.
+											else for (const p of below ?? []) expect(made).toContain(p);
+											await c.t.make().beforeCommand(c.vm);
+											expect(c.intent()?.paths).toContain(P);
+										}
+										if (mine)
+											for (const d of made) expect(existsSync(c.at(`${d}/mine`))).toBe(true);
+									});
+								}
+
+				for (const cutLater of [false, true])
+					it(`keeps a directory this guest makes there, but not its opaque flag (later apply cut: ${cutLater})`, async () => {
+						const c = await heldDeletion();
+						mkdirSync(c.at(P));
+						writeFileSync(c.at(`${P}/mine`), "mine\n");
+						if (cutLater) {
+							c.box.current = c.rowOf(4, [...c.bare, fileAt(c.store, "etc/other")]);
+							await c.cut(false);
+						}
+						for (let i = 0; i < 2; i++) {
+							const shared = await c.stop();
+							c.neverOpaque(shared);
+							const below = shared?.entries.map((e) => e.path).filter((p) => p.startsWith(P));
+							expect(below).toEqual([P, `${P}/mine`]);
+							const row = c.box.current as GuestLayerRow;
+							const { entries } = parseManifest(c.store.readText(row.manifest));
+							c.box.current = c.rowOf(row.generation + 1, [
+								...entries,
+								fileAt(c.store, `etc/x${i}`),
+							]);
+							await c.t.make().beforeCommand(c.vm);
+							expect(c.intent()?.paths).toEqual([P]);
+						}
+						expect(readFileSync(c.at(`${P}/mine`), "utf8")).toBe("mine\n");
+					});
+
+				/** The user makes P with nested files over the held deletion. */
+				const makeOwn = (c: Awaited<ReturnType<typeof heldDeletion>>) => {
+					mkdirSync(c.at(S), { recursive: true });
+					for (const d of [P, S]) writeFileSync(c.at(`${d}/mine`), "mine\n");
+				};
+				const mode = (path: string) => lstatSync(path).mode & 0o777;
+				const KEPT =
+					/changes made there are kept, except at a pending path beneath them, and at or beneath a path the incoming layer lists, where its copy can win: \/etc\/p\./;
+
+				for (const what of ["deleted", "chmodded"] as const)
+					for (const known of [true, false]) {
+						for (const published of [false, true])
+							for (const then of ["the row is removed", "a newer row omits it"] as const)
+								it(`keeps this guest's own directory there as ${what} after a cut apply when ${then} (known end: ${known}, shared before: ${published})`, async () => {
+									const c = await heldDeletion();
+									makeOwn(c);
+									if (published)
+										expect((await c.stop())?.entries.map((e) => e.path)).toContain(`${S}/mine`);
+									c.box.current = c.rowOf(6, [...c.bare, fileAt(c.store, "etc/other")]);
+									expect(await c.cut(known)).toMatch(KEPT);
+									expect(typeof c.intent()?.endedAt).toBe(known ? "number" : "object");
+									if (what === "deleted") rmSync(c.at(P), { recursive: true });
+									else chmodSync(c.at(P), 0o700);
+									const holds = () => {
+										expect(existsSync(c.at(P))).toBe(what !== "deleted");
+										if (what === "deleted") return;
+										expect(mode(c.at(P))).toBe(0o700);
+										expect(readFileSync(c.at(`${S}/mine`), "utf8")).toBe("mine\n");
+									};
+									const newer = c.rowOf(7, [...c.bare, fileAt(c.store, "etc/more")]);
+									if (then === "the row is removed") {
+										c.box.current = null;
+										expect(await c.stop()).toBeUndefined();
+										await c.t.make().beforeCommand(c.vm);
+										holds();
+									}
+									c.box.current = newer;
+									for (let i = 0; i < 2; i++) {
+										const shared = await c.stop();
+										c.neverOpaque(shared);
+										const below = shared?.entries.filter((e) => `${e.path}/`.startsWith(`${P}/`));
+										if (what === "deleted") expect(below).toEqual([]);
+										else {
+											expect(below?.map((e) => e.path)).toEqual([P, `${P}/mine`, S, `${S}/mine`]);
+											expect(below?.[0]).toMatchObject({ mode: 0o700 });
+										}
+										await c.t.make().beforeCommand(c.vm);
+										holds();
+										expect(c.intent()?.paths).toContain(P);
+									}
+								});
+
+						it(`says that its own shared directory, once ${what} there, can give way to a newer row listing it (known end: ${known})`, async () => {
+							const c = await heldDeletion();
+							makeOwn(c);
+							const was = mode(c.at(P));
+							const own = await c.stop();
+							if (!own) throw new Error("nothing was shared");
+							c.box.current = c.rowOf(6, [...own.entries, fileAt(c.store, "etc/other")]);
+							expect(await c.cut(known)).toMatch(KEPT);
+							if (what === "deleted") rmSync(c.at(P), { recursive: true });
+							else chmodSync(c.at(P), 0o700);
+							c.neverOpaque(await c.stop(true));
+							await c.t.make().beforeCommand(c.vm);
+							expect(mode(c.at(P))).toBe(was);
+							for (const d of [P, S])
+								expect(readFileSync(c.at(`${d}/mine`), "utf8")).toBe("mine\n");
+						});
+					}
+
+				const X = `${P}/x`;
+				/** The user's P with X over a held path; a row that changes or removes X is then cut. */
+				async function cutBeneath(
+					held: "deletion" | "emptied directory" | "row directory",
+					touch: "changed" | "removed" | "dropped",
+					type: "file" | "symlink",
+					known: boolean,
+				) {
+					const c = await heldDeletion();
+					if (held === "row directory") {
+						c.box.current = c.listing(4);
+						await c.sync.beforeCommand(c.vm);
+					} else mkdirSync(c.at(P));
+					const mine = () => {
+						if (type === "file") writeFileSync(c.at(X), "my own x\n");
+						else symlinkSync("mine", c.at(X));
+					};
+					mine();
+					const shared = await c.stop();
+					if (!shared) throw new Error("nothing was shared");
+					// Applying the shared layer lists P, so what is held there is the emptied directory.
+					if (held !== "deletion") await c.sync.beforeCommand(c.vm);
+					// Another type is removed before it is written, and the cut can fall in between.
+					const theirs: LayerEntry =
+						(type === "file") === (touch === "changed")
+							? fileAt(c.store, X, c.end + 1000)
+							: { path: X, type: "symlink", ...own, mtime: c.end + 1000, target: "theirs" };
+					const rest = shared.entries.filter((e) => e.path !== X);
+					/** A row that took in what this guest shared, so what it lacks is deleted. */
+					const dropping = (generation: number, entries: LayerEntry[]): GuestLayerRow => ({
+						...c.rowOf(generation, entries),
+						manifest: c.store.putBytes(serializeManifest({ ...shared, entries })),
+					});
+					const other = fileAt(c.store, "etc/other");
+					c.box.current =
+						touch === "dropped"
+							? dropping(10, [...rest, other])
+							: c.rowOf(10, [...rest, other, theirs]);
+					const warning = await c.cut(
+						known,
+						touch === "removed" ? () => rmSync(c.at(X)) : undefined,
+					);
+					const intent = c.intent();
+					// With a deletion held, the last shared layer is not the base yet, so dropping X is no deletion.
+					const touched = touch !== "dropped" || held !== "deletion";
+					expect(intent?.paths).toEqual(["etc/other", P, ...(touched ? [X] : [])]);
+					expect(intent?.endedAt !== null).toBe(known);
+					const left = parseManifest(c.store.readText(intent?.left ?? "")).entries;
+					expect(left.find((e) => e.path === P)?.type).toBe(
+						held === "deletion" ? "whiteout" : "dir",
+					);
+					const there = (p: string) => !!lstatSync(c.at(p), { throwIfNoEntry: false });
+					expect(there(X)).toBe(touch === "changed" || !touched);
+					const holdsMine = () =>
+						type === "file"
+							? lstatSync(c.at(X)).isFile() && readFileSync(c.at(X), "utf8") === "my own x\n"
+							: lstatSync(c.at(X)).isSymbolicLink() && readlinkSync(c.at(X)) === "mine";
+					return { ...c, warning, theirs, there, holdsMine, dropping, rest };
+				}
+				const UNDO_KEPT =
+					/changes made there are kept, except at a pending path beneath them, which can become again what it was before that apply: \/etc\/p\./;
+				const atP = (m: { entries: LayerEntry[] } | undefined) =>
+					m?.entries.map((e) => e.path).filter((p) => `${p}/`.startsWith(`${P}/`));
+
+				for (const held of ["deletion", "emptied directory"] as const)
+					for (const touch of ["changed", "removed"] as const)
+						for (const type of ["file", "symlink"] as const)
+							for (const known of [true, false]) {
+								const name = `held: ${held}, ${type} beneath ${touch}, known end: ${known}`;
+								// One pair of opposite cases stands for the rest where all take the same path.
+								const paired = (type === "file") === known && (touch === "changed") === known;
+								if (held === "emptied directory" && !paired) continue;
+								for (const then of ["the row is removed", "a newer row omits it"] as const)
+									for (const again of [(type === "file") !== known])
+										it(`puts nothing back beneath it once deleted when ${then} (${name}, cut again: ${again})`, async () => {
+											const c = await cutBeneath(held, touch, type, known);
+											expect(c.warning).toMatch(KEPT);
+											rmSync(c.at(P), { recursive: true });
+											const newer = c.rowOf(11, [...c.bare, fileAt(c.store, "etc/more")]);
+											const gone = then === "the row is removed";
+											c.box.current = gone ? null : newer;
+											if (again) {
+												const warning = await c.cut(known);
+												if (!gone) expect(warning).toMatch(KEPT);
+												// With X already gone the undo has nothing to write, so it is not cut.
+												else if (touch === "changed") expect(warning).toMatch(UNDO_KEPT);
+												expect(c.there(P)).toBe(false);
+											}
+											if (gone) {
+												expect(await c.stop()).toBeUndefined();
+												await c.t.make().beforeCommand(c.vm);
+												expect(c.there(P)).toBe(false);
+												expect(c.there("etc/other")).toBe(false);
+												c.box.current = newer;
+											}
+											for (let i = 0; i < 2; i++) {
+												// Deleting a held directory can conflict with the row's copy of its parent.
+												const shared = await c.stop(held === "deletion" ? false : "any");
+												if (!shared) throw new Error("nothing was shared");
+												// A held deletion is not shared; deleting a held directory is this guest's own.
+												if (held === "deletion") c.neverOpaque(shared);
+												const below = shared.entries.filter((e) =>
+													`${e.path}/`.startsWith(`${P}/`),
+												);
+												expect(below.filter((e) => e.type !== "whiteout" || e.path !== P)).toEqual(
+													[],
+												);
+												if (held === "deletion") expect(below).toEqual([]);
+												await c.t.make().beforeCommand(c.vm);
+												expect(c.there(P)).toBe(false);
+											}
+										});
+								if (!paired || held !== "deletion") continue;
+
+								it(`forgets what was beneath it once deleted, also when the next cut apply writes there (${name})`, async () => {
+									const c = await cutBeneath(held, touch, type, known);
+									rmSync(c.at(P), { recursive: true });
+									c.box.current = c.rowOf(11, [...c.bare, dirAt(P), c.theirs]);
+									await c.cut(known);
+									expect(c.intent()?.paths).toContain(X);
+									c.box.current = null;
+									await c.t.make().beforeCommand(c.vm);
+									expect(c.there(X)).toBe(false);
+									c.box.current = c.rowOf(12, [...c.bare, fileAt(c.store, "etc/more")]);
+									expect(atP(await c.stop())).not.toContain(X);
+								});
+
+								for (const lists of ["it", "the path beneath"] as const)
+									it(`gives way once deleted only to what a newer row lists: ${lists} (${name})`, async () => {
+										const c = await cutBeneath(held, touch, type, known);
+										rmSync(c.at(P), { recursive: true });
+										c.box.current = c.rowOf(11, [
+											...c.bare,
+											dirAt(P),
+											...(lists === "it" ? [] : [c.theirs]),
+										]);
+										await c.t.make().beforeCommand(c.vm);
+										if (lists === "it") expect(c.there(X)).toBe(false);
+										else expect(c.holdsMine()).toBe(false);
+										expect(c.there(P)).toBe(true);
+									});
+
+								for (const then of ["the row is removed", "a newer row omits it"] as const) {
+									it(`puts this guest's own path back beneath a directory it kept when ${then} (${name})`, async () => {
+										const c = await cutBeneath(held, touch, type, known);
+										const newer = c.rowOf(11, [...c.bare, fileAt(c.store, "etc/more")]);
+										c.box.current = then === "the row is removed" ? null : newer;
+										await c.t.make().beforeCommand(c.vm);
+										expect(c.holdsMine()).toBe(true);
+									});
+
+									it(`keeps a file that replaced it, and its later deletion, when ${then} (${name})`, async () => {
+										const c = await cutBeneath(held, touch, type, known);
+										rmSync(c.at(P), { recursive: true });
+										writeFileSync(c.at(P), "my file\n");
+										const newer = c.rowOf(11, [...c.bare, fileAt(c.store, "etc/more")]);
+										c.box.current = then === "the row is removed" ? null : newer;
+										await c.cut(known);
+										expect(readFileSync(c.at(P), "utf8")).toBe("my file\n");
+										rmSync(c.at(P));
+										await c.t.make().beforeCommand(c.vm);
+										expect(c.there(P)).toBe(false);
+									});
+								}
+							}
+
+				type Now = "deleted" | "own directory" | "file" | "row directory";
+				type Then = "the row is removed" | "a newer row omits it" | "a newer row lists it";
+				/** After a cut apply that touched `touch`, make the held path `now`, then let `then` run its course. */
+				async function cell(
+					now: Now,
+					touch: "the path itself" | "beneath" | "neither",
+					then: Then,
+					known: boolean,
+				) {
+					const c =
+						touch === "beneath"
+							? await cutBeneath(
+									now === "row directory" ? now : "deletion",
+									"changed",
+									"file",
+									known,
+								)
+							: await heldDeletion();
+					let warning = "warning" in c ? c.warning : "";
+					if (touch !== "beneath") {
+						const other = fileAt(c.store, "etc/other");
+						c.box.current =
+							touch === "neither" ? c.rowOf(10, [...c.bare, other]) : c.listing(10, [other]);
+						warning = await c.cut(known);
+					}
+					// A path the cut apply replaced is pending like the rest; any other stays told apart.
+					if (touch === "the path itself") {
+						expect(warning).toContain("local edits or deletions of those paths can give way");
+						expect(warning).not.toContain("an earlier apply left");
+					} else expect(warning).toMatch(KEPT);
+					const when = (c.intent()?.endedAt ?? c.end) + 60;
+					if (now !== "row directory") rmSync(c.at(P), { recursive: true, force: true });
+					if (now === "own directory") mkdirSync(c.at(P));
+					if (now === "own directory") writeFileSync(c.at(`${P}/mine`), "mine\n");
+					if (now === "file") writeFileSync(c.at(P), "my file\n");
+					if (now === "own directory" || now === "file") utimesSync(c.at(P), when, when);
+					const more = fileAt(c.store, "etc/more");
+					const newer =
+						then === "a newer row lists it"
+							? c.listing(11, [more])
+							: c.rowOf(11, [...c.bare, more]);
+					c.box.current = then === "the row is removed" ? null : newer;
+					const shows = () => {
+						const found = lstatSync(c.at(P), { throwIfNoEntry: false });
+						if (!found) return "nothing";
+						if (!found.isDirectory()) return readFileSync(c.at(P), "utf8").trim();
+						return ["mine", "listed", "x"].filter((n) => existsSync(c.at(`${P}/${n}`))).join("+");
+					};
+					const sync = c.t.make();
+					const said = (await sync.beforeCommand(c.vm)) ?? "";
+					// Only a directory can be named as showing no image file.
+					const emptied = /on every other host[^:]*: \/etc\/p(,|$)/m.test(said);
+					if (emptied) expect(lstatSync(c.at(P)).isDirectory()).toBe(true);
+					return { ...c, newer, shows, said, emptied, sync };
+				}
+				/** Every later stop shares what the guest holds, never as emptied of image files. */
+				async function settles(c: Awaited<ReturnType<typeof cell>>, expected: string) {
+					c.box.current ??= c.newer;
+					await c.t.make().beforeCommand(c.vm);
+					const peer = parseManifest(c.store.readText(c.newer.manifest));
+					for (let i = 0; i < 2; i++) {
+						expect(c.shows()).toBe(expected);
+						const shared = await c.stop("any");
+						if (!shared) throw new Error("nothing was shared");
+						expect(planApply(peer, shared).opaqueDirs).toEqual([]);
+						const found = shared.entries.find((e) => e.path === P);
+						if (expected === "my file") expect(found?.type).toBe("file");
+						else if (expected === "nothing") expect(found).toBeUndefined();
+						else expect(found).toMatchObject({ type: "dir" });
+						await c.t.make().beforeCommand(c.vm);
+					}
+				}
+
+				for (const known of [true, false]) {
+					for (const touch of ["the path itself", "beneath", "neither"] as const)
+						for (const then of [
+							"the row is removed",
+							"a newer row omits it",
+							"a newer row lists it",
+						] as const)
+							it(`a user file there after a cut that touched ${touch}, when ${then} (known end: ${known})`, async () => {
+								const c = await cell("file", touch, then, known);
+								const doubtful = touch === "the path itself" && !known;
+								if (doubtful && then === "a newer row lists it") return settles(c, "listed");
+								expect(c.shows()).toBe("my file");
+								if (doubtful) {
+									// It may be what the cut apply left, so it is kept, named and not shared.
+									expect(c.said).toMatch(/could not tell whether 1 path\(s\)[^\n]*: \/etc\/p$/m);
+									expect(c.said).not.toContain("changes made there are kept");
+									const row = c.box.current;
+									expect(await c.stop("any")).toBeUndefined();
+									c.box.current = row;
+									writeFileSync(join(c.store.root, "clear-apply-alpine"), "");
+								} else {
+									expect(c.said).not.toMatch(/could not (tell|undo)/);
+									expect(c.said.includes("conflicted at")).toBe(then === "a newer row lists it");
+								}
+								await settles(c, "my file");
+							});
+
+					for (const [now, shows] of [
+						["deleted", "listed"],
+						["own directory", "mine+listed"],
+						["row directory", "listed"],
+					] as const)
+						it(`gives way to a newer row listing it after a cut that touched the path itself (now: ${now}, known end: ${known})`, async () => {
+							const c = await cell(now, "the path itself", "a newer row lists it", known);
+							expect(c.said).toMatch(/They are not shared[^\n]*: \/etc\/p(\.|$)/m);
+							expect(c.emptied).toBe(true);
+							await settles(c, shows);
+						});
+
+					it(`a row directory with something beneath it follows a newer row listing it (known end: ${known})`, async () => {
+						const c = await cell("row directory", "beneath", "a newer row lists it", known);
+						// This guest took in the shared layer with x, so a newer one without it deletes it.
+						expect(c.said).toMatch(/They are not shared[^\n]*: \/etc\/p(\.|$)/m);
+						expect(c.emptied).toBe(true);
+						await settles(c, "listed");
+					});
+
+					for (const held of ["deletion", "row directory"] as const)
+						for (const deleted of [false, true])
+							for (const then of [
+								"the row is removed",
+								"a newer row omits it",
+								"a newer row lists it",
+							] as const)
+								it(`a row that drops the path beneath it is cut, then ${then} (held: ${held}, deleted: ${deleted}, known end: ${known})`, async () => {
+									const c = await cutBeneath(held, "dropped", "file", known);
+									expect(c.warning).toMatch(KEPT);
+									if (deleted) rmSync(c.at(P), { recursive: true });
+									const more = fileAt(c.store, "etc/more");
+									c.box.current =
+										then === "the row is removed"
+											? null
+											: then === "a newer row omits it"
+												? c.rowOf(11, [...c.bare, more])
+												: c.dropping(11, [...c.rest, more]);
+									const said = (await c.t.make().beforeCommand(c.vm)) ?? "";
+									expect(said).not.toMatch(/could not tell whether \d+ path\(s\) hold/);
+									// Without a common layer the merge keeps x and says so, but only where x is.
+									const merged = /deleted on one host or added on another[^\n]*\/etc\/p\/x/.test(
+										said,
+									);
+									if (merged) expect(c.there(X)).toBe(true);
+									// Once the shared layer with P and x is the base, a newer one without them deletes them.
+									const kept = !deleted && (held === "deletion" || then === "the row is removed");
+									expect(c.there(X)).toBe(kept);
+									if (kept) expect(c.holdsMine()).toBe(true);
+									if (kept) expect(c.there(P)).toBe(true);
+									else if (then !== "a newer row lists it") expect(c.there(P)).toBe(false);
+									if (/on every other host[^:]*: \/etc\/p(,|$)/m.test(said))
+										expect(c.there(P)).toBe(true);
+									if (!c.box.current) c.box.current = c.rowOf(11, [...c.bare, more]);
+									await c.t.make().beforeCommand(c.vm);
+									const shared = await c.stop("any");
+									if (!shared) throw new Error("nothing was shared");
+									const peer = parseManifest(serializeManifest({ ...shared, entries: c.bare }));
+									expect(planApply(peer, shared).opaqueDirs).toEqual([]);
+									expect((atP(shared) ?? []).includes(X)).toBe(c.there(X));
+								});
+				}
+
+				it("names it again once it is an emptied directory, but not on every command", async () => {
+					const c = await heldDeletion();
+					expect(await c.sync.beforeCommand(c.vm)).toBeNull();
+					c.box.current = c.listing(4);
+					expect(await c.sync.beforeCommand(c.vm)).toMatch(
+						/They are not shared[^\n]*on every other host[^:]*: \/etc\/p$/m,
+					);
+					expect(c.intent()?.paths).toEqual([P]);
+					expect(await c.sync.beforeCommand(c.vm)).toBeNull();
+					// A restart names it again, without promising more than a newer layer allows.
+					expect(await c.t.make().beforeCommand(c.vm)).toMatch(
+						/Nothing is left to apply, and changes made there are kept, except at or beneath a path a newer layer lists, where its copy can win\./,
+					);
+				});
+
+				for (const undo of [false, true])
+					it(`tells held paths from pending ones while a later apply is cut (row removed: ${undo})`, async () => {
+						const c = await heldDeletion();
+						c.box.current = c.listing(4);
+						await c.sync.beforeCommand(c.vm);
+						c.box.current = c.listing(5, [fileAt(c.store, "etc/other")]);
+						let warning = await c.cut(true);
+						if (undo) {
+							c.box.current = null;
+							warning = await c.cut(true);
+						}
+						expect(c.intent()?.paths).toEqual(["etc/other", P]);
+						expect(warning).toContain("is pending for 1 path(s)");
+						expect(warning).toMatch(
+							/Another 1 path\(s\)[^\n]*changes made there are kept[^\n]*: \/etc\/p\./,
+						);
+						expect(warning).toMatch(
+							/clear-apply-alpine\. [^\n]*deletions included[^\n]*on every other host: \/etc\/p$/m,
+						);
+					});
+			});
 		});
 
 		for (const cutAt of ["during", "after"])
