@@ -3,6 +3,7 @@ import type { Logger } from "@bound/shared";
 import { context } from "@opentelemetry/api";
 import { streamText } from "ai";
 import { PERMISSIVE_ENVELOPE, toModelMessages, toToolSet } from "../../bridge";
+import { withUsageLimitResets } from "../../bridge/usage-limit-frames";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../../catalog/discovery";
 import type { DriverFallbackSupport } from "../../fallback-policy";
 import type {
@@ -129,7 +130,7 @@ export class ChatGptOAuthDriver implements LLMBackend, SupportsModelDiscovery {
 			// The native provider adds the terminal /responses path itself.
 			baseURL: CHATGPT_BACKEND_BASE_URL,
 			apiKey: "oauth",
-			fetch: this.authFetch,
+			fetch: withUsageLimitResets(this.authFetch),
 		});
 
 		if (this.isNamespace) {

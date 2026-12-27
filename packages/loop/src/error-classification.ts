@@ -1,4 +1,10 @@
-import { isModelRouteUnavailableError, LLMError, LLMRefusalError } from "@bound/llm";
+import {
+	isModelRouteUnavailableError,
+	isUsageCapText,
+	isUsageLimitText,
+	LLMError,
+	LLMRefusalError,
+} from "@bound/llm";
 
 /** A relay executor rejected an inference request before either driver ran. */
 export class InferenceModalityMismatchError extends Error {
@@ -189,23 +195,29 @@ export function getLlmRetryAfterMs(error: unknown): number | undefined {
 		: undefined;
 }
 
+/** Whether a message reads as an account cap, which a short retry cannot clear. */
 export function isQuotaCapMessage(message: string): boolean {
-	return /\b(quota|usage limit|payment|billing|credits?)\b/i.test(message);
+	return isUsageCapText(message);
 }
 
 /**
  * Whether an error denotes a rate-limit / quota / payment condition that should
  * trigger a backend-fallback path rather than a plain transport retry. Mirrors
  * the inline check the Bound adapter previously carried: explicit 429/529/402
- * status codes, or — when no status is present — a message that reads as a quota
- * or billing cap.
+ * status codes, or — when no status is present — a message that reads as a usage
+ * cap or a throttle. `hasReset` says the error carries a reset time, which makes
+ * a bare "limit reached" a usage limit.
  */
-export function isRateLimitStatus(statusCode: number | undefined, message: string): boolean {
+export function isRateLimitStatus(
+	statusCode: number | undefined,
+	message: string,
+	hasReset = false,
+): boolean {
 	return (
 		statusCode === 429 ||
 		statusCode === 529 ||
 		statusCode === 402 ||
-		(statusCode === undefined && isQuotaCapMessage(message))
+		(statusCode === undefined && isUsageLimitText(message, hasReset))
 	);
 }
 
@@ -216,7 +228,8 @@ export function isRateLimitStatus(statusCode: number | undefined, message: strin
  * error — not only the 429/529 rate-limit path (#285, spec §6.1, R-RT11/R-RT13).
  *
  * Partition (by HTTP status first, message second):
- * - `rate_limit` — 429 / 529 / 402, or (no status) a quota/billing-cap message.
+ * - `rate_limit` — 429 / 529 / 402, or (no status) a usage-cap or throttle message.
+ *   `mapError` gives a structured usage-cap code a 429 whatever the SDK guessed.
  *   402 is a payment/credit cap, which backs off like a rate limit rather than a
  *   generic server fault.
  * - `auth`       — 401 / 403. The loop attempts a token refresh before backing
@@ -297,10 +310,23 @@ export function isContextLengthExceededError(error: unknown): boolean {
 }
 
 export function classifyRouteError(error: unknown): RouteErrorClassification {
-	const message = error instanceof Error ? error.message : String(error);
+	// Model output quoted by a parse failure can contain any limit wording.
+	const message = (error instanceof Error ? error.message : String(error)).replace(
+		EMBEDDED_PAYLOAD,
+		"",
+	);
 	const statusCode = getLlmStatusCode(error);
 
-	if (isRateLimitStatus(statusCode, message)) return "rate_limit";
+	// With no status, wording decides: an oversized request is checked first, since
+	// its message may name a limit too.
+	if (
+		statusCode === undefined &&
+		(isPayloadTooLargeError(error) || isContextLengthExceededError(error))
+	) {
+		return "payload_too_large";
+	}
+	const hasReset = error instanceof LLMError && Number.isFinite(error.resetsAt);
+	if (isRateLimitStatus(statusCode, message, hasReset)) return "rate_limit";
 	if (isModelRouteUnavailableError(error)) return "model_unavailable";
 	if (statusCode === 401 || statusCode === 403) return "auth";
 	if (isPayloadTooLargeError(error) || isContextLengthExceededError(error)) {

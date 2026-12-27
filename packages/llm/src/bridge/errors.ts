@@ -6,6 +6,13 @@ import { formatError } from "@bound/shared";
 import { classifyGeminiInteractions400, LLMRefusalError } from "../model-declined";
 import { modelRouteUnavailableGuidance } from "../model-route-unavailable";
 import { LLMError } from "../types";
+import {
+	asRecord,
+	findUsageLimitCode,
+	isUsageCapText,
+	isUsageLimitText,
+	type UsageLimitCode,
+} from "../usage-limit";
 
 /**
  * Wrap an unknown error from the AI SDK into an LLMError with a best-effort
@@ -32,11 +39,23 @@ export function mapError(err: unknown, provider: string): LLMError {
 				$metadata?: { httpStatusCode?: number };
 				responseHeaders?: Record<string, string>;
 				responseBody?: unknown;
+				code?: unknown;
+				type?: unknown;
+				data?: unknown;
+				value?: unknown;
 				cause?: unknown;
 		  }
 		| null
 		| undefined;
-	const statusCode = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
+	const reportedStatus = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
+	// A frame the SDK's schema rejects arrives whole on the validation error.
+	const rejectedFrame = asRecord(e?.value)?.type === "error" ? e?.value : undefined;
+	const limit =
+		findUsageLimitCode(parseJson(e?.responseBody)) ??
+		findUsageLimitCode(e?.data) ??
+		findUsageLimitCode(rejectedFrame) ??
+		findUsageLimitCode(e);
+	const statusCode = limitStatus(reportedStatus, limit);
 	const retryAfterHeader =
 		e?.responseHeaders?.["retry-after"] ?? e?.responseHeaders?.["Retry-After"];
 	const explicitRetryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
@@ -48,11 +67,21 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// error message (OpenCode Go: "... (5-hour, resets in 4h 21m)"): the last
 	// APICallError's message first, then the outer wrapper's (a RetryError
 	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
-	const resetsAt =
-		parseResetHeaders(e?.responseHeaders, now) ??
+	const ownReset =
 		parseResetFromBody(e?.responseBody, now) ??
+		findResetField(rejectedFrame, now, 0) ??
 		(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
 		(source !== err && err instanceof Error ? parseResetFromText(err.message, now) : undefined);
+	const headerReset = parseResetHeaders(e?.responseHeaders, now);
+	// The headers describe short request and token windows. A usage cap's own
+	// reset is the one that lifts it (#979).
+	const reportedReset =
+		limit?.kind === "cap" ? (ownReset ?? headerReset) : (headerReset ?? ownReset);
+	// A value outside the range of a date is not a reset time.
+	const resetsAt =
+		reportedReset !== undefined && Number.isFinite(new Date(reportedReset).getTime())
+			? reportedReset
+			: undefined;
 	const retryAfterMs =
 		explicitRetryAfterMs ?? (resetsAt !== undefined ? Math.max(0, resetsAt - now) : undefined);
 	// The AI SDK's APICallError sets `.message` to the bare HTTP status text
@@ -69,12 +98,12 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// handling runs, so classify it here and raise an LLMRefusalError so the
 	// route-failure path propagates it immediately instead of backing off the route
 	// and retrying the same model. Any other 400 falls through to a plain LLMError.
-	if (statusCode === 400) {
+	if (reportedStatus === 400) {
 		const refusal = classifyGeminiInteractionsFromBody(e?.responseBody, provider);
 		if (refusal) return refusal;
 	}
 	const responseDetail = formatResponseBody(e?.responseBody);
-	const baseMessage = formatError(err);
+	const baseMessage = (rejectedFrame ? limit?.message : undefined) ?? formatError(err);
 	// A failed 2xx read (`APICallError("Failed to process successful response",
 	// statusCode: 200, cause)`) has no response body: the explanation lives on
 	// `.cause` (a dropped socket, a stream termination, a schema mismatch). Surface
@@ -89,12 +118,19 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// Account-scoped model rejection (#681): name the cause and where to look.
 	const guidance = modelRouteUnavailableGuidance(detailedMessage);
 	const guidedMessage = guidance ? `${detailedMessage} (${guidance})` : detailedMessage;
+	// Name a cap the provider reported only through its code, so readers of the
+	// message do not take it for a brief throttle.
+	const namedMessage =
+		limit?.kind === "cap" && !isUsageCapText(guidedMessage)
+			? `${guidedMessage} (${limit.code})`
+			: guidedMessage;
 	// Providers send rate-limit headers on other failures too, where the reset
 	// says nothing about when the route works again (#976).
+	const resetIso = resetsAt !== undefined ? new Date(resetsAt).toISOString() : undefined;
 	const message =
-		resetsAt !== undefined && isUsageLimit(statusCode, guidedMessage)
-			? `${guidedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`
-			: guidedMessage;
+		resetIso && isResettingLimit(statusCode, namedMessage) && !namedMessage.includes(resetIso)
+			? `${namedMessage} (usage limit resets at ${resetIso})`
+			: namedMessage;
 	return new LLMError(
 		message,
 		provider,
@@ -105,16 +141,44 @@ export function mapError(err: unknown, provider: string): LLMError {
 	);
 }
 
-const USAGE_LIMIT_TEXT =
-	/\b(?:quota|(?:usage|rate)[ _-]?limit|limit (?:reached|will reset)|too many requests|payment|billing|credits?)/i;
+/**
+ * The status an error is classed by. Inside a stream the SDK guesses it from the
+ * error code and gives `usage_limit_reached` a 500 (#979), so a usage-cap code
+ * decides over any status except 413, which is about one request. A throttle
+ * code only fills in a missing status.
+ */
+function limitStatus(
+	statusCode: number | undefined,
+	limit: UsageLimitCode | undefined,
+): number | undefined {
+	if (!limit) return statusCode;
+	if (statusCode === undefined) return 429;
+	if (limit.kind === "throttle" || statusCode === 413) return statusCode;
+	return isLimitStatus(statusCode) ? statusCode : 429;
+}
+
+/** The statuses `@bound/loop` classes as `rate_limit`. */
+function isLimitStatus(statusCode: number): boolean {
+	return statusCode === 402 || statusCode === 429 || statusCode === 529;
+}
 
 /**
- * Whether an error is a usage or rate limit: the statuses `@bound/loop` classes
- * as `rate_limit`, or limit wording when there is no status.
+ * Whether an error that carries a reset time is a usage or rate limit: by
+ * status, else by wording.
  */
-function isUsageLimit(statusCode: number | undefined, message: string): boolean {
-	if (statusCode === undefined) return USAGE_LIMIT_TEXT.test(message);
-	return statusCode === 402 || statusCode === 429 || statusCode === 529;
+function isResettingLimit(statusCode: number | undefined, message: string): boolean {
+	return statusCode === undefined
+		? isUsageLimitText(stripEmbeddedPayload(message), true)
+		: isLimitStatus(statusCode);
+}
+
+function parseJson(text: unknown): unknown {
+	if (typeof text !== "string") return undefined;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -291,7 +355,7 @@ function parseResetFromBody(body: unknown, now: number): number | undefined {
 	return parseResetFromText(body, now);
 }
 
-function findResetField(value: unknown, now: number, depth: number): number | undefined {
+export function findResetField(value: unknown, now: number, depth: number): number | undefined {
 	if (depth > 3 || typeof value !== "object" || value === null) return undefined;
 	const record = value as Record<string, unknown>;
 	for (const key of ["resets_at", "reset_at", "resetsAt", "resetAt"]) {

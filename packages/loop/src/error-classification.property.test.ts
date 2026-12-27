@@ -15,7 +15,8 @@
  *   E4 Known transport-error message fragments are transient regardless of
  *      casing context, and the one-word "timeout" stall is NOT.
  *   R1 isRateLimitStatus fires on 429/529/402 for any message.
- *   R2 With no status, isRateLimitStatus tracks isQuotaCapMessage exactly.
+ *   R2 With no status, isRateLimitStatus fires on every isQuotaCapMessage, and
+ *      not on ordinary text, even text that names a limit.
  */
 import { describe, expect, it } from "bun:test";
 import { LLMError } from "@bound/llm";
@@ -114,10 +115,26 @@ describe("isRateLimitStatus (R1–R2)", () => {
 		);
 	});
 
-	it("tracks isQuotaCapMessage exactly when status is absent", () => {
+	it("fires on every quota-cap message when status is absent", () => {
 		fc.assert(
-			fc.property(fc.string(), (message) => {
-				expect(isRateLimitStatus(undefined, message)).toBe(isQuotaCapMessage(message));
+			fc.property(
+				fc.constantFrom("quota", "usage limit", "billing", "weekly limit"),
+				fc.string(),
+				(cap, text) => {
+					const message = `${text} ${cap} ${text}`;
+					expect(isQuotaCapMessage(message)).toBe(true);
+					expect(isRateLimitStatus(undefined, message)).toBe(true);
+				},
+			),
+		);
+	});
+
+	it("does not fire on ordinary text when status is absent", () => {
+		const words =
+			"the tool returned an unexpected value token context limit reached connection reset requests accredited throttled_job";
+		fc.assert(
+			fc.property(fc.array(fc.constantFrom(...words.split(" "))), (text) => {
+				expect(isRateLimitStatus(undefined, text.join(" "))).toBe(false);
 			}),
 		);
 	});

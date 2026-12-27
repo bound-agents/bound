@@ -102,3 +102,4 @@ export type {
 } from "./types";
 export { isDecisionModality, isModelOutputChunk, LLMError } from "./types";
 export type { UmansModelMeta, UmansUsage } from "./umans-metadata";
+export { isUsageCapText, isUsageLimitText } from "./usage-limit";
