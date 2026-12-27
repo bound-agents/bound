@@ -1,14 +1,26 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, createDatabase, findTaskById, insertRow, updateRow } from "@bound/core";
+import {
+	applySchema,
+	createDatabase,
+	findTaskById,
+	insertMessageRow,
+	insertRow,
+	updateRow,
+} from "@bound/core";
 import { type ChangeLogEntry, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { replayEvents } from "../../../sync/src/reducers";
-import { cancelRateLimitParkTasks, scheduleRateLimitResume } from "../rate-limit-park";
+import { formatNotification } from "../notification-injection";
+import {
+	cancelRateLimitParkTasks,
+	findResumeEnding,
+	scheduleRateLimitResume,
+} from "../rate-limit-park";
 import { RESUME_SETTLE_MS, RESUME_WAIT_NOTICE_MS, Scheduler } from "../scheduler";
 import { computeFiringKey, selectFiringHost, shouldDispatchHere } from "../task-resolution";
 import type { AgentLoopConfig } from "../types";
@@ -54,8 +66,11 @@ describe("a usage-limit resume on a host without its thread", () => {
 		await cleanupTmpDir(dir);
 	});
 
-	/** Run the host's scheduler until a task due after the resume has completed. */
-	async function runPast(host: Host, clock?: () => number): Promise<void> {
+	/**
+	 * Run the host's scheduler until a task due after the resume has completed.
+	 * Returns its poll interval for a user who has been away for years.
+	 */
+	async function runPast(host: Host, clock?: () => number): Promise<number> {
 		let reads = 0;
 		const monotonicNow = () => {
 			reads++;
@@ -114,17 +129,21 @@ describe("a usage-limit resume on a host without its thread", () => {
 				message: "later task did not complete",
 				timeoutMs: 10_000,
 			});
+			Object.assign(scheduler, { lastUserInteractionAt: new Date(0) });
+			return scheduler.getEffectivePollInterval();
 		} finally {
 			stop();
 		}
 	}
 
-	const sync = (from: Host, to: Host) =>
+	const sync = (from: Host, to: Host, tables?: string[]) =>
 		replayEvents(
 			to.db,
-			from.db
-				.query("SELECT * FROM change_log WHERE site_id = ? ORDER BY hlc")
-				.all(from.site) as ChangeLogEntry[],
+			(
+				from.db
+					.query("SELECT * FROM change_log WHERE site_id = ? ORDER BY hlc")
+					.all(from.site) as ChangeLogEntry[]
+			).filter((entry) => !tables || tables.includes(entry.table_name)),
 		);
 
 	/** Host B's own changes to the task, which would sync. */
@@ -327,6 +346,350 @@ describe("a usage-limit resume on a host without its thread", () => {
 			expect(findTaskById(b.db, taskId)?.status).toBe("completed");
 		}, 30_000);
 	}
+
+	type Row = {
+		role: string;
+		content?: string;
+		task?: string;
+		at?: string;
+		metadata?: Record<string, unknown>;
+	};
+
+	/** Write a thread row on `host` through the change log. */
+	async function say(host: Host, row: Row): Promise<void> {
+		const { role, content = "x", task, at } = row;
+		const metadata = task ? { source: "scheduler", task_id: task } : row.metadata;
+		await Bun.sleep(5);
+		const now = at ?? new Date().toISOString();
+		insertMessageRow(
+			host.db,
+			{
+				id: randomUUID(),
+				thread_id: THREAD,
+				role,
+				content,
+				created_at: now,
+				modified_at: now,
+				host_origin: host.site,
+				deleted: 0,
+				metadata: metadata ? JSON.stringify(metadata) : null,
+			} as never,
+			host.site,
+		);
+		await Bun.sleep(5);
+	}
+
+	/** The row that the parked turn leaves on its thread. Builds up to v0.0.356 store no task ID. */
+	async function sayParked(host: Host, taskId: string, old = false): Promise<void> {
+		const { at } = JSON.parse(findTaskById(host.db, taskId)?.trigger_spec ?? "{}");
+		await say(host, {
+			role: "developer",
+			content: `[Usage limit] It resumes at ${at}.`,
+			metadata: old ? undefined : { resume_task_id: taskId },
+		});
+	}
+
+	/** Pass the settle time on B, and then any retry backoff. */
+	async function settleOnB(taskId: string): Promise<void> {
+		await runPast(b);
+		await runPast(b, jump(RESUME_SETTLE_MS));
+		b.db.run("UPDATE tasks SET next_run_at = ? WHERE id = ? AND status = 'pending'", [
+			LONG_AGO,
+			taskId,
+		]);
+		await runPast(b);
+	}
+
+	// #982: what the thread shows, and how the resume must end because of it.
+	const ENDINGS: Array<{ name: string; rows: (task: string) => Row[]; status: string }> = [
+		{
+			name: "it ran",
+			rows: (task) => [
+				{ role: "developer", task },
+				{ role: "tool_call", content: "[]" },
+				{ role: "assistant", content: "done" },
+			],
+			status: "completed",
+		},
+		{
+			name: "it ran and parked again",
+			rows: (task) => [
+				{ role: "developer", task },
+				{ role: "developer", content: "[Usage limit] m hit its usage limit on route r." },
+			],
+			status: "completed",
+		},
+		{
+			name: "the user cancelled the thread",
+			rows: () => [{ role: "developer", content: "Agent cancelled by user on host site-a" }],
+			status: "cancelled",
+		},
+		{
+			name: "the user sent a message",
+			rows: () => [{ role: "user", content: "never mind" }],
+			status: "cancelled",
+		},
+		{
+			name: "another task ran",
+			rows: () => [
+				{ role: "developer", task: "other" },
+				{ role: "assistant", content: "other" },
+			],
+			status: "cancelled",
+		},
+		{
+			name: "a notification started a turn",
+			rows: () => [
+				{ role: "developer", content: "[notification] New advisory: x" },
+				{ role: "tool_call", content: "[]" },
+			],
+			status: "cancelled",
+		},
+	];
+	for (const status of ["pending", ...STALE] as const) {
+		for (const ending of ENDINGS) {
+			it(`does not run a stale ${status} copy when a snapshot shows ${ending.name} and brings the task last`, async () => {
+				const taskId = status === "pending" ? parkOnA() : await staleOnB(status);
+				await sayParked(a, taskId);
+				for (const row of ending.rows(taskId)) await say(a, row);
+				updateRow(
+					a.db,
+					"tasks",
+					taskId,
+					{ status: ending.status, result: "kept", claimed_by: null },
+					a.site,
+				);
+				await runPast(b);
+				// Snapshot order: threads, messages, and much later tasks.
+				addThread(b);
+				sync(a, b, ["messages"]);
+				await settleOnB(taskId);
+				expect(b.runs).toEqual([]);
+				expect(writesByB(taskId)).toEqual([]);
+
+				sync(a, b, ["tasks"]);
+				sync(b, a, ["tasks"]);
+				await runPast(a);
+				await runPast(b);
+				expect({ runs: [...a.runs, ...b.runs], a: findTaskById(a.db, taskId) }).toMatchObject({
+					runs: [],
+					a: { status: ending.status, result: "kept" },
+				});
+			}, 30_000);
+		}
+	}
+
+	// Scheduled runs do not take the thread's lock, so an interactive turn that
+	// began before the park can still be writing after it.
+	const UNRELATED: Array<{ name: string; rows: Row[] }> = [
+		{
+			name: "an older turn's tool calls",
+			rows: [
+				{ role: "tool_call", content: "[]" },
+				{ role: "tool_result", content: "ok" },
+				{ role: "tool_call", content: "[]" },
+			],
+		},
+		{
+			name: "an older turn's tool call and reply",
+			rows: [
+				{ role: "tool_call", content: "[]" },
+				{ role: "tool_result", content: "ok" },
+				{ role: "assistant", content: "older turn done" },
+			],
+		},
+		{
+			name: "a developer row",
+			rows: [{ role: "developer", content: "[Turn cancelled] elsewhere" }],
+		},
+		{ name: "a tool_result row", rows: [{ role: "tool_result", content: "late result" }] },
+		{ name: "an alert row", rows: [{ role: "alert", content: "Error: elsewhere" }] },
+	];
+	for (const { name, rows } of UNRELATED) {
+		for (const old of [false, true]) {
+			const format = old ? "a park message without a task ID" : "the park message";
+			it(`still resumes once when only ${name} came after ${format}, on a host that waited`, async () => {
+				const taskId = parkOnA();
+				await sayParked(a, taskId, old);
+				for (const row of rows) await say(a, row);
+				await runPast(b);
+				addThread(b);
+				sync(a, b, ["messages"]);
+				await settleOnB(taskId);
+				await runPast(b);
+				expect(b.runs).toEqual([THREAD]);
+			}, 30_000);
+
+			it(`still resumes once when only ${name} came after ${format}, on a host that had the thread`, async () => {
+				const taskId = parkOnA();
+				await sayParked(a, taskId, old);
+				for (const row of rows) await say(a, row);
+				await runPast(a);
+				await runPast(a);
+				expect(a.runs).toEqual([THREAD]);
+				expect(findTaskById(a.db, taskId)?.status).toBe("completed");
+			}, 30_000);
+		}
+	}
+
+	for (const old of [false, true]) {
+		it(`resumes the second of two parks with one reset time and a fast clock (first message ${old ? "without" : "with"} a task ID)`, async () => {
+			const second = parkOnA();
+			const { at } = JSON.parse(findTaskById(a.db, second)?.trigger_spec ?? "{}");
+			await say(a, {
+				role: "developer",
+				content: `[Usage limit] It resumes at ${at}.`,
+				metadata: old ? undefined : { resume_task_id: "first" },
+				at: new Date(Date.now() + 600_000).toISOString(),
+			});
+			await say(a, { role: "user", content: "go on" });
+			await sayParked(a, second);
+			await runPast(a);
+			expect(a.runs).toEqual([THREAD]);
+		}, 30_000);
+	}
+
+	it("takes every kind of notification as the start of a turn, but not another resume's wakeup", async () => {
+		const taskId = parkOnA();
+		await sayParked(a, taskId);
+		const task = findTaskById(a.db, taskId);
+		if (!task) throw new Error("no task");
+		const endingAfter = async (row: Row) => {
+			const newest = a.db.query("SELECT max(rowid) AS n FROM messages").get() as { n: number };
+			await say(a, row);
+			expect(findResumeEnding(a.db, task)).toBeNull();
+			await say(a, { role: "assistant" });
+			const ending = findResumeEnding(a.db, task);
+			a.db.run("DELETE FROM messages WHERE rowid > ?", [newest.n]);
+			return ending;
+		};
+		for (const type of [
+			"task_complete",
+			"advisory_created",
+			"proactive",
+			"introspect",
+			"background_result",
+			"mcp_auth_resolution",
+			"cache_warm_poke",
+			"other",
+		]) {
+			const content = formatNotification({ type, sender: "main", source_thread: "t" });
+			expect({ type, ending: await endingAfter({ role: "developer", content }) }).toEqual({
+				type,
+				ending: "cancelled",
+			});
+		}
+		const { taskId: other } = scheduleRateLimitResume(a.db, a.site, {
+			threadId: "elsewhere",
+			model: "m",
+			modelHint: null,
+			routeId: null,
+			resetsAt: Date.now(),
+			attempt: 1,
+		});
+		expect(await endingAfter({ role: "developer", task: other })).toBeNull();
+	}, 30_000);
+
+	it("still finds the end after a park message without a task ID", async () => {
+		const taskId = parkOnA();
+		await sayParked(a, taskId, true);
+		await say(a, { role: "user", content: "never mind" });
+		await runPast(a);
+		expect(a.runs).toEqual([]);
+		expect(findTaskById(a.db, taskId)?.status).toBe("cancelled");
+	}, 30_000);
+
+	it("reads the thread of a held, ended resume once, not on every tick", async () => {
+		const taskId = parkOnA();
+		await sayParked(a, taskId);
+		await say(a, { role: "user", content: "never mind" });
+		await runPast(b);
+		addThread(b);
+		sync(a, b, ["messages"]);
+		const spies = [spyOn(b.db, "query"), spyOn(b.db, "prepare")];
+		try {
+			await runPast(b, jump(RESUME_SETTLE_MS));
+			const reads = spies.flatMap((spy) => spy.mock.calls.map(([text]) => String(text)));
+			expect(reads.filter((text) => text.includes("'$.task_id'"))).toHaveLength(1);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+		expect(b.runs).toEqual([]);
+	}, 30_000);
+
+	it("still retries a resume that was cut off after a tool call", async () => {
+		const taskId = await staleOnB("running");
+		await sayParked(a, taskId);
+		await say(a, { role: "developer", task: taskId });
+		await say(a, { role: "tool_call", content: "[]" });
+		await runPast(b);
+		addThread(b);
+		sync(a, b, ["messages"]);
+		await settleOnB(taskId);
+		expect(b.runs).toEqual([THREAD]);
+	}, 30_000);
+
+	it("still resumes when the parked message came from a host with a fast clock", async () => {
+		const taskId = parkOnA();
+		await say(a, {
+			role: "user",
+			content: "do it",
+			at: new Date(Date.now() + 600_000).toISOString(),
+		});
+		await sayParked(a, taskId);
+		await runPast(a);
+		expect(a.runs).toEqual([THREAD]);
+	}, 30_000);
+
+	for (const status of ["pending", ...STALE] as const) {
+		for (const ending of ENDINGS) {
+			it(`closes an old ${status} copy on a host that always had the thread (${ending.name})`, async () => {
+				const taskId = parkOnA();
+				await sayParked(a, taskId);
+				for (const row of ending.rows(taskId)) await say(a, row);
+				if (status !== "pending")
+					a.db.run(
+						"UPDATE tasks SET status = ?, claimed_by = 'site-b', claimed_at = ?, heartbeat_at = ? WHERE id = ?",
+						[status, LONG_AGO, LONG_AGO, taskId],
+					);
+				await runPast(a);
+				// Skip the retry backoff.
+				a.db.run("UPDATE tasks SET next_run_at = ? WHERE id = ? AND status = 'pending'", [
+					LONG_AGO,
+					taskId,
+				]);
+				await runPast(a);
+				expect(a.runs).toEqual([]);
+				expect(findTaskById(a.db, taskId)?.status).toBe(ending.status as never);
+			}, 30_000);
+		}
+	}
+
+	it("leaves held resumes out of the due query and the base poll rate", async () => {
+		const task = findTaskById(b.db, parkOnA());
+		const columns = Object.keys(task ?? {}).filter((name) => name !== "id");
+		for (let i = 0; i < 100; i++)
+			b.db.run(
+				`INSERT INTO tasks (id, ${columns}) SELECT 'held-${i}', ${columns} FROM tasks WHERE id = ?`,
+				[task?.id ?? ""],
+			);
+		const interval = await runPast(b);
+		expect(b.runs).toEqual([]);
+		expect(interval).toBe(200);
+	}, 60_000);
+
+	it("gives each held resume on a thread its own notice", async () => {
+		parkOnA();
+		await runPast(b, jump(RESUME_WAIT_NOTICE_MS));
+		await runPast(b, jump(RESUME_WAIT_NOTICE_MS));
+		expect(advisories()).toHaveLength(1);
+		a.db.run("DELETE FROM threads");
+		await Bun.sleep(5);
+		parkOnA();
+		await runPast(b);
+		await runPast(b, jump(RESUME_WAIT_NOTICE_MS));
+		expect(advisories()).toHaveLength(2);
+	}, 30_000);
 
 	const realNow = Date.now;
 	afterEach(() => {

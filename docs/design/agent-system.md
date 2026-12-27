@@ -299,10 +299,30 @@ A usage-limit resume whose thread row is missing never runs and never creates th
 
 - **Wait:** the time waited is kept per task in the host-local `local_flags` table (`resume_wait:<task id>`). It is elapsed time, so it survives a restart and ignores clock changes. Downtime is not counted.
 - **Who runs it:** the rendezvous order applies, and the next live host gets its turn every 5 minutes, because a host without the row gives no sign that it passed. The first turn is the host that builds up to v0.0.356 pick, so in a mixed cluster exactly one host picks a resume for its first 5 minutes. The host that parked the turn gets no preference, so a resume can start late by 5 minutes for each live host ahead of it.
-- **Row arrives:** the resume is held for 5 more minutes, so that an end recorded after the thread row can sync, and then runs as usual. This also holds a `claimed` or `running` copy, and a `failed` one with retries left, because eviction or healing would reset it. An aux thread is still refused.
-- **Notice:** after 24 hours the host raises one advisory, not linked to the thread. The task stays as it is, so the resume can still run if the row arrives.
+- **Row arrives:** the resume is held for 5 more minutes, so that an end recorded after the thread row can sync. This also holds a `claimed` or `running` copy, and a `failed` one with retries left, because eviction or healing would reset it. If the thread then shows that the resume ended (below), it stays held, unwritten, until the task row itself syncs. Otherwise it runs as usual. An aux thread is still refused.
+- **Notice:** after 24 hours the host raises one advisory per resume, not linked to the thread. The task stays as it is, so the resume can still run if the row arrives.
+- **Polling:** held resumes are left out of the due-task query, so they take none of its 100 places, and they do not keep polling at the base rate. Every tick still looks for the thread row.
 
-A host that has the thread row but an old copy of the task can still run a resume that ended elsewhere, like any other task during a partition.
+The task row can sync long after the thread, because a snapshot sends threads, then messages, then tasks. Before a usage-limit resume runs on any host, `findResumeEnding` therefore reads the thread (#982), in `created_at` order, from the `[Usage limit]` message that the park left. That message names its resume in `metadata.resume_task_id`. Messages from v0.0.356 and earlier do not, so for those the newest one with the same resume time is used.
+
+- **Completed:** after the resume's own wakeup there is an assistant reply or another `[Usage limit]` message.
+- **Cancelled:** there is a user message or the thread-cancel notice. Before the resume's own wakeup, another park also counts, and so does an assistant reply or tool call that follows the start of a new turn: another task's wakeup, or a notification.
+- **No proof:** tool results, alerts and other developer messages. Before the wakeup, a reply or tool call with no start of a turn is no proof, because scheduled runs do not take the thread's lock and a turn that began before the park can still be writing. After the wakeup a tool call is no proof, because an interrupted resume is retried.
+
+A user message sent while the resume is running also counts. If that run is then interrupted, the resume is closed as `cancelled` and not retried, and the turn that the message starts takes over.
+
+A host that had the thread all along closes such a copy with that status instead of running it. A host that waited for the thread row remembers the answer while it holds the resume, so it does not read the thread again on every tick. A user message still cancels only `pending` copies directly, because a `claimed` or `running` one may be live on another host. A stale one is closed this way once eviction or healing makes it due again.
+
+The order depends partly on clocks. A host dates each new message after everything it already has in the thread, so a fast clock does not reorder messages that it had seen. Messages that two hosts write before they sync are ordered by their clocks: a user message sent before the park, on a host with a fast clock, can sort after it and cancel the resume.
+
+An old copy can still run when the thread does not show the end:
+
+- The messages have not synced either, or both the park message and the wakeup are missing.
+- The task was cancelled without a thread cancel, for example with the `task` tool.
+- The new turn left no reply or tool call.
+- The new turn has no message that starts it: a background or client tool result woke the thread, or host recovery or an expired client call restarted it. Its replies look like those of an older turn.
+
+In the other direction, a reply that an older turn writes after the resume's wakeup looks like the resume's own. If the resume is then interrupted, it is closed as `completed`.
 
 Any other task still creates the thread it names.
 

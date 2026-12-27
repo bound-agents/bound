@@ -58,7 +58,7 @@ import {
 	recordSchedulerClaimDelay,
 	recordSchedulerExecutionDuration,
 } from "./operational-metrics";
-import { parseRateLimitParkSpec } from "./rate-limit-park";
+import { findResumeEnding, parseRateLimitParkSpec } from "./rate-limit-park";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { logSlowStep } from "./slow-step";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
@@ -1043,6 +1043,8 @@ export class Scheduler {
 	/** Time waited per held resume, and when its thread row was first seen. */
 	private resumeWaits = new Map<string, number>();
 	private resumeThreadSeenAt = new Map<string, number>();
+	/** Held resumes whose thread shows that they ended, so it is not read again every tick. */
+	private endedResumes = new Set<string>();
 	private resumesCheckedAt: number | null = null;
 	private operatorUserId: string;
 
@@ -1309,17 +1311,29 @@ export class Scheduler {
 					this.heldResumes.add(id);
 					continue;
 				}
+				// #982: the end may sync much later than the thread. Once it is visible on
+				// the thread, wait for the task row itself: a write here would replace it.
+				if (this.endedResumes.has(id) || findResumeEnding(db, task)) {
+					this.endedResumes.add(id);
+					this.heldResumes.add(id);
+					continue;
+				}
 			}
 			deleteResumeWait(db, id);
 			this.resumeWaits.delete(id);
 			this.resumeThreadSeenAt.delete(id);
+			this.endedResumes.delete(id);
 		}
+	}
+
+	private heldResumesJson(): string {
+		return JSON.stringify([...this.heldResumes]);
 	}
 
 	/** Tell the operator once that a resume is still waiting. The task is not changed. */
 	private reportResumeWait(taskId: string, threadId: string): void {
 		const { db, siteId, hostName, eventBus } = this.ctx;
-		const title = `A turn paused by a usage limit may not have resumed: ${threadId}`;
+		const title = `A turn paused by a usage limit may not have resumed: ${threadId} (resume ${taskId})`;
 		if (hasAdvisoryWithTitle(db, title)) return;
 		// Not linked to the thread: resolving it must not wake a missing one.
 		createAdvisory(
@@ -1520,9 +1534,10 @@ export class Scheduler {
 		const pendingTasks = this.ctx.db
 			.query(
 				`SELECT * FROM tasks WHERE status = 'pending' AND deleted = 0 AND next_run_at IS NOT NULL AND next_run_at <= ?
+			 AND id NOT IN (SELECT value FROM json_each(?))
 			 ORDER BY next_run_at ASC LIMIT 100`,
 			)
-			.all(now) as Task[];
+			.all(now, this.heldResumesJson()) as Task[];
 
 		for (const task of pendingTasks) {
 			// The rendezvous winner enqueues a task_fire durable_work row; the
@@ -1530,7 +1545,6 @@ export class Scheduler {
 			// the pending→claimed CAS before runTask, so the synced tasks row
 			// lifecycle is unchanged (R-DW17). The INSERT OR IGNORE fence on
 			// (kind, idempotency_key) dedupes re-enqueues while next_run_at is unchanged.
-			if (this.heldResumes.has(task.id)) continue;
 			if (shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {
 				this.enqueueTaskFire(task);
 			}
@@ -1925,12 +1939,12 @@ export class Scheduler {
 			.query(
 				`SELECT * FROM tasks WHERE status = 'claimed' AND claimed_by = ?1
 			 AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
+			 AND id NOT IN (SELECT value FROM json_each(?3))
 			 ORDER BY created_at ASC LIMIT 10`,
 			)
-			.all(this.ctx.siteId, only ? JSON.stringify(only) : null) as Task[];
+			.all(this.ctx.siteId, only ? JSON.stringify(only) : null, this.heldResumesJson()) as Task[];
 
 		for (const task of claimedTasks) {
-			if (this.heldResumes.has(task.id)) continue;
 			// Check daily budget for autonomous tasks (R-U35)
 			if (this.shouldSkipDueToBudget(task)) {
 				this.ctx.logger.warn("[scheduler] Skipping autonomous task due to daily budget", {
@@ -2214,6 +2228,34 @@ export class Scheduler {
 							"usage-limit resume without a thread",
 						);
 						schedulerOutcome = "parked_missing_thread";
+						this.runningTasks.delete(task.id);
+						return;
+					}
+					// #982: this copy may be older than the resume's end, or than a turn that
+					// replaced it. The thread shows either one.
+					const ending = findResumeEnding(this.ctx.db, task);
+					if (ending) {
+						updateRowIf(
+							this.ctx.db,
+							"tasks",
+							task.id,
+							{ status: "running", lease_id: leaseId, deleted: 0 },
+							{
+								status: ending,
+								result: `skipped: the thread shows that this resume was already ${ending}`,
+								next_run_at: null,
+								claimed_by: null,
+								claimed_at: null,
+								lease_id: null,
+							},
+							this.ctx.siteId,
+						);
+						this.ctx.logger.info("[scheduler] Usage-limit resume already ended; not running it", {
+							taskId: task.id,
+							threadId: task.thread_id,
+							ending,
+						});
+						schedulerOutcome = "resume_already_ended";
 						this.runningTasks.delete(task.id);
 						return;
 					}
@@ -3155,10 +3197,14 @@ export class Scheduler {
 	getEffectivePollInterval(): number {
 		const baseInterval = this.config.basePollIntervalMs ?? POLL_INTERVAL;
 
-		// Check if any pending tasks have no_quiescence set
+		// Check if any pending tasks have no_quiescence set. A held resume does not
+		// count: every tick looks for its thread row, at any rate (#982).
 		const noQuiescenceTasks = this.ctx.db
-			.query("SELECT COUNT(*) as count FROM tasks WHERE status = 'pending' AND no_quiescence = 1")
-			.get() as { count: number } | null;
+			.query(
+				`SELECT COUNT(*) as count FROM tasks WHERE status = 'pending' AND no_quiescence = 1
+				 AND id NOT IN (SELECT value FROM json_each(?))`,
+			)
+			.get(this.heldResumesJson()) as { count: number } | null;
 
 		// If any task requires immediate attention, use base interval
 		if (noQuiescenceTasks && noQuiescenceTasks.count > 0) {

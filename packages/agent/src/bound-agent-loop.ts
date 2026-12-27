@@ -2460,6 +2460,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				role: "developer",
 				content: status,
 				hostOrigin: this.ctx.siteId,
+				// findResumeEnding matches the message to its resume by this ID (#982).
+				metadata: { resume_task_id: scheduled.taskId },
 			},
 			this.ctx.siteId,
 		);

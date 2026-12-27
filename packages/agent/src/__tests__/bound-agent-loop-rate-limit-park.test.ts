@@ -182,6 +182,11 @@ describe("single-route usage-limit parking (#387)", () => {
 		expect(status).toContain("route-a");
 		expect(status).toContain(new Date(resetsAt).toISOString());
 		expect(threadMessages("alert")).toHaveLength(0);
+		// #982: the message names its own resume.
+		const row = db
+			.query("SELECT metadata FROM messages WHERE thread_id = ? AND content = ?")
+			.get(threadId, status ?? "") as { metadata: string | null };
+		expect(JSON.parse(row.metadata ?? "{}")).toEqual({ resume_task_id: pending[0].id });
 
 		const parked = named("llm:rate_limit_parked");
 		expect(parked).toHaveLength(1);

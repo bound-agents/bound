@@ -1,13 +1,16 @@
 import type { Database } from "bun:sqlite";
 import {
 	findLiveThreadById,
+	findTaskById,
 	insertRow,
 	listPendingRateLimitParkTasksForThread,
+	readResumeEvidence,
 	updateRow,
 	withTx,
 } from "@bound/core";
 import { classifyRouteError } from "@bound/loop";
-import { randomUUID } from "@bound/shared";
+import { randomUUID, type Task } from "@bound/shared";
+import { WARM_POKE_MARKER } from "./cache-warm-poke";
 
 /**
  * Usage-limit parking (#387). When the only route serving a model returns a
@@ -110,10 +113,66 @@ export function parseRateLimitParkSpec(
 	return null;
 }
 
+/** How a notification row starts. Each is written when a turn takes it up. */
+const NOTIFICATION_HEADS = ["[notification", "[introspect request", WARM_POKE_MARKER];
+
+/**
+ * How a usage-limit resume ended, as its thread shows it, or null when nothing
+ * there says that it did (#982). The task row can sync long after the thread.
+ *
+ * Rows are read in thread order from the message that the park left. A reply or
+ * tool call before the resume's own wakeup counts only after a row that starts a
+ * turn: scheduled runs do not take the thread's lock, so a turn that began
+ * before the park can still be writing. After the wakeup, a tool call may come
+ * from a run that was cut off, which is still retried.
+ */
+export function findResumeEnding(
+	db: Database,
+	task: Pick<Task, "id" | "thread_id" | "trigger_spec" | "created_at">,
+): "completed" | "cancelled" | null {
+	const spec = parseRateLimitParkSpec(task.trigger_spec);
+	if (!spec || !task.thread_id) return null;
+	const resume = { taskId: task.id, at: spec.at };
+	return readResumeEvidence(db, task.thread_id, task.created_at, resume, (rows) => {
+		let parked = false;
+		let woke = false;
+		let turnStarted = false;
+		for (const row of rows) {
+			if (row.parks) {
+				parked = true;
+			} else if (row.wakeup === task.id) {
+				woke = true;
+			} else if (!parked && !woke) {
+				// The park message is missing, so there is no order to go by yet.
+			} else if (row.role === "user") {
+				return "cancelled";
+			} else if (row.role === "assistant") {
+				if (woke) return "completed";
+				if (turnStarted) return "cancelled";
+			} else if (row.role === "tool_call") {
+				if (turnStarted && !woke) return "cancelled";
+			} else if (row.head.startsWith("Agent cancelled by user")) {
+				return "cancelled";
+			} else if (row.head.startsWith("[Usage limit]")) {
+				// Every park cancels the resume before it.
+				return woke ? "completed" : "cancelled";
+			} else if (row.wakeup) {
+				// Another resume does not supersede this one; any other task's run does.
+				turnStarted ||= !parseRateLimitParkSpec(findTaskById(db, row.wakeup)?.trigger_spec);
+			} else if (NOTIFICATION_HEADS.some((head) => row.head.startsWith(head))) {
+				turnStarted = true;
+			}
+		}
+		return null;
+	});
+}
+
 /**
  * Cancel every pending park resume task on `threadId`. Called when a newer run
  * supersedes the park (a user message, a model switch, or a thread cancel), so
- * a stale resume never fires later. Returns the cancelled task ids.
+ * a stale resume never fires later. A claimed or running copy may be live on
+ * another host, so it is left alone; if it is stale, {@link findResumeEnding}
+ * stops it when it is next due. Returns the cancelled task ids.
  */
 export function cancelRateLimitParkTasks(db: Database, siteId: string, threadId: string): string[] {
 	const pending = listPendingRateLimitParkTasksForThread(db, threadId);
