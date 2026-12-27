@@ -136,6 +136,50 @@ describe("a stated reset that arrives during a pause", () => {
 	});
 });
 
+describe("a request that is sent again", () => {
+	it("ends a pause whose failures were sent before the second call", () => {
+		const request = open();
+		open().recordRouteFailure(ROUTE, server);
+		request.markSent();
+		request.recordRouteSuccess(ROUTE);
+		expect(state().status).toBe("healthy");
+	});
+
+	it("fails after a request sent between its two calls", () => {
+		const request = open();
+		const between = open();
+		request.markSent();
+		request.recordRouteFailure(ROUTE, server);
+		between.recordRouteSuccess(ROUTE);
+		expect(state().status).toBe("backoff");
+	});
+
+	it("keeps its own trial and never takes over another one", () => {
+		pauseThenExpire();
+		const trial = claim();
+		trial.markSent();
+		expect(trial.mayResend(ROUTE)).toBe(true);
+		trial.releaseRouteTrial();
+		claim();
+		trial.markSent();
+		expect(trial.mayResend(ROUTE)).toBe(false);
+		trial.recordRouteSuccess(ROUTE);
+		trial.releaseRouteTrial();
+		expect(state()).toMatchObject(BUSY);
+	});
+
+	it("may not be sent after a newer pause or to a replaced backend", () => {
+		const paused = open();
+		router.recordRouteFailure(ROUTE, server);
+		expect(paused.mayResend(ROUTE)).toBe(false);
+		expirePause();
+		const replaced = open();
+		expect(replaced.mayResend(ROUTE)).toBe(true);
+		reregister();
+		expect(replaced.mayResend(ROUTE)).toBe(false);
+	});
+});
+
 describe("a success during or after a pause", () => {
 	it("counts when the pause it was sent in expired meanwhile", () => {
 		router.recordRouteFailure(ROUTE, server);

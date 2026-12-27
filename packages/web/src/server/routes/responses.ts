@@ -222,6 +222,7 @@ export function createResponsesRoutes(
 
 		const createStream = (): AsyncIterable<StreamChunk> => {
 			const active = current;
+			routeRequest.markSent();
 			if (active.kind === "local") {
 				const thinking = active.thinkingConfig;
 				const localEffort = effort ?? active.effort;
@@ -283,7 +284,7 @@ export function createResponsesRoutes(
 
 		/**
 		 * Whether the current route may get the same request again (#997, #1000). A
-		 * claimed half-open trial is one request. A local route gets a retry only while
+		 * claimed half-open trial gets no such retry. A local route gets a retry only while
 		 * it is healthy: one that is cooling down waits for its trial, and one past its
 		 * backoff belongs to the request that claims it. A remote route's executor
 		 * keeps its own health, so only a trial or a stated reset stops a retry there.
@@ -365,13 +366,14 @@ export function createResponsesRoutes(
 
 		/**
 		 * Replace a rejected credential (#1003). True when the same request may go out
-		 * once more: never after output, and not on a claimed trial, which stays one
-		 * request. There the next request uses the new credential.
+		 * once more: never after output, nor once another request has the route's trial.
+		 * A trial this request holds goes on, and the second call's outcome settles it.
 		 */
 		const refreshCredential = async (hasOutput: boolean): Promise<boolean> => {
 			const { signal } = c.req.raw;
 			refreshed = await routeRequest.refreshAuth(signal);
-			if (!refreshed || hasOutput || signal.aborted || !mayRetryRoute()) return false;
+			if (!refreshed || hasOutput || signal.aborted) return false;
+			if (!routeRequest.mayResend(current.modelId)) return false;
 			// From here the retry's own outcome counts.
 			refreshed = false;
 			return true;

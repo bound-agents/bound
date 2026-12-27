@@ -65,6 +65,7 @@ class ScriptedBackend implements LLMBackend {
 	}
 	async refreshAuth(): Promise<boolean> {
 		this.refreshCalls++;
+		if (this.refreshResult) this.behaviour = "ok";
 		return this.refreshResult;
 	}
 }
@@ -425,8 +426,19 @@ describe("RelayProcessor relayed inference records executor route health", () =>
 		const backend = new ScriptedBackend(new LLMError("expired", "copilot", 401));
 		backend.refreshResult = true;
 		const router = routerWith(backend);
-		const { id } = insertInference();
-		await runUntilResponse(processorFor(router), id, "error");
+		const { streamId } = insertInference();
+		const handle = processorFor(router).start(10);
+		try {
+			await waitFor(
+				() =>
+					db
+						.query("SELECT 1 FROM durable_work WHERE stream_id = ? AND kind = 'stream_end'")
+						.get(streamId) !== null,
+				{ message: "the request was not answered after the refresh" },
+			);
+		} finally {
+			handle.stop();
+		}
 		expect(backend.refreshCalls).toBe(1);
 		expect(router.getRouteHealthState("opus").status).toBe("healthy");
 	});

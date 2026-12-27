@@ -639,12 +639,38 @@ describe("local route health (#1000)", () => {
 			expect(usageRows()).toMatchObject([{ status: "aborted" }]);
 		});
 
-		it("keeps a trial to one request and frees it", async () => {
+		it("is replaced during a trial, which then restores the route", async () => {
 			const { router, state } = setup(works, fail(401), ok);
 			halfOpen(router);
+			expect((await post(router)).status).toBe(200);
+			expect(state.calls).toBe(2);
+			expect(health(router).status).toBe("healthy");
+		});
+
+		it.each([401, 503])("counts a trial once when the second call gets a %i", async (status) => {
+			const { router, state, refreshAuth } = setup(works, fail(401), fail(status));
+			halfOpen(router);
 			expect((await post(router)).status).toBe(502);
-			expect(state.calls).toBe(1);
-			expect(health(router)).toMatchObject(FREE);
+			expect(state.calls).toBe(2);
+			expect(refreshAuth).toHaveBeenCalledTimes(1);
+			expect(health(router)).toMatchObject({ status: "backoff", consecutive_failures: 2 });
+		});
+
+		it("is not used for a second call once another request has the trial", async () => {
+			let router: ModelRouter | undefined;
+			const made = setup(
+				async () => {
+					if (router) claimElsewhere(router);
+					return true;
+				},
+				fail(401),
+				ok,
+			);
+			router = made.router;
+			halfOpen(router);
+			expect((await post(router)).status).toBe(502);
+			expect(made.state.calls).toBe(1);
+			expect(health(router)).toMatchObject(BUSY);
 		});
 
 		it("does not send the request again after output", async () => {
@@ -798,6 +824,20 @@ describe("local route health (#1000)", () => {
 		await post(router, extra);
 		expect(state.calls).toBe(1);
 		expect(health(router).status).toBe("healthy");
+	});
+
+	it("orders a failed retry by when it was sent (#1003)", async () => {
+		const { backend } = driver(fail(503));
+		const router = routerOf(backend);
+		let between: ReturnType<ModelRouter["openRouteRequest"]> | undefined;
+		onWait = () => {
+			between ??= router.openRouteRequest({ keys: ["route-0"], backend });
+		};
+		await post(router);
+		expect(health(router).status).toBe("backoff");
+		// Sent before the call that failed last, so it proves nothing about the route now.
+		between?.recordRouteSuccess("route-0");
+		expect(health(router).status).toBe("backoff");
 	});
 
 	it("counts ten parallel failures as one", async () => {
@@ -1226,6 +1266,28 @@ describe("a relayed heartbeat (#997)", () => {
 				consecutive_failures: 1,
 			});
 			expect(router.getRouteHealthState(B).status).toBe("healthy");
+		});
+
+		it("does not count a relayed failure after a reload (#1003)", async () => {
+			const router = remoteRouter("peer-a");
+			const pending = post(router);
+			await request(0);
+			router.reload({
+				default: "other",
+				backends: [
+					{
+						id: "other",
+						provider: "openai-compatible",
+						model: "m2",
+						baseUrl: "http://127.0.0.1:1/v1",
+						apiKey: "test",
+						contextWindow: 128_000,
+					},
+				],
+			});
+			await serve(0, driver(fail(401)).backend);
+			expect((await pending).status).toBe(502);
+			expect(router.getRouteHealthState(A).status).toBe("healthy");
 		});
 
 		it("does not blame a healthy route for a bad request", async () => {

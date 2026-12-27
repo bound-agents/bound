@@ -116,34 +116,67 @@ export interface RouteRequestOptions {
  *   if that pause has expired since. It also ends a pause that began later if every
  *   failure known in it was sent before this request, unless the provider stated a
  *   reset: the route has then served a newer request than the ones it failed.
- * - Nothing counts once the router has replaced the backend, but a trial this
- *   request holds is still freed.
+ * - Nothing counts once the router has replaced the backend or, for a remote route,
+ *   has been reloaded. A trial this request holds is still freed.
  */
 export class RouteRequest {
 	private readonly startStates: Map<string, RouteHealthState>;
 	private readonly startPauses: Map<string, RouteHealthState | null>;
-	private readonly order: number;
-	private readonly authRefreshesSeen: number;
+	private readonly startResets: number;
+	private order = 0;
+	private authRefreshesSeen = 0;
 
 	constructor(
 		private readonly router: Pick<
 			ModelRouter,
 			"recordRouteFailure" | "recordRouteSuccess" | "releaseRouteTrial" | "tryGetBackend"
 		>,
-		private readonly health: Pick<RouteHealth, "getState" | "getPause" | "addReset">,
+		private readonly health: Pick<RouteHealth, "getState" | "getPause" | "addReset" | "resets">,
 		private readonly refreshes: AuthRefreshes,
 		private readonly requests: RouteRequestOrder,
 		private readonly opts: RouteRequestOptions,
 	) {
 		this.startStates = new Map(opts.keys.map((key) => [key, health.getState(key)]));
 		this.startPauses = new Map(opts.keys.map((key) => [key, health.getPause(key)]));
-		this.order = requests.next();
-		this.authRefreshesSeen = opts.backend ? refreshes.finished(opts.backend) : 0;
+		this.startResets = health.resets;
+		this.noteSent();
 	}
 
-	/** Whether the router still serves this route with the backend the request used. */
+	private noteSent(): void {
+		const { backend } = this.opts;
+		this.order = this.requests.next();
+		this.authRefreshesSeen = backend ? this.refreshes.finished(backend) : 0;
+	}
+
+	/**
+	 * Call just before each provider call of a request that may send several. The outcome is
+	 * then judged by when that call was sent. A trial stays the one claimed at the start.
+	 */
+	markSent(): void {
+		this.noteSent();
+		for (const key of this.opts.keys) {
+			if (key === this.opts.trialKey) continue;
+			this.startStates.set(key, this.health.getState(key));
+			this.startPauses.set(key, this.health.getPause(key));
+		}
+	}
+
+	/**
+	 * Whether the same request may go out again after its credential was replaced: on a healthy
+	 * route, on the trial it holds, or on a half-open route nobody has touched since.
+	 */
+	mayResend(id: string): boolean {
+		if (!this.isCurrent(id)) return false;
+		const state = this.health.getState(id);
+		if (state.status !== "half_open") return state.status === "healthy";
+		return state === this.startStates.get(id) && !this.isOthersTrial(id, state);
+	}
+
+	/** Whether the route is still the one the request used: same backend, or no reload since. */
 	private isCurrent(id: string): boolean {
-		return this.opts.backend === undefined || this.router.tryGetBackend(id) === this.opts.backend;
+		const { backend } = this.opts;
+		if (backend === undefined) return this.health.resets === this.startResets;
+		return this.router.tryGetBackend(id) === backend;
 	}
 
 	/**

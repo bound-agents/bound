@@ -383,9 +383,159 @@ describe("credential refresh in the relay executor (#1003)", () => {
 		serve(router);
 		const requests = Array.from({ length: 3 }, () => peerRequest());
 		await called(backend, 3);
-		for (const settle of backend.calls) settle(rejected(401));
+		for (const settle of backend.calls.slice(0, 3)) settle(rejected(401));
+		await called(backend, 6);
+		for (const settle of backend.calls.slice(3)) settle(null);
 		await Promise.all(requests.map((request) => request.answered()));
 		expect(refreshes).toBe(1);
 		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
+	/** A backend whose n-th call gives the n-th result; the last one repeats. */
+	function scripted(...results: Array<Error | StreamChunk[]>) {
+		const state = { calls: 0, refreshes: 0 };
+		const next = () => results[Math.min(state.calls++, results.length - 1)] ?? [];
+		const backend: LLMBackend = {
+			async *chat() {
+				const result = next();
+				yield { type: "heartbeat" };
+				if (result instanceof Error) throw result;
+				for (const chunk of result) {
+					yield chunk;
+					if (result.length === 1) throw rejected(401);
+				}
+			},
+			capabilities: () => CAPS,
+			refreshAuth: async () => {
+				state.refreshes++;
+				return true;
+			},
+		};
+		return { backend, state, next };
+	}
+	const answers = () =>
+		db
+			.query<{ kind: string; payload: string }, []>(
+				"SELECT kind, payload FROM durable_work WHERE kind IN ('stream_chunk', 'stream_end', 'error')",
+			)
+			.all();
+	const texts = () =>
+		answers()
+			.map((row) => row.payload)
+			.join("")
+			.split('"content":"hi"').length - 1;
+
+	it.each([401, 403])("sends the request once more after a %i", async (status) => {
+		const { backend, state } = scripted(rejected(status), answer);
+		const router = routerOf(backend);
+		serve(router);
+		await peerRequest().answered();
+		expect(state).toEqual({ calls: 2, refreshes: 1 });
+		expect(answers().some((row) => row.kind === "error")).toBe(false);
+		expect(texts()).toBe(1);
+		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
+	it.each([401, 403])("pauses the route when the new credential gets a %i", async (status) => {
+		const { backend, state } = scripted(rejected(status));
+		const router = routerOf(backend);
+		serve(router);
+		await peerRequest().answered();
+		expect(state).toEqual({ calls: 2, refreshes: 1 });
+		expect(router.getRouteHealthState(ROUTE)).toMatchObject({
+			status: "backoff",
+			consecutive_failures: 1,
+			last_error_kind: "auth",
+		});
+	});
+
+	it("does not blame the route when the second call is a bad request", async () => {
+		const { backend, state } = scripted(rejected(401), rejected(400));
+		const router = routerOf(backend);
+		serve(router);
+		await peerRequest().answered();
+		expect(state.calls).toBe(2);
+		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
+	it("does not send the request again after output", async () => {
+		const { backend, state } = scripted([{ type: "text", content: "hi" }], answer);
+		const router = routerOf(backend);
+		serve(router);
+		await peerRequest().answered();
+		expect(state).toEqual({ calls: 1, refreshes: 1 });
+		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
+	it("restores a route whose pause has ended with the second call", async () => {
+		const { backend, state } = scripted(rejected(401), answer);
+		const router = routerOf(backend);
+		router.recordRouteFailure(ROUTE, { errorKind: "auth" });
+		nowMs += 30_000;
+		expect(router.getRouteHealthState(ROUTE)).toMatchObject(FREE);
+		serve(router);
+		await peerRequest().answered();
+		expect(state.calls).toBe(2);
+		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
+	it("does not send again while another request holds the trial", async () => {
+		const { backend, state } = scripted(rejected(401), answer);
+		const router = routerOf(backend);
+		let trial: unknown;
+		backend.refreshAuth = async () => {
+			trial = claimElsewhere(router);
+			return true;
+		};
+		serve(router);
+		await peerRequest().answered();
+		expect(state.calls).toBe(1);
+		expect(router.getRouteHealthState(ROUTE)).toBe(trial as never);
+	});
+
+	it("sends a decision once more", async () => {
+		const { backend, state, next } = scripted(rejected(401), answer);
+		const router = routerOf(
+			Object.assign(backend, {
+				capabilities: () => ({ ...CAPS, modality: "decision" as const }),
+				decide: async () => {
+					const result = next();
+					if (result instanceof Error) throw result;
+					return {
+						model: "m1",
+						answers: {},
+						usage: { input_tokens: 1, cache_read_tokens: null, cache_write_tokens: null },
+					} as never;
+				},
+			}),
+		);
+		serve(router);
+		await peerRequest("x", {
+			segments: [],
+			decision: { state: "s", questions: { ok: { type: "noul" } } },
+		}).answered();
+		expect(state).toEqual({ calls: 2, refreshes: 1 });
+		expect(answers().some((row) => row.kind === "error")).toBe(false);
+	});
+});
+
+describe("a usage limit without a status in the relay executor (#1003)", () => {
+	it.each([
+		["Usage limit reached (5-hour, resets in 4h)", true],
+		["OpenCode Go usage limit reached, resets in 4h", true],
+		["Tool 'usage limit reached, resets in 4h' not found", false],
+	])("%s: pauses until the reset: %p", async (message, pauses) => {
+		const backend = new AnthropicDriver({
+			apiKey: "test",
+			model: "m1",
+			contextWindow: 128_000,
+			fetch: (() => Promise.reject(new Error(message))) as unknown as typeof fetch,
+		});
+		const router = routerOf(backend);
+		serve(router);
+		await peerRequest().answered();
+		expect(router.getRouteHealthState(ROUTE)).toMatchObject(
+			pauses ? { status: "backoff", reset_backed: true } : { status: "healthy" },
+		);
 	});
 });

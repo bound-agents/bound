@@ -54,6 +54,7 @@ import type {
 } from "@bound/llm";
 import {
 	isDecisionModality,
+	isModelOutputChunk,
 	isRouteFault,
 	LLMError,
 	LLMRefusalError,
@@ -2481,6 +2482,38 @@ export class RelayProcessor {
 	}
 
 	/**
+	 * Send a peer's request, and once more if its credential was rejected and could be
+	 * replaced (#1003). It happens here because only this host holds the credential, so a
+	 * requester of any version sees one stream. Never after output, after a cancellation, or
+	 * once another request has the route's trial. `credential.renewed` then says that the
+	 * thrown rejection is about the old credential and not about the route.
+	 */
+	private async sendWithCredentialRefresh<T>(
+		routeRequest: RouteRequest,
+		backendId: string,
+		signal: AbortSignal,
+		credential: { renewed: boolean },
+		hasOutput: () => boolean,
+		send: () => Promise<T>,
+	): Promise<T> {
+		routeRequest.markSent();
+		try {
+			return await send();
+		} catch (error) {
+			if (signal.aborted || error instanceof LLMRefusalError) throw error;
+			if (classifyRouteError(error) !== "auth") throw error;
+			if (!(await routeRequest.refreshAuth(signal))) throw error;
+			if (signal.aborted || hasOutput() || !routeRequest.mayResend(backendId)) {
+				credential.renewed = true;
+				throw error;
+			}
+		}
+		this.logger.info("[relay] Credential replaced, sending the request again", { backendId });
+		routeRequest.markSent();
+		return send();
+	}
+
+	/**
 	 * Record the outcome of an inference this host executed for a peer against its
 	 * OWN route health (model-routing spec §6.1: health updates from observed local
 	 * AND relayed outcomes). The executor is the only host that sees the provider's
@@ -2495,33 +2528,34 @@ export class RelayProcessor {
 	 * (R-RT15 — the provider answered), a request the provider or the SDK rejects
 	 * (the peer could otherwise block the route for everyone), and a transport-class
 	 * error (no provider status; the fault may sit anywhere on the path and is not
-	 * evidence about the provider route). A 401/403 first tries the backend's token
-	 * refresh, up to its deadline or a cancellation; a successful refresh leaves the
-	 * route healthy.
+	 * evidence about the provider route). A 401/403 counts when the token refresh failed
+	 * or the new token was rejected too, not when the refresh worked and the request
+	 * could not be sent again ({@link sendWithCredentialRefresh}).
 	 */
-	private async recordExecutorOutcome(
+	private recordExecutorOutcome(
 		routeRequest: RouteRequest,
 		backendId: string,
 		outcome:
 			| { ok: true }
-			| { ok: false; error: unknown; signal: AbortSignal; request: readonly unknown[] },
-	): Promise<void> {
+			| {
+					ok: false;
+					error: unknown;
+					credential: { renewed: boolean };
+					request: readonly unknown[];
+			  },
+	): void {
 		try {
 			if (outcome.ok) {
 				routeRequest.recordRouteSuccess(backendId);
 				return;
 			}
-			const { error, signal } = outcome;
-			if (error instanceof LLMRefusalError) return;
+			const { error, credential } = outcome;
+			if (credential.renewed || error instanceof LLMRefusalError) return;
 			const errorKind = classifyRouteError(error);
 			if (errorKind === "transport" || errorKind === "payload_too_large") return;
 			if (!isRouteFault(error, errorKind)) return;
 			// This class rests on wording alone, which a provider may only be quoting.
 			if (errorKind === "model_unavailable" && namesRetentionMode(outcome.request)) return;
-			if (errorKind === "auth") {
-				const refreshed = await routeRequest.refreshAuth(signal);
-				if (refreshed || signal.aborted) return;
-			}
 			routeRequest.recordRouteFailure(backendId, {
 				errorKind,
 				retryAfterMs: getLlmRetryAfterMs(error),
@@ -3516,18 +3550,27 @@ export class RelayProcessor {
 			{ attributes: { "llm.model": payload.model, "llm.modality": "decision" } },
 			parentContext,
 		);
+		const credential = { renewed: false };
 		try {
 			this.logger.info("[relay] Inference started", {
 				streamId,
 				requestId: entry.id,
 				sourceSiteId: entry.source_site_id,
 			});
-			const result = await decide({
-				threadId: payload.threadId ?? `legacy-relay-${streamId}`,
-				state: decision.state,
-				questions: decision.questions as DecisionParams["questions"],
-				signal: abortController.signal,
-			});
+			const result = await this.sendWithCredentialRefresh(
+				routeRequest,
+				resolvedModelId,
+				abortController.signal,
+				credential,
+				() => false,
+				() =>
+					decide({
+						threadId: payload.threadId ?? `legacy-relay-${streamId}`,
+						state: decision.state,
+						questions: decision.questions as DecisionParams["questions"],
+						signal: abortController.signal,
+					}),
+			);
 			if (abortController.signal.aborted) {
 				this.writeResponse(entry, "error", JSON.stringify(abortedStreamError(abortController)));
 				return;
@@ -3569,16 +3612,16 @@ export class RelayProcessor {
 			this.writeStreamChunk(entry, "stream_end", streamId, seq++, [done]);
 			span.setAttribute("llm.usage.input_tokens", result.usage.input_tokens);
 			span.setStatus({ code: SpanStatusCode.OK });
-			await this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
+			this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
 		} catch (err) {
 			const error = err instanceof Error ? err : new Error(String(err));
 			span.recordException(error);
 			span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
 			if (!abortController.signal.aborted) {
-				await this.recordExecutorOutcome(routeRequest, resolvedModelId, {
+				this.recordExecutorOutcome(routeRequest, resolvedModelId, {
 					ok: false,
 					error: err,
-					signal: abortController.signal,
+					credential,
 					request: [decision],
 				});
 			}
@@ -3823,6 +3866,8 @@ export class RelayProcessor {
 			lastFlushTime = Date.now();
 		};
 		const routeRequest = openRequest();
+		const credential = { renewed: false };
+		let hasOutput = false;
 
 		// Set up scoped trace collector if trace context is present (AC5.2, AC5.3)
 		const runInferenceWithTracing = async (): Promise<void> => {
@@ -3861,105 +3906,117 @@ export class RelayProcessor {
 				routeId: this.modelRouter.getRouteId(resolvedModelId) ?? null,
 				requestedRouteId: payload.route_id ?? null,
 			});
-			const chatStream = backend.chat({
-				// Compatibility-only fallback for requests spooled before threadId existed.
-				// New producers always preserve the originating Bound thread exactly.
-				threadId: payload.threadId ?? `legacy-relay-${streamId}`,
-				messages,
-				tools: payload.tools,
-				system: payload.system,
-				max_tokens: effectiveMaxTokens,
-				temperature: payload.temperature,
-				top_p: payload.top_p,
-				tool_choice: payload.tool_choice,
-				thinking: effectiveThinking,
-				effort: effectiveEffort,
-				cache_ttl: payload.cache_ttl ?? this.modelRouter.getCacheTtl(resolvedModelId),
-				// R-RT18 / §7.3 step 2: forward the resolved fallback chain so the
-				// executing driver can run inline credit redemption on a remote turn.
-				// Without these the driver sees fallback_models === undefined and
-				// resolveFallbackTargetFromParams returns null. Not subject to the
-				// invariant #11 model-alias passthrough rule — these are logical IDs
-				// the driver compares against its own endpoint, not a backend model.
-				fallback_policy: payload.fallback_policy,
-				fallback_models: payload.fallback_models,
-				resolveFileRef: createFileRefResolver(this.db, {
-					threadId: payload.threadId,
-					taskId: payload.taskId,
-					operatorUserId: hostOperatorUserId(this.appCtx?.config),
-				}),
-				signal: abortController.signal,
-			});
+			const openStream = () =>
+				backend.chat({
+					// Compatibility-only fallback for requests spooled before threadId existed.
+					// New producers always preserve the originating Bound thread exactly.
+					threadId: payload.threadId ?? `legacy-relay-${streamId}`,
+					messages,
+					tools: payload.tools,
+					system: payload.system,
+					max_tokens: effectiveMaxTokens,
+					temperature: payload.temperature,
+					top_p: payload.top_p,
+					tool_choice: payload.tool_choice,
+					thinking: effectiveThinking,
+					effort: effectiveEffort,
+					cache_ttl: payload.cache_ttl ?? router.getCacheTtl(resolvedModelId),
+					// R-RT18 / §7.3 step 2: forward the resolved fallback chain so the
+					// executing driver can run inline credit redemption on a remote turn.
+					// Without these the driver sees fallback_models === undefined and
+					// resolveFallbackTargetFromParams returns null. Not subject to the
+					// invariant #11 model-alias passthrough rule — these are logical IDs
+					// the driver compares against its own endpoint, not a backend model.
+					fallback_policy: payload.fallback_policy,
+					fallback_models: payload.fallback_models,
+					resolveFileRef: createFileRefResolver(this.db, {
+						threadId: payload.threadId,
+						taskId: payload.taskId,
+						operatorUserId: hostOperatorUserId(this.appCtx?.config),
+					}),
+					signal: abortController.signal,
+				});
 
-			for await (const chunk of chatStream) {
-				// AC3.4: Check abort signal (cancel from requester)
-				if (abortController.signal.aborted) break;
+			const relayStream = async (): Promise<void> => {
+				for await (const chunk of openStream()) {
+					// AC3.4: Check abort signal (cancel from requester)
+					if (abortController.signal.aborted) break;
+					if (chunk.type === "error" || isModelOutputChunk(chunk)) hasOutput = true;
 
-				// Stamp authoritative cost on the done chunk before it leaves the hub
-				// under one precedence rule, shared with the local loop: explicit
-				// operator pricing wins (the hub holds the real pricing config; the
-				// initiating spoke is often hub-only mode with none), otherwise a
-				// provider-reported cost already on the chunk (e.g. the Copilot driver's
-				// catalog pricing), otherwise 0. Mirrors the per-backend hand-off pattern
-				// for cache_ttl/thinking/effort/max_tokens (CONTRIBUTING.md invariant #17).
-				let outChunk: StreamChunk = chunk;
-				if (chunk.type === "done") {
-					const backends = this.appCtx?.config.modelBackends.backends ?? [];
-					// The hub serves this turn; price it from its own catalog-resolved
-					// pricing when the operator set no explicit override. The requesting
-					// spoke is often hub-only and holds no pricing config of its own.
-					// An inline credited retry served this attempt on another model: price
-					// it against that model's local backend when this host has one.
-					const servedBackendId = chunk.served_model
-						? this.modelRouter?.resolveLocalBackendIdForHint(chunk.served_model)
-						: null;
-					const pricedModelId = servedBackendId ?? resolvedModelId;
-					const catalogPricing = this.modelRouter?.getResolvedPricing(pricedModelId);
-					const resolved = resolveTurnCost({
-						modelId: pricedModelId,
-						usage: {
-							inputTokens: chunk.usage.input_tokens,
-							outputTokens: chunk.usage.output_tokens,
-							cacheReadTokens: chunk.usage.cache_read_tokens,
-							cacheWriteTokens: chunk.usage.cache_write_tokens,
-							cacheWrite1hTokens: chunk.usage.cache_write_1h_tokens ?? null,
-							...(chunk.usage.cache_write_split !== undefined && {
-								cacheWriteSplit: chunk.usage.cache_write_split,
-							}),
-						},
-						backends,
-						providerCostUsd: chunk.cost_usd,
-						// A Copilot-driver done chunk already carries its catalog breakdown;
-						// carry it through when the provider cost wins the precedence.
-						providerBreakdown: chunk.cost_breakdown ?? null,
-						catalogPricing: catalogPricing?.pricing,
-						catalogPricingSource: catalogPricing?.source,
-					});
-					// Stamp the pricing source on the done chunk so the requester records it
-					// into turns.cost_breakdown.source (requirement 3). The source rides as a
-					// separate top-level field, independent of cost_breakdown, so it survives
-					// even when the cost has no component split (a plain-number price(turn)
-					// callback). An unknown source leaves pricing_source absent.
-					const stampedSource = resolved.source !== "unknown" ? resolved.source : undefined;
-					outChunk = resolved.breakdown
-						? {
-								...chunk,
-								cost_usd: resolved.cost ?? undefined,
-								cost_breakdown: resolved.breakdown,
-								pricing_source: stampedSource,
-							}
-						: { ...chunk, cost_usd: resolved.cost ?? undefined, pricing_source: stampedSource };
+					// Stamp authoritative cost on the done chunk before it leaves the hub
+					// under one precedence rule, shared with the local loop: explicit
+					// operator pricing wins (the hub holds the real pricing config; the
+					// initiating spoke is often hub-only mode with none), otherwise a
+					// provider-reported cost already on the chunk (e.g. the Copilot driver's
+					// catalog pricing), otherwise 0. Mirrors the per-backend hand-off pattern
+					// for cache_ttl/thinking/effort/max_tokens (CONTRIBUTING.md invariant #17).
+					let outChunk: StreamChunk = chunk;
+					if (chunk.type === "done") {
+						const backends = this.appCtx?.config.modelBackends.backends ?? [];
+						// The hub serves this turn; price it from its own catalog-resolved
+						// pricing when the operator set no explicit override. The requesting
+						// spoke is often hub-only and holds no pricing config of its own.
+						// An inline credited retry served this attempt on another model: price
+						// it against that model's local backend when this host has one.
+						const servedBackendId = chunk.served_model
+							? this.modelRouter?.resolveLocalBackendIdForHint(chunk.served_model)
+							: null;
+						const pricedModelId = servedBackendId ?? resolvedModelId;
+						const catalogPricing = this.modelRouter?.getResolvedPricing(pricedModelId);
+						const resolved = resolveTurnCost({
+							modelId: pricedModelId,
+							usage: {
+								inputTokens: chunk.usage.input_tokens,
+								outputTokens: chunk.usage.output_tokens,
+								cacheReadTokens: chunk.usage.cache_read_tokens,
+								cacheWriteTokens: chunk.usage.cache_write_tokens,
+								cacheWrite1hTokens: chunk.usage.cache_write_1h_tokens ?? null,
+								...(chunk.usage.cache_write_split !== undefined && {
+									cacheWriteSplit: chunk.usage.cache_write_split,
+								}),
+							},
+							backends,
+							providerCostUsd: chunk.cost_usd,
+							// A Copilot-driver done chunk already carries its catalog breakdown;
+							// carry it through when the provider cost wins the precedence.
+							providerBreakdown: chunk.cost_breakdown ?? null,
+							catalogPricing: catalogPricing?.pricing,
+							catalogPricingSource: catalogPricing?.source,
+						});
+						// Stamp the pricing source on the done chunk so the requester records it
+						// into turns.cost_breakdown.source (requirement 3). The source rides as a
+						// separate top-level field, independent of cost_breakdown, so it survives
+						// even when the cost has no component split (a plain-number price(turn)
+						// callback). An unknown source leaves pricing_source absent.
+						const stampedSource = resolved.source !== "unknown" ? resolved.source : undefined;
+						outChunk = resolved.breakdown
+							? {
+									...chunk,
+									cost_usd: resolved.cost ?? undefined,
+									cost_breakdown: resolved.breakdown,
+									pricing_source: stampedSource,
+								}
+							: { ...chunk, cost_usd: resolved.cost ?? undefined, pricing_source: stampedSource };
+					}
+
+					chunkBuffer.push(outChunk);
+					const chunkBytes = new TextEncoder().encode(JSON.stringify(outChunk)).byteLength;
+					bufferBytes += chunkBytes;
+
+					const elapsed = Date.now() - lastFlushTime;
+					if (elapsed >= FLUSH_INTERVAL_MS || bufferBytes >= FLUSH_BUFFER_BYTES) {
+						flush(false);
+					}
 				}
-
-				chunkBuffer.push(outChunk);
-				const chunkBytes = new TextEncoder().encode(JSON.stringify(outChunk)).byteLength;
-				bufferBytes += chunkBytes;
-
-				const elapsed = Date.now() - lastFlushTime;
-				if (elapsed >= FLUSH_INTERVAL_MS || bufferBytes >= FLUSH_BUFFER_BYTES) {
-					flush(false);
-				}
-			}
+			};
+			await this.sendWithCredentialRefresh(
+				routeRequest,
+				resolvedModelId,
+				abortController.signal,
+				credential,
+				() => hasOutput,
+				relayStream,
+			);
 
 			if (abortController.signal.aborted) {
 				// AC3.4: Write error response indicating cancellation — or, when the
@@ -3968,7 +4025,7 @@ export class RelayProcessor {
 			} else {
 				// Normal completion — final flush as stream_end (AC3.3)
 				flush(true);
-				await this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
+				this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
 			}
 		};
 
@@ -4016,10 +4073,10 @@ export class RelayProcessor {
 			// A requester cancel aborts the provider stream; the resulting error says
 			// nothing about the provider route, so it never touches route health.
 			if (!abortController.signal.aborted) {
-				await this.recordExecutorOutcome(routeRequest, resolvedModelId, {
+				this.recordExecutorOutcome(routeRequest, resolvedModelId, {
 					ok: false,
 					error: err,
-					signal: abortController.signal,
+					credential,
 					request: [payload, messages],
 				});
 			}

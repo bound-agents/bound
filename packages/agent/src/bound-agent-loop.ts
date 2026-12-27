@@ -1209,7 +1209,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			return;
 		}
 		// A trial spans its retries. Any other call is judged by the health it starts in.
-		if (!this.routeRequest?.holdsTrial()) {
+		if (this.routeRequest?.holdsTrial()) {
+			this.routeRequest.markSent();
+		} else {
 			this.releaseClaimedTrialIfUnsettled();
 			this.routeRequest = openRouteRequest(this.modelRouter, resolution, false);
 		}

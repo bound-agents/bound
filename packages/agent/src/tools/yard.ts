@@ -923,6 +923,7 @@ function createYardHost(
 						semaphoreHeld = true;
 						const consume = async (content: string): Promise<string> => {
 							const chunks: string[] = [];
+							routeRequest.markSent();
 							const rawStream = backend.chat({
 								threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
 								messages: [{ role: "user", content }],

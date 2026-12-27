@@ -101,6 +101,8 @@ export class RouteHealth {
 	private states = new Map<string, RouteHealthState>();
 	/** The pause each half-open state came from, kept through trial claims and releases. */
 	private pauses = new WeakMap<RouteHealthState, RouteHealthState>();
+	/** How often all health was discarded. A result from before the last time is out of date. */
+	resets = 0;
 
 	constructor(private clock: () => number = Date.now) {}
 
@@ -325,5 +327,6 @@ export class RouteHealth {
 	/** Discard all health (router `reload`). */
 	reset(): void {
 		this.states.clear();
+		this.resets++;
 	}
 }

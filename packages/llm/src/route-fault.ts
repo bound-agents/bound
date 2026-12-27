@@ -1,4 +1,5 @@
 import { LLMError } from "./types";
+import { readLimitOpening } from "./usage-limit";
 
 /** SDK errors about the request's own values, raised before anything is sent. */
 const UNSENDABLE_ERROR_NAMES: ReadonlySet<unknown> = new Set([
@@ -82,8 +83,9 @@ function hasConnectionCode(err: unknown): boolean {
 
 /**
  * Whether a failure may pause the route when the request is a caller's own (#1000,
- * #1003): by its status, a connection error code, a deadline, or a listed credential
- * error. `mapError` gives a structured limit a 429. Anything else pauses nothing: a
+ * #1003): by its status, a connection error code, a deadline, a listed credential
+ * error, or a limit that states its reset and opens with a provider's own limit wording.
+ * `mapError` gives a structured limit a 429. Anything else pauses nothing: a
  * wrong pause blocks the model for everyone, while a missing one costs each request
  * its own failed attempt. `/v1/responses` and the relay executor share this rule.
  */
@@ -101,6 +103,14 @@ export function isRouteFault(err: unknown, errorKind: string): boolean {
 	if (wordingIgnored) return false;
 	if (hasConnectionCode(err)) return true;
 	const text = originalText(err);
+	if (
+		errorKind === "rate_limit" &&
+		err instanceof LLMError &&
+		Number.isFinite(err.resetsAt) &&
+		readLimitOpening(text) !== undefined
+	) {
+		return true;
+	}
 	return CONNECTION_TEXT.test(text) || DEADLINE_TEXT.test(text) || CREDENTIAL_TEXT.test(text);
 }
 

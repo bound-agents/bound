@@ -176,9 +176,9 @@ model route that is cooling down after earlier failures. It never waits more tha
 30 seconds for a provider's stated reset. A rate limit with a longer wait is returned at once.
 
 If the provider rejects a sign-in that Bound can renew, Bound renews it and sends the request once
-more, as long as the model has not produced any output. The exception is the first request Bound
-sends to test a route after a pause. That request returns the error, and the next one uses the
-renewed sign-in.
+more, as long as the model has not produced any output. The host that runs the request does this, so
+it also works for a model on another host. If the provider rejects the renewed sign-in too, Bound
+pauses the route.
 
 A request that still fails because of a limit, a rejected credential, a server error, or a
 connection problem makes Bound pause that model route, for agent turns as well as API requests.
@@ -191,7 +191,10 @@ only the route on the host that failed.
 
 A canceled or invalid request doesn't pause the route, on this host or on the host that runs it.
 Neither does an error that doesn't clearly come from the route, such as an unspecified error that
-the provider reports after it starts to respond.
+the provider reports after it starts to respond. A route that is set up incorrectly and answers every
+request with `400` or `404` isn't paused either, because those errors look the same as an invalid
+request. A `403` does pause the route, even if the provider returned it because of the request's
+content.
 
 ## Model resolution
 
