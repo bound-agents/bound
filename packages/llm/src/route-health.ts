@@ -99,6 +99,8 @@ export function computeBackoffMs(consecutiveFailures: number): number {
 export class RouteHealth {
 	/** Explicit state only for routes that are not `healthy`. Absence = healthy. */
 	private states = new Map<string, RouteHealthState>();
+	/** The pause each half-open state came from, kept through trial claims and releases. */
+	private pauses = new WeakMap<RouteHealthState, RouteHealthState>();
 
 	constructor(private clock: () => number = Date.now) {}
 
@@ -116,10 +118,43 @@ export class RouteHealth {
 				trial_in_flight: false,
 				consecutive_failures: state.consecutive_failures,
 			};
-			this.states.set(id, promoted);
+			this.replace(id, state, promoted);
 			return promoted;
 		}
 		return state;
+	}
+
+	/** Move a route within the same pause. */
+	private replace(id: string, from: RouteHealthState, to: RouteHealthState): void {
+		this.pauses.set(to, this.pauses.get(from) ?? from);
+		this.states.set(id, to);
+	}
+
+	/**
+	 * Identity of the route's current pause, which outlasts its expiry and any trial that
+	 * records nothing. Null when healthy. Each recorded failure or added reset is a new pause.
+	 */
+	getPause(id: string): RouteHealthState | null {
+		const state = this.getState(id);
+		return state.status === "healthy" ? null : (this.pauses.get(state) ?? state);
+	}
+
+	/**
+	 * Hold an already paused route until a provider's stated reset (#1003). It belongs to a
+	 * failure already counted, so `consecutive_failures` stays. It never shortens a pause.
+	 */
+	addReset(id: string, retryAfterMs: number): void {
+		const state = this.getState(id);
+		if (state.status === "healthy") return;
+		const next_trial_at = this.clock() + Math.min(retryAfterMs, RESET_WAIT_CAP_MS);
+		if (state.status === "backoff" && next_trial_at <= state.next_trial_at) return;
+		this.states.set(id, {
+			status: "backoff",
+			consecutive_failures: state.consecutive_failures,
+			next_trial_at,
+			last_error_kind: "rate_limit",
+			reset_backed: true,
+		});
 	}
 
 	/**
@@ -189,7 +224,7 @@ export class RouteHealth {
 	beginTrial(id: string): boolean {
 		const state = this.getState(id);
 		if (state.status !== "half_open" || state.trial_in_flight) return false;
-		this.states.set(id, { ...state, trial_in_flight: true });
+		this.replace(id, state, { ...state, trial_in_flight: true });
 		return true;
 	}
 
@@ -206,7 +241,7 @@ export class RouteHealth {
 	releaseTrial(id: string): void {
 		const state = this.states.get(id);
 		if (state?.status !== "half_open" || !state.trial_in_flight) return;
-		this.states.set(id, { ...state, trial_in_flight: false });
+		this.replace(id, state, { ...state, trial_in_flight: false });
 	}
 
 	/**

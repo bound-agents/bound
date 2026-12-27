@@ -28,6 +28,7 @@ import type {
 	LLMBackend,
 	ModelDeclinedOutcome,
 	ModelRouter,
+	RouteRequest,
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
@@ -129,6 +130,7 @@ import {
 	isChatOnlyFallbackModel,
 	MAX_MODEL_RECONNECT_WAIT_MS,
 	type ModelResolution,
+	openRouteRequest,
 	resolveModel,
 	resolveTargetCapabilities,
 	waitForModelResolution,
@@ -503,43 +505,30 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private yielded = false;
 	protected lastModelResolution: ModelResolution | null = null;
 	/**
-	 * The route-health key whose single per-host half-open trial slot THIS loop
-	 * claimed (#361/#549, R-RT12): the local model id for a local resolution, or
-	 * the remote route key (`relayHostRouteKey`) for a remote one. Null when the
-	 * dispatched resolution holds no
-	 * claim. Set when a `claimTrial` resolution returns `trialClaimed`; cleared
-	 * when the claim settles (recordRouteSuccess / recordRouteFailure); released
-	 * without settling on an exit that records neither — an abort, or a model
-	 * refusal that deliberately skips route-health recording.
+	 * The current model call's claim on route health (#1003). It holds the half-open
+	 * trial slot the dispatched resolution claimed (#361/#549, R-RT12), if any, and
+	 * drops a result the call no longer owns.
 	 */
-	private claimedTrialModelId: string | null = null;
+	private routeRequest: RouteRequest | null = null;
 
 	/**
-	 * Mirror the claimed half-open trial slot of the currently dispatched
-	 * resolution (#361). Releasing first means a superseded claim (refusal
-	 * substitute, failover) never leaks; releaseRouteTrial is a no-op once the
-	 * prior slot settled, so this is safe on every resolution switch.
+	 * Take over the trial slot of a newly dispatched resolution (#361). Releasing
+	 * first means a superseded claim (refusal substitute, failover) never leaks.
 	 */
 	private trackClaimedTrial(resolution: ModelResolution | null): void {
 		this.releaseClaimedTrialIfUnsettled();
-		this.claimedTrialModelId = claimedTrialKey(resolution);
-	}
-
-	/** Clear the tracked claim once it has settled via success/failure (#361). */
-	private settleClaimedTrial(modelId: string): void {
-		if (this.claimedTrialModelId === modelId) this.claimedTrialModelId = null;
+		this.routeRequest =
+			resolution === null || resolution.kind === "error"
+				? null
+				: openRouteRequest(this.modelRouter, resolution);
 	}
 
 	/**
-	 * Release a claimed half-open trial that never settled (#361, R-RT12). A
-	 * no-op when no slot is held or it already settled; releaseRouteTrial itself
-	 * is a no-op on a non-half_open route, so the loop-end backstop and the
-	 * per-switch release can both call it freely.
+	 * Release a claimed half-open trial that never settled (#361, R-RT12): an
+	 * abort, or a model refusal that skips route health. A no-op otherwise.
 	 */
 	private releaseClaimedTrialIfUnsettled(): void {
-		if (this.claimedTrialModelId === null) return;
-		this.modelRouter.releaseRouteTrial(this.claimedTrialModelId);
-		this.claimedTrialModelId = null;
+		this.routeRequest?.releaseRouteTrial();
 	}
 	/** Aborts an in-flight model-resolution wait; set only while one runs. */
 	private resolutionWaitAbort: AbortController | null = null;
@@ -1218,6 +1207,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (!resolution || resolution.kind === "error") {
 			return;
 		}
+		// A trial spans its retries. Any other call is judged by the health it starts in.
+		if (!this.routeRequest?.holdsTrial()) {
+			this.releaseClaimedTrialIfUnsettled();
+			this.routeRequest = openRouteRequest(this.modelRouter, resolution, false);
+		}
 		if (attempt === 0) {
 			this.ctx.logger.info("[agent-loop] LLM call starting", {
 				turn,
@@ -1587,10 +1581,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// thread, loop-end summary extraction) demote the route while it backs
 			// off, and a provider-reported usage-limit reset holds it out until the
 			// reset (#720).
-			const recorded = recordRemoteRouteOutcomes(this.modelRouter, outcomes);
-			if (this.claimedTrialModelId !== null && recorded.includes(this.claimedTrialModelId)) {
-				this.settleClaimedTrial(this.claimedTrialModelId);
-			}
+			if (this.routeRequest) recordRemoteRouteOutcomes(this.routeRequest, outcomes);
 			if (attempt?.delivered || this.modelCallDeliveredOutput) {
 				this.ctx.logger.warn("[agent-loop] Route failure after model output; not failing over", {
 					from: consumed,
@@ -1620,6 +1611,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					errorKind: classifyRouteError(error),
 				});
 				return null;
+			}
+			if (this.aborted) {
+				return { action: "stop", outcome: "aborted", reason: "cancelled after a route failure" };
 			}
 			if (!backedOff) {
 				// An auth refresh rotated the credentials and left the route healthy:
@@ -2112,8 +2106,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * - everything else: back off on the exponential schedule (or the exact
 	 *   Retry-After for a rate limit).
 	 *
-	 * Returns true if the route was backed off, false if an auth refresh succeeded
-	 * and the route was left healthy for an immediate retry.
+	 * The request drops a failure this call no longer owns (#1003).
+	 *
+	 * Returns false if an auth refresh succeeded and the route was left healthy for
+	 * an immediate retry, true otherwise.
 	 */
 	protected async recordRouteFailure(backendId: string, error: unknown): Promise<boolean> {
 		// A model refusal (R-RT15) is NOT a route failure: the request reached the
@@ -2132,34 +2128,31 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const retryAfterMs = getLlmRetryAfterMs(error);
 
 		if (errorKind === "auth") {
-			const backend = this.modelRouter.tryGetBackend(backendId);
 			// R-RT13: try a token refresh before tripping backoff. Attempt it at most
 			// once per backend per loop — a 401 that survives a fresh token is a real
 			// auth failure, not a stale-token blip.
-			if (backend?.refreshAuth && !this.authRefreshAttempted.has(backendId)) {
+			if (!this.authRefreshAttempted.has(backendId)) {
 				this.authRefreshAttempted.add(backendId);
-				let refreshed = false;
+				const cancel = new AbortController();
+				const subscription = this.aborted$.subscribe(() => cancel.abort());
 				try {
-					refreshed = await backend.refreshAuth();
-				} catch {
-					refreshed = false;
-				}
-				if (refreshed) {
 					// Credentials rotated: leave the route healthy so the turn retries
 					// immediately with the new token. No backoff, no advisory.
-					return false;
+					if (await this.routeRequest?.refreshAuth(cancel.signal)) return false;
+				} finally {
+					subscription.unsubscribe();
 				}
+				// A cancelled wait says nothing about the credential.
+				if (this.aborted) return true;
 			}
 			// No refresh hook, refresh already tried, or refresh failed → back off and
 			// raise a re-login advisory (human action required).
-			this.modelRouter.recordRouteFailure(backendId, { errorKind, retryAfterMs });
-			this.settleClaimedTrial(backendId);
+			this.routeRequest?.recordRouteFailure(backendId, { errorKind, retryAfterMs });
 			this.raiseRouteAdvisoryOnce(backendId, "auth", error);
 			return true;
 		}
 
-		this.modelRouter.recordRouteFailure(backendId, { errorKind, retryAfterMs });
-		this.settleClaimedTrial(backendId);
+		this.routeRequest?.recordRouteFailure(backendId, { errorKind, retryAfterMs });
 		if (errorKind === "driver_bug") {
 			this.raiseRouteAdvisoryOnce(backendId, "driver_bug", error);
 		}
@@ -2964,22 +2957,20 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// ran on the executing host and recorded success in ITS own loop; this host
 			// only tracks health for its local routes.
 			if (metrics.status === "success" && dispatchedResolution?.kind === "local") {
-				this.modelRouter.recordRouteSuccess(dispatchedResolution.modelId);
-				this.settleClaimedTrial(dispatchedResolution.modelId);
+				this.routeRequest?.recordRouteSuccess(dispatchedResolution.modelId);
 			}
 			// A remote route this host backed off recovers when it serves a turn here.
 			// Routes the same stream walked past before the serving one still failed:
 			// record each with its own outcome (#684).
-			if (metrics.status === "success" && dispatchedResolution?.kind === "remote") {
-				const recorded = recordRemoteRouteOutcomes(
-					this.modelRouter,
-					this.relayMetadataRef.failedAttempts ?? [],
-				);
-				for (const key of recorded) this.settleClaimedTrial(key);
+			if (
+				metrics.status === "success" &&
+				dispatchedResolution?.kind === "remote" &&
+				this.routeRequest
+			) {
+				recordRemoteRouteOutcomes(this.routeRequest, this.relayMetadataRef.failedAttempts ?? []);
 				const key = servedRelayRouteKey(dispatchedResolution.hosts, this.relayMetadataRef);
 				if (key !== null) {
-					this.modelRouter.recordRouteSuccess(key);
-					this.settleClaimedTrial(key);
+					this.routeRequest.recordRouteSuccess(key);
 				}
 			}
 			if (metrics.status === "success") {
@@ -4590,6 +4581,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					let current = { relay, hosts, ref: servedRef };
 					while (true) {
 						let delivered = false;
+						const request = modelRouter.openRouteRequest({
+							keys: current.hosts.map(relayHostRouteKey),
+						});
 						try {
 							let sawDone = false;
 							for await (const chunk of current.relay.chat(params)) {
@@ -4598,15 +4592,15 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 								yield chunk;
 							}
 							if (sawDone && !params.signal?.aborted) {
-								recordRemoteRouteOutcomes(modelRouter, current.ref.failedAttempts ?? []);
+								recordRemoteRouteOutcomes(request, current.ref.failedAttempts ?? []);
 								const served = servedRelayRouteKey(current.hosts, current.ref);
-								if (served !== null) modelRouter.recordRouteSuccess(served);
+								if (served !== null) request.recordRouteSuccess(served);
 							}
 							return;
 						} catch (error) {
 							if (params.signal?.aborted || !isRouteFailure(error)) throw error;
 							const attempt = getRelayAttemptInfo(error);
-							recordRemoteRouteOutcomes(modelRouter, getRelayRouteOutcomes(error, current.hosts));
+							recordRemoteRouteOutcomes(request, getRelayRouteOutcomes(error, current.hosts));
 							if (delivered || attempt?.delivered) throw error;
 							for (const key of attempt?.attemptedRouteKeys ?? current.hosts.map(relayHostRouteKey))
 								consumed.add(key);
@@ -5347,23 +5341,20 @@ function noticeIdentity(content: string): string | null {
  * Record each failed relay attempt against this host's health for that remote
  * route, with the attempt's own error class and provider reset (#684, #720).
  * An attempt that delivered output and a request-scoped 413 are not route
- * failures. Returns the route keys recorded.
+ * failures.
  */
 function recordRemoteRouteOutcomes(
-	modelRouter: Pick<ModelRouter, "recordRouteFailure">,
+	request: Pick<RouteRequest, "recordRouteFailure">,
 	outcomes: ReadonlyArray<RelayRouteOutcome>,
-): string[] {
-	const recorded: string[] = [];
+): void {
 	for (const outcome of outcomes) {
 		if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
 		if (outcome.error instanceof LLMRefusalError) continue;
-		modelRouter.recordRouteFailure(outcome.routeKey, {
+		request.recordRouteFailure(outcome.routeKey, {
 			errorKind: outcome.errorKind,
 			...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
 		});
-		recorded.push(outcome.routeKey);
 	}
-	return recorded;
 }
 
 /** The route key whose attempt delivered a relay's output, or null when unknown. */

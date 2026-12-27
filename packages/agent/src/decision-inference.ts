@@ -15,7 +15,12 @@ import { LLMRefusalError } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
-import { type ModelResolution, resolveModel, waitForModelResolution } from "./model-resolution";
+import {
+	type ModelResolution,
+	openRouteRequest,
+	resolveModel,
+	waitForModelResolution,
+} from "./model-resolution";
 import { createRelayBackend } from "./relay-backend";
 import type { TopologyRole } from "./topology";
 import { type BackendPricing, resolveTurnCost } from "./turn-pricing";
@@ -146,6 +151,7 @@ export async function runDecision(
 					request.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS,
 				);
 	const trialKey = resolution.trialClaimed ? routeKeyFor(resolution) : null;
+	const routeRequest = openRouteRequest(deps.modelRouter, resolution);
 	const tracer = trace.getTracer("bound.agent");
 	const span = tracer.startSpan(
 		resolution.kind === "local" ? "llm.decision.request" : "llm.decision.relay",
@@ -173,7 +179,7 @@ export async function runDecision(
 			...(request.signal && { signal: request.signal }),
 		});
 		if (trialKey) {
-			deps.modelRouter.recordRouteSuccess(trialKey);
+			routeRequest.recordRouteSuccess(trialKey);
 			settled = true;
 		}
 		const priced = priceDecision(deps, resolution, result);
@@ -217,7 +223,7 @@ export async function runDecision(
 			!(err instanceof LLMRefusalError) &&
 			errorKind !== "payload_too_large"
 		) {
-			deps.modelRouter.recordRouteFailure(trialKey, {
+			routeRequest.recordRouteFailure(trialKey, {
 				errorKind,
 				retryAfterMs: getLlmRetryAfterMs(err),
 			});
@@ -242,7 +248,7 @@ export async function runDecision(
 		);
 		throw err;
 	} finally {
-		if (trialKey && !settled) deps.modelRouter.releaseRouteTrial(trialKey);
+		if (!settled) routeRequest.releaseRouteTrial();
 		span.end();
 	}
 }

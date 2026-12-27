@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
 	createRelayInferenceStream,
 	getRelayAttemptInfo,
+	openRouteRequest,
 	priceTurn,
 	relayHostRouteKey,
 	resolveModel,
@@ -204,8 +205,10 @@ export function createResponsesRoutes(
 		let current = resolution;
 		const routeKeyOf = (route: typeof current) =>
 			route.kind === "local" ? route.modelId : relayHostRouteKey(route.hosts[0]);
-		// The route's health when it was picked, which includes a trial claimed then.
-		let pickedState = modelRouter.getRouteHealthState(routeKeyOf(current));
+		// This request's claim on the route's health, including a trial claimed just now.
+		let routeRequest = openRouteRequest(modelRouter, current);
+		// A rejected credential was replaced, so the failure no longer counts.
+		let refreshed = false;
 		// `messages` as well as the body: tool arguments are escaped JSON in the body.
 		const callerNamesRetention = () =>
 			/data retention mode/i.test(JSON.stringify([body, messages]));
@@ -293,11 +296,7 @@ export function createResponsesRoutes(
 		 * - Only a failure the route is to blame for counts. A request the provider or
 		 *   the SDK rejects does not, since the caller could otherwise block the model
 		 *   for everyone, and neither does an error nobody can be blamed for.
-		 * - A failure counts only if this request holds the route's trial or the route is
-		 *   healthy when it settles, so one incident counts once however many requests
-		 *   it fails.
-		 * - Another request's trial is never settled or released. Health states are
-		 *   replaced, not changed, so the same object means the same trial or pause.
+		 * Whether the outcome still counts is `RouteRequest`'s rule, as in the loop.
 		 */
 		const withRouteSettlement = (
 			attempts: AsyncIterable<StreamChunk>,
@@ -305,26 +304,15 @@ export function createResponsesRoutes(
 			const active = current;
 			const signal = c.req.raw.signal;
 			const routeKey = routeKeyOf(active);
-			const startState = pickedState;
-			const holdsTrial = () =>
-				active.trialClaimed === true && modelRouter.getRouteHealthState(routeKey) === startState;
 			let lastError: unknown;
-			let refreshed = false;
 			async function* observed(): AsyncIterable<StreamChunk> {
 				try {
 					yield* attempts;
 				} catch (err) {
 					lastError = err;
-					if (active.kind === "local" && !signal.aborted && isAuthFailure(err)) {
-						// As on a relay executor: a rotated credential leaves the route healthy.
-						refreshed = (await active.backend.refreshAuth?.().catch(() => false)) ?? false;
-					}
 					throw err;
 				}
 			}
-			const release = () => {
-				if (holdsTrial()) modelRouter.releaseRouteTrial(routeKey);
-			};
 			const recordFailure = (
 				key: string,
 				info: Parameters<ModelRouter["recordRouteFailure"]>[1],
@@ -333,26 +321,18 @@ export function createResponsesRoutes(
 				if (!isRouteFault(error, info.errorKind)) return;
 				// This class rests on wording alone, which a provider may only be quoting.
 				if (info.errorKind === "model_unavailable" && callerNamesRetention()) return;
-				const owns = key === routeKey && holdsTrial();
-				if (owns || modelRouter.getRouteHealthState(key).status === "healthy") {
-					modelRouter.recordRouteFailure(key, info);
-				}
+				routeRequest.recordRouteFailure(key, info);
 			};
 			return withRouteTrialSettlement(
 				observed(),
 				{
-					releaseRouteTrial: release,
+					releaseRouteTrial: () => routeRequest.releaseRouteTrial(),
 					recordRouteSuccess: () => {
 						// With several hosts the relay does not say which one served, so the
-						// trial is only released. Without a trial, a success ends only the
-						// pause the request was sent in, which happens on a remote route.
+						// trial is only released.
 						const isKnown = active.kind === "local" || active.hosts.length === 1;
-						const state = modelRouter.getRouteHealthState(routeKey);
-						const isSamePause = state.status === "backoff" && state === startState;
-						if (isKnown && (holdsTrial() || isSamePause)) {
-							modelRouter.recordRouteSuccess(routeKey);
-						}
-						release();
+						if (isKnown) routeRequest.recordRouteSuccess(routeKey);
+						routeRequest.releaseRouteTrial();
 					},
 					recordRouteFailure: (_key, info) => {
 						if (active.kind === "local") {
@@ -364,12 +344,26 @@ export function createResponsesRoutes(
 							}
 						}
 						// Frees a claimed trial that recorded nothing; otherwise a no-op.
-						release();
+						routeRequest.releaseRouteTrial();
 					},
 				},
 				routeKey,
 				{ signal },
 			);
+		};
+
+		/**
+		 * Replace a rejected credential (#1003). True when the same request may go out
+		 * once more: never after output, and not on a claimed trial, which stays one
+		 * request. There the next request uses the new credential.
+		 */
+		const refreshCredential = async (hasOutput: boolean): Promise<boolean> => {
+			const { signal } = c.req.raw;
+			refreshed = await routeRequest.refreshAuth(signal);
+			if (!refreshed || hasOutput || signal.aborted || !mayRetryRoute()) return false;
+			// From here the retry's own outcome counts.
+			refreshed = false;
+			return true;
 		};
 
 		/**
@@ -417,7 +411,8 @@ export function createResponsesRoutes(
 				error: formatError(error),
 			});
 			current = next;
-			pickedState = modelRouter.getRouteHealthState(routeKeyOf(next));
+			routeRequest = openRouteRequest(modelRouter, next);
+			refreshed = false;
 			return true;
 		};
 
@@ -432,6 +427,7 @@ export function createResponsesRoutes(
 						withTransientRetry(createStream, {
 							maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
 							mayRetry: mayRetryRoute,
+							refreshCredential,
 							describeRoute: () =>
 								current.kind === "local"
 									? { model: current.modelId }
@@ -1645,13 +1641,15 @@ function isTransientStatus(statusCode?: number): boolean {
  * output, so it re-throws. A heartbeat is not output (#997). A stated wait of up
  * to 30 s is respected. After a longer one a 429 is returned at once, since a
  * retry would only hit the limit again. Any other error uses the normal backoff.
- * `mayRetry` is asked before and after the wait.
+ * `mayRetry` is asked before and after the wait. A rejected credential is replaced
+ * once, and `refreshCredential` says whether to send the request again (#1003).
  */
 async function* withTransientRetry(
 	createStream: () => AsyncIterable<StreamChunk>,
 	opts: {
 		maxRetries: number;
 		mayRetry: () => boolean;
+		refreshCredential: (hasOutput: boolean) => Promise<boolean>;
 		describeRoute: () => Record<string, unknown>;
 		signal?: AbortSignal;
 		log: Logger;
@@ -1659,6 +1657,7 @@ async function* withTransientRetry(
 ): AsyncIterable<StreamChunk> {
 	let attempt = 0;
 	let outputYielded = false;
+	let credentialTried = false;
 	while (true) {
 		const stream = createStream();
 		try {
@@ -1668,6 +1667,11 @@ async function* withTransientRetry(
 			}
 			return;
 		} catch (err) {
+			if (isAuthFailure(err) && !credentialTried && !opts.signal?.aborted) {
+				credentialTried = true;
+				if (await opts.refreshCredential(outputYielded)) continue;
+				throw err;
+			}
 			if (outputYielded) throw err;
 			if (attempt >= opts.maxRetries) throw err;
 			const llmErr = err instanceof LLMError ? err : null;
@@ -1851,7 +1855,14 @@ function describeFailure(err: unknown): ResponsesFailure {
 		};
 	}
 	const message = err instanceof Error ? err.message : String(err);
-	const type = isUnsendableRequest(err) ? "invalid_request_error" : classifyErrorType(message);
+	// A rejected key or a server fault is never the caller's, whatever its text says (#1003).
+	const isUpstreamFault =
+		statusCode === 401 || statusCode === 403 || (statusCode !== undefined && statusCode >= 500);
+	const type = isUpstreamFault
+		? "server_error"
+		: isUnsendableRequest(err)
+			? "invalid_request_error"
+			: classifyErrorType(message);
 	// A 413 that calls the prompt too long stays a 400, like the same error with any other status.
 	if (statusCode === 413 && type !== "invalid_request_error") {
 		return {

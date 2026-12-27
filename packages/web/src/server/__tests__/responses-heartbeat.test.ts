@@ -264,7 +264,15 @@ async function withConnection(
 			kind === "header deadline"
 				? compatible(`http://${origin}/v1`, createLoggingFetch(quiet, "m", 50))
 				: kind === "dns"
-					? compatible("http://bound-test.invalid/v1")
+					? // What fetch raises for an unknown name, without asking a resolver (#1003).
+						compatible("http://bound-test.invalid/v1", (() =>
+							Promise.reject(
+								Object.assign(new TypeError("getaddrinfo ENOTFOUND bound-test.invalid"), {
+									code: "ENOTFOUND",
+									errno: -3008,
+									syscall: "getaddrinfo",
+								}),
+							)) as unknown as typeof fetch)
 					: compatible(`${kind === "tls" ? "https" : "http"}://${origin}/v1`),
 		);
 	} finally {
@@ -543,12 +551,108 @@ describe("local route health (#1000)", () => {
 		["backs off after a 401 when no refresh works", false, "backoff"],
 		["keeps the route when a refresh works", true, "healthy"],
 	])("%s", async (_name, refreshed, expected) => {
-		const { backend } = driver(fail(401, "Bad key"));
+		const { backend } = driver(fail(401, "Bad key"), ok);
 		const refreshAuth = mock(async () => refreshed);
 		const router = routerOf(Object.assign(backend, { refreshAuth }));
 		await post(router);
 		expect(refreshAuth).toHaveBeenCalledTimes(1);
 		expect(health(router).status).toBe(expected);
+	});
+
+	describe("a rejected credential (#1003)", () => {
+		const setup = (refresh: () => Promise<boolean>, ...replies: Parameters<typeof driver>) => {
+			const { backend, state } = driver(...replies);
+			const refreshAuth = mock(refresh);
+			return {
+				state,
+				refreshAuth,
+				router: routerOf(Object.assign(backend, { refreshAuth })),
+			};
+		};
+		const works = async () => true;
+
+		it.each([401, 403])("is replaced after a %i and the request sent once more", async (status) => {
+			const { router, state, refreshAuth } = setup(works, fail(status), ok);
+			expect((await post(router)).status).toBe(200);
+			expect(state.calls).toBe(2);
+			expect(refreshAuth).toHaveBeenCalledTimes(1);
+			expect(health(router).status).toBe("healthy");
+		});
+
+		it("pauses the route when the new credential is rejected too", async () => {
+			const { router, state, refreshAuth } = setup(works, fail(401));
+			expect((await post(router)).status).toBe(502);
+			expect(state.calls).toBe(2);
+			expect(refreshAuth).toHaveBeenCalledTimes(1);
+			expect(health(router)).toMatchObject({ status: "backoff", consecutive_failures: 1 });
+		});
+
+		it("is replaced once for requests rejected together", async () => {
+			const replies = [...Array.from({ length: 5 }, () => fail(401)), ok];
+			const { router, state, refreshAuth } = setup(works, ...replies);
+			const all = await Promise.all(Array.from({ length: 5 }, () => post(router)));
+			expect(all.map((res) => res.status)).toEqual([200, 200, 200, 200, 200]);
+			expect(refreshAuth).toHaveBeenCalledTimes(1);
+			expect(state.calls).toBe(10);
+		});
+
+		it("does not wait past the deadline for a refresh", async () => {
+			const { router, state } = setup(() => new Promise(() => {}), fail(401));
+			expect((await post(router)).status).toBe(502);
+			expect(delays).toEqual([30_000]);
+			expect(state.calls).toBe(1);
+			expect(health(router).status).toBe("backoff");
+		});
+
+		it("stops when the client disconnects during a refresh", async () => {
+			const client = new AbortController();
+			const { router, state } = setup(async () => {
+				client.abort();
+				return true;
+			}, fail(401));
+			await post(router, {}, client.signal);
+			expect(state.calls).toBe(1);
+			expect(health(router).status).toBe("healthy");
+			expect(usageRows()).toMatchObject([{ status: "aborted" }]);
+		});
+
+		it("keeps a trial to one request and frees it", async () => {
+			const { router, state } = setup(works, fail(401), ok);
+			halfOpen(router);
+			expect((await post(router)).status).toBe(502);
+			expect(state.calls).toBe(1);
+			expect(health(router)).toMatchObject(FREE);
+		});
+
+		it("does not send the request again after output", async () => {
+			const { router, state } = setup(
+				works,
+				sse(START + TEXT + errorFrame("authentication_error", "expired")),
+				ok,
+			);
+			await post(router);
+			expect(state.calls).toBe(1);
+		});
+	});
+
+	it("does not blame a reloaded backend for the old one's failure (#1003)", async () => {
+		const { router, pending, reply } = await inFlight();
+		router.reload({
+			default: "route-0",
+			backends: [
+				{
+					id: "route-0",
+					provider: "openai-compatible",
+					model: "m1",
+					baseUrl: "http://127.0.0.1:1/v1",
+					apiKey: "test",
+					contextWindow: 128_000,
+				},
+			],
+		});
+		reply.resolve(fail(400, RETENTION)());
+		await pending;
+		expect(health(router).status).toBe("healthy");
 	});
 
 	describe("a request that no provider saw", () => {
@@ -796,6 +900,18 @@ describe("the status of a failed non-streaming request (#997)", () => {
 			}
 			expect(error).toHaveBeenCalledTimes(2);
 			expect(JSON.stringify(error.mock.calls)).toContain("org-secret");
+		},
+	);
+
+	it.each([401, 403, 500, 502])(
+		"does not turn a %i into a 400 because its text names the context window (#1003)",
+		async (status) => {
+			const router = routerOf(
+				driver(fail(status, "context window service failed for org-secret")).backend,
+			);
+			const res = await post(router);
+			expect(res.status).toBe(502);
+			expect(await res.text()).not.toContain("org-secret");
 		},
 	);
 

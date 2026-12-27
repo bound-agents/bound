@@ -16,6 +16,7 @@ import {
 	LLMRefusalError,
 	type ModelRouter,
 	normalizeModelKey,
+	type RouteRequest,
 	type StreamChunk,
 } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
@@ -227,6 +228,30 @@ function buildLocalResolution(
 }
 
 /**
+ * Open the request that owns this resolution's route health (#1003), with the
+ * half-open trial the resolution claimed unless `withTrial` is false. Call it in
+ * the same tick as the resolution, before anything else can change the trial.
+ */
+export function openRouteRequest(
+	modelRouter: Pick<ModelRouter, "openRouteRequest">,
+	resolution: Exclude<ModelResolution, { kind: "error" }>,
+	withTrial = true,
+): RouteRequest {
+	const claimed = withTrial && resolution.trialClaimed === true;
+	if (resolution.kind === "local") {
+		return modelRouter.openRouteRequest({
+			keys: [resolution.modelId],
+			trialKey: claimed ? resolution.modelId : null,
+			backend: resolution.backend,
+		});
+	}
+	return modelRouter.openRouteRequest({
+		keys: resolution.hosts.map(relayHostRouteKey),
+		trialKey: claimed ? resolution.trialRouteKey : null,
+	});
+}
+
+/**
  * Wrap a local inference stream so a claimed half-open trial (#361, R-RT12)
  * settles exactly once. A clean completion records route SUCCESS (promoting a
  * recovering route to healthy); a provider failure records route FAILURE
@@ -238,7 +263,10 @@ function buildLocalResolution(
  */
 export async function* withRouteTrialSettlement(
 	stream: AsyncIterable<StreamChunk>,
-	modelRouter: Pick<ModelRouter, "recordRouteSuccess" | "recordRouteFailure" | "releaseRouteTrial">,
+	modelRouter: Pick<
+		RouteRequest,
+		"recordRouteSuccess" | "recordRouteFailure" | "releaseRouteTrial"
+	>,
 	modelId: string,
 	opts?: { signal?: AbortSignal },
 ): AsyncIterable<StreamChunk> {
@@ -284,14 +312,7 @@ export async function* withRouteTrialSettlement(
  */
 export function wrapLocalBackendLazyTrialClaim(
 	backend: LLMBackend,
-	modelRouter: Pick<
-		ModelRouter,
-		| "recordRouteSuccess"
-		| "recordRouteFailure"
-		| "releaseRouteTrial"
-		| "canTrialRoute"
-		| "getRouteHealthState"
-	>,
+	modelRouter: Pick<ModelRouter, "openRouteRequest" | "canTrialRoute" | "getRouteHealthState">,
 	modelId: string,
 ): LLMBackend {
 	async function* claimThenChat(
@@ -306,15 +327,20 @@ export function wrapLocalBackendLazyTrialClaim(
 			yield* target.chat(params);
 			return;
 		}
+		const request = modelRouter.openRouteRequest({
+			keys: [modelId],
+			trialKey: modelId,
+			backend: target,
+		});
 		let stream: AsyncIterable<StreamChunk>;
 		try {
 			stream = target.chat(params);
 		} catch (err) {
 			// A synchronous chat() throw never reaches the settlement wrapper.
-			modelRouter.releaseRouteTrial(modelId);
+			request.releaseRouteTrial();
 			throw err;
 		}
-		yield* withRouteTrialSettlement(stream, modelRouter, modelId, { signal: params.signal });
+		yield* withRouteTrialSettlement(stream, request, modelId, { signal: params.signal });
 	}
 	return new Proxy(backend, {
 		get(target, prop, receiver) {

@@ -175,6 +175,11 @@ output. After text, reasoning, or a tool call, it returns the error instead. It 
 model route that is cooling down after earlier failures. It never waits more than
 30 seconds for a provider's stated reset. A rate limit with a longer wait is returned at once.
 
+If the provider rejects a sign-in that Bound can renew, Bound renews it and sends the request once
+more, as long as the model has not produced any output. The exception is the first request Bound
+sends to test a route after a pause. That request returns the error, and the next one uses the
+renewed sign-in.
+
 A request that still fails because of a limit, a rejected credential, a server error, or a
 connection problem makes Bound pause that model route, for agent turns as well as API requests.
 Until the pause ends, Bound uses another route for the model if there is one. Otherwise it returns

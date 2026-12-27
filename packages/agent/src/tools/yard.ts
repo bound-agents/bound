@@ -15,6 +15,7 @@ import { z } from "zod";
 import { runDecision } from "../decision-inference";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
+	openRouteRequest,
 	resolveModel,
 	waitForModelResolution,
 	withRouteTrialSettlement,
@@ -825,6 +826,7 @@ function createYardHost(
 					// taken over yet. The finally below releases it on ANY exit before a stream
 					// runs (a throw building the prompt, a semaphore rejection, an abort).
 					let trialPending = settlesRouteHealth && localTrialModelId !== null;
+					const routeRequest = openRouteRequest(modelRouter, resolution);
 					let semaphoreHeld = false;
 					try {
 						// Local resolution chats in-process; remote wraps the inference
@@ -887,7 +889,7 @@ function createYardHost(
 							if (ownsTrial) trialPending = false;
 							const stream =
 								ownsTrial && localTrialModelId
-									? withRouteTrialSettlement(rawStream, modelRouter, localTrialModelId, {
+									? withRouteTrialSettlement(rawStream, routeRequest, localTrialModelId, {
 											signal: scope.abort.signal,
 										})
 									: rawStream;
@@ -943,7 +945,7 @@ function createYardHost(
 						// settlement wrapper owns the claim it settles or releases it itself, so
 						// the backstop never releases a slot another caller has since claimed.
 						if (trialPending && localTrialModelId) {
-							modelRouter.releaseRouteTrial(localTrialModelId);
+							routeRequest.releaseRouteTrial();
 						}
 						if (semaphoreHeld) scope.semaphore.release();
 					}

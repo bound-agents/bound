@@ -137,7 +137,12 @@ export {
 	setCuratedMemory,
 } from "./memory-curation";
 export { loadModelBackendsConfig } from "./model-backends-config";
-export { resolveDefaultModelId, resolveModel, withRouteTrialSettlement } from "./model-resolution";
+export {
+	openRouteRequest,
+	resolveDefaultModelId,
+	resolveModel,
+	withRouteTrialSettlement,
+} from "./model-resolution";
 export {
 	claimsWithoutNotifications,
 	formatNotification,

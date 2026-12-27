@@ -12,6 +12,12 @@ import {
 	withRefusalCapture,
 } from "./refusal-capture";
 import { type RouteErrorKind, RouteHealth } from "./route-health";
+import {
+	AuthRefreshes,
+	RouteRequest,
+	type RouteRequestOptions,
+	RouteRequestOrder,
+} from "./route-request";
 import type {
 	BackendCapabilities,
 	BackendConfig,
@@ -100,6 +106,8 @@ export class ModelRouter {
 	 * routes route normally. Local-only, never synced (Invariant #3).
 	 */
 	private routeHealth: RouteHealth;
+	private readonly authRefreshes = new AuthRefreshes();
+	private readonly requestOrder = new RouteRequestOrder();
 	private backendConfigs: Map<string, BackendConfig>; // backendId → raw config
 	/**
 	 * Catalog-resolved pricing per backendId (provider API or `models.dev`,
@@ -494,6 +502,14 @@ export class ModelRouter {
 			result.push({ id, capabilities: caps });
 		}
 		return result;
+	}
+
+	/**
+	 * Start a request's claim on route health. Callers that send a request record
+	 * its outcome through the result, which ignores late and repeated ones (#1003).
+	 */
+	openRouteRequest(opts: RouteRequestOptions): RouteRequest {
+		return new RouteRequest(this, this.routeHealth, this.authRefreshes, this.requestOrder, opts);
 	}
 
 	/**
