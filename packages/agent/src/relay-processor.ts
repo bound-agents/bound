@@ -13,6 +13,7 @@ import {
 	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
 	type ExecutorRunPolicy,
+	type ExecutorRunResult,
 	emitDurableWorkWritten,
 	enqueueClientToolCall,
 	enqueueMessage,
@@ -97,6 +98,7 @@ import {
 	credentialRefreshPayloadSchema,
 	describeRetiredShellTool,
 	extractTraceContext,
+	formatError,
 	guestLayerReadRequestPayloadSchema,
 	hostMcpToolsSchema,
 	hostModelsSchema,
@@ -4214,7 +4216,8 @@ export class RelayProcessor {
 					req.threadId,
 					async (shouldYield, abortSignal, onCancel) => {
 						const claimed = claimPending(this.db, req.threadId, this.siteId);
-						if (claimed.length === 0) return {};
+						// A yielded turn whose wakes are gone ends, unless another has come since (#1002).
+						if (claimed.length === 0) return { noTurn: true };
 						let acknowledgeable = claimsWithoutNotifications(claimed);
 						try {
 							// The claim takes the thread's notifications too, and their text exists
@@ -4267,13 +4270,17 @@ export class RelayProcessor {
 							// The executor handles a timeout; a cancel has settled the batch (#987).
 							if (abortSignal.aborted) return {};
 							executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
-							// The batch is settled, so the executor has nothing to reset or re-run.
+							// The batch is settled, so the executor has nothing to reset or re-run. The turn
+							// can hold a client's prompt, which fails with this error (#1002). An empty text
+							// would read as success.
+							const message =
+								formatError(error) || (error instanceof Error && error.name) || "Unknown error";
 							this.logger.error("Local intake loop failed", {
 								threadId: req.threadId,
-								error: error instanceof Error ? error.message : String(error),
+								error: message,
 							});
 							endRun();
-							return {};
+							return { error: message };
 						}
 					},
 					async () => {},
@@ -4306,7 +4313,7 @@ export class RelayProcessor {
 		shouldYield?: () => boolean,
 		abortSignal?: AbortSignal,
 		isCacheWarmPoke = false,
-	): Promise<Record<string, unknown>> {
+	): Promise<ExecutorRunResult> {
 		const entryId = req.messageId;
 		// Resolve thread's preferred model from the authoritative threads.model_hint column.
 		let threadModelId: string | undefined;
@@ -4449,6 +4456,9 @@ export class RelayProcessor {
 		return {
 			yielded: result.yielded,
 			error: result.error,
+			outcome: result.outcome,
+			abortReason: result.abortReason,
+			refusal: result.refusal,
 			messagesCreated: result.messagesCreated,
 		};
 	}

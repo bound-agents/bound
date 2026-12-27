@@ -36,6 +36,7 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 	let db: Database;
 	let bus: TypedEventEmitter;
 	let server: Awaited<ReturnType<typeof initServer>>;
+	let processor: RelayProcessor;
 	let backgroundTools: BackgroundToolManager;
 	let runs: Array<{ finish(result?: Record<string, unknown>): void; fail(error: Error): void }>;
 	let clients: BoundClient[];
@@ -70,19 +71,32 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 					auxRunner ? auxRunner() : async () => ({ summary: "", error: "the aux model failed" }),
 			},
 		);
-		return initServer({
-			appContext: {
-				db,
-				config: {
-					modelBackends: { backends: [], default: "m" },
-					allowlist: { default_web_user: "operator", users: { operator: { display_name: "Op" } } },
-				},
-				optionalConfig: {},
-				eventBus: bus,
-				logger,
-				siteId: SITE,
-				hostName: "h",
+		const appContext = {
+			db,
+			config: {
+				modelBackends: { backends: [], default: "m" },
+				allowlist: { default_web_user: "operator", users: { operator: { display_name: "Op" } } },
 			},
+			optionalConfig: {},
+			eventBus: bus,
+			logger,
+			siteId: SITE,
+			hostName: "h",
+		};
+		processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map(),
+			new ModelRouter(new Map([["m", { capabilities: () => ({}) } as LLMBackend]]), "m"),
+			logger,
+			bus,
+			appContext as never,
+			undefined,
+			new Map(),
+			factory as never,
+		);
+		return initServer({
+			appContext,
 			modelRouter: {
 				getDefaultId: () => "m",
 				getCacheTtl: () => undefined,
@@ -91,14 +105,7 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 			},
 			agentLoopFactory: factory,
 			clusterFsObj: null,
-			relayProcessor: new RelayProcessor(
-				db,
-				SITE,
-				new Map(),
-				new ModelRouter(new Map([["m", { capabilities: () => ({}) } as LLMBackend]]), "m"),
-				logger,
-				bus,
-			),
+			relayProcessor: processor,
 			oauthMcpBridge: null,
 			getMcpAppAccessToken: null,
 			ports: { webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
@@ -270,6 +277,44 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		await answered(second);
 		expect(second[0]).toContain("loop broke");
 	});
+
+	for (const [name, end, expected] of [
+		[
+			"is refused",
+			(run) => run.finish({ refusal: "Model safety filter stopped generation" }),
+			"error: Model safety filter stopped generation",
+		],
+		["throws", (run) => run.fail(new Error("loop broke")), "error: loop broke"],
+		[
+			"stalls",
+			(run) => run.finish({ outcome: "aborted", abortReason: "no agent activity" }),
+			"error: no agent activity",
+		],
+		["completes", (run) => run.finish(), "end_turn"],
+	] as Array<[string, (run: (typeof runs)[number]) => void, string]>) {
+		it(`gives a prompt its result when the platform turn that took it ${name} (#1002)`, async () => {
+			const { prompt } = acp(await connect());
+			const intake = (
+				processor as unknown as { runLocalThreadLoop(r: unknown): Promise<void> }
+			).runLocalThreadLoop({
+				threadId: THREAD,
+				messageId: "from-platform",
+				userId: "platform:discord",
+				platform: "discord",
+			});
+			await started(1);
+			const outcomes = await prompt("mine");
+			runs[0]?.finish({ outcome: "yielded", yielded: true });
+			await started(2);
+			const run = runs[1];
+			if (run) end(run);
+			await answered(outcomes);
+			await intake;
+			expect(outcomes).toHaveLength(1);
+			expect(outcomes[0]).toContain(expected);
+			expect(runs).toHaveLength(2);
+		});
+	}
 
 	it("rejects a prompt on a background aux that another host runs", async () => {
 		db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = ?", [THREAD]);
