@@ -2065,6 +2065,22 @@ export class Scheduler {
 						this.runningTasks.delete(task.id);
 						return;
 					}
+					// #969: this path builds a main loop, which must never run on an aux
+					// thread. Builds up to v0.0.354 stored usage-limit resumes for them.
+					if (boundThread?.agent_id) {
+						parkTask(
+							this.ctx.db,
+							task,
+							this.ctx.logger,
+							`task ${task.id} is bound to thread ${task.thread_id}, which belongs to an auxiliary agent; a task runs as the main agent, so it will not run there. Invoke the auxiliary agent again instead.`,
+							this.ctx.siteId,
+							leaseId,
+							"auxiliary agent thread",
+						);
+						schedulerOutcome = "parked_aux_thread";
+						this.runningTasks.delete(task.id);
+						return;
+					}
 				}
 
 				// Ownership provenance: the firing runs as the task's durable owner,

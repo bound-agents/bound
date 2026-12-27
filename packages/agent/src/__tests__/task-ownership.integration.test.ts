@@ -321,6 +321,30 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 		expect(taskRow(db, crossBound)?.error).toMatch(/bound to thread .* owned by/);
 	}, 20_000);
 
+	it("never runs a task on an aux thread, whatever its type (#969)", async () => {
+		const aux = randomUUID();
+		insertThread(db, aux, KARA, "aux");
+		db.run("UPDATE threads SET agent_id = 'worker' WHERE id = ?", [aux]);
+		const ids = ["deferred", "cron"].map((type) => {
+			const id = randomUUID();
+			insertRawTask(db, { id, type, owner_user_id: KARA, thread_id: aux });
+			return id;
+		});
+		const runs: string[] = [];
+		await runScheduler(
+			() => ids.every((id) => taskRow(db, id)?.status !== "pending" && taskRow(db, id)?.error),
+			async (config) => {
+				runs.push(config.threadId);
+			},
+		);
+		expect(runs).toEqual([]);
+		for (const id of ids) {
+			expect(taskRow(db, id)).toMatchObject({ status: "failed", run_count: 0, thread_id: aux });
+			expect(taskRow(db, id)?.error).toMatch(/auxiliary agent thread/);
+		}
+		expect(db.query("SELECT id FROM messages WHERE thread_id = ?").all(aux)).toEqual([]);
+	}, 20_000);
+
 	it("backfills a legacy webhook event task only from its producer binding", async () => {
 		const delivery = randomUUID();
 		insertThread(db, delivery, SYSTEM_TASK_OWNER, "webhook");

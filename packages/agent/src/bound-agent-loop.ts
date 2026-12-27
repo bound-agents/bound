@@ -196,6 +196,7 @@ import {
 	THINK_TOOL_DEFINITION,
 	THINK_TOOL_FORCE_AFTER,
 } from "./think-tool-force";
+import { threadReader } from "./thread-identity";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import {
 	buildOffloadMessage,
@@ -2398,15 +2399,19 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	 * Park the turn on a single-route usage limit (#387): schedule a one-shot
 	 * resume at `resetsAt` (+ jitter) on this thread, persist a developer status
 	 * message, and emit `llm:rate_limit_parked`. Returns null for errors that are
-	 * not usage limits, a terminal note when the limit cannot be parked.
+	 * not usage limits, a terminal note when the limit cannot be parked. An aux
+	 * never parks: it fails to its parent with the reset time (#969).
 	 */
 	private tryParkOnUsageLimit(
 		error: unknown,
 	): { kind: "parked"; decision: LoopTurnDecision } | { kind: "terminal"; note: string } | null {
 		const model =
 			this.logicalModelOf(this.lastModelResolution) ?? this.config.modelId ?? "the model";
-		const decision = decideRateLimitPark(error, Date.now(), this.currentParkAttempt());
+		let decision = decideRateLimitPark(error, Date.now(), this.currentParkAttempt());
 		if (decision === null) return null;
+		if (decision.kind === "park" && threadReader(this.ctx.db, this.config.threadId).agentId) {
+			decision = { kind: "terminal", reason: "aux_thread", resetsAt: decision.resetsAt };
+		}
 		if (decision.kind === "terminal") {
 			return { kind: "terminal", note: describeRateLimitTerminal(decision, model) };
 		}

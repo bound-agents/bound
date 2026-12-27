@@ -71,6 +71,8 @@ Child threads stay out of the main thread directory so internal errands do not c
 
 A background errand runs only on the host that started it. To message its agent, use that host's web UI. A message sent from another host is saved in the child thread but does not wake the agent, and an alert there names the right host.
 
+If the only route for an auxiliary agent's model reaches its usage limit, the errand fails instead of waiting for the reset. The main agent gets the error, with the reset time if the provider gave one. Ask for the errand again after the reset, or with another model.
+
 ## Coordinate multi-stage work with Yards
 
 Use a Yard when a request spans several independent scopes or benefits from distinct investigation, implementation, and review stages. Examples include auditing every package in a monorepo, applying a uniform refactor across independent directories, or comparing evidence from separate sources before deciding on edits.

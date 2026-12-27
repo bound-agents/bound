@@ -14,6 +14,7 @@ import { randomUUID } from "@bound/shared";
  * usage/rate-limit error with a known future reset time, the turn parks: a
  * one-shot deferred resume task fires on the same thread at `resetsAt` plus a
  * small jitter, instead of the turn failing outright or spinning on retries.
+ * Aux threads never park (#969): the resume would run as the main agent.
  */
 
 /** Longest wait a turn auto-parks for. A later (or unknown) reset ends the turn. */
@@ -47,7 +48,7 @@ export type RateLimitParkDecision =
 	| { kind: "park"; resetsAt: number; waitMs: number }
 	| {
 			kind: "terminal";
-			reason: "unknown_reset" | "reset_passed" | "beyond_cap" | "chain_exhausted";
+			reason: "unknown_reset" | "reset_passed" | "beyond_cap" | "chain_exhausted" | "aux_thread";
 			resetsAt?: number;
 	  };
 
@@ -224,5 +225,7 @@ export function describeRateLimitTerminal(
 			return `${model} hit its usage limit and resets at ${at}, beyond the ${RATE_LIMIT_PARK_MAX_MS / 3_600_000}h auto-park window, so the turn was not parked. Switch models or retry after the reset.`;
 		case "chain_exhausted":
 			return `${model} is still usage-limited after ${RATE_LIMIT_PARK_MAX_CHAIN} parked resumes (latest reset ${at}); the turn was not parked again. Switch models or retry after the reset.`;
+		case "aux_thread":
+			return `${model} hit its usage limit and resets at ${at}. An auxiliary agent does not wait for the reset, so the errand ended here. Invoke it again after the reset, or on another model.`;
 	}
 }
