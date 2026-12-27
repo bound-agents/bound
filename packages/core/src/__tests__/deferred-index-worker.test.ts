@@ -4,7 +4,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { buildDeferredIndexesOffThread, indexReadSql } from "../deferred-index-worker";
+import {
+	BUILD_INDEXES_SOURCE,
+	buildDeferredIndexesOffThread,
+	indexReadSql,
+} from "../deferred-index-worker";
 import { applySchema, DEFERRED_INDEXES } from "../schema";
 
 function indexNames(db: Database): string[] {
@@ -13,6 +17,17 @@ function indexNames(db: Database): string[] {
 		.all()
 		.map((row) => row.name);
 }
+
+type BuildIndexes = (
+	db: Pick<Database, "run" | "prepare">,
+	indexes: { name: string; sql: string; readSql: string | null }[],
+	pauseMs: number,
+	now: () => number,
+	sleep: (ms: number) => Promise<void>,
+) => Promise<string[]>;
+
+/** The worker's own build loop, run here so a test can supply the clock and sleep. */
+const buildIndexes = new Function(`return (${BUILD_INDEXES_SOURCE})`)() as BuildIndexes;
 
 describe("buildDeferredIndexesOffThread (#620)", () => {
 	const dirs: string[] = [];
@@ -102,37 +117,75 @@ describe("buildDeferredIndexesOffThread (#620)", () => {
 	it("leaves the write lock free between two builds (#991)", async () => {
 		const { db, path } = fileDb();
 		db.run("PRAGMA busy_timeout = 0");
-		// Left empty: the checkpoint after a large build would free the lock too.
 		db.run("CREATE TABLE big (id INTEGER PRIMARY KEY, a TEXT)");
 		db.run("CREATE TABLE probe (indexes INTEGER)");
-		let building = true;
-		const build = buildDeferredIndexesOffThread(path, {
+		const builder = new Database(path);
+		const pauses: number[] = [];
+		await buildIndexes(
+			builder,
+			[1, 2, 3].map((n) => {
+				const sql = `CREATE INDEX idx_big_${n} ON big(a, id)`;
+				return { name: `idx_big_${n}`, sql, readSql: indexReadSql(sql) };
+			}),
+			250,
+			() => 0,
+			async (ms) => {
+				pauses.push(ms);
+				// Throws SQLITE_BUSY at once if the builder still holds the lock.
+				db.run(
+					"INSERT INTO probe SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_big_%'",
+				);
+			},
+		);
+		expect(pauses).toEqual([250, 250]);
+		expect(db.query("SELECT indexes FROM probe ORDER BY rowid").values()).toEqual([[1], [2]]);
+		builder.close();
+		db.close();
+	});
+
+	it("pauses in the worker by default (#991)", async () => {
+		const { db, path } = fileDb();
+		db.run("CREATE TABLE big (id INTEGER PRIMARY KEY, a TEXT)");
+		const startedAt = performance.now();
+		await buildDeferredIndexesOffThread(path, {
 			indexes: [1, 2, 3].map((n) => ({
 				name: `idx_big_${n}`,
 				sql: `CREATE INDEX idx_big_${n} ON big(a, id)`,
 			})),
-		});
-		const done = build.done.finally(() => {
-			building = false;
-		});
-		while (building) {
-			try {
-				db.run(
-					"INSERT INTO probe SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_big_%'",
-				);
-			} catch {
-				// A build holds the lock.
-			}
-			await Bun.sleep(1);
-		}
-		await done;
-		const writes = (indexes: number) =>
-			db
-				.query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM probe WHERE indexes = ?")
-				.get(indexes)?.n;
-		expect(writes(1)).toBeGreaterThan(5);
-		expect(writes(2)).toBeGreaterThan(5);
+		}).done;
+		// Two 250 ms pauses. Only a lower bound: a stalled runner can just make it longer.
+		expect(performance.now() - startedAt).toBeGreaterThan(480);
 		db.close();
+	});
+
+	it.each([
+		{ why: "a fast first pass is enough", passes: [999], reads: 1 },
+		{ why: "a slow pass is checked, and the pages stayed", passes: [5000, 200], reads: 2 },
+		{ why: "no faster: the table does not fit in the cache", passes: [5000, 5000], reads: 2 },
+		{ why: "slower", passes: [5000, 6000], reads: 2 },
+		{ why: "faster, but not clearly", passes: [5000, 3751], reads: 2 },
+		{ why: "clearly faster", passes: [5000, 3750, 2000], reads: 3 },
+		{ why: "never more than three", passes: [9000, 6000, 3000], reads: 3 },
+	])("reads ahead $reads time(s): $why (#991)", async ({ passes, reads }) => {
+		let clock = 0;
+		const log: string[] = [];
+		const db = {
+			prepare: () => ({
+				get: () => {
+					clock += passes[log.length] ?? 0;
+					log.push("read");
+				},
+			}),
+			run: () => log.push("build"),
+		} as unknown as Database;
+		await buildIndexes(
+			db,
+			[{ name: "i", sql: "build", readSql: "read" }],
+			0,
+			() => clock,
+			async () => {},
+		);
+		expect(log).toEqual([...Array(reads).fill("read"), "build"]);
 	});
 
 	it("reads the table itself, with the index's own filter, before each build (#991)", () => {

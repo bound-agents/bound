@@ -1,6 +1,40 @@
 import { DEFERRED_INDEXES } from "./schema";
 
 /**
+ * The build loop as source text, so that the worker runs exactly what the tests
+ * run with their own clock and sleep. A string, not `Function.toString()`,
+ * because a compiled binary need not keep function source.
+ *
+ * @internal exported for tests
+ */
+export const BUILD_INDEXES_SOURCE = `
+async function buildIndexes(db, indexes, pauseMs, now, sleep) {
+	const built = [];
+	for (const index of indexes) {
+		if (built.length > 0) await sleep(pauseMs);
+		// Only shortens the time under the lock, so a failure must not stop the build.
+		// A slow pass came from disk: the OS can drop those pages again, so check. A
+		// pass that did not save a quarter of the last one's time means the pages are
+		// not staying in the cache, and another would only repeat the disk reads.
+		try {
+			let lastMs = Infinity;
+			for (let pass = 0; index.readSql && pass < 3; pass++) {
+				const startedAt = now();
+				// Raw read justification: warms the OS cache for the build; the result is not used.
+				db.prepare(index.readSql).get();
+				const tookMs = now() - startedAt;
+				if (tookMs < 1000 || tookMs > lastMs * 0.75) break;
+				lastMs = tookMs;
+			}
+		} catch {}
+		db.run(index.sql);
+		built.push(index.name);
+	}
+	return built;
+}
+`;
+
+/**
  * Worker body for {@link buildDeferredIndexesOffThread}. It runs as a Blob
  * module so a compiled `bound` binary needs no extra entrypoint; `bun:sqlite`
  * is a builtin and resolves inside the worker. It only runs the given SQL;
@@ -8,28 +42,14 @@ import { DEFERRED_INDEXES } from "./schema";
  */
 const WORKER_SOURCE = `
 import { Database } from "bun:sqlite";
+${BUILD_INDEXES_SOURCE}
 self.onmessage = async (event) => {
 	const { dbPath, indexes, busyTimeoutMs, pauseMs } = event.data;
 	let db;
 	try {
 		db = new Database(dbPath);
 		db.run("PRAGMA busy_timeout = " + Number(busyTimeoutMs));
-		const built = [];
-		for (const index of indexes) {
-			if (built.length > 0) await Bun.sleep(pauseMs);
-			// Only shortens the time under the lock, so a failure must not stop the build.
-			// A slow pass came from disk: the OS can drop those pages again, so check.
-			try {
-				for (let pass = 0; index.readSql && pass < 3; pass++) {
-					const startedAt = performance.now();
-					// Raw read justification: warms the OS cache for the build; the result is not used.
-					db.prepare(index.readSql).get();
-					if (performance.now() - startedAt < 1000) break;
-				}
-			} catch {}
-			db.run(index.sql);
-			built.push(index.name);
-		}
+		const built = await buildIndexes(db, indexes, pauseMs, () => performance.now(), Bun.sleep);
 		postMessage({ ok: true, built });
 	} catch (error) {
 		postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });

@@ -92,8 +92,10 @@ When `PRAGMA auto_vacuum` is `0` (`NONE`) on first open, `createDatabase` sets `
 
 On a table with 100,000 rows or more, `bound start` leaves missing `DEFERRED_INDEXES` out of the schema step. `buildDeferredIndexesOffThread` (`deferred-index-worker.ts`) builds them in a `Worker` once the web server listens (#620). A failed or interrupted build leaves that index missing, and the next boot tries again. SQLite holds the write lock for the whole of a `CREATE INDEX`, so other writes wait, and fail with `SQLITE_BUSY` after `busy_timeout`. Two steps shorten that wait (#991):
 
-- **Read first:** the worker reads the rows that the index needs before it takes the lock, so the build finds them in the OS cache. A pass of 1 s or more is repeated, up to three passes, because the OS can drop the pages again.
+- **Read first:** the worker reads the rows that the index needs before it takes the lock, so the build finds them in the OS cache. A pass of 1 s or more is repeated, because the OS can drop the pages again. The worker stops after three passes, or when a pass takes more than three quarters of the time of the one before it: the pages are then not staying in the cache.
 - **Pause:** the worker waits 250 ms between builds, so that a waiting write gets the lock.
+
+The price is more disk reads and a longer build. Each index reads its whole table (`NOT INDEXED`) one to three times before the build reads it again. When the table fits in the OS cache, only the first read normally comes from disk. When it does not, an index usually costs two full reads from disk before the build, and the build then reads the table again. The pauses add 250 ms for each index after the first. The worker does not save its progress within an index: a restart during the early reads or the build starts that index again, but keeps the finished ones.
 
 Sorting and writing the index still happen under the lock. A write can still time out if that takes more than 5 s, or if the table does not fit in the OS cache.
 
