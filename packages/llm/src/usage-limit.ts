@@ -5,14 +5,22 @@
  */
 
 /** An account cap: only waiting for its reset, or paying, lifts it. */
-const CAP_CODE = /^(?:usage_limit_(?:reached|exceeded)|insufficient_quota)$/i;
+const CAP_CODE = /^(?:usage_limit_(?:reached|exceeded)|insufficient_quota|\w*UsageLimitError)$/i;
 /** A request-rate throttle. */
 const THROTTLE_CODE = /^(?:rate_?limit|too_?many_?requests|throttl)/i;
 
 const CAP_TEXT =
-	/\b(?:quota|insufficient_quota|usage[ _-]limits?(?:_reached|_exceeded)?|(?:hour|hourly|daily|weekly|monthly) (?:\w+ )?limit|payment|billing|credits?)\b/i;
+	/\b(?:quota|insufficient_quota|usage[ _-]limits?(?:_reached|_exceeded)?|\w*UsageLimitError|(?:hour|hourly|daily|weekly|monthly) (?:\w+ )?limits?|payment|billing|credits?)\b/i;
 const THROTTLE_TEXT =
-	/\b(?:rate[ _-]?limit|limit will reset|too[ _]many[ _]requests|throttl(?:ed|ing)(?:[ _]?(?:exception|error))?\b)/i;
+	/\b(?:rate[ _-]?limit|limit will reset|too[ _]many[ _]requests|toomanyrequests(?:[ _]?(?:exception|error))?\b|throttl(?:ed|ing)(?:[ _]?(?:exception|error))?\b)/i;
+/**
+ * A prompt past the model's context window, by code and by wording (#748, #980).
+ * Only a determiner may stand between "exceeds" and "context window": a rate
+ * limit can be "exceeded for the 1M context window".
+ */
+const CONTEXT_LENGTH_CODE = "context_length_exceeded";
+const CONTEXT_LENGTH_TEXT =
+	/\bprompt is too long\b|\bmaximum context length\b|\bcontext_length_exceeded\b|\binput is too long\b|\bcontext window\b.*\bexceed|\bexceed(?:s|ed|ing)?\s+(?:(?:the|this|that|your|its|our|a)\s+(?:model['\u2019]s\s+)?)?context window\b/i;
 /**
  * Wording that is a usage limit only beside a reset time. Providers also say
  * "limit reached" of one oversized request.
@@ -45,6 +53,11 @@ export function isUsageLimitText(text: string, hasReset = false): boolean {
 	);
 }
 
+/** Whether text says the prompt is longer than the model's context window. */
+export function isContextLengthText(text: string): boolean {
+	return CONTEXT_LENGTH_TEXT.test(text);
+}
+
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null
 		? (value as Record<string, unknown>)
@@ -65,7 +78,9 @@ export function errorObjectOf(frame: unknown): Record<string, unknown> | undefin
 export function findUsageLimitCode(frame: unknown): UsageLimitCode | undefined {
 	const error = errorObjectOf(frame);
 	if (!error) return undefined;
-	const codes = [error.code, error.type].filter((v): v is string => typeof v === "string");
+	const codes = [error.code, error.type, error.name].filter(
+		(v): v is string => typeof v === "string",
+	);
 	const cap = codes.find((code) => CAP_CODE.test(code));
 	const code = cap ?? codes.find((candidate) => THROTTLE_CODE.test(candidate));
 	if (code === undefined) return undefined;
@@ -74,4 +89,102 @@ export function findUsageLimitCode(frame: unknown): UsageLimitCode | undefined {
 		code,
 		...(typeof error.message === "string" && { message: error.message }),
 	};
+}
+
+/** Whether a structured error's `code` or `type` says the prompt is too long. */
+export function hasContextLengthCode(frame: unknown): boolean {
+	const error = errorObjectOf(frame);
+	return error?.code === CONTEXT_LENGTH_CODE || error?.type === CONTEXT_LENGTH_CODE;
+}
+
+/** The only fields an error frame without a `type` may have beside each other. */
+const UNTYPED_ERROR_FIELDS: ReadonlySet<string> = new Set([
+	"error",
+	"message",
+	"code",
+	"status",
+	"status_code",
+	"statusCode",
+	"param",
+	"id",
+	"request_id",
+	"resets_at",
+	"reset_at",
+	"resets_in_seconds",
+	"reset_in_seconds",
+]);
+
+export interface ErrorEnvelope {
+	/** The provider's own text: an `error` title, if any, and the message. */
+	message?: string;
+	/** The message alone, when a title precedes it. */
+	detail?: string;
+	/** An HTTP status the frame states itself. */
+	statusCode?: number;
+	/** The provider rejected the request itself, so its text may repeat the input. */
+	rejectsRequest?: true;
+}
+
+/**
+ * Read a stream frame as an error envelope (#980), or undefined when it is
+ * anything else. A frame typed as another event, or with a field an error does
+ * not have, may carry model output, so none of its text is read.
+ */
+export function readErrorEnvelope(frame: unknown): ErrorEnvelope | undefined {
+	const root = asRecord(frame);
+	if (!root) return undefined;
+	if (root.type === undefined) {
+		if (!Object.keys(root).every((key) => UNTYPED_ERROR_FIELDS.has(key))) return undefined;
+	} else if (root.type !== "error" && root.type !== "response.failed") {
+		return undefined;
+	}
+	const error = errorObjectOf(root);
+	const texts = [typeof root.error === "string" ? root.error : undefined, error?.message].filter(
+		(v): v is string => typeof v === "string",
+	);
+	const statusCode = [error, root]
+		.flatMap((r) => [r?.status, r?.status_code, r?.statusCode, r?.code])
+		.map(Number)
+		.find((n) => Number.isInteger(n) && n >= 400 && n <= 599);
+	return {
+		...(texts.length > 0 && { message: texts.join(": ") }),
+		...(texts.length > 1 && { detail: texts[1] }),
+		...(statusCode !== undefined && { statusCode }),
+		...([error?.type, error?.code, root.type, root.code].some((v) =>
+			/^(?:invalid|bad)_?request/i.test(String(v)),
+		) && {
+			rejectsRequest: true as const,
+		}),
+	};
+}
+
+/**
+ * How a provider opens its own limit message. Only the opening tells it from an
+ * error that repeats someone else's text (#980), so keep the list short.
+ */
+const LIMIT_OPENING =
+	/^\s*(?:usage limit reached|you(?:['\u2019]ve| have) reached your (?:[\w.-]+ ){0,4}limits?|rate limit(?:ed)?|too many requests)\b/i;
+/** How a provider opens its own message about an oversized prompt. */
+const CONTEXT_LENGTH_OPENING =
+	/^\s*(?:your input exceeds the context window|this model['\u2019]s maximum context length|prompt is too long|input is too long)\b/i;
+/**
+ * Words and plain punctuation: nothing here can open a quotation. Modifier
+ * letters are left out because some look like quotation marks.
+ */
+const PLAIN_TEXT = /^[\p{Lu}\p{Ll}\p{Lo}\p{N}\s.,:;!()/_\u2013\u2014-]*/u;
+
+/**
+ * The start of a message that opens with limit wording, or undefined for any
+ * other message. It ends at the first character that is not plain text, so a
+ * reset inside a quotation is never part of it.
+ */
+export function readLimitOpening(text: string): string | undefined {
+	const opening = LIMIT_OPENING.exec(text)?.[0];
+	if (opening === undefined) return undefined;
+	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
+}
+
+/** Whether a message opens with a provider's own context-length wording. */
+export function opensWithContextLength(text: string): boolean {
+	return CONTEXT_LENGTH_OPENING.test(text);
 }

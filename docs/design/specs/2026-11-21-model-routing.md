@@ -205,7 +205,7 @@ type RouteHealthState =
   - If the trial succeeds, the route returns to `healthy` and `consecutive_failures` resets after 10 minutes of sustained success.
   - If the trial fails, `consecutive_failures` increments, the route re-enters `backoff` (capped at 4 hours), and the trial turn fails over immediately to the next ranked route for the same model.
 - **Error-specific handling**:
-  - `429` with `Retry-After`: wait the exact header duration.
+  - `429` with `Retry-After`: wait the exact header duration, up to 32 days.
   - Auth expiry (`401`): attempt token refresh first. Only a failed refresh places the route in backoff and raises an operator advisory, because re-login requires human action.
   - Sustained driver-bug `400`s: back off normally and emit a single operator advisory once failures persist across multiple trials, while continuing to auto-recover via half-open trials once a fix is deployed.
 

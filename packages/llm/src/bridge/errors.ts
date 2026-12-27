@@ -9,8 +9,13 @@ import { LLMError } from "../types";
 import {
 	asRecord,
 	findUsageLimitCode,
+	hasContextLengthCode,
+	isContextLengthText,
 	isUsageCapText,
 	isUsageLimitText,
+	opensWithContextLength,
+	readErrorEnvelope,
+	readLimitOpening,
 	type UsageLimitCode,
 } from "../usage-limit";
 
@@ -47,31 +52,67 @@ export function mapError(err: unknown, provider: string): LLMError {
 		  }
 		| null
 		| undefined;
-	const reportedStatus = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
 	// A frame the SDK's schema rejects arrives whole on the validation error.
-	const rejectedFrame = asRecord(e?.value)?.type === "error" ? e?.value : undefined;
-	const limit =
-		findUsageLimitCode(parseJson(e?.responseBody)) ??
-		findUsageLimitCode(e?.data) ??
-		findUsageLimitCode(rejectedFrame) ??
-		findUsageLimitCode(e);
-	const statusCode = limitStatus(reportedStatus, limit);
+	const envelope = readErrorEnvelope(e?.value);
+	const rejectedFrame = envelope ? e?.value : undefined;
+	const sdkStatus = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
+	const reportedStatus = sdkStatus ?? envelope?.statusCode;
+	// A stream frame the SDK refused that is not an error is model output, and
+	// so is the copy of it in `responseBody` (#980).
+	const isOutputFrame =
+		sdkStatus === undefined &&
+		asRecord(e?.data)?.choices !== undefined &&
+		!asRecord(e?.data)?.error;
+	const responseBody = isOutputFrame ? undefined : e?.responseBody;
+	const structured = [parseJson(responseBody), e?.data, rejectedFrame, e];
+	// A rejected credential is not about the prompt, whatever code came with it.
+	const isOversized =
+		reportedStatus !== 401 && reportedStatus !== 403 && structured.some(hasContextLengthCode);
+	const limit = isOversized
+		? undefined
+		: structured.map(findUsageLimitCode).find((found) => found !== undefined);
+	const now = Date.now();
+	// A rejected frame's message may repeat model or user text, so without a limit
+	// code or status only its opening counts, for the class and for the reset (#980).
+	const ownTexts = envelope ? [envelope.message ?? "", envelope.detail ?? ""] : [];
+	const limitOpening = ownTexts.map(readLimitOpening).find((found) => found !== undefined);
+	const hasLimitStatus = reportedStatus !== undefined && isLimitStatus(reportedStatus);
+	const frameReset =
+		findResetField(rejectedFrame, now, 0, false) ??
+		(limit || hasLimitStatus
+			? findResetField(rejectedFrame, now, 0)
+			: parseResetFromText(limitOpening ?? "", now));
+	const statesOversized = isOversized || ownTexts.some(opensWithContextLength);
+	const statesLimit =
+		!statesOversized &&
+		(limit !== undefined ||
+			(!envelope?.rejectsRequest &&
+				(reportedStatus === undefined ? limitOpening !== undefined : hasLimitStatus)));
+	const envelopeMessage = statesOversized || statesLimit ? envelope?.message : undefined;
+	// A limit code in the frame decides over a status the frame states, so only the
+	// SDK's own status is weighed against it (#980).
+	const statusCode = isOversized
+		? oversizedStatus(reportedStatus)
+		: envelopeMessage !== undefined && statesLimit && reportedStatus === undefined
+			? 429
+			: limitStatus(limit ? sdkStatus : reportedStatus, limit);
 	const retryAfterHeader =
 		e?.responseHeaders?.["retry-after"] ?? e?.responseHeaders?.["Retry-After"];
 	const explicitRetryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
 	// Usage-limit reset time (#265): providers report when a cap lifts through
 	// reset headers or the error body. It backs the route off until the cap
 	// lifts when no Retry-After was sent, and a usage limit's message names it.
-	const now = Date.now();
 	// The textual fallbacks cover providers that only phrase the reset in the
 	// error message (OpenCode Go: "... (5-hour, resets in 4h 21m)"): the last
 	// APICallError's message first, then the outer wrapper's (a RetryError
 	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
-	const ownReset =
-		parseResetFromBody(e?.responseBody, now) ??
-		findResetField(rejectedFrame, now, 0) ??
-		(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
-		(source !== err && err instanceof Error ? parseResetFromText(err.message, now) : undefined);
+	// A rejected frame's error message holds the whole frame, quoted text too, so
+	// its reset was read from the frame above.
+	const ownReset = envelope
+		? frameReset
+		: (parseResetFromBody(responseBody, now) ??
+			(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
+			(source !== err && err instanceof Error ? parseResetFromText(err.message, now) : undefined));
 	const headerReset = parseResetHeaders(e?.responseHeaders, now);
 	// The headers describe short request and token windows. A usage cap's own
 	// reset is the one that lifts it (#979).
@@ -99,17 +140,18 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// route-failure path propagates it immediately instead of backing off the route
 	// and retrying the same model. Any other 400 falls through to a plain LLMError.
 	if (reportedStatus === 400) {
-		const refusal = classifyGeminiInteractionsFromBody(e?.responseBody, provider);
+		const refusal = classifyGeminiInteractionsFromBody(responseBody, provider);
 		if (refusal) return refusal;
 	}
-	const responseDetail = formatResponseBody(e?.responseBody);
-	const baseMessage = (rejectedFrame ? limit?.message : undefined) ?? formatError(err);
+	const responseDetail = formatResponseBody(responseBody);
+	const baseMessage = envelopeMessage ?? formatError(err);
 	// A failed 2xx read (`APICallError("Failed to process successful response",
 	// statusCode: 200, cause)`) has no response body: the explanation lives on
 	// `.cause` (a dropped socket, a stream termination, a schema mismatch). Surface
 	// a bounded summary of it so the route-health advisory and the operator see
 	// why the request failed, not just that it did.
-	const causeDetail = responseDetail ? undefined : formatCauseDetail(e?.cause);
+	const causeDetail =
+		responseDetail || envelopeMessage !== undefined ? undefined : formatCauseDetail(e?.cause);
 	const detail = responseDetail ?? causeDetail;
 	const detailedMessage =
 		detail && !baseMessage.includes(detail)
@@ -118,12 +160,14 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// Account-scoped model rejection (#681): name the cause and where to look.
 	const guidance = modelRouteUnavailableGuidance(detailedMessage);
 	const guidedMessage = guidance ? `${detailedMessage} (${guidance})` : detailedMessage;
-	// Name a cap the provider reported only through its code, so readers of the
-	// message do not take it for a brief throttle.
+	// Name a cap or an oversized prompt the provider reported only through its
+	// code, so readers of the message do not take it for something else.
 	const namedMessage =
 		limit?.kind === "cap" && !isUsageCapText(guidedMessage)
 			? `${guidedMessage} (${limit.code})`
-			: guidedMessage;
+			: isOversized && !isContextLengthText(guidedMessage)
+				? `${guidedMessage} (context_length_exceeded)`
+				: guidedMessage;
 	// Providers send rate-limit headers on other failures too, where the reset
 	// says nothing about when the route works again (#976).
 	const resetIso = resetsAt !== undefined ? new Date(resetsAt).toISOString() : undefined;
@@ -142,10 +186,19 @@ export function mapError(err: unknown, provider: string): LLMError {
 }
 
 /**
+ * A `context_length_exceeded` code decides over the status (#980): it is about
+ * one request, whatever the SDK or a gateway made of it.
+ */
+function oversizedStatus(statusCode: number | undefined): number {
+	return statusCode === 413 || statusCode === 422 ? statusCode : 400;
+}
+
+/**
  * The status an error is classed by. Inside a stream the SDK guesses it from the
  * error code and gives `usage_limit_reached` a 500 (#979), so a usage-cap code
  * decides over any status except 413, which is about one request. A throttle
- * code only fills in a missing status.
+ * code only fills in a missing status. With a limit code, `statusCode` is the
+ * SDK's own, never one stated in a rejected frame.
  */
 function limitStatus(
 	statusCode: number | undefined,
@@ -355,7 +408,13 @@ function parseResetFromBody(body: unknown, now: number): number | undefined {
 	return parseResetFromText(body, now);
 }
 
-export function findResetField(value: unknown, now: number, depth: number): number | undefined {
+/** The reset in a structured field or, with `readText`, in the wording of any string. */
+export function findResetField(
+	value: unknown,
+	now: number,
+	depth: number,
+	readText = true,
+): number | undefined {
 	if (depth > 3 || typeof value !== "object" || value === null) return undefined;
 	const record = value as Record<string, unknown>;
 	for (const key of ["resets_at", "reset_at", "resetsAt", "resetAt"]) {
@@ -372,10 +431,10 @@ export function findResetField(value: unknown, now: number, depth: number): numb
 	}
 	for (const nested of Object.values(record)) {
 		if (typeof nested === "object" && nested !== null) {
-			const found = findResetField(nested, now, depth + 1);
+			const found = findResetField(nested, now, depth + 1, readText);
 			if (found !== undefined) return found;
 		}
-		if (typeof nested === "string") {
+		if (readText && typeof nested === "string") {
 			const found = parseResetFromText(nested, now);
 			if (found !== undefined) return found;
 		}

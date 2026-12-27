@@ -15,7 +15,7 @@
  * - `healthy`   — normal routing.
  * - `backoff`   — entered on any route failure. The wait is
  *                 `min(30s · 2^(n−1), 4h)`, or exactly the `Retry-After` value
- *                 when a `429` supplies one.
+ *                 when a `429` supplies one, up to `RESET_WAIT_CAP_MS`.
  * - `half_open` — entered automatically when the backoff window expires. Each
  *                 host lets at most one concurrent trial turn through, and that
  *                 trial must come from a new or cold-cache thread (never a warm
@@ -32,6 +32,12 @@
 export const BACKOFF_BASE_MS = 30_000;
 /** Backoff ceiling: exponential growth is clamped here (4 hours). */
 export const BACKOFF_CAP_MS = 4 * 60 * 60 * 1000;
+/**
+ * Longest provider-reported wait that is honored. The longest real reset window
+ * is a calendar month (31 days); one more day covers time zones and clock skew.
+ * A later reset is not believable, and would hold the route out for good (#980).
+ */
+const RESET_WAIT_CAP_MS = 32 * 24 * 60 * 60 * 1000;
 
 /**
  * The classification of the failure that tripped (or kept) a route in backoff.
@@ -119,7 +125,8 @@ export class RouteHealth {
 	/**
 	 * Record a classified route failure (§7.1). Moves the route to `backoff`,
 	 * incrementing `consecutive_failures` and applying `min(30s · 2^(n−1), 4h)` —
-	 * or the exact `retryAfterMs` when the provider supplied one on a `429`.
+	 * or the exact `retryAfterMs` when the provider supplied one on a `429`, up to
+	 * {@link RESET_WAIT_CAP_MS}.
 	 *
 	 * A failure arriving during a `half_open` trial also lands here: it doubles
 	 * the backoff (via the incremented count) up to the cap, per R-RT12.
@@ -135,9 +142,9 @@ export class RouteHealth {
 		// route that cannot serve the model (#651) fails identically on every
 		// request, so it cools down for the full ceiling at once: later requests
 		// skip it instead of re-paying the rejection every 30s.
-		const resetBacked = opts.errorKind === "rate_limit" && typeof opts.retryAfterMs === "number";
+		const resetBacked = opts.errorKind === "rate_limit" && Number.isFinite(opts.retryAfterMs);
 		const waitMs = resetBacked
-			? (opts.retryAfterMs as number)
+			? Math.min(opts.retryAfterMs as number, RESET_WAIT_CAP_MS)
 			: opts.errorKind === "model_unavailable"
 				? BACKOFF_CAP_MS
 				: computeBackoffMs(consecutive_failures);

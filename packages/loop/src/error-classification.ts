@@ -1,4 +1,5 @@
 import {
+	isContextLengthText,
 	isModelRouteUnavailableError,
 	isUsageCapText,
 	isUsageLimitText,
@@ -284,19 +285,12 @@ export function isPayloadTooLargeError(error: unknown): boolean {
 }
 
 /**
- * Provider wording for a prompt past the model's context window (#748):
- * Anthropic/Bedrock `prompt is too long`, OpenAI `maximum context length` /
- * `context_length_exceeded`, Bedrock Converse `Input is too long`.
- */
-const CONTEXT_LENGTH_EXCEEDED_PATTERN =
-	/\bprompt is too long\b|\bmaximum context length\b|\bcontext_length_exceeded\b|\binput is too long\b|\bcontext window\b.*\bexceed/i;
-
-/**
  * Whether an error rejects the prompt as longer than the model's context
  * window. Request-scoped like a 413: every route for the model shares the
  * window, so another route rejects the same prompt. Only a client-error status
  * (or none) qualifies; a rate limit, auth failure, or 5xx quoting the phrase
- * keeps its own class.
+ * keeps its own class. `mapError` gives a structured `context_length_exceeded`
+ * code a client-error status first, and `isContextLengthText` holds the wording.
  */
 export function isContextLengthExceededError(error: unknown): boolean {
 	const statusCode = getLlmStatusCode(error);
@@ -306,7 +300,7 @@ export function isContextLengthExceededError(error: unknown): boolean {
 			return false;
 	}
 	const { messages } = collectErrorSignals(error);
-	return messages.some((message) => CONTEXT_LENGTH_EXCEEDED_PATTERN.test(message));
+	return messages.some(isContextLengthText);
 }
 
 export function classifyRouteError(error: unknown): RouteErrorClassification {
