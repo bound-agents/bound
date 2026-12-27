@@ -1,4 +1,4 @@
-/** What {@link VtScreen} shows in each cell an iTerm2 inline image covers. */
+/** What {@link VtScreen} shows in each cell an inline image covers. */
 export const IMAGE_CELL = "▓";
 
 /**
@@ -7,7 +7,9 @@ export const IMAGE_CELL = "▓";
  * the last column, ONLCR newlines, scrolling at the bottom, and the cursor,
  * erase, and SGR sequences Ink's log-update emits. Styling is discarded.
  * An iTerm2 inline image fills its cell box with {@link IMAGE_CELL}, so later
- * text or an erase over those cells removes it, as in the terminal.
+ * text or an erase over those cells removes it, as in the terminal. A kitty
+ * placement is a layer above the text: it survives text and line erases, moves
+ * when the screen scrolls, and goes when it is deleted or the screen is cleared.
  */
 export class VtScreen {
 	private grid: string[][];
@@ -16,6 +18,7 @@ export class VtScreen {
 	private pendingWrap = false;
 	private saved: { grid: string[][]; x: number; y: number } | null = null;
 	private savedCursor = { x: 0, y: 0, pendingWrap: false };
+	private kitty = new Map<string, { x: number; y: number; cols: number; rows: number }>();
 
 	constructor(
 		public rows: number,
@@ -34,6 +37,7 @@ export class VtScreen {
 			const row = Array.from({ length: columns }, (_, c) => src?.[c] ?? " ");
 			return row;
 		});
+		this.scrollKitty(Math.max(0, this.rows - rows));
 		this.y = Math.min(rows - 1, Math.max(0, this.y - Math.max(0, this.rows - rows)));
 		this.rows = rows;
 		this.columns = columns;
@@ -42,10 +46,15 @@ export class VtScreen {
 		this.pendingWrap = false;
 	}
 
+	private scrollKitty(by: number): void {
+		for (const image of this.kitty.values()) image.y -= by;
+	}
+
 	private lineFeed(): void {
 		if (this.y === this.rows - 1) {
 			this.grid.shift();
 			this.grid.push(this.blankRow());
+			this.scrollKitty(1);
 		} else {
 			this.y++;
 		}
@@ -71,6 +80,27 @@ export class VtScreen {
 		for (let r = this.y; r < bottom; r++) {
 			for (let c = this.x; c < right; c++) this.grid[r][c] = IMAGE_CELL;
 		}
+	}
+
+	/** Place (`a=p`) or delete (`a=d`) a kitty image; uploads draw nothing. */
+	private apc(payload: string): void {
+		if (!payload.startsWith("G")) return;
+		const args = new Map(
+			payload
+				.slice(1)
+				.split(";")[0]
+				.split(",")
+				.map((arg) => arg.split("=") as [string, string]),
+		);
+		const id = args.get("i") ?? "";
+		if (args.get("a") === "d") this.kitty.delete(id);
+		if (args.get("a") !== "p") return;
+		this.kitty.set(id, {
+			x: this.x,
+			y: this.y,
+			cols: Number(args.get("c")),
+			rows: Number(args.get("r")),
+		});
 	}
 
 	private csi(params: string, final: string): void {
@@ -123,6 +153,7 @@ export class VtScreen {
 					for (let c = this.x; c < this.columns; c++) this.grid[this.y][c] = " ";
 					for (let r = this.y + 1; r < this.rows; r++) this.grid[r] = this.blankRow();
 				} else if (mode === 2 || mode === 3) {
+					this.kitty.clear();
 					for (let r = 0; r < this.rows; r++) this.grid[r] = this.blankRow();
 				}
 				break;
@@ -132,6 +163,11 @@ export class VtScreen {
 				const from = mode === 0 ? this.x : 0;
 				const to = mode === 1 ? this.x + 1 : this.columns;
 				for (let c = from; c < to; c++) this.grid[this.y][c] = " ";
+				break;
+			}
+			case "X": {
+				const to = Math.min(this.columns, this.x + n);
+				for (let c = this.x; c < to; c++) this.grid[this.y][c] = " ";
 				break;
 			}
 			default:
@@ -161,7 +197,9 @@ export class VtScreen {
 						}
 						j++;
 					}
-					if (next === "]") this.osc(chars.slice(i + 2, j).join(""));
+					const body = chars.slice(i + 2, chars[j] === "\\" ? j - 1 : j).join("");
+					if (next === "]") this.osc(body);
+					if (next === "_") this.apc(body);
 					i = j;
 				} else {
 					if (next === "7") {
@@ -190,6 +228,12 @@ export class VtScreen {
 	}
 
 	lines(): string[] {
-		return this.grid.map((row) => row.join("").replace(/\s+$/, ""));
+		const shown = this.grid.map((row) => [...row]);
+		for (const { x, y, cols, rows } of this.kitty.values()) {
+			for (let r = Math.max(0, y); r < Math.min(this.rows, y + rows); r++) {
+				for (let c = x; c < Math.min(this.columns, x + cols); c++) shown[r][c] = IMAGE_CELL;
+			}
+		}
+		return shown.map((row) => row.join("").replace(/\s+$/, ""));
 	}
 }

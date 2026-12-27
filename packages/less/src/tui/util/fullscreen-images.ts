@@ -13,16 +13,17 @@
  *    keeps the blank reserved rows and the `[image …]` caption.
  * 3. {@link visibleImagePlacements} maps every visible image to a viewport
  *    cell box, and the protocol decides how it is drawn:
+ *    - kitty: a {@link FullscreenImageManager} uploads each image once under
  *      a stable id, places it by cursor position, re-places it when the
  *      viewport scrolls or re-wraps, and deletes the placement when its rows
  *      leave the window. kitty placements survive text erasure.
  *    - iTerm2 (iTerm2, WezTerm): the protocol has no upload-by-id, place, or
- *      delete; an image lives in the cells it was drawn into, and Ink erases
- *      every line of the previous frame before writing the next one. So
- *      {@link itermFrameOverlay} re-draws each visible image after every Ink
- *      frame, inside that frame's synchronized update (see
- *      fullscreen-stdout.ts). Ink's erase removes an image that scrolled
- *      away; the overlay never names it again.
+ *      delete; an image lives in the cells it was drawn into until something
+ *      is written there. So {@link itermFrameOverlay} re-draws each visible
+ *      image after every Ink frame, inside that frame's synchronized update
+ *      (see fullscreen-stdout.ts). Ink skips cells whose text did not change,
+ *      so before the frame {@link eraseVacatedCells} blanks the cells of an
+ *      image that moved or left (#1013).
  *
  * An image partly scrolled out of the window is cropped to its visible rows
  * (#509), so a placement never paints over the chrome above or below the
@@ -278,14 +279,51 @@ function itermPlace(
 	return `${SAVE_CURSOR}${cup}${ESC}]1337;File=${args}:${payload}${BEL}${RESTORE_CURSOR}`;
 }
 
+/** Terminal cells an iTerm2 image was drawn into: 1-based row, 0-based column. */
+export interface ImageCells {
+	row: number;
+	col: number;
+	rows: number;
+	cols: number;
+}
+
+/**
+ * Escapes that blank the cells of every `before` image that is not drawn into
+ * the same box in `after`. The text under an image is blank, so this leaves the
+ * screen as Ink last wrote it, provided it runs before Ink's next frame. The
+ * last column is left alone: after a resize an image can be wide enough to
+ * cover the scrollbar there, which Ink would not write again.
+ */
+export function eraseVacatedCells(
+	before: readonly ImageCells[],
+	after: readonly ImageCells[],
+	terminal: { rows?: number; columns?: number },
+): string {
+	const { rows = Number.POSITIVE_INFINITY, columns = Number.POSITIVE_INFINITY } = terminal;
+	let out = "";
+	for (const b of before) {
+		const kept = after.some(
+			(a) => a.row === b.row && a.col === b.col && a.rows === b.rows && a.cols === b.cols,
+		);
+		const width = Math.min(b.cols, columns - 1 - b.col);
+		if (kept || width <= 0) continue;
+		for (let row = b.row; row < b.row + b.rows && row <= rows; row++) {
+			out += `${ESC}[${row};${b.col + 1}H${ESC}[${width}X`;
+		}
+	}
+	return out.length > 0 ? `${SAVE_CURSOR}${ESC}[0m${out}${RESTORE_CURSOR}` : "";
+}
+
 /**
  * Escapes that re-draw every iTerm2 placement in `placements`, for appending
- * to an Ink frame. kitty placements are skipped: the manager owns those.
+ * to an Ink frame. kitty placements are skipped: the manager owns those. The
+ * cells of each image drawn are added to `cells`.
  */
 export function itermFrameOverlay(
 	placements: readonly ImagePlacement[],
 	lookup: FullscreenImageLookup,
 	originRow = 1,
+	cells: ImageCells[] = [],
 ): string {
 	let out = "";
 	const drawn = new Set<string>();
@@ -296,13 +334,14 @@ export function itermFrameOverlay(
 		const drawImage = itermPlace(p.hash, source, p, originRow);
 		if (drawImage === null) continue;
 		drawn.add(p.hash);
+		cells.push({ row: originRow + p.row, col: p.col, rows: p.rows, cols: p.cols });
 		out += drawImage;
 	}
 	return out;
 }
 
-function placementKey(p: ImagePlacement): string {
-	return `${p.row}:${p.col}:${p.rows}:${p.cols}:${p.crop?.top ?? 0}`;
+function placementKey(p: ImagePlacement, originRow: number): string {
+	return `${originRow + p.row}:${p.col}:${p.rows}:${p.cols}:${p.crop?.top ?? 0}`;
 }
 
 export interface FullscreenImageManager {
@@ -310,8 +349,14 @@ export interface FullscreenImageManager {
 	 * Escapes that bring the terminal from the current placements to
 	 * `desired`: upload anything never sent, place new or moved images, and
 	 * delete placements that left the window. Empty when nothing changed.
+	 * `originRow` is the terminal row (1-based) of viewport row 0; a change to
+	 * it alone also moves the images (#1013).
 	 */
-	sync(desired: readonly ImagePlacement[], lookup: FullscreenImageLookup): string;
+	sync(
+		desired: readonly ImagePlacement[],
+		lookup: FullscreenImageLookup,
+		originRow?: number,
+	): string;
 	/** Delete every placement but keep uploads (the viewport is hidden). */
 	hide(): string;
 	/** Delete every placement and free every upload (thread switch, `/clear`, exit). */
@@ -326,13 +371,14 @@ export interface FullscreenImageManager {
  * kitty placement manager. Sources of any other protocol are ignored, so the
  * full placement list can be passed straight through.
  */
-export function createFullscreenImageManager(originRow = 1): FullscreenImageManager {
+export function createFullscreenImageManager(): FullscreenImageManager {
 	const uploaded = new Set<string>();
 	const placed = new Map<string, ImagePlacement>();
+	const placedKeys = new Map<string, string>();
 	const bracket = (ops: string): string =>
 		ops.length > 0 ? `${SAVE_CURSOR}${ops}${RESTORE_CURSOR}` : "";
 	return {
-		sync(desired, lookup) {
+		sync(desired, lookup, originRow = 1) {
 			let ops = "";
 			const want = new Map<string, ImagePlacement>();
 			// One placement per image id: a hash shown twice keeps its first slot.
@@ -351,8 +397,8 @@ export function createFullscreenImageManager(originRow = 1): FullscreenImageMana
 				}
 			}
 			for (const [hash, p] of want) {
-				const current = placed.get(hash);
-				if (current && placementKey(current) === placementKey(p)) continue;
+				const key = placementKey(p, originRow);
+				if (placed.has(hash) && placedKeys.get(hash) === key) continue;
 				const id = kittyImageId(hash);
 				const source = lookup(hash);
 				if (!source) continue;
@@ -362,6 +408,7 @@ export function createFullscreenImageManager(originRow = 1): FullscreenImageMana
 				}
 				ops += kittyPlace(id, p, originRow, kittyPixels(source) ?? undefined);
 				placed.set(hash, p);
+				placedKeys.set(hash, key);
 			}
 			return bracket(ops);
 		},

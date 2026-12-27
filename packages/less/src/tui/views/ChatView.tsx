@@ -80,6 +80,7 @@ import {
 import {
 	createFullscreenImageManager,
 	type FullscreenImageManager,
+	type ImageCells,
 	itermFrameOverlay,
 	lookupFullscreenImage,
 	prepareViewportLine,
@@ -450,6 +451,22 @@ function lastAssistantText(messages: readonly Message[]): string {
 }
 
 type SearchState = { query: string; active: number };
+
+/**
+ * Top row (0-based) and height of `node` in the frame Ink just laid out. Null
+ * when that frame is taller than the terminal: it scrolled, so layout rows are
+ * no longer terminal rows.
+ */
+function visibleBox(
+	node: DOMElement,
+	terminalRows: number | undefined,
+): { top: number; height: number } | null {
+	let root = node;
+	while (root.parentNode) root = root.parentNode;
+	if (terminalRows !== undefined && measureElement(root).height > terminalRows) return null;
+	const { y, height } = measureElement(node);
+	return { top: y, height };
+}
 
 /**
  * ChatView: the conversation screen (#322). The transcript renders into an
@@ -1008,29 +1025,18 @@ export function ChatView({
 	const [resultInspectId, setResultInspectId] = useState<string | null>(null);
 	const resultInspectorOpen = focusOwner(focusStack) === RESULT_INSPECTOR_LAYER;
 	const overlayOpen = inspectorOpen || resultInspectorOpen;
-	// Inline images (#400): kitty images are placed out of band by id; iTerm2
-	// images are re-drawn inside every Ink frame through the stdout proxy's
-	// frame overlay (fullscreen-stdout.ts). Both draw only while the transcript
-	// is on screen: behind a picker or the inspector pane the kitty placements
-	// are deleted and the overlay goes empty. ChatView remounts per thread (and
-	// `/clear` starts a new thread), so the unmount reset also covers thread
-	// switches and exit.
-	const imagePlacements = useMemo(
-		() =>
-			active && !overlayOpen
-				? visibleImagePlacements(
-						fullscreenLines,
-						viewportTop,
-						viewportHeight,
-						lookupFullscreenImage,
-					)
-				: [],
-		[active, overlayOpen, fullscreenLines, viewportTop, viewportHeight],
-	);
+	// Inline images (#400): every Ink frame ends with the escapes that bring the
+	// images to that frame's rows, through the stdout proxy's frame overlay
+	// (fullscreen-stdout.ts). iTerm2 images are re-drawn each time; kitty images
+	// are placed by id, only when they moved. Both show only while the transcript
+	// is on screen, not behind a picker or the inspector pane. ChatView remounts
+	// per thread (and `/clear` starts a new thread), so the unmount reset also
+	// covers thread switches and exit.
+	//
 	// The frame painted before a chrome change is re-measured clips or shifts the
-	// transcript (#1008), and Ink writes nothing when the re-measured frame has
-	// the same text. So the iTerm2 overlay reads its rows from the boxes Ink just
-	// laid out for the frame it rides in, not from `viewportHeight`.
+	// transcript (#1008), a card above ChatView moves its top row (#1013), and Ink
+	// writes nothing when the re-measured frame has the same text. So the rows
+	// come from the boxes Ink just laid out for the frame, not from `viewportHeight`.
 	const transcriptClipRef = useRef<DOMElement>(null);
 	const transcriptBodyRef = useRef<DOMElement>(null);
 	const imageWindowRef = useRef<{ lines: readonly TranscriptLine[]; top: number } | null>(null);
@@ -1038,28 +1044,32 @@ export function ChatView({
 		active && !overlayOpen ? { lines: fullscreenLines, top: viewportTop } : null;
 	const imageManagerRef = useRef<FullscreenImageManager | null>(null);
 	useEffect(() => {
-		if (!stdout) return;
 		imageManagerRef.current ??= createFullscreenImageManager();
-		writeSynchronized(stdout, imageManagerRef.current.sync(imagePlacements, lookupFullscreenImage));
-	}, [stdout, imagePlacements]);
-	useEffect(() => {
+		const manager = imageManagerRef.current;
 		setFullscreenFrameOverlay(() => {
 			const shown = imageWindowRef.current;
-			if (!shown || !transcriptClipRef.current || !transcriptBodyRef.current) return "";
-			const clip = measureElement(transcriptClipRef.current);
-			const hiddenRows = clip.y - measureElement(transcriptBodyRef.current).y;
-			return itermFrameOverlay(
-				visibleImagePlacements(
-					shown.lines,
-					shown.top + hiddenRows,
-					clip.height,
-					lookupFullscreenImage,
-				),
+			const clip = transcriptClipRef.current;
+			const body = transcriptBodyRef.current;
+			const terminalRows = (stdout as { rows?: number } | undefined)?.rows;
+			const box = shown && clip && body ? visibleBox(clip, terminalRows) : null;
+			if (!shown || !body || !box) {
+				return { escapes: manager.sync([], lookupFullscreenImage), cells: [] };
+			}
+			const placements = visibleImagePlacements(
+				shown.lines,
+				shown.top + box.top - measureElement(body).y,
+				box.height,
 				lookupFullscreenImage,
 			);
+			const originRow = box.top + 1;
+			const cells: ImageCells[] = [];
+			const escapes =
+				manager.sync(placements, lookupFullscreenImage, originRow) +
+				itermFrameOverlay(placements, lookupFullscreenImage, originRow, cells);
+			return { escapes, cells };
 		});
 		return () => setFullscreenFrameOverlay(null);
-	}, []);
+	}, [stdout]);
 	useEffect(() => {
 		if (!stdout) return;
 		return () => {

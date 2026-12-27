@@ -1105,10 +1105,16 @@ export function App({
 		Math.max(1, termRows - 3),
 		Math.max(APPROVAL_MIN_CARD_ROWS, termRows - 1 - CHAT_MIN_ROWS_BELOW_PROMPT),
 	);
+	// The first frame of a new or taller card is painted before the card is
+	// measured. The cap makes ChatView give up the rows in that frame too, so the
+	// output never outgrows the terminal and scrolls (#1013). A card that leaves
+	// no room for the chat keeps scrolling, so its controls at the bottom show.
+	const maxFrameRows =
+		state.view === "chat" && promptRows + 2 < termRows ? Math.max(2, termRows - 1) : undefined;
 
 	// View routing
 	return (
-		<Box flexDirection="column">
+		<Box flexDirection="column" maxHeight={maxFrameRows}>
 			<Box ref={promptRef} flexDirection="column" flexShrink={0}>
 				{approvals && (
 					<ApprovalPrompt

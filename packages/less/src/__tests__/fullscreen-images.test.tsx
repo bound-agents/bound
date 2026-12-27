@@ -243,6 +243,16 @@ describe("kitty placement manager (#400)", () => {
 		expect(moved).not.toContain("a=t");
 	});
 
+	it("moves the placement when only the origin row changes (#1013)", () => {
+		const manager = createFullscreenImageManager();
+		const placements = visibleImagePlacements(linesWithImage(5), 3, 10, lookup);
+		manager.sync(placements, lookup);
+		const moved = manager.sync(placements, lookup, 9);
+		expect(moved).toBe(wrap(kittyPlace(ID, placements[0], 9)));
+		expect(moved).toContain("\u001B[11;3H");
+		expect(manager.sync(placements, lookup, 9)).toBe("");
+	});
+
 	it("evicts the placement when the image leaves, and re-places on return", () => {
 		const manager = createFullscreenImageManager();
 		manager.sync(visibleImagePlacements(linesWithImage(5), 3, 10, lookup), lookup);
