@@ -173,6 +173,7 @@ describe("createWsHandlers — server sendFrame result handling", () => {
 		const sendFrame = capturedSendFrames[0];
 		expect(sendFrame(new Uint8Array([WsMessageType.CHANGELOG_PUSH]))).toBe(true);
 		expect(data.sendState).toBe("pressured");
+		handlers.websocket.close(ws, 1000, "done");
 	});
 
 	it("sendFrame closes the socket (1011) and returns false when ws.send() reports closed (0)", () => {
@@ -194,6 +195,8 @@ describe("createWsHandlers — server sendFrame result handling", () => {
 		expect(sendFrame(new Uint8Array([WsMessageType.CHANGELOG_PUSH]))).toBe(false);
 		expect(closed).toEqual([]);
 		expect(data.sendState).toBe("pressured");
+		// The buffer never drains here, so only a close stops the send retry (#1004).
+		handlers.websocket.close(ws, 1000, "done");
 	});
 
 	it("sendFrame short-circuits to false while sendState is already pressured", () => {
