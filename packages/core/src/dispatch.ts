@@ -297,6 +297,11 @@ export function holdBackgroundWakes(db: Database, threadId: string): () => void 
 	};
 }
 
+/** Whether a scheduled run is live on `threadId` in this process. It reports the thread's status itself. */
+export function hasLiveScheduledRun(db: Database, threadId: string): boolean {
+	return scheduledRuns.get(db)?.has(threadId) === true;
+}
+
 /** SQL condition that leaves out rows {@link holdBackgroundWakes} is holding. */
 function claimableNow(db: Database, threadId: string): string {
 	if (!scheduledRuns.get(db)?.has(threadId)) return "1";
@@ -1201,10 +1206,13 @@ export function acknowledgeToolResultForCall(db: Database, threadId: string, cal
 }
 
 /**
- * Retire every pending `tool_result` re-wake for a thread the user cancelled
- * (#947), so results already stored cannot restart it. The results stay in
- * `messages` for the next turn. A background result still held for its
- * placeholder (#955) is stored with it, without a wake. Returns the number retired.
+ * Retire every `tool_result` re-wake for a thread the user cancelled (#947), so
+ * results already stored cannot restart it. That includes one a run has claimed:
+ * if releasing the claim failed, the executor's retry would return it to
+ * `pending` after the cancel (#978). The results stay in `messages` for the next
+ * turn. Claimed messages and notifications are left alone. A background result
+ * still held for its placeholder (#955) is stored with it, without a wake.
+ * Returns the number retired.
  */
 export function cancelToolResultWakes(db: Database, threadId: string): number {
 	const now = new Date().toISOString();
@@ -1220,7 +1228,7 @@ export function cancelToolResultWakes(db: Database, threadId: string): number {
 	).changes;
 	const wakes = db.run(
 		`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
-		 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending'
+		 WHERE ${DISPATCH_SCOPE} AND ${IN_FLIGHT}
 		   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
 		   AND json_extract(payload, '$.thread_id') = ?`,
 		[now, threadId],

@@ -258,6 +258,30 @@ describe("tool results held for an outstanding client call (#947)", () => {
 		expect(claimPending(db, threadId, "host-1").map((e) => e.event_type)).toEqual(["user_message"]);
 		expect(hasPending(db, other)).toBe(true);
 	});
+
+	it("cancelToolResultWakes retires a claimed wake, so a late release cannot bring it back (#978)", () => {
+		const threadId = randomUUID();
+		const other = randomUUID();
+		const messageId = randomUUID();
+		for (const id of [threadId, other]) enqueueToolResult(db, id, "a");
+		enqueueMessage(db, messageId, threadId);
+		const note = enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
+		const claimed = claimPending(db, threadId, "host-1");
+		expect(claimed).toHaveLength(3);
+		claimPending(db, other, "host-1");
+
+		expect(cancelToolResultWakes(db, threadId)).toBe(1);
+		// The message and the notification return to the queue; the result does not.
+		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(2);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([
+			messageId,
+			note,
+		]);
+		// The cancelled run's own acknowledgement is stale and changes nothing.
+		acknowledgeBatch(db, claimed);
+		expect([messageId, note].map(stateOf)).toEqual(["processing", "processing"]);
+		expect(resetProcessingDurableDispatchForThread(db, other)).toBe(1);
+	});
 });
 
 describe("claimPending", () => {

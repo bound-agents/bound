@@ -24,6 +24,7 @@ import {
 	enqueueToolResult,
 	getClientToolCallStatus,
 	hasPending,
+	holdBackgroundWakes,
 	insertRow,
 	resetProcessingClientToolCalls,
 	updateClaimedBy,
@@ -116,11 +117,13 @@ async function scanRan(db: Database) {
 class ScriptedBackend implements LLMBackend {
 	/** Serialized messages of each agent-loop turn (title/summary requests carry no `tools`). */
 	turns: string[] = [];
+	/** Awaited before each agent turn's reply, with the turn's number. */
+	beforeReply: (turn: number) => void | Promise<void> = () => {};
 	constructor(private readonly calls: Call[]) {}
 
 	async *chat(params?: { messages?: unknown }): AsyncGenerator<StreamChunk> {
 		const agentTurn = params !== undefined && "tools" in params;
-		if (agentTurn) this.turns.push(JSON.stringify(params.messages ?? null));
+		if (agentTurn) await this.beforeReply(this.turns.push(JSON.stringify(params.messages ?? null)));
 		if (agentTurn && this.turns.length === 1 && this.calls.length > 0) {
 			for (const { id, background, on } of this.calls) {
 				yield { type: "tool_use_start", id, name: "boundless_shell" };
@@ -157,7 +160,7 @@ class ScriptedBackend implements LLMBackend {
 			system_prompt: true,
 			prompt_caching: false,
 			vision: false,
-			max_context: 8000,
+			max_context: 100_000,
 		};
 	}
 }
@@ -220,15 +223,27 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		placeholderPollMs: 5,
 	});
 	backgroundTools.attachThreadCancellation();
+	/** Runs after a loop has yielded and before its thread claims again. */
+	const hooks: { afterYield?: () => Promise<void> } = {};
 	const agentLoopFactory = Object.assign(
-		(config: AgentLoopConfig) =>
-			new MainAgentLoop(appContext, sandbox, router, {
+		(config: AgentLoopConfig) => {
+			const loop = new MainAgentLoop(appContext, sandbox, router, {
 				...config,
 				toolRegistry: REGISTRY,
 				backgroundTools,
-			}),
+			});
+			const run = async () => {
+				const result = await loop.run();
+				if (result.yielded) await hooks.afterYield?.();
+				return result;
+			};
+			return { run };
+		},
 		{ createAuxLoopRunner: () => undefined },
 	);
+	/** The executor's retries. They wait for `recovered`, so no test races a real backoff. */
+	const heldRetries = new Map<number, () => void>();
+	let nextRetry = 0;
 	const server = await initServer({
 		appContext,
 		modelRouter: router,
@@ -247,6 +262,15 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		getMcpAppAccessToken: null,
 		ports: { webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
 		scanIntervals: { expiryScanIntervalMs: 20 },
+		executorTimers: {
+			setTimeout(callback: () => void) {
+				heldRetries.set(++nextRetry, callback);
+				return nextRetry;
+			},
+			clearTimeout(handle: unknown) {
+				heldRetries.delete(handle as number);
+			},
+		},
 	} as never);
 	const web = server.webServer;
 	if (!web) throw new Error("web server did not start");
@@ -264,6 +288,8 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 	/** Delivered calls by command (the scripted call id), with the socket each arrived on. */
 	const received = new Map<string, { callId: string; ws: WebSocket }>();
 	const autoReply = new Set<string>();
+	/** Every `thread:status` a satellite was sent: true while the thread is shown as running. */
+	const statuses: boolean[] = [];
 	let rejected = 0;
 	const sendResult = (ws: WebSocket, callId: string, content: string) =>
 		ws.send(JSON.stringify({ type: "tool:result", call_id: callId, thread_id: threadId, content }));
@@ -282,8 +308,10 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 				type: string;
 				call_id: string;
 				arguments: { command: string };
+				active: boolean;
 			};
 			if (frame.type === "error") rejected++;
+			if (frame.type === "thread:status") statuses.push(frame.active);
 			if (frame.type !== "tool:call") return;
 			received.set(frame.arguments.command, { callId: frame.call_id, ws });
 			if (autoReply.has(frame.arguments.command)) reply(frame.arguments.command);
@@ -359,6 +387,27 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 			thread_id: threadId,
 		});
 	};
+	const cancel = async () => {
+		const res = await fetch(`http://localhost:${web.port()}/api/status/cancel/${threadId}`, {
+			method: "POST",
+		});
+		expect(res.status).toBe(200);
+	};
+	/** Let the executor retry until it has written what it could not write before, and any turn it started has ended. */
+	const recovered = async () => {
+		const { unsettled, retryTimers } = server.threadExecutor as unknown as Record<
+			"unsettled" | "retryTimers",
+			Map<string, unknown>
+		>;
+		await waitFor(() => {
+			for (const [id, retry] of [...heldRetries]) {
+				heldRetries.delete(id);
+				retry();
+			}
+			return !unsettled.has(threadId) && !retryTimers.has(threadId);
+		}, "executor recovered");
+		await quiet();
+	};
 	/** Run the first turn until the satellite holds every call and the loop has ended. */
 	const runFirstTurn = async () => {
 		const first = await connect();
@@ -381,7 +430,16 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		connect,
 		runFirstTurn,
 		sendUserMessage,
+		cancel,
+		recovered,
 		eventBus,
+		hooks,
+		statuses,
+		openTurns: () => server.handleMessageTracker.listOpenTurns(),
+		retrying: () =>
+			(server.threadExecutor as unknown as { retryTimers: Map<string, unknown> }).retryTimers.has(
+				threadId,
+			),
 		port: web.port(),
 	};
 }
@@ -442,10 +500,7 @@ describe("client tool results resume the thread (#947)", () => {
 		const node = await startNode([{ id: "a" }, { id: "bg", background: true }, { id: "b" }]);
 		const ws = await node.runFirstTurn();
 		await node.answer("a");
-		const res = await fetch(`http://localhost:${node.port}/api/status/cancel/${node.threadId}`, {
-			method: "POST",
-		});
-		expect(res.status).toBe(200);
+		await node.cancel();
 		node.reply("b");
 		node.reply("bg");
 		await node.flush(ws);
@@ -520,8 +575,11 @@ describe("client tool results resume the thread (#947)", () => {
 
 	describe("when a notification claimed with a held result cannot be written (#966)", () => {
 		/** `a` is stored and held for `b`, and a notification that cannot be written wakes the thread. */
-		const wakeWithUnwritableNote = async (prepare?: (db: Database) => void) => {
-			const node = await startNode([{ id: "a" }, { id: "b" }]);
+		const wakeWithUnwritableNote = async (
+			prepare?: (db: Database) => void,
+			calls: Call[] = [{ id: "a" }, { id: "b" }],
+		) => {
+			const node = await startNode(calls);
 			await node.runFirstTurn();
 			await node.answer("a");
 			node.db.run(
@@ -541,6 +599,11 @@ describe("client tool results resume the thread (#947)", () => {
 					)
 					.all(eventType) as Array<{ claim_state: string }>
 			).map((row) => row.claim_state);
+		const refuseRelease = (db: Database) => {
+			db.run(
+				"CREATE TRIGGER no_release BEFORE UPDATE ON durable_work WHEN OLD.claim_state = 'processing' AND NEW.claim_state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+		};
 
 		it("the result stays held, and the last result's turn reads everything", async () => {
 			const node = await wakeWithUnwritableNote();
@@ -573,20 +636,199 @@ describe("client tool results resume the thread (#947)", () => {
 		}, 20_000);
 
 		it("a result that cannot be put back at once is not stranded", async () => {
-			const node = await wakeWithUnwritableNote((db) =>
-				db.run(
-					"CREATE TRIGGER no_release BEFORE UPDATE ON durable_work WHEN OLD.claim_state = 'processing' AND NEW.claim_state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
-				),
-			);
+			const node = await wakeWithUnwritableNote(refuseRelease);
 			expect(node.backend.turns).toHaveLength(1);
 			expect(states(node.db, "tool_result")).toEqual(["processing"]);
 
 			node.db.run("DROP TRIGGER no_release");
-			await waitFor(() => states(node.db, "tool_result")[0] === "pending", "result put back");
+			await node.recovered();
+			expect(states(node.db, "tool_result")).toEqual(["pending"]);
 			await node.answer("b");
 			expect(node.backend.turns).toHaveLength(2);
 			expect(node.backend.turns[1]).toContain("BYTES-a");
 			expect(states(node.db, "tool_result")).toEqual(["consumed", "consumed"]);
+		}, 20_000);
+
+		it("a cancel stops the thread although the result could not be put back yet (#978)", async () => {
+			const node = await wakeWithUnwritableNote(refuseRelease);
+			expect(states(node.db, "tool_result")).toEqual(["processing"]);
+			await node.cancel();
+
+			node.db.run("DROP TRIGGER no_release");
+			node.db.run("DROP TRIGGER refuse");
+			await node.recovered();
+			expect(node.backend.turns).toHaveLength(1);
+			expect(states(node.db, "tool_result")).toEqual(["consumed"]);
+			// The notification is still kept for the next turn.
+			expect(states(node.db, "notification")).toEqual(["processing"]);
+
+			node.sendUserMessage();
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(2);
+			for (const text of ["BYTES-a", "steer"]) expect(node.backend.turns[1]).toContain(text);
+			expect(states(node.db, "notification")).toEqual(["consumed"]);
+		}, 20_000);
+
+		it("a cancel keeps a user message queued before the result could be put back (#978)", async () => {
+			const node = await wakeWithUnwritableNote(refuseRelease);
+			node.sendUserMessage();
+			await node.cancel();
+			expect(states(node.db, "user_message")).toEqual(["consumed", "pending"]);
+
+			node.db.run("DROP TRIGGER no_release");
+			await node.recovered();
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.backend.turns[1]).toContain("BYTES-a");
+			expect(states(node.db, "user_message")).toEqual(["consumed", "consumed"]);
+		}, 20_000);
+
+		it("a result put back resumes the turn when the outstanding call expires (#978)", async () => {
+			const node = await wakeWithUnwritableNote();
+			const { id } = node.db
+				.query(
+					"SELECT id FROM durable_work WHERE json_extract(payload, '$.event_type') = 'client_tool_call' AND claim_state = 'processing'",
+				)
+				.get() as { id: string };
+			// A live session exempts its own calls, so cut the call off from it.
+			resetProcessingClientToolCalls(node.db);
+			ageCall(node.db, id);
+			await waitFor(() => node.backend.turns.length === 2, "turn after the call expired");
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(2);
+			for (const text of ["BYTES-a", "dispatch_expired"])
+				expect(node.backend.turns[1]).toContain(text);
+		}, 20_000);
+
+		it("a result put back does not resume the turn when the outstanding call is cancelled (#978)", async () => {
+			const node = await wakeWithUnwritableNote();
+			await node.cancel();
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(1);
+			expect(states(node.db, "tool_result")).toEqual(["consumed"]);
+
+			node.sendUserMessage();
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.backend.turns[1]).toContain("BYTES-a");
+		}, 20_000);
+
+		it("a result put back resumes the turn when the outstanding call loses its session (#978)", async () => {
+			const node = await wakeWithUnwritableNote(undefined, [{ id: "a" }, { id: "b", on: "other" }]);
+			node.received.get("b")?.ws.close();
+			await waitFor(() => node.backend.turns.length === 2, "turn after the disconnect");
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(2);
+			for (const text of ["BYTES-a", "session_reset"])
+				expect(node.backend.turns[1]).toContain(text);
+		}, 20_000);
+
+		it("a user message takes a result that was put back, and the last result still resumes (#978)", async () => {
+			const node = await wakeWithUnwritableNote();
+			node.sendUserMessage();
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.backend.turns[1]).toContain("BYTES-a");
+			expect(states(node.db, "tool_result")).toEqual(["consumed"]);
+
+			await node.answer("b");
+			expect(node.backend.turns).toHaveLength(3);
+			expect(node.backend.turns[2]).toContain("BYTES-b");
+			expect(states(node.db, "tool_result")).toEqual(["consumed", "consumed"]);
+		}, 20_000);
+	});
+
+	describe("when a cancel follows a turn that yielded (#978)", () => {
+		/** The turn that resumes for `a` is still waiting for the model when `bg` returns, so it yields. */
+		const yieldForBackgroundResult = async (
+			prepare: (node: Awaited<ReturnType<typeof startNode>>) => void,
+		) => {
+			const node = await startNode([{ id: "bg", background: true }, { id: "a" }]);
+			const ws = await node.runFirstTurn();
+			prepare(node);
+			node.backend.beforeReply = async (turn) => {
+				if (turn !== 2) return;
+				node.reply("bg");
+				await waitFor(() => hasPending(node.db, node.threadId), "background result queued");
+			};
+			node.reply("a");
+			await waitFor(() => node.backend.turns.length === 2, "turn for the first result");
+			return { node, ws };
+		};
+		const refuseRelease = (node: Awaited<ReturnType<typeof startNode>>) => {
+			node.db.run(
+				"CREATE TRIGGER no_release BEFORE UPDATE ON durable_work WHEN OLD.claim_state = 'processing' AND NEW.claim_state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+		};
+		/** The next message runs one turn, which reads both results, and ends idle. */
+		const nextTurnReadsBoth = async (
+			node: Awaited<ReturnType<typeof startNode>>,
+			ws: WebSocket,
+		) => {
+			node.sendUserMessage();
+			await node.quiet();
+			await node.flush(ws);
+			expect(node.backend.turns).toHaveLength(3);
+			for (const text of ["BYTES-a", "BYTES-bg"]) expect(node.backend.turns[2]).toContain(text);
+			expect(node.statuses.at(-1)).toBe(false);
+		};
+
+		it("the thread reports idle once claims that could not be released are gone", async () => {
+			const { node, ws } = await yieldForBackgroundResult(refuseRelease);
+			await waitFor(node.retrying, "release refused");
+			await node.cancel();
+			await node.flush(ws);
+			expect(node.statuses.at(-1)).toBe(true);
+
+			node.db.run("DROP TRIGGER no_release");
+			await node.recovered();
+			await node.flush(ws);
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.statuses.at(-1)).toBe(false);
+			expect(node.openTurns()).toEqual([]);
+			await nextTurnReadsBoth(node, ws);
+		}, 20_000);
+
+		it("the thread reports idle when the cancel lands before the next claim", async () => {
+			let cancelled = false;
+			const { node, ws } = await yieldForBackgroundResult((n) => {
+				n.hooks.afterYield = async () => {
+					await n.cancel();
+					cancelled = true;
+				};
+			});
+			await waitFor(() => cancelled, "cancelled after the yield");
+			await node.quiet();
+			await node.flush(ws);
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.statuses.at(-1)).toBe(false);
+			expect(node.openTurns()).toEqual([]);
+			await nextTurnReadsBoth(node, ws);
+		}, 20_000);
+
+		it("a scheduled run live on the thread keeps its running status", async () => {
+			const { node, ws } = await yieldForBackgroundResult(refuseRelease);
+			await waitFor(node.retrying, "release refused");
+			await node.cancel();
+			// What the scheduler does around a run.
+			const status = (value: string) =>
+				node.eventBus.emit("status:forward", {
+					thread_id: node.threadId,
+					status: value,
+					tokens: 0,
+					detail: null,
+				});
+			const release = holdBackgroundWakes(node.db, node.threadId);
+			status("thinking");
+
+			node.db.run("DROP TRIGGER no_release");
+			await node.recovered();
+			await node.flush(ws);
+			expect(node.statuses.at(-1)).toBe(true);
+			expect(node.openTurns()).toEqual([]);
+
+			release();
+			status("idle");
+			await nextTurnReadsBoth(node, ws);
 		}, 20_000);
 	});
 

@@ -112,6 +112,7 @@ export {
 	hasDispatchForMessage,
 	hasExpiredClientToolCall,
 	hasInFlightClientToolCallsForConnection,
+	hasLiveScheduledRun,
 	hasPending,
 	hasPendingClientToolCalls,
 	holdBackgroundWakes,

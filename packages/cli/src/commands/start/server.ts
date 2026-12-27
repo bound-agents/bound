@@ -55,6 +55,7 @@ import {
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
 	findUnresolvedBackgroundPlaceholder,
+	hasLiveScheduledRun,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isBackgroundToolWake,
@@ -1044,6 +1045,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				dispatchThread(thread_id, isRetry ? undefined : traceContext),
 			);
 
+		// Threads whose last run yielded, so they still show as running. Kept across
+		// dispatches, because a refused release makes the retry a new one (#978).
+		const yieldedThreads = new Set<string>();
+
 		/** One dispatch of a thread. True when it must be dispatched again. */
 		const dispatchThread = async (thread_id: string, traceContext?: string): Promise<boolean> => {
 			if (!modelRouter) {
@@ -1102,11 +1107,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				thread_id,
 				// runFn: claim → inject notification messages → resolve model → run inference
 				async (shouldYield, abortSignal) => {
-					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
-					if (claimed.length === 0) return { noTurn: true };
 					// Every exit that ends the turn (completion, throw, abort) reports idle;
 					// a yield re-batches the same turn and keeps the busy status.
 					const emitThreadIdle = (): void => {
+						yieldedThreads.delete(thread_id);
 						appContext.eventBus.emit("status:forward", {
 							thread_id: thread_id,
 							status: "idle",
@@ -1114,6 +1118,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							detail: null,
 						});
 					};
+
+					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
+					if (claimed.length === 0) {
+						// A cancel retired what the yielded turn was to be re-batched with, so
+						// that turn ends here (#978). A live scheduled run reports its own idle.
+						if (yieldedThreads.delete(thread_id)) {
+							if (!hasLiveScheduledRun(appContext.db, thread_id)) emitThreadIdle();
+							threadExecutor.settle(thread_id, () => {
+								handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
+							});
+						}
+						return { noTurn: true };
+					}
 
 					const claimedIds = claimed.map((e) => e.message_id);
 
@@ -1313,6 +1330,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								appContext.logger.info(
 									`[agent] Inference yielded for thread ${thread_id}, re-batching`,
 								);
+								yieldedThreads.add(thread_id);
 								return { yielded: true, claimedIds };
 							}
 
