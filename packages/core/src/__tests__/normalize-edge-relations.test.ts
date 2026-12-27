@@ -1,26 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { updateRow } from "../change-log";
 import { applySchema, createDatabase } from "../index";
 import { normalizeRelationValue } from "../memory-relations";
 import { normalizeEdgeRelations } from "../normalize-edge-relations";
 
-interface TestDb {
-	db: ReturnType<typeof createDatabase>;
-	dbPath: string;
-}
-
-let testDb: TestDb;
+let testDb: { db: ReturnType<typeof createDatabase> };
 const TEST_SITE_ID = "test-site-001";
 
 beforeEach(async () => {
-	const tmpDir = mkdtempSync(join(tmpdir(), "normalize-edges-"));
-	const dbPath = join(tmpDir, "test.db");
-	const db = createDatabase(dbPath);
-
-	testDb = { db, dbPath };
+	testDb = { db: createDatabase(":memory:") };
 
 	// Apply full schema
 	applySchema(testDb.db);
@@ -547,15 +535,11 @@ describe("normalizeEdgeRelations", () => {
 			}
 
 			// Create two independent databases with identical seed data
-			const tmpDir1 = mkdtempSync(join(tmpdir(), "normalize-edges-db1-"));
-			const dbPath1 = join(tmpDir1, "test.db");
-			const db1 = createDatabase(dbPath1);
+			const db1 = createDatabase(":memory:");
 			applySchema(db1);
 			seedTestData(db1);
 
-			const tmpDir2 = mkdtempSync(join(tmpdir(), "normalize-edges-db2-"));
-			const dbPath2 = join(tmpDir2, "test.db");
-			const db2 = createDatabase(dbPath2);
+			const db2 = createDatabase(":memory:");
 			applySchema(db2);
 			seedTestData(db2);
 

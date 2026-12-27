@@ -9,11 +9,12 @@
  * prompt → idle run, every non-empty line parses as JSON-RPC 2.0.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, onTestFinished } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
 import type { BoundAcpAgentOptions } from "../server";
 import { BoundAcpAgent, createBoundAcpApp } from "../server";
 import { agentProxyFor, mockBoundClient } from "./harness";
@@ -40,6 +41,8 @@ function fakeLogger(): BoundAcpAgentOptions["logger"] {
 describe("ACP stdout purity", () => {
 	it("emits only valid JSON-RPC frames on the agent output stream", async () => {
 		const mock = mockBoundClient();
+		const configDir = join(tmpdir(), `acp-purity-test-${randomBytes(4).toString("hex")}`);
+		onTestFinished(() => cleanupTmpDir(configDir));
 
 		// Tap the agent→client byte stream: the agent writes here; we record every
 		// chunk, then forward it to the client side unchanged.
@@ -62,7 +65,7 @@ describe("ACP stdout purity", () => {
 					conn,
 					mcpManager: fakeMcpManager(),
 					mcpConfigs: [],
-					configDir: join(tmpdir(), `acp-purity-test-${randomBytes(4).toString("hex")}`),
+					configDir,
 					hostname: "h",
 					shell: fakeShell(),
 					logger: fakeLogger(),

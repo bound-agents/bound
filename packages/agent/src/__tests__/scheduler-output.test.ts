@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AppContext } from "@bound/core";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { MainAgentLoop } from "../agent-loop";
 import { Scheduler } from "../scheduler";
 import { ownFixtureTasksAsSystem, waitFor } from "./helpers";
@@ -108,11 +109,7 @@ describe("R-O3: Task output delivered to original scheduling thread", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("delivers task output to the original thread", async () => {

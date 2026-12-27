@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { insertRow, readMessageMetadata, writeMessageMetadata } from "../change-log";
 import { createDatabase } from "../database";
 import { applySchema } from "../schema";
@@ -35,11 +36,7 @@ describe("messages.metadata property bag", () => {
 		} catch {
 			// ignore
 		}
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	function seedThread(): { userId: string; threadId: string } {

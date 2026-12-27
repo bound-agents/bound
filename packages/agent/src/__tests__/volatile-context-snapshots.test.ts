@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, insertRow } from "@bound/core";
@@ -44,11 +43,7 @@ describe("volatile-context snapshots", () => {
 	afterEach(async () => {
 		process.env = { ...originalEnv };
 		await cleanupTmpDir(configDir);
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// Ignore cleanup errors
-		}
+		await cleanupTmpDir(dbPath);
 	});
 
 	it("Empty memory state (cold-start agent).", async () => {

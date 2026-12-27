@@ -1,8 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
 	acknowledgeDurableWork,
 	applyMetricsSchema,
@@ -23,9 +20,7 @@ describe("createRelayWait$", () => {
 	const threadId = "test-thread";
 
 	beforeAll(() => {
-		const tmpDir = mkdtempSync(join(tmpdir(), "relay-wait-test-"));
-		const dbPath = join(tmpDir, "test.db");
-		db = createDatabase(dbPath);
+		db = createDatabase(":memory:");
 		applySchema(db);
 		applyMetricsSchema(db);
 		eventBus = new (require("@bound/shared").TypedEventEmitter)();

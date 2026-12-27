@@ -12,10 +12,10 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContextDebugInfo } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { applyMetricsSchema, recordContextDebug, recordTurn } from "../metrics-schema";
 import { applySchema } from "../schema";
 
@@ -30,11 +30,7 @@ describe("turns-observability — UUID primary key migration", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// already gone
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("id column is TEXT (not INTEGER) after applyMetricsSchema on a fresh DB", () => {
@@ -190,11 +186,7 @@ describe("turns-observability — status column", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// already gone
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("turns table has a status column", () => {
@@ -276,11 +268,7 @@ describe("turns-observability — change_log integration", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// already gone
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("recordTurn with siteId emits a change_log entry for the turns table", () => {

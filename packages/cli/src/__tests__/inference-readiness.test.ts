@@ -8,9 +8,7 @@
 
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomBytes, randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { calculateTurnCost } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { applySchema, createDatabase } from "@bound/core";
@@ -38,12 +36,10 @@ import {
 } from "../commands/start/inference";
 
 let db: Database;
-let dbPath: string;
 let siteId: string;
 
 beforeEach(() => {
-	dbPath = join(tmpdir(), `inference-readiness-${randomBytes(4).toString("hex")}.db`);
-	db = createDatabase(dbPath);
+	db = createDatabase(":memory:");
 	applySchema(db);
 	siteId = randomUUID();
 	// Seed a hosts row so advertiseLocalModels' UPDATE path fires.
@@ -56,9 +52,6 @@ beforeEach(() => {
 afterEach(() => {
 	try {
 		db.close();
-	} catch {}
-	try {
-		require("node:fs").rmSync(dbPath, { force: true });
 	} catch {}
 });
 

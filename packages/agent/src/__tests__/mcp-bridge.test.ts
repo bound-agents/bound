@@ -1283,14 +1283,10 @@ describe("MCP Bridge", () => {
 });
 
 describe("MCP Bridge — binary resources and resource_link passthrough", () => {
-	const { mkdtempSync } = require("node:fs");
-	const { tmpdir } = require("node:os");
-	const { join } = require("node:path");
 	const { createDatabase, applySchema } = require("@bound/core");
 
 	function makeRealDbCtx(): { ctx: CommandContext; db: any } {
-		const dir = mkdtempSync(join(tmpdir(), "mcp-bridge-binary-"));
-		const db = createDatabase(join(dir, "test.db"));
+		const db = createDatabase(":memory:");
 		applySchema(db);
 		const eventBus = new TypedEventEmitter();
 		const logger: Logger = {

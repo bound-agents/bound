@@ -14,19 +14,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
-import { ensureKeypair } from "../crypto.js";
 import { clearColumnCache } from "../reducers.js";
 import type { ConsistencyEntry } from "../ws-frames.js";
 import { decodeFrame, WsMessageType } from "../ws-frames.js";
 import { WsTransport } from "../ws-transport.js";
-import { createSyncTestSchema } from "./test-harness.js";
-
-function uniqueRunId(): string {
-	return randomBytes(6).toString("hex");
-}
+import { createSyncTestSchema, createTestKeypair } from "./test-harness.js";
 
 interface StubPeer {
 	frames: Uint8Array[];
@@ -114,7 +107,7 @@ describe("WsTransport — hub-side consistency stream resume", () => {
 	const peerSiteId = "spoke-consistency";
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `cstream-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		hub = await makeTransport(kp.siteId, kp, true);
 		symKey = randomBytes(32);
 	});
@@ -219,7 +212,7 @@ describe("WsTransport — spoke-side consistency request/response state machine"
 	const hubSiteId = "hub-peer";
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `creq-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		spoke = await makeTransport(kp.siteId, kp, false);
 		symKey = randomBytes(32);
 	});
@@ -331,7 +324,7 @@ describe("WsTransport — hub-side row pull streaming", () => {
 	const peerSiteId = "spoke-rowpull";
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `rowpull-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		hub = await makeTransport(kp.siteId, kp, true);
 		symKey = randomBytes(32);
 	});
@@ -497,7 +490,7 @@ describe("WsTransport.runBackfill — local-only push and remote-only pull diff"
 	let spoke: { db: Database; transport: WsTransport; bus: TypedEventEmitter };
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `bf-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		spoke = await makeTransport(kp.siteId, false);
 	});
 
@@ -636,7 +629,7 @@ describe("WsTransport.drainChangelog + flushChangelogEntries", () => {
 	const peerSiteId = "spoke-drain";
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `drain-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		hub = await makeTransport(kp.siteId, true);
 		symKey = randomBytes(32);
 		hub.db.run("INSERT OR IGNORE INTO sync_state (peer_site_id) VALUES (?)", [peerSiteId]);
@@ -745,7 +738,7 @@ describe("WsTransport — spoke-side row-pull request/response round trip", () =
 	let symKey: Uint8Array;
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `rp-spoke-${uniqueRunId()}`));
+		const kp = await createTestKeypair();
 		spoke = await makeTransport(kp.siteId, false);
 		symKey = randomBytes(32);
 	});

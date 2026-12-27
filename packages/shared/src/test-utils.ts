@@ -11,7 +11,17 @@ const RETRY_DELAY_MS = 100;
 const MAX_RETRIES = 5;
 
 /**
- * Remove a temporary directory with retry logic for Windows EBUSY errors.
+ * The path plus the files SQLite keeps beside a database. Closing a database
+ * does not always remove its -wal and -shm files, so deleting only the .db
+ * leaves them behind.
+ */
+function withSqliteSidecars(path: string): string[] {
+	return [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
+}
+
+/**
+ * Remove a temporary directory, or a database file and its SQLite sidecar
+ * files, with retry logic for Windows EBUSY errors. Close handles first.
  *
  * On Windows, SQLite WAL/SHM sidecar files and bun:sqlite handles may
  * retain file locks briefly after `db.close()`, causing EBUSY when
@@ -19,6 +29,10 @@ const MAX_RETRIES = 5;
  * with a short delay between attempts.
  */
 export async function cleanupTmpDir(path: string): Promise<void> {
+	for (const target of withSqliteSidecars(path)) await removeWithRetry(target);
+}
+
+async function removeWithRetry(path: string): Promise<void> {
 	for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 		try {
 			rmSync(path, { recursive: true, force: true });
@@ -45,6 +59,10 @@ export async function cleanupTmpDir(path: string): Promise<void> {
  * swallowed, since leaking a temp dir is better than failing a passing test.
  */
 export function cleanupTmpDirSync(path: string): void {
+	for (const target of withSqliteSidecars(path)) removeWithRetrySync(target);
+}
+
+function removeWithRetrySync(path: string): void {
 	try {
 		rmSync(path, {
 			recursive: true,

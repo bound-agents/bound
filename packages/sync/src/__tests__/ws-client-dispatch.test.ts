@@ -9,9 +9,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ensureKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { WsSyncClient } from "../ws-client.js";
@@ -22,7 +19,7 @@ import type {
 } from "../ws-frames.js";
 import { decodeFrame, encodeFrame, WsMessageType } from "../ws-frames.js";
 import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
-import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
+import { createTestKeypair, createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");
@@ -183,7 +180,6 @@ describe("WsSyncClient — config mutators and URL derivation (direct constructi
 	let db: Database;
 	let keyManager: KeyManager;
 	let client: WsSyncClient | null = null;
-	const dirs: string[] = [];
 
 	beforeEach(async () => {
 		db = new Database(":memory:");
@@ -198,9 +194,7 @@ describe("WsSyncClient — config mutators and URL derivation (direct constructi
 				last_sync_at TEXT
 			)
 		`);
-		const dir = join(tmpdir(), `ws-client-cfg-${randomBytes(4).toString("hex")}`);
-		dirs.push(dir);
-		const kp = await ensureKeypair(join(dir, "keypair"));
+		const kp = await createTestKeypair();
 		keyManager = new KeyManager({ publicKey: kp.publicKey, privateKey: kp.privateKey }, kp.siteId);
 	});
 
@@ -529,13 +523,10 @@ describe("WsSyncClient — disconnect / reconnect cycle over a live socket", () 
 describe("WsSyncClient — reseed on connect", () => {
 	let db: Database;
 	let keyManager: KeyManager;
-	const dirs: string[] = [];
 
 	beforeEach(async () => {
 		db = new Database(":memory:");
-		const dir = join(tmpdir(), `ws-client-reseed-${randomBytes(4).toString("hex")}`);
-		dirs.push(dir);
-		const kp = await ensureKeypair(join(dir, "keypair"));
+		const kp = await createTestKeypair();
 		keyManager = new KeyManager({ publicKey: kp.publicKey, privateKey: kp.privateKey }, kp.siteId);
 	});
 
@@ -662,7 +653,6 @@ describe("WsSyncClient — handleMessage transport-dispatch branches (direct con
 describe("WsSyncClient — handshake sync-error recording (direct construction)", () => {
 	let db: Database;
 	let keyManager: KeyManager;
-	const dirs: string[] = [];
 
 	beforeEach(async () => {
 		db = new Database(":memory:");
@@ -677,9 +667,7 @@ describe("WsSyncClient — handshake sync-error recording (direct construction)"
 				last_sync_at TEXT
 			)
 		`);
-		const dir = join(tmpdir(), `ws-client-hs-${randomBytes(4).toString("hex")}`);
-		dirs.push(dir);
-		const kp = await ensureKeypair(join(dir, "keypair"));
+		const kp = await createTestKeypair();
 		keyManager = new KeyManager({ publicKey: kp.publicKey, privateKey: kp.privateKey }, kp.siteId);
 	});
 
@@ -746,7 +734,7 @@ describe("WsSyncClient — send() backpressure latch (direct construction)", () 
 	let keyManager: KeyManager;
 
 	beforeEach(async () => {
-		const kp = await ensureKeypair(join(tmpdir(), `ws-send-bp-${randomBytes(4).toString("hex")}`));
+		const kp = await createTestKeypair();
 		keyManager = new KeyManager({ publicKey: kp.publicKey, privateKey: kp.privateKey }, kp.siteId);
 	});
 

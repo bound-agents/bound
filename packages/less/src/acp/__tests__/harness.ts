@@ -17,6 +17,7 @@
  * wire to the BoundAcpAgent and returns its responses.
  */
 
+import { onTestFinished } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +40,7 @@ import type {
 	ToolCallResult,
 } from "@bound/client";
 import type { Message, Thread, WsStreamChunk } from "@bound/shared";
+import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { BoundAcpAgent, type BoundAcpAgentOptions, createBoundAcpApp } from "../server";
 
 /** A no-op AppLogger stand-in (the real one writes to files). */
@@ -293,6 +295,9 @@ export function makeAcpHarness(
 	mock: MockBoundClient,
 	overrides?: Partial<BoundAcpAgentOptions>,
 ): AcpHarness {
+	const configDir = join(tmpdir(), `acp-test-config-${randomBytes(4).toString("hex")}`);
+	onTestFinished(() => cleanupTmpDir(configDir));
+
 	const a2c = new TransformStream<Uint8Array, Uint8Array>();
 	const c2a = new TransformStream<Uint8Array, Uint8Array>();
 
@@ -324,7 +329,7 @@ export function makeAcpHarness(
 				conn,
 				mcpManager: fakeMcpManager(),
 				mcpConfigs: [],
-				configDir: join(tmpdir(), `acp-test-config-${randomBytes(4).toString("hex")}`),
+				configDir,
 				hostname: "testhost",
 				shell: fakeShell(),
 				sandbox: {

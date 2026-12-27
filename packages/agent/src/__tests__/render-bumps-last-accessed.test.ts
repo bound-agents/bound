@@ -42,7 +42,6 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, insertRow } from "@bound/core";
@@ -67,9 +66,7 @@ describe("render-time last_accessed_at bumping", () => {
 
 	afterEach(async () => {
 		await cleanupTmpDir(configDir);
-		try {
-			unlinkSync(dbPath);
-		} catch {}
+		await cleanupTmpDir(dbPath);
 	});
 
 	it("bumps last_accessed_at when a detail entry is rendered into Discoverable Archive", () => {

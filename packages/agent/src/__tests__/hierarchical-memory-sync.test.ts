@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow, updateRow } from "@bound/core";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { removeEdges, upsertEdge } from "../graph-queries.js";
 
 let db: Database;
@@ -18,11 +18,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	db.close();
-	try {
-		unlinkSync(dbPath);
-	} catch {
-		/* ignore */
-	}
+	cleanupTmpDirSync(dbPath);
 });
 
 describe("AC6.5: Tier changelog propagation", () => {

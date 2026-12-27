@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createDatabase } from "../database";
 import { applyMetricsSchema, recordTurn } from "../metrics-schema";
 import {
@@ -20,11 +21,7 @@ describe("Relay Metrics", () => {
 	});
 
 	afterEach(() => {
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	describe("Schema", () => {

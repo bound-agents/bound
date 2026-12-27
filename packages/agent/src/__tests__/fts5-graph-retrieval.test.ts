@@ -1,32 +1,22 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import { graphSeededRetrieval, upsertEdge } from "../graph-queries.js";
 import { buildVolatileEnrichment } from "../summary-extraction.js";
 import { deltaLines } from "./test-helpers/enrichment";
 
 let db: Database;
-let dbPath: string;
 const siteId = randomBytes(8).toString("hex");
 const baseline = "2026-03-01T00:00:00.000Z";
 
 beforeEach(() => {
-	dbPath = join(tmpdir(), `bound-fts5-graph-${randomBytes(4).toString("hex")}.db`);
-	db = createDatabase(dbPath);
+	db = createDatabase(":memory:");
 	applySchema(db);
 });
 
 afterEach(() => {
 	db.close();
-	try {
-		unlinkSync(dbPath);
-	} catch {
-		/* ignore */
-	}
 });
 
 describe("FTS5-based graph-seeded retrieval", () => {

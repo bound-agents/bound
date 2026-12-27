@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createDatabase } from "../database";
 import { applySchema } from "../schema";
 
@@ -31,11 +32,7 @@ describe("R-W3: Database lock timeout returns error (no deadlock)", () => {
 		} catch {
 			// ignore
 		}
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("concurrent writes handle lock gracefully within busy_timeout", () => {

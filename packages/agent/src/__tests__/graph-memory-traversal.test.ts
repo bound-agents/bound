@@ -1,19 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applySchema, createDatabase, insertRow, softDelete } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import { getNeighbors, graphSeededRetrieval, traverseGraph, upsertEdge } from "../graph-queries";
 
 let db: Database;
-let dbPath: string;
 const siteId = "test-site-id";
 
 beforeEach(() => {
-	dbPath = join(tmpdir(), `test-graph-memory-${randomBytes(4).toString("hex")}.db`);
-	db = createDatabase(dbPath);
+	db = createDatabase(":memory:");
 	applySchema(db);
 	// Seed a small memory graph
 	const now = new Date().toISOString();

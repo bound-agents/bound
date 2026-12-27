@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TABLE_REDUCER_MAP } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createDatabase } from "../database";
 import { applyMetricsSchema } from "../metrics-schema";
 import { applySchema } from "../schema";
@@ -16,11 +17,7 @@ describe("getSyncedTableSchemas", () => {
 	});
 
 	afterEach(() => {
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("returns schemas for all synced tables", () => {

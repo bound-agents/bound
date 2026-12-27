@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	createChangeLogEntry,
 	insertRow,
@@ -47,11 +48,7 @@ describe("Change Log Producer", () => {
 		} catch {
 			// ignore
 		}
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("creates change log entries with row snapshots", () => {

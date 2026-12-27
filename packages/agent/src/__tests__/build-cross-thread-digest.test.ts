@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { buildCrossThreadDigest } from "../summary-extraction.js";
 
 let db: Database;
@@ -18,11 +18,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	db.close();
-	try {
-		unlinkSync(dbPath);
-	} catch {
-		/* ignore */
-	}
+	cleanupTmpDirSync(dbPath);
 });
 
 describe("buildCrossThreadDigest", () => {

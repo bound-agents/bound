@@ -12,15 +12,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { TypedEventEmitter } from "@bound/shared";
-import { encodeKeyringPublicKey, ensureKeypair } from "../crypto.js";
+import { encodeKeyringPublicKey } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { clearColumnCache } from "../reducers.js";
 import { WsSyncClient } from "../ws-client.js";
 import { WsTransport } from "../ws-transport.js";
-import { createSyncTestSchema, createWsTestCluster, type WsTestCluster } from "./test-harness.js";
+import {
+	createSyncTestSchema,
+	createTestKeypair,
+	createWsTestCluster,
+	type WsTestCluster,
+} from "./test-harness.js";
 
 function uniqueRunId(): string {
 	return randomBytes(6).toString("hex");
@@ -228,12 +231,10 @@ describe("WsSyncClient — handshake failure recording", () => {
 	// error and schedules a reconnect — deterministic, no network dependency.
 	let spokeDb: Database;
 	let client: WsSyncClient;
-	let tmpDir: string;
 
 	beforeEach(async () => {
-		tmpDir = join(tmpdir(), `ws-client-hs-${uniqueRunId()}`);
-		const kp = await ensureKeypair(join(tmpDir, "spoke"));
-		const hubKp = await ensureKeypair(join(tmpDir, "hub"));
+		const kp = await createTestKeypair();
+		const hubKp = await createTestKeypair();
 		spokeDb = new Database(":memory:");
 		createSyncTestSchema(spokeDb);
 		// Minimal keyring so the KeyManager knows the (never-reached) hub.

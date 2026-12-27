@@ -56,12 +56,7 @@ describe("Phase 1 Integration", async () => {
 		} catch {
 			// ignore
 		}
-		try {
-			const fs = require("node:fs");
-			fs.unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		await cleanupTmpDir(dbPath);
 	});
 
 	it("complete Phase 1 vertical slice: create context, verify database, insert user, emit event", async () => {

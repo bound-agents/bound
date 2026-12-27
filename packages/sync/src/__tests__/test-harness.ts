@@ -1,17 +1,27 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyDurableWorkSchema, setChangelogEventBus, setDurableWorkEventBus } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { encodeKeyringPublicKey, ensureKeypair } from "../crypto.js";
+import { encodeKeyringPublicKey, ensureKeypair, type HostKeypair } from "../crypto.js";
 import { KeyManager } from "../key-manager.js";
 import { WsSyncClient } from "../ws-client.js";
 import { createWsHandlers, WsConnectionManager } from "../ws-server.js";
 import { WsTransport, type WsTransportConfig } from "../ws-transport.js";
 import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 import { waitFor } from "./wait-helpers.js";
+
+/** A host keypair held in memory only: its key files are removed before this returns. */
+export async function createTestKeypair(): Promise<HostKeypair> {
+	const dir = mkdtempSync(join(tmpdir(), "bound-test-keypair-"));
+	try {
+		return await ensureKeypair(dir);
+	} finally {
+		await cleanupTmpDir(dir);
+	}
+}
 
 interface TestInstance {
 	db: Database;
@@ -795,16 +805,8 @@ export async function createWsTestCluster(config: {
 		}
 
 		if (!config.inMemoryDb) {
-			const hubDbPath = dbFile("hub");
-			if (existsSync(hubDbPath)) {
-				await cleanupTmpDir(hubDbPath).catch(() => {});
-			}
-			for (let i = 0; i < spokeCount; i++) {
-				const spokeDbPath = dbFile(`spoke-${i}`);
-				if (existsSync(spokeDbPath)) {
-					await cleanupTmpDir(spokeDbPath).catch(() => {});
-				}
-			}
+			await cleanupTmpDir(dbFile("hub"));
+			for (let i = 0; i < spokeCount; i++) await cleanupTmpDir(dbFile(`spoke-${i}`));
 		}
 	};
 

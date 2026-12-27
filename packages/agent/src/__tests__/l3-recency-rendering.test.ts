@@ -40,7 +40,6 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, insertRow } from "@bound/core";
@@ -65,9 +64,7 @@ describe("L3 recency rendering visibility", () => {
 
 	afterEach(async () => {
 		await cleanupTmpDir(configDir);
-		try {
-			unlinkSync(dbPath);
-		} catch {}
+		await cleanupTmpDir(dbPath);
 	});
 
 	it("renders a default-tier entry that L3 surfaces into the varying volatile tail", () => {

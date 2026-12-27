@@ -38,7 +38,6 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema } from "@bound/core";
@@ -63,9 +62,7 @@ describe("purge-summary provenance marker", () => {
 
 	afterEach(async () => {
 		await cleanupTmpDir(configDir);
-		try {
-			unlinkSync(dbPath);
-		} catch {}
+		await cleanupTmpDir(dbPath);
 	});
 
 	it("renders agent-authored summary with provenance marker, not as authoritative system state", () => {

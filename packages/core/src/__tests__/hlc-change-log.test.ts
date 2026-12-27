@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseHlc } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createChangeLogEntry, insertRow } from "../change-log";
 import { createDatabase } from "../database";
 import { applySchema } from "../schema";
@@ -24,11 +25,7 @@ describe("HLC Change Log", () => {
 		} catch {
 			// ignore
 		}
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("creates change_log entries with HLC primary key instead of seq", () => {

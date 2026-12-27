@@ -1,10 +1,10 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContextDebugInfo } from "@bound/shared";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { applyMetricsSchema, recordContextDebug, recordTurn } from "../metrics-schema";
 
 describe("metrics-schema â AC4.6 cache token persistence", () => {
@@ -18,11 +18,7 @@ describe("metrics-schema â AC4.6 cache token persistence", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// File already deleted
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("should apply metrics schema with cache token columns", () => {
@@ -227,11 +223,7 @@ describe("metrics-schema â AC3 context debug persistence", () => {
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// File already deleted
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("AC3.1: context_debug column exists after ensureMetricsSchema", () => {
@@ -309,11 +301,7 @@ describe("metrics-schema â turns created_at index (daily-budget scan)", () 
 
 	afterEach(() => {
 		db.close();
-		try {
-			unlinkSync(dbPath);
-		} catch {
-			// File already deleted
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("creates idx_turns_created_at", () => {

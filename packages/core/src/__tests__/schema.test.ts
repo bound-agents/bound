@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { insertRow, updateRow } from "../change-log";
 import { createDatabase } from "../database";
 import { applySchema } from "../schema";
@@ -15,11 +16,7 @@ describe("Database Schema", () => {
 	});
 
 	afterEach(() => {
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("creates database with WAL mode and foreign keys enabled", () => {
@@ -1338,11 +1335,7 @@ describe("platform-connectors Phase 1 migrations", () => {
 	});
 
 	afterEach(() => {
-		try {
-			require("node:fs").unlinkSync(dbPath);
-		} catch {
-			// ignore
-		}
+		cleanupTmpDirSync(dbPath);
 	});
 
 	it("AC1.1: users table has platform_ids column after applySchema", () => {

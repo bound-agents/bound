@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
+import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { upsertEdge } from "../graph-queries.js";
 import { buildVolatileEnrichment } from "../summary-extraction.js";
 import { deltaLines } from "./test-helpers/enrichment";
@@ -22,11 +22,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	db.close();
-	try {
-		unlinkSync(dbPath);
-	} catch {
-		/* ignore */
-	}
+	cleanupTmpDirSync(dbPath);
 });
 
 describe("buildVolatileEnrichment — graph-memory integration", () => {
