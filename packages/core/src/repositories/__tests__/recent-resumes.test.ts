@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "../../schema";
+import { applySchema, ensureDeferredIndexes } from "../../schema";
 import { listRecentRateLimitParkTasksForThread } from "../tasks";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
@@ -102,5 +102,28 @@ describe("the newest usage-limit resumes of a thread (#989)", () => {
 		const { rows, calls } = recorded();
 		expect(rows.map((row) => row.id)).toEqual(["p39", "p38", "p37"]);
 		expect(calls.filter(({ text }) => text.includes("'$.source'"))).toHaveLength(3);
+	});
+
+	// A large database builds the index after boot (#991).
+	it("skips only the park messages until their index exists", () => {
+		db.run("DROP INDEX idx_messages_parks");
+		task("ended", "completed", 1);
+		task("begun", "running", 2);
+		wake("begun", 3);
+		parkMessage("unsynced", 4);
+
+		const before = recorded();
+		expect(before.calls.filter(({ text }) => text.includes("resume_task_id"))).toEqual([]);
+		expect(before.rows).toEqual([
+			{ id: "begun", status: "running", woke: true },
+			{ id: "ended", status: "completed", woke: false },
+		]);
+
+		ensureDeferredIndexes(db);
+		expect(recorded().rows).toEqual([
+			{ id: "unsynced", status: null, woke: false },
+			{ id: "begun", status: "running", woke: true },
+			{ id: "ended", status: "completed", woke: false },
+		]);
 	});
 });

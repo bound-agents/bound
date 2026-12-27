@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Task } from "@bound/shared";
 import { type NotNull, sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
+import { indexExists } from "../schema";
 
 /** `SELECT *` over `tasks`, typed as the shared `Task` domain row (narrower unions than the schema's TEXT columns). */
 function selectTaskRows() {
@@ -187,7 +188,9 @@ function hasTaskWakeup(db: Database, threadId: string, taskId: string, since: st
  * the resume, so its run has begun; it is not looked up for one that has ended.
  *
  * The resumes are picked before any wakeup is looked up, so the cost does not
- * grow with the number of past parks.
+ * grow with the number of past parks. Until a large database has built
+ * idx_messages_parks after boot, park messages are not read: without the index
+ * that reads the whole thread (#991).
  */
 export function listRecentRateLimitParkTasksForThread(
 	db: Database,
@@ -205,18 +208,21 @@ export function listRecentRateLimitParkTasksForThread(
 			.limit(RECENT_RESUMES),
 	);
 	const resumeId = sql<string>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.resume_task_id') END`;
-	const unsynced = getAll(
-		db,
-		queryBuilder
-			.selectFrom("messages")
-			.select([resumeId.as("id"), "created_at"])
-			.where("thread_id", "=", threadId)
-			// Spelled as in idx_messages_parks, so the planner can use it.
-			.where(sql<boolean>`role = 'developer' AND instr(metadata, '"resume_task_id"') > 0`)
-			.where(resumeId, "is not", null)
-			.orderBy("created_at", "desc")
-			.limit(RECENT_RESUMES),
-	).filter(({ id }) => findTaskIdById(db, id) === null);
+	const parks = indexExists(db, "idx_messages_parks")
+		? getAll(
+				db,
+				queryBuilder
+					.selectFrom("messages")
+					.select([resumeId.as("id"), "created_at"])
+					.where("thread_id", "=", threadId)
+					// Spelled as in idx_messages_parks, so the planner can use it.
+					.where(sql<boolean>`role = 'developer' AND instr(metadata, '"resume_task_id"') > 0`)
+					.where(resumeId, "is not", null)
+					.orderBy("created_at", "desc")
+					.limit(RECENT_RESUMES),
+			)
+		: [];
+	const unsynced = parks.filter(({ id }) => findTaskIdById(db, id) === null);
 	return [...tasks, ...unsynced.map((park) => ({ ...park, status: null }))]
 		.sort((x, y) => (x.created_at < y.created_at ? 1 : x.created_at > y.created_at ? -1 : 0))
 		.slice(0, RECENT_RESUMES)

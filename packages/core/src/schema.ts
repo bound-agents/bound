@@ -609,7 +609,8 @@ export interface ApplySchemaOptions {
 	deferLargeIndexes?: boolean;
 }
 
-function indexExists(db: Database, name: string): boolean {
+/** Whether the index is there now. Reads the schema table, so it sees a build finish. */
+export function indexExists(db: Database, name: string): boolean {
 	return (
 		db
 			.query<{ n: number }, [string]>(

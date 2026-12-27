@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { buildDeferredIndexesOffThread } from "../deferred-index-worker";
+import { buildDeferredIndexesOffThread, indexReadSql } from "../deferred-index-worker";
 import { applySchema, DEFERRED_INDEXES } from "../schema";
 
 function indexNames(db: Database): string[] {
@@ -33,11 +33,11 @@ describe("buildDeferredIndexesOffThread (#620)", () => {
 		const { db, path } = fileDb();
 		applySchema(db);
 		for (const index of DEFERRED_INDEXES) db.run(`DROP INDEX ${index.name}`);
-		const built = await buildDeferredIndexesOffThread(path).done;
+		const built = await buildDeferredIndexesOffThread(path, { pauseMs: 0 }).done;
 		expect(built).toEqual(DEFERRED_INDEXES.map((i) => i.name));
 		expect(indexNames(db)).toContain("idx_messages_created_host");
 		// Every deferred index is IF NOT EXISTS, so a repeat build is a no-op.
-		await buildDeferredIndexesOffThread(path).done;
+		await buildDeferredIndexesOffThread(path, { pauseMs: 0 }).done;
 		expect(indexNames(db).filter((name) => name === "idx_messages_created_host")).toHaveLength(1);
 		db.close();
 	});
@@ -95,6 +95,56 @@ describe("buildDeferredIndexesOffThread (#620)", () => {
 		build.cancel();
 		await expect(build.done).rejects.toThrow(/cancelled/);
 		build.cancel();
+		db.close();
+	});
+
+	it("leaves the write lock free between two builds (#991)", async () => {
+		const { db, path } = fileDb();
+		db.run("PRAGMA busy_timeout = 0");
+		// Left empty: the checkpoint after a large build would free the lock too.
+		db.run("CREATE TABLE big (id INTEGER PRIMARY KEY, a TEXT)");
+		db.run("CREATE TABLE probe (indexes INTEGER)");
+		let building = true;
+		const build = buildDeferredIndexesOffThread(path, {
+			indexes: [1, 2, 3].map((n) => ({
+				name: `idx_big_${n}`,
+				sql: `CREATE INDEX idx_big_${n} ON big(a, id)`,
+			})),
+		});
+		const done = build.done.finally(() => {
+			building = false;
+		});
+		while (building) {
+			try {
+				db.run(
+					"INSERT INTO probe SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_big_%'",
+				);
+			} catch {
+				// A build holds the lock.
+			}
+			await Bun.sleep(1);
+		}
+		await done;
+		const writes = (indexes: number) =>
+			db
+				.query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM probe WHERE indexes = ?")
+				.get(indexes)?.n;
+		expect(writes(1)).toBeGreaterThan(5);
+		expect(writes(2)).toBeGreaterThan(5);
+		db.close();
+	});
+
+	it("reads the table itself, with the index's own filter, before each build (#991)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		for (const { name, table, sql } of DEFERRED_INDEXES) {
+			const read = indexReadSql(sql);
+			if (!read) throw new Error(`no read for ${name}`);
+			const plan = db.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${read}`).all();
+			expect(plan.map((step) => step.detail)).toEqual([`SCAN ${table}`]);
+			expect(read.split(" WHERE ")[1]).toBe(sql.split(" WHERE ")[1]);
+		}
+		expect(indexReadSql("CREATE INDEX i ON t(a || b)")).toBeNull();
 		db.close();
 	});
 });

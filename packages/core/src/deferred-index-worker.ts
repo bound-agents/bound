@@ -3,19 +3,30 @@ import { DEFERRED_INDEXES } from "./schema";
 /**
  * Worker body for {@link buildDeferredIndexesOffThread}. It runs as a Blob
  * module so a compiled `bound` binary needs no extra entrypoint; `bun:sqlite`
- * is a builtin and resolves inside the worker. It only runs the given DDL;
+ * is a builtin and resolves inside the worker. It only runs the given SQL;
  * the caller decides which indexes are missing.
  */
 const WORKER_SOURCE = `
 import { Database } from "bun:sqlite";
-self.onmessage = (event) => {
-	const { dbPath, indexes, busyTimeoutMs } = event.data;
+self.onmessage = async (event) => {
+	const { dbPath, indexes, busyTimeoutMs, pauseMs } = event.data;
 	let db;
 	try {
 		db = new Database(dbPath);
 		db.run("PRAGMA busy_timeout = " + Number(busyTimeoutMs));
 		const built = [];
 		for (const index of indexes) {
+			if (built.length > 0) await Bun.sleep(pauseMs);
+			// Only shortens the time under the lock, so a failure must not stop the build.
+			// A slow pass came from disk: the OS can drop those pages again, so check.
+			try {
+				for (let pass = 0; index.readSql && pass < 3; pass++) {
+					const startedAt = performance.now();
+					// Raw read justification: warms the OS cache for the build; the result is not used.
+					db.prepare(index.readSql).get();
+					if (performance.now() - startedAt < 1000) break;
+				}
+			} catch {}
 			db.run(index.sql);
 			built.push(index.name);
 		}
@@ -38,6 +49,26 @@ export interface DeferredIndexBuildOptions {
 	indexes?: ReadonlyArray<{ name: string; sql: string }>;
 	/** SQLite busy timeout for the worker's connection. */
 	busyTimeoutMs?: number;
+	/**
+	 * Gap between builds. SQLite's busy handler sleeps up to 100 ms between
+	 * attempts, so without one a waiting write can miss every turn at the lock.
+	 */
+	pauseMs?: number;
+}
+
+/**
+ * A query that reads what building the index reads (#991), or null when the DDL
+ * is not a plain `CREATE INDEX`. `CREATE INDEX` holds the write lock from start
+ * to end, and on a cold file most of that is disk reads. Run first, without the
+ * lock, this leaves the pages in the OS cache.
+ */
+export function indexReadSql(ddl: string): string | null {
+	const match = /\sON\s+(\w+)\s*\(([\w\s,]+)\)\s*(WHERE\s.+)?$/is.exec(ddl);
+	if (!match) return null;
+	const [, table, columns, where = ""] = match;
+	// MAX, unlike COUNT, loads the value itself.
+	const values = columns.split(",").map((column) => `MAX(${column.trim()})`);
+	return `SELECT COUNT(*), ${values.join(", ")} FROM ${table} NOT INDEXED ${where}`.trim();
 }
 
 export interface DeferredIndexBuild {
@@ -50,7 +81,8 @@ export interface DeferredIndexBuild {
 /**
  * Builds missing deferred indexes (#620) in a `Worker` on its own SQLite
  * connection, so the `CREATE INDEX` never blocks the main event loop and the
- * web server keeps answering (WAL lets main-thread readers proceed).
+ * web server keeps answering (WAL lets main-thread readers proceed). A write
+ * still waits while one index is being built, up to its own busy timeout.
  */
 export function buildDeferredIndexesOffThread(
 	dbPath: string,
@@ -59,7 +91,11 @@ export function buildDeferredIndexesOffThread(
 	if (dbPath === ":memory:" || dbPath === "") {
 		throw new Error("deferred indexes build off-thread only for a file-backed database");
 	}
-	const indexes = (options.indexes ?? DEFERRED_INDEXES).map(({ name, sql }) => ({ name, sql }));
+	const indexes = (options.indexes ?? DEFERRED_INDEXES).map(({ name, sql }) => ({
+		name,
+		sql,
+		readSql: indexReadSql(sql),
+	}));
 	const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "application/javascript" }));
 	const worker = new Worker(url);
 	let settled = false;
@@ -81,7 +117,12 @@ export function buildDeferredIndexesOffThread(
 			reject(new Error(event.message || "deferred index worker failed"));
 		};
 	});
-	worker.postMessage({ dbPath, indexes, busyTimeoutMs: options.busyTimeoutMs ?? 30_000 });
+	worker.postMessage({
+		dbPath,
+		indexes,
+		busyTimeoutMs: options.busyTimeoutMs ?? 30_000,
+		pauseMs: options.pauseMs ?? 250,
+	});
 	return {
 		done,
 		cancel() {

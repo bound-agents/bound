@@ -90,6 +90,13 @@ Every synced row interface extends `SoftDeletable` (`deleted: number`, `0` live 
 
 When `PRAGMA auto_vacuum` is `0` (`NONE`) on first open, `createDatabase` sets `PRAGMA auto_vacuum = INCREMENTAL` and runs a one-time `VACUUM` to rewrite page headers; subsequent boots observe `auto_vacuum = 2` and skip the rewrite. `getSiteId(db)` reads `host_meta.site_id` (falling back to `"unknown"` before bootstrap).
 
+On a table with 100,000 rows or more, `bound start` leaves missing `DEFERRED_INDEXES` out of the schema step. `buildDeferredIndexesOffThread` (`deferred-index-worker.ts`) builds them in a `Worker` once the web server listens (#620). A failed or interrupted build leaves that index missing, and the next boot tries again. SQLite holds the write lock for the whole of a `CREATE INDEX`, so other writes wait, and fail with `SQLITE_BUSY` after `busy_timeout`. Two steps shorten that wait (#991):
+
+- **Read first:** the worker reads the rows that the index needs before it takes the lock, so the build finds them in the OS cache. A pass of 1 s or more is repeated, up to three passes, because the OS can drop the pages again.
+- **Pause:** the worker waits 250 ms between builds, so that a waiting write gets the lock.
+
+Sorting and writing the index still happen under the lock. A write can still time out if that takes more than 5 s, or if the table does not fit in the OS cache.
+
 ### Persistence Architecture and Table Taxonomy
 
 `BOUND_TABLE_COLUMNS` in `packages/core/src/db-types.ts` is the authoritative compile-time column map for every non-shadow table created by `applySchema(db)` and `applyMetricsSchema(db)`. `packages/core/src/__tests__/db-types.test.ts` diffs `BOUND_TABLE_COLUMNS` against `PRAGMA table_info` on a fresh database in CI, failing whenever DDL adds, drops, retypes, or changes nullability on a column without updating the map. At runtime, `getSyncedTableSchemas(db)` (`schema-introspection.ts`) inspects `PRAGMA table_info` across `SYNCED_TABLE_NAMES` so the agent's system prompt reflects live columns.
