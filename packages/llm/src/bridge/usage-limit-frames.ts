@@ -114,15 +114,15 @@ function annotateLine(line: string): string {
 	if (!line.includes('"error"') && !line.includes('"response.failed"')) return line;
 	const field = /^\uFEFF?data:/.exec(line)?.[0];
 	if (field === undefined) return line;
-	let frame: unknown;
 	try {
-		frame = JSON.parse(line.slice(field.length));
+		const frame: unknown = JSON.parse(line.slice(field.length));
+		const error = streamErrorOf(frame);
+		if (!error || !annotateFrame(frame as Record<string, unknown>, error)) return line;
+		return `${field} ${JSON.stringify(frame)}`;
 	} catch {
+		// Not JSON, or nested too deeply to read or print (#1022). It must not end the stream.
 		return line;
 	}
-	const error = streamErrorOf(frame);
-	if (!error || !annotateFrame(frame as Record<string, unknown>, error)) return line;
-	return `${field} ${JSON.stringify(frame)}`;
 }
 
 function annotateLines(): TransformStream<string, string> {

@@ -39,9 +39,56 @@ export const STREAM_MARKER = crypto.randomUUID();
  * backoff (402 / 429 / 5xx). AI SDK errors are tagged classes (APICallError,
  * etc.) — duck-type on .statusCode / .status since we don't want to import
  * every error class.
+ *
+ * It never throws because of the error's shape (#1022): a caller would then lose the
+ * original error. One that cannot be read keeps its status, without a reset or detail.
  */
 export function mapError(err: unknown, provider: string): LLMError {
 	if (err instanceof LLMError) return err;
+	try {
+		return mapReadableError(err, provider);
+	} catch {
+		return new LLMError(
+			`${provider} request failed: ${describeThrown(err)}`,
+			provider,
+			readStatus(err),
+			toError(err),
+		);
+	}
+}
+
+function readStatus(err: unknown): number | undefined {
+	try {
+		const source = asRecord(asRecord(err)?.lastError ?? err);
+		const status =
+			source?.statusCode ?? source?.status ?? asRecord(source?.$metadata)?.httpStatusCode;
+		return typeof status === "number" ? status : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** `formatError`, also for a value nested too deeply for it or with a message that is no text. */
+function describeThrown(err: unknown): string {
+	try {
+		const text: unknown = formatError(err);
+		return typeof text === "string" ? text : formatError(text);
+	} catch {
+		return "Unknown error";
+	}
+}
+
+/** The error itself, or one that stands for a thrown value of another kind. */
+function toError(err: unknown): Error {
+	if (err instanceof Error) return err;
+	try {
+		return new Error(String(err));
+	} catch {
+		return new Error("Unknown error", { cause: err });
+	}
+}
+
+function mapReadableError(err: unknown, provider: string): LLMError {
 	// The AI SDK wraps the final error in a RetryError after exhausting its
 	// internal retry budget (default 2 attempts). The RetryError itself carries
 	// no statusCode — the HTTP status lives on its .lastError (an APICallError).
@@ -216,7 +263,7 @@ export function mapError(err: unknown, provider: string): LLMError {
 		if (refusal) return refusal;
 	}
 	const responseDetail = formatResponseBody(responseBody);
-	const baseMessage = envelopeMessage ?? formatError(err);
+	const baseMessage = envelopeMessage ?? describeThrown(err);
 	// A failed 2xx read (`APICallError("Failed to process successful response",
 	// statusCode: 200, cause)`) has no response body: the explanation lives on
 	// `.cause` (a dropped socket, a stream termination, a schema mismatch). Surface
@@ -254,7 +301,7 @@ export function mapError(err: unknown, provider: string): LLMError {
 		message,
 		provider,
 		statusCode,
-		err instanceof Error ? err : new Error(String(err)),
+		toError(err),
 		retryAfterMs,
 		resetsAt,
 		wordingIgnored || undefined,
@@ -334,16 +381,25 @@ function readLimitOpenings(texts: unknown[]): string[] {
 	});
 }
 
-/** The first reset that the strings of a value state outside quotations. */
+/**
+ * The first reset that the strings of a value state outside quotations. It walks
+ * without recursion, because a body can be nested deeper than the call stack allows.
+ */
 function findUnquotedReset(value: unknown, now: number): number | undefined {
-	if (typeof value === "string") {
-		// Most text states no reset at all, so look for one before taking it apart.
-		if (parseResetFromText(value, now) === undefined) return undefined;
-		return parseResetFromText(stripQuotations(value), now);
-	}
-	for (const nested of Object.values(asRecord(value) ?? {})) {
-		const found = findUnquotedReset(nested, now);
-		if (found !== undefined) return found;
+	const pending = [value];
+	const seen = new Set<unknown>();
+	while (pending.length > 0) {
+		const next = pending.pop();
+		if (typeof next === "string") {
+			// Most text states no reset at all, so look for one before taking it apart.
+			if (parseResetFromText(next, now) === undefined) continue;
+			const found = parseResetFromText(stripQuotations(next), now);
+			if (found !== undefined) return found;
+		} else if (asRecord(next) && !seen.has(next)) {
+			seen.add(next);
+			// The last one added is read first, so this keeps the order of the fields.
+			for (const nested of Object.values(asRecord(next) ?? {}).reverse()) pending.push(nested);
+		}
 	}
 	return undefined;
 }

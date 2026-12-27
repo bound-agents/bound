@@ -173,8 +173,8 @@ function describeError(root: Record<string, unknown>): ErrorEnvelope {
 		...(texts.length > 0 && { message: texts.join(": ") }),
 		...(texts.length > 1 && { detail: texts[1] }),
 		...(statusCode !== undefined && { statusCode }),
-		...([error?.type, error?.code, root.type, root.code].some((v) =>
-			/^(?:invalid|bad)_?request/i.test(String(v)),
+		...([error?.type, error?.code, root.type, root.code].some(
+			(v) => typeof v === "string" && /^(?:invalid|bad)_?request/i.test(v),
 		) && {
 			rejectsRequest: true as const,
 		}),
@@ -185,7 +185,7 @@ function describeError(root: Record<string, unknown>): ErrorEnvelope {
 export function readErrorStatus(root: Record<string, unknown>): number | undefined {
 	return [errorObjectOf(root), root]
 		.flatMap((r) => [r?.status, r?.status_code, r?.statusCode, r?.code])
-		.map(Number)
+		.map((v) => (typeof v === "string" || typeof v === "number" ? Number(v) : Number.NaN))
 		.find((n) => Number.isInteger(n) && n >= 400 && n <= 599);
 }
 
@@ -252,27 +252,131 @@ export function readLimitOpening(text: string): string | undefined {
 	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
 }
 
-/**
- * A quotation, up to its closing mark. A single quote inside a word is an apostrophe.
- * An unclosed quotation runs to the end, except after a single quote, whose closing mark
- * is looked for in the next 2,000 characters so that a long text stays cheap to read.
- */
-const QUOTATION =
-	/"((?:\\.|[^"\\])*)(?:"|\\?$)|`([^`]*)(?:`|$)|[\u201c\u201e]([^\u201c\u201d]*)(?:[\u201c\u201d]|$)|\u00ab([^\u00bb]*)(?:\u00bb|$)|(?<![\p{L}\p{N}])'((?:\\.|[^\\]){0,2000}?)'(?![\p{L}\p{N}])|\u2018(.{0,2000}?)\u2019(?![\p{L}\p{N}])/gsu;
+/** How far a single quote may be from its closing mark, in characters. */
+const MAX_SINGLE_QUOTED = 2_000;
+/** How many printed fields inside each other are read. A deeper one counts as a quotation. */
+const MAX_FIELD_DEPTH = 8;
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 /** What stands between the key and the value of a field in JSON, or in a printed Python dict. */
 const FIELD_SEPARATOR = /["']\s{0,4}:\s{0,4}$/;
+
+/** Counts the characters a scan looks at, so that a test can compare two inputs. */
+export interface ScanWork {
+	steps: number;
+}
 
 /**
  * Text without what it quotes (#1015). The value of a printed field is not a quotation,
  * so it stays, without the quotations inside it.
+ *
+ * A quotation ends at its closing mark. An unclosed one runs to the end, except after a
+ * single quote, which then quotes nothing. The work grows in proportion to the length of
+ * the text, whatever it holds (#1022).
  */
-export function stripQuotations(text: string): string {
-	return text.replace(QUOTATION, (match: string, ...args: unknown[]) => {
-		const offset = args.find((arg): arg is number => typeof arg === "number") ?? 0;
-		if (!FIELD_SEPARATOR.test(text.slice(Math.max(0, offset - 9), offset))) return '"';
-		const value = args.find((arg): arg is string => typeof arg === "string") ?? match;
-		return `"${stripQuotations(value.replace(/\\(["'\\])/g, "$1"))}"`;
-	});
+export function stripQuotations(text: string, work: ScanWork = { steps: 0 }, depth = 0): string {
+	const findQuotation = quotationFinder(text, work);
+	let stripped = "";
+	let copied = 0;
+	let at = 0;
+	while (at < text.length) {
+		work.steps++;
+		const found = findQuotation(at);
+		if (!found) {
+			at++;
+			continue;
+		}
+		stripped += `${text.slice(copied, at)}"`;
+		if (depth < MAX_FIELD_DEPTH && FIELD_SEPARATOR.test(text.slice(Math.max(0, at - 9), at))) {
+			const value = text.slice(at + 1, found.valueEnd).replace(/\\(["'\\])/g, "$1");
+			stripped += `${stripQuotations(value, work, depth + 1)}"`;
+		}
+		at = found.end;
+		copied = at;
+	}
+	return stripped + text.slice(copied);
+}
+
+/** Finds the quotation that opens at an index, if one does. The indexes must increase. */
+function quotationFinder(text: string, work: ScanWork) {
+	const closeSingle = singleQuoteCloser(text, "'", true, work);
+	const closeCurly = singleQuoteCloser(text, "\u2019", false, work);
+	const upTo = (valueEnd: number) => ({ valueEnd, end: Math.min(valueEnd + 1, text.length) });
+	const upToMark = (start: number, marks: string) => {
+		let end = start;
+		while (end < text.length && !marks.includes(text.charAt(end))) end++;
+		work.steps += end - start;
+		return upTo(end);
+	};
+	return (open: number): { valueEnd: number; end: number } | undefined => {
+		const start = open + 1;
+		let close: number | undefined;
+		switch (text.charAt(open)) {
+			case '"': {
+				let end = start;
+				while (end < text.length && text[end] !== '"') {
+					// A backslash at the very end escapes nothing.
+					if (text[end] === "\\" && end + 1 === text.length) break;
+					end += text[end] === "\\" ? 2 : 1;
+				}
+				work.steps += end - start;
+				return upTo(end);
+			}
+			case "`":
+				return upToMark(start, "`");
+			case "\u201c":
+			case "\u201e":
+				return upToMark(start, "\u201c\u201d");
+			case "\u00ab":
+				return upToMark(start, "\u00bb");
+			case "'":
+				// Inside a word it is an apostrophe.
+				close = isLetterOrDigit(text, characterBefore(text, open)) ? undefined : closeSingle(start);
+				break;
+			case "\u2018":
+				close = closeCurly(start);
+				break;
+		}
+		return close === undefined ? undefined : upTo(close);
+	};
+}
+
+/**
+ * Finds the mark that closes a single-quoted text starting at an index: the next one with
+ * no letter or digit after it. The indexes must increase. The mark found last is kept until
+ * the text passes it, so every character is read at most twice, however many quotes open.
+ */
+function singleQuoteCloser(text: string, mark: string, hasEscapes: boolean, work: ScanWork) {
+	// Each position comes with the number of characters before it. An escaped one counts once.
+	const from = { at: 0, count: 0 };
+	const close = { at: 0, count: 0 };
+	const advance = (position: typeof from) => {
+		if (hasEscapes && text[position.at] === "\\") position.at++;
+		position.at += (text.codePointAt(position.at) ?? 0) > 0xffff ? 2 : 1;
+		position.count++;
+		work.steps++;
+	};
+	return (start: number): number | undefined => {
+		while (from.at < start) advance(from);
+		if (close.at < start) Object.assign(close, from);
+		while (
+			close.at < text.length &&
+			(text[close.at] !== mark || isLetterOrDigit(text, close.at + 1))
+		) {
+			advance(close);
+		}
+		const isNear = close.count - from.count <= MAX_SINGLE_QUOTED;
+		return close.at < text.length && isNear ? close.at : undefined;
+	};
+}
+
+/** The index of the character that ends just before `at`. */
+function characterBefore(text: string, at: number): number {
+	return (text.codePointAt(at - 2) ?? 0) > 0xffff ? at - 2 : at - 1;
+}
+
+function isLetterOrDigit(text: string, at: number): boolean {
+	const code = text.codePointAt(at);
+	return code !== undefined && LETTER_OR_DIGIT.test(String.fromCodePoint(code));
 }
 
 /** What the drivers, the SDK's retries and a relay put before the original text. */
