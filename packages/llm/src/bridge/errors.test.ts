@@ -609,6 +609,59 @@ describe("mapError usage-limit reset times (#265)", () => {
 		);
 	});
 
+	describe("without a status, only the limit's opening states the reset (#1014)", () => {
+		const resetOf = (err: Error) => {
+			const { resetsAt, statusCode } = withNow(() => mapError(err, "p"));
+			expect(statusCode).toBeUndefined();
+			return resetsAt === undefined ? undefined : resetsAt - NOW;
+		};
+
+		it.each([
+			'Rate limit exceeded for tool "resets in 20d"',
+			"Usage limit reached for tool 'x, resets in 20d'",
+			"Too many requests: `quota resets at 2026-12-25 12:00:00`",
+			'LLMError: p request failed: Rate limit exceeded for tool "resets in 20d"',
+			'Failed after 3 attempts. Last error: Rate limit exceeded for tool "resets in 20d"',
+			'Failed after 3 attempts. Last error: AI_APICallError: Throttled "resets in 20d"',
+		])("ignores a quoted one: %s", (message) => {
+			expect(resetOf(new Error(message))).toBeUndefined();
+		});
+
+		it.each([
+			[OPENCODE_GO_SAMPLE, FOUR_H_21M],
+			['Usage limit reached, resets in 2h, tool "resets in 20d"', 7_200_000],
+			["Usage limit reached for 5 hour. Your limit will reset at 2026-11-25T14:00:00Z", 7_200_000],
+			["Limit reached, resets in 2h", 7_200_000],
+			// No listed opening: the agent loop goes by the wording, so the reset stays.
+			["Sorry, you've exceeded your weekly rate limit. It resets in 2h", 7_200_000],
+			['{"message":"Usage limit reached, resets in 2h"}', 7_200_000],
+		])("keeps the provider's own: %s", (message, expected) => {
+			expect(resetOf(new Error(message))).toBe(expected);
+		});
+
+		it("reads the opening and the fields of a body the same way", () => {
+			const message = 'Rate limit exceeded for tool "resets in 20d"';
+			const withBody = (fields: Record<string, unknown>) =>
+				resetOf(
+					apiCallError({
+						message,
+						responseBody: JSON.stringify({ error: { message, ...fields } }),
+					}),
+				);
+			expect(withBody({})).toBeUndefined();
+			expect(withBody({ resets_in_seconds: 60 })).toBe(60_000);
+			expect(withBody({ message: "Rate limit exceeded, resets in 2h" })).toBe(7_200_000);
+		});
+
+		it("still reads the whole message beside a limit status or code", () => {
+			const message = 'Rate limit reached for "gpt-6", resets in 2h';
+			for (const fields of [{ statusCode: 429 }, { code: "rate_limit_exceeded" }]) {
+				const err = Object.assign(new Error(message), fields);
+				expect(withNow(() => mapError(err, "p")).resetsAt).toBe(NOW + 7_200_000);
+			}
+		});
+	});
+
 	it("leaves resetsAt undefined when the provider sends nothing", () => {
 		const mapped = mapError(
 			apiCallError({ message: "Internal Server Error", statusCode: 500 }),

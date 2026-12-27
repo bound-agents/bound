@@ -1268,10 +1268,7 @@ describe("a relayed heartbeat (#997)", () => {
 			expect(router.getRouteHealthState(B).status).toBe("healthy");
 		});
 
-		it("does not count a relayed failure after a reload (#1003)", async () => {
-			const router = remoteRouter("peer-a");
-			const pending = post(router);
-			await request(0);
+		const reload = (router: ModelRouter) =>
 			router.reload({
 				default: "other",
 				backends: [
@@ -1285,9 +1282,28 @@ describe("a relayed heartbeat (#997)", () => {
 					},
 				],
 			});
+
+		it("does not count a relayed failure after a reload (#1003)", async () => {
+			const router = remoteRouter("peer-a");
+			const pending = post(router);
+			await request(0);
+			reload(router);
 			await serve(0, driver(fail(401)).backend);
 			expect((await pending).status).toBe(502);
 			expect(router.getRouteHealthState(A).status).toBe("healthy");
+		});
+
+		it("counts a relayed retry sent after a reload (#1014)", async () => {
+			const router = remoteRouter("peer-a");
+			onWait = () => reload(router);
+			const pending = post(router);
+			await serve(0, driver(fail(503)).backend);
+			await serve(1, driver(fail(401)).backend);
+			expect((await pending).status).toBe(502);
+			expect(router.getRouteHealthState(A)).toMatchObject({
+				status: "backoff",
+				last_error_kind: "auth",
+			});
 		});
 
 		it("does not blame a healthy route for a bad request", async () => {

@@ -178,6 +178,78 @@ describe("a request that is sent again", () => {
 		reregister();
 		expect(replaced.mayResend(ROUTE)).toBe(false);
 	});
+
+	describe("after a router reload (#1014)", () => {
+		const REMOTE = "peer-a:p:m1";
+		const remote = () => router.getRouteHealthState(REMOTE);
+		const openRemote = (trialKey: string | null = null) =>
+			router.openRouteRequest({ keys: [REMOTE], trialKey });
+		const reload = () =>
+			router.reload({
+				default: "other",
+				backends: [
+					{
+						id: "other",
+						provider: "openai-compatible",
+						model: "m2",
+						baseUrl: "http://127.0.0.1:1/v1",
+						apiKey: "test",
+						contextWindow: 8000,
+					},
+				],
+			});
+
+		it("counts a failure only when its call was sent after the reload", () => {
+			const before = openRemote();
+			const again = openRemote();
+			reload();
+			before.recordRouteFailure(REMOTE, server);
+			expect(remote().status).toBe("healthy");
+			again.markSent();
+			again.recordRouteFailure(REMOTE, server);
+			expect(remote()).toMatchObject({ status: "backoff", consecutive_failures: 1 });
+		});
+
+		it("counts a success only when its call was sent after the reload", () => {
+			const before = openRemote();
+			const again = openRemote();
+			reload();
+			router.recordRouteFailure(REMOTE, server);
+			before.recordRouteSuccess(REMOTE);
+			expect(remote().status).toBe("backoff");
+			again.markSent();
+			again.recordRouteSuccess(REMOTE);
+			expect(remote().status).toBe("healthy");
+		});
+
+		it("no longer holds the trial the reload discarded, and never takes another", () => {
+			const makeFree = () => {
+				router.recordRouteFailure(REMOTE, server);
+				nowMs += 30_000;
+				expect(remote()).toMatchObject(FREE);
+			};
+			const claimRemote = () =>
+				expect(router.canTrialRoute(REMOTE, { coldOrNewThread: true, claim: true })).toBe(true);
+			makeFree();
+			claimRemote();
+			const trial = openRemote(REMOTE);
+			reload();
+			makeFree();
+			claimRemote();
+			trial.markSent();
+			expect(trial.holdsTrial()).toBe(false);
+			trial.recordRouteFailure(REMOTE, server);
+			trial.recordRouteSuccess(REMOTE);
+			trial.releaseRouteTrial();
+			expect(remote()).toMatchObject(BUSY);
+
+			// With no other trial in the way it counts like any other call.
+			router.releaseRouteTrial(REMOTE);
+			trial.markSent();
+			trial.recordRouteFailure(REMOTE, server);
+			expect(remote()).toMatchObject({ status: "backoff", consecutive_failures: 2 });
+		});
+	});
 });
 
 describe("a success during or after a pause", () => {

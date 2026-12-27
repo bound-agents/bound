@@ -1,5 +1,5 @@
 import { LLMError } from "./types";
-import { readLimitOpening } from "./usage-limit";
+import { readLimitOpening, stripErrorPrefix } from "./usage-limit";
 
 /** SDK errors about the request's own values, raised before anything is sent. */
 const UNSENDABLE_ERROR_NAMES: ReadonlySet<unknown> = new Set([
@@ -15,9 +15,6 @@ const UNSENDABLE_ERROR_NAMES: ReadonlySet<unknown> = new Set([
 /** `AI_InvalidArgumentError` is also raised for these backend settings. */
 const BACKEND_ARGUMENTS: ReadonlySet<unknown> = new Set(["region", "baseURL", "apiKey/authToken"]);
 
-/** What the drivers, the SDK's retries and a relay put before the original text. */
-const ERROR_PREFIX =
-	/^(?:(?:LLM|Type|Timeout)?Error: )*(?:[\w-]+ request failed: )?(?:Failed after \d+ attempts?\. Last error: )?/;
 /** The same errors by wording, for a relayed error, which keeps only its text. */
 const UNSENDABLE_TEXT = new RegExp(
 	[
@@ -56,7 +53,7 @@ const CREDENTIAL_TEXT = new RegExp(
 );
 
 function originalText(err: unknown): string {
-	return (err instanceof Error ? err.message : String(err)).replace(ERROR_PREFIX, "");
+	return stripErrorPrefix(err instanceof Error ? err.message : String(err));
 }
 
 /** The AI SDK refused the request's own values, so no provider saw it (#1000). */

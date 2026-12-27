@@ -117,12 +117,14 @@ export interface RouteRequestOptions {
  *   failure known in it was sent before this request, unless the provider stated a
  *   reset: the route has then served a newer request than the ones it failed.
  * - Nothing counts once the router has replaced the backend or, for a remote route,
- *   has been reloaded. A trial this request holds is still freed.
+ *   once it has been reloaded since the call was sent. A trial this request holds is
+ *   still freed.
  */
 export class RouteRequest {
 	private readonly startStates: Map<string, RouteHealthState>;
 	private readonly startPauses: Map<string, RouteHealthState | null>;
-	private readonly startResets: number;
+	private startResets: number;
+	private trialKey: string | null;
 	private order = 0;
 	private authRefreshesSeen = 0;
 
@@ -139,6 +141,7 @@ export class RouteRequest {
 		this.startStates = new Map(opts.keys.map((key) => [key, health.getState(key)]));
 		this.startPauses = new Map(opts.keys.map((key) => [key, health.getPause(key)]));
 		this.startResets = health.resets;
+		this.trialKey = opts.trialKey ?? null;
 		this.noteSent();
 	}
 
@@ -150,12 +153,17 @@ export class RouteRequest {
 
 	/**
 	 * Call just before each provider call of a request that may send several. The outcome is
-	 * then judged by when that call was sent. A trial stays the one claimed at the start.
+	 * then judged by when that call was sent. A trial stays the one claimed at the start, until
+	 * a reload discards it: the call then counts like any other (#1014).
 	 */
 	markSent(): void {
 		this.noteSent();
+		if (this.health.resets !== this.startResets) {
+			this.startResets = this.health.resets;
+			this.trialKey = null;
+		}
 		for (const key of this.opts.keys) {
-			if (key === this.opts.trialKey) continue;
+			if (key === this.trialKey) continue;
 			this.startStates.set(key, this.health.getState(key));
 			this.startPauses.set(key, this.health.getPause(key));
 		}
@@ -172,7 +180,7 @@ export class RouteRequest {
 		return state === this.startStates.get(id) && !this.isOthersTrial(id, state);
 	}
 
-	/** Whether the route is still the one the request used: same backend, or no reload since. */
+	/** Whether the route is still the one the call used: same backend, or no reload since. */
 	private isCurrent(id: string): boolean {
 		const { backend } = this.opts;
 		if (backend === undefined) return this.health.resets === this.startResets;
@@ -184,13 +192,13 @@ export class RouteRequest {
 	 * a backend can be registered again without its health being reset.
 	 */
 	holdsTrial(): boolean {
-		const key = this.opts.trialKey;
+		const key = this.trialKey;
 		return key != null && this.health.getState(key) === this.startStates.get(key);
 	}
 
 	private isOthersTrial(id: string, state: RouteHealthState): boolean {
 		if (state.status !== "half_open" || !state.trial_in_flight) return false;
-		return id !== this.opts.trialKey || !this.holdsTrial();
+		return id !== this.trialKey || !this.holdsTrial();
 	}
 
 	recordRouteFailure(id: string, info: { errorKind: RouteErrorKind; retryAfterMs?: number }): void {
@@ -242,8 +250,8 @@ export class RouteRequest {
 	}
 
 	/** Free the trial if this request still holds it. Safe to call on every exit. */
-	releaseRouteTrial(id: string | null | undefined = this.opts.trialKey): void {
-		if (id != null && id === this.opts.trialKey && this.holdsTrial()) {
+	releaseRouteTrial(id: string | null = this.trialKey): void {
+		if (id !== null && id === this.trialKey && this.holdsTrial()) {
 			this.router.releaseRouteTrial(id);
 		}
 	}

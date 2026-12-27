@@ -180,6 +180,10 @@ more, as long as the model has not produced any output. The host that runs the r
 it also works for a model on another host. If the provider rejects the renewed sign-in too, Bound
 pauses the route.
 
+Renewing a sign-in can take up to 30 seconds. For a model on another host, the renewal and the second
+attempt must produce the first output within 60 seconds of the request being sent to that host.
+Otherwise Bound tries the next host that serves the model, or returns an error if there is none.
+
 A request that still fails because of a limit, a rejected credential, a server error, or a
 connection problem makes Bound pause that model route, for agent turns as well as API requests.
 Until the pause ends, Bound uses another route for the model if there is one. Otherwise it returns

@@ -8,6 +8,7 @@ import { modelRouteUnavailableGuidance } from "../model-route-unavailable";
 import { LLMError } from "../types";
 import {
 	asRecord,
+	errorObjectOf,
 	findUsageLimitCode,
 	hasContextLengthCode,
 	isContextLengthText,
@@ -19,6 +20,7 @@ import {
 	readAcceptedError,
 	readErrorEnvelope,
 	readLimitOpening,
+	stripErrorPrefix,
 	type UsageLimitCode,
 } from "../usage-limit";
 
@@ -161,12 +163,22 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// APICallError's message first, then the outer wrapper's (a RetryError
 	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
 	// A rejected frame's error message holds the whole frame, quoted text too, so
-	// its reset was read from the frame above.
+	// its reset was read from the frame above. With no status or limit code, only the
+	// opening makes the error a limit, so only the opening gives its reset (#1014).
+	const openings =
+		frame || limit || reportedStatus !== undefined
+			? []
+			: readLimitOpenings([e?.message, (err as Error | null)?.message, responseBody]);
 	const ownReset = frame
 		? frameReset
-		: (parseResetFromBody(responseBody, now) ??
-			(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
-			(source !== err && err instanceof Error ? parseResetFromText(err.message, now) : undefined));
+		: openings.length > 0
+			? (findResetField(parseJson(responseBody), now, 0, false) ??
+				openings.map((text) => parseResetFromText(text, now)).find((at) => at !== undefined))
+			: (parseResetFromBody(responseBody, now) ??
+				(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
+				(source !== err && err instanceof Error
+					? parseResetFromText(err.message, now)
+					: undefined));
 	const headerReset = parseResetHeaders(e?.responseHeaders, now);
 	// The headers describe short request and token windows. A usage cap's own
 	// reset is the one that lifts it (#979).
@@ -305,6 +317,15 @@ function isResettingLimit(statusCode: number | undefined, message: string): bool
 	return statusCode === undefined
 		? isUsageLimitText(stripEmbeddedPayload(message), true)
 		: isLimitStatus(statusCode);
+}
+
+/** The texts that open with limit wording, each up to where that opening ends. */
+function readLimitOpenings(texts: unknown[]): string[] {
+	return texts.flatMap((text) => {
+		const own = errorObjectOf(parseJson(text))?.message ?? text;
+		if (typeof own !== "string") return [];
+		return readLimitOpening(stripErrorPrefix(own).replace(/^AI_\w+Error: /, "")) ?? [];
+	});
 }
 
 function parseJson(text: unknown): unknown {

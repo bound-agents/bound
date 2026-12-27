@@ -372,6 +372,36 @@ describe("credential refresh in the relay executor (#1003)", () => {
 		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
 	});
 
+	it("makes no second call when the peer cancels and the refresh then succeeds (#1014)", async () => {
+		let calls = 0;
+		let signal: AbortSignal | undefined;
+		const refresh = Promise.withResolvers<boolean>();
+		let refreshing = false;
+		const backend: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: it fails before any output.
+			async *chat(params) {
+				calls++;
+				signal = params.signal;
+				throw rejected(401);
+			},
+			capabilities: () => CAPS,
+			refreshAuth: () => {
+				refreshing = true;
+				return refresh.promise;
+			},
+		};
+		const router = routerOf(backend);
+		serve(router);
+		const request = peerRequest();
+		await waitFor(() => refreshing, { message: "no refresh started" });
+		insertWork("cancel", {}, request.id, null);
+		await waitFor(() => signal?.aborted === true, { message: "the cancel never arrived" });
+		refresh.resolve(true);
+		await request.answered();
+		expect(calls).toBe(1);
+		expect(router.getRouteHealthState(ROUTE).status).toBe("healthy");
+	});
+
 	it("shares one refresh between requests rejected together", async () => {
 		const backend = new HeldBackend();
 		let refreshes = 0;
@@ -524,6 +554,7 @@ describe("a usage limit without a status in the relay executor (#1003)", () => {
 		["Usage limit reached (5-hour, resets in 4h)", true],
 		["OpenCode Go usage limit reached, resets in 4h", true],
 		["Tool 'usage limit reached, resets in 4h' not found", false],
+		['Rate limit exceeded for tool "resets in 20d"', false],
 	])("%s: pauses until the reset: %p", async (message, pauses) => {
 		const backend = new AnthropicDriver({
 			apiKey: "test",

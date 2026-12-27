@@ -252,6 +252,14 @@ export function readLimitOpening(text: string): string | undefined {
 	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
 }
 
+/** What the drivers, the SDK's retries and a relay put before the original text. */
+const ERROR_PREFIX =
+	/^(?:(?:LLM|Type|Timeout)?Error: )*(?:[\w-]+ request failed: )?(?:Failed after \d+ attempts?\. Last error: )?/;
+
+export function stripErrorPrefix(text: string): string {
+	return text.replace(ERROR_PREFIX, "");
+}
+
 /** Whether a message opens with a provider's own words for an oversized request body. */
 export function opensWithPayloadTooLarge(text: string): boolean {
 	return PAYLOAD_TOO_LARGE_OPENING.test(text);
