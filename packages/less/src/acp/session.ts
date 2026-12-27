@@ -11,7 +11,7 @@
  * - Gate client-side tool calls behind `session/request_permission` and execute
  *   the approved ones via the existing boundless tool handlers.
  * - Resolve a `session/prompt` request with a `StopReason` when the bound turn
- *   completes (`thread:status` active:false) or is cancelled.
+ *   completes (`thread:status` active:false) or the daemon has taken its cancel.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -247,13 +247,19 @@ export class AcpSession {
 	/** AbortControllers for in-flight client tool executions (for cancel). */
 	private readonly inFlightTools = new Set<AbortController>();
 	/**
-	 * call_ids of client tool calls dispatched during the current turn whose
+	 * Client tool calls dispatched during the current turn whose
 	 * results have not yet been handed back to the daemon. Non-empty means the
 	 * daemon has exited its loop to await a boundless-host tool result and is
 	 * reporting the thread idle in the meantime — so a `thread:status` idle must
-	 * NOT be treated as turn completion (see `handleThreadStatus`).
+	 * NOT be treated as turn completion (see `handleThreadStatus`). Held by object,
+	 * because a later turn can reuse a call id.
 	 */
-	private readonly pendingClientToolCalls = new Set<string>();
+	private readonly pendingClientToolCalls = new Set<ToolCallRequest>();
+	/**
+	 * A cancelled prompt was answered before its turn reported idle (#981). Text and
+	 * alerts are dropped until the next status: active starts another turn, idle ends all.
+	 */
+	private discardingOutput = false;
 	/** Daemon shell cards awaiting their result, keyed by raw call id. */
 	private readonly shellCards = new Map<string, ShellCard>();
 	/**
@@ -282,11 +288,22 @@ export class AcpSession {
 
 	/**
 	 * Runs one prompt turn: sends the user text to bound and returns a promise
-	 * that resolves with the StopReason once the daemon goes idle (or the turn
-	 * is cancelled). The promise is resolved by `handleThreadStatus`.
+	 * that resolves with the StopReason once the daemon goes idle, or once it has
+	 * taken a cancel. A prompt still open when the next is accepted is cancelled.
 	 */
 	runPrompt(content: string | ContentBlock[]): Promise<PromptResponse> {
 		return new Promise<PromptResponse>((resolve, reject) => {
+			const accepted = this.deps.client.sendMessage(this.deps.sessionId, content, {
+				modelId: this.modelId ?? undefined,
+			});
+			if (!accepted) {
+				throw RequestError.internalError(
+					undefined,
+					"Not connected. Try again when the connection returns.",
+				);
+			}
+			if (this.turn?.cancelled) this.settleCancelled();
+			else this.resolveTurn("cancelled");
 			this.turn = {
 				resolve,
 				reject,
@@ -300,19 +317,6 @@ export class AcpSession {
 				agentMessageId: null,
 				thoughtMessageId: null,
 			};
-			try {
-				const accepted = this.deps.client.sendMessage(this.deps.sessionId, content, {
-					modelId: this.modelId ?? undefined,
-				});
-				if (!accepted) {
-					throw RequestError.internalError(
-						undefined,
-						"Not connected. Try again when the connection returns.",
-					);
-				}
-			} catch (error) {
-				this.rejectTurn(error);
-			}
 		});
 	}
 
@@ -363,6 +367,7 @@ export class AcpSession {
 			threadId: request.requester?.threadId ?? this.deps.sessionId,
 			...(request.requester?.agentName && { agentName: request.requester.agentName }),
 		});
+		const turn = this.turn;
 		try {
 			const response = await this.deps.conn.requestPermission(
 				{
@@ -389,7 +394,7 @@ export class AcpSession {
 			);
 			if (signal?.aborted) return false;
 			if (response.outcome.outcome === "cancelled") {
-				if (this.turn) this.turn.cancelled = true;
+				if (turn) turn.cancelled = true;
 				return false;
 			}
 			return response.outcome.optionId === "allow_once";
@@ -403,11 +408,14 @@ export class AcpSession {
 		}
 	}
 
-	/** Marks the current turn cancelled and asks the daemon to abort it. */
+	/**
+	 * Asks the daemon to abort the current turn and resolves its prompt once the daemon
+	 * has answered. The idle status can come much later: a scheduled run keeps the
+	 * thread busy (#981).
+	 */
 	async cancel(): Promise<void> {
-		if (this.turn) {
-			this.turn.cancelled = true;
-		}
+		const turn = this.turn;
+		if (turn) turn.cancelled = true;
 		for (const controller of this.inFlightTools) {
 			controller.abort();
 		}
@@ -418,7 +426,26 @@ export class AcpSession {
 				sessionId: this.deps.sessionId,
 				error: error instanceof Error ? error.message : String(error),
 			});
+			if (turn && this.turn === turn) {
+				await this.send({
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: `\n\n${formatDaemonNotice("The cancel request failed, so the turn may still be running.")}`,
+					},
+				});
+			}
 		}
+		if (turn && this.turn === turn) this.settleCancelled();
+	}
+
+	/** Answer the cancelled prompt now, and keep the rest of its turn out of the next one. */
+	private settleCancelled(): void {
+		this.discardingOutput = true;
+		this.pendingClientToolCalls.clear();
+		this.daemonToolArgs.clear();
+		this.endShellCards();
+		this.resolveTurn("cancelled");
 	}
 
 	/** Cancels work and resolves any active prompt before the session is discarded. */
@@ -677,6 +704,7 @@ export class AcpSession {
 	 * tool_call lifecycle updates; errors are recorded on the turn.
 	 */
 	async handleStreamChunk(chunk: WsStreamChunk): Promise<void> {
+		if (this.discardingOutput) return;
 		const simple = streamChunkToSessionUpdate(chunk);
 		if (simple) {
 			if (simple.sessionUpdate === "agent_message_chunk" && this.turn) {
@@ -758,6 +786,7 @@ export class AcpSession {
 	 */
 	handleThreadStatus(active: boolean): void {
 		if (this.recoveryFailed) void this.recoverShellCards();
+		this.discardingOutput = false;
 		// Idle with no client tool outstanding: no daemon command is running.
 		if (!active && this.pendingClientToolCalls.size === 0) this.endShellCards();
 		const turn = this.turn;
@@ -802,6 +831,7 @@ export class AcpSession {
 	 * informational notice and the turn completes normally.
 	 */
 	handleAlert(content: string): void {
+		if (this.discardingOutput) return;
 		if (this.turn && !this.turn.resolved) {
 			this.turn.alert = content;
 		}
@@ -880,11 +910,11 @@ export class AcpSession {
 		// permission prompt. `handleThreadStatus` consults this set so the idle is
 		// not mistaken for turn completion. Cleared once the result is returned to
 		// the daemon, which then resumes the loop.
-		this.pendingClientToolCalls.add(call.call_id);
+		this.pendingClientToolCalls.add(call);
 		try {
 			return await this.dispatchToolCall(call, signal);
 		} finally {
-			this.pendingClientToolCalls.delete(call.call_id);
+			this.pendingClientToolCalls.delete(call);
 		}
 	}
 
@@ -1056,6 +1086,7 @@ export class AcpSession {
 		const remembered = this.permissionMemory.get(toolName);
 		if (remembered) return remembered;
 
+		const turn = this.turn;
 		let response: RequestPermissionResponse;
 		try {
 			response = await this.deps.conn.requestPermission({
@@ -1084,7 +1115,7 @@ export class AcpSession {
 		}
 
 		if (response.outcome.outcome === "cancelled") {
-			if (this.turn) this.turn.cancelled = true;
+			if (turn) turn.cancelled = true;
 			return "reject";
 		}
 		return this.decisionFromOptionId(toolName, response.outcome.optionId);

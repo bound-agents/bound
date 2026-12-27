@@ -18,6 +18,7 @@ export interface CancelDeps {
  * - modalOpen: boolean - whether a modal dialog is open
  * - transitionInFlight: boolean - whether a thread transition is in progress
  * - canceledThisTurn: boolean - whether we already called cancel for this turn
+ * - activeSinceCancel: boolean - whether an active status arrived after that cancel
  * - lastCtrlCTime: number - timestamp of last Ctrl-C press
  * - deferredCtrlC: boolean - whether a Ctrl-C was deferred during transition
  *
@@ -26,12 +27,14 @@ export interface CancelDeps {
  * 2. Transition in flight: Defer the Ctrl-C until transition settles
  * 3. Active turn, first press: Cancel thread and abort tools
  * 4. Active turn, second press within 2s: Exit gracefully
+ *    Later than that: cancel again if an active status arrived since, else show hint
  * 5. Idle, first press: Show hint
  * 6. Idle, second press within 2s: Exit gracefully
  */
 export class CancelStateMachine {
 	private lastCtrlCTime = 0;
 	private canceledThisTurn = false;
+	private activeSinceCancel = false;
 	private deferredCtrlC = false;
 
 	turnActive = false;
@@ -76,12 +79,19 @@ export class CancelStateMachine {
 
 		if (this.turnActive) {
 			// Active turn path
-			if (!this.canceledThisTurn) {
-				// First press during turn - cancel and abort
-				await this.deps.cancelThread(this.threadId);
-				this.deps.abortInFlightTools();
+			if (!this.canceledThisTurn || (this.activeSinceCancel && !withinTwoSeconds)) {
+				// First press during turn - cancel and abort. Recorded before the request, so
+				// a status or message that arrives while it is open is not overwritten.
 				this.canceledThisTurn = true;
+				this.activeSinceCancel = false;
 				this.lastCtrlCTime = now;
+				try {
+					await this.deps.cancelThread(this.threadId);
+				} catch (error) {
+					this.canceledThisTurn = false;
+					throw error;
+				}
+				this.deps.abortInFlightTools();
 			} else if (withinTwoSeconds) {
 				// Second press within 2s - exit gracefully
 				await this.deps.gracefulExit();
@@ -101,6 +111,21 @@ export class CancelStateMachine {
 				this.lastCtrlCTime = now;
 			}
 		}
+	}
+
+	/**
+	 * Called on each active status. It may start a new turn, repeat an old one or come
+	 * from a scheduled run, and no idle need precede it (#981). So it only lets a press
+	 * after the exit window cancel again; a double press still exits.
+	 */
+	turnStarted(): void {
+		this.turnActive = true;
+		this.activeSinceCancel = true;
+	}
+
+	/** Called when the user sends a message: the next Ctrl-C is the first for its turn. */
+	messageSent(): void {
+		this.canceledThisTurn = false;
 	}
 
 	/**

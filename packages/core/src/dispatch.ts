@@ -297,11 +297,6 @@ export function holdBackgroundWakes(db: Database, threadId: string): () => void 
 	};
 }
 
-/** Whether a scheduled run is live on `threadId` in this process. It reports the thread's status itself. */
-export function hasLiveScheduledRun(db: Database, threadId: string): boolean {
-	return scheduledRuns.get(db)?.has(threadId) === true;
-}
-
 /** SQL condition that leaves out rows {@link holdBackgroundWakes} is holding. */
 function claimableNow(db: Database, threadId: string): string {
 	if (!scheduledRuns.get(db)?.has(threadId)) return "1";

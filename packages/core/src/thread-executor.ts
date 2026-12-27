@@ -58,6 +58,8 @@ export interface ExecutorTimers {
 
 export interface ExecutorOptions {
 	timers?: ExecutorTimers;
+	/** A driven thread has no run live and none due, also when a drain or stop dropped its retry. */
+	onQuiet?: (threadId: string) => void;
 }
 
 const realTimers: ExecutorTimers = {
@@ -79,6 +81,7 @@ export class ExecutorTimeoutError extends Error {
 export class ThreadExecutor {
 	private activeLocks = new Set<string>();
 	private readonly timers: ExecutorTimers;
+	private readonly onQuiet: (threadId: string) => void;
 	private draining = false;
 	private readonly idleWaiters = new Set<() => void>();
 	private stopped = false;
@@ -95,6 +98,7 @@ export class ThreadExecutor {
 		options?: ExecutorOptions,
 	) {
 		this.timers = options?.timers ?? realTimers;
+		this.onQuiet = options?.onQuiet ?? (() => {});
 	}
 
 	get activeThreads(): ReadonlySet<string> {
@@ -133,8 +137,22 @@ export class ThreadExecutor {
 	}
 
 	private cancelRetries(): void {
-		for (const timer of this.retryTimers.values()) this.timers.clearTimeout(timer);
+		const dropped = [...this.retryTimers];
 		this.retryTimers.clear();
+		for (const [, timer] of dropped) this.timers.clearTimeout(timer);
+		for (const [threadId] of dropped) this.reportQuiet(threadId);
+	}
+
+	private reportQuiet(threadId: string): void {
+		if (this.activeLocks.has(threadId) || this.retryTimers.has(threadId)) return;
+		try {
+			this.onQuiet(threadId);
+		} catch (error) {
+			this.logger.error(
+				`[thread-executor] ${threadId}: onQuiet callback failed: ${formatError(error)}`,
+				{ threadId },
+			);
+		}
 	}
 
 	/**
@@ -152,7 +170,10 @@ export class ThreadExecutor {
 		attempt: (isRetry: boolean) => Promise<boolean>,
 		isRetry: boolean,
 	): Promise<void> {
-		if (this.draining || this.stopped) return;
+		if (this.draining || this.stopped) {
+			this.reportQuiet(threadId);
+			return;
+		}
 		if (this.activeLocks.has(threadId) || this.retryTimers.has(threadId)) return;
 		let again = true;
 		try {
@@ -161,7 +182,11 @@ export class ThreadExecutor {
 		} catch (error) {
 			this.recordFailure(threadId, error);
 		}
-		if (!again || this.draining || this.stopped || this.retryTimers.has(threadId)) return;
+		if (!again || this.draining || this.stopped) {
+			this.reportQuiet(threadId);
+			return;
+		}
+		if (this.retryTimers.has(threadId)) return;
 		const delayMs = this.retryDelayMs(threadId);
 		if (delayMs === 0) {
 			setTimeout(() => void this.driveOnce(threadId, attempt, true), 0);

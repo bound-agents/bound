@@ -55,7 +55,6 @@ import {
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
 	findUnresolvedBackgroundPlaceholder,
-	hasLiveScheduledRun,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isBackgroundToolWake,
@@ -63,7 +62,9 @@ import {
 	resolveDeferredToolResult,
 	resolveRelayConfig,
 	softDelete,
+	startThreadRun,
 	ThreadExecutor,
+	type ThreadRun,
 	TOOL_RESULT,
 	UNWATCHED_RUN_DEADLINE_MS,
 	updateRow,
@@ -516,8 +517,20 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	let webServer: Awaited<ReturnType<typeof createWebServer>> | null = null;
 	let syncServer: Awaited<ReturnType<typeof createSyncServer>> | null = null;
 	const statusForwardCache = new Map<string, StatusForwardPayload>();
+	// The ordinary turn each thread shows as running. A turn that yielded stays here
+	// until its thread is claimed again, also across a backoff (#978).
+	const turnRuns = new Map<string, ThreadRun>();
+	/** End the thread's turn. It reports idle unless a scheduled run is still live (#981). */
+	const endTurnRun = (threadId: string): boolean => {
+		const run = turnRuns.get(threadId);
+		turnRuns.delete(threadId);
+		run?.end();
+		return run !== undefined;
+	};
 	const threadExecutor = new ThreadExecutor(appContext.db, appContext.logger, {
 		timers: deps.executorTimers,
+		// A drain or stop can drop the claim a yielded turn was waiting for.
+		onQuiet: endTurnRun,
 	});
 	const backgroundAuxRunTimeoutMs = deps.backgroundAuxRunTimeoutMs ?? UNWATCHED_RUN_DEADLINE_MS;
 	const handleMessageTracker = new HandleMessageTracker();
@@ -1045,10 +1058,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				dispatchThread(thread_id, isRetry ? undefined : traceContext),
 			);
 
-		// Threads whose last run yielded, so they still show as running. Kept across
-		// dispatches, because a refused release makes the retry a new one (#978).
-		const yieldedThreads = new Set<string>();
-
 		/** One dispatch of a thread. True when it must be dispatched again. */
 		const dispatchThread = async (thread_id: string, traceContext?: string): Promise<boolean> => {
 			if (!modelRouter) {
@@ -1107,30 +1116,24 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				thread_id,
 				// runFn: claim → inject notification messages → resolve model → run inference
 				async (shouldYield, abortSignal) => {
-					// Every exit that ends the turn (completion, throw, abort) reports idle;
-					// a yield re-batches the same turn and keeps the busy status.
-					const emitThreadIdle = (): void => {
-						yieldedThreads.delete(thread_id);
-						appContext.eventBus.emit("status:forward", {
-							thread_id: thread_id,
-							status: "idle",
-							tokens: 0,
-							detail: null,
-						});
-					};
-
 					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
 					if (claimed.length === 0) {
 						// A cancel retired what the yielded turn was to be re-batched with, so
-						// that turn ends here (#978). A live scheduled run reports its own idle.
-						if (yieldedThreads.delete(thread_id)) {
-							if (!hasLiveScheduledRun(appContext.db, thread_id)) emitThreadIdle();
+						// that turn ends here (#978).
+						if (endTurnRun(thread_id)) {
 							threadExecutor.settle(thread_id, () => {
 								handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
 							});
 						}
 						return { noTurn: true };
 					}
+
+					// Every exit that ends the turn (completion, throw, abort) ends this run;
+					// a yield re-batches the same turn and keeps it.
+					const run =
+						turnRuns.get(thread_id) ??
+						startThreadRun(appContext.db, appContext.eventBus, thread_id);
+					turnRuns.set(thread_id, run);
 
 					const claimedIds = claimed.map((e) => e.message_id);
 
@@ -1166,7 +1169,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							appContext.logger.info("[agent] Skipping a turn with no new input", {
 								threadId: thread_id,
 							});
-							emitThreadIdle();
+							endTurnRun(thread_id);
 							settleTurn();
 							if (injected.retry) return { retry: injected.retry };
 							// Held tool results go back to the queue (#966).
@@ -1257,12 +1260,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							} = resolveThreadClientTools(wsRegistry, thread_id);
 
 							// Emit "thinking" status so WebSocket clients (TUI) show thinking indicator
-							appContext.eventBus.emit("status:forward", {
-								thread_id: thread_id,
-								status: "thinking",
-								tokens: 0,
-								detail: null,
-							});
+							run.thinking();
 
 							const tracer = getTracer();
 							const rootSpan = tracer.startSpan(
@@ -1320,7 +1318,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								handleMessageTracker.touchTurn(thread_id);
 							}
 							if (abortSignal.aborted) {
-								emitThreadIdle();
+								endTurnRun(thread_id);
 								return {};
 							}
 
@@ -1330,7 +1328,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								appContext.logger.info(
 									`[agent] Inference yielded for thread ${thread_id}, re-batching`,
 								);
-								yieldedThreads.add(thread_id);
 								return { yielded: true, claimedIds };
 							}
 
@@ -1352,7 +1349,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								turnStartAt,
 							});
 							if (abortSignal.aborted) {
-								emitThreadIdle();
+								endTurnRun(thread_id);
 								return {};
 							}
 
@@ -1362,7 +1359,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							// broadcast here caused duplicate delivery to WebSocket clients.
 
 							// Emit status:forward with active: false to signal completion to MCP handler
-							emitThreadIdle();
+							endTurnRun(thread_id);
 						}
 
 						// Acknowledge the batch we just processed
@@ -1373,7 +1370,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						appContext.logger.error(`[agent] Error: ${formatError(error)}`);
 						// A thrown turn is over: clear the busy status so live clients and
 						// the subscribe-time status seed (#694) do not report it running.
-						emitThreadIdle();
+						endTurnRun(thread_id);
 						if (!abortSignal.aborted) {
 							const finished = acknowledgeable;
 							threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));

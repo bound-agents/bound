@@ -518,6 +518,56 @@ describe("ThreadExecutor", () => {
 	});
 });
 
+describe("ThreadExecutor onQuiet that throws (#981)", () => {
+	function setup() {
+		const timers = manualTimers();
+		const quiet: string[] = [];
+		const errors: string[] = [];
+		const backing = new ThreadExecutor(
+			db,
+			{ ...noopLogger, error: (message: string) => void errors.push(message) },
+			{
+				timers,
+				onQuiet: (threadId) => {
+					quiet.push(threadId);
+					throw new Error("listener failed");
+				},
+			},
+		);
+		return { backing, timers, quiet, errors };
+	}
+
+	it("does not make drive reject", async () => {
+		const { backing, quiet, errors } = setup();
+		await backing.drive("a", async () => false);
+		backing.beginDrain();
+		await backing.drive("b", async () => false);
+		expect(quiet).toEqual(["a", "b"]);
+		expect(errors).toHaveLength(2);
+		expect(errors[0]).toContain("listener failed");
+	});
+
+	it("does not stop the other threads' callbacks or the final settling", async () => {
+		const { backing, timers, quiet } = setup();
+		const fail = async () => {
+			throw new Error("disk full");
+		};
+		await backing.drive("a", fail);
+		await backing.drive("b", fail);
+		expect(timers.pending()).toBe(2);
+		let writable = false;
+		let settled = false;
+		backing.settle("c", () => {
+			if (!writable) throw new Error("disk full");
+			settled = true;
+		});
+		writable = true;
+		backing.stop();
+		expect(quiet).toEqual(["a", "b"]);
+		expect(settled).toBe(true);
+	});
+});
+
 describe("ThreadExecutor backoff (#963)", () => {
 	it("does not retry once draining has started", async () => {
 		const threadId = randomUUID();

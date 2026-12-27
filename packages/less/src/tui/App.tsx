@@ -1065,6 +1065,7 @@ export function App({
 			if (!client.sendMessage(threadId, message, { modelId: state.model || undefined })) {
 				throw new Error("Not connected. Try again when the connection returns.");
 			}
+			stateMachine.messageSent();
 			if (evicted) {
 				evictedRef.current = false;
 				dispatch({ type: "DISMISS_BANNER" });

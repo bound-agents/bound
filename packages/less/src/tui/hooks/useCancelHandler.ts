@@ -65,7 +65,7 @@ export function useCancelHandler({
 			if (!smRef.current) return;
 			if (data.thread_id === threadId) {
 				if (data.active) {
-					smRef.current.turnActive = true;
+					smRef.current.turnStarted();
 				} else {
 					smRef.current.resetTurn();
 				}

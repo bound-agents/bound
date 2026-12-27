@@ -14,6 +14,7 @@ import {
 	BackgroundToolManager,
 	MainAgentLoop,
 	type RegisteredTool,
+	Scheduler,
 } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import {
@@ -27,6 +28,7 @@ import {
 	holdBackgroundWakes,
 	insertRow,
 	resetProcessingClientToolCalls,
+	startThreadRun,
 	updateClaimedBy,
 } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
@@ -223,8 +225,13 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		placeholderPollMs: 5,
 	});
 	backgroundTools.attachThreadCancellation();
-	/** Runs after a loop has yielded and before its thread claims again. */
-	const hooks: { afterYield?: () => Promise<void> } = {};
+	const hooks: {
+		/** Runs after a loop has yielded and before its thread claims again. */
+		afterYield?: () => Promise<void>;
+		/** Run when an ordinary or a scheduled loop has ended, before its result is used. */
+		afterTurn?: () => void;
+		afterTask?: () => void;
+	} = {};
 	const agentLoopFactory = Object.assign(
 		(config: AgentLoopConfig) => {
 			const loop = new MainAgentLoop(appContext, sandbox, router, {
@@ -235,6 +242,7 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 			const run = async () => {
 				const result = await loop.run();
 				if (result.yielded) await hooks.afterYield?.();
+				hooks.afterTurn?.();
 				return result;
 			};
 			return { run };
@@ -417,6 +425,50 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		await waitFor(idle, "first loop ended");
 		return first;
 	};
+	let scheduler: ReturnType<Scheduler["start"]> | undefined;
+	/** Queue a due task on the thread and let the real scheduler run it. Resolves to its id. */
+	const startTask = () => {
+		const id = randomUUID();
+		const now = new Date().toISOString();
+		db.run(
+			`INSERT INTO tasks (
+				id, type, status, trigger_spec, payload, thread_id, next_run_at,
+				run_count, no_history, inject_mode, require_success, alert_threshold,
+				consecutive_failures, event_depth, no_quiescence, created_at, created_by,
+				modified_at, deleted, model_hint, owner_user_id
+			) VALUES (?, 'deferred', 'pending', '{"type":"deferred"}', 'scheduled work', ?, ?,
+				0, 0, 'results', 0, 5, 0, 0, 0, ?, 'system', ?, 0, ?, 'system')`,
+			[id, threadId, new Date(Date.now() - 60_000).toISOString(), now, now, MODEL],
+		);
+		if (!scheduler) {
+			const handle = new Scheduler(
+				appContext,
+				(config) => {
+					const loop = new MainAgentLoop(appContext, sandbox, router, config);
+					const run = async () => {
+						const result = await loop.run();
+						hooks.afterTask?.();
+						return result;
+					};
+					return { run } as unknown as MainAgentLoop;
+				},
+				{ leaseVerifySettleMs: 0 },
+			).start(10);
+			scheduler = handle;
+			cleanups.push(async () => {
+				handle.stop();
+				await waitFor(() => handle.activeTaskCount === 0, "scheduler drained");
+			});
+		}
+		return id;
+	};
+	const taskEnded = () => waitFor(() => scheduler?.activeTaskCount === 0, "scheduled run ended");
+	/** What `GET /api/threads/:id/status` answers. */
+	const statusApi = async () => {
+		const res = await fetch(`http://localhost:${web.port()}/api/threads/${threadId}/status`);
+		const { active, state } = (await res.json()) as { active: boolean; state: string | null };
+		return { active, state };
+	};
 	return {
 		db,
 		threadId,
@@ -434,6 +486,11 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		recovered,
 		eventBus,
 		hooks,
+		startTask,
+		taskEnded,
+		statusApi,
+		executorIdle: () => waitFor(idle, "ordinary turn ended"),
+		executor: server.threadExecutor,
 		statuses,
 		openTurns: () => server.handleMessageTracker.listOpenTurns(),
 		retrying: () =>
@@ -810,15 +867,9 @@ describe("client tool results resume the thread (#947)", () => {
 			await waitFor(node.retrying, "release refused");
 			await node.cancel();
 			// What the scheduler does around a run.
-			const status = (value: string) =>
-				node.eventBus.emit("status:forward", {
-					thread_id: node.threadId,
-					status: value,
-					tokens: 0,
-					detail: null,
-				});
 			const release = holdBackgroundWakes(node.db, node.threadId);
-			status("thinking");
+			const scheduled = startThreadRun(node.db, node.eventBus, node.threadId);
+			scheduled.thinking();
 
 			node.db.run("DROP TRIGGER no_release");
 			await node.recovered();
@@ -827,9 +878,163 @@ describe("client tool results resume the thread (#947)", () => {
 			expect(node.openTurns()).toEqual([]);
 
 			release();
-			status("idle");
+			scheduled.end();
 			await nextTurnReadsBoth(node, ws);
 		}, 20_000);
+
+		it("a scheduled run that ends before the next claim does not report idle (#981)", async () => {
+			let during: boolean[] | undefined;
+			const { node, ws } = await yieldForBackgroundResult((n) => {
+				n.hooks.afterYield = async () => {
+					n.hooks.afterYield = undefined;
+					const satellite = n.received.get("a")?.ws as WebSocket;
+					await n.flush(satellite);
+					n.statuses.length = 0;
+					n.startTask();
+					await waitFor(() => n.backend.turns.length === 3, "scheduled run is live");
+					await n.taskEnded();
+					await n.flush(satellite);
+					during = [...n.statuses];
+				};
+			});
+			await waitFor(() => during !== undefined, "scheduled run ended after the yield");
+			await node.quiet();
+			await node.flush(ws);
+			expect(during).not.toContain(false);
+			expect(node.backend.turns).toHaveLength(4);
+			expect(node.statuses.filter((active) => !active)).toHaveLength(1);
+			expect(node.statuses.at(-1)).toBe(false);
+		}, 20_000);
+
+		for (const how of ["beginDrain", "stop"] as const) {
+			it(`the thread reports idle when ${how} drops the retry it was waiting for (#981)`, async () => {
+				const { node, ws } = await yieldForBackgroundResult(refuseRelease);
+				await waitFor(node.retrying, "release refused");
+				await node.flush(ws);
+				expect(node.statuses.at(-1)).toBe(true);
+				node.executor[how]();
+				await node.flush(ws);
+				expect(node.statuses.at(-1)).toBe(false);
+			}, 20_000);
+		}
+
+		it("the thread reports idle when a turn yields into a drain (#981)", async () => {
+			const { node, ws } = await yieldForBackgroundResult((n) => {
+				n.hooks.afterYield = async () => n.executor.beginDrain();
+			});
+			await node.executorIdle();
+			await node.flush(ws);
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.statuses.at(-1)).toBe(false);
+		}, 20_000);
+	});
+
+	describe("when an ordinary turn and a scheduled run overlap (#981)", () => {
+		/** Start both, in this order. Each waits for the model until it is released. */
+		const overlap = async (order: "task first" | "turn first") => {
+			const node = await startNode([]);
+			const ws = await node.connect();
+			const releases: Array<() => void> = [];
+			node.backend.beforeReply = () => new Promise<void>((resolve) => releases.push(resolve));
+			cleanups.push(() => {
+				for (const release of releases) release();
+			});
+			let task = "";
+			const starts = [
+				() => {
+					task = node.startTask();
+				},
+				node.sendUserMessage,
+			];
+			if (order === "turn first") starts.reverse();
+			for (const [i, start] of starts.entries()) {
+				start();
+				await waitFor(() => releases.length === i + 1, `run ${i + 1} is waiting for the model`);
+			}
+			await node.flush(ws);
+			node.statuses.length = 0;
+			const [first, second] = releases as [() => void, () => void];
+			const [releaseTask, releaseTurn] = order === "task first" ? [first, second] : [second, first];
+			return {
+				node,
+				task,
+				endTask: async () => {
+					releaseTask();
+					await node.taskEnded();
+					await node.flush(ws);
+				},
+				releaseTurn,
+				turnEnded: async () => {
+					await node.executorIdle();
+					await node.flush(ws);
+				},
+				connect: node.connect,
+			};
+		};
+		type Overlap = Awaited<ReturnType<typeof overlap>>;
+
+		const turnEndings: Record<string, (run: Overlap) => void | Promise<void>> = {
+			completes: (run) => run.releaseTurn(),
+			throws: (run) => {
+				run.node.hooks.afterTurn = () => {
+					throw new Error("turn failed");
+				};
+				run.releaseTurn();
+			},
+			"is cancelled": async (run) => {
+				await run.node.cancel();
+				run.releaseTurn();
+			},
+		};
+		for (const order of ["task first", "turn first"] as const) {
+			for (const [ending, end] of Object.entries(turnEndings)) {
+				it(`${order}: a turn that ${ending} leaves the scheduled run's status`, async () => {
+					const run = await overlap(order);
+					await end(run);
+					await run.turnEnded();
+					expect(run.node.statuses).not.toContain(false);
+					expect(await run.node.statusApi()).toEqual({ active: true, state: "thinking" });
+
+					await run.endTask();
+					expect(run.node.statuses).toEqual([false]);
+					expect(await run.node.statusApi()).toEqual({ active: false, state: "idle" });
+				}, 20_000);
+			}
+		}
+
+		const taskEndings: Record<string, (run: Overlap) => void> = {
+			completes: () => {},
+			throws: (run) => {
+				run.node.hooks.afterTask = () => {
+					throw new Error("task failed");
+				};
+			},
+			"was evicted": (run) => {
+				run.node.db.run("UPDATE tasks SET status = 'failed', lease_id = NULL WHERE id = ?", [
+					run.task,
+				]);
+			},
+		};
+		for (const [ending, prepare] of Object.entries(taskEndings)) {
+			it(`a scheduled run that ${ending} leaves the turn's status`, async () => {
+				const run = await overlap("turn first");
+				prepare(run);
+				await run.endTask();
+				expect(run.node.statuses).not.toContain(false);
+				expect(await run.node.statusApi()).toEqual({ active: true, state: "thinking" });
+				// A client that subscribes now is told the thread is running.
+				await run.connect("other");
+				await waitFor(() => run.node.statuses.length > 0, "status seeded");
+				expect(run.node.statuses).toEqual([true]);
+				run.node.statuses.length = 0;
+
+				run.releaseTurn();
+				await run.turnEnded();
+				await waitFor(() => run.node.statuses.length >= 2, "both clients told");
+				expect(run.node.statuses).toEqual([false, false]);
+				expect(await run.node.statusApi()).toEqual({ active: false, state: "idle" });
+			}, 20_000);
+		}
 	});
 
 	it("after a restart, a satellite has the full limit to return and then keeps its call", async () => {

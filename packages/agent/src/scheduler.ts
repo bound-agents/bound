@@ -30,6 +30,8 @@ import {
 	resolveEffectiveModelHint,
 	setResumeWait,
 	setThreadWorkspaceBinding,
+	startThreadRun,
+	type ThreadRun,
 	updateRow,
 	updateRowIf,
 	withTx,
@@ -2141,6 +2143,7 @@ export class Scheduler {
 			let schedulerOutcome = "hard_failed";
 			let activeThreadId: string | undefined;
 			let releaseWakes: (() => void) | undefined;
+			let statusRun: ThreadRun | undefined;
 			let rootSpan: import("@opentelemetry/api").Span | undefined;
 			// Cross-host lease verification: the phase1/phase3 CAS updates above
 			// (`pending → claimed → running`) are local-only on each replica's
@@ -2774,12 +2777,8 @@ export class Scheduler {
 				activeThreadId = loopConfig.threadId;
 				// Released in the `finally` below, however the run ends (#955).
 				releaseWakes = holdBackgroundWakes(this.ctx.db, activeThreadId);
-				this.ctx.eventBus.emit("status:forward", {
-					thread_id: loopConfig.threadId,
-					status: "thinking",
-					tokens: 0,
-					detail: null,
-				});
+				statusRun = startThreadRun(this.ctx.db, this.ctx.eventBus, activeThreadId);
+				statusRun.thinking();
 				try {
 					const loop = context.with(trace.setSpan(context.active(), rootSpan), () =>
 						agentLoop.run(),
@@ -3015,16 +3014,10 @@ export class Scheduler {
 				recordAgentOperationalMetric("scheduler", metricAttributes);
 				recordSchedulerExecutionDuration(performance.now() - executionStartedAt, metricAttributes);
 				this.runningTasks.delete(task.id);
-				// Clear the local indicator after persisting the outcome. Remote watchers
-				// observe the task row through sync instead.
-				if (activeThreadId !== undefined) {
-					this.ctx.eventBus.emit("status:forward", {
-						thread_id: activeThreadId,
-						status: "idle",
-						tokens: 0,
-						detail: null,
-					});
-				}
+				// Clear the local indicator after persisting the outcome, unless a turn is
+				// still live on the thread (#981). Remote watchers observe the task row
+				// through sync instead.
+				statusRun?.end();
 				if (activeThreadId !== undefined && hasPending(this.ctx.db, activeThreadId)) {
 					this.ctx.eventBus.emit("notify:enqueued", { thread_id: activeThreadId });
 				}
