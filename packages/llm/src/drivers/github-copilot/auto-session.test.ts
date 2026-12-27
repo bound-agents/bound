@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { LLMError } from "../../types";
 import {
 	AUTO_SESSION_EXPIRY_MARGIN_MS,
 	CopilotAutoSessionCache,
@@ -57,6 +58,23 @@ describe("resolveAutoSession", () => {
 		await expect(
 			resolveAutoSession({ apiEndpoint, fetch: autoFetch({}, { status: 500 }) }, "hi"),
 		).rejects.toThrow(/auto-session failed/);
+	});
+
+	it.each([400, 401, 429, 503])("keeps the status and stated wait of a %i", async (status) => {
+		const fetch = (async () =>
+			new Response("usage limit reached for 'timed out'", {
+				status,
+				headers: { "retry-after": "7" },
+			})) as unknown as typeof globalThis.fetch;
+		const error = await resolveAutoSession({ apiEndpoint, fetch }, "hi").catch((e) => e);
+		expect(error).toBeInstanceOf(LLMError);
+		expect(error).toMatchObject({
+			provider: "github-copilot",
+			statusCode: status,
+			retryAfterMs: 7_000,
+		});
+		expect(error.message).toContain("auto-session failed");
+		expect(error.message).toContain("usage limit reached");
 	});
 
 	it("throws when the response is missing required fields", async () => {

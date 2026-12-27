@@ -18,6 +18,8 @@
  * no network.
  */
 
+import { mapError } from "../../bridge/errors";
+
 /** Re-resolve a session when within this margin of its expiry. */
 export const AUTO_SESSION_EXPIRY_MARGIN_MS = 5 * 60_000;
 
@@ -47,9 +49,17 @@ export async function resolveAutoSession(
 		body: JSON.stringify({ prompt }),
 	});
 	if (!res.ok) {
-		const detail = await res.text().catch(() => "");
-		throw new Error(
-			`Copilot auto-session failed: ${res.status} ${res.statusText} ${detail}`.trim(),
+		// The body can repeat the prompt, so the status has to decide what this is.
+		throw mapError(
+			Object.assign(
+				new Error(`Copilot auto-session failed: ${res.status} ${res.statusText}`.trim()),
+				{
+					statusCode: res.status,
+					responseHeaders: Object.fromEntries(res.headers),
+					responseBody: await res.text().catch(() => ""),
+				},
+			),
+			"github-copilot",
 		);
 	}
 	const json = (await res.json()) as RawAutoResponse;

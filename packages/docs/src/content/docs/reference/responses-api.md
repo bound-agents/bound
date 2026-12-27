@@ -154,20 +154,36 @@ waits to retry.
 | --- | --- |
 | Request contains `previous_response_id` or `conversation` | `400` |
 | Requested model is unknown | `404` |
-| Requested model is unavailable | `503` |
+| Requested model is unavailable | `503`, with `Retry-After` when Bound knows when it will try the model again |
+| A field or file that Bound can't send to the model, such as a negative `max_output_tokens` or a file type the provider doesn't accept | `400` |
 | Prompt is longer than the model's context window | `400` |
 | Request is too large for the provider | `413` |
-| Provider's rate or usage limit is reached | `429`, with `Retry-After` when the provider states a wait |
+| Provider's rate, usage, or credit limit is reached | `429`, with `Retry-After` when the provider states a wait |
 | Any other provider error | `502` |
 | Streaming fails after the SSE response starts | Terminal `response.failed` event |
 
 The provider statuses in this table apply to non-streaming requests. A streaming request has
-already returned `200`, so it reports every provider error as `response.failed`.
+already returned `200`, so it reports every provider error as `response.failed`. Its `code` is
+`rate_limit_exceeded`, `invalid_request_error`, or `server_error`.
+
+Error messages include the provider's own text only when it explains what is wrong with the
+request. For other failures, read the provider's text in the logs of the host that received the
+request.
 
 Bound retries a rate limit or server error up to twice, as long as the model has not produced any
 output. After text, reasoning, or a tool call, it returns the error instead. It doesn't retry a
 model route that is cooling down after earlier failures. It never waits more than
 30 seconds for a provider's stated reset. A rate limit with a longer wait is returned at once.
+
+A request that still fails because of a limit, a rejected credential, a server error, or a
+connection problem makes Bound pause that model route, for agent turns as well as API requests.
+Until the pause ends, Bound uses another route for the model if there is one. Otherwise it returns
+`503`, except that it still tries a route on another host unless the provider stated when the limit
+resets. Requests that fail together count as one failure, so they don't make the pause longer.
+
+A canceled or invalid request doesn't pause the route. Neither does an error that doesn't clearly
+come from the route, such as an unspecified error that the provider reports after it starts to
+respond.
 
 ## Model resolution
 
@@ -203,6 +219,10 @@ Bound records every call's token usage and cost separately from agent turns, so 
 never counts toward a thread's cost or a task's daily budget. `GET /api/metrics` reports it
 under `apiUsage`, split by source: `http` for calls on the web port and `bms` for calls from
 inside `bms_bash`. A call no pricing layer can price records an unknown cost, not $0.
+
+Each request has one usage record, including any retries. Bound has no token counts for an attempt
+that fails, so the record doesn't include them, even if the provider bills for the attempt. The log
+has a line for each retry.
 
 ## Client configuration
 

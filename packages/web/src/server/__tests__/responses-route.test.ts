@@ -467,7 +467,7 @@ describe("POST /v1/responses — non-streaming", () => {
 		expect(res.status).toBe(502);
 		const json = (await res.json()) as { error: { type: string; message: string } };
 		expect(json.error.type).toBe("server_error");
-		expect(json.error.message).toContain("upstream exploded");
+		expect(json.error.message).not.toContain("upstream exploded");
 	});
 });
 
@@ -557,7 +557,7 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 			expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
 			expect(backend.calls).toBe(3);
 			expect(status).toBe(502);
-			expect(text).toContain("Overloaded");
+			expect(text).not.toContain("Overloaded");
 		});
 
 		it("retries another server error with the normal backoff", async () => {

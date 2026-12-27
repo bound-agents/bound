@@ -17,7 +17,13 @@ import type {
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
-import { isModelOutputChunk, isModelRouteUnavailableError, LLMError } from "@bound/llm";
+import {
+	isContextLengthText,
+	isModelOutputChunk,
+	isModelRouteUnavailableError,
+	LLMError,
+	LLMRefusalError,
+} from "@bound/llm";
 import type { ContextSegment, Logger, TypedEventEmitter } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
 import { Hono } from "hono";
@@ -177,6 +183,10 @@ export function createResponsesRoutes(
 					: resolution.reason === "capability-mismatch"
 						? 400
 						: 503;
+			if (status === 503 && resolution.earliestRecovery !== undefined) {
+				const waitMs = Math.max(0, resolution.earliestRecovery - Date.now());
+				c.header("Retry-After", String(Math.ceil(waitMs / 1000)));
+			}
 			return c.json(
 				errorObject(
 					`Model '${body.model || modelRouter.getDefaultId()}' unavailable: ${resolution.error}`,
@@ -192,6 +202,13 @@ export function createResponsesRoutes(
 		// The route currently serving this request. A route that cannot serve the
 		// model (#651) is swapped for the next route of the same logical model.
 		let current = resolution;
+		const routeKeyOf = (route: typeof current) =>
+			route.kind === "local" ? route.modelId : relayHostRouteKey(route.hosts[0]);
+		// The route's health when it was picked, which includes a trial claimed then.
+		let pickedState = modelRouter.getRouteHealthState(routeKeyOf(current));
+		// `messages` as well as the body: tool arguments are escaped JSON in the body.
+		const callerNamesRetention = () =>
+			/data retention mode/i.test(JSON.stringify([body, messages]));
 		const failedRouteIds = new Set<string>();
 
 		const createStream = (): AsyncIterable<StreamChunk> => {
@@ -206,7 +223,7 @@ export function createResponsesRoutes(
 						: requestedMaxTokens
 					: maxOutputCap;
 
-				const localStream = active.backend.chat({
+				return active.backend.chat({
 					threadId: providerSessionId,
 					messages,
 					tools,
@@ -222,14 +239,6 @@ export function createResponsesRoutes(
 					// route has no thread whose user could own one (#865).
 					signal: c.req.raw.signal,
 				});
-				// A claimed half-open trial (#361, R-RT12) settles on the stream: clean
-				// completion records route success, a provider failure backs it off, an
-				// abort releases the slot. Unclaimed resolutions pass straight through.
-				return active.trialClaimed
-					? withRouteTrialSettlement(localStream, modelRouter, active.modelId, {
-							signal: c.req.raw.signal,
-						})
-					: localStream;
 			}
 			// Remote: relay through the cluster to a host that has this model.
 			const segments: ContextSegment[] = messages.map((msg) => ({
@@ -263,21 +272,111 @@ export function createResponsesRoutes(
 		};
 
 		/**
-		 * Whether the current route may get the same request again (#997). A claimed
-		 * half-open trial is one request. A local route that is cooling down gets no
-		 * more requests until its trial is due. A remote route's executor keeps its
-		 * own health.
+		 * Whether the current route may get the same request again (#997, #1000). A
+		 * claimed half-open trial is one request. A local route gets a retry only while
+		 * it is healthy: one that is cooling down waits for its trial, and one past its
+		 * backoff belongs to the request that claims it. A remote route's executor
+		 * keeps its own health, so only a trial or a stated reset stops a retry there.
 		 */
-		const mayRetryRoute = (): boolean =>
-			current.trialClaimed !== true &&
-			(current.kind !== "local" ||
-				modelRouter.getRouteHealthState(current.modelId).status !== "backoff");
+		const mayRetryRoute = (): boolean => {
+			if (current.trialClaimed === true) return false;
+			if (current.kind === "local") {
+				return modelRouter.getRouteHealthState(current.modelId).status === "healthy";
+			}
+			const state = modelRouter.getRouteHealthState(relayHostRouteKey(current.hosts[0]));
+			return state.status === "healthy" || (state.status === "backoff" && !state.reset_backed);
+		};
+
+		/**
+		 * Settle the current route once, after its last retry (#1000), by the agent
+		 * loop's rules in `withRouteTrialSettlement`. Differences from the loop:
+		 * - Only a failure the route is to blame for counts. A request the provider or
+		 *   the SDK rejects does not, since the caller could otherwise block the model
+		 *   for everyone, and neither does an error nobody can be blamed for.
+		 * - A failure counts only if this request holds the route's trial or the route is
+		 *   healthy when it settles, so one incident counts once however many requests
+		 *   it fails.
+		 * - Another request's trial is never settled or released. Health states are
+		 *   replaced, not changed, so the same object means the same trial or pause.
+		 */
+		const withRouteSettlement = (
+			attempts: AsyncIterable<StreamChunk>,
+		): AsyncIterable<StreamChunk> => {
+			const active = current;
+			const signal = c.req.raw.signal;
+			const routeKey = routeKeyOf(active);
+			const startState = pickedState;
+			const holdsTrial = () =>
+				active.trialClaimed === true && modelRouter.getRouteHealthState(routeKey) === startState;
+			let lastError: unknown;
+			let refreshed = false;
+			async function* observed(): AsyncIterable<StreamChunk> {
+				try {
+					yield* attempts;
+				} catch (err) {
+					lastError = err;
+					if (active.kind === "local" && !signal.aborted && isAuthFailure(err)) {
+						// As on a relay executor: a rotated credential leaves the route healthy.
+						refreshed = (await active.backend.refreshAuth?.().catch(() => false)) ?? false;
+					}
+					throw err;
+				}
+			}
+			const release = () => {
+				if (holdsTrial()) modelRouter.releaseRouteTrial(routeKey);
+			};
+			const recordFailure = (
+				key: string,
+				info: Parameters<ModelRouter["recordRouteFailure"]>[1],
+				error: unknown,
+			) => {
+				if (!isRouteFault(error, info.errorKind)) return;
+				// This class rests on wording alone, which a provider may only be quoting.
+				if (info.errorKind === "model_unavailable" && callerNamesRetention()) return;
+				const owns = key === routeKey && holdsTrial();
+				if (owns || modelRouter.getRouteHealthState(key).status === "healthy") {
+					modelRouter.recordRouteFailure(key, info);
+				}
+			};
+			return withRouteTrialSettlement(
+				observed(),
+				{
+					releaseRouteTrial: release,
+					recordRouteSuccess: () => {
+						// With several hosts the relay does not say which one served, so the
+						// trial is only released. Without a trial, a success ends only the
+						// pause the request was sent in, which happens on a remote route.
+						const isKnown = active.kind === "local" || active.hosts.length === 1;
+						const state = modelRouter.getRouteHealthState(routeKey);
+						const isSamePause = state.status === "backoff" && state === startState;
+						if (isKnown && (holdsTrial() || isSamePause)) {
+							modelRouter.recordRouteSuccess(routeKey);
+						}
+						release();
+					},
+					recordRouteFailure: (_key, info) => {
+						if (active.kind === "local") {
+							if (!refreshed) recordFailure(routeKey, info, lastError);
+						} else {
+							for (const outcome of getRelayAttemptInfo(lastError)?.outcomes ?? []) {
+								if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+								recordFailure(outcome.routeKey, outcome, outcome.error);
+							}
+						}
+						// Frees a claimed trial that recorded nothing; otherwise a no-op.
+						release();
+					},
+				},
+				routeKey,
+				{ signal },
+			);
+		};
 
 		/**
 		 * Move the request to the next route for the same logical model after the
-		 * current route reported it cannot serve the model (#651). The failed route
-		 * is recorded against route health (cooled down at the backoff ceiling) so
-		 * later requests skip it. Returns false when no other route remains.
+		 * current route reported it cannot serve the model (#651). The settlement has
+		 * already recorded the failure (cooled down at the backoff ceiling), so later
+		 * requests skip it. Returns false when no other route remains.
 		 */
 		const failOverUnavailableRoute = (error: unknown): boolean => {
 			const failed = current;
@@ -289,20 +388,10 @@ export function createResponsesRoutes(
 					? [failed.modelId]
 					: (getRelayAttemptInfo(error)?.attemptedRouteKeys ??
 						failed.hosts.slice(0, 1).map(relayHostRouteKey));
-			// A claimed local trial already recorded the failure in its settlement.
-			const alreadyRecorded = failed.kind === "local" && failed.trialClaimed === true;
 			for (const key of keys) {
-				if (!alreadyRecorded) {
-					modelRouter.recordRouteFailure(key, { errorKind: "model_unavailable" });
-				}
 				failedRouteIds.add(key);
 				const routeId = failed.kind === "local" ? modelRouter.getRouteId(key) : null;
 				if (routeId) failedRouteIds.add(routeId);
-			}
-			// A claimed remote trial the relay never reached must not keep its slot.
-			if (failed.kind === "remote" && failed.trialClaimed && failed.trialRouteKey) {
-				if (!keys.includes(failed.trialRouteKey))
-					modelRouter.releaseRouteTrial(failed.trialRouteKey);
 			}
 			const next = resolveModel(body.model || undefined, modelRouter, db, siteId, undefined, {
 				claimTrial: true,
@@ -328,6 +417,7 @@ export function createResponsesRoutes(
 				error: formatError(error),
 			});
 			current = next;
+			pickedState = modelRouter.getRouteHealthState(routeKeyOf(next));
 			return true;
 		};
 
@@ -338,16 +428,18 @@ export function createResponsesRoutes(
 		const stream = withFailureLog(
 			withUnavailableRouteFailover(
 				() =>
-					withTransientRetry(createStream, {
-						maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
-						mayRetry: mayRetryRoute,
-						describeRoute: () =>
-							current.kind === "local"
-								? { model: current.modelId }
-								: { model: current.modelId, hosts: current.hosts.map((h) => h.host_name) },
-						signal: c.req.raw.signal,
-						log,
-					}),
+					withRouteSettlement(
+						withTransientRetry(createStream, {
+							maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
+							mayRetry: mayRetryRoute,
+							describeRoute: () =>
+								current.kind === "local"
+									? { model: current.modelId }
+									: { model: current.modelId, hosts: current.hosts.map((h) => h.host_name) },
+							signal: c.req.raw.signal,
+							log,
+						}),
+					),
 				failOverUnavailableRoute,
 			),
 			log,
@@ -1159,13 +1251,13 @@ export class SseEmitter {
 			}
 		} catch (err) {
 			await this.closeOpenItems();
-			const message = err instanceof Error ? err.message : String(err);
+			const failure = describeFailure(err);
 			await this.emit("response.failed", {
 				response: {
 					...this.responseEnvelope("failed"),
 					error: {
-						code: classifyErrorType(message),
-						message,
+						code: failure.code ?? failure.type,
+						message: failure.message,
 					},
 				},
 			});
@@ -1423,6 +1515,118 @@ const RESPONSES_RETRY_BASE_MS = 1000;
 /** The longest stated wait to sit out while the caller's request stays open (#994). */
 const RESPONSES_MAX_RETRY_WAIT_MS = 30_000;
 
+/** SDK errors about the request's own values, raised before anything is sent. */
+const UNSENDABLE_ERROR_NAMES: ReadonlySet<unknown> = new Set([
+	"AI_UnsupportedFunctionalityError",
+	"AI_InvalidPromptError",
+	"AI_InvalidArgumentError",
+	"AI_InvalidDataContentError",
+	"AI_InvalidMessageRoleError",
+	"AI_MessageConversionError",
+	"AI_MissingToolResultsError",
+	"AI_NoSuchProviderReferenceError",
+]);
+/** `AI_InvalidArgumentError` is also raised for these backend settings. */
+const BACKEND_ARGUMENTS: ReadonlySet<unknown> = new Set(["region", "baseURL", "apiKey/authToken"]);
+
+/** What the drivers, the SDK's retries and a relay put before the original text. */
+const ERROR_PREFIX =
+	/^(?:(?:LLM|Type|Timeout)?Error: )*(?:[\w-]+ request failed: )?(?:Failed after \d+ attempts?\. Last error: )?/;
+/** The same errors by wording, for a relayed error, which keeps only its text. */
+const UNSENDABLE_TEXT = new RegExp(
+	[
+		"^Invalid (?:argument for parameter |prompt: |data content|message role: )",
+		"^invalid [\\w-]+ provider options",
+		"^'[^]*' functionality not supported",
+		"^Unsupported (?:image|file|video) mime type: ",
+		"^Tool results? (?:is|are) missing for tool calls? ",
+		"^(?:Audio|Video) understanding is only supported by ",
+		"^OpenAI (?:Responses API audio|video) understanding ",
+		"^Raw PCM audio requires ",
+	].join("|"),
+);
+/** Error codes of a connection that failed: sockets, DNS, TLS, and Bun's own names. */
+const CONNECTION_CODE =
+	"(?:E(?:NOTFOUND|AI_AGAIN|CONNREFUSED|CONNRESET|CONNABORTED|NETUNREACH|HOSTUNREACH|PIPE|TIMEDOUT|PROTO)|UND_ERR_(?:SOCKET|(?:CONNECT|HEADERS|BODY)_TIMEOUT)|(?:CERT|ERR_TLS|ERR_SSL|UNABLE_TO|DEPTH_ZERO|SELF_SIGNED)_[A-Z_]+|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)";
+const IS_CONNECTION_CODE = new RegExp(`^${CONNECTION_CODE}$`);
+/** The same codes where the runtime and `mapError` put them, since a relay keeps only text. */
+const CONNECTION_TEXT = new RegExp(
+	`^(?:Cannot connect to API: |(?:(?:Failed to process successful response|fetch failed|terminated) — )?(?:getaddrinfo )?${CONNECTION_CODE}\\b)`,
+);
+/** Bound's and the runtime's own deadlines. */
+const DEADLINE_TEXT =
+	/^(?:Remote inference timed out |bound: no inference response headers |The operation timed out\.?$)/;
+/** Credential and certificate errors that no request can cause. */
+const CREDENTIAL_TEXT = new RegExp(
+	[
+		"^AWS (?:credential|SigV4)",
+		"^(?:token (?:refresh|exchange|response) |id_token |invalid JWT)",
+		"^Copilot (?:login expired|account lookup|chat is not enabled)",
+		"^(?:[\\w-]+ ){1,3}API key is missing",
+		"^(?:unknown |self[- ]signed )?certificate\\b",
+		"^unable to (?:verify|get) [\\w ]*certificate",
+	].join("|"),
+	"i",
+);
+
+function originalText(err: unknown): string {
+	return (err instanceof Error ? err.message : String(err)).replace(ERROR_PREFIX, "");
+}
+
+/** The AI SDK refused the request's own values, so no provider saw it (#1000). */
+function isUnsendableRequest(err: unknown): boolean {
+	if (err instanceof LLMError && err.statusCode !== undefined) return false;
+	let current = err;
+	for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+		if (UNSENDABLE_ERROR_NAMES.has(current.name)) {
+			return !BACKEND_ARGUMENTS.has((current as { argument?: unknown }).argument);
+		}
+		current = current.cause;
+	}
+	return UNSENDABLE_TEXT.test(originalText(err));
+}
+
+function hasConnectionCode(err: unknown): boolean {
+	let current = err;
+	for (let depth = 0; depth < 6 && current instanceof Error; depth++) {
+		if (IS_CONNECTION_CODE.test(String((current as { code?: unknown }).code))) return true;
+		current = current.cause;
+	}
+	return false;
+}
+
+/**
+ * Whether a failure may pause the route (#1000): by its status, a connection error
+ * code, a deadline, or a listed credential error. `mapError` gives a structured limit
+ * a 429. Anything else pauses nothing: a wrong pause blocks the model for everyone,
+ * while a missing one costs each request its own failed attempt.
+ */
+function isRouteFault(err: unknown, errorKind: string): boolean {
+	if (errorKind === "model_unavailable") return true;
+	const { statusCode, wordingIgnored } =
+		err instanceof LLMError ? err : { statusCode: undefined, wordingIgnored: undefined };
+	if (statusCode !== undefined && statusCode >= 300) {
+		// In a stream the SDK gives any error code it does not know a 500, including
+		// codes for a bad request, so there a 500 says nothing.
+		if (statusCode === 500) return !wordingIgnored;
+		return [401, 402, 403, 429].includes(statusCode) || statusCode > 500;
+	}
+	// The provider wrote this message, and it may be quoting the caller.
+	if (wordingIgnored) return false;
+	if (hasConnectionCode(err)) return true;
+	const text = originalText(err);
+	return CONNECTION_TEXT.test(text) || DEADLINE_TEXT.test(text) || CREDENTIAL_TEXT.test(text);
+}
+
+/** A rejected credential, unless the provider says the account lacks the model (#651). */
+function isAuthFailure(err: unknown): boolean {
+	return (
+		err instanceof LLMError &&
+		(err.statusCode === 401 || err.statusCode === 403) &&
+		!isModelRouteUnavailableError(err)
+	);
+}
+
 function isTransientStatus(statusCode?: number): boolean {
 	if (statusCode === undefined) return false;
 	return (
@@ -1539,12 +1743,11 @@ async function* withFailureLog(
 	try {
 		yield* stream;
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
 		log.error("RESPONSES: request failed", {
 			...context,
-			errorType: classifyErrorType(message),
+			errorType: describeFailure(err).type,
 			statusCode: err instanceof LLMError ? err.statusCode : undefined,
-			error: message,
+			error: err instanceof Error ? err.message : String(err),
 		});
 		throw err;
 	}
@@ -1603,6 +1806,7 @@ export async function* withUsageRecording(
 export function classifyErrorType(message: string): string {
 	const lower = message.toLowerCase();
 	if (
+		isContextLengthText(message) ||
 		lower.includes("prompt is too long") ||
 		lower.includes("context_length_exceeded") ||
 		lower.includes("context length") ||
@@ -1625,14 +1829,16 @@ interface ResponsesFailure {
 }
 
 /**
- * The HTTP answer for a failed non-streaming request (#997). An upstream 429 and
- * 413 keep their status, since the caller has to wait or send less. Their text is
- * our own: a provider's limit message can name the account. Any other upstream
- * status, such as a rejected key, is a fault behind this endpoint and stays a 502.
+ * What a failed request tells the client (#997, #1000): the HTTP answer, or the
+ * code and message of a streamed `response.failed`. A usage limit (429, 402) and a
+ * 413 keep their meaning, since the caller has to wait or send less. Any other
+ * upstream status, such as a rejected key, is a fault behind this endpoint and
+ * stays a 502. The provider's text can name the account, so it is passed on only
+ * when it says what is wrong with the request; the log always has it.
  */
 function describeFailure(err: unknown): ResponsesFailure {
 	const statusCode = err instanceof LLMError ? err.statusCode : undefined;
-	if (err instanceof LLMError && statusCode === 429) {
+	if (err instanceof LLMError && (statusCode === 429 || statusCode === 402)) {
 		const waitMs =
 			err.retryAfterMs ?? (err.resetsAt === undefined ? undefined : err.resetsAt - Date.now());
 		const seconds = waitMs === undefined ? undefined : Math.max(0, Math.ceil(waitMs / 1000));
@@ -1645,7 +1851,7 @@ function describeFailure(err: unknown): ResponsesFailure {
 		};
 	}
 	const message = err instanceof Error ? err.message : String(err);
-	const type = classifyErrorType(message);
+	const type = isUnsendableRequest(err) ? "invalid_request_error" : classifyErrorType(message);
 	// A 413 that calls the prompt too long stays a 400, like the same error with any other status.
 	if (statusCode === 413 && type !== "invalid_request_error") {
 		return {
@@ -1655,7 +1861,15 @@ function describeFailure(err: unknown): ResponsesFailure {
 			code: null,
 		};
 	}
-	return { status: type === "invalid_request_error" ? 400 : 502, type, message, code: null };
+	if (type === "invalid_request_error") return { status: 400, type, message, code: null };
+	const explainsRequest =
+		statusCode === 400 || statusCode === 422 || err instanceof LLMRefusalError;
+	return {
+		status: 502,
+		type,
+		message: explainsRequest ? message : "The model provider could not complete the request.",
+		code: null,
+	};
 }
 
 function errorObject(
