@@ -1716,7 +1716,10 @@ describe("MainAgentLoop", () => {
 			.all(threadId) as Array<{ content: string; metadata: string | null }>;
 		expect(msgs).toHaveLength(1);
 		expect(msgs[0].content).toBe("Here is the chart.");
-		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({ inline_media: [shown] });
+		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({
+			agent_run: { id: expect.any(String) },
+			inline_media: [shown],
+		});
 		expect(takeStagedInlineMedia(threadId)).toEqual([]);
 	});
 
@@ -1760,7 +1763,10 @@ describe("MainAgentLoop", () => {
 		// Persisted as a non-empty marker; serializeAssistantText wraps text that
 		// starts with `[` in a single text block.
 		expect(JSON.parse(msgs[0].content)).toEqual([{ type: "text", text: "[showed: clip.mp3]" }]);
-		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({ inline_media: [shown] });
+		expect(JSON.parse(msgs[0].metadata ?? "{}")).toEqual({
+			agent_run: { id: expect.any(String) },
+			inline_media: [shown],
+		});
 
 		// History assembly replays the reply with non-empty text; an empty
 		// string becomes an empty text part that Anthropic/Bedrock reject. The

@@ -305,13 +305,24 @@ A usage-limit resume whose thread row is missing never runs and never creates th
 
 The task row can sync long after the thread, because a snapshot sends threads, then messages, then tasks. Before a usage-limit resume runs on any host, `findResumeEnding` therefore reads the thread (#982), in `created_at` order, from the `[Usage limit]` message that the park left. That message names its resume in `metadata.resume_task_id`. Messages from v0.0.356 and earlier do not, so for those the newest one with the same resume time is used.
 
+Each reply, tool call and `[Usage limit]` message names the run that wrote it in `metadata.agent_run` (#983): `id`, `task_id` when the run fired for a task, and, on the run's first such message, `ended_resumes`. That lists how the thread's three newest resumes stood when the run began: those already completed or cancelled, including the pending one that the run itself cancelled, and as `cancelled` any other that had no wakeup yet. A run that is itself a resume lists only those already ended. Context assembly never reads the marker. A message that has one is judged by it alone:
+
+- **Ended:** `ended_resumes` names the resume.
+- **Completed:** the resume's own run wrote a reply or parked again.
+- **Cancelled:** another run parked after this park.
+- **No proof:** anything else. A turn that began before the park, or that overlaps the resume, proves nothing.
+
+User messages and the thread-cancel notice carry no marker and always cancel. Messages from v0.0.356 and earlier have no marker either, and are read by their order:
+
 - **Completed:** after the resume's own wakeup there is an assistant reply or another `[Usage limit]` message.
-- **Cancelled:** there is a user message or the thread-cancel notice. Before the resume's own wakeup, another park also counts, and so does an assistant reply or tool call that follows the start of a new turn: another task's wakeup, or a notification.
+- **Cancelled:** before the resume's own wakeup there is another park, or an assistant reply or tool call that follows the start of a new turn: another task's wakeup, or a notification.
 - **No proof:** tool results, alerts and other developer messages. Before the wakeup, a reply or tool call with no start of a turn is no proof, because scheduled runs do not take the thread's lock and a turn that began before the park can still be writing. After the wakeup a tool call is no proof, because an interrupted resume is retried.
+
+The scheduler checks a task's model before it writes the wakeup, so a refused firing leaves no wakeup.
 
 A user message sent while the resume is running also counts. If that run is then interrupted, the resume is closed as `cancelled` and not retried, and the turn that the message starts takes over.
 
-A host that had the thread all along closes such a copy with that status instead of running it. A host that waited for the thread row remembers the answer while it holds the resume, so it does not read the thread again on every tick. A user message still cancels only `pending` copies directly, because a `claimed` or `running` one may be live on another host. A stale one is closed this way once eviction or healing makes it due again.
+A host that had the thread all along closes such a copy with that status instead of running it. A host that waited for the thread row remembers the answer while it holds the resume, so it does not read the thread again on every tick. If the answer relied on a task row that was missing, the host reads the thread again when that row arrives. A user message still cancels only `pending` copies directly, because a `claimed` or `running` one may be live on another host. A stale one is closed this way once eviction or healing makes it due again.
 
 The order depends partly on clocks. A host dates each new message after everything it already has in the thread, so a fast clock does not reorder messages that it had seen. Messages that two hosts write before they sync are ordered by their clocks: a user message sent before the park, on a host with a fast clock, can sort after it and cancel the resume.
 
@@ -319,10 +330,12 @@ An old copy can still run when the thread does not show the end:
 
 - The messages have not synced either, or both the park message and the wakeup are missing.
 - The task was cancelled without a thread cancel, for example with the `task` tool.
-- The new turn left no reply or tool call.
-- The new turn has no message that starts it: a background or client tool result woke the thread, or host recovery or an expired client call restarted it. Its replies look like those of an older turn.
+- The new turn left no reply or tool call, and no later turn has left one.
+- The new turn began after the resume's wakeup, and the resume was then interrupted. It is retried, because the turn may only have overlapped it.
+- The host that ran the new turn did not have the resume's task row yet.
+- A build up to v0.0.356 ran the new turn, and no message starts it: a tool result woke the thread, or host recovery or an expired client call restarted it.
 
-In the other direction, a reply that an older turn writes after the resume's wakeup looks like the resume's own. If the resume is then interrupted, it is closed as `completed`.
+In the other direction, messages from those builds can still end a resume wrongly: an event run that began before the park and wrote its wakeup after it, a wakeup whose model was then refused, or an older turn's reply after the resume's wakeup.
 
 Any other task still creates the thread it names.
 

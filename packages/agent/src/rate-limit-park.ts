@@ -4,6 +4,7 @@ import {
 	findTaskById,
 	insertRow,
 	listPendingRateLimitParkTasksForThread,
+	listRecentRateLimitParkTasksForThread,
 	readResumeEvidence,
 	updateRow,
 	withTx,
@@ -116,20 +117,65 @@ export function parseRateLimitParkSpec(
 /** How a notification row starts. Each is written when a turn takes it up. */
 const NOTIFICATION_HEADS = ["[notification", "[introspect request", WARM_POKE_MARKER];
 
+type ResumeEnding = "completed" | "cancelled";
+
+/**
+ * Which run wrote a reply, tool call or park message, kept in the message's
+ * metadata as `agent_run` (#983). Context assembly never reads it.
+ */
+export interface AgentRunMarker {
+	id: string;
+	/** The task the run fired for. */
+	task_id?: string;
+	/** On the run's first such message: the resumes that had ended, or that it replaced. */
+	ended_resumes?: Record<string, ResumeEnding>;
+}
+
+/**
+ * Build a run's marker. Call it once the run has cancelled the pending resumes it
+ * replaces. It also replaces one that is claimed but has no wakeup yet; that copy
+ * may be stale or on another host, so only the thread records it. A resume that
+ * has begun is left alone: it may still be running, or be retried.
+ */
+export function createAgentRunMarker(
+	db: Database,
+	threadId: string,
+	taskId: string | undefined,
+): AgentRunMarker {
+	const isResume =
+		taskId !== undefined && parseRateLimitParkSpec(findTaskById(db, taskId)?.trigger_spec) !== null;
+	const ended: Record<string, ResumeEnding> = {};
+	for (const { id, status, woke } of listRecentRateLimitParkTasksForThread(db, threadId)) {
+		if (id === taskId) continue;
+		if (status === "completed" || status === "cancelled") ended[id] = status;
+		else if (!isResume && !woke) ended[id] = "cancelled";
+	}
+	return {
+		id: randomUUID(),
+		...(taskId ? { task_id: taskId } : {}),
+		...(Object.keys(ended).length > 0 ? { ended_resumes: ended } : {}),
+	};
+}
+
 /**
  * How a usage-limit resume ended, as its thread shows it, or null when nothing
  * there says that it did (#982). The task row can sync long after the thread.
  *
- * Rows are read in thread order from the message that the park left. A reply or
- * tool call before the resume's own wakeup counts only after a row that starts a
+ * Rows are read in thread order from the message that the park left. A row with
+ * a run marker is judged by that alone (#983). For one without, a reply or tool
+ * call before the resume's own wakeup counts only after a row that starts a
  * turn: scheduled runs do not take the thread's lock, so a turn that began
  * before the park can still be writing. After the wakeup, a tool call may come
  * from a run that was cut off, which is still retried.
+ *
+ * `missing` receives the ID of a task row that the answer depends on and that
+ * this host does not have.
  */
 export function findResumeEnding(
 	db: Database,
 	task: Pick<Task, "id" | "thread_id" | "trigger_spec" | "created_at">,
-): "completed" | "cancelled" | null {
+	missing?: Set<string>,
+): ResumeEnding | null {
 	const spec = parseRateLimitParkSpec(task.trigger_spec);
 	if (!spec || !task.thread_id) return null;
 	const resume = { taskId: task.id, at: spec.at };
@@ -137,9 +183,25 @@ export function findResumeEnding(
 		let parked = false;
 		let woke = false;
 		let turnStarted = false;
+		let assumed: string | null = null;
+		const replaced = (): ResumeEnding => {
+			if (assumed) missing?.add(assumed);
+			return "cancelled";
+		};
 		for (const row of rows) {
+			const isPark = row.head.startsWith("[Usage limit]");
 			if (row.parks) {
 				parked = true;
+			} else if (row.run) {
+				const run = JSON.parse(row.run) as Partial<AgentRunMarker>;
+				const ended = run.ended_resumes?.[task.id];
+				if (ended) return ended;
+				if (run.task_id === task.id) {
+					if (row.role === "assistant" || isPark) return "completed";
+				} else if (isPark && (parked || woke)) {
+					// The new park has a resume of its own, which continues the thread.
+					return "cancelled";
+				}
 			} else if (row.wakeup === task.id) {
 				woke = true;
 			} else if (!parked && !woke) {
@@ -148,19 +210,27 @@ export function findResumeEnding(
 				return "cancelled";
 			} else if (row.role === "assistant") {
 				if (woke) return "completed";
-				if (turnStarted) return "cancelled";
+				if (turnStarted) return replaced();
 			} else if (row.role === "tool_call") {
-				if (turnStarted && !woke) return "cancelled";
+				if (turnStarted && !woke) return replaced();
 			} else if (row.head.startsWith("Agent cancelled by user")) {
 				return "cancelled";
-			} else if (row.head.startsWith("[Usage limit]")) {
+			} else if (isPark) {
 				// Every park cancels the resume before it.
 				return woke ? "completed" : "cancelled";
 			} else if (row.wakeup) {
 				// Another resume does not supersede this one; any other task's run does.
-				turnStarted ||= !parseRateLimitParkSpec(findTaskById(db, row.wakeup)?.trigger_spec);
+				const waker = findTaskById(db, row.wakeup);
+				if (!waker) {
+					if (!turnStarted) assumed = row.wakeup;
+					turnStarted = true;
+				} else if (!parseRateLimitParkSpec(waker.trigger_spec)) {
+					turnStarted = true;
+					assumed = null;
+				}
 			} else if (NOTIFICATION_HEADS.some((head) => row.head.startsWith(head))) {
 				turnStarted = true;
+				assumed = null;
 			}
 		}
 		return null;

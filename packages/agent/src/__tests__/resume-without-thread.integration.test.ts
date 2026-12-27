@@ -21,7 +21,12 @@ import {
 	findResumeEnding,
 	scheduleRateLimitResume,
 } from "../rate-limit-park";
-import { RESUME_SETTLE_MS, RESUME_WAIT_NOTICE_MS, Scheduler } from "../scheduler";
+import {
+	RESUME_SETTLE_MS,
+	RESUME_WAIT_NOTICE_MS,
+	Scheduler,
+	type SchedulerConfig,
+} from "../scheduler";
 import { computeFiringKey, selectFiringHost, shouldDispatchHere } from "../task-resolution";
 import type { AgentLoopConfig } from "../types";
 import { waitFor } from "./helpers";
@@ -70,7 +75,11 @@ describe("a usage-limit resume on a host without its thread", () => {
 	 * Run the host's scheduler until a task due after the resume has completed.
 	 * Returns its poll interval for a user who has been away for years.
 	 */
-	async function runPast(host: Host, clock?: () => number): Promise<number> {
+	async function runPast(
+		host: Host,
+		clock?: () => number,
+		options: { config?: SchedulerConfig; until?: (reads: number) => boolean } = {},
+	): Promise<number> {
 		let reads = 0;
 		const monotonicNow = () => {
 			reads++;
@@ -120,12 +129,13 @@ describe("a usage-limit resume on a host without its thread", () => {
 						return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
 					},
 				}) as never,
-			{ basePollIntervalMs: 20, monotonicNow },
+			{ basePollIntervalMs: 20, monotonicNow, ...options.config },
 		);
 		const { stop } = scheduler.start(20);
 		try {
 			// Several ticks, so that a clock jump has been seen and acted on.
-			await waitFor(() => reads > 6 && findTaskById(host.db, last)?.status === "completed", {
+			const until = options.until ?? (() => reads > 6);
+			await waitFor(() => until(reads) && findTaskById(host.db, last)?.status === "completed", {
 				message: "later task did not complete",
 				timeoutMs: 10_000,
 			});
@@ -677,6 +687,85 @@ describe("a usage-limit resume on a host without its thread", () => {
 		expect(b.runs).toEqual([]);
 		expect(interval).toBe(200);
 	}, 60_000);
+
+	// #983: the wakeup used to be written before the model was checked.
+	it("takes no wakeup from a task whose model was refused, so an older turn's reply proves nothing", async () => {
+		const taskId = parkOnA();
+		a.db.run("UPDATE tasks SET next_run_at = '2999-01-01T00:00:00.000Z' WHERE id = ?", [taskId]);
+		await sayParked(a, taskId);
+		const now = new Date().toISOString();
+		insertRow(
+			a.db,
+			"tasks",
+			{
+				id: "refused",
+				type: "deferred",
+				status: "pending",
+				trigger_spec: JSON.stringify({ type: "deferred", at: now }),
+				payload: "x",
+				created_at: now,
+				created_by: "system",
+				owner_user_id: OWNER,
+				thread_id: THREAD,
+				next_run_at: LONG_AGO,
+				model_hint: "gone",
+				run_count: 0,
+				modified_at: now,
+				deleted: 0,
+			} as never,
+			a.site,
+		);
+		const modelValidator = () => ({ ok: false as const, error: "gone", permanent: true });
+		await runPast(a, undefined, { config: { modelValidator } });
+		expect(findTaskById(a.db, "refused")?.status).toBe("failed");
+		// Written by an older build, so nothing names its run.
+		await say(a, { role: "assistant", content: "older turn done" });
+		const task = findTaskById(a.db, taskId);
+		if (!task) throw new Error("no task");
+		expect(findResumeEnding(a.db, task)).toBeNull();
+	}, 30_000);
+
+	it("checks a remembered ending again when the missing task row it relied on arrives", async () => {
+		const taskId = parkOnA();
+		const { taskId: other } = scheduleRateLimitResume(a.db, a.site, {
+			threadId: "elsewhere",
+			model: "m",
+			modelHint: null,
+			routeId: null,
+			resetsAt: Date.now() + 3_600_000,
+			attempt: 1,
+		});
+		await sayParked(a, taskId);
+		await say(a, { role: "developer", task: other });
+		await say(a, { role: "assistant", content: "another resume's reply" });
+		await runPast(b);
+		addThread(b);
+		sync(a, b, ["messages"]);
+		let ticks = 0;
+		let runsBeforeRow = -1;
+		await runPast(
+			b,
+			() => {
+				ticks++;
+				if (ticks === 10) {
+					runsBeforeRow = b.runs.length;
+					sync(a, b, ["tasks"]);
+				}
+				return ticks > 2 ? RESUME_SETTLE_MS : 0;
+			},
+			{ until: (reads) => findTaskById(b.db, taskId)?.status === "completed" || reads > 150 },
+		);
+		expect({ runsBeforeRow, runs: b.runs }).toEqual({ runsBeforeRow: 0, runs: [THREAD] });
+	}, 30_000);
+
+	it("stops waiting for a resume that was soft-deleted", async () => {
+		const taskId = parkOnA();
+		await runPast(b);
+		expect(b.db.query("SELECT key FROM local_flags").all()).toHaveLength(1);
+		b.db.run("UPDATE tasks SET deleted = 1 WHERE id = ?", [taskId]);
+		await runPast(b);
+		expect(b.db.query("SELECT key FROM local_flags").all()).toEqual([]);
+	}, 30_000);
 
 	it("gives each held resume on a thread its own notice", async () => {
 		parkOnA();

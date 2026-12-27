@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Task } from "@bound/shared";
-import type { NotNull } from "kysely";
+import { type NotNull, sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /** `SELECT *` over `tasks`, typed as the shared `Task` domain row (narrower unions than the schema's TEXT columns). */
@@ -154,6 +154,33 @@ export function listPendingRateLimitParkTasksForThread(
 			.where("status", "=", "pending")
 			.where("deleted", "=", 0)
 			.where("trigger_spec", "like", '%"reason":"rate_limit_park"%'),
+	);
+}
+
+/**
+ * The newest usage-limit resumes for `threadId`, in any state (#983). `woke` is 1
+ * once the thread holds a wakeup for the resume, so its run has begun.
+ */
+export function listRecentRateLimitParkTasksForThread(
+	db: Database,
+	threadId: string,
+): Array<{ id: string; status: string; woke: number }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select([
+				"id",
+				"status",
+				sql<number>`EXISTS (SELECT 1 FROM messages AS m WHERE m.thread_id = tasks.thread_id AND m.created_at >= tasks.created_at AND m.role = 'developer' AND json_valid(m.metadata) AND json_extract(m.metadata, '$.source') = 'scheduler' AND json_extract(m.metadata, '$.task_id') = tasks.id)`.as(
+					"woke",
+				),
+			])
+			.where("thread_id", "=", threadId)
+			.where("type", "=", "deferred")
+			.where("trigger_spec", "like", '%"reason":"rate_limit_park"%')
+			.orderBy("created_at", "desc")
+			.limit(3),
 	);
 }
 

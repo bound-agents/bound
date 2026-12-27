@@ -137,7 +137,9 @@ import {
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
 import { countTokensBounded } from "./provider-token-count";
 import {
+	type AgentRunMarker,
 	cancelRateLimitParkTasks,
+	createAgentRunMarker,
 	decideRateLimitPark,
 	describeRateLimitTerminal,
 	parseRateLimitParkSpec,
@@ -592,6 +594,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	// transport-retry counters are owned and reset by ModularAgentLoop.
 	private requirements: ReturnType<typeof deriveCapabilityRequirements> | undefined;
 	protected currentTurnId: string | null = null;
+	/** Names this run on the messages it writes (#983). Replaced when the run starts. */
+	private runMarker: AgentRunMarker = { id: crypto.randomUUID() };
+
+	/** Metadata naming this run. Only its first message lists the ended resumes. */
+	private takeRunMarker(): { agent_run: AgentRunMarker } {
+		const agent_run = this.runMarker;
+		const { ended_resumes: _listed, ...rest } = agent_run;
+		this.runMarker = rest;
+		return { agent_run };
+	}
 	protected relayMetadataRef: RelayMetadataRef = {};
 	private latestResult: AgentLoopResult | null = null;
 	private currentDriverSpan: Span | null = null;
@@ -2461,7 +2473,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				content: status,
 				hostOrigin: this.ctx.siteId,
 				// findResumeEnding matches the message to its resume by this ID (#982).
-				metadata: { resume_task_id: scheduled.taskId },
+				metadata: { resume_task_id: scheduled.taskId, ...this.takeRunMarker() },
 			},
 			this.ctx.siteId,
 		);
@@ -3305,9 +3317,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					content: assistantContent,
 					hostOrigin: this.ctx.siteId,
 					modelId: frame.resolution.modelId,
-					...(inlineMedia.length > 0
-						? { metadata: { [INLINE_MEDIA_METADATA_KEY]: inlineMedia } }
-						: {}),
+					metadata: {
+						...this.takeRunMarker(),
+						...(inlineMedia.length > 0 ? { [INLINE_MEDIA_METADATA_KEY]: inlineMedia } : {}),
+					},
 				},
 				this.ctx.siteId,
 			);
@@ -3704,6 +3717,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				threadId: this.config.threadId,
 				role: "tool_call",
 				content: JSON.stringify(toolCallBlocks),
+				metadata: this.takeRunMarker(),
 				hostOrigin: this.ctx.siteId,
 				modelId: frame.resolution.modelId,
 			},
@@ -4286,6 +4300,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	async run(): Promise<AgentLoopResult> {
 		this.supersedeRateLimitPark();
+		try {
+			this.runMarker = createAgentRunMarker(this.ctx.db, this.config.threadId, this.config.taskId);
+		} catch (markerError) {
+			this.ctx.logger.warn("[agent-loop] Failed to look up ended usage-limit resumes", {
+				threadId: this.config.threadId,
+				error: formatError(markerError),
+			});
+			const { taskId } = this.config;
+			this.runMarker = { id: crypto.randomUUID(), ...(taskId ? { task_id: taskId } : {}) };
+		}
 		// Media staged by an earlier run that never reached a final reply
 		// (abort, error) must not attach to this run's reply (#458).
 		clearStagedInlineMedia(this.config.threadId);

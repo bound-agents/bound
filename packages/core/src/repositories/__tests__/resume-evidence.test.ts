@@ -39,11 +39,11 @@ it("reads the rows that can show how a resume ended, in order, from its own park
 			readResumeEvidence(db, "t", since, { taskId, at }, (rows) => [...rows]);
 		const head = `[Usage limit] It resumes at ${at}`.slice(0, 40);
 		const own = [
-			{ role: "developer", head, parks: 1, wakeup: null },
-			{ role: "developer", head: "[Background result] done", parks: 0, wakeup: null },
-			{ role: "developer", head: "wakeup", parks: 0, wakeup: "other" },
-			{ role: "developer", head: "wakeup", parks: 0, wakeup: "task" },
-			{ role: "tool_call", head: "", parks: 0, wakeup: null },
+			{ role: "developer", head, parks: 1, wakeup: null, run: null },
+			{ role: "developer", head: "[Background result] done", parks: 0, wakeup: null, run: null },
+			{ role: "developer", head: "wakeup", parks: 0, wakeup: "other", run: null },
+			{ role: "developer", head: "wakeup", parks: 0, wakeup: "task", run: null },
+			{ role: "tool_call", head: "", parks: 0, wakeup: null, run: null },
 		];
 		expect(read("task")).toEqual(own);
 		// Without a message that names it, the one that names no resume is its park.

@@ -42,6 +42,8 @@ export interface ResumeEvidenceRow {
 	parks: number;
 	/** The task that this message is the scheduler's wakeup for. */
 	wakeup: string | null;
+	/** JSON of the `agent_run` marker (#983), or null when an older build wrote the row. */
+	run: string | null;
 }
 
 /**
@@ -108,6 +110,9 @@ export function readResumeEvidence<T>(
 				>`CASE WHEN role = 'developer' AND json_valid(metadata) AND json_extract(metadata, '$.source') = 'scheduler' THEN json_extract(metadata, '$.task_id') END`.as(
 					"wakeup",
 				),
+				sql<
+					string | null
+				>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.agent_run') END`.as("run"),
 			])
 			.where("thread_id", "=", threadId)
 			.where("created_at", ">=", park?.created_at ?? since)

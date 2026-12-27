@@ -10,21 +10,25 @@ import {
 	applySchema,
 	createDatabase,
 	findTaskById,
+	insertMessageRow,
 	listPendingRateLimitParkTasksForThread,
 } from "@bound/core";
 import type { BackendConfig, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { MainAgentLoop } from "../agent-loop";
+import { convertDeltaMessages, type DbMessageRow } from "../agent-loop-utils";
 import {
 	cancelRateLimitParkTasks,
 	decideRateLimitPark,
+	findResumeEnding,
 	parseRateLimitParkSpec,
 	RATE_LIMIT_PARK_JITTER_MS,
 	RATE_LIMIT_PARK_MAX_CHAIN,
 	RATE_LIMIT_PARK_MAX_MS,
 	scheduleRateLimitResume,
 } from "../rate-limit-park";
+import type { AgentLoopConfig } from "../types";
 
 /**
  * Single-route usage-limit parking (#387). When the only route serving a model
@@ -59,9 +63,13 @@ class FailingBackend implements LLMBackend {
 
 class TextBackend implements LLMBackend {
 	calls = 0;
-	constructor(private readonly text: string) {}
+	constructor(
+		private readonly text: string,
+		private readonly onChat: () => void = () => {},
+	) {}
 	async *chat(): AsyncGenerator<StreamChunk> {
 		this.calls++;
+		this.onChat();
 		yield { type: "text" as const, content: this.text };
 		yield {
 			type: "done" as const,
@@ -134,12 +142,149 @@ describe("single-route usage-limit parking (#387)", () => {
 
 	const sandbox = { exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) };
 
-	function makeLoop(router: ModelRouter, taskId?: string) {
+	/** Write a developer row as the scheduler or a park does. */
+	function sayDeveloper(content: string, metadata: Record<string, unknown>): void {
+		const now = new Date().toISOString();
+		insertMessageRow(
+			db,
+			{
+				id: randomUUID(),
+				thread_id: threadId,
+				role: "developer",
+				content,
+				created_at: now,
+				modified_at: now,
+				host_origin: "test-site-id",
+				deleted: 0,
+				metadata: JSON.stringify(metadata),
+			} as never,
+			"test-site-id",
+		);
+	}
+
+	/** Another turn on the thread parks: its resume task and its message. */
+	function park() {
+		const { taskId, runAt } = scheduleRateLimitResume(db, "test-site-id", {
+			threadId,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt: Date.now() + 60_000,
+			attempt: 1,
+		});
+		sayDeveloper(`[Usage limit] It resumes at ${runAt}.`, { resume_task_id: taskId });
+		const task = findTaskById(db, taskId);
+		if (!task) throw new Error("no task");
+		return task;
+	}
+
+	const wake = (taskId: string) => sayDeveloper("wakeup", { source: "scheduler", task_id: taskId });
+
+	// #983: the thread must show which run wrote a reply or a tool call.
+	it("does not take an event run that began before the park for a new turn", async () => {
+		let task: ReturnType<typeof park> | undefined;
+		await makeLoop(makeRouter(new TextBackend("event done")), "event-task", {
+			taskType: "event",
+			eventWakeup: {
+				fold: () => {
+					task = park();
+					wake("event-task");
+					return { folded: 1 };
+				},
+			},
+		}).run();
+		expect(threadMessages("assistant")).toEqual(["event done"]);
+		if (!task) throw new Error("not parked");
+		expect(findResumeEnding(db, task)).toBeNull();
+	}, 20_000);
+
+	it("does not take an overlapping turn's reply for the resume's own", async () => {
+		let task: ReturnType<typeof park> | undefined;
+		const overlapping = new TextBackend("older turn done", () => {
+			task = park();
+			wake(task.id);
+		});
+		await makeLoop(makeRouter(overlapping)).run();
+		expect(threadMessages("assistant")).toEqual(["older turn done"]);
+		if (!task) throw new Error("not parked");
+		expect(findResumeEnding(db, task)).toBeNull();
+
+		await makeLoop(makeRouter(new TextBackend("resumed")), task.id).run();
+		expect(findResumeEnding(db, task)).toBe("completed");
+	}, 20_000);
+
+	it("shows that a turn with no message that starts it replaced the resume", async () => {
+		const task = park();
+		await makeLoop(makeRouter(new TextBackend("woken by a tool result"))).run();
+		expect(threadMessages("assistant")).toEqual(["woken by a tool result"]);
+		// `task` is the copy that a host kept from before the cancel.
+		expect(findResumeEnding(db, task)).toBe("cancelled");
+	}, 20_000);
+
+	it("shows the end in a later turn when the one that replaced the resume wrote nothing", async () => {
+		const task = park();
+		cancelRateLimitParkTasks(db, "test-site-id", threadId);
+		await makeLoop(makeRouter(new TextBackend("next turn"))).run();
+		expect(findResumeEnding(db, task)).toBe("cancelled");
+	}, 20_000);
+
+	it("replaces a claimed resume before its wakeup, but not one that has begun", async () => {
+		for (const begun of [false, true]) {
+			threadId = randomUUID();
+			const task = park();
+			db.run("UPDATE tasks SET status = 'claimed', claimed_by = 'other' WHERE id = ?", [task.id]);
+			if (begun) wake(task.id);
+			await makeLoop(makeRouter(new TextBackend("newer turn"))).run();
+			expect({ begun, ending: findResumeEnding(db, task) }).toEqual({
+				begun,
+				ending: begun ? null : "cancelled",
+			});
+			expect(findTaskById(db, task.id)?.status).toBe("claimed");
+		}
+	}, 20_000);
+
+	it("keeps the run marker out of the prompt", async () => {
+		park();
+		await makeLoop(makeRouter(new TextBackend("first"))).run();
+		const rows = db
+			.query("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at")
+			.all(threadId) as DbMessageRow[];
+		const reply = rows.find((row) => row.role === "assistant");
+		expect(JSON.parse(reply?.metadata ?? "{}")).toMatchObject({
+			agent_run: { id: expect.any(String) },
+		});
+		// Warm turns convert the rows directly.
+		expect(JSON.stringify(convertDeltaMessages(rows))).toBe(
+			JSON.stringify(convertDeltaMessages(rows.map((row) => ({ ...row, metadata: null })))),
+		);
+
+		// Cold turns load them. The last message is the tail, which carries the time.
+		const prompts: string[] = [];
+		const nextPrompt = async () => {
+			const backend = new TextBackend("ok");
+			const chat = backend.chat.bind(backend);
+			backend.chat = ((params: { messages: unknown[] }) => {
+				prompts.push(JSON.stringify(params.messages.slice(0, -1)));
+				return chat();
+			}) as never;
+			await makeLoop(makeRouter(backend)).run();
+			db.run("DELETE FROM messages WHERE thread_id = ? AND content = 'ok'", [threadId]);
+		};
+		await nextPrompt();
+		db.run("UPDATE messages SET metadata = NULL WHERE thread_id = ?", [threadId]);
+		await nextPrompt();
+		expect(prompts[0]).toContain("first");
+		expect(prompts[0]).not.toContain("agent_run");
+		expect(prompts[1]).toBe(prompts[0]);
+	}, 20_000);
+
+	function makeLoop(router: ModelRouter, taskId?: string, extra: Partial<AgentLoopConfig> = {}) {
 		return new MainAgentLoop(makeCtx(), sandbox, router, {
 			threadId,
 			userId: "test-user",
 			modelId: "m1",
 			...(taskId ? { taskId, taskType: "deferred" } : {}),
+			...extra,
 		});
 	}
 
@@ -186,7 +331,10 @@ describe("single-route usage-limit parking (#387)", () => {
 		const row = db
 			.query("SELECT metadata FROM messages WHERE thread_id = ? AND content = ?")
 			.get(threadId, status ?? "") as { metadata: string | null };
-		expect(JSON.parse(row.metadata ?? "{}")).toEqual({ resume_task_id: pending[0].id });
+		expect(JSON.parse(row.metadata ?? "{}")).toMatchObject({
+			resume_task_id: pending[0].id,
+			agent_run: { id: expect.any(String) },
+		});
 
 		const parked = named("llm:rate_limit_parked");
 		expect(parked).toHaveLength(1);

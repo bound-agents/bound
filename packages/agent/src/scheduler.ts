@@ -216,8 +216,13 @@ export const DEFERRED_RETRY_BACKOFF_MS_DEFAULT = 5_000; // 5 seconds per consecu
 
 /** Whether the scheduler could still run this deferred task. A failed one runs only if healed. */
 function mayRunAgain(
-	task: Pick<Task, "claimed_by"> & { status: string; consecutive_failures: number | null },
+	task: Pick<Task, "claimed_by"> & {
+		status: string;
+		consecutive_failures: number | null;
+		deleted?: number;
+	},
 ): boolean {
+	if (task.deleted) return false;
 	if (task.status === "failed")
 		return task.claimed_by !== null && (task.consecutive_failures ?? 0) < DEFERRED_MAX_RETRIES;
 	return task.status === "pending" || task.status === "claimed" || task.status === "running";
@@ -961,7 +966,7 @@ export function taskFireIdempotencyKey(payload: TaskFirePayload): string {
 /** Attempt budget before an infrastructure-failing firing is dead-lettered. */
 const TASK_FIRE_MAX_ATTEMPTS = 3;
 
-interface SchedulerConfig {
+export interface SchedulerConfig {
 	pollInterval?: number;
 	syncEnabled?: boolean;
 	/**
@@ -1045,8 +1050,11 @@ export class Scheduler {
 	/** Time waited per held resume, and when its thread row was first seen. */
 	private resumeWaits = new Map<string, number>();
 	private resumeThreadSeenAt = new Map<string, number>();
-	/** Held resumes whose thread shows that they ended, so it is not read again every tick. */
-	private endedResumes = new Set<string>();
+	/**
+	 * Held resumes whose thread shows that they ended, so it is not read again every
+	 * tick, with the missing task rows that the answer relied on (#983).
+	 */
+	private endedResumes = new Map<string, Set<string>>();
 	private resumesCheckedAt: number | null = null;
 	private operatorUserId: string;
 
@@ -1315,8 +1323,13 @@ export class Scheduler {
 				}
 				// #982: the end may sync much later than the thread. Once it is visible on
 				// the thread, wait for the task row itself: a write here would replace it.
-				if (this.endedResumes.has(id) || findResumeEnding(db, task)) {
-					this.endedResumes.add(id);
+				let missing = this.endedResumes.get(id);
+				if (!missing || [...missing].some((taskId) => findTaskById(db, taskId))) {
+					const found = new Set<string>();
+					missing = findResumeEnding(db, task, found) ? found : undefined;
+				}
+				if (missing) {
+					this.endedResumes.set(id, missing);
 					this.heldResumes.add(id);
 					continue;
 				}
@@ -2520,7 +2533,60 @@ export class Scheduler {
 							return { folded: folded.durableClaims.length };
 						},
 					};
-				} else {
+				}
+
+				// Validate the model before the wakeup row is written: a wakeup whose turn
+				// never ran would look like the start of a new turn (#983).
+				// This catches models that became unavailable after the task was scheduled.
+				// A task that opted into fallback is validated even with an empty hint, and
+				// may run this firing on a resolvable fallback model (§6.3).
+				let fallbackModelHint: string | null = null;
+				if ((task.model_hint || task.allow_fallback) && this.config.modelValidator) {
+					const checked = validateTaskModelWithFallback(
+						this.ctx.db,
+						task,
+						this.config.modelValidator,
+					);
+					const validation = checked.validation;
+					fallbackModelHint = checked.fallbackModelHint;
+					if (fallbackModelHint) {
+						this.ctx.logger.info(
+							"[scheduler] Task primary model unresolvable; running on fallback",
+							{
+								taskId: task.id,
+								modelHint: task.model_hint,
+								fallbackModelHint,
+							},
+						);
+					}
+					if (!validation.ok) {
+						this.ctx.logger.warn("[scheduler] Task model validation failed", {
+							taskId: task.id,
+							triggerSpec: task.trigger_spec,
+							modelHint: task.model_hint,
+							error: validation.error,
+						});
+						// Only permanently unavailable literal models are parked; cadence tasks
+						// and role/alias hints must retry so they can recover on their own.
+						const park =
+							Boolean(validation.permanent) &&
+							task.type !== "heartbeat" &&
+							task.type !== "consolidation" &&
+							!isRoleTargetedHint(this.ctx.db, task.model_hint);
+						const failures = this.persistTaskFailure(task, leaseId, validation.error, {
+							kind: "model validation failure",
+							park,
+						});
+						if (failures === null) {
+							schedulerOutcome = "lease_lost";
+						} else if (failures === task.alert_threshold) {
+							this.triggerFailureAdvisory(task, validation.error, failures);
+						}
+						return; // exit runTask — agent loop is not created
+					}
+				}
+
+				if (task.type !== "event") {
 					let taskContent: string;
 					if (heartbeatContent !== undefined) {
 						taskContent = heartbeatContent;
@@ -2618,56 +2684,6 @@ export class Scheduler {
 								this.ctx.siteId,
 							);
 						}
-					}
-				}
-
-				// Validate model hint at run time before creating the agent loop.
-				// This catches models that became unavailable after the task was scheduled.
-				// A task that opted into fallback is validated even with an empty hint, and
-				// may run this firing on a resolvable fallback model (§6.3).
-				let fallbackModelHint: string | null = null;
-				if ((task.model_hint || task.allow_fallback) && this.config.modelValidator) {
-					const checked = validateTaskModelWithFallback(
-						this.ctx.db,
-						task,
-						this.config.modelValidator,
-					);
-					const validation = checked.validation;
-					fallbackModelHint = checked.fallbackModelHint;
-					if (fallbackModelHint) {
-						this.ctx.logger.info(
-							"[scheduler] Task primary model unresolvable; running on fallback",
-							{
-								taskId: task.id,
-								modelHint: task.model_hint,
-								fallbackModelHint,
-							},
-						);
-					}
-					if (!validation.ok) {
-						this.ctx.logger.warn("[scheduler] Task model validation failed", {
-							taskId: task.id,
-							triggerSpec: task.trigger_spec,
-							modelHint: task.model_hint,
-							error: validation.error,
-						});
-						// Only permanently unavailable literal models are parked; cadence tasks
-						// and role/alias hints must retry so they can recover on their own.
-						const park =
-							Boolean(validation.permanent) &&
-							task.type !== "heartbeat" &&
-							task.type !== "consolidation" &&
-							!isRoleTargetedHint(this.ctx.db, task.model_hint);
-						const failures = this.persistTaskFailure(task, leaseId, validation.error, {
-							kind: "model validation failure",
-							park,
-						});
-						if (failures === null) {
-							schedulerOutcome = "lease_lost";
-						} else if (failures === task.alert_threshold) {
-							this.triggerFailureAdvisory(task, validation.error, failures);
-						}
-						return; // exit runTask — agent loop is not created
 					}
 				}
 
