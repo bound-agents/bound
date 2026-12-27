@@ -722,6 +722,7 @@ export function createAgentLoopFactory(
 								? `auxiliary agent loop was aborted: ${loopResult.abortReason}`
 								: "auxiliary agent loop was aborted"))
 						: loopResult.error,
+				...(loopResult.refusal !== undefined && { refusal: loopResult.refusal }),
 				// A parent-cancel abort is fatal to an enclosing Yard run: the typed
 				// flag lets the aux tool mark it so Yard stops dispatching waves.
 				...(loopResult.outcome === "aborted" ? { aborted: true } : {}),

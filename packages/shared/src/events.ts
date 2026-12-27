@@ -17,6 +17,12 @@ export interface NumberedMessage {
 /** How a client message can be ordered against a cancel; older clients do not number theirs. */
 export type MessageOrder = NumberedMessage | "unnumbered";
 
+/** How a turn ended (#986). `parked`: it hit a usage limit, and a later task resumes it. */
+export interface TurnEnd {
+	outcome: "completed" | "failed" | "cancelled" | "parked";
+	error?: string;
+}
+
 export interface EventMap {
 	"message:created": {
 		message: Message;
@@ -27,6 +33,10 @@ export interface EventMap {
 	};
 	/** A cancel retired these messages, so no turn will answer them (#993). */
 	"messages:cancelled": { thread_id: string; messages: NumberedMessage[] };
+	/** A turn took these client messages, or took more of them (#986). */
+	"turn:started": { thread_id: string; messages: NumberedMessage[] };
+	/** The turn that took these client messages is over (#986). */
+	"turn:ended": { thread_id: string; messages: NumberedMessage[] } & TurnEnd;
 	/** Emitted after a local agent loop run to push the new assistant message to
 	 *  WebSocket clients without re-triggering the agent loop handler. */
 	"message:broadcast": { message: Message; thread_id: string };

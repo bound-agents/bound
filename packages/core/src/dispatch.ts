@@ -21,6 +21,7 @@ import {
 	findBackgroundPlaceholderDeliveryState,
 	REDACTED_CONTENT,
 } from "./repositories/messages";
+import { noteTurnClaim } from "./turn-reports";
 
 /**
  * One dispatch event as consumers see it. Every dispatch row lives in
@@ -39,6 +40,10 @@ export interface DispatchEntry {
 	thread_id: string;
 	status: string;
 	claimed_by: string | null;
+	/** The client that sent this user message, and its number for it (#993). */
+	sent_as?: NumberedMessage;
+	/** This user message does not say who sent it: an older daemon or a platform queued it (#986). */
+	sender_unknown?: boolean;
 	event_type: string;
 	event_payload: string | null;
 	created_at: string;
@@ -1017,6 +1022,13 @@ function claimDispatchRows(
 			created_at: row.created_at,
 			modified_at: now,
 			durable_work_id: row.id,
+			...(payload.client_id !== undefined &&
+				payload.client_seq !== undefined && {
+					sent_as: { client_id: payload.client_id, client_seq: payload.client_seq },
+				}),
+			...(payload.event_type === "user_message" &&
+				payload.client_id === undefined &&
+				!payload.unnumbered && { sender_unknown: true }),
 			durable_claim_token: token,
 		});
 	}
@@ -1145,7 +1157,9 @@ function claimPendingWhere(
  * cache-warm pokes woke the thread (#962).
  */
 export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
-	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE, true);
+	const entries = claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE, true);
+	noteTurnClaim(db, threadId, entries);
+	return entries;
 }
 
 /**
@@ -1366,6 +1380,52 @@ export function hasLaterTurn(db: Database, threadId: string, boundary: CancelBou
 				   AND json_extract(payload, '$.cancelled') IS NULL LIMIT 1`,
 			)
 			.get(threadId, boundary.client_id, boundary.last_seq) !== null
+	);
+}
+
+/** Where a client's message is in this host's queue, until its row is pruned (#986). */
+export function findNumberedMessageState(
+	db: Database,
+	threadId: string,
+	message: NumberedMessage,
+): "queued" | "consumed" | "unknown" {
+	const row = db
+		.query(
+			`SELECT claim_state FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.client_id') = ? AND json_extract(payload, '$.client_seq') = ? LIMIT 1`,
+		)
+		.get(threadId, message.client_id, message.client_seq) as { claim_state: string } | null;
+	if (!row) return "unknown";
+	return row.claim_state === "pending" || row.claim_state === "processing" ? "queued" : "consumed";
+}
+
+/** Whether a message whose sender is unknown was queued before `since` and is not finished (#986). */
+export function hasUnknownSenderQueued(db: Database, threadId: string, since: string): boolean {
+	return (
+		db
+			.query(
+				`SELECT 1 FROM durable_work
+				 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+				   AND json_extract(payload, '$.event_type') = 'user_message'
+				   AND json_extract(payload, '$.client_id') IS NULL
+				   AND json_extract(payload, '$.unnumbered') IS NULL AND created_at < ? LIMIT 1`,
+			)
+			.get(threadId, since) !== null
+	);
+}
+
+/** Whether a client tool result waits to resume the thread's turn (#986). Background results do not. */
+export function hasQueuedToolResult(db: Database, threadId: string): boolean {
+	return (
+		db
+			.query(
+				`SELECT 1 FROM durable_work
+				 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+				   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1 LIMIT 1`,
+			)
+			.get(threadId) !== null
 	);
 }
 

@@ -10,8 +10,9 @@
  * - Translate bound stream chunks into ACP `session/update` notifications.
  * - Gate client-side tool calls behind `session/request_permission` and execute
  *   the approved ones via the existing boundless tool handlers.
- * - Resolve a `session/prompt` request with a `StopReason` when the bound turn
- *   completes (`thread:status` active:false) or the daemon has taken its cancel.
+ * - Resolve a `session/prompt` request with a `StopReason` when the turn that took
+ *   its message ends (`turn:ended`, #986), or the daemon has taken its cancel. A daemon
+ *   without turn frames is read by its status: the turn ends when the thread is idle.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -31,7 +32,7 @@ import {
 	type ToolCallResult,
 } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
-import { legacyShellKind, type Message, type WsStreamChunk } from "@bound/shared";
+import { legacyShellKind, type Message, type TurnEnd, type WsStreamChunk } from "@bound/shared";
 import type { ToolOutputEvent } from "@bound/shared/shell-output";
 import type { AppLogger } from "../logging";
 import {
@@ -171,7 +172,8 @@ export interface AcpSessionDeps {
 	/** Connection used to push session/update and request permissions. */
 	conn: AcpClientConn;
 	/** Shared bound client (only the methods this session needs). */
-	client: Pick<BoundClient, "sendMessage" | "cancelThread" | "getFile" | "listMessages">;
+	client: Pick<BoundClient, "sendMessage" | "cancelThread" | "getFile" | "listMessages"> &
+		Partial<Pick<BoundClient, "reportsTurns">>;
 	/** Tool handlers built for this session's cwd (from buildToolSet). */
 	toolHandlers: Map<string, ToolHandler>;
 	/** Names of tools that execute on the boundless host (client tools). */
@@ -298,7 +300,7 @@ export class AcpSession {
 
 	/**
 	 * Runs one prompt turn: sends the user text to bound and returns a promise
-	 * that resolves with the StopReason once the daemon goes idle, or once it has
+	 * that resolves with the StopReason once its turn is over, or once the daemon has
 	 * taken a cancel. A prompt still open when the next is accepted is cancelled.
 	 */
 	runPrompt(content: string | ContentBlock[]): Promise<PromptResponse> {
@@ -310,6 +312,15 @@ export class AcpSession {
 				// on it (#993).
 				onCancelled: () => {
 					if (turn && this.turn === turn && !turn.cancelling) this.settleCancelled();
+				},
+				onTurnStarted: () => {
+					if (!turn || this.turn !== turn) return;
+					turn.seenActive = true;
+					this.lateOutput = "none";
+				},
+				onTurnEnded: (end) => {
+					// An open cancel request settles the prompt itself.
+					if (turn && this.turn === turn && !turn.cancelling) this.settleEnded(turn, end);
 				},
 			});
 			if (!accepted) {
@@ -836,14 +847,27 @@ export class AcpSession {
 		}
 	}
 
+	/** The turn that took the open prompt is over (#986). */
+	private settleEnded(turn: TurnState, end: TurnEnd): void {
+		if (turn.cancelled || end.outcome === "cancelled") this.resolveTurn("cancelled");
+		// As with the idle rule below, a failure after some text ends the turn normally: its
+		// alert is on screen. An alert alone proves nothing, as another run may have sent it.
+		else if (end.outcome === "failed" && !turn.sawAgentText) {
+			this.rejectTurn(RequestError.internalError(undefined, end.error ?? turn.alert ?? undefined));
+		} else this.resolveTurn("end_turn");
+	}
+
 	/**
-	 * Resolves the pending prompt when the daemon reports the thread idle.
-	 * `active:true` ("thinking") must be seen first so a stale idle status from
-	 * before the turn started cannot resolve it prematurely.
+	 * The thread became busy or idle. With a daemon that reports turns this says nothing
+	 * about the open prompt: the status can be another run's (#986). Otherwise idle resolves
+	 * the prompt, once `active:true` ("thinking") was seen, so that a stale idle status from
+	 * before the turn started cannot.
 	 */
 	handleThreadStatus(active: boolean): void {
 		if (this.recoveryFailed) void this.recoverShellCards();
-		this.lateOutput = "none";
+		const reportsTurns = this.deps.client.reportsTurns === true;
+		// With turn frames, `turn:started` says when the open prompt's own output begins.
+		if (!reportsTurns || !active || !this.turn) this.lateOutput = "none";
 		const awaitingClientTool = [...this.pendingClientToolCalls.values()].includes(this.turn);
 		// Idle with no client tool outstanding: no daemon command is running.
 		if (!active && !awaitingClientTool) this.endShellCards();
@@ -853,7 +877,7 @@ export class AcpSession {
 			turn.seenActive = true;
 			return;
 		}
-		if (!turn.seenActive) return;
+		if (!turn.seenActive || reportsTurns) return;
 		if (turn.cancelled) {
 			this.resolveTurn("cancelled");
 			return;

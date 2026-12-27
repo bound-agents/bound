@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
-import type { Logger } from "@bound/shared";
+import type { Logger, TurnEnd, TypedEventEmitter } from "@bound/shared";
 import { formatError } from "@bound/shared";
 import { hasPending, resetProcessingDurableDispatchForThread } from "./dispatch";
+import { cancelTurn, endTurn, reportTurns } from "./turn-reports";
 
 /**
  * Absolute per-run deadline for executor callers that have NO resettable
@@ -33,6 +34,12 @@ const RETRY_MAX_DELAY_MS = 30_000;
 export interface ExecutorRunResult {
 	yielded?: boolean;
 	error?: string;
+	/** The loop's terminal outcome, if one ran. */
+	outcome?: string;
+	/** Why an `aborted` loop stopped, when it was not a plain cancel. */
+	abortReason?: string;
+	/** Why a safety filter stopped the reply of a run that otherwise completed. */
+	refusal?: string;
 	/** Why the run could not read its input. Its claims are released and retried after a backoff. */
 	retry?: Error;
 	/** Nothing was claimed, or the claims gave the turn nothing to read, so no turn ran (#966). */
@@ -60,6 +67,18 @@ export interface ExecutorOptions {
 	timers?: ExecutorTimers;
 	/** A driven thread has no run live and none due, also when a drain or stop dropped its retry. */
 	onQuiet?: (threadId: string) => void;
+	/** Report which client messages each turn takes, and how it ends (#986). */
+	eventBus?: TypedEventEmitter;
+}
+
+function turnEndOf(result: ExecutorRunResult): TurnEnd {
+	if (result.outcome === "aborted" && !result.abortReason) return { outcome: "cancelled" };
+	const error =
+		result.error ??
+		result.refusal ??
+		(result.outcome === "aborted" ? result.abortReason : undefined);
+	if (error) return { outcome: "failed", error };
+	return { outcome: result.outcome === "parked" ? "parked" : "completed" };
 }
 
 const realTimers: ExecutorTimers = {
@@ -106,6 +125,7 @@ export class ThreadExecutor {
 	) {
 		this.timers = options?.timers ?? realTimers;
 		this.onQuiet = options?.onQuiet ?? (() => {});
+		if (options?.eventBus) reportTurns(db, options.eventBus);
 	}
 
 	get activeThreads(): ReadonlySet<string> {
@@ -132,6 +152,7 @@ export class ThreadExecutor {
 	 */
 	cancel(threadId: string): boolean {
 		const run = this.liveRuns.get(threadId);
+		cancelTurn(this.db, threadId, run !== undefined);
 		if (!run) return false;
 		if (run.onCancel) {
 			run.onCancel();
@@ -386,6 +407,10 @@ export class ThreadExecutor {
 						continue;
 					}
 
+					// A run that found nothing to claim leaves its turn to the wake that came since.
+					if (!result.noTurn || !hasPending(this.db, threadId)) {
+						endTurn(this.db, threadId, turnEndOf(result));
+					}
 					if (onComplete) await onComplete(result);
 					if (this.unsettled.has(threadId)) break;
 					// Read the queue first: if that keeps failing, the backoff has to grow.
@@ -398,7 +423,10 @@ export class ThreadExecutor {
 					// run or acknowledge work claimed by that replacement.
 					if (error instanceof ExecutorTimeoutError) {
 						await runPromise.catch(() => undefined);
-						if (!retryAfterTimeout) break;
+						if (!retryAfterTimeout) {
+							endTurn(this.db, threadId, { outcome: "failed", error: error.message });
+							break;
+						}
 					} else {
 						failed = true;
 						this.recordFailure(threadId, error);

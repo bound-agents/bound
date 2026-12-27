@@ -9,6 +9,7 @@ import type {
 	SessionWelcome,
 	Task,
 	Thread,
+	TurnEnd,
 	WsStreamChunk,
 	YardExecutionEvent,
 } from "@bound/shared";
@@ -133,6 +134,16 @@ export interface SendMessageOptions {
 	 * (#993). Kept only for the last message sent on a thread. Older daemons never drop one.
 	 */
 	onCancelled?: () => void;
+	/**
+	 * The turn that took this message started, or was running when the client reconnected
+	 * (#986). Can repeat. Only from a daemon for which `reportsTurns` is true.
+	 */
+	onTurnStarted?: () => void;
+	/**
+	 * Called at most once, when that turn is over or the daemon refused the message (#986).
+	 * Not called after `onCancelled`. Kept only for the last message sent on a thread.
+	 */
+	onTurnEnded?: (end: TurnEnd) => void;
 }
 
 export interface RedactMessageResult {

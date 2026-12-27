@@ -606,6 +606,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 	protected relayMetadataRef: RelayMetadataRef = {};
 	private latestResult: AgentLoopResult | null = null;
+	/** Set when a safety filter stopped the final reply; the next result carries it. */
+	private finalRefusal: string | null = null;
 	private currentDriverSpan: Span | null = null;
 	private currentDriverTtftRecorded = false;
 
@@ -1197,7 +1199,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	protected override result(extra: Partial<AgentLoopResult> = {}): AgentLoopResult {
 		// The base result also derives `abortReason` from the abort signal.
-		const result = super.result({ filesChanged: this.filesChanged, ...extra });
+		const result = super.result({
+			filesChanged: this.filesChanged,
+			...(this.finalRefusal !== null && { refusal: this.finalRefusal }),
+			...extra,
+		});
+		this.finalRefusal = null;
 		this.latestResult = result;
 		return result;
 	}
@@ -3276,12 +3283,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// and end the turn without retrying.
 		if (parsed.finishReason === "content-filter" || parsed.declined !== null) {
 			clearStagedInlineMedia(this.config.threadId);
-			this.emitAlert(
-				`${this.describeRefusal(parsed.declined, "content-filter", {
-					lead: "Model safety filter stopped generation",
-					finishReason: parsed.finishReason ?? "refusal",
-				})} The refused partial output was not persisted.`,
-			);
+			this.finalRefusal = `${this.describeRefusal(parsed.declined, "content-filter", {
+				lead: "Model safety filter stopped generation",
+				finishReason: parsed.finishReason ?? "refusal",
+			})} The refused partial output was not persisted.`;
+			this.emitAlert(this.finalRefusal);
 			return;
 		}
 		// Media the `show` tool staged this run rides on the reply row's metadata

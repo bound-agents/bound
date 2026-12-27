@@ -200,6 +200,11 @@ export interface AgentLoopResult {
 	 * `AbortController.abort()` from operator cancel or shutdown).
 	 */
 	abortReason?: string;
+	/**
+	 * Why a safety filter stopped the final reply, with no fallback model left. The run still
+	 * counts as `completed` and sets no `error`, so a task is neither failed nor retried for it.
+	 */
+	refusal?: string;
 }
 
 export interface ToolAnnotations {

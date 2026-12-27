@@ -1,0 +1,562 @@
+/**
+ * #986: an ACP prompt ends when the turn that took its message ends, whatever else is
+ * live on the thread. These cases use the real server, WebSocket handler, `BoundClient`
+ * and `AcpSession`. The agent loops are fakes finished by hand, except where a test sets `loop`.
+ */
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { BackgroundToolManager, MainAgentLoop, RelayProcessor } from "@bound/agent";
+import { BoundClient } from "@bound/client";
+import {
+	applyMetricsSchema,
+	applySchema,
+	enqueueClientToolCall,
+	enqueueToolResult,
+	expireClientToolCalls,
+	insertRow,
+	startThreadRun,
+} from "@bound/core";
+import { type LLMBackend, ModelRouter } from "@bound/llm";
+import { TypedEventEmitter } from "@bound/shared";
+import { AcpSession, type AcpSessionDeps } from "../../../../../less/src/acp/session";
+import { initServer } from "../server.js";
+
+const SITE = "frames-site";
+const THREAD = "frames-thread";
+const logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+async function until(condition: () => boolean, message: string): Promise<void> {
+	for (let i = 0; i < 400 && !condition(); i++) await new Promise((r) => setTimeout(r, 5));
+	if (!condition()) throw new Error(`timed out: ${message}`);
+}
+
+describe("an ACP prompt and the turn that took it (#986)", () => {
+	let db: Database;
+	let bus: TypedEventEmitter;
+	let server: Awaited<ReturnType<typeof initServer>>;
+	let backgroundTools: BackgroundToolManager;
+	let runs: Array<{ finish(result?: Record<string, unknown>): void; fail(error: Error): void }>;
+	let clients: BoundClient[];
+	/** Builds the next loops, instead of the fakes. */
+	let loop: ((config: never) => { run(): Promise<unknown> }) | undefined;
+	/** Delayed retries of the executor, run by hand. */
+	let timers: Map<number, () => void>;
+
+	const startServer = async () => {
+		const factory = Object.assign(
+			(config: never) =>
+				loop?.(config) ?? {
+					run: () =>
+						new Promise<Record<string, unknown>>((resolve, reject) => {
+							runs.push({
+								finish: (result = {}) =>
+									resolve({
+										messagesCreated: 0,
+										toolCallsMade: 0,
+										outcome: "completed",
+										...result,
+									}),
+								fail: reject,
+							});
+						}),
+				},
+			{
+				backgroundTools,
+				createAuxLoopRunner: () => async () => ({ summary: "", error: "the aux model failed" }),
+			},
+		);
+		return initServer({
+			appContext: {
+				db,
+				config: {
+					modelBackends: { backends: [], default: "m" },
+					allowlist: { default_web_user: "operator", users: { operator: { display_name: "Op" } } },
+				},
+				optionalConfig: {},
+				eventBus: bus,
+				logger,
+				siteId: SITE,
+				hostName: "h",
+			},
+			modelRouter: {
+				getDefaultId: () => "m",
+				getCacheTtl: () => undefined,
+				getCacheWarmConfig: () => undefined,
+				listBackends: () => [],
+			},
+			agentLoopFactory: factory,
+			clusterFsObj: null,
+			relayProcessor: new RelayProcessor(
+				db,
+				SITE,
+				new Map(),
+				new ModelRouter(new Map([["m", { capabilities: () => ({}) } as LLMBackend]]), "m"),
+				logger,
+				bus,
+			),
+			oauthMcpBridge: null,
+			getMcpAppAccessToken: null,
+			ports: { webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
+			executorTimers: {
+				setTimeout: (callback: () => void) => {
+					const id = timers.size + 1;
+					timers.set(id, callback);
+					return id;
+				},
+				clearTimeout: (id: unknown) => timers.delete(id as number),
+			},
+		} as never);
+	};
+
+	beforeEach(async () => {
+		db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		bus = new TypedEventEmitter();
+		backgroundTools = new BackgroundToolManager({ db, siteId: SITE, eventBus: bus });
+		runs = [];
+		clients = [];
+		loop = undefined;
+		timers = new Map();
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id: THREAD,
+				user_id: "operator",
+				interface: "web",
+				host_origin: "h",
+				created_at: now,
+				modified_at: now,
+				last_message_at: now,
+				deleted: 0,
+			},
+			SITE,
+		);
+		server = await startServer();
+	});
+
+	afterEach(async () => {
+		for (const client of clients) client.disconnect();
+		backgroundTools.shutdown();
+		server.threadExecutor.beginDrain();
+		for (const run of runs) run.finish();
+		await server.threadExecutor.waitForIdle(1_000);
+		server.handleMessageTracker.stopWatchdog?.();
+		server.stopScanIntervals();
+		server.stopLeaderElections();
+		await server.webServer?.stop();
+		db.close();
+	});
+
+	const connect = async (): Promise<BoundClient> => {
+		const client = new BoundClient(`http://localhost:${server.webServer?.port()}`);
+		clients.push(client);
+		let ready = false;
+		client.on("thread:status", () => {
+			ready = true;
+		});
+		client.connect();
+		client.subscribe(THREAD);
+		await until(() => ready, "subscribed");
+		return client;
+	};
+	const stored = (content: string) =>
+		db.query("SELECT 1 FROM messages WHERE role = 'user' AND content LIKE ?").all(`%${content}%`)
+			.length === 1;
+	const started = (n: number) => until(() => runs.length >= n, `run ${n} started`);
+	const acp = (client: BoundClient) => {
+		const statuses: boolean[] = [];
+		const texts: string[] = [];
+		const session = new AcpSession({
+			sessionId: THREAD,
+			cwd: "/work",
+			hostname: "h",
+			shell: { toolName: "boundless_bash" } as AcpSessionDeps["shell"],
+			conn: {
+				sessionUpdate: async ({ update }) => {
+					if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text")
+						texts.push(update.content.text);
+				},
+				requestPermission: () => new Promise(() => {}),
+			},
+			client,
+			toolHandlers: new Map(),
+			clientToolNames: new Set(),
+			modelId: null,
+			logger: logger as unknown as AcpSessionDeps["logger"],
+		});
+		client.on("thread:status", (data) => {
+			session.handleThreadStatus(data.active);
+			statuses.push(data.active);
+		});
+		client.on("stream:chunk", (data) => void session.handleStreamChunk(data.chunk));
+		const send = (text: string) => {
+			const outcomes: string[] = [];
+			session.runPrompt(text).then(
+				(response) => outcomes.push(response.stopReason),
+				(error) => outcomes.push(`error: ${error instanceof Error ? error.message : error}`),
+			);
+			return outcomes;
+		};
+		const prompt = async (text: string) => {
+			const outcomes = send(text);
+			await until(() => stored(text), `${text} was handled`);
+			return outcomes;
+		};
+		/** Every frame the daemon has sent so far has been handled. */
+		const synced = async () => {
+			const seen = statuses.length;
+			client.subscribe(THREAD);
+			await until(() => statuses.length > seen, "the client caught up");
+			await new Promise((r) => setTimeout(r, 0));
+		};
+		return { session, send, prompt, synced, texts, statuses };
+	};
+	const answered = (outcomes: string[]) => until(() => outcomes.length > 0, "the prompt ended");
+
+	it("a scheduled run that finishes first does not end a queued prompt early", async () => {
+		const { prompt, synced, statuses } = acp(await connect());
+		// The prompt is stored but its turn has not started: its first claim fails.
+		db.run(
+			"CREATE TRIGGER no_claim BEFORE UPDATE ON durable_work WHEN NEW.claim_state = 'processing' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		const outcomes = await prompt("mine");
+		const scheduled = startThreadRun(db, bus, THREAD);
+		scheduled.thinking();
+		await until(() => statuses.includes(true), "the scheduled run shows");
+		scheduled.end();
+		await synced();
+		expect(outcomes).toEqual([]);
+
+		db.run("DROP TRIGGER no_claim");
+		await until(() => timers.size === 1, "the retry waits");
+		for (const retry of timers.values()) retry();
+		await started(1);
+		runs[0]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("a scheduled run that is still live does not hold a finished prompt", async () => {
+		const { prompt } = acp(await connect());
+		const scheduled = startThreadRun(db, bus, THREAD);
+		scheduled.thinking();
+		const outcomes = await prompt("mine");
+		await started(1);
+		runs[0]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+		scheduled.end();
+	});
+
+	it("rejects the prompt when its turn fails, by result or by throw", async () => {
+		const { prompt } = acp(await connect());
+		const first = await prompt("one");
+		await started(1);
+		runs[0]?.finish({ outcome: "model-failed", error: "no such model" });
+		await answered(first);
+		expect(first[0]).toContain("no such model");
+		const second = await prompt("two");
+		await started(2);
+		runs[1]?.fail(new Error("loop broke"));
+		await answered(second);
+		expect(second[0]).toContain("loop broke");
+	});
+
+	it("rejects a prompt on a background aux that another host runs", async () => {
+		db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = ?", [THREAD]);
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"messages",
+			{
+				id: "seed",
+				thread_id: THREAD,
+				role: "user",
+				content: "errand",
+				created_at: now,
+				modified_at: now,
+				host_origin: "other-site",
+				deleted: 0,
+				metadata: JSON.stringify({ background_parent: { thread_id: "p", call_id: "c" } }),
+			},
+			SITE,
+		);
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("This auxiliary agent runs on host other-site");
+		expect(runs).toHaveLength(0);
+	});
+
+	it("rejects a prompt on a background aux whose loop fails", async () => {
+		db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = ?", [THREAD]);
+		const now = new Date().toISOString();
+		const row = { created_at: now, modified_at: now, deleted: 0 };
+		insertRow(db, "agents", { id: "agent-1", name: "a", persona: "p", ...row }, SITE);
+		const seed = {
+			id: "seed",
+			thread_id: THREAD,
+			role: "user",
+			content: "errand",
+			host_origin: SITE,
+			metadata: JSON.stringify({ background_parent: { thread_id: "p", call_id: "c" } }),
+		};
+		insertRow(db, "messages", { ...seed, ...row }, SITE);
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("the aux model failed");
+	});
+
+	it("rejects the prompt with the refusal when a safety filter stops the reply", async () => {
+		const backend = {
+			async *chat() {
+				yield {
+					type: "done",
+					usage: { input_tokens: 9, output_tokens: 0, estimated: false },
+					finish_reason: "content-filter",
+				};
+			},
+			capabilities: () => ({ streaming: true, tool_use: true, max_context: 8000 }),
+		} as unknown as LLMBackend;
+		const context = { db, logger, eventBus: bus, hostName: "h", siteId: SITE };
+		const results: unknown[] = [];
+		loop = (config) => {
+			const real = new MainAgentLoop(
+				context as never,
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				new ModelRouter(new Map([["m", backend]]), "m"),
+				config,
+			);
+			return {
+				run: async () => {
+					const result = await real.run();
+					results.push(result);
+					return result;
+				},
+			};
+		};
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("Model safety filter stopped generation");
+		// Nothing else that reads the result may take it for a failure and retry.
+		expect(results).toEqual([expect.objectContaining({ outcome: "completed" })]);
+		expect(results[0]).not.toHaveProperty("error");
+	});
+
+	it("lets a running prompt finish in a drain, and does not fail a queued one", async () => {
+		const [first, second] = [await connect(), await connect()];
+		const running = await acp(first).prompt("one");
+		await started(1);
+		const queued = acp(second);
+		const waiting = await queued.prompt("two");
+		server.threadExecutor.beginDrain();
+		runs[0]?.finish();
+		await answered(running);
+		expect(running).toEqual(["end_turn"]);
+		second.disconnect();
+		second.connect();
+		second.subscribe(THREAD);
+		await until(() => second.connectionState === "connected", "connected");
+		await queued.synced();
+		expect(waiting).toEqual([]);
+		expect(runs).toHaveLength(1);
+	});
+
+	it("ends a yielded prompt when the next claim finds nothing", async () => {
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		db.run("UPDATE durable_work SET claim_state = 'consumed'");
+		runs[0]?.finish({ outcome: "yielded", yielded: true });
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+		expect(runs).toHaveLength(1);
+	});
+
+	it("answers cancelled when another client stops the turn", async () => {
+		const [web, editor] = [await connect(), await connect()];
+		const { prompt } = acp(editor);
+		const outcomes = await prompt("mine");
+		await started(1);
+		await web.cancelThread(THREAD);
+		runs[0]?.finish({ outcome: "aborted" });
+		await answered(outcomes);
+		expect(outcomes).toEqual(["cancelled"]);
+	});
+
+	it("ends the prompt when the turn is parked on a usage limit", async () => {
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		runs[0]?.finish({ outcome: "parked" });
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("keeps the prompt open across a yield, and ends it with the batch that took it", async () => {
+		const [web, editor] = [await connect(), await connect()];
+		const { prompt, synced } = acp(editor);
+		const outcomes = await prompt("mine");
+		await started(1);
+		web.sendMessage(THREAD, "another");
+		await until(() => stored("another"), "stored");
+		runs[0]?.finish({ outcome: "yielded", yielded: true });
+		await started(2);
+		await synced();
+		expect(outcomes).toEqual([]);
+		runs[1]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	const toolCall = () =>
+		enqueueClientToolCall(
+			db,
+			THREAD,
+			{ call_id: "c1", tool_name: "boundless_read", arguments: {} },
+			"conn",
+		);
+	/** The client's result: the call is closed and its wake queued. */
+	const answerCall = () => {
+		db.run(
+			"UPDATE durable_work SET claim_state = 'consumed' WHERE json_extract(payload, '$.event_type') = 'client_tool_call'",
+		);
+		enqueueToolResult(db, THREAD, "c1");
+		bus.emit("notify:enqueued", { thread_id: THREAD });
+	};
+
+	it("keeps the prompt open while its turn waits for a client tool", async () => {
+		const { prompt, synced } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		toolCall();
+		runs[0]?.finish();
+		await until(() => !server.threadExecutor.isActive(THREAD), "suspended");
+		await synced();
+		expect(outcomes).toEqual([]);
+		answerCall();
+		await started(2);
+		await synced();
+		expect(outcomes).toEqual([]);
+		runs[1]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("keeps the prompt open when the client answers before the run has ended", async () => {
+		const { prompt, synced } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		toolCall();
+		answerCall();
+		runs[0]?.finish();
+		await started(2);
+		await synced();
+		expect(outcomes).toEqual([]);
+		runs[1]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("ends a waiting prompt when the thread is cancelled, or its call is lost", async () => {
+		const [web, editor] = [await connect(), await connect()];
+		const { prompt } = acp(editor);
+		const first = await prompt("one");
+		await started(1);
+		toolCall();
+		runs[0]?.finish();
+		await until(() => !server.threadExecutor.isActive(THREAD), "suspended");
+		await web.cancelThread(THREAD);
+		await answered(first);
+		expect(first).toEqual(["cancelled"]);
+
+		const second = await prompt("two");
+		await started(2);
+		toolCall();
+		runs[1]?.finish();
+		await until(() => !server.threadExecutor.isActive(THREAD), "suspended again");
+		expireClientToolCalls(db, -60_000);
+		bus.emit("notify:enqueued", { thread_id: THREAD });
+		await answered(second);
+		expect(second).toEqual(["end_turn"]);
+	});
+
+	it("reports after a reconnect what happened while the connection was down", async () => {
+		const editor = await connect();
+		const { prompt, synced } = acp(editor);
+		const scheduled = startThreadRun(db, bus, THREAD);
+		scheduled.thinking();
+		const first = await prompt("one");
+		await started(1);
+		editor.disconnect();
+		runs[0]?.finish({ outcome: "model-failed", error: "went away" });
+		await until(() => !server.threadExecutor.isActive(THREAD), "the turn ended");
+		editor.connect();
+		editor.subscribe(THREAD);
+		await answered(first);
+		expect(first[0]).toContain("went away");
+
+		const second = await prompt("two");
+		await started(2);
+		editor.disconnect();
+		editor.connect();
+		editor.subscribe(THREAD);
+		await until(() => editor.connectionState === "connected", "connected");
+		scheduled.end();
+		await synced();
+		expect(second).toEqual([]);
+		runs[1]?.finish();
+		await answered(second);
+		expect(second).toEqual(["end_turn"]);
+	});
+
+	it("rejects a prompt whose message the daemon refused", async () => {
+		const { send } = acp(await connect());
+		const outcomes = send("x".repeat(3 * 1024 * 1024));
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("Maximum content length");
+	});
+
+	it("a scheduled run's status does not end the hiding of a cancelled turn's text", async () => {
+		const { session, prompt, texts, synced } = acp(await connect());
+		await prompt("one");
+		await started(1);
+		await session.cancel();
+		const second = await prompt("two");
+		const scheduled = startThreadRun(db, bus, THREAD);
+		scheduled.thinking();
+		bus.emit("stream:chunk", { thread_id: THREAD, chunk: { type: "text", content: "stale" } });
+		await synced();
+		expect(texts.join("")).not.toContain("stale");
+		runs[0]?.finish({ outcome: "aborted" });
+		await started(2);
+		bus.emit("stream:chunk", { thread_id: THREAD, chunk: { type: "text", content: "fresh" } });
+		runs[1]?.finish();
+		await answered(second);
+		expect(second).toEqual(["end_turn"]);
+		expect(texts.join("")).toContain("fresh");
+		scheduled.end();
+	});
+
+	it("keeps the idle rule with a daemon that does not advertise turn frames", async () => {
+		const client = await connect();
+		client.handleWsMessage(JSON.stringify({ type: "session:capabilities", capabilities: [] }));
+		const { prompt, synced } = acp(client);
+		const scheduled = startThreadRun(db, bus, THREAD);
+		scheduled.thinking();
+		const outcomes = await prompt("mine");
+		await started(1);
+		runs[0]?.finish();
+		await until(() => !server.threadExecutor.isActive(THREAD), "the turn ended");
+		await synced();
+		expect(outcomes).toEqual([]);
+		scheduled.end();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+});

@@ -160,6 +160,8 @@ export interface ToolContext {
 		notStarted?: boolean;
 		/** The errand's loop ended `aborted` because the parent loop was cancelled. */
 		aborted?: boolean;
+		/** Why a safety filter stopped the final reply. Not an error: the run is not repeated. */
+		refusal?: string;
 	}>;
 	/**
 	 * Yard: lazy accessor for the unified tool registry the current loop

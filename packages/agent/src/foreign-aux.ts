@@ -38,7 +38,7 @@ export function ownsBackgroundAux(
  * A notification is forwarded to the owner when that host is up. Otherwise it is
  * stored in the thread. A user message is already stored there. For both, an alert
  * says that nothing ran. A tool result is stored too, and the owner's loop is the
- * one waiting for it, so it needs no alert.
+ * one waiting for it, so it needs no alert. Returns the alert's text, if there is one.
  *
  * Throws when a read or write fails. Every step is safe to repeat, so the executor
  * releases the claims and tries again after a backoff (#963).
@@ -53,7 +53,7 @@ export function settleForeignAuxClaims(params: {
 	topologyRole?: TopologyRole;
 	logger: Logger;
 	eventBus: TypedEventEmitter;
-}): void {
+}): string | undefined {
 	const { db, siteId, hostName, threadId, ownerSiteId, topologyRole, logger, eventBus } = params;
 	const remaining = params.claimed.filter((entry) => {
 		if (entry.event_type !== "notification") return true;
@@ -66,7 +66,7 @@ export function settleForeignAuxClaims(params: {
 		ownerSiteId,
 		forwarded: params.claimed.length - remaining.length,
 	});
-	if (remaining.length === 0) return;
+	if (remaining.length === 0) return undefined;
 
 	const { input, acknowledgeable, held, retry } = injectTurnNotifications({
 		db,
@@ -78,12 +78,14 @@ export function settleForeignAuxClaims(params: {
 		eventBus,
 	});
 	const unanswered = input.filter((entry) => entry.event_type !== TOOL_RESULT).at(-1);
+	let alert: string | undefined;
 	if (unanswered) {
 		const owner = findHostRoutingRowById(db, ownerSiteId)?.host_name ?? ownerSiteId;
 		const id = deterministicUUID(
 			BOUND_NAMESPACE,
 			`foreign-aux:${unanswered.durable_work_id ?? unanswered.message_id}`,
 		);
+		alert = `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`;
 		if (!findMessageById(db, id)) {
 			const now = new Date().toISOString();
 			insertMessageRow(
@@ -92,7 +94,7 @@ export function settleForeignAuxClaims(params: {
 					id,
 					thread_id: threadId,
 					role: "alert",
-					content: `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`,
+					content: alert,
 					model_id: null,
 					tool_name: null,
 					created_at: now,
@@ -115,4 +117,5 @@ export function settleForeignAuxClaims(params: {
 	// No turn runs here, so there is none to hold a stored tool result for (#966).
 	acknowledgeBatch(db, [...acknowledgeable, ...held]);
 	if (retry) throw retry;
+	return alert;
 }

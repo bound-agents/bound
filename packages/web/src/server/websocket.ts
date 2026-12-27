@@ -21,6 +21,7 @@ import {
 	findThreadOwnerId,
 	findThreadParentIdById,
 	findThreadWorkspaceBinding,
+	findTurnState,
 	findUserDisplayNameById,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,
@@ -39,6 +40,7 @@ import {
 	listThreadsWithPendingClientToolCalls,
 	parseWorkspaceRef,
 	reapStaleWorkspaceSessions,
+	reportsTurns,
 	type SatelliteMeta,
 	softDelete,
 	updateClaimedBy,
@@ -52,6 +54,7 @@ import type {
 	EventMap,
 	Logger,
 	Message,
+	NumberedMessage,
 	SerializedSpan,
 	StatusForwardPayload,
 	TypedEventEmitter,
@@ -76,6 +79,7 @@ import {
 	resolveClientToolTarget,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+	SESSION_CAPABILITY_TURN_FRAMES,
 	SESSION_WELCOME_FRAME,
 	SYSTEM_TASK_OWNER,
 } from "@bound/shared";
@@ -335,6 +339,11 @@ const messageSendSchema = z.object({
 	client_id: z.string().min(1).max(100).optional(),
 	client_seq: z.number().int().positive().optional(),
 });
+
+/** What names a client's message, also in a frame that is otherwise invalid (#986). */
+const numberedSendSchema = messageSendSchema
+	.pick({ type: true, thread_id: true, client_id: true, client_seq: true })
+	.required();
 
 const threadSubscribeSchema = z.object({
 	type: z.literal("thread:subscribe"),
@@ -617,6 +626,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	 * kept from before a turn ended while it was disconnected.
 	 */
 	const liveThreadStatus = new Map<string, Record<string, unknown>>();
+	/** Numbered messages being stored: received, but not queued yet (#986). */
+	const storingMessages = new Set<string>();
 
 	function broadcastToThread(threadId: string, payload: unknown): void {
 		const message = JSON.stringify(payload);
@@ -936,6 +947,49 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	const handleMessagesCancelled = (data: EventMap["messages:cancelled"]): void => {
 		broadcastToThread(data.thread_id, { type: "messages:cancelled", ...data });
 	};
+	const handleTurnStarted = (data: EventMap["turn:started"]): void => {
+		broadcastToThread(data.thread_id, { type: "turn:started", ...data });
+	};
+	const handleTurnEnded = (data: EventMap["turn:ended"]): void => {
+		broadcastToThread(data.thread_id, { type: "turn:ended", ...data });
+	};
+
+	/** Fields that let the sender match an error to its message (#986). */
+	function refusedMessage(frame: unknown): Record<string, unknown> {
+		const sent = numberedSendSchema.safeParse(frame);
+		if (!sent.success) return {};
+		const { thread_id, client_id, client_seq } = sent.data;
+		return { thread_id, messages: [{ client_id, client_seq }] };
+	}
+
+	/** Tell a client that (re)subscribed what became of the message it waits for (#993, #986). */
+	function replayAwaited(
+		conn: ClientConnection,
+		db: Database,
+		threadId: string,
+		awaiting: NumberedMessage,
+	): void {
+		const reply = (type: string, fields: object = {}) =>
+			sendFrame(conn, { type, thread_id: threadId, messages: [awaiting], ...fields });
+		if (isMessageCancelled(db, threadId, awaiting)) {
+			reply("messages:cancelled");
+			return;
+		}
+		if (!reportsTurns(db)) return;
+		const state = findTurnState(db, threadId, awaiting);
+		if (state === "running") reply("turn:started");
+		else if (typeof state === "object") reply("turn:ended", state);
+		else if (
+			state === "unknown" &&
+			!storingMessages.has(JSON.stringify([awaiting.client_id, awaiting.client_seq]))
+		) {
+			reply("turn:ended", {
+				outcome: "failed",
+				error:
+					"The daemon has no record of this message. It may have been lost with the connection.",
+			});
+		}
+	}
 
 	const handleRateLimitParkCleared = (data: EventMap["llm:rate_limit_park_cleared"]): void => {
 		broadcastToThread(data.thread_id, { type: "llm:rate_limit_park_cleared", data });
@@ -1063,13 +1117,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			if (conn.ws.readyState === 1) {
 				conn.ws.send(JSON.stringify({ type: "background:count", thread_id: msg.thread_id, count }));
 			}
-			if (msg.awaiting && isMessageCancelled(db, msg.thread_id, msg.awaiting)) {
-				sendFrame(conn, {
-					type: "messages:cancelled",
-					thread_id: msg.thread_id,
-					messages: [msg.awaiting],
-				});
-			}
+			if (msg.awaiting) replayAwaited(conn, db, msg.thread_id, msg.awaiting);
 		}
 	}
 
@@ -1559,14 +1607,27 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		conn: ClientConnection,
 		msg: z.infer<typeof messageSendSchema>,
 	): Promise<void> {
+		const storing = JSON.stringify([msg.client_id, msg.client_seq]);
+		storingMessages.add(storing);
+		try {
+			await storeMessage(conn, msg);
+		} finally {
+			storingMessages.delete(storing);
+		}
+	}
+
+	async function storeMessage(
+		conn: ClientConnection,
+		msg: z.infer<typeof messageSendSchema>,
+	): Promise<void> {
+		const refuse = (error: { code: string; message: string }): void => {
+			conn.ws.send(JSON.stringify({ type: "error", ...error, ...refusedMessage(msg) }));
+		};
 		if (!db || !siteId || !defaultUserId) {
-			conn.ws.send(
-				JSON.stringify({
-					type: "error",
-					code: "handler_not_configured",
-					message: "Message handler not configured with required dependencies",
-				}),
-			);
+			refuse({
+				code: "handler_not_configured",
+				message: "Message handler not configured with required dependencies",
+			});
 			return;
 		}
 
@@ -1579,49 +1640,31 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				(id): id is string => typeof id === "string",
 			);
 			if (fileIds.length > MAX_FILE_IDS) {
-				conn.ws.send(
-					JSON.stringify({
-						type: "error",
-						code: "too_many_attachments",
-						message: `Maximum ${MAX_FILE_IDS} attachments per message (got ${fileIds.length})`,
-					}),
-				);
+				refuse({
+					code: "too_many_attachments",
+					message: `Maximum ${MAX_FILE_IDS} attachments per message (got ${fileIds.length})`,
+				});
 				return;
 			}
 			const attachmentBlocks = resolveFileAttachmentBlocks(db, fileIds);
 
 			if (typeof msg.content !== "string") {
 				if (msg.content.length === 0 && attachmentBlocks.length === 0) {
-					conn.ws.send(
-						JSON.stringify({
-							type: "error",
-							code: "invalid_content",
-							message: "Content must not be empty",
-						}),
-					);
+					refuse({ code: "invalid_content", message: "Content must not be empty" });
 					return;
 				}
 			} else {
 				if (!msg.content.trim() && attachmentBlocks.length === 0) {
-					conn.ws.send(
-						JSON.stringify({
-							type: "error",
-							code: "invalid_content",
-							message: "Content must not be empty",
-						}),
-					);
+					refuse({ code: "invalid_content", message: "Content must not be empty" });
 					return;
 				}
 
 				// Validate content length
 				if (msg.content.length > MAX_CONTENT_LENGTH) {
-					conn.ws.send(
-						JSON.stringify({
-							type: "error",
-							code: "content_too_large",
-							message: `Maximum content length is ${MAX_CONTENT_LENGTH / 1024}KB`,
-						}),
-					);
+					refuse({
+						code: "content_too_large",
+						message: `Maximum content length is ${MAX_CONTENT_LENGTH / 1024}KB`,
+					});
 					return;
 				}
 			}
@@ -1629,13 +1672,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// Verify thread exists
 			const thread = findLiveThreadById(db, msg.thread_id);
 			if (!thread) {
-				conn.ws.send(
-					JSON.stringify({
-						type: "error",
-						code: "thread_not_found",
-						message: "Thread not found",
-					}),
-				);
+				refuse({ code: "thread_not_found", message: "Thread not found" });
 				return;
 			}
 
@@ -1678,24 +1715,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 							normalizeMediaType(block.source.media_type) || "application/octet-stream";
 						const isVideo = isVideoMediaType(mimeType);
 						if (isVideo && !isSupportedVideoMediaType(mimeType)) {
-							conn.ws.send(
-								JSON.stringify({
-									type: "error",
-									code: "unsupported_media_type",
-									message: `Unsupported video type ${mimeType} (supported: MP4, WebM, QuickTime, Ogg)`,
-								}),
-							);
+							refuse({
+								code: "unsupported_media_type",
+								message: `Unsupported video type ${mimeType} (supported: MP4, WebM, QuickTime, Ogg)`,
+							});
 							return;
 						}
 						const maxBytes = isVideo ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_ATTACHMENT_BYTES;
 						if (bytes.byteLength > maxBytes) {
-							conn.ws.send(
-								JSON.stringify({
-									type: "error",
-									code: "content_too_large",
-									message: `Maximum ${isVideo ? "video " : ""}attachment size is ${maxBytes / (1024 * 1024)}MB`,
-								}),
-							);
+							refuse({
+								code: "content_too_large",
+								message: `Maximum ${isVideo ? "video " : ""}attachment size is ${maxBytes / (1024 * 1024)}MB`,
+							});
 							return;
 						}
 						const subtype = mimeType.split("/")[1]?.replace(/[^a-zA-Z0-9]/g, "") || "bin";
@@ -1812,13 +1843,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			});
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : "Unknown error";
-			conn.ws.send(
-				JSON.stringify({
-					type: "error",
-					code: "message_send_failed",
-					message: errorMsg,
-				}),
-			);
+			refuse({ code: "message_send_failed", message: errorMsg });
 		}
 	}
 
@@ -2822,6 +2847,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
 	eventBus.on("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
 	eventBus.on("messages:cancelled", handleMessagesCancelled);
+	eventBus.on("turn:started", handleTurnStarted);
+	eventBus.on("turn:ended", handleTurnEnded);
 
 	// Terminal tabs (#613): every connection hears session-list changes so a
 	// second browser tab sees a shell opened or closed elsewhere.
@@ -3041,7 +3068,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			ws.send(
 				JSON.stringify({
 					type: SESSION_CAPABILITIES_FRAME,
-					capabilities: [SESSION_CAPABILITY_FROZEN_SESSION_PROMPT, SESSION_CAPABILITY_TOOL_OUTPUT],
+					capabilities: [
+						SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+						SESSION_CAPABILITY_TOOL_OUTPUT,
+						...(db && reportsTurns(db) ? [SESSION_CAPABILITY_TURN_FRAMES] : []),
+					],
 				}),
 			);
 			// Daemon build identity (#344): a client that reconnects to a different
@@ -3068,7 +3099,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			conn.lastSeenAt = Date.now();
 
 			try {
-				const parsed = wsClientMessageSchema.safeParse(JSON.parse(rawMessage));
+				const frame: unknown = JSON.parse(rawMessage);
+				const parsed = wsClientMessageSchema.safeParse(frame);
 				if (!parsed.success) {
 					// Invalid message schema, send error response
 					ws.send(
@@ -3076,6 +3108,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 							type: "error",
 							code: "invalid_message",
 							message: parsed.error.message,
+							...refusedMessage(frame),
 						}),
 					);
 					return;
@@ -3177,6 +3210,8 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);
 			eventBus.off("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
 			eventBus.off("messages:cancelled", handleMessagesCancelled);
+			eventBus.off("turn:started", handleTurnStarted);
+			eventBus.off("turn:ended", handleTurnEnded);
 			stopTerminalListBroadcast();
 			for (const conn of clients.values()) {
 				for (const detach of conn.terminalAttachments.values()) detach();

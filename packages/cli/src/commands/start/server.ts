@@ -39,6 +39,7 @@ import {
 	countBackgroundToolCallsByThread,
 	DEFAULT_MODEL_HINT,
 	type DispatchEntry,
+	type ExecutorRunResult,
 	type ExecutorTimers,
 	enqueueMessage,
 	enqueueNotification,
@@ -528,6 +529,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	};
 	const threadExecutor = new ThreadExecutor(appContext.db, appContext.logger, {
 		timers: deps.executorTimers,
+		eventBus: appContext.eventBus,
 		// A drain or stop can drop the claim a yielded turn was waiting for.
 		onQuiet: endTurnRun,
 	});
@@ -1012,7 +1014,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							result.error ? `Auxiliary agent errand failed: ${result.error}` : result.summary,
 							!!result.error,
 						);
-						return { claimedIds };
+						return { claimedIds, error: result.error, refusal: result.refusal };
 					} catch (error) {
 						if (!abortSignal.aborted) {
 							settleRun(
@@ -1070,20 +1072,20 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			threadExecutor.execute(threadId, async () => {
 				const entries = claimPending(appContext.db, threadId, appContext.siteId);
 				const claimed = dropWarmPokes(appContext.db, entries);
-				if (claimed.length > 0) {
-					settleForeignAuxClaims({
-						db: appContext.db,
-						siteId: appContext.siteId,
-						hostName: appContext.hostName,
-						threadId,
-						ownerSiteId,
-						claimed,
-						topologyRole: resolveTopologyRole(appContext.optionalConfig),
-						logger: appContext.logger,
-						eventBus: appContext.eventBus,
-					});
-				}
-				return {};
+				if (claimed.length === 0) return {};
+				// Nothing ran, so a prompt that is waiting fails with the alert's text (#986).
+				const error = settleForeignAuxClaims({
+					db: appContext.db,
+					siteId: appContext.siteId,
+					hostName: appContext.hostName,
+					threadId,
+					ownerSiteId,
+					claimed,
+					topologyRole: resolveTopologyRole(appContext.optionalConfig),
+					logger: appContext.logger,
+					eventBus: appContext.eventBus,
+				});
+				return { error };
 			});
 
 		// The ThreadExecutor owns the thread-exclusive lock, the drain loop and the
@@ -1250,6 +1252,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						}
 						handleMessageTracker.touchTurn(thread_id);
 
+						let loopEnd: Pick<ExecutorRunResult, "outcome" | "error" | "abortReason" | "refusal">;
 						{
 							// R-UD1: the loop always runs on the trigger host, assembling
 							// from its own authoritative state and relaying only inference
@@ -1358,6 +1361,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							}
 
 							const { agentResult: result } = agentLoopResult;
+							loopEnd = result;
 
 							if (result.yielded) {
 								appContext.logger.info(
@@ -1400,7 +1404,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Acknowledge the batch we just processed
 						if (abortSignal.aborted) return {};
 						settleTurn();
-						return { claimedIds };
+						const { outcome, error, abortReason, refusal } = loopEnd;
+						return { claimedIds, outcome, error, abortReason, refusal };
 					} catch (error) {
 						appContext.logger.error(`[agent] Error: ${formatError(error)}`);
 						// A thrown turn is over: clear the busy status so live clients and
@@ -1418,7 +1423,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							"error",
 							error instanceof Error ? error.message : String(error),
 						);
-						return {};
+						return { error: error instanceof Error ? error.message : String(error) };
 					}
 				},
 				// onComplete: generate thread title, notify platforms

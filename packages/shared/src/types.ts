@@ -1811,3 +1811,6 @@ export interface SessionWelcome {
  * `systemPromptAddition` (git-context and context-files inline).
  */
 export const SESSION_CAPABILITY_FROZEN_SESSION_PROMPT = "frozen-session-prompt";
+
+/** The daemon sends `turn:started` and `turn:ended` for numbered client messages (#986). */
+export const SESSION_CAPABILITY_TURN_FRAMES = "turn-frames";

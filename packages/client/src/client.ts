@@ -14,6 +14,7 @@ import type {
 	ElicitationResponse,
 	McpSkillResponse,
 	Message,
+	NumberedMessage,
 	PendingMcpElicitation,
 	RolloutView,
 	SessionWelcome,
@@ -21,11 +22,13 @@ import type {
 	SkillResponse,
 	Task,
 	Thread,
+	TurnEnd,
 } from "@bound/shared";
 import {
 	ROLLOUT_CONTROL_HEADER,
 	SESSION_CAPABILITIES_FRAME,
 	SESSION_CAPABILITY_FROZEN_SESSION_PROMPT,
+	SESSION_CAPABILITY_TURN_FRAMES,
 	SESSION_WELCOME_FRAME,
 } from "@bound/shared";
 import {
@@ -104,6 +107,8 @@ import type {
 	WebhookUnauthenticatedSwitch,
 	WebhookUrlsResponse,
 } from "./types.js";
+
+type MessageCallbacks = Pick<SendMessageOptions, "onCancelled" | "onTurnStarted" | "onTurnEnded">;
 
 function stripTrailingSlashes(s: string): string {
 	let end = s.length;
@@ -331,8 +336,8 @@ export class BoundClient {
 	 */
 	private readonly clientId = crypto.getRandomValues(new Uint32Array(4)).join("-");
 	private lastSeq = 0;
-	/** Per thread, the last message sent with `onCancelled`. */
-	private readonly awaiting = new Map<string, { seq: number; onCancelled: () => void }>();
+	/** Per thread, the last message sent with a callback about its fate. */
+	private readonly awaiting = new Map<string, { seq: number } & MessageCallbacks>();
 	/**
 	 * Long-lived tracing session for the current WS connection. Lazy-initialized
 	 * on the first `tool:call` that carries a trace_context, ended on disconnect /
@@ -657,6 +662,11 @@ export class BoundClient {
 		}
 	}
 
+	/** Whether this daemon says which turn took a message and how it ended (#986). */
+	get reportsTurns(): boolean {
+		return this.daemonCapabilities.has(SESSION_CAPABILITY_TURN_FRAMES);
+	}
+
 	/**
 	 * Current connection state of the underlying WebSocket. Mirrors the
 	 * `connection:state` event but lets callers read a snapshot synchronously
@@ -864,8 +874,25 @@ export class BoundClient {
 			}
 
 			if (msg.type === "messages:cancelled") {
-				this.handleMessagesCancelled(msg);
+				this.takeAwaited(msg)?.onCancelled?.();
 				return;
+			}
+			if (msg.type === "turn:started") {
+				if (!this.reportsTurns) return;
+				this.findAwaited(msg)?.onTurnStarted?.();
+				return;
+			}
+			if (msg.type === "turn:ended") {
+				if (!this.reportsTurns) return;
+				this.takeAwaited(msg)?.onTurnEnded?.({
+					outcome: msg.outcome as TurnEnd["outcome"],
+					...(typeof msg.error === "string" && { error: msg.error }),
+				});
+				return;
+			}
+			// The daemon refused a message (#986). Other listeners still see the error.
+			if (msg.type === "error" && Array.isArray(msg.messages)) {
+				this.takeAwaited(msg)?.onTurnEnded?.({ outcome: "failed", error: String(msg.message) });
 			}
 
 			// Handle tool:cancel
@@ -926,17 +953,21 @@ export class BoundClient {
 		}
 	}
 
-	private handleMessagesCancelled(msg: Record<string, unknown>): void {
-		const threadId = String(msg.thread_id);
-		const waiting = this.awaiting.get(threadId);
-		const messages = msg.messages as Array<{ client_id: string; client_seq: number }>;
-		if (
-			waiting &&
+	/** The awaited message, if the frame names it. */
+	private findAwaited(msg: Record<string, unknown>): MessageCallbacks | undefined {
+		const waiting = this.awaiting.get(String(msg.thread_id));
+		const messages = msg.messages as NumberedMessage[];
+		return waiting &&
 			messages.some((m) => m.client_id === this.clientId && m.client_seq === waiting.seq)
-		) {
-			this.awaiting.delete(threadId);
-			waiting.onCancelled();
-		}
+			? waiting
+			: undefined;
+	}
+
+	/** The same, and stop waiting: its fate is settled. */
+	private takeAwaited(msg: Record<string, unknown>): MessageCallbacks | undefined {
+		const waiting = this.findAwaited(msg);
+		if (waiting) this.awaiting.delete(String(msg.thread_id));
+		return waiting;
 	}
 
 	private subscribeTo(threadId: string, observe: boolean): void {
@@ -1176,8 +1207,14 @@ export class BoundClient {
 			});
 			if (accepted) {
 				this.lastSeq++;
-				if (options?.onCancelled) {
-					this.awaiting.set(threadId, { seq: this.lastSeq, onCancelled: options.onCancelled });
+				if (options?.onCancelled || options?.onTurnEnded) {
+					const { onCancelled, onTurnStarted, onTurnEnded } = options;
+					this.awaiting.set(threadId, {
+						seq: this.lastSeq,
+						onCancelled,
+						onTurnStarted,
+						onTurnEnded,
+					});
 				} else {
 					this.awaiting.delete(threadId);
 				}
