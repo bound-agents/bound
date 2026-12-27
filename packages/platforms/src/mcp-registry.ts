@@ -40,7 +40,7 @@ import {
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
 import { connectorHandleId } from "./connector-handle-id.js";
-import { compareCursors } from "./cursor-order.js";
+import { compareCursors, isNumericCursor } from "./cursor-order.js";
 import {
 	ACTIVITY_NOTIFICATION,
 	activeNotificationParamsSchema,
@@ -464,6 +464,14 @@ interface ActiveSubscription {
 	retries?: number;
 	/** Consecutive flushes the database was unavailable for; sets the flush delay. */
 	failedFlushes?: number;
+	/**
+	 * Waiting events and the positions between them, in arrival order (#1011). It
+	 * outlives a pass, so that giving up on one event moves the cursor up to the next
+	 * waiting one. `advanceTrail` bounds it. Empty while nothing waits.
+	 */
+	trail?: TrailEntry[];
+	/** A poll had too many waiting events for the trail, so nothing is added until none waits. */
+	trailFull?: boolean;
 	/** Cursor of the newest buffered push event, stored once the buffer is empty. */
 	newestCursor?: string | null;
 	/** The buffer filled up, so the stream is closed until there is room again. */
@@ -479,6 +487,14 @@ interface ActiveSubscription {
 	reconnectAttempts: number;
 	/** Set once a `NotFound`/`Unsupported` termination has triggered rediscovery. */
 	rediscovered: boolean;
+}
+
+/** A waiting event (`waitingId` set), or a position whose events are all settled. */
+interface TrailEntry {
+	waitingId: string | null;
+	cursor: string | null;
+	/** Last event of the poll page the position came from, for `checkPollOrder`. */
+	pageEnd?: string;
 }
 
 /** A push subscription whose `events/stream` request awaits `notifications/events/active`. */
@@ -1444,6 +1460,7 @@ export class PlatformMcpRegistry {
 
 		// 1. Deduplicate: skip events whose eventId is in deduplicationSet (AC1.3)
 		const seen = subscription.deduplicationSet;
+		if (batchCursor !== undefined) this.checkPollOrder(subscription, events);
 		const ids = new Set<string>();
 		const newEvents = filteredEvents.filter((e) => {
 			if (seen.has(e.eventId) || ids.has(e.eventId)) return false;
@@ -1453,9 +1470,11 @@ export class PlatformMcpRegistry {
 		if (newEvents.length === 0) {
 			subscription.eventFailures?.clear();
 			this.armRetry(subscription, false);
-			if (!options.holdCursor) this.pruneSeen(seen);
-			// A batch of replayed duplicates still advances the position.
+			if (!options.holdCursor) this.clearTrail(subscription);
+			// A batch of replayed duplicates still advances the position. The ids are kept if
+			// that fails, because the same page comes again.
 			if (batchCursor !== undefined) this.storeCursor(subscription, batchCursor);
+			if (!options.holdCursor) this.pruneSeen(seen);
 			mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "deduplicated" });
 			return { unstored: [] };
 		}
@@ -1564,29 +1583,29 @@ export class PlatformMcpRegistry {
 		// A server may stop returning a waiting event, so nothing is kept for it.
 		if (unstored.length === 0) waiting.clear();
 		this.armRetry(subscription, faults.length > 0);
-		const firstUnstored = unstored[0] ? newEvents.indexOf(unstored[0]) : newEvents.length;
-		// Cursors need not follow arrival order, so the position must also sort below every
-		// waiting event. With opaque cursors that may hold it back further than needed.
-		const settledCursor = newEvents
-			.slice(0, firstUnstored)
-			.filter(
-				({ cursor }) =>
-					cursor != null &&
-					unstored.every((e) => e.cursor == null || compareCursors(cursor, e.cursor) < 0),
-			)
-			.at(-1)?.cursor;
-		// Ids of stored events are kept while an earlier event waits: a replay from the
-		// held cursor would otherwise deliver them again.
-		if (unstored.length === 0 && !options.holdCursor) this.pruneSeen(seen);
+		const settledCursor = this.advanceTrail(
+			subscription,
+			newEvents,
+			batchCursor,
+			events.at(-1)?.eventId,
+		);
 
-		// 4. Advance the handle's cursor (AC5.5), never past an unstored event. Poll
-		// persists the response-level cursor and push the newest event's. Failing here
+		// 4. Advance the handle's cursor (AC5.5), never past an unstored event. Failing here
 		// must not cost the stored events their wake below.
 		let cursorFailed = false;
 		try {
-			if (batchCursor === undefined) {
-				if (!options.holdCursor) this.storeCursor(subscription, settledCursor);
-			} else if (unstored.length === 0) this.storeCursor(subscription, batchCursor);
+			if (!options.holdCursor) {
+				this.storeCursor(subscription, settledCursor);
+				if (unstored.length === 0) {
+					this.clearTrail(subscription);
+					// Ids are kept while an earlier event waits, or while the cursor does not cover
+					// this poll page: a replay from the held cursor would otherwise deliver them
+					// again. If all of the page is settled by then, that replay moves the cursor.
+					const covered =
+						batchCursor === undefined || settledCursor === normalizeCursor(batchCursor);
+					if (covered) this.pruneSeen(seen);
+				}
+			}
 		} catch (err) {
 			error ??= err;
 			cursorFailed = true;
@@ -1636,6 +1655,116 @@ export class PlatformMcpRegistry {
 		});
 		mcpDeliveryDuration.record(performance.now() - startedAt, { platform, operation: "delivery" });
 		return { unstored, error, unavailable, counted: faults.length > 0, cursorFailed };
+	}
+
+	/**
+	 * Records a pass in the trail and returns the newest position that passes no waiting
+	 * event: it arrived before the first of them and sorts below all of them, because
+	 * cursors need not follow arrival order. Push positions are the events' own cursors. A
+	 * poll has one, `batchCursor`, which covers every event up to the end of its page.
+	 * An event waits until it is stored or given up on, also when a poll page omits it.
+	 *
+	 * Between two waiting events only two positions are kept: the newest, and the newest
+	 * that sorts below every waiting event. A dropped one can only hold the cursor back.
+	 * A position kept from an earlier pass does not replace a higher one, if both are
+	 * numeric. The order of opaque cursors is not known.
+	 *
+	 * A poll server may stop listing waiting events, so their number is bounded here. Past
+	 * the limit nothing is added, and later events hold the cursor until nothing waits. The
+	 * next page then moves it, so the ids of this one must be kept until that is done.
+	 */
+	private advanceTrail(
+		sub: ActiveSubscription,
+		events: McpEvent[],
+		batchCursor: string | null | undefined,
+		pageEnd: string | undefined,
+	): string | null {
+		const poll = batchCursor !== undefined;
+		const trail = sub.trail ?? [];
+		const known = new Set(trail.map((entry) => entry.waitingId));
+		let waitingCount = trail.filter((entry) => entry.waitingId !== null).length;
+		for (const { eventId, cursor } of events) {
+			if (known.has(eventId)) continue;
+			const settled = sub.deduplicationSet.has(eventId);
+			if (poll && !settled && waitingCount >= EVENT_BUFFER_LIMIT) sub.trailFull = true;
+			if (sub.trailFull) break;
+			trail.push({ waitingId: eventId, cursor: poll ? null : normalizeCursor(cursor) });
+			if (!settled) waitingCount++;
+		}
+		if (poll && !sub.trailFull) {
+			trail.push({ waitingId: null, cursor: normalizeCursor(batchCursor), pageEnd });
+		}
+
+		let lowest: string | null = null;
+		const settledNow = new Set<TrailEntry>();
+		for (const entry of trail) {
+			if (entry.waitingId === null) continue;
+			if (sub.deduplicationSet.has(entry.waitingId)) {
+				entry.waitingId = null;
+				settledNow.add(entry);
+			} else if (entry.cursor !== null) {
+				if (lowest === null || compareCursors(entry.cursor, lowest) < 0) lowest = entry.cursor;
+			}
+		}
+		/** True when `entry` was kept from an earlier pass and would move `from` back. */
+		const movesBack = (entry: TrailEntry, from: TrailEntry | null): boolean =>
+			!poll &&
+			!settledNow.has(entry) &&
+			isNumericCursor(entry.cursor) &&
+			isNumericCursor(from?.cursor) &&
+			compareCursors(entry.cursor, from.cursor) < 0;
+
+		const kept: TrailEntry[] = [];
+		let settled: string | null = null;
+		let newest: TrailEntry | null = null;
+		let below: TrailEntry | null = null;
+		let passedWaiting = false;
+		const closeGap = (): void => {
+			if (below) kept.push(below);
+			if (newest && newest !== below) kept.push(newest);
+			if (!passedWaiting) settled = below?.cursor ?? null;
+			newest = null;
+			below = null;
+		};
+		for (const entry of trail) {
+			if (entry.waitingId !== null) {
+				closeGap();
+				passedWaiting = true;
+				kept.push(entry);
+			} else if (entry.cursor !== null) {
+				newest = entry;
+				if (lowest !== null && compareCursors(entry.cursor, lowest) >= 0) continue;
+				if (!movesBack(entry, below)) below = entry;
+			}
+		}
+		closeGap();
+		sub.trail = kept;
+		return settled;
+	}
+
+	/**
+	 * A kept poll position covers an event that a later poll brings only if the server lists
+	 * new events after all it has already sent. It is dropped, and the cursor stays, when the
+	 * page no longer lists the last event of the position's own page, or lists an event before
+	 * it that is not settled and did not already wait when the position was kept (#1011).
+	 */
+	private checkPollOrder(sub: ActiveSubscription, events: McpEvent[]): void {
+		const ids = events.map(({ eventId }) => eventId);
+		const earlier = new Set<string>();
+		sub.trail = sub.trail?.filter(({ waitingId, pageEnd }) => {
+			if (waitingId !== null) {
+				earlier.add(waitingId);
+				return true;
+			}
+			const end = pageEnd === undefined ? -1 : ids.lastIndexOf(pageEnd);
+			if (end === -1) return false;
+			return ids.slice(0, end).every((id) => earlier.has(id) || sub.deduplicationSet.has(id));
+		});
+	}
+
+	private clearTrail(sub: ActiveSubscription): void {
+		sub.trail = [];
+		sub.trailFull = false;
 	}
 
 	private pruneSeen(seen: Set<string>): void {
@@ -1863,6 +1992,8 @@ export class PlatformMcpRegistry {
 		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
 		updateConnectorHandleCursor(this.deps.db, this.deps.siteId, sub.handleId, next);
 		sub.persistedCursor = next;
+		// Positions kept from before would move the cursor back.
+		this.clearTrail(sub);
 	}
 
 	/** Resolves a stream message to its subscription by `_meta` id and feeds the watchdog. */

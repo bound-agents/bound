@@ -19,3 +19,8 @@ function numericCursor(value: string): bigint | undefined {
 		return undefined;
 	}
 }
+
+/** True when the order of the cursor against another numeric one is known. */
+export function isNumericCursor(value: string | null | undefined): value is string {
+	return value != null && numericCursor(value) !== undefined;
+}

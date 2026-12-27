@@ -56,6 +56,12 @@ for (const relayed of [false, true]) {
 		/** Fake seconds from the subscription to each poll. */
 		let pollTimes: number[];
 		let startedAt: number;
+		/** Cursor of an empty poll page; unset repeats the requested one. */
+		let emptyCursor: string | undefined;
+		/** Ids the polled server lists whatever cursor it is asked for. */
+		let listed: number[] | undefined;
+		/** Answers a poll instead of the lists above. */
+		let answer: (() => { ids: number[]; cursor: string; hasMore: boolean }) | undefined;
 
 		beforeEach(() => {
 			jest.useFakeTimers();
@@ -72,6 +78,9 @@ for (const relayed of [false, true]) {
 			nextPollMs = undefined;
 			pollTimes = [];
 			startedAt = Date.now();
+			emptyCursor = undefined;
+			listed = undefined;
+			answer = undefined;
 			registry = new PlatformMcpRegistry({
 				db,
 				siteId,
@@ -153,13 +162,17 @@ for (const relayed of [false, true]) {
 					requestedCursors.push(request.params.cursor);
 					if (request.method === "events/poll") {
 						pollTimes.push(Math.round((Date.now() - startedAt) / 1_000));
+						if (answer) {
+							const { ids, ...page } = answer();
+							return { events: ids.map((id) => event(id, false)), ...page };
+						}
 						// Replays everything after the requested cursor, as a server must.
 						const after = Number(request.params.cursor ?? 0);
-						const newer = polls.filter((id) => id > after);
+						const newer = listed ?? polls.filter((id) => id > after);
 						const ids = newer.slice(0, pageSize);
 						return {
 							events: ids.map((id) => event(id, false)),
-							cursor: String(ids.at(-1) ?? after),
+							cursor: String(ids.at(-1) ?? emptyCursor ?? after),
 							hasMore: newer.length > ids.length,
 							...(nextPollMs === undefined ? {} : { nextPollMs }),
 						};
@@ -908,6 +921,478 @@ for (const relayed of [false, true]) {
 			expect(cursor()).toBe("500");
 			expect(streams).toBe(1);
 		});
+
+		/** No waiting event may be at or below the stored cursor, or a restart would lose it. */
+		function expectNonePassed(sub: { buffer: McpEvent[] }) {
+			const at = Number(cursor() ?? 0);
+			expect(sub.buffer.filter((e) => Number(e.cursor) <= at)).toEqual([]);
+		}
+
+		it("push: repeated refusals beside steady traffic hold the cursor for minutes at most (#1011)", async () => {
+			const sub = await subscribe("push");
+			// One event a second, and every hundredth can never be stored.
+			refuse("%00");
+			let lag = 0;
+			for (let id = 1; id <= 2_000; id++) {
+				push(id);
+				await advance(1_000);
+				expectNonePassed(sub);
+				lag = Math.max(lag, id - Number(cursor()));
+			}
+			// Ten attempts at most 30 s apart, and two flushes.
+			expect(lag).toBeLessThanOrEqual(305);
+			expect(sub.buffer.length).toBeGreaterThan(0);
+
+			// A restart asks for minutes of events, and what was waiting is among them.
+			const waiting = sub.buffer.map((e) => Number(e.cursor));
+			await registry.setExternalEventLeadership("server", false);
+			await registry.setExternalEventLeadership("server", true);
+			const from = Number(requestedCursors.at(-1));
+			expect(from).toBeGreaterThanOrEqual(1_695);
+			expect(from).toBeLessThan(Math.min(...waiting));
+			push(...Array.from({ length: 2_000 - from }, (_, i) => from + 1 + i));
+			await advance(900_000);
+			const good = Array.from({ length: 2_000 }, (_, i) => i + 1).filter((id) => id % 100 !== 0);
+			expect(stored()).toEqual(good.map((id) => `event-${id}`));
+			expect(cursor()).toBe("2000");
+		});
+
+		it("push: giving up on an event moves the cursor up to the next waiting one (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse("_0");
+			push(10, 11, 12);
+			await advance(100_000);
+			push(13);
+			await advance(4_000);
+			push(20, 21);
+			await advance(4_000);
+			expect(cursor()).toBe("0");
+			await advance(100_000);
+			expect(errors.join()).toContain("giving up on event e10 ");
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e20"]);
+			expect(cursor()).toBe("13");
+			accept();
+			await advance(30_000);
+			expect(stored().at(-1)).toBe("event-20");
+			expect(cursor()).toBe("21");
+		});
+
+		it("push: a refusal right after a burst does not hold the cursor before the burst (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse(501);
+			push(...Array.from({ length: 501 }, (_, i) => i + 1));
+			expect(cursor()).toBe("0");
+			await advance(2_000);
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e501"]);
+			expect(cursor()).toBe("500");
+		});
+
+		it("push: a waiting event with a lower cursor holds back what was stored before it (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse("_0");
+			push(10, 30, 31);
+			await advance(100_000);
+			push(20);
+			await advance(110_000);
+			// 10 and 30 are given up on and 31 is stored, but 20 still waits.
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e20"]);
+			expectNonePassed(sub);
+			accept();
+			await advance(30_000);
+			expect(stored()).toEqual(["event-31", "event-20"]);
+		});
+
+		it("push: no waiting event is passed when cursors do not follow arrival order (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse("%7");
+			const accepted: number[] = [];
+			let seed = 1011;
+			for (let n = 1; n <= 1_500; n++) {
+				seed = (seed * 48_271) % 2_147_483_647;
+				const at = Math.max(1, n + (seed % 9) - 4);
+				if (at > Number(cursor())) accepted.push(n);
+				pushAt(n, String(at));
+				await advance(1_000 * (1 + (seed % 3)), 1_000);
+				expectNonePassed(sub);
+			}
+			expect(Number(cursor())).toBeGreaterThan(1_100);
+			await advance(900_000);
+			expect(sub.buffer).toEqual([]);
+			const good = accepted.filter((id) => id % 10 !== 7).map((id) => `event-${id}`);
+			expect(stored()).toEqual(good);
+			const lost = accepted.filter((id) => id % 10 === 7);
+			expect(errors.filter((e) => e.includes("giving up on"))).toHaveLength(lost.length);
+		});
+
+		it("poll: repeated refusals beside steady traffic hold the cursor for minutes at most (#1011)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse("%0");
+			// An event every ten seconds, and every tenth can never be stored.
+			let lag = 0;
+			for (let id = 1; id <= 300; id++) {
+				polls.push(id);
+				await advance(10_000);
+				const at = Number(cursor());
+				lag = Math.max(lag, id - at);
+				// Everything up to the cursor is stored or was given up on.
+				const settled = stored().length + errors.filter((e) => e.includes("giving up on")).length;
+				expect(settled).toBeGreaterThanOrEqual(at);
+				if (at >= 10) {
+					expect(errors.join()).toContain(`giving up on event e${Math.floor(at / 10) * 10} `);
+				}
+			}
+			expect(lag).toBeLessThanOrEqual(35);
+			await advance(900_000);
+			expect(stored()).toHaveLength(270);
+			expect(cursor()).toBe("300");
+		});
+
+		it("poll: a refused event listed before known ones is never passed (#1011)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			refuse("_0");
+			polls.push(10, 30);
+			await advance(100_000);
+			// The server now lists 20, which the position after 30 would skip.
+			polls.splice(1, 0, 20);
+			await advance(110_000);
+			expect(errors.join()).toContain("giving up on event e10 ");
+			expect(sub.deduplicationSet.has("e20")).toBe(false);
+			expect(cursor()).toBe("0");
+			accept();
+			await advance(60_000);
+			expect(stored()).toEqual(["event-20"]);
+			expect(cursor()).toBe("30");
+		});
+
+		for (const change of [false, true]) {
+			it(`poll: a page that omits the last known event drops the older positions${change ? ", also across a leadership change" : ""} (#1011)`, async () => {
+				const sub = await subscribe("poll");
+				await advance(2_000);
+				refuse("_0");
+				polls.push(10, 25);
+				await advance(4_000);
+				polls.push(30, 31);
+				await advance(4_000);
+				polls = [10];
+				await advance(90_000);
+				// The position after 25 would skip 20.
+				polls = [10, 20];
+				await advance(110_000);
+				expect(errors.join()).toContain("giving up on event e10 ");
+				expect(sub.deduplicationSet.has("e20")).toBe(false);
+				expect(cursor()).toBe("0");
+				if (change) {
+					await registry.setExternalEventLeadership("server", false);
+					await registry.setExternalEventLeadership("server", true);
+				}
+				accept();
+				await advance(60_000);
+				expect(stored()).toContain("event-20");
+				expect(cursor()).toBe("20");
+			});
+		}
+
+		it("poll: a waiting event that moves before a known one is never passed (#1011)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			refuse("_0");
+			polls.push(10, 25);
+			await advance(100_000);
+			polls = [10, 25, 20];
+			await advance(4_000);
+			// Nothing is new and nothing is missing, but the position after 25 now covers 20.
+			polls = [10, 20, 25];
+			await advance(106_000);
+			expect(errors.join()).toContain("giving up on event e10 ");
+			expect(sub.deduplicationSet.has("e20")).toBe(false);
+			expect(cursor()).toBe("0");
+			accept();
+			await advance(60_000);
+			expect(stored()).toEqual(["event-25", "event-20"]);
+		});
+
+		it("poll: remembered events the server no longer lists stay bounded and are not passed (#1011)", async () => {
+			const sub = await subscribe("poll");
+			refuse("%00");
+			const page = (...ids: number[]) => ids.map((id) => event(id, false));
+			for (let id = 1; id <= 1_100; id++) {
+				// Each page lists one more refused event, and none of the earlier ones.
+				expect(() => internals.deliverBatch(sub, page(id * 100), String(id))).toThrow();
+			}
+			const trail = () => (sub as unknown as { trail: unknown[] }).trail.length;
+			expect(trail()).toBeLessThanOrEqual(501);
+			// The first 500 are stored, but a later one waits and no page showed the order.
+			accept();
+			refuse(200_000);
+			const first = Array.from({ length: 500 }, (_, i) => (i + 1) * 100);
+			expect(() => internals.deliverBatch(sub, page(...first, 200_000), "2000")).toThrow();
+			expect(stored()).toHaveLength(500);
+			expect(cursor()).toBeNull();
+			accept();
+			internals.deliverBatch(sub, page(200_000), "2001");
+			// Nothing waits any more, so the next page moves the cursor.
+			internals.deliverBatch(sub, page(200_000), "2001");
+			expect(trail()).toBe(0);
+			expect(cursor()).toBe("2001");
+		});
+
+		it("push: a lower cursor stored behind a waiting event does not move the position back (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse("_0");
+			push(12, 20, 9);
+			await advance(100_000);
+			expect(cursor()).toBe("12");
+			push(30);
+			await advance(110_000);
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e30"]);
+			expect(cursor()).toBe("20");
+		});
+
+		it("push: opaque cursors keep their arrival order (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse("_0");
+			pushAt(12, "m");
+			pushAt(20, "t");
+			pushAt(9, "k");
+			await advance(100_000);
+			expect(cursor()).toBe("m");
+			pushAt(30, "x");
+			await advance(110_000);
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e30"]);
+			expect(cursor()).toBe("k");
+		});
+
+		it("poll: an empty page that moves the cursor is not undone by an older position (#1011)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse("_0");
+			polls.push(1, 2);
+			await advance(4_000);
+			polls.push(10);
+			await advance(4_000);
+			polls.push(11);
+			await advance(40_000);
+			expect(cursor()).toBe("2");
+			// The server drops its history and answers with a newer position.
+			polls.length = 0;
+			emptyCursor = "15";
+			await advance(40_000);
+			expect(cursor()).toBe("15");
+			// It lists the old events once more; 10 is accepted and a later one is refused.
+			accept();
+			refuse(20);
+			listed = [10, 11, 20];
+			await advance(40_000);
+			expect(stored()).toEqual(["event-1", "event-2", "event-11", "event-10"]);
+			expect(cursor()).toBe("15");
+		});
+
+		it("push: the kept positions stay few however long an event waits (#1011)", async () => {
+			const sub = await subscribe("push");
+			refuse(1);
+			push(1);
+			for (let id = 2; id <= 80; id++) {
+				push(id);
+				await advance(2_000);
+			}
+			expect(sub.buffer.map((e) => e.eventId)).toEqual(["e1"]);
+			expect((sub as unknown as { trail: unknown[] }).trail.length).toBeLessThanOrEqual(3);
+			accept();
+			await advance(30_000);
+			expect((sub as unknown as { trail: unknown[] }).trail).toEqual([]);
+			expect(cursor()).toBe("80");
+		});
+
+		it("poll: a waiting event that one page leaves out is not passed (#1011)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse("_0");
+			polls.push(10, 11);
+			await advance(4_000);
+			// Treating 10 as settled would move the cursor to the position after 11.
+			polls = [11, 20, 21];
+			await advance(40_000);
+			expect(stored()).toEqual(["event-11", "event-21"]);
+			expect(cursor()).toBe("0");
+			polls.unshift(10);
+			accept();
+			await advance(60_000);
+			expect(stored()).toEqual(["event-11", "event-21", "event-10", "event-20"]);
+			expect(cursor()).toBe("21");
+		});
+
+		it("poll: a refused event in a shorter page is not passed by an older position (#1011)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			refuse("_0");
+			polls.push(10, 31);
+			await advance(100_000);
+			// The page now ends before 31, so only 20 shows that the position is too far.
+			pageSize = 2;
+			polls.splice(1, 0, 20);
+			await advance(110_000);
+			expect(errors.join()).toContain("giving up on event e10 ");
+			expect(sub.deduplicationSet.has("e20")).toBe(false);
+			expect(cursor()).toBe("0");
+			accept();
+			await advance(60_000);
+			expect(stored()).toEqual(["event-31", "event-20"]);
+			expect(cursor()).toBe("31");
+		});
+
+		const givenUp = () => errors.filter((e) => e.includes("giving up on event ")).length;
+
+		for (const more of [false, true]) {
+			it(`poll: a page with more refused events than are remembered is left behind once${more ? ", with more pages after it" : ""} (#1011)`, async () => {
+				await subscribe("poll");
+				await advance(2_000);
+				refuse("%");
+				pageSize = 1_001;
+				polls = Array.from({ length: more ? 1_003 : 1_001 }, (_, i) => i + 1);
+				await advance(100_000);
+				expect(givenUp()).toBe(0);
+				expect(cursor()).toBe("0");
+				await advance(200_000);
+				expect(cursor()).toBe("1001");
+				expect(givenUp()).toBe(1_001);
+				accept();
+				polls.push(1_004);
+				await advance(60_000);
+				expect(stored()).toEqual(
+					more ? ["event-1002", "event-1003", "event-1004"] : ["event-1004"],
+				);
+				expect(cursor()).toBe("1004");
+			});
+		}
+
+		it("poll: a page above the limit is not tried again when its cursor cannot be written (#1011)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			refuse("%");
+			db.run(
+				"CREATE TRIGGER stuck BEFORE UPDATE ON connector_handles BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+			);
+			pageSize = 1_001;
+			polls = Array.from({ length: 1_001 }, (_, i) => i + 1);
+			await advance(300_000);
+			expect(givenUp()).toBe(1_001);
+			expect(cursor()).toBe("0");
+			db.run("DROP TRIGGER stuck");
+			await advance(120_000);
+			expect(cursor()).toBe("1001");
+			expect(givenUp()).toBe(1_001);
+			expect(sub.deduplicationSet.size).toBe(500);
+		});
+
+		it("poll: above the limit, a waiting event that one page leaves out is not passed (#1011)", async () => {
+			const sub = await subscribe("poll");
+			refuse("%");
+			const page = Array.from({ length: 600 }, (_, i) => event(i + 1, false));
+			for (let i = 0; i < 9; i++) {
+				expect(() => internals.deliverBatch(sub, page, "600")).toThrow();
+			}
+			expect(() => internals.deliverBatch(sub, page.slice(0, -1), "599")).toThrow();
+			expect(givenUp()).toBe(599);
+			expect(cursor()).toBeNull();
+			expect(() => internals.deliverBatch(sub, page, "600")).toThrow();
+			expect(cursor()).toBeNull();
+			accept();
+			internals.deliverBatch(sub, page, "600");
+			expect(stored()).toEqual(["event-600"]);
+			expect(givenUp()).toBe(599);
+			expect(cursor()).toBe("600");
+		});
+
+		it("poll: the ids of a page are kept until the cursor covers it (#1011)", async () => {
+			const sub = await subscribe("poll");
+			refuse(5_000);
+			expect(() => internals.deliverBatch(sub, [event(5_000, false)], "0")).toThrow();
+			const page = Array.from({ length: 600 }, (_, i) => event(i + 1, false));
+			internals.deliverBatch(sub, page, "600");
+			expect(cursor()).toBeNull();
+			expect(sub.deduplicationSet.size).toBe(600);
+			internals.deliverBatch(sub, page, "600");
+			expect(cursor()).toBe("600");
+			expect(sub.deduplicationSet.size).toBe(500);
+		});
+
+		for (const bulk of [false, true]) {
+			it(`poll: no listed event is passed, whatever the pages look like${bulk ? ", above the limit" : ""} (#1011)`, async () => {
+				let seed = 1011;
+				const random = (n: number) => {
+					seed = (seed * 48271) % 2147483647;
+					return seed % n;
+				};
+				const violations: string[] = [];
+				let moves = 0;
+				await subscribe("poll");
+				await advance(2_000);
+				refuse(bulk ? "%" : "%0");
+				let log = Array.from({ length: bulk ? 600 : 0 }, (_, i) => i + 1);
+				let nextId = log.length + 1;
+				const pages: number[][] = [];
+				let before = cursor();
+				let locked = false;
+				let full = false;
+				// Events that must not be passed, with the page that listed them first.
+				const open = new Map<number, number>();
+				const done = new Set<number>();
+				let errorsRead = 0;
+				const first = 1_000;
+				const check = () => {
+					for (const text of stored()) done.add(Number(text.slice(6)));
+					for (; errorsRead < errors.length; errorsRead++) {
+						const id = /giving up on event e(\d+) /.exec(errors[errorsRead] ?? "")?.[1];
+						if (id) done.add(Number(id));
+					}
+					for (const id of open.keys()) if (done.has(id)) open.delete(id);
+					const sub = internals.activeSubscriptions.get(handleId);
+					full ||= (sub as { trailFull?: boolean } | undefined)?.trailFull === true;
+					const page = pages.at(-1) ?? [];
+					// The known exception: nothing the server still lists waits.
+					if (page.every((id) => done.has(id))) open.clear();
+					const now = cursor();
+					if (now === before) return;
+					before = now;
+					moves++;
+					const at = Number(now) - first;
+					for (const [id, listedAt] of open) {
+						if (listedAt <= at) violations.push(`${now} passed ${id}`);
+					}
+					const end = page.lastIndexOf(pages[at]?.at(-1) ?? -1);
+					for (const id of page.slice(0, Math.max(end, 0))) {
+						if (!done.has(id)) violations.push(`${now} covers ${id}`);
+					}
+				};
+				answer = () => {
+					if (locked) unlock();
+					check();
+					locked = random(12) === 0;
+					if (locked) lock();
+					if (random(3) === 0) log.push(nextId++);
+					if (random(60) === 0) log = log.slice(random(log.length + 1));
+					let ids = [...log];
+					if (random(30) === 0) ids = [];
+					if (random(8) === 0) ids = ids.filter(() => random(4) > 0);
+					if (random(10) === 0) ids.sort(() => random(3) - 1);
+					if (random(10) === 0) ids = ids.concat(ids.slice(random(ids.length + 1)));
+					const cut = random(10) === 0;
+					if (cut) ids = ids.slice(0, random(ids.length + 1));
+					const page = pages.push(ids) - 1;
+					for (const id of ids) if (!open.has(id)) open.set(id, page);
+					return { ids, cursor: String(first + page), hasMore: cut };
+				};
+				await advance(3_600_000);
+				if (locked) unlock();
+				check();
+				expect(violations).toEqual([]);
+				expect(moves).toBeGreaterThan(20);
+				expect(givenUp()).toBeGreaterThan(0);
+				expect(full).toBe(bulk);
+			});
+		}
 
 		if (relayed) {
 			it("a replay after the hub acknowledged the relay row adds no second message", async () => {
