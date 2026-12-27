@@ -1,6 +1,8 @@
+import { expect } from "bun:test";
 import { EventEmitter } from "node:events";
 import { render as inkRender } from "ink";
 import type React from "react";
+import { act } from "react";
 
 /**
  * A resizable fake terminal for Ink layout tests. Unlike ink-testing-library
@@ -62,13 +64,16 @@ export function mountTerminal(
 		rows: number;
 		columns: number;
 		debug: boolean;
-		inkOptions?: { incrementalRendering?: boolean; interactive?: boolean };
+		inkOptions?: { incrementalRendering?: boolean; interactive?: boolean; maxFps?: number };
+		/** Wrap the stream Ink writes to, as boundless does with createFullscreenStdout. */
+		wrapStdout?: (stdout: NodeJS.WriteStream) => NodeJS.WriteStream;
 	},
 ) {
 	const stdout = new FakeStdout(opts.rows, opts.columns);
 	const stdin = new FakeStdin();
+	const inkStdout = stdout as unknown as NodeJS.WriteStream;
 	const instance = inkRender(tree, {
-		stdout: stdout as unknown as NodeJS.WriteStream,
+		stdout: opts.wrapStdout ? opts.wrapStdout(inkStdout) : inkStdout,
 		stderr: new FakeStdout(opts.rows, opts.columns) as unknown as NodeJS.WriteStream,
 		stdin: stdin as unknown as NodeJS.ReadStream,
 		debug: opts.debug,
@@ -100,3 +105,40 @@ export const inkInCi = (() => {
 })();
 
 export const tick = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Run `action` and flush the effects it causes. A view's text is painted
+ * before its passive useInput effect attaches, so a frame alone does not prove
+ * that the view can take a key.
+ */
+export async function flushEffects(action: () => void | Promise<void>) {
+	const reactTest = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+	const previous = reactTest.IS_REACT_ACT_ENVIRONMENT;
+	reactTest.IS_REACT_ACT_ENVIRONMENT = true;
+	try {
+		await act(async () => {
+			await action();
+		});
+	} finally {
+		if (previous === undefined) delete reactTest.IS_REACT_ACT_ENVIRONMENT;
+		else reactTest.IS_REACT_ACT_ENVIRONMENT = previous;
+	}
+}
+
+/** Poll until the ANSI-stripped frame matches `expected`, and return that frame. */
+export async function waitForFrame(
+	lastFrame: () => string | undefined,
+	expected: string | RegExp,
+): Promise<string> {
+	let frame = "";
+	await expect
+		.poll(
+			() => {
+				frame = stripAnsi(lastFrame() ?? "");
+				return frame;
+			},
+			{ timeout: 3000 },
+		)
+		.toMatch(expected);
+	return frame;
+}

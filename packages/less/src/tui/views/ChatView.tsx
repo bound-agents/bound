@@ -2,7 +2,16 @@ import type { BoundClient, ChildThreadSummary, ConnectionState } from "@bound/cl
 import type { ContentBlock } from "@bound/llm";
 import { type Message, YARD_CLIENT_CALL_ID_PREFIX } from "@bound/shared";
 import type { StreamingToolInput } from "@bound/shared/streaming-tool-input";
-import { Box, type DOMElement, type Key, Text, useBoxMetrics, useInput, useStdout } from "ink";
+import {
+	Box,
+	type DOMElement,
+	type Key,
+	measureElement,
+	Text,
+	useBoxMetrics,
+	useInput,
+	useStdout,
+} from "ink";
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1018,8 +1027,15 @@ export function ChatView({
 				: [],
 		[active, overlayOpen, fullscreenLines, viewportTop, viewportHeight],
 	);
-	const imagePlacementsRef = useRef(imagePlacements);
-	imagePlacementsRef.current = imagePlacements;
+	// The frame painted before a chrome change is re-measured clips or shifts the
+	// transcript (#1008), and Ink writes nothing when the re-measured frame has
+	// the same text. So the iTerm2 overlay reads its rows from the boxes Ink just
+	// laid out for the frame it rides in, not from `viewportHeight`.
+	const transcriptClipRef = useRef<DOMElement>(null);
+	const transcriptBodyRef = useRef<DOMElement>(null);
+	const imageWindowRef = useRef<{ lines: readonly TranscriptLine[]; top: number } | null>(null);
+	imageWindowRef.current =
+		active && !overlayOpen ? { lines: fullscreenLines, top: viewportTop } : null;
 	const imageManagerRef = useRef<FullscreenImageManager | null>(null);
 	useEffect(() => {
 		if (!stdout) return;
@@ -1027,9 +1043,21 @@ export function ChatView({
 		writeSynchronized(stdout, imageManagerRef.current.sync(imagePlacements, lookupFullscreenImage));
 	}, [stdout, imagePlacements]);
 	useEffect(() => {
-		setFullscreenFrameOverlay(() =>
-			itermFrameOverlay(imagePlacementsRef.current, lookupFullscreenImage),
-		);
+		setFullscreenFrameOverlay(() => {
+			const shown = imageWindowRef.current;
+			if (!shown || !transcriptClipRef.current || !transcriptBodyRef.current) return "";
+			const clip = measureElement(transcriptClipRef.current);
+			const hiddenRows = clip.y - measureElement(transcriptBodyRef.current).y;
+			return itermFrameOverlay(
+				visibleImagePlacements(
+					shown.lines,
+					shown.top + hiddenRows,
+					clip.height,
+					lookupFullscreenImage,
+				),
+				lookupFullscreenImage,
+			);
+		});
 		return () => setFullscreenFrameOverlay(null);
 	}, []);
 	useEffect(() => {
@@ -1686,8 +1714,19 @@ export function ChatView({
 	);
 
 	// Picker/MCP/inspector views render below ChatView in App; yield the
-	// whole screen to them. The viewport state stays mounted for the return.
-	if (!active) return <Box />;
+	// whole screen to them. The viewport state stays mounted for the return,
+	// and so do the two transcript boxes, empty: Ink writes the returning frame
+	// before React attaches new refs, so the iTerm2 overlay could not measure
+	// freshly mounted boxes and would leave the images blank (#1008).
+	if (!active) {
+		return (
+			<Box>
+				<Box ref={transcriptClipRef}>
+					<Box ref={transcriptBodyRef} />
+				</Box>
+			</Box>
+		);
+	}
 	const renderResultInspector = (): React.ReactElement | null => {
 		const msg = resultInspectId ? committed.find((m) => m.id === resultInspectId) : undefined;
 		if (!msg) return null;
@@ -1726,34 +1765,59 @@ export function ChatView({
 	};
 	return (
 		<Box flexDirection="column" height={frameRows} overflow="hidden">
-			<Box flexDirection="column" height={viewportHeight} flexShrink={0} overflow="hidden">
-				{inspectorOpen ? (
-					// The transcript stays on screen behind the floating pane,
-					// dimmed around its border (#417).
-					<YardInspectorOverlay
-						key={inspectorKey ?? "inspector"}
-						entries={inspectorEntries}
-						client={client}
-						width={termColumns}
-						height={viewportHeight}
-						initialKey={inspectorKey}
-						onClose={closeInspector}
-						baseLines={win.visible.map((line) => line.text)}
-						cwd={cwd}
-						localHostName={localHostName}
-						userDisplayName={userDisplayName ?? undefined}
-					/>
-				) : null}
-				{resultInspectorOpen ? renderResultInspector() : null}
-				{!overlayOpen && (
-					<ViewportRows
-						lines={win.visible}
-						top={win.top}
-						paint={paint}
-						scrollbar={scrollbar}
-						columns={transcriptColumns}
-					/>
-				)}
+			{/* The outer box gives up rows when the chrome grows (/help, a banner),
+			    so the frame painted before the chrome is re-measured clips the
+			    transcript, not the help list or the input box (#1008). The inner
+			    box keeps its height, so rows clip instead of squashing; a full,
+			    pinned transcript clips at the top so its newest lines stay. An open
+			    pane clips at the bottom, keeping its title. */}
+			<Box
+				ref={transcriptClipRef}
+				flexDirection="column"
+				flexShrink={1}
+				minHeight={1}
+				overflow="hidden"
+				justifyContent={
+					!overlayOpen && win.pinned && fullscreenLineCount >= viewportHeight
+						? "flex-end"
+						: "flex-start"
+				}
+			>
+				<Box
+					ref={transcriptBodyRef}
+					flexDirection="column"
+					height={viewportHeight}
+					flexShrink={0}
+					overflow="hidden"
+				>
+					{inspectorOpen ? (
+						// The transcript stays on screen behind the floating pane,
+						// dimmed around its border (#417).
+						<YardInspectorOverlay
+							key={inspectorKey ?? "inspector"}
+							entries={inspectorEntries}
+							client={client}
+							width={termColumns}
+							height={viewportHeight}
+							initialKey={inspectorKey}
+							onClose={closeInspector}
+							baseLines={win.visible.map((line) => line.text)}
+							cwd={cwd}
+							localHostName={localHostName}
+							userDisplayName={userDisplayName ?? undefined}
+						/>
+					) : null}
+					{resultInspectorOpen ? renderResultInspector() : null}
+					{!overlayOpen && (
+						<ViewportRows
+							lines={win.visible}
+							top={win.top}
+							paint={paint}
+							scrollbar={scrollbar}
+							columns={transcriptColumns}
+						/>
+					)}
+				</Box>
 			</Box>
 			<Box ref={chromeRef} flexDirection="column" flexShrink={0}>
 				{!win.pinned && (

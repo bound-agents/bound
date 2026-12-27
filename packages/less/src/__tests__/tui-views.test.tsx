@@ -4,24 +4,7 @@ import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import { ChatView } from "../tui/views/ChatView";
 import { PickerView } from "../tui/views/PickerView";
-import { stripAnsi } from "./ink-terminal-harness";
-
-async function waitForFrame(
-	lastFrame: () => string | undefined,
-	expected: string | RegExp,
-): Promise<string> {
-	let frame = "";
-	await expect
-		.poll(
-			() => {
-				frame = stripAnsi(lastFrame() ?? "");
-				return frame;
-			},
-			{ timeout: 3000 },
-		)
-		.toMatch(expected);
-	return frame;
-}
+import { waitForFrame } from "./ink-terminal-harness";
 
 const INPUT_PLACEHOLDER = "Enter message or /help";
 

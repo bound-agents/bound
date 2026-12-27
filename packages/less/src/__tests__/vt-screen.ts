@@ -1,8 +1,13 @@
+/** What {@link VtScreen} shows in each cell an iTerm2 inline image covers. */
+export const IMAGE_CELL = "▓";
+
 /**
  * Minimal VT screen for replaying Ink's terminal writes in tests (#780).
  * Models what a real xterm-like terminal shows: deferred (pending) wrap at
  * the last column, ONLCR newlines, scrolling at the bottom, and the cursor,
  * erase, and SGR sequences Ink's log-update emits. Styling is discarded.
+ * An iTerm2 inline image fills its cell box with {@link IMAGE_CELL}, so later
+ * text or an erase over those cells removes it, as in the terminal.
  */
 export class VtScreen {
 	private grid: string[][];
@@ -10,6 +15,7 @@ export class VtScreen {
 	private y = 0;
 	private pendingWrap = false;
 	private saved: { grid: string[][]; x: number; y: number } | null = null;
+	private savedCursor = { x: 0, y: 0, pendingWrap: false };
 
 	constructor(
 		public rows: number,
@@ -55,6 +61,18 @@ export class VtScreen {
 		if (this.x === this.columns - 1) this.pendingWrap = true;
 		else this.x++;
 	}
+
+	/** Draw an iTerm2 image at the cursor; `doNotMoveCursor=1` leaves the cursor there. */
+	private osc(payload: string): void {
+		const image = /^1337;File=[^:]*width=(\d+);height=(\d+);[^:]*doNotMoveCursor=1/.exec(payload);
+		if (!image) return;
+		const right = Math.min(this.columns, this.x + Number(image[1]));
+		const bottom = Math.min(this.rows, this.y + Number(image[2]));
+		for (let r = this.y; r < bottom; r++) {
+			for (let c = this.x; c < right; c++) this.grid[r][c] = IMAGE_CELL;
+		}
+	}
+
 	private csi(params: string, final: string): void {
 		if (params.startsWith("?")) {
 			if (params === "?1049" && final === "h" && !this.saved) {
@@ -143,8 +161,14 @@ export class VtScreen {
 						}
 						j++;
 					}
+					if (next === "]") this.osc(chars.slice(i + 2, j).join(""));
 					i = j;
 				} else {
+					if (next === "7") {
+						this.savedCursor = { x: this.x, y: this.y, pendingWrap: this.pendingWrap };
+					} else if (next === "8") {
+						({ x: this.x, y: this.y, pendingWrap: this.pendingWrap } = this.savedCursor);
+					}
 					i++;
 				}
 				continue;

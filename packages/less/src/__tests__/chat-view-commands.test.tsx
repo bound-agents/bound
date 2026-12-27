@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { deflateSync } from "node:zlib";
 import type { ContentBlock } from "@bound/llm";
-import { render } from "ink-testing-library";
+import { cleanup, render } from "ink-testing-library";
 import React from "react";
 import * as clipboardImage from "../tui/util/clipboard-image";
 import { clearImagePreviews } from "../tui/util/image-preview";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
+import { stripAnsi, waitForFrame } from "./ink-terminal-harness";
 
 /**
  * Covers ChatView's remaining uncovered input paths: the `/clear` and
@@ -14,7 +15,25 @@ import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
  * submission-gating cases already live in chat-view.test.tsx; these add the
  * branches that file left uncovered.
  */
-const tick = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+const INPUT_PLACEHOLDER = "Enter message or /help";
+
+/** Every `/help` row, written out so a command dropped from the palette fails here. */
+const HELP_ROWS = [
+	["/help", "Show available commands"],
+	["/model [name]", "Switch model (picker without a name)"],
+	["/attach", "Switch to a different thread"],
+	["/effort [level|clear]", "Show or set the model's reasoning effort"],
+	["/mcp", "MCP server configuration"],
+	["/inspect", "Browse the transcript at full fidelity"],
+	["/sandbox [off|on|allow <path>]", "Show or override this thread's filesystem sandbox"],
+	["/clear", "Start a new thread"],
+] as const;
+const LAST_HELP_ROW = /^\/clear +Start a new thread/m;
+const SANDBOX_OFF_NOTICE = /\/sandbox:\s+OFF\s+for\s+this\s+thread/;
+
+// Unmount every view: a lingering ChatView keeps its timers running.
+afterEach(cleanup);
 
 function makeProps(overrides: Partial<ChatViewProps> = {}): ChatViewProps {
 	return {
@@ -43,11 +62,22 @@ function makeProps(overrides: Partial<ChatViewProps> = {}): ChatViewProps {
 	};
 }
 
-async function typeAndSubmit(stdin: NodeJS.WritableStream, text: string) {
-	stdin.write(text);
-	await tick();
-	stdin.write("\r");
-	await tick();
+type View = ReturnType<typeof render>;
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Wait until the empty input box is on screen and Ink is reading stdin. */
+async function waitForInput(view: View) {
+	await waitForFrame(view.lastFrame, INPUT_PLACEHOLDER);
+	await expect.poll(() => view.stdin.listenerCount("readable")).toBeGreaterThan(0);
+}
+
+/** Type `text`, wait for it in the input box, then press Enter. Callers wait for the result. */
+async function typeAndSubmit(view: View, text: string) {
+	await waitForInput(view);
+	view.stdin.write(text);
+	await waitForFrame(view.lastFrame, new RegExp(`^│ ❯ +${escapeRegExp(text)} +│$`, "m"));
+	view.stdin.write("\r");
 }
 
 /** A real, decodable 2×2 RGB PNG so decodePng/renderHalfBlocks run for real. */
@@ -97,28 +127,30 @@ function buildPng(): Uint8Array {
 describe("ChatView /clear and /inspect commands", () => {
 	it("dispatches onInspect for /inspect", async () => {
 		const onInspect = vi.fn();
-		const { stdin } = render(React.createElement(ChatView, makeProps({ onInspect })));
-		await tick();
-		await typeAndSubmit(stdin, "/inspect");
+		const view = render(React.createElement(ChatView, makeProps({ onInspect })));
+		await typeAndSubmit(view, "/inspect");
+		await expect.poll(() => onInspect.mock.calls.length).toBeGreaterThan(0);
+		// The cleared input box shows the submit was fully handled.
+		await waitForInput(view);
 		expect(onInspect).toHaveBeenCalledTimes(1);
 	});
 
 	it("dispatches onClear for /clear", async () => {
 		const onClear = vi.fn();
-		const { stdin } = render(React.createElement(ChatView, makeProps({ onClear })));
-		await tick();
-		await typeAndSubmit(stdin, "/clear");
+		const view = render(React.createElement(ChatView, makeProps({ onClear })));
+		await typeAndSubmit(view, "/clear");
+		await expect.poll(() => onClear.mock.calls.length).toBeGreaterThan(0);
+		await waitForInput(view);
 		expect(onClear).toHaveBeenCalledTimes(1);
 	});
 
 	it("shows an error banner for an unknown slash command and sends nothing", async () => {
 		const onSendMessage = vi.fn();
-		const { stdin, lastFrame } = render(
-			React.createElement(ChatView, makeProps({ onSendMessage })),
-		);
-		await tick();
-		await typeAndSubmit(stdin, "/frobnicate");
-		expect(lastFrame() ?? "").toContain("Unknown command: /frobnicate");
+		const view = render(React.createElement(ChatView, makeProps({ onSendMessage })));
+		await typeAndSubmit(view, "/frobnicate");
+		// The banner shows the command was handled before the send is ruled out.
+		await waitForFrame(view.lastFrame, "Unknown command: /frobnicate");
+		await waitForInput(view);
 		expect(onSendMessage).not.toHaveBeenCalled();
 	});
 });
@@ -136,21 +168,18 @@ describe("ChatView image paste + staged send", () => {
 		});
 		try {
 			const onSendMessage = vi.fn();
-			const { stdin, lastFrame } = render(
-				React.createElement(ChatView, makeProps({ onSendMessage })),
-			);
-			await tick();
+			const view = render(React.createElement(ChatView, makeProps({ onSendMessage })));
+			await waitForInput(view);
 			// Ctrl+V triggers the paste handler (TextInput's onPasteImage).
-			stdin.write("\x16");
-			await tick();
-			await tick();
-
+			view.stdin.write("\x16");
 			// The staged chip caption is rendered in the dynamic region.
-			expect(lastFrame() ?? "").toContain("staged");
+			await waitForFrame(view.lastFrame, "1 image staged");
 
 			// Enter submits the staged image. No text typed → a single image block.
-			stdin.write("\r");
-			await tick();
+			view.stdin.write("\r");
+			await expect.poll(() => onSendMessage.mock.calls.length).toBeGreaterThan(0);
+			// An accepted send drops the chip.
+			await expect.poll(() => stripAnsi(view.lastFrame() ?? "")).not.toContain("staged");
 			expect(onSendMessage).toHaveBeenCalledTimes(1);
 			const blocks = onSendMessage.mock.calls[0][0] as ContentBlock[];
 			expect(Array.isArray(blocks)).toBe(true);
@@ -169,13 +198,14 @@ describe("ChatView image paste + staged send", () => {
 		});
 		try {
 			const onSendMessage = vi.fn();
-			const { stdin } = render(React.createElement(ChatView, makeProps({ onSendMessage })));
-			await tick();
-			stdin.write("\x16"); // Ctrl+V
-			await tick();
-			await tick();
-			await typeAndSubmit(stdin, "caption text");
+			const view = render(React.createElement(ChatView, makeProps({ onSendMessage })));
+			await waitForInput(view);
+			view.stdin.write("\x16"); // Ctrl+V
+			await waitForFrame(view.lastFrame, "1 image staged");
+			await typeAndSubmit(view, "caption text");
 
+			await expect.poll(() => onSendMessage.mock.calls.length).toBeGreaterThan(0);
+			await expect.poll(() => stripAnsi(view.lastFrame() ?? "")).not.toContain("staged");
 			expect(onSendMessage).toHaveBeenCalledTimes(1);
 			const blocks = onSendMessage.mock.calls[0][0] as ContentBlock[];
 			expect(blocks[0]).toMatchObject({ type: "text", text: "caption text" });
@@ -188,12 +218,10 @@ describe("ChatView image paste + staged send", () => {
 	it("surfaces an error banner when the clipboard has no image", async () => {
 		const spy = spyOn(clipboardImage, "readClipboardImage").mockResolvedValue(null);
 		try {
-			const { stdin, lastFrame } = render(React.createElement(ChatView, makeProps()));
-			await tick();
-			stdin.write("\x16"); // Ctrl+V
-			await tick();
-			await tick();
-			expect(lastFrame() ?? "").toContain("No image on the clipboard");
+			const view = render(React.createElement(ChatView, makeProps()));
+			await waitForInput(view);
+			view.stdin.write("\x16"); // Ctrl+V
+			await waitForFrame(view.lastFrame, "No image on the clipboard");
 		} finally {
 			spy.mockRestore();
 		}
@@ -202,37 +230,43 @@ describe("ChatView image paste + staged send", () => {
 
 type YardEventListener = (event: unknown) => void;
 
-/** A client that lets a test push yard:execution events into useYardExecutions. */
-function makeYardClient(): {
-	client: { on: (e: string, h: YardEventListener) => void; off: () => void };
-	emit: (event: unknown) => void;
-} {
-	let listener: YardEventListener | null = null;
+/**
+ * A client that lets a test push yard:execution events into ChatView. Both the
+ * card hook and the session HUD subscribe, so every listener is kept.
+ */
+function makeYardClient() {
+	const listeners = new Set<YardEventListener>();
 	return {
 		client: {
 			on: (event: string, handler: YardEventListener) => {
-				if (event === "yard:execution") listener = handler;
+				if (event === "yard:execution") listeners.add(handler);
 			},
-			off: () => {
-				listener = null;
+			off: (_event: string, handler: YardEventListener) => {
+				listeners.delete(handler);
 			},
 		},
-		emit: (event: unknown) => listener?.(event),
+		/** Wait for both subscribers, then deliver the event. */
+		emit: async (event: unknown) => {
+			await expect.poll(() => listeners.size).toBe(2);
+			for (const listener of listeners) listener(event);
+		},
 	};
 }
 
 describe("ChatView resize and yard static-item rendering", () => {
 	it("re-emits the Static region on a terminal resize without crashing", async () => {
-		const { stdin: _stdin, lastFrame, stdout } = render(React.createElement(ChatView, makeProps()));
-		await tick();
+		const view = render(React.createElement(ChatView, makeProps()));
+		const { lastFrame, stdout } = view;
+		await waitForInput(view);
+		await expect.poll(() => stdout.listenerCount("resize")).toBeGreaterThan(0);
 		// Drive the resize handler: a width change bumps the redraw nonce and
 		// re-emits Static. The handler's resize listener + cleanup are the
 		// uncovered closures.
 		Object.defineProperty(stdout, "columns", { value: 40, configurable: true, writable: true });
 		(stdout as unknown as { emit: (e: string) => void }).emit("resize");
-		await tick();
-		// Still rendering the status bar after the repaint.
-		expect(lastFrame() ?? "").toContain("thread-123");
+		// The input box repaints at the new width, with the status bar still there.
+		const frame = await waitForFrame(lastFrame, /^╭─{38}╮$/m);
+		expect(frame).toContain("thread-123");
 	});
 
 	it("renders a completed yard execution as a yard card correlated to its tool_result", async () => {
@@ -264,9 +298,10 @@ describe("ChatView resize and yard static-item rendering", () => {
 				}),
 			),
 		);
-		await tick();
+		// Until the run is known, the tool_result renders as a plain message.
+		await waitForFrame(lastFrame, "yard output");
 		// Push a terminal (completed) tree-root yard event carrying the call id.
-		emit({
+		await emit({
 			thread_id: "thread-123",
 			trace_id: "trace-1",
 			run_id: "run-1",
@@ -280,27 +315,56 @@ describe("ChatView resize and yard static-item rendering", () => {
 			started_at: "2026-07-18T01:02:00Z",
 			finished_at: "2026-07-18T01:02:03Z",
 		});
-		await tick();
-		await tick();
-		// The yard card renders (its header/label) in place of the plain message
-		// block for the correlated tool_result. The frame stays well-formed.
-		expect(lastFrame() ?? "").toContain("thread-123");
+		// The yard card renders in place of the plain message block for the
+		// correlated tool_result. The frame stays well-formed.
+		const frame = await waitForFrame(lastFrame, /Yard · completed/);
+		expect(frame).not.toContain("yard output");
+		expect(frame).toContain("thread-123");
 	});
 
 	describe("ChatView help list and live-yard spinner", () => {
 		it("renders the full /help command list", async () => {
-			const { stdin, lastFrame } = render(React.createElement(ChatView, makeProps()));
-			await tick();
-			stdin.write("/help");
-			await tick();
-			stdin.write("\r");
-			await tick();
-			const out = lastFrame() ?? "";
+			const view = render(React.createElement(ChatView, makeProps()));
+			await typeAndSubmit(view, "/help");
+			const out = await waitForFrame(view.lastFrame, LAST_HELP_ROW);
 			// The help block maps over every command row (the map callback).
 			expect(out).toContain("Available commands");
-			expect(out).toContain("/inspect");
-			expect(out).toContain("/clear");
-			expect(out).toContain("Browse the transcript at full fidelity");
+			for (const [command, description] of HELP_ROWS) {
+				expect(out).toMatch(
+					new RegExp(`^${escapeRegExp(command)} +${escapeRegExp(description)}`, "m"),
+				);
+			}
+		});
+
+		it("never paints a cut-off /help list while the layout settles", async () => {
+			const messages = Array.from({ length: 30 }, (_, i) => ({
+				id: `m-${i}`,
+				thread_id: "thread-123",
+				role: "user" as const,
+				content: `transcript line ${i}.`,
+				model_id: null,
+				tool_name: null,
+				created_at: "2026-07-18T01:02:03Z",
+				modified_at: null,
+				host_origin: "test",
+				deleted: 0,
+				exit_code: null,
+				metadata: null,
+			}));
+			const view = render(React.createElement(ChatView, makeProps({ messages: messages as any })));
+			await waitForFrame(view.lastFrame, "transcript line 29.");
+			await typeAndSubmit(view, "/help");
+			await waitForFrame(view.lastFrame, LAST_HELP_ROW);
+
+			// Every frame, including the one painted before the chrome is
+			// re-measured, holds the whole list, the input box and the newest line.
+			const helpFrames = view.frames.map(stripAnsi).filter((f) => f.includes("Available commands"));
+			expect(helpFrames.length).toBeGreaterThan(0);
+			for (const frame of helpFrames) {
+				expect(frame).toMatch(LAST_HELP_ROW);
+				expect(frame).toContain("│ ❯");
+				expect(frame).toContain("transcript line 29.");
+			}
 		});
 
 		it("renders a running yard card for a live (non-terminal) execution", async () => {
@@ -314,10 +378,9 @@ describe("ChatView resize and yard static-item rendering", () => {
 					}),
 				),
 			);
-			await tick();
 			// A live (started, not completed) tree-root event keeps the run in the
 			// live region so the running YardExecutionCard map callback fires.
-			emit({
+			await emit({
 				thread_id: "thread-123",
 				trace_id: "trace-live",
 				run_id: "run-live",
@@ -329,31 +392,30 @@ describe("ChatView resize and yard static-item rendering", () => {
 				input_preview: '{"task":"demo"}',
 				started_at: "2026-07-18T01:02:00Z",
 			});
-			await tick();
-			await tick();
+			const frame = await waitForFrame(lastFrame, /Yard · running/);
 			// The frame still renders the status bar with the live run present.
-			expect(lastFrame() ?? "").toContain("thread-123");
+			expect(frame).toContain("thread-123");
 		});
 	});
 });
 
 describe("ChatView /sandbox notice", () => {
 	it("shows the /sandbox confirmation once and clears it on the next submit", async () => {
-		const { stdin, lastFrame } = render(React.createElement(ChatView, makeProps()));
-		await tick();
-		await typeAndSubmit(stdin, "/sandbox off");
-		expect((lastFrame() ?? "").replace(/\s+/g, " ")).toContain("/sandbox: OFF for this thread");
-		await typeAndSubmit(stdin, "/help");
-		expect((lastFrame() ?? "").replace(/\s+/g, " ")).not.toContain("/sandbox: OFF for this thread");
+		const view = render(React.createElement(ChatView, makeProps()));
+		await typeAndSubmit(view, "/sandbox off");
+		await waitForFrame(view.lastFrame, SANDBOX_OFF_NOTICE);
+		await typeAndSubmit(view, "/help");
+		// The help list shows the next submit was handled.
+		const out = await waitForFrame(view.lastFrame, LAST_HELP_ROW);
+		expect(out).not.toMatch(SANDBOX_OFF_NOTICE);
 	});
 
 	it("replaces rather than stacks repeated /sandbox notices", async () => {
-		const { stdin, lastFrame } = render(React.createElement(ChatView, makeProps()));
-		await tick();
-		await typeAndSubmit(stdin, "/sandbox off");
-		await typeAndSubmit(stdin, "/sandbox on");
-		const out = (lastFrame() ?? "").replace(/\s+/g, " ");
-		expect(out).toContain("back to the configured default");
-		expect(out).not.toContain("/sandbox: OFF for this thread");
+		const view = render(React.createElement(ChatView, makeProps()));
+		await typeAndSubmit(view, "/sandbox off");
+		await waitForFrame(view.lastFrame, SANDBOX_OFF_NOTICE);
+		await typeAndSubmit(view, "/sandbox on");
+		const out = await waitForFrame(view.lastFrame, /back\s+to\s+the\s+configured\s+default/);
+		expect(out).not.toMatch(SANDBOX_OFF_NOTICE);
 	});
 });

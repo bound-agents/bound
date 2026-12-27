@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { BoundClient } from "@bound/client";
 import { render } from "ink-testing-library";
-import React, { act } from "react";
+import React from "react";
 import type { McpServerManager } from "../mcp/manager";
 import { App } from "../tui/App";
 import * as clipboardImage from "../tui/util/clipboard-image";
-import { stripAnsi } from "./ink-terminal-harness";
+import { flushEffects, stripAnsi } from "./ink-terminal-harness";
 
 const PROMPT = "Enter message or /help";
 
@@ -143,16 +143,19 @@ describe("App draft session (#541)", () => {
 				await expectFrame(lastFrame, "1 image staged");
 				stdin.write("unsent draft");
 				await expectFrame(lastFrame, "unsent draft");
-				stdin.write("\r");
 				if (isDraft) {
+					stdin.write("\r");
 					await expectState(() => createThreadResolvers.length > 0, "createThread request");
 					stdin.write("more text");
 					await expectFrame(lastFrame, "more text");
 					stdin.write("\x16");
 					await expectFrame(lastFrame, "2 images staged");
-					stdin.write("\r"); // A second Enter must not queue a send during creation.
-					createThreadResolvers[0]?.({ id: "t-new", title: null });
 				}
+				await flushEffects(async () => {
+					stdin.write("\r"); // In draft, a second Enter must not queue a send during creation.
+					if (isDraft) createThreadResolvers[0]?.({ id: "t-new", title: null });
+					await expectState(() => send.mock.calls.length > 0, "refused send");
+				});
 
 				await expectFrame(lastFrame, "Not connected");
 				const caption = isDraft ? "unsent draft more text" : "unsent draft";
@@ -203,18 +206,9 @@ describe("App draft session (#541)", () => {
 		await expectFrame(lastFrame, PROMPT);
 		stdin.write("first");
 		await expectFrame(lastFrame, "first");
-		// Flush the banner's passive useInput effect as well as the frame.
-		const reactTest = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
-		const previous = reactTest.IS_REACT_ACT_ENVIRONMENT;
-		reactTest.IS_REACT_ACT_ENVIRONMENT = true;
-		try {
-			await act(async () => {
-				stdin.write("\r");
-			});
-		} finally {
-			if (previous === undefined) delete reactTest.IS_REACT_ACT_ENVIRONMENT;
-			else reactTest.IS_REACT_ACT_ENVIRONMENT = previous;
-		}
+		await flushEffects(() => {
+			stdin.write("\r");
+		});
 		await expectFrame(lastFrame, "daemon down");
 		expect(lastFrame() ?? "").toContain("daemon down");
 		expect(mockClient.subscribe).not.toHaveBeenCalled();
