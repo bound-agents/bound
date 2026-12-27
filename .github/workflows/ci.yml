@@ -252,7 +252,8 @@ jobs:
 
       - name: Unit tests
         # Keep diagnostics running if the test step fails or times out.
-        timeout-minutes: 20
+        # Green macOS runs take 17 to 19.5 minutes, so 20 left no headroom.
+        timeout-minutes: 30
         shell: bash
         env:
           TEST_PACKAGES: shared core sync sandbox llm loop agent platforms web client cli less scripts docs
@@ -264,7 +265,7 @@ jobs:
           # intermittently on GitHub's ~2-core, I/O-slow runners — a different
           # set of tests each run (core FTS5 one run, relay agent the next),
           # all TimeoutError, none reproducing. 15s gives slow-but-correct
-          # tests headroom; the 20-minute step cap above still bounds a hang.
+          # tests headroom; the 30-minute step cap above still bounds a hang.
           #
           # Windows keeps a larger ceiling. A previous commit cut it to 15s on
           # the grounds that no Windows test NEEDED more (measured max 5.5s under
