@@ -14,7 +14,7 @@ import {
 	listPendingRateLimitParkTasksForThread,
 } from "@bound/core";
 import type { BackendConfig, LLMBackend, StreamChunk } from "@bound/llm";
-import { LLMError, ModelRouter } from "@bound/llm";
+import { LLMError, ModelRouter, OpenAICompatibleDriver } from "@bound/llm";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { MainAgentLoop } from "../agent-loop";
 import { convertDeltaMessages, type DbMessageRow } from "../agent-loop-utils";
@@ -478,6 +478,60 @@ describe("single-route usage-limit parking (#387)", () => {
 		expect(listPendingRateLimitParkTasksForThread(db, threadId)).toHaveLength(0);
 		expect(named("llm:rate_limit_parked")).toHaveLength(0);
 	}, 20_000);
+
+	describe("a reset quoted in an error without a status (#1015)", () => {
+		const HOUR = 3_600_000;
+
+		/** Run a turn on a real driver whose request fails with `message` and nothing else. */
+		async function runWith(message: string) {
+			const driver = new OpenAICompatibleDriver({
+				baseUrl: "https://provider.test/v1",
+				apiKey: "test",
+				model: "m1",
+				contextWindow: 128_000,
+				fetch: (async () => {
+					throw new Error(message);
+				}) as unknown as typeof fetch,
+			} as never);
+			const router = makeRouter(driver);
+			const before = Date.now();
+			const result = await makeLoop(router).run();
+			const state = router.getRouteHealthState("route-a");
+			if (state.status !== "backoff") throw new Error(`expected a backoff, got ${state.status}`);
+			return {
+				outcome: result.outcome,
+				resetBacked: state.reset_backed === true,
+				kind: state.last_error_kind,
+				pauseHours: Math.round((state.next_trial_at - before) / HOUR),
+				resumes: listPendingRateLimitParkTasksForThread(db, threadId).length,
+			};
+		}
+
+		it.each(['Limit reached for tool "resets in 20d"', "Limit reached for tool 'resets in 2h'"])(
+			"gives the route the normal pause and does not park: %s",
+			async (message) => {
+				const { outcome, ...rest } = await runWith(message);
+				expect(rest).toEqual({
+					resetBacked: false,
+					kind: "rate_limit",
+					pauseHours: 0,
+					resumes: 0,
+				});
+				expect(outcome).not.toBe("parked");
+			},
+			20_000,
+		);
+
+		it("still pauses until the provider's own reset, beside a quoted name", async () => {
+			expect(await runWith('Limit reached for "gpt-6", resets in 2h')).toEqual({
+				outcome: "parked",
+				resetBacked: true,
+				kind: "rate_limit",
+				pauseHours: 2,
+				resumes: 1,
+			});
+		}, 20_000);
+	});
 
 	describe("when every route fails (#973)", () => {
 		const MIN = 60_000;

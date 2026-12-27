@@ -21,6 +21,7 @@ import {
 	readErrorEnvelope,
 	readLimitOpening,
 	stripErrorPrefix,
+	stripQuotations,
 	type UsageLimitCode,
 } from "../usage-limit";
 
@@ -163,17 +164,22 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// APICallError's message first, then the outer wrapper's (a RetryError
 	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
 	// A rejected frame's error message holds the whole frame, quoted text too, so
-	// its reset was read from the frame above. With no status or limit code, only the
-	// opening makes the error a limit, so only the opening gives its reset (#1014).
-	const openings =
-		frame || limit || reportedStatus !== undefined
-			? []
-			: readLimitOpenings([e?.message, (err as Error | null)?.message, responseBody]);
+	// its reset was read from the frame above. With no status or limit code, a listed
+	// opening makes the error a limit, so only that opening gives its reset (#1014).
+	// Without one the agent loop goes by the wording, so all but quotations count (#1015).
+	const isUnmarked = !frame && !limit && reportedStatus === undefined;
+	const messages = [e?.message, (err as Error | null)?.message];
+	const openings = isUnmarked ? readLimitOpenings([...messages, responseBody]) : [];
 	const ownReset = frame
 		? frameReset
-		: openings.length > 0
+		: isUnmarked
 			? (findResetField(parseJson(responseBody), now, 0, false) ??
-				openings.map((text) => parseResetFromText(text, now)).find((at) => at !== undefined))
+				(openings.length > 0
+					? openings.map((text) => parseResetFromText(text, now))
+					: [responseBody, ...messages].map((text) =>
+							findUnquotedReset(parseJson(text) ?? text, now),
+						)
+				).find((at) => at !== undefined))
 			: (parseResetFromBody(responseBody, now) ??
 				(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
 				(source !== err && err instanceof Error
@@ -326,6 +332,20 @@ function readLimitOpenings(texts: unknown[]): string[] {
 		if (typeof own !== "string") return [];
 		return readLimitOpening(stripErrorPrefix(own).replace(/^AI_\w+Error: /, "")) ?? [];
 	});
+}
+
+/** The first reset that the strings of a value state outside quotations. */
+function findUnquotedReset(value: unknown, now: number): number | undefined {
+	if (typeof value === "string") {
+		// Most text states no reset at all, so look for one before taking it apart.
+		if (parseResetFromText(value, now) === undefined) return undefined;
+		return parseResetFromText(stripQuotations(value), now);
+	}
+	for (const nested of Object.values(asRecord(value) ?? {})) {
+		const found = findUnquotedReset(nested, now);
+		if (found !== undefined) return found;
+	}
+	return undefined;
 }
 
 function parseJson(text: unknown): unknown {

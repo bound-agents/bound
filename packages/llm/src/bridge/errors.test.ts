@@ -662,6 +662,68 @@ describe("mapError usage-limit reset times (#265)", () => {
 		});
 	});
 
+	describe("without a status or a listed opening, a quoted reset is ignored (#1015)", () => {
+		const resetOf = (err: Error) => {
+			const { resetsAt } = withNow(() => mapError(err, "p"));
+			return resetsAt === undefined ? undefined : resetsAt - NOW;
+		};
+		const body = (value: unknown) =>
+			apiCallError({ message: "Refused", responseBody: JSON.stringify(value) });
+
+		it.each([
+			'Limit reached for tool "resets in 20d"',
+			"Limit reached for tool 'resets in 20d'",
+			"Limit reached for tool 'it's quota, resets in 20d'",
+			"Limit reached for tool `resets in 20d`",
+			"Limit reached for tool \u201cresets in 20d\u201d",
+			"Limit reached for tool \u2018resets in 20d\u2019",
+			"Limit reached for tool \u00abresets in 20d\u00bb",
+			'Limit reached for tool "a \\"b\\" resets in 20d"',
+			'Limit reached for tool "resets in 20d',
+			'LLMError: p request failed: Limit reached for tool "resets in 20d"',
+			'{"message":"Limit reached for tool \\"resets in 20d\\""}',
+			"Tool 'usage limit reached, resets in 4h' not found",
+			'Upstream error: {"message":"Limit reached for tool \\"resets in 20d\\""}',
+		])("ignores it in a message: %s", (message) => {
+			expect(resetOf(new Error(message))).toBeUndefined();
+		});
+
+		it.each([
+			'Limit reached for "gpt-6", resets in 2h',
+			'Limit reached for tool "resets in 20d", resets in 2h',
+			"Sorry, you've exceeded your weekly rate limit. It resets in 2h",
+			"Your users' usage limit is reached, resets in 2h",
+			"weekly limit hit, resets in 2h",
+			`{"error":{"message":"Sorry, you've hit the weekly limit. It resets in 2h"}}`,
+			'Upstream error: {"error":{"message":"Sorry, weekly limit hit, resets in 2h"}}',
+			"Error code: 429 - {'error': {'message': 'Slow down. The rate limit resets in 2h', 'code': 1}}",
+			'"Sorry, weekly limit hit, resets in 2h"',
+		])("keeps the provider's own: %s", (message) => {
+			expect(resetOf(new Error(message))).toBe(7_200_000);
+		});
+
+		it("reads a body the same way, and its reset fields always", () => {
+			const message = 'Limit reached for tool "resets in 20d"';
+			expect(resetOf(body({ error: { message } }))).toBeUndefined();
+			expect(resetOf(body({ error: { message, resets_in_seconds: 60 } }))).toBe(60_000);
+			expect(resetOf(body({ error: { message: "Limit reached", detail: "Resets in 2h" } }))).toBe(
+				7_200_000,
+			);
+			// Deeper than the fields are searched.
+			expect(resetOf(body({ a: { b: { c: { d: { e: "Limit reached, resets in 2h" } } } } }))).toBe(
+				7_200_000,
+			);
+		});
+
+		it("still counts it beside a limit status", () => {
+			const err = apiCallError({
+				message: 'Rate limit exceeded for tool "resets in 20d"',
+				statusCode: 429,
+			});
+			expect(resetOf(err)).toBe(20 * 24 * 3_600_000);
+		});
+	});
+
 	it("leaves resetsAt undefined when the provider sends nothing", () => {
 		const mapped = mapError(
 			apiCallError({ message: "Internal Server Error", statusCode: 500 }),

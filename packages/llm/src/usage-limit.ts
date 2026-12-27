@@ -252,6 +252,29 @@ export function readLimitOpening(text: string): string | undefined {
 	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
 }
 
+/**
+ * A quotation, up to its closing mark. A single quote inside a word is an apostrophe.
+ * An unclosed quotation runs to the end, except after a single quote, whose closing mark
+ * is looked for in the next 2,000 characters so that a long text stays cheap to read.
+ */
+const QUOTATION =
+	/"((?:\\.|[^"\\])*)(?:"|\\?$)|`([^`]*)(?:`|$)|[\u201c\u201e]([^\u201c\u201d]*)(?:[\u201c\u201d]|$)|\u00ab([^\u00bb]*)(?:\u00bb|$)|(?<![\p{L}\p{N}])'((?:\\.|[^\\]){0,2000}?)'(?![\p{L}\p{N}])|\u2018(.{0,2000}?)\u2019(?![\p{L}\p{N}])/gsu;
+/** What stands between the key and the value of a field in JSON, or in a printed Python dict. */
+const FIELD_SEPARATOR = /["']\s{0,4}:\s{0,4}$/;
+
+/**
+ * Text without what it quotes (#1015). The value of a printed field is not a quotation,
+ * so it stays, without the quotations inside it.
+ */
+export function stripQuotations(text: string): string {
+	return text.replace(QUOTATION, (match: string, ...args: unknown[]) => {
+		const offset = args.find((arg): arg is number => typeof arg === "number") ?? 0;
+		if (!FIELD_SEPARATOR.test(text.slice(Math.max(0, offset - 9), offset))) return '"';
+		const value = args.find((arg): arg is string => typeof arg === "string") ?? match;
+		return `"${stripQuotations(value.replace(/\\(["'\\])/g, "$1"))}"`;
+	});
+}
+
 /** What the drivers, the SDK's retries and a relay put before the original text. */
 const ERROR_PREFIX =
 	/^(?:(?:LLM|Type|Timeout)?Error: )*(?:[\w-]+ request failed: )?(?:Failed after \d+ attempts?\. Last error: )?/;
