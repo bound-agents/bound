@@ -73,6 +73,7 @@ export {
 	type RefusalCaptureStore,
 	withRefusalCapture,
 } from "./refusal-capture";
+export { isRouteFault, isUnsendableRequest, namesRetentionMode } from "./route-fault";
 export type { RouteRequest } from "./route-request";
 export { type OAuthTokenStoreProvider, resolveTokenStorePath } from "./token-store-path";
 export type {

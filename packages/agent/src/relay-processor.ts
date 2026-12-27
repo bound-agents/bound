@@ -52,7 +52,15 @@ import type {
 	StreamChunk,
 	StreamChunkPayload,
 } from "@bound/llm";
-import { isDecisionModality, LLMError, LLMRefusalError, type ModelRouter } from "@bound/llm";
+import {
+	isDecisionModality,
+	isRouteFault,
+	LLMError,
+	LLMRefusalError,
+	type ModelRouter,
+	namesRetentionMode,
+	type RouteRequest,
+} from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import type { PlatformMcpRegistry } from "@bound/platforms";
 import {
@@ -2478,44 +2486,43 @@ export class RelayProcessor {
 	 * AND relayed outcomes). The executor is the only host that sees the provider's
 	 * answer, so it is the only host that can record it truthfully.
 	 *
-	 * Recorded: a completed stream (success) and classified provider failures
-	 * (rate limit, auth, driver bug, server). NOT recorded: a requester
-	 * cancellation, a model refusal (R-RT15 — the provider answered), a 413
-	 * payload-too-large (request-scoped; the route is healthy), and a
-	 * transport-class error (no provider status; the fault may sit anywhere on the
-	 * path and is not evidence about the provider route). A 401/403 first tries
-	 * the backend's token refresh; a successful refresh leaves the route healthy.
+	 * It is recorded through the request opened before the backend call, by the same
+	 * ownership rule as a local turn (#1003): requests that fail together count once,
+	 * and a late result never settles a newer pause or another request's trial.
+	 *
+	 * Recorded: a completed stream (success) and a failure the route is to blame for
+	 * ({@link isRouteFault}). NOT recorded: a requester cancellation, a model refusal
+	 * (R-RT15 — the provider answered), a request the provider or the SDK rejects
+	 * (the peer could otherwise block the route for everyone), and a transport-class
+	 * error (no provider status; the fault may sit anywhere on the path and is not
+	 * evidence about the provider route). A 401/403 first tries the backend's token
+	 * refresh, up to its deadline or a cancellation; a successful refresh leaves the
+	 * route healthy.
 	 */
 	private async recordExecutorOutcome(
+		routeRequest: RouteRequest,
 		backendId: string,
-		outcome: { ok: true } | { ok: false; error: unknown },
+		outcome:
+			| { ok: true }
+			| { ok: false; error: unknown; signal: AbortSignal; request: readonly unknown[] },
 	): Promise<void> {
-		const router = this.modelRouter;
-		if (!router) return;
 		try {
 			if (outcome.ok) {
-				router.recordRouteSuccess(backendId);
+				routeRequest.recordRouteSuccess(backendId);
 				return;
 			}
-			const error = outcome.error;
+			const { error, signal } = outcome;
 			if (error instanceof LLMRefusalError) return;
 			const errorKind = classifyRouteError(error);
-			// Transport faults are not evidence about the provider route; a 413 is
-			// request-scoped (the route answered and is healthy).
 			if (errorKind === "transport" || errorKind === "payload_too_large") return;
+			if (!isRouteFault(error, errorKind)) return;
+			// This class rests on wording alone, which a provider may only be quoting.
+			if (errorKind === "model_unavailable" && namesRetentionMode(outcome.request)) return;
 			if (errorKind === "auth") {
-				const backend = router.tryGetBackend(backendId);
-				if (backend?.refreshAuth) {
-					let refreshed = false;
-					try {
-						refreshed = await backend.refreshAuth();
-					} catch {
-						refreshed = false;
-					}
-					if (refreshed) return;
-				}
+				const refreshed = await routeRequest.refreshAuth(signal);
+				if (refreshed || signal.aborted) return;
 			}
-			router.recordRouteFailure(backendId, {
+			routeRequest.recordRouteFailure(backendId, {
 				errorKind,
 				retryAfterMs: getLlmRetryAfterMs(error),
 			});
@@ -3493,6 +3500,7 @@ export class RelayProcessor {
 		resolvedModelId: string,
 		decision: NonNullable<InferenceRequestPayload["decision"]>,
 		decide: NonNullable<LLMBackend["decide"]>,
+		routeRequest: RouteRequest,
 	): Promise<void> {
 		const abortController = new AbortController();
 		this.activeInferenceStreams.set(entry.id, abortController);
@@ -3561,13 +3569,18 @@ export class RelayProcessor {
 			this.writeStreamChunk(entry, "stream_end", streamId, seq++, [done]);
 			span.setAttribute("llm.usage.input_tokens", result.usage.input_tokens);
 			span.setStatus({ code: SpanStatusCode.OK });
-			await this.recordExecutorOutcome(resolvedModelId, { ok: true });
+			await this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
 		} catch (err) {
 			const error = err instanceof Error ? err : new Error(String(err));
 			span.recordException(error);
 			span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
 			if (!abortController.signal.aborted) {
-				await this.recordExecutorOutcome(resolvedModelId, { ok: false, error: err });
+				await this.recordExecutorOutcome(routeRequest, resolvedModelId, {
+					ok: false,
+					error: err,
+					signal: abortController.signal,
+					request: [decision],
+				});
 			}
 			this.logger.error("[relay] Decision failed", {
 				model: payload.model,
@@ -3685,6 +3698,9 @@ export class RelayProcessor {
 			);
 			return;
 		}
+		// The request's claim on this host's route health, opened in the same tick as the
+		// backend call. A peer's request never holds a trial: only this host claims one.
+		const openRequest = () => router.openRouteRequest({ keys: [resolvedModelId], backend });
 		if (payload.decision && decide) {
 			await this.executeDecision(
 				entry,
@@ -3693,6 +3709,7 @@ export class RelayProcessor {
 				resolvedModelId,
 				payload.decision,
 				decide,
+				openRequest(),
 			);
 			return;
 		}
@@ -3805,6 +3822,7 @@ export class RelayProcessor {
 			bufferBytes = 0;
 			lastFlushTime = Date.now();
 		};
+		const routeRequest = openRequest();
 
 		// Set up scoped trace collector if trace context is present (AC5.2, AC5.3)
 		const runInferenceWithTracing = async (): Promise<void> => {
@@ -3950,7 +3968,7 @@ export class RelayProcessor {
 			} else {
 				// Normal completion — final flush as stream_end (AC3.3)
 				flush(true);
-				await this.recordExecutorOutcome(resolvedModelId, { ok: true });
+				await this.recordExecutorOutcome(routeRequest, resolvedModelId, { ok: true });
 			}
 		};
 
@@ -3998,7 +4016,12 @@ export class RelayProcessor {
 			// A requester cancel aborts the provider stream; the resulting error says
 			// nothing about the provider route, so it never touches route health.
 			if (!abortController.signal.aborted) {
-				await this.recordExecutorOutcome(resolvedModelId, { ok: false, error: err });
+				await this.recordExecutorOutcome(routeRequest, resolvedModelId, {
+					ok: false,
+					error: err,
+					signal: abortController.signal,
+					request: [payload, messages],
+				});
 			}
 			this.logger.error("[relay] Inference failed", {
 				model: payload.model,

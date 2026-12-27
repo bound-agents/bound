@@ -1136,6 +1136,83 @@ describe("a relayed heartbeat (#997)", () => {
 			expect(router.getRouteHealthState(A)).not.toMatchObject(BUSY);
 		});
 
+		describe("with several candidate hosts (#1003)", () => {
+			/** An error without provider fields: the relay moves on, and older peers send no more. */
+			async function failHost(index: number, error: string) {
+				const { stream_id, target_site_id } = await request(index);
+				write(stream_id, target_site_id, "error", 0, { error, retriable: true });
+			}
+			const UNREACHABLE = "Error: getaddrinfo ENOTFOUND provider.invalid";
+
+			it("restores the route that served", async () => {
+				const router = trialRouter("peer-a", "peer-b");
+				const pending = post(router);
+				const served = await serve(0, driver(ok).backend);
+				expect((await pending).status).toBe(200);
+				expect(router.getRouteHealthState(`${served}:a:m1`).status).toBe("healthy");
+				expect(router.getRouteHealthState(A).status).toBe(
+					served === "peer-a" ? "healthy" : "half_open",
+				);
+			});
+
+			it("records the host that failed first and restores the one that served", async () => {
+				const router = remoteRouter("peer-a", "peer-b");
+				const pending = post(router);
+				await failHost(0, UNREACHABLE);
+				expect(await serve(1, driver(ok).backend)).toBe("peer-b");
+				expect((await pending).status).toBe(200);
+				expect(router.getRouteHealthState(A)).toMatchObject({
+					status: "backoff",
+					consecutive_failures: 1,
+				});
+				expect(router.getRouteHealthState(B).status).toBe("healthy");
+			});
+
+			it("backs off a trial host that failed before another one served", async () => {
+				const router = trialRouter("peer-a", "peer-b");
+				const pending = post(router);
+				const first = await request(0);
+				await failHost(0, UNREACHABLE);
+				await serve(1, driver(ok).backend);
+				expect((await pending).status).toBe(200);
+				expect(router.getRouteHealthState(`${first.target_site_id}:a:m1`).status).toBe("backoff");
+				expect(router.getRouteHealthState(A)).not.toMatchObject(BUSY);
+			});
+
+			it("records a host that timed out before another one served", async () => {
+				const router = remoteRouter("peer-a", "peer-b");
+				const realSetInterval = globalThis.setInterval;
+				// Only the first host's deadlines are short: its request is the only one so far.
+				const intervals = spyOn(globalThis, "setInterval").mockImplementation(((
+					run: () => void,
+					ms = 0,
+				) =>
+					realSetInterval(
+						run,
+						ms >= 60_000 && requests().length <= 1 ? 20 : ms,
+					)) as unknown as typeof setInterval);
+				try {
+					const pending = post(router);
+					await serve(1, driver(ok).backend);
+					expect((await pending).status).toBe(200);
+				} finally {
+					intervals.mockRestore();
+				}
+				expect(router.getRouteHealthState(A).status).toBe("backoff");
+				expect(router.getRouteHealthState(B).status).toBe("healthy");
+			});
+
+			it("does not blame a host that only lacks the model", async () => {
+				const router = trialRouter("peer-a", "peer-b");
+				const pending = post(router);
+				await failHost(0, "Model not available on this host: m1");
+				await serve(1, driver(ok).backend);
+				expect((await pending).status).toBe(200);
+				expect(router.getRouteHealthState(A).status).not.toBe("backoff");
+				expect(router.getRouteHealthState(A)).not.toMatchObject(BUSY);
+			});
+		});
+
 		it("counts a failed request once and only for the route that failed", async () => {
 			const router = remoteRouter("peer-a", "peer-b");
 			const { backend } = driver(fail(503));

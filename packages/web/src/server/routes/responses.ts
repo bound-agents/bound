@@ -5,6 +5,7 @@ import {
 	getRelayAttemptInfo,
 	openRouteRequest,
 	priceTurn,
+	type RelayMetadataRef,
 	relayHostRouteKey,
 	resolveModel,
 	withRouteTrialSettlement,
@@ -22,8 +23,11 @@ import {
 	isContextLengthText,
 	isModelOutputChunk,
 	isModelRouteUnavailableError,
+	isRouteFault,
+	isUnsendableRequest,
 	LLMError,
 	LLMRefusalError,
+	namesRetentionMode,
 } from "@bound/llm";
 import type { ContextSegment, Logger, TypedEventEmitter } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
@@ -210,9 +214,10 @@ export function createResponsesRoutes(
 		let routeRequest = openRouteRequest(modelRouter, current);
 		// A rejected credential was replaced, so the failure no longer counts.
 		let refreshed = false;
+		// Which host served the last relay attempt, and which failed before it (#1003).
+		const relayRef: RelayMetadataRef = {};
 		// `messages` as well as the body: tool arguments are escaped JSON in the body.
-		const callerNamesRetention = () =>
-			/data retention mode/i.test(JSON.stringify([body, messages]));
+		const callerNamesRetention = () => namesRetentionMode([body, messages]);
 		const failedRouteIds = new Set<string>();
 
 		const createStream = (): AsyncIterable<StreamChunk> => {
@@ -272,6 +277,7 @@ export function createResponsesRoutes(
 				payload,
 				active.hosts,
 				c.req.raw.signal,
+				relayRef,
 			);
 		};
 
@@ -324,25 +330,29 @@ export function createResponsesRoutes(
 				if (info.errorKind === "model_unavailable" && callerNamesRetention()) return;
 				routeRequest.recordRouteFailure(key, info);
 			};
+			const recordRelayFailures = (outcomes: NonNullable<RelayMetadataRef["failedAttempts"]>) => {
+				for (const outcome of outcomes) {
+					if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+					recordFailure(outcome.routeKey, outcome, outcome.error);
+				}
+			};
 			return withRouteTrialSettlement(
 				observed(),
 				{
 					releaseRouteTrial: () => routeRequest.releaseRouteTrial(),
 					recordRouteSuccess: () => {
-						// With several hosts the relay does not say which one served, so the
-						// trial is only released.
-						const isKnown = active.kind === "local" || active.hosts.length === 1;
-						if (isKnown) routeRequest.recordRouteSuccess(routeKey);
+						if (active.kind === "remote") recordRelayFailures(relayRef.failedAttempts ?? []);
+						// With several hosts, only the relay knows which one served.
+						const served =
+							active.kind === "remote" && active.hosts.length > 1 ? relayRef.routeKey : routeKey;
+						if (served !== undefined) routeRequest.recordRouteSuccess(served);
 						routeRequest.releaseRouteTrial();
 					},
 					recordRouteFailure: (_key, info) => {
 						if (active.kind === "local") {
 							if (!refreshed) recordFailure(routeKey, info, lastError);
 						} else {
-							for (const outcome of getRelayAttemptInfo(lastError)?.outcomes ?? []) {
-								if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
-								recordFailure(outcome.routeKey, outcome, outcome.error);
-							}
+							recordRelayFailures(getRelayAttemptInfo(lastError)?.outcomes ?? []);
 						}
 						// Frees a claimed trial that recorded nothing; otherwise a no-op.
 						routeRequest.releaseRouteTrial();
@@ -1512,109 +1522,6 @@ const RESPONSES_MAX_TRANSIENT_RETRIES = 2;
 const RESPONSES_RETRY_BASE_MS = 1000;
 /** The longest stated wait to sit out while the caller's request stays open (#994). */
 const RESPONSES_MAX_RETRY_WAIT_MS = 30_000;
-
-/** SDK errors about the request's own values, raised before anything is sent. */
-const UNSENDABLE_ERROR_NAMES: ReadonlySet<unknown> = new Set([
-	"AI_UnsupportedFunctionalityError",
-	"AI_InvalidPromptError",
-	"AI_InvalidArgumentError",
-	"AI_InvalidDataContentError",
-	"AI_InvalidMessageRoleError",
-	"AI_MessageConversionError",
-	"AI_MissingToolResultsError",
-	"AI_NoSuchProviderReferenceError",
-]);
-/** `AI_InvalidArgumentError` is also raised for these backend settings. */
-const BACKEND_ARGUMENTS: ReadonlySet<unknown> = new Set(["region", "baseURL", "apiKey/authToken"]);
-
-/** What the drivers, the SDK's retries and a relay put before the original text. */
-const ERROR_PREFIX =
-	/^(?:(?:LLM|Type|Timeout)?Error: )*(?:[\w-]+ request failed: )?(?:Failed after \d+ attempts?\. Last error: )?/;
-/** The same errors by wording, for a relayed error, which keeps only its text. */
-const UNSENDABLE_TEXT = new RegExp(
-	[
-		"^Invalid (?:argument for parameter |prompt: |data content|message role: )",
-		"^invalid [\\w-]+ provider options",
-		"^'[^]*' functionality not supported",
-		"^Unsupported (?:image|file|video) mime type: ",
-		"^Tool results? (?:is|are) missing for tool calls? ",
-		"^(?:Audio|Video) understanding is only supported by ",
-		"^OpenAI (?:Responses API audio|video) understanding ",
-		"^Raw PCM audio requires ",
-	].join("|"),
-);
-/** Error codes of a connection that failed: sockets, DNS, TLS, and Bun's own names. */
-const CONNECTION_CODE =
-	"(?:E(?:NOTFOUND|AI_AGAIN|CONNREFUSED|CONNRESET|CONNABORTED|NETUNREACH|HOSTUNREACH|PIPE|TIMEDOUT|PROTO)|UND_ERR_(?:SOCKET|(?:CONNECT|HEADERS|BODY)_TIMEOUT)|(?:CERT|ERR_TLS|ERR_SSL|UNABLE_TO|DEPTH_ZERO|SELF_SIGNED)_[A-Z_]+|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)";
-const IS_CONNECTION_CODE = new RegExp(`^${CONNECTION_CODE}$`);
-/** The same codes where the runtime and `mapError` put them, since a relay keeps only text. */
-const CONNECTION_TEXT = new RegExp(
-	`^(?:Cannot connect to API: |(?:(?:Failed to process successful response|fetch failed|terminated) — )?(?:getaddrinfo )?${CONNECTION_CODE}\\b)`,
-);
-/** Bound's and the runtime's own deadlines. */
-const DEADLINE_TEXT =
-	/^(?:Remote inference timed out |bound: no inference response headers |The operation timed out\.?$)/;
-/** Credential and certificate errors that no request can cause. */
-const CREDENTIAL_TEXT = new RegExp(
-	[
-		"^AWS (?:credential|SigV4)",
-		"^(?:token (?:refresh|exchange|response) |id_token |invalid JWT)",
-		"^Copilot (?:login expired|account lookup|chat is not enabled)",
-		"^(?:[\\w-]+ ){1,3}API key is missing",
-		"^(?:unknown |self[- ]signed )?certificate\\b",
-		"^unable to (?:verify|get) [\\w ]*certificate",
-	].join("|"),
-	"i",
-);
-
-function originalText(err: unknown): string {
-	return (err instanceof Error ? err.message : String(err)).replace(ERROR_PREFIX, "");
-}
-
-/** The AI SDK refused the request's own values, so no provider saw it (#1000). */
-function isUnsendableRequest(err: unknown): boolean {
-	if (err instanceof LLMError && err.statusCode !== undefined) return false;
-	let current = err;
-	for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
-		if (UNSENDABLE_ERROR_NAMES.has(current.name)) {
-			return !BACKEND_ARGUMENTS.has((current as { argument?: unknown }).argument);
-		}
-		current = current.cause;
-	}
-	return UNSENDABLE_TEXT.test(originalText(err));
-}
-
-function hasConnectionCode(err: unknown): boolean {
-	let current = err;
-	for (let depth = 0; depth < 6 && current instanceof Error; depth++) {
-		if (IS_CONNECTION_CODE.test(String((current as { code?: unknown }).code))) return true;
-		current = current.cause;
-	}
-	return false;
-}
-
-/**
- * Whether a failure may pause the route (#1000): by its status, a connection error
- * code, a deadline, or a listed credential error. `mapError` gives a structured limit
- * a 429. Anything else pauses nothing: a wrong pause blocks the model for everyone,
- * while a missing one costs each request its own failed attempt.
- */
-function isRouteFault(err: unknown, errorKind: string): boolean {
-	if (errorKind === "model_unavailable") return true;
-	const { statusCode, wordingIgnored } =
-		err instanceof LLMError ? err : { statusCode: undefined, wordingIgnored: undefined };
-	if (statusCode !== undefined && statusCode >= 300) {
-		// In a stream the SDK gives any error code it does not know a 500, including
-		// codes for a bad request, so there a 500 says nothing.
-		if (statusCode === 500) return !wordingIgnored;
-		return [401, 402, 403, 429].includes(statusCode) || statusCode > 500;
-	}
-	// The provider wrote this message, and it may be quoting the caller.
-	if (wordingIgnored) return false;
-	if (hasConnectionCode(err)) return true;
-	const text = originalText(err);
-	return CONNECTION_TEXT.test(text) || DEADLINE_TEXT.test(text) || CREDENTIAL_TEXT.test(text);
-}
 
 /** A rejected credential, unless the provider says the account lacks the model (#651). */
 function isAuthFailure(err: unknown): boolean {

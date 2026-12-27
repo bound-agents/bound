@@ -186,9 +186,12 @@ Until the pause ends, Bound uses another route for the model if there is one. Ot
 `503`, except that it still tries a route on another host unless the provider stated when the limit
 resets. Requests that fail together count as one failure, so they don't make the pause longer.
 
-A canceled or invalid request doesn't pause the route. Neither does an error that doesn't clearly
-come from the route, such as an unspecified error that the provider reports after it starts to
-respond.
+When several hosts can serve the model and one of them fails before another answers, Bound pauses
+only the route on the host that failed.
+
+A canceled or invalid request doesn't pause the route, on this host or on the host that runs it.
+Neither does an error that doesn't clearly come from the route, such as an unspecified error that
+the provider reports after it starts to respond.
 
 ## Model resolution
 

@@ -98,7 +98,8 @@ interface HealthCalls {
 	failure: Array<{ id: string; errorKind: string }>;
 }
 
-function harness(backends: Array<[string, LLMBackend]>, logicalModel?: string) {
+/** `paused` starts every route in a pause, since a success on a healthy route records nothing. */
+function harness(backends: Array<[string, LLMBackend]>, logicalModel?: string, paused = false) {
 	const router = new ModelRouter(
 		new Map(backends),
 		backends[0]?.[0] ?? "",
@@ -110,6 +111,7 @@ function harness(backends: Array<[string, LLMBackend]>, logicalModel?: string) {
 			backends.map(([id]) => [id, { routeId: `target-site:test:${id}`, reasoningOrigin: id }]),
 		),
 	);
+	if (paused) for (const [id] of backends) router.recordRouteFailure(id, { errorKind: "server" });
 	const health: HealthCalls = { success: [], failure: [] };
 	const recordSuccess = router.recordRouteSuccess.bind(router);
 	const recordFailure = router.recordRouteFailure.bind(router);
@@ -177,7 +179,11 @@ function rows(kind: string, column: "stream_id" | "ref_id", value: string) {
 describe("RelayProcessor - relayed decide()", () => {
 	it("answers with one stream_end done frame: input-only usage, priced cost, decision payload", async () => {
 		const seen: DecisionParams[] = [];
-		const { processor, health } = harness([["jev", decisionBackend(async () => ANSWER, seen)]]);
+		const { processor, health } = harness(
+			[["jev", decisionBackend(async () => ANSWER, seen)]],
+			undefined,
+			true,
+		);
 		const id = randomUUID();
 		const streamId = randomUUID();
 		insertWork({ id, kind: "inference", streamId, payload: decisionRequest("jev") });
@@ -449,6 +455,7 @@ async function dispatchMixed(requestsDecision: boolean, model: string, routeId?:
 			["z-decision", decisionBackend(async () => ANSWER, decide)],
 		],
 		"mixed",
+		true,
 	);
 	const id = randomUUID();
 	const streamId = randomUUID();
