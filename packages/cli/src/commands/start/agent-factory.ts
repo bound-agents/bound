@@ -733,10 +733,8 @@ export function createAgentLoopFactory(
 		// and is shared across all invocations on this host.
 		const auxLoopRunner: ToolContext["auxLoopRunner"] = async (params) => {
 			if (!auxCap.acquire()) {
-				return {
-					summary: `Error: concurrent auxiliary agent cap reached (${auxCap.capacity}). Wait for in-flight invocations to complete before invoking again.`,
-					error: "concurrent-cap",
-				};
+				const reason = `${auxCap.capacity} auxiliary agents started by this agent are already running, which is the limit. Invoke it again when one of them has finished.`;
+				return { summary: `Error: ${reason}`, error: reason, notStarted: true };
 			}
 			try {
 				return await rawAuxLoopRunner(params);

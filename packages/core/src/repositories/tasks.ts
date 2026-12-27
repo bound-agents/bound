@@ -157,6 +157,39 @@ export function listPendingRateLimitParkTasksForThread(
 	);
 }
 
+/**
+ * Usage-limit resumes not completed or cancelled here whose thread row this host
+ * does not have (#974). They may have ended where the thread is.
+ */
+export function listRateLimitParkTasksWithoutThread(db: Database): Array<
+	Pick<Task, "id" | "thread_id" | "next_run_at" | "claimed_by"> & {
+		status: string;
+		consecutive_failures: number | null;
+	}
+> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select(["id", "thread_id", "next_run_at", "status", "claimed_by", "consecutive_failures"])
+			.where("type", "=", "deferred")
+			.where("status", "in", ["pending", "claimed", "running", "failed"])
+			.where("deleted", "=", 0)
+			.where("trigger_spec", "like", '%"reason":"rate_limit_park"%')
+			.where("thread_id", "is not", null)
+			.where((eb) =>
+				eb.not(
+					eb.exists(
+						eb
+							.selectFrom("threads")
+							.select("threads.id")
+							.whereRef("threads.id", "=", "tasks.thread_id"),
+					),
+				),
+			),
+	);
+}
+
 export function findRunningTaskIdForThread(db: Database, threadId: string): { id: string } | null {
 	return getOne(
 		db,

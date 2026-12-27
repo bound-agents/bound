@@ -12,6 +12,32 @@ import {
 } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { BOUND_NAMESPACE, deterministicUUID, formatError, SYSTEM_TASK_OWNER } from "@bound/shared";
+import { parseRateLimitParkSpec } from "./rate-limit-park";
+
+/** How long each host is offered a due usage-limit resume before the next one is. */
+const RESUME_OFFER_MS = 5 * 60 * 1000;
+
+/**
+ * The host that should run a usage-limit resume (#974). The rendezvous order
+ * applies, moving on every {@link RESUME_OFFER_MS}: a host without the thread row
+ * stays silent, so no peer can tell that it passed. The first turn must stay equal
+ * to {@link selectFiringHost}, which builds up to v0.0.356 use for every turn;
+ * otherwise both builds, or neither, would pick the resume.
+ */
+function selectResumeHost(
+	task: Task,
+	firingKey: string,
+	candidates: FiringCandidateHost[],
+): string | null {
+	const overdue = Math.max(0, Date.now() - Date.parse(task.next_run_at ?? "")) || 0;
+	let skip = Math.floor(overdue / RESUME_OFFER_MS) % candidates.length;
+	let left = candidates;
+	for (; skip > 0; skip--) {
+		const passed = selectFiringHost(firingKey, left);
+		left = left.filter((host) => host.siteId !== passed);
+	}
+	return selectFiringHost(firingKey, left);
+}
 
 /**
  * Deterministic idempotency key for a single task firing, stable across hosts.
@@ -270,7 +296,9 @@ export function shouldDispatchHere(
 		return true;
 	}
 
-	const winner = selectFiringHost(firingKey, candidates);
+	const winner = parseRateLimitParkSpec(task.trigger_spec)
+		? selectResumeHost(task, firingKey, candidates)
+		: selectFiringHost(firingKey, candidates);
 	if (winner === siteId) return true;
 	if (winner === null) return true;
 	return hasUnreplicatedLocalTaskChange(db, task.id, siteId, winner, ackGraceMs);

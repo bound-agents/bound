@@ -467,6 +467,20 @@ describe("Native Aux Tool (invoke slice)", () => {
 			expect(res.metadata.aux_dispatch_rejected).toBeUndefined();
 		});
 
+		it("says that a capped aux did not start, without ending a Yard run (#974)", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					auxLoopRunner: async () => ({ summary: "", error: "too many", notStarted: true }),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			const out = await exec({ action: "invoke", name: "tama", instructions: "edit" });
+			const res = out as { content: string; metadata: Record<string, unknown> };
+			expect(res.content).toBe("Error: auxiliary agent 'tama' did not start: too many");
+			expect(res.metadata.aux_dispatch_rejected).toBeUndefined();
+		});
+
 		it("returns error summary when loop runner errors", async () => {
 			const exec = getExecute(
 				createAuxTool({

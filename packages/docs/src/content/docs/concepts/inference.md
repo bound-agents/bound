@@ -176,7 +176,9 @@ disabled and serving the model from another route is also a valid choice.
 
 When a usage or rate limit hits the only route left for a model and the provider reports a reset
 time, the turn parks until the reset and then resumes. Sending a message, switching models, or
-cancelling the thread drops the pending resume.
+cancelling the thread drops the pending resume. A host that does not have the thread yet waits for
+it to sync, and raises an advisory after a day. If the turn has not resumed by then, send a message
+on the thread to continue the work.
 
 If every route for a known model is in backoff, drained, or on an offline host, the turn reports
 each route's state. Interactive threads keep retrying until a route recovers, the operator

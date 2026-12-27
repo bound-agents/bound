@@ -156,6 +156,8 @@ export interface ToolContext {
 		error?: string;
 		/** The runner refused to start the errand (e.g. no bindable client session, #295). */
 		rejected?: boolean;
+		/** Too many auxes were running, so this one never started (#974). Catchable in a Yard. */
+		notStarted?: boolean;
 		/** The errand's loop ended `aborted` because the parent loop was cancelled. */
 		aborted?: boolean;
 	}>;

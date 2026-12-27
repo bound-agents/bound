@@ -75,6 +75,7 @@ export * from "./queries/recovery-state";
 export * from "./queries/thread-cost";
 export * from "./queries/thread-user-display-name";
 export * from "./queries/threads-directory-listing";
+export * from "./resume-waits";
 export * from "./rss-feeds";
 export * from "./semantic-memory";
 export * from "./skill-toggles";

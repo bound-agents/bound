@@ -59,11 +59,16 @@ const DONE: StreamChunk = {
 	},
 };
 
-type Mode = "background" | "foreground" | "yard";
+type Mode = "background" | "foreground" | "yard" | "crowd";
 
 /** Runs the aux in a settled `all()` and returns the entries. */
 const YARD_PROGRAM = `function* main() {
 	return yield all([aux("worker", "ERRAND")], { errors: "settled" });
+}`;
+
+/** One aux more than may run at once. */
+const CROWD_PROGRAM = `function* main() {
+	return yield all(Array.from({ length: 21 }, () => aux("worker", "ERRAND")), { errors: "settled" });
 }`;
 
 /** The parent: starts the aux once, then answers. */
@@ -72,16 +77,19 @@ class ParentModel implements LLMBackend {
 	async *chat(params?: unknown): AsyncGenerator<StreamChunk> {
 		const request = JSON.stringify(params ?? null);
 		if (request.includes('"name":"aux"') && !request.includes("ERRAND")) {
-			const name = this.mode === "yard" ? "yard" : "aux";
+			const inYard = this.mode === "yard" || this.mode === "crowd";
+			const name = inYard ? "yard" : "aux";
 			const args =
-				this.mode === "yard"
-					? { program: YARD_PROGRAM }
-					: {
-							action: "invoke",
-							name: "worker",
-							instructions: "ERRAND",
-							background: this.mode === "background",
-						};
+				this.mode === "crowd"
+					? { program: CROWD_PROGRAM, budget: { timeout_seconds: 60, concurrency: 21 } }
+					: inYard
+						? { program: YARD_PROGRAM }
+						: {
+								action: "invoke",
+								name: "worker",
+								instructions: "ERRAND",
+								background: this.mode === "background",
+							};
 			yield { type: "tool_use_start", id: "call_1", name };
 			yield { type: "tool_use_args", id: "call_1", partial_json: JSON.stringify(args) };
 			yield { type: "tool_use_end", id: "call_1" };
@@ -96,11 +104,14 @@ class ParentModel implements LLMBackend {
 /** The aux thread's model. Records which agent each turn ran as. */
 class AuxModel implements LLMBackend {
 	turns: string[] = [];
+	/** Holds every turn until it resolves. */
+	gate: () => Promise<void> = async () => {};
 	constructor(private readonly resetsAt?: number) {}
 	async *chat(params?: unknown): AsyncGenerator<StreamChunk> {
 		const request = JSON.stringify(params ?? null);
 		const persona = request.includes(PERSONA) ? "worker" : "main persona";
 		this.turns.push(request.includes('"name":"task"') ? `${persona}, main tools` : persona);
+		await this.gate();
 		if (this.resetsAt !== undefined)
 			throw new LLMError("Usage limit reached", "p", 429, undefined, undefined, this.resetsAt);
 		yield { type: "text", content: "resumed work" };
@@ -341,6 +352,28 @@ describe("a failed errand the parent waits for (#973)", () => {
 		expect(JSON.parse(toldParent(db)[0]).result).toEqual([
 			{ status: "fulfilled", value: "resumed work" },
 		]);
+	}, 20_000);
+
+	it("says that an aux over the concurrent limit did not start, why and what to do (#974)", async () => {
+		const db = makeDb();
+		const aux = new AuxModel();
+		const host = await startHost(db, OWNER, new ParentModel("crowd"), aux);
+		// The first to report is the refused one: the rest wait for it.
+		aux.gate = () => until(() => host.reports() >= 1, "one aux refused");
+		enqueueMessage(db, "go", PARENT);
+		host.eventBus.emit("notify:enqueued", { thread_id: PARENT });
+		await until(() => host.reports() === 21, "all auxes reported");
+		await host.quiet();
+		expect(aux.turns).toHaveLength(20);
+		const entries = JSON.parse(toldParent(db)[0]).result as Array<{ status: string }>;
+		const refused = entries.filter((entry) => entry.status === "rejected");
+		expect(entries).toHaveLength(21);
+		expect(refused).toHaveLength(1);
+		const text = JSON.stringify(refused);
+		expect(text).toContain("did not start");
+		expect(text).toMatch(/20 .*already running/);
+		expect(text).toContain("Invoke it again");
+		expect(text).not.toContain("completed");
 	}, 20_000);
 });
 

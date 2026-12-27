@@ -352,7 +352,8 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 			model: "m",
 			modelHint: null,
 			routeId: null,
-			resetsAt: Date.now() - 60_000,
+			// Due before the other task, so it is passed over and not just later.
+			resetsAt: Date.now() - 120_000,
 			attempt: 1,
 		});
 		// The parking host knew the owner; only the thread row is absent here.
@@ -362,9 +363,7 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 		insertRawTask(db, { id: ordinary, type: "deferred", owner_user_id: KARA, thread_id: minted });
 		const runs: string[] = [];
 		await runScheduler(
-			() =>
-				taskRow(db, ordinary)?.run_count === 1 &&
-				(taskRow(db, taskId)?.run_count === 1 || taskRow(db, taskId)?.status === "failed"),
+			() => taskRow(db, ordinary)?.run_count === 1,
 			async (config) => {
 				runs.push(config.threadId);
 			},
@@ -374,8 +373,8 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 		expect(threadOwner(db, minted)).toBe(KARA);
 		expect(threadOwner(db, missing)).toBeNull();
 		expect(db.query("SELECT id FROM messages WHERE thread_id = ?").all(missing)).toEqual([]);
-		expect(taskRow(db, taskId)).toMatchObject({ status: "failed", run_count: 0 });
-		expect(taskRow(db, taskId)?.error).toMatch(/usage-limit resume without a thread/);
+		// It waits for the row instead (#974).
+		expect(taskRow(db, taskId)).toMatchObject({ status: "pending", run_count: 0, error: null });
 	}, 20_000);
 
 	it("backfills a legacy webhook event task only from its producer binding", async () => {

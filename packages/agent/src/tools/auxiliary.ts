@@ -510,8 +510,9 @@ async function handleInvoke(
 			if (result.error) {
 				// "Error:" gives the result a failing exit code, and makes Yard reject
 				// the effect as a catchable error (#973).
+				const ending = result.notStarted ? "did not start" : "completed with error";
 				return {
-					content: `Error: auxiliary agent '${input.name}' completed with error: ${result.error}`,
+					content: `Error: auxiliary agent '${input.name}' ${ending}: ${result.error}`,
 					metadata: { aux_thread: threadId },
 				};
 			}

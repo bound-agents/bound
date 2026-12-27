@@ -73,6 +73,8 @@ A background errand runs only on the host that started it. To message its agent,
 
 If the only route for an auxiliary agent's model reaches its usage limit, the errand fails instead of waiting for the reset. The main agent gets the error, with the reset time if the provider gave one. If several routes failed, it is the earliest reset still to come. Ask for the errand again after the reset, or with another model.
 
+In one turn, the main agent can have 20 foreground auxiliary agents running at once, counting those in a Yard. One more fails with an error saying that it did not start. Ask for it again when another has finished.
+
 ## Coordinate multi-stage work with Yards
 
 Use a Yard when a request spans several independent scopes or benefits from distinct investigation, implementation, and review stages. Examples include auditing every package in a monorepo, applying a uniform refactor across independent directories, or comparing evidence from separate sources before deciding on edits.

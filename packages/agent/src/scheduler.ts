@@ -7,6 +7,7 @@ import {
 	createChangeLogEntry,
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
+	deleteResumeWait,
 	findClusterConfigValueByKey,
 	findMessageById,
 	findTaskById,
@@ -22,9 +23,12 @@ import {
 	insertRow,
 	listEventTaskIdsWithPendingIntake,
 	listEventTasksByTrigger,
+	listRateLimitParkTasksWithoutThread,
+	listResumeWaits,
 	releaseDurableWorkClaim,
 	reopenExpiredDurableWork,
 	resolveEffectiveModelHint,
+	setResumeWait,
 	setThreadWorkspaceBinding,
 	updateRow,
 	updateRowIf,
@@ -43,7 +47,7 @@ import {
 	RPC_REQUEST_TTL_MS,
 } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
-import { createAdvisory } from "./advisories";
+import { createAdvisory, hasAdvisoryWithTitle } from "./advisories";
 import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
 import { foldEventWakeup } from "./event-payload";
@@ -199,8 +203,23 @@ export const EVICTION_SELECTOR_SQL = `SELECT t.*
 		   OR t.heartbeat_at < ?
 	   )`;
 const CRON_THREAD_ROTATION_THRESHOLD = 200;
+/** How long a due usage-limit resume waits for its thread row before a notice (#974). */
+export const RESUME_WAIT_NOTICE_MS = 24 * 60 * 60 * 1000;
+/** Keeps a late thread row from starting a resume whose end is still syncing. */
+export const RESUME_SETTLE_MS = 5 * 60 * 1000;
+/** How often the time waited is stored. */
+const RESUME_WAIT_SAVE_MS = 60 * 1000;
 export const DEFERRED_MAX_RETRIES = 2;
 export const DEFERRED_RETRY_BACKOFF_MS_DEFAULT = 5_000; // 5 seconds per consecutive failure
+
+/** Whether the scheduler could still run this deferred task. A failed one runs only if healed. */
+function mayRunAgain(
+	task: Pick<Task, "claimed_by"> & { status: string; consecutive_failures: number | null },
+): boolean {
+	if (task.status === "failed")
+		return task.claimed_by !== null && (task.consecutive_failures ?? 0) < DEFERRED_MAX_RETRIES;
+	return task.status === "pending" || task.status === "claimed" || task.status === "running";
+}
 
 /**
  * Connectivity-error signatures (lowercased substrings). Matched against task
@@ -755,6 +774,7 @@ export function healStuckTasks(
 	logger: AppContext["logger"],
 	siteId: string,
 	lastUserInteractionAt: Date,
+	held?: ReadonlySet<string>,
 ): number {
 	const stuckThreshold = new Date(Date.now() - STUCK_THRESHOLD).toISOString();
 	const stuck = db
@@ -797,6 +817,7 @@ export function healStuckTasks(
 
 	let recovered = 0;
 	for (const task of stuck) {
+		if (held?.has(task.id)) continue;
 		try {
 			logger.warn("[scheduler] healStuckTasks: recovering stuck row", {
 				taskId: task.id,
@@ -1017,6 +1038,12 @@ export class Scheduler {
 	 */
 	private startupDeliveries = new Map<string, boolean>();
 	private startupDeliveriesListed = false;
+	/** Usage-limit resumes this host must neither run nor write (#974). */
+	private heldResumes = new Set<string>();
+	/** Time waited per held resume, and when its thread row was first seen. */
+	private resumeWaits = new Map<string, number>();
+	private resumeThreadSeenAt = new Map<string, number>();
+	private resumesCheckedAt: number | null = null;
 	private operatorUserId: string;
 
 	constructor(
@@ -1205,6 +1232,8 @@ export class Scheduler {
 			for (const eventType of this.heldEvents) this.onEvent(eventType, {});
 			this.heldEvents.clear();
 
+			this.holdResumesWithoutThread();
+
 			// Phase 0: Eviction
 			this.phase0Eviction();
 
@@ -1233,6 +1262,84 @@ export class Scheduler {
 		}
 	}
 
+	/**
+	 * Find the usage-limit resumes to leave alone in this tick (#974). Without the
+	 * thread row there is no turn to resume, and the resume may already have ended
+	 * where the thread is. A write to the synced task here would be newer than that
+	 * and undo it, so the wait is kept in local storage. It is measured in elapsed
+	 * time, so a clock change cannot end it early; downtime does not count.
+	 */
+	private holdResumesWithoutThread(): void {
+		const { db } = this.ctx;
+		const now = (this.config.monotonicNow ?? (() => performance.now()))();
+		const elapsed = Math.max(0, now - (this.resumesCheckedAt ?? now));
+		this.resumesCheckedAt = now;
+		const stored = listResumeWaits(db);
+		const missing = listRateLimitParkTasksWithoutThread(db);
+		this.heldResumes = new Set(missing.map((task) => task.id));
+
+		const waiting = new Set<string>();
+		for (const task of missing) {
+			if (!mayRunAgain(task) || !task.thread_id) continue;
+			waiting.add(task.id);
+			if (!stored.has(task.id)) {
+				// Any other status means that it came due on some host.
+				const due = task.next_run_at && Date.parse(task.next_run_at) <= Date.now();
+				if (task.status !== "pending" || due) setResumeWait(db, task.id, 0);
+				continue;
+			}
+			const saved = stored.get(task.id) ?? 0;
+			if (saved >= RESUME_WAIT_NOTICE_MS) continue;
+			const waited = (this.resumeWaits.get(task.id) ?? saved) + elapsed;
+			this.resumeWaits.set(task.id, waited);
+			if (waited >= RESUME_WAIT_NOTICE_MS) this.reportResumeWait(task.id, task.thread_id);
+			if (waited >= RESUME_WAIT_NOTICE_MS || waited - saved >= RESUME_WAIT_SAVE_MS)
+				setResumeWait(db, task.id, waited);
+		}
+
+		for (const id of stored.keys()) {
+			if (waiting.has(id)) continue;
+			// A claimed, running or failed copy can be as old as a pending one, and
+			// eviction or healing would reset it.
+			const task = findTaskById(db, id);
+			if (task && mayRunAgain(task)) {
+				const seenAt = this.resumeThreadSeenAt.get(id) ?? now;
+				this.resumeThreadSeenAt.set(id, seenAt);
+				if (now - seenAt < RESUME_SETTLE_MS) {
+					this.heldResumes.add(id);
+					continue;
+				}
+			}
+			deleteResumeWait(db, id);
+			this.resumeWaits.delete(id);
+			this.resumeThreadSeenAt.delete(id);
+		}
+	}
+
+	/** Tell the operator once that a resume is still waiting. The task is not changed. */
+	private reportResumeWait(taskId: string, threadId: string): void {
+		const { db, siteId, hostName, eventBus } = this.ctx;
+		const title = `A turn paused by a usage limit may not have resumed: ${threadId}`;
+		if (hasAdvisoryWithTitle(db, title)) return;
+		// Not linked to the thread: resolving it must not wake a missing one.
+		createAdvisory(
+			db,
+			{
+				type: "general",
+				status: "proposed",
+				title,
+				detail: `Host ${hostName} has waited a day for thread ${threadId} to sync, and has not seen its paused turn end. The turn may have ended on a host that is not syncing.`,
+				action:
+					"Check that the thread's host is online and syncing. If the turn did not resume there, send a message on the thread.",
+				impact: "The work on that thread may have stopped.",
+				evidence: JSON.stringify({ taskId, threadId }),
+			},
+			siteId,
+			null,
+			eventBus,
+		);
+	}
+
 	private phase0Eviction(): void {
 		const now = new Date();
 		const leaseExpiry = new Date(now.getTime() - LEASE_DURATION).toISOString();
@@ -1243,6 +1350,7 @@ export class Scheduler {
 			.all(leaseExpiry) as Task[];
 
 		for (const task of staleClaimedTasks) {
+			if (this.heldResumes.has(task.id)) continue;
 			updateRow(
 				this.ctx.db,
 				"tasks",
@@ -1261,9 +1369,11 @@ export class Scheduler {
 		const evictionTime = new Date(now.getTime() - EVICTION_TIMEOUT).toISOString();
 		const hostOfflineThreshold = new Date(now.getTime() - HOST_OFFLINE_TIMEOUT).toISOString();
 		const orphanThreshold = new Date(now.getTime() - ORPHAN_HEARTBEAT_TIMEOUT).toISOString();
-		const tasksToEvict = this.ctx.db
-			.query<Task, [string, string, string]>(EVICTION_SELECTOR_SQL)
-			.all(evictionTime, hostOfflineThreshold, orphanThreshold) as Task[];
+		const tasksToEvict = (
+			this.ctx.db
+				.query<Task, [string, string, string]>(EVICTION_SELECTOR_SQL)
+				.all(evictionTime, hostOfflineThreshold, orphanThreshold) as Task[]
+		).filter((task) => !this.heldResumes.has(task.id));
 
 		if (tasksToEvict.length > 0) {
 			this.ctx.logger.warn("[scheduler] Evicting crashed tasks", {
@@ -1395,7 +1505,13 @@ export class Scheduler {
 		// Generalized healer covering all four task types and all failed-write paths.
 		// Defends against any future eviction-vs-completion race that escapes the
 		// CAS in (b), and recovers existing stuck rows on restart.
-		healStuckTasks(this.ctx.db, this.ctx.logger, this.ctx.siteId, this.lastUserInteractionAt);
+		healStuckTasks(
+			this.ctx.db,
+			this.ctx.logger,
+			this.ctx.siteId,
+			this.lastUserInteractionAt,
+			this.heldResumes,
+		);
 	}
 
 	private phase1Schedule(): void {
@@ -1414,6 +1530,7 @@ export class Scheduler {
 			// the pending→claimed CAS before runTask, so the synced tasks row
 			// lifecycle is unchanged (R-DW17). The INSERT OR IGNORE fence on
 			// (kind, idempotency_key) dedupes re-enqueues while next_run_at is unchanged.
+			if (this.heldResumes.has(task.id)) continue;
 			if (shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {
 				this.enqueueTaskFire(task);
 			}
@@ -1813,6 +1930,7 @@ export class Scheduler {
 			.all(this.ctx.siteId, only ? JSON.stringify(only) : null) as Task[];
 
 		for (const task of claimedTasks) {
+			if (this.heldResumes.has(task.id)) continue;
 			// Check daily budget for autonomous tasks (R-U35)
 			if (this.shouldSkipDueToBudget(task)) {
 				this.ctx.logger.warn("[scheduler] Skipping autonomous task due to daily budget", {
