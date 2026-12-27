@@ -33,10 +33,15 @@ import { insertRow } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { runInit } from "../commands/init.js";
 import { initBootstrap } from "../commands/start/bootstrap.js";
+import { StepTimer } from "./step-timer";
 
 const cleanups: Array<() => void> = [];
+let timer: StepTimer | undefined;
 
 afterEach(() => {
+	// Before the cleanups, which may be slow too.
+	timer?.report();
+	timer = undefined;
 	for (const fn of cleanups.splice(0).reverse()) {
 		try {
 			fn();
@@ -144,24 +149,33 @@ function writeWalFixture(dbPath: string): void {
 
 describe("initBootstrap — --reseed database backup and wipe", () => {
 	it("backs up a committed WAL row and wipes db/wal/shm before reboot", async () => {
+		const steps = new StepTimer("reseed backup test", 10_000);
+		timer = steps;
+		steps.step("config setup");
 		const configDir = await makeConfigDir("reseed");
+		steps.step("first boot");
 		const first = await boot(configDir);
 		const dataDir = dataDirFor(configDir);
 		const dbPath = join(dataDir, "bound.db");
+		steps.step("close");
 		closeBoot(first);
+		steps.step("WAL fixture");
 		writeWalFixture(dbPath);
 		expect(existsSync(`${dbPath}-wal`)).toBe(true);
 
 		// Inspect the files before SQLite can create replacement sidecars.
 		const realCreateAppContext = core.createAppContext;
 		const createAppContext = spyOn(core, "createAppContext").mockImplementation((...args) => {
+			steps.step("second boot: open the new database and start");
 			for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
 				expect(existsSync(path)).toBe(false);
 			}
 			return realCreateAppContext(...args);
 		});
 		try {
+			steps.step("second boot: PID claim, backup and wipe");
 			const second = await boot(configDir, { reseed: true });
+			steps.step("checks");
 			expect(createAppContext).toHaveBeenCalledTimes(1);
 			const backups = await Array.fromAsync(
 				new Bun.Glob("bound.db.backup.*").scan({ cwd: dataDir }),
@@ -180,6 +194,7 @@ describe("initBootstrap — --reseed database backup and wipe", () => {
 			const keyFile = "host.ml-dsa-87.pub";
 			expect(second.keypair.siteId).toBe(first.keypair.siteId);
 			expect(existsSync(join(dataDir, keyFile))).toBe(true);
+			steps.finish();
 		} finally {
 			createAppContext.mockRestore();
 		}
