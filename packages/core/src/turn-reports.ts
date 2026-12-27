@@ -1,20 +1,30 @@
 import type { Database } from "bun:sqlite";
-import type { NumberedMessage, TurnEnd, TypedEventEmitter } from "@bound/shared";
+import type { Logger, NumberedMessage, TurnEnd, TypedEventEmitter } from "@bound/shared";
+import { formatError } from "@bound/shared";
 import {
 	type CancelBoundary,
 	type DispatchEntry,
+	findCallsWaitedFor,
 	findNumberedMessageState,
-	findResumedMessages,
-	hasPendingClientToolCalls,
-	hasQueuedToolResult,
+	findQueuedResultCallIds,
+	findResumedCalls,
+	findStoredTurnEnd,
 	hasUnknownSenderQueued,
+	storeCallMessages,
+	storeTurnEnd,
 	TOOL_RESULT,
+	type WaitedCall,
 } from "./dispatch";
 
 /** The client messages one executor turn has taken, across yields and client tool waits. */
 interface OpenTurn {
 	messages: NumberedMessage[];
-	/** It resumed from a tool result whose prompt this process never saw claimed (a restart). */
+	/**
+	 * The client calls it made and stops for: the call ID of each, by durable row id. Only these
+	 * hold it open (#1002). The call ID links a result to the turn after the row was pruned.
+	 */
+	calls: Map<string, string>;
+	/** It resumed from a call that does not say what its turn had taken: an older daemon's, or pruned. */
 	resumed: boolean;
 	/** What its client call says it took, if it resumed that way. Kept for its next call (#998). */
 	carried: NumberedMessage[];
@@ -24,9 +34,17 @@ interface OpenTurn {
 	cancelled: boolean;
 }
 
+interface ThreadTurns {
+	/** The turn that is running, or that the next claim continues. */
+	current?: OpenTurn;
+	/** Turns that stopped for a client call. Other turns can run meanwhile (#1002). */
+	waiting: OpenTurn[];
+}
+
 interface TurnReports {
 	eventBus: TypedEventEmitter;
-	open: Map<string, OpenTurn>;
+	logger?: Logger;
+	open: Map<string, ThreadTurns>;
 	/** How recent turns ended, for a client that was disconnected then. */
 	ended: Map<string, TurnEnd>;
 	/** Per thread, messages a client asked about that are probably a queued one of unknown sender. */
@@ -44,11 +62,26 @@ const keyOf = (threadId: string, m: NumberedMessage): string =>
 	JSON.stringify([threadId, m.client_id, m.client_seq]);
 const same = (a: NumberedMessage, b: NumberedMessage): boolean =>
 	a.client_id === b.client_id && a.client_seq === b.client_seq;
+const includes = (messages: NumberedMessage[] | undefined, message: NumberedMessage): boolean =>
+	messages?.some((m) => same(m, message)) === true;
+const addTo = (messages: NumberedMessage[], added: NumberedMessage[]): void => {
+	for (const message of added) if (!includes(messages, message)) messages.push(message);
+};
+
+const newTurn = (): OpenTurn => ({
+	messages: [],
+	calls: new Map(),
+	resumed: false,
+	carried: [],
+	tookUnknown: false,
+	cancelled: false,
+});
 
 /** Report `turn:started` and `turn:ended` for executor turns on this database (#986). */
-export function reportTurns(db: Database, eventBus: TypedEventEmitter): void {
+export function reportTurns(db: Database, eventBus: TypedEventEmitter, logger?: Logger): void {
 	turnReports.set(db, {
 		eventBus,
+		logger,
 		open: new Map(),
 		ended: new Map(),
 		unmatched: new Map(),
@@ -76,26 +109,141 @@ function emitEnd(
 	reports.eventBus.emit("turn:ended", { thread_id: threadId, messages, ...end });
 }
 
-/** Whether this entry resumes a turn that waited for a client tool. Background results do not. */
-function resumesTurn(entry: DispatchEntry): boolean {
-	if (entry.event_type !== TOOL_RESULT) return false;
-	const payload = JSON.parse(entry.event_payload ?? "{}") as { background?: boolean };
-	return payload.background !== true;
+function turnsOf(reports: TurnReports, threadId: string): ThreadTurns {
+	const turns = reports.open.get(threadId) ?? { waiting: [] };
+	reports.open.set(threadId, turns);
+	return turns;
 }
 
-/** The messages the thread's open turn has taken, to store with a call it waits for (#998). */
+function allTurns(turns: ThreadTurns | undefined): OpenTurn[] {
+	if (!turns) return [];
+	return turns.current ? [turns.current, ...turns.waiting] : turns.waiting;
+}
+
+function forgetIfEmpty(reports: TurnReports, threadId: string): void {
+	if (allTurns(reports.open.get(threadId)).length === 0) reports.open.delete(threadId);
+}
+
+function takenBy(turn: OpenTurn): NumberedMessage[] {
+	return [...turn.messages, ...turn.carried.filter((m) => !includes(turn.messages, m))];
+}
+
+/** The ids of the client calls whose result wakes the turn, if the entry is such a result. */
+function resumedCallIds(entries: DispatchEntry[]): string[] {
+	return entries.flatMap((entry) => {
+		if (entry.event_type !== TOOL_RESULT) return [];
+		const payload = JSON.parse(entry.event_payload ?? "{}") as {
+			background?: boolean;
+			call_id: string;
+		};
+		return payload.background === true ? [] : [payload.call_id];
+	});
+}
+
+/** The messages that the thread's open turns have taken (#998). */
 export function openTurnMessages(db: Database, threadId: string): NumberedMessage[] {
-	const turn = turnReports.get(db)?.open.get(threadId);
-	if (!turn) return [];
-	const carried = turn.carried.filter((c) => !turn.messages.some((m) => same(c, m)));
-	return [...turn.messages, ...carried];
+	const messages: NumberedMessage[] = [];
+	for (const turn of allTurns(turnReports.get(db)?.open.get(threadId)))
+		addTo(messages, takenBy(turn));
+	return messages;
 }
 
-function waitsForClientTool(db: Database, threadId: string): boolean {
-	return hasPendingClientToolCalls(db, threadId) || hasQueuedToolResult(db, threadId);
+/**
+ * The thread's turn makes a client call that it will stop for. Returns the messages it has
+ * taken, to store with the call (#998), or undefined when they are not all known.
+ */
+export function noteTurnCall(
+	db: Database,
+	threadId: string,
+	entryId: string,
+	callId: string,
+): NumberedMessage[] | undefined {
+	const turn = turnReports.get(db)?.open.get(threadId)?.current;
+	if (!turn) return undefined;
+	turn.calls.set(entryId, callId);
+	const taken = takenBy(turn);
+	return taken.length === 0 && (turn.resumed || turn.tookUnknown) ? undefined : taken;
 }
 
-/** A turn claimed these entries. A turn that yielded or waited for a client tool goes on. */
+/** The calls that turns of this thread wait for, as the queue has them. */
+interface Waits {
+	inFlight: WaitedCall[];
+	/** The call IDs of the queued results, which the next claim takes. */
+	results: string[];
+	/** The calls on record that those results answer. */
+	answered: WaitedCall[];
+	/** A result is queued that no open turn waits for and whose call is no longer on record. */
+	orphan: boolean;
+}
+
+function findWaits(
+	db: Database,
+	threadId: string,
+	turns: ThreadTurns | undefined,
+	results = findQueuedResultCallIds(db, threadId),
+): Waits {
+	const inFlight = findCallsWaitedFor(db, threadId);
+	const answered = results.length > 0 ? findResumedCalls(db, threadId, results) : [];
+	const orphan = results.some(
+		(id) =>
+			!answered.some((call) => call.callId === id) &&
+			!allTurns(turns).some((turn) => isAnswered(turn, [id], inFlight)),
+	);
+	return { inFlight, results, answered, orphan };
+}
+
+const holds = (turn: OpenTurn, calls: WaitedCall[]): boolean =>
+	calls.some((call) => turn.calls.has(call.id));
+
+/**
+ * Whether one of these results belongs to the turn: it made a call with that ID, and that call
+ * is no longer in flight. Turns can share a call ID, and the queue keeps one result for them.
+ */
+const isAnswered = (turn: OpenTurn, results: string[], inFlight: WaitedCall[]): boolean =>
+	[...turn.calls].some(
+		([id, callId]) => results.includes(callId) && !inFlight.some((call) => call.id === id),
+	);
+
+/** End every waiting turn whose calls are gone and left no result, as when they expired. */
+function endFinishedWaits(
+	db: Database,
+	reports: TurnReports,
+	threadId: string,
+	turns: ThreadTurns,
+	waits: Waits,
+): void {
+	const finished = turns.waiting.filter(
+		(turn) => !holds(turn, waits.inFlight) && !isAnswered(turn, waits.results, waits.inFlight),
+	);
+	turns.waiting = turns.waiting.filter((turn) => !finished.includes(turn));
+	for (const turn of finished)
+		emitEnd(reports, threadId, notQueued(db, threadId, turn.messages), { outcome: "completed" });
+}
+
+/**
+ * Whether the turn that made this call has ended, so that whoever takes its result does not
+ * continue it: a turn can fail and leave calls behind. A turn that took no message is not known.
+ */
+function isLeftover(
+	db: Database,
+	reports: TurnReports,
+	threadId: string,
+	{ messages = [] }: WaitedCall,
+): boolean {
+	const hasEnded = (m: NumberedMessage) =>
+		reports.ended.has(keyOf(threadId, m)) || findStoredTurnEnd(db, threadId, m) !== null;
+	return messages.length > 0 && messages.every(hasEnded);
+}
+
+/** Leaves out messages that are still queued: they will run (#993). */
+function notQueued(db: Database, threadId: string, messages: NumberedMessage[]): NumberedMessage[] {
+	return messages.filter((m) => findNumberedMessageState(db, threadId, m) !== "queued");
+}
+
+/**
+ * A turn claimed these entries. It continues the thread's turn if that yielded, and every
+ * waiting turn whose result it took. Another turn that waits is left alone (#1002).
+ */
 export function noteTurnClaim(db: Database, threadId: string, entries: DispatchEntry[]): void {
 	const reports = turnReports.get(db);
 	if (!reports || entries.length === 0) return;
@@ -107,46 +255,130 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 		claimed.push(...(reports.unmatched.get(threadId) ?? []));
 		reports.unmatched.delete(threadId);
 	}
-	let turn = reports.open.get(threadId);
-	if (turn?.cancelled) {
-		const stopped = turn.messages.filter((m) => !claimed.some((c) => same(c, m)));
+	const turns = turnsOf(reports, threadId);
+	if (turns.current?.cancelled) {
+		const stopped = turns.current.messages.filter((m) => !includes(claimed, m));
 		emitEnd(reports, threadId, stopped, { outcome: "cancelled" });
-		turn = undefined;
+		turns.current = undefined;
 	}
-	if (!turn) {
-		const callIds = entries
-			.filter(resumesTurn)
-			.map((entry) => (JSON.parse(entry.event_payload ?? "{}") as { call_id: string }).call_id);
-		turn = {
-			messages: [],
-			resumed: callIds.length > 0,
-			carried: callIds.length > 0 ? findResumedMessages(db, threadId, callIds) : [],
-			tookUnknown: false,
-			cancelled: false,
-		};
+	const callIds = resumedCallIds(entries);
+	const waits = callIds.length > 0 ? findWaits(db, threadId, turns, callIds) : undefined;
+	const continued = turns.current !== undefined;
+	turns.current ??= newTurn();
+	const turn = turns.current;
+	const unheld = (waits?.answered ?? []).filter(
+		(call) =>
+			!allTurns(turns).some((t) => t.calls.has(call.id)) &&
+			!isLeftover(db, reports, threadId, call),
+	);
+	for (const resumed of turns.waiting.filter(
+		(t) => waits && isAnswered(t, callIds, waits.inFlight),
+	)) {
+		addTo(turn.messages, resumed.messages);
+		addTo(turn.carried, resumed.carried);
+		for (const [id, callId] of resumed.calls) turn.calls.set(id, callId);
+		turn.resumed ||= resumed.resumed;
+		turn.tookUnknown ||= resumed.tookUnknown;
+		turns.waiting = turns.waiting.filter((t) => t !== resumed);
+	}
+	// Calls from before a restart. The turn may also still wait for others that it made.
+	for (const call of unheld) {
+		addTo(turn.carried, call.messages ?? []);
+		turn.resumed ||= call.messages === undefined;
+	}
+	if (!continued && waits?.orphan) turn.resumed = true;
+	if (waits && unheld.length > 0) {
+		for (const call of waits.inFlight) {
+			if (allTurns(turns).some((t) => t.calls.has(call.id))) continue;
+			const own = call.messages
+				? call.messages.some((m) => includes(turn.carried, m))
+				: turn.resumed;
+			if (!own) continue;
+			turn.calls.set(call.id, call.callId);
+			addTo(turn.carried, call.messages ?? []);
+		}
 	}
 	turn.tookUnknown ||= tookUnknown;
-	for (const message of claimed) {
-		if (!turn.messages.some((m) => same(m, message))) turn.messages.push(message);
-	}
-	reports.open.set(threadId, turn);
+	addTo(turn.messages, claimed);
 	if (turn.messages.length > 0) {
 		reports.eventBus.emit("turn:started", { thread_id: threadId, messages: [...turn.messages] });
 	}
 }
 
 /**
- * The thread's run is over. Its turn goes on if it waits for a client tool result, or if
- * one that came before the run ended is queued.
+ * Write something that only a restart needs. The turn is over or waits, so a write that fails
+ * must not run it again.
+ */
+function tryToStore(reports: TurnReports, threadId: string, what: string, store: () => void): void {
+	try {
+		store();
+	} catch (error) {
+		reports.logger?.warn(
+			`[turn-reports] ${threadId}: could not store ${what}; after a restart its messages may read as completed: ${formatError(error)}`,
+			{ threadId },
+		);
+	}
+}
+
+/**
+ * Add the messages that joined the turn to its calls that are still to resume it: those in
+ * flight, and those answered whose result is queued. After a restart only they name the turn.
+ */
+function storeTaken(
+	db: Database,
+	reports: TurnReports,
+	threadId: string,
+	turn: OpenTurn,
+	waits: Waits,
+): void {
+	const taken = takenBy(turn);
+	for (const call of [...waits.inFlight, ...waits.answered]) {
+		if (!turn.calls.has(call.id) || !call.messages) continue;
+		if (taken.every((m) => includes(call.messages, m))) continue;
+		tryToStore(reports, threadId, "what an open turn has taken", () =>
+			storeCallMessages(db, call.id, taken),
+		);
+	}
+}
+
+/**
+ * The thread's run is over. Its turn goes on if it waits for the result of a client call of
+ * its own, or if one that came before the run ended is queued. Only a completed run depends on
+ * the queue: any other outcome is reported before a read that could fail.
  */
 export function endTurn(db: Database, threadId: string, end: TurnEnd): void {
 	const reports = turnReports.get(db);
-	const turn = reports?.open.get(threadId);
-	if (!reports || !turn) return;
-	const result: TurnEnd = turn.cancelled ? { outcome: "cancelled" } : end;
-	if (result.outcome === "completed" && waitsForClientTool(db, threadId)) return;
-	reports.open.delete(threadId);
-	emitEnd(reports, threadId, turn.messages, result);
+	const turns = reports?.open.get(threadId);
+	if (!reports || !turns) return;
+	const turn = turns.current;
+	const result: TurnEnd = turn?.cancelled ? { outcome: "cancelled" } : end;
+	if (turn && result.outcome !== "completed") {
+		turns.current = undefined;
+		const { outcome } = result;
+		if (outcome === "failed" || outcome === "parked")
+			tryToStore(reports, threadId, `that a turn ${outcome}`, () =>
+				storeTurnEnd(db, threadId, takenBy(turn), outcome),
+			);
+		emitEnd(reports, threadId, turn.messages, result);
+		forgetIfEmpty(reports, threadId);
+		if (turns.waiting.length === 0) return;
+	}
+	const waits = findWaits(db, threadId, turns);
+	// The next claim takes every queued result, so it continues this turn.
+	const goesOn = turn && (waits.orphan || isAnswered(turn, waits.results, waits.inFlight));
+	if (turn && turns.current) {
+		if (goesOn || holds(turn, waits.inFlight)) storeTaken(db, reports, threadId, turn, waits);
+		if (!goesOn) {
+			turns.current = undefined;
+			const own = waits.inFlight.filter((call) => turn.calls.has(call.id));
+			// It has taken the other results. Their IDs can be used again, by another turn.
+			turn.calls = new Map(own.map((call) => [call.id, call.callId]));
+			if (own.length > 0) turns.waiting.push(turn);
+			else emitEnd(reports, threadId, turn.messages, result);
+		}
+	}
+	endFinishedWaits(db, reports, threadId, turns, waits);
+	forgetIfEmpty(reports, threadId);
 }
 
 /**
@@ -159,22 +391,23 @@ export function cancelTurn(db: Database, threadId: string, runIsLive: boolean): 
 	if (!reports) return;
 	emitEnd(reports, threadId, reports.unmatched.get(threadId) ?? [], { outcome: "cancelled" });
 	reports.unmatched.delete(threadId);
-	const turn = reports.open.get(threadId);
-	if (!turn) return;
-	if (runIsLive) {
-		turn.cancelled = true;
-		return;
+	const turns = reports.open.get(threadId);
+	if (!turns) return;
+	const stopped = turns.waiting;
+	turns.waiting = [];
+	if (turns.current && runIsLive) turns.current.cancelled = true;
+	else if (turns.current) {
+		stopped.push(turns.current);
+		turns.current = undefined;
 	}
-	reports.open.delete(threadId);
-	const answered = turn.messages.filter(
-		(m) => findNumberedMessageState(db, threadId, m) !== "queued",
-	);
-	emitEnd(reports, threadId, answered, { outcome: "cancelled" });
+	forgetIfEmpty(reports, threadId);
+	for (const turn of stopped)
+		emitEnd(reports, threadId, notQueued(db, threadId, turn.messages), { outcome: "cancelled" });
 }
 
 /**
  * A cancel that a later message overtook (#998). The client's earlier messages end as
- * cancelled; the turn goes on with the others. If only the cancelled work kept it open, it
+ * cancelled; their turns go on with the others. If only the cancelled work kept one open, it
  * ends here, without a message that is still queued: it will run (#993).
  */
 export function cancelEarlierMessages(
@@ -184,28 +417,33 @@ export function cancelEarlierMessages(
 	runIsLive: boolean,
 ): void {
 	const reports = turnReports.get(db);
-	const turn = reports?.open.get(threadId);
-	if (!reports || !turn) return;
+	const turns = reports?.open.get(threadId);
+	if (!reports || !turns) return;
 	const isEarlier = (m: NumberedMessage) =>
 		m.client_id === boundary.client_id && m.client_seq <= boundary.last_seq;
-	emitEnd(reports, threadId, turn.messages.filter(isEarlier), { outcome: "cancelled" });
-	turn.messages = turn.messages.filter((m) => !isEarlier(m));
-	turn.carried = turn.carried.filter((m) => !isEarlier(m));
-	if (runIsLive || waitsForClientTool(db, threadId)) return;
-	reports.open.delete(threadId);
-	const finished = turn.messages.filter(
-		(m) => findNumberedMessageState(db, threadId, m) !== "queued",
-	);
-	emitEnd(reports, threadId, finished, { outcome: "completed" });
+	for (const turn of allTurns(turns)) {
+		emitEnd(reports, threadId, turn.messages.filter(isEarlier), { outcome: "cancelled" });
+		turn.messages = turn.messages.filter((m) => !isEarlier(m));
+		turn.carried = turn.carried.filter((m) => !isEarlier(m));
+	}
+	const waits = findWaits(db, threadId, turns);
+	if (turns.current && !runIsLive && !waits.orphan) {
+		turns.waiting.push(turns.current);
+		turns.current = undefined;
+	}
+	endFinishedWaits(db, reports, threadId, turns, waits);
+	forgetIfEmpty(reports, threadId);
 }
 
 /**
  * What became of a message, for a client that reconnects. `unknown` means that this host
  * has no record of it.
  *
- * After a restart a turn that waits for a client tool, or has resumed from one, no longer
- * knows its prompt, so the prompt joins it here, also when its row has been pruned. A message
- * queued by a daemon older than #993 has no number, so it counts as the one asked about.
+ * After a restart a turn that waits for a client tool, or has resumed from one, is known by
+ * the messages its call stored (#998), so only one of those joins it here, also when its row
+ * has been pruned (#1002). A call of an older daemon stores none: any message asked about
+ * joins its turn. A message queued by a daemon older than #993 has no number, so it counts as
+ * the one asked about.
  */
 export function findTurnState(
 	db: Database,
@@ -215,32 +453,52 @@ export function findTurnState(
 	const reports = turnReports.get(db);
 	const end = reports?.ended.get(keyOf(threadId, message));
 	if (end) return end;
-	const turn = reports?.open.get(threadId);
-	if (turn?.messages.some((m) => same(m, message))) return "running";
+	const open = allTurns(reports?.open.get(threadId));
+	if (open.some((turn) => includes(turn.messages, message))) return "running";
 	const state = findNumberedMessageState(db, threadId, message);
 	if (state === "queued") return state;
+	const stored = findStoredTurnEnd(db, threadId, message);
+	if (stored) return stored;
 	if (reports) {
-		if (state === "unknown" && turn?.tookUnknown) {
+		const join = (turn: OpenTurn): "running" => {
 			turn.messages.push(message);
 			return "running";
-		}
+		};
+		const carrier = open.find((turn) => includes(turn.carried, message));
+		if (carrier) return join(carrier);
+		const waits = findWaits(db, threadId, reports.open.get(threadId));
+		const calls = [...waits.inFlight, ...waits.answered].filter(
+			(call) => !open.some((turn) => turn.calls.has(call.id)),
+		);
+		const wait = (own: WaitedCall[], resumed: boolean): "running" => {
+			const turn = newTurn();
+			turn.resumed = resumed;
+			for (const call of own) {
+				turn.calls.set(call.id, call.callId);
+				addTo(turn.carried, call.messages ?? []);
+			}
+			turnsOf(reports, threadId).waiting.push(turn);
+			return join(turn);
+		};
+		const own = calls.filter((call) => includes(call.messages, message));
+		if (own.length > 0) return wait(own, false);
+		const unnamed = state === "unknown" && open.find((turn) => turn.tookUnknown);
+		if (unnamed) return join(unnamed);
 		if (state === "unknown" && hasUnknownSenderQueued(db, threadId, reports.since)) {
 			const asked = reports.unmatched.get(threadId) ?? [];
-			if (!asked.some((m) => same(m, message))) asked.push(message);
+			addTo(asked, [message]);
 			reports.unmatched.set(threadId, asked);
 			return "queued";
 		}
-		if (turn ? turn.resumed : waitsForClientTool(db, threadId)) {
-			const joined = turn ?? {
-				messages: [],
-				resumed: true,
-				carried: [],
-				tookUnknown: false,
-				cancelled: false,
-			};
-			joined.messages.push(message);
-			reports.open.set(threadId, joined);
-			return "running";
+		const resumed = open.find((turn) => turn.resumed);
+		if (resumed) return join(resumed);
+		const unlabelled = calls.filter((call) => call.messages === undefined);
+		if (unlabelled.length > 0) return wait(unlabelled, true);
+		if (state === "unknown" && waits.orphan) {
+			// The next claim takes that result and continues this turn.
+			const turns = turnsOf(reports, threadId);
+			turns.current ??= { ...newTurn(), resumed: true };
+			return join(turns.current);
 		}
 	}
 	return state === "consumed" ? { outcome: "completed" } : "unknown";

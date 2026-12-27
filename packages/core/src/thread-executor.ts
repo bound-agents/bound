@@ -129,7 +129,7 @@ export class ThreadExecutor {
 	) {
 		this.timers = options?.timers ?? realTimers;
 		this.onQuiet = options?.onQuiet ?? (() => {});
-		if (options?.eventBus) reportTurns(db, options.eventBus);
+		if (options?.eventBus) reportTurns(db, options.eventBus, logger);
 	}
 
 	get activeThreads(): ReadonlySet<string> {

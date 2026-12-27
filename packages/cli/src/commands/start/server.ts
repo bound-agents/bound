@@ -951,11 +951,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					try {
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
-							settleRun(
-								`Error: auxiliary agent identity ${agentId} not found for background invocation`,
-								true,
-							);
-							return { claimedIds };
+							const error = `Error: auxiliary agent identity ${agentId} not found for background invocation`;
+							settleRun(error, true);
+							return { claimedIds, error };
 						}
 						const threadInfo = findThreadUserAndInterfaceById(appContext.db, thread_id);
 						const parentThreadInfo = findThreadUserAndInterfaceById(
@@ -992,11 +990,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							abortSignal,
 						});
 						if (!runner) {
-							settleRun(
-								"Error: this host's agent loop factory cannot construct auxiliary loops",
-								true,
-							);
-							return { claimedIds };
+							const error =
+								"Error: this host's agent loop factory cannot construct auxiliary loops";
+							settleRun(error, true);
+							return { claimedIds, error };
 						}
 
 						appContext.logger.info("[agent] Running background aux thread", {
@@ -1032,13 +1029,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						);
 						return { claimedIds, error: result.error, refusal: result.refusal };
 					} catch (error) {
-						if (!abortSignal.aborted) {
-							settleRun(
-								`Error: background auxiliary invocation failed: ${formatError(error)}`,
-								true,
-							);
-						}
-						return {};
+						if (abortSignal.aborted) return {};
+						const report = `Error: background auxiliary invocation failed: ${formatError(error)}`;
+						settleRun(report, true);
+						// A prompt on the aux's own thread fails too (#1002).
+						return { claimedIds, error: report };
 					} finally {
 						run?.end();
 					}

@@ -268,8 +268,9 @@ export class AcpSession {
 	/**
 	 * What to do with text and alerts of a cancelled turn whose prompt was answered
 	 * before it reported idle (#981). They are hidden after a cancel, and shown after
-	 * one that failed until the next prompt is sent (#986). The next status ends this:
-	 * active starts another turn, idle ends all.
+	 * one that failed until the next prompt is sent (#986). With a daemon that reports turns,
+	 * `turn:started` of the open prompt ends this, because a status can be another run's. With no
+	 * open prompt, or an older daemon, the next status does. Idle always does.
 	 */
 	private lateOutput: "none" | "hidden" | "shown" = "none";
 	/** Daemon shell cards awaiting their result, keyed by raw call id. */

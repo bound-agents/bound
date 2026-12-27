@@ -11,6 +11,8 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	enqueueClientToolCall,
+	enqueueMessage,
+	enqueueNotification,
 	enqueueToolResult,
 	expireClientToolCalls,
 	insertRow,
@@ -39,6 +41,8 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 	let clients: BoundClient[];
 	/** Builds the next loops, instead of the fakes. */
 	let loop: ((config: never) => { run(): Promise<unknown> }) | undefined;
+	/** Builds the runner of a background aux, instead of one that fails. */
+	let auxRunner: (() => (() => Promise<unknown>) | undefined) | undefined;
 	/** Delayed retries of the executor, run by hand. */
 	let timers: Map<number, () => void>;
 
@@ -62,7 +66,8 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 				},
 			{
 				backgroundTools,
-				createAuxLoopRunner: () => async () => ({ summary: "", error: "the aux model failed" }),
+				createAuxLoopRunner: () =>
+					auxRunner ? auxRunner() : async () => ({ summary: "", error: "the aux model failed" }),
 			},
 		);
 		return initServer({
@@ -117,6 +122,7 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		runs = [];
 		clients = [];
 		loop = undefined;
+		auxRunner = undefined;
 		timers = new Map();
 		const now = new Date().toISOString();
 		insertRow(
@@ -291,11 +297,13 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		expect(runs).toHaveLength(0);
 	});
 
-	it("rejects a prompt on a background aux whose loop fails", async () => {
+	const backgroundAux = (withAgent = true) => {
 		db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = ?", [THREAD]);
 		const now = new Date().toISOString();
 		const row = { created_at: now, modified_at: now, deleted: 0 };
-		insertRow(db, "agents", { id: "agent-1", name: "a", persona: "p", ...row }, SITE);
+		if (withAgent) {
+			insertRow(db, "agents", { id: "agent-1", name: "a", persona: "p", ...row }, SITE);
+		}
 		const seed = {
 			id: "seed",
 			thread_id: THREAD,
@@ -305,6 +313,38 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 			metadata: JSON.stringify({ background_parent: { thread_id: "p", call_id: "c" } }),
 		};
 		insertRow(db, "messages", { ...seed, ...row }, SITE);
+	};
+
+	it("rejects a prompt on a background aux whose runner throws", async () => {
+		backgroundAux();
+		auxRunner = () => async () => {
+			throw new Error("the runner broke");
+		};
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("the runner broke");
+	});
+
+	it("rejects a prompt on a background aux whose agent is missing", async () => {
+		backgroundAux(false);
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("agent identity agent-1 not found");
+	});
+
+	it("rejects a prompt on a background aux when the host has no runner", async () => {
+		backgroundAux();
+		auxRunner = () => undefined;
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("cannot construct auxiliary loops");
+	});
+
+	it("rejects a prompt on a background aux whose loop fails", async () => {
+		backgroundAux();
 		const { prompt } = acp(await connect());
 		const outcomes = await prompt("mine");
 		await answered(outcomes);
@@ -414,12 +454,13 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		expect(outcomes).toEqual(["end_turn"]);
 	});
 
-	const toolCall = () =>
+	const toolCall = (options = {}) =>
 		enqueueClientToolCall(
 			db,
 			THREAD,
 			{ call_id: "c1", tool_name: "boundless_read", arguments: {} },
 			"conn",
+			options,
 		);
 	/** The client's result: the call is closed and its wake queued. */
 	const answerCall = () => {
@@ -484,6 +525,149 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		bus.emit("notify:enqueued", { thread_id: THREAD });
 		await answered(second);
 		expect(second).toEqual(["end_turn"]);
+	});
+
+	const idle = () => until(() => !server.threadExecutor.isActive(THREAD), "no run is live");
+	/** A notification started a turn, which now waits for a client tool. */
+	const notifiedTurnWaits = async () => {
+		enqueueNotification(db, THREAD, { type: "proactive", content: "news" });
+		bus.emit("notify:enqueued", { thread_id: THREAD });
+		await started(1);
+		toolCall();
+		runs[0]?.finish();
+		await idle();
+	};
+
+	it("another run's client call does not hold a finished prompt", async () => {
+		const { prompt } = acp(await connect());
+		await notifiedTurnWaits();
+		const outcomes = await prompt("mine");
+		await started(2);
+		runs[1]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+		answerCall();
+		await started(3);
+		runs[2]?.finish({ outcome: "model-failed", error: "late" });
+		await idle();
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("a call that a scheduled run awaits does not hold a finished prompt", async () => {
+		const { prompt } = acp(await connect());
+		toolCall({ inlineOwned: true });
+		const outcomes = await prompt("mine");
+		await started(1);
+		runs[0]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("a prompt that waits for its client call neither holds nor joins a later one", async () => {
+		const [first, second] = [acp(await connect()), acp(await connect())];
+		const waiting = await first.prompt("one");
+		await started(1);
+		toolCall();
+		runs[0]?.finish();
+		await idle();
+		const failing = await second.prompt("two");
+		await started(2);
+		runs[1]?.finish({ outcome: "model-failed", error: "only two" });
+		await answered(failing);
+		await idle();
+		const finishing = await second.prompt("three");
+		await started(3);
+		runs[2]?.finish();
+		await answered(finishing);
+		expect(finishing).toEqual(["end_turn"]);
+		await first.synced();
+		expect(waiting).toEqual([]);
+		answerCall();
+		await started(4);
+		await first.synced();
+		expect(waiting).toEqual([]);
+		runs[3]?.finish();
+		await answered(waiting);
+		expect(waiting).toEqual(["end_turn"]);
+	});
+
+	/** The daemon restarts on the same database while the editor is disconnected. */
+	const restart = async (editor: BoundClient, whileDown = () => {}) => {
+		editor.disconnect();
+		server.threadExecutor.beginDrain();
+		for (const run of runs) run.finish();
+		await idle();
+		server.handleMessageTracker.stopWatchdog?.();
+		server.stopScanIntervals();
+		server.stopLeaderElections();
+		await server.webServer?.stop();
+		whileDown();
+		bus = new TypedEventEmitter();
+		server = await startServer();
+		Object.assign(editor, { wsUrl: `ws://localhost:${server.webServer?.port()}/ws` });
+		editor.connect();
+		editor.subscribe(THREAD);
+	};
+	const forget = (text: string) =>
+		db.run(
+			"DELETE FROM durable_work WHERE json_extract(payload, '$.message_id') IN (SELECT id FROM messages WHERE content LIKE ?)",
+			[`%${text}%`],
+		);
+
+	it("a lost message does not join another turn that waits after a restart", async () => {
+		const editor = await connect();
+		const { prompt } = acp(editor);
+		await notifiedTurnWaits();
+		const outcomes = await prompt("lost");
+		await started(2);
+		await restart(editor, () => forget("lost"));
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("no record of this message");
+	});
+
+	it("a lost message does not take the place of one from a platform", async () => {
+		const editor = await connect();
+		const { prompt } = acp(editor);
+		const outcomes = await prompt("lost");
+		await started(1);
+		await restart(editor, () => {
+			forget("lost");
+			enqueueMessage(db, "from-platform", THREAD);
+			db.run("UPDATE durable_work SET created_at = '2026-01-01T00:00:00.000Z'");
+		});
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("no record of this message");
+	});
+
+	it("a prompt whose turn waits for a client tool stays open across a restart", async () => {
+		const editor = await connect();
+		const { prompt } = acp(editor);
+		const outcomes = await prompt("mine");
+		await started(1);
+		toolCall();
+		runs[0]?.finish();
+		await idle();
+		await restart(editor);
+		answerCall();
+		await started(2);
+		await until(() => editor.connectionState === "connected", "connected");
+		expect(outcomes).toEqual([]);
+		runs[1]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("rejects a prompt whose turn failed before a restart", async () => {
+		const editor = await connect();
+		const { prompt } = acp(editor);
+		const outcomes = await prompt("mine");
+		await started(1);
+		editor.disconnect();
+		runs[0]?.finish({ outcome: "model-failed", error: "went away" });
+		await idle();
+		await restart(editor);
+		await answered(outcomes);
+		expect(outcomes[0]).toContain("The turn that took this message failed");
 	});
 
 	it("reports after a reconnect what happened while the connection was down", async () => {

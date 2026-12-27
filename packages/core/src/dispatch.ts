@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
 	type MessageOrder,
 	type NumberedMessage,
+	type TurnEnd,
 	type TypedEventEmitter,
 	YARD_CLIENT_CALL_ID_PREFIX,
 } from "@bound/shared";
@@ -22,7 +23,7 @@ import {
 	listRunningBackgroundExecutions,
 	REDACTED_CONTENT,
 } from "./repositories/messages";
-import { noteTurnClaim, openTurnMessages } from "./turn-reports";
+import { noteTurnCall, noteTurnClaim, openTurnMessages } from "./turn-reports";
 
 /**
  * One dispatch event as consumers see it. Every dispatch row lives in
@@ -43,7 +44,7 @@ export interface DispatchEntry {
 	claimed_by: string | null;
 	/** The client that sent this user message, and its number for it (#993). */
 	sent_as?: NumberedMessage;
-	/** This user message does not say who sent it: an older daemon or a platform queued it (#986). */
+	/** This user message does not say who sent it: an older daemon queued it (#986). */
 	sender_unknown?: boolean;
 	event_type: string;
 	event_payload: string | null;
@@ -93,13 +94,22 @@ export interface DispatchWorkPayload {
 	client_seq?: number;
 	/** A client that does not number its messages sent this one, so no cancel retires it (#993). */
 	unnumbered?: boolean;
+	/** No client sent this user message: a platform did, or the daemon itself (#1002). */
+	no_client?: boolean;
 	/** A cancel retired this user message, or stopped the turn that had taken it (#993, #998). */
 	cancelled?: boolean;
 	/** What the thread still had in flight when a turn first took this numbered message (#998). */
 	older?: OlderWork;
-	/** Set on a client call its turn waits for: the messages that turn had taken (#998). */
+	/**
+	 * Set on a client call its turn waits for: the messages that turn had taken (#998). Empty for
+	 * a turn that took none, and absent when they are not known (#1002).
+	 */
 	turn_messages?: NumberedMessage[];
+	/** How the turn that took this message ended, unless it completed or was cancelled (#1002). */
+	turn_outcome?: StoredTurnOutcome;
 }
+
+type StoredTurnOutcome = Extract<TurnEnd["outcome"], "failed" | "parked">;
 
 /** The last message a client had sent when it cancelled (#993). */
 export interface CancelBoundary {
@@ -146,7 +156,7 @@ function enqueueDurableDispatch(
 	eventType: string,
 	eventPayload: string | null,
 	idempotencyKey: string,
-	order?: MessageOrder,
+	order?: MessageOrder | "no_client",
 ): boolean {
 	return insertDurableWork(db, {
 		id: randomUUID(),
@@ -157,7 +167,7 @@ function enqueueDurableDispatch(
 			thread_id: threadId,
 			event_type: eventType,
 			event_payload: eventPayload,
-			...(order === "unnumbered" ? { unnumbered: true } : order),
+			...(typeof order === "string" ? { [order]: true } : order),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: idempotencyKey,
 	});
@@ -201,7 +211,15 @@ export function enqueueMessage(
 		const key = JSON.stringify([threadId, order.client_id]);
 		if (order.client_seq <= (cancelBoundaries.get(db)?.get(key) ?? 0)) return;
 	}
-	enqueueDurableDispatch(db, threadId, messageId, "user_message", null, messageId, order);
+	enqueueDurableDispatch(
+		db,
+		threadId,
+		messageId,
+		"user_message",
+		null,
+		messageId,
+		order ?? "no_client",
+	);
 }
 
 /** Whether this host queued `messageId` itself, in any claim state, until the row is pruned. */
@@ -260,7 +278,9 @@ export function enqueueClientToolCall(
 ): string {
 	const messageId = randomUUID();
 	const turnMessages =
-		options.inlineOwned || options.relayOwned ? [] : openTurnMessages(db, threadId);
+		options.inlineOwned || options.relayOwned
+			? undefined
+			: noteTurnCall(db, threadId, messageId, payload.call_id);
 	insertDurableWork(db, {
 		id: messageId,
 		target_site_id: LOCAL_WORK_TARGET,
@@ -276,7 +296,7 @@ export function enqueueClientToolCall(
 			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
 			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
 			...(options.originCallId ? { origin_call_id: options.originCallId } : {}),
-			...(turnMessages.length > 0 ? { turn_messages: turnMessages } : {}),
+			...(turnMessages ? { turn_messages: turnMessages } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -1073,6 +1093,7 @@ function claimDispatchRows(
 				}),
 			...(payload.event_type === "user_message" &&
 				payload.client_id === undefined &&
+				!payload.no_client &&
 				!payload.unnumbered && { sender_unknown: true }),
 			durable_claim_token: token,
 		});
@@ -1465,26 +1486,90 @@ function messagesOfCalls(
 	return rows.flatMap((row) => JSON.parse(row.messages) as NumberedMessage[]);
 }
 
+/** A client call that a turn stopped for, and the messages that turn had taken, if known. */
+export interface WaitedCall {
+	id: string;
+	callId: string;
+	messages?: NumberedMessage[];
+}
+
+type WaitedCallRow = { id: string; call_id: string; messages: string | null };
+
+function toWaitedCall({ id, call_id, messages }: WaitedCallRow): WaitedCall {
+	if (messages === null) return { id, callId: call_id };
+	return { id, callId: call_id, messages: JSON.parse(messages) as NumberedMessage[] };
+}
+
+const CALL_ID = "json_extract(json_extract(payload, '$.event_payload'), '$.call_id')";
+const WAITED_CALL_COLUMNS = `id, ${CALL_ID} AS call_id, json_extract(payload, '$.turn_messages') AS messages`;
+const WAKES_TURN = `json_extract(payload, '$.inline_owned') IS NOT 1
+	AND json_extract(payload, '$.relay_owned') IS NOT 1`;
+
 /**
- * The messages of the turn that these tool results resume, also after a restart (#998). If a
- * call ID was reused, the result belongs to the newest call.
+ * The calls that these tool results answer, also after a restart (#998). Turns can share a call
+ * ID, and the queue keeps one result for them, so it answers the call that settled last before
+ * it was queued and all that settled since (#1002). One still in flight waits for its own
+ * answer. An earlier one is over, such as a cancelled call; at the same instant, an expired call
+ * counts as the earlier one. A pruned call is left out.
  */
-export function findResumedMessages(
+export function findResumedCalls(db: Database, threadId: string, callIds: string[]): WaitedCall[] {
+	const rows = db
+		.query(
+			`SELECT ${WAITED_CALL_COLUMNS}, coalesce(consumed_at, '') AS settled_at,
+			   last_error IS '${CLIENT_TOOL_CALL_EXPIRED}' AS expired FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND NOT (${IN_FLIGHT}) AND json_extract(payload, '$.thread_id') = ?
+			   AND ${WAKES_TURN} AND ${CALL_ID} IN (SELECT value FROM json_each(?))`,
+		)
+		.all(threadId, JSON.stringify(callIds)) as Array<
+		WaitedCallRow & { settled_at: string; expired: number }
+	>;
+	return [...new Set(callIds)].flatMap((callId) => {
+		const settled = rows.filter((row) => row.call_id === callId);
+		if (settled.length < 2) return settled.map(toWaitedCall);
+		const result = db
+			.query(
+				"SELECT created_at FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+			)
+			.get(toolResultIdempotencyKey(threadId, callId)) as { created_at: string } | null;
+		const before = settled
+			.map((row) => row.settled_at)
+			.filter((at) => !result || at <= result.created_at)
+			.sort();
+		const since = before.at(-1) ?? "";
+		const answered = settled.some((row) => row.settled_at === since && !row.expired);
+		return settled
+			.filter(
+				(row) => row.settled_at > since || (row.settled_at === since && !(answered && row.expired)),
+			)
+			.map(toWaitedCall);
+	});
+}
+
+/** The unanswered client calls that turns of this thread stopped for (#1002). */
+export function findCallsWaitedFor(db: Database, threadId: string): WaitedCall[] {
+	const rows = db
+		.query(
+			`SELECT ${WAITED_CALL_COLUMNS} FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+			   AND ${WAKES_TURN}`,
+		)
+		.all(threadId) as WaitedCallRow[];
+	return rows.map(toWaitedCall);
+}
+
+/**
+ * Replace the messages stored on a client call whose turn has taken more since (#1002). The call
+ * can be answered already, while its result is queued. Only this field changes.
+ */
+export function storeCallMessages(
 	db: Database,
-	threadId: string,
-	callIds: string[],
-): NumberedMessage[] {
-	return messagesOfCalls(
-		db,
-		threadId,
-		`id IN (SELECT id FROM (
-		   SELECT id, max(rowid) FROM durable_work
-		   WHERE ${CLIENT_CALL_SCOPE} AND json_extract(payload, '$.thread_id') = ?
-		     AND json_extract(payload, '$.inline_owned') IS NOT 1
-		     AND json_extract(payload, '$.relay_owned') IS NOT 1
-		     AND json_extract(json_extract(payload, '$.event_payload'), '$.call_id') IN (SELECT value FROM json_each(?))
-		   GROUP BY json_extract(json_extract(payload, '$.event_payload'), '$.call_id')))`,
-		[threadId, JSON.stringify(callIds)],
+	entryId: string,
+	messages: NumberedMessage[],
+): void {
+	db.run(
+		`UPDATE durable_work SET payload = json_set(payload, '$.turn_messages', json(?))
+		 WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
+		[JSON.stringify(messages), entryId],
 	);
 }
 
@@ -1493,21 +1578,14 @@ export function findResumedMessages(
  * notification started has none. Read it before a cancel expires the calls.
  */
 export function findWaitingTurnMessages(db: Database, threadId: string): NumberedMessage[] {
-	if (!hasPendingClientToolCalls(db, threadId) && !hasForegroundResult(db, threadId, IN_FLIGHT))
-		return [];
-	const results = db
-		.query(
-			`SELECT json_extract(json_extract(payload, '$.event_payload'), '$.call_id') AS id FROM durable_work
-			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
-			   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
-			   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1`,
-		)
-		.all(threadId) as Array<{ id: string }>;
-	const answered = results.map((row) => row.id);
+	const answered = foregroundResultCallIds(db, threadId, IN_FLIGHT);
+	if (answered.length === 0 && !hasPendingClientToolCalls(db, threadId)) return [];
 	return [
 		...openTurnMessages(db, threadId),
 		...messagesOfCalls(db, threadId, IN_FLIGHT),
-		...(answered.length > 0 ? findResumedMessages(db, threadId, answered) : []),
+		...(answered.length > 0 ? findResumedCalls(db, threadId, answered) : []).flatMap(
+			(call) => call.messages ?? [],
+		),
 	];
 }
 
@@ -1647,6 +1725,49 @@ export function findNumberedMessageState(
 	return row.claim_state === "pending" || row.claim_state === "processing" ? "queued" : "consumed";
 }
 
+const NUMBERED_ROW = `${EXECUTOR_SCOPE} AND claim_state = 'consumed'
+	AND json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.client_id') = ?
+	AND json_extract(payload, '$.client_seq') = ?`;
+
+/**
+ * Remember on the messages' rows that their turn did not complete, for a client that asks after
+ * a restart (#1002). The reason is not stored: the thread's alert has it.
+ */
+export function storeTurnEnd(
+	db: Database,
+	threadId: string,
+	messages: NumberedMessage[],
+	outcome: StoredTurnOutcome,
+): void {
+	for (const { client_id, client_seq } of messages) {
+		db.run(
+			`UPDATE durable_work SET payload = json_set(payload, '$.turn_outcome', ?) WHERE ${NUMBERED_ROW}`,
+			[outcome, threadId, client_id, client_seq],
+		);
+	}
+}
+
+/** What {@link storeTurnEnd} stored for this message, until its row is pruned. */
+export function findStoredTurnEnd(
+	db: Database,
+	threadId: string,
+	message: NumberedMessage,
+): TurnEnd | null {
+	const row = db
+		.query(
+			`SELECT json_extract(payload, '$.turn_outcome') AS outcome FROM durable_work WHERE ${NUMBERED_ROW} LIMIT 1`,
+		)
+		.get(threadId, message.client_id, message.client_seq) as {
+		outcome: StoredTurnOutcome | null;
+	} | null;
+	if (!row?.outcome) return null;
+	if (row.outcome === "parked") return { outcome: "parked" };
+	return {
+		outcome: "failed",
+		error: "The turn that took this message failed. The thread shows why.",
+	};
+}
+
 /** Whether a message whose sender is unknown was queued before `since` and is not finished (#986). */
 export function hasUnknownSenderQueued(db: Database, threadId: string, since: string): boolean {
 	return (
@@ -1656,28 +1777,28 @@ export function hasUnknownSenderQueued(db: Database, threadId: string, since: st
 				 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
 				   AND json_extract(payload, '$.event_type') = 'user_message'
 				   AND json_extract(payload, '$.client_id') IS NULL
+				   AND json_extract(payload, '$.no_client') IS NULL
 				   AND json_extract(payload, '$.unnumbered') IS NULL AND created_at < ? LIMIT 1`,
 			)
 			.get(threadId, since) !== null
 	);
 }
 
-/** Whether a client tool result waits to resume the thread's turn (#986). Background results do not. */
-export function hasQueuedToolResult(db: Database, threadId: string): boolean {
-	return hasForegroundResult(db, threadId, "claim_state = 'pending'");
+/** The call IDs of the client results that wait to resume a turn (#986). Background results do not. */
+export function findQueuedResultCallIds(db: Database, threadId: string): string[] {
+	return foregroundResultCallIds(db, threadId, "claim_state = 'pending'");
 }
 
-function hasForegroundResult(db: Database, threadId: string, state: string): boolean {
-	return (
-		db
-			.query(
-				`SELECT 1 FROM durable_work
-				 WHERE ${EXECUTOR_SCOPE} AND ${state} AND json_extract(payload, '$.thread_id') = ?
-				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
-				   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1 LIMIT 1`,
-			)
-			.get(threadId) !== null
-	);
+function foregroundResultCallIds(db: Database, threadId: string, state: string): string[] {
+	const rows = db
+		.query(
+			`SELECT json_extract(json_extract(payload, '$.event_payload'), '$.call_id') AS id FROM durable_work
+			 WHERE ${EXECUTOR_SCOPE} AND ${state} AND json_extract(payload, '$.thread_id') = ?
+			   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+			   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1`,
+		)
+		.all(threadId) as Array<{ id: string }>;
+	return rows.map((row) => row.id);
 }
 
 /** Whether a cancel retired this message, until its row is pruned (#993). */
