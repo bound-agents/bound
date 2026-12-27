@@ -68,7 +68,7 @@ export function settleForeignAuxClaims(params: {
 	});
 	if (remaining.length === 0) return;
 
-	const { input, acknowledgeable, retry } = injectTurnNotifications({
+	const { input, acknowledgeable, held, retry } = injectTurnNotifications({
 		db,
 		siteId,
 		hostName,
@@ -112,6 +112,7 @@ export function settleForeignAuxClaims(params: {
 				});
 		}
 	}
-	acknowledgeBatch(db, acknowledgeable);
+	// No turn runs here, so there is none to hold a stored tool result for (#966).
+	acknowledgeBatch(db, [...acknowledgeable, ...held]);
 	if (retry) throw retry;
 }

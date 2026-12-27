@@ -35,6 +35,8 @@ export interface ExecutorRunResult {
 	error?: string;
 	/** Why the run could not read its input. Its claims are released and retried after a backoff. */
 	retry?: Error;
+	/** Nothing was claimed, or the claims gave the turn nothing to read, so no turn ran (#966). */
+	noTurn?: boolean;
 	[key: string]: unknown;
 }
 

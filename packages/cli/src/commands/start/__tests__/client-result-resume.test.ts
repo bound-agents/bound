@@ -20,6 +20,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	enqueueClientToolCall,
+	enqueueNotification,
 	enqueueToolResult,
 	getClientToolCallStatus,
 	hasPending,
@@ -379,6 +380,8 @@ async function startNode(calls: Call[], opts: { threadId?: string; db?: Database
 		flush,
 		connect,
 		runFirstTurn,
+		sendUserMessage,
+		eventBus,
 		port: web.port(),
 	};
 }
@@ -514,6 +517,78 @@ describe("client tool results resume the thread (#947)", () => {
 		await node.flush(await node.connect("other"));
 		expect(node.received.size).toBe(0);
 	}, 20_000);
+
+	describe("when a notification claimed with a held result cannot be written (#966)", () => {
+		/** `a` is stored and held for `b`, and a notification that cannot be written wakes the thread. */
+		const wakeWithUnwritableNote = async (prepare?: (db: Database) => void) => {
+			const node = await startNode([{ id: "a" }, { id: "b" }]);
+			await node.runFirstTurn();
+			await node.answer("a");
+			node.db.run(
+				"CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.role = 'developer' AND NEW.content LIKE '%steer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+			prepare?.(node.db);
+			enqueueNotification(node.db, node.threadId, { type: "proactive", content: "steer" });
+			node.eventBus.emit("notify:enqueued", { thread_id: node.threadId });
+			await node.quiet();
+			return node;
+		};
+		const states = (db: Database, eventType: string) =>
+			(
+				db
+					.query(
+						"SELECT claim_state FROM durable_work WHERE json_extract(payload, '$.event_type') = ? ORDER BY created_at, rowid",
+					)
+					.all(eventType) as Array<{ claim_state: string }>
+			).map((row) => row.claim_state);
+
+		it("the result stays held, and the last result's turn reads everything", async () => {
+			const node = await wakeWithUnwritableNote();
+			expect(node.backend.turns).toHaveLength(1);
+			expect(states(node.db, "tool_result")).toEqual(["pending"]);
+			expect(states(node.db, "notification")).toEqual(["processing"]);
+
+			node.db.run("DROP TRIGGER refuse");
+			await node.answer("b");
+			expect(node.backend.turns).toHaveLength(2);
+			for (const text of ["BYTES-a", "BYTES-b", "steer"])
+				expect(node.backend.turns[1]).toContain(text);
+			expect(states(node.db, "notification")).toEqual(["consumed"]);
+		}, 20_000);
+
+		it("the last result still resumes the turn while the notification cannot be written", async () => {
+			const node = await wakeWithUnwritableNote();
+			await node.answer("b");
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.backend.turns[1]).toContain("BYTES-b");
+			expect(states(node.db, "tool_result")).toEqual(["consumed", "consumed"]);
+			expect(states(node.db, "notification")).toEqual(["processing"]);
+
+			node.db.run("DROP TRIGGER refuse");
+			node.sendUserMessage();
+			await node.quiet();
+			expect(node.backend.turns).toHaveLength(3);
+			expect(node.backend.turns[2]?.split("steer")).toHaveLength(2);
+			expect(states(node.db, "notification")).toEqual(["consumed"]);
+		}, 20_000);
+
+		it("a result that cannot be put back at once is not stranded", async () => {
+			const node = await wakeWithUnwritableNote((db) =>
+				db.run(
+					"CREATE TRIGGER no_release BEFORE UPDATE ON durable_work WHEN OLD.claim_state = 'processing' AND NEW.claim_state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+				),
+			);
+			expect(node.backend.turns).toHaveLength(1);
+			expect(states(node.db, "tool_result")).toEqual(["processing"]);
+
+			node.db.run("DROP TRIGGER no_release");
+			await waitFor(() => states(node.db, "tool_result")[0] === "pending", "result put back");
+			await node.answer("b");
+			expect(node.backend.turns).toHaveLength(2);
+			expect(node.backend.turns[1]).toContain("BYTES-a");
+			expect(states(node.db, "tool_result")).toEqual(["consumed", "consumed"]);
+		}, 20_000);
+	});
 
 	it("after a restart, a satellite has the full limit to return and then keeps its call", async () => {
 		const { node, db, b } = await restartWithTwoSatellites();

@@ -687,6 +687,9 @@ export function applyDurableWorkSchema(db: Database): void {
 	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_claimable
 		ON durable_work(target_site_id, claim_state, created_at)
 		WHERE claim_state = 'pending'`);
+	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_processing
+		ON durable_work(target_site_id, kind)
+		WHERE claim_state = 'processing'`);
 	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
 		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
 }

@@ -5,9 +5,11 @@ import {
 	type DispatchEntry,
 	findIntrospectRequestByCorrelationId,
 	findMessageById,
+	hasPendingClientToolCalls,
 	insertMessageRow,
 	keepUnwrittenNotification,
 	releaseKeptNotifications,
+	TOOL_RESULT,
 } from "@bound/core";
 import { type EventMap, formatError, type Logger, type TypedEventEmitter } from "@bound/shared";
 import {
@@ -329,12 +331,22 @@ export function resolveDelegationMessageId(
  *
  * `retry` is set when nothing can be read and a lookup failed: the text may be
  * stored and unanswered, so the turn must be retried rather than skipped (#963).
+ *
+ * `held` lists tool results that only a notification without a stored row let the
+ * claim take while the thread still waits on another client call (#966). They are
+ * in neither `input` nor `acknowledgeable`. The caller returns `yielded`, which
+ * puts them back in the queue, where the claim rule holds them again.
  */
-export function injectTurnNotifications(
-	params: ResolveDelegationMessageIdParams,
-): ResolveDelegationMessageIdResult & { turnStartAt: string; retry?: Error } {
+export function injectTurnNotifications(params: ResolveDelegationMessageIdParams): Omit<
+	ResolveDelegationMessageIdResult,
+	"notFound"
+> & {
+	turnStartAt: string;
+	held: DispatchEntry[];
+	retry?: Error;
+} {
 	let turnStartAt = new Date().toISOString();
-	const result = resolveDelegationMessageId(params);
+	const { notFound, ...result } = resolveDelegationMessageId(params);
 	for (const id of result.insertedMessageIds) {
 		try {
 			const row = findMessageById(params.db, id);
@@ -349,7 +361,28 @@ export function injectTurnNotifications(
 			});
 		}
 	}
-	const retry = result.input.length === 0 ? result.notFound.error : undefined;
-	if (retry) releaseKeptNotifications(params.db, params.threadId, result.notFound.entries);
-	return { turnStartAt, ...result, ...(retry && { retry }) };
+	let { acknowledgeable, input } = result;
+	let held: DispatchEntry[] = [];
+	let lookupError = notFound.error;
+	// Every message is input, so whatever is missing from it is a notification.
+	if (
+		input.length > 0 &&
+		input.length < params.claimed.length &&
+		input.every((entry) => entry.event_type === TOOL_RESULT)
+	) {
+		let waiting = true;
+		try {
+			waiting = hasPendingClientToolCalls(params.db, params.threadId);
+		} catch (err) {
+			lookupError ??= err instanceof Error ? err : new Error(formatError(err));
+		}
+		if (waiting) {
+			held = input;
+			input = [];
+			acknowledgeable = acknowledgeable.filter((entry) => !held.includes(entry));
+		}
+	}
+	const retry = input.length === 0 ? lookupError : undefined;
+	if (retry) releaseKeptNotifications(params.db, params.threadId, notFound.entries);
+	return { turnStartAt, ...result, acknowledgeable, input, held, ...(retry && { retry }) };
 }

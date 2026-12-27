@@ -9,9 +9,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { ExecutorTimers } from "@bound/core";
 import {
+	acknowledgeClientToolCall,
 	applyMetricsSchema,
 	applySchema,
+	enqueueClientToolCall,
 	enqueueNotification,
+	enqueueToolResult,
 	hasPending,
 	holdBackgroundWakes,
 	insertMessage,
@@ -553,6 +556,82 @@ describe("platform intake delivers queued notifications (#957)", () => {
 			expect(broadcasts.join()).not.toContain("the secret");
 			expect(states("notification")).toEqual(["consumed"]);
 		});
+	});
+
+	describe("when a tool result is claimed while another client call is outstanding (#966)", () => {
+		let call: string;
+		/** During the first run, queue a held result and a notification that takes it along. */
+		const queueDuringFirstRun = (after: () => void) => {
+			onRun = async (config, run) => {
+				if (run === 1) {
+					const payload = { call_id: "b", tool_name: "t", arguments: {} };
+					call = enqueueClientToolCall(db, THREAD, payload, "conn");
+					enqueueToolResult(db, THREAD, "a");
+					enqueueNotification(db, THREAD, proactive("steer"));
+					after();
+				}
+				return answer(config, run);
+			};
+		};
+		const refuse = () =>
+			db.run(
+				"CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+
+		it("stays held when the notification that took it cannot be written", async () => {
+			queueDuringFirstRun(refuse);
+			await intake();
+			await settled();
+			await Bun.sleep(20);
+			expect(seen).toHaveLength(1);
+			expect(states("tool_result")).toEqual(["pending"]);
+			expect(states("notification")).toEqual(["processing"]);
+
+			db.run("DROP TRIGGER refuse");
+			acknowledgeClientToolCall(db, call);
+			await intake();
+			await waitFor(() => seen.length === 2 && !executor.isActive(THREAD));
+			expect(seen[1]).toEqual([formatNotification(proactive("steer"))]);
+			expect(states("tool_result")).toEqual(["consumed"]);
+			expect(states("notification")).toEqual(["consumed"]);
+		});
+
+		for (const lookup of ["stored notification", "outstanding call"] as const) {
+			it(`is claimed again after a backoff when the ${lookup} cannot be looked up`, async () => {
+				const query = db.query.bind(db);
+				let faults = 0;
+				queueDuringFirstRun(() => {
+					if (lookup === "outstanding call") refuse();
+					let claimed = false;
+					db.query = ((sql: string) => {
+						if (sql.includes("rowid AS position")) claimed = true;
+						const hit =
+							lookup === "outstanding call"
+								? sql.includes("$.inline_owned")
+								: sql.startsWith('select * from "messages" where "id" =');
+						if (claimed && hit && faults === 0) {
+							faults++;
+							throw new Error("disk I/O error");
+						}
+						return query(sql);
+					}) as typeof db.query;
+				});
+				await intake();
+				await waitFor(() => seen.length > 0 && !executor.isActive(THREAD));
+				expect(seen).toHaveLength(1);
+				expect(faults).toBe(1);
+				expect(states("tool_result")).toEqual(["pending"]);
+
+				if (lookup === "outstanding call") {
+					db.run("DROP TRIGGER refuse");
+					acknowledgeClientToolCall(db, call);
+				}
+				await waitFor(() => seen.length === 2 && !executor.isActive(THREAD));
+				expect(seen[1]).toEqual([formatNotification(proactive("steer"))]);
+				expect(states("tool_result")).toEqual(["consumed"]);
+				expect(states("notification")).toEqual(["consumed"]);
+			});
+		}
 	});
 
 	it("starts no loop on an aux thread, and takes nothing queued there (#968)", async () => {

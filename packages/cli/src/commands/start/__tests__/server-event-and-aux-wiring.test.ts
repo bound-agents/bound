@@ -47,6 +47,7 @@ import {
 	findBackgroundPlaceholderDeliveryState,
 	hasPending,
 	insertDurableWork,
+	insertMessage,
 	insertRow,
 	readMessageMetadata,
 	resolveDeferredToolResult,
@@ -1744,6 +1745,7 @@ describe("initServer — a notification that could not be written (#960)", () =>
 		const note = { type: "proactive", content: "steer" };
 		let threadId: string;
 		let configs: Array<{ noTools?: boolean }>;
+		let titleCalls: number;
 		let appContext: AppContextLike;
 
 		const refuse = (when: string) =>
@@ -1778,6 +1780,7 @@ describe("initServer — a notification that could not be written (#960)", () =>
 		beforeEach(async () => {
 			threadId = randomUUID();
 			configs = [];
+			titleCalls = 0;
 			seedThread(db, siteId, threadId, "web", "operator");
 			appContext = makeAppContext(db, siteId);
 			const factory = (config: { noTools?: boolean }) => ({
@@ -1786,7 +1789,45 @@ describe("initServer — a notification that could not be written (#960)", () =>
 					return { messagesCreated: 1, toolCallsMade: 0 };
 				},
 			});
-			result = await initServer(makeDeps(appContext, factory, makeRelayProcessor()));
+			result = await initServer({
+				...makeDeps(appContext, factory, makeRelayProcessor()),
+				modelRouter: {
+					...makeModelRouter(),
+					listBackends: () => [{ id: "fake" }],
+					getDefault: () => ({
+						chat: async function* () {
+							titleCalls++;
+							yield { type: "text", content: "A title" };
+						},
+					}),
+				},
+			});
+		});
+
+		it("makes no title call, and the next real turn still generates the title (#966)", async () => {
+			insertMessage(
+				db,
+				{ threadId, role: "user", content: "how do webhooks work", hostOrigin: "test-host" },
+				siteId,
+			);
+			const title = () =>
+				(
+					db.query("SELECT title FROM threads WHERE id = ?").get(threadId) as {
+						title: string | null;
+					}
+				).title;
+			refuse("1");
+			enqueueNotification(db, threadId, note);
+			await wake();
+			// A wake that finds nothing to claim is no turn either.
+			await wake();
+			expect(configs).toHaveLength(0);
+			expect({ titleCalls, title: title() }).toEqual({ titleCalls: 0, title: null });
+
+			enqueueMessage(db, randomUUID(), threadId);
+			await wake();
+			expect(configs).toHaveLength(1);
+			expect({ titleCalls, title: title() }).toEqual({ titleCalls: 1, title: "A title" });
 		});
 
 		it("is skipped, and the notification is retried at the next turn", async () => {

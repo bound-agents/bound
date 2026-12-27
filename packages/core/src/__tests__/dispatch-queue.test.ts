@@ -1346,6 +1346,38 @@ describe("keepUnwrittenNotification (#960)", () => {
 		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([kept, "m1"]);
 	});
 
+	it("never visits consumed rows to look for an outstanding client call (#966)", () => {
+		const threadId = randomUUID();
+		acknowledgeClientToolCall(db, enqueueClientToolCall(db, threadId, toolPayload, "conn"));
+		const reads = (fn: () => unknown): string[] => {
+			const selects: string[] = [];
+			const query = db.query.bind(db);
+			db.query = ((sql: string) => {
+				if (/^\s*select/i.test(sql) && sql.includes("durable_work")) selects.push(sql);
+				return query(sql);
+			}) as typeof db.query;
+			fn();
+			db.query = query;
+			return selects.flatMap((sql) =>
+				(db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
+					.map((step) => step.detail)
+					.filter((detail) => detail.includes("durable_work")),
+			);
+		};
+		// Both indexes hold only rows in one in-flight state.
+		const pending = expect.stringContaining("USING INDEX idx_durable_work_claimable");
+		const processing = expect.stringContaining("USING INDEX idx_durable_work_processing");
+		expect(reads(() => hasPendingClientToolCalls(db, threadId))).toEqual([pending, processing]);
+
+		enqueueToolResult(db, threadId, "c1");
+		expect(reads(() => hasPending(db, threadId))).toEqual([pending, pending, processing]);
+		expect(reads(() => claimPending(db, threadId, "host-1"))).toEqual([
+			pending,
+			pending,
+			processing,
+		]);
+	});
+
 	it("finds pending and kept rows through an index (#962)", () => {
 		const threadId = randomUUID();
 		keep(threadId, "steer");

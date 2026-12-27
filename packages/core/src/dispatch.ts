@@ -659,17 +659,20 @@ export function acknowledgeClientToolCall(db: Database, entryId: string): void {
  * a live awaiter (`inline_owned`, `relay_owned`) returns there instead, so it
  * must not hold back the turn: a background call can run for many minutes
  * after the foreground results have landed (#947).
+ *
+ * A claim runs this under the write lock, so each state is looked up through a
+ * partial index that holds no consumed rows (#966).
  */
 export function hasPendingClientToolCalls(db: Database, threadId: string): boolean {
-	const row = db
-		.query(
-			`SELECT COUNT(*) AS c FROM durable_work
-			 WHERE ${CLIENT_CALL_SCOPE} AND ${IN_FLIGHT} AND json_extract(payload, '$.thread_id') = ?
+	const waitsOn = (state: "pending" | "processing") =>
+		`EXISTS (SELECT 1 FROM durable_work
+			 WHERE ${CLIENT_CALL_SCOPE} AND claim_state = '${state}' AND json_extract(payload, '$.thread_id') = ?1
 			   AND json_extract(payload, '$.inline_owned') IS NOT 1
-			   AND json_extract(payload, '$.relay_owned') IS NOT 1`,
-		)
-		.get(threadId) as { c: number };
-	return row.c > 0;
+			   AND json_extract(payload, '$.relay_owned') IS NOT 1)`;
+	const row = db
+		.query(`SELECT ${waitsOn("pending")} OR ${waitsOn("processing")} AS waiting`)
+		.get(threadId) as { waiting: number };
+	return row.waiting === 1;
 }
 
 /**

@@ -3888,7 +3888,9 @@ export class RelayProcessor {
 							if (injected.input.length === 0) {
 								// Nothing claimed could be written, so there is nothing to answer (#962).
 								executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
-								return injected.retry ? { retry: injected.retry } : {};
+								if (injected.retry) return { retry: injected.retry };
+								// Held tool results go back to the queue (#966).
+								return { noTurn: true, yielded: injected.held.length > 0 };
 							}
 							const result = await this.runLocalLoop(
 								req,

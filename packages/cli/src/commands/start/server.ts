@@ -858,11 +858,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						eventBus: appContext.eventBus,
 					});
 					acknowledgeable = injected.acknowledgeable;
-					if (injected.retry) {
+					if (injected.retry || injected.held.length > 0) {
 						threadExecutor.settle(thread_id, () =>
 							acknowledgeBatch(appContext.db, injected.acknowledgeable),
 						);
-						return { retry: injected.retry };
+						return injected.retry ? { retry: injected.retry } : { yielded: true };
 					}
 
 					// #950: once the parent has this aux's result the errand is finished. Its
@@ -1103,7 +1103,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				// runFn: claim → inject notification messages → resolve model → run inference
 				async (shouldYield, abortSignal) => {
 					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
-					if (claimed.length === 0) return {};
+					if (claimed.length === 0) return { noTurn: true };
 					// Every exit that ends the turn (completion, throw, abort) reports idle;
 					// a yield re-batches the same turn and keeps the busy status.
 					const emitThreadIdle = (): void => {
@@ -1151,7 +1151,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							});
 							emitThreadIdle();
 							settleTurn();
-							return injected.retry ? { retry: injected.retry } : { claimedIds };
+							if (injected.retry) return { retry: injected.retry };
+							// Held tool results go back to the queue (#966).
+							return { claimedIds, noTurn: true, yielded: injected.held.length > 0 };
 						}
 
 						// Warm-poke detection (issue #10). A poke wakeup runs tool-less with
@@ -1370,7 +1372,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}
 				},
 				// onComplete: generate thread title, notify platforms
-				async () => {
+				async ({ noTurn }) => {
+					if (noTurn) return;
 					const hasLocalBackend = modelRouter.listBackends().length > 0;
 					if (hasLocalBackend) {
 						// The turn is finished: a missing default backend must not make it retry (#963).
