@@ -393,6 +393,8 @@ describe("host allowlist relay over unkernel's wisp client (#551)", () => {
 	test("with the real resolver and guard, localhost and own-interface addresses never reach a host listener", async () => {
 		const hits: string[] = [];
 		const web = Bun.serve({
+			// Wildcard on purpose: the test dials loopback and every own-interface address,
+			// so the listener must be reachable on all of them for a refusal to mean anything.
 			hostname: "0.0.0.0",
 			port: 0,
 			fetch: (req) => {

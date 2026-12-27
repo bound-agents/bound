@@ -214,6 +214,7 @@ test("#933 a failed batch among frames queued during the handshake drops the one
 	const replayCache = new HandshakeReplayCache();
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response(null, { status: 400 })),
 		websocket: {
 			async message(ws, message) {
@@ -249,7 +250,7 @@ test("#933 a failed batch among frames queued during the handshake drops the one
 		isHub: false,
 	});
 	const client = new WsSyncClient({
-		hubUrl: `http://localhost:${server.port}`,
+		hubUrl: `http://127.0.0.1:${server.port}`,
 		privateKey: spokeKeys.privateKey,
 		siteId: spokeKeys.siteId,
 		keyManager: spokeKeyManager,

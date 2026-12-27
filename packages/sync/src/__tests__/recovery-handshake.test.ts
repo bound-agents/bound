@@ -68,6 +68,7 @@ function fixture(config: Awaited<ReturnType<typeof setup>>) {
 	});
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch: (req, srv) => handlers.handleUpgrade(req, srv),
 		websocket: handlers.websocket,
 	});
@@ -214,6 +215,7 @@ test("current spoke connects to a v0.0.333-style hub that ignores the query and 
 	let sessionKey: Uint8Array | undefined;
 	const server = Bun.serve<{ key?: Uint8Array }>({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch(req, srv) {
 			if (new URL(req.url).pathname === "/sync/ws" && srv.upgrade(req, { data: {} })) return;
 			return new Response(null, { status: 404 });

@@ -34,6 +34,7 @@ describe("fetchValidatedUrl (pinned Node transport)", () => {
 	it("GETs through a loopback server, preserving status and headers", async () => {
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch(req) {
 				// Host header must survive the pinned-address rewrite.
 				expect(req.headers.get("host")).toContain("127.0.0.1");
@@ -59,6 +60,7 @@ describe("fetchValidatedUrl (pinned Node transport)", () => {
 		let hostHeader: string | null = null;
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch(req) {
 				hostHeader = req.headers.get("host");
 				return new Response(RSS_DOC, { status: 200 });
@@ -78,6 +80,7 @@ describe("fetchValidatedUrl (pinned Node transport)", () => {
 		const bigChunk = "y".repeat(1024 * 1024);
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch() {
 				const stream = new ReadableStream({
 					start(controller) {
@@ -99,6 +102,7 @@ describe("fetchValidatedUrl (pinned Node transport)", () => {
 	it("aborts in-flight when the signal fires", async () => {
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			async fetch() {
 				await new Promise((r) => setTimeout(r, 2000));
 				return new Response("late", { status: 200 });
@@ -117,6 +121,7 @@ describe("fetchValidatedUrl (pinned Node transport)", () => {
 	it("rejects immediately when the signal is already aborted", async () => {
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch() {
 				return new Response("never", { status: 200 });
 			},
@@ -181,6 +186,7 @@ describe("RssPoller lifecycle + real-transport integration", () => {
 	it("connect() runs an immediate tick and disconnect() clears runtime", async () => {
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch() {
 				return new Response(RSS_DOC, { status: 200 });
 			},
@@ -293,6 +299,7 @@ describe("RssPoller lifecycle + real-transport integration", () => {
 		let hits = 0;
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch(req) {
 				hits++;
 				if (req.headers.get("if-none-match")) {
@@ -325,6 +332,7 @@ describe("RssPoller lifecycle + real-transport integration", () => {
 		const warns: string[] = [];
 		server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch() {
 				return new Response("boom", { status: 500 });
 			},

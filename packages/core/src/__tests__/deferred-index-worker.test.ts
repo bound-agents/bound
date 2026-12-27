@@ -51,6 +51,7 @@ describe("buildDeferredIndexesOffThread (#620)", () => {
 		);
 		const server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch: () => new Response(String(db.query("SELECT COUNT(*) AS n FROM big").get())),
 		});
 		try {

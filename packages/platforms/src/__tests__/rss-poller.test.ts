@@ -373,6 +373,7 @@ describe("RssPoller", () => {
 		let clientDisconnected = false;
 		const server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch() {
 				return new Response(
 					new ReadableStream({

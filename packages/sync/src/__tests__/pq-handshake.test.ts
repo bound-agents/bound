@@ -356,11 +356,12 @@ async function startHub(opts: { handshakeTimeoutMs?: number; maxPendingHandshake
 	});
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch: async (req, srv) => (await handlers.handleUpgrade(req, srv)) ?? new Response("upgraded"),
 		websocket: handlers.websocket,
 	});
 	cleanups.push(() => server.stop(true));
-	return { ...net, hub, hubCalls, connectionManager, url: `http://localhost:${server.port}` };
+	return { ...net, hub, hubCalls, connectionManager, url: `http://127.0.0.1:${server.port}` };
 }
 
 function rawSocket(url: string): Promise<{ ws: WebSocket; closed: Promise<number> }> {

@@ -104,6 +104,7 @@ test("a legacy-style returning spoke cannot ACK the hub gap but can still replay
 	});
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch: (req, srv) => handlers.handleUpgrade(req, srv),
 		websocket: handlers.websocket,
 	});

@@ -91,6 +91,7 @@ export async function startEchoMcpServer(tools: EchoToolSpec[]): Promise<EchoMcp
 
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		async fetch(req: Request): Promise<Response> {
 			// Stateless transport: construct fresh per request (SDK requirement).
 			const mcpServer = buildServer();
@@ -104,7 +105,7 @@ export async function startEchoMcpServer(tools: EchoToolSpec[]): Promise<EchoMcp
 	});
 
 	return {
-		url: `http://localhost:${server.port}/`,
+		url: `http://127.0.0.1:${server.port}/`,
 		lastArgs,
 		stop: () => server.stop(true),
 	};

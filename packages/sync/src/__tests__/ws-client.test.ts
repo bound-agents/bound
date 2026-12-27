@@ -1191,6 +1191,7 @@ describe("WsSyncClient", () => {
 			let hits = 0;
 			const server = Bun.serve({
 				port: 0,
+				hostname: "127.0.0.1",
 				fetch() {
 					hits++;
 					return new Promise<Response>(() => {});
@@ -1217,7 +1218,7 @@ describe("WsSyncClient", () => {
 			const { server, hits } = serveNeverUpgrading();
 
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				// spokeKeyManager (not hubKeyManager) — computePeerSecrets skips self,
@@ -1243,7 +1244,7 @@ describe("WsSyncClient", () => {
 			const { server, hits } = serveNeverUpgrading();
 
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				keyManager: spokeKeyManager,
@@ -1273,7 +1274,7 @@ describe("WsSyncClient", () => {
 			};
 
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				keyManager: spokeKeyManager,
@@ -1297,7 +1298,7 @@ describe("WsSyncClient", () => {
 			const db = makeSyncStateDb();
 
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				keyManager: spokeKeyManager,
@@ -1359,6 +1360,7 @@ describe("WsSyncClient", () => {
 			});
 			const server = Bun.serve({
 				port: 0,
+				hostname: "127.0.0.1",
 				fetch: async (req, srv) =>
 					(await hubHandlers.handleUpgrade(req, srv)) ?? new Response("upgraded"),
 				websocket: hubHandlers.websocket,
@@ -1366,7 +1368,7 @@ describe("WsSyncClient", () => {
 			servers.push(server);
 
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				keyManager: spokeKeyManager,
@@ -1419,6 +1421,7 @@ describe("WsSyncClient", () => {
 				let upgrades = 0;
 				const server = Bun.serve({
 					port: 0,
+					hostname: "127.0.0.1",
 					fetch(req, srv) {
 						upgrades++;
 						return srv.upgrade(req) ? undefined : new Response("no upgrade", { status: 400 });
@@ -1432,7 +1435,7 @@ describe("WsSyncClient", () => {
 				servers.push(server);
 
 				const client = new WsSyncClient({
-					hubUrl: `http://localhost:${server.port}`,
+					hubUrl: `http://127.0.0.1:${server.port}`,
 					privateKey: spokeKeypair.privateKey,
 					siteId: spokeSiteId,
 					keyManager: spokeKeyManager,
@@ -1483,7 +1486,7 @@ describe("WsSyncClient", () => {
 			try {
 				const { server } = serveNeverUpgrading();
 				const client = new WsSyncClient({
-					hubUrl: `http://localhost:${server.port}`,
+					hubUrl: `http://127.0.0.1:${server.port}`,
 					privateKey: spokeKeypair.privateKey,
 					siteId: spokeSiteId,
 					keyManager: spokeKeyManager,
@@ -1522,7 +1525,7 @@ describe("WsSyncClient", () => {
 				const { server } = serveNeverUpgrading();
 				const db = makeSyncStateDb();
 				const client = new WsSyncClient({
-					hubUrl: `http://localhost:${server.port}`,
+					hubUrl: `http://127.0.0.1:${server.port}`,
 					privateKey: spokeKeypair.privateKey,
 					siteId: spokeSiteId,
 					keyManager: spokeKeyManager,
@@ -1596,7 +1599,7 @@ describe("WsSyncClient", () => {
 		it("leaves a post-open error to the close path (#573)", async () => {
 			const { server } = serveNeverUpgrading();
 			const client = new WsSyncClient({
-				hubUrl: `http://localhost:${server.port}`,
+				hubUrl: `http://127.0.0.1:${server.port}`,
 				privateKey: spokeKeypair.privateKey,
 				siteId: spokeSiteId,
 				keyManager: spokeKeyManager,

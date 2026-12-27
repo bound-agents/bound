@@ -640,12 +640,14 @@ export async function createWsTestCluster(config: {
 	// Bind to an OS-assigned ephemeral port (port: 0) rather than the caller's
 	// basePort. A caller-chosen port races other clusters created in the same
 	// run and — especially on Windows, where a just-closed listener lingers in
-	// TIME_WAIT — intermittently throws EADDRINUSE in beforeEach. The OS only
-	// hands out a free port, so collisions are impossible. Spokes dial
-	// hubServer.port below; the keyring `url` field is never actually dialed in
-	// this WS topology (spokes connect via the explicit hubUrl).
+	// TIME_WAIT — intermittently throws EADDRINUSE in beforeEach. The hostname
+	// matters: macOS can give a wildcard bind a port another process already holds
+	// on a loopback address, and the spokes would then reach that process (#999).
+	// Spokes dial 127.0.0.1:hubServer.port below; the keyring `url` field is never
+	// actually dialed in this WS topology (spokes connect via the explicit hubUrl).
 	const hubServer = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch: async (req, server) => {
 			const url = new URL(req.url);
 			if (url.pathname === "/sync/ws") {
@@ -685,7 +687,7 @@ export async function createWsTestCluster(config: {
 		spokeTransport.start();
 
 		const wsClient = new WsSyncClient({
-			hubUrl: `http://localhost:${actualHubPort}`,
+			hubUrl: `http://127.0.0.1:${actualHubPort}`,
 			privateKey: spokeKeypair.privateKey,
 			siteId: spokeSiteId,
 			keyManager: spokeKeyManager,
