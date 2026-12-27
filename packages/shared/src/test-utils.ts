@@ -5,25 +5,68 @@
  *   import { cleanupTmpDir } from "@bound/shared/test-utils";
  */
 
-import { rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import nodePath from "node:path";
 
 const RETRY_DELAY_MS = 100;
 const MAX_RETRIES = 5;
 
+/** Whether path is below root. Pass win32 or posix to use that system's rules. */
+export function isStrictlyInside(
+	root: string,
+	path: string,
+	rules: Pick<typeof nodePath, "isAbsolute" | "relative" | "sep"> = nodePath,
+): boolean {
+	const rel = rules.relative(root, path);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${rules.sep}`) && !rules.isAbsolute(rel);
+}
+
+/** Resolves symlinks in the part of the path that exists. */
+function realpathOfExisting(path: string): string {
+	try {
+		return realpathSync.native(path);
+	} catch (err: unknown) {
+		const code = (err as NodeJS.ErrnoException).code;
+		const parent = nodePath.dirname(path);
+		if ((code !== "ENOENT" && code !== "ENOTDIR") || parent === path) throw err;
+		return nodePath.join(realpathOfExisting(parent), nodePath.basename(path));
+	}
+}
+
+/**
+ * The path to delete, or an error unless it is absolute and strictly inside the
+ * temp directory. Its parent is resolved because the temp directory can itself
+ * be a symlink, as on macOS. The last part is not, because deleting a symlink
+ * removes the link and not its target.
+ */
+function requireInsideTmpDir(path: string): string {
+	if (nodePath.isAbsolute(path)) {
+		const full = nodePath.resolve(path);
+		const target = nodePath.join(
+			realpathOfExisting(nodePath.dirname(full)),
+			nodePath.basename(full),
+		);
+		if (isStrictlyInside(realpathSync.native(tmpdir()), target)) return target;
+	}
+	throw new Error(`Test cleanup only deletes absolute paths inside the temp directory: ${path}`);
+}
+
 /**
  * The path plus the files SQLite keeps beside a database. Closing a database
  * does not always remove its -wal and -shm files, so deleting only the .db
- * leaves them behind. An empty path names nothing: its sidecars would be files
- * called -wal, -shm and -journal in the working directory.
+ * leaves them behind. An empty path names nothing and is ignored.
  */
 function withSqliteSidecars(path: string): string[] {
 	if (path === "") return [];
-	return [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
+	const target = requireInsideTmpDir(path);
+	return [target, `${target}-wal`, `${target}-shm`, `${target}-journal`];
 }
 
 /**
  * Remove a temporary directory, or a database file and its SQLite sidecar
  * files, with retry logic for Windows EBUSY errors. Close handles first.
+ * Throws for a path that is not absolute and strictly inside the temp directory.
  *
  * On Windows, SQLite WAL/SHM sidecar files and bun:sqlite handles may
  * retain file locks briefly after `db.close()`, causing EBUSY when
