@@ -39,6 +39,9 @@ export function ownsBackgroundAux(
  * stored in the thread. A user message is already stored there. For both, an alert
  * says that nothing ran. A tool result is stored too, and the owner's loop is the
  * one waiting for it, so it needs no alert.
+ *
+ * Throws when a read or write fails. Every step is safe to repeat, so the executor
+ * releases the claims and tries again after a backoff (#963).
  */
 export function settleForeignAuxClaims(params: {
 	db: Database;
@@ -65,7 +68,7 @@ export function settleForeignAuxClaims(params: {
 	});
 	if (remaining.length === 0) return;
 
-	const { input, acknowledgeable } = injectTurnNotifications({
+	const { input, acknowledgeable, retry } = injectTurnNotifications({
 		db,
 		siteId,
 		hostName,
@@ -110,4 +113,5 @@ export function settleForeignAuxClaims(params: {
 		}
 	}
 	acknowledgeBatch(db, acknowledgeable);
+	if (retry) throw retry;
 }

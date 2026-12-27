@@ -3862,85 +3862,68 @@ export class RelayProcessor {
 		// Thread executor serializes concurrent intakes for the same thread
 		// (prevents N concurrent inferences when N rapid platform messages
 		// arrive). Mirrors the prior executeProcess concurrency control.
-		if (this.threadExecutor) {
+		const executor = this.threadExecutor;
+		if (executor) {
 			enqueueMessage(this.db, req.messageId, req.threadId);
-			const needsRetrigger = await this.threadExecutor.execute(
-				req.threadId,
-				async (shouldYield, abortSignal) => {
-					const claimed = claimPending(this.db, req.threadId, this.siteId);
-					if (claimed.length === 0) return {};
-					let acknowledgeable = claimsWithoutNotifications(claimed);
-					try {
-						// The claim takes the thread's notifications too, and their text exists
-						// only in the claimed rows, so write it before the loop runs (#957).
-						const injected = injectTurnNotifications({
-							db: this.db,
-							siteId: this.siteId,
-							hostName: localCtx.hostName,
-							threadId: req.threadId,
-							claimed,
-							logger: this.logger,
-							eventBus: this.eventBus,
-						});
-						acknowledgeable = injected.acknowledgeable;
-						if (injected.input.length === 0) {
-							// Nothing claimed could be written, so there is nothing to answer (#962).
-							acknowledgeBatch(this.db, acknowledgeable);
-							return {};
-						}
-						const result = await this.runLocalLoop(
-							req,
-							localCtx,
-							shouldYield,
-							abortSignal,
-							isWarmPokeBatch(injected.input),
-						);
-						if (abortSignal.aborted) return {};
-						if (result.yielded) return { yielded: true };
-						await runIntrospectResponseStamp({
-							db: this.db,
-							siteId: this.siteId,
-							threadId: req.threadId,
-							turnStartAt: injected.turnStartAt,
-						});
-						if (abortSignal.aborted) return {};
-						acknowledgeBatch(this.db, acknowledgeable);
-						return result;
-					} catch (error) {
-						if (abortSignal.aborted) throw error;
+			const attempt = () =>
+				executor.execute(
+					req.threadId,
+					async (shouldYield, abortSignal) => {
+						const claimed = claimPending(this.db, req.threadId, this.siteId);
+						if (claimed.length === 0) return {};
+						let acknowledgeable = claimsWithoutNotifications(claimed);
 						try {
-							acknowledgeBatch(this.db, acknowledgeable);
-						} catch (ackError) {
-							this.logger.warn("Failed to acknowledge batch after error", {
-								claimedIds: claimed.length,
-								error: ackError instanceof Error ? ackError.message : String(ackError),
+							// The claim takes the thread's notifications too, and their text exists
+							// only in the claimed rows, so write it before the loop runs (#957).
+							const injected = injectTurnNotifications({
+								db: this.db,
+								siteId: this.siteId,
+								hostName: localCtx.hostName,
+								threadId: req.threadId,
+								claimed,
+								logger: this.logger,
+								eventBus: this.eventBus,
 							});
-							throw error;
-						}
-						// The batch is settled, so the executor has nothing to reset or re-run.
-						this.logger.error("Local intake loop failed", {
-							threadId: req.threadId,
-							error: error instanceof Error ? error.message : String(error),
-						});
-						return {};
-					}
-				},
-				async () => {},
-				undefined,
-				this.intakeRunPolicy,
-			);
-			if (needsRetrigger) {
-				setTimeout(
-					() =>
-						this.runLocalThreadLoop(req).catch((error) =>
-							this.logger.warn("[relay] Local intake re-trigger failed", {
+							acknowledgeable = injected.acknowledgeable;
+							if (injected.input.length === 0) {
+								// Nothing claimed could be written, so there is nothing to answer (#962).
+								executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
+								return injected.retry ? { retry: injected.retry } : {};
+							}
+							const result = await this.runLocalLoop(
+								req,
+								localCtx,
+								shouldYield,
+								abortSignal,
+								isWarmPokeBatch(injected.input),
+							);
+							if (abortSignal.aborted) return {};
+							if (result.yielded) return { yielded: true };
+							await runIntrospectResponseStamp({
+								db: this.db,
+								siteId: this.siteId,
+								threadId: req.threadId,
+								turnStartAt: injected.turnStartAt,
+							});
+							if (abortSignal.aborted) return {};
+							executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
+							return result;
+						} catch (error) {
+							if (abortSignal.aborted) throw error;
+							executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
+							// The batch is settled, so the executor has nothing to reset or re-run.
+							this.logger.error("Local intake loop failed", {
 								threadId: req.threadId,
 								error: error instanceof Error ? error.message : String(error),
-							}),
-						),
-					0,
+							});
+							return {};
+						}
+					},
+					async () => {},
+					undefined,
+					this.intakeRunPolicy,
 				);
-			}
+			await executor.drive(req.threadId, attempt);
 			return;
 		}
 

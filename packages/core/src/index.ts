@@ -121,6 +121,7 @@ export {
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,
 	type QueuedText,
+	releaseKeptNotifications,
 	resetProcessingClientToolCalls,
 	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,

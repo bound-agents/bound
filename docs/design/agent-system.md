@@ -307,10 +307,17 @@ A notification whose row could not be written is kept (`keepUnwrittenNotificatio
 - **Nothing else to read:** `injectTurnNotifications` returns the claims that give the turn something to read as `input`: messages, tool results and stored notifications. If it is empty, `handleThread` and platform intake skip the turn (#962).
 - **Cache-warm pokes:** a poke that could not be written is dropped, so its text cannot reach a later turn. A claim woken only by pokes leaves kept notifications for the next real turn, and a poke claimed with a notification that could not be written still runs without tools (#962). Aux threads are never warmed: they run one errand, so no later message would use the cache. `selectWarmPokeTargets` skips them, and `dropWarmPokes` discards a poke an older version queued, both when a background aux is dispatched and in the aux loop's drain. A poke therefore never starts or repeats an errand (#965).
 - **No further turn:** it waits for a restart, which returns it to `pending` and wakes the thread once. There is no timer, because by then the thread's loop may be running on another host.
+- **Lookup failed:** if the check for an already stored row fails and the turn has nothing else to read, the text may be stored but unanswered. The claim then returns to `pending` and the thread retries with the backoff below (#963).
 - **Foreground aux thread:** only its own loop can deliver it. Once that loop has finished, the row stays queued unless a loop runs on the thread again, like any notification that reaches a finished aux.
 - **Finished background aux:** an unwritten notification is not new input, so it does not run the errand again. It is delivered with the aux's next wake that can write it.
 
-A background errand is finished once its own placeholder is delivered or its seed carries `background_reported`. If that check fails, the error goes to the executor, which resets the claim and tries again; the errand is not reported as failed (#962). On the owning host, what a later wake does depends on what it claims (#950):
+`ThreadExecutor.drive` dispatches a thread and owns its one backoff (#963). A failed lookup, claim, check or write releases the claims and retries after 250 ms, doubling to at most 30 s. The wait uses a timer, not the wall clock. Failures 1, 2, 4, 8 and so on are logged, and a successful run resets the count.
+
+- **A wake during the wait:** its row is already queued and the pending retry takes it. It neither shortens the wait nor adds an attempt, so a message can wait up to 30 s after the fault is gone. Other threads are not delayed.
+- **Finished work:** `ThreadExecutor.settle` keeps a report or acknowledgement that could not be written in memory and retries it before the thread's next run, so the turn does not run again. Until it succeeds, the thread runs nothing else.
+- **Shutdown:** pending retries are dropped, and unsettled writes are tried once more. If that fails too, or the process crashes, the claim returns to `pending` at boot and the turn can run a second time.
+
+A background errand is finished once its own placeholder is delivered or its seed carries `background_reported`. If that check fails, the error goes to the executor, which resets the claim and tries again after the backoff; the errand is not reported as failed (#962). On the owning host, what a later wake does depends on what it claims (#950):
 
 - **The seed, or the result of a client call the loop awaited:** acknowledged without running the aux. Such a call is left over from before a restart, and answering it late or expiring it must not repeat the errand.
 - **The result of a background tool the aux left running:** runs the aux, which sees the result. The parent already has its report and gets no second one.

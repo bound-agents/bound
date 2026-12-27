@@ -518,6 +518,80 @@ describe("ThreadExecutor", () => {
 	});
 });
 
+describe("ThreadExecutor backoff (#963)", () => {
+	it("does not retry once draining has started", async () => {
+		const threadId = randomUUID();
+		const timers = manualTimers();
+		const backing = new ThreadExecutor(db, noopLogger, { timers });
+		let attempts = 0;
+		const fail = async () => {
+			attempts++;
+			throw new Error("disk full");
+		};
+		await backing.drive(threadId, fail);
+		expect(timers.pending()).toBe(1);
+		backing.beginDrain();
+		expect(timers.pending()).toBe(0);
+		await backing.drive(threadId, fail);
+		expect(attempts).toBe(1);
+		expect(await backing.waitForIdle(0)).toBe(true);
+	});
+
+	it("counts failures in a row while the check for more work keeps failing", async () => {
+		const threadId = randomUUID();
+		const unreadable = new Proxy(db, {
+			get(target, key) {
+				if (key === "query")
+					return (sql: string) => {
+						if (sql.includes("COUNT(*) AS c")) throw new Error("disk I/O error");
+						return target.query(sql);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const logged: unknown[] = [];
+		const backing = new ThreadExecutor(unreadable, {
+			...noopLogger,
+			error: (_message, context) => logged.push(context),
+		});
+		for (let i = 0; i < 4; i++) {
+			expect(await backing.execute(threadId, async () => ({}))).toBe(true);
+		}
+		expect(logged).toMatchObject([
+			{ failures: 1, retryDelayMs: 250 },
+			{ failures: 2, retryDelayMs: 500 },
+			{ failures: 4, retryDelayMs: 2000 },
+		]);
+	});
+
+	it("settles a finished claim before it releases the rest of a failed run", async () => {
+		const threadId = randomUUID();
+		const timers = manualTimers();
+		const backing = new ThreadExecutor(db, noopLogger, { timers });
+		enqueueMessage(db, "finished", threadId);
+		enqueueMessage(db, "unfinished", threadId);
+		let writable = false;
+		const again = await backing.execute(threadId, async () => {
+			const [finished] = claimPending(db, threadId, siteId);
+			backing.settle(threadId, () => {
+				if (!writable) throw new Error("disk full");
+				if (finished) acknowledgeBatch(db, [finished]);
+			});
+			throw new Error("read failed");
+		});
+		expect(again).toBe(true);
+		expect(claimPending(db, threadId, siteId)).toEqual([]);
+		writable = true;
+		let claimed: string[] = [];
+		await backing.execute(threadId, async () => {
+			claimed = drainOnce(threadId);
+			return {};
+		});
+		expect(claimed).toEqual(["unfinished"]);
+	});
+});
+
 describe("ThreadExecutor drain mode (#530)", () => {
 	it("refuses new threads while draining and leaves their work pending", async () => {
 		const threadId = randomUUID();

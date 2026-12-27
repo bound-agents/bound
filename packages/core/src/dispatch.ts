@@ -982,6 +982,18 @@ export function unwrittenNotificationIds(db: Database, threadId: string): string
 	return JSON.stringify([...(unwrittenNotifications.get(db)?.get(threadId) ?? [])]);
 }
 
+/**
+ * Stop keeping these rows, so that releasing the thread's claims returns them to
+ * `pending`. Only for a turn that will be retried with a backoff (#963).
+ */
+export function releaseKeptNotifications(
+	db: Database,
+	threadId: string,
+	entries: DispatchEntry[],
+): void {
+	forgetUnwritten(db, threadId, entries);
+}
+
 function forgetUnwritten(db: Database, threadId: string, entries: DispatchEntry[]): void {
 	const threads = unwrittenNotifications.get(db);
 	const ids = threads?.get(threadId);

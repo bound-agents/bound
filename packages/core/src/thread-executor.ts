@@ -25,9 +25,16 @@ export const UNWATCHED_RUN_DEADLINE_MS = 30 * 60 * 1000;
  */
 export const WATCHED_TURN_INACTIVITY_TIMEOUT_MS = 35 * 60 * 1000;
 
+/** Wait before a thread's first retry after a failure (#963). It doubles with each further one. */
+const RETRY_BASE_DELAY_MS = 250;
+/** Longest wait between two retries, and so the longest recovery takes once the fault is gone. */
+const RETRY_MAX_DELAY_MS = 30_000;
+
 export interface ExecutorRunResult {
 	yielded?: boolean;
 	error?: string;
+	/** Why the run could not read its input. Its claims are released and retried after a backoff. */
+	retry?: Error;
 	[key: string]: unknown;
 }
 
@@ -41,7 +48,7 @@ export interface ExecutorRunPolicy {
 	runTimeoutMs?: number;
 }
 
-/** Timer seam so tests can drive executor deadlines deterministically. */
+/** Timer seam so tests can drive deadlines and backoffs deterministically. Delays are monotonic. */
 export interface ExecutorTimers {
 	setTimeout(callback: () => void, delayMs: number): unknown;
 	clearTimeout(handle: unknown): void;
@@ -72,6 +79,13 @@ export class ThreadExecutor {
 	private readonly timers: ExecutorTimers;
 	private draining = false;
 	private readonly idleWaiters = new Set<() => void>();
+	private stopped = false;
+	/** Failures in a row, per thread. Absent once a run succeeds. */
+	private readonly failures = new Map<string, number>();
+	/** The one pending retry of each thread that is backing off. */
+	private readonly retryTimers = new Map<string, unknown>();
+	/** Steps of finished work that could not be written yet, oldest first. */
+	private readonly unsettled = new Map<string, { steps: Array<() => void>; error: unknown }>();
 
 	constructor(
 		private db: Database,
@@ -103,6 +117,129 @@ export class ThreadExecutor {
 	 */
 	beginDrain(): void {
 		this.draining = true;
+		this.cancelRetries();
+	}
+
+	/**
+	 * Drop pending retries and try once more to settle finished work. Queued rows
+	 * stay durable for the next process. Safe to call again.
+	 */
+	stop(): void {
+		this.stopped = true;
+		this.cancelRetries();
+		for (const threadId of [...this.unsettled.keys()]) this.settleAgain(threadId);
+	}
+
+	private cancelRetries(): void {
+		for (const timer of this.retryTimers.values()) this.timers.clearTimeout(timer);
+		this.retryTimers.clear();
+	}
+
+	/**
+	 * Dispatch a thread, and again for as long as `attempt` reports work left
+	 * (#963). After a failure the thread backs off: a wake that arrives meanwhile
+	 * is covered by the pending retry, so it neither shortens the wait nor adds an
+	 * attempt. Its row is already queued. Other threads are unaffected. Never rejects.
+	 */
+	async drive(threadId: string, attempt: (isRetry: boolean) => Promise<boolean>): Promise<void> {
+		await this.driveOnce(threadId, attempt, false);
+	}
+
+	private async driveOnce(
+		threadId: string,
+		attempt: (isRetry: boolean) => Promise<boolean>,
+		isRetry: boolean,
+	): Promise<void> {
+		if (this.draining || this.stopped) return;
+		if (this.activeLocks.has(threadId) || this.retryTimers.has(threadId)) return;
+		let again = true;
+		try {
+			again = await attempt(isRetry);
+			if (!again) this.failures.delete(threadId);
+		} catch (error) {
+			this.recordFailure(threadId, error);
+		}
+		if (!again || this.draining || this.stopped || this.retryTimers.has(threadId)) return;
+		const delayMs = this.retryDelayMs(threadId);
+		if (delayMs === 0) {
+			setTimeout(() => void this.driveOnce(threadId, attempt, true), 0);
+			return;
+		}
+		this.retryTimers.set(
+			threadId,
+			this.timers.setTimeout(() => {
+				this.retryTimers.delete(threadId);
+				void this.driveOnce(threadId, attempt, true);
+			}, delayMs),
+		);
+	}
+
+	private retryDelayMs(threadId: string): number {
+		const failures = this.failures.get(threadId) ?? 0;
+		if (failures === 0) return 0;
+		return Math.min(RETRY_BASE_DELAY_MS * 2 ** (failures - 1), RETRY_MAX_DELAY_MS);
+	}
+
+	/** Count a failure. Only the 1st, 2nd, 4th, 8th, ... in a row is logged. */
+	private recordFailure(threadId: string, error: unknown): void {
+		const failures = (this.failures.get(threadId) ?? 0) + 1;
+		this.failures.set(threadId, failures);
+		if (!Number.isInteger(Math.log2(failures))) return;
+		this.logger.error(`[thread-executor] ${threadId}: ${formatError(error)}`, {
+			threadId,
+			failures,
+			retryDelayMs: this.retryDelayMs(threadId),
+		});
+	}
+
+	private recordSuccess(threadId: string): void {
+		const failures = this.failures.get(threadId);
+		if (!failures) return;
+		this.failures.delete(threadId);
+		this.logger.info(`[thread-executor] ${threadId}: recovered`, { threadId, failures });
+	}
+
+	/**
+	 * Write the outcome of work a run has finished: its report, its acknowledgement
+	 * (#963). If `step` throws it is kept in memory and retried, in order, before
+	 * the thread's next run, so finished work is not run again because a write
+	 * failed. A step must be safe to repeat. A restart forgets it.
+	 */
+	settle(threadId: string, step: () => void): void {
+		const waiting = this.unsettled.get(threadId);
+		if (waiting) {
+			waiting.steps.push(step);
+			return;
+		}
+		try {
+			step();
+		} catch (error) {
+			this.unsettled.set(threadId, { steps: [step], error });
+		}
+	}
+
+	/** Retry the thread's unsettled steps. False while one still fails. */
+	private settleAgain(threadId: string): boolean {
+		const waiting = this.unsettled.get(threadId);
+		if (!waiting) return true;
+		try {
+			for (let step = waiting.steps[0]; step; step = waiting.steps[0]) {
+				step();
+				waiting.steps.shift();
+			}
+		} catch (error) {
+			waiting.error = error;
+			return false;
+		}
+		this.unsettled.delete(threadId);
+		return true;
+	}
+
+	/** Return the claims of an unfinished run to the queue, after anything still unsettled. */
+	private releaseClaims(threadId: string): void {
+		this.settle(threadId, () => {
+			resetProcessingDurableDispatchForThread(this.db, threadId);
+		});
 	}
 
 	/**
@@ -130,8 +267,8 @@ export class ThreadExecutor {
 	 * Execute the drain loop for a thread. If the thread is already locked,
 	 * returns immediately (the active loop will pick up new messages).
 	 *
-	 * Returns true if pending entries remain after the lock is released,
-	 * signaling the caller should re-trigger dispatch.
+	 * Returns true if the caller should dispatch again: entries remain after the
+	 * lock is released, or the run failed. {@link drive} does so, with a backoff.
 	 */
 	async execute(
 		threadId: string,
@@ -144,7 +281,12 @@ export class ThreadExecutor {
 		if (this.activeLocks.has(threadId)) return false;
 		// Draining: leave the entries pending for the respawned daemon.
 		if (this.draining) return false;
+		if (!this.settleAgain(threadId)) {
+			this.recordFailure(threadId, this.unsettled.get(threadId)?.error);
+			return true;
+		}
 		this.activeLocks.add(threadId);
+		let failed = false;
 
 		try {
 			while (true) {
@@ -174,14 +316,19 @@ export class ThreadExecutor {
 						},
 					);
 
+					if (result.retry) throw result.retry;
 					if (result.yielded) {
-						resetProcessingDurableDispatchForThread(this.db, threadId);
-						if (this.draining) break;
+						this.releaseClaims(threadId);
+						if (this.draining || this.unsettled.has(threadId)) break;
 						continue;
 					}
 
 					if (onComplete) await onComplete(result);
-					if (this.draining || !hasPending(this.db, threadId)) break;
+					if (this.unsettled.has(threadId)) break;
+					// Read the queue first: if that keeps failing, the backoff has to grow.
+					const more = !this.draining && hasPending(this.db, threadId);
+					this.recordSuccess(threadId);
+					if (!more) break;
 				} catch (error) {
 					// A timeout only requests cancellation. Keep the executor lock until
 					// the callback settles so a late callback cannot overlap a replacement
@@ -190,10 +337,11 @@ export class ThreadExecutor {
 						await runPromise.catch(() => undefined);
 						if (!retryAfterTimeout) break;
 					} else {
-						this.logger.error(`[thread-executor] ${threadId}: ${formatError(error)}`);
+						failed = true;
+						this.recordFailure(threadId, error);
 					}
 					// Reset any processing entries so they can be re-claimed on next attempt
-					resetProcessingDurableDispatchForThread(this.db, threadId);
+					this.releaseClaims(threadId);
 					break;
 				}
 			}
@@ -206,7 +354,18 @@ export class ThreadExecutor {
 		// Caller should re-trigger dispatch if true. A draining executor never
 		// re-triggers: the entries wait for the next process.
 		if (this.draining) return false;
-		return hasPending(this.db, threadId);
+		if (failed) return true;
+		const waiting = this.unsettled.get(threadId);
+		if (waiting) {
+			this.recordFailure(threadId, waiting.error);
+			return true;
+		}
+		try {
+			return hasPending(this.db, threadId);
+		} catch (error) {
+			this.recordFailure(threadId, error);
+			return true;
+		}
 	}
 
 	/**

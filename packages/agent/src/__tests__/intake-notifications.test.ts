@@ -7,6 +7,7 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import type { ExecutorTimers } from "@bound/core";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -86,10 +87,10 @@ describe("platform intake delivers queued notifications (#957)", () => {
 	};
 
 	/** A processor with its own executor, as after a daemon start. */
-	function boot(): void {
+	function boot(timers?: ExecutorTimers): void {
 		const eventBus = new TypedEventEmitter();
 		eventBus.on("message:broadcast", ({ message }) => broadcasts.push(message.content));
-		executor = new ThreadExecutor(db, logger);
+		executor = new ThreadExecutor(db, logger, { timers });
 		processor = new RelayProcessor(
 			db,
 			SITE,
@@ -194,6 +195,26 @@ describe("platform intake delivers queued notifications (#957)", () => {
 	});
 
 	afterEach(() => db.close());
+
+	it("retries a failed acknowledgement without answering the message again (#963)", async () => {
+		const retries: Array<() => void> = [];
+		boot({ setTimeout: (callback) => retries.push(callback), clearTimeout() {} });
+		db.run(
+			"CREATE TRIGGER refuse BEFORE UPDATE ON durable_work WHEN NEW.kind = 'dispatch_message' AND NEW.claim_state = 'consumed' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		await intake();
+		await waitFor(() => retries.length === 1);
+		retries[0]?.();
+		await waitFor(() => retries.length === 2);
+		expect(replies()).toBe(1);
+		expect(states("user_message")).toEqual(["processing"]);
+
+		db.run("DROP TRIGGER refuse");
+		retries[1]?.();
+		await waitFor(() => states("user_message")[0] === "consumed");
+		expect(replies()).toBe(1);
+		expect(retries).toHaveLength(2);
+	});
 
 	it("delivers a pending notification once, before the loop, and answers the message once", async () => {
 		const payload = proactive("the build is red");

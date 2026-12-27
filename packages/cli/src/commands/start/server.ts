@@ -40,6 +40,7 @@ import {
 	countBackgroundToolCallsByThread,
 	DEFAULT_MODEL_HINT,
 	type DispatchEntry,
+	type ExecutorTimers,
 	enqueueMessage,
 	enqueueNotification,
 	expireClientToolCalls,
@@ -361,6 +362,8 @@ export interface ServerDeps {
 	/** Absolute executor deadline for background aux runs (ms). Defaults to
 	 *  UNWATCHED_RUN_DEADLINE_MS; tests shorten it. */
 	backgroundAuxRunTimeoutMs?: number;
+	/** Clock for executor deadlines and retry backoffs; tests drive it by hand. */
+	executorTimers?: ExecutorTimers;
 	modelRouter: ModelRouter;
 	agentLoopFactory: AgentLoopFactory;
 	keyManager: KeyManager | undefined;
@@ -512,7 +515,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	let webServer: Awaited<ReturnType<typeof createWebServer>> | null = null;
 	let syncServer: Awaited<ReturnType<typeof createSyncServer>> | null = null;
 	const statusForwardCache = new Map<string, StatusForwardPayload>();
-	const threadExecutor = new ThreadExecutor(appContext.db, appContext.logger);
+	const threadExecutor = new ThreadExecutor(appContext.db, appContext.logger, {
+		timers: deps.executorTimers,
+	});
 	const backgroundAuxRunTimeoutMs = deps.backgroundAuxRunTimeoutMs ?? UNWATCHED_RUN_DEADLINE_MS;
 	const handleMessageTracker = new HandleMessageTracker();
 	handleMessageTracker.startWatchdog();
@@ -820,6 +825,13 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				// stranded the pending entry until an unrelated message arrived.
 				appContext.eventBus.emit("notify:enqueued", { thread_id: seed.parentThreadId });
 			};
+			// The runner is done, so a failed write here is retried without running it
+			// again. The report comes first: an acknowledged errand never reruns (#963).
+			const settleRun = (content: string, isError: boolean): void => {
+				const finished = acknowledgeable;
+				threadExecutor.settle(thread_id, () => finishParent(content, isError));
+				threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
+			};
 
 			return threadExecutor.execute(
 				thread_id,
@@ -846,6 +858,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						eventBus: appContext.eventBus,
 					});
 					acknowledgeable = injected.acknowledgeable;
+					if (injected.retry) {
+						threadExecutor.settle(thread_id, () =>
+							acknowledgeBatch(appContext.db, injected.acknowledgeable),
+						);
+						return { retry: injected.retry };
+					}
 
 					// #950: once the parent has this aux's result the errand is finished. Its
 					// own seed (a crash before the ack below) or a client call settling late
@@ -863,18 +881,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							parentThreadId: seed.parentThreadId,
 							parentCallId: seed.parentCallId,
 						});
-						acknowledgeBatch(appContext.db, acknowledgeable);
+						threadExecutor.settle(thread_id, () =>
+							acknowledgeBatch(appContext.db, injected.acknowledgeable),
+						);
 						return { claimedIds };
 					}
 
 					try {
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
-							finishParent(
+							settleRun(
 								`Error: auxiliary agent identity ${agentId} not found for background invocation`,
 								true,
 							);
-							acknowledgeBatch(appContext.db, acknowledgeable);
 							return { claimedIds };
 						}
 						const threadInfo = findThreadUserAndInterfaceById(appContext.db, thread_id);
@@ -912,11 +931,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							abortSignal,
 						});
 						if (!runner) {
-							finishParent(
+							settleRun(
 								"Error: this host's agent loop factory cannot construct auxiliary loops",
 								true,
 							);
-							acknowledgeBatch(appContext.db, acknowledgeable);
 							return { claimedIds };
 						}
 
@@ -943,27 +961,17 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// DeferredToolResult) — resolveDeferredToolResult preserves
 						// sibling metadata keys, so the web card keeps its link after
 						// resolution without a content trailer.
-						finishParent(
+						settleRun(
 							result.error ? `Auxiliary agent errand failed: ${result.error}` : result.summary,
 							!!result.error,
 						);
-						acknowledgeBatch(appContext.db, acknowledgeable);
 						return { claimedIds };
 					} catch (error) {
 						if (!abortSignal.aborted) {
-							finishParent(
+							settleRun(
 								`Error: background auxiliary invocation failed: ${formatError(error)}`,
 								true,
 							);
-							try {
-								acknowledgeBatch(appContext.db, acknowledgeable);
-							} catch (ackError) {
-								// Claimed entries reset via the executor error path.
-								appContext.logger.debug("[agent] Background aux batch ack failed", {
-									threadId: thread_id,
-									error: formatError(ackError),
-								});
-							}
 						}
 						return {};
 					}
@@ -993,11 +1001,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						},
 					);
 					if (exhausted) {
-						finishParent(
+						settleRun(
 							`Error: background auxiliary invocation timed out after ${timeoutAttempts} attempts`,
 							true,
 						);
-						acknowledgeBatch(appContext.db, acknowledgeable);
 						return false;
 					}
 					return true;
@@ -1030,11 +1037,18 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				return {};
 			});
 
-		// The ThreadExecutor owns the thread-exclusive lock and drain loop.
-		const handleThread = async (thread_id: string, traceContext?: string) => {
+		// The ThreadExecutor owns the thread-exclusive lock, the drain loop and the
+		// backoff after a failure (#963).
+		const handleThread = (thread_id: string, traceContext?: string): Promise<void> =>
+			threadExecutor.drive(thread_id, (isRetry) =>
+				dispatchThread(thread_id, isRetry ? undefined : traceContext),
+			);
+
+		/** One dispatch of a thread. True when it must be dispatched again. */
+		const dispatchThread = async (thread_id: string, traceContext?: string): Promise<boolean> => {
 			if (!modelRouter) {
 				appContext.logger.warn("[agent] No model router configured, cannot process message");
-				return;
+				return false;
 			}
 
 			// An aux thread (#201) has two ownership modes, distinguished by durable
@@ -1070,25 +1084,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						"[agent] Skipping dispatch for aux thread — its nested loop owns it",
 						{ threadId: thread_id },
 					);
-					return;
+					return false;
 				}
-				const needsRetrigger = ownsBackgroundAux(appContext.db, appContext.siteId, seed)
-					? await runBackgroundAuxThread(thread_id, auxOwner.agent_id, seed)
-					: await settleForeignAuxThread(thread_id, seed.hostOrigin);
-				if (needsRetrigger) {
-					appContext.logger.info(`[agent] Re-triggering dispatch for thread ${thread_id}`);
-					setTimeout(
-						() =>
-							handleThread(thread_id).catch((err) =>
-								appContext.logger.warn("Background re-trigger failed", {
-									threadId: thread_id,
-									error: formatError(err),
-								}),
-							),
-						0,
-					);
-				}
-				return;
+				return ownsBackgroundAux(appContext.db, appContext.siteId, seed)
+					? runBackgroundAuxThread(thread_id, auxOwner.agent_id, seed)
+					: settleForeignAuxThread(thread_id, seed.hostOrigin);
 			}
 
 			// No executor deadline for interactive turns: runLocalAgentLoop's
@@ -1096,7 +1096,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// cancel / shutdown abort through activeLoopAbortControllers. An
 			// absolute cap here would kill long but active turns (an hours-long
 			// Yard budget) regardless of their own deadlines.
-			const needsRetrigger = await threadExecutor.execute(
+			// It returns true if entries accumulated during the drain loop and were not
+			// processed: no new message:created fires for them, so they need a re-trigger.
+			return threadExecutor.execute(
 				thread_id,
 				// runFn: claim → inject notification messages → resolve model → run inference
 				async (shouldYield, abortSignal) => {
@@ -1116,6 +1118,14 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					const claimedIds = claimed.map((e) => e.message_id);
 
 					let acknowledgeable = claimsWithoutNotifications(claimed);
+					// The turn is over. A failed write is retried without running it again (#963).
+					const settleTurn = (): void => {
+						const finished = acknowledgeable;
+						threadExecutor.settle(thread_id, () => {
+							acknowledgeBatch(appContext.db, finished);
+							handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
+						});
+					};
 
 					try {
 						// Inject notification context as developer-role messages so the
@@ -1140,9 +1150,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								threadId: thread_id,
 							});
 							emitThreadIdle();
-							acknowledgeBatch(appContext.db, acknowledgeable);
-							handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
-							return { claimedIds };
+							settleTurn();
+							return injected.retry ? { retry: injected.retry } : { claimedIds };
 						}
 
 						// Warm-poke detection (issue #10). A poke wakeup runs tool-less with
@@ -1338,8 +1347,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 						// Acknowledge the batch we just processed
 						if (abortSignal.aborted) return {};
-						acknowledgeBatch(appContext.db, acknowledgeable);
-						handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
+						settleTurn();
 						return { claimedIds };
 					} catch (error) {
 						appContext.logger.error(`[agent] Error: ${formatError(error)}`);
@@ -1347,14 +1355,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// the subscribe-time status seed (#694) do not report it running.
 						emitThreadIdle();
 						if (!abortSignal.aborted) {
-							try {
-								acknowledgeBatch(appContext.db, acknowledgeable);
-							} catch (ackError) {
-								appContext.logger.error("Failed to acknowledge message batch", {
-									error: ackError instanceof Error ? ackError.message : String(ackError),
-									claimedIds,
-								});
-							}
+							const finished = acknowledgeable;
+							threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
 						}
 						// Close the turn with error status — the cycle terminated
 						// abnormally and is no longer in a state that should hold
@@ -1371,13 +1373,17 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				async () => {
 					const hasLocalBackend = modelRouter.listBackends().length > 0;
 					if (hasLocalBackend) {
-						generateThreadTitle(
-							appContext.db,
-							thread_id,
-							modelRouter.getDefault(),
-							appContext.siteId,
-							appContext.eventBus,
-						)
+						// The turn is finished: a missing default backend must not make it retry (#963).
+						Promise.resolve()
+							.then(() =>
+								generateThreadTitle(
+									appContext.db,
+									thread_id,
+									modelRouter.getDefault(),
+									appContext.siteId,
+									appContext.eventBus,
+								),
+							)
 							.then((titleResult) => {
 								if (titleResult.ok) {
 									appContext.logger.info(`[agent] Thread title: ${titleResult.value}`);
@@ -1391,23 +1397,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}
 				},
 			);
-
-			// Re-trigger if entries accumulated during the drain loop and weren't processed.
-			// Without this, messages arriving while a loop is active become orphaned after
-			// the executor releases the lock (no new message:created fires to re-dispatch).
-			if (needsRetrigger) {
-				appContext.logger.info(`[agent] Re-triggering dispatch for thread ${thread_id}`);
-				// Deferred to a fresh macrotask so the executor lock is released first.
-				setTimeout(
-					() =>
-						handleThread(thread_id).catch((err) =>
-							appContext.logger.warn("Background re-trigger failed", {
-								error: formatError(err),
-							}),
-						),
-					0,
-				);
-			}
 		};
 
 		// message:created handler — enqueue and dispatch
@@ -1681,6 +1670,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const cleanup = () => {
 			clearInterval(expiryScanInterval);
 			if (warmPokeInterval) clearInterval(warmPokeInterval);
+			threadExecutor.stop();
 			process.off("exit", cleanup);
 			process.off("SIGINT", cleanup);
 			process.off("SIGTERM", cleanup);

@@ -7,6 +7,7 @@ import {
 	findMessageById,
 	insertMessageRow,
 	keepUnwrittenNotification,
+	releaseKeptNotifications,
 } from "@bound/core";
 import { type EventMap, formatError, type Logger, type TypedEventEmitter } from "@bound/shared";
 import {
@@ -81,6 +82,17 @@ export function formatNotification(payload: Record<string, unknown>): string {
 	}
 }
 
+/** The check for an already stored notification failed, so it may or may not be stored (#963). */
+class NotificationLookupError extends Error {}
+
+function lookUp<T>(read: () => T): T {
+	try {
+		return read();
+	} catch (err) {
+		throw new NotificationLookupError(formatError(err), { cause: err });
+	}
+}
+
 /**
  * The `messages.id` a claimed notification is injected under. A yielded turn
  * re-batches its claim (the executor resets the row to `pending`) and the
@@ -124,17 +136,18 @@ export function injectNotificationMessage(
 	if (entry.event_type !== "notification" || !entry.event_payload) return null;
 	const payload = JSON.parse(entry.event_payload) as Record<string, unknown>;
 	const messageId = notificationMessageId(entry.durable_work_id);
-	if (findMessageById(db, messageId)) return messageId;
+	if (lookUp(() => findMessageById(db, messageId))) return messageId;
 	// Before stable IDs, only introspect persisted a link back to the dispatch:
 	// correlation_id in the payload and introspect_id on the random-ID row.
 	// Without that link there is no safe way to identify an older delivery.
+	const correlationId = payload.correlation_id;
 	if (
 		entry.durable_work_id &&
 		payload.type === "introspect" &&
-		typeof payload.correlation_id === "string" &&
-		payload.correlation_id.length > 0
+		typeof correlationId === "string" &&
+		correlationId.length > 0
 	) {
-		const prior = findIntrospectRequestByCorrelationId(db, threadId, payload.correlation_id);
+		const prior = lookUp(() => findIntrospectRequestByCorrelationId(db, threadId, correlationId));
 		if (prior) return prior.id;
 	}
 	const now = new Date().toISOString();
@@ -224,6 +237,8 @@ export interface ResolveDelegationMessageIdResult {
 	 * turn has no new input and must not run (#962).
 	 */
 	input: DispatchEntry[];
+	/** Kept notifications whose lookup failed: they may be stored already (#963). */
+	notFound: { entries: DispatchEntry[]; error?: Error };
 }
 
 /**
@@ -250,6 +265,7 @@ export function resolveDelegationMessageId(
 	const insertedMessageIds: string[] = [];
 	const acknowledgeable: DispatchEntry[] = [];
 	const input: DispatchEntry[] = [];
+	const notFound: ResolveDelegationMessageIdResult["notFound"] = { entries: [] };
 	let firstRealMessageId: string | undefined;
 
 	for (const entry of claimed) {
@@ -277,6 +293,10 @@ export function resolveDelegationMessageId(
 		} catch (err) {
 			keep = !(err instanceof SyntaxError) && !isWarmPokeNotificationPayload(entry.event_payload);
 			if (keep) keepUnwrittenNotification(db, entry);
+			if (keep && err instanceof NotificationLookupError) {
+				notFound.entries.push(entry);
+				notFound.error = err;
+			}
 			logger?.error("[notify] Failed to inject notification message", {
 				messageId: entry.message_id,
 				threadId,
@@ -294,7 +314,7 @@ export function resolveDelegationMessageId(
 		firstRealMessageId ??
 		(insertedMessageIds.length > 0 ? insertedMessageIds[insertedMessageIds.length - 1] : "");
 
-	return { delegationMessageId, insertedMessageIds, acknowledgeable, input };
+	return { delegationMessageId, insertedMessageIds, acknowledgeable, input, notFound };
 }
 
 /**
@@ -306,10 +326,13 @@ export function resolveDelegationMessageId(
  * re-claimed notification keeps the row an earlier, yielded run wrote (#737),
  * so the boundary moves back to the oldest such row. If a row cannot be read
  * back, the turn still runs and only that adjustment is lost.
+ *
+ * `retry` is set when nothing can be read and a lookup failed: the text may be
+ * stored and unanswered, so the turn must be retried rather than skipped (#963).
  */
 export function injectTurnNotifications(
 	params: ResolveDelegationMessageIdParams,
-): ResolveDelegationMessageIdResult & { turnStartAt: string } {
+): ResolveDelegationMessageIdResult & { turnStartAt: string; retry?: Error } {
 	let turnStartAt = new Date().toISOString();
 	const result = resolveDelegationMessageId(params);
 	for (const id of result.insertedMessageIds) {
@@ -326,5 +349,7 @@ export function injectTurnNotifications(
 			});
 		}
 	}
-	return { turnStartAt, ...result };
+	const retry = result.input.length === 0 ? result.notFound.error : undefined;
+	if (retry) releaseKeptNotifications(params.db, params.threadId, result.notFound.entries);
+	return { turnStartAt, ...result, ...(retry && { retry }) };
 }
