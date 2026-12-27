@@ -631,10 +631,10 @@ export function listMissingDeferredIndexes(db: Database): string[] {
 	return DEFERRED_INDEXES.filter((index) => !indexExists(db, index.name)).map((i) => i.name);
 }
 
-/** Builds every missing {@link DEFERRED_INDEXES} entry; returns the names it built. */
-export function ensureDeferredIndexes(db: Database): string[] {
+/** Builds each of `indexes` that is missing; returns the names it built. */
+export function ensureDeferredIndexes(db: Database, indexes = DEFERRED_INDEXES): string[] {
 	const built: string[] = [];
-	for (const index of DEFERRED_INDEXES) {
+	for (const index of indexes) {
 		if (indexExists(db, index.name)) continue;
 		db.run(index.sql);
 		built.push(index.name);

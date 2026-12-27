@@ -1150,6 +1150,115 @@ boundctl db vacuum
 This runs a full SQLite `VACUUM` against `data/` in the current directory, the default
 `boundctl` data directory.
 
+### Build missing indexes
+
+After an upgrade, Bound may build new indexes on large tables once it is running. Writes wait
+during each build and can fail if one takes more than about 5 seconds. If the log shows failed
+builds, or the host restarts before they finish, build the indexes while Bound is stopped.
+
+List the missing indexes. This is safe while Bound runs and never changes the database:
+
+```bash
+boundctl db build-indexes --list
+```
+
+Run it as the user that runs Bound. It needs write access to the data directory, because SQLite
+keeps its `-wal` and `-shm` files there. If another user runs it, those files can belong to that user
+and Bound may fail to start with a read-only database error. Correct their ownership if that happens.
+Never delete the `-wal` file, because it can hold data that is not yet in the main database file.
+
+Then stop Bound and build them. If Bound runs [as a service](/bound/operations/run-as-service/),
+stop it with `bound service stop` so that the service manager does not start it again:
+
+```bash
+boundctl db build-indexes
+```
+
+Keep Bound stopped until the command finishes. On the same machine, Bound fails to start during the
+build. On another machine or VM that shares the data directory, nothing may block it. Afterwards, start
+Bound again, with `bound service start` if it runs as a service.
+
+The disk needs free space for each new index and for a temporary copy of it in the database's `-wal`
+file. Sorting can also write large files to the system temporary directory. In a container, that
+directory is on Docker's own storage, not in the data mount.
+
+The command prints each index with its build time or error. Both forms exit `0` when no index is
+missing. They exit `1` when one is missing or when the command could not run, with the reason on
+standard error. It is safe to interrupt the build: finished indexes are kept, and running the
+command again builds the rest.
+
+Pass `--data-dir <dir>` if the database is not in `data/` under the current directory.
+
+#### Build indexes in a container
+
+For the [container deployment](/bound/operations/run-in-container/), run the build in a temporary
+container from the release already deployed. First read that release from the existing container. This
+works whether the container is running or stopped:
+
+```bash
+docker run --rm --entrypoint boundctl "$(docker inspect --format '{{.Image}}' bound)" --version
+```
+
+The output starts with `boundctl` and the release, such as `boundctl 0.0.346`. Set `BOUND_VERSION` to
+that release. Without it, the Compose file selects `latest`, which can be an older image cached on
+the host:
+
+```bash
+export BOUND_VERSION=0.0.346
+```
+
+If the Compose file uses `DOCKER_GID` for
+[automated rollouts](/bound/operations/run-in-container/#automated-cluster-rollouts-with-bound_rollout_hook)
+and `/srv/bound/.env` does not set it, set it too. Every `docker compose` command fails without it:
+
+```bash
+export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
+```
+
+Check that the image is available before you stop Bound. This downloads or builds it if needed, and
+prints the same release as before:
+
+```bash
+docker compose -f /srv/bound/compose.yml run --rm --no-deps --entrypoint boundctl bound --version
+```
+
+Stop Bound and build the indexes:
+
+```bash
+docker compose -f /srv/bound/compose.yml stop bound
+docker compose -f /srv/bound/compose.yml run --rm --no-deps --entrypoint boundctl bound db build-indexes
+```
+
+Ctrl-C may not stop a build in a container. To interrupt it, find the temporary container with
+`docker ps` and run `docker stop` on it. Check that it is gone before you start Bound.
+
+When the build finishes, or if it fails, start the same container again:
+
+```bash
+docker compose -f /srv/bound/compose.yml start bound
+```
+
+Use `start`, not `up`. `up` can replace the container with one from a different image, and an older
+release may not work with the upgraded database.
+
+#### When the build is refused
+
+The command refuses to build in these cases:
+
+- **Another process has the database open.** This includes a Bound container on the same Linux host
+  that shares the data directory. No flag skips this check.
+- **`bound.pid` exists.** Bound removes this file when it stops. A crash can leave it behind, and so
+  can a stop that outlasts its grace period and is killed. Once Bound is certainly stopped, pass
+  `--ignore-pid-file`.
+- **The tables do not match this release.** The command never upgrades a database. Use the
+  `boundctl` from the release that last ran on it, or start the new release once first.
+
+:::caution[Data directories shared between machines]
+The open-database check may not see a process on another machine or VM, such as one using a network
+filesystem or a Docker Desktop bind mount. There, only `bound.pid` warns of a running Bound. Check
+that Bound is stopped everywhere before using `--ignore-pid-file`.
+:::
+
 ## `boundless`
 
 ```text

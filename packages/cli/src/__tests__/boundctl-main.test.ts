@@ -80,7 +80,7 @@ describe("boundctl main() — parsing and routing", () => {
 			["skill", "Usage: boundctl skill {list|view|delete|import}"],
 			["webhook", "Usage: boundctl webhook {create|list|delete|update|rotate-secret|"],
 			["task", "Usage: boundctl task update <id>"],
-			["db", "Usage: boundctl db vacuum"],
+			["db", "Usage: boundctl db {vacuum|build-indexes [--list]}"],
 		] as const) {
 			const { io, errors } = captureIO();
 			expect(await main([family], io)).toBe(1);

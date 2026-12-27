@@ -216,6 +216,7 @@ export {
 	type TurnRecord,
 } from "./metrics-schema";
 export { type NormalizationSummary, normalizeEdgeRelations } from "./normalize-edge-relations";
+export { buildDeferredIndexesOffline, listMissingDeferredIndexesAt } from "./offline-index-build";
 export {
 	findFreshMcpEventHost,
 	findFreshPlatformHost,

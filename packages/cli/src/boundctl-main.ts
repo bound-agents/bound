@@ -9,6 +9,7 @@ import { runWorkspoolOperator } from "@bound/agent";
 import { getSiteId } from "@bound/core";
 import { formatVersionLine, loadBuildInfo } from "@bound/shared";
 import { buildApplication, buildCommand, buildRouteMap } from "@stricli/core";
+import { runBuildIndexes } from "./commands/build-indexes.js";
 import {
 	type CheckCreateOptions,
 	type CheckUpdateOptions,
@@ -143,6 +144,7 @@ COMMANDS:
   check run <name>           Test-run a check on the running daemon (--fire to deliver)
   task update <id>           Update a task's history, model, or alert threshold
   db vacuum                  Run VACUUM to reclaim disk space
+  db build-indexes           Build missing indexes while Bound is stopped (--list to only list)
   rollout status|set|clear|resume  Staged cluster rollout of daemon upgrades
   --help                     Show this help message
   --version                  Print the release version, commit, and build time (-V)
@@ -229,6 +231,12 @@ OPTIONS:
 
   boundctl db vacuum
     Run a full VACUUM to reclaim disk space immediately
+
+  boundctl db build-indexes [--list] [--ignore-pid-file] [--data-dir <dir>]
+    Build the large-table indexes that Bound normally builds after startup.
+    Refuses while Bound is running. --list only names the missing ones and
+    is safe while Bound runs. Exits 1 if an index is still missing or the
+    command could not run.
 
 EXAMPLES:
   boundctl set-hub primary-host
@@ -336,7 +344,7 @@ const FAMILY_USAGE = {
 		"Usage: boundctl webhook {create|list|delete|update|rotate-secret|allow-unauthenticated|disallow-unauthenticated}",
 	check: "Usage: boundctl check {create|list|show|update|delete|run}",
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
-	db: "Usage: boundctl db vacuum",
+	db: "Usage: boundctl db {vacuum|build-indexes [--list]}",
 	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
 	rollout: "Usage: boundctl rollout {status|set <version>|clear|resume}",
 	workspool: "Usage: boundctl workspool {list|redrive|purge} [--data-dir DIR]",
@@ -1327,6 +1335,28 @@ const dbRoutes = buildRouteMap({
 					return 0;
 				});
 				exitWith(this, code);
+			},
+		}),
+		"build-indexes": buildCommand({
+			docs: { brief: "Build missing indexes while Bound is stopped" },
+			parameters: {
+				flags: {
+					dataDir: dataDirFlag,
+					list: booleanFlag("Only list the missing indexes; safe while Bound runs"),
+					ignorePidFile: booleanFlag(
+						"Build even though bound.pid exists; only when Bound is certainly stopped",
+					),
+				},
+			},
+			async func(
+				this: CliContext,
+				flags: DataDirFlags & { list: boolean; ignorePidFile: boolean },
+			) {
+				let code = 0;
+				const failed = await guarded(this.io, "build-indexes", () => {
+					code = runBuildIndexes(flags, this.io);
+				});
+				exitWith(this, failed || code);
 			},
 		}),
 		[UNKNOWN_ROUTE]: unknownSubcommand({ dataDir: dataDirFlag }, (io, input) => {

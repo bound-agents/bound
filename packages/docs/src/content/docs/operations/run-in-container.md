@@ -128,6 +128,10 @@ Start the container:
 docker compose -f /srv/bound/compose.yml up -d
 ```
 
+`up` uses the `latest` image unless `BOUND_VERSION` is set. Once Bound is deployed, set
+`BOUND_VERSION` to the release you want whenever you run `up`, or it can replace the container with an
+older cached image. To start a stopped container without replacing it, use `start bound` instead.
+
 Confirm the container reports `healthy` and inspect its logs:
 
 ```bash
