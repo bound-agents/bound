@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	countPendingIntakeDurableWork,
 	emitDurableWorkWritten,
 	findHostNameAndVersionById,
+	findMessageById,
 	findThreadOwnerId,
 	hasLiveThreadRun,
 	insertDurableWork,
@@ -62,7 +64,7 @@ import {
 	STREAM_REQUEST_TIMEOUT_MS,
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
-import { persistEventImageAttachments } from "./persist-event-attachments.js";
+import { deterministicId, persistEventImageAttachments } from "./persist-event-attachments.js";
 import { isSubscriptionRejected } from "./subscription-errors.js";
 
 /** How long an opened `events/stream` may take to confirm with `notifications/events/active`. */
@@ -444,9 +446,19 @@ interface ActiveSubscription {
 	deliveryMode: DeliveryMode;
 	taskId: string;
 	threadId: string;
+	/** Push events not stored yet, in arrival order. Bounded by `EVENT_BUFFER_LIMIT`. */
 	buffer: McpEvent[];
 	flushTimer: ReturnType<typeof setTimeout> | null;
+	/** Ids of events whose transaction committed, or that were given up on. */
 	deduplicationSet: Set<string>;
+	/** Failed attempts per event, for failures the event itself caused (#1007). */
+	eventFailures?: Map<string, number>;
+	/** Consecutive flushes that left events unstored; sets the retry delay. */
+	failedFlushes?: number;
+	/** Cursor of the newest buffered push event, stored once the buffer is empty. */
+	newestCursor?: string | null;
+	/** The buffer filled up, so the stream is closed until there is room again. */
+	overflowed?: boolean;
 	/**
 	 * Last cursor written to `connector_handles.cursor`. The table is synced
 	 * and LWW, so cursor-only advances (heartbeats, empty polls) are written
@@ -468,6 +480,32 @@ interface PendingActivation {
 
 function streamRouteKey(serverName: string, streamId: string | number): string {
 	return `${serverName}\u0000${typeof streamId}:${String(streamId)}`;
+}
+
+/** Delay before buffered push events are stored, and before the first retry. */
+const FLUSH_DELAY_MS = 2_000;
+/** Longest delay between two attempts to store buffered push events. */
+const FLUSH_RETRY_CAP_MS = 30_000;
+/** Unstored push events held per subscription, and stored event ids remembered. */
+const EVENT_BUFFER_LIMIT = 500;
+/** Attempts before an event that fails while others are stored is given up on. */
+const EVENT_MAX_ATTEMPTS = 10;
+
+/** `id` is null when nothing new was written; `local` means this host runs the event. */
+interface StoredEvent {
+	id: string | null;
+	target: string | null;
+	local: boolean;
+}
+
+/**
+ * True when the event itself may be what cannot be stored. Other SQLite errors
+ * (locked, full, read-only, I/O) concern the database and never cost an event.
+ */
+function isEventFault(err: unknown): boolean {
+	const code = (err as { code?: unknown } | null)?.code;
+	if (typeof code !== "string" || !code.startsWith("SQLITE_")) return true;
+	return /^SQLITE_(CONSTRAINT|TOOBIG|MISMATCH)/.test(code);
 }
 
 /**
@@ -1316,16 +1354,34 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Delivers a batch of events to the event task thread.
-	 * Both push and poll modes call this method for consistent delivery.
-	 * Implements AC1.2, AC1.3, AC5.4, AC5.5, and AC6.4 (cursor-based filtering).
-	 * @internal Used by tests; not part of public API.
+	 * Delivers a batch of events to the event task thread and throws the first
+	 * failure once the rest of the batch was tried. The caller can pass the same
+	 * batch again: stored events are skipped.
+	 * @internal Used by poll mode and tests; not part of public API.
 	 */
 	deliverBatch(
 		subscription: ActiveSubscription,
 		events: McpEvent[],
 		batchCursor?: string | null,
 	): void {
+		const { error } = this.deliverEvents(subscription, events, batchCursor);
+		if (error !== undefined) throw error;
+	}
+
+	/**
+	 * Stores each event in its own transaction and marks it as seen only after the
+	 * commit (#1007). Both push and poll modes use this for consistent delivery.
+	 * Implements AC1.2, AC1.3, AC5.4, AC5.5, and AC6.4 (cursor-based filtering).
+	 * Returns the events that were not stored, in order, and the first error.
+	 * `accepted` events passed the cursor filter when they entered the buffer. It is
+	 * not applied again: the cursor may have moved past one that is still waiting.
+	 */
+	private deliverEvents(
+		subscription: ActiveSubscription,
+		events: McpEvent[],
+		batchCursor?: string | null,
+		accepted = false,
+	): { unstored: McpEvent[]; error?: unknown } {
 		const startedAt = performance.now();
 		const platform = platformMetricName(subscription.serverName);
 		// AC6.4 - replay cursor filtering
@@ -1336,162 +1392,229 @@ export class PlatformMcpRegistry {
 		// Poll occurrences carry no per-event cursor (the server already filtered
 		// them against the request cursor), so they pass through.
 		let filteredEvents = events;
-		if (storedCursor) {
+		if (storedCursor && !accepted) {
 			filteredEvents = events.filter(
 				(e) => e.cursor == null || compareCursors(e.cursor, storedCursor) > 0,
 			);
 		}
 
 		// 1. Deduplicate: skip events whose eventId is in deduplicationSet (AC1.3)
-		const newEvents = filteredEvents.filter((e) => !subscription.deduplicationSet.has(e.eventId));
+		const seen = subscription.deduplicationSet;
+		const ids = new Set<string>();
+		const newEvents = filteredEvents.filter((e) => {
+			if (seen.has(e.eventId) || ids.has(e.eventId)) return false;
+			ids.add(e.eventId);
+			return true;
+		});
 		if (newEvents.length === 0) {
-			// A poll batch of replayed duplicates still advances the position.
-			if (batchCursor !== undefined) this.persistCursorIfChanged(subscription, batchCursor);
+			// A batch of replayed duplicates still advances the position.
+			if (batchCursor !== undefined) this.storeCursor(subscription, batchCursor);
 			mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "deduplicated" });
-			return;
+			return { unstored: [] };
 		}
 
-		// 2. Track eventIds for future dedup (prune set at 500 entries)
-		for (const e of newEvents) {
-			subscription.deduplicationSet.add(e.eventId);
-		}
-		if (subscription.deduplicationSet.size > 500) {
-			const idsToKeep = Array.from(subscription.deduplicationSet).slice(-500);
-			subscription.deduplicationSet.clear();
-			for (const id of idsToKeep) {
-				subscription.deduplicationSet.add(id);
-			}
-		}
-
-		// 3. Persist per EVENT, not per batch. Batch-level rows keyed on the
-		// FIRST event's id made INSERT OR IGNORE a batch-shaped guillotine:
-		// after a crash between persistence and the cursor update, reconnect
-		// replays the overlap as one batch [e1, e2] — the batch key collides
-		// with e1's already-persisted row, the whole insert is ignored, and
-		// the cursor then advances past e2, losing it permanently. Per-event
-		// rows with per-event keys make replay dedupe exact: e1 is ignored,
-		// e2 survives. The batch boundary was only ever an artifact of the
-		// 2s flush timer — it carries no semantics worth preserving.
+		// 2. Persist per EVENT, not per batch. A batch-level row keyed on the first
+		// event's id would make a replay of [e1, e2] collide with e1's stored row and
+		// drop e2. With per-event keys e1 is ignored and e2 survives.
 		const now = new Date().toISOString();
 		const traceContext = injectTraceContext();
 		const serializedTraceContext = traceContext ? JSON.stringify(traceContext) : null;
 
-		// 4. Route each event so the woken task's wakeup carries it — exactly
-		// ONE delivery vehicle per branch. Delivering the same event as BOTH a
-		// developer-role message and a folded wakeup tool_result doubles it in
-		// thread history (confusing and bloaty); each branch persists the
-		// content exactly once, in the form its own wakeup path consumes.
-		// Events this host runs itself; relayed ones are the relay's to run (#995).
-		let localEvents = newEvents;
-		let wakeBatchSize = newEvents.length;
-		if (this.deps.hubSiteId && this.deps.hubSiteId !== this.deps.siteId) {
-			localEvents = [];
-			// Multi-host mode (a spoke is leader): the hub's relay-processor
-			// claims a developer-role message via runLocalThreadLoop
-			// (enqueueMessage → claimPending), so the developer message is the
-			// delivery vehicle and the intake outbox references it by id. This
-			// path never goes through buildEventWakeupContent, so no
-			// connector_intake row is written here. The relay row and the message
-			// commit together, so a crash leaves both or neither (#1005). The relay
-			// insert gates the message insert: it is INSERT OR IGNORE on the
-			// per-event idempotency key, so a replayed event adds no second message.
-			for (const event of newEvents) {
-				const relayedId = withTx(
+		// 3. Route each event so the woken task's wakeup carries it — exactly ONE
+		// delivery vehicle per event, or it would appear twice in thread history.
+		// The rows of one event commit together, so a failure leaves none (#1005).
+		let unstored: McpEvent[] = [];
+		const faults: Array<{ event: McpEvent; err: unknown }> = [];
+		const replayed = filteredEvents.some((e) => seen.has(e.eventId));
+		let error: unknown;
+		let storedCount = 0;
+		let localCount = 0;
+		let rewake = false;
+		let committed = false;
+		for (const [index, event] of newEvents.entries()) {
+			let stored: StoredEvent;
+			try {
+				stored = withTx(
 					this.deps.db,
-					() =>
-						this.storeRelayedEvent(subscription, event, now, serializedTraceContext, localEvents),
+					() => this.storeEvent(subscription, event, now, serializedTraceContext),
 					{
 						immediate: true,
-						// Both rows are committed by now, so the relay must still be announced.
-						onListenerError: (error) =>
-							this.deps.logger.warn(`[platforms-mcp] changelog listener failed: ${error}`),
+						// The rows are committed by now, so the event counts as stored.
+						onListenerError: (listenerError) =>
+							this.deps.logger.warn(`[platforms-mcp] changelog listener failed: ${listenerError}`),
 					},
 				);
-				if (relayedId !== null) {
-					emitDurableWorkWritten([{ id: relayedId, target_site_id: this.deps.hubSiteId }]);
+			} catch (err) {
+				error ??= err;
+				if (!isEventFault(err)) {
+					// The database is unavailable; the other events would fail too.
+					unstored.push(...newEvents.slice(index));
+					break;
 				}
+				faults.push({ event, err });
+				unstored.push(event);
+				continue;
 			}
-			// A hub without the #995 forward acknowledges the relay and then drops the
-			// message when this host serves the platform. Wake the task as before: a
-			// first message may be answered twice, but it is not lost.
-			if (hubForwardsIntake(this.deps.db, this.deps.hubSiteId)) wakeBatchSize = localEvents.length;
+			committed = true;
+			seen.add(event.eventId);
+			subscription.eventFailures?.delete(event.eventId);
+			if (stored.id !== null && stored.target !== null) {
+				storedCount++;
+				if (stored.local) localCount++;
+				try {
+					emitDurableWorkWritten([{ id: stored.id, target_site_id: stored.target }]);
+				} catch (err) {
+					this.deps.logger.warn(`[platforms-mcp] durable work listener failed: ${err}`);
+				}
+			} else if (stored.local) {
+				rewake = true;
+			}
 		}
-		if (localEvents.length > 0) {
-			// Local delivery (this host leads without a separate hub, or the hub refused
-			// the relay): the scheduler wakes the task here via connector:event and
-			// synthesizes its wakeup
-			// through buildEventWakeupContent, which folds these passive
-			// connector_intake rows into the wakeup tool_result — the single
-			// place the events land in thread history, mirroring the
-			// webhook_intake path (packages/web/src/server/webhook-handler.ts).
-			// relay_inbox is local-only (invariant #3); this host is where the
-			// wakeup is built, so the rows are readable there. The folded
-			// tool_result is a synced messages row, so cross-host history is
-			// preserved without a separate developer message.
-			for (const event of localEvents) {
-				const id = randomUUID();
-				const idempotencyKey = `connector_intake:${subscription.handleId}:${event.eventId}`;
-				// #506: never store inline base64 in durable_work; image bytes go to
-				// `files` and the payload carries file_ref image blocks that
-				// buildEventWakeupContent lifts into ContentBlocks.
-				const eventData = persistEventImageAttachments(
-					this.deps.db,
-					this.deps.siteId,
-					event.data,
-					idempotencyKey,
-					findThreadOwnerId(this.deps.db, subscription.threadId),
+		// An attempt counts against an event only when others are stored, so a fault that
+		// hits every event costs none of them. A replayed poll batch may have nothing new to
+		// store: there a duplicate that commits stands in for a stored event, and an event
+		// that failed beside one keeps counting once the duplicates are skipped.
+		const othersStored = storedCount > 0 || (batchCursor !== undefined && committed);
+		if (othersStored || replayed) {
+			subscription.eventFailures ??= new Map();
+			for (const { event, err } of faults) {
+				const earlier = subscription.eventFailures.get(event.eventId) ?? 0;
+				if (!othersStored && earlier === 0) continue;
+				const failures = earlier + 1;
+				subscription.eventFailures.set(event.eventId, failures);
+				if (failures < EVENT_MAX_ATTEMPTS) continue;
+				this.deps.logger.error(
+					`[platforms-mcp] giving up on event ${event.eventId} for handle ${subscription.handleId} after ${failures} attempts; it is lost: ${err}`,
 				);
-				const payload = JSON.stringify([eventData]);
-				const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-				insertDurableWork(this.deps.db, {
-					id,
-					target_site_id: this.deps.siteId,
-					kind: "connector_intake",
-					payload,
-					idempotency_key: idempotencyKey,
-					expires_at: expiresAt,
-					ref_id: subscription.threadId,
-					source_site: this.deps.siteId,
-					received_at: now,
-				});
+				seen.add(event.eventId);
+				subscription.eventFailures.delete(event.eventId);
+				unstored = unstored.filter((e) => e !== event);
 			}
 		}
-
-		// 5. Update cursor on connector handle (AC5.5). Poll persists the
-		// response-level cursor; push persists the last event's cursor. A null
-		// cursor (no replay) is never persisted.
-		const lastCursor = normalizeCursor(
-			batchCursor !== undefined ? batchCursor : newEvents[newEvents.length - 1]?.cursor,
-		);
-		if (lastCursor !== null && lastCursor !== subscription.persistedCursor) {
-			updateConnectorHandleCursor(
-				this.deps.db,
-				this.deps.siteId,
-				subscription.handleId,
-				lastCursor,
-			);
-			subscription.persistedCursor = lastCursor;
+		const firstUnstored = unstored[0] ? newEvents.indexOf(unstored[0]) : newEvents.length;
+		// Cursors need not follow arrival order, so the position must also sort below every
+		// waiting event. With opaque cursors that may hold it back further than needed.
+		const settledCursor = newEvents
+			.slice(0, firstUnstored)
+			.filter(
+				({ cursor }) =>
+					cursor != null &&
+					unstored.every((e) => e.cursor == null || compareCursors(cursor, e.cursor) < 0),
+			)
+			.at(-1)?.cursor;
+		// Ids of stored events are kept while an earlier event waits: a replay from the
+		// held cursor would otherwise deliver them again.
+		if (unstored.length === 0 && seen.size > EVENT_BUFFER_LIMIT) {
+			for (const id of Array.from(seen).slice(0, -EVENT_BUFFER_LIMIT)) seen.delete(id);
 		}
 
-		// 6. Fire event trigger to wake the SPECIFIC task (AFTER commit per invariant #6)
-		// Use per-handle trigger key so only the target task wakes (not all event tasks).
-		// Not for events relayed to a hub that forwards them: the bound task would start
-		// a second turn for a message the relayed intake already runs (#995).
+		// 4. Advance the handle's cursor (AC5.5), never past an unstored event. Poll
+		// persists the response-level cursor and push the newest event's. Failing here
+		// must not cost the stored events their wake below.
+		try {
+			if (batchCursor === undefined) this.storeCursor(subscription, settledCursor);
+			else if (unstored.length === 0) this.storeCursor(subscription, batchCursor);
+		} catch (err) {
+			error ??= err;
+		}
+
+		// 5. Wake the SPECIFIC task (AFTER commit per invariant #6). Events relayed to a
+		// hub that forwards them wake nothing: the bound task would start a second turn
+		// (#995). A hub without that forward acknowledges the relay and then drops the
+		// message when this host serves the platform, so the task is woken as before: a
+		// first message may be answered twice, but it is not lost. A replayed event wakes
+		// the task only while its row still waits, as after a crash before the wake.
+		let wakeBatchSize = localCount;
+		try {
+			const hub = this.deps.hubSiteId;
+			if (hub && hub !== this.deps.siteId && !hubForwardsIntake(this.deps.db, hub)) {
+				wakeBatchSize = storedCount;
+			}
+			if (wakeBatchSize === 0 && rewake) {
+				wakeBatchSize = countPendingIntakeDurableWork(this.deps.db, subscription.threadId);
+			}
+		} catch (err) {
+			// The rows are committed; waking for nothing is safer than not waking.
+			wakeBatchSize = Math.max(wakeBatchSize, 1);
+			this.deps.logger.warn(`[platforms-mcp] could not decide whether to wake: ${err}`);
+		}
 		if (wakeBatchSize > 0) {
-			this.deps.eventBus.emit("connector:event", {
-				trigger_key: `connector:event:${subscription.handleId}`,
-				task_id: subscription.taskId,
-				handle_id: subscription.handleId,
-				batch_size: wakeBatchSize,
-			});
+			try {
+				this.deps.eventBus.emit("connector:event", {
+					trigger_key: `connector:event:${subscription.handleId}`,
+					task_id: subscription.taskId,
+					handle_id: subscription.handleId,
+					batch_size: wakeBatchSize,
+				});
+			} catch (err) {
+				this.deps.logger.error(
+					`[platforms-mcp] wake failed for handle ${subscription.handleId}: ${err}`,
+				);
+			}
 		}
-		mcpIntake.add(newEvents.length, {
+		if (storedCount > 0) {
+			mcpIntake.add(storedCount, { platform, delivery_mode: subscription.deliveryMode });
+		}
+		mcpLifecycle.add(1, {
 			platform,
-			delivery_mode: subscription.deliveryMode,
+			operation: "delivery",
+			outcome: error === undefined ? "success" : "error",
 		});
-		mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "success" });
 		mcpDeliveryDuration.record(performance.now() - startedAt, { platform, operation: "delivery" });
-		// The scheduler.onEvent(triggerKey, payload) matches against task.trigger_spec exactly
+		return { unstored, error };
+	}
+
+	/** Writes a delivered position. A null cursor (no replay) is never persisted. */
+	private storeCursor(sub: ActiveSubscription, cursor: string | null | undefined): void {
+		const next = normalizeCursor(cursor);
+		if (next === null || next === sub.persistedCursor) return;
+		updateConnectorHandleCursor(this.deps.db, this.deps.siteId, sub.handleId, next);
+		sub.persistedCursor = next;
+	}
+
+	/**
+	 * Writes one event inside the caller's transaction. A separate hub gets a relay
+	 * row and the developer message its relay-processor claims. Without one, or when
+	 * the hub refuses, a passive `connector_intake` row is written here, which
+	 * buildEventWakeupContent folds into the woken task's tool_result.
+	 */
+	private storeEvent(
+		subscription: ActiveSubscription,
+		event: McpEvent,
+		now: string,
+		traceContext: string | null,
+	): StoredEvent {
+		let local = event;
+		const { hubSiteId, siteId, db } = this.deps;
+		if (hubSiteId && hubSiteId !== siteId) {
+			const refused: McpEvent[] = [];
+			const id = this.storeRelayedEvent(subscription, event, now, traceContext, refused);
+			if (!refused[0]) return { id, target: hubSiteId, local: false };
+			local = refused[0];
+		}
+		const id = randomUUID();
+		const idempotencyKey = `connector_intake:${subscription.handleId}:${event.eventId}`;
+		// #506: never store inline base64 in durable_work; image bytes go to
+		// `files` and the payload carries file_ref image blocks.
+		const eventData = persistEventImageAttachments(
+			db,
+			siteId,
+			local.data,
+			idempotencyKey,
+			findThreadOwnerId(db, subscription.threadId),
+		);
+		const inserted = insertDurableWork(db, {
+			id,
+			target_site_id: siteId,
+			kind: "connector_intake",
+			payload: JSON.stringify([eventData]),
+			idempotency_key: idempotencyKey,
+			expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+			ref_id: subscription.threadId,
+			source_site: siteId,
+			received_at: now,
+		});
+		return { id: inserted ? id : null, target: siteId, local: true };
 	}
 
 	/**
@@ -1508,8 +1631,10 @@ export class PlatformMcpRegistry {
 	): string | null {
 		const hubSiteId = this.deps.hubSiteId;
 		if (!hubSiteId) return null;
-		const messageId = randomUUID();
 		const { idempotencyKey, handleId } = spokeIntakeKey(subscription, event.eventId);
+		// Derived from the event: the relay row is deleted once the hub has it, so a later
+		// replay can relay again. The hub drops that by key, and no second message is added.
+		const messageId = deterministicId(`message:${subscription.threadId}:${idempotencyKey}`, 0);
 		// #506: inline-base64 images go to `files` (synced, so the hub can
 		// hydrate the file_ref) before the developer message is written.
 		const eventData = persistEventImageAttachments(
@@ -1567,6 +1692,7 @@ export class PlatformMcpRegistry {
 			});
 		}
 		if (!inserted) return null;
+		if (findMessageById(this.deps.db, messageId)) return relayId;
 		insertMessageRow(
 			this.deps.db,
 			{
@@ -1591,10 +1717,9 @@ export class PlatformMcpRegistry {
 	/**
 	 * Persists a cursor-only advance (stream confirmation, heartbeat, empty
 	 * poll) when it moved forward. Skipped while push events sit unflushed in
-	 * the buffer: writing a position past them would make deliverBatch's
-	 * stored-cursor filter drop them at flush. Writes nothing on an unchanged
-	 * cursor, because `connector_handles` is synced and LWW and a write per
-	 * heartbeat would flood the change-log.
+	 * the buffer: a restart from a position past them would skip them. Writes
+	 * nothing on an unchanged cursor, because `connector_handles` is synced
+	 * and LWW and a write per heartbeat would flood the change-log.
 	 */
 	private persistCursorIfChanged(sub: ActiveSubscription, cursor: string | null | undefined): void {
 		const next = normalizeCursor(cursor);
@@ -1666,6 +1791,17 @@ export class PlatformMcpRegistry {
 		// Defensive: a stream only carries its own subscription's events, but an
 		// event that does not match the subscription must never wake its thread.
 		if (params.name !== sub.eventName || !eventMatchesParams(sub.params, params.data)) return;
+		// A reconnect replays events that are stored or still waiting.
+		if (sub.deduplicationSet.has(params.eventId)) return;
+		if (sub.buffer.some((e) => e.eventId === params.eventId)) return;
+		// AC6.4: filter by the stored cursor once, on arrival.
+		if (
+			params.cursor != null &&
+			sub.persistedCursor &&
+			compareCursors(params.cursor, sub.persistedCursor) <= 0
+		) {
+			return;
+		}
 		sub.buffer.push({
 			eventId: params.eventId,
 			name: params.name,
@@ -1673,11 +1809,20 @@ export class PlatformMcpRegistry {
 			data: params.data,
 			cursor: params.cursor,
 		});
+		if (params.cursor != null) sub.newestCursor = params.cursor;
 		if (!sub.flushTimer) {
-			sub.flushTimer = setTimeout(() => {
-				this.flushBuffer(sub);
-			}, 2000);
+			sub.flushTimer = setTimeout(() => this.flushBuffer(sub), FLUSH_DELAY_MS);
 		}
+		if (sub.buffer.length < EVENT_BUFFER_LIMIT) return;
+		// A burst is stored at once; during a failure the retry delay stands.
+		if (!sub.failedFlushes) this.flushBuffer(sub);
+		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+		if (sub.buffer.length < EVENT_BUFFER_LIMIT) return;
+		this.deps.logger.error(
+			`Handle ${sub.handleId} has ${sub.buffer.length} unstored events; closing its stream until some are stored`,
+		);
+		sub.overflowed = true;
+		this.closeStream(sub);
 	}
 
 	private onStreamTerminated(
@@ -1906,14 +2051,51 @@ export class PlatformMcpRegistry {
 	}
 
 	/**
-	 * Flushes the buffer for a subscription by calling deliverBatch.
+	 * Stores a push subscription's buffered events. Unstored ones stay in the
+	 * buffer, in order, and are tried again after a doubling, capped delay. Runs in
+	 * a bare timer, where a throw would end the daemon, so nothing escapes (#1007).
 	 */
-	private flushBuffer(subscription: ActiveSubscription): void {
-		if (subscription.buffer.length > 0) {
-			const events = subscription.buffer.splice(0);
-			this.deliverBatch(subscription, events);
+	private flushBuffer(sub: ActiveSubscription): void {
+		if (sub.flushTimer) clearTimeout(sub.flushTimer);
+		sub.flushTimer = null;
+		if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+		try {
+			if (!getConnectorHandle(this.deps.db, sub.handleId)) {
+				this.stopSubscription(sub.handleId);
+				return;
+			}
+			const { unstored, error } = this.deliverEvents(sub, sub.buffer, undefined, true);
+			if (this.activeSubscriptions.get(sub.handleId) !== sub) return;
+			sub.buffer = unstored;
+			if (error !== undefined) this.logFlushFailure(sub, error);
+			// The last event stored may be an older one that was retried.
+			if (unstored.length === 0) {
+				this.storeCursor(sub, sub.newestCursor);
+				sub.newestCursor = null;
+			}
+		} catch (error) {
+			this.logFlushFailure(sub, error);
 		}
-		subscription.flushTimer = null;
+		// Reopen as soon as there is room. Waiting for an empty buffer would let one event
+		// that is never stored keep the stream closed, with no traffic to count against it.
+		if (sub.overflowed && sub.buffer.length < EVENT_BUFFER_LIMIT) {
+			sub.overflowed = false;
+			this.scheduleReconnect(sub);
+		}
+		if (sub.buffer.length > 0) {
+			const failed = sub.failedFlushes ?? 0;
+			sub.failedFlushes = failed + 1;
+			const delay = Math.min(FLUSH_DELAY_MS * 2 ** Math.min(failed, 10), FLUSH_RETRY_CAP_MS);
+			sub.flushTimer = setTimeout(() => this.flushBuffer(sub), delay);
+			return;
+		}
+		sub.failedFlushes = 0;
+	}
+
+	private logFlushFailure(sub: ActiveSubscription, error: unknown): void {
+		this.deps.logger.error(
+			`[platforms-mcp] event flush failed for handle ${sub.handleId}, ${sub.buffer.length} events waiting: ${error}`,
+		);
 	}
 
 	/**
@@ -1926,7 +2108,10 @@ export class PlatformMcpRegistry {
 
 		if (subscription.flushTimer) {
 			clearTimeout(subscription.flushTimer);
+			subscription.flushTimer = null;
 		}
+		// The stored cursor is still behind these, so the next leader replays them.
+		subscription.buffer = [];
 		if (subscription.reconnectTimer) {
 			clearTimeout(subscription.reconnectTimer);
 			subscription.reconnectTimer = null;

@@ -39,11 +39,11 @@ function isInlineImageBlock(value: unknown): value is InlineImageBlock {
 }
 
 /**
- * Deterministic UUID-shaped id derived from the event's idempotency scope and
+ * Deterministic UUID-shaped id derived from an event's idempotency scope and
  * the block's position. A crash-replayed event re-derives the same id, so the
  * replay neither duplicates the files row nor leaves an orphan behind.
  */
-function deterministicFileId(scope: string, position: number): string {
+export function deterministicId(scope: string, position: number): string {
 	const hex = createHash("sha256").update(`${scope}#${position}`).digest("hex");
 	return [
 		hex.slice(0, 8),
@@ -87,7 +87,7 @@ export function persistEventImageAttachments<T>(
 
 		if (isInlineImageBlock(value)) {
 			const { source, ...rest } = value;
-			const fileId = deterministicFileId(scope, position++);
+			const fileId = deterministicId(scope, position++);
 			if (!findFileById(db, fileId)) {
 				const now = new Date().toISOString();
 				const filename = typeof rest.filename === "string" ? rest.filename : "image";
