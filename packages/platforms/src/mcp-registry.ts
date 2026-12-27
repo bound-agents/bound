@@ -2199,8 +2199,9 @@ export class PlatformMcpRegistry {
 	 * typing indicator in the subscription's channel. Only `message.received`
 	 * subscriptions receive it: other events (interactions, reactions) carry
 	 * their own acknowledgement and must not start channel typing. Only loops
-	 * on this host emit `status:forward`; a loop running elsewhere ends through
-	 * `forwardTaskIdle` when its task row syncs back. Routing is in-memory.
+	 * on this host emit `status:forward`; a scheduled run elsewhere ends through
+	 * `forwardTaskIdle` when its task row syncs back. A relayed intake turn has no
+	 * such row, so the connector's own cap ends its typing (#988). Routing is in-memory.
 	 */
 	private forwardLoopActivity(payload: StatusForwardPayload): void {
 		const state = payload.status === "idle" ? "idle" : "working";

@@ -64,7 +64,7 @@ The unified client (`BoundClient` merging `BoundSocket`) exposes both WebSocket 
 | `dispatch_queue` table | Two new `event_type` values: `client_tool_call` (pending tool calls awaiting client execution), `tool_result` (triggers agent loop resume). |
 | Agent loop tool dispatch | New priority-2 slot for client tools (after platform tools, before built-in tools). Returning `ClientToolCallRequest` sentinel triggers yield. |
 | `@bound/client` package | `BoundClient` and `BoundSocket` merged into single class; `BoundSocket` removed. |
-| Event naming | `task_update` → `task:updated`, `file_update` → `file:updated` (colon-delimited). |
+| Event naming | `file_update` → `file:updated` (colon-delimited). |
 | Thread locking | `claimPending()` skips threads with unresolved `client_tool_call` entries; new user messages queue until all tool results arrive. |
 
 ### 2.3 Design Notes
@@ -91,7 +91,7 @@ Requirements use the prefix `R-CTP` (Client-Tool Protocol).
 
 ### 3.1 Ubiquitous
 
-**R-CTP1.** The system shall expose a single WebSocket endpoint `/ws` that accepts both client→server messages (`message:send`, `thread:subscribe`, `thread:unsubscribe`, `tool:result`, `session:configure`) and server→client messages (`message:created`, `thread:status`, `task:updated`, `file:updated`, `context:debug`, `tool:call`, `tool:cancel`, `error`).
+**R-CTP1.** The system shall expose a single WebSocket endpoint `/ws` that accepts both client→server messages (`message:send`, `thread:subscribe`, `thread:unsubscribe`, `tool:result`, `session:configure`) and server→client messages (`message:created`, `thread:status`, `file:updated`, `context:debug`, `tool:call`, `tool:cancel`, `error`).
 
 **R-CTP2.** The `message:send` message shall accept fields `thread_id: string`, `content: string`, `file_ids?: string[]`, and `model_id?: string`. The server shall persist the message to the `messages` table, trigger agent loop execution via `dispatch_queue`, and emit a `message:created` event to all subscribed connections for that thread. No synchronous reply is sent; clients observe the created message via the event. Each resolvable `file_ids` entry follows the prompt content in `file_ids` order. A stored file whose bytes sniff as JPEG, PNG, GIF, or WebP becomes an image block `{ type: "image", source: { type: "file_ref", media_type, file_id }, description }`, where `media_type` comes from the bytes and `description` names the file and its stored path; any image block persists the row as a JSON `ContentBlock[]`. Every other file (text, SVG, other binaries) becomes a `[Attached file: …]` text line. Unresolvable ids are skipped. A message with empty or whitespace-only `content` is valid when at least one `file_ids` entry resolves.
 
@@ -113,7 +113,7 @@ Requirements use the prefix `R-CTP` (Client-Tool Protocol).
 
 **R-CTP11.** When a `client_tool_call` entry remains unresolved beyond a configurable TTL (default 5 minutes), a periodic scan shall mark it expired, synthesize a tool-error message per R-CTP6, and unblock the thread. The same expiry logic applies when `cancelThread()` is invoked: all pending `client_tool_call` entries for that thread are marked expired, interruption notices injected, and the thread unblocked.
 
-**R-CTP12.** Server→client event type names shall use colon delimiters: `message:created`, `thread:status`, `task:updated`, `file:updated`, `context:debug`, `tool:call`, `tool:cancel`, `error`. The legacy underscore-delimited names (`task_update`, `file_update`) are removed.
+**R-CTP12.** Server→client event type names shall use colon delimiters: `message:created`, `thread:status`, `file:updated`, `context:debug`, `tool:call`, `tool:cancel`, `error`. The legacy underscore-delimited names (`task_update`, `file_update`) are removed.
 
 **R-CTP13.** When the server receives a `tool:result` for a `callId` for which it has already emitted `tool:cancel`, the server shall accept the message but discard it — no `LLMMessage` is persisted. The agent loop has already observed the synthesized error from R-CTP6 and does not rewrite that outcome on late arrival.
 
@@ -135,7 +135,7 @@ Acceptance criteria use the prefix `client-tool-protocol.AC` and map 1:1 to test
 
 - **AC1.1 Success.** Client connects to `/ws`, sends `message:send`, and message is persisted to the `messages` table. The client receives a `message:created` event with the user's message and subsequent `message:created` events with the agent's response.
 - **AC1.2 Success.** HTTP POST to `/api/threads/:id/messages` returns 404. Message sending works exclusively via WebSocket `message:send`.
-- **AC1.3 Success.** Client receives `message:created`, `task:updated`, `file:updated`, `context:debug`, `thread:status` events for subscribed threads. Event names use colon delimiters (no underscore names).
+- **AC1.3 Success.** Client receives `message:created`, `file:updated`, `context:debug`, `thread:status` events for subscribed threads. Event names use colon delimiters (no underscore names).
 - **AC1.4 Failure.** Malformed WebSocket messages (missing required fields, invalid JSON) receive an `error` response without killing the connection.
 
 #### client-tool-protocol.AC2: Client-Side Tool Registration & Execution (R-CTP3, R-CTP4, R-CTP5, R-CTP14, R-CTP17)
@@ -245,7 +245,7 @@ New user messages sent while the thread is locked queue in `dispatch_queue` with
 
 No data migration required. The HTTP POST endpoint (`/api/threads/:id/messages`) is removed; clients that still use it receive HTTP 404 and must upgrade to the WebSocket protocol. The web UI and boundless ship with the new protocol from initial release; no legacy clients exist in production.
 
-Event naming migration (underscore → colon) is backward-incompatible for external clients: any script or tool that listens to `task_update` or `file_update` events must update to `task:updated` and `file:updated`. The web UI is updated in the same commit, so no client-side migration window exists. External integrations (if any) must upgrade before deploying the new server.
+Event naming migration (underscore → colon) is backward-incompatible for external clients: any script or tool that listens to `file_update` events must update to `file:updated`. The web UI is updated in the same commit, so no client-side migration window exists. External integrations (if any) must upgrade before deploying the new server.
 
 No coordinated cluster upgrade required. Spokes and hub can be rolled one at a time; the new event names propagate via the existing event bus, and the WebSocket protocol is server-local (not part of the inter-node relay transport).
 

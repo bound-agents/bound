@@ -933,7 +933,6 @@ export interface TerminalSessionInfo {
 
 export interface BoundClientEvents {
 	"message:created": (msg: Message) => void;
-	"task:updated": (data: { taskId: string; status: string }) => void;
 	"file:updated": (data: { path: string; operation: string }) => void;
 	"mcp_challenges:updated": (data: Record<string, never>) => void;
 	"mcp_elicitations:updated": (

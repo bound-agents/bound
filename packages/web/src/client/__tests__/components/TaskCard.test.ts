@@ -1,13 +1,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { client } from "../../lib/bound";
 import { installDom } from "../harness/dom";
 
 // TaskCard: inline card for a scheduled task. On mount it fetches the task via
-// GET /api/tasks/:id, composes ThreadLinkCard + StatusChip, and refreshes on a
-// `task:updated` WS event for its own taskId — surfacing the thread link the
-// moment the task's first run resolves a thread. These tests drive the real
-// fetch through the harness route table and the real WS refresh through the
-// shared client's handleWsMessage.
+// GET /api/tasks/:id and composes ThreadLinkCard + StatusChip. These tests drive
+// the real fetch through the harness route table.
 
 const dom = installDom();
 afterAll(() => dom.teardown());
@@ -72,39 +68,16 @@ describe("TaskCard", () => {
 		expect(target.querySelector(".tl-pending-note")).toBeNull();
 	});
 
-	it("refreshes and surfaces the thread link on a matching task:updated event", async () => {
-		let threadId: string | null = null;
+	it("links to the thread of a task that has run", async () => {
 		dom.route("GET", /\/api\/tasks\/task-3$/, () =>
-			taskEntry({ id: "task-3", thread_id: threadId }),
+			taskEntry({ id: "task-3", thread_id: "resolved-thread" }),
 		);
 		const { target } = await mountCard({ taskId: "task-3" });
-		expect(target.querySelector(".tl-open")).toBeNull();
-
-		// The task runs: a thread now exists. The next fetch returns it, and the
-		// WS event triggers that refetch.
-		threadId = "resolved-thread";
-		client.handleWsMessage(
-			JSON.stringify({ type: "task:updated", data: { taskId: "task-3", status: "completed" } }),
-		);
-		await dom.settle();
 
 		const open = target.querySelector(".tl-open");
 		expect(open).not.toBeNull();
 		await dom.fire(open as Element, "click");
 		expect(dom.window.location.hash).toBe("#/line/resolved-thread");
-	});
-
-	it("ignores task:updated events for a different taskId", async () => {
-		dom.route("GET", /\/api\/tasks\/task-4$/, () => taskEntry({ id: "task-4" }));
-		const { target } = await mountCard({ taskId: "task-4" });
-		dom.requests.length = 0;
-		client.handleWsMessage(
-			JSON.stringify({ type: "task:updated", data: { taskId: "other-task", status: "failed" } }),
-		);
-		await dom.settle();
-		// No refetch for an unrelated task.
-		expect(dom.requests.length).toBe(0);
-		expect(target.querySelector(".tc-name")?.textContent).toBe("nightly-summary");
 	});
 
 	it("shows allow_fallback state and toggles it via PATCH (#393)", async () => {

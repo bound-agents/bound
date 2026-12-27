@@ -884,8 +884,8 @@ export class BoundClient {
 			}
 
 			// For events that wrap their payload under `data`, unwrap before emitting.
-			// The server uses this pattern for: message:created, task:updated,
-			// file:updated, context:debug, alert.
+			// The server uses this pattern for: message:created, file:updated,
+			// context:debug, alert.
 			// Events like thread:status use flat format (no `data` wrapper).
 			if ("data" in msg) {
 				this.emit(msg.type, msg.data);

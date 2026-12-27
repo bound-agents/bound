@@ -170,7 +170,7 @@ describe("FilesView", () => {
 		await mountView();
 		const before = dom.requests.filter((r) => r.path === "/api/files").length;
 		const { wsEvents } = await import("../../lib/bound");
-		wsEvents.update((events) => [...events, { type: "task:updated", data: {} }]);
+		wsEvents.update((events) => [...events, { type: "message:created", data: {} }]);
 		await dom.settle();
 		expect(dom.requests.filter((r) => r.path === "/api/files").length).toBe(before);
 	});

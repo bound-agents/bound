@@ -1,16 +1,16 @@
 <script lang="ts">
 	import type { TaskListEntry } from "@bound/client";
 	import { CalendarClock } from "lucide-svelte";
-	import { onDestroy, onMount } from "svelte";
+	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
 	import StatusChip from "./StatusChip.svelte";
 	import ThreadLinkCard from "./ThreadLinkCard.svelte";
 
 	// Inline card for a task the agent just scheduled (#90). Shows the task's
-	// display name, schedule, and live status, with a link to its thread once the
+	// display name, schedule, and status, with a link to its thread once the
 	// task has run and acquired one. A freshly-scheduled task has no thread yet
-	// (thread_id is null until first run), so the card refreshes on `task:updated`
-	// and surfaces the link the moment the thread resolves.
+	// (thread_id is null until first run). The card loads when it mounts and after
+	// its own toggle; it does not follow later changes. The Timetable polls for those.
 	//
 	// The frame (icon slot, open-thread action, pending note) is the shared
 	// ThreadLinkCard shell; this component owns only the task-specific body and
@@ -35,18 +35,7 @@
 		}
 	}
 
-	function onTaskUpdated(data: { taskId: string; status: string }): void {
-		if (data.taskId === taskId) void load();
-	}
-
-	onMount(() => {
-		void load();
-		client.on("task:updated", onTaskUpdated);
-	});
-
-	onDestroy(() => {
-		client.off("task:updated", onTaskUpdated);
-	});
+	onMount(() => void load());
 
 	// `claimed` is an in-flight task; render it as "running" to match the Timetable.
 	const chipStatus = $derived(task?.status === "claimed" ? "running" : (task?.status ?? "pending"));

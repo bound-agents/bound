@@ -243,7 +243,7 @@ describe("pulses", () => {
 			classifyPulse("message:created", { role: "tool_call", content: "not json" }, names),
 		).toBeNull();
 		expect(classifyPulse("message:created", null, names)).toBeNull();
-		expect(classifyPulse("task:updated", {}, names)).toBeNull();
+		expect(classifyPulse("file:updated", {}, names)).toBeNull();
 	});
 
 	it("counts credentials whose refresh timestamp advanced between polls", () => {

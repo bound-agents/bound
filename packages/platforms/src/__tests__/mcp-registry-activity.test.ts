@@ -344,6 +344,21 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		});
 	});
 
+	// An intake turn on another host leaves the bound task row alone, and its reply
+	// row does not mark the end of the turn, so the connector's cap ends typing (#988).
+	it("does not treat a reply synced from another host as the end of the turn", async () => {
+		await registry.registerServer("test-server", makeServer(received));
+		await registry.activateSubscription(bindHandle("thread-a", "ch-a"));
+
+		bus.emit("message:broadcast", {
+			thread_id: "thread-a",
+			message: { thread_id: "thread-a", role: "assistant", content: "hi", host_origin: "site-b" },
+		});
+		await sleep(20);
+
+		expect(received).toEqual([]);
+	});
+
 	it("removes the task listener on shutdown", async () => {
 		await registry.registerServer("test-server", makeServer(received));
 		expect(bus.count("task:status")).toBe(1);
