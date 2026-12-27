@@ -276,6 +276,21 @@ describe("selectWarmPokeTargets", () => {
 		expect(selectWarmPokeTargets(db, baseOptions())).toEqual([]);
 	});
 
+	it("never selects an aux thread, by its messages or by a no-history task (#965)", () => {
+		for (const id of ["aux-1", "aux-2", "main"]) {
+			insertThread(id);
+			insertWarmTurn(id, NEAR_EXPIRY);
+		}
+		db.run("UPDATE threads SET agent_id = 'agent' WHERE id LIKE 'aux-%'");
+		insertUserMessage("aux-1", 30 * 60_000);
+		insertNoHistoryTask("aux-2", 30 * 60_000);
+		insertUserMessage("main", 30 * 60_000);
+		expect(selectWarmPokeTargets(db, baseOptions())).toEqual(["main"]);
+		// A deleted aux thread still has its messages.
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 'aux-1'");
+		expect(selectWarmPokeTargets(db, baseOptions())).toEqual(["main"]);
+	});
+
 	it("returns multiple eligible threads", () => {
 		insertThread("t1");
 		insertUserMessage("t1", 30 * 60_000);

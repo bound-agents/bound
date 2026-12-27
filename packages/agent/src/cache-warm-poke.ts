@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { DispatchEntry } from "@bound/core";
+import { acknowledgeBatch, type DispatchEntry } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import { z } from "zod";
 import { predictCacheState } from "./cache-prediction";
@@ -77,6 +77,18 @@ export function isWarmPokeBatch(claimed: DispatchEntry[]): boolean {
 	);
 }
 
+/**
+ * Acknowledge the warm pokes among an aux thread's claims and return the rest.
+ * An aux thread is never warmed (#965): a poke must not start or repeat its
+ * errand, and the poke's text must not reach its loop, which runs with tools.
+ * The selector skips aux threads, but v0.0.353 and earlier queued pokes for them.
+ */
+export function dropWarmPokes(db: Database, claimed: DispatchEntry[]): DispatchEntry[] {
+	const isPoke = (entry: DispatchEntry) => isWarmPokeBatch([entry]);
+	acknowledgeBatch(db, claimed.filter(isPoke));
+	return claimed.filter((entry) => !isPoke(entry));
+}
+
 export interface WarmPokeSelectionOptions {
 	/**
 	 * Resolve a thread's warm-poke policy from its backend, or null when caching
@@ -115,7 +127,7 @@ const candidateRowSchema = z.object({
 });
 const turnRowSchema = z.object({ created_at: z.string() });
 const pokeCountRowSchema = z.object({ n: z.number() });
-const threadInterfaceRowSchema = z.object({ interface: z.string() });
+const threadRowSchema = z.object({ interface: z.string(), agent_id: z.string().nullable() });
 
 /**
  * Returns the thread ids that should receive a warm poke right now.
@@ -168,6 +180,16 @@ export function selectWarmPokeTargets(db: Database, options: WarmPokeSelectionOp
 	const targets: string[] = [];
 
 	for (const [threadId, anchor] of candidates) {
+		// An aux thread runs one errand, so no follow-up message is coming to benefit
+		// from a warm cache, and waking it could repeat the errand (#965). Its seed is
+		// a `user` message, so it is a candidate above. A deleted thread is skipped too.
+		const threadRaw = db
+			.query("SELECT interface, agent_id FROM threads WHERE id = ? AND deleted = 0")
+			.get(threadId);
+		if (!threadRaw) continue;
+		const thread = threadRowSchema.parse(threadRaw);
+		if (thread.agent_id !== null) continue;
+
 		// Per-thread warm-poke policy from the thread's backend. Null = caching
 		// not configured for that backend, so there is no warm prefix to keep
 		// alive. Both the TTL window and the poke cap ride on this one lookup.
@@ -208,13 +230,8 @@ export function selectWarmPokeTargets(db: Database, options: WarmPokeSelectionOp
 
 		// Client-tool threads (boundless) with no live session: nothing to warm
 		// for, and the woken loop can't run client tools anyway.
-		const threadRaw = db
-			.query("SELECT interface FROM threads WHERE id = ? AND deleted = 0")
-			.get(threadId);
-		const threadRow = threadRaw ? threadInterfaceRowSchema.parse(threadRaw) : null;
 		if (
-			threadRow &&
-			isClientToolInterface(threadRow.interface) &&
+			isClientToolInterface(thread.interface) &&
 			!isClientSessionLive(db, threadId, staleClientSessionMs)
 		) {
 			continue;

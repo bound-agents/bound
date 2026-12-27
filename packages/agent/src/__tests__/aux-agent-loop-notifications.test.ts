@@ -124,6 +124,24 @@ describe("aux loop notification delivery (#294)", () => {
 		expect(workStates()).toEqual([{ event_type: "notification", claim_state: "consumed" }]);
 	});
 
+	it("drops a queued cache-warm poke and still delivers what came with it (#965)", () => {
+		const loop = makeLoop();
+		enqueueNotification(db, "aux-thread", { type: "cache_warm_poke" });
+		// Nothing was delivered, so a loop that is finishing does not run another turn.
+		expect(loop.drain()).toBe(0);
+		expect(developerRows()).toEqual([]);
+
+		enqueueNotification(db, "aux-thread", { type: "cache_warm_poke" });
+		enqueueNotification(db, "aux-thread", { type: "proactive", content: "steer" });
+		expect(loop.drain()).toBe(1);
+		expect(developerRows()).toEqual([expect.stringContaining("steer")]);
+		expect(workStates().map((row) => row.claim_state)).toEqual([
+			"consumed",
+			"consumed",
+			"consumed",
+		]);
+	});
+
 	describe("notify tool", () => {
 		function notifyCtx(): ToolContext {
 			return {

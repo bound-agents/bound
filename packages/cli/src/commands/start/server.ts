@@ -13,6 +13,7 @@ import {
 	awaitPlatformRequestResponse,
 	claimsWithoutNotifications,
 	createLateResponseTracker,
+	dropWarmPokes,
 	extractInboundTurnContext,
 	generateThreadTitle,
 	getClientSessions,
@@ -821,10 +822,13 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			return threadExecutor.execute(
 				thread_id,
 				async (_shouldYield, abortSignal) => {
-					const claimed = claimPending(appContext.db, thread_id, appContext.siteId);
-					acknowledgeable = claimsWithoutNotifications(claimed);
-					if (claimed.length === 0) return {};
-					const claimedIds = claimed.map((e) => e.message_id);
+					const entries = claimPending(appContext.db, thread_id, appContext.siteId);
+					acknowledgeable = claimsWithoutNotifications(entries);
+					if (entries.length === 0) return {};
+					const claimedIds = entries.map((e) => e.message_id);
+					// A cache-warm poke alone never runs the errand, finished or not (#965).
+					const claimed = dropWarmPokes(appContext.db, entries);
+					if (claimed.length === 0) return { claimedIds };
 
 					// Until the errand is known to be unfinished, an error goes to the executor,
 					// which resets the claim and tries again. The catch below would report an

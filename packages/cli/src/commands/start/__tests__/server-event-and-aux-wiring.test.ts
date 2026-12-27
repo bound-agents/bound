@@ -2372,6 +2372,186 @@ describe("initServer — warm-poke driver", () => {
 			.get() as { c: number };
 		expect(poke.c).toBe(0);
 	});
+
+	describe("auxiliary threads (#965)", () => {
+		const note = { type: "proactive", content: "one more thing" };
+		let auxThreadId: string;
+		let parentThreadId: string;
+		let auxRuns: number;
+		let mainRuns: Array<{ threadId: string; noTools?: boolean }>;
+		let blockAux: Promise<void> | undefined;
+		let appContext: AppContextLike;
+
+		/** A turn that is warm now and close enough to expiry for the first scan, 2s from boot. */
+		const seedWarmTurn = (threadId: string) =>
+			db
+				.prepare(
+					`INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, created_at)
+					 VALUES (?, ?, 'fake', 100, 50, 80, 0, ?)`,
+				)
+				.run(randomUUID(), threadId, new Date(Date.now() - (5 * 60 * 1000 - 3000)).toISOString());
+		const seedUserMessage = (threadId: string) => {
+			const now = new Date().toISOString();
+			insertRow(
+				db,
+				"messages",
+				{
+					id: randomUUID(),
+					thread_id: threadId,
+					role: "user",
+					content: "hello",
+					created_at: now,
+					modified_at: now,
+					host_origin: "test-host",
+					deleted: 0,
+				},
+				siteId,
+			);
+		};
+		const developerRows = (threadId: string) =>
+			(
+				db
+					.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'developer'")
+					.all(threadId) as Array<{ content: string }>
+			).map((row) => row.content);
+		const notificationStates = () =>
+			(
+				db
+					.query(
+						"SELECT claim_state FROM durable_work WHERE json_extract(payload, '$.thread_id') = ? AND json_extract(payload, '$.event_type') = 'notification' ORDER BY created_at, rowid",
+					)
+					.all(auxThreadId) as Array<{ claim_state: string }>
+			).map((row) => row.claim_state);
+		const until = async (done: () => boolean) => {
+			for (let i = 0; i < 400 && !done(); i++)
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(done()).toBe(true);
+		};
+		const auxIdle = () =>
+			until(() => !hasPending(db, auxThreadId) && !result.threadExecutor.isActive(auxThreadId));
+		const wakeAux = async () => {
+			appContext.eventBus.emit("notify:enqueued", { thread_id: auxThreadId });
+			await auxIdle();
+		};
+		const seedAux = (background: boolean) => {
+			const agentId = randomUUID();
+			seedThread(db, siteId, parentThreadId, "web", "operator");
+			seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+			seedAgent(db, siteId, agentId);
+			if (background)
+				seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId: "call-1", agentId });
+			else seedUserMessage(auxThreadId);
+		};
+		const boot = async (warming: boolean) => {
+			const agentLoopFactory: any = (config: { threadId: string; noTools?: boolean }) => ({
+				run: async () => {
+					mainRuns.push(config);
+					return { messagesCreated: 0, toolCallsMade: 0, yielded: false };
+				},
+			});
+			agentLoopFactory.createAuxLoopRunner = () => async () => {
+				auxRuns++;
+				await blockAux;
+				return { summary: `report ${auxRuns}` };
+			};
+			appContext = makeAppContext(db, siteId, {}, warming);
+			result = await initServer({
+				...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+				modelRouter: {
+					getDefaultId: () => "fake",
+					getDefault: () => ({ id: "fake" }),
+					listBackends: () => [],
+					getCacheTtl: () => "5m",
+					getCacheWarmConfig: () => ({ enabled: true, maxPokes: 3 }),
+				},
+				scanIntervals: { warmPokeScanIntervalMs: 2000 },
+			});
+		};
+
+		beforeEach(() => {
+			auxThreadId = randomUUID();
+			parentThreadId = randomUUID();
+			auxRuns = 0;
+			mainRuns = [];
+			blockAux = undefined;
+		});
+
+		for (const kind of ["finished background", "running background", "foreground"] as const) {
+			it(`the driver pokes a main thread but not a ${kind} aux`, async () => {
+				// The main thread is due in the same scan, so its poke proves the scan ran.
+				const mainThreadId = randomUUID();
+				seedThread(db, siteId, mainThreadId, "web", "operator");
+				seedUserMessage(mainThreadId);
+				seedAux(kind !== "foreground");
+				let release = () => {};
+				if (kind === "running background")
+					blockAux = new Promise((resolve) => {
+						release = resolve;
+					});
+				for (const id of [mainThreadId, auxThreadId]) seedWarmTurn(id);
+				await boot(true);
+				if (kind !== "foreground") await until(() => auxRuns === 1);
+				if (kind === "finished background") await auxIdle();
+
+				await until(() => mainRuns.some((run) => run.threadId === mainThreadId));
+				const pokesQueued = notificationStates().length;
+				release();
+				if (kind !== "foreground") await auxIdle();
+
+				expect({ auxRuns, pokesQueued, developerRows: developerRows(auxThreadId) }).toEqual({
+					auxRuns: kind === "foreground" ? 0 : 1,
+					pokesQueued: 0,
+					developerRows: [],
+				});
+				expect(mainRuns.filter((run) => run.threadId === auxThreadId)).toEqual([]);
+				expect(
+					mainRuns.filter((run) => run.threadId === mainThreadId).map((run) => run.noTools),
+				).toEqual([true]);
+			});
+		}
+
+		// Pokes an older version queued before the upgrade.
+		it("a queued poke does not rerun a finished background errand", async () => {
+			seedAux(true);
+			await boot(false);
+			await auxIdle();
+			enqueueNotification(db, auxThreadId, { type: "cache_warm_poke" });
+			await wakeAux();
+			expect(auxRuns).toBe(1);
+			expect(notificationStates()).toEqual(["consumed"]);
+			expect(developerRows(auxThreadId)).toEqual([]);
+		});
+
+		it("a queued poke does not start an errand another host is running", async () => {
+			seedAux(true);
+			// The seed replicates to every host, but only the errand's own host has its dispatch.
+			db.run("DELETE FROM durable_work");
+			await boot(false);
+			enqueueNotification(db, auxThreadId, { type: "cache_warm_poke" });
+			await wakeAux();
+			expect(auxRuns).toBe(0);
+			expect(notificationStates()).toEqual(["consumed"]);
+			expect(findBackgroundPlaceholderDeliveryState(db, parentThreadId, "call-1")?.delivered).toBe(
+				false,
+			);
+		});
+
+		it("a poke claimed with the seed or a real notification is dropped, and the rest still runs", async () => {
+			seedAux(true);
+			enqueueNotification(db, auxThreadId, { type: "cache_warm_poke" });
+			await boot(false);
+			await auxIdle();
+			expect(auxRuns).toBe(1);
+			expect(developerRows(auxThreadId)).toEqual([]);
+
+			enqueueNotification(db, auxThreadId, { type: "cache_warm_poke" });
+			enqueueNotification(db, auxThreadId, note);
+			await wakeAux();
+			expect(auxRuns).toBe(2);
+			expect(developerRows(auxThreadId)).toEqual([formatNotification(note)]);
+			expect(notificationStates()).toEqual(["consumed", "consumed", "consumed"]);
+		});
+	});
 });
 
 // ---------------------------------------------------------------------------

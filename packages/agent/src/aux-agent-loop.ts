@@ -20,6 +20,7 @@ import { parseContentBlocks } from "./agent-loop-utils";
 import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import { buildCacheMarkers, coldPathPlaceCacheMarker } from "./cache-marker";
 import { CACHE_TTL } from "./cache-prediction";
+import { dropWarmPokes } from "./cache-warm-poke";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import {
 	CLIENT_TOOL_TIMEOUT_GRACE_MS,
@@ -120,12 +121,15 @@ export class AuxAgentLoop extends BoundAgentLoop {
 	/**
 	 * Inject this thread's pending notifications as `developer` rows and ack those
 	 * written. Claims notification entries ONLY: tool_result re-wakes belong to the
-	 * inline client-tool resolver and must never be consumed here. Returns the
-	 * number delivered.
+	 * inline client-tool resolver and must never be consumed here. Cache-warm
+	 * pokes are dropped (#965). Returns the number delivered.
 	 */
 	protected drainPendingNotifications(): number {
 		const threadId = this.config.threadId;
-		const claimed = claimPendingNotifications(this.ctx.db, threadId, this.ctx.siteId);
+		const claimed = dropWarmPokes(
+			this.ctx.db,
+			claimPendingNotifications(this.ctx.db, threadId, this.ctx.siteId),
+		);
 		if (claimed.length === 0) return 0;
 		const { insertedMessageIds, acknowledgeable } = resolveDelegationMessageId({
 			db: this.ctx.db,

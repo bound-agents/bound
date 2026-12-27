@@ -40,6 +40,7 @@ export {
 export { isBuiltinSkillId } from "./builtin-skill-ids";
 export { predictCacheState } from "./cache-prediction";
 export {
+	dropWarmPokes,
 	isWarmPokeBatch,
 	selectWarmPokeTargets,
 	WARM_POKE_MARKER,
