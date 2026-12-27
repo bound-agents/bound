@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	findHostNameAndVersionById,
 	findThreadOwnerId,
 	hasLiveThreadRun,
 	insertDurableWork,
@@ -10,9 +11,11 @@ import {
 } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import {
+	compareSemver,
 	counter,
 	type EventMap,
 	histogram,
+	INTAKE_FORWARD_MIN_VERSION,
 	injectTraceContext,
 	type Logger,
 	mcpSdkOptions,
@@ -148,6 +151,17 @@ let platformTelemetry: PlatformTelemetry = defaultPlatformTelemetry;
 
 export function setPlatformTelemetry(overrides?: Partial<PlatformTelemetry>): void {
 	platformTelemetry = { ...defaultPlatformTelemetry, ...overrides };
+}
+
+/**
+ * Whether the hub is known to deliver a relayed message to the platform's host.
+ * An unknown host and a missing, dev or unparseable version count as too old: a
+ * dev build says nothing about which commits it holds.
+ */
+function hubForwardsIntake(db: Database, hubSiteId: string): boolean {
+	const version = findHostNameAndVersionById(db, hubSiteId)?.version;
+	const order = version ? compareSemver(version, INTAKE_FORWARD_MIN_VERSION) : null;
+	return order !== null && order >= 0;
 }
 
 function platformMetricName(name: string): string {
@@ -1365,7 +1379,11 @@ export class PlatformMcpRegistry {
 		// developer-role message and a folded wakeup tool_result doubles it in
 		// thread history (confusing and bloaty); each branch persists the
 		// content exactly once, in the form its own wakeup path consumes.
+		// Events this host runs itself; relayed ones are the relay's to run (#995).
+		let localEvents = newEvents;
+		let wakeBatchSize = newEvents.length;
 		if (this.deps.hubSiteId && this.deps.hubSiteId !== this.deps.siteId) {
+			localEvents = [];
 			// Multi-host mode (a spoke is leader): the hub's relay-processor
 			// claims a developer-role message via runLocalThreadLoop
 			// (enqueueMessage → claimPending), so the developer message is the
@@ -1412,9 +1430,10 @@ export class PlatformMcpRegistry {
 						traceContext: serializedTraceContext ?? undefined,
 					});
 					if (routed.path === "error") {
-						this.deps.logger.error(
-							`[platforms-mcp] intake relay to hub failed: ${routed.reason ?? "unroutable"}`,
+						this.deps.logger.warn(
+							`[platforms-mcp] intake relay to hub refused, delivering here: ${routed.reason ?? "unroutable"}`,
 						);
+						localEvents.push({ ...event, data: eventData });
 						continue;
 					}
 					inserted = routed.inserted ?? false;
@@ -1451,9 +1470,15 @@ export class PlatformMcpRegistry {
 					this.deps.siteId,
 				);
 			}
-		} else {
-			// Leader-local mode (this host is the platform leader): the scheduler
-			// wakes the task here via connector:event and synthesizes its wakeup
+			// A hub without the #995 forward acknowledges the relay and then drops the
+			// message when this host serves the platform. Wake the task as before: a
+			// first message may be answered twice, but it is not lost.
+			if (hubForwardsIntake(this.deps.db, this.deps.hubSiteId)) wakeBatchSize = localEvents.length;
+		}
+		if (localEvents.length > 0) {
+			// Local delivery (this host leads without a separate hub, or the hub refused
+			// the relay): the scheduler wakes the task here via connector:event and
+			// synthesizes its wakeup
 			// through buildEventWakeupContent, which folds these passive
 			// connector_intake rows into the wakeup tool_result — the single
 			// place the events land in thread history, mirroring the
@@ -1462,7 +1487,7 @@ export class PlatformMcpRegistry {
 			// wakeup is built, so the rows are readable there. The folded
 			// tool_result is a synced messages row, so cross-host history is
 			// preserved without a separate developer message.
-			for (const event of newEvents) {
+			for (const event of localEvents) {
 				const id = randomUUID();
 				const idempotencyKey = `connector_intake:${subscription.handleId}:${event.eventId}`;
 				// #506: never store inline base64 in durable_work; image bytes go to
@@ -1508,14 +1533,17 @@ export class PlatformMcpRegistry {
 		}
 
 		// 6. Fire event trigger to wake the SPECIFIC task (AFTER commit per invariant #6)
-		// Use per-handle trigger key so only the target task wakes (not all event tasks)
-		const triggerKey = `connector:event:${subscription.handleId}`;
-		this.deps.eventBus.emit("connector:event", {
-			trigger_key: triggerKey,
-			task_id: subscription.taskId,
-			handle_id: subscription.handleId,
-			batch_size: newEvents.length,
-		});
+		// Use per-handle trigger key so only the target task wakes (not all event tasks).
+		// Not for events relayed to a hub that forwards them: the bound task would start
+		// a second turn for a message the relayed intake already runs (#995).
+		if (wakeBatchSize > 0) {
+			this.deps.eventBus.emit("connector:event", {
+				trigger_key: `connector:event:${subscription.handleId}`,
+				task_id: subscription.taskId,
+				handle_id: subscription.handleId,
+				batch_size: wakeBatchSize,
+			});
+		}
 		mcpIntake.add(newEvents.length, {
 			platform,
 			delivery_mode: subscription.deliveryMode,

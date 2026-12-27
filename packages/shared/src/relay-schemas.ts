@@ -324,6 +324,13 @@ export const clientResultPayloadSchema = z.object({
 export const SENDER_METADATA_MIN_VERSION = "0.0.346";
 
 /**
+ * First release whose hub forwards a relayed `intake` under its own key (#995).
+ * Older hubs acknowledge the relay and then drop the forward, so a leading spoke
+ * keeps waking the bound task for them. Must name a release that contains #995.
+ */
+export const INTAKE_FORWARD_MIN_VERSION = "0.0.357";
+
+/**
  * The single delegation wire representation (R-UD3). Mirrors the `ContextSegment`
  * type in types.ts. A delegated inference payload carries `segments` instead of
  * raw `messages`: zero or more `inline` segments plus AT MOST ONE `range` segment

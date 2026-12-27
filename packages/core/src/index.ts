@@ -184,6 +184,7 @@ export {
 	TRANSFER_EXHAUSTED_LAST_ERROR,
 	TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET,
 	takeUndeliveredDurableWork,
+	takeUndeliveredIntake,
 	validateDurableWork,
 	type WorkClaimDiscipline,
 	type WorkRetirementRule,

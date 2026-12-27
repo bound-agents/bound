@@ -19,6 +19,8 @@ import {
 	expireClientToolCallIfInFlight,
 	findClientToolCallByRelayRequest,
 	findHostNameAndVersionById,
+	findMessageById,
+	findThreadById,
 	getClientToolCallStatus,
 	getMcpDisabledTools,
 	hasDurableCancelForRequest,
@@ -31,6 +33,7 @@ import {
 	startThreadRun,
 	type ThreadExecutor,
 	type ThreadRun,
+	takeUndeliveredIntake,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "@bound/core";
 import type {
@@ -274,6 +277,16 @@ function isRelayRequestWake(kind: string): boolean {
 import { AuthChallengeRaisedError } from "./mcp-auth/oauth-provider.js";
 /** Allow event handlers to claim pre-existing durable intake after daemon startup. */
 export const INTAKE_RECONCILIATION_STARTUP_GRACE_MS = 20 * 60 * 1000;
+
+/** Deadline of one `intake` relay hop. */
+const INTAKE_RELAY_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * A relayed platform message older than this gets no turn (#995). The age counts
+ * from when the message was stored, not from when its relay failed. It leaves room
+ * for two relay hops and one recovery pass; the message stays in the thread.
+ */
+const INTAKE_MAX_AGE_MS = 15 * 60 * 1000;
 
 const getTracer = () => trace.getTracer("bound.relay");
 
@@ -752,6 +765,11 @@ export class RelayProcessor {
 
 		const prune$ = pruneInterval$.pipe(
 			tap(() => {
+				try {
+					this.recoverUndeliveredIntake(new Date(this.now()));
+				} catch (error) {
+					this.logger.error("Undelivered intake recovery failed", { error });
+				}
 				// Catch-of-last-resort for passive intake (webhook, RSS, connector) in
 				// the local durable_work spool (invariant #3): re-emit a wakeup for each
 				// live binding with a stale backlog and dead-letter rows whose binding
@@ -1153,7 +1171,9 @@ export class RelayProcessor {
 
 			// Step 2: Check expiry (AC9.2)
 			const now = new Date();
-			if (new Date(entry.expires_at) < now) {
+			// A platform message still needs its turn: the sender dropped its copy when
+			// this host accepted the row, so nobody else would run it (#995).
+			if (entry.kind !== "intake" && new Date(entry.expires_at) < now) {
 				// Expiry keeps its no-response semantics; log the last observable stage.
 				if (entry.kind === "inference" || entry.kind === "inference_part") {
 					this.logger.debug("[relay] Inference request expired before dispatch", {
@@ -1703,6 +1723,19 @@ export class RelayProcessor {
 			messageId: payload.message_id,
 			source: entry.source_site_id,
 		});
+		// A copy without its message row yet is dated by its own deadline.
+		const storedAt = findMessageById(this.db, payload.message_id)?.created_at;
+		const sentAtMs = storedAt
+			? Date.parse(storedAt)
+			: Date.parse(entry.expires_at) - INTAKE_RELAY_TIMEOUT_MS;
+		if (sentAtMs < this.now() - INTAKE_MAX_AGE_MS) {
+			this.logger.warn("[relay] Intake too old to answer, message kept in the thread", {
+				threadId: payload.thread_id,
+				messageId: payload.message_id,
+				sentAt: new Date(sentAtMs).toISOString(),
+			});
+			return null;
+		}
 		// Same key the leading spoke fenced on: handle-scoped when the payload names
 		// an owner-specific handle, so two subscribers to one event both pass.
 		const idempotencyKey = payload.handle_id
@@ -1719,8 +1752,14 @@ export class RelayProcessor {
 			expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
 		});
 
+		// A forwarded row runs where it lands. Selecting again could send it back to a
+		// host that has already seen this key and would discard it (#995).
+		const forwardKey = `forward:${idempotencyKey}`;
 		// Platform affinity is handled inside selectIntakeHost (Tier 0)
-		const targetSiteId = this.selectIntakeHost(payload.thread_id, payload.platform ?? undefined);
+		const targetSiteId =
+			entry.idempotency_key === forwardKey
+				? this.siteId
+				: this.selectIntakeHost(payload.thread_id, payload.platform ?? undefined);
 		if (!targetSiteId) {
 			this.logger.warn("relay-processor", { msg: "intake: no eligible host found, dropping" });
 			return null;
@@ -1742,39 +1781,93 @@ export class RelayProcessor {
 		// itself, and runs the loop locally. Affinity (platform-connector host)
 		// is an optimization the selector applies, never a correctness gate
 		// (R-UD12). See docs/design/specs/2026-06-29-unified-delegation.md.
-		if (targetSiteId === this.siteId) {
-			this.runLocalThreadLoop({
-				threadId: payload.thread_id,
-				messageId: payload.message_id,
-				userId: `platform:${payload.platform}`,
-				platform: payload.platform,
-			}).catch((err) => {
-				this.logger.error("Local intake loop failed", {
-					error: err,
-					threadId: payload.thread_id,
-				});
-			});
-		} else {
+		if (targetSiteId !== this.siteId) {
+			// The forward needs its own key: the row being handled still holds the
+			// original one, and the (kind, key) fence would swallow the forward. This
+			// host is its source, also when the target is where the intake came from.
 			const routed = routeRelayRequest(this.db, {
 				targetSiteId,
-				sourceSiteId: entry.source_site_id ?? this.siteId,
+				sourceSiteId: this.siteId,
 				kind: "intake",
 				payload: entry.payload,
-				timeoutMs: 5 * 60 * 1000,
+				timeoutMs: INTAKE_RELAY_TIMEOUT_MS,
 				refId: entry.id,
-				idempotencyKey,
+				idempotencyKey: forwardKey,
 				traceContext: serializeRelayTraceCarrier(injectTraceContext()) ?? undefined,
 				topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
 			});
-			// An unroutable intake forward must NOT ack the claimed
-			// intake row consumed — that silently drops the platform event. Propagate so
-			// the durable lane dead-letters the row with the routing reason.
-			if (routed.path === "error") {
-				throw new RelayResponseRoutingError(routed.targetSiteId, routed.reason);
-			}
+			if (routed.path !== "error") return null;
+			// Affinity is an optimization (R-UD12), so a refused forward runs here.
+			this.logger.warn("[relay] Intake forward refused, running here", {
+				threadId: payload.thread_id,
+				targetSiteId,
+				reason: routed.reason,
+			});
 		}
+		this.startIntakeTurn(payload);
 
 		return null;
+	}
+
+	private startIntakeTurn(payload: {
+		platform: string;
+		thread_id: string;
+		message_id: string;
+	}): void {
+		this.runLocalThreadLoop({
+			threadId: payload.thread_id,
+			messageId: payload.message_id,
+			userId: `platform:${payload.platform}`,
+			platform: payload.platform,
+		}).catch((err) => {
+			this.logger.error("Local intake loop failed", {
+				error: err,
+				threadId: payload.thread_id,
+			});
+		});
+	}
+
+	/**
+	 * Run platform messages here whose relay expired or was never acknowledged
+	 * (#995). The message is already in the thread, and the dispatch fence on its
+	 * id keeps a message this host has already run from running again. Taking the
+	 * row and queueing its message commit together, so a crash between them cannot
+	 * lose the turn: boot recovery runs what is queued.
+	 */
+	private recoverUndeliveredIntake(now: Date): void {
+		if (this.remoteClaimsPaused || !this.modelRouter || !this.appCtx) return;
+		const take = this.db.transaction(() => {
+			const payloads = [];
+			const rows = takeUndeliveredIntake(
+				this.db,
+				"relay failed: run on the sending host",
+				new Date(now.getTime() - INTAKE_MAX_AGE_MS).toISOString(),
+				now.toISOString(),
+			);
+			for (const row of rows) {
+				const parsed = parseJsonSafe(intakePayloadSchema, row.payload, row.kind);
+				if (!parsed.ok) {
+					this.logger.error("Invalid relay payload", {
+						kind: row.kind,
+						error: parsed.error,
+						entryId: row.id,
+					});
+					continue;
+				}
+				const { thread_id: threadId, message_id: messageId } = parsed.value;
+				this.logger.warn("[relay] Intake relay failed, running here", {
+					threadId,
+					targetSiteId: row.target_site_id,
+				});
+				// Queue only what runLocalThreadLoop will claim; it refuses other threads.
+				if (this.threadExecutor && findThreadById(this.db, threadId)?.agent_id === null) {
+					enqueueMessage(this.db, messageId, threadId);
+				}
+				payloads.push(parsed.value);
+			}
+			return payloads;
+		});
+		for (const payload of take.immediate()) this.startIntakeTurn(payload);
 	}
 
 	/**

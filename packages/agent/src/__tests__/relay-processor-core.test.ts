@@ -1475,10 +1475,9 @@ describe("durable active relay lane", () => {
 		).toEqual({ n: 0 });
 	});
 
-	// Objection 3 (#253): the intake-forward site. A hub-side intake row destined for a
-	// peer that no longer advertises capability must dead-letter carrying the routing
-	// reason, NOT ack the claimed intake row consumed after an unroutable forward.
-	it("dead-letters a claimed intake row when the forward route fails (no silent consume)", async () => {
+	// #995: the intake-forward site. When the selected host cannot take the forward,
+	// the message still gets its turn, on the host that holds the intake row.
+	it("runs a claimed intake row here when the forward route fails", async () => {
 		const processor = new RelayProcessor(
 			db,
 			"hub-site",
@@ -1487,9 +1486,13 @@ describe("durable active relay lane", () => {
 			createMockLogger(),
 			createMockEventBus(),
 		);
+		const runs: string[] = [];
+		(processor as any).runLocalThreadLoop = async (req: { messageId: string }) => {
+			runs.push(req.messageId);
+		};
 		// An intake row claimed by the hub, whose payload names a platform bound to a
 		// peer ('worker-site') that does NOT advertise capability → routeRelayRequest
-		// yields path:"error". The row must dead-letter, not be acked consumed.
+		// yields path:"error".
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO hosts (site_id, host_name, version, platforms, online_at, modified_at, work_spool_capable, deleted)
@@ -1511,12 +1514,8 @@ describe("durable active relay lane", () => {
 			],
 		);
 		await (processor as any).processPendingDurableWork();
-		const row = getDurableWork(db, "intake-fail");
-		expect(row?.claim_state).toBe("dead_letter");
-		expect(row?.claim_state).not.toBe("consumed");
-		// The routing failure is captured verbatim so an operator can see WHY it stranded
-		// and redrive after fixing capability — not silently acked away.
-		expect(row?.last_error ?? "").toContain("does not advertise work_spool_capable");
+		expect(runs).toEqual(["m-1"]);
+		expect(getDurableWork(db, "intake-fail")?.claim_state).toBe("consumed");
 	});
 
 	// #843: two owner-specific handles on one channel each receive the same

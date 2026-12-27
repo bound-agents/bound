@@ -789,6 +789,11 @@ export function sweepStaleTransferringDurableWork(
 	});
 }
 
+/** A transfer begun at or before this time has an overdue acknowledgement. */
+function transferStaleBefore(now: string): string {
+	return new Date(Date.parse(now) - DURABLE_WORK_TRANSFER_STALE_MS).toISOString();
+}
+
 const DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Apply the common terminal representation; callers keep their predicates and instrumentation. */
@@ -815,6 +820,10 @@ function deadLetterDurableWorkRows(
  * `consumed` rows are excluded: they already completed, and their 5-minute TTL
  * is irrelevant to the hourly retention {@link pruneConsumedDurableWork} owns.
  * Dead-lettering them would bury real failures under a week of successes (#453).
+ *
+ * An `intake` transfer sent less than {@link DURABLE_WORK_TRANSFER_STALE_MS} ago
+ * keeps its token until a later sweep, so its acknowledgement can still retire it
+ * before {@link takeUndeliveredIntake} runs the message here (#995).
  */
 export function deadLetterExpiredDurableWork(db: Database, now = new Date().toISOString()): number {
 	return instrument("expiry", "any", () =>
@@ -822,10 +831,12 @@ export function deadLetterExpiredDurableWork(db: Database, now = new Date().toIS
 			db,
 			now,
 			null,
-			`claim_state NOT IN ('dead_letter', 'consumed') AND expires_at IS NOT NULL AND expires_at <= ? AND NOT (claim_state = 'processing' AND kind IN (${DEFERRED_ACK_KINDS.map(() => "?").join(", ")}))`,
+			`claim_state NOT IN ('dead_letter', 'consumed') AND expires_at IS NOT NULL AND expires_at <= ? AND NOT (claim_state = 'processing' AND kind IN (${DEFERRED_ACK_KINDS.map(() => "?").join(", ")}))
+			 AND NOT (kind = 'intake' AND claim_state = 'transferring' AND claimed_at IS NOT NULL AND claimed_at > ?)`,
 			true,
 			now,
 			...DEFERRED_ACK_KINDS,
+			transferStaleBefore(now),
 		),
 	);
 }
@@ -1367,5 +1378,56 @@ export function takeUndeliveredDurableWork(
 					EXPIRED_LAST_ERROR,
 				],
 			).changes === 1,
+	);
+}
+
+/**
+ * Take every platform `intake` row this host still holds whose relay is over
+ * (#995): past its deadline, or dead-lettered because it expired or its
+ * transfers were never acknowledged. Each returned row now carries `reason` as
+ * its `last_error`, so neither a second pass nor the reconnect redrive picks it
+ * up again, and the caller must run it here.
+ *
+ * A row still in transfer is taken only once its acknowledgement is overdue.
+ * Messages sent before `sentSince` are left alone, however recently their relay
+ * failed. The message's own time decides; the row's age stands in when the
+ * message is not in this database.
+ */
+export function takeUndeliveredIntake(
+	db: Database,
+	reason: string,
+	sentSince: string,
+	now: string,
+): DurableWorkRow[] {
+	return instrument(
+		"take-undelivered",
+		"intake",
+		() =>
+			db
+				.query(
+					`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
+					 last_error = ?, dead_lettered_at = COALESCE(dead_lettered_at, ?), expires_at = ?
+					 WHERE kind = 'intake'
+					   AND ((claim_state = 'pending' AND expires_at <= ?)
+					     OR (claim_state = 'transferring' AND expires_at <= ?
+					       AND (claimed_at IS NULL OR claimed_at <= ?))
+					     OR (claim_state = 'dead_letter' AND last_error IN (?, ?)))
+					   AND COALESCE(
+					     (SELECT m.created_at FROM messages m
+					      WHERE m.id = json_extract(durable_work.payload, '$.message_id')),
+					     durable_work.created_at) >= ?
+					 RETURNING *`,
+				)
+				.all(
+					reason,
+					now,
+					new Date(Date.parse(now) + DEAD_LETTER_RETENTION_MS).toISOString(),
+					now,
+					now,
+					transferStaleBefore(now),
+					EXPIRED_LAST_ERROR,
+					TRANSFER_EXHAUSTED_LAST_ERROR,
+					sentSince,
+				) as DurableWorkRow[],
 	);
 }
