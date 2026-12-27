@@ -279,9 +279,10 @@ describe("queued work that cannot be claimed (#963)", () => {
 		}
 		for (let i = 0; i < 5; i++) {
 			await host.timers.advance(MAX_DELAY - 1);
+			expect(claims()).toBe(seen);
 			await host.timers.advance(1);
+			expect(claims()).toBe(++seen);
 		}
-		expect(claims()).toBe(seen + 5);
 		// 13 failed attempts, logged at 1, 2, 4 and 8.
 		expect(host.errors.filter((m) => m.includes("disk full"))).toHaveLength(4);
 

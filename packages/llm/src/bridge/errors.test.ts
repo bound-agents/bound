@@ -574,6 +574,41 @@ describe("mapError usage-limit reset times (#265)", () => {
 		expect(mapped.resetsAt).toBe(NOW + 9_000_000);
 	});
 
+	describe("only a usage limit mentions its reset in the message (#976)", () => {
+		const headers = {
+			"anthropic-ratelimit-requests-reset": "2026-11-25T12:05:00Z",
+			"x-ratelimit-reset-tokens": "6m0s",
+		};
+		const map = (message: string, statusCode?: number, responseHeaders = {}) =>
+			withNow(() => mapError(apiCallError({ message, statusCode, responseHeaders }), "p"));
+
+		it.each([
+			["Unauthorized", 401],
+			["Internal Server Error", 500],
+			["socket hang up", undefined],
+		])("leaves it out of %p (%p)", (message, statusCode) => {
+			const mapped = map(message, statusCode, headers);
+			expect(mapped.message).toBe(`p request failed: ${message}`);
+			// The time the headers gave stays available to callers.
+			expect(mapped.resetsAt).toBe(NOW + 6 * 60_000);
+		});
+
+		it.each([402, 429, 529])("keeps it on a %p", (statusCode) => {
+			expect(map("Too Many Requests", statusCode, headers).message).toBe(
+				"p request failed: Too Many Requests (usage limit resets at 2026-11-25T12:06:00.000Z)",
+			);
+		});
+
+		it.each(["Usage limit reached", "Rate limit reached", "Monthly quota exceeded"])(
+			"keeps it on %p sent without a status",
+			(message) => {
+				expect(map(`${message}, resets in 5m`).message).toContain(
+					"(usage limit resets at 2026-11-25T12:05:00.000Z)",
+				);
+			},
+		);
+	});
+
 	it("leaves resetsAt undefined when the provider sends nothing", () => {
 		const mapped = mapError(
 			apiCallError({ message: "Internal Server Error", statusCode: 500 }),

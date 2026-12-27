@@ -132,7 +132,7 @@ function* main(input) {
 
   // GATHER: structure the free-text reports into per-partition work orders.
   const orders = yield infer(input.planner_model, {
-    prompt: `Turn each survey into a concrete work order for: ${input.goal}. No real candidates => skip=true.`,
+    prompt: `Turn each survey into a concrete work order for: ${input.goal}. Return one entry per pkg, copying pkg exactly. No real candidates => skip=true.`,
     input: surveyed,
     schema: { type: "array", items: {
       type: "object",
@@ -140,9 +140,17 @@ function* main(input) {
       required: ["pkg", "skip", "order"],
     } },
   });
+  // A model can drop, repeat or invent entries: trust a pkg's entry only if it is the only one.
+  const only = (entries, pkg) => {
+    const matches = entries.filter((e) => e.pkg === pkg);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const planned = surveyed.flatMap(({ pkg }) => only(orders, pkg) ?? []);
+  const unplanned = surveyed.map(({ pkg }) => pkg).filter((pkg) => !only(orders, pkg));
+  const ignoredOrders = orders.filter((o) => !planned.includes(o)).map((o) => o.pkg);
 
   // RE-SCATTER: a write-agent implements each order.
-  let active = orders.filter((o) => !o.skip);
+  let active = planned.filter((o) => !o.skip);
   const built = yield all(
     active.map((o) => aux("implementer", `In ${o.pkg}, do exactly this, then report per-file outcomes: ${o.order}`)),
     { concurrency: 4, errors: "settled" },
@@ -158,23 +166,26 @@ function* main(input) {
       active.map((o) => aux("reviewer", `Run git diff -- ${o.pkg} and judge whether the changes satisfy: ${o.order}. Implementer error: ${o.error}. Name specific gaps.`)),
       { concurrency: 4, errors: "settled" },
     );
-    const verdicts = yield infer(input.planner_model, {
-      prompt: "For each review, decide pass/fail and extract the objections.",
-      input: active.map((o, i) => ({ pkg: o.pkg, review: reviews[i].value ?? reviews[i].reason })),
+    // Only completed reviews get a verdict, matched by pkg and never by position.
+    const completed = active.flatMap(({ pkg }, i) =>
+      reviews[i].status === "fulfilled" ? [{ pkg, review: reviews[i].value }] : []);
+    const verdicts = completed.length === 0 ? [] : yield infer(input.planner_model, {
+      prompt: "For each review, decide pass/fail and extract the objections. Return one entry per pkg, copying pkg exactly.",
+      input: completed,
       schema: { type: "array", items: {
         type: "object",
-        properties: { pass: { type: "boolean" }, objections: { type: "string" } },
-        required: ["pass", "objections"],
+        properties: { pkg: { type: "string" }, pass: { type: "boolean" }, objections: { type: "string" } },
+        required: ["pkg", "pass", "objections"],
       } },
     });
     const failed = [];
     active.forEach((o, i) => {
-      // A review that failed never passes, and gives the implementer nothing to rework.
-      const reviewed = reviews[i].status === "fulfilled";
-      const pass = reviewed && verdicts[i].pass;
-      const objections = reviewed ? verdicts[i].objections : `review failed: ${reviews[i].reason}`;
-      if (reviewed && !pass && round === 0) failed.push({ ...o, objections });
-      else outcomes.push({ pkg: o.pkg, pass, objections });
+      const verdict = only(verdicts, o.pkg);
+      // No review or no clear verdict: never a pass, and nothing to rework from.
+      if (reviews[i].status === "rejected") outcomes.push({ pkg: o.pkg, pass: false, objections: `review failed: ${reviews[i].reason}` });
+      else if (!verdict) outcomes.push({ pkg: o.pkg, pass: false, objections: "missing or repeated verdict" });
+      else if (!verdict.pass && round === 0) failed.push({ ...o, objections: verdict.objections });
+      else outcomes.push(verdict);
     });
     if (failed.length === 0) break;
     const reworked = yield all(
@@ -183,7 +194,9 @@ function* main(input) {
     );
     active = failed.map((o, i) => withError(o, reworked[i]));
   }
-  return { partitions: pkgs.length, unsurveyed, skipped: orders.filter((o) => o.skip).map((o) => o.pkg), outcomes };
+  // Every partition is in exactly one of unsurveyed, unplanned, skipped and outcomes.
+  const skipped = planned.filter((o) => o.skip).map((o) => o.pkg);
+  return { partitions: pkgs.length, unsurveyed, unplanned, ignoredOrders, skipped, outcomes };
 }
 ```
 

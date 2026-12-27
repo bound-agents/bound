@@ -42,7 +42,7 @@ export function mapError(err: unknown, provider: string): LLMError {
 	const explicitRetryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
 	// Usage-limit reset time (#265): providers report when a cap lifts through
 	// reset headers or the error body. It backs the route off until the cap
-	// lifts when no Retry-After was sent, and is surfaced in the message.
+	// lifts when no Retry-After was sent, and a usage limit's message names it.
 	const now = Date.now();
 	// The textual fallbacks cover providers that only phrase the reset in the
 	// error message (OpenCode Go: "... (5-hour, resets in 4h 21m)"): the last
@@ -89,8 +89,10 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// Account-scoped model rejection (#681): name the cause and where to look.
 	const guidance = modelRouteUnavailableGuidance(detailedMessage);
 	const guidedMessage = guidance ? `${detailedMessage} (${guidance})` : detailedMessage;
+	// Providers send rate-limit headers on other failures too, where the reset
+	// says nothing about when the route works again (#976).
 	const message =
-		resetsAt !== undefined
+		resetsAt !== undefined && isUsageLimit(statusCode, guidedMessage)
 			? `${guidedMessage} (usage limit resets at ${new Date(resetsAt).toISOString()})`
 			: guidedMessage;
 	return new LLMError(
@@ -101,6 +103,18 @@ export function mapError(err: unknown, provider: string): LLMError {
 		retryAfterMs,
 		resetsAt,
 	);
+}
+
+const USAGE_LIMIT_TEXT =
+	/\b(?:quota|(?:usage|rate)[ _-]?limit|limit (?:reached|will reset)|too many requests|payment|billing|credits?)/i;
+
+/**
+ * Whether an error is a usage or rate limit: the statuses `@bound/loop` classes
+ * as `rate_limit`, or limit wording when there is no status.
+ */
+function isUsageLimit(statusCode: number | undefined, message: string): boolean {
+	if (statusCode === undefined) return USAGE_LIMIT_TEXT.test(message);
+	return statusCode === 402 || statusCode === 429 || statusCode === 529;
 }
 
 /**
