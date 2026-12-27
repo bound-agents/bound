@@ -191,12 +191,18 @@ export function emitDurableWorkWritten(
 	}
 }
 
-/** BEGIN IMMEDIATE makes local-exclusive selection and ownership one SQLite operation. */
+/**
+ * BEGIN IMMEDIATE makes local-exclusive selection and ownership one SQLite operation.
+ * Pending rows named in `skipIds` stay pending, and the next oldest is claimed.
+ */
 export function claimLocalDurableWork(
 	db: Database,
 	targetSiteId: string,
 	kind?: string,
+	skipIds: readonly string[] = [],
 ): DurableWorkRow | null {
+	const skip = skipIds.length > 0 ? "AND id NOT IN (SELECT value FROM json_each(?))" : "";
+	const skipParams = skipIds.length > 0 ? [JSON.stringify(skipIds)] : [];
 	return instrument("claim", kind ?? "any", () => {
 		db.exec("BEGIN IMMEDIATE");
 		try {
@@ -204,14 +210,14 @@ export function claimLocalDurableWork(
 				kind
 					? db
 							.query(
-								`SELECT * FROM durable_work WHERE target_site_id = ? AND kind = ? AND claim_state = 'pending' ORDER BY created_at LIMIT 1`,
+								`SELECT * FROM durable_work WHERE target_site_id = ? AND kind = ? AND claim_state = 'pending' ${skip} ORDER BY created_at LIMIT 1`,
 							)
-							.get(targetSiteId, kind)
+							.get(targetSiteId, kind, ...skipParams)
 					: db
 							.query(
-								`SELECT * FROM durable_work WHERE target_site_id = ? AND claim_state = 'pending' ORDER BY created_at LIMIT 1`,
+								`SELECT * FROM durable_work WHERE target_site_id = ? AND claim_state = 'pending' ${skip} ORDER BY created_at LIMIT 1`,
 							)
-							.get(targetSiteId)
+							.get(targetSiteId, ...skipParams)
 			) as DurableWorkRow | null;
 			if (!row) {
 				db.exec("COMMIT");

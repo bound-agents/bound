@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	emitDurableWorkWritten,
 	findHostNameAndVersionById,
 	findThreadOwnerId,
 	hasLiveThreadRun,
@@ -8,6 +9,7 @@ import {
 	insertMessageRow,
 	listFreshRemotePlatforms,
 	softDelete,
+	withTx,
 } from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import {
@@ -310,7 +312,7 @@ export interface PlatformMcpRegistryDeps {
 		timeoutMs: number;
 		idempotencyKey: string;
 		traceContext?: string;
-	}) => { path: "durable" | "local" | "error"; inserted?: boolean; reason?: string };
+	}) => { path: "durable" | "local" | "error"; id?: string; inserted?: boolean; reason?: string };
 	/** Test-only override for the initial poll delay. Production uses two seconds. */
 	pollIntervalSeconds?: number;
 }
@@ -1389,86 +1391,25 @@ export class PlatformMcpRegistry {
 			// (enqueueMessage → claimPending), so the developer message is the
 			// delivery vehicle and the intake outbox references it by id. This
 			// path never goes through buildEventWakeupContent, so no
-			// connector_intake row is written here. The outbox insert runs
-			// FIRST and gates the message insert: writeOutbox is INSERT OR
-			// IGNORE on the per-event idempotency key, so a crash-replayed
-			// event is dropped here before it can duplicate the message.
+			// connector_intake row is written here. The relay row and the message
+			// commit together, so a crash leaves both or neither (#1005). The relay
+			// insert gates the message insert: it is INSERT OR IGNORE on the
+			// per-event idempotency key, so a replayed event adds no second message.
 			for (const event of newEvents) {
-				const messageId = randomUUID();
-				const { idempotencyKey, handleId } = spokeIntakeKey(subscription, event.eventId);
-				// #506: inline-base64 images go to `files` (synced, so the hub can
-				// hydrate the file_ref) before the developer message is written.
-				const eventData = persistEventImageAttachments(
+				const relayedId = withTx(
 					this.deps.db,
-					this.deps.siteId,
-					event.data,
-					idempotencyKey,
-					findThreadOwnerId(this.deps.db, subscription.threadId),
-				);
-				const payload = JSON.stringify({
-					platform: subscription.serverName,
-					platform_event_id: event.eventId,
-					// Present only with the handle-scoped key, so the hub derives the
-					// same key the spoke fenced on (see spokeIntakeKey).
-					...(handleId ? { handle_id: handleId } : {}),
-					thread_id: subscription.threadId,
-					message_id: messageId,
-					content: JSON.stringify([eventData]),
-					attachments: [],
-				});
-				// Agent wiring supplies the capability-gated durable router. Standalone
-				// registries/tests that predate 4D-C route straight to durable_work.
-				let inserted: boolean;
-				if (this.deps.routeRelayRequest) {
-					const routed = this.deps.routeRelayRequest({
-						targetSiteId: this.deps.hubSiteId,
-						sourceSiteId: this.deps.siteId,
-						kind: "intake",
-						payload,
-						timeoutMs: 5 * 60_000,
-						idempotencyKey,
-						traceContext: serializedTraceContext ?? undefined,
-					});
-					if (routed.path === "error") {
-						this.deps.logger.warn(
-							`[platforms-mcp] intake relay to hub refused, delivering here: ${routed.reason ?? "unroutable"}`,
-						);
-						localEvents.push({ ...event, data: eventData });
-						continue;
-					}
-					inserted = routed.inserted ?? false;
-				} else {
-					inserted = insertDurableWork(this.deps.db, {
-						id: randomUUID(),
-						target_site_id: this.deps.hubSiteId,
-						kind: "intake",
-						payload,
-						idempotency_key: idempotencyKey,
-						expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
-						ref_id: null,
-						source_site: this.deps.siteId,
-						received_at: now,
-					});
-				}
-				if (!inserted) continue;
-				insertMessageRow(
-					this.deps.db,
+					() =>
+						this.storeRelayedEvent(subscription, event, now, serializedTraceContext, localEvents),
 					{
-						id: messageId,
-						thread_id: subscription.threadId,
-						role: "developer",
-						content: JSON.stringify([eventData]),
-						model_id: null,
-						tool_name: null,
-						created_at: now,
-						modified_at: now,
-						host_origin: this.deps.siteId,
-						deleted: 0,
-						exit_code: null,
-						metadata: null,
+						immediate: true,
+						// Both rows are committed by now, so the relay must still be announced.
+						onListenerError: (error) =>
+							this.deps.logger.warn(`[platforms-mcp] changelog listener failed: ${error}`),
 					},
-					this.deps.siteId,
 				);
+				if (relayedId !== null) {
+					emitDurableWorkWritten([{ id: relayedId, target_site_id: this.deps.hubSiteId }]);
+				}
 			}
 			// A hub without the #995 forward acknowledges the relay and then drops the
 			// message when this host serves the platform. Wake the task as before: a
@@ -1551,6 +1492,100 @@ export class PlatformMcpRegistry {
 		mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "success" });
 		mcpDeliveryDuration.record(performance.now() - startedAt, { platform, operation: "delivery" });
 		// The scheduler.onEvent(triggerKey, payload) matches against task.trigger_spec exactly
+	}
+
+	/**
+	 * Write one event's relay row to the hub and its message, inside the caller's
+	 * transaction. Returns the id of a new relay row, or null for a replayed event and
+	 * for one the hub refused, which goes to `localEvents`.
+	 */
+	private storeRelayedEvent(
+		subscription: ActiveSubscription,
+		event: McpEvent,
+		now: string,
+		traceContext: string | null,
+		localEvents: McpEvent[],
+	): string | null {
+		const hubSiteId = this.deps.hubSiteId;
+		if (!hubSiteId) return null;
+		const messageId = randomUUID();
+		const { idempotencyKey, handleId } = spokeIntakeKey(subscription, event.eventId);
+		// #506: inline-base64 images go to `files` (synced, so the hub can
+		// hydrate the file_ref) before the developer message is written.
+		const eventData = persistEventImageAttachments(
+			this.deps.db,
+			this.deps.siteId,
+			event.data,
+			idempotencyKey,
+			findThreadOwnerId(this.deps.db, subscription.threadId),
+		);
+		const payload = JSON.stringify({
+			platform: subscription.serverName,
+			platform_event_id: event.eventId,
+			// Present only with the handle-scoped key, so the hub derives the
+			// same key the spoke fenced on (see spokeIntakeKey).
+			...(handleId ? { handle_id: handleId } : {}),
+			thread_id: subscription.threadId,
+			message_id: messageId,
+			content: JSON.stringify([eventData]),
+			attachments: [],
+		});
+		// Agent wiring supplies the capability-gated durable router. Standalone
+		// registries/tests that predate 4D-C route straight to durable_work.
+		let relayId: string = randomUUID();
+		let inserted: boolean;
+		if (this.deps.routeRelayRequest) {
+			const routed = this.deps.routeRelayRequest({
+				targetSiteId: hubSiteId,
+				sourceSiteId: this.deps.siteId,
+				kind: "intake",
+				payload,
+				timeoutMs: 5 * 60_000,
+				idempotencyKey,
+				traceContext: traceContext ?? undefined,
+			});
+			if (routed.path === "error") {
+				this.deps.logger.warn(
+					`[platforms-mcp] intake relay to hub refused, delivering here: ${routed.reason ?? "unroutable"}`,
+				);
+				localEvents.push({ ...event, data: eventData });
+				return null;
+			}
+			relayId = routed.id ?? relayId;
+			inserted = routed.inserted ?? false;
+		} else {
+			inserted = insertDurableWork(this.deps.db, {
+				id: relayId,
+				target_site_id: hubSiteId,
+				kind: "intake",
+				payload,
+				idempotency_key: idempotencyKey,
+				expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+				ref_id: null,
+				source_site: this.deps.siteId,
+				received_at: now,
+			});
+		}
+		if (!inserted) return null;
+		insertMessageRow(
+			this.deps.db,
+			{
+				id: messageId,
+				thread_id: subscription.threadId,
+				role: "developer",
+				content: JSON.stringify([eventData]),
+				model_id: null,
+				tool_name: null,
+				created_at: now,
+				modified_at: now,
+				host_origin: this.deps.siteId,
+				deleted: 0,
+				exit_code: null,
+				metadata: null,
+			},
+			this.deps.siteId,
+		);
+		return relayId;
 	}
 
 	/**

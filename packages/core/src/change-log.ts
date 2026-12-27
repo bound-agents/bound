@@ -443,12 +443,13 @@ export function updateRowIf<T extends SyncedTableName>(
  * savepoints, and changelog notifications are delayed until the outer commit.
  *
  * A listener that throws makes this throw although the data is committed, unless
- * `onListenerError` is given.
+ * `onListenerError` is given. `immediate` takes the write lock first, for a `fn` that
+ * reads before it writes: a stale read view cannot be upgraded to a write.
  */
 export function withTx<T>(
 	db: Database,
 	fn: () => T,
-	options?: { onListenerError?: (error: unknown) => void },
+	options?: { onListenerError?: (error: unknown) => void; immediate?: boolean },
 ): T {
 	const scopes = pendingChangeLogEvents.get(db) ?? [];
 	const scope: ChangeLogDispatchScope = { events: [], draining: false };
@@ -456,7 +457,11 @@ export function withTx<T>(
 	pendingChangeLogEvents.set(db, scopes);
 
 	try {
-		const result = withEventLoopLabel("sqlite.write", db.transaction(fn));
+		const transaction = db.transaction(fn);
+		const result = withEventLoopLabel(
+			"sqlite.write",
+			options?.immediate ? () => transaction.immediate() : () => transaction(),
+		);
 		if (scopes.length > 1) {
 			scopes.pop();
 			scopes.at(-1)?.events.push(...scope.events);

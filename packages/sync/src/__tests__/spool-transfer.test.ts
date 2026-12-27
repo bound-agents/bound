@@ -1179,6 +1179,42 @@ describe("spool transfer (4D-B)", () => {
 		}
 	});
 
+	for (const retry of ["writable", "backoff"] as const) {
+		it(`restarts that wait on the first ${retry} resend when the reconnect send is refused (#1005)`, () => {
+			const sender = createNode("sender", false, {
+				spoolBackoffInitialMs: 60_000,
+				spoolBackoffMaxMs: 60_000,
+			});
+			try {
+				setPeerCapability(sender.db, "receiver", true);
+				const begun = new Date(Date.now() - 60_000).toISOString();
+				const rewind = () =>
+					sender.db.run(
+						"UPDATE durable_work SET kind = 'intake', claim_state = 'transferring', claim_token = 'token', claimed_at = ?",
+						[begun],
+					);
+				seedPendingRow(sender, { id: "message", target_site_id: "receiver" }, false);
+				rewind();
+				let accepting = false;
+				sender.transport.addPeer("receiver", () => accepting, KEY);
+				sender.transport.drainDurableWorkSpool("receiver", "reconnect");
+				expect(rowState(sender.db, "message")?.claimed_at).toBe(begun);
+
+				accepting = true;
+				sender.transport.drainDurableWorkSpool("receiver", retry);
+				expect((rowState(sender.db, "message")?.claimed_at ?? "") > begun).toBe(true);
+				expect(rowState(sender.db, "message")?.claim_token).toBe("token");
+
+				// Only the first resend counts, or a peer that never answers holds the message.
+				rewind();
+				sender.transport.drainDurableWorkSpool("receiver", "backoff");
+				expect(rowState(sender.db, "message")?.claimed_at).toBe(begun);
+			} finally {
+				sender.stop();
+			}
+		});
+	}
+
 	describe("(k) reclassify is gated to genuine reconnects, not the periodic sweep (#253)", () => {
 		let sender: Node;
 

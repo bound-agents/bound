@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
+	claimLocalDurableWork,
 	deadLetterExpiredDurableWork,
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	insertDurableWork,
@@ -253,5 +254,16 @@ describe("takeUndeliveredIntake", () => {
 		for (const id of ["unnamed", "no-message", "failed"]) {
 			expect(getDurableWork(db, id)?.claim_state).toBe("dead_letter");
 		}
+	});
+
+	it("claims the oldest row that is not named to be skipped (#1005)", () => {
+		seed("first", { createdAt: ago(3) });
+		seed("second", { createdAt: ago(2) });
+		seed("third", { createdAt: ago(1) });
+		expect(claimLocalDurableWork(db, PEER, "intake", ["first"])?.id).toBe("second");
+		expect(claimLocalDurableWork(db, PEER, undefined, ["first"])?.id).toBe("third");
+		expect(claimLocalDurableWork(db, PEER, "intake", ["first"])).toBeNull();
+		expect(getDurableWork(db, "first")).toMatchObject({ claim_state: "pending", attempt_count: 0 });
+		expect(claimLocalDurableWork(db, PEER, "intake")?.id).toBe("first");
 	});
 });

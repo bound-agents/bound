@@ -10,6 +10,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	deadLetterExpiredDurableWork,
+	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	insertDurableWork,
 	insertRow,
 	reclassifyTransferExhaustedDeadLetters,
@@ -754,6 +755,7 @@ describe("a relayed platform message keeps its turn in edge cases (#1001)", () =
 				for (const transport of transports) transport.stop();
 			});
 			return {
+				stop: () => processing.stop(),
 				/** Run a write on the leader with its own event buses, then collect what it sent. */
 				async onLeader(write: () => void) {
 					setDurableWorkEventBus(leader.bus);
@@ -881,6 +883,227 @@ describe("a relayed platform message keeps its turn in edge cases (#1001)", () =
 			await turnOfEventLoop();
 			expect(wakes).toHaveLength(1);
 			expect(hub.turns).toEqual(["intake"]);
+		});
+
+		describe("delays, failed writes and races (#1005)", () => {
+			const ids = (hub: Host) =>
+				hub.db
+					.query(
+						"SELECT idempotency_key AS key, claim_state, attempt_count FROM durable_work WHERE kind = 'intake' ORDER BY idempotency_key",
+					)
+					.all() as Array<{ key: string; claim_state: string; attempt_count: number }>;
+			const refuseUpdate = (hub: Host, condition: string) =>
+				hub.db.run(`CREATE TRIGGER refuse_update BEFORE UPDATE ON durable_work
+					WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+			const messageIdOf = (host: Host, event: string) =>
+				(
+					host.db.query("SELECT id FROM messages WHERE content LIKE ?").get(`%${event}%`) as {
+						id: string;
+					}
+				).id;
+			/** The events whose turns started, in order. */
+			const watchTurns = (leader: Host, hub: Host, onTurn?: () => void) => {
+				const started: string[] = [];
+				const processor = hub.processor as unknown as {
+					startIntakeTurn(payload: { message_id: string }): void;
+				};
+				const start = processor.startIntakeTurn.bind(hub.processor);
+				processor.startIntakeTurn = (payload) => {
+					const row = leader.db
+						.query("SELECT content FROM messages WHERE id = ?")
+						.get(payload.message_id) as { content: string };
+					started.push(/e\d/.exec(row.content)?.[0] ?? "?");
+					start(payload);
+					onTurn?.();
+				};
+				return started;
+			};
+			const state = (claim_state: string, attempt_count: number) => ({
+				claim_state,
+				attempt_count,
+			});
+
+			it("claims other messages in order while one failed row waits", async () => {
+				const { leader, hub } = cluster({});
+				leader.deliver(["e1", "e2", "e3"]);
+				carry(leader, hub);
+				for (const n of [1, 2, 3]) {
+					hub.db.run(
+						"UPDATE durable_work SET created_at = ? WHERE kind = 'intake' AND idempotency_key LIKE ?",
+						[new Date(Date.now() - MINUTE + n).toISOString(), `%e${n}`],
+					);
+				}
+				const started = watchTurns(leader, hub);
+				refuse(
+					hub,
+					`NEW.kind = 'dispatch_message' AND NEW.payload LIKE '%${messageIdOf(hub, "e1")}%'`,
+				);
+				await hub.settle();
+				await hub.settle();
+				expect(started).toEqual(["e2", "e3"]);
+				expect(ids(hub)[0]).toMatchObject(state("pending", 1));
+				hub.advance(RETRY_MS - 5_000);
+				await hub.settle();
+				expect(ids(hub)[0]).toMatchObject(state("pending", 1));
+				for (let attempt = 0; attempt < 4; attempt++) {
+					hub.advance(RETRY_MS);
+					await hub.settle();
+				}
+				expect(ids(hub)[0]).toMatchObject(state("dead_letter", 3));
+				expect(started).toEqual(["e2", "e3"]);
+			});
+
+			it("wakes a parked row at once while another row waits out its delay", async () => {
+				const { leader, hub } = cluster({});
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				refuse(hub, "NEW.kind = 'dispatch_message'");
+				for (const frame of await link.onLeader(() => leader.deliver(["e1"]))) frame.land();
+				await turnOfEventLoop();
+				expect(ids(hub)).toMatchObject([state("pending", 1)]);
+				hub.db.run("DROP TRIGGER refuse");
+				const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e2"]));
+				spool?.land();
+				await turnOfEventLoop();
+				for (const frame of rest) frame.land();
+				await turnOfEventLoop();
+				expect(started).toEqual(["e2"]);
+				hub.advance(RETRY_MS);
+				await hub.settle();
+				expect(started).toEqual(["e2", "e1"]);
+			});
+
+			it("parks the row on a later pass when the park write fails", async () => {
+				const { leader, hub } = cluster({});
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				refuseUpdate(hub, `NEW.last_error = '${INTAKE_AWAITING_SYNC_LAST_ERROR}'`);
+				const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e1"]));
+				spool?.land();
+				await turnOfEventLoop();
+				hub.db.run("DROP TRIGGER refuse_update");
+				await hub.settle();
+				expect(ids(hub)).toMatchObject([state("dead_letter", 0)]);
+				for (const frame of rest) frame.land();
+				await turnOfEventLoop();
+				expect(started).toEqual(["e1"]);
+			});
+
+			it("runs the message when it lands between a failed park write and its retry", async () => {
+				const { leader, hub } = cluster({});
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				refuseUpdate(hub, `NEW.last_error = '${INTAKE_AWAITING_SYNC_LAST_ERROR}'`);
+				for (const frame of await link.onLeader(() => leader.deliver(["e1"]))) {
+					frame.land();
+					await turnOfEventLoop();
+				}
+				hub.db.run("DROP TRIGGER refuse_update");
+				await hub.settle();
+				await turnOfEventLoop();
+				expect(started).toEqual(["e1"]);
+			});
+
+			it("retries the release of a failed row when that write fails too", async () => {
+				const { leader, hub } = cluster({});
+				leader.deliver(["e1"]);
+				carry(leader, hub);
+				refuse(hub, "NEW.kind = 'dispatch_message'");
+				refuseUpdate(hub, "OLD.claim_state = 'processing' AND NEW.claim_state = 'pending'");
+				await hub.settle().catch(() => {});
+				expect(ids(hub)).toMatchObject([state("processing", 1)]);
+				hub.db.run("DROP TRIGGER refuse");
+				hub.db.run("DROP TRIGGER refuse_update");
+				await hub.settle();
+				expect(ids(hub)).toMatchObject([state("pending", 1)]);
+				hub.advance(RETRY_MS);
+				await hub.settle();
+				expect(hub.turns).toEqual(["intake"]);
+			});
+
+			it("keeps the prompt wake of a newer row that waits for the same thread", async () => {
+				const { leader, hub } = cluster({});
+				hub.db.run("DELETE FROM threads");
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				for (const event of ["e1", "e2"]) {
+					for (const frame of await link.onLeader(() => leader.deliver([event]))) frame.land();
+					await turnOfEventLoop();
+					if (event === "e1") hub.advance(10 * MINUTE);
+				}
+				hub.db.run("UPDATE messages SET created_at = ? WHERE id = ?", [
+					new Date(Date.now() + 10 * MINUTE).toISOString(),
+					messageIdOf(hub, "e2"),
+				]);
+				hub.advance(6 * MINUTE);
+				(hub.processor as unknown as { forgetOldParkedIntake(): void }).forgetOldParkedIntake();
+				for (const frame of await link.onLeader(touchThread(leader))) frame.land();
+				await turnOfEventLoop();
+				expect(started).toEqual(["e2"]);
+			});
+
+			it("wakes every row that waits for one thread", async () => {
+				const { leader, hub } = cluster({});
+				hub.db.run("DELETE FROM threads");
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				for (const event of ["e1", "e2", "e3"]) {
+					for (const frame of await link.onLeader(() => leader.deliver([event]))) frame.land();
+					await turnOfEventLoop();
+				}
+				expect(started).toEqual([]);
+				for (const frame of await link.onLeader(touchThread(leader))) frame.land();
+				await turnOfEventLoop();
+				expect([...started].sort()).toEqual(["e1", "e2", "e3"]);
+			});
+
+			for (const first of ["the 60 s pass", "the wake"] as const) {
+				it(`starts one turn when a wake races the 60 s pass, ${first} first`, async () => {
+					const { leader, hub } = cluster({});
+					const link = connect(leader, hub);
+					const started = watchTurns(leader, hub);
+					const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e1"]));
+					spool?.land();
+					await turnOfEventLoop();
+					for (const frame of rest) frame.land();
+					if (first === "the wake") await Promise.resolve();
+					await hub.recover();
+					await turnOfEventLoop();
+					await hub.settle();
+					expect(started).toEqual(["e1"]);
+				});
+			}
+
+			it("leaves a parked row parked when it stops before the wake", async () => {
+				const { leader, hub } = cluster({});
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub);
+				const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e1"]));
+				spool?.land();
+				await turnOfEventLoop();
+				for (const frame of rest) frame.land();
+				link.stop();
+				await turnOfEventLoop();
+				expect(started).toEqual([]);
+				expect(ids(hub)).toMatchObject([state("dead_letter", 0)]);
+				await hub.recover();
+				expect(started).toEqual(["e1"]);
+			});
+
+			it("claims no further woken row once it stops", async () => {
+				const { leader, hub } = cluster({});
+				hub.db.run("DELETE FROM threads");
+				const link = connect(leader, hub);
+				const started = watchTurns(leader, hub, () => link.stop());
+				for (const event of ["e1", "e2"]) {
+					for (const frame of await link.onLeader(() => leader.deliver([event]))) frame.land();
+					await turnOfEventLoop();
+				}
+				for (const frame of await link.onLeader(touchThread(leader))) frame.land();
+				await turnOfEventLoop();
+				expect(started).toHaveLength(1);
+				expect(ids(hub).filter((row) => row.claim_state === "pending")).toHaveLength(1);
+			});
 		});
 	});
 });

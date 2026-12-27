@@ -797,6 +797,8 @@ export class WsTransport {
 	private emittedAdvisoryChanges = new Set<string>();
 	/** Per-peer backoff retry after a refused (backpressured) spool send (#456). */
 	private spoolBackoff = new Map<string, SpoolBackoffState>();
+	/** Per peer, the `intake` rows in transfer not sent again since it reconnected (#1005). */
+	private intakeResendsOwed = new Map<string, Set<string>>();
 	/** Peers whose spool sends are currently refused, for transition logging (#596). */
 	private spoolRefusals = new Map<string, SpoolRefusalState>();
 	/** Per-peer outbound send counters by frame class (#596). */
@@ -1263,6 +1265,7 @@ export class WsTransport {
 		this.changelogResendNeeded.delete(peerSiteId);
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
+		this.intakeResendsOwed.delete(peerSiteId);
 		this.clearChangelogContinuation(peerSiteId);
 		this.changelogRetries.delete(peerSiteId);
 		this.snapshotRowsRejected = false;
@@ -2864,13 +2867,15 @@ export class WsTransport {
 			}
 		}
 
-		if (reason === "reconnect") {
-			restartIntakeTransferWait(
-				this.config.db,
-				transferring
-					.filter((row) => row.kind === "intake" && settled.has(row.id))
-					.map((row) => row.id),
-			);
+		// The first resend after a reconnect restarts the wait, whichever pass gets it out.
+		// Later resends do not, or a peer that never answers would hold the message back.
+		const intakeIds = transferring.filter((row) => row.kind === "intake").map((row) => row.id);
+		if (reason === "reconnect") this.intakeResendsOwed.set(peerSiteId, new Set(intakeIds));
+		const owed = this.intakeResendsOwed.get(peerSiteId);
+		if (owed) {
+			const resent = intakeIds.filter((id) => settled.has(id) && owed.delete(id));
+			restartIntakeTransferWait(this.config.db, resent);
+			if (owed.size === 0) this.intakeResendsOwed.delete(peerSiteId);
 		}
 		if (refused) {
 			// FLIP-ONLY-WHEN-SENDABLE (#253 Defect B): roll every row this drain just

@@ -12,8 +12,8 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { applySchema, insertRow } from "@bound/core";
-import type { TypedEventEmitter } from "@bound/shared";
+import { applySchema, insertDurableWork, insertRow, setDurableWorkEventBus } from "@bound/core";
+import { TypedEventEmitter } from "@bound/shared";
 import { createConnectorHandle } from "../connector-handle.js";
 import { PlatformMcpRegistry } from "../mcp-registry.js";
 
@@ -282,7 +282,11 @@ describe("connector intake producer flip (deliverBatch, spoke leader)", () => {
 			eventBus: new SimpleEventBus() as unknown as TypedEventEmitter,
 			logger: mockLogger,
 			pollIntervalSeconds: 0.001,
-			routeRelayRequest: (params) => ({ inserted: insert(params.idempotencyKey, params.payload) }),
+			routeRelayRequest: (params) => ({
+				path: "durable",
+				id: params.idempotencyKey,
+				inserted: insert(params.idempotencyKey, params.payload),
+			}),
 		});
 		const threadId = "spoke-thread";
 		const now = new Date().toISOString();
@@ -402,6 +406,97 @@ describe("connector intake producer flip (deliverBatch, spoke leader)", () => {
 		);
 		expect(db.query("SELECT content, created_by FROM files").all()).toEqual([
 			{ content: data, created_by: "u" },
+		]);
+	});
+
+	for (const refused of ["messages", "durable_work"] as const) {
+		it(`stores the relay row and its message together or not at all, ${refused} refused (#1005)`, () => {
+			const { threadId, taskId, handleId, deliver } = setup((key, payload) =>
+				insertDurableWork(db, {
+					id: key,
+					target_site_id: "hub",
+					kind: "intake",
+					payload,
+					idempotency_key: key,
+				}),
+			);
+			const sub: ActiveSubscription = {
+				handleId,
+				serverName: "discord",
+				eventName: "x",
+				params: {},
+				taskId,
+				threadId,
+				buffer: [],
+				flushTimer: null,
+				deduplicationSet: new Set(),
+			};
+			const counts = () =>
+				db
+					.query(
+						"SELECT (SELECT COUNT(*) FROM durable_work) AS relays, (SELECT COUNT(*) FROM messages) AS messages",
+					)
+					.get();
+			// Stopping between the two writes leaves the same state as a refused second write.
+			db.run(
+				`CREATE TRIGGER refuse BEFORE INSERT ON ${refused} BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+			);
+			expect(() => deliver.deliverBatch(sub, [makeSpokeEvent("event-1")])).toThrow("refused");
+			expect(counts()).toEqual({ relays: 0, messages: 0 });
+			db.run("DROP TRIGGER refuse");
+
+			for (let replay = 0; replay < 2; replay++) {
+				sub.deduplicationSet.clear();
+				deliver.deliverBatch(sub, [makeSpokeEvent("event-1")]);
+				expect(counts()).toEqual({ relays: 1, messages: 1 });
+			}
+			const { payload } = db.query("SELECT payload FROM durable_work").get() as { payload: string };
+			expect(db.query("SELECT id FROM messages").get()).toEqual({
+				id: (JSON.parse(payload) as { message_id: string }).message_id,
+			});
+		});
+	}
+
+	it("announces the relay row only after both rows are committed (#1005)", () => {
+		const { threadId, taskId, handleId, deliver } = setup((key, payload) =>
+			insertDurableWork(db, {
+				id: key,
+				target_site_id: "hub",
+				kind: "intake",
+				payload,
+				idempotency_key: key,
+			}),
+		);
+		const bus = new TypedEventEmitter();
+		const seen: unknown[] = [];
+		bus.on("durable_work:written", ({ id }) => {
+			seen.push({
+				id,
+				inTransaction: db.inTransaction,
+				messages: db.query("SELECT COUNT(*) AS n FROM messages").get(),
+			});
+		});
+		setDurableWorkEventBus(bus);
+		try {
+			deliver.deliverBatch(
+				{
+					handleId,
+					serverName: "discord",
+					eventName: "x",
+					params: {},
+					taskId,
+					threadId,
+					buffer: [],
+					flushTimer: null,
+					deduplicationSet: new Set(),
+				},
+				[makeSpokeEvent("event-1")],
+			);
+		} finally {
+			setDurableWorkEventBus(null);
+		}
+		expect(seen).toEqual([
+			{ id: "intake:discord:event-1", inTransaction: false, messages: { n: 1 } },
 		]);
 	});
 });

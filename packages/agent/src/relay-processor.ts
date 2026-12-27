@@ -290,7 +290,7 @@ export const INTAKE_RECONCILIATION_STARTUP_GRACE_MS = 20 * 60 * 1000;
 /** Deadline of one `intake` relay hop. */
 const INTAKE_RELAY_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** Wait before another try when handling an `intake` row failed (#1001). */
+/** Wait before another try of an `intake` row whose handling failed (#1001). */
 const INTAKE_RETRY_DELAY_MS = 30 * 1000;
 
 const getTracer = () => trace.getTracer("bound.relay");
@@ -481,9 +481,12 @@ export interface ClientToolResolver {
 
 export class RelayProcessor {
 	private idempotencyCache = new Map<string, IdempotencyCacheEntry>();
-	private intakeRetryNotBeforeMs = 0;
-	/** Parked `intake` rows by the id of the thread or message each still lacks (#1001). */
-	private readonly parkedIntake = new Map<string, { workIds: Set<string>; parkedAtMs: number }>();
+	/** When each `intake` row whose handling failed may be claimed again (#1005). */
+	private readonly intakeRetryAtMs = new Map<string, number>();
+	/** Writes that end an `intake` claim and failed; each pass tries them again (#1005). */
+	private readonly unsettledIntake = new Map<string, () => void>();
+	/** When each parked `intake` row was parked, by the thread or message it lacks (#1001). */
+	private readonly parkedIntake = new Map<string, Map<string, number>>();
 	/** Reopened rows the main lane still owes a pass; a wake during a pass is not queued. */
 	private intakeWakes = 0;
 	private pendingCancels = new Set<string>();
@@ -767,7 +770,7 @@ export class RelayProcessor {
 					from(
 						(async () => {
 							await this.processPendingDurableWork(includeKind);
-							while (includeKind("intake") && this.intakeWakes > 0) {
+							while (includeKind("intake") && this.intakeWakes > 0 && !sub.closed) {
 								this.intakeWakes--;
 								await this.processPendingDurableWork((kind) => kind === "intake");
 							}
@@ -909,9 +912,10 @@ export class RelayProcessor {
 	private async processPendingDurableWork(
 		includeKind: (kind: string) => boolean = () => true,
 	): Promise<void> {
+		if (includeKind("intake")) this.retryUnsettledIntake();
 		for (const registration of DURABLE_WORK_REGISTRY) {
 			if (!includeKind(registration.kind)) continue;
-			if (registration.kind === "intake" && this.now() < this.intakeRetryNotBeforeMs) continue;
+			const delayed = registration.kind === "intake" ? this.delayedIntake() : [];
 			const relayKind = RELAY_KIND_REGISTRY[registration.kind as keyof typeof RELAY_KIND_REGISTRY];
 			if (registration.consumer !== "relay" || !relayKind || relayKind.dispatch === "response")
 				continue;
@@ -929,10 +933,12 @@ export class RelayProcessor {
 			// own in-flight turns depend on them to finish.
 			const holdRemote = this.remoteClaimsPaused && registration.kind !== "cancel";
 			const claimed =
-				(holdRemote ? null : claimLocalDurableWork(this.db, this.siteId, registration.kind)) ??
+				(holdRemote
+					? null
+					: claimLocalDurableWork(this.db, this.siteId, registration.kind, delayed)) ??
 				(this.siteId === LOCAL_WORK_TARGET
 					? null
-					: claimLocalDurableWork(this.db, LOCAL_WORK_TARGET, registration.kind));
+					: claimLocalDurableWork(this.db, LOCAL_WORK_TARGET, registration.kind, delayed));
 			if (!claimed) continue;
 
 			// Cancel is deliberately excluded from HandledRequestKind: it arrives here
@@ -1087,10 +1093,13 @@ export class RelayProcessor {
 						durableWorkId: claimed.id,
 						sourceSiteId: claimed.source_site,
 					});
-					parkIntakeAwaitingSync(this.db, claimed.id, claimed.claim_token ?? "");
-					this.rememberParkedIntake(claimed.id, error.missingIds);
-					// The missing row may have landed between the check and the park.
-					this.wakeParkedIntake([claimed.id]);
+					const { missingIds } = error;
+					this.settleIntake(claimed.id, () => {
+						if (!parkIntakeAwaitingSync(this.db, claimed.id, claimed.claim_token ?? "")) return;
+						this.rememberParkedIntake(claimed.id, missingIds);
+						// The missing row may have landed between the check and the park.
+						this.wakeParkedIntake([claimed.id]);
+					});
 					continue;
 				}
 				// Infrastructure failure: nothing was durably dispatched. Leave the row
@@ -1098,23 +1107,31 @@ export class RelayProcessor {
 				// NO immediate dead-letter. Only after the attempt budget is exhausted
 				// across successive reclaims do we token-fence it into a dead letter.
 				// A platform message cannot wait for a restart: its row goes back to
-				// `pending` with the attempt charged, and this lane pauses intake (#1001).
+				// `pending` with the attempt charged, and only that row waits (#1005).
 				this.logger.error("Durable relay processing failed before dispatch completion", {
 					error,
 					durableWorkId: claimed.id,
 					streamId: claimed.stream_id,
 				});
-				if (claimed.attempt_count >= DURABLE_RELAY_MAX_ATTEMPTS) {
+				const spent = claimed.attempt_count >= DURABLE_RELAY_MAX_ATTEMPTS;
+				const deadLetter = () =>
 					deadLetterClaimedDurableWork(
 						this.db,
 						claimed.id,
 						claimed.claim_token ?? "",
 						String(error),
 					);
-				} else if (claimed.kind === "intake" && claimed.claim_token) {
-					this.intakeRetryNotBeforeMs = this.now() + INTAKE_RETRY_DELAY_MS;
-					releaseDurableWorkClaim(this.db, claimed.id, claimed.claim_token, true);
-				}
+				if (claimed.kind === "intake") {
+					this.settleIntake(claimed.id, () => {
+						if (spent) {
+							deadLetter();
+						} else if (
+							releaseDurableWorkClaim(this.db, claimed.id, claimed.claim_token ?? "", true)
+						) {
+							this.intakeRetryAtMs.set(claimed.id, this.now() + INTAKE_RETRY_DELAY_MS);
+						}
+					});
+				} else if (spent) deadLetter();
 			}
 		}
 		if (includeKind(UNKNOWN_KIND_LANE_PROBE) && !this.remoteClaimsPaused) {
@@ -1913,16 +1930,46 @@ export class RelayProcessor {
 		});
 	}
 
+	/**
+	 * End an `intake` claim. A row left `processing` waits for its deadline or a restart,
+	 * so a write that fails is kept and tried again on the next pass (#1005). Each write
+	 * is fenced by the claim token: it does nothing once another path ended the claim.
+	 */
+	private settleIntake(workId: string, settle: () => void): void {
+		try {
+			settle();
+		} catch (error) {
+			this.logger.warn("[relay] Intake row not updated, trying again", {
+				error,
+				durableWorkId: workId,
+			});
+			this.unsettledIntake.set(workId, settle);
+		}
+	}
+
+	private retryUnsettledIntake(): void {
+		for (const [workId, settle] of this.unsettledIntake) {
+			try {
+				settle();
+				this.unsettledIntake.delete(workId);
+			} catch {
+				// Logged when it first failed; the next pass tries again.
+			}
+		}
+	}
+
+	/** The failed rows that may not be claimed yet. */
+	private delayedIntake(): string[] {
+		for (const [workId, retryAtMs] of this.intakeRetryAtMs) {
+			if (retryAtMs <= this.now()) this.intakeRetryAtMs.delete(workId);
+		}
+		return [...this.intakeRetryAtMs.keys()];
+	}
+
 	private rememberParkedIntake(workId: string, missingIds: readonly string[]): void {
 		for (const missingId of missingIds) {
-			const parked = this.parkedIntake.get(missingId);
-			if (parked) parked.workIds.add(workId);
-			else {
-				this.parkedIntake.set(missingId, {
-					workIds: new Set([workId]),
-					parkedAtMs: this.now(),
-				});
-			}
+			const parked = this.parkedIntake.get(missingId) ?? new Map<string, number>();
+			this.parkedIntake.set(missingId, parked.set(workId, this.now()));
 		}
 	}
 
@@ -1933,7 +1980,7 @@ export class RelayProcessor {
 			const parked = rowId === undefined ? undefined : this.parkedIntake.get(rowId);
 			if (rowId === undefined || !parked) return [];
 			this.parkedIntake.delete(rowId);
-			return [...parked.workIds];
+			return [...parked.keys()];
 		} catch (error) {
 			this.logger.warn("[relay] Parked intake lookup failed", { error });
 			return [];
@@ -1965,7 +2012,10 @@ export class RelayProcessor {
 	private forgetOldParkedIntake(): void {
 		const oldest = this.now() - INTAKE_MAX_AGE_MS;
 		for (const [missingId, parked] of this.parkedIntake) {
-			if (parked.parkedAtMs < oldest) this.parkedIntake.delete(missingId);
+			for (const [workId, parkedAtMs] of parked) {
+				if (parkedAtMs < oldest) parked.delete(workId);
+			}
+			if (parked.size === 0) this.parkedIntake.delete(missingId);
 		}
 	}
 

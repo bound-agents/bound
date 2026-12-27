@@ -755,5 +755,26 @@ describe("Change Log Producer", () => {
 			setChangelogEventBus(standaloneBus);
 			expect(() => insertUser(randomUUID(), "C")).toThrow("standalone listener failed");
 		});
+
+		it("takes the write lock before the callback reads, when immediate (#1005)", () => {
+			const other = createDatabase(dbPath);
+			try {
+				other.run("PRAGMA busy_timeout = 0");
+				const otherCanWrite = () => {
+					try {
+						other.run("BEGIN IMMEDIATE");
+						other.run("ROLLBACK");
+						return true;
+					} catch {
+						return false;
+					}
+				};
+				expect(withTx(db, otherCanWrite)).toBe(true);
+				expect(withTx(db, otherCanWrite, { immediate: true })).toBe(false);
+				expect(otherCanWrite()).toBe(true);
+			} finally {
+				other.close();
+			}
+		});
 	});
 });
