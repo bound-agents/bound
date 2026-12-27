@@ -235,18 +235,14 @@ export function findLatestThreadColorForInterfaces(
 	);
 }
 
-/** One link up the ancestry chain (live rows only). */
+/** One link up the ancestry chain. An archived aux thread keeps its parent, whose session serves it (#968). */
 export function findThreadParentIdById(
 	db: Database,
 	id: string,
 ): { parent_thread_id: string | null } | null {
 	return getOne(
 		db,
-		queryBuilder
-			.selectFrom("threads")
-			.select("parent_thread_id")
-			.where("id", "=", id)
-			.where("deleted", "=", 0),
+		queryBuilder.selectFrom("threads").select("parent_thread_id").where("id", "=", id),
 	);
 }
 
@@ -255,19 +251,15 @@ export function findThreadParentIdById(
  *
  * Behavioral code identifies aux threads by `agent_id IS NOT NULL`, never by the
  * `interface` tag (#201) — `interface='aux'` is descriptive only.
+ *
+ * Archived threads count too: work can still be queued for one, and it must not
+ * run in the main loop because the thread looks like a main one (#968).
  */
 export function findThreadAgentIdById(
 	db: Database,
 	id: string,
 ): { agent_id: string | null } | null {
-	return getOne(
-		db,
-		queryBuilder
-			.selectFrom("threads")
-			.select("agent_id")
-			.where("id", "=", id)
-			.where("deleted", "=", 0),
-	);
+	return getOne(db, queryBuilder.selectFrom("threads").select("agent_id").where("id", "=", id));
 }
 
 /** One live child thread of a parent, with its aux identity's name when it has one. */

@@ -534,6 +534,21 @@ describe("platform intake delivers queued notifications (#957)", () => {
 		});
 	});
 
+	it("starts no loop on an aux thread, and takes nothing queued there (#968)", async () => {
+		db.run("UPDATE threads SET agent_id = 'aux-agent' WHERE id = ?", [THREAD]);
+		enqueueNotification(db, THREAD, proactive("for the aux"));
+		await intake();
+		await Bun.sleep(20);
+
+		expect(seen).toEqual([]);
+		expect(executor.isActive(THREAD)).toBe(false);
+		expect(states("notification")).toEqual(["pending"]);
+		expect(states("user_message")).toEqual([]);
+		expect(db.query("SELECT claim_state FROM durable_work WHERE kind = 'intake'").all()).toEqual([
+			{ claim_state: "consumed" },
+		]);
+	});
+
 	it("leaves a held background result alone while a scheduled run is live (#955)", async () => {
 		const release = holdBackgroundWakes(db, THREAD);
 		resolveDeferredToolResult(

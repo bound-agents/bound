@@ -3833,11 +3833,20 @@ export class RelayProcessor {
 		}
 
 		const thread = this.db
-			.query("SELECT id FROM threads WHERE id = ? AND deleted = 0")
-			.get(req.threadId) as { id: string } | null;
+			.query("SELECT id, agent_id FROM threads WHERE id = ? AND deleted = 0")
+			.get(req.threadId) as { id: string; agent_id: string | null } | null;
 		if (!thread) {
 			this.logger.error("[relay] Local intake loop: thread not found", {
 				threadId: req.threadId,
+			});
+			return;
+		}
+		// This path builds a main loop, which must never run on an aux thread (#968). No
+		// platform binds intake to one. The message is already stored; nothing is claimed.
+		if (thread.agent_id !== null) {
+			this.logger.error("[relay] Local intake loop: refusing an aux thread", {
+				threadId: req.threadId,
+				messageId: req.messageId,
 			});
 			return;
 		}

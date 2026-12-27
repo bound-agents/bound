@@ -646,6 +646,18 @@ describe("expireClientToolCallsForConnection", () => {
 		expect(hasPendingClientToolCalls(db, thread2)).toBe(true);
 		expect(expireClientToolCallsForConnection(db, "ws-conn-empty")).toHaveLength(0);
 	});
+
+	it("expires an archived aux thread's call when its parent loses the session (#968)", () => {
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted, parent_thread_id) VALUES ('archived-aux', 'u', 'aux', 'local', ?1, ?1, ?1, 1, 'parent')",
+			[now],
+		);
+		const payload = { call_id: "call-1", tool_name: "boundless_edit", arguments: {} };
+		const id = enqueueClientToolCall(db, "archived-aux", payload, "conn");
+		const expired = expireClientToolCallsForConnection(db, "conn", "parent");
+		expect(expired.map((e) => e.message_id)).toEqual([id]);
+	});
 });
 
 describe("boot recovery for client tool calls", () => {

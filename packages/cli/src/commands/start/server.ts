@@ -1061,7 +1061,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// this: the seed replicates, the dispatch does not (#967).
 			//
 			// Keyed on `agent_id IS NOT NULL`, never the `interface` tag — `interface`
-			// is descriptive only.
+			// is descriptive only. An archived aux thread is still one (#968).
 			const auxOwner = findThreadAgentIdById(appContext.db, thread_id);
 			if (auxOwner?.agent_id) {
 				const seed = findBackgroundAuxSeed(appContext.db, thread_id);

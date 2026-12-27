@@ -2,6 +2,8 @@
  * #967: a background aux's seed replicates to every host, but only the host that
  * dispatched the errand may run it. Two servers with separate databases share the
  * replicated rows. The test moves relay rows between them, as sync would.
+ *
+ * #968: archiving an aux thread does not change which loop may run on it.
  */
 
 import { Database } from "bun:sqlite";
@@ -16,6 +18,8 @@ import {
 	hasPending,
 	insertRow,
 	resetProcessingDurableWork,
+	resolveDeferredToolResult,
+	softDelete,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { initServer } from "../server.js";
@@ -109,7 +113,13 @@ function replica(db: Database): Database {
 async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 	const eventBus = new TypedEventEmitter();
 	let runs = 0;
-	const factory = () => ({ run: async () => ({ messagesCreated: 0, toolCallsMade: 0 }) });
+	const mainRuns: string[] = [];
+	const factory = (config: { threadId: string }) => ({
+		run: async () => {
+			mainRuns.push(config.threadId);
+			return { messagesCreated: 0, toolCallsMade: 0 };
+		},
+	});
 	factory.createAuxLoopRunner = () => async () => {
 		runs++;
 		await gate;
@@ -169,7 +179,10 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 		rows,
 		idle: () => until(idle, `${siteId} idle`),
 		runs: () => runs,
-		wake: () => eventBus.emit("notify:enqueued", { thread_id: AUX }),
+		/** Runs of the main loop on the aux thread. There must never be one. */
+		mainRunsOnAux: () => mainRuns.filter((id) => id === AUX).length,
+		mainRuns: () => mainRuns.length,
+		wake: (thread_id = AUX) => eventBus.emit("notify:enqueued", { thread_id }),
 		reported: () =>
 			findBackgroundPlaceholderDeliveryState(db, PARENT, "call-1")?.delivered === true,
 		notify: () => {
@@ -334,5 +347,117 @@ describe("a background aux on the host that dispatched it (#967)", () => {
 		await owner.idle();
 		expect(owner.runs()).toBe(2);
 		expect(owner.rows("alert")).toEqual([]);
+	});
+});
+
+/** Work of each kind that can still arrive after the thread was archived. */
+const LATE_WORK = {
+	notification: (db: Database) => {
+		enqueueNotification(db, AUX, NOTE, "late-note");
+	},
+	"background result": (db: Database) => {
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"messages",
+			{
+				id: "aux-placeholder",
+				thread_id: AUX,
+				role: "tool_result",
+				content: "[running]",
+				tool_name: "aux-call",
+				metadata: JSON.stringify({ background: true, background_tool: { execution_id: "bg-1" } }),
+				host_origin: OWNER,
+				created_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			OWNER,
+		);
+		const owner = { executionId: "bg-1" };
+		resolveDeferredToolResult(db, AUX, "aux-call", "OUT", false, OWNER, undefined, undefined, {
+			owner,
+		});
+	},
+	"cache-warm poke": (db: Database) => {
+		enqueueNotification(db, AUX, { type: "cache_warm_poke" }, "old-poke");
+	},
+};
+
+const claimStates = (db: Database, threadId = AUX) =>
+	(
+		db
+			.query(
+				"SELECT claim_state FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+			)
+			.all(threadId) as Array<{ claim_state: string }>
+	).map((row) => row.claim_state);
+
+describe("an archived aux thread (#968)", () => {
+	for (const [name, enqueue] of Object.entries(LATE_WORK)) {
+		it(`background aux: a late ${name} never starts a main loop`, async () => {
+			const owner = await startHost(ownerDb(), OWNER);
+			await until(owner.reported, "errand reported");
+			await owner.idle();
+			softDelete(owner.db, "threads", AUX, OWNER);
+			enqueue(owner.db);
+			owner.wake();
+			await owner.idle();
+
+			expect(owner.mainRunsOnAux()).toBe(0);
+			// As on a live aux: new input runs the aux loop, and a poke is dropped (#965).
+			expect(owner.runs()).toBe(name === "cache-warm poke" ? 1 : 2);
+			expect(owner.rows("developer")).toEqual(
+				name === "notification" ? [expect.stringContaining("PING")] : [],
+			);
+			expect(new Set(claimStates(owner.db))).toEqual(new Set(["consumed"]));
+		});
+
+		it(`foreground aux: a late ${name} stays queued and starts nothing`, async () => {
+			const db = ownerDb();
+			db.run("UPDATE messages SET metadata = NULL WHERE id = 'seed'");
+			db.run("DELETE FROM durable_work");
+			softDelete(db, "threads", AUX, OWNER);
+			enqueue(db);
+			// Startup recovery wakes the thread once, then the listener does.
+			const owner = await startHost(db, OWNER);
+			owner.wake();
+			await new Promise((r) => setTimeout(r, 50));
+
+			expect(owner.mainRunsOnAux()).toBe(0);
+			expect(owner.runs()).toBe(0);
+			expect(claimStates(db)).toEqual(["pending"]);
+		});
+	}
+
+	it("still runs an errand that was queued before the archive, and reports to the parent", async () => {
+		const db = ownerDb();
+		softDelete(db, "threads", AUX, OWNER);
+		const owner = await startHost(db, OWNER);
+		await owner.idle();
+		expect(owner.mainRunsOnAux()).toBe(0);
+		expect(owner.runs()).toBe(1);
+		expect(owner.reported()).toBe(true);
+	});
+
+	it("forwards a notification from a host that does not own the errand (#967)", async () => {
+		const db = replica(ownerDb());
+		softDelete(db, "threads", AUX, OWNER);
+		const other = await startHost(db, OTHER);
+		await send(other, "writable notification");
+		expect(other.mainRunsOnAux()).toBe(0);
+		expect(other.runs()).toBe(0);
+		expect(relayed(db).map((row) => row.target_site_id)).toEqual([OWNER]);
+	});
+
+	it("leaves archived main threads as they were: queued work runs the main loop", async () => {
+		const db = ownerDb();
+		db.run("DELETE FROM durable_work");
+		softDelete(db, "threads", PARENT, OWNER);
+		const owner = await startHost(db, OWNER);
+		enqueueNotification(db, PARENT, NOTE, "late-note");
+		owner.wake(PARENT);
+		await until(() => claimStates(db, PARENT).join() === "consumed", "notification consumed");
+		expect(owner.mainRuns()).toBe(1);
 	});
 });

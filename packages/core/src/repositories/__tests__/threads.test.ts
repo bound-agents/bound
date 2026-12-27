@@ -409,10 +409,12 @@ describe("threads repository", () => {
 			expect(findThreadParentIdById(db, "nope")).toBeNull();
 		});
 
-		it("returns null for a soft-deleted thread", () => {
+		// An aux can still run after its thread is archived, and its client calls need
+		// the parent's session (#968).
+		it("still names the parent of an archived thread", () => {
 			seedThread(db, { id: "gone", parent_thread_id: "parent" });
 			softDelete(db, "threads", "gone", SITE_ID);
-			expect(findThreadParentIdById(db, "gone")).toBeNull();
+			expect(findThreadParentIdById(db, "gone")).toEqual({ parent_thread_id: "parent" });
 		});
 	});
 	// #201 — the aux-thread discriminator. The generic dispatcher consults this to
@@ -442,10 +444,11 @@ describe("threads repository", () => {
 			expect(findThreadAgentIdById(db, "nope")).toBeNull();
 		});
 
-		it("returns null for a soft-deleted thread", () => {
+		// Queued work outlives an archive, and the dispatcher must still see an aux (#968).
+		it("still names the identity of an archived thread", () => {
 			seedThread(db, { id: "gone", agent_id: "agent-abc" });
 			softDelete(db, "threads", "gone", SITE_ID);
-			expect(findThreadAgentIdById(db, "gone")).toBeNull();
+			expect(findThreadAgentIdById(db, "gone")).toEqual({ agent_id: "agent-abc" });
 		});
 	});
 

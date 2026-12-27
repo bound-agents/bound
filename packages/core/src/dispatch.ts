@@ -852,7 +852,7 @@ export function expireClientToolCallsForConnection(
 	const thread = "json_extract(payload, '$.thread_id')";
 	return expireAndReturnClientCalls(
 		db,
-		`${connection} AND (${thread} = ? OR ${thread} IN (SELECT id FROM threads WHERE parent_thread_id = ? AND deleted = 0))`,
+		`${connection} AND (${thread} = ? OR ${thread} IN (SELECT id FROM threads WHERE parent_thread_id = ?))`,
 		[connectionId, sessionThreadId, sessionThreadId],
 	);
 }

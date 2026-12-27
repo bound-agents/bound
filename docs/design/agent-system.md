@@ -313,6 +313,13 @@ A background errand is finished once its own placeholder is delivered or its see
 
 Foreground client calls an aux loop makes are `inline_owned`, because the loop awaits them: a restart expires them and never sends them again beside the rerun errand.
 
+Archiving a thread does not cancel work queued for it, and it does not change which loop may run there (#968). `findThreadAgentIdById` therefore reads archived rows too, and no main loop ever runs on an aux thread:
+
+- **Archived background aux:** treated as if it were live. An unfinished errand runs and reports to its parent, a late notification or background result runs the aux loop, a cache-warm poke is dropped, and a host that does not own the errand forwards or stores the work. Its client calls still use the parent's session, and end with it.
+- **Archived foreground aux:** nothing runs. The row stays `pending`, unclaimed, as it does for any finished foreground aux. Nothing retries it; each restart looks at it once.
+- **Archived main thread:** queued work still runs the main loop, so a late result is not lost.
+- **Platform intake:** `runLocalThreadLoop` refuses an aux thread before it queues or claims anything, and logs an error. The message stays in the thread. No platform binds intake to an aux thread, so this is only a guard. Intake for an archived thread of either kind is refused as not found.
+
 ### Auxiliary Agents and Yard Orchestration
 
 - **Auxiliary agent identities (`tools/auxiliary.ts`, `commands/start/agent-factory.ts`):** `agents` rows store durable, persona-scoped identities (`define | update | retire | list | invoke`; `retire` sets `retired_at`, hiding the identity from `list`/`invoke` while keeping its memory namespace readable to the main agent). `createAuxLoopRunner` enforces a per-host `ConcurrentCap(20)`, strips `EXCLUDED_TOOLS` (`aux`, `task`, `cancel`, `notify`) before applying any per-agent `tools` allowlist, couples the parent's `abortSignal`, and refuses dispatch up front (`AUX_DISPATCH_REJECTED_KEY`) if the parent is bound to `client_sessions` and the aux needs client tools that no live local or remote session can serve.
