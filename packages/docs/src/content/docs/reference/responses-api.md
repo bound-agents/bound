@@ -145,7 +145,8 @@ response.created -> response.in_progress
   -> response.completed   (or response.failed on error)
 ```
 
-The endpoint sends a heartbeat every 5 seconds while it waits for the first model token.
+The endpoint sends a heartbeat every 5 seconds until the first model output, including while it
+waits to retry.
 
 ## Errors
 
@@ -154,9 +155,18 @@ The endpoint sends a heartbeat every 5 seconds while it waits for the first mode
 | Request contains `previous_response_id` or `conversation` | `400` |
 | Requested model is unknown | `404` |
 | Requested model is unavailable | `503` |
+| Prompt is longer than the model's context window | `400` |
+| Request is too large for the provider | `413` |
+| Provider's rate or usage limit is reached | `429`, with `Retry-After` when the provider states a wait |
+| Any other provider error | `502` |
 | Streaming fails after the SSE response starts | Terminal `response.failed` event |
 
-Bound can retry a rate limit or server error before any output. It never waits more than
+The provider statuses in this table apply to non-streaming requests. A streaming request has
+already returned `200`, so it reports every provider error as `response.failed`.
+
+Bound retries a rate limit or server error up to twice, as long as the model has not produced any
+output. After text, reasoning, or a tool call, it returns the error instead. It doesn't retry a
+model route that is cooling down after earlier failures. It never waits more than
 30 seconds for a provider's stated reset. A rate limit with a longer wait is returned at once.
 
 ## Model resolution

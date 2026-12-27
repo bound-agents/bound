@@ -17,7 +17,7 @@ import type {
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
-import { isModelRouteUnavailableError, LLMError } from "@bound/llm";
+import { isModelOutputChunk, isModelRouteUnavailableError, LLMError } from "@bound/llm";
 import type { ContextSegment, Logger, TypedEventEmitter } from "@bound/shared";
 import { createLogger, formatError } from "@bound/shared";
 import { Hono } from "hono";
@@ -263,6 +263,17 @@ export function createResponsesRoutes(
 		};
 
 		/**
+		 * Whether the current route may get the same request again (#997). A claimed
+		 * half-open trial is one request. A local route that is cooling down gets no
+		 * more requests until its trial is due. A remote route's executor keeps its
+		 * own health.
+		 */
+		const mayRetryRoute = (): boolean =>
+			current.trialClaimed !== true &&
+			(current.kind !== "local" ||
+				modelRouter.getRouteHealthState(current.modelId).status !== "backoff");
+
+		/**
 		 * Move the request to the next route for the same logical model after the
 		 * current route reported it cannot serve the model (#651). The failed route
 		 * is recorded against route health (cooled down at the backoff ceiling) so
@@ -329,6 +340,11 @@ export function createResponsesRoutes(
 				() =>
 					withTransientRetry(createStream, {
 						maxRetries: RESPONSES_MAX_TRANSIENT_RETRIES,
+						mayRetry: mayRetryRoute,
+						describeRoute: () =>
+							current.kind === "local"
+								? { model: current.modelId }
+								: { model: current.modelId, hosts: current.hosts.map((h) => h.host_name) },
 						signal: c.req.raw.signal,
 						log,
 					}),
@@ -428,9 +444,11 @@ export function createResponsesRoutes(
 			const collected = await collectResponse(recorded, modelId, echo);
 			return c.json(collected);
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const type = classifyErrorType(message);
-			return c.json(errorObject(message, type), type === "invalid_request_error" ? 400 : 502);
+			const failure = describeFailure(err);
+			if (failure.retryAfterSeconds !== undefined) {
+				c.header("Retry-After", String(failure.retryAfterSeconds));
+			}
+			return c.json(errorObject(failure.message, failure.type, failure.code), failure.status);
 		}
 	});
 
@@ -1121,11 +1139,12 @@ export class SseEmitter {
 
 		// Heartbeat: send keepalive events while waiting for the first model
 		// token. Large models (Opus with 155K input tokens) can take 10+ seconds
-		// to TTFT, which exceeds Bun's default idleTimeout (10s). Once chunks
-		// start flowing, the connection is no longer idle and the heartbeat stops.
-		let firstChunkReceived = false;
+		// to TTFT, which exceeds Bun's default idleTimeout (10s). Once output
+		// starts flowing, the connection is no longer idle and the heartbeat stops.
+		// A driver's own heartbeat is not output: a retry wait can follow it (#997).
+		let firstOutputReceived = false;
 		const heartbeat = setInterval(async () => {
-			if (firstChunkReceived) return;
+			if (firstOutputReceived) return;
 			try {
 				await this.emit("response.in_progress", { response: this.responseEnvelope("in_progress") });
 			} catch {
@@ -1135,7 +1154,7 @@ export class SseEmitter {
 
 		try {
 			for await (const chunk of stream) {
-				firstChunkReceived = true;
+				if (isModelOutputChunk(chunk)) firstOutputReceived = true;
 				await this.handleChunk(chunk);
 			}
 		} catch (err) {
@@ -1417,32 +1436,39 @@ function isTransientStatus(statusCode?: number): boolean {
 
 /**
  * Wrap a stream factory with bounded retry for transient upstream errors
- * (429, 500, 502, 503, 529). Only retries if NO chunks have been yielded
+ * (429, 500, 502, 503, 529). Only retries if NO output has been yielded
  * yet — a mid-stream error cannot be retried without duplicating partial
- * output, so it re-throws. A stated wait of up to 30 s is respected. After a
- * longer one a 429 is returned at once, since a retry would only hit the limit
- * again. Any other error uses the normal backoff.
+ * output, so it re-throws. A heartbeat is not output (#997). A stated wait of up
+ * to 30 s is respected. After a longer one a 429 is returned at once, since a
+ * retry would only hit the limit again. Any other error uses the normal backoff.
+ * `mayRetry` is asked before and after the wait.
  */
 async function* withTransientRetry(
 	createStream: () => AsyncIterable<StreamChunk>,
-	opts: { maxRetries: number; signal?: AbortSignal; log: Logger },
+	opts: {
+		maxRetries: number;
+		mayRetry: () => boolean;
+		describeRoute: () => Record<string, unknown>;
+		signal?: AbortSignal;
+		log: Logger;
+	},
 ): AsyncIterable<StreamChunk> {
 	let attempt = 0;
-	let chunksYielded = false;
+	let outputYielded = false;
 	while (true) {
 		const stream = createStream();
 		try {
 			for await (const chunk of stream) {
-				chunksYielded = true;
+				if (isModelOutputChunk(chunk)) outputYielded = true;
 				yield chunk;
 			}
 			return;
 		} catch (err) {
-			if (chunksYielded) throw err;
+			if (outputYielded) throw err;
 			if (attempt >= opts.maxRetries) throw err;
 			const llmErr = err instanceof LLMError ? err : null;
 			if (!isTransientStatus(llmErr?.statusCode)) throw err;
-			if (opts.signal?.aborted) throw err;
+			if (opts.signal?.aborted || !opts.mayRetry()) throw err;
 			const stated = llmErr?.retryAfterMs;
 			const isTooLong = stated !== undefined && stated > RESPONSES_MAX_RETRY_WAIT_MS;
 			if (isTooLong && llmErr?.statusCode === 429) throw err;
@@ -1451,6 +1477,7 @@ async function* withTransientRetry(
 					? RESPONSES_RETRY_BASE_MS * 2 ** attempt + Math.random() * 500
 					: stated;
 			opts.log.warn("RESPONSES_RETRY: transient error, retrying", {
+				...opts.describeRoute(),
 				attempt: attempt + 1,
 				maxRetries: opts.maxRetries,
 				statusCode: llmErr?.statusCode,
@@ -1467,6 +1494,7 @@ async function* withTransientRetry(
 					{ once: true },
 				);
 			});
+			if (!opts.mayRetry()) throw err;
 			attempt++;
 		}
 	}
@@ -1475,25 +1503,25 @@ async function* withTransientRetry(
 /**
  * Re-run the stream on another route when the current one reports it cannot
  * serve the model (#651, e.g. Bedrock's "data retention mode '<x>' is not
- * available for this model"). Only before any chunk reached the caller, so no
- * output is replayed. `failOver` swaps the route and returns false when no
- * other route for the same logical model remains; the original error then
- * surfaces.
+ * available for this model"). Only before any output reached the caller, so none
+ * is replayed. A heartbeat is not output (#997). `failOver` swaps the route and
+ * returns false when no other route for the same logical model remains; the
+ * original error then surfaces.
  */
 async function* withUnavailableRouteFailover(
 	createStream: () => AsyncIterable<StreamChunk>,
 	failOver: (error: unknown) => boolean,
 ): AsyncIterable<StreamChunk> {
 	while (true) {
-		let chunksYielded = false;
+		let outputYielded = false;
 		try {
 			for await (const chunk of createStream()) {
-				chunksYielded = true;
+				if (isModelOutputChunk(chunk)) outputYielded = true;
 				yield chunk;
 			}
 			return;
 		} catch (err) {
-			if (chunksYielded || !isModelRouteUnavailableError(err) || !failOver(err)) throw err;
+			if (outputYielded || !isModelRouteUnavailableError(err) || !failOver(err)) throw err;
 		}
 	}
 }
@@ -1576,6 +1604,7 @@ export function classifyErrorType(message: string): string {
 	const lower = message.toLowerCase();
 	if (
 		lower.includes("prompt is too long") ||
+		lower.includes("context_length_exceeded") ||
 		lower.includes("context length") ||
 		lower.includes("context window") ||
 		lower.includes("does not support assistant message prefill") ||
@@ -1587,6 +1616,52 @@ export function classifyErrorType(message: string): string {
 	return "server_error";
 }
 
-function errorObject(message: string, type: string): Record<string, unknown> {
-	return { error: { message, type, param: null, code: null } };
+interface ResponsesFailure {
+	status: 400 | 413 | 429 | 502;
+	type: string;
+	message: string;
+	code: string | null;
+	retryAfterSeconds?: number;
+}
+
+/**
+ * The HTTP answer for a failed non-streaming request (#997). An upstream 429 and
+ * 413 keep their status, since the caller has to wait or send less. Their text is
+ * our own: a provider's limit message can name the account. Any other upstream
+ * status, such as a rejected key, is a fault behind this endpoint and stays a 502.
+ */
+function describeFailure(err: unknown): ResponsesFailure {
+	const statusCode = err instanceof LLMError ? err.statusCode : undefined;
+	if (err instanceof LLMError && statusCode === 429) {
+		const waitMs =
+			err.retryAfterMs ?? (err.resetsAt === undefined ? undefined : err.resetsAt - Date.now());
+		const seconds = waitMs === undefined ? undefined : Math.max(0, Math.ceil(waitMs / 1000));
+		return {
+			status: 429,
+			type: "rate_limit_error",
+			message: "The model's rate or usage limit was reached. Try again later.",
+			code: "rate_limit_exceeded",
+			...(Number.isSafeInteger(seconds) && { retryAfterSeconds: seconds }),
+		};
+	}
+	const message = err instanceof Error ? err.message : String(err);
+	const type = classifyErrorType(message);
+	// A 413 that calls the prompt too long stays a 400, like the same error with any other status.
+	if (statusCode === 413 && type !== "invalid_request_error") {
+		return {
+			status: 413,
+			type: "invalid_request_error",
+			message: "The request is too large for the model.",
+			code: null,
+		};
+	}
+	return { status: type === "invalid_request_error" ? 400 : 502, type, message, code: null };
+}
+
+function errorObject(
+	message: string,
+	type: string,
+	code: string | null = null,
+): Record<string, unknown> {
+	return { error: { message, type, param: null, code } };
 }

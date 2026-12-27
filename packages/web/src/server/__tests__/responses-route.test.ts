@@ -552,12 +552,7 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 					return Response.json({ error }, { status: 503 });
 				}) as unknown as typeof fetch,
 			});
-			// A relayed stream that fails at once arrives without the driver's heartbeat.
-			const backend = new StubBackend(async function* (params) {
-				for await (const chunk of driver.chat(params)) {
-					if (chunk.type !== "heartbeat") yield chunk;
-				}
-			});
+			const backend = new StubBackend((params) => driver.chat(params));
 			const { status, text, delays } = await request(backend);
 			expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
 			expect(backend.calls).toBe(3);
@@ -577,7 +572,7 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 			const { status, delays } = await request(backend);
 			expect(backend.calls).toBe(1);
 			expect(delays.filter((ms) => ms >= 1_000)).toEqual([]);
-			expect(status).toBe(502);
+			expect(status).toBe(429);
 		});
 
 		it.each([429, 503])("still honours a short one on a %i", async (status) => {
