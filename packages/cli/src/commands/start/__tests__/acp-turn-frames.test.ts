@@ -15,6 +15,7 @@ import {
 	enqueueNotification,
 	enqueueToolResult,
 	expireClientToolCalls,
+	hasPending,
 	insertRow,
 	startThreadRun,
 } from "@bound/core";
@@ -316,7 +317,7 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		});
 	}
 
-	it("rejects a prompt on a background aux that another host runs", async () => {
+	const foreignAux = () => {
 		db.run("UPDATE threads SET agent_id = 'agent-1' WHERE id = ?", [THREAD]);
 		const now = new Date().toISOString();
 		insertRow(
@@ -335,11 +336,129 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 			},
 			SITE,
 		);
+	};
+	const contents = (role: string) =>
+		(
+			db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = ?")
+				.all(THREAD, role) as Array<{ content: string }>
+		).map((row) => row.content);
+
+	it("rejects a prompt on a background aux that another host runs", async () => {
+		foreignAux();
 		const { prompt } = acp(await connect());
 		const outcomes = await prompt("mine");
 		await answered(outcomes);
 		expect(outcomes[0]).toContain("This auxiliary agent runs on host other-site");
 		expect(runs).toHaveLength(0);
+	});
+
+	/** Runs the pending retries of the executor, once each. */
+	const retry = async () => {
+		await until(() => timers.size > 0, "a retry waits");
+		const due = [...timers.values()];
+		timers.clear();
+		for (const run of due) run();
+	};
+	const refuseAck = (eventType: string) =>
+		db.run(
+			`CREATE TRIGGER no_ack BEFORE UPDATE ON durable_work WHEN NEW.claim_state = 'consumed' AND json_extract(NEW.payload, '$.event_type') = '${eventType}' BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+		);
+
+	for (const [name, eventType, enqueue] of [
+		["tool result", "tool_result", () => enqueueToolResult(db, THREAD, "c9")],
+		[
+			"stored notification",
+			"notification",
+			() => enqueueNotification(db, THREAD, { type: "proactive", content: "news" }),
+		],
+	] as Array<[string, string, () => unknown]>) {
+		it(`rejects it with the alert when a ${name} claimed after it cannot be acknowledged at first (#1002)`, async () => {
+			foreignAux();
+			const { prompt } = acp(await connect());
+			// The first claim fails, so that the next one takes both, the prompt first.
+			db.run(
+				"CREATE TRIGGER no_claim BEFORE UPDATE ON durable_work WHEN NEW.claim_state = 'processing' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+			);
+			const outcomes = await prompt("mine");
+			await until(() => timers.size > 0, "the claim failed");
+			enqueue();
+			db.run("DROP TRIGGER no_claim");
+			refuseAck(eventType);
+			await retry();
+			await until(() => timers.size > 0, "the acknowledgement failed");
+			expect(outcomes).toEqual([]);
+			db.run("DROP TRIGGER no_ack");
+			await retry();
+			await answered(outcomes);
+			expect(outcomes).toEqual([expect.stringContaining("runs on host other-site")]);
+			expect(contents("alert")).toHaveLength(1);
+			expect(contents("developer")).toHaveLength(eventType === "notification" ? 1 : 0);
+			expect(runs).toHaveLength(0);
+			expect(hasPending(db, THREAD)).toBe(false);
+		});
+	}
+
+	it("rejects it with the alert when a notification claimed with it cannot be written, and writes that later, once (#1002)", async () => {
+		foreignAux();
+		const { prompt } = acp(await connect());
+		db.run(
+			"CREATE TRIGGER no_note BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		enqueueNotification(db, THREAD, { type: "proactive", content: "news" });
+		const first = await prompt("one");
+		await answered(first);
+		expect(first).toEqual([expect.stringContaining("runs on host other-site")]);
+		expect(contents("developer")).toEqual([]);
+		db.run("DROP TRIGGER no_note");
+		for (const text of ["two", "three"]) {
+			const outcomes = await prompt(text);
+			await answered(outcomes);
+			expect(outcomes).toEqual([expect.stringContaining("runs on host other-site")]);
+			expect(contents("developer")).toEqual([expect.stringContaining("news")]);
+		}
+		expect(first).toHaveLength(1);
+	});
+
+	/** The model call fails with an error that has no message, in the real loop. */
+	it("rejects the prompt when the model call fails without a message (#1002)", async () => {
+		const backend = {
+			// biome-ignore lint/correctness/useYield: the call fails before any output
+			async *chat() {
+				throw new Error("");
+			},
+			capabilities: () => ({ streaming: true, tool_use: true, max_context: 8000 }),
+		} as unknown as LLMBackend;
+		let loops = 0;
+		loop = (config) => {
+			loops++;
+			return new MainAgentLoop(
+				{ db, logger, eventBus: bus, hostName: "h", siteId: SITE } as never,
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				new ModelRouter(new Map([["m", backend]]), "m"),
+				config,
+			);
+		};
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("error: ")]);
+		expect(loops).toBe(1);
+	});
+
+	it("rejects the prompt when its turn fails or throws without a message (#1002)", async () => {
+		const { prompt } = acp(await connect());
+		const first = await prompt("one");
+		await started(1);
+		runs[0]?.finish({ outcome: "model-failed", error: "" });
+		await answered(first);
+		expect(first).toEqual([expect.stringContaining("The turn failed without an error message.")]);
+		const second = await prompt("two");
+		await started(2);
+		runs[1]?.fail(new TypeError(""));
+		await answered(second);
+		expect(second).toEqual([expect.stringContaining("TypeError")]);
+		expect(runs).toHaveLength(2);
 	});
 
 	const backgroundAux = (withAgent = true) => {
@@ -386,6 +505,39 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		const outcomes = await prompt("mine");
 		await answered(outcomes);
 		expect(outcomes[0]).toContain("cannot construct auxiliary loops");
+	});
+
+	it("rejects a prompt on a background aux that fails without a message, and tells the parent (#1002)", async () => {
+		backgroundAux();
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"messages",
+			{
+				id: "placeholder",
+				thread_id: "p",
+				role: "tool_result",
+				content: "[running]",
+				tool_name: "c",
+				metadata: JSON.stringify({ background: true, aux_thread: THREAD }),
+				host_origin: SITE,
+				created_at: now,
+				modified_at: now,
+				deleted: 0,
+			},
+			SITE,
+		);
+		auxRunner = () => async () => ({ summary: "half done", error: "" });
+		const { prompt } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("failed without an error message")]);
+		expect(
+			db.query("SELECT content, exit_code FROM messages WHERE id = 'placeholder'").get(),
+		).toEqual({
+			content: expect.stringContaining("errand failed: "),
+			exit_code: 1,
+		});
 	});
 
 	it("rejects a prompt on a background aux whose loop fails", async () => {

@@ -75,13 +75,28 @@ export interface ExecutorOptions {
 	eventBus?: TypedEventEmitter;
 }
 
+/**
+ * The text a failure is reported with. An error can have no message, and an empty text must
+ * not read as "no error" (#1002).
+ */
+export function failureText(error: unknown): string {
+	const text = formatError(error);
+	if (text.trim()) return text;
+	if (error instanceof Error && error.name && error.name !== "Error") return error.name;
+	return "The turn failed without an error message.";
+}
+
 function turnEndOf(result: ExecutorRunResult): TurnEnd {
 	if (result.outcome === "aborted" && !result.abortReason) return { outcome: "cancelled" };
-	const error =
-		result.error ??
-		result.refusal ??
-		(result.outcome === "aborted" ? result.abortReason : undefined);
-	if (error) return { outcome: "failed", error };
+	const reasons = [
+		result.error,
+		result.refusal,
+		result.outcome === "aborted" ? result.abortReason : undefined,
+	].filter((reason) => typeof reason === "string");
+	if (reasons.length > 0) {
+		const error = failureText(reasons.find((reason) => reason.trim()) ?? "");
+		return { outcome: "failed", error };
+	}
 	return { outcome: result.outcome === "parked" ? "parked" : "completed" };
 }
 

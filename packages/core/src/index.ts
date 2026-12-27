@@ -292,6 +292,7 @@ export {
 	type ExecutorRunResult,
 	ExecutorTimeoutError,
 	type ExecutorTimers,
+	failureText,
 	ThreadExecutor,
 	UNWATCHED_RUN_DEADLINE_MS,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,

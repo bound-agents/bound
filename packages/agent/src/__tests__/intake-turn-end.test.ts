@@ -109,6 +109,11 @@ describe("how a platform intake turn ends (#1002)", () => {
 			async () => ({ outcome: "model-failed", error: "no such model" }),
 			"failed: no such model",
 		],
+		[
+			"returns an error without a text",
+			async () => ({ outcome: "model-failed", error: "" }),
+			"failed: The turn failed without an error message.",
+		],
 		["throws", fail(new Error("loop broke")), "failed: loop broke"],
 		["throws an error without a text", fail(new TypeError("")), "failed: TypeError"],
 		[

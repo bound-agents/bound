@@ -107,6 +107,35 @@ describe("turn reports (#986)", () => {
 		expect(seen.at(-1)).toBe("failed 6: no");
 	});
 
+	for (const result of [
+		{ outcome: "model-failed", error: "" },
+		{ outcome: "model-failed", error: " \n" },
+		{ error: "" },
+		{ outcome: "completed", refusal: "" },
+	]) {
+		it(`fails a turn whose failure has no text: ${JSON.stringify(result)} (#1002)`, async () => {
+			send(1);
+			await run(result);
+			expect(seen).toEqual(["started 1", "failed 1: The turn failed without an error message."]);
+			expect(hasPending(db, T)).toBe(false);
+		});
+	}
+
+	it("prefers a reason that has a text, and leaves a clean or cancelled turn alone (#1002)", async () => {
+		const cases: Array<[Record<string, unknown>, string]> = [
+			[{ error: "", refusal: "filtered" }, "failed 1: filtered"],
+			[{ outcome: "completed", error: undefined, refusal: undefined }, "completed 2"],
+			[{}, "completed 3"],
+			[{ outcome: "aborted", error: undefined, abortReason: undefined }, "cancelled 4"],
+			[{ outcome: "parked", error: undefined }, "parked 5"],
+		];
+		for (const [index, [result]] of cases.entries()) {
+			send(index + 1);
+			await run(result);
+		}
+		expect(ends()).toEqual(cases.map(([, expected]) => expected));
+	});
+
 	it("tells a queued message from an unknown one", () => {
 		send(1);
 		expect(findTurnState(db, T, message(1))).toBe("queued");

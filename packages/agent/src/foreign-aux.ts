@@ -7,6 +7,7 @@ import {
 	hasDispatchForMessage,
 	insertMessageRow,
 	TOOL_RESULT,
+	withTx,
 } from "@bound/core";
 import {
 	BOUND_NAMESPACE,
@@ -129,8 +130,10 @@ export function settleForeignAuxClaims(params: {
 	const alert = unanswered
 		? alertForeignAux(params, unanswered.durable_work_id ?? unanswered.message_id)
 		: undefined;
-	// No turn runs here, so there is none to hold a stored tool result for (#966).
-	acknowledgeBatch(db, [...acknowledgeable, ...held]);
+	// No turn runs here, so there is none to hold a stored tool result for (#966). All or
+	// nothing: a retry that no longer found the message would lose its alert (#1002).
+	withTx(db, () => acknowledgeBatch(db, [...acknowledgeable, ...held]));
+	// Only set when no message was claimed, so no prompt is waiting for the alert's text.
 	if (retry) throw retry;
 	return alert;
 }

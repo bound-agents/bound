@@ -481,6 +481,17 @@ describe("Native Aux Tool (invoke slice)", () => {
 			expect(res.metadata.aux_dispatch_rejected).toBeUndefined();
 		});
 
+		it("returns an error when the loop fails without a message (#1002)", async () => {
+			const exec = getExecute(
+				createAuxTool({ ...ctx, auxLoopRunner: async () => ({ summary: "half done", error: "" }) }),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			const out = await exec({ action: "invoke", name: "tama", instructions: "edit" });
+			expect((out as { content: string }).content).toBe(
+				"Error: auxiliary agent 'tama' completed with error: The turn failed without an error message.",
+			);
+		});
+
 		it("returns error summary when loop runner errors", async () => {
 			const exec = getExecute(
 				createAuxTool({

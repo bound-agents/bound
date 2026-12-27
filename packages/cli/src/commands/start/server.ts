@@ -45,6 +45,7 @@ import {
 	enqueueMessage,
 	enqueueNotification,
 	expireClientToolCalls,
+	failureText,
 	findAgentById,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
@@ -1023,14 +1024,15 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// DeferredToolResult) — resolveDeferredToolResult preserves
 						// sibling metadata keys, so the web card keeps its link after
 						// resolution without a content trailer.
+						const error = result.error === undefined ? undefined : failureText(result.error);
 						settleRun(
-							result.error ? `Auxiliary agent errand failed: ${result.error}` : result.summary,
-							!!result.error,
+							error ? `Auxiliary agent errand failed: ${error}` : result.summary,
+							error !== undefined,
 						);
-						return { claimedIds, error: result.error, refusal: result.refusal };
+						return { claimedIds, error, refusal: result.refusal };
 					} catch (error) {
 						if (abortSignal.aborted) return {};
-						const report = `Error: background auxiliary invocation failed: ${formatError(error)}`;
+						const report = `Error: background auxiliary invocation failed: ${failureText(error)}`;
 						settleRun(report, true);
 						// A prompt on the aux's own thread fails too (#1002).
 						return { claimedIds, error: report };
@@ -1381,8 +1383,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								return { yielded: true, claimedIds };
 							}
 
-							if (result.error) {
-								appContext.logger.error(`[agent] Error: ${result.error}`);
+							if (result.error !== undefined) {
+								appContext.logger.error(`[agent] Error: ${failureText(result.error)}`);
 							} else {
 								appContext.logger.info(
 									`[agent] Done: ${result.messagesCreated} messages, ${result.toolCallsMade} tool calls`,
@@ -1418,7 +1420,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						const { outcome, error, abortReason, refusal } = loopEnd;
 						return { claimedIds, outcome, error, abortReason, refusal };
 					} catch (error) {
-						appContext.logger.error(`[agent] Error: ${formatError(error)}`);
+						const message = failureText(error);
+						appContext.logger.error(`[agent] Error: ${message}`);
 						// A thrown turn is over: clear the busy status so live clients and
 						// the subscribe-time status seed (#694) do not report it running.
 						endTurnRun(thread_id);
@@ -1429,12 +1432,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Close the turn with error status — the cycle terminated
 						// abnormally and is no longer in a state that should hold
 						// the span open.
-						handleMessageTracker.closeTurn(
-							thread_id,
-							"error",
-							error instanceof Error ? error.message : String(error),
-						);
-						return { error: error instanceof Error ? error.message : String(error) };
+						handleMessageTracker.closeTurn(thread_id, "error", message);
+						return { error: message };
 					}
 				},
 				// onComplete: generate thread title, notify platforms

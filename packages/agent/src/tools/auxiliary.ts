@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
 	auxPlaceholderText,
 	enqueueMessage,
+	failureText,
 	findActiveAgentByName,
 	findAgentByNameIncludingRetired,
 	findThreadUserAndInterfaceById,
@@ -507,12 +508,12 @@ async function handleInvoke(
 					},
 				};
 			}
-			if (result.error) {
+			if (result.error !== undefined) {
 				// "Error:" gives the result a failing exit code, and makes Yard reject
 				// the effect as a catchable error (#973).
 				const ending = result.notStarted ? "did not start" : "completed with error";
 				return {
-					content: `Error: auxiliary agent '${input.name}' ${ending}: ${result.error}`,
+					content: `Error: auxiliary agent '${input.name}' ${ending}: ${failureText(result.error)}`,
 					metadata: { aux_thread: threadId },
 				};
 			}
