@@ -4,9 +4,9 @@ import {
 	claimPendingNotifications,
 	enqueueClientToolCall,
 	expireClientToolCallIfInFlight,
+	findClientCallResult,
 	findLatestMessageEditSeq,
 	findThreadParentIdById,
-	findToolResultByThreadAndCallId,
 	getClientToolCallStatus,
 	resolveModelPromptAdditionText,
 } from "@bound/core";
@@ -451,7 +451,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 				this.config.threadId,
 				{ call_id: toolCall.id, tool_name: toolCall.name, arguments: toolCall.input },
 				connectionId,
-				{ inlineOwned: true },
+				{ inlineOwned: true, callMessage: this.toolCallMessageId },
 			);
 			// The session host's WS layer decides admission synchronously inside the
 			// created emit (#315): a call held behind the per-session cap fires
@@ -506,7 +506,9 @@ export class AuxAgentLoop extends BoundAgentLoop {
 						waitMs,
 						toolCall.input,
 					);
-					this.persistRelayedClientToolResult(toolCall.id, giveUpReason, true);
+					this.persistRelayedClientToolResult(toolCall.id, giveUpReason, true, {
+						call_row: entryId,
+					});
 					this.ctx.eventBus.emit("client_tool_call:cancel", {
 						threadId: this.config.threadId,
 						entryId,
@@ -514,7 +516,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 						reason: outcome.kind === "aborted" ? "aborted" : "timeout",
 					});
 				} else {
-					resolved = this.readClientToolResult(toolCall.id);
+					resolved = this.readClientToolResult(toolCall.id, entryId);
 					if (!resolved) {
 						// Someone else (connection-close or TTL reaper) expired the entry
 						// without a result row: the session is gone.
@@ -524,7 +526,9 @@ export class AuxAgentLoop extends BoundAgentLoop {
 							waitMs,
 							toolCall.input,
 						);
-						this.persistRelayedClientToolResult(toolCall.id, giveUpReason, true);
+						this.persistRelayedClientToolResult(toolCall.id, giveUpReason, true, {
+							call_row: entryId,
+						});
 					}
 				}
 			}
@@ -578,15 +582,17 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		return clientToolWaitMs(input);
 	}
 
-	private readClientToolResult(callId: string): { content: string; isError: boolean } | null {
-		const row = findToolResultByThreadAndCallId(this.ctx.db, this.config.threadId, callId);
-		if (!row) return null;
-		return { content: row.content, isError: (row.exit_code ?? 0) !== 0 };
+	/** The answer to this call row, never one to another call with the same ID (#1016). */
+	private readClientToolResult(
+		callId: string,
+		entryId: string,
+	): { content: string; isError: boolean } | null {
+		return findClientCallResult(this.ctx.db, this.config.threadId, callId, entryId);
 	}
 
 	/**
 	 * Block until the WS layer persists this call's `tool_result` row (it writes
-	 * `role='tool_result'`, `tool_name=call_id`), the wait budget elapses, the
+	 * `role='tool_result'`, `metadata.call_row=entryId`), the wait budget elapses, the
 	 * loop aborts, or the dispatch entry leaves flight without a result (the
 	 * session dropped and a reaper expired it).
 	 *
@@ -607,7 +613,7 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		queuedInitially = false,
 	): Promise<ClientToolWaitOutcome> {
 		const settledOutcome = (): ClientToolWaitOutcome | null => {
-			const found = this.readClientToolResult(callId);
+			const found = this.readClientToolResult(callId, entryId);
 			if (found) return { kind: "result", ...found };
 			const status = getClientToolCallStatus(this.ctx.db, entryId);
 			if (status !== "pending" && status !== "processing" && status !== "acknowledged") {

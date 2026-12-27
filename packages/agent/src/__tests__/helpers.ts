@@ -38,3 +38,21 @@ export function ownFixtureTasksAsSystem(db: import("bun:sqlite").Database): void
 		WHEN NEW.owner_user_id IS NULL
 		BEGIN UPDATE tasks SET owner_user_id = 'system' WHERE id = NEW.id; END`);
 }
+
+/**
+ * Make stored tool results name the newest client call with their ID, as the WebSocket handler
+ * does (#1016), for tests that write the result row themselves.
+ */
+export function nameClientResults(db: import("bun:sqlite").Database): void {
+	const link = (callId: string) =>
+		`json_object('call_row', (SELECT id FROM durable_work
+			WHERE json_extract(payload, '$.event_type') = 'client_tool_call'
+			  AND json_extract(json_extract(payload, '$.event_payload'), '$.call_id') = ${callId}
+			ORDER BY rowid DESC LIMIT 1))`;
+	db.run(
+		`UPDATE messages SET metadata = ${link("tool_name")} WHERE role = 'tool_result' AND json_extract(metadata, '$.call_row') IS NULL`,
+	);
+	db.run(`CREATE TRIGGER IF NOT EXISTS name_client_results AFTER INSERT ON messages
+		WHEN NEW.role = 'tool_result' AND NEW.metadata IS NULL
+		BEGIN UPDATE messages SET metadata = ${link("NEW.tool_name")} WHERE id = NEW.id; END`);
+}

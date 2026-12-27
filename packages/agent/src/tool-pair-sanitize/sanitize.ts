@@ -7,6 +7,41 @@
 import type { Message } from "@bound/shared";
 import { extractToolUseIds } from "./helpers";
 
+/**
+ * The `tool_call` row that a result says it answers (#1016), or null. Rows stored by older
+ * versions name none and are paired by order.
+ */
+export function answeredCall(row: Pick<Message, "role" | "metadata">): string | null {
+	if (row.role !== "tool_result" || !row.metadata?.includes('"call_message"')) return null;
+	try {
+		const named = (JSON.parse(row.metadata) as { call_message?: unknown }).call_message;
+		return typeof named === "string" ? named : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * True when `result` has an ID that this call declares but names another call. Only a reused ID
+ * can do that. A synthetic call was made for the results that follow it, so it owns them.
+ */
+function answersAnother(
+	result: Message,
+	named: string | null,
+	callId: string,
+	toolUseIds: ReadonlyArray<string>,
+): boolean {
+	return (
+		named !== null &&
+		named !== callId &&
+		!callId.startsWith("synthetic-") &&
+		result.tool_name !== null &&
+		toolUseIds.includes(result.tool_name)
+	);
+}
+
+const resultKey = (callId: string, toolUseId: string | null) => `${callId}\0${toolUseId}`;
+
 export interface SanitizeToolPairsParams {
 	messages: ReadonlyArray<Message>;
 	/**
@@ -65,6 +100,10 @@ export function sanitizeToolPairs(params: SanitizeToolPairsParams): Message[] {
  * boundary to claim straggler results, but only those whose
  * `tool_use_id` is in OUR pending set.
  *
+ * A result that names its call goes to that call. When calls share an ID, a call that has a
+ * result of its own leaves unnamed ones to the others (#1016). For IDs used once, names change
+ * nothing, so the output and any cached prefix stay the same.
+ *
  * Assistant messages between a `tool_call` and its `tool_result` are
  * NOT reordered — they belong in their original position. Pass 2
  * handles the structural case where assistant text sits mid-pair.
@@ -80,12 +119,26 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 	// thousands of tool_calls whose ids never matched (e.g. cross-provider
 	// tool_use id synthesis leaving orphaned pairs).
 	const resultIndicesByName = new Map<string, number[]>();
+	// Results that name their call, by call and tool_use id, ascending.
+	const ownResults = new Map<string, number[]>();
+	const namedCalls: Array<string | null> = [];
+	const toolUseIdsAt = new Map<number, string[]>();
+	const declaredIds = new Set<string>();
+	const reusedIds = new Set<string>();
 	for (let k = 0; k < messages.length; k++) {
 		const m = messages[k];
-		if (m.role === "tool_result" && m.tool_name) {
-			const arr = resultIndicesByName.get(m.tool_name);
+		const named = answeredCall(m);
+		namedCalls.push(named);
+		if (m.role === "tool_call") {
+			const ids = extractToolUseIds(m.content);
+			toolUseIdsAt.set(k, ids);
+			for (const id of ids) (declaredIds.has(id) ? reusedIds : declaredIds).add(id);
+		} else if (m.role === "tool_result" && m.tool_name) {
+			const index = named === null ? resultIndicesByName : ownResults;
+			const key = named === null ? m.tool_name : resultKey(named, m.tool_name);
+			const arr = index.get(key);
 			if (arr) arr.push(k);
-			else resultIndicesByName.set(m.tool_name, [k]);
+			else index.set(key, [k]);
 		}
 	}
 	// Per-name cursor into the ascending index lists. Monotonic: the boundary
@@ -115,7 +168,10 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 		const nonToolMessages: Message[] = [];
 		const nonToolIndices: number[] = [];
 
-		const pendingToolUseIds = new Set(extractToolUseIds(msg.content));
+		const toolUseIds = toolUseIdsAt.get(i) ?? [];
+		const pendingToolUseIds = new Set(toolUseIds);
+		const ownResult = (id: string) =>
+			ownResults.get(resultKey(msg.id, id))?.find((k) => k > i && !consumed.has(k));
 
 		// Phase 1: linear scan from i+1 until the first subsequent `tool_call`
 		// (the boundary) or an early break. Before the boundary we claim every
@@ -133,6 +189,14 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 				break;
 			}
 			if (jMsg.role === "tool_result") {
+				if (answersAnother(jMsg, namedCalls[j], msg.id, toolUseIds)) continue;
+				if (
+					namedCalls[j] === null &&
+					jMsg.tool_name &&
+					reusedIds.has(jMsg.tool_name) &&
+					ownResult(jMsg.tool_name) !== undefined
+				)
+					continue;
 				matchIndices.push(j);
 				if (jMsg.tool_name) pendingToolUseIds.delete(jMsg.tool_name);
 			} else {
@@ -156,7 +220,11 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 		if (boundaryIndex >= 0 && pendingToolUseIds.size > 0) {
 			const stragglers: number[] = [];
 			for (const id of pendingToolUseIds) {
-				const idx = claimStraggler(id, boundaryIndex);
+				const own = ownResult(id);
+				const unnamed =
+					own !== undefined && reusedIds.has(id) ? undefined : claimStraggler(id, boundaryIndex);
+				const idx =
+					own !== undefined && unnamed !== undefined ? Math.min(own, unnamed) : (own ?? unnamed);
 				if (idx !== undefined) stragglers.push(idx);
 			}
 			stragglers.sort((a, b) => a - b);
@@ -207,6 +275,8 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 	// return, #278) is dropped: the first persisted result wins, and providers
 	// reject a tool_use id with two tool_result blocks.
 	const answeredIds = new Set<string>();
+	// The same for every call so far, for results that name an earlier call (#1016).
+	const answeredCalls = new Set<string>();
 
 	const makeSyntheticResults = (
 		prefix: string,
@@ -272,11 +342,23 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 		}
 
 		if (msg.role === "tool_result") {
-			if (msg.tool_name && answeredIds.has(msg.tool_name)) continue;
-			if (activePendingIds.size > 0 || inActiveToolCall) {
+			const named = answeredCall(msg);
+			const foreign = answersAnother(msg, named, lastToolId, lastToolUseIds);
+			if (foreign) {
+				if (named !== null && answeredCalls.has(resultKey(named, msg.tool_name))) continue;
+				// Its call is not here. Close the current one, then give the result a call of its own.
+				for (const id of activePendingIds) answeredIds.add(id);
+				flushPendingIds("synthetic", "Tool execution was interrupted");
+				inActiveToolCall = false;
+				lastSyntheticToolCall = null;
+			} else if (msg.tool_name && answeredIds.has(msg.tool_name)) continue;
+			if (!foreign && (activePendingIds.size > 0 || inActiveToolCall)) {
 				if (msg.tool_name) {
 					activePendingIds.delete(msg.tool_name);
-					if (lastToolUseIds.includes(msg.tool_name)) answeredIds.add(msg.tool_name);
+					if (lastToolUseIds.includes(msg.tool_name)) {
+						answeredIds.add(msg.tool_name);
+						answeredCalls.add(resultKey(lastToolId, msg.tool_name));
+					}
 				}
 				inActiveToolCall = false;
 				sanitized.push(msg);

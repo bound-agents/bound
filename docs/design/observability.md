@@ -128,7 +128,7 @@ One span per logical message-handling cycle, keyed by `thread_id`:
 
 ### `tool.dispatch`
 
-One span per deferred client tool call, keyed by `call_id`. Opened by `MainAgentLoop` (`openDispatch(threadId, callId, toolName)`) under the thread's `agent.handle-message` context (falling back to `context.active()`, i.e. `loop.tool_execute`, if no turn is open). Capturing the outbound W3C carrier from `tool.dispatch` rather than `loop.tool_execute` keeps the parent span open for the full out-of-process execution window. On the WS session host, `handleToolResult` closes the span via `closeDispatch(callId, isError ? "error" : "ok", ...)` and `emitToolCancel` closes cancelled/expired calls with `"error"` and the cancel reason (`closeDispatchesForThread` closes all open dispatches on bulk thread cancellation).
+One span per deferred client tool call, keyed by the durable row of the call (#1016), or by `call_id` for a call relayed to another host. Opened by `MainAgentLoop` (`openDispatch(threadId, callId, toolName, entryId)`) under the thread's `agent.handle-message` context (falling back to `context.active()`, i.e. `loop.tool_execute`, if no turn is open). Capturing the outbound W3C carrier from `tool.dispatch` rather than `loop.tool_execute` keeps the parent span open for the full out-of-process execution window. On the WS session host, `handleToolResult` closes the span via `closeDispatch(entryId, isError ? "error" : "ok", ...)` and `emitToolCancel` closes cancelled/expired calls with `"error"` and the cancel reason (`closeDispatchesForThread` closes all open dispatches on bulk thread cancellation).
 
 ### Storage and lifecycle
 

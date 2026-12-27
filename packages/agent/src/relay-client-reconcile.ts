@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
 	expireRelayOwnedClientToolCalls,
+	findClientCallResult,
 	findLatestToolResultRowByCallId,
 	listRelayPendingClientToolResults,
 	updateRow,
@@ -55,14 +56,14 @@ export function recoverRelayOwnedClientToolCalls(
 		if (!callId) continue;
 		// As on the live path, only a persisted row can justify `client_result`:
 		// the producer will not append a row for that response kind.
-		const known = findLatestToolResultRowByCallId(db, entry.thread_id, callId);
+		const known = findClientCallResult(db, entry.thread_id, callId, entry.message_id);
 		const response = known
 			? {
 					kind: "client_result" as const,
 					payload: {
 						call_id: callId,
 						content: known.content,
-						is_error: (known.exit_code ?? 0) !== 0,
+						is_error: known.isError,
 					},
 				}
 			: entry.status === "pending"
@@ -159,7 +160,13 @@ export function reconcileRelayedClientResults(
 			}
 		} else {
 			// The session host's own row for the call, synced here.
-			const latest = findLatestToolResultRowByCallId(db, row.thread_id, row.tool_name);
+			const { call_message: named } = parseMetadata(row.metadata);
+			const latest = findLatestToolResultRowByCallId(
+				db,
+				row.thread_id,
+				row.tool_name,
+				typeof named === "string" ? named : undefined,
+			);
 			if (latest && latest.id !== row.id && latest.exit_code !== null) {
 				verdict = { content: latest.content, isError: latest.exit_code !== 0 };
 			}

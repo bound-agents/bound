@@ -614,7 +614,8 @@ function liveMainSenderUserMessages(threadId: string) {
  * projections omit `deleted`) yet are typed `Message[]`, so those readers keep a
  * `$castTo<Message>()`. `metadata` is read for user rows only: it feeds the
  * `<user-message>` envelope, and other roles' bags (MCP app bindings, call
- * lists) can be large and are never rendered.
+ * lists) can be large and are never rendered. A tool result gives only the call it
+ * names, which decides its place in the context (#1016).
  */
 const MESSAGE_PROJECTION_COLUMNS = [
 	"id",
@@ -626,7 +627,9 @@ const MESSAGE_PROJECTION_COLUMNS = [
 	"created_at",
 	"modified_at",
 	"host_origin",
-	sql<string | null>`CASE WHEN role = 'user' THEN metadata END`.as("metadata"),
+	sql<string | null>`CASE WHEN role = 'user' THEN metadata
+		WHEN role = 'tool_result' AND json_valid(metadata) AND json_extract(metadata, '$.call_message') IS NOT NULL
+		THEN json_object('call_message', json_extract(metadata, '$.call_message')) END`.as("metadata"),
 ] as const;
 
 export function listLiveMessageDeltaByThreadSince(
@@ -1007,6 +1010,24 @@ export function findToolResultByThreadAndCallId(
 }
 
 /**
+ * The newest live result of `callId` that names the client call row `callRow`, or that names
+ * none when `callRow` is null (#1016). A call ID can be reused, so the ID alone is not enough.
+ */
+export function findToolResultByCallRow(
+	db: Database,
+	threadId: string,
+	callId: string,
+	callRow: string | null,
+): { content: string; exit_code: number | null } | null {
+	return getOne(
+		db,
+		latestLiveToolResult(threadId, callId)
+			.select(["content", "exit_code"])
+			.where(sql<boolean>`json_extract(metadata, '$.call_row') IS ${callRow}`),
+	);
+}
+
+/**
  * Producer-side `tool_result` rows for relayed client tool calls whose wait
  * ended without a verdict (#788). The row carries
  * `metadata.relay_client_pending.await_id`: the relay request id a late
@@ -1039,13 +1060,22 @@ export function listRelayPendingClientToolResults(
 	return getAll(db, q.orderBy("created_at", "asc"));
 }
 
-/** Newest live `tool_result` row id + verdict for `(thread, call_id)`. */
+/**
+ * Newest live `tool_result` row id + verdict for `(thread, call_id)`. With `callMessage`, rows
+ * that name another call are left out (#1016).
+ */
 export function findLatestToolResultRowByCallId(
 	db: Database,
 	threadId: string,
 	callId: string,
+	callMessage?: string,
 ): { id: string; content: string; exit_code: number | null } | null {
-	return getOne(db, latestLiveToolResult(threadId, callId).select(["id", "content", "exit_code"]));
+	let q = latestLiveToolResult(threadId, callId).select(["id", "content", "exit_code"]);
+	if (callMessage !== undefined)
+		q = q.where(
+			sql<boolean>`coalesce(json_extract(metadata, '$.call_message'), ${callMessage}) = ${callMessage}`,
+		);
+	return getOne(db, q);
 }
 
 /**

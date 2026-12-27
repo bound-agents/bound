@@ -21,7 +21,7 @@ import {
 import { resolveClientSessionHost } from "../delegation";
 import type { MCPClient } from "../mcp-client";
 import { type ClientToolResolver, RelayProcessor } from "../relay-processor";
-import { sleep, waitFor } from "./helpers";
+import { nameClientResults, sleep, waitFor } from "./helpers";
 
 // ---------------------------------------------------------------------------
 // Cross-host client-tool relay (R-UD5 / R-UD8 / R-UD12), AC.7a / AC.7b / AC.7c.
@@ -203,6 +203,7 @@ beforeEach(() => {
 	db = new sqlite3.Database(":memory:");
 	applySchema(db);
 	applyMetricsSchema(db);
+	nameClientResults(db);
 });
 
 afterEach(() => {
@@ -611,17 +612,16 @@ describe("RelayProcessor.handleClientTool (consumer / session host)", () => {
 				.get(threadId) as { n: number }
 		).n;
 
-		// Re-drive: a held/duplicated client_tool for the SAME call_id. The
+		// Re-drive: the SAME request is pending again, as after a restart. The
 		// result already landed, so the fast path relays a fresh client_result
 		// WITHOUT re-enqueuing the client tool or duplicating the tool_result row.
 		const processor2 = makeProcessor(db, registry);
-		const entry2 = insertClientToolInbox(db, "inbox-7c-2", PRODUCER, {
-			thread_id: threadId,
-			call_id: callId,
-			tool_name: "boundless_read",
-			args: {},
-			timeout_ms: 5000,
-		});
+		db.run("DELETE FROM durable_work WHERE kind = 'client_result'");
+		db.run(
+			"UPDATE durable_work SET claim_state = 'pending', consumed_at = NULL, claim_token = NULL, claimed_at = NULL WHERE id = ?",
+			[entry1.id],
+		);
+		const entry2 = entry1;
 		const h2 = processor2.start(10);
 		await waitFor(() => readClientResults(db, entry2.id).length > 0, {
 			message: "re-driven client_result not relayed",

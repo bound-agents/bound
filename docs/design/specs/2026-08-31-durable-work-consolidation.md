@@ -132,7 +132,7 @@ The current end state has one local work backing and the change-log cursor imple
 
 **R-DW5.** Every work row shall have a non-null deterministic idempotency key. A work kind shall provide that key before it can be registered, and schema and runtime validation shall reject an inserted row without one.
 
-**R-DW6.** The consolidated-table definitions for client tools, inference streams, and notifications shall use these binding idempotency constructions: client tools `client-tool:<threadId>:<callId>`; inference streams `inference-stream:<streamId>`; notifications `notify:<notificationId>`, where `notificationId` is a producer-minted UUID minted once at creation and carried across retries.
+**R-DW6.** The consolidated-table definitions for client tools, inference streams, and notifications shall use these binding idempotency constructions: client tools `client-tool:<threadId>:<messageId>:<callId>`, where `messageId` is the ID of the `tool_call` message that made the call, because a call ID can repeat within a thread; inference streams `inference-stream:<streamId>`; notifications `notify:<notificationId>`, where `notificationId` is a producer-minted UUID minted once at creation and carried across retries.
 
 ### 5.2 Claims, retirement, and recovery
 

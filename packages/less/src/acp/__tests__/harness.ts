@@ -38,6 +38,7 @@ import type {
 	SendMessageOptions,
 	ToolCallRequest,
 	ToolCallResult,
+	ToolCancelEvent,
 } from "@bound/client";
 import type { Message, Thread, WsStreamChunk } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -84,6 +85,8 @@ export interface MockBoundClient {
 	emitToolOutput(event: unknown): void;
 	emitConnectionState(state: string): void;
 	emitBackgroundCount(threadId: string): void;
+	/** Drive a tool:cancel event. */
+	emitToolCancel(event: ToolCancelEvent): void;
 	/** Set the daemon files returned by getFile. */
 	setFiles(files: Record<string, string>): void;
 }
@@ -225,6 +228,9 @@ export function mockBoundClient(): MockBoundClient {
 		},
 		emitBackgroundCount(threadId) {
 			listeners.get("background:count")?.({ thread_id: threadId, count: 0 });
+		},
+		emitToolCancel(event) {
+			listeners.get("tool:cancel")?.(event);
 		},
 		setFiles(next) {
 			files = next;

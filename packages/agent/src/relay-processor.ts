@@ -19,6 +19,7 @@ import {
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
 	findChangeLogEntryByHlc,
+	findClientCallResult,
 	findClientToolCallByRelayRequest,
 	findHostNameAndVersionById,
 	findLiveThreadById,
@@ -2718,7 +2719,12 @@ export class RelayProcessor {
 				this.awaitClientResult(entry, payload, timeoutMs, prior.message_id).catch(() => {});
 				return null;
 			}
-			const known = this.readClientToolResult(payload.thread_id, payload.call_id);
+			const known = findClientCallResult(
+				this.db,
+				payload.thread_id,
+				payload.call_id,
+				prior.message_id,
+			);
 			if (known) this.relayClientResult(entry, payload.call_id, known.content, known.isError);
 			else this.relayClientError(entry, RELAY_CLIENT_INDETERMINATE_ERROR, { retriable: false });
 			return null;
@@ -2741,6 +2747,7 @@ export class RelayProcessor {
 				{
 					relayOwned: true,
 					relayRequestId: entry.id,
+					callMessage: payload.call_message,
 					...(entry.source_site_id ? { relaySourceSite: entry.source_site_id } : {}),
 				},
 			);
@@ -2801,26 +2808,6 @@ export class RelayProcessor {
 	}
 
 	/**
-	 * Read the persisted client `tool_result` content for a call, or null when
-	 * none exists yet. The WS layer persists it with role='tool_result' and
-	 * tool_name=call_id (host-parity with the native dispatch return).
-	 */
-	private readClientToolResult(
-		threadId: string,
-		callId: string,
-	): { content: string; isError: boolean } | null {
-		const row = this.db
-			.query(
-				`SELECT content, exit_code FROM messages
-				 WHERE thread_id = ? AND role = 'tool_result' AND tool_name = ? AND deleted = 0
-				 ORDER BY created_at DESC LIMIT 1`,
-			)
-			.get(threadId, callId) as { content: string; exit_code: number | null } | null;
-		if (!row) return null;
-		return { content: row.content, isError: (row.exit_code ?? 0) !== 0 };
-	}
-
-	/**
 	 * Wait (event-driven, with a polling backstop and a hard timeout) for the
 	 * client's tool_result, then relay a `client_result` back to the producer.
 	 * On timeout — including a session dropped mid-call — relay a retriable
@@ -2837,8 +2824,11 @@ export class RelayProcessor {
 		dispatchEntryId: string,
 		queued = false,
 	): Promise<void> {
+		// Only an answer to this call row counts: a later call can reuse the ID (#1016).
+		const read = () =>
+			findClientCallResult(this.db, payload.thread_id, payload.call_id, dispatchEntryId);
 		// Fast path: a re-driven client_tool whose result already landed (AC.7c).
-		const existing = this.readClientToolResult(payload.thread_id, payload.call_id);
+		const existing = read();
 		if (existing) {
 			this.relayClientResult(entry, payload.call_id, existing.content, existing.isError);
 			return;
@@ -2861,7 +2851,7 @@ export class RelayProcessor {
 				resolve(value);
 			};
 			const check = (): void => {
-				const found = this.readClientToolResult(payload.thread_id, payload.call_id);
+				const found = read();
 				if (found) {
 					finish(found);
 					return;
@@ -2894,7 +2884,7 @@ export class RelayProcessor {
 		if (!settled && !expireClientToolCallIfInFlight(this.db, dispatchEntryId)) {
 			// The client's result was acknowledged between the last check and the
 			// expiry attempt: it won the call, so relay it instead of an error.
-			settled = this.readClientToolResult(payload.thread_id, payload.call_id);
+			settled = read();
 		}
 
 		if (settled) {

@@ -5,6 +5,7 @@ import {
 	acknowledgeClientToolCall,
 	advertiseWorkspaceSession,
 	assignQueuedClientToolCallConnection,
+	clientResultLink,
 	countBackgroundToolCallsByThread,
 	countProcessingClientToolCallsForConnection,
 	enqueueToolResult,
@@ -2115,7 +2116,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						deleted: 0,
 						exit_code: msg.is_error ? 1 : 0,
 						// #547: badge the satellite that ran the call (`name@host`).
-						metadata: JSON.stringify({ target_host: satelliteRefOf(conn) }),
+						// The link names the call this answers (#1016).
+						metadata: JSON.stringify({
+							target_host: satelliteRefOf(conn),
+							...clientResultLink(current),
+						}),
 					},
 					siteId,
 				);
@@ -2148,7 +2153,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// up under this dispatch via the carrier we injected at dispatch
 			// time, so closing here ends the round-trip wall-clock cleanly.
 			handleMessageTracker?.closeDispatch(
-				msg.call_id,
+				entryId,
 				msg.is_error ? "error" : "ok",
 				msg.is_error ? "tool_error" : undefined,
 			);
@@ -2540,6 +2545,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			message_id: string;
 			inline_owned?: boolean;
 			relay_owned?: boolean;
+			call_message?: string;
 		}>,
 		threadId: string,
 		reason:
@@ -2601,7 +2607,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				// Close the dispatch span with ERROR status. The reason is
 				// the same string we send over the wire so traces and logs
 				// agree on the cancellation cause.
-				handleMessageTracker?.closeDispatch(payload.call_id, "error", reason);
+				handleMessageTracker?.closeDispatch(entry.message_id, "error", reason);
 
 				if ((reason === "dispatch_expired" || sessionLost) && db && siteId) {
 					const now = new Date().toISOString();
@@ -2630,7 +2636,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 							// `isError` from a nonzero exit code, and the relay awaiter
 							// forwards that flag to a remote producer (#787).
 							exit_code: 1,
-							metadata: null,
+							metadata: JSON.stringify(clientResultLink(entry)),
 						},
 						siteId,
 					);

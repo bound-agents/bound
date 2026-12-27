@@ -20,6 +20,7 @@ import {
 	countBackgroundToolCallsByThread,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	findToolResultByCallRow,
 	listRunningBackgroundExecutions,
 	REDACTED_CONTENT,
 } from "./repositories/messages";
@@ -63,6 +64,8 @@ export interface DispatchEntry {
 	relay_request_id?: string;
 	/** Producer site that relayed the call and awaits its verdict (#786). */
 	relay_source_site?: string;
+	/** The `tool_call` message that made this client call (#1016). */
+	call_message?: string;
 }
 
 /** JSON payload of a `dispatch_message` durable row. */
@@ -85,6 +88,10 @@ export interface DispatchWorkPayload {
 	relay_request_id?: string;
 	/** Producer site that relayed the call (#786). */
 	relay_source_site?: string;
+	/** The `tool_call` message that made this client call (#1016). */
+	call_message?: string;
+	/** The stored result of this client call names it. Absent on calls of older versions (#1016). */
+	names_result?: boolean;
 	/** Redacted while the client still needed its arguments; erase them when it settles (#958). */
 	erase_when_settled?: boolean;
 	/** Set on a notification when its thread is cancelled: it waits for another wake (#993). */
@@ -275,6 +282,7 @@ export function enqueueClientToolCall(
 		relayRequestId?: string;
 		relaySourceSite?: string;
 		originCallId?: string;
+		callMessage?: string;
 	} = {},
 ): string {
 	const messageId = randomUUID();
@@ -297,11 +305,45 @@ export function enqueueClientToolCall(
 			...(options.relayRequestId ? { relay_request_id: options.relayRequestId } : {}),
 			...(options.relaySourceSite ? { relay_source_site: options.relaySourceSite } : {}),
 			...(options.originCallId ? { origin_call_id: options.originCallId } : {}),
+			...(options.callMessage ? { call_message: options.callMessage } : {}),
+			names_result: true,
 			...(turnMessages ? { turn_messages: turnMessages } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
 	return messageId;
+}
+
+/** Metadata that ties a stored `tool_result` to its client call (#1016). */
+export function clientResultLink(
+	entry: Pick<DispatchEntry, "message_id" | "call_message">,
+): Record<string, string> {
+	return {
+		call_row: entry.message_id,
+		...(entry.call_message ? { call_message: entry.call_message } : {}),
+	};
+}
+
+/**
+ * The stored answer to one client call, or null (#1016). An answer that names no call counts only
+ * for a call queued by an older version, whose result was stored without a name.
+ */
+export function findClientCallResult(
+	db: Database,
+	threadId: string,
+	callId: string,
+	entryId: string,
+): { content: string; isError: boolean } | null {
+	let row = findToolResultByCallRow(db, threadId, callId, entryId);
+	if (!row) {
+		const call = db
+			.query(
+				`SELECT json_extract(payload, '$.names_result') AS named FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
+			)
+			.get(entryId) as { named: number | null } | null;
+		if (call && call.named !== 1) row = findToolResultByCallRow(db, threadId, callId, null);
+	}
+	return row && { content: row.content, isError: (row.exit_code ?? 0) !== 0 };
 }
 
 /**
@@ -662,6 +704,7 @@ function toClientEntry(row: ClientCallRow): DispatchEntry {
 		...(payload.relay_owned ? { relay_owned: true } : {}),
 		...(payload.relay_request_id ? { relay_request_id: payload.relay_request_id } : {}),
 		...(payload.relay_source_site ? { relay_source_site: payload.relay_source_site } : {}),
+		...(payload.call_message ? { call_message: payload.call_message } : {}),
 	};
 }
 

@@ -201,13 +201,19 @@ export class HandleMessageTracker {
 	 * if no turn is open — the tracker logs but proceeds). Returns the span's
 	 * context so the caller can `injectTraceContext()` for the WS carrier.
 	 *
-	 * `callId` is the LLM-assigned tool_use id; uniquely identifies the
-	 * dispatch for later close. Calling open with an in-flight callId
+	 * `dispatchId` identifies the dispatch for later close. For a local client
+	 * call it is the durable row, because a model can reuse `callId` (#1016).
+	 * It defaults to `callId`. Calling open with an in-flight dispatchId
 	 * replaces (and closes with ERROR) the prior state — guards against
 	 * double-dispatch bugs.
 	 */
-	openDispatch(threadId: string, callId: string, toolName: string): Context {
-		const existing = this.dispatches.get(callId);
+	openDispatch(
+		threadId: string,
+		callId: string,
+		toolName: string,
+		dispatchId: string = callId,
+	): Context {
+		const existing = this.dispatches.get(dispatchId);
 		if (existing) {
 			existing.span.setStatus({
 				code: SpanStatusCode.ERROR,
@@ -215,7 +221,7 @@ export class HandleMessageTracker {
 			});
 			existing.span.setAttribute("error.reason", "dispatch_replaced");
 			existing.span.end();
-			this.dispatches.delete(callId);
+			this.dispatches.delete(dispatchId);
 		}
 		const tracer = trace.getTracer(this.tracerName);
 		const turn = this.turns.get(threadId);
@@ -235,7 +241,7 @@ export class HandleMessageTracker {
 		);
 		const ctx = trace.setSpan(parentCtx, span);
 		const now = Date.now();
-		this.dispatches.set(callId, {
+		this.dispatches.set(dispatchId, {
 			span,
 			context: ctx,
 			threadId,
@@ -248,12 +254,12 @@ export class HandleMessageTracker {
 	}
 
 	/**
-	 * Get the dispatch's context for a given callId, or null. Used when
+	 * Get the dispatch's context for a given dispatch, or null. Used when
 	 * capturing the carrier for `tool:call` so the carrier identifies
 	 * `tool.dispatch` (not `agent-loop.tool-execute`) as the parent.
 	 */
-	getDispatchContext(callId: string): Context | null {
-		const state = this.dispatches.get(callId);
+	getDispatchContext(dispatchId: string): Context | null {
+		const state = this.dispatches.get(dispatchId);
 		if (!state) return null;
 		state.lastActivityAt = Date.now();
 		return state.context;
@@ -262,8 +268,8 @@ export class HandleMessageTracker {
 	/**
 	 * Close a `tool.dispatch` span. Status defaults to OK. No-op if not open.
 	 */
-	closeDispatch(callId: string, status: "ok" | "error" = "ok", reason?: string): void {
-		const state = this.dispatches.get(callId);
+	closeDispatch(dispatchId: string, status: "ok" | "error" = "ok", reason?: string): void {
+		const state = this.dispatches.get(dispatchId);
 		if (!state) return;
 		if (status === "error") {
 			state.span.setStatus({
@@ -275,7 +281,7 @@ export class HandleMessageTracker {
 			state.span.setStatus({ code: SpanStatusCode.OK });
 		}
 		state.span.end();
-		this.dispatches.delete(callId);
+		this.dispatches.delete(dispatchId);
 	}
 
 	/**

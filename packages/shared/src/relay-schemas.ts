@@ -148,6 +148,8 @@ export const clientToolPayloadSchema = z.object({
 	 * delivers it only to the connection holding that ref.
 	 */
 	target: z.string().min(1).optional(),
+	/** The `tool_call` message that made the call (#1016). Older producers omit it. */
+	call_message: z.string().min(1).optional(),
 });
 
 /**

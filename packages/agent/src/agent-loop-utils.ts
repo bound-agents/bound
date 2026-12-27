@@ -17,7 +17,7 @@ import { projectToolResultRows } from "./row-projection";
 import { recordMessageSourceId } from "./source-locator";
 import type { ReadCaller } from "./task-ownership";
 import { extractToolUseIds } from "./tool-pair-sanitize/helpers";
-import { reorderPass } from "./tool-pair-sanitize/sanitize";
+import { answeredCall, reorderPass } from "./tool-pair-sanitize/sanitize";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import type { RegisteredTool } from "./types";
 import { isYardClientBookkeepingRow } from "./yard-client-rows";
@@ -347,11 +347,17 @@ export function deltaRequiresColdReassembly(
 	// Providers may reuse IDs in every response. Only a result whose call has
 	// not yet appeared in this delta can answer a call in the immutable prefix.
 	const declaredInDelta = new Set<string>();
+	const callsInDelta = new Set<string>();
 	for (const row of rows) {
 		if (row.role === "purge") return true;
 		if (row.role === "tool_call") {
+			callsInDelta.add(row.id);
 			for (const id of extractToolUseIds(row.content)) declaredInDelta.add(id);
 		} else if (row.role === "tool_result" && !isYardClientBookkeepingRow(row)) {
+			// It names an earlier call whose ID a call in this delta reused (#1016).
+			const named = answeredCall({ role: "tool_result", metadata: row.metadata ?? null });
+			if (named !== null && !callsInDelta.has(named) && cachedCallIds.has(row.tool_name ?? ""))
+				return true;
 			if (row.tool_name === null) {
 				if (declaredInDelta.size === 0 && cachedCallIds.size > 0) return true;
 			} else if (!declaredInDelta.has(row.tool_name) && cachedCallIds.has(row.tool_name)) {

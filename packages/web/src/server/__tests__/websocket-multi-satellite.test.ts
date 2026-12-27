@@ -182,7 +182,10 @@ describe("multiple satellites on one thread (#547)", () => {
 		const row = db
 			.query("SELECT metadata FROM messages WHERE role = 'tool_result' AND tool_name = 'c1'")
 			.get() as { metadata: string } | null;
-		expect(JSON.parse(row?.metadata ?? "{}")).toEqual({ target_host: "beta@laptop" });
+		expect(JSON.parse(row?.metadata ?? "{}")).toEqual({
+			target_host: "beta@laptop",
+			call_row: entryId,
+		});
 	});
 
 	// #806 follow-up: a local client that predates #806 registers only

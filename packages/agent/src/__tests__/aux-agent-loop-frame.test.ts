@@ -14,6 +14,7 @@ import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
 import { TypedEventEmitter } from "@bound/shared";
 import { AuxAgentLoop } from "../aux-agent-loop";
 import type { BoundPreparedFrame } from "../bound-agent-loop";
+import { nameClientResults } from "./helpers";
 
 /**
  * Drives the real AuxAgentLoop methods — prepareFrame (cold context assembly),
@@ -95,6 +96,7 @@ class ProbeAuxLoop extends AuxAgentLoop {
 			{ call_id: callId, tool_name: "boundless_read", arguments: {} },
 			this.config.connectionId ?? "conn",
 		);
+		nameClientResults(this.ctx.db);
 		return (
 			this as unknown as {
 				awaitClientToolResultInline: (
@@ -119,6 +121,7 @@ function makeLoop(
 	db: Database,
 	opts: LoopOpts = {},
 ): { loop: ProbeAuxLoop; bus: TypedEventEmitter } {
+	nameClientResults(db);
 	const bus = new TypedEventEmitter();
 	const ctx = {
 		db,

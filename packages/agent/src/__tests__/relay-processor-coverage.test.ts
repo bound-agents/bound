@@ -7,7 +7,7 @@ import { ModelRouter } from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
 import type { MCPClient } from "../mcp-client";
 import { RelayProcessor } from "../relay-processor";
-import { waitFor } from "./helpers";
+import { nameClientResults, waitFor } from "./helpers";
 
 // --- Shared fixtures ------------------------------------------------------
 
@@ -1315,12 +1315,13 @@ describe("RelayProcessor - handleClientTool", () => {
 
 	it("enqueues a client tool call, emits client_tool_call:created, and relays the client_result", async () => {
 		insertThread(db, "thread-ct");
-		// Pre-persist the tool_result so awaitClientResult's fast path settles quickly.
-		persistToolResult("thread-ct", "call_1", JSON.stringify({ ok: true }), false);
 		const { processor, emitted } = makeProcessor(makeResolver(true));
 		const id = randomUUID();
 		insertDurableRequest(db, { id, kind: "client_tool", payload: basePayload() });
 		const handle = processor.start(10);
+		await waitFor(() => emitted.some((e) => e.event === "client_tool_call:created"));
+		nameClientResults(db);
+		persistToolResult("thread-ct", "call_1", JSON.stringify({ ok: true }), false);
 		// client_result rides the response transport keyed by ref_id.
 		await waitFor(
 			() =>

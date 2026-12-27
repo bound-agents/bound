@@ -121,6 +121,15 @@ describe("HandleMessageTracker", () => {
 		expect(errored?.attributes["error.reason"]).toBe("dispatch_replaced");
 	});
 
+	it("closes the span of the named row when two dispatches share a call ID (#1016)", () => {
+		const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
+		tracker.openDispatch("thread-1", "call-1", "tool_a", "row-1");
+		tracker.openDispatch("thread-1", "call-1", "tool_a", "row-2");
+		expect(tracker.listOpenDispatches()).toEqual(["row-1", "row-2"]);
+		tracker.closeDispatch("row-2");
+		expect(tracker.listOpenDispatches()).toEqual(["row-1"]);
+	});
+
 	it("closeDispatchesForThread closes all matching dispatches", () => {
 		const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
 		tracker.openTurn("thread-1");

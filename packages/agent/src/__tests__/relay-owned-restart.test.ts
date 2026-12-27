@@ -91,7 +91,7 @@ describe("recoverRelayOwnedClientToolCalls (#786)", () => {
 	});
 
 	it("relays a result the satellite returned before the restart", () => {
-		relayedCall("call-done", "req-done", true);
+		const entryId = relayedCall("call-done", "req-done", true);
 		const now = new Date().toISOString();
 		insertRow(
 			db,
@@ -108,7 +108,7 @@ describe("recoverRelayOwnedClientToolCalls (#786)", () => {
 				host_origin: "MSI",
 				deleted: 0,
 				exit_code: 0,
-				metadata: null,
+				metadata: JSON.stringify({ call_row: entryId }),
 			},
 			SESSION,
 		);

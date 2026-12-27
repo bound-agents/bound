@@ -5,6 +5,7 @@ import {
 	enqueueClientToolCall,
 	enqueueToolResult,
 	expireClientToolCallIfInFlight,
+	findClientCallResult,
 	findMessageById,
 	findTaskById,
 	findThreadOwnerId,
@@ -504,6 +505,8 @@ const READ_ONLY_CLIENT_TOOLS: ReadonlySet<string> = new Set([
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
+	/** The stored `tool_call` message of the current round; its results name it (#1016). */
+	protected toolCallMessageId: string | undefined;
 	protected lastModelResolution: ModelResolution | null = null;
 	/**
 	 * The current model call's claim on route health (#1003). It holds the half-open
@@ -3723,6 +3726,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			},
 			this.ctx.siteId,
 		);
+		this.toolCallMessageId = toolCallMsgId;
 		this.broadcastMessage(toolCallMsgId);
 		this.messagesCreated++;
 		frame.messages.push({ role: "tool_call", content: toolCallBlocks });
@@ -3754,6 +3758,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// update can share the insert's millisecond modified_at and be dropped by a
 			// peer's LWW replay before its aux/background stamp has replicated.
 			const metadata: Record<string, unknown> = { ...result.metadata };
+			if (this.toolCallMessageId) metadata.call_message = this.toolCallMessageId;
 			if (result.mcpApp) metadata.mcp_app = result.mcpApp;
 			if (result.mcpCalls && result.mcpCalls.length > 0) metadata.mcp_calls = result.mcpCalls;
 			let { content, exitCode } = result;
@@ -3885,11 +3890,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 							arguments: toolCall.input,
 						},
 						connectionId,
-						{ inlineOwned },
+						{ inlineOwned, callMessage: this.toolCallMessageId },
 					);
 					const tracker = this.config.handleMessageTracker;
 					const dispatchCtx = tracker
-						? (tracker.openDispatch(this.config.threadId, toolCall.id, toolCall.name) as Context)
+						? (tracker.openDispatch(
+								this.config.threadId,
+								toolCall.id,
+								toolCall.name,
+								entryId,
+							) as Context)
 						: context.active();
 					const traceContext = context.with(dispatchCtx, () => injectTraceContext());
 					this.ctx.eventBus.emit("client_tool_call:created", {
@@ -3995,7 +4005,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		entryId: string,
 	): Promise<RelayedClientToolResult> {
 		const threadId = this.config.threadId;
-		const read = () => findToolResultByThreadAndCallId(this.ctx.db, threadId, toolCall.id);
+		const read = () => findClientCallResult(this.ctx.db, threadId, toolCall.id, entryId);
 		const waitMs = clientToolWaitMs(toolCall.input);
 		// Admission can queue the call. Start its execution budget only when
 		// the WS layer sends it. Polling also covers missed events and expiry.
@@ -4037,7 +4047,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		if (row) {
 			return {
 				content: row.content,
-				exitCode: row.exit_code ?? 0,
+				exitCode: row.isError ? 1 : 0,
 				durationMs: 0,
 				sessionPersisted: true,
 			};
@@ -4104,8 +4114,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			timeout_ms: clientWaitMs,
 			...(workspace ? { workspace } : {}),
 			...(target ? { target } : {}),
+			...(this.toolCallMessageId ? { call_message: this.toolCallMessageId } : {}),
 		};
-		const clientToolKey = `client-tool:${this.config.threadId}:${toolCall.id}`;
+		// The key names the call's message: under the ID alone, a later call that reuses it would
+		// be dropped as a repeat of the first request and wait out its whole budget (#1016).
+		const clientToolKey = ["client-tool", this.config.threadId, this.toolCallMessageId, toolCall.id]
+			.filter((part) => part !== undefined)
+			.join(":");
 		let awaitId: string;
 		try {
 			const routed = context.with(dispatchCtx, () =>
@@ -4279,6 +4294,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		metadata?: Record<string, unknown>,
 	): void {
 		const capped = capToolResultContent(content);
+		const linked = {
+			...metadata,
+			...(this.toolCallMessageId ? { call_message: this.toolCallMessageId } : {}),
+		};
 		const messageId = insertThreadMessage(
 			this.ctx.db,
 			{
@@ -4289,7 +4308,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				modelId: null,
 				toolName: callId,
 				exitCode: isError ? 1 : 0,
-				...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
+				...(Object.keys(linked).length > 0 ? { metadata: linked } : {}),
 			},
 			this.ctx.siteId,
 		);

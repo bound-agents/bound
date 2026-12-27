@@ -12,6 +12,7 @@ import type { LoopToolExecutionBatch, ParsedResponse } from "@bound/loop";
 import { AuxAgentLoop, describeClientToolGiveUp } from "../aux-agent-loop";
 import type { BoundPreparedFrame } from "../bound-agent-loop";
 import { CLIENT_TOOL_TIMEOUT_MS, clientToolWaitMs } from "../client-tool-wait";
+import { nameClientResults } from "./helpers";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -64,6 +65,7 @@ describe("aux client-tool give-up arbitration (#278)", () => {
 	beforeEach(() => {
 		db = new Database(":memory:");
 		applySchema(db);
+		nameClientResults(db);
 		bus = new EventEmitter();
 		cancels = [];
 		bus.on("client_tool_call:cancel", (e: { entryId: string; reason: string }) => cancels.push(e));

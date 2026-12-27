@@ -5,8 +5,9 @@
  * and the daemon tool_result broadcast handler. Uses the in-memory harness.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { Message } from "@bound/shared";
+import { AcpSession } from "../session";
 import { type MockBoundClient, makeAcpHarness, mockBoundClient } from "./harness";
 
 const PROTOCOL_VERSION = 1;
@@ -102,6 +103,29 @@ describe("BoundAcpAgent daemon tool_result broadcast (server.ts 524-534)", () =>
 		} as Partial<Message> & { thread_id: string; role: string });
 		await flush();
 		expect(sessionId).toBeTruthy();
+	});
+});
+
+describe("BoundAcpAgent tool:cancel", () => {
+	it("passes on which call the daemon cancelled when calls share an ID (#1016)", async () => {
+		const cancelled: unknown[][] = [];
+		const cancel = spyOn(AcpSession.prototype, "handleToolCancel").mockImplementation(
+			(...args) => void cancelled.push(args),
+		);
+		try {
+			const mock = mockBoundClient();
+			const { sessionId } = await newSession(mock);
+			mock.emitToolCancel({
+				callId: "call_1",
+				threadId: sessionId,
+				reason: "thread_canceled",
+				entryId: "row-2",
+			});
+			mock.emitToolCancel({ callId: "call_1", threadId: "ghost", reason: "x", entryId: "row-3" });
+			expect(cancelled).toEqual([["call_1", "thread_canceled", "row-2"]]);
+		} finally {
+			cancel.mockRestore();
+		}
 	});
 });
 

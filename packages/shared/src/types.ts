@@ -1209,6 +1209,8 @@ export interface ClientToolPayload {
 	workspace?: string;
 	/** Satellite ref (`name@host`, #547) the call must run on. */
 	target?: string;
+	/** The `tool_call` message that made the call; its stored result names it (#1016). */
+	call_message?: string;
 }
 
 /**

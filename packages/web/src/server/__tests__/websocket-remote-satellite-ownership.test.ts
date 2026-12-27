@@ -770,10 +770,9 @@ describe("#787 a relayed call cancelled on the session host reaches the producer
 
 	it("a successful result persisted with no exit code still relays as success", async () => {
 		const c = twoHostCluster(new ScriptBackend([]));
-		const now = new Date().toISOString();
 		c.sessionDb.run(
-			"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted, exit_code, metadata) VALUES ('m-null', ?, 'tool_result', 'NULL-EXIT-OK', NULL, 'call-n', ?, ?, 'MSI', 0, NULL, NULL)",
-			[THREAD, now, now],
+			`CREATE TRIGGER no_exit_code AFTER INSERT ON messages WHEN NEW.role = 'tool_result'
+			 BEGIN UPDATE messages SET exit_code = NULL WHERE id = NEW.id; END`,
 		);
 		const producerBackend = new ScriptBackend([["call-n"], []]);
 		const loop = new MainAgentLoop(
@@ -795,7 +794,7 @@ describe("#787 a relayed call cancelled on the session host reaches the producer
 		expect(verdicts).toHaveLength(1);
 		expect(JSON.parse(verdicts[0].payload)).toMatchObject({
 			is_error: false,
-			content: "NULL-EXIT-OK",
+			content: expect.stringContaining("BYTES-call-n"),
 		});
 	}, 30_000);
 });

@@ -40,7 +40,8 @@ export type RequestConsistency = (
  * `packages/agent/src/handle-message-tracker.ts`.
  */
 export interface HandleMessageTracker {
-	closeDispatch(callId: string, status?: "ok" | "error", reason?: string): void;
+	/** `dispatchId` is the durable row of the client call (#1016). */
+	closeDispatch(dispatchId: string, status?: "ok" | "error", reason?: string): void;
 }
 
 /**
