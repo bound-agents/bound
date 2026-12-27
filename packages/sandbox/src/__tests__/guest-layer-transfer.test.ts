@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -200,6 +200,40 @@ describe("guest layer transfer", () => {
 		// ~1.08 MB at 1 MiB/s: every slice after the first waits for its predecessor's share.
 		expect(slept).toBeGreaterThan(650);
 		expect(slept).toBeLessThan(1200);
+	});
+
+	it("a wall clock stepped back mid-transfer does not stall the pacing (#956)", async () => {
+		const { s: src, manifest } = origin();
+		const read = peer(src);
+		const wall = Date.now();
+		const waits: number[] = [];
+		const realSetTimeout = globalThis.setTimeout;
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: () => void,
+			ms?: number,
+		) => {
+			waits.push(ms ?? 0);
+			return realSetTimeout(fn, 0);
+		}) as typeof setTimeout);
+		try {
+			const st = await fetchGuestLayer({
+				store: store(),
+				manifest,
+				read: async (req) => {
+					// Once pacing has begun: the manifest is already charged to the limiter.
+					if (req.hash !== manifest) setSystemTime(wall - 3_600_000);
+					return read(req);
+				},
+				bytesPerSecond: 1024 * 1024,
+			});
+			expect(st.state).toBe("complete");
+			// The layer is about 1 s of traffic, so no wait may be longer than that.
+			expect(waits.length).toBeGreaterThan(0);
+			expect(Math.max(...waits)).toBeLessThan(1200);
+		} finally {
+			timer.mockRestore();
+			setSystemTime();
+		}
 	});
 
 	it("prefetcher records pending, backs off while the origin is offline, then completes", async () => {

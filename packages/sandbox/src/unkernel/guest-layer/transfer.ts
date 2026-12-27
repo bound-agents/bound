@@ -157,13 +157,14 @@ export interface GuestLayerFetchStatus {
 	error?: string;
 }
 
+/** Paces transfers. `now` is elapsed time, so a wall-clock step cannot stall them. */
 interface Clock {
 	now(): number;
 	sleep(ms: number): Promise<void>;
 }
 
 const REAL_CLOCK: Clock = {
-	now: () => Date.now(),
+	now: () => performance.now(),
 	sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 

@@ -38,6 +38,7 @@ function tmp(): string {
 	return d;
 }
 afterEach(() => {
+	setSystemTime();
 	for (const d of dirs.splice(0)) cleanupTmpDirSync(d);
 });
 
@@ -123,7 +124,9 @@ class Host {
 				this.saveFails = this.loseSave;
 				this.row = row;
 			},
+			// No wait, whatever any clock does: every command retries (#956).
 			retryMinMs: 0,
+			monotonicNow: () => 0,
 			stateFileOps: {
 				platform: process.platform,
 				openSync,
@@ -611,27 +614,29 @@ describe.skipIf(!shellUsable)("simultaneous guest layer publishes (#924)", () =>
 				expect(h.has("opt/gone", "opt/r", "opt/x")).toEqual([true, true, true]);
 		});
 
-	it("a host with no base yet reports what answered its pending publish", async () => {
-		const b = new Host("b");
-		b.write("opt/r");
-		await b.stop();
-		const a = new Host("a");
-		a.write("opt/x");
-		a.receive(b);
-		a.breakApply = true;
-		await a.command();
-		await a.stop();
-		expect(a.state.base).toBeNull();
-		b.receive(a);
-		await b.command();
-		b.remove("opt/x");
-		await b.stop();
-		a.receive(b);
-		a.breakApply = false;
-		const warning = await a.command();
-		expect(warning).toContain("could not tell");
-		expect(warning).toContain("/opt/x");
-	});
+	for (const step of [0, -3600, 3600])
+		it(`a host with no base yet reports what answered its pending publish (clock step: ${step} s)`, async () => {
+			const b = new Host("b");
+			b.write("opt/r");
+			await b.stop();
+			const a = new Host("a");
+			a.write("opt/x");
+			a.receive(b);
+			a.breakApply = true;
+			await a.command();
+			if (step !== 0) setSystemTime(Date.now() + step * 1000);
+			await a.stop();
+			expect(a.state.base).toBeNull();
+			b.receive(a);
+			await b.command();
+			b.remove("opt/x");
+			await b.stop();
+			a.receive(b);
+			a.breakApply = false;
+			const warning = await a.command();
+			expect(warning).toContain("could not tell");
+			expect(warning).toContain("/opt/x");
+		});
 
 	it("an empty directory kept because it may have been deleted is named", async () => {
 		const [a, b] = await pair();

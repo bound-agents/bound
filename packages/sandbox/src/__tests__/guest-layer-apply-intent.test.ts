@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
@@ -62,6 +62,7 @@ function tmp(): string {
 	return d;
 }
 afterEach(() => {
+	setSystemTime();
 	for (const d of dirs.splice(0)) cleanupTmpDirSync(d);
 });
 
@@ -529,6 +530,84 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 		expect(second).toContain("next try");
 		writeFileSync(join(store.root, "clear-apply-alpine"), "");
 		expect(await sync.beforeCommand(vm)).toContain("cleared");
+	});
+
+	describe("the retry wait ignores wall-clock steps (#956)", () => {
+		const HOUR = 3_600_000;
+		const MINUTE = 60_000;
+
+		/** A pending apply or undo whose guest script fails every time and is counted. */
+		async function failing(kind: "apply" | "undo", options: Partial<GuestLayerSyncOptions>) {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const row = await originRow(store, randomBytes(1000), 1);
+			let current: GuestLayerRow | null = row;
+			const t = target(store, () => current);
+			t.g.dies(1);
+			expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+			if (kind === "undo") current = null;
+			// A restart: the pending apply is on disk, no backoff carried over.
+			const sync = t.make(options);
+			let tries = 0;
+			const vm = {
+				...t.vm,
+				run: (async (argv) => {
+					if (!argv[2]?.includes("apply.tar")) return t.g.run(argv);
+					tries++;
+					return { exitCode: 1, stdout: "", stderr: "script broke" };
+				}) as GuestRunner,
+			};
+			return { command: () => sync.beforeCommand(vm), tries: () => tries };
+		}
+
+		for (const kind of ["apply", "undo"] as const) {
+			for (const step of [-HOUR, HOUR])
+				it(`a failed ${kind} is retried on time after a ${step / 1000} s step`, async () => {
+					let elapsed = 5000;
+					const f = await failing(kind, { retryMinMs: MINUTE, monotonicNow: () => elapsed });
+					const wall = Date.now();
+					setSystemTime(wall);
+					expect(await f.command()).toContain("The next try is in 60 s.");
+					expect(f.tries()).toBe(1);
+
+					setSystemTime(wall + step);
+					expect(await f.command()).toContain("The next try is in 60 s.");
+					elapsed += MINUTE - 1;
+					setSystemTime(wall + step + MINUTE - 1);
+					expect(await f.command()).toContain("The next try is in 1 s.");
+					expect(f.tries()).toBe(1);
+
+					elapsed += 1;
+					setSystemTime(wall + step + MINUTE);
+					expect(await f.command()).toContain("The next try is in 120 s.");
+					expect(f.tries()).toBe(2);
+				});
+
+			it(`a failed ${kind} is not held up by a step back on the default clock`, async () => {
+				const f = await failing(kind, { retryMinMs: 0 });
+				await f.command();
+				setSystemTime(Date.now() - HOUR);
+				await f.command();
+				expect(f.tries()).toBe(2);
+			});
+
+			it(`a failed ${kind} is not retried early by a step forward on the default clock`, async () => {
+				const f = await failing(kind, { retryMinMs: HOUR });
+				await f.command();
+				setSystemTime(Date.now() + 2 * HOUR);
+				expect(await f.command()).toContain("The next try is in ");
+				expect(f.tries()).toBe(1);
+			});
+		}
+
+		it("the wait doubles up to 30 minutes", async () => {
+			let elapsed = 0;
+			const f = await failing("apply", { retryMinMs: undefined, monotonicNow: () => elapsed });
+			for (const seconds of [30, 60, 120, 240, 480, 960, 1800, 1800]) {
+				expect(await f.command()).toContain(`The next try is in ${seconds} s.`);
+				elapsed += seconds * 1000;
+			}
+			expect(f.tries()).toBe(8);
+		});
 	});
 
 	for (const skew of [-3600, 3600]) {

@@ -86,6 +86,8 @@ export interface GuestLayerSyncOptions {
 	onWarning?(message: string): void;
 	/** First wait before retrying a failed apply; doubles to {@link GUEST_LAYER_APPLY_RETRY_MAX_MS}. Default 30 s. */
 	retryMinMs?: number;
+	/** Elapsed-time clock for that wait; defaults to performance.now, which wall-clock steps do not move. */
+	monotonicNow?: () => number;
 	/** File calls of the state writer (tests inject failures). */
 	stateFileOps?: GuestLayerStateFileOps;
 }
@@ -168,7 +170,7 @@ export class GuestLayerSync {
 	/** Distro whose last onStop captured cleanly (or found nothing to capture). */
 	private readonly cleanStop = new Set<string>();
 	private lock: Promise<void> = Promise.resolve();
-	/** Per distro: no apply before `until` after a failure; `delay` doubles. */
+	/** Per distro: no apply or undo before `until` (on {@link monotonicNow}) after a failure; `delay` doubles. */
 	private readonly retry = new Map<string, { until: number; delay: number }>();
 	/** Per distro: the held paths {@link warnHeld} last named. */
 	private readonly toldHeld = new Map<string, string>();
@@ -453,9 +455,9 @@ export class GuestLayerSync {
 		}
 		const row = this.readRow(vm.distro);
 		if (!row && this.state(vm.distro).applying) {
-			const wait = this.retry.get(vm.distro);
-			if (wait && Date.now() < wait.until) {
-				this.pendingWarning(vm.distro, wait.until - Date.now(), true);
+			const wait = this.retryWait(vm.distro);
+			if (wait > 0) {
+				this.pendingWarning(vm.distro, wait, true);
 				return this.takeWarnings();
 			}
 			await this.locked(() => this.revertIntent(vm));
@@ -476,9 +478,9 @@ export class GuestLayerSync {
 			this.pendingWarning(vm.distro, null);
 			return this.takeWarnings();
 		}
-		const backoff = this.retry.get(vm.distro);
-		if (backoff && Date.now() < backoff.until) {
-			this.pendingWarning(vm.distro, backoff.until - Date.now());
+		const wait = this.retryWait(vm.distro);
+		if (wait > 0) {
+			this.pendingWarning(vm.distro, wait);
 			return this.takeWarnings();
 		}
 		await this.locked(() => this.apply(vm, row));
@@ -660,7 +662,17 @@ export class GuestLayerSync {
 			error instanceof GuestLayerLinkConflictError || error instanceof GuestLayerPathError;
 		const prev = fixable ? undefined : this.retry.get(distro);
 		const delay = prev ? Math.min(prev.delay * 2, GUEST_LAYER_APPLY_RETRY_MAX_MS) : min;
-		this.retry.set(distro, { until: Date.now() + delay, delay });
+		this.retry.set(distro, { until: this.monotonicNow() + delay, delay });
+	}
+
+	private monotonicNow(): number {
+		return (this.options.monotonicNow ?? (() => performance.now()))();
+	}
+
+	/** Milliseconds until a failed apply or undo of `distro` may run again; 0 or less when it may now. */
+	private retryWait(distro: string): number {
+		const retry = this.retry.get(distro);
+		return retry ? retry.until - this.monotonicNow() : 0;
 	}
 
 	private async apply(vm: GuestLayerVm, row: GuestLayerRow): Promise<void> {
