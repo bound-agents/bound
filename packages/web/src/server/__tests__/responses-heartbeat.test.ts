@@ -12,9 +12,14 @@ import {
 	ModelRouter,
 	OpenAICompatibleDriver,
 } from "@bound/llm";
-import { TypedEventEmitter } from "@bound/shared";
+import { type Logger, TypedEventEmitter } from "@bound/shared";
 import { llmErrorRelayMetadata } from "../../../../agent/src/relay-processor";
-import { createResponsesRoutes, inputToMessages, SseEmitter } from "../routes/responses";
+import {
+	createResponsesRoutes,
+	inputToMessages,
+	SseEmitter,
+	waitForRetry,
+} from "../routes/responses";
 
 // #997: every driver sends a heartbeat before it contacts the provider. These
 // tests run the real route over a real Anthropic driver with a scripted fetch,
@@ -106,10 +111,14 @@ function routerOf(...backends: LLMBackend[]): ModelRouter {
 }
 
 let db: Database;
+/** The retry waits the route asked for. No other timer in the process is counted (#1004). */
 let delays: number[];
 let onWait: (() => void) | undefined;
-let timers: ReturnType<typeof spyOn>;
-const realSetTimeout = globalThis.setTimeout;
+const wait: typeof waitForRetry = (ms, signal) => {
+	delays.push(ms);
+	onWait?.();
+	return waitForRetry(0, signal);
+};
 const bus = new TypedEventEmitter();
 
 beforeEach(() => {
@@ -118,22 +127,16 @@ beforeEach(() => {
 	applyMetricsSchema(db);
 	delays = [];
 	onWait = undefined;
-	// Every timer fires at once; `delays` keeps the retry waits that were asked for.
-	timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) => {
-		if (ms >= 1_000) {
-			delays.push(ms);
-			onWait?.();
-		}
-		return realSetTimeout(run, 0);
-	}) as unknown as typeof setTimeout);
 });
 afterEach(() => {
-	timers.mockRestore();
 	db.close();
 });
 
+const routes = (router: ModelRouter, logger?: Logger) =>
+	createResponsesRoutes(db, router, bus, SITE_ID, logger, undefined, undefined, undefined, wait);
+
 function post(router: ModelRouter, extra: Record<string, unknown> = {}, signal?: AbortSignal) {
-	return createResponsesRoutes(db, router, bus, SITE_ID).request("/", {
+	return routes(router).request("/", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ input: "hi", model: "m1", ...extra }),
@@ -249,7 +252,7 @@ async function withConnection(
 				else if (kind === "tls") socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
 				else if (kind === "reset after the headers") {
 					socket.write(HEAD);
-					realSetTimeout(() => socket.terminate(), 20);
+					setTimeout(() => socket.terminate(), 20);
 				}
 			},
 		},
@@ -405,6 +408,16 @@ describe("a retry that must not happen (#997)", () => {
 			status: "backoff",
 			consecutive_failures: 2,
 		});
+	});
+
+	it("counts only the retry wait, not another long timer (#1004)", async () => {
+		const { backend, state } = driver(() => {
+			clearTimeout(setTimeout(() => {}, 60_000));
+			return fail(503)();
+		}, ok);
+		await post(routerOf(backend));
+		expect(delays).toHaveLength(1);
+		expect(state.calls).toBe(2);
 	});
 
 	it("stops when another request cools the route down during the wait", async () => {
@@ -598,8 +611,18 @@ describe("local route health (#1000)", () => {
 
 		it("does not wait past the deadline for a refresh", async () => {
 			const { router, state } = setup(() => new Promise(() => {}), fail(401));
-			expect((await post(router)).status).toBe(502);
-			expect(delays).toEqual([30_000]);
+			// Only the refresh deadline fires early. If it were never set, the request would hang.
+			const realSetTimeout = globalThis.setTimeout;
+			const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+				run: () => void,
+				ms = 0,
+			) => realSetTimeout(run, ms === 30_000 ? 0 : ms)) as unknown as typeof setTimeout);
+			try {
+				expect((await post(router)).status).toBe(502);
+			} finally {
+				timers.mockRestore();
+			}
+			expect(delays).toEqual([]);
 			expect(state.calls).toBe(1);
 			expect(health(router).status).toBe("backoff");
 		});
@@ -889,7 +912,7 @@ describe("the status of a failed non-streaming request (#997)", () => {
 			const logger = { debug() {}, info() {}, warn() {}, error };
 			for (const stream of [false, true]) {
 				const router = routerOf(driver(fail(status, "Denied for org-secret")).backend);
-				const res = await createResponsesRoutes(db, router, bus, SITE_ID, logger).request("/", {
+				const res = await routes(router, logger).request("/", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ input: "hi", model: "m1", stream }),
@@ -943,7 +966,7 @@ describe("a relayed heartbeat (#997)", () => {
 		const deadline = Date.now() + 5_000;
 		while (requests().length <= index) {
 			if (Date.now() > deadline) throw new Error(`no relay request ${index}`);
-			await new Promise((resolve) => realSetTimeout(resolve, 5));
+			await new Promise((resolve) => setTimeout(resolve, 5));
 		}
 		return requests()[index];
 	}
@@ -978,7 +1001,7 @@ describe("a relayed heartbeat (#997)", () => {
 				write(stream_id, target_site_id, "stream_chunk", seq, { seq, chunks: [chunk] });
 				seq++;
 				// Let the route read the chunk before the next one arrives.
-				await new Promise((resolve) => realSetTimeout(resolve, 5));
+				await new Promise((resolve) => setTimeout(resolve, 5));
 			}
 			write(stream_id, target_site_id, "stream_end", seq, { seq, chunks: [] });
 		} catch (error) {

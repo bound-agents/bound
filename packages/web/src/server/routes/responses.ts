@@ -102,6 +102,7 @@ export function createResponsesRoutes(
 	topologyRole?: "hub" | "spoke",
 	inferenceTimeoutMs: number = resolveRelayConfig(undefined).inference_timeout_ms,
 	usageOptions: ResponsesUsageOptions = {},
+	wait: typeof waitForRetry = waitForRetry,
 ) {
 	const log = logger ?? createLogger("web", "responses");
 	const usageSource: ApiUsageSource = usageOptions.source ?? "http";
@@ -433,6 +434,7 @@ export function createResponsesRoutes(
 									? { model: current.modelId }
 									: { model: current.modelId, hosts: current.hosts.map((h) => h.host_name) },
 							signal: c.req.raw.signal,
+							wait,
 							log,
 						}),
 					),
@@ -1634,6 +1636,21 @@ function isTransientStatus(statusCode?: number): boolean {
 	);
 }
 
+/** Wait before a retry. Rejects as soon as `signal` aborts. */
+export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(resolve, ms);
+		signal?.addEventListener(
+			"abort",
+			() => {
+				clearTimeout(timer);
+				reject(signal.reason ?? new Error("aborted"));
+			},
+			{ once: true },
+		);
+	});
+}
+
 /**
  * Wrap a stream factory with bounded retry for transient upstream errors
  * (429, 500, 502, 503, 529). Only retries if NO output has been yielded
@@ -1652,6 +1669,7 @@ async function* withTransientRetry(
 		refreshCredential: (hasOutput: boolean) => Promise<boolean>;
 		describeRoute: () => Record<string, unknown>;
 		signal?: AbortSignal;
+		wait: typeof waitForRetry;
 		log: Logger;
 	},
 ): AsyncIterable<StreamChunk> {
@@ -1691,17 +1709,7 @@ async function* withTransientRetry(
 				statusCode: llmErr?.statusCode,
 				backoffMs: Math.round(backoff),
 			});
-			await new Promise<void>((resolve, reject) => {
-				const timer = setTimeout(resolve, backoff);
-				opts.signal?.addEventListener(
-					"abort",
-					() => {
-						clearTimeout(timer);
-						reject(opts.signal?.reason ?? new Error("aborted"));
-					},
-					{ once: true },
-				);
-			});
+			await opts.wait(backoff, opts.signal);
 			if (!opts.mayRetry()) throw err;
 			attempt++;
 		}

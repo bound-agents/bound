@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
 import type {
 	BackendCapabilities,
@@ -508,28 +508,26 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 	});
 
 	describe("a stated wait (#994)", () => {
-		/** Send one request with every timer firing at once, and return the delays asked for. */
+		/** Send one request without waiting, and return the retry waits asked for. */
 		async function request(backend: LLMBackend) {
-			const realSetTimeout = globalThis.setTimeout;
 			const delays: number[] = [];
-			const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-				run: () => void,
-				ms = 0,
-			) => {
-				delays.push(ms);
-				return realSetTimeout(run, 0);
-			}) as unknown as typeof setTimeout);
-			try {
-				const app = createResponsesRoutes(db, routerWith("m", backend), bus, SITE_ID);
-				const res = await app.request("/", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ input: "hi", model: "m" }),
-				});
-				return { status: res.status, text: await res.text(), delays };
-			} finally {
-				timers.mockRestore();
-			}
+			const app = createResponsesRoutes(
+				db,
+				routerWith("m", backend),
+				bus,
+				SITE_ID,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				async (ms) => void delays.push(ms),
+			);
+			const res = await app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ input: "hi", model: "m" }),
+			});
+			return { status: res.status, text: await res.text(), delays };
 		}
 		const failing = (status: number, retryAfterMs: number) =>
 			new StubBackend(() =>
@@ -571,7 +569,7 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 			const backend = failing(429, 30_001);
 			const { status, delays } = await request(backend);
 			expect(backend.calls).toBe(1);
-			expect(delays.filter((ms) => ms >= 1_000)).toEqual([]);
+			expect(delays).toEqual([]);
 			expect(status).toBe(429);
 		});
 
@@ -579,7 +577,7 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 			const backend = failing(status, 30_000);
 			const { delays } = await request(backend);
 			expect(backend.calls).toBe(3);
-			expect(delays.filter((ms) => ms === 30_000)).toHaveLength(2);
+			expect(delays).toEqual([30_000, 30_000]);
 		});
 	});
 });
