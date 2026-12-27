@@ -3874,12 +3874,17 @@ export class RelayProcessor {
 							eventBus: this.eventBus,
 						});
 						acknowledgeable = injected.acknowledgeable;
+						if (injected.input.length === 0) {
+							// Nothing claimed could be written, so there is nothing to answer (#962).
+							acknowledgeBatch(this.db, acknowledgeable);
+							return {};
+						}
 						const result = await this.runLocalLoop(
 							req,
 							localCtx,
 							shouldYield,
 							abortSignal,
-							isWarmPokeBatch(claimed),
+							isWarmPokeBatch(injected.input),
 						);
 						if (abortSignal.aborted) return {};
 						if (result.yielded) return { yielded: true };

@@ -826,37 +826,42 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					if (claimed.length === 0) return {};
 					const claimedIds = claimed.map((e) => e.message_id);
 
-					try {
-						// A notification can be claimed with the errand; the ack would drop it (#957).
-						acknowledgeable = injectTurnNotifications({
-							db: appContext.db,
-							siteId: appContext.siteId,
-							hostName: appContext.hostName,
-							threadId: thread_id,
-							claimed,
-							logger: appContext.logger,
-							eventBus: appContext.eventBus,
-						}).acknowledgeable;
+					// Until the errand is known to be unfinished, an error goes to the executor,
+					// which resets the claim and tries again. The catch below would report an
+					// errand that never started as failed (#962).
+					// A notification can be claimed with the errand; the ack would drop it (#957).
+					const injected = injectTurnNotifications({
+						db: appContext.db,
+						siteId: appContext.siteId,
+						hostName: appContext.hostName,
+						threadId: thread_id,
+						claimed,
+						logger: appContext.logger,
+						eventBus: appContext.eventBus,
+					});
+					acknowledgeable = injected.acknowledgeable;
 
-						// #950: once the parent has this aux's result the errand is finished. Its
-						// own seed (a crash before the ack below) or a client call settling late
-						// must not run it again. The result of a background tool the aux left
-						// running, a notification or a message is new input and still runs. A
-						// notification that could not be written is not input yet (#960).
-						const onlyFinishedWork = acknowledgeable.every(
-							(e) =>
-								e.message_id === seed.seedMessageId ||
-								(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
-						);
-						if (onlyFinishedWork && hasReported()) {
-							appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
-								threadId: thread_id,
-								parentThreadId: seed.parentThreadId,
-								parentCallId: seed.parentCallId,
-							});
-							acknowledgeBatch(appContext.db, acknowledgeable);
-							return { claimedIds };
-						}
+					// #950: once the parent has this aux's result the errand is finished. Its
+					// own seed (a crash before the ack below) or a client call settling late
+					// must not run it again. The result of a background tool the aux left
+					// running, a notification or a message is new input and still runs. A
+					// notification that could not be written is not input yet (#960).
+					const onlyFinishedWork = injected.input.every(
+						(e) =>
+							e.message_id === seed.seedMessageId ||
+							(e.event_type === TOOL_RESULT && !isBackgroundToolWake(e)),
+					);
+					if (onlyFinishedWork && hasReported()) {
+						appContext.logger.info("[agent] Ignoring late wake of a finished background aux", {
+							threadId: thread_id,
+							parentThreadId: seed.parentThreadId,
+							parentCallId: seed.parentCallId,
+						});
+						acknowledgeBatch(appContext.db, acknowledgeable);
+						return { claimedIds };
+					}
+
+					try {
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
 							finishParent(
@@ -1080,12 +1085,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 					const claimedIds = claimed.map((e) => e.message_id);
 
-					// Warm-poke detection (issue #10). A poke wakeup runs tool-less with
-					// clamped output — it exists only to re-read the cached prefix. We
-					// require EVERY claimed entry to be a warm poke: if a real user
-					// message or tool result was co-claimed, the turn must run normally
-					// with full tools.
-					const isCacheWarmPoke = isWarmPokeBatch(claimed);
 					let acknowledgeable = claimsWithoutNotifications(claimed);
 
 					try {
@@ -1105,6 +1104,23 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						});
 						const { turnStartAt } = injected;
 						acknowledgeable = injected.acknowledgeable;
+						if (injected.input.length === 0) {
+							// Nothing claimed could be written, so there is nothing to answer (#962).
+							appContext.logger.info("[agent] Skipping a turn with no new input", {
+								threadId: thread_id,
+							});
+							emitThreadIdle();
+							acknowledgeBatch(appContext.db, acknowledgeable);
+							handleMessageTracker.maybeCloseTurnIfIdle(appContext.db, thread_id, "ok");
+							return { claimedIds };
+						}
+
+						// Warm-poke detection (issue #10). A poke wakeup runs tool-less with
+						// clamped output — it exists only to re-read the cached prefix. Every
+						// claim the turn can read must be a warm poke: if a real user message
+						// or tool result was co-claimed, the turn must run normally with full
+						// tools. A notification that could not be written does not count (#962).
+						const isCacheWarmPoke = isWarmPokeBatch(injected.input);
 
 						const taskBinding = findLatestTaskSettingsForThread(appContext.db, thread_id);
 						// Use the same task > thread > default precedence as scheduler

@@ -42,6 +42,7 @@ import {
 	resolveDeferredToolResult,
 	TOOL_RESULT,
 	takeEarlyBackgroundResult,
+	unwrittenNotificationIds,
 	updateClaimedBy,
 } from "../dispatch";
 import { resetProcessingDurableWork } from "../durable-work";
@@ -1272,12 +1273,89 @@ describe("keepUnwrittenNotification (#960)", () => {
 		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(2);
 	});
 
-	it("is returned to pending by boot recovery", () => {
+	it("is returned to pending by boot recovery, on a new connection with nothing in memory", () => {
 		const threadId = randomUUID();
 		enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
 		for (const entry of claimPending(db, threadId, "host-1")) keepUnwrittenNotification(db, entry);
+
+		// The kept ids belong to the connection, so the next process has none.
+		db.close();
+		db = createDatabase(dbPath);
+		applySchema(db);
+		expect(unwrittenNotificationIds(db, threadId)).toBe("[]");
+		expect(hasPending(db, threadId)).toBe(false);
+
 		resetProcessingDurableWork(db, "local");
 		expect(listThreadsWithPendingDispatch(db)).toContain(threadId);
-		expect(claimPending(db, threadId, "host-1")).toHaveLength(1);
+		const claimed = claimPending(db, threadId, "host-1");
+		expect(claimed.map((e) => JSON.parse(e.event_payload ?? "").content)).toEqual(["steer"]);
+	});
+
+	function keep(threadId: string, content: string): string {
+		const id = enqueueNotification(db, threadId, { type: "proactive", content });
+		for (const entry of claimPending(db, threadId, "host-1")) keepUnwrittenNotification(db, entry);
+		return id;
+	}
+
+	it("claims kept and pending rows oldest first, whatever their state (#962)", () => {
+		const threadId = randomUUID();
+		const ids = [keep(threadId, "a"), keep(threadId, "b")];
+		for (const content of ["c", "d"])
+			ids.push(enqueueNotification(db, threadId, { type: "proactive", content }));
+		// Equal times fall back to insertion order; "c" is older than all of them.
+		db.run("UPDATE durable_work SET created_at = '2026-01-02T00:00:00.000Z'");
+		db.run(
+			"UPDATE durable_work SET created_at = '2026-01-01T00:00:00.000Z' WHERE json_extract(payload, '$.message_id') = ?",
+			[ids[2] as string],
+		);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual(
+			[2, 0, 1, 3].map((i) => ids[i] as string),
+		);
+	});
+
+	it("keeps a kept background result held while a scheduled run is live (#955, #962)", () => {
+		const threadId = randomUUID();
+		enqueueNotification(db, threadId, { type: "background_result" }, "background-result:aux-1");
+		for (const entry of claimPending(db, threadId, "host-1")) keepUnwrittenNotification(db, entry);
+		const release = holdBackgroundWakes(db, threadId);
+		enqueueMessage(db, "m1", threadId);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual(["m1"]);
+		release();
+		enqueueMessage(db, "m2", threadId);
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(2);
+	});
+
+	it("leaves a kept row for the next real turn when only cache-warm pokes woke the thread (#962)", () => {
+		const threadId = randomUUID();
+		const kept = keep(threadId, "steer");
+		const poke = enqueueNotification(db, threadId, { type: "cache_warm_poke" });
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([poke]);
+		enqueueMessage(db, "m1", threadId);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([kept, "m1"]);
+	});
+
+	it("finds pending and kept rows through an index (#962)", () => {
+		const threadId = randomUUID();
+		keep(threadId, "steer");
+		enqueueMessage(db, "m1", threadId);
+		const selects: string[] = [];
+		const query = db.query.bind(db);
+		db.query = ((sql: string) => {
+			if (/^\s*select/i.test(sql) && sql.includes("durable_work")) selects.push(sql);
+			return query(sql);
+		}) as typeof db.query;
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(2);
+		db.query = query;
+
+		const plan = selects.flatMap((sql) =>
+			(db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map(
+				(step) => step.detail,
+			),
+		);
+		const reads = plan.filter((detail) => detail.includes("durable_work"));
+		expect(reads).toEqual([
+			expect.stringContaining("USING INDEX idx_durable_work_claimable"),
+			expect.stringMatching(/USING INDEX sqlite_autoindex_durable_work_1 \(id=\?\)/),
+		]);
 	});
 });

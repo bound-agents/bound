@@ -42,12 +42,14 @@ import {
 	createDatabase,
 	enqueueMessage,
 	enqueueNotification,
+	enqueueToolResult,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
 	hasPending,
 	insertDurableWork,
 	insertRow,
 	readMessageMetadata,
+	resolveDeferredToolResult,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -1737,6 +1739,162 @@ describe("initServer — a notification that could not be written (#960)", () =>
 		await idle();
 		expect(runs).toBe(1);
 	});
+
+	describe("a turn with nothing to read (#962)", () => {
+		const note = { type: "proactive", content: "steer" };
+		let threadId: string;
+		let configs: Array<{ noTools?: boolean }>;
+		let appContext: AppContextLike;
+
+		const refuse = (when: string) =>
+			db.run(
+				`CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.role = 'developer' AND ${when} BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+			);
+		const states = () =>
+			(
+				db
+					.query(
+						"SELECT claim_state FROM durable_work WHERE json_extract(payload, '$.event_type') = 'notification' ORDER BY created_at, rowid",
+					)
+					.all() as Array<{ claim_state: string }>
+			).map((row) => row.claim_state);
+		const delivered = () =>
+			(
+				db
+					.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'developer'")
+					.all(threadId) as Array<{ content: string }>
+			).map((row) => row.content);
+		const wake = async () => {
+			appContext.eventBus.emit("notify:enqueued", { thread_id: threadId });
+			for (
+				let i = 0;
+				i < 200 && (hasPending(db, threadId) || result.threadExecutor.isActive(threadId));
+				i++
+			)
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		};
+
+		beforeEach(async () => {
+			threadId = randomUUID();
+			configs = [];
+			seedThread(db, siteId, threadId, "web", "operator");
+			appContext = makeAppContext(db, siteId);
+			const factory = (config: { noTools?: boolean }) => ({
+				run: async () => {
+					configs.push(config);
+					return { messagesCreated: 1, toolCallsMade: 0 };
+				},
+			});
+			result = await initServer(makeDeps(appContext, factory, makeRelayProcessor()));
+		});
+
+		it("is skipped, and the notification is retried at the next turn", async () => {
+			refuse("1");
+			enqueueNotification(db, threadId, note);
+			await wake();
+			expect(configs).toHaveLength(0);
+			expect(states()).toEqual(["processing"]);
+			expect(result.handleMessageTracker.listOpenTurns()).not.toContain(threadId);
+
+			db.run("DROP TRIGGER refuse");
+			enqueueMessage(db, randomUUID(), threadId);
+			await wake();
+			expect(configs).toHaveLength(1);
+			expect(delivered()).toEqual([formatNotification(note)]);
+			expect(states()).toEqual(["consumed"]);
+		});
+
+		for (const [name, enqueue] of [
+			["user message", () => enqueueMessage(db, randomUUID(), threadId)],
+			["tool result", () => enqueueToolResult(db, threadId, "call-1")],
+			[
+				"stored notification",
+				() => enqueueNotification(db, threadId, { type: "proactive", content: "other" }),
+			],
+		] as Array<[string, () => unknown]>) {
+			it(`still runs for a ${name} claimed with the unwritten notification`, async () => {
+				refuse("NEW.content LIKE '%steer'");
+				enqueueNotification(db, threadId, note);
+				enqueue();
+				await wake();
+				expect(configs).toHaveLength(1);
+				expect(configs[0]?.noTools).toBe(false);
+				expect(states()[0]).toBe("processing");
+			});
+		}
+
+		it("does not run for a cache-warm poke it could not write, and drops the poke", async () => {
+			refuse("1");
+			enqueueNotification(db, threadId, { type: "cache_warm_poke" });
+			await wake();
+			expect(configs).toHaveLength(0);
+			expect(states()).toEqual(["consumed"]);
+		});
+
+		for (const when of ["before", "with"] as const) {
+			it(`gives a poke no tools when an unwritten notification was claimed ${when} it`, async () => {
+				refuse("NEW.content LIKE '%steer'");
+				enqueueNotification(db, threadId, note);
+				if (when === "before") await wake();
+				const earlier = configs.length;
+				enqueueNotification(db, threadId, { type: "cache_warm_poke" });
+				await wake();
+				expect(configs.slice(earlier).map((config) => config.noTools)).toEqual([true]);
+				expect(states()).toEqual(["processing", "consumed"]);
+			});
+		}
+	});
+
+	for (const finished of [false, true]) {
+		it(`retries a ${finished ? "finished" : "new"} background errand's check after a read error (#962)`, async () => {
+			const [parentThreadId, auxThreadId, agentId] = [randomUUID(), randomUUID(), randomUUID()];
+			seedThread(db, siteId, parentThreadId, "web", "operator");
+			seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+			seedAgent(db, siteId, agentId);
+			seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId: "call-1", agentId });
+			if (finished)
+				resolveDeferredToolResult(db, parentThreadId, "call-1", "done earlier", false, siteId);
+
+			let runs = 0;
+			const agentLoopFactory: any = () => ({
+				run: async () => ({ messagesCreated: 0, toolCallsMade: 0 }),
+			});
+			agentLoopFactory.createAuxLoopRunner = () => async () => {
+				runs++;
+				return { summary: "done now" };
+			};
+			let faults = 0;
+			const query = db.query.bind(db);
+			db.query = ((sql: string) => {
+				// The first read of the parent's placeholder is the hasReported() check.
+				if (faults === 0 && sql.includes("$.aux_thread") && sql.startsWith("select")) {
+					faults++;
+					throw new Error("disk I/O error");
+				}
+				return query(sql);
+			}) as typeof db.query;
+			const appContext = makeAppContext(db, siteId);
+			result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+			for (
+				let i = 0;
+				i < 200 &&
+				(faults === 0 ||
+					hasPending(db, auxThreadId) ||
+					result.threadExecutor.isActive(auxThreadId));
+				i++
+			)
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 30));
+
+			expect(faults).toBe(1);
+			expect(runs).toBe(finished ? 0 : 1);
+			const reports = db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+				.all(parentThreadId);
+			expect(reports).toEqual([{ content: finished ? "done earlier" : "done now" }]);
+		});
+	}
 });
 
 // ---------------------------------------------------------------------------

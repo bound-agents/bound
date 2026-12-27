@@ -23,6 +23,7 @@ import {
 import { type LLMBackend, ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
 import { formatNotification } from "../notification-injection";
+import { redactThread } from "../redaction";
 import { RelayProcessor } from "../relay-processor";
 import { waitFor } from "./helpers";
 
@@ -447,6 +448,90 @@ describe("platform intake delivers queued notifications (#957)", () => {
 
 		expect(configs.map((config) => config.noTools === true)).toEqual([false, true]);
 		expect(configs[1]?.maxOutputTokens).toBe(16);
+	});
+
+	describe("when a notification cannot be written (#962)", () => {
+		const refuse = (when: string) =>
+			db.run(
+				`CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.role = 'developer' AND ${when} BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+			);
+		const notPoke = "NEW.content NOT LIKE '[cache-warm-poke]%'";
+		const idle = async (runs: number) => {
+			await waitFor(
+				() => seen.length >= runs && !executor.isActive(THREAD) && !hasPending(db, THREAD),
+			);
+			await Bun.sleep(20);
+		};
+
+		it("does not run a turn that has nothing new to read, and retries at the next turn", async () => {
+			refuse("1");
+			onRun = async (config, run) => {
+				if (run === 1) enqueueNotification(db, THREAD, proactive("late"));
+				return answer(config, run);
+			};
+			await intake();
+			await idle(1);
+			expect(seen).toEqual([[]]);
+			expect(states("notification")).toEqual(["processing"]);
+
+			db.run("DROP TRIGGER refuse");
+			await intake();
+			await idle(2);
+			expect(seen).toEqual([[], [formatNotification(proactive("late"))]]);
+			expect(states("notification")).toEqual(["consumed"]);
+		});
+
+		for (const when of ["before", "with"] as const) {
+			it(`keeps a poke without tools when the notification was claimed ${when} it`, async () => {
+				refuse(notPoke);
+				if (when === "before") enqueueNotification(db, THREAD, proactive("kept"));
+				onRun = async (config, run) => {
+					if (run === 1) {
+						if (when === "with") enqueueNotification(db, THREAD, proactive("kept"));
+						enqueueNotification(db, THREAD, { type: "cache_warm_poke" });
+					}
+					return answer(config, run);
+				};
+				await intake();
+				await idle(2);
+				expect(configs.map((config) => config.noTools === true)).toEqual([false, true]);
+				expect(states("notification")).toEqual(["processing", "consumed"]);
+
+				db.run("DROP TRIGGER refuse");
+				await intake();
+				await idle(3);
+				expect(seen[2]).toContain(formatNotification(proactive("kept")));
+				expect(configs[2]?.noTools === true).toBe(false);
+			});
+		}
+
+		it("drops a cache-warm poke it could not write", async () => {
+			refuse("1");
+			enqueueNotification(db, THREAD, { type: "cache_warm_poke" });
+			await intake();
+			await idle(1);
+			expect(states("notification")).toEqual(["consumed"]);
+
+			db.run("DROP TRIGGER refuse");
+			await intake();
+			await idle(2);
+			expect(seen).toEqual([[], []]);
+		});
+
+		it("retries a notification redacted while it was kept without its text (#958)", async () => {
+			refuse("1");
+			enqueueNotification(db, THREAD, proactive("the secret"));
+			await intake();
+			await idle(1);
+			expect(redactThread(db, THREAD, SITE).ok).toBe(true);
+
+			db.run("DROP TRIGGER refuse");
+			await intake();
+			await idle(2);
+			expect(developerRows()).toEqual([formatNotification(proactive("[redacted]"))]);
+			expect(broadcasts.join()).not.toContain("the secret");
+			expect(states("notification")).toEqual(["consumed"]);
+		});
 	});
 
 	it("leaves a held background result alone while a scheduled run is live (#955)", async () => {

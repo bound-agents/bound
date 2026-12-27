@@ -291,11 +291,13 @@ Two execution paths back deferred placeholders:
 A notification whose row could not be written is kept (`keepUnwrittenNotification`, #960). It stays `processing` and is remembered in memory, since the database has just refused a write:
 
 - **Retry:** the thread's next `claimPending` takes it along with whatever woke the thread, and an aux loop's drain takes it before the next model call. It never wakes the thread itself, does not count in `hasPending`, is not returned to `pending` by a yield or an executor error, and does not hold the turn's trace span open.
+- **Nothing else to read:** `injectTurnNotifications` returns the claims that give the turn something to read as `input`: messages, tool results and stored notifications. If it is empty, `handleThread` and platform intake skip the turn (#962).
+- **Cache-warm pokes:** a poke that could not be written is dropped, so its text cannot reach a later turn. A claim woken only by pokes leaves kept notifications for the next real turn, and a poke claimed with a notification that could not be written still runs without tools (#962).
 - **No further turn:** it waits for a restart, which returns it to `pending` and wakes the thread once. There is no timer, because by then the thread's loop may be running on another host.
 - **Foreground aux thread:** only its own loop can deliver it. Once that loop has finished, the row stays queued unless a loop runs on the thread again, like any notification that reaches a finished aux.
 - **Finished background aux:** an unwritten notification is not new input, so it does not run the errand again. It is delivered with the aux's next wake that can write it.
 
-A background errand is finished once its own placeholder is delivered or its seed carries `background_reported`. What a later wake does depends on what it claims (#950):
+A background errand is finished once its own placeholder is delivered or its seed carries `background_reported`. If that check fails, the error goes to the executor, which resets the claim and tries again; the errand is not reported as failed (#962). What a later wake does depends on what it claims (#950):
 
 - **The seed, or the result of a client call the loop awaited:** acknowledged without running the aux. Such a call is left over from before a restart, and answering it late or expiring it must not repeat the errand.
 - **The result of a background tool the aux left running:** runs the aux, which sees the result. The parent already has its report and gets no second one.

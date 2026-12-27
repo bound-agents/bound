@@ -16,7 +16,7 @@ import {
 	NOTIFICATION_TAG_PREFIX,
 	PROACTIVE_NOTIFICATION_PREFIX,
 } from "@bound/shared/notification-format";
-import { WARM_POKE_MARKER } from "./cache-warm-poke";
+import { isWarmPokeNotificationPayload, WARM_POKE_MARKER } from "./cache-warm-poke";
 
 /**
  * The payload's notification kind. Most producers set `type`; wake payloads
@@ -213,9 +213,17 @@ export interface ResolveDelegationMessageIdResult {
 	 * The claims to acknowledge once the turn ends. A notification whose row
 	 * could not be written is left out (#957) and kept for the thread's next claim
 	 * ({@link keepUnwrittenNotification}, #960), so it cannot spin the drain
-	 * loop. An unreadable payload can never be delivered, so it is kept in.
+	 * loop. An unreadable payload can never be delivered, so it is kept in, and
+	 * so is a cache-warm poke that could not be written: it is dropped, because
+	 * its text must not reach a later turn (#962).
 	 */
 	acknowledgeable: DispatchEntry[];
+	/**
+	 * The claims that give the turn something to read: every message and tool
+	 * result, and each notification whose row is stored. When it is empty the
+	 * turn has no new input and must not run (#962).
+	 */
+	input: DispatchEntry[];
 }
 
 /**
@@ -241,45 +249,52 @@ export function resolveDelegationMessageId(
 	const { db, siteId, hostName, threadId, claimed, logger, eventBus } = params;
 	const insertedMessageIds: string[] = [];
 	const acknowledgeable: DispatchEntry[] = [];
+	const input: DispatchEntry[] = [];
 	let firstRealMessageId: string | undefined;
 
 	for (const entry of claimed) {
-		let written = true;
-		if (entry.event_type === "notification" && entry.event_payload) {
-			try {
-				// Invariant #19: injected system-generated context uses role='developer'.
-				const messageId = injectNotificationMessage(
-					db,
-					siteId,
-					hostName,
-					threadId,
-					entry,
-					eventBus,
-					logger,
-				);
-				if (messageId) insertedMessageIds.push(messageId);
-			} catch (err) {
-				written = err instanceof SyntaxError;
-				if (!written) keepUnwrittenNotification(db, entry);
-				logger?.error("[notify] Failed to inject notification message", {
-					messageId: entry.message_id,
-					threadId,
-					error: formatError(err),
-				});
-			}
-		} else if (firstRealMessageId === undefined) {
+		if (entry.event_type !== "notification") {
 			// enqueueMessage / enqueueToolResult store the real messages.id
 			// in the dispatch payload's message_id, so it's safe to forward verbatim.
-			firstRealMessageId = entry.message_id;
+			firstRealMessageId ??= entry.message_id;
+			acknowledgeable.push(entry);
+			input.push(entry);
+			continue;
 		}
-		if (written) acknowledgeable.push(entry);
+		let keep = false;
+		let messageId: string | null = null;
+		try {
+			// Invariant #19: injected system-generated context uses role='developer'.
+			messageId = injectNotificationMessage(
+				db,
+				siteId,
+				hostName,
+				threadId,
+				entry,
+				eventBus,
+				logger,
+			);
+		} catch (err) {
+			keep = !(err instanceof SyntaxError) && !isWarmPokeNotificationPayload(entry.event_payload);
+			if (keep) keepUnwrittenNotification(db, entry);
+			logger?.error("[notify] Failed to inject notification message", {
+				messageId: entry.message_id,
+				threadId,
+				error: formatError(err),
+			});
+		}
+		if (messageId) {
+			insertedMessageIds.push(messageId);
+			input.push(entry);
+		}
+		if (!keep) acknowledgeable.push(entry);
 	}
 
 	const delegationMessageId =
 		firstRealMessageId ??
 		(insertedMessageIds.length > 0 ? insertedMessageIds[insertedMessageIds.length - 1] : "");
 
-	return { delegationMessageId, insertedMessageIds, acknowledgeable };
+	return { delegationMessageId, insertedMessageIds, acknowledgeable, input };
 }
 
 /**

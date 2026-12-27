@@ -917,7 +917,7 @@ export function findClientToolCallByRelayRequest(
 	);
 }
 
-type DispatchRow = { id: string; payload: string; created_at: string };
+type DispatchRow = { id: string; payload: string; created_at: string; position: number };
 
 /** Claim the selected rows, pending or kept unwritten, under fresh claim tokens. */
 function claimDispatchRows(
@@ -979,6 +979,15 @@ function forgetUnwritten(db: Database, threadId: string, entries: DispatchEntry[
 	if (ids.size === 0) threads.delete(threadId);
 }
 
+/** True for the wake of a cache-warm poke, whose turn runs without tools. */
+function isWarmPokeWake(row: DispatchRow): boolean {
+	const payload = parseObject(row.payload);
+	return (
+		payload.event_type === "notification" &&
+		parseObject(payload.event_payload).type === "cache_warm_poke"
+	);
+}
+
 function claimPendingWhere(
 	db: Database,
 	threadId: string,
@@ -990,20 +999,17 @@ function claimPendingWhere(
 	const now = new Date().toISOString();
 	db.exec("BEGIN IMMEDIATE");
 	try {
-		const rows = db
-			.query(
-				`SELECT id, payload, created_at, claim_state FROM durable_work
-				 WHERE ${scope} AND json_extract(payload, '$.thread_id') = ?
-				   AND (claim_state = 'pending'
-				     OR (claim_state = 'processing' AND id IN (SELECT value FROM json_each(?))))
-				   AND ${claimableNow(db, threadId)}
-				 ORDER BY created_at, rowid`,
-			)
-			.all(threadId, unwrittenNotificationIds(db, threadId)) as Array<
-			DispatchRow & { claim_state: string }
-		>;
-		// A notification kept from an earlier turn rides along but starts no turn (#960).
-		const wakes = rows.filter((row) => row.claim_state === "pending");
+		// Selected apart, so each finds its rows through an index: a claim holds the write lock (#962).
+		const select = (condition: string, ...params: string[]) =>
+			db
+				.query(
+					`SELECT id, payload, created_at, rowid AS position FROM durable_work
+					 WHERE ${scope} AND ${condition} AND json_extract(payload, '$.thread_id') = ?
+					   AND ${claimableNow(db, threadId)}
+					 ORDER BY created_at, rowid`,
+				)
+				.all(...params, threadId) as DispatchRow[];
+		const wakes = select("claim_state = 'pending'");
 		const held =
 			forTurn &&
 			(wakes.length === 0 ||
@@ -1011,6 +1017,21 @@ function claimPendingWhere(
 					(row) => (JSON.parse(row.payload) as DispatchWorkPayload).event_type === TOOL_RESULT,
 				) &&
 					hasPendingClientToolCalls(db, threadId)));
+		// A notification kept from an earlier turn rides along but starts no turn (#960). It
+		// needs a turn that can act on it, so cache-warm pokes leave it for the next one (#962).
+		const keptIds = unwrittenNotifications.get(db)?.get(threadId) ?? [];
+		const takesKept = !held && !(forTurn && wakes.every(isWarmPokeWake));
+		// One lookup per id: for a list, SQLite may scan every dispatch row instead.
+		const kept = takesKept
+			? [...keptIds].flatMap((id) => select("claim_state = 'processing' AND id = ?", id))
+			: [];
+		const rows = [...kept, ...wakes].sort((a, b) =>
+			a.created_at === b.created_at
+				? a.position - b.position
+				: a.created_at < b.created_at
+					? -1
+					: 1,
+		);
 		const entries = held ? [] : claimDispatchRows(db, rows, claimedBy, now);
 		db.exec("COMMIT");
 		forgetUnwritten(db, threadId, entries);
@@ -1028,7 +1049,8 @@ function claimPendingWhere(
  * them as 'processing' under a fresh claim token.
  * Skips client_tool_call entries — they wait for client execution.
  * Claims nothing while {@link hasPending} is holding tool results back. Also
- * takes notifications an earlier turn could not write (#960).
+ * takes notifications an earlier turn could not write (#960), unless only
+ * cache-warm pokes woke the thread (#962).
  */
 export function claimPending(db: Database, threadId: string, claimedBy: string): DispatchEntry[] {
 	return claimPendingWhere(db, threadId, claimedBy, EXECUTOR_SCOPE, true);
