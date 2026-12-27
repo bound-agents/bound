@@ -59,7 +59,7 @@ Bound splits turn execution across two packages so the response/tool cycle can b
 
 ### Agent Loop State Machine
 
-`AgentLoopState` and `VALID_TRANSITIONS` live in `packages/loop/src/types.ts`. A single `run()` invocation returns `AgentLoopResult` (`{ messagesCreated, toolCallsMade, filesChanged, outcome: LoopTerminalOutcome, error?, refusal?, yielded? }`), accumulating counters even when the run exits early. `refusal` is the alert text of a final reply that a safety filter stopped. Such a run is `completed` and sets no `error`, so the scheduler does not count a failure or retry it, and an aux reports as before. The scheduler stores the whole loop result, so `refusal` is also in the task's `result`. Only the turn report (`turn:ended`) reads it, as a failure.
+`AgentLoopState` and `VALID_TRANSITIONS` live in `packages/loop/src/types.ts`. A single `run()` invocation returns `AgentLoopResult` (`{ messagesCreated, toolCallsMade, filesChanged, outcome: LoopTerminalOutcome, error?, refusal?, yielded? }`), accumulating counters even when the run exits early. An `error` can be blank, so the scheduler counts a failure whenever one is set and stores a general text for a blank one (#1018). `refusal` is the alert text of a final reply that a safety filter stopped. Such a run is `completed` and sets no `error`, so the scheduler does not count a failure or retry it, and an aux reports as before. The scheduler stores the whole loop result, so `refusal` is also in the task's `result`. Only the turn report (`turn:ended`) reads it, as a failure.
 
 ```text
 IDLE -> HYDRATE_FS -> ASSEMBLE_CONTEXT -> LLM_CALL -> PARSE_RESPONSE

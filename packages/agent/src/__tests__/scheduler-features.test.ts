@@ -253,6 +253,144 @@ describe("Scheduler features", () => {
 		},
 	);
 
+	describe("runs that fail without an error message (#1018)", () => {
+		const BLANK_FAILURE = "The turn failed without an error message.";
+
+		/** Run one firing at its alert threshold; the clock is frozen, so no retry comes due. */
+		async function runOnce(
+			type: "deferred" | "cron" | "heartbeat" | "event",
+			run: () => Promise<AgentLoopResult>,
+			consecutiveFailures = 1,
+		): Promise<{ task: Task | null; advisories: string[]; alerts: string[] }> {
+			const taskId = randomUUID();
+			const threadId = randomUUID();
+			const startedAt = "2026-01-01T00:01:00.000Z";
+			const spec = {
+				deferred: "{}",
+				cron: '{"type":"cron","expression":"*/15 * * * *"}',
+				heartbeat: '{"interval_ms":1800000}',
+				event: "test:event",
+			}[type];
+			setSystemTime(new Date(startedAt));
+			try {
+				db.run(
+					`INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at)
+					 VALUES (?, 'system', 'scheduler', ?, ?, ?, ?)`,
+					[threadId, siteId, startedAt, startedAt, startedAt],
+				);
+				db.run(
+					`INSERT INTO tasks (id, type, status, trigger_spec, payload, thread_id, next_run_at, created_at,
+					 created_by, modified_at, consecutive_failures, alert_threshold)
+					 VALUES (?, ?, 'pending', ?, 'Test', ?, ?, ?, 'system', ?, ?, ?)`,
+					[
+						taskId,
+						type,
+						spec,
+						threadId,
+						startedAt,
+						startedAt,
+						startedAt,
+						consecutiveFailures,
+						consecutiveFailures + 1,
+					],
+				);
+				let task: Task | null = null;
+				eventBus.on("status:forward", ({ status }) => {
+					if (status === "idle") task = findTaskById(db, taskId);
+				});
+				const { stop } = new Scheduler(makeCtx(), () => ({ run })).start(10);
+				try {
+					await waitFor(() => task !== null);
+				} finally {
+					stop();
+				}
+				const advisories = db
+					.query<{ detail: string }, [string]>("SELECT detail FROM advisories WHERE detail LIKE ?")
+					.all(`Task ${taskId} has failed%`);
+				const alerts = db
+					.query<{ content: string }, [string]>(
+						"SELECT content FROM messages WHERE thread_id = ? AND role = 'alert'",
+					)
+					.all(threadId);
+				return {
+					task,
+					advisories: advisories.map((row) => row.detail.replace(taskId, "<id>")),
+					alerts: alerts.map((row) => row.content.replace(taskId, "<id>")),
+				};
+			} finally {
+				setSystemTime();
+				db.run("DELETE FROM advisories");
+				db.run("DELETE FROM messages WHERE thread_id = ?", [threadId]);
+				db.run("DELETE FROM threads WHERE id = ?", [threadId]);
+			}
+		}
+
+		const counts = { messagesCreated: 0, toolCallsMade: 0, filesChanged: 0 };
+
+		it.each([
+			["deferred", ""],
+			["deferred", " \n"],
+			["cron", ""],
+			["heartbeat", ""],
+			["event", ""],
+		] as const)("counts a %s run that returns the error %j as failed", async (type, error) => {
+			const { task, advisories } = await runOnce(type, async () => ({ ...counts, error }));
+			expect(task).toMatchObject({
+				status: "pending",
+				error: BLANK_FAILURE,
+				consecutive_failures: 2,
+				run_count: 1,
+			});
+			expect(advisories).toEqual([
+				`Task <id> has failed 2 consecutive times. Latest error: ${BLANK_FAILURE}`,
+			]);
+		});
+
+		it("leaves a one-shot run with a blank error failed once its retries are spent", async () => {
+			const { task } = await runOnce("deferred", async () => ({ ...counts, error: "" }), 2);
+			expect(task).toMatchObject({
+				status: "failed",
+				error: BLANK_FAILURE,
+				consecutive_failures: 3,
+			});
+		});
+
+		it.each(["deferred", "cron"] as const)(
+			"gives a %s run that throws a blank error a text in the row, advisory and alert",
+			async (type) => {
+				const { task, advisories, alerts } = await runOnce(type, async () => {
+					throw new Error("");
+				});
+				expect(task).toMatchObject({ error: BLANK_FAILURE, consecutive_failures: 2 });
+				expect(advisories).toEqual([
+					`Task <id> has failed 2 consecutive times. Latest error: ${BLANK_FAILURE}`,
+				]);
+				expect(alerts).toEqual([`Task <id> failed: ${BLANK_FAILURE}`]);
+			},
+		);
+
+		it.each([
+			["clean", { outcome: "completed" }],
+			["clean with an undefined error", { outcome: "completed", error: undefined }],
+			["parked", { outcome: "parked" }],
+			["cancelled", { outcome: "aborted" }],
+			["yielded", { outcome: "yielded", yielded: true }],
+		] as const)("still completes a %s run", async (_name, ending) => {
+			const result = { ...counts, ...ending } as AgentLoopResult;
+			for (const type of ["deferred", "cron"] as const) {
+				const { task, advisories, alerts } = await runOnce(type, async () => result);
+				expect(task).toMatchObject({
+					status: type === "cron" ? "pending" : "completed",
+					error: "",
+					consecutive_failures: 0,
+					run_count: 1,
+				});
+				expect(advisories).toEqual([]);
+				expect(alerts).toEqual([]);
+			}
+		});
+	});
+
 	it.each([
 		["cron", false, "pending", "2026-01-01T00:15:00.000Z"],
 		["cron", true, "failed", null],

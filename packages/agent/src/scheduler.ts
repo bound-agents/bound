@@ -8,6 +8,7 @@ import {
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	deleteResumeWait,
+	failureText,
 	findClusterConfigValueByKey,
 	findMessageById,
 	findTaskById,
@@ -2851,20 +2852,22 @@ export class Scheduler {
 					const resultStr = JSON.stringify(result);
 					const completedAt = new Date().toISOString();
 
-					if (result.error) {
+					// An error can be blank, so only its absence means that the run succeeded (#1018).
+					if (result.error !== undefined) {
+						const error = failureText(result.error);
 						rootSpan.addEvent("bound.scheduler.outcome", { "scheduler.outcome": "soft_failed" });
-						rootSpan.setStatus({ code: SpanStatusCode.ERROR, message: result.error });
+						rootSpan.setStatus({ code: SpanStatusCode.ERROR, message: error });
 						schedulerOutcome = "soft_failed";
 						this.ctx.logger.warn("[scheduler] Task soft-failed", {
 							taskId: task.id,
 							triggerSpec: task.trigger_spec,
 							type: task.type,
-							error: result.error,
+							error,
 							messagesCreated: result.messagesCreated,
 							toolCallsMade: result.toolCallsMade,
 						});
 
-						const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, result.error, {
+						const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, error, {
 							kind: "soft error",
 							result: resultStr,
 							completedAt,
@@ -2877,7 +2880,7 @@ export class Scheduler {
 							return;
 						}
 						if (newConsecutiveFailures === task.alert_threshold) {
-							this.triggerFailureAdvisory(task, result.error, newConsecutiveFailures);
+							this.triggerFailureAdvisory(task, error, newConsecutiveFailures);
 						}
 					} else {
 						const nextRunAt =
@@ -2951,7 +2954,7 @@ export class Scheduler {
 						);
 				}
 			} catch (error) {
-				const errorMsg = formatError(error);
+				const errorMsg = failureText(error);
 
 				this.ctx.logger.error("[scheduler] Task hard-failed", {
 					taskId: task.id,
