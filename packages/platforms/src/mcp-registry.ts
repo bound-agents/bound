@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	findThreadOwnerId,
+	hasLiveThreadRun,
 	insertDurableWork,
 	insertMessageRow,
 	listFreshRemotePlatforms,
@@ -512,9 +513,8 @@ export class PlatformMcpRegistry {
 	private readonly pollIntervalSeconds: number;
 	/** `status:forward` listener; installed with the first server, removed on shutdown. */
 	private statusListener: ((payload: StatusForwardPayload) => void) | null = null;
-	/** `task:status` / `task:completed` listeners that end activity for a finished task. */
+	/** `task:status` listener that ends activity for a task another host stopped running. */
 	private taskStatusListener: ((payload: EventMap["task:status"]) => void) | null = null;
-	private taskCompletedListener: ((payload: EventMap["task:completed"]) => void) | null = null;
 	/** External MCP servers offering the Events extension, keyed by mcp.json name. */
 	private externalServers = new Map<string, ExternalServerEntry>();
 	/** External servers whose `mcp-events:<name>` leadership this host holds. */
@@ -2189,12 +2189,8 @@ export class PlatformMcpRegistry {
 			if (payload.status === "running" || payload.status === "claimed") return;
 			this.forwardTaskIdle(payload.task_id);
 		};
-		const onTaskCompleted = (payload: EventMap["task:completed"]) =>
-			this.forwardTaskIdle(payload.task_id);
 		this.taskStatusListener = onTaskStatus;
-		this.taskCompletedListener = onTaskCompleted;
 		this.deps.eventBus.on("task:status", onTaskStatus);
-		this.deps.eventBus.on("task:completed", onTaskCompleted);
 	}
 
 	/**
@@ -2216,13 +2212,15 @@ export class PlatformMcpRegistry {
 
 	/**
 	 * Sends `idle` to every `message.received` subscription bound to a task
-	 * that stopped running. Covers an event turn that ran on another host:
-	 * its `status:forward` never reaches this host, but the synced task row
-	 * (`task:status`) or a local completion (`task:completed`) does.
+	 * whose synced row says it stopped running. Covers an event turn that ran on
+	 * another host: its `status:forward` never reaches this host, but the row
+	 * (`task:status`) does. A run that is live on the thread here keeps its
+	 * typing and sends its own idle when it ends (#985).
 	 */
 	private forwardTaskIdle(taskId: string): void {
 		for (const sub of this.activeSubscriptions.values()) {
 			if (sub.taskId !== taskId) continue;
+			if (hasLiveThreadRun(this.deps.db, sub.threadId)) continue;
 			this.sendActivity(sub, "idle");
 		}
 	}
@@ -2254,10 +2252,6 @@ export class PlatformMcpRegistry {
 		if (this.taskStatusListener) {
 			this.deps.eventBus.off("task:status", this.taskStatusListener);
 			this.taskStatusListener = null;
-		}
-		if (this.taskCompletedListener) {
-			this.deps.eventBus.off("task:completed", this.taskCompletedListener);
-			this.taskCompletedListener = null;
 		}
 		// Stop platform-connector subscriptions. External event servers keep
 		// theirs: they are governed by their own `mcp-events:<name>` leadership.

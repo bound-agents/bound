@@ -28,7 +28,9 @@ import {
 	readDurablePartsByStreamId,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
+	startThreadRun,
 	type ThreadExecutor,
+	type ThreadRun,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "@bound/core";
 import type {
@@ -3865,7 +3867,14 @@ export class RelayProcessor {
 		const executor = this.threadExecutor;
 		if (executor) {
 			enqueueMessage(this.db, req.messageId, req.threadId);
-			const attempt = () =>
+			// The turn shows the thread as busy from its first loop until it ends, also
+			// across a yield (#985).
+			let run: ThreadRun | undefined;
+			const endRun = (): void => {
+				run?.end();
+				run = undefined;
+			};
+			const executeOnce = () =>
 				executor.execute(
 					req.threadId,
 					async (shouldYield, abortSignal) => {
@@ -3892,6 +3901,10 @@ export class RelayProcessor {
 								// Held tool results go back to the queue (#966).
 								return { noTurn: true, yielded: injected.held.length > 0 };
 							}
+							// Reported for every batch, as handleThread does: a prompt the turn
+							// yielded to waits for an active status of its own.
+							run ??= startThreadRun(this.db, this.eventBus, req.threadId);
+							run.thinking();
 							const result = await this.runLocalLoop(
 								req,
 								localCtx,
@@ -3909,6 +3922,7 @@ export class RelayProcessor {
 							});
 							if (abortSignal.aborted) return {};
 							executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
+							endRun();
 							return result;
 						} catch (error) {
 							if (abortSignal.aborted) throw error;
@@ -3918,6 +3932,7 @@ export class RelayProcessor {
 								threadId: req.threadId,
 								error: error instanceof Error ? error.message : String(error),
 							});
+							endRun();
 							return {};
 						}
 					},
@@ -3925,12 +3940,19 @@ export class RelayProcessor {
 					undefined,
 					this.intakeRunPolicy,
 				);
-			await executor.drive(req.threadId, attempt);
+			// Every other exit: timeout, abort, drain, stop, or nothing left after a yield.
+			await executor.drive(req.threadId, () => executeOnce().finally(endRun));
 			return;
 		}
 
 		// Fallback: no executor (tests / standalone relay).
-		await this.runLocalLoop(req, localCtx);
+		const run = startThreadRun(this.db, this.eventBus, req.threadId);
+		try {
+			run.thinking();
+			await this.runLocalLoop(req, localCtx);
+		} finally {
+			run.end();
+		}
 	}
 
 	/**

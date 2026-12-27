@@ -25,7 +25,6 @@ import {
 	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
 	resolveTopologyRole,
-	routeNotificationWakeup,
 	routeRelayRequest,
 	runIntrospectResponseStamp,
 	selectWarmPokeTargets,
@@ -901,6 +900,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						return { claimedIds };
 					}
 
+					let run: ThreadRun | undefined;
 					try {
 						const agent = findAgentById(appContext.db, agentId);
 						if (!agent) {
@@ -958,6 +958,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							parentThreadId: seed.parentThreadId,
 							parentCallId: seed.parentCallId,
 						});
+						// The thread shows as busy until the runner settles, also after a
+						// timeout that it is slow to honour (#985).
+						run = startThreadRun(appContext.db, appContext.eventBus, thread_id);
+						run.thinking();
 						const result = await runner({
 							threadId: thread_id,
 							agentId: agent.id,
@@ -988,6 +992,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							);
 						}
 						return {};
+					} finally {
+						run?.end();
 					}
 				},
 				undefined,
@@ -1449,39 +1455,6 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}),
 				);
 			}
-		});
-
-		// Proactive notifications: trigger inference for task completions
-		appContext.eventBus.on("task:completed", ({ task_id, result }) => {
-			// `tasks` has no `name` column; label the task by its trigger spec, the
-			// same convention memory-with-source uses for `task_name`.
-			const task = appContext.db
-				.query("SELECT id, trigger_spec, thread_id FROM tasks WHERE id = ? AND deleted = 0")
-				.get(task_id) as { id: string; trigger_spec: string; thread_id: string | null } | null;
-
-			if (!task?.thread_id) return; // No thread to notify
-
-			const notificationPayload = {
-				type: "task_complete",
-				task_id: task.id,
-				task_name: task.trigger_spec,
-				result: result ?? "completed",
-				notification_id: randomUUID(),
-			};
-
-			// Route through the wakeup-host resolver (#91, #818): if the task's
-			// thread has a live session or a live loop on another host, the wakeup
-			// ships there instead of waking a second loop here. Local delivery
-			// emits notify:enqueued, which the listener below turns into
-			// handleThread — no direct call needed.
-			routeNotificationWakeup(
-				appContext.db,
-				appContext.eventBus,
-				appContext.siteId,
-				task.thread_id,
-				notificationPayload,
-				resolveTopologyRole(appContext.optionalConfig),
-			);
 		});
 
 		// Notify command: dispatch inference for proactive notifications

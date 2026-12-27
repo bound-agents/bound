@@ -1295,30 +1295,6 @@ describe("ClientConnection type and WS message schemas", () => {
 	});
 
 	describe("Task 6: Event name migration and thread:status push", () => {
-		it("should send task:updated instead of task_update", () => {
-			const eventBus = new TypedEventEmitter();
-			const testHandler = createWebSocketHandler({ eventBus });
-
-			const mockWs = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
-			testHandler.open(mockWs);
-
-			// Clear messages
-			(mockWs as unknown as MockWebSocket).messages = [];
-
-			// Emit task:completed event
-			eventBus.emit("task:completed", {
-				task_id: "task-123",
-				result: "success",
-			});
-
-			const messages = (mockWs as unknown as MockWebSocket).messages;
-			expect(messages).toHaveLength(1);
-			const taskMsg = messages[0] as Record<string, unknown>;
-			expect(taskMsg.type).toBe("task:updated");
-
-			testHandler.cleanup();
-		});
-
 		it("should send file:updated instead of file_update", () => {
 			const eventBus = new TypedEventEmitter();
 			const testHandler = createWebSocketHandler({ eventBus });
@@ -1435,16 +1411,9 @@ describe("ClientConnection type and WS message schemas", () => {
 			// Clear messages
 			(mockWs as unknown as MockWebSocket).messages = [];
 
-			// Emit task:completed and verify
-			eventBus.emit("task:completed", { task_id: "t1", result: null });
-			let messages = (mockWs as unknown as MockWebSocket).messages;
-			expect(messages.length).toBeGreaterThan(0);
-			expect((messages[0] as Record<string, unknown>).type).toBe("task:updated");
-
 			// Emit file:changed and verify
-			(mockWs as unknown as MockWebSocket).messages = [];
 			eventBus.emit("file:changed", { path: "/test", operation: "created" });
-			messages = (mockWs as unknown as MockWebSocket).messages;
+			let messages = (mockWs as unknown as MockWebSocket).messages;
 			expect(messages.length).toBeGreaterThan(0);
 			expect((messages[0] as Record<string, unknown>).type).toBe("file:updated");
 

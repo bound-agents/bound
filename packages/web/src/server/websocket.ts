@@ -788,10 +788,6 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		broadcastToThread(data.thread_id, { type: "message:created", data: outboundMessage });
 	};
 
-	const handleTaskCompleted = (data: { task_id: string; result: string | null }): void => {
-		broadcastAll({ type: "task:updated", data: { taskId: data.task_id, status: "completed" } });
-	};
-
 	const handleFileChanged = (data: {
 		path: string;
 		operation: "created" | "modified" | "deleted";
@@ -2758,7 +2754,6 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	// message:broadcast is used for assistant-response re-emit so it reaches
 	// WebSocket clients without re-triggering the agent loop handler.
 	eventBus.on("message:broadcast", handleMessageCreated);
-	eventBus.on("task:completed", handleTaskCompleted);
 	eventBus.on("file:changed", handleFileChanged);
 	eventBus.on("changelog:written", handleChangelogWritten);
 	eventBus.on("alert:created", handleAlertCreated);
@@ -3139,7 +3134,6 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		cleanup(): void {
 			eventBus.off("message:created", handleMessageCreated);
 			eventBus.off("message:broadcast", handleMessageCreated);
-			eventBus.off("task:completed", handleTaskCompleted);
 			eventBus.off("file:changed", handleFileChanged);
 			eventBus.off("changelog:written", handleChangelogWritten);
 			eventBus.off("alert:created", handleAlertCreated);

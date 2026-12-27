@@ -281,5 +281,5 @@ export {
 	UNWATCHED_RUN_DEADLINE_MS,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "./thread-executor";
-export { startThreadRun, type ThreadRun } from "./thread-status";
+export { hasLiveThreadRun, startThreadRun, type ThreadRun } from "./thread-status";
 export { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store";

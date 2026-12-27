@@ -1,7 +1,7 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { applySchema, insertRow } from "@bound/core";
+import { applySchema, insertRow, startThreadRun } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import { Server } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -249,7 +249,7 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		]);
 	});
 
-	it("sends idle when a bound task leaves running via task:status or task:completed", async () => {
+	it("sends idle when a synced row says a bound task left running", async () => {
 		await registry.registerServer("test-server", makeServer(received));
 		const a = bindHandle("thread-a", "ch-a");
 		const b = bindHandle("thread-b", "ch-b");
@@ -264,7 +264,7 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 			status: "failed",
 			thread_id: "thread-c",
 		});
-		bus.emit("task:completed", { task_id: b.task_id, result: null });
+		bus.emit("task:status", { task_id: b.task_id, status: "completed", thread_id: "thread-b" });
 		await sleep(20);
 
 		expect(received).toEqual([
@@ -286,12 +286,68 @@ describe("PlatformMcpRegistry — loop activity forwarding", () => {
 		expect(received).toEqual([]);
 	});
 
-	it("removes the task listeners on shutdown", async () => {
+	describe("a synced task row while a run is live here (#985)", () => {
+		const working = { params: { channel_id: "ch-a" }, state: "working" as const };
+		const idle = { params: { channel_id: "ch-a" }, state: "idle" as const };
+		const startRun = (threadId = "thread-a") => {
+			const run = startThreadRun(db, bus as unknown as TypedEventEmitter, threadId);
+			run.thinking();
+			return run;
+		};
+		let rowSaysPending: () => void;
+
+		beforeEach(async () => {
+			await registry.registerServer("test-server", makeServer(received));
+			const handle = bindHandle("thread-a", "ch-a");
+			await registry.activateSubscription(handle);
+			rowSaysPending = () =>
+				bus.emit("task:status", {
+					task_id: handle.task_id,
+					status: "pending",
+					thread_id: "thread-a",
+				});
+		});
+
+		it("leaves the idle to the run when the row arrives first", async () => {
+			const run = startRun();
+			rowSaysPending();
+			await sleep(20);
+			expect(received).toEqual([working]);
+			run.end();
+			await sleep(20);
+			expect(received).toEqual([working, idle]);
+		});
+
+		it("sends idle for the row once the run has ended", async () => {
+			startRun().end();
+			rowSaysPending();
+			await sleep(20);
+			expect(received).toEqual([working, idle, idle]);
+		});
+
+		it("waits for the last of two overlapping runs", async () => {
+			const [first, second] = [startRun(), startRun()];
+			first.end();
+			rowSaysPending();
+			await sleep(20);
+			expect(received).toEqual([working, working]);
+			second.end();
+			await sleep(20);
+			expect(received).toEqual([working, working, idle]);
+		});
+
+		it("is not held up by a run on another thread", async () => {
+			startRun("thread-other");
+			rowSaysPending();
+			await sleep(20);
+			expect(received).toEqual([idle]);
+		});
+	});
+
+	it("removes the task listener on shutdown", async () => {
 		await registry.registerServer("test-server", makeServer(received));
 		expect(bus.count("task:status")).toBe(1);
-		expect(bus.count("task:completed")).toBe(1);
 		await registry.shutdown();
 		expect(bus.count("task:status")).toBe(0);
-		expect(bus.count("task:completed")).toBe(0);
 	});
 });

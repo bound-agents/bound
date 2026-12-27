@@ -10,9 +10,9 @@
  *      Also the spurious-re-wake guard, the missing-stamp fail-safe, the
  *      missing-agent and missing-runner error paths.
  *
- *   2. The event-listener wiring (`task:completed` → notify route,
- *      `notify:enqueued` → handleThread, the client-tool expiry scan) — emitted
- *      on the real eventBus and asserted via observable DB / handler effects.
+ *   2. The event-listener wiring (`notify:enqueued` → handleThread, the
+ *      client-tool expiry scan) — emitted on the real eventBus and asserted via
+ *      observable DB / handler effects.
  *
  *   3. The platform MCP leader-election adapter (`mcpLeaderAdapter`
  *      connect/disconnect): a platforms.json with one zero-token connector makes
@@ -51,6 +51,7 @@ import {
 	insertRow,
 	readMessageMetadata,
 	resolveDeferredToolResult,
+	startThreadRun,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -985,6 +986,166 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		})();
 		expect(meta?.background_delivered).toBe(true);
 	});
+
+	describe("thread status (#985)", () => {
+		type Runner = (abortSignal: AbortSignal) => Promise<{ summary: string; error?: string }>;
+		const ok = { summary: "done" };
+		let ids: { parentThreadId: string; auxThreadId: string; callId: string; agentId: string };
+		let statuses: Array<[string, string]>;
+		let appContext: AppContextLike;
+		let runs: number;
+
+		async function until(condition: () => boolean): Promise<void> {
+			for (let i = 0; i < 200 && !condition(); i++) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			expect(condition()).toBe(true);
+		}
+
+		/** Boot, then queue the errand and wake its thread. */
+		async function dispatch(runner: Runner, backgroundAuxRunTimeoutMs?: number): Promise<void> {
+			const factory = {
+				createAuxLoopRunner:
+					({ abortSignal }: { abortSignal: AbortSignal }) =>
+					() => {
+						runs++;
+						return runner(abortSignal);
+					},
+			};
+			result = await initServer({
+				...makeDeps(appContext, factory, makeRelayProcessor()),
+				backgroundAuxRunTimeoutMs,
+			});
+			seedBackgroundAux(db, siteId, ids);
+			appContext.eventBus.emit("notify:enqueued", { thread_id: ids.auxThreadId });
+		}
+
+		/** A runner that stays live until `finish` is called. */
+		function heldRunner(): { runner: Runner; finish: () => void } {
+			let finish = () => {};
+			const held = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			return { runner: () => held.then(() => ok), finish: () => finish() };
+		}
+
+		const aux = () => statuses.filter(([id]) => id === ids.auxThreadId).map(([, s]) => s);
+		const settled = () => runs > 0 && !result.threadExecutor.isActive(ids.auxThreadId);
+
+		beforeEach(() => {
+			ids = {
+				parentThreadId: randomUUID(),
+				auxThreadId: randomUUID(),
+				callId: `call_${randomUUID().slice(0, 8)}`,
+				agentId: randomUUID(),
+			};
+			seedThread(db, siteId, ids.parentThreadId, "web", "operator");
+			seedThread(db, siteId, ids.auxThreadId, "web", "operator", ids.agentId);
+			seedAgent(db, siteId, ids.agentId);
+			appContext = makeAppContext(db, siteId);
+			statuses = [];
+			runs = 0;
+			appContext.eventBus.on("status:forward", (p) => statuses.push([p.thread_id, p.status]));
+		});
+
+		it("shows only the aux thread as busy while its errand runs", async () => {
+			const { runner, finish } = heldRunner();
+			await dispatch(runner);
+			await until(() => runs === 1);
+			// Nothing is reported for the parent, so its prompts and cancels are unaffected.
+			expect(statuses).toEqual([[ids.auxThreadId, "thinking"]]);
+			finish();
+			await until(settled);
+			expect(aux()).toEqual(["thinking", "idle"]);
+		});
+
+		it("stays busy when another run on the thread ends first", async () => {
+			const { runner, finish } = heldRunner();
+			await dispatch(runner);
+			await until(() => runs === 1);
+			const other = startThreadRun(db, appContext.eventBus, ids.auxThreadId);
+			other.end();
+			expect(aux()).toEqual(["thinking"]);
+			finish();
+			await until(settled);
+			expect(aux()).toEqual(["thinking", "idle"]);
+		});
+
+		it("leaves the idle to another run that ends last", async () => {
+			const { runner, finish } = heldRunner();
+			await dispatch(runner);
+			await until(() => runs === 1);
+			const other = startThreadRun(db, appContext.eventBus, ids.auxThreadId);
+			finish();
+			await until(settled);
+			expect(aux()).toEqual(["thinking"]);
+			other.end();
+			expect(aux()).toEqual(["thinking", "idle"]);
+		});
+
+		for (const [name, runner] of [
+			[
+				"throws",
+				async () => {
+					throw new Error("runner failed");
+				},
+			],
+			["returns an error", async () => ({ summary: "", error: "runner failed" })],
+		] as Array<[string, Runner]>) {
+			it(`goes idle when the errand ${name}`, async () => {
+				await dispatch(runner);
+				await until(settled);
+				expect(aux()).toEqual(["thinking", "idle"]);
+			});
+		}
+
+		it("does not stay busy when the agent's tool list cannot be read", async () => {
+			db.run("UPDATE agents SET tools = 'not json' WHERE id = ?", [ids.agentId]);
+			await dispatch(async () => ok);
+			await until(
+				() =>
+					findBackgroundPlaceholderDeliveryState(db, ids.parentThreadId, ids.callId)?.delivered ===
+						true && !result.threadExecutor.isActive(ids.auxThreadId),
+			);
+			expect(runs).toBe(0);
+			expect(aux().at(-1)).not.toBe("thinking");
+		});
+
+		it("goes idle after each timed-out attempt", async () => {
+			await dispatch(async (signal) => {
+				await new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+				return ok;
+			}, 25);
+			await until(() => runs === 2 && settled());
+			expect(aux()).toEqual(["thinking", "idle", "thinking", "idle"]);
+		});
+
+		it("stays busy until a runner that outlives a drain and stop settles", async () => {
+			const { runner, finish } = heldRunner();
+			await dispatch(runner);
+			await until(() => runs === 1);
+			result.threadExecutor.beginDrain();
+			result.threadExecutor.stop();
+			expect(aux()).toEqual(["thinking"]);
+			finish();
+			await until(settled);
+			expect(aux()).toEqual(["thinking", "idle"]);
+		});
+
+		it("reports nothing when the errand never starts", async () => {
+			db.run("UPDATE agents SET deleted = 1 WHERE id = ?", [ids.agentId]);
+			await dispatch(async () => ok);
+			await until(
+				() =>
+					findBackgroundPlaceholderDeliveryState(db, ids.parentThreadId, ids.callId)?.delivered ===
+					true,
+			);
+			expect(runs).toBe(0);
+			expect(aux()).toEqual([]);
+		});
+	});
 });
 
 describe("initServer — event listener wiring", () => {
@@ -1009,93 +1170,6 @@ describe("initServer — event listener wiring", () => {
 		result = undefined;
 		db.close();
 		cleanupTmpDir(tmpDir);
-	});
-
-	it("routes task:completed to a local task_complete notification labelled by trigger spec", async () => {
-		const threadId = randomUUID();
-		seedThread(db, siteId, threadId, "web", "operator");
-		const taskId = randomUUID();
-		const now = new Date().toISOString();
-		insertRow(
-			db,
-			"tasks",
-			{
-				id: taskId,
-				type: "cron",
-				status: "completed",
-				trigger_spec: "0 9 * * *",
-				thread_id: threadId,
-				created_at: now,
-				modified_at: now,
-				deleted: 0,
-			},
-			siteId,
-		);
-
-		const appContext = makeAppContext(db, siteId);
-		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-
-		const enqueued: string[] = [];
-		appContext.eventBus.on("notify:enqueued", ({ thread_id }) => enqueued.push(thread_id));
-
-		// Before the fix this handler queried a nonexistent `tasks.name` column
-		// and threw on every database.
-		expect(() =>
-			appContext.eventBus.emit("task:completed", { task_id: taskId, result: "ok" }),
-		).not.toThrow();
-
-		expect(enqueued).toContain(threadId);
-		const rows = db
-			.query("SELECT payload FROM durable_work WHERE kind = 'dispatch_message'")
-			.all() as { payload: string }[];
-		const notes = rows
-			.map(
-				(r) =>
-					JSON.parse(r.payload) as { thread_id: string; event_type: string; event_payload: string },
-			)
-			.filter((p) => p.thread_id === threadId && p.event_type === "notification")
-			.map((p) => JSON.parse(p.event_payload) as Record<string, unknown>);
-		expect(notes).toHaveLength(1);
-		expect(notes[0]).toMatchObject({
-			type: "task_complete",
-			task_id: taskId,
-			task_name: "0 9 * * *",
-			result: "ok",
-		});
-	});
-
-	it("ignores task:completed for a task with no thread", async () => {
-		const taskId = randomUUID();
-		const now = new Date().toISOString();
-		insertRow(
-			db,
-			"tasks",
-			{
-				id: taskId,
-				type: "deferred",
-				status: "completed",
-				trigger_spec: "5m",
-				thread_id: null,
-				created_at: now,
-				modified_at: now,
-				deleted: 0,
-			},
-			siteId,
-		);
-		const appContext = makeAppContext(db, siteId);
-		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
-		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
-
-		const enqueued: string[] = [];
-		appContext.eventBus.on("notify:enqueued", ({ thread_id }) => enqueued.push(thread_id));
-		appContext.eventBus.emit("task:completed", { task_id: taskId, result: null });
-
-		expect(enqueued).toEqual([]);
-		const count = db
-			.query("SELECT count(*) AS n FROM durable_work WHERE kind = 'dispatch_message'")
-			.get() as { n: number };
-		expect(count.n).toBe(0);
 	});
 
 	it("drives handleThread on notify:enqueued (no pending work is a safe no-op)", async () => {
