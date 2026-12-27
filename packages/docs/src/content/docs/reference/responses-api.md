@@ -156,6 +156,9 @@ The endpoint sends a heartbeat every 5 seconds while it waits for the first mode
 | Requested model is unavailable | `503` |
 | Streaming fails after the SSE response starts | Terminal `response.failed` event |
 
+Bound can retry a rate limit or server error before any output. It never waits more than
+30 seconds for a provider's stated reset. A rate limit with a longer wait is returned at once.
+
 ## Model resolution
 
 The endpoint uses the same model-resolution path as the agent loop. It checks local backends

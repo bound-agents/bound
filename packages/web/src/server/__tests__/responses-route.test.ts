@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { applySchema } from "@bound/core";
 import type {
 	BackendCapabilities,
@@ -8,7 +8,7 @@ import type {
 	LLMBackend,
 	StreamChunk,
 } from "@bound/llm";
-import { LLMError, ModelRouter } from "@bound/llm";
+import { GitHubCopilotDriver, LLMError, ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
 import { createResponsesRoutes } from "../routes/responses";
 
@@ -505,6 +505,87 @@ describe("POST /v1/responses — transient retry (real withTransientRetry/withFa
 		});
 		expect(calls).toBe(1);
 		expect(res.status).toBe(502);
+	});
+
+	describe("a stated wait (#994)", () => {
+		/** Send one request with every timer firing at once, and return the delays asked for. */
+		async function request(backend: LLMBackend) {
+			const realSetTimeout = globalThis.setTimeout;
+			const delays: number[] = [];
+			const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+				run: () => void,
+				ms = 0,
+			) => {
+				delays.push(ms);
+				return realSetTimeout(run, 0);
+			}) as unknown as typeof setTimeout);
+			try {
+				const app = createResponsesRoutes(db, routerWith("m", backend), bus, SITE_ID);
+				const res = await app.request("/", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ input: "hi", model: "m" }),
+				});
+				return { status: res.status, text: await res.text(), delays };
+			} finally {
+				timers.mockRestore();
+			}
+		}
+		const failing = (status: number, retryAfterMs: number) =>
+			new StubBackend(() =>
+				errorStream(new LLMError("No", "openai", status, undefined, retryAfterMs)),
+			);
+
+		it("does not wait for a long reset on a real driver's 503", async () => {
+			const driver = new GitHubCopilotDriver({
+				tokenManager: { getAccessToken: async () => "test" } as never,
+				model: "m",
+				contextWindow: 128_000,
+				account: { apiEndpoint: "https://api.copilot.test", login: "test" } as never,
+				fetch: (async (input: RequestInfo | URL) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (new URL(url).pathname === "/models") {
+						const supported_endpoints = ["/chat/completions"];
+						return Response.json({ data: [{ id: "m", supported_endpoints }] });
+					}
+					const error = { type: "overloaded_error", message: "Overloaded, resets in 2h" };
+					return Response.json({ error }, { status: 503 });
+				}) as unknown as typeof fetch,
+			});
+			// A relayed stream that fails at once arrives without the driver's heartbeat.
+			const backend = new StubBackend(async function* (params) {
+				for await (const chunk of driver.chat(params)) {
+					if (chunk.type !== "heartbeat") yield chunk;
+				}
+			});
+			const { status, text, delays } = await request(backend);
+			expect(Math.max(...delays)).toBeLessThanOrEqual(30_000);
+			expect(backend.calls).toBe(3);
+			expect(status).toBe(502);
+			expect(text).toContain("Overloaded");
+		});
+
+		it("retries another server error with the normal backoff", async () => {
+			const backend = failing(503, 30_001);
+			const { delays } = await request(backend);
+			expect(backend.calls).toBe(3);
+			expect(Math.max(...delays)).toBeLessThan(3_000);
+		});
+
+		it("returns a 429 with a long wait at once", async () => {
+			const backend = failing(429, 30_001);
+			const { status, delays } = await request(backend);
+			expect(backend.calls).toBe(1);
+			expect(delays.filter((ms) => ms >= 1_000)).toEqual([]);
+			expect(status).toBe(502);
+		});
+
+		it.each([429, 503])("still honours a short one on a %i", async (status) => {
+			const backend = failing(status, 30_000);
+			const { delays } = await request(backend);
+			expect(backend.calls).toBe(3);
+			expect(delays.filter((ms) => ms === 30_000)).toHaveLength(2);
+		});
 	});
 });
 

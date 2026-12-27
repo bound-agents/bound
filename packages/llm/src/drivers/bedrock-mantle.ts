@@ -56,6 +56,7 @@ import {
 	toModelMessages,
 	toToolSet,
 } from "../bridge";
+import { withUsageLimitResets } from "../bridge/usage-limit-frames";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
 import {
 	isMantleModelAvailable,
@@ -436,7 +437,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 				// Placeholder only; stripPlaceholderAnthropicApiKeyFetch removes it
 				// before SigV4 signing.
 				apiKey: "sigv4",
-				fetch: stripPlaceholderAnthropicApiKeyFetch(signedFetch),
+				fetch: withUsageLimitResets(stripPlaceholderAnthropicApiKeyFetch(signedFetch)),
 			});
 		} else {
 			// Build the openai Responses provider on the documented default prefix. A
@@ -454,7 +455,7 @@ export class BedrockMantleDriver implements LLMBackend, SupportsModelDiscovery {
 					// SigV4 supplies the real Authorization header; this sentinel only keeps
 					// the SDK from throwing on a missing key. It is overwritten on the wire.
 					apiKey: "sigv4",
-					fetch: signedFetch,
+					fetch: withUsageLimitResets(signedFetch),
 				});
 			this.openaiProvider = makeOpenAI(defaultBaseUrl);
 			// Recovery rebuilds the provider pointed at the ALTERNATE path prefix. An

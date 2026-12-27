@@ -29,6 +29,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import type { Logger } from "@bound/shared";
 import { streamText } from "ai";
 import { ANTHROPIC_ENVELOPE, toModelMessages, toToolSet } from "../bridge";
+import { withUsageLimitResets } from "../bridge/usage-limit-frames";
 import type { DriverFallbackSupport } from "../fallback-policy";
 import type {
 	BackendCapabilities,
@@ -238,7 +239,7 @@ export function createUmansAccount(config: {
 			name: PROVIDER_NAME,
 			baseURL,
 			apiKey: config.apiKey,
-			...(fetchImpl && { fetch: fetchImpl }),
+			fetch: withUsageLimitResets(fetchImpl),
 		});
 	};
 	return {

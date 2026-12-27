@@ -33,6 +33,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import type { Logger } from "@bound/shared";
 import { streamText } from "ai";
 import { ANTHROPIC_ENVELOPE, mapChunks, mapError, toModelMessages, toToolSet } from "../bridge";
+import { withUsageLimitResets } from "../bridge/usage-limit-frames";
 import type { DiscoveredModel, SupportsModelDiscovery } from "../catalog/discovery";
 import { parseAnthropicModelsList } from "../catalog/discovery-fetch";
 import type { CreditStep } from "../fallback-credit";
@@ -274,7 +275,7 @@ export class AnthropicDriver implements LLMBackend, SupportsModelDiscovery {
 		this.provider = createAnthropic({
 			apiKey: config.apiKey,
 			...(config.baseUrl && { baseURL: config.baseUrl }),
-			...(customFetch && { fetch: customFetch }),
+			fetch: withUsageLimitResets(customFetch),
 		});
 
 		if (this.isNamespace) {

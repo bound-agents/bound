@@ -1,15 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import {
 	AnthropicDriver,
+	BedrockMantleDriver,
 	ChatGptOAuthDriver,
 	GitHubCopilotDriver,
 	type LLMBackend,
 	LLMError,
 	OpenAICompatibleDriver,
 	OpenCodeGoDriver,
+	UmansDriver,
 } from "@bound/llm";
 import { classifyRouteError, isPayloadTooLargeError, isRouteFailure } from "@bound/loop";
 import { errorPayloadSchema } from "@bound/shared";
+import { createUmansAccount } from "../../../llm/src/drivers/umans";
 import { RouteHealth } from "../../../llm/src/route-health";
 import { decideRateLimitPark } from "../rate-limit-park";
 import { llmErrorRelayMetadata } from "../relay-processor";
@@ -107,6 +110,40 @@ const copilot =
 			}),
 		);
 
+const anthropic: Send = (response) =>
+	failure(
+		new AnthropicDriver({
+			apiKey: "test",
+			model: "test",
+			contextWindow: 128_000,
+			fetch: fetchOf(response),
+		}),
+	);
+
+const umans: Send = (response) => {
+	const account = createUmansAccount({ apiKey: "test", fetch: fetchOf(response) });
+	account.usageCache = { value: {}, fetchedAt: Date.now() };
+	return failure(new UmansDriver({ account, modelId: "umans-coder" }));
+};
+
+const mantle =
+	(providerMode: "anthropic" | "openai_responses"): Send =>
+	(response) =>
+		failure(
+			new BedrockMantleDriver({
+				region: "us-east-1",
+				model: providerMode === "anthropic" ? "anthropic.claude-sonnet-4-6" : "openai.gpt-5.4",
+				contextWindow: 128_000,
+				providerMode,
+				credentials: async () => ({ accessKeyId: "test", secretAccessKey: "test" }),
+				fetch: (async (input: RequestInfo | URL) => {
+					const signature = input instanceof Request ? input.headers.get("authorization") : null;
+					expect(signature).toStartWith("AWS4-HMAC-SHA256");
+					return response();
+				}) as unknown as typeof fetch,
+			}),
+		);
+
 // Each surface with the fields its SDK needs to accept an error frame.
 const surfaces: Array<[string, Send, Record<string, unknown>, Record<string, unknown>]> = [
 	["OpenAI-compatible", compatible, {}, {}],
@@ -127,6 +164,15 @@ const surfaces: Array<[string, Send, Record<string, unknown>, Record<string, unk
 		{ type: "server_error" },
 	],
 	["Copilot messages", copilot("/v1/messages"), { type: "error" }, { type: "api_error" }],
+	["direct Anthropic messages", anthropic, { type: "error" }, { type: "api_error" }],
+	["Umans messages", umans, { type: "error" }, { type: "api_error" }],
+	["Mantle messages", mantle("anthropic"), { type: "error" }, { type: "api_error" }],
+	[
+		"Mantle responses",
+		mantle("openai_responses"),
+		{ type: "error", sequence_number: 1 },
+		{ type: "server_error" },
+	],
 ];
 
 /** The error as the requesting host rebuilds it from the wire. */
@@ -299,14 +345,14 @@ it.each([
 
 describe("an error's own limit code beside another type (#990)", () => {
 	const numbered = surfaces.filter(([, , root]) => root.sequence_number === 1);
-	const anthropic = surfaces.filter(([name]) => name.endsWith("messages"));
+	const typed = surfaces.filter(([name]) => name.endsWith("messages"));
 
 	it.each(numbered)("parks where the SDK reads the code, %s", async (_name, send, root) => {
 		const error = { type: "request_too_large", code: "usage_limit_reached", message: "No" };
 		expectParked(await send(sse({ ...root, error: { ...error, ...RESET } })));
 	});
 
-	describe.each(anthropic)("%s", (_name, send, root) => {
+	describe.each(typed)("%s", (_name, send, root) => {
 		it.each(anthropicTypes.filter(([type]) => type !== "overloaded_error"))(
 			"a throttle code leaves a first frame its class and adds no reset: %s",
 			async (type, kind) => {
@@ -320,27 +366,14 @@ describe("an error's own limit code beside another type (#990)", () => {
 });
 
 describe("a provider that sends the stream marker itself (#990)", () => {
-	const direct: Send = (response) =>
-		failure(
-			new AnthropicDriver({
-				apiKey: "test",
-				model: "test",
-				contextWindow: 128_000,
-				fetch: fetchOf(response),
-			}),
+	it.each(surfaces)("gets no stream rules for an HTTP error, %s", async (_name, send) => {
+		const headers = { "x-bound-stream": "1" };
+		const error = await send(() =>
+			Response.json({ message: "Usage limit reached" }, { status: 500, headers }),
 		);
-
-	it.each([...surfaces, ["direct Anthropic", direct] as const])(
-		"gets no stream rules for an HTTP error, %s",
-		async (_name, send) => {
-			const headers = { "x-bound-stream": "1" };
-			const error = await send(() =>
-				Response.json({ message: "Usage limit reached" }, { status: 500, headers }),
-			);
-			expect(error.statusCode).toBe(500);
-			expectNotParked(error, "server");
-		},
-	);
+		expect(error.statusCode).toBe(500);
+		expectNotParked(error, "server");
+	});
 });
 
 // The frames each protocol sends before the first text arrives.
@@ -530,9 +563,44 @@ it("keeps a top-level code in response.failed (#990)", async () => {
 		...RESET,
 		response: { error: { message: "Slow down", code: "server_error" } },
 	};
-	for (const send of [codex, openCodeGo("responses"), copilot("/responses")]) {
+	const sends = [codex, openCodeGo("responses"), copilot("/responses"), mantle("openai_responses")];
+	for (const send of sends) {
 		expectParked(await send(sse(frame)));
 	}
+});
+
+// The SDK keeps only the code of a response.failed error, so its type was lost.
+describe("an oversized prompt named by the type in response.failed (#994)", () => {
+	const failed = (error: object, top = {}) =>
+		sse({
+			type: "response.failed",
+			sequence_number: 1,
+			...top,
+			response: { error: { type: "context_length_exceeded", message: "No", ...error } },
+		});
+	const routes: Array<[string, Send]> = [
+		["ChatGPT OAuth", codex],
+		["OpenCode Go", openCodeGo("responses")],
+		["Copilot", copilot("/responses")],
+		["Mantle", mantle("openai_responses")],
+	];
+
+	it.each(routes)("stays oversized beside a limit code, %s", async (_name, send) => {
+		for (const code of ["usage_limit_reached", "rate_limit_exceeded", "too_many_requests"]) {
+			expectNotParked(await send(failed({ code, ...RESET })), "payload_too_large");
+			expectNotParked(
+				await send(failed({ code }, { code: "usage_limit_reached", ...RESET })),
+				"payload_too_large",
+			);
+		}
+	});
+
+	it.each(routes)("leaves a rejected credential alone, %s", async (_name, send) => {
+		for (const code of ["authentication_error", "permission_error", "401", "403"]) {
+			const error = await send(failed({ code }));
+			for (const each of [error, relay(error)]) expect(classifyRouteError(each)).toBe("auth");
+		}
+	});
 });
 
 describe("an oversized request body in a frame (#990)", () => {

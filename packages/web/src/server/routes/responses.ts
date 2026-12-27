@@ -1401,6 +1401,8 @@ export class SseEmitter {
 
 const RESPONSES_MAX_TRANSIENT_RETRIES = 2;
 const RESPONSES_RETRY_BASE_MS = 1000;
+/** The longest stated wait to sit out while the caller's request stays open (#994). */
+const RESPONSES_MAX_RETRY_WAIT_MS = 30_000;
 
 function isTransientStatus(statusCode?: number): boolean {
 	if (statusCode === undefined) return false;
@@ -1417,7 +1419,9 @@ function isTransientStatus(statusCode?: number): boolean {
  * Wrap a stream factory with bounded retry for transient upstream errors
  * (429, 500, 502, 503, 529). Only retries if NO chunks have been yielded
  * yet — a mid-stream error cannot be retried without duplicating partial
- * output, so it re-throws. Respects Retry-After headers when present.
+ * output, so it re-throws. A stated wait of up to 30 s is respected. After a
+ * longer one a 429 is returned at once, since a retry would only hit the limit
+ * again. Any other error uses the normal backoff.
  */
 async function* withTransientRetry(
 	createStream: () => AsyncIterable<StreamChunk>,
@@ -1439,8 +1443,13 @@ async function* withTransientRetry(
 			const llmErr = err instanceof LLMError ? err : null;
 			if (!isTransientStatus(llmErr?.statusCode)) throw err;
 			if (opts.signal?.aborted) throw err;
-			const retryAfter = llmErr?.retryAfterMs;
-			const backoff = retryAfter ?? RESPONSES_RETRY_BASE_MS * 2 ** attempt + Math.random() * 500;
+			const stated = llmErr?.retryAfterMs;
+			const isTooLong = stated !== undefined && stated > RESPONSES_MAX_RETRY_WAIT_MS;
+			if (isTooLong && llmErr?.statusCode === 429) throw err;
+			const backoff =
+				stated === undefined || isTooLong
+					? RESPONSES_RETRY_BASE_MS * 2 ** attempt + Math.random() * 500
+					: stated;
 			opts.log.warn("RESPONSES_RETRY: transient error, retrying", {
 				attempt: attempt + 1,
 				maxRetries: opts.maxRetries,

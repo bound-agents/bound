@@ -51,7 +51,7 @@ function readReset(frame: Record<string, unknown>, error: Record<string, unknown
 function annotateFrame(frame: Record<string, unknown>, error: Record<string, unknown>): boolean {
 	let changed = false;
 	const status = readErrorStatus(frame);
-	if (hasContextLengthCode(frame)) return false;
+	if (hasContextLengthCode(frame)) return keepContextLength(frame, error);
 	const namesOtherCause = [error.type, error.code].some((v) => OTHER_CAUSE.test(String(v)));
 	// A code beside the error object gives way to what the error itself says.
 	const readsTopLevel = !namesOtherCause && (status === undefined || isLimitStatus(status));
@@ -87,6 +87,19 @@ function annotateFrame(frame: Record<string, unknown>, error: Record<string, unk
 	if (opening === undefined || !readsTopLevel || rejectsRequest(frame, error)) return changed;
 	const end = Math.min(opening.trimEnd().length, message.length);
 	error.message = message.slice(0, end) + note + message.slice(end);
+	return true;
+}
+
+/**
+ * The SDK drops the type of a `response.failed` error. An oversized prompt named
+ * there replaces a limit code, which would otherwise decide (#994).
+ */
+function keepContextLength(
+	frame: Record<string, unknown>,
+	error: Record<string, unknown>,
+): boolean {
+	if (frame.type !== "response.failed" || !findUsageLimitCode(frame)) return false;
+	error.code = "context_length_exceeded";
 	return true;
 }
 
