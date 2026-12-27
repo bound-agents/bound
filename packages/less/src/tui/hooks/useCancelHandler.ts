@@ -1,14 +1,17 @@
-import type { BoundClient } from "@bound/client";
+import { type BoundClient, cancelIncomplete, describeCancelResult } from "@bound/client";
 import { useApp, useInput } from "ink";
 import { useCallback, useEffect, useRef } from "react";
-import { CancelStateMachine } from "../../session/cancel";
+import { CancelStateMachine, RETRY_CANCEL_HINT } from "../../session/cancel";
+
+/** A cancel notice takes longer to read than a key hint. */
+const CANCEL_NOTICE_MS = 10_000;
 
 export interface UseCancelHandlerOptions {
 	client: BoundClient | null;
 	threadId: string;
 	abortAll: () => void;
 	dismissModal: () => boolean;
-	showHint: (message: string) => void;
+	showHint: (message: string, durationMs?: number) => void;
 	/** Shows a failed cancel. Like the other callbacks, only the first render's is used. */
 	showError: (message: string) => void;
 	onGracefulExit?: () => Promise<void>;
@@ -39,14 +42,11 @@ export function useCancelHandler({
 	if (!smRef.current) {
 		smRef.current = new CancelStateMachine(threadId, {
 			cancelThread: async (tid: string) => {
-				if (client) {
-					const result = await client.cancelThread(tid);
-					if (result?.run_stopped === false) {
-						showHint(
-							"No run was stopped on this host. The run may be a scheduled task, part of another thread's turn, or on another host.",
-						);
-					}
-				}
+				if (!client) return true;
+				const result = await client.cancelThread(tid);
+				const notice = describeCancelResult(result, RETRY_CANCEL_HINT);
+				if (notice) showHint(notice, CANCEL_NOTICE_MS);
+				return !cancelIncomplete(result);
 			},
 			abortInFlightTools: abortAll,
 			gracefulExit: async () => {

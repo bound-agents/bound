@@ -13,7 +13,7 @@ import {
 	assignQueuedClientToolCallConnection,
 	CLIENT_TOOL_CALL,
 	cancelClientToolCalls,
-	cancelToolResultWakes,
+	cancelQueuedWork,
 	claimPending,
 	claimPendingNotifications,
 	countProcessingClientToolCallsForConnection,
@@ -248,38 +248,47 @@ describe("tool results held for an outstanding client call (#947)", () => {
 		});
 	}
 
-	it("cancelToolResultWakes retires only that thread's tool_result wakes", () => {
+	it("cancelQueuedWork retires only that thread's messages and tool_result wakes", () => {
 		const threadId = randomUUID();
 		const other = randomUUID();
-		enqueueToolResult(db, threadId, "a");
-		enqueueToolResult(db, other, "a");
-		enqueueMessage(db, randomUUID(), threadId);
-		expect(cancelToolResultWakes(db, threadId)).toBe(1);
-		expect(claimPending(db, threadId, "host-1").map((e) => e.event_type)).toEqual(["user_message"]);
-		expect(hasPending(db, other)).toBe(true);
+		for (const id of [threadId, other]) {
+			enqueueToolResult(db, id, "a");
+			enqueueMessage(db, randomUUID(), id);
+		}
+		enqueueNotification(db, threadId, { type: "cache_warm_poke" });
+		expect(cancelQueuedWork(db, threadId)).toEqual({ queued: 1, claimed: 0, cancelled: [] });
+		expect(claimPending(db, threadId, "host-1")).toEqual([]);
+		expect(claimPending(db, other, "host-1")).toHaveLength(2);
 	});
 
-	it("cancelToolResultWakes retires a claimed wake, so a late release cannot bring it back (#978)", () => {
+	it("cancelQueuedWork retires claims, so a late release cannot bring them back (#978, #993)", () => {
 		const threadId = randomUUID();
 		const other = randomUUID();
-		const messageId = randomUUID();
 		for (const id of [threadId, other]) enqueueToolResult(db, id, "a");
-		enqueueMessage(db, messageId, threadId);
+		enqueueMessage(db, randomUUID(), threadId);
 		const note = enqueueNotification(db, threadId, { type: "proactive", content: "steer" });
-		const claimed = claimPending(db, threadId, "host-1");
-		expect(claimed).toHaveLength(3);
+		expect(claimPending(db, threadId, "host-1")).toHaveLength(3);
 		claimPending(db, other, "host-1");
 
-		expect(cancelToolResultWakes(db, threadId)).toBe(1);
-		// The message and the notification return to the queue; the result does not.
-		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(2);
-		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([
-			messageId,
-			note,
-		]);
-		// The cancelled run's own acknowledgement is stale and changes nothing.
-		acknowledgeBatch(db, claimed);
-		expect([messageId, note].map(stateOf)).toEqual(["processing", "processing"]);
+		expect(cancelQueuedWork(db, threadId)).toEqual({ queued: 0, claimed: 1, cancelled: [] });
+		// Only the notification returns to the queue, and it wakes nothing.
+		expect(resetProcessingDurableDispatchForThread(db, threadId)).toBe(1);
+		expect(hasPending(db, threadId)).toBe(false);
+		expect(listThreadsWithPendingDispatch(db)).toEqual([]);
+		expect(claimPending(db, threadId, "host-1")).toEqual([]);
+		expect(cancelQueuedWork(db, threadId)).toEqual({ queued: 0, claimed: 0, cancelled: [] });
+
+		// A poke leaves it for a turn that can act on it; a message takes it.
+		enqueueNotification(db, threadId, { type: "cache_warm_poke" });
+		const poke = claimPending(db, threadId, "host-1");
+		expect(poke).toHaveLength(1);
+		acknowledgeBatch(db, poke);
+		const later = randomUUID();
+		enqueueMessage(db, later, threadId);
+		expect(claimPending(db, threadId, "host-1").map((e) => e.message_id)).toEqual([note, later]);
+		// Released by that later turn, it is ordinary queued work again.
+		resetProcessingDurableDispatchForThread(db, threadId);
+		expect(listThreadsWithPendingDispatch(db)).toEqual([threadId]);
 		expect(resetProcessingDurableDispatchForThread(db, other)).toBe(1);
 	});
 });
@@ -1090,7 +1099,7 @@ describe("resolveDeferredToolResult", () => {
 			it("stores the result without a wake once the thread is cancelled", () => {
 				const threadId = randomUUID();
 				resolveAux(threadId, threadId, "early");
-				expect(cancelToolResultWakes(db, threadId)).toBe(1);
+				expect(cancelQueuedWork(db, threadId)).toEqual({ queued: 0, claimed: 0, cancelled: [] });
 				expect(take(threadId)?.content).toBe("early");
 				expect(hasPending(db, threadId)).toBe(false);
 			});

@@ -128,6 +128,11 @@ export interface SendMessageOptions {
 	 * Pass `null` to suppress stamping entirely.
 	 */
 	tzOffsetMinutes?: number | null;
+	/**
+	 * Called at most once, when a cancel dropped this message so that no turn answers it
+	 * (#993). Kept only for the last message sent on a thread. Older daemons never drop one.
+	 */
+	onCancelled?: () => void;
 }
 
 export interface RedactMessageResult {
@@ -384,8 +389,18 @@ export interface ThreadProvenanceResponse {
 export interface CancelResult {
 	cancelled: true;
 	thread_id: string;
-	/** False when the host that answered stopped no run or background tool. Absent from older daemons. */
+	/**
+	 * False when the host that answered stopped no run, waiting turn or background tool.
+	 * Absent from older daemons.
+	 */
 	run_stopped?: boolean;
+	/**
+	 * What was stopped: a `run`, a `waiting_turn` (for client calls or a usage limit), a
+	 * `background_tool`, or `queued_work` that will not start a turn. Absent from older daemons.
+	 */
+	stopped?: string[];
+	/** Steps that failed after the run was told to stop. Absent when none did. */
+	failed_steps?: string[];
 }
 
 /** Launch defaults a BMS MCP bundle's `manifest.json` proposes (#589). */

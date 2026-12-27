@@ -1,3 +1,4 @@
+export { cancelIncomplete, describeCancelResult } from "./cancel-notice.js";
 export type {
 	CredentialListResponse,
 	CredentialPruneKeysResponse,

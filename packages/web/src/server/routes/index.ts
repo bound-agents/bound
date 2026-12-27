@@ -74,6 +74,8 @@ export interface RoutesConfig {
 	activeLoops?: Set<string>;
 	/** Backs `POST /api/status/cancel/:threadId` (#987). Absent: the response omits `run_stopped`. */
 	cancelLiveRun?: import("../lib/handler-types").CancelLiveRun;
+	/** Called before a cancel retires queued work, so an errand is not dropped unreported (#993). */
+	reportCancelledErrand?: import("../lib/handler-types").ReportCancelledErrand;
 	emitToolCancel?: EmitToolCancel;
 	requestConsistency?: RequestConsistency;
 	/**
@@ -261,6 +263,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 				refreshModelsDev: config.refreshModelsDev,
 			},
 			config.cancelLiveRun,
+			config.reportCancelledErrand,
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),

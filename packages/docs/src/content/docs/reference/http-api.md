@@ -248,7 +248,7 @@ Notes on memory endpoints:
 | `POST /api/persona` | Update the cluster-wide persona (up to 64 KB) |
 | `GET /api/status` | Read host status |
 | `GET /api/status/network` | Read cluster network and sync status |
-| `POST /api/status/cancel/:threadId` | Cancel the run and background tools on a thread. `run_stopped` is `false` when this host stopped neither, for example because the run is a scheduled task, part of another thread's turn, or on another host |
+| `POST /api/status/cancel/:threadId` | Cancel the run, background tools and queued messages on a thread. Dropped messages stay in the thread but start no turn; queued notifications wait for the next turn. The optional body `{ "client_id", "last_seq" }` names the last message the caller sent, using the `client_id` and `client_seq` it put on its `message:send` frames; its later messages still run. Without a body, the run is stopped but messages that clients have queued still run. `run_stopped` is `true` when this host stopped a run, a background tool, or a turn waiting for client tool calls or a usage limit. It is `false` when it stopped none of these, for example because the run is a scheduled task, part of another thread's turn, or on another host. `stopped` lists what was stopped: `run`, `waiting_turn`, `background_tool`, `queued_work`. `failed_steps` appears when part of the cancel failed; send the request again to retry |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |
 
 To read a virtual file, percent-encode each path segment and keep the `/` separators.

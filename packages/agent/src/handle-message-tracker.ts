@@ -312,8 +312,8 @@ export class HandleMessageTracker {
 	 * the resumed handler reaches this probe, so they don't keep the cycle
 	 * open spuriously after the resumed handler completes its terminal turn.
 	 *
-	 * A notification kept because it could not be written waits for another turn,
-	 * so it is not counted (#960).
+	 * A notification that waits for another turn, because it could not be written
+	 * (#960) or the thread was cancelled (#993), is not counted.
 	 *
 	 * Returns true if the turn was closed, false otherwise.
 	 */
@@ -330,6 +330,7 @@ export class HandleMessageTracker {
 				   AND kind = 'dispatch_message'
 				   AND claim_state IN ('pending', 'processing')
 				   AND json_extract(payload, '$.thread_id') = ?
+				   AND json_extract(payload, '$.after_cancel') IS NULL
 				   AND id NOT IN (SELECT value FROM json_each(?))`,
 			)
 			.get(threadId, unwrittenNotificationIds(db, threadId)) as { pending: number } | null;

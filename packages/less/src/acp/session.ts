@@ -24,7 +24,12 @@ import {
 	type SessionUpdate,
 	type ToolCallStatus,
 } from "@agentclientprotocol/sdk";
-import type { BoundClient, ToolCallRequest, ToolCallResult } from "@bound/client";
+import {
+	type BoundClient,
+	describeCancelResult,
+	type ToolCallRequest,
+	type ToolCallResult,
+} from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import { legacyShellKind, type Message, type WsStreamChunk } from "@bound/shared";
 import type { ToolOutputEvent } from "@bound/shared/shell-output";
@@ -89,6 +94,8 @@ interface TurnState {
 	reject: (err: unknown) => void;
 	/** Set when the client sent `session/cancel` during this turn. */
 	cancelled: boolean;
+	/** True while this session's own cancel request is open; its answer settles the prompt. */
+	cancelling: boolean;
 	/** True once we've observed the daemon enter the active ("thinking") state. */
 	seenActive: boolean;
 	/** Whether the turn has already been resolved (idempotency guard). */
@@ -296,8 +303,14 @@ export class AcpSession {
 	 */
 	runPrompt(content: string | ContentBlock[]): Promise<PromptResponse> {
 		return new Promise<PromptResponse>((resolve, reject) => {
+			let turn: TurnState | null = null;
 			const accepted = this.deps.client.sendMessage(this.deps.sessionId, content, {
 				modelId: this.modelId ?? undefined,
+				// A cancel, maybe from another client, dropped this prompt: no turn will report
+				// on it (#993).
+				onCancelled: () => {
+					if (turn && this.turn === turn && !turn.cancelling) this.settleCancelled();
+				},
 			});
 			if (!accepted) {
 				throw RequestError.internalError(
@@ -308,10 +321,11 @@ export class AcpSession {
 			if (this.turn?.cancelled) this.settleCancelled();
 			else this.resolveTurn("cancelled");
 			if (this.lateOutput === "shown") this.lateOutput = "hidden";
-			this.turn = {
+			turn = {
 				resolve,
 				reject,
 				cancelled: false,
+				cancelling: false,
 				seenActive: false,
 				resolved: false,
 				alert: null,
@@ -321,6 +335,7 @@ export class AcpSession {
 				agentMessageId: null,
 				thoughtMessageId: null,
 			};
+			this.turn = turn;
 		});
 	}
 
@@ -415,16 +430,21 @@ export class AcpSession {
 	/**
 	 * Asks the daemon to abort the current turn and resolves its prompt once the daemon
 	 * has answered. The idle status can come much later: a scheduled run keeps the
-	 * thread busy (#981).
+	 * thread busy (#981). A cancel that stopped no run says so first (#993), unless the
+	 * session is closing or another prompt has started.
 	 */
-	async cancel(): Promise<void> {
+	async cancel(closing = false): Promise<void> {
 		const turn = this.turn;
-		if (turn) turn.cancelled = true;
+		if (turn) {
+			turn.cancelled = true;
+			turn.cancelling = true;
+		}
 		for (const controller of this.inFlightTools) {
 			controller.abort();
 		}
+		let notice: string | null;
 		try {
-			await this.deps.client.cancelThread(this.deps.sessionId);
+			notice = describeCancelResult(await this.deps.client.cancelThread(this.deps.sessionId));
 		} catch (error) {
 			this.deps.logger.error("acp_cancel_failed", {
 				sessionId: this.deps.sessionId,
@@ -432,6 +452,12 @@ export class AcpSession {
 			});
 			await this.reportFailedCancel(turn);
 			return;
+		}
+		if (notice && !closing && this.turn === turn) {
+			await this.send({
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: `\n\n${formatDaemonNotice(notice)}` },
+			});
 		}
 		if (turn && this.turn === turn) this.settleCancelled();
 		else if (this.lateOutput === "shown") this.lateOutput = "hidden";
@@ -481,7 +507,7 @@ export class AcpSession {
 
 	/** Cancels work and resolves any active prompt before the session is discarded. */
 	async close(): Promise<void> {
-		await this.cancel();
+		await this.cancel(true);
 		this.endShellCards(true);
 		this.resolveTurn("cancelled");
 	}

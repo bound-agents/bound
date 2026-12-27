@@ -726,17 +726,20 @@ describe("client tool results resume the thread (#947)", () => {
 			expect(states(node.db, "notification")).toEqual(["consumed"]);
 		}, 20_000);
 
-		it("a cancel keeps a user message queued before the result could be put back (#978)", async () => {
+		it("a cancel retires a user message queued before the result could be put back (#993)", async () => {
 			const node = await wakeWithUnwritableNote(refuseRelease);
 			node.sendUserMessage();
 			await node.cancel();
-			expect(states(node.db, "user_message")).toEqual(["consumed", "pending"]);
+			expect(states(node.db, "user_message")).toEqual(["consumed", "consumed"]);
 
 			node.db.run("DROP TRIGGER no_release");
 			await node.recovered();
+			expect(node.backend.turns).toHaveLength(1);
+
+			node.sendUserMessage();
+			await node.quiet();
 			expect(node.backend.turns).toHaveLength(2);
 			expect(node.backend.turns[1]).toContain("BYTES-a");
-			expect(states(node.db, "user_message")).toEqual(["consumed", "consumed"]);
 		}, 20_000);
 
 		it("a result put back resumes the turn when the outstanding call expires (#978)", async () => {

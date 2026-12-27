@@ -28,6 +28,7 @@ import {
 	hasInFlightClientToolCallsForConnection,
 	insertMessageRow,
 	insertRow,
+	isMessageCancelled,
 	listClientSessionIdsByConnectionId,
 	listLiveSatelliteClientToolsForUser,
 	listLiveThreadWorkspaceBindings,
@@ -329,6 +330,10 @@ const messageSendSchema = z.object({
 	// by Stage-5 annotation to render the user-message timestamp prefix in local
 	// wall-clock. Optional: absent for autonomous/task-driven user messages.
 	tz_offset: z.number().int().min(-840).max(840).optional(),
+	// The sending client and its number for this message, so a cancel can tell which
+	// messages came before it (#993). Absent from older clients.
+	client_id: z.string().min(1).max(100).optional(),
+	client_seq: z.number().int().positive().optional(),
 });
 
 const threadSubscribeSchema = z.object({
@@ -339,6 +344,8 @@ const threadSubscribeSchema = z.object({
 	 * the connection never becomes its tool session, even with tools configured.
 	 */
 	observe: z.boolean().optional(),
+	/** The last message this client sent here: say so again if a cancel dropped it (#993). */
+	awaiting: z.object({ client_id: z.string(), client_seq: z.number().int() }).optional(),
 });
 
 const threadUnsubscribeSchema = z.object({
@@ -926,6 +933,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	const handleRateLimitParked = (data: EventMap["llm:rate_limit_parked"]): void => {
 		broadcastToThread(data.thread_id, { type: "llm:rate_limit_parked", data });
 	};
+	const handleMessagesCancelled = (data: EventMap["messages:cancelled"]): void => {
+		broadcastToThread(data.thread_id, { type: "messages:cancelled", ...data });
+	};
+
 	const handleRateLimitParkCleared = (data: EventMap["llm:rate_limit_park_cleared"]): void => {
 		broadcastToThread(data.thread_id, { type: "llm:rate_limit_park_cleared", data });
 	};
@@ -1051,6 +1062,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			const count = countBackgroundToolCallsByThread(db, msg.thread_id);
 			if (conn.ws.readyState === 1) {
 				conn.ws.send(JSON.stringify({ type: "background:count", thread_id: msg.thread_id, count }));
+			}
+			if (msg.awaiting && isMessageCancelled(db, msg.thread_id, msg.awaiting)) {
+				sendFrame(conn, {
+					type: "messages:cancelled",
+					thread_id: msg.thread_id,
+					messages: [msg.awaiting],
+				});
 			}
 		}
 	}
@@ -1787,6 +1805,10 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				message,
 				thread_id: msg.thread_id,
 				trace_context: msg.trace_context,
+				order:
+					msg.client_id !== undefined && msg.client_seq !== undefined
+						? { client_id: msg.client_id, client_seq: msg.client_seq }
+						: "unnumbered",
 			});
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : "Unknown error";
@@ -2799,6 +2821,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 	eventBus.on("llm:fallback", handleLlmFallback);
 	eventBus.on("llm:rate_limit_parked", handleRateLimitParked);
 	eventBus.on("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
+	eventBus.on("messages:cancelled", handleMessagesCancelled);
 
 	// Terminal tabs (#613): every connection hears session-list changes so a
 	// second browser tab sees a shell opened or closed elsewhere.
@@ -3153,6 +3176,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			eventBus.off("llm:fallback", handleLlmFallback);
 			eventBus.off("llm:rate_limit_parked", handleRateLimitParked);
 			eventBus.off("llm:rate_limit_park_cleared", handleRateLimitParkCleared);
+			eventBus.off("messages:cancelled", handleMessagesCancelled);
 			stopTerminalListBroadcast();
 			for (const conn of clients.values()) {
 				for (const detach of conn.terminalAttachments.values()) detach();

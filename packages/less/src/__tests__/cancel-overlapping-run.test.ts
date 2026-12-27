@@ -220,7 +220,7 @@ describe("CancelStateMachine while the cancel request is open", () => {
 			{
 				cancelThread: async (id) => {
 					log.push("cancel");
-					await cancelThread(id);
+					return cancelThread(id);
 				},
 				abortInFlightTools: () => {},
 				gracefulExit: async () => void log.push("exit"),
@@ -266,6 +266,30 @@ describe("CancelStateMachine while the cancel request is open", () => {
 		time.now += 200;
 		await sm.onCtrlC();
 		expect(log).toEqual(["cancel", "error", "exit"]);
+	});
+
+	for (const ended of [false, true]) {
+		it(`retries a cancel that was only partly done, ${ended ? "after" : "before"} the turn ends (#993)`, async () => {
+			let complete = false;
+			const { sm, log, time } = machine((async () => complete) as never);
+			await sm.onCtrlC();
+			if (ended) sm.resetTurn();
+			time.now += 2_000;
+			complete = true;
+			await sm.onCtrlC();
+			sm.resetTurn();
+			time.now += 2_000;
+			await sm.onCtrlC();
+			expect(log).toEqual(["cancel", "cancel", "hint"]);
+		});
+	}
+
+	it("exits on a double press after a partly done cancel (#986, #993)", async () => {
+		const { sm, log, time } = machine((async () => false) as never);
+		await sm.onCtrlC();
+		time.now += 200;
+		await sm.onCtrlC();
+		expect(log).toEqual(["cancel", "exit"]);
 	});
 
 	it("does not report a failure once the turn has ended (#986)", async () => {

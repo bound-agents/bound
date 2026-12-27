@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { cancelRateLimitParkTasks } from "@bound/agent";
 import {
 	cancelClientToolCalls,
-	cancelToolResultWakes,
+	cancelQueuedWork,
 	compareAllTables,
 	countRunningTasks,
 	countUnsyncableLocalOnly,
@@ -13,6 +13,7 @@ import {
 	getPeerSiteId,
 	getPendingClientToolCalls,
 	getSiteId,
+	hasLaterTurn,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isHostFresh,
@@ -22,6 +23,7 @@ import {
 	listLiveClientSessionConnections,
 	listRemoteHostModelLiveness,
 	listSyncState,
+	noteCancelBoundary,
 	parseSyncCryptoStatus,
 } from "@bound/core";
 import {
@@ -32,12 +34,14 @@ import {
 	type TypedEventEmitter,
 } from "@bound/shared";
 import { Hono } from "hono";
+import { z } from "zod";
 import { traceApiStep } from "../lib/api-tracing";
 import type {
 	CancelLiveRun,
 	EmitToolCancel,
 	ForceSyncReconnect,
 	RefreshModelsDev,
+	ReportCancelledErrand,
 	RequestConsistency,
 } from "../lib/handler-types";
 import {
@@ -45,6 +49,12 @@ import {
 	disambiguateDisplayNames,
 	resolveModelDisplayName,
 } from "../lib/model-supply";
+
+/** The last message the cancelling client had sent, by its own count (#993). */
+const cancelBoundarySchema = z.object({
+	client_id: z.string().min(1).max(100),
+	last_seq: z.number().int().nonnegative(),
+});
 
 interface ModelInfo {
 	id: string;
@@ -86,6 +96,7 @@ export function createStatusRoutes(
 		refreshModelsDev?: RefreshModelsDev;
 	},
 	cancelLiveRun?: CancelLiveRun,
+	reportCancelledErrand?: ReportCancelledErrand,
 ) {
 	const log = logger ?? createLogger("@bound/web", "status");
 	const app = new Hono()
@@ -313,100 +324,105 @@ export function createStatusRoutes(
 			return c.json({ models: deduped, default: incompatibleDefault ? "" : defaultModel });
 		})
 
-		.post("/cancel/:threadId", (c) => {
+		.post("/cancel/:threadId", async (c) => {
+			const { threadId } = c.req.param();
+			// Older clients send no body, and so no boundary (#993).
+			const body = cancelBoundarySchema.safeParse(await c.req.json().catch(() => null));
+			const boundary = body.success ? body.data : undefined;
+			let live: ReturnType<CancelLiveRun> | undefined;
+			let aborted = false;
+			// Stop the run live on this host (#987). The executor stops a platform intake
+			// turn or a background aux run; agent:cancel stops an ordinary turn and the
+			// thread's background tools. In-flight relayed inference is cancelled by the
+			// loop's own relay cancel path. A run on another host is not reached.
+			const abortRun = (): void => {
+				aborted = true;
+				try {
+					live = cancelLiveRun?.(threadId);
+				} finally {
+					eventBus.emit("agent:cancel", { thread_id: threadId });
+				}
+			};
+			const failedSteps: string[] = [];
+			/** One failed step must not keep the others from running (#993). */
+			const attempt = <T>(step: string, fn: () => T): T | undefined => {
+				try {
+					return fn();
+				} catch (error) {
+					if (!failedSteps.includes(step)) failedSteps.push(step);
+					log.error(`[cancel] Step ${step} failed`, {
+						threadId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					return undefined;
+				}
+			};
 			try {
-				const { threadId } = c.req.param();
+				if (!findLiveThreadById(db, threadId)) {
+					return c.json({ error: "Thread not found" }, 404);
+				}
 
-				const thread = findLiveThreadById(db, threadId);
-
-				if (!thread) {
-					return c.json(
-						{
-							error: "Thread not found",
-						},
-						404,
+				if (boundary) noteCancelBoundary(db, threadId, boundary);
+				// The daemon can handle a message sent after this cancel first. If that message has
+				// started a turn, what is live now is not what the user cancelled (#993).
+				if (boundary && attempt("queued_work", () => hasLaterTurn(db, threadId, boundary))) {
+					const dropped = attempt("queued_work", () =>
+						cancelQueuedWork(db, threadId, boundary, true),
 					);
+					if (dropped?.cancelled.length) {
+						eventBus.emit("messages:cancelled", {
+							thread_id: threadId,
+							messages: dropped.cancelled,
+						});
+					}
+					return c.json({
+						cancelled: true,
+						thread_id: threadId,
+						run_stopped: false,
+						stopped: dropped?.queued ? ["queued_work"] : [],
+						...(failedSteps.length > 0 && { failed_steps: failedSteps }),
+					});
 				}
 
-				// Get siteId and hostName for message persistence
-				const localSiteId = getSiteId(db);
+				// Read pending client tool calls BEFORE aborting or expiring them: either can
+				// clear the rows tool:cancel needs.
+				const calls = attempt("client_calls", () => ({
+					pending: getPendingClientToolCalls(db, threadId),
+					// A call that a live run awaits says nothing about a stopped turn here: that run can
+					// be on another host, scheduled or nested, and goes on (#987).
+					holdTurn: hasPendingClientToolCalls(db, threadId),
+				}));
 
-				const hostNameValue = getHostMetaHostName(db) ?? "unknown";
+				// Before every write: a full disk must not keep the run going (#993).
+				attempt("abort", abortRun);
 
-				// Read pending client tool calls BEFORE expiring them: expiry clears the rows tool:cancel needs.
-				const pendingBefore = getPendingClientToolCalls(db, threadId);
-				// A call that a live run awaits says nothing about a stopped turn here: that run can
-				// be on another host, scheduled or nested, and goes on (#987).
-				const turnWaitedOnCalls = hasPendingClientToolCalls(db, threadId);
-
-				const cancelledToolCalls = cancelClientToolCalls(db, threadId);
-				// #947: results stored before the cancel were waiting on those calls;
-				// without this they would restart the thread now that none remain.
-				cancelToolResultWakes(db, threadId);
-
-				if (emitToolCancel && pendingBefore.length > 0) {
-					emitToolCancel(pendingBefore, threadId, "thread_canceled");
-				}
-
+				const expired = attempt("client_calls", () => cancelClientToolCalls(db, threadId));
+				// The abort may have expired some already, so count those read before it.
+				const cancelledToolCalls =
+					expired === undefined ? 0 : Math.max(expired, calls?.pending.length ?? 0);
 				if (cancelledToolCalls > 0) {
+					attempt("client_calls", () => {
+						if (calls) emitToolCancel?.(calls.pending, threadId, "thread_canceled");
+					});
 					log.info(
 						`[cancel] Expired ${cancelledToolCalls} pending client tool call(s) for thread ${threadId}`,
 					);
-
-					// Inject interruption notice if client tool calls were cancelled
-					insertMessageRow(
-						db,
-						{
-							id: randomUUID(),
-							thread_id: threadId,
-							role: "developer",
-							content:
-								"[Client tool calls cancelled] Pending client tool calls were cancelled by user request.",
-							model_id: null,
-							tool_name: null,
-							created_at: new Date().toISOString(),
-							modified_at: new Date().toISOString(),
-							host_origin: hostNameValue,
-							deleted: 0,
-							exit_code: null,
-							metadata: null,
-						},
-						localSiteId,
-					);
 				}
 
-				// Persist cancellation message per spec R-E14
-				const cancelMsgId = randomUUID();
-				const now = new Date().toISOString();
-				insertMessageRow(
-					db,
-					{
-						id: cancelMsgId,
-						thread_id: threadId,
-						role: "developer",
-						content: `Agent cancelled by user on host ${hostNameValue}`,
-						model_id: null,
-						tool_name: null,
-						created_at: now,
-						modified_at: now,
-						host_origin: hostNameValue,
-						deleted: 0,
-						exit_code: null,
-						metadata: null,
-					},
-					siteId,
-				);
+				// Nothing queued before the cancel may start a turn (#947, #993). An errand whose
+				// parent could not be told stays queued.
+				const work = attempt("queued_work", () => {
+					reportCancelledErrand?.(threadId);
+					return cancelQueuedWork(db, threadId, boundary);
+				});
+				if (work?.cancelled.length) {
+					eventBus.emit("messages:cancelled", { thread_id: threadId, messages: work.cancelled });
+				}
 
-				// Stop the run live on this host (#987). The executor stops a platform
-				// intake turn or a background aux run; agent:cancel stops an ordinary
-				// turn and the thread's background tools. In-flight relayed inference is
-				// cancelled by the loop's own relay cancel path. A run on another host is
-				// not reached, so the response says whether one was stopped here.
-				const runStopped = cancelLiveRun?.(threadId);
-				eventBus.emit("agent:cancel", { thread_id: threadId });
 				// #387: a cancel also drops a pending usage-limit resume so a parked
 				// turn never restarts on its own after the operator stopped it.
-				const cancelledResumes = cancelRateLimitParkTasks(db, siteId, threadId);
+				const cancelledResumes =
+					attempt("usage_limit_resume", () => cancelRateLimitParkTasks(db, siteId, threadId)) ?? [];
 				if (cancelledResumes.length > 0) {
 					eventBus.emit("llm:rate_limit_park_cleared", {
 						thread_id: threadId,
@@ -415,17 +431,62 @@ export function createStatusRoutes(
 					});
 				}
 
+				attempt("notice", () => {
+					const localSiteId = getSiteId(db);
+					const hostNameValue = getHostMetaHostName(db) ?? "unknown";
+					const addNotice = (content: string, writer: string): void => {
+						const now = new Date().toISOString();
+						insertMessageRow(
+							db,
+							{
+								id: randomUUID(),
+								thread_id: threadId,
+								role: "developer",
+								content,
+								model_id: null,
+								tool_name: null,
+								created_at: now,
+								modified_at: now,
+								host_origin: hostNameValue,
+								deleted: 0,
+								exit_code: null,
+								metadata: null,
+							},
+							writer,
+						);
+					};
+					if (cancelledToolCalls > 0) {
+						addNotice(
+							"[Client tool calls cancelled] Pending client tool calls were cancelled by user request.",
+							localSiteId,
+						);
+					}
+					// Persist cancellation message per spec R-E14
+					addNotice(`Agent cancelled by user on host ${hostNameValue}`, siteId);
+				});
+
+				// A turn that waits for client calls or a usage limit holds no run, but it is
+				// stopped here too.
+				const waitingTurn =
+					(calls?.holdTurn === true && cancelledToolCalls > 0) || cancelledResumes.length > 0;
+				// A live run's own claims are part of that run, not of the queue.
+				const queuedWork = work && (work.queued > 0 || (!live?.run && work.claimed > 0));
 				return c.json({
 					cancelled: true,
 					thread_id: threadId,
-					// A turn that waits for client calls or a usage limit holds no run, but it is
-					// stopped here too.
-					run_stopped:
-						runStopped === undefined
-							? undefined
-							: runStopped || turnWaitedOnCalls || cancelledResumes.length > 0,
+					...(live && {
+						run_stopped: live.run || live.backgroundTool || waitingTurn,
+						stopped: [
+							...(live.run ? ["run"] : []),
+							...(waitingTurn ? ["waiting_turn"] : []),
+							...(live.backgroundTool ? ["background_tool"] : []),
+							...(queuedWork ? ["queued_work"] : []),
+						],
+					}),
+					...(failedSteps.length > 0 && { failed_steps: failedSteps }),
 				});
 			} catch (error) {
+				if (!aborted) attempt("abort", abortRun);
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(
 					{

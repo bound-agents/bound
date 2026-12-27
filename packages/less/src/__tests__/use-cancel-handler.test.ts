@@ -87,6 +87,40 @@ describe("useCancelHandler", () => {
 
 		expect(showHint).toHaveBeenCalledWith(
 			expect.stringContaining("No run was stopped on this host"),
+			10_000,
+		);
+	});
+
+	it("says how to retry a cancel that was only partly done (#993)", async () => {
+		const mockClient = createMockClient();
+		mockClient.cancelThread = vi.fn(async () => ({
+			cancelled: true as const,
+			thread_id: "t1",
+			run_stopped: true,
+			stopped: ["run"],
+			failed_steps: ["queued_work"],
+		}));
+		const showHint = vi.fn();
+		let smRef: ReturnType<typeof useCancelHandler>["stateMachine"] | null = null;
+		function Harness() {
+			smRef = useCancelHandler({
+				client: mockClient as unknown as BoundClient,
+				threadId: "t1",
+				abortAll: vi.fn(),
+				dismissModal: () => false,
+				showHint,
+				showError: vi.fn(),
+			}).stateMachine;
+			return React.createElement(Text, null, "ok");
+		}
+		const { stdin } = render(React.createElement(Harness));
+		await tick();
+		if (smRef) smRef.turnActive = true;
+		stdin.write("\x03");
+		await tick();
+		expect(showHint).toHaveBeenCalledWith(
+			expect.stringContaining("Wait two seconds, then press Ctrl-C to try again."),
+			10_000,
 		);
 	});
 

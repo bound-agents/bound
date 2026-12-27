@@ -7,10 +7,13 @@ export type EmitToolCancel = (
 ) => void;
 
 /**
- * Stop the run live on a thread on this host. False when there is none here and no
- * background tool that the `agent:cancel` after it stops (#987).
+ * Stop the run live on a thread on this host, and say whether there was one (#987).
+ * `backgroundTool` is true when the `agent:cancel` after it stops a background tool.
  */
-export type CancelLiveRun = (threadId: string) => boolean;
+export type CancelLiveRun = (threadId: string) => { run: boolean; backgroundTool: boolean };
+
+/** Tell the parent of a cancelled background aux, unless it has the result already (#993). */
+export type ReportCancelledErrand = (threadId: string) => void;
 
 export type RequestConsistency = (
 	tables: string[],

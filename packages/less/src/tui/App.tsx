@@ -292,13 +292,13 @@ export function App({
 	}, [state.view]);
 
 	const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const showHint = useCallback((message: string) => {
+	const showHint = useCallback((message: string, durationMs = 2000) => {
 		setCtrlCHint(message);
 		if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
 		hintTimerRef.current = setTimeout(() => {
 			hintTimerRef.current = null;
 			setCtrlCHint(null);
-		}, 2000);
+		}, durationMs);
 	}, []);
 	useEffect(
 		() => () => {

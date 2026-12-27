@@ -1,11 +1,12 @@
 <script lang="ts">
-	import type {
-		LlmFallbackEvent,
-		LlmRateLimitParkClearedEvent,
-		LlmRateLimitParkedEvent,
-		LlmRefusalEvent,
-		ThreadDetail,
-		TurnProvenanceInfo,
+	import {
+		describeCancelResult,
+		type LlmFallbackEvent,
+		type LlmRateLimitParkClearedEvent,
+		type LlmRateLimitParkedEvent,
+		type LlmRefusalEvent,
+		type ThreadDetail,
+		type TurnProvenanceInfo,
 	} from "@bound/client";
 	import type { YardExecutionEvent } from "@bound/shared";
 	import { validateAttachment } from "@bound/shared/attachment-media";
@@ -746,11 +747,7 @@
 	async function handleCancel(): Promise<void> {
 		cancelNotice = null;
 		try {
-			const result = await client.cancelThread(threadId);
-			if (result.run_stopped === false) {
-				cancelNotice =
-					"No run was stopped on this host. The run may be a scheduled task, part of another thread's turn, or on another host.";
-			}
+			cancelNotice = describeCancelResult(await client.cancelThread(threadId));
 		} catch (error) {
 			console.error("Failed to cancel agent:", error);
 		}

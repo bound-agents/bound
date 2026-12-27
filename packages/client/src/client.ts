@@ -326,6 +326,14 @@ export class BoundClient {
 	private latestDaemonBuild: SessionWelcome | null = null;
 	private _connectionState: ConnectionState = "disconnected";
 	/**
+	 * This client's name for itself and the number of its last message, so that the daemon
+	 * can order a cancel against messages it may handle first (#993). No clock is involved.
+	 */
+	private readonly clientId = crypto.getRandomValues(new Uint32Array(4)).join("-");
+	private lastSeq = 0;
+	/** Per thread, the last message sent with `onCancelled`. */
+	private readonly awaiting = new Map<string, { seq: number; onCancelled: () => void }>();
+	/**
 	 * Long-lived tracing session for the current WS connection. Lazy-initialized
 	 * on the first `tool:call` that carries a trace_context, ended on disconnect /
 	 * ws.onclose. Holds one `TracerProvider` for the connection's lifetime
@@ -498,7 +506,7 @@ export class BoundClient {
 	subscribe(threadId: string, options?: { observe?: boolean }): void {
 		const observe = options?.observe === true;
 		this.subscriptions.set(threadId, observe);
-		this.sendWsMessage(subscribeFrame(threadId, observe));
+		this.subscribeTo(threadId, observe);
 	}
 
 	unsubscribe(threadId: string): void {
@@ -848,6 +856,11 @@ export class BoundClient {
 				return;
 			}
 
+			if (msg.type === "messages:cancelled") {
+				this.handleMessagesCancelled(msg);
+				return;
+			}
+
 			// Handle tool:cancel
 			if (msg.type === "tool:cancel") {
 				const reply = this.toolReplies.get(JSON.stringify([msg.thread_id, msg.call_id]));
@@ -906,6 +919,27 @@ export class BoundClient {
 		}
 	}
 
+	private handleMessagesCancelled(msg: Record<string, unknown>): void {
+		const threadId = String(msg.thread_id);
+		const waiting = this.awaiting.get(threadId);
+		const messages = msg.messages as Array<{ client_id: string; client_seq: number }>;
+		if (
+			waiting &&
+			messages.some((m) => m.client_id === this.clientId && m.client_seq === waiting.seq)
+		) {
+			this.awaiting.delete(threadId);
+			waiting.onCancelled();
+		}
+	}
+
+	private subscribeTo(threadId: string, observe: boolean): void {
+		const seq = this.awaiting.get(threadId)?.seq;
+		this.sendWsMessage({
+			...subscribeFrame(threadId, observe),
+			...(seq !== undefined && { awaiting: { client_id: this.clientId, client_seq: seq } }),
+		});
+	}
+
 	/** Best-effort preview for a call still owned by this socket. Never queues a retry. */
 	sendToolOutput(data: ToolOutputEvent): void {
 		const reply = this.toolReplies.get(JSON.stringify([data.thread_id, data.call_id]));
@@ -938,7 +972,7 @@ export class BoundClient {
 
 	private resendSubscriptions(): void {
 		for (const [threadId, observe] of this.subscriptions) {
-			this.sendWsMessage(subscribeFrame(threadId, observe));
+			this.subscribeTo(threadId, observe);
 		}
 		// Daemon-owned terminal sessions (#613) survive the socket; reattach them.
 		for (const [sessionId, size] of this.terminalAttachments) {
@@ -1111,6 +1145,8 @@ export class BoundClient {
 					type: "message:send",
 					thread_id: threadId,
 					content,
+					client_id: this.clientId,
+					client_seq: this.lastSeq + 1,
 					...(traceContext ? { trace_context: JSON.stringify(traceContext) } : {}),
 				};
 				if (options?.modelId) msg.model_id = options.modelId;
@@ -1131,6 +1167,14 @@ export class BoundClient {
 				}
 				return this.sendWsMessage(msg);
 			});
+			if (accepted) {
+				this.lastSeq++;
+				if (options?.onCancelled) {
+					this.awaiting.set(threadId, { seq: this.lastSeq, onCancelled: options.onCancelled });
+				} else {
+					this.awaiting.delete(threadId);
+				}
+			}
 			span.setStatus(
 				accepted
 					? { code: SpanStatusCode.OK }
@@ -1848,8 +1892,12 @@ export class BoundClient {
 		});
 	}
 
+	/** Messages this client sends after the call are not affected, whatever arrives first (#993). */
 	async cancelThread(threadId: string): Promise<CancelResult> {
-		return this.fetchJson(`/api/status/cancel/${encodeURIComponent(threadId)}`, { method: "POST" });
+		return this.json(`/api/status/cancel/${encodeURIComponent(threadId)}`, "POST", {
+			client_id: this.clientId,
+			last_seq: this.lastSeq,
+		});
 	}
 
 	async getMemoryGraph(): Promise<MemoryGraphResponse> {

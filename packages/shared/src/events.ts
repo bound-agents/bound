@@ -9,8 +9,24 @@ import type {
 	YardExecutionEvent,
 } from "./types.js";
 
+/** A client's name for itself and its number for a message it sent (#993). */
+export interface NumberedMessage {
+	client_id: string;
+	client_seq: number;
+}
+/** How a client message can be ordered against a cancel; older clients do not number theirs. */
+export type MessageOrder = NumberedMessage | "unnumbered";
+
 export interface EventMap {
-	"message:created": { message: Message; thread_id: string; trace_context?: string };
+	"message:created": {
+		message: Message;
+		thread_id: string;
+		trace_context?: string;
+		/** Set on a message a client sent (#993). */
+		order?: MessageOrder;
+	};
+	/** A cancel retired these messages, so no turn will answer them (#993). */
+	"messages:cancelled": { thread_id: string; messages: NumberedMessage[] };
 	/** Emitted after a local agent loop run to push the new assistant message to
 	 *  WebSocket clients without re-triggering the agent loop handler. */
 	"message:broadcast": { message: Message; thread_id: string };

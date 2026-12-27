@@ -13,6 +13,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	enqueueMessage,
+	enqueueNotification,
 	hasPending,
 	insertRow,
 	resetProcessingDurableDispatchForThread,
@@ -236,7 +237,12 @@ describe("cancelling a thread stops its live run (#987)", () => {
 		it("is aborted, and the thread is idle once it has stopped", async () => {
 			const done = intake();
 			await started(1);
-			expect(await cancel()).toEqual({ cancelled: true, thread_id: THREAD, run_stopped: true });
+			expect(await cancel()).toEqual({
+				cancelled: true,
+				thread_id: THREAD,
+				run_stopped: true,
+				stopped: ["run"],
+			});
 			expect(live(1).signal.aborted).toBe(true);
 			expect(statuses).toEqual(["thinking"]);
 			live(1).finish();
@@ -430,7 +436,202 @@ describe("cancelling a thread stops its live run (#987)", () => {
 		addThread(THREAD);
 		await boot();
 		startThreadRun(db, bus, THREAD).thinking();
-		expect(await cancel()).toEqual({ cancelled: true, thread_id: THREAD, run_stopped: false });
+		expect(await cancel()).toEqual({
+			cancelled: true,
+			thread_id: THREAD,
+			run_stopped: false,
+			stopped: [],
+		});
 		expect(statuses).toEqual(["thinking"]);
+	});
+
+	describe("work queued before the cancel (#993)", () => {
+		const send = (content = "hi"): string => {
+			const id = addMessage(THREAD, { content });
+			enqueueMessage(db, id, THREAD);
+			bus.emit("notify:enqueued", { thread_id: THREAD });
+			return id;
+		};
+		const note = (content: string) => {
+			enqueueNotification(db, THREAD, { type: "proactive", content });
+			bus.emit("notify:enqueued", { thread_id: THREAD });
+		};
+		const stored = (content: string) =>
+			db
+				.query("SELECT 1 FROM messages WHERE thread_id = ? AND content LIKE ? AND deleted = 0")
+				.all(THREAD, `%${content}%`).length;
+		const refuse = (name: string, condition: string) =>
+			db.run(
+				`CREATE TRIGGER ${name} BEFORE UPDATE ON durable_work WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+			);
+		const turns = () => runs.filter((r) => r.threadId === THREAD).length;
+		/** Let everything already due run. Backoffs are on the manual clock. */
+		const settle = async () => {
+			for (let i = 0; i < 30; i++) await new Promise((r) => setTimeout(r, 0));
+		};
+		const begin = async () => {
+			addThread(THREAD);
+			await boot();
+		};
+		/** A message sent after the cancel runs exactly one more turn. */
+		const laterMessageRuns = async () => {
+			const before = turns();
+			send("later");
+			await started(before + 1);
+			live(before + 1).finish();
+			await stopped();
+			await settle();
+			expect(turns()).toBe(before + 1);
+		};
+
+		for (const kind of ["an ordinary", "an intake"] as const) {
+			it(`a message queued behind ${kind} run starts no turn and stays in the thread`, async () => {
+				await begin();
+				if (kind === "an intake") void intake();
+				else send();
+				await started(1);
+				send("queued behind");
+				await cancel();
+				live(1).finish();
+				await stopped();
+				await settle();
+				expect(turns()).toBe(1);
+				expect(stored("queued behind")).toBe(1);
+				await laterMessageRuns();
+			});
+		}
+
+		it("a claimed message does not run again when the cancelled ordinary turn yields", async () => {
+			await begin();
+			send();
+			await started(1);
+			send("queued behind");
+			await cancel();
+			live(1).finish({ yielded: true });
+			await stopped();
+			await settle();
+			expect(turns()).toBe(1);
+			expect(statuses.at(-1)).toBe("idle");
+			await laterMessageRuns();
+		});
+
+		it("a message sent after the cancel runs once the cancelled run has stopped", async () => {
+			await begin();
+			send();
+			await started(1);
+			await cancel();
+			send("later");
+			live(1).finish();
+			await started(2);
+			live(2).finish();
+			await stopped();
+			expect(turns()).toBe(2);
+		});
+
+		it("neither a claimed nor a queued message runs after a restart", async () => {
+			await begin();
+			send();
+			await started(1);
+			send("queued behind");
+			await cancel();
+			expect(wouldRunAfterRestart()).toBe(false);
+			send("later");
+			expect(wouldRunAfterRestart()).toBe(true);
+		});
+
+		it("a message waiting out a backoff starts no turn when its timer fires", async () => {
+			await begin();
+			refuse("no_claim", "NEW.claim_state = 'processing'");
+			send("backing off");
+			await settle();
+			const result = await cancel();
+			db.run("DROP TRIGGER no_claim");
+			expect(timers.advance(250)).toBe(1);
+			await settle();
+			expect(turns()).toBe(0);
+			expect(stored("backing off")).toBe(1);
+			expect(result.run_stopped).toBe(false);
+			expect(result.stopped).toEqual(["queued_work"]);
+			await laterMessageRuns();
+		});
+
+		it("a queued notification waits for the next turn, also across a restart", async () => {
+			await begin();
+			send();
+			await started(1);
+			note("PING");
+			await cancel();
+			live(1).finish();
+			await stopped();
+			await settle();
+			expect(turns()).toBe(1);
+			expect(wouldRunAfterRestart()).toBe(false);
+			expect(stored("PING")).toBe(0);
+			await laterMessageRuns();
+			expect(stored("PING")).toBe(1);
+			expect(db.query("SELECT 1 FROM durable_work WHERE claim_state != 'consumed'").all()).toEqual(
+				[],
+			);
+		});
+
+		it("an errand that never started is dropped, and its parent is told once", async () => {
+			addThread(PARENT);
+			addThread(THREAD, AGENT);
+			insert("agents", { id: AGENT, name: "worker", persona: "p" });
+			await boot();
+			const seed = addMessage(THREAD, {
+				metadata: JSON.stringify({ background_parent: { thread_id: PARENT, call_id: CALL } }),
+			});
+			addMessage(PARENT, {
+				role: "tool_result",
+				content: "queued",
+				tool_name: CALL,
+				metadata: JSON.stringify({ background: 1 }),
+			});
+			refuse("no_claim", `NEW.claim_state = 'processing' AND NEW.payload LIKE '%${THREAD}%'`);
+			enqueueMessage(db, seed, THREAD);
+			bus.emit("notify:enqueued", { thread_id: THREAD });
+			await settle();
+			await cancel();
+			await cancel();
+			db.run("DROP TRIGGER no_claim");
+			timers.advance(250);
+			await started(1, PARENT);
+			await settle();
+			expect(turns()).toBe(0);
+			expect(auxCompleted).toBe(1);
+			expect(
+				db
+					.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+					.all(PARENT),
+			).toEqual([{ content: "Error: background auxiliary invocation was cancelled by the user" }]);
+		});
+
+		for (const [what, trigger, step] of [
+			[
+				"its notice",
+				"CREATE TRIGGER refuse_write BEFORE INSERT ON messages WHEN NEW.role = 'developer' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+				"notice",
+			],
+			[
+				"the queued work",
+				"CREATE TRIGGER refuse_write BEFORE UPDATE ON durable_work BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+				"queued_work",
+			],
+		] as const) {
+			it(`aborts the run and reports it when ${what} cannot be written`, async () => {
+				await begin();
+				send();
+				await started(1);
+				db.run(trigger);
+				const res = await fetch(
+					`http://localhost:${server.webServer?.port()}/api/status/cancel/${THREAD}`,
+					{ method: "POST" },
+				);
+				db.run("DROP TRIGGER refuse_write");
+				expect(live(1).signal.aborted).toBe(true);
+				expect(await res.json()).toMatchObject({ run_stopped: true, failed_steps: [step] });
+			});
+		}
 	});
 });

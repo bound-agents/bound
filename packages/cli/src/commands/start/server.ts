@@ -651,10 +651,17 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			},
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
-			cancelLiveRun: (threadId) => {
+			cancelLiveRun: (threadId) => ({
 				// `agent:cancel`, which follows, stops these.
-				const tools = agentLoopFactory.backgroundTools?.list(threadId) ?? [];
-				return threadExecutor.cancel(threadId) || tools.length > 0;
+				backgroundTool: (agentLoopFactory.backgroundTools?.list(threadId) ?? []).length > 0,
+				run: threadExecutor.cancel(threadId),
+			}),
+			reportCancelledErrand: (threadId) => {
+				if (!findThreadAgentIdById(appContext.db, threadId)?.agent_id) return;
+				const seed = findBackgroundAuxSeed(appContext.db, threadId);
+				if (!seed || !ownsBackgroundAux(appContext.db, appContext.siteId, seed)) return;
+				const { hasReported, finishParent } = backgroundAuxReport(threadId, seed);
+				if (!hasReported()) finishParent(AUX_CANCELLED_REPORT, true);
 			},
 			requestConsistency: (tables: string[]) => wsTransportHolder.requestConsistency(tables),
 			...(forceSyncReconnect && { forceSyncReconnect }),
@@ -747,26 +754,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			statusForwardCache.set(payload.thread_id, payload);
 		});
 
-		// #76: dispatcher-owned background aux execution. See the ownership comment
-		// in handleThread. Runs under the same thread-exclusive executor lock as
-		// ordinary dispatch, so a straggler tool_result wakeup (an inline client
-		// tool acking late) cannot start a second loop on the thread mid-run.
-		const runBackgroundAuxThread = async (
+		const AUX_CANCELLED_REPORT = "Error: background auxiliary invocation was cancelled by the user";
+		/** Whether a background aux's parent has its result, and how to give it one. */
+		const backgroundAuxReport = (
 			thread_id: string,
-			agentId: string,
-			seed: {
-				seedMessageId: string;
-				parentThreadId: string;
-				parentCallId: string;
-				seededAt: string;
-				instructions: string;
-				timeoutAttempts: number;
-				effort?: string;
-			},
-		): Promise<boolean> => {
-			let acknowledgeable: DispatchEntry[] = [];
-			/** This attempt's outcome is decided: a cancel and a timeout can both reach it (#987). */
-			let settled = false;
+			seed: { parentThreadId: string; parentCallId: string; seededAt: string },
+		) => {
 			// The parent may reuse a call ID, so its placeholder is matched to this aux (#950).
 			const owner = { auxThread: thread_id, since: seed.seededAt };
 			const findPlaceholder = () =>
@@ -845,6 +838,30 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				// stranded the pending entry until an unrelated message arrived.
 				appContext.eventBus.emit("notify:enqueued", { thread_id: seed.parentThreadId });
 			};
+			return { hasReported, finishParent };
+		};
+
+		// #76: dispatcher-owned background aux execution. See the ownership comment
+		// in handleThread. Runs under the same thread-exclusive executor lock as
+		// ordinary dispatch, so a straggler tool_result wakeup (an inline client
+		// tool acking late) cannot start a second loop on the thread mid-run.
+		const runBackgroundAuxThread = async (
+			thread_id: string,
+			agentId: string,
+			seed: {
+				seedMessageId: string;
+				parentThreadId: string;
+				parentCallId: string;
+				seededAt: string;
+				instructions: string;
+				timeoutAttempts: number;
+				effort?: string;
+			},
+		): Promise<boolean> => {
+			let acknowledgeable: DispatchEntry[] = [];
+			/** This attempt's outcome is decided: a cancel and a timeout can both reach it (#987). */
+			let settled = false;
+			const { hasReported, finishParent } = backgroundAuxReport(thread_id, seed);
 			// The runner is done, so a failed write here is retried without running it
 			// again. The report comes first: an acknowledged errand never reruns (#963).
 			const settleRun = (content: string, isError: boolean): void => {
@@ -911,9 +928,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					}
 
 					// The parent is told at once, also when the runner is slow to stop (#987).
-					onCancel(() =>
-						settleRun("Error: background auxiliary invocation was cancelled by the user", true),
-					);
+					onCancel(() => settleRun(AUX_CANCELLED_REPORT, true));
 					let run: ThreadRun | undefined;
 					try {
 						const agent = findAgentById(appContext.db, agentId);
@@ -1438,11 +1453,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		};
 
 		// message:created handler — enqueue and dispatch
-		appContext.eventBus.on("message:created", ({ message, thread_id, trace_context }) => {
+		appContext.eventBus.on("message:created", ({ message, thread_id, trace_context, order }) => {
 			// Only enqueue user messages (tool_result dispatch entries are
 			// created by handleToolResult in the WS handler via enqueueToolResult)
 			if (message.role === "user") {
-				enqueueMessage(appContext.db, message.id, thread_id);
+				enqueueMessage(appContext.db, message.id, thread_id, order);
 			}
 
 			// Trigger handleThread for user messages AND tool_result messages.

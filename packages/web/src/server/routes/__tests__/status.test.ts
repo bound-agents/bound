@@ -214,7 +214,7 @@ describe("status routes", () => {
 
 		it("says whether a run was stopped here, counting a turn that waits for client calls (#987)", async () => {
 			seedThread(db, "t1");
-			let live = true;
+			let live = { run: true, backgroundTool: false };
 			const app = createStatusRoutes(
 				db,
 				bus,
@@ -230,7 +230,7 @@ describe("status routes", () => {
 			const stopped = async () =>
 				(await (await app.request("/cancel/t1", { method: "POST" })).json()).run_stopped;
 			expect(await stopped()).toBe(true);
-			live = false;
+			live = { run: false, backgroundTool: false };
 			expect(await stopped()).toBe(false);
 			const call = (options = {}) =>
 				enqueueClientToolCall(
@@ -247,6 +247,41 @@ describe("status routes", () => {
 			expect(await stopped()).toBe(false);
 			call({ inlineOwned: true });
 			expect(await stopped()).toBe(false);
+		});
+
+		it("tells a waiting turn from a background tool, and still emits when the executor throws (#993)", async () => {
+			seedThread(db, "t1");
+			let emitted = 0;
+			bus.on("agent:cancel", () => emitted++);
+			let live = () => ({ run: false, backgroundTool: false });
+			const app = createStatusRoutes(
+				db,
+				bus,
+				HOST,
+				SITE,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				() => live(),
+			);
+			const cancel = async () =>
+				(await (await app.request("/cancel/t1", { method: "POST" })).json()) as Record<
+					string,
+					unknown
+				>;
+			enqueueClientToolCall(db, "t1", { call_id: "c1", tool_name: "shell", arguments: {} }, "conn");
+			expect((await cancel()).stopped).toEqual(["waiting_turn"]);
+			live = () => ({ run: false, backgroundTool: true });
+			expect(await cancel()).toMatchObject({ run_stopped: true, stopped: ["background_tool"] });
+			live = () => {
+				throw new Error("executor failed");
+			};
+			const failed = await cancel();
+			expect(failed.failed_steps).toEqual(["abort"]);
+			expect(failed.run_stopped).toBeUndefined();
+			expect(emitted).toBe(3);
 		});
 
 		it("404s an unknown thread", async () => {

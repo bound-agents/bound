@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { CancelResult } from "@bound/client";
 import { AcpSession, type AcpSessionDeps } from "../session";
 
 type Permission = Awaited<ReturnType<AcpSessionDeps["conn"]["requestPermission"]>>;
@@ -13,7 +14,12 @@ function setup() {
 	const updates: SessionNotification["update"][] = [];
 	const errors: string[] = [];
 	const permissions: Array<(answer: Permission) => void> = [];
-	const state = { accept: true, cancel: async (): Promise<void> => {} };
+	const state = {
+		accept: true,
+		cancel: async (): Promise<void> => {},
+		/** What the daemon adds to its answer. */
+		result: {} as Partial<CancelResult>,
+	};
 	const session = new AcpSession({
 		sessionId: "t1",
 		cwd: "/work",
@@ -33,7 +39,7 @@ function setup() {
 			sendMessage: () => state.accept,
 			cancelThread: async (threadId: string) => {
 				await state.cancel();
-				return { cancelled: true as const, thread_id: threadId };
+				return { cancelled: true as const, thread_id: threadId, ...state.result };
 			},
 		} as unknown as AcpSessionDeps["client"],
 		toolHandlers: new Map(),
@@ -378,6 +384,65 @@ describe("AcpSession after a failed cancel (#986)", () => {
 		open.reject(new Error("socket closed"));
 		await cancelling;
 		expect(text()).toContain("hidden");
+		expect(second()).toBe("open");
+	});
+});
+
+describe("AcpSession says what a cancel did not stop (#993)", () => {
+	async function cancelWith(result: Partial<CancelResult>) {
+		const t = setup();
+		t.state.result = result;
+		const first = t.prompt("one");
+		t.session.handleThreadStatus(true);
+		await t.session.cancel();
+		await flush();
+		expect(first()).toBe("cancelled");
+		return t;
+	}
+
+	it("tells the client when no run was stopped", async () => {
+		const { text } = await cancelWith({ run_stopped: false });
+		expect(text()).toContain("No run was stopped on this host");
+	});
+
+	it("tells it when only a background tool was stopped", async () => {
+		const { text } = await cancelWith({ run_stopped: true, stopped: ["background_tool"] });
+		expect(text()).toContain("Background tools were stopped");
+		expect(text()).toContain("No run was stopped on this host");
+	});
+
+	it("tells it when the cancel was incomplete", async () => {
+		const { text } = await cancelWith({
+			run_stopped: true,
+			stopped: ["run"],
+			failed_steps: ["queued_work"],
+		});
+		expect(text()).toContain("may still run");
+	});
+
+	it("says nothing when a run was stopped, or when an older daemon omits the field", async () => {
+		for (const result of [{}, { run_stopped: true }, { run_stopped: true, stopped: ["run"] }])
+			expect((await cancelWith(result as Partial<CancelResult>)).text()).toBe("");
+	});
+
+	it("says nothing when the session closes, or inside a prompt sent meanwhile", async () => {
+		const closing = setup();
+		closing.state.result = { run_stopped: false };
+		await closing.session.close();
+		expect(closing.text()).toBe("");
+
+		const { session, state, prompt, text } = setup();
+		state.result = { run_stopped: false };
+		const open = Promise.withResolvers<void>();
+		state.cancel = () => open.promise;
+		prompt("one");
+		session.handleThreadStatus(true);
+		const cancelling = session.cancel();
+		const second = prompt("two");
+		open.resolve();
+		await cancelling;
+		await flush();
+		expect(text()).toBe("");
 		expect(second()).toBe("open");
 	});
 });
