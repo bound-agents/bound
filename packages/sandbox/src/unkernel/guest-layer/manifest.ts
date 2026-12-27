@@ -406,7 +406,7 @@ export function parseManifest(text: string): LayerManifest {
 	return manifest;
 }
 
-function ancestorsOf(path: string): string[] {
+export function ancestorsOf(path: string): string[] {
 	const out: string[] = [];
 	for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
 		out.push(path.slice(0, i));
@@ -639,7 +639,7 @@ function entriesUnderNonDirs(entries: readonly LayerEntry[]): Set<string> {
  * Whether two entries put the same thing at a path. Modification times are
  * ignored: two hosts that install the same bytes at different times agree.
  */
-function sameEntry(a: LayerEntry | undefined, b: LayerEntry | undefined): boolean {
+export function sameEntry(a: LayerEntry | undefined, b: LayerEntry | undefined): boolean {
 	if (!a || !b) return a === b;
 	if (a.type !== b.type || a.path !== b.path) return false;
 	switch (a.type) {

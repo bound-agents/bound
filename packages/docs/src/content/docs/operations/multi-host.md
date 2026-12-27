@@ -403,11 +403,38 @@ guest can't be read once the apply has failed (for example because it was stoppe
 no end: every path in the incoming layer takes the incoming copy, including edits made after the
 interruption, until a later apply completes.
 
+Once a later apply completes, nothing on those paths gives way any more. If a directory it lists
+still hides this host's distro image files, Bound keeps that fact from other hosts, and shares
+everything else you do there: replacing the directory with a file or link, deleting it, changing its
+mode, or adding files. A directory you make beneath it shares its files too, but not that it hides
+the image files of that name; the next command that applies a layer lists it. Bound names these
+directories when the apply completes, and again on the first command after a restart.
+
 If the layer is removed from the cluster while an apply is pending, the next command undoes the
 apply. Files it wrote, whole or in part, are replaced by what this guest had there before, or
 removed if there was nothing. Files it had not reached stay as they are. A distro image file that
 the apply replaced or deleted does not come back; reinstall the package that provides it. A pending
 path that a newer layer no longer includes is undone the same way.
+
+Bound never deletes files under `/root/.<name>`, such as `/root/.local/bin`, so a new file the apply
+wrote there stays and can be half written. Bound also can't bring back distro image files the apply
+deleted, including those in a directory it replaced or emptied. It lists all of these on stderr and
+shares neither the files nor the deletions. If the layer was removed from the cluster, this host
+publishes nothing until they are settled. Delete a listed file you did not put there, or reinstall
+the package that provides a missing one, then create the `clear-apply-<distro>` file described
+below. This host then shares whatever those paths hold, including deletions. Empty directories the
+apply created also stay, and can be shared.
+
+The message lists separately any directory that shows no distro image file. Creating the
+`clear-apply-<distro>` file also removes the image files the layer does not list there on every
+other host. Reinstall the packages that provide them before you create it.
+
+A distro image file you delete yourself, in a directory the interrupted apply was emptying or
+removing, looks the same as one the apply deleted. It stays deleted here, is listed, and is shared
+only after you create the `clear-apply-<distro>` file. If the apply was interrupted under an earlier
+version of Bound, image files it removed while emptying or removing a directory are not recognised,
+and their deletion can be shared. If you roll this host back to v0.0.352 or earlier while paths are
+listed, that version can share them.
 
 If Bound can't tell whether a file is this guest's own or was left by the apply, it keeps the file,
 lists it on stderr, and publishes nothing from this host. This happens when the file was edited
@@ -415,6 +442,14 @@ after an interruption with no known end, or when the apply was interrupted under
 earlier. If this host's last applied copy can't be loaded, Bound keeps every affected file in the
 same way. Check the listed files, because they can be half written. Then create the
 `clear-apply-<distro>` file described below to keep them as this host's own files.
+
+A listed file can lie in a directory the apply created in place of this guest's own file or link.
+Bound then keeps and lists that directory too, and does not put the earlier file or link back. To
+get it back, delete the listed file; a later undo restores it. If that directory shows no distro image
+file, the message says so. Creating the `clear-apply-<distro>` file then also removes the image files
+the layer does not list there on every other host. If you put a file or link where a
+directory was, Bound keeps it and puts nothing back beneath it. It lists the missing files, unless
+it knows you made the change after the interruption ended.
 
 Use [`boundctl guest-layer`](/bound/operations/cli/#boundctl-guest-layer) from an operator shell
 to list or remove a shared layer. A host that holds the layer unchanged never publishes it again

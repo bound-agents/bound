@@ -38,18 +38,23 @@ import type {
 	GuestLayerRowRef,
 	GuestLayerState,
 	GuestLayerStateFileOps,
+	UndoLeftovers,
 } from "./state";
 import {
 	advanceBase,
+	changedLeftovers,
 	collectGuestLayerGarbage,
 	diskChanged,
+	heldOnly,
 	loadManifest,
+	narrowIntent,
 	noteMergedPublish,
 	ownStamps,
 	planPublish,
 	readGuestLayerState,
 	recordIntent,
 	resolveApplyIntent,
+	undoLeftovers,
 	writeGuestLayerState,
 } from "./state";
 import { type GuestLayerStore, GuestLayerStoreClosedError } from "./store";
@@ -165,6 +170,8 @@ export class GuestLayerSync {
 	private lock: Promise<void> = Promise.resolve();
 	/** Per distro: no apply before `until` after a failure; `delay` doubles. */
 	private readonly retry = new Map<string, { until: number; delay: number }>();
+	/** Per distro: the held paths {@link warnHeld} last named. */
+	private readonly toldHeld = new Map<string, string>();
 
 	constructor(private readonly options: GuestLayerSyncOptions) {}
 
@@ -232,8 +239,72 @@ export class GuestLayerSync {
 	}
 
 	/** Why files an interrupted apply may have written are left alone, and what to do. */
-	private keptText(distro: string, paths: readonly string[]): string {
-		return `Bound could not tell whether ${paths.length} path(s) hold this guest's own files or what an interrupted apply left there, so they were kept and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(this.options.store.root, distro)} to keep them as local files: ${describePaths(paths)}`;
+	private keptText(
+		distro: string,
+		paths: readonly string[],
+		emptied: readonly string[] = [],
+	): string {
+		return `Bound could not tell whether ${paths.length} path(s) hold this guest's own files or what an interrupted apply left there, so they were kept and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(this.options.store.root, distro)} to keep them as local files: ${describePaths(paths)}${this.emptiedText(emptied)}`;
+	}
+
+	/** What the clear file does to other hosts when `emptied` directories are shared as opaque. */
+	private emptiedText(emptied: readonly string[]): string {
+		if (emptied.length === 0) return "";
+		return `. ${emptied.length} director${emptied.length === 1 ? "y shows" : "ies show"} no distro image file; creating that file also removes the image files the layer does not list there on every other host: ${describePaths(emptied)}`;
+	}
+
+	/** What an undo left behind (see {@link undoLeftovers}), and what to do. */
+	private leftText(
+		distro: string,
+		left: UndoLeftovers,
+		intent: ApplyIntent,
+		shares: boolean,
+	): string {
+		const { paths, emptied } = left;
+		const lost = intent.prunedLost
+			? " The record of the directories that apply emptied is too long or cannot be read, so every deletion of a distro image file that is not known to be older is listed."
+			: "";
+		const opaque = this.emptiedText(emptied);
+		return `Bound could not undo ${paths.length} path(s) an interrupted apply changed: it never deletes files under /root/.<name>, puts nothing back beneath a file or link it keeps, and cannot bring back a distro image file or make a directory show its image files again. ${shares ? "They are not shared from this host" : "This host publishes nothing until they are settled"}. An image file deleted here by hand since that apply is listed too.${lost} Delete a file you did not put there, or reinstall the package that provides a missing one, then create the file ${guestLayerClearIntentFile(this.options.store.root, distro)} to share what those paths then hold, deletions included: ${describePaths(paths)}${opaque}`;
+	}
+
+	/**
+	 * Name what earlier applies left behind once nothing is left to complete:
+	 * after a restart, and when it changed. Later commands stay quiet (#951).
+	 */
+	private warnHeld(distro: string, paths: readonly string[], text: () => string): void {
+		const key = paths.join("\n");
+		if (this.toldHeld.get(distro) === key) return;
+		this.toldHeld.set(distro, key);
+		this.warn(text());
+	}
+
+	/**
+	 * An apply over an earlier interrupted one ran to its end, but what followed
+	 * failed. It left nothing half written, so the saved intent takes the earlier
+	 * known end back, and an edit made since is still seen as one (#951).
+	 */
+	private restoreEnd(distro: string, earlier: ApplyIntent | null): void {
+		const saved = this.state(distro);
+		if (!earlier || earlier.endedAt === null || saved.applying?.endedAt !== null) return;
+		try {
+			this.save({ ...saved, applying: { ...saved.applying, endedAt: earlier.endedAt } });
+		} catch {
+			// The end stays unknown, as after a crash; the caller reports its own error.
+		}
+	}
+
+	/** What the guest holds now. */
+	private async recapture(vm: GuestLayerVm, previous: LayerManifest): Promise<LayerManifest> {
+		const { manifest } = await captureFromGuest({
+			runner: vm.run,
+			store: this.options.store,
+			paths: this.paths(vm.distro),
+			volume: volumeName(vm.distro),
+			previous,
+			limits: this.options.limits,
+		});
+		return manifest;
 	}
 
 	private save(state: GuestLayerState): void {
@@ -328,6 +399,7 @@ export class GuestLayerSync {
 			if (wasHeld || n !== null) this.save({ ...state, held: false, applying: null });
 			rmSync(file, { force: true });
 			this.retry.delete(distro);
+			this.toldHeld.delete(distro);
 			if (wasHeld) {
 				this.warn(
 					`bms_bash: the held state of the ${volumeName(distro)} was released by the clear file; this host publishes its guest's files again from the next stop. The unreadable state file may have recorded an interrupted apply, so a file partly written by it can be published as if it were a local change`,
@@ -350,6 +422,16 @@ export class GuestLayerSync {
 	private pendingWarning(distro: string, retryInMs: number | null, undo = false): void {
 		const intent = this.state(distro).applying;
 		if (!intent) return;
+		const held = undo ? null : heldOnly(this.options.store, intent);
+		if (held) {
+			this.warnHeld(
+				distro,
+				intent.paths,
+				() =>
+					`bms_bash: ${intent.paths.length} path(s) still hold what an interrupted apply of the ${volumeName(distro)} left there, and that is not shared from this host. Nothing is left to apply, and changes made there are kept. To share what those paths hold, deletions included, create the file ${guestLayerClearIntentFile(this.options.store.root, distro)}: ${describePaths(intent.paths)}${this.emptiedText(held.emptied)}`,
+			);
+			return;
+		}
 		const when = retryInMs === null ? "" : ` The next try is in ${Math.ceil(retryInMs / 1000)} s.`;
 		const clear = guestLayerClearIntentFile(this.options.store.root, distro);
 		this.warn(
@@ -415,14 +497,16 @@ export class GuestLayerSync {
 	private async revertIntent(vm: GuestLayerVm): Promise<void> {
 		const { store } = this.options;
 		const state = { ...this.state(vm.distro) };
-		if (!state.applying) return;
+		const intent = state.applying;
+		if (!intent) return;
 		const base = loadManifest(store, state.base);
 		if (!base && (state.base !== null || state.held)) {
 			this.warn(
-				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending, and this host's last applied copy cannot be loaded, so the apply is not undone: its ${state.applying.paths.length} path(s) stay as they are and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(store.root, vm.distro)} to keep them as local files: ${describePaths(state.applying.paths)}`,
+				`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending, and this host's last applied copy cannot be loaded, so the apply is not undone: its ${intent.paths.length} path(s) stay as they are and this host publishes nothing. Check those files, which can be half written, then create the file ${guestLayerClearIntentFile(store.root, vm.distro)} to keep them as local files: ${describePaths(intent.paths)}`,
 			);
 			return;
 		}
+		let written = false;
 		try {
 			const captured = await captureFromGuest({
 				runner: vm.run,
@@ -432,36 +516,54 @@ export class GuestLayerSync {
 				previous: loadManifest(store, state.published ?? state.base),
 				limits: this.options.limits,
 			});
-			const { manifest: target, unsure } = resolveApplyIntent(
-				store,
-				captured.manifest,
-				state.applying,
-				null,
-				base,
-			);
-			const n = state.applying.paths.length - unsure.length;
+			const resolved = resolveApplyIntent(store, captured.manifest, intent, null, base);
+			const { manifest: target, unsure } = resolved;
 			const steps = planApply(captured.manifest, target);
+			let after = captured.manifest;
 			if (steps.writes.length + steps.removals.length > 0) {
 				await this.applyWithIntent(vm, state, captured.manifest, target);
+				written = true;
+				after = await this.recapture(vm, target);
 			}
-			this.save({
-				...state,
-				applying: unsure.length > 0 ? { ...state.applying, paths: unsure } : null,
-			});
+			const before = loadManifest(store, intent.before ?? null) ?? base;
+			const rest = undoLeftovers(intent, after, target, unsure, before);
+			// Each warning names the directories that go with its own paths.
+			const ofUnsure = rest.emptied.filter((d) =>
+				unsure.some((p) => p === d || p.startsWith(`${d}/`)),
+			);
+			const ofLeft = rest.emptied.filter((d) => !ofUnsure.includes(d));
+			const left = [...new Set([...rest.paths, ...resolved.lost])]
+				.filter((p) => !unsure.includes(p))
+				.sort();
+			const open = new Set([...unsure, ...left]);
+			const n = intent.paths.filter((p) => !open.has(p)).length;
+			const held = { paths: [...open], emptied: rest.emptied };
+			const settled = {
+				...after,
+				entries: after.entries.filter((e) => !unsure.includes(e.path)),
+			};
+			this.save({ ...state, applying: narrowIntent(store, intent, held, target, settled) });
 			this.retry.delete(vm.distro);
 			if (n > 0) {
 				this.warn(
-					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; ${n} path(s) hold again what this guest had there before that apply, or a later local edit (a distro image file the apply replaced or deleted is not restored)`,
+					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending; ${n} path(s) hold again what this guest had there before that apply, or a later local edit`,
+				);
+			}
+			if (left.length > 0) {
+				this.failed(vm.distro);
+				this.warn(
+					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending. ${this.leftText(vm.distro, { paths: left, emptied: ofLeft }, intent, false)}`,
 				);
 			}
 			if (unsure.length > 0) {
 				// Looking again costs a capture, so wait as after a failure.
 				this.failed(vm.distro);
 				this.warn(
-					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending. ${this.keptText(vm.distro, unsure)}`,
+					`bms_bash: the replicated ${volumeName(vm.distro)} was removed from the cluster while an apply was pending. ${this.keptText(vm.distro, unsure, ofUnsure)}`,
 				);
 			}
 		} catch (error) {
+			if (written) this.restoreEnd(vm.distro, intent);
 			this.failed(vm.distro, error);
 			this.warn(
 				`bms_bash: undoing the interrupted apply of the ${volumeName(vm.distro)} failed: ${message(error)}`,
@@ -488,20 +590,34 @@ export class GuestLayerSync {
 		target: LayerManifest,
 	): Promise<Awaited<ReturnType<typeof applyToGuest>>> {
 		const steps = planApply(captured, target);
+		const changed = changedLeftovers(this.options.store, state.applying, captured);
 		const intentPaths = new Set([
-			...(state.applying?.paths ?? []),
+			...(state.applying?.paths ?? []).filter((p) => !changed.has(p)),
 			...steps.writes.filter((e) => e.type !== "dir").map((e) => e.path),
 			...steps.removals,
 		]);
+		// A cut `rm -rf` leaves whiteouts too. A path the layer does not hold may be
+		// a directory of the image.
+		const held = new Map(captured.entries.map((e) => [e.path, e.type]));
+		const removedDirs = steps.removals.filter((p) => (held.get(p) ?? "dir") === "dir");
 		// Guest clocks: the wall one stamps the files tar writes.
 		const start = await guestClock(vm.run);
 		const intent: ApplyIntent = {
 			paths: [...intentPaths].sort(),
 			startedAt: Math.min(state.applying?.startedAt ?? Infinity, (start?.wall ?? 0) - 1),
 			endedAt: null,
-			...recordIntent(this.options.store, state.applying, captured, steps.writes, intentPaths),
+			...recordIntent(
+				this.options.store,
+				state.applying,
+				captured,
+				steps.writes,
+				intentPaths,
+				[...steps.opaqueDirs, ...removedDirs],
+				steps.removals,
+			),
 		};
-		const prevIntent = state.applying;
+		// What a finished apply left is told apart without a window, so an unknown end stops there.
+		const prevIntent = heldOnly(this.options.store, state.applying) ? null : state.applying;
 		let started = false;
 		try {
 			return await applyToGuest({
@@ -564,7 +680,18 @@ export class GuestLayerSync {
 				limits: this.options.limits,
 			});
 			const local = this.resolved(state, captured.manifest, row);
-			if (local.unsure.length > 0) throw new Error(this.keptText(vm.distro, local.unsure));
+			if (local.unsure.length > 0) {
+				const before =
+					loadManifest(store, earlierIntent?.before ?? null) ?? loadManifest(store, state.base);
+				const { emptied } = undoLeftovers(
+					{ paths: [], startedAt: 0, endedAt: null },
+					captured.manifest,
+					local.manifest,
+					local.unsure,
+					before,
+				);
+				throw new Error(this.keptText(vm.distro, local.unsure, emptied));
+			}
 			const rowManifest = loadManifest(store, row.manifest) as LayerManifest;
 			// Unknown own state: the row wins every path it names, nothing is published.
 			const plan = state.held
@@ -587,11 +714,18 @@ export class GuestLayerSync {
 			const applied = await this.applyWithIntent(vm, state, captured.manifest, target);
 			done = "applied";
 			this.retry.delete(vm.distro);
+			// Paths of an earlier apply cut short that this layer does not list are undone too.
+			const after = earlierIntent && (await this.recapture(vm, target));
+			const rest =
+				earlierIntent && after
+					? undoLeftovers(earlierIntent, after, target)
+					: { paths: [], emptied: [] };
+			const left = rest.paths;
 			// Before the save, which can fail: the next merge no longer finds these.
 			this.warnUnsure(vm.distro, plan.unsure);
 			const wasHeld = state.held === true;
 			state.held = false;
-			state.applying = null;
+			state.applying = earlierIntent && narrowIntent(store, earlierIntent, rest, target, after);
 			advanceBase(store, state, {
 				manifest: targetHash,
 				generation: plan.generation,
@@ -612,13 +746,22 @@ export class GuestLayerSync {
 					`bms_bash: the replicated guest root layer of ${vm.distro} and local changes conflicted at ${plan.conflicts.length} path(s); the newer copy was kept for content conflicts (canonical order on equal times), missing parents needed by retained entries were restored, and paths under non-directory replacements were dropped: ${describePaths(plan.conflicts)}`,
 				);
 			}
-			const deleted = applied.unrestorable.filter((p) => !holdsExcludedPath(p));
+			const deleted = applied.unrestorable.filter(
+				(p) => !holdsExcludedPath(p) && !left.includes(p),
+			);
 			if (deleted.length > 0) {
 				this.warn(
 					`bms_bash: ${deleted.length} path(s) the replicated layer no longer lists were deleted here (a distro image file there is not restored): ${describePaths(deleted)}`,
 				);
 			}
-			const kept = applied.unrestorable.filter(holdsExcludedPath);
+			if (earlierIntent && left.length > 0)
+				this.warnHeld(
+					vm.distro,
+					left,
+					() => `bms_bash: ${this.leftText(vm.distro, rest, earlierIntent, true)}`,
+				);
+			else this.toldHeld.delete(vm.distro);
+			const kept = applied.unrestorable.filter((p) => holdsExcludedPath(p) && !left.includes(p));
 			if (kept.length > 0) {
 				this.warn(
 					`bms_bash: ${kept.length} path(s) the replicated layer no longer lists were kept here, because files that are never shared can lie there, and are shared again from the next stop unless deleted by hand: ${describePaths(kept)}`,
@@ -631,6 +774,7 @@ export class GuestLayerSync {
 				);
 			}
 		} catch (error) {
+			if (done) this.restoreEnd(vm.distro, earlierIntent);
 			this.failed(vm.distro, error);
 			const layer = `the replicated ${volumeName(vm.distro)}`;
 			let what = `applying ${layer} failed; this guest keeps its current files`;

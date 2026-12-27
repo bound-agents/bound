@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+	chmodSync,
 	closeSync,
 	existsSync,
 	fsyncSync,
+	lstatSync,
+	lutimesSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -20,12 +23,28 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { captureFromGuest, type GuestRunner } from "../unkernel/guest-layer/guest";
-import { parseManifest, serializeManifest } from "../unkernel/guest-layer/manifest";
+import {
+	captureFromGuest,
+	GUEST_LIST_SCRIPT,
+	type GuestRunner,
+} from "../unkernel/guest-layer/guest";
+import {
+	type LayerEntry,
+	manifestStructureError,
+	mergeManifests,
+	parseManifest,
+	planApply,
+	serializeManifest,
+} from "../unkernel/guest-layer/manifest";
 import {
 	collectGuestLayerGarbage,
 	emptyGuestLayerState,
+	loadManifest,
+	narrowIntent,
 	readGuestLayerState,
+	recordIntent,
+	resolveApplyIntent,
+	undoLeftovers,
 	writeGuestLayerState,
 } from "../unkernel/guest-layer/state";
 import { GuestLayerStore } from "../unkernel/guest-layer/store";
@@ -187,7 +206,7 @@ function target(
 			...override,
 		});
 	const vm = { distro: "alpine", dataDiskPath: disk, run: g.run };
-	return { g, vm, published, make };
+	return { g, vm, published, make, stagingDir };
 }
 
 const MIB = 1024 * 1024;
@@ -1057,6 +1076,1327 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 			expect(existsSync(join(t.g.root, "opt/mine"))).toBe(true);
 			expect(readGuestLayerState(store, "alpine").applying).toBeNull();
 		});
+	});
+
+	describe("what an undo cannot take back (#951)", () => {
+		const TOOL = "root/.local/bin/tool";
+		const IMAGE = "usr/bin/img";
+		const DAY = 86_400;
+		const own = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const fileAt = (store: GuestLayerStore, path: string, mtime = 5): LayerEntry => {
+			const data = `shared ${path}\n`;
+			const hash = store.putBytes(data);
+			return { path, type: "file", mode: 0o644, ...own, mtime, size: data.length, hash };
+		};
+		/** `t.vm` over an image holding IMAGE: once a step removed it, its absence is a whiteout. */
+		const overImage = (t: ReturnType<typeof target>) => {
+			let removed = false;
+			const run: GuestRunner = async (argv) => {
+				const staged = (script: string, dir: string) =>
+					t.g.run(["/bin/sh", "-c", script, "sh", dir]);
+				if (argv[2]?.includes("apply.tar")) {
+					const list = await staged('cat "$1/remove"', argv[4] as string);
+					removed ||= list.stdout.split("\n").includes(`./${IMAGE}`);
+				}
+				const result = await t.g.run(argv);
+				if (argv[2] === GUEST_LIST_SCRIPT && removed && !existsSync(join(t.g.root, IMAGE)))
+					await staged(`echo '2000 0 0 1 0 0 0 ./${IMAGE}' >> "$1/list"`, argv[5] as string);
+				return result;
+			};
+			return { ...t.vm, run };
+		};
+		/** An apply of BIG and `extra` cut short with a known end, its row then removed. */
+		async function cut(extra: (store: GuestLayerStore) => LayerEntry[], mine = false) {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const bare = await originRow(store, randomBytes(1000), 1);
+			const bareText = store.readText(bare.manifest);
+			const m = parseManifest(bareText);
+			const entries = [...m.entries, ...extra(store)];
+			const manifest = store.putBytes(serializeManifest({ ...m, entries }));
+			const box: { current: GuestLayerRow | null } = { current: { ...bare, manifest } };
+			const t = target(store, () => box.current);
+			if (mine) {
+				mkdirSync(join(t.g.root, "opt"));
+				writeFileSync(join(t.g.root, BIG), "mine\n");
+				utimesSync(join(t.g.root, BIG), 1_600_000_000, 1_600_000_000);
+			}
+			const vm = overImage(t);
+			t.g.dies(1);
+			expect(await t.make().beforeCommand(vm)).toContain("guest stopped mid-extract");
+			box.current = null;
+			const intent = () => readGuestLayerState(store, "alpine").applying;
+			const end = intent()?.endedAt;
+			expect(end).toBeNumber();
+			return { store, t, vm, box, bare, bareText, intent, end };
+		}
+
+		const leftovers: [string, string, (store: GuestLayerStore) => LayerEntry[]][] = [
+			["a new file under /root/.<name>", TOOL, (s) => [fileAt(s, TOOL)]],
+			[
+				"a future-dated file under /root/.<name>",
+				TOOL,
+				(s) => [fileAt(s, TOOL, Math.floor(Date.now() / 1000) + DAY)],
+			],
+			["a deleted image file", IMAGE, () => [{ path: IMAGE, type: "whiteout" }]],
+			["a replaced image file", IMAGE, (s) => [fileAt(s, IMAGE)]],
+		];
+		for (const [what, path, extra] of leftovers)
+			it(`does not report success or publish ${what}`, async () => {
+				const { store, t, vm, intent, end } = await cut(extra);
+				for (let i = 0; i < 2; i++) {
+					const sync = t.make();
+					const warning = await sync.beforeCommand(vm);
+					expect(intent()).toMatchObject({ paths: [path], endedAt: end });
+					expect(warning).toContain(`/${path}`);
+					expect(warning).toContain("could not undo");
+					expect(warning).toContain(join(store.root, "clear-apply-alpine"));
+					expect(existsSync(join(t.g.root, BIG))).toBe(false);
+					writeFileSync(t.vm.dataDiskPath, `d${i}`);
+					await sync.onStop(vm);
+					expect(t.published).toEqual([]);
+				}
+				if (path !== TOOL) return;
+				// Deleting the leftover by hand ends it.
+				expect(existsSync(join(t.g.root, TOOL))).toBe(true);
+				rmSync(join(t.g.root, TOOL));
+				await t.make().beforeCommand(vm);
+				expect(intent()).toBeNull();
+			});
+
+		it("drops released paths from the record, so a file deleted since stays deleted", async () => {
+			const { store, t, vm, intent } = await cut((s) => [fileAt(s, TOOL)], true);
+			await t.make().beforeCommand(vm);
+			expect(readFileSync(join(t.g.root, BIG), "utf8")).toBe("mine\n");
+			expect(intent()?.paths).toEqual([TOOL]);
+			const before = parseManifest(store.readText(intent()?.before as string));
+			expect(before.entries.map((e) => e.path)).toEqual([]);
+			rmSync(join(t.g.root, BIG));
+			await t.make().beforeCommand(vm);
+			expect(existsSync(join(t.g.root, BIG))).toBe(false);
+		});
+
+		it("removes a future-dated file the apply wrote", async () => {
+			const late = Math.floor(Date.now() / 1000) + DAY;
+			const { t, vm, intent } = await cut((s) => [fileAt(s, "opt/late", late)]);
+			expect(existsSync(join(t.g.root, "opt/late"))).toBe(true);
+			await t.make().beforeCommand(vm);
+			expect(existsSync(join(t.g.root, "opt/late"))).toBe(false);
+			expect(intent()).toBeNull();
+		});
+
+		it("a later layer's apply does not publish what it could not take back", async () => {
+			const { store, t, vm, box, bare, bareText, intent, end } = await cut((s) => [
+				fileAt(s, TOOL),
+			]);
+			box.current = { ...bare, generation: 2, manifest: store.putBytes(bareText) };
+			const warning = await t.make().beforeCommand(vm);
+			expect(intent()).toMatchObject({ paths: [TOOL], endedAt: end });
+			expect(warning).toContain("could not undo");
+			// The layer lists no parent directories, so the ones here count as this guest's.
+			box.current = t.published[0] ?? box.current;
+			expect(readGuestLayerState(store, "alpine").base).toBe(box.current.manifest);
+			writeFileSync(join(t.g.root, "opt/mine"), "mine\n");
+			writeFileSync(t.vm.dataDiskPath, "dd");
+			await t.make().onStop(vm);
+			const shared = t.published.map((r) =>
+				parseManifest(store.readText(r.manifest)).entries.map((e) => e.path),
+			);
+			expect(shared.at(-1)).toContain("opt/mine");
+			expect(shared.flat()).not.toContain(TOOL);
+			expect(existsSync(join(t.g.root, TOOL))).toBe(true);
+		});
+
+		const CONF = "etc/conf";
+		const IMG = [`${CONF}/a`, `${CONF}/b`];
+		const dirAt = (path: string, opaque = false): LayerEntry => ({
+			path,
+			type: "dir",
+			mode: 0o755,
+			...own,
+			mtime: 5,
+			...(opaque ? { opaque } : {}),
+		});
+		/**
+		 * `t.vm` as an overlay over an image holding IMG: an untouched image file is
+		 * not in the upper layer, a deleted one is a whiteout, and a directory made
+		 * again after a deletion is opaque and lists none.
+		 */
+		const overlay = (t: ReturnType<typeof target>) => {
+			const at = (p: string) => join(t.g.root, p);
+			mkdirSync(at(CONF), { recursive: true });
+			for (const p of IMG) writeFileSync(at(p), `image ${p}`);
+			let recreated = false;
+			const run: GuestRunner = async (argv) => {
+				const result = await t.g.run(argv);
+				// A file or link there took the directory's whiteouts with it too.
+				const now = lstatSync(at(CONF), { throwIfNoEntry: false });
+				if (!now?.isDirectory()) recreated = true;
+				if (argv[2] !== GUEST_LIST_SCRIPT || result.exitCode !== 0) return result;
+				const staged = join(
+					t.stagingDir,
+					(argv[5] as string).slice(GUEST_LAYER_STAGING_MOUNT.length + 1),
+				);
+				let list = readFileSync(join(staged, "list"), "utf8").split("\n");
+				let opaque = readFileSync(join(staged, "opaque"), "utf8").split("\n");
+				const gone = (p: string) => list.unshift(`2000 0 0 1 0 0 0 ./${p}`);
+				if (!now) gone(CONF);
+				else if (!recreated)
+					for (const p of IMG) {
+						if (!existsSync(at(p))) gone(p);
+						else if (readFileSync(at(p), "utf8") === `image ${p}`) {
+							list = list.filter((l) => !l.endsWith(` ./${p}`));
+							opaque = opaque.filter((l) => l !== `./${CONF}`);
+						}
+					}
+				writeFileSync(join(staged, "list"), list.join("\n"));
+				writeFileSync(join(staged, "opaque"), opaque.join("\n"));
+				return result;
+			};
+			return { ...t.vm, run };
+		};
+		/**
+		 * This guest shares its change in CONF; a layer that `change`s it is cut short, then removed.
+		 * With `half` the cut falls inside `rm -rf CONF`, after that many image files.
+		 */
+		async function cutDir(
+			change: (e: LayerEntry[], store: GuestLayerStore) => LayerEntry[],
+			deleted?: string,
+			half = 0,
+		) {
+			const store = new GuestLayerStore(join(tmp(), "store"));
+			const box: { current: GuestLayerRow | null } = { current: null };
+			const t = target(store, () => box.current);
+			const vm = overlay(t);
+			writeFileSync(join(t.g.root, CONF, "mine"), "mine\n");
+			if (deleted) rmSync(join(t.g.root, deleted));
+			await t.make().onStop(vm);
+			const first = t.published.pop() as GuestLayerRow;
+			const m = parseManifest(store.readText(first.manifest));
+			expect(m.entries.find((e) => e.path === CONF)).not.toHaveProperty("opaque");
+			const bigHash = store.putBytes(randomBytes(1000));
+			const big = { ...fileAt(store, BIG), size: 1000, hash: bigHash } as LayerEntry;
+			const rowOf = (entries: LayerEntry[], generation: number): GuestLayerRow => ({
+				...first,
+				origin: "peer",
+				generation,
+				manifest: store.putBytes(serializeManifest({ ...m, entries })),
+			});
+			box.current = rowOf([...change(m.entries, store), big], 2);
+			const inRemoval: GuestRunner = async (argv) => {
+				if (!argv[2]?.includes("apply.tar")) return vm.run(argv);
+				for (const p of [`${CONF}/mine`, ...IMG.slice(0, half)])
+					rmSync(join(t.g.root, p), { force: true });
+				return { exitCode: 137, stdout: "", stderr: "guest stopped mid-extract" };
+			};
+			if (half === 0) t.g.dies(1);
+			const dying = half === 0 ? vm : { ...vm, run: inRemoval };
+			expect(await t.make().beforeCommand(dying)).toContain("guest stopped mid-extract");
+			const intent = () => readGuestLayerState(store, "alpine").applying;
+			const end = intent()?.endedAt;
+			expect(end).toBeNumber();
+			let stops = 0;
+			/** Stop after a change of this guest's own and return what it then shares. */
+			const stop = async () => {
+				mkdirSync(join(t.g.root, "opt"), { recursive: true });
+				writeFileSync(join(t.g.root, "opt/own"), `own ${stops}\n`);
+				writeFileSync(t.vm.dataDiskPath, "d".repeat(++stops + 1));
+				await t.make().onStop(vm);
+				const row = t.published.pop();
+				if (row) box.current = row;
+				return row && parseManifest(store.readText(row.manifest)).entries;
+			};
+			const clear = () => writeFileSync(join(store.root, "clear-apply-alpine"), "");
+			const row = box.current;
+			box.current = null;
+			return { store, t, vm, box, m, big, row, rowOf, intent, end, stop, clear };
+		}
+		const deletesConf = (entries: LayerEntry[]): LayerEntry[] => [
+			...entries.filter((e) => !e.path.startsWith(CONF)),
+			{ path: CONF, type: "whiteout" },
+		];
+		const recreatesConf = (entries: LayerEntry[], store: GuestLayerStore): LayerEntry[] => [
+			...entries.filter((e) => e.path !== CONF && e.type !== "whiteout"),
+			dirAt(CONF, true),
+			fileAt(store, `${CONF}/new`),
+		];
+		const replacesConf = (entries: LayerEntry[], store: GuestLayerStore): LayerEntry[] => [
+			...entries.filter((e) => !e.path.startsWith(CONF)),
+			fileAt(store, CONF),
+		];
+
+		for (const [what, change] of [
+			["deleted", deletesConf],
+			["replaced by a file", replacesConf],
+		] as const) {
+			for (const half of [1, 2]) {
+				const lost = IMG.slice(0, half);
+				const name = `a directory to be ${what}, cut after ${half} of 2 image files,`;
+				it(`${name} shares no image deletion once the row is gone`, async () => {
+					const c = await cutDir(change, undefined, half);
+					const open = half === 2 ? [CONF, ...lost] : lost;
+					for (let i = 0; i < 2; i++) {
+						const warning = await c.t.make().beforeCommand(c.vm);
+						expect(c.intent()).toMatchObject({ paths: open, endedAt: c.end });
+						expect(warning).toContain("could not undo");
+						for (const p of lost) expect(warning).toContain(`/${p}`);
+						// Only a directory that shows no image file would be shared as emptied. Here
+						// that goes for its parent too, which holds nothing else.
+						if (half === 2)
+							expect(warning).toMatch(/on every other host[^:]*: \/etc, \/etc\/conf$/);
+						else expect(warning).not.toContain("on every other host");
+						expect(readFileSync(join(c.t.g.root, CONF, "mine"), "utf8")).toBe("mine\n");
+						expect(await c.stop()).toBeUndefined();
+					}
+				});
+
+				it(`${name} shares no image deletion under a newer row`, async () => {
+					const c = await cutDir(change, undefined, half);
+					c.box.current = c.rowOf([...c.m.entries, fileAt(c.store, "opt/peer")], 3);
+					const warning = await c.t.make().beforeCommand(c.vm);
+					expect(warning).toContain("could not undo");
+					const shared = await c.stop();
+					expect(shared?.map((e) => e.path)).toContain("opt/own");
+					expect(shared?.filter((e) => e.type === "whiteout")).toEqual([]);
+					expect(shared?.find((e) => e.path === CONF)).toMatchObject({ type: "dir" });
+					expect(shared?.find((e) => e.path === CONF)).not.toHaveProperty("opaque");
+				});
+
+				it(`${name} is finished by the same row`, async () => {
+					const c = await cutDir(change, undefined, half);
+					c.box.current = c.row;
+					// A stop before the retry works and shares nothing of the cut.
+					const sync = c.t.make();
+					writeFileSync(c.t.vm.dataDiskPath, "stop");
+					await sync.onStop(c.vm);
+					for (const row of c.t.published.splice(0)) {
+						const paths = parseManifest(c.store.readText(row.manifest)).entries.map((e) => e.path);
+						expect(paths.filter((p) => p.startsWith(`${CONF}/`))).toEqual([]);
+					}
+					expect(await sync.beforeCommand(c.vm)).toBeNull();
+					expect(c.intent()).toBeNull();
+					const conf = join(c.t.g.root, CONF);
+					if (change === deletesConf) expect(existsSync(conf)).toBe(false);
+					else expect(readFileSync(conf, "utf8")).toBe(`shared ${CONF}\n`);
+				});
+			}
+
+			it(`merges a file edited since in a half removed directory to be ${what} like any other edit`, async () => {
+				const c = await cutDir(change, IMG[1], 1);
+				const edited = join(c.t.g.root, CONF, "mine");
+				writeFileSync(edited, "edited\n");
+				const when = (c.end as number) + 60;
+				utimesSync(edited, when, when);
+				// An edit in place leaves the directory's own time alone.
+				utimesSync(join(c.t.g.root, CONF), 5, 5);
+				c.box.current = c.row;
+				const warning = await c.t.make().beforeCommand(c.vm);
+				expect(warning).not.toContain("failed");
+				if (change === deletesConf) expect(readFileSync(edited, "utf8")).toBe("edited\n");
+				// As in any merge, a file that wins over a directory drops what lies beneath it.
+				else expect(warning).toMatch(/conflicted at .*\/etc\/conf\/mine/);
+			});
+		}
+
+		describe("intent records", () => {
+			const manifestOf = (entries: LayerEntry[]) =>
+				parseManifest(
+					serializeManifest({ v: 1, distro: "alpine", arch: "x86_64", image: "1", entries }),
+				);
+			const gone = (path: string): LayerEntry => ({ path, type: "whiteout" });
+
+			it("an image directory this guest never changed is not taken for its own once half removed", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const paths = [CONF];
+				const intent = {
+					paths,
+					startedAt: 10,
+					endedAt: 20,
+					...recordIntent(store, null, manifestOf([]), [], new Set(paths), paths),
+				};
+				const local = manifestOf([dirAt(CONF), dirAt(`${CONF}/d`, true), gone(`${CONF}/d/x`)]);
+				const { manifest, unsure } = resolveApplyIntent(store, local, intent, null, null);
+				expect(unsure).toEqual([]);
+				expect(manifest.entries).toEqual([dirAt(CONF), dirAt(`${CONF}/d`)]);
+				expect(undoLeftovers(intent, local, manifest)).toEqual({
+					paths: [`${CONF}/d`, `${CONF}/d/x`],
+					emptied: [`${CONF}/d`],
+				});
+			});
+
+			const bad: [string, unknown][] = [
+				["not a list", "etc"],
+				["null", null],
+				["holding a number", [CONF, 1]],
+				["holding an unsafe path", [CONF, "../x"]],
+				["holding an excluded path", ["root/.ssh"]],
+				["too long", Array.from({ length: 100_001 }, (_, i) => `d${i}`)],
+			];
+			for (const [what, pruned] of bad)
+				it(`holds back every new image deletion when the list of emptied directories is ${what}`, async () => {
+					const c = await cutDir(recreatesConf);
+					const path = join(c.store.root, "state-alpine.json");
+					const raw = JSON.parse(readFileSync(path, "utf8"));
+					raw.applying.pruned = pruned;
+					writeFileSync(path, JSON.stringify(raw));
+					const warning = await c.t.make().beforeCommand(c.vm);
+					expect(warning).toContain("cannot be read");
+					// Without the list, directories that show no image file are held back as well.
+					expect(c.intent()?.paths).toEqual(["etc", CONF, ...IMG, "opt"]);
+					for (const p of IMG) expect(warning).toContain(`/${p}`);
+					expect(await c.stop()).toBeUndefined();
+				});
+
+			it("keeps that across a further apply and never doubts a deletion base already has", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const earlier = {
+					paths: ["opt/x"],
+					startedAt: 10,
+					endedAt: 20,
+					...recordIntent(store, null, manifestOf([]), [], new Set(["opt/x"])),
+					prunedLost: true as const,
+				};
+				const local = manifestOf([gone("etc/new"), gone("etc/old")]);
+				const next = recordIntent(store, earlier, local, [], new Set(["opt/x"]), ["etc"]);
+				expect(next).toMatchObject({ prunedLost: true });
+				const base = manifestOf([gone("etc/old")]);
+				const { manifest } = resolveApplyIntent(store, local, { ...earlier, ...next }, null, base);
+				expect(manifest.entries).toEqual([gone("etc/old")]);
+			});
+
+			it("looks each emptied directory up in the paths once", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const paths = ["opt/x"];
+				let scans = 0;
+				paths.includes = () => {
+					scans++;
+					return false;
+				};
+				const intent = { paths, startedAt: 1, endedAt: 2, pruned: ["a", "b", "c"] };
+				resolveApplyIntent(store, manifestOf([]), intent, null, null);
+				expect(scans).toBe(0);
+			});
+		});
+
+		it("does not share an image directory it put back as emptied of image files", async () => {
+			const c = await cutDir(deletesConf);
+			expect(existsSync(join(c.t.g.root, CONF))).toBe(false);
+			for (let i = 0; i < 2; i++) {
+				const warning = await c.t.make().beforeCommand(c.vm);
+				expect(readFileSync(join(c.t.g.root, CONF, "mine"), "utf8")).toBe("mine\n");
+				expect(warning).toContain("could not undo");
+				expect(warning).toMatch(new RegExp(`/${CONF}(,|\\n|$)`));
+				expect(c.intent()).toMatchObject({ endedAt: c.end });
+				expect(await c.stop()).toBeUndefined();
+			}
+			// A later layer does not release it either.
+			c.box.current = c.rowOf(c.m.entries, 3);
+			await c.t.make().beforeCommand(c.vm);
+			const shared = await c.stop();
+			expect(shared?.map((e) => e.path)).toContain("opt/own");
+			expect(shared?.find((e) => e.path === CONF)).toMatchObject({ type: "dir" });
+			expect(shared?.find((e) => e.path === CONF)).not.toHaveProperty("opaque");
+			// The way out shares what the directory now holds.
+			c.clear();
+			expect(await c.t.make().beforeCommand(c.vm)).toContain("count as local files again");
+			expect((await c.stop())?.find((e) => e.path === CONF)).toMatchObject({ opaque: true });
+		});
+
+		describe("an image directory this guest never changed, put back over its deletion", () => {
+			const [P, S] = ["etc/p", "etc/p/s"];
+			const FILES = [`${P}/a`, `${S}/b`];
+			/**
+			 * A row deletes P and is cut after the removal; a newer one lists it again,
+			 * with S beneath it when `nested`. The guest is an overlay over an image
+			 * holding FILES: P is not in the upper layer until removed, then a whiteout,
+			 * and once made again it and all beneath it show no image file.
+			 */
+			async function putBack(nested: boolean, known = true) {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const bare = await originRow(store, randomBytes(1000), 1);
+				const m = parseManifest(store.readText(bare.manifest));
+				const box: { current: GuestLayerRow | null } = { current: null };
+				const t = target(store, () => box.current);
+				const at = (p: string) => join(t.g.root, p);
+				mkdirSync(at(S), { recursive: true });
+				for (const p of FILES) writeFileSync(at(p), "image\n");
+				let removed = false;
+				const run: GuestRunner = async (argv) => {
+					const result = await t.g.run(argv);
+					const held = !!lstatSync(at(P), { throwIfNoEntry: false });
+					removed ||= !held;
+					if (argv[2] !== GUEST_LIST_SCRIPT || result.exitCode !== 0) return result;
+					const staged = join(
+						t.stagingDir,
+						(argv[5] as string).slice(GUEST_LAYER_STAGING_MOUNT.length + 1),
+					);
+					const edit = (name: string, keep: (path: string) => boolean, extra: string[] = []) => {
+						const lines = readFileSync(join(staged, name), "utf8").split("\n");
+						const kept = lines.filter((l) => keep(l.slice(l.indexOf("./") + 2)));
+						writeFileSync(join(staged, name), [...extra, ...kept].join("\n"));
+					};
+					const inUpper = (p: string) => removed || (p !== P && !p.startsWith(`${P}/`));
+					edit("list", inUpper, held ? [] : [`2000 0 0 1 0 0 0 ./${P}`]);
+					edit("opaque", (p) => p !== "etc" && inUpper(p));
+					return result;
+				};
+				const vm = { ...t.vm, run };
+				const rowOf = (generation: number, entries: LayerEntry[]): GuestLayerRow => ({
+					...bare,
+					generation,
+					manifest: store.putBytes(serializeManifest({ ...m, entries })),
+				});
+				box.current = rowOf(2, [...m.entries, dirAt("etc"), { path: P, type: "whiteout" }]);
+				t.g.dies(1, { vmGone: !known });
+				expect(await t.make().beforeCommand(vm)).toContain("guest stopped mid-extract");
+				const intent = () => readGuestLayerState(store, "alpine").applying;
+				expect(intent()?.paths).toContain(P);
+				t.g.reboot();
+				if (known) expect(intent()?.endedAt).toBeNumber();
+				else expect(intent()?.endedAt).toBeNull();
+				const end = intent()?.endedAt ?? Math.floor(Date.now() / 1000);
+				const dirsHeld = nested ? [P, S] : [P];
+				const listed = [
+					...m.entries,
+					dirAt("etc"),
+					...dirsHeld.map((d) => dirAt(d)),
+					fileAt(store, `${P}/listed`),
+				];
+				const newer = rowOf(3, listed);
+				box.current = newer;
+				/** Add a file inside, date the directories, restart, stop, and return what is shared. */
+				let stops = 0;
+				const addAndStop = async (when: number) => {
+					for (const d of dirsHeld) writeFileSync(at(`${d}/added${stops}`), "mine\n");
+					for (const d of dirsHeld) utimesSync(at(d), when, when);
+					writeFileSync(t.vm.dataDiskPath, "d".repeat(++stops + 1));
+					await t.make().onStop(vm);
+					const row = t.published.pop();
+					if (row) box.current = row;
+					return row && parseManifest(store.readText(row.manifest));
+				};
+				const peerHas = parseManifest(store.readText(newer.manifest));
+				return { store, t, vm, at, box, rowOf, listed, intent, end, dirsHeld, addAndStop, peerHas };
+			}
+
+			for (const nested of [false, true])
+				for (const offset of [-1, 60]) {
+					const name = `${nested ? "with" : "without"} a listed subdirectory, dated ${offset < 0 ? "before" : "after"} the end`;
+					it(`is named and never shared as emptied (${name})`, async () => {
+						const c = await putBack(nested);
+						const warning = (await c.t.make().beforeCommand(c.vm)) ?? "";
+						for (let i = 0; i < 2; i++) {
+							const shared = await c.addAndStop(c.end + offset);
+							if (!shared) throw new Error("nothing was shared");
+							expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
+							for (const d of c.dirsHeld) {
+								expect(shared.entries.map((e) => e.path)).toContain(`${d}/added${i}`);
+								expect(shared.entries.find((e) => e.path === d)).toMatchObject({ type: "dir" });
+							}
+							// The next command takes the published row in; the directories stay held.
+							await c.t.make().beforeCommand(c.vm);
+							expect(c.intent()).toMatchObject({ paths: c.dirsHeld, endedAt: c.end });
+						}
+						expect(warning).toContain("They are not shared from this host");
+						const named = c.dirsHeld.map((d) => `/${d}`).join(", ");
+						expect(warning).toMatch(new RegExp(`on every other host[^:]*: ${named}$`, "m"));
+						// The way out shares the directories as they are, as the warning says.
+						writeFileSync(join(c.store.root, "clear-apply-alpine"), "");
+						expect(await c.t.make().beforeCommand(c.vm)).toContain("count as local files again");
+						expect(c.intent()).toBeNull();
+						const cleared = await c.addAndStop(c.end + 120);
+						for (const d of c.dirsHeld)
+							expect(cleared?.entries.find((e) => e.path === d)).toMatchObject({ opaque: true });
+					});
+
+					for (const then of ["stops", "loses its row"] as const)
+						it(`is not shared as emptied when the newer apply is cut too and the guest ${then} (${name})`, async () => {
+							const c = await putBack(nested);
+							const run: GuestRunner = async (argv) => {
+								const r = await c.vm.run(argv);
+								return argv[2]?.includes("apply.tar") ? { ...r, exitCode: 137, stderr: "cut" } : r;
+							};
+							await c.t.make().beforeCommand({ ...c.vm, run });
+							const end = c.intent()?.endedAt as number;
+							expect(end).toBeNumber();
+							if (then === "loses its row") {
+								const row = c.box.current;
+								c.box.current = null;
+								const warning = await c.t.make().beforeCommand(c.vm);
+								for (const d of c.dirsHeld) expect(warning).toContain(`/${d}`);
+								expect(await c.addAndStop(end + offset)).toBeUndefined();
+								c.box.current = row;
+								await c.t.make().beforeCommand(c.vm);
+								for (const r of c.t.published.splice(0)) {
+									const out = parseManifest(c.store.readText(r.manifest));
+									expect(planApply(c.peerHas, out).opaqueDirs).toEqual([]);
+									c.box.current = r;
+								}
+							}
+							const shared = await c.addAndStop(end + offset);
+							if (!shared) throw new Error("nothing was shared");
+							expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
+						});
+				}
+
+			it("stays unshared when a further layer adds a directory beneath it", async () => {
+				const c = await putBack(false);
+				await c.t.make().beforeCommand(c.vm);
+				c.box.current = c.rowOf(4, [...c.listed, dirAt(S), fileAt(c.store, `${S}/more`)]);
+				await c.t.make().beforeCommand(c.vm);
+				expect(c.intent()?.paths).toEqual([P, S]);
+				const shared = await c.addAndStop(c.end + 60);
+				if (!shared) throw new Error("nothing was shared");
+				expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
+			});
+
+			it("holds back and names a directory this guest makes there itself", async () => {
+				const c = await putBack(false);
+				await c.t.make().beforeCommand(c.vm);
+				mkdirSync(c.at(S));
+				writeFileSync(c.at(`${S}/own`), "mine\n");
+				utimesSync(c.at(S), c.end + 60, c.end + 60);
+				const shared = await c.addAndStop(c.end + 60);
+				if (!shared) throw new Error("nothing was shared");
+				expect(shared.entries.map((e) => e.path)).toContain(`${S}/own`);
+				expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
+				expect(await c.t.make().beforeCommand(c.vm)).toMatch(
+					/on every other host[^:]*: \/etc\/p, \/etc\/p\/s$/m,
+				);
+				expect(c.intent()?.paths).toEqual([P, S]);
+			});
+
+			const changes = {
+				"replaced by a file": (at: string) => {
+					rmSync(at, { recursive: true });
+					writeFileSync(at, "my own\n");
+				},
+				"replaced by a link": (at: string) => {
+					rmSync(at, { recursive: true });
+					symlinkSync("conf", at);
+				},
+				deleted: (at: string) => rmSync(at, { recursive: true }),
+				chmodded: (at: string) => chmodSync(at, 0o700),
+			};
+			const holds = {
+				"replaced by a file": { type: "file", size: 7 },
+				"replaced by a link": { type: "symlink", target: "conf" },
+				deleted: { type: "whiteout" },
+				chmodded: { type: "dir", mode: 0o700 },
+			};
+			for (const what of Object.keys(changes) as (keyof typeof changes)[])
+				for (const known of [true, false])
+					// A deletion carries no time.
+					for (const offset of what === "deleted" ? [-1000] : [-1000, 60]) {
+						const name = `${known ? "a known" : "no"} end, dated ${offset < 0 ? "before" : "after"} it`;
+						/** Held after a clean newer apply, then changed by the user. */
+						const changed = async (nested = false) => {
+							const c = await putBack(nested, known);
+							await c.t.make().beforeCommand(c.vm);
+							expect(c.intent()?.paths).toEqual(c.dirsHeld);
+							const change = () => {
+								changes[what](c.at(P));
+								if (what !== "deleted") lutimesSync(c.at(P), c.end + offset, c.end + offset);
+							};
+							/** The guest and what it shares hold the change, and never the opaque flag. */
+							const survives = (row: GuestLayerRow | undefined) => {
+								if (!row) throw new Error("nothing was shared");
+								const shared = parseManifest(c.store.readText(row.manifest));
+								const e = shared.entries.find((x) => x.path === P);
+								expect(e).toMatchObject(holds[what]);
+								expect(e).not.toHaveProperty("opaque");
+								const now = lstatSync(c.at(P), { throwIfNoEntry: false });
+								expect(!!now).toBe(what !== "deleted");
+								if (what === "chmodded") expect((now?.mode ?? 0) & 0o777).toBe(0o700);
+								if (what === "replaced by a file")
+									expect(readFileSync(c.at(P), "utf8")).toBe("my own\n");
+								if (what === "replaced by a link") expect(readlinkSync(c.at(P))).toBe("conf");
+							};
+							const next = c.rowOf(4, [...c.listed, fileAt(c.store, "etc/other")]);
+							return { ...c, change, survives, next };
+						};
+
+						for (const nested of known ? [false] : [false, true])
+							it(`once held and then ${what}, is shared so at the next stop (nested: ${nested}, ${name})`, async () => {
+								const c = await changed(nested);
+								c.change();
+								writeFileSync(c.t.vm.dataDiskPath, "dd");
+								await c.t.make().onStop(c.vm);
+								const row = c.t.published.pop();
+								c.survives(row);
+								c.box.current = row ?? null;
+								await c.t.make().beforeCommand(c.vm);
+								c.survives(row);
+								if (what !== "chmodded") expect(c.intent()).toBeNull();
+							});
+
+						it(`once held and then ${what}, survives the next row (${name})`, async () => {
+							const c = await changed();
+							c.change();
+							c.box.current = c.next;
+							await c.t.make().beforeCommand(c.vm);
+							expect(existsSync(c.at("etc/other"))).toBe(true);
+							c.survives(c.t.published.at(-1));
+						});
+
+						if (offset > 0) continue;
+						for (const when of ["before", "after"] as const)
+							for (const ran of [false, true])
+								it(`once held and then ${what} ${when} a later apply is cut ${ran ? "at the end" : "at once"}, survives (${name})`, async () => {
+									const c = await changed();
+									if (when === "before") c.change();
+									c.box.current = c.next;
+									let gone = false;
+									const run: GuestRunner = async (argv) => {
+										if (gone) throw new Error("the VM stopped");
+										gone = !!argv[2]?.includes("apply.tar");
+										if (!gone) return c.vm.run(argv);
+										if (ran) await c.vm.run(argv);
+										return { exitCode: 137, stdout: "", stderr: "cut" };
+									};
+									expect(await c.t.make().beforeCommand({ ...c.vm, run })).toContain("cut short");
+									expect(c.intent()?.endedAt).toBeNull();
+									if (when === "after") c.change();
+									await c.t.make().beforeCommand(c.vm);
+									c.survives(c.t.published.at(-1));
+								});
+					}
+
+			it("keeps an edit made after a later apply was cut, although the first one had no end", async () => {
+				const c = await putBack(false, false);
+				await c.t.make().beforeCommand(c.vm);
+				c.box.current = c.rowOf(4, [...c.listed, fileAt(c.store, "etc/other")]);
+				const run: GuestRunner = async (argv) => {
+					const r = await c.vm.run(argv);
+					return argv[2]?.includes("apply.tar") ? { ...r, exitCode: 137, stderr: "cut" } : r;
+				};
+				await c.t.make().beforeCommand({ ...c.vm, run });
+				const end = c.intent()?.endedAt as number;
+				expect(end).toBeNumber();
+				writeFileSync(c.at("etc/other"), "my own\n");
+				utimesSync(c.at("etc/other"), end + 60, end + 60);
+				await c.t.make().beforeCommand(c.vm);
+				expect(readFileSync(c.at("etc/other"), "utf8")).toBe("my own\n");
+			});
+
+			for (const known of [true, false])
+				it(`says once what is held and never that an apply is pending (known end: ${known})`, async () => {
+					const c = await putBack(false, known);
+					const sync = c.t.make();
+					expect(await sync.beforeCommand(c.vm)).toContain("They are not shared from this host");
+					expect(await sync.beforeCommand(c.vm)).toBeNull();
+					const restarted = c.t.make();
+					const text = await restarted.beforeCommand(c.vm);
+					expect(text).toMatch(/on every other host[^:]*: \/etc\/p$/m);
+					expect(text).toContain(join(c.store.root, "clear-apply-alpine"));
+					expect(text).not.toContain("pending");
+					expect(text).not.toContain("give way");
+					expect(await restarted.beforeCommand(c.vm)).toBeNull();
+				});
+
+			for (const bad of ["x", 7, ["a"]])
+				it(`ignores a malformed record of what is held (${JSON.stringify(bad)})`, async () => {
+					const c = await putBack(false);
+					await c.t.make().beforeCommand(c.vm);
+					const path = join(c.store.root, "state-alpine.json");
+					const raw = JSON.parse(readFileSync(path, "utf8"));
+					expect(raw.applying.left).toBeString();
+					raw.applying.left = bad;
+					writeFileSync(path, JSON.stringify(raw));
+					expect(c.intent()).toMatchObject({ paths: [P] });
+					expect(c.intent()).not.toHaveProperty("left");
+					expect(() => collectGuestLayerGarbage(c.store, [])).toThrow("cannot be read");
+					const shared = await c.addAndStop(c.end + 60);
+					if (!shared) throw new Error("nothing was shared");
+					expect(planApply(c.peerHas, shared).opaqueDirs).toEqual([]);
+				});
+		});
+
+		for (const cutAt of ["during", "after"])
+			it(`does not share image deletions of an apply cut short ${cutAt} its prune`, async () => {
+				const c = await cutDir(recreatesConf);
+				const [a, b] = IMG as [string, string];
+				expect(existsSync(join(c.t.g.root, a))).toBe(false);
+				if (cutAt === "during") writeFileSync(join(c.t.g.root, b), `image ${b}`);
+				const lost = cutAt === "during" ? [a] : [a, b];
+				for (let i = 0; i < 2; i++) {
+					const warning = await c.t.make().beforeCommand(c.vm);
+					expect(warning).toContain("could not undo");
+					for (const p of lost) expect(warning).toContain(`/${p}`);
+					expect(c.intent()).toMatchObject({ paths: lost, endedAt: c.end });
+					expect(existsSync(join(c.t.g.root, CONF, "mine"))).toBe(true);
+					expect(existsSync(join(c.t.g.root, CONF, "new"))).toBe(false);
+					expect(await c.stop()).toBeUndefined();
+				}
+				c.box.current = c.rowOf(c.m.entries, 3);
+				await c.t.make().beforeCommand(c.vm);
+				const shared = await c.stop();
+				expect(shared?.map((e) => e.path)).toContain("opt/own");
+				expect(shared?.filter((e) => e.type === "whiteout")).toEqual([]);
+				expect(shared?.find((e) => e.path === CONF)).not.toHaveProperty("opaque");
+				c.clear();
+				await c.t.make().beforeCommand(c.vm);
+				const cleared = await c.stop();
+				for (const path of lost) expect(cleared).toContainEqual({ path, type: "whiteout" });
+			});
+
+		it("finishes an apply cut short during its prune without changing the layer", async () => {
+			const c = await cutDir(recreatesConf);
+			const b = join(c.t.g.root, IMG[1] as string);
+			writeFileSync(b, `image ${IMG[1]}`);
+			const entries = [...recreatesConf(c.m.entries, c.store), c.big];
+			c.box.current = c.rowOf(entries, 3);
+			expect(await c.t.make().beforeCommand(c.vm)).toBeNull();
+			expect(existsSync(b)).toBe(false);
+			expect(c.intent()).toBeNull();
+			// Only the unlisted parent directory of BIG is this guest's own to share.
+			const row = c.t.published.at(-1) as GuestLayerRow;
+			const shared = parseManifest(c.store.readText(row.manifest)).entries;
+			const paths = (list: LayerEntry[]) => list.map((e) => e.path).sort();
+			expect(paths(shared.filter((e) => e.path !== "opt"))).toEqual(paths(entries));
+			expect(shared.find((e) => e.path === CONF)).toMatchObject({ opaque: true });
+		});
+
+		it("still shares an image file this guest deleted before the apply", async () => {
+			const [a, b] = IMG as [string, string];
+			const c = await cutDir(recreatesConf, a);
+			const warning = await c.t.make().beforeCommand(c.vm);
+			expect(warning).toContain(`/${b}`);
+			expect(warning).not.toContain(`/${a}`);
+			expect(c.intent()?.paths).toEqual([b]);
+			c.box.current = c.rowOf(c.m.entries, 3);
+			await c.t.make().beforeCommand(c.vm);
+			const whiteouts = (await c.stop())?.filter((e) => e.type === "whiteout");
+			expect(whiteouts).toEqual([{ path: a, type: "whiteout" }]);
+		});
+
+		for (const newer of ["symlink", "file"] as const)
+			for (const known of [true, false])
+				for (const mine of [false, true])
+					for (const cutIn of ["before", "inside"] as const) {
+						const name = `cut ${cutIn} its file, ${known ? "known end" : "no known end"}, ${mine ? "with" : "without"} a guest file`;
+						it(`a newer layer with a ${newer} in place of a half made new tree applies (${name})`, async () => {
+							const store = new GuestLayerStore(join(tmp(), "store"));
+							const bare = await originRow(store, randomBytes(100), 1);
+							const m = parseManifest(store.readText(bare.manifest));
+							const rowOf = (generation: number, entries: LayerEntry[]): GuestLayerRow => ({
+								...bare,
+								generation,
+								manifest: store.putBytes(serializeManifest({ ...m, entries })),
+							});
+							const tree = [dirAt("d", true), dirAt("d/s", true), fileAt(store, "d/s/x")];
+							let row = rowOf(2, tree);
+							const t = target(store, () => row);
+							const at = (p: string) => join(t.g.root, p);
+							let gone = false;
+							const run: GuestRunner = async (argv) => {
+								if (gone) throw new Error("the VM stopped");
+								if (!argv[2]?.includes("apply.tar")) return t.g.run(argv);
+								mkdirSync(at("d/s"), { recursive: true });
+								if (cutIn === "inside") writeFileSync(at("d/s/x"), "sha");
+								gone = !known;
+								return { exitCode: 137, stdout: "", stderr: "guest stopped mid-extract" };
+							};
+							expect(await t.make().beforeCommand({ ...t.vm, run })).toContain(
+								"stopped mid-extract",
+							);
+							const intent = () => readGuestLayerState(store, "alpine").applying;
+							expect(intent()).toMatchObject({ paths: ["d/s/x"], pruned: ["d", "d/s"] });
+							const end = intent()?.endedAt ?? null;
+							expect(end === null).toBe(!known);
+							if (mine) {
+								writeFileSync(at("d/m"), "mine\n");
+								if (end !== null)
+									for (const p of ["d/m", "d"]) utimesSync(at(p), end + 60, end + 60);
+							}
+							row = rowOf(3, [
+								newer === "file"
+									? fileAt(store, "d")
+									: { path: "d", type: "symlink", ...own, mtime: 5, target: "usr/lib" },
+							]);
+							// A stop before the retry shares this guest's file and nothing of the cut.
+							const sync = t.make();
+							writeFileSync(t.vm.dataDiskPath, "stop");
+							await sync.onStop(t.vm);
+							const shared = t.published.pop();
+							if (mine) expect(shared).toBeDefined();
+							if (shared) {
+								row = shared;
+								const entries = parseManifest(store.readText(shared.manifest)).entries;
+								const below = entries.map((e) => e.path).filter((p) => p.startsWith("d/"));
+								expect(below).not.toContain("d/s/x");
+								if (mine) expect(below).toContain("d/m");
+								else expect(below).toEqual([]);
+								expect(entries.find((e) => e.path === "d")).not.toHaveProperty("opaque");
+							}
+							const warning = (await sync.beforeCommand(t.vm)) ?? "";
+							expect(warning).not.toContain("failed");
+							expect(warning).not.toContain("was not");
+							// The guest's file keeps d, so the d/s of the cut stays too. It looks like an
+							// image directory the prune removed and this layer put back, so it is held.
+							if (mine) {
+								expect(intent()?.paths).toEqual(["d/s"]);
+								expect(warning).toMatch(/on every other host[^:]*: \/d, \/d\/s$/m);
+							} else expect(intent()).toBeNull();
+							expect(existsSync(at("d/s/x"))).toBe(false);
+							if (mine) expect(readFileSync(at("d/m"), "utf8")).toBe("mine\n");
+							else if (newer === "file") expect(readFileSync(at("d"), "utf8")).toBe("shared d\n");
+							else expect(readlinkSync(at("d"))).toBe("usr/lib");
+						});
+					}
+
+		describe("a path it could not tell apart is never removed or overwritten", () => {
+			const [D, A] = ["opt/d", "opt/d/a"];
+			type Parent = "file" | "symlink";
+			/**
+			 * This guest's own opt/d is a file or link; a layer makes it a directory
+			 * holding opt/d/a. That apply is cut short and its row removed.
+			 */
+			async function cutBelow(parent: Parent, known: boolean) {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const bare = await originRow(store, randomBytes(1000), 1);
+				const m = parseManifest(store.readText(bare.manifest));
+				const entries = [...m.entries, dirAt(D), fileAt(store, A)];
+				const manifest = store.putBytes(serializeManifest({ ...m, entries }));
+				const box: { current: GuestLayerRow | null } = { current: { ...bare, manifest } };
+				const t = target(store, () => box.current);
+				const at = (p: string) => join(t.g.root, p);
+				mkdirSync(at("opt/other"), { recursive: true });
+				writeFileSync(at(BIG), "mine\n");
+				if (parent === "file") writeFileSync(at(D), "own d\n");
+				else symlinkSync("other", at(D));
+				for (const p of [BIG, D]) lutimesSync(at(p), 1, 1);
+				t.g.dies(1, { vmGone: !known });
+				expect(await t.make().beforeCommand(t.vm)).toContain("guest stopped mid-extract");
+				t.g.reboot();
+				expect(readFileSync(at(A), "utf8")).toBe(`shared ${A}\n`);
+				const intent = () => readGuestLayerState(store, "alpine").applying;
+				const end = intent()?.endedAt ?? null;
+				if (known) expect(end).toBeNumber();
+				else expect(end).toBeNull();
+				box.current = null;
+				/** Edit opt/d/a in place, `offset` seconds from a known end. */
+				const edit = (offset: number) => {
+					writeFileSync(at(A), "edited\n");
+					if (end !== null) utimesSync(at(A), end + offset, end + offset);
+					utimesSync(at(D), 5, 5);
+				};
+				let stops = 1;
+				const stop = async () => {
+					writeFileSync(t.vm.dataDiskPath, "d".repeat(++stops));
+					await t.make().onStop(t.vm);
+					const row = t.published.pop();
+					return row && parseManifest(store.readText(row.manifest)).entries;
+				};
+				const parentBack = () =>
+					parent === "file"
+						? expect(readFileSync(at(D), "utf8")).toBe("own d\n")
+						: expect(readlinkSync(at(D))).toBe("other");
+				return { store, t, at, intent, end, edit, stop, parentBack };
+			}
+
+			for (const parent of ["file", "symlink"] as const)
+				for (const known of [false, true]) {
+					const name = `own ${parent} above it, ${known ? "edited inside a known window" : "no known end"}`;
+					it(`keeps and names the file, and the clear file releases the host (${name})`, async () => {
+						const c = await cutBelow(parent, known);
+						c.edit(-1);
+						for (let i = 0; i < 2; i++) {
+							const warning = await c.t.make().beforeCommand(c.t.vm);
+							expect(existsSync(c.at(A))).toBe(true);
+							expect(readFileSync(c.at(A), "utf8")).toBe("edited\n");
+							expect(warning).toContain("could not tell");
+							expect(warning).toMatch(/: \/opt\/d, \/opt\/d\/a\. 1 directory shows/);
+							expect(warning).toContain(join(c.store.root, "clear-apply-alpine"));
+							// The clear file then shares the directory as one that hides the image's.
+							expect(warning).toMatch(/on every other host[^:]*: \/opt\/d$/m);
+							expect(warning).not.toContain("failed");
+							expect(c.intent()).toMatchObject({ paths: [D, A], endedAt: c.end });
+							// The rest is undone all the same.
+							expect(readFileSync(c.at(BIG), "utf8")).toBe("mine\n");
+							expect(await c.stop()).toBeUndefined();
+						}
+						writeFileSync(join(c.store.root, "clear-apply-alpine"), "");
+						expect(await c.t.make().beforeCommand(c.t.vm)).toContain("count as local files again");
+						expect(c.intent()).toBeNull();
+						const shared = await c.stop();
+						expect(shared?.find((e) => e.path === A)).toMatchObject({ type: "file", size: 7 });
+						expect(shared?.find((e) => e.path === D)).toMatchObject({ type: "dir", opaque: true });
+						expect(readFileSync(c.at(A), "utf8")).toBe("edited\n");
+					});
+
+					for (const ran of [false, true])
+						it(`survives an undo cut short ${ran ? "after" : "before"} its script ran (${name})`, async () => {
+							const c = await cutBelow(parent, known);
+							c.edit(-1);
+							const run: GuestRunner = async (argv) => {
+								if (!argv[2]?.includes("apply.tar")) return c.t.g.run(argv);
+								if (ran) await c.t.g.run(argv);
+								return { exitCode: 137, stdout: "", stderr: "cut again" };
+							};
+							expect(await c.t.make().beforeCommand({ ...c.t.vm, run })).toContain("cut again");
+							expect(await c.stop()).toBeUndefined();
+							const warning = await c.t.make().beforeCommand(c.t.vm);
+							expect(readFileSync(c.at(A), "utf8")).toBe("edited\n");
+							expect(readFileSync(c.at(BIG), "utf8")).toBe("mine\n");
+							expect(warning).toContain("could not tell");
+							expect(c.intent()?.paths).toEqual([D, A]);
+							expect(await c.stop()).toBeUndefined();
+						});
+				}
+
+			for (const parent of ["file", "symlink"] as const) {
+				it(`puts the ${parent} back once the edited file is deleted`, async () => {
+					const c = await cutBelow(parent, false);
+					c.edit(0);
+					await c.t.make().beforeCommand(c.t.vm);
+					rmSync(c.at(A));
+					await c.t.make().beforeCommand(c.t.vm);
+					c.parentBack();
+					expect(c.intent()).toBeNull();
+				});
+
+				it(`an undo cut short still restores the rest beside a later edit below an own ${parent}`, async () => {
+					const c = await cutBelow(parent, true);
+					c.edit(60);
+					const run: GuestRunner = async (argv) =>
+						argv[2]?.includes("apply.tar")
+							? { exitCode: 137, stdout: "", stderr: "cut again" }
+							: c.t.g.run(argv);
+					expect(await c.t.make().beforeCommand({ ...c.t.vm, run })).toContain("cut again");
+					await c.t.make().beforeCommand(c.t.vm);
+					expect(readFileSync(c.at(BIG), "utf8")).toBe("mine\n");
+					expect(readFileSync(c.at(A), "utf8")).toBe("edited\n");
+				});
+			}
+
+			const linksConf = (entries: LayerEntry[]): LayerEntry[] => [
+				...entries.filter((e) => !e.path.startsWith(CONF)),
+				{ path: CONF, type: "symlink", ...own, mtime: 5, target: "../usr/lib" } as LayerEntry,
+			];
+
+			it("puts back a directory a layer replaced with a link", async () => {
+				const c = await cutDir(linksConf);
+				const conf = join(c.t.g.root, CONF);
+				expect(readlinkSync(conf)).toBe("../usr/lib");
+				for (let i = 0; i < 2; i++) {
+					const warning = await c.t.make().beforeCommand(c.vm);
+					expect(lstatSync(conf).isDirectory()).toBe(true);
+					expect(readFileSync(join(conf, "mine"), "utf8")).toBe("mine\n");
+					expect(warning).toContain("could not undo");
+					expect(c.intent()?.paths).toEqual([CONF]);
+					expect(await c.stop()).toBeUndefined();
+				}
+				expect(existsSync(join(c.t.g.root, "usr/lib/kw-distro"))).toBe(true);
+			});
+
+			it("names what it cannot put back beneath a link it cannot tell apart", async () => {
+				const c = await cutDir(linksConf);
+				const conf = join(c.t.g.root, CONF);
+				rmSync(conf);
+				symlinkSync("../usr", conf);
+				lutimesSync(conf, (c.end as number) - 1, (c.end as number) - 1);
+				for (let i = 0; i < 2; i++) {
+					const warning = await c.t.make().beforeCommand(c.vm);
+					expect(readlinkSync(conf)).toBe("../usr");
+					expect(warning).toContain("could not undo");
+					expect(warning).toContain(`/${CONF}/mine`);
+					expect(c.intent()?.paths).toEqual([CONF, `${CONF}/mine`]);
+					expect(await c.stop()).toBeUndefined();
+				}
+				// Without the link the directory and its file come back.
+				rmSync(conf);
+				await c.t.make().beforeCommand(c.vm);
+				expect(readFileSync(join(conf, "mine"), "utf8")).toBe("mine\n");
+			});
+
+			it("keeps a link made after the end, also when the undo is cut short", async () => {
+				const c = await cutDir(linksConf);
+				const conf = join(c.t.g.root, CONF);
+				rmSync(conf);
+				symlinkSync("../usr", conf);
+				lutimesSync(conf, (c.end as number) + 60, (c.end as number) + 60);
+				const run: GuestRunner = async (argv) =>
+					argv[2]?.includes("apply.tar")
+						? { exitCode: 137, stdout: "", stderr: "cut again" }
+						: c.vm.run(argv);
+				expect(await c.t.make().beforeCommand({ ...c.vm, run })).toContain("cut again");
+				await c.t.make().beforeCommand(c.vm);
+				expect(readlinkSync(conf)).toBe("../usr");
+				expect(existsSync(join(c.t.g.root, BIG))).toBe(false);
+				expect(c.intent()).toBeNull();
+			});
+
+			/** `store` with its text kept in memory: the shapes read the same few records over and over. */
+			function remembering(store: GuestLayerStore): GuestLayerStore {
+				const texts = new Map<string, string>();
+				const hashes = new Map<string, string>();
+				const read = store.readText.bind(store);
+				const put = store.putBytes.bind(store);
+				store.readText = (hash) => {
+					const text = texts.get(hash) ?? read(hash);
+					texts.set(hash, text);
+					return text;
+				};
+				store.putBytes = (data) => {
+					if (typeof data !== "string") return put(data);
+					const hash = hashes.get(data) ?? put(data);
+					hashes.set(data, hash);
+					return hash;
+				};
+				return store;
+			}
+
+			/** What can lie at opt/d; `who` made it, at `mtime`. */
+			function shapesIn(store: GuestLayerStore) {
+				const file = (path: string, who: string, mtime: number): LayerEntry => {
+					const hash = store.putBytes(`${who}\n`);
+					return { path, type: "file", mode: 0o644, ...own, mtime, size: who.length + 1, hash };
+				};
+				const link = (path: string, who: string, mtime: number) =>
+					({ path, type: "symlink", ...own, mtime, target: who }) as LayerEntry;
+				const dir = (path: string, mtime: number, opaque = false) =>
+					({ ...dirAt(path, opaque), mtime }) as LayerEntry;
+				const shapes: Record<string, (who: string, mtime: number) => LayerEntry[]> = {
+					nothing: () => [],
+					whiteout: () => [{ path: D, type: "whiteout" }],
+					file: (w, t) => [file(D, w, t)],
+					link: (w, t) => [link(D, w, t)],
+					dir: () => [dir(D, 5)],
+					"dir/file": (w, t) => [dir(D, 5), file(A, w, t)],
+					"opaque/file": (w, t) => [dir(D, 5, true), file(A, w, t)],
+					"dir/link": (w, t) => [dir(D, 5), link(A, w, t)],
+					"dir/dir": (_w, t) => [dir(D, 5), dir(A, t)],
+					"dir/dir/file": (w, t) => [dir(D, 5), dir(A, 5), file(`${A}/x`, w, t)],
+					"opaque/opaque": (_w, t) => [dir(D, t, true), dir(A, t, true)],
+					"opaque/opaque/file": (w, t) => [dir(D, 5, true), dir(A, 5, true), file(`${A}/x`, w, t)],
+				};
+				return shapes;
+			}
+			const manifestOf = (entries: LayerEntry[]) =>
+				parseManifest(
+					serializeManifest({ v: 1, distro: "alpine", arch: "x86_64", image: "1", entries }),
+				);
+
+			it("holds for every such shape under the same or a newer layer", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				remembering(store);
+				const shapes = Object.entries(shapesIn(store));
+				const newer = shapes.map(([name, s]) => [name, manifestOf(s("newer", 7))] as const);
+				const times = [
+					[15, null],
+					[15, 20],
+					[30, 20],
+				] as const;
+				const guests = shapes.flatMap(([name, s]) =>
+					["layer", "user"].flatMap((who) =>
+						times.map(([mtime, endedAt]) => ({
+							name,
+							who,
+							mtime,
+							endedAt,
+							local: manifestOf(s(who, mtime)),
+						})),
+					),
+				);
+				const bad: string[] = [];
+				let unsureSeen = 0;
+				let done = 0;
+				let narrowed = 0;
+				for (const [bName, b] of shapes)
+					for (const [wName, w] of shapes) {
+						const before = manifestOf(b("before", 5));
+						const layer = manifestOf(w("layer", 6));
+						const steps = planApply(before, layer);
+						const writes = steps.writes.filter((e) => e.type !== "dir").map((e) => e.path);
+						const paths = new Set([...writes, ...steps.removals]);
+						const held = new Map(before.entries.map((e) => [e.path, e.type]));
+						const pruned = [
+							...steps.opaqueDirs,
+							...steps.removals.filter((p) => (held.get(p) ?? "dir") === "dir"),
+						];
+						const record = recordIntent(store, null, before, steps.writes, paths, pruned);
+						for (const { name: lName, who, mtime, endedAt, local } of guests) {
+							const intent = { paths: [...paths].sort(), startedAt: 10, endedAt, ...record };
+							for (const [rName, row] of [["the same", layer] as const, ...newer]) {
+								const out = resolveApplyIntent(store, local, intent, row, null);
+								const name = `${bName} -> ${wName}, now ${lName} of ${who} at ${mtime}/${endedAt}, row ${rName}`;
+								const error = manifestStructureError(out.manifest);
+								if (error) {
+									bad.push(`${name}: ${error}`);
+									continue;
+								}
+								const step = planApply(local, out.manifest);
+								for (const p of out.unsure) {
+									unsureSeen++;
+									if (step.writes.some((e) => e.path === p)) bad.push(`${name}: writes ${p}`);
+									if (step.removals.some((r) => p === r || p.startsWith(`${r}/`)))
+										bad.push(`${name}: removes ${p}`);
+								}
+								// What is certainly this guest's own reaches the merge.
+								const now = new Map(out.manifest.entries.map((e) => [e.path, e]));
+								for (const e of local.entries)
+									if (e.type === "file" || e.type === "symlink")
+										if (!paths.has(e.path) || (endedAt !== null && e.mtime > endedAt))
+											if (now.get(e.path)?.type !== e.type) bad.push(`${name}: loses ${e.path}`);
+								// The clear file, the way out for an unsure path, merges the capture itself.
+								const mine = out.unsure.length > 0 ? local : out.manifest;
+								const merged = mergeManifests(before, mine, row).manifest;
+								const refused = manifestStructureError(merged, local);
+								if (refused) bad.push(`${name}: retry refused, ${refused}`);
+								// What the cut left never outlives a newer file or link.
+								const top = row.entries[0];
+								if (who === "layer" && lName === wName && mtime === 15 && bName === "nothing") {
+									if (top?.type === "file" || top?.type === "symlink") {
+										if (merged.entries.length !== 1 || merged.entries[0]?.type !== top.type)
+											bad.push(`${name}: the cut wins over ${top.path}`);
+										done++;
+									}
+								}
+								// Once that layer is in, a directory it lists that shows no image file is
+								// held, whatever its time. At worst that is each one the cut apply could remove.
+								if (out.unsure.length > 0 || mtime !== 30 || who !== "user") continue;
+								const gone = [...paths, ...pruned];
+								const bare = merged.entries.map((e) =>
+									e.type === "dir" &&
+									(paths.has(e.path) || gone.some((d) => e.path.startsWith(`${d}/`)))
+										? { ...e, mtime: 30, opaque: true }
+										: e,
+								);
+								const after = manifestOf(bare);
+								const rest = undoLeftovers(intent, after, merged);
+								const next = narrowIntent(store, intent, rest, merged);
+								const shown = new Map(merged.entries.map((e) => [e.path, e]));
+								const again = next
+									? resolveApplyIntent(store, after, next, merged, merged)
+									: { manifest: after, unsure: [] };
+								if (again.unsure.length > 0) bad.push(`${name}: narrowed intent is unsure`);
+								for (const e of again.manifest.entries) {
+									const was = shown.get(e.path);
+									if (e.type !== "dir" || !e.opaque || was?.type !== "dir") continue;
+									narrowed++;
+									if (!was.opaque) bad.push(`${name}: narrowed intent shares ${e.path} as emptied`);
+								}
+							}
+						}
+					}
+				expect(unsureSeen).toBeGreaterThan(100);
+				expect(done).toBeGreaterThan(20);
+				expect(narrowed).toBeGreaterThan(100);
+				expect({ count: bad.length, first: bad.slice(0, 12) }).toEqual({ count: 0, first: [] });
+			}, 60_000);
+
+			it("names a directory it cannot tell apart that shows no image file", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				const C = "etc/c";
+				const file = (path: string, mtime: number, text: string) => {
+					const e = fileAt(store, path, mtime) as Extract<LayerEntry, { type: "file" }>;
+					return { ...e, size: text.length, hash: store.putBytes(text) };
+				};
+				for (const before of [manifestOf([file(C, 5, "own")]), manifestOf([])]) {
+					const layer = manifestOf([dirAt(C, true), file(`${C}/x`, 6, "layer")]);
+					const steps = planApply(before, layer);
+					const paths = new Set([`${C}/x`, ...steps.removals]);
+					const record = recordIntent(store, null, before, steps.writes, paths, steps.opaqueDirs);
+					const intent = { paths: [...paths], startedAt: 10, endedAt: null, ...record };
+					const local = manifestOf([dirAt(C, true), file(`${C}/x`, 15, "edited")]);
+					const out = resolveApplyIntent(store, local, intent, null, null);
+					expect(out.unsure).toContain(`${C}/x`);
+					const rest = undoLeftovers(intent, local, out.manifest, out.unsure, before);
+					expect(rest.emptied).toEqual([C]);
+				}
+			});
+
+			it("holds for every shape of a path before, during and after the apply", () => {
+				const store = new GuestLayerStore(join(tmp(), "store"));
+				remembering(store);
+				const shapes = shapesIn(store);
+				const bad: string[] = [];
+				let unsureSeen = 0;
+				for (const [bName, b] of Object.entries(shapes))
+					for (const [wName, w] of Object.entries(shapes)) {
+						const before = manifestOf(b("before", 5));
+						const steps = planApply(before, manifestOf(w("layer", 6)));
+						const writes = steps.writes.filter((e) => e.type !== "dir").map((e) => e.path);
+						const paths = new Set([...writes, ...steps.removals]);
+						const dirsGone = [...steps.opaqueDirs, ...steps.removals];
+						const record = recordIntent(store, null, before, steps.writes, paths, dirsGone);
+						for (const [lName, l] of Object.entries(shapes))
+							for (const who of ["before", "layer", "user"])
+								for (const [mtime, endedAt] of [
+									[15, null],
+									[15, 20],
+									[30, 20],
+								] as const) {
+									const local = manifestOf(l(who, mtime));
+									const intent = { paths: [...paths].sort(), startedAt: 10, endedAt, ...record };
+									const out = resolveApplyIntent(store, local, intent, null, null);
+									const name = `${bName} -> ${wName}, now ${lName} of ${who} at ${mtime}/${endedAt}`;
+									const error = manifestStructureError(out.manifest, local);
+									if (error) bad.push(`${name}: ${error}`);
+									const undo = planApply(local, out.manifest);
+									unsureSeen += out.unsure.length;
+									for (const p of out.unsure) {
+										if (undo.writes.some((e) => e.path === p)) bad.push(`${name}: writes ${p}`);
+										if (undo.removals.some((r) => p === r || p.startsWith(`${r}/`)))
+											bad.push(`${name}: removes ${p}`);
+									}
+									// Nor is anything lost that is not the apply's own, named or not.
+									if (who !== "layer")
+										for (const e of local.entries)
+											if (e.type === "file" || e.type === "symlink")
+												if (undo.removals.some((r) => e.path === r || e.path.startsWith(`${r}/`)))
+													bad.push(`${name}: loses ${e.path}`);
+									// What the guest held is back, or named, or replaced by a later edit there.
+									const now = new Map(out.manifest.entries.map((e) => [e.path, e]));
+									const named = new Set([...out.unsure, ...out.lost]);
+									// An edit after the end, or a change where the apply did nothing.
+									const edits = local.entries.filter((e) =>
+										e.type !== "whiteout" && endedAt !== null && e.mtime > endedAt
+											? true
+											: e.type !== "dir" && !paths.has(e.path),
+									);
+									for (const e of before.entries) {
+										if (e.type === "whiteout" || !paths.has(e.path) || named.has(e.path)) continue;
+										if (now.has(e.path) || edits.some((x) => e.path.startsWith(`${x.path}/`)))
+											continue;
+										bad.push(`${name}: silently misses ${e.path}`);
+									}
+									// A further cut records what can be read back.
+									const all = new Set([...paths, ...undo.removals]);
+									const again = recordIntent(store, intent, local, undo.writes, all, undo.removals);
+									if (!loadManifest(store, again.before as string))
+										bad.push(`${name}: unreadable record`);
+								}
+					}
+				expect(unsureSeen).toBeGreaterThan(100);
+				expect({ count: bad.length, first: bad.slice(0, 12) }).toEqual({ count: 0, first: [] });
+			}, 60_000);
+		});
+
+		for (const later of [false, true])
+			it(`keeps the known end when the capture after ${later ? "a later layer" : "an undo"} fails`, async () => {
+				const { store, t, vm, box, bare, bareText, intent, end } = await cut((s) => [
+					fileAt(s, TOOL),
+				]);
+				const manifest = store.putBytes(bareText);
+				if (later) box.current = { ...bare, generation: 2, manifest };
+				let applied = false;
+				const run: GuestRunner = async (argv) => {
+					if (applied && argv[2] === GUEST_LIST_SCRIPT) throw new Error("listing broke");
+					applied ||= !!argv[2]?.includes("apply.tar");
+					return vm.run(argv);
+				};
+				expect(await t.make().beforeCommand({ ...vm, run })).toContain("listing broke");
+				expect(applied).toBe(true);
+				expect(intent()?.endedAt).toBe(end as number);
+				// So an edit made since outlives the next try.
+				const when = (end as number) + 60;
+				writeFileSync(join(t.g.root, BIG), "edited\n");
+				utimesSync(join(t.g.root, BIG), when, when);
+				box.current = { ...bare, generation: 2, manifest: store.putBytes(bareText) };
+				await t.make().beforeCommand(vm);
+				expect(readFileSync(join(t.g.root, BIG), "utf8")).toBe("edited\n");
+			});
 	});
 
 	for (const merged of [false, true])
