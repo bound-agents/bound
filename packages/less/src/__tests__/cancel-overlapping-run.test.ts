@@ -3,6 +3,7 @@ import type { BoundClient } from "@bound/client";
 import { Text } from "ink";
 import { render } from "ink-testing-library";
 import React from "react";
+import { installFatalProcessHandlers } from "../boundless";
 import type { McpServerManager } from "../mcp/manager";
 import { type CancelDeps, CancelStateMachine } from "../session/cancel";
 import { App } from "../tui/App";
@@ -125,7 +126,8 @@ describe("Ctrl-C while a scheduled run is live", () => {
 		t.unmount();
 	});
 
-	it("cancels a correction sent within the exit window", async () => {
+	/** The real App. */
+	async function mountApp() {
 		const events = eventClient();
 		const mcpManager = {
 			getServerStates: () => new Map(),
@@ -147,6 +149,47 @@ describe("Ctrl-C while a scheduled run is live", () => {
 				toolHandlers: new Map(),
 			}),
 		);
+		return { events, stdin, lastFrame, unmount };
+	}
+
+	it("shows a failed cancel, stays open and cancels again on a later press (#986)", async () => {
+		// Before mounting: the state machine takes its clock when it is built.
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		restoreClock = () => clock.mockRestore();
+		const { events, stdin, lastFrame, unmount } = await mountApp();
+		const fatal: string[] = [];
+		const uninstall = installFatalProcessHandlers({
+			logger: { error: (event) => void fatal.push(event) },
+			threadId: null,
+			configDir: "/config",
+			terminalTitle: { restore: () => {} },
+			writeStderr: () => {},
+			fatalExit: async () => void fatal.push("exit"),
+		});
+		try {
+			await waitFor(() => (lastFrame() ?? "").includes("gpt-4"), { message: "chat view" });
+			events.client.cancelThread.mockRejectedValueOnce(new Error("daemon offline"));
+			events.status(true);
+			stdin.write(CTRL_C);
+			await waitFor(() => fatal.length > 0 || (lastFrame() ?? "").includes("daemon offline"), {
+				message: "the error",
+			});
+			expect(fatal).toEqual([]);
+			expect(lastFrame()).toContain("Cancel failed");
+			now += 3_000;
+			stdin.write(CTRL_C);
+			await waitFor(() => events.client.cancelThread.mock.calls.length === 2, {
+				message: "the retry",
+			});
+		} finally {
+			uninstall();
+			unmount();
+		}
+	});
+
+	it("cancels a correction sent within the exit window", async () => {
+		const { events, stdin, lastFrame, unmount } = await mountApp();
 		await waitFor(() => (lastFrame() ?? "").includes("gpt-4"), { message: "chat view" });
 		// Hold the clock still, so every press is inside the window.
 		const clock = spyOn(Date, "now").mockReturnValue(Date.now());
@@ -171,6 +214,7 @@ describe("Ctrl-C while a scheduled run is live", () => {
 describe("CancelStateMachine while the cancel request is open", () => {
 	function machine(cancelThread: CancelDeps["cancelThread"]) {
 		const log: string[] = [];
+		const time = { now: 10_000 };
 		const sm = new CancelStateMachine(
 			"t1",
 			{
@@ -182,11 +226,12 @@ describe("CancelStateMachine while the cancel request is open", () => {
 				gracefulExit: async () => void log.push("exit"),
 				dismissModal: () => false,
 				showHint: () => log.push("hint"),
+				showError: (message) => log.push(message.includes("offline") ? "error" : message),
 			},
-			() => 10_000,
+			() => time.now,
 		);
 		sm.turnActive = true;
-		return { sm, log };
+		return { sm, log, time };
 	}
 
 	it("cancels the next turn when the idle frame overtakes the response", async () => {
@@ -203,12 +248,33 @@ describe("CancelStateMachine while the cancel request is open", () => {
 
 	it("cancels again after a request that failed", async () => {
 		let fail = true;
-		const { sm, log } = machine(async () => {
+		const { sm, log, time } = machine(async () => {
 			if (fail) throw new Error("offline");
 		});
-		await expect(sm.onCtrlC()).rejects.toThrow("offline");
-		fail = false;
 		await sm.onCtrlC();
-		expect(log).toEqual(["cancel", "cancel"]);
+		fail = false;
+		time.now += 2_000;
+		await sm.onCtrlC();
+		expect(log).toEqual(["cancel", "error", "cancel"]);
+	});
+
+	it("exits on a double press even when each cancel fails at once (#986)", async () => {
+		const { sm, log, time } = machine(async () => {
+			throw new Error("offline");
+		});
+		await sm.onCtrlC();
+		time.now += 200;
+		await sm.onCtrlC();
+		expect(log).toEqual(["cancel", "error", "exit"]);
+	});
+
+	it("does not report a failure once the turn has ended (#986)", async () => {
+		const open = Promise.withResolvers<void>();
+		const { sm, log } = machine(() => open.promise);
+		const first = sm.onCtrlC();
+		sm.resetTurn();
+		open.reject(new Error("offline"));
+		await first;
+		expect(log).toEqual(["cancel"]);
 	});
 });

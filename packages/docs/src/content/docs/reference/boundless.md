@@ -47,7 +47,8 @@ If the connection drops, the input box stays editable and keeps the draft. Enter
 send until the connection returns.
 
 Press Esc or Ctrl-C once to close a picker. While a turn is running, Ctrl-C cancels it.
-Pressing Ctrl-C twice within two seconds exits.
+Pressing Ctrl-C twice within two seconds exits. If a cancel request fails, an error appears and
+the client stays open; wait two seconds, then press Ctrl-C to try again.
 
 ## Fullscreen layout
 

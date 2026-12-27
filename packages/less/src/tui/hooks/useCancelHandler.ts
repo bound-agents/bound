@@ -9,6 +9,8 @@ export interface UseCancelHandlerOptions {
 	abortAll: () => void;
 	dismissModal: () => boolean;
 	showHint: (message: string) => void;
+	/** Shows a failed cancel. Like the other callbacks, only the first render's is used. */
+	showError: (message: string) => void;
 	onGracefulExit?: () => Promise<void>;
 }
 
@@ -27,6 +29,7 @@ export function useCancelHandler({
 	abortAll,
 	dismissModal,
 	showHint,
+	showError,
 	onGracefulExit,
 }: UseCancelHandlerOptions): UseCancelHandlerResult {
 	const { exit } = useApp();
@@ -49,6 +52,7 @@ export function useCancelHandler({
 			},
 			dismissModal,
 			showHint,
+			showError,
 		});
 	}
 

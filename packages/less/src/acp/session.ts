@@ -252,14 +252,17 @@ export class AcpSession {
 	 * daemon has exited its loop to await a boundless-host tool result and is
 	 * reporting the thread idle in the meantime — so a `thread:status` idle must
 	 * NOT be treated as turn completion (see `handleThreadStatus`). Held by object,
-	 * because a later turn can reuse a call id.
+	 * because a later turn can reuse a call id. The value is the prompt the call
+	 * arrived in: it holds only that one (#986).
 	 */
-	private readonly pendingClientToolCalls = new Set<ToolCallRequest>();
+	private readonly pendingClientToolCalls = new Map<ToolCallRequest, TurnState | null>();
 	/**
-	 * A cancelled prompt was answered before its turn reported idle (#981). Text and
-	 * alerts are dropped until the next status: active starts another turn, idle ends all.
+	 * What to do with text and alerts of a cancelled turn whose prompt was answered
+	 * before it reported idle (#981). They are hidden after a cancel, and shown after
+	 * one that failed until the next prompt is sent (#986). The next status ends this:
+	 * active starts another turn, idle ends all.
 	 */
-	private discardingOutput = false;
+	private lateOutput: "none" | "hidden" | "shown" = "none";
 	/** Daemon shell cards awaiting their result, keyed by raw call id. */
 	private readonly shellCards = new Map<string, ShellCard>();
 	/**
@@ -304,6 +307,7 @@ export class AcpSession {
 			}
 			if (this.turn?.cancelled) this.settleCancelled();
 			else this.resolveTurn("cancelled");
+			if (this.lateOutput === "shown") this.lateOutput = "hidden";
 			this.turn = {
 				resolve,
 				reject,
@@ -333,11 +337,11 @@ export class AcpSession {
 	 * execution time, never captured, so switching into or out of
 	 * `bypassPermissions` changes the sandbox the very next tool call sees.
 	 */
-	toolCallContext(acpToolCallId?: string): ToolCallContext {
+	toolCallContext(acpToolCallId?: string, turn: TurnState | null = this.turn): ToolCallContext {
 		const approval = acpToolCallId
 			? {
 					approveMcpCall: (request: McpCallApprovalRequest, signal: AbortSignal) =>
-						this.approveMcpCall(acpToolCallId, request, signal),
+						this.approveMcpCall(acpToolCallId, turn, request, signal),
 				}
 			: {};
 		if (this.deps.sandbox) {
@@ -358,6 +362,7 @@ export class AcpSession {
 	 */
 	private async approveMcpCall(
 		acpToolCallId: string,
+		turn: TurnState | null,
 		request: McpCallApprovalRequest,
 		signal?: AbortSignal,
 	): Promise<boolean> {
@@ -367,7 +372,6 @@ export class AcpSession {
 			threadId: request.requester?.threadId ?? this.deps.sessionId,
 			...(request.requester?.agentName && { agentName: request.requester.agentName }),
 		});
-		const turn = this.turn;
 		try {
 			const response = await this.deps.conn.requestPermission(
 				{
@@ -426,22 +430,49 @@ export class AcpSession {
 				sessionId: this.deps.sessionId,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			if (turn && this.turn === turn) {
-				await this.send({
-					sessionUpdate: "agent_message_chunk",
-					content: {
-						type: "text",
-						text: `\n\n${formatDaemonNotice("The cancel request failed, so the turn may still be running.")}`,
-					},
-				});
-			}
+			await this.reportFailedCancel(turn);
+			return;
 		}
 		if (turn && this.turn === turn) this.settleCancelled();
+		else if (this.lateOutput === "shown") this.lateOutput = "hidden";
+	}
+
+	/** The turn may still be running, so say what happens to the rest of its output (#986). */
+	private async reportFailedCancel(turn: TurnState | null): Promise<void> {
+		const current = turn !== null && this.turn === turn;
+		if (current || this.lateOutput !== "none") {
+			const fate =
+				current || this.lateOutput === "shown"
+					? "Its output is shown until another prompt is sent."
+					: "The rest of its output is hidden.";
+			await this.send({
+				sessionUpdate: "agent_message_chunk",
+				content: {
+					type: "text",
+					text: `\n\n${formatDaemonNotice(`The cancel request failed, so the turn may still be running. ${fate}`)}`,
+				},
+			});
+		}
+		if (turn && this.turn === turn) this.settleCancelled("shown");
+	}
+
+	/**
+	 * `tool:cancel`: the daemon withdrew a client call. When the whole thread was
+	 * cancelled, from here or another client, its prompt is over. The daemon may have
+	 * reported idle already, while the call was open, and does not repeat it (#986).
+	 */
+	handleToolCancel(callId: string, reason: string | undefined): void {
+		if (reason !== "thread_canceled" || !this.turn) return;
+		for (const [call, turn] of this.pendingClientToolCalls) {
+			if (call.call_id !== callId || turn !== this.turn) continue;
+			this.settleCancelled();
+			return;
+		}
 	}
 
 	/** Answer the cancelled prompt now, and keep the rest of its turn out of the next one. */
-	private settleCancelled(): void {
-		this.discardingOutput = true;
+	private settleCancelled(lateOutput: "hidden" | "shown" = "hidden"): void {
+		this.lateOutput = lateOutput;
 		this.pendingClientToolCalls.clear();
 		this.daemonToolArgs.clear();
 		this.endShellCards();
@@ -704,7 +735,7 @@ export class AcpSession {
 	 * tool_call lifecycle updates; errors are recorded on the turn.
 	 */
 	async handleStreamChunk(chunk: WsStreamChunk): Promise<void> {
-		if (this.discardingOutput) return;
+		if (this.lateOutput === "hidden") return;
 		const simple = streamChunkToSessionUpdate(chunk);
 		if (simple) {
 			if (simple.sessionUpdate === "agent_message_chunk" && this.turn) {
@@ -786,9 +817,10 @@ export class AcpSession {
 	 */
 	handleThreadStatus(active: boolean): void {
 		if (this.recoveryFailed) void this.recoverShellCards();
-		this.discardingOutput = false;
+		this.lateOutput = "none";
+		const awaitingClientTool = [...this.pendingClientToolCalls.values()].includes(this.turn);
 		// Idle with no client tool outstanding: no daemon command is running.
-		if (!active && this.pendingClientToolCalls.size === 0) this.endShellCards();
+		if (!active && !awaitingClientTool) this.endShellCards();
 		const turn = this.turn;
 		if (!turn || turn.resolved) return;
 		if (active) {
@@ -819,7 +851,7 @@ export class AcpSession {
 		// result back. Resolving here would end the prompt mid-turn and strand
 		// the tool result, forcing the user to re-prompt to continue. Wait for
 		// the genuine idle that follows the resumed turn instead.
-		if (this.pendingClientToolCalls.size > 0) return;
+		if (awaitingClientTool) return;
 		this.resolveTurn("end_turn");
 	}
 
@@ -831,7 +863,7 @@ export class AcpSession {
 	 * informational notice and the turn completes normally.
 	 */
 	handleAlert(content: string): void {
-		if (this.discardingOutput) return;
+		if (this.lateOutput === "hidden") return;
 		if (this.turn && !this.turn.resolved) {
 			this.turn.alert = content;
 		}
@@ -910,9 +942,13 @@ export class AcpSession {
 		// permission prompt. `handleThreadStatus` consults this set so the idle is
 		// not mistaken for turn completion. Cleared once the result is returned to
 		// the daemon, which then resumes the loop.
-		this.pendingClientToolCalls.add(call);
+		// A call that arrives before the first status after a cancel is the cancelled
+		// turn's: it is still asked and answered, but belongs to no prompt (#986).
+		const late = this.lateOutput !== "none";
+		const turn = late ? null : this.turn;
+		if (!late) this.pendingClientToolCalls.set(call, turn);
 		try {
-			return await this.dispatchToolCall(call, signal);
+			return await this.dispatchToolCall(call, turn, signal);
 		} finally {
 			this.pendingClientToolCalls.delete(call);
 		}
@@ -920,6 +956,7 @@ export class AcpSession {
 
 	private async dispatchToolCall(
 		call: ToolCallRequest,
+		turn: TurnState | null,
 		signal?: AbortSignal,
 	): Promise<ToolCallResult> {
 		const { call_id: callId, tool_name: toolName, arguments: args } = call;
@@ -951,7 +988,18 @@ export class AcpSession {
 		// would let a mode or a remembered "always" stand in for that approval.
 		const decision = this.deps.approvalRequired?.has(toolName)
 			? "allow"
-			: await this.resolvePermission(acpId, toolName, title, kind, args, content, locations, meta);
+			: await this.resolvePermission(
+					acpId,
+					toolName,
+					title,
+					kind,
+					args,
+					content,
+					locations,
+					meta,
+					turn,
+					signal,
+				);
 		if (signal?.aborted) {
 			const text = "Tool call cancelled by the daemon";
 			await this.updateToolCall(acpId, "failed", text);
@@ -1007,7 +1055,7 @@ export class AcpSession {
 						args,
 						executionSignal,
 						this.deps.cwd,
-						this.toolCallContext(acpId),
+						this.toolCallContext(acpId, turn),
 					);
 					span.addEvent("boundless.tool.completed", { "tool.is_error": value.isError ?? false });
 					return value;
@@ -1065,7 +1113,8 @@ export class AcpSession {
 	/**
 	 * Resolves the permission decision for a tool call: a remembered decision
 	 * short-circuits the prompt; otherwise the user is asked. `*_always`
-	 * outcomes are remembered per tool name for the session lifetime.
+	 * outcomes are remembered per tool name for the session lifetime. The request
+	 * is withdrawn when the daemon cancels the call.
 	 */
 	private async resolvePermission(
 		callId: string,
@@ -1076,6 +1125,8 @@ export class AcpSession {
 		content: ReturnType<typeof toolCallContent>,
 		locations: ReturnType<typeof toolCallLocations>,
 		meta: ReturnType<typeof toolCallMeta>,
+		turn: TurnState | null,
+		signal?: AbortSignal,
 	): Promise<PermissionDecision> {
 		// A non-default mode can auto-approve before we consult remembered
 		// decisions or prompt the editor. `default` always returns null here, so
@@ -1086,24 +1137,27 @@ export class AcpSession {
 		const remembered = this.permissionMemory.get(toolName);
 		if (remembered) return remembered;
 
-		const turn = this.turn;
 		let response: RequestPermissionResponse;
 		try {
-			response = await this.deps.conn.requestPermission({
-				sessionId: this.deps.sessionId,
-				toolCall: {
-					toolCallId: callId,
-					...(meta ? { _meta: meta } : {}),
-					title,
-					kind,
-					status: "pending",
-					rawInput: args,
-					...(locations.length > 0 ? { locations } : {}),
-					...(content.length > 0 ? { content } : {}),
+			response = await this.deps.conn.requestPermission(
+				{
+					sessionId: this.deps.sessionId,
+					toolCall: {
+						toolCallId: callId,
+						...(meta ? { _meta: meta } : {}),
+						title,
+						kind,
+						status: "pending",
+						rawInput: args,
+						...(locations.length > 0 ? { locations } : {}),
+						...(content.length > 0 ? { content } : {}),
+					},
+					options: PERMISSION_OPTIONS,
 				},
-				options: PERMISSION_OPTIONS,
-			});
+				signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined,
+			);
 		} catch (error) {
+			if (signal?.aborted) return "reject";
 			// A failed permission round-trip (e.g. connection closing) is treated
 			// as a rejection rather than silently executing the tool.
 			this.deps.logger.error("acp_request_permission_failed", {

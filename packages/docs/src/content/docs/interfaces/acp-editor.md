@@ -59,6 +59,8 @@ result and cuts the middle of anything longer.
   arrive, then marks the rest unavailable.
 - Canceling a `bms_bash` call asks the daemon to stop the turn. No permission prompt appears for
   it, because it does not run on the editor's host.
+- If a cancel request fails, the prompt still ends and a notice says the turn may still be running.
+  The turn's output is shown until another prompt is sent.
 
 ## Session modes
 

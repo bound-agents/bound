@@ -21,7 +21,13 @@ function setup() {
 		shell: { toolName: "boundless_bash" } as AcpSessionDeps["shell"],
 		conn: {
 			sessionUpdate: async (params) => void updates.push(params.update),
-			requestPermission: () => new Promise((resolve) => permissions.push(resolve)),
+			requestPermission: (_params, options) =>
+				new Promise((resolve, reject) => {
+					permissions.push(resolve);
+					options?.cancellationSignal?.addEventListener("abort", () =>
+						reject(new Error("request withdrawn")),
+					);
+				}),
 		},
 		client: {
 			sendMessage: () => state.accept,
@@ -216,5 +222,162 @@ describe("AcpSession cancel while a scheduled run is live", () => {
 		await flush();
 		expect(third()).toBe("cancelled");
 		expect(fourth()).toBe("end_turn");
+	});
+});
+
+/** A client tool call on the test thread. */
+const readCall = (callId = "call_1") => ({
+	call_id: callId,
+	thread_id: "t1",
+	tool_name: "boundless_read",
+	arguments: { file_path: "a.txt" },
+});
+
+describe("AcpSession client calls belong to their own turn (#986)", () => {
+	it("does not hold the next prompt for a call that arrived after the cancel", async () => {
+		const { session, prompt, permissions } = setup();
+		prompt("one");
+		session.handleThreadStatus(true);
+		await session.cancel();
+		void session.handleToolCall(readCall());
+		await flush();
+		expect(permissions).toHaveLength(1);
+
+		const second = prompt("two");
+		session.handleThreadStatus(true);
+		session.handleThreadStatus(false);
+		await flush();
+		expect(second()).toBe("end_turn");
+	});
+
+	it("does not cancel the next prompt when a late call's request is dismissed", async () => {
+		const { session, prompt, permissions } = setup();
+		prompt("one");
+		session.handleThreadStatus(true);
+		await session.cancel();
+		const second = prompt("two");
+		const late = session.handleToolCall(readCall());
+		await flush();
+		permissions[0]?.({ outcome: { outcome: "cancelled" } });
+		await late;
+		session.handleThreadStatus(true);
+		session.handleThreadStatus(false);
+		await flush();
+		expect(second()).toBe("end_turn");
+	});
+
+	it("still holds a prompt for its own open request", async () => {
+		const { session, prompt, permissions } = setup();
+		const first = prompt("one");
+		session.handleThreadStatus(true);
+		const call = session.handleToolCall(readCall());
+		session.handleThreadStatus(false);
+		await flush();
+		expect(first()).toBe("open");
+		permissions[0]?.({ outcome: { outcome: "selected", optionId: "reject_once" } });
+		await call;
+		expect(first()).toBe("open");
+		session.handleThreadStatus(true);
+		session.handleThreadStatus(false);
+		await flush();
+		expect(first()).toBe("end_turn");
+	});
+
+	it("settles when another client cancels the thread while a request is open", async () => {
+		const { session, prompt } = setup();
+		const first = prompt("one");
+		session.handleThreadStatus(true);
+		void session.handleToolCall(readCall());
+		await flush();
+		session.handleThreadStatus(false);
+		session.handleToolCancel("call_1", "dispatch_expired");
+		await flush();
+		expect(first()).toBe("open");
+		session.handleToolCancel("call_1", "thread_canceled");
+		await flush();
+		expect(first()).toBe("cancelled");
+
+		// The same frame again must not touch the next prompt.
+		const second = prompt("two");
+		session.handleToolCancel("call_1", "thread_canceled");
+		await flush();
+		expect(second()).toBe("open");
+	});
+
+	it("withdraws the request when the daemon cancels the call", async () => {
+		const { session, prompt, errors } = setup();
+		prompt("one");
+		session.handleThreadStatus(true);
+		const daemon = new AbortController();
+		let result = "open";
+		void session.handleToolCall(readCall(), daemon.signal).then((r) => {
+			result = String(r.content);
+		});
+		await flush();
+		daemon.abort();
+		await flush();
+		expect(result).toBe("Tool call cancelled by the daemon");
+		expect(errors).toEqual([]);
+	});
+});
+
+describe("AcpSession after a failed cancel (#986)", () => {
+	async function failedCancel() {
+		const t = setup();
+		t.state.cancel = async () => {
+			throw new Error("socket closed");
+		};
+		t.prompt("one");
+		t.session.handleThreadStatus(true);
+		await t.session.cancel();
+		t.updates.length = 0;
+		return t;
+	}
+
+	it("shows the text that still arrives", async () => {
+		const { session, text } = await failedCancel();
+		await session.handleStreamChunk({ type: "text", content: "still going" });
+		expect(text()).toBe("still going");
+	});
+
+	it("keeps that text and its calls out of the next prompt", async () => {
+		const { session, prompt, text } = await failedCancel();
+		const second = prompt("two");
+		await session.handleStreamChunk({ type: "text", content: "stale" });
+		session.handleAlert("stale alert");
+		void session.handleToolCall(readCall());
+		session.handleThreadStatus(true);
+		await session.handleStreamChunk({ type: "text", content: "fresh" });
+		session.handleThreadStatus(false);
+		await flush();
+		expect(text()).toBe("fresh");
+		expect(second()).toBe("end_turn");
+	});
+
+	it("can be retried, and says so again when the retry fails", async () => {
+		const { session, state, text } = await failedCancel();
+		await session.cancel();
+		expect(text()).toContain("may still be running");
+		let reached = 0;
+		state.cancel = async () => void reached++;
+		await session.cancel();
+		expect(reached).toBe(1);
+		const before = text();
+		await session.handleStreamChunk({ type: "text", content: "late" });
+		expect(text()).toBe(before);
+	});
+
+	it("says the text is hidden when the next prompt was sent before the request failed", async () => {
+		const { session, state, prompt, text } = setup();
+		const open = Promise.withResolvers<void>();
+		state.cancel = () => open.promise;
+		prompt("one");
+		session.handleThreadStatus(true);
+		const cancelling = session.cancel();
+		const second = prompt("two");
+		open.reject(new Error("socket closed"));
+		await cancelling;
+		expect(text()).toContain("hidden");
+		expect(second()).toBe("open");
 	});
 });

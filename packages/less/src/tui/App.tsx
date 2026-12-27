@@ -314,6 +314,7 @@ export function App({
 		abortAll,
 		dismissModal,
 		showHint,
+		showError: (message) => dispatch({ type: "SET_BANNER", message, bannerType: "error" }),
 	});
 
 	// Keep modal state in sync (an effect, not a render-time mutation)

@@ -8,6 +8,7 @@ export interface CancelDeps {
 	gracefulExit: () => Promise<void>;
 	dismissModal: () => boolean; // returns true if modal was open and dismissed
 	showHint: (message: string) => void;
+	showError: (message: string) => void;
 }
 
 /**
@@ -19,6 +20,7 @@ export interface CancelDeps {
  * - transitionInFlight: boolean - whether a thread transition is in progress
  * - canceledThisTurn: boolean - whether we already called cancel for this turn
  * - activeSinceCancel: boolean - whether an active status arrived after that cancel
+ * - cancelFailed: boolean - whether that cancel request failed
  * - lastCtrlCTime: number - timestamp of last Ctrl-C press
  * - deferredCtrlC: boolean - whether a Ctrl-C was deferred during transition
  *
@@ -27,7 +29,8 @@ export interface CancelDeps {
  * 2. Transition in flight: Defer the Ctrl-C until transition settles
  * 3. Active turn, first press: Cancel thread and abort tools
  * 4. Active turn, second press within 2s: Exit gracefully
- *    Later than that: cancel again if an active status arrived since, else show hint
+ *    Later than that: cancel again if the request failed or an active status arrived
+ *    since, else show hint
  * 5. Idle, first press: Show hint
  * 6. Idle, second press within 2s: Exit gracefully
  */
@@ -35,6 +38,7 @@ export class CancelStateMachine {
 	private lastCtrlCTime = 0;
 	private canceledThisTurn = false;
 	private activeSinceCancel = false;
+	private cancelFailed = false;
 	private deferredCtrlC = false;
 
 	turnActive = false;
@@ -79,17 +83,26 @@ export class CancelStateMachine {
 
 		if (this.turnActive) {
 			// Active turn path
-			if (!this.canceledThisTurn || (this.activeSinceCancel && !withinTwoSeconds)) {
+			const mayCancelAgain = this.activeSinceCancel || this.cancelFailed;
+			if (!this.canceledThisTurn || (mayCancelAgain && !withinTwoSeconds)) {
 				// First press during turn - cancel and abort. Recorded before the request, so
 				// a status or message that arrives while it is open is not overwritten.
 				this.canceledThisTurn = true;
 				this.activeSinceCancel = false;
+				this.cancelFailed = false;
 				this.lastCtrlCTime = now;
 				try {
 					await this.deps.cancelThread(this.threadId);
 				} catch (error) {
-					this.canceledThisTurn = false;
-					throw error;
+					// The turn may have ended meanwhile; then there is nothing left to cancel.
+					if (!this.turnActive) return;
+					// A second press inside the window still exits, so a failure cannot trap the user.
+					this.cancelFailed = true;
+					const reason = error instanceof Error ? error.message : String(error);
+					this.deps.showError(
+						`Cancel failed: ${reason}. The turn may still be running. Wait two seconds, then press Ctrl-C to try again.`,
+					);
+					return;
 				}
 				this.deps.abortInFlightTools();
 			} else if (withinTwoSeconds) {
