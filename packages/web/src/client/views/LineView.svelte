@@ -103,6 +103,7 @@
 	let agentActive = $state(false);
 	let agentState = $state<string | null>(null);
 	let uploadStatus = $state<string | null>(null);
+	let cancelNotice = $state<string | null>(null);
 	let pendingFiles = $state<File[]>([]);
 	// Server `error` frame text (#402), shown in the composer until the next send.
 	let sendError = $state<string | null>(null);
@@ -690,6 +691,7 @@
 		if (sending) return;
 		sending = true;
 		sendError = null;
+		cancelNotice = null;
 		lastSend = null;
 		try {
 			// #158: the attachment is held client-side until now and uploaded as
@@ -742,8 +744,13 @@
 	}
 
 	async function handleCancel(): Promise<void> {
+		cancelNotice = null;
 		try {
-			await client.cancelThread(threadId);
+			const result = await client.cancelThread(threadId);
+			if (result.run_stopped === false) {
+				cancelNotice =
+					"No run was stopped on this host. The run may be a scheduled task, part of another thread's turn, or on another host.";
+			}
 		} catch (error) {
 			console.error("Failed to cancel agent:", error);
 		}
@@ -1268,6 +1275,9 @@
 					{/if}
 					{#if uploadStatus}
 						<span class="upload-status">{uploadStatus}</span>
+					{/if}
+					{#if cancelNotice}
+						<span class="upload-status" role="status">{cancelNotice}</span>
 					{/if}
 					<div class="spacer"></div>
 					<span class="hint">⏎ send · ⇧⏎ newline</span>

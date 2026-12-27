@@ -651,6 +651,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			},
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
+			cancelLiveRun: (threadId) => {
+				// `agent:cancel`, which follows, stops these.
+				const tools = agentLoopFactory.backgroundTools?.list(threadId) ?? [];
+				return threadExecutor.cancel(threadId) || tools.length > 0;
+			},
 			requestConsistency: (tables: string[]) => wsTransportHolder.requestConsistency(tables),
 			...(forceSyncReconnect && { forceSyncReconnect }),
 			...(refreshModelsDev && { refreshModelsDev }),
@@ -760,6 +765,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			},
 		): Promise<boolean> => {
 			let acknowledgeable: DispatchEntry[] = [];
+			/** This attempt's outcome is decided: a cancel and a timeout can both reach it (#987). */
+			let settled = false;
 			// The parent may reuse a call ID, so its placeholder is matched to this aux (#950).
 			const owner = { auxThread: thread_id, since: seed.seededAt };
 			const findPlaceholder = () =>
@@ -841,6 +848,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// The runner is done, so a failed write here is retried without running it
 			// again. The report comes first: an acknowledged errand never reruns (#963).
 			const settleRun = (content: string, isError: boolean): void => {
+				if (settled) return;
+				settled = true;
 				const finished = acknowledgeable;
 				threadExecutor.settle(thread_id, () => finishParent(content, isError));
 				threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
@@ -848,7 +857,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 
 			return threadExecutor.execute(
 				thread_id,
-				async (_shouldYield, abortSignal) => {
+				async (_shouldYield, abortSignal, onCancel) => {
+					settled = false;
 					const entries = claimPending(appContext.db, thread_id, appContext.siteId);
 					acknowledgeable = claimsWithoutNotifications(entries);
 					if (entries.length === 0) return {};
@@ -900,6 +910,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						return { claimedIds };
 					}
 
+					// The parent is told at once, also when the runner is slow to stop (#987).
+					onCancel(() =>
+						settleRun("Error: background auxiliary invocation was cancelled by the user", true),
+					);
 					let run: ThreadRun | undefined;
 					try {
 						const agent = findAgentById(appContext.db, agentId);

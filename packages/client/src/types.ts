@@ -384,6 +384,8 @@ export interface ThreadProvenanceResponse {
 export interface CancelResult {
 	cancelled: true;
 	thread_id: string;
+	/** False when the host that answered stopped no run or background tool. Absent from older daemons. */
+	run_stopped?: boolean;
 }
 
 /** Launch defaults a BMS MCP bundle's `manifest.json` proposes (#589). */

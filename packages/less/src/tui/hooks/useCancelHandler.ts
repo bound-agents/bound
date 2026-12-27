@@ -40,7 +40,12 @@ export function useCancelHandler({
 		smRef.current = new CancelStateMachine(threadId, {
 			cancelThread: async (tid: string) => {
 				if (client) {
-					await client.cancelThread(tid);
+					const result = await client.cancelThread(tid);
+					if (result?.run_stopped === false) {
+						showHint(
+							"No run was stopped on this host. The run may be a scheduled task, part of another thread's turn, or on another host.",
+						);
+					}
 				}
 			},
 			abortInFlightTools: abortAll,

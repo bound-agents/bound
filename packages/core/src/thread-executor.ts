@@ -78,8 +78,15 @@ export class ExecutorTimeoutError extends Error {
 	}
 }
 
+/** The run that holds a thread's lock, and what a cancel does to it (#987). */
+interface LiveRun {
+	controller: AbortController;
+	onCancel?: () => void;
+}
+
 export class ThreadExecutor {
 	private activeLocks = new Set<string>();
+	private readonly liveRuns = new Map<string, LiveRun>();
 	private readonly timers: ExecutorTimers;
 	private readonly onQuiet: (threadId: string) => void;
 	private draining = false;
@@ -112,6 +119,25 @@ export class ThreadExecutor {
 	/** True once {@link beginDrain} has been called. */
 	get isDraining(): boolean {
 		return this.draining;
+	}
+
+	/**
+	 * Stop the run that is live on a thread because its user cancelled it (#987).
+	 * A run that registered `onCancel` settles its claims there, so neither a retry
+	 * nor a restart runs them again, and its signal is aborted. The lock is held
+	 * until it settles. An ordinary turn registers nothing: `agent:cancel` stops it,
+	 * and after a yield its claimed messages must still run (#978). False when this
+	 * executor has no run on the thread: it is idle, or its run is scheduled,
+	 * nested in another turn, or on another host.
+	 */
+	cancel(threadId: string): boolean {
+		const run = this.liveRuns.get(threadId);
+		if (!run) return false;
+		if (run.onCancel) {
+			run.onCancel();
+			run.controller.abort();
+		}
+		return true;
 	}
 
 	/**
@@ -299,7 +325,11 @@ export class ThreadExecutor {
 	 */
 	async execute(
 		threadId: string,
-		runFn: (shouldYield: () => boolean, abortSignal: AbortSignal) => Promise<ExecutorRunResult>,
+		runFn: (
+			shouldYield: () => boolean,
+			abortSignal: AbortSignal,
+			onCancel: (settle: () => void) => void,
+		) => Promise<ExecutorRunResult>,
 		onComplete?: (result: ExecutorRunResult) => Promise<void>,
 		onTimeout?: (error: Error) => boolean | undefined,
 		policy: ExecutorRunPolicy = {},
@@ -319,7 +349,13 @@ export class ThreadExecutor {
 			while (true) {
 				const shouldYield = () => !this.draining && hasPending(this.db, threadId);
 				const abortController = new AbortController();
-				const runPromise = Promise.resolve().then(() => runFn(shouldYield, abortController.signal));
+				const live: LiveRun = { controller: abortController };
+				this.liveRuns.set(threadId, live);
+				const runPromise = Promise.resolve().then(() =>
+					runFn(shouldYield, abortController.signal, (settle) => {
+						live.onCancel = settle;
+					}),
+				);
 				let retryAfterTimeout = true;
 
 				try {
@@ -374,6 +410,7 @@ export class ThreadExecutor {
 			}
 		} finally {
 			this.activeLocks.delete(threadId);
+			this.liveRuns.delete(threadId);
 			for (const waiter of [...this.idleWaiters]) waiter();
 		}
 
@@ -412,6 +449,8 @@ export class ThreadExecutor {
 
 		return new Promise<ExecutorRunResult>((resolve, reject) => {
 			const timer = this.timers.setTimeout(() => {
+				// Cancelled already: it is only slow to stop, and must not be retried (#987).
+				if (abortController.signal.aborted) return;
 				const error = new ExecutorTimeoutError(threadId, runTimeoutMs);
 				abortController.abort(error);
 				onTimeout(error);

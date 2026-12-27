@@ -57,6 +57,39 @@ describe("useCancelHandler", () => {
 		expect(mockClient.cancelThread).toHaveBeenCalledWith("t1");
 	});
 
+	it("says so when a cancel stopped no run on this host (#987)", async () => {
+		const mockClient = createMockClient();
+		mockClient.cancelThread = vi.fn(async () => ({
+			cancelled: true as const,
+			thread_id: "t1",
+			run_stopped: false,
+		}));
+		const showHint = vi.fn();
+		let smRef: ReturnType<typeof useCancelHandler>["stateMachine"] | null = null;
+
+		function Harness() {
+			smRef = useCancelHandler({
+				client: mockClient as unknown as BoundClient,
+				threadId: "t1",
+				abortAll: vi.fn(),
+				dismissModal: () => false,
+				showHint,
+				showError: vi.fn(),
+			}).stateMachine;
+			return React.createElement(Text, null, "ok");
+		}
+
+		const { stdin } = render(React.createElement(Harness));
+		await tick();
+		if (smRef) smRef.turnActive = true;
+		stdin.write("\x03");
+		await tick();
+
+		expect(showHint).toHaveBeenCalledWith(
+			expect.stringContaining("No run was stopped on this host"),
+		);
+	});
+
 	it("shows hint on Ctrl-C when idle", async () => {
 		const mockClient = createMockClient();
 		const showHintSpy = vi.fn();

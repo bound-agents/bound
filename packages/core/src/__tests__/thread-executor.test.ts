@@ -515,6 +515,45 @@ describe("ThreadExecutor", () => {
 			await run;
 			expect(capped.isActive(threadId)).toBe(false);
 		});
+
+		it("settles a cancelled run at once, keeps its lock, and ignores its deadline (#987)", async () => {
+			const threadId = randomUUID();
+			const timers = manualTimers();
+			const executor = new ThreadExecutor(db, noopLogger, { timers });
+			expect(executor.cancel(threadId)).toBe(false);
+			let seenSignal: AbortSignal | undefined;
+			let releaseRun!: () => void;
+			const released = new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+			const calls: string[] = [];
+			const run = executor.execute(
+				threadId,
+				async (_shouldYield, abortSignal, onCancel) => {
+					seenSignal = abortSignal;
+					onCancel(() => calls.push("settled"));
+					await released;
+					return {};
+				},
+				undefined,
+				() => {
+					calls.push("timed out");
+					return true;
+				},
+				{ runTimeoutMs: 100 },
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(executor.cancel(threadId)).toBe(true);
+			expect(seenSignal?.aborted).toBe(true);
+			timers.advance(100);
+			expect(calls).toEqual(["settled"]);
+			expect(executor.isActive(threadId)).toBe(true);
+			releaseRun();
+			expect(await run).toBe(false);
+			expect(executor.cancel(threadId)).toBe(false);
+		});
 	});
 });
 

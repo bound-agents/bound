@@ -72,6 +72,8 @@ export interface RoutesConfig {
 	hubUrl?: string;
 	statusForwardCache?: Map<string, StatusForwardPayload>;
 	activeLoops?: Set<string>;
+	/** Backs `POST /api/status/cancel/:threadId` (#987). Absent: the response omits `run_stopped`. */
+	cancelLiveRun?: import("../lib/handler-types").CancelLiveRun;
 	emitToolCancel?: EmitToolCancel;
 	requestConsistency?: RequestConsistency;
 	/**
@@ -258,6 +260,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 				forceSyncReconnect: config.forceSyncReconnect,
 				refreshModelsDev: config.refreshModelsDev,
 			},
+			config.cancelLiveRun,
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
+import { applyMetricsSchema, applySchema, enqueueClientToolCall, insertRow } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { createStatusRoutes } from "../status";
 
@@ -210,6 +210,43 @@ describe("status routes", () => {
 			};
 			expect(msg.role).toBe("developer");
 			expect(msg.content).toContain("Agent cancelled by user");
+		});
+
+		it("says whether a run was stopped here, counting a turn that waits for client calls (#987)", async () => {
+			seedThread(db, "t1");
+			let live = true;
+			const app = createStatusRoutes(
+				db,
+				bus,
+				HOST,
+				SITE,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				() => live,
+			);
+			const stopped = async () =>
+				(await (await app.request("/cancel/t1", { method: "POST" })).json()).run_stopped;
+			expect(await stopped()).toBe(true);
+			live = false;
+			expect(await stopped()).toBe(false);
+			const call = (options = {}) =>
+				enqueueClientToolCall(
+					db,
+					"t1",
+					{ call_id: "c1", tool_name: "shell", arguments: {} },
+					"conn",
+					options,
+				);
+			call();
+			expect(await stopped()).toBe(true);
+			// The run that awaits such a call is on another host, scheduled or nested: it goes on.
+			call({ relayOwned: true });
+			expect(await stopped()).toBe(false);
+			call({ inlineOwned: true });
+			expect(await stopped()).toBe(false);
 		});
 
 		it("404s an unknown thread", async () => {

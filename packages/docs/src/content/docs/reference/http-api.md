@@ -248,7 +248,7 @@ Notes on memory endpoints:
 | `POST /api/persona` | Update the cluster-wide persona (up to 64 KB) |
 | `GET /api/status` | Read host status |
 | `GET /api/status/network` | Read cluster network and sync status |
-| `POST /api/status/cancel/:threadId` | Cancel an active turn on a thread |
+| `POST /api/status/cancel/:threadId` | Cancel the run and background tools on a thread. `run_stopped` is `false` when this host stopped neither, for example because the run is a scheduled task, part of another thread's turn, or on another host |
 | `GET /api/metrics` | Query inference cost, token, cache, latency, and relay metrics, including per-provider usage (`tokens.byProvider`) |
 
 To read a virtual file, percent-encode each path segment and keep the `/` separators.

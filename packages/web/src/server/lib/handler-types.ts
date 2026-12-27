@@ -6,6 +6,12 @@ export type EmitToolCancel = (
 	reason: ToolCancelReason,
 ) => void;
 
+/**
+ * Stop the run live on a thread on this host. False when there is none here and no
+ * background tool that the `agent:cancel` after it stops (#987).
+ */
+export type CancelLiveRun = (threadId: string) => boolean;
+
 export type RequestConsistency = (
 	tables: string[],
 ) => Promise<Map<string, { count: number; pks: string[] }>>;

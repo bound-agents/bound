@@ -455,6 +455,30 @@ describe("LineView", () => {
 		expect(cancelHit).toBe(true);
 	});
 
+	it("says so when a cancel stopped no run, and keeps the staged attachment status (#987)", async () => {
+		const { target } = await mountView({
+			thread: thread(),
+			status: status({ active: true, state: "thinking" }),
+		});
+		dom?.route("POST", /\/api\/status\/cancel\//, () => ({ cancelled: true, run_stopped: false }));
+		const cancel = Array.from(target.querySelectorAll("button")).find(
+			(b) => b.textContent?.trim() === "Cancel",
+		) as HTMLButtonElement;
+		const fileInput = target.querySelector("input[type=file]") as HTMLInputElement;
+		const file = new File(["data"], "a.txt", { type: "text/plain" });
+		Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+		await dom?.fire(fileInput, "change");
+		await dom?.fire(cancel, "click");
+		await dom?.settle();
+		expect(target.textContent).toContain("No run was stopped on this host");
+		expect(target.textContent).toContain("1 attachment staged");
+
+		dom?.route("POST", /\/api\/status\/cancel\//, () => ({ cancelled: true, run_stopped: true }));
+		await dom?.fire(cancel, "click");
+		await dom?.settle();
+		expect(target.textContent).not.toContain("No run was stopped");
+	});
+
 	it("jumps to a turn when a turn-stop is clicked", async () => {
 		const { target } = await mountView({
 			thread: thread(),

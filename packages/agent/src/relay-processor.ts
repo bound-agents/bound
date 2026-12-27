@@ -3877,7 +3877,7 @@ export class RelayProcessor {
 			const executeOnce = () =>
 				executor.execute(
 					req.threadId,
-					async (shouldYield, abortSignal) => {
+					async (shouldYield, abortSignal, onCancel) => {
 						const claimed = claimPending(this.db, req.threadId, this.siteId);
 						if (claimed.length === 0) return {};
 						let acknowledgeable = claimsWithoutNotifications(claimed);
@@ -3901,6 +3901,10 @@ export class RelayProcessor {
 								// Held tool results go back to the queue (#966).
 								return { noTurn: true, yielded: injected.held.length > 0 };
 							}
+							// A cancelled message must not run again, also after a yield (#987).
+							onCancel(() =>
+								executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable)),
+							);
 							// Reported for every batch, as handleThread does: a prompt the turn
 							// yielded to waits for an active status of its own.
 							run ??= startThreadRun(this.db, this.eventBus, req.threadId);
@@ -3925,7 +3929,8 @@ export class RelayProcessor {
 							endRun();
 							return result;
 						} catch (error) {
-							if (abortSignal.aborted) throw error;
+							// The executor handles a timeout; a cancel has settled the batch (#987).
+							if (abortSignal.aborted) return {};
 							executor.settle(req.threadId, () => acknowledgeBatch(this.db, acknowledgeable));
 							// The batch is settled, so the executor has nothing to reset or re-run.
 							this.logger.error("Local intake loop failed", {

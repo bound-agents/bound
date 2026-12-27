@@ -13,6 +13,7 @@ import {
 	getPeerSiteId,
 	getPendingClientToolCalls,
 	getSiteId,
+	hasPendingClientToolCalls,
 	insertMessageRow,
 	isHostFresh,
 	listDrainedRouteIds,
@@ -33,6 +34,7 @@ import {
 import { Hono } from "hono";
 import { traceApiStep } from "../lib/api-tracing";
 import type {
+	CancelLiveRun,
 	EmitToolCancel,
 	ForceSyncReconnect,
 	RefreshModelsDev,
@@ -83,6 +85,7 @@ export function createStatusRoutes(
 		/** #372: force a models.dev refresh and re-run the readiness gate. */
 		refreshModelsDev?: RefreshModelsDev;
 	},
+	cancelLiveRun?: CancelLiveRun,
 ) {
 	const log = logger ?? createLogger("@bound/web", "status");
 	const app = new Hono()
@@ -332,6 +335,9 @@ export function createStatusRoutes(
 
 				// Read pending client tool calls BEFORE expiring them: expiry clears the rows tool:cancel needs.
 				const pendingBefore = getPendingClientToolCalls(db, threadId);
+				// A call that a live run awaits says nothing about a stopped turn here: that run can
+				// be on another host, scheduled or nested, and goes on (#987).
+				const turnWaitedOnCalls = hasPendingClientToolCalls(db, threadId);
 
 				const cancelledToolCalls = cancelClientToolCalls(db, threadId);
 				// #947: results stored before the cancel were waiting on those calls;
@@ -391,11 +397,12 @@ export function createStatusRoutes(
 					siteId,
 				);
 
-				// Emit cancel event on eventBus to signal agent loop to stop. The loop
-				// runs locally on the trigger host (single delegation path, R-UD1), so
-				// the local agent:cancel event reaches it; there is no whole-loop
-				// delegation to propagate a cancel to anymore. In-flight relayed
-				// inference is cancelled by the loop's own relay cancel path.
+				// Stop the run live on this host (#987). The executor stops a platform
+				// intake turn or a background aux run; agent:cancel stops an ordinary
+				// turn and the thread's background tools. In-flight relayed inference is
+				// cancelled by the loop's own relay cancel path. A run on another host is
+				// not reached, so the response says whether one was stopped here.
+				const runStopped = cancelLiveRun?.(threadId);
 				eventBus.emit("agent:cancel", { thread_id: threadId });
 				// #387: a cancel also drops a pending usage-limit resume so a parked
 				// turn never restarts on its own after the operator stopped it.
@@ -411,6 +418,12 @@ export function createStatusRoutes(
 				return c.json({
 					cancelled: true,
 					thread_id: threadId,
+					// A turn that waits for client calls or a usage limit holds no run, but it is
+					// stopped here too.
+					run_stopped:
+						runStopped === undefined
+							? undefined
+							: runStopped || turnWaitedOnCalls || cancelledResumes.length > 0,
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
