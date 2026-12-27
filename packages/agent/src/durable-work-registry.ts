@@ -61,7 +61,11 @@ export const DURABLE_WORK_REGISTRY: readonly DurableWorkRegistration[] = [
 			{ type: "notification", idempotencyKey: (identity) => `notify:${identity.notification_id}` },
 			{
 				type: "tool_result",
-				idempotencyKey: (identity) => `tool-result:${identity.thread_id}:${identity.call_id}`,
+				// `entry_id` is the row of the client call answered; nested loops have none (#1006).
+				idempotencyKey: (identity) =>
+					identity.entry_id
+						? `tool-result-of:${identity.entry_id}`
+						: `tool-result:${identity.thread_id}:${identity.call_id}`,
 			},
 		],
 	},

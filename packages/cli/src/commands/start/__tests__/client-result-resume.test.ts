@@ -589,6 +589,22 @@ describe("client tool results resume the thread (#947)", () => {
 		expect(node.backend.turns).toHaveLength(1);
 		expect([...node.received.keys()]).toEqual(["b"]);
 	}, 20_000);
+	it("resumes the turn again when a later call reuses an answered call's ID (#1006)", async () => {
+		const node = await startNode([{ id: "a" }]);
+		await node.runFirstTurn();
+		await node.answer("a");
+		expect(node.backend.turns).toHaveLength(2);
+		seedSentCall(node.db, node.threadId, "again", { callId: "a", on: "other" });
+		resetProcessingClientToolCalls(node.db);
+		await node.connect("other");
+		await waitFor(() => node.received.has("again"), "second call delivered");
+		node.reply("again");
+		await waitFor(() => node.backend.turns.length === 3, "turn for the second result");
+		node.reply("again");
+		await node.flush(node.received.get("again")?.ws as WebSocket);
+		await node.quiet();
+		expect(node.backend.turns).toHaveLength(3);
+	}, 20_000);
 
 	it("a satellite that disconnects releases the results its call was holding", async () => {
 		const node = await startNode([{ id: "a" }, { id: "b", on: "other" }]);

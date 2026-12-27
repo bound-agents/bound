@@ -43,6 +43,9 @@ describe("durable work registry", () => {
 		expect(
 			constructors.get("tool_result")?.({ thread_id: "thread-789", call_id: "call-abc" }),
 		).toBe("tool-result:thread-789:call-abc");
+		expect(
+			constructors.get("tool_result")?.({ thread_id: "t", call_id: "c", entry_id: "row-1" }),
+		).toBe("tool-result-of:row-1");
 	});
 });
 

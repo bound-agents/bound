@@ -6,10 +6,11 @@ import {
 	type DispatchEntry,
 	findCallsWaitedFor,
 	findNumberedMessageState,
-	findQueuedResultCallIds,
+	findQueuedResults,
 	findResumedCalls,
 	findStoredTurnEnd,
 	hasUnknownSenderQueued,
+	type ResultRef,
 	storeCallMessages,
 	storeTurnEnd,
 	TOOL_RESULT,
@@ -21,7 +22,7 @@ interface OpenTurn {
 	messages: NumberedMessage[];
 	/**
 	 * The client calls it made and stops for: the call ID of each, by durable row id. Only these
-	 * hold it open (#1002). The call ID links a result to the turn after the row was pruned.
+	 * hold it open (#1002). The call ID links it to a result that does not name its call (#1010).
 	 */
 	calls: Map<string, string>;
 	/** It resumed from a call that does not say what its turn had taken: an older daemon's, or pruned. */
@@ -128,15 +129,17 @@ function takenBy(turn: OpenTurn): NumberedMessage[] {
 	return [...turn.messages, ...turn.carried.filter((m) => !includes(turn.messages, m))];
 }
 
-/** The ids of the client calls whose result wakes the turn, if the entry is such a result. */
-function resumedCallIds(entries: DispatchEntry[]): string[] {
+/** The results of client calls among these entries. Background results wake no waiting turn. */
+function resultsIn(entries: DispatchEntry[]): ResultRef[] {
 	return entries.flatMap((entry) => {
 		if (entry.event_type !== TOOL_RESULT) return [];
 		const payload = JSON.parse(entry.event_payload ?? "{}") as {
 			background?: boolean;
 			call_id: string;
+			entry_id?: string;
 		};
-		return payload.background === true ? [] : [payload.call_id];
+		if (payload.background === true) return [];
+		return [{ callId: payload.call_id, entryId: payload.entry_id }];
 	});
 }
 
@@ -168,9 +171,9 @@ export function noteTurnCall(
 /** The calls that turns of this thread wait for, as the queue has them. */
 interface Waits {
 	inFlight: WaitedCall[];
-	/** The call IDs of the queued results, which the next claim takes. */
-	results: string[];
-	/** The calls on record that those results answer. */
+	/** The queued results, which the next claim takes. */
+	results: ResultRef[];
+	/** The calls that those results answer, as far as they are known. */
 	answered: WaitedCall[];
 	/** A result is queued that no open turn waits for and whose call is no longer on record. */
 	orphan: boolean;
@@ -180,14 +183,14 @@ function findWaits(
 	db: Database,
 	threadId: string,
 	turns: ThreadTurns | undefined,
-	results = findQueuedResultCallIds(db, threadId),
+	results = findQueuedResults(db, threadId),
 ): Waits {
 	const inFlight = findCallsWaitedFor(db, threadId);
 	const answered = results.length > 0 ? findResumedCalls(db, threadId, results) : [];
 	const orphan = results.some(
-		(id) =>
-			!answered.some((call) => call.callId === id) &&
-			!allTurns(turns).some((turn) => isAnswered(turn, [id], inFlight)),
+		(result) =>
+			!answered.some((call) => answers(result, call.id, call.callId)) &&
+			!allTurns(turns).some((turn) => isAnswered(turn, [result], inFlight)),
 	);
 	return { inFlight, results, answered, orphan };
 }
@@ -195,13 +198,19 @@ function findWaits(
 const holds = (turn: OpenTurn, calls: WaitedCall[]): boolean =>
 	calls.some((call) => turn.calls.has(call.id));
 
+/** A result answers the call it names. One that names none goes by its call ID (#1010). */
+const answers = (result: ResultRef, id: string, callId: string): boolean =>
+	result.entryId === undefined ? result.callId === callId : result.entryId === id;
+
 /**
- * Whether one of these results belongs to the turn: it made a call with that ID, and that call
- * is no longer in flight. Turns can share a call ID, and the queue keeps one result for them.
+ * Whether one of these results belongs to the turn: it answers a call that the turn made and
+ * that is no longer in flight. Turns can share a result that does not name its call.
  */
-const isAnswered = (turn: OpenTurn, results: string[], inFlight: WaitedCall[]): boolean =>
+const isAnswered = (turn: OpenTurn, results: ResultRef[], inFlight: WaitedCall[]): boolean =>
 	[...turn.calls].some(
-		([id, callId]) => results.includes(callId) && !inFlight.some((call) => call.id === id),
+		([id, callId]) =>
+			results.some((result) => answers(result, id, callId)) &&
+			!inFlight.some((call) => call.id === id),
 	);
 
 /** End every waiting turn whose calls are gone and left no result, as when they expired. */
@@ -261,8 +270,8 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 		emitEnd(reports, threadId, stopped, { outcome: "cancelled" });
 		turns.current = undefined;
 	}
-	const callIds = resumedCallIds(entries);
-	const waits = callIds.length > 0 ? findWaits(db, threadId, turns, callIds) : undefined;
+	const results = resultsIn(entries);
+	const waits = results.length > 0 ? findWaits(db, threadId, turns, results) : undefined;
 	const continued = turns.current !== undefined;
 	turns.current ??= newTurn();
 	const turn = turns.current;
@@ -272,7 +281,7 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 			!isLeftover(db, reports, threadId, call),
 	);
 	for (const resumed of turns.waiting.filter(
-		(t) => waits && isAnswered(t, callIds, waits.inFlight),
+		(t) => waits && isAnswered(t, results, waits.inFlight),
 	)) {
 		addTo(turn.messages, resumed.messages);
 		addTo(turn.carried, resumed.carried);

@@ -9,7 +9,9 @@ import {
 	enqueueMessage,
 	enqueueToolResult,
 	expireClientToolCalls,
+	findResumedCalls,
 	findWaitingTurnMessages,
+	hasPending,
 } from "../dispatch";
 import { applySchema } from "../schema";
 import { type ExecutorTimers, ThreadExecutor } from "../thread-executor";
@@ -46,11 +48,13 @@ describe("turn reports (#986)", () => {
 		});
 	const callTool = (callId = "x") =>
 		enqueueClientToolCall(db, T, { call_id: callId, tool_name: "read", arguments: {} }, "conn");
-	/** Each answer has its own millisecond, which its result shares: a restart matches them by time. */
+	/** Set to queue results as a daemon older than #1006 did: without the row of their call. */
+	let unlabelled = false;
+	/** Each answer has its own millisecond: a restart matches an unlabelled result by time. */
 	const answer = (entryId: string, callId: string) => {
 		setSystemTime(new Date(Date.now() + 1));
 		acknowledgeClientToolCall(db, entryId);
-		enqueueToolResult(db, T, callId);
+		enqueueToolResult(db, T, callId, unlabelled ? undefined : entryId);
 	};
 	/** Run a turn that stops for these client calls. Returns their row ids. */
 	const runWithCalls = async (...callIds: string[]) => {
@@ -67,6 +71,7 @@ describe("turn reports (#986)", () => {
 		db = new Database(":memory:");
 		applySchema(db);
 		seen = [];
+		unlabelled = false;
 		executor = newExecutor();
 	});
 	afterEach(() => {
@@ -393,12 +398,76 @@ describe("turn reports (#986)", () => {
 				await run(failure);
 				expect(ends()).toEqual(["failed 1,3: no"]);
 				ask(2);
-				// The queue refuses a second result for this ID, so the turn ends with the next wake.
 				answer(second, "x");
+				expect(hasPending(db, T)).toBe(true);
 				await run();
 				expect(ends().at(-1)).toBe("completed 2");
 			});
+
+			it(`resumes a turn whose call row was pruned before its result was taken${when}`, async () => {
+				send(1);
+				const [first] = await runWithCalls("a");
+				send(2);
+				await runWithCalls("b");
+				answer(first, "a");
+				prune();
+				restart();
+				expect(findTurnState(db, T, message(9))).toBe("unknown");
+				ask(1, 2);
+				send(3);
+				await run(failure);
+				expect(ends()).toEqual(["failed 1,3: no"]);
+				ask(2);
+			});
+
+			it(`resumes both turns when the clock stepped back between their answers${when}`, async () => {
+				const { first, second } = await shareCallId();
+				answer(second, "x");
+				setSystemTime(new Date(Date.now() - 60_000));
+				answer(first, "x");
+				restart();
+				ask(1, 2);
+				await run();
+				expect(ends()).toHaveLength(1);
+				expect(findTurnState(db, T, message(1))).toEqual({ outcome: "completed" });
+				expect(findTurnState(db, T, message(2))).toEqual({ outcome: "completed" });
+			});
+
+			it(`fails both turns that share a result queued before the upgrade${when}`, async () => {
+				unlabelled = true;
+				const { first, second } = await shareCallId();
+				answer(first, "x");
+				answer(second, "x");
+				restart();
+				await run(failure, () => ask(1, 2));
+				expect(ends()).toEqual(["failed 1,2: no"]);
+			});
 		}
+
+		it("does not give a result queued before the upgrade to a call that has its own", () => {
+			const [before, after] = [callTool(), callTool()];
+			unlabelled = true;
+			answer(before, "x");
+			unlabelled = false;
+			answer(after, "x");
+			const resumed = (results: Array<{ callId: string; entryId?: string }>) =>
+				findResumedCalls(db, T, results).map((call) => call.id);
+			expect(resumed([{ callId: "x" }])).toEqual([before]);
+			expect(resumed([{ callId: "x", entryId: after }])).toEqual([after]);
+		});
+
+		it("queues a repeated result once, also after it was taken and after a restart", async () => {
+			const { first, second } = await shareCallId();
+			answer(first, "x");
+			answer(second, "x");
+			answer(second, "x");
+			await run({}, () => answer(first, "x"));
+			expect(hasPending(db, T)).toBe(false);
+			executor = newExecutor();
+			answer(first, "x");
+			answer(second, "x");
+			expect(hasPending(db, T)).toBe(false);
+		});
 
 		it("does not resume a turn for an ID whose result it has already taken", async () => {
 			send(1);
@@ -491,6 +560,8 @@ describe("turn reports (#986)", () => {
 					const [call] = open.splice(pick(open.length || 1), 1);
 					if (!call) return;
 					log.push(`answer ${call.callId}`);
+					// The clock can step back, and call IDs repeat.
+					if (pick(3) === 0) setSystemTime(new Date(Date.now() - 5));
 					answer(call.id, call.callId);
 				};
 				const sendOne = () => {
@@ -510,7 +581,8 @@ describe("turn reports (#986)", () => {
 					await run(result, () => {
 						log.push(result === failure ? "run fails" : "run");
 						for (let n = made < 20 ? pick(4) : 0; n > 0; n--) {
-							const callId = `k${++made}`;
+							made++;
+							const callId = `k${pick(4)}`;
 							log.push(`call ${callId}`);
 							open.push({ id: callTool(callId), callId });
 						}

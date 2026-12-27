@@ -2105,7 +2105,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				// Relayed and scheduler-owned calls return to their live awaiter.
 				// A dispatch wake would start a second loop without its context.
 				if (!matchingEntry.relay_owned && !matchingEntry.inline_owned) {
-					enqueueToolResult(db, msg.thread_id, msg.call_id);
+					enqueueToolResult(db, msg.thread_id, msg.call_id, entryId);
 				}
 				return true;
 			});
@@ -2616,7 +2616,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 					// A live awaiter reads this row directly, including on session loss.
 					if (!entry.relay_owned && !entry.inline_owned) {
-						enqueueToolResult(db, threadId, payload.call_id);
+						enqueueToolResult(db, threadId, payload.call_id, entry.message_id);
 					}
 
 					// Drive resume the same way the happy path does. enqueueToolResult

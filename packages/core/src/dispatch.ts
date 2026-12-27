@@ -101,8 +101,9 @@ export interface DispatchWorkPayload {
 	/** What the thread still had in flight when a turn first took this numbered message (#998). */
 	older?: OlderWork;
 	/**
-	 * Set on a client call its turn waits for: the messages that turn had taken (#998). Empty for
-	 * a turn that took none, and absent when they are not known (#1002).
+	 * Set on a client call its turn waits for, and copied to its result (#1010): the messages that
+	 * turn had taken (#998). Empty for a turn that took none, and absent when they are not known
+	 * (#1002).
 	 */
 	turn_messages?: NumberedMessage[];
 	/** How the turn that took this message ended, unless it completed or was cancelled (#1002). */
@@ -139,8 +140,8 @@ const IN_FLIGHT = "claim_state IN ('pending', 'processing')";
 /** Leaves out notifications a cancel has told to wait for the thread's next turn (#993). */
 const WAKES_THREAD = "json_extract(payload, '$.after_cancel') IS NULL";
 
-function toolResultIdempotencyKey(threadId: string, callId: string): string {
-	return `tool-result:${threadId}:${callId}`;
+function toolResultIdempotencyKey(threadId: string, callId: string, entryId?: string): string {
+	return entryId === undefined ? `tool-result:${threadId}:${callId}` : `tool-result-of:${entryId}`;
 }
 
 /** Idempotency key of the durable row backing one client tool call entry. */
@@ -306,31 +307,52 @@ export function enqueueClientToolCall(
 /**
  * Enqueue a tool result entry to trigger agent loop resume.
  *
- * IDEMPOTENT on `(thread_id, call_id)` (R-UD9): the durable row keys on
- * `tool-result:<thread>:<call>`, so re-driving the same tool result — e.g. a
- * relayed `client_result` retried after a held/duplicated delivery — is a
- * no-op that returns the EXISTING entry's id rather than inserting a second
- * row. Without this guard a relay retry would double-enqueue and risk
- * double-execution / a duplicate tool-result row.
+ * IDEMPOTENT per call (R-UD9): `entryId` is the row of the client call that this result
+ * answers, and the result's key comes from it. Delivering the same result again is a no-op,
+ * also after it was taken, and returns the EXISTING entry's id. A later call that reuses the
+ * call ID has its own row, so its result still wakes the thread (#1006). The result keeps that
+ * row's id and the messages its turn had taken, so it can be linked to the turn after the call
+ * was pruned (#1010).
+ *
+ * A caller without a call row, such as a nested loop, leaves `entryId` out. The result is then
+ * idempotent on `(thread_id, call_id)`, as are those that v0.0.356 and earlier queued.
  *
  * Returns the (existing or newly-created) entry id.
  */
-export function enqueueToolResult(db: Database, threadId: string, callId: string): string {
-	const payload = JSON.stringify({ call_id: callId });
+export function enqueueToolResult(
+	db: Database,
+	threadId: string,
+	callId: string,
+	entryId?: string,
+): string {
 	const messageId = randomUUID();
-	enqueueDurableDispatch(
-		db,
-		threadId,
-		messageId,
-		TOOL_RESULT,
-		payload,
-		toolResultIdempotencyKey(threadId, callId),
-	);
+	const key = toolResultIdempotencyKey(threadId, callId, entryId);
+	const call =
+		entryId === undefined
+			? null
+			: (db
+					.query(
+						`SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
+					)
+					.get(entryId) as { messages: string | null } | null);
+	insertDurableWork(db, {
+		id: randomUUID(),
+		target_site_id: LOCAL_WORK_TARGET,
+		kind: "dispatch_message",
+		payload: JSON.stringify({
+			message_id: messageId,
+			thread_id: threadId,
+			event_type: TOOL_RESULT,
+			event_payload: JSON.stringify({ call_id: callId, entry_id: entryId }),
+			...(call?.messages ? { turn_messages: JSON.parse(call.messages) } : {}),
+		} satisfies DispatchWorkPayload),
+		idempotency_key: key,
+	});
 	const existing = db
 		.query(
 			"SELECT payload FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
 		)
-		.get(toolResultIdempotencyKey(threadId, callId)) as { payload: string } | null;
+		.get(key) as { payload: string } | null;
 	return existing ? (JSON.parse(existing.payload) as { message_id: string }).message_id : messageId;
 }
 
@@ -581,11 +603,16 @@ export function resolveDeferredToolResult(
 		}
 		if (!wake) return;
 
+		// An interrupted tool's wake names its execution too, so that an overtaken cancel can
+		// drop it (#1006), but it is not the wake of a tool that finished (#950).
 		const payload = JSON.stringify({
 			call_id: callId,
 			...(owner ? { background: true } : {}),
-			...(owner && "executionId" in owner && !interrupted
-				? { background_tool: true, execution_id: owner.executionId }
+			...(owner && "executionId" in owner
+				? {
+						...(interrupted ? {} : { background_tool: true }),
+						execution_id: owner.executionId,
+					}
 				: {}),
 		});
 		const enqueue = (key: string) =>
@@ -1501,29 +1528,60 @@ function toWaitedCall({ id, call_id, messages }: WaitedCallRow): WaitedCall {
 }
 
 const CALL_ID = "json_extract(json_extract(payload, '$.event_payload'), '$.call_id')";
+/** On a tool result: the row of the client call that it answers (#1010). */
+const ANSWERED_ENTRY = "json_extract(json_extract(payload, '$.event_payload'), '$.entry_id')";
 const WAITED_CALL_COLUMNS = `id, ${CALL_ID} AS call_id, json_extract(payload, '$.turn_messages') AS messages`;
 const WAKES_TURN = `json_extract(payload, '$.inline_owned') IS NOT 1
 	AND json_extract(payload, '$.relay_owned') IS NOT 1`;
 
+/** A foreground tool result: the call ID it answers, and the call's row if the result names it. */
+export interface ResultRef {
+	callId: string;
+	entryId?: string;
+}
+
 /**
- * The calls that these tool results answer, also after a restart (#998). Turns can share a call
- * ID, and the queue keeps one result for them, so it answers the call that settled last before
- * it was queued and all that settled since (#1002). One still in flight waits for its own
- * answer. An earlier one is over, such as a cancelled call; at the same instant, an expired call
- * counts as the earlier one. A pruned call is left out.
+ * The calls that these tool results answer, also after a restart (#998). A result names the row
+ * of its call and carries what that call stored, so neither pruning nor a clock step changes the
+ * answer (#1010).
+ *
+ * One that names no row was queued by v0.0.356 or earlier, or by a caller without a call row.
+ * Calls that share its ID share that one result, so it answers the call that settled last before
+ * it was queued and all that settled since (#1002), except those with a result of their own. One
+ * still in flight waits for its own answer. An earlier one is over, such as a cancelled call; at
+ * the same instant, an expired call counts as the earlier one. A pruned call is left out.
  */
-export function findResumedCalls(db: Database, threadId: string, callIds: string[]): WaitedCall[] {
+export function findResumedCalls(
+	db: Database,
+	threadId: string,
+	results: ResultRef[],
+): WaitedCall[] {
+	const named = results.flatMap(({ callId, entryId }) => {
+		if (entryId === undefined) return [];
+		const row = db
+			.query(
+				"SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+			)
+			.get(toolResultIdempotencyKey(threadId, callId, entryId)) as {
+			messages: string | null;
+		} | null;
+		return row ? [toWaitedCall({ id: entryId, call_id: callId, messages: row.messages })] : [];
+	});
+	const callIds = results.flatMap((r) => (r.entryId === undefined ? [r.callId] : []));
+	if (callIds.length === 0) return named;
 	const rows = db
 		.query(
 			`SELECT ${WAITED_CALL_COLUMNS}, coalesce(consumed_at, '') AS settled_at,
 			   last_error IS '${CLIENT_TOOL_CALL_EXPIRED}' AS expired FROM durable_work
 			 WHERE ${CLIENT_CALL_SCOPE} AND NOT (${IN_FLIGHT}) AND json_extract(payload, '$.thread_id') = ?
-			   AND ${WAKES_TURN} AND ${CALL_ID} IN (SELECT value FROM json_each(?))`,
+			   AND ${WAKES_TURN} AND ${CALL_ID} IN (SELECT value FROM json_each(?))
+			   AND NOT EXISTS (SELECT 1 FROM durable_work AS own WHERE own.kind = 'dispatch_message'
+			     AND own.idempotency_key = 'tool-result-of:' || durable_work.id)`,
 		)
 		.all(threadId, JSON.stringify(callIds)) as Array<
 		WaitedCallRow & { settled_at: string; expired: number }
 	>;
-	return [...new Set(callIds)].flatMap((callId) => {
+	const matched = [...new Set(callIds)].flatMap((callId) => {
 		const settled = rows.filter((row) => row.call_id === callId);
 		if (settled.length < 2) return settled.map(toWaitedCall);
 		const result = db
@@ -1543,6 +1601,7 @@ export function findResumedCalls(db: Database, threadId: string, callIds: string
 			)
 			.map(toWaitedCall);
 	});
+	return [...named, ...matched];
 }
 
 /** The unanswered client calls that turns of this thread stopped for (#1002). */
@@ -1559,7 +1618,8 @@ export function findCallsWaitedFor(db: Database, threadId: string): WaitedCall[]
 
 /**
  * Replace the messages stored on a client call whose turn has taken more since (#1002). The call
- * can be answered already, while its result is queued. Only this field changes.
+ * can be answered already, while its result is queued, so the result's copy is replaced too
+ * (#1010). Only this field changes.
  */
 export function storeCallMessages(
 	db: Database,
@@ -1568,8 +1628,9 @@ export function storeCallMessages(
 ): void {
 	db.run(
 		`UPDATE durable_work SET payload = json_set(payload, '$.turn_messages', json(?))
-		 WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
-		[JSON.stringify(messages), entryId],
+		 WHERE (id = ? AND ${CLIENT_CALL_SCOPE})
+		   OR (kind = 'dispatch_message' AND idempotency_key = ?)`,
+		[JSON.stringify(messages), entryId, toolResultIdempotencyKey("", "", entryId)],
 	);
 }
 
@@ -1578,7 +1639,7 @@ export function storeCallMessages(
  * notification started has none. Read it before a cancel expires the calls.
  */
 export function findWaitingTurnMessages(db: Database, threadId: string): NumberedMessage[] {
-	const answered = foregroundResultCallIds(db, threadId, IN_FLIGHT);
+	const answered = foregroundResults(db, threadId, IN_FLIGHT);
 	if (answered.length === 0 && !hasPendingClientToolCalls(db, threadId)) return [];
 	return [
 		...openTurnMessages(db, threadId),
@@ -1658,7 +1719,7 @@ export function cancelWorkBefore(
 	cancelled: NumberedMessage[];
 } {
 	const onThread = "json_extract(payload, '$.thread_id') = ?";
-	const callId = "json_extract(json_extract(payload, '$.event_payload'), '$.call_id')";
+	const callId = CALL_ID;
 	const background = "json_extract(json_extract(payload, '$.event_payload'), '$.background')";
 	const own =
 		"json_extract(payload, '$.client_id') = ? AND json_extract(payload, '$.client_seq') <= ?";
@@ -1668,8 +1729,9 @@ export function cancelWorkBefore(
 		const isOld = "id IN (SELECT value FROM json_each(?))";
 		const calls = selectClientCalls(db, `${IN_FLIGHT} AND ${isOld}`, [rows]);
 		expireClientCallsWhere(db, isOld, [rows]);
-		// The result of an old call can be queued after the turn began, so it goes by its call. If
-		// the call ID was reused, the newest call decides; both rows exist, so their order is known.
+		// The result of an old call can be queued after the turn began, so it goes by the call it
+		// names. One that names none (v0.0.356 or earlier) goes by its call ID: if that was reused,
+		// the newest call decides; both rows exist, so their order is known.
 		// A background wake can share the ID of a client call, so it goes by its row or execution.
 		const results = db
 			.query(
@@ -1677,7 +1739,8 @@ export function cancelWorkBefore(
 				 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND ${onThread}
 				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
 				   AND (${isOld}
-				     OR (${background} IS NOT 1 AND ${callId} IN (
+				     OR (${background} IS NOT 1 AND ${ANSWERED_ENTRY} IN (SELECT value FROM json_each(?)))
+				     OR (${background} IS NOT 1 AND ${ANSWERED_ENTRY} IS NULL AND ${callId} IN (
 				       SELECT call FROM (
 				         SELECT ${callId} AS call, id, max(rowid) FROM durable_work
 				         WHERE ${CLIENT_CALL_SCOPE} AND ${onThread} GROUP BY 1)
@@ -1689,6 +1752,7 @@ export function cancelWorkBefore(
 			.all(
 				new Date().toISOString(),
 				threadId,
+				rows,
 				rows,
 				threadId,
 				rows,
@@ -1784,21 +1848,21 @@ export function hasUnknownSenderQueued(db: Database, threadId: string, since: st
 	);
 }
 
-/** The call IDs of the client results that wait to resume a turn (#986). Background results do not. */
-export function findQueuedResultCallIds(db: Database, threadId: string): string[] {
-	return foregroundResultCallIds(db, threadId, "claim_state = 'pending'");
+/** The client results that wait to resume a turn (#986). Background results do not. */
+export function findQueuedResults(db: Database, threadId: string): ResultRef[] {
+	return foregroundResults(db, threadId, "claim_state = 'pending'");
 }
 
-function foregroundResultCallIds(db: Database, threadId: string, state: string): string[] {
+function foregroundResults(db: Database, threadId: string, state: string): ResultRef[] {
 	const rows = db
 		.query(
-			`SELECT json_extract(json_extract(payload, '$.event_payload'), '$.call_id') AS id FROM durable_work
+			`SELECT ${CALL_ID} AS call_id, ${ANSWERED_ENTRY} AS entry_id FROM durable_work
 			 WHERE ${EXECUTOR_SCOPE} AND ${state} AND json_extract(payload, '$.thread_id') = ?
 			   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
 			   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NOT 1`,
 		)
-		.all(threadId) as Array<{ id: string }>;
-	return rows.map((row) => row.id);
+		.all(threadId) as Array<{ call_id: string; entry_id: string | null }>;
+	return rows.map((row) => ({ callId: row.call_id, entryId: row.entry_id ?? undefined }));
 }
 
 /** Whether a cancel retired this message, until its row is pruned (#993). */

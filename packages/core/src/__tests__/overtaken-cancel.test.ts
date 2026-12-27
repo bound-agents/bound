@@ -1,6 +1,6 @@
 /** #998: what a cancel stops when a later message has already started a turn. */
 import { Database } from "bun:sqlite";
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type NumberedMessage, TypedEventEmitter } from "@bound/shared";
 import { insertRow } from "../change-log";
@@ -20,6 +20,7 @@ import {
 	getClientToolCallStatus,
 	hasPending,
 	holdBackgroundWakes,
+	isBackgroundToolWake,
 	isMessageCancelled,
 	type OlderWork,
 	resetProcessingDurableDispatchForThread,
@@ -46,6 +47,10 @@ describe("a cancel that a later message overtook (#998)", () => {
 		applySchema(db);
 		bus = new TypedEventEmitter();
 		reportTurns(db, bus);
+	});
+	afterEach(() => {
+		setSystemTime();
+		db.close();
 	});
 
 	const message = (seq: number) =>
@@ -190,6 +195,60 @@ describe("a cancel that a later message overtook (#998)", () => {
 		enqueueToolResult(db, T, "c");
 		cancel();
 		expect(hasPending(db, T)).toBe(false);
+	});
+
+	it("drops an old call's late result, and wakes for the later turn's call with that ID", () => {
+		const old = call("c");
+		message(2);
+		acknowledgeBatch(db, claim());
+		const own = call("c");
+		acknowledgeClientToolCall(db, old);
+		enqueueToolResult(db, T, "c", old);
+		cancel();
+		expect(getClientToolCallStatus(db, own)).toBe("pending");
+		acknowledgeClientToolCall(db, own);
+		expect(hasPending(db, T)).toBe(false);
+		enqueueToolResult(db, T, "c", own);
+		expect(hasPending(db, T)).toBe(true);
+		cancel();
+		expect(hasPending(db, T)).toBe(true);
+	});
+
+	it("does not credit a result to a newer call with its ID after a restart", () => {
+		message(1);
+		acknowledgeBatch(db, claim());
+		const first = call("c");
+		endTurn(db, T, { outcome: "completed" });
+		message(2);
+		acknowledgeBatch(db, claim());
+		const second = call("c");
+		endTurn(db, T, { outcome: "completed" });
+		acknowledgeClientToolCall(db, first);
+		enqueueToolResult(db, T, "c", first);
+		// The newer call ends without a result, later than the older one was answered.
+		setSystemTime(new Date(Date.now() + 10));
+		expireClientToolCallIfInFlight(db, second);
+		reportTurns(db, bus);
+		expect(findWaitingTurnMessages(db, T)).toEqual([{ client_id: CLIENT, client_seq: 1 }]);
+	});
+
+	it("drops the wake of an older background tool that a restart interrupted", () => {
+		place("bg", tool("bg-1"));
+		message(2);
+		acknowledgeBatch(db, claim());
+		place("later", tool("bg-2"));
+		const interrupt = (callId: string, executionId: string) =>
+			resolveDeferredToolResult(db, T, callId, "cut", true, SITE, undefined, undefined, {
+				owner: { executionId },
+				interrupted: true,
+			});
+		interrupt("bg", "bg-1");
+		cancel();
+		expect(hasPending(db, T)).toBe(false);
+		interrupt("later", "bg-2");
+		cancel();
+		const [wake] = claim();
+		expect(isBackgroundToolWake(wake)).toBe(false);
 	});
 
 	it("does not mark a finished message when a notification's turn is cancelled", () => {
