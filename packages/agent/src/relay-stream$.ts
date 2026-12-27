@@ -165,7 +165,13 @@ export function remoteInferenceError(
 	payload: Partial<
 		Pick<
 			ErrorPayload,
-			"error" | "code" | "provider" | "status_code" | "retry_after_ms" | "resets_at"
+			| "error"
+			| "code"
+			| "provider"
+			| "status_code"
+			| "retry_after_ms"
+			| "resets_at"
+			| "wording_ignored"
 		>
 	>,
 ): Error {
@@ -186,6 +192,7 @@ export function remoteInferenceError(
 		undefined,
 		payload.retry_after_ms,
 		payload.resets_at,
+		payload.wording_ignored,
 	);
 }
 

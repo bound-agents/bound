@@ -14,6 +14,7 @@ import {
 	isUsageCapText,
 	isUsageLimitText,
 	opensWithContextLength,
+	readAcceptedError,
 	readErrorEnvelope,
 	readLimitOpening,
 	type UsageLimitCode,
@@ -56,7 +57,22 @@ export function mapError(err: unknown, provider: string): LLMError {
 	const envelope = readErrorEnvelope(e?.value);
 	const rejectedFrame = envelope ? e?.value : undefined;
 	const sdkStatus = e?.statusCode ?? e?.status ?? e?.$metadata?.httpStatusCode;
-	const reportedStatus = sdkStatus ?? envelope?.statusCode;
+	const accepted =
+		!envelope && isAcceptedStreamError(e) ? readAcceptedError(e?.data, e?.message) : undefined;
+	const frame = envelope ?? accepted;
+	// A frame's message may repeat model or user text, so without a limit code or
+	// status only its opening counts, for the class and for the reset (#980, #984).
+	const ownTexts = frame ? [frame.message ?? "", frame.detail ?? ""] : [];
+	const limitOpening = ownTexts.map(readLimitOpening).find((found) => found !== undefined);
+	const opensOversized = ownTexts.some(opensWithContextLength);
+	// The SDK gives a stream error it knows nothing about a 500. The provider's
+	// own opening says more than that guess.
+	const isGuess =
+		accepted !== undefined &&
+		sdkStatus === 500 &&
+		accepted.statusCode === undefined &&
+		(opensOversized || (limitOpening !== undefined && !accepted.rejectsRequest));
+	const reportedStatus = isGuess ? undefined : (sdkStatus ?? envelope?.statusCode);
 	// A stream frame the SDK refused that is not an error is model output, and
 	// so is the copy of it in `responseBody` (#980).
 	const isOutputFrame =
@@ -70,32 +86,36 @@ export function mapError(err: unknown, provider: string): LLMError {
 		reportedStatus !== 401 && reportedStatus !== 403 && structured.some(hasContextLengthCode);
 	const limit = isOversized
 		? undefined
-		: structured.map(findUsageLimitCode).find((found) => found !== undefined);
+		: structured
+				.map((value) => findUsageLimitCode(value, frame !== undefined))
+				.find((found) => found !== undefined);
 	const now = Date.now();
-	// A rejected frame's message may repeat model or user text, so without a limit
-	// code or status only its opening counts, for the class and for the reset (#980).
-	const ownTexts = envelope ? [envelope.message ?? "", envelope.detail ?? ""] : [];
-	const limitOpening = ownTexts.map(readLimitOpening).find((found) => found !== undefined);
 	const hasLimitStatus = reportedStatus !== undefined && isLimitStatus(reportedStatus);
+	const frameData = envelope ? rejectedFrame : e?.data;
 	const frameReset =
-		findResetField(rejectedFrame, now, 0, false) ??
+		findResetField(frameData, now, 0, false) ??
 		(limit || hasLimitStatus
-			? findResetField(rejectedFrame, now, 0)
+			? findResetField(frameData, now, 0)
 			: parseResetFromText(limitOpening ?? "", now));
-	const statesOversized = isOversized || ownTexts.some(opensWithContextLength);
+	const statesOversized = isOversized || opensOversized;
 	const statesLimit =
 		!statesOversized &&
 		(limit !== undefined ||
-			(!envelope?.rejectsRequest &&
-				(reportedStatus === undefined ? limitOpening !== undefined : hasLimitStatus)));
+			(!frame?.rejectsRequest &&
+				(reportedStatus === undefined ? limitOpening !== undefined : hasLimitStatus)) ||
+			(accepted !== undefined && hasLimitStatus));
 	const envelopeMessage = statesOversized || statesLimit ? envelope?.message : undefined;
+	// The message of an accepted frame that is neither only repeats such wording.
+	const wordingIgnored = accepted !== undefined && !statesOversized && !statesLimit;
 	// A limit code in the frame decides over a status the frame states, so only the
 	// SDK's own status is weighed against it (#980).
 	const statusCode = isOversized
 		? oversizedStatus(reportedStatus)
-		: envelopeMessage !== undefined && statesLimit && reportedStatus === undefined
+		: frame && statesLimit && reportedStatus === undefined
 			? 429
-			: limitStatus(limit ? sdkStatus : reportedStatus, limit);
+			: accepted && limit && ![401, 403, 413].includes(sdkStatus ?? 0)
+				? limitStatus(hasLimitStatus ? reportedStatus : undefined, limit)
+				: limitStatus(limit ? sdkStatus : reportedStatus, limit);
 	const retryAfterHeader =
 		e?.responseHeaders?.["retry-after"] ?? e?.responseHeaders?.["Retry-After"];
 	const explicitRetryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
@@ -108,7 +128,7 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// "Failed after 3 attempts. Last error: ..." with no lastError attached).
 	// A rejected frame's error message holds the whole frame, quoted text too, so
 	// its reset was read from the frame above.
-	const ownReset = envelope
+	const ownReset = frame
 		? frameReset
 		: (parseResetFromBody(responseBody, now) ??
 			(typeof e?.message === "string" ? parseResetFromText(e.message, now) : undefined) ??
@@ -172,7 +192,10 @@ export function mapError(err: unknown, provider: string): LLMError {
 	// says nothing about when the route works again (#976).
 	const resetIso = resetsAt !== undefined ? new Date(resetsAt).toISOString() : undefined;
 	const message =
-		resetIso && isResettingLimit(statusCode, namedMessage) && !namedMessage.includes(resetIso)
+		resetIso &&
+		!wordingIgnored &&
+		isResettingLimit(statusCode, namedMessage) &&
+		!namedMessage.includes(resetIso)
 			? `${namedMessage} (usage limit resets at ${resetIso})`
 			: namedMessage;
 	return new LLMError(
@@ -182,6 +205,19 @@ export function mapError(err: unknown, provider: string): LLMError {
 		err instanceof Error ? err : new Error(String(err)),
 		retryAfterMs,
 		resetsAt,
+		wordingIgnored || undefined,
+	);
+}
+
+/**
+ * Whether an error came in a stream frame the SDK accepted (#984). The AI SDK
+ * wraps most of them in a `StreamProviderError`. The OpenAI SDK raises one that
+ * arrives before any output as an API error, with the numbered frame as `data`.
+ * An HTTP error body has no sequence number.
+ */
+function isAcceptedStreamError(e: { name?: string; data?: unknown } | null | undefined): boolean {
+	return (
+		e?.name === "AI_StreamProviderError" || typeof asRecord(e?.data)?.sequence_number === "number"
 	);
 }
 

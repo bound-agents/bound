@@ -291,8 +291,10 @@ export function isPayloadTooLargeError(error: unknown): boolean {
  * (or none) qualifies; a rate limit, auth failure, or 5xx quoting the phrase
  * keeps its own class. `mapError` gives a structured `context_length_exceeded`
  * code a client-error status first, and `isContextLengthText` holds the wording.
+ * It also marks an error whose message only repeats such wording (#984).
  */
 export function isContextLengthExceededError(error: unknown): boolean {
+	if (error instanceof LLMError && error.wordingIgnored) return false;
 	const statusCode = getLlmStatusCode(error);
 	if (statusCode !== undefined) {
 		if (statusCode < 400 || statusCode >= 500) return false;
@@ -305,10 +307,11 @@ export function isContextLengthExceededError(error: unknown): boolean {
 
 export function classifyRouteError(error: unknown): RouteErrorClassification {
 	// Model output quoted by a parse failure can contain any limit wording.
-	const message = (error instanceof Error ? error.message : String(error)).replace(
-		EMBEDDED_PAYLOAD,
-		"",
-	);
+	// `mapError` marks a message that only repeats limit wording (#984).
+	const message =
+		error instanceof LLMError && error.wordingIgnored
+			? ""
+			: (error instanceof Error ? error.message : String(error)).replace(EMBEDDED_PAYLOAD, "");
 	const statusCode = getLlmStatusCode(error);
 
 	// With no status, wording decides: an oversized request is checked first, since

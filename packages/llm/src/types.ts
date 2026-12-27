@@ -821,6 +821,11 @@ export class LLMError extends Error {
 		 * body, or a "reset at <time>" quota message. Undefined when not sent.
 		 */
 		public resetsAt?: number,
+		/**
+		 * The message only repeats someone else's text (#984), so limit or
+		 * context-length wording in it says nothing about this error's class.
+		 */
+		public wordingIgnored?: boolean,
 	) {
 		super(message, originalError !== undefined ? { cause: originalError } : undefined);
 		this.name = "LLMError";

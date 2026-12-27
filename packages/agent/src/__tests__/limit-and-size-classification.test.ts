@@ -213,6 +213,7 @@ describe.each(drivers)("a limit in a frame the SDK rejects, %s (#980)", (_driver
 		["a message after another title", { error: "ServiceError", message: LIMIT }],
 		["a reset after a limit title", { error: "Too Many Requests", message: "It resets in 2h" }],
 		["a quotation after the limit", { error: `${LIMIT}. See "Plans" or 'Billing'` }],
+		["a weekly limit (#984)", { error: "Weekly usage limit reached, resets in 2h" }],
 		["a status and a quotation", { error: `Slow down: "${LIMIT}"`, status: 429 }],
 		[
 			"a throttle code",
@@ -257,7 +258,7 @@ describe.each(drivers)("a limit in a frame the SDK rejects, %s (#980)", (_driver
 		"You&#39;ve reached your usage limit, resets in 2h",
 		`We're sorry, I'm told you'd hit it, it's full and you'll wait, can't go on. ${LIMIT}`,
 		`Sorry. ${LIMIT}`,
-		"Weekly usage limit reached, resets in 2h",
+		`Error: ${LIMIT}`,
 	])("gets the normal backoff with another opening: %s", async (message) => {
 		const error = await send(sse([{ error: message }]));
 		for (const each of [error, relay(error)]) {

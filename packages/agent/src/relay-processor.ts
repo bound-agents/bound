@@ -4125,6 +4125,7 @@ export function llmErrorRelayMetadata(err: unknown): {
 	status_code?: number;
 	retry_after_ms?: number;
 	resets_at?: number;
+	wording_ignored?: true;
 } {
 	if (typeof err !== "object" || err === null) return {};
 	const source = err as {
@@ -4132,6 +4133,7 @@ export function llmErrorRelayMetadata(err: unknown): {
 		statusCode?: unknown;
 		retryAfterMs?: unknown;
 		resetsAt?: unknown;
+		wordingIgnored?: unknown;
 	};
 	const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 	const meta: ReturnType<typeof llmErrorRelayMetadata> = {};
@@ -4143,5 +4145,6 @@ export function llmErrorRelayMetadata(err: unknown): {
 	}
 	if (finite(source.retryAfterMs)) meta.retry_after_ms = source.retryAfterMs;
 	if (finite(source.resetsAt)) meta.resets_at = source.resetsAt;
+	if (source.wordingIgnored === true) meta.wording_ignored = true;
 	return meta;
 }

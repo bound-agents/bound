@@ -492,6 +492,9 @@ export const errorPayloadSchema = z.object({
 	status_code: z.number().int().optional(),
 	retry_after_ms: z.number().optional(),
 	resets_at: z.number().optional(),
+	// The message only repeats limit or context-length wording (#984). Older peers
+	// omit or drop it and class the error by its wording.
+	wording_ignored: z.boolean().optional(),
 });
 
 export const streamChunkPayloadSchema = z.object({

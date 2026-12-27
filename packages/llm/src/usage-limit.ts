@@ -74,11 +74,20 @@ export function errorObjectOf(frame: unknown): Record<string, unknown> | undefin
 	return asRecord(asRecord(root?.response)?.error) ?? asRecord(root?.error) ?? root;
 }
 
-/** The limit a structured error reports through its `code` or `type`. */
-export function findUsageLimitCode(frame: unknown): UsageLimitCode | undefined {
+/**
+ * The limit a structured error reports through its `code` or `type`. A stream
+ * frame may also hold it at the top level, beside the error object (#984); the
+ * SDKs keep that one only in a frame they reject. An HTTP error body is not read
+ * that way, so its status keeps deciding.
+ */
+export function findUsageLimitCode(
+	frame: unknown,
+	isStreamFrame = false,
+): UsageLimitCode | undefined {
 	const error = errorObjectOf(frame);
 	if (!error) return undefined;
-	const codes = [error.code, error.type, error.name].filter(
+	const root = isStreamFrame ? asRecord(frame) : undefined;
+	const codes = [error.code, error.type, error.name, root?.code, root?.type].filter(
 		(v): v is string => typeof v === "string",
 	);
 	const cap = codes.find((code) => CAP_CODE.test(code));
@@ -138,6 +147,23 @@ export function readErrorEnvelope(frame: unknown): ErrorEnvelope | undefined {
 	} else if (root.type !== "error" && root.type !== "response.failed") {
 		return undefined;
 	}
+	return describeError(root);
+}
+
+/**
+ * Read the error of a stream frame the SDK accepted (#984). The SDK already
+ * knows it is an error, and some SDKs pass on only the inner error object.
+ */
+export function readAcceptedError(data: unknown, message: unknown): ErrorEnvelope {
+	const { statusCode, rejectsRequest } = describeError(asRecord(data) ?? {});
+	return {
+		...(typeof message === "string" && { message }),
+		...(statusCode !== undefined && { statusCode }),
+		...(rejectsRequest && { rejectsRequest }),
+	};
+}
+
+function describeError(root: Record<string, unknown>): ErrorEnvelope {
 	const error = errorObjectOf(root);
 	const texts = [typeof root.error === "string" ? root.error : undefined, error?.message].filter(
 		(v): v is string => typeof v === "string",
@@ -162,11 +188,37 @@ export function readErrorEnvelope(frame: unknown): ErrorEnvelope | undefined {
  * How a provider opens its own limit message. Only the opening tells it from an
  * error that repeats someone else's text (#980), so keep the list short.
  */
-const LIMIT_OPENING =
-	/^\s*(?:usage limit reached|you(?:['\u2019]ve| have) reached your (?:[\w.-]+ ){0,4}limits?|rate limit(?:ed)?|too many requests)\b/i;
-/** How a provider opens its own message about an oversized prompt. */
+const LIMIT_OPENING = new RegExp(
+	`^\\s*(?:${[
+		// "Usage limit reached", "Your weekly limit has been reached", "Quota exceeded"
+		"(?:(?:the|your) )?(?:(?:(?:\\d+[ -]?hour|hourly|daily|weekly|monthly) )?(?:usage limits?|quota)|(?:\\d+[ -]?hour|hourly|daily|weekly|monthly) (?:token )?limits?) (?:(?:is|has been|have been) )?(?:reached|exceeded|exhausted|hit)",
+		"OpenCode Go usage limit reached",
+		// "You've hit your weekly limits", "You exceeded your current quota"
+		"you(?:['\u2019]ve| have)? (?:reached|hit|exceeded) your (?:[\\w.-]+ ){0,4}(?:limits?|quota)",
+		"your limit will reset",
+		"insufficient[ _](?:quota|credits?)",
+		"your credit balance is too low",
+		"this request requires more credits",
+		"payment required",
+		"billing hard limit has been reached",
+		"\\w*UsageLimitError",
+		"(?:(?:http )?429:? )?(?:(?:api|request) )?rate[ _-]?limit(?:ed|s|_exceeded|_?error)?",
+		"(?:(?:http )?429:? )?too[ _]many[ _]requests(?:_\\w+)?",
+		"TooManyRequests(?:Exception|Error)?",
+		"(?:request (?:was )?)?throttled",
+		"throttling(?:Exception|Error)?",
+	].join("|")})\\b`,
+	"i",
+);
+/** Openings that are a limit only beside a reset time, as in `RESETTING_LIMIT_TEXT`. */
+const RESETTING_LIMIT_OPENING =
+	/^\s*(?:(?:session )?limit reached|quota_exceeded|credits_exhausted|UsageLimitReached)\b/i;
+/**
+ * How a provider opens its own message about an oversized prompt. A "context
+ * window quota" is a limit.
+ */
 const CONTEXT_LENGTH_OPENING =
-	/^\s*(?:your input exceeds the context window|this model['\u2019]s maximum context length|prompt is too long|input is too long)\b/i;
+	/^\s*(?:ValidationException: )?(?:The model returned the following errors: )?(?:(?:(?:(?:the|your|this) )?(?:request|input|prompt) exceed(?:s|ed)|you(?:['\u2019]ve| have)? exceeded) (?:(?:the|this|your|a) (?:model['\u2019]s )?)?context window(?! quota)|(?:this|the) (?:model|endpoint)['\u2019]s maximum context length|(?:this model has a|the) maximum context length|(?:(?:the|your) )?(?:prompt|input) is too long|requested token count exceeds the model['\u2019]s maximum context length|context window exceeded|context_length_exceeded)\b/i;
 /**
  * Words and plain punctuation: nothing here can open a quotation. Modifier
  * letters are left out because some look like quotation marks.
@@ -180,7 +232,10 @@ const PLAIN_TEXT = /^[\p{Lu}\p{Ll}\p{Lo}\p{N}\s.,:;!()/_\u2013\u2014-]*/u;
  */
 export function readLimitOpening(text: string): string | undefined {
 	const opening = LIMIT_OPENING.exec(text)?.[0];
-	if (opening === undefined) return undefined;
+	if (opening === undefined) {
+		const start = RESETTING_LIMIT_OPENING.test(text) ? PLAIN_TEXT.exec(text)?.[0] : undefined;
+		return start !== undefined && RESET_TEXT.test(start) ? start : undefined;
+	}
 	return opening + (PLAIN_TEXT.exec(text.slice(opening.length))?.[0] ?? "");
 }
 
