@@ -14,10 +14,26 @@ import { createSandboxRoutes } from "../routes/sandbox";
 import { createWebSocketHandler } from "../websocket";
 
 it("copies between spoke satellites through the hub, preserving guards and reclaiming both stages", async () => {
+	// Steps of the 8 MiB copy, so a run shows where its deadline went (#964).
+	const testStart = performance.now();
+	const timeline: string[] = [];
+	let tracing = true;
+	const mark = (step: string) => {
+		if (tracing) timeline.push(`${(performance.now() - testStart).toFixed(0)} ms ${step}`);
+	};
+	const transportLog = (name: string) => ({
+		logger: {
+			debug() {},
+			info: (message: string) => mark(`${name}: ${message}`),
+			warn: (message: string) => mark(`${name}: ${message}`),
+			error: (message: string) => mark(`${name}: ${message}`),
+		},
+	});
 	const cluster = await createWsTestCluster({
 		spokeCount: 2,
 		basePort: 0,
 		testRunId: randomUUID(),
+		transportOverrides: ["hub", "source", "target"].map(transportLog),
 		initializeDb(db) {
 			applySchema(db);
 			applyMetricsSchema(db);
@@ -31,6 +47,29 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 	const cleanups: (() => void)[] = [];
 	const stageIds = new Set<string>();
 	const logger = { debug() {}, info() {}, warn: console.warn, error: console.error };
+	mark("cluster ready");
+	const nodes = [
+		{ name: "hub", ...cluster.hub },
+		{ name: "source", ...source },
+		{ name: "target", ...target },
+	];
+	const seen = new Set<string>();
+	const bus = source.eventBus;
+	// The transports listen first, so a row marked "transferring" is already encrypted and sent.
+	bus.on("durable_work:written", ({ id }) => {
+		if (!tracing) return;
+		for (const { name, db } of nodes) {
+			if (seen.has(`${name}:${id}`)) continue;
+			const row = db.query("SELECT kind, claim_state FROM durable_work WHERE id = ?").get(id) as {
+				kind: string;
+				claim_state: string;
+			} | null;
+			if (!row) continue;
+			seen.add(`${name}:${id}`);
+			mark(`${name} ${row.kind} ${row.claim_state}`);
+		}
+	});
+	bus.on("client_tool_call:cancel", ({ reason }) => mark(`satellite call cancelled: ${reason}`));
 	try {
 		const stations = cluster.spokes.map((node, index) => {
 			const now = new Date().toISOString();
@@ -83,8 +122,10 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 						if (typeof path === "string" && path.startsWith("transfer:"))
 							stageIds.add(path.slice(9));
 					}
+					mark(`${name} satellite started`);
 					pending.push(
 						copy(frame.arguments, new AbortController().signal, paths[index]).then((result) => {
+							mark(`${name} satellite finished${result.isError ? " with an error" : ""}`);
 							handler.message(
 								sws,
 								JSON.stringify({
@@ -154,8 +195,11 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 				},
 				timeoutMs: 10_000,
 			});
+		mark("copy started");
 		const result = await copyTo("nested/output.bin");
-		expect(result).toMatchObject({
+		mark("copy returned");
+		tracing = false;
+		expect(result, timeline.join("\n")).toMatchObject({
 			isError: false,
 			content: expect.stringContaining("via the cluster relay"),
 		});
@@ -187,9 +231,14 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 			}
 		expect(target.db.query("SELECT count(*) AS n FROM files").get()).toEqual({ n: 0 });
 	} finally {
+		tracing = true;
+		mark("cleanup started");
 		for (const cleanup of cleanups.reverse()) cleanup();
 		await cluster.cleanup();
 		setDurableWorkEventBus(null);
 		await Promise.all(paths.map(cleanupTmpDir));
+		mark("cleanup finished");
+		// Windows runs are the slow ones; their log keeps the timing of passing copies too.
+		if (process.platform === "win32") console.log(timeline.join("\n"));
 	}
 }, 35_000);
