@@ -94,7 +94,7 @@ export function useToolCalls(
 	const [inFlightTools, setInFlightTools] = useState<Map<string, InFlightTool>>(new Map());
 	// Live controllers, aborted OUTSIDE setState updaters (updaters must be pure;
 	// StrictMode/concurrent React may run them twice).
-	const controllersRef = useRef(new Map<string, AbortController>());
+	const controllersRef = useRef(new Map<string, { controller: AbortController; cardId: string }>());
 	// Key by the dispatching thread, not the viewed thread: aux calls share this handler.
 	const rejectionCounters = useRef(new Map<string, { count: number }>());
 	// Shell stdout is folded into per-call bounded tails off-state and flushed
@@ -189,8 +189,13 @@ export function useToolCalls(
 			// Create AbortController for this tool call
 			const controller = new AbortController();
 			const startTime = Date.now();
-			const key = JSON.stringify([call.thread_id, callId]);
-			controllersRef.current.set(key, controller);
+			const key = JSON.stringify([call.thread_id, callId, call.entry_id]);
+			// A call that shares its ID with a running one gets a card of its own (#1012).
+			const shared =
+				call.entry_id !== undefined &&
+				[...controllersRef.current].some(([id, card]) => id !== key && card.cardId === callId);
+			const cardId = shared ? `${callId}:${call.entry_id}` : callId;
+			controllersRef.current.set(key, { controller, cardId });
 			const executionSignal = signal
 				? AbortSignal.any([signal, controller.signal])
 				: controller.signal;
@@ -198,7 +203,7 @@ export function useToolCalls(
 			// Track in-flight tool
 			setInFlightTools((prev) => {
 				const updated = new Map(prev);
-				updated.set(callId, {
+				updated.set(cardId, {
 					controller,
 					toolName,
 					startTime,
@@ -213,7 +218,13 @@ export function useToolCalls(
 				toolName === shell.toolName &&
 				createShellOutputBuffer((stream, chunk) => {
 					if (!executionSignal.aborted)
-						client.sendToolOutput({ thread_id: call.thread_id, call_id: callId, stream, chunk });
+						client.sendToolOutput({
+							thread_id: call.thread_id,
+							call_id: callId,
+							...(call.entry_id !== undefined && { entry_id: call.entry_id }),
+							stream,
+							chunk,
+						});
 				});
 			try {
 				// Get handler for this tool
@@ -252,7 +263,7 @@ export function useToolCalls(
 				const result = streamsShell
 					? await bashToolWithStreaming(args, executionSignal, cwd, {
 							onStdoutChunk: (chunk: string) => {
-								stdoutCoalescerRef.current?.append(callId, chunk);
+								stdoutCoalescerRef.current?.append(cardId, chunk);
 								if (preview) preview.write("stdout", chunk);
 							},
 							hostname,
@@ -274,10 +285,10 @@ export function useToolCalls(
 							// replaces the in-flight card's live output.
 							onProgress: (status: string) => {
 								setInFlightTools((prev) => {
-									const tool = prev.get(callId);
+									const tool = prev.get(cardId);
 									if (!tool) return prev;
 									const updated = new Map(prev);
-									updated.set(callId, { ...tool, stdout: status });
+									updated.set(cardId, { ...tool, stdout: status });
 									return updated;
 								});
 							},
@@ -307,29 +318,30 @@ export function useToolCalls(
 			} finally {
 				if (preview) preview.close();
 				// Remove from in-flight
-				if (controllersRef.current.get(key) === controller) controllersRef.current.delete(key);
-				stdoutCoalescerRef.current?.drop(callId);
+				if (controllersRef.current.get(key)?.controller === controller)
+					controllersRef.current.delete(key);
+				stdoutCoalescerRef.current?.drop(cardId);
 				setInFlightTools((prev) => {
-					if (prev.get(callId)?.controller !== controller) return prev;
+					if (prev.get(cardId)?.controller !== controller) return prev;
 					const updated = new Map(prev);
-					updated.delete(callId);
+					updated.delete(cardId);
 					return updated;
 				});
 			}
 		};
 
 		const handleToolCancel = (event: ToolCancelEvent) => {
-			const { callId, threadId } = event;
-			const key = JSON.stringify([threadId, callId]);
-			const controller = controllersRef.current.get(key);
-			if (!controller) return;
+			const key = JSON.stringify([event.threadId, event.callId, event.entryId]);
+			const running = controllersRef.current.get(key);
+			if (!running) return;
+			const { controller, cardId } = running;
 			controller.abort();
 			controllersRef.current.delete(key);
-			stdoutCoalescerRef.current?.drop(callId);
+			stdoutCoalescerRef.current?.drop(cardId);
 			setInFlightTools((prev) => {
-				if (prev.get(callId)?.controller !== controller) return prev;
+				if (prev.get(cardId)?.controller !== controller) return prev;
 				const updated = new Map(prev);
-				updated.delete(callId);
+				updated.delete(cardId);
 				return updated;
 			});
 		};
@@ -370,7 +382,7 @@ export function useToolCalls(
 		};
 	}, [client, handlers, hostname, cwd, shell, sandbox, sandboxResolver, logger, approveMcpCall]);
 	const abortAll = () => {
-		for (const controller of controllersRef.current.values()) controller.abort();
+		for (const { controller } of controllersRef.current.values()) controller.abort();
 		controllersRef.current.clear();
 		stdoutCoalescerRef.current?.dispose();
 		setInFlightTools(new Map());

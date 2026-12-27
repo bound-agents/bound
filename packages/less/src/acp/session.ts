@@ -499,10 +499,10 @@ export class AcpSession {
 	 * cancelled, from here or another client, its prompt is over. The daemon may have
 	 * reported idle already, while the call was open, and does not repeat it (#986).
 	 */
-	handleToolCancel(callId: string, reason: string | undefined): void {
+	handleToolCancel(callId: string, reason: string | undefined, entryId?: string): void {
 		if (reason !== "thread_canceled" || !this.turn) return;
 		for (const [call, turn] of this.pendingClientToolCalls) {
-			if (call.call_id !== callId || turn !== this.turn) continue;
+			if (call.call_id !== callId || call.entry_id !== entryId || turn !== this.turn) continue;
 			this.settleCancelled();
 			return;
 		}

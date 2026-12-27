@@ -365,6 +365,8 @@ const threadUnsubscribeSchema = z.object({
 const toolResultSchema = z.object({
 	type: z.literal("tool:result"),
 	call_id: z.string(),
+	/** The `entry_id` of the `tool:call` this answers; absent from older clients (#1012). */
+	entry_id: z.string().optional(),
 	thread_id: z.string(),
 	content: z.union([z.string(), z.array(contentBlockSchema)]),
 	is_error: z.boolean().optional(),
@@ -442,6 +444,7 @@ const toolOutputSchema = z.object({
 	type: z.literal("tool:output"),
 	thread_id: z.string().max(256),
 	call_id: z.string().max(256),
+	entry_id: z.string().max(256).optional(),
 	stream: z.enum(["stdout", "stderr"]),
 	chunk: z.string().max(SHELL_TAIL_CHARS),
 });
@@ -464,7 +467,7 @@ interface ClientConnection {
 	connectionId: string;
 	/** Per-socket ingress rate limit, checked before consulting the dispatch store. */
 	nextToolOutputAt?: number;
-	/** Only dispatched shell calls on this socket, keyed by [thread, call]. */
+	/** Only dispatched shell calls on this socket: row ID to [thread, call]. */
 	shellPreviewEntries?: Map<string, string>;
 	subscriptions: Set<string>;
 	/** Satellite name from `session:configure` (#547); a workspace name takes precedence. */
@@ -877,14 +880,17 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 	function acceptClientToolOutput(
 		conn: ClientConnection,
-		{ type: _, ...data }: z.infer<typeof toolOutputSchema>,
+		{ type: _, entry_id: named, ...data }: z.infer<typeof toolOutputSchema>,
 	): void {
 		if (!db) return;
 		const now = performance.now();
 		if (now < (conn.nextToolOutputAt ?? 0)) return;
 		conn.nextToolOutputAt = now + SHELL_OUTPUT_INTERVAL_MS / 2;
 		const key = JSON.stringify([data.thread_id, data.call_id]);
-		const entryId = conn.shellPreviewEntries?.get(key);
+		// An older client names no row: take its newest call with this ID.
+		const entryId = [...(conn.shellPreviewEntries ?? [])]
+			.filter(([id, call]) => call === key && (named === undefined || id === named))
+			.at(-1)?.[0];
 		if (!entryId || !dispatchedEntryIds.has(entryId)) return;
 		// Cancellation can retire the row before its event reaches this handler.
 		const entry = findClientToolCallEntry(db, entryId);
@@ -1967,22 +1973,28 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 
 			// A queued call has not been sent. Only the socket owning a sent dispatch
 			// may settle it; subscription membership does not grant ownership.
-			const pendingCalls = getPendingClientToolCalls(db, msg.thread_id);
+			// A client that names the row can settle only that one. Without a name the
+			// result goes to the oldest open call with its ID (#1012).
+			const named = msg.entry_id === undefined ? null : findClientToolCallEntry(db, msg.entry_id);
+			const candidates =
+				msg.entry_id === undefined
+					? getPendingClientToolCalls(db, msg.thread_id)
+					: named?.thread_id === msg.thread_id
+						? [named]
+						: [];
 			let matchingEntry = null;
+			let alreadySettled = false;
 
-			for (const entry of pendingCalls) {
-				if (
-					entry.status !== "processing" ||
-					entry.claimed_by !== conn.connectionId ||
-					!entry.event_payload
-				)
-					continue;
+			for (const entry of candidates) {
+				if (entry.claimed_by !== conn.connectionId || !entry.event_payload) continue;
 				try {
 					const payload = JSON.parse(entry.event_payload) as {
 						call_id?: string;
 						trace_context?: Record<string, string> | null;
 					};
-					if (payload.call_id === msg.call_id) {
+					if (entry.status === "acknowledged" || entry.status === "expired") {
+						alreadySettled = payload.call_id === msg.call_id;
+					} else if (entry.status === "processing" && payload.call_id === msg.call_id) {
 						matchingEntry = entry;
 						const dispatchContext = payload.trace_context
 							? extractTraceContext(payload.trace_context)
@@ -2000,9 +2012,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			}
 
 			if (!matchingEntry) {
+				// A repeated or late answer that names its own settled call is a no-op.
+				if (alreadySettled) return;
 				// An expired dispatch can silence only its own connection, and never
 				// takes precedence over a live dispatch when the call ID is reused.
-				if (hasExpiredClientToolCall(db, msg.thread_id, msg.call_id, conn.connectionId)) return;
+				if (
+					msg.entry_id === undefined &&
+					hasExpiredClientToolCall(db, msg.thread_id, msg.call_id, conn.connectionId)
+				)
+					return;
 				conn.ws.send(
 					JSON.stringify({
 						type: "error",
@@ -2114,7 +2132,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// The call left flight: free its admission slot and admit the next
 			// queued call on the connection that ran it (#315).
 			dispatchedEntryIds.delete(entryId);
-			conn.shellPreviewEntries?.delete(JSON.stringify([msg.thread_id, msg.call_id]));
+			conn.shellPreviewEntries?.delete(entryId);
 			queuedTraceCarriers.delete(entryId);
 			drainQueueForConnection(conn);
 			// A takeover waiting on this call can complete now (#759).
@@ -2269,6 +2287,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				handleToolResult(conn, {
 					type: "tool:result",
 					call_id: call.callId,
+					entry_id: call.entryId,
 					thread_id: call.threadId,
 					content: text,
 				}),
@@ -2282,6 +2301,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		const toolCallMessage = JSON.stringify({
 			type: "tool:call",
 			call_id: call.callId,
+			entry_id: call.entryId,
 			thread_id: call.threadId,
 			tool_name: wireToolName,
 			arguments: call.arguments,
@@ -2324,7 +2344,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			conn.shellPreviewEntries ??= new Map();
 			const active = conn.shellPreviewEntries;
 			const key = JSON.stringify([call.threadId, call.callId]);
-			if (active.size < maxInflight || active.has(key)) active.set(key, call.entryId);
+			if (active.size < maxInflight || active.has(call.entryId)) active.set(call.entryId, key);
 		}
 		eventBus.emit("client_tool_call:dispatched", {
 			threadId: call.threadId,
@@ -2560,6 +2580,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 						sendFrame(targetConnection, {
 							type: "tool:cancel",
 							call_id: payload.call_id,
+							entry_id: entry.message_id,
 							thread_id: threadId,
 							reason,
 						});
@@ -2574,7 +2595,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 					}
 				}
 				dispatchedEntryIds.delete(entry.message_id);
-				targetConnection?.shellPreviewEntries?.delete(JSON.stringify([threadId, payload.call_id]));
+				targetConnection?.shellPreviewEntries?.delete(entry.message_id);
 				queuedTraceCarriers.delete(entry.message_id);
 
 				// Close the dispatch span with ERROR status. The reason is

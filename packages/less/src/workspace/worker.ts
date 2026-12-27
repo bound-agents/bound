@@ -119,7 +119,7 @@ export class WorkspaceWorker {
 	};
 
 	private readonly onCancel = (event: ToolCancelEvent): void => {
-		this.inFlight.get(JSON.stringify([event.threadId, event.callId]))?.abort();
+		this.inFlight.get(JSON.stringify([event.threadId, event.callId, event.entryId]))?.abort();
 	};
 	private readonly onUnbound = (event: { thread_id: string }): void => {
 		void this.releaseThread(event.thread_id);
@@ -281,7 +281,7 @@ export class WorkspaceWorker {
 		if (!handler) return fail(`Error: Tool '${call.tool_name}' not found`);
 
 		const controller = new AbortController();
-		const key = JSON.stringify([call.thread_id, call.call_id]);
+		const key = JSON.stringify([call.thread_id, call.call_id, call.entry_id]);
 		this.inFlight.set(key, controller);
 		const releaseHold = this.worktrees.acquire(call.thread_id);
 		try {

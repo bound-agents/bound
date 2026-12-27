@@ -297,6 +297,11 @@ function subscribeFrame(threadId: string, observe: boolean): Record<string, unkn
 		: { type: "thread:subscribe", thread_id: threadId };
 }
 
+/** Names one running call. A daemon that sends no `entry_id` tells calls apart by call ID only. */
+function toolReplyKey(call: { thread_id: string; call_id: string; entry_id?: string }): string {
+	return JSON.stringify([call.thread_id, call.call_id, call.entry_id]);
+}
+
 export class BoundClient {
 	private readonly baseUrl: string;
 	private ws: WebSocket | null = null;
@@ -308,6 +313,7 @@ export class BoundClient {
 	private clientTools: ToolDefinition[] = [];
 	private toolCallHandler:
 		((call: ToolCallRequest, signal: AbortSignal) => Promise<ToolCallResult>) | null = null;
+	/** Running tool calls by {@link toolReplyKey}, so calls that share a call ID stay apart (#1012). */
 	private readonly toolReplies = new Map<string, AbortController>();
 	private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 	private shouldReconnect = false;
@@ -811,7 +817,7 @@ export class BoundClient {
 			if (msg.type === "tool:call" && this.toolCallHandler) {
 				const toolCall = msg as unknown as ToolCallRequest;
 				const handler = this.toolCallHandler;
-				const key = JSON.stringify([toolCall.thread_id, toolCall.call_id]);
+				const key = toolReplyKey(toolCall);
 				const reply = new AbortController();
 				const socket = this.ws;
 				this.toolReplies.set(key, reply);
@@ -828,6 +834,7 @@ export class BoundClient {
 						this.sendWsMessage({
 							type: "tool:result",
 							...result,
+							...(toolCall.entry_id !== undefined && { entry_id: toolCall.entry_id }),
 							...(traceData ? { trace_data: traceData } : {}),
 						});
 					})
@@ -897,11 +904,20 @@ export class BoundClient {
 
 			// Handle tool:cancel
 			if (msg.type === "tool:cancel") {
-				const reply = this.toolReplies.get(JSON.stringify([msg.thread_id, msg.call_id]));
-				reply?.abort();
+				const entryId = typeof msg.entry_id === "string" ? msg.entry_id : undefined;
+				this.toolReplies
+					.get(
+						toolReplyKey({
+							thread_id: String(msg.thread_id),
+							call_id: String(msg.call_id),
+							entry_id: entryId,
+						}),
+					)
+					?.abort();
 				this.emit("tool:cancel", {
 					callId: msg.call_id,
 					threadId: msg.thread_id,
+					...(entryId !== undefined && { entryId }),
 					reason: msg.reason as string | undefined,
 				});
 				return;
@@ -978,9 +994,12 @@ export class BoundClient {
 		});
 	}
 
-	/** Best-effort preview for a call still owned by this socket. Never queues a retry. */
-	sendToolOutput(data: ToolOutputEvent): void {
-		const reply = this.toolReplies.get(JSON.stringify([data.thread_id, data.call_id]));
+	/**
+	 * Best-effort preview for a call still owned by this socket. Never queues a retry.
+	 * Pass the call's `entry_id` if it has one; without it nothing is sent for that call.
+	 */
+	sendToolOutput(data: ToolOutputEvent & { entry_id?: string }): void {
+		const reply = this.toolReplies.get(toolReplyKey(data));
 		const ws = this.ws;
 		if (
 			!reply ||

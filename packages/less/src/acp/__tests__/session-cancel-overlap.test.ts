@@ -310,6 +310,20 @@ describe("AcpSession client calls belong to their own turn (#986)", () => {
 		expect(second()).toBe("open");
 	});
 
+	it("ignores a cancel that names another call with the same ID (#1012)", async () => {
+		const { session, prompt } = setup();
+		const first = prompt("one");
+		session.handleThreadStatus(true);
+		void session.handleToolCall({ ...readCall(), entry_id: "row-2" });
+		await flush();
+		session.handleToolCancel("call_1", "thread_canceled", "row-1");
+		await flush();
+		expect(first()).toBe("open");
+		session.handleToolCancel("call_1", "thread_canceled", "row-2");
+		await flush();
+		expect(first()).toBe("cancelled");
+	});
+
 	it("withdraws the request when the daemon cancels the call", async () => {
 		const { session, prompt, errors } = setup();
 		prompt("one");

@@ -248,8 +248,20 @@ describe("tool-session eviction (#760)", () => {
 				(frame) => frame.type === "tool:cancel" || frame.type === "session:evicted",
 			),
 		).toEqual([
-			{ type: "tool:cancel", call_id: "lost", thread_id: "t1", reason: "session_evicted" },
-			{ type: "tool:cancel", call_id: "inherited", thread_id: "aux", reason: "session_evicted" },
+			{
+				type: "tool:cancel",
+				call_id: "lost",
+				entry_id: lost,
+				thread_id: "t1",
+				reason: "session_evicted",
+			},
+			{
+				type: "tool:cancel",
+				call_id: "inherited",
+				entry_id: inherited,
+				thread_id: "aux",
+				reason: "session_evicted",
+			},
 			{ type: "session:evicted", thread_id: "t1", reason: "superseded_by_new_tool_session" },
 		]);
 		expect(second.ws.frames("tool:cancel")).toHaveLength(0);

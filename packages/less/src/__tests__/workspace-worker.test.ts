@@ -209,6 +209,29 @@ describe("WorkspaceWorker (#342)", () => {
 		expect(existsSync(path)).toBe(false);
 	});
 
+	it("cancels only the named one of two calls that share a call ID (#1012)", async () => {
+		const shell = resolveShell(undefined).toolName;
+		const run = (entry_id: string) =>
+			worker.handleToolCall({
+				call_id: "c1",
+				entry_id,
+				thread_id: "t1",
+				tool_name: shell,
+				arguments: { command: "sleep 60" },
+			});
+		const inFlight = (worker as unknown as { inFlight: Map<string, AbortController> }).inFlight;
+		const first = run("row-1");
+		const second = run("row-2");
+		for (let i = 0; i < 500 && inFlight.size < 2; i++) await Bun.sleep(10);
+		const signals = [...inFlight.values()].map((controller) => controller.signal);
+		client.emit("tool:cancel", { callId: "c1", threadId: "t1", entryId: "row-1" });
+		expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+		await first;
+		expect(inFlight.size).toBe(1);
+		worker.stop();
+		await second;
+	});
+
 	it("refuses calls after stop and detaches its listeners", async () => {
 		worker.stop();
 		const result = await client.call("t1", "boundless_read", { file_path: "README.md" });

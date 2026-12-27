@@ -254,6 +254,33 @@ describe("useToolCalls", () => {
 		await pending;
 	});
 
+	it("cancels only the named one of two calls that share a call ID (#1012)", async () => {
+		const client = createMockClient();
+		const signals: AbortSignal[] = [];
+		const gate = Promise.withResolvers<void>();
+		const handler: ToolHandler = vi.fn(async (_a, signal) => {
+			signals.push(signal);
+			await gate.promise;
+			return { content: [{ type: "text", text: "done" }], isError: false };
+		});
+		const h = mountHook(client, new Map([["read", handler]]));
+		await tick();
+		const first = client.fireToolCall(callRequest({ entry_id: "row-1" }));
+		const second = client.fireToolCall(callRequest({ entry_id: "row-2" }));
+		await waitFor(() => h.result().inFlightTools.size >= 2);
+		expect(h.result().inFlightTools.size).toBe(2);
+
+		client.emit("tool:cancel", { callId: "c1", threadId: "t1", entryId: "row-1" });
+		expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+		await waitFor(() => h.result().inFlightTools.size === 1);
+		expect(h.result().inFlightTools.size).toBe(1);
+
+		gate.resolve();
+		await Promise.all([first, second]);
+		await waitFor(() => h.result().inFlightTools.size === 0);
+		expect(h.result().inFlightTools.size).toBe(0);
+	});
+
 	it("ignores a tool:cancel event for an unknown call id", async () => {
 		const client = createMockClient();
 		const h = mountHook(client, new Map());

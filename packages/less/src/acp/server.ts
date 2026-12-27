@@ -677,8 +677,8 @@ export class BoundAcpAgent {
 			if (entry) entry.session.handleThreadStatus(data.active);
 		});
 
-		this.opts.client.on("tool:cancel", ({ callId, threadId, reason }) => {
-			this.sessions.get(threadId)?.session.handleToolCancel(callId, reason);
+		this.opts.client.on("tool:cancel", ({ callId, threadId, reason, entryId }) => {
+			this.sessions.get(threadId)?.session.handleToolCancel(callId, reason, entryId);
 		});
 
 		// Daemon-run shell calls (#655). Aux threads have no session here.

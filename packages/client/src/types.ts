@@ -917,6 +917,11 @@ export interface ToolDefinition {
 
 export interface ToolCallRequest {
 	call_id: string;
+	/**
+	 * Names this one call; two calls can share a `call_id` (#1012). The client adds it to
+	 * the result itself. Absent from older daemons.
+	 */
+	entry_id?: string;
 	thread_id: string;
 	tool_name: string;
 	arguments: Record<string, unknown>;
@@ -934,6 +939,8 @@ export interface ToolCallResult {
 export interface ToolCancelEvent {
 	callId: string;
 	threadId: string;
+	/** The `entry_id` of the cancelled call, if the daemon sent one. */
+	entryId?: string;
 	reason?: string;
 }
 
