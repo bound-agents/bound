@@ -12,8 +12,12 @@ import {
 	deadLetterExpiredDurableWork,
 	insertDurableWork,
 	insertRow,
+	reclassifyTransferExhaustedDeadLetters,
+	setChangelogEventBus,
+	setDurableWorkEventBus,
 	ThreadExecutor,
 	TRANSFER_EXHAUSTED_LAST_ERROR,
+	updateRow,
 } from "@bound/core";
 import { type LLMBackend, ModelRouter } from "@bound/llm";
 import {
@@ -22,6 +26,8 @@ import {
 	registerConnectorEventDelivery,
 } from "@bound/platforms";
 import { TypedEventEmitter } from "@bound/shared";
+import { decodeFrame, WsMessageType, WsTransport } from "@bound/sync";
+import { VirtualTimeScheduler } from "rxjs";
 import { RelayProcessor } from "../relay-processor";
 import { routeRelayRequest } from "../relay-router";
 import { Scheduler } from "../scheduler";
@@ -43,11 +49,17 @@ type SpoolRow = Parameters<typeof insertDurableWork>[1];
 interface Host {
 	siteId: string;
 	db: Database;
+	bus: TypedEventEmitter;
+	processor: RelayProcessor;
 	turns: string[];
+	/** For each intake turn, whether its message was in the thread when it started. */
+	sawMessage: boolean[];
 	deliver: (ids: string[]) => void;
 	/** Let the scheduler and the relay lane finish everything they can start. */
 	settle: () => Promise<void>;
 	recover: (now?: Date) => Promise<void>;
+	/** Move the relay processor's clock forward. */
+	advance: (ms: number) => void;
 	close: () => Promise<void>;
 }
 
@@ -125,6 +137,7 @@ function makeHost(
 
 	const eventBus = new TypedEventEmitter();
 	const turns: string[] = [];
+	const sawMessage: boolean[] = [];
 	const ctx = {
 		db,
 		logger,
@@ -141,6 +154,9 @@ function makeHost(
 		run: async (): Promise<AgentLoopResult> => {
 			config.eventWakeup?.fold(100_000);
 			turns.push(kind);
+			if (kind === "intake") {
+				sawMessage.push(db.query("SELECT 1 FROM messages WHERE role = 'developer'").get() !== null);
+			}
 			return { messagesCreated: 1, toolCallsMade: 0, filesChanged: 0 };
 		},
 	});
@@ -149,6 +165,7 @@ function makeHost(
 	scheduler.start(60 * MINUTE);
 	registerConnectorEventDelivery(eventBus, scheduler);
 	const executor = new ThreadExecutor(db, logger);
+	let skew = 0;
 	const processor = new RelayProcessor(
 		db,
 		siteId,
@@ -160,6 +177,7 @@ function makeHost(
 		undefined,
 		new Map(),
 		loop("intake") as never,
+		() => Date.now() + skew,
 	);
 	processor.setThreadExecutor(executor);
 	const registry = new PlatformMcpRegistry({
@@ -196,7 +214,10 @@ function makeHost(
 	const host: Host = {
 		siteId,
 		db,
+		bus: eventBus,
+		processor,
 		turns,
+		sawMessage,
 		deliver: (ids) =>
 			registry.deliverBatch(
 				subscription as never,
@@ -223,6 +244,9 @@ function makeHost(
 				processor as unknown as { recoverUndeliveredIntake?: (now: Date) => void }
 			).recoverUndeliveredIntake?.(at);
 			await idle();
+		},
+		advance: (ms) => {
+			skew += ms;
 		},
 		close: async () => {
 			scheduler.stop();
@@ -279,6 +303,9 @@ function cluster(
 		hub: makeHost(HUB, opts),
 	};
 }
+
+const storedMessages = (host: Host) =>
+	host.db.query("SELECT COUNT(*) AS n FROM messages WHERE deleted = 0").get();
 
 afterEach(async () => {
 	for (const host of hosts.splice(0)) await host.close();
@@ -441,8 +468,6 @@ describe("a relayed platform message starts one turn (#995)", () => {
 		host.db.run("UPDATE messages SET created_at = ?", [
 			new Date(Date.now() - minutes * MINUTE).toISOString(),
 		]);
-	const storedMessages = (host: Host) =>
-		host.db.query("SELECT COUNT(*) AS n FROM messages WHERE deleted = 0").get();
 
 	it("keeps but does not answer an old message whose relay only just expired", async () => {
 		const { leader } = cluster({});
@@ -486,5 +511,376 @@ describe("a relayed platform message starts one turn (#995)", () => {
 		leader.db.run("DROP TRIGGER refuse");
 		await leader.recover(later);
 		expect(leader.turns).toEqual(["intake"]);
+	});
+});
+
+describe("a relayed platform message keeps its turn in edge cases (#1001)", () => {
+	const later = () => new Date(Date.now() + 6 * MINUTE);
+	const rows = (host: Host, kind: string) =>
+		host.db
+			.query("SELECT claim_state, attempt_count, last_error FROM durable_work WHERE kind = ?")
+			.all(kind);
+	const refuse = (host: Host, condition: string) =>
+		host.db.run(`CREATE TRIGGER refuse BEFORE INSERT ON durable_work
+			WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+	const RETRY_MS = 30_000;
+
+	it("queues nothing for a deleted thread when it recovers a relay", async () => {
+		const { leader } = cluster({});
+		leader.deliver(["e1"]);
+		leader.db.run("UPDATE threads SET deleted = 1");
+		await leader.recover(later());
+		expect(rows(leader, "dispatch_message")).toEqual([]);
+		expect(leader.turns).toEqual([]);
+	});
+
+	it("recovers a relay that was redriven on reconnect and then lost again", async () => {
+		const { leader } = cluster({});
+		leader.deliver(["e1"]);
+		leader.db.run(
+			"UPDATE durable_work SET claim_state = 'dead_letter', last_error = ?, dead_lettered_at = ?, expires_at = ?",
+			[
+				TRANSFER_EXHAUSTED_LAST_ERROR,
+				new Date().toISOString(),
+				new Date(Date.now() + 7 * 24 * 60 * MINUTE).toISOString(),
+			],
+		);
+		expect(reclassifyTransferExhaustedDeadLetters(leader.db, HUB, 15 * MINUTE)).toBe(1);
+		await leader.recover();
+		expect(leader.turns).toEqual([]);
+		await leader.recover(later());
+		expect(leader.turns).toEqual(["intake"]);
+	});
+
+	it("keeps the row claimable when queueing the message fails", async () => {
+		const { leader, hub } = cluster({});
+		leader.deliver(["e1"]);
+		carry(leader, hub);
+		refuse(hub, "NEW.kind = 'dispatch_message'");
+		await hub.settle();
+		expect(rows(hub, "intake")).toMatchObject([{ claim_state: "pending", attempt_count: 1 }]);
+		hub.db.run("DROP TRIGGER refuse");
+		await hub.settle();
+		expect(hub.turns).toEqual([]);
+		hub.advance(RETRY_MS);
+		await hub.settle();
+		expect(hub.turns).toEqual(["intake"]);
+		expect(rows(hub, "intake")).toMatchObject([{ claim_state: "consumed" }]);
+	});
+
+	it("keeps the row claimable when storing the forward fails", async () => {
+		const { leader, hub } = cluster({ platformHost: LEADER });
+		leader.deliver(["e1"]);
+		carry(leader, hub);
+		refuse(hub, "NEW.idempotency_key LIKE 'forward:%'");
+		await hub.settle();
+		hub.db.run("DROP TRIGGER refuse");
+		hub.advance(RETRY_MS);
+		await runCluster(leader, hub);
+		expect({ leader: leader.turns, hub: hub.turns }).toEqual({ leader: ["intake"], hub: [] });
+	});
+
+	it("dead-letters a row whose handling failed three times", async () => {
+		const { leader, hub } = cluster({});
+		leader.deliver(["e1"]);
+		carry(leader, hub);
+		refuse(hub, "NEW.kind = 'dispatch_message'");
+		for (let attempt = 0; attempt < 5; attempt++) {
+			await hub.settle();
+			hub.advance(RETRY_MS);
+		}
+		const [row] = rows(hub, "intake") as Array<Record<string, unknown>>;
+		expect(row).toMatchObject({ claim_state: "dead_letter", attempt_count: 3 });
+		expect(row?.last_error).toContain("refused");
+		hub.db.run("DROP TRIGGER refuse");
+		await hub.recover(later());
+		expect(hub.turns).toEqual([]);
+	});
+
+	it("runs on the hub at once when the platform's host is offline", async () => {
+		const { leader, hub } = cluster({ platformHost: LEADER });
+		const stale = new Date(Date.now() - 10 * MINUTE).toISOString();
+		hub.db.run("UPDATE hosts SET modified_at = ?, online_at = ? WHERE site_id = ?", [
+			stale,
+			stale,
+			LEADER,
+		]);
+		leader.deliver(["e1"]);
+		carry(leader, hub);
+		// Relayed by a host that no longer leads the platform.
+		hub.db.run("UPDATE durable_work SET source_site = 'former-leader' WHERE kind = 'intake'");
+		await hub.settle();
+		expect({ leader: leader.turns, hub: hub.turns }).toEqual({ leader: [], hub: ["intake"] });
+	});
+
+	describe("when the hub has not caught up with the sender", () => {
+		const leaderLastSeen = (hub: Host, minutes: number) => {
+			const at = new Date(Date.now() - minutes * MINUTE).toISOString();
+			hub.db.run("UPDATE hosts SET modified_at = ?, online_at = ? WHERE site_id = ?", [
+				at,
+				at,
+				LEADER,
+			]);
+		};
+		/** The spool overtakes the changelog: the row arrives before what it names. */
+		const arriveFirst = (leader: Host, hub: Host, missing: "message" | "thread") => {
+			leader.deliver(["e1"]);
+			carry(leader, hub);
+			hub.db.run("DELETE FROM messages");
+			if (missing === "thread") hub.db.run("DELETE FROM threads");
+		};
+		const syncRows = (leader: Host, hub: Host) => {
+			for (const table of ["threads", "messages"] as const) {
+				for (const row of leader.db.query(`SELECT * FROM ${table}`).all()) {
+					const { id } = row as { id: string };
+					if (hub.db.query(`SELECT 1 FROM ${table} WHERE id = ?`).get(id)) continue;
+					insertRow(hub.db, table, row as Record<string, unknown>, hub.siteId);
+				}
+			}
+		};
+
+		for (const missing of ["message", "thread"] as const) {
+			it(`runs on the leader last seen 12 hours ago, ${missing} not synced`, async () => {
+				const { leader, hub } = cluster({ platformHost: LEADER });
+				leaderLastSeen(hub, 12 * 60);
+				arriveFirst(leader, hub, missing);
+				await hub.settle();
+				carry(hub, leader);
+				await leader.settle();
+				expect({ leader: leader.turns, hub: hub.turns }).toEqual({ leader: ["intake"], hub: [] });
+			});
+
+			it(`waits for the ${missing} when the hub itself must run it`, async () => {
+				const { leader, hub } = cluster({});
+				arriveFirst(leader, hub, missing);
+				await hub.settle();
+				await hub.recover();
+				expect(hub.turns).toEqual([]);
+				syncRows(leader, hub);
+				await hub.recover();
+				await hub.recover();
+				expect(hub.turns).toEqual(["intake"]);
+			});
+
+			it(`waits for the ${missing} when the forward is refused`, async () => {
+				const { leader, hub } = cluster({ platformHost: LEADER, capable: [HUB] });
+				leaderLastSeen(hub, 12 * 60);
+				arriveFirst(leader, hub, missing);
+				await hub.settle();
+				expect(hub.turns).toEqual([]);
+				syncRows(leader, hub);
+				await hub.recover();
+				expect(hub.turns).toEqual(["intake"]);
+			});
+
+			it(`waits for the ${missing} when the forward expires`, async () => {
+				const { leader, hub } = cluster({ platformHost: LEADER });
+				leaderLastSeen(hub, 12 * 60);
+				arriveFirst(leader, hub, missing);
+				await hub.settle();
+				await hub.recover(later());
+				expect(hub.turns).toEqual([]);
+				syncRows(leader, hub);
+				await hub.recover(later());
+				await hub.recover(later());
+				expect(hub.turns).toEqual(["intake"]);
+			});
+		}
+
+		it("does not hold up other messages", async () => {
+			const { leader, hub } = cluster({});
+			arriveFirst(leader, hub, "message");
+			leader.db.run("DELETE FROM messages");
+			leader.deliver(["e2"]);
+			carry(leader, hub);
+			await hub.settle();
+			expect(hub.turns).toEqual(["intake"]);
+			expect(rows(hub, "intake")).toMatchObject([
+				{ claim_state: "dead_letter" },
+				{ claim_state: "consumed" },
+			]);
+		});
+
+		it("does not count the sender as live once its row has waited here", async () => {
+			const { leader, hub } = cluster({ platformHost: LEADER });
+			leaderLastSeen(hub, 12 * 60);
+			leader.deliver(["e1"]);
+			carry(leader, hub);
+			hub.advance(6 * MINUTE);
+			await hub.settle();
+			expect(hub.turns).toEqual(["intake"]);
+		});
+
+		it("runs a forwarded row where it lands, whoever sent it", async () => {
+			const { leader, hub } = cluster({ platformHost: LEADER });
+			leader.deliver(["e1"]);
+			carry(leader, hub);
+			await hub.settle();
+			carry(hub, leader);
+			leader.db.run("UPDATE hosts SET platforms = NULL");
+			await leader.settle();
+			expect(leader.turns).toEqual(["intake"]);
+			expect(carry(leader, hub)).toBe(0);
+		});
+	});
+	describe("when the relay row reaches the hub before its message", () => {
+		const KEY = new Uint8Array(32).fill(7);
+		const cleanups: Array<() => void> = [];
+		afterEach(() => {
+			for (const cleanup of cleanups.splice(0)) cleanup();
+		});
+
+		/** Real transports on both hosts; the test hands the leader's frames to the hub. */
+		function connect(leader: Host, hub: Host) {
+			const sent: Uint8Array[] = [];
+			const transports = [leader, hub].map(
+				(host) =>
+					new WsTransport({
+						db: host.db,
+						siteId: host.siteId,
+						eventBus: host.bus,
+						isHub: host === hub,
+						logger,
+					}),
+			);
+			const [leaderTransport, hubTransport] = transports as [WsTransport, WsTransport];
+			for (const transport of transports) transport.start();
+			leaderTransport.addPeer(HUB, (frame) => sent.push(frame) > 0, KEY);
+			hubTransport.addPeer(LEADER, () => true, KEY);
+			// Virtual time never advances, so no poll or 60 s pass can start the turn.
+			const processing = hub.processor.start(500, new VirtualTimeScheduler());
+			cleanups.push(() => {
+				processing.stop();
+				for (const transport of transports) transport.stop();
+			});
+			return {
+				/** Run a write on the leader with its own event buses, then collect what it sent. */
+				async onLeader(write: () => void) {
+					setDurableWorkEventBus(leader.bus);
+					setChangelogEventBus(leader.bus);
+					try {
+						write();
+						await turnOfEventLoop(3);
+					} finally {
+						setDurableWorkEventBus(null);
+						setChangelogEventBus(null);
+					}
+					return sent.splice(0).flatMap((frame) => {
+						const decoded = decodeFrame(frame, KEY);
+						if (!decoded.ok) return [];
+						const { type, payload } = decoded.value;
+						if (type === WsMessageType.SPOOL_TRANSFER) {
+							return [
+								{ type: "spool", land: () => hubTransport.handleSpoolTransfer(LEADER, payload) },
+							];
+						}
+						if (type === WsMessageType.CHANGELOG_PUSH) {
+							return [
+								{
+									type: "changelog",
+									land: () => hubTransport.handleChangelogPush(LEADER, payload),
+								},
+							];
+						}
+						return [];
+					});
+				},
+			};
+		}
+
+		async function turnOfEventLoop(times = 20): Promise<void> {
+			for (let i = 0; i < times; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+
+		const touchThread = (leader: Host) => () =>
+			updateRow(leader.db, "threads", THREAD, { title: "t" }, LEADER);
+
+		for (const gap of ["back to back", "apart"] as const) {
+			it(`starts one turn promptly with the message, frames ${gap}`, async () => {
+				const { leader, hub } = cluster({});
+				const link = connect(leader, hub);
+				const frames = await link.onLeader(() => leader.deliver(["e1"]));
+				expect(frames[0]?.type).toBe("spool");
+				expect(frames.slice(1).some((frame) => frame.type === "changelog")).toBe(true);
+				for (const frame of frames) {
+					frame.land();
+					if (gap === "apart") await turnOfEventLoop();
+				}
+				await turnOfEventLoop();
+				expect({ turns: hub.turns, sawMessage: hub.sawMessage }).toEqual({
+					turns: ["intake"],
+					sawMessage: [true],
+				});
+				await hub.recover();
+				await hub.settle();
+				expect(hub.turns).toEqual(["intake"]);
+				// A normal delivery leaves no dead letter behind.
+				expect(rows(hub, "intake")).toMatchObject([{ claim_state: "consumed", last_error: null }]);
+			});
+		}
+
+		for (const last of ["thread", "message"] as const) {
+			it(`starts the turn only once both rows are here, ${last} last`, async () => {
+				const { leader, hub } = cluster({});
+				hub.db.run("DELETE FROM threads");
+				const link = connect(leader, hub);
+				const message = await link.onLeader(() => leader.deliver(["e1"]));
+				const thread = await link.onLeader(touchThread(leader));
+				const [spool, ...rest] = message;
+				spool?.land();
+				await turnOfEventLoop();
+				for (const frame of last === "thread" ? rest : thread) frame.land();
+				await turnOfEventLoop();
+				expect(hub.turns).toEqual([]);
+				for (const frame of last === "thread" ? thread : rest) frame.land();
+				await turnOfEventLoop();
+				expect({ turns: hub.turns, sawMessage: hub.sawMessage }).toEqual({
+					turns: ["intake"],
+					sawMessage: [true],
+				});
+			});
+		}
+
+		it("starts no turn when the message arrives past the age limit", async () => {
+			const { leader, hub } = cluster({});
+			const link = connect(leader, hub);
+			const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e1"]));
+			spool?.land();
+			await turnOfEventLoop();
+			expect(rows(hub, "intake")).toMatchObject([{ claim_state: "dead_letter", attempt_count: 0 }]);
+			hub.advance(16 * MINUTE);
+			for (const frame of rest) frame.land();
+			await turnOfEventLoop();
+			expect(hub.turns).toEqual([]);
+			expect(storedMessages(hub)).toEqual({ n: 1 });
+		});
+
+		it("reads the queue only for the row that was missing", async () => {
+			const { leader, hub } = cluster({});
+			const link = connect(leader, hub);
+			const [spool, ...rest] = await link.onLeader(() => leader.deliver(["e1"]));
+			const other = await link.onLeader(() => {
+				const [row] = leader.db.query("SELECT * FROM messages").all() as Record<string, unknown>[];
+				for (const id of ["other-1", "other-2"]) {
+					insertRow(leader.db, "messages", { ...row, id }, LEADER);
+				}
+			});
+			spool?.land();
+			await turnOfEventLoop();
+			const wakes: string[][] = [];
+			const processor = hub.processor as unknown as { wakeParkedIntake(ids: string[]): void };
+			const wake = processor.wakeParkedIntake.bind(hub.processor);
+			processor.wakeParkedIntake = (ids) => {
+				wakes.push(ids);
+				wake(ids);
+			};
+			for (const frame of other) frame.land();
+			await turnOfEventLoop();
+			expect(wakes).toEqual([]);
+			for (const frame of rest) frame.land();
+			await turnOfEventLoop();
+			expect(wakes).toHaveLength(1);
+			expect(hub.turns).toEqual(["intake"]);
+		});
 	});
 });

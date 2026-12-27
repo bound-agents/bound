@@ -1,6 +1,6 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { PASSIVE_INTAKE_KINDS, type TypedEventEmitter } from "@bound/shared";
+import { PASSIVE_INTAKE_KINDS, RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
 import { withCoreSpan } from "./telemetry";
 
@@ -469,15 +469,23 @@ export function acknowledgeDurableWork(db: Database, id: string, claimToken: str
  * Without the decrement, repeated releases across ticks would march the row
  * toward the attempt-N dead-letter budget for reasons that are not failures.
  * `MAX(attempt_count - 1, 0)` guards against underflow.
+ *
+ * `chargeAttempt` keeps the claim's increment instead, for a release after a
+ * failure that must count toward the attempt cap.
  */
-export function releaseDurableWorkClaim(db: Database, id: string, claimToken: string): boolean {
+export function releaseDurableWorkClaim(
+	db: Database,
+	id: string,
+	claimToken: string,
+	chargeAttempt = false,
+): boolean {
 	return instrument(
 		"release-claim",
 		"unknown",
 		() =>
 			db.run(
-				"UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL, attempt_count = MAX(attempt_count - 1, 0) WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
-				[id, claimToken],
+				"UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL, attempt_count = MAX(attempt_count - ?, 0) WHERE id = ? AND claim_state = 'processing' AND claim_token = ?",
+				[chargeAttempt ? 0 : 1, id, claimToken],
 			).changes === 1,
 	);
 }
@@ -1052,6 +1060,10 @@ export const TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET = 3;
  * that clears `claim_token`, `claimed_at`, `dead_lettered_at`, and `last_error`
  * atomically, so a reclassified row is indistinguishable from a fresh pending row
  * and carries no stale generation. Returns the count returned to `pending`.
+ *
+ * A platform `intake` row also gets a fresh relay deadline. Dead-lettering replaced
+ * its deadline with the seven-day retention, and {@link takeUndeliveredIntake}
+ * would not run the message here until that passed (#1001).
  */
 export function reclassifyTransferExhaustedDeadLetters(
 	db: Database,
@@ -1064,11 +1076,18 @@ export function reclassifyTransferExhaustedDeadLetters(
 		return db.run(
 			`UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,
 		 dead_lettered_at = NULL, last_error = NULL, attempt_count = 0,
-		 reclassify_count = reclassify_count + 1
+		 reclassify_count = reclassify_count + 1,
+		 expires_at = CASE WHEN kind = 'intake' THEN ? ELSE expires_at END
 		 WHERE claim_state = 'dead_letter' AND last_error = ? AND target_site_id = ?
 		   AND dead_lettered_at IS NOT NULL AND dead_lettered_at >= ?
 		   AND reclassify_count < ?`,
-			[TRANSFER_EXHAUSTED_LAST_ERROR, peerSiteId, horizon, TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET],
+			[
+				new Date(Date.parse(now) + RPC_REQUEST_TTL_MS).toISOString(),
+				TRANSFER_EXHAUSTED_LAST_ERROR,
+				peerSiteId,
+				horizon,
+				TRANSFER_EXHAUSTED_RECLASSIFY_BUDGET,
+			],
 		).changes;
 	});
 }
@@ -1247,6 +1266,9 @@ export interface DurableWorkInspectionRow extends DurableWorkRow {
  * Reopen a dead letter without changing its delivery identity. The existing
  * `(kind, idempotency_key)` row remains the fence; a retired row is absent and
  * therefore cannot be resurrected by this operation.
+ *
+ * An `intake` row also loses its old `last_error`: the expiry sweep would keep it,
+ * and {@link takeUndeliveredIntake} skips rows that failed for another reason.
  */
 export function redriveDeadLetterDurableWork(
 	db: Database,
@@ -1260,7 +1282,8 @@ export function redriveDeadLetterDurableWork(
 			db.run(
 				`UPDATE durable_work
 			 SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,
-			     dead_lettered_at = NULL, expires_at = ?
+			     dead_lettered_at = NULL, expires_at = ?,
+			     last_error = CASE WHEN kind = 'intake' THEN NULL ELSE last_error END
 			 WHERE id = ? AND claim_state = 'dead_letter'`,
 				[expiresAt, id],
 			).changes === 1,
@@ -1382,6 +1405,110 @@ export function takeUndeliveredDurableWork(
 }
 
 /**
+ * A relayed platform message older than this gets no turn (#995). The age counts
+ * from when the message was stored, not from when its relay failed. It leaves room
+ * for two relay hops and one recovery pass; the message stays in the thread.
+ */
+export const INTAKE_MAX_AGE_MS = 15 * 60 * 1000;
+
+/**
+ * `last_error` of an `intake` row its host must run but cannot yet: the spool
+ * delivered it before the changelog brought its thread or message. The row stays a
+ * dead letter, so it blocks no other message, until {@link reopenIntakeAwaitingSync}
+ * or {@link takeUndeliveredIntake} finds both here (#1001).
+ */
+export const INTAKE_AWAITING_SYNC_LAST_ERROR = "waiting for the thread and message to sync";
+
+/** Park a claimed `intake` row until its thread and message sync. Waiting is no failed attempt. */
+export function parkIntakeAwaitingSync(
+	db: Database,
+	id: string,
+	claimToken: string,
+	now = new Date().toISOString(),
+): boolean {
+	return instrument(
+		"park-intake",
+		"intake",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
+				 last_error = ?, dead_lettered_at = ?, expires_at = ?,
+				 attempt_count = MAX(attempt_count - 1, 0)
+				 WHERE id = ? AND kind = 'intake' AND claim_state = 'processing' AND claim_token = ?`,
+				[
+					INTAKE_AWAITING_SYNC_LAST_ERROR,
+					now,
+					new Date(Date.parse(now) + DEAD_LETTER_RETENTION_MS).toISOString(),
+					id,
+					claimToken,
+				],
+			).changes === 1,
+	);
+}
+
+/**
+ * Return parked `intake` rows to `pending` if their thread and message are both here
+ * now, with a fresh relay deadline. The consumer that claims them applies the age
+ * limit. A row another pass already took is left alone.
+ */
+export function reopenIntakeAwaitingSync(
+	db: Database,
+	ids: readonly string[],
+	now = new Date().toISOString(),
+): number {
+	if (ids.length === 0) return 0;
+	return instrument(
+		"reopen-intake",
+		"intake",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'pending', last_error = NULL,
+				 dead_lettered_at = NULL, expires_at = ?
+				 WHERE id IN (SELECT value FROM json_each(?))
+				   AND kind = 'intake' AND claim_state = 'dead_letter' AND last_error = ?
+				   AND EXISTS (SELECT 1 FROM threads t
+				     WHERE t.id = json_extract(durable_work.payload, '$.thread_id'))
+				   AND EXISTS (SELECT 1 FROM messages m
+				     WHERE m.id = json_extract(durable_work.payload, '$.message_id'))`,
+				[
+					new Date(Date.parse(now) + RPC_REQUEST_TTL_MS).toISOString(),
+					JSON.stringify(ids),
+					INTAKE_AWAITING_SYNC_LAST_ERROR,
+				],
+			).changes,
+	);
+}
+
+/** How long past its deadline a resent `intake` transfer may still wait for its acknowledgement. */
+const INTAKE_RESEND_GRACE_MS = 2 * 60 * 1000;
+
+/**
+ * Restart the acknowledgement wait of `intake` rows a reconnect just sent again, so
+ * {@link takeUndeliveredIntake} does not run a message the peer is accepting (#1001).
+ * The token stays, so an acknowledgement of either send retires the row. A peer that
+ * keeps reconnecting cannot hold a message back past {@link INTAKE_RESEND_GRACE_MS}.
+ */
+export function restartIntakeTransferWait(
+	db: Database,
+	ids: readonly string[],
+	now = new Date().toISOString(),
+): number {
+	if (ids.length === 0) return 0;
+	return instrument(
+		"transfer-resend",
+		"intake",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claimed_at = ?
+				 WHERE kind = 'intake' AND claim_state = 'transferring'
+				   AND (expires_at IS NULL OR expires_at > ?)
+				   AND id IN (${ids.map(() => "?").join(", ")})`,
+				[now, new Date(Date.parse(now) - INTAKE_RESEND_GRACE_MS).toISOString(), ...ids],
+			).changes,
+	);
+}
+
+/**
  * Take every platform `intake` row this host still holds whose relay is over
  * (#995): past its deadline, or dead-lettered because it expired or its
  * transfers were never acknowledged. Each returned row now carries `reason` as
@@ -1390,8 +1517,8 @@ export function takeUndeliveredDurableWork(
  *
  * A row still in transfer is taken only once its acknowledgement is overdue.
  * Messages sent before `sentSince` are left alone, however recently their relay
- * failed. The message's own time decides; the row's age stands in when the
- * message is not in this database.
+ * failed. A row whose thread or message is not in this database yet is left for a
+ * later pass, because its turn could not see the message (#1001).
  */
 export function takeUndeliveredIntake(
 	db: Database,
@@ -1411,11 +1538,11 @@ export function takeUndeliveredIntake(
 					   AND ((claim_state = 'pending' AND expires_at <= ?)
 					     OR (claim_state = 'transferring' AND expires_at <= ?
 					       AND (claimed_at IS NULL OR claimed_at <= ?))
-					     OR (claim_state = 'dead_letter' AND last_error IN (?, ?)))
-					   AND COALESCE(
-					     (SELECT m.created_at FROM messages m
-					      WHERE m.id = json_extract(durable_work.payload, '$.message_id')),
-					     durable_work.created_at) >= ?
+					     OR (claim_state = 'dead_letter' AND last_error IN (?, ?, ?)))
+					   AND EXISTS (SELECT 1 FROM threads t
+					     WHERE t.id = json_extract(durable_work.payload, '$.thread_id'))
+					   AND (SELECT m.created_at FROM messages m
+					      WHERE m.id = json_extract(durable_work.payload, '$.message_id')) >= ?
 					 RETURNING *`,
 				)
 				.all(
@@ -1427,6 +1554,7 @@ export function takeUndeliveredIntake(
 					transferStaleBefore(now),
 					EXPIRED_LAST_ERROR,
 					TRANSFER_EXHAUSTED_LAST_ERROR,
+					INTAKE_AWAITING_SYNC_LAST_ERROR,
 					sentSince,
 				) as DurableWorkRow[],
 	);

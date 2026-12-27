@@ -1,7 +1,10 @@
 import {
 	DURABLE_WORK_MAX_ATTEMPTS,
 	type DurableWorkInspectionRow,
+	type DurableWorkRow,
+	findMessageById,
 	getDurableWork,
+	INTAKE_MAX_AGE_MS,
 	listDeadLetterDurableWork,
 	listDurableWorkForInspection,
 	purgeDurableWork,
@@ -10,6 +13,7 @@ import {
 	summarizeDurableWork,
 } from "@bound/core";
 import type { CommandDefinition, CommandResult } from "@bound/sandbox";
+import { intakePayloadSchema } from "@bound/shared";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry";
 
 const DEFAULT_STALE_MS = 60 * 60 * 1000;
@@ -45,6 +49,16 @@ function ttlForKind(kind: string): number | null | undefined {
 function expiration(kind: string): string | null {
 	const ttlMs = ttlForKind(kind);
 	return ttlMs === undefined || ttlMs === null ? null : new Date(Date.now() + ttlMs).toISOString();
+}
+
+/** The relay and recovery both skip a platform message this old, so a redrive would do nothing. */
+function isIntakeTooOld(db: Parameters<typeof getDurableWork>[0], row: DurableWorkRow): boolean {
+	if (row.kind !== "intake") return false;
+	const messageId = intakePayloadSchema.shape.message_id.safeParse(
+		(JSON.parse(row.payload) as { message_id?: unknown } | null)?.message_id,
+	).data;
+	const sentAt = (messageId && findMessageById(db, messageId)?.created_at) || row.created_at;
+	return Date.parse(sentAt) < Date.now() - INTAKE_MAX_AGE_MS;
 }
 
 function parseStaleMs(value: string | undefined): number | null {
@@ -141,6 +155,11 @@ export function runWorkspoolOperator(
 		const row = getDurableWork(ctx.db, id);
 		if (!row || row.claim_state === "consumed")
 			return { id, outcome: "not found or already consumed" };
+		if (
+			(row.claim_state === "dead_letter" || row.claim_state === "transferring") &&
+			isIntakeTooOld(ctx.db, row)
+		)
+			return { id, outcome: "rejected: message is more than 15 minutes old and gets no turn" };
 		// A wedged spool transfer (ack never returned) is reclaimed to pending so
 		// the sender re-sends it; charging an attempt lets a poisoned row cap and,
 		// at the cap, dead-letter instead of looping. No registered-TTL gate: a

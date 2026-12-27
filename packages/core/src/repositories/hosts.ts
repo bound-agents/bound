@@ -84,6 +84,25 @@ export function listHostsWithLiveness(db: Database): Array<{
 	);
 }
 
+/** What platform intake routing reads about each host, in site id order. */
+export function listIntakeHostCandidates(db: Database): Array<{
+	site_id: string;
+	platforms: string | null;
+	models: string | null;
+	mcp_tools: string | null;
+	online_at: string | null;
+	modified_at: string | null;
+}> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["site_id", "platforms", "models", "mcp_tools", "online_at", "modified_at"])
+			.where("deleted", "=", 0)
+			.orderBy("site_id"),
+	);
+}
+
 export function listAllHostModels(db: Database): Array<{ models: string | null }> {
 	return getAll(db, queryBuilder.selectFrom("hosts").select("models").where("deleted", "=", 0));
 }

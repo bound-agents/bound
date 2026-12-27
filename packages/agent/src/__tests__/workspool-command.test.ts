@@ -118,6 +118,48 @@ describe("workspool command", () => {
 		]);
 	});
 
+	it("refuses to redrive a platform message too old to get a turn (#1001)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+		const seed = (id: string, minutes: number, state: string) => {
+			db.run(
+				`INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted)
+				 VALUES (?, 't', 'developer', '[]', ?, ?, 'here', 0)`,
+				[`m-${id}`, ago(minutes), ago(minutes)],
+			);
+			insertDurableWork(db, {
+				id,
+				target_site_id: "peer",
+				kind: "intake",
+				payload: JSON.stringify({ message_id: `m-${id}` }),
+				idempotency_key: id,
+			});
+			db.run(
+				"UPDATE durable_work SET claim_state = ?, last_error = 'failed', claimed_at = ? WHERE id = ?",
+				[state, state === "transferring" ? ago(minutes) : null, id],
+			);
+		};
+		seed("old", 20, "dead_letter");
+		seed("old-transfer", 20, "transferring");
+		seed("recent", 5, "dead_letter");
+		const redrive = (id: string) =>
+			JSON.parse(runWorkspoolOperator({ action: "redrive", id }, context(db)).stdout)[0].outcome;
+		const row = (id: string) =>
+			db.query("SELECT claim_state, last_error FROM durable_work WHERE id = ?").get(id);
+
+		expect(redrive("old")).toBe("rejected: message is more than 15 minutes old and gets no turn");
+		expect(redrive("old-transfer")).toBe(
+			"rejected: message is more than 15 minutes old and gets no turn",
+		);
+		expect(row("old")).toEqual({ claim_state: "dead_letter", last_error: "failed" });
+		expect(row("old-transfer")).toMatchObject({ claim_state: "transferring" });
+
+		// With its old error cleared, recovery can take the row if this relay expires too.
+		expect(redrive("recent")).toBe("redriven");
+		expect(row("recent")).toEqual({ claim_state: "pending", last_error: null });
+	});
+
 	it("lists a stale transferring row so the operator sees a wedged spool transfer", () => {
 		const db = new Database(":memory:");
 		applySchema(db);

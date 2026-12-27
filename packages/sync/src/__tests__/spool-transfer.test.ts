@@ -1149,6 +1149,36 @@ describe("spool transfer (4D-B)", () => {
 		});
 	});
 
+	it("restarts the acknowledgement wait of an intake row a reconnect sends again (#1001)", () => {
+		const sender = createNode("sender");
+		try {
+			setPeerCapability(sender.db, "receiver", true);
+			const begun = new Date(Date.now() - 60_000).toISOString();
+			for (const [id, kind] of [
+				["message", "intake"],
+				["call", "tool_call"],
+			]) {
+				seedPendingRow(sender, { id, target_site_id: "receiver" }, false);
+				sender.db.run(
+					"UPDATE durable_work SET kind = ?, claim_state = 'transferring', claim_token = 'token', claimed_at = ?, expires_at = ? WHERE id = ?",
+					[kind, begun, new Date(Date.now() - 1000).toISOString(), id],
+				);
+			}
+			connect(sender, "receiver");
+			sender.transport.drainDurableWorkSpool("receiver", "reconnect");
+
+			const row = (id: string) =>
+				sender.db
+					.query("SELECT claim_token, claimed_at FROM durable_work WHERE id = ?")
+					.get(id) as { claim_token: string; claimed_at: string };
+			expect(row("message").claimed_at > begun).toBe(true);
+			expect(row("message").claim_token).toBe("token");
+			expect(row("call").claimed_at).toBe(begun);
+		} finally {
+			sender.stop();
+		}
+	});
+
 	describe("(k) reclassify is gated to genuine reconnects, not the periodic sweep (#253)", () => {
 		let sender: Node;
 

@@ -332,22 +332,71 @@ describe("RelayProcessor - selectIntakeHost tiers", () => {
 		expect(selected).toBe("affinity-host");
 	});
 
-	it("returns null when no hosts are live", () => {
-		insertThread(db, "thread-empty");
-		const processor = new RelayProcessor(
-			db,
-			SITE,
-			new Map<string, MCPClient>(),
-			makeRouter(),
-			createMockLogger(),
-			createMockEventBus(),
-		);
-		const selected = (
-			processor as unknown as {
-				selectIntakeHost: (t: string, p?: string) => string | null;
-			}
-		).selectIntakeHost("thread-empty");
-		expect(selected).toBeNull();
+	describe("liveness (#1001)", () => {
+		const stale = new Date(Date.now() - 10 * 60_000).toISOString();
+		const offline = { online_at: stale, modified_at: stale };
+		const select = (threadId: string, platform?: string, affinity?: Map<string, string>) =>
+			(
+				new RelayProcessor(
+					db,
+					SITE,
+					new Map<string, MCPClient>(),
+					makeRouter(),
+					createMockLogger(),
+					createMockEventBus(),
+					null,
+					undefined,
+					affinity,
+				) as unknown as { selectIntakeHost: (t: string, p?: string) => string | null }
+			).selectIntakeHost(threadId, platform);
+
+		it("skips an offline host in every tier", () => {
+			insertThread(db, "thread-x", { model_hint: "special" });
+			insertRow(
+				db,
+				"messages",
+				{
+					id: randomUUID(),
+					thread_id: "thread-x",
+					role: "tool",
+					content: "x",
+					tool_name: "github_list",
+					created_at: new Date().toISOString(),
+					modified_at: new Date().toISOString(),
+					host_origin: SITE,
+				} as never,
+				SITE,
+			);
+			insertHost(db, "aaa-offline", {
+				...offline,
+				platforms: '["discord"]',
+				models: '["special"]',
+				mcp_tools: '["github_list"]',
+			});
+			insertHost(db, "zzz-live");
+			const affinity = new Map([["thread-x", "aaa-offline"]]);
+			expect(select("thread-x", "discord", affinity)).toBe("zzz-live");
+			expect(select("thread-x", undefined, affinity)).toBe("zzz-live");
+			expect(select("thread-x")).toBe("zzz-live");
+			db.run("UPDATE threads SET model_hint = NULL");
+			expect(select("thread-x")).toBe("zzz-live");
+			db.run("DELETE FROM messages");
+			expect(select("thread-x")).toBe("zzz-live");
+		});
+
+		it("counts this host as live whatever its own row says", () => {
+			insertThread(db, "thread-self");
+			insertHost(db, SITE, { ...offline, platforms: '["discord"]' });
+			insertHost(db, "aaa-live");
+			expect(select("thread-self", "discord")).toBe(SITE);
+		});
+
+		it("falls back to this host when no host is live", () => {
+			insertThread(db, "thread-empty");
+			expect(select("thread-empty")).toBe(SITE);
+			insertHost(db, "aaa-offline", offline);
+			expect(select("thread-empty")).toBe(SITE);
+		});
 	});
 });
 

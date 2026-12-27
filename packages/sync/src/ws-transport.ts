@@ -47,6 +47,7 @@ import {
 	recordChangeLogSupplier,
 	recordSyncRecoveryConflict,
 	refreshTableBucketDigests,
+	restartIntakeTransferWait,
 	rollbackUnsentDurableWorkTransfer,
 	summarizeBucketDigests,
 	sweepStaleTransferringDurableWork,
@@ -2861,6 +2862,15 @@ export class WsTransport {
 				sentCount += frame.rows.length;
 				for (const row of frame.rows) settled.add(row.id);
 			}
+		}
+
+		if (reason === "reconnect") {
+			restartIntakeTransferWait(
+				this.config.db,
+				transferring
+					.filter((row) => row.kind === "intake" && settled.has(row.id))
+					.map((row) => row.id),
+			);
 		}
 		if (refused) {
 			// FLIP-ONLY-WHEN-SENDABLE (#253 Defect B): roll every row this drain just

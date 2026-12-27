@@ -17,19 +17,28 @@ import {
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	findChangeLogEntryByHlc,
 	findClientToolCallByRelayRequest,
 	findHostNameAndVersionById,
+	findLiveThreadById,
 	findMessageById,
-	findThreadById,
+	findThreadIdById,
 	getClientToolCallStatus,
+	getDurableWork,
 	getMcpDisabledTools,
 	hasDurableCancelForRequest,
+	INTAKE_AWAITING_SYNC_LAST_ERROR,
+	INTAKE_MAX_AGE_MS,
+	isHostFresh,
 	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
+	listIntakeHostCandidates,
 	listProcessingDurableWorkByKinds,
+	parkIntakeAwaitingSync,
 	readDurablePartsByStreamId,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
+	reopenIntakeAwaitingSync,
 	startThreadRun,
 	type ThreadExecutor,
 	type ThreadRun,
@@ -281,12 +290,8 @@ export const INTAKE_RECONCILIATION_STARTUP_GRACE_MS = 20 * 60 * 1000;
 /** Deadline of one `intake` relay hop. */
 const INTAKE_RELAY_TIMEOUT_MS = 5 * 60 * 1000;
 
-/**
- * A relayed platform message older than this gets no turn (#995). The age counts
- * from when the message was stored, not from when its relay failed. It leaves room
- * for two relay hops and one recovery pass; the message stays in the thread.
- */
-const INTAKE_MAX_AGE_MS = 15 * 60 * 1000;
+/** Wait before another try when handling an `intake` row failed (#1001). */
+const INTAKE_RETRY_DELAY_MS = 30 * 1000;
 
 const getTracer = () => trace.getTracer("bound.relay");
 
@@ -381,6 +386,18 @@ class RelayResponseRoutingError extends Error {
 	}
 }
 
+/**
+ * This host must run a platform message whose thread or message has not synced yet.
+ * The row is parked until {@link RelayProcessor.wakeParkedIntake} or, as a backstop,
+ * {@link RelayProcessor.recoverUndeliveredIntake} finds both (#1001).
+ */
+class IntakeAwaitingSyncError extends Error {
+	constructor(readonly missingIds: readonly string[]) {
+		super(INTAKE_AWAITING_SYNC_LAST_ERROR);
+		this.name = "IntakeAwaitingSyncError";
+	}
+}
+
 interface IdempotencyCacheEntry {
 	response: string;
 	expiresAt: number;
@@ -464,6 +481,11 @@ export interface ClientToolResolver {
 
 export class RelayProcessor {
 	private idempotencyCache = new Map<string, IdempotencyCacheEntry>();
+	private intakeRetryNotBeforeMs = 0;
+	/** Parked `intake` rows by the id of the thread or message each still lacks (#1001). */
+	private readonly parkedIntake = new Map<string, { workIds: Set<string>; parkedAtMs: number }>();
+	/** Reopened rows the main lane still owes a pass; a wake during a pass is not queued. */
+	private intakeWakes = 0;
 	private pendingCancels = new Set<string>();
 	private activeInferenceStreams = new Map<string, AbortController>();
 	/** Graceful-restart drain (#530): skip claiming peer-addressed rows. */
@@ -745,6 +767,10 @@ export class RelayProcessor {
 					from(
 						(async () => {
 							await this.processPendingDurableWork(includeKind);
+							while (includeKind("intake") && this.intakeWakes > 0) {
+								this.intakeWakes--;
+								await this.processPendingDurableWork((kind) => kind === "intake");
+							}
 							afterPass?.();
 						})(),
 					).pipe(
@@ -767,6 +793,7 @@ export class RelayProcessor {
 			tap(() => {
 				try {
 					this.recoverUndeliveredIntake(new Date(this.now()));
+					this.forgetOldParkedIntake();
 				} catch (error) {
 					this.logger.error("Undelivered intake recovery failed", { error });
 				}
@@ -840,6 +867,19 @@ export class RelayProcessor {
 		sub.add(control$.subscribe());
 		sub.add(inference$.subscribe());
 		sub.add(prune$.subscribe());
+		sub.add(
+			fromEventBus(this.eventBus, "changelog:written").subscribe((event) => {
+				if (this.parkedIntake.size === 0) return;
+				if (event.tableName !== "messages" && event.tableName !== "threads") return;
+				const workIds = this.takeParkedIntakeFor(event.hlc);
+				// Deferred: a local writer can announce a row inside its own transaction.
+				if (workIds.length > 0) {
+					queueMicrotask(() => {
+						if (!sub.closed) this.wakeParkedIntake(workIds);
+					});
+				}
+			}),
+		);
 
 		return {
 			stop: () => {
@@ -871,6 +911,7 @@ export class RelayProcessor {
 	): Promise<void> {
 		for (const registration of DURABLE_WORK_REGISTRY) {
 			if (!includeKind(registration.kind)) continue;
+			if (registration.kind === "intake" && this.now() < this.intakeRetryNotBeforeMs) continue;
 			const relayKind = RELAY_KIND_REGISTRY[registration.kind as keyof typeof RELAY_KIND_REGISTRY];
 			if (registration.consumer !== "relay" || !relayKind || relayKind.dispatch === "response")
 				continue;
@@ -1041,10 +1082,23 @@ export class RelayProcessor {
 					);
 					continue;
 				}
+				if (error instanceof IntakeAwaitingSyncError) {
+					this.logger.info("[relay] Intake waits for its thread and message to sync", {
+						durableWorkId: claimed.id,
+						sourceSiteId: claimed.source_site,
+					});
+					parkIntakeAwaitingSync(this.db, claimed.id, claimed.claim_token ?? "");
+					this.rememberParkedIntake(claimed.id, error.missingIds);
+					// The missing row may have landed between the check and the park.
+					this.wakeParkedIntake([claimed.id]);
+					continue;
+				}
 				// Infrastructure failure: nothing was durably dispatched. Leave the row
 				// `processing` (claim-owned) so boot recovery reclaims it — NO consume,
 				// NO immediate dead-letter. Only after the attempt budget is exhausted
 				// across successive reclaims do we token-fence it into a dead letter.
+				// A platform message cannot wait for a restart: its row goes back to
+				// `pending` with the attempt charged, and this lane pauses intake (#1001).
 				this.logger.error("Durable relay processing failed before dispatch completion", {
 					error,
 					durableWorkId: claimed.id,
@@ -1057,6 +1111,9 @@ export class RelayProcessor {
 						claimed.claim_token ?? "",
 						String(error),
 					);
+				} else if (claimed.kind === "intake" && claimed.claim_token) {
+					this.intakeRetryNotBeforeMs = this.now() + INTAKE_RETRY_DELAY_MS;
+					releaseDurableWorkClaim(this.db, claimed.id, claimed.claim_token, true);
 				}
 			}
 		}
@@ -1235,7 +1292,11 @@ export class RelayProcessor {
 					receiveSpan.setStatus({ code: SpanStatusCode.ERROR });
 					return;
 				}
-				if (executionError instanceof RelayResponseRoutingError) throw executionError;
+				if (
+					executionError instanceof RelayResponseRoutingError ||
+					executionError instanceof IntakeAwaitingSyncError
+				)
+					throw executionError;
 				// Step 5b: Handle execution errors
 				receiveSpan.recordException(
 					executionError instanceof Error ? executionError : new Error(String(executionError)),
@@ -1245,6 +1306,8 @@ export class RelayProcessor {
 					message:
 						executionError instanceof Error ? executionError.message : String(executionError),
 				});
+				// Nobody waits for an intake reply; the durable lane retries the row (#1001).
+				if (entry.kind === "intake") throw executionError;
 				receiveSpan.addEvent("relay.outcome", { "relay.outcome": "error" });
 				const errorResponse: ErrorPayload = {
 					error: String(executionError),
@@ -1747,10 +1810,12 @@ export class RelayProcessor {
 		if (cached && cached.expiresAt > Date.now()) {
 			return null; // Duplicate — silently discard
 		}
-		this.idempotencyCache.set(idempotencyKey, {
-			response: "",
-			expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
-		});
+		// Set only once the message is queued or forwarded, so a failed try can run again.
+		const markHandled = () =>
+			this.idempotencyCache.set(idempotencyKey, {
+				response: "",
+				expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+			});
 
 		// A forwarded row runs where it lands. Selecting again could send it back to a
 		// host that has already seen this key and would discard it (#995).
@@ -1759,11 +1824,11 @@ export class RelayProcessor {
 		const targetSiteId =
 			entry.idempotency_key === forwardKey
 				? this.siteId
-				: this.selectIntakeHost(payload.thread_id, payload.platform ?? undefined);
-		if (!targetSiteId) {
-			this.logger.warn("relay-processor", { msg: "intake: no eligible host found, dropping" });
-			return null;
-		}
+				: this.selectIntakeHost(
+						payload.thread_id,
+						payload.platform ?? undefined,
+						this.justConnectedSender(entry),
+					);
 
 		this.logger.info("[relay] Intake routed", {
 			platform: payload.platform,
@@ -1796,7 +1861,10 @@ export class RelayProcessor {
 				traceContext: serializeRelayTraceCarrier(injectTraceContext()) ?? undefined,
 				topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
 			});
-			if (routed.path !== "error") return null;
+			if (routed.path !== "error") {
+				markHandled();
+				return null;
+			}
 			// Affinity is an optimization (R-UD12), so a refused forward runs here.
 			this.logger.warn("[relay] Intake forward refused, running here", {
 				threadId: payload.thread_id,
@@ -1804,9 +1872,27 @@ export class RelayProcessor {
 				reason: routed.reason,
 			});
 		}
+		if (this.modelRouter && this.appCtx) {
+			// The spool usually overtakes the changelog: the leader stores the relay row
+			// first. A turn now would miss the message, or not start at all.
+			const missingIds = [
+				...(storedAt === undefined ? [payload.message_id] : []),
+				...(findThreadIdById(this.db, payload.thread_id) ? [] : [payload.thread_id]),
+			];
+			if (missingIds.length > 0) throw new IntakeAwaitingSyncError(missingIds);
+			this.queueIntakeMessage(payload.thread_id, payload.message_id);
+		}
+		markHandled();
 		this.startIntakeTurn(payload);
 
 		return null;
+	}
+
+	/** Queue only what runLocalThreadLoop will claim; it refuses other threads. */
+	private queueIntakeMessage(threadId: string, messageId: string): void {
+		if (this.threadExecutor && findLiveThreadById(this.db, threadId)?.agent_id === null) {
+			enqueueMessage(this.db, messageId, threadId);
+		}
 	}
 
 	private startIntakeTurn(payload: {
@@ -1825,6 +1911,62 @@ export class RelayProcessor {
 				threadId: payload.thread_id,
 			});
 		});
+	}
+
+	private rememberParkedIntake(workId: string, missingIds: readonly string[]): void {
+		for (const missingId of missingIds) {
+			const parked = this.parkedIntake.get(missingId);
+			if (parked) parked.workIds.add(workId);
+			else {
+				this.parkedIntake.set(missingId, {
+					workIds: new Set([workId]),
+					parkedAtMs: this.now(),
+				});
+			}
+		}
+	}
+
+	/** The parked rows that lacked the row this change wrote: one primary-key read. */
+	private takeParkedIntakeFor(hlc: string): string[] {
+		try {
+			const rowId = findChangeLogEntryByHlc<{ row_id: string }>(this.db, hlc)?.row_id;
+			const parked = rowId === undefined ? undefined : this.parkedIntake.get(rowId);
+			if (rowId === undefined || !parked) return [];
+			this.parkedIntake.delete(rowId);
+			return [...parked.workIds];
+		} catch (error) {
+			this.logger.warn("[relay] Parked intake lookup failed", { error });
+			return [];
+		}
+	}
+
+	/**
+	 * Hand parked rows back to the main lane once their thread and message are both
+	 * here (#1001). They are claimed like new rows, so the age limit and the message's
+	 * dispatch fence still apply. {@link recoverUndeliveredIntake} covers what this
+	 * misses: rows parked before a restart, and rows synced without a change event.
+	 */
+	private wakeParkedIntake(workIds: string[]): void {
+		try {
+			const reopened = reopenIntakeAwaitingSync(
+				this.db,
+				workIds,
+				new Date(this.now()).toISOString(),
+			);
+			if (reopened === 0) return;
+			this.intakeWakes += reopened;
+			this.eventBus.emit("relay:inbox", { kind: "intake" });
+		} catch (error) {
+			this.logger.warn("[relay] Parked intake wake failed", { error });
+		}
+	}
+
+	/** Forget rows whose message is too old by now to get a turn. */
+	private forgetOldParkedIntake(): void {
+		const oldest = this.now() - INTAKE_MAX_AGE_MS;
+		for (const [missingId, parked] of this.parkedIntake) {
+			if (parked.parkedAtMs < oldest) this.parkedIntake.delete(missingId);
+		}
 	}
 
 	/**
@@ -1859,10 +2001,7 @@ export class RelayProcessor {
 					threadId,
 					targetSiteId: row.target_site_id,
 				});
-				// Queue only what runLocalThreadLoop will claim; it refuses other threads.
-				if (this.threadExecutor && findThreadById(this.db, threadId)?.agent_id === null) {
-					enqueueMessage(this.db, messageId, threadId);
-				}
+				this.queueIntakeMessage(threadId, messageId);
 				payloads.push(parsed.value);
 			}
 			return payloads;
@@ -3169,62 +3308,50 @@ export class RelayProcessor {
 	}
 
 	/**
-	 * Look up which host runs a given platform connector by querying the synced
-	 * hosts.platforms column. Returns the site_id or null if no host advertises
-	 * that platform. This is the single source of truth for cross-host platform
-	 * routing — all intake, process, and deliver paths call this instead of
-	 * checking the in-process connector registry.
+	 * The sender of an `intake` row that reached this host within the liveness window.
+	 * It was connected then, even if its heartbeat is still behind in the changelog
+	 * (#1001). The row's local insert time decides, so a row that waited here proves
+	 * nothing about its sender now.
 	 */
-	private findPlatformHost(platform: string): string | null {
-		try {
-			const rows = this.db
-				.query<{ site_id: string; platforms: string }, []>(
-					"SELECT site_id, platforms FROM hosts WHERE deleted = 0 AND platforms IS NOT NULL",
-				)
-				.all();
-			for (const row of rows) {
-				try {
-					const platforms = JSON.parse(row.platforms) as string[];
-					if (Array.isArray(platforms) && platforms.includes(platform)) {
-						return row.site_id;
-					}
-				} catch {
-					// Corrupted JSON — skip this host
-				}
-			}
-		} catch {
-			// Table missing or other DB error — fall through
-		}
-		return null;
+	private justConnectedSender(entry: RelayInboxEntry): string | undefined {
+		const arrivedAt = getDurableWork(this.db, entry.id)?.created_at ?? null;
+		const fresh = isHostFresh({ modified_at: arrivedAt, online_at: null }, this.now());
+		return fresh ? entry.source_site_id : undefined;
 	}
 
 	/**
 	 * Select the best host to process an intake message.
-	 * Tiers (in order): platform affinity → thread affinity → model match → tool match → least-loaded fallback.
+	 * Tiers (in order): platform affinity → thread affinity → model match → tool match → first live host.
+	 *
+	 * Every tier picks from the same live hosts: this one, the sender of a row that just
+	 * arrived ({@link justConnectedSender}), and peers whose heartbeat is fresh
+	 * ({@link isHostFresh}). With no other candidate the message runs here (#1001).
 	 */
-	private selectIntakeHost(threadId: string, platform?: string): string | null {
+	private selectIntakeHost(threadId: string, platform?: string, liveSender?: string): string {
+		const hosts = listIntakeHostCandidates(this.db).filter(
+			(host) =>
+				host.site_id === this.siteId ||
+				host.site_id === liveSender ||
+				isHostFresh(host, this.now()),
+		);
+
 		// Tier 0: Platform affinity — if the intake specifies a platform, route to
 		// the host that advertises it so platform tools are available locally.
 		if (platform) {
-			const platformHost = this.findPlatformHost(platform);
-			if (platformHost) return platformHost;
+			for (const host of hosts) {
+				if (!host.platforms) continue;
+				try {
+					const platforms = JSON.parse(host.platforms) as unknown;
+					if (Array.isArray(platforms) && platforms.includes(platform)) return host.site_id;
+				} catch {
+					// Corrupted JSON — skip this host
+				}
+			}
 		}
 
 		// Tier 1: Thread affinity — use host that most recently processed this thread
 		const affinityHost = this.threadAffinityMap.get(threadId);
-		if (affinityHost) {
-			try {
-				const alive = this.db
-					.query<{ site_id: string }, [string]>(
-						"SELECT site_id FROM hosts WHERE site_id = ? AND deleted = 0",
-					)
-					.get(affinityHost);
-				if (alive) return alive.site_id;
-			} catch {
-				// Table missing or other error — fall through
-			}
-			// Affinity host gone — fall through
-		}
+		if (affinityHost && hosts.some((host) => host.site_id === affinityHost)) return affinityHost;
 
 		// Tier 2: Model match — use threads.model_hint (authoritative model preference)
 		try {
@@ -3235,12 +3362,8 @@ export class RelayProcessor {
 				.get(threadId);
 
 			if (threadHint?.model_hint) {
-				const hosts = this.db
-					.query<{ site_id: string; models: string }, []>(
-						"SELECT site_id, models FROM hosts WHERE deleted = 0 AND models IS NOT NULL",
-					)
-					.all();
 				for (const host of hosts) {
+					if (!host.models) continue;
 					const modelsResult = parseJsonSafe(hostModelsSchema, host.models, "Tier 2 models");
 					if (!modelsResult.ok) {
 						this.logger.warn(
@@ -3279,12 +3402,6 @@ export class RelayProcessor {
 		}
 
 		if (threadTools.length > 0) {
-			const hosts = this.db
-				.query<{ site_id: string; mcp_tools: string | null }, []>(
-					"SELECT site_id, mcp_tools FROM hosts WHERE deleted = 0",
-				)
-				.all();
-
 			let bestHost: string | null = null;
 			let bestScore = 0;
 			for (const host of hosts) {
@@ -3308,12 +3425,7 @@ export class RelayProcessor {
 		}
 
 		// Tier 4: fallback to the first live host.
-		const anyHost = this.db
-			.query<{ site_id: string }, []>(
-				"SELECT site_id FROM hosts WHERE deleted = 0 ORDER BY site_id ASC LIMIT 1",
-			)
-			.get();
-		return anyHost?.site_id ?? null;
+		return hosts[0]?.site_id ?? this.siteId;
 	}
 
 	/**

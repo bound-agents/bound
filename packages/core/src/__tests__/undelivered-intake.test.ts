@@ -5,8 +5,13 @@ import {
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
 	deadLetterExpiredDurableWork,
+	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	insertDurableWork,
+	parkIntakeAwaitingSync,
 	reclassifyTransferExhaustedDeadLetters,
+	redriveDeadLetterDurableWork,
+	reopenIntakeAwaitingSync,
+	restartIntakeTransferWait,
 	TRANSFER_EXHAUSTED_LAST_ERROR,
 	takeUndeliveredIntake,
 } from "../durable-work";
@@ -22,6 +27,11 @@ const SENT_SINCE = ago(15 * 60);
 let db: Database;
 beforeEach(() => {
 	db = createCoreTestDb();
+	db.run(
+		`INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted)
+		 VALUES ('t', 'u', 'platform', 'here', ?, ?, ?, 0)`,
+		[NOW, NOW, NOW],
+	);
 });
 afterEach(() => {
 	db.close();
@@ -52,7 +62,7 @@ function seed(id: string, options: Seed = {}): void {
 		id,
 		target_site_id: PEER,
 		kind: options.kind ?? "intake",
-		payload: JSON.stringify({ message_id: `m-${id}` }),
+		payload: JSON.stringify({ thread_id: "t", message_id: `m-${id}` }),
 		idempotency_key: `key:${id}`,
 		expires_at: options.expiresAt ?? ago(60),
 	});
@@ -158,6 +168,30 @@ describe("takeUndeliveredIntake", () => {
 		expect(take()).toEqual([]);
 	});
 
+	it("gives a redriven relay a fresh deadline, and leaves other kinds alone (#1001)", () => {
+		seed("redriven", dead(TRANSFER_EXHAUSTED_LAST_ERROR));
+		seed("tool", { ...dead(TRANSFER_EXHAUSTED_LAST_ERROR), kind: "tool_call" });
+		expect(reclassifyTransferExhaustedDeadLetters(db, PEER, 15 * 60_000, NOW)).toBe(2);
+		expect(getDurableWork(db, "redriven")?.expires_at).toBe("2026-01-01T01:05:00.000Z");
+		expect(getDurableWork(db, "tool")?.expires_at).toBe("2026-01-08T00:00:00.000Z");
+		expect(take("2026-01-01T01:05:00.000Z")).toEqual(["redriven"]);
+	});
+
+	it("can take an operator's redrive once that relay expires too (#1001)", () => {
+		seed("failed", dead("handler threw"));
+		expect(redriveDeadLetterDurableWork(db, "failed", ago(1))).toBe(true);
+		deadLetterExpiredDurableWork(db, NOW);
+		expect(take()).toEqual(["failed"]);
+	});
+
+	it("waits again after a resend, but not without end (#1001)", () => {
+		seed("resent", { state: "transferring", expiresAt: ago(60) });
+		seed("flapping", { state: "transferring", expiresAt: ago(121) });
+		expect(restartIntakeTransferWait(db, ["resent", "flapping"], NOW)).toBe(1);
+		expect(take()).toEqual(["flapping"]);
+		expect(take("2026-01-01T01:00:30.000Z")).toEqual(["resent"]);
+	});
+
 	it("judges age by the message, however recently the relay failed", () => {
 		const old = ago(3 * 60 * 60);
 		seed("old-pending", { sentAt: old });
@@ -172,9 +206,52 @@ describe("takeUndeliveredIntake", () => {
 		});
 	});
 
-	it("falls back to the row's own age when the message is not here", () => {
-		seed("recent", { sentAt: null });
-		seed("old", { sentAt: null, createdAt: ago(3 * 60 * 60) });
-		expect(take()).toEqual(["recent"]);
+	it("leaves a relay whose message or thread is not here yet (#1001)", () => {
+		seed("no-message", { sentAt: null });
+		seed("held", { ...dead(INTAKE_AWAITING_SYNC_LAST_ERROR), sentAt: null });
+		expect(take()).toEqual([]);
+		seed("no-thread");
+		seed("held-no-thread", dead(INTAKE_AWAITING_SYNC_LAST_ERROR));
+		db.run("UPDATE threads SET id = 'other'");
+		expect(take()).toEqual([]);
+		db.run("UPDATE threads SET id = 't', deleted = 1");
+		expect(take()).toEqual(["held-no-thread", "no-thread"]);
+	});
+
+	it("parks a claimed row without charging the attempt, for its claim only (#1001)", () => {
+		seed("held", { state: "processing" });
+		db.run("UPDATE durable_work SET attempt_count = 2");
+		expect(parkIntakeAwaitingSync(db, "held", "stale", NOW)).toBe(false);
+		expect(parkIntakeAwaitingSync(db, "held", "token", NOW)).toBe(true);
+		expect(getDurableWork(db, "held")).toMatchObject({
+			claim_state: "dead_letter",
+			claim_token: null,
+			last_error: INTAKE_AWAITING_SYNC_LAST_ERROR,
+			attempt_count: 1,
+			dead_lettered_at: NOW,
+			expires_at: "2026-01-08T01:00:00.000Z",
+		});
+	});
+
+	it("reopens only named parked rows whose thread and message are here (#1001)", () => {
+		seed("ready", dead(INTAKE_AWAITING_SYNC_LAST_ERROR));
+		seed("unnamed", dead(INTAKE_AWAITING_SYNC_LAST_ERROR));
+		seed("no-message", { ...dead(INTAKE_AWAITING_SYNC_LAST_ERROR), sentAt: null });
+		seed("failed", dead("handler threw"));
+		const ids = ["ready", "no-message", "failed"];
+		db.run("UPDATE threads SET id = 'other'");
+		expect(reopenIntakeAwaitingSync(db, ids, NOW)).toBe(0);
+		db.run("UPDATE threads SET id = 't'");
+		expect(reopenIntakeAwaitingSync(db, ids, NOW)).toBe(1);
+		expect(reopenIntakeAwaitingSync(db, ids, NOW)).toBe(0);
+		expect(getDurableWork(db, "ready")).toMatchObject({
+			claim_state: "pending",
+			last_error: null,
+			dead_lettered_at: null,
+			expires_at: "2026-01-01T01:05:00.000Z",
+		});
+		for (const id of ["unnamed", "no-message", "failed"]) {
+			expect(getDurableWork(db, id)?.claim_state).toBe("dead_letter");
+		}
 	});
 });
