@@ -5,8 +5,8 @@ import type { ToolCallRequest, ToolDefinition } from "../types.js";
 
 /**
  * Behavioral coverage for {@link BoundClient} driven against a real
- * `Bun.serve` fake server bound to port 0 (an OS-assigned ephemeral port, per
- * CONTRIBUTING: the OS only hands out free ports so collisions are impossible).
+ * `Bun.serve` fake server bound to port 0 on 127.0.0.1 (an OS-assigned ephemeral
+ * port, per CONTRIBUTING). The hostname matters: see `startFakeServer`.
  *
  * The server records every HTTP request it sees (method, path, headers, parsed
  * body) and every raw WebSocket frame, and lets each test script the response
@@ -52,6 +52,9 @@ function startFakeServer(): FakeServer {
 
 	const server = Bun.serve({
 		port: 0,
+		// On macOS a wildcard bind can be given a port another process already holds on
+		// 127.0.0.1, and the client would then reach that process instead (#996).
+		hostname: "127.0.0.1",
 		async fetch(req, srv) {
 			const url = new URL(req.url);
 			// WS upgrade on /ws
@@ -1102,8 +1105,32 @@ describe("BoundClient WebSocket connect failure", () => {
 		const deadPort = fake.server.port;
 		await fake.stop();
 		const dead = new BoundClient(`http://127.0.0.1:${deadPort}`);
-		await expect(dead.connect()).rejects.toThrow(/WebSocket connection failed|Connection timeout/);
+		const failure = await dead.connect().then(
+			() => null,
+			(e: Error) => e,
+		);
 		dead.disconnect();
+		expect(failure?.message).toBe("WebSocket connection failed");
+		// The cause names the address and the socket's own reason (#996).
+		expect(String((failure?.cause as Error | undefined)?.message)).toContain(
+			`127.0.0.1:${deadPort}`,
+		);
+	});
+
+	it("the fake server owns its loopback port, so no other listener can answer for it (#996)", () => {
+		let intruder: Server | null = null;
+		try {
+			intruder = Bun.serve({
+				port: fake.server.port,
+				hostname: "127.0.0.1",
+				fetch: () => new Response("other", { status: 404 }),
+			});
+		} catch {
+			/* the bind is refused */
+		}
+		const shadowed = intruder !== null;
+		intruder?.stop(true);
+		expect(shadowed).toBe(false);
 	});
 });
 

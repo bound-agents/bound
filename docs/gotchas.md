@@ -216,6 +216,10 @@ Declaring an explicit `trustedDependencies` array in root `package.json` replace
 
 `bun test packages/cli` prints `bound init` stdout during passing runs; check the process exit code rather than grepping stdout for clean output.
 
+### Test servers must bind the address the client dials
+
+`Bun.serve({ port: 0 })` without a `hostname` binds the wildcard address. On macOS the kernel can assign it an ephemeral port that another process already holds on `127.0.0.1`, and connections to `127.0.0.1:<port>` then reach that other process. The test sees an unexpected 404, 500, or `ECONNRESET`, or a WebSocket that fails before it opens. The chance grows with the number of loopback listeners on the machine. Pass `hostname: "127.0.0.1"` and dial `127.0.0.1`.
+
 ### global.fetch pollution in tests
 
 Tests that stub `global.fetch` must save the original function and restore it in `afterEach` / `afterAll`, or subsequent tests in the same worker fail with unrelated network errors.

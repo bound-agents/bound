@@ -456,13 +456,20 @@ export class BoundClient {
 				resolve();
 			};
 
-			const onError = () => {
+			const onError: BoundClientEvents["error"] = (err) => {
 				// Only reject on errors that happen before the connection is
 				// established.  After the socket opens, errors are non-fatal
 				// (the reconnect loop handles them).
 				if (this._connectionState !== "connected") {
 					cleanup();
-					reject(new Error("WebSocket connection failed"));
+					// Bun and Node put the URL and reason on the event; browsers hide both.
+					const reason = "message" in err ? err.message : undefined;
+					reject(
+						new Error(
+							"WebSocket connection failed",
+							reason ? { cause: new Error(String(reason)) } : undefined,
+						),
+					);
 				}
 			};
 
