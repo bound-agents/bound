@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { BoundClient } from "@bound/client";
 import { Box, type DOMElement, useBoxMetrics } from "ink";
 import type React from "react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { ApprovalQueue } from "../mcp/approval";
 import { ElicitationQueue } from "../mcp/elicitation";
 import type { McpServerManager } from "../mcp/manager";
@@ -14,6 +14,8 @@ import { emitFullscreenMouse, type SgrMouseEvent } from "../tui/util/fullscreen"
 import { createFullscreenStdout } from "../tui/util/fullscreen-stdout";
 import { BOUNDLESS_INK_RENDER_OPTIONS } from "../tui/util/ink-render-options";
 import { ChatView, type ChatViewProps } from "../tui/views/ChatView";
+import { InspectorView } from "../tui/views/InspectorView";
+import { PickerView } from "../tui/views/PickerView";
 import { flushEffects, mountTerminal } from "./ink-terminal-harness";
 import { messageFixture as msg, toolCall, toolResult } from "./tui-message-fixtures";
 import { VtScreen } from "./vt-screen";
@@ -189,8 +191,13 @@ function mountApp(messages: ReturnType<typeof links>) {
 	return { ...t, queues, emit };
 }
 
-/** The cards above ChatView as App lays them out, with a clipboard the test can read. */
+/**
+ * The cards above ChatView and the views that replace it, as App lays them out,
+ * with a clipboard the test can read.
+ */
 function CardsAndChat({ queues, chat }: { queues: Queues; chat: ChatViewProps }) {
+	const [view, setView] = useState<"chat" | "model" | "thread" | "messages">("chat");
+	const back = () => setView("chat");
 	const elicitationOpen = useElicitationCurrent(queues.elicitations) !== null;
 	const approvalOpen = useApprovalCurrent(queues.approvals) !== null;
 	const promptRef = useRef<DOMElement>(null);
@@ -199,12 +206,27 @@ function CardsAndChat({ queues, chat }: { queues: Queues; chat: ChatViewProps })
 	const promptRows = open && metrics.hasMeasured ? metrics.height : 0;
 	const { rows } = useTerminalSize();
 	return (
-		<Box flexDirection="column" maxHeight={promptRows + 2 < rows ? rows - 1 : undefined}>
+		<Box
+			flexDirection="column"
+			maxHeight={view === "chat" && promptRows + 2 < rows ? rows - 1 : undefined}
+		>
 			<Box ref={promptRef} flexDirection="column" flexShrink={0}>
 				<ApprovalPrompt queue={queues.approvals} maxRows={20} drawnRows={promptRows} />
 				<ElicitationPrompt queue={queues.elicitations} isActive={!approvalOpen} />
 			</Box>
-			<ChatView {...chat} inputCaptured={open} reservedRows={promptRows} />
+			<ChatView
+				{...chat}
+				inputCaptured={open}
+				reservedRows={promptRows}
+				active={view === "chat"}
+				onModelPicker={() => setView("model")}
+				onAttachThread={() => setView("thread")}
+				onInspect={() => setView("messages")}
+			/>
+			{(view === "model" || view === "thread") && (
+				<PickerView mode={view} client={null} onSelect={back} onCancel={back} />
+			)}
+			{view === "messages" && <InspectorView messages={chat.messages} onClose={back} />}
 		</Box>
 	);
 }
@@ -667,3 +689,105 @@ describe.each(["following the bottom", "scrolled up"])(
 		});
 	},
 );
+
+/** Every way to a view that takes the mouse from the transcript, and the key that leaves it. */
+const VIEWS: Array<[string, { keys: string[]; title: string; close: string }]> = [
+	["the result inspector", { keys: ["\u001Bi"], title: "· full output", close: "q" }],
+	["the Yard inspector", { keys: ["\u000F"], title: "Yard & aux inspector", close: "q" }],
+	["the model picker", { keys: ["/model", "\r"], title: "Select Model", close: "\u001B" }],
+	["the thread picker", { keys: ["/attach", "\r"], title: "Select Thread", close: "\u001B" }],
+	["the message inspector", { keys: ["/inspect", "\r"], title: "Inspector —", close: "\u001B" }],
+];
+
+describe.each(VIEWS)("%s opens while the mouse button is down (#1027)", (_name, view) => {
+	async function start() {
+		const t = mountChat([...withResult(), ...links(24, 60)]);
+		await t.waitFor(url(59));
+		const { page, x, y } = linkCell(t);
+		const from = column(t, y, "see");
+		const to = from + text(page).length - 1;
+		const open = async () => {
+			for (const key of view.keys) await t.press(key);
+			await t.waitFor(view.title);
+			await t.settle();
+		};
+		const close = async () => {
+			await t.press(view.close);
+			await t.waitGone(view.title);
+			await t.waitFor(url(page));
+			await t.settle();
+		};
+		const startDrag = async () => {
+			await mouse(down(from, y), drag(to, y));
+			await expect.poll(() => t.highlighted(url(page))).toBe(true);
+		};
+		return { t, page, x, y, from, to, open, close, startDrag };
+	}
+
+	it("a drag released in the view leaves no highlight and copies nothing", async () => {
+		const { t, page, x, y, to, open, close, startDrag } = await start();
+		await startDrag();
+		await open();
+		await mouse(up(to, y));
+		await close();
+		expect(t.highlighted(url(page))).toBe(false);
+		await mouse(drag(x, y - 3), up(x, y - 3));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a drag released after the view closed copies nothing", async () => {
+		const { t, page, x, y, open, close, startDrag } = await start();
+		await startDrag();
+		await open();
+		await close();
+		await mouse(drag(x, y - 3), up(x, y - 3));
+		expect(t.copied).toEqual([]);
+		expect(t.highlighted(url(page))).toBe(false);
+	});
+
+	it("a press in the view released after it closed copies nothing from the old drag", async () => {
+		const { t, y, to, open, close, startDrag } = await start();
+		await startDrag();
+		await open();
+		await mouse(up(to, y), down(40, y - 3));
+		await close();
+		await mouse(up(40, y - 3));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("a press before the view and a release after it are not a click", async () => {
+		const { t, x, y, open, close } = await start();
+		await mouse(down(x, y));
+		await open();
+		await close();
+		await mouse(up(x, y));
+		expect(t.copied).toEqual([]);
+	});
+
+	it("the next drag and the next click work", async () => {
+		const { t, page, x, y, from, to, open, close, startDrag } = await start();
+		await startDrag();
+		await open();
+		await close();
+		await mouse(down(from, y), drag(to, y), up(to, y));
+		await click(x, y);
+		expect(t.copied).toEqual([text(page), url(page)]);
+	});
+});
+
+it.each(VIEWS.slice(0, 2))("%s keeps the highlight of a finished drag (#1027)", async (_, view) => {
+	const t = mountChat([...withResult(), ...links(24, 60)]);
+	await t.waitFor(url(59));
+	const { page, y } = linkCell(t);
+	const from = column(t, y, "see");
+	const to = from + text(page).length - 1;
+	await mouse(down(from, y), drag(to, y), up(to, y));
+	expect(t.copied).toEqual([text(page)]);
+	await t.press(view.keys[0]);
+	await t.waitFor(view.title);
+	await t.press(view.close);
+	await t.waitGone(view.title);
+	await t.settle();
+	expect(t.highlighted(url(page))).toBe(true);
+	expect(t.copied).toHaveLength(1);
+});

@@ -1400,9 +1400,14 @@ export function ChatView({
 	// Mouse (primary scroll + drag-to-select): reports arrive from the
 	// fullscreen stdin proxy, never through useInput (Ink drops key-less CSI).
 	useLayoutEffect(() => {
-		if (!active || overlayOpen) return;
-		return onFullscreenMouse(handleMouseEvents);
-	}, [active, overlayOpen, handleMouseEvents]);
+		if (active && !overlayOpen) return onFullscreenMouse(handleMouseEvents);
+		// The view that took over gets the release, so the gesture ends here (#1027).
+		// A half-made drag drops its highlight; a finished one keeps it.
+		pressRef.current = null;
+		if (!draggingRef.current) return;
+		draggingRef.current = false;
+		setSelection(null);
+	}, [active, overlayOpen, handleMouseEvents, setSelection]);
 	useInput(
 		(input, key) => {
 			const lines = fullscreenLinesRef.current;
