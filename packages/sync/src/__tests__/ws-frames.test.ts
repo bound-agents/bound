@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { encryptBody } from "../encryption.js";
 import {
 	type ChangelogAckPayload,
@@ -178,6 +178,25 @@ describe("ws-frames module", () => {
 					expect(decodeFrame(frame, symmetricKey).ok).toBe(false);
 				}
 			});
+		});
+
+		it("decodes a received Buffer without copying its body element by element (#964)", () => {
+			const payload: ChangelogAckPayload = { cursor: "x".repeat(4096) };
+			const sent = encodeFrame(WsMessageType.CHANGELOG_ACK, payload, symmetricKey);
+			// Sockets deliver Buffers, possibly inside a larger allocation.
+			const received = Buffer.concat([Buffer.alloc(3), sent]).subarray(3);
+			const before = Buffer.from(received);
+			// The cipher copies its input with Uint8Array.from, which walks a Buffer through its iterator.
+			const from = spyOn(Uint8Array, "from");
+			try {
+				expect(decodeFrame(received, symmetricKey)).toMatchObject({ ok: true, value: { payload } });
+				const inputs = from.mock.calls.map(([input]) => input as unknown);
+				expect(inputs.length).toBeGreaterThan(0);
+				expect(inputs.filter((input) => Buffer.isBuffer(input))).toHaveLength(0);
+			} finally {
+				from.mockRestore();
+			}
+			expect(received.equals(before)).toBe(true);
 		});
 
 		describe("Robustness tests", () => {

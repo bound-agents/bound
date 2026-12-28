@@ -25,5 +25,9 @@ export function decryptBody(
 	symmetricKey: Uint8Array,
 ): Uint8Array {
 	const cipher = xchacha20poly1305(symmetricKey, nonce);
-	return cipher.decrypt(ciphertext);
+	// Sockets deliver Buffers. The cipher copies its input with Uint8Array.from, which walks a
+	// Buffer element by element but copies a plain Uint8Array in bulk, so pass a plain view.
+	return cipher.decrypt(
+		new Uint8Array(ciphertext.buffer, ciphertext.byteOffset, ciphertext.byteLength),
+	);
 }

@@ -193,7 +193,11 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 					target: stations[1].ref,
 					target_path: targetPath,
 				},
-				timeoutMs: 10_000,
+				// Only this test's limit. The 8 MiB copy took about 1.2 s on a developer Mac, and its
+				// slowest relay step took 14 times longer on a CI Mac (#964). All steps that slow would
+				// need about 17 s. The limit stays below the transport's 30 s sweep, which could resend a
+				// stranded row and hide a stall. A lost answer still fails here.
+				timeoutMs: 25_000,
 			});
 		mark("copy started");
 		const result = await copyTo("nested/output.bin");
@@ -241,4 +245,4 @@ it("copies between spoke satellites through the hub, preserving guards and recla
 		// Windows runs are the slow ones; their log keeps the timing of passing copies too.
 		if (process.platform === "win32") console.log(timeline.join("\n"));
 	}
-}, 35_000);
+}, 60_000);
