@@ -1000,13 +1000,22 @@ export function listLiveMessageProjectionByThreadSince(
  * is the durable handoff a caller polls when it dispatched a client tool and
  * needs the answer inline rather than via a loop re-wake. Newest row wins:
  * `call_id`s are only unique within a turn, not across a thread's lifetime.
+ * `callMessage` limits it to results that name that call, or that name none when null (#1021).
  */
 export function findToolResultByThreadAndCallId(
 	db: Database,
 	threadId: string,
 	callId: string,
+	callMessage?: string | null,
 ): { content: string; exit_code: number | null } | null {
-	return getOne(db, latestLiveToolResult(threadId, callId).select(["content", "exit_code"]));
+	let q = latestLiveToolResult(threadId, callId).select(["content", "exit_code"]);
+	if (callMessage !== undefined) q = q.where(namesCall(callMessage));
+	return getOne(db, q);
+}
+
+/** The `tool_call` row that a result names is `callMessage`, or it names none when null (#1016). */
+function namesCall(callMessage: string | null) {
+	return sql<boolean>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.call_message') END IS ${callMessage}`;
 }
 
 /**
@@ -1327,8 +1336,16 @@ function liveToolResults(threadId: string, callId: string) {
 		.where("deleted", "=", 0);
 }
 
-/** Every `tool_result` row stored for a call id, deleted ones included (#884). */
-export function countToolResultRows(db: Database, threadId: string, callId: string): number {
+/**
+ * The `tool_result` rows stored for a call id, deleted ones included (#884), that name the call
+ * `callMessage`, or that name none when it is null (#1021).
+ */
+export function countToolResultRows(
+	db: Database,
+	threadId: string,
+	callId: string,
+	callMessage: string | null,
+): number {
 	const row = getOne(
 		db,
 		queryBuilder
@@ -1336,7 +1353,8 @@ export function countToolResultRows(db: Database, threadId: string, callId: stri
 			.select((eb) => eb.fn.countAll<number>().as("count"))
 			.where("thread_id", "=", threadId)
 			.where("role", "=", "tool_result")
-			.where("tool_name", "=", callId),
+			.where("tool_name", "=", callId)
+			.where(namesCall(callMessage)),
 	);
 	return row?.count ?? 0;
 }

@@ -117,6 +117,8 @@ export const VALID_TRANSITIONS: Record<AgentLoopState, readonly AgentLoopState[]
 export interface DispatchSpanTracker {
 	/** `dispatchId` tells calls that share a call ID apart; it defaults to the call ID (#1016). */
 	openDispatch(threadId: string, callId: string, toolName: string, dispatchId?: string): Context;
+	/** Ends the span of a call whose result the loop itself receives (#1021). */
+	closeDispatch(dispatchId: string, status?: "ok" | "error", reason?: string): void;
 }
 
 export interface AgentLoopConfig {

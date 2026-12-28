@@ -5,6 +5,7 @@
 
 import type { Message } from "@bound/shared";
 import { extractToolUseIds } from "../tool-pair-sanitize";
+import { answeredCall } from "../tool-pair-sanitize/sanitize";
 
 export interface SubstitutePurgedMessagesParams {
 	messages: ReadonlyArray<Message>;
@@ -69,11 +70,16 @@ export function substitutePurgedMessages(params: SubstitutePurgedMessagesParams)
 	//      (b) positional — no usable id (legacy rows where either side
 	//          predates ContentBlock[] persistence): pair with the
 	//          nearest PRECEDING tool_call.
+	//    A result that names its call (#1016) goes to that call when its id is declared
+	//    here, or to none if that call is absent: with a reused id, rule (a) alone would
+	//    give every result to the last call (#1021).
 	const toolCallToResults = new Map<string, string[]>();
 	const toolResultToCall = new Map<string, string>();
 	const callMsgIdByToolUseId = new Map<string, string>();
+	const callMsgIds = new Set<string>();
 	for (const m of messages) {
 		if (m.role !== "tool_call") continue;
+		callMsgIds.add(m.id);
 		for (const tuId of extractToolUseIds(m.content)) {
 			callMsgIdByToolUseId.set(tuId, m.id);
 		}
@@ -86,7 +92,9 @@ export function substitutePurgedMessages(params: SubstitutePurgedMessagesParams)
 		}
 		if (m.role !== "tool_result") continue;
 		const idMatchedCall = m.tool_name ? callMsgIdByToolUseId.get(m.tool_name) : undefined;
-		const callId = idMatchedCall ?? nearestPrecedingCallId;
+		const named = idMatchedCall === undefined ? null : answeredCall(m);
+		if (named !== null && !callMsgIds.has(named)) continue;
+		const callId = named ?? idMatchedCall ?? nearestPrecedingCallId;
 		if (callId === undefined) continue; // orphan result — Stage 3 stubs it
 		toolResultToCall.set(m.id, callId);
 		const siblings = toolCallToResults.get(callId);

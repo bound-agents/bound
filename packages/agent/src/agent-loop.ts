@@ -1,5 +1,4 @@
 import {
-	countToolResultRows,
 	DEFAULT_MODEL_HINT,
 	isThreadHistoryUnchanged,
 	listLiveMessageDeltaByThreadSince,
@@ -905,22 +904,22 @@ export class MainAgentLoop extends BoundAgentLoop {
 	/**
 	 * A rebuilt frame reads rows, so a relayed result whose row has not synced
 	 * yet comes back as a repair stub. Put the real result back, but only while no
-	 * new row exists for the call. A stub also appears when the row was deleted or
-	 * sorts before its call, and then the row's state must win.
+	 * row exists for the call. A stub also appears when the row was deleted or
+	 * sorts before its call, and then the row's state must win. The stub's ID holds
+	 * its call's row, so calls that share an ID are told apart (#1021).
 	 */
 	private restoreUnsyncedResults(messages: LLMMessage[]): void {
-		const pending = [...this.remotelyPersistedResults].reverse();
-		// Newest first: providers may reuse a call id in a later response.
-		for (let i = messages.length - 1; i >= 0 && pending.length > 0; i--) {
-			const message = messages[i];
-			const callId = message.tool_use_id;
-			if (message.role !== "tool_result" || !callId) continue;
-			const at = pending.findIndex((r) => r.message.tool_use_id === callId);
-			if (at < 0) continue;
-			const [result] = pending.splice(at, 1);
-			if (!getMessageSourceId(message)?.startsWith("synthetic-")) continue;
-			const rows = countToolResultRows(this.ctx.db, this.config.threadId, callId);
-			if (rows <= result.rowsBefore) messages[i] = result.message;
+		const arrived = this.findArrivedResults();
+		const pending = this.remotelyPersistedResults.filter((result) => !arrived.has(result));
+		if (pending.length === 0) return;
+		for (const [i, message] of messages.entries()) {
+			if (message.role !== "tool_result") continue;
+			const source = getMessageSourceId(message);
+			if (!source?.startsWith("synthetic-")) continue;
+			const result = pending.find(
+				(r) => r.message.tool_use_id === message.tool_use_id && source.includes(r.callMessage),
+			);
+			if (result) messages[i] = result.message;
 		}
 	}
 

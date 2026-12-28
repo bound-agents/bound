@@ -554,14 +554,18 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	/**
 	 * Results this run relayed whose rows another host wrote; they may not have
-	 * synced here yet. `rowsBefore` counts the rows already stored for the call id
-	 * when it was relayed, so a reused id's older rows are not taken for this one.
+	 * synced here yet. A row that names `callMessage` is the result's own (#1021). An older
+	 * host names no call: `rowsBefore` counts the unnamed rows already stored for the call
+	 * id when it was relayed, so a reused id's older rows are not taken for this one.
 	 * `content` is the result text as relayed, to compare with the row on arrival.
+	 * `arrivedAs` is the match that the last check found; see {@link findArrivedResults}.
 	 */
 	protected remotelyPersistedResults: Array<{
 		message: import("@bound/llm").LLMMessage;
+		callMessage: string;
 		content: string;
 		rowsBefore: number;
+		arrivedAs?: string | null;
 	}> = [];
 
 	/** Newest message edit the accepted frame already reflects. */
@@ -782,20 +786,69 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	/**
 	 * Stop tracking relayed results whose rows have arrived; later edits to them are
 	 * recorded. Recovery and row pulls can insert a row already redacted or deleted,
-	 * which records no edit, so returns whether any row differs from its result.
+	 * which records no edit, so returns whether the frame must be read again: a row differs
+	 * from its result, or counting cannot tell which row belongs to which result.
+	 *
+	 * A result matched by an unnamed row stays tracked while another one with its ID waits:
+	 * the row may be that one's, and the result's own named row may still come (#1021).
 	 */
 	private settleArrivedRelayedResults(): boolean {
 		const { db } = this.ctx;
 		const { threadId } = this.config;
-		let differs = false;
+		const arrived = this.findArrivedResults();
+		const counted = new Map<string, number>();
+		const waiting = new Set<string>();
+		for (const result of this.remotelyPersistedResults) {
+			const callId = result.message.tool_use_id ?? "";
+			if (arrived.get(result) === null) counted.set(callId, (counted.get(callId) ?? 0) + 1);
+			if (!arrived.has(result)) waiting.add(callId);
+		}
+		let reread = false;
 		this.remotelyPersistedResults = this.remotelyPersistedResults.filter((result) => {
 			const callId = result.message.tool_use_id ?? "";
-			if (countToolResultRows(db, threadId, callId) <= result.rowsBefore) return true;
-			const row = findToolResultByThreadAndCallId(db, threadId, callId);
-			if (!row || capToolResultContent(row.content) !== result.content) differs = true;
-			return false;
+			const before = result.arrivedAs;
+			const named = arrived.get(result);
+			if (named !== before) {
+				result.arrivedAs = named;
+				const row = findToolResultByThreadAndCallId(db, threadId, callId, named);
+				if (
+					before === null ||
+					(named === null && (counted.get(callId) ?? 0) > 1) ||
+					!row ||
+					capToolResultContent(row.content) !== result.content
+				)
+					reread = true;
+			}
+			return named === undefined || (named === null && waiting.has(callId));
 		});
-		return differs;
+		return reread;
+	}
+
+	/**
+	 * The tracked results whose rows are stored here, deleted ones included, each with the
+	 * call its row names, or null for a row of an older host. Unnamed rows go to the results
+	 * in relay order, and a result with a named row takes none of them (#896, #1021). Every
+	 * check starts afresh, so a named row that comes later frees the unnamed one.
+	 */
+	protected findArrivedResults(): Map<
+		BoundAgentLoop["remotelyPersistedResults"][number],
+		string | null
+	> {
+		const arrived = new Map<BoundAgentLoop["remotelyPersistedResults"][number], string | null>();
+		const reserved = new Map<string, number>();
+		for (const result of this.remotelyPersistedResults) {
+			const callId = result.message.tool_use_id ?? "";
+			const count = (named: string | null) =>
+				countToolResultRows(this.ctx.db, this.config.threadId, callId, named);
+			if (count(result.callMessage) > 0) {
+				arrived.set(result, result.callMessage);
+				continue;
+			}
+			const before = Math.max(result.rowsBefore, reserved.get(callId) ?? 0);
+			reserved.set(callId, before + 1);
+			if (count(null) > before) arrived.set(result, null);
+		}
+		return arrived;
 	}
 
 	protected override async beforeTurn(turn: number, frame: BoundPreparedFrame): Promise<void> {
@@ -3946,17 +3999,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				// its expiry; without it both sides used the 300s inference budget, so a
 				// 15s probe on a stalled satellite hung for minutes and the producer's
 				// timeout raced the session host's verdict.
-				// Reserve each earlier result's ordinal, not a row plus a pending count:
-				// its row can already have arrived without being settled yet (#896).
-				const pendingForId = this.remotelyPersistedResults.filter(
-					(result) => result.message.tool_use_id === toolCall.id,
-				);
 				rowsBeforeRelay.set(
 					toolCall,
-					Math.max(
-						countToolResultRows(this.ctx.db, this.config.threadId, toolCall.id),
-						...pendingForId.map((result) => result.rowsBefore + 1),
-					),
+					countToolResultRows(this.ctx.db, this.config.threadId, toolCall.id, null),
 				);
 				const remoteResult = await this.relayDeferredClientTool(
 					toolCall,
@@ -3980,6 +4025,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					frame.messages.push(message);
 					this.remotelyPersistedResults.push({
 						message,
+						callMessage: this.toolCallMessageId ?? "",
 						content: resolved.result.content,
 						rowsBefore: rowsBeforeRelay.get(resolved.toolCall) ?? 0,
 					});
@@ -4098,9 +4144,20 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				? this.inferenceTimeoutMs
 				: sessionWaitMs * RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR +
 					RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS;
+		// The key names the call's message: under the ID alone, a later call that reuses it would
+		// be dropped as a repeat of the first request and wait out its whole budget (#1016).
+		// The span goes by it too, and ends here: the session host cannot close it (#1021).
+		const clientToolKey = ["client-tool", this.config.threadId, this.toolCallMessageId, toolCall.id]
+			.filter((part) => part !== undefined)
+			.join(":");
 		const tracker = this.config.handleMessageTracker;
 		const dispatchCtx = tracker
-			? (tracker.openDispatch(this.config.threadId, toolCall.id, toolCall.name) as Context)
+			? (tracker.openDispatch(
+					this.config.threadId,
+					toolCall.id,
+					toolCall.name,
+					clientToolKey,
+				) as Context)
 			: context.active();
 		const traceCarrier = context.with(dispatchCtx, () => injectTraceContext());
 		const workspace = findThreadWorkspaceRefString(this.ctx.db, this.config.threadId);
@@ -4116,11 +4173,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			...(target ? { target } : {}),
 			...(this.toolCallMessageId ? { call_message: this.toolCallMessageId } : {}),
 		};
-		// The key names the call's message: under the ID alone, a later call that reuses it would
-		// be dropped as a repeat of the first request and wait out its whole budget (#1016).
-		const clientToolKey = ["client-tool", this.config.threadId, this.toolCallMessageId, toolCall.id]
-			.filter((part) => part !== undefined)
-			.join(":");
 		let awaitId: string;
 		try {
 			const routed = context.with(dispatchCtx, () =>
@@ -4138,6 +4190,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (routed.path === "error") throw new Error(routed.reason);
 			awaitId = routed.id;
 		} catch (error) {
+			tracker?.closeDispatch(clientToolKey, "error", "relay_failed");
 			this.ctx.logger.error("[agent-loop] Failed to write client_tool relay request", {
 				tool: toolCall.name,
 				callId: toolCall.id,
@@ -4162,7 +4215,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		this.reportActivity();
 
 		const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-		let resolved: ClientResultOutcome | null;
+		// Undefined while the wait has not ended by itself, so also after it threw.
+		let resolved: ClientResultOutcome | null | undefined;
 		try {
 			resolved = await traceLoopWait(
 				"loop.client_tool_wait",
@@ -4183,6 +4237,13 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			);
 		} finally {
 			this.restorePhase(previousRelayState);
+			if (resolved && !resolved.isError) tracker?.closeDispatch(clientToolKey);
+			else {
+				let reason = resolved === null ? "timeout" : "relay_failed";
+				if (resolved) reason = "tool_error";
+				else if (this.aborted) reason = "aborted";
+				tracker?.closeDispatch(clientToolKey, "error", reason);
+			}
 		}
 
 		// The client's verdict (result or expiry) is progress either way.

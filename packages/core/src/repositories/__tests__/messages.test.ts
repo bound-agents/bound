@@ -702,8 +702,8 @@ describe("messages repository finders", () => {
 		seed(db, { id: "other", role: "tool_result", tool_name: "call_2" });
 		seed(db, { id: "not-a-result", role: "tool_call", tool_name: "call_1" });
 		softDelete(db, "messages", "r2", SITE);
-		expect(countToolResultRows(db, THREAD, "call_1")).toBe(2);
-		expect(countToolResultRows(db, "another-thread", "call_1")).toBe(0);
+		expect(countToolResultRows(db, THREAD, "call_1", null)).toBe(2);
+		expect(countToolResultRows(db, "another-thread", "call_1", null)).toBe(0);
 	});
 
 	// #201 — the inline client-tool resolver an aux (nested) loop uses. The WS

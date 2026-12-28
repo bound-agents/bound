@@ -11,6 +11,47 @@ const purgeSchema = z.object({
 	summary: z.string().optional().describe("Optional summary text for the purge"),
 });
 
+type CallRow = { id: string; thread_id: string; created_at: string };
+
+/**
+ * Finds the result of a call: the first that names it, else the next one in its thread that names
+ * none (#1021). Context assembly adds any further results. The results are read once for all calls.
+ */
+function resultFinder(db: ToolContext["db"], calls: CallRow[]) {
+	const threads = [...new Set(calls.map((call) => call.thread_id))];
+	const results = db
+		.prepare(
+			`SELECT id, thread_id, created_at,
+			        CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.call_message') END AS named
+			 FROM messages
+			 WHERE thread_id IN (${threads.map(() => "?").join(", ")}) AND role = 'tool_result'
+			 ORDER BY created_at ASC`,
+		)
+		.all(...threads) as Array<CallRow & { named: string | null }>;
+	const own = new Map<string, string>();
+	const unnamed = new Map<string, CallRow[]>(threads.map((thread) => [thread, []]));
+	for (const result of results) {
+		if (result.named === null) unnamed.get(result.thread_id)?.push(result);
+		else {
+			const key = `${result.thread_id}\0${result.named}`;
+			if (!own.has(key)) own.set(key, result.id);
+		}
+	}
+	return (call: CallRow): string | undefined => {
+		const named = own.get(`${call.thread_id}\0${call.id}`);
+		if (named !== undefined) return named;
+		const rows = unnamed.get(call.thread_id) ?? [];
+		let low = 0;
+		let high = rows.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (rows[middle].created_at > call.created_at) high = middle;
+			else low = middle + 1;
+		}
+		return rows[low]?.id;
+	};
+}
+
 export function createPurgeTool(ctx: ToolContext): RegisteredTool {
 	const toolSchema = defineToolSchema(
 		"purge",
@@ -69,27 +110,18 @@ export function createPurgeTool(ctx: ToolContext): RegisteredTool {
 					const targetSet = new Set(targetIds);
 					const placeholders = targetIds.map(() => "?").join(", ");
 					const targeted = ctx.db
-						.prepare(`SELECT id, role FROM messages WHERE id IN (${placeholders})`)
-						.all(...targetIds) as Array<{ id: string; role: string }>;
+						.prepare(
+							`SELECT id, thread_id, created_at FROM messages WHERE id IN (${placeholders}) AND role = 'tool_call'`,
+						)
+						.all(...targetIds) as CallRow[];
 
 					const additionalIds: string[] = [];
-					for (const msg of targeted) {
-						if (msg.role === "tool_call") {
-							// Find the paired tool_result that immediately follows this tool_call
-							const paired = ctx.db
-								.prepare(
-									`SELECT id FROM messages
-										 WHERE thread_id = (SELECT thread_id FROM messages WHERE id = ?)
-										   AND role = 'tool_result'
-										   AND created_at > (SELECT created_at FROM messages WHERE id = ?)
-										 ORDER BY created_at ASC LIMIT 1`,
-								)
-								.get(msg.id, msg.id) as { id: string } | null;
-
-							if (paired && !targetSet.has(paired.id)) {
-								additionalIds.push(paired.id);
-								targetSet.add(paired.id);
-							}
+					const findResult = targeted.length > 0 ? resultFinder(ctx.db, targeted) : null;
+					for (const call of targeted) {
+						const paired = findResult?.(call);
+						if (paired && !targetSet.has(paired)) {
+							additionalIds.push(paired);
+							targetSet.add(paired);
 						}
 					}
 

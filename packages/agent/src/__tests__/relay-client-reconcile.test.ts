@@ -137,4 +137,23 @@ describe("reconcileRelayedClientResults (#788)", () => {
 		expect(row.exit_code).toBe(1);
 		expect(JSON.parse(row.metadata)[RELAY_CLIENT_PENDING_KEY]).toEqual({ await_id: "req-none" });
 	});
+
+	it("settles only the call that the synced row names when calls share an ID (#1021)", () => {
+		for (const call of ["A", "B"]) {
+			placeholder(call, `req-${call}`);
+			db.run(
+				"UPDATE messages SET tool_name = 'shared', metadata = json_set(metadata, '$.call_message', ?) WHERE id = ?",
+				[call, `row-${call}`],
+			);
+		}
+		const later = new Date(Date.now() + 1000).toISOString();
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted, exit_code, metadata) VALUES ('session-row', ?, 'tool_result', 'ANSWER-A', 'shared', ?, ?, 'MSI', 0, 0, '{\"call_message\":\"A\"}')",
+			[THREAD, later, later],
+		);
+		reconcileRelayedClientResults(db, SITE, THREAD);
+		const content = (id: string) => rows("shared").find((r) => r.id === id)?.content;
+		expect(content("row-A")).toBe("ANSWER-A");
+		expect(content("row-B")).toContain("outcome is unknown");
+	});
 });
