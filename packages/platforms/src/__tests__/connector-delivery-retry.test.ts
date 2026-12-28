@@ -3,7 +3,7 @@
 
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { applySchema, insertDurableWork, insertRow } from "@bound/core";
+import { applySchema, insertDurableWork, insertRow, pruneConsumedDurableWork } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
 import type { Client } from "@modelcontextprotocol/client";
 import { createConnectorHandle, getConnectorHandle } from "../connector-handle.js";
@@ -61,7 +61,7 @@ for (const relayed of [false, true]) {
 		/** Ids the polled server lists whatever cursor it is asked for. */
 		let listed: number[] | undefined;
 		/** Answers a poll instead of the lists above. */
-		let answer: (() => { ids: number[]; cursor: string; hasMore: boolean }) | undefined;
+		let answer: (() => { ids: number[]; cursor: string | null; hasMore: boolean }) | undefined;
 
 		beforeEach(() => {
 			jest.useFakeTimers();
@@ -1533,6 +1533,131 @@ for (const relayed of [false, true]) {
 			internals.deliverBatch(sub, [event(3, false)], "3");
 			expect(stored()).toEqual(["event-2", "event-1", "event-3"]);
 			expect(cursor()).toBe("3");
+		});
+
+		const dropped = () => errors.filter((e) => e.includes("dropping waiting event "));
+
+		for (const how of ["stop", "lose leadership", "unregister", "delete the handle"] as const) {
+			it(`poll: ${how} logs each delisted waiting event once, and no listed one (#1026)`, async () => {
+				const sub = await subscribe("poll");
+				await advance(2_000);
+				refuse("_0");
+				polls.push(10, 11, 20, 30);
+				await advance(4_000);
+				polls = [11, 30];
+				await advance(4_000);
+				expect(sub.buffer.map((e) => e.eventId)).toEqual(["e10", "e20", "e30"]);
+				if (how === "stop") registry.stopSubscription(handleId);
+				if (how === "lose leadership") await registry.setExternalEventLeadership("server", false);
+				if (how === "unregister") registry.unregisterExternalEventServer("server");
+				if (how === "delete the handle") db.run("UPDATE connector_handles SET deleted = 1");
+				await advance(120_000);
+				expect(dropped()).toHaveLength(2);
+				registry.stopSubscription(handleId);
+				expect(dropped()).toHaveLength(2);
+				expect(dropped()[0]).toContain("event e10 ");
+				expect(dropped()[1]).toContain("event e20 ");
+				expect(dropped().join()).not.toContain("event-");
+				expect(sub.buffer).toEqual([]);
+			});
+		}
+
+		it("poll: a listed event is not logged as dropped after a pass that requested nothing (#1026)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			refuse();
+			polls = Array.from({ length: 501 }, (_, i) => i + 1);
+			await advance(4_000);
+			polls = [600];
+			await advance(8_000);
+			const requests = pollTimes.length;
+			await advance(20_000);
+			expect(pollTimes).toHaveLength(requests);
+			expect(sub.buffer).toHaveLength(502);
+			registry.stopSubscription(handleId);
+			expect(dropped()).toHaveLength(501);
+			expect(dropped().join()).not.toContain("event e600 ");
+		});
+
+		it("poll: without a stored cursor, a listed waiting event is logged as dropped too (#1026)", async () => {
+			answer = () => ({ ids: [1, 2], cursor: null, hasMore: false });
+			await subscribe("poll");
+			refuse(1);
+			await advance(2_000);
+			expect(cursor()).toBeNull();
+			registry.stopSubscription(handleId);
+			expect(dropped()).toHaveLength(1);
+			expect(dropped()[0]).toContain("event e1 ");
+		});
+
+		it("push: a stop logs only the waiting events that have no cursor (#1026)", async () => {
+			await subscribe("push");
+			refuse();
+			push(1);
+			notify("notifications/events/event", {
+				...event(2, false),
+				_meta: { [SUBSCRIPTION_ID_META]: streams },
+			});
+			await advance(2_000);
+			registry.stopSubscription(handleId);
+			expect(dropped()).toHaveLength(1);
+			expect(dropped()[0]).toContain("event e2 ");
+		});
+
+		// States the limit in web-and-discord.md: the local fence is pruned after an hour. The
+		// relayed message keeps its id and date, and the hub does not answer one that old.
+		it("poll: after a hold of over an hour, a new leader repeats only local events (#1026)", async () => {
+			await subscribe("poll");
+			await advance(2_000);
+			refuse(1);
+			polls.push(1, 2);
+			await advance(4_000);
+			const storedAt = new Date().toISOString();
+			db.run("UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?", [storedAt]);
+			const message = db.query("SELECT id, created_at FROM messages").all();
+			accept();
+			// Every write fails, the trial too, so nothing is given up on.
+			refuse();
+			await advance(3_700_000);
+			expect(cursor()).toBe("0");
+			const cutoff = new Date(Date.now() - 3_600_000).toISOString();
+			expect(pruneConsumedDurableWork(db, cutoff)).toBe(1);
+			await registry.setExternalEventLeadership("server", false);
+			accept();
+			const wakesBefore = wakes;
+			await registry.setExternalEventLeadership("server", true);
+			await advance(4_000);
+			expect(cursor()).toBe("2");
+			expect(wakes - wakesBefore).toBe(relayed ? 0 : 1);
+			const rows = db.query("SELECT payload FROM durable_work").all();
+			expect(rows).toHaveLength(2);
+			if (relayed) {
+				expect(message).toHaveLength(1);
+				expect(db.query("SELECT id, created_at FROM messages").all()).toHaveLength(2);
+				expect(db.query("SELECT id, created_at FROM messages").all()).toContainEqual(message[0]);
+			}
+		});
+
+		it("poll: a large page without a cursor is not delivered again when it repeats (#1026)", async () => {
+			const sub = await subscribe("poll");
+			await advance(2_000);
+			let ids = Array.from({ length: 600 }, (_, i) => i + 1);
+			answer = () => ({ ids, cursor: null, hasMore: false });
+			await advance(4_000);
+			expect(stored()).toHaveLength(600);
+			const wakesBefore = wakes;
+			// Consumed rows are pruned after an hour, and relay rows once the hub has them.
+			db.run("DELETE FROM durable_work");
+			await advance(60_000);
+			expect(db.query("SELECT COUNT(*) AS n FROM durable_work").get()).toEqual({ n: 0 });
+			expect(wakes).toBe(wakesBefore);
+			// The ids stay bounded although no cursor ever comes.
+			for (let page = 1; page <= 5; page++) {
+				ids = ids.map((id) => id + 600);
+				await advance(10_000);
+				expect(sub.deduplicationSet.has(`e${ids[599]}`)).toBe(true);
+				expect(sub.deduplicationSet.size).toBeLessThanOrEqual(1_100);
+			}
 		});
 
 		if (relayed) {

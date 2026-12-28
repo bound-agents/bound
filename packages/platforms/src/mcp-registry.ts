@@ -456,6 +456,8 @@ interface ActiveSubscription {
 	 * nothing new is requested, so the buffer holds at most one page more than that.
 	 */
 	delisted?: number;
+	/** Ids on the last page the poll server returned, for `logDropped`. */
+	lastPage?: Set<string>;
 	flushTimer: ReturnType<typeof setTimeout> | null;
 	/** Ids of events whose transaction committed, or that were given up on. */
 	deduplicationSet: Set<string>;
@@ -1492,7 +1494,7 @@ export class PlatformMcpRegistry {
 			// A batch of replayed duplicates still advances the position. The ids are kept if
 			// that fails, because the same page comes again.
 			if (batchCursor !== undefined) this.storeCursor(subscription, batchCursor);
-			if (!options.holdCursor) this.pruneSeen(seen);
+			if (!options.holdCursor) this.pruneSeen(seen, batchCursor === null ? listed : undefined);
 			mcpLifecycle.add(1, { platform, operation: "delivery", outcome: "deduplicated" });
 			return { unstored: [] };
 		}
@@ -1621,7 +1623,7 @@ export class PlatformMcpRegistry {
 					// again. If all of the page is settled by then, that replay moves the cursor.
 					const covered =
 						batchCursor === undefined || settledCursor === normalizeCursor(batchCursor);
-					if (covered) this.pruneSeen(seen);
+					if (covered) this.pruneSeen(seen, batchCursor === null ? listed : undefined);
 				}
 				// Without a stored cursor the server starts from now at each poll. If it no longer
 				// lists what waits, holding the cursor would only lose the events between polls.
@@ -1789,9 +1791,15 @@ export class PlatformMcpRegistry {
 		sub.trail = [];
 	}
 
-	private pruneSeen(seen: Set<string>): void {
+	/**
+	 * Forgets all but the newest ids. A poll page without a cursor stores no position, so the
+	 * same page can come again: its ids are passed as `page` and kept, however many (#1026).
+	 */
+	private pruneSeen(seen: Set<string>, page?: Set<string>): void {
 		if (seen.size <= EVENT_BUFFER_LIMIT) return;
-		for (const id of Array.from(seen).slice(0, -EVENT_BUFFER_LIMIT)) seen.delete(id);
+		for (const id of Array.from(seen).slice(0, -EVENT_BUFFER_LIMIT)) {
+			if (!page?.has(id)) seen.delete(id);
+		}
 	}
 
 	/** Starts the shared delay of the refused events, or ends it when none is left. */
@@ -2418,8 +2426,9 @@ export class PlatformMcpRegistry {
 			clearTimeout(subscription.retryTimer);
 			subscription.retryTimer = null;
 		}
-		// The stored cursor is still behind these, so the next leader replays them.
+		const dropped = subscription.buffer;
 		subscription.buffer = [];
+		this.logDropped(subscription, dropped);
 		if (subscription.reconnectTimer) {
 			clearTimeout(subscription.reconnectTimer);
 			subscription.reconnectTimer = null;
@@ -2435,6 +2444,28 @@ export class PlatformMcpRegistry {
 		// Cancels the events/stream request (notifications/cancelled), which
 		// ends the subscription server-side.
 		this.closeStream(subscription);
+	}
+
+	/**
+	 * The stored cursor is still behind the waiting events, so the next leader is sent those
+	 * the server can still replay. One that may never come again is logged (#1026): without a
+	 * stored cursor, a push event without its own, or a poll event missing from the last page.
+	 * A push server does not say how far back it can replay, so its other events are not logged.
+	 */
+	private logDropped(sub: ActiveSubscription, dropped: McpEvent[]): void {
+		const poll = sub.deliveryMode === "poll";
+		for (const { eventId, cursor } of dropped) {
+			// A listener may stop the subscription during a pass that has just stored the event.
+			if (sub.deduplicationSet.has(eventId)) continue;
+			let reason: string;
+			if (sub.persistedCursor === null) reason = "no cursor is stored";
+			else if (!poll && cursor == null) reason = "it has no cursor to replay it from";
+			else if (poll && !sub.lastPage?.has(eventId)) reason = "the last page did not list it";
+			else continue;
+			this.deps.logger.error(
+				`[platforms-mcp] dropping waiting event ${eventId} for handle ${sub.handleId} because its subscription stops; ${reason}, so it may be lost`,
+			);
+		}
 	}
 
 	/** True when the server advertised the Events extension in its `server/discover` result. */
@@ -2561,7 +2592,13 @@ export class PlatformMcpRegistry {
 		const timer = setTimeout(async () => {
 			try {
 				const handle = getConnectorHandle(this.deps.db, subscription.handleId);
-				if (!handle || handle.deleted) return; // handle was deleted
+				if (!handle || handle.deleted) {
+					// The handle was deleted. A newer subscription is not this timer's to stop.
+					if (this.activeSubscriptions.get(subscription.handleId) === subscription) {
+						this.stopSubscription(subscription.handleId);
+					}
+					return;
+				}
 
 				const client = this.getClient(subscription.serverName);
 				if (!client) return; // server disconnected
@@ -2582,6 +2619,7 @@ export class PlatformMcpRegistry {
 							eventsPollResultSchema,
 						);
 				if (this.activeSubscriptions.get(subscription.handleId) !== subscription) return;
+				if (!full) subscription.lastPage = new Set(result.events.map((e) => e.eventId));
 
 				let waiting = false;
 				if (result.truncated) {
