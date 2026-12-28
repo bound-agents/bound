@@ -611,7 +611,8 @@ export async function* mapChunks(
 				// dropped the status code, so downstream retry logic (isTransientLLMError,
 				// isRateLimitStatus) couldn't classify 5xx/529 as retryable — the Responses
 				// endpoint and agent loop both saw it as an opaque string error.
-				throw err instanceof LLMError ? err : mapError(err, "ai-sdk");
+				// It returns an LLMError unchanged.
+				throw mapError(err, "ai-sdk");
 			}
 			case "reasoning-end": {
 				// OpenAI Responses (GPT-5.x on Mantle) surfaces encrypted reasoning

@@ -40,12 +40,14 @@ export const STREAM_MARKER = crypto.randomUUID();
  * etc.) — duck-type on .statusCode / .status since we don't want to import
  * every error class.
  *
- * It never throws because of the error's shape (#1022): a caller would then lose the
- * original error. One that cannot be read keeps its status, without a reset or detail.
+ * It never throws because of the error's shape (#1022, #1025): a caller would then lose
+ * the original error. One that cannot be read keeps its status, if that can be read, and
+ * has no reset or detail.
  */
 export function mapError(err: unknown, provider: string): LLMError {
-	if (err instanceof LLMError) return err;
 	try {
+		// A proxy can throw here too, when it is revoked or traps `getPrototypeOf`.
+		if (err instanceof LLMError) return err;
 		return mapReadableError(err, provider);
 	} catch {
 		return new LLMError(
@@ -72,19 +74,54 @@ function readStatus(err: unknown): number | undefined {
 function describeThrown(err: unknown): string {
 	try {
 		const text: unknown = formatError(err);
-		return typeof text === "string" ? text : formatError(text);
+		const inner: unknown = typeof text === "string" ? text : formatError(text);
+		return typeof inner === "string" ? inner : "Unknown error";
 	} catch {
 		return "Unknown error";
 	}
 }
 
-/** The error itself, or one that stands for a thrown value of another kind. */
+/**
+ * The error itself, or one that stands for a thrown value of another kind or for an error
+ * whose own fields cannot be read. The stand-in keeps what was thrown as `thrown`. That
+ * field is not enumerable, so logs do not print its content (#1025). A value that can be
+ * read but not printed is the `cause` too. One that cannot be read is not, because code
+ * that follows causes would throw on it.
+ */
 function toError(err: unknown): Error {
-	if (err instanceof Error) return err;
+	const readable = isReadable(err);
+	let standIn: Error;
 	try {
-		return new Error(String(err));
+		if (readable && err instanceof Error) return err;
+		standIn = new Error(String(err));
 	} catch {
-		return new Error("Unknown error", { cause: err });
+		standIn = new Error("Unknown error", readable ? { cause: err } : undefined);
+	}
+	return Object.defineProperty(standIn, "thrown", { value: err });
+}
+
+/** Whether the fields that classify an error can be read without throwing. */
+function isReadable(err: unknown): boolean {
+	try {
+		void (err instanceof Error);
+		const fields = asRecord(err);
+		for (const key of [
+			"name",
+			"message",
+			"code",
+			"cause",
+			"originalError",
+			"lastError",
+			"responseBody",
+			"statusCode",
+			"status",
+			"$metadata",
+		]) {
+			void fields?.[key];
+		}
+		return true;
+	} catch {
+		return false;
 	}
 }
 

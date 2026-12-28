@@ -20,7 +20,9 @@ const THROTTLE_TEXT =
  */
 const CONTEXT_LENGTH_CODE = "context_length_exceeded";
 const CONTEXT_LENGTH_TEXT =
-	/\bprompt is too long\b|\bmaximum context length\b|\bcontext_length_exceeded\b|\binput is too long\b|\bcontext window\b.*\bexceed|\bexceed(?:s|ed|ing)?\s+(?:(?:the|this|that|your|its|our|a)\s+(?:model['\u2019]s\s+)?)?context window\b/i;
+	/\bprompt is too long\b|\bmaximum context length\b|\bcontext_length_exceeded\b|\binput is too long\b|\bexceed(?:s|ed|ing)?\s+(?:(?:the|this|that|your|its|our|a)\s+(?:model['\u2019]s\s+)?)?context window\b/i;
+/** What `namesWindowThenExceed` looks for: the two phrases, and the end of a line. */
+const WINDOW_EXCEED_OR_LINE_END = /\b(context window)\b|\b(exceed)|[\n\r\u2028\u2029]/gi;
 /**
  * Wording that is a usage limit only beside a reset time. Providers also say
  * "limit reached" of one oversized request.
@@ -55,7 +57,26 @@ export function isUsageLimitText(text: string, hasReset = false): boolean {
 
 /** Whether text says the prompt is longer than the model's context window. */
 export function isContextLengthText(text: string): boolean {
-	return CONTEXT_LENGTH_TEXT.test(text);
+	return CONTEXT_LENGTH_TEXT.test(text) || namesWindowThenExceed(text);
+}
+
+/**
+ * Whether a line says "context window" and later "exceed". It reads the text once. As one
+ * pattern, `context window\b.*\bexceed` read the rest of the line again after every
+ * "context window" (#1025).
+ */
+export function namesWindowThenExceed(text: string, work: ScanWork = { steps: 0 }): boolean {
+	let namesWindow = false;
+	let read = 0;
+	for (const match of text.matchAll(WINDOW_EXCEED_OR_LINE_END)) {
+		const end = match.index + match[0].length;
+		work.steps += end - read;
+		read = end;
+		if (match[2] === undefined) namesWindow = match[1] !== undefined;
+		else if (namesWindow) return true;
+	}
+	work.steps += text.length - read;
+	return false;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -173,9 +194,10 @@ function describeError(root: Record<string, unknown>): ErrorEnvelope {
 		...(texts.length > 0 && { message: texts.join(": ") }),
 		...(texts.length > 1 && { detail: texts[1] }),
 		...(statusCode !== undefined && { statusCode }),
-		...([error?.type, error?.code, root.type, root.code].some(
-			(v) => typeof v === "string" && /^(?:invalid|bad)_?request/i.test(v),
-		) && {
+		// The type also counts when it is wrapped in an array (#1025).
+		...([error?.type, error?.code, root.type, root.code]
+			.flat()
+			.some((v) => typeof v === "string" && /^(?:invalid|bad)_?request/i.test(v)) && {
 			rejectsRequest: true as const,
 		}),
 	};
