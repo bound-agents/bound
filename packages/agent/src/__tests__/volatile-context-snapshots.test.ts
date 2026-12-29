@@ -33,7 +33,7 @@ function makeBuilderContext(db: Database, siteId: string, nowMs: number): Builde
 describe("volatile-context snapshots", () => {
 	let dbPath: string;
 	let configDir: string;
-	const originalEnv = { ...process.env };
+	const originalM = process.env.BOUND_VC15_M;
 
 	beforeEach(() => {
 		dbPath = join(tmpdir(), `bound-test-${randomBytes(4).toString("hex")}.db`);
@@ -41,7 +41,11 @@ describe("volatile-context snapshots", () => {
 	});
 
 	afterEach(async () => {
-		process.env = { ...originalEnv };
+		// Restore the one variable a test sets. Replacing process.env with a copy
+		// detaches it from the real environment, so os.tmpdir() ignores later TMPDIR
+		// changes in every test file that runs after this one.
+		if (originalM === undefined) delete process.env.BOUND_VC15_M;
+		else process.env.BOUND_VC15_M = originalM;
 		await cleanupTmpDir(configDir);
 		await cleanupTmpDir(dbPath);
 	});
