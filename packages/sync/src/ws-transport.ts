@@ -678,6 +678,8 @@ type IncomingRowPull = {
 	resolve: (result: RowPullResult) => void;
 	reject: (error: Error) => void;
 	timer: Timer;
+	/** Starts a fresh no-progress deadline; called when a page adds requested rows (#1033). */
+	rearm: () => Timer;
 	onFrame?: () => void;
 	finished: boolean;
 	applyReport: boolean;
@@ -725,7 +727,8 @@ function describeConsistencyTimeout(details: ConsistencyTimeoutDetails): string 
 }
 
 /**
- * A consistency request got no completing response within its deadline. The
+ * A consistency request made no progress for five minutes: no response
+ * advanced its cursor (#1033). The
  * spoke's partial-wedge detector treats repeated timeouts with a frozen hub
  * changelog cursor as a stall. `details` names the request and how far the
  * exchange got, so a timeout log distinguishes a hub that never answered from
@@ -734,7 +737,9 @@ function describeConsistencyTimeout(details: ConsistencyTimeoutDetails): string 
 export class ConsistencyTimeoutError extends Error {
 	readonly details?: ConsistencyTimeoutDetails;
 	constructor(details?: ConsistencyTimeoutDetails) {
-		super(`Consistency check timed out (5m)${details ? describeConsistencyTimeout(details) : ""}`);
+		super(
+			`Consistency check timed out (5m) without progress${details ? describeConsistencyTimeout(details) : ""}`,
+		);
 		this.name = "ConsistencyTimeoutError";
 		this.details = details;
 	}
@@ -4479,6 +4484,13 @@ export class WsTransport {
 	 */
 	private bucketDigestPeers = new Set<string>();
 
+	/**
+	 * How long a requested consistency check or row pull may go without progress
+	 * before it is abandoned and cancelled on the hub (#1033). A transfer that
+	 * keeps advancing has no total limit.
+	 */
+	private static readonly CATCHUP_IDLE_MS = 300_000;
+
 	private pendingConsistencyRequests = new Map<
 		string,
 		{
@@ -4486,6 +4498,14 @@ export class WsTransport {
 			reject: (err: Error) => void;
 			data: Map<string, ConsistencyTableData>;
 			timer: Timer;
+			/** Starts a fresh no-progress deadline (#1033). */
+			rearm: () => Timer;
+			/**
+			 * Furthest cursor any response of this request has reached. Only a
+			 * response past it is progress, so a hub that repeats or rewinds pages
+			 * cannot keep the request alive.
+			 */
+			progressMark: { tableIndex: number; offset: number };
 			cursor: ConsistencyCursor;
 			observer?: ConsistencyObserver;
 			/** Connection the request was sent on; responses can only arrive over it. */
@@ -4633,7 +4653,7 @@ export class WsTransport {
 
 		const sentAt = performance.now();
 		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
+			const expire = () => {
 				const req = this.pendingConsistencyRequests.get(requestId);
 				let details: ConsistencyTimeoutDetails | undefined;
 				if (req) {
@@ -4673,12 +4693,15 @@ export class WsTransport {
 				reject(new ConsistencyTimeoutError(details));
 				if (req)
 					this.sendSyncStreamCancel(req.peer, { stream: "consistency", request_id: requestId });
-			}, 300_000);
+			};
+			const rearm = () => setTimeout(expire, WsTransport.CATCHUP_IDLE_MS);
 			this.pendingConsistencyRequests.set(requestId, {
 				resolve,
 				reject,
 				data: initialData,
-				timer,
+				timer: rearm(),
+				rearm,
+				progressMark: { tableIndex: resumeTableIndex, offset: resumeOffset },
 				cursor: {
 					tableIndex: resumeTableIndex,
 					offset: resumeOffset,
@@ -4790,6 +4813,18 @@ export class WsTransport {
 				offset: payload.next_offset,
 				...(sameTable && scope !== undefined ? { bucketScope: scope } : {}),
 			};
+		}
+		// #1033: the deadline covers a lack of progress, not the whole exchange.
+		// Only a cursor past the furthest one seen restarts it; repeated or
+		// rewound pages are traffic without progress.
+		const mark = req.progressMark;
+		if (
+			req.cursor.tableIndex > mark.tableIndex ||
+			(req.cursor.tableIndex === mark.tableIndex && req.cursor.offset > mark.offset)
+		) {
+			req.progressMark = { tableIndex: req.cursor.tableIndex, offset: req.cursor.offset };
+			clearTimeout(req.timer);
+			req.timer = req.rearm();
 		}
 		req.observer?.response({
 			tableIndex: req.cursor.tableIndex,
@@ -5639,20 +5674,24 @@ export class WsTransport {
 			for (const pk of pks) state.remaining.add(pk);
 			tableStates.set(table, state);
 		}
-		const totalPks = tables.reduce((sum, t) => sum + t.pks.length, 0);
-		const timeoutMs = Math.max(300_000, Math.ceil(totalPks / 100) * 500);
+		const idleSeconds = Math.round(WsTransport.CATCHUP_IDLE_MS / 1000);
 		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
+			// #1033: the deadline covers a lack of progress. A page that adds a
+			// requested row restarts it; repeats and unrequested rows do not.
+			const expire = () => {
 				this.pendingRowPullRequests.delete(requestId);
-				reject(new Error(`Row pull request timed out (${Math.round(timeoutMs / 1000)}s)`));
+				reject(new Error(`Row pull request timed out (${idleSeconds}s without progress)`));
 				this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
 				this.finishRowPullRequests();
-			}, timeoutMs);
+			};
+			const rearm = () => setTimeout(expire, WsTransport.CATCHUP_IDLE_MS);
+			const timer = rearm();
 			this.pendingRowPullRequests.set(requestId, {
 				peer: hubPeer,
 				resolve,
 				reject,
 				timer,
+				rearm,
 				tables: tableStates,
 				onFrame,
 				finished: false,
@@ -5702,6 +5741,10 @@ export class WsTransport {
 				const pk = row[pkColumn];
 				return typeof pk === "string" && state.remaining.delete(pk);
 			});
+			if (requestedRows.length > 0) {
+				clearTimeout(req.timer);
+				req.timer = req.rearm();
+			}
 			if (ROW_PULL_UNIQUE_NAME_TABLES.has(table)) {
 				const tombstones = requestedRows.filter((row) => row.deleted === 1);
 				const live = requestedRows.filter((row) => row.deleted !== 1);

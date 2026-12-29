@@ -137,8 +137,9 @@ describe("consistency requests across disconnect (#306)", () => {
 
 		transport.removePeer("hub");
 		await expect(prompt(first)).rejects.toThrow("connection closed");
-		// The five-minute deadline is cleared, not left to fire later.
-		expect(cleared.size).toBe(1);
+		// The deadline is cleared, not left to fire later. The partial page
+		// advanced the cursor and restarted it (#1033), so two handles were cleared.
+		expect(cleared.size).toBe(2);
 		expect(deadlines.size).toBe(0);
 
 		// Healthy replacement: reconnect backfill sends a new request at once,
