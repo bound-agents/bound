@@ -79,8 +79,9 @@ Redaction does not remove every copy. Check these yourself if the text was sensi
 
 A redacted message, memory or saved tool result stays redacted, even if a host that has not received the
 redaction yet changes it later. A thread summary written without knowledge of the redaction is removed
-when it syncs. Hosts running an older version do not apply this protection themselves. If you redact a
-background tool call before it finishes, its result is not saved in the thread.
+when it syncs, and until then `GET /api/threads`, `GET /api/threads/:id` and `PATCH /api/threads/:id`
+return its `summary` as `null`. Hosts running an older version do not apply this protection themselves.
+If you redact a background tool call before it finishes, its result is not saved in the thread.
 
 The key of a redacted memory cannot be used again by the same agent. Saving to it returns an error, so
 choose a different key. A host that runs an older version, or has not received the redaction yet, still

@@ -3,6 +3,7 @@ import type { Thread } from "@bound/shared";
 import { type ExpressionBuilder, sql } from "kysely";
 import type { BoundDatabase } from "../../db-types";
 import { getAll, getOne, queryBuilder } from "../../query-builder";
+import { withoutStaleSummary } from "../threads";
 import { attachedSessionLabelsQuery } from "./sql-fragments";
 
 /**
@@ -64,6 +65,8 @@ function threadsDirectoryFilter(userId: string, includeEmpty: boolean) {
  *    `beforeId` (non-null) to page; either being null disables the cursor.
  *  - `ORDER BY t.last_message_at DESC, t.id DESC`.
  *  - Optional `limit` (when non-null) appends `LIMIT ?`.
+ *  - `summary` and its cursor columns are null when the summary may repeat text
+ *    redacted since it was written.
  */
 export function listThreadsDirectory(
 	db: Database,
@@ -130,7 +133,8 @@ export function listThreadsDirectory(
 		.$if(limit !== null, (qb) => qb.limit(limit as number))
 		.$narrowType<{ color: number; deleted: number }>();
 
-	return getAll(db, query);
+	// A summary written before a redaction in its thread may repeat the text (#914).
+	return getAll(db, query).map((row) => withoutStaleSummary(db, row));
 }
 
 /** Count of threads matching {@link listThreadsDirectory}'s filter, ignoring cursor and limit. */

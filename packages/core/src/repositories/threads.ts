@@ -197,6 +197,24 @@ export function findThreadSummaryStateById(
 	return { ...thread, summary: null, summary_through: null, summary_coverage: null };
 }
 
+/**
+ * `thread` without its summary columns when the summary may repeat redacted text
+ * (#914). For rows read whole, such as API responses; stored rows are unchanged.
+ */
+export function withoutStaleSummary<T extends StoredSummary & { summary: string | null }>(
+	db: Database,
+	thread: T,
+): T {
+	if (thread.summary === null || isStoredSummaryUsable(db, thread)) return thread;
+	return {
+		...thread,
+		summary: null,
+		summary_through: null,
+		summary_model_id: null,
+		summary_coverage: null,
+	};
+}
+
 export function findThreadTitleById(db: Database, id: string): Pick<Thread, "title"> | null {
 	return getOne(db, queryBuilder.selectFrom("threads").select("title").where("id", "=", id));
 }

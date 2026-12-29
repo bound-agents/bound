@@ -19,6 +19,7 @@ import {
 	listThreadsDirectory,
 	sumTurnCostByThreadAndDirectChildren,
 	updateRow,
+	withoutStaleSummary,
 } from "@bound/core";
 import type { StatusForwardPayload, Thread, TypedEventEmitter } from "@bound/shared";
 import { COLOR_CYCLED_INTERFACES, createLogger } from "@bound/shared";
@@ -263,7 +264,8 @@ export function createThreadsRoutes(
 				updateRow(db, "threads", id, { title: trimmed }, getSiteId(db));
 				// #540: other open views of this thread pick up the rename live.
 				eventBus?.emit("thread:updated", { thread_id: id, title: trimmed });
-				return c.json(findLiveThreadById(db, id));
+				const renamed = findLiveThreadById(db, id);
+				return c.json(renamed && withoutStaleSummary(db, renamed));
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json({ error: "Failed to rename thread", details: message }, 500);
@@ -273,9 +275,9 @@ export function createThreadsRoutes(
 		.get("/:id", (c) => {
 			try {
 				const { id } = c.req.param();
-				const thread = findLiveThreadById(db, id);
+				const stored = findLiveThreadById(db, id);
 
-				if (!thread) {
+				if (!stored) {
 					return c.json(
 						{
 							error: "Thread not found",
@@ -284,6 +286,8 @@ export function createThreadsRoutes(
 					);
 				}
 
+				// #914: hide a summary that may repeat text redacted since it was written.
+				const thread = withoutStaleSummary(db, stored);
 				return c.json(
 					traceApiStep("web.api.threads.decorate", () => ({
 						...thread,
