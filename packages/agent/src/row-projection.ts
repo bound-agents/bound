@@ -29,3 +29,12 @@ Original output was too large for the context window. If you need the full conte
 		return resolved ? { ...msg, content: resolved.content } : msg;
 	});
 }
+
+/**
+ * The live append's view of a just-persisted result: the same offload-pointer
+ * resolution {@link projectToolResultRows} applies on later turns, so the bytes the
+ * model sees this turn are the bytes a warm or cold rebuild sends (#895).
+ */
+export function projectLiveToolResult(db: Database, content: string, caller: ReadCaller): string {
+	return resolveOffloadPointer(db, content, caller)?.content ?? content;
+}

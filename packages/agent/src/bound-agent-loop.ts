@@ -199,6 +199,7 @@ import {
 	type RouteFailureStep,
 } from "./route-failure-chain";
 import { parseModelHint } from "./routing-preferences";
+import { projectLiveToolResult } from "./row-projection";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
 import { hostOperatorUserId } from "./task-ownership";
@@ -3848,9 +3849,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			});
 			this.broadcastMessage(toolResultMsgId);
 			this.messagesCreated++;
+			// Render the pointer as later turns will, so the next rebuild keeps these bytes (#895).
 			frame.messages.push({
 				role: "tool_result",
-				content: parseContentBlocks(content),
+				content: parseContentBlocks(
+					projectLiveToolResult(this.ctx.db, content, {
+						threadId: this.config.threadId,
+						taskId: this.config.taskId,
+						operatorUserId: hostOperatorUserId(this.ctx.config),
+					}),
+				),
 				tool_use_id: toolCall.id,
 			});
 		}
