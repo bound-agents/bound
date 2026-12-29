@@ -430,9 +430,14 @@ export function convertDeltaMessages(
  * Tool-call content that fails to parse as JSON ContentBlock[] is treated as
  * a single opaque tool_use — absent any matching tool_result it is still an
  * orphan.
+ *
+ * A second result for an id already answered in the open window also returns
+ * true: cold repair keeps only the first, so the warm path must not send both
+ * (#896).
  */
 export function hasOrphanedToolCall(messages: LLMMessage[]): boolean {
 	const pending = new Set<string>();
+	const answered = new Set<string>();
 	let inActiveToolCall = false;
 
 	const closeWindow = (): boolean => {
@@ -447,6 +452,7 @@ export function hasOrphanedToolCall(messages: LLMMessage[]): boolean {
 			// report it up.
 			if (closeWindow()) return true;
 			pending.clear();
+			answered.clear();
 			inActiveToolCall = true;
 			const content = Array.isArray(msg.content) ? msg.content : msg.content;
 			try {
@@ -473,7 +479,8 @@ export function hasOrphanedToolCall(messages: LLMMessage[]): boolean {
 				return true;
 			}
 			if (msg.tool_use_id) {
-				pending.delete(msg.tool_use_id);
+				if (answered.has(msg.tool_use_id)) return true;
+				if (pending.delete(msg.tool_use_id)) answered.add(msg.tool_use_id);
 			}
 			// Any result satisfies the opaque single-tool case.
 			if (pending.size === 0) {

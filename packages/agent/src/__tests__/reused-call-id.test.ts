@@ -248,4 +248,28 @@ describe("sanitizeToolPairs with named results (#1016)", () => {
 		];
 		expect(ids(rows)).toEqual(["A", "r1", "B", "rB"]);
 	});
+
+	it("gives a named result after a newer call with the same ID to the newer call (#896)", () => {
+		const out = run([
+			row("old", "tool_call"),
+			row("new", "tool_call"),
+			row("r", "tool_result", "new"),
+		]);
+		expect(out.map((m) => m.id)).toEqual(["old", "synthetic-old-0", "new", "r"]);
+		expect(out[1].content).toBe("Tool execution was interrupted");
+	});
+
+	it("still gives a late result to its call when no newer call reused the ID (#896)", () => {
+		const other: Message = {
+			...row("other", "tool_call"),
+			content: JSON.stringify([{ type: "tool_use", id: "other_id", name: "x", input: {} }]),
+		};
+		const rows = [
+			row("old", "tool_call"),
+			other,
+			row("rOther", "tool_result", undefined, "other_id"),
+			row("r", "tool_result"),
+		];
+		expect(ids(rows)).toEqual(["old", "r", "other", "rOther"]);
+	});
 });

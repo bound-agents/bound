@@ -1,11 +1,16 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { applySchema } from "@bound/core";
 import type { Message } from "@bound/shared";
 import { toModelMessages } from "../../../llm/src/bridge/messages";
-import { convertDeltaMessages, deltaRequiresColdReassembly } from "../agent-loop-utils";
+import {
+	convertDeltaMessages,
+	deltaRequiresColdReassembly,
+	hasOrphanedToolCall,
+} from "../agent-loop-utils";
 import { annotateMessages, createAnnotationState } from "../annotation/annotate";
 import { substitutePurgedMessages } from "../purge-substitution";
+import { sanitizeToolPairs } from "../tool-pair-sanitize";
 import { buildOffloadMessage } from "../tool-result-offload";
 
 const nowMs = Date.parse("2026-12-31T23:59:59Z");
@@ -263,4 +268,52 @@ test("a late result after every call with its ID was purged forces cold, which h
 		substitutePurgedMessages({ messages: [call, purge, unnamed], threadId: "t" }).map((m) => m.id),
 	).not.toContain("late");
 	expect(deltaRequiresColdReassembly([unnamed], carried, state)).toBe(true);
+});
+
+describe("a parallel batch with a repeated result (#896)", () => {
+	const batch = row(
+		"batch",
+		"tool_call",
+		JSON.stringify([
+			{ type: "tool_use", id: "A", name: "read", input: {} },
+			{ type: "tool_use", id: "B", name: "read", input: {} },
+		]),
+	);
+	const cold = (rows: Message[]) =>
+		annotateMessages({
+			messages: sanitizeToolPairs({
+				messages: rows,
+				threadId: "t",
+				nowIso: "2026-01-01T00:00:00Z",
+			}),
+			nowMs,
+		});
+
+	test("goes cold, where only the first result for each call is kept", () => {
+		const rows = [
+			batch,
+			row("a1", "tool_result", "first", "A"),
+			row("a2", "tool_result", "second", "A"),
+			row("b", "tool_result", "bee", "B"),
+		];
+		const results = cold(rows).filter((m) => m.role === "tool_result");
+		expect(results.map((m) => m.tool_use_id)).toEqual(["A", "B"]);
+		expect(JSON.stringify(results)).not.toContain("second");
+		// The warm delta would send both results for A, so the turn must not stay warm.
+		const warm = convertDeltaMessages(rows, { nowMs });
+		expect(deltaRequiresColdReassembly(rows) || hasOrphanedToolCall(warm)).toBe(true);
+	});
+
+	test("stays warm and matches cold when each call has one result", () => {
+		const rows = [
+			row("u", "user", "go"),
+			batch,
+			row("b", "tool_result", "bee", "B"),
+			row("a1", "tool_result", "first", "A"),
+		];
+		const warm = convertDeltaMessages(rows, { nowMs });
+		expect(deltaRequiresColdReassembly(rows)).toBe(false);
+		expect(hasOrphanedToolCall(warm)).toBe(false);
+		expect(JSON.stringify(warm)).toBe(JSON.stringify(cold(rows)));
+	});
 });
