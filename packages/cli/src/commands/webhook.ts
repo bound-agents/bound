@@ -11,7 +11,6 @@ import {
 	listWebhooksForCli,
 	softDelete,
 	updateRow,
-	withTx,
 } from "@bound/core";
 import type { SignatureFormat } from "@bound/shared";
 import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
@@ -164,14 +163,15 @@ export function webhookDelete(db: Database, siteId: string, name: string): void 
 		throw new Error(`Webhook '${name}' not found.`);
 	}
 
-	// Soft-delete webhook
-	withTx(db, () => {
-		softDelete(db, "webhooks", webhook.id, siteId);
-		deleteWebhookSecret(db, siteId, webhook.id);
+	// One commit: the webhook, its secret and the cancel. The cancel is recorded in
+	// host_meta, so this host's daemon restores it if the running host overturns it
+	// (#1044, #1049).
+	cancelTask(db, webhook.task_id, siteId, {
+		along: () => {
+			softDelete(db, "webhooks", webhook.id, siteId);
+			deleteWebhookSecret(db, siteId, webhook.id);
+		},
 	});
-
-	// Cancel through the shared path, so a running copy loses its claim (#1044).
-	cancelTask(db, webhook.task_id, siteId);
 
 	console.log(`Webhook '${name}' deleted.`);
 }

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getOne, queryBuilder } from "../query-builder";
+import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /** Single-table access for the local, unsynced `host_meta` key/value table. */
 export function getHostMetaValue(db: Database, key: string): string | null {
@@ -71,6 +71,59 @@ export function setSyncCryptoStatus(db: Database, status: SyncCryptoStatus | nul
 	]);
 }
 
+/** A cancel this host keeps restoring until `until` (epoch ms); `deleted` keeps the task deleted too. */
+export interface KeptCancel {
+	until: number;
+	deleted: boolean;
+}
+
+const keptCancelPrefix = (siteId: string) => `kept_cancel:${siteId}:`;
+
+/**
+ * Cancels `siteId` restores if the running host overturns them (#1032, #1049).
+ * Each is a row in the local, unsynced `host_meta` table, so a cancel made by
+ * `boundctl` or before a daemon restart is still restored by the daemon, and
+ * no two writers rewrite the same row.
+ */
+export function getKeptCancels(db: Database, siteId: string): Map<string, KeptCancel> {
+	const prefix = keptCancelPrefix(siteId);
+	const rows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("host_meta")
+			.select(["key", "value"])
+			.where("key", ">=", prefix)
+			.where("key", "<", `${prefix}\uffff`),
+	);
+	const kept = new Map<string, KeptCancel>();
+	for (const row of rows) {
+		try {
+			const entry = JSON.parse(row.value) as { until?: unknown; deleted?: unknown } | null;
+			if (typeof entry?.until === "number") {
+				kept.set(row.key.slice(prefix.length), {
+					until: entry.until,
+					deleted: entry.deleted === true,
+				});
+			}
+		} catch {
+			// A malformed row keeps nothing; forgetting it below is not needed.
+		}
+	}
+	return kept;
+}
+
+/** Record (or replace) a kept cancel. `host_meta` is unsynced, so the write skips the outbox. */
+export function keepCancel(db: Database, siteId: string, taskId: string, entry: KeptCancel): void {
+	db.run("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)", [
+		`${keptCancelPrefix(siteId)}${taskId}`,
+		JSON.stringify(entry),
+	]);
+}
+
+/** Stop restoring a cancel. */
+export function forgetKeptCancel(db: Database, siteId: string, taskId: string): void {
+	db.run("DELETE FROM host_meta WHERE key = ?", [`${keptCancelPrefix(siteId)}${taskId}`]);
+}
 /** The recorded sync crypto status, or null when none was recorded or it is malformed. */
 export function getSyncCryptoStatus(db: Database): SyncCryptoStatus | null {
 	return parseSyncCryptoStatus(getHostMetaValue(db, SYNC_CRYPTO_STATUS_KEY));

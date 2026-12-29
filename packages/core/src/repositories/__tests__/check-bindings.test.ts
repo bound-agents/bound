@@ -29,7 +29,8 @@ describe("check bindings", () => {
 	});
 
 	/** Stand-in for the agent's cancelTask, which core cannot import. */
-	function cancel(taskId: string): void {
+	function cancel(taskId: string, deleteBinding: () => void): void {
+		deleteBinding();
 		updateRow(db, "tasks", taskId, { status: "cancelled", lease_id: null }, SITE_ID);
 	}
 

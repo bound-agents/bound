@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { findTaskById, updateRow } from "@bound/core";
+import {
+	findTaskById,
+	forgetKeptCancel,
+	getKeptCancels,
+	keepCancel,
+	updateRow,
+	withTx,
+} from "@bound/core";
 import { isUncancellableTaskType } from "@bound/shared";
 
 /**
@@ -26,9 +33,8 @@ export function cancelRefusal(task: { type: string }): string | null {
 
 type RunAborter = (taskId: string, reason: string) => boolean;
 
-/** Per host (site id): the scheduler that can stop a run here, and cancels to keep. */
+/** Per host (site id): the scheduler that can stop a run here. Kept cancels live in `host_meta`. */
 const aborters = new Map<string, RunAborter>();
-const cancels = new Map<string, Map<string, number>>();
 
 /** The scheduler on `siteId` registers how to stop one of its runs. */
 export function registerTaskRunAborter(siteId: string, aborter: RunAborter): () => void {
@@ -38,7 +44,13 @@ export function registerTaskRunAborter(siteId: string, aborter: RunAborter): () 
 	};
 }
 
-function writeCancel(db: Database, taskId: string, siteId: string, modifiedAt?: string): void {
+function writeCancel(
+	db: Database,
+	taskId: string,
+	siteId: string,
+	deleteTask: boolean,
+	modifiedAt?: string,
+): void {
 	// One write ends the run's claim as well: a cancelled row holds no lease, so no
 	// refresh, completion, failure or retry on the running host can match it.
 	updateRow(
@@ -51,6 +63,7 @@ function writeCancel(db: Database, taskId: string, siteId: string, modifiedAt?: 
 			claimed_by: null,
 			claimed_at: null,
 			lease_id: null,
+			...(deleteTask ? { deleted: 1 } : {}),
 		},
 		siteId,
 		modifiedAt ? { modifiedAt } : { supersede: true },
@@ -80,22 +93,38 @@ export interface CancelOutcome {
 	stopped: boolean;
 }
 
+export interface CancelOptions {
+	/** Soft-delete the task as well, and keep it deleted when restoring (#1048). */
+	deleteTask?: boolean;
+	/** Writes that commit with the cancel or not at all, such as deleting the binding (#1049). */
+	along?: () => void;
+}
+
 /**
  * Cancel a task and stop its run. A run on this host is aborted now; a run on
  * another host stops at that host's next heartbeat once the cancel reaches it.
+ * The cancel is recorded in `host_meta`, so the daemon on this host restores it
+ * even when the cancel came from `boundctl` or before a restart (#1049).
  */
-export function cancelTask(db: Database, taskId: string, siteId: string): CancelOutcome {
+export function cancelTask(
+	db: Database,
+	taskId: string,
+	siteId: string,
+	options: CancelOptions = {},
+): CancelOutcome {
 	const before = findTaskById(db, taskId);
 	const refusal = before ? cancelRefusal(before) : null;
 	if (refusal) throw new Error(refusal);
 	const wasRunning = before?.status === "running" || before?.status === "claimed";
-	writeCancel(db, taskId, siteId);
-	let kept = cancels.get(siteId);
-	if (!kept) {
-		kept = new Map();
-		cancels.set(siteId, kept);
-	}
-	kept.set(taskId, Date.now() + CANCEL_REASSERT_WINDOW_MS);
+	const deleteTask = options.deleteTask === true;
+	withTx(db, () => {
+		options.along?.();
+		writeCancel(db, taskId, siteId, deleteTask);
+		keepCancel(db, siteId, taskId, {
+			until: Date.now() + CANCEL_REASSERT_WINDOW_MS,
+			deleted: deleteTask,
+		});
+	});
 	const stopped = aborters.get(siteId)?.(taskId, `Task ${taskId} was cancelled`) ?? false;
 	return { wasRunning, stopped };
 }
@@ -105,20 +134,17 @@ export function cancelTask(db: Database, taskId: string, siteId: string): Cancel
  * overturned. Returns how many were restored.
  */
 export function reassertCancels(db: Database, siteId: string): number {
-	const kept = cancels.get(siteId);
-	if (!kept) return 0;
 	let restored = 0;
 	const now = Date.now();
-	for (const [taskId, until] of kept) {
+	for (const [taskId, kept] of getKeptCancels(db, siteId)) {
 		const task = findTaskById(db, taskId);
-		if (now > until || !task || task.deleted) {
-			kept.delete(taskId);
+		if (now > kept.until || !task || (task.deleted && !kept.deleted)) {
+			forgetKeptCancel(db, siteId, taskId);
 			continue;
 		}
-		if (task.status === "cancelled") continue;
-		writeCancel(db, taskId, siteId, restoreStamp(task));
+		if (task.status === "cancelled" && (task.deleted || !kept.deleted)) continue;
+		writeCancel(db, taskId, siteId, kept.deleted, restoreStamp(task));
 		restored++;
 	}
-	if (kept.size === 0) cancels.delete(siteId);
 	return restored;
 }

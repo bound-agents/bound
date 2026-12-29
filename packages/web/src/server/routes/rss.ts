@@ -354,9 +354,10 @@ export function createRssFeedsRoutes(db: Database) {
 					return c.json({ error: "RSS feed not found" }, 404);
 				}
 
-				softDelete(db, "rss_feeds", id, siteId);
-				// Same cancel as the cancel tool: the run loses its claim and stops (#1044).
-				cancelTask(db, feed.task_id, siteId);
+				// One commit with the cancel, which clears the run's claim and stops it (#1044, #1049).
+				cancelTask(db, feed.task_id, siteId, {
+					along: () => softDelete(db, "rss_feeds", id, siteId),
+				});
 
 				return new Response(null, { status: 204 });
 			} catch (error) {

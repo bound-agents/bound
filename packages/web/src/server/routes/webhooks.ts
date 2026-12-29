@@ -21,7 +21,6 @@ import {
 	softDelete,
 	storeWebhookSecret,
 	updateRow,
-	withTx,
 } from "@bound/core";
 import type { SignatureFormat } from "@bound/shared";
 import { WEBHOOKS_ALLOW_UNAUTHENTICATED_KEY } from "@bound/shared";
@@ -429,15 +428,14 @@ export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig 
 				if (!webhook) {
 					return c.json({ error: "Webhook not found" }, 404);
 				}
-
-				// Soft-delete webhook and tombstone its sealed secret (R-CS25)
-				withTx(db, () => {
-					softDelete(db, "webhooks", id, siteId);
-					deleteWebhookSecret(db, siteId, id);
+				// One commit: the webhook, its sealed secret (R-CS25) and the task's cancel,
+				// which clears the run's claim and stops it (#1044, #1049).
+				cancelTask(db, webhook.task_id, siteId, {
+					along: () => {
+						softDelete(db, "webhooks", id, siteId);
+						deleteWebhookSecret(db, siteId, id);
+					},
 				});
-
-				// Cancel the task the way every cancel does: its run loses its claim and stops (#1044).
-				cancelTask(db, webhook.task_id, siteId);
 
 				return new Response(null, { status: 204 });
 			} catch (error) {

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { cancelTask } from "@bound/agent";
 import {
 	findConnectorHandleById,
 	findTaskById,
@@ -6,6 +7,7 @@ import {
 	listConnectorBindingsWithTask,
 	softDelete,
 	updateRow,
+	withTx,
 } from "@bound/core";
 import { Hono } from "hono";
 
@@ -45,9 +47,14 @@ export function createConnectorsRoutes(db: Database) {
 				}
 
 				const siteId = getSiteId(db);
-				softDelete(db, "connector_handles", id, siteId);
+				const detach = () => softDelete(db, "connector_handles", id, siteId);
 				if (handle.task_id) {
-					softDelete(db, "tasks", handle.task_id, siteId);
+					// One commit: the handle goes, and the task is cancelled and deleted. The
+					// cancel stops a run here and is restored, still deleted, if the running
+					// host overturns it (#1048, #1049).
+					cancelTask(db, handle.task_id, siteId, { deleteTask: true, along: detach });
+				} else {
+					withTx(db, detach);
 				}
 
 				return c.body(null, 204);

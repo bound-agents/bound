@@ -118,8 +118,9 @@ export function checkShow(db: Database, name: string): void {
 
 export function checkDelete(db: Database, siteId: string, name: string): void {
 	const check = findCheckByName(db, name);
-	const cancel = (taskId: string) => {
-		cancelTask(db, taskId, siteId);
+	const cancel = (taskId: string, deleteBinding: () => void) => {
+		// Recorded in host_meta, so the daemon on this host restores it (#1049).
+		cancelTask(db, taskId, siteId, { along: deleteBinding });
 	};
 	if (!check || !deleteCheckBinding(db, siteId, check.id, cancel)) {
 		throw new Error(`Check '${name}' not found.`);

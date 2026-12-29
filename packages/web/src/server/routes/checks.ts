@@ -129,8 +129,8 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 		.delete("/:id", (c) => {
 			try {
 				const siteId = getSiteId(db);
-				const cancel = (taskId: string) => {
-					cancelTask(db, taskId, siteId);
+				const cancel = (taskId: string, deleteBinding: () => void) => {
+					cancelTask(db, taskId, siteId, { along: deleteBinding });
 				};
 				if (!deleteCheckBinding(db, siteId, c.req.param("id"), cancel)) {
 					return c.json({ error: "Check not found" }, 404);
