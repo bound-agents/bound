@@ -450,6 +450,80 @@ describe("Discord MCP Server", () => {
 		expect(data.channel_id).toBe("ch-1");
 	});
 
+	it("#900: updateConfig applies allowed_users removals and additions to the live connector", async () => {
+		const config: PlatformConnectorConfig = { allowed_users: ["user-1"] };
+		const { server: discordServer, client: mcpClient } = await setupMCPConnection(config);
+		server = discordServer;
+		client = mcpClient;
+		await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
+
+		const dm = (id: string, authorId: string): MockDiscordMessage => ({
+			id,
+			author: { id: authorId, username: authorId, displayName: null, bot: false },
+			content: `from ${authorId} (${id})`,
+			channelId: "ch-1",
+			channel: {
+				type: ChannelType.DM,
+				isDMBased: () => true,
+				sendTyping: async () => {},
+				send: async () => ({}),
+			},
+			attachments: new Map(),
+		});
+
+		await mockDiscordClient._triggerMessageCreate(dm("100", "user-1"));
+		discordServer.updateConfig({ allowed_users: ["user-2"] });
+		await mockDiscordClient._triggerMessageCreate(dm("101", "user-1"));
+		await mockDiscordClient._triggerMessageCreate(dm("102", "user-2"));
+		// A Discord redelivery of an already-heard message stays deduplicated.
+		await mockDiscordClient._triggerMessageCreate(dm("100", "user-1"));
+
+		const pollResult = await mcpClient.request(
+			{
+				method: "events/poll",
+				params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
+			},
+			z
+				.object({ events: z.array(z.object({ data: z.record(z.string(), z.unknown()) })) })
+				.passthrough(),
+		);
+		// The event from before the update is kept, the removed user is ignored,
+		// the added user is heard, and nothing is delivered twice.
+		expect(pollResult.events.map((e) => e.data.message_id)).toEqual(["100", "102"]);
+	});
+
+	it("#900: updateConfig gates event-routed interactions on the new allowed_users", async () => {
+		const { server: discordServer, client: mcpClient } = await setupMCPConnection({
+			allowed_users: ["user-1"],
+		});
+		server = discordServer;
+		client = mcpClient;
+		discordServer.updateConfig({ allowed_users: ["user-2"] });
+
+		const replies: string[] = [];
+		let deferred = false;
+		const interaction = {
+			id: "int-1",
+			user: { id: "user-1", username: "removed", displayName: null },
+			channelId: "ch-1",
+			isChatInputCommand: () => true,
+			isContextMenuCommand: () => false,
+			commandName: "ask",
+			deferReply: async () => {
+				deferred = true;
+			},
+			editReply: async () => ({}),
+			reply: async (options: { content: string }) => {
+				replies.push(options.content);
+			},
+		};
+		await mockDiscordClient._triggerInteractionCreate(
+			interaction as unknown as MockDiscordInteraction,
+		);
+		expect(deferred).toBe(false);
+		expect(replies).toEqual(["You are not authorized to use this command."]);
+	});
+
 	it("AC1.6: Small attachments can be processed as base64", async () => {
 		const config: PlatformConnectorConfig = { allowed_users: [] };
 		const { server: discordServer, client: mcpClient } = await setupMCPConnection(config);

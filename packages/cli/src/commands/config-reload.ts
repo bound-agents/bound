@@ -153,6 +153,6 @@ export async function runConfigReload(
 	}
 	kill(pid, "SIGHUP");
 	log(
-		`Sent SIGHUP to bound (pid ${pid}). The daemon reloads all hot-reloadable configs; a file that fails to load keeps its previous value (see the daemon log).`,
+		`Sent SIGHUP to bound (pid ${pid}). The daemon reloads all hot-reloadable configs; a file that fails to load keeps its previous value, and changes that need a restart are listed as restartRequired (see the daemon log).`,
 	);
 }

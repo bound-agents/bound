@@ -319,6 +319,15 @@ interface StoredInteraction {
 	createdAt: number;
 }
 
+/** Settings a running connector applies without a restart (#900). */
+export type LiveConnectorSettings = Pick<PlatformConnectorConfig, "allowed_users">;
+
+/** McpServer plus the live settings hook the reload path drives. */
+export interface DiscordMcpServer extends McpServer {
+	/** Apply a new `allowed_users` list to every gate from the next event on. */
+	updateConfig(settings: LiveConnectorSettings): void;
+}
+
 /**
  * Factory function to create a Discord MCP Server.
  *
@@ -334,7 +343,10 @@ export function createDiscordServer(
 	client: DiscordClient,
 	logger: Logger,
 	commands?: PlatformCommandSpec[],
-): McpServer {
+): DiscordMcpServer {
+	// Every gate reads `live` at event time, so updateConfig() takes effect on
+	// the next message or interaction without touching the gateway client.
+	const live: PlatformConnectorConfig = { ...config, allowed_users: [...config.allowed_users] };
 	const mcpServer = new McpServer(
 		{
 			name: "discord-mcp",
@@ -788,9 +800,9 @@ export function createDiscordServer(
 			const entries: ChannelEntry[] = [];
 
 			// DM entries from the allowlist (unchanged behavior).
-			if (config.allowed_users.length > 0) {
+			if (live.allowed_users.length > 0) {
 				const results = await Promise.allSettled(
-					config.allowed_users.map(async (userId) => {
+					live.allowed_users.map(async (userId) => {
 						const dm = await client.users.createDM(userId);
 						return { user_id: userId, channel_id: dm.id };
 					}),
@@ -798,7 +810,7 @@ export function createDiscordServer(
 
 				for (let i = 0; i < results.length; i++) {
 					const result = results[i];
-					const userId = config.allowed_users[i];
+					const userId = live.allowed_users[i];
 					if (result.status === "fulfilled") {
 						entries.push(result.value);
 					} else {
@@ -916,7 +928,7 @@ export function createDiscordServer(
 	// Setup Discord client listeners
 	setupDiscordListeners(
 		client,
-		config,
+		live,
 		logger,
 		emitEvent,
 		typing,
@@ -934,7 +946,11 @@ export function createDiscordServer(
 		return originalClose(...args);
 	};
 
-	return mcpServer;
+	const result = mcpServer as DiscordMcpServer;
+	result.updateConfig = (settings) => {
+		live.allowed_users = [...settings.allowed_users];
+	};
+	return result;
 }
 
 /**

@@ -17,10 +17,11 @@ export {
 export { connectorHandleId } from "./connector-handle-id.js";
 export type { ConnectorToolContext, ConnectorToolDef } from "./connector-tool.js";
 export { createConnectorTool } from "./connector-tool.js";
+export type { DiscordMcpServer, LiveConnectorSettings } from "./connectors/discord-server.js";
 export { createDiscordServer } from "./connectors/discord-server.js";
 export type { TelegramApi } from "./connectors/telegram-api.js";
 export { createTelegramApi, TelegramApiError } from "./connectors/telegram-api.js";
-export type { TelegramServerOptions } from "./connectors/telegram-server.js";
+export type { TelegramMcpServer, TelegramServerOptions } from "./connectors/telegram-server.js";
 export { createTelegramServer } from "./connectors/telegram-server.js";
 export {
 	EVENTS_EXTENSION_ID,
@@ -29,6 +30,8 @@ export {
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
 export { PlatformLeaderElection } from "./leader-election.js";
+export type { PlatformsReloadPlan } from "./live-config.js";
+export { planPlatformsConfigReload } from "./live-config.js";
 export type {
 	ExternalEventSource,
 	PlatformMcpRegistryDeps,
@@ -45,7 +48,7 @@ export type {
 } from "./platform-commands.js";
 export type { RssItem, RssPollerDeps } from "./rss-poller.js";
 export { MIN_POLL_INTERVAL_SECONDS, RssPoller } from "./rss-poller.js";
-export type { TelegramSetupOptions } from "./setup-platform-servers.js";
+export type { DiscordClientFactory, TelegramSetupOptions } from "./setup-platform-servers.js";
 export {
 	setupDiscordServers,
 	setupTelegramServers,

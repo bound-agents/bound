@@ -170,6 +170,12 @@ export interface TelegramServerOptions {
 /** McpServer plus the polling lifecycle; `close()` stops polling and confirms the offset. */
 export interface TelegramMcpServer extends McpServer {
 	startPolling(): void;
+	/**
+	 * Apply a new `allowed_users` list from the next update on (#900). The poll
+	 * loop, its offset, and the dedup set are untouched, so no update is lost or
+	 * delivered twice.
+	 */
+	updateConfig(settings: Pick<PlatformConnectorConfig, "allowed_users">): void;
 }
 
 function displayName(user: TelegramUser): string {
@@ -256,7 +262,7 @@ export function createTelegramServer(
 	const botUsername = options.botUser?.username?.toLowerCase();
 	const serverName = config.platform || "telegram";
 
-	const allowedUsers = new Set<string>([...config.allowed_users, ...Object.keys(identities)]);
+	let allowedUsers = new Set<string>([...config.allowed_users, ...Object.keys(identities)]);
 	if (allowedUsers.size === 0) {
 		logger.warn(
 			"[telegram-server] No allowed users configured — every incoming message will be ignored",
@@ -1016,6 +1022,15 @@ export function createTelegramServer(
 	mcpServer.startPolling = () => {
 		if (loopPromise || stopped) return;
 		loopPromise = pollLoop();
+	};
+
+	mcpServer.updateConfig = (settings) => {
+		allowedUsers = new Set<string>([...settings.allowed_users, ...Object.keys(identities)]);
+		if (allowedUsers.size === 0) {
+			logger.warn(
+				"[telegram-server] No allowed users configured — every incoming message will be ignored",
+			);
+		}
 	};
 
 	const originalClose = mcpServer.close.bind(mcpServer);

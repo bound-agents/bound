@@ -75,7 +75,14 @@ import {
 	writeMessageMetadata,
 } from "@bound/core";
 import type { ModelRouter } from "@bound/llm";
-import type { PlatformMcpRegistry, PlatformRegisteredTool } from "@bound/platforms";
+import type {
+	DiscordClientFactory,
+	DiscordMcpServer,
+	PlatformMcpRegistry,
+	PlatformRegisteredTool,
+	TelegramApi,
+	TelegramMcpServer,
+} from "@bound/platforms";
 import {
 	type CheckExec,
 	CheckRunner,
@@ -84,12 +91,14 @@ import {
 	isSubscriptionRejected,
 	PlatformLeaderElection,
 	PlatformMcpRegistry as PlatformMcpRegistryClass,
+	planPlatformsConfigReload,
 	RssPoller,
 } from "@bound/platforms";
 import { type ClusterFsResult, loopContextStorage, type UnkernelExecutor } from "@bound/sandbox";
 import type {
 	KeyringConfig,
 	McpConfig,
+	PlatformsConfig,
 	RouteHealthSnapshot,
 	StatusForwardPayload,
 	SyncConfig,
@@ -348,6 +357,12 @@ export interface ServerResult {
 	 */
 	stopLeaderElections: () => void;
 	/**
+	 * Applies a reloaded `platforms` config to the running connectors (#900):
+	 * `allowed_users` takes effect on live connectors at once and on any later
+	 * leadership gain. Returns the changes that only apply on restart.
+	 */
+	applyPlatformsConfig: (next: PlatformsConfig) => { restartRequired: string[] };
+	/**
 	 * Stops the background intervals initServer started (client-tool-call
 	 * expiry scan, warm-poke driver, remote platform-tool refresh) and removes
 	 * the process-exit listeners that back them. They hold the event loop open,
@@ -467,6 +482,16 @@ export interface ServerDeps {
 	sandboxExecutor?: UnkernelExecutor | null;
 	/** Host path of the web terminals' shared persistent data disk (#828). */
 	terminalDataDiskPath?: string;
+	/**
+	 * Platform client factories for tests: a fake Discord client or Telegram Bot
+	 * API. Production omits this and connects to the real services.
+	 */
+	platformClients?: {
+		discordClientFactory?: DiscordClientFactory;
+		telegramApiFactory?: (token: string) => TelegramApi;
+	};
+	/** Platform leader-election tunables; tests shorten the host heartbeat. */
+	platformLeaderElection?: { hostHeartbeatIntervalMs?: number };
 }
 
 export async function initServer(deps: ServerDeps): Promise<ServerResult> {
@@ -501,6 +526,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		credentialService,
 		getMcpConfig,
 		vaultKeyRing,
+		platformClients,
+		platformLeaderElection,
 	} = deps;
 
 	// Scheduled pre-check runner (#473). Constructed up front so the web API's
@@ -556,6 +583,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	// MCP platform registry — declared here so message:created handler can reference it,
 	// populated in the platform connectors section below.
 	let platformMcpRegistry: PlatformMcpRegistry | null = null;
+	// Replaced once the platforms block below has read the booted config.
+	let applyPlatformsConfig: ServerResult["applyPlatformsConfig"] = () => ({
+		restartRequired: [],
+	});
 	// Connector tool — created after platform registry setup, used by message handler
 	// for user-facing threads that need connector access.
 	let connectorTool: ConnectorToolSource = null;
@@ -1727,7 +1758,63 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		appContext.logger.info("[platforms] Not configured (no platforms.json)");
 	}
 	{
-		const platformsConfig = platformsResult?.ok ? platformsResult.value : { connectors: [] };
+		// The config the connectors run with. A reload replaces its allowed_users
+		// (live) and leaves restart-only settings at their booted values.
+		let platformsConfig: PlatformsConfig = platformsResult?.ok
+			? platformsResult.value
+			: { connectors: [] };
+		const liveConnectors = new Map<string, DiscordMcpServer | TelegramMcpServer>();
+		const runningAllowedUsers = (platform: string): string[] | undefined =>
+			platformsConfig.connectors.find((c) => c.platform === platform)?.allowed_users;
+		// A connector that connect() is still logging in is not in liveConnectors
+		// yet. It reads the running list when it is created, so a reload that lands
+		// during login reaches it before its first event (#900).
+		const adoptConnector = (platform: string, server: DiscordMcpServer | TelegramMcpServer) => {
+			const allowed = runningAllowedUsers(platform);
+			if (allowed) server.updateConfig({ allowed_users: allowed });
+			liveConnectors.set(platform, server);
+		};
+		applyPlatformsConfig = (next) => {
+			const previous = platformsConfig;
+			const plan = planPlatformsConfigReload(platformsConfig, next);
+			platformsConfig = plan.applied;
+			const appliedLive: string[] = [];
+			const pending: string[] = [];
+			for (const platform of plan.allowedUsersChanged) {
+				const allowed = runningAllowedUsers(platform);
+				const server = liveConnectors.get(platform);
+				if (allowed && server) {
+					server.updateConfig({ allowed_users: allowed });
+					appliedLive.push(platform);
+				} else {
+					pending.push(platform);
+				}
+				const before = previous.connectors.find((c) => c.platform === platform)?.allowed_users;
+				if (
+					(platform === "discord" || platform === "discord-interaction") &&
+					before &&
+					before.length > 0 &&
+					allowed?.length === 0
+				) {
+					appContext.logger.warn(
+						"[platforms] Discord allowed_users is now empty: every user can message the bot",
+						{ platform },
+					);
+				}
+			}
+			if (appliedLive.length > 0) {
+				appContext.logger.info("[platforms] Applied allowed_users to live connectors", {
+					platforms: appliedLive,
+				});
+			}
+			if (pending.length > 0) {
+				appContext.logger.info(
+					"[platforms] Recorded allowed_users for connectors that are not live on this host; they apply when the connector starts",
+					{ platforms: pending },
+				);
+			}
+			return { restartRequired: plan.restartRequired };
+		};
 
 		platformMcpRegistry = new PlatformMcpRegistryClass({
 			db: appContext.db,
@@ -1769,20 +1856,36 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					];
 					for (const connectorConfig of platformsConfig.connectors) {
 						try {
-							await setupDiscordServers(
-								connectorConfig,
-								platformMcpRegistry,
-								appContext.logger,
-								platformCommands,
-							);
-							await setupTelegramServers(
-								connectorConfig,
-								platformMcpRegistry,
-								appContext.logger,
-								platformCommands,
-								{ allowlist: appContext.config.allowlist },
-							);
+							const platform = connectorConfig.platform;
+							// onCreated adopts the server before its first event, applying
+							// any reload that landed while login or getMe was in flight.
+							const adopt = (server: DiscordMcpServer | TelegramMcpServer) =>
+								adoptConnector(platform, server);
+							const server =
+								(await setupDiscordServers(
+									connectorConfig,
+									platformMcpRegistry,
+									appContext.logger,
+									platformCommands,
+									platformClients?.discordClientFactory,
+									undefined,
+									adopt,
+								)) ??
+								(await setupTelegramServers(
+									connectorConfig,
+									platformMcpRegistry,
+									appContext.logger,
+									platformCommands,
+									{
+										allowlist: appContext.config.allowlist,
+										apiFactory: platformClients?.telegramApiFactory,
+										onCreated: adopt,
+									},
+								));
+							if (server && liveConnectors.get(platform) !== server) adopt(server);
 						} catch (err) {
+							// A server adopted before a failed registration is not live.
+							liveConnectors.delete(connectorConfig.platform);
 							appContext.logger.warn(
 								`[platforms-mcp] Could not setup server for '${connectorConfig.platform}': ${err}`,
 							);
@@ -1802,6 +1905,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					"[platforms-mcp] Leader election: disconnect() — stopping subscriptions",
 				);
 				appContext.eventBus.off("connector:handle_synced", activateSyncedHandle);
+				liveConnectors.clear();
 				// A non-leader keeps the registry but holds no subscriptions.
 				await platformMcpRegistry?.shutdown();
 				appContext.logger.info("[platforms-mcp] All subscriptions stopped");
@@ -1860,6 +1964,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				appContext.siteId,
 				undefined,
 				appContext.logger,
+				platformLeaderElection,
 			);
 			await leaderElection.start();
 			leaderElectionStops.push(() => leaderElection.stop());
@@ -2032,6 +2137,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		platformMcpRegistry,
 		handleMessageTracker,
 		stopLeaderElections,
+		applyPlatformsConfig: (next) => applyPlatformsConfig(next),
 		stopScanIntervals,
 		syncMcpEventServers: () =>
 			mcpEventSync && deps.mcpClients ? mcpEventSync.sync(deps.mcpClients) : Promise.resolve(),

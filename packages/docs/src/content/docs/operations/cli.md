@@ -649,9 +649,23 @@ it reconnects changed MCP servers, rebuilds the model router, reloads the keyrin
 keys, and applies `sync.ws` changes. A file that fails inside the daemon keeps its previous value
 and is logged. `sync.crypto_suite` stays at the booted suite until restart.
 
-Live platform connectors keep the `platforms` settings they started with, including
-`allowed_users`, even though the reload reports success. Restart Bound to apply a `platforms`
-change, such as removing a user's access.
+Platform connectors apply a changed `allowed_users` list without reconnecting, for additions and
+removals. The new list also reaches a connector that is still logging in during the reload, and a
+connector that starts later after a failover. A host that is not running the connector logs that
+the list was recorded rather than applied. Other `platforms` changes (a connector's `token`,
+`signing_secret`, `leadership`, or `failover_threshold_ms`, and adding, removing, or reordering
+connectors) are not applied: the daemon logs
+`Some config changes were not applied and take effect after a restart` with the fields, and keeps
+the running values until Bound restarts. An invalid `platforms` section leaves the previous
+settings in force and logs the error.
+
+A reload has these limits:
+
+- An empty Discord `allowed_users` list lets every user message the bot, as it does at boot. The
+  daemon logs a warning when a reload empties a list that was not empty.
+- A Telegram user mapped under `allowlist` (`platforms.telegram`) keeps access after removal from
+  `allowed_users` until Bound restarts, because `allowlist` is read once at boot.
+- Messages a connector accepted before the reload are still delivered.
 
 `allowlist` is read once at boot; the command rejects it and a restart applies the change. With no
 live daemon, the command reports that the configuration applies on the next start. Windows has no

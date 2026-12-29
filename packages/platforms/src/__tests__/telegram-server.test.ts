@@ -157,6 +157,45 @@ describe("Telegram MCP server — events", () => {
 		expect(result.events).toEqual([]);
 	});
 
+	it("#900: updateConfig applies allowed_users changes without restarting the poll loop", async () => {
+		const mock = createMockTelegramApi();
+		const c = await connect(mock, { allowed_users: ["111"] });
+		const group = await openStream(c, {
+			name: "message.received",
+			arguments: { chat_id: "-100" },
+		});
+		mock.pushUpdates([messageUpdate({ from_id: 111, chat_id: -100, text: "before" })]);
+		await waitUntil(() => eventsOf(group).length === 1);
+
+		server?.updateConfig(telegramConfig({ allowed_users: ["222"] }));
+		const removedDm = messageUpdate({ from_id: 111, text: "removed in DM" });
+		mock.pushUpdates([
+			messageUpdate({ from_id: 111, chat_id: -100, text: "removed in group" }),
+			removedDm,
+			messageUpdate({ from_id: 222, chat_id: -100, text: "added" }),
+		]);
+		await waitUntil(() => eventsOf(group).length === 2);
+		await waitUntil(() => mock.callsTo("getUpdates").length >= 3);
+		expect(eventsOf(group).map((e) => e.data.content)).toEqual(["before", "added"]);
+		// One poll loop throughout: the offset kept advancing, so nothing is refetched.
+		const offsets = mock
+			.callsTo("getUpdates")
+			.map((call) => call.params.offset as number | undefined)
+			.filter((offset): offset is number => offset !== undefined);
+		expect(offsets.length).toBeGreaterThan(1);
+		expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
+		expect(new Set(offsets).size).toBe(offsets.length);
+		group.close();
+
+		// A private chat with the removed user can no longer be subscribed.
+		await expect(
+			openStream(c, { name: "message.received", arguments: { chat_id: "111" } }),
+		).rejects.toThrow(/not in allowed_users/);
+		const listed = await c.callTool({ name: "telegram_list_chats", arguments: {} });
+		expect(textOf(listed)).toContain('"222"');
+		expect(textOf(listed)).not.toContain('"111"');
+	});
+
 	it("dedups a redelivered chat:message and tracks the getUpdates offset", async () => {
 		const mock = createMockTelegramApi();
 		const c = await connect(mock);

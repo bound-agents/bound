@@ -1261,6 +1261,314 @@ describe("initServer — platform leader-election adapter", () => {
 		expect(leaderRow?.value).toBe(siteId);
 	});
 
+	it("#900: applyPlatformsConfig applies allowed_users and reports restart-only changes", async () => {
+		const booted = {
+			platform: "discord",
+			token: "not-a-real-token",
+			allowed_users: ["1"],
+			leadership: "auto" as const,
+			failover_threshold_ms: 30_000,
+		};
+		const appContext = makeAppContext(db, siteId, {
+			platforms: { ok: true, value: { connectors: [booted] } },
+		});
+		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
+		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+
+		expect(
+			result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: ["2"] }] }),
+		).toEqual({ restartRequired: [] });
+		// The applied allowed_users is now the running baseline; only the token differs.
+		expect(
+			result.applyPlatformsConfig({
+				connectors: [{ ...booted, token: "rotated", allowed_users: ["2"] }],
+			}),
+		).toEqual({ restartRequired: ["discord.token"] });
+	});
+
+	it("#900: a reload logs no live update without a live connector and warns when Discord empties", async () => {
+		const booted = {
+			platform: "discord",
+			token: "not-a-real-token",
+			allowed_users: ["1"],
+			leadership: "auto" as const,
+			failover_threshold_ms: 30_000,
+		};
+		const appContext = makeAppContext(db, siteId, {
+			platforms: { ok: true, value: { connectors: [booted] } },
+		});
+		const infos: string[] = [];
+		const warns: string[] = [];
+		appContext.logger = {
+			...silentLogger(),
+			info: (msg: string) => {
+				infos.push(msg);
+			},
+			warn: (msg: string) => {
+				warns.push(msg);
+			},
+		};
+		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
+		// The fake token never logs in, so no Discord connector is live here.
+		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+
+		result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: [] }] });
+		expect(infos).not.toContain("[platforms] Applied allowed_users to live connectors");
+		expect(infos.some((m) => m.startsWith("[platforms] Recorded allowed_users"))).toBe(true);
+		expect(warns).toContain(
+			"[platforms] Discord allowed_users is now empty: every user can message the bot",
+		);
+
+		// Empty to non-empty, and empty to empty, do not warn.
+		warns.length = 0;
+		result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: ["2"] }] });
+		result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: [] }] });
+		result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: [] }] });
+		expect(
+			warns.filter((m) => m.startsWith("[platforms] Discord allowed_users is now empty")),
+		).toHaveLength(1);
+	});
+
+	// #900 connect-window: a reload that lands while connect() awaits the
+	// Discord login or Telegram getMe must reach the connector that then starts.
+	describe("#900: reloads during connect and across leadership changes", () => {
+		const rival = "rival-site";
+		const seat = "platform_leader:mcp-platforms";
+
+		async function waitUntil(check: () => boolean, label: string, timeoutMs = 5_000) {
+			const deadline = Date.now() + timeoutMs;
+			while (!check()) {
+				if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+				await new Promise((r) => setTimeout(r, 5));
+			}
+		}
+
+		/** A dead rival holds the seat, so this host promotes on its first staleness check. */
+		function seatRival(): void {
+			const old = new Date(Date.now() - 3_600_000).toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, online_at, modified_at, deleted, work_spool_capable) VALUES (?, 'rival', ?, ?, 0, 1) ON CONFLICT(site_id) DO NOTHING",
+				[rival, old, old],
+			);
+			db.run(
+				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET value = excluded.value, deleted = 0",
+				[seat, rival, new Date().toISOString()],
+			);
+		}
+
+		function deferred<T = void>() {
+			let resolve!: (value: T) => void;
+			let reject!: (err: unknown) => void;
+			const promise = new Promise<T>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		}
+
+		function connectorConfig(platform: string, allowed: string[]) {
+			return {
+				platform,
+				token: "123:not-a-real-token",
+				allowed_users: allowed,
+				leadership: "auto" as const,
+				failover_threshold_ms: 90,
+			};
+		}
+
+		async function boot(platformClients: Record<string, unknown>, connector: unknown) {
+			seatRival();
+			const appContext = makeAppContext(db, siteId, {
+				platforms: { ok: true, value: { connectors: [connector] } },
+			});
+			const agentLoopFactory = { createAuxLoopRunner: () => undefined };
+			result = await initServer({
+				...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+				platformClients,
+				platformLeaderElection: { hostHeartbeatIntervalMs: 30 },
+			});
+			return appContext;
+		}
+
+		it("Discord: a connector that goes live enforces the latest reloaded allowed_users", async () => {
+			type Handler = (...args: unknown[]) => Promise<void> | void;
+			const clients: Array<{ handlers: Map<string, Handler[]> }> = [];
+			const logins: Array<() => Promise<void>> = [];
+			const discordClientFactory = async () => {
+				const handlers = new Map<string, Handler[]>();
+				const client = {
+					handlers,
+					on(event: string, handler: Handler) {
+						handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+						return client;
+					},
+					login: () => {
+						const next = logins.shift();
+						if (!next) throw new Error("unexpected login");
+						return next();
+					},
+					destroy: async () => {},
+				};
+				clients.push(client);
+				return client;
+			};
+			// Returns whether the newest connector admitted an event-routed command.
+			const admits = async (userId: string): Promise<boolean> => {
+				const client = clients.at(-1);
+				let admitted = false;
+				const interaction = {
+					id: randomUUID(),
+					user: { id: userId, username: userId, displayName: null },
+					channelId: "ch-1",
+					isChatInputCommand: () => true,
+					isContextMenuCommand: () => false,
+					commandName: "ask",
+					options: { data: [] },
+					deferReply: async () => {
+						admitted = true;
+					},
+					editReply: async () => ({}),
+					reply: async () => ({}),
+				};
+				for (const handler of client?.handlers.get("interactionCreate") ?? []) {
+					await handler(interaction);
+				}
+				return admitted;
+			};
+			const booted = connectorConfig("discord", ["1"]);
+			const reload = (allowed: string[]) =>
+				result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: allowed }] });
+
+			// 1. The first connect fails; a reload lands before the retry.
+			logins.push(async () => {
+				throw new Error("An invalid token was provided.");
+			});
+			await boot({ discordClientFactory }, booted);
+			await waitUntil(() => clients.length === 1 && logins.length === 0, "first login");
+			await waitUntil(
+				() =>
+					db.query(`SELECT value FROM cluster_config WHERE key = '${seat}'`).get() !== null &&
+					(
+						db.query(`SELECT value FROM cluster_config WHERE key = '${seat}'`).get() as {
+							value: string;
+						}
+					).value === siteId,
+				"first claim",
+			);
+			reload(["2"]);
+
+			// 2. Leadership is lost and regained; this connect's login is held while
+			// two more reloads land.
+			const held = deferred();
+			logins.push(() => held.promise);
+			seatRival();
+			await waitUntil(() => clients.length === 2, "second login");
+			reload(["3"]);
+			reload(["4"]);
+			held.resolve();
+			await waitUntil(
+				() => result.platformMcpRegistry.getServerNames().includes("discord"),
+				"discord registered",
+			);
+			expect(await admits("1")).toBe(false);
+			expect(await admits("2")).toBe(false);
+			expect(await admits("3")).toBe(false);
+			expect(await admits("4")).toBe(true);
+
+			// 3. A reload reaches the gate of the server connect() created.
+			reload(["1"]);
+			expect(await admits("1")).toBe(true);
+			expect(await admits("4")).toBe(false);
+
+			// 4. Leadership regained after that reload starts on the reloaded list.
+			logins.push(async () => {});
+			seatRival();
+			await waitUntil(() => clients.length === 3, "third login");
+			await waitUntil(
+				() => result.platformMcpRegistry.getServerNames().includes("discord"),
+				"discord re-registered",
+			);
+			expect(await admits("1")).toBe(true);
+			expect(await admits("4")).toBe(false);
+		});
+
+		it("Telegram: a connector that goes live enforces the latest reloaded allowed_users", async () => {
+			const { createMockTelegramApi, messageUpdate } =
+				await import("../../../../../platforms/src/__tests__/telegram-test-helpers.js");
+			const mock = createMockTelegramApi();
+			const getMes: Array<() => Promise<unknown>> = [];
+			const bot = { id: 999, is_bot: true, first_name: "Bound", username: "bound_bot" };
+			mock.on("getMe", () => {
+				const next = getMes.shift();
+				if (!next) throw new Error("unexpected getMe");
+				return next();
+			});
+			const replies = () =>
+				mock
+					.callsTo("sendMessage")
+					.map((call: { params: Record<string, unknown> }) => String(call.params.chat_id));
+			// A private /model command is answered only when the sender passes the gate.
+			const admits = async (userId: number): Promise<boolean> => {
+				const before = mock.callsTo("getUpdates").length;
+				const repliesBefore = replies().length;
+				mock.pushUpdates([messageUpdate({ from_id: userId, text: "/model" })]);
+				// The loop polls again only after it has handled the pushed update.
+				await waitUntil(() => mock.callsTo("getUpdates").length > before, "update handled", 2_000);
+				await new Promise((r) => setTimeout(r, 20));
+				return replies().slice(repliesBefore).includes(String(userId));
+			};
+			const booted = connectorConfig("telegram", ["1"]);
+			const reload = (allowed: string[]) =>
+				result.applyPlatformsConfig({ connectors: [{ ...booted, allowed_users: allowed }] });
+
+			getMes.push(async () => {
+				throw new Error("Unauthorized");
+			});
+			await boot({ telegramApiFactory: () => mock.api }, booted);
+			await waitUntil(() => mock.callsTo("getMe").length === 1, "first getMe");
+			await waitUntil(
+				() =>
+					(
+						db.query(`SELECT value FROM cluster_config WHERE key = '${seat}'`).get() as {
+							value: string;
+						} | null
+					)?.value === siteId,
+				"first claim",
+			);
+			reload(["2"]);
+
+			const held = deferred<unknown>();
+			getMes.push(() => held.promise);
+			seatRival();
+			await waitUntil(() => mock.callsTo("getMe").length === 2, "second getMe");
+			reload(["3"]);
+			reload(["4"]);
+			held.resolve(bot);
+			await waitUntil(
+				() => result.platformMcpRegistry.getServerNames().includes("telegram"),
+				"telegram registered",
+			);
+			expect(await admits(1)).toBe(false);
+			expect(await admits(3)).toBe(false);
+			expect(await admits(4)).toBe(true);
+
+			reload(["1"]);
+			expect(await admits(1)).toBe(true);
+
+			getMes.push(async () => bot);
+			seatRival();
+			await waitUntil(() => mock.callsTo("getMe").length === 3, "third getMe");
+			await waitUntil(
+				() => result.platformMcpRegistry.getServerNames().includes("telegram"),
+				"telegram re-registered",
+			);
+			const repliesBefore = replies().length;
+			expect(await admits(4)).toBe(false);
+			expect(replies().length).toBe(repliesBefore);
+			expect(await admits(1)).toBe(true);
+		});
+	});
+
 	it("skips leader election but still builds the registry when zero connectors are configured", async () => {
 		const appContext = makeAppContext(db, siteId, {
 			platforms: { ok: true, value: { connectors: [] } },

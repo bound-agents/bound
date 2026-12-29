@@ -1169,4 +1169,97 @@ describe("SIGHUP handler", () => {
 
 		expect(callCount).toBe(0);
 	});
+
+	it("#900: applies a valid platforms reload to live connectors and reports restart-only changes", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const booted = {
+			connectors: [
+				{
+					platform: "discord",
+					token: "t",
+					allowed_users: ["1", "2"],
+					leadership: "auto",
+					failover_threshold_ms: 300_000,
+				},
+			],
+		};
+		const mockAppContext: TestAppContext = {
+			logger: testLogger,
+			optionalConfig: { platforms: { ok: true, value: booted } },
+		};
+		writeFileSync(
+			join(tempDir, "platforms.json"),
+			JSON.stringify({
+				connectors: [{ platform: "discord", token: "rotated", allowed_users: ["2", "3"] }],
+			}),
+		);
+		const received: unknown[] = [];
+		await reloadConfigs({
+			appContext: mockAppContext,
+			configDir: tempDir,
+			logger: testLogger,
+			onPlatformsConfigChanged: (next) => {
+				received.push(next);
+				return { restartRequired: ["discord.token"] };
+			},
+		} as never);
+
+		expect(received).toHaveLength(1);
+		expect(
+			(received[0] as { connectors: Array<{ allowed_users: string[] }> }).connectors[0]
+				?.allowed_users,
+		).toEqual(["2", "3"]);
+		expect(testLogger.getMessages("warn")).toContain(
+			"Some config changes were not applied and take effect after a restart",
+		);
+		const complete = testLogger.logs.find((l) => l.message === "Config reload complete");
+		expect(complete?.details).toMatchObject({
+			changed: ["platforms"],
+			errors: [],
+			restartRequired: ["platforms: discord.token"],
+		});
+	});
+
+	it("#900: an invalid platforms reload keeps the old settings and skips the live apply", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const booted = {
+			connectors: [
+				{
+					platform: "telegram",
+					token: "1:t",
+					allowed_users: ["111"],
+					leadership: "auto",
+					failover_threshold_ms: 300_000,
+				},
+			],
+		};
+		const previous = { ok: true, value: booted };
+		const mockAppContext: TestAppContext = {
+			logger: testLogger,
+			optionalConfig: { platforms: previous },
+		};
+		// Telegram allowed_users must be numeric, so this section fails validation.
+		writeFileSync(
+			join(tempDir, "platforms.json"),
+			JSON.stringify({
+				connectors: [{ platform: "telegram", token: "1:t", allowed_users: ["@alice"] }],
+			}),
+		);
+		let called = false;
+		await reloadConfigs({
+			appContext: mockAppContext,
+			configDir: tempDir,
+			logger: testLogger,
+			onPlatformsConfigChanged: () => {
+				called = true;
+				return { restartRequired: [] };
+			},
+		} as never);
+
+		expect(called).toBe(false);
+		expect(mockAppContext.optionalConfig.platforms).toBe(previous);
+		expect(testLogger.getMessages("error")).toContain("Failed to reload platforms config");
+		const complete = testLogger.logs.find((l) => l.message === "Config reload complete");
+		expect(complete?.details).toMatchObject({ errors: ["platforms"], restartRequired: [] });
+	});
 });

@@ -12,6 +12,7 @@ import {
 	type Logger,
 	type McpConfig,
 	type ModelBackendsConfig,
+	type PlatformsConfig,
 	type SyncConfig,
 	type WsConfig,
 } from "@bound/shared";
@@ -63,6 +64,13 @@ interface SighupHandlerConfig {
 	 */
 	onKeyringChanged?: (newKeyring: KeyringConfig) => void;
 	/**
+	 * Callback invoked on every reload whose `platforms` section validates (#900).
+	 * Applies `allowed_users` to live connectors and returns the changes that
+	 * only take effect on restart, which the reload then reports. Not invoked for
+	 * an invalid section: the previous settings stay in force.
+	 */
+	onPlatformsConfigChanged?: (newConfig: PlatformsConfig) => { restartRequired: string[] };
+	/**
 	 * Resolve the candidate pre-shared key set, including the spoke's host.psk.
 	 * Invoked on every reload, even when the config files have not changed.
 	 */
@@ -104,6 +112,7 @@ export async function reloadConfigs(
 		onNetworkConfigChanged,
 		onModelBackendsChanged,
 		onKeyringChanged,
+		onPlatformsConfigChanged,
 		loadPsks,
 		onPeerCredentialsChanged,
 		onReloadStart,
@@ -233,6 +242,26 @@ export async function reloadConfigs(
 		}
 		if (signal?.aborted) return;
 
+		// Platform connectors apply allowed_users live; everything else they
+		// report as restart-only, and the reload says so instead of plain success.
+		const restartRequired: string[] = [];
+		if (onPlatformsConfigChanged && newOptionalConfigs.platforms?.ok) {
+			try {
+				const outcome = onPlatformsConfigChanged(newOptionalConfigs.platforms.value);
+				restartRequired.push(...outcome.restartRequired.map((field) => `platforms: ${field}`));
+			} catch (err) {
+				errors.push("platforms");
+				logger.error("Platforms config reload failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		if (restartRequired.length > 0) {
+			logger.warn("Some config changes were not applied and take effect after a restart", {
+				restartRequired,
+			});
+		}
+
 		// Handle network config changes — re-apply the sandbox network jail
 		if (onNetworkConfigChanged && changes.includes("network")) {
 			try {
@@ -341,6 +370,7 @@ export async function reloadConfigs(
 			changed: changes,
 			errors,
 			deferred,
+			restartRequired,
 			unchanged: Object.keys(newOptionalConfigs).filter(
 				(k) => !changes.includes(k) && !errors.includes(k) && !deferred.includes(k),
 			),

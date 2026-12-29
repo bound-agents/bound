@@ -890,6 +890,7 @@ async function bootNode(
 					platformMcpRegistry: null,
 					handleMessageTracker: new HandleMessageTracker({ watchdogIntervalMs: 0 }),
 					stopLeaderElections: () => {},
+					applyPlatformsConfig: () => ({ restartRequired: [] }),
 					stopScanIntervals: () => {},
 					syncMcpEventServers: () => Promise.resolve(),
 					// Single-host fallback (no model router / no sync): the holder is never
@@ -990,6 +991,8 @@ async function bootNode(
 			await applyModelBackends(newConfig);
 		},
 		onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost),
+		// #900: allowed_users applies to live connectors; the rest is reported.
+		onPlatformsConfigChanged: (newConfig) => serverResult.applyPlatformsConfig(newConfig),
 		onWsConfigChanged: async (newWsConfig) => {
 			// Update WS client config. Changes take effect on next reconnection/connection.
 			// - reconnect_max_interval: takes effect on next reconnection

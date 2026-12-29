@@ -1,11 +1,15 @@
 import type { AllowlistConfig, Logger, PlatformConnectorConfig } from "@bound/shared";
-import { createDiscordServer } from "./connectors/discord-server.js";
+import { createDiscordServer, type DiscordMcpServer } from "./connectors/discord-server.js";
 import {
 	createTelegramApi,
 	type TelegramApi,
 	type TelegramUser,
 } from "./connectors/telegram-api.js";
-import { createTelegramServer, type TelegramServerOptions } from "./connectors/telegram-server.js";
+import {
+	createTelegramServer,
+	type TelegramMcpServer,
+	type TelegramServerOptions,
+} from "./connectors/telegram-server.js";
 import type { PlatformMcpRegistry } from "./mcp-registry.js";
 import type { PlatformCommandSpec } from "./platform-commands.js";
 
@@ -226,6 +230,11 @@ function wireGatewaySessionRecovery(
  *   should not pass this — the default constructs a real discord.js Client.
  * @param recoveryOptions Gateway session recovery tunables (tests inject
  *   millisecond-scale values; production omits this for the defaults).
+ * @param onCreated Called synchronously with the server as soon as it exists,
+ *   before registration and before any gateway event can reach it. The caller
+ *   applies settings that changed while login was in flight (#900).
+ * @returns The registered server (for live config updates), or undefined when
+ *   the connector is not a Discord connector.
  */
 export async function setupDiscordServers(
 	config: PlatformConnectorConfig,
@@ -234,9 +243,10 @@ export async function setupDiscordServers(
 	commands?: PlatformCommandSpec[],
 	clientFactory: DiscordClientFactory = defaultDiscordClientFactory,
 	recoveryOptions?: GatewayRecoveryOptions,
-): Promise<void> {
+	onCreated?: (server: DiscordMcpServer) => void,
+): Promise<DiscordMcpServer | undefined> {
 	if (config.platform !== "discord" && config.platform !== "discord-interaction") {
-		return; // Not a Discord connector
+		return undefined; // Not a Discord connector
 	}
 
 	try {
@@ -268,9 +278,11 @@ export async function setupDiscordServers(
 		wireGatewaySessionRecovery(discordClient, config.token, logger, recoveryOptions);
 
 		const server = createDiscordServer(config, discordClient, logger, commands);
+		onCreated?.(server);
 		await registry.registerServer(config.platform, server);
 
 		logger.info(`[platforms-mcp] Discord server registered for '${config.platform}'`);
+		return server;
 	} catch (err) {
 		logger.error("[platforms-mcp] Failed to setup Discord server", {
 			platform: config.platform,
@@ -304,6 +316,12 @@ export interface TelegramSetupOptions {
 	apiFactory?: (token: string) => TelegramApi;
 	/** Extra server tunables (poll timeout, retry delays) for tests. */
 	serverOptions?: Omit<TelegramServerOptions, "identities" | "commands" | "botUser">;
+	/**
+	 * Called synchronously with the server as soon as it exists, before any
+	 * update is handled. The caller applies settings that changed while getMe
+	 * was in flight (#900).
+	 */
+	onCreated?: (server: TelegramMcpServer) => void;
 }
 
 /**
@@ -321,8 +339,8 @@ export async function setupTelegramServers(
 	logger: Logger,
 	commands?: PlatformCommandSpec[],
 	options: TelegramSetupOptions = {},
-): Promise<void> {
-	if (config.platform !== "telegram") return;
+): Promise<TelegramMcpServer | undefined> {
+	if (config.platform !== "telegram") return undefined;
 	if (!config.token) {
 		throw new Error("telegram connector requires a bot token");
 	}
@@ -341,8 +359,10 @@ export async function setupTelegramServers(
 			commands,
 			botUser,
 		});
+		options.onCreated?.(server);
 		await registry.registerServer(config.platform, server);
 		logger.info(`[platforms-mcp] Telegram server registered for '${config.platform}'`);
+		return server;
 	} catch (err) {
 		// A server created before a registration failure is already polling;
 		// close it so a failed setup leaves no orphan poller behind.
