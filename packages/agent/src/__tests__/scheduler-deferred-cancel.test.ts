@@ -11,11 +11,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema, createDatabase, keepCancel } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	createDatabase,
+	findTaskById,
+	getKeptCancels,
+	keepCancel,
+} from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler } from "../scheduler";
-import { CANCEL_REASSERT_WINDOW_MS, cancelTask, reassertCancels } from "../task-cancel";
+import {
+	CANCEL_REASSERT_WINDOW_MS,
+	cancelTask,
+	deferredCancelUpdates,
+	reassertCancels,
+} from "../task-cancel";
 import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
 const TRIGGER = "connector:event:h-self";
@@ -227,5 +239,138 @@ describe("#1055: a self-detached task never runs again", () => {
 		cancelTask(db, taskId, siteId, { deleteTask: true, afterRunHere: true });
 		expect(reassertCancels(db, siteId, { runIsLive: () => true })).toBe(0);
 		expect(taskRow(taskId)).toMatchObject({ status: "running", deleted: 0 });
+	});
+
+	/** Task row versions this host logged after the run's last `running` version. */
+	function versionsAfterRun(id: string): Array<{ status: string; deleted?: number }> {
+		const rows = db
+			.query(
+				"SELECT row_data FROM change_log WHERE table_name = 'tasks' AND row_id = ? ORDER BY hlc",
+			)
+			.all(id) as Array<{ row_data: string }>;
+		const versions = rows.map(
+			(r) => JSON.parse(r.row_data) as { status: string; deleted?: number },
+		);
+		const lastRunning = versions.findLastIndex((v) => v.status === "running");
+		return versions.slice(lastRunning + 1);
+	}
+
+	async function runOnceDetaching(outcome: "ok" | "soft" | "hard"): Promise<string> {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		insertThread(threadId);
+		insertEventTask(taskId, threadId);
+		const scheduler = new Scheduler(makeCtx(), () => ({
+			run: async (): Promise<AgentLoopResult> => {
+				cancelTask(db, taskId, siteId, { deleteTask: true, afterRunHere: true });
+				if (outcome === "hard") throw new Error("boom");
+				return {
+					messagesCreated: 1,
+					toolCallsMade: 1,
+					filesChanged: 0,
+					...(outcome === "soft" ? { error: "soft boom" } : {}),
+				};
+			},
+		}));
+		const { stop } = scheduler.start(10);
+		try {
+			scheduler.onEvent(TRIGGER, null);
+			await waitFor(() => taskRow(taskId).status === "cancelled", {
+				message: "run did not end cancelled",
+			});
+			await sleep(50);
+		} finally {
+			stop();
+		}
+		return taskId;
+	}
+
+	// #1058: a peer that receives the run's end must already see the cancel, so no
+	// sync batch can hand it a claimable re-armed row.
+	for (const outcome of ["ok", "soft", "hard"] as const) {
+		it(`writes the ${outcome} run end and the deferred cancel as one row change`, async () => {
+			const taskId = await runOnceDetaching(outcome);
+			const after = versionsAfterRun(taskId);
+			expect(after.length).toBeGreaterThan(0);
+			expect(after[0]).toMatchObject({ status: "cancelled", deleted: 1 });
+			expect(after.some((v) => v.status !== "cancelled")).toBe(false);
+			// The written cancel is now an ordinary kept cancel with its restore window.
+			expect(getKeptCancels(db, siteId).get(taskId)).toMatchObject({ deleted: true });
+			expect(getKeptCancels(db, siteId).get(taskId)?.afterRun).toBeUndefined();
+		});
+	}
+
+	it("keeps the soft-error result and run count on the cancelled row", async () => {
+		const taskId = await runOnceDetaching("soft");
+		const row = db
+			.query("SELECT run_count, error, lease_id, claimed_by FROM tasks WHERE id = ?")
+			.get(taskId) as { run_count: number; error: string; lease_id: null; claimed_by: null };
+		expect(row).toMatchObject({ run_count: 1, lease_id: null, claimed_by: null });
+		expect(row.error).toContain("soft boom");
+	});
+
+	it("never folds a cancel into a heartbeat's run end (#1032)", () => {
+		const taskId = randomUUID();
+		const threadId = randomUUID();
+		insertThread(threadId);
+		insertEventTask(taskId, threadId, "running");
+		db.run("UPDATE tasks SET type = 'heartbeat' WHERE id = ?", [taskId]);
+		keepCancel(db, siteId, taskId, { until: Date.now() + 60_000, deleted: true, afterRun: true });
+		expect(deferredCancelUpdates(db, siteId, taskId)).toBeNull();
+	});
+
+	describe("runTask with a deferred cancel", () => {
+		type Internals = {
+			runTask(task: unknown): void;
+			runningTasks: Map<string, { leaseId: string; startedAt: Date; abort: AbortController }>;
+		};
+
+		function claimedWithDeferredCancel(): string {
+			const taskId = randomUUID();
+			const threadId = randomUUID();
+			insertThread(threadId);
+			insertEventTask(taskId, threadId, "claimed");
+			keepCancel(db, siteId, taskId, {
+				until: Date.now() + CANCEL_REASSERT_WINDOW_MS,
+				deleted: true,
+				afterRun: true,
+			});
+			return taskId;
+		}
+
+		function schedulerCountingRuns(runs: string[]): Internals {
+			return new Scheduler(makeCtx(), (config: AgentLoopConfig) => ({
+				run: async (): Promise<AgentLoopResult> => {
+					runs.push(config.threadId);
+					return { messagesCreated: 0, toolCallsMade: 0, filesChanged: 0 };
+				},
+			})) as unknown as Internals;
+		}
+
+		it("writes the cancel instead of starting a run when none is live here", async () => {
+			const taskId = claimedWithDeferredCancel();
+			const runs: string[] = [];
+			schedulerCountingRuns(runs).runTask(findTaskById(db, taskId));
+			await sleep(30);
+			expect(runs).toHaveLength(0);
+			expect(taskRow(taskId)).toMatchObject({ status: "cancelled", deleted: 1 });
+			expect(getKeptCancels(db, siteId).get(taskId)?.afterRun).toBeUndefined();
+		});
+
+		it("leaves the cancel to the live run's end when a run is live here", async () => {
+			const taskId = claimedWithDeferredCancel();
+			const runs: string[] = [];
+			const scheduler = schedulerCountingRuns(runs);
+			scheduler.runningTasks.set(taskId, {
+				leaseId: randomUUID(),
+				startedAt: new Date(),
+				abort: new AbortController(),
+			});
+			scheduler.runTask(findTaskById(db, taskId));
+			await sleep(30);
+			expect(runs).toHaveLength(0);
+			expect(taskRow(taskId)).toMatchObject({ status: "claimed", deleted: 0 });
+			expect(getKeptCancels(db, siteId).get(taskId)?.afterRun).toBe(true);
+		});
 	});
 });

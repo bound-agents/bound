@@ -66,10 +66,12 @@ import { resolveRequestFallback } from "./resolve-request-fallback";
 import { logSlowStep } from "./slow-step";
 import {
 	applyDeferredCancel,
+	deferredCancelUpdates,
 	HEARTBEAT_REFRESH_MAX_LAG_MS,
 	hasDeferredCancel,
 	reassertCancels,
 	registerTaskRunAborter,
+	settleDeferredCancel,
 } from "./task-cancel";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
@@ -2103,6 +2105,8 @@ export class Scheduler {
 			// LWW drops separate writes carrying the same modified_at. Replicate the
 			// failure, counters, and re-arm together while this firing owns the row.
 			const storedError = carryInterruption(error, current.error);
+			// #1058: a cancel deferred until this run ended is part of the same row change.
+			const cancel = deferredCancelUpdates(db, siteId, task.id);
 			const wrote = updateRowIf(
 				db,
 				"tasks",
@@ -2123,10 +2127,12 @@ export class Scheduler {
 						claimed_at: null,
 						lease_id: null,
 					}),
+					...cancel,
 				},
 				siteId,
 			);
-			return wrote ? { consecutiveFailures, retry, park } : null;
+			if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
+			return wrote ? { consecutiveFailures, retry: cancel ? null : retry, park } : null;
 		});
 		if (!persisted) return null;
 		if (persisted.park) {
@@ -2566,20 +2572,28 @@ export class Scheduler {
 								threadId: task.thread_id,
 							},
 						);
-						const released = updateRowIf(
-							this.ctx.db,
-							"tasks",
-							task.id,
-							{ status: "running", lease_id: leaseId, deleted: 0 },
-							{
-								status: "pending",
-								next_run_at: null,
-								claimed_by: null,
-								claimed_at: null,
-								lease_id: null,
-							},
-							this.ctx.siteId,
-						);
+						const db = this.ctx.db;
+						const siteId = this.ctx.siteId;
+						const released = withTx(db, () => {
+							const cancel = deferredCancelUpdates(db, siteId, task.id);
+							const wrote = updateRowIf(
+								db,
+								"tasks",
+								task.id,
+								{ status: "running", lease_id: leaseId, deleted: 0 },
+								{
+									status: "pending",
+									next_run_at: null,
+									claimed_by: null,
+									claimed_at: null,
+									lease_id: null,
+									...cancel,
+								},
+								siteId,
+							);
+							if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
+							return wrote;
+						});
 						if (!released) schedulerOutcome = "lease_lost";
 						this.runningTasks.delete(task.id);
 						return;
@@ -2954,27 +2968,37 @@ export class Scheduler {
 						// A recurring result and its re-arm must share one outbox entry:
 						// a peer's LWW reducer drops a second write with the same modified_at.
 						// Check status as well as lease so a heartbeat-timeout eviction stays sticky.
-						const wrote = updateRowIf(
-							this.ctx.db,
-							"tasks",
-							task.id,
-							{ status: "running", lease_id: leaseId, deleted: 0 },
-							{
-								status: rearm ? "pending" : "completed",
-								result: resultStr,
-								error: "",
-								run_count: (task.run_count ?? 0) + 1,
-								last_run_at: completedAt,
-								consecutive_failures: 0,
-								...(rearm && {
-									next_run_at: nextRunAt,
-									claimed_by: null,
-									claimed_at: null,
-									lease_id: null,
-								}),
-							},
-							this.ctx.siteId,
-						);
+						// #1058: a cancel deferred until this run ended is part of the same row
+						// change, so no peer can receive the re-armed row without it.
+						const db = this.ctx.db;
+						const siteId = this.ctx.siteId;
+						const wrote = withTx(db, () => {
+							const cancel = deferredCancelUpdates(db, siteId, task.id);
+							const written = updateRowIf(
+								db,
+								"tasks",
+								task.id,
+								{ status: "running", lease_id: leaseId, deleted: 0 },
+								{
+									status: rearm ? "pending" : "completed",
+									result: resultStr,
+									error: "",
+									run_count: (task.run_count ?? 0) + 1,
+									last_run_at: completedAt,
+									consecutive_failures: 0,
+									...(rearm && {
+										next_run_at: nextRunAt,
+										claimed_by: null,
+										claimed_at: null,
+										lease_id: null,
+									}),
+									...cancel,
+								},
+								siteId,
+							);
+							if (written && cancel) settleDeferredCancel(db, siteId, task.id);
+							return written;
+						});
 
 						if (!wrote) {
 							schedulerOutcome = "lease_lost";
@@ -3094,8 +3118,9 @@ export class Scheduler {
 				recordAgentOperationalMetric("scheduler", metricAttributes);
 				recordSchedulerExecutionDuration(performance.now() - executionStartedAt, metricAttributes);
 				this.runningTasks.delete(task.id);
-				// #1055: a cancel deferred until this run ended lands with its end, so
-				// an event already queued cannot start another run before a tick.
+				// #1055: a cancel deferred until this run ended and not already written
+				// with its end (#1058; e.g. the lease was lost) lands here, so an event
+				// already queued cannot start another run before a tick.
 				try {
 					applyDeferredCancel(this.ctx.db, this.ctx.siteId, task.id);
 				} catch (err) {

@@ -158,6 +158,48 @@ export function hasDeferredCancel(db: Database, siteId: string, taskId: string):
 	return getKeptCancels(db, siteId).get(taskId)?.afterRun === true;
 }
 
+/**
+ * The row fields that cancel a task whose run here is ending, or null when it
+ * holds no deferred cancel. The scheduler merges them into the run's own
+ * completion or failure write, so the run end and the cancel are one row
+ * version and no peer can see the re-armed row without the cancel (#1058).
+ * After that write commits, call {@link settleDeferredCancel} in the same
+ * transaction. Heartbeats and consolidation never get them (#1032).
+ */
+export function deferredCancelUpdates(
+	db: Database,
+	siteId: string,
+	taskId: string,
+): {
+	status: "cancelled";
+	next_run_at: null;
+	claimed_by: null;
+	claimed_at: null;
+	lease_id: null;
+	deleted?: number;
+} | null {
+	if (!hasDeferredCancel(db, siteId, taskId)) return null;
+	const kept = getKeptCancels(db, siteId).get(taskId);
+	return {
+		status: "cancelled",
+		next_run_at: null,
+		claimed_by: null,
+		claimed_at: null,
+		lease_id: null,
+		...(kept?.deleted ? { deleted: 1 } : {}),
+	};
+}
+
+/** A deferred cancel was written with the run end: keep restoring it for the usual window. */
+export function settleDeferredCancel(db: Database, siteId: string, taskId: string): void {
+	const kept = getKeptCancels(db, siteId).get(taskId);
+	if (!kept?.afterRun) return;
+	keepCancel(db, siteId, taskId, {
+		until: Date.now() + CANCEL_REASSERT_WINDOW_MS,
+		deleted: kept.deleted,
+	});
+}
+
 function writeDeferredCancel(
 	db: Database,
 	siteId: string,
