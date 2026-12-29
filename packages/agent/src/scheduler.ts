@@ -65,7 +65,9 @@ import { findResumeEnding, parseRateLimitParkSpec } from "./rate-limit-park";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { logSlowStep } from "./slow-step";
 import {
+	applyDeferredCancel,
 	HEARTBEAT_REFRESH_MAX_LAG_MS,
+	hasDeferredCancel,
 	reassertCancels,
 	registerTaskRunAborter,
 } from "./task-cancel";
@@ -1258,7 +1260,9 @@ export class Scheduler {
 				);
 			}
 		}
-		reassertCancels(this.ctx.db, this.ctx.siteId);
+		reassertCancels(this.ctx.db, this.ctx.siteId, {
+			runIsLive: (taskId) => this.runningTasks.has(taskId),
+		});
 	}
 
 	private tick(): void {
@@ -2143,6 +2147,20 @@ export class Scheduler {
 	private runTask(task: Task): void {
 		const leaseId = randomUUID();
 		const now = new Date().toISOString();
+
+		// #1055: a task that detached its own handle may have been claimed again
+		// before its deferred cancel was written. Never start that run: with no
+		// run of it live here, write the cancel now; otherwise the live run's end
+		// writes it and clears this claim.
+		if (hasDeferredCancel(this.ctx.db, this.ctx.siteId, task.id)) {
+			if (!this.runningTasks.has(task.id)) {
+				applyDeferredCancel(this.ctx.db, this.ctx.siteId, task.id);
+			}
+			this.ctx.logger.info("[scheduler] Not starting a run with a deferred cancel", {
+				taskId: task.id,
+			});
+			return;
+		}
 
 		// Mark as running (CAS: only if still claimed by this host)
 		const txFn = this.ctx.db.transaction(() => {
@@ -3076,6 +3094,16 @@ export class Scheduler {
 				recordAgentOperationalMetric("scheduler", metricAttributes);
 				recordSchedulerExecutionDuration(performance.now() - executionStartedAt, metricAttributes);
 				this.runningTasks.delete(task.id);
+				// #1055: a cancel deferred until this run ended lands with its end, so
+				// an event already queued cannot start another run before a tick.
+				try {
+					applyDeferredCancel(this.ctx.db, this.ctx.siteId, task.id);
+				} catch (err) {
+					this.ctx.logger.warn("[scheduler] Deferred cancel not applied at run end", {
+						taskId: task.id,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
 				// Clear the local indicator after persisting the outcome, unless a turn is
 				// still live on the thread (#981). Remote watchers observe the task row
 				// through sync instead.

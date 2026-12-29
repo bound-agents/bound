@@ -1,9 +1,13 @@
 import Database from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { applySchema } from "@bound/core";
+import { applySchema, softDelete, withTx } from "@bound/core";
 import { SYSTEM_TASK_OWNER } from "@bound/shared";
 import { connectorHandleId } from "../connector-handle-id.js";
-import { type ConnectorCaller, createConnectorTool } from "../connector-tool.js";
+import {
+	type ConnectorCaller,
+	type ConnectorTaskCancel,
+	createConnectorTool,
+} from "../connector-tool.js";
 import type { PlatformMcpRegistry } from "../mcp-registry.js";
 
 const SITE = "site-a";
@@ -32,13 +36,16 @@ const unresolved: ConnectorCaller = { resolveActing: () => null };
 let db: Database;
 
 function run(who: ConnectorCaller | undefined, input: Record<string, unknown>): Promise<string> {
-	return createConnectorTool({
-		registry,
-		db,
-		siteId: SITE,
-		remotePlatformRequest,
-		caller: who,
-	}).execute?.(input) as Promise<string>;
+	const base = { registry, db, siteId: SITE, remotePlatformRequest };
+	// An agent-facing tool must carry a cancel (#1055); this stub cancels by delete.
+	const cancelTask: ConnectorTaskCancel = (taskId, { along }) =>
+		withTx(db, () => {
+			along();
+			softDelete(db, "tasks", taskId, SITE);
+		});
+	return createConnectorTool(who ? { ...base, caller: who, cancelTask } : base).execute?.(
+		input,
+	) as Promise<string>;
 }
 
 function attach(who: ConnectorCaller | undefined, channel: string): Promise<string> {
@@ -156,6 +163,11 @@ describe("connector detach and channels ownership", () => {
 		const all = await run(operator, { action: "channels", server_name: "discord" });
 		expect(all).toContain(own);
 		expect(all).toContain(other);
+	});
+
+	it("refuses to build an agent-facing tool without a cancel (#1055)", () => {
+		const ctx = { registry, db, siteId: SITE, caller: alice } as never;
+		expect(() => createConnectorTool(ctx)).toThrow(/cancelTask/);
 	});
 
 	it("refuses detach when the caller's identity cannot be established", async () => {

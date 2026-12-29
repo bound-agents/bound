@@ -1,6 +1,7 @@
 import { callerActingIdentities, cancelTask } from "@bound/agent";
 import { findLiveThreadById } from "@bound/core";
 import {
+	type AgentConnectorToolContext,
 	type ConnectorTaskCancel,
 	type ConnectorToolContext,
 	createConnectorTool,
@@ -19,7 +20,7 @@ export type ConnectorToolSource =
  * user acts only as themselves, and a thread with no live owner is refused.
  */
 export function createThreadConnectorTools(
-	ctx: Omit<ConnectorToolContext, "caller">,
+	ctx: Omit<AgentConnectorToolContext, "caller">,
 	operatorUserId: string | undefined,
 ): (threadId: string) => PlatformRegisteredTool {
 	return (threadId) =>

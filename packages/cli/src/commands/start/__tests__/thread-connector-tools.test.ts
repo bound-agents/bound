@@ -42,7 +42,7 @@ function seedThread(id: string, userId: string): void {
 
 async function attachFrom(threadId: string, channel: string): Promise<string> {
 	const tools = createThreadConnectorTools(
-		{ registry, db, siteId: SITE, remotePlatformRequest },
+		{ registry, db, siteId: SITE, remotePlatformRequest, cancelTask: () => {} },
 		OPERATOR,
 	);
 	return (await tools(threadId).execute?.({

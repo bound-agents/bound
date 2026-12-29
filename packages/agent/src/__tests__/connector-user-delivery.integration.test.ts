@@ -80,6 +80,7 @@ describe("connector delivery for a non-operator subscription (#843)", () => {
 			db,
 			siteId: SITE,
 			remotePlatformRequest,
+			cancelTask: () => {},
 			caller: {
 				resolveActing: () => {
 					const thread = findLiveThreadById(db, threadId);

@@ -151,26 +151,74 @@ export function cancelTask(
 	return { wasRunning, stopped };
 }
 
+/** Whether this host holds a cancel deferred until the task's run here ends (#1053, #1055). */
+export function hasDeferredCancel(db: Database, siteId: string, taskId: string): boolean {
+	const task = findTaskById(db, taskId);
+	if (!task || cancelRefusal(task)) return false;
+	return getKeptCancels(db, siteId).get(taskId)?.afterRun === true;
+}
+
+function writeDeferredCancel(
+	db: Database,
+	siteId: string,
+	taskId: string,
+	deleted: boolean,
+	now: number,
+): void {
+	withTx(db, () => {
+		writeCancel(db, taskId, siteId, deleted);
+		keepCancel(db, siteId, taskId, { until: now + CANCEL_REASSERT_WINDOW_MS, deleted });
+	});
+}
+
+/**
+ * Apply a deferred cancel now. The caller asserts that no run of the task is
+ * live in this process: its run has just ended, or the task is about to start
+ * one (#1055). A claim made after the run ended is cleared with the cancel.
+ * Returns whether a deferred cancel was written.
+ */
+export function applyDeferredCancel(db: Database, siteId: string, taskId: string): boolean {
+	const kept = getKeptCancels(db, siteId).get(taskId);
+	if (!kept?.afterRun) return false;
+	const task = findTaskById(db, taskId);
+	if (!task || task.deleted || cancelRefusal(task)) return false;
+	writeDeferredCancel(db, siteId, taskId, kept.deleted, Date.now());
+	return true;
+}
+
+export interface ReassertOptions {
+	/**
+	 * Whether a run of the task is live in this process. Without it, a task
+	 * claimed or running here is taken to be running. The scheduler passes its
+	 * own runs, so a row left `running` by a daemon that stopped mid-run gets its
+	 * deferred cancel on the first tick after a restart (#1055).
+	 */
+	runIsLive?: (taskId: string) => boolean;
+}
+
 /**
  * Restore cancels this host made that a later write from the running host
  * overturned. Returns how many were restored.
  */
-export function reassertCancels(db: Database, siteId: string): number {
+export function reassertCancels(
+	db: Database,
+	siteId: string,
+	options: ReassertOptions = {},
+): number {
 	let restored = 0;
 	const now = Date.now();
 	for (const [taskId, kept] of getKeptCancels(db, siteId)) {
 		const task = findTaskById(db, taskId);
 		if (kept.afterRun && task && !task.deleted) {
+			// Heartbeats and consolidation never take a cancel; drop a stray record (#1032).
+			if (cancelRefusal(task)) {
+				forgetKeptCancel(db, siteId, taskId);
+				continue;
+			}
 			// A deferred cancel waits, however long, for its run here to end, then
 			// starts its restore window when it is first written.
-			if (runsHere(task, siteId)) continue;
-			withTx(db, () => {
-				writeCancel(db, taskId, siteId, kept.deleted);
-				keepCancel(db, siteId, taskId, {
-					until: now + CANCEL_REASSERT_WINDOW_MS,
-					deleted: kept.deleted,
-				});
-			});
+			if (runsHere(task, siteId) && (options.runIsLive?.(taskId) ?? true)) continue;
+			writeDeferredCancel(db, siteId, taskId, kept.deleted, now);
 			restored++;
 			continue;
 		}

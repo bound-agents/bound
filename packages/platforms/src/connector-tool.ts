@@ -75,25 +75,36 @@ export type ConnectorTaskCancel = (
 	options: { along: () => void; ownRun: boolean },
 ) => void;
 
-export interface ConnectorToolContext {
+interface ConnectorToolBase {
 	registry: PlatformMcpRegistry;
 	db: Database;
 	siteId: string;
 	/** Proxies an MCP protocol request to a remote platform host via relay. */
 	remotePlatformRequest?: RemotePlatformRequest;
 	logger?: Logger;
-	/**
-	 * The agent thread making the call. Absent only for trusted in-process
-	 * callers (startup wiring, tests), which act as the system. Agent-facing
-	 * registrations always bind one (see `bindConnectorCaller`).
-	 */
-	caller?: ConnectorCaller;
-	/**
-	 * Cancels a detached handle's task. Without it (trusted in-process callers
-	 * and tests), detach soft-deletes the handle and task in one transaction.
-	 */
-	cancelTask?: ConnectorTaskCancel;
 }
+
+/**
+ * An agent-facing connector tool: it acts as the calling thread and must cancel
+ * a detached handle's task through the agent (#1053). The type requires the
+ * cancel, and `createConnectorTool` refuses a caller without one (#1055).
+ */
+export type AgentConnectorToolContext = ConnectorToolBase & {
+	caller: ConnectorCaller;
+	cancelTask: ConnectorTaskCancel;
+};
+
+/**
+ * A trusted in-process connector tool (startup wiring, tests), which acts as
+ * the system. Without `cancelTask`, detach soft-deletes the handle and task in
+ * one transaction.
+ */
+export type TrustedConnectorToolContext = ConnectorToolBase & {
+	caller?: undefined;
+	cancelTask?: ConnectorTaskCancel;
+};
+
+export type ConnectorToolContext = AgentConnectorToolContext | TrustedConnectorToolContext;
 
 const SYSTEM_ACTING: ConnectorActing = {
 	userId: SYSTEM_TASK_OWNER,
@@ -552,6 +563,9 @@ async function handleDetach(
  * - detach: Delete the handle and cancel its task
  */
 export function createConnectorTool(ctx: ConnectorToolContext): ConnectorToolDef {
+	if (ctx.caller && !ctx.cancelTask) {
+		throw new Error("An agent-facing connector tool needs cancelTask (#1055)");
+	}
 	const { $schema: _, ...parameters } = z.toJSONSchema(connectorSchema) as Record<string, unknown>;
 
 	return {

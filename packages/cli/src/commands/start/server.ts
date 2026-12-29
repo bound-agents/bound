@@ -86,6 +86,7 @@ import type {
 	TelegramMcpServer,
 } from "@bound/platforms";
 import {
+	type AgentConnectorToolContext,
 	type CheckExec,
 	CheckRunner,
 	type ConnectorToolContext,
@@ -2085,7 +2086,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		appContext.logger.info("[platforms-mcp] Relay processor wired");
 
 		// Create connector tool for user-facing threads (message handler path)
-		const connectorCtx: ConnectorToolContext = {
+		const connectorCtx: Omit<AgentConnectorToolContext, "caller"> = {
 			registry: platformMcpRegistry,
 			db: appContext.db,
 			siteId: appContext.siteId,
