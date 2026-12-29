@@ -12,6 +12,7 @@ import {
 	findTaskById,
 	insertMessageRow,
 	listPendingRateLimitParkTasksForThread,
+	RECENT_PARK_MESSAGES_WITHOUT_INDEX,
 } from "@bound/core";
 import type { BackendConfig, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter, OpenAICompatibleDriver } from "@bound/llm";
@@ -241,6 +242,101 @@ describe("single-route usage-limit parking (#387)", () => {
 			});
 			expect(findTaskById(db, task.id)?.status).toBe("claimed");
 		}
+	}, 20_000);
+
+	// #1054: the rows below stand for what another host had when its run began.
+	const PARKS_INDEX =
+		"CREATE INDEX IF NOT EXISTS idx_messages_parks ON messages(thread_id, created_at) WHERE role = 'developer' AND instr(metadata, '\"resume_task_id\"') > 0";
+
+	/** A cron task's wakeup on the thread, as the scheduler writes it before the run. */
+	function wakeCron(): string {
+		const id = randomUUID();
+		const now = new Date().toISOString();
+		db.run(
+			'INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, thread_id, deleted, allow_fallback) VALUES (?, \'cron\', \'running\', \'{"type":"cron","expression":"0 * * * *"}\', ?, ?, ?, 0, 0)',
+			[id, now, now, threadId],
+		);
+		wake(id);
+		return id;
+	}
+
+	/** Run a cron turn on a host that lacks the resume's task row, and the park message unless `sawPark`. */
+	async function runCronWithout(task: ReturnType<typeof park>, sawPark: boolean): Promise<void> {
+		const row = db.query("SELECT * FROM tasks WHERE id = ?").get(task.id) as Record<
+			string,
+			unknown
+		>;
+		const parkRow = db
+			.query(
+				"SELECT id, created_at FROM messages WHERE thread_id = ? AND content LIKE '[Usage limit]%'",
+			)
+			.get(threadId) as { id: string; created_at: string };
+		const parkId = parkRow.id;
+		db.run("DELETE FROM tasks WHERE id = ?", [task.id]);
+		if (!sawPark) db.run("UPDATE messages SET thread_id = 'elsewhere' WHERE id = ?", [parkId]);
+		const cron = wakeCron();
+		if (!sawPark) {
+			// The two rows often share a millisecond, and a random id then decides their
+			// order. Date the wakeup just after the park, so it always sorts after it.
+			db.run("UPDATE messages SET created_at = ? WHERE thread_id = ? AND content = 'wakeup'", [
+				new Date(Date.parse(parkRow.created_at) + 1).toISOString(),
+				threadId,
+			]);
+		}
+		await makeLoop(makeRouter(new TextBackend("cron done")), cron, { taskType: "cron" }).run();
+		db.run("UPDATE messages SET thread_id = ? WHERE id = ?", [threadId, parkId]);
+		const columns = Object.keys(row);
+		db.run(
+			`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+			columns.map((c) => row[c]) as never,
+		);
+	}
+
+	it("leaves the resume due when the run that replaced it missed a park over 500 messages back (#1054)", async () => {
+		const endings: Record<string, unknown> = {};
+		try {
+			for (const indexed of [true, false]) {
+				threadId = randomUUID();
+				db.run(indexed ? PARKS_INDEX : "DROP INDEX IF EXISTS idx_messages_parks");
+				const task = park();
+				const base = Date.now();
+				db.transaction(() => {
+					for (let i = 1; i <= RECENT_PARK_MESSAGES_WITHOUT_INDEX + 1; i++) {
+						db.run(
+							"INSERT INTO messages (id, thread_id, role, content, created_at, host_origin, deleted) VALUES (?, ?, 'tool_result', 'x', ?, 'h', 1)",
+							[randomUUID(), threadId, new Date(base + i).toISOString()],
+						);
+					}
+				})();
+				await runCronWithout(task, true);
+				endings[indexed ? "indexed" : "unindexed"] = findResumeEnding(db, task);
+			}
+		} finally {
+			db.run(PARKS_INDEX);
+		}
+		// Accepted limit (#1054). Without the index the cron run's marker does not list
+		// the resume, and the thread reads the same as when the run's host did not have
+		// the park yet (the next test), where cancelling would drop work not yet done.
+		expect(endings).toEqual({ indexed: "cancelled", unindexed: null });
+	}, 30_000);
+
+	it("keeps a resume due after a task run that began before the park reached its host", async () => {
+		// Sync lag, or a clock ahead of the park's: the wakeup sorts after the park.
+		const task = park();
+		await runCronWithout(task, false);
+		expect(threadMessages("developer").map((m) => m.slice(0, 6))).toEqual(["[Usage", "wakeup"]);
+		expect(findResumeEnding(db, task)).toBeNull();
+	}, 20_000);
+
+	it("does not take a notification that an older run took up for a new turn", async () => {
+		let task: ReturnType<typeof park> | undefined;
+		const older = new TextBackend("older turn done", () => {
+			task = park();
+			sayDeveloper("[notification] New advisory: x", {});
+		});
+		await makeLoop(makeRouter(older)).run();
+		if (!task) throw new Error("not parked");
+		expect(findResumeEnding(db, task)).toBeNull();
 	}, 20_000);
 
 	it("keeps the run marker out of the prompt", async () => {
