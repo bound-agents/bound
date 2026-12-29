@@ -4024,10 +4024,17 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			for (const resolved of batch.results.slice(alreadyPersisted)) {
 				if ((resolved.result as RelayedClientToolResult).sessionPersisted) {
 					// The WS handler already wrote this call's synced result row;
-					// another row here would duplicate it.
+					// another row here would duplicate it. Render it as a warm or cold
+					// rebuild will, so the next turn keeps these bytes (#1034).
 					const message: import("@bound/llm").LLMMessage = {
 						role: "tool_result",
-						content: parseContentBlocks(resolved.result.content),
+						content: parseContentBlocks(
+							projectLiveToolResult(this.ctx.db, resolved.result.content, {
+								threadId: this.config.threadId,
+								taskId: this.config.taskId,
+								operatorUserId: hostOperatorUserId(this.ctx.config),
+							}),
+						),
 						tool_use_id: resolved.toolCall.id,
 					};
 					frame.messages.push(message);

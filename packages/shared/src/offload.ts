@@ -42,7 +42,7 @@ export interface ParsedOffloadPointer {
 }
 
 const OFFLOAD_POINTER_RE =
-	/^\[Tool result offloaded: (\d+) characters from "([^"]*)"\]\nThe full output was too large for the context window and has been saved to: (\S+)/;
+	/^\[Tool result offloaded: (\d+) characters from "([^"]*)"\]\nThe full output was too large for the context window and has been saved to: (\S[^\r\n]*)/;
 
 /** Parse a pointer produced by {@link buildOffloadMessage}; null for anything else. */
 export function parseOffloadPointer(content: string): ParsedOffloadPointer | null {

@@ -18,6 +18,12 @@
  * A row the caller's own `query` could not read (#865) resolves as missing, in
  * the same words, so the note does not confirm that the file exists.
  *
+ * A host shell tool (`boundless_shell`) saves its offload on the satellite's own
+ * disk under `<tmpdir>/bound-tool-results/` (#1034). That file never has a
+ * `files` row, so it is recognised by its path and described as host-side,
+ * without consulting `files` at all: the note neither calls it lost nor
+ * promises it is still there, and reveals nothing about synced rows.
+ *
  * Pure over the DB: same rows → same bytes.
  */
 
@@ -28,7 +34,15 @@ import { callerCanReadFile } from "./file-access";
 import { EXACT_BODY_NOTE } from "./progressive-fidelity/tier-allocation";
 import type { ReadCaller } from "./task-ownership";
 
-type OffloadStatus = "available" | "deleted" | "missing";
+type OffloadStatus = "available" | "deleted" | "missing" | "host";
+
+/** A satellite shell offload: `<tmpdir>/bound-tool-results/<name>`, POSIX or Windows. */
+const HOST_OFFLOAD_RE = /[\\/]bound-tool-results[\\/][^\\/]+$/;
+
+/** True for an offload a host shell tool saved outside the synced file store. */
+export function isHostOffloadPath(filePath: string): boolean {
+	return !filePath.startsWith("/home/user/") && HOST_OFFLOAD_RE.test(filePath);
+}
 
 export interface ResolvedOffload {
 	content: string;
@@ -51,6 +65,12 @@ export function resolveOffloadPointer(
 ): ResolvedOffload | null {
 	const pointer = parseOffloadPointer(content);
 	if (!pointer) return null;
+	if (isHostOffloadPath(pointer.filePath)) {
+		return {
+			status: "host",
+			content: `${content}\nThis file was saved on the satellite host that ran "${pointer.toolName}" and is not in the synced file store. Read it with that host's shell tool (the same target) while it still exists; the host may have cleaned up its temporary files.`,
+		};
+	}
 	let row = findFileIdContentDeletedByPath(db, pointer.filePath);
 	if (
 		row &&
