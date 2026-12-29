@@ -42,6 +42,7 @@ import {
 	type DispatchEntry,
 	type ExecutorRunResult,
 	type ExecutorTimers,
+	endMessageSyncWaits,
 	enqueueMessage,
 	enqueueNotification,
 	expireClientToolCalls,
@@ -58,14 +59,17 @@ import {
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
 	findUnresolvedBackgroundPlaceholder,
+	hasMessagesAwaitingSync,
 	hasPendingBackgroundToolWake,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isBackgroundToolWake,
 	listThreadsWithPendingDispatch,
 	readMessageMetadata,
+	reopenMessagesAwaitingSync,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
+	setAsideUnreadableMessages,
 	softDelete,
 	startThreadRun,
 	ThreadExecutor,
@@ -1005,8 +1009,20 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					if (entries.length === 0) return {};
 					const claimedIds = entries.map((e) => e.message_id);
 					// A cache-warm poke alone never runs the errand, finished or not (#965).
-					const claimed = dropWarmPokes(appContext.db, entries);
-					if (claimed.length === 0) return { claimedIds };
+					const unwarmed = dropWarmPokes(appContext.db, entries);
+					if (unwarmed.length === 0) return { claimedIds };
+					// #970: a wake from another host can arrive before its message row has
+					// replicated here. Only that wake waits, parked until the row lands; a
+					// deleted message wakes nothing. The rest of the claim runs now.
+					const readable = setAsideUnreadableMessages(appContext.db, unwarmed);
+					if (readable.parked > 0) {
+						appContext.logger.info("[agent] Message wake waits for its message to sync", {
+							threadId: thread_id,
+							parked: readable.parked,
+						});
+					}
+					if (readable.input.length === 0) return { claimedIds, noTurn: true };
+					const claimed = readable.input;
 
 					// Until the errand is known to be unfinished, an error goes to the executor,
 					// which resets the claim and tries again. The catch below would report an
@@ -1646,6 +1662,34 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 		});
 
+		// #970: a message wake parked for its message runs once the row has synced. The
+		// expiry scan below covers rows that landed without a change event.
+		const wakeMessagesAwaitingSync = (): void => {
+			try {
+				if (!hasMessagesAwaitingSync(appContext.db)) return;
+				for (const thread_id of reopenMessagesAwaitingSync(appContext.db)) {
+					handleThread(thread_id).catch((err) =>
+						appContext.logger.error("[agent] Message wake dispatch error", {
+							error: formatError(err),
+						}),
+					);
+				}
+			} catch (err) {
+				appContext.logger.error("[agent] Message wake reopen failed", { error: formatError(err) });
+			}
+		};
+		// Each check scans the queue, so a burst of synced messages shares one.
+		const MESSAGE_WAKE_CHECK_DELAY_MS = 250;
+		let messageWakeTimer: ReturnType<typeof setTimeout> | undefined;
+		appContext.eventBus.on("changelog:written", ({ tableName }) => {
+			if (tableName !== "messages" || messageWakeTimer) return;
+			messageWakeTimer = setTimeout(() => {
+				messageWakeTimer = undefined;
+				wakeMessagesAwaitingSync();
+			}, MESSAGE_WAKE_CHECK_DELAY_MS);
+		});
+		wakeMessagesAwaitingSync();
+
 		// Recover: dispatch any threads that have pending entries (from crash recovery)
 		for (const thread_id of listThreadsWithPendingDispatch(appContext.db)) {
 			appContext.logger.info(`[recovery] Re-dispatching pending messages for thread ${thread_id}`);
@@ -1659,6 +1703,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const EXPIRY_SCAN_INTERVAL_MS = scanIntervals?.expiryScanIntervalMs ?? 60 * 1000; // Scan every 60 seconds
 
 		const expiryScanInterval = setInterval(() => {
+			wakeMessagesAwaitingSync();
+			try {
+				for (const ended of endMessageSyncWaits(appContext.db)) {
+					appContext.logger.warn(
+						`[agent] Stopped waiting for message ${ended.message_id} to sync; it wakes the aux if it arrives within the dead-letter retention`,
+						{ threadId: ended.thread_id, messageId: ended.message_id },
+					);
+				}
+			} catch (err) {
+				appContext.logger.error("[agent] Message sync wait sweep failed", {
+					error: formatError(err),
+				});
+			}
 			// A notify wakeup routed to a loop host that stopped heartbeating
 			// before taking it is delivered here instead (#818).
 			try {
@@ -1842,6 +1899,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		// (the test suite) can reclaim the event loop; also fired on real exit.
 		const cleanup = () => {
 			clearInterval(expiryScanInterval);
+			clearTimeout(messageWakeTimer);
 			if (warmPokeInterval) clearInterval(warmPokeInterval);
 			threadExecutor.stop();
 			process.off("exit", cleanup);

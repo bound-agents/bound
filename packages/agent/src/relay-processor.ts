@@ -2099,6 +2099,7 @@ export class RelayProcessor {
 		deliverNotificationWakeup(this.db, this.eventBus, {
 			thread_id: payload.thread_id,
 			payload: payload.payload,
+			message_id: payload.message_id,
 			idempotency_key: entry.idempotency_key ?? payload.idempotency_key,
 		});
 		return null;

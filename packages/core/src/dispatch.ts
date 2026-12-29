@@ -12,6 +12,7 @@ import {
 	acknowledgeDurableWork,
 	consumePendingDispatchByIdempotencyKey,
 	type DurableWorkRow,
+	deadLetterClaimedDurableWork,
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
 } from "./durable-work";
@@ -20,6 +21,7 @@ import {
 	countBackgroundToolCallsByThread,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	findMessageById,
 	findToolResultByCallRow,
 	listRunningBackgroundExecutions,
 	REDACTED_CONTENT,
@@ -1358,6 +1360,98 @@ export function acknowledgeBatch(db: Database, entries: DispatchEntry[] | string
 	for (const entry of entries as DispatchEntry[])
 		if (entry.durable_work_id && entry.durable_claim_token)
 			acknowledgeDurableWork(db, entry.durable_work_id, entry.durable_claim_token);
+}
+
+/** `last_error` of a message wake whose message has not synced to this host yet (#970). */
+const MESSAGE_AWAITING_SYNC_LAST_ERROR = "waiting for the message to sync";
+/** How long a message wake waits for its message: longer than a sync backlog of several hours. */
+const MESSAGE_SYNC_WAIT_MS = 24 * 60 * 60_000;
+/** `last_error` of a message wake that stopped waiting. `workspool redrive` puts it back. */
+const MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR = "the message did not sync within 24 hours";
+
+/**
+ * Take claimed user messages a turn cannot read out of its input (#970). A message
+ * that is not here yet is parked as a dead letter, so only its own wake waits, until
+ * {@link reopenMessagesAwaitingSync} finds it. A deleted message is acknowledged and
+ * wakes nothing. Returns the entries left, and how many were parked.
+ */
+export function setAsideUnreadableMessages(
+	db: Database,
+	entries: DispatchEntry[],
+): { input: DispatchEntry[]; parked: number } {
+	const waiting: DispatchEntry[] = [];
+	const deleted: DispatchEntry[] = [];
+	for (const entry of entries) {
+		if (entry.event_type !== "user_message") continue;
+		const message = findMessageById(db, entry.message_id);
+		if (!message) waiting.push(entry);
+		else if (message.deleted) deleted.push(entry);
+	}
+	if (waiting.length + deleted.length === 0) return { input: entries, parked: 0 };
+	withTx(db, () => {
+		for (const entry of waiting) {
+			if (!entry.durable_work_id || !entry.durable_claim_token) continue;
+			deadLetterClaimedDurableWork(
+				db,
+				entry.durable_work_id,
+				entry.durable_claim_token,
+				MESSAGE_AWAITING_SYNC_LAST_ERROR,
+			);
+		}
+		acknowledgeBatch(db, deleted);
+	});
+	const aside = new Set([...waiting, ...deleted]);
+	return { input: entries.filter((entry) => !aside.has(entry)), parked: waiting.length };
+}
+
+/** Return parked message wakes whose message is here now to `pending`, also one whose wait ended. Returns their threads. */
+export function reopenMessagesAwaitingSync(db: Database): string[] {
+	const rows = db
+		.query(
+			`UPDATE durable_work SET claim_state = 'pending', last_error = NULL, dead_lettered_at = NULL, expires_at = NULL
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?)
+			   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = json_extract(durable_work.payload, '$.message_id'))
+			 RETURNING json_extract(payload, '$.thread_id') AS thread_id`,
+		)
+		.all(MESSAGE_AWAITING_SYNC_LAST_ERROR, MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR) as Array<{
+		thread_id: string;
+	}>;
+	return [...new Set(rows.map((row) => row.thread_id))];
+}
+
+/**
+ * End the wait of message wakes parked longer than {@link MESSAGE_SYNC_WAIT_MS}, so
+ * the caller can log each once. Each stays a dead letter for the rest of its
+ * retention: a message that arrives in that time still wakes the aux, and
+ * `workspool redrive` can run it too. The message itself is stored in its thread
+ * whenever it arrives.
+ */
+export function endMessageSyncWaits(
+	db: Database,
+	nowMs = Date.now(),
+): Array<{ message_id: string; thread_id: string }> {
+	return db
+		.query(
+			`UPDATE durable_work SET last_error = ?
+			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error = ? AND dead_lettered_at <= ?
+			 RETURNING json_extract(payload, '$.message_id') AS message_id, json_extract(payload, '$.thread_id') AS thread_id`,
+		)
+		.all(
+			MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR,
+			MESSAGE_AWAITING_SYNC_LAST_ERROR,
+			new Date(nowMs - MESSAGE_SYNC_WAIT_MS).toISOString(),
+		) as Array<{ message_id: string; thread_id: string }>;
+}
+
+/** Whether any message wake is parked for its message, also past the end of its wait. */
+export function hasMessagesAwaitingSync(db: Database): boolean {
+	return (
+		db
+			.query(
+				`SELECT 1 FROM durable_work WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?) LIMIT 1`,
+			)
+			.get(MESSAGE_AWAITING_SYNC_LAST_ERROR, MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR) !== null
+	);
 }
 
 /**

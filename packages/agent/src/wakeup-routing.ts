@@ -4,6 +4,7 @@ import {
 	CLIENT_SESSION_HOST_STALE_MS,
 	type DispatchEntry,
 	emitDurableWorkWritten,
+	enqueueMessage,
 	enqueueNotification,
 	findHostRoutingRowById,
 	findLatestTurnHostForThread,
@@ -64,15 +65,27 @@ export interface WakeupRoutingResult {
 	targetHostName?: string;
 }
 
-/** Relay payload for kind "notify_wakeup". */
+/**
+ * Relay payload for kind "notify_wakeup". It carries either a notification's
+ * `payload`, or the `message_id` of a user message already stored in the thread,
+ * which the receiver queues for its background aux (#970).
+ */
 export interface NotifyWakeupPayload {
 	thread_id: string;
-	payload: Record<string, unknown>;
+	payload?: Record<string, unknown>;
+	/** A stored user message to wake a background aux for (#970). */
+	message_id?: string;
 	/** Stable producer-minted ID; absent when the sender carried no identity. */
 	notification_id?: string;
 	/** Sender-derived key, retained through the local dispatch fence. */
 	idempotency_key?: string;
 }
+
+/**
+ * How long a message wake waits for an offline aux owner before the expiry sweep
+ * drops it. The message itself stays in the thread regardless.
+ */
+const AUX_MESSAGE_WAKE_TTL_MS = 30 * 24 * 60 * 60_000;
 
 export function routeNotificationWakeup(
 	db: Database,
@@ -172,6 +185,46 @@ export function forwardNotificationToAuxOwner(
 	return true;
 }
 
+/**
+ * Wake the host that owns a background aux for a user message stored on this host
+ * (#970), and acknowledge the claim in the same transaction. Only the message's id
+ * travels: the owner queues it once the row has replicated there, so the text is
+ * stored once and keeps its sender. The wake is queued also when the owner is
+ * offline, and transfers when it is back. Returns whether the owner is up now, or
+ * false when no wake could be queued; the caller then keeps the message here.
+ */
+export function forwardMessageToAuxOwner(
+	db: Database,
+	localSiteId: string,
+	ownerSiteId: string,
+	entry: DispatchEntry,
+	topologyRole?: TopologyRole,
+): "online" | "offline" | false {
+	const online = liveHost(db, ownerSiteId, CLIENT_SESSION_HOST_STALE_MS) !== null;
+	const idempotencyKey = `aux-message:${entry.message_id}`;
+	const wire: NotifyWakeupPayload = {
+		thread_id: entry.thread_id,
+		message_id: entry.message_id,
+		idempotency_key: idempotencyKey,
+	};
+	const routed = withTx(db, () => {
+		const result = routeRelayRequest(db, {
+			targetSiteId: ownerSiteId,
+			sourceSiteId: localSiteId,
+			kind: "notify_wakeup",
+			payload: JSON.stringify(wire),
+			timeoutMs: AUX_MESSAGE_WAKE_TTL_MS,
+			idempotencyKey,
+			topologyRole,
+		});
+		if (result.path !== "error") acknowledgeBatch(db, [entry]);
+		return result;
+	});
+	if (routed.path === "error") return false;
+	if (routed.inserted) emitDurableWorkWritten([{ id: routed.id, target_site_id: ownerSiteId }]);
+	return online ? "online" : "offline";
+}
+
 /** The remote host a wakeup must go to, or null to enqueue locally. */
 function resolveWakeupHost(
 	db: Database,
@@ -250,7 +303,8 @@ export function rerouteStrandedNotifyWakeups(
 		} catch {
 			continue;
 		}
-		if (typeof wire.thread_id !== "string" || !wire.payload) continue;
+		// A message wake belongs to the aux's owner alone; it waits there (#970).
+		if (typeof wire.thread_id !== "string" || !wire.payload || wire.message_id) continue;
 		const now = new Date(nowMs).toISOString();
 		if (!takeUndeliveredDurableWork(db, row.id, "rerouted: target host stale", now)) continue;
 		deliverNotificationWakeup(db, eventBus, {
@@ -265,13 +319,17 @@ export function rerouteStrandedNotifyWakeups(
 /**
  * Receiving-side delivery for a relayed "notify_wakeup": enqueue into THIS
  * host's dispatch spool and wake the thread. Unconditional by design — see
- * routeNotificationWakeup's no-ping-pong contract.
+ * routeNotificationWakeup's no-ping-pong contract. A message wake queues the
+ * stored message by its id, which the dispatch fence keeps to one run (#970).
  */
 export function deliverNotificationWakeup(
 	db: Database,
 	eventBus: TypedEventEmitter,
 	wire: NotifyWakeupPayload,
 ): void {
-	enqueueNotification(db, wire.thread_id, wire.payload, wire.idempotency_key);
+	if (wire.message_id) enqueueMessage(db, wire.message_id, wire.thread_id);
+	else if (wire.payload)
+		enqueueNotification(db, wire.thread_id, wire.payload, wire.idempotency_key);
+	else return;
 	eventBus.emit("notify:enqueued", { thread_id: wire.thread_id });
 }

@@ -83,13 +83,20 @@ export const cancelPayloadSchema = z.object({
 // regression under unified delegation). `payload` is the dispatch
 // notification body (proactive/introspect/task_complete shapes) — opaque to
 // the relay; the receiving host enqueues it verbatim into its LOCAL
-// dispatch spool and wakes the thread beside its session.
-export const notifyWakeupPayloadSchema = z.object({
-	thread_id: z.string().min(1),
-	payload: z.record(z.string(), z.unknown()),
-	notification_id: z.string().min(1).optional(),
-	idempotency_key: z.string().min(1).optional(),
-});
+// dispatch spool and wakes the thread beside its session. A wake for a user
+// message already stored in a background aux's thread carries `message_id`
+// instead, and the aux's owner queues that message (#970).
+export const notifyWakeupPayloadSchema = z
+	.object({
+		thread_id: z.string().min(1),
+		payload: z.record(z.string(), z.unknown()).optional(),
+		message_id: z.string().min(1).optional(),
+		notification_id: z.string().min(1).optional(),
+		idempotency_key: z.string().min(1).optional(),
+	})
+	.refine((wire) => (wire.payload === undefined) !== (wire.message_id === undefined), {
+		message: "exactly one of payload and message_id",
+	});
 
 /**
  * `mcp_auth_handoff` payload (MCP OAuth RFC §8, R-MO19). Carries a resolver's

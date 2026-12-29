@@ -18,7 +18,7 @@ import {
 } from "@bound/shared";
 import { injectTurnNotifications, notificationMessageId } from "./notification-injection";
 import type { TopologyRole } from "./topology";
-import { forwardNotificationToAuxOwner } from "./wakeup-routing";
+import { forwardMessageToAuxOwner, forwardNotificationToAuxOwner } from "./wakeup-routing";
 
 /**
  * True on the one host that may run a background aux's errand (#967). The seed
@@ -47,11 +47,15 @@ export function alertForeignAux(
 		eventBus: TypedEventEmitter;
 	},
 	workId: string,
+	reason: "foreign" | "owner_offline" = "foreign",
 ): string {
 	const { db, siteId, hostName, threadId, ownerSiteId, eventBus } = params;
 	const owner = findHostRoutingRowById(db, ownerSiteId)?.host_name ?? ownerSiteId;
 	const id = deterministicUUID(BOUND_NAMESPACE, `foreign-aux:${workId}`);
-	const alert = `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`;
+	const alert =
+		reason === "owner_offline"
+			? `This auxiliary agent runs on host ${owner}, which is offline. The message is saved in this thread and wakes the agent when ${owner} is back.`
+			: `This auxiliary agent runs on host ${owner}, so ${hostName} did not start it. The message is saved in this thread, but it does not wake the agent. To get a reply, send it from ${owner}.`;
 	if (findMessageById(db, id)) return alert;
 	const now = new Date().toISOString();
 	insertMessageRow(
@@ -85,9 +89,10 @@ export function alertForeignAux(
  * Settle what woke a background aux on a host that may not run it (#967).
  *
  * A notification is forwarded to the owner when that host is up. Otherwise it is
- * stored in the thread. A user message is already stored there. For both, an alert
- * says that nothing ran. A tool result is stored too, and the owner's loop is the
- * one waiting for it, so it needs no alert. Returns the alert's text, if there is one.
+ * stored in the thread, with an alert that says nothing ran. A user message is
+ * already stored; the owner is woken for it by its id (#970), and an alert says so
+ * when the owner is offline. A tool result is stored too, and the owner's loop is
+ * the one waiting for it, so it needs no alert. Returns the alert's text, if any.
  *
  * Throws when a read or write fails. Every step is safe to repeat, so the executor
  * releases the claims and tries again after a backoff (#963).
@@ -104,7 +109,13 @@ export function settleForeignAuxClaims(params: {
 	eventBus: TypedEventEmitter;
 }): string | undefined {
 	const { db, siteId, hostName, threadId, ownerSiteId, topologyRole, logger, eventBus } = params;
+	let offlineMessage: DispatchEntry | undefined;
 	const remaining = params.claimed.filter((entry) => {
+		if (entry.event_type === "user_message") {
+			const owner = forwardMessageToAuxOwner(db, siteId, ownerSiteId, entry, topologyRole);
+			if (owner === "offline") offlineMessage = entry;
+			return owner === false;
+		}
 		if (entry.event_type !== "notification") return true;
 		// An attempt cut off before its ack may have stored it: it will replicate from here.
 		if (findMessageById(db, notificationMessageId(entry.durable_work_id))) return true;
@@ -115,7 +126,14 @@ export function settleForeignAuxClaims(params: {
 		ownerSiteId,
 		forwarded: params.claimed.length - remaining.length,
 	});
-	if (remaining.length === 0) return undefined;
+	const offlineAlert = offlineMessage
+		? alertForeignAux(
+				params,
+				offlineMessage.durable_work_id ?? offlineMessage.message_id,
+				"owner_offline",
+			)
+		: undefined;
+	if (remaining.length === 0) return offlineAlert;
 
 	const { input, acknowledgeable, held, retry } = injectTurnNotifications({
 		db,
@@ -135,5 +153,5 @@ export function settleForeignAuxClaims(params: {
 	withTx(db, () => acknowledgeBatch(db, [...acknowledgeable, ...held]));
 	// Only set when no message was claimed, so no prompt is waiting for the alert's text.
 	if (retry) throw retry;
-	return alert;
+	return alert ?? offlineAlert;
 }

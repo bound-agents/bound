@@ -9,6 +9,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { rerouteStrandedNotifyWakeups } from "@bound/agent";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -17,6 +18,7 @@ import {
 	findBackgroundPlaceholderDeliveryState,
 	hasPending,
 	insertRow,
+	publishConnectedPeers,
 	resetProcessingDurableWork,
 	resolveDeferredToolResult,
 	softDelete,
@@ -110,7 +112,15 @@ function replica(db: Database): Database {
 	return copy;
 }
 
-async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
+async function startHost(
+	db: Database,
+	siteId: string,
+	gate?: Promise<void>,
+	opts: {
+		scanIntervals?: { expiryScanIntervalMs: number };
+		warn?: (msg: string, ctx?: unknown) => void;
+	} = {},
+) {
 	const eventBus = new TypedEventEmitter();
 	let runs = 0;
 	const mainRuns: string[] = [];
@@ -134,7 +144,12 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 			},
 			optionalConfig: {},
 			eventBus,
-			logger: { debug() {}, info() {}, warn() {}, error() {} },
+			logger: {
+				debug() {},
+				info() {},
+				warn: (m: string, c?: unknown) => opts.warn?.(m, c),
+				error() {},
+			},
 			siteId,
 			hostName: siteId,
 		},
@@ -155,6 +170,7 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 		oauthMcpBridge: null,
 		getMcpAppAccessToken: null,
 		ports: { webPort: 0, syncPort: 0, webHost: "localhost", syncHost: "localhost" },
+		...(opts.scanIntervals && { scanIntervals: opts.scanIntervals }),
 	} as never);
 	const web = server.webServer;
 	if (!web) throw new Error("web server did not start");
@@ -176,6 +192,7 @@ async function startHost(db: Database, siteId: string, gate?: Promise<void>) {
 		).map((row) => row.content);
 	return {
 		db,
+		bus: eventBus,
 		rows,
 		idle: () => until(idle, `${siteId} idle`),
 		runs: () => runs,
@@ -273,9 +290,12 @@ describe("a background aux on a host that did not dispatch it (#967)", () => {
 				expect(other.runs()).toBe(0);
 				expect(other.reported()).toBe(state === "finished");
 				if (input === "user message") {
+					// #970: the owner is woken for the stored message, not sent its text.
 					expect(other.rows("user")).toEqual(["errand", "hello"]);
-					expect(other.rows("alert")).toEqual([expect.stringContaining(OWNER)]);
-					expect(relayed(other.db)).toEqual([]);
+					expect(other.rows("alert")).toEqual([]);
+					expect(messageWakes(other.db)).toEqual([
+						{ target: OWNER, messageId: userMessageId(other.db, "hello") },
+					]);
 				} else {
 					// The owner gets it. Nothing is written here, so it is delivered once.
 					expect(relayed(other.db).map((row) => row.target_site_id)).toEqual([OWNER]);
@@ -311,7 +331,9 @@ describe("a background aux on a host that did not dispatch it (#967)", () => {
 		await send(other, "unwritable notification");
 		expect(other.rows("developer")).toEqual([]);
 		db.run("DROP TRIGGER refuse");
-		await send(other, "user message");
+		// The message waits for its owner (#970), and its claim takes the kept notification.
+		await other.say("hello");
+		await until(() => other.rows("developer").length === 1, "notification stored");
 		expect(other.runs()).toBe(0);
 		expect(other.rows("developer")).toEqual([expect.stringContaining("PING")]);
 	});
@@ -345,6 +367,205 @@ describe("a background aux on a host that did not dispatch it (#967)", () => {
 		await other.idle();
 		expect(other.rows("alert")).toEqual([expect.stringContaining(`send it from ${OWNER}`)]);
 		expect(other.runs()).toBe(0);
+	});
+});
+
+function messageWakes(db: Database) {
+	return relayed(db).flatMap((row) => {
+		const wire = JSON.parse(row.payload) as { message_id?: string };
+		return wire.message_id ? [{ target: row.target_site_id, messageId: wire.message_id }] : [];
+	});
+}
+
+function userMessageId(db: Database, content: string): string {
+	const row = db
+		.query("SELECT id FROM messages WHERE thread_id = ? AND role = 'user' AND content = ?")
+		.get(AUX, content) as { id: string } | null;
+	if (!row) throw new Error(`no message ${content}`);
+	return row.id;
+}
+
+/** Copy a message row, as sync does. */
+function replicate(from: Host, to: Host, id: string) {
+	const row = from.db.query("SELECT * FROM messages WHERE id = ?").get(id) as Record<
+		string,
+		unknown
+	>;
+	const cols = Object.keys(row);
+	to.db.run(
+		`INSERT INTO messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+		cols.map((c) => row[c]) as never,
+	);
+	to.bus.emit("changelog:written", { hlc: "h", tableName: "messages", siteId: OTHER });
+}
+
+const wakeState = (db: Database, messageId: string) =>
+	db
+		.query(
+			"SELECT claim_state, last_error FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.message_id') = ?",
+		)
+		.get(messageId) as { claim_state: string; last_error: string | null } | null;
+
+/** Hand `from`'s message wakes to `to`, as the relay consumer does. */
+function deliverMessageWakes(from: Host, to: Host) {
+	for (const { messageId } of messageWakes(from.db)) enqueueMessage(to.db, messageId, AUX);
+	to.wake();
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("a user message to a background aux through another host (#970)", () => {
+	for (const state of ["running", "finished"] as const) {
+		it(`wakes the aux once on its owner while the errand is ${state}`, async () => {
+			let release = () => {};
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const owner = await startHost(ownerDb(), OWNER, gate);
+			cleanups.push(() => release());
+			await until(() => owner.runs() === 1, "errand started");
+			if (state === "finished") {
+				release();
+				await owner.idle();
+			}
+			const other = await startHost(replica(owner.db), OTHER);
+			await other.say("hello");
+			await other.idle();
+			const id = userMessageId(other.db, "hello");
+			expect(messageWakes(other.db)).toEqual([{ target: OWNER, messageId: id }]);
+
+			// The wake can arrive before the message row: the aux waits for it.
+			deliverMessageWakes(other, owner);
+			release();
+			await sleep(300);
+			expect(owner.runs()).toBe(1);
+			replicate(other, owner, id);
+			await until(() => owner.runs() === 2, "aux woken by the message");
+			await owner.idle();
+
+			// Redelivery runs nothing more.
+			deliverMessageWakes(other, owner);
+			await owner.idle();
+			expect(owner.runs()).toBe(2);
+			expect(owner.mainRunsOnAux()).toBe(0);
+			expect(other.mainRunsOnAux()).toBe(0);
+			expect(other.runs()).toBe(0);
+			expect(owner.rows("alert")).toEqual([]);
+		});
+	}
+
+	it("tells the sender when the owner is offline and keeps the wake for its return", async () => {
+		const db = replica(ownerDb());
+		goStale(db);
+		const other = await startHost(db, OTHER);
+		await other.say("hello");
+		await other.idle();
+		expect(other.rows("alert")).toEqual([expect.stringContaining("offline")]);
+		// Queued for the owner; the transfer carries it once that host is connected.
+		expect(messageWakes(db)).toEqual([{ target: OWNER, messageId: userMessageId(db, "hello") }]);
+		const state = db
+			.query("SELECT claim_state FROM durable_work WHERE kind = 'notify_wakeup'")
+			.get() as { claim_state: string };
+		expect(state.claim_state).toBe("pending");
+		// The stranded-wakeup sweep never runs it here instead.
+		expect(rerouteStrandedNotifyWakeups(db, new TypedEventEmitter(), OTHER)).toBe(0);
+		await other.idle();
+		expect(other.runs()).toBe(0);
+		expect(other.mainRunsOnAux()).toBe(0);
+		expect(hasPending(db, AUX)).toBe(false);
+	});
+
+	it("a wake whose message has not synced holds back nothing else, and runs once it syncs", async () => {
+		const owner = await startHost(ownerDb(), OWNER);
+		await until(owner.reported, "errand reported");
+		await owner.idle();
+		const other = await startHost(replica(owner.db), OTHER);
+		await other.say("hello");
+		await other.idle();
+		const id = userMessageId(other.db, "hello");
+
+		deliverMessageWakes(other, owner);
+		owner.notify();
+		await until(() => owner.rows("developer").length === 1, "notification ran");
+		await owner.idle();
+		expect(owner.runs()).toBe(2);
+		expect(wakeState(owner.db, id)?.claim_state).toBe("dead_letter");
+
+		replicate(other, owner, id);
+		await until(() => owner.runs() === 3, "aux woken by the message");
+		await owner.idle();
+		expect(wakeState(owner.db, id)?.claim_state).toBe("consumed");
+	});
+
+	it("checks for parked wakes once for a burst of synced messages", async () => {
+		const owner = await startHost(ownerDb(), OWNER);
+		await until(owner.reported, "errand reported");
+		await owner.idle();
+		// Let a check started by the errand's own messages finish first.
+		await sleep(400);
+
+		let checks = 0;
+		const query = owner.db.query.bind(owner.db);
+		owner.db.query = ((sql: string) => {
+			if (sql.startsWith("SELECT 1 FROM durable_work") && sql.includes("last_error IN")) checks++;
+			return query(sql);
+		}) as typeof owner.db.query;
+		for (let i = 0; i < 1000; i++)
+			owner.bus.emit("changelog:written", { hlc: "h", tableName: "messages", siteId: OTHER });
+		await sleep(400);
+		expect(checks).toBe(1);
+	});
+
+	it("stops waiting for a message that never syncs, with a log line, and keeps the wake", async () => {
+		const warned: string[] = [];
+		const owner = await startHost(ownerDb(), OWNER, undefined, {
+			scanIntervals: { expiryScanIntervalMs: 20 },
+			warn: (m, c) => warned.push(`${m} ${JSON.stringify(c)}`),
+		});
+		await until(owner.reported, "errand reported");
+		await owner.idle();
+		enqueueMessage(owner.db, "never-synced", AUX);
+		owner.wake();
+		await until(() => wakeState(owner.db, "never-synced")?.claim_state === "dead_letter", "parked");
+		await sleep(100);
+		expect(warned.filter((w) => w.includes("never-synced"))).toEqual([]);
+
+		// Its wait began longer ago than any sync backlog lasts.
+		owner.db.run("UPDATE durable_work SET dead_lettered_at = ? WHERE kind = 'dispatch_message'", [
+			new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
+		]);
+		await until(() => warned.some((w) => w.includes("never-synced")), "wait ended");
+		const ended = wakeState(owner.db, "never-synced");
+		expect(ended?.claim_state).toBe("dead_letter");
+		expect(ended?.last_error).toContain("did not sync");
+		expect(owner.runs()).toBe(1);
+	});
+
+	it("a deleted message does not wake the aux", async () => {
+		const owner = await startHost(ownerDb(), OWNER);
+		await until(owner.reported, "errand reported");
+		await owner.idle();
+		const other = await startHost(replica(owner.db), OTHER);
+		await other.say("hello");
+		await other.idle();
+		const id = userMessageId(other.db, "hello");
+		softDelete(other.db, "messages", id, OTHER);
+		replicate(other, owner, id);
+		deliverMessageWakes(other, owner);
+		await owner.idle();
+		expect(owner.runs()).toBe(1);
+		expect(wakeState(owner.db, id)?.claim_state).toBe("consumed");
+	});
+
+	it("does not call an owner offline while the hub lists it connected (#1042)", async () => {
+		const db = replica(ownerDb());
+		goStale(db);
+		publishConnectedPeers(db, "hub-site", { [OWNER]: Date.now() + 60_000 });
+		const other = await startHost(db, OTHER);
+		await other.say("hello");
+		await other.idle();
+		expect(other.rows("alert")).toEqual([]);
+		expect(messageWakes(db)).toEqual([{ target: OWNER, messageId: userMessageId(db, "hello") }]);
 	});
 });
 
