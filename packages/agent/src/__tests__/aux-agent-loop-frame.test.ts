@@ -411,13 +411,14 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		expect(decision).toEqual({ action: "retry", rebuildFrame: true });
 		expect(created).toEqual([{ callId: "c-live", toolName: "boundless_read" }]);
 
-		// A client tool dispatch row was enqueued for the live connection.
+		// The call is bound to the satellite's live connection (#1060), not the
+		// one the loop was started with.
 		const dq = db
 			.query(
 				"SELECT claim_state AS status, json_extract(payload, '$.connection_id') AS claimed_by FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
 			)
 			.all(threadId) as Array<{ status: string; claimed_by: string }>;
-		expect(dq.some((r) => r.claimed_by === "conn-live")).toBe(true);
+		expect(dq.map((r) => r.claimed_by)).toEqual(["conn"]);
 
 		// The resolved content was paired into the in-memory frame (not an error).
 		expect(frame.messages).toHaveLength(1);
@@ -454,6 +455,52 @@ describe("AuxAgentLoop.afterToolPersistence (deferred client tools)", () => {
 		expect(row?.exit_code).toBe(1);
 		expect((frame.messages as Array<{ tool_use_id: string }>)[0]?.tool_use_id).toBe("c-abort");
 	});
+
+	// #1060: an aux loop recovered after a restart starts before its session
+	// reconnects, or holds the connection that died with the old process.
+	for (const [label, startConnection] of [
+		["with no connection", undefined],
+		["with the connection that died in the restart", "conn-old"],
+	] as const) {
+		it(`#1060: an aux loop started ${label} dispatches to the session that reconnected`, async () => {
+			const db = makeDb();
+			const threadId = `aux-reconnect-${startConnection ?? "none"}`;
+			const { loop, bus } = makeLoop(db, { threadId, connectionId: startConnection });
+			// The session reconnects after the loop captured its config.
+			seedSatellite(db, threadId);
+			const created: string[] = [];
+			bus.on("client_tool_call:created", (e: { callId: string }) => {
+				created.push(e.callId);
+				setTimeout(() => {
+					const now = new Date().toISOString();
+					db.run(
+						"INSERT INTO messages (id, thread_id, role, content, tool_name, exit_code, host_origin, created_at, modified_at, deleted) VALUES (?, ?, 'tool_result', 'ok', ?, 0, 'aux-site', ?, ?, 0)",
+						[`m-${e.callId}`, threadId, e.callId, now, now],
+					);
+					bus.emit("message:created", { thread_id: threadId });
+				}, 10);
+			});
+
+			const frame = { messages: [] as unknown[] } as unknown as BoundPreparedFrame;
+			await loop.callAfterToolPersistence(
+				deferredBatch({
+					id: "c-reconnect",
+					name: "boundless_shell",
+					input: { target: SATELLITE, command: "ls" },
+				}),
+				frame,
+			);
+
+			expect(created).toEqual(["c-reconnect"]);
+			const calls = db
+				.query(
+					"SELECT json_extract(payload, '$.connection_id') AS conn FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
+				.all(threadId) as Array<{ conn: string }>;
+			expect(calls).toEqual([{ conn: "conn" }]);
+			expect(findToolResultByThreadAndCallId(db, threadId, "c-reconnect")?.exit_code).toBe(0);
+		});
+	}
 });
 
 describe("AuxAgentLoop.awaitClientToolResultInline", () => {

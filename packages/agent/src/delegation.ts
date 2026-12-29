@@ -346,9 +346,11 @@ export function resolveSatelliteSessionHost(
 	const match = satellites.find((s) => s.ref === ref);
 	if (match?.live) {
 		if (match.siteId === localSiteId) {
-			// A session bound to another thread is reached through its own
-			// connection; the thread's own sessions keep the loop's connection.
-			return match.connectionId && !threadIds.includes(match.threadId)
+			// Name the satellite's own live connection, read at dispatch: a loop
+			// recovered after a restart holds no connection, or one that died with
+			// the old process (#1060), and a session bound to another thread is
+			// reached only through its own connection (#673).
+			return match.connectionId
 				? { kind: "local", connectionId: match.connectionId }
 				: { kind: "local" };
 		}

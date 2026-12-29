@@ -234,6 +234,76 @@ describe("MainAgentLoop deferred client-tool relay (afterToolPersistence)", () =
 		expect(backend.seen[1]).toContain("no live boundless/client session");
 		expect(backend.seen[1]).not.toContain("did not complete");
 	});
+
+	// #1060: a loop recovered after a restart starts before its boundless
+	// session reconnects (no connectionId), or keeps the connection that died
+	// with the old process. Its calls must reach the session live now.
+	const shellDef = {
+		type: "function" as const,
+		function: {
+			name: "boundless_shell",
+			description: "Run a shell command on a satellite",
+			parameters: {
+				type: "object" as const,
+				properties: { target: { type: "string" }, command: { type: "string" } },
+				required: ["target", "command"],
+			},
+		},
+	};
+	function seedLocalSatellite(db: Database, threadId: string, connectionId: string): void {
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, satellite_ref, created_at, modified_at, deleted) VALUES (?, ?, ?, 'local-site', 'bound@local-host', ?, ?, 0)",
+			[`${connectionId}::${threadId}`, connectionId, threadId, now, now],
+		);
+	}
+	for (const [label, startConnection] of [
+		["with no connection", undefined],
+		["with the connection that died in the restart", "conn-old"],
+	] as const) {
+		it(`#1060: a loop started ${label} dispatches to the session that reconnected`, async () => {
+			const db = makeDb();
+			const bus = new TypedEventEmitter();
+			const threadId = randomUUID();
+			const created: string[] = [];
+			bus.on("client_tool_call:created", (e: { callId: string }) => created.push(e.callId));
+			const backend = new MockBackend();
+			backend.toolThenText(
+				"call-shell",
+				"boundless_shell",
+				{ target: "bound@local-host", command: "ls" },
+				"done",
+			);
+			const loop = new MainAgentLoop(
+				makeCtx(db, bus),
+				{ exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }) },
+				makeRouter(backend),
+				{
+					threadId,
+					userId: "user-1",
+					modelId: "test-model",
+					connectionId: startConnection,
+					clientTools: new Map([["boundless_shell", shellDef]]),
+				},
+			);
+			// The session reconnects after the loop captured its config.
+			seedLocalSatellite(db, threadId, "conn-new");
+
+			await loop.run();
+
+			expect(created).toEqual(["call-shell"]);
+			const calls = db
+				.query(
+					"SELECT json_extract(payload, '$.connection_id') AS conn FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
+				.all(threadId) as Array<{ conn: string }>;
+			expect(calls).toEqual([{ conn: "conn-new" }]);
+			const errors = db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+				.all(threadId) as Array<{ content: string }>;
+			expect(errors).toEqual([]);
+		});
+	}
 });
 
 describe("MainAgentLoop.relayDeferredClientTool (remote session host)", () => {

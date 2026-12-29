@@ -16,9 +16,10 @@ import type { EligibleHost } from "./relay-router";
  * - `legacy`: not a satellite tool (an external BoundClient's own tool); it
  *   keeps the pre-#547 thread-session routing.
  * - `local` / `remote`: the named `target` satellite is held by this host's
- *   WS registry, or by `host`. A local route names the satellite's
- *   `connectionId` when its session is bound to another thread (#673), so a
- *   loop with no connection of its own can still dispatch to it.
+ *   WS registry, or by `host`. A local route names the satellite's live
+ *   `connectionId`, read when the call is dispatched, so a loop with no
+ *   connection of its own (#673) or a stale one from before a restart
+ *   (#1060) still reaches it.
  * - `satellite-copy`: stage on the holding daemon for a same-daemon pair;
  *   otherwise `transfer` names the owners of the private relay stages.
  * - `error`: no call is made; `error` is the tool result.

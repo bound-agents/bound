@@ -100,6 +100,7 @@ describe("resolveSatelliteSessionHost (#547)", () => {
 	it("routes each ref to exactly its own host", () => {
 		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@laptop")).toEqual({
 			kind: "local",
+			connectionId: "bound@laptop-conn",
 		});
 		const remote = resolveSatelliteSessionHost(db, ["t"], LOCAL, "bound@MSI");
 		expect(remote.kind).toBe("remote");
@@ -125,7 +126,10 @@ describe("resolveSatelliteSessionHost (#547)", () => {
 
 	it("treats this host's own sessions as live whatever its synced heartbeat says", () => {
 		seedSatellite("t", STALE, "other@old");
-		expect(resolveSatelliteSessionHost(db, ["t"], STALE, "other@old")).toEqual({ kind: "local" });
+		expect(resolveSatelliteSessionHost(db, ["t"], STALE, "other@old")).toEqual({
+			kind: "local",
+			connectionId: "other@old-conn",
+		});
 	});
 });
 
@@ -150,8 +154,11 @@ describe("resolveSatelliteSessionHost across threads (#673)", () => {
 	it("prefers the session bound to the calling thread when one ref has several", () => {
 		seedSatellite("u", LOCAL, "dup@laptop", { cwd: "/other" }, "other-conn");
 		seedSatellite("t", LOCAL, "dup@laptop", { cwd: "/mine" }, "own-conn");
-		// The thread's own binding wins: the loop keeps its own connection.
-		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "dup@laptop")).toEqual({ kind: "local" });
+		// The thread's own binding wins, through its own live connection.
+		expect(resolveSatelliteSessionHost(db, ["t"], LOCAL, "dup@laptop")).toEqual({
+			kind: "local",
+			connectionId: "own-conn",
+		});
 		const entry = listThreadSatellites(db, ["t"], LOCAL).find((s) => s.ref === "dup@laptop");
 		expect(entry?.connectionId).toBe("own-conn");
 		expect(entry?.meta.cwd).toBe("/mine");
@@ -252,6 +259,7 @@ describe("routeClientToolCall (#547)", () => {
 		expect(route("boundless_read", { target: "bound@laptop" })).toEqual({
 			kind: "local",
 			ref: "bound@laptop",
+			connectionId: "bound@laptop-conn",
 		});
 		expect(route("boundless_bash", { target: "bound@MSI" }).kind).toBe("remote");
 		const missing = route("boundless_bash", { command: "ls" });
