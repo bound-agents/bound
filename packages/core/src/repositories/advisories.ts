@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Advisory } from "@bound/shared";
-import type { NotNull } from "kysely";
+import { type NotNull, type SqlBool, sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /** Statuses an advisory never leaves; excluded from the "active" listings. */
@@ -147,6 +147,33 @@ export function findLiveAdvisoryByTitle(db: Database, title: string): Advisory |
 	return getOne(
 		db,
 		liveAdvisoryRows().where("title", "=", title).orderBy("proposed_at", "desc").limit(1),
+	);
+}
+
+/**
+ * The newest advisory that `createdBy` raised with a title starting with
+ * `titlePrefix`: a live one in any status, or a `dismissed` one the heartbeat
+ * prune already soft-deleted, so that a dismissal outlasts the prune. For
+ * advisories that belong to one host and carry mutable display text after a
+ * fixed prefix (#991): a host name can change across restarts, and two hosts
+ * can share one.
+ */
+export function findOwnAdvisoryByTitlePrefix(
+	db: Database,
+	createdBy: string,
+	titlePrefix: string,
+): Advisory | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("advisories")
+			.selectAll()
+			.$castTo<Advisory>()
+			.where((eb) => eb.or([eb("deleted", "=", 0), eb("status", "=", "dismissed")]))
+			.where("created_by", "=", createdBy)
+			.where(sql<SqlBool>`substr(title, 1, ${titlePrefix.length}) = ${titlePrefix}`)
+			.orderBy("proposed_at", "desc")
+			.limit(1),
 	);
 }
 

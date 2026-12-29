@@ -1170,9 +1170,16 @@ This runs a full SQLite `VACUUM` against `data/` in the current directory, the d
 
 ### Build missing indexes
 
-After an upgrade, Bound may build new indexes on large tables once it is running. Writes wait
-during each build and can fail if one takes more than about 5 seconds. If the log shows failed
-builds, or the host restarts before they finish, build the indexes while Bound is stopped.
+After an upgrade, Bound may need new indexes on large tables. While it runs, it builds one only
+when it predicts the build will block other writes for under about 2 seconds. It leaves the rest
+for this command, logs why, and raises one advisory per host that names it. Until the indexes
+exist, some features are slower and a few background checks and lookups do not run; the advisory
+lists what each missing index affects. It is resolved once Bound finds no index missing, at the
+next start or when the remaining builds finish. A dismissed advisory stays dismissed while the
+indexes are missing, across restarts; if they are built and later go missing again, Bound raises
+a new one. Build
+the indexes while Bound is stopped when you see that advisory, when the log shows failed builds,
+or when the host restarts before they finish.
 
 List the missing indexes. This is safe while Bound runs and never changes the database:
 

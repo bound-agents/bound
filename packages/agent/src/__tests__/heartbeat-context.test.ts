@@ -520,7 +520,8 @@ describe("buildHeartbeatContext", () => {
 			const failed = buildDeferredIndexesOffThread(path, {
 				indexes: [{ name: index.name, sql: "CREATE INDEX broken_index ON missing_table (id)" }],
 			});
-			await expect(failed.done).rejects.toThrow(/no such table/);
+			// The timed read fails, so the worker skips the index and leaves it missing.
+			expect((await failed.done).skipped.map(({ name }) => name)).toEqual([index.name]);
 			const context = buildHeartbeatContext(validationDb, null, opts);
 			await runHeartbeatValidations(validationDb, opts, () => true);
 			expect(context).toContain("## Anomaly Detection");

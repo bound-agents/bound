@@ -79,6 +79,7 @@ export {
 	buildDeferredIndexesOffThread,
 	type DeferredIndexBuild,
 	type DeferredIndexBuildOptions,
+	type DeferredIndexBuildResult,
 } from "./deferred-index-worker";
 export {
 	acknowledgeBatch,

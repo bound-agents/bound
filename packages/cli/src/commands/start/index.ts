@@ -52,6 +52,7 @@ import {
 	openVaultKeyRing,
 	startWebhookSecretMigrationSweep,
 } from "./credentials.js";
+import { startDeferredIndexBuild } from "./deferred-indexes.js";
 import { type DrainOutcome, type DrainSources, drainNode, resolveDrainTimeoutMs } from "./drain.js";
 import {
 	createSerializedReloadQueue,
@@ -1205,47 +1206,9 @@ ${webUrl ? `\nOpen ${webUrl} in your browser to start chatting.\n` : ""}
 Press Ctrl+C to stop.
 `);
 
-	// #620: indexes the schema step deferred on a large table are built only
-	// after the web server listens, in a Worker on its own SQLite connection:
-	// `CREATE INDEX` is synchronous, so building it on this thread would freeze
-	// the event loop and fail healthcheck probes for the whole build.
-	const pendingIndexes = appContext.pendingDeferredIndexes ?? [];
-	const indexDbPath = appContext.dbPath;
-	if (pendingIndexes.length > 0 && indexDbPath && indexDbPath !== ":memory:") {
-		const { buildDeferredIndexesOffThread, DEFERRED_INDEXES } = await import("@bound/core");
-		const startedAt = performance.now();
-		appContext.logger.info("Building deferred indexes off the main thread", {
-			indexes: pendingIndexes,
-		});
-		try {
-			const build = buildDeferredIndexesOffThread(indexDbPath, {
-				indexes: DEFERRED_INDEXES.filter((index) => pendingIndexes.includes(index.name)),
-			});
-			let indexesStopped = false;
-			build.done.then(
-				(built) => {
-					appContext.logger.info("Deferred indexes ready", {
-						indexes: built,
-						duration_ms: Math.round(performance.now() - startedAt),
-					});
-				},
-				(error: unknown) => {
-					if (indexesStopped) return;
-					appContext.logger.warn("Deferred index build failed; it retries on next boot", {
-						error: error instanceof Error ? error.message : String(error),
-					});
-				},
-			);
-			stack.defer(() => {
-				indexesStopped = true;
-				build.cancel();
-			});
-		} catch (error) {
-			appContext.logger.warn("Deferred index build failed; it retries on next boot", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-	}
+	// #620/#991: build deferred indexes off-thread and keep the advisory current.
+	// Not awaited: the boot returns while the worker runs.
+	void startDeferredIndexBuild(appContext, stack);
 
 	return {
 		appContext,

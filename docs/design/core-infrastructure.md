@@ -90,14 +90,35 @@ Every synced row interface extends `SoftDeletable` (`deleted: number`, `0` live 
 
 When `PRAGMA auto_vacuum` is `0` (`NONE`) on first open, `createDatabase` sets `PRAGMA auto_vacuum = INCREMENTAL` and runs a one-time `VACUUM` to rewrite page headers; subsequent boots observe `auto_vacuum = 2` and skip the rewrite. `getSiteId(db)` reads `host_meta.site_id` (falling back to `"unknown"` before bootstrap).
 
-On a table with 100,000 rows or more, `bound start` leaves missing `DEFERRED_INDEXES` out of the schema step. `buildDeferredIndexesOffThread` (`deferred-index-worker.ts`) builds them in a `Worker` once the web server listens (#620). A failed or interrupted build leaves that index missing, and the next boot tries again. SQLite holds the write lock for the whole of a `CREATE INDEX`, so other writes wait, and fail with `SQLITE_BUSY` after `busy_timeout`. Two steps shorten that wait (#991):
+On a table with 100,000 rows or more, `bound start` leaves missing `DEFERRED_INDEXES` out of the schema step. `buildDeferredIndexesOffThread` (`deferred-index-worker.ts`) builds them in a `Worker` once the web server listens (#620). A failed or interrupted build leaves that index missing, and the next boot tries again. SQLite holds the write lock for the whole of a `CREATE INDEX`, so other writes wait, and fail with `SQLITE_BUSY` after `busy_timeout`. The worker therefore builds an index only when it predicts a short lock, and shortens the wait for the ones it builds (#991):
 
 - **Read first:** the worker reads the rows that the index needs before it takes the lock, so the build finds them in the OS cache. A pass of 1 s or more is repeated, because the OS can drop the pages again. The worker stops after three passes, or when a pass takes more than three quarters of the time of the one before it: the pages are then not staying in the cache.
+- **Predict the lock:** the lock hold is estimated as `LOCK_ESTIMATE_FACTOR` (2) times the last pass, the one just before the build. Warm builds on macOS held the lock 0.9 to 1.3 times one warm pass; the factor covers a build whose pages were dropped after a warm read, and a slower disk. When a pass from disk stayed slow, the last pass is itself a disk read, so a table that does not stay cached predicts a long lock. The index is built only when the estimate is under `DEFAULT_MAX_ONLINE_LOCK_MS` (2 s), well under the 5 s `busy_timeout`.
+- **Skip when the estimate is unreliable:** when the database file and its WAL are larger than half of the memory the OS cache can use, the worker skips every index without reading, because the table may not stay in the OS cache between the read and the build. That memory is physical memory, or the container's limit from `process.constrainedMemory()` when it is lower (`usableMemoryBytes`; zero, missing, non-finite and larger-than-physical values mean no limit). It also skips an index whose DDL has no timed read (`indexReadSql` returns null), and one whose read fails. Once one index on a table is skipped for its estimate, the other indexes on that table are skipped unread, because each read scans the whole table.
 - **Pause:** the worker waits 250 ms between builds, so that a waiting write gets the lock.
 
-The price is more disk reads and a longer build. Each index reads its whole table (`NOT INDEXED`) one to three times before the build reads it again. When the table fits in the OS cache, only the first read normally comes from disk. When it does not, an index usually costs two full reads from disk before the build, and the build then reads the table again. The pauses add 250 ms for each index after the first. The worker does not save its progress within an index: a restart during the early reads or the build starts that index again, but keeps the finished ones.
+A skipped index is logged with its reason, and `reconcileDeferredIndexAdvisory` (`packages/agent/src/deferred-index-advisory.ts`) keeps one advisory per site that names `boundctl db build-indexes` and, per index, what does not work until it exists (`DEFERRED_INDEX_EFFECTS`). The advisory is identified by `created_by` (the site ID) and a fixed title prefix; the host name in the title and detail is display only, because a container's host name changes on every upgrade and two hosts can share one. `startDeferredIndexBuild` (`packages/cli/src/commands/start/deferred-indexes.ts`) reconciles it at two points:
 
-Sorting and writing the index still happen under the lock. A write can still time out if that takes more than 5 s, or if the table does not fit in the OS cache.
+- **Boot with nothing pending:** marks this site's open advisory `applied`.
+- **Worker finished:** raises or refreshes the advisory for the skipped indexes, or, when the worker skipped nothing, marks the open advisory `applied` on the same boot. Nothing is reconciled after shutdown cancels the worker, or when the worker fails.
+
+While indexes stay missing, a later boot raises no second advisory. It rewrites the open one only when the host name or the set of missing indexes changed, because the per-index reasons carry times and sizes measured on each boot. A dismissed advisory stays dismissed, including after `pruneResolvedAdvisories` soft-deletes it a day later: the lookup (`findOwnAdvisoryByTitlePrefix`) also matches this site's soft-deleted `dismissed` rows. Once nothing is missing, an open or dismissed advisory is marked `applied`, so that losing the indexes again raises a new advisory. Small databases build every index in the schema step and never see this.
+
+The price is more disk reads and a longer build. Each index reads its whole table (`NOT INDEXED`) one to three times before the build reads it again. When the table fits in the OS cache, only the first read normally comes from disk. When it does not, an index usually costs two full reads from disk, and is then skipped. The pauses add 250 ms for each index after the first. The worker does not save its progress within an index: a restart during the early reads or the build starts that index again, but keeps the finished ones.
+
+The estimate is a prediction, not a limit: a build that runs longer than predicted still holds the lock until it ends. Only warm builds on macOS have been measured.
+
+While an index is missing, the features that use it read without it:
+
+| Index | Without it |
+|---|---|
+| `idx_messages_created_host` | clusterinfo scans `messages`; the outbox audit skips its recent-rows pass for `messages`. |
+| `idx_messages_live_user_thread` | The threads directory walks each thread's messages. |
+| `idx_messages_mcp_tool_calls`, `idx_messages_mcp_shell_calls` | MCP call counts scan `messages`. |
+| `idx_messages_redacted` | Summary reads scan the thread for redactions; the heartbeat pass that clears stale summaries does not run. |
+| `idx_messages_parks` | The usage-limit park lookup reads only task rows, so a resume whose task row has not synced is not found. |
+| `idx_change_log_entity_hlc` | Erased-memory checks assume the memory was erased; the heartbeat `change_log` validations do not run. |
+| `idx_change_log_timestamp`, `idx_change_log_table_timestamp` | The heartbeat `change_log` validations do not run. |
 
 `boundctl db build-indexes` builds the missing indexes while the daemon is stopped (`buildDeferredIndexesOffline` in `offline-index-build.ts`). It runs the same `DEFERRED_INDEXES` definitions through `ensureDeferredIndexes`, one transaction per index, without the early reads or pauses because no other writer exists.
 

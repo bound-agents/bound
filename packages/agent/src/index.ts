@@ -51,6 +51,7 @@ export { ConcurrentCap } from "./concurrent-cap";
 export type { AssemblyClock, AssemblyContext, ContextParams } from "./context-assembly";
 export { assembleContext, frozenClock, realTimeClock } from "./context-assembly";
 export * from "./credentials/index.js";
+export { reconcileDeferredIndexAdvisory } from "./deferred-index-advisory";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
 export { createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
