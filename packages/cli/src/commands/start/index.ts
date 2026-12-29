@@ -9,8 +9,10 @@ export { buildMcpToolDefinitions } from "./mcp.js";
 import { rmSync } from "node:fs";
 import type { CredentialService, MCPServerConfig } from "@bound/agent";
 import {
+	createCallerDocumentSource,
 	createStdioMcpAppProxy,
 	HandleMessageTracker,
+	hostOperatorUserId,
 	listRunningAuxLoopThreadIds,
 	McpElicitationBroker,
 	resolveTopologyRole,
@@ -417,9 +419,15 @@ async function bootNode(
 		});
 		bmsMcpHost = host;
 		setBmsMcpHost(host);
-		// #167: the built-in document viewer reads from this host's VFS.
-		const vfs = clusterFsObj.fs;
-		setBuiltinDocumentSource({ readFile: (path) => vfs.readFile(path) });
+		// #167: the built-in document viewer reads from this host's VFS, and
+		// inside an agent loop only what that loop's caller may read (#865).
+		setBuiltinDocumentSource(
+			createCallerDocumentSource(
+				clusterFsObj.fs,
+				appContext.db,
+				hostOperatorUserId(appContext.config),
+			),
+		);
 		stack.defer(async () => {
 			setBuiltinDocumentSource(null);
 			setBmsMcpHost(null);

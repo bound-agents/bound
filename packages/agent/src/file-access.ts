@@ -11,12 +11,13 @@ import {
 	findFileOwnerById,
 	listFileOwnersByPathPrefix,
 } from "@bound/core";
-import type { IFileSystem } from "@bound/sandbox";
+import { type IFileSystem, loopContextStorage } from "@bound/sandbox";
 import {
 	canUserReadFile,
 	USER_OWNED_DIRECTORIES,
 	workspaceLocation,
 } from "@bound/shared/file-ownership";
+import type { DocumentSource } from "./builtin-mcp/documents-server";
 import { type ReadCaller, resolveReadScope } from "./task-ownership";
 
 const NOBODY: ReadonlySet<string> = new Set();
@@ -200,6 +201,30 @@ export function createCallerFs(
 				visible ??= new Set(visiblePaths(users));
 				return visible;
 			});
+		},
+	};
+}
+
+/**
+ * The built-in document viewer's reader. Inside an agent loop it reads the
+ * workspace as that loop's caller sees it, by the rule {@link createCallerFs}
+ * applies to the bms file tools. Outside a loop (the viewer app paging through
+ * the web API, which acts as the operator) it reads the workspace unchanged.
+ */
+export function createCallerDocumentSource(
+	fs: IFileSystem & Pick<ToolFileSystem, "getMounts">,
+	db: Database,
+	operatorUserId: string | undefined,
+): DocumentSource {
+	return {
+		readFile: (path) => {
+			const store = loopContextStorage.getStore();
+			if (!store) return fs.readFile(path);
+			return createCallerFs(fs, db, {
+				threadId: store.threadId,
+				taskId: store.taskId,
+				operatorUserId,
+			}).readFile(path);
 		},
 	};
 }

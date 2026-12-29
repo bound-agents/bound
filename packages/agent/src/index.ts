@@ -53,7 +53,7 @@ export { assembleContext, frozenClock, realTimeClock } from "./context-assembly"
 export * from "./credentials/index.js";
 export { reconcileDeferredIndexAdvisory } from "./deferred-index-advisory";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
-export { createCallerFs } from "./file-access";
+export { createCallerDocumentSource, createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
 export { alertForeignAux, ownsBackgroundAux, settleForeignAuxClaims } from "./foreign-aux";
 export { createGuestLayerRelayReader } from "./guest-layer-relay";
