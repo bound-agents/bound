@@ -408,6 +408,24 @@ export function isBackgroundToolWake(
 	);
 }
 
+/**
+ * True while a finished background tool's wake waits, unclaimed, on `threadId` (#1046): its
+ * result landed after the thread's running turn last looked, so that turn has not seen it.
+ */
+export function hasPendingBackgroundToolWake(db: Database, threadId: string): boolean {
+	return (
+		db
+			.query(
+				`SELECT 1 FROM durable_work
+				 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending' AND json_extract(payload, '$.thread_id') = ?
+				   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+				   AND json_extract(json_extract(payload, '$.event_payload'), '$.background_tool') IS 1
+				 LIMIT 1`,
+			)
+			.get(threadId) !== null
+	);
+}
+
 /** Notification type of a background result that had no placeholder to land on (#955). */
 export const BACKGROUND_RESULT_EVENT = "background_result";
 

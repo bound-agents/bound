@@ -121,6 +121,7 @@ export {
 	hasExpiredClientToolCall,
 	hasInFlightClientToolCallsForConnection,
 	hasPending,
+	hasPendingBackgroundToolWake,
 	hasPendingClientToolCalls,
 	holdBackgroundWakes,
 	isBackgroundToolWake,

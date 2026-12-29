@@ -58,6 +58,7 @@ import {
 	findThreadModelHintById,
 	findThreadUserAndInterfaceById,
 	findUnresolvedBackgroundPlaceholder,
+	hasPendingBackgroundToolWake,
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isBackgroundToolWake,
@@ -1056,6 +1057,33 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// sibling metadata keys, so the web card keeps its link after
 						// resolution without a content trailer.
 						const error = result.error === undefined ? undefined : failureText(result.error);
+						// #1046: a turn that ended while the aux's own background tools still run
+						// is not its report. Each of them wakes this thread when it delivers, also
+						// with an error (failed, cancelled, expired, or interrupted at shutdown), and
+						// that turn reports. Only executions live in this process count: one lost to
+						// a crash is reaped at boot, and its error wakes the errand the same way. One
+						// that delivered after the turn's last look has a wake waiting, and the turn
+						// that wake starts has seen its result.
+						const running = agentLoopFactory.backgroundTools?.list(thread_id) ?? [];
+						if (
+							error === undefined &&
+							result.refusal === undefined &&
+							(running.length > 0 || hasPendingBackgroundToolWake(appContext.db, thread_id))
+						) {
+							appContext.logger.info(
+								"[agent] Background aux turn ended with its own background work running — reporting when it finishes",
+								{
+									threadId: thread_id,
+									parentThreadId: seed.parentThreadId,
+									parentCallId: seed.parentCallId,
+									executions: running.map((job) => job.id),
+								},
+							);
+							settled = true;
+							const finished = acknowledgeable;
+							threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
+							return { claimedIds };
+						}
 						settleRun(
 							error ? `Auxiliary agent errand failed: ${error}` : result.summary,
 							error !== undefined,

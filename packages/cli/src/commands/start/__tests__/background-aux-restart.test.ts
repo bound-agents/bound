@@ -322,6 +322,7 @@ async function startNode(db: Database, backend: LLMBackend, opts: { noAuxRunner?
 		answer,
 		quiet,
 		reports: () => reports,
+		url: () => `http://localhost:${web.port()}`,
 		backgroundTools: agentLoopFactory.backgroundTools,
 		parentLocked: () => server.threadExecutor.isActive(PARENT),
 		/** Fire one due task on the parent thread through the real scheduler. */
@@ -638,7 +639,7 @@ describe("a parent that reuses a call ID for a second background aux (#950)", ()
 	}, 20_000);
 });
 
-/** The aux starts a command with `background: true`, then reports without waiting for it. */
+/** The aux starts a command with `background: true`, then ends its turn without waiting for it. */
 class BackgroundCommandBackend extends ScriptedBackend {
 	constructor() {
 		super(false);
@@ -658,22 +659,26 @@ class BackgroundCommandBackend extends ScriptedBackend {
 	}
 }
 
-async function reportWithCommandRunning() {
+/** The aux's second turn (`report-2`) has ended while its own command still runs. */
+async function endTurnWithCommandRunning() {
 	const backend = new BackgroundCommandBackend();
 	const node = await startNode(makeDb(), backend);
 	const ws = await node.connect("bound");
 	enqueueMessage(node.db, "seed", AUX);
 	node.eventBus.emit("notify:enqueued", { thread_id: AUX });
-	await waitFor(() => node.reports() === 1 && node.received.length === 1, "aux reported");
+	await waitFor(
+		() => backend.auxTurns.length === 2 && node.received.length === 1,
+		"aux turn ended",
+	);
 	await node.quiet();
-	expect(backend.auxTurns).toHaveLength(2);
-	const finish = () =>
+	const finish = (content = "tests passed", isError = false) =>
 		ws.send(
 			JSON.stringify({
 				type: "tool:result",
 				call_id: node.received[0],
 				thread_id: AUX,
-				content: "tests passed",
+				content,
+				...(isError ? { is_error: true } : {}),
 			}),
 		);
 	return { ...node, backend, finish };
@@ -688,33 +693,118 @@ function commandResult(db: Database): string {
 	return row.content;
 }
 
-describe("a background command that outlives its aux's report (#950)", () => {
-	it("wakes the aux with its result, without a second report", async () => {
-		const node = await reportWithCommandRunning();
+/** Copy the database as a kill leaves it, and let the first server settle on its own copy. */
+async function killWithCommandRunning() {
+	const node = await endTurnWithCommandRunning();
+	const db = Database.deserialize(node.db.serialize());
+	node.finish();
+	await waitFor(() => parentResult(node.db).delivered === true, "first server settled");
+	await node.quiet();
+	resetProcessingClientToolCalls(db);
+	resetProcessingDurableWork(db, "local");
+	return db;
+}
+
+describe("an aux that ends a turn while its own background command runs (#1046)", () => {
+	it("reports nothing until the command finishes, then delivers the final report", async () => {
+		const node = await endTurnWithCommandRunning();
+		expect(node.reports()).toBe(0);
+		expect(parentResult(node.db).delivered).toBe(false);
 		node.finish();
-		await waitFor(() => commandResult(node.db).includes("tests passed"), "result stored");
+		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
 		await node.quiet();
 		expect(node.backend.auxTurns).toHaveLength(3);
 		expect(node.backend.auxTurns[2]).toContain("tests passed");
+		expect(parentResult(node.db).content).toBe("report-3");
 		expect(node.reports()).toBe(1);
-		expect(parentResult(node.db).content).toBe("report-2");
+		expect(parentWakes(node.db)).toEqual(["tool_result"]);
+
+		// A leftover wake of the finished errand still neither reruns nor reports it.
+		enqueueToolResult(node.db, AUX, "leftover");
+		node.eventBus.emit("notify:enqueued", { thread_id: AUX });
+		await waitFor(() => !hasPending(node.db, AUX), "leftover claimed");
+		await node.quiet();
+		expect(node.backend.auxTurns).toHaveLength(3);
+		expect(node.reports()).toBe(1);
+		expect(parentResult(node.db).content).toBe("report-3");
 	}, 20_000);
 
-	it("stores a restart error without running the finished aux", async () => {
-		const node = await reportWithCommandRunning();
-		const db = Database.deserialize(node.db.serialize());
-		node.finish();
-		await waitFor(() => commandResult(node.db).includes("tests passed"), "first server settled");
+	it("delivers the final report when the command fails", async () => {
+		const node = await endTurnWithCommandRunning();
+		node.finish("tests failed", true);
+		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
 		await node.quiet();
-		resetProcessingClientToolCalls(db);
-		resetProcessingDurableWork(db, "local");
+		expect(node.backend.auxTurns[2]).toContain("tests failed");
+		expect(parentResult(node.db).content).toBe("report-3");
+		expect(node.reports()).toBe(1);
+	}, 20_000);
+
+	it("delivers the final report when the command is cancelled", async () => {
+		const node = await endTurnWithCommandRunning();
+		const [execution] = node.backgroundTools.list(AUX);
+		expect(node.backgroundTools.cancel(execution?.id ?? "", "cancelled")).toBe(true);
+		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
+		await node.quiet();
+		expect(node.backend.auxTurns[2]).toContain("cancelled");
+		expect(parentResult(node.db).content).toBe("report-3");
+		expect(node.reports()).toBe(1);
+	}, 20_000);
+
+	it("tells the parent when the operator cancels the aux thread", async () => {
+		const node = await endTurnWithCommandRunning();
+		// As at boot (start/index.ts): an operator cancel stops the thread's executions.
+		const detach = node.backgroundTools.attachThreadCancellation();
+		cleanups.push(() => {
+			detach();
+			node.backgroundTools.shutdown();
+		});
+		const response = await fetch(`${node.url()}/api/status/cancel/${AUX}`, { method: "POST" });
+		expect(response.ok).toBe(true);
+		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
+		await node.quiet();
+		expect(parentResult(node.db).content).toContain("cancelled by the user");
+		expect(node.backgroundTools.list(AUX)).toEqual([]);
+		expect(node.backend.auxTurns).toHaveLength(2);
+		expect(node.reports()).toBe(1);
+	}, 20_000);
+
+	it("after a restart, runs the aux with the interruption and reports once", async () => {
+		const db = await killWithCommandRunning();
+		const backend = new ScriptedBackend(false);
+		const restarted = await startNode(db, backend);
+		expect(restarted.backgroundTools.reapOrphans()).toBe(1);
+		await waitFor(() => parentResult(db).delivered === true, "parent has its result");
+		await restarted.quiet();
+		expect(commandResult(db)).toContain("interrupted");
+		expect(backend.auxTurns).toHaveLength(1);
+		expect(backend.auxTurns[0]).toContain("interrupted");
+		expect(parentResult(db).content).toBe("report-1");
+		expect(restarted.reports()).toBe(1);
+	}, 20_000);
+
+	it("after a restart, stores the error without running an aux that already reported", async () => {
+		const db = await killWithCommandRunning();
+		resolveDeferredToolResult(
+			db,
+			PARENT,
+			PARENT_CALL,
+			"earlier report",
+			false,
+			SITE,
+			undefined,
+			undefined,
+			{
+				owner: { auxThread: AUX, since: "" },
+			},
+		);
 		const backend = new ScriptedBackend(false);
 		const restarted = await startNode(db, backend);
 		expect(restarted.backgroundTools.reapOrphans()).toBe(1);
 		await restarted.quiet();
 		expect(commandResult(db)).toContain("interrupted");
 		expect(backend.auxTurns).toHaveLength(0);
-		expect(parentResult(db).content).toBe("report-2");
+		expect(parentResult(db).content).toBe("earlier report");
+		expect(restarted.reports()).toBe(0);
 	}, 20_000);
 });
 
