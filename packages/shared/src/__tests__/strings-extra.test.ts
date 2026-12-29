@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { compareBytewise, escapeXmlAttr, safeSlice } from "../strings";
+import { compareBytewise, escapeXmlAttr, headWithinBytes, safeSlice } from "../strings";
 
 describe("compareBytewise", () => {
 	it("orders by UTF-16 code units, not host locale", () => {
@@ -31,6 +31,25 @@ describe("escapeXmlAttr", () => {
 
 	it("escapes a realistic thread title with a backtick and ampersand", () => {
 		expect(escapeXmlAttr("fix the `mxc` policy & retry")).toBe("fix the `mxc` policy &amp; retry");
+	});
+});
+
+describe("headWithinBytes", () => {
+	it("returns content that fits unchanged", () => {
+		expect(headWithinBytes("abc", 3)).toBe("abc");
+		expect(headWithinBytes("", 0)).toBe("");
+	});
+
+	it("counts UTF-8 bytes and never splits a character", () => {
+		// 'é' is 2 bytes and '😀' is 4.
+		expect(headWithinBytes("aéb", 2)).toBe("a");
+		expect(headWithinBytes("aéb", 3)).toBe("aé");
+		expect(headWithinBytes("x😀y", 4)).toBe("x");
+		expect(headWithinBytes("x😀y", 5)).toBe("x😀");
+	});
+
+	it("returns nothing for a zero budget", () => {
+		expect(headWithinBytes("abc", 0)).toBe("");
 	});
 });
 

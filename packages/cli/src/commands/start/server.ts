@@ -107,12 +107,15 @@ import type {
 } from "@bound/shared";
 import {
 	BOUND_NAMESPACE,
+	capToolResultContent,
 	DEFAULT_FAILOVER_THRESHOLD_MS,
 	DEFAULT_WARM_POKE_ACTIVE_WINDOW_MS,
 	deterministicUUID,
 	formatError,
+	headWithinBytes,
 	injectTraceContext,
 	isUserFacingInterface,
+	MAX_TOOL_RESULT_BYTES,
 	parseDurationMs,
 	routeHealthSnapshotSchema,
 	WARM_POKE_SCAN_INTERVAL_MS,
@@ -810,32 +813,66 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const AUX_CANCELLED_REPORT = "Error: background auxiliary invocation was cancelled by the user";
 		/** Seed metadata holding the text of aux turns that ended while its background work ran. */
 		const STOOD_DOWN_KEY = "background_stood_down";
-		const stoodDownTurns = (seedMessageId: string): Array<{ key: string; text: string }> => {
+		type StoodDownTurn = { key: string; text: string; cut_bytes?: number };
+		const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+		const stoodDownTurns = (seedMessageId: string): StoodDownTurn[] => {
 			const value = readMessageMetadata(appContext.db, seedMessageId)?.[STOOD_DOWN_KEY];
 			return Array.isArray(value)
 				? value.filter(
-						(t): t is { key: string; text: string } =>
-							typeof t?.key === "string" && typeof t?.text === "string",
+						(t): t is StoodDownTurn => typeof t?.key === "string" && typeof t?.text === "string",
 					)
 				: [];
 		};
-		/** Safe to repeat: a turn is recorded once under the key of the claims it ran on. */
+		/**
+		 * Safe to repeat: a turn is recorded once under the key of the claims it ran on.
+		 * All kept text together stays within the tool-result cap; what does not fit is
+		 * cut from the end of the new turn's text and its size recorded (#1052).
+		 */
 		const recordStoodDownText = (seedMessageId: string, key: string, text: string): void => {
 			const turns = stoodDownTurns(seedMessageId);
 			if (text.trim() === "" || turns.some((t) => t.key === key)) return;
+			const used = turns.reduce((n, t) => n + utf8Bytes(t.text), 0);
+			const kept = headWithinBytes(text, Math.max(0, MAX_TOOL_RESULT_BYTES - used));
+			const cut = utf8Bytes(text) - utf8Bytes(kept);
 			writeMessageMetadata(
 				appContext.db,
 				seedMessageId,
-				{ [STOOD_DOWN_KEY]: [...turns, { key, text }] },
+				{ [STOOD_DOWN_KEY]: [...turns, { key, text: kept, ...(cut > 0 && { cut_bytes: cut }) }] },
 				appContext.siteId,
 			);
 		};
-		/** The errand's report: every stood-down turn's text, then the final one (#1047). */
+		/**
+		 * The errand's report: every stood-down turn's text, then the final one (#1047).
+		 * The whole fits the tool-result cap. The final text is kept whole; earlier text is
+		 * cut from its end, with a note saying how much (#1052).
+		 */
 		const withStoodDownText = (thread_id: string, content: string): string => {
 			const seed = findBackgroundAuxSeed(appContext.db, thread_id);
 			if (!seed) return content;
-			const earlier = stoodDownTurns(seed.seedMessageId).map((t) => t.text);
-			return [...earlier, content].filter((text) => text.trim() !== "").join("\n\n");
+			const turns = stoodDownTurns(seed.seedMessageId);
+			const final = capToolResultContent(content);
+			const earlier = turns
+				.map((t) => t.text)
+				.filter((text) => text.trim() !== "")
+				.join("\n\n");
+			const storedCut = turns.reduce((n, t) => n + (t.cut_bytes ?? 0), 0);
+			const join = (head: string, tail: string): string =>
+				[head, tail].filter((text) => text.trim() !== "").join("\n\n");
+			const whole = join(earlier, final);
+			if (storedCut === 0 && utf8Bytes(whole) <= MAX_TOOL_RESULT_BYTES) return whole;
+			const note = (dropped: number): string =>
+				`[… ${dropped} bytes of earlier turn text cut to fit the report]`;
+			// Sized for the most that can be dropped, so the real note is never longer.
+			const budget =
+				MAX_TOOL_RESULT_BYTES -
+				utf8Bytes(final) -
+				utf8Bytes(note(utf8Bytes(earlier) + storedCut)) -
+				3; // "\n" before the note and "\n\n" after it
+			const head = headWithinBytes(earlier, Math.max(0, budget));
+			const marker = note(utf8Bytes(earlier) - utf8Bytes(head) + storedCut);
+			const report = join(head.trim() === "" ? marker : `${head}\n${marker}`, final);
+			// A final report at the cap itself leaves no room: the universal cap cuts its middle.
+			return budget < 0 ? capToolResultContent(report) : report;
 		};
 		/** Whether a background aux's parent has its result, and how to give it one. */
 		const backgroundAuxReport = (

@@ -283,6 +283,20 @@ export function stripToolDuration(content: string): string {
 	return content.replace(DURATION_SUFFIX_RE, "");
 }
 
+/** The longest start of `content` that fits in `maxBytes` of UTF-8, never splitting a character. */
+export function headWithinBytes(content: string, maxBytes: number): string {
+	if (Buffer.byteLength(content, "utf8") <= maxBytes) return content;
+	let end = 0;
+	let bytes = 0;
+	for (const point of content) {
+		const charBytes = Buffer.byteLength(point, "utf8");
+		if (bytes + charBytes > maxBytes) break;
+		bytes += charBytes;
+		end += point.length;
+	}
+	return content.slice(0, end);
+}
+
 function splitsSurrogatePair(str: string, index: number): boolean {
 	const before = str.charCodeAt(index - 1);
 	const after = str.charCodeAt(index);

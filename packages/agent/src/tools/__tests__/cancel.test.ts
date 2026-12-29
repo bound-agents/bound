@@ -245,6 +245,21 @@ describe("Native Cancel Tool", () => {
 		expect(again).toContain("Error: no in-flight background execution");
 	});
 
+	it("says a background execution had already finished when its result was waiting to be stored (#1052)", async () => {
+		let pending = true;
+		const backgroundTools = {
+			resultPending: () => pending,
+			cancel: () => {
+				pending = false;
+				return true;
+			},
+		} as unknown as ToolContext["backgroundTools"];
+		const tool = createCancelTool({ ...toolContext, backgroundTools });
+		const result = await getExecute(tool)({ background_id: "bg-done" });
+		expect(result).toContain("bg-done had already finished");
+		expect(result).toContain("discarded");
+	});
+
 	it("reports background cancellation as unavailable without a runner", async () => {
 		const tool = createCancelTool(toolContext);
 		const result = await getExecute(tool)({ background_id: "bg-x" });

@@ -28,7 +28,7 @@ import {
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { createClusterFs } from "@bound/sandbox";
-import { TypedEventEmitter } from "@bound/shared";
+import { MAX_TOOL_RESULT_BYTES, TypedEventEmitter } from "@bound/shared";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { initServer, resolveThreadClientTools } from "../server.js";
 
@@ -660,9 +660,9 @@ class BackgroundCommandBackend extends ScriptedBackend {
 }
 
 /** The aux's second turn (`report-2`) has ended while its own command still runs. */
-async function endTurnWithCommandRunning() {
+async function endTurnWithCommandRunning(db = makeDb()) {
 	const backend = new BackgroundCommandBackend();
-	const node = await startNode(makeDb(), backend);
+	const node = await startNode(db, backend);
 	const ws = await node.connect("bound");
 	enqueueMessage(node.db, "seed", AUX);
 	node.eventBus.emit("notify:enqueued", { thread_id: AUX });
@@ -767,6 +767,40 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		expect(parentResult(node.db).content).toStartWith("report-2\n\n");
 		expect(node.backgroundTools.list(AUX)).toEqual([]);
 		expect(node.backend.auxTurns).toHaveLength(2);
+		expect(node.reports()).toBe(1);
+	}, 20_000);
+
+	it("caps the kept text and the combined report, keeping the final report whole (#1052)", async () => {
+		const db = makeDb();
+		// An earlier kept turn already holds nearly the whole cap, in 4-byte characters.
+		const earlier = "😀".repeat((MAX_TOOL_RESULT_BYTES - 4) / 4);
+		db.run("UPDATE messages SET metadata = ? WHERE id = 'seed'", [
+			JSON.stringify({
+				background_parent: { thread_id: PARENT, call_id: PARENT_CALL },
+				background_stood_down: [{ key: "earlier", text: earlier }],
+			}),
+		]);
+		const node = await endTurnWithCommandRunning(db);
+		const kept = (
+			JSON.parse(
+				(db.query("SELECT metadata FROM messages WHERE id = 'seed'").get() as { metadata: string })
+					.metadata,
+			) as { background_stood_down: Array<{ text: string }> }
+		).background_stood_down;
+		const keptBytes = kept.reduce((n, t) => n + Buffer.byteLength(t.text, "utf8"), 0);
+		expect(keptBytes).toBeLessThanOrEqual(MAX_TOOL_RESULT_BYTES);
+
+		node.finish();
+		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
+		await node.quiet();
+		const report = parentResult(node.db).content;
+		expect(Buffer.byteLength(report, "utf8")).toBeLessThanOrEqual(MAX_TOOL_RESULT_BYTES);
+		expect(report).toStartWith("😀");
+		expect(report).toEndWith("\n\nreport-3");
+		expect(report).toContain("bytes of earlier turn text cut");
+		expect(report).not.toMatch(
+			/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+		);
 		expect(node.reports()).toBe(1);
 	}, 20_000);
 

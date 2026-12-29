@@ -325,4 +325,120 @@ describe("a background result that cannot be stored (#1047)", () => {
 		expect(pendingWakes()).toBe(1);
 		expect(tools.list()).toHaveLength(0);
 	});
+
+	function startHello(tools: BackgroundToolManager, callId: string): string {
+		const deferred = tools.start({
+			threadId: THREAD,
+			callId,
+			toolName: "bms_bash",
+			run: async () => ({ content: "hello", exitCode: 0 }),
+		});
+		persistPlaceholder(callId, deferred.metadata ?? {});
+		return (deferred.metadata?.background_tool as { execution_id: string }).execution_id;
+	}
+
+	it("a thread cancel during the retry stores the cancellation and leaves the thread asleep (#1052)", async () => {
+		const tools = retryingManager();
+		tools.attachThreadCancellation();
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+		failWrites("%hello%");
+		startHello(tools, "call-tc");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(readResult("call-tc").content).toBe("[placeholder]");
+		eventBus.emit("agent:cancel", { thread_id: THREAD });
+		await tools.whenIdle();
+		const row = readResult("call-tc");
+		expect(row.content).toContain("thread cancelled");
+		expect(row.exit_code).toBe(1);
+		expect(findBackgroundPlaceholderDeliveryState(db, THREAD, "call-tc")?.delivered).toBe(true);
+		expect(pendingWakes()).toBe(0);
+		expect(notified).toEqual([]);
+		expect(tools.list()).toHaveLength(0);
+	});
+
+	it("keeps retrying the cancellation when its own write fails, still without a wake (#1052)", async () => {
+		const tools = retryingManager();
+		failWrites("%");
+		startHello(tools, "call-tc2");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(tools.cancelThread(THREAD)).toBe(1);
+		expect(readResult("call-tc2").content).toBe("[placeholder]");
+		failWrites(null);
+		await tools.whenIdle();
+		expect(readResult("call-tc2").content).toContain("thread cancelled");
+		expect(pendingWakes()).toBe(0);
+		expect(tools.list()).toHaveLength(0);
+	});
+
+	it("a cancel of the call during the retry replaces the result and says the run had finished (#1052)", async () => {
+		const tools = retryingManager();
+		failWrites("%hello%");
+		const id = startHello(tools, "call-cc");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(tools.resultPending(id)).toBe(true);
+		expect(tools.cancel(id, "cancelled via the cancel tool")).toBe(true);
+		expect(tools.resultPending(id)).toBe(false);
+		expect(tools.cancel(id)).toBe(false);
+		await tools.whenIdle();
+		const row = readResult("call-cc");
+		expect(row.content).toContain("cancelled via the cancel tool after it finished");
+		expect(row.exit_code).toBe(1);
+		// Like a cancel of a running call, the cancellation is the result that wakes the thread.
+		expect(pendingWakes()).toBe(1);
+		expect(tools.list()).toHaveLength(0);
+	});
+
+	it("a thread cancel drops the wake of a call cancellation still waiting to be stored (#1052)", async () => {
+		const tools = retryingManager();
+		failWrites("%");
+		const id = startHello(tools, "call-cc-tc");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(tools.cancel(id, "cancelled via the cancel tool")).toBe(true);
+		expect(tools.cancelThread(THREAD)).toBe(1);
+		failWrites(null);
+		await tools.whenIdle();
+		expect(readResult("call-cc-tc").content).toContain("cancelled via the cancel tool");
+		expect(pendingWakes()).toBe(0);
+		expect(tools.list()).toHaveLength(0);
+	});
+
+	it("a cancel that lands as the retry succeeds stops nothing and says so (#1052)", async () => {
+		const tools = retryingManager();
+		failWrites("%hello%");
+		const id = startHello(tools, "call-race");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		const outcomes: Array<boolean | number> = [];
+		eventBus.on("notify:enqueued", () => {
+			outcomes.push(tools.resultPending(id), tools.cancel(id), tools.cancelThread(THREAD));
+		});
+		failWrites(null);
+		await tools.whenIdle();
+		expect(outcomes).toEqual([false, false, 0]);
+		expect(readResult("call-race").content).toBe("hello");
+		expect(pendingWakes()).toBe(1);
+		expect(tools.list()).toHaveLength(0);
+	});
+
+	it("shutdown does not wait out a pending retry delay (#1052)", async () => {
+		manager.shutdown();
+		const tools = new BackgroundToolManager({
+			db,
+			siteId: SITE,
+			eventBus,
+			placeholderPollMs: 5,
+			deliveryRetryMs: 30_000,
+		});
+		manager = tools;
+		failWrites("%hello%");
+		startHello(tools, "call-stop");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		const started = Date.now();
+		tools.shutdown();
+		await tools.whenIdle();
+		expect(Date.now() - started).toBeLessThan(1_000);
+		// Left to the boot reap, as before.
+		expect(readResult("call-stop").content).toBe("[placeholder]");
+		expect(pendingWakes()).toBe(0);
+	});
 });

@@ -64,9 +64,14 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				if (input.background_id) {
 					const manager = ctx.backgroundTools;
 					if (!manager) return "Error: background execution is not available on this host";
-					return manager.cancel(input.background_id, "cancelled via the cancel tool")
-						? `Background execution cancelled: ${input.background_id}`
-						: `Error: no in-flight background execution with id ${input.background_id} on this host`;
+					// Read before cancelling: the cancel replaces the waiting result (#1052).
+					const finished = manager.resultPending(input.background_id);
+					if (!manager.cancel(input.background_id, "cancelled via the cancel tool")) {
+						return `Error: no in-flight background execution with id ${input.background_id} on this host`;
+					}
+					return finished
+						? `Background execution ${input.background_id} had already finished; its result was not stored yet and has been discarded`
+						: `Background execution cancelled: ${input.background_id}`;
 				}
 
 				const payloadMatch = input.payload_match;

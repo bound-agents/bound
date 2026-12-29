@@ -77,10 +77,25 @@ export interface BackgroundToolManagerDeps {
 	deliveryRetryMs?: number;
 }
 
+interface PendingDelivery {
+	content: string;
+	isError: boolean;
+	metadata?: Record<string, unknown>;
+	options: { wake?: boolean; interrupted?: boolean };
+}
+
 interface Job extends BackgroundToolExecution {
 	controller: AbortController;
 	settled: boolean;
 	done: Promise<void>;
+	/** The result waiting to be stored while its write is retried (#1047). */
+	pending: PendingDelivery | null;
+	/** A result (or its replacement) is on the placeholder: nothing can be cancelled any more. */
+	stored: boolean;
+	/** The delivery is a cancellation. */
+	cancelled: boolean;
+	/** Ends the current retry delay early (a cancel or shutdown). */
+	wakeRetry: (() => void) | null;
 }
 
 const DEFAULT_PLACEHOLDER_WAIT_MS = 120_000;
@@ -139,6 +154,10 @@ export class BackgroundToolManager {
 			controller,
 			settled: false,
 			done: Promise.resolve(),
+			pending: null,
+			stored: false,
+			cancelled: false,
+			wakeRetry: null,
 		};
 		this.jobs.set(id, job);
 		job.done = this.drive(job, input);
@@ -151,10 +170,11 @@ export class BackgroundToolManager {
 		};
 	}
 
-	/** Active executions, optionally scoped to one thread. */
+	/** Active executions, optionally scoped to one thread. A stored result is no longer active. */
 	list(threadId?: string): BackgroundToolExecution[] {
 		const out: BackgroundToolExecution[] = [];
 		for (const job of this.jobs.values()) {
+			if (job.stored) continue;
 			if (threadId !== undefined && job.threadId !== threadId) continue;
 			const { id, threadId: tid, callId, toolName, startedAt } = job;
 			out.push({ id, threadId: tid, callId, toolName, startedAt });
@@ -163,10 +183,24 @@ export class BackgroundToolManager {
 	}
 
 	/**
+	 * Whether the execution finished and its result is waiting for a retried write
+	 * (#1052). A cancel then replaces that result instead of stopping a run.
+	 */
+	resultPending(executionId: string): boolean {
+		const job = this.jobs.get(executionId);
+		return job !== undefined && !job.stored && !job.cancelled && job.pending !== null;
+	}
+
+	/**
 	 * Abort an in-flight execution and deliver a cancellation error to its
 	 * thread immediately (a run that ignores its signal can't hold delivery).
-	 * Returns false when the id is unknown or already finished. `wake: false`
-	 * stores the result without resuming the thread.
+	 * Returns false when the id is unknown or its result is already stored.
+	 * `wake: false` stores the result without resuming the thread.
+	 *
+	 * A run that finished but whose result is still being retried has nothing to
+	 * abort: the cancel replaces that result with a cancellation error, so a
+	 * thread cancel leaves the thread asleep (#1052). A later `wake: false` cancel
+	 * of a cancellation still waiting to be stored drops its wake.
 	 */
 	cancel(
 		executionId: string,
@@ -174,16 +208,32 @@ export class BackgroundToolManager {
 		options: { wake?: boolean; interrupted?: boolean } = {},
 	): boolean {
 		const job = this.jobs.get(executionId);
-		if (!job || job.settled) return false;
-		job.settled = true;
-		job.controller.abort(new Error(reason));
-		this.deliver(
-			job,
-			`Error: background execution ${job.id} (${job.toolName}) ${reason}`,
-			true,
-			undefined,
+		if (!job || job.stored) return false;
+		if (!job.settled) {
+			job.settled = true;
+			job.cancelled = true;
+			job.controller.abort(new Error(reason));
+			this.deliver(job, {
+				content: `Error: background execution ${job.id} (${job.toolName}) ${reason}`,
+				isError: true,
+				options,
+			});
+			return true;
+		}
+		const pending = job.pending;
+		if (!pending || this.stopped) return false;
+		if (job.cancelled) {
+			if (options.wake !== false || pending.options.wake === false) return false;
+			pending.options = { ...pending.options, wake: false };
+			return true;
+		}
+		job.cancelled = true;
+		job.pending = {
+			content: `Error: background execution ${job.id} (${job.toolName}) ${reason} after it finished; its result could not be stored yet and was discarded`,
+			isError: true,
 			options,
-		);
+		};
+		job.wakeRetry?.();
 		return true;
 	}
 
@@ -202,12 +252,15 @@ export class BackgroundToolManager {
 	/**
 	 * Abort everything (daemon shutdown) and deliver cancellation errors. Like an
 	 * orphan's, such an error does not run an aux that already reported (#950).
+	 * A delivery waiting to retry stops at once and is left to the boot reap.
 	 */
 	shutdown(reason = "interrupted: daemon shutting down"): void {
 		this.detachCancel?.();
-		for (const job of [...this.jobs.values()]) this.cancel(job.id, reason, { interrupted: true });
-		// A delivery still retrying is left to the boot reap, which resolves its placeholder.
 		this.stopped = true;
+		for (const job of [...this.jobs.values()]) {
+			if (job.settled) job.wakeRetry?.();
+			else this.cancel(job.id, reason, { interrupted: true });
+		}
 	}
 
 	/**
@@ -271,7 +324,12 @@ export class BackgroundToolManager {
 		await this.waitForPlaceholder(job);
 		if (job.settled) return;
 		job.settled = true;
-		this.deliver(job, content, outcome.exitCode !== 0, outcome.metadata);
+		this.deliver(job, {
+			content,
+			isError: outcome.exitCode !== 0,
+			...(outcome.metadata ? { metadata: outcome.metadata } : {}),
+			options: {},
+		});
 	}
 
 	private async waitForPlaceholder(job: Job): Promise<void> {
@@ -299,53 +357,55 @@ export class BackgroundToolManager {
 	 * Store the result and wake the thread. A failed write is retried with a doubling
 	 * delay; after the last attempt an error result is stored instead, so the thread
 	 * is not left waiting until a restart (#1047). The job stays listed until then.
+	 * Each attempt stores whatever `job.pending` holds then, so a cancel during the
+	 * retry changes what is stored and whether it wakes the thread (#1052).
 	 */
-	private deliver(
-		job: Job,
-		content: string,
-		isError: boolean,
-		metadata?: Record<string, unknown>,
-		options: { wake?: boolean; interrupted?: boolean } = {},
-	): void {
-		const failure = this.tryDeliver(job, content, isError, metadata, options);
+	private deliver(job: Job, delivery: PendingDelivery): void {
+		job.pending = delivery;
+		const failure = this.tryDeliver(job);
 		if (failure === null) {
 			this.jobs.delete(job.id);
 			return;
 		}
-		const retry = this.retryDelivery(job, content, isError, metadata, options, failure).finally(
-			() => {
-				this.jobs.delete(job.id);
-				this.retrying.delete(retry);
-			},
-		);
+		const retry = this.retryDelivery(job, failure).finally(() => {
+			job.wakeRetry = null;
+			this.jobs.delete(job.id);
+			this.retrying.delete(retry);
+		});
 		this.retrying.add(retry);
 	}
 
-	private async retryDelivery(
-		job: Job,
-		content: string,
-		isError: boolean,
-		metadata: Record<string, unknown> | undefined,
-		options: { wake?: boolean; interrupted?: boolean },
-		firstFailure: string,
-	): Promise<void> {
+	/** Wait `ms`, or less when a cancel or shutdown ends the wait. */
+	private retryDelay(job: Job, ms: number): Promise<void> {
+		if (this.stopped) return Promise.resolve();
+		return new Promise((resolve) => {
+			const done = (): void => {
+				clearTimeout(timer);
+				if (job.wakeRetry === done) job.wakeRetry = null;
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			job.wakeRetry = done;
+		});
+	}
+
+	private async retryDelivery(job: Job, firstFailure: string): Promise<void> {
 		let failure: string | null = firstFailure;
 		let delay = this.deliveryRetryMs;
 		for (let attempt = 2; attempt <= this.deliveryAttempts && failure !== null; attempt++) {
-			await new Promise((resolve) => setTimeout(resolve, delay));
+			await this.retryDelay(job, delay);
 			delay *= 2;
 			if (this.stopped) return;
-			failure = this.tryDeliver(job, content, isError, metadata, options);
+			failure = this.tryDeliver(job);
 		}
-		if (failure === null) return;
-		if (this.stopped) return;
-		const fallback = this.tryDeliver(
-			job,
-			`Error: background execution ${job.id} (${job.toolName}) finished, but its result could not be stored after ${this.deliveryAttempts} attempts: ${failure}`,
-			true,
-			undefined,
-			options,
-		);
+		if (failure === null || this.stopped || !job.pending) return;
+		const what = job.cancelled ? "its cancellation" : "finished, but its result";
+		job.pending = {
+			content: `Error: background execution ${job.id} (${job.toolName}) ${what} could not be stored after ${this.deliveryAttempts} attempts: ${failure}`,
+			isError: true,
+			options: job.pending.options,
+		};
+		const fallback = this.tryDeliver(job);
 		if (fallback !== null) {
 			this.deps.logger?.error(
 				"[background-tools] could not store a background result or its error; the placeholder is resolved at the next restart",
@@ -354,26 +414,26 @@ export class BackgroundToolManager {
 		}
 	}
 
-	/** One delivery attempt. Null when the result is stored (or already was), else the error. */
-	private tryDeliver(
-		job: Job,
-		content: string,
-		isError: boolean,
-		metadata: Record<string, unknown> | undefined,
-		options: { wake?: boolean; interrupted?: boolean },
-	): string | null {
+	/** One attempt to store `job.pending`. Null when it is stored (or already was), else the error. */
+	private tryDeliver(job: Job): string | null {
+		const delivery = job.pending;
+		if (!delivery) return null;
 		try {
-			if (this.placeholder(job)?.delivered) return null;
+			if (this.placeholder(job)?.delivered) {
+				job.stored = true;
+				job.pending = null;
+				return null;
+			}
 			resolveDeferredToolResult(
 				this.deps.db,
 				job.threadId,
 				job.callId,
-				content,
-				isError,
+				delivery.content,
+				delivery.isError,
 				this.deps.siteId,
 				this.deps.eventBus,
-				metadata,
-				{ owner: { executionId: job.id }, ...options },
+				delivery.metadata,
+				{ owner: { executionId: job.id }, ...delivery.options },
 			);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -384,9 +444,12 @@ export class BackgroundToolManager {
 			});
 			return message;
 		}
+		// Stored: from here on a cancel has nothing to stop, also from a listener below.
+		job.stored = true;
+		job.pending = null;
 		// resolveDeferredToolResult only enqueues the wake; re-drive an idle
 		// thread the same way background aux delivery does (#220).
-		if (options.wake !== false) {
+		if (delivery.options.wake !== false) {
 			this.deps.eventBus.emit("notify:enqueued", { thread_id: job.threadId });
 		}
 		return null;
