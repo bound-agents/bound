@@ -4,6 +4,8 @@ import {
 	findHostRoutingRowById,
 	findLiveThreadById,
 	findThreadWorkspaceBinding,
+	hostReachability,
+	isHostFresh,
 	listLiveWorkspaceSessionAdvertisements,
 	listRemoteWorkspaceSessionsForThreads,
 	listSatelliteSessionsForThreads,
@@ -14,14 +16,8 @@ import { isClientToolInterface } from "@bound/shared";
 import type { EligibleHost } from "./relay-router";
 
 /**
- * Host-liveness window for client-session routing. Mirrors relay-router's
- * STALE_THRESHOLD_MS: a host is considered live if its heartbeat-maintained
- * `modified_at` (falling back to `online_at`) is within this window.
- */
-
-/**
  * True when the thread has at least one live (non-deleted) client session on
- * ANY host whose heartbeat is fresh within the staleness window — i.e. the
+ * ANY reachable host (fresh heartbeat, or listed by the hub, #1045) — i.e. the
  * thread's client tools can run *somewhere* in the cluster right now.
  *
  * This is the host-agnostic liveness predicate that {@link
@@ -40,7 +36,7 @@ export function isClientSessionLive(
 		.all(threadId) as Array<{ site_id: string }>;
 	if (rows.length === 0) return false;
 
-	const cutoff = Date.now() - staleMs;
+	const reachable = hostReachability(db, Date.now(), staleMs);
 	const seen = new Set<string>();
 	for (const { site_id } of rows) {
 		if (seen.has(site_id)) continue;
@@ -48,8 +44,7 @@ export function isClientSessionLive(
 		const host = db
 			.query("SELECT modified_at, online_at FROM hosts WHERE site_id = ? AND deleted = 0")
 			.get(site_id) as { modified_at: string | null; online_at: string | null } | null;
-		const ts = host?.modified_at ?? host?.online_at;
-		if (ts && new Date(ts).getTime() >= cutoff) return true;
+		if (host && reachable({ site_id, ...host })) return true;
 	}
 	return false;
 }
@@ -65,8 +60,8 @@ export interface ClientSessionInfo {
 
 /**
  * Returns one entry per distinct (thread_id, site_id) client session, joined to
- * its holding host and tagged with a `live` verdict (host heartbeat fresh
- * within the staleness window). Soft-deleted sessions are excluded. Powers the
+ * its holding host and tagged with a `live` verdict (heartbeat fresh within the
+ * staleness window, or host listed by the hub). Soft-deleted sessions are excluded. Powers the
  * `clusterinfo` tool's client-session surface (issue #96), letting the agent see
  * which threads have a live boundless session before notify/introspect.
  */
@@ -92,15 +87,14 @@ export function getClientSessions(
 		interface: string | null;
 	}>;
 
-	const cutoff = nowMs - staleMs;
+	const reachable = hostReachability(db, nowMs, staleMs);
 	const seen = new Set<string>();
 	const out: ClientSessionInfo[] = [];
 	for (const r of rows) {
 		const dedupKey = `${r.thread_id}::${r.site_id}`;
 		if (seen.has(dedupKey)) continue;
 		seen.add(dedupKey);
-		const ts = r.modified_at ?? r.online_at;
-		const live = ts !== null && new Date(ts).getTime() >= cutoff;
+		const live = r.host_name !== null && reachable(r);
 		out.push({
 			threadId: r.thread_id,
 			siteId: r.site_id,
@@ -149,11 +143,14 @@ export function clientSessionWakeupWarning(
  * session, for cross-host client-tool relay (R-UD5/R-UD8/R-UD12).
  *
  * Returns an {@link EligibleHost}-shaped value for the remote host holding a
- * live, heartbeat-fresh session for `threadId`, or `null` when:
+ * live session for `threadId`, or `null` when:
  *   - the session is LOCAL (`site_id === localSiteId`) — the caller runs the
  *     tool itself via its own WS connection, no relay needed;
  *   - there is NO client session for the thread at all;
- *   - every session-holding host is STALE (heartbeat older than `staleMs`).
+ *   - every session-holding host is offline (heartbeat older than `staleMs` and
+ *     not listed by the hub);
+ *   - this host holds a session too and no remote session host has a fresh
+ *     heartbeat: a hub listing alone never takes a thread from a local session.
  *
  * This is the relay-routing analogue of {@link isClientSessionLive}: that
  * predicate answers "can the thread's client tools run *somewhere*?"; this
@@ -175,7 +172,7 @@ export function resolveClientSessionHost(
 	if (rows.length === 0) return resolveWorkspaceSessionHost(db, threadId, localSiteId, staleMs);
 	let hasLocalSession = false;
 
-	const cutoff = Date.now() - staleMs;
+	const reachable = hostReachability(db, Date.now(), staleMs);
 	const seen = new Set<string>();
 	let best: EligibleHost | null = null;
 	let bestTs = Number.NEGATIVE_INFINITY;
@@ -203,10 +200,11 @@ export function resolveClientSessionHost(
 		} | null;
 		if (!host) continue;
 
+		if (!reachable(host)) continue; // Offline: stale heartbeat and not hub-listed.
+		// Freshest heartbeat wins; a hub-listed host with a late heartbeat ranks
+		// below any fresh one.
 		const tsRaw = host.modified_at ?? host.online_at;
-		if (!tsRaw) continue;
-		const ts = new Date(tsRaw).getTime();
-		if (ts < cutoff) continue; // Stale — skip.
+		const ts = tsRaw ? new Date(tsRaw).getTime() : Number.MIN_SAFE_INTEGER;
 
 		if (ts > bestTs) {
 			bestTs = ts;
@@ -219,7 +217,10 @@ export function resolveClientSessionHost(
 			};
 		}
 	}
-	if (best || hasLocalSession) return best;
+	// A hub-listed host with a late heartbeat must not take the thread from a
+	// session on this host (#1042, #1045). `best` is fresh if any remote host is.
+	if (hasLocalSession) return best && isHostFresh(best, Date.now(), staleMs) ? best : null;
+	if (best) return best;
 	// Every session row points at a stale/offline remote host (#421): a dead
 	// interactive session must not shadow a live workspace serving the thread.
 	return resolveWorkspaceSessionHost(db, threadId, localSiteId, staleMs);

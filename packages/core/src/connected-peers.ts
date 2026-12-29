@@ -142,3 +142,18 @@ export function isHostReachable(
 	if (!host) return false;
 	return isHostFresh(host, nowMs, staleMs) || listHubConnectedPeers(db, nowMs, staleMs).has(siteId);
 }
+
+/**
+ * A reachability predicate over host rows for one routing pass (#1045): a row
+ * counts when its heartbeat is within `staleMs` or the hub lists it. The hub's
+ * set is read once here, so callers filtering many candidate rows add one
+ * `cluster_config` read per pass, not one per row.
+ */
+export function hostReachability(
+	db: Database,
+	nowMs = Date.now(),
+	staleMs = PLATFORM_HOST_STALE_THRESHOLD_MS,
+): (row: { site_id: string; modified_at: string | null; online_at: string | null }) => boolean {
+	const listed = listHubConnectedPeers(db, nowMs, staleMs);
+	return (row) => isHostFresh(row, nowMs, staleMs) || listed.has(row.site_id);
+}

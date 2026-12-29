@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { insertRow, softDelete, updateRow } from "../change-log";
+import { listHubConnectedPeers } from "../connected-peers";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 import {
 	CLIENT_SESSION_HOST_STALE_MS,
@@ -414,11 +415,14 @@ function listAdvertisementsMatching(
 			.where("deleted", "=", 0),
 	);
 	const cutoff = now - staleMs;
+	const listed = listHubConnectedPeers(db, now, staleMs);
 	const freshness = new Map<string, number>();
 	for (const host of hosts) {
 		const tsRaw = host.modified_at ?? host.online_at;
 		const ts = tsRaw ? new Date(tsRaw).getTime() : Number.NaN;
+		// A hub-listed host with a late heartbeat ranks after every fresh one (#1045).
 		if (ts >= cutoff) freshness.set(host.site_id, ts);
+		else if (listed.has(host.site_id)) freshness.set(host.site_id, Number.MIN_SAFE_INTEGER);
 	}
 	const remote = candidates
 		.filter((c) => freshness.has(c.siteId))

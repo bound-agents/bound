@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import {
 	findHostWorkSpoolCapabilityById,
+	hostReachability,
 	insertDurableWork,
-	isHostFresh,
 	LOCAL_WORK_TARGET,
 } from "@bound/core";
 import type { CapabilityRequirements } from "@bound/llm";
@@ -200,9 +200,10 @@ export function findEligibleHostsByModel(
 	const matchesLogical = (candidate: string): boolean =>
 		!!normalizeKey && hintMatchesLogicalModel(modelId, candidate, normalizeKey);
 
+	const reachable = hostReachability(db);
 	for (const row of rows) {
 		if (!row.models) continue;
-		if (!isHostFresh(row)) continue;
+		if (!reachable(row)) continue;
 
 		let rawModels: unknown;
 		try {
@@ -374,9 +375,10 @@ export function findAnyRemoteModel(
 
 	const candidates: Array<EligibleHost & { modelId: string }> = [];
 
+	const reachable = hostReachability(db);
 	for (const row of rows) {
 		if (!row.models) continue;
-		if (!isHostFresh(row)) continue;
+		if (!reachable(row)) continue;
 
 		let rawModels: unknown;
 		try {

@@ -40,6 +40,7 @@ export {
 } from "./config-loader";
 export {
 	CONNECTED_PEERS_KEY,
+	hostReachability,
 	isHostReachable,
 	listHubConnectedPeers,
 	publishConnectedPeers,

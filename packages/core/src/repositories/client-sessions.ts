@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { normalizeShellKind } from "@bound/shared";
 import type { NotNull } from "kysely";
+import { listHubConnectedPeers } from "../connected-peers";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 export function listClientSessionSiteIdsByThreadId(
@@ -75,8 +76,9 @@ export const CLIENT_SESSION_HOST_STALE_MS = 5 * 60 * 1000;
 
 /**
  * Serialized client tool definitions from live client sessions held by OTHER
- * hosts on any of `threadIds`, restricted to hosts whose heartbeat is fresh by
- * the same rule `resolveClientSessionHost` uses. Rows without tools are omitted.
+ * hosts on any of `threadIds`, restricted to hosts that are reachable (fresh
+ * heartbeat or listed by the hub, #1045) by the same rule
+ * `resolveClientSessionHost` uses. Rows without tools are omitted.
  */
 export function listRemoteClientToolsForThreads(
 	db: Database,
@@ -95,6 +97,7 @@ export function listRemoteClientToolsForThreads(
 			)
 			.select([
 				"cs.client_tools as client_tools",
+				"cs.site_id as site_id",
 				"h.modified_at as modified_at",
 				"h.online_at as online_at",
 			])
@@ -106,12 +109,12 @@ export function listRemoteClientToolsForThreads(
 			.$narrowType<{ client_tools: NotNull }>(),
 	);
 	const cutoff = now - staleMs;
+	const listed = listHubConnectedPeers(db, now, staleMs);
 	const out: string[] = [];
 	for (const row of rows) {
 		const tsRaw = row.modified_at ?? row.online_at;
-		if (!tsRaw) continue;
-		const ts = new Date(tsRaw).getTime();
-		if (!(ts >= cutoff)) continue;
+		const ts = tsRaw ? new Date(tsRaw).getTime() : Number.NaN;
+		if (!(ts >= cutoff) && !listed.has(row.site_id)) continue;
 		out.push(row.client_tools);
 	}
 	return out;
@@ -144,6 +147,7 @@ export function listLiveSatelliteClientToolsForUser(
 			.select([
 				"cs.client_tools as client_tools",
 				"cs.site_id as site_id",
+				"h.host_name as host_name",
 				"h.modified_at as modified_at",
 				"h.online_at as online_at",
 			])
@@ -156,9 +160,12 @@ export function listLiveSatelliteClientToolsForUser(
 			.$narrowType<{ client_tools: NotNull }>(),
 	);
 	const cutoff = now - staleMs;
+	const listed = listHubConnectedPeers(db, now, staleMs);
 	const out: string[] = [];
 	for (const row of rows) {
-		if (row.site_id !== localSiteId) {
+		// A listed site needs a hosts row, as in querySatelliteSessions.
+		const isListed = row.host_name != null && listed.has(row.site_id);
+		if (row.site_id !== localSiteId && !isListed) {
 			const tsRaw = row.modified_at ?? row.online_at;
 			if (!tsRaw || !(new Date(tsRaw).getTime() >= cutoff)) continue;
 		}
@@ -206,7 +213,7 @@ export interface ThreadSatelliteSession {
 	connectionId: string;
 	hostName: string;
 	meta: SatelliteMeta;
-	/** Holding host's heartbeat is within `staleMs`. */
+	/** Holding host's heartbeat is within `staleMs`, or the hub lists it (#1045). */
 	live: boolean;
 	/** Epoch ms of the holding host's heartbeat, NaN when unknown. */
 	heartbeatMs: number;
@@ -295,6 +302,7 @@ function querySatelliteSessions(
 		query.orderBy("cs.modified_at", "desc").$narrowType<{ satellite_ref: NotNull }>(),
 	);
 	const cutoff = now - staleMs;
+	const listed = listHubConnectedPeers(db, now, staleMs);
 	const seen = new Set<string>();
 	const out: ThreadSatelliteSession[] = [];
 	for (const row of rows) {
@@ -310,7 +318,7 @@ function querySatelliteSessions(
 			connectionId: row.connection_id,
 			hostName: row.host_name ?? row.site_id,
 			meta: parseSatelliteMeta(row.satellite_meta),
-			live: heartbeatMs >= cutoff,
+			live: heartbeatMs >= cutoff || (row.host_name != null && listed.has(row.site_id)),
 			heartbeatMs,
 		});
 	}

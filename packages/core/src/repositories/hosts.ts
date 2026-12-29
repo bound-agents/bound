@@ -111,6 +111,7 @@ export function listRemoteHostModelLiveness(
 	db: Database,
 	localSiteId: string,
 ): Array<{
+	site_id: string;
 	host_name: string;
 	models: string;
 	online_at: string | null;
@@ -120,7 +121,7 @@ export function listRemoteHostModelLiveness(
 		db,
 		queryBuilder
 			.selectFrom("hosts")
-			.select(["host_name", "models", "online_at", "modified_at"])
+			.select(["site_id", "host_name", "models", "online_at", "modified_at"])
 			.where("deleted", "=", 0)
 			.where("models", "is not", null)
 			.where("site_id", "!=", localSiteId)

@@ -3,7 +3,7 @@ import {
 	computeEffectiveCacheWindowMs,
 	findClusterConfigValueByKey,
 	findLatestOkTurnRouteByThread,
-	isHostFresh,
+	hostReachability,
 	listAllHostModels,
 	listRemoteHostModelLiveness,
 } from "@bound/core";
@@ -1126,6 +1126,7 @@ function describeUnavailableRemoteRoutes(
 	modality: CapabilityRequirements["modality"],
 ): IneligibleRoute[] {
 	const states: IneligibleRoute[] = [];
+	const reachable = hostReachability(db);
 	for (const row of listRemoteHostModelLiveness(db, localSiteId)) {
 		let rawModels: unknown;
 		try {
@@ -1134,7 +1135,7 @@ function describeUnavailableRemoteRoutes(
 			continue;
 		}
 		if (!Array.isArray(rawModels)) continue;
-		const fresh = isHostFresh(row);
+		const fresh = reachable(row);
 		for (const entry of rawModels) {
 			const hostEntry: HostModelEntry | null =
 				typeof entry === "string"
