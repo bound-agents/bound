@@ -174,7 +174,7 @@ A terminal flush also compares its last shared guest snapshot to the live worksp
 
 **Source:** `packages/sandbox/src/sandbox-factory.ts`, `memory-tracker.ts`
 
-`createSandbox(config: SandboxConfig)` wraps `config.clusterFs` with `MemoryTracker` (`memoryThresholdBytes`, default 500 MiB across tracked `writeFile`/`appendFile`/`rm` calls), and instantiates `UnkernelExecutor` with `clusterFs`, `commandDefinitions` + `commandContext`, and `config.unkernel`. It returns `{ executor, checkMemoryThreshold, memoryTracker, dispose }`.
+`createSandbox(config: SandboxConfig)` wraps `config.clusterFs` with `MemoryTracker` (`memoryThresholdBytes`, default 500 MiB of net bytes added through `writeFile`/`appendFile`/`rm` since startup; a pre-existing file's size is learned via `lstat` before its first tracked mutation, so overwriting or deleting a hydrated file adjusts the total by the real difference), and instantiates `UnkernelExecutor` with `clusterFs`, `commandDefinitions` + `commandContext`, and `config.unkernel`. It returns `{ executor, checkMemoryThreshold, memoryTracker, dispose }`.
 
 `initSandbox` (`packages/cli/src/commands/start/sandbox.ts`) wires `workspool`, `bms-mcp`, local MCP commands, and remote MCP proxies into `createSandbox` alongside `readOnlyMounts: { "/mcp": mcpResourceFs }` and the resolved network policy.
 

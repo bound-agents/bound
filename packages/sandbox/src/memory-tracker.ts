@@ -9,10 +9,13 @@ export interface MemoryThresholdResult {
 }
 
 /**
- * Tracks total memory usage across all files in a filesystem.
+ * Tracks the net bytes added to a filesystem since tracking began.
  *
- * Wraps an IFileSystem and intercepts writeFile/appendFile/rm to
- * maintain an accurate running total of content size in bytes.
+ * Wraps an IFileSystem and intercepts writeFile/appendFile/rm. Files that
+ * existed before tracking began (hydrated from the `files` table) are not
+ * counted, but their size is learned before their first tracked mutation, so
+ * overwriting or deleting one adjusts the total by the real difference: an
+ * agent freeing space by deleting older files sees the usage drop.
  */
 export class MemoryTracker {
 	private fileSizes = new Map<string, number>();
@@ -36,9 +39,18 @@ export class MemoryTracker {
 		this.fileSizes.delete(path);
 	}
 
-	/** Whether this file has an authoritative size from a tracked write or append. */
+	/** Whether this file has a known size from a tracked mutation or {@link trackExisting}. */
 	hasTrackedFile(path: string): boolean {
 		return this.fileSizes.has(path);
+	}
+
+	/**
+	 * Record the size of a file that existed before tracking began, without
+	 * counting it. Later writes and removals then adjust the total by the
+	 * difference from this size. No-op for a path whose size is already known.
+	 */
+	trackExisting(path: string, sizeBytes: number): void {
+		if (!this.fileSizes.has(path)) this.fileSizes.set(path, sizeBytes);
 	}
 
 	/** Track bytes appended to a file with a known prior size. */
@@ -68,11 +80,25 @@ export function wrapWithMemoryTracking(fs: IFileSystem, tracker: MemoryTracker):
 	const originalAppendFile = fs.appendFile.bind(fs);
 	const originalRm = fs.rm.bind(fs);
 
+	/** Learn the size of a file that predates tracking (0 for anything else). */
+	const learnExisting = async (path: string): Promise<void> => {
+		if (tracker.hasTrackedFile(path)) return;
+		let size = 0;
+		try {
+			const st = await fs.lstat(path);
+			if (st.isFile) size = st.size;
+		} catch {
+			// Missing path: nothing existed before, so the prior size is 0.
+		}
+		tracker.trackExisting(path, size);
+	};
+
 	fs.writeFile = async (
 		path: string,
 		content: string | Uint8Array,
 		options?: unknown,
 	): Promise<void> => {
+		await learnExisting(path);
 		await originalWriteFile(path, content, options as undefined);
 		tracker.trackWrite(path, content);
 	};
@@ -82,38 +108,32 @@ export function wrapWithMemoryTracking(fs: IFileSystem, tracker: MemoryTracker):
 		content: string | Uint8Array,
 		options?: unknown,
 	): Promise<void> => {
+		await learnExisting(path);
 		await originalAppendFile(path, content, options as undefined);
-		if (tracker.hasTrackedFile(path)) {
-			// A prior tracked write or append established the file size, so avoid
-			// rereading an ever-growing file after every append.
-			tracker.trackAppend(path, content);
-			return;
-		}
-
-		// This file existed before tracking began. Read once to establish its
-		// complete post-append size; treating it as empty would undercount it.
-		const fullContent = await fs.readFile(path);
-		tracker.trackWrite(path, fullContent);
+		tracker.trackAppend(path, content);
 	};
 
 	fs.rm = async (path: string, options?: unknown): Promise<void> => {
 		const rmOpts = options as { recursive?: boolean; force?: boolean } | undefined;
+		let removed = [path];
 		if (rmOpts?.recursive) {
+			let isDirectory = false;
 			try {
-				const allPaths = fs.getAllPaths();
-				for (const p of allPaths) {
-					if (p === path || p.startsWith(`${path}/`)) {
-						tracker.trackRemove(p);
-					}
-				}
+				isDirectory = (await fs.lstat(path)).isDirectory;
 			} catch {
-				// Undercounts freed bytes for a recursive delete, but never corrupts the total.
-				tracker.trackRemove(path);
+				// Missing path: rm itself reports (or, with force, ignores) it.
 			}
-		} else {
-			tracker.trackRemove(path);
+			if (isDirectory) {
+				try {
+					removed = fs.getAllPaths().filter((p) => p === path || p.startsWith(`${path}/`));
+				} catch {
+					// Undercounts freed bytes for a recursive delete, but never corrupts the total.
+				}
+			}
 		}
+		for (const p of removed) await learnExisting(p);
 		await originalRm(path, rmOpts);
+		for (const p of removed) tracker.trackRemove(p);
 	};
 
 	if (fs instanceof MountableFs) {

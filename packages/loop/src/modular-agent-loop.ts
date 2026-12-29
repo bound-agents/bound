@@ -122,7 +122,8 @@ export function recordLoopOperationalMetric(
 	else loopInFlight.add(value, attributes);
 }
 /** Reason codes for a tripped loop-guard, surfaced to onLoopGuardTripped. */
-export type LoopGuardReason = "truncated" | "duplicate" | "identical-error" | "routing-error";
+export type LoopGuardReason =
+	"truncated" | "duplicate" | "identical-error" | "routing-error" | "workspace-memory";
 
 /** Classification of a tool result for the error-chain circuit breakers. */
 export type ToolResultErrorKind = "routing" | "generic" | null;

@@ -503,11 +503,19 @@ const READ_ONLY_CLIENT_TOOLS: ReadonlySet<string> = new Set([
 	"boundless_ast_query",
 ]);
 
+function formatMiB(bytes: number): string {
+	return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
+
 export abstract class BoundAgentLoop extends ModularAgentLoop {
 	private filesChanged = 0;
 	private yielded = false;
 	/** The stored `tool_call` message of the current round; its results name it (#1016). */
 	protected toolCallMessageId: string | undefined;
+	/** Workspace memory usage when the current tool round began (R-W2). */
+	private workspaceUsageBeforeTools: number | null = null;
+	/** Whether this run already told the model the workspace is over its memory limit. */
+	private workspaceMemoryNoticeSent = false;
 	protected lastModelResolution: ModelResolution | null = null;
 	/**
 	 * The current model call's claim on route health (#1003). It holds the half-open
@@ -3391,6 +3399,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		_frame: BoundPreparedFrame,
 		_turn: number,
 	): LoopTurnDecision {
+		this.workspaceUsageBeforeTools = this.sandbox.checkMemoryThreshold?.().usageBytes ?? null;
 		// A normal queued message must not preempt a tool round after the model has
 		// requested it. Finish execution and persist every tool result first; then
 		// afterToolPersistence yields so the next dispatch rebuilds context with the
@@ -3873,17 +3882,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// in the base loop's runPostExecutionGuards after this hook. Bound routes
 		// their messages through emitDeveloperNotice via the overridden
 		// onLoopGuardTripped / emitLoopGuardNudge hooks.
-		if (this.sandbox.checkMemoryThreshold) {
-			const memCheck = this.sandbox.checkMemoryThreshold();
-			if (memCheck.overThreshold) {
-				this.ctx.logger.warn("Memory threshold exceeded, terminating loop", {
-					usage: memCheck.usageBytes,
-					threshold: memCheck.thresholdBytes,
-				});
-				return { action: "stop" };
-			}
-		}
-
 		if (batch.deferred.length > 0) {
 			const stillDeferred: LoopToolExecutionBatch["deferred"] = [];
 			// Results resolved below land after persistToolMessages ran; pair each
@@ -4054,6 +4052,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (stillDeferred.length > 0) return { action: "stop" };
 		}
 
+		// After deferred client calls resolve: a satellite copy into the VFS counts,
+		// and every tool_use in the round is paired before any notice lands.
+		const memoryDecision = await this.checkWorkspaceMemory(frame);
+		if (memoryDecision) return memoryDecision;
+
 		if (this.config.shouldYield?.()) {
 			this.yielded = true;
 			return { action: "yield" };
@@ -4132,6 +4135,51 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			exitCode: 1,
 			durationMs: 0,
 		};
+	}
+
+	/**
+	 * R-W2 workspace memory limit. The usage is host-wide and stays over the
+	 * limit until files are deleted, so stopping on the bare condition would end
+	 * every loop on the host after its first tool round. Instead the first round
+	 * over the limit tells the model (persisted and in the live frame) and
+	 * continues so it can free space; after that, only a round that grows the
+	 * workspace again stops the loop. Rounds that delete or only read continue.
+	 */
+	private async checkWorkspaceMemory(frame: BoundPreparedFrame): Promise<LoopTurnDecision | null> {
+		const memCheck = this.sandbox.checkMemoryThreshold?.();
+		if (!memCheck?.overThreshold) return null;
+		const usage = formatMiB(memCheck.usageBytes);
+		const limit = formatMiB(memCheck.thresholdBytes);
+		if (!this.workspaceMemoryNoticeSent) {
+			this.workspaceMemoryNoticeSent = true;
+			this.ctx.logger.warn("Workspace memory over threshold; notifying the model", {
+				threadId: this.config.threadId,
+				usage: memCheck.usageBytes,
+				threshold: memCheck.thresholdBytes,
+			});
+			const notice =
+				`[Workspace memory] Files added to the bms workspace since this host started total ${usage}, ` +
+				`over its ${limit} in-memory limit. Delete files you no longer need (for example ` +
+				"`rm -rf` on build trees under /tmp) before writing more: the next tool round that adds " +
+				"to the workspace will stop this turn.";
+			this.emitDeveloperNotice(notice);
+			frame.messages.push({ role: "developer", content: notice });
+			return null;
+		}
+		const before = this.workspaceUsageBeforeTools;
+		if (before !== null && memCheck.usageBytes <= before) return null;
+		this.ctx.logger.warn("Memory threshold exceeded, terminating loop", {
+			threadId: this.config.threadId,
+			usage: memCheck.usageBytes,
+			threshold: memCheck.thresholdBytes,
+		});
+		return this.tripGuard(
+			"workspace-memory",
+			`[Agent loop aborted] The bms workspace grew to ${usage} of files added since this host started, ` +
+				`over its ${limit} in-memory limit, after a warning. Delete files you no longer need before writing more.`,
+			`[Agent loop guard] workspace-memory — this turn was stopped because the bms workspace is over its ${limit} ` +
+				"in-memory limit and kept growing. Send a message to continue; the agent can free space by deleting files.",
+		);
 	}
 
 	/**
