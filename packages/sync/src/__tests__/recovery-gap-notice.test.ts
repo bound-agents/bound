@@ -7,6 +7,7 @@ import { getPeerCursor, updatePeerCursor } from "../peer-cursor.js";
 import { getRecoveryObligation } from "../recovery-obligation.js";
 import { readRecoveryTransferPage } from "../recovery-page.js";
 import { readRecoveryPageOffThread } from "../recovery-page-reader.js";
+import { RECOVERY_PAGE_DEADLINE_MS, RECOVERY_PAGE_PACE_MS } from "../recovery-page-wire.js";
 import { verifyRecoveryState } from "../recovery-verification.js";
 import { getCryptoSuite } from "../suites/index.js";
 import { WsSyncClient } from "../ws-client.js";
@@ -22,6 +23,14 @@ const validGap = { first_missed_hlc: checkpoint, pruned_through_hlc: checkpoint 
 const suite = getCryptoSuite("mlkem1024-mldsa87");
 const pageRequest = 0x53;
 const pageReply = 0x54;
+/**
+ * Each hub page read spawns a fresh worker process (`readRecoveryPageOffThread`),
+ * measured at about 350-400 ms to become ready on an idle machine and far more
+ * under load; the spoke then waits `RECOVERY_PAGE_PACE_MS` before the next
+ * request. A barrier on the n-th reply therefore allows n full page deadlines,
+ * the longest a read can take before the hub gives up on it (#1051).
+ */
+const pageReplyLimit = (n: number) => n * (RECOVERY_PAGE_DEADLINE_MS + RECOVERY_PAGE_PACE_MS);
 
 function write(db: Database, siteId: string, id: string) {
 	insertRow(
@@ -502,7 +511,7 @@ test("disconnect discards a partial pass and a reopened spoke starts from the be
 		write(db, "spoke", "spoke-offline");
 		await f.connect(db, gapNotice);
 		expect(
-			await waitForBarrier(intercepted.promise, () => "no partial pass").then(
+			await waitForBarrier(intercepted.promise, () => "no partial pass", pageReplyLimit(2)).then(
 				() => true,
 				() => false,
 			),
@@ -533,7 +542,7 @@ test("a widened gap discards the in-flight continuation and starts a fresh pass"
 	using db = f.openSpoke();
 	const c = await f.connect(db, gapNotice);
 	expect(
-		await waitForBarrier(intercepted.promise, () => "no in-flight reply").then(
+		await waitForBarrier(intercepted.promise, () => "no in-flight reply", pageReplyLimit(1)).then(
 			() => true,
 			() => false,
 		),
