@@ -29,6 +29,8 @@ Aux exclusions: `aux`, `task`, `cancel`, `notify`.
 
 Three task classes refuse `cancel` and are skipped by `payload_match` sweeps: `heartbeat` and `consolidation` (perpetual system tasks the scheduler re-arms), and event tasks backing a live `webhooks`, `checks`, or `connector_handles` row (retire the webhook or check, or `detach` the handle). Background `aux` runs have no `background_id`; MCP Tasks on upstream servers cancel through `<server> --task-cancel <id>` in `bms_bash` or `boundless_mcp_tasks`.
 
+Cancelling a `claimed` or `running` task (by id or `payload_match`) clears its claim and lease in the same write, so no later success, failure, retry or eviction can bring it back; a cancelled `cron` task does not re-arm. A run on the calling host is aborted at once and the reply says it was stopped. A run on another host keeps going until that host sees the cancel and stops it at its next heartbeat (about 30s after the cancel syncs); the reply says it is still finishing. A task cannot cancel itself from its own run; `payload_match` skips the calling task.
+
 ### `query`
 
 Runs on a read-only connection. It refuses `change_log`, `durable_work`, raw page virtual tables (`sqlite_dbpage`, `dbstat`), and secret columns (`credentials.ciphertext`, `credentials.nonce`, `webhooks.secret`), so name non-secret columns explicitly when inspecting `credentials` or `webhooks`. See `references/trace-queries.md` for join recipes.

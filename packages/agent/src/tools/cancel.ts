@@ -1,5 +1,7 @@
-import { findTaskInfraBinding, type TaskInfraBinding, updateRow } from "@bound/core";
+import { findTaskInfraBinding, type TaskInfraBinding } from "@bound/core";
+import { UNCANCELLABLE_TASK_TYPES } from "@bound/shared";
 import { z } from "zod";
+import { type CancelOutcome, cancelRefusal, cancelTask } from "../task-cancel";
 import { taskMutationAuthorizer } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
@@ -17,6 +19,16 @@ function bindingReleaseHint(binding: TaskInfraBinding): string {
 }
 
 const SKIPPED_REASON = "bound to a live webhook, pre-check, or connector handle";
+const SELF_CANCEL =
+	"a task cannot cancel itself from its own run (cancelling would abort this reply); let the run finish, or cancel it from another thread";
+
+/** What happened to a run the cancel interrupted (#1032). */
+function runNote(outcome: CancelOutcome): string {
+	if (outcome.stopped) return " (its run on this host was stopped)";
+	if (outcome.wasRunning)
+		return " (its run is still finishing on another host and stops at that host's next heartbeat, within about a minute)";
+	return "";
+}
 
 const cancelSchema = z.object({
 	task_id: z.string().optional().describe("Task ID to cancel"),
@@ -61,19 +73,26 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				const taskId = input.task_id;
 
 				if (payloadMatch) {
-					// Find all pending/claimed tasks whose payload contains the match string.
+					// Find all pending, claimed or running tasks whose payload contains the match string.
 					// Heartbeat and consolidation tasks are excluded — they are uncancellable by design.
 					const mayChange = taskMutationAuthorizer(ctx);
-					const tasks = (
+					const excluded = UNCANCELLABLE_TASK_TYPES.map(() => "?").join(", ");
+					const matched = (
 						ctx.db
 							.prepare(
-								"SELECT id, owner_user_id FROM tasks WHERE payload LIKE ? AND type NOT IN ('heartbeat', 'consolidation') AND status IN ('pending', 'claimed') AND deleted = 0",
+								`SELECT id, owner_user_id FROM tasks WHERE payload LIKE ? AND type NOT IN (${excluded}) AND status IN ('pending', 'claimed', 'running') AND deleted = 0`,
 							)
-							.all(`%${payloadMatch}%`) as Array<{ id: string; owner_user_id: string | null }>
+							.all(`%${payloadMatch}%`, ...UNCANCELLABLE_TASK_TYPES) as Array<{
+							id: string;
+							owner_user_id: string | null;
+						}>
 					).filter(mayChange);
+					// The calling task's own run is never swept up (#1032).
+					const tasks = matched.filter((t) => t.id !== ctx.taskId);
+					const selfNote = tasks.length < matched.length ? ` (${SELF_CANCEL})` : "";
 
 					if (tasks.length === 0) {
-						return `No tasks found matching payload: ${payloadMatch}`;
+						return `No tasks found matching payload: ${payloadMatch}${selfNote}`;
 					}
 
 					// Skip tasks a live webhook / pre-check / connector binding still points at — same
@@ -86,12 +105,24 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 						return `No cancellable tasks matching payload: ${payloadMatch} (${skipped} skipped — ${SKIPPED_REASON})`;
 					}
 
+					let stopped = 0;
+					let finishing = 0;
 					for (const task of cancellable) {
-						updateRow(ctx.db, "tasks", task.id, { status: "cancelled" }, ctx.siteId);
+						const outcome = cancelTask(ctx.db, task.id, ctx.siteId);
+						if (outcome.stopped) stopped++;
+						else if (outcome.wasRunning) finishing++;
 					}
 
 					const suffix = skipped > 0 ? ` (${skipped} skipped — ${SKIPPED_REASON})` : "";
-					return `Cancelled ${cancellable.length} tasks matching payload: ${payloadMatch}${suffix}`;
+					const runs = [
+						stopped > 0 ? `${stopped} run(s) on this host stopped` : "",
+						finishing > 0
+							? `${finishing} run(s) still finishing on another host, stopping at its next heartbeat`
+							: "",
+					]
+						.filter(Boolean)
+						.join("; ");
+					return `Cancelled ${cancellable.length} tasks matching payload: ${payloadMatch}${suffix}${runs ? ` (${runs})` : ""}${selfNote}`;
 				}
 
 				if (!taskId) {
@@ -109,12 +140,12 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				}
 
 				// Heartbeat and consolidation tasks are perpetual system tasks,
-				// uncancellable by design — the scheduler healer re-arms them on every
-				// tick regardless of status. Allowing a cancel just leaves the task in a
-				// wedged state until the healer fires.
-				if (existing.type === "heartbeat" || existing.type === "consolidation") {
-					return `Error: Cannot cancel ${existing.type} tasks (uncancellable by design)`;
-				}
+				// uncancellable by design; the same refusal guards every cancel path.
+				const refusal = cancelRefusal(existing);
+				if (refusal) return `Error: ${refusal}`;
+
+				// Cancelling its own run would abort this tool call mid-flight and lose the reply.
+				if (ctx.taskId && existing.id === ctx.taskId) return `Error: ${SELF_CANCEL}`;
 
 				// Webhook handlers, scheduled pre-checks, and connector subscriptions
 				// own a backing event task (webhooks.task_id / checks.task_id /
@@ -132,18 +163,8 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 					return `Error: Cannot cancel task ${taskId}: it backs ${binding.kind} '${binding.label}' (${release}; uncancellable while the binding is live)`;
 				}
 
-				// Update task status to cancelled
-				updateRow(
-					ctx.db,
-					"tasks",
-					taskId,
-					{
-						status: "cancelled",
-					},
-					ctx.siteId,
-				);
-
-				return `Task cancelled: ${taskId}`;
+				const outcome = cancelTask(ctx.db, taskId, ctx.siteId);
+				return `Task cancelled: ${taskId}${runNote(outcome)}`;
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				return `Error: ${message}`;

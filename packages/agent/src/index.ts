@@ -179,6 +179,7 @@ export { getRelayAttemptInfo, type RelayMetadataRef, relayHostRouteKey } from ".
 export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
+export { type CancelOutcome, cancelRefusal, cancelTask } from "./task-cancel";
 export { callerActingIdentities, hostOperatorUserId } from "./task-ownership";
 export { recoverInterruptedTasks } from "./task-recovery";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";

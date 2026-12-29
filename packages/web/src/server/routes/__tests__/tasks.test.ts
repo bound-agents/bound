@@ -443,6 +443,47 @@ describe("tasks routes — GET / list, GET /:id, cancel", () => {
 			expect((await res.json()).error).toContain("Cannot cancel task in 'completed' status");
 		});
 
+		it("refuses heartbeat and consolidation tasks the way the cancel tool does", async () => {
+			for (const type of ["heartbeat", "consolidation"] as const) {
+				seedTask({
+					id: type,
+					type,
+					status: "running",
+					trigger_spec: JSON.stringify({ type, interval_ms: 1_800_000 }),
+					claimed_by: "peer",
+					claimed_at: new Date().toISOString(),
+					lease_id: "lease-1",
+				});
+				const res = await app.request(`/${type}/cancel`, { method: "POST" });
+				expect(res.status).toBe(400);
+				expect((await res.json()).error).toBe(
+					`Cannot cancel ${type} tasks (uncancellable by design)`,
+				);
+				const row = db.query("SELECT status, lease_id FROM tasks WHERE id = ?").get(type) as {
+					status: string;
+					lease_id: string | null;
+				};
+				expect(row).toEqual({ status: "running", lease_id: "lease-1" });
+			}
+		});
+
+		it("says run: none for a pending task and finishing for a run on another host", async () => {
+			seedTask({ id: "idle" });
+			seedTask({
+				id: "busy",
+				status: "running",
+				claimed_by: "peer",
+				claimed_at: new Date().toISOString(),
+				lease_id: "lease-2",
+			});
+			const idle = await (await app.request("/idle/cancel", { method: "POST" })).json();
+			expect(idle.run).toBe("none");
+			const busy = await (await app.request("/busy/cancel", { method: "POST" })).json();
+			expect(busy.run).toBe("finishing");
+			expect(busy.status).toBe("cancelled");
+			expect(busy.lease_id).toBeNull();
+		});
+
 		it("returns 500 when the lookup throws", async () => {
 			db.close();
 			const res = await app.request("/any/cancel", { method: "POST" });

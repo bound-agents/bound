@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { TaskListEntry } from "@bound/client";
+	import { isUncancellableTaskType } from "@bound/shared";
 	import { onDestroy, onMount } from "svelte";
 	import DepartureBoard from "../components/DepartureBoard.svelte";
 	import LineBadge from "../components/LineBadge.svelte";
@@ -151,8 +152,10 @@
 		}
 	}
 
-	function canCancel(status: string): boolean {
-		return status === "pending" || status === "running" || status === "claimed";
+	// Heartbeat and consolidation tasks are perpetual; the server refuses to cancel them.
+	function canCancel(task: TaskListEntry): boolean {
+		if (isUncancellableTaskType(task.type)) return false;
+		return task.status === "pending" || task.status === "running" || task.status === "claimed";
 	}
 
 	const statusCounts = $derived.by(() => {
@@ -283,7 +286,7 @@
 						<span class="tnum dim-value right">{formatDuration(task.lastDurationMs)}</span>
 						<span class="dim-value">{task.hostName ?? "—"}</span>
 						<span class="right">
-							{#if canCancel(task.status)}
+							{#if canCancel(task)}
 								{#if confirmCancelId === task.id}
 									<button
 										class="action-btn cancel confirm"

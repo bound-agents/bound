@@ -64,6 +64,11 @@ import {
 import { findResumeEnding, parseRateLimitParkSpec } from "./rate-limit-park";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import { logSlowStep } from "./slow-step";
+import {
+	HEARTBEAT_REFRESH_MAX_LAG_MS,
+	reassertCancels,
+	registerTaskRunAborter,
+} from "./task-cancel";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
 	computeFiringKey,
@@ -605,10 +610,12 @@ function retryDeferredTask(
 		const retry = getDeferredRetry(task, consecutiveFailures, retryBackoffMs);
 		if (!retry) return false;
 		const { nextRunAt, backoffMs } = retry;
-		updateRow(
+		// A cancel or a peer's newer outcome may have landed since the row was read (#1032).
+		const wrote = updateRowIf(
 			db,
 			"tasks",
 			task.id,
+			{ status: "failed", deleted: 0 },
 			{
 				status: "pending",
 				next_run_at: nextRunAt,
@@ -619,6 +626,7 @@ function retryDeferredTask(
 			},
 			siteId,
 		);
+		if (!wrote) return false;
 		logDeferredRetry(logger, task.id, consecutiveFailures, backoffMs);
 		return true;
 	} catch (retryError) {
@@ -1031,7 +1039,11 @@ export class Scheduler {
 	private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 	private lastUserInteractionAt = new Date();
 	private eventDepth = 0;
-	private runningTasks = new Map<string, { leaseId: string; startedAt: Date }>();
+	private runningTasks = new Map<
+		string,
+		{ leaseId: string; startedAt: Date; abort: AbortController }
+	>();
+	private unregisterAborter: (() => void) | null = null;
 	private intakePaused = false;
 	private heartbeatValidationActive = false;
 	private readonly startupWaitStartedAt: number;
@@ -1088,6 +1100,10 @@ export class Scheduler {
 
 		this.running = true;
 		this.lastUserInteractionAt = new Date();
+		// #1032: a cancel made on this host stops a run here at once.
+		this.unregisterAborter = registerTaskRunAborter(this.ctx.siteId, (taskId, reason) =>
+			this.abortRun(taskId, reason),
+		);
 
 		// Start heartbeat updates for running tasks
 		this.heartbeatInterval = setInterval(() => {
@@ -1176,6 +1192,8 @@ export class Scheduler {
 		}
 
 		this.running = false;
+		this.unregisterAborter?.();
+		this.unregisterAborter = null;
 
 		if (this.intervalId) {
 			clearTimeout(this.intervalId);
@@ -1195,25 +1213,52 @@ export class Scheduler {
 		this.eventDepth = 0;
 	}
 
+	/** Stop a run of `taskId` on this host. Returns false when none is running here. */
+	private abortRun(taskId: string, reason: string): boolean {
+		const info = this.runningTasks.get(taskId);
+		if (!info) return false;
+		if (!info.abort.signal.aborted) {
+			this.ctx.logger.info("[scheduler] Stopping a cancelled run", { taskId, reason });
+			info.abort.abort(new Error(reason));
+		}
+		return true;
+	}
+
+	/**
+	 * Refresh this run's heartbeat while it still owns the row, or stop it.
+	 *
+	 * The refresh is stamped just past the stored version, never at the wall
+	 * clock, so a cancel a peer wrote before this host has seen it stays newer
+	 * and wins on every host (#1032). A row that is no longer this run's (cancelled,
+	 * deleted, evicted or re-leased) stops the run.
+	 */
+	private refreshRun(taskId: string, leaseId: string, heartbeatAt: string): boolean {
+		const updated = updateRowIf(
+			this.ctx.db,
+			"tasks",
+			taskId,
+			{ lease_id: leaseId, status: "running", deleted: 0 },
+			{ heartbeat_at: heartbeatAt },
+			this.ctx.siteId,
+			{ advanceStoredVersion: true, maxLagMs: HEARTBEAT_REFRESH_MAX_LAG_MS },
+		);
+		if (!updated) this.abortRun(taskId, `Task ${taskId} no longer runs under this lease`);
+		return updated;
+	}
+
 	private updateHeartbeats(): void {
 		if (!this.running) return;
 
 		const now = new Date().toISOString();
 		for (const [taskId, info] of this.runningTasks.entries()) {
-			const updated = updateRowIf(
-				this.ctx.db,
-				"tasks",
-				taskId,
-				{ lease_id: info.leaseId },
-				{ heartbeat_at: now },
-				this.ctx.siteId,
-			);
-			if (!updated) {
+			if (info.abort.signal.aborted) continue;
+			if (!this.refreshRun(taskId, info.leaseId, now)) {
 				this.ctx.logger.debug(
 					`[@bound/agent/scheduler] Heartbeat refresh failed: lease lost for task ${taskId}`,
 				);
 			}
 		}
+		reassertCancels(this.ctx.db, this.ctx.siteId);
 	}
 
 	private tick(): void {
@@ -2127,9 +2172,11 @@ export class Scheduler {
 			return;
 		}
 
+		const abort = new AbortController();
 		this.runningTasks.set(task.id, {
 			leaseId,
 			startedAt: new Date(),
+			abort,
 		});
 
 		this.ctx.logger.info("[scheduler] Task starting", {
@@ -2719,15 +2766,11 @@ export class Scheduler {
 					// as work is happening, heartbeat refreshes regardless of the
 					// timer's health.
 					onActivity: () => {
-						updateRowIf(
-							this.ctx.db,
-							"tasks",
-							task.id,
-							{ lease_id: leaseId },
-							{ heartbeat_at: new Date().toISOString() },
-							this.ctx.siteId,
-						);
+						if (abort.signal.aborted) return;
+						this.refreshRun(task.id, leaseId, new Date().toISOString());
 					},
+					// #1032: a cancel, here or synced from a peer, stops the run.
+					abortSignal: abort.signal,
 				};
 
 				// Inject platform tools if resolver is available

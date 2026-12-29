@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { cancelRefusal, cancelTask } from "@bound/agent";
 import {
 	findActiveTaskById,
 	findMaxTurnCreatedAtByThreadAndTask,
@@ -104,6 +105,10 @@ export function createTasksRoutes(db: Database) {
 					return c.json({ error: "Task not found" }, 404);
 				}
 
+				// Same refusal as the cancel tool: a cancelled heartbeat would never re-arm (#1032).
+				const refusal = cancelRefusal(task);
+				if (refusal) return c.json({ error: refusal }, 400);
+
 				if (task.status !== "pending" && task.status !== "running" && task.status !== "claimed") {
 					return c.json(
 						{
@@ -115,10 +120,14 @@ export function createTasksRoutes(db: Database) {
 
 				const siteId = getSiteId(db);
 
-				updateRow(db, "tasks", id, { status: "cancelled" }, siteId);
+				const outcome = cancelTask(db, id, siteId);
 
 				const updated = findTaskById(db, id) as Task;
-				return c.json(updated);
+				// #1032: say whether the interrupted run stopped or is still finishing elsewhere.
+				return c.json({
+					...updated,
+					run: outcome.stopped ? "stopped" : outcome.wasRunning ? "finishing" : "none",
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Unknown error";
 				return c.json(

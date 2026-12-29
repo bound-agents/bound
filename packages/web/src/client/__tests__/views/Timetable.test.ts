@@ -162,6 +162,14 @@ describe("Timetable", () => {
 		expect(dom.requests.some((r) => r.method === "POST" && r.path.includes("/cancel"))).toBe(true);
 	});
 
+	it("offers no cancel button for heartbeat or consolidation tasks", async () => {
+		const { target } = await mount([
+			task({ id: "task-hb000001", type: "heartbeat", status: "pending" }),
+			task({ id: "task-co000001", type: "consolidation", status: "running" }),
+		]);
+		expect(target.querySelector("button.action-btn.cancel")).toBeNull();
+	});
+
 	it("renders an error badge for a failed task instead of a cancel button", async () => {
 		const { target } = await mount([
 			task({

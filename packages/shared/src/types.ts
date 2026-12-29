@@ -5,6 +5,13 @@ export type MessageRole =
 
 export type TaskType = "cron" | "deferred" | "event" | "heartbeat" | "consolidation";
 
+/** Perpetual system task types the scheduler re-arms; no cancel path accepts them (#1032). */
+export const UNCANCELLABLE_TASK_TYPES = ["heartbeat", "consolidation"] as const;
+
+export function isUncancellableTaskType(type: string): boolean {
+	return (UNCANCELLABLE_TASK_TYPES as readonly string[]).includes(type);
+}
+
 export type TaskStatus = "pending" | "claimed" | "running" | "completed" | "failed" | "cancelled";
 
 export type InjectMode = "results" | "status" | "file";

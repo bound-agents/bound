@@ -376,6 +376,13 @@ export function updateRow<T extends SyncedTableName>(
  * Use this when a state transition must be sticky against a concurrent writer
  * (e.g. agent-loop completion racing scheduler heartbeat eviction): pin the
  * expected pre-state in `where`, and the loser of the race no-ops cleanly.
+ *
+ * `advanceStoredVersion` stamps the write one millisecond past the stored
+ * `modified_at` instead of now. Peers then keep any write this host has not
+ * seen yet, since that write is newer than every version stored here. Use it
+ * for a refresh that must not overturn another host's decision (#1032).
+ * `maxLagMs` bounds how far that stamp may trail the wall clock, so the
+ * refresh still overtakes a write older than that.
  */
 export function updateRowIf<T extends SyncedTableName>(
 	db: Database,
@@ -384,9 +391,20 @@ export function updateRowIf<T extends SyncedTableName>(
 	where: Partial<SyncedTableRowMap[T]>,
 	updates: Partial<SyncedTableRowMap[T]>,
 	siteId: string,
+	options?: { advanceStoredVersion?: boolean; maxLagMs?: number },
 ): boolean {
 	const txFn = db.transaction(() => {
-		const now = new Date().toISOString();
+		let now = new Date().toISOString();
+		if (options?.advanceStoredVersion) {
+			const stored = db
+				.query(`SELECT modified_at FROM ${table} WHERE ${getPkColumn(table)} = ?`)
+				.get(id) as { modified_at: string | null } | null;
+			const previous = stored?.modified_at ? Date.parse(stored.modified_at) : Number.NaN;
+			if (Number.isFinite(previous)) {
+				const floor = Date.now() - (options.maxLagMs ?? Number.POSITIVE_INFINITY);
+				now = new Date(Math.max(previous + 1, floor)).toISOString();
+			}
+		}
 		const updatesWithModified = {
 			...keepStoredRedaction(db, table, id, updates),
 			modified_at: now,
