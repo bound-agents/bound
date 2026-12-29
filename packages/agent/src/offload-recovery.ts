@@ -40,7 +40,7 @@ type OffloadStatus = "available" | "deleted" | "missing" | "host";
 const HOST_OFFLOAD_RE = /[\\/]bound-tool-results[\\/][^\\/]+$/;
 
 /** True for an offload a host shell tool saved outside the synced file store. */
-export function isHostOffloadPath(filePath: string): boolean {
+function isHostOffloadPath(filePath: string): boolean {
 	return !filePath.startsWith("/home/user/") && HOST_OFFLOAD_RE.test(filePath);
 }
 
