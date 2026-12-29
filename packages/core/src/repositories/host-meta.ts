@@ -71,10 +71,14 @@ export function setSyncCryptoStatus(db: Database, status: SyncCryptoStatus | nul
 	]);
 }
 
-/** A cancel this host keeps restoring until `until` (epoch ms); `deleted` keeps the task deleted too. */
+/**
+ * A cancel this host keeps restoring until `until` (epoch ms); `deleted` keeps the task deleted too.
+ * `afterRun` defers the cancel until the task's run on this host has ended (#1053).
+ */
 export interface KeptCancel {
 	until: number;
 	deleted: boolean;
+	afterRun?: boolean;
 }
 
 const keptCancelPrefix = (siteId: string) => `kept_cancel:${siteId}:`;
@@ -98,11 +102,16 @@ export function getKeptCancels(db: Database, siteId: string): Map<string, KeptCa
 	const kept = new Map<string, KeptCancel>();
 	for (const row of rows) {
 		try {
-			const entry = JSON.parse(row.value) as { until?: unknown; deleted?: unknown } | null;
+			const entry = JSON.parse(row.value) as {
+				until?: unknown;
+				deleted?: unknown;
+				afterRun?: unknown;
+			} | null;
 			if (typeof entry?.until === "number") {
 				kept.set(row.key.slice(prefix.length), {
 					until: entry.until,
 					deleted: entry.deleted === true,
+					...(entry.afterRun === true ? { afterRun: true } : {}),
 				});
 			}
 		} catch {

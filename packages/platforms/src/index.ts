@@ -15,7 +15,11 @@ export {
 	updateConnectorHandleCursor,
 } from "./connector-handle.js";
 export { connectorHandleId } from "./connector-handle-id.js";
-export type { ConnectorToolContext, ConnectorToolDef } from "./connector-tool.js";
+export type {
+	ConnectorTaskCancel,
+	ConnectorToolContext,
+	ConnectorToolDef,
+} from "./connector-tool.js";
 export { createConnectorTool } from "./connector-tool.js";
 export type { DiscordMcpServer, LiveConnectorSettings } from "./connectors/discord-server.js";
 export { createDiscordServer } from "./connectors/discord-server.js";

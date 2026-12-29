@@ -127,6 +127,7 @@ import type { AgentLoopFactory } from "./agent-factory.js";
 import { McpEventServerSync } from "./mcp-events.js";
 import {
 	type ConnectorToolSource,
+	connectorTaskCancel,
 	createThreadConnectorTools,
 	resolvePlatformToolsForThread,
 } from "./platform-tools.js";
@@ -2053,6 +2054,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			siteId: appContext.siteId,
 			remotePlatformRequest: createRemotePlatformRequest(appContext),
 			logger: appContext.logger,
+			cancelTask: connectorTaskCancel(appContext.db, appContext.siteId),
 		};
 		// Each loop's connector tool acts as its thread's owner, so a
 		// non-operator can never attach a system-owned subscription.

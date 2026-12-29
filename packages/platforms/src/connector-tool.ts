@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { findTaskById, insertRow, listFreshRemoteMcpEventServers, softDelete } from "@bound/core";
+import {
+	findTaskById,
+	insertRow,
+	listFreshRemoteMcpEventServers,
+	softDelete,
+	withTx,
+} from "@bound/core";
 import type { ToolDefinition } from "@bound/llm";
 import { type Logger, SYSTEM_TASK_OWNER } from "@bound/shared";
 import { z } from "zod";
@@ -53,7 +59,21 @@ interface ConnectorActing {
 /** Resolves the calling thread's acting identity; null when it cannot be established. */
 export interface ConnectorCaller {
 	resolveActing(): ConnectorActing | null;
+	/** The calling thread, so a task detaching its own handle can finish its turn (#1053). */
+	threadId?: string;
 }
+
+/**
+ * Cancels a handle's task through the agent's `cancelTask` (#1053), which
+ * `@bound/platforms` cannot import. `along` holds the handle delete and must
+ * commit with the cancel or not at all; `ownRun` says the caller is the task's
+ * own run, which must finish its turn before the cancel lands. Throws when the
+ * task may not be cancelled.
+ */
+export type ConnectorTaskCancel = (
+	taskId: string,
+	options: { along: () => void; ownRun: boolean },
+) => void;
 
 export interface ConnectorToolContext {
 	registry: PlatformMcpRegistry;
@@ -68,6 +88,11 @@ export interface ConnectorToolContext {
 	 * registrations always bind one (see `bindConnectorCaller`).
 	 */
 	caller?: ConnectorCaller;
+	/**
+	 * Cancels a detached handle's task. Without it (trusted in-process callers
+	 * and tests), detach soft-deletes the handle and task in one transaction.
+	 */
+	cancelTask?: ConnectorTaskCancel;
 }
 
 const SYSTEM_ACTING: ConnectorActing = {
@@ -484,19 +509,34 @@ async function handleDetach(
 		return `Error: handle '${handleId}' not found`;
 	}
 
-	// 1. Soft-delete the connector handle
-	softDelete(ctx.db, "connector_handles", handleId, ctx.siteId);
-
-	// 2. Soft-delete the associated event task (if any)
-	if (handle.task_id) {
-		softDelete(ctx.db, "tasks", handle.task_id, ctx.siteId);
+	// 1. Delete the handle and cancel its task in one commit. The cancel stops a
+	// run on this host at once, a run elsewhere at its next heartbeat, and is
+	// restored, still deleted, if the running host overturns it (#1053). A task
+	// detaching its own handle finishes its turn first.
+	const detach = () => softDelete(ctx.db, "connector_handles", handleId, ctx.siteId);
+	const taskId = handle.task_id;
+	try {
+		if (taskId && ctx.cancelTask) {
+			const ownRun =
+				ctx.caller?.threadId !== undefined &&
+				findTaskById(ctx.db, taskId)?.thread_id === ctx.caller.threadId;
+			ctx.cancelTask(taskId, { along: detach, ownRun });
+		} else {
+			withTx(ctx.db, () => {
+				detach();
+				if (taskId) softDelete(ctx.db, "tasks", taskId, ctx.siteId);
+			});
+		}
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : String(err);
+		return `Error: detach of handle '${handleId}' failed, nothing changed: ${reason}`;
 	}
 
-	// 3. Stop the local subscription if this host runs it. Other hosts stop
+	// 2. Stop the local subscription if this host runs it. Other hosts stop
 	// theirs when the tombstoned handle syncs (or on their next reconnect).
 	ctx.registry.stopSubscription(handleId);
 
-	return `Detached: handle ${handleId} (${handle.server_name}:${handle.event_name}) and task ${handle.task_id ?? "none"} soft-deleted`;
+	return `Detached: handle ${handleId} (${handle.server_name}:${handle.event_name}) soft-deleted and task ${taskId ?? "none"} cancelled`;
 }
 
 /**
@@ -509,7 +549,7 @@ async function handleDetach(
  *   of bound handles per event (handle id, event_args, delivery_mode,
  *   task_id, created_at)
  * - attach: Create connector handle, event task, and thread; activate subscription
- * - detach: Soft-delete handle and associated task
+ * - detach: Delete the handle and cancel its task
  */
 export function createConnectorTool(ctx: ConnectorToolContext): ConnectorToolDef {
 	const { $schema: _, ...parameters } = z.toJSONSchema(connectorSchema) as Record<string, unknown>;

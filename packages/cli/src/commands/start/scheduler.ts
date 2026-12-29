@@ -21,6 +21,7 @@ import { BOUND_NAMESPACE, deterministicUUID, formatError } from "@bound/shared";
 import type { AgentLoopFactory } from "./agent-factory.js";
 import {
 	type ConnectorToolSource,
+	connectorTaskCancel,
 	createPlatformConnectorTool,
 	createThreadConnectorTools,
 	resolvePlatformToolsForThread,
@@ -120,6 +121,7 @@ export function initScheduler(
 				siteId: appContext.siteId,
 				remotePlatformRequest: createRemotePlatformRequest(appContext),
 				logger: appContext.logger,
+				cancelTask: connectorTaskCancel(appContext.db, appContext.siteId),
 			};
 			// Trusted in-process handle (tests, diagnostics); agent loops get a
 			// per-thread tool that acts as the thread's owner.

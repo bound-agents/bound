@@ -1,6 +1,7 @@
-import { callerActingIdentities } from "@bound/agent";
+import { callerActingIdentities, cancelTask } from "@bound/agent";
 import { findLiveThreadById } from "@bound/core";
 import {
+	type ConnectorTaskCancel,
 	type ConnectorToolContext,
 	createConnectorTool,
 	type PlatformMcpRegistry,
@@ -25,6 +26,7 @@ export function createThreadConnectorTools(
 		createPlatformConnectorTool({
 			...ctx,
 			caller: {
+				threadId,
 				resolveActing: () => {
 					const thread = findLiveThreadById(ctx.db, threadId);
 					if (!thread?.user_id) return null;
@@ -38,6 +40,20 @@ export function createThreadConnectorTools(
 				},
 			},
 		});
+}
+
+/**
+ * The agent's cancel for a detached handle's task (#1053): the handle delete
+ * commits with the cancel, the task stays deleted when the cancel is restored,
+ * and a task detaching its own handle finishes its turn first.
+ */
+export function connectorTaskCancel(
+	db: ConnectorToolContext["db"],
+	siteId: string,
+): ConnectorTaskCancel {
+	return (taskId, { along, ownRun }) => {
+		cancelTask(db, taskId, siteId, { deleteTask: true, along, afterRunHere: ownRun });
+	};
 }
 
 /** Build the unified connector tool as a `kind: "platform"` registry entry. */

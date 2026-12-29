@@ -98,6 +98,17 @@ export interface CancelOptions {
 	deleteTask?: boolean;
 	/** Writes that commit with the cancel or not at all, such as deleting the binding (#1049). */
 	along?: () => void;
+	/**
+	 * The caller is the task's own run on this host (a task detaching its own
+	 * connector handle, #1053). If the task is still running here, the cancel is
+	 * kept but not written, so the run finishes its turn; the next restore after
+	 * the run ends applies it.
+	 */
+	afterRunHere?: boolean;
+}
+
+function runsHere(task: { status: string; claimed_by: string | null }, siteId: string): boolean {
+	return (task.status === "running" || task.status === "claimed") && task.claimed_by === siteId;
 }
 
 /**
@@ -117,6 +128,17 @@ export function cancelTask(
 	if (refusal) throw new Error(refusal);
 	const wasRunning = before?.status === "running" || before?.status === "claimed";
 	const deleteTask = options.deleteTask === true;
+	if (options.afterRunHere && before && runsHere(before, siteId)) {
+		withTx(db, () => {
+			options.along?.();
+			keepCancel(db, siteId, taskId, {
+				until: Date.now() + CANCEL_REASSERT_WINDOW_MS,
+				deleted: deleteTask,
+				afterRun: true,
+			});
+		});
+		return { wasRunning, stopped: false };
+	}
 	withTx(db, () => {
 		options.along?.();
 		writeCancel(db, taskId, siteId, deleteTask);
@@ -138,6 +160,20 @@ export function reassertCancels(db: Database, siteId: string): number {
 	const now = Date.now();
 	for (const [taskId, kept] of getKeptCancels(db, siteId)) {
 		const task = findTaskById(db, taskId);
+		if (kept.afterRun && task && !task.deleted) {
+			// A deferred cancel waits, however long, for its run here to end, then
+			// starts its restore window when it is first written.
+			if (runsHere(task, siteId)) continue;
+			withTx(db, () => {
+				writeCancel(db, taskId, siteId, kept.deleted);
+				keepCancel(db, siteId, taskId, {
+					until: now + CANCEL_REASSERT_WINDOW_MS,
+					deleted: kept.deleted,
+				});
+			});
+			restored++;
+			continue;
+		}
 		if (now > kept.until || !task || (task.deleted && !kept.deleted)) {
 			forgetKeptCancel(db, siteId, taskId);
 			continue;
