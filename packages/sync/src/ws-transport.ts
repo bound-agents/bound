@@ -815,6 +815,9 @@ export class WsTransport {
 	private static readonly SPOOL_BACKOFF_INITIAL_MS = 200;
 	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
 	private static readonly SPOOL_REFUSAL_SUMMARY_MS = 30_000;
+	private static readonly CHANGELOG_REFUSAL_WARN_INTERVAL_MS = 60_000;
+	/** Per peer, when a changelog refusal last warned and how many were folded since. */
+	private changelogRefusalWarnings = new Map<string, { lastWarnMs: number; suppressed: number }>();
 	private static readonly CHANGELOG_DRAIN_SLICE_BYTES = 1_048_576;
 	private static readonly CHANGELOG_RETRY_MIN_MS = 5 * 60_000;
 	private static readonly CHANGELOG_RETRY_MAX_MS = 60 * 60_000;
@@ -1276,6 +1279,7 @@ export class WsTransport {
 		this.snapshotRowsRejected = false;
 		this.clearSyncStreamCancelRetries(peerSiteId);
 		this.spoolRefusals.delete(peerSiteId);
+		this.changelogRefusalWarnings.delete(peerSiteId);
 		this.frameStats.delete(peerSiteId);
 
 		this.dropSyncStreams(peerSiteId);
@@ -1777,8 +1781,7 @@ export class WsTransport {
 			let lastSentHlc: string | null = null;
 			for (const { frame, lastHlc } of frames) {
 				if (!this.sendTracked(peer, frame, "changelog")) {
-					this.config.logger?.warn("WsTransport changelog_push backpressured", {
-						peerSiteId,
+					this.noteChangelogRefusal(peerSiteId, "WsTransport changelog_push backpressured", {
 						entryCount: entriesToSend.length,
 					});
 					this.changelogResendNeeded.add(peerSiteId);
@@ -2086,6 +2089,31 @@ export class WsTransport {
 		this.resumeChangelogDrain(peerSiteId);
 	}
 
+	/**
+	 * Rate-limited changelog refusal warning (#596, #1031). A backlog drain that
+	 * resumes as soon as the buffer empties is refused once per buffer's worth,
+	 * so warn at most once per interval per peer and count the rest.
+	 */
+	private noteChangelogRefusal(
+		peerSiteId: string,
+		message: string,
+		meta: Record<string, unknown>,
+	): void {
+		const now = Date.now();
+		const state = this.changelogRefusalWarnings.get(peerSiteId);
+		if (state && now - state.lastWarnMs < WsTransport.CHANGELOG_REFUSAL_WARN_INTERVAL_MS) {
+			state.suppressed++;
+			this.config.logger?.debug(message, { peerSiteId, ...meta });
+			return;
+		}
+		this.config.logger?.warn(message, {
+			peerSiteId,
+			...meta,
+			suppressedSinceLastWarning: state?.suppressed ?? 0,
+		});
+		this.changelogRefusalWarnings.set(peerSiteId, { lastWarnMs: now, suppressed: 0 });
+	}
+
 	private scheduleChangelogContinuation(peerSiteId: string): void {
 		if (this.changelogContinuations.has(peerSiteId)) return;
 		const peer = this.peerConnections.get(peerSiteId);
@@ -2260,8 +2288,7 @@ export class WsTransport {
 				const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
 				for (const [frameIndex, { frame, lastHlc, entryCount }] of frames.entries()) {
 					if (!this.sendTracked(peer, frame, "changelog")) {
-						this.config.logger?.warn("WsTransport drain backpressured", {
-							peerSiteId,
+						this.noteChangelogRefusal(peerSiteId, "WsTransport drain backpressured", {
 							batchIndex,
 							sentEntries: totalEntries,
 						});

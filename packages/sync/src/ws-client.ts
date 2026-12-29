@@ -61,6 +61,18 @@ const DEAD_SOCKET_CHECK_INTERVAL_MS = 30_000;
 
 // Client WebSockets have no drain event. Poll only while a snapshot ACK is pending.
 const SNAPSHOT_ACK_RETRY_MS = 250;
+/**
+ * Refused-send resume poll (#1031). The client has no `drain` event, so after a
+ * refused write the client polls the live buffer, starting here and doubling
+ * while the buffer stays over the limit, capped at REFUSED_SEND_RESUME_MAX_MS.
+ * Armed only by a refusal and cleared once it fires, so an idle socket keeps no
+ * timer. Without it a refused changelog range waited for the liveness tick
+ * (up to 60s), draining a post-outage backlog about one buffer per minute.
+ */
+const REFUSED_SEND_RESUME_INITIAL_MS = 25;
+const REFUSED_SEND_RESUME_MAX_MS = 1_000;
+/** Latch warnings repeat at most this often; other latches log at debug (#596). */
+const PRESSURE_WARNING_INTERVAL_MS = 60_000;
 /** A frame failure this soon after opening continues the previous one's backoff. */
 const FRAME_FAILURE_WINDOW_MS = 60_000;
 
@@ -208,6 +220,11 @@ export class WsSyncClient {
 	 *  provably out-race it, so the budgeted reconnect auto-redrive recovers the
 	 *  residue). */
 	private deadSocketTimer: Timer | null = null;
+	/** Pending refused-send resume poll (#1031); null when nothing was refused. */
+	private refusedSendResumeTimer: Timer | null = null;
+	private refusedSendResumeDelayMs = REFUSED_SEND_RESUME_INITIAL_MS;
+	/** When the last pressure-latch warning was logged (#596 rate limit). */
+	private lastPressureWarningAt: number | null = null;
 
 	/** Dead-but-OPEN detection (#253, third leg): the bufferedAmount seen at the
 	 *  previous dead-socket check while the socket was OPEN and sendState ready. A
@@ -335,18 +352,25 @@ export class WsSyncClient {
 		if (this.ws.bufferedAmount > limit) {
 			if (this.sendState !== "pressured") {
 				this.sendState = "pressured";
-				this.config.logger?.warn("WsSyncClient: send backpressured — latching pressured", {
+				const now = Date.now();
+				const warn =
+					this.lastPressureWarningAt === null ||
+					now - this.lastPressureWarningAt >= PRESSURE_WARNING_INTERVAL_MS;
+				if (warn) this.lastPressureWarningAt = now;
+				const log = warn ? this.config.logger?.warn : this.config.logger?.debug;
+				log?.call(this.config.logger, "WsSyncClient: send backpressured — latching pressured", {
 					peerSiteId: this.config.hubSiteId,
 					bufferedAmount: this.ws.bufferedAmount,
 					backpressureLimit: limit,
 				});
 			}
+			this.armRefusedSendResume();
 			return false;
 		}
 		if (this.sendState === "pressured") {
 			// The buffer drained below the limit without a reconnect — clear the latch.
 			this.sendState = "ready";
-			this.config.logger?.warn("WsSyncClient: backpressure cleared — pressured→ready", {
+			this.config.logger?.debug("WsSyncClient: backpressure cleared — pressured→ready", {
 				peerSiteId: this.config.hubSiteId,
 				bufferedAmount: this.ws.bufferedAmount,
 				backpressureLimit: limit,
@@ -393,12 +417,16 @@ export class WsSyncClient {
 			}
 			return true;
 		} catch (error) {
-			if (this.failedSendSocket !== this.ws) {
+			const repeated = this.failedSendSocket === this.ws;
+			if (!repeated) {
 				this.failedSendSocket = this.ws;
 				this.config.logger?.error("WsSyncClient: send() failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
+			// A thrown send never latches `pressured`, but the caller still parked
+			// its range; resume it through the same poll.
+			this.armRefusedSendResume(repeated);
 			return false;
 		}
 	}
@@ -421,7 +449,7 @@ export class WsSyncClient {
 		if (this.ws.bufferedAmount > limit) return false; // still genuinely full — keep refusing
 
 		this.sendState = "ready";
-		this.config.logger?.warn("WsSyncClient: backpressure recovered — pressured→ready", {
+		this.config.logger?.debug("WsSyncClient: backpressure recovered — pressured→ready", {
 			peerSiteId: this.config.hubSiteId,
 			bufferedAmount: this.ws.bufferedAmount,
 			backpressureLimit: limit,
@@ -450,6 +478,51 @@ export class WsSyncClient {
 			this.config.wsTransport?.drainDurableWorkSpool(this.config.hubSiteId, "writable");
 		}
 		this.config.wsTransport?.resumeChangelogDrain?.(this.config.hubSiteId);
+	}
+
+	/**
+	 * Arm the refused-send resume poll (#1031). Deduplicated: a refusal while a
+	 * poll is pending keeps its current delay. A fresh episode starts at the
+	 * initial delay; a send that throws again on the same socket backs off.
+	 */
+	private armRefusedSendResume(repeatedFailure = false): void {
+		if (this.refusedSendResumeTimer || this.stopped) return;
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+		this.refusedSendResumeDelayMs = repeatedFailure
+			? Math.min(this.refusedSendResumeDelayMs * 2, REFUSED_SEND_RESUME_MAX_MS)
+			: REFUSED_SEND_RESUME_INITIAL_MS;
+		this.scheduleRefusedSendResume();
+	}
+
+	private scheduleRefusedSendResume(): void {
+		const ws = this.ws;
+		const timer = setTimeout(() => {
+			this.refusedSendResumeTimer = null;
+			if (this.stopped || this.ws !== ws || !ws || ws.readyState !== WebSocket.OPEN) return;
+			const limit = this.config.backpressureLimit ?? 2097152;
+			if (ws.bufferedAmount > limit) {
+				// Still full: back off instead of spinning on the buffer.
+				this.refusedSendResumeDelayMs = Math.min(
+					this.refusedSendResumeDelayMs * 2,
+					REFUSED_SEND_RESUME_MAX_MS,
+				);
+				this.scheduleRefusedSendResume();
+				return;
+			}
+			// Spool first, then the refused changelog range (#734, #305). A new
+			// refusal during the re-drain arms a fresh poll.
+			this.recoverRefusedSends();
+		}, this.refusedSendResumeDelayMs);
+		(timer as { unref?: () => void }).unref?.();
+		this.refusedSendResumeTimer = timer;
+	}
+
+	private stopRefusedSendResume(): void {
+		if (this.refusedSendResumeTimer) {
+			clearTimeout(this.refusedSendResumeTimer);
+			this.refusedSendResumeTimer = null;
+		}
+		this.refusedSendResumeDelayMs = REFUSED_SEND_RESUME_INITIAL_MS;
 	}
 
 	/**
@@ -542,6 +615,7 @@ export class WsSyncClient {
 		this.stopReconnectBackfillTimer();
 		this.stopLivenessTimer();
 		this.stopDeadSocketTimer();
+		this.stopRefusedSendResume();
 		this.stopHandshakeTimer();
 		this.finishHandshake("close", new Error("client closed during handshake"));
 		if (this.reconnectTimer) {
@@ -817,6 +891,7 @@ export class WsSyncClient {
 		this.finishHandshake("success");
 		this.connectionHealthy = false;
 		this.sendState = "ready";
+		this.stopRefusedSendResume();
 		this.forceReconnectPending = false;
 		// A fresh socket is a fresh changelog session: re-base the wedge detector on
 		// the cursor as this connection opens, so the first periodic pass can count.
@@ -1238,6 +1313,7 @@ export class WsSyncClient {
 		this.stopReconnectBackfillTimer();
 		this.stopLivenessTimer();
 		this.stopDeadSocketTimer();
+		this.stopRefusedSendResume();
 		// A close observed before the handshake landed is already a full teardown;
 		// disarm the deadline so it can't fire against the next socket.
 		this.stopHandshakeTimer();
@@ -1649,6 +1725,7 @@ export class WsSyncClient {
 		this.stopReconnectBackfillTimer();
 		this.stopLivenessTimer();
 		this.stopDeadSocketTimer();
+		this.stopRefusedSendResume();
 		if (this.config.wsTransport) {
 			this.config.wsTransport.removePeer(this.config.hubSiteId);
 		}
