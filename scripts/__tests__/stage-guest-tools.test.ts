@@ -6,6 +6,7 @@ import {
 	renderByteList,
 	renderEmbeddedModule,
 	staticAarch64ElfProblem,
+	tarCommand,
 	zigHostKey,
 } from "../stage-guest-tools";
 
@@ -59,6 +60,12 @@ describe("stage-guest-tools (#1030)", () => {
 		expect(zigHostKey("win32", "x64")).toBe("x86_64-windows");
 		expect(zigHostKey("win32", "arm64")).toBe("aarch64-windows");
 		expect(zigHostKey("freebsd", "x64")).toBeNull();
+	});
+
+	test("unpacks with the tar that ships with Windows, not one found on PATH (#1043)", () => {
+		expect(tarCommand("win32", "D:\\Windows")).toBe("D:\\Windows\\System32\\tar.exe");
+		expect(tarCommand("darwin")).toBe("tar");
+		expect(tarCommand("linux")).toBe("tar");
 	});
 
 	test("accepts only a static aarch64 ELF", () => {

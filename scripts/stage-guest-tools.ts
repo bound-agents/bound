@@ -320,10 +320,25 @@ async function download(archive: PinnedArchive): Promise<string> {
 
 class DownloadError extends Error {}
 
+/**
+ * The `tar` to unpack with. On Windows, `PATH` may find Git's GNU tar first: it
+ * reads the `D:` in an archive path as a remote host and cannot open Zig's
+ * `.zip` (#1043). The bsdtar that ships with Windows handles both.
+ */
+export function tarCommand(
+	platform: string = process.platform,
+	systemRoot: string | undefined = process.env.SystemRoot,
+): string {
+	return platform === "win32" ? `${systemRoot ?? "C:\\Windows"}\\System32\\tar.exe` : "tar";
+}
+
 function extract(file: string, into: string): void {
 	mkdirSync(into, { recursive: true });
-	const r = spawnSync("tar", ["-xf", file, "-C", into], { stdio: "inherit" });
-	if (r.status !== 0) throw new DownloadError(`tar -xf ${file} failed (${r.status})`);
+	const tar = tarCommand();
+	const r = spawnSync(tar, ["-xf", file, "-C", into], { stdio: "inherit" });
+	if (r.status !== 0) {
+		throw new DownloadError(`${tar} -xf ${file} failed (${r.error?.message ?? r.status})`);
+	}
 }
 
 function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
