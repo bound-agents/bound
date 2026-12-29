@@ -1,0 +1,511 @@
+/**
+ * Builds and stages the guest baseline tools (#1030) and their licence notices
+ * into `packages/sandbox/src/unkernel/_guest-tools/`, and writes the
+ * `embedded.ts` importer that `bun build --compile` reads to embed them.
+ *
+ * Each tool is compiled here from its pinned upstream source archive with a
+ * pinned Zig toolchain (`zig cc`) into a static aarch64-linux-musl executable,
+ * on any macOS, Linux or Windows build host: no configure step, no shell and
+ * no make, only the toolchain and `tar`. Every archive is checked against its
+ * pinned size and SHA-256 before use, and the executable against its own pin,
+ * so every build host yields the same bytes or fails. Notices are taken from
+ * inside the pinned archives and checked against their pins too.
+ *
+ * Staged files that already match their pins are reused, so later installs
+ * neither download nor compile. A digest mismatch always fails. A download or
+ * compile that fails (an offline install) leaves the tool out with a warning,
+ * unless `--required` is passed, as release builds do. A tool is staged only
+ * together with every one of its notices.
+ *
+ * Runs from `postinstall` and from `scripts/build.ts`. The staged files,
+ * `embedded.ts` and the download cache are gitignored.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
+import {
+	GUEST_TOOL_PINS,
+	type GuestToolPin,
+	type PinnedArchive,
+} from "../packages/sandbox/src/unkernel/guest-tools-pins";
+
+const ROOT = join(import.meta.dir, "..");
+const OUT_DIR = join(ROOT, "packages/sandbox/src/unkernel/_guest-tools");
+const CACHE_DIR = join(ROOT, "node_modules/.cache/bound-guest-tools");
+
+interface Pinned {
+	readonly size: number;
+	readonly sha256: string;
+}
+
+/** A tool staged with all of its notices: the notice file names, in pin order. */
+export interface StagedTool {
+	readonly name: string;
+	readonly notices: readonly string[];
+}
+
+function sha256(bytes: Uint8Array): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Whether `bytes` are exactly the pinned file. */
+export function matchesPin(bytes: Uint8Array, pin: Pinned): boolean {
+	return bytes.byteLength === pin.size && sha256(bytes) === pin.sha256;
+}
+
+/** Staged file name of a tool's notice. */
+export function noticeFileName(tool: string, file: string): string {
+	return `${tool}.${file}.notice`;
+}
+
+/** Zig's name for this build host (`aarch64-macos`, `x86_64-windows`, ...). */
+export function zigHostKey(
+	platform: string = process.platform,
+	arch: string = process.arch,
+): string | null {
+	const a = arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : null;
+	const os =
+		platform === "darwin"
+			? "macos"
+			: platform === "linux"
+				? "linux"
+				: platform === "win32"
+					? "windows"
+					: null;
+	return a && os ? `${a}-${os}` : null;
+}
+
+/**
+ * Why `bytes` are not a static aarch64 Linux ELF executable, or null when they
+ * are: 64-bit little-endian, `EM_AARCH64`, `ET_EXEC` or `ET_DYN`, and no
+ * `PT_INTERP` or `PT_DYNAMIC` segment, so it needs no loader and no shared
+ * library.
+ */
+export function staticAarch64ElfProblem(bytes: Uint8Array): string | null {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (bytes.byteLength < 64 || view.getUint32(0) !== 0x7f454c46) return "not an ELF file";
+	if (bytes[4] !== 2 || bytes[5] !== 1) return "not a 64-bit little-endian ELF";
+	const type = view.getUint16(16, true);
+	if (type !== 2 && type !== 3) return `ELF type ${type} is not an executable`;
+	if (view.getUint16(18, true) !== 183) return "not an aarch64 ELF";
+	const phoff = Number(view.getBigUint64(32, true));
+	const phentsize = view.getUint16(54, true);
+	const phnum = view.getUint16(56, true);
+	for (let i = 0; i < phnum; i++) {
+		const off = phoff + i * phentsize;
+		if (off + 4 > bytes.byteLength) return "truncated program headers";
+		const p = view.getUint32(off, true);
+		if (p === 3) return "has a PT_INTERP segment (needs a dynamic loader)";
+		if (p === 2) return "has a PT_DYNAMIC segment (links shared libraries)";
+	}
+	return null;
+}
+
+/** The `embedded.ts` source importing the staged tools and notices. */
+export function renderEmbeddedModule(tools: readonly StagedTool[]): string {
+	const imports: string[] = [];
+	const entries: string[] = [];
+	tools.forEach((tool, i) => {
+		imports.push(`import tool${i} from "./${tool.name}.guestbin" with { type: "file" };`);
+		const notices = tool.notices.map((file, j) => {
+			imports.push(
+				`import tool${i}n${j} from "./${noticeFileName(tool.name, file)}" with { type: "file" };`,
+			);
+			return `{ file: ${JSON.stringify(file)}, path: tool${i}n${j} }`;
+		});
+		entries.push(
+			`\t{ name: ${JSON.stringify(tool.name)}, path: tool${i}, notices: [${notices.join(", ")}] },`,
+		);
+	});
+	return [
+		"// AUTO-GENERATED by scripts/stage-guest-tools.ts — do not edit.",
+		"// Guest baseline tools (#1030) and their licence notices, embedded into compiled binaries.",
+		"",
+		...imports,
+		"",
+		"export const GUEST_TOOL_FILES: ReadonlyArray<{",
+		"\treadonly name: string;",
+		"\treadonly path: string;",
+		"\treadonly notices: ReadonlyArray<{ readonly file: string; readonly path: string }>;",
+		"}> = [",
+		...entries,
+		"];",
+		"",
+	].join("\n");
+}
+
+// ---- jq 1.8.1 build recipe ------------------------------------------------
+// What jq's own autotools build compiles for `--with-oniguruma=builtin` with
+// `CC="zig cc -target aarch64-linux-musl"`: the same files, the defines its
+// configure detects for that target, and the generated headers its Makefile
+// writes. Only the build configuration string differs.
+
+const ONIG_SOURCES = [
+	"regparse",
+	"regcomp",
+	"regexec",
+	"regenc",
+	"regerror",
+	"regext",
+	"regsyntax",
+	"regtrav",
+	"regversion",
+	"st",
+	"reggnu",
+	"unicode",
+	"unicode_unfold_key",
+	"unicode_fold1_key",
+	"unicode_fold2_key",
+	"unicode_fold3_key",
+	"ascii",
+	"utf8",
+	"utf16_be",
+	"utf16_le",
+	"utf32_be",
+	"utf32_le",
+	"euc_jp",
+	"euc_jp_prop",
+	"sjis",
+	"sjis_prop",
+	...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16].map((n) => `iso8859_${n}`),
+	"euc_tw",
+	"euc_kr",
+	"big5",
+	"gb18030",
+	"koi8_r",
+	"cp1251",
+	"onig_init",
+].map((f) => `vendor/oniguruma/src/${f}.c`);
+
+const JQ_SOURCES = [
+	...[
+		"builtin",
+		"bytecode",
+		"compile",
+		"execute",
+		"jq_test",
+		"jv",
+		"jv_alloc",
+		"jv_aux",
+		"jv_dtoa",
+		"jv_file",
+		"jv_parse",
+		"jv_print",
+		"jv_unicode",
+		"linker",
+		"locfile",
+		"util",
+		"jv_dtoa_tsd",
+		"lexer",
+		"parser",
+		"main",
+	].map((f) => `src/${f}.c`),
+	"vendor/decNumber/decContext.c",
+	"vendor/decNumber/decNumber.c",
+];
+
+const ONIG_CONFIG_H = `${[
+	"HAVE_ALLOCA 1",
+	"HAVE_ALLOCA_H 1",
+	"HAVE_INTTYPES_H 1",
+	"HAVE_STDINT_H 1",
+	"HAVE_STDIO_H 1",
+	"HAVE_STDLIB_H 1",
+	"HAVE_STRINGS_H 1",
+	"HAVE_STRING_H 1",
+	"HAVE_SYS_STAT_H 1",
+	"HAVE_SYS_TIMES_H 1",
+	"HAVE_SYS_TIME_H 1",
+	"HAVE_SYS_TYPES_H 1",
+	"HAVE_UNISTD_H 1",
+	'PACKAGE "onig"',
+	'PACKAGE_NAME "onig"',
+	'PACKAGE_STRING "onig 6.9.10"',
+	'PACKAGE_TARNAME "onig"',
+	'PACKAGE_VERSION "6.9.10"',
+	"SIZEOF_INT 4",
+	"SIZEOF_LONG 8",
+	"SIZEOF_LONG_LONG 8",
+	"SIZEOF_VOIDP 8",
+	"STDC_HEADERS 1",
+	'VERSION "6.9.10"',
+]
+	.map((d) => `#define ${d}`)
+	.join("\n")}\n`;
+
+const JQ_DEFINES = [
+	'PACKAGE_NAME="jq"',
+	'PACKAGE_TARNAME="jq"',
+	'PACKAGE_VERSION="1.8.1"',
+	'PACKAGE_STRING="jq 1.8.1"',
+	'PACKAGE_BUGREPORT="https://github.com/jqlang/jq/issues"',
+	'PACKAGE_URL="https://jqlang.org"',
+	'PACKAGE="jq"',
+	'VERSION="1.8.1"',
+	"_GNU_SOURCE=1",
+	"_ALL_SOURCE=1",
+	"_NETBSD_SOURCE=1",
+	"_OPENBSD_SOURCE=1",
+	"_POSIX_PTHREAD_SEMANTICS=1",
+	"__EXTENSIONS__=1",
+	"STDC_HEADERS=1",
+	...[
+		"STDIO_H",
+		"STDLIB_H",
+		"STRING_H",
+		"INTTYPES_H",
+		"STDINT_H",
+		"STRINGS_H",
+		"SYS_STAT_H",
+		"SYS_TYPES_H",
+		"UNISTD_H",
+		"WCHAR_H",
+		"MEMMEM",
+		"PTHREAD_PRIO_INHERIT",
+		"PTHREAD",
+		"ALLOCA_H",
+		"ALLOCA",
+		"ISATTY",
+		"STRPTIME",
+		"STRFTIME",
+		"SETENV",
+		"TIMEGM",
+		"GMTIME_R",
+		"GMTIME",
+		"LOCALTIME_R",
+		"LOCALTIME",
+		"GETTIMEOFDAY",
+		"TM_TM_GMT_OFF",
+		"TM___TM_GMT_OFF",
+		"SETLOCALE",
+		"PTHREAD_KEY_CREATE",
+		"PTHREAD_ONCE",
+		"ATEXIT",
+		"__THREAD",
+		"LIBONIG",
+		..."ACOS ACOSH ASIN ASINH ATAN2 ATAN ATANH CBRT CEIL COPYSIGN COS COSH DREM ERF ERFC EXP10 EXP2 EXP EXPM1 FABS FDIM FLOOR FMA FMAX FMIN FMOD FREXP HYPOT J0 J1 JN LDEXP LGAMMA LOG10 LOG1P LOG2 LOG LOGB MODF LGAMMA_R NEARBYINT NEXTAFTER NEXTTOWARD POW REMAINDER RINT ROUND SCALB SCALBLN SIGNIFICAND SCALBN ILOGB SIN SINH SQRT TAN TANH TGAMMA TRUNC Y0 Y1 YN".split(
+			" ",
+		),
+	].map((h) => `HAVE_${h}=1`),
+	"USE_DECNUM=1",
+	"IEEE_8087=1",
+];
+
+/** jq's Makefile turns builtin.jq into a C byte list included by builtin.c. */
+export function renderByteList(bytes: Uint8Array): string {
+	const lines: string[] = [];
+	for (let i = 0; i < bytes.length; i += 16) {
+		lines.push(`${Array.from(bytes.subarray(i, i + 16)).join(", ")},`);
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+async function download(archive: PinnedArchive): Promise<string> {
+	mkdirSync(CACHE_DIR, { recursive: true });
+	const dest = join(CACHE_DIR, archive.url.slice(archive.url.lastIndexOf("/") + 1));
+	if (existsSync(dest) && matchesPin(new Uint8Array(readFileSync(dest)), archive)) return dest;
+	const res = await fetch(archive.url, { signal: AbortSignal.timeout(600_000) });
+	if (!res.ok) throw new DownloadError(`${archive.url}: HTTP ${res.status}`);
+	const bytes = new Uint8Array(await res.arrayBuffer());
+	if (!matchesPin(bytes, archive)) {
+		throw new Error(
+			`[stage-guest-tools] ${archive.url}: got ${bytes.byteLength} bytes with SHA-256 ${sha256(bytes)}, pinned ${archive.size} bytes with ${archive.sha256}`,
+		);
+	}
+	writeFileSync(dest, bytes);
+	return dest;
+}
+
+class DownloadError extends Error {}
+
+function extract(file: string, into: string): void {
+	mkdirSync(into, { recursive: true });
+	const r = spawnSync("tar", ["-xf", file, "-C", into], { stdio: "inherit" });
+	if (r.status !== 0) throw new DownloadError(`tar -xf ${file} failed (${r.status})`);
+}
+
+function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(cmd, args, { cwd, env, stdio: ["ignore", "ignore", "pipe"] });
+		let stderr = "";
+		child.stderr.on("data", (d) => {
+			stderr += String(d);
+		});
+		child.on("error", reject);
+		child.on("close", (code) =>
+			code === 0
+				? resolve()
+				: reject(new Error(`${args.at(-1)}: exit ${code}\n${stderr.slice(-4000)}`)),
+		);
+	});
+}
+
+async function pool<T>(items: readonly T[], width: number, fn: (item: T) => Promise<void>) {
+	let next = 0;
+	const workers = Array.from({ length: Math.min(width, items.length) }, async () => {
+		while (next < items.length) {
+			const item = items[next++] as T;
+			await fn(item);
+		}
+	});
+	await Promise.all(workers);
+}
+
+/** Compile jq from the pinned source with the pinned Zig; returns the executable and notice bytes. */
+async function buildJq(pin: GuestToolPin): Promise<{
+	bin: Uint8Array;
+	notices: Map<string, Uint8Array>;
+}> {
+	const host = zigHostKey();
+	const zigArchive = host ? pin.toolchain.hosts[host] : undefined;
+	if (!zigArchive) {
+		throw new DownloadError(
+			`no pinned ${pin.toolchain.name} for ${process.platform}-${process.arch}`,
+		);
+	}
+	const [srcFile, zigFile] = await Promise.all([download(pin.source), download(zigArchive)]);
+	const work = join(CACHE_DIR, `build-${pin.name}`);
+	rmSync(work, { recursive: true, force: true });
+	extract(srcFile, work);
+	extract(zigFile, work);
+	const src = join(work, pin.source.dir);
+	const zigDir = join(work, zigArchive.dir);
+	const zig = join(zigDir, process.platform === "win32" ? "zig.exe" : "zig");
+	const objDir = join(work, "obj");
+	mkdirSync(objDir, { recursive: true });
+
+	writeFileSync(join(src, "src/version.h"), `#define JQ_VERSION "${pin.version}"\n`);
+	writeFileSync(
+		join(src, "src/config_opts.inc"),
+		`#define JQ_CONFIG "--with-oniguruma=builtin --enable-all-static (Bound guest baseline: zig cc ${pin.toolchain.version} -target ${pin.toolchain.target})"\n`,
+	);
+	writeFileSync(
+		join(src, "src/builtin.inc"),
+		renderByteList(new Uint8Array(readFileSync(join(src, "src/builtin.jq")))),
+	);
+	writeFileSync(join(src, "vendor/oniguruma/src/config.h"), ONIG_CONFIG_H);
+
+	const env = {
+		...process.env,
+		ZIG_GLOBAL_CACHE_DIR: join(work, "zig-cache"),
+		ZIG_LOCAL_CACHE_DIR: join(work, "zig-cache"),
+	};
+	const cc = ["cc", "-target", pin.toolchain.target];
+	const common = ["-O2", "-ffunction-sections", "-fdata-sections", "-w"];
+	const units = [
+		...ONIG_SOURCES.map((file) => ({
+			file,
+			flags: ["-DHAVE_CONFIG_H", "-Ivendor/oniguruma/src"],
+		})),
+		...JQ_SOURCES.map((file) => ({
+			file,
+			flags: [
+				...JQ_DEFINES.map((d) => `-D${d}`),
+				"-I.",
+				"-Isrc",
+				"-Ivendor",
+				"-Ivendor/oniguruma/src",
+				"-pthread",
+			],
+		})),
+	];
+	const obj = (file: string) => join(objDir, `${file.replaceAll("/", "_")}.o`);
+	await pool(units, availableParallelism(), (u) =>
+		run(zig, [...cc, ...common, ...u.flags, "-c", "-o", obj(u.file), u.file], src, env),
+	);
+	const out = join(work, pin.name);
+	await run(
+		zig,
+		[
+			...cc,
+			"-static",
+			"-s",
+			"-Wl,--gc-sections",
+			"-Wl,--build-id=none",
+			"-o",
+			out,
+			...units.map((u) => obj(u.file)),
+		],
+		src,
+		env,
+	);
+	const bin = new Uint8Array(readFileSync(out));
+	const notices = new Map<string, Uint8Array>();
+	for (const n of pin.notices) {
+		const base = n.from === "source" ? src : zigDir;
+		notices.set(n.file, new Uint8Array(readFileSync(join(base, n.path))));
+	}
+	// Keep the downloaded archives; the unpacked toolchain is ~300 MB.
+	rmSync(work, { recursive: true, force: true });
+	return { bin, notices };
+}
+
+function staged(pin: GuestToolPin): boolean {
+	const bin = join(OUT_DIR, `${pin.name}.guestbin`);
+	if (!existsSync(bin) || !matchesPin(new Uint8Array(readFileSync(bin)), pin)) return false;
+	return pin.notices.every((n) => {
+		const p = join(OUT_DIR, noticeFileName(pin.name, n.file));
+		return existsSync(p) && matchesPin(new Uint8Array(readFileSync(p)), n);
+	});
+}
+async function stage(pin: GuestToolPin): Promise<StagedTool | null> {
+	const result = { name: pin.name, notices: pin.notices.map((n) => n.file) };
+	if (staged(pin)) return result;
+	const label = `${pin.name} ${pin.version}`;
+	let built: Awaited<ReturnType<typeof buildJq>>;
+	try {
+		console.log(`[stage-guest-tools] building ${label} (${pin.builtFrom})...`);
+		built = await buildJq(pin);
+	} catch (error) {
+		// A pin mismatch is an integrity failure, never an offline install.
+		if (error instanceof Error && error.message.startsWith("[stage-guest-tools]")) throw error;
+		console.warn(
+			`[stage-guest-tools] cannot build ${label} (${error instanceof Error ? error.message : String(error)}); guests will not have it.`,
+		);
+		return null;
+	}
+	const problem = staticAarch64ElfProblem(built.bin);
+	if (problem) throw new Error(`[stage-guest-tools] built ${label} ${problem}`);
+	if (!matchesPin(built.bin, pin)) {
+		throw new Error(
+			`[stage-guest-tools] built ${label} is ${built.bin.byteLength} bytes with SHA-256 ${sha256(built.bin)}, pinned ${pin.size} bytes with ${pin.sha256}`,
+		);
+	}
+	for (const n of pin.notices) {
+		const bytes = built.notices.get(n.file) ?? new Uint8Array();
+		if (!matchesPin(bytes, n)) {
+			throw new Error(
+				`[stage-guest-tools] ${label} notice ${n.path}: got ${bytes.byteLength} bytes with SHA-256 ${sha256(bytes)}, pinned ${n.size} bytes with ${n.sha256}`,
+			);
+		}
+	}
+	writeFileSync(join(OUT_DIR, `${pin.name}.guestbin`), built.bin);
+	for (const n of pin.notices) {
+		writeFileSync(
+			join(OUT_DIR, noticeFileName(pin.name, n.file)),
+			built.notices.get(n.file) as Uint8Array,
+		);
+	}
+	return result;
+}
+
+async function main(): Promise<void> {
+	const required = process.argv.includes("--required");
+	mkdirSync(OUT_DIR, { recursive: true });
+	const tools: StagedTool[] = [];
+	for (const pin of GUEST_TOOL_PINS) {
+		const tool = await stage(pin);
+		if (tool) tools.push(tool);
+	}
+	writeFileSync(join(OUT_DIR, "embedded.ts"), renderEmbeddedModule(tools));
+	console.log(
+		`[stage-guest-tools] Staged ${tools.length} of ${GUEST_TOOL_PINS.length} guest tool(s) with their notices: ${tools.map((t) => t.name).join(", ") || "none"}.`,
+	);
+	if (required && tools.length < GUEST_TOOL_PINS.length) process.exit(1);
+}
+
+if (import.meta.main) {
+	await main();
+}

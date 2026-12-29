@@ -97,6 +97,13 @@ import {
 	type GuestLayerVm,
 } from "./guest-layer/sync";
 import {
+	GUEST_TOOLS_DIR,
+	type GuestToolSet,
+	loadGuestTools,
+	populateGuestTools,
+	warnMissingGuestTools,
+} from "./guest-tools";
+import {
 	type HostAllowlistRelay,
 	type HostRelayBlockReason,
 	type HostRelayInternalRoute,
@@ -155,11 +162,32 @@ cd "$2" || exit 1
 exec sh -c "$1"`;
 
 /**
- * PATH for programs on distro images: unkernel's fixed PATH without
- * `/usr/lib/kw/bin`, whose kw shims download a runtime on first call (#817).
+ * unkernel's default PATH for root, the same on the embedded base system and
+ * on distro images (read from live guests; the guest-tools live test checks
+ * it against a fresh boot of each).
  */
-export const UNKERNEL_GUEST_PATH =
-	"/run/kw/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const UNKERNEL_DEFAULT_ROOT_PATH =
+	"/run/kw/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/kw/bin";
+
+/**
+ * PATH for programs on distro images: unkernel's default PATH without
+ * `/usr/lib/kw/bin`, whose kw shims download a runtime on first call (#817),
+ * plus the guest baseline (#1030) last, so a tool the image installs wins.
+ */
+export const UNKERNEL_GUEST_PATH = `${UNKERNEL_DEFAULT_ROOT_PATH.split(":")
+	.filter((dir) => dir !== "/usr/lib/kw/bin")
+	.join(":")}:${GUEST_TOOLS_DIR}`;
+
+/**
+ * PATH on the embedded base system: unkernel's default PATH, every entry in
+ * its order, plus the guest baseline (#1030) last.
+ */
+export const UNKERNEL_BUILTIN_PATH = `${UNKERNEL_DEFAULT_ROOT_PATH}:${GUEST_TOOLS_DIR}`;
+
+/** The guest PATH for a boot on `distro` (`null`: the embedded base system). */
+function guestPathFor(distro: ResolvedUnkernelDistro | null): string {
+	return distro ? UNKERNEL_GUEST_PATH : UNKERNEL_BUILTIN_PATH;
+}
 
 /** How long teardown waits for the guest to sync its disks before stopping it. */
 const DATA_DISK_SYNC_WAIT_MS = 5_000;
@@ -335,6 +363,10 @@ export interface UnkernelExecutorOptions {
 	guestSetup?: () => UnkernelGuestSetup | null;
 	/** Independent setup watchdog in milliseconds (default 600,000). */
 	guestSetupTimeoutMs?: number;
+	/** Guest baseline tools loader override (tests); defaults to the staged, pin-checked set (#1030). */
+	guestTools?: () => GuestToolSet;
+	/** Receives the once-per-tool-set warning that pinned baseline tools are not staged; default: the host log. */
+	onGuestToolsMissing?: (message: string) => void;
 	/**
 	 * Guest root layer replication (#817) for named-distro boots with a data
 	 * disk: the staging directory is mounted at `/run/bound/layer`, a layer the
@@ -369,7 +401,11 @@ export interface UnkernelExecOptions {
 	onOutput?: (stream: "stdout" | "stderr", text: string) => void;
 	/** Working directory in the guest. Default `/home/user`. */
 	cwd?: string;
-	/** Extra environment variables, applied over the guest's fixed environment. */
+	/**
+	 * Extra environment variables, applied over the guest's fixed environment.
+	 * A `PATH` here replaces the guest PATH, so it hides the baseline tools at
+	 * `/run/bound/bin` unless it lists that directory.
+	 */
 	env?: Record<string, string>;
 	/** Bytes (or UTF-8 text) on stdin, then EOF. */
 	stdin?: string | Uint8Array;
@@ -461,7 +497,11 @@ export interface UnkernelExecutor {
 export interface UnkernelSpawnOptions {
 	/** Working directory in the guest. Default `/home/user`. */
 	cwd?: string;
-	/** Extra environment variables for the program. */
+	/**
+	 * Extra environment variables for the program. A `PATH` here replaces the
+	 * guest PATH, so it hides the baseline tools at `/run/bound/bin` unless it
+	 * lists that directory.
+	 */
 	env?: Record<string, string>;
 	/** Limit on boot + spawn in ms; overrides the executor default. Not a limit on the program's run. */
 	timeoutMs?: number;
@@ -1094,6 +1134,14 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 				readOnly: true,
 			};
 		}
+		// #1030: the guest baseline tools, on every root filesystem, read-only.
+		const baseline = (options.guestTools ?? loadGuestTools)();
+		warnMissingGuestTools(baseline, options.onGuestToolsMissing);
+		if (baseline.tools.length > 0) {
+			const toolsFs = new uk.MemoryFs() as GuestMemoryFs & GuestTreeFs;
+			populateGuestTools(toolsFs, baseline.tools);
+			mountOption[GUEST_TOOLS_DIR] = { fs: toolsFs, readOnly: true };
+		}
 		// #817: the guest layer staging directory, for named-distro boots with a disk.
 		const layerDistro =
 			options.guestLayer && distro?.kind === "named" && distro.name && dataDisk
@@ -1418,7 +1466,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		];
 		const opts = {
 			cwd: "/",
-			env: current.distro ? { PATH: UNKERNEL_GUEST_PATH, ...execOptions.env } : execOptions.env,
+			env: { PATH: guestPathFor(current.distro), ...execOptions.env },
 			// Distro images default to `user`; the bind mount needs root.
 			...(current.distro ? { user: "root" } : {}),
 		};
@@ -1646,9 +1694,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 						.spawn(file, args, {
 							pty: false,
 							cwd,
-							...(current.distro
-								? { env: { PATH: UNKERNEL_GUEST_PATH, ...spawnOptions.env } }
-								: spawnOptions.env && { env: spawnOptions.env }),
+							env: { PATH: guestPathFor(current.distro), ...spawnOptions.env },
 							...(signal && { signal }),
 							...asRoot,
 						})
@@ -1892,7 +1938,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 }
 
 /** Guest paths the executor's own synced mounts and their staging points occupy. */
-const RESERVED_GUEST_PATHS = [...UNKERNEL_SYNCED_ROOTS, TMP_STAGING_MOUNT];
+const RESERVED_GUEST_PATHS = [...UNKERNEL_SYNCED_ROOTS, TMP_STAGING_MOUNT, GUEST_TOOLS_DIR];
 
 function validateReadOnlyMounts(mounts: Record<string, IFileSystem>): Map<string, IFileSystem> {
 	const valid = new Map<string, IFileSystem>();

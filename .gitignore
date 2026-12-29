@@ -180,6 +180,9 @@ packages/less/src/_mxc/
 # lowbox helper staged by scripts/build-lowbox-helper.ts for embedding into boundless
 packages/less/src/_lowbox/
 
+# guest baseline tools (#1030) staged by scripts/stage-guest-tools.ts for embedding
+packages/sandbox/src/unkernel/_guest-tools/
+
 # pnpm artifacts (this repo uses bun; pnpm gets invoked accidentally for biome
 # and regenerates these — keep them out of the tree)
 pnpm-lock.yaml

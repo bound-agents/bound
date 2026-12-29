@@ -458,6 +458,14 @@ With no `sandbox` section, the guest boots `alpine` with offline fallback. If th
 present but fails validation, the guest boots the embedded base system. Changing this section
 takes effect after a restart.
 
+The embedded base system supplies BusyBox (`sh`, `grep`, `sed`, `awk`, `wget` and the other
+BusyBox applets), with no package manager, CA certificates, or network access.
+
+Whatever `distro` boots, every `bms_bash` guest and every BMS MCP server guest also has
+`jq` 1.8.1. Bound ships it inside its own binaries, so it works offline and without installing
+anything. A `jq` the image or the agent installs takes precedence. Its licence notices are in
+each guest under `/run/bound/bin/LICENSES/jq/`, and `bound --licenses` prints them.
+
 ---
 
 ## `platforms.js` / `platforms.json`

@@ -780,6 +780,7 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		const executor = createUnkernelExecutor({
 			clusterFs: fs,
 			...base,
+			guestTools: () => ({ tools: [], missing: [] }),
 			loadModule: fakeLoader(async ({ mounts }) => {
 				boots++;
 				home = mounts["/home/user"]?.fs;

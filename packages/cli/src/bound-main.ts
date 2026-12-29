@@ -50,6 +50,7 @@ COMMANDS:
   doctor      Run read-only health and configuration checks
   --help      Show this help message
   --version   Print the release version, commit, and build time (-V)
+  --licenses  Print the licence notices of the third-party programs this binary embeds
 
 OPTIONS:
   bound init --ollama              Initialize with Ollama preset
@@ -758,6 +759,11 @@ export async function main(
 	if (command === "--version" || command === "-V") {
 		await loadBuildInfo();
 		io.log(formatVersionLine("bound"));
+		return 0;
+	}
+	if (command === "--licenses") {
+		const { formatGuestToolLicenses } = await import("@bound/sandbox");
+		io.log(formatGuestToolLicenses());
 		return 0;
 	}
 	if (!command || command === "--help" || command === "-h") {

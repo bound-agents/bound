@@ -33,6 +33,10 @@ built from a checkout without it, or run from source, reports `dev`. `boundless 
 prints the version and exits even when combined with `--acp`, so it never starts the ACP
 server.
 
+`bound --licenses` and `boundctl --licenses` print the licence notices of the third-party
+programs the binary embeds for sandbox guests (today `jq`, with the notices for the code
+linked into it), then exit 0.
+
 For where these processes and their state run, see
 [System model](/bound/concepts/system-model/). For task and agent-turn semantics, see
 [Agent loop and work lifecycle](/bound/concepts/agent-system/).

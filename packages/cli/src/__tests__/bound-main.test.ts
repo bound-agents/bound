@@ -56,6 +56,16 @@ describe("bound main()", () => {
 		const { io, logs } = captureIO();
 		await main(["--help"], io);
 		expect(logs.join("\n")).toContain("--version");
+		expect(logs.join("\n")).toContain("--licenses");
+	});
+
+	it("prints the embedded guest tools' licence notices for --licenses", async () => {
+		const { io, logs, errors } = captureIO();
+		expect(await main(["--licenses"], io)).toBe(0);
+		const out = logs.join("\n");
+		expect(out).toContain("/run/bound/bin");
+		expect(out).toContain("Stephen Dolan");
+		expect(errors).toEqual([]);
 	});
 
 	it("returns 1 and names the command for an unknown command", async () => {

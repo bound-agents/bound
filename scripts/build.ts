@@ -377,6 +377,16 @@ async function build() {
 		console.warn("mxc runtime staging failed; mxc filesystem sandbox will be unavailable.");
 	}
 
+	// Step 2c2: Stage the guest baseline tools (#1030) so the compile embeds them.
+	// Required: a binary without them would boot guests missing jq.
+	console.log("\n2c2. Staging guest baseline tools...");
+	try {
+		execSync("bun run scripts/stage-guest-tools.ts --required", { stdio: "inherit" });
+	} catch {
+		console.error("Guest baseline tool staging failed");
+		process.exit(1);
+	}
+
 	// Step 2d: Build the Windows SCM host BEFORE bound so the compile embeds it via
 	// packages/cli/src/_service/embedded.ts; dist/bound-service.exe lands beside bound.exe.
 	if (process.platform === "win32") {

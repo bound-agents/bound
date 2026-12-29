@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryFs } from "unkernel";
 import { createClusterFs } from "../cluster-fs";
-import { createUnkernelExecutor } from "../unkernel/executor";
+import { createUnkernelExecutor, UNKERNEL_BUILTIN_PATH } from "../unkernel/executor";
 
 type End = { type: string; code?: number; signal?: number };
 
@@ -82,7 +82,11 @@ describe("unkernel executor spawn (#467)", () => {
 		expect(fake.state.spawns[0]).toEqual({
 			file: "node",
 			args: ["s.js"],
-			opts: { pty: false, cwd: "/home/user/mcp-servers/x", env: { A: "1" } },
+			opts: {
+				pty: false,
+				cwd: "/home/user/mcp-servers/x",
+				env: { PATH: UNKERNEL_BUILTIN_PATH, A: "1" },
+			},
 		});
 		expect(executor.subprocessCount).toBe(1);
 		expect(executor.bootCount).toBe(1);

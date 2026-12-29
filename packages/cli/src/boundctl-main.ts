@@ -148,6 +148,7 @@ COMMANDS:
   rollout status|set|clear|resume  Staged cluster rollout of daemon upgrades
   --help                     Show this help message
   --version                  Print the release version, commit, and build time (-V)
+  --licenses                 Print the licence notices of the third-party programs this binary embeds
 
 OPTIONS:
   boundctl set-hub <host-name> [--wait] [--timeout <seconds>]
@@ -1881,6 +1882,11 @@ export async function main(args: string[], io: CliIO = defaultCliIO()): Promise<
 	if (command === "--version" || command === "-V") {
 		await loadBuildInfo();
 		io.log(formatVersionLine("boundctl"));
+		return 0;
+	}
+	if (command === "--licenses") {
+		const { formatGuestToolLicenses } = await import("@bound/sandbox");
+		io.log(formatGuestToolLicenses());
 		return 0;
 	}
 	if (!command || command === "--help" || command === "-h") {

@@ -81,6 +81,7 @@ export {
 	heldGuestLayerManifests,
 	readGuestLayerObject,
 } from "./unkernel/guest-layer/transfer";
+export { formatGuestToolLicenses } from "./unkernel/guest-tools";
 export type { HostRelayBlockReason } from "./unkernel/host-allowlist-relay";
 export {
 	bridgeCommandDefinition,
