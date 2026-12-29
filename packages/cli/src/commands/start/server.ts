@@ -63,6 +63,7 @@ import {
 	insertMessageRow,
 	isBackgroundToolWake,
 	listThreadsWithPendingDispatch,
+	readMessageMetadata,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
 	softDelete,
@@ -806,6 +807,35 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		});
 
 		const AUX_CANCELLED_REPORT = "Error: background auxiliary invocation was cancelled by the user";
+		/** Seed metadata holding the text of aux turns that ended while its background work ran. */
+		const STOOD_DOWN_KEY = "background_stood_down";
+		const stoodDownTurns = (seedMessageId: string): Array<{ key: string; text: string }> => {
+			const value = readMessageMetadata(appContext.db, seedMessageId)?.[STOOD_DOWN_KEY];
+			return Array.isArray(value)
+				? value.filter(
+						(t): t is { key: string; text: string } =>
+							typeof t?.key === "string" && typeof t?.text === "string",
+					)
+				: [];
+		};
+		/** Safe to repeat: a turn is recorded once under the key of the claims it ran on. */
+		const recordStoodDownText = (seedMessageId: string, key: string, text: string): void => {
+			const turns = stoodDownTurns(seedMessageId);
+			if (text.trim() === "" || turns.some((t) => t.key === key)) return;
+			writeMessageMetadata(
+				appContext.db,
+				seedMessageId,
+				{ [STOOD_DOWN_KEY]: [...turns, { key, text }] },
+				appContext.siteId,
+			);
+		};
+		/** The errand's report: every stood-down turn's text, then the final one (#1047). */
+		const withStoodDownText = (thread_id: string, content: string): string => {
+			const seed = findBackgroundAuxSeed(appContext.db, thread_id);
+			if (!seed) return content;
+			const earlier = stoodDownTurns(seed.seedMessageId).map((t) => t.text);
+			return [...earlier, content].filter((text) => text.trim() !== "").join("\n\n");
+		};
 		/** Whether a background aux's parent has its result, and how to give it one. */
 		const backgroundAuxReport = (
 			thread_id: string,
@@ -824,9 +854,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			const hasReported = (): boolean =>
 				findPlaceholder()?.delivered === true ||
 				findBackgroundAuxSeed(appContext.db, thread_id)?.reported === true;
-			const finishParent = (content: string, isError: boolean): void => {
+			const finishParent = (reportText: string, isError: boolean): void => {
+				let content = reportText;
 				const placeholder = findPlaceholder();
 				if (!hasReported()) {
+					content = withStoodDownText(thread_id, content);
 					if (
 						placeholder &&
 						!findUnresolvedBackgroundPlaceholder(
@@ -1081,6 +1113,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							);
 							settled = true;
 							const finished = acknowledgeable;
+							// #1047: this turn's text may be the real report, given before the command
+							// ends. It is kept and delivered with the errand's final text.
+							const key = claimedIds.join(",");
+							threadExecutor.settle(thread_id, () =>
+								recordStoodDownText(seed.seedMessageId, key, result.summary),
+							);
 							threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
 							return { claimedIds };
 						}

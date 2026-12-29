@@ -253,3 +253,76 @@ describe("BackgroundToolManager", () => {
 		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(2);
 	});
 });
+
+describe("a background result that cannot be stored (#1047)", () => {
+	/** Updates of a message whose new content matches `pattern` fail while it is set. */
+	function failWrites(pattern: string | null): void {
+		db.run("CREATE TABLE IF NOT EXISTS fail_ctl (pattern TEXT)");
+		db.run(
+			`CREATE TRIGGER IF NOT EXISTS fail_result BEFORE UPDATE ON messages
+			 WHEN EXISTS (SELECT 1 FROM fail_ctl WHERE NEW.content LIKE pattern)
+			 BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
+		);
+		db.run("DELETE FROM fail_ctl");
+		if (pattern !== null) db.run("INSERT INTO fail_ctl (pattern) VALUES (?)", [pattern]);
+	}
+
+	function retryingManager(): BackgroundToolManager {
+		manager.shutdown();
+		manager = new BackgroundToolManager({
+			db,
+			siteId: SITE,
+			eventBus,
+			placeholderPollMs: 5,
+			placeholderWaitMs: 2_000,
+			deliveryAttempts: 4,
+			deliveryRetryMs: 20,
+		});
+		return manager;
+	}
+
+	it("retries the write and wakes the thread once it succeeds", async () => {
+		const tools = retryingManager();
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+		failWrites("%hello%");
+		const deferred = tools.start({
+			threadId: THREAD,
+			callId: "call-retry",
+			toolName: "bms_bash",
+			run: async () => ({ content: "hello", exitCode: 0 }),
+		});
+		persistPlaceholder("call-retry", deferred.metadata ?? {});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(readResult("call-retry").content).toBe("[placeholder]");
+		// Still listed, so an aux that started it does not report yet (#1046).
+		expect(tools.list(THREAD)).toHaveLength(1);
+		failWrites(null);
+		await tools.whenIdle();
+		expect(readResult("call-retry").content).toBe("hello");
+		expect(tools.list()).toHaveLength(0);
+		expect(pendingWakes()).toBe(1);
+		expect(notified).toEqual([THREAD]);
+	});
+
+	it("stores an error after the last attempt, so the thread is not left waiting", async () => {
+		const tools = retryingManager();
+		failWrites("%hello%");
+		const deferred = tools.start({
+			threadId: THREAD,
+			callId: "call-fail",
+			toolName: "bms_bash",
+			run: async () => ({ content: "hello", exitCode: 0 }),
+		});
+		persistPlaceholder("call-fail", deferred.metadata ?? {});
+		await tools.whenIdle();
+		const row = readResult("call-fail");
+		expect(row.content).toContain("could not be stored after 4 attempts");
+		expect(row.content).toContain("disk I/O error");
+		expect(row.exit_code).toBe(1);
+		expect(findBackgroundPlaceholderDeliveryState(db, THREAD, "call-fail")?.delivered).toBe(true);
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(0);
+		expect(pendingWakes()).toBe(1);
+		expect(tools.list()).toHaveLength(0);
+	});
+});

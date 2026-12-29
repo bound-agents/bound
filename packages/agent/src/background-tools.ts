@@ -69,6 +69,12 @@ export interface BackgroundToolManagerDeps {
 	 */
 	placeholderWaitMs?: number;
 	placeholderPollMs?: number;
+	/**
+	 * Attempts to store a result before falling back to an error result (#1047).
+	 * The delay doubles after each failed attempt.
+	 */
+	deliveryAttempts?: number;
+	deliveryRetryMs?: number;
 }
 
 interface Job extends BackgroundToolExecution {
@@ -79,6 +85,8 @@ interface Job extends BackgroundToolExecution {
 
 const DEFAULT_PLACEHOLDER_WAIT_MS = 120_000;
 const DEFAULT_PLACEHOLDER_POLL_MS = 25;
+const DEFAULT_DELIVERY_ATTEMPTS = 5;
+const DEFAULT_DELIVERY_RETRY_MS = 1_000;
 
 /** Shared metadata key stamped on the placeholder row. */
 const BACKGROUND_TOOL_METADATA_KEY = "background_tool";
@@ -87,11 +95,18 @@ export class BackgroundToolManager {
 	private readonly jobs = new Map<string, Job>();
 	private readonly placeholderWaitMs: number;
 	private readonly placeholderPollMs: number;
+	private readonly deliveryAttempts: number;
+	private readonly deliveryRetryMs: number;
+	/** Deliveries whose first write failed and that are waiting to retry (#1047). */
+	private readonly retrying = new Set<Promise<void>>();
+	private stopped = false;
 	private detachCancel: (() => void) | null = null;
 
 	constructor(private readonly deps: BackgroundToolManagerDeps) {
 		this.placeholderWaitMs = deps.placeholderWaitMs ?? DEFAULT_PLACEHOLDER_WAIT_MS;
 		this.placeholderPollMs = deps.placeholderPollMs ?? DEFAULT_PLACEHOLDER_POLL_MS;
+		this.deliveryAttempts = Math.max(1, deps.deliveryAttempts ?? DEFAULT_DELIVERY_ATTEMPTS);
+		this.deliveryRetryMs = deps.deliveryRetryMs ?? DEFAULT_DELIVERY_RETRY_MS;
 	}
 
 	/**
@@ -161,7 +176,6 @@ export class BackgroundToolManager {
 		const job = this.jobs.get(executionId);
 		if (!job || job.settled) return false;
 		job.settled = true;
-		this.jobs.delete(executionId);
 		job.controller.abort(new Error(reason));
 		this.deliver(
 			job,
@@ -192,6 +206,8 @@ export class BackgroundToolManager {
 	shutdown(reason = "interrupted: daemon shutting down"): void {
 		this.detachCancel?.();
 		for (const job of [...this.jobs.values()]) this.cancel(job.id, reason, { interrupted: true });
+		// A delivery still retrying is left to the boot reap, which resolves its placeholder.
+		this.stopped = true;
 	}
 
 	/**
@@ -222,8 +238,8 @@ export class BackgroundToolManager {
 
 	/** Test/shutdown helper: resolves once every current run has delivered. */
 	async whenIdle(): Promise<void> {
-		while (this.jobs.size > 0) {
-			await Promise.all([...this.jobs.values()].map((job) => job.done));
+		while (this.jobs.size > 0 || this.retrying.size > 0) {
+			await Promise.all([...[...this.jobs.values()].map((job) => job.done), ...this.retrying]);
 		}
 	}
 
@@ -255,7 +271,6 @@ export class BackgroundToolManager {
 		await this.waitForPlaceholder(job);
 		if (job.settled) return;
 		job.settled = true;
-		this.jobs.delete(job.id);
 		this.deliver(job, content, outcome.exitCode !== 0, outcome.metadata);
 	}
 
@@ -280,6 +295,11 @@ export class BackgroundToolManager {
 		});
 	}
 
+	/**
+	 * Store the result and wake the thread. A failed write is retried with a doubling
+	 * delay; after the last attempt an error result is stored instead, so the thread
+	 * is not left waiting until a restart (#1047). The job stays listed until then.
+	 */
 	private deliver(
 		job: Job,
 		content: string,
@@ -287,8 +307,63 @@ export class BackgroundToolManager {
 		metadata?: Record<string, unknown>,
 		options: { wake?: boolean; interrupted?: boolean } = {},
 	): void {
-		if (this.placeholder(job)?.delivered) return;
+		const failure = this.tryDeliver(job, content, isError, metadata, options);
+		if (failure === null) {
+			this.jobs.delete(job.id);
+			return;
+		}
+		const retry = this.retryDelivery(job, content, isError, metadata, options, failure).finally(
+			() => {
+				this.jobs.delete(job.id);
+				this.retrying.delete(retry);
+			},
+		);
+		this.retrying.add(retry);
+	}
+
+	private async retryDelivery(
+		job: Job,
+		content: string,
+		isError: boolean,
+		metadata: Record<string, unknown> | undefined,
+		options: { wake?: boolean; interrupted?: boolean },
+		firstFailure: string,
+	): Promise<void> {
+		let failure: string | null = firstFailure;
+		let delay = this.deliveryRetryMs;
+		for (let attempt = 2; attempt <= this.deliveryAttempts && failure !== null; attempt++) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+			delay *= 2;
+			if (this.stopped) return;
+			failure = this.tryDeliver(job, content, isError, metadata, options);
+		}
+		if (failure === null) return;
+		if (this.stopped) return;
+		const fallback = this.tryDeliver(
+			job,
+			`Error: background execution ${job.id} (${job.toolName}) finished, but its result could not be stored after ${this.deliveryAttempts} attempts: ${failure}`,
+			true,
+			undefined,
+			options,
+		);
+		if (fallback !== null) {
+			this.deps.logger?.error(
+				"[background-tools] could not store a background result or its error; the placeholder is resolved at the next restart",
+				{ executionId: job.id, threadId: job.threadId, error: fallback },
+			);
+		}
+	}
+
+	/** One delivery attempt. Null when the result is stored (or already was), else the error. */
+	private tryDeliver(
+		job: Job,
+		content: string,
+		isError: boolean,
+		metadata: Record<string, unknown> | undefined,
+		options: { wake?: boolean; interrupted?: boolean },
+	): string | null {
 		try {
+			if (this.placeholder(job)?.delivered) return null;
 			resolveDeferredToolResult(
 				this.deps.db,
 				job.threadId,
@@ -300,16 +375,20 @@ export class BackgroundToolManager {
 				metadata,
 				{ owner: { executionId: job.id }, ...options },
 			);
-			if (options.wake === false) return;
-			// resolveDeferredToolResult only enqueues the wake; re-drive an idle
-			// thread the same way background aux delivery does (#220).
-			this.deps.eventBus.emit("notify:enqueued", { thread_id: job.threadId });
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
 			this.deps.logger?.error("[background-tools] failed to deliver background result", {
 				executionId: job.id,
 				threadId: job.threadId,
-				error: error instanceof Error ? error.message : String(error),
+				error: message,
 			});
+			return message;
 		}
+		// resolveDeferredToolResult only enqueues the wake; re-drive an idle
+		// thread the same way background aux delivery does (#220).
+		if (options.wake !== false) {
+			this.deps.eventBus.emit("notify:enqueued", { thread_id: job.threadId });
+		}
+		return null;
 	}
 }

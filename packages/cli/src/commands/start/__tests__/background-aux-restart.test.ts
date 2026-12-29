@@ -715,7 +715,8 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		await node.quiet();
 		expect(node.backend.auxTurns).toHaveLength(3);
 		expect(node.backend.auxTurns[2]).toContain("tests passed");
-		expect(parentResult(node.db).content).toBe("report-3");
+		// The turn that ended while the command ran may hold the real report (#1047).
+		expect(parentResult(node.db).content).toBe("report-2\n\nreport-3");
 		expect(node.reports()).toBe(1);
 		expect(parentWakes(node.db)).toEqual(["tool_result"]);
 
@@ -726,7 +727,7 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		await node.quiet();
 		expect(node.backend.auxTurns).toHaveLength(3);
 		expect(node.reports()).toBe(1);
-		expect(parentResult(node.db).content).toBe("report-3");
+		expect(parentResult(node.db).content).toBe("report-2\n\nreport-3");
 	}, 20_000);
 
 	it("delivers the final report when the command fails", async () => {
@@ -735,7 +736,7 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
 		await node.quiet();
 		expect(node.backend.auxTurns[2]).toContain("tests failed");
-		expect(parentResult(node.db).content).toBe("report-3");
+		expect(parentResult(node.db).content).toBe("report-2\n\nreport-3");
 		expect(node.reports()).toBe(1);
 	}, 20_000);
 
@@ -746,7 +747,7 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
 		await node.quiet();
 		expect(node.backend.auxTurns[2]).toContain("cancelled");
-		expect(parentResult(node.db).content).toBe("report-3");
+		expect(parentResult(node.db).content).toBe("report-2\n\nreport-3");
 		expect(node.reports()).toBe(1);
 	}, 20_000);
 
@@ -763,6 +764,7 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		await waitFor(() => parentResult(node.db).delivered === true, "parent has its result");
 		await node.quiet();
 		expect(parentResult(node.db).content).toContain("cancelled by the user");
+		expect(parentResult(node.db).content).toStartWith("report-2\n\n");
 		expect(node.backgroundTools.list(AUX)).toEqual([]);
 		expect(node.backend.auxTurns).toHaveLength(2);
 		expect(node.reports()).toBe(1);
@@ -778,7 +780,7 @@ describe("an aux that ends a turn while its own background command runs (#1046)"
 		expect(commandResult(db)).toContain("interrupted");
 		expect(backend.auxTurns).toHaveLength(1);
 		expect(backend.auxTurns[0]).toContain("interrupted");
-		expect(parentResult(db).content).toBe("report-1");
+		expect(parentResult(db).content).toBe("report-2\n\nreport-1");
 		expect(restarted.reports()).toBe(1);
 	}, 20_000);
 
