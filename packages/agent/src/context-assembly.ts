@@ -2206,11 +2206,13 @@ function assembleContextInner(
 
 	// Stage 7: BUDGET_VALIDATION
 	// Budget pressure check: reduce enrichment caps if headroom < 2,000 tokens.
-	// Use non-history token count (system msgs + tools) so that long threads
-	// with truncation don't permanently trigger budget pressure. History overflow
-	// is handled by truncation — budget pressure should only fire when the
-	// fixed-size context (system prompt, volatile enrichment, tools) genuinely
-	// crowds the window.
+	// Use non-history token count (system prompt + varying tail + tools +
+	// wakeup) so that long threads with truncation don't permanently trigger
+	// budget pressure. History overflow is handled by truncation — budget
+	// pressure should only fire when the fixed-size context genuinely crowds
+	// the window. The system prompt rides beside `assembled`, so it is counted
+	// from the final string (persona, stable subsection, session-frozen block,
+	// model suffix) exactly once (#885).
 	contextualizeSpan.end();
 	const budgetSpan = new DeferredPhaseSpan("context.budget");
 	phases.budget = budgetSpan;
@@ -2218,14 +2220,13 @@ function assembleContextInner(
 	const stage7 = startContextStage(budgetSpan, "context.stage-7-budget-validation");
 	eventOwner.stage = stage7;
 
-	const systemMessageTokens = assembled
-		.filter((m) => m.role === "system")
-		.reduce((sum, m) => sum + tokensForMessage(m), 0);
+	const stablePrefixTokensForBudget = withChildSpan(
+		"context.helper.tokenize-system-prompt",
+		() => countTokens(systemPrompt),
+		{ system_prompt_chars: systemPrompt.length },
+	);
 	const suffixTokens = suffixContent ? countTokens(suffixContent) : 0;
-	// The stable system prompt is not in `assembled`, so the session-frozen
-	// block (part of it) is added explicitly; it is counted exactly once here.
-	const nonHistoryTokens =
-		systemMessageTokens + suffixTokens + toolTokens + frozenSessionTokens + wakeupTokens;
+	const nonHistoryTokens = stablePrefixTokensForBudget + suffixTokens + toolTokens + wakeupTokens;
 	if (contextWindow - nonHistoryTokens < 2000) {
 		budgetPressure = true;
 		// Rebuild the tail with reduced caps (R-VC14). All three sections stay
@@ -2255,13 +2256,8 @@ function assembleContextInner(
 	const toolTokensForBudget = params.toolTokenEstimate ?? 0;
 	// The stable system prompt is sent to the LLM separately from
 	// `assembled` but still counts against the context window on the
-	// backend. Including it here keeps the budget gate honest regardless of
-	// stable-prefix size.
-	const stablePrefixTokensForBudget = withChildSpan(
-		"context.helper.tokenize-system-prompt",
-		() => countTokens(systemPrompt),
-		{ system_prompt_chars: systemPrompt.length },
-	);
+	// backend; `stablePrefixTokensForBudget` (Stage 7) keeps the gate honest
+	// regardless of stable-prefix size. Pressure never edits it.
 	const totalTokens =
 		withChildSpan(
 			"context.helper.sum-history-tokens",
@@ -2799,6 +2795,15 @@ export function rebuildWarmSections(params: {
 			s.name === "volatile-prefix" ||
 			s.name === "session-frozen"
 		) {
+			sections.push(s);
+		}
+	}
+
+	// Cold compression sections (ancient marker, middle digest, errand pin):
+	// their developer messages ride unchanged in the carried prefix, so their
+	// cold token counts still hold (#885). They sit before history as on cold.
+	for (const s of params.cachedSections) {
+		if (s.name === "ancient-marker" || s.name === "middle-digest" || s.name === "errand-pin") {
 			sections.push(s);
 		}
 	}

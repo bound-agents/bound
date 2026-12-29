@@ -4829,14 +4829,21 @@ This skill reviews pull requests.`;
 				);
 			}
 
-			// contextWindow of 4000: non-history (system+volatile) ~400 tokens,
-			// leaving ~3600 for history (> 2000 threshold), so no budget pressure.
-			// But total history ~5000+ tokens exceeds 4000, so truncation fires.
+			// Size the window from the measured fixed costs (system prompt sent
+			// beside the messages, plus the varying tail): 3,000 tokens of headroom
+			// (> 2,000 threshold), so no budget pressure. The history (~5,000+
+			// tokens) still overflows, so truncation fires.
+			const probe = assembleContext({
+				db: debugTestDb,
+				threadId: testThreadId,
+				userId: debugTestUserId,
+			});
+			const fixedTokens = countTokens(probe.systemPrompt) + (probe.volatileTokenEstimate ?? 0);
 			const result = assembleContext({
 				db: debugTestDb,
 				threadId: testThreadId,
 				userId: debugTestUserId,
-				contextWindow: 4000,
+				contextWindow: fixedTokens + 3_000,
 			});
 
 			// Truncation SHOULD happen (many messages, small window)

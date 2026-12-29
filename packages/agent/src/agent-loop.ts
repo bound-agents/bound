@@ -526,6 +526,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 					const warmVolatileStartedAt = performance.now();
 					// Parent the volatile rebuild's helper spans and core reads under the
 					// warm assemble-context span, as the cold path does for assembleContext.
+					// #885: a frame first built under budget pressure keeps its reduced
+					// caps on warm turns, matching the inner-loop refresh.
+					const warmBudgetPressure = cached.budgetPressure ?? false;
 					const volatileContext = context.with(
 						trace.setSpan(context.active(), assembleContextSpan),
 						() =>
@@ -534,6 +537,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 								currentModel: resolvedModelForDebug,
 								relayInfo,
 								assistantMessageText: extractAssistantSeedText(storedMessages),
+								budgetPressure: warmBudgetPressure,
 								nowMs: this.assemblyClock.nowMs(),
 							}),
 					);
@@ -601,7 +605,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 							totalEstimated: estimatedTotal,
 							model: resolvedModelForDebug ?? "unknown",
 							sections: warmSections,
-							budgetPressure: false,
+							budgetPressure: warmBudgetPressure,
 							truncated: 0,
 							cachePath: "warm",
 							cachePathReason: "warm-eligible",
@@ -790,6 +794,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 				debugSections: contextDebug.sections,
 				reduction: contextDebug.reduction,
 				assemblyNowMs,
+				budgetPressure: contextDebug.budgetPressure ?? false,
 				annotationState: result.annotationState,
 			});
 		}

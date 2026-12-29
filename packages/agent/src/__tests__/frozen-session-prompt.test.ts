@@ -204,7 +204,8 @@ describe("frozenSessionPrompt — cold assembly", () => {
 		const tailTokens = probe.volatileTokenEstimate ?? 0;
 		expect(tailTokens).toBeGreaterThan(0);
 		// Headroom without the frozen block sits just above the 2,000 threshold.
-		const contextWindow = tailTokens + 2005;
+		// The system prompt rides beside the messages and counts too (#885).
+		const contextWindow = tailTokens + countTokens(probe.systemPrompt) + 2005;
 		const without = assemble(db, threadId, userId, { contextWindow });
 		expect(without.debug.budgetPressure).toBe(false);
 		const withFrozen = assemble(db, threadId, userId, {

@@ -88,6 +88,11 @@ export interface CachedTurnState {
 	 * cached-state fixtures.
 	 */
 	assemblyNowMs?: number;
+	/**
+	 * #885: whether the cold build ran under budget pressure. Warm turns keep
+	 * the reduced tail caps it chose, as the inner-loop refresh does.
+	 */
+	budgetPressure?: boolean;
 	/** Cold row-converter state, continued only by appended rows. */
 	annotationState?: AnnotationState;
 	/**
