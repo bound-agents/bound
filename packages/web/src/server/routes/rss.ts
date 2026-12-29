@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { cancelTask } from "@bound/agent";
 import {
 	findRssFeedDeletedFlagById,
 	findRssFeedIdByName,
@@ -354,7 +355,8 @@ export function createRssFeedsRoutes(db: Database) {
 				}
 
 				softDelete(db, "rss_feeds", id, siteId);
-				updateRow(db, "tasks", feed.task_id, { status: "cancelled" }, siteId);
+				// Same cancel as the cancel tool: the run loses its claim and stops (#1044).
+				cancelTask(db, feed.task_id, siteId);
 
 				return new Response(null, { status: 204 });
 			} catch (error) {

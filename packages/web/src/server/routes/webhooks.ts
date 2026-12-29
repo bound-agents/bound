@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { cancelTask } from "@bound/agent";
 import {
 	createWebhookBinding,
 	deleteWebhookSecret,
@@ -435,8 +436,8 @@ export function createWebhooksRoutes(db: Database, config: WebhooksRoutesConfig 
 					deleteWebhookSecret(db, siteId, id);
 				});
 
-				// Cancel associated task
-				updateRow(db, "tasks", webhook.task_id, { status: "cancelled" }, siteId);
+				// Cancel the task the way every cancel does: its run loses its claim and stops (#1044).
+				cancelTask(db, webhook.task_id, siteId);
 
 				return new Response(null, { status: 204 });
 			} catch (error) {

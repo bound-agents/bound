@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { cancelTask } from "@bound/agent";
 import {
 	createWebhookBinding,
 	deleteWebhookSecret,
@@ -169,16 +170,8 @@ export function webhookDelete(db: Database, siteId: string, name: string): void 
 		deleteWebhookSecret(db, siteId, webhook.id);
 	});
 
-	// Cancel associated task
-	updateRow(
-		db,
-		"tasks",
-		webhook.task_id,
-		{
-			status: "cancelled",
-		},
-		siteId,
-	);
+	// Cancel through the shared path, so a running copy loses its claim (#1044).
+	cancelTask(db, webhook.task_id, siteId);
 
 	console.log(`Webhook '${name}' deleted.`);
 }

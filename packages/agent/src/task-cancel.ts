@@ -38,7 +38,7 @@ export function registerTaskRunAborter(siteId: string, aborter: RunAborter): () 
 	};
 }
 
-function writeCancel(db: Database, taskId: string, siteId: string): void {
+function writeCancel(db: Database, taskId: string, siteId: string, modifiedAt?: string): void {
 	// One write ends the run's claim as well: a cancelled row holds no lease, so no
 	// refresh, completion, failure or retry on the running host can match it.
 	updateRow(
@@ -53,8 +53,24 @@ function writeCancel(db: Database, taskId: string, siteId: string): void {
 			lease_id: null,
 		},
 		siteId,
-		{ supersede: true },
+		modifiedAt ? { modifiedAt } : { supersede: true },
 	);
+}
+
+/**
+ * The version a restored cancel is stamped with. A run that overturned the
+ * cancel with a heartbeat refresh keeps refreshing until the restore reaches
+ * it, and each refresh may be stamped as late as its own wall clock less
+ * {@link HEARTBEAT_REFRESH_MAX_LAG_MS}. Stamping the restore that far past the
+ * refresh it overturns keeps it newer than the run's next refreshes for that
+ * long, however far ahead the running host's clock is (#1044). A terminal write
+ * is not repeated, so one millisecond past it is enough.
+ */
+function restoreStamp(task: { status: string; modified_at: string }): string | undefined {
+	if (task.status !== "running") return undefined;
+	const stored = Date.parse(task.modified_at);
+	if (!Number.isFinite(stored)) return undefined;
+	return new Date(Math.max(stored + HEARTBEAT_REFRESH_MAX_LAG_MS, Date.now())).toISOString();
 }
 
 export interface CancelOutcome {
@@ -100,7 +116,7 @@ export function reassertCancels(db: Database, siteId: string): number {
 			continue;
 		}
 		if (task.status === "cancelled") continue;
-		writeCancel(db, taskId, siteId);
+		writeCancel(db, taskId, siteId, restoreStamp(task));
 		restored++;
 	}
 	if (kept.size === 0) cancels.delete(siteId);

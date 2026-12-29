@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { cancelTask } from "@bound/agent";
 import {
 	createCheckBinding,
 	deleteCheckBinding,
@@ -117,7 +118,10 @@ export function checkShow(db: Database, name: string): void {
 
 export function checkDelete(db: Database, siteId: string, name: string): void {
 	const check = findCheckByName(db, name);
-	if (!check || !deleteCheckBinding(db, siteId, check.id)) {
+	const cancel = (taskId: string) => {
+		cancelTask(db, taskId, siteId);
+	};
+	if (!check || !deleteCheckBinding(db, siteId, check.id, cancel)) {
 		throw new Error(`Check '${name}' not found.`);
 	}
 	console.log(`Check '${name}' deleted.`);

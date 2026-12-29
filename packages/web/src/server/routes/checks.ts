@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { cancelTask } from "@bound/agent";
 import {
 	CheckValidationError,
 	createCheckBinding,
@@ -127,7 +128,11 @@ export function createChecksRoutes(db: Database, runCheck?: RunCheck) {
 
 		.delete("/:id", (c) => {
 			try {
-				if (!deleteCheckBinding(db, getSiteId(db), c.req.param("id"))) {
+				const siteId = getSiteId(db);
+				const cancel = (taskId: string) => {
+					cancelTask(db, taskId, siteId);
+				};
+				if (!deleteCheckBinding(db, siteId, c.req.param("id"), cancel)) {
 					return c.json({ error: "Check not found" }, 404);
 				}
 				return new Response(null, { status: 204 });

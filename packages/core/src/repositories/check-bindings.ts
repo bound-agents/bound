@@ -330,12 +330,21 @@ export function updateCheckBinding(
 	return true;
 }
 
-/** Soft-deletes the check and cancels its event task. False when not found. */
-export function deleteCheckBinding(db: Database, siteId: string, id: string): boolean {
+/**
+ * Soft-deletes the check and cancels its event task through `cancelTask`, the
+ * agent's cancel path (#1044), so a run in progress loses its claim and stops.
+ * False when not found.
+ */
+export function deleteCheckBinding(
+	db: Database,
+	siteId: string,
+	id: string,
+	cancelTask: (taskId: string) => void,
+): boolean {
 	const check = findCheckById(db, id);
 	if (!check) return false;
 	softDelete(db, "checks", id, siteId);
-	updateRow(db, "tasks", check.task_id, { status: "cancelled" }, siteId);
+	cancelTask(check.task_id);
 	clearTaskWorkspaceBinding(db, check.task_id, siteId);
 	return true;
 }

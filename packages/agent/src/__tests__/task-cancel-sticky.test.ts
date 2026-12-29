@@ -351,6 +351,38 @@ describe("#1032: a cancel from another host survives the running host", () => {
 		expect(row(dbB, id).heartbeat_at).toBe(new Date(T0 + last).toISOString());
 		expect(evictable(dbB)).toHaveLength(0);
 	});
+
+	it("keeps a cancel when the running host's clock is more than 2 minutes ahead (#1044)", () => {
+		const id = randomUUID();
+		const lease = randomUUID();
+		seedTask(dbA, siteA, { id, status: "running", lease });
+		ship(dbA, siteA, dbB);
+		const { a, abort } = runningOnA(id, lease);
+		const skew = 3 * MINUTE;
+
+		at(1_000);
+		cancelTask(dbB, id, siteB);
+		// Each round A refreshes before B's latest write reaches it, then the hosts
+		// exchange changes and B restores its cancel on its next heartbeat tick.
+		let rounds = 0;
+		for (let t = 2_000; t < CANCEL_REASSERT_WINDOW_MS; t += 30_000) {
+			at(t + skew);
+			a.updateHeartbeats();
+			if (abort.signal.aborted) break;
+			ship(dbA, siteA, dbB);
+			ship(dbB, siteB, dbA);
+			at(t + 15_000);
+			reassertCancels(dbB, siteB);
+			rounds++;
+		}
+		ship(dbA, siteA, dbB);
+		ship(dbB, siteB, dbA);
+
+		expect(abort.signal.aborted).toBe(true);
+		expect(rounds).toBeLessThanOrEqual(2);
+		expect(row(dbA, id).status).toBe("cancelled");
+		expect(row(dbB, id).status).toBe("cancelled");
+	});
 });
 
 describe("#1032: a run cancelled on its own host", () => {

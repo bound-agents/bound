@@ -1,6 +1,7 @@
 import type Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createCoreTestDb } from "../../__tests__/test-database";
+import { updateRow } from "../../change-log";
 import {
 	CheckValidationError,
 	createCheckBinding,
@@ -26,6 +27,11 @@ describe("check bindings", () => {
 	beforeEach(() => {
 		db = createCoreTestDb();
 	});
+
+	/** Stand-in for the agent's cancelTask, which core cannot import. */
+	function cancel(taskId: string): void {
+		updateRow(db, "tasks", taskId, { status: "cancelled", lease_id: null }, SITE_ID);
+	}
 
 	afterEach(() => {
 		db.close();
@@ -87,7 +93,7 @@ describe("check bindings", () => {
 		expect(() => createCheckBinding(db, SITE_ID, { name: "disk", command: "df" })).toThrow(
 			"already exists",
 		);
-		expect(deleteCheckBinding(db, SITE_ID, first.checkId)).toBe(true);
+		expect(deleteCheckBinding(db, SITE_ID, first.checkId, cancel)).toBe(true);
 		expect(findCheckDeletedFlagById(db, first.checkId)).toEqual({ deleted: 1 });
 		const second = createCheckBinding(db, SITE_ID, { name: "disk", command: "df -i" });
 		expect(second.checkId).toBe(first.checkId);
@@ -124,13 +130,13 @@ describe("check bindings", () => {
 
 	it("delete soft-deletes and cancels the task; missing id returns false", () => {
 		const { checkId, taskId } = createCheckBinding(db, SITE_ID, { name: "disk", command: "df" });
-		expect(deleteCheckBinding(db, SITE_ID, checkId)).toBe(true);
+		expect(deleteCheckBinding(db, SITE_ID, checkId, cancel)).toBe(true);
 		expect(findCheckById(db, checkId)).toBeNull();
 		const task = db.prepare("SELECT status FROM tasks WHERE id = ?").get(taskId) as {
 			status: string;
 		};
 		expect(task.status).toBe("cancelled");
-		expect(deleteCheckBinding(db, SITE_ID, checkId)).toBe(false);
+		expect(deleteCheckBinding(db, SITE_ID, checkId, cancel)).toBe(false);
 	});
 
 	it("thread finders, list-with-task, and archive blocker see live checks only", () => {
@@ -147,7 +153,7 @@ describe("check bindings", () => {
 		expect(row).not.toHaveProperty("last_output_hash");
 		expect(findThreadArchiveBlocker(db, threadId)).toEqual({ kind: "check", label: "disk" });
 
-		deleteCheckBinding(db, SITE_ID, checkId);
+		deleteCheckBinding(db, SITE_ID, checkId, cancel);
 		expect(findActiveCheckByThreadId(db, threadId)).toBeNull();
 		expect(getCheckWithTaskById(db, checkId)).toBeNull();
 	});
@@ -169,7 +175,7 @@ describe("check bindings", () => {
 		expect(getCheckWithTaskById(db, checkId)?.workspace).toBeNull();
 
 		updateCheckBinding(db, SITE_ID, checkId, { workspace: "again" });
-		deleteCheckBinding(db, SITE_ID, checkId);
+		deleteCheckBinding(db, SITE_ID, checkId, cancel);
 		expect(findTaskWorkspaceBinding(db, taskId)).toBeNull();
 	});
 
