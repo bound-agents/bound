@@ -5,9 +5,11 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	deadLetterExpiredDurableWork,
+	publishConnectedPeers,
 	recordTurn,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
+import { WsTransport, type WsTransportConfig } from "@bound/sync";
 import type { NotifyWakeupPayload } from "../wakeup-routing";
 import {
 	deliverNotificationWakeup,
@@ -36,6 +38,21 @@ function insertSession(db: Database, threadId: string, siteId: string) {
 	db.prepare(
 		"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, deleted, modified_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
 	).run(`conn-${siteId}::${threadId}`, `conn-${siteId}`, threadId, siteId, now, now);
+}
+
+/** The hub's published set of connected peers (#1042), written as a peer would receive it. */
+function insertConnectedPeers(
+	db: Database,
+	hubSiteId: string,
+	peers: string[],
+	at = new Date().toISOString(),
+) {
+	const until = Object.fromEntries(
+		peers.map((p) => [p, new Date(Date.parse(at) + 5 * 60_000).toISOString()]),
+	);
+	db.prepare(
+		"INSERT OR REPLACE INTO cluster_config (key, value, modified_at, deleted) VALUES ('sync.connected_peers', ?, ?, 0)",
+	).run(JSON.stringify({ hub: hubSiteId, at, until }), at);
 }
 
 function getDispatchRows(db: Database, threadId: string): Array<{ event_payload: string }> {
@@ -391,5 +408,279 @@ describe("rerouteStrandedNotifyWakeups", () => {
 		const later = Date.now() + 10 * 60_000;
 		expect(rerouteStrandedNotifyWakeups(db, eventBus, localSite, undefined, later)).toBe(0);
 		expect(getDispatchRows(db, threadId)).toHaveLength(0);
+	});
+
+	it("leaves a wakeup alone while the hub reports its late-heartbeat target connected (#1042)", () => {
+		const later = Date.now() + 10 * 60_000;
+		insertHost(db, "hub-site", "hub", new Date(later).toISOString());
+		insertConnectedPeers(db, "hub-site", ["loop-site"], new Date(later).toISOString());
+		expect(rerouteStrandedNotifyWakeups(db, eventBus, localSite, undefined, later)).toBe(0);
+		expect(claimState()).toBe("pending");
+		expect(getDispatchRows(db, threadId)).toHaveLength(0);
+	});
+});
+
+/**
+ * #1042: heartbeats ride the changelog, so a host whose changelog is backlogged
+ * looks offline to its peers while it is connected and running turns. The hub
+ * publishes the peers it holds sockets for; a host it lists still receives the
+ * thread's wakeups while the hub's own heartbeat is fresh.
+ */
+describe("routeNotificationWakeup to a connected host with a late heartbeat (#1042)", () => {
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	const localSite = "local-site";
+	const threadId = "thread-1042";
+	const payload = { type: "proactive", content: "hello", source_thread: null };
+	const late = () => new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		eventBus = new TypedEventEmitter();
+		insertHost(db, "hub-site", "hub", new Date().toISOString());
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("relays to the session host the hub reports connected", () => {
+		insertHost(db, "session-site", "session-host", late());
+		insertSession(db, threadId, "session-site");
+		insertConnectedPeers(db, "hub-site", ["session-site"]);
+
+		const result = routeNotificationWakeup(db, eventBus, localSite, threadId, payload);
+
+		expect(result).toMatchObject({ delivery: "relayed", targetSiteId: "session-site" });
+		expect(getDispatchRows(db, threadId)).toHaveLength(0);
+	});
+
+	it("relays to the loop host the hub reports connected", () => {
+		insertHost(db, "loop-site", "loop-host", late());
+		recordTurn(
+			db,
+			{
+				thread_id: threadId,
+				model_id: "m",
+				tokens_in: 1,
+				tokens_out: 1,
+				created_at: new Date().toISOString(),
+			},
+			"loop-site",
+		);
+		insertConnectedPeers(db, "hub-site", ["loop-site"]);
+
+		const result = routeNotificationWakeup(db, eventBus, localSite, threadId, payload);
+
+		expect(result).toMatchObject({ delivery: "relayed", targetSiteId: "loop-site" });
+	});
+
+	it("enqueues locally when the hub does not list the late host (#818)", () => {
+		insertHost(db, "session-site", "session-host", late());
+		insertSession(db, threadId, "session-site");
+		insertConnectedPeers(db, "hub-site", ["other-site"]);
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
+		expect(getOutboxRows(db)).toHaveLength(0);
+	});
+
+	it("keeps relaying to a listed host while the hub's own heartbeat is late, as in a hub freeze", () => {
+		db.prepare("UPDATE hosts SET modified_at = ? WHERE site_id = 'hub-site'").run(late());
+		insertHost(db, "session-site", "session-host", late());
+		insertSession(db, threadId, "session-site");
+		insertConnectedPeers(db, "hub-site", ["session-site"]);
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"relayed",
+		);
+	});
+
+	it("enqueues locally when the hub keeps heartbeating but stopped refreshing the list", () => {
+		// A hub rolled back to a build that does not maintain the list.
+		insertHost(db, "session-site", "session-host", late());
+		insertSession(db, threadId, "session-site");
+		insertConnectedPeers(
+			db,
+			"hub-site",
+			["session-site"],
+			new Date(Date.now() - 6 * 60_000).toISOString(),
+		);
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
+	});
+});
+
+/**
+ * #1042 review: the hub must not drop a peer from its connected set the moment
+ * its socket closes, a freeze must not unlist a connected peer on the hub, and
+ * restarts must not extend a departed peer's listing. Each test drives the real
+ * transport, publish and reroute functions on one controlled clock.
+ */
+describe("a wakeup relayed to a connected peer whose socket drops before the ack (#1042)", () => {
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	let transport: WsTransport | undefined;
+	const hubSite = "hub-site";
+	const threadId = "thread-flap";
+	const KEY = new Uint8Array(32).fill(7);
+	const GRACE = 5 * 60_000;
+	const clock = { now: 0 };
+	const payload = {
+		type: "proactive",
+		content: "hello",
+		source_thread: null,
+		notification_id: "n",
+	};
+
+	/** The horizons `hub` last published, read as a restarted hub reads them. */
+	function publishedBy(hub: string): Record<string, number> {
+		const row = db
+			.prepare(
+				"SELECT value FROM cluster_config WHERE key = 'sync.connected_peers' AND deleted = 0",
+			)
+			.get() as { value: string } | null;
+		const value = row
+			? (JSON.parse(row.value) as { hub: string; until: Record<string, string> })
+			: null;
+		if (value?.hub !== hub) return {};
+		return Object.fromEntries(Object.entries(value.until).map(([p, t]) => [p, Date.parse(t)]));
+	}
+
+	function startHub(): WsTransport {
+		transport?.stop();
+		const config = {
+			db,
+			siteId: hubSite,
+			eventBus,
+			isHub: true,
+			connectedPeerGraceMs: GRACE,
+			// Ticks never fire on their own here: a freeze holds them all back.
+			connectedPeersRefreshMs: 3_600_000,
+			now: () => clock.now,
+			onConnectedPeersChange: (horizons: Record<string, number>, nowMs: number) =>
+				publishConnectedPeers(db, hubSite, horizons, nowMs),
+			previouslyConnectedPeers: () => publishedBy(hubSite),
+		} as WsTransportConfig;
+		transport = new WsTransport(config);
+		transport.start();
+		return transport;
+	}
+
+	/** Relay the wakeup to the connected peer and leave it sent but unacknowledged. */
+	function relayUnacked(hub: WsTransport) {
+		hub.addPeer("loop-site", () => true, KEY);
+		const routed = routeNotificationWakeup(db, eventBus, hubSite, threadId, payload);
+		expect(routed).toMatchObject({ delivery: "relayed", targetSiteId: "loop-site" });
+		db.prepare(
+			"UPDATE durable_work SET claim_state = 'transferring' WHERE kind = 'notify_wakeup'",
+		).run();
+	}
+
+	const claimState = () =>
+		(
+			db.prepare("SELECT claim_state FROM durable_work WHERE kind = 'notify_wakeup'").get() as {
+				claim_state: string;
+			}
+		).claim_state;
+	const reroute = () => rerouteStrandedNotifyWakeups(db, eventBus, hubSite, undefined, clock.now);
+
+	beforeEach(() => {
+		clock.now = Date.now();
+		db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		eventBus = new TypedEventEmitter();
+		insertHost(db, hubSite, "hub", new Date(clock.now).toISOString());
+		insertHost(db, "loop-site", "loop-host", new Date(clock.now - 2 * 60 * 60_000).toISOString());
+		recordTurn(
+			db,
+			{
+				thread_id: threadId,
+				model_id: "m",
+				tokens_in: 1,
+				tokens_out: 1,
+				created_at: new Date().toISOString(),
+			},
+			"loop-site",
+		);
+	});
+
+	afterEach(() => {
+		transport?.stop();
+		transport = undefined;
+		db.close();
+	});
+
+	it("leaves the wakeup with its target through a brief disconnect", () => {
+		const hub = startHub();
+		relayUnacked(hub);
+		hub.removePeer("loop-site");
+		expect(reroute()).toBe(0);
+		hub.addPeer("loop-site", () => true, KEY);
+		expect(reroute()).toBe(0);
+		expect(claimState()).toBe("transferring");
+		expect(getDispatchRows(db, threadId)).toHaveLength(0);
+	});
+
+	it.each([
+		["just past the old 121 s margin", 179_000 + 130_000],
+		["past the whole grace period", GRACE + 60_000],
+		["of 20 minutes", 20 * 60_000],
+	])("leaves a connected peer's wakeup alone after a hub freeze %s", (_label, freezeMs) => {
+		// Defect 1: the reroute pass read the set before the overdue refresh rewrote it.
+		const hub = startHub();
+		relayUnacked(hub);
+		clock.now += freezeMs;
+		expect(reroute()).toBe(0);
+		expect(claimState()).toBe("transferring");
+		expect(getDispatchRows(db, threadId)).toHaveLength(0);
+	});
+
+	it("delivers locally once the target stays away to its horizon, and not before", () => {
+		const hub = startHub();
+		relayUnacked(hub);
+		const departed = clock.now;
+		hub.removePeer("loop-site");
+		clock.now = departed + GRACE - 1;
+		expect(reroute()).toBe(0);
+		clock.now = departed + GRACE;
+		expect(reroute()).toBe(1);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
+	});
+
+	it("keeps a listed peer across one hub restart only until its horizon, then falls back", () => {
+		const seen = clock.now;
+		relayUnacked(startHub());
+		transport?.stop(); // the peer's socket dies with the hub
+		clock.now = seen + 60_000;
+		startHub();
+		expect(reroute()).toBe(0);
+		clock.now = seen + GRACE;
+		expect(reroute()).toBe(1);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
+	});
+
+	it("does not let repeated hub restarts extend an offline peer's listing", () => {
+		// Defect 2: each start re-held the previous peers for a fresh grace period.
+		const seen = clock.now;
+		relayUnacked(startHub());
+		transport?.stop();
+		for (const at of [240_000, 290_000, 299_000]) {
+			clock.now = seen + at;
+			startHub();
+			expect(reroute()).toBe(0);
+		}
+		clock.now = seen + GRACE;
+		startHub();
+		expect(reroute()).toBe(1);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
 	});
 });

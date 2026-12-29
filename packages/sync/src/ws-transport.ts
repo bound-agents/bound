@@ -270,6 +270,28 @@ export interface WsTransportConfig {
 	onVaultKeyConflict?: (keyId: string, peerSiteId: string) => void;
 	/** Called when a connection's `credentials` catch-up flag flips (R-CS9). */
 	onCredentialsCatchUpChange?: (peerSiteId: string, complete: boolean) => void;
+	/**
+	 * Hub only: called with each listed peer's horizon (ms on this host's clock)
+	 * so every host can tell a connected host whose heartbeat is behind in the
+	 * changelog from an offline one (#1042). A connected peer's horizon is now plus
+	 * {@link connectedPeerGraceMs}; a departed peer keeps the horizon its last sight
+	 * gave it. Called at start, when a new peer connects, on every
+	 * {@link connectedPeersRefreshMs} tick, and on `connected_peers:refresh`, so a
+	 * failed write is retried and horizons keep moving. Never called during shutdown.
+	 */
+	onConnectedPeersChange?: (horizons: Record<string, number>, nowMs: number) => void;
+	/**
+	 * Hub only: the horizons this hub last published, read at {@link WsTransport.start}.
+	 * A restarted hub keeps each peer only until that horizon, so restarts never
+	 * extend a departed peer's listing.
+	 */
+	previouslyConnectedPeers?: () => Record<string, number>;
+	/** How long after the hub's last sight a peer stays listed. Default 5 minutes. */
+	connectedPeerGraceMs?: number;
+	/** How often the hub re-announces the connected set. Default 1 minute. */
+	connectedPeersRefreshMs?: number;
+	/** Clock for connected-peer horizons; tests inject one. Default `Date.now`. */
+	now?: () => number;
 }
 
 interface SpoolBackoffState {
@@ -812,6 +834,19 @@ export class WsTransport {
 	private changelogContinuations = new Map<string, ReturnType<typeof setTimeout>>();
 	/** True between {@link start} and {@link stop}; backoff retries arm only while running. */
 	private running = false;
+	/** Hub only: departed peers still listed, with the horizon their last sight gave them (#1042). */
+	private departedPeers = new Map<string, number>();
+	/** Hub only: re-announces the connected set so horizons keep moving (#1042). */
+	private connectedPeersRefreshTimer: ReturnType<typeof setInterval> | null = null;
+	private connectedPeersRefreshListener: (() => void) | null = null;
+	/** Matches `CLIENT_SESSION_HOST_STALE_MS`, the window wakeup routing trusts a heartbeat for. */
+	private static readonly CONNECTED_PEER_GRACE_MS = 5 * 60_000;
+	/**
+	 * A connected peer's published horizon is at least grace − refresh (4 minutes)
+	 * ahead of the hub's clock at every write, so a spoke keeps listing it through
+	 * a hub freeze plus sync lag of up to that long.
+	 */
+	private static readonly CONNECTED_PEERS_REFRESH_MS = 60_000;
 	private static readonly SPOOL_BACKOFF_INITIAL_MS = 200;
 	private static readonly SPOOL_BACKOFF_MAX_MS = 5_000;
 	private static readonly SPOOL_REFUSAL_SUMMARY_MS = 30_000;
@@ -1214,6 +1249,10 @@ export class WsTransport {
 			credentials: freshCredentialsCatchUpState(),
 		});
 		if (!replacesExistingPeer) recordActiveConnection("server", 1);
+		// A peer back within its grace period is still listed; the next tick moves
+		// its horizon, so a brief drop and reconnect writes nothing (#1042).
+		const wasDeparted = this.departedPeers.delete(peerSiteId);
+		if (!replacesExistingPeer && !wasDeparted) this.announceConnectedPeers();
 		// The replaced socket will never answer requests sent on it (#306).
 		if (replacedPeer) {
 			this.clearRecoveryTransfer(replacedPeer);
@@ -1230,6 +1269,43 @@ export class WsTransport {
 		// R-CS9: both peers send their ring immediately after the authenticated
 		// handshake (addPeer is only ever called post-handshake).
 		this.startVaultKeySync(peerSiteId);
+	}
+
+	/**
+	 * Tell the hub's listener each listed peer's horizon (#1042): now plus the
+	 * grace period for a connected peer, the stored horizon for a departed one.
+	 * Departed peers whose horizon has passed are dropped. Never throws.
+	 */
+	private announceConnectedPeers(): void {
+		if (!this.config.isHub || !this.config.onConnectedPeersChange || !this.running) return;
+		const nowMs = this.config.now?.() ?? Date.now();
+		const horizons: Record<string, number> = {};
+		for (const [peerSiteId, until] of this.departedPeers) {
+			if (until > nowMs) horizons[peerSiteId] = until;
+			else this.departedPeers.delete(peerSiteId);
+		}
+		const graceMs = this.config.connectedPeerGraceMs ?? WsTransport.CONNECTED_PEER_GRACE_MS;
+		for (const peerSiteId of this.peerConnections.keys()) horizons[peerSiteId] = nowMs + graceMs;
+		try {
+			this.config.onConnectedPeersChange(horizons, nowMs);
+		} catch (error) {
+			this.config.logger?.warn("WsTransport connected-peers announcement failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * Keep a departed peer listed until `until`: its last sight plus the grace
+	 * period. A peer whose socket dropped may already hold work it accepted before
+	 * the ack was lost; unlisting it at once lets the sender pull that work back and
+	 * run it a second time (#1042). Writes nothing: the published horizon from the
+	 * last tick covers the peer until the next tick publishes this one.
+	 */
+	private holdDepartedPeer(peerSiteId: string, until: number): void {
+		if (!this.config.isHub || !this.config.onConnectedPeersChange) return;
+		const held = this.departedPeers.get(peerSiteId);
+		if (held === undefined || until > held) this.departedPeers.set(peerSiteId, until);
 	}
 
 	/** Whether an authenticated connection to `peerSiteId` is currently registered. */
@@ -1249,6 +1325,14 @@ export class WsTransport {
 		this.removeRecoveryWaiter(peerSiteId);
 		const removedPeer = this.peerConnections.delete(peerSiteId);
 		if (removedPeer) recordActiveConnection("server", -1);
+		// Shutdown writes nothing: the restarted hub re-reads the published horizons.
+		if (removedPeer && this.running) {
+			this.holdDepartedPeer(
+				peerSiteId,
+				(this.config.now?.() ?? Date.now()) +
+					(this.config.connectedPeerGraceMs ?? WsTransport.CONNECTED_PEER_GRACE_MS),
+			);
+		}
 		// R-CS9: a disconnect resets credentials catch-up for this link.
 		if (peer) this.resetCredentialsCatchUp(peer);
 		// Settle consistency requests sent on this connection now, not at their
@@ -1572,6 +1656,8 @@ export class WsTransport {
 	 * - relay:outbox-written events trigger immediate relay send for connected hub
 	 */
 	start(): void {
+		// A second start would register every listener and timer twice.
+		if (this.running) return;
 		this.changelogWrittenListener = (event) => {
 			// Query the full changelog entry from the database
 			const entry = findChangeLogEntryByHlc<ChangeLogEntry>(this.config.db, event.hlc);
@@ -1606,6 +1692,37 @@ export class WsTransport {
 		// handlers; this timer covers the no-reconnect window. 30s matches the
 		// transfer window without hammering the DB.
 		this.running = true;
+		// A restarted hub keeps each previously listed peer only until the horizon it
+		// last published, capped at one grace period from now, so repeated restarts
+		// never extend a listing (#1042).
+		if (this.config.isHub && this.config.onConnectedPeersChange) {
+			const nowMs = this.config.now?.() ?? Date.now();
+			const cap = nowMs + (this.config.connectedPeerGraceMs ?? WsTransport.CONNECTED_PEER_GRACE_MS);
+			const previous = this.config.previouslyConnectedPeers?.() ?? {};
+			for (const [peerSiteId, until] of Object.entries(previous)) {
+				if (!this.peerConnections.has(peerSiteId) && until > nowMs) {
+					this.holdDepartedPeer(peerSiteId, Math.min(until, cap));
+				}
+			}
+		}
+		this.announceConnectedPeers();
+		if (this.config.isHub && this.config.onConnectedPeersChange) {
+			// Rewrite on every tick so a connected peer's horizon stays at least
+			// grace − refresh ahead, and retry a write that failed. A reroute pass
+			// emits connected_peers:refresh before it reads, so the hub's own reroute
+			// sees fresh horizons however long a freeze held this timer back (#1042).
+			if (this.connectedPeersRefreshTimer) clearInterval(this.connectedPeersRefreshTimer);
+			this.connectedPeersRefreshTimer = setInterval(
+				() => this.announceConnectedPeers(),
+				this.config.connectedPeersRefreshMs ?? WsTransport.CONNECTED_PEERS_REFRESH_MS,
+			);
+			(this.connectedPeersRefreshTimer as { unref?: () => void }).unref?.();
+			if (this.connectedPeersRefreshListener) {
+				this.config.eventBus.off("connected_peers:refresh", this.connectedPeersRefreshListener);
+			}
+			this.connectedPeersRefreshListener = () => this.announceConnectedPeers();
+			this.config.eventBus.on("connected_peers:refresh", this.connectedPeersRefreshListener);
+		}
 		this.staleDurableWorkSweepTimer = setInterval(() => {
 			try {
 				this.sweepAndRedriveStaleDurableWork();
@@ -1646,6 +1763,15 @@ export class WsTransport {
 			this.staleDurableWorkSweepTimer = null;
 		}
 		this.running = false;
+		if (this.connectedPeersRefreshTimer) {
+			clearInterval(this.connectedPeersRefreshTimer);
+			this.connectedPeersRefreshTimer = null;
+		}
+		if (this.connectedPeersRefreshListener) {
+			this.config.eventBus.off("connected_peers:refresh", this.connectedPeersRefreshListener);
+			this.connectedPeersRefreshListener = null;
+		}
+		this.departedPeers.clear();
 		this.backfillStopGeneration++;
 		for (const peerSiteId of [...this.spoolBackoff.keys()]) this.clearSpoolBackoff(peerSiteId);
 		for (const peerSiteId of [...this.changelogContinuations.keys()]) {

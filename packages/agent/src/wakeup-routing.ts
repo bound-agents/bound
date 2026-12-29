@@ -7,6 +7,7 @@ import {
 	enqueueNotification,
 	findHostRoutingRowById,
 	findLatestTurnHostForThread,
+	isHostReachable,
 	listClientSessionSiteIdsByThreadId,
 	listUndeliveredPeerDurableWorkByKind,
 	takeUndeliveredDurableWork,
@@ -181,12 +182,22 @@ function resolveWakeupHost(
 	if (sessionHost) return sessionHost;
 	const sessionSites = listClientSessionSiteIdsByThreadId(db, threadId);
 	if (sessionSites.some((s) => s.site_id === localSiteId)) return null;
+	// A session host the hub reports connected keeps its wakeups while its
+	// heartbeat is behind in the changelog (#1042).
+	for (const { site_id } of sessionSites) {
+		const host = liveHost(db, site_id, CLIENT_SESSION_HOST_STALE_MS);
+		if (host) return host;
+	}
 	const loopSite = findLatestTurnHostForThread(db, threadId);
 	if (!loopSite || loopSite === localSiteId) return null;
 	return liveHost(db, loopSite, CLIENT_SESSION_HOST_STALE_MS);
 }
 
-/** The host row when its heartbeat is within `staleMs`, else null. */
+/**
+ * The host row when it can be reached: its heartbeat is within `staleMs`, or the
+ * hub reports it connected while its heartbeat is behind in the changelog
+ * (#1042). Null for a host that is neither, which is really offline.
+ */
 function liveHost(
 	db: Database,
 	siteId: string,
@@ -194,14 +205,13 @@ function liveHost(
 	nowMs = Date.now(),
 ): EligibleHost | null {
 	const host = findHostRoutingRowById(db, siteId);
-	const ts = host?.modified_at ?? host?.online_at;
-	if (!host || !ts || new Date(ts).getTime() < nowMs - staleMs) return null;
+	if (!host || !isHostReachable(db, siteId, nowMs, staleMs)) return null;
 	return host;
 }
 
 /**
  * Pull back `notify_wakeup` relay rows this host never handed off whose
- * target host has stopped heartbeating, and deliver them locally (#818).
+ * target host is no longer reachable, and deliver them locally (#818).
  * Without this a wakeup routed to a loop host that then died would never run
  * anywhere.
  *
@@ -226,6 +236,10 @@ export function rerouteStrandedNotifyWakeups(
 	nowMs = Date.now(),
 ): number {
 	let delivered = 0;
+	// On the hub this republishes connected peers before they are read, so a
+	// freeze that held back the refresh timer cannot unlist a connected peer
+	// here (#1042).
+	eventBus.emit("connected_peers:refresh", {});
 	const expiredSince = new Date(nowMs - 2 * staleMs).toISOString();
 	const rows = listUndeliveredPeerDurableWorkByKind(db, "notify_wakeup", localSiteId, expiredSince);
 	for (const row of rows) {

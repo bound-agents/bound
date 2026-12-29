@@ -39,6 +39,13 @@ export {
 	UNIFIED_CONFIG_BASENAME,
 } from "./config-loader";
 export {
+	CONNECTED_PEERS_KEY,
+	isHostReachable,
+	listHubConnectedPeers,
+	publishConnectedPeers,
+	readPublishedConnectedPeers,
+} from "./connected-peers";
+export {
 	BUCKET_DIGEST_MAX_AGE_MS,
 	type BucketDigestRefresh,
 	type BucketScopeCursor,

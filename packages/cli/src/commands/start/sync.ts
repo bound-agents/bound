@@ -5,6 +5,8 @@
 
 import type { AppContext, VaultKeyRingManager } from "@bound/core";
 import {
+	publishConnectedPeers,
+	readPublishedConnectedPeers,
 	reconcileSyncRecoveryLocalState,
 	setChangelogEventBus,
 	setDurableWorkEventBus,
@@ -91,6 +93,14 @@ export async function initSync(
 					...(credentials.vaultKeyRing && { vaultKeyRing: credentials.vaultKeyRing }),
 					...(credentials.onVaultKeyConflict && {
 						onVaultKeyConflict: credentials.onVaultKeyConflict,
+					}),
+					// The hub publishes its connected peers so every host can tell a connected
+					// host whose heartbeat is behind in the changelog from an offline one (#1042).
+					...(!syncConfig.hub && {
+						onConnectedPeersChange: (horizons: Record<string, number>, nowMs: number) =>
+							publishConnectedPeers(appContext.db, appContext.siteId, horizons, nowMs),
+						previouslyConnectedPeers: () =>
+							readPublishedConnectedPeers(appContext.db, appContext.siteId),
 					}),
 				});
 				// Enable push-on-write for the changelog and the durable-work spool.
