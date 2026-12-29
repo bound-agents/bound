@@ -24,7 +24,7 @@ export {
 // for delegation range segments (R-UD11).
 export { getConfirmedSyncWatermark, getPeerCursor, updatePeerCursor } from "./peer-cursor.js";
 // Pruning
-export { drainFreelistOnStartup, startPruningLoop } from "./pruning.js";
+export { startPruningLoop } from "./pruning.js";
 // Optional pre-shared keys (#403)
 export { buildPskMap, generateLocalPsk, LOCAL_PSK_FILE, loadLocalPsk } from "./psk.js";
 // Reducers and column cache

@@ -1,17 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { applyDurableWorkSchema, insertDurableWork } from "@bound/core";
 import { HLC_ZERO } from "@bound/shared";
-import {
-	determinePruningMode,
-	drainFreelistOnStartup,
-	pruneChangeLog,
-	runIncrementalVacuum,
-	startPruningLoop,
-} from "../pruning.js";
+import { determinePruningMode, pruneChangeLog, startPruningLoop } from "../pruning.js";
 import { addRecoveryFixtureSchema } from "./recovery-fixture.js";
 
 describe("pruning", () => {
@@ -240,97 +231,6 @@ describe("pruning", () => {
 			expect(pruneChangeLog(db, determinePruningMode(db))).toEqual({ deleted: 0 });
 			expect(db.query("SELECT COUNT(*) FROM change_log").values()).toEqual([[100002]]);
 		});
-
-		it("incremental_vacuum reclaims freed pages after pruning", () => {
-			// Insert enough data to create free pages when deleted
-			for (let i = 1; i <= 1000; i++) {
-				const counter = i.toString(16).padStart(4, "0");
-				const hlc = `2026-03-22T10:00:00.000Z_${counter}_site-a`;
-				const largeData = JSON.stringify({ payload: "x".repeat(500) });
-				db.query(
-					"INSERT INTO change_log (hlc, table_name, row_id, site_id, timestamp, row_data) VALUES (?, ?, ?, ?, ?, ?)",
-				).run(hlc, "semantic_memory", `row-${i}`, "site-a", "2026-03-22T10:00:00Z", largeData);
-			}
-
-			// Set up peer confirming all events
-			db.query("INSERT INTO sync_state (peer_site_id, last_confirmed) VALUES (?, ?)").run(
-				"peer-1",
-				"2026-03-22T10:00:00.000Z_ffff_site-a",
-			);
-
-			// Prune all entries
-			const result = pruneChangeLog(db, "multi-host");
-			expect(result.deleted).toBe(1000);
-
-			// runIncrementalVacuum should run without error
-			// (in-memory DBs don't have freelist pages, but verifies the call is valid)
-			expect(() => {
-				runIncrementalVacuum(db);
-			}).not.toThrow();
-		});
-	});
-
-	describe("runIncrementalVacuum", () => {
-		it("executes without error on a database", () => {
-			expect(() => {
-				runIncrementalVacuum(db);
-			}).not.toThrow();
-		});
-
-		it("accepts a custom page count", () => {
-			expect(() => {
-				runIncrementalVacuum(db, 16384);
-			}).not.toThrow();
-		});
-	});
-
-	describe("drainFreelistOnStartup", () => {
-		it("does nothing when freelist is below threshold", () => {
-			const logs: string[] = [];
-			const logger = { info: (msg: string) => logs.push(msg) } as any;
-			drainFreelistOnStartup(db, logger);
-			expect(logs.length).toBe(0);
-		});
-
-		it("executes without error on a file-backed database", () => {
-			// `/tmp` is not a real path on Windows except via Git Bash mapping;
-			// use `tmpdir()` for portability.
-			const tmpPath = join(tmpdir(), `drain-test-${randomUUID()}.db`);
-			const fileDb = new Database(tmpPath);
-			fileDb.run("PRAGMA journal_mode = WAL");
-			fileDb.run("PRAGMA auto_vacuum = INCREMENTAL");
-			fileDb.run("VACUUM");
-
-			fileDb.run("CREATE TABLE test_data (id INTEGER PRIMARY KEY, payload TEXT)");
-			// Batch the inserts in a single transaction: 5000 individual statements
-			// is 5000 WAL fsyncs, which on a slow Windows CI filesystem blew past the
-			// 30s timeout (observed 30909ms). One transaction is one fsync and keeps
-			// the same ~5MB churn, so the freelist still exceeds the 1000-page drain
-			// threshold and drainFreelistOnStartup's reclaim path is still exercised.
-			const insertMany = fileDb.transaction(() => {
-				for (let i = 0; i < 5000; i++) {
-					fileDb.run("INSERT INTO test_data (payload) VALUES (?)", ["x".repeat(1000)]);
-				}
-			});
-			insertMany();
-			fileDb.run("DELETE FROM test_data");
-
-			const logs: string[] = [];
-			const logger = { info: (msg: string) => logs.push(msg) } as any;
-
-			expect(() => {
-				drainFreelistOnStartup(fileDb, logger);
-			}).not.toThrow();
-
-			fileDb.close();
-			try {
-				require("node:fs").unlinkSync(tmpPath);
-				require("node:fs").unlinkSync(`${tmpPath}-wal`);
-				require("node:fs").unlinkSync(`${tmpPath}-shm`);
-			} catch {}
-			// 5MB of data churn + VACUUM on Windows filesystems can exceed the
-			// default 5s per-test timeout; allow up to 30s.
-		}, 30000);
 	});
 
 	describe("startPruningLoop dead-letter retention sweep", () => {

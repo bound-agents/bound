@@ -15,7 +15,6 @@ import type {
 	WsSyncClient as WsSyncClientType,
 	WsTransport as WsTransportType,
 } from "@bound/sync";
-import { timeStep } from "./phase-timing.js";
 import { findKeyringHubSiteId } from "./relay.js";
 
 export interface SyncResult {
@@ -162,10 +161,9 @@ export async function initSync(
 	// Change-log pruning runs in both single-host and multi-host modes.
 	let pruningHandle: { stop: () => void } | null = null;
 	try {
-		const { startPruningLoop, drainFreelistOnStartup } = await import("@bound/sync");
-		timeStep(appContext.logger, "freelist drain", () =>
-			drainFreelistOnStartup(appContext.db, appContext.logger),
-		);
+		const { startPruningLoop } = await import("@bound/sync");
+		// #1039: freelist reclamation runs in bounded background passes owned by the
+		// pruning loop, so startup never waits for it.
 		pruningHandle = startPruningLoop(appContext.db, 300_000, appContext.logger);
 		appContext.logger.info("[sync] Change-log pruning started (5m interval)");
 	} catch (error) {
