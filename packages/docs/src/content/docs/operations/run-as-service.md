@@ -480,7 +480,8 @@ BOUND_ROLLOUT_HOOK='docker run -d --rm -v /var/run/docker.sock:/var/run/docker.s
 In this example, `upgrade.sh` pulls `ghcr.io/example/bound:$BOUND_ROLLOUT_TAG`, runs
 `docker compose -f /srv/bound/compose.yml up -d --no-deps bound`, waits for the new container to
 stay healthy, and writes the outcome (or rolls back to the previous image and writes `"ok": false`
-if it fails).
+if it fails). After a healthy upgrade it removes the obsolete images it owns and keeps the
+rollback image, so repeated rollouts do not fill the disk.
 
 The image must stamp the release version into the build, because the rollout gate checks each
 host's reported release version; a source-built `dev` image never matches a target. For a complete
