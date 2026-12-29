@@ -139,6 +139,7 @@ import { createTerminalSessions } from "./terminal.js";
 import {
 	createWsTransportHolderStubs,
 	type WsTransportHolder,
+	whenWsTransportHolderWired,
 } from "./wire-ws-transport-holder.js";
 
 const getTracer = () => trace.getTracer("bound.web");
@@ -797,6 +798,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					handshakeTimeoutMs: wsConfig.handshake_timeout_ms,
 				},
 				wsTransportHolder,
+				wsTransportReady: whenWsTransportHolderWired(wsTransportHolder),
 			});
 			if (syncServer) {
 				await syncServer.start();

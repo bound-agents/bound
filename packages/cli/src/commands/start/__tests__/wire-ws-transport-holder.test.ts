@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { createWsTransportHolderStubs, wireWsTransportHolder } from "../wire-ws-transport-holder";
+import {
+	createWsTransportHolderStubs,
+	whenWsTransportHolderWired,
+	wireWsTransportHolder,
+} from "../wire-ws-transport-holder";
 
 /**
  * Regression tests for the #253 spool wedge: the hub's wsTransport holder was
@@ -91,6 +95,32 @@ describe("wireWsTransportHolder", () => {
 		partial.handleSpoolTransfer = undefined;
 
 		expect(() => wireWsTransportHolder(holder, partial as never)).toThrow(/handleSpoolTransfer/);
+	});
+
+	it("resolves whenWsTransportHolderWired only after wiring completes", async () => {
+		const holder = createWsTransportHolderStubs();
+		let wired = false;
+		const waiting = whenWsTransportHolderWired(holder).then(() => {
+			wired = true;
+		});
+		await Bun.sleep(5);
+		expect(wired).toBe(false);
+		wireWsTransportHolder(holder, makeSpyTransport().transport);
+		await waiting;
+		expect(wired).toBe(true);
+		await whenWsTransportHolderWired(holder);
+	});
+
+	it("leaves whenWsTransportHolderWired pending when wiring fails its assertion", async () => {
+		const holder = createWsTransportHolderStubs();
+		const partial = { ...(makeSpyTransport().transport as Record<string, unknown>) };
+		partial.addPeer = undefined;
+		expect(() => wireWsTransportHolder(holder, partial as never)).toThrow(/addPeer/);
+		const outcome = await Promise.race([
+			whenWsTransportHolderWired(holder).then(() => "wired"),
+			Bun.sleep(5).then(() => "pending"),
+		]);
+		expect(outcome).toBe("pending");
 	});
 });
 

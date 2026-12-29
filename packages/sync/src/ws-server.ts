@@ -195,6 +195,13 @@ export interface WsServerConfig {
 	 * Default 64.
 	 */
 	maxPendingHandshakes?: number;
+	/**
+	 * Resolves once `wsTransport` can take peers. A verified handshake waits for
+	 * it before replying, so a peer that connects while the host is still
+	 * starting is activated late instead of hitting an unwired transport. The
+	 * handshake timeout still applies. Omit when `wsTransport` is ready at once.
+	 */
+	transportReady?: Promise<void>;
 	logger?: Logger;
 	idleTimeout?: number; // seconds, default 120
 	backpressureLimit?: number; // bytes, default 2097152 (2MB)
@@ -360,6 +367,10 @@ export function createWsHandlers(config: WsServerConfig): {
 			clearHandshakeTimer(ws);
 			ws.close(closeCodeFor(result.error), "Handshake rejected");
 			return;
+		}
+		if (config.transportReady) {
+			await config.transportReady;
+			if (closedSockets.has(ws)) return;
 		}
 		const { peerSiteId, fingerprint, sessionKey, responseFrame, peerSpki, psk } = result.value;
 		// Verification yields. Do not activate a handshake using superseded credentials.

@@ -123,6 +123,34 @@ function isUnwiredStub(value: unknown): boolean {
 	);
 }
 
+type WiredSignal = { promise: Promise<void>; resolve: () => void };
+
+const holderWired = new WeakMap<WsTransportHolder, WiredSignal>();
+
+function wiredSignal(holder: WsTransportHolder): WiredSignal {
+	let signal = holderWired.get(holder);
+	if (!signal) {
+		let resolve = () => {};
+		const promise = new Promise<void>((r) => {
+			resolve = r;
+		});
+		signal = { promise, resolve };
+		holderWired.set(holder, signal);
+	}
+	return signal;
+}
+
+/**
+ * Resolves when `wireWsTransportHolder` has wired `holder`. The sync listener
+ * starts before sync init builds the `WsTransport`, so a peer that completes
+ * its handshake in that window waits on this instead of calling the throwing
+ * `addPeer` placeholder. Never resolves for a holder that is never wired; the
+ * handshake timeout closes such a socket.
+ */
+export function whenWsTransportHolderWired(holder: WsTransportHolder): Promise<void> {
+	return wiredSignal(holder).promise;
+}
+
 /**
  * How a not-yet-wired holder method should behave when invoked.
  *
@@ -243,4 +271,5 @@ export function wireWsTransportHolder(
 				.join(", ")}. The WsTransport instance does not implement them.`,
 		);
 	}
+	wiredSignal(holder).resolve();
 }

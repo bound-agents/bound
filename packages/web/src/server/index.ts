@@ -93,6 +93,8 @@ export interface SyncAppConfig {
 		continueConsistencyStream: (siteId: string) => void;
 		handleVaultKeySync?: (siteId: string, payload: unknown) => void;
 	} | null;
+	/** Resolves once `wsTransportHolder` is wired; verified handshakes wait for it. */
+	wsTransportReady?: Promise<void>;
 }
 
 export async function createWebApp(

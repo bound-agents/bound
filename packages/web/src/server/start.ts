@@ -245,6 +245,7 @@ export async function createSyncServer(
 			backpressureLimit: config.wsConfig?.backpressureLimit,
 			handshakeTimeoutMs: config.wsConfig?.handshakeTimeoutMs,
 			wsTransport: config.wsTransportHolder ?? undefined,
+			transportReady: config.wsTransportReady,
 		}),
 	);
 

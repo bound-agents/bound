@@ -377,6 +377,92 @@ function rawSocket(url: string): Promise<{ ws: WebSocket; closed: Promise<number
 	});
 }
 
+/** Mirrors the CLI's deferred holder: every method throws until it is wired. */
+function unwiredUntil(calls: Call[], isWired: () => boolean) {
+	return new Proxy(
+		{},
+		{
+			get:
+				(_t, name) =>
+				(...args: unknown[]) => {
+					const method = String(name);
+					if (!isWired()) {
+						if (method === "supportsRecoveryPages" || method === "supportsRecoveryProof") {
+							return false;
+						}
+						throw new Error(`ws transport method called before wiring: ${method}`);
+					}
+					calls.push({ name: method, args });
+					return undefined;
+				},
+		},
+	);
+}
+
+describe("WS sync before the hub transport is wired", () => {
+	it("holds an authenticated peer until the transport is ready, then activates it once", async () => {
+		const net = await mesh(2);
+		const [hub, spoke] = net.hosts;
+		const hubCalls: Call[] = [];
+		const errors: string[] = [];
+		let wired = false;
+		const ready = Promise.withResolvers<void>();
+		const connectionManager = new WsConnectionManager();
+		const handlers = createWsHandlers({
+			connectionManager,
+			keyManager: net.managers[0],
+			wsTransport: unwiredUntil(hubCalls, () => wired) as any,
+			transportReady: ready.promise,
+			logger: {
+				error: (msg: string) => errors.push(msg),
+				warn: () => {},
+				info: () => {},
+				debug: () => {},
+			} as any,
+		});
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async (req, srv) =>
+				(await handlers.handleUpgrade(req, srv)) ?? new Response("upgraded"),
+			websocket: handlers.websocket,
+		});
+		cleanups.push(() => server.stop(true));
+
+		const spokeCalls: Call[] = [];
+		let disconnects = 0;
+		const client = new WsSyncClient({
+			hubUrl: `http://127.0.0.1:${server.port}`,
+			privateKey: spoke.privateKey,
+			siteId: spoke.siteId,
+			keyManager: net.managers[1],
+			hubSiteId: hub.siteId,
+			wsTransport: recorder(spokeCalls) as any,
+		});
+		client.onDisconnected = () => {
+			disconnects++;
+		};
+		cleanups.push(() => client.close());
+		await client.connect();
+		await Bun.sleep(400);
+
+		// Nothing touched the unwired transport, and the peer is not registered yet.
+		expect(errors).toEqual([]);
+		expect(connectionManager.has(spoke.siteId)).toBe(false);
+		expect(disconnects).toBe(0);
+
+		wired = true;
+		ready.resolve();
+		await until(() => connectionManager.has(spoke.siteId) && client.connected);
+
+		expect(errors).toEqual([]);
+		expect(disconnects).toBe(0);
+		expect(hubCalls.filter((c) => c.name === "addPeer").map((c) => c.args[0])).toEqual([
+			spoke.siteId,
+		]);
+	});
+});
+
 describe("WS sync on mlkem1024-mldsa87 (end to end)", () => {
 	it("hub rechecks credentials before accepting an in-flight handshake", async () => {
 		const env = await startHub();
