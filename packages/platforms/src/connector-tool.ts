@@ -514,9 +514,15 @@ async function handleDetach(
 		return "Error: detach refused: the calling thread's owner could not be established";
 	}
 	// A handle the caller may not reach reads exactly like a missing one, so
-	// detach never confirms that another user's subscription exists.
+	// detach never confirms that another user's subscription exists. Detach
+	// cancels the handle's task, so an agent caller needs the same standing as
+	// `cancel`: the task's owner must be an identity it acts for (#891). An
+	// operator sees every handle but detaches only system and own ones.
 	const handle = getConnectorHandle(ctx.db, handleId);
-	if (!handle || !mayAccessHandle(ctx, acting, handle.task_id)) {
+	const mayDetach =
+		handle !== null &&
+		(ctx.caller === undefined || acting.identities.has(handleOwner(ctx, handle.task_id)));
+	if (!handle || !mayDetach) {
 		return `Error: handle '${handleId}' not found`;
 	}
 

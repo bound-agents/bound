@@ -1,4 +1,4 @@
-import { findTaskInfraBinding, type TaskInfraBinding } from "@bound/core";
+import { findTaskInfraBinding, findThreadOwnerId, type TaskInfraBinding } from "@bound/core";
 import { UNCANCELLABLE_TASK_TYPES } from "@bound/shared";
 import { z } from "zod";
 import { type CancelOutcome, cancelRefusal, cancelTask } from "../task-cancel";
@@ -64,10 +64,17 @@ export function createCancelTool(ctx: ToolContext): RegisteredTool {
 				if (input.background_id) {
 					const manager = ctx.backgroundTools;
 					if (!manager) return "Error: background execution is not available on this host";
+					const missing = `Error: no in-flight background execution with id ${input.background_id} on this host`;
+					// An execution belongs to the owner of the thread it runs for; the
+					// task rule decides who may stop it, and a foreign id reads as missing (#891).
+					const job = manager.list().find((j) => j.id === input.background_id);
+					if (!job) return missing;
+					const jobOwner = findThreadOwnerId(ctx.db, job.threadId);
+					if (!taskMutationAuthorizer(ctx)({ owner_user_id: jobOwner })) return missing;
 					// Read before cancelling: the cancel replaces the waiting result (#1052).
 					const finished = manager.resultPending(input.background_id);
 					if (!manager.cancel(input.background_id, "cancelled via the cancel tool")) {
-						return `Error: no in-flight background execution with id ${input.background_id} on this host`;
+						return missing;
 					}
 					return finished
 						? `Background execution ${input.background_id} had already finished; its result was not stored yet and has been discarded`

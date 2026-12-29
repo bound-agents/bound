@@ -15,6 +15,10 @@ describe("archive tool", () => {
 		ctx = {
 			db,
 			siteId: "test-site",
+			// The calling thread is system-owned, as for a heartbeat (seeded below),
+			// on a host whose operator is user-1, the owner of the seeded threads.
+			threadId: "system-caller",
+			operatorUserId: "user-1",
 			eventBus: {
 				on: () => {},
 				off: () => {},
@@ -28,6 +32,22 @@ describe("archive tool", () => {
 				error: () => {},
 			},
 		};
+		const seededAt = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id: "system-caller",
+				user_id: "system",
+				interface: "scheduler",
+				host_origin: "test-host",
+				created_at: seededAt,
+				last_message_at: seededAt,
+				modified_at: seededAt,
+				deleted: 0,
+			},
+			"test-site",
+		);
 	});
 
 	afterEach(() => {
@@ -498,6 +518,98 @@ describe("archive tool", () => {
 			expect(result).toBe(
 				"No archivable threads matched the criteria (1 skipped — bound to a live connector, webhook, RSS feed, or active task)",
 			);
+		});
+	});
+
+	describe("ownership (#891)", () => {
+		const old = () => new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+		function thread(id: string, userId: string, at = old()) {
+			insertRow(
+				db,
+				"threads",
+				{
+					id,
+					user_id: userId,
+					interface: "web",
+					host_origin: "test-host",
+					title: id,
+					created_at: at,
+					last_message_at: at,
+					modified_at: at,
+					deleted: 0,
+				},
+				ctx.siteId,
+			);
+		}
+		const deleted = (id: string) =>
+			(db.prepare("SELECT deleted FROM threads WHERE id = ?").get(id) as { deleted: number })
+				.deleted;
+		const as = (threadId: string) =>
+			createArchiveTool({ ...ctx, threadId, operatorUserId: "user-op" });
+
+		beforeEach(() => {
+			const now = new Date().toISOString();
+			thread("alice-caller", "user-alice", now);
+			thread("bob-caller", "user-bob", now);
+			thread("op-caller", "user-op", now);
+			thread("alice-old", "user-alice");
+			thread("bob-old", "user-bob");
+			thread("system-old", "system");
+		});
+
+		it("answers another user's thread exactly like a missing one and keeps it", async () => {
+			const foreign = await as("bob-caller").execute({ thread_id: "alice-old" });
+			const missing = await as("bob-caller").execute({ thread_id: "nope" });
+			expect(foreign).toBe("Error: Thread not found: alice-old");
+			expect(missing).toBe("Error: Thread not found: nope");
+			expect(deleted("alice-old")).toBe(0);
+		});
+
+		it("never names another user's blocking task", async () => {
+			const ts = old();
+			insertRow(
+				db,
+				"tasks",
+				{
+					id: "task-alice",
+					type: "cron",
+					status: "pending",
+					trigger_spec: "{}",
+					created_at: ts,
+					thread_id: "alice-old",
+					owner_user_id: "user-alice",
+					run_count: 0,
+					no_history: 0,
+					require_success: 0,
+					alert_threshold: 3,
+					consecutive_failures: 0,
+					event_depth: 0,
+					no_quiescence: 0,
+					allow_fallback: 0,
+					modified_at: ts,
+					deleted: 0,
+				},
+				ctx.siteId,
+			);
+			const out = await as("bob-caller").execute({ thread_id: "alice-old" });
+			expect(out).toBe("Error: Thread not found: alice-old");
+			expect(out).not.toContain("task-alice");
+		});
+
+		it("lets a user archive their own thread and sweeps only their own", async () => {
+			const out = await as("alice-caller").execute({ older_than: "7d" });
+			expect(out).toBe("Archived 1 thread(s)");
+			expect(deleted("alice-old")).toBe(1);
+			expect(deleted("bob-old")).toBe(0);
+			expect(deleted("system-old")).toBe(0);
+		});
+
+		it("lets the operator archive system and own threads but not another user's", async () => {
+			const out = await as("op-caller").execute({ older_than: "7d" });
+			expect(out).toBe("Archived 1 thread(s)");
+			expect(deleted("system-old")).toBe(1);
+			expect(deleted("alice-old")).toBe(0);
+			expect(deleted("bob-old")).toBe(0);
 		});
 	});
 });

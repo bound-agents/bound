@@ -144,14 +144,27 @@ describe("connector detach and channels ownership", () => {
 		expect(liveCount("connector_handles")).toBe(2);
 	});
 
-	it("lets a user detach their own subscription and the operator detach anyone's", async () => {
+	it("lets a user detach their own subscription and the operator detach a system one", async () => {
 		const own = handleIdOf(await attach(alice, "1"));
-		const bobHandle = handleIdOf(await attach(bob, "2"));
+		const sysHandle = handleIdOf(await attach(operator, "2"));
 		expect(await run(alice, { action: "detach", handle_id: own })).toStartWith("Detached:");
-		expect(await run(operator, { action: "detach", handle_id: bobHandle })).toStartWith(
+		expect(await run(operator, { action: "detach", handle_id: sysHandle })).toStartWith(
 			"Detached:",
 		);
 		expect(liveCount("connector_handles")).toBe(0);
+	});
+
+	it("refuses an operator's detach of another user's handle the way cancel refuses its task (#891)", async () => {
+		const bobHandle = handleIdOf(await attach(bob, "2"));
+		expect(await run(operator, { action: "detach", handle_id: bobHandle })).toBe(
+			`Error: handle '${bobHandle}' not found`,
+		);
+		expect(liveCount("connector_handles")).toBe(1);
+		expect(liveCount("tasks")).toBe(1);
+		// The operator still sees the binding, as before.
+		expect(await run(operator, { action: "channels", server_name: "discord" })).toContain(
+			bobHandle,
+		);
 	});
 
 	it("shows a non-operator only their own bindings", async () => {

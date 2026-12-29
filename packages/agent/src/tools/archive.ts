@@ -1,11 +1,12 @@
 import {
-	findLiveThreadIdById,
+	findLiveThreadById,
 	findThreadArchiveBlocker,
 	listLiveThreadIdsOlderThan,
 	softDelete,
 	type ThreadArchiveBlocker,
 } from "@bound/core";
 import { z } from "zod";
+import { taskMutationAuthorizer } from "../task-ownership.js";
 import type { RegisteredTool, ToolContext } from "../types";
 import { defineToolSchema } from "./tool-schema";
 
@@ -80,12 +81,17 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 			try {
 				const threadId = input.thread_id;
 				const olderThan = input.older_than;
+				// A thread is archived only by a caller the task rule lets change its
+				// owner's work; anything else reads as missing and is never named (#891).
+				const mayChange = taskMutationAuthorizer(ctx);
+				const mayArchive = (thread: { user_id: string }) =>
+					mayChange({ owner_user_id: thread.user_id });
 
 				// Archive a specific thread
 				if (threadId) {
-					const existing = findLiveThreadIdById(ctx.db, threadId);
+					const existing = findLiveThreadById(ctx.db, threadId);
 
-					if (!existing) {
+					if (!existing || !mayArchive(existing)) {
 						return `Error: Thread not found: ${threadId}`;
 					}
 
@@ -106,7 +112,7 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 					const cutoffTime = cutoffDate.toISOString();
 
 					// Find threads not modified since cutoff
-					const threads = listLiveThreadIdsOlderThan(ctx.db, cutoffTime);
+					const threads = listLiveThreadIdsOlderThan(ctx.db, cutoffTime).filter(mayArchive);
 
 					if (threads.length === 0) {
 						return "No threads matched the criteria";
