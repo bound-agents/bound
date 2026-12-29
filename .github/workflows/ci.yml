@@ -436,15 +436,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Balanced against the job logs from runs 51445168895 and 51268001370.
+        # Balanced against per-package JUnit times from runs 52429300657,
+        # 52434188041 and 52435737149 (#1041). Predicted Unit tests time on the
+        # slowest of those runs: agent 21.9 min, sync 21.5, cli 22.4; job setup
+        # adds about 2. cli alone takes up to ~22.4 min, so a fourth shard would
+        # not lower the slowest shard without splitting the cli package.
         # The Lint job checks this matrix against the workspace on every run.
         include:
-          - shard: agent-web
-            packages: shared agent web
-          - shard: sync-less
-            packages: sync less
-          - shard: remaining
-            packages: core sandbox llm loop platforms client cli scripts docs
+          - shard: agent
+            packages: shared agent web core
+          - shard: sync
+            packages: sync less sandbox platforms llm client scripts
+          - shard: cli
+            packages: cli loop docs
     env:
       BOUND_WINDOWS_CI_RUNTIME: restore
       BOUND_LOWBOX_HELPER: ${{ github.workspace }}\dist\bound-lowbox.exe

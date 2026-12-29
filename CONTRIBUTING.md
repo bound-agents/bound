@@ -106,7 +106,8 @@ serially and uploads a distinct `junit-test-results-windows-2022-<shard>` artifa
 
 When adding a workspace package, assign it to exactly one Windows shard in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and add it to the Linux/macOS test list.
-The Lint job rejects missing, unknown, and duplicate Windows assignments.
+The Lint job rejects missing, unknown, and duplicate Windows assignments. Balance shards by the
+per-package `time` in those JUnit artifacts; `cli` is the slowest package and has a shard of its own.
 
 ## Critical Invariants
 
