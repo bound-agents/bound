@@ -474,6 +474,29 @@ jobs:
           STAGING: ghcr.io/${{ github.repository }}:attest-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          # Keep in sync with verify_tag in "Publish official image tags".
+          # A digest that is read and differs gets 5 reads 2 s apart (GHCR
+          # staleness), then fails. A failed or empty read is an outage: 12
+          # reads with 2-30 s backoff (about 4 min), then fails with the
+          # registry's last error. A mismatch never spends the outage budget.
+          verify_tag() {
+            local tag="$1" expected="$2" published err errfile stale=0 errors=0 delay=2
+            errfile="$(mktemp)"
+            while :; do
+              if published="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2>"$errfile")" && [ -n "$published" ]; then
+                [ "$published" = "$expected" ] && return 0
+                stale=$((stale + 1))
+                if [ "$stale" -lt 5 ]; then sleep 2; continue; fi
+                echo "::error::$tag digest mismatch: expected $expected, got $published"
+                return 1
+              fi
+              errors=$((errors + 1))
+              if [ "$errors" -lt 12 ]; then sleep "$delay"; delay=$((delay * 2 > 30 ? 30 : delay * 2)); continue; fi
+              err="$(sed '/^[[:space:]]*$/d' "$errfile" | tail -n 1)"
+              echo "::error::$tag could not be read after $errors attempts: ${err:-inspect returned no digest}"
+              return 1
+            done
+          }
           for target in linux-amd64 linux-arm64; do
             digest="$(cat "digests/image-digest-${target}")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid $target digest"; exit 1; }
@@ -487,13 +510,8 @@ jobs:
           expected="sha256:$computed"
           [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid staging preview digest"; exit 1; }
           docker buildx imagetools create -t "$STAGING" "$REPO@$AMD64" "$REPO@$ARM64"
-          digest=""
-          for attempt in 1 2 3 4 5; do
-            digest="$(docker buildx imagetools inspect "$STAGING" --format '{{.Manifest.Digest}}' 2>/dev/null)" || digest=""
-            [ "$digest" = "$expected" ] && break
-            [ "$attempt" -eq 5 ] || sleep 2
-          done
-          [ "$digest" = "$expected" ] || { echo "::error::staging manifest digest mismatch: expected $expected, got $digest"; exit 1; }
+          verify_tag "$STAGING" "$expected"
+          digest="$expected"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Attest multi-arch manifest
@@ -516,15 +534,24 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
+          # Same retry policy as the staging step's verify_tag; keep in sync.
           verify_tag() {
-            local tag="$1" expected="$2" published
-            for attempt in 1 2 3 4 5; do
-              published="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2>/dev/null)" || published=""
-              [ "$published" = "$expected" ] && return 0
-              [ "$attempt" -eq 5 ] || sleep 2
+            local tag="$1" expected="$2" published err errfile stale=0 errors=0 delay=2
+            errfile="$(mktemp)"
+            while :; do
+              if published="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2>"$errfile")" && [ -n "$published" ]; then
+                [ "$published" = "$expected" ] && return 0
+                stale=$((stale + 1))
+                if [ "$stale" -lt 5 ]; then sleep 2; continue; fi
+                echo "::error::$tag digest mismatch: expected $expected, got $published"
+                return 1
+              fi
+              errors=$((errors + 1))
+              if [ "$errors" -lt 12 ]; then sleep "$delay"; delay=$((delay * 2 > 30 ? 30 : delay * 2)); continue; fi
+              err="$(sed '/^[[:space:]]*$/d' "$errfile" | tail -n 1)"
+              echo "::error::$tag could not be read after $errors attempts: ${err:-inspect returned no digest}"
+              return 1
             done
-            echo "::error::$tag digest mismatch: expected $expected, got $published"
-            return 1
           }
           for arch in amd64 arm64; do
             platform="$(cat "digests/image-digest-linux-${arch}")"

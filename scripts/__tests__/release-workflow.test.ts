@@ -63,7 +63,9 @@ function assertPublisher(job: Job): void {
 		run.indexOf("create --prefer-index=false -t"),
 	);
 	expect(run).toContain('"$published" = "$expected"');
-	expect(run).toContain('"$attempt" -eq 5');
+	expect(run).toContain('"$stale" -lt 5');
+	expect(run).toContain('"$errors" -lt 12');
+	expect(run).not.toContain("2>/dev/null");
 }
 
 function needsOf(job: Job): string[] {
@@ -609,7 +611,7 @@ describe.skipIf(process.platform === "win32" || Bun.which("bash") === null)(
 		const stale = `sha256:${"a".repeat(64)}`;
 		const platform = `sha256:${"b".repeat(64)}`;
 
-		function stage(mode: "recover" | "exhaust"): {
+		function stage(mode: "recover" | "exhaust" | "error" | "always-error"): {
 			code: number;
 			calls: string;
 			output: string;
@@ -630,6 +632,7 @@ if [[ " $* " == *" --dry-run "* ]]; then printf '%s' '${body}'; exit 0; fi
 if [[ " $* " == *" inspect "* ]]; then
   count=$(cat "$COUNT" 2>/dev/null || printf 0)
   count=$((count + 1)); printf '%s' "$count" > "$COUNT"
+  if [[ "$MODE" == "always-error" || ( "$MODE" == "error" && "$count" -le 7 ) ]]; then echo 'ERROR: unexpected status from HEAD request: 503 Service Unavailable' >&2; exit 1; fi
   if [[ "$MODE" == "exhaust" || "$count" -le 2 ]]; then printf '%s\\n' '${stale}'; else printf '%s\\n' '${expected}'; fi
 fi
 `,
@@ -679,6 +682,22 @@ fi
 			expect(r.calls.match(/ -t /g)?.length).toBe(1); // staging tag only
 			expect(r.digest).toBe("");
 		});
+
+		test("rides out registry errors past the stale-read budget", () => {
+			const r = stage("error");
+			expect(r.code, r.output).toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(8);
+			expect(r.digest).toBe(`digest=${expected}\n`);
+		});
+
+		test("a persistent registry error fails with the registry's message, not a mismatch", () => {
+			const r = stage("always-error");
+			expect(r.code).not.toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(12);
+			expect(r.output).toContain("503 Service Unavailable");
+			expect(r.output).not.toContain("digest mismatch");
+			expect(r.digest).toBe("");
+		});
 	},
 );
 
@@ -694,7 +713,12 @@ describe.skipIf(process.platform === "win32" || Bun.which("bash") === null)(
 		const platform = digest(platformBody);
 		const index = digest(indexBody);
 
-		function publish(mode: string): { code: number; calls: string; output: string } {
+		function publish(mode: string): {
+			code: number;
+			calls: string;
+			output: string;
+			sleeps: number[];
+		} {
 			const dir = mkdtempSync(join(tmpdir(), "image-publish-"));
 			try {
 				const digests = join(dir, "digests");
@@ -713,6 +737,8 @@ if [[ " $* " == *" --dry-run "* ]]; then
 elif [[ " $* " == *" inspect "* ]]; then
   count=$(cat "$COUNT" 2>/dev/null || printf 0)
   count=$((count + 1)); printf '%s' "$count" > "$COUNT"
+  if [[ "$MODE" == "always-error" || ( "$MODE" == "error" && "$count" -le 7 ) ]]; then echo 'ERROR: unexpected status from HEAD request: 503 Service Unavailable' >&2; exit 1; fi
+  if [[ "$MODE" == "empty" ]]; then exit 0; fi
   if [[ "$MODE" == "stale" && "$count" -le 2 ]] || [[ "$MODE" == "always-stale" ]]; then printf '%s\\n' 'sha256:stale';
   elif [[ " $* " == *"-amd64"* || " $* " == *"-arm64"* ]]; then printf '%s\\n' '${platform}';
   else printf '%s\\n' '${index}'; fi
@@ -721,7 +747,7 @@ fi
 				);
 				chmodSync(docker, 0o755);
 				const sleep = join(dir, "sleep");
-				writeFileSync(sleep, "#!/bin/sh\nexit 0\n");
+				writeFileSync(sleep, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${join(dir, "sleeps")}'\n`);
 				chmodSync(sleep, 0o755);
 				const calls = join(dir, "calls");
 				const proc = Bun.spawnSync(["bash", "-c", script], {
@@ -742,6 +768,13 @@ fi
 					code: proc.exitCode ?? -1,
 					calls: readFileSync(calls, "utf8"),
 					output: `${proc.stdout.toString()}${proc.stderr.toString()}`,
+					sleeps: (() => {
+						try {
+							return readFileSync(join(dir, "sleeps"), "utf8").trim().split("\n").map(Number);
+						} catch {
+							return [];
+						}
+					})(),
 				};
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
@@ -769,7 +802,33 @@ fi
 			const r = publish("always-stale");
 			expect(r.code).not.toBe(0);
 			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(5);
+			expect(r.output).toContain("digest mismatch: expected");
+			expect(r.output).toContain("got sha256:stale");
 			expect(r.calls).not.toContain(" -t ghcr.io/o/r:0.0.346 ");
+		});
+		test("retries an unreadable tag past five reads and then publishes", () => {
+			const r = publish("error");
+			expect(r.code, r.output).toBe(0);
+			expect(r.calls).toContain(" -t ghcr.io/o/r:latest ");
+			expect(r.sleeps.slice(0, 7)).toEqual([2, 4, 8, 16, 30, 30, 30]);
+		});
+		test("gives up on a persistent registry error within a bound and prints the error", () => {
+			const r = publish("always-error");
+			expect(r.code).not.toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(12);
+			expect(r.sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(300);
+			expect(r.output).toContain(
+				"::error::ghcr.io/o/r:v0.0.346-amd64 could not be read after 12 attempts: ERROR: unexpected status from HEAD request: 503 Service Unavailable",
+			);
+			expect(r.output).not.toContain("digest mismatch");
+			expect(r.calls).not.toContain(" -t ghcr.io/o/r:v0.0.346-arm64 ");
+		});
+		test("an empty successful read counts as unreadable, not as a mismatch", () => {
+			const r = publish("empty");
+			expect(r.code).not.toBe(0);
+			expect(r.calls.match(/imagetools inspect/g)?.length).toBe(12);
+			expect(r.output).toContain("inspect returned no digest");
+			expect(r.output).not.toContain("digest mismatch");
 		});
 	},
 );
