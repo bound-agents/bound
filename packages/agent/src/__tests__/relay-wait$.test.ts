@@ -389,7 +389,8 @@ describe("createRelayWait$", () => {
 		const { params: baseParams } = createHostsAndParams(2);
 		const aborted$ = new Subject<void>();
 
-		// Run with short timeout for testing
+		// Short enough to keep the test quick, long enough that the reply below
+		// lands well inside the second host's own window on a loaded runner.
 		const promise = firstValueFrom(
 			createRelayWait$(
 				{
@@ -400,23 +401,27 @@ describe("createRelayWait$", () => {
 				},
 				baseParams,
 				aborted$,
-				{ timeoutMs: 50 },
+				{ timeoutMs: 1_000 },
 			),
 			{ defaultValue: { content: "cancelled", retriable: false } },
 		);
 
-		// Let first host timeout
-		await new Promise((resolve) => setTimeout(resolve, 100));
-
-		// Now send result for second host
-		// Query the new durable request row created for the second host
-		const outboxEntries = db
-			.prepare("SELECT id, target_site_id FROM durable_work WHERE kind = 'tool_call'")
-			.all() as Array<{
-			id: string;
-			target_site_id: string;
-		}>;
-		const secondHostOutboxId = outboxEntries.find((e) => e.target_site_id === "host-1")?.id;
+		// Reply as soon as the first host times out and the second host's durable
+		// request row appears, rather than after a fixed sleep that races its timeout.
+		const findSecondHostRequest = () =>
+			(
+				db
+					.prepare(
+						"SELECT id FROM durable_work WHERE kind = 'tool_call' AND target_site_id = 'host-1'",
+					)
+					.get() as { id: string } | null
+			)?.id;
+		const deadline = Date.now() + 4_000;
+		let secondHostOutboxId = findSecondHostRequest();
+		while (!secondHostOutboxId && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			secondHostOutboxId = findSecondHostRequest();
+		}
 		expect(secondHostOutboxId).toBeDefined();
 
 		if (secondHostOutboxId) {
