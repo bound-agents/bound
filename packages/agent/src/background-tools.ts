@@ -20,6 +20,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
 	findBackgroundPlaceholderDeliveryState,
+	findLatestThreadCancelNoticeAt,
 	listUnresolvedBackgroundToolPlaceholders,
 	resolveDeferredToolResult,
 } from "@bound/core";
@@ -266,24 +267,45 @@ export class BackgroundToolManager {
 	/**
 	 * Resolve this host's placeholders whose execution is not live in this
 	 * process (left behind by a crash or restart). Returns how many.
+	 *
+	 * A placeholder older than the thread's newest cancel notice belongs to a
+	 * thread its user cancelled before the restart, whose cancellation result may
+	 * not have been stored (#1057). It gets a cancellation error and no wake, so
+	 * the thread stays asleep. The notice is a separate row the cancel route
+	 * writes, so it can be durable when the result write was failing.
 	 */
 	reapOrphans(): number {
 		const live = new Set(this.jobs.keys());
+		const cancelNotices = new Map<string, string | null>();
 		let reaped = 0;
 		for (const row of listUnresolvedBackgroundToolPlaceholders(this.deps.db, this.deps.siteId)) {
 			if (live.has(row.execution_id)) continue;
+			if (!cancelNotices.has(row.thread_id)) {
+				cancelNotices.set(
+					row.thread_id,
+					findLatestThreadCancelNoticeAt(this.deps.db, row.thread_id, this.deps.siteId),
+				);
+			}
+			const cancelledAt = cancelNotices.get(row.thread_id) ?? null;
+			const cancelled = cancelledAt !== null && cancelledAt >= row.created_at;
 			resolveDeferredToolResult(
 				this.deps.db,
 				row.thread_id,
 				row.call_id,
-				`Error: background execution ${row.execution_id} was interrupted before it finished (the daemon restarted). Re-run the command if its result is still needed.`,
+				cancelled
+					? `Error: background execution ${row.execution_id} was stopped because the thread was cancelled (the daemon restarted before its cancellation was stored).`
+					: `Error: background execution ${row.execution_id} was interrupted before it finished (the daemon restarted). Re-run the command if its result is still needed.`,
 				true,
 				this.deps.siteId,
 				this.deps.eventBus,
 				undefined,
-				{ owner: { executionId: row.execution_id }, interrupted: true },
+				{
+					owner: { executionId: row.execution_id },
+					interrupted: true,
+					...(cancelled ? { wake: false } : {}),
+				},
 			);
-			this.deps.eventBus.emit("notify:enqueued", { thread_id: row.thread_id });
+			if (!cancelled) this.deps.eventBus.emit("notify:enqueued", { thread_id: row.thread_id });
 			reaped++;
 		}
 		return reaped;

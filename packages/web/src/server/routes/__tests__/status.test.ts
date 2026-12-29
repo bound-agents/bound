@@ -204,12 +204,17 @@ describe("status routes", () => {
 			expect(await res.json()).toEqual({ cancelled: true, thread_id: "t1" });
 			expect(emitted).toEqual({ thread_id: "t1" });
 			// A developer-role cancel message was persisted.
-			const msg = db.query("SELECT role, content FROM messages WHERE thread_id = ?").get("t1") as {
+			const msg = db
+				.query("SELECT role, content, metadata FROM messages WHERE thread_id = ?")
+				.get("t1") as {
 				role: string;
 				content: string;
+				metadata: string | null;
 			};
 			expect(msg.role).toBe("developer");
 			expect(msg.content).toContain("Agent cancelled by user");
+			// The boot reap counts only this site's notices (#1057).
+			expect(JSON.parse(msg.metadata ?? "null")).toEqual({ thread_cancel: { site_id: SITE } });
 		});
 
 		it("says whether a run was stopped here, counting a turn that waits for client calls (#987)", async () => {

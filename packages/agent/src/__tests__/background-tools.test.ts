@@ -4,8 +4,10 @@ import { randomUUID } from "node:crypto";
 import {
 	applySchema,
 	countBackgroundToolCallsByThread,
+	enqueueMessage,
 	findBackgroundPlaceholderDeliveryState,
 	insertRow,
+	threadCancelNoticeMetadata,
 } from "@bound/core";
 import { isDeferredToolResult } from "@bound/loop";
 import { MAX_TOOL_RESULT_BYTES, TypedEventEmitter } from "@bound/shared";
@@ -394,6 +396,7 @@ describe("a background result that cannot be stored (#1047)", () => {
 		failWrites("%");
 		const id = startHello(tools, "call-cc-tc");
 		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(tools.resultPending(id)).toBe(true);
 		expect(tools.cancel(id, "cancelled via the cancel tool")).toBe(true);
 		expect(tools.cancelThread(THREAD)).toBe(1);
 		failWrites(null);
@@ -439,6 +442,131 @@ describe("a background result that cannot be stored (#1047)", () => {
 		expect(Date.now() - started).toBeLessThan(1_000);
 		// Left to the boot reap, as before.
 		expect(readResult("call-stop").content).toBe("[placeholder]");
+		expect(pendingWakes()).toBe(0);
+	});
+
+	/** The notice the cancel route stores on the thread after it stops the thread's work. */
+	function storeCancelNotice(
+		createdAt = new Date().toISOString(),
+		opts: { site?: string | null; hostName?: string } = {},
+	): void {
+		const site = opts.site === undefined ? SITE : opts.site;
+		insertRow(
+			db,
+			"messages",
+			{
+				id: randomUUID(),
+				thread_id: THREAD,
+				role: "developer",
+				content: `Agent cancelled by user on host ${opts.hostName ?? "test-host"}`,
+				model_id: null,
+				tool_name: null,
+				created_at: createdAt,
+				modified_at: createdAt,
+				host_origin: opts.hostName ?? "test-host",
+				deleted: 0,
+				exit_code: null,
+				metadata: site === null ? null : threadCancelNoticeMetadata(site),
+			},
+			site ?? SITE,
+		);
+	}
+
+	/** Shut down while the cancellation waits to be stored, then boot a new manager (#1057). */
+	async function restartAfterUnsavedCancel(callId: string): Promise<BackgroundToolManager> {
+		const tools = retryingManager();
+		failWrites("%");
+		startHello(tools, callId);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(tools.cancelThread(THREAD)).toBe(1);
+		storeCancelNotice();
+		tools.shutdown();
+		await tools.whenIdle();
+		expect(readResult(callId).content).toBe("[placeholder]");
+		failWrites(null);
+		manager = new BackgroundToolManager({ db, siteId: SITE, eventBus });
+		return manager;
+	}
+
+	it("a thread cancelled before a restart stays asleep when its cancellation was not stored (#1057)", async () => {
+		const restarted = await restartAfterUnsavedCancel("call-unsaved");
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+		expect(restarted.reapOrphans()).toBe(1);
+		const row = readResult("call-unsaved");
+		expect(row.content).toContain("thread was cancelled");
+		expect(row.exit_code).toBe(1);
+		expect(findBackgroundPlaceholderDeliveryState(db, THREAD, "call-unsaved")?.delivered).toBe(
+			true,
+		);
+		expect(countBackgroundToolCallsByThread(db, THREAD)).toBe(0);
+		expect(pendingWakes()).toBe(0);
+		expect(notified).toEqual([]);
+	});
+
+	it("a user message sent after the unsaved cancel still runs the thread (#1057)", async () => {
+		const restarted = await restartAfterUnsavedCancel("call-unsaved-msg");
+		enqueueMessage(db, "user-msg-after-cancel", THREAD);
+		expect(restarted.reapOrphans()).toBe(1);
+		expect(readResult("call-unsaved-msg").content).toContain("thread was cancelled");
+		const queued = db
+			.query(
+				"SELECT json_extract(payload, '$.event_type') AS type FROM durable_work WHERE kind = 'dispatch_message' AND claim_state = 'pending'",
+			)
+			.all() as Array<{ type: string }>;
+		expect(queued.map((q) => q.type)).toEqual(["user_message"]);
+	});
+
+	it("a cancel notice older than the command does not keep its interruption from waking the thread (#1057)", () => {
+		storeCancelNotice(new Date(Date.now() - 60_000).toISOString());
+		persistPlaceholder("call-after-old-cancel", {
+			background_tool: { execution_id: "bg-dead-2", tool: "bms_bash" },
+		});
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+		expect(manager.reapOrphans()).toBe(1);
+		expect(readResult("call-after-old-cancel").content).toContain("interrupted");
+		expect(pendingWakes()).toBe(1);
+		expect(notified).toEqual([THREAD]);
+	});
+
+	it("a newer cancel notice from another host does not keep the interruption from waking the thread (#1057)", () => {
+		persistPlaceholder("call-peer-cancel", {
+			background_tool: { execution_id: "bg-dead-3", tool: "bms_bash" },
+		});
+		// The peer's clock runs ahead, or its cancel never reached this host's command.
+		storeCancelNotice(new Date(Date.now() + 60_000).toISOString(), {
+			site: "other-site",
+			hostName: "other-host",
+		});
+		const notified: string[] = [];
+		eventBus.on("notify:enqueued", (e) => notified.push(e.thread_id));
+		expect(manager.reapOrphans()).toBe(1);
+		expect(readResult("call-peer-cancel").content).toContain("interrupted");
+		expect(pendingWakes()).toBe(1);
+		expect(notified).toEqual([THREAD]);
+	});
+
+	it("a newer cancel notice without a recorded site wakes the thread as before (#1057)", () => {
+		persistPlaceholder("call-legacy-cancel", {
+			background_tool: { execution_id: "bg-dead-4", tool: "bms_bash" },
+		});
+		storeCancelNotice(new Date(Date.now() + 60_000).toISOString(), { site: null });
+		expect(manager.reapOrphans()).toBe(1);
+		expect(readResult("call-legacy-cancel").content).toContain("interrupted");
+		expect(pendingWakes()).toBe(1);
+	});
+
+	it("this host's cancel notice still counts after the host name changes (#1057)", () => {
+		persistPlaceholder("call-renamed", {
+			background_tool: { execution_id: "bg-dead-5", tool: "bms_bash" },
+		});
+		// Stored under the container name the host had before its upgrade.
+		storeCancelNotice(new Date(Date.now() + 1_000).toISOString(), {
+			hostName: "old-container-name",
+		});
+		expect(manager.reapOrphans()).toBe(1);
+		expect(readResult("call-renamed").content).toContain("thread was cancelled");
 		expect(pendingWakes()).toBe(0);
 	});
 });

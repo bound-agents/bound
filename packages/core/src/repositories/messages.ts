@@ -1274,7 +1274,13 @@ export function findBackgroundPlaceholderDeliveryState(
 export function listUnresolvedBackgroundToolPlaceholders(
 	db: Database,
 	hostOrigin: string,
-): Array<{ id: string; thread_id: string; call_id: string; execution_id: string }> {
+): Array<{
+	id: string;
+	thread_id: string;
+	call_id: string;
+	execution_id: string;
+	created_at: string;
+}> {
 	return getAll(
 		db,
 		queryBuilder
@@ -1284,6 +1290,7 @@ export function listUnresolvedBackgroundToolPlaceholders(
 				"thread_id",
 				sql<string>`tool_name`.as("call_id"),
 				sql<string>`json_extract(metadata, '$.background_tool.execution_id')`.as("execution_id"),
+				"created_at",
 			])
 			.where("role", "=", "tool_result")
 			.where("deleted", "=", 0)
@@ -1291,6 +1298,48 @@ export function listUnresolvedBackgroundToolPlaceholders(
 			.where(sql`json_extract(metadata, '$.background')`, "=", 1)
 			.where(sql`json_extract(metadata, '$.background_tool.execution_id')`, "is not", null),
 	);
+}
+
+/** Start of the developer notice the cancel route stores on a thread its user cancelled. */
+export const THREAD_CANCEL_NOTICE_PREFIX = "Agent cancelled by user";
+
+/** `metadata` of a thread-cancel notice: the site ID of the host whose cancel route stored it. */
+export function threadCancelNoticeMetadata(siteId: string): string {
+	return JSON.stringify({ thread_cancel: { site_id: siteId } });
+}
+
+/**
+ * `created_at` of the newest thread-cancel notice that this site's cancel route stored on a
+ * thread, or null (#1057). The notice is stored after the route stops the thread's work, in its
+ * own write, so it can be durable when a background tool's cancellation result is not.
+ *
+ * A cancel stops only runs on the host that serves it, and a peer's notice carries the peer's
+ * clock, so only notices whose metadata names `siteId` count. `host_origin` holds the host name,
+ * which changes when a container is replaced, so it does not identify this host. A notice
+ * without the site ID is not counted, and the reap then wakes the thread as it did before.
+ */
+export function findLatestThreadCancelNoticeAt(
+	db: Database,
+	threadId: string,
+	siteId: string,
+): string | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(sql<string | null>`MAX(created_at)`.as("at"))
+			.where("thread_id", "=", threadId)
+			.where("role", "=", "developer")
+			.where("deleted", "=", 0)
+			.where("content", "like", `${THREAD_CANCEL_NOTICE_PREFIX}%`)
+			// CASE keeps json_extract off malformed metadata, which would throw at boot.
+			.where(
+				sql`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.thread_cancel.site_id') END`,
+				"=",
+				siteId,
+			),
+	);
+	return row?.at ?? null;
 }
 
 /**

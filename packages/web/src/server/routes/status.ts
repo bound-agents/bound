@@ -29,6 +29,8 @@ import {
 	listSyncState,
 	noteCancelBoundary,
 	parseSyncCryptoStatus,
+	THREAD_CANCEL_NOTICE_PREFIX,
+	threadCancelNoticeMetadata,
 } from "@bound/core";
 import {
 	createLogger,
@@ -464,7 +466,11 @@ export function createStatusRoutes(
 				attempt("notice", () => {
 					const localSiteId = getSiteId(db);
 					const hostNameValue = getHostMetaHostName(db) ?? "unknown";
-					const addNotice = (content: string, writer: string): void => {
+					const addNotice = (
+						content: string,
+						writer: string,
+						metadata: string | null = null,
+					): void => {
 						const now = new Date().toISOString();
 						insertMessageRow(
 							db,
@@ -480,7 +486,7 @@ export function createStatusRoutes(
 								host_origin: hostNameValue,
 								deleted: 0,
 								exit_code: null,
-								metadata: null,
+								metadata,
 							},
 							writer,
 						);
@@ -496,7 +502,12 @@ export function createStatusRoutes(
 						waiting === 0
 							? ""
 							: `. ${waiting} queued ${waiting === 1 ? "notification waits" : "notifications wait"} for the next turn.`;
-					addNotice(`Agent cancelled by user on host ${hostNameValue}${waits}`, siteId);
+					// The site ID lets this host's boot reap tell its own cancel from a peer's (#1057).
+					addNotice(
+						`${THREAD_CANCEL_NOTICE_PREFIX} on host ${hostNameValue}${waits}`,
+						siteId,
+						threadCancelNoticeMetadata(siteId),
+					);
 				});
 
 				// A turn that waits for client calls or a usage limit holds no run, but it is

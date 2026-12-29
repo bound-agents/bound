@@ -18,6 +18,7 @@ import {
 	findLatestLiveAssistantMessageCreatedAtByThread,
 	findLatestLiveMessageCreatedAtByThread,
 	findLatestLiveUserMessageByThread,
+	findLatestThreadCancelNoticeAt,
 	findLiveMessageByIdAndThread,
 	findMessageById,
 	findToolResultByThreadAndCallId,
@@ -39,6 +40,7 @@ import {
 	listUserMessageEnvelopeInputs,
 	readThreadHistoryMark,
 	type ThreadHistoryMark,
+	threadCancelNoticeMetadata,
 } from "../messages";
 
 const SITE = "site-A";
@@ -77,6 +79,54 @@ describe("messages repository finders", () => {
 
 	afterEach(() => {
 		db.close();
+	});
+
+	describe("findLatestThreadCancelNoticeAt (#1057)", () => {
+		const notice = (id: string, at: string, extra: Partial<Message> = {}) =>
+			seed(db, {
+				id,
+				role: "developer",
+				content: "Agent cancelled by user on host h. 1 queued notification waits.",
+				created_at: at,
+				metadata: threadCancelNoticeMetadata(SITE),
+				...extra,
+			});
+
+		it("returns the newest live cancel notice on the thread only", () => {
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, SITE)).toBeNull();
+			notice("n1", "2026-01-01T00:00:01.000Z");
+			notice("n2", "2026-01-01T00:00:02.000Z");
+			notice("gone", "2026-01-01T00:00:05.000Z");
+			softDelete(db, "messages", "gone", SITE);
+			notice("other", "2026-01-01T00:00:06.000Z", { thread_id: OTHER_THREAD });
+			notice("user", "2026-01-01T00:00:07.000Z", { role: "user" });
+			seed(db, {
+				id: "dev",
+				role: "developer",
+				content: "something else",
+				created_at: "2026-01-01T00:00:08.000Z",
+				metadata: threadCancelNoticeMetadata(SITE),
+			});
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, SITE)).toBe("2026-01-01T00:00:02.000Z");
+		});
+
+		it("counts only notices stored by this site, whatever host name they carry", () => {
+			notice("mine", "2026-01-01T00:00:01.000Z", { host_origin: "old-container-name" });
+			notice("peer", "2026-01-01T00:00:03.000Z", {
+				metadata: threadCancelNoticeMetadata("site-B"),
+			});
+			// Written before notices recorded their site: not attributable, so not counted.
+			notice("legacy", "2026-01-01T00:00:04.000Z", { metadata: null });
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, SITE)).toBe("2026-01-01T00:00:01.000Z");
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, "site-B")).toBe("2026-01-01T00:00:03.000Z");
+		});
+
+		it("skips a notice with malformed metadata instead of throwing", () => {
+			notice("broken", "2026-01-01T00:00:02.000Z", { metadata: "{bad" });
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, SITE)).toBeNull();
+			notice("mine", "2026-01-01T00:00:01.000Z");
+			expect(findLatestThreadCancelNoticeAt(db, THREAD, SITE)).toBe("2026-01-01T00:00:01.000Z");
+		});
 	});
 
 	describe("findMessageById (by-id; ignores deleted)", () => {
@@ -965,7 +1015,13 @@ describe("messages repository finders", () => {
 			softDelete(db, "messages", "deleted", SITE);
 
 			expect(listUnresolvedBackgroundToolPlaceholders(db, "host-a")).toEqual([
-				{ id: "ph1", thread_id: THREAD, call_id: "call-1", execution_id: "ex-1" },
+				{
+					id: "ph1",
+					thread_id: THREAD,
+					call_id: "call-1",
+					execution_id: "ex-1",
+					created_at: "2026-01-01T00:00:00.000Z",
+				},
 			]);
 		});
 
