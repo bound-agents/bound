@@ -115,10 +115,14 @@ While an index is missing, the features that use it read without it:
 | `idx_messages_created_host` | clusterinfo scans `messages`; the outbox audit skips its recent-rows pass for `messages`. |
 | `idx_messages_live_user_thread` | The threads directory walks each thread's messages. |
 | `idx_messages_mcp_tool_calls`, `idx_messages_mcp_shell_calls` | MCP call counts scan `messages`. |
-| `idx_messages_redacted` | Summary reads scan the thread for redactions; the heartbeat pass that clears stale summaries does not run. |
-| `idx_messages_parks` | The usage-limit park lookup reads only task rows, so a resume whose task row has not synced is not found. |
-| `idx_change_log_entity_hlc` | Erased-memory checks assume the memory was erased; the heartbeat `change_log` validations do not run. |
-| `idx_change_log_timestamp`, `idx_change_log_table_timestamp` | The heartbeat `change_log` validations do not run. |
+| `idx_messages_redacted` | Summary reads scan the thread for redactions; the heartbeat pass that clears stale summaries does not run. Accepted: finding the threads that hold a redaction would read the whole table each heartbeat. |
+| `idx_messages_parks` | The usage-limit park lookup reads only the thread's newest 500 messages (`RECENT_PARK_MESSAGES_WITHOUT_INDEX`, a seek on `idx_messages_thread`), so a resume whose task row has not synced is missed only when its park message is older than that. |
+| `idx_change_log_entity_hlc` | Erased-memory checks assume the memory was erased, so a cached prompt that shows a changed memory is rendered again. The heartbeat `change_log` validations do not run. Accepted: a bounded walk of recent `change_log` entries cannot replace the lookup, because an erasure's local `hlc` follows this host's clock while the memory version it is compared with may carry a faster host's `modified_at` (it may also have arrived by snapshot or row pull, which writes no entry), so no clock margin makes the walk's start safe; the validations compare every recent entry with its predecessor, which needs the index. |
+| `idx_change_log_timestamp`, `idx_change_log_table_timestamp` | The heartbeat `change_log` validations do not run. Accepted for the same reason. |
+
+The outbox audit's skipped recent-rows pass for `messages` (without `idx_messages_created_host`) is also accepted: the pass selects rows by `created_at`, and no other index orders `messages` by it.
+
+A skip that read its table (or that was left unread because another index on the table was) is remembered in `host_meta` under `deferred_index_skips`, with the database size and usable memory measured on that boot and the estimate's version (`DEFERRED_INDEX_ESTIMATE_VERSION`) (#1050). `host_meta` is local and unsynced, so the write bypasses the outbox. On later boots, `startDeferredIndexBuild` does not read that table again while the index is still missing, the database has not shrunk by more than 10%, usable memory is unchanged, and the estimate version matches; the remembered indexes are logged and stay in the advisory, with their reason marked as measured on an earlier boot. A change to the estimate bumps the version, so a release that carries it measures again; a record without a version is ignored. A boot that finds nothing missing, for example after `boundctl db build-indexes`, clears the record, so a later loss is measured again. A skip that read nothing, or whose read failed, is not remembered.
 
 `boundctl db build-indexes` builds the missing indexes while the daemon is stopped (`buildDeferredIndexesOffline` in `offline-index-build.ts`). It runs the same `DEFERRED_INDEXES` definitions through `ensureDeferredIndexes`, one transaction per index, without the early reads or pauses because no other writer exists.
 

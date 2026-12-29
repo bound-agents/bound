@@ -84,9 +84,12 @@ export { createDatabase, getSiteId } from "./database";
 export { BOUND_TABLE_COLUMNS } from "./db-types";
 export {
 	buildDeferredIndexesOffThread,
+	DEFERRED_INDEX_ESTIMATE_VERSION,
 	type DeferredIndexBuild,
 	type DeferredIndexBuildOptions,
 	type DeferredIndexBuildResult,
+	type DeferredIndexConditions,
+	readDeferredIndexConditions,
 } from "./deferred-index-worker";
 export {
 	acknowledgeBatch,

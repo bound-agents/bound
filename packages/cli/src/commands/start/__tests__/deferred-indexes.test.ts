@@ -1,6 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type AppContext, applySchema, type DeferredIndexBuildResult } from "@bound/core";
+import {
+	type AppContext,
+	applySchema,
+	type DeferredIndexBuildResult,
+	getDeferredIndexSkips,
+	setDeferredIndexSkips,
+} from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { startDeferredIndexBuild } from "../deferred-indexes";
 
@@ -110,7 +116,16 @@ describe("startDeferredIndexBuild (#991)", () => {
 		first.resolve({ built: [], skipped: [{ name: "idx_messages_parks", reason: "x", readMs: 1 }] });
 		await raised;
 		const second = fakeBuild();
-		const resolved = startDeferredIndexBuild(context(["idx_messages_parks"]), stack, second.build);
+		// Memory changed, so the remembered skip is measured again (#1050).
+		const resolved = startDeferredIndexBuild(
+			context(["idx_messages_parks"]),
+			stack,
+			second.build,
+			() => ({
+				databaseBytes: 0,
+				usableMemoryBytes: 1,
+			}),
+		);
 		second.resolve({ built: ["idx_messages_parks"], skipped: [] });
 		await resolved;
 		expect(liveAdvisories(db).map((row) => row.status)).toEqual(["applied"]);
@@ -150,5 +165,80 @@ describe("startDeferredIndexBuild (#991)", () => {
 		const fake = fakeBuild();
 		await startDeferredIndexBuild(context(["idx_messages_parks"], ":memory:"), stack, fake.build);
 		expect(fake.calls).toEqual([]);
+	});
+
+	describe("remembering a skip (#1050)", () => {
+		const skippedParks = {
+			built: [],
+			skipped: [{ name: "idx_messages_parks", reason: "predicted write lock", readMs: 3000 }],
+		};
+		const at =
+			(databaseBytes: number, usableMemoryBytes = 8e9) =>
+			() => ({
+				databaseBytes,
+				usableMemoryBytes,
+			});
+		async function boot(
+			pending: string[],
+			conditions: () => { databaseBytes: number; usableMemoryBytes: number },
+			result?: DeferredIndexBuildResult,
+		) {
+			const fake = fakeBuild();
+			const finished = startDeferredIndexBuild(context(pending), stack, fake.build, conditions);
+			if (result) fake.resolve(result);
+			await finished;
+			return fake.calls;
+		}
+
+		it("does not read a table again on the next boot, and keeps the advisory", async () => {
+			expect(await boot(["idx_messages_parks"], at(1e9), skippedParks)).toHaveLength(1);
+			expect(await boot(["idx_messages_parks"], at(1.05e9))).toEqual([]);
+			expect(liveAdvisories(db)).toEqual([
+				{ status: "proposed", created_by: SITE, evidence: "idx_messages_parks" },
+			]);
+		});
+
+		it("builds the other pending indexes and keeps the remembered one in the advisory", async () => {
+			await boot(["idx_messages_parks"], at(1e9), skippedParks);
+			const calls = await boot(["idx_messages_parks", "idx_change_log_timestamp"], at(1e9), {
+				built: ["idx_change_log_timestamp"],
+				skipped: [],
+			});
+			expect(calls.map(({ names }) => names)).toEqual([["idx_change_log_timestamp"]]);
+			expect(liveAdvisories(db).map((row) => [row.status, row.evidence])).toEqual([
+				["proposed", "idx_messages_parks"],
+			]);
+		});
+
+		it("checks again once the database shrinks or memory changes", async () => {
+			await boot(["idx_messages_parks"], at(1e9), skippedParks);
+			expect(await boot(["idx_messages_parks"], at(0.5e9), skippedParks)).toHaveLength(1);
+			expect(await boot(["idx_messages_parks"], at(0.5e9, 16e9), skippedParks)).toHaveLength(1);
+			expect(await boot(["idx_messages_parks"], at(0.5e9, 16e9))).toEqual([]);
+		});
+
+		it("measures again after a release that changes the estimate", async () => {
+			await boot(["idx_messages_parks"], at(1e9), skippedParks);
+			const [skip] = getDeferredIndexSkips(db);
+			if (!skip) throw new Error("no remembered skip");
+			setDeferredIndexSkips(db, [{ ...skip, estimateVersion: skip.estimateVersion - 1 }]);
+			expect(await boot(["idx_messages_parks"], at(1e9), skippedParks)).toHaveLength(1);
+		});
+
+		it("forgets the skip once the index is built offline", async () => {
+			await boot(["idx_messages_parks"], at(1e9), skippedParks);
+			await boot([], at(1e9));
+			expect(liveAdvisories(db).map((row) => row.status)).toEqual(["applied"]);
+			// Lost again later: measured afresh, not taken from the old skip.
+			expect(await boot(["idx_messages_parks"], at(1e9), skippedParks)).toHaveLength(1);
+		});
+
+		it("does not remember a skip that read nothing or whose read failed", async () => {
+			await boot(["idx_messages_parks"], at(1e9), {
+				built: [],
+				skipped: [{ name: "idx_messages_parks", reason: "the timed read failed: x", readMs: null }],
+			});
+			expect(await boot(["idx_messages_parks"], at(1e9), skippedParks)).toHaveLength(1);
+		});
 	});
 });

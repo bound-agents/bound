@@ -76,9 +76,48 @@ describe("erased memories", () => {
 		expect(wasAnyMemoryErased(db, [{ id: "m", modifiedAt: later }])).toBe(false);
 	});
 
-	it("are assumed when the change log cannot be searched cheaply", () => {
-		updateRow(db, "semantic_memory", "m", { value: "edited" }, "s");
+	it("are assumed while the change log index is missing (#1050)", () => {
 		db.run("DROP INDEX idx_change_log_entity_hlc");
+		updateRow(db, "semantic_memory", "m", { value: "edited" }, "s");
 		expect(wasAnyMemoryErased(db, read)).toBe(true);
+	});
+
+	// Erase the row after `readAt`, then write it again as a host without the
+	// permanent-row rule (#914) would, so only the change log shows the erasure.
+	const eraseAndRewrite = (readAt: string) => {
+		updateRow(
+			db,
+			"semantic_memory",
+			"m",
+			{ value: "[redacted]", deleted: 1, modified_at: `${readAt}1` },
+			"s",
+		);
+		db.run("UPDATE semantic_memory SET value = 'new', deleted = 0, modified_at = ?", [
+			`${readAt}2`,
+		]);
+	};
+
+	it("are assumed while the index is missing, for a version from a fast clock that came by row pull (#1050)", () => {
+		db.run("DROP INDEX idx_change_log_entity_hlc");
+		// A snapshot or row pull stores the version without a change_log entry.
+		const fast = "2098-06-01T00:00:00.000Z";
+		db.run("UPDATE semantic_memory SET value = 'fast', modified_at = ?", [fast]);
+		eraseAndRewrite(fast);
+		expect(wasAnyMemoryErased(db, [{ id: "m", modifiedAt: fast }])).toBe(true);
+	});
+
+	it("are assumed while the index is missing, for a version stamped without a time zone (#1050)", () => {
+		db.run("DROP INDEX idx_change_log_entity_hlc");
+		const tz = process.env.TZ;
+		process.env.TZ = "America/Los_Angeles";
+		try {
+			const noZone = new Date(Date.now() - 3_600_000).toISOString().slice(0, -1);
+			db.run("UPDATE semantic_memory SET modified_at = ?", [noZone]);
+			eraseAndRewrite(noZone);
+			expect(wasAnyMemoryErased(db, [{ id: "m", modifiedAt: noZone }])).toBe(true);
+		} finally {
+			if (tz === undefined) delete process.env.TZ;
+			else process.env.TZ = tz;
+		}
 	});
 });

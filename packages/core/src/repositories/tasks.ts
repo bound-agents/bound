@@ -161,6 +161,13 @@ export function listPendingRateLimitParkTasksForThread(
 /** How many of a thread's newest usage-limit resumes a run looks at. */
 const RECENT_RESUMES = 3;
 
+/**
+ * How many of a thread's newest messages are read for park messages while
+ * idx_messages_parks is missing (#1050). A seek on idx_messages_thread, so the
+ * cost does not grow with the thread.
+ */
+export const RECENT_PARK_MESSAGES_WITHOUT_INDEX = 500;
+
 /** Whether the thread holds the scheduler's wakeup for `taskId`, at or after `since`. */
 function hasTaskWakeup(db: Database, threadId: string, taskId: string, since: string): boolean {
 	const woken = sql<
@@ -188,9 +195,11 @@ function hasTaskWakeup(db: Database, threadId: string, taskId: string, since: st
  * the resume, so its run has begun; it is not looked up for one that has ended.
  *
  * The resumes are picked before any wakeup is looked up, so the cost does not
- * grow with the number of past parks. Until a large database has built
- * idx_messages_parks after boot, park messages are not read: without the index
- * that reads the whole thread (#991).
+ * grow with the number of past parks. Park messages are found with
+ * idx_messages_parks. Until a large database has built it, which can wait for
+ * `boundctl db build-indexes` (#991), only the thread's newest
+ * {@link RECENT_PARK_MESSAGES_WITHOUT_INDEX} messages are read for them: reading
+ * the whole thread was the #989 cost (#1050).
  */
 export function listRecentRateLimitParkTasksForThread(
 	db: Database,
@@ -221,7 +230,24 @@ export function listRecentRateLimitParkTasksForThread(
 					.orderBy("created_at", "desc")
 					.limit(RECENT_RESUMES),
 			)
-		: [];
+		: getAll(
+				db,
+				queryBuilder
+					.selectFrom((eb) =>
+						eb
+							.selectFrom("messages")
+							.select(["role", "metadata", "created_at"])
+							.where("thread_id", "=", threadId)
+							.orderBy("created_at", "desc")
+							.limit(RECENT_PARK_MESSAGES_WITHOUT_INDEX)
+							.as("recent"),
+					)
+					.select([resumeId.as("id"), "created_at"])
+					.where(sql<boolean>`role = 'developer' AND instr(metadata, '"resume_task_id"') > 0`)
+					.where(resumeId, "is not", null)
+					.orderBy("created_at", "desc")
+					.limit(RECENT_RESUMES),
+			);
 	const unsynced = parks.filter(({ id }) => findTaskIdById(db, id) === null);
 	return [...tasks, ...unsynced.map((park) => ({ ...park, status: null }))]
 		.sort((x, y) => (x.created_at < y.created_at ? 1 : x.created_at > y.created_at ? -1 : 0))

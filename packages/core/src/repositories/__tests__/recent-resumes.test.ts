@@ -1,7 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, ensureDeferredIndexes } from "../../schema";
-import { listRecentRateLimitParkTasksForThread } from "../tasks";
+import {
+	listRecentRateLimitParkTasksForThread,
+	RECENT_PARK_MESSAGES_WITHOUT_INDEX,
+} from "../tasks";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
 
@@ -104,8 +107,9 @@ describe("the newest usage-limit resumes of a thread (#989)", () => {
 		expect(calls.filter(({ text }) => text.includes("'$.source'"))).toHaveLength(3);
 	});
 
-	// A large database builds the index after boot (#991).
-	it("skips only the park messages until their index exists", () => {
+	// A large database builds the index after boot (#991), and may leave it for the
+	// offline command (#1050).
+	it("finds an unsynced resume from the thread's recent messages until the index exists", () => {
 		db.run("DROP INDEX idx_messages_parks");
 		task("ended", "completed", 1);
 		task("begun", "running", 2);
@@ -113,17 +117,37 @@ describe("the newest usage-limit resumes of a thread (#989)", () => {
 		parkMessage("unsynced", 4);
 
 		const before = recorded();
-		expect(before.calls.filter(({ text }) => text.includes("resume_task_id"))).toEqual([]);
 		expect(before.rows).toEqual([
-			{ id: "begun", status: "running", woke: true },
-			{ id: "ended", status: "completed", woke: false },
-		]);
-
-		ensureDeferredIndexes(db);
-		expect(recorded().rows).toEqual([
 			{ id: "unsynced", status: null, woke: false },
 			{ id: "begun", status: "running", woke: true },
 			{ id: "ended", status: "completed", woke: false },
 		]);
+		const parks = before.calls.find(({ text }) => text.includes("resume_task_id"));
+		if (!parks) throw new Error("no park lookup");
+		const plan = (
+			db.query(`EXPLAIN QUERY PLAN ${parks.text}`).all(...(parks.params as never[])) as Array<{
+				detail: string;
+			}>
+		)
+			.map((step) => step.detail)
+			.join("\n");
+		// Bounded: a seek on the thread's index, never a read of the whole table.
+		expect(plan).toContain("idx_messages_thread");
+		expect(plan).not.toMatch(/SCAN messages\b/);
+
+		ensureDeferredIndexes(db);
+		expect(recorded().rows).toEqual(before.rows);
+	});
+
+	it("reads only the newest messages of a long thread until the index exists", () => {
+		db.run("DROP INDEX idx_messages_parks");
+		parkMessage("old", 0);
+		for (let i = 0; i < RECENT_PARK_MESSAGES_WITHOUT_INDEX; i++) say(null, 1);
+		parkMessage("recent", 2);
+		const { rows } = recorded();
+		expect(rows.map((row) => row.id)).toEqual(["recent"]);
+		// With the index, the older park is found too.
+		ensureDeferredIndexes(db);
+		expect(recorded().rows.map((row) => row.id)).toEqual(["recent", "old"]);
 	});
 });

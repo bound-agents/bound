@@ -1177,8 +1177,10 @@ exist, some features are slower and a few background checks and lookups do not r
 lists what each missing index affects. It is resolved once Bound finds no index missing, at the
 next start or when the remaining builds finish. A dismissed advisory stays dismissed while the
 indexes are missing, across restarts; if they are built and later go missing again, Bound raises
-a new one. Build
-the indexes while Bound is stopped when you see that advisory, when the log shows failed builds,
+a new one. Once Bound has timed a table and left its indexes for this command, later starts do not
+read that table again unless the database has shrunk, the memory available to Bound has changed,
+or a new release changes how Bound times a table.
+Build the indexes while Bound is stopped when you see that advisory, when the log shows failed builds,
 or when the host restarts before they finish.
 
 List the missing indexes. This is safe while Bound runs and never changes the database:

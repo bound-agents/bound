@@ -129,6 +129,61 @@ export function getSyncCryptoStatus(db: Database): SyncCryptoStatus | null {
 	return parseSyncCryptoStatus(getHostMetaValue(db, SYNC_CRYPTO_STATUS_KEY));
 }
 
+/** `host_meta` key holding the deferred indexes this host's online build skipped (#1050). */
+export const DEFERRED_INDEX_SKIPS_KEY = "deferred_index_skips";
+
+/**
+ * An index the online build skipped after reading its table, with the conditions
+ * it was measured under. Local to the host, because the estimate is.
+ */
+export interface RememberedIndexSkip {
+	name: string;
+	table: string;
+	reason: string;
+	databaseBytes: number;
+	usableMemoryBytes: number;
+	/** The estimate's version when measured; a release that changes it measures again. */
+	estimateVersion: number;
+}
+
+/** The remembered skips; empty when none, or when the record is malformed. */
+export function getDeferredIndexSkips(db: Database): RememberedIndexSkip[] {
+	const raw = getHostMetaValue(db, DEFERRED_INDEX_SKIPS_KEY);
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!Array.isArray(parsed)) return [];
+		return parsed.filter(
+			(s): s is RememberedIndexSkip =>
+				typeof s === "object" &&
+				s !== null &&
+				typeof s.name === "string" &&
+				typeof s.table === "string" &&
+				typeof s.reason === "string" &&
+				typeof s.databaseBytes === "number" &&
+				typeof s.usableMemoryBytes === "number" &&
+				typeof s.estimateVersion === "number",
+		);
+	} catch {
+		return [];
+	}
+}
+
+/** Replace the remembered skips. `host_meta` is local and unsynced, so this skips the outbox. */
+export function setDeferredIndexSkips(
+	db: Database,
+	skips: ReadonlyArray<RememberedIndexSkip>,
+): void {
+	if (skips.length === 0) {
+		db.run("DELETE FROM host_meta WHERE key = ?", [DEFERRED_INDEX_SKIPS_KEY]);
+		return;
+	}
+	db.run("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)", [
+		DEFERRED_INDEX_SKIPS_KEY,
+		JSON.stringify(skips),
+	]);
+}
+
 /** Returns the persisted `site_id`, minting and storing one on first boot. */
 export function ensureHostMetaSiteId(
 	db: Database,

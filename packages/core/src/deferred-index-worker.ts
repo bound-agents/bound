@@ -219,6 +219,28 @@ function databaseBytes(dbPath: string): number {
 }
 
 /**
+ * Version of the online build's lock estimate (#1050). Bump it whenever a change
+ * alters which tables the estimate skips, so remembered skips are measured again.
+ */
+export const DEFERRED_INDEX_ESTIMATE_VERSION = 1;
+
+/** What an online build's estimate depends on, besides the table itself (#1050). */
+export interface DeferredIndexConditions {
+	/** The database file and its WAL. */
+	databaseBytes: number;
+	/** See {@link usableMemoryBytes}. */
+	usableMemoryBytes: number;
+}
+
+/** The {@link DeferredIndexConditions} of `dbPath` now. */
+export function readDeferredIndexConditions(dbPath: string): DeferredIndexConditions {
+	return {
+		databaseBytes: databaseBytes(dbPath),
+		usableMemoryBytes: usableMemoryBytes(totalmem(), constrainedMemory()),
+	};
+}
+
+/**
  * Builds missing deferred indexes (#620) in a `Worker` on its own SQLite
  * connection, so the `CREATE INDEX` never blocks the main event loop and the
  * web server keeps answering (WAL lets main-thread readers proceed). A write

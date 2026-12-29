@@ -40,7 +40,9 @@ export function wasAnyMemoryErased(db: Database, read: ReadonlyArray<MemoryVersi
 }
 
 function wasErasedSince(db: Database, id: string, readAt: string): boolean {
-	// Without the index this scans the whole log; assume the worst until it is built.
+	// Without the index this scans the whole log, so erasure is assumed until it is
+	// built (#1050). A bounded walk of recent entries is not safe: an erasure's local
+	// hlc follows this host's clock, while `readAt` may come from a faster one.
 	if (listMissingDeferredIndexes(db).includes("idx_change_log_entity_hlc")) return true;
 	const entry = getOne(
 		db,

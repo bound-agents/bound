@@ -34,7 +34,7 @@ export const DEFERRED_INDEX_EFFECTS: Readonly<
 	},
 	idx_messages_parks: {
 		effect:
-			"a usage-limit resume whose task row has not synced yet is not found, and can run twice",
+			"a usage-limit resume whose task row has not synced yet is found only from the thread's newest 500 messages, and can run twice when its park is older",
 		degraded: true,
 	},
 	idx_change_log_entity_hlc: {
