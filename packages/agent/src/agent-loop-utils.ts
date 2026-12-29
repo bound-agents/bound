@@ -358,9 +358,11 @@ export function deltaRequiresColdReassembly(
 			const named = answeredCall({ role: "tool_result", metadata: row.metadata ?? null });
 			if (named !== null && !callsInDelta.has(named) && cachedCallIds.has(row.tool_name ?? ""))
 				return true;
+			// A result with no call in this delta answers a cached call, or a purged one whose text cold
+			// assembly hides (#1028). Either way only full-history repair pairs it correctly.
 			if (row.tool_name === null) {
-				if (declaredInDelta.size === 0 && cachedCallIds.size > 0) return true;
-			} else if (!declaredInDelta.has(row.tool_name) && cachedCallIds.has(row.tool_name)) {
+				if (declaredInDelta.size === 0) return true;
+			} else if (!declaredInDelta.has(row.tool_name)) {
 				return true;
 			}
 		}

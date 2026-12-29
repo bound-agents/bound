@@ -40,6 +40,26 @@ function answersAnother(
 	);
 }
 
+/**
+ * True when `result` names a call that is not in the context and has an ID that this call does not
+ * declare. While this call waits for its own results it must not take that one, which would then
+ * have no call and make the request invalid (#1028).
+ */
+function isStray(
+	result: Message,
+	named: string | null,
+	callIds: ReadonlySet<string>,
+	toolUseIds: ReadonlyArray<string>,
+): boolean {
+	return (
+		named !== null &&
+		!callIds.has(named) &&
+		result.tool_name !== null &&
+		toolUseIds.length > 0 &&
+		!toolUseIds.includes(result.tool_name)
+	);
+}
+
 const resultKey = (callId: string, toolUseId: string | null) => `${callId}\0${toolUseId}`;
 
 export interface SanitizeToolPairsParams {
@@ -125,6 +145,7 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 	const toolUseIdsAt = new Map<number, string[]>();
 	const declaredIds = new Set<string>();
 	const reusedIds = new Set<string>();
+	const callIds = new Set<string>();
 	for (let k = 0; k < messages.length; k++) {
 		const m = messages[k];
 		const named = answeredCall(m);
@@ -132,6 +153,7 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 		if (m.role === "tool_call") {
 			const ids = extractToolUseIds(m.content);
 			toolUseIdsAt.set(k, ids);
+			callIds.add(m.id);
 			for (const id of ids) (declaredIds.has(id) ? reusedIds : declaredIds).add(id);
 		} else if (m.role === "tool_result" && m.tool_name) {
 			const index = named === null ? resultIndicesByName : ownResults;
@@ -190,6 +212,7 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 			}
 			if (jMsg.role === "tool_result") {
 				if (answersAnother(jMsg, namedCalls[j], msg.id, toolUseIds)) continue;
+				if (isStray(jMsg, namedCalls[j], callIds, toolUseIds)) continue;
 				if (
 					namedCalls[j] === null &&
 					jMsg.tool_name &&
@@ -277,6 +300,7 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 	const answeredIds = new Set<string>();
 	// The same for every call so far, for results that name an earlier call (#1016).
 	const answeredCalls = new Set<string>();
+	const callIds = new Set(messages.filter((m) => m.role === "tool_call").map((m) => m.id));
 
 	const makeSyntheticResults = (
 		prefix: string,
@@ -352,6 +376,11 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 				inActiveToolCall = false;
 				lastSyntheticToolCall = null;
 			} else if (msg.tool_name && answeredIds.has(msg.tool_name)) continue;
+			if (activePendingIds.size > 0 && isStray(msg, named, callIds, lastToolUseIds)) {
+				for (const id of activePendingIds) answeredIds.add(id);
+				flushPendingIds("synthetic", "Tool execution was interrupted");
+				inActiveToolCall = false;
+			}
 			if (!foreign && (activePendingIds.size > 0 || inActiveToolCall)) {
 				if (msg.tool_name) {
 					activePendingIds.delete(msg.tool_name);

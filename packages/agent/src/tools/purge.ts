@@ -1,7 +1,9 @@
 import { insertMessageRow } from "@bound/core";
-import { randomUUID } from "@bound/shared";
+import { type Message, randomUUID } from "@bound/shared";
 import { z } from "zod";
+import { ORDER_PAIRING, pairResults } from "../purge-substitution/pair-results";
 import type { RegisteredTool, ToolContext } from "../types";
+import { isYardClientBookkeepingRow } from "../yard-client-rows";
 import { defineToolSchema } from "./tool-schema";
 
 const purgeSchema = z.object({
@@ -11,45 +13,36 @@ const purgeSchema = z.object({
 	summary: z.string().optional().describe("Optional summary text for the purge"),
 });
 
-type CallRow = { id: string; thread_id: string; created_at: string };
+type TargetRow = { id: string; thread_id: string };
 
 /**
- * Finds the result of a call: the first that names it, else the next one in its thread that names
- * none (#1021). Context assembly adds any further results. The results are read once for all calls.
+ * The results to purge with the targets, paired as context assembly does (#1028): those of a targeted
+ * call and all that may be its own, or for a targeted result those that may answer its call. The
+ * threads are read once, in the order of context assembly and without the text of the results.
  */
-function resultFinder(db: ToolContext["db"], calls: CallRow[]) {
-	const threads = [...new Set(calls.map((call) => call.thread_id))];
-	const results = db
+function resultsToPurge(db: ToolContext["db"], targets: TargetRow[]): string[] {
+	const threads = [...new Set(targets.map((target) => target.thread_id))];
+	const rows = db
 		.prepare(
-			`SELECT id, thread_id, created_at,
-			        CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.call_message') END AS named
+			`SELECT id, thread_id, role, tool_name, metadata,
+			        CASE WHEN role = 'tool_call' THEN content ELSE '' END AS content
 			 FROM messages
-			 WHERE thread_id IN (${threads.map(() => "?").join(", ")}) AND role = 'tool_result'
-			 ORDER BY created_at ASC`,
+			 WHERE thread_id IN (${threads.map(() => "?").join(", ")}) AND deleted = 0
+			 ORDER BY created_at ASC, rowid ASC`,
 		)
-		.all(...threads) as Array<CallRow & { named: string | null }>;
-	const own = new Map<string, string>();
-	const unnamed = new Map<string, CallRow[]>(threads.map((thread) => [thread, []]));
-	for (const result of results) {
-		if (result.named === null) unnamed.get(result.thread_id)?.push(result);
-		else {
-			const key = `${result.thread_id}\0${result.named}`;
-			if (!own.has(key)) own.set(key, result.id);
-		}
+		.all(...threads) as Message[];
+	const byThread = new Map<string, Message[]>(threads.map((thread) => [thread, []]));
+	for (const row of rows) {
+		if (!isYardClientBookkeepingRow(row)) byThread.get(row.thread_id)?.push(row);
 	}
-	return (call: CallRow): string | undefined => {
-		const named = own.get(`${call.thread_id}\0${call.id}`);
-		if (named !== undefined) return named;
-		const rows = unnamed.get(call.thread_id) ?? [];
-		let low = 0;
-		let high = rows.length;
-		while (low < high) {
-			const middle = (low + high) >> 1;
-			if (rows[middle].created_at > call.created_at) high = middle;
-			else low = middle + 1;
-		}
-		return rows[low]?.id;
-	};
+	return [...byThread].flatMap(([thread, messages]) => {
+		const { callOf, resultsOf, mayAnswer } = pairResults(messages);
+		const ids = targets.filter((target) => target.thread_id === thread).map(({ id }) => id);
+		return [
+			...ids.flatMap((id) => resultsOf.get(id) ?? []),
+			...mayAnswer(ids.map((id) => callOf.get(id) ?? id)),
+		];
+	});
 }
 
 export function createPurgeTool(ctx: ToolContext): RegisteredTool {
@@ -105,28 +98,17 @@ export function createPurgeTool(ctx: ToolContext): RegisteredTool {
 					return "Error: must specify message_ids or (last_n and thread_id)";
 				}
 
-				// Tool-pair integrity: when a tool_call is targeted, auto-include its paired tool_result
+				// Tool-pair integrity: when a tool row is targeted, auto-include its paired tool_results
 				if (targetIds.length > 0) {
-					const targetSet = new Set(targetIds);
 					const placeholders = targetIds.map(() => "?").join(", ");
 					const targeted = ctx.db
 						.prepare(
-							`SELECT id, thread_id, created_at FROM messages WHERE id IN (${placeholders}) AND role = 'tool_call'`,
+							`SELECT id, thread_id FROM messages WHERE id IN (${placeholders}) AND role IN ('tool_call', 'tool_result')`,
 						)
-						.all(...targetIds) as CallRow[];
+						.all(...targetIds) as TargetRow[];
 
-					const additionalIds: string[] = [];
-					const findResult = targeted.length > 0 ? resultFinder(ctx.db, targeted) : null;
-					for (const call of targeted) {
-						const paired = findResult?.(call);
-						if (paired && !targetSet.has(paired)) {
-							additionalIds.push(paired);
-							targetSet.add(paired);
-						}
-					}
-
-					if (additionalIds.length > 0) {
-						targetIds = [...targetIds, ...additionalIds];
+					if (targeted.length > 0) {
+						targetIds = [...new Set([...targetIds, ...resultsToPurge(ctx.db, targeted)])];
 					}
 				}
 
@@ -139,6 +121,7 @@ export function createPurgeTool(ctx: ToolContext): RegisteredTool {
 				const content = JSON.stringify({
 					target_ids: targetIds,
 					summary,
+					pairing: ORDER_PAIRING,
 				});
 
 				insertMessageRow(

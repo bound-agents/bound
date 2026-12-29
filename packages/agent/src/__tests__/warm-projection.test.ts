@@ -5,6 +5,7 @@ import type { Message } from "@bound/shared";
 import { toModelMessages } from "../../../llm/src/bridge/messages";
 import { convertDeltaMessages, deltaRequiresColdReassembly } from "../agent-loop-utils";
 import { annotateMessages, createAnnotationState } from "../annotation/annotate";
+import { substitutePurgedMessages } from "../purge-substitution";
 import { buildOffloadMessage } from "../tool-result-offload";
 
 const nowMs = Date.parse("2026-12-31T23:59:59Z");
@@ -237,4 +238,29 @@ test("a folded-away call still forces a rebuild for a late result inside a newer
 	expect(deltaRequiresColdReassembly(delta, [], state)).toBe(true);
 	const redeclared = [{ ...call, id: "redeclared" }, row("r", "tool_result", "current", "c")];
 	expect(deltaRequiresColdReassembly(redeclared, [], state)).toBe(false);
+});
+
+test("a late result after every call with its ID was purged forces cold, which hides it (#1028)", () => {
+	const late = row("late", "tool_result", "text of the purged call", "c");
+	const purge = row(
+		"p",
+		"purge",
+		JSON.stringify({ target_ids: ["call"], summary: "s", pairing: "order" }),
+	);
+	// Cold assembly hides the late result with its purged call.
+	const cold = substitutePurgedMessages({ messages: [call, purge, late], threadId: "t" });
+	expect(cold.map((m) => m.id)).not.toContain("late");
+	// The warm prefix knows no call with the ID, so the result must not be appended as is.
+	const state = createAnnotationState();
+	const carried = annotateMessages({
+		messages: substitutePurgedMessages({ messages: [call, purge], threadId: "t" }),
+		nowMs,
+		state,
+	});
+	expect(deltaRequiresColdReassembly([late], carried, state)).toBe(true);
+	const unnamed = { ...late, tool_name: null };
+	expect(
+		substitutePurgedMessages({ messages: [call, purge, unnamed], threadId: "t" }).map((m) => m.id),
+	).not.toContain("late");
+	expect(deltaRequiresColdReassembly([unnamed], carried, state)).toBe(true);
 });

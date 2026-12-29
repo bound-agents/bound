@@ -326,4 +326,43 @@ describe("relayed calls that share a call ID (#1021)", () => {
 		expect(closed).toEqual([["error", reason]]);
 		expect(tracker.listOpenDispatches()).toEqual([]);
 	});
+
+	it.each(["before", "after"])(
+		"ends the span once as relay_failed when it throws %s the request is written (#1028)",
+		async (when) => {
+			const closed: unknown[][] = [];
+			const tracker = new HandleMessageTracker({ watchdogIntervalMs: 0 });
+			const close = tracker.closeDispatch.bind(tracker);
+			tracker.closeDispatch = (...args) => {
+				closed.push(args);
+				close(...args);
+			};
+			const { loop } = makeLoop(1, () => {}, tracker);
+			const fail = () => {
+				expect(tracker.listOpenDispatches()).toHaveLength(1);
+				throw new Error("broken");
+			};
+			const inner = loop as unknown as {
+				ctx: AppContext;
+				relayDeferredClientTool(call: object, host: object): Promise<unknown>;
+			};
+			if (when === "after") inner.ctx.logger.info = fail;
+			const call = {
+				id: CALL,
+				name: "client_read",
+				get input() {
+					return when === "before" ? fail() : {};
+				},
+			};
+			const thrown = await inner
+				.relayDeferredClientTool(call, { site_id: "remote", host_name: "MSI" })
+				.then(
+					() => null,
+					(error: Error) => error.message,
+				);
+			expect(thrown).toBe("broken");
+			expect(closed).toEqual([[`client-tool:${THREAD}:${CALL}`, "error", "relay_failed"]]);
+			expect(tracker.listOpenDispatches()).toEqual([]);
+		},
+	);
 });

@@ -4167,6 +4167,35 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					clientToolKey,
 				) as Context)
 			: context.active();
+		// The one place that ends the span, so a throw anywhere after it opened ends it too (#1028).
+		const end: { error?: string } = { error: "relay_failed" };
+		try {
+			return await this.relayClientToolInSpan(toolCall, sessionHost, {
+				clientToolKey,
+				clientWaitMs,
+				timeoutMs,
+				dispatchCtx,
+				end,
+			});
+		} finally {
+			if (end.error === undefined) tracker?.closeDispatch(clientToolKey);
+			else tracker?.closeDispatch(clientToolKey, "error", end.error);
+		}
+	}
+
+	/** The relay itself. Sets `end.error` to how the wait ended, or removes it after a good result. */
+	private async relayClientToolInSpan(
+		toolCall: ParsedToolCall,
+		sessionHost: EligibleHost,
+		relay: {
+			clientToolKey: string;
+			clientWaitMs: number;
+			timeoutMs: number;
+			dispatchCtx: Context;
+			end: { error?: string };
+		},
+	): Promise<RelayedClientToolResult> {
+		const { clientToolKey, clientWaitMs, timeoutMs, dispatchCtx, end } = relay;
 		const traceCarrier = context.with(dispatchCtx, () => injectTraceContext());
 		const workspace = findThreadWorkspaceRefString(this.ctx.db, this.config.threadId);
 		const target = clientToolTargetRef(toolCall.name, toolCall.input);
@@ -4198,7 +4227,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (routed.path === "error") throw new Error(routed.reason);
 			awaitId = routed.id;
 		} catch (error) {
-			tracker?.closeDispatch(clientToolKey, "error", "relay_failed");
 			this.ctx.logger.error("[agent-loop] Failed to write client_tool relay request", {
 				tool: toolCall.name,
 				callId: toolCall.id,
@@ -4245,13 +4273,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			);
 		} finally {
 			this.restorePhase(previousRelayState);
-			if (resolved && !resolved.isError) tracker?.closeDispatch(clientToolKey);
-			else {
-				let reason = resolved === null ? "timeout" : "relay_failed";
-				if (resolved) reason = "tool_error";
-				else if (this.aborted) reason = "aborted";
-				tracker?.closeDispatch(clientToolKey, "error", reason);
-			}
+			if (resolved && !resolved.isError) end.error = undefined;
+			else if (resolved) end.error = "tool_error";
+			else if (this.aborted) end.error = "aborted";
+			else if (resolved === null) end.error = "timeout";
 		}
 
 		// The client's verdict (result or expiry) is progress either way.
