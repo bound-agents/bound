@@ -971,20 +971,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 								"[Workspace file changes]",
 								...(replaced.length ? [`Replaced concurrent changes: ${summarize(replaced)}`] : []),
 								...(skipped.length ? [`Skipped: ${summarize(skipped)}`] : []),
-								...(savedLater.length
-									? [
-											`Now saved, after an earlier notice that they were not: ${summarize(savedLater)}`,
-										]
-									: []),
+								...(savedLater.length ? [`Now saved: ${summarize(savedLater)}`] : []),
 								...(held ? [describeHeldDeletions(held, summarize)] : []),
 								...(abandoned.length
-									? [
-											`Deletion abandoned, because the saved version changed while it waited; the newer file returns: ${summarize(abandoned)}`,
-										]
+									? [`Not deleted, because a newer version was saved: ${summarize(abandoned)}`]
 									: []),
 								...(listed.length
 									? [
-											"Not saved. These changes exist only in this host's memory and are lost if it restarts; any earlier saved version is kept. Each is retried after every run and saved once its cause is gone:",
+											"Not saved (in memory only, lost if this host restarts; retried after each run):",
 											...listed.map(({ path, detail }) => `- ${quote(path)}: ${inert(detail)}`),
 										]
 									: []),

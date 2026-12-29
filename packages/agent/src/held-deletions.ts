@@ -19,9 +19,10 @@ export function describeHeldDeletions(
 			? [`${others} unsaved ${others === 1 ? "file" : "files"} of another thread or terminal`]
 			: []),
 	];
+	const count = `${paths.length} ${paths.length === 1 ? "deletion" : "deletions"}`;
 	const reason =
 		files.length > 0
-			? `waiting until ${waitsFor.length + others === 1 ? "this is" : "these are"} saved or deleted: ${files.join(" and ")}`
-			: "because the content may have moved to a file that a newer saved version replaces; to finish, create a deleted file again in one run and delete it in a later run (both in one run changes nothing)";
-	return `${paths.length} ${paths.length === 1 ? "deletion" : "deletions"} postponed (${list(paths)}), ${reason}. Other hosts still see the deleted files, and a restart of Bound restores them.`;
+			? `until ${files.join(" and ")} ${waitsFor.length + others === 1 ? "is" : "are"} saved or deleted`
+			: "because the content may have moved to a file that was not saved. To finish, create a deleted file again in one run and delete it in a later run";
+	return `${count} postponed ${reason}: ${list(paths)}. Until then, other hosts still see these files, and restarting Bound restores them.`;
 }

@@ -668,7 +668,7 @@ describe("workspace edits that cannot be saved (#893)", () => {
 		expect(lines).toHaveLength(1);
 		expect(lines[0]).toContain("12 deletions postponed");
 		expect(lines[0]).toContain(JSON.stringify(large));
-		expect(lines[0]).toContain("Other hosts still see");
+		expect(lines[0]).toContain("other hosts still see");
 		expect(lines[0]).toContain("restart");
 		expect(t.logs.filter(({ message }) => message.includes("deletion"))).toHaveLength(1);
 
@@ -678,7 +678,7 @@ describe("workspace edits that cannot be saved (#893)", () => {
 		const after = await t.converse(hook);
 		expect(await t.fs.readFile(changed)).toBe("peer");
 		expect(after).toHaveLength(2);
-		expect(after[1]).toContain("abandoned");
+		expect(after[1]).toContain("Not deleted, because a newer version was saved");
 		expect(after[1]).toContain(JSON.stringify(changed));
 	});
 

@@ -103,12 +103,10 @@ describe("createTerminalSessions (#613)", () => {
 			waitsForOthers: 0,
 		});
 		expect(notices[3]).toBe(
-			'5 deletions postponed ("/a", "/b", "/c", (+2 more)), waiting until this is saved or deleted: "/home/user/big". Other hosts still see the deleted files, and a restart of Bound restores them.',
+			'5 deletions postponed until "/home/user/big" is saved or deleted: "/a", "/b", "/c", (+2 more). Until then, other hosts still see these files, and restarting Bound restores them.',
 		);
 		(seen[0]?.onAbandonedDeletions as (paths: string[]) => void)(["/a"]);
-		expect(notices[4]).toBe(
-			'Deletion abandoned, because the saved version changed while it waited; the newer file returns: "/a"',
-		);
+		expect(notices[4]).toBe('Not deleted, because a newer version was saved: "/a"');
 		const credit = seen[0]?.onStoredForOwner as (path: string, owner: string) => void;
 		credit("/home/user/agent.txt", "thread-a");
 		credit("/home/user/shell.txt", "terminal:other");

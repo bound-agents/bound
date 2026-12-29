@@ -79,9 +79,7 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 				onHeldDeletions: (held) =>
 					reportNotice(describeHeldDeletions(held, (paths) => list(paths.map(quote)))),
 				onAbandonedDeletions: (paths) =>
-					reportNotice(
-						`Deletion abandoned, because the saved version changed while it waited; the newer file returns: ${list(paths.map(quote))}`,
-					),
+					reportNotice(`Not deleted, because a newer version was saved: ${list(paths.map(quote))}`),
 				onStoredForOwner: creditFileOwner(deps),
 				warn: (message, context) => deps.logger.warn(`[workspace] ${message}`, context),
 				onSyncError: (error) =>
